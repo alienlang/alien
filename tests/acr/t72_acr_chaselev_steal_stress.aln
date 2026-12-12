@@ -340,7 +340,7 @@
     acc
     (burn-sha256 blob (fx- reps 1) (fx+ acc (len (sha256 blob))))))
 
-;; Phase 6 (Repro C) parked actor: signal readiness, wait for 'go, then immediately timestamp wakeup and reply.
+;; Phase 6 parked actor: signal readiness, wait for 'go, then immediately timestamp wakeup and reply.
 (def- p6-wake-target ((parent pid)) -> i64 (!actors !io)
   (send parent 'ready)
   (let ((_g (recv))
@@ -366,30 +366,37 @@
              (ms (if (> ts t0) (/ (- ts t0) 1000000) 0)))
         (p6-max-wake-ms (fx- rem 1) t0 (if (> ms max-ms) ms max-ms))))))
 
-;; Phase 6 green driver (Repro C): wake 3 parked targets on own worker then run non-preemptible sha256 burn.
-(def- p6-driver ((parent pid) (workers i64) (burn-reps i64)) -> i64 (!actors !io)
+;; Send a shallow burst to green-spawned targets before a non-preemptible SHA call, then check rescue latency.
+(def- p6-wake-and-burn ((blob str) (workers i64) (burn-reps i64) (third bool)) -> (pair i64 i64) (!actors !io)
   (let* ((me (self))
          (a1 (spawn p6-wake-target (list me)))
          (a2 (spawn p6-wake-target (list me)))
-         (a3 (spawn p6-wake-target (list me)))
-         (_rdy (p6-wait-ready 3))
-         (blob (make-blob "0123456789abcdef" 18))
+         (a3 (if third (spawn p6-wake-target (list me)) nil))
+         (count (if third 3 2))
+         (_rdy (p6-wait-ready count))
          (_settle (recv-timeout 2))
          (t0 (sys-time-ns)))
     (send a1 'go)
     (send a2 'go)
-    (send a3 'go)
+    (if (not (null a3)) (send a3 'go))
     (let* ((_dig (burn-sha256 blob burn-reps 0))
            (t1 (sys-time-ns))
            (burn-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 1))
-           (max-lat (p6-max-wake-ms 3 t0 0)))
+           (max-lat (p6-max-wake-ms count t0 0)))
       (if (and (fx>= workers 2) (fx>= burn-ms 40))
         (assert-true (and (< (* max-lat 2) burn-ms) (< max-lat 80))
                      (cat "p6 Repro C woken actors stranded behind non-preemptible driver (max_lat_ms="
                           (str max-lat) " burn_ms=" (str burn-ms) ")"))
         nil)
-      (send parent (cons max-lat burn-ms))
-      max-lat)))
+      (cons max-lat burn-ms))))
+
+;; Phase 6 (Repro C): check both three- and two-target bursts, with no later send to trigger a rescue.
+(def- p6-driver ((parent pid) (workers i64) (burn-reps i64)) -> i64 (!actors !io)
+  (let* ((blob (make-blob "0123456789abcdef" 18))
+         (res (p6-wake-and-burn blob workers burn-reps t)))
+    (p6-wake-and-burn blob workers burn-reps nil)
+    (send parent res)
+    (car res)))
 
 ;; Phase 7a/7b helper: spin using sys-time-ns until deadline end-ns without yielding.
 (def- p7-spin-until ((end-ns i64)) -> i64 !io

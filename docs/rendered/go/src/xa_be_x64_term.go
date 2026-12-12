@@ -4657,12 +4657,19 @@ func xaBeX64ChkLocalRefs(refs any, definedLbls any, errs any) any {
 
 // Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 func xaBeX64CheckIrFull(x86IrList any, countedP any, nGcSlots any, noguardP any, minFrame any) any {
-	if ((x86IrList == nil) ||
-		(!pairp(alHead(x86IrList))) ||
-		(!(alEqual(alHead(alHead(x86IrList)), 0)))) {
+	body := func() any {
+		if (pairp(x86IrList) &&
+			pairp(alHead(x86IrList)) &&
+			(alEqual(alHead(alHead(x86IrList)), 51) || alEqual(alHead(alHead(x86IrList)), 191))) {
+			return alTail(x86IrList)
+		} else {
+			return x86IrList
+		}
+	}()
+	if ((body == nil) || (!pairp(alHead(body))) || (!(alEqual(alHead(alHead(body)), 0)))) {
 		return alCons(nil, []any{"x86-ir-list must start with (0 fn-lbl)"})
 	} else {
-		sr := xaBeX64ChkScanLoop(x86IrList, 0, nil, nil, nil, nil, nil, map[any]any{}, nil, nil, minFrame)
+		sr := xaBeX64ChkScanLoop(body, 0, nil, nil, nil, nil, nil, map[any]any{}, nil, nil, minFrame)
 		hasGuard := nth(0, sr)
 		hasPush := nth(1, sr)
 		hasMov := nth(2, sr)

@@ -455,11 +455,11 @@
   ;; Pinned pre-recovery facts: the sole pending block, its dirty-reason mask and the exact n_torn.
   (struct FlashPre (pend i64) (reason i64) (torn i64))
 
-  ;; One-use phase-1 handle bound to the owner generation, unaffected evidence, pre-recovery facts or genesis plan.
   (struct FlashPendingHandle
     (token i64) (epoch ej/EjEpoch) (genesis bool) (sem-hash str) (slots (list FlashSlot)) (pre-map (vec (pair i64 i64)))
     (pressure FlashPressure) (plan (list (pair i64 str))) (aver i64) (unaffected str) (pre FlashPre)
-    (codecs FlashCodecs) (sgen i64) (pre-retired (map i64 bool)))
+    (codecs FlashCodecs) (sgen i64) (pre-retired (map i64 bool))
+    (prior-dev-fail (map i64 bool)) (step12-fail (map i64 bool)) (step3-ret (map i64 bool)))
 
   ;; Single-owner session over the executor; key-permits holds single-use INTENT->DONE permits for blocks 2..3.
   (struct FlashDevice
@@ -867,9 +867,10 @@
   (def- (pre-refuse a) ((d FlashDevice) (tk str)) -> (pair FlashDevice (res/Result a FlashFailure))
     (if (equal tk "ERR_FLASH_RO") (ro-refuse d) (refuse d tk)))
 
-  ;; Rotate to a fresh writer-live journal, then finish the sole pending erase (also on the terminal hygiene branch).
+  ;; Rotate to a fresh writer-live journal (resetting Phase-1 witness accumulators), then finish the sole pending erase.
   (def- recover-journal ((d FlashDevice) (ps (list i64))) -> (pair FlashDevice (res/Result bool FlashFailure))
-    (let ((rot (lift d (ej/ej-exec-rotate (flashdevice-exec d) 0))))
+    (let* ((d0 (flashdevice-with-exec d (ej/ej-exec-reset-rot-witness (flashdevice-exec d))))
+           (rot (lift d0 (ej/ej-exec-rotate (flashdevice-exec d0) 0))))
       (if (res/err-p (cdr rot)) rot
         (let ((er (if (null ps) (cons (car rot) (res/Ok t))
                     (let ((x (lift (car rot) (ej/ej-exec-erase (flashdevice-exec (car rot)) (car ps) t))))
@@ -899,31 +900,28 @@
                     (cond
                       ((res/err-p (cdr rc)) (cons d1 (res/Err (res/err-err (cdr rc)))))
                       ((res/err-p (flash-pressure-check (res/ok-val pp) r1)) (latch d1 "ERR_CORRUPT"))
-                      (t (let ((h (make-flashpendinghandle tok (ej/ejreplay-epoch r1) nil (flashscan-sem-hash s)
-                                    (flashevidence-slots (flashwitness-evidence (flashscan-witness s))) (res/ok-val mq)
-                                    (res/ok-val pp) nil (flashpermit-aver p) (flashscan-unaffected s) (flashscan-pre s)
-                                    (flashpermit-codecs p) (sgen d1) (ej/ejreplay-retired r))))
+                      (t (let* ((e1 (flashdevice-exec d1))
+                                (h (make-flashpendinghandle tok (ej/ejreplay-epoch r1) nil (flashscan-sem-hash s) (flashevidence-slots (flashwitness-evidence (flashscan-witness s))) (res/ok-val mq) (res/ok-val pp) nil (flashpermit-aver p) (flashscan-unaffected s) (flashscan-pre s) (flashpermit-codecs p) (sgen d1) (ej/ejreplay-retired r) (ej/ejexec-last-prior-dev-fail e1) (ej/ejexec-last-step12-fail e1) (ej/ejexec-last-step3-ret e1))))
                            (cons (flashdevice-with-handle d1 (res/Some h)) (res/Ok h)))))))))))))
-
-  ;; Phase-2 rescan: same slots, unaffected evidence, semantic digest, map step, pressure, certified blank, monotone retired >= 4 usable.
+  ;; Exact Phase-2 retired-set union: post_retired == pre_retired U prior_device_failed_segs U step12_failures U step3_retires (>= 4 usable).
+  (def- phase2-retired-exact-p ((r ej/EjReplay) (h FlashPendingHandle)) -> bool
+    (ej/ej-phase2-retired-ok-p (ej/ejgeometry-segments (ej/ejreplay-geometry r)) (flashpendinghandle-pre-retired h) (flashpendinghandle-prior-dev-fail h) (flashpendinghandle-step12-fail h) (flashpendinghandle-step3-ret h) (ej/ejreplay-retired r)))
+  ;; Phase-2 rescan: same slots, unaffected evidence, semantic digest, map step, pressure, certified blank, exact retired union >= 4 usable.
   (def- publish-match-p ((d FlashDevice) (h FlashPendingHandle) (mq (vec (pair i64 i64)))) -> bool
     (let* ((sc (scan-core d (flashpendinghandle-codecs h) (flashpendinghandle-aver h) (res/Some (flashpendinghandle-pre h))))
-           (pb (flashpre-pend (flashpendinghandle-pre h))) (r (flash-dev-replay d)) (pr (ej/ejreplay-retired r)))
+           (pb (flashpre-pend (flashpendinghandle-pre h))) (r (flash-dev-replay d)))
       (and (res/ok-p sc) (not (flashscan-maint (res/ok-val sc)))
            (equal (flashevidence-slots (flashwitness-evidence (flashscan-witness (res/ok-val sc)))) (flashpendinghandle-slots h))
            (equal (flashscan-unaffected (res/ok-val sc)) (flashpendinghandle-unaffected h))
            (equal (flashscan-sem-hash (res/ok-val sc)) (flashpendinghandle-sem-hash h))
            (ej/ej-map-step-ok-p (flashpendinghandle-pre-map h) mq pb 0)
            (or (fx< pb 0) (equal (cdr (flash-cmd-is-blank d (fx* pb (blk-bytes d)) (blk-bytes d))) (res/Ok t)))
-           (ej/ej-phase2-retired-ok-p (ej/ejgeometry-segments (ej/ejreplay-geometry r)) (flashpendinghandle-pre-retired h) (map) (map) pr pr)
+           (phase2-retired-exact-p r h)
            (res/ok-p (flash-pressure-check (flashpendinghandle-pressure h) r)))))
-
-  ;; Fresh replay state and a certified physical blank over the whole store.
   (def- fresh-blank-p ((d FlashDevice)) -> bool
     (let ((n (ej/ejgeometry-blocks (ej/ejreplay-geometry (flash-dev-replay d)))))
       (and (ej/ej-all-fresh-p (flash-dev-replay d) 0) (equal (cdr (flash-cmd-is-blank d 0 (fx* n (blk-bytes d)))) (res/Ok t)))))
-
-  ;; Phase 2: consume the handle once; stale is clean, divergence latches, genesis rechecks physical blankness.
+  ;; Phase 2: consume the handle once; stale is clean, divergence latches, genesis rechecks physical blankness and exact retired union.
   (def flash-publish-authority ((d FlashDevice) (tok i64) (post-ep ej/EjEpoch)) -> (pair FlashDevice (res/Result bool FlashFailure))
     (match (flashdevice-handle d)
       ((res/None) (refuse d "ERR_STALE"))
@@ -934,7 +932,7 @@
            ((or (not (fx= tok (flashpendinghandle-token h))) (not (equal post-ep (flashpendinghandle-epoch h)))
                 (not (equal post-ep (ej/ejreplay-epoch r))) (not (fx= (flashpendinghandle-sgen h) (sgen d)))) (refuse d0 "ERR_STALE"))
            ((flashpendinghandle-genesis h)
-            (if (fresh-blank-p d0) (cons (flashdevice-with-plan d0 (flashpendinghandle-plan h)) (res/Ok t)) (latch d0 "ERR_CORRUPT")))
+            (if (and (fresh-blank-p d0) (phase2-retired-exact-p r h)) (cons (flashdevice-with-plan d0 (flashpendinghandle-plan h)) (res/Ok t)) (latch d0 "ERR_CORRUPT")))
            (t (let ((mq (ej/ej-map-query r tok post-ep)))
                 (if (or (res/err-p mq) (not (publish-match-p d0 h (res/ok-val mq)))) (latch d0 "ERR_CORRUPT")
                   (cons (flashdevice-with-rw-promoted d0 t) (res/Ok t))))))))))
@@ -1007,7 +1005,8 @@
              ((or (res/err-p wh) (not (equal aosw1 (res/ok-val wh)))) (refuse d "ERR_STALE"))
              ((or (res/err-p pp) (res/err-p mq) (res/err-p sh)) (refuse d "ERR_CORRUPT"))
              (t
-              (let* ((rot (lift d (ej/ej-exec-rotate (flashdevice-exec d) 0)))
+              (let* ((d0 (flashdevice-with-exec d (ej/ej-exec-reset-rot-witness (flashdevice-exec d))))
+                     (rot (lift d0 (ej/ej-exec-rotate (flashdevice-exec d0) 0)))
                      (rv
                        (cond
                          ((and (res/ok-p (cdr rot)) (res/ok-val (cdr rot)))
@@ -1017,8 +1016,8 @@
                           (fail-res (car rot) (FlashRefused) (ht/DevErrIndeterminate "ERR_RO" 0) nil nil t))))
                      (d1 (car rv)))
                 (if (res/err-p (cdr rv)) (cons d1 (res/Err (res/err-err (cdr rv))))
-                  (let ((h (make-flashpendinghandle tok (ej/ejreplay-epoch (flash-dev-replay d1)) t (res/ok-val sh) nil (res/ok-val mq)
-                             (res/ok-val pp) steps (flashanchorprofile-version prof) "" (make-flashpre -1 0 0) cd (sgen d1) (ej/ejreplay-retired r))))
+                  (let* ((e1 (flashdevice-exec d1))
+                         (h (make-flashpendinghandle tok (ej/ejreplay-epoch (flash-dev-replay d1)) t (res/ok-val sh) nil (res/ok-val mq) (res/ok-val pp) steps (flashanchorprofile-version prof) "" (make-flashpre -1 0 0) cd (sgen d1) (ej/ejreplay-retired r) (ej/ejexec-last-prior-dev-fail e1) (ej/ejexec-last-step12-fail e1) (ej/ejexec-last-step3-ret e1))))
                     (cons (flashdevice-with-handle d1 (res/Some h)) (res/Ok h))))))))))))
 
   ;; Genesis-only writer: enforces whole-write key-block preflight (GenesisOnly=t) before issuing next sealed target/image.

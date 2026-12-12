@@ -2630,10 +2630,11 @@ func xaNtRwBinds(bs any, stbl any, acc any) any {
 		return xaRevPrepend(acc, bs)
 	} else if alTruthy(xaNtTypedBindP(alHead(bs))) {
 		b := alHead(bs)
+		lhs := alHead(b)
 		return xaNtRwBinds(
 			alTail(bs),
 			stbl,
-			alCons(alCons([]any{alHead(alHead(b)), xaNtRwType(nth(1, alHead(b)), stbl)}, xaNtRwList(alTail(b), stbl, nil)), acc),
+			alCons(alCons(alCons(alHead(lhs), alCons(xaNtRwType(nth(1, lhs), stbl), xaNtRwList(alTail(alTail(lhs)), stbl, nil))), xaNtRwList(alTail(b), stbl, nil)), acc),
 		)
 	} else if (pairp(alHead(bs)) && alTruthy(xaProperListP(alHead(bs))) && alEqual(xaListLen(alHead(bs)), 3)) {
 		b := alHead(bs)
@@ -2649,7 +2650,7 @@ func xaNtRwBinds(bs any, stbl any, acc any) any {
 	}
 }
 
-// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 func xaNtTypedBindP(b any) any {
 	return alAnd(
 		pairp(b),
@@ -2666,9 +2667,7 @@ func xaNtTypedBindP(b any) any {
 									return alAnd(
 										xaProperListP(alHead(b)),
 										func() any {
-											return (alEqual(xaListLen(alHead(b)), 2) &&
-												symbolp(alHead(alHead(b))) &&
-												(!(alHead(alHead(b)) == nil)))
+											return ((xaListLen(alHead(b)) >= 2) && symbolp(alHead(alHead(b))) && (!(alHead(alHead(b)) == nil)))
 										},
 									)
 								},
@@ -2681,7 +2680,7 @@ func xaNtTypedBindP(b any) any {
 	)
 }
 
-// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 func xaNtRwExpr(e any, stbl any) any {
 	hn := xaNtHeadName(e)
 	if (pairp(e) == nil) {
@@ -2694,8 +2693,10 @@ func xaNtRwExpr(e any, stbl any) any {
 		return alCons(alHead(e), alCons(nth(1, e), alCons(xaNtRwParams(nth(2, e), stbl, nil), xaNtRwTail(alTail(alTail(alTail(e))), stbl))))
 	} else if (alEqual(hn, "lambda") && pairp(alTail(e)) && alTruthy(xaProperListP(nth(1, e)))) {
 		return alCons(alHead(e), alCons(xaNtRwParams(nth(1, e), stbl, nil), xaNtRwTail(alTail(alTail(e)), stbl)))
-	} else if (alTruthy(xaStrIn(hn, "let", "let*")) && pairp(alTail(e))) {
+	} else if (alTruthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(alTail(e))) {
 		return alCons(alHead(e), alCons(xaNtRwBinds(nth(1, e), stbl, nil), xaNtRwList(alTail(alTail(e)), stbl, nil)))
+	} else if (alTruthy(xaStrIn(hn, "bind", "mv-let")) && pairp(alTail(e))) {
+		return alCons(alHead(e), alCons(xaNtRwParams(nth(1, e), stbl, nil), xaNtRwList(alTail(alTail(e)), stbl, nil)))
 	} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) && pairp(alTail(e)) && (xaNtCarrierP(e) == nil)) {
 		return alCons(alHead(e), alCons(nth(1, e), xaNtRwParams(alTail(alTail(e)), stbl, nil)))
 	} else if (alTruthy(xaStrIn(hn, "data", "defdata")) && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {

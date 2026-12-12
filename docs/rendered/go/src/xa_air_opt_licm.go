@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1069,12 +1069,20 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 		},
 	)
 	vlP := alAnd(
-		(!(alTruthy(alVecRef(cx, 11)))),
+		alEqual(op, "l.load"),
 		func() any {
 			return alAnd(
-				alEqual(op, "l.load"),
+				alEqual(dty, "i64"),
 				func() any {
-					return alAnd(alEqual(dty, "i64"), func() any { return xaAirOptLicmVecLenArgsP(args, alVecRef(cx, 3)) })
+					return alAnd(
+						xaAirOptLicmVecLenArgsP(args, alVecRef(cx, 3)),
+						func() any {
+							return ((!(alTruthy(alVecRef(cx, 11)))) ||
+								((xaListLen(args) == 3) &&
+									alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i")) &&
+									alEqual(xaAirVOpArg1(nth(2, args)), 6)))
+						},
+					)
 				},
 			)
 		},
@@ -2432,56 +2440,31 @@ func xaAirOptLicmSmallP(bids any, bm any, nb int64, ni int64) any {
 	}
 }
 
-// The moved list without its optional instructions and every later instruction reading a dropped value.
+// The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 func xaAirOptLicmDropOpt(us any, opt any, dropped any, acc any) any {
 	if (us == nil) {
 		return reverse(acc)
 	} else {
 		ins := alHead(us)
 		dn := nth(0, alHead(xaAirInstDsts(ins)))
-		drop := alOr(alHas(opt, dn), func() any { return xaAirOptLicmUsesDroppedP(ins, dropped) })
-		return xaAirOptLicmDropOpt(
-			alTail(us),
-			opt,
-			func() any { if alTruthy(drop) { return alPut(dropped, dn, true) }; return dropped }(),
-			func() any { if alTruthy(drop) { return acc }; return alCons(ins, acc) }(),
+		slenP := alAnd(
+			alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.load"),
+			func() any {
+				return func() any {
+					as := xaAirInstArgs(ins)
+					return ((xaListLen(as) == 3) &&
+						alEq(xaAirVOpTag(nth(2, as)), alSym("imm-i")) &&
+						alEqual(xaAirVOpArg1(nth(2, as)), 6))
+				}()
+			},
 		)
-	}
-}
-
-// True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
-// like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
-// local
-func xaAirOptLicmCntOptDconst(us any, opt any, acc int64) int64 {
-	if (us == nil) {
-		return acc
-	} else {
-		ins := alHead(us)
-		ds := xaAirInstDsts(ins)
-		dn := func() any { if pairp(ds) { return nth(0, alHead(ds)) }; return nil }()
-		return xaAirOptLicmCntOptDconst(
-			alTail(us),
-			opt,
-			func() any { if ((!(dn == nil)) && alHas(opt, dn) && alTruthy(xaAirOptLicmDconstP(ins))) { return alWrap((acc + 1)) }; return acc }(),
-		)
-	}
-}
-
-// Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs.
-// local
-func xaAirOptLicmDropOptDconst(us any, opt any, dropped any, acc any) any {
-	if (us == nil) {
-		return reverse(acc)
-	} else {
-		ins := alHead(us)
-		dn := nth(0, alHead(xaAirInstDsts(ins)))
 		drop := alOr(
-			alAnd(alHas(opt, dn), func() any { return xaAirOptLicmDconstP(ins) }),
+			(alHas(opt, dn) && (!alTruthy(slenP))),
 			func() any {
 				return xaAirOptLicmUsesDroppedP(ins, dropped)
 			},
 		)
-		return xaAirOptLicmDropOptDconst(
+		return xaAirOptLicmDropOpt(
 			alTail(us),
 			opt,
 			func() any { if alTruthy(drop) { return alPut(dropped, dn, true) }; return dropped }(),
@@ -2492,7 +2475,7 @@ func xaAirOptLicmDropOptDconst(us any, opt any, dropped any, acc any) any {
 
 // Measuring half of xa-air-opt-licm-budget for a small loop.
 func xaAirOptLicmBudgetMeasure(us any, groups any, subst any, opt any, bids any, bm any, cx any) any {
-	us0 := func() any { if (alTruthy(alVecRef(cx, 5)) && (xaAirOptLicmCntOptDconst(us, opt, 0) > 2)) { return xaAirOptLicmDropOptDconst(us, opt, map[any]any{}, nil) }; return us }()
+	us0 := func() any { if (alTruthy(alVecRef(cx, 5)) && (xaAirOptLicmCntOptDconst(us, opt, map[any]any{}) > 2)) { return xaAirOptLicmDropOptDconst(us, opt, map[any]any{}, nil) }; return us }()
 	valtbl := alVecRef(cx, 3)
 	msub := xaAirOptLicmMergeSubst(subst, alVecRef(cx, 8))
 	hs := xaAirOptLicmNameSet(xaAirOptLicmDstNames(us0, groups, nil), map[any]any{})

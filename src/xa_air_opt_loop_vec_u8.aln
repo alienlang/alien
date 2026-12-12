@@ -431,7 +431,7 @@
               nil)))))))
 
 ;; Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
-(def- xa-air-opt-l-idx-insts ((insts vec) (i i64) (n i64) valtbl add-m sar3-m bsar-m acc chg)
+(def- xa-air-opt-l-idx-insts ((insts vec) (i i64) (n i64) valtbl add-m sar3-m bsar-m safe-m acc chg)
   (if (fx>= i n)
     (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
     (let* ((ins (vec-ref insts i))
@@ -445,7 +445,7 @@
                   ((equal op "l.storex") (xa-air-opt-l-idx-fold-storex ins args add-m))
                   (t nil)))
            (sr (if (and (null rw0) (fx> (map-len sar3-m) 0) (or (equal op "l.loadx") (equal op "l.storex")))
-                 (xa-air-opt-l-idx-fold-sar3 ins op args sar3-m bsar-m)
+                 (xa-air-opt-l-idx-fold-sar3 ins op args sar3-m bsar-m safe-m valtbl)
                  (cons nil bsar-m)))
            (rw (if (null rw0) (car sr) rw0))
            (bsar1 (cdr sr))
@@ -476,8 +476,9 @@
                      (let ((se (xa-air-opt-l-idx-sar3-entry args add-m valtbl)))
                        (if (null se) sar3-m (put sar3-m (xa-air-v-dst-name (car dsts)) se))))
                     (t sar3-m)))
+           (nsafe (xa-air-opt-l-idx-safe-track op args dsts safe-m valtbl))
            (nbsar (if is-bar (map) bsar1)))
-      (xa-air-opt-l-idx-insts insts (fx+ i 1) n valtbl nadd nsar3 nbsar nacc chg1))))
+      (xa-air-opt-l-idx-insts insts (fx+ i 1) n valtbl nadd nsar3 nbsar nsafe nacc chg1))))
 
 ;; Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 (def- xa-air-opt-l-idx-blks ((blocks vec) (b i64) (nb i64) valtbl acc chg)
@@ -485,7 +486,7 @@
     (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (r0 (xa-air-opt-l-idx-insts insts 0 (vec-len insts) valtbl (map) (map) (map) nil nil))
+           (r0 (xa-air-opt-l-idx-insts insts 0 (vec-len insts) valtbl (map) (map) (map) (map) nil nil))
            (r1 (xa-air-opt-l-sink-cmp-sel (car r0) 0 (vec-len (car r0)) nil nil))
            (bchg (or (cdr r0) (cdr r1)))
            (nblk (if bchg
@@ -2828,15 +2829,17 @@
 ;; Bit-Exact `(l.sar x (i 3))` Cancellation Through `l.shl` & Bitwise `l.or`/`l.and`/`l.xor`
 ;; ----------------------------------------------------------------------------
 ;; Compute proven unsigned bit-width (1..64) for `ins` given already-computed intra-block `uw-m`.
-(def- xa-air-s3-inst-uw (op as uw-m valtbl) -> i64
+;; Export `xa-air-s3-inst-uw` and `xa-air-s3-fits60-p` for function-wide SSA analysis helpers in `xa_air_opt_loop_vec.aln`.
+(def xa-air-s3-inst-uw (op as uw-m valtbl) -> i64
   (cond
+    ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")) 7)
     ((and (equal op "l.zext") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
      (let ((st (xa-air-v-val-type (xa-air-v-op-arg1 (nth 1 as)) valtbl)))
        (cond ((xa-air-v-type-is-p st "i8") 8) ((xa-air-v-type-is-p st "i16") 16)
              ((xa-air-v-type-is-p st "i32") 32) (t 64))))
     ((and (equal op "l.shr") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
      (let ((k (xa-air-v-op-arg1 (nth 1 as))))
-       (if (and (numberp k) (not (f64p k)) (fx>= k 1) (fx<= k 63)) (fx- 64 k) 64)))
+       (if (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 63)) (fx- 64 k) 64)))
     ((and (equal op "l.and") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
      (let ((m (xa-air-v-op-arg1 (nth 1 as))))
        (cond ((or (not (numberp m)) (f64p m) (< m 0)) 64)
@@ -2845,20 +2848,21 @@
     ((and (or (equal op "l.or") (equal op "l.xor")) (pairp as) (pairp (cdr as))
           (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
      (let* ((u0 (get uw-m (xa-air-v-op-arg1 (nth 0 as)))) (u1 (get uw-m (xa-air-v-op-arg1 (nth 1 as))))
-            (w0 (if (null u0) 64 u0)) (w1 (if (null u1) 64 u1)))
+            (w0 (if (and (not (null u0)) (fx>= u0 0) (fx<= u0 64)) u0 64))
+            (w1 (if (and (not (null u1)) (fx>= u1 0) (fx<= u1 64)) u1 64)))
        (if (fx> w0 w1) w0 w1)))
     ((and (equal op "l.shl") (pairp as) (pairp (cdr as))
           (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
      (let* ((k (xa-air-v-op-arg1 (nth 1 as)))
             (u0 (get uw-m (xa-air-v-op-arg1 (nth 0 as))))
-            (w0 (if (null u0) 64 u0)))
-       (if (and (numberp k) (not (f64p k)) (fx>= k 0) (fx< (fx+ w0 k) 64)) (fx+ w0 k) 64)))
+            (w0 (if (and (not (null u0)) (fx>= u0 0) (fx<= u0 64)) u0 64)))
+       (if (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 63) (fx< (fx+ w0 k) 64)) (fx+ w0 k) 64)))
     (t 64)))
 
 ;; True when `(l.sar (l.shl v (i 3)) (i 3)) === v` for all values of `v` (signed or unsigned <= 60 bits).
-(def- xa-air-s3-fits60-p (v def-m uw-m valtbl)
+(def xa-air-s3-fits60-p (v def-m uw-m valtbl)
   (let ((u (get uw-m v)))
-    (or (and (not (null u)) (fx<= u 60))
+    (or (and (not (null u)) (fx>= u 0) (fx<= u 60))
         (let ((ins (get def-m v)))
           (if (null ins) nil
             (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -2867,28 +2871,28 @@
                          (or (xa-air-v-type-is-p st "i32") (xa-air-v-type-is-p st "i16") (xa-air-v-type-is-p st "i8"))))
                   (and (equal op "l.sar") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                        (let ((k (xa-air-v-op-arg1 (nth 1 as))))
-                         (and (numberp k) (not (f64p k)) (fx>= k 3) (fx<= k 63)))))))))))
+                         (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63)))))))))))
 
 ;; Rewrite `(l.sar v (i 3))` in one block using intra-block `def-m`/`uw-m`: cancels `(l.shl x 3)` when `fits60(x)`,
 ;; reduces `(l.shl x K)` to `(l.shl x (K-3))` when `K > 3` and `uwidth(x) + K <= 63`.
-(def- xa-air-s3-try-rw (v def-m uw-m valtbl)
+(def xa-air-s3-try-rw (v def-m uw-m valtbl)
   (let ((ins (get def-m v)))
     (if (null ins) nil
       (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
         (if (and (equal op "l.shl") (pairp as) (pairp (cdr as))
                  (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
           (let* ((x (xa-air-v-op-arg1 (nth 0 as))) (k (xa-air-v-op-arg1 (nth 1 as)))
-                 (ux (get uw-m x)) (wx (if (null ux) 64 ux)))
+                 (ux (get uw-m x)) (wx (if (and (not (null ux)) (fx>= ux 0) (fx<= ux 64)) ux 64)))
             (cond
               ((and (equal k 3) (xa-air-s3-fits60-p x def-m uw-m valtbl))
                (list 'copy x))
-              ((and (numberp k) (not (f64p k)) (fx> k 3) (fx<= k 60) (fx<= (fx+ wx k) 63))
+              ((and (xa-air-s3-fixnum-p k) (fx> k 3) (fx<= k 60) (fx<= (fx+ wx k) 63))
                (list 'shl x (fx- k 3)))
               (t nil)))
           nil)))))
 
 (def- xa-air-s3-rw-insts ((insts vec) (i i64) (n i64) def-m uw-m valtbl pfx sub-m taken acc chg)
-  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) chg taken)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) chg taken sub-m)
     (let* ((orig (vec-ref insts i))
            (ins (if (fx= (map-len sub-m) 0) orig
                   (xa-air-mk-inst (xa-air-inst-dsts orig) (xa-air-inst-op orig)
@@ -2901,21 +2905,14 @@
            (is-sar3 (and one (equal op "l.sar") (pairp as) (pairp (cdr as)) (null (cdr (cdr as)))
                          (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                          (equal (xa-air-v-op-arg1 (nth 1 as)) 3)))
-           (s0 (if is-sar3 (xa-air-v-op-arg1 (nth 0 as)) nil))
-           (r0 (if is-sar3 (xa-air-s3-try-rw s0 def-m uw-m valtbl) nil))
-           (sins (if (and is-sar3 (null r0)) (get def-m s0) nil))
-           (sop (if (null sins) "" (str (xa-air-inst-op sins))))
-           (sas (if (null sins) nil (xa-air-inst-args sins)))
-           (bw-ok (and (or (equal sop "l.or") (equal sop "l.and") (equal sop "l.xor"))
-                       (pairp sas) (pairp (cdr sas)) (null (cdr (cdr sas)))
-                       (eq (xa-air-v-op-tag (nth 0 sas)) 'var) (eq (xa-air-v-op-tag (nth 1 sas)) 'var)))
-           (ra (if bw-ok (xa-air-s3-try-rw (xa-air-v-op-arg1 (nth 0 sas)) def-m uw-m valtbl) nil))
-           (rb (if (and bw-ok (not (null ra))) (xa-air-s3-try-rw (xa-air-v-op-arg1 (nth 1 sas)) def-m uw-m valtbl) nil))
-           (base-acc (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
+           (r0 (if is-sar3 (xa-air-s3-try-op (nth 0 as) def-m uw-m valtbl 2) nil))
+           (base-acc (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+           (cr (if (not (null r0)) nil
+                 (xa-air-s3-try-cmp ins op ds as def-m uw-m valtbl (cat pfx (number-to-string i)) taken base-acc))))
       (cond
         ((and (not (null r0)) (eq (car r0) 'copy))
          (let* ((xn (nth 1 r0))
-                (nins (xa-air-mk-inst ds "l.copy" (list (list 'var xn))
+                (nins (xa-air-mk-inst ds "l.add" (list (list 'var xn) (list 'imm-i 0))
                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                 (ux (get uw-m xn)))
            (xa-air-s3-rw-insts insts (fx+ i 1) n (put def-m d0 nins) (if (null ux) uw-m (put uw-m d0 ux))
@@ -2926,41 +2923,70 @@
                 (nw (xa-air-s3-inst-uw "l.shl" (xa-air-inst-args nins) uw-m valtbl)))
            (xa-air-s3-rw-insts insts (fx+ i 1) n (put def-m d0 nins) (if (fx< nw 64) (put uw-m d0 nw) uw-m)
              valtbl pfx sub-m taken (cons nins base-acc) t)))
-        ((and (not (null ra)) (not (null rb)))
-         (let* ((ta (if (eq (car ra) 'copy) (nth 1 ra)
-                      (xa-air-opt-loop-fresh-blk (cat pfx (number-to-string i)) "_a" 0 valtbl taken)))
-                (tk1 (if (eq (car ra) 'copy) taken (put taken ta t)))
-                (tb (if (eq (car rb) 'copy) (nth 1 rb)
-                      (xa-air-opt-loop-fresh-blk (cat pfx (number-to-string i)) "_b" 0 valtbl tk1)))
-                (tk2 (if (eq (car rb) 'copy) tk1 (put tk1 tb t)))
-                (a1 (if (eq (car ra) 'copy) base-acc
-                      (cons (xa-air-mk-inst (list (list ta "i64")) "l.shl" (list (list 'var (nth 1 ra)) (list 'imm-i (nth 2 ra))) nil nil nil) base-acc)))
-                (a2 (if (eq (car rb) 'copy) a1
-                      (cons (xa-air-mk-inst (list (list tb "i64")) "l.shl" (list (list 'var (nth 1 rb)) (list 'imm-i (nth 2 rb))) nil nil nil) a1)))
-                (nins (xa-air-mk-inst ds sop (list (list 'var ta) (list 'var tb))
+        ((and (not (null r0)) (eq (car r0) 'bw))
+         (let* ((ipfx (cat pfx (number-to-string i)))
+                (ea (xa-air-s3-emit-r (nth 2 r0) (cat ipfx "a") valtbl taken base-acc))
+                (eb (xa-air-s3-emit-r (nth 3 r0) (cat ipfx "b") valtbl (nth 2 ea) (nth 1 ea)))
+                (nins (xa-air-mk-inst ds (nth 1 r0) (list (nth 0 ea) (nth 0 eb))
                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-           (xa-air-s3-rw-insts insts (fx+ i 1) n (put def-m d0 nins) uw-m valtbl pfx sub-m tk2 (cons nins a2) t)))
+           (xa-air-s3-rw-insts insts (fx+ i 1) n (put def-m d0 nins) uw-m valtbl pfx sub-m (nth 2 eb) (cons nins (nth 1 eb)) t)))
+        ((not (null cr))
+         (xa-air-s3-rw-insts insts (fx+ i 1) n def-m uw-m valtbl pfx sub-m (nth 1 cr) (nth 0 cr) t))
         (t
-         (let ((nw (if one (xa-air-s3-inst-uw op as uw-m valtbl) 64)))
-           (xa-air-s3-rw-insts insts (fx+ i 1) n (if one (put def-m d0 ins) def-m)
-             (if (and one (fx< nw 64)) (put uw-m d0 nw) uw-m) valtbl pfx sub-m taken
-             (cond (chg (cons ins acc)) (sub-c (cons ins base-acc)) (t nil)) sub-c)))))))
+         (xa-air-s3-rw-insts insts (fx+ i 1) n def-m uw-m valtbl pfx sub-m taken
+           (cond (chg (cons ins acc)) (sub-c (cons ins base-acc)) (t nil)) sub-c))))))
 
-(def- xa-air-s3-rw-blks ((blocks vec) (b i64) (nb i64) valtbl taken acc chg)
-  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
+(def- xa-air-s3-rw-blks ((blocks vec) (b i64) (nb i64) def-m uw-m valtbl taken sub-m acc chg)
+  (if (fx>= b nb) (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg sub-m)
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-           (r (xa-air-s3-rw-insts insts 0 (vec-len insts) (map) (map) valtbl (cat "_s3_" (number-to-string b) "_") (map) taken nil nil))
-           (nblk (if (nth 1 r)
+           (r (xa-air-s3-rw-insts insts 0 (vec-len insts) def-m uw-m valtbl (cat "_s3_" (number-to-string b) "_") sub-m taken nil nil))
+           (tm0 (xa-air-blk-term blk)) (sm1 (nth 3 r))
+           (tm1 (if (or (null tm0) (fx= (map-len sm1) 0)) tm0
+                  (xa-air-mk-term (xa-air-term-op tm0) (xa-air-opt-subst-ops (xa-air-term-args tm0) sm1 nil)
+                    (xa-air-term-src tm0) (xa-air-term-attrs tm0))))
+           (bchg (or (nth 1 r) (not (eq tm0 tm1))))
+           (nblk (if bchg
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                     (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                     (nth 0 r) tm1 (xa-air-blk-attrs blk))
                    blk)))
-      (xa-air-s3-rw-blks blocks (fx+ b 1) nb valtbl (nth 2 r) (cons nblk acc) (or chg (nth 1 r))))))
+      (xa-air-s3-rw-blks blocks (fx+ b 1) nb def-m uw-m valtbl (nth 2 r) sm1 (cons nblk acc) (or chg bchg)))))
 
-;; Public entry: Bit-exact `(l.sar x 3)` cancellation over `-O2` functions.
-(def xa-air-opt-sar3-cancel-fn (fn)
-  (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (let* ((blocks (xa-air-fn-blocks fn))
-           (r (xa-air-s3-rw-blks blocks 0 (vec-len blocks) (xa-air-fn-valtbl fn) (map) nil nil)))
-      (if (not (cdr r)) fn
-        (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
+;; Public entry: Bit-exact cross-block `(l.sar x 3)` / `l.cmp (l.shl x 3)` cancel + BCE pair merge + raw IV unbox.
+(def xa-air-opt-sar3-cancel-fn (fn0)
+  (let ((fn (xa-air-opt-unbox-sar-fn (xa-air-opt-bce-pair-fn fn0))))
+    (if (not (xa-air-opt-loop-enabled-p fn)) fn
+      (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn))
+             (def-m (xa-air-s3-collect-defs blocks 0 nb (map)))
+             (uw-m (xa-air-s3-prop-uw blocks 3 (map) vt))
+             (r (xa-air-s3-rw-blks blocks 0 nb def-m uw-m vt (map) (map) nil nil)))
+        (if (not (nth 1 r)) fn
+          (let* ((blks1 (nth 0 r)) (sm (nth 2 r))
+                 (blks2 (if (fx= (map-len sm) 0) blks1
+                          (xa-air-opt-apply-subst-blks blks1 0 nb sm nil))))
+            (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn blks2 (xa-air-fn-blkidx fn)))))))))
+
+;; Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+(def xa-air-opt-lv-mmt-i32-sel (b (d i64) lp iv fx)
+  (let* ((sa (if (and (fx> d 0) (equal (xa-air-opt-loop-def-op b fx) "l.select")) (xa-air-opt-loop-def-args b fx) nil))
+         (cm (if (fx= (xa-list-len sa) 3) (xa-air-opt-lv-mmt-cmp (nth 0 sa) fx) nil))
+         (c0 (if (null cm) nil (nth 1 cm))) (c1 (if (null cm) nil (nth 2 cm)))
+         (ta (if (null cm) nil (nth 1 sa))) (fa (if (null cm) nil (nth 2 sa)))
+         (ct (cond ((null cm) nil) ((xa-air-opt-lv-mmt-sel-same-p ta c0 lp fx) c0)
+                   ((xa-air-opt-lv-mmt-sel-same-p ta c1 lp fx) c1) (t nil)))
+         (cf (cond ((null ct) nil) ((xa-air-opt-lv-mmt-sel-same-p fa c0 lp fx) c0)
+                   ((xa-air-opt-lv-mmt-sel-same-p fa c1 lp fx) c1) (t nil)))
+         (dir (if (or (null cf) (equal ct cf)) nil (xa-air-opt-lv-mm-dir (nth 0 cm) c0 c1 ct cf t)))
+         (na (if (null dir) nil (xa-air-opt-lv-mmt-i32 ta (fx- d 1) nil lp iv fx)))
+         (nb (if (null na) nil (xa-air-opt-lv-mmt-i32 fa (fx- d 1) nil lp iv fx))))
+    (if (null nb) nil (list 'mm (car dir) na nb))))
+
+;; `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+(def xa-air-opt-lv-mmt-i32-dm (dm (d i64) lp iv fx)
+  (let* ((ct (xa-air-opt-lv-mmt-corr (nth 3 dm) (nth 1 dm) (nth 2 dm) fx))
+         (cf (xa-air-opt-lv-mmt-corr (nth 4 dm) (nth 1 dm) (nth 2 dm) fx))
+         (dir (if (or (null ct) (null cf) (equal ct cf)) nil
+                (xa-air-opt-lv-mm-dir (nth 0 dm) (nth 1 dm) (nth 2 dm) ct cf t)))
+         (na (if (null dir) nil (xa-air-opt-lv-mmt-i32 ct (fx- d 1) t lp iv fx)))
+         (nb (if (null na) nil (xa-air-opt-lv-mmt-i32 cf (fx- d 1) t lp iv fx))))
+    (if (null nb) nil (list 'mm (car dir) na nb))))
 

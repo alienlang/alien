@@ -3256,34 +3256,35 @@ def xa_air_h2l_emit_f64_to_int(rtn, x_op, kf, dst, st):
     return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st4)
 
 # Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-# conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+# conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+# delegating to unboxed lowering when `elidebox` hits.
 def xa_air_h2l_emit_f64_num(num_op, dst, facts, attrs, st):
-    src = xa_air_h2l_st_src(st)
-    wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [num_op], st)
-    w = head(wr)
-    tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7]], tail(wr))
-    ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0]], tail(tgr))
-    brf = xa_air_h2l_fresh_blk(tail(ifr))
-    fblk = head(brf)
-    brs = xa_air_h2l_fresh_blk(tail(brf))
-    sblk = head(brs)
-    brj = xa_air_h2l_fresh_blk(tail(brs))
-    jblk = head(brj)
-    fvr = xa_air_h2l_fresh_val(tail(brj))
-    f_res = head(fvr)
-    st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), fblk, None, sblk, None, src), tail(fvr))
-    st2 = xa_air_h2l_open_blk(fblk, None, None, st1)
-    sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3]], st2)
-    cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr))
-    st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cvr)], src), tail(cvr))
-    st4 = xa_air_h2l_open_blk(sblk, None, ["cold"], st3)
-    uvr = xa_air_h2l_emit_fresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_unbox"], num_op], st4)
-    st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(uvr)], src), tail(uvr))
-    st6 = xa_air_h2l_open_blk(jblk, [[f_res, "f64", None]], None, st5)
-    if ((not (dst is None)) and al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st6)))):
-        return xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)))
+    if ((not (dst is None)) and al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))):
+        return xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, True, st)
     else:
-        return tail(xa_air_h2l_box_f64_to(f_res, dst, facts, attrs, st6))
+        src = xa_air_h2l_st_src(st)
+        wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [num_op], st)
+        w = head(wr)
+        tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7]], tail(wr))
+        ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0]], tail(tgr))
+        brf = xa_air_h2l_fresh_blk(tail(ifr))
+        fblk = head(brf)
+        brs = xa_air_h2l_fresh_blk(tail(brf))
+        sblk = head(brs)
+        brj = xa_air_h2l_fresh_blk(tail(brs))
+        jblk = head(brj)
+        rvr = (xa_air_h2l_fresh_val(tail(brj)) if (dst is None) else cons(dst, tail(brj)))
+        r_dst = head(rvr)
+        st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), fblk, None, sblk, None, src), tail(rvr))
+        st2 = xa_air_h2l_open_blk(fblk, None, None, st1)
+        sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3]], st2)
+        cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[sym("var"), head(sr)]], tail(sr))
+        bxr = xa_air_h2l_box_f64_to(head(cvr), None, None, None, tail(cvr))
+        st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(bxr)], src), tail(bxr))
+        st4 = xa_air_h2l_open_blk(sblk, None, ["cold"], st3)
+        cr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64_i64"], num_op], st4)
+        st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cr)], src), tail(cr))
+        return xa_air_h2l_open_blk(jblk, [[r_dst, "val", None]], None, st5)
 
 # Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 # fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
@@ -4775,8 +4776,24 @@ def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, va
         if al_truthy(kfix1):
             return xa_air_h2l_emit_f64_from_fix(nth(1, args), b_const, dst, facts, attrs, st0)
         elif al_truthy(kf64):
-            fr = xa_air_h2l_unbox_f64_chk(nth(1, args), True, None, src, st0)
-            return tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
+            a1 = nth(1, args)
+            elide_d = (xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)) if (not (dst is None)) else None)
+            is_var = al_eq(xa_air_v_op_tag(a1), sym("var"))
+            elide_s = (xa_sb_has_p(xa_air_v_op_arg1(a1), xa_air_h2l_st_elidebox(st0)) if al_truthy(is_var) else None)
+            if (dst is None):
+                return st0
+            elif (al_truthy(is_var) and (not al_truthy(elide_d)) and (not al_truthy(elide_s))):
+                brj = xa_air_h2l_fresh_blk(st0)
+                jblk = head(brj)
+                st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [xa_air_v_op_arg1(a1)], src), tail(brj))
+                st2 = xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st1)
+                if (uvf is None):
+                    return st2
+                else:
+                    return xa_air_h2l_st_set_f64map(st2, xa_sb_put(dst, uvf, xa_air_h2l_st_f64map(st2)))
+            else:
+                fr = xa_air_h2l_unbox_f64_chk(a1, True, None, src, st0)
+                return tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
         elif ((not (dst is None)) and al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)))):
             return xa_air_h2l_emit_f64_dyn_unboxed_ex(nth(1, args), dst, num_p, st0)
         elif al_truthy(num_p):

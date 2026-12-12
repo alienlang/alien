@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 18 structs | 89 effectful]
+// [Alien pure view (ts) | 151 fns, 18 structs | 91 effectful]
 // effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -324,11 +324,11 @@ export namespace acr_h2 {
         const payload = al_sub(buf, 9n, al_wrap((9n + plen)));
         const rest = ((blen === al_wrap((9n + plen))) ? "" : al_sub(buf, al_wrap((9n + plen)), blen));
         const frame = makeH2frame(ftype, flags, sid, payload);
-        const __xar_t18_tmp890 = hp.validateH2Frame(frame);
-        if ((__xar_t18_tmp890 === null)) {
+        const __xar_t18_tmp917 = hp.validateH2Frame(frame);
+        if ((__xar_t18_tmp917 === null)) {
           return H2FrameOk(frame, rest);
         } else {
-          const verr = __xar_t18_tmp890;
+          const verr = __xar_t18_tmp917;
           return H2FrameErr(head(verr), tail(verr));
         }
       }
@@ -491,6 +491,75 @@ export namespace acr_h2 {
     return H2ActorTransport(rActor, wActor);
   }
 
+  /** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+  // local
+  /** @caps !actors */
+  function __acr_rt_pid_alive<M>(p: Pid<M>): boolean {
+    const _s = self();
+    if (al_eq(p, _s)) {
+      return true;
+    } else {
+      return pidp(p);
+    }
+  }
+
+  /** Clamp a millisecond timeout to [0, 86400000] so adding 5000 ms never overflows 61-bit fixnums. */
+  // local
+  function h2ClampTmo(ms: bigint): bigint {
+    if ((ms <= 0n)) {
+      return 0n;
+    } else if ((ms > 86400000n)) {
+      return 86400000n;
+    } else {
+      return ms;
+    }
+  }
+
+  /** Wait up to rem-ms for H2TrWriteRes from writer, fast-failing if writer exits (zero leaked monitors). */
+  // local
+  /** @caps !actors */
+  function trAwaitWrite(writer: Pid<H2TransportCmd>, slice: bigint, rem: bigint): bigint | null {
+    const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return cons(null, null);
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2TrWriteRes")) {
+          const from = __xar_m.from;
+          const wrote = __xar_m.wrote;
+          if (al_equal(from, writer)) {
+            return cons(true, wrote);
+          }
+        }
+        return null;
+      }
+    })();
+    if (al_truthy(head(got))) {
+      return tail(got);
+    } else if ((al_wrap((rem - w)) <= 0n)) {
+      return null;
+    } else if (al_truthy(__acr_rt_pid_alive(writer))) {
+      return trAwaitWrite(writer, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2TrWriteRes")) {
+          const from = __xar_m.from;
+          const wrote = __xar_m.wrote;
+          if (al_equal(from, writer)) {
+            return wrote;
+          }
+        }
+        return null;
+      }
+    }
+  }
+
   /** Perform one read on H2Transport tr; a negative timeout-ms waits indefinitely (idle connections). */
   // local
   /** @caps (!io !actors) */
@@ -503,54 +572,54 @@ export namespace acr_h2 {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2ActorTransport")) {
       const reader = __xar_m.reader;
       const _writer = __xar_m.writer;
-      const me = self();
-      send(reader, H2TrRead(me, maxBytes, timeoutMs));
-      if ((timeoutMs < 0n)) {
-        const __xar_msg = recv(); // recv-match
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2TrReadRes")) {
-          const from = __xar_msg.from;
-          const data = __xar_msg.data;
-          if (al_equal(from, reader)) {
-            return data;
-          }
-        }
-        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-          const p = head(tail(__xar_msg));
-          if (al_equal(p, reader)) {
-            return null;
-          }
-        }
+      if ((!al_truthy(__acr_rt_pid_alive(reader)))) {
         return null;
       } else {
-        const __xar_msg = recvTimeout(al_wrap((timeoutMs + 5000n))); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m_2 = __xar_msg[1];
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "H2TrReadRes")) {
-            const from = __xar_m_2.from;
-            const data = __xar_m_2.data;
+        send(reader, H2TrRead(self(), maxBytes, timeoutMs));
+        if ((timeoutMs < 0n)) {
+          const __xar_msg = recv(); // recv-match
+          if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2TrReadRes")) {
+            const from = __xar_msg.from;
+            const data = __xar_msg.data;
             if (al_equal(from, reader)) {
               return data;
             }
           }
-          if ((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null))))) {
-            const p = head(tail(__xar_m_2));
+          if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+            const p = head(tail(__xar_msg));
             if (al_equal(p, reader)) {
               return null;
             }
           }
           return null;
+        } else {
+          const __xar_msg = recvTimeout(al_wrap((h2ClampTmo(timeoutMs) + 5000n))); // recv-match
+          if (__xar_msg === null) {
+            return null;
+          } else {
+            const __xar_m_2 = __xar_msg[1];
+            if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "H2TrReadRes")) {
+              const from = __xar_m_2.from;
+              const data = __xar_m_2.data;
+              if (al_equal(from, reader)) {
+                return data;
+              }
+            }
+            if ((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null))))) {
+              const p = head(tail(__xar_m_2));
+              if (al_equal(p, reader)) {
+                return null;
+              }
+            }
+            return null;
+          }
         }
       }
     }
     return null;
   }
 
-  /**
-   * Monitor an actor-backed transport's read actor once per frame-reader actor, so a read actor that
-   * exits on close (before answering a pending read) wakes the indefinitely blocked reader.
-   */
+  /** Monitor an actor-backed transport's read actor so close wakes an indefinitely blocked frame reader. */
   // local
   /** @caps !actors */
   function transportWatch(tr: H2Transport): boolean {
@@ -564,7 +633,7 @@ export namespace acr_h2 {
     return null;
   }
 
-  /** Perform one write on H2Transport tr. */
+  /** Perform one write on H2Transport tr, fast-failing if an actor-backed writer already exited. */
   // local
   /** @caps (!io !actors) */
   function transportWrite(tr: H2Transport, data: string, timeoutMs: bigint): bigint | null {
@@ -576,21 +645,11 @@ export namespace acr_h2 {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2ActorTransport")) {
       const _reader = __xar_m.reader;
       const writer = __xar_m.writer;
-      const me = self();
-      send(writer, H2TrWrite(me, data, timeoutMs));
-      const __xar_msg = recvTimeout(al_wrap((hp.fxMax(timeoutMs, 0n) + 5000n))); // recv-match
-      if (__xar_msg === null) {
+      if ((!al_truthy(__acr_rt_pid_alive(writer)))) {
         return null;
       } else {
-        const __xar_m_2 = __xar_msg[1];
-        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "H2TrWriteRes")) {
-          const from = __xar_m_2.from;
-          const wrote = __xar_m_2.wrote;
-          if (al_equal(from, writer)) {
-            return wrote;
-          }
-        }
-        return null;
+        send(writer, H2TrWrite(self(), data, timeoutMs));
+        return trAwaitWrite(writer, 25n, al_wrap((h2ClampTmo(timeoutMs) + 5000n)));
       }
     }
     return null;
@@ -648,11 +707,11 @@ export namespace acr_h2 {
     if ((n === 0n)) {
       return true;
     } else {
-      const __xar_t18_tmp890 = transportWrite(tr, data, timeoutMs);
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = transportWrite(tr, data, timeoutMs);
+      if ((__xar_t18_tmp917 === null)) {
         return null;
       } else {
-        const wrote = __xar_t18_tmp890;
+        const wrote = __xar_t18_tmp917;
         if ((wrote <= 0n)) {
           return null;
         } else if ((wrote >= n)) {
@@ -668,11 +727,11 @@ export namespace acr_h2 {
   // local
   /** @caps (!io !actors) */
   function transportReadMore(tr: H2Transport, rem: bigint, timeoutMs: bigint, chunks: readonly string[]): H2exactres {
-    const __xar_t18_tmp890 = transportRead(tr, hp.fxMax(4096n, rem), timeoutMs);
-    if ((__xar_t18_tmp890 === null)) {
+    const __xar_t18_tmp917 = transportRead(tr, hp.fxMax(4096n, rem), timeoutMs);
+    if ((__xar_t18_tmp917 === null)) {
       return h2exacteof();
     } else {
-      const chunk = __xar_t18_tmp890;
+      const chunk = __xar_t18_tmp917;
       const n = al_len(chunk);
       if ((n === 0n)) {
         return h2exacteof();
@@ -711,16 +770,16 @@ export namespace acr_h2 {
 
   /** Return the :method string from an HTTP/2 request record. */
   export function acrH2ReqMethod(req: H2ReqMap): string {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":method")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":method")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":method")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":method")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const m = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const m = __xar_t18_tmp919;
       return m;
     } else {
       throw new Error("Match failure");
@@ -729,16 +788,16 @@ export namespace acr_h2 {
 
   /** Return the :path string from an HTTP/2 request record. */
   export function acrH2ReqPath(req: H2ReqMap): string {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":path")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":path")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":path")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":path")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const p = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const p = __xar_t18_tmp919;
       return p;
     } else {
       throw new Error("Match failure");
@@ -747,16 +806,16 @@ export namespace acr_h2 {
 
   /** Return the :scheme string from an HTTP/2 request record. */
   export function acrH2ReqScheme(req: H2ReqMap): string {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":scheme")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":scheme")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":scheme")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":scheme")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const s = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const s = __xar_t18_tmp919;
       return s;
     } else {
       throw new Error("Match failure");
@@ -765,16 +824,16 @@ export namespace acr_h2 {
 
   /** Return the :authority string from an HTTP/2 request record. */
   export function acrH2ReqAuthority(req: H2ReqMap): string {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":authority")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":authority")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":authority")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":authority")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const a = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const a = __xar_t18_tmp919;
       return a;
     } else {
       throw new Error("Match failure");
@@ -783,16 +842,16 @@ export namespace acr_h2 {
 
   /** Return the :headers map from an HTTP/2 request record. */
   export function acrH2ReqHeaders(req: H2ReqMap): ReadonlyMap<string, string> {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":headers")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":headers")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const h = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const h = __xar_t18_tmp919;
       return h;
     } else {
       throw new Error("Match failure");
@@ -801,16 +860,16 @@ export namespace acr_h2 {
 
   /** Return the :body string from an HTTP/2 request record. */
   export function acrH2ReqBody(req: H2ReqMap): string {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":body")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":body")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":body")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":body")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const b = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const b = __xar_t18_tmp919;
       return b;
     } else {
       throw new Error("Match failure");
@@ -819,16 +878,16 @@ export namespace acr_h2 {
 
   /** Return the :status code from an HTTP/2 response record. */
   export function acrH2RespStatus(resp: H2RespMap): bigint {
-    const __xar_t18_tmp890 = resp;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":status")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":status")) : true)
+    const __xar_t18_tmp917 = resp;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":status")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":status")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const s = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const s = __xar_t18_tmp919;
       return s;
     } else {
       throw new Error("Match failure");
@@ -837,16 +896,16 @@ export namespace acr_h2 {
 
   /** Return the :headers map from an HTTP/2 response record. */
   export function acrH2RespHeaders(resp: H2RespMap): ReadonlyMap<string, string> {
-    const __xar_t18_tmp890 = resp;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":headers")) : true)
+    const __xar_t18_tmp917 = resp;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":headers")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const h = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const h = __xar_t18_tmp919;
       return h;
     } else {
       throw new Error("Match failure");
@@ -855,16 +914,16 @@ export namespace acr_h2 {
 
   /** Return the :body string from an HTTP/2 response record. */
   export function acrH2RespBody(resp: H2RespMap): string {
-    const __xar_t18_tmp890 = resp;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":body")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":body")) : true)
+    const __xar_t18_tmp917 = resp;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":body")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":body")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const b = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const b = __xar_t18_tmp919;
       return b;
     } else {
       throw new Error("Match failure");
@@ -873,16 +932,16 @@ export namespace acr_h2 {
 
   /** Return the request trailer fields (kept apart from :headers so trailers never override them). */
   export function acrH2ReqTrailers(req: H2ReqMap): ReadonlyMap<string, string> {
-    const __xar_t18_tmp890 = req;
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":trailers")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":trailers")) : true)
+    const __xar_t18_tmp917 = req;
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":trailers")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":trailers")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp891) && al_truthy(__xar_t18_tmp893))) {
-      const tr = __xar_t18_tmp892;
+    if ((al_truthy(__xar_t18_tmp918) && al_truthy(__xar_t18_tmp920))) {
+      const tr = __xar_t18_tmp919;
       return tr;
     } else {
       throw new Error("Match failure");
@@ -992,36 +1051,36 @@ export namespace acr_h2 {
       const ev = head(evs);
       if ((ev < 0n)) {
         {
-          const __xar_t18_tmp890 = so;
-          if ((__xar_t18_tmp890 === null)) {
+          const __xar_t18_tmp917 = so;
+          if ((__xar_t18_tmp917 === null)) {
             null;
           } else {
-            const s = __xar_t18_tmp890;
+            const s = __xar_t18_tmp917;
             send(s, h2srvctlack());
           }
         }
-        const __xar_t18_tmp890 = co;
-        if ((__xar_t18_tmp890 === null)) {
+        const __xar_t18_tmp917 = co;
+        if ((__xar_t18_tmp917 === null)) {
           null;
         } else {
-          const c = __xar_t18_tmp890;
+          const c = __xar_t18_tmp917;
           send(c, H2CliCtlAck());
         }
       } else {
         {
-          const __xar_t18_tmp890 = so;
-          if ((__xar_t18_tmp890 === null)) {
+          const __xar_t18_tmp917 = so;
+          if ((__xar_t18_tmp917 === null)) {
             null;
           } else {
-            const s = __xar_t18_tmp890;
+            const s = __xar_t18_tmp917;
             send(s, h2srvwriterev(al_wrap(al_div(ev, 2n)), (ev & 1n)));
           }
         }
-        const __xar_t18_tmp890 = co;
-        if ((__xar_t18_tmp890 === null)) {
+        const __xar_t18_tmp917 = co;
+        if ((__xar_t18_tmp917 === null)) {
           null;
         } else {
-          const c = __xar_t18_tmp890;
+          const c = __xar_t18_tmp917;
           send(c, H2CliWriterEv(al_wrap(al_div(ev, 2n)), (ev & 1n)));
         }
       }
@@ -1437,11 +1496,11 @@ export namespace acr_h2 {
         }
         if (false) {
           const frame = makeH2frame(ftype, flags, sid, payload);
-          const __xar_t18_tmp890 = hp.validateH2Frame(frame);
-          if ((__xar_t18_tmp890 === null)) {
+          const __xar_t18_tmp917 = hp.validateH2Frame(frame);
+          if ((__xar_t18_tmp917 === null)) {
             return makeReadframeres(sym("ok"), frame, 0n, "", buf2);
           } else {
-            const verr = __xar_t18_tmp890;
+            const verr = __xar_t18_tmp917;
             return makeReadframeres(sym("err"), null, head(verr), tail(verr), "");
           }
         }
@@ -1514,32 +1573,32 @@ export namespace acr_h2 {
   // local
   /** @caps (!io !actors !e) */
   function srvWorkerRun(handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: bigint, req: H2ReqMap): boolean {
-    const __xar_t18_tmp890 = handler(req);
-    const __xar_t18_tmp891 = (__xar_t18_tmp890 instanceof Map);
-    const __xar_t18_tmp892 = (al_truthy(__xar_t18_tmp891) ? ((__xar_t18_tmp890).get(sym(":status")) ?? null) : null);
-    const __xar_t18_tmp893 = (
-      al_truthy(__xar_t18_tmp891)
-        ? ((__xar_t18_tmp892 === null) ? (__xar_t18_tmp890).has(sym(":status")) : true)
+    const __xar_t18_tmp917 = handler(req);
+    const __xar_t18_tmp918 = (__xar_t18_tmp917 instanceof Map);
+    const __xar_t18_tmp919 = (al_truthy(__xar_t18_tmp918) ? ((__xar_t18_tmp917).get(sym(":status")) ?? null) : null);
+    const __xar_t18_tmp920 = (
+      al_truthy(__xar_t18_tmp918)
+        ? ((__xar_t18_tmp919 === null) ? (__xar_t18_tmp917).has(sym(":status")) : true)
         : null
     );
-    const __xar_t18_tmp894 = (al_truthy(__xar_t18_tmp891) ? __xar_t18_tmp893 : null);
-    const __xar_t18_tmp895 = (al_truthy(__xar_t18_tmp894) ? ((__xar_t18_tmp890).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp896 = (
-      al_truthy(__xar_t18_tmp894)
-        ? ((__xar_t18_tmp895 === null) ? (__xar_t18_tmp890).has(sym(":headers")) : true)
+    const __xar_t18_tmp921 = (al_truthy(__xar_t18_tmp918) ? __xar_t18_tmp920 : null);
+    const __xar_t18_tmp922 = (al_truthy(__xar_t18_tmp921) ? ((__xar_t18_tmp917).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp923 = (
+      al_truthy(__xar_t18_tmp921)
+        ? ((__xar_t18_tmp922 === null) ? (__xar_t18_tmp917).has(sym(":headers")) : true)
         : null
     );
-    const __xar_t18_tmp897 = (al_truthy(__xar_t18_tmp894) ? __xar_t18_tmp896 : null);
-    const __xar_t18_tmp898 = (al_truthy(__xar_t18_tmp897) ? ((__xar_t18_tmp890).get(sym(":body")) ?? null) : null);
-    const __xar_t18_tmp899 = (
-      al_truthy(__xar_t18_tmp897)
-        ? ((__xar_t18_tmp898 === null) ? (__xar_t18_tmp890).has(sym(":body")) : true)
+    const __xar_t18_tmp924 = (al_truthy(__xar_t18_tmp921) ? __xar_t18_tmp923 : null);
+    const __xar_t18_tmp925 = (al_truthy(__xar_t18_tmp924) ? ((__xar_t18_tmp917).get(sym(":body")) ?? null) : null);
+    const __xar_t18_tmp926 = (
+      al_truthy(__xar_t18_tmp924)
+        ? ((__xar_t18_tmp925 === null) ? (__xar_t18_tmp917).has(sym(":body")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp897) && al_truthy(__xar_t18_tmp899))) {
-      const status = __xar_t18_tmp892;
-      const hdrs = __xar_t18_tmp895;
-      const body = __xar_t18_tmp898;
+    if ((al_truthy(__xar_t18_tmp924) && al_truthy(__xar_t18_tmp926))) {
+      const status = __xar_t18_tmp919;
+      const hdrs = __xar_t18_tmp922;
+      const body = __xar_t18_tmp925;
       send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)));
       srvSendResp(writer, sid, status, hdrs, body);
       return true;
@@ -1614,11 +1673,11 @@ export namespace acr_h2 {
   /** @caps (!io !actors !e) */
   function srvDispatch(ss: H2srvstate, sid: bigint, method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, trailers: ReadonlyMap<string, string>, body: string, handler: ((a0: H2ReqMap) => H2RespMap)): H2srvstate {
     const w = (() => {
-      const __xar_t18_tmp890 = srvWorkerTake(ss);
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = srvWorkerTake(ss);
+      if ((__xar_t18_tmp917 === null)) {
         return spawnSrvWorker(handler, h2srvstateWriter(ss));
       } else {
-        const pooled = __xar_t18_tmp890;
+        const pooled = __xar_t18_tmp917;
         return pooled;
       }
     })();
@@ -1965,22 +2024,22 @@ export namespace acr_h2 {
       return sym("proto-err");
     }
     if (false) {
-      const __xar_t18_tmp890 = srvCheckWriterFlood(srvApplyWriterEv(ss, sid, kind));
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = srvCheckWriterFlood(srvApplyWriterEv(ss, sid, kind));
+      if ((__xar_t18_tmp917 === null)) {
         srvStopWorkers(ss);
         return sym("closed");
       } else {
-        const r = __xar_t18_tmp890;
+        const r = __xar_t18_tmp917;
         return h2SrvCoordLoop(r, tr, handler);
       }
     }
     if (false) {
-      const __xar_t18_tmp890 = srvCheckWriterFlood(srvApplyWriterEvs(ss, evs));
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = srvCheckWriterFlood(srvApplyWriterEvs(ss, evs));
+      if ((__xar_t18_tmp917 === null)) {
         srvStopWorkers(ss);
         return sym("closed");
       } else {
-        const r = __xar_t18_tmp890;
+        const r = __xar_t18_tmp917;
         return h2SrvCoordLoop(r, tr, handler);
       }
     }
@@ -2000,12 +2059,12 @@ export namespace acr_h2 {
       return h2SrvCoordLoop(srvWorkerIdleExit(ss, w), tr, handler);
     }
     if (false) {
-      const __xar_t18_tmp890 = srvOnFrame(ss, frame, handler);
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = srvOnFrame(ss, frame, handler);
+      if ((__xar_t18_tmp917 === null)) {
         srvStopWorkers(ss);
         return sym("closed");
       } else {
-        const r = __xar_t18_tmp890;
+        const r = __xar_t18_tmp917;
         return h2SrvCoordLoop(srvGrantCredit(r), tr, handler);
       }
     }
@@ -2144,11 +2203,11 @@ export namespace acr_h2 {
   /** Start a multiplexed HTTP/2 (h2c) server with explicit max request body and max concurrent streams. */
   /** @caps (!io !actors !e) */
   export function acrH2StartOpts(port: bigint, handler: ((a0: H2ReqMap) => H2RespMap), maxBody: bigint, maxStreams: bigint): H2Server | null {
-    const __xar_t18_tmp890 = net.acrTcpListenOpt(port);
-    if ((__xar_t18_tmp890 === null)) {
+    const __xar_t18_tmp917 = net.acrTcpListenOpt(port);
+    if ((__xar_t18_tmp917 === null)) {
       return null;
     } else {
-      const lp = __xar_t18_tmp890;
+      const lp = __xar_t18_tmp917;
       const lfd = head(lp);
       const bport = tail(lp);
       const mgr = spawn(
@@ -2244,11 +2303,11 @@ export namespace acr_h2 {
     } else {
       const w = (waiters.get(head(ks)) ?? null);
       {
-        const __xar_t18_tmp890 = h2pingwaitReplyTo(w);
-        if ((__xar_t18_tmp890 === null)) {
+        const __xar_t18_tmp917 = h2pingwaitReplyTo(w);
+        if ((__xar_t18_tmp917 === null)) {
           null;
         } else {
-          const rt = __xar_t18_tmp890;
+          const rt = __xar_t18_tmp917;
           send(rt, H2PingAns(cself, h2pingwaitToken(w), null));
         }
       }
@@ -2317,11 +2376,11 @@ export namespace acr_h2 {
   // local
   /** @caps !actors */
   function cliSendCtl(cs: H2CliState, wire: string): H2CliState | null {
-    const __xar_t18_tmp890 = cliCtlReserve(cs);
-    if ((__xar_t18_tmp890 === null)) {
+    const __xar_t18_tmp917 = cliCtlReserve(cs);
+    if ((__xar_t18_tmp917 === null)) {
       return null;
     } else {
-      const res = __xar_t18_tmp890;
+      const res = __xar_t18_tmp917;
       return cliCtlEmit(res, wire);
     }
   }
@@ -2640,11 +2699,11 @@ export namespace acr_h2 {
     if ((!al_truthy(hp.h2settingsvalsOk(sv)))) {
       return cliFatal(cs, hp.h2settingsvalsErrCode(sv), "invalid peer SETTINGS");
     } else {
-      const __xar_t18_tmp890 = cliCtlReserve(cs);
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = cliCtlReserve(cs);
+      if ((__xar_t18_tmp917 === null)) {
         return null;
       } else {
-        const acked = __xar_t18_tmp890;
+        const acked = __xar_t18_tmp917;
         const writer = h2clistateWriter(acked);
         send(
           writer,
@@ -2719,11 +2778,11 @@ export namespace acr_h2 {
     } else {
       const w = (pings.get(payload) ?? null);
       {
-        const __xar_t18_tmp890 = h2pingwaitReplyTo(w);
-        if ((__xar_t18_tmp890 === null)) {
+        const __xar_t18_tmp917 = h2pingwaitReplyTo(w);
+        if ((__xar_t18_tmp917 === null)) {
           null;
         } else {
-          const rt = __xar_t18_tmp890;
+          const rt = __xar_t18_tmp917;
           send(rt, H2PingAns(self(), h2pingwaitToken(w), payload));
         }
       }
@@ -3004,11 +3063,11 @@ export namespace acr_h2 {
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "H2CliInFrame")) {
       const frame = __xar_msg.frame;
-      const __xar_t18_tmp890 = cliOnFrame(cs, frame);
-      if ((__xar_t18_tmp890 === null)) {
+      const __xar_t18_tmp917 = cliOnFrame(cs, frame);
+      if ((__xar_t18_tmp917 === null)) {
         return sym("closed");
       } else {
-        const r = __xar_t18_tmp890;
+        const r = __xar_t18_tmp917;
         return h2CliCoordLoop(cliGrantCredit(r));
       }
     }
@@ -3100,11 +3159,11 @@ export namespace acr_h2 {
   /** Connect a cleartext HTTP/2 (h2c) client to host:port with an explicit response body bound. */
   /** @caps (!io !actors) */
   export function acrH2ConnectOpts(host: string, port: bigint, maxBody: bigint): H2Client | null {
-    const __xar_t18_tmp890 = net.acrTcpConnectOpt(host, port, 10000n);
-    if ((__xar_t18_tmp890 === null)) {
+    const __xar_t18_tmp917 = net.acrTcpConnectOpt(host, port, 10000n);
+    if ((__xar_t18_tmp917 === null)) {
       return null;
     } else {
-      const fd = __xar_t18_tmp890;
+      const fd = __xar_t18_tmp917;
       return acrH2ConnectTransportOpts(acrH2TcpTransport(fd), (host + ":" + al_str(port)), "http", maxBody);
     }
   }
@@ -3115,55 +3174,51 @@ export namespace acr_h2 {
     return acrH2ConnectOpts(host, port, acrH2DefaultMaxBody());
   }
 
-  /**
-   * Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
-   * assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
-   */
+  /** Emit one liveness-sliced coordinator await helper (zero leaked monitors, drains final reply on exit). */
+  // macro
+  export function defH2CoordAwait(name: unknown, extraParams: unknown, extraArgs: unknown, retTy: unknown, pat: unknown, guard: unknown, okExpr: unknown, deadExpr: unknown, tmoExpr: unknown): unknown {
+    return [sym("def-"), name, [[sym("coord"), [sym("pid"), sym("h2clientcmd")]], ...extraParams, [sym("slice"), sym("i64")], [sym("rem"), sym("i64")]], sym("->"), retTy, sym("!actors"), [sym("let*"), [[sym("w"), [sym("cond"), [[sym("fx<="), sym("rem"), 0n], 0n], [[sym("fx<"), sym("rem"), sym("slice")], sym("rem")], [true, sym("slice")]]], [sym("got"), [sym("recv-match"), [pat, sym(":when"), guard, [sym("cons"), true, okExpr]], [[sym(":after"), sym("w")], [sym("cons"), null, tmoExpr]]]]], [sym("cond"), [[sym("car"), sym("got")], [sym("cdr"), sym("got")]], [[sym("fx<="), [sym("fx-"), sym("rem"), sym("w")], 0n], tmoExpr], [[sym("__acr_rt_pid_alive"), sym("coord")], [name, sym("coord"), ...extraArgs, [sym("if"), [sym("fx<"), sym("slice"), 250n], [sym("fx*"), sym("slice"), 2n], 500n], [sym("fx-"), sym("rem"), sym("w")]]], [true, [sym("recv-match"), [pat, sym(":when"), guard, okExpr], [[sym(":after"), 0n], deadExpr]]]]]];
+  }
+
+  defH2CoordAwait(h2AwaitStarted, null, null, i64, H2StreamStarted(from, s), al_equal(from, coord), s, -1n, -1n);
+
+  defH2CoordAwait(h2AwaitDone, sid(i64)(), sid(), h2result, H2StreamDone(from, rsid, res), (al_equal(from, coord) && al_bool((rsid === sid))), res, H2Err("connection closed"), H2Err("request timeout"));
+
+  defH2CoordAwait(h2AwaitReset, null, null, bool, H2ResetAns(from, ok), al_equal(from, coord), ok, null, null);
+
+  defH2CoordAwait(h2AwaitPingTok, null, null, i64, H2PingStarted(from, tk), al_equal(from, coord), tk, -1n, -1n);
+
+  defH2CoordAwait(h2AwaitPingAns, tok(i64)(), tok(), P(str), H2PingAns(from, tk, ans), (al_equal(from, coord) && al_bool((tk === tok))), ans, null, null);
+
+  /** Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle (sid -1 if closed/timeout). */
   /** @caps !actors */
   export function acrH2RequestAsync(client: H2Client, method: string, path: string, headers: ReadonlyMap<string, string>, body: string): H2StreamHandle {
     return acrH2RequestAsyncWithin(client, method, path, headers, body, 10000n);
   }
 
-  /**
-   * acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
-   * it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
-   * call it from a short-lived actor when that matters.
-   */
+  /** acr-h2-request-async waiting at most admit-ms for the stream ID; fast-fails immediately when coord is dead. */
   /** @caps !actors */
   export function acrH2RequestAsyncWithin(client: H2Client, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, admitMs: bigint): H2StreamHandle {
-    const me = self();
     const coord = h2clientCoord(client);
-    send(coord, H2CliReq(me, method, path, headers, body));
-    const sid = (() => {
-      const __xar_msg = recvTimeout(hp.fxMax(admitMs, 0n)); // recv-match
-      if (__xar_msg === null) {
-        return -1n;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2StreamStarted")) {
-          const from = __xar_m.from;
-          const s = __xar_m.sid;
-          if (al_equal(from, coord)) {
-            return s;
-          }
-        }
-        return null;
-      }
-    })();
-    return makeH2streamhandle(sid, coord);
+    if ((!al_truthy(__acr_rt_pid_alive(coord)))) {
+      return makeH2streamhandle(-1n, coord);
+    } else {
+      send(coord, H2CliReq(self(), method, path, headers, body));
+      return makeH2streamhandle(h2AwaitStarted(coord, 25n, hp.fxMax(admitMs, 0n)), coord);
+    }
   }
 
-  /** Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete (the handle stays usable). */
+  /** Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete, fast-failing if coord dies. */
   /** @caps !actors */
   export function acrH2Await(handle: H2StreamHandle, timeoutMs: bigint): H2Result {
     const sid = h2streamhandleStreamId(handle);
     const coord = h2streamhandleCoord(handle);
     if ((sid < 0n)) {
       return H2Err("stream failed to start");
-    } else {
-      const __xar_msg = recvTimeout(timeoutMs); // recv-match
+    } else if ((!al_truthy(__acr_rt_pid_alive(coord)))) {
+      const __xar_msg = recvTimeout(0n); // recv-match
       if (__xar_msg === null) {
-        return H2Err("request timeout");
+        return H2Err("connection closed");
       } else {
         const __xar_m = __xar_msg[1];
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2StreamDone")) {
@@ -3176,13 +3231,12 @@ export namespace acr_h2 {
         }
         return null;
       }
+    } else {
+      return h2AwaitDone(coord, sid, 25n, hp.fxMax(timeoutMs, 0n));
     }
   }
 
-  /**
-   * Perform a synchronous request with a deadline; on timeout the stream is cancelled (RST_STREAM
-   * CANCEL or dequeued) so no orphaned stream state remains.
-   */
+  /** Perform a synchronous request with a deadline; on timeout the stream is cancelled (RST_STREAM CANCEL or dequeued). */
   /** @caps !actors */
   export function acrH2RequestTimeout(client: H2Client, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, timeoutMs: bigint): H2Result {
     const h = acrH2RequestAsync(client, method, path, headers, body);
@@ -3204,137 +3258,91 @@ export namespace acr_h2 {
     return acrH2RequestTimeout(client, method, path, headers, body, 30000n);
   }
 
-  /**
-   * Cancel an active or queued client stream (RST_STREAM err-code, e.g. 8 for CANCEL, when open);
-   * returns nil for unknown or already finished streams.
-   */
+  /** Cancel an active or queued client stream (RST_STREAM err-code); fast-fails immediately if coord is dead. */
   /** @caps !actors */
   export function acrH2ResetStream(client: H2Client, streamId: bigint, errCode: bigint): boolean {
-    const me = self();
     const coord = h2clientCoord(client);
-    send(coord, H2CliReset(me, streamId, errCode));
-    const __xar_msg = recvTimeout(5000n); // recv-match
-    if (__xar_msg === null) {
+    if ((!al_truthy(__acr_rt_pid_alive(coord)))) {
       return null;
     } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2ResetAns")) {
-        const from = __xar_m.from;
-        const ok = __xar_m.ok;
-        if (al_equal(from, coord)) {
-          return ok;
-        }
-      }
-      return null;
+      send(coord, H2CliReset(self(), streamId, errCode));
+      return h2AwaitReset(coord, 25n, 5000n);
     }
   }
 
-  /**
-   * Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
-   * answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
-   */
+  /** Cancel a client stream like acr-h2-reset-stream with CANCEL (8) without waiting for an answer. */
   /** @caps !actors */
   export function acrH2CancelStream(client: H2Client, streamId: bigint): boolean {
     send(h2clientCoord(client), H2CliCancel(streamId));
     return true;
   }
 
-  /**
-   * Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-   * nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
-   * table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
-   * payloads when keepalives may time out.
-   */
+  /** Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; fast-fails if coord died. */
   /** @caps !actors */
   export function acrH2Ping(client: H2Client, opaque8: string, timeoutMs: bigint): string | null {
-    if ((!(al_len(opaque8) === 8n))) {
+    const coord = h2clientCoord(client);
+    if (((!(al_len(opaque8) === 8n)) || (!al_truthy(__acr_rt_pid_alive(coord))))) {
       return null;
     } else {
-      const me = self();
-      const coord = h2clientCoord(client);
-      send(coord, H2CliPing(me, opaque8));
-      const tok = (() => {
-        const __xar_msg = recvTimeout(5000n); // recv-match
-        if (__xar_msg === null) {
-          return -1n;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2PingStarted")) {
-            const from = __xar_m.from;
-            const tk = __xar_m.token;
-            if (al_equal(from, coord)) {
-              return tk;
-            }
-          }
-          return null;
-        }
-      })();
+      send(coord, H2CliPing(self(), opaque8));
+      const tok = h2AwaitPingTok(coord, 25n, 5000n);
       if ((tok < 0n)) {
         return null;
       } else {
-        const __xar_msg = recvTimeout(timeoutMs); // recv-match
-        if (__xar_msg === null) {
+        const ans = h2AwaitPingAns(coord, tok, 25n, hp.fxMax(timeoutMs, 0n));
+        if ((ans === null)) {
           send(coord, H2CliPingCancel(tok));
           return null;
         } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2PingAns")) {
-            const from = __xar_m.from;
-            const tk = __xar_m.token;
-            const ans = __xar_m.opaque;
-            if ((al_equal(from, coord) && (tk === tok))) {
-              return ans;
-            }
-          }
-          return null;
+          return ans;
         }
       }
     }
   }
 
-  /**
-   * Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
-   * returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
-   * answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
-   */
+  /** Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport. */
   /** @caps !actors */
   export function acrH2Close(client: H2Client): boolean {
     const me = self();
     const coord = h2clientCoord(client);
-    monitor(coord);
-    send(coord, H2CliClose(me));
-    const __xar_msg = recvTimeout(5000n); // recv-match
-    if (__xar_msg === null) {
+    if ((!al_truthy(__acr_rt_pid_alive(coord)))) {
       return null;
     } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2CloseAns")) {
-        const from = __xar_m.from;
-        const ok = __xar_m.ok;
-        if (al_equal(from, coord)) {
-          {
-            const __xar_msg_2 = recvTimeout(5000n); // recv-match
-            if (__xar_msg_2 === null) {
-              null;
-            } else {
-              const __xar_m_2 = __xar_msg_2[1];
-              if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
-                ((p) => al_equal(p, coord))(head(tail(__xar_m_2))))) {
-                const p = head(tail(__xar_m_2));
-                true;
+      monitor(coord);
+      send(coord, H2CliClose(me));
+      const __xar_msg = recvTimeout(5000n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H2CloseAns")) {
+          const from = __xar_m.from;
+          const ok = __xar_m.ok;
+          if (al_equal(from, coord)) {
+            {
+              const __xar_msg_2 = recvTimeout(5000n); // recv-match
+              if (__xar_msg_2 === null) {
+                null;
+              } else {
+                const __xar_m_2 = __xar_msg_2[1];
+                if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                  ((p) => al_equal(p, coord))(head(tail(__xar_m_2))))) {
+                  const p = head(tail(__xar_m_2));
+                  true;
+                }
               }
             }
+            return ok;
           }
-          return ok;
         }
-      }
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-        const p = head(tail(__xar_m));
-        if (al_equal(p, coord)) {
-          return null;
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, coord)) {
+            return null;
+          }
         }
+        return null;
       }
-      return null;
     }
   }
 

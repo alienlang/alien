@@ -386,13 +386,19 @@
                   "3-operator r - f coverage hull preserves true time under 1 faulty overlapping interval" ok)))
     ok))
 
+;; Build n distinct Roughtime tag-value pairs in descending tag order to stress rt-insert-sorted in O(1) stack.
+(def- mk-rt-tag-list ((n i64) (acc (list tmd/RtTagVal))) -> (list tmd/RtTagVal)
+  (if (fx<= n 0) acc (mk-rt-tag-list (fx- n 1) (cons (tmd/make-rttagval n "abcd") acc))))
+
 ;; CLI entry point running all AlienNet v2 HW-HAL link & Roughtime timed tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
          (ok (and (test-hal-link-qual-and-tx) ok))
          (ok (and (test-ifc-allowlist-latch-and-retries) ok))
          (ok (and (test-hal-path-a-recovery) ok))
-         (ok (and (test-timed-roughtime) ok)))
+         (ok (and (test-timed-roughtime) ok))
+         (ok (chk (res/ok-p (tmd/timed-encode-msg (mk-rt-tag-list 4000 nil)))
+                  "timed-encode-msg sorts 4000 tags in O(1) stack" ok)))
     (if ok
       (progn
         (print "[PASS] run_os_net_hal_link_test: all AlienNet v2 HW-HAL & Roughtime tests passed (4 groups)")

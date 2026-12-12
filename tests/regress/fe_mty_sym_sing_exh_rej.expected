@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in f: non-exhaustive match on sym: missing sym

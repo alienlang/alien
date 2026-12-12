@@ -5,8 +5,9 @@
 ;;; 2. Runs that are unsorted, hold duplicates, overlap the tree or reuse a tree key fall back to ord-insert per key.
 ;;; 3. One-key runs (right-spine append) and empty-tree builds match ord-insert, including the fallback cases.
 ;;; 4. Range scans over appended trees match scans over the inserted reference trees.
-;;; 5. db.store/db-ordered-index-from-ints (pack + single-loop shellsort + balanced build) holds exactly the keys
-;;;    repeated ord-insert holds, as a valid AVL tree, for pseudo-random unsorted lanes of 0..257 rows.
+;;; 5. db.store/db-ordered-index-from-ints (pack + in-place heapsort + balanced build) holds exactly the keys
+;;;    repeated ord-insert holds, as a valid AVL tree, for pseudo-random unsorted lanes of 0..257 rows, and stays
+;;;    O(N log N) on the power-of-two Shellsort-adversarial odd/even pattern (n=32,768).
 
 (import db.btree :as bt)
 (import db.types :as dt)
@@ -136,9 +137,43 @@
     (let ((lanes (rand-lanes (i64-vec-make n 0) (i64-vec-make n 0) 0 n (fx+ n 17) (bt/ord-empty))))
       (and (same-tree (st/db-ordered-index-from-ints (at lanes 0) (at lanes 1)) (at lanes 2)) (ints-ok (fx+ n 3))))))
 
+;; Fill vals[i..n) and pks[i..n) with the halving-gap Shellsort worst-case pattern:
+;; small keys 0..(n/2 - 1) at odd positions, large keys (n/2)..(n - 1) at even positions.
+(def- fill-odd-even ((vals !i64-vec) (pks !i64-vec) (i i64) (n i64) (half i64)) -> (pair i64-vec i64-vec)
+  (if (fx>= i n)
+    (cons vals pks)
+    (let* ((k (if (fx= (fxand i 1) 1) (fxshr i 1) (fx+ half (fxshr i 1)))))
+      (fill-odd-even (i64-vec-set vals i k) (i64-vec-set pks i k) (fx+ i 1) n half))))
+
+;; Verify ks contains the exact ascending sequence (0, 0), (1, 1), ..., (n - 1, n - 1).
+(def- exact-iota-keys-p ((ks (list bt/OrdKey)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (null ks))
+    ((null ks) nil)
+    (t
+     (let* ((k (car ks))
+            (v (match (bt/ordkey-val k) ((dt/DbInt x) x) (_ -1))))
+       (and (fx= v i) (fx= (bt/ordkey-pk k) i) (exact-iota-keys-p (cdr ks) (fx+ i 1) n))))))
+
+;; Exercise the power-of-two odd/even pattern (n=32,768) to guard against O(N^2) sort regressions.
+(def- test-adversarial-sort () -> bool !io
+  (let* ((n 32768)
+         (pr (fill-odd-even (i64-vec-make n 0) (i64-vec-make n 0) 0 n (fxshr n 1)))
+         (t0 (sys-time-ns))
+         (tr (st/db-ordered-index-from-ints (car pr) (cdr pr)))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (sorted-ok (and (fx>= (valid-height tr nil nil) 0)
+                         (fx= (bt/ord-size tr) n)
+                         (exact-iota-keys-p (bt/ord-to-list tr) 0 n)))
+         (fast-ok (fx< elapsed-ms 2000)))
+    (chk (cat "db-ordered-index-from-ints adversarial odd/even n=32768 exact & O(N log N) ("
+              (str elapsed-ms) " ms)")
+         (and sorted-ok fast-ok))))
+
 ;; The bulk integer index sort agrees with per-key inserts on unsorted input and keeps (value, pk) tie order.
 (def- test-from-ints () -> bool !io
-  (chk "db-ordered-index-from-ints equals repeated ord-insert on shuffled lanes 0..257" (ints-ok 0)))
+  (and (chk "db-ordered-index-from-ints equals repeated ord-insert on shuffled lanes 0..257" (ints-ok 0))
+       (test-adversarial-sort)))
 
 ;; Deterministic lite fixture generators stay in range without 61-bit signed fixnum wrap on large IDs.
 (def- test-lite-gen-code () -> bool !io

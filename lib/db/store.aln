@@ -218,6 +218,30 @@
                          (idx2 (if (fx= (len bucket) 0) (del idx kstr) (put idx kstr bucket))))
                     (unindex-row-loop schema (cdr idxs) row (put hmap iname idx2) omap))))))))))
 
+  ;; Insert one row's entries into all declared hash and ordered secondary indexes using precomputed column positions.
+  (def- index-row-icols-loop ((icols (list (pair dbt/IndexDef i64))) (row dbt/DbRow)
+                              (hmap (map str (map str (map i64 bool))))
+                              (omap (map str bt/OrdTree)))
+      -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
+    (if (null icols)
+      (cons hmap omap)
+      (let* ((entry (car icols))
+             (ix (car entry))
+             (pos (cdr entry))
+             (iname (dbt/indexdef-name ix))
+             (val (vals-at-or-null (dbt/dbrow-vals row) pos))
+             (pk (dbt/dbrow-pk row)))
+        (if (dbt/indexdef-ordered ix)
+          (let* ((t0 (get omap iname))
+                 (tree (if (null t0) (bt/ord-empty) t0)))
+            (index-row-icols-loop (cdr icols) row hmap (put omap iname (bt/ord-insert tree val pk))))
+          (let* ((kstr (dbt/dbval-key-str val))
+                 (idx0 (get hmap iname))
+                 (idx (if (null idx0) (map) idx0))
+                 (b0 (get idx kstr))
+                 (bucket (put (if (null b0) (map) b0) pk t)))
+            (index-row-icols-loop (cdr icols) row (put hmap iname (put idx kstr bucket)) omap))))))
+
   ;; Insert one row's entries into all declared hash and ordered secondary indexes.
   (def- index-row-loop ((schema dbt/TableSchema) (idxs (list dbt/IndexDef)) (row dbt/DbRow)
                         (hmap (map str (map str (map i64 bool))))
@@ -371,12 +395,12 @@
              (cond
                ((null icols) nil)
                ((null old-row)
-                (index-row-loop schema (dbt/tableschema-indexes schema) row h0 o0))
+                (index-row-icols-loop icols row h0 o0))
                ((idx-cols-same-p icols (dbt/dbrow-vals old-row) vs) nil)
                (t (reindex-diff-loop icols old-row row h0 o0 nil))))
            (h1 (if (null ipr1) h0 (car ipr1)))
            (o1 (if (null ipr1) o0 (cdr ipr1)))
-           (pk-ord1 (if had-old (tabledata-pk-ord td) (bt/ord-insert (tabledata-pk-ord td) (dbt/DbInt pk) pk)))
+           (pk-ord1 (if had-old (tabledata-pk-ord td) (bt/ord-insert-i64 (tabledata-pk-ord td) pk pk)))
            (csegs0 (tabledata-col-segs td))
            (csegs1 (if (fx= (len csegs0) 0) csegs0 (map)))
            (td2 (make-tabledata schema (put (tabledata-rows td) pk row) h1 o1 pk-ord1 csegs1 (tabledata-ncols td) icols)))
@@ -391,65 +415,99 @@
   (def db-snap-put-direct ((snap DbSnap) (tid i64) (row dbt/DbRow) (max-r i64)) -> (res/Result DbSnap dbt/DbErr)
     (snap-put-core snap tid row (fx+ (dbsnap-tx-id snap) 1) (fx+ (dbsnap-lsn snap) 1) max-r t))
 
-  ;; Build a perfectly balanced OrdTree from sorted primary keys pks[lo..hi) in O(N) with zero rotations.
-  (def- build-ord-pk-range ((pks i64-vec) (lo i64) (hi i64)) -> bt/OrdTree
-    (if (fx>= lo hi)
-      (bt/OrdEmpty)
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (pk (i64-vec-ref pks mid))
-             (l (build-ord-pk-range pks lo mid))
-             (r (build-ord-pk-range pks (fx+ mid 1) hi))
-             (hl (bt/ord-height l))
-             (hr (bt/ord-height r)))
-        (bt/OrdNode (fx+ 1 (if (fx> hl hr) hl hr)) (fx- hi lo) (bt/make-ordkey (dbt/DbInt pk) pk) l r))))
+  ;; Inline AVL height reader to avoid cross-module calls during bulk tree construction.
+  (def- ord-h ((tr bt/OrdTree)) -> i64
+    (match tr (bt/OrdEmpty 0) ((bt/OrdNode h _ _ _ _) h)))
 
-  ;; Build a perfectly balanced OrdTree from sorted parallel (vals, pks)[lo..hi) in O(N) with zero rotations.
-  (def- build-ord-iv-range ((vals i64-vec) (pks i64-vec) (lo i64) (hi i64)) -> bt/OrdTree
-    (if (fx>= lo hi)
-      (bt/OrdEmpty)
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (v (i64-vec-ref vals mid))
-             (pk (i64-vec-ref pks mid))
-             (l (build-ord-iv-range vals pks lo mid))
-             (r (build-ord-iv-range vals pks (fx+ mid 1) hi))
-             (hl (bt/ord-height l))
-             (hr (bt/ord-height r)))
-        (bt/OrdNode (fx+ 1 (if (fx> hl hr) hl hr)) (fx- hi lo) (bt/make-ordkey (dbt/DbInt v) pk) l r))))
+  ;; Build a perfectly balanced OrdTree from sorted primary keys pks[lo..hi) in O(N) with unrolled leaves.
+  (def- build-ord-pk-range ((pks i64-vec) (lo i64) (hi i64)) -> bt/OrdTree
+    (let ((sz (fx- hi lo)))
+      (cond
+        ((fx<= sz 0) (bt/OrdEmpty))
+        ((fx= sz 1)
+         (let ((k0 (i64-vec-ref pks lo)))
+           (bt/OrdNode 1 1 (bt/make-ordkey (dbt/DbInt k0) k0) (bt/OrdEmpty) (bt/OrdEmpty))))
+        ((fx= sz 2)
+         (let ((k0 (i64-vec-ref pks lo)) (k1 (i64-vec-ref pks (fx+ lo 1))))
+           (bt/OrdNode 2 2 (bt/make-ordkey (dbt/DbInt k1) k1)
+             (bt/OrdNode 1 1 (bt/make-ordkey (dbt/DbInt k0) k0) (bt/OrdEmpty) (bt/OrdEmpty)) (bt/OrdEmpty))))
+        ((fx= sz 3)
+         (let ((k0 (i64-vec-ref pks lo)) (k1 (i64-vec-ref pks (fx+ lo 1))) (k2 (i64-vec-ref pks (fx+ lo 2))))
+           (bt/OrdNode 2 3 (bt/make-ordkey (dbt/DbInt k1) k1)
+             (bt/OrdNode 1 1 (bt/make-ordkey (dbt/DbInt k0) k0) (bt/OrdEmpty) (bt/OrdEmpty))
+             (bt/OrdNode 1 1 (bt/make-ordkey (dbt/DbInt k2) k2) (bt/OrdEmpty) (bt/OrdEmpty)))))
+        (t
+         (let* ((mid (fxshr (fx+ lo hi) 1))
+                (pk (i64-vec-ref pks mid))
+                (l (build-ord-pk-range pks lo mid))
+                (r (build-ord-pk-range pks (fx+ mid 1) hi)))
+           (bt/OrdNode (fx+ 1 (ord-h l)) sz (bt/make-ordkey (dbt/DbInt pk) pk) l r))))))
 
   ;; Build a perfectly balanced OrdTree from sorted interleaved (val, pk) pairs arr[2*lo..2*hi) in O(N).
   (def- build-ord-interleaved-range ((arr i64-vec) (lo i64) (hi i64)) -> bt/OrdTree
-    (if (fx>= lo hi)
-      (bt/OrdEmpty)
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (off (fxshl mid 1))
-             (v (i64-vec-ref arr off))
-             (pk (i64-vec-ref arr (fx+ off 1)))
-             (l (build-ord-interleaved-range arr lo mid))
-             (r (build-ord-interleaved-range arr (fx+ mid 1) hi))
-             (hl (bt/ord-height l))
-             (hr (bt/ord-height r)))
-        (bt/OrdNode (fx+ 1 (if (fx> hl hr) hl hr)) (fx- hi lo) (bt/make-ordkey (dbt/DbInt v) pk) l r))))
+    (let ((sz (fx- hi lo)))
+      (cond
+        ((fx<= sz 0) (bt/OrdEmpty))
+        ((fx= sz 1)
+         (let ((o0 (fxshl lo 1)))
+           (bt/OrdNode 1 1 (bt/make-ordkey (dbt/DbInt (i64-vec-ref arr o0)) (i64-vec-ref arr (fx+ o0 1)))
+             (bt/OrdEmpty) (bt/OrdEmpty))))
+        (t
+         (let* ((mid (fxshr (fx+ lo hi) 1))
+                (off (fxshl mid 1))
+                (v (i64-vec-ref arr off))
+                (pk (i64-vec-ref arr (fx+ off 1)))
+                (l (build-ord-interleaved-range arr lo mid))
+                (r (build-ord-interleaved-range arr (fx+ mid 1) hi)))
+           (bt/OrdNode (fx+ 1 (ord-h l)) sz (bt/make-ordkey (dbt/DbInt v) pk) l r))))))
 
   ;; Lexicographic comparison of (va, pka) > (vb, pkb) for fallback bulk sorting.
   (def- iv-gt-p ((va i64) (pka i64) (vb i64) (pkb i64)) -> bool
     (or (fx> va vb) (and (fx= va vb) (fx> pka pkb))))
 
-  ;; Shellsort over interleaved (val, pk) pairs arr[0..n) with halving gaps, as one compact state loop.
-  ;; j < 0 starts inserting element i of the current gap pass; j >= 0 shifts the held pair (kv, kp) down.
-  (def- iv-shell ((arr !i64-vec) (n i64) (gap i64) (i i64) (j i64) (kv i64) (kp i64)) -> i64-vec
-    (cond
-      ((fx<= gap 0) arr)
-      ((fx< j 0)
-       (if (fx>= i n)
-         (iv-shell arr n (fxshr gap 1) (fxshr gap 1) -1 0 0)
-         (let* ((io (fxshl i 1)) (v (i64-vec-ref arr io)) (pk (i64-vec-ref arr (fx+ io 1))))
-           (iv-shell arr n gap i i v pk))))
-      (t
-       (let* ((jo (fxshl j 1)) (po (fxshl (fx- j gap) 1)) (shift (fx>= j gap))
-              (pv (if shift (i64-vec-ref arr po) 0)) (pp (if shift (i64-vec-ref arr (fx+ po 1)) 0)))
-         (if (and shift (iv-gt-p pv pp kv kp))
-           (iv-shell (i64-vec-set (i64-vec-set arr jo pv) (fx+ jo 1) pp) n gap i (fx- j gap) kv kp)
-           (iv-shell (i64-vec-set (i64-vec-set arr jo kv) (fx+ jo 1) kp) n gap (fx+ i 1) -1 0 0))))))
+  ;; Sift (kv, kp) down from hole i in max-heap arr[0..end) of interleaved (val, pk) pairs.
+  (def- iv-sift ((arr !i64-vec) (i i64) (end i64) (kv i64) (kp i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l end)
+        (let ((io (fxshl i 1)))
+          (i64-vec-set (i64-vec-set arr io kv) (fx+ io 1) kp))
+        (let* ((lo (fxshl l 1))
+               (lv (i64-vec-ref arr lo))
+               (lp (i64-vec-ref arr (fx+ lo 1)))
+               (r (fx+ l 1))
+               (has-r (fx< r end))
+               (ro (fxshl r 1))
+               (rv (if has-r (i64-vec-ref arr ro) 0))
+               (rp (if has-r (i64-vec-ref arr (fx+ ro 1)) 0))
+               (pick-r (and has-r (iv-gt-p rv rp lv lp)))
+               (c (if pick-r r l))
+               (cv (if pick-r rv lv))
+               (cp (if pick-r rp lp)))
+          (if (iv-gt-p cv cp kv kp)
+            (let ((io (fxshl i 1)))
+              (iv-sift (i64-vec-set (i64-vec-set arr io cv) (fx+ io 1) cp) c end kv kp))
+            (let ((io (fxshl i 1)))
+              (i64-vec-set (i64-vec-set arr io kv) (fx+ io 1) kp)))))))
+
+  ;; Build a max-heap over arr[0..n) bottom-up in O(N) time.
+  (def- iv-heapify ((arr !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0)
+      arr
+      (let* ((io (fxshl i 1))
+             (kv (i64-vec-ref arr io))
+             (kp (i64-vec-ref arr (fx+ io 1))))
+        (iv-heapify (iv-sift arr i n kv kp) (fx- i 1) n))))
+
+  ;; Drain max-heap arr[0..end] into ascending (val, pk) order in O(N log N) worst-case time.
+  (def- iv-heap-drain ((arr !i64-vec) (end i64)) -> i64-vec
+    (if (fx<= end 0)
+      arr
+      (let* ((eo (fxshl end 1))
+             (ev (i64-vec-ref arr eo))
+             (ep (i64-vec-ref arr (fx+ eo 1)))
+             (mv (i64-vec-ref arr 0))
+             (mp (i64-vec-ref arr 1)))
+        (iv-heap-drain (iv-sift (i64-vec-set (i64-vec-set arr eo mv) (fx+ eo 1) mp) 0 end ev ep) (fx- end 1)))))
 
   ;; Pack parallel (vals, pks)[0..n) into interleaved !i64-vec of length 2*n.
   (def- pack-iv-loop ((vals i64-vec) (pks i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -459,9 +517,11 @@
         (pack-iv-loop vals pks (i64-vec-set (i64-vec-set out o (i64-vec-ref vals i)) (fx+ o 1) (i64-vec-ref pks i))
                       (fx+ i 1) n))))
 
-  ;; Sort parallel (vals, pks)[0..n) in ascending (val, pk) order via compact in-place shellsort.
+  ;; Sort parallel (vals, pks)[0..n) in ascending (val, pk) order via worst-case O(N log N) in-place heapsort.
   (def- iv-sort ((vals i64-vec) (pks i64-vec) (n i64)) -> i64-vec
-    (iv-shell (pack-iv-loop vals pks (i64-vec-make (fxshl n 1) 0) 0 n) n (fxshr n 1) (fxshr n 1) -1 0 0))
+    (iv-heap-drain
+      (iv-heapify (pack-iv-loop vals pks (i64-vec-make (fxshl n 1) 0) 0 n) (fx- (fxshr n 1) 1) n)
+      (fx- n 1)))
 
   ;; Build an ordered index from unsorted integer lanes with unique PKs; reject unequal lengths.
   (def db-ordered-index-from-ints ((vals i64-vec) (pks i64-vec)) -> bt/OrdTree
@@ -484,17 +544,14 @@
       (let ((c (i64-vec-ref counts i)))
         (csort-prefix (i64-vec-set counts i acc) (fx+ i 1) r (fx+ acc c)))))
 
-  ;; Pass 3 of stable counting sort: scatter (vals, pks) into sorted output arrays preserving ascending PK ties.
-  (def- csort-scatter ((vals i64-vec) (pks i64-vec) (counts !i64-vec) (ov !i64-vec) (op !i64-vec)
-                       (min-v i64) (i i64) (n i64)) -> (pair i64-vec i64-vec)
+  ;; Pass 3 of stable counting sort: scatter row ordinals into perm preserving ascending PK ties.
+  (def- csort-scatter-perm ((vals i64-vec) (counts !i64-vec) (perm !i64-vec) (min-v i64) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
-      (cons ov op)
-      (let* ((v (i64-vec-ref vals i))
-             (b (fx- v min-v))
+      perm
+      (let* ((b (fx- (i64-vec-ref vals i) min-v))
              (pos (i64-vec-ref counts b)))
-        (csort-scatter vals pks (i64-vec-set counts b (fx+ pos 1))
-                       (i64-vec-set ov pos v) (i64-vec-set op pos (i64-vec-ref pks i))
-                       min-v (fx+ i 1) n))))
+        (csort-scatter-perm vals (i64-vec-set counts b (fx+ pos 1))
+                            (i64-vec-set perm pos i) min-v (fx+ i 1) n))))
 
   ;; Extract integer column col-pos from rows[0..n) into vals while tracking [min-v, max-v]; returns nil if any non-DbInt.
   (def- extract-int-col ((rows (vec dbt/DbRow)) (col-pos i64) (i i64) (n i64) (vals !i64-vec)
@@ -511,9 +568,8 @@
                               (if (or (fx= i 0) (fx> x max-v)) x max-v)))
             (_ nil))))))
 
-  ;; Use counting sort for dense columns, or optionally Shellsort for trusted input.
-  (def- bulk-build-ord-idx ((rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (col-pos i64) (n i64)
-                           (sort-wide bool)) -> (? bt/OrdTree)
+  ;; Build an integer ordered index via O(N) counting sort for dense spans or worst-case O(N log N) heapsort.
+  (def- bulk-build-ord-idx ((rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (col-pos i64) (n i64)) -> (? bt/OrdTree)
     (let ((ext (extract-int-col rows col-pos 0 n (i64-vec-make n 0) 0 0)))
       (if (null ext)
         nil
@@ -521,15 +577,13 @@
                (min-v (vec-ref ext 1))
                (max-v (vec-ref ext 2))
                (span (fx- max-v min-v)))
-          (cond
-            ((and pks-asc (fx>= span 0) (fx<= span 65536))
-             (let* ((r (fx+ span 1))
-                    (pr (csort-scatter vals pks
-                                       (csort-prefix (csort-hist vals (i64-vec-make r 0) min-v 0 n) 0 r 0)
-                                       (i64-vec-make n 0) (i64-vec-make n 0) min-v 0 n)))
-               (build-ord-iv-range (car pr) (cdr pr) 0 n)))
-            (sort-wide (build-ord-interleaved-range (iv-sort vals pks n) 0 n))
-            (t nil))))))
+          (if (and pks-asc (fx>= span 0) (fx<= span 65536))
+            (let* ((r (fx+ span 1))
+                   (perm (csort-scatter-perm vals
+                           (csort-prefix (csort-hist vals (i64-vec-make r 0) min-v 0 n) 0 r 0)
+                           (i64-vec-make n 0) min-v 0 n)))
+              (bt/ord-from-permuted-rows rows perm col-pos n))
+            (build-ord-interleaved-range (iv-sort vals pks n) 0 n))))))
 
   ;; Populate !map rows and parallel pks vector in one affine FBIP pass while validating arity, floats, and unique PKs.
   (def- bulk-fill-rows-loop ((rows (vec dbt/DbRow)) (ncols i64) (i i64) (n i64)
@@ -553,7 +607,7 @@
 
   ;; Build all secondary indexes for a bulk-loaded empty table using O(N) sorted OrdTree construction when possible.
   (def- bulk-build-idxs-loop ((schema dbt/TableSchema) (icols (list (pair dbt/IndexDef i64)))
-                              (rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (n i64) (sort-wide bool)
+                              (rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (n i64)
                               (hmap (map str (map str (map i64 bool)))) (omap (map str bt/OrdTree)))
       -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
     (if (null icols)
@@ -563,13 +617,13 @@
              (pos (cdr entry))
              (iname (dbt/indexdef-name ix)))
         (if (dbt/indexdef-ordered ix)
-          (let ((tr (bulk-build-ord-idx rows pks pks-asc pos n sort-wide)))
+          (let ((tr (bulk-build-ord-idx rows pks pks-asc pos n)))
             (if (not (null tr))
-              (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide hmap (put omap iname tr))
+              (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n hmap (put omap iname tr))
               (let ((pr (bulk-index-fallback schema (list ix) rows 0 n hmap omap)))
-                (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide (car pr) (cdr pr)))))
+                (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n (car pr) (cdr pr)))))
           (let ((pr (bulk-index-fallback schema (list ix) rows 0 n hmap omap)))
-            (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide (car pr) (cdr pr)))))))
+            (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n (car pr) (cdr pr)))))))
 
   ;; Fallback per-row secondary indexing for non-integer ordered indexes or hash indexes during bulk load.
   (def- bulk-index-fallback ((schema dbt/TableSchema) (idxs (list dbt/IndexDef)) (rows (vec dbt/DbRow))
@@ -596,7 +650,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok s1) (bulk-put-seq-loop s1 tid rows (fx+ i 1) n)))))))
 
-  ;; Bulk-load the HAMT and indexes; sorted checkpoints avoid the quadratic sort path.
+  ;; Bulk-load the HAMT and indexes in O(N) or worst-case O(N log N) time.
   (def- db-bulk-put ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow)) (checkpoint bool)) -> (res/Result DbSnap dbt/DbErr)
     (let ((td (table-by-id-opt snap tid))
           (n (len rows)))
@@ -616,7 +670,7 @@
               (if (and checkpoint (not pks-asc)) (res/Err (dbt/DbErrConstraint "checkpoint keys must be sorted"))
                 (let* ((pk-ord (if pks-asc (build-ord-pk-range pks 0 n)
                                  (build-ord-interleaved-range (iv-sort pks pks n) 0 n)))
-                       (ipr (bulk-build-idxs-loop schema icols rows pks pks-asc n (not checkpoint)
+                       (ipr (bulk-build-idxs-loop schema icols rows pks pks-asc n
                                               (tabledata-hash-idxs td) (tabledata-ord-idxs td)))
                        (td2 (make-tabledata schema rmap (car ipr) (cdr ipr) pk-ord (map) (tabledata-ncols td) icols)))
                   (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
@@ -627,7 +681,6 @@
     (db-bulk-put snap tid rows nil))
 
   ;; Restore sorted rows into a freshly created table, or do nothing for an empty batch.
-  ;; Wide ordered columns use O(n log n) AVL inserts.
   (def db-load-sorted-checkpoint-rows ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow))) -> (res/Result DbSnap dbt/DbErr)
     (db-bulk-put snap tid rows t))
 

@@ -1208,7 +1208,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "afcd5cb892a9705ae5c16f7e1902984b936d0b8ad6c98459fdef1465db9e951c")
+  "08c57993d8e6f0cf16041a23b411ef1fbca07f6f6846714d0ecf5849099203d3")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
@@ -1305,6 +1305,22 @@
       (cons "device-scoped fs-quiesce fence blocks replacement reattach until verified drain/reset"
         (and (not (ej/ej-quiesce-can-attach-p qf "dev-nor-0" nil)) (ej/ej-quiesce-can-attach-p qf "dev-nor-0" t)))) 0)))
 
+;; 8-segment pool geometry for live prior_device_failed_segs + Step-1/2 + Step-3 exact retired-union tests.
+(def- geom8 ((nand bool)) -> ej/EjGeometry
+  (if nand (ej/make-ejgeometry 25 31 64 2048 4 8 2048 "fixture-media-01" 0 4194304 8388608 2048)
+    (ej/make-ejgeometry 25 25 4096 1 4 8 32 "fixture-media-01" 0 102400 233472 4096)))
+
+;; Probe firing retire-seg on s-cand AND hygiene-fail on k-pred in a single promotion rotation.
+(def- probe-ret-hyg ((s-cand i64) (k-pred i64)) -> (fn (str i64 i64 i64 i64) i64)
+  (lambda ((k str) (b i64) (op i64) (st i64) (g i64)) -> i64
+    (cond ((and (equal k "retire-seg") (fx= b s-cand)) 1)
+          ((and (equal k "hygiene-fail") (fx= b k-pred)) 1)
+          (t 0))))
+
+;; Record a list of segments as confirmed device media failures via ej-exec-record-dev-fail.
+(def- mark-dev-fails ((e ej/EjExec) (xs (list i64))) -> ej/EjExec
+  (if (null xs) e (mark-dev-fails (ej/ej-exec-record-dev-fail e (car xs) t) (cdr xs))))
+
 ;; End-to-end live executor tests for inline v4.13 guards in lib/os_fs_flash_hal.aln & lib/os_hal_flash_ej.aln.
 (def- live-v413-executor-tests ((nand bool)) -> i64 !io
   (let* ((d0 (rw-dev nand))
@@ -1335,7 +1351,64 @@
          (q-cwrite (raw/flash-cmd-write (car q-clean) (fx* 4 eb) (s/repeat "Q" pu)))
          (q-creatt (raw/flash-open-ro (raw/flash-dev-attach (raw/flashdevice-exec (car q-clean)))))
          (q-creset (res/ok-val (raw/flash-dev-power-cut (car q-clean))))
-         (q-cafter (raw/flash-open-ro q-creset)))
+         (q-cafter (raw/flash-open-ro q-creset))
+         ;; 6a. Confirmed active-journal media failure ("journal-media-fail") records active seg in dev-failed,
+         ;;     survives flash-dev-power-cut, and is durably retired & verified in Phase 2 of the next promote-rw.
+         (d8-rw (car (mount-rw (genesis (fmt-geom nand (geom8 nand)) nil))))
+         (k8-act (ej/ejexec-seg (raw/flashdevice-exec d8-rw)))
+         (jm-fail (raw/flash-cmd-erase (flt d8-rw (mkf "journal-media-fail" 0 4)) 4))
+         (jm-df (ej/ejexec-dev-failed (raw/flashdevice-exec (car jm-fail))))
+         (jm-pc (res/ok-val (raw/flash-dev-power-cut (car jm-fail))))
+         (jm-rem (mount-rw jm-pc))
+         (jm-ret (ej/ejreplay-retired (raw/flash-dev-replay (car jm-rem))))
+         (jm-df-post (ej/ejexec-dev-failed (raw/flashdevice-exec (car jm-rem))))
+         ;; 6b. Recoverable interrupted tear ("lane0-torn") latches halted WITHOUT recording dev-failed or retiring healthy segs.
+         (l0-fail (raw/flash-cmd-erase (flt d8-rw (mkf "lane0-torn" 0 4)) 4))
+         (l0-df (ej/ejexec-dev-failed (raw/flashdevice-exec (car l0-fail))))
+         (l0-rem (mount-rw (res/ok-val (raw/flash-dev-power-cut (car l0-fail)))))
+         (l0-ret (ej/ejreplay-retired (raw/flash-dev-replay (car l0-rem))))
+         ;; 7. Live 8-segment exact retired-set union: prior_dev_fail (confirmed) + veto (ignored) + Step-1/2 retire-seg + Step-3 hygiene-fail
+         (d8-base (res/ok-val (raw/flash-dev-power-cut (genesis (fmt-geom nand (geom8 nand)) nil))))
+         (e8 (raw/flashdevice-exec d8-base))
+         (k8 (ej/ejexec-seg e8))
+         (s-prior (fxmod (fx+ k8 5) 8))
+         (s-veto (fxmod (fx+ k8 6) 8))
+         (s-cand (fxmod (fx+ k8 1) 8))
+         (e8-df (ej/ej-exec-record-dev-fail (ej/ej-exec-record-dev-fail e8 s-prior t) s-veto nil))
+         (d8-p (raw/flash-dev-sim-probe (raw/flash-dev-attach e8-df) (probe-ret-hyg s-cand k8)))
+         (r8-ro (raw/flash-open-ro d8-p))
+         (r8-acc (raw/flash-accept (car r8-ro) (noanc) (codecs)))
+         (r8-pm (res/ok-val (cdr r8-acc)))
+         (r8-p1 (raw/flash-promote-rw (car r8-acc) r8-pm (raw/flashpermit-hash r8-pm)))
+         (h8 (if (res/ok-p (cdr r8-p1)) (res/ok-val (cdr r8-p1)) nil))
+         (r8-p2 (if (not (null h8))
+                  (raw/flash-publish-authority (car r8-p1) (raw/flashpendinghandle-token h8) (raw/flashpendinghandle-epoch h8))
+                  (raw/flash-publish-authority (car r8-p1) -1 (ej/make-ejepoch 0 0 0))))
+         (ret8 (ej/ejreplay-retired (raw/flash-dev-replay (car r8-p2))))
+         (df8-post (ej/ejexec-dev-failed (raw/flashdevice-exec (car r8-p2))))
+         ;; 8. Active segment K recorded in prior_dev_fail is retired in new snapshot (not double-retired in Step 3)
+         (e8-act (ej/ej-exec-record-dev-fail e8 k8 t))
+         (r8a-ro (raw/flash-open-ro (raw/flash-dev-attach e8-act)))
+         (r8a-acc (raw/flash-accept (car r8a-ro) (noanc) (codecs)))
+         (r8a-pm (res/ok-val (cdr r8a-acc)))
+         (r8a-p1 (raw/flash-promote-rw (car r8a-acc) r8a-pm (raw/flashpermit-hash r8a-pm)))
+         (h8a (if (res/ok-p (cdr r8a-p1)) (res/ok-val (cdr r8a-p1)) nil))
+         (r8a-p2 (if (not (null h8a))
+                   (raw/flash-publish-authority (car r8a-p1) (raw/flashpendinghandle-token h8a) (raw/flashpendinghandle-epoch h8a))
+                   (raw/flash-publish-authority (car r8a-p1) -1 (ej/make-ejepoch 0 0 0))))
+         (ret8a (ej/ejreplay-retired (raw/flash-dev-replay (car r8a-p2))))
+         ;; 9. Floor enforcement under prior_dev_fail: 5 of 8 failed -> 3 < 4 usable -> promote-rw refuses ERR_FLASH_WEAR
+         (e8-fl (mark-dev-fails e8 (list 0 1 2 3 4)))
+         (r8f-ro (raw/flash-open-ro (raw/flash-dev-attach e8-fl)))
+         (r8f-acc (raw/flash-accept (car r8f-ro) (noanc) (codecs)))
+         (r8f-pm (res/ok-val (cdr r8f-acc)))
+         (r8f-p1 (raw/flash-promote-rw (car r8f-acc) r8f-pm (raw/flashpermit-hash r8f-pm)))
+         ;; 10. Multi-rotation Phase-1 accumulation: two consecutive rotations accumulate step12 + step3 unions cleanly
+         (e8-m0 (ej/ej-exec-reset-rot-witness e8))
+         (mr1 (ej/ej-exec-rotate (eflt e8-m0 (mkf "retire-seg" 0 s-cand)) 0))
+         (k-mid (ej/ejexec-seg (car mr1)))
+         (mr2 (ej/ej-exec-rotate (eflt (car mr1) (mkf "hygiene-fail" 0 k-mid)) 0))
+         (e8-m2 (car mr2)))
     (checks (if nand "live v4.13 inline guards (NAND)" "live v4.13 inline guards (NOR)") (list
       (cons "live MountedRw write to provisioning-blank key block 2 fails ERR_KIND (not issued) with zero bus/journal steps"
         (and (res/err-p (cdr w-prov)) (equal (raw/flashfailure-token (res/err-err (cdr w-prov))) "ERR_KIND")
@@ -1364,7 +1437,35 @@
              (res/err-p (cdr q-clean))
              (res/err-p (cdr q-cwrite)) (equal (raw/flashfailure-token (res/err-err (cdr q-cwrite))) "ERR_FLASH_RO")
              (res/err-p (cdr q-creatt)) (equal (raw/flashfailure-token (res/err-err (cdr q-creatt))) "ERR_FLASH_RO")
-             (res/ok-p (cdr q-cafter))))) 0)))
+             (res/ok-p (cdr q-cafter))))
+      (cons "live confirmed journal-media-fail survives power-cut, retires active seg in Phase-2, and prunes dev-failed"
+        (and (res/err-p (cdr jm-fail)) (raw/flash-dev-halted (car jm-fail)) (has jm-df k8-act)
+             (has (ej/ejexec-dev-failed (raw/flashdevice-exec jm-pc)) k8-act)
+             (res/ok-p (cdr jm-rem)) (has jm-ret k8-act) (fx= (len (map-keys jm-ret)) 1)
+             (fx= (len (map-keys jm-df-post)) 0)))
+      (cons "live recoverable lane0-torn tear latches halted without recording dev-failed or retiring healthy segs"
+        (and (res/err-p (cdr l0-fail)) (raw/flash-dev-halted (car l0-fail))
+             (fx= (len (map-keys l0-df)) 0) (res/ok-p (cdr l0-rem)) (fx= (len (map-keys l0-ret)) 0)))
+      (cons "live 8-seg promote-rw + publish-authority verifies exact union pre U prior_dev_fail U step12 U step3 and prunes dev-failed"
+        (and (res/ok-p (cdr r8-p1)) (res/ok-p (cdr r8-p2))
+             (has ret8 s-prior) (has ret8 s-cand) (has ret8 k8) (not (has ret8 s-veto))
+             (fx= (len (map-keys ret8)) 3)
+             (fx= (len (map-keys df8-post)) 0)
+             (has (ej/ejexec-last-prior-dev-fail (raw/flashdevice-exec (car r8-p2))) s-prior)
+             (has (ej/ejexec-last-step12-fail (raw/flashdevice-exec (car r8-p2))) s-cand)
+             (has (ej/ejexec-last-step3-ret (raw/flashdevice-exec (car r8-p2))) k8)))
+      (cons "live active seg in prior_dev_fail rotates away, retires via snapshot (step3 empty), and passes Phase-2 exact union"
+        (and (res/ok-p (cdr r8a-p1)) (res/ok-p (cdr r8a-p2))
+             (has ret8a k8) (fx= (len (map-keys ret8a)) 1)
+             (fx= (len (map-keys (ej/ejexec-last-step3-ret (raw/flashdevice-exec (car r8a-p2))))) 0)))
+      (cons "live prior_dev_fail leaving <4 usable segments refuses promote-rw with ERR_FLASH_WEAR"
+        (and (res/err-p (cdr r8f-p1)) (equal (raw/flashfailure-token (res/err-err (cdr r8f-p1))) "ERR_FLASH_WEAR")))
+      (cons "multi-rotation Phase-1 witness accumulates step12 + step3 unions across consecutive rotations"
+        (and (res/ok-p (cdr mr1)) (res/ok-p (cdr mr2))
+             (has (ej/ejexec-last-step12-fail e8-m2) s-cand) (has (ej/ejexec-last-step3-ret e8-m2) k-mid)
+             (ej/ej-phase2-retired-ok-p 8 (ej/ejreplay-retired (ej/ejexec-replay e8))
+               (ej/ejexec-last-prior-dev-fail e8-m2) (ej/ejexec-last-step12-fail e8-m2)
+               (ej/ejexec-last-step3-ret e8-m2) (ej/ejreplay-retired (ej/ejexec-replay e8-m2)))))) 0)))
 
 ;; Mechanically compute the transitive import closure of a list of lib/<mod>.aln entry points.
 (def- scan-imports-forms ((fs any) (acc (list str))) -> (list str)

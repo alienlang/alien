@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1096,7 +1096,10 @@ def xa_air_opt_st_l_strength_checks(lver, fn_ls, fn_lc, fn_lb, fn_lvc, shl_lvc, 
         xa_air_opt_st_check((al_bool((not (fn_lvc is None))) and al_bool(al_num_eq(al_len(xa_air_fn_blocks(fn_lvc)), 1))), "l-valbits-nil-prune"),
         xa_air_opt_st_check((
             al_bool((not (fn_sum2 is None))) and
-            al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.val.bits"), 2))
+            (
+                al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.val.bits"), 1)) and
+                al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.add.ovf"), 0))
+            )
         ), "e2e-sum2-const-valbits"),
         xa_air_opt_st_check((
             al_bool((not (fn_lud is None))) and
@@ -1745,7 +1748,7 @@ def xa_air_opt_st_w9a_unknown_no_fold_p():
     )
 
 # W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-# passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+# passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 # local
 def xa_air_opt_st_w10b_join_diamond_p():
     src = ("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " + "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " + "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " + "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " + "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))")
@@ -1754,8 +1757,12 @@ def xa_air_opt_st_w10b_join_diamond_p():
     fn = (None if al_truthy(xa_air_err_p(r)) else xa_air_opt_st_find_fn(tail(r), "f"))
     return (
         (
-            head(xa_air_verify_mod_opts(tail(r), True))
-            if al_num_eq(xa_air_opt_st_count_op(fn, "l.eq"), 1)
+            (
+                head(xa_air_verify_mod_opts(tail(r), True))
+                if al_num_eq(al_len(xa_air_fn_blocks(fn)), 1)
+                else None
+            )
+            if al_num_eq(xa_air_opt_st_count_op(fn, "l.eq"), 0)
             else None
         )
         if al_truthy(fn)
@@ -2277,7 +2284,8 @@ def xa_air_opt_st_w6c_checks():
             else None
         ), "w6c-jt-trap-no-bypass"),
         xa_air_opt_st_check((al_equal(xa_air_opt_st_br_arm_target(fn_pu, "pa", 2), "j") if al_truthy(fn_pu) else None), "w6c-jt-param-use-no-bypass"),
-        xa_air_opt_st_check((al_equal(xa_air_opt_st_br_arm_target(fn_ok, "pa", 2), "pos") if al_truthy(fn_ok) else None), "w6c-jt-param-ok-threaded")
+        xa_air_opt_st_check((al_equal(xa_air_opt_st_br_arm_target(fn_ok, "pa", 2), "pos") if al_truthy(fn_ok) else None), "w6c-jt-param-ok-threaded"),
+        xa_air_opt_st_r1_brs_check()
     ]
 
 # True when `v` has a `(kind strbuf)` fact in `valtbl`.
@@ -2693,53 +2701,6 @@ def xa_air_sbb_chain_sets(ch, blocks, blkidx, bset, dset, first_p):
             d2 = xa_air_sbb_add_defs(nth(2, jn), (d1c if (peq is None) else map_put(d1c, peq, True)))
             return xa_air_sbb_chain_sets(tail(ch), blocks, blkidx, b4, d2, None)
 
-# True when no block outside `bset` uses any variable in `dset`.
-# local
-def xa_air_sbb_no_escape_p(blocks: list[Any], b: int, nb: int, bset, dset):
-    if (b >= nb):
-        return True
-    elif (b in bset):
-        return xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-    else:
-        blk = al_vec_ref(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        tm = xa_air_blk_term(blk)
-        if (al_truthy(xa_air_sbb_insts_uses_any_p(insts, 0, al_len(insts), dset)) or
-            ((not (tm is None)) and al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset)))):
-            return None
-        else:
-            return xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-
-# local
-def xa_air_sbb_bref_uses_any_p(as_, dset):
-    if (as_ is None):
-        return None
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and (xa_air_v_op_arg1(head(as_)) in dset)):
-        return True
-    else:
-        return xa_air_sbb_bref_uses_any_p(tail(as_), dset)
-
-# local
-def xa_air_sbb_ops_uses_any_p(as_, dset):
-    if (as_ is None):
-        return None
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and (xa_air_v_op_arg1(head(as_)) in dset)):
-        return True
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("blk-ref")) and
-        al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(head(as_)), dset))):
-        return True
-    else:
-        return xa_air_sbb_ops_uses_any_p(tail(as_), dset)
-
-# local
-def xa_air_sbb_insts_uses_any_p(insts: list[Any], i: int, n: int, dset):
-    if (i >= n):
-        return None
-    elif al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset)):
-        return True
-    else:
-        return xa_air_sbb_insts_uses_any_p(insts, al_wrap((i + 1)), n, dset)
-
 # Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 # local
 def xa_air_sbb_clone_insts(is_, pfx, vm, valtbl, taken, acc):
@@ -3054,11 +3015,14 @@ def xa_air_opt_r496_selftest():
         if (not (f_pw is None))
         else None
     )
-    return xa_air_opt_licm_st_fails(
-        [
-            xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-            xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        None
+    return append(
+        xa_air_opt_licm_st_fails(
+            [
+                xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
+                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+            ],
+            None
+        ),
+        xa_air_opt_l_c3_selftest()
     )
 

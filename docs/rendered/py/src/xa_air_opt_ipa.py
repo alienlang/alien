@@ -3558,7 +3558,6 @@ def xa_be_x64_ovf_collect_defs(xs, defs):
         return xa_be_x64_ovf_collect_defs(tail(xs), (map_put(defs, nth(1, ins), True) if al_num_eq(head(ins), 0) else defs))
 
 # True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-# local
 def xa_be_x64_r11_ext_clobber_p(tgt, defs):
     return (
         stringp(tgt) and
@@ -4076,7 +4075,7 @@ def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
 
 # Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 # local
-def xa_be_x64_tc_ovf_rewrite(xs, slot_m, defs, acc):
+def xa_be_x64_tc_ovf_rewrite(xs, slot_m, lbl_m, defs, acc):
     if (xs is None):
         return reverse(acc)
     else:
@@ -4097,14 +4096,15 @@ def xa_be_x64_tc_ovf_rewrite(xs, slot_m, defs, acc):
                         )
                     )
             )(head(r1))) and
-            al_truthy(xa_be_x64_r11_dead_at_p(tail(r1), defs))):
-            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
+            (al_truthy(xa_be_x64_r11_dead_at_p(tail(r1), defs)) or
+                al_truthy(xa_be_x64_r11_dead_cfg_p(tail(r1), lbl_m, defs)))):
+            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, lbl_m, defs, acc)
         elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, acc)
         elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         else:
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(ins, acc))
 
 # Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
 def xa_be_x64_tc_ovf_leaf_fwd(ir):
@@ -4124,7 +4124,7 @@ def xa_be_x64_tc_ovf_leaf_fwd(ir):
                 if al_num_eq(al_len(slot_m), 0):
                     return ir
                 else:
-                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
+                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, xa_be_x64_tc_ovf_lbl_tails(ir), defs, None)
 
 # Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
 # local

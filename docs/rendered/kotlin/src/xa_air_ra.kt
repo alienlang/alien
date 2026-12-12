@@ -1796,7 +1796,7 @@ fun xaAirRaBridgeBuildUsesRaw(rawArgs: Any?, rawIdx: Any?, vmap: Any?, vrepM: An
                         callP != null -> {
                             when {
                                 rk == "fp" -> {
-                                    if (fidx < 8L) {
+                                    if (fidx < 8L && fidx < xaListLen(tfp)) {
                                         listOf("fixed", nth(fidx, tfp))
                                     } else {
                                         "fp"
@@ -1880,7 +1880,7 @@ fun xaAirRaBridgeBuildDefs(dvids: Any?, idx: Any?, vrepM: Any?, opstr: Any?, tar
                 (callP != null || retP != null) -> {
                     when {
                         rk == "fp" -> {
-                            if (fidx < 8L) {
+                            if (fidx < 8L && fidx < xaListLen(tfp)) {
                                 listOf("fixed", nth(fidx, tfp))
                             } else {
                                 "fp"
@@ -2192,8 +2192,11 @@ fun xaAirRaBridgeCatchStepInsts(insts: Any?, i: Any?, n: Any?, bmap: Any?, cstk:
                 )
             }
             else -> {
-                val callP = xaAirVAnyCallOpP(opstr)
-                if (callP != null && pairp(cstk)) {
+                val throwP = (xaAirVAnyCallOpP(opstr) != null ||
+                    xaAirRaBridgeIsHGcOpP(opstr) != null ||
+                    opstr == "h.arena.enter" ||
+                    opstr == "h.arena.exit")
+                if (throwP != null && pairp(cstk)) {
                     if (pushedFull != null) {
                         return xaAirRaBridgeCatchStepInsts(insts, i + 1L, n, bmap, cstk, abnAcc, htargetsAcc, true)
                     } else {
@@ -2282,7 +2285,7 @@ fun xaAirRaBridgeCatchWl(q: Any?, vis: Any?, blocks: Any?, bmap: Any?, cstkIn: A
         val stk1 = nth(0L, sr)
         val abn0 = nth(1L, sr)
         val htargets = nth(2L, sr)
-        val abn2 = if (pairp(stk1) && tmOp == "h.catch-ret") xaAppendFast(stk1, abn0) else abn0
+        val abn2 = if (pairp(stk1) && (tmOp == "h.catch-ret" || tmOp == "trap")) xaAppendFast(stk1, abn0) else abn0
         val abnM1 = if (abn2 == null) abnEdgesM else (abnEdgesM + (bid to xaAirRaIsetFromList(abn2)))
         val succs = xaAirRaBridgeCatchSuccs(blocks, blk, bmap)
         val pr1 = xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis)

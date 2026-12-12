@@ -1575,8 +1575,7 @@
                  (nc (fx- (netcaprecord-active-conns s) 1)))
             (if (fx< nc 0)
               (cons slots t)
-              (let ((sub (net-ledger-refund-chain (put slots sid (net-slot-with-conns s nc)) (cdr anc))))
-                (cons (car sub) (cdr sub)))))))))
+              (net-ledger-refund-chain (put slots sid (net-slot-with-conns s nc)) (cdr anc))))))))
   ;; Extract canonical error code prefix ("ERR_RIGHTS", "ERR_NOSYS", or "ERR_ARG") from os-net-url-parse Err.
   (def net-url-err-code ((e str)) -> str
     (cond
@@ -1594,9 +1593,9 @@
   ;; True iff outcome carries NetOk result.
   (def net-outcome-ok-p ((out abi/NetOutcome)) -> bool
     (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
-  ;; Append chunk to the end of a list of published RX chunks (FIFO order).
+  ;; Append chunk to the end of a list of published RX chunks (FIFO order, O(1) stack).
   (def net-append-chunk ((xs (list str)) (c str)) -> (list str)
-    (if (null xs) (list c) (cons (car xs) (net-append-chunk (cdr xs) c))))
+    (if (null xs) (list c) (reverse (cons c (reverse xs)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HTTP/1.1 Method, Caller Header, Staging & Packed Head Validators (Sections 4.6, 6.4, 8.2)

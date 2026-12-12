@@ -844,17 +844,27 @@
     (r487-mk-gin-docs (fx+ i 1) n
       (put out i (must-jsonb (cat "{\"a\":" (str i) ",\"b\":" (str (fx+ i 1)) ",\"c\":" (str (fx+ i 2)) ",\"d\":" (str (fx+ i 3)) "}"))))))
 
-;; R487: Verify O(1)-stack JSONB escaped string parse, large-array jsonb-set, and 800-doc jsonb-gin-build.
+;; Build n single-term distinct documents for 5,000-term fts-encode/fts-decode Wasm32 O(1)-stack regression.
+(def- mk-distinct-fts-docs ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out (mk-distinct-fts-docs (fx+ i 1) n (put out i (cat "w" (str i))))))
+
+;; R487: Verify O(1)-stack JSONB escaped string parse, large-array jsonb-set, 800-doc jsonb-gin-build, and 5000-term fts-decode.
 (def- test-r487-jsonb-gin-stack () -> i64 !io
   (let* ((esc-s (cat "\"" (r487-rep-str "\\n" 3500 (strbuf-new 8192)) "\""))
          (arr-j (must-jsonb (r487-mk-arr 0 4000 (strbuf-push-byte! (strbuf-new 16384) 91))))
          (docs (r487-mk-gin-docs 0 800 (vec-make 800 (must-jsonb "{}"))))
          (gin (jg/jsonb-gin-build docs))
-         (q (must-jsonb "{\"a\":799}")))
-    (+ (check "r487-jsonb-3500-escapes" (res/ok-p (jb/jsonb-parse esc-s)))
-       (check "r487-jsonb-set-4000-arr" (res/ok-p (jb/jsonb-set arr-j (list "3999") (must-jsonb "99"))))
-       (check "r487-gin-800-docs-count" (fx= (jg/jsonb-gin-doc-count gin) 800))
-       (check "r487-gin-800-docs-lookup" (equal (jg/jsonb-gin-contains gin q) (list 799))))))
+         (q (must-jsonb "{\"a\":799}"))
+         (fdocs (mk-distinct-fts-docs 0 5000 (vec-make 5000 "")))
+         (fenc (fts/fts-encode (fts/fts-build (fts/fts-config-default) fdocs)))
+         (fdec-ok (match (fts/fts-decode fenc)
+                    ((res/Ok fidx) (fx= (len (fts/fts-search-bm25 fidx "w4999" 5)) 1))
+                    (_ nil))))
+    (+ (+ (check "r487-jsonb-3500-escapes" (res/ok-p (jb/jsonb-parse esc-s)))
+          (check "r487-jsonb-set-4000-arr" (res/ok-p (jb/jsonb-set arr-j (list "3999") (must-jsonb "99")))))
+       (+ (check "r487-gin-800-docs-count" (fx= (jg/jsonb-gin-doc-count gin) 800))
+          (+ (check "r487-gin-800-docs-lookup" (equal (jg/jsonb-gin-contains gin q) (list 799)))
+             (check "fts-decode-5000-terms-stack" fdec-ok))))))
 
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io

@@ -890,6 +890,41 @@
   ;; 8. Public SWIM Cluster API
   ;; ---------------------------------------------------------------------------
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+  (def- swim-await-reply ((node SwimPid) (slice i64) (rem i64)) -> (? SwimReply) !actors
+    (let* ((w (if (fx< rem slice) rem slice))
+           (got (recv-match
+                  ((SwimOk from) :when (equal from node) (SwimOk from))
+                  ((SwimRejected from why) :when (equal from node) (SwimRejected from why))
+                  ((SwimMembersAns from ms) :when (equal from node) (SwimMembersAns from ms))
+                  ((SwimAliveAns from ids) :when (equal from node) (SwimAliveAns from ids))
+                  ((SwimStateAns from v) :when (equal from node) (SwimStateAns from v))
+                  ((SwimStopped from) :when (equal from node) (SwimStopped from))
+                  ((:after w) nil))))
+      (cond
+        ((not (null got)) got)
+        ((fx<= (fx- rem w) 0) nil)
+        ((__acr_rt_pid_alive node) (swim-await-reply node (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
+        (t (recv-match
+             ((SwimOk from) :when (equal from node) (SwimOk from))
+             ((SwimRejected from why) :when (equal from node) (SwimRejected from why))
+             ((SwimMembersAns from ms) :when (equal from node) (SwimMembersAns from ms))
+             ((SwimAliveAns from ids) :when (equal from node) (SwimAliveAns from ids))
+             ((SwimStateAns from v) :when (equal from node) (SwimStateAns from v))
+             ((SwimStopped from) :when (equal from node) (SwimStopped from))
+             ((:after 0) nil))))))
+
+  ;; Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+  (def- swim-rpc ((node SwimPid) (msg SwimMsg)) -> (? SwimReply) !actors
+    (if (not (__acr_rt_pid_alive node))
+      nil
+      (progn (send node msg) (swim-await-reply node 25 5000))))
+
   ;; Start a new SWIM node actor with custom SwimConfig timings.
   (def swim-start-opts ((id str) (cfg SwimConfig)) -> SwimPid (!io !actors)
     (spawn
@@ -903,66 +938,59 @@
 
   ;; Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement).
   (def swim-join ((node SwimPid) (seed SwimPid)) -> bool !actors
-    (let ((me (self)))
-      (send node (SwimJoinReq seed me))
-      (recv-match
-        ((SwimOk from) :when (equal from node) t)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimJoinReq seed (self)))))
+      (if (null rep) nil (match rep ((SwimOk _) t) (_ nil)))))
 
   ;; Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
   (def swim-members ((node SwimPid)) -> (list SwimMember) !actors
-    (let ((me (self)))
-      (send node (SwimMembersReq me))
-      (recv-match
-        ((SwimMembersAns from ms) :when (equal from node) ms)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimMembersReq (self)))))
+      (if (null rep) nil (match rep ((SwimMembersAns _ ms) ms) (_ nil)))))
 
   ;; Query the ids of all members currently considered ALIVE by node.
   (def swim-alive-members ((node SwimPid)) -> (list str) !actors
-    (let ((me (self)))
-      (send node (SwimAliveReq me))
-      (recv-match
-        ((SwimAliveAns from ids) :when (equal from node) ids)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimAliveReq (self)))))
+      (if (null rep) nil (match rep ((SwimAliveAns _ ids) ids) (_ nil)))))
 
   ;; Merge a local CRDT update under key on node and disseminate it; nil when the key already holds a
   ;; different CRDT variant (the update is rejected) or the node does not answer.
   (def swim-gossip-state ((node SwimPid) (key str) (val crdt/CrdtVal)) -> bool !actors
-    (let ((me (self)))
-      (send node (SwimUpdateCrdt key val me))
-      (recv-match
-        ((SwimOk from) :when (equal from node) t)
-        ((SwimRejected from why) :when (equal from node) nil)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimUpdateCrdt key val (self)))))
+      (if (null rep) nil (match rep ((SwimOk _) t) (_ nil)))))
 
   ;; Retrieve the current merged CRDT value for key on node, or nil if absent.
   (def swim-get-state ((node SwimPid) (key str)) -> (? crdt/CrdtVal) !actors
-    (let ((me (self)))
-      (send node (SwimGetCrdt key me))
-      (recv-match
-        ((SwimStateAns from v) :when (equal from node) v)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimGetCrdt key (self)))))
+      (if (null rep) nil (match rep ((SwimStateAns _ v) v) (_ nil)))))
 
   ;; Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
   (def swim-inject-suspect ((node SwimPid) (target-id str) (incarnation i64)) -> bool !actors
-    (let ((me (self)))
-      (send node (SwimInjectSuspect target-id incarnation me))
-      (recv-match
-        ((SwimOk from) :when (equal from node) t)
-        ((:after 5000) nil))))
+    (let ((rep (swim-rpc node (SwimInjectSuspect target-id incarnation (self)))))
+      (if (null rep) nil (match rep ((SwimOk _) t) (_ nil)))))
 
-  ;; Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+  ;; Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
   (def swim-crash-node ((node SwimPid)) -> bool !actors
-    (let ((me (self)))
-      (send node (SwimCrash me))
-      (recv-match
-        ((SwimOk from) :when (equal from node) t)
-        ((:after 5000) nil))))
+    (if (not (__acr_rt_pid_alive node))
+      nil
+      (let ((me (self)))
+        (monitor node)
+        (send node (SwimCrash me))
+        (recv-match
+          ((SwimOk from) :when (equal from node)
+           (recv-match ((list 'down p _) :when (equal p node) t) ((:after 2000) nil))
+           t)
+          ((list 'down p _) :when (equal p node) nil)
+          ((:after 5000) nil)))))
 
-  ;; Gracefully shut down a SWIM node actor and wait for confirmation.
+  ;; Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
   (def swim-stop ((node SwimPid)) -> bool !actors
-    (let ((me (self)))
-      (send node (SwimStop me))
-      (recv-match
-        ((SwimStopped from) :when (equal from node) t)
-        ((:after 5000) nil)))))
+    (if (not (__acr_rt_pid_alive node))
+      nil
+      (let ((me (self)))
+        (monitor node)
+        (send node (SwimStop me))
+        (recv-match
+          ((SwimStopped from) :when (equal from node)
+           (recv-match ((list 'down p _) :when (equal p node) t) ((:after 2000) nil))
+           t)
+          ((list 'down p _) :when (equal p node) nil)
+          ((:after 5000) nil))))))

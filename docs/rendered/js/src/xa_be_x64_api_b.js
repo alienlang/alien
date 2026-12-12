@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 129 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2371,5 +2371,101 @@ function xaBeX64DedupLeaR11(ir) {
   } else {
     return ir;
   }
+}
+
+/** Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`. */
+// local
+function xaBeX64LblTailMap(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const ins = head(xs);
+    return xaBeX64LblTailMap(tail(xs), ((head(ins) === 0n) ? mapPut(m, nth(1n, ins), tail(xs)) : m));
+  }
+}
+
+/** Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path. */
+// local
+/** @param {bigint} budget */
+function xaBeX64R11DeadWl(cur, wl, lblM, defs, seen, budget) {
+  if ((budget <= 0n)) {
+    return null;
+  } else if ((cur === null)) {
+    if ((wl === null)) {
+      return true;
+    } else {
+      return xaBeX64R11DeadWl(head(wl), tail(wl), lblM, defs, seen, al_wrap((budget - 1n)));
+    }
+  } else {
+    const ins = head(cur);
+    const op = head(ins);
+    const b1 = al_wrap((budget - 1n));
+    if ((op === 0n)) {
+      const lbl = nth(1n, ins);
+      if (seen.has(lbl)) {
+        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+      } else {
+        return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, mapPut(seen, lbl, true), b1);
+      }
+    } else if ((op === 21n)) {
+      return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+    } else if (((op === 7n) || (op === 8n))) {
+      const tgt = nth(1n, ins);
+      if (lblM.has(tgt)) {
+        if (seen.has(tgt)) {
+          return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+        } else {
+          return xaBeX64R11DeadWl((lblM.get(tgt) ?? null), wl, lblM, defs, mapPut(seen, tgt, true), b1);
+        }
+      } else if (al_truthy(xaBeX64R11ExtClobberP(tgt, defs))) {
+        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+      } else {
+        return null;
+      }
+    } else if (((op === 5n) || (op === 6n))) {
+      const tgt = nth(2n, ins);
+      if (lblM.has(tgt)) {
+        const wl1 = (seen.has(tgt) ? wl : cons((lblM.get(tgt) ?? null), wl));
+        const s1 = (seen.has(tgt) ? seen : mapPut(seen, tgt, true));
+        return xaBeX64R11DeadWl(tail(cur), wl1, lblM, defs, s1, b1);
+      } else if (al_truthy(xaBeX64R11ExtClobberP(tgt, defs))) {
+        return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, seen, b1);
+      } else {
+        return null;
+      }
+    } else if ((op === 9n)) {
+      if (al_truthy(xaBeX64R11ExtClobberP(nth(1n, ins), defs))) {
+        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+      } else {
+        return null;
+      }
+    } else if (((op === 78n) || (op === 139n))) {
+      if ((nth(2n, ins) === 11n)) {
+        return null;
+      } else {
+        return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, seen, b1);
+      }
+    } else {
+      const u = xaBeX64LvStep(ins, 0n, null, null, null, 61759n);
+      const a = xaBeX64LvStep(ins, 131071n, null, null, null, 61759n);
+      if ((!((u & 2048n) === 0n))) {
+        return null;
+      } else if (((a & 2048n) === 0n)) {
+        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+      } else {
+        return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, seen, b1);
+      }
+    }
+  }
+}
+
+/** True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed). */
+function xaBeX64R11DeadCfgP(xs, lblM, defs) {
+  return xaBeX64R11DeadWl(xs, null, lblM, defs, new Map(), 96n);
+}
+
+/** Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`. */
+function xaBeX64TcOvfLblTails(ir) {
+  return xaBeX64LblTailMap(ir, new Map());
 }
 

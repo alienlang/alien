@@ -538,9 +538,14 @@ export function xaObjCoffProcTrelocs(trelocs: unknown, textSz: unknown, localM: 
           throw new Error(("xa-obj-coff-emit: undefined local symbol: " + sname));
         } else {
           const sidx = head(hit);
-          const inl = xaObjCoffChkRel32((tail(hit) + addend), sname);
-          const pm1 = xaObjCoffPatchU32(patchM, off, inl);
-          return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
+          const want = xaObjCoffSecSymIdx(skind);
+          if ((!(sidx === want))) {
+            throw new Error(("xa-obj-coff-emit: section mismatch for local symbol: " + sname));
+          } else {
+            const inl = xaObjCoffChkRel32((tail(hit) + addend), sname);
+            const pm1 = xaObjCoffPatchU32(patchM, off, inl);
+            return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
+          }
         }
       }
     }
@@ -573,9 +578,14 @@ export function xaObjCoffProcDrelocs(drelocs: unknown, dataSz: unknown, localM: 
         throw new Error(("xa-obj-coff-emit: undefined local .data symbol: " + sname));
       } else {
         const sidx = head(hit);
-        const inl = (tail(hit) + addend);
-        const pm1 = xaObjCoffPatchU64(patchM, off, inl);
-        return xaObjCoffProcDrelocs(tail(drelocs), dataSz, localM, extM, pm1, cons([off, sidx, 1n], acc));
+        const want = xaObjCoffSecSymIdx(skind);
+        if ((!(sidx === want))) {
+          throw new Error(("xa-obj-coff-emit: section mismatch for local .data symbol: " + sname));
+        } else {
+          const inl = (tail(hit) + addend);
+          const pm1 = xaObjCoffPatchU64(patchM, off, inl);
+          return xaObjCoffProcDrelocs(tail(drelocs), dataSz, localM, extM, pm1, cons([off, sidx, 1n], acc));
+        }
       }
     }
   }

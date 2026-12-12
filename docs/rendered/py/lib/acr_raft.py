@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 15 structs | 89 effectful]
+# [Alien pure view (python) | 157 fns, 15 structs | 90 effectful]
 # effects: spawn=11
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2746,6 +2746,16 @@ def acr_raft__alive_all(id: int, n: int, acc: dict[int, bool]) -> dict[int, bool
     else:
         return acr_raft__alive_all(al_wrap((id + 1)), n, map_put(acc, id, True))
 
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_raft____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
 # Use a process-local reference on ACR; stock retains the router allocation protocol.
 # local
 # !caps: !actors
@@ -2754,15 +2764,19 @@ def acr_raft__new_ref(cluster: AcrRaft__RaftCluster) -> int:
     if (not (r is None)):
         return r
     else:
-        send(acr_raft__raftcluster_router(cluster), AcrRaft__RouterNewRef(self()))
-        __xar_msg = recv_timeout(2000)  # recv-match
-        if __xar_msg is None:
+        rt = acr_raft__raftcluster_router(cluster)
+        if (not al_truthy(acr_raft____acr_rt_pid_alive(rt))):
             return -1
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrRaft__RaftRefReply(fallback):
-                    return fallback
+            send(rt, AcrRaft__RouterNewRef(self()))
+            __xar_msg = recv_timeout(2000)  # recv-match
+            if __xar_msg is None:
+                return -1
+            else:
+                __xar_m = __xar_msg[1]
+                match __xar_m:
+                    case AcrRaft__RaftRefReply(fallback):
+                        return fallback
 
 # Discard queued replies to older (timed-out) requests so they never answer a later call.
 # local
@@ -2781,34 +2795,61 @@ def acr_raft__drain_stale(ref: int) -> bool:
                 r = r or None
                 return acr_raft__drain_stale(ref)
 
-# Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+# Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
 # local
 # !caps: !actors
-def acr_raft__await_reply(ref: int, timeout_ms: int) -> AcrRaft__RaftResult | None:
-    ms = (timeout_ms if (timeout_ms > 0) else 0)
-    __xar_msg = recv_timeout(ms)  # recv-match
-    if __xar_msg is None:
+def acr_raft__await_reply(router: Pid[AcrRaft__RaftRouterMsg], ref: int, slice: int, rem: int) -> AcrRaft__RaftResult | None:
+    w = (0 if (rem <= 0) else (rem if (rem < slice) else slice))
+    got = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda r: AcrRaft__ResBool(True))(tail(__xar_m))
+                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("raft-write-ok")) and True) and (lambda r: (al_truthy(fixnump(r)) and al_num_eq(r, ref)))(tail(__xar_m)))
+                            else (
+                                (lambda r, res: res)(__xar_m.ref, __xar_m.res)
+                                if (isinstance(__xar_m, AcrRaft__RaftReply) and (lambda r, res: al_num_eq(r, ref))(__xar_m.ref, __xar_m.res))
+                                else None
+                            )
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if (not (got is None)):
+        return got
+    elif (al_wrap((rem - w)) <= 0):
         return None
+    elif al_truthy(acr_raft____acr_rt_pid_alive(router)):
+        return acr_raft__await_reply(router, ref, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case [_xa_m0, *r] if (_xa_m0 == sym("raft-write-ok") and
-                (lambda r: (al_truthy(fixnump(r)) and al_num_eq(r, ref)))((r or None))):
-                r = r or None
-                return AcrRaft__ResBool(True)
-            case AcrRaft__RaftReply(r, res) if al_num_eq(r, ref):
-                return res
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case [_xa_m0, *r] if (_xa_m0 == sym("raft-write-ok") and
+                    (lambda r: (al_truthy(fixnump(r)) and al_num_eq(r, ref)))((r or None))):
+                    r = r or None
+                    return AcrRaft__ResBool(True)
+                case AcrRaft__RaftReply(r, res) if al_num_eq(r, ref):
+                    return res
 
-# Send one correlated control request to the router and await its typed result.
+# Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
 # local
 # !caps: !actors
 def acr_raft__router_call(cluster: AcrRaft__RaftCluster, ref: int, msg: AcrRaft__RaftRouterMsg, timeout_ms: int) -> AcrRaft__RaftResult | None:
-    if (ref < 0):
+    rt = acr_raft__raftcluster_router(cluster)
+    if ((ref < 0) or (not al_truthy(acr_raft____acr_rt_pid_alive(rt)))):
         return None
     else:
         acr_raft__drain_stale(ref)
-        send(acr_raft__raftcluster_router(cluster), msg)
-        return acr_raft__await_reply(ref, timeout_ms)
+        send(rt, msg)
+        return acr_raft__await_reply(rt, ref, 25, (timeout_ms if (timeout_ms > 0) else 0))
 
 # Sleep for ms milliseconds without consuming any mailbox message.
 # local
@@ -2820,30 +2861,33 @@ def acr_raft__sleep_ms(ms: int) -> bool:
     else:
         return None
 
-# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-# remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
+# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
 # local
 # !caps: !actors
 def acr_raft__client_call(cluster: AcrRaft__RaftCluster, target: int, req: AcrRaft__RaftClientReq, budget: int) -> AcrRaft__RaftResult | None:
-    ref_2 = acr_raft__new_ref(cluster)
-    if (ref_2 < 0):
+    rt = acr_raft__raftcluster_router(cluster)
+    if (not al_truthy(acr_raft____acr_rt_pid_alive(rt))):
         return None
     else:
-        acr_raft__drain_stale(ref_2)
-        send(acr_raft__raftcluster_router(cluster), AcrRaft__RouterClient(self(), ref_2, target, req))
-        res = acr_raft__await_reply(ref_2, budget)
-        if (res is None):
+        ref_2 = acr_raft__new_ref(cluster)
+        if (ref_2 < 0):
             return None
-        elif ((budget > 20) and
-            al_truthy((lambda __xar_m: (
-                al_bool((target < 0))
-                if isinstance(__xar_m, AcrRaft__ResNotLeader)
-                else (True if isinstance(__xar_m, AcrRaft__ResNotReady) else None)
-            ))(res))):
-            acr_raft__sleep_ms(15)
-            return acr_raft__client_call(cluster, target, req, al_wrap((budget - 20)))
         else:
-            return res
+            acr_raft__drain_stale(ref_2)
+            send(rt, AcrRaft__RouterClient(self(), ref_2, target, req))
+            res = acr_raft__await_reply(rt, ref_2, 25, (budget if (budget > 0) else 0))
+            if (res is None):
+                return None
+            elif ((budget > 20) and
+                al_truthy((lambda __xar_m: (
+                    al_bool((target < 0))
+                    if isinstance(__xar_m, AcrRaft__ResNotLeader)
+                    else (True if isinstance(__xar_m, AcrRaft__ResNotReady) else None)
+                ))(res))):
+                acr_raft__sleep_ms(15)
+                return acr_raft__client_call(cluster, target, req, al_wrap((budget - 20)))
+            else:
+                return res
 
 # Extract a boolean outcome; any other result or a timeout is nil (not acknowledged).
 # local
@@ -3010,15 +3054,20 @@ def acr_raft__raft_chaos_stats(cluster: AcrRaft__RaftCluster) -> tuple[int, int,
 def acr_raft__raft_leader(cluster: AcrRaft__RaftCluster) -> int:
     return acr_raft__rcall_as(cluster, acr_raft__routerleader, None, -1, AcrRaft__ResLeader(id), id)
 
-# Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+# Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
 # !caps: !actors
 def acr_raft__raft_await_leader(cluster: AcrRaft__RaftCluster, timeout_ms: int) -> int:
-    lid = acr_raft__raft_leader(cluster)
-    if ((lid >= 0) or (timeout_ms <= 0)):
-        return lid
+    if (not al_truthy(acr_raft____acr_rt_pid_alive(acr_raft__raftcluster_router(cluster)))):
+        return -1
     else:
-        acr_raft__sleep_ms(10)
-        return acr_raft__raft_await_leader(cluster, al_wrap((timeout_ms - 10)))
+        lid = acr_raft__raft_leader(cluster)
+        if ((lid >= 0) or
+            (timeout_ms <= 0) or
+            (not al_truthy(acr_raft____acr_rt_pid_alive(acr_raft__raftcluster_router(cluster))))):
+            return lid
+        else:
+            acr_raft__sleep_ms(10)
+            return acr_raft__raft_await_leader(cluster, al_wrap((timeout_ms - 10)))
 
 # Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
 # !caps: !actors
@@ -3030,8 +3079,36 @@ def acr_raft__raft_node_state(cluster: AcrRaft__RaftCluster, id: int) -> AcrRaft
 def acr_raft__raft_snapshot(cluster: AcrRaft__RaftCluster) -> bool:
     return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routersnapshot))
 
-# Stop the router and every replica actor.
+# Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
 # !caps: !actors
 def acr_raft__raft_cluster_stop(cluster: AcrRaft__RaftCluster) -> bool:
-    return acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerstop))
+    rt = acr_raft__raftcluster_router(cluster)
+    if (not al_truthy(acr_raft____acr_rt_pid_alive(rt))):
+        return None
+    else:
+        ref_2 = acr_raft__new_ref(cluster)
+        if (ref_2 < 0):
+            return None
+        else:
+            acr_raft__drain_stale(ref_2)
+            monitor(rt)
+            send(rt, AcrRaft__RouterStop(self(), ref_2))
+            __xar_msg = recv_timeout(2000)  # recv-match
+            if __xar_msg is None:
+                return None
+            else:
+                __xar_m = __xar_msg[1]
+                match __xar_m:
+                    case AcrRaft__RaftReply(r, res) if al_num_eq(r, ref_2):
+                        __xar_msg_2 = recv_timeout(2000)  # recv-match
+                        if __xar_msg_2 is None:
+                            None
+                        else:
+                            __xar_m_2 = __xar_msg_2[1]
+                            match __xar_m_2:
+                                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, rt)):
+                                    True
+                        return acr_raft__result_bool(res)
+                    case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, rt)):
+                        return None
 

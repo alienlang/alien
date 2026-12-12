@@ -1899,8 +1899,9 @@
              (w-next (car (cdr (cdr (cdr (cdr step-r))))))
              (pf-next (cdr (cdr (cdr (cdr (cdr step-r))))))
              (lp-freed (free-at lp-next pf-next idx recycle))
-             (ixc-post (fold/update-rdi-ixc (StepCtxRec-prog ctx) env (StepCtxRec-u32-vars ctx)
-                                            (ctx-ib ctx) (ctx-ixc ctx) (StepCtxRec-ymm-mode ctx) st))
+             (ixc-post (fold/update-rdi-ixc (StepCtxRec-prog ctx) (StepCtxRec-reg-remap ctx) env
+                                            (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-ixc ctx)
+                                            (StepCtxRec-ymm-mode ctx) st))
              (ctx-post (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-kregs ctx) ixc-post))
              (ctx-next
                (match st
