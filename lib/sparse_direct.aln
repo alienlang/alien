@@ -527,38 +527,53 @@
   (def- block-gather-all ((perm i32-vec) (bs (vec f64-vec)) (y !f64-vec) (r i64) (n i64) (m i64)) -> !f64-vec
     (if (fx>= r m) y (block-gather-all perm bs (block-gather perm (vec-ref bs r) y 0 n m r) (fx+ r 1) n m)))
 
-  ;; Scales block row s..s+m by inv-dv = 1/dv in 256-bit AVX2 (replaces m divsd per column with mulsd).
-  (def- block-scale-row ((y !f64-vec) (s i64) (inv-dv f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m) y (block-scale-row (f64-vec-set y (fx+ s r) (f64* (f64-vec-ref y (fx+ s r)) inv-dv)) s inv-dv (fx+ r 1) m)))
+  ;; Divides block row s..s+m by exact diagonal dv in 256-bit AVX2 (bit-identical to csc-lsolve).
+  (def- block-div-row ((y !f64-vec) (s i64) (dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-div-row (f64-vec-set y (fx+ s r) (f64/ (f64-vec-ref y (fx+ s r)) dv)) s dv (fx+ r 1) m)))
 
   ;; Copies y[s..s+m) into disjoint scratch row[0..m) (zero aliasing -> 256-bit AVX2 vectorizable).
   (def- block-copy-to ((y &f64-vec) (s i64) (row !f64-vec) (r i64) (m i64)) -> !f64-vec
     (if (fx>= r m) row (block-copy-to y s (f64-vec-set row r (f64-vec-ref y (fx+ s r))) (fx+ r 1) m)))
 
-  ;; Copies scaled acc[0..m) * inv-dv back into y[s..s+m) in 256-bit AVX2.
-  (def- block-store-scaled ((acc &f64-vec) (y !f64-vec) (s i64) (inv-dv f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m) y (block-store-scaled acc (f64-vec-set y (fx+ s r) (f64* (f64-vec-ref acc r) inv-dv)) s inv-dv (fx+ r 1) m)))
+  ;; Copies exact acc[0..m) / dv back into y[s..s+m) in 256-bit AVX2 (bit-identical to csc-ltsolve).
+  (def- block-store-div ((acc &f64-vec) (y !f64-vec) (s i64) (dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-store-div acc (f64-vec-set y (fx+ s r) (f64/ (f64-vec-ref acc r) dv)) s dv (fx+ r 1) m)))
 
-  ;; Branch-free 256-bit AVX2 forward scatter y[d+r] -= l * row[r] using disjoint row != y!
+  ;; True iff every lane of row[r..m) is nonzero (when true, branchless AVX2 axpy matches csc-lsolve's zero-skip bit-for-bit).
+  (def- block-row-all-nz? ((row &f64-vec) (r i64) (m i64)) -> bool
+    (cond ((fx>= r m) t) ((f64= (f64-vec-ref row r) 0.0) nil) (t (block-row-all-nz? row (fx+ r 1) m))))
+
+  ;; Exact zero-skipping forward scatter matching csc-lsolve bit-for-bit (preserving -0.0 when row[r] == 0.0).
+  (def- block-axpy-skip ((y !f64-vec) (row &f64-vec) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y
+      (let ((v (f64-vec-ref row r)))
+        (if (f64= v 0.0)
+          (block-axpy-skip y row d l (fx+ r 1) m)
+          (let ((k (fx+ d r)))
+            (block-axpy-skip (f64-vec-set y k (f64- (f64-vec-ref y k) (f64* l v))) row d l (fx+ r 1) m))))))
+
+  ;; Branch-free 256-bit AVX2 forward scatter y[d+r] -= l * row[r] using disjoint nonzero row != y.
   (def- block-axpy-vec ((y !f64-vec) (row &f64-vec) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
     (if (fx>= r m) y
       (let ((k (fx+ d r)))
         (block-axpy-vec (f64-vec-set y k (f64- (f64-vec-ref y k) (f64* l (f64-vec-ref row r)))) row d l (fx+ r 1) m))))
 
-  ;; Applies strictly-lower entries p..end-1 of column j using 256-bit AVX2 block-axpy-vec against disjoint row.
-  (def- block-lcol-vec ((li i32-vec) (lx f64-vec) (y !f64-vec) (row &f64-vec) (p i64) (end i64) (m i64)) -> !f64-vec
+  ;; Applies strictly-lower entries p..end-1 of column j using AVX2 when all lanes of row are nonzero, else exact skip.
+  (def- block-lcol-vec ((li i32-vec) (lx f64-vec) (y !f64-vec) (row &f64-vec) (p i64) (end i64) (m i64) (all-nz bool)) -> !f64-vec
     (if (fx>= p end) y
-      (block-lcol-vec li lx (block-axpy-vec y row (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m)
-        row (fx+ p 1) end m)))
+      (let ((d (fx* (i32-vec-ref li p) m)) (l (f64-vec-ref lx p)))
+        (block-lcol-vec li lx (if all-nz (block-axpy-vec y row d l 0 m) (block-axpy-skip y row d l 0 m))
+          row (fx+ p 1) end m all-nz))))
 
-  ;; Forward solve L Y = Y over columns j..n-1 using disjoint scratch row for 256-bit AVX2 scatters.
+  ;; Forward solve L Y = Y over columns j..n-1 (bit-identical to sequential csc-lsolve on every lane).
   (def- block-lsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (row !f64-vec) (j i64) (n i64) (m i64)) -> !f64-vec
     (if (fx>= j n)
       y
-      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (inv-dv (f64/ 1.0 (f64-vec-ref lx p0)))
-             ((y1 !f64-vec) (block-scale-row y s inv-dv 0 m))
-             ((row1 !f64-vec) (block-copy-to y1 s row 0 m)))
-        (block-lsolve lp li lx (block-lcol-vec li lx y1 row1 (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) m) row1 (fx+ j 1) n m))))
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (dv (f64-vec-ref lx p0))
+             ((y1 !f64-vec) (block-div-row y s dv 0 m))
+             ((row1 !f64-vec) (block-copy-to y1 s row 0 m))
+             (all-nz (block-row-all-nz? row1 0 m)))
+        (block-lsolve lp li lx (block-lcol-vec li lx y1 row1 (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) m all-nz) row1 (fx+ j 1) n m))))
 
   ;; 256-bit AVX2 backward accumulation into disjoint acc: acc[r] -= l * y[d + r].
   (def- block-dot-acc ((acc !f64-vec) (y &f64-vec) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
@@ -588,14 +603,14 @@
        (block-ltcol-acc li lx (block-dot-acc acc y (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m) y (fx+ p 1) end m))
       (t acc)))
 
-  ;; Backward solve L^T Y = Y over columns j down to 0 using disjoint 256-bit AVX2 accumulator acc.
+  ;; Backward solve L^T Y = Y over columns j down to 0 using disjoint 256-bit AVX2 accumulator acc (bit-identical to csc-ltsolve).
   (def- block-ltsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (acc !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx< j 0)
       y
-      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (inv-dv (f64/ 1.0 (f64-vec-ref lx p0)))
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (dv (f64-vec-ref lx p0))
              ((acc1 !f64-vec) (block-copy-to y s acc 0 m))
              ((acc2 !f64-vec) (block-ltcol-acc li lx acc1 y (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) m))
-             ((y1 !f64-vec) (block-store-scaled acc2 y s inv-dv 0 m)))
+             ((y1 !f64-vec) (block-store-div acc2 y s dv 0 m)))
         (block-ltsolve lp li lx y1 acc2 (fx- j 1) m))))
 
   ;; Scatters block column r back to natural order: x[perm[i]] = y[i*m + r].
