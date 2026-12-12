@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 94 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1170,16 +1170,25 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-/// a pattern binds names in shapes this pass does not model.
+/// Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+/// handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 [[nodiscard]] AlVal xa_ref_wr_env_shadow(auto stk, auto env) {
   if (al_is_null(stk)) {
     return env;
   } else if (al_is_pair(al_head(stk))) {
-    return xa_ref_wr_env_shadow(
-      al_cons(al_head(al_head(stk)), al_cons(al_tail(al_head(stk)), al_tail(stk))),
-      env
-    );
+    const auto p = al_head(stk);
+    const auto hn = al_if(al_is_sym(al_head(p)), [&]() { return xa_ref_low(al_head(p)); }, [&]() { return ""; });
+    if (al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
+      return xa_ref_wr_env_shadow(al_tail(stk), env);
+    } else if (al_equal(hn, "record")) {
+      return xa_ref_wr_env_shadow(xa_ref_fv_push_rec_items(al_tail(p), al_tail(stk)), env);
+    } else if (al_equal(hn, ":") &&
+      al_truthy(xa_proper_list_p(p)) &&
+      al_equal(xa_list_len(p), int64_t{3})) {
+      return xa_ref_wr_env_shadow(al_cons(al_nth(int64_t{1}, p), al_tail(stk)), env);
+    } else {
+      return xa_ref_wr_env_shadow(al_cons(al_head(p), al_cons(al_tail(p), al_tail(stk))), env);
+    }
   } else if (al_is_sym(al_head(stk)) && (!al_is_null(al_head(stk)))) {
     return xa_ref_wr_env_shadow(al_tail(stk), xa_avl_put(xa_ref_low(al_head(stk)), " ?sh", env));
   } else {
@@ -1253,8 +1262,8 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-/// under a scope where every pattern symbol is shadowed when `pat-p`.
+/// Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+/// expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 [[nodiscard]] AlVal xa_ref_wr_clause_items(auto cls, auto env, auto pat_p, auto acc) {
   if (al_is_null(cls)) {
     return al_reverse(acc);
@@ -1262,13 +1271,14 @@ inline std::string al_string_downcase(std::string s) {
     return xa_rev_prepend(acc, al_list(al_cons(al_sym("tail"), cls)));
   } else if (al_is_pair(al_head(cls)) && al_truthy(xa_proper_list_p(al_head(cls)))) {
     const auto cenv = al_if(al_truthy(pat_p), [&]() { return xa_ref_wr_env_shadow(al_list(al_head(al_head(cls))), env); }, [&]() { return env; });
+    const auto hitem = al_if(al_truthy(pat_p), [&]() { return al_list(al_sym("p"), al_head(al_head(cls)), env); }, [&]() { return al_cons(al_sym("r"), al_head(al_head(cls))); });
     return xa_ref_wr_clause_items(
       al_tail(cls),
       env,
       pat_p,
       al_cons(al_list(
         al_sym("s"),
-        al_cons(al_cons(al_sym("r"), al_head(al_head(cls))), xa_ref_wr_items(al_tail(al_head(cls)), cenv, nullptr))
+        al_cons(hitem, xa_ref_wr_items(al_tail(al_head(cls)), cenv, nullptr))
       ), acc)
     );
   } else {
@@ -1337,8 +1347,78 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-/// list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+/// Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+/// then-branch while keeping the else-branch under the outer scope `env`.
+[[nodiscard]] AlVal xa_ref_wr_plan_some(auto x, auto hs, auto env) {
+  const auto bs0 = al_nth(int64_t{1}, x);
+  const auto rest = al_tail(al_tail(x));
+  const auto is_if = al_equal(hs, "if-some");
+  const auto then_es = [&]() -> AlVal {
+    if (al_truthy(is_if)) {
+      if (al_is_pair(rest)) {
+        return al_list(al_head(rest));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return rest;
+    }
+  }();
+  const auto else_es = al_if((al_truthy(is_if) && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+  if (al_is_pair(bs0) &&
+    al_is_sym(al_head(bs0)) &&
+    al_truthy(xa_proper_list_p(bs0)) &&
+    al_equal(xa_list_len(bs0), int64_t{2})) {
+    const auto benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env));
+    return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(
+      al_sym("s"),
+      al_list(
+        al_cons(al_sym("r"), al_head(bs0)),
+        al_list(al_sym("e"), al_nth(int64_t{1}, bs0), env)
+      )
+    ), xa_append_fast(
+      xa_ref_wr_items(then_es, benv, nullptr),
+      xa_ref_wr_items(else_es, env, nullptr)
+    )));
+  } else if (al_is_pair(bs0)) {
+    const auto r = xa_ref_wr_letstar_items(bs0, env, nullptr);
+    return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("s"), al_head(r)), xa_append_fast(
+      xa_ref_wr_items(then_es, al_tail(r), nullptr),
+      xa_ref_wr_items(else_es, env, nullptr)
+    )));
+  } else {
+    return xa_ref_wr_items(x, env, nullptr);
+  }
+}
+
+/// Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+/// under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+[[nodiscard]] AlVal xa_ref_wr_plan_ifm(auto x, auto hs, auto env) {
+  const auto pat = al_nth(int64_t{1}, x);
+  const auto scrut = al_nth(int64_t{2}, x);
+  const auto rest = al_tail(al_tail(al_tail(x)));
+  const auto is_if = al_equal(hs, "if-match");
+  const auto penv = xa_ref_wr_env_shadow(al_list(pat), env);
+  const auto then_es = [&]() -> AlVal {
+    if (al_truthy(is_if)) {
+      if (al_is_pair(rest)) {
+        return al_list(al_head(rest));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return rest;
+    }
+  }();
+  const auto else_es = al_if((al_truthy(is_if) && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+  return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("p"), pat, env), al_cons(al_list(al_sym("e"), scrut, env), xa_append_fast(
+    xa_ref_wr_items(then_es, penv, nullptr),
+    xa_ref_wr_items(else_es, env, nullptr)
+  ))));
+}
+
+/// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+/// walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 [[nodiscard]] AlVal xa_ref_wr_plan(auto x, auto env) {
   const auto hs = al_if(al_is_sym(al_head(x)), [&]() { return xa_ref_low(al_head(x)); }, [&]() { return ""; });
   if (al_is_null(xa_proper_list_p(x))) {
@@ -1351,6 +1431,10 @@ inline std::string al_string_downcase(std::string s) {
     return xa_ref_wr_plan_bind(x, hs, env);
   } else if (al_truthy(xa_str_in(hs, "bind", "mv-let")) && (xa_list_len(x) >= int64_t{3})) {
     return xa_ref_wr_plan_bind(x, hs, env);
+  } else if (al_truthy(xa_str_in(hs, "if-some", "when-some")) && (xa_list_len(x) >= int64_t{3})) {
+    return xa_ref_wr_plan_some(x, hs, env);
+  } else if (al_truthy(xa_str_in(hs, "if-match", "when-match")) && (xa_list_len(x) >= int64_t{4})) {
+    return xa_ref_wr_plan_ifm(x, hs, env);
   } else if (al_truthy(xa_str_in(hs, "match", "case")) && al_is_pair(al_tail(x))) {
     return al_cons(al_cons(al_sym("r"), al_head(x)), al_cons(al_list(al_sym("e"), al_nth(int64_t{1}, x), env), xa_ref_wr_clause_items(al_tail(al_tail(x)), env, al_equal(hs, "match"), nullptr)));
   } else if (al_equal(hs, "recv-match")) {
@@ -1567,6 +1651,122 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+[[nodiscard]] AlVal xa_ref_wr_pat_items(auto xs, auto env, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(xs))) {
+    return xa_rev_prepend(acc, al_list(al_cons(al_sym("tail"), xs)));
+  } else {
+    return xa_ref_wr_pat_items(
+      al_tail(xs),
+      env,
+      al_cons(al_list(al_sym("p"), al_head(xs), env), acc)
+    );
+  }
+}
+
+/// Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+/// nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+[[nodiscard]] AlVal xa_ref_wr_pat_rec_items(auto its, auto env, auto acc) {
+  if (al_is_null(its)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(its))) {
+    return xa_rev_prepend(acc, al_list(al_cons(al_sym("tail"), its)));
+  } else if (al_is_null(al_is_pair(al_head(its))) || al_is_null(xa_proper_list_p(al_head(its)))) {
+    return xa_ref_wr_pat_rec_items(
+      al_tail(its),
+      env,
+      al_cons(al_cons(al_sym("r"), al_head(its)), acc)
+    );
+  } else {
+    const auto it = al_head(its);
+    const auto n = xa_list_len(it);
+    const auto item = [&]() -> AlVal {
+      if (al_equal(n, int64_t{4})) {
+        return al_list(
+          al_sym("s"),
+          al_list(
+            al_cons(al_sym("r"), al_nth(int64_t{0}, it)),
+            al_cons(al_sym("r"), al_nth(int64_t{1}, it)),
+            al_cons(al_sym("r"), al_nth(int64_t{2}, it)),
+            al_list(al_sym("e"), al_nth(int64_t{3}, it), env)
+          )
+        );
+      } else if (al_equal(n, int64_t{3})) {
+        return al_list(
+          al_sym("s"),
+          al_list(
+            al_cons(al_sym("r"), al_nth(int64_t{0}, it)),
+            al_cons(al_sym("r"), al_nth(int64_t{1}, it)),
+            al_list(al_sym("p"), al_nth(int64_t{2}, it), env)
+          )
+        );
+      } else if (al_equal(n, int64_t{2})) {
+        return al_list(
+          al_sym("s"),
+          al_list(
+            al_cons(al_sym("r"), al_nth(int64_t{0}, it)),
+            al_list(al_sym("p"), al_nth(int64_t{1}, it), env)
+          )
+        );
+      } else {
+        return al_cons(al_sym("r"), it);
+      }
+    }();
+    return xa_ref_wr_pat_rec_items(al_tail(its), env, al_cons(item, acc));
+  }
+}
+
+/// Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+[[nodiscard]] AlVal xa_ref_wr_pat(auto p, auto env, auto cx, auto kstk) {
+  if (al_is_null(al_is_pair(p)) || al_is_null(xa_mpat_pslots_p(p))) {
+    return xa_ref_wr_cont(p, cx, kstk);
+  } else {
+    const auto hn = xa_mpat_hn(p);
+    if (al_equal(hn, "record")) {
+      return xa_ref_wr_step(
+        cx,
+        al_cons(al_list(
+          al_sym("s"),
+          al_cons(al_cons(al_sym("r"), al_head(p)), xa_ref_wr_pat_rec_items(al_tail(p), env, nullptr)),
+          nullptr,
+          nullptr,
+          nullptr
+        ), kstk)
+      );
+    } else if (al_equal(hn, ":") &&
+      al_truthy(xa_proper_list_p(p)) &&
+      al_equal(xa_list_len(p), int64_t{3})) {
+      return xa_ref_wr_step(
+        cx,
+        al_cons(al_list(
+          al_sym("s"),
+          al_list(
+            al_cons(al_sym("r"), al_head(p)),
+            al_list(al_sym("p"), al_nth(int64_t{1}, p), env),
+            al_cons(al_sym("r"), al_nth(int64_t{2}, p))
+          ),
+          nullptr,
+          nullptr,
+          nullptr
+        ), kstk)
+      );
+    } else {
+      return xa_ref_wr_step(
+        cx,
+        al_cons(al_list(
+          al_sym("s"),
+          al_cons(al_cons(al_sym("r"), al_head(p)), xa_ref_wr_pat_items(al_tail(p), env, nullptr)),
+          nullptr,
+          nullptr,
+          nullptr
+        ), kstk)
+      );
+    }
+  }
+}
+
 /// Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 /// `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 [[nodiscard]] AlVal xa_ref_wr_step(auto cx, auto kstk) {
@@ -1611,6 +1811,8 @@ inline std::string al_string_downcase(std::string s) {
         cx,
         al_cons(al_list(al_sym("s"), al_nth(int64_t{1}, it), nullptr, nullptr, nullptr), al_cons(nfr, rem))
       );
+    } else if (al_eq(al_head(it), al_sym("p"))) {
+      return xa_ref_wr_pat(al_nth(int64_t{1}, it), al_nth(int64_t{2}, it), cx, al_cons(nfr, rem));
     } else {
       return xa_ref_wr_eval(al_nth(int64_t{1}, it), al_nth(int64_t{2}, it), cx, al_cons(nfr, rem));
     }
@@ -1650,7 +1852,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-/// `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+/// `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 [[nodiscard]] AlVal xa_ref_wr_binders_p(auto stk, auto n) {
   if (al_is_null(stk) || (n > int64_t{200000})) {
     return (n > int64_t{200000});
@@ -1660,7 +1862,17 @@ inline std::string al_string_downcase(std::string s) {
       al_truthy(xa_str_in(xa_ref_low(al_head(x)), "quote", "quasiquote"))) {
       return xa_ref_wr_binders_p(al_tail(stk), (n + int64_t{1}));
     } else if (al_is_sym(al_head(x)) &&
-      al_truthy(xa_str_in(xa_ref_low(al_head(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let"))) {
+      al_truthy(xa_str_in(
+        xa_ref_low(al_head(x)),
+        "lambda",
+        "let",
+        "let*",
+        "par-let",
+        "bind",
+        "mv-let",
+        "if-some",
+        "when-some"
+      ))) {
       return true;
     } else {
       return xa_ref_wr_binders_p(

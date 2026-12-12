@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 94 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_recv_parts/4, xa_ref_wr_merge_fix/5, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
+-export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan_some/3, xa_ref_wr_plan_ifm/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_recv_parts/4, xa_ref_wr_merge_fix/5, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_pat_items/3, xa_ref_wr_pat_rec_items/3, xa_ref_wr_pat/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
 
 %% True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
 %% compound linear length expression headed by `+`, `-` or `*`.
@@ -657,13 +657,27 @@ xa_ref_wr_env_adds(Env, Bs, LetP) ->
         false -> xa_ref_wr_env_adds(xa_ref_wr_env_add(Env, xa_ref_wr_bnd(al_car(Bs), LetP)), al_cdr(Bs), LetP)
     end.
 
-%% Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-%% a pattern binds names in shapes this pass does not model.
+%% Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+%% handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 xa_ref_wr_env_shadow(Stk, Env) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Env;
         false -> case al_pairp(al_car(Stk)) of
-            true -> xa_ref_wr_env_shadow([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Env);
+            true -> P = al_car(Stk),
+            Hn = case is_atom(al_car(P)) of
+                true -> xa_ref_low(al_car(P));
+                false -> ""
+            end,
+            case al_truthy(xa_str_in(Hn, "quote", "__xa_vec_lit")) of
+                true -> xa_ref_wr_env_shadow(al_cdr(Stk), Env);
+                false -> case (Hn =:= "record") of
+                    true -> xa_ref_wr_env_shadow(xa_ref_fv_push_rec_items(al_cdr(P), al_cdr(Stk)), Env);
+                    false -> case ((Hn =:= ":") andalso al_truthy(xa_proper_list_p(P)) andalso (xa_list_len(P) =:= 3)) of
+                        true -> xa_ref_wr_env_shadow(al_cons(al_nth(1, P), al_cdr(Stk)), Env);
+                        false -> xa_ref_wr_env_shadow([al_car(P) | al_cons(al_cdr(P), al_cdr(Stk))], Env)
+                    end
+                end
+            end;
             false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
                 true -> xa_ref_wr_env_shadow(al_cdr(Stk), xa_avl_put(xa_ref_low(al_car(Stk)), " ?sh", Env));
                 false -> xa_ref_wr_env_shadow(al_cdr(Stk), Env)
@@ -724,8 +738,8 @@ xa_ref_wr_letstar_items(Bs, Env, Acc) ->
         end
     end.
 
-%% Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-%% under a scope where every pattern symbol is shadowed when `pat-p`.
+%% Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+%% expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 xa_ref_wr_clause_items(Cls, Env, PatP, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
@@ -736,11 +750,15 @@ xa_ref_wr_clause_items(Cls, Env, PatP, Acc) ->
                     true -> xa_ref_wr_env_shadow([al_car(al_car(Cls))], Env);
                     false -> Env
                 end,
+                Hitem = case al_truthy(PatP) of
+                    true -> [p, al_car(al_car(Cls)), Env];
+                    false -> al_cons(r, al_car(al_car(Cls)))
+                end,
                 xa_ref_wr_clause_items(
                     al_cdr(Cls),
                     Env,
                     PatP,
-                    al_cons([s, al_cons(al_cons(r, al_car(al_car(Cls))), xa_ref_wr_items(al_cdr(al_car(Cls)), Cenv, nil))], Acc)
+                    al_cons([s, al_cons(Hitem, xa_ref_wr_items(al_cdr(al_car(Cls)), Cenv, nil))], Acc)
                 );
                 false -> xa_ref_wr_clause_items(al_cdr(Cls), Env, PatP, al_cons(al_cons(r, al_car(Cls)), Acc))
             end
@@ -789,8 +807,61 @@ xa_ref_wr_plan_bind(X, Hs, Env) ->
         end
     end.
 
-%% Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-%% list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+%% Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+%% then-branch while keeping the else-branch under the outer scope `env`.
+xa_ref_wr_plan_some(X, Hs, Env) ->
+    Bs0 = al_nth(1, X),
+    Rest = al_cdr(al_cdr(X)),
+    IsIf = (Hs =:= "if-some"),
+    ThenEs = case al_truthy(IsIf) of
+        true ->
+            case (is_list(Rest) andalso Rest =/= []) of
+                true -> [al_car(Rest)];
+                false -> nil
+            end;
+        false -> Rest
+    end,
+    ElseEs = case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+        true -> al_cdr(Rest);
+        false -> nil
+    end,
+    case ((is_list(Bs0) andalso Bs0 =/= []) andalso
+        is_atom(al_car(Bs0)) andalso
+        al_truthy(xa_proper_list_p(Bs0)) andalso
+        (xa_list_len(Bs0) =:= 2)) of
+        true -> Benv = xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(Bs0, Env)),
+        [al_cons(r, al_car(X)) | al_cons([s, [al_cons(r, al_car(Bs0)), [e, al_nth(1, Bs0), Env]]], xa_append_fast(xa_ref_wr_items(ThenEs, Benv, nil), xa_ref_wr_items(ElseEs, Env, nil)))];
+        false -> case (is_list(Bs0) andalso Bs0 =/= []) of
+            true -> R = xa_ref_wr_letstar_items(Bs0, Env, nil),
+            [al_cons(r, al_car(X)) | al_cons([s, al_car(R)], xa_append_fast(xa_ref_wr_items(ThenEs, al_cdr(R), nil), xa_ref_wr_items(ElseEs, Env, nil)))];
+            false -> xa_ref_wr_items(X, Env, nil)
+        end
+    end.
+
+%% Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+%% under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+xa_ref_wr_plan_ifm(X, Hs, Env) ->
+    Pat = al_nth(1, X),
+    Scrut = al_nth(2, X),
+    Rest = al_cdr(al_cdr(al_cdr(X))),
+    IsIf = (Hs =:= "if-match"),
+    Penv = xa_ref_wr_env_shadow([Pat], Env),
+    ThenEs = case al_truthy(IsIf) of
+        true ->
+            case (is_list(Rest) andalso Rest =/= []) of
+                true -> [al_car(Rest)];
+                false -> nil
+            end;
+        false -> Rest
+    end,
+    ElseEs = case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+        true -> al_cdr(Rest);
+        false -> nil
+    end,
+    [al_cons(r, al_car(X)) | [[p, Pat, Env] | al_cons([e, Scrut, Env], xa_append_fast(xa_ref_wr_items(ThenEs, Penv, nil), xa_ref_wr_items(ElseEs, Env, nil)))]].
+
+%% Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+%% walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 xa_ref_wr_plan(X, Env) ->
     Hs = case is_atom(al_car(X)) of
         true -> xa_ref_low(al_car(X));
@@ -806,16 +877,22 @@ xa_ref_wr_plan(X, Env) ->
                 true -> xa_ref_wr_plan_bind(X, Hs, Env);
                 false -> case (al_truthy(xa_str_in(Hs, "bind", "mv-let")) andalso (xa_list_len(X) >= 3)) of
                     true -> xa_ref_wr_plan_bind(X, Hs, Env);
-                    false -> case (al_truthy(xa_str_in(Hs, "match", "case")) andalso al_pairp(al_cdr(X))) of
-                        true -> [al_cons(r, al_car(X)) | al_cons([e, al_nth(1, X), Env], xa_ref_wr_clause_items(al_cdr(al_cdr(X)), Env, (Hs =:= "match"), nil))];
-                        false -> case (Hs =:= "recv-match") of
-                            true -> al_cons(al_cons(r, al_car(X)), xa_ref_wr_clause_items(al_cdr(X), Env, true, nil));
-                            false -> case (Hs =:= "cond") of
-                                true -> al_cons(al_cons(r, al_car(X)), xa_ref_wr_cond_items(al_cdr(X), Env, nil));
-                                false -> case (al_truthy(xa_str_in(Hs, "for", "dolist", "dotimes", "do")) andalso al_pairp(al_cdr(X))) of
-                                    true -> Benv = xa_ref_wr_env_shadow([al_nth(1, X)], Env),
-                                    [al_cons(r, al_car(X)) | al_cons(al_cons(r, al_nth(1, X)), xa_ref_wr_items(al_cdr(al_cdr(X)), Benv, nil))];
-                                    false -> xa_ref_wr_items(X, Env, nil)
+                    false -> case (al_truthy(xa_str_in(Hs, "if-some", "when-some")) andalso (xa_list_len(X) >= 3)) of
+                        true -> xa_ref_wr_plan_some(X, Hs, Env);
+                        false -> case (al_truthy(xa_str_in(Hs, "if-match", "when-match")) andalso (xa_list_len(X) >= 4)) of
+                            true -> xa_ref_wr_plan_ifm(X, Hs, Env);
+                            false -> case (al_truthy(xa_str_in(Hs, "match", "case")) andalso al_pairp(al_cdr(X))) of
+                                true -> [al_cons(r, al_car(X)) | al_cons([e, al_nth(1, X), Env], xa_ref_wr_clause_items(al_cdr(al_cdr(X)), Env, (Hs =:= "match"), nil))];
+                                false -> case (Hs =:= "recv-match") of
+                                    true -> al_cons(al_cons(r, al_car(X)), xa_ref_wr_clause_items(al_cdr(X), Env, true, nil));
+                                    false -> case (Hs =:= "cond") of
+                                        true -> al_cons(al_cons(r, al_car(X)), xa_ref_wr_cond_items(al_cdr(X), Env, nil));
+                                        false -> case (al_truthy(xa_str_in(Hs, "for", "dolist", "dotimes", "do")) andalso al_pairp(al_cdr(X))) of
+                                            true -> Benv = xa_ref_wr_env_shadow([al_nth(1, X)], Env),
+                                            [al_cons(r, al_car(X)) | al_cons(al_cons(r, al_nth(1, X)), xa_ref_wr_items(al_cdr(al_cdr(X)), Benv, nil))];
+                                            false -> xa_ref_wr_items(X, Env, nil)
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -997,6 +1074,74 @@ xa_ref_wr_eval(X, Env, Cx, Kstk) ->
         end
     end.
 
+%% Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+xa_ref_wr_pat_items(Xs, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> xa_rev_prepend(Acc, [al_cons(tail, Xs)]);
+            false -> xa_ref_wr_pat_items(al_cdr(Xs), Env, al_cons([p, al_car(Xs), Env], Acc))
+        end
+    end.
+
+%% Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+%% nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+xa_ref_wr_pat_rec_items(Its, Env, Acc) ->
+    case (Its =:= nil orelse Its =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Its) andalso Its =/= [])) of
+            true -> xa_rev_prepend(Acc, [al_cons(tail, Its)]);
+            false -> case (al_null(al_pairp(al_car(Its))) orelse al_null(xa_proper_list_p(al_car(Its)))) of
+                true -> xa_ref_wr_pat_rec_items(al_cdr(Its), Env, al_cons(al_cons(r, al_car(Its)), Acc));
+                false -> It = al_car(Its),
+                N = xa_list_len(It),
+                Item = case (N =:= 4) of
+                    true -> [
+                        s,
+                        [
+                            al_cons(r, al_nth(0, It)),
+                            al_cons(r, al_nth(1, It)),
+                            al_cons(r, al_nth(2, It)),
+                            [e, al_nth(3, It), Env]
+                        ]
+                    ];
+                    false -> case (N =:= 3) of
+                        true -> [s, [al_cons(r, al_nth(0, It)), al_cons(r, al_nth(1, It)), [p, al_nth(2, It), Env]]];
+                        false -> case (N =:= 2) of
+                            true -> [s, [al_cons(r, al_nth(0, It)), [p, al_nth(1, It), Env]]];
+                            false -> al_cons(r, It)
+                        end
+                    end
+                end,
+                xa_ref_wr_pat_rec_items(al_cdr(Its), Env, al_cons(Item, Acc))
+            end
+        end
+    end.
+
+%% Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+xa_ref_wr_pat(P, Env, Cx, Kstk) ->
+    case (al_null((is_list(P) andalso P =/= [])) orelse al_null(xa_mpat_pslots_p(P))) of
+        true -> xa_ref_wr_cont(P, Cx, Kstk);
+        false ->
+            Hn = xa_mpat_hn(P),
+            case (Hn =:= "record") of
+                true -> xa_ref_wr_step(
+                    Cx,
+                    al_cons([s, al_cons(al_cons(r, al_car(P)), xa_ref_wr_pat_rec_items(al_cdr(P), Env, nil)), nil, nil, nil], Kstk)
+                );
+                false -> case ((Hn =:= ":") andalso al_truthy(xa_proper_list_p(P)) andalso (xa_list_len(P) =:= 3)) of
+                    true -> xa_ref_wr_step(
+                        Cx,
+                        al_cons([s, [al_cons(r, al_car(P)), [p, al_nth(1, P), Env], al_cons(r, al_nth(2, P))], nil, nil, nil], Kstk)
+                    );
+                    false -> xa_ref_wr_step(
+                        Cx,
+                        al_cons([s, al_cons(al_cons(r, al_car(P)), xa_ref_wr_pat_items(al_cdr(P), Env, nil)), nil, nil, nil], Kstk)
+                    )
+                end
+            end
+    end.
+
 %% Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 %% `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 xa_ref_wr_step(Cx, Kstk) ->
@@ -1027,7 +1172,10 @@ xa_ref_wr_step(Cx, Kstk) ->
                     true -> xa_ref_wr_step(Cx, al_cons([al_car(Fr), al_cdr(Items), Acc, al_nth(3, Fr), al_cdr(It)], Rem));
                     false -> case (al_car(It) =:= s) of
                         true -> xa_ref_wr_step(Cx, [[s, al_nth(1, It), nil, nil, nil] | al_cons(Nfr, Rem)]);
-                        false -> xa_ref_wr_eval(al_nth(1, It), al_nth(2, It), Cx, al_cons(Nfr, Rem))
+                        false -> case (al_car(It) =:= p) of
+                            true -> xa_ref_wr_pat(al_nth(1, It), al_nth(2, It), Cx, al_cons(Nfr, Rem));
+                            false -> xa_ref_wr_eval(al_nth(1, It), al_nth(2, It), Cx, al_cons(Nfr, Rem))
+                        end
                     end
                 end
             end
@@ -1058,7 +1206,7 @@ xa_ref_wr_any_ctr_p(Ps, Rtab, Tnames) ->
     end.
 
 %% True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-%% `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+%% `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 xa_ref_wr_binders_p(Stk, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > 200000)) of
         true -> (N > 200000);
@@ -1067,7 +1215,17 @@ xa_ref_wr_binders_p(Stk, N) ->
             case (is_atom(al_car(X)) andalso al_truthy(xa_str_in(xa_ref_low(al_car(X)), "quote", "quasiquote"))) of
                 true -> xa_ref_wr_binders_p(al_cdr(Stk), (N + 1));
                 false -> case (is_atom(al_car(X)) andalso
-                    al_truthy(xa_str_in(xa_ref_low(al_car(X)), "lambda", "let", "let*", "par-let", "bind", "mv-let"))) of
+                    al_truthy(xa_str_in(
+                        xa_ref_low(al_car(X)),
+                        "lambda",
+                        "let",
+                        "let*",
+                        "par-let",
+                        "bind",
+                        "mv-let",
+                        "if-some",
+                        "when-some"
+                    ))) of
                     true -> true;
                     false -> xa_ref_wr_binders_p([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], (N + 1))
                 end

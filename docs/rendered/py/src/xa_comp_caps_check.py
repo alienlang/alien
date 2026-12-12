@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 def al_vec_push(v, x):
     if not isinstance(v, list): raise TypeError("vec-push: expected vector")
@@ -2350,20 +2350,6 @@ def xa_rstl_split(args, k, acc):
     else:
         return xa_rstl_split(tail(args), (k - 1), cons(head(args), acc))
 
-# Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-def xa_rstl_nths(tmp, i, n, acc):
-    if (i >= n):
-        return reverse(acc)
-    else:
-        return xa_rstl_nths(tmp, (i + 1), n, cons([sym("__xa_b_nth"), i, tmp], acc))
-
-# Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-def xa_rstl_cdrs(e, n):
-    if (n <= 0):
-        return e
-    else:
-        return xa_rstl_cdrs([sym("__xa_b_cdr"), e], (n - 1))
-
 # Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 # `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 def xa_rstl_rebuild(shape, args):
@@ -2440,47 +2426,56 @@ def xa_rstl_apply_names(lead, i, acc):
     else:
         return xa_rstl_apply_names(tail(lead), (i + 1), cons(xa_rstl_tmp_sym(i), acc))
 
+# Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+def xa_rstl_tail_sym(i):
+    if al_num_eq(i, 0):
+        return sym("__xa_rest_apply_tail")
+    else:
+        return string_to_symbol(("__xa_rest_apply_t" + str(i)))
+
+# Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+def xa_rstl_step_cars(i, n, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xa_rstl_step_cars((i + 1), n, cons([sym("__xa_b_car"), xa_rstl_tail_sym(i)], acc))
+
 # Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 # exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-# `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-# `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-def xa_rstl_apply_err(shape, k, nlead):
+# `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+# on an un-narrowed non-list tail inside dead branches.
+def xa_rstl_apply_err_n(shape, k, got):
     return [
         sym("__xa_b_error"),
-        [
-            sym("__xa_b_cat"),
-            [
-                sym("__xa_b_cat"),
-                ("Arity mismatch: " + ((str(tail(shape)) if al_equal(head(shape), "d") else "function") + (" expects at least " + (str(k) + (" argument, got " if al_equal(k, 1) else " arguments, got "))))),
-                [
-                    sym("__xa_b_number-to-string"),
-                    [sym("__xa_b_fx+"), nlead, [sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
-                ]
-            ],
-            "\n"
-        ]
+        ("Arity mismatch: " + ((str(tail(shape)) if al_equal(head(shape), "d") else "function") + (" expects at least " + (str(k) + ((" argument, got " if al_equal(k, 1) else " arguments, got ") + (str(got) + "\n"))))))
     ]
 
+# Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+# variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+def xa_rstl_apply_short_loop(shape, k, nlead, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        ti = xa_rstl_tail_sym(i)
+        chk = [sym("if"), [sym("__xa_b_pairp"), ti], acc, xa_rstl_apply_err_n(shape, k, (nlead + i))]
+        step = ([sym("let"), [[ti, [sym("__xa_b_cdr"), xa_rstl_tail_sym((i - 1))]]], chk] if (i > 0) else chk)
+        return xa_rstl_apply_short_loop(shape, k, nlead, (i - 1), step)
+
 # Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-# the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-# guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-# the missing fixed arguments plus the packed rest list.
+# the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+# `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+# plus the final packed rest list.
 def xa_rstl_apply_narrow(shape, lead, need, tail_2, proper):
     nlead = xa_list_len(lead)
     bnds = xa_append_fast(xa_rstl_apply_bnds(lead, 0, None), [[sym("__xa_rest_apply_tail"), tail_2]])
     call = xa_rstl_rebuild(shape, xa_append_fast(
         xa_rstl_apply_names(lead, 0, None),
         xa_append_fast(
-            xa_rstl_nths(sym("__xa_rest_apply_tail"), 0, need, None),
-            [xa_rstl_cdrs(sym("__xa_rest_apply_tail"), need)]
+            xa_rstl_step_cars(0, need, None),
+            [[sym("__xa_b_cdr"), xa_rstl_tail_sym((need - 1))]]
         )
     ))
-    short = [
-        sym("if"),
-        [sym("__xa_b_pairp"), xa_rstl_cdrs(sym("__xa_rest_apply_tail"), (need - 1))],
-        call,
-        xa_rstl_apply_err(shape, (nlead + need), nlead)
-    ]
+    short = xa_rstl_apply_short_loop(shape, (nlead + need), nlead, (need - 1), call)
     return [sym("let*"), bnds, xa_rstl_apply_guard(short, proper)]
 
 # Rewrites one `apply` argument list `(a1 ... an L)` against a variadic callee with `k` fixed parameters.

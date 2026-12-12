@@ -3026,13 +3026,16 @@ xa_mpat_push_items(Ritems, Rem) ->
         false -> xa_mpat_push_items(al_cdr(Ritems), al_cons(al_cons(al_car(Ritems), "f"), Rem))
     end.
 
-%% Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-%% field's sub-pattern; returns `(slot . stk)`.
+%% Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+%% `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 xa_mpat_pslot_item(It, Rem, Full) ->
     case al_null(xa_proper_list_p(It)) of
         true -> al_cons(nil, Rem);
         false -> case (xa_list_len(It) =:= 4) of
-            true -> al_cons(["D", al_nth(3, It)], Rem);
+            true -> al_cons(["D", al_nth(3, It)], case al_truthy(Full) of
+    true -> al_cons(al_cons(al_nth(2, It), "p"), Rem);
+    false -> Rem
+end);
             false -> case (xa_list_len(It) =:= 3) of
                 true -> [nil | al_cons(al_cons(al_nth(2, It), "p"), Rem)];
                 false -> case (xa_list_len(It) =:= 2) of
@@ -3103,19 +3106,24 @@ xa_mpat_pslots(P) ->
 xa_mpat_pslots_full(P) ->
     xa_mpat_pslots_loop([al_cons(P, "p")], nil, true).
 
-%% Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-%% sub-pattern; returns `(item . vals)`.
+%% Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+%% mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 xa_mpat_pfill_item(It, Vals, Full) ->
     case al_null(xa_proper_list_p(It)) of
         true -> al_cons(It, Vals);
         false -> case (xa_list_len(It) =:= 4) of
-            true -> al_cons([al_nth(0, It), al_nth(1, It), al_nth(2, It), al_car(Vals)], al_cdr(Vals));
+            true -> case al_truthy(Full) of
+                true ->
+                    R = xa_mpat_pfill_eval(al_nth(2, It), al_cdr(Vals), nil, Full),
+                    al_cons([al_nth(0, It), al_nth(1, It), al_car(R), al_car(Vals)], al_cdr(R));
+                false -> al_cons([al_nth(0, It), al_nth(1, It), al_nth(2, It), al_car(Vals)], al_cdr(Vals))
+            end;
             false -> case (xa_list_len(It) =:= 3) of
-                true -> R = xa_mpat_pfill_eval(al_nth(2, It), Vals, nil, Full),
-                al_cons([al_nth(0, It), al_nth(1, It), al_car(R)], al_cdr(R));
+                true -> R_1 = xa_mpat_pfill_eval(al_nth(2, It), Vals, nil, Full),
+                al_cons([al_nth(0, It), al_nth(1, It), al_car(R_1)], al_cdr(R_1));
                 false -> case (xa_list_len(It) =:= 2) of
-                    true -> R_1 = xa_mpat_pfill_eval(al_nth(1, It), Vals, nil, Full),
-                    al_cons([al_nth(0, It), al_car(R_1)], al_cdr(R_1));
+                    true -> R_2 = xa_mpat_pfill_eval(al_nth(1, It), Vals, nil, Full),
+                    al_cons([al_nth(0, It), al_car(R_2)], al_cdr(R_2));
                     false -> case (al_truthy(Full) andalso (xa_list_len(It) =:= 1) andalso al_truthy(xa_rec_kw_name(al_car(It)))) of
                         true -> al_cons(It, al_cdr(Vals));
                         false -> al_cons(It, Vals)

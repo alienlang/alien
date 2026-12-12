@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 254 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -360,6 +360,8 @@ export function xaRefFvBinderHeadP(s: unknown): unknown {
     "mv-let",
     "if-some",
     "when-some",
+    "if-match",
+    "when-match",
     "case",
     "match",
     "recv-match",
@@ -600,6 +602,14 @@ export function xaRefFvPushBinder(e: unknown, sc: unknown, tn: unknown, rem: unk
     const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
     const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
     return xaRefFvPushBndSpecs(sbs, sc, true, tn, xaRefFvPushInitsSeq(sbs, sc, xaRefFvPushBody(thenEs, snsc, xaRefFvPushBody(elseEs, sc, rem))));
+  } else if ((al_equal(hs, "if-match") || al_equal(hs, "when-match"))) {
+    const pat = xaNthSafe(1n, e);
+    const scrut = xaNthSafe(2n, e);
+    const rest = xaRefTail(3n, e);
+    const psc = xaRefClauseBinds(pat, tn, sc);
+    const thenEs = (al_equal(hs, "if-match") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-match") && pairp(rest)) ? tail(rest) : null);
+    return xaRefFvPushPatCode(pat, sc, tn, cons(cons(scrut, sc), xaRefFvPushBody(thenEs, psc, xaRefFvPushBody(elseEs, sc, rem))));
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     return xaRefFvPushVarSpecs(bs, nsc, tn, cons(cons(xaNthSafe(2n, e), sc), xaRefFvPushBody(tail(tail(tail(e))), nsc, rem)));
   } else if (al_equal(hs, "cond")) {
@@ -759,10 +769,56 @@ export function xaRefFvPushParamRefs(ps: unknown, sc: unknown, tn: unknown, stk:
   }
 }
 
+/** Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`. */
+export function xaRefFvPushPatSlots(slots: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+  if ((slots === null)) {
+    return stk;
+  } else {
+    const s = head(slots);
+    return xaRefFvPushPatSlots(tail(slots), sc, tn, (al_equal(head(s), "D") ? cons(cons(nth(1n, s), sc), stk) : (al_equal(head(s), "T") ? xaRefFvPushSpec(nth(1n, s), sc, tn, stk) : stk)));
+  }
+}
+
+/** Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`. */
+export function xaRefFvPushPatCode(pat: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+  if ((xaMpatPslotsP(pat) === null)) {
+    return stk;
+  } else {
+    return xaRefFvPushPatSlots(xaMpatPslots(pat), sc, tn, stk);
+  }
+}
+
+/**
+ * Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+ * `&open`, keyword keys, `:opt` markers, and default expressions.
+ */
+export function xaRefFvPushRecItems(its: unknown, stk: unknown): unknown {
+  if ((pairp(its) === null)) {
+    return stk;
+  } else {
+    const it = head(its);
+    if (((pairp(it) === null) || (xaProperListP(it) === null))) {
+      return xaRefFvPushRecItems(tail(its), stk);
+    } else {
+      const n = xaListLen(it);
+      if ((al_equal(n, 1n) && al_truthy(xaRecKwName(head(it))))) {
+        const kw = xaRecKwName(head(it));
+        return xaRefFvPushRecItems(tail(its), cons(stringToSymbol(al_sub(kw, 1n, al_len(kw))), stk));
+      } else if (al_equal(n, 2n)) {
+        return xaRefFvPushRecItems(tail(its), cons(nth(1n, it), stk));
+      } else if ((al_equal(n, 3n) || al_equal(n, 4n))) {
+        return xaRefFvPushRecItems(tail(its), cons(nth(2n, it), stk));
+      } else {
+        return xaRefFvPushRecItems(tail(its), stk);
+      }
+    }
+  }
+}
+
 /**
  * Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
- * `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
- * `(:after ms)` clause binds nothing) clauses.
+ * `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+ * the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
  */
 export function xaRefFvPushClauses(cls: unknown, sc: unknown, mode: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(cls) === null)) {
@@ -776,7 +832,7 @@ export function xaRefFvPushClauses(cls: unknown, sc: unknown, mode: unknown, tn:
   } else if (al_truthy(xaRefRecvAfterP(head(head(cls))))) {
     return xaRefFvPushClauses(tail(cls), sc, mode, tn, xaRefFvPushBody(tail(head(head(cls))), sc, xaRefFvPushBody(tail(head(cls)), sc, stk)));
   } else {
-    return xaRefFvPushClauses(tail(cls), sc, mode, tn, xaRefFvPushBody(tail(head(cls)), xaRefClauseBinds(head(head(cls)), tn, sc), stk));
+    return xaRefFvPushClauses(tail(cls), sc, mode, tn, xaRefFvPushPatCode(head(head(cls)), sc, tn, xaRefFvPushBody(tail(head(cls)), xaRefClauseBinds(head(head(cls)), tn, sc), stk)));
   }
 }
 
@@ -799,17 +855,22 @@ export function xaRefClauseBinds(pat: unknown, tn: unknown, sc: unknown): unknow
 
 /**
  * Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
- * vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
- * `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
- * variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+ * vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+ * `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+ * unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
  */
 export function xaRefFvPatNames(stk: unknown, tn: unknown, sc: unknown): unknown {
   if ((stk === null)) {
     return sc;
   } else if (pairp(head(stk))) {
     const p = head(stk);
-    if (((symbolp(head(p)) === null) || al_truthy(xaStrIn(xaRefLow(head(p)), "quote", "__xa_vec_lit")))) {
+    const hn = (symbolp(head(p)) ? xaRefLow(head(p)) : "");
+    if ((al_equal(hn, "") || al_truthy(xaStrIn(hn, "quote", "__xa_vec_lit")))) {
       return xaRefFvPatNames(tail(stk), tn, sc);
+    } else if (al_equal(hn, "record")) {
+      return xaRefFvPatNames(xaRefFvPushRecItems(tail(p), tail(stk)), tn, sc);
+    } else if ((al_equal(hn, ":") && al_truthy(xaProperListP(p)) && al_equal(xaListLen(p), 3n))) {
+      return xaRefFvPatNames(cons(nth(1n, p), tail(stk)), tn, sc);
     } else {
       return xaRefFvPatNames(xaRefPushElems(tail(p), tail(stk)), tn, sc);
     }
@@ -821,8 +882,8 @@ export function xaRefFvPatNames(stk: unknown, tn: unknown, sc: unknown): unknown
 }
 
 /**
- * True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
- * variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+ * True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+ * name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
  */
 export function xaRefPatVarP(x: unknown, tn: unknown): unknown {
   return (
@@ -836,8 +897,11 @@ export function xaRefPatVarP(x: unknown, tn: unknown): unknown {
                 return (
                   al_bool((!(al_truthy(xaStrIn(s, "_", "t", "nil"))))) &&
                   (
-                    al_bool((stringFind(s, "/", 0n) < 0n)) &&
-                    al_bool((xaSbHasP(("__data_var:" + s), tn) === null))
+                    (al_bool((al_len(s) === 0n)) || al_bool((!(al_equal(al_at(s, 0n), 58n))))) &&
+                    (
+                      al_bool((stringFind(s, "/", 0n) < 0n)) &&
+                      al_bool((xaSbHasP(("__data_var:" + s), tn) === null))
+                    )
                   )
                 );
               })()
@@ -1631,6 +1695,14 @@ export function xaRefHyPush(x: unknown, hs: unknown, env: unknown, tn: unknown, 
   } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
     const benv = xaRefHyEnvAdd(xaNthSafe(1n, x), env);
     return xaRefHyPushVarSpecs(xaNthSafe(1n, x), benv, tn, cons(cons(xaNthSafe(2n, x), env), xaRefHyPushList(xaRefTail(3n, x), benv, stk)));
+  } else if (al_truthy(xaStrIn(hs, "if-match", "when-match"))) {
+    const pat = xaNthSafe(1n, x);
+    const scrut = xaNthSafe(2n, x);
+    const rest = xaRefTail(3n, x);
+    const penv = cons(xaRefClauseBinds(pat, tn, head(env)), tail(env));
+    const thenEs = (al_equal(hs, "if-match") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-match") && pairp(rest)) ? tail(rest) : null);
+    return xaRefHyPushPatCode(pat, env, tn, cons(cons(scrut, env), xaRefHyPushList(thenEs, penv, xaRefHyPushList(elseEs, env, stk))));
   } else if (al_equal(hs, "match")) {
     return cons(cons(xaNthSafe(1n, x), env), xaRefHyPushCls(xaRefTail(2n, x), env, tn, stk));
   } else if (al_equal(hs, "recv-match")) {
@@ -2063,9 +2135,28 @@ export function xaRefHyPushSeq(bs: unknown, env: unknown, body: unknown, stk: un
   }
 }
 
+/** Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`. */
+export function xaRefHyPushPatSlots(slots: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+  if ((slots === null)) {
+    return stk;
+  } else {
+    const s = head(slots);
+    return xaRefHyPushPatSlots(tail(slots), env, tn, (al_equal(head(s), "D") ? cons(cons(nth(1n, s), env), stk) : (al_equal(head(s), "T") ? xaRefHyPushSpec(nth(1n, s), env, tn, stk) : stk)));
+  }
+}
+
+/** Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`. */
+export function xaRefHyPushPatCode(pat: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+  if ((xaMpatPslotsP(pat) === null)) {
+    return stk;
+  } else {
+    return xaRefHyPushPatSlots(xaMpatPslots(pat), env, tn, stk);
+  }
+}
+
 /**
- * Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
- * timeout clause under the outer scope. The pattern itself is data.
+ * Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+ * the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
  */
 export function xaRefHyPushCls(cls: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(cls) === null)) {
@@ -2075,7 +2166,7 @@ export function xaRefHyPushCls(cls: unknown, env: unknown, tn: unknown, stk: unk
   } else if (al_truthy(xaRefRecvAfterP(head(head(cls))))) {
     return xaRefHyPushCls(tail(cls), env, tn, xaRefHyPushList(head(cls), env, stk));
   } else {
-    return xaRefHyPushCls(tail(cls), env, tn, xaRefHyPushList(tail(head(cls)), cons(xaRefClauseBinds(head(head(cls)), tn, head(env)), tail(env)), stk));
+    return xaRefHyPushCls(tail(cls), env, tn, xaRefHyPushPatCode(head(head(cls)), env, tn, xaRefHyPushList(tail(head(cls)), cons(xaRefClauseBinds(head(head(cls)), tn, head(env)), tail(env)), stk)));
   }
 }
 

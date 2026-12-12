@@ -1838,6 +1838,8 @@ xae_t12_fv_binder_head_p(S) ->
         (S =:= "mv-let") orelse
         (S =:= "if-some") orelse
         (S =:= "when-some") orelse
+        (S =:= "if-match") orelse
+        (S =:= "when-match") orelse
         (S =:= "case") orelse
         (S =:= "match") orelse
         (S =:= "recv-match") orelse
@@ -2073,6 +2075,7 @@ xae_t12_fv_pat_var_p(X, Smap) ->
                                 ((not (S =:= "_")) andalso
                                     (not (S =:= "t")) andalso
                                     (not (S =:= "nil")) andalso
+                                    ((al_len(S) == 0) orelse (not (al_at(S, 0) =:= 58))) andalso
                                     (string_find(S, "/", 0) < 0) andalso
                                     al_null(xae_dvar_lookup(X, Smap)) andalso
                                     al_null(maps:get(al_sym(("__t12var:" ++ S)), Smap, nil)))
@@ -2135,21 +2138,28 @@ xae_t12_put_vars(Vs, Smap) ->
         end
     end.
 
-%% Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-%% pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-%% binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+%% Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+%% type patterns without treating keys, default expressions, or types as binders.
 xae_t12_fv_pat_names(Stk, Smap, Sc) ->
     case (not (is_list(Stk) andalso Stk =/= [])) of
         true -> Sc;
         false -> case al_pairp(al_car(Stk)) of
             true -> P = al_car(Stk),
-            case ((not (is_atom(al_car(P)) andalso (not al_null(al_car(P))))) orelse
-                al_truthy(begin
-                    Hs = string:lowercase(al_str(al_car(P))),
-                    ((Hs =:= "quote") orelse (Hs =:= "__xa_vec_lit"))
-                end)) of
+            Hs = case (is_atom(al_car(P)) andalso (not al_null(al_car(P)))) of
+                true -> string:lowercase(al_str(al_car(P)));
+                false -> ""
+            end,
+            case ((Hs =:= "") orelse (Hs =:= "quote") orelse (Hs =:= "__xa_vec_lit")) of
                 true -> xae_t12_fv_pat_names(al_cdr(Stk), Smap, Sc);
-                false -> xae_t12_fv_pat_names(xae_t12_push_elems(al_cdr(P), al_cdr(Stk)), Smap, Sc)
+                false -> case (Hs =:= "record") of
+                    true -> xae_t12_fv_pat_names(xae_t12e_pat_rec_items(al_cdr(P), al_cdr(Stk)), Smap, Sc);
+                    false -> case ((Hs =:= ":") andalso
+                        al_truthy(xae_proper_list_p(P)) andalso
+                        (xae_proper_list_len_loop(P, 0) =:= 3)) of
+                        true -> xae_t12_fv_pat_names(al_cons(al_nth(1, P), al_cdr(Stk)), Smap, Sc);
+                        false -> xae_t12_fv_pat_names(xae_t12_push_elems(al_cdr(P), al_cdr(Stk)), Smap, Sc)
+                    end
+                end
             end;
             false -> case al_truthy(xae_t12_fv_pat_var_p(al_car(Stk), Smap)) of
                 true -> xae_t12_fv_pat_names(al_cdr(Stk), Smap, al_put(Sc, string:lowercase(al_str(al_car(Stk))), true));
@@ -2239,7 +2249,12 @@ xae_t12_fv_push_clauses(Cls, Sc, Mode, Smap, Stk) ->
                             Sc,
                             Mode,
                             Smap,
-                            xae_t12_fv_push_body(al_cdr(al_car(Cls)), xae_t12_clause_binds(al_car(al_car(Cls)), Smap, Sc), Stk)
+                            xae_t12e_fv_push_pat_code(
+                                al_car(al_car(Cls)),
+                                Sc,
+                                Smap,
+                                xae_t12_fv_push_body(al_cdr(al_car(Cls)), xae_t12_clause_binds(al_car(al_car(Cls)), Smap, Sc), Stk)
+                            )
                         )
                     end
                 end
@@ -2587,30 +2602,54 @@ xae_t12_fv_push_binder(E, Sc, Smap, Rem) ->
                             xae_t12_fv_push_body(ThenEs, Snsc, xae_t12_fv_push_body(ElseEs, Sc, Rem))
                         )
                     );
-                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                        true -> xae_t12_fv_push_var_specs(
-                            Bs,
-                            Nsc,
-                            Smap,
-                            al_cons(al_cons(case al_pairp(al_cdr(al_cdr(E))) of
-                                true -> al_car(al_cdr(al_cdr(E)));
-                                false -> nil
-                            end, Sc), xae_t12_fv_push_body(
-                                case al_pairp(al_cdr(al_cdr(E))) of
-                                    true -> al_cdr(al_cdr(al_cdr(E)));
+                    false -> case ((Hs =:= "if-match") orelse (Hs =:= "when-match")) of
+                        true -> Pat = xae_t12_nth_or(1, E),
+                        Scrut = xae_t12_nth_or(2, E),
+                        Rest_1 = xae_t12_tail(3, E),
+                        Psc = xae_t12_clause_binds(Pat, Smap, Sc),
+                        ThenEs_1 = case (Hs =:= "if-match") of
+                            true ->
+                                case (is_list(Rest_1) andalso Rest_1 =/= []) of
+                                    true -> [al_car(Rest_1)];
                                     false -> nil
-                                end,
-                                Nsc,
-                                Rem
-                            ))
+                                end;
+                            false -> Rest_1
+                        end,
+                        ElseEs_1 = case ((Hs =:= "if-match") andalso (is_list(Rest_1) andalso Rest_1 =/= [])) of
+                            true -> al_cdr(Rest_1);
+                            false -> nil
+                        end,
+                        xae_t12e_fv_push_pat_code(
+                            Pat,
+                            Sc,
+                            Smap,
+                            al_cons(al_cons(Scrut, Sc), xae_t12_fv_push_body(ThenEs_1, Psc, xae_t12_fv_push_body(ElseEs_1, Sc, Rem)))
                         );
-                        false -> case (Hs =:= "cond") of
-                            true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 0, Smap, Rem);
-                            false -> case (Hs =:= "case") of
-                                true -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Smap, Rem));
-                                false -> case (Hs =:= "recv-match") of
-                                    true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 2, Smap, Rem);
-                                    false -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Smap, Rem))
+                        false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                            true -> xae_t12_fv_push_var_specs(
+                                Bs,
+                                Nsc,
+                                Smap,
+                                al_cons(al_cons(case al_pairp(al_cdr(al_cdr(E))) of
+                                    true -> al_car(al_cdr(al_cdr(E)));
+                                    false -> nil
+                                end, Sc), xae_t12_fv_push_body(
+                                    case al_pairp(al_cdr(al_cdr(E))) of
+                                        true -> al_cdr(al_cdr(al_cdr(E)));
+                                        false -> nil
+                                    end,
+                                    Nsc,
+                                    Rem
+                                ))
+                            );
+                            false -> case (Hs =:= "cond") of
+                                true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 0, Smap, Rem);
+                                false -> case (Hs =:= "case") of
+                                    true -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Smap, Rem));
+                                    false -> case (Hs =:= "recv-match") of
+                                        true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 2, Smap, Rem);
+                                        false -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Smap, Rem))
+                                    end
                                 end
                             end
                         end
@@ -4091,13 +4130,37 @@ xae_t12_sc_push(X, Hs, Env, Stk, Smap) ->
                             al_cons(al_cons(xae_t12_nth_or(2, X), Env), xae_t12_sc_push_list(xae_t12_tail(3, X), Benv, Stk)),
                             Smap
                         );
-                        false -> case (Hs =:= "match") of
-                            true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_cls(xae_t12_tail(2, X), Env, Stk, Smap));
-                            false -> case (Hs =:= "recv-match") of
-                                true -> xae_t12_sc_push_cls(al_cdr(X), Env, Stk, Smap);
-                                false -> case (Hs =:= "case") of
-                                    true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_case(xae_t12_tail(2, X), Env, Stk));
-                                    false -> xae_t12_sc_push_list(X, Env, Stk)
+                        false -> case ((Hs =:= "if-match") orelse (Hs =:= "when-match")) of
+                            true -> Pat = xae_t12_nth_or(1, X),
+                            Scrut = xae_t12_nth_or(2, X),
+                            Rest_1 = xae_t12_tail(3, X),
+                            Penv = al_cons(xae_t12_clause_binds(Pat, Smap, al_car(Env)), al_cdr(Env)),
+                            ThenEs_1 = case (Hs =:= "if-match") of
+                                true ->
+                                    case (is_list(Rest_1) andalso Rest_1 =/= []) of
+                                        true -> [al_car(Rest_1)];
+                                        false -> nil
+                                    end;
+                                false -> Rest_1
+                            end,
+                            ElseEs_1 = case ((Hs =:= "if-match") andalso (is_list(Rest_1) andalso Rest_1 =/= [])) of
+                                true -> al_cdr(Rest_1);
+                                false -> nil
+                            end,
+                            xae_t12e_sc_push_pat_code(
+                                Pat,
+                                Env,
+                                Smap,
+                                al_cons(al_cons(Scrut, Env), xae_t12_sc_push_list(ThenEs_1, Penv, xae_t12_sc_push_list(ElseEs_1, Env, Stk)))
+                            );
+                            false -> case (Hs =:= "match") of
+                                true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_cls(xae_t12_tail(2, X), Env, Stk, Smap));
+                                false -> case (Hs =:= "recv-match") of
+                                    true -> xae_t12_sc_push_cls(al_cdr(X), Env, Stk, Smap);
+                                    false -> case (Hs =:= "case") of
+                                        true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_case(xae_t12_tail(2, X), Env, Stk));
+                                        false -> xae_t12_sc_push_list(X, Env, Stk)
+                                    end
                                 end
                             end
                         end
@@ -4459,10 +4522,15 @@ xae_t12_sc_push_cls(Cls, Env, Stk, Smap) ->
                 false -> xae_t12_sc_push_cls(
                     al_cdr(Cls),
                     Env,
-                    xae_t12_sc_push_list(
-                        al_cdr(al_car(Cls)),
-                        al_cons(xae_t12_clause_binds(al_car(al_car(Cls)), Smap, al_car(Env)), al_cdr(Env)),
-                        Stk
+                    xae_t12e_sc_push_pat_code(
+                        al_car(al_car(Cls)),
+                        Env,
+                        Smap,
+                        xae_t12_sc_push_list(
+                            al_cdr(al_car(Cls)),
+                            al_cons(xae_t12_clause_binds(al_car(al_car(Cls)), Smap, al_car(Env)), al_cdr(Env)),
+                            Stk
+                        )
                     ),
                     Smap
                 )
