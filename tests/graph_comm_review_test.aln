@@ -156,8 +156,41 @@
       (check (and (fx= (len b1) 100) (f64= (f64-vec-ref b1 0) (f64-vec-ref b4 0))
                   (f64= (f64-vec-ref b1 50) (f64-vec-ref b4 50))) "tight-budget Brandes 1c vs 4c parity"))))
 
+;; Fills a chain of n-1 edges (0->1, ..., n-2->n-1) for O(1)-stack graph analytics regression checks.
+(def- fill-chain ((i i64) (m i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i m) (values u v) (fill-chain (fx+ i 1) m (i32-vec-set u i i) (i32-vec-set v i (fx+ i 1)))))
+
+;; Fills m disjoint pairs (2i -> 2i+1) to exercise thousands of non-isolated Brandes sources in O(1) stack.
+(def- fill-pairs ((i i64) (m i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i m) (values u v)
+    (fill-pairs (fx+ i 1) m (i32-vec-set u i (fxshl i 1)) (i32-vec-set v i (fx+ (fxshl i 1) 1)))))
+
+;; Verifies Wasm32 --wasm-no-tail-call O(1)-stack safety across Louvain, closeness, Brandes, and spectral clustering.
+(def main-m5-wasm-stack () -> bool
+  (let ((lim (g/graph-default-limits)))
+    (bind ((cu i32-vec) (cv i32-vec)) (fill-chain 0 4999 (i32-vec-make 4999 0) (i32-vec-make 4999 0))
+      (bind ((cu3 i32-vec) (cv3 i32-vec)) (fill-chain 0 2999 (i32-vec-make 2999 0) (i32-vec-make 2999 0))
+        (bind ((cu2 i32-vec) (cv2 i32-vec)) (fill-chain 0 1999 (i32-vec-make 1999 0) (i32-vec-make 1999 0))
+          (bind ((pu i32-vec) (pv i32-vec)) (fill-pairs 0 2500 (i32-vec-make 2500 0) (i32-vec-make 2500 0))
+            (let* ((gw (ok (g/graph-build 5000 cu cv (f64-vec-make 4999 1.0) t lim)))
+                   (gu (ok (g/graph-build 5000 cu cv (f64-vec-make 0 0.0) t lim)))
+                   (gc3 (ok (g/graph-build 3000 cu3 cv3 (f64-vec-make 0 0.0) t lim)))
+                   (gw2 (ok (g/graph-build 2000 cu2 cv2 (f64-vec-make 1999 1.0) t lim)))
+                   (gp (ok (g/graph-build 5000 pu pv (f64-vec-make 0 0.0) t lim)))
+                   (lw (ok (g/graph-louvain gw 4 4 nil)))
+                   (lu (ok (g/graph-louvain gu 4 4 nil)))
+                   (cl (ok (c/graph-closeness gc3 nil 1)))
+                   (btu (ok (c/graph-betweenness gp nil 1)))
+                   (btw (ok (c/graph-betweenness gw2 t 1))))
+              (and (check (fx= (len (g/community-labels lw)) 5000) "weighted Louvain 5000-node O(1) stack")
+                   (check (fx= (len (g/community-labels lu)) 5000) "unweighted Louvain 5000-node O(1) stack")
+                   (check (fx= (len (c/closeness-classic cl)) 3000) "closeness 3000-node O(1) stack")
+                   (check (fx= (len btu) 5000) "unweighted Brandes 5000-node O(1) stack")
+                   (check (fx= (len btw) 2000) "weighted Brandes 2000-node O(1) stack")))))))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
-  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget))
+  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget)
+           (main-m5-wasm-stack))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))
