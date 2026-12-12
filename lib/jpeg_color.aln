@@ -6,7 +6,8 @@
 (module jpeg_color
   (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
-          assemble-jpeg-image decode-420-r5-direct)
+          assemble-jpeg-image decode-420-r5-direct
+          prog-ac-r5-scan prog-render-420-r5)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -1003,4 +1004,104 @@
             (jdec-420-r5-rows cfg 0 pos 0 0 0 0 0
                               (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
                               (u8-vec-make (fx+ st-off 64) 0)
-                              (u8-vec-make 0 0))))))))
+                              (u8-vec-make 0 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs unfused 10-bit fast table tab[0..1023] ((sym<<5)|len -> (sym<<6)|len) into dst[0..4095].
+  (def- pack-jh-unfused! ((tab i64-vec) (i i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 1024)
+      dst
+      (let* ((e (i64-vec-ref tab i))
+             (v (if (fx= e 0) 0 (fxor (fxshl (fxshr e 5) 6) (fxand e 31)))))
+        (pack-jh-unfused! tab (fx+ i 1) (u8-vec-set-u32 dst (fxshl i 2) v)))))
+
+  ;; Builds 4608-byte R5 flt=19 progressive AC Huffman table [10b fast(4096B) | slow(512B)].
+  (def- build-prog-ac-tab ((ac i64-vec)) -> u8-vec
+    (let (((t0 !u8-vec) (pack-jh-unfused! ac 0 (u8-vec-make 4608 0))))
+      (ops/freeze-u8-local (pack-jh-slow! ac 4096 t0))))
+
+  ;; Runs one progressive AC First (ah==0) or AC Refine (ah>0) scan in place on coef !u8-vec via R5 flt=19.
+  ;; State stored at coef[st_off..st_off+63]: status at coef[st_off+56] (1=OK, 0=HW off, 2=rollback).
+  (def prog-ac-r5-scan ((data str) (end i64) (pos i64) (ac i64-vec)
+                        (ss i64) (se i64) (ah i64) (al i64)
+                        (bw i64) (cbw i64) (nblks i64) (st-off i64) (coef !u8-vec)) -> !u8-vec
+    (let* ((htab (build-prog-ac-tab ac))
+           (prm (fxor ss (fxor (fxshl se 8) (fxor (fxshl al 16) (fxor (fxshl bw 24) (fxshl cbw 40))))))
+           (mode (if (fx> ah 0) 1 0))
+           ((c1 !u8-vec) (put-s64-le! coef st-off pos))
+           ((c2 !u8-vec) (put-s64-le! c1 (fx+ st-off 8) 0))
+           ((c3 !u8-vec) (put-s64-le! c2 (fx+ st-off 16) 0))
+           ((c4 !u8-vec) (put-s64-le! c3 (fx+ st-off 24) 0))
+           ((c5 !u8-vec) (put-s64-le! c4 (fx+ st-off 32) nblks))
+           ((c6 !u8-vec) (put-s64-le! c5 (fx+ st-off 40) 0))
+           ((c7 !u8-vec) (put-s64-le! c6 (fx+ st-off 48) prm)))
+      (u8-vec-png-unfilter-row 19 mode c7 st-off data end htab 0 0)))
+
+  ;; Builds 192-byte R5 flt=19 mode=2 dequant+IDCT table [s16 q[64](128B) | u8 zz_to_nat[64](64B)].
+  (def- build-prog-qzz-u8 ((qt i64-vec)) -> u8-vec
+    (let (((t0 !u8-vec) (pack-q-i16! qt 0 0 (u8-vec-make 192 0))))
+      (ops/freeze-u8-local (pack-zz-bytes! 0 128 t0))))
+
+  ;; Renders rows [y .. y1) of a 4:2:0 progressive strip from 8-bit y_u8, cb_u8, cr_u8 planes via AVX2 flt=10.
+  (def- render-prog-420-rows! ((dst !u8-vec) (y i64) (y0 i64) (y1 i64) (w i64) (h i64)
+                               (y-pl &u8-vec) (yw i64) (yb0 i64)
+                               (cb-pl &u8-vec) (cr-pl &u8-vec) (cw i64) (ch i64) (cb0 i64)
+                               (cpack !u8-vec)) -> !u8-vec
+    (if (fx>= y y1)
+      dst
+      (let* ((yoff (fx* (fx- y yb0) yw))
+             (cy (fxshr y 1))
+             (ny (if (fx= (fxand y 1) 0) (imax 0 (fx- cy 1)) (imin (fx- ch 1) (fx+ cy 1))))
+             (co0 (fx* (fx- cy cb0) cw))
+             (co1 (fx* (fx- ny cb0) cw))
+             ((cp1 !u8-vec) (pack-420-cpack! cpack cw cb-pl co0 cb-pl co1 cr-pl co0 cr-pl co1))
+             ((d1 !u8-vec) (u8-vec-png-unfilter-row 10 3 dst (fx* (fx- y y0) (fx* w 3)) y-pl yoff cp1 0 w)))
+        (render-prog-420-rows! d1 (fx+ y 1) y0 y1 w h y-pl yw yb0 cb-pl cr-pl cw ch cb0 cp1))))
+
+  ;; Renders one MCU-aligned strip [y0 .. y1) of a 4:2:0 progressive image via batched AVX2 IDCT (flt=19 m=2) + flt=10.
+  (def- prog-render-420-strip ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                               (q0 u8-vec) (q1 u8-vec) (q2 u8-vec)
+                               (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64) (y0 i64) (y1 i64)) -> u8-vec
+    (let* ((my0 (fxshr y0 4))
+           (my1 (fxshr (fx+ y1 15) 4))
+           (yby0 (fxshl my0 1)) (yby1 (imin bh0 (fxshl my1 1))) (ny (fx- yby1 yby0))
+           (cby0 (imax 0 (fx- my0 1))) (cby1 (imin bh1 (fx+ my1 1))) (nc (fx- cby1 cby0))
+           (yw (fxshl bw0 3)) (cw (fxshl bw1 3)) (ch (fxshr (fx+ h 1) 1))
+           ((yp !u8-vec) (u8-vec-png-unfilter-row 19 2 (u8-vec-make (fx* (fx* ny 8) yw) 0) bw0 c0 yby0 q0 0 ny))
+           ((cbp !u8-vec) (u8-vec-png-unfilter-row 19 2 (u8-vec-make (fx* (fx* nc 8) cw) 0) bw1 c1 cby0 q1 0 nc))
+           ((crp !u8-vec) (u8-vec-png-unfilter-row 19 2 (u8-vec-make (fx* (fx* nc 8) cw) 0) bw1 c2 cby0 q2 0 nc))
+           ((dst !u8-vec) (u8-vec-make (fx* (fx- y1 y0) (fx* w 3)) 0)))
+      (ops/freeze-u8-local
+        (render-prog-420-rows! dst y0 y0 y1 w h yp yw (fxshl yby0 3) cbp crp cw ch (fxshl cby0 3)
+                               (u8-vec-make (fxshl cw 2) 0)))))
+
+  ;; Builds strip (y0 . y1) ranges across [0 .. h) for parallel 4:2:0 progressive rendering.
+  (def- prog-strip-ranges ((h i64) (k i64) (ns i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= k ns)
+      (apply vec (reverse acc))
+      (let* ((my-tot (fxshr (fx+ h 15) 4))
+             (y0 (fxshl (fx/ (fx* k my-tot) ns) 4))
+             (y10 (fxshl (fx/ (fx* (fx+ k 1) my-tot) ns) 4))
+             (y1 (if (fx< y10 h) y10 h)))
+        (prog-strip-ranges h (fx+ k 1) ns (if (fx< y0 y1) (cons (cons y0 y1) acc) acc)))))
+
+  ;; Renders full 4:2:0 progressive YCbCr image to RGB24 u8-vec using batched AVX2 IDCT (flt=19 m=2) + AVX2 flt=10.
+  ;; Returns empty u8-vec if DQT values exceed s16 range or dimensions fail exact 4:2:0 cw==(w+1)>>1 invariant.
+  (def prog-render-420-r5 ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                           (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                           (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
+    (if (or (not (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))
+            (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
+            (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes)))
+      (u8-vec-make 0 0)
+      (let ((q0 (build-prog-qzz-u8 qt0)) (q1 (build-prog-qzz-u8 qt1)) (q2 (build-prog-qzz-u8 qt2)))
+        (if (fx>= (fx* w h) 4194304)
+          (let* ((rgs (prog-strip-ranges h 0 8 nil))
+                 (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                     (prog-render-420-strip w h c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 bh1 (car rg) (cdr rg)))
+                                   rgs)))
+            (concat-u8-strips (u8-vec-make (fx* (fx* w h) 3) 0) strips 0 (len strips) 0))
+          (prog-render-420-strip w h c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 bh1 0 h))))))
