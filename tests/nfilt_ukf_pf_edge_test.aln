@@ -193,17 +193,28 @@
          (o (ok (p/nfilt-pf-options 0 0.0 0.0))) (v (ok (p/nfilt-pf-step b y stay near-ulp-like o l)))
          (q (ok (p/nfilt-pf-quantile (at v 1) 0 1.0 l))))
     (check (f64= q 10.0) "unit quantile omitted the positive support maximum")))
-;; Validates that nfilt-ekf-prepare rejects negative/empty Q and nfilt-imm-ekf enforces m*m <= cells on observations.
+;; Validates that nfilt-ekf-prepare rejects negative/empty/forged inputs, reports dimension mismatches cleanly,
+;; and nfilt-imm-ekf enforces m*m <= cells on observations.
 (def ekf-prepare-and-imm-budget-test () -> bool
   (let* ((l (g/nfilt-default-limits)) (one (f64-vec-make 1 1.0))
          (neg-q (f64-vec-make 1 -0.5)) (empty-q (f64-vec-make 0 0.0))
+         (forged-lim (car (parse-lisp "#(NfiltLimits 100 10 10 10)")))
          (tight (ok (g/nfilt-limits 3 2 10 10)))
          (s1 (ok (g/nfilt-state (f64-vec-make 1 0.0) one tight)))
+         (s2 (ok (g/nfilt-state (f64-vec-make 2 0.0) (f64-vec-from-list (list 1.0 0.0 0.0 1.0)) l)))
+         (prep (ok (g/nfilt-ekf-prepare one one identity-f identity-f nil nil g/nfilt-subtract g/nfilt-subtract l)))
+         (dim-msg (match (funcall prep s2 one) ((r/Err e) e) ((r/Ok _) "")))
          (m1 (m/nfilt-imm-ekf one one identity-f identity-f nil nil g/nfilt-subtract g/nfilt-subtract tight))
          (res (funcall m1 0 s1 (f64-vec-make 2 0.0)))
          (msg (match res ((r/Err e) e) ((r/Ok _) ""))))
-    (and (check (r/err-p (g/nfilt-ekf-prepare neg-q one l)) "nfilt-ekf-prepare accepted negative Q")
-         (check (r/err-p (g/nfilt-ekf-prepare empty-q one l)) "nfilt-ekf-prepare accepted empty Q")
+    (and (check (r/err-p (g/nfilt-ekf-prepare neg-q one identity-f identity-f nil nil g/nfilt-subtract g/nfilt-subtract l))
+           "nfilt-ekf-prepare accepted negative Q")
+         (check (r/err-p (g/nfilt-ekf-prepare empty-q one identity-f identity-f nil nil g/nfilt-subtract g/nfilt-subtract l))
+           "nfilt-ekf-prepare accepted empty Q")
+         (check (r/err-p (g/nfilt-ekf-prepare one one identity-f identity-f nil nil g/nfilt-subtract g/nfilt-subtract forged-lim))
+           "nfilt-ekf-prepare accepted parse-lisp forged limits")
+         (check (equal dim-msg "nfilt: Q and R dimensions must match state and observation")
+           "nfilt-ekf-prepare stepper gave wrong dimension-mismatch message")
          (check (equal msg "nfilt: invalid or excessive observation dimension")
            "nfilt-imm-ekf missed m*m <= cells observation budget check"))))
 ;; Verifies bit-for-bit parity between nfilt-pf-run and stepped nfilt-pf-step across systematic/stratified configs.

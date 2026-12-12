@@ -296,13 +296,13 @@
   ;; Binds an EKF model to the IMM mode adapter, pre-validating constant limits, Q and R once via nfilt-ekf-prepare.
   (def (nfilt-imm-ekf z) ((q f64-vec) (r0 f64-vec) (f g/NfiltMap) (h g/NfiltMap) (df (? g/NfiltMap)) (dh (? g/NfiltMap))
                           (dx g/NfiltDiff) (dy g/NfiltDiff) (limits z)) -> NfiltImmMode
-    (match (g/nfilt-ekf-prepare q r0 limits)
+    (match (g/nfilt-ekf-prepare q r0 f h df dh dx dy limits)
       ((r/Err _)
        (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
          (g/nfilt-ekf-step s y q r0 f h df dh dx dy limits)))
-      ((r/Ok model)
+      ((r/Ok stepper)
        (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
-         (g/nfilt-ekf-step-model s y model f h df dh dx dy)))))
+         (funcall stepper s y)))))
   ;; Binds a square-root unscented model to the same IMM mode adapter.
   (def (nfilt-imm-srukf a z) ((q f64-vec) (r0 f64-vec) (f g/NfiltMap) (h g/NfiltMap) (dx g/NfiltDiff) (dy g/NfiltDiff)
                               (sigma a) (limits z)) -> NfiltImmMode
