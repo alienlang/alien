@@ -2975,3 +2975,19 @@
                             (xa-air-ra-lx-clob-mask v cx)))
                      (r (xa-air-ra-lx-reloc-pick vc fi v vrs vcm active pm (fxor used (vec-ref cx 10)) t)))
                 (if (fx>= r 0) (list fi ent r) nil)))))))))
+
+;; Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+(def xa-air-ra-lx-recoal-only (sorted-ivs cx st)
+  (let* ((n (vec-len (vec-ref cx 4)))
+         (occ (xa-air-ra-lx-refill-occ sorted-ivs (vec-ref st 0) (vec-ref cx 5) (xa-air-list-to-vec (xa-air-ra-lx-nils n nil))))
+         (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx (vec-ref st 0) occ (vec-ref st 4))))
+    (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))
+
+;; Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`.
+(def xa-air-ra-lx-refill-split (pairs (k i64) acc)
+  (if (or (null pairs) (fx<= k 0))
+    (cons (reverse acc) pairs)
+    (xa-air-ra-lx-refill-split (cdr pairs) (fx- k 1) (cons (car pairs) acc))))
+;; Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
+(def xa-air-ra-lx-refill-rest (pairs rem)
+  (if (null pairs) rem (xa-air-ra-lx-refill-rest (cdr pairs) (cons (cdr (car pairs)) rem))))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -61,6 +61,7 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1658,7 +1659,6 @@ func xaAirRaWvInsts(minsts any, i any, n any, bw any, wm []int64) []int64 {
 }
 
 // Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-// local
 // !unique: wm: !i64-vec, -> !i64-vec
 func xaAirRaWvBlks(ord any, blks any, dv any, wm []int64) []int64 {
 	if (ord == nil) {
@@ -1717,12 +1717,45 @@ func xaAirRaWDenseLen(vregs any, i any, n any, hi any) any {
 
 // Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 func xaAirRaComputeWeights(order any, blks any, vregs any) any {
-	dv := xaAirRaLoopDepths(order, blks)
-	n := func() any { if vecp(vregs) { return xaAirRaWDenseLen(vregs, 0, alLen(vregs), 0) }; return -1 }()
-	if (n < 0) {
-		return xaAirRaWBlks(order, blks, dv, map[any]any{})
+	return xaAirRaComputeWeightsImpl(order, blks, vregs, nil)
+}
+
+// Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
+func xaAirRaComputeWeightsTgt(order any, blks any, vregs any, target any) any {
+	return xaAirRaComputeWeightsImpl(order, blks, vregs, target)
+}
+
+// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
+	if (i >= n) {
+		return wm
 	} else {
-		return xaAirRaWvDepriPwf(vregs, 0, alLen(vregs), xaAirRaWvBlks(order, blks, dv, i64VecMake(n, 0)))
+		vr := alVecRef(vregs, i)
+		vid := alVecRef(vr, 0)
+		nm := alVecRef(vr, 1)
+		return xaAirRaWvDepriPwf(
+			vregs,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if (stringp(nm) &&
+					(alLen(nm) >= 4) &&
+					alTruthy(stringEqAt(nm, 0, "pwf_")) &&
+					numberp(vid) &&
+					(vid >= 0) &&
+					(vid < alLen(wm))) {
+					cur := alVecRef(wm, vid)
+					return i64VecSet(
+						wm,
+						vid,
+						func() any { if (cur > 8) { return alShr(cur, 3) }; return func() any { if (cur > 0) { return 1 }; return 0 }() }(),
+					)
+				} else {
+					return wm
+				}
+			}(),
+		)
 	}
 }
 
@@ -2560,10 +2593,11 @@ func xaAirRaLxStepLiveU(iv any, s int64, cands any, cmask any, restIvs any, cx a
 			} else {
 				wm := func() any {
 					if vecp(wst) {
-						return xaAirRaComputeWeights(
+						return xaAirRaComputeWeightsTgt(
 							alVecRef(wst, 1),
 							alVecRef(wst, 2),
 							func() any { if (alLen(wst) > 3) { return alVecRef(wst, 3) }; return nil }(),
+							alVecRef(cx, 0),
 						)
 					} else {
 						return wst
@@ -2801,10 +2835,11 @@ func xaAirRaLxStepRestU(iv any, s int64, rs any, cm any, cands any, cmask any, r
 			} else {
 				wm := func() any {
 					if vecp(wst) {
-						return xaAirRaComputeWeights(
+						return xaAirRaComputeWeightsTgt(
 							alVecRef(wst, 1),
 							alVecRef(wst, 2),
 							func() any { if (alLen(wst) > 3) { return alVecRef(wst, 3) }; return nil }(),
+							alVecRef(cx, 0),
 						)
 					} else {
 						return wst
@@ -5183,10 +5218,10 @@ func xaAirRaRematFn(airFn any, mfn any, raRes any, target any) any {
 					(nv <= alWrap((xaAirRaRematVregsPerSlot() * ns))),
 					func() any {
 						return alAnd(
-							(nv <= 520),
+							(nv <= 2048),
 							func() any {
 								return alAnd(
-									(nv <= alWrap((256 * ns))),
+									(nv <= alWrap((1024 * ns))),
 									func() any {
 										return func() any {
 											bi0 := xaAirFnBlkidx(airFn)
