@@ -918,18 +918,22 @@
   (def- col-ss ((a &f64-vec) (p i64) (i i64) (end i64) (ss f64)) -> f64
     (if (fx>= i end) ss
       (let ((x (f64-vec-ref a i))) (col-ss a p (fx+ i p) end (f64+ ss (f64* x x))))))
-  ;; Accumulates a column norm via fast sum-of-squares + single sqrt, falling back to scaled hypot on extreme scales.
+  ;; Accumulates a column norm via fast sum-of-squares + single sqrt, falling back to scaled hypot on extreme/underflow scales.
   (def- col-norm ((a &f64-vec) (p i64) (i i64) (end i64) (acc f64)) -> f64
     (let ((ss (col-ss a p i end acc)))
-      (cond
-        ((f64= ss 0.0) 0.0)
-        ((and (f64> ss 1.0e-200) (f64< ss 1.0e200)) (f64sqrt ss))
-        (t (col-norm-hypot a p i end acc)))))
+      (if (and (f64> ss 1.0e-200) (f64< ss 1.0e200))
+        (f64sqrt ss)
+        (col-norm-hypot a p i end acc))))
   ;; Copies and normalizes the Householder vector into reusable scratch v[0..m-1] using precomputed inv-norm (0 divs in loop).
   (def- hh-vector! ((a &f64-vec) (p i64) (start i64) (i i64) (m i64) (inv-norm f64) (sgn f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i m) out
       (let ((v (f64* (f64-vec-ref a (fx+ start (fx* i p))) inv-norm)))
         (hh-vector! a p start (fx+ i 1) m inv-norm sgn (f64-vec-set out i (if (fx= i 0) (f64+ v sgn) v))))))
+  ;; Overflow/subnormal-safe Householder vector normalization via exact division when norm is outside (1e-300, 1e300).
+  (def- hh-vector-div! ((a &f64-vec) (p i64) (start i64) (i i64) (m i64) (norm f64) (sgn f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i m) out
+      (let ((v (f64/ (f64-vec-ref a (fx+ start (fx* i p))) norm)))
+        (hh-vector-div! a p start (fx+ i 1) m norm sgn (f64-vec-set out i (if (fx= i 0) (f64+ v sgn) v))))))
   ;; Projects one trailing column onto v[0..m-1] using affine index start+j*p for #505 BCE.
   (def- hh-dot ((a &f64-vec) (v &f64-vec) (p i64) (start i64) (j i64) (m i64) (acc f64)) -> f64
     (if (fx>= j m) acc
@@ -952,9 +956,12 @@
           (let ((sgn (if (f64< x 0.0) -1.0 1.0)))
             (if (fx= (fx+ k0 1) p)
               (f64-vec-set a i (f64* (f64- 0.0 sgn) norm))
-              (let* ((inv-norm (f64/ 1.0 norm))
-                     ((v1 !f64-vec) (hh-vector! a p i 0 m inv-norm sgn v))
-                     (tau (f64/ 1.0 (f64+ 1.0 (f64* (abs-f x) inv-norm))))
+              (let* ((safe-inv (and (f64> norm 1.0e-300) (f64< norm 1.0e300)))
+                     (inv-norm (if safe-inv (f64/ 1.0 norm) 0.0))
+                     ((v1 !f64-vec) (if safe-inv
+                                      (hh-vector! a p i 0 m inv-norm sgn v)
+                                      (hh-vector-div! a p i 0 m norm sgn v)))
+                     (tau (f64/ 1.0 (f64+ 1.0 (if safe-inv (f64* (abs-f x) inv-norm) (f64/ (abs-f x) norm)))))
                      ((next !f64-vec) (hh-trailing! a v1 p k0 m (fx+ k0 1) tau)))
                 (hh-qr! (f64-vec-set next i (f64* (f64- 0.0 sgn) norm)) v1 p rows (fx+ k0 1)))))
           (empty-f)))))
@@ -998,9 +1005,13 @@
                       (f64sqrt (f64+ (f64* d d) (f64* a a))))
                      (t (hyp d a)))))
              (if (and (fin? r0) (f64> r0 0.0))
-               (if (fx= (fx+ j 1) n) (f64-vec-set l k0 r0)
-                 (let ((inv-r (f64/ 1.0 r0)))
-                   (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64* d inv-r) (f64* a inv-r) sgn)))
+               (cond
+                 ((fx= (fx+ j 1) n) (f64-vec-set l k0 r0))
+                 ((and (f64> r0 1.0e-300) (f64< r0 1.0e300))
+                  (let ((inv-r (f64/ 1.0 r0)))
+                    (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64* d inv-r) (f64* a inv-r) sgn)))
+                 (t
+                  (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64/ d r0) (f64/ a r0) sgn)))
                (f64-vec-make 0 0.0))))))))
   ;; Writes scaled central residual d[0..p-1] * sc into unique scratch out (eliminates row + scale + own-copy allocs).
   (def- scale-head! ((d f64-vec) (sc f64) (i i64) (p i64) (out !f64-vec)) -> !f64-vec

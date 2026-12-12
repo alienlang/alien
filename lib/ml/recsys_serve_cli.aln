@@ -1217,12 +1217,15 @@
   (def write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !fs-ro !try)
     (cond
       ((fx= (len path) 0) (cons 'ok t))
+      ((or (fx= (byte path (fx- (len path) 1)) 47) (fx>= (bytes-find-byte path 0 0) 0))
+       (cons 'err (cat "failed to write port-file " path ": invalid destination path")))
       ((or (sh/symlink-p path) (sh/dir-p path))
        (cons 'err (cat "failed to write port-file " path ": destination is a directory or symlink")))
       (t
        (let* ((parent (sh/dirname path))
               (tmp (sh/path-join parent (cat ".port.tmp." (sh/rand-hex 8))))
-              (fd (fd-open tmp 77 420)))
+              (or0 (xa-try (lambda () (fd-open tmp 77 420))))
+              (fd (if (eq (at or0 0) 'ok) (at or0 1) -22)))
          (if (fx< fd 0)
            (cons 'err (cat "failed to create temp port-file for " path " (errno=" (str (fx- 0 fd)) ")"))
            (let ((wr (xa-try (lambda () (pwrite-all! fd (str port) 0)))))

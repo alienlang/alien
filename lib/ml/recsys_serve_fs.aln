@@ -369,7 +369,8 @@
                ((fx= ft 40960) (cons 'err "symlinks are not permitted"))
                ((not (fx= ft 32768)) (cons 'err "not a regular file"))
                (t
-                (let ((fd (fd-open path 64 0)))
+                ;; Portable flags 448 = NOFOLLOW(64) | NONBLOCK(128) | REGONLY(256); also sets O_NOCTTY and kernel S_IFREG check.
+                (let ((fd (fd-open path 448 0)))
                   (if (fx< fd 0)
                     (cons 'err (cat "open failed (errno=" (str (fx- 0 fd)) ")"))
                     (let ((rr (xa-try
