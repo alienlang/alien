@@ -3208,7 +3208,9 @@ def xa_air_wproof_l_eval(fi, op, fuel):
         return None
     elif (ins is None):
         return xa_air_wproof_l_eval_param(fi, r, fuel)
-    elif (al_equal(o, "h.const") and al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))):
+    elif (al_equal(o, "h.const") and
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) and
+        al_truthy(xa_air_lin_ok_p(xa_air_v_op_arg1(head(args))))):
         return cons(xa_air_v_op_arg1(head(args)), None)
     elif (stringp(cn) and
         (al_equal(cn, "rt_b_len") or al_truthy(xa_air_h2l_vs_tlen_rt_p(cn))) and
@@ -3290,7 +3292,10 @@ def xa_air_wproof_l_eval_eds(fi, eds, j, fuel, acc, first):
             return None
         elif (al_truthy(first) or al_equal(e, acc)):
             return xa_air_wproof_l_eval_eds(fi, tail(eds), j, fuel, e, None)
-        elif al_truthy(xa_air_wproof_rel_eq_p(xa_air_lin_sub(e, acc, 0), cons(0, None))):
+        elif al_truthy((
+            lambda d:
+                (pairp(d) and (al_bool(al_num_eq(head(d), 0)) and al_bool((tail(d) is None))))
+        )(xa_air_lin_sub(e, acc, 0))):
             return xa_air_wproof_l_eval_eds(fi, tail(eds), j, fuel, acc, None)
         else:
             return None

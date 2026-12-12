@@ -1808,7 +1808,15 @@ func xaAirRtW2pLockPart05() any {
 												},
 												[]any{alSym("fnv"), alSym("i64"), []any{alSym("call"), "rt_w1s_freeze_val", alSym("nv")}},
 											},
-											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8, alSym("fnv")},
+											[]any{
+												alSym("if"),
+												[]any{alSym("!="), alSym("fnv"), alSym("nv")},
+												[]any{
+													alSym("progn"),
+													[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8, alSym("fnv")},
+													[]any{alSym("set!"), alSym("need_gc"), 1},
+												},
+											},
 											[]any{alSym("set!"), alSym("pa"), []any{alSym("+"), alSym("cur"), 24}},
 										},
 									},
@@ -1936,6 +1944,11 @@ func xaAirRtW2pLockPart05() any {
 													0,
 												},
 											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("!="), alSym("fnv"), alSym("nv")},
+											[]any{alSym("set!"), alSym("need_gc"), 1},
 										},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("wcur")}, 8, alSym("fnv")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("wcur")}, 24, alSym("head")},

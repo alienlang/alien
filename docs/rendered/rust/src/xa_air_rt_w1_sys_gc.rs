@@ -2833,6 +2833,16 @@ fn xa_air_rt_w1s_gc_arena_routines_part_06() -> Val {
                 ],
                 vec![sym("tc-store"), sym("remset-count"), sym("cnt")]
             ],
+            vec![
+                sym("if"),
+                vec![sym("u>"), sym("to_p"), sym("ob0")],
+                vec![
+                    sym("memset"),
+                    vec![sym("i64->ptr"), sym("ob0")],
+                    vec![sym("trunc"), sym("i8"), 0],
+                    vec![sym("-"), sym("to_p"), sym("ob0")]
+                ]
+            ],
             vec![sym("tc-store"), sym("old-bump"), sym("ob0")],
             vec![sym("tailcall"), "rt_gc_oom"]
         ],
@@ -3008,6 +3018,28 @@ fn xa_air_rt_w1s_gc_arena_routines_part_06() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                    vec![
+                        sym("!="),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
+                        0
+                    ],
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("and"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0],
+                            4611686018427387904
+                        ],
+                        0
+                    ]
+                ],
+                vec![sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+            ],
             vec![sym("ret"), sym("v")]
         ]
     ]
@@ -3250,6 +3282,27 @@ fn xa_air_rt_w1s_gc_arena_routines_part_07() -> Val {
                                     16,
                                     vec![sym("or"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("outer")], 16], 1]
                                 ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
+                                        0
+                                    ],
+                                    vec![
+                                        sym("!="),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0],
+                                            4611686018427387904
+                                        ],
+                                        0
+                                    ]
+                                ],
+                                vec![sym("tailcall"), "rt_w1s_arena_shrink_ret", vec![sym("i64->val"), sym("evac_v")]]
                             ]
                         ],
                         vec![sym("ret"), vec![sym("i64->val"), sym("evac_v")]]
@@ -3361,6 +3414,28 @@ fn xa_air_rt_w1s_gc_arena_routines_part_07() -> Val {
                     ]
                 ],
                 vec![sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), sym("new_depth"), 0],
+                        vec![
+                            sym("!="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
+                            0
+                        ],
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("and"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0],
+                                4611686018427387904
+                            ],
+                            0
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+                ],
                 vec![sym("ret"), sym("v")]
             ]
         ],

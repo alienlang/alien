@@ -3999,7 +3999,9 @@ xa_air_wproof_l_eval(Fi, Op, Fuel) ->
         true -> nil;
         false -> case (Ins =:= nil orelse Ins =:= []) of
             true -> xa_air_wproof_l_eval_param(Fi, R, Fuel);
-            false -> case ((O =:= "h.const") andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i')) of
+            false -> case ((O =:= "h.const") andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') andalso
+                al_truthy(xa_air_lin_ok_p(xa_air_v_op_arg1(al_car(Args))))) of
                 true -> [xa_air_v_op_arg1(al_car(Args))];
                 false -> case (is_list(Cn) andalso
                     ((Cn =:= "rt_b_len") orelse al_truthy(xa_air_h2l_vs_tlen_rt_p(Cn))) andalso
@@ -4101,7 +4103,10 @@ xa_air_wproof_l_eval_eds(Fi, Eds, J, Fuel, Acc, First) ->
                 true -> nil;
                 false -> case (al_truthy(First) orelse (E =:= Acc)) of
                     true -> xa_air_wproof_l_eval_eds(Fi, al_cdr(Eds), J, Fuel, E, nil);
-                    false -> case al_truthy(xa_air_wproof_rel_eq_p(xa_air_lin_sub(E, Acc, 0), [0])) of
+                    false -> case al_truthy(begin
+                        D = xa_air_lin_sub(E, Acc, 0),
+                        ((is_list(D) andalso D =/= []) andalso (al_car(D) == 0) andalso al_null(al_cdr(D)))
+                    end) of
                         true -> xa_air_wproof_l_eval_eds(Fi, al_cdr(Eds), J, Fuel, Acc, nil);
                         false -> nil
                     end
