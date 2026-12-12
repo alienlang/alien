@@ -235,9 +235,28 @@
          (equal (f64->bits (ad/hyperdual-v hs0)) nzb)
          (equal (f64->bits ts0) nzb))))
 
-;; Verifies M5: direct parity of all exported scalar-constant and squaring Dual/HyperDual helpers.
+;; Verifies O(1)-stack forward Jacobian across 2500 input variables (Wasm32 --wasm-no-tail-call safety).
+(def- jac-deep-check () -> bool
+  (let* ((lim (ad/make-adlimits 4096 16 65536 65536))
+         (x (f64-vec-make 2500 0.5))
+         (f (lambda ((v (vec ad/Dual))) -> (vec ad/Dual) (vec (ad/dual-add (at v 0) (at v 2499))))))
+    (match (ad/ad-fwd-jacobian f x 1 lim)
+      ((res/Err _) nil)
+      ((res/Ok j)
+       (let ((jm (ad/adjacobian-jacobian j)))
+         (and (fx= (f64-vec-len jm) 2500)
+              (f64= (f64-vec-ref jm 0) 1.0)
+              (f64= (f64-vec-ref jm 1234) 0.0)
+              (f64= (f64-vec-ref jm 2499) 1.0)))))))
+
+;; Verifies M5: direct parity of all exported scalar-constant and squaring Dual/HyperDual helpers,
+;; including extreme finite overflow/zero-product parity for dual-sq and hyper-sq.
 (def- helpers-check () -> bool
   (let* ((d (ad/make-dual 2.5 -1.25)) (h (ad/make-hyperdual 2.5 -1.25 0.75 0.5))
+         (hx1 (ad/make-hyperdual 0.0 1.0e308 1.0e-300 0.0))
+         (hx2 (ad/make-hyperdual 0.0 1.0e308 0.0 0.0))
+         (dx1 (ad/make-dual 1.0e308 1.0e-300))
+         (dx2 (ad/make-dual 1.0e308 0.0))
          (d-eq (lambda ((a ad/Dual) (b ad/Dual)) -> bool
                  (and (f64= (ad/dual-val a) (ad/dual-val b)) (f64= (ad/dual-dot a) (ad/dual-dot b)))))
          (h-eq (lambda ((a ad/HyperDual) (b ad/HyperDual)) -> bool
@@ -245,12 +264,17 @@
                       (f64= (ad/hyperdual-d2 a) (ad/hyperdual-d2 b)) (f64= (ad/hyperdual-d12 a) (ad/hyperdual-d12 b))))))
     (and (d-eq (ad/dual-scale -3.5 d) (ad/dual-mul (ad/make-dual -3.5 0.0) d))
          (d-eq (ad/dual-sq d) (ad/dual-mul d d))
+         (f64= (ad/dual-dot (ad/dual-sq dx1)) (ad/dual-dot (ad/dual-mul dx1 dx1)))
+         (f64= (ad/dual-dot (ad/dual-sq dx2)) 0.0)
          (d-eq (ad/dual-add-const d 4.25) (ad/dual-add d (ad/make-dual 4.25 0.0)))
          (d-eq (ad/dual-sub-const d 4.25) (ad/dual-sub d (ad/make-dual 4.25 0.0)))
          (d-eq (ad/dual-rsub-const 4.25 d) (ad/dual-sub (ad/make-dual 4.25 0.0) d))
          (h-eq (ad/hyper-scale -3.5 h) (ad/hyper-mul (ad/make-hyperdual -3.5 0.0 0.0 0.0) h))
          (h-eq (ad/hyper-sq h) (ad/hyper-mul h h))
-         (h-eq (ad/hyper-rsub-const 4.25 h) (ad/hyper-sub (ad/make-hyperdual 4.25 0.0 0.0 0.0) h)))))
+         (h-eq (ad/hyper-sq hx1) (ad/hyper-mul hx1 hx1))
+         (h-eq (ad/hyper-sq hx2) (ad/hyper-mul hx2 hx2))
+         (h-eq (ad/hyper-rsub-const 4.25 h) (ad/hyper-sub (ad/make-hyperdual 4.25 0.0 0.0 0.0) h))
+         (jac-deep-check))))
 
 ;; Requires all individual review regressions and their negative controls to pass.
 (def main () -> str
