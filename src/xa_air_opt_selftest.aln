@@ -1392,7 +1392,7 @@
                                        (equal (nth 1 (xa-air-inst-args (xa-air-opt-st-find-inst fn-lms "l.sar"))) '(var "n")))
                                   "l-bypass-mod64-shift-count-only")
              (xa-air-opt-st-check (and (not (null fn-lvc)) (fx= (vec-len (xa-air-fn-blocks fn-lvc)) 1)) "l-valbits-nil-prune")
-             (xa-air-opt-st-check (and (not (null fn-sum2)) (fx= (xa-air-opt-st-count-op fn-sum2 "l.val.bits") 2)) "e2e-sum2-const-valbits")
+             (xa-air-opt-st-check (and (not (null fn-sum2)) (fx= (xa-air-opt-st-count-op fn-sum2 "l.val.bits") 1) (fx= (xa-air-opt-st-count-op fn-sum2 "l.add.ovf") 0)) "e2e-sum2-const-valbits")
              (xa-air-opt-st-check (and (not (null fn-lud))
                                        (fx= (xa-air-opt-st-count-op fn-lud "l.udiv") 2)
                                        (fx= (xa-air-opt-st-count-op fn-lud "l.urem") 0)

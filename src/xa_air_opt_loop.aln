@@ -1164,15 +1164,15 @@
          (n (if (pairp ca) (nth 1 ca) nil))
          (k0 (if (and (equal cop "l.ule") (pairp ca)) (xa-air-opt-loop-imm (nth 0 ca)) nil))
          (sp (cond ((not (pairp ca)) nil) ((equal cop "l.ult") (xa-air-opt-loop-idx (nth 0 ca) lp iv fx))
-                   ((and (numberp k0) (fx>= k0 1) (fx<= k0 15)) (list (list 0 nil nil (fx- k0 1)) 'u nil)) (t nil))))
-    (let ((n-ok (or (and (xa-air-opt-licm-var-p n)
-                         (xa-air-opt-loop-len-opnd-p n lp fx (if (equal cop "l.ule") 1 0))
-                         (xa-air-opt-loop-inv-p n lp fx))
-                    (and (equal cop "l.ult")
-                         (let ((kn (xa-air-opt-loop-imm n))) (and (numberp kn) (fx> kn 0)))))))
-      (if (and (not (null sp)) n-ok
-               (or (not (fx= (nth 0 (car sp)) 0)) (pairp (nth 2 (car sp))) (fx>= (nth 3 (car sp)) 0)))
-        (list b (nth 1 c) n sp) nil))))
+                   ((and (numberp k0) (fx>= k0 1) (fx<= k0 15)) (list (list 0 nil nil (fx- k0 1)) 'u nil)) (t nil)))
+         (n-ok (or (and (xa-air-opt-licm-var-p n)
+                        (xa-air-opt-loop-len-opnd-p n lp fx (if (equal cop "l.ule") 1 0))
+                        (xa-air-opt-loop-inv-p n lp fx))
+                   (and (equal cop "l.ult")
+                        (let ((kn (xa-air-opt-loop-imm n))) (and (numberp kn) (fx> kn 0)))))))
+    (if (and (not (null sp)) n-ok
+             (or (not (fx= (nth 0 (car sp)) 0)) (pairp (nth 2 (car sp))) (fx>= (nth 3 (car sp)) 0)))
+      (list b (nth 1 c) n sp) nil)))
 
 ;; Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 ;; below its limit there), at most 64. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
@@ -1374,7 +1374,10 @@
                    (cons nil s2)
                    (xa-air-opt-loop-semit s2 "lv_dv" "i64" "l.and" (list (car tc) (list 'imm-i (fx- c 1))) fx)))
              (s3 (if (null (car dv)) (cdr dv) (xa-air-opt-loop-good "l.eq" (car dv) (list 'imm-i 0) (cdr dv) fx)))
-             (t0-s8 (and pval (fx= c 8) (equal (vec-ref iv 4) "lt") (equal (car b0) (list 'imm-i 0))))
+             (lim-t0 (let ((lv (xa-air-opt-loop-imm lim)))
+                       (if (numberp lv) (= (mod lv 8) 0) (xa-air-opt-tag0-i64-p (vec-ref iv 4) fx))))
+             (t0-s8 (and pval (fx= c 8) (not (vec-ref iv 13)) (fx= (vec-ref iv 14) 0)
+                         (equal (car b0) (list 'imm-i 0)) lim-t0))
              (lm1 (if t0-s8 nil (xa-air-opt-loop-semit s3 "lv_lm1" "i64" "l.sub" (list lim (list 'imm-i 1)) fx)))
              (p2 (and (not t0-s8) (fx> c 1) (fx= (fxand c (fx- c 1)) 0)))
              (np2 (and (not t0-s8) div-ok (not p2) (fx> c (if pval 8 1))))
