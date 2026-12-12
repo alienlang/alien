@@ -97,13 +97,25 @@
         ((one? i o v p l) (trials (fx+ i 1) o v p l))
         (t (cat "BAYES_EDGE_FAIL trial=" (str i) " case=" (str (fxmod i 32))))))
 
+;; Exercises multi-chunk NUTS across the 64-draw arena boundary under --verify-ir.
+(def- nuts-chunk-ok? ((l n/BayesLimits)) -> bool
+  (match (n/bayes-nuts-options 32 80 0.2 0.8 4)
+    ((r/Err _) nil)
+    ((r/Ok o)
+     (match (n/bayes-nuts-sample gauss (f64-vec 0.5) o 19 0 l)
+       ((r/Ok ch) (fx= (f64-vec-len (at ch 0)) 80))
+       ((r/Err _) nil)))))
+
 ;; Builds bounded options once so fuzzing covers the algorithms, not repeated setup alone.
 (def main () -> str
-  (match (n/bayes-nuts-options 0 3 0.2 0.8 4)
-    ((r/Err msg) msg)
-    ((r/Ok o)
-     (match (a/bayes-advi-options 2 2 0.1 1.0 'adam)
-       ((r/Err msg) msg)
-       ((r/Ok v)
-        (match (s/bayes-smc-options 3 1 0.8 0.1)
-          ((r/Err msg) msg) ((r/Ok p) (trials 0 o v p (n/bayes-default-limits)))))))))
+  (let ((lim (n/bayes-default-limits)))
+    (if (not (nuts-chunk-ok? lim))
+      "BAYES_EDGE_FAIL nuts-chunk-arena"
+      (match (n/bayes-nuts-options 0 3 0.2 0.8 4)
+        ((r/Err msg) msg)
+        ((r/Ok o)
+         (match (a/bayes-advi-options 2 2 0.1 1.0 'adam)
+           ((r/Err msg) msg)
+           ((r/Ok v)
+            (match (s/bayes-smc-options 3 1 0.8 0.1)
+              ((r/Err msg) msg) ((r/Ok p) (trials 0 o v p lim))))))))))
