@@ -162,9 +162,9 @@
   (def- list-nth ((xs (list any)) (idx i64)) -> any
     (if (fx= idx 0) (car xs) (list-nth (cdr xs) (fx- idx 1))))
 
-  ;; Appends b to the end of list a.
+  ;; Appends b to the end of list a in O(1) stack space.
   (def- list-append ((a (list any)) (b (list any))) -> (list any)
-    (if (null a) b (cons (car a) (list-append (cdr a) b))))
+    (rev (rev a nil) b))
 
   ;; Reverses a list.
   (def- rev ((xs (list any)) (acc (list any))) -> (list any)
@@ -355,9 +355,13 @@
         (inferengine-prefill-chunk-size eng)
         (cons (cat what (str (cdr r))) (take-any (inferengine-faults eng) 15)))))
 
+  ;; Tail-recursive accumulator helper for take-any (O(1) Wasm32 stack).
+  (def- take-any-loop ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (fx<= n 0) (null xs)) (rev acc nil) (take-any-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
   ;; Returns the first n elements of xs.
   (def- take-any ((xs (list any)) (n i64)) -> (list any)
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-any (cdr xs) (fx- n 1)))))
+    (take-any-loop xs n nil))
 
   ;; Removes a weight snapshot from the list.
   (def- remove-weight-snap ((snaps (list WeightSnapshot)) (ver i64)) -> (list WeightSnapshot)
@@ -720,12 +724,16 @@
       (err "unknown request")
       (finish-request! eng req-id 'cancelled 'cancelled)))
 
+  ;; Tail-recursive accumulator helper removing req-id from waiting list (O(1) Wasm32 stack).
+  (def- remove-waiting-loop ((ws (list i64)) (rid i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ws) (rev acc nil))
+      ((fx= (car ws) rid) (rev acc (cdr ws)))
+      (t (remove-waiting-loop (cdr ws) rid (cons (car ws) acc)))))
+
   ;; Removes req-id from the waiting list.
   (def- remove-from-waiting ((ws (list i64)) (rid i64)) -> (list i64)
-    (cond
-      ((null ws) nil)
-      ((fx= (car ws) rid) (cdr ws))
-      (t (cons (car ws) (remove-from-waiting (cdr ws) rid)))))
+    (remove-waiting-loop ws rid nil))
 
   ;; Drops a terminal result after the consumer has read it, without affecting the live pager, so the
   ;; request map (scanned by every scheduler step) cannot grow without bound in a long-running server.
@@ -936,13 +944,12 @@
   (def- extract-range ((xs (list any)) (start i64) (count i64)) -> (list any)
     (extract-range-skip xs start count))
 
-  ;; Skips start elements then takes count elements.
+  ;; Skips start elements then takes count elements in O(1) stack space.
   (def- extract-range-skip ((xs (list any)) (skip i64) (count i64)) -> (list any)
     (cond
       ((null xs) nil)
       ((fx> skip 0) (extract-range-skip (cdr xs) (fx- skip 1) count))
-      ((fx<= count 0) nil)
-      (t (cons (car xs) (extract-range-skip (cdr xs) 0 (fx- count 1))))))
+      (t (take-any-loop xs count nil))))
 
   ;; Returns t iff cfg samples greedily with neutral penalties: sample-token then picks the lowest-id
   ;; maximum of the raw logits (when all are finite), which the daemon can compute without a download.
@@ -1343,9 +1350,13 @@
   (def- repeat-any ((x any) (n i64) (acc (list any))) -> (list any)
     (if (fx<= n 0) acc (repeat-any x (fx- n 1) (cons x acc))))
 
+  ;; Tail-recursive accumulator helper for drop-last (O(1) Wasm32 stack).
+  (def- drop-last-loop ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs))) (rev acc nil) (drop-last-loop (cdr xs) (cons (car xs) acc))))
+
   ;; Returns xs without its last element.
   (def- drop-last ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (drop-last (cdr xs)))))
+    (drop-last-loop xs nil))
 
   ;; Returns cfg with only its Philox seed replaced (per-rollout decorrelation).
   (def- cfg-with-seed ((cfg samp/SamplingConfig) (seed i64)) -> samp/SamplingConfig
@@ -1642,9 +1653,13 @@
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
     (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
 
+  ;; Tail-recursive accumulator helper for take-i64 (O(1) Wasm32 stack).
+  (def- take-i64-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (rev acc nil) (take-i64-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
   ;; Returns the first n elements of xs.
   (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+    (take-i64-loop xs n nil))
 
   ;; Runs toks at reserved positions [base + off, base + off + len) of res as one causal query; with
   ;; rows t, single-pass GEMV_ROWS and all-rows return every token's result bit-identical to sequential
