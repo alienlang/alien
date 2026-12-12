@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2491,6 +2491,145 @@ pub fn xa_air_pwf_ptw_tag(lfns: Val, acc: Val) -> Val {
     }
 }
 
+/// Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+// local
+fn xa_air_pwf_ptw_h_cs_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        let cn = if ((op == "call") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(args)).to_string()
+        } else {
+            None
+        };
+        xa_air_pwf_ptw_h_cs_insts(insts, al_wrap((i + 1)), n, (if cn.is_none() { acc } else { cons(cn, acc) }))
+    }
+}
+
+/// Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+// local
+fn xa_air_pwf_ptw_h_cs_blks(blks: Val, b: Val, nb: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        let blk = al_vec_ref(blks, b);
+        let ins = xa_air_blk_insts(blk);
+        let a1 = xa_air_pwf_ptw_h_cs_insts(ins, 0, xa_air_v_ninsts(ins), acc);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let cn = if ((top == "tailcall") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(targs)).to_string()
+        } else {
+            None
+        };
+        xa_air_pwf_ptw_h_cs_blks(blks, al_wrap((b + 1)), nb, (if cn.is_none() { a1 } else { cons(cn, a1) }))
+    }
+}
+
+/// True when AIR-H block instructions have no obvious allocation/mutation ops.
+// local
+fn xa_air_pwf_ptw_h_ro_insts_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
+        if ((op == "h.alloc") ||
+            (op == "l.alloc") ||
+            (op == "l.store") ||
+            (op == "l.storex") ||
+            (op == "l.store.wb") ||
+            (op == "call.ind") ||
+            (op == "call.clo") ||
+            (op == "h.box") ||
+            (op == "h.cons") ||
+            (op == "h.make-vec")) {
+            None
+        } else {
+            xa_air_pwf_ptw_h_ro_insts_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+// local
+fn xa_air_pwf_ptw_h_ro_blks_p(blks: Val, b: Val, nb: Val) -> Val {
+    if (b >= nb) {
+        true
+    } else {
+        let blk = al_vec_ref(blks, b);
+        let ins = xa_air_blk_insts(blk);
+        if (al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) ||
+            (!(al_truthy(&(xa_air_pwf_ptw_h_ro_insts_p(ins, 0, xa_air_v_ninsts(ins))))))) {
+            None
+        } else {
+            xa_air_pwf_ptw_h_ro_blks_p(blks, al_wrap((b + 1)), nb)
+        }
+    }
+}
+
+/// Index AIR-H functions by name in map `acc`.
+// local
+fn xa_air_pwf_ptw_h_map(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_pwf_ptw_h_map(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+    }
+}
+
+/// Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+// local
+fn xa_air_pwf_ptw_fwd_bfs(wl: Val, fmap: Val, sel: Val, budget: Val) -> Val {
+    if (wl.is_none() || (budget <= 0)) {
+        sel
+    } else {
+        let fn_ = fmap.get(head(wl));
+        if fn_.is_none() {
+            xa_air_pwf_ptw_fwd_bfs(tail(wl), fmap, sel, budget)
+        } else {
+            let blks = xa_air_fn_blocks(fn_);
+            let cs = xa_air_pwf_ptw_h_cs_blks(blks, 0, blks.len(), None);
+            xa_air_pwf_ptw_fwd_push(cs, tail(wl), fmap, sel, budget)
+        }
+    }
+}
+
+/// Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+// local
+fn xa_air_pwf_ptw_fwd_push(cs: Val, wl: Val, fmap: Val, sel: Val, budget: Val) -> Val {
+    if (cs.is_none() || (budget <= 0)) {
+        xa_air_pwf_ptw_fwd_bfs(wl, fmap, sel, budget)
+    } else {
+        let c = head(cs);
+        let cfn = (if sel.contains_key(c) { None } else { fmap.get(c) });
+        let ok = if (!cfn.is_none()) {
+            if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(cfn), "acr-preempt"))))) {
+                {
+                    let bs = xa_air_fn_blocks(cfn);
+                    if vecp(bs) {
+                        (if (bs.len() > 0) { xa_air_pwf_ptw_h_ro_blks_p(bs, 0, bs.len()) } else { None })
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            xa_air_pwf_ptw_fwd_push(tail(cs), cons(c, wl), fmap, map_put(sel, c, true), al_wrap((budget - 1)))
+        } else {
+            xa_air_pwf_ptw_fwd_push(tail(cs), wl, fmap, sel, budget)
+        }
+    }
+}
+
 /// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 /// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 /// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
@@ -2501,7 +2640,12 @@ pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0
         vec![hfuncs, None, None]
     } else {
         let all_m = nth(0, sc);
-        let sel = xa_air_pwf_ptw_bfs(seeds, nth(1, sc), all_m, flm0, HashMap::new());
+        let sel0 = xa_air_pwf_ptw_bfs(seeds, nth(1, sc), all_m, flm0, HashMap::new());
+        let sel = if (sel0.len() == 0) {
+            sel0
+        } else {
+            xa_air_pwf_ptw_fwd_bfs(map_keys(sel0), xa_air_pwf_ptw_h_map(hfuncs, HashMap::new()), sel0, 64)
+        };
         if (sel.len() == 0) {
             vec![hfuncs, None, None]
         } else {
@@ -4449,13 +4593,48 @@ pub fn xa_air_opt_st_scan_iv_selftest() -> Val {
                             }
                         },
                         "o2-interpass-fold-3hop-verified"
-                    )
+                    ),
+                    xa_air_opt_st_hcheck_bp_check()
                 ],
                 xa_air_opt_st_srng_binop_checks()
             ),
             append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())
         )
     }
+}
+
+/// Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+// local
+fn xa_air_opt_st_hcheck_bp_check() -> Val {
+    xa_air_opt_licm_st_check(
+        {
+            let p = xa_air_parse_str(concat("(air-module o2hchk ", "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) ", "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) ", "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) ", "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) ", "(block bad () (trap (sym type))) ", "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) ", "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) ", "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) ", "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) ", "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))"));
+            let hm = (if head(p).is_none() { None } else { tail(p) });
+            let fs = if hm.is_none() {
+                None
+            } else {
+                xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(hm), HashMap::new())
+            };
+            let fl = (if fs.is_none() { None } else { xa_air_opt_st_find_fn_loop(fs, "lp") });
+            let bid = (if fl.is_none() { None } else { xa_air_fn_blkidx(fl).get("body_0") });
+            let b0 = (if numberp(bid) { al_vec_ref(xa_air_fn_blocks(fl), bid) } else { None });
+            let vr = (if fs.is_none() { None } else { xa_air_verify_mod(xa_air_mk_mod("o2hchk", None, fs, None)) });
+            if (!b0.is_none()) {
+                if (!vr.is_none()) {
+                    if al_truthy(&(head(vr))) {
+                        ((xa_air_opt_st_count_callee(fl, "h") == 0) && (xa_list_len(xa_air_blk_params(b0)) == 3))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        },
+        "o2-hcheck-hrefine-kind-bp-kept"
+    )
 }
 
 /// W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on

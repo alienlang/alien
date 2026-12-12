@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6337,6 +6337,36 @@ func xaWordLSrUmulhStep(insts []any, i int64, n int64, valtbl any, blocks any, t
 	}
 }
 
+// Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+// `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+// local
+func xaWordLScHcheckLossP(pfacts any, vfacts any, ve any) any {
+	return alAnd(
+		(xaListLen(ve) >= 6),
+		func() any {
+			return alAnd(
+				func() any {
+					op := alStr(nth(5, ve))
+					return (alEqual(op, "h.check") || alEqual(op, "h.refine"))
+				}(),
+				func() any {
+					return alOr(
+						xaAirOptTagsHasP(pfacts, "kind"),
+						func() any {
+							return alOr(
+								xaAirOptTagsHasP(pfacts, "tag"),
+								func() any {
+									return alOr(xaAirOptTagsHasP(vfacts, "kind"), func() any { return xaAirOptTagsHasP(vfacts, "tag") })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 // params without facts), or nil if non-trivial.
 func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any, j any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, mutM any, subst any) any {
@@ -6357,6 +6387,7 @@ func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any
 				alTruthy(xaAirOptLScFactsCompatP(vfacts, nth(2, ve))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "unique")))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "young")))) &&
+				(!(alTruthy(xaWordLScHcheckLossP(pfacts, vfacts, ve)))) &&
 				alTruthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM))) {
 				return rootOp
 			} else if (pairp(rootOp) &&
