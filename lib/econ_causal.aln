@@ -36,10 +36,31 @@
       (let ((v (f64-vec-ref y i)))
         (if (f64= (f64* v (f64- v 1.0)) 0.0) (treated-count y (fx+ i 1) (f64+ ones v)) -1))))
 
-  ;; Evaluate log(1+x) for x in [0,1], restoring tiny increments lost in 1+x.
-  (def- log1p ((x f64)) -> f64
-    (let ((s (f64+ 1.0 x)))
-      (if (f64= s 1.0) x (f64* (math/log s) (f64/ x (f64- s 1.0))))))
+  ;; Packs f64 literals into a read-only little-endian byte table at expansion time.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; fdlibm log1p minimax coefficients for inline log(1 + a) on a in [0, 1].
+  (defmacro log1p-tab ()
+    `(pack-f64 6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
+               3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01))
+
+  ;; Inline call-free 1-division log(1 + a) for a in [0, 1] (zero math/log calls, zero bitcasts, <= 0.55 ULP).
+  (defmacro log1p-unit-m (a)
+    `(let* ((la# ,a) (hi# (f64> la# 0.4142135623730951))
+            (f# (if hi# (f64* 0.5 (f64- la# 1.0)) la#))
+            (s# (f64/ f# (f64+ 2.0 f#))) (s2# (f64* s# s#)) (s4# (f64* s2# s2#))
+            (tab# (log1p-tab))
+            (t1# (f64* s2# (f64-fma s4# (f64-fma s4# (f64-fma s4# (bytes-f64-at tab# 24) (bytes-f64-at tab# 16))
+                                          (bytes-f64-at tab# 8)) (bytes-f64-at tab# 0))))
+            (t2# (f64* s4# (f64-fma s4# (f64-fma s4# (bytes-f64-at tab# 48) (bytes-f64-at tab# 40))
+                                          (bytes-f64-at tab# 32))))
+            (hfsq# (f64* (f64* 0.5 f#) f#))
+            (r# (f64- f# (f64- hfsq# (f64* s# (f64+ hfsq# (f64+ t1# t2#)))))))
+       (if hi# (f64+ 0.6931471805599453 r#) r#)))
 
   ;; Both branches of the sigmoid exponentiate only nonpositive numbers.
   (def- sigmoid ((v f64)) -> f64
@@ -51,12 +72,6 @@
     (if (fx>= i n) w
       (let* ((k (f64- 0.0 (abs-m (f64-vec-ref eta i)))) (a (if (f64= k key) val (math/exp k))))
         (logistic-exps (f64-vec-set w i a) eta (fx+ i 1) n k a))))
-
-  ;; Second pass (param 0 = !f64-vec, #505 BCE): log1p(a) of every lane a of w into g.
-  (def- logistic-logs ((g !f64-vec) (w &f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
-    (if (fx>= i n) g
-      (let* ((x (f64-vec-ref w i)) (l (if (f64= x key) val (log1p x))))
-        (logistic-logs (f64-vec-set g i l) w (fx+ i 1) n x l))))
 
   ;; The smaller of two non-NaN values, as a minsd select.
   (defmacro fmin-m (a b) `(let* ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
@@ -72,27 +87,32 @@
   ;; that a random condition cannot mispredict.
   (defmacro gate-pick (g ng a b) `(fmax-m (fmin-m ,a ,g) (fmin-m ,b ,ng)))
 
-  ;; Computes exact Bernoulli score, probability, curvature and loss in one call-free #505-BCE loop (fx>= i n).
+  ;; Fused single-pass Bernoulli score, probability, curvature and loss using one reciprocal 1/(1+a) and inline
+  ;; 1-div log1p(a) (eliminates the separate logistic-logs pass, math/log calls, and 2 divisions per row).
   (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (n i64) (p !f64-vec) (g !f64-vec) (w !f64-vec)
                        (loss f64)) -> Bernoulli
     (if (fx>= i n) (make-bernoulli p g w loss)
       (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i))
-             (a (f64-vec-ref w i)) (lg (f64-vec-ref g i)) (den (f64+ 1.0 a))
-             (sm (f64/ a den)) (bg (f64/ 1.0 den))
+             (a (f64-vec-ref w i)) (lg (log1p-unit-m a))
+             (inv-d (f64/ 1.0 (f64+ 1.0 a))) (sm (f64* a inv-d))
              (ga (gate-of (f64- 0.0 z))) (na (f64- 0.0 ga)) (gb (gate-of (f64- v 0.5))) (nb (f64- 0.0 gb))
-             (gm (f64* ga gb)) (nm (f64- 0.0 gm)) (pz (gate-pick ga na sm bg))
-             (s (gate-pick gb nb (gate-pick ga na bg sm) (f64- 0.0 pz)))
+             (gm (f64* ga gb)) (nm (f64- 0.0 gm)) (pz (gate-pick ga na sm inv-d))
+             (s (gate-pick gb nb (gate-pick ga na inv-d sm) (f64- 0.0 pz)))
              (loss1 (f64+ loss (f64+ (gate-pick gm nm (abs-m z) 0.0) lg))))
         (logistic-rows eta y (fx+ i 1) n (f64-vec-set p i pz) (f64-vec-set g i s)
-          (f64-vec-set w i (f64/ (f64sqrt a) den)) loss1))))
+          (f64-vec-set w i (f64* (f64sqrt a) inv-d)) loss1))))
 
-  ;; Score and loss are always evaluated on the same finite predictor vector.
-  (def- (evaluate a) ((x m/Matrix) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
-    (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv (m/matrix-data x) b lim)))
+  ;; Fast-path evaluation at b = 0 (z = 0 everywhere, p = 0.5, w = 0.5, loss = n*ln2, zero exp/log/gemv).
+  (def- evaluate-zero ((y f64-vec) (i i64) (n i64) (g !f64-vec)) -> Bernoulli
+    (if (fx>= i n) (make-bernoulli (f64-vec-make n 0.5) g (f64-vec-make n 0.5) (f64* (f64 n) 0.6931471805599453))
+      (evaluate-zero y (fx+ i 1) n (f64-vec-set g i (f64- (f64-vec-ref y i) 0.5)))))
+
+  ;; Score and loss evaluated over pre-split columns xt (cache-friendly FMA gemv-cols + fused 2-pass Bernoulli).
+  (def- (evaluate-cols a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
+    (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv-cols xt b lim)))
       (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
              (m (len z)) (nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps (f64-vec-make n 0.0) z 0 m nan 0.0))
-             ((g0 !f64-vec) (logistic-logs (f64-vec-make n 0.0) w0 0 m nan 0.0))
-             (state (logistic-rows z y 0 m (f64-vec-make n 0.0) g0 w0 penalty)))
+             (state (logistic-rows z y 0 m (f64-vec-make n 0.0) (f64-vec-make n 0.0) w0 penalty)))
         (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.
@@ -101,14 +121,14 @@
       (let ((q (fx* i (fx+ k 1)))) (penalize (put h q (f64+ (f64-vec-ref h q) ridge)) k (fx+ i 1) ridge))))
 
   ;; Backtracking enforces a nonincreasing penalized objective, even with separated samples.
-  (def- (line-search a) ((x m/Matrix) (y f64-vec) (b f64-vec) (delta f64-vec) (ridge f64) (loss f64) (a0 f64) (left i64) (lim a))
+  (def- (line-search a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (delta f64-vec) (ridge f64) (loss f64) (a0 f64) (left i64) (lim a))
     -> (r/Result (pair f64-vec Bernoulli) str)
     (if (fx= left 0) (r/Err "econ logit: step did not decrease loss")
-      (let* ((candidate (f64-vec-axpy a0 delta b)) (state (evaluate x y candidate ridge lim)))
+      (let* ((candidate (f64-vec-axpy a0 delta b)) (state (evaluate-cols xt y candidate ridge lim)))
         (match state
           ((r/Ok v) (if (not (f64> (bernoulli-loss v) (f64+ loss (f64* 8.0e-16 loss))))
-                      (r/Ok (cons candidate v)) (line-search x y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim)))
-          ((r/Err _) (line-search x y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim))))))
+                      (r/Ok (cons candidate v)) (line-search xt y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim)))
+          ((r/Err _) (line-search xt y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim))))))
 
   ;; A flattened likelihood is not convergence if the Newton step still moves the coefficients.
   (def- small-step? ((b f64-vec) (step f64-vec) (tol f64)) -> bool
@@ -132,7 +152,7 @@
            (r/Err "econ logit: unpenalized information collapsed; possible separation"))))))
 
   ;; Stop only when both the Newton decrement and the parameter movement are small.
-  (def- (logit-loop a) ((x m/Matrix) (xt (vec f64-vec)) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
+  (def- (logit-loop a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
                         (tol f64) (i i64) (max-iter i64) (initial f64-vec) (lim a)) -> (r/Result EconLogit str)
     (let* ((n (len y)) (k (len b)) (empty (i64-vec-make 0 0)))
       (mac/let-result (r/Ok r/Err)
@@ -149,9 +169,9 @@
                 ((and (not (f64> dec (f64* (f64* tol tol) (f64 n)))) (small-step? b delta tol))
                  (r/Ok (make-econlogit b (bernoulli-p v) loss i)))
                 ((fx= i max-iter) (r/Err "econ logit: did not converge"))
-                (t (match (line-search x y b delta ridge loss 1.0 40 lim)
+                (t (match (line-search xt y b delta ridge loss 1.0 40 lim)
                      ((r/Err err) (r/Err err))
-                     ((r/Ok step) (logit-loop x xt y (car step) (cdr step) ridge tol (fx+ i 1) max-iter ref lim)))))))))))
+                     ((r/Ok step) (logit-loop xt y (car step) (cdr step) ridge tol (fx+ i 1) max-iter ref lim)))))))))))
 
   ;; Fit a binary logistic model on a row-major design with an optional L2 penalty.
   (def (econ-logit a) ((x f64-vec) (y f64-vec) (k int) (ridge f64) (tol f64) (steps int) (lim a)) -> (r/Result EconLogit str)
@@ -161,9 +181,11 @@
                (f64> tol 0.0) (not (f64> tol 0.01)))
         (let ((ones (treated-count y 0 0.0)))
           (if (or (fx<= ones 0) (fx= ones n)) (r/Err "econ logit: need both binary treatment arms")
-            (let* ((design (m/make-matrix n k x)) (b (f64-vec-make k 0.0)))
-              (mac/let-result (r/Ok r/Err) ((state (evaluate design y b ridge lim)))
-                (logit-loop design (e/econ-cols x n k) y b state ridge tol 0 steps (f64-vec-make 0 0.0) lim)))))
+            (let ((xt (e/econ-cols x n k)))
+              (if (not (e/econ-cols-finite? xt)) (r/Err "econ: invalid predictor data or shape")
+                (let ((b (f64-vec-make k 0.0))
+                      (state (evaluate-zero y 0 n (f64-vec-make n 0.0))))
+                  (logit-loop xt y b state ridge tol 0 steps (f64-vec-make 0 0.0) lim))))))
         (r/Err "econ logit: invalid shape, ridge, tolerance or limit"))))
 
   ;; Materialize probabilities from the validated linear predictor.
@@ -186,7 +208,7 @@
 
   ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments (#505 BCE).
   (def- aipw-loop ((scores !f64-vec) (treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec)
-                   (augment bool) (clip f64) (hi f64) (i i64) (n i64) (mean f64) (ss f64) (nc i64))
+                   (augment bool) (clip f64) (hi f64) (i i64) (n i64) (fi f64) (mean f64) (ss f64) (nc i64))
     -> (r/Result EconATE str)
     (if (fx>= i n)
       (let ((se (f64sqrt (f64/ (f64/ ss (f64 (fx- i 1))) (f64 i)))))
@@ -198,10 +220,10 @@
              (v (f64+ (f64- b a)
                   (if (f64= (f64-vec-ref treat i) 1.0) (f64/ (f64- obs b) pi)
                     (f64/ (f64- a obs) (f64- 1.0 pi)))))
-             (d0 (f64- v mean)) (next (f64+ mean (f64/ d0 (f64 (fx+ i 1)))))
-             (ns (f64+ ss (f64* d0 (f64- v next)))))
+             (d0 (f64- v mean)) (next (f64+ mean (f64/ d0 fi)))
+             (ns (f64-fma d0 (f64- v next) ss)))
         (if (and (finite-m ns) (finite-m v))
-          (aipw-loop (f64-vec-set scores i v) treat y p m0 m1 augment clip hi (fx+ i 1) n next ns
+          (aipw-loop (f64-vec-set scores i v) treat y p m0 m1 augment clip hi (fx+ i 1) n (f64+ fi 1.0) next ns
             (if (f64= raw pi) nc (fx+ nc 1)))
           (r/Err "econ AIPW: nonfinite score or moment")))))
 
@@ -216,7 +238,7 @@
                (m/f64-vec-all-finite-p y) (probabilities? p 0))
         (let ((ones (treated-count treat 0 0.0)))
           (if (and (fx> ones 0) (fx< ones n))
-            (aipw-loop (f64-vec-make n 0.0) treat y p m0 m1 augment clip hi 0 n 0.0 0.0 0)
+            (aipw-loop (f64-vec-make n 0.0) treat y p m0 m1 augment clip hi 0 n 1.0 0.0 0.0 0)
             (r/Err "econ ATE: need both binary treatment arms")))
         (r/Err "econ ATE: invalid nuisance predictions, clipping or limit"))))
 

@@ -218,22 +218,23 @@
     (if (fx>= i n) out
       (gemv-col (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref col i) b))) col b (fx+ i 1) n)))
 
-  ;; Steps j..j+3 of every row's sum in one pass (param 0 = !f64-vec, #505 BCE).
+  ;; Steps j..j+3 of every row's sum in one pass using FMA (param 0 = !f64-vec, #505 BCE).
   (def- gemv-col4 ((out !f64-vec) (c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec)
                    (b0 f64) (b1 f64) (b2 f64) (b3 f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (gemv-col4
-        (f64-vec-set out i (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0))
-                                                (f64* (f64-vec-ref c1 i) b1))
-                                          (f64* (f64-vec-ref c2 i) b2))
-                                    (f64* (f64-vec-ref c3 i) b3)))
+        (f64-vec-set out i
+          (f64-fma (f64-vec-ref c3 i) b3
+            (f64-fma (f64-vec-ref c2 i) b2
+              (f64-fma (f64-vec-ref c1 i) b1
+                (f64-fma (f64-vec-ref c0 i) b0 (f64-vec-ref out i))))))
         c0 c1 c2 c3 b0 b1 b2 b3 (fx+ i 1) n)))
 
-  ;; Steps j and j+1 of every row's sum in one pass (param 0 = !f64-vec, #505 BCE).
+  ;; Steps j and j+1 of every row's sum in one pass using FMA (param 0 = !f64-vec, #505 BCE).
   (def- gemv-col2 ((out !f64-vec) (c0 f64-vec) (c1 f64-vec) (b0 f64) (b1 f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (gemv-col2
-        (f64-vec-set out i (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0)) (f64* (f64-vec-ref c1 i) b1)))
+        (f64-vec-set out i (f64-fma (f64-vec-ref c1 i) b1 (f64-fma (f64-vec-ref c0 i) b0 (f64-vec-ref out i))))
         c0 c1 b0 b1 (fx+ i 1) n)))
 
   ;; Accumulate the columns in ascending order, four at a time while four remain, then two, then one.
