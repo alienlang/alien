@@ -299,12 +299,14 @@
           (cond
             ((equal key "--help") (cons 'err "flag --help does not take a value"))
             ((null sp) (cons 'err (cat "unknown option: " key)))
+            ((eq (nth 1 sp) 'flag) (cons 'err (cat "flag " key " does not take a value")))
             ((fx= (len raw) 0) (cons 'err (cat "empty value for option " key "=")))
             (t (let ((pv (parse-cli-val sp raw)))
                  (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) rest)))))))
         (let ((sp (find-cli-spec a specs)))
           (cond
             ((null sp) (cons 'err (cat "unknown option: " a)))
+            ((eq (nth 1 sp) 'flag) (cons 'ok (cons (put opts (nth 0 sp) t) rest)))
             ((or (null rest) (cli-option-token-p (car rest) specs))
              (cons 'err (cat "missing value for option: " a)))
             (t (let ((pv (parse-cli-val sp (car rest))))

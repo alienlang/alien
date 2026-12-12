@@ -6,7 +6,7 @@
     ;; GPR-only eval-depth analysis
     stmts-gpr-eval-depth
     ;; Static `IExpr` interval bounds, `KConst` table range inference, and `pack4` fusion
-    build-const-ranges iexpr-bounds simplify-iexpr ix-peel-const ix-nonneg-p iexpr-key
+    build-const-ranges iexpr-bounds simplify-iexpr ix-peel-const ix-nonneg-p iexpr-var-tok iexpr-key
     peel-iexpr-const peel-iexpr-sh pow2-mask-bits imask-zext-p
     match-pack4-load
     ;; Mutation hygiene and loop-local CSE / constant-vector hoisting planners
@@ -157,15 +157,14 @@
       ((equal (sc/constinit-region (car cs)) rn) (car cs))
       (t (find-const-init (cdr cs) rn))))
 
-  ;; Walk `rs` building `rn -> (min . max)` for every `KConst` `EI32`/`EI16` region in `p`.
+  ;; Walk `rs` building `rn -> (min . max)` for every `KConst` `EI32` region in `p`.
   (def- build-const-ranges-loop ((rs (list ir/Region)) (cs (list sc/ConstInit))
                                  (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
     (if (null rs) acc
       (let* ((r (car rs))
              (el (ir/region-elem r))
              (rn (ir/region-name r)))
-        (if (and (ir/rkind-const-p (ir/region-kind r))
-                 (or (equal el (ir/EI32)) (equal el (ir/EI16))))
+        (if (and (ir/rkind-const-p (ir/region-kind r)) (equal el (ir/EI32)))
           (let ((acc1
                   (if-some (ci (find-const-init cs rn))
                     (let ((vs (sc/constinit-values ci)))
@@ -179,7 +178,7 @@
             (build-const-ranges-loop (cdr rs) cs acc1))
           (build-const-ranges-loop (cdr rs) cs acc)))))
 
-  ;; Build `region-name -> (min . max)` map for all `KConst` `EI32`/`EI16` tables in `p`.
+  ;; Build `region-name -> (min . max)` map for all `KConst` `EI32` tables in `p`.
   (def build-const-ranges ((p sc/Program)) -> (map str (pair i64 i64))
     (build-const-ranges-loop (ir/kernel-regions (sc/program-kernel p)) (sc/program-consts p) (map)))
 
@@ -277,11 +276,15 @@
       ((ir/IMask k a) (ir/IMask k (simplify-iexpr ib a)))
       (_ ix)))
 
-  ;; Canonical structural string key for `IExpr` CSE lookup.
+  ;; Length-prefixed self-delimiting variable token for injective `iexpr-key` and exact `prune-ixc`.
+  (def iexpr-var-tok ((nm str)) -> str
+    (cat "$(" (str (len nm)) ":" nm ")"))
+
+  ;; Canonical injective structural string key for `IExpr` CSE lookup.
   (def iexpr-key ((ix ir/IExpr)) -> str
     (match ix
       ((ir/IConst c) (cat "#" (str c)))
-      ((ir/IVar nm) (cat "$" nm))
+      ((ir/IVar nm) (iexpr-var-tok nm))
       ((ir/IAdd a b) (cat "(+" (iexpr-key a) "," (iexpr-key b) ")"))
       ((ir/IMulc c a) (cat "(*" (str c) "," (iexpr-key a) ")"))
       ((ir/IMask k a) (cat "(&" (str k) "," (iexpr-key a) ")"))
@@ -418,7 +421,7 @@
       ((equal (sub hay i (fx+ i nl)) needle) t)
       (t (str-has-sub-at hay needle (fx+ i 1) hl nl))))
 
-  ;; Remove any `ixc` entry whose key mentions `tag` (`"$<nm>"`).
+  ;; Remove any `ixc` entry whose key mentions `tag` (`"$(<len>:<nm>)"`).
   (def prune-ixc ((ks (list str)) (ixc (map str i64)) (tag str) (acc (map str i64))) -> (map str i64)
     (if (null ks) acc
       (let* ((k (car ks))
@@ -433,7 +436,7 @@
     (if (null muts) (cons ib ixc)
       (let* ((nm (car muts))
              (ib1 (map-del ib nm))
-             (ixc1 (prune-ixc (map-keys ixc) ixc (cat "$" nm) (map))))
+             (ixc1 (prune-ixc (map-keys ixc) ixc (iexpr-var-tok nm) (map))))
         (drop-vars-from-cse (cdr muts) ib1 ixc1))))
 
   ;; Build `region-name -> (is-const . count)` table for `rs`.
@@ -678,7 +681,7 @@
   (def cse-after-slet ((cs CseState) (nm str) (ty ir/Ty) (e ir/Expr)) -> CseState
     (let* ((ib (CseState-ib cs))
            (kr (CseState-kranges cs))
-           (ixc1 (prune-ixc (map-keys (CseState-ixc cs)) (CseState-ixc cs) (cat "$" nm) (map)))
+           (ixc1 (prune-ixc (map-keys (CseState-ixc cs)) (CseState-ixc cs) (iexpr-var-tok nm) (map)))
            (bd (if (not (equal ty (ir/TI32))) nil
                  (match e
                    ((ir/XInt _ c) (if (and (fixnump c) (fits-i32-p c)) (cons c c) nil))
@@ -744,16 +747,16 @@
             (emit-hoist-kvecs b2 lp1 (cdr keys) kregs (map-put kvecs k vr)))
           (cons b (cons lp kvecs))))))
 
-  ;; Precompute loop-local repeated `IExpr` pairs `(key . ix)` into free GPRs from `lp`.
-  (def emit-cache-iexprs ((b buf/A64Buf) (lp ra/LocPool) (pairs (list (pair str ir/IExpr)))
+  ;; Precompute up to `lim` loop-local repeated `IExpr` pairs `(key . ix)` into free GPRs from `lp`.
+  (def emit-cache-iexprs ((b buf/A64Buf) (lp ra/LocPool) (pairs (list (pair str ir/IExpr))) (lim i64)
                           (ixc (map str i64)) (eval-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf)))
       -> (pair buf/A64Buf (pair ra/LocPool (map str i64)))
-    (if (null pairs) (cons b (cons lp ixc))
+    (if (or (null pairs) (fx<= lim 0)) (cons b (cons lp ixc))
       (let* ((k (car (car pairs))) (ix (cdr (car pairs)))
              (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
         (if (ra/LocSlot-is-reg sl)
           (let ((gr (ra/LocSlot-idx sl)))
-            (emit-cache-iexprs (funcall eval-fn b ix gr) lp1 (cdr pairs) (map-put ixc k gr) eval-fn))
+            (emit-cache-iexprs (funcall eval-fn b ix gr) lp1 (cdr pairs) (fx- lim 1) (map-put ixc k gr) eval-fn))
           (cons b (cons lp ixc))))))
 
   ;; ---- Bulk NEON Readout Fast Path ----

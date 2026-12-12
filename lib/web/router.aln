@@ -42,31 +42,49 @@
     (SegParam (name str) (kind ParamKind))
     (SegWild (name str)))
 
-  ;; One immutable trie node: exact static children (both map + flat list for zero-alloc small-node slice scan),
-  ;; optional single param child, and optional terminal wildcard.
+  ;; One immutable trie node: exact static children (both map + flat list + 128-entry ASCII first-byte fast table
+  ;; for O(1) unique-first-byte static lookup), optional single param child, and optional terminal wildcard.
   (struct TrieNode
     (handler-id (? i64))
     (statics (map str TrieNode))
     (static-list (list (pair str TrieNode)))
+    (static-b0 (? (vec (? (pair str TrieNode)))))
     (param-name str)
     (param-kind ParamKind)
     (param-child (? TrieNode))
     (wild-name str)
     (wild-id (? i64)))
 
+  ;; Compiled fast-path descriptor for a root GET static prefix with a unique ASCII first byte:
+  ;;   shape 1: /<lit0>/:<p0>
+  ;;   shape 2: /<lit0>/:<p0>/<lit1>/:<p1>
+  ;; Any route that does not exclusively match shape 1 or 2 is omitted from get-fast and uses general trie-match.
+  (struct FastRootRoute
+    (lit0 str)
+    (lit0-len i64)
+    (shape i64)
+    (rid i64)
+    (p0-name str)
+    (p0-i64 bool)
+    (lit1 str)
+    (lit1-len i64)
+    (p1-name str)
+    (p1-i64 bool))
+
   ;; Compiled immutable router: O(1) exact static table + per-method radix trie + registered method list,
-  ;; plus the GET table, GET trie, and shared empty params vector resolved once at build time.
+  ;; plus pre-resolved GET exact table, GET trie, O(1) first-byte GET fast-route table, and shared empty params vec.
   (struct Router
     (exact (map str (map str i64)))
     (tries (map str TrieNode))
     (methods (list str))
     (get-exact (? (map str i64)))
     (get-trie (? TrieNode))
+    (get-fast (? (vec (? FastRootRoute))))
     (empty-params (vec (pair str str))))
 
   ;; Empty leaf TrieNode.
   (def- empty-node () -> TrieNode
-    (make-trienode nil (map) nil "" (ParamStr) nil "" nil))
+    (make-trienode nil (map) nil nil "" (ParamStr) nil "" nil))
 
   ;; True iff s consists purely of [A-Za-z0-9_-] and is non-empty.
   (def- ident-ok-loop ((s str) (i i64) (n i64)) -> bool
@@ -151,12 +169,30 @@
              (v (get m k)))
         (statics-to-list m (cdr ks) (if (null v) acc (cons (cons k v) acc))))))
 
+  ;; Build a 128-entry ASCII first-byte direct-dispatch table when every static child has a unique ASCII first byte;
+  ;; returns nil on any collision or non-ASCII first byte (falling back to static-list-find).
+  (def- fill-static-b0 ((sl (list (pair str TrieNode))) (tbl (vec (? (pair str TrieNode))))) -> (? (vec (? (pair str TrieNode))))
+    (if (null sl)
+      tbl
+      (let* ((kv (car sl))
+             (lit (car kv)))
+        (if (fx= (len lit) 0)
+          nil
+          (let ((b0 (byte lit 0)))
+            (if (or (fx>= b0 128) (not (null (at tbl b0))))
+              nil
+              (fill-static-b0 (cdr sl) (vec-set tbl b0 kv))))))))
+
+  ;; Build static-b0 lookup table only when a node has >= 2 static children with unique ASCII first bytes.
+  (def- build-static-b0 ((sl (list (pair str TrieNode)))) -> (? (vec (? (pair str TrieNode))))
+    (if (or (null sl) (null (cdr sl))) nil (fill-static-b0 sl (vec-make 128 nil))))
+
   ;; Insert a parsed segment list into TrieNode, failing closed on duplicate or ambiguous sibling params.
   (def- trie-insert ((node TrieNode) (segs (list PatSeg)) (rid i64)) -> (res/Result TrieNode wt/WebErr)
     (if (null segs)
       (if (not (null (trienode-handler-id node)))
         (res/Err (wt/WebErrRouteConflict "duplicate route registered"))
-        (res/Ok (make-trienode rid (trienode-statics node) (trienode-static-list node)
+        (res/Ok (make-trienode rid (trienode-statics node) (trienode-static-list node) (trienode-static-b0 node)
                   (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                   (trienode-wild-name node) (trienode-wild-id node))))
       (match (car segs)
@@ -166,8 +202,9 @@
            (match (trie-insert sub0 (cdr segs) rid)
              ((res/Err e) (res/Err e))
              ((res/Ok sub1)
-              (let ((st1 (put st lit sub1)))
-                (res/Ok (make-trienode (trienode-handler-id node) st1 (statics-to-list st1 (map-keys st1) nil)
+              (let* ((st1 (put st lit sub1))
+                     (sl1 (statics-to-list st1 (map-keys st1) nil)))
+                (res/Ok (make-trienode (trienode-handler-id node) st1 sl1 (build-static-b0 sl1)
                           (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                           (trienode-wild-name node) (trienode-wild-id node))))))))
         ((SegParam nm pk)
@@ -179,12 +216,14 @@
              (match (trie-insert (if (null pc) (empty-node) pc) (cdr segs) rid)
                ((res/Err e) (res/Err e))
                ((res/Ok pc1)
-                (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node) (trienode-static-list node)
+                (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node)
+                          (trienode-static-list node) (trienode-static-b0 node)
                           nm pk pc1 (trienode-wild-name node) (trienode-wild-id node))))))))
         ((SegWild nm)
          (if (not (null (trienode-wild-id node)))
            (res/Err (wt/WebErrRouteConflict (cat "duplicate wildcard route: *" nm)))
-           (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node) (trienode-static-list node)
+           (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node)
+                     (trienode-static-list node) (trienode-static-b0 node)
                      (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                      nm rid)))))))
 
@@ -215,25 +254,102 @@
                 (let ((mp (get-or ex0 m (map))))
                   (if (has mp pat)
                     (res/Err (wt/WebErrRouteConflict (cat "duplicate static route: " m " " pat)))
-                    (res/Ok (make-router (put ex0 m (put mp pat rid)) tr0 ms1 nil nil (router-empty-params r)))))
+                    (res/Ok (make-router (put ex0 m (put mp pat rid)) tr0 ms1 nil nil nil (router-empty-params r)))))
                 (let ((root0 (get-or tr0 m (empty-node))))
                   (match (trie-insert root0 segs rid)
                     ((res/Err e) (res/Err e))
                     ((res/Ok root1)
-                     (res/Ok (make-router ex0 (put tr0 m root1) ms1 nil nil (router-empty-params r))))))))))))))
+                     (res/Ok (make-router ex0 (put tr0 m root1) ms1 nil nil nil (router-empty-params r))))))))))))))
+
+  ;; True iff pk is ParamI64.
+  (def- param-i64-p ((pk ParamKind)) -> bool
+    (match pk ((ParamI64) t) (_ nil)))
+
+  ;; True iff node is a strict terminal leaf holding a handler and no child edges.
+  (def- leaf-handler-id ((node TrieNode)) -> (? i64)
+    (match node
+      ((TrieNode hid _ sl _ _ _ pc _ wid)
+       (if (and (not (null hid)) (null sl) (null pc) (null wid)) hid nil))))
+
+  ;; True iff s is a non-canonical dot segment ("." or "..").
+  (def- dot-lit-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n 2) (fx= (byte s 0) 46) (or (fx= n 1) (fx= (byte s 1) 46)))))
+
+  ;; Classify a root static child (lit0 . node) as FastRootRoute shape 1 (/<lit0>/:p0) or shape 2 (/<lit0>/:p0/<lit1>/:p1).
+  ;; Dot literals ("." / "..") are excluded so fast dispatch never bypasses canonical-path rejection.
+  (def- compile-fast-child ((lit0 str) (node TrieNode)) -> (? FastRootRoute)
+    (if (dot-lit-p lit0)
+      nil
+      (match node
+        ((TrieNode hid _ sl _ p0-nm p0-pk pc _ wid)
+         (if (or (not (null hid)) (not (null sl)) (null pc) (not (null wid)))
+           nil
+           (let ((lhid (leaf-handler-id pc)))
+             (if (not (null lhid))
+               (make-fastrootroute lit0 (len lit0) 1 lhid p0-nm (param-i64-p p0-pk) "" 0 "" nil)
+               (match pc
+                 ((TrieNode phid _ psl _ _ _ ppc _ pwid)
+                  (if (and (null phid) (null ppc) (null pwid) (pairp psl) (null (cdr psl)))
+                    (let* ((kv1 (car psl))
+                           (lit1 (car kv1))
+                           (n1 (cdr kv1)))
+                      (if (dot-lit-p lit1)
+                        nil
+                        (match n1
+                          ((TrieNode n1hid _ n1sl _ p1-nm p1-pk n1pc _ n1wid)
+                           (if (and (null n1hid) (null n1sl) (not (null n1pc)) (null n1wid))
+                             (let ((lhid2 (leaf-handler-id n1pc)))
+                               (if (null lhid2)
+                                 nil
+                                 (make-fastrootroute lit0 (len lit0) 2 lhid2 p0-nm (param-i64-p p0-pk)
+                                   lit1 (len lit1) p1-nm (param-i64-p p1-pk))))
+                             nil)))))
+                    nil))))))))))
+
+  ;; Populate the 128-entry GET first-byte fast table across all root static children, checking unique ASCII first
+  ;; bytes independently of whether a child compiles to a FastRootRoute (order-independent collision handling).
+  (def- fill-fast-root ((sl (list (pair str TrieNode))) (seen (vec bool)) (tbl (vec (? FastRootRoute))) (cnt i64))
+    -> (? (vec (? FastRootRoute)))
+    (if (null sl)
+      (if (fx> cnt 0) tbl nil)
+      (let* ((kv (car sl))
+             (lit (car kv)))
+        (if (or (fx= (len lit) 0) (fx>= (byte lit 0) 128))
+          nil
+          (let ((b0 (byte lit 0)))
+            (if (at seen b0)
+              nil
+              (let ((fc (compile-fast-child lit (cdr kv)))
+                    (seen1 (vec-set seen b0 t)))
+                (if (null fc)
+                  (fill-fast-root (cdr sl) seen1 tbl cnt)
+                  (fill-fast-root (cdr sl) seen1 (vec-set tbl b0 fc) (fx+ cnt 1))))))))))
+
+  ;; Build get-fast dispatch table for a compiled GET root TrieNode (only when no root param/wildcard shadows statics).
+  (def- build-get-fast ((gt (? TrieNode))) -> (? (vec (? FastRootRoute)))
+    (if (null gt)
+      nil
+      (match gt
+        ((TrieNode _ _ sl _ _ _ pc _ wid)
+         (if (or (null sl) (not (null pc)) (not (null wid)))
+           nil
+           (fill-fast-root sl (vec-make 128 nil) (vec-make 128 nil) 0))))))
 
   ;; Fold all RouteSpecs into a compiled immutable Router.
   (def- router-build-loop ((specs (list RouteSpec)) (r Router)) -> (res/Result Router wt/WebErr)
     (if (null specs)
-      (res/Ok (make-router (router-exact r) (router-tries r) (router-methods r)
-                (get (router-exact r) "GET") (get (router-tries r) "GET") (router-empty-params r)))
+      (let* ((ge (get (router-exact r) "GET"))
+             (gt (get (router-tries r) "GET")))
+        (res/Ok (make-router (router-exact r) (router-tries r) (router-methods r)
+                  ge gt (build-get-fast gt) (router-empty-params r))))
       (match (router-add-one r (car specs))
         ((res/Err e) (res/Err e))
         ((res/Ok r1) (router-build-loop (cdr specs) r1)))))
 
   ;; Compile a list of RouteSpecs into an immutable two-tier Router, failing closed on conflicts.
   (def router-build ((specs (list RouteSpec))) -> (res/Result Router wt/WebErr)
-    (router-build-loop specs (make-router (map) (map) nil nil nil #())))
+    (router-build-loop specs (make-router (map) (map) nil nil nil nil #())))
 
   ;; Zero-allocation check that path[i..end) is a valid non-negative decimal i64 (1..18 ASCII digits).
   (def- slice-digits-ok ((path str) (i i64) (end i64)) -> bool
@@ -257,9 +373,27 @@
       nil
       (let* ((kv (car sl))
              (lit (car kv)))
-        (if (and (fx= (len lit) slen) (fx= (byte lit 0) b0) (string-eq-at path pos lit))
+        (if (and (fx= (byte lit 0) b0) (fx= (len lit) slen) (string-eq-at path pos lit))
           (cdr kv)
           (static-list-find (cdr sl) path pos slen b0)))))
+
+  ;; O(1) ASCII first-byte lookup when static-b0 is populated, else 1-entry inline check or static-list-find.
+  (def- find-static-child ((sl (list (pair str TrieNode))) (sb0 (? (vec (? (pair str TrieNode)))))
+                           (path str) (pos i64) (slen i64) (b0 i64)) -> (? TrieNode)
+    (cond
+      ((null sl) nil)
+      ((and (not (null sb0)) (fx< b0 128))
+       (let ((kv (at sb0 b0)))
+         (if (and (not (null kv)) (fx= (len (car kv)) slen) (string-eq-at path pos (car kv)))
+           (cdr kv)
+           nil)))
+      ((null (cdr sl))
+       (let* ((kv (car sl))
+              (lit (car kv)))
+         (if (and (fx= (byte lit 0) b0) (fx= (len lit) slen) (string-eq-at path pos lit))
+           (cdr kv)
+           nil)))
+      (t (static-list-find sl path pos slen b0))))
 
   ;; Convert reversed captured parameter list into a compact vector (fast path for 0, 1, 2 captures avoids apply).
   (def- rev-params-vec ((rev (list (pair str str)))) -> (vec (pair str str))
@@ -296,26 +430,26 @@
   (def- trie-match-static-child ((st-child TrieNode) (path str) (next i64) (n i64) (caps (list (pair str str))))
     -> (? RouteMatch)
     (match st-child
-      ((TrieNode _ _ csl cpname cpkind cpc _ cwid)
+      ((TrieNode _ _ csl _ cpname cpkind cpc _ cwid)
        (if (and (null csl) (not (null cpc)) (null cwid) (fx< (bytes-find-byte path next 47) 0))
          (let ((rlen (fx- n next))
                (rb0 (byte path next))
                (chid (trienode-handler-id cpc)))
            (if (or (null chid)
                    (fx= rlen 0)
-                   (and (fx<= rlen 2) (fx= rb0 46) (or (fx= rlen 1) (fx= (byte path (fx+ next 1)) 46)))
+                   (and (fx= rb0 46) (fx<= rlen 2) (or (fx= rlen 1) (fx= (byte path (fx+ next 1)) 46)))
                    (not (param-slice-ok-p cpkind path next n)))
              nil
              (make-routematch chid (rev-params-vec-push caps (cons cpname (sub path next n))))))
          (trie-match st-child path next n caps)))))
 
-  ;; Walk TrieNode over path[pos..n) with zero-alloc static slice matching and exact static > param > wildcard precedence.
+  ;; Walk TrieNode over path[pos..n) with O(1) first-byte static lookup and exact static > param > wildcard precedence.
   ;; The node is destructured once per segment. Every segment is checked for canonical spelling on the way down (empty,
   ;; "." / "..", trailing '/') and a wildcard remainder via canonical-segs-p, so a hit implies a canonical path and the
   ;; GET fast path needs no separate canonical scan; for canonical paths the result is unchanged.
   (def- trie-match ((node TrieNode) (path str) (pos i64) (n i64) (caps (list (pair str str)))) -> (? RouteMatch)
     (match node
-      ((TrieNode hid _ sl pname pkind pc wname wid)
+      ((TrieNode hid _ sl sb0 pname pkind pc wname wid)
        (if (fx>= pos n)
          (if (null hid) nil (make-routematch hid (rev-params-vec caps)))
          (let* ((sep (bytes-find-byte path pos 47))
@@ -324,10 +458,10 @@
                 (next (if (fx< sep 0) n (fx+ sep 1)))
                 (b0 (byte path pos)))
            (if (or (fx= slen 0)
-                   (and (fx<= slen 2) (fx= b0 46) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
+                   (and (fx= b0 46) (fx<= slen 2) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
                    (and (fx>= sep 0) (fx= next n)))
              nil
-             (let* ((st-child (if (null sl) nil (static-list-find sl path pos slen b0)))
+             (let* ((st-child (find-static-child sl sb0 path pos slen b0))
                     (st-hit (cond
                               ((null st-child) nil)
                               ((fx< sep 0)
@@ -361,7 +495,7 @@
   ;; Match path against the exact table (hit only for a canonical path) before trying the canonical-checking trie.
   (def- match-method ((r Router) (m str) (path str)) -> (? RouteMatch)
     (match r
-      ((Router exact tries _ get-ex get-tr ep)
+      ((Router exact tries _ get-ex get-tr _ ep)
        (let* ((is-get (or (eq m "GET") (and (fx= (len m) 3) (string-eq-at m 0 "GET"))))
               (ex-m (if is-get get-ex (get exact m)))
               (ex-id (if (null ex-m) nil (get ex-m path))))
@@ -406,20 +540,95 @@
            ((canonical-req-path-p path) (route-miss r path))
            (t (RouteNotFound)))))))
 
-  ;; Match a GET request directly against the pre-resolved GET exact table and trie, skipping method-map lookups.
+  ;; Validate one canonical non-empty segment path[lo..hi) against i64-p without ADT dispatch.
+  (def- fast-seg-ok-p ((path str) (lo i64) (hi i64) (i64-p bool)) -> bool
+    (let ((slen (fx- hi lo)))
+      (cond
+        ((fx<= slen 0) nil)
+        (i64-p (and (fx<= slen 18) (slice-digits-ok path lo hi)))
+        (t
+         (not (and (fx= (byte path lo) 46) (fx<= slen 2)
+                   (or (fx= slen 1) (fx= (byte path (fx+ lo 1)) 46))))))))
+
+  ;; Scan 1..18 ASCII digits starting at lo until '/' (47), returning the '/' index or -1 if invalid/missing.
+  (def- scan-i64-to-slash-loop ((path str) (i i64) (limit i64) (lo i64)) -> i64
+    (if (fx>= i limit)
+      -1
+      (let ((b (byte path i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57)) (scan-i64-to-slash-loop path (fx+ i 1) limit lo))
+          ((and (fx= b 47) (fx> i lo)) i)
+          (t -1)))))
+
+  ;; Single-pass digit-segment scanner up to '/' (rejects 0 or >18 digits without a separate bytes-find-byte).
+  (def- scan-i64-to-slash ((path str) (lo i64) (n i64)) -> i64
+    (let ((lim (fx+ lo 19)))
+      (scan-i64-to-slash-loop path lo (if (fx< lim n) lim n) lo)))
+
+  ;; Direct O(1) match for compiled shape-1 (/<lit0>/:p0) and shape-2 (/<lit0>/:p0/<lit1>/:p1) GET routes.
+  ;; When a capture is ParamI64, digits-only scanning proves absence of '/' and '.' in one pass without bytes-find-byte.
+  (def- match-fast-root ((fc FastRootRoute) (path str) (n i64)) -> (? RouteMatch)
+    (match fc
+      ((FastRootRoute lit0 l0 shape rid p0-nm p0-i64 lit1 l1 p1-nm p1-i64)
+       (let ((s0 (fx+ 1 l0)))
+         (if (and (fx> n (fx+ s0 1)) (fx= (byte path s0) 47) (string-eq-at path 1 lit0))
+           (let ((p0-lo (fx+ s0 1)))
+             (if (fx= shape 1)
+               (if (if p0-i64
+                     (and (fx<= (fx- n p0-lo) 18) (slice-digits-ok path p0-lo n))
+                     (and (fx< (bytes-find-byte path p0-lo 47) 0) (fast-seg-ok-p path p0-lo n nil)))
+                 (make-routematch rid (vec (cons p0-nm (sub path p0-lo n))))
+                 nil)
+               (let ((sep1 (if p0-i64
+                             (scan-i64-to-slash path p0-lo n)
+                             (let ((s (bytes-find-byte path p0-lo 47)))
+                               (if (and (fx> s p0-lo) (fast-seg-ok-p path p0-lo s nil)) s -1)))))
+                 (if (fx> sep1 p0-lo)
+                   (let* ((l1-lo (fx+ sep1 1))
+                          (sep2 (fx+ l1-lo l1))
+                          (p1-lo (fx+ sep2 1)))
+                     (if (and (fx> n p1-lo) (fx= (byte path sep2) 47)
+                              (string-eq-at path l1-lo lit1)
+                              (if p1-i64
+                                (and (fx<= (fx- n p1-lo) 18) (slice-digits-ok path p1-lo n))
+                                (and (fx< (bytes-find-byte path p1-lo 47) 0) (fast-seg-ok-p path p1-lo n nil))))
+                       (make-routematch rid (vec (cons p0-nm (sub path p0-lo sep1))
+                                                 (cons p1-nm (sub path p1-lo n))))
+                       nil))
+                   nil))))
+           nil)))))
+
+  ;; Cold fallback for match-get when exact and fast-root tables miss.
+  (def- match-get-slow ((r Router) (path str) (n i64)) -> RouteOutcome
+    (let* ((gt (router-get-trie r))
+           (thit (if (null gt) nil (trie-match gt path 1 n nil))))
+      (cond
+        ((not (null thit)) (RouteHit thit))
+        ((canonical-req-path-p path) (route-miss r path))
+        (t (RouteNotFound)))))
+
+  ;; Match a GET request directly against the pre-resolved GET exact table, O(1) fast root table, and trie.
   (def- match-get ((r Router) (path str)) -> RouteOutcome
-    (if (or (fx= (len path) 0) (not (fx= (byte path 0) 47)))
-      (RouteNotFound)
-      (match r
-        ((Router _ _ _ get-ex get-tr ep)
-         (let ((ex-id (if (null get-ex) nil (get get-ex path))))
-           (if (and (not (null ex-id)) (canonical-req-path-p path))
-             (RouteHit (make-routematch ex-id ep))
-             (let ((hit (if (null get-tr) nil (trie-match get-tr path 1 (len path) nil))))
-               (cond
-                 ((not (null hit)) (RouteHit hit))
-                 ((canonical-req-path-p path) (route-miss r path))
-                 (t (RouteNotFound))))))))))
+    (let ((n (len path)))
+      (if (or (fx= n 0) (not (fx= (byte path 0) 47)))
+        (RouteNotFound)
+        (let ((ge (router-get-exact r)))
+          (if (not (null ge))
+            (let ((ex-id (get ge path)))
+              (if (and (not (null ex-id)) (canonical-req-path-p path))
+                (RouteHit (make-routematch ex-id (router-empty-params r)))
+                (let ((gf (router-get-fast r)))
+                  (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128))
+                    (let* ((fc (at gf (byte path 1)))
+                           (hit (if (null fc) nil (match-fast-root fc path n))))
+                      (if (not (null hit)) (RouteHit hit) (match-get-slow r path n)))
+                    (match-get-slow r path n)))))
+            (let ((gf (router-get-fast r)))
+              (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128))
+                (let* ((fc (at gf (byte path 1)))
+                       (hit (if (null fc) nil (match-fast-root fc path n))))
+                  (if (not (null hit)) (RouteHit hit) (match-get-slow r path n)))
+                (match-get-slow r path n))))))))
 
   ;; Match (method, path) with automatic HEAD -> GET fallback when no explicit HEAD route exists.
   (def router-match-with-head ((r Router) (method str) (path str)) -> RouteOutcome

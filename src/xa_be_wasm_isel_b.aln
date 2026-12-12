@@ -39,6 +39,11 @@
          (xa-be-wasm-sync-tsb-from-fp (get fx "ti") a1)
          a1)))))
 
+;; True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
+(def- xa-be-wasm-nf-fatal-rt-p (nm)
+  (or (equal nm "rt_err_i64_val") (equal nm "rt_err_not_num") (equal nm "rt_err_type")
+      (equal nm "rt_err_pair") (equal nm "rt_wasm_error_str")))
+
 ;; Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 ;; Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
 (def xa-be-wasm-nf-scan-insts (insts i n cold-p known nogc ab ac hb hc)
@@ -50,7 +55,8 @@
         (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc ab ac hb hc)
         (let* ((dir-p (or (equal op "call") (equal op "call.u") (equal op "call.rt")))
                (nm (if dir-p (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
-               (rt-leaf (and (equal op "call.rt") (stringp nm) (xa-be-wasm-rt-nogc-p nm)))
+               (rt-leaf (and (equal op "call.rt") (stringp nm)
+                             (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm))))
                (known-p (and dir-p (stringp nm) (not (null (get known nm)))))
                (cwrap-sp (and cold-p (xa-be-wasm-safepoint-p ins nogc)))
                (ab1 (or ab (and (not rt-leaf) (not known-p))))

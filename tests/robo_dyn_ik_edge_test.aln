@@ -129,5 +129,30 @@
            (pass (cond ((fx< j 20) (model-edge f j x)) ((fx< j 36) (space-edge f j x))
                    ((fx< j 60) (solve-edge f j x)) (t (good f j x)))))
       (if pass (loop f (fx+ i 1) next) (error (cat "robo edge case failed: " (str (list i j x))))))))
+;; Polymorphic forged RoboModel seal closure returning true without possessing the private admission token.
+(def- (fake-robo-seal a b c d e f) ((_k a) (_p b) (_j c) (_b d) (_t e) (_i f)) -> bool t)
+;; Verifies H3 (forged RoboModel seal transplants) and M1 (tiny 1e-9 rad off-diagonal rotation preservation).
+(def- seal-and-tiny-rot-ok? ((f Fixture)) -> bool
+  (let* ((m (fixture-m f)) (mv (let ((z (if (eq 0 1) (vec) m))) z)) (q (fixture-q f))
+         (bad-ps (vec '__struct_robo_spatial/robomodel (at mv 1) (vec 0 0 0) (at mv 3) (at mv 4) (at mv 5) (at mv 6) (at mv 7)))
+         (bad-tp (vec '__struct_robo_spatial/robomodel (at mv 1) (at mv 2) (at mv 3) (at mv 4) (at mv 5) (i64-vec-make 3 0) (at mv 7)))
+         (bad-fn (vec '__struct_robo_spatial/robomodel (at mv 1) (at mv 2) (at mv 3) (at mv 4) fake-robo-seal (at mv 6) (at mv 7)))
+         (th 1.0e-9) (rt (ok (s/robo-so3-exp (s/v3 0.0 0.0 th))))
+         (tp (f64-vec-set rt 9 1.0))
+         (tb (ok (s/robo-body tp 0.5 (s/v3 0.0 0.0 0.0) (fixture-ic f))))
+         (tm (ok (s/robo-model (s/robo-default-limits) (vec -1) (vec 1) (vec tb))))
+         (qz (f64-vec-make 1 0.0))
+         (fk0 (at (ok (d/robo-fk tm qz)) 0))
+         (e1 (f64- (f64-vec-ref fk0 1) (f64- 0.0 th)))
+         (e3 (f64- (f64-vec-ref fk0 3) th))
+         (jb (ok (k/robo-jacobian tm qz 0 'space)))
+         (e4 (f64- (f64-vec-ref jb 1) th)))
+    (and (reject? (s/robo-model-data bad-ps)) (reject? (d/robo-crba bad-ps q))
+         (reject? (d/robo-fk bad-tp q)) (reject? (s/robo-model-data bad-fn))
+         (f64< (if (f64< e1 0.0) (f64- 0.0 e1) e1) 1.0e-15)
+         (f64< (if (f64< e3 0.0) (f64- 0.0 e3) e3) 1.0e-15)
+         (f64< (if (f64< e4 0.0) (f64- 0.0 e4) e4) 1.0e-15))))
 ;; Test entry has no effects or catch-and-suppress paths.
-(def main () -> str (loop (fixtures) 0 17))
+(def main () -> str
+  (let ((f (fixtures)))
+    (if (seal-and-tiny-rot-ok? f) (loop f 0 17) (error "robo seal/tiny-rot regression failed"))))

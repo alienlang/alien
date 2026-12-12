@@ -1,23 +1,24 @@
 {
   "native": {
     "access": {
-      "pk_lookup_ns": 94.1935,
-      "scan_ns": 26678208.25,
-      "speedup": 283227.69883272203
-    },
-    "fork_ns": {
-      "100": 7.43334,
-      "100000": 7.36294
+      "pk_lookup_ns": 104.2658,
+      "scan_ns": 35715724.3125,
+      "speedup": 342544.9602122652
     },
     "join": {
-      "bad_order_ns": 20463872.875,
-      "optimized_ns": 39686.890625,
-      "speedup": 515.633060507622
+      "optimized_ns": 47113.03125,
+      "bad_order_ns": 27425241.5,
+      "speedup": 582.1158344592824
+    },
+    "fork_ns": {
+      "100": 82.044,
+      "100000": 8.2572
     }
   },
   "system": {
     "acr_workers": "4",
     "available_cpus": 192,
     "machine": "x86_64"
-  }
+  },
+  "git_sha": "b2eb3a29"
 }

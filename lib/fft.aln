@@ -202,11 +202,7 @@
           (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
           (fx+ k 1) m half-m cosines sines))))
 
-  ;; Builds reversed shifted vector dst[k] = src[m - k] for k = 1..m-1 (dst[0] = src[0]); canonical reverse scan.
-  (def- rfft-rev-shift ((src f64-vec) (dst !f64-vec) (k i64) (m i64)) -> f64-vec
-    (if (fx>= k m) dst (rfft-rev-shift src (f64-vec-set dst k (f64-vec-ref src (fx- m k))) (fx+ k 1) m)))
-
-  ;; Fused single-pass zero-alloc rfft unpack using each bin's own W_(2m) twiddle and operands (full -O2 multi-affine BCE).
+  ;; Fused single-pass zero-alloc rfft unpack over k in [1..m/2], writing both bin k and mirrored bin m-k in one DRAM pass.
   (def- rfft-unpack-fused ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
                            (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec)) -> fp/ComplexVec
     (if (fx> k half-m)
@@ -221,38 +217,22 @@
              (ei1 (f64- h1i h2i))
              (oi1 (f64- h2r h1r))
              (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1)))
-             (ti1 (f64+ (f64* wr1 oi1) (f64* wi1 or0)))
+             (ti1 (f64-fma wr1 oi1 (f64* wi1 or0)))
              (ei2 (f64- h2i h1i))
              (oi2 (f64- h1r h2r))
              (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2)))
-             (ti2 (f64+ (f64* wr2 oi2) (f64* wi2 or0))))
+             (ti2 (f64-fma wr2 oi2 (f64* wi2 or0))))
         (rfft-unpack-fused zre zim
           (f64-vec-set (f64-vec-set ore k (f64+ tr1 er)) mk (f64+ tr2 er))
           (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
           (fx+ k 1) m half-m rw-re rw-im))))
 
-  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum (fused zero-alloc for m > 4096, inline AVX2 for m <= 4096).
+  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum via single-pass fused symmetric unpack.
   (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> fp/ComplexVec
-    (let ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1)))
-      (if (fx> m 4096)
-        (let* (((ore0 !f64-vec) (f64-vec-make m1 0.0))
-               ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
-          (rfft-unpack-fused fre fim
-            (f64-vec-set (f64-vec-set ore0 0 (f64+ z0r z0i)) m (f64- z0r z0i))
-            oim0 1 m (fxshr m 1) rw-re rw-im))
-        (let* ((rev-re (rfft-rev-shift fre (f64-vec-set (f64-vec-make m 0.0) 0 z0r) 1 m))
-               (rev-im (rfft-rev-shift fim (f64-vec-set (f64-vec-make m 0.0) 0 z0i) 1 m))
-               ((er !f64-vec) (f64-vec-axpy 0.5 rev-re (f64-vec-scale fre 0.5)))
-               ((ei !f64-vec) (f64-vec-axpy -0.5 rev-im (f64-vec-scale fim 0.5)))
-               (or0 (f64-vec-axpy 0.5 rev-im (f64-vec-scale fim 0.5)))
-               (oi0 (f64-vec-axpy -0.5 fre (f64-vec-scale rev-re 0.5)))
-               (tr (f64-vec-axpy -1.0 (f64-vec-mul rw-im oi0) (f64-vec-mul rw-re or0)))
-               (ti (f64-vec-axpy 1.0 (f64-vec-mul rw-im or0) (f64-vec-mul rw-re oi0)))
-               (xre-m (f64-vec-axpy 1.0 tr er))
-               (xim-m (f64-vec-axpy 1.0 ti ei))
-               (ore (f64-vec-set (fp/copy-f64-into xre-m 0 (f64-vec-make m1 0.0) 0 0 m) m (f64- z0r z0i)))
-               (oim (f64-vec-set (fp/copy-f64-into xim-m 0 (f64-vec-make m1 0.0) 0 0 m) m 0.0)))
-          (fp/make-complexvec ore oim)))))
+    (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1))
+           ((ore0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
+           ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+      (rfft-unpack-fused fre fim ore0 oim0 1 m (fxshr m 1) rw-re rw-im)))
 
   ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan.
   (def- rfft-even-exec ((x f64-vec) (n i64) (plan fp/FftPlan)) -> fp/ComplexVec
@@ -415,157 +395,8 @@
            ((res/Ok plan) (irfft-with-plan spec n plan)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2D FFT / IFFT (AVX2 Row-Vector Stockham + Optional pmap-vec Parallelism)
+  ;; 2D FFT / IFFT (Zero-Alloc Flat 256-bit Stockham + Optional pmap-vec Parallelism)
   ;; ---------------------------------------------------------------------------
-
-  ;; Scatters 8 hoisted columns into flat dst[(r << 9) + base0..base0+7] (cols = 512, full -O2 writable BCE).
-  (def- scatter-8cols-512-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                               (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
-                               (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 9) base0)))
-        (scatter-8cols-512-off v0 v1 v2 v3 v4 v5 v6 v7
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-              base (f64-vec-ref v0 r))
-              (fx+ base 1) (f64-vec-ref v1 r))
-              (fx+ base 2) (f64-vec-ref v2 r))
-              (fx+ base 3) (f64-vec-ref v3 r))
-            (fx+ base 4) (f64-vec-ref v4 r))
-            (fx+ base 5) (f64-vec-ref v5 r))
-            (fx+ base 6) (f64-vec-ref v6 r))
-            (fx+ base 7) (f64-vec-ref v7 r))
-          (fx+ r 1) r1 base0))))
-
-  ;; Scatters 4 hoisted columns into flat dst[(r << 8) + base0..base0+3] (cols = 256, full -O2 writable BCE).
-  (def- scatter-4cols-256-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                               (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 8) base0)))
-        (scatter-4cols-256-off v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 base0))))
-
-  ;; Scatters 4 hoisted columns into flat dst[(r << 10) + base0..base0+3] (cols = 1024, full -O2 writable BCE).
-  (def- scatter-4cols-1024-off ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                                (dst !f64-vec) (r i64) (r1 i64) (base0 i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fxshl r 10) base0)))
-        (scatter-4cols-1024-off v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 base0))))
-
-  ;; Scatters 4 hoisted column vectors v0..v3 across rows [r..r1) into flat dst[r*cols + base0..base0+3] for general cols.
-  (def- scatter-4cols-rows ((v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                            (dst !f64-vec) (r i64) (r1 i64) (base0 i64) (cols i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (let ((base (fx+ (fx* r cols) base0)))
-        (scatter-4cols-rows v0 v1 v2 v3
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-            base (f64-vec-ref v0 r))
-            (fx+ base 1) (f64-vec-ref v1 r))
-            (fx+ base 2) (f64-vec-ref v2 r))
-            (fx+ base 3) (f64-vec-ref v3 r))
-          (fx+ r 1) r1 base0 cols))))
-
-  ;; Scatters 1 hoisted column vector v0 across rows [r..r1) into flat dst[r*cols + base0].
-  (def- scatter-1col-rows ((v0 f64-vec) (dst !f64-vec) (r i64) (r1 i64) (base0 i64) (cols i64)) -> !f64-vec
-    (if (fx>= r r1) dst
-      (scatter-1col-rows v0 (f64-vec-set dst (fx+ (fx* r cols) base0) (f64-vec-ref v0 r)) (fx+ r 1) r1 base0 cols)))
-
-  ;; Unified tile scatter for columns [c..c1) and rows [r0..r1) into dst starting at row dst-r0 (shared by both paths).
-  (def- scatter-tile-cols-off ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (r1 i64)
-                               (c i64) (c1 i64) (cols i64) (dst-r0 i64)) -> !f64-vec
-    (cond
-      ((and (fx= cols 512) (fx<= (fx+ c 8) c1))
-       (scatter-tile-cols-off trows
-         (scatter-8cols-512-off (vec-ref trows c) (vec-ref trows (fx+ c 1)) (vec-ref trows (fx+ c 2))
-           (vec-ref trows (fx+ c 3)) (vec-ref trows (fx+ c 4)) (vec-ref trows (fx+ c 5))
-           (vec-ref trows (fx+ c 6)) (vec-ref trows (fx+ c 7)) dst r0 r1 (fx+ (fxshl dst-r0 9) c))
-         r0 r1 (fx+ c 8) c1 cols dst-r0))
-      ((fx<= (fx+ c 4) c1)
-       (let ((v0 (vec-ref trows c)) (v1 (vec-ref trows (fx+ c 1)))
-             (v2 (vec-ref trows (fx+ c 2))) (v3 (vec-ref trows (fx+ c 3)))
-             (base0 (fx+ (fx* dst-r0 cols) c)))
-         (scatter-tile-cols-off trows
-           (cond
-             ((fx= cols 256) (scatter-4cols-256-off v0 v1 v2 v3 dst r0 r1 base0))
-             ((fx= cols 1024) (scatter-4cols-1024-off v0 v1 v2 v3 dst r0 r1 base0))
-             (t (scatter-4cols-rows v0 v1 v2 v3 dst r0 r1 base0 cols)))
-           r0 r1 (fx+ c 4) c1 cols dst-r0)))
-      ((fx< c c1)
-       (scatter-tile-cols-off trows
-         (scatter-1col-rows (vec-ref trows c) dst r0 r1 (fx+ (fx* dst-r0 cols) c) cols)
-         r0 r1 (fx+ c 1) c1 cols dst-r0))
-      (t dst)))
-
-  ;; Cache-blocked 8 x 32 transpose scatter writing tile rows [0..tr-rows) at destination row offset dst-r0.
-  (def- scatter-blocked-at ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64)
-                            (tr-rows i64) (cols i64) (dst-r0 i64)) -> !f64-vec
-    (cond
-      ((fx>= r0 tr-rows) dst)
-      ((fx>= c0 cols) (scatter-blocked-at trows dst (fx+ r0 8) 0 tr-rows cols dst-r0))
-      (t
-       (let ((r1 (if (fx< (fx+ r0 8) tr-rows) (fx+ r0 8) tr-rows))
-             (c1 (if (fx< (fx+ c0 32) cols) (fx+ c0 32) cols)))
-         (scatter-blocked-at trows
-           (scatter-tile-cols-off trows dst r0 r1 c0 c1 cols dst-r0)
-           r0 (fx+ c0 32) tr-rows cols dst-r0)))))
-
-  ;; Collects L2-resident tiled 2D Stockham outputs BEFORE allocating flat out-re/out-im (keeps targets nursery-resident under GC64K).
-  (def- fft2-collect-tiles ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
-                            (nr i64) (nc i64) (c0 i64) (tile i64)
-                            (acc (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))))
-    -> (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))
-    (if (fx>= c0 nc)
-      (reverse acc)
-      (let* ((w (if (fx< (fx- nc c0) tile) (fx- nc c0) tile))
-             (p (with-arena
-                  (let* ((zw (fp/alloc-zeros-f64 w))
-                         (rre (fc/split-rows-slice in-re zw nr nc c0 w))
-                         (rim (fc/split-rows-slice in-im zw nr nc c0 w)))
-                    (fc/stockham-rows-fwd-worker rre rim twr twi nr 1)))))
-        (fft2-collect-tiles in-re in-im twr twi nr nc (fx+ c0 w) tile
-          (cons (vec c0 w (car p) (cdr p)) acc)))))
-
-  ;; Scatters collected 2D tiles into one fresh nursery-resident !f64-vec (zero allocations during scatter).
-  (def- fft2-scatter-tiles ((tiles (list (tuple i64 i64 (vec f64-vec) (vec f64-vec))))
-                            (dst !f64-vec) (nr i64) (is-im bool)) -> f64-vec
-    (if (null tiles)
-      dst
-      (let* ((t0 (car tiles)) (c0 (at t0 0)) (w (at t0 1)) (rows (if is-im (at t0 3) (at t0 2))))
-        (fft2-scatter-tiles (cdr tiles) (scatter-blocked-at rows dst 0 0 w nr c0) nr is-im))))
-
-  ;; Runs one L2-resident tiled 2D Stockham pass, allocating flat out-re/out-im one at a time after all tiles complete.
-  (def- fft2-tiled-pass ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
-                         (nr i64) (nc i64) (tile i64)) -> (pair f64-vec f64-vec)
-    (let* ((tot (fx* nr nc))
-           (tiles (fft2-collect-tiles in-re in-im twr twi nr nc 0 tile nil))
-           (out-re (fft2-scatter-tiles tiles (f64-vec-make tot 0.0) nr nil))
-           (out-im (fft2-scatter-tiles tiles (f64-vec-make tot 0.0) nr t)))
-      (cons out-re out-im)))
-
-  ;; Cache-blocked 8 x 32 transpose scatter (delegates to unified scatter-blocked-at at row 0).
-  (def- scatter-blocked ((trows (vec f64-vec)) (dst !f64-vec) (r0 i64) (c0 i64) (rows i64) (cols i64)) -> f64-vec
-    (scatter-blocked-at trows dst r0 c0 rows cols 0))
-
-  ;; Transposes (vec f64-vec) of nr rows x nc cols into nc rows x nr cols via single-pass 4-col hoisted scatter + slice.
-  (def- transpose-vec-rows ((rows (vec f64-vec)) (zr f64-vec) (_c i64) (nc i64) (nr i64)
-                            (_acc (list f64-vec))) -> (vec f64-vec)
-    (let ((tr (scatter-blocked rows (f64-vec-make (fx* nr nc) 0.0) 0 0 nc nr)))
-      (fc/split-rows-slice tr zr nc nr 0 nr)))
-
-  ;; Writes transposed (cols x rows) row-vectors into flat row-major (rows x cols) !f64-vec without stride conflict misses.
-  (def- scatter-transposed ((trows (vec f64-vec)) (dst !f64-vec) (_c i64) (rows i64) (cols i64)) -> f64-vec
-    (scatter-blocked trows dst 0 0 rows cols))
 
   ;; Writes one column vector src[0..rows) into column c of flat row-major (rows x cols) dst (for arbitrary-size fft2).
   (def- scatter-transposed-inner ((src f64-vec) (c i64) (dst !f64-vec) (r i64) (rows i64) (cols i64)) -> !f64-vec
@@ -584,63 +415,37 @@
              (s1 (fx/ (fx* (fx+ idx 1) total) n-strips)))
         (make-strip-ranges (fx+ idx 1) n-strips total (cons (cons s0 (fx- s1 s0)) acc)))))
 
-  ;; Writes strip results (each a pair of (vec f64-vec) covering [c0, c0+w)) into flat (rows x cols) buffers.
-  (def- merge-col-strips ((strips (vec (pair (vec f64-vec) (vec f64-vec))))
-                          (ranges (vec (pair i64 i64)))
-                          (idx i64) (ns i64) (rows i64) (cols i64)
-                          (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= idx ns)
-      (cons ore oim)
-      (let* ((st (vec-ref strips idx))
-             (rg (vec-ref ranges idx))
-             (c0 (car rg))
-             (w (cdr rg)))
-        (merge-col-strips strips ranges (fx+ idx 1) ns rows cols
-          (fc/join-rows-into (car st) ore 0 rows cols c0 w)
-          (fc/join-rows-into (cdr st) oim 0 rows cols c0 w)))))
+  ;; Executes one parallel pmap-vec 2D axis pass: each worker runs flat Stockham + transpose on its column strip.
+  (def- fft2-flat-par-pass ((in-re f64-vec) (in-im f64-vec) (twr f64-vec) (twi f64-vec)
+                            (nr i64) (nc i64) (n-strips i64)) -> (pair f64-vec f64-vec)
+    (let* ((ranges (make-strip-ranges 0 n-strips nc nil))
+           (strips (pmap-vec
+                     (lambda ((rg (pair i64 i64))) -> (pair f64-vec f64-vec)
+                       (let* ((c0 (car rg)) (w (cdr rg))
+                              (sr (fc/extract-flat-tile in-re nr nc c0 w))
+                              (si (fc/extract-flat-tile in-im nr nc c0 w))
+                              (f (fc/stockham-flat-fwd sr si twr twi nr w 1))
+                              (tot (fx* w nr)))
+                         (cons (fc/transpose-tile-into (car f) (f64-vec-make tot 0.0) 0 0 nr w 0)
+                               (fc/transpose-tile-into (cdr f) (f64-vec-make tot 0.0) 0 0 nr w 0))))
+                     ranges))
+           (tot (fx* nr nc)))
+      (merge-row-blocks strips ranges 0 n-strips nr (f64-vec-make tot 0.0) (f64-vec-make tot 0.0))))
 
-  ;; Executes 2D forward FFT for power-of-two rows and cols via AVX2 Stockham (parallel across tiles if par-p).
+  ;; Executes 2D forward FFT for power-of-two rows and cols via flat zero-alloc 256-bit Stockham (bit-identical par-p).
   (def- fft2-pow2-fwd ((re f64-vec) (im f64-vec) (rows i64) (cols i64) (par-p bool)) -> fp/ComplexMatrix
     (let* ((twr (fp/build-twiddles rows))
            (twc (if (fx= rows cols) twr (fp/build-twiddles cols)))
            (n-strips (if (and par-p (fx>= rows 64) (fx>= cols 64)) 8 1)))
       (if (fx> n-strips 1)
-        ;; Parallel AVX2 2D FFT: pass 1 splits cols into 8 strips, pass 2 splits rows into 8 strips.
-        (let* ((cranges (make-strip-ranges 0 n-strips cols nil))
-               (cstrips (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> (pair (vec f64-vec) (vec f64-vec))
-                            (let* ((c0 (car rg)) (w (cdr rg))
-                                   (zw (fp/alloc-zeros-f64 w))
-                                   (rre (fc/split-rows-slice re zw rows cols c0 w))
-                                   (rim (fc/split-rows-slice im zw rows cols c0 w)))
-                              (fc/stockham-rows-fwd-worker rre rim (car twr) (cdr twr) rows 1)))
-                          cranges))
-               (mid (merge-col-strips cstrips cranges 0 n-strips rows cols
-                      (f64-vec-scale re 0.0) (f64-vec-scale im 0.0)))
-               (mre (car mid))
-               (mim (cdr mid))
-               (rranges (make-strip-ranges 0 n-strips rows nil))
-               (rstrips (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> (pair f64-vec f64-vec)
-                            (let* ((r0 (car rg)) (h (cdr rg))
-                                   (zc (fp/alloc-zeros-f64 cols))
-                                   (zh (fp/alloc-zeros-f64 h))
-                                   (rre (fc/split-rows-slice mre zc h cols (fx* r0 cols) cols))
-                                   (rim (fc/split-rows-slice mim zc h cols (fx* r0 cols) cols))
-                                   (tre (transpose-vec-rows rre zh 0 cols h nil))
-                                   (tim (transpose-vec-rows rim zh 0 cols h nil))
-                                   (f2 (fc/stockham-rows-fwd-worker tre tim (car twc) (cdr twc) cols 1)))
-                              (cons (scatter-transposed (car f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols)
-                                    (scatter-transposed (cdr f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols))))
-                          rranges))
-               (out (merge-row-blocks rstrips rranges 0 n-strips cols
-                      (f64-vec-scale re 0.0) (f64-vec-scale im 0.0))))
-          (fp/make-complexmatrix rows cols (car out) (cdr out)))
+        (let* ((p1 (fft2-flat-par-pass re im (car twr) (cdr twr) rows cols n-strips))
+               (p2 (fft2-flat-par-pass (car p1) (cdr p1) (car twc) (cdr twc) cols rows n-strips)))
+          (fp/make-complexmatrix rows cols (car p2) (cdr p2)))
         (let* ((tile1 (if (fx> cols 128) 128 cols))
                (tile2 (if (fx> rows 128) 128 rows))
-               (p1-tr (fft2-tiled-pass re im (car twr) (cdr twr) rows cols tile1))
-               (out (fft2-tiled-pass (car p1-tr) (cdr p1-tr) (car twc) (cdr twc) cols rows tile2)))
-          (fp/make-complexmatrix rows cols (car out) (cdr out))))))
+               (p1 (fc/fft2-flat-pass re im (car twr) (cdr twr) rows cols tile1))
+               (p2 (fc/fft2-flat-pass (car p1) (cdr p1) (car twc) (cdr twc) cols rows tile2)))
+          (fp/make-complexmatrix rows cols (car p2) (cdr p2))))))
 
   ;; Copies contiguous parallel row-strip FFT blocks into flat (rows x cols) output buffers.
   (def- merge-row-blocks ((strips (vec (pair f64-vec f64-vec)))
