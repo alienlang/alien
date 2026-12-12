@@ -1762,7 +1762,9 @@
                    (l-hi (or (not (fx= (fxand lm1 hi) 0))
                              (and (not xstr-b) (fx> (map-len (at st 23)) 0) (xav-a64-load-reads-hi-p ins st)))))
               (fxor (if l-sa (fxor sa0 w30) sa0) (fxshl (if l-hi (fxor hi0 w30) hi0) 30))))
-           ((and (eq op 'and-bm) (fx<= (xav-i4 ins) 7) (fx< (fx+ (xav-i4 ins) (fxand (fx- 64 (xav-i3 ins)) 63)) 12))
+           ((and (eq op 'and-bm) (fx<= (xav-i4 ins) 15)
+                 (or (fx< (fx+ (xav-i4 ins) (fxand (fx- 64 (xav-i3 ins)) 63)) 16)
+                     (fx= (xav-i3 ins) 61)))
             (fxor sa0 (fxshl hi0 30)))
            (t
             (let* ((rm (xav-a64-gpr-val-read-mask ins))
