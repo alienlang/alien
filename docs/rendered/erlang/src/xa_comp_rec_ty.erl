@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/3, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/4, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4]).
+-export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/4, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/5, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4]).
 
 %% True for a reserved record term name (`" rec:<shape>"`).
 xa_gtrec_name_p(Nm) ->
@@ -1060,16 +1060,16 @@ xa_gtrec_read_type(F) ->
     end.
 
 %% Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-xa_gtrec_join_all(Fields, Acc, Dyn) ->
+xa_gtrec_join_all(Fields, Acc, Dyn, StrictP) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> al_cons(case (Acc =:= none) of
     true -> "nil";
     false -> Acc
 end, Dyn);
         false -> case (Acc =:= none) of
-            true -> xa_gtrec_join_all(al_cdr(Fields), al_nth(2, al_car(Fields)), Dyn);
-            false -> Jr = xa_gtyp_join2_strict(Acc, al_nth(2, al_car(Fields)), Dyn, nil),
-            xa_gtrec_join_all(al_cdr(Fields), al_car(Jr), al_cdr(Jr))
+            true -> xa_gtrec_join_all(al_cdr(Fields), al_nth(2, al_car(Fields)), Dyn, StrictP);
+            false -> Jr = xa_gtyp_join2_strict(Acc, al_nth(2, al_car(Fields)), Dyn, StrictP),
+            xa_gtrec_join_all(al_cdr(Fields), al_car(Jr), al_cdr(Jr), StrictP)
         end
     end.
 
@@ -1137,7 +1137,7 @@ xa_gtrec_op_get(Fv, Kt, State, Dyn) ->
                 true -> xa_gtrec_err(State, "dynamic-key read of an open record is any, rejected under --strict-types");
                 false -> case al_truthy(xa_gtrec_f_open(Fv)) of
                     true -> al_cons(nil, Dyn);
-                    false -> Jr = xa_gtrec_join_all(Fs, none, Dyn),
+                    false -> Jr = xa_gtrec_join_all(Fs, none, Dyn, al_at(State, 10)),
                     al_cons(xa_gtyp_mk_opt(al_car(Jr)), al_cdr(Jr))
                 end
             end
@@ -1174,14 +1174,13 @@ xa_gtrec_op_get_or(Fv, Kt, Dt, State, Dyn) ->
     K = xa_gtrec_key_lit(Kt, al_car(Dyn)),
     Fs = xa_gtrec_f_fields(Fv),
     Dd = xa_gtyp_deref(Dt, al_car(Dyn)),
-    case ((K =:= nil orelse K =:= []) andalso
-        al_truthy(xa_gtrec_f_open(Fv)) andalso
-        al_truthy(al_at(State, 10))) of
+    Sp = al_at(State, 10),
+    case ((K =:= nil orelse K =:= []) andalso al_truthy(xa_gtrec_f_open(Fv)) andalso al_truthy(Sp)) of
         true -> xa_gtrec_err(State, "dynamic-key read of an open record is any, rejected under --strict-types");
         false -> case (K =:= nil orelse K =:= []) of
             true -> case al_truthy(xa_gtrec_f_open(Fv)) of
                 true -> al_cons(nil, Dyn);
-                false -> xa_gtrec_join_all(Fs, Dt, Dyn)
+                false -> xa_gtrec_join_all(Fs, Dt, Dyn, Sp)
             end;
             false -> case al_null(xa_gtrec_field(Fs, K)) of
                 true -> case al_truthy(xa_gtrec_f_rigid_p(Fv)) of
@@ -1195,11 +1194,11 @@ xa_gtrec_op_get_or(Fv, Kt, Dt, State, Dyn) ->
                     false -> xa_gtrec_fits(Dt, Ft, Dyn)
                 end,
                 case (al_null(al_nth(1, F)) andalso al_truthy(xa_gtyp_ja_wash_p(Dt, Ft, al_car(Dyn)))) of
-                    true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, nil);
+                    true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, Sp);
                     false -> case ((Fit =:= nil orelse Fit =:= []) andalso
                         al_null(xa_gtrec_f_rigid_p(Fv)) andalso
                         al_null(xa_gtyp_eff_cast_bad_p(Ft, al_car(Dyn)))) of
-                        true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, nil);
+                        true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, Sp);
                         false -> case (Fit =:= nil orelse Fit =:= []) of
                             true -> xa_gtrec_err(
                                 State,
@@ -1241,14 +1240,14 @@ xa_gtrec_put_rigid_keys(Ks, Fv, Vt, State, Dyn) ->
     end.
 
 %% Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-xa_gtrec_widen_map(Fs, Kt, Vt, Dyn) ->
+xa_gtrec_widen_map(Fs, Kt, Vt, Dyn, StrictP) ->
     case al_truthy(xa_gtrec_neg_claim_p(Fs, al_car(Dyn))) of
         true -> error("Type error: a record whose fields make a negative effect claim cannot widen to a map");
         false ->
-            Jk = xa_gtyp_join2_strict(Kt, "sym", Dyn, nil),
+            Jk = xa_gtyp_join2_strict(Kt, "sym", Dyn, StrictP),
             Jv = case (Vt =:= none) of
-                true -> xa_gtrec_join_all(Fs, none, al_cdr(Jk));
-                false -> xa_gtrec_join_all(Fs, Vt, al_cdr(Jk))
+                true -> xa_gtrec_join_all(Fs, none, al_cdr(Jk), StrictP);
+                false -> xa_gtrec_join_all(Fs, Vt, al_cdr(Jk), StrictP)
             end,
             al_cons(["g", "map", [al_car(Jk), al_car(Jv)]], al_cdr(Jv))
     end.
@@ -1278,7 +1277,7 @@ xa_gtrec_op_put(T0, Fv, Kt, Vt, State, Dyn) ->
     al_nth(2, Fv),
     al_nth(3, Fv)
 ), Dyn);
-            false -> xa_gtrec_widen_map(xa_gtrec_f_fields(Fv), Kt, Pv, Dyn)
+            false -> xa_gtrec_widen_map(xa_gtrec_f_fields(Fv), Kt, Pv, Dyn, al_at(State, 10))
         end
     end.
 
@@ -1297,7 +1296,7 @@ xa_gtrec_op_del(T0, Fv, Kt, State, Dyn) ->
             ("del on a record needs a declared key, got " ++ xa_gtyp_fmt_eval(Kt, al_car(Dyn), nil))
         );
         false -> case (K =:= nil orelse K =:= []) of
-            true -> xa_gtrec_widen_map(Fs, Kt, none, Dyn);
+            true -> xa_gtrec_widen_map(Fs, Kt, none, Dyn, al_at(State, 10));
             false -> case ((F =:= nil orelse F =:= []) andalso al_truthy(xa_gtrec_f_rigid_p(Fv))) of
                 true -> xa_gtrec_no_key(State, K, Fs);
                 false -> case (F =:= nil orelse F =:= []) of

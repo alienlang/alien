@@ -1657,14 +1657,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-[[nodiscard]] AlVal xa_gtrec_join_all(auto fields, auto acc, auto dyn) {
+[[nodiscard]] AlVal xa_gtrec_join_all(auto fields, auto acc, auto dyn, auto strict_p) {
   if (al_is_null(fields)) {
     return al_cons(al_if(al_eq(acc, al_sym("none")), [&]() { return "nil"; }, [&]() { return acc; }), dyn);
   } else if (al_eq(acc, al_sym("none"))) {
-    return xa_gtrec_join_all(al_tail(fields), al_nth(int64_t{2}, al_head(fields)), dyn);
+    return xa_gtrec_join_all(al_tail(fields), al_nth(int64_t{2}, al_head(fields)), dyn, strict_p);
   } else {
-    const auto jr = xa_gtyp_join2_strict(acc, al_nth(int64_t{2}, al_head(fields)), dyn, nullptr);
-    return xa_gtrec_join_all(al_tail(fields), al_head(jr), al_tail(jr));
+    const auto jr = xa_gtyp_join2_strict(acc, al_nth(int64_t{2}, al_head(fields)), dyn, strict_p);
+    return xa_gtrec_join_all(al_tail(fields), al_head(jr), al_tail(jr), strict_p);
   }
 }
 
@@ -1733,7 +1733,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_truthy(xa_gtrec_f_open(fv))) {
     return al_cons(nullptr, dyn);
   } else {
-    const auto jr = xa_gtrec_join_all(fs, al_sym("none"), dyn);
+    const auto jr = xa_gtrec_join_all(fs, al_sym("none"), dyn, al_at_c<10>(state));
     return al_cons(xa_gtyp_mk_opt(al_head(jr)), al_tail(jr));
   }
 }
@@ -1770,7 +1770,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto k = xa_gtrec_key_lit(kt, al_head(dyn));
   const auto fs = xa_gtrec_f_fields(fv);
   const auto dd = xa_gtyp_deref(dt, al_head(dyn));
-  if (al_is_null(k) && al_truthy(xa_gtrec_f_open(fv)) && al_truthy(al_at_c<10>(state))) {
+  const auto sp = al_at_c<10>(state);
+  if (al_is_null(k) && al_truthy(xa_gtrec_f_open(fv)) && al_truthy(sp)) {
     return xa_gtrec_err(
       state,
       "dynamic-key read of an open record is any, rejected under --strict-types"
@@ -1779,7 +1780,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(xa_gtrec_f_open(fv))) {
       return al_cons(nullptr, dyn);
     } else {
-      return xa_gtrec_join_all(fs, dt, dyn);
+      return xa_gtrec_join_all(fs, dt, dyn, sp);
     }
   } else if (al_is_null(xa_gtrec_field(fs, k))) {
     if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
@@ -1792,11 +1793,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ft = al_nth(int64_t{2}, f);
     const auto fit = al_if(al_equal(dd, "nil"), [&]() { return dyn; }, [&]() { return xa_gtrec_fits(dt, ft, dyn); });
     if (al_is_null(al_nth(int64_t{1}, f)) && al_truthy(xa_gtyp_ja_wash_p(dt, ft, al_head(dyn)))) {
-      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, nullptr);
+      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, sp);
     } else if (al_is_null(fit) &&
       al_is_null(xa_gtrec_f_rigid_p(fv)) &&
       al_is_null(xa_gtyp_eff_cast_bad_p(ft, al_head(dyn)))) {
-      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, nullptr);
+      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, sp);
     } else if (al_is_null(fit)) {
       return xa_gtrec_err(
         state,
@@ -1838,12 +1839,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-[[nodiscard]] AlVal xa_gtrec_widen_map(auto fs, auto kt, auto vt, auto dyn) {
+[[nodiscard]] AlVal xa_gtrec_widen_map(auto fs, auto kt, auto vt, auto dyn, auto strict_p) {
   if (al_truthy(xa_gtrec_neg_claim_p(fs, al_head(dyn)))) {
     throw std::runtime_error(al_str("Type error: a record whose fields make a negative effect claim cannot widen to a map"));
   } else {
-    const auto jk = xa_gtyp_join2_strict(kt, "sym", dyn, nullptr);
-    const auto jv = al_if(al_eq(vt, al_sym("none")), [&]() { return xa_gtrec_join_all(fs, al_sym("none"), al_tail(jk)); }, [&]() { return xa_gtrec_join_all(fs, vt, al_tail(jk)); });
+    const auto jk = xa_gtyp_join2_strict(kt, "sym", dyn, strict_p);
+    const auto jv = al_if(al_eq(vt, al_sym("none")), [&]() { return xa_gtrec_join_all(fs, al_sym("none"), al_tail(jk), strict_p); }, [&]() { return xa_gtrec_join_all(fs, vt, al_tail(jk), strict_p); });
     return al_cons(al_list("g", "map", al_list(al_head(jk), al_head(jv))), al_tail(jv));
   }
 }
@@ -1871,7 +1872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{3}, fv)
     ), dyn);
   } else {
-    return xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn);
+    return xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn, al_at_c<10>(state));
   }
 }
 
@@ -1887,7 +1888,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_cat("del on a record needs a declared key, got ", xa_gtyp_fmt_eval(kt, al_head(dyn), nullptr))
     );
   } else if (al_is_null(k)) {
-    return xa_gtrec_widen_map(fs, kt, al_sym("none"), dyn);
+    return xa_gtrec_widen_map(fs, kt, al_sym("none"), dyn, al_at_c<10>(state));
   } else if (al_is_null(f) && al_truthy(xa_gtrec_f_rigid_p(fv))) {
     return xa_gtrec_no_key(state, k, fs);
   } else if (al_is_null(f)) {

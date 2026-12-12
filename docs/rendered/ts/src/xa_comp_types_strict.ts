@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -306,9 +306,82 @@ export function xaGtypTypeHasFnP(t0: unknown, subst: unknown): unknown {
   }
 }
 
+/** True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype. */
+export function xaGtypNomNtP(t0: unknown, st0: unknown): unknown {
+  const tbl = ((st0 === null) ? null : xaSbGetVal(" ?ntnoms", st0));
+  return (
+    (!(tbl === null))
+      ? (() => {
+        const nm = xaGtypClaimNomName(t0);
+        return (al_bool((!(nm === null))) && al_bool((!((tbl.get(nm) ?? null) === null))));
+      })()
+      : null
+  );
+}
+
+/** `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty. */
+export function xaGtypWithNtNoms(keys: unknown, st0: unknown): unknown {
+  if ((xaNteNeededP(st0) === null)) {
+    return st0;
+  } else {
+    const tbl = xaGtypNtNoms(keys, st0);
+    if ((tbl === null)) {
+      return st0;
+    } else {
+      return mapPut(st0, " ?ntnoms", tbl);
+    }
+  }
+}
+
+/** Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype. */
+export function xaGtypNtNoms(keys: unknown, st0: unknown): unknown {
+  const decls = xaGtypClaimDecls(keys, st0, null);
+  if ((decls === null)) {
+    return null;
+  } else {
+    return xaGtypNtFix(decls, null, st0);
+  }
+}
+
+/** Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals). */
+export function xaGtypNtFix(decls: unknown, tbl: unknown, st0: unknown): unknown {
+  const r = xaGtypNtPass(decls, tbl, st0, null, null);
+  if (al_truthy(nth(0n, r))) {
+    return xaGtypNtFix(nth(2n, r), nth(1n, r), st0);
+  } else {
+    return tbl;
+  }
+}
+
+/** One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`. */
+export function xaGtypNtPass(decls: unknown, tbl: unknown, st0: unknown, moved: unknown, pend: unknown): unknown {
+  if ((decls === null)) {
+    return [moved, tbl, pend];
+  } else {
+    const d = head(decls);
+    const st1 = ((tbl === null) ? st0 : mapPut(st0, " ?ntnoms", tbl));
+    if (al_truthy(xaGtypAnyNtP(tail(d), st1))) {
+      return xaGtypNtPass(tail(decls), xaAvlPut(head(d), true, tbl), st0, true, pend);
+    } else {
+      return xaGtypNtPass(tail(decls), tbl, st0, moved, cons(d, pend));
+    }
+  }
+}
+
+/** True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields). */
+export function xaGtypAnyNtP(ts: unknown, st0: unknown): unknown {
+  if ((ts === null)) {
+    return null;
+  } else if (al_truthy(xaGtypTypeHasNtP(head(ts), st0, null))) {
+    return true;
+  } else {
+    return xaGtypAnyNtP(tail(ts), st0);
+  }
+}
+
 /**
- * Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
- * generic newtype application).
+ * Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+ * generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
  */
 export function xaGtypTypeHasNtLoop(stk: unknown, st0: unknown, subst: unknown): unknown {
   if ((stk === null)) {
@@ -319,7 +392,7 @@ export function xaGtypTypeHasNtLoop(stk: unknown, st0: unknown, subst: unknown):
     if ((d === null)) {
       return xaGtypTypeHasNtLoop(rem, st0, subst);
     } else if (stringp(d)) {
-      if (al_truthy(xaNtCodeP(d))) {
+      if ((al_truthy(xaNtCodeP(d)) || al_truthy(xaGtypNomNtP(d, st0)))) {
         return true;
       } else {
         return xaGtypTypeHasNtLoop(rem, st0, subst);
@@ -327,7 +400,8 @@ export function xaGtypTypeHasNtLoop(stk: unknown, st0: unknown, subst: unknown):
     } else if ((!pairp(d))) {
       return xaGtypTypeHasNtLoop(rem, st0, subst);
     } else if ((al_equal(head(d), "g") || al_equal(head(d), "m"))) {
-      if ((stringp(nth(1n, d)) && (!(xaNtRep(nth(1n, d), st0) === null)))) {
+      if (((stringp(nth(1n, d)) && (!(xaNtRep(nth(1n, d), st0) === null))) ||
+        al_truthy(xaGtypNomNtP(d, st0)))) {
         return true;
       } else {
         const s1 = xaRevPrepend(nth(2n, d), rem);
@@ -356,7 +430,10 @@ export function xaGtypTypeHasNtLoop(stk: unknown, st0: unknown, subst: unknown):
   }
 }
 
-/** True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none). */
+/**
+ * True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+ * declared fields; O(1) nil when the module declares no newtypes).
+ */
 export function xaGtypTypeHasNtP(t0: unknown, st0: unknown, subst: unknown): unknown {
   if ((xaNteNeededP(st0) === null)) {
     return null;
@@ -365,7 +442,7 @@ export function xaGtypTypeHasNtP(t0: unknown, st0: unknown, subst: unknown): unk
     if ((d === null)) {
       return null;
     } else if (stringp(d)) {
-      return xaNtCodeP(d);
+      return al_or(xaNtCodeP(d), () => xaGtypNomNtP(d, st0));
     } else if ((!pairp(d))) {
       return null;
     } else {

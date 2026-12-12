@@ -951,14 +951,14 @@ pub fn xa_gtrec_read_type(f: Val) -> Val {
 }
 
 /// Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-pub fn xa_gtrec_join_all(fields: Val, acc: Val, dyn_: Val) -> Val {
+pub fn xa_gtrec_join_all(fields: Val, acc: Val, dyn_: Val, strict_p: Val) -> Val {
     if fields.is_none() {
         cons((if al_eq(acc, sym("none")) { "nil" } else { acc }), dyn_)
     } else if al_eq(acc, sym("none")) {
-        xa_gtrec_join_all(tail(fields), nth(2, head(fields)), dyn_)
+        xa_gtrec_join_all(tail(fields), nth(2, head(fields)), dyn_, strict_p)
     } else {
-        let jr = xa_gtyp_join2_strict(acc, nth(2, head(fields)), dyn_, None);
-        xa_gtrec_join_all(tail(fields), head(jr), tail(jr))
+        let jr = xa_gtyp_join2_strict(acc, nth(2, head(fields)), dyn_, strict_p);
+        xa_gtrec_join_all(tail(fields), head(jr), tail(jr), strict_p)
     }
 }
 
@@ -1020,7 +1020,7 @@ pub fn xa_gtrec_op_get(fv: Val, kt: Val, state: Val, dyn_: Val) -> Val {
     } else if al_truthy(&(xa_gtrec_f_open(fv))) {
         cons(None, dyn_)
     } else {
-        let jr = xa_gtrec_join_all(fs, sym("none"), dyn_);
+        let jr = xa_gtrec_join_all(fs, sym("none"), dyn_, state[10]);
         cons(xa_gtyp_mk_opt(head(jr)), tail(jr))
     }
 }
@@ -1057,13 +1057,14 @@ pub fn xa_gtrec_op_get_or(fv: Val, kt: Val, dt: Val, state: Val, dyn_: Val) -> V
     let k = xa_gtrec_key_lit(kt, head(dyn_));
     let fs = xa_gtrec_f_fields(fv);
     let dd = xa_gtyp_deref(dt, head(dyn_));
-    if (k.is_none() && al_truthy(&(xa_gtrec_f_open(fv))) && al_truthy(&(state[10]))) {
+    let sp = state[10];
+    if (k.is_none() && al_truthy(&(xa_gtrec_f_open(fv))) && al_truthy(&(sp))) {
         xa_gtrec_err(state, "dynamic-key read of an open record is any, rejected under --strict-types")
     } else if k.is_none() {
         if al_truthy(&(xa_gtrec_f_open(fv))) {
             cons(None, dyn_)
         } else {
-            xa_gtrec_join_all(fs, dt, dyn_)
+            xa_gtrec_join_all(fs, dt, dyn_, sp)
         }
     } else if (xa_gtrec_field(fs, k)).is_none() {
         if al_truthy(&(xa_gtrec_f_rigid_p(fv))) {
@@ -1076,11 +1077,11 @@ pub fn xa_gtrec_op_get_or(fv: Val, kt: Val, dt: Val, state: Val, dyn_: Val) -> V
         let ft = nth(2, f);
         let fit = (if (dd == "nil") { dyn_ } else { xa_gtrec_fits(dt, ft, dyn_) });
         if ((nth(1, f)).is_none() && al_truthy(&(xa_gtyp_ja_wash_p(dt, ft, head(dyn_))))) {
-            xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, None)
+            xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, sp)
         } else if (fit.is_none() &&
             xa_gtrec_f_rigid_p(fv).is_none() &&
             (xa_gtyp_eff_cast_bad_p(ft, head(dyn_))).is_none()) {
-            xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, None)
+            xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, sp)
         } else if fit.is_none() {
             xa_gtrec_err(state, concat("default for record key ", concat(k, concat(" expects ", concat(xa_gtyp_fmt_eval(ft, head(dyn_), None), concat(", got ", xa_gtyp_fmt_eval(dt, head(dyn_), None)))))))
         } else if ((dd == "nil") && (nth(1, f)).is_none()) {
@@ -1116,15 +1117,15 @@ pub fn xa_gtrec_put_rigid_keys(ks: Val, fv: Val, vt: Val, state: Val, dyn_: Val)
 }
 
 /// Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-pub fn xa_gtrec_widen_map(fs: Val, kt: Val, vt: Val, dyn_: Val) -> Val {
+pub fn xa_gtrec_widen_map(fs: Val, kt: Val, vt: Val, dyn_: Val, strict_p: Val) -> Val {
     if al_truthy(&(xa_gtrec_neg_claim_p(fs, head(dyn_)))) {
         panic!("{}", "Type error: a record whose fields make a negative effect claim cannot widen to a map");
     } else {
-        let jk = xa_gtyp_join2_strict(kt, "sym", dyn_, None);
+        let jk = xa_gtyp_join2_strict(kt, "sym", dyn_, strict_p);
         let jv = if al_eq(vt, sym("none")) {
-            xa_gtrec_join_all(fs, sym("none"), tail(jk))
+            xa_gtrec_join_all(fs, sym("none"), tail(jk), strict_p)
         } else {
-            xa_gtrec_join_all(fs, vt, tail(jk))
+            xa_gtrec_join_all(fs, vt, tail(jk), strict_p)
         };
         cons(vec!["g", "map", vec![head(jk), head(jv)]], tail(jv))
     }
@@ -1148,7 +1149,7 @@ pub fn xa_gtrec_op_put(t0: Val, fv: Val, kt: Val, vt: Val, state: Val, dyn_: Val
             dyn_
         )
     } else {
-        xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn_)
+        xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn_, state[10])
     }
 }
 
@@ -1161,7 +1162,7 @@ pub fn xa_gtrec_op_del(t0: Val, fv: Val, kt: Val, state: Val, dyn_: Val) -> Val 
     if (k.is_none() && al_truthy(&(xa_gtrec_f_rigid_p(fv)))) {
         xa_gtrec_err(state, concat("del on a record needs a declared key, got ", xa_gtyp_fmt_eval(kt, head(dyn_), None)))
     } else if k.is_none() {
-        xa_gtrec_widen_map(fs, kt, sym("none"), dyn_)
+        xa_gtrec_widen_map(fs, kt, sym("none"), dyn_, state[10])
     } else if (f.is_none() && al_truthy(&(xa_gtrec_f_rigid_p(fv)))) {
         xa_gtrec_no_key(state, k, fs)
     } else if f.is_none() {
