@@ -497,5 +497,14 @@
       "signature": "ws 64 67109760 67108864 1",
       "workload": "ws"
     }
-  ]
+  ],
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
+  },
+  "c_asan_ubsan_lsan": "pass"
 }

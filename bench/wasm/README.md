@@ -42,3 +42,14 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 ```
 
 Fuel has no V8 equivalent. The pure tests separately sweep every budget through the fused loop's exact-fuel boundary and assert whether insufficient fuel or a memory trap takes precedence. The benchmark runner itself does not require Go, QEMU, or external Wasm tooling.
+
+## Current Results and Open Compiler Optimization Opportunities
+
+Latest CPU-72 GCC 15.2.1 wall-time medians (`results.json`, C ASan+UBSan+LSan pass):
+
+- **Alien beats Node/V8 JIT wall time on 4 of 7 workloads:** `cold-rpc` **0.59 ms** (59x faster than V8 34.71 ms, ahead of native C wall 0.64 ms), `reused-rpc` **1.52 ms** (23.6x faster than V8 35.70 ms), `tail-recursive` **7.51 ms** (4.8x faster than V8 36.24 ms), `memory` **31.47 ms** (1.17x faster than V8 36.94 ms)
+- **Compute-heavy interpreter workloads vs V8 JIT and native C/Rust lower bounds:** `mix` **63.36 ms** (vs V8 43.30 ms, native C 2.73 ms), `recursive` **76.40 ms** (vs V8 40.92 ms, native C 2.68 ms), `float` **54.79 ms** (vs V8 38.07 ms, native C 1.69 ms)
+
+Open compiler optimization opportunities on `mix`, `recursive`, and `float`:
+
+- **Threaded/computed-goto dispatch and register-file specialization:** ~83% of `mix` executes inside `wasm/run`'s central bytecode dispatch loop. Direct threaded jump tables in AIR, unboxed top-of-stack register caching across `case` arms, and optional AOT/JIT lowering of validated Wasm32 IR to AIR would close the compute gap to V8 TurboFan.

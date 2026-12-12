@@ -116,8 +116,16 @@
       (encode-lines-erased (jsonl-node vals))
       (error "jsonl/encode-lines: expected a list")))
 
+  ;; Maps a 1-byte try-stringify-line-into sentinel buffer to a fail-closed ParseResult diagnostic.
+  (def- encode-err ((out !strbuf)) -> (ParseResult str)
+    (let ((code (byte (strbuf-to-str out) 0)))
+      (cond
+        ((fx= code 1) (cons nil "json/stringify: nesting depth exceeds 128"))
+        ((fx= code 2) (cons nil "json/stringify: integer exceeds 4300 digits"))
+        (t (cons nil "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
+
   ;; Streams each non-blank line through pred, serializing kept values directly into one strbuf so discarded
-  ;; records never accumulate on the heap; stops at the first malformed line.
+  ;; records never accumulate on the heap; stops fail-closed on parse, depth, digit, or 64-MiB output errors.
   (def- (filter-encode-loop v sh !e) ((s str) (pos i64) (n i64) (line-no i64) (pred (fn (v i64) bool !e))
                                       (have-shape bool) (shape sh) (out !strbuf)) -> (ParseResult str) !e
     (if (fx>= pos n)
@@ -132,10 +140,15 @@
               (let ((val (cdr pr)))
                 (if (funcall pred val line-no)
                   (if have-shape
-                    (filter-encode-loop s next n (fx+ line-no 1) pred t shape (json/stringify-line-into val shape out))
-                    (let ((s1 (json/stringify-shape val)))
-                      (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1)
-                        (json/stringify-line-into val s1 out))))
+                    (let (((o1 !strbuf) (json/try-stringify-line-into val shape out)))
+                      (if (fx= (strbuf-len o1) 1)
+                        (encode-err o1)
+                        (filter-encode-loop s next n (fx+ line-no 1) pred t shape o1)))
+                    (let* ((s1 (json/stringify-shape val))
+                           ((o1 !strbuf) (json/try-stringify-line-into val s1 out)))
+                      (if (fx= (strbuf-len o1) 1)
+                        (encode-err o1)
+                        (filter-encode-loop s next n (fx+ line-no 1) pred t (jsonl-node s1) o1))))
                   (filter-encode-loop s next n (fx+ line-no 1) pred have-shape shape out)))
               (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr))))))))))
 

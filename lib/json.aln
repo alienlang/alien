@@ -22,7 +22,7 @@
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p
           quote-str json-quote-str
-          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range stringify-lines stringify-shape stringify-line-into)
+          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range stringify-lines stringify-shape stringify-line-into try-stringify-line-into)
   (import json_scan :as scan)
 
   ;; Parsed arrays and objects retain the existing raw heterogeneous container ABI.
@@ -1064,15 +1064,91 @@
                        (parse-str-sb s nx6 (scan-str-stop s nx6 n) n (push-utf8 o1 u1)))))))
                (else (values nil "unknown escape in JSON string" j)))))))))
 
-  ;; Builds a reusable object key-order shape hint for homogeneous JSONL streaming serialization.
-  (def (stringify-shape a sh) ((val a)) -> sh
-    (json-node (sibling-shape val 0 1024)))
+  ;; Replaces nil leaf hints inside a shape with 'off so streaming write-val never speculates sibling shapes.
+  (def- (shape-kids-no-spec sh) ((kids (list sh)) (acc (list sh))) -> (list sh)
+    (if (null kids)
+      (reverse acc)
+      (shape-kids-no-spec (cdr kids) (cons (shape-no-spec (car kids)) acc))))
 
-  ;; Appends one compact JSON value followed by LF into unique builder out using shape hint; falls back to
-  ;; stringify on rare overflow/error paths so errors and output stay bit-exact with stringify.
+  ;; Marks non-hinted leaves of a shape tree as 'off so nested arrays never trigger speculative code-4 aborts.
+  (def- (shape-no-spec sh) ((shape sh)) -> sh
+    (let ((sv (json-node shape)))
+      (cond
+        ((null sv) (json-node 'off))
+        ((and (vecp sv) (fx= (at sv 0) 0))
+         (json-node (vec 0 (at sv 1) (at sv 2) (at sv 3) (shape-kids-no-spec (at sv 4) nil))))
+        ((and (vecp sv) (fx= (at sv 0) 1))
+         (json-node (vec 1 (shape-no-spec (at sv 1)))))
+        (t shape))))
+
+  ;; Checks that every key in keys exists in map m and its value satisfies the aligned child shape.
+  (def- (shape-kids-match-p k v sh) ((m (map k v)) (keys (list k)) (kids (list sh))) -> bool
+    (if (null keys)
+      t
+      (let ((rk (car keys)))
+        (if (and (has m rk) (shape-matches-p (get m rk) (car kids)))
+          (shape-kids-match-p m (cdr keys) (cdr kids))
+          nil))))
+
+  ;; Checks that every element of array v satisfies element shape esh.
+  (def- (shape-vec-match-p a sh) ((v (JsonArr a)) (i i64) (n i64) (esh sh)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((shape-matches-p (at v i) esh) (shape-vec-match-p v (fx+ i 1) n esh))
+      (t nil)))
+
+  ;; Pre-validates raw against shape so write-val can never hit a code-4 shape mismatch and destroy prior buffer bytes.
+  (def- (shape-matches-p a sh) ((raw a) (shape sh)) -> bool
+    (let ((sv (json-node shape))
+          (val (json-node raw)))
+      (cond
+        ((or (null sv) (eq sv 'off)) t)
+        ((not (vecp sv)) t)
+        ((fx= (at sv 0) 0)
+         (if (and (mapp val) (fx= (len val) (at sv 2)))
+           (shape-kids-match-p val (at sv 3) (at sv 4))
+           nil))
+        ((fx= (at sv 0) 1)
+         (let ((e (json-node (at sv 1))))
+           (cond
+             ((or (null e) (eq e 'off)) t)
+             ((vecp val) (shape-vec-match-p val 0 (len val) (at sv 1)))
+             (t t))))
+        (t t))))
+
+  ;; Builds a reusable non-speculative object key-order shape hint for homogeneous JSONL streaming serialization.
+  (def (stringify-shape a sh) ((val a)) -> sh
+    (shape-no-spec (json-node (sibling-shape val 0 1024))))
+
+  ;; Appends one compact JSON value plus LF into out without ever discarding earlier bytes on shape mismatch;
+  ;; returns a 1-byte failure sentinel (codes 1=depth, 2=digits, 3=64-MiB limit) on error, else len >= 2.
+  (def (try-stringify-line-into a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
+    (let ((start (strbuf-len out)))
+      (if (fx>= start (max-str-bytes))
+        (fail-with out 3)
+        (let* ((use-shape (if (shape-matches-p val shape) shape (json-node 'off)))
+               ((o1 !strbuf) (write-val val 0 use-shape out))
+               (n1 (strbuf-len o1)))
+          (cond
+            ((fx= n1 1)
+             (if (fx> start 0)
+               o1
+               (let* ((s (strbuf-to-str o1))
+                      (b (byte s 0)))
+                 (if (and (fx>= b 1) (fx<= b 4))
+                   (strbuf-push-byte! (strbuf-new 1) (if (fx= b 4) 3 b))
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 64) b) 10)))))
+            ((fx>= n1 (max-str-bytes)) (fail-with o1 3))
+            (t (strbuf-push-byte! o1 10)))))))
+
+  ;; Appends one compact JSON value followed by LF into unique builder out using shape hint, raising the exact
+  ;; stringify error on depth, integer-digit, or 64-MiB output limit failure.
   (def (stringify-line-into a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
-    (let* ((start (strbuf-len out))
-           ((o1 !strbuf) (write-val val 0 shape out)))
-      (if (or (fx< (strbuf-len o1) start) (fx= (strbuf-len o1) 1) (fx> (strbuf-len o1) (max-str-bytes)))
-        (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ start 256)) (stringify val)) 10)
-        (strbuf-push-byte! o1 10)))))
+    (let (((o1 !strbuf) (try-stringify-line-into val shape out)))
+      (if (fx= (strbuf-len o1) 1)
+        (let ((code (byte (strbuf-to-str o1) 0)))
+          (cond
+            ((fx= code 1) (error "json/stringify: nesting depth exceeds 128"))
+            ((fx= code 2) (error "json/stringify: integer exceeds 4300 digits"))
+            (t (error "String length limit exceeded (limit 67108864 bytes)\n"))))
+        o1))))

@@ -916,7 +916,7 @@
              (d (if (eq g root) rd (strengths-of g)))
              (total (if (eq g root) rtot (sum-strengths d 0 n 0.0)))
              (nd (seed-vol d 0 n total (f64-vec-make n 0.0)))
-             (labels (move-sweeps off adj w nd total n sweeps (graph-simple? g))))
+             (labels (move-sweeps off adj w nd total n sweeps (simple-checked? g))))
         (bind ((a i32-vec) (k i64))
           (if refine (connect off adj labels n)
             (compact labels 0 n 0 (i32-vec-make n 0) (i32-vec-make n -1)))

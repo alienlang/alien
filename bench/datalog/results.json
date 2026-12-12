@@ -5,14 +5,6 @@
   "c_asan_ubsan_lsan": "pass",
   "uptime_start": "23:25:30 up 2 days, 12:18,  0 users,  load average: 21.03, 21.45, 21.07",
   "uptime_end": "23:25:57 up 2 days, 12:19,  0 users,  load average: 22.30, 21.72, 21.17",
-  "versions": {
-    "alien": "-O2 --strict-types",
-    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-    "node": "v24.19.0",
-    "python": "Python 3.14.10+meta"
-  },
   "workloads": {
     "tc": {
       "sha256": "c5a435cd9b277d8be7e8c7cce4bd0492f0a7ff1149424fc9362188ff87feefe9",
@@ -47,5 +39,13 @@
         "Python": 48.21
       }
     }
+  },
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
   }
 }
