@@ -1294,9 +1294,15 @@ func xaAirOptLSlInlineFn(fn any, cands any) any {
 		nb := alLen(blks)
 		selfNm := alStr(xaAirFnName(fn))
 		callerVt := xaAirFnValtbl(fn)
+		callerBi := xaAirFnBlkidx(fn)
 		rets := xaAirFnRets(fn)
 		callerRet := func() any { if (pairp(rets) && (alTail(rets) == nil)) { return alStr(alHead(rets)) }; return nil }()
-		pfx0 := xaAirOptLSlFreshPfx("_sl", mapKeys(callerVt), mapKeys(xaAirFnBlkidx(fn)), 0)
+		pfx0 := xaAirOptLSlFreshPfx(
+			"_sl",
+			func() any { if (callerVt == nil) { return nil }; return mapKeys(callerVt) }(),
+			func() any { if (callerBi == nil) { return nil }; return mapKeys(callerBi) }(),
+			0,
+		)
 		r := xaAirOptLSlBlks(
 			blks,
 			0,
@@ -1709,7 +1715,14 @@ func xaAirOptLSlTailLoopFn(fn any, lcands any) any {
 		selfNm := alStr(xaAirFnName(fn))
 		rets := xaAirFnRets(fn)
 		cret := func() any { if (pairp(rets) && (alTail(rets) == nil)) { return alStr(alHead(rets)) }; return nil }()
-		pfx0 := xaAirOptLSlFreshPfx("_lp", mapKeys(xaAirFnValtbl(fn)), mapKeys(xaAirFnBlkidx(fn)), 0)
+		vt := xaAirFnValtbl(fn)
+		bi := xaAirFnBlkidx(fn)
+		pfx0 := xaAirOptLSlFreshPfx(
+			"_lp",
+			func() any { if (vt == nil) { return nil }; return mapKeys(vt) }(),
+			func() any { if (bi == nil) { return nil }; return mapKeys(bi) }(),
+			0,
+		)
 		r := xaAirOptLSlTlScan(blks, 0, nb, lcands, selfNm, cret, pfx0, nb, 0, nil, nil, nil)
 		if (nth(2, r) == nil) {
 			return fn

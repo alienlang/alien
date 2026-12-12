@@ -1164,12 +1164,24 @@ xa_air_opt_l_sl_inline_fn(Fn, Cands) ->
             Nb = al_len(Blks),
             SelfNm = al_str(xa_air_fn_name(Fn)),
             CallerVt = xa_air_fn_valtbl(Fn),
+            CallerBi = xa_air_fn_blkidx(Fn),
             Rets = xa_air_fn_rets(Fn),
             CallerRet = case ((is_list(Rets) andalso Rets =/= []) andalso al_null(al_cdr(Rets))) of
                 true -> al_str(al_car(Rets));
                 false -> nil
             end,
-            Pfx0 = xa_air_opt_l_sl_fresh_pfx("_sl", maps:keys(CallerVt), maps:keys(xa_air_fn_blkidx(Fn)), 0),
+            Pfx0 = xa_air_opt_l_sl_fresh_pfx(
+                "_sl",
+                case (CallerVt =:= nil orelse CallerVt =:= []) of
+                    true -> nil;
+                    false -> maps:keys(CallerVt)
+                end,
+                case (CallerBi =:= nil orelse CallerBi =:= []) of
+                    true -> nil;
+                    false -> maps:keys(CallerBi)
+                end,
+                0
+            ),
             R = xa_air_opt_l_sl_blks(Blks, 0, Nb, Cands, SelfNm, CallerVt, CallerRet, Pfx0, #{}, 0, nil, nil),
             case al_null(al_nth(2, R)) of
                 true -> Fn;
@@ -1597,10 +1609,18 @@ xa_air_opt_l_sl_tail_loop_fn(Fn, Lcands) ->
                 true -> al_str(al_car(Rets));
                 false -> nil
             end,
+            Vt = xa_air_fn_valtbl(Fn),
+            Bi = xa_air_fn_blkidx(Fn),
             Pfx0 = xa_air_opt_l_sl_fresh_pfx(
                 "_lp",
-                maps:keys(xa_air_fn_valtbl(Fn)),
-                maps:keys(xa_air_fn_blkidx(Fn)),
+                case (Vt =:= nil orelse Vt =:= []) of
+                    true -> nil;
+                    false -> maps:keys(Vt)
+                end,
+                case (Bi =:= nil orelse Bi =:= []) of
+                    true -> nil;
+                    false -> maps:keys(Bi)
+                end,
                 0
             ),
             R = xa_air_opt_l_sl_tl_scan(Blks, 0, Nb, Lcands, SelfNm, Cret, Pfx0, Nb, 0, nil, nil, nil),

@@ -1754,7 +1754,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "l-valbits-nil-prune"
     ),
     xa_air_opt_st_check(
-      ((!al_is_null(fn_sum2)) && (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == int64_t{2})),
+      ((!al_is_null(fn_sum2)) &&
+        (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == int64_t{1}) &&
+        (xa_air_opt_st_count_op(fn_sum2, "l.add.ovf") == int64_t{0})),
       "e2e-sum2-const-valbits"
     ),
     xa_air_opt_st_check(

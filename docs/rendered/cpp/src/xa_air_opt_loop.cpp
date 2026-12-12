@@ -255,6 +255,16 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
 }
+template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("modulo by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
+    const int64_t m = x % y;
+    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -3530,12 +3540,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       }
     }();
+    const auto lim_t0 = [&]() -> AlVal {
+      const auto lv = xa_air_opt_loop_imm(lim);
+      if (al_is_int(lv)) {
+        return (al_mod(lv, int64_t{8}) == int64_t{0});
+      } else {
+        return xa_air_opt_tag0_i64_p(al_at_c<4>(iv), fx);
+      }
+    }();
     const auto t0_s8 = al_and(
       pval,
       [&]() -> AlVal {
-        return ((c == int64_t{8}) &&
-          al_equal(al_at_c<4>(iv), "lt") &&
-          al_equal(al_head(b0), al_list(al_sym("imm-i"), int64_t{0})));
+        return al_and(
+          (c == int64_t{8}),
+          [&]() -> AlVal {
+            return al_and(
+              (!al_truthy(al_at_c<13>(iv))),
+              [&]() -> AlVal {
+                return al_and(
+                  (al_at_c<14>(iv) == int64_t{0}),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_equal(al_head(b0), al_list(al_sym("imm-i"), int64_t{0})),
+                      [&]() -> AlVal {
+                        return lim_t0;
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
       }
     );
     const auto lm1 = [&]() -> AlVal {

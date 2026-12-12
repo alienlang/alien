@@ -1241,7 +1241,8 @@ xa_air_opt_st_l_strength_checks(Lver, FnLs, FnLc, FnLb, FnLvc, ShlLvc, FnLms, Fn
         ),
         xa_air_opt_st_check(
             ((not (FnSum2 =:= nil orelse FnSum2 =:= [])) andalso
-                (xa_air_opt_st_count_op(FnSum2, "l.val.bits") =:= 2)),
+                (xa_air_opt_st_count_op(FnSum2, "l.val.bits") =:= 1) andalso
+                (xa_air_opt_st_count_op(FnSum2, "l.add.ovf") =:= 0)),
             "e2e-sum2-const-valbits"
         ),
         xa_air_opt_st_check(
