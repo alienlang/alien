@@ -412,10 +412,32 @@
         (chk (fx= (at r-node 0) 0)
              (cat "node web_net_bridge.mjs V2 test failed: " (at r-node 2) (at r-node 1)) ok)))))
 
+;; Unmap every frame handle in hs[i..n) for the ascending evq-ins O(1)-stack test.
+(def- evq-unmap-all ((st (map str any)) (p y/Principal) (hs (vec any)) (i i64) (n i64)) -> (map str any)
+  (if (fx>= i n) st
+    (let ((u (ripc/ipc-unmap st p (vec (at hs i)))))
+      (evq-unmap-all (at u 0) p hs (fx+ i 1) n))))
+
+;; Allocate and unmap n batches of 16 frames to exercise os_ref_ipc/evq-ins on 3200+ freed frames.
+(def- evq-stress-loop ((st (map str any)) (p y/Principal) (n i64)) -> (map str any)
+  (if (fx<= n 0) st
+    (let* ((a (ripc/ipc-alloc-pages st p (vec 16 "f" "")))
+           (st2 (evq-unmap-all (at a 0) p (at a 2) 0 (len (at a 2)))))
+      (evq-stress-loop st2 p (fx- n 1)))))
+
+;; Verify os_ref_ipc/evq-ins inserts 3200 freed frame IDs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-ipc-evq-ins-stack () -> bool !io
+  (let* ((b (oref/ref-boot 1 0 nil))
+         (st0 (put (at b 1) "limits" (put (get (at b 1) "limits") "frames" 4096)))
+         (p (oref/ref-principal-of st0 "shell"))
+         (st2 (evq-stress-loop st0 p 200)))
+    (chk (fx= (len (get st2 "evq")) 3201) "os_ref_ipc evq-ins handles 3200 freed frames in O(1) stack" t)))
+
 ;; Entry point for Wave anet-v3-4 Kernel IPC Prov + T3-Wasm V2 TabFetchTicket test suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((ok t)
          (ok (and (test-kernel-ipc-move-prov) ok))
+         (ok (and (test-ipc-evq-ins-stack) ok))
          (ok (and (test-wasm-v2-tab-fetch) ok))
          (ok (and (test-bt1-bt8-refinement-and-mutants) ok))
          (ok (and (test-root-and-node-bridge) ok)))

@@ -1837,8 +1837,8 @@ xa_obj_elf_emit_x64_trelocs_fast(Trelocs, TextSz, LocalM, ExtIdxM, Blk, Nblk, Do
                         false -> al_car(Lr)
                     end,
                     Ra = case al_truthy(IsExt) of
-                        true -> al_wrap((Addend - Delta));
-                        false -> al_wrap(((al_cdr(Lr) + Addend) - Delta))
+                        true -> (Addend - Delta);
+                        false -> ((al_cdr(Lr) + Addend) - Delta)
                     end,
                     _Chk = xa_obj_elf_chk_pic_addend(Ra, Sname),
                     Flush = (Nblk >= 512),
@@ -2169,7 +2169,12 @@ xa_obj_elf_emit(Bundle0) ->
     Shs = xa_obj_elf_build_shstr(TextSecName),
     ShstrStr = al_nth(0, Shs),
     ShstrSz = al_len(ShstrStr),
-    TextOff = 64,
+    _Achk = case ((TextAlign band al_wrap((TextAlign - 1))) =:= 0) of
+        true -> true;
+        false -> error(("xa-obj-elf-emit: text section alignment must be a power of two: " ++ al_str(TextAlign)))
+    end,
+    TextOff = xa_obj_elf_align(64, TextAlign),
+    PadEhdr = al_wrap((TextOff - 64)),
     DataOff = xa_obj_elf_align(al_wrap((TextOff + TextSz)), 16),
     PadText = al_wrap((DataOff - al_wrap((TextOff + TextSz)))),
     AfterData = al_wrap((DataOff + DataSz)),
@@ -2206,6 +2211,7 @@ xa_obj_elf_emit(Bundle0) ->
     bytes_concat(
         [
             EhdrStr,
+            xa_obj_elf_zeros_str(PadEhdr),
             TextStr,
             xa_obj_elf_zeros_str(PadText),
             DataStr,

@@ -2909,7 +2909,7 @@ func xaAirRaAePostAbnSuf(_ minsts: Any?, _ i: Any?, _ n: Any?, _ cstk: Any?, _ c
             return xaAirRaAePostAbnSuf(minsts, i + 1, n, (hid, cstk), ceNext, (hid, abnAcc))
         } else if !((fl & 128) == 0) {
             return xaAirRaAePostAbnSuf(minsts, i + 1, n, (pairp(cstk) ? cstk.1 : nil), ceNext, abnAcc)
-        } else if (pairp(cstk) && (!((fl & 2) == 0) || mi[0] == "h.catch-ret")) {
+        } else if (pairp(cstk) && (!((fl & 19) == 0) || mi[0] == "h.catch-ret" || mi[0] == "trap")) {
             return xaAirRaAePostAbnSuf(minsts, i + 1, n, cstk, ceNext, xaAppendFast(cstk, abnAcc))
         } else {
             return xaAirRaAePostAbnSuf(minsts, i + 1, n, cstk, ceNext, abnAcc)
