@@ -2561,7 +2561,8 @@ xa_gtyp_lam_arg_provisional(E, Ta, Tk, Dyn) ->
     end.
 
 %% Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-%% `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+%% `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+%% variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 xa_gtyp_chk_bi_args(Hn, Argc, Args, Idx, State, Dyn) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Dyn;
@@ -2571,13 +2572,17 @@ xa_gtyp_chk_bi_args(Hn, Argc, Args, Idx, State, Dyn) ->
                 true -> nil;
                 false -> xa_gtyp_norm_base(xa_typ_builtin_arg_type(Hn, Argc, Idx))
             end,
+            Da = case (Tk =:= nil orelse Tk =:= []) of
+                true -> nil;
+                false -> xa_gtyp_deref(Ta, al_car(Dyn))
+            end,
             case ((Tk =:= nil orelse Tk =:= []) orelse
+                (((Tk =:= "int") orelse (Tk =:= "num")) andalso
+                    (is_list(Da) andalso Da =/= []) andalso
+                    (al_car(Da) =:= "uv")) orelse
                 ((Hn =:= "symbol-to-string") andalso
                     (Argc =:= 1) andalso
-                    al_truthy(begin
-                        Da = xa_gtyp_deref(Ta, al_car(Dyn)),
-                        ((Da =:= "bool") orelse (Da =:= "nil"))
-                    end))) of
+                    ((Da =:= "bool") orelse (Da =:= "nil")))) of
                 true -> xa_gtyp_chk_bi_args(Hn, Argc, al_cdr(Args), (Idx + 1), State, Dyn);
                 false ->
                     Ur = xa_gtyp_compat_one(Ta, Tk, Dyn),

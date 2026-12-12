@@ -1526,7 +1526,7 @@ function xaGtypApcvBiSlow(hn, args_orig, arg_vals, env, state, dyn, argc) {
         const dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1);
         return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), "i64") : "i64"), dyn2);
       } else if ((al_equal(hn, "mod") && al_equal(argc, 2n))) {
-        return cons(xaGtypNumResType(arg_vals, head(dyn1), "i64"), dyn1);
+        return cons(xaGtypNumResType(tail(arg_vals), head(dyn1), "i64"), dyn1);
       } else if (al_truthy(xaStrIn(hn, "<", "<=", ">", ">=", "="))) {
         const dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1);
         return cons("bool", dyn2);
