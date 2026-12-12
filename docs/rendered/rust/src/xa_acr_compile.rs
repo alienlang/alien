@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3726,10 +3726,56 @@ pub fn xa_acr_selftest_x64_android() -> Val {
     }
 }
 
+/// True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
+// local
+fn xa_acr_c_form_has_sub_p(wl: Val, needle: Val) -> Val {
+    if wl.is_none() {
+        None
+    } else if (head(wl) == needle) {
+        true
+    } else if pairp(head(wl)) {
+        xa_acr_c_form_has_sub_p(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), needle)
+    } else {
+        xa_acr_c_form_has_sub_p(tail(wl), needle)
+    }
+}
+
+/// Find named `(routine name ...)` form in `forms`, or nil.
+// local
+fn xa_acr_c_find_routine(forms: Val, name: Val) -> Val {
+    if forms.is_none() {
+        None
+    } else if (pairp(head(forms)) &&
+        (head(head(forms)).to_string() == "routine") &&
+        (nth(1, head(forms)) == name)) {
+        head(forms)
+    } else {
+        xa_acr_c_find_routine(tail(forms), name)
+    }
+}
+
+/// Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
+// local
+fn xa_acr_c_check_dekker_peer_wake() -> Val {
+    let rforms = xa_acr_man_rt_forms(xa_acr_rt_manifest());
+    let sp = xa_acr_c_find_routine(rforms, "rt_acr_spawn");
+    let dl = xa_acr_c_find_routine(rforms, "rt_acr_deliver_msg");
+    let ql_pat = vec![sym("<="), sym("ql"), 2];
+    if (!((!sp.is_none()) &&
+        (!dl.is_none()) &&
+        al_truthy(&(xa_acr_c_form_has_sub_p(vec![sp], ql_pat))) &&
+        al_truthy(&(xa_acr_c_form_has_sub_p(vec![dl], ql_pat))))) {
+        panic!("{}", "acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate");
+    } else {
+        true
+    }
+}
+
 /// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 /// par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_all() -> Val {
+    let _dk = xa_acr_c_check_dekker_peer_wake();
     let r1 = xa_acr_selftest_manifest();
     let _1 = xa_acr_c_show_selftest(r1);
     let r2 = xa_acr_selftest_asm_signature();
