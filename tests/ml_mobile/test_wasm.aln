@@ -22,17 +22,33 @@
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; Hot wasm32 units (built at -O2 -msimd128).
-(def- wasm-hot-units () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c"
-        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_fenv.c"))
+;; Shipping wasm32 text units in exact size_report.aln link order: (src . opt).
+(def- wasm-text-spec () -> (list (pair str str))
+  (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-Oz") (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
+        (cons "ext/ml_mobile/ampk_tiers.c" "-Oz") (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz") (cons "ext/ml_mobile/ampk_validate.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_plan.c" "-Oz") (cons "ext/ml_mobile/ampk_plan_ops.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_sample.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
 
-;; Cold wasm32 units (built at -Os -msimd128).
-(def- wasm-cold-units () -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
-        "ext/ml_mobile/ampk_wasm.c"))
+;; Compile (src . opt) wasm32 units in exact link order; returns (objs . err-or-nil).
+(def- compile-spec ((cl str) (us (list (pair str str))) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list str)))
+  -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+  (if (null us)
+    (cons (reverse acc) nil)
+    (let* ((src (car (car us))) (opt (cdr (car us)))
+           (o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename src) ".o"))))))
+           (uext (cond
+                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
+                   ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                    (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
+                   ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
+                   (t extra)))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
+                                                    (append uext (list "-c" src "-o" o))))) "")))
+      (if (fx= (at c 0) 0) (compile-spec cl (cdr us) extra relaxed dir tag (cons o acc)) (cons nil c)))))
 
 ;; Shipping browser/WASI wasm-ld exports.
 (def- wasm-exports () -> (list str)
@@ -263,28 +279,31 @@
         (if (fx> (tc/fails-of tot) 0)
           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
           (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified"))) 0)))
-      (let* ((h-s (compile-units cl (wasm-hot-units) "-O2" (list "-msimd128") nil dir "s" nil))
-             (c-s (if (null (cdr h-s)) (compile-units cl (wasm-cold-units) "-Os" (list "-msimd128") nil dir "s" nil) h-s))
-             (h-r (if (null (cdr c-s))
-                    (compile-units cl (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (wasm-hot-units)) "-O2" (list "-msimd128") t dir "r" nil)
+      (let* ((f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
+             (c-s (compile-spec cl (wasm-text-spec) f-fl nil dir "s" nil))
+             (c-r (if (null (cdr c-s))
+                    (compile-spec cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") (wasm-text-spec)) f-fl t dir "r" nil)
                     c-s))
-             (c-w (if (null (cdr h-r))
-                    (compile-units cl (list "ext/ml_mobile/ampk_wasi.c") "-Os" (list "-msimd128") nil dir "w" nil)
-                    h-r))
+             (c-w (if (null (cdr c-r))
+                    (compile-spec cl (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")) f-fl nil dir "w" nil)
+                    c-r))
              (ws (cat dir "/ampk_text_simd128.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
+             (lbase (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"))
+             (s-objs (car c-s))
+             (r-objs (car c-r))
              (ls (let ((ce (cdr c-w)))
                    (if (null ce)
-                     (sh/exec-cmd (cons ld (append (list "--no-entry" "--strip-all") (append (wasm-exports) (append (list "-o" ws) (append (car h-s) (car c-s)))))) "")
+                     (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
                      ce)))
              (lr (if (fx= (at ls 0) 0)
-                   (sh/exec-cmd (cons ld (append (list "--no-entry" "--strip-all") (append (wasm-exports) (append (list "-o" wr) (append (car h-r) (car c-s)))))) "")
+                   (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" wr) r-objs)))) "")
                    ls))
              (lw (if (fx= (at lr 0) 0)
-                   (sh/exec-cmd (cons ld (append (list "--no-entry" "--strip-all")
+                   (sh/exec-cmd (cons ld (append lbase
                                                  (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
-                                                         (append (list "-o" ww) (append (car h-s) (append (car c-s) (car c-w))))))) "")
+                                                         (append (list "-o" ww) (append s-objs (car c-w)))))) "")
                    lr)))
         (if (not (fx= (at lw 0) 0))
           (progn (print-err (cat "[FAIL] wasm build/link: " (at lw 2))) 1)
