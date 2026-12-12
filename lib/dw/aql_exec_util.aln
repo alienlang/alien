@@ -22,7 +22,8 @@
     dw-plan-col-count dw-extract-side-pred dw-push-pred-plan
     dw-make-part-ids dw-all-additive-kinds-p dw-unwrap-cs-results dw-unwrap-d1h-results
     dw-unwrap-i64v-results dw-check-unique-left-keys-st dw-mp-spine
-    dw-subst-1row-expr dw-subst-1row-pred)
+    dw-subst-1row-expr dw-subst-1row-pred
+    dw-topn-f64-scan dw-topn-i64-scan)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -736,4 +737,74 @@
       ((p/PredNot a) (p/PredNot (dw-subst-1row-pred a ln r0)))
       ((p/PredIsNull x) (p/PredIsNull (dw-subst-1row-expr x ln r0)))
       ((p/PredIsNotNull x) (p/PredIsNotNull (dw-subst-1row-expr x ln r0)))
-      (_ pr))))
+      (_ pr)))
+
+  ;; Find insertion index in borrowed sorted top-K f64 vector (self-tail leaf -> O(1) stack under --wasm-no-tail-call).
+  (def- topn-f64-pos ((vs &f64-vec) (desc bool) (v f64) (j i64)) -> i64
+    (if (or (fx<= j 0)
+            (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- j 1)))))
+              (if desc (fx<= cm 0) (fx>= cm 0))))
+      j
+      (topn-f64-pos vs desc v (fx- j 1))))
+
+  ;; Find insertion index in borrowed sorted top-K i64 vector (self-tail leaf -> O(1) stack under --wasm-no-tail-call).
+  (def- topn-i64-pos ((vs &i64-vec) (desc bool) (v i64) (j i64)) -> i64
+    (if (or (fx<= j 0)
+            (let ((prev (i64-vec-ref vs (fx- j 1)))) (if desc (fx<= v prev) (fx>= v prev))))
+      j
+      (topn-i64-pos vs desc v (fx- j 1))))
+
+  ;; Shift affine i64-vec elements [pos..j-1] right by 1 and write val at pos (self-tail leaf).
+  (def- topn-i64-shift ((v !i64-vec) (j i64) (pos i64) (val i64)) -> !i64-vec
+    (if (fx<= j pos) (i64-vec-set v pos val)
+      (topn-i64-shift (i64-vec-set v j (i64-vec-ref v (fx- j 1))) (fx- j 1) pos val)))
+
+  ;; Shift affine f64-vec elements [pos..j-1] right by 1 and write val at pos (self-tail leaf).
+  (def- topn-f64-shift ((v !f64-vec) (j i64) (pos i64) (val f64)) -> !f64-vec
+    (if (fx<= j pos) (f64-vec-set v pos val)
+      (topn-f64-shift (f64-vec-set v j (f64-vec-ref v (fx- j 1))) (fx- j 1) pos val)))
+
+  ;; Scan group slots [sl..end] maintaining Top-kcap f64/AVG slots in affine (ks, vs) vectors.
+  (def dw-topn-f64-scan ((us u8-vec) (fv f64-vec) (cv i64-vec) (is-avg bool) (base i64) (desc bool)
+                         (sl i64) (end i64) (kcap i64) (ks !i64-vec) (vs !f64-vec) (cur i64)) -> (pair i64-vec i64)
+    (cond
+      ((fx> sl end) (cons ks cur))
+      ((fx= (u8-vec-ref us sl) 0)
+       (dw-topn-f64-scan us fv cv is-avg base desc (fx+ sl 1) end kcap ks vs cur))
+      (t
+       (let* ((idx (fx+ base sl)) (c0 (i64-vec-ref cv idx)))
+         (if (fx= c0 0)
+           (dw-topn-f64-scan us fv cv is-avg base desc (fx+ sl 1) end kcap ks vs cur)
+           (let* ((raw (f64-vec-ref fv idx)) (v (if is-avg (f64/ raw (f64 c0)) raw)))
+             (if (and (fx= cur kcap)
+                      (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- kcap 1)))))
+                        (if desc (fx<= cm 0) (fx>= cm 0))))
+               (dw-topn-f64-scan us fv cv is-avg base desc (fx+ sl 1) end kcap ks vs cur)
+               (let* ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap))
+                      (j (fx- ncur 1))
+                      (pos (topn-f64-pos vs desc v j)))
+                 (dw-topn-f64-scan us fv cv is-avg base desc (fx+ sl 1) end kcap
+                                   (topn-i64-shift ks j pos sl)
+                                   (topn-f64-shift vs j pos v) ncur)))))))))
+
+  ;; Scan group slots [sl..end] maintaining Top-kcap i64/COUNT slots in affine (ks, vs) vectors.
+  (def dw-topn-i64-scan ((us u8-vec) (iv i64-vec) (cv i64-vec) (check-cv bool) (base i64) (desc bool)
+                         (sl i64) (end i64) (kcap i64) (ks !i64-vec) (vs !i64-vec) (cur i64)) -> (pair i64-vec i64)
+    (cond
+      ((fx> sl end) (cons ks cur))
+      ((fx= (u8-vec-ref us sl) 0)
+       (dw-topn-i64-scan us iv cv check-cv base desc (fx+ sl 1) end kcap ks vs cur))
+      (t
+       (let ((idx (fx+ base sl)))
+         (if (and check-cv (fx= (i64-vec-ref cv idx) 0))
+           (dw-topn-i64-scan us iv cv check-cv base desc (fx+ sl 1) end kcap ks vs cur)
+           (let ((v (i64-vec-ref iv idx)))
+             (if (and (fx= cur kcap)
+                      (let ((w (i64-vec-ref vs (fx- kcap 1)))) (if desc (fx<= v w) (fx>= v w))))
+               (dw-topn-i64-scan us iv cv check-cv base desc (fx+ sl 1) end kcap ks vs cur)
+               (let* ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap))
+                      (j (fx- ncur 1))
+                      (pos (topn-i64-pos vs desc v j)))
+                 (dw-topn-i64-scan us iv cv check-cv base desc (fx+ sl 1) end kcap
+                                   (topn-i64-shift ks j pos sl)
+                                   (topn-i64-shift vs j pos v) ncur))))))))))
