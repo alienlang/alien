@@ -1194,90 +1194,76 @@
                    (mf/frame-make-packed rw-px rh (jpgtilectx-out-fmt tctx) pix
                                          (mf/frame-limits rw-px rh (fx* rw-px rh) out-nb)))))))))))
 
-  ;; Emits pixel rows [y..ye) of one JPEG MCU row into strips, then tail-calls jpg-strips-loop for next MCU row.
-  (def- (jpg-emit-strip-rows a) ((tctx JpgTileCtx) (planes (vec i32-vec)) (yb i64-vec)
-                                 (strip-h i64) (val-tail bool) (y i64) (ye i64)
-                                 (next-mr i64) (rstate jscan/McuRowState) (next-has-pend bool)
-                                 (next-pend-mr i64) (next-pend-ps (vec i32-vec)) (next-top (vec i32-vec))
-                                 (sy i64) (cur-sh i64) (sbuf !u8-vec) (acc a)
-                                 (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
-    (if (fx>= y ye)
-      (jpg-strips-loop tctx strip-h val-tail next-mr rstate next-has-pend next-pend-mr next-pend-ps next-top
-                       sy cur-sh sbuf acc fold)
-      (let* ((hdr (jpgtilectx-hdr tctx))
-             (iw (jpg/jpegheader-w hdr)) (ih (jpg/jpegheader-h hdr))
-             (obpp (jpgtilectx-out-bpp tctx)) (row-cost (fx* iw obpp))
-             (rw (jscan/mcurowstate-rem-work rstate)))
-        (if (fx< rw row-cost)
-          (res/Err "tile: work budget exceeded")
-          (let* ((full-row (jcol/render-color-strip-u8 planes (jpgtilectx-geom tctx) yb (jpgtilectx-tabs tctx)
-                                                       (jpgtilectx-mode tctx) iw row-cost y (fx+ y 1)))
-                 (doff (fx* (fx- y sy) row-cost))
-                 ((sbuf1 !u8-vec) (u8-vec-copy sbuf doff full-row 0 row-cost))
-                 (ny (fx+ y 1))
-                 (rs1 (rs-with-rw rstate (fx- rw row-cost))))
-            (if (fx= (fx- ny sy) cur-sh)
-              (let ((snb (fx* cur-sh row-cost)))
-                (match (mf/frame-make-packed iw cur-sh (jpgtilectx-out-fmt tctx) (freeze-u8 sbuf1)
-                                             (mf/frame-limits iw cur-sh (fx* iw cur-sh) snb))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok fr-out)
-                   (let* ((acc1 (funcall fold acc sy fr-out))
-                          (nsh (if (fx< ny ih) (mtg/strip-height-for ih ny strip-h) 0))
-                          ((nsbuf !u8-vec) (u8-vec-make (fx* nsh row-cost) 0)))
-                     (jpg-emit-strip-rows tctx planes yb strip-h val-tail ny ye next-mr rs1
-                                          next-has-pend next-pend-mr next-pend-ps next-top
-                                          ny nsh nsbuf acc1 fold)))))
-              (jpg-emit-strip-rows tctx planes yb strip-h val-tail ny ye next-mr rs1
-                                   next-has-pend next-pend-mr next-pend-ps next-top
-                                   sy cur-sh sbuf1 acc fold)))))))
-
-  ;; Streams JPEG MCU rows 0..mrows-1 into strips of height <= strip-h with exact 1-row top/bottom vertical halo.
-  (def- (jpg-strips-loop a) ((tctx JpgTileCtx) (strip-h i64) (val-tail bool) (mr i64)
-                             (rstate jscan/McuRowState) (has-pend bool) (pend-mr i64)
+  ;; Strictly self-tail-recursive JPEG MCU-row & strip emitter (O(1) stack under --wasm-no-tail-call).
+  (def- (jpg-strips-loop a) ((tctx JpgTileCtx) (strip-h i64) (val-tail bool)
+                             (rplanes (vec i32-vec)) (ryb i64-vec) (y i64) (ye i64)
+                             (mr i64) (rstate jscan/McuRowState) (has-pend bool) (pend-mr i64)
                              (pend-ps (vec i32-vec)) (top-rows (vec i32-vec))
                              (sy i64) (cur-sh i64) (sbuf !u8-vec) (acc a)
                              (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
     (let* ((hdr (jpgtilectx-hdr tctx))
-           (mrows (jpgtilectx-mcu-rows tctx))
-           (mpxh (jpgtilectx-mcu-px-h tctx))
+           (iw (jpg/jpegheader-w hdr))
            (ih (jpg/jpegheader-h hdr)))
-      (if (fx>= mr mrows)
-        (cond
-          (has-pend
-           (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows (empty-planes3) (fx> pend-mr 0) nil))
-                  (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh))))
-             (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 mr rstate nil 0 (empty-planes3) (empty-planes3)
-                                  sy cur-sh sbuf acc fold)))
-          (val-tail
-           (match (jpg-validate-eoi (jpgtilectx-data tctx) (len (jpgtilectx-data tctx))
-                                    (jscan/mcurowstate-pos rstate) (jscan/mcurowstate-pending-mk rstate)
-                                    (jscan/mcurowstate-rem-work rstate))
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (res/Ok acc))))
-          (t (res/Ok acc)))
-        (match (jscan/decode-base-mcu-row! (jpgtilectx-sctx tctx) mr rstate nil
-                                           (jpg-alloc-row-plane hdr 0 nil)
-                                           (jpg-alloc-row-plane hdr 1 nil)
-                                           (jpg-alloc-row-plane hdr 2 nil))
-          ((res/Err e) (res/Err e))
-          ((res/Ok mout)
-           (let* ((rs1 (jscan/mcurowout-state mout))
-                  (cur-ps (jscan/mcurowout-planes mout)))
-             (cond
-               (has-pend
-                (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows cur-ps (fx> pend-mr 0) t))
-                       (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh)))
-                       (top1 (jpg-save-top-rows hdr pend-ps)))
-                  (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 (fx+ mr 1) rs1
+      (if (fx< y ye)
+        (let* ((obpp (jpgtilectx-out-bpp tctx)) (row-cost (fx* iw obpp))
+               (rw (jscan/mcurowstate-rem-work rstate)))
+          (if (fx< rw row-cost)
+            (res/Err "tile: work budget exceeded")
+            (let* ((full-row (jcol/render-color-strip-u8 rplanes (jpgtilectx-geom tctx) ryb (jpgtilectx-tabs tctx)
+                                                         (jpgtilectx-mode tctx) iw row-cost y (fx+ y 1)))
+                   (doff (fx* (fx- y sy) row-cost))
+                   ((sbuf1 !u8-vec) (u8-vec-copy sbuf doff full-row 0 row-cost))
+                   (ny (fx+ y 1))
+                   (rs1 (rs-with-rw rstate (fx- rw row-cost))))
+              (if (fx= (fx- ny sy) cur-sh)
+                (let ((snb (fx* cur-sh row-cost)))
+                  (match (mf/frame-make-packed iw cur-sh (jpgtilectx-out-fmt tctx) (freeze-u8 sbuf1)
+                                               (mf/frame-limits iw cur-sh (fx* iw cur-sh) snb))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok fr-out)
+                     (let* ((acc1 (funcall fold acc sy fr-out))
+                            (nsh (if (fx< ny ih) (mtg/strip-height-for ih ny strip-h) 0))
+                            ((nsbuf !u8-vec) (u8-vec-make (fx* nsh row-cost) 0)))
+                       (jpg-strips-loop tctx strip-h val-tail rplanes ryb ny ye mr rs1
+                                        has-pend pend-mr pend-ps top-rows ny nsh nsbuf acc1 fold)))))
+                (jpg-strips-loop tctx strip-h val-tail rplanes ryb ny ye mr rs1
+                                 has-pend pend-mr pend-ps top-rows sy cur-sh sbuf1 acc fold)))))
+        (let ((mrows (jpgtilectx-mcu-rows tctx)) (mpxh (jpgtilectx-mcu-px-h tctx)))
+          (if (fx>= mr mrows)
+            (cond
+              (has-pend
+               (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows (empty-planes3) (fx> pend-mr 0) nil))
+                      (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh))))
+                 (jpg-strips-loop tctx strip-h val-tail (car pr) (cdr pr) y0 y1 mr rstate nil 0 (empty-planes3)
+                                  (empty-planes3) sy cur-sh sbuf acc fold)))
+              (val-tail
+               (match (jpg-validate-eoi (jpgtilectx-data tctx) (len (jpgtilectx-data tctx))
+                                        (jscan/mcurowstate-pos rstate) (jscan/mcurowstate-pending-mk rstate)
+                                        (jscan/mcurowstate-rem-work rstate))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _) (res/Ok acc))))
+              (t (res/Ok acc)))
+            (match (jscan/decode-base-mcu-row! (jpgtilectx-sctx tctx) mr rstate nil
+                                               (jpg-alloc-row-plane hdr 0 nil)
+                                               (jpg-alloc-row-plane hdr 1 nil)
+                                               (jpg-alloc-row-plane hdr 2 nil))
+              ((res/Err e) (res/Err e))
+              ((res/Ok mout)
+               (let ((rs1 (jscan/mcurowout-state mout)) (cur-ps (jscan/mcurowout-planes mout)))
+                 (cond
+                   (has-pend
+                    (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows cur-ps (fx> pend-mr 0) t))
+                           (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh)))
+                           (top1 (jpg-save-top-rows hdr pend-ps)))
+                      (jpg-strips-loop tctx strip-h val-tail (car pr) (cdr pr) y0 y1 (fx+ mr 1) rs1
                                        t mr cur-ps top1 sy cur-sh sbuf acc fold)))
-               ((not (jpgtilectx-has-vsub tctx))
-                (let* ((pr (jpg-prep-render-planes hdr mr cur-ps top-rows (empty-planes3) (fx> mr 0) nil))
-                       (y0 (fx* mr mpxh)) (y1 (imin ih (fx* (fx+ mr 1) mpxh))))
-                  (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 (fx+ mr 1) rs1
+                   ((not (jpgtilectx-has-vsub tctx))
+                    (let* ((pr (jpg-prep-render-planes hdr mr cur-ps top-rows (empty-planes3) (fx> mr 0) nil))
+                           (y0 (fx* mr mpxh)) (y1 (imin ih (fx* (fx+ mr 1) mpxh))))
+                      (jpg-strips-loop tctx strip-h val-tail (car pr) (cdr pr) y0 y1 (fx+ mr 1) rs1
                                        nil 0 (empty-planes3) (jpg-save-top-rows hdr cur-ps) sy cur-sh sbuf acc fold)))
-               (t (jpg-strips-loop tctx strip-h val-tail (fx+ mr 1) rs1 t mr cur-ps top-rows
-                                   sy cur-sh sbuf acc fold)))))))))
+                   (t (jpg-strips-loop tctx strip-h val-tail rplanes ryb 0 0 (fx+ mr 1) rs1 t mr cur-ps top-rows
+                                       sy cur-sh sbuf acc fold)))))))))))
 
   ;; Streams a JPEG image into strips of height <= strip-h under TileLimits.
   (def- (decode-jpeg-strips a) ((data str) (strip-h i64) (lim TileLimits) (init a)
@@ -1296,7 +1282,8 @@
             (res/Err "tile: working memory budget exceeded"))
            (t (let ((rs0 (jscan/make-mcurowstate (jpg/jpegheader-sos-pos hdr) 0 0 0 rw0
                                                  (i64-vec-make 4 0) (jpg/jpegheader-dri hdr) 0 nil)))
-                (jpg-strips-loop tctx strip-h (tilelimits-validate-tail lim) 0 rs0 nil 0 (empty-planes3) (empty-planes3)
+                (jpg-strips-loop tctx strip-h (tilelimits-validate-tail lim)
+                                 (empty-planes3) (i64-vec-make 4 0) 0 0 0 rs0 nil 0 (empty-planes3) (empty-planes3)
                                  0 sh0 (u8-vec-make (fx* (fx* iw sh0) obpp) 0) init fold))))))))
 
   ;; ---------------------------------------------------------------------------
