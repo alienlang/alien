@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
-      • <strong>9.2x-58.1x</strong> faster compiles (~40 ms), <strong>1.3x-5.6x</strong> faster than C/Rust, <strong>679.6k req/s</strong> HTTP/1.1 (1.11x C), <strong>0</strong> static hazards.
+      • <strong>9.2x-58.1x</strong> faster compiles (~40 ms), <strong>1.3x-5.6x</strong> faster than C/Rust, <strong>494.6k req/s</strong> HTTP/1.1 (1.18x C), <strong>0</strong> static hazards.
     </td>
   </tr>
   <tr>
@@ -139,10 +139,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
-- **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **679.6k req/s** HTTP/1.1 keep-alive (**1.11x** C `epoll`; unsandboxed Rust `std` leads at `758.4k`)
-  - **0.61 KiB/actor** at 50k concurrent actors (**4.6x** less RAM than Go `2.80`, **4.7x** Node `2.86`, **6.5x** Erlang `3.97 KiB/actor`)
-  - **37.37 ms** 50k-actor fan-out (beats Go **2.0x-3.2x**, Erlang **2.8x-7.4x**, and Node **1.6x-6.9x** across the concurrency suite)
+- **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Concurrency](bench/acr/conc_bench/README.md) · [Protocols](bench/acr/proto_bench/README.md)):**
+  - **494.6k req/s** HTTP/1.1 keep-alive in a shared 16-CPU benchmark (**1.18x** C `epoll`, **1.36x** Rust `std`)
+  - **0.69 KiB/actor** at 50k concurrent actors (**4.08x** less peak RAM than Go)
+  - **40.70 ms** 50k-actor fan-out (**2.65x** faster than Go)
 - **Compact Standalone Native Binaries:**
   - Emits **363-371 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **15x** smaller than Go (`5.65 MB`)

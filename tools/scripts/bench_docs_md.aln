@@ -1489,13 +1489,13 @@
                  (cond
                    ((and (pos-int-p fn-c-os) (pos-int-p fn-r-os))
                     (if (= fn-c-os fn-r-os)
-                      (cat "C/Rust hit OS-thread limits at " (s/fmt-commas fn-c-os))
-                      (cat "C/Rust hit OS-thread limits at "
-                           (s/fmt-commas fn-c-os) "/" (s/fmt-commas fn-r-os))))
+                      (cat "C/Rust run " (s/fmt-commas fn-c-os) " OS threads each, unranked at this scale")
+                      (cat "C/Rust run " (s/fmt-commas fn-c-os) "/" (s/fmt-commas fn-r-os)
+                           " OS threads, unranked at this scale")))
                    ((pos-int-p fn-c-os)
-                    (cat "C hits OS-thread limits at " (s/fmt-commas fn-c-os)))
+                    (cat "C runs " (s/fmt-commas fn-c-os) " OS threads, unranked at this scale"))
                    ((pos-int-p fn-r-os)
-                    (cat "Rust hits OS-thread limits at " (s/fmt-commas fn-r-os)))
+                    (cat "Rust runs " (s/fmt-commas fn-r-os) " OS threads, unranked at this scale"))
                    (t nil)))
                (parens (keep-some (list rss-clause os-clause)))
                (p-str (if (null parens) "" (cat " (" (string-join parens "; ") ")"))))
