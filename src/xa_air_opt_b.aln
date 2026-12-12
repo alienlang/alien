@@ -2938,7 +2938,8 @@
           (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
                  (args (if (null ins) nil (xa-air-inst-args ins))))
             (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                      (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")))))
+                      (or (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")
+                          (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64_i64"))))))
          (t t))))))
 
 ;; Classifies a freshly allocated `f64` box operand as `'fresh` only when its entire use chain is single-use, else `'f64`.

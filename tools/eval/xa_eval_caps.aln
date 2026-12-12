@@ -275,9 +275,12 @@
     ((and (equal s "lambda") (pairp (cdr e)))
      (xae-caps-scan (xae-caps-push-forms (xae-t12s-body (cddr e)) (xae-caps-param-names (cadr e) locals) rem)
                     clenv genv (fx+ n 1) acc))
-    ((and (or (equal s "let") (equal s "let*")) (pairp (cdr e)))
+    ((and (equal s "let") (pairp (cdr e)))
      (let ((l2 (xae-caps-param-names (cadr e) locals)))
-       (xae-caps-scan (xae-caps-push-inits (cadr e) l2 (xae-caps-push-forms (cddr e) l2 rem)) clenv genv (fx+ n 1) acc)))
+       (xae-caps-scan (xae-caps-push-inits (cadr e) locals (xae-caps-push-forms (cddr e) l2 rem)) clenv genv (fx+ n 1) acc)))
+    ((and (equal s "let*") (pairp (cdr e)))
+     (let ((pr (xae-caps-push-letstar-inits (cadr e) locals rem)))
+       (xae-caps-scan (xae-caps-push-forms (cddr e) (car pr) (cdr pr)) clenv genv (fx+ n 1) acc)))
     (t
      (let* ((g (get (xae-genv-bindings genv) h))
             (u (cond
@@ -315,6 +318,15 @@
     rem
     (xae-caps-push-inits (cdr bnds) locals
       (if (and (pairp (car bnds)) (pairp (cdr (car bnds)))) (cons (cons (cadr (car bnds)) locals) rem) rem))))
+
+;; Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
+(def xae-caps-push-letstar-inits (bnds locals rem)
+  (if (not (pairp bnds))
+    (cons locals rem)
+    (let* ((b (car bnds))
+           (nrem (if (and (pairp b) (pairp (cdr b))) (cons (cons (cadr b) locals) rem) rem))
+           (nl (xae-caps-param-names (list b) locals)))
+      (xae-caps-push-letstar-inits (cdr bnds) nl nrem))))
 
 ;;; ============================================================================
 ;;; Builtin capability table (mirrors the compiler's `xa-op-required-cap`)
@@ -471,9 +483,12 @@
      rem)
     ((and (equal hn "lambda") (pairp (cdr e)))
      (xae-t12c-push (xae-t12s-body (cddr e)) (xae-t12c-shadow-binders (cadr e) sh) rem))
-    ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr e)))
+    ((and (or (equal hn "let") (equal hn "par-let")) (pairp (cdr e)))
      (let ((s2 (xae-t12c-shadow-binders (cadr e) sh)))
-       (xae-t12c-push (cddr e) s2 (xae-t12c-push (xae-t12c-inits (cadr e) nil) s2 rem))))
+       (xae-t12c-push (cddr e) s2 (xae-t12c-push (xae-t12c-inits (cadr e) nil) sh rem))))
+    ((and (equal hn "let*") (pairp (cdr e)))
+     (let ((pr (xae-t12c-push-letstar-inits (cadr e) sh rem)))
+       (xae-t12c-push (cddr e) (car pr) (cdr pr))))
     ((and (or (equal hn "bind") (equal hn "mv-let")) (pairp (cdr e)) (pairp (cddr e)))
      (cons (cons (nth 2 e) sh) (xae-t12c-push (cdr (cddr e)) (xae-t12c-shadow-binders (cadr e) sh) rem)))
     ((and (equal hn "case") (pairp (cdr e))) (cons (cons (cadr e) sh) (xae-t12c-push-arms (cddr e) sh nil rem)))
@@ -489,6 +504,15 @@
   (if (not (pairp bnds))
     acc
     (xae-t12c-inits (cdr bnds) (if (and (pairp (car bnds)) (pairp (cdr (car bnds)))) (cons (cadr (car bnds)) acc) acc))))
+
+;; Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
+(def xae-t12c-push-letstar-inits (bnds sh rem)
+  (if (not (pairp bnds))
+    (cons sh rem)
+    (let* ((b (car bnds))
+           (nrem (if (and (pairp b) (pairp (cdr b))) (cons (cons (cadr b) sh) rem) rem))
+           (nsh (xae-t12c-shadow-binders (list b) sh)))
+      (xae-t12c-push-letstar-inits (cdr bnds) nsh nrem))))
 
 ;; Static check of one definition's own body: a typed or capability-annotated definition that directly uses an
 ;; effectful builtin its clause does not grant (effect variables grant nothing concrete, `!dyn` grants no

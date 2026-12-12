@@ -4559,12 +4559,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           const auto op_f = al_nth(int64_t{2}, args);
           const auto dg = xa_be_a64_op_gpr_id(d0_xloc);
           const auto dx = xa_be_a64_op_fpr_id(d0_xloc);
-          const auto kt = al_if((dg >= int64_t{0}), [&]() { return xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr); }, [&]() { return nullptr; });
-          const auto kf = al_if((dg >= int64_t{0}), [&]() { return xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr); }, [&]() { return nullptr; });
+          const auto gpr_ok = (!al_truthy(xa_be_a64_rep_fp_simd_p(xa_air_ra_norm_rep(d0_ty))));
+          const auto kt = al_if(al_truthy(gpr_ok), [&]() { return xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr); }, [&]() { return nullptr; });
+          const auto kf = al_if(al_truthy(gpr_ok), [&]() { return xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr); }, [&]() { return nullptr; });
           if (al_equal(op_t, op_f)) {
             return xa_be_a64_move_op_to_xloc(d0_xloc, op_t, loc_map, vmap, fr, nullptr, data_map, st);
-          } else if ((dg >= int64_t{0}) &&
-            (!al_truthy(xa_air_v_float_type_p(d0_ty))) &&
+          } else if (al_truthy(gpr_ok) &&
             (!(al_eq(al_head(kt), al_sym("mem")) && al_eq(al_head(kf), al_sym("mem"))))) {
             const auto cg = al_if(al_eq(xa_air_v_op_tag(op_c), al_sym("var")), [&]() { return xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr)); }, [&]() { return int64_t{-1}; });
             const auto st1 = [&]() -> AlVal {
@@ -4576,8 +4576,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                 return xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{16}, int64_t{0}), _x_th_2);
               }
             }();
-            return xa_be_a64_emit_select_csel(
-              dg,
+            const auto r_d = al_if((dg >= int64_t{0}), [&]() { return dg; }, [&]() { return int64_t{16}; });
+            const auto st2 = xa_be_a64_emit_select_csel(
+              r_d,
               "ne",
               kt,
               kf,
@@ -4589,6 +4590,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
               data_map,
               st1
             );
+            if (dg >= int64_t{0}) {
+              return st2;
+            } else {
+              return xa_be_a64_store_gpr(d0_xloc, int64_t{16}, st2);
+            }
           } else if ((dx >= int64_t{0}) && al_equal(al_str(d0_ty), "f64")) {
             const auto cg = al_if(al_eq(xa_air_v_op_tag(op_c), al_sym("var")), [&]() { return xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr)); }, [&]() { return int64_t{-1}; });
             const auto st1 = [&]() -> AlVal {

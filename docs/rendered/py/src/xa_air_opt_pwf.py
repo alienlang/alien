@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 268 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 270 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4154,6 +4154,69 @@ def xa_air_opt_kd_apply_mod_fns(fns, kd_ctx, acc):
 def xa_air_opt_kd_collect_seeds(fns, data):
     return xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, {}), {})
 
+# Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+# local
+def xa_air_opt_kd_stamp_fix_ps(ps, tup, acc, chg):
+    if ((ps is None) or (tup is None)):
+        return cons(reverse(acc), chg)
+    else:
+        p = head(ps)
+        iv = head(tup)
+        fs = xa_air_v_param_facts(p)
+        add_p = (
+            pairp(iv) and
+            (
+                al_equal(str(xa_air_v_param_type(p)), "val") and
+                (
+                    al_bool(al_num_eq(head(iv), tail(iv))) and
+                    (
+                        al_bool(al_num_eq(xa_air_opt_kb_and(head(iv), 7), 0)) and
+                        al_bool((not al_truthy(xa_air_v_has_fact_p(fs, "fix"))))
+                    )
+                )
+            )
+        )
+        np = ([xa_air_v_param_name(p), xa_air_v_param_type(p), cons("fix", fs)] if al_truthy(add_p) else p)
+        return xa_air_opt_kd_stamp_fix_ps(tail(ps), tail(tup), cons(np, acc), (chg if al_truthy(chg) else add_p))
+
+# Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+# local
+def xa_air_opt_kd_stamp_fix_fn(fn, tup):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    if (al_num_eq(nb, 0) or
+        al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, xa_air_fn_blkidx(fn)))):
+        return fn
+    else:
+        b0 = blks[0]
+        fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn), tup, None, None)
+        bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, None, None)
+        if ((not al_truthy(tail(fp))) and (not al_truthy(tail(bp)))):
+            return fn
+        else:
+            nb0 = xa_air_mk_blk(
+                0,
+                xa_air_blk_name(b0),
+                head(bp),
+                xa_air_blk_insts(b0),
+                xa_air_blk_term(b0),
+                xa_air_blk_attrs(b0)
+            )
+            nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nb0), None)
+            fn1 = xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                head(fp),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                nblks,
+                {},
+                None,
+                {},
+                xa_air_fn_attrs(fn)
+            )
+            return xa_air_opt_rebuild_fn(fn1, nblks)
+
 # Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 def xa_air_opt_kd_apply_one(fn, kd_ctx):
     if ((kd_ctx is None) or al_num_eq(al_len(tail(kd_ctx)), 0)):
@@ -4176,10 +4239,14 @@ def xa_air_opt_kd_apply_one(fn, kd_ctx):
             if pairp(tup)
             else None
         )
-        if al_truthy(ok):
-            return xa_air_opt_kd_fn_seeded(fn, tup)
-        else:
+        if (not al_truthy(ok)):
             return fn
+        else:
+            fn1 = xa_air_opt_kd_fn_seeded(fn, tup)
+            if al_eq(fn1, fn):
+                return fn
+            else:
+                return xa_air_opt_kd_stamp_fix_fn(fn1, tup)
 
 # Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
 def xa_air_opt_kd_mod_pass(fns, data):

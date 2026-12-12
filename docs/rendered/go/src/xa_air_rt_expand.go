@@ -3631,10 +3631,14 @@ func xaAirRtSUnrollBodyOkP(wl any, v any, lim int64) any {
 						alSym("load-u16"),
 						alSym("load-u32"),
 						alSym("load-u64"),
-						alSym("put-u8!"),
+						alSym("put!"),
 						alSym("put-u16!"),
 						alSym("put-u32!"),
 						alSym("put-u64!"),
+						alSym("atomic-load-acq-u64"),
+						alSym("atomic-store-rel-u64!"),
+						alSym("atomic-xadd-u64!"),
+						alSym("atomic-cas-u64!"),
 					},
 				)) &&
 				pairp(alTail(f)) &&
@@ -3665,10 +3669,14 @@ func xaAirRtSSubstKeepN(hd any) any {
 			alSym("load-u16"),
 			alSym("load-u32"),
 			alSym("load-u64"),
-			alSym("put-u8!"),
+			alSym("put!"),
 			alSym("put-u16!"),
 			alSym("put-u32!"),
 			alSym("put-u64!"),
+			alSym("atomic-load-acq-u64"),
+			alSym("atomic-store-rel-u64!"),
+			alSym("atomic-xadd-u64!"),
+			alSym("atomic-cas-u64!"),
 		},
 	)) {
 		return 2
@@ -3707,7 +3715,7 @@ func xaAirRtSPushTaggedRev(rxs any, rest any) any {
 	}
 }
 
-// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 // local
 func xaAirRtSPushBinds(binds any, rest any) any {
 	return xaAirRtSPushBindsRev(reverse(binds), alCons(alCons(alSym("up"), xaListLen(binds)), rest))
@@ -3722,7 +3730,18 @@ func xaAirRtSPushBindsRev(rbs any, rest any) any {
 		b := alHead(rbs)
 		return xaAirRtSPushBindsRev(
 			alTail(rbs),
-			func() any { if (pairp(b) && pairp(alTail(b))) { return xaAirRtSPushForm(b, 1, alCons(alCons(alSym("up"), xaListLen(b)), rest)) }; return alCons(alCons(alSym("lit"), b), rest) }(),
+			func() any {
+				if (pairp(b) && pairp(alTail(b))) {
+					n := xaListLen(b)
+					return xaAirRtSPushForm(
+						b,
+						func() any { if (n >= 3) { return 2 }; return 1 }(),
+						alCons(alCons(alSym("up"), n), rest),
+					)
+				} else {
+					return alCons(alCons(alSym("lit"), b), rest)
+				}
+			}(),
 		)
 	}
 }
@@ -4415,7 +4434,7 @@ func xaAirRtSTryUnroll2x(iSym any, k any, bForm any, bExp any, bAtom any, body a
 			bot2 := alTail(ub)
 			k2 := alWrap((k * 2))
 			inv1 := alSym(alCat("xa-s-inv-", alStr(depth), "-0"))
-			wrapE := func() any { if ((k & alWrap((k - 1))) == 0) { return []any{alSym("+"), bExp, k} }; return []any{alSym("+"), iSym, k} }()
+			wrapE := []any{alSym("+"), iSym, k}
 			r1Body := alTail(alTail(alHead(r1)))
 			tail1 := func() any { if alTruthy(alHead(sb)) { return []any{alSym("if"), []any{alSym("<="), iSym, inv1}, alCons(alSym("progn"), r1Body)} }; return alCons(alSym("while"), alCons([]any{alSym("<="), iSym, inv1}, r1Body)) }()
 			u2If := []any{
@@ -4484,8 +4503,7 @@ func xaAirRtSTryZeroSlowAdd(x any, env any, env2 any, fs any, assigned any, dept
 						return []any{u2, xaAirRtSJoin(fs, nth(1, r2)), nil, brk}
 					} else {
 						invSym := alSym(alCat("xa-s-inv-", alStr(depth), "-0"))
-						pow2P := ((k & alWrap((k - 1))) == 0)
-						wrapE := func() any { if alTruthy(pow2P) { return []any{alSym("+"), bExp, k} }; return []any{alSym("+"), iSym, k} }()
+						wrapE := []any{alSym("+"), iSym, k}
 						exitChk := []any{
 							alSym("if"),
 							[]any{alSym(">"), iSym, invSym},

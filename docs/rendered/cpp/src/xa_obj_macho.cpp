@@ -1646,9 +1646,13 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Pack the second 32-bit word of a Mach-O relocation_info entry.
+/// Pack the second 32-bit word of a Mach-O relocation_info entry, failing closed on 24-bit symbol/addend overflow.
 [[nodiscard]] AlVal xa_macho_reloc_word1(auto symnum, auto pcrel, auto rlen, auto ext, auto rtype) {
-  return ((symnum & int64_t{16777215}) | (al_shl((pcrel & int64_t{1}), int64_t{24}) | (al_shl((rlen & int64_t{3}), int64_t{25}) | (al_shl((ext & int64_t{1}), int64_t{27}) | al_shl((rtype & int64_t{15}), int64_t{28})))));
+  if ((symnum < int64_t{0}) || (symnum > int64_t{16777215})) {
+    throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: relocation symbol/addend out of 24-bit range: ", al_str(symnum))));
+  } else {
+    return ((symnum & int64_t{16777215}) | (al_shl((pcrel & int64_t{1}), int64_t{24}) | (al_shl((rlen & int64_t{3}), int64_t{25}) | (al_shl((ext & int64_t{1}), int64_t{27}) | al_shl((rtype & int64_t{15}), int64_t{28})))));
+  }
 }
 
 /// Validate that a signed addend fits in ARM64_RELOC_ADDEND's 24-bit signed field [-8388608, 8388607].

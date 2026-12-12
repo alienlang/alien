@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 15 structs | 89 effectful]
+// [Alien pure view (ts) | 157 fns, 15 structs | 90 effectful]
 // effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2857,6 +2857,18 @@ export namespace acr_raft {
     }
   }
 
+  /** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+  // local
+  /** @caps !actors */
+  function __acr_rt_pid_alive<M>(p: Pid<M>): boolean {
+    const _s = self();
+    if (al_eq(p, _s)) {
+      return true;
+    } else {
+      return pidp(p);
+    }
+  }
+
   /** Use a process-local reference on ACR; stock retains the router allocation protocol. */
   // local
   /** @caps !actors */
@@ -2865,17 +2877,22 @@ export namespace acr_raft {
     if ((!(r === null))) {
       return r;
     } else {
-      send(raftclusterRouter(cluster), RouterNewRef(self()));
-      const __xar_msg = recvTimeout(2000n); // recv-match
-      if (__xar_msg === null) {
+      const rt = raftclusterRouter(cluster);
+      if ((!al_truthy(__acr_rt_pid_alive(rt)))) {
         return -1n;
       } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftRefReply")) {
-          const fallback = __xar_m.ref;
-          return fallback;
+        send(rt, RouterNewRef(self()));
+        const __xar_msg = recvTimeout(2000n); // recv-match
+        if (__xar_msg === null) {
+          return -1n;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftRefReply")) {
+            const fallback = __xar_m.ref;
+            return fallback;
+          }
+          return null;
         }
-        return null;
       }
     }
   }
@@ -2905,43 +2922,74 @@ export namespace acr_raft {
     }
   }
 
-  /** Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout. */
+  /** Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors). */
   // local
   /** @caps !actors */
-  function awaitReply(ref: bigint, timeoutMs: bigint): RaftResult | null {
-    const ms = ((timeoutMs > 0n) ? timeoutMs : 0n);
-    const __xar_msg = recvTimeout(ms); // recv-match
-    if (__xar_msg === null) {
+  function awaitReply(router: Pid<RaftRouterMsg>, ref: bigint, slice: bigint, rem: bigint): RaftResult | null {
+    const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
+          const r = tail(__xar_m);
+          if ((al_truthy(fixnump(r)) && (r === ref))) {
+            return ResBool(true);
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftReply")) {
+          const r = __xar_m.ref;
+          const res = __xar_m.res;
+          if ((r === ref)) {
+            return res;
+          }
+        }
+        return null;
+      }
+    })();
+    if ((!(got === null))) {
+      return got;
+    } else if ((al_wrap((rem - w)) <= 0n)) {
       return null;
+    } else if (al_truthy(__acr_rt_pid_alive(router))) {
+      return awaitReply(router, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
     } else {
-      const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
-        const r = tail(__xar_m);
-        if ((al_truthy(fixnump(r)) && (r === ref))) {
-          return ResBool(true);
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
+          const r = tail(__xar_m);
+          if ((al_truthy(fixnump(r)) && (r === ref))) {
+            return ResBool(true);
+          }
         }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftReply")) {
-        const r = __xar_m.ref;
-        const res = __xar_m.res;
-        if ((r === ref)) {
-          return res;
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftReply")) {
+          const r = __xar_m.ref;
+          const res = __xar_m.res;
+          if ((r === ref)) {
+            return res;
+          }
         }
+        return null;
       }
-      return null;
     }
   }
 
-  /** Send one correlated control request to the router and await its typed result. */
+  /** Send one correlated control request to the router and await its typed result; fast-fails if router is dead. */
   // local
   /** @caps !actors */
   function routerCall(cluster: RaftCluster, ref: bigint, msg: RaftRouterMsg, timeoutMs: bigint): RaftResult | null {
-    if ((ref < 0n)) {
+    const rt = raftclusterRouter(cluster);
+    if (((ref < 0n) || (!al_truthy(__acr_rt_pid_alive(rt))))) {
       return null;
     } else {
       drainStale(ref);
-      send(raftclusterRouter(cluster), msg);
-      return awaitReply(ref, timeoutMs);
+      send(rt, msg);
+      return awaitReply(rt, ref, 25n, ((timeoutMs > 0n) ? timeoutMs : 0n));
     }
   }
 
@@ -2957,37 +3005,39 @@ export namespace acr_raft {
     }
   }
 
-  /**
-   * Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-   * remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
-   */
+  /** Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died. */
   // local
   /** @caps !actors */
   function clientCall(cluster: RaftCluster, target: bigint, req: RaftClientReq, budget: bigint): RaftResult | null {
-    const ref_2 = newRef(cluster);
-    if ((ref_2 < 0n)) {
+    const rt = raftclusterRouter(cluster);
+    if ((!al_truthy(__acr_rt_pid_alive(rt)))) {
       return null;
     } else {
-      drainStale(ref_2);
-      send(raftclusterRouter(cluster), RouterClient(self(), ref_2, target, req));
-      const res = awaitReply(ref_2, budget);
-      if ((res === null)) {
+      const ref_2 = newRef(cluster);
+      if ((ref_2 < 0n)) {
         return null;
-      } else if (((budget > 20n) &&
-        al_truthy((() => {
-          const __xar_m = res;
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotLeader")) {
-            return al_bool((target < 0n));
-          }
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotReady")) {
-            return true;
-          }
-          return null;
-        })()))) {
-        sleepMs(15n);
-        return clientCall(cluster, target, req, al_wrap((budget - 20n)));
       } else {
-        return res;
+        drainStale(ref_2);
+        send(rt, RouterClient(self(), ref_2, target, req));
+        const res = awaitReply(rt, ref_2, 25n, ((budget > 0n) ? budget : 0n));
+        if ((res === null)) {
+          return null;
+        } else if (((budget > 20n) &&
+          al_truthy((() => {
+            const __xar_m = res;
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotLeader")) {
+              return al_bool((target < 0n));
+            }
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResNotReady")) {
+              return true;
+            }
+            return null;
+          })()))) {
+          sleepMs(15n);
+          return clientCall(cluster, target, req, al_wrap((budget - 20n)));
+        } else {
+          return res;
+        }
       }
     }
   }
@@ -3192,15 +3242,21 @@ export namespace acr_raft {
     return rcallAs(cluster, routerleader, null, -1n, ResLeader(id), id);
   }
 
-  /** Poll for a majority-backed leader for up to timeout-ms, returning its id or -1. */
+  /** Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped. */
   /** @caps !actors */
   export function raftAwaitLeader(cluster: RaftCluster, timeoutMs: bigint): bigint {
-    const lid = raftLeader(cluster);
-    if (((lid >= 0n) || (timeoutMs <= 0n))) {
-      return lid;
+    if ((!al_truthy(__acr_rt_pid_alive(raftclusterRouter(cluster))))) {
+      return -1n;
     } else {
-      sleepMs(10n);
-      return raftAwaitLeader(cluster, al_wrap((timeoutMs - 10n)));
+      const lid = raftLeader(cluster);
+      if (((lid >= 0n) ||
+        (timeoutMs <= 0n) ||
+        (!al_truthy(__acr_rt_pid_alive(raftclusterRouter(cluster)))))) {
+        return lid;
+      } else {
+        sleepMs(10n);
+        return raftAwaitLeader(cluster, al_wrap((timeoutMs - 10n)));
+      }
     }
   }
 
@@ -3216,10 +3272,55 @@ export namespace acr_raft {
     return resultBool(rcall(cluster, routersnapshot));
   }
 
-  /** Stop the router and every replica actor. */
+  /** Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once. */
   /** @caps !actors */
   export function raftClusterStop(cluster: RaftCluster): boolean {
-    return resultBool(rcall(cluster, routerstop));
+    const rt = raftclusterRouter(cluster);
+    if ((!al_truthy(__acr_rt_pid_alive(rt)))) {
+      return null;
+    } else {
+      const ref_2 = newRef(cluster);
+      if ((ref_2 < 0n)) {
+        return null;
+      } else {
+        drainStale(ref_2);
+        monitor(rt);
+        send(rt, RouterStop(self(), ref_2));
+        const __xar_msg = recvTimeout(2000n); // recv-match
+        if (__xar_msg === null) {
+          return null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RaftReply")) {
+            const r = __xar_m.ref;
+            const res = __xar_m.res;
+            if ((r === ref_2)) {
+              {
+                const __xar_msg_2 = recvTimeout(2000n); // recv-match
+                if (__xar_msg_2 === null) {
+                  null;
+                } else {
+                  const __xar_m_2 = __xar_msg_2[1];
+                  if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                    ((p) => al_equal(p, rt))(head(tail(__xar_m_2))))) {
+                    const p = head(tail(__xar_m_2));
+                    true;
+                  }
+                }
+              }
+              return resultBool(res);
+            }
+          }
+          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+            const p = head(tail(__xar_m));
+            if (al_equal(p, rt)) {
+              return null;
+            }
+          }
+          return null;
+        }
+      }
+    }
   }
 
 }

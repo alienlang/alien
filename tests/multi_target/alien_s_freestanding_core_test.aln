@@ -518,7 +518,15 @@
         "    (return i)))\n"
         "(def cmov_sf_neg ((s (slice u8)) (y i64)) -> i64\n"
         "  (let* ((w i64 (load-u64 s 0)) (f i64 (if (!= w 0) 1 0)) (m i64 (- 0 y)))\n"
-        "    (return (if (> f 0) m y))))\n"))
+        "    (return (if (> f 0) m y))))\n"
+        "(def multi_step_wrap ((s (slice u8))) -> i64\n"
+        "  (if (< (len s) 16) (return 0))\n"
+        "  (let* ((bound i64 (- (len s) 8)) (i i64 0) (acc i64 0))\n"
+        "    (while (<= (+ i 8) bound)\n"
+        "      (set! acc (bit-xor acc (load-u64 s i)))\n"
+        "      (set! i (+ i 8))\n"
+        "      (if (> i 8) (set! i (+ i 8))))\n"
+        "    (return acc)))\n"))
     (write-file isa-f
       (cat
         "(def isa_scan ((s (slice u8)) (port i64)) -> i64\n"
@@ -578,13 +586,104 @@
                "  uint8_t posw[8] = {1,0,0,0,0,0,0,0};\n"
                "  uint8_t zrw[8]  = {0,0,0,0,0,0,0,0};\n"
                "  if (cmov_sf_neg(negw, 8, 5) != -5 || cmov_sf_neg(posw, 8, 5) != -5 || cmov_sf_neg(zrw, 8, 5) != 5) return 24;\n"
+               "  uint8_t mb[40]; for (int i = 0; i < 40; i++) mb[i] = (uint8_t)(i + 1);\n"
+               "  uint64_t w0 = 0, w1 = 0, w3 = 0;\n"
+               "  memcpy(&w0, mb + 0, 8); memcpy(&w1, mb + 8, 8); memcpy(&w3, mb + 24, 8);\n"
+               "  if (multi_step_wrap(mb, 40) != (int64_t)(w0 ^ w1 ^ w3)) return 25;\n"
                "  return 0;\n}\n"))
+        (let* ((mtxt (read-file o2-m))
+               (mpos (string-find mtxt "xfn:multi_step_wrap" 0)))
+          (fs-check "R1 Sol-M1: multi_step_wrap retains i+8 wrap rt_prim_oob trap in -O2 MIR"
+            (and (fx>= mpos 0) (fx>= (string-find mtxt "rt_prim_oob" mpos) 0))))
         (fs-check "R1 H1/M1 C99 -O1 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
         (fs-check "R1 H1/M1 C99 -O2 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))
         (fs-check "R1 H1: inv_m(INT64_MIN..INT64_MIN+7) == -1 at -O1" (fx= (at (sys-exec (list e1) "") 0) 0))
         (fs-check "R1 H1: inv_m(INT64_MIN..INT64_MIN+7) == -1 at -O2" (fx= (at (sys-exec (list e2) "") 0) 0))
         (fs-check "R1 M1: put! executes (g_dst[0]==7) before OOB trap at -O1" (fx= (at (sys-exec (list e1 "m1") "") 0) 42))
         (fs-check "R1 M1: put! executes (g_dst[0]==7) before OOB trap at -O2" (fx= (at (sys-exec (list e2 "m1") "") 0) 42))))))
+
+;; Regressions for imm64 hoist preheader SSA dominance (`pre == 0` and `pre != 0` with `call-leaf`),
+;; `alien-ir-verify` entry-label handling for `*_ret`/`*_body` names, and `put!` const-unroll parity.
+(def- fs-test-r1-hoist-and-irv-regs ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/r1_hoist_irv"))
+         (src-f (cat d "/hoist_irv.aln"))
+         (o1-o (cat d "/h_o1.o"))
+         (o2-o (cat d "/h_o2.o"))
+         (o2-h (cat d "/hoist_irv.h"))
+         (o2-m (cat d "/h_o2.mir"))
+         (a64-o (cat d "/h_a64_o2.o"))
+         (a64-m (cat d "/h_a64_o2.mir"))
+         (gcc (sh/which "gcc")))
+    (sh/mkdir-p d)
+    (write-file src-f
+      (cat
+        "(def hlp_add ((x i64)) -> i64 (return (+ x 7)))\n"
+        "(def check_imm64_ret ((s (slice u8)) (a i64)) -> i64\n"
+        "  (let* ((n i64 (len s)) (i i64 0)\n"
+        "         (acc i64 (bit-xor a 72340172838076673))\n"
+        "         (tv i64 (call-leaf hlp_add acc))\n"
+        "         (b i64 (bit-xor tv 72340172838076673))\n"
+        "         (c i64 (+ b 72340172838076673)))\n"
+        "    (set! acc (+ acc c))\n"
+        "    (while (< i n)\n"
+        "      (set! acc (+ acc (at s i)))\n"
+        "      (if (= acc 72340172838076673) (break))\n"
+        "      (if (< acc -9187201950435737472) (set! acc (+ acc 1)))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def check_scan_body ((s (slice u8)) (a i64) (flag i64)) -> i64\n"
+        "  (let* ((n i64 (len s)) (acc i64 0) (i i64 0))\n"
+        "    (if (!= flag 0)\n"
+        "      (progn\n"
+        "        (set! acc (bit-xor a 72340172838076673))\n"
+        "        (let* ((tv i64 (call-leaf hlp_add acc))\n"
+        "               (b i64 (bit-xor tv 72340172838076673))\n"
+        "               (c i64 (+ b 72340172838076673)))\n"
+        "          (set! acc (+ acc c)))\n"
+        "        (while (< i n)\n"
+        "          (set! acc (+ acc (at s i)))\n"
+        "          (if (= acc 72340172838076673) (break))\n"
+        "          (if (< acc -9187201950435737472) (set! acc (+ acc 1)))\n"
+        "          (set! i (+ i 1)))))\n"
+        "    (return acc)))\n"
+        "(def unroll_put_body ((d (slice u8 mut)) (v i64)) -> i64\n"
+        "  (let ((i i64 0))\n"
+        "    (if (>= (len d) 4)\n"
+        "      (while (< i 4)\n"
+        "        (put! d i (bit-and (+ v i) 255))\n"
+        "        (set! i (+ i 1))))\n"
+        "    (return i)))\n"))
+    (fs-expect-ok comp "R1 hoist/irv: x86-64-none -O1"
+      (list "--target" "x86-64-none" "-O1" "--file" src-f "--out-obj" o1-o "--emit-header" o2-h))
+    (fs-expect-ok comp "R1 hoist/irv: x86-64-none -O2 (pre==0 & pre!=0 imm64 hoist)"
+      (list "--target" "x86-64-none" "-O2" "--file" src-f "--out-obj" o2-o "--emit-mir" o2-m))
+    (fs-verify-mir irv "x86-64" o2-m "R1 hoist/irv: x86-64 -O2 MIR (*_ret/*_body entry labels)")
+    (fs-expect-ok comp "R1 hoist/irv: aarch64-none -O2 (pre==0 & pre!=0 imm64 hoist)"
+      (list "--target" "aarch64-none" "-O2" "--file" src-f "--out-obj" a64-o "--emit-mir" a64-m))
+    (fs-verify-mir irv "aarch64" a64-m "R1 hoist/irv: aarch64 -O2 MIR (*_ret/*_body entry labels)")
+    (if (not (stringp gcc))
+      (progn (print "[SKIP] R1 hoist/irv live C99 check: gcc not found") t)
+      (let ((csrc (cat d "/chk.c"))
+            (e1 (cat d "/e1"))
+            (e2 (cat d "/e2")))
+        (write-file csrc
+          (cat "#include <stdint.h>\n#include <stdio.h>\n#include \"hoist_irv.h\"\n"
+               "int main(void) {\n"
+               "  uint8_t s[8] = {1,2,3,4,5,6,7,8}, dst[8] = {0};\n"
+               "  int64_t r1 = check_imm64_ret(s, 8, 123456789LL);\n"
+               "  int64_t r2 = check_scan_body(s, 8, 123456789LL, 1);\n"
+               "  int64_t r3 = check_scan_body(s, 8, 123456789LL, 0);\n"
+               "  int64_t r4 = unroll_put_body(dst, 8, 10);\n"
+               "  if (r1 != r2 || r3 != 0 || r4 != 4) return 1;\n"
+               "  if (dst[0] != 10 || dst[1] != 11 || dst[2] != 12 || dst[3] != 13) return 2;\n"
+               "  printf(\"%lld\\n\", (long long)r1);\n"
+               "  return 0;\n}\n"))
+        (fs-check "R1 hoist/irv C99 -O1 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
+        (fs-check "R1 hoist/irv C99 -O2 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))
+        (let ((p1 (sys-exec (list e1) ""))
+              (p2 (sys-exec (list e2) "")))
+          (fs-check "R1 hoist/irv C99 -O1 == -O2 live parity"
+            (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) (at p2 1)))))))))
 
 ;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
 (def xa-cli-main () (!io !fs !exec !try)
@@ -600,6 +699,7 @@
     (fs-test-live-c comp dir mod1)
     (fs-test-r1-o2-soundness comp irv dir)
     (fs-test-r1-adversarial-regs comp irv dir)
+    (fs-test-r1-hoist-and-irv-regs comp irv dir)
     (sh/rm-rf dir)
     (print "[OK] Wave 1 freestanding core test suite passed!")
     0))

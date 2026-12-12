@@ -178,7 +178,8 @@
   ;; Transactional batch ingest from a packed JS linear-memory buffer: builds DbSnap + B+Tree idx_code in one pass.
   ;; Returns row count when thresh < 0, or builds ColSegment and returns filtered SUM(balance >= thresh) when thresh >= 0.
   (def alndb-wasm-put-batch ((buf str) (n-rows i64) (thresh i64)) -> i64
-    (acct/batch-result (acct/load-packed-rows buf n-rows) thresh))
+    (with-arena
+      (acct/batch-result (acct/load-packed-rows buf n-rows) thresh)))
 
   (export-c "alndb_put_batch" alndb-wasm-put-batch ((buf c-str) (n_rows i64) (thresh i64)) -> i64)
 

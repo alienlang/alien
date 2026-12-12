@@ -345,10 +345,15 @@
                  (store i64 (i64->ptr act) 56 0)
                  ,(xa-acr-cl-push-pub-form 'cur_w 'act nil)
                  (store-rel i64 (i64->ptr mlk) 0 0)
-                 (if (or (<= cdep1 1) (== (and (+ cdep1 1) 255) 0)
-                         (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
-                         (<= (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256))
-                   (call-void "rt_acr_wake_sleeping_peer" cur_w))
+                 ;; Short local mail bursts need one rescue prober, not a wake at every two-entry depth.
+                 ;; Publish before checking for that prober, whose exit scan also checks the deque.
+                 (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0)
+                          (> (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 1))
+                   (progn
+                     (fence)
+                     (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0)
+                              (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
+                       (call-void "rt_acr_signal_sleeping_peer" cur_w))))
                  (ret 1)))))))))
 
 ;; Assemble the mailbox delivery routine without introducing runtime calls.
@@ -994,11 +999,11 @@
 
 ;; Build the idle recheck and sleep path.
 (def- xa-acr-rt-sched-worker-idle ()
-  ;; Unified Dekker sleep (smode=2 integrated epoll_pwait, smode=1 futex_wait):
-  ;; flushes batched TC-attached delta, publishes w+176 = smode, rechecks local runq, Chase-Lev deque, shard waiters,
-  ;; stealable peers, busy peer shards, bounds timeout for backlog/linger/busy-peers, and reclaims idle slabs.
+  ;; Publish the futex or reactor wait mode, then recheck work and bound the wait before reclaiming idle slabs.
   `(if (== act 0)
     (let ((wseq_s i64 (load-acq i64 (i64->ptr w) 32)) (smode i64 1))
+      ;; Mark the idle transition before publishing intent: even an aborted wait may consume a peer wake.
+      (set! ran 0)
       (impl (acr-no-reactor (progn)) (portable
         (if (and (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
           (set! smode 2))))
@@ -1082,10 +1087,8 @@
                 (let ((pdl i64 (load i64 (i64->ptr pdl_i) 0)))
                   (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
                     (set! min_dl pdl)))))
-              ;; Heading for an unbounded sleep: leave the probing role only now, already counted as a sleeper
-              ;; (a handoff producer never sees this worker in neither count), then read every peer's runnext
-              ;; under its lock, since a runnext handoff samples both counts without a fence
-              ;; (rt_acr_peer_runnext_locked).
+              ;; Heading for an unbounded sleep: register as a sleeper before leaving the probing role.
+              ;; Then acquire-read peer work, paired with producers' publication and StoreLoad barriers.
               (if (and (== short 0) (== watch 0) (!= cand 0))
                 (progn
                   (if (!= probing 0)
@@ -1114,7 +1117,6 @@
                   ;; Bound idle sleep by the earliest deferred hysteresis trim (msg, old-gen, nursery, slab, capture).
                   (let ((td i64 (call "rt_acr_all_trim_due")))
                     (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
-              (set! ran 0)
               ,(xa-acr-rt-sched-worker-sleep))))))))
 
 ;; Build the YIELD_PARK / YIELD_PARK_RECV commit, TC/stack detachment, and Dekker lane recheck.
@@ -1325,8 +1327,8 @@
             ;; 1 while this idle worker is counted in acr_idle_nappers (from its first nap until it runs an actor or
             ;; sleeps without bound).
             (probing i64 0)
-            ;; 1 once this worker has run an actor since it last slept: only then is a burst of follow-up work likely
-            ;; enough to be worth the adaptive spin (a worker back from a nap or an idle wake just probes and naps).
+            ;; 1 once this worker has run an actor since it last entered the idle path; also triggers the wake
+            ;; pass-on scan when dispatching from idle (only after running is a burst worth the adaptive spin).
             (ran i64 0)
             ;; 1 when the preceding park/yield kept w.lock held directly into the next selection pass.
             (w_locked i64 0))
@@ -1354,17 +1356,16 @@
               (set! act (call "rt_acr_try_steal" w 0)))
             ,(xa-acr-rt-sched-worker-spin)
             ,(xa-acr-rt-sched-worker-idle)
-            (set! ran 1)
-            ;; Leaving the probing role to run an actor. If no other idle worker probes while some peer sleeps without
-            ;; bound, read every peer's runnext under its lock and wake one sleeper if any is occupied, so a runnext
-            ;; handoff that saw this worker probing cannot be stranded behind a blocked owner.
-            (if (!= probing 0)
-              (progn
+            ;; Dispatching from idle can consume a rescue wake without probing (e.g. a ready timer or I/O).
+            ;; Like the last napper, pass on the wake if peer work remains and nobody will recheck it.
+            (if (or (== ran 0) (!= probing 0))
+              (let* ((np ptr (i64->ptr (sym-addr "acr_idle_nappers")))
+                     (left i64 (if (!= probing 0) (- (xadd i64 np 0 -1) 1) (load-acq i64 np 0))))
                 (set! probing 0)
-                (if (and (== (xadd i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0 -1) 1)
-                         (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+                (if (and (== left 0) (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
                          (!= (call "rt_acr_peer_runnext_locked" w) 0))
                   (call-void "rt_acr_signal_sleeping_peer" w))))
+            (set! ran 1)
             ;; A detached receiver (or a static-closure actor before its first run) has no published TC.
             ;; Restore before release-publishing. force_exit reads with acquire under mbox_lock, which also
             ;; serializes unlinking/recycling. Attaching replaces only a null link, not a live TC.

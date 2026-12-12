@@ -3851,13 +3851,14 @@ private fun xaBeA64LowerInstOpLow(ins: Any?, ipos: Any?, ctx: Any?, st: Any?, op
                     val opF = nth(2L, args)
                     val dg = xaBeA64OpGprId(d0Xloc)
                     val dx = xaBeA64OpFprId(d0Xloc)
-                    val kt = if (dg >= 0L) xaBeA64SelArmKind(opT, locMap, vmap, fr) else null
-                    val kf = if (dg >= 0L) xaBeA64SelArmKind(opF, locMap, vmap, fr) else null
+                    val gprOk = !(xaBeA64RepFpSimdP(xaAirRaNormRep(d0Ty)) != null)
+                    val kt = if (gprOk != null) xaBeA64SelArmKind(opT, locMap, vmap, fr) else null
+                    val kf = if (gprOk != null) xaBeA64SelArmKind(opF, locMap, vmap, fr) else null
                     when {
                         opT == opF -> {
                             return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, null, dataMap, st)
                         }
-                        (dg >= 0L && !(xaAirVFloatTypeP(d0Ty) != null) && !(kt.first == "mem" && kf.first == "mem")) -> {
+                        (gprOk != null && !(kt.first == "mem" && kf.first == "mem")) -> {
                             val cg = if (xaAirVOpTag(opC) == "var") xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) else -1L
                             val st1 = run {
                                 if (cg >= 0L) {
@@ -3868,7 +3869,13 @@ private fun xaBeA64LowerInstOpLow(ins: Any?, ipos: Any?, ctx: Any?, st: Any?, op
                                     xaBeA64Emit(listOf("cmp-i", 16L, 0L), __th_2)
                                 }
                             }
-                            return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+                            val rD = if (dg >= 0L) dg else 16L
+                            val st2 = xaBeA64EmitSelectCsel(rD, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+                            if (dg >= 0L) {
+                                return st2
+                            } else {
+                                return xaBeA64StoreGpr(d0Xloc, 16L, st2)
+                            }
                         }
                         (dx >= 0L && d0Ty.toString() == "f64") -> {
                             val cg = if (xaAirVOpTag(opC) == "var") xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) else -1L

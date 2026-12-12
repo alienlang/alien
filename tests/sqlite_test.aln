@@ -817,10 +817,49 @@
     (and (check "R58 Bug4 GENERATED type words keep REAL affinity" ok-ddl)
          (check "R58 Bug4 GENERATED REAL schema shape real-affinity flags" ok-sc))))
 
+;; Appends n 2-byte big-endian cell pointers pointing to 5-byte cells packed at the end of a 65,536-byte leaf page.
+(def- leaf-ptrs-5k ((i i64) (n i64) (cbase i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((p (fx+ cbase (fx* i 5))))
+      (leaf-ptrs-5k (fx+ i 1) n cbase (strbuf-push-byte! (strbuf-push-byte! sb (fxshr p 8)) (fxand p 255))))))
+
+;; Appends n 5-byte leaf table cells: payload_len=2, rowid=i+1 (2-byte varint), record=(hdr=2, st=9 -> int 1).
+(def- leaf-cells-5k ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((rid (fx+ i 1))
+           (b0 (fxor 128 (fxshr rid 7)))
+           (b1 (fxand rid 127)))
+      (leaf-cells-5k (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 2) b0) b1) 2) 9)))))
+
+;; Builds a 2-page 65,536-byte-page SQLite DB whose table w holds n=5,000 rows on page 2 (O(1)-stack B-tree regression).
+(def- leaf-5k-db ((fx str) (n i64)) -> str
+  (let* ((base (schema-db fx "CREATE TABLE w(a INT)"))
+         (p1 (sub base 0 65536))
+         (cbase (fx- 65536 (fx* n 5)))
+         (hdr (cat (bytes-byte 13) (bytes-byte 0) (bytes-byte 0)
+                   (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))
+                   (bytes-byte (fxshr cbase 8)) (bytes-byte (fxand cbase 255)) (bytes-byte 0)))
+         (ptrs (leaf-ptrs-5k 0 n cbase (strbuf-new (fx* n 2))))
+         (pad (rep 0 (fx- cbase (fx+ 8 (fx* n 2))) (strbuf-new 64)))
+         (cells (leaf-cells-5k 0 n (strbuf-new (fx* n 5)))))
+    (cat p1 hdr ptrs pad cells)))
+
+;; Verifies scanning 5,000 rows from a table B-tree runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-leaf-5k-stack ((fx str)) -> bool
+  (let ((ok (match (sq/sqlite-open (leaf-5k-db fx 5000))
+              ((res/Err _) nil)
+              ((res/Ok db)
+               (match (sq/sqlite-scan-table db "w")
+                 ((res/Err _) nil)
+                 ((res/Ok rs) (fx= (len rs) 5000)))))))
+    (check "5000-row table B-tree scan stays O(1) stack" ok)))
+
 ;; Runs every group; prints nothing (the result marker is the return value).
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
-           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx))
+           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx)
+           (test-leaf-5k-stack fx))
     "ALL_TESTS_PASSED sqlite"
     "FAIL sqlite"))

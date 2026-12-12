@@ -944,38 +944,42 @@
                    (t 0)))
                (st-ok (if (sixlofragslot-stateless-ok slot) 1 0))
                (u-el (if (sixlofragslot-udp-csum-elided slot) 1 0)))
-          (if (not (wla/os-wl-6lo-frag-ok 0 scount dgram-size frag-off flen 0 ov st-ok u-el
-                                          now-ms exp-ms rfkill quarantined))
-            (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAGN")
-            (let* ((chunks2 (if in-order
-                              (cons (cons (cons frag-off frag-end) raw-payload) chunks)
-                              (insert-chunk-desc chunks frag-off frag-end raw-payload)))
-                   (cov2 (fx+ (sixlofragslot-total-covered slot) flen)))
-              (if (fx= cov2 dgram-size)
-                (match (assemble-chunks (reverse chunks2) 0 dgram-size (strbuf-new dgram-size))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok pkt)
-                   (match (validate-completed-ipv6 pkt dgram-size peer)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok ok-pkt)
-                      (let ((tbl-done (make-sixloreasmtable
-                                        (remove-slot slots ifc-id rf-ep ifc-ep peer-ext dst-ext
-                                                     key-ep dgram-tag dgram-size)
-                                        rf-ep ifc-ep)))
-                        (res/Ok (cons tbl-done ok-pkt)))))))
-                (let* ((slot2 (make-sixlofragslot
-                                (sixlofragslot-key slot) (sixlofragslot-ifc-id slot)
-                                (sixlofragslot-rf-ep slot) (sixlofragslot-ifc-ep slot)
-                                (sixlofragslot-peer-ext slot) (sixlofragslot-dst-ext slot)
-                                (sixlofragslot-key-epoch slot) (sixlofragslot-dgram-tag slot)
-                                (sixlofragslot-dgram-size slot) (sixlofragslot-created-ms slot)
-                                (sixlofragslot-stateless-ok slot) (sixlofragslot-udp-csum-elided slot)
-                                nil chunks2 cov2))
-                       (tbl2 (make-sixloreasmtable
-                               (replace-slot slots slot2 ifc-id rf-ep ifc-ep peer-ext dst-ext
-                                             key-ep dgram-tag dgram-size)
-                               rf-ep ifc-ep)))
-                  (res/Ok (cons tbl2 nil))))))))))
+          (cond
+            ((not (wla/os-wl-6lo-frag-ok 0 scount dgram-size frag-off flen 0 ov st-ok u-el
+                                         now-ms exp-ms rfkill quarantined))
+             (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAGN"))
+            ((and (fx< frag-end dgram-size) (not (fx= (fxand flen 7) 0)))
+             (res/Err "ERR_NET_PROTO: non-final FRAGN payload length must be 8-byte aligned"))
+            (t
+             (let* ((chunks2 (if in-order
+                               (cons (cons (cons frag-off frag-end) raw-payload) chunks)
+                               (insert-chunk-desc chunks frag-off frag-end raw-payload)))
+                    (cov2 (fx+ (sixlofragslot-total-covered slot) flen)))
+               (if (fx= cov2 dgram-size)
+                 (match (assemble-chunks (reverse chunks2) 0 dgram-size (strbuf-new dgram-size))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pkt)
+                    (match (validate-completed-ipv6 pkt dgram-size peer)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok ok-pkt)
+                       (let ((tbl-done (make-sixloreasmtable
+                                         (remove-slot slots ifc-id rf-ep ifc-ep peer-ext dst-ext
+                                                      key-ep dgram-tag dgram-size)
+                                         rf-ep ifc-ep)))
+                         (res/Ok (cons tbl-done ok-pkt)))))))
+                 (let* ((slot2 (make-sixlofragslot
+                                 (sixlofragslot-key slot) (sixlofragslot-ifc-id slot)
+                                 (sixlofragslot-rf-ep slot) (sixlofragslot-ifc-ep slot)
+                                 (sixlofragslot-peer-ext slot) (sixlofragslot-dst-ext slot)
+                                 (sixlofragslot-key-epoch slot) (sixlofragslot-dgram-tag slot)
+                                 (sixlofragslot-dgram-size slot) (sixlofragslot-created-ms slot)
+                                 (sixlofragslot-stateless-ok slot) (sixlofragslot-udp-csum-elided slot)
+                                 nil chunks2 cov2))
+                        (tbl2 (make-sixloreasmtable
+                                (replace-slot slots slot2 ifc-id rf-ep ifc-ep peer-ext dst-ext
+                                              key-ep dgram-tag dgram-size)
+                                rf-ep ifc-ep)))
+                   (res/Ok (cons tbl2 nil)))))))))))
 
   ;; Ingest an unfragmented IPHC (011xxxxx) frame directly and validate completed IPv6 invariants.
   (def- ingest-unfrag-iphc ((tbl SixLoReasmTable) (peer WpanPeerConfig) (dst-ext str)
@@ -1223,6 +1227,7 @@
                           (nr (fxshr m32 24))
                           (max-end (u8-vec-u16-at tbl (fx+ b 1376))))
                      (if (or (fx<= clen 0) (fx> end dsize) (fx>= nr 16)
+                             (and (fx< end dsize) (not (fx= (fxand clen 7) 0)))
                              (and (fx< start max-end) (tbl-buf-ov-loop tbl (fx+ b 1296) 0 nr start end)))
                        (u8-vec-set-u16 tbl 5632 65535)
                        (let ((cov2 (fx+ (fxand m32 65535) clen)))
@@ -1303,7 +1308,8 @@
             (let* ((start (fxshl (u8-vec-ref fpack (fx+ foff 4)) 3))
                    (end (fx+ start clen)))
               (cond
-                ((or (not (fx= start cov)) (fx> end dsize) (fx>= k 16))
+                ((or (not (fx= start cov)) (fx> end dsize) (fx>= k 16)
+                     (and (fx< end dsize) (not (fx= (fxand clen 7) 0))))
                  (u8-vec-set-u32 tbl 5634 (fxor (fxor k 128) (fxor (fxshl k 8) (fxshl cov 16)))))
                 ((fx= end dsize)
                  (u8-vec-copy (u8-vec-set-u32 tbl 5632 dsize) (fx+ 5640 start) fpack (fx+ foff 5) clen))

@@ -1,0 +1,41 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/bpk_lab/build_bpk_lab.aln -- Build self-contained zero-import Wasm32 BPK Inspector bundle.
+;;;
+;;; Compiles examples/alien_os/bpk_wasm.aln (--target wasm32-web --lib -O2 --wasm-compact --wasm-strip)
+;;; into --out-dir (default build/bpk-lab) alongside index.html and bpk_lab.mjs so the inspector can be
+;;; served directly over any static HTTP server with zero external dependencies.
+
+(import sh :as sh)
+
+;; Parse optional --out-dir DIR argument; returns path or "" on usage error.
+(def- parse-out-dir ((args (list str))) -> str
+  (cond
+    ((null args) "build/bpk-lab")
+    ((and (equal (car args) "--out-dir") (pairp (cdr args)) (null (cdr (cdr args)))) (car (cdr args)))
+    (t "")))
+
+;; Build bpk_wasm.wasm and copy web assets into out-dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out-dir (parse-out-dir (cdr (sys-argv))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0)))
+    (if (fx= (len out-dir) 0)
+      (progn (print-err "usage: build_bpk_lab.aln [--out-dir DIR]") 2)
+      (let* ((_mk (sh/mkdir-p out-dir))
+             (wasm-out (sh/path-join out-dir "bpk_wasm.wasm"))
+             (rc (at (sh/exec-cmd (list (sh/path-join root "build/alien")
+                                        "--target" "wasm32-web" "--lib" "-O2"
+                                        "--wasm-compact" "--wasm-strip"
+                                        "--lib-dir" (sh/path-join root "lib")
+                                        "--file" (sh/path-join root "examples/alien_os/bpk_wasm.aln")
+                                        "--out-obj" wasm-out) "") 0)))
+        (if (not (fx= rc 0))
+          (progn (print-err "[FAIL] build_bpk_lab: wasm32 compile of bpk_wasm.aln failed") 1)
+          (progn
+            (write-file (sh/path-join out-dir "index.html")
+                        (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/index.html")))
+            (write-file (sh/path-join out-dir "bpk_lab.mjs")
+                        (read-file (sh/path-join root "examples/alien_os/bpk_lab/web/bpk_lab.mjs")))
+            (print (cat "[OK] built zero-import Wasm32 BPK Inspector in " out-dir
+                        " (bpk_wasm.wasm=" (str (len (read-file wasm-out))) " B)\n"))
+            0))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 86 fns, 8 structs | 29 effectful]
+// [Alien pure view (cpp) | 89 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 
 #include <any>
@@ -375,6 +375,21 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -497,6 +512,7 @@ inline int64_t al_sys_time_ns() { return 0; }
 inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
+inline AlVal al_monitor(const AlVal&) { return nullptr; }
 template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};
 template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};
 template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };
@@ -2002,6 +2018,146 @@ struct SwimState;
   }
 }
 
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
+/// Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+// local
+// effects: !actors
+[[nodiscard]] std::optional<SwimReply> swim_await_reply(SwimPid node, int64_t slice, int64_t rem) {
+  const auto w = ((rem < slice) ? rem : slice);
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return nullptr;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          return SwimOk{from};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimRejected>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto why = xar_v->reason;
+        if (al_equal(from, node)) {
+          return SwimRejected{from, why};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimMembersAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto ms = xar_v->members;
+        if (al_equal(from, node)) {
+          return SwimMembersAns{from, ms};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimAliveAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto ids = xar_v->alive;
+        if (al_equal(from, node)) {
+          return SwimAliveAns{from, ids};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimStateAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto v = xar_v->val;
+        if (al_equal(from, node)) {
+          return SwimStateAns{from, v};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimStopped>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          return SwimStopped{from};
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (!al_is_null(got)) {
+    return got;
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return std::nullopt;
+  } else if (_x_acr_rt_pid_alive(node)) {
+    return swim_await_reply(
+      node,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return std::nullopt;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          return SwimOk{from};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimRejected>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto why = xar_v->reason;
+        if (al_equal(from, node)) {
+          return SwimRejected{from, why};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimMembersAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto ms = xar_v->members;
+        if (al_equal(from, node)) {
+          return SwimMembersAns{from, ms};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimAliveAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto ids = xar_v->alive;
+        if (al_equal(from, node)) {
+          return SwimAliveAns{from, ids};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimStateAns>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto v = xar_v->val;
+        if (al_equal(from, node)) {
+          return SwimStateAns{from, v};
+        }
+      }
+      if (const auto* xar_v = al_get_if<SwimStopped>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          return SwimStopped{from};
+        }
+      }
+      return std::nullopt;
+    }
+  }
+}
+
+/// Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+// local
+// effects: !actors
+[[nodiscard]] std::optional<SwimReply> swim_rpc(SwimPid node, SwimMsg msg) {
+  if (!_x_acr_rt_pid_alive(node)) {
+    return std::nullopt;
+  } else {
+    (void)(al_send(node, msg));
+    return swim_await_reply(node, int64_t{25}, int64_t{5000});
+  }
+}
+
 /// Start a new SWIM node actor with custom SwimConfig timings.
 // effects: (!io !actors)
 [[nodiscard]] SwimPid swim_start_opts(std::string id, SwimConfig cfg) {
@@ -2019,18 +2175,14 @@ struct SwimState;
 /// Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement).
 // effects: !actors
 [[nodiscard]] bool swim_join(SwimPid node, SwimPid seed) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimJoinReq{seed, me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimJoinReq{seed, al_self()});
+  if (al_is_null(rep)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, node)) {
-        return true;
-      }
+      (void)xar_v;
+      return true;
     }
     return false;
   }
@@ -2039,19 +2191,14 @@ struct SwimState;
 /// Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
 // effects: !actors
 [[nodiscard]] std::vector<SwimMember> swim_members(SwimPid node) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimMembersReq{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimMembersReq{al_self()});
+  if (al_is_null(rep)) {
     return {};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimMembersAns>(xar_m)) {
-      const auto from = xar_v->from;
       const auto ms = xar_v->members;
-      if (al_equal(from, node)) {
-        return ms;
-      }
+      return ms;
     }
     return {};
   }
@@ -2060,19 +2207,14 @@ struct SwimState;
 /// Query the ids of all members currently considered ALIVE by node.
 // effects: !actors
 [[nodiscard]] std::vector<std::string> swim_alive_members(SwimPid node) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimAliveReq{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimAliveReq{al_self()});
+  if (al_is_null(rep)) {
     return {};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimAliveAns>(xar_m)) {
-      const auto from = xar_v->from;
       const auto ids = xar_v->alive;
-      if (al_equal(from, node)) {
-        return ids;
-      }
+      return ids;
     }
     return {};
   }
@@ -2082,25 +2224,14 @@ struct SwimState;
 /// different CRDT variant (the update is rejected) or the node does not answer.
 // effects: !actors
 [[nodiscard]] bool swim_gossip_state(SwimPid node, std::string key, crdt::Crdtval val) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimUpdateCrdt{key, val, me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimUpdateCrdt{key, val, al_self()});
+  if (al_is_null(rep)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, node)) {
-        return true;
-      }
-    }
-    if (const auto* xar_v = al_get_if<SwimRejected>(xar_m)) {
-      const auto from = xar_v->from;
-      [[maybe_unused]] const auto why = xar_v->reason;
-      if (al_equal(from, node)) {
-        return false;
-      }
+      (void)xar_v;
+      return true;
     }
     return false;
   }
@@ -2109,19 +2240,14 @@ struct SwimState;
 /// Retrieve the current merged CRDT value for key on node, or nil if absent.
 // effects: !actors
 [[nodiscard]] std::optional<crdt::Crdtval> swim_get_state(SwimPid node, std::string key) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimGetCrdt{key, me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimGetCrdt{key, al_self()});
+  if (al_is_null(rep)) {
     return std::nullopt;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimStateAns>(xar_m)) {
-      const auto from = xar_v->from;
       const auto v = xar_v->val;
-      if (al_equal(from, node)) {
-        return v;
-      }
+      return v;
     }
     return std::nullopt;
   }
@@ -2130,60 +2256,122 @@ struct SwimState;
 /// Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
 // effects: !actors
 [[nodiscard]] bool swim_inject_suspect(SwimPid node, std::string target_id, int64_t incarnation) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimInjectSuspect{target_id, incarnation, me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto rep = swim_rpc(node, SwimInjectSuspect{target_id, incarnation, al_self()});
+  if (al_is_null(rep)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
+    const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, node)) {
-        return true;
-      }
+      (void)xar_v;
+      return true;
     }
     return false;
   }
 }
 
-/// Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+/// Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
 // effects: !actors
 [[nodiscard]] bool swim_crash_node(SwimPid node) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimCrash{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  if (!_x_acr_rt_pid_alive(node)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, node)) {
-        return true;
+    const auto me = al_self();
+    (void)(al_monitor(node));
+    (void)(al_send(node, SwimCrash{me}));
+    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<SwimOk>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          {
+            const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+            if (al_is_null(xar_msg_2)) {
+              (void)(nullptr);
+            } else {
+              const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+              bool xar_mdone = false;
+              if (!xar_mdone && ((al_is_pair(xar_m_2) &&
+                al_eq(al_head(xar_m_2), al_sym("down")) &&
+                (al_is_pair(al_tail(xar_m_2)) &&
+                  (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                const auto p = al_head(al_tail(xar_m_2));
+                if (al_equal(p, node)) {
+                  xar_mdone = true;
+                  (void)(true);
+                }
+              }
+            }
+          }
+          return true;
+        }
       }
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, node)) {
+          return false;
+        }
+      }
+      return false;
     }
-    return false;
   }
 }
 
-/// Gracefully shut down a SWIM node actor and wait for confirmation.
+/// Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
 // effects: !actors
 [[nodiscard]] bool swim_stop(SwimPid node) {
-  const auto me = al_self();
-  (void)(al_send(node, SwimStop{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  if (!_x_acr_rt_pid_alive(node)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<SwimStopped>(xar_m)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, node)) {
-        return true;
+    const auto me = al_self();
+    (void)(al_monitor(node));
+    (void)(al_send(node, SwimStop{me}));
+    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<SwimStopped>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, node)) {
+          {
+            const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+            if (al_is_null(xar_msg_2)) {
+              (void)(nullptr);
+            } else {
+              const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+              bool xar_mdone = false;
+              if (!xar_mdone && ((al_is_pair(xar_m_2) &&
+                al_eq(al_head(xar_m_2), al_sym("down")) &&
+                (al_is_pair(al_tail(xar_m_2)) &&
+                  (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                const auto p = al_head(al_tail(xar_m_2));
+                if (al_equal(p, node)) {
+                  xar_mdone = true;
+                  (void)(true);
+                }
+              }
+            }
+          }
+          return true;
+        }
       }
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, node)) {
+          return false;
+        }
+      }
+      return false;
     }
-    return false;
   }
 }
 

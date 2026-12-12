@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2660,7 +2660,21 @@ def xae_t18b_infer_ty(e, env, tpset, ctx):
     else:
         return None
 
-# Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+# Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
+# opacity checks still see dyn values flowing through mixed-type conditionals.
+# local
+def xae_t18b_join_dyn(t1, t2, smap, tpset):
+    if ((not (t1 is None)) and
+        (not (t2 is None)) and
+        al_equal(string_downcase(xae_format_sexp(t1)), string_downcase(xae_format_sexp(t2)))):
+        return t1
+    elif ((not (xae_t18b_dyn_trait_in(t1, smap, tpset, 0) is None)) or
+        (not (xae_t18b_dyn_trait_in(t2, smap, tpset, 0) is None))):
+        return [sym("or"), (sym("any") if (t1 is None) else t1), (sym("any") if (t2 is None) else t2)]
+    else:
+        return None
+
+# Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
 # local
 def xae_t18b_infer_cond(cls, env, tpset, ctx, first):
     if (not pairp(cls)):
@@ -2672,10 +2686,8 @@ def xae_t18b_infer_cond(cls, env, tpset, ctx, first):
             return None
         else:
             ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx)
-            if (ty is None):
-                return None
-            elif ((not (first is None)) and
-                (not al_equal(string_downcase(xae_format_sexp(ty)), string_downcase(xae_format_sexp(first))))):
+            acc = (ty if (first is None) else xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset))
+            if (acc is None):
                 return None
             elif (rem is None):
                 if (symbolp(head(cl)) and
@@ -2684,13 +2696,15 @@ def xae_t18b_infer_cond(cls, env, tpset, ctx, first):
                         lambda s:
                             ((al_equal(s, "t") or al_equal(s, "else")) and al_bool((not (s in env))))
                     )(string_downcase(str(head(cl)))))):
-                    return ty
+                    return acc
+                elif (not (xae_t18b_dyn_trait_in(acc, al_at(ctx, 0), tpset, 0) is None)):
+                    return [sym("?"), acc]
                 else:
                     return None
             else:
-                return xae_t18b_infer_cond(rem, env, tpset, ctx, (ty if (first is None) else first))
+                return xae_t18b_infer_cond(rem, env, tpset, ctx, acc)
 
-# Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+# Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
 # local
 def xae_t18b_infer_match(cls, env, tpset, ctx, first):
     if (not pairp(cls)):
@@ -2712,13 +2726,28 @@ def xae_t18b_infer_match(cls, env, tpset, ctx, first):
                 else rest
             )
             ty = xae_t18b_infer_seq(body, env2, tpset, ctx)
-            if (ty is None):
-                return None
-            elif ((not (first is None)) and
-                (not al_equal(string_downcase(xae_format_sexp(ty)), string_downcase(xae_format_sexp(first))))):
+            acc = (ty if (first is None) else xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset))
+            if (acc is None):
                 return None
             else:
-                return xae_t18b_infer_match(tail(cls), env, tpset, ctx, (ty if (first is None) else first))
+                return xae_t18b_infer_match(tail(cls), env, tpset, ctx, acc)
+
+# Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
+# local
+def xae_t18b_infer_case(cls, env, tpset, ctx, first):
+    if (not pairp(cls)):
+        return first
+    else:
+        cl = head(cls)
+        if (not (pairp(cl) and al_truthy(xae_proper_list_p(cl)) and pairp(tail(cl)))):
+            return None
+        else:
+            ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx)
+            acc = (ty if (first is None) else xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset))
+            if (acc is None):
+                return None
+            else:
+                return xae_t18b_infer_case(tail(cls), env, tpset, ctx, acc)
 
 # Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing.
 # local
@@ -2751,18 +2780,22 @@ def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
     elif (al_equal(h, "if") and al_num_eq(xae_proper_list_len_loop(args, 0), 3)):
         t1 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx)
         t2 = xae_t18b_infer_ty(nth(2, args), env, tpset, ctx)
-        if ((not (t1 is None)) and
-            (not (t2 is None)) and
-            al_equal(string_downcase(xae_format_sexp(t1)), string_downcase(xae_format_sexp(t2)))):
-            return t1
-        elif ((not (t1 is None)) and (nth(2, args) is None)):
+        if ((not (t1 is None)) and (nth(2, args) is None)):
             return [sym("?"), t1]
         elif ((head(tail(args)) is None) and (not (t2 is None))):
             return [sym("?"), t2]
         else:
+            return xae_t18b_join_dyn(t1, t2, smap, tpset)
+    elif (al_equal(h, "if") and al_num_eq(xae_proper_list_len_loop(args, 0), 2)):
+        t1 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx)
+        if (not (xae_t18b_dyn_trait_in(t1, smap, tpset, 0) is None)):
+            return [sym("?"), t1]
+        else:
             return None
     elif al_equal(h, "cond"):
         return xae_t18b_infer_cond(args, env, tpset, ctx, None)
+    elif (al_equal(h, "case") and pairp(args) and pairp(tail(args))):
+        return xae_t18b_infer_case(tail(args), env, tpset, ctx, None)
     elif (al_equal(h, "match") and pairp(args) and pairp(tail(args))):
         return xae_t18b_infer_match(tail(args), env, tpset, ctx, None)
     elif (al_equal(h, "car") or

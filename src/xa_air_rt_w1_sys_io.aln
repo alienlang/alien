@@ -307,31 +307,10 @@
             (if (== (zext i64 (load i8 (i64->ptr base) i)) 0)
               (progn (call-void "rt_w1s_io_err") (ret)))
             (set! i (+ i 1))))))
-    ;; Pretenure pointer-free file snapshots on the ordinary main heap. The nursery reservation excludes
-    ;; capped processes and sandbox workers; sandbox and arena scopes keep their original allocation path.
+    ;; Pretenure pointer-free file snapshots via rt_w1s_pfree_large_alloc on the ordinary main heap.
     (routine "rt_w1s_file_str_storage" ((sz i64)) -> (i64)
       (attrs noguard)
-      (let ((nsz i64 (tc-load nursery-size)))
-        (if (or (u< sz 65536) (u< nsz 4194304) (u> sz nsz) (!= (tc-load sandbox) 0)
-                (!= (tc-load arena-depth) 0) (!= (tc-load gc-major-cnt) 0) (!= (tc-load old-alt-start) 0)
-                (== (call "rt_w1s_ring_ok" (tc-load nursery-start)) 0))
-          (tailcall "rt_alloc" sz))
-        (if (== (tc-load old-start) 0)
-          ;; Match the first minor GC's initial old space (2x nursery), capped at 64 MiB for eager mapping.
-          (let ((isz i64 (if (u<= nsz 33554432) (shl nsz 1) 67108864)))
-            (if (== (call "rt_w1s_old_try_init" isz) 0)
-              (tailcall "rt_alloc" sz))))
-        (let* ((ob i64 (tc-load old-bump))
-               (next i64 (+ ob sz))
-               (budget i64 (if (u<= nsz 33554432) (+ nsz (shr nsz 1)) 50331648)))
-          ;; Keep room for nursery promotions and never force a major GC for this fast path. After the first
-          ;; major, recycle short-lived I/O in the nursery rather than filling both old-gen ring regions.
-          (if (or (u> (- next (tc-load old-start)) budget) (u> next (tc-load old-end)))
-            (tailcall "rt_alloc" sz))
-          ;; Standard major GC reclaims unreachable snapshots. No remembered-set entry: the object has no slots.
-          (tc-store old-bump next)
-          (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
-          (ret ob))))
+      (tailcall "rt_w1s_pfree_large_alloc" sz))
     ;; Allocate the usual inline, NUL-terminated string; only file snapshots request pretenuring.
     (routine "rt_w1s_str_alloc_large" ((nbytes i64) (file_snapshot i64)) -> (val)
       (if (or (< nbytes 0) (u> nbytes 536870888))

@@ -59,6 +59,7 @@
 (import browser.web_v18 :as w18)
 (import browser.web_v18_paint :as p18)
 (import browser.web_v18_bidi :as bd18)
+(import browser.net_ws_sse :as ws18)
 (import browser.omnibox_search :as omni)
 (import browser.storage_sync :as bsync)
 (import browser.subresource :as subr)
@@ -2497,6 +2498,39 @@
                    "r444-grid-nested-repeat-v18-url-dec-and-paint-fx-61bit" p)))
     p))
 
+;; R504 Post-MATURE R1 deep audit regressions: ES6 lexical-this inside templates & nested fn param comments,
+;; postfix ++/-- division regex false positive, IDN Punycode C1/empty-payload rejection, RFC 5952 IPv6 SOP
+;; origin canonicalization, cloud-metadata/*.localhost.localdomain SSRF blocks, WS invalid frag-op rejection,
+;; and StorageManagerV18 empty-partition eviction.
+(def test-r504-audit-seals ((p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (p (check (res/err-p (es6/v18-es6-desugar "const f = () => `${this.x}`;")) "r504-es6-tpl-this-deny" p))
+         (p (check (res/err-p (es6/v18-es6-desugar "const f = () => { return `${arguments[0]}`; };")) "r504-es6-tpl-args-deny" p))
+         (p (check (res/err-p (es6/v18-es6-desugar "const f = () => { function g(/* ( */) { return 1; } return this; };")) "r504-es6-skip-paren-comment-this-deny" p))
+         (d-inc (match (es6/v18-es6-desugar "var x = a++ / (y => y)(2) / 1;") ((res/Ok s) s) (_ "")))
+         (p (check (fx>= (string-find d-inc "function(y){return y;}" 0) 0) "r504-es6-postinc-div-desugar" p))
+         (d-dec (match (es6/v18-es6-desugar "var x = a-- / `${b}` / 1;") ((res/Ok s) s) (_ "")))
+         (p (check (and (fx>= (string-find d-dec "(\"\"+b)" 0) 0) (fx< (string-find d-dec "`" 0) 0)) "r504-es6-postdec-div-desugar" p))
+         (p (check (res/err-p (u/sec-url-parse "https://xn--a.example/" (u/url-default-policy))) "r504-url-puny-c1-deny" p))
+         (p (check (res/err-p (u/sec-punycode-decode-label "xn---")) "r504-url-puny-empty-deny" p))
+         (v6a (match (u/sec-url-parse "https://[2606:4700::1]/" (u/url-default-policy)) ((res/Ok s) s) ((res/Err e) (error e))))
+         (v6b (match (u/sec-url-parse "https://[2606:4700:0:0:0:0:0:1]/" (u/url-default-policy)) ((res/Ok s) s) ((res/Err e) (error e))))
+         (p (check (and (equal (u/safeurl-host v6a) "[2606:4700::1]")
+                        (equal (u/safeurl-host v6b) "[2606:4700::1]")
+                        (u/origin-same? (u/safeurl-origin v6a) (u/safeurl-origin v6b))) "r504-url-ipv6-canon-same-origin" p))
+         (p (check (and (u/sec-host-is-private? "foo.localhost.localdomain")
+                        (u/sec-host-is-private? "metadata.google.internal")
+                        (u/sec-host-is-private? "metadata.goog")
+                        (u/sec-host-is-private? "svc.internal")) "r504-url-ssrf-hostnames-block" p))
+         (p (check (res/err-p (ws18/v18-ws-reassemble-frame 3 "abc" (cat (bytes-byte 128) (bytes-byte 0)))) "r504-ws-bad-frag-op-deny" p))
+         (pk1 (jd18/make-storagepartkeyv18 "https://a.example" "https://a.example" nil nil))
+         (sm0 (match (jd18/v18-storage-mgr-set (jd18/v18-storage-mgr-new) pk1 "k" "v") ((res/Ok m) m) ((res/Err e) (error e))))
+         (sm1 (jd18/v18-storage-mgr-remove sm0 pk1 "k"))
+         (sm2 (jd18/v18-storage-mgr-clear sm0 pk1))
+         (p (check (and (fx= (len (map-keys (jd18/storagemanagerv18-parts sm1))) 0)
+                        (fx= (len (map-keys (jd18/storagemanagerv18-parts sm2))) 0)) "r504-storage-mgr-evict-empty-parts" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2519,7 +2553,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))))
+         (p23 (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))

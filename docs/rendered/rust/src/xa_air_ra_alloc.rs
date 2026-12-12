@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1092,13 +1092,14 @@ pub fn xa_air_ra_alloc_slot(act_heap: Val, free_heap: Val, next_idx: Val, s: Val
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+/// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+/// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 // local
 fn xa_air_ra_spill_cc_key(iv: Val, allow_gc_p: Val) -> Val {
     let rk = xa_air_ra_rep_kind(iv[1]);
     if (al_eq(rk, sym("simd")) || (iv.len() < 6)) {
         None
-    } else if (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp"))) {
+    } else if (al_truthy(&(allow_gc_p)) && (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp")))) {
         None
     } else {
         cons(
@@ -1259,7 +1260,7 @@ pub fn xa_air_ra_w_blks(ord: Val, blks: Val, dv: Val, wm: Val) -> Val {
         let bw = xa_air_ra_w_blk_bw(blk, bid, dv);
         let minsts = blk[4];
         let __th_1 = wm;
-        let __th_2 = xa_air_ra_w_vids(blk[3], bw, __th_1);
+        let __th_2 = xa_air_ra_w_vids(blk[3], (if (bw >= 100) { al_wrap((bw * 4)) } else { bw }), __th_1);
         let __th_3 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, __th_2);
         let __th_4 = xa_air_ra_w_ecs(blk[6], bw, __th_3);
         xa_air_ra_w_blks(tail(ord), blks, dv, __th_4)
@@ -1355,7 +1356,7 @@ fn xa_air_ra_wv_blks(ord: Val, blks: Val, dv: Val, wm: Vec<i64>) -> Vec<i64> {
         let blk = al_vec_ref(blks, bid);
         let bw = xa_air_ra_w_blk_bw(blk, bid, dv);
         let minsts = blk[4];
-        xa_air_ra_wv_blks(tail(ord), blks, dv, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, minsts.len(), bw, xa_air_ra_wv_vids(blk[3], bw, wm))))
+        xa_air_ra_wv_blks(tail(ord), blks, dv, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, minsts.len(), bw, xa_air_ra_wv_vids(blk[3], (if (bw >= 100) { al_wrap((bw * 4)) } else { bw }), wm))))
     }
 }
 
@@ -1378,15 +1379,40 @@ pub fn xa_air_ra_w_dense_len(vregs: Val, i: Val, n: Val, hi: Val) -> Val {
     }
 }
 
-/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-/// xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_depri_pwf(vregs: Val, i: i64, n: i64, wm: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        wm
+    } else {
+        let vr = al_vec_ref(vregs, i);
+        let vid = vr[0];
+        let nm = vr[1];
+        xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, if (stringp(nm) &&
+                (nm.len() >= 4) &&
+                al_truthy(&(string_eq_at(nm, 0, "pwf_"))) &&
+                numberp(vid) &&
+                (vid >= 0) &&
+                (vid < wm.len())) {
+            {
+                let cur = al_vec_ref(wm, vid);
+                i64_vec_set(wm, vid, (if (cur > 8) { (cur >> 3) } else { (if (cur > 0) { 1 } else { 0 }) }))
+            }
+        } else {
+            wm
+        })
+    }
+}
+
+/// Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 pub fn xa_air_ra_compute_weights(order: Val, blks: Val, vregs: Val) -> Val {
     let dv = xa_air_ra_loop_depths(order, blks);
     let n = (if vecp(vregs) { xa_air_ra_w_dense_len(vregs, 0, vregs.len(), 0) } else { -1 });
     if (n < 0) {
         xa_air_ra_w_blks(order, blks, dv, HashMap::new())
     } else {
-        xa_air_ra_wv_blks(order, blks, dv, vec![0; (n) as usize])
+        xa_air_ra_wv_depri_pwf(vregs, 0, vregs.len(), xa_air_ra_wv_blks(order, blks, dv, vec![0; (n) as usize]))
     }
 }
 
@@ -2708,7 +2734,7 @@ pub fn xa_air_ra_ae_post_abn_suf(minsts: Val, i: Val, n: Val, cstk: Val, ce_rem:
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cons(hid, cstk), ce_next, cons(hid, abn_acc))
         } else if (!((fl & 128) == 0)) {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, (if pairp(cstk) { tail(cstk) } else { None }), ce_next, abn_acc)
-        } else if (pairp(cstk) && ((!((fl & 2) == 0)) || (mi[0] == "h.catch-ret"))) {
+        } else if (pairp(cstk) && ((!((fl & 19) == 0)) || (mi[0] == "h.catch-ret") || (mi[0] == "trap"))) {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, xa_append_fast(cstk, abn_acc))
         } else {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, abn_acc)

@@ -505,39 +505,35 @@
   ;; offsets run from p: 8-byte blocks of the record count, then per record the name length, name, value length and
   ;; value, each field zero-padded to whole blocks (an injective encoding of the name-ordered list). x[i..e) is the rest
   ;; of field fld (0 name, 1 value) of record p, c counts records left, nb blocks absorbed and k rounds pending; ph is
-  ;; 0 while absorbing, 1 after the final block and 2, 3 while squeezing. Leaves the outputs, cut to 60 bits, in tmp1
-  ;; and tmp2 (never node-magic: both are non-negative).
+  ;; 0 while absorbing, 1 after the final block and 2, 3 while squeezing. Pure self-tail-recursion keeps Wasm32
+  ;; --wasm-no-tail-call stack O(1) even on multi-megabyte attributes. Leaves 60-bit outputs in tmp1 and tmp2.
   (def- sip-run ((m !i64-vec) (s str) (strs (pvec str)) (p i64) (c i64) (fld i64) (x str) (i i64) (e i64) (nb i64)
                  (k i64) (ph i64) (mh i64) (ml i64) (v0h i64) (v0l i64) (v1h i64) (v1l i64) (v2h i64) (v2l i64)
                  (v3h i64) (v3l i64)) -> !i64-vec
     (cond
       ((fx> k 0) (sip-round (sip-round (sip-run m s strs p c fld x i e nb (fx- k 2) ph mh ml v0h v0l v1h v1l v2h v2l v3h v3l))))
-      ((fx= ph 0) (sip-next m s strs p c fld x i e nb (fxxor v0h mh) (fxxor v0l ml) v1h v1l v2h v2l v3h v3l))
+      ((fx= ph 0)
+       (let ((n0h (fxxor v0h mh)) (n0l (fxxor v0l ml)))
+         (cond
+           ((fx< i e)
+            (let* ((full (fx<= (fx+ i 8) e))
+                   (lo (if full (bytes-u32-at x i) (le-bytes x i (if (fx< (fx+ i 4) e) (fx+ i 4) e) 0 0)))
+                   (hi (cond (full (bytes-u32-at x (fx+ i 4))) ((fx< (fx+ i 4) e) (le-bytes x (fx+ i 4) e 0 0)) (t 0))))
+              (sip-run m s strs p c fld x (fx+ i 8) e (fx+ nb 1) 2 0 hi lo n0h n0l v1h v1l v2h v2l (fxxor v3h hi) (fxxor v3l lo))))
+           ((fx= fld 0)
+            (let* ((r (i64-vec-ref m p)) (vs (i64-vec-ref m (fx+ r 3))) (va (i64-vec-ref m (fx+ r 4))) (vb (i64-vec-ref m (fx+ r 5))))
+              (sip-run m s strs p c 1 (if (fx< vs 0) s (pvec-ref strs vs)) va vb (fx+ nb 1) 2 0 0 (fx- vb va)
+                       n0h n0l v1h v1l v2h v2l v3h (fxxor v3l (fx- vb va)))))
+           ((fx> c 1)
+            (let* ((r (i64-vec-ref m (fx+ p 1))) (ns (i64-vec-ref m r)) (na (i64-vec-ref m (fx+ r 1))) (nz (i64-vec-ref m (fx+ r 2))))
+              (sip-run m s strs (fx+ p 1) (fx- c 1) 0 (if (fx< ns 0) s (pvec-ref strs ns)) na nz (fx+ nb 1) 2 0 0 (fx- nz na)
+                       n0h n0l v1h v1l v2h v2l v3h (fxxor v3l (fx- nz na)))))
+           (t (let ((hi (fxshl (fxand (fx* 8 nb) 255) 24)))
+                (sip-run m s strs p 0 fld x i e nb 2 1 hi 0 n0h n0l v1h v1l v2h v2l (fxxor v3h hi) v3l))))))
       ((fx= ph 1) (sip-run m s strs p c fld x i e nb 4 2 0 0 (fxxor v0h mh) (fxxor v0l ml) v1h v1l v2h (fxxor v2l 238) v3h v3l))
       (t (let ((w (fxor (fxshl (fxand (fxxor (fxxor v0h v1h) (fxxor v2h v3h)) 268435455) 32) (fxxor (fxxor v0l v1l) (fxxor v2l v3l)))))
            (if (fx= ph 2) (sip-run (set-reg m tmp1 w) s strs p c fld x i e nb 4 3 0 0 v0h v0l v1h (fxxor v1l 221) v2h v2l v3h v3l)
              (set-reg m tmp2 w))))))
-
-  ;; Picks the next SipHash block after a compression: the next 8 bytes of the current field, else the length of the
-  ;; next field, else the final length block; absorbs it into v3 and schedules two rounds.
-  (def- sip-next ((m !i64-vec) (s str) (strs (pvec str)) (p i64) (c i64) (fld i64) (x str) (i i64) (e i64) (nb i64)
-                  (v0h i64) (v0l i64) (v1h i64) (v1l i64) (v2h i64) (v2l i64) (v3h i64) (v3l i64)) -> !i64-vec
-    (cond
-      ((fx< i e)
-       (let* ((full (fx<= (fx+ i 8) e))
-              (lo (if full (bytes-u32-at x i) (le-bytes x i (if (fx< (fx+ i 4) e) (fx+ i 4) e) 0 0)))
-              (hi (cond (full (bytes-u32-at x (fx+ i 4))) ((fx< (fx+ i 4) e) (le-bytes x (fx+ i 4) e 0 0)) (t 0))))
-         (sip-run m s strs p c fld x (fx+ i 8) e (fx+ nb 1) 2 0 hi lo v0h v0l v1h v1l v2h v2l (fxxor v3h hi) (fxxor v3l lo))))
-      ((fx= fld 0)
-       (let* ((r (i64-vec-ref m p)) (vs (i64-vec-ref m (fx+ r 3))) (va (i64-vec-ref m (fx+ r 4))) (vb (i64-vec-ref m (fx+ r 5))))
-         (sip-run m s strs p c 1 (if (fx< vs 0) s (pvec-ref strs vs)) va vb (fx+ nb 1) 2 0 0 (fx- vb va)
-                  v0h v0l v1h v1l v2h v2l v3h (fxxor v3l (fx- vb va)))))
-      ((fx> c 1)
-       (let* ((r (i64-vec-ref m (fx+ p 1))) (ns (i64-vec-ref m r)) (na (i64-vec-ref m (fx+ r 1))) (nz (i64-vec-ref m (fx+ r 2))))
-         (sip-run m s strs (fx+ p 1) (fx- c 1) 0 (if (fx< ns 0) s (pvec-ref strs ns)) na nz (fx+ nb 1) 2 0 0 (fx- nz na)
-                  v0h v0l v1h v1l v2h v2l v3h (fxxor v3l (fx- nz na)))))
-      (t (let ((hi (fxshl (fxand (fx* 8 nb) 255) 24)))
-           (sip-run m s strs p 0 fld x i e nb 2 1 hi 0 v0h v0l v1h v1l v2h v2l (fxxor v3h hi) v3l)))))
 
   ;; Leaves in tmp1 and tmp2 the two 60-bit digest words of the c name-ordered records whose offsets are at p (the
   ;; first block, the record count, is absorbed here; p - 1 stands for the record before the first one).

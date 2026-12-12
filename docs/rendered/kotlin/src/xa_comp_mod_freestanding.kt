@@ -2247,7 +2247,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                     nth(1L, i6) == r &&
                     !(nth(2L, i6) == r) &&
                     pairp(i7) &&
-                    (i7.first == 5L || i7.first == 6L || i7.first == 76L) &&
+                    i7.first == 76L &&
                     (nth(1L, i7) == "e" || nth(1L, i7) == "ne" || nth(1L, i7) == "z" || nth(1L, i7) == "nz") &&
                     xaFsX64FlagsDeadP(xaFsX64NextReal(tail7.second)) != null)
             } != null) -> {
@@ -4517,6 +4517,7 @@ private fun xaFsHlPreDefs(iv: Any?, i: Any?, n: Any?, m: Any?): Any? {
         val k = run {
             if (op == "l.add" &&
                 pairp(dsts) &&
+                xaAirVDstType(dsts.first).toString() == "i64" &&
                 pairp(args) &&
                 pairp(args.second) &&
                 nth(1L, args) == listOf("imm-i", 0L) &&
@@ -4547,17 +4548,18 @@ private fun xaFsHlPickBest(ks: Any?, cntM: Any?, taken: Any?, bestK: Any?, bestW
 }
 
 // Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
-private fun xaFsHlPickN(ks: Any?, cntM: Any?, preM: Any?, valtbl: Any?, rem: Any?, id: Any?, km: Any?, insAcc: Any?): Any? {
+// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+private fun xaFsHlPickN(ks: Any?, cntM: Any?, preM: Any?, valtbl: Any?, rem: Any?, id: Any?, km: Any?, pkm: Any?, insAcc: Any?): Any? {
     if (rem <= 0L) {
-        return listOf(km, reverse(insAcc), id)
+        return listOf(km, pkm, reverse(insAcc), id)
     } else {
         val bk = xaFsHlPickBest(ks, cntM, km, null, 0L)
         when {
             bk == null -> {
-                return listOf(km, reverse(insAcc), id)
+                return listOf(km, pkm, reverse(insAcc), id)
             }
             preM.containsKey(bk) -> {
-                return xaFsHlPickN(ks, cntM, preM, valtbl, rem - 1L, id, (km + (bk to preM[bk])), insAcc)
+                return xaFsHlPickN(ks, cntM, preM, valtbl, rem - 1L, id, (km + (bk to preM[bk])), pkm, insAcc)
             }
             else -> {
                 val fr = xaAirOptFreshVar("_fshk_", id, valtbl)
@@ -4570,7 +4572,17 @@ private fun xaFsHlPickN(ks: Any?, cntM: Any?, preM: Any?, valtbl: Any?, rem: Any
                     null,
                     null
                 )
-                return xaFsHlPickN(ks, cntM, preM, valtbl, rem - 1L, fr.second, (km + (bk to vn)), Pair(mi, insAcc))
+                return xaFsHlPickN(
+                    ks,
+                    cntM,
+                    preM,
+                    valtbl,
+                    rem - 1L,
+                    fr.second,
+                    (km + (bk to vn)),
+                    (pkm + (bk to vn)),
+                    Pair(mi, insAcc)
+                )
             }
         }
     }
@@ -4661,53 +4673,37 @@ private fun xaFsHlLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?,
             )
         } else {
             val cr = xaFsHlCountBlks(bids, bm, isX64, emptyMap(), null)
-            val e0 = bm[0L]
-            val pm0 = xaFsHlPreDefs(e0, 0L, e0.size, emptyMap())
             val preM = run {
-                if (numberp(pre) && !(pre == 0L)) {
-                    val pv0 = bm[pre]
-                    xaFsHlPreDefs(pv0, 0L, pv0.size, pm0)
+                if (pre == "entry") {
+                    emptyMap()
                 } else {
-                    pm0
+                    val e0 = bm[0L]
+                    val pm0 = xaFsHlPreDefs(e0, 0L, e0.size, emptyMap())
+                    if (numberp(pre) && !(pre == 0L)) {
+                        val pv0 = bm[pre]
+                        xaFsHlPreDefs(pv0, 0L, pv0.size, pm0)
+                    } else {
+                        pm0
+                    }
                 }
             }
-            val pr = xaFsHlPickN(cr.second, cr.first, preM, valtbl, 4L, id, emptyMap(), null)
+            val pr = xaFsHlPickN(cr.second, cr.first, preM, valtbl, 4L, id, emptyMap(), emptyMap(), null)
             val km = nth(0L, pr)
-            val pins = nth(1L, pr)
+            val pkm = nth(1L, pr)
+            val pins = nth(2L, pr)
+            val nid = nth(3L, pr)
             if (km.size == 0L) {
                 return xaFsHlLoops(
-                    hdrs.second,
-                    hm,
-                    predsM,
-                    rn,
-                    rpo,
-                    blocks,
-                    blkidx,
-                    valtbl,
-                    bm,
-                    entryIns,
-                    nth(2L, pr),
-                    isX64,
-                    chg
+                    hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, nid,
+                    isX64, chg
                 )
             } else {
                 val bm1 = xaFsHlRwBlks(bids, bm, isX64, km)
                 when {
                     pins == null -> {
                         return xaFsHlLoops(
-                            hdrs.second,
-                            hm,
-                            predsM,
-                            rn,
-                            rpo,
-                            blocks,
-                            blkidx,
-                            valtbl,
-                            bm1,
-                            entryIns,
-                            nth(2L, pr),
-                            isX64,
-                            true
+                            hdrs.second, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm1, entryIns,
+                            nid, isX64, true
                         )
                     }
                     pre == "entry" -> {
@@ -4722,14 +4718,14 @@ private fun xaFsHlLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?,
                             valtbl,
                             bm1,
                             xaAppendFast(entryIns, pins),
-                            nth(2L, pr),
+                            nid,
                             isX64,
                             true
                         )
                     }
                     else -> {
                         val pv = bm1[pre]
-                        val pvRw = xaFsHlRwInsts(pv, 0L, pv.size, isX64, km, null, null)
+                        val pvRw = xaFsHlRwInsts(pv, 0L, pv.size, isX64, pkm, null, null)
                         val pv2 = if (pvRw == null) pv else pvRw
                         val npv = xaFsHlVecPrepend(pins, pv2, 0L, pv2.size, null)
                         return xaFsHlLoops(
@@ -4743,7 +4739,7 @@ private fun xaFsHlLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: Any?,
                             valtbl,
                             (bm1 + (pre to npv)),
                             entryIns,
-                            nth(2L, pr),
+                            nid,
                             isX64,
                             true
                         )
@@ -4779,16 +4775,22 @@ private fun xaFsHlLca(a: Any?, b: Any?, idom: Any?, rn: Any?): Any? {
     }
 }
 
-// Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 private fun xaFsHlScanConstBlks(bm: Any?, b: Any?, nb: Any?, isX64: Any?, idom: Any?, rn: Any?, lcaM: Any?, cntM: Any?, ks: Any?): Any? {
-    if (b >= nb) {
-        return listOf(lcaM, cntM, ks)
-    } else {
-        val iv = bm[b]
-        val cm = (xaFsHlCountInsts(iv, 0L, iv.size, isX64, emptyMap(), null)).first
-        val pm = xaFsHlPreDefs(iv, 0L, iv.size, emptyMap())
-        val r = xaFsHlUpdBlks(xaAppendFast(mapKeys(cm), mapKeys(pm)), b, idom, rn, lcaM, cntM, ks)
-        return xaFsHlScanConstBlks(bm, b + 1L, nb, isX64, idom, rn, nth(0L, r), nth(1L, r), nth(2L, r))
+    when {
+        b >= nb -> {
+            return listOf(lcaM, cntM, ks)
+        }
+        !rn.containsKey(b) -> {
+            return xaFsHlScanConstBlks(bm, b + 1L, nb, isX64, idom, rn, lcaM, cntM, ks)
+        }
+        else -> {
+            val iv = bm[b]
+            val cm = (xaFsHlCountInsts(iv, 0L, iv.size, isX64, emptyMap(), null)).first
+            val pm = xaFsHlPreDefs(iv, 0L, iv.size, emptyMap())
+            val r = xaFsHlUpdBlks(xaAppendFast(mapKeys(cm), mapKeys(pm)), b, idom, rn, lcaM, cntM, ks)
+            return xaFsHlScanConstBlks(bm, b + 1L, nb, isX64, idom, rn, nth(0L, r), nth(1L, r), nth(2L, r))
+        }
     }
 }
 
@@ -4861,6 +4863,7 @@ private fun xaFsHlDropDups(iv: Any?, i: Any?, n: Any?, km: Any?, acc: Any?, subs
         val k = run {
             if (op == "l.add" &&
                 pairp(dsts) &&
+                xaAirVDstType(dsts.first).toString() == "i64" &&
                 pairp(args) &&
                 pairp(args.second) &&
                 nth(1L, args) == listOf("imm-i", 0L) &&

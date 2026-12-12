@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **214** Lean 4 proof files prove **10,388 public / 13,219 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,470 public / 13,348 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -530,8 +530,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 18
-  - **Public Theorems:** 1,705
-  - **Total Theorems:** 1,871
+  - **Public Theorems:** 1,722
+  - **Total Theorems:** 1,888
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including `ChaseLevDequeSafety.lean` with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -548,8 +548,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Alien-ML:**
   - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`)
   - **Files:** 5
-  - **Public Theorems:** 391
-  - **Total Theorems:** 391
+  - **Public Theorems:** 416
+  - **Total Theorems:** 416
   - **Make Target / Notes:** `make verify-ml` (also run by `make verify`)
 - **AlienMVC Safety:**
   - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
@@ -670,7 +670,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
   - **Public Theorems:** 38
-  - **Total Theorems:** 77
+  - **Total Theorems:** 104
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](ALIEN-ML-MOBILE-DESIGN.md#101-proofs)):
     - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with byte-exact freshness checks, inlining the shared `alien-lean` prelude deduplicated in `AlienPrelude.lean`).
     - 30 Init-only `[M]` proofs (+ 39 private helpers) covering block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum, `smmla` 4-step lane bounds, WebAssembly relaxed-SIMD `relaxed_dot_correction` algebraic correction / 7-bit domain / pairwise non-saturation / XOR-0x88 involution, Q4_K 6-bit scale decoding and Q4_0 XOR identities), layouts 0..3 size formulas, interleaving bijection/extent, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch overflow freedom (`conv1d_2048_scratch_no_overflow`), static threadpool `slice_for` disjoint-complete partition (`pool_slice_partition_disjoint_complete`), and 4-token multi-token prefill tiling bounds (`qk_mt_tile_index_bound`), pinned by kernel-elaborated SHA-256 obligation closures in `theorems.txt` via `check_manifest.aln`.
@@ -705,16 +705,16 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 31
   - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` resource bounds (rows, cols, no-Cartesian joins, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, `opRevokedObjs` preservation, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
 - **Typed Alien-S (Direct Extracted Leaves):**
-  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`)
-  - **Files:** 7
-  - **Public Theorems:** 116
-  - **Total Theorems:** 243
-  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; byte-exact `build/alien-lean --alien-s ... --check` freshness across 4 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, and full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), with 116/116 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md))
+  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
+  - **Files:** 9
+  - **Public Theorems:** 156
+  - **Total Theorems:** 303
+  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; byte-exact `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value, AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot pin, and full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), with 156/156 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **214**
-  - **Public Theorems:** **10,388**
-  - **Total Theorems:** **13,219**
+  - **Files:** **216**
+  - **Public Theorems:** **10,470**
+  - **Total Theorems:** **13,348**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -952,7 +952,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 
 - **Strict W^X**: JIT code pages are never simultaneously writable and executable.
 - **Hard fuel metering (`max-steps`)**:
-  - Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt**, **SHA-256**, and **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** (**4 fuel units per key** upfront for HAMT traversal plus the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528)).
+  - Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt**, **SHA-256**, and **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** (**4 fuel units per key** upfront for HAMT traversal plus the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1547)).
   - Every O(n) runtime walk is metered proportionally: map-key hashing (strings, slices, BigInts, maps, shared vector DAGs), structural `equal` on maps/packed vectors, and BigInt comparisons.
 - **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`). Permanent symbols are charged string size plus their 32-byte table node.
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1234,27 +1234,61 @@ export function xaTrefSpecParts(g: unknown, effenv: unknown): unknown {
 
 /**
  * Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
- * type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
- * variable that happens to be spelled `!e` keeps its name.
+ * type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+ * Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
  */
 export function xaTrefSubstBody(x: unknown, sigma: unknown): unknown {
   if (((sigma === null) || (pairp(x) === null))) {
     return x;
   } else if (al_truthy(xaTrdynHeadP(x, "quote"))) {
     return x;
+  } else if ((al_truthy(xaTrdynHeadP(x, "pack-dyn")) && pairp(tail(x)) && al_truthy(xaProperListP(x)))) {
+    return cons(
+      head(x),
+      cons(xaTrefSubst(nth(1n, x), sigma), xaTrefSubstBodyElems(tail(tail(x)), sigma, null))
+    );
   } else if ((al_truthy(xaTrdynHeadP(x, "lambda")) && pairp(tail(x)) && al_truthy(xaProperListP(x)))) {
     const body = nth(4n, xaParseLambdaHdr(tail(x)));
     const nh = (xaListLen(x) - xaListLen(body));
     return xaTrefDropPureClause(xaAppendFast(xaTrefSubst(xaTrefTake(x, nh, null), sigma), xaTrefSubstBodyElems(body, sigma, null)), null);
-  } else if (((al_truthy(xaTrdynHeadP(x, "let")) || al_truthy(xaTrdynHeadP(x, "let*"))) &&
+  } else if (((al_truthy(xaTrdynHeadP(x, "let")) ||
+      al_truthy(xaTrdynHeadP(x, "let*")) ||
+      al_truthy(xaTrdynHeadP(x, "par-let"))) &&
     pairp(tail(x)) &&
     al_truthy(xaProperListP(nth(1n, x))))) {
     return cons(
       head(x),
       cons(xaTrefSubstBnds(nth(1n, x), sigma, null), xaTrefSubstBodyElems(tail(tail(x)), sigma, null))
     );
+  } else if (((al_truthy(xaTrdynHeadP(x, "bind")) || al_truthy(xaTrdynHeadP(x, "mv-let"))) &&
+    pairp(tail(x)) &&
+    al_truthy(xaProperListP(nth(1n, x))))) {
+    return cons(
+      head(x),
+      cons(xaTrefSubstParams(nth(1n, x), sigma, null), xaTrefSubstBodyElems(tail(tail(x)), sigma, null))
+    );
   } else {
     return xaTrefSubstBodyElems(x, sigma, null);
+  }
+}
+
+/** Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked. */
+export function xaTrefSubstParams(ps: unknown, sigma: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return xaRevPrepend(acc, ps);
+  } else {
+    const p = head(ps);
+    return xaTrefSubstParams(tail(ps), sigma, cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(
+            head(p),
+            cons(xaTrefSubst(nth(1n, p), sigma), xaTrefSubstBodyElems(tail(tail(p)), sigma, null))
+          )
+          : p
+      ),
+      acc
+    ));
   }
 }
 

@@ -78,10 +78,11 @@
       (_ nil)))
 
   ;; Update `ixc` after a single `XLoad` or `SStore` on region `rn` with index `ix` and type `ty`.
-  (def- update-rdi-for-mem ((p sc/Program) (env (map str ra/LocSlot)) (u32 (map str bool))
+  (def- update-rdi-for-mem ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                             (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                             (ty ir/Ty) (rn str) (ix ir/IExpr)) -> (map str i64)
-    (let ((r (ir/kernel-find-region (sc/program-kernel p) rn)))
+    (let* ((rnm (or (map-get remap rn) rn))
+           (r (ir/kernel-find-region (sc/program-kernel p) rnm)))
       (if (null r) (drop-rdi-ixc ixc)
         (let* ((eb (ir/elem-bytes (ir/region-elem r)))
                (acc-e (if (ir/ty-vector-p ty)
@@ -109,7 +110,7 @@
                          (drop-rdi-ixc ixc)))))))))))))
 
   ;; Update `RDI` scratch-register `IExpr` cache in `ixc` after emitting statement `st`.
-  (def update-rdi-ixc ((p sc/Program) (env (map str ra/LocSlot)) (u32 (map str bool))
+  (def update-rdi-ixc ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                        (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                        (st ir/Stmt)) -> (map str i64)
     (match st
@@ -118,7 +119,7 @@
          ((not (fp-vreg-ty-p ty)) (drop-rdi-ixc ixc))
          ((expr-rdi-clean-p env e) ixc)
          (t (if-some (ld (expr-single-fp-load env e))
-              (update-rdi-for-mem p env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+              (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
               (drop-rdi-ixc ixc)))))
       ((ir/SSet nm e)
        (if-some (sl (map-get env nm))
@@ -126,12 +127,12 @@
            ((not (fp-vreg-ty-p (ra/LocSlot-ty sl))) (drop-rdi-ixc ixc))
            ((expr-rdi-clean-p env e) ixc)
            (t (if-some (ld (expr-single-fp-load env e))
-                (update-rdi-for-mem p env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+                (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
                 (drop-rdi-ixc ixc))))
          (drop-rdi-ixc ixc)))
       ((ir/SStore ty rn ix v)
        (if (and (fp-vreg-ty-p ty) (expr-rdi-clean-p env v))
-         (update-rdi-for-mem p env u32 ib ixc ymm-p ty rn ix)
+         (update-rdi-for-mem p remap env u32 ib ixc ymm-p ty rn ix)
          (drop-rdi-ixc ixc)))
       (_ (drop-rdi-ixc ixc))))
 

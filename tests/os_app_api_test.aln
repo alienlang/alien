@@ -2348,6 +2348,9 @@
     (check-err-codes '("ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"
                        "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
     (check (not (y/os-err-known-p (y/os-err "ERR_BOGUS" "probe"))) "unregistered error code rejected by os-err-known-p")
+    (check (not (y/os-err-known-p "ERR_ARG|ERR_PATH")) "pipe-delimited multi-token rejected by os-err-known-p")
+    (check (not (y/os-err-known-p "ERR_ARG|ERR_PATH: spoofed")) "pipe-delimited multi-token with detail rejected by os-err-known-p")
+    (check (not (y/os-err-known-p "ERR_AR")) "truncated prefix rejected by os-err-known-p")
     (check-dev-ops st '("dev_mmio_map" "dev_dma_map" "dev_dma_unmap" "dev_dma_lend" "dev_reset"))
     (check (not (y/os-op-known-p "dev_bogus_op")) "unknown dev op rejected by os-op-known-p")))
 

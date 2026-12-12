@@ -665,6 +665,8 @@ def xa_mty_tm_covers_p(tm, m, cls, ex, cx):
         return None
     elif al_equal(cls, "R"):
         return xa_mty_sub_p(m, tm, cx)
+    elif (al_equal(cls, "SYM") and al_truthy(xa_sym_lit_p(tm))):
+        return None
     elif (al_equal(cls, "VEC") and (not (xa_mty_nom(tm) is None))):
         return None
     elif (al_equal(cls, "MAP") and

@@ -211,32 +211,82 @@
            ((r1 !u8-vec) (paint-5px! row base 0 3 bg fg)))
       (paint-with-leaf! r1 (fx+ i 1) n hi bg fg))))
 
-;; Exercise `(l.eq/l.ne (l.and (l.shl x 3) (i 8*m)) 0)` on negative, zero, and high-bit values (guards `and-shl3`).
-(def- chk-and-shl3 ((x i64) (m i64) (expect-zero bool)) -> bool
-  (let* ((z1 (fx= (fxand x m) 0))
-         (nz1 (not (fx= (fxand x m) 0))))
-    (and (eq z1 expect-zero) (eq nz1 (not expect-zero)))))
+;; Force GC sweeps under GC64K and default heap by allocating and discarding 400 x 8 KiB buffers (3.125 MiB churn).
+(def- gc-churn ((i i64) (acc i64)) -> i64
+  (if (fx>= i 400)
+    acc
+    (let (((tmp !u8-vec) (u8-vec-make 8192 (fxand i 255))))
+      (gc-churn (fx+ i 1) (fx+ acc (u8-vec-ref tmp (fxand i 255)))))))
 
-;; Verify 32B-aligned zero-peel `u8-vec-eq-range` exact-multiple (5120B), slow-path (300000B), and GC survival.
+;; Exercise `(l.eq/l.ne (l.and (l.shl x 3) (i 8*m)) 0)` on opaque runtime vector entries (defeats constant folding).
+(def- chk-and-shl3-vec ((xs (vec i64)) (ms (vec i64)) (ez (vec bool)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (vec-ref xs i))
+           (m (vec-ref ms i))
+           (want (vec-ref ez i))
+           (z1 (fx= (fxand x m) 0))
+           (nz1 (not (fx= (fxand x m) 0))))
+      (if (and (eq z1 want) (eq nz1 (not want)))
+        (chk-and-shl3-vec xs ms ez (fx+ i 1) n)
+        nil))))
+
+;; Verify 32B-aligned zero-peel `u8-vec-eq-range` exact-multiple (5120B), slow-path (300000B), and post-GC survival.
 (def- test-aligned-eq-gc () -> i64
   (let* (((a !u8-vec) (pat-fill (u8-vec-make 5120 0) 0 5120 19))
          ((b !u8-vec) (pat-fill (u8-vec-make 5120 0) 0 5120 19))
-         (_e0 (chk (u8-vec-eq-range a 0 b 0 5120) "eq-5120-aligned"))
-         ((b1 !u8-vec) (u8-vec-set b 5119 (fxand (fx+ (u8-vec-ref b 5119) 1) 255)))
-         (_e1 (chk (not (u8-vec-eq-range a 0 b1 0 5120)) "eq-5120-last-diff"))
-         ((b2 !u8-vec) (u8-vec-set b1 5119 (u8-vec-ref a 5119)))
-         ((b3 !u8-vec) (u8-vec-set b2 255 (fxand (fx+ (u8-vec-ref b2 255) 1) 255)))
-         (_e2 (chk (not (u8-vec-eq-range a 0 b3 0 5120)) "eq-5120-255-diff"))
-         ;; Large slow-path allocation (>= 256 KiB) + arena/nursery allocations to force GC scans over 32B alignment fillers.
+         ((c !u8-vec) (pat-fill (u8-vec-make 5120 0) 0 5120 19))
+         ((c1 !u8-vec) (u8-vec-set c 5119 (fxand (fx+ (u8-vec-ref c 5119) 1) 255)))
+         (_e0 (chk (u8-vec-eq-range a 0 b 0 5120) "eq-5120-aligned-pregc"))
+         (_e1 (chk (not (u8-vec-eq-range a 0 c1 0 5120)) "eq-5120-last-diff-pregc"))
+         ;; Large slow-path allocations (>= 256 KiB) + 3.125 MiB GC churn while keeping `a`, `b`, `c1` live across GC.
          ((big1 !u8-vec) (u8-vec-make 300000 77))
          ((big2 !u8-vec) (u8-vec-make 300000 77))
-         (_g0 (chk (u8-vec-eq-range big1 0 big2 0 300000) "eq-300k-slow"))
+         (_ch (chk (fx> (gc-churn 0 0) 0) "gc-churn-live"))
+         ;; Re-check `a`, `b`, `c1` AFTER GC (including odd source offsets to hit both aligned and unaligned peel paths).
+         (_p0 (chk (u8-vec-eq-range a 0 b 0 5120) "eq-5120-postgc-eq"))
+         (_p1 (chk (u8-vec-eq-range a 1 b 1 5119) "eq-5119-postgc-odd"))
+         (_p2 (chk (u8-vec-eq-range a 17 b 17 4096) "eq-4096-postgc-off17"))
+         (_p3 (chk (not (u8-vec-eq-range a 0 c1 0 5120)) "eq-5120-postgc-last-diff"))
+         ((b3 !u8-vec) (u8-vec-set b 255 (fxand (fx+ (u8-vec-ref b 255) 1) 255)))
+         (_p4 (chk (not (u8-vec-eq-range a 0 b3 0 5120)) "eq-5120-postgc-255-diff"))
+         (_g0 (chk (u8-vec-eq-range big1 0 big2 0 300000) "eq-300k-slow-postgc"))
          ((big2m !u8-vec) (u8-vec-set big2 299999 78))
-         (_g1 (chk (not (u8-vec-eq-range big1 0 big2m 0 300000)) "eq-300k-diff"))
-         (_as0 (chk (chk-and-shl3 -1 16 nil) "and-shl3-neg1"))
-         (_as1 (chk (chk-and-shl3 -17 16 t) "and-shl3-neg17"))
-         (_as2 (chk (chk-and-shl3 0 268435455 t) "and-shl3-zero"))
-         (_as3 (chk (chk-and-shl3 268435455 268435455 nil) "and-shl3-max28")))
+         (_g1 (chk (not (u8-vec-eq-range big1 0 big2m 0 300000)) "eq-300k-diff-postgc"))
+         ;; Runtime opaque vector values so `-O2` executes the `and-shl3` lowering rather than constant-folding it.
+         (xs (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 -1) 1 -17) 2 0) 3 268435455))
+         (ms (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 16) 1 16) 2 268435455) 3 268435455))
+         (ez (vec-set (vec-set (vec-set (vec-set (vec-make 4 nil) 0 nil) 1 t) 2 t) 3 nil))
+         (_as (chk (chk-and-shl3-vec xs ms ez 0 4) "and-shl3-runtime"))
+         ;; Signed 61-bit fixnum wrap boundary parity (`2^60 - 1` + 1 == `-2^60` under `fx+`).
+         (fmax (vec-ref (vec-set (vec-make 1 0) 0 1152921504606846975) 0))
+         (_fw (chk (fx= (fx+ fmax 1) -1152921504606846976) "fx-signed61-wrap")))
+    0))
+
+;; Strict `<` tagged-IV loop starting at 0 (exercises Loop BCE `t0-s8` `lim - 8` simplification).
+(def- bce-lt-sum ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (bce-lt-sum v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Inclusive `<=` tagged-IV loop starting at 0 (guards `t0-s8` against firing on inclusive bounds).
+(def- bce-le-sum ((v u8-vec) (i i64) (last i64) (acc i64)) -> i64
+  (if (fx> i last) acc (bce-le-sum v (fx+ i 1) last (fx+ acc (u8-vec-ref v i)))))
+
+;; Verify `rt_err_arity_clo` (`rt_core_fmt_u64`) formatting and Loop BCE `t0-s8` `<` vs `<=` boundaries.
+(def- test-arity-and-bce-t0s8 () -> i64 !try
+  (let* ((f1 (as-any (lambda (a) a)))
+         (f2 (as-any (lambda (a b) (fx+ a b))))
+         (e1 (xa-try (lambda () (funcall f1))))
+         (e2 (xa-try (lambda () (funcall f2 1))))
+         (e3 (xa-try (lambda () (funcall f2 1 2 3 4 5 6 7 8 9 10 11 12))))
+         (_a1 (chk (and (eq (vec-ref e1 0) 'err) (fx>= (string-find (vec-ref e1 1) "expects 1 argument, got 0" 0) 0)) "arity-1-0"))
+         (_a2 (chk (and (eq (vec-ref e2 0) 'err) (fx>= (string-find (vec-ref e2 1) "expects 2 arguments, got 1" 0) 0)) "arity-2-1"))
+         (_a3 (chk (and (eq (vec-ref e3 0) 'err) (fx>= (string-find (vec-ref e3 1) "expects 2 arguments, got 12" 0) 0)) "arity-2-12"))
+         (bv (pat-fill (u8-vec-make 16 0) 0 16 3))
+         (s16 (bce-lt-sum bv 0 16 0))
+         (s16i (bce-le-sum bv 0 15 0))
+         (_b0 (chk (and (fx= s16 s16i) (fx> s16 0)) "bce-t0s8-eq"))
+         (_b1 (chk (eq (vec-ref (xa-try (lambda () (bce-lt-sum bv 0 17 0))) 0) 'err) "bce-t0s8-lt-oob"))
+         (_b2 (chk (eq (vec-ref (xa-try (lambda () (bce-le-sum bv 0 16 0))) 0) 'err) "bce-t0s8-le-oob")))
     0))
 
 ;; Run exhaustive AVX2 equality/copy/fill/blit2d, error-order, static-vec immutability, UTF-8 BCE, GC64K, and Loop BCE/select checks.
@@ -292,5 +342,6 @@
          (_ob23 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 23 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob23"))
          (_ob87 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 87 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob87"))
          (_os (chk (fx= (ovf-select-sum 0 10 0) 1545) "ovf-select-sum"))
-         (_ag (test-aligned-eq-gc)))
+         (_ag (test-aligned-eq-gc))
+         (_at (test-arity-and-bce-t0s8)))
     "DESKTOP_AVX2_BCE_PARITY_OK"))

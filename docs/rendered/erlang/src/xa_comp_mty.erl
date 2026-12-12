@@ -788,17 +788,20 @@ xa_mty_tm_covers_p(Tm, M, Cls, Ex, Cx) ->
                 true -> nil;
                 false -> case (Cls =:= "R") of
                     true -> xa_mty_sub_p(M, Tm, Cx);
-                    false -> case ((Cls =:= "VEC") andalso (not al_null(xa_mty_nom(Tm)))) of
+                    false -> case ((Cls =:= "SYM") andalso al_truthy(xa_sym_lit_p(Tm))) of
                         true -> nil;
-                        false -> case ((Cls =:= "MAP") andalso
-                            (is_list(Tm) andalso Tm =/= []) andalso
-                            (al_car(Tm) =:= "g") andalso
-                            al_truthy(xa_gtrec_name_p(al_nth(1, Tm)))) of
+                        false -> case ((Cls =:= "VEC") andalso (not al_null(xa_mty_nom(Tm)))) of
                             true -> nil;
-                            false -> case case al_truthy(Ex) of true -> al_null(xa_mty_nt_member_p(M, al_nth(1, Cx))); false -> nil end of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    xa_mty_sub_p(M, Tm, Cx)
+                            false -> case ((Cls =:= "MAP") andalso
+                                (is_list(Tm) andalso Tm =/= []) andalso
+                                (al_car(Tm) =:= "g") andalso
+                                al_truthy(xa_gtrec_name_p(al_nth(1, Tm)))) of
+                                true -> nil;
+                                false -> case case al_truthy(Ex) of true -> al_null(xa_mty_nt_member_p(M, al_nth(1, Cx))); false -> nil end of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        xa_mty_sub_p(M, Tm, Cx)
+                                end
                             end
                         end
                     end

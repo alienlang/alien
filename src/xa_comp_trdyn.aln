@@ -1406,13 +1406,13 @@
     ((and (pairp t0) (equal (car t0) "g") (pairp (cdr t0)) (xa-trdyn-name-p (nth 1 t0))) (nth 1 t0))
     (t nil)))
 
-;; Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
-;; `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+;; Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
+;; `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 (def xa-trdyn-cty-find (stk n)
   (cond
     ((or (null stk) (> n 256)) nil)
     ((not (null (xa-trdyn-cty-name (car stk)))) (xa-trdyn-cty-name (car stk)))
-    ((and (pairp (car stk)) (equal (car (car stk)) "or") (pairp (cdr (car stk))) (pairp (nth 1 (car stk))))
+    ((and (pairp (car stk)) (xa-str-in (car (car stk)) "or" "ja") (pairp (cdr (car stk))) (pairp (nth 1 (car stk))))
      (xa-trdyn-cty-find (xa-append-fast (nth 1 (car stk)) (cdr stk)) (+ n 1)))
     ((and (pairp (car stk)) (xa-str-in (car (car stk)) "u" "?")) (xa-trdyn-cty-find (xa-append-fast (cdr (car stk)) (cdr stk)) (+ n 1)))
     (t (xa-trdyn-cty-find (cdr stk) (+ n 1)))))
@@ -1431,10 +1431,22 @@
 (def xa-trdyn-bi-opaque (hn arg-vals state dyn)
   (cond
     ((xa-str-in hn "at" "vec-ref" "elt" "nth" "len" "vec-len" "length" "equal" "eq" "=" "hash" "vec->list" "vec-slice"
+       "vec-sub" "vec-append" "vec-take" "vec-drop" "vec-tail" "vec-copy" "vec-concat"
+       "pvec-ref" "pvec-get" "pvec-get-or" "pvec-len"
        "slice" "sub" "car" "cdr" "first" "rest" "reverse" "string-length" "aref")
      (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
     ((xa-str-in hn "put" "get" "get-or" "map-get" "map-get-or" "map-put" "has" "map-has" "del" "map-del" "vec-set" "vec-get-or")
      (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
+    ((xa-str-in hn "vec-push" "pvec-push" "pvec-set")
+     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
+    ((equal hn "pmap-vec")
+     (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
+       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
+       t))
+    ((equal hn "pfold")
+     (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
+       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
+       t))
     ((equal hn "map") (xa-trdyn-opaque-keys hn arg-vals state dyn))
     (t t)))
 
@@ -1442,14 +1454,14 @@
 (def xa-trdyn-opaque-args (hn vals state dyn i lim)
   (cond
     ((or (null (pairp vals)) (>= i lim)) t)
-    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref (car vals) (car dyn)) state)))
+    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
          (xa-trdyn-opaque-args hn (cdr vals) state dyn (+ i 1) lim)))))
 
 ;; Opacity check of the key positions (even indices) of a `map` literal.
 (def xa-trdyn-opaque-keys (hn vals state dyn)
   (cond
     ((null (pairp vals)) t)
-    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref (car vals) (car dyn)) state)))
+    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
          (xa-trdyn-opaque-keys hn (if (pairp (cdr vals)) (cdr (cdr vals)) nil) state dyn)))))
 
 ;; `equal` / `eq` over two argument types: fails on a dyn operand, else answers the builtin's `bool`.

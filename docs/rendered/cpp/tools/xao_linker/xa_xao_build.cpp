@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 135 fns, 0 structs | 49 effectful]
+// [Alien pure view (cpp) | 136 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -1877,8 +1877,17 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-/// ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+/// True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+// local
+[[nodiscard]] bool xal_pre_dyn_sym_fn_p(std::string hn) {
+  return (al_equal(hn, "sym") ||
+    al_equal(hn, "string-to-symbol") ||
+    al_equal(hn, "parse-lisp") ||
+    al_equal(hn, "try-parse-lisp"));
+}
+
+/// Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+/// (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 // local
 [[nodiscard]] bool xal_pre_ast_calls_sym_p(std::vector<AlVal> stk) {
   if (al_list_empty(stk)) {
@@ -1890,16 +1899,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       const auto hd = al_head(x);
       if (al_is_sym(hd) && (!al_is_null(hd))) {
         const auto hn = al_string_downcase(al_str(hd));
-        if (al_equal(hn, "sym") || al_equal(hn, "string-to-symbol")) {
+        if (xal_pre_dyn_sym_fn_p(hn)) {
           return true;
         } else if (al_equal(hn, "funcall") || al_equal(hn, "apply")) {
           if (al_is_pair(al_tail(x)) &&
             al_is_sym(al_head(al_tail(x))) &&
             (!al_is_null(al_head(al_tail(x)))) &&
-            al_truthy([&]() -> AlVal {
-              const auto fn = al_string_downcase(al_str(al_head(al_tail(x))));
-              return (al_equal(fn, "sym") || al_equal(fn, "string-to-symbol"));
-            }())) {
+            xal_pre_dyn_sym_fn_p(al_string_downcase(al_str(al_head(al_tail(x)))))) {
             return true;
           } else {
             return xal_pre_ast_calls_sym_p(xal_pre_push_list(al_tail(x), rem));
@@ -1918,7 +1924,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+/// Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 // local
 [[nodiscard]] std::pair<bool, std::pair<bool, bool>> xal_pre_forms_safe_p(auto forms, auto exp_set, bool in_mod, bool has_priv, bool has_sym) {
   if (!al_is_pair(forms)) {
@@ -1938,10 +1944,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       if (al_equal(hn, "module") && al_is_pair(al_tail(f))) {
         const auto es = xal_pre_mod_exp_set(al_tail(al_tail(f)), AlMap{});
         const auto sub = xal_pre_forms_safe_p(al_tail(al_tail(f)), es, true, false, false);
-        if (!al_truthy(al_head(sub))) {
+        const auto hp2 = al_or(has_priv, [&]() -> AlVal { return al_head(al_tail(sub)); });
+        const auto hs2 = al_or(has_sym, [&]() -> AlVal { return al_tail(al_tail(sub)); });
+        if ((!al_truthy(al_head(sub))) || (al_truthy(hp2) && al_truthy(hs2))) {
           return std::pair<bool, std::pair<bool, bool>>{nullptr, al_cons(true, true)};
         } else {
-          return xal_pre_forms_safe_p(al_tail(forms), exp_set, in_mod, has_priv, has_sym);
+          return xal_pre_forms_safe_p(al_tail(forms), exp_set, in_mod, al_truthy(hp2), al_truthy(hs2));
         }
       } else if (al_equal(hn, "defmacro")) {
         const auto body = al_if((al_is_pair(al_tail(f)) && al_is_pair(al_tail(al_tail(f)))), [&]() { return al_tail(al_tail(al_tail(f))); }, [&]() { return nullptr; });
@@ -1960,39 +1968,49 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             return ((!(al_eq(exp_set, al_sym("star")))) && (!(al_has(exp_set, mn))));
           }
         );
-        if (xal_pre_ast_has_sym_p(std::vector<AlVal>{body}, "defmacro")) {
+        const auto hp2 = al_or(has_priv, [&]() -> AlVal { return is_priv; });
+        const auto hs2 = al_or(has_sym, [&]() -> AlVal { return xal_pre_ast_calls_sym_p(std::vector<AlVal>{body}); });
+        if (xal_pre_ast_has_sym_p(std::vector<AlVal>{body}, "defmacro") ||
+          (al_truthy(hp2) && al_truthy(hs2))) {
           return std::pair<bool, std::pair<bool, bool>>{nullptr, al_cons(true, true)};
         } else {
-          return xal_pre_forms_safe_p(
-            al_tail(forms),
-            exp_set,
-            in_mod,
-            (has_priv || al_truthy(is_priv)),
-            (has_sym || xal_pre_ast_calls_sym_p(std::vector<AlVal>{body}))
-          );
+          return xal_pre_forms_safe_p(al_tail(forms), exp_set, in_mod, al_truthy(hp2), al_truthy(hs2));
         }
       } else {
-        return xal_pre_forms_safe_p(
-          al_tail(forms),
-          exp_set,
-          in_mod,
-          has_priv,
-          (has_sym || xal_pre_ast_calls_sym_p(std::vector<AlVal>{f}))
-        );
+        const auto hs2 = al_or(has_sym, [&]() -> AlVal { return xal_pre_ast_calls_sym_p(std::vector<AlVal>{f}); });
+        if (has_priv && al_truthy(hs2)) {
+          return std::pair<bool, std::pair<bool, bool>>{nullptr, al_cons(true, true)};
+        } else {
+          return xal_pre_forms_safe_p(al_tail(forms), exp_set, in_mod, has_priv, al_truthy(hs2));
+        }
       }
     }
   }
 }
 
-/// True when unit source `src` is safe for filtered macro-prelude extraction.
+/// Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 // local
-[[nodiscard]] bool xal_unit_safe_for_filtered_pre_p(std::string src) {
-  if (!xal_may_have_defmacro_p(src)) {
-    return true;
-  } else {
+[[nodiscard]] std::pair<bool, std::pair<bool, bool>> xal_unit_pre_safety(std::string src) {
+  if (xal_may_have_defmacro_p(src)) {
     const auto pr = al_try_parse_lisp(src);
-    return (al_eq(al_at_c<0>(pr), al_sym("ok")) &&
-      al_truthy(al_head(xal_pre_forms_safe_p(al_at_c<1>(pr), al_sym("star"), false, false, false))));
+    if (al_eq(al_at_c<0>(pr), al_sym("ok"))) {
+      return xal_pre_forms_safe_p(al_at_c<1>(pr), al_sym("star"), false, false, false);
+    } else {
+      return std::pair<bool, std::pair<bool, bool>>{nullptr, al_cons(true, true)};
+    }
+  } else {
+    const auto low = al_string_downcase(src);
+    if ((al_string_find(low, "sym", int64_t{0}) < int64_t{0}) &&
+      (al_string_find(low, "parse-lisp", int64_t{0}) < int64_t{0})) {
+      return std::pair<bool, std::pair<bool, bool>>{true, al_cons(nullptr, nullptr)};
+    } else {
+      const auto pr = al_try_parse_lisp(src);
+      if (al_eq(al_at_c<0>(pr), al_sym("ok"))) {
+        return std::pair<bool, std::pair<bool, bool>>{true, al_cons(nullptr, xal_pre_ast_calls_sym_p(al_at_c<1>(pr)))};
+      } else {
+        return std::pair<bool, std::pair<bool, bool>>{nullptr, al_cons(true, true)};
+      }
+    }
   }
 }
 
@@ -2174,22 +2192,25 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+/// Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 /// Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 /// plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
 // local
-[[nodiscard]] std::pair<bool, XalStrset> xal_pre_scan_wl(XalIntlist wl, std::unordered_map<int64_t, AlVal> umap, XalStrset tok_set, bool seed_p) {
+[[nodiscard]] std::vector<AlVal> xal_pre_scan_wl(XalIntlist wl, std::unordered_map<int64_t, AlVal> umap, XalStrset tok_set, bool seed_p, bool has_priv, bool has_sym) {
   if (al_is_null(wl)) {
-    return std::pair<bool, XalStrset>{true, tok_set};
+    return std::vector<AlVal>{true, tok_set, has_priv, has_sym};
   } else {
     const auto ent = al_get(umap, al_head(wl));
     const auto s = al_head(ent);
     const auto u = al_tail(ent);
-    if (!xal_unit_safe_for_filtered_pre_p(s)) {
-      return std::pair<bool, XalStrset>{nullptr, tok_set};
+    const auto sf = xal_unit_pre_safety(s);
+    const auto hp2 = al_or(has_priv, [&]() -> AlVal { return al_head(al_tail(sf)); });
+    const auto hs2 = al_or(has_sym, [&]() -> AlVal { return al_tail(al_tail(sf)); });
+    if ((!al_truthy(al_head(sf))) || (al_truthy(hp2) && al_truthy(hs2))) {
+      return std::vector<AlVal>{nullptr, tok_set, true, true};
     } else {
       const auto ts1 = al_if((seed_p && al_is_null(al_nth(int64_t{5}, u))), [&]() { return xal_pre_add_src_imps(s, xal_pre_add_ext_refs(al_nth(int64_t{7}, u), tok_set)); }, [&]() { return xal_pre_scan_toks(s, xal_skip_shebang(s, al_len(s)), al_len(s), tok_set); });
-      return xal_pre_scan_wl(al_tail(wl), umap, ts1, seed_p);
+      return xal_pre_scan_wl(al_tail(wl), umap, ts1, seed_p, al_truthy(hp2), al_truthy(hs2));
     }
   }
 }
@@ -2218,9 +2239,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+/// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
 // local
-[[nodiscard]] AlVal xal_pre_closure_loop(XalIntlist wl, int64_t n, std::unordered_map<int64_t, AlVal> umap, XalStrset tok_set, std::unordered_map<int64_t, bool> rset, bool seed_p) {
+[[nodiscard]] AlVal xal_pre_closure_loop(XalIntlist wl, int64_t n, std::unordered_map<int64_t, AlVal> umap, XalStrset tok_set, std::unordered_map<int64_t, bool> rset, bool seed_p, bool has_priv, bool has_sym) {
   if (al_is_null(wl)) {
     if (al_len(rset) < n) {
       return rset;
@@ -2228,12 +2249,21 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       return nullptr;
     }
   } else {
-    const auto sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p);
-    if (!al_truthy(al_head(sc))) {
+    const auto sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p, has_priv, has_sym);
+    if (!al_truthy(al_at_c<0>(sc))) {
       return nullptr;
     } else {
-      const auto pr = xal_pre_pull_deps(int64_t{0}, n, umap, al_tail(sc), rset, nullptr);
-      return xal_pre_closure_loop(al_tail(pr), n, umap, al_tail(sc), al_head(pr), false);
+      const auto pr = xal_pre_pull_deps(int64_t{0}, n, umap, al_at_c<1>(sc), rset, nullptr);
+      return xal_pre_closure_loop(
+        al_tail(pr),
+        n,
+        umap,
+        al_at_c<1>(sc),
+        al_head(pr),
+        false,
+        al_truthy(al_at_c<2>(sc)),
+        al_truthy(al_at_c<3>(sc))
+      );
     }
   }
 }
@@ -2266,8 +2296,20 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       } else {
         return xal_pre_skip_balanced(s, al_fx_add(i, int64_t{1}), n, al_fx_sub(depth, int64_t{1}));
       }
-    } else {
+    } else if ((c == int64_t{44}) &&
+      (al_fx_add(i, int64_t{1}) < n) &&
+      (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{64})) {
+      return xal_pre_skip_balanced(s, al_fx_add(i, int64_t{2}), n, depth);
+    } else if (al_truthy(xal_is_lisp_delim(c))) {
       return xal_pre_skip_balanced(s, al_fx_add(i, int64_t{1}), n, depth);
+    } else {
+      const auto [e, _up] = xal_scan_lisp_atom(s, i, n, nullptr);
+      return xal_pre_skip_balanced(
+        s,
+        al_if((e > i), [&]() { return e; }, [&]() { return al_fx_add(i, int64_t{1}); }),
+        n,
+        depth
+      );
     }
   }
 }
@@ -2508,7 +2550,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 al_at_c<0>(seed),
                 AlMap{},
                 al_at_c<1>(seed),
-                true
+                true,
+                false,
+                false
               );
             } else {
               return nullptr;

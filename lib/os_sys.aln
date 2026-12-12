@@ -76,25 +76,55 @@
     (if (fx>= n 4503599627370495) -1 (fx+ n 1)))
 
   ;; Registry of leading error tokens every driver must use (section 3.2); append-only.
-  (def- err-codes () -> (list str)
-    '("ERR_ARG" "ERR_PATH" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL" "ERR_STATE" "ERR_MOVED"
-      "ERR_PERM" "ERR_ENOENT" "ERR_EXIST" "ERR_CAS" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_DST" "ERR_SIZE"
-      "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND" "ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"
-      "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
+  (def- err-codes () -> str
+    "|ERR_ARG|ERR_PATH|ERR_RIGHTS|ERR_REVOKED|ERR_STALE|ERR_PRINCIPAL|ERR_STATE|ERR_MOVED|ERR_PERM|ERR_ENOENT|ERR_EXIST|ERR_CAS|ERR_QUOTA|ERR_RO|ERR_ONESHOT|ERR_DST|ERR_SIZE|ERR_LIMIT|ERR_NOSYS|ERR_KIND|ERR_CORRUPT|ERR_SIG|ERR_ROLLBACK|ERR_DEV_FAULT|ERR_DEV_TIMEOUT|ERR_NET_RESET|ERR_NET_TIMEOUT|ERR_NET_PROTO|")
 
-  ;; Format a registry error as `CODE: detail`.
+  ;; Zero-alloc scan of pipe-delimited registry `|TOK1|TOK2|...|` for single-token prefix [0..na) of s (rejecting '|' inside s).
+  (def- pipe-has-pfx ((reg str) (pos i64) (rn i64) (s str) (na i64) (i i64)) -> bool
+    (cond
+      ((fx>= pos rn) nil)
+      ((fx= i na)
+       (if (and (fx< (fx+ pos na) rn) (fx= (byte reg (fx+ pos na)) 124)) t
+         (pipe-has-pfx reg (fx+ pos 1) rn s na -1)))
+      ((fx< i 0)
+       (pipe-has-pfx reg (fx+ pos 1) rn s na (if (fx= (byte reg pos) 124) 0 -1)))
+      ((and (fx< (fx+ pos i) rn) (not (fx= (byte s i) 124)) (fx= (byte reg (fx+ pos i)) (byte s i)))
+       (pipe-has-pfx reg pos rn s na (fx+ i 1)))
+      (t (pipe-has-pfx reg (fx+ pos i) rn s na -1))))
+
+  ;; Format a registry error as `CODE: detail` using binary `cat` (avoids variadic string-append and strbuf pulls on T0).
   (def os-err ((code str) (detail str)) -> str
-    (cat code ": " detail))
+    (cat (cat code ": ") detail))
+
+  ;; Find the byte index of the first ':' (58) or ' ' (32) in e, or (len e) if neither occurs.
+  (def- err-code-end ((e str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte e i))) (if (or (fx= c 58) (fx= c 32)) i (err-code-end e (fx+ i 1) n)))))
+
+  ;; Copy prefix [i..end) of string e using binary `cat` + `bytes-byte` (avoids pulling generic substring/strbuf runtime on T0).
+  (def- copy-pfx ((e str) (i i64) (end i64) (acc str)) -> str
+    (if (fx>= i end) acc (copy-pfx e (fx+ i 1) end (cat acc (bytes-byte (byte e i))))))
 
   ;; Return the leading registry token of an error string (text before the first `:` or space).
   (def os-err-code ((e str)) -> str
-    (let* ((c (string-find e ":" 0)) (sp (string-find e " " 0))
-           (end (cond ((and (fx>= c 0) (or (fx< sp 0) (fx< c sp))) c) ((fx>= sp 0) sp) (t (len e)))))
-      (sub e 0 end)))
+    (let ((end (err-code-end e 0 (len e))))
+      (if (fx= end (len e)) e (copy-pfx e 0 end ""))))
+
+  ;; Tail-recursively compare prefix [0..n) of string a against string b byte-for-byte.
+  (def- str-eq-at ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (byte a i) (byte b i))) nil) (t (str-eq-at a b (fx+ i 1) n))))
+
+  (def- str-pfx-eq-p ((a str) (na i64) (b str)) -> bool
+    (and (fx= na (len b)) (str-eq-at a b 0 na)))
+
+  ;; True iff prefix [0..na) of string s appears in string list xs (zero-alloc, no generic equality runtime).
+  (def- str-pfx-in-list-p ((s str) (na i64) (xs (list str))) -> bool
+    (if (null xs) nil (if (str-pfx-eq-p s na (car xs)) t (str-pfx-in-list-p s na (cdr xs)))))
 
   ;; True when an error string starts with a registry code.
   (def os-err-known-p ((e str)) -> bool
-    (not (null (member (os-err-code e) (err-codes)))))
+    (let ((na (err-code-end e 0 (len e))) (reg (err-codes)))
+      (and (fx> na 0) (pipe-has-pfx reg 1 (len reg) e na 0))))
 
   ;; Build a successful trap result.
   (def os-ok ((kst any) (val any)) -> (vec any)
@@ -129,24 +159,25 @@
 
   ;; True for any op a conforming driver must recognize (unknown ops fail ERR_NOSYS).
   (def os-op-known-p ((op str)) -> bool
-    (or (not (null (member op (os-syscall-names)))) (not (null (member op (os-service-names))))))
+    (let ((n (len op)))
+      (or (str-pfx-in-list-p op n (os-syscall-names)) (str-pfx-in-list-p op n (os-service-names)))))
 
   ;; Validate a driver result shape so a buggy driver fails closed instead of leaking malformed values.
   (def- trap-result-p ((r any)) -> bool
-    (and (vecp r) (fx= (len r) 3) (or (eq (at r 1) t) (and (null (at r 1)) (stringp (at r 2))))))
+    (and (vecp r) (fx= (vec-len r) 3) (or (eq (vec-ref r 1) t) (and (null (vec-ref r 1)) (stringp (vec-ref r 2))))))
 
   ;; Invoke a driver trap; malformed results become ERR_STATE and failed traps preserve the input state.
   (def os-trap ((drv OsDriver) (kst any) (p Principal) (op str) (args (vec any))) -> (vec any)
     (let ((r (funcall (osdriver-trap drv) kst p op args)))
       (cond ((not (trap-result-p r))
-             (os-fail kst "ERR_STATE" (cat "driver " (osdriver-name drv) " returned malformed result")))
-            ((null (at r 1)) (vec kst nil (at r 2)))
+             (os-fail kst "ERR_STATE" (cat (cat "driver " (osdriver-name drv)) " returned malformed result")))
+            ((null (vec-ref r 1)) (vec kst nil (vec-ref r 2)))
             (t r))))
 
   ;; Drain pending effects through the driver; a malformed result yields no effects and the input state.
   (def os-drain ((drv OsDriver) (kst any)) -> (vec any)
     (let ((r (funcall (osdriver-drain drv) kst)))
-      (if (and (vecp r) (fx= (len r) 2) (vecp (at r 1))) r (vec kst (vec)))))
+      (if (and (vecp r) (fx= (vec-len r) 2) (vecp (vec-ref r 1))) r (vec kst (vec)))))
 
   ;; Per-transfer frame handle id `fid@k`, where k is the frame's move count at issue time.
   (def os-handle-id ((fid str) (k i64)) -> str
