@@ -711,6 +711,35 @@
                           ((r/Ok nb2) (equal (sp/geohashneighbors-w nb2) h)))))))))
     (and v1 v2 v3 v4 dec-ok nb-ok wrap-ok)))
 
+;; Build a T-tooth comb polygon (base y=-1, tips y=3, troughs y=0, 2T+2 vertices) for >128-pair growth regression.
+(def- comb-teeth ((tt i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx= i tt)
+    acc
+    (let ((x0 (f64* 2.0 (f64 i))))
+      (comb-teeth tt (fx+ i 1) (cons (f64+ x0 1.0) (cons 0.0 (cons x0 (cons 3.0 acc))))))))
+
+;; Verify polygon boolean pair-buffer growth beyond initial 128 pairs: 33-tooth comb (68 verts) vs horizontal strip.
+(def- check-comb-growth ((lim sp/SpatialLimits)) -> bool
+  (let* ((tt 33) (xend (f64* 2.0 (f64 tt)))
+         (pts (append (list 0.0 -1.0 xend -1.0) (comb-teeth tt 0 nil)))
+         (comb (match (sp/poly-ring (f64-vec-from-list pts))
+                 ((r/Err _) nil)
+                 ((r/Ok rg) (match (sp/multi-poly (vec rg)) ((r/Err _) nil) ((r/Ok m) m)))))
+         (strip (match (sp/poly-ring (f64-vec-from-list
+                         (list -1.0 1.0 (f64+ 1.0 xend) 1.0 (f64+ 1.0 xend) 2.0 -1.0 2.0)))
+                  ((r/Err _) nil)
+                  ((r/Ok rg) (match (sp/multi-poly (vec rg)) ((r/Err _) nil) ((r/Ok m) m))))))
+    (if (or (null comb) (null strip))
+      nil
+      (let* ((ai (match (sp/poly-intersect comb strip lim)
+                   ((r/Err _) -1.0)
+                   ((r/Ok m) (if (sp/poly-valid? m) (r/result-unwrap-or (sp/poly-area m) -1.0) -1.0))))
+             (au (match (sp/poly-union comb strip lim)
+                   ((r/Err _) -1.0)
+                   ((r/Ok m) (if (sp/poly-valid? m) (r/result-unwrap-or (sp/poly-area m) -1.0) -1.0)))))
+        (and (f64< (absf (f64- ai 32.5)) 1.0e-9)
+             (f64< (absf (f64- au 198.5)) 1.0e-9))))))
+
 ;; Deterministic oracle transcript hashed across -O1, -O2, GC64K, and AArch64 -O2.
 (def main () -> str
   (let* ((lim (sp/spatial-default-limits))
@@ -719,10 +748,11 @@
          (idem (and (check-idempotence (star-mp 0.0 0.0 3.0 1.2 0.2 7) lim)
                     (check-idempotence (frame-mp 0.0 0.0 6.0 1.5) lim)))
          (cb (check-centroid-and-buffer lim))
+         (cg (check-comb-growth lim))
          (hb (check-hilbert-256 0 0 0 0))
          (he (check-hilbert-extremes))
          (gh (check-geohash))
-         (ok (and (fx< (string-find rt "FAIL" 0) 0) (fx> bp 50000) idem cb (fx>= hb 0) he gh)))
-    (cat "rtree={" rt "} bool_pts=" (str bp) " idem=" (str idem) " cb=" (str cb)
+         (ok (and (fx< (string-find rt "FAIL" 0) 0) (fx> bp 50000) idem cb cg (fx>= hb 0) he gh)))
+    (cat "rtree={" rt "} bool_pts=" (str bp) " idem=" (str idem) " cb=" (str cb) " cg=" (str cg)
          " hilbert=" (str hb) " he=" (str he) " gh=" (str gh)
          (if ok " ALL_TESTS_PASSED" " FAILED"))))
