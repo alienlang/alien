@@ -103135,7 +103135,7 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
         snprintf(errbuf, errsz, "FlashAttention requires a CUDA session");
         return false;
     }
-    if (st->cu.is_mock || strtoul(st->sm_arch + 3, NULL, 10) < 80) {
+    if (st->cu.is_mock || strncmp(st->sm_arch, "sm_", 3) != 0 || strtoul(st->sm_arch + 3, NULL, 10) < 80) {
         strcpy(errcode, "ERR_UNSUPPORTED");
         snprintf(errbuf, errsz, "FlashAttention requires a physical sm_80 or later device");
         return false;

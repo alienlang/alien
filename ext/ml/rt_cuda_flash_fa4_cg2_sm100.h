@@ -3558,7 +3558,7 @@ static const char RT_FLASH_FA4_CG2_SM100_PTX[] =
 static inline bool rt_fa4_cg2_enabled(int sq, int64_t nwork_clusters) {
     const char *env = getenv("ALIEN_ML_FA4_CG2");
     if (env && strcmp(env, "0") == 0) return false;
-    if (sq < 256) return false;
+    if (sq < 256 || nwork_clusters <= 0) return false;
     if (env && strcmp(env, "1") == 0) return true;
     return sq >= 512 && nwork_clusters >= 8;
 }
@@ -3567,10 +3567,11 @@ static inline bool rt_fa4_cg2_encode_half_tmap(
     RtFa4TensorMapEncodeTiledFn fn_enc, RtFa4TensorMap *out, CUdeviceptr ptr,
     int b, int h, int seq, int bshd, uint32_t box_s, int l2_promo
 ) {
-    if (!fn_enc || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
+    if (!fn_enc || !out || !ptr || b <= 0 || h <= 0 || seq <= 0 || box_s == 0u) return false;
     if (((uint64_t)ptr & 15ULL) != 0ULL) return false;
     if (!bshd) {
         uint64_t bh = (uint64_t)b * (uint64_t)h;
+        if (bh > (uint64_t)INT32_MAX) return false;
         uint64_t s_stride = (uint64_t)seq * 256ULL;
         if (s_stride >= (1ULL << 40)) return false;
         uint64_t gdim[3] = { 128ULL, (uint64_t)seq, bh };
@@ -3583,8 +3584,9 @@ static inline bool rt_fa4_cg2_encode_half_tmap(
                       RT_FA4_TMAP_OOB_NONE) == CUDA_SUCCESS;
     } else {
         uint64_t h_stride = (uint64_t)h * 256ULL;
-        uint64_t b_stride = (uint64_t)seq * h_stride;
-        if (b_stride >= (1ULL << 40)) return false;
+        uint64_t b_stride = 0;
+        if (__builtin_mul_overflow((uint64_t)seq, h_stride, &b_stride) || b_stride >= (1ULL << 40))
+            return false;
         uint64_t gdim[4] = { 128ULL, (uint64_t)h, (uint64_t)seq, (uint64_t)b };
         uint64_t gstr[3] = { 256ULL, h_stride, b_stride };
         uint32_t box[4]  = { 64u, 1u, box_s, 1u };
