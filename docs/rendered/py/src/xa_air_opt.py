@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3008,10 +3008,10 @@ def xa_air_opt_licm_ib_join(ks, ge0, ltm, acc):
         v = head(ks)
         return xa_air_opt_licm_ib_join(tail(ks), ge0, ltm, (map_put(acc, v, ltm.get(v)) if (v in ge0) else acc))
 
-# Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering `pre`.
+# Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering non-entry `pre`.
 # local
 def xa_air_opt_licm_cstr_ib_pre(pre, preds_m, blocks, bm):
-    if (not numberp(pre)):
+    if (not (numberp(pre) and (pre > 0))):
         return None
     else:
         ps = preds_m.get(pre)
@@ -3019,14 +3019,17 @@ def xa_air_opt_licm_cstr_ib_pre(pre, preds_m, blocks, bm):
             return None
         else:
             dp = head(ps)
+            pre_nm = xa_air_blk_name(al_vec_ref(blocks, pre))
             dblk = al_vec_ref(blocks, dp)
             term = xa_air_blk_term(dblk)
             targs = (None if (term is None) else xa_air_term_args(term))
-            if (not ((not (term is None)) and
+            if (not ((not al_num_eq(dp, pre)) and
+                (not (term is None)) and
                 al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "br") and
                 al_num_eq(xa_list_len(targs), 3) and
                 al_truthy(xa_air_opt_licm_var_p(nth(0, targs))) and
-                al_equal(nth(1, nth(1, targs)), xa_air_blk_name(al_vec_ref(blocks, pre))))):
+                al_equal(nth(1, nth(1, targs)), pre_nm) and
+                (not al_equal(nth(1, nth(2, targs)), pre_nm)))):
                 return None
             else:
                 dins = bm.get(dp)
@@ -3097,6 +3100,11 @@ def xa_air_opt_licm_cstr_loadx_ok_p(args, cx):
             slen = tail(ccx).get(xa_air_opt_licm_resolve(nth(1, s), cx[8], 0))
             k = head(ccx).get(xa_air_opt_licm_resolve(nth(1, ix), cx[8], 0))
             return (numberp(slen) and (numberp(k) and (al_bool((k > 0)) and al_bool((k <= slen)))))
+
+# Immutable-string `l.loadx` LICM fixtures: guarded non-entry preheader (moves), both-arms `br ok pre pre` (stays),
+# and block-0 entry preheader guarded only by a backedge (stays).
+def xa_air_opt_licm_st_cstr_src():
+    return ("  (func licm_cstr_ok ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok pre bail))\n" + "    (block pre () (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block bail () (ret (i -1))) (block done () (ret acc)))\n" + "  (func licm_cstr_both ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok (pre (i 1)) (pre (i 2))))\n" + "    (block pre ((t0 i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block done () (ret acc)))\n" + "  (func licm_cstr_pre0 ((o i64) (m i64) (k i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n" + "    (block entry ((o i64) (m i64) (k i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body after))\n" + "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n" + "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n" + "    (block after () (= (ok b1) (l.ult o (i 8))) (= (k2 i64) (l.sub k (i 1))) (br ok (entry o m k2) done))\n" + "    (block done () (ret acc)))\n")
 
 # Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
 # by a cold call, a box read only by an unboxing load (forwarded, then deleted), a loop memo box read only on a rare
