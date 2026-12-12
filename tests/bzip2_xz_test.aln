@@ -92,10 +92,13 @@
       (stress-payload (fx+ i 1) n c
                       (if (fx= tag 0) (strbuf-push-str! out "ABCD") (strbuf-push-byte! out (fxand c 255)))))))
 
-;; Pins O(1) call-stack depth across LZMA1/LZMA2/XZ/Bzip2 encode+decode on Wasm32 --wasm-no-tail-call.
+;; Pins O(1) call-stack depth across LZMA1/LZMA2/XZ/Bzip2 (including 2,000-block small-block Bzip2 encode) on Wasm32 --wasm-no-tail-call.
 (def- check-wasm-no-tail-call-stack () -> bool
-  (let ((s (stress-payload 0 18000 305419896 (strbuf-new 32768))))
+  (let ((s (stress-payload 0 18000 305419896 (strbuf-new 32768)))
+        (mb (b/repeat-pattern "abcdefgh" 16000))
+        (small-lim (lim/make-codeclimits 67108864 67108864 10)))
     (and (roundtrip 0 (bz/bzip2-encode s) s)
+         (roundtrip 0 (bz/bzip2-encode-opts mb 1 small-lim) mb)
          (roundtrip 2 (lz/lzma-encode s) s)
          (roundtrip 3 (lz/lzma2-encode s) s)
          (roundtrip 1 (xz/xz-encode-opts s 4 8 4096 (lim/default-limits)) s))))

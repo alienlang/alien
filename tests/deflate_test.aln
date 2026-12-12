@@ -1216,6 +1216,30 @@
          (raw (cat (rep blk 4000) fin)))
     (check "4000 stored blocks O(1) stack" (ok-is (z/deflate-decompress raw) (rep "a" 4000)) tl)))
 
+;; Appends n pseudo-random bytes using an LCG into sb, returning (values next-state sb).
+(def- mk-sparse-rand ((i i64) (n i64) (st i64) (sb strbuf)) -> (values i64 strbuf)
+  (if (fx>= i n) (values st sb)
+    (let ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (mk-sparse-rand (fx+ i 1) n st1 (strbuf-push-byte! sb (fxand (fxshr st1 16) 255))))))
+
+;; Appends 16-byte matches separated by 2-byte unique counters to trigger long-match paths in enc-2way-sparse.
+(def- mk-sparse-matches ((i i64) (n i64) (sb strbuf)) -> strbuf
+  (if (fx>= i n) sb
+    (mk-sparse-matches (fx+ i 1) n (strbuf-push-u16! (strbuf-push-str! sb "ABCDEFGHIJKLMNOP") (fx+ 10000 i)))))
+
+;; Builds a 130,528-byte payload whose 8 repeat-hits sample windows hit random bytes while gaps hold 6,768 16-byte matches.
+(def- mk-sparse-long-payload ((k i64) (st i64) (sb strbuf)) -> str
+  (if (fx>= k 8)
+    (bind ((_st i64) (s2 strbuf)) (mk-sparse-rand 0 512 st sb) (strbuf-to-str s2))
+    (bind ((st1 i64) (s1 strbuf)) (mk-sparse-rand 0 1024 st sb)
+      (mk-sparse-long-payload (fx+ k 1) st1 (mk-sparse-matches (fx* k 846) (fx* (fx+ k 1) 846) s1)))))
+
+;; Exercises O(1) Wasm32 --wasm-no-tail-call stack depth across 6,768 long matches in enc-2way-sparse.
+(def- t-o1-stack-enc-sparse ((tl Tally)) -> Tally
+  (let* ((src (mk-sparse-long-payload 0 42 (strbuf-new 132000)))
+         (wire (z/deflate-compress-level src 6)))
+    (check "enc-2way-sparse 6768 long matches O(1) stack" (ok-is (z/deflate-decompress wire) src) tl)))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1236,7 +1260,8 @@
               (t-zfilt-zrun)
               (t-sparse-fast)
               (t-zlib-range)
-              (t-o1-stack))))
+              (t-o1-stack)
+              (t-o1-stack-enc-sparse))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
