@@ -590,8 +590,51 @@
         (ck (err? (jpt/json-patch-apply-ops doc-nest ops-nest o7)) "nested 3-elem array walk rejects at 7 steps")
         (ck (res/ok-p (jpt/json-patch-apply-ops doc-nest ops-nest o8)) "nested 3-elem array walk passes at exact 8 steps")))))
 
+;; Verifies count-val max-nodes/max-depth enforcement (including PCopy cache hits), NaN container ident? parity,
+;; and Wasm32 --wasm-no-tail-call --wasm-compact stack safety on deep fast-val-size and sdiff-direct+ident-at?.
+(def case-patch-caps-and-wasm-stack () -> str
+  (let* ((doc0 (jp/JObj (map "a" (jp/JInt 1))))
+         (o-def (jpt/default-patch-opts))
+         (o-n0 (match (jpt/patch-opts 0 128 10000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (o-n1 (match (jpt/patch-opts 1 128 10000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (o-d1 (match (jpt/patch-opts 100 1 10000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (o-d3 (match (jpt/patch-opts 100 3 10000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (o-n100 (match (jpt/patch-opts 100 128 10000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (o-deep (match (jpt/patch-opts 500000 5000 10000000) ((res/Ok o) o) ((res/Err e) (error e))))
+         (doc-big (jp/JObj (map "x" (jp/JArr (vec-make 90 (jp/JInt 1))))))
+         (doc-d (jp/JObj (map "x" (jp/JArr (vec (jp/JArr (vec (jp/JInt 1))))))))
+         (nan (jp/JFloat (f64/ 0.0 0.0)))
+         (arr-nan (jp/JArr (vec nan)))
+         (obj-nan (jp/JObj (map "x" nan)))
+         (v100 (deep-obj 100 (jp/JInt 1)))
+         (v600 (deep-obj 600 (jp/JInt 1)))
+         (da (deep-obj 48 (jp/JArr (vec (deep-obj 64 (jp/JInt 1)) (jp/JInt 2)))))
+         (db (deep-obj 48 (jp/JArr (vec (deep-obj 64 (jp/JInt 1)) (jp/JInt 3))))))
+    (verdict "patch-caps-and-wasm-stack"
+      (->> nil
+        (ck (err? (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/x" (jp/JInt 1))) o-n0))
+            "max-nodes=0 rejects inserting 1 node")
+        (ck (err? (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/x" (jp/JInt 1)) (jp/PAdd "/y" (jp/JInt 2))) o-n1))
+            "max-nodes=1 rejects inserting 2 nodes")
+        (ck (err? (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/x" (jp/JArr (vec)))) o-d1))
+            "max-depth=1 rejects empty array at depth 1")
+        (ck (err? (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/x" (jp/JObj (map)))) o-d1))
+            "max-depth=1 rejects empty object at depth 1")
+        (ck (err? (jpt/json-patch-apply-ops doc-big (list (jp/PCopy "/x" "/a") (jp/PCopy "/x" "/b")) o-n100))
+            "PCopy cache hit enforces max-nodes=100")
+        (ck (err? (jpt/json-patch-apply-ops doc-d (list (jp/PCopy "/x" "/a") (jp/PCopy "/x" "/a/0/0")) o-d3))
+            "PCopy cache hit enforces max-depth=3")
+        (ck (and (not (jpt/json-identical? arr-nan arr-nan)) (not (jpt/json-identical? obj-nan obj-nan)))
+            "json-identical? matches jp/jval-identical? on shared NaN containers")
+        (ck (res/ok-p (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/d100" v100)) o-def))
+            "depth-100 PAdd runs in bounded Wasm32 stack under default opts")
+        (ck (res/ok-p (jpt/json-patch-apply-ops doc0 (list (jp/PAdd "/d600" v600)) o-deep))
+            "depth-600 PAdd runs in bounded Wasm32 stack under custom max-depth")
+        (ck (res/ok-p (jpt/json-diff-ops da db))
+            "sdiff depth 48+64 runs in bounded Wasm32 --wasm-compact stack")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack)
     "ALL_TESTS_PASSED"))
