@@ -1032,19 +1032,10 @@ function xaAirPwfRoBlksP(blocks, b, nb) {
   }
 }
 
+/** Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`). */
 function xaAirPwfRoFns(fns, acc) {
-  if ((fns === null)) {
-    return acc;
-  } else {
-    const fn = head(fns);
-    const blks = xaAirFnBlocks(fn);
-    const nb = (vecp(blks) ? al_len(blks) : 0n);
-    return xaAirPwfRoFns(tail(fns), (
-      ((nb > 0n) && al_truthy(xaAirPwfRoBlksP(blks, 0n, nb)))
-        ? mapPut(acc, al_str(xaAirFnName(fn)), true)
-        : acc
-    ));
-  }
+  const _ = acc;
+  return xaAirPwfRoFnsGfp(fns);
 }
 
 /**
@@ -2037,7 +2028,7 @@ function xaAirPwfRun(fn, blocks, nb, roFns) {
   const sites0 = xaAirPwfSites(blocks, 0n, nb, preds0, defs0, uses0, blkidx0, null);
   const fnC = (
     (xaListLen(sites0) >= 3n)
-      ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, uses0, sites0)
+      ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, tail(cfg0), uses0, sites0)
       : fn
   );
   const fused = al_bool((!(al_eq(fnC, fn))));

@@ -918,18 +918,10 @@ def xa_air_pwf_ro_blks_p(blocks, b, nb):
         else:
             return None
 
+# Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 def xa_air_pwf_ro_fns(fns, acc):
-    if (fns is None):
-        return acc
-    else:
-        fn = head(fns)
-        blks = xa_air_fn_blocks(fn)
-        nb = (al_len(blks) if vecp(blks) else 0)
-        return xa_air_pwf_ro_fns(tail(fns), (
-            map_put(acc, str(xa_air_fn_name(fn)), True)
-            if ((nb > 0) and al_truthy(xa_air_pwf_ro_blks_p(blks, 0, nb)))
-            else acc
-        ))
+    _ = acc
+    return xa_air_pwf_ro_fns_gfp(fns)
 
 # Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 # ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
@@ -1725,7 +1717,7 @@ def xa_air_pwf_run(fn, blocks, nb, ro_fns):
     uses0 = xa_air_pwf_uses(blocks, 0, nb, {})
     sites0 = xa_air_pwf_sites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, None)
     fn_c = (
-        xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, uses0, sites0)
+        xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, tail(cfg0), uses0, sites0)
         if (xa_list_len(sites0) >= 3)
         else fn
     )

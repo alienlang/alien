@@ -1910,19 +1910,17 @@ xa_air_opt_l_dp_pure_st(St, NogcNotcP) ->
     Am = al_at(St, 5),
     Pm1 = case al_truthy(NogcNotcP) of
         true -> Pm;
-        false ->
-            case (al_len(Pm) =:= 0) of
-                true -> Pm;
-                false -> xa_air_opt_dp_keep_ptr_inv(maps:keys(Pm), Pm, #{})
-            end
+        false -> case (al_len(Pm) =:= 0) of
+            true -> Pm;
+            false -> xa_air_opt_dp_keep_ptr_inv(maps:keys(Pm), Pm, #{})
+        end
     end,
     Am1 = case al_truthy(NogcNotcP) of
         true -> Am;
-        false ->
-            case (al_len(Am) =:= 0) of
-                true -> Am;
-                false -> xa_air_opt_dp_keep_vl(maps:keys(Am), Am, #{})
-            end
+        false -> case (al_len(Am) =:= 0) of
+            true -> Am;
+            false -> xa_air_opt_dp_keep_vl(maps:keys(Am), Am, #{})
+        end
     end,
     al_vec([
         al_at(St, 0),
@@ -2694,7 +2692,15 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Acc, Chg) 
                     (Op =:= "call.rt") andalso
                     al_pairp(al_cdr(Args)) andalso
                     (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                    al_truthy(xa_air_opt_dp_len_pres_rt_p(xa_air_v_callee_name(Args)))) of
+                    al_truthy(begin
+                        Rtn = xa_air_v_callee_name(Args),
+                        case xa_air_opt_dp_len_pres_rt_p(Rtn) of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                (((Rtn =:= "rt_fbip_vec_set") orelse (Rtn =:= "rt_b_vec_set")) andalso
+                                    maps:is_key(("s104:" ++ xa_air_opt_dp_ref_get(xa_air_v_op_arg1(al_nth(1, Args)), PtrM0a)), PtrM0a))
+                        end
+                    end)) of
                     true -> xa_air_v_op_arg1(al_nth(1, Args));
                     false -> nil
                 end

@@ -7783,7 +7783,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         ),
         xa_air_opt_st_hcheck_bp_check()
       ), xa_air_opt_st_srng_binop_checks()),
-      al_append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())
+      al_append(xa_air_opt_su_selftest(), al_append(xa_air_opt_kd_selftest(), xa_air_opt_r496_selftest()))
     );
   }
 }

@@ -1766,8 +1766,32 @@ private fun xaAirOptLDpFnNogcP(blocks: List<Any?>, b: Long, nb: Long): Any? {
 private fun xaAirOptLDpPureSt(st: Any?, nogcNotcP: Any?): Any? {
     val pm = st[4]
     val am = st[5]
-    val pm1 = if (nogcNotcP != null) pm else if (pm.size == 0L) pm else xaAirOptDpKeepPtrInv(mapKeys(pm), pm, emptyMap())
-    val am1 = if (nogcNotcP != null) am else if (am.size == 0L) am else xaAirOptDpKeepVl(mapKeys(am), am, emptyMap())
+    val pm1 = run {
+        when {
+            nogcNotcP != null -> {
+                pm
+            }
+            pm.size == 0L -> {
+                pm
+            }
+            else -> {
+                xaAirOptDpKeepPtrInv(mapKeys(pm), pm, emptyMap())
+            }
+        }
+    }
+    val am1 = run {
+        when {
+            nogcNotcP != null -> {
+                am
+            }
+            am.size == 0L -> {
+                am
+            }
+            else -> {
+                xaAirOptDpKeepVl(mapKeys(am), am, emptyMap())
+            }
+        }
+    }
     return listOf(st[0], st[1], st[2], st[3], pm1, am1, st[6], st[7])
 }
 
@@ -2452,7 +2476,12 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                     op == "call.rt" &&
                     pairp(args.second) &&
                     xaAirVOpTag(nth(1L, args)) == "var" &&
-                    xaAirOptDpLenPresRtP(xaAirVCalleeName(args)) != null) -> {
+                    run {
+                        val rtn = xaAirVCalleeName(args)
+                        (xaAirOptDpLenPresRtP(rtn) != null ||
+                            ((rtn == "rt_fbip_vec_set" || rtn == "rt_b_vec_set") &&
+                                ptrM0a.containsKey("s104:" + xaAirOptDpRefGet(xaAirVOpArg1(nth(1L, args)), ptrM0a))))
+                    } != null) -> {
                     xaAirVOpArg1(nth(1L, args))
                 }
                 else -> {

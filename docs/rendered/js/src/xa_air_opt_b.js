@@ -1644,16 +1644,8 @@ function xaAirOptLDpFnNogcP(blocks, b, nb) {
 function xaAirOptLDpPureSt(st, nogcNotcP) {
   const pm = al_at(st, 4n);
   const am = al_at(st, 5n);
-  const pm1 = (
-    al_truthy(nogcNotcP)
-      ? pm
-      : ((al_len(pm) === 0n) ? pm : xaAirOptDpKeepPtrInv(mapKeys(pm), pm, new Map()))
-  );
-  const am1 = (
-    al_truthy(nogcNotcP)
-      ? am
-      : ((al_len(am) === 0n) ? am : xaAirOptDpKeepVl(mapKeys(am), am, new Map()))
-  );
+  const pm1 = (al_truthy(nogcNotcP) ? pm : ((al_len(pm) === 0n) ? pm : xaAirOptDpKeepPtrInv(mapKeys(pm), pm, new Map())));
+  const am1 = (al_truthy(nogcNotcP) ? am : ((al_len(am) === 0n) ? am : xaAirOptDpKeepVl(mapKeys(am), am, new Map())));
   return [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), pm1, am1, al_at(st, 6n), al_at(st, 7n)];
 }
 
@@ -2246,7 +2238,16 @@ function xaAirOptLDpInsts(insts, i, n, st, gsubst, valtbl, noTcP, blocks, acc, c
       al_equal(op, "call.rt") &&
       pairp(tail(args)) &&
       al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
-      al_truthy(xaAirOptDpLenPresRtP(xaAirVCalleeName(args)))) ? xaAirVOpArg1(nth(1n, args)) : null));
+      al_truthy((() => {
+        const rtn = xaAirVCalleeName(args);
+        return al_or(
+          xaAirOptDpLenPresRtP(rtn),
+          () => (
+            (al_equal(rtn, "rt_fbip_vec_set") || al_equal(rtn, "rt_b_vec_set")) &&
+            al_bool(ptrM0a.has(("s104:" + xaAirOptDpRefGet(xaAirVOpArg1(nth(1n, args)), ptrM0a))))
+          )
+        );
+      })())) ? xaAirVOpArg1(nth(1n, args)) : null));
     const ptrM0 = ((refSrc === null) ? ptrM0a : mapPut(ptrM0a, ("ref:" + d0), xaAirOptDpRefGet(refSrc, ptrM0a)));
     const addM0 = (
       ((!al_truthy(hasAdd)) || al_truthy(keepAdd))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2964,4 +2964,101 @@ def xa_air_opt_sb_batch_fn(fn):
         else:
             merged = xa_air_opt_h_merge_blks(blocks, 0, nb, edits, None)
             return xa_air_opt_sar3_cancel_fn(xa_air_opt_dce_fn(xa_air_opt_rebuild_fn(fn, xa_air_opt_l_append_blks(merged, 0, nb, extra, None))))
+
+# Build a 3-site PWF chain AIR-L fixture whose intermediate join `j1` loads `(len-of vj1)` so chain fusion clones it.
+# local
+def xa_air_opt_r496_pwf_src():
+    return ("(air-module r496_pwf (func f ((v0 val ((kind u8-vec))) (x val (fix))) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "  (block h1 ((v0 val ((kind u8-vec))) (x val (fix)))\n" + "    (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (c1 b1) (l.ne sb1 (i 2))) (br c1 w1 f1))\n" + "  (block w1 () (= (b1 i64) (l.val.bits v0)) (= (o1 i64) (l.sub b1 (i 5)))\n" + "    (= (ow1 i64) (call.rt (sym rt_w1d_vec_writable) o1)) (= (wc1 b1) (l.ne ow1 (i 0))) (br wc1 p1 f1))\n" + "  (block p1 () (= (z1 i8) (l.trunc (type i8) (i 1))) (l.store (type i8) v0 (i 11) z1) (jump j1 v0))\n" + "  (block f1 () (attrs cold) (= (r1 val) (call.rt (sym rt_fbip_u8_vec_set) v0 (i 0) x)) (jump j1 r1))\n" + "  (block j1 ((vj1 val)) (= (ln1 i64) (l.load (type i64) vj1 (i 3)) (facts (len-of vj1)))\n" + "    (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (c2 b1) (l.ne sb2 (i 2))) (br c2 w2 f2))\n" + "  (block w2 () (= (b2 i64) (l.val.bits vj1)) (= (o2 i64) (l.sub b2 (i 5)))\n" + "    (= (ow2 i64) (call.rt (sym rt_w1d_vec_writable) o2)) (= (wc2 b1) (l.ne ow2 (i 0))) (br wc2 p2 f2))\n" + "  (block p2 () (= (t2 i8) (l.trunc (type i8) ln1)) (l.store (type i8) vj1 (i 12) t2) (jump j2 vj1))\n" + "  (block f2 () (attrs cold) (= (r2 val) (call.rt (sym rt_fbip_u8_vec_set) vj1 (i 8) x)) (jump j2 r2))\n" + "  (block j2 ((vj2 val)) (= (sb3 i64) (l.tc.load (type i64) (sym sandbox))) (= (c3 b1) (l.ne sb3 (i 2))) (br c3 w3 f3))\n" + "  (block w3 () (= (b3 i64) (l.val.bits vj2)) (= (o3 i64) (l.sub b3 (i 5)))\n" + "    (= (ow3 i64) (call.rt (sym rt_w1d_vec_writable) o3)) (= (wc3 b1) (l.ne ow3 (i 0))) (br wc3 p3 f3))\n" + "  (block p3 () (= (z3 i8) (l.trunc (type i8) (i 3))) (l.store (type i8) vj2 (i 13) z3) (jump j3 vj2))\n" + "  (block f3 () (attrs cold) (= (r3 val) (call.rt (sym rt_fbip_u8_vec_set) vj2 (i 16) x)) (jump j3 r3))\n" + "  (block j3 ((vj3 val)) (ret vj3))))\n")
+
+# True when every instruction `len-of` fact in `blocks[b..nb)` references a value present in `vt` and none names `bad`.
+# local
+def xa_air_opt_r496_inst_lenof_ok_p(blocks, b, nb, vt, bad):
+    if (b >= nb):
+        return True
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        ok = xa_air_opt_r496_insts_lenof_ok_p(insts, 0, al_len(insts), vt, bad)
+        if al_truthy(ok):
+            return xa_air_opt_r496_inst_lenof_ok_p(blocks, al_wrap((b + 1)), nb, vt, bad)
+        else:
+            return None
+
+# Inner loop for `xa-air-opt-r496-inst-lenof-ok-p`.
+# local
+def xa_air_opt_r496_insts_lenof_ok_p(insts, i, n, vt, bad):
+    if (i >= n):
+        return True
+    else:
+        fs = xa_air_inst_facts(al_vec_ref(insts, i))
+        if al_truthy(xa_air_opt_r496_facts_ok_p(fs, vt, bad)):
+            return xa_air_opt_r496_insts_lenof_ok_p(insts, al_wrap((i + 1)), n, vt, bad)
+        else:
+            return None
+
+# True when no `("len-of" v)` in `fs` is absent from `vt` or equals `bad`.
+# local
+def xa_air_opt_r496_facts_ok_p(fs, vt, bad):
+    if (fs is None):
+        return True
+    elif (pairp(head(fs)) and al_equal(str(head(head(fs))), "len-of") and pairp(tail(head(fs)))):
+        vn = str(nth(1, head(fs)))
+        if (al_equal(vn, bad) or (vt.get(vn) is None)):
+            return None
+        else:
+            return xa_air_opt_r496_facts_ok_p(tail(fs), vt, bad)
+    else:
+        return xa_air_opt_r496_facts_ok_p(tail(fs), vt, bad)
+
+# Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,
+# and (2) PWF straight-line store-chain fusion must rewrite `(len-of vj1)` facts on cloned instructions to `v0`.
+def xa_air_opt_r496_selftest():
+    s_dp = ("(air-module r496_dp (func f ((v val ((kind vec))) (k val (fix)) (x val)) -> (i64)\n" + "  (attrs (effects write alloc trap) loop-opt)\n" + "  (block e ((v val ((kind vec))) (k val (fix)) (x val))\n" + "    (= (v2 val) (call.rt (sym rt_b_vec_set) v k x))\n" + "    (= (h2 i64) (l.load (type i64) v2 (i -5))) (= (sub2 i64) (l.and h2 (i 248)))\n" + "    (= (c b1) (l.eq sub2 (i 104))) (br c ok bad))\n" + "  (block ok () (= (l2 i64) (l.load (type i64) v2 (i 3))) (= (l1 i64) (l.load (type i64) v (i 3)))\n" + "    (= (sum i64) (l.add l2 l1)) (ret sum))\n" + "  (block bad () (attrs cold) (ret (i 0)))))\n")
+    p_dp = xa_air_parse_str(s_dp)
+    f_dp = (
+        None
+        if al_truthy(xa_air_err_p(p_dp))
+        else xa_air_opt_l_dom_prop_fn(head(xa_air_mod_funcs(tail(p_dp))))
+    )
+    dp_ok = (
+        al_bool((not (f_dp is None))) and
+        al_bool(al_num_eq(xa_air_opt_st_count_op(f_dp, "l.load"), 3))
+    )
+    p_pw = xa_air_parse_str(xa_air_opt_r496_pwf_src())
+    m_pw = (None if al_truthy(xa_air_err_p(p_pw)) else tail(p_pw))
+    f_pw0 = (None if (m_pw is None) else head(xa_air_mod_funcs(m_pw)))
+    f_pw = (
+        None
+        if (f_pw0 is None)
+        else xa_air_pwf_run(f_pw0, xa_air_fn_blocks(f_pw0), al_len(xa_air_fn_blocks(f_pw0)), {})
+    )
+    p1_blk = (None if (f_pw is None) else xa_air_opt_st_blk_named_like(f_pw, "p1"))
+    vr_pw = (
+        None
+        if (f_pw is None)
+        else xa_air_verify_mod_opts(xa_air_mk_mod("r496_pwf", None, [f_pw], None), True)
+    )
+    pw_ok = (
+        (
+            (
+                (
+                    (al_bool((not (vr_pw is None))) and al_bool((not (head(vr_pw) is None))))
+                    if al_truthy(xa_air_opt_r496_inst_lenof_ok_p([p1_blk], 0, 1, xa_air_fn_valtbl(f_pw), "vj1"))
+                    else None
+                )
+                if (al_len(xa_air_blk_insts(p1_blk)) >= 4)
+                else None
+            )
+            if (not (p1_blk is None))
+            else None
+        )
+        if (not (f_pw is None))
+        else None
+    )
+    return xa_air_opt_licm_st_fails(
+        [
+            xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
+            xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+        ],
+        None
+    )
 
