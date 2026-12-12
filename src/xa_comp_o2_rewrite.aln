@@ -1727,32 +1727,22 @@
           (xa-cmod-set-lintbl mod nlt))))))
 
 ;;; --- -O2 Exact Multi-Value Producer Detector ---
-
 ;; Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
 (def xa-o2-mv-last-expr (xs)
-  (if (null (cdr xs))
-    (car xs)
-    (xa-o2-mv-last-expr (cdr xs))))
+  (if (null (cdr xs)) (car xs) (xa-o2-mv-last-expr (cdr xs))))
 
 ;; Recognizes an unshadowed `t` catch-all test in a `cond` clause.
-(def xa-cond-is-default-p (test shadow-t)
-  (and (equal test 't) (null shadow-t)))
+(def xa-cond-is-default-p (test shadow-t) (and (equal test 't) (null shadow-t)))
 
 ;; Recognizes an `else` or `t` default arm head in a `case` form.
 (def xa-case-is-def-head-p (hd)
-  (if (null (symbolp hd))
-    nil
-    (let ((nm (str hd)))
-      (or (equal nm "else") (equal nm "t")))))
+  (if (null (symbolp hd)) nil (let ((nm (str hd))) (or (equal nm "else") (equal nm "t")))))
 
-;; Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-;; `t` default.
+;; Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`.
 (def xa-o2-mv-push-cond (cls curfn depth shad stk)
-  (if (null cls)
-    nil
+  (if (null cls) nil
     (let ((cl (car cls)))
-      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
-        nil
+      (if (or (null (pairp cl)) (null (pairp (cdr cl)))) nil
         (let ((nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
           (if (null (cdr cls))
             (if (xa-cond-is-default-p (car cl) (xa-avl-get "t" shad)) (cons t nstk) nil)
@@ -1760,27 +1750,19 @@
 
 ;; Queues `case` clause tail expressions for exact multi-value checking, failing if no `else`/`t` default arm exists.
 (def xa-o2-mv-push-case (cls hasdef curfn depth shad stk)
-  (if (null cls)
-    (if hasdef (cons t stk) nil)
+  (if (null cls) (if hasdef (cons t stk) nil)
     (let ((cl (car cls)))
-      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
-        nil
+      (if (or (null (pairp cl)) (null (pairp (cdr cl)))) nil
         (let* ((isdef (or hasdef (xa-case-is-def-head-p (car cl))))
                (nstk (cons (list (xa-o2-mv-last-expr (cdr cl)) curfn depth shad) stk)))
           (xa-o2-mv-push-case (cdr cls) isdef curfn depth shad nstk))))))
 
-;; Single-value return inference for undeclared callees: true when every tail
-;; leaf of the (transitively inlined) body yields exactly one value. Forms that
-;; may return several values (funcall, apply, nonlocal returns, ...) and
-;; unknown shapes fail closed.
 ;; Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 (def xa-o2-single-ret-opaque-p (hn)
   (let ((bn (xa-bi-name hn)))
-    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return")
-        (equal bn "return-val"))))
+    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return") (equal bn "return-val"))))
 
-;; Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-;; declared arity or transitive body inspection with cycle guard.
+;; Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check.
 (def xa-o2-single-ret-call-target (hn check-arity argc stk seen tables)
   (let ((frec (xa-sb-get-val hn (car tables)))
         (declared (xa-sb-get-val hn (nth 2 tables))))
@@ -1799,19 +1781,15 @@
          tables))
       (t nil))))
 
-;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-;; body inspection with cycle guard.
+;; Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection.
 (def xa-o2-single-ret-call (hn args stk seen tables)
   (xa-o2-single-ret-call-target hn t (xa-list-len args) stk seen tables))
 
 ;; Check every operand that short-circuit evaluation may return.
 (def xa-o2-single-ret-push (args curfn shad stk)
-  (if (null args)
-    stk
-    (xa-o2-single-ret-push (cdr args) curfn shad (cons (list (car args) curfn 0 shad) stk))))
+  (if (null args) stk (xa-o2-single-ret-push (cdr args) curfn shad (cons (list (car args) curfn 0 shad) stk))))
 
-;; Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-;; (failing closed on opaque ops).
+;; Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops).
 (def xa-o2-single-ret-loop (stk seen tables)
   (if (null stk)
     t
@@ -1924,11 +1902,7 @@
            (list (list (xa-o2-mv-last-expr (nth 3 frec)) callee 0 (xa-sym-set-add-list (nth 2 frec) nil)))
            (xa-avl-put callee t nil)
            (list funs globs retcnts))))))
-;; ============================================================================
-;; Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`)
-;; and general loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`).
-;; ============================================================================
-
+;; === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
 ;; Drop element at index `drop-i` from list `xs`.
 (def- xa-air-r1-drop-nth (xs (i i64) (drop-i i64) acc)
   (if (null xs) (reverse acc)
@@ -2064,10 +2038,7 @@
 (def xa-air-opt-r1-dedup-phi-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r1-dedup-loop fn 6)))
 
-;; ----------------------------------------------------------------------------
-;; General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer.
-;; ----------------------------------------------------------------------------
-
+;; --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
 ;; Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
 (def- xa-air-r1-lh-ops-ok-p (as pnm hnm ok-slots)
   (cond
@@ -2119,9 +2090,7 @@
         (t
          (xa-air-r1-lh-check-p blocks (fx+ b 1) nb pnm hnm ok-slots (cdr r)))))))
 
-;; Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
-;; cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
-;; use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
+;; Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only.
 (def- xa-air-r1-lh-arg-cancellable-p (arg def-m)
   (if (not (eq (xa-air-v-op-tag arg) 'var)) nil
     (let ((ins (get def-m (xa-air-v-op-arg1 arg))))
@@ -2222,8 +2191,7 @@
            (xa-air-r1-lh-unbox-bargs (cdr bargs) (fx+ i 1) rmap pmap def-m pfx vt (nth 2 a-raw) (nth 1 a-raw) (cons (nth 0 a-raw) b-acc))))
         (t (xa-air-r1-lh-unbox-bargs (cdr bargs) (fx+ i 1) rmap pmap def-m pfx vt taken ex-acc (cons a b-acc)))))))
 
-;; Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
-;; so exit-only unboxing never bloats or runs inside a hot loop header.
+;; Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers.
 (def- xa-air-r1-lh-rw-tas-g (tas hnm rmap pmap def-m pfx (ei i64) is-br vt taken blkidx tb (nid i64) ex-acc t-acc eb-acc)
   (if (null tas) (list (reverse t-acc) ex-acc taken tb nid eb-acc)
     (let ((a (car tas)))
@@ -2340,12 +2308,7 @@
 (def xa-air-opt-r1-unbox-lh-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r1-lh-loop fn 4)))
 
-;; ============================================================================
-;; R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`).
-;; Sinks pure `l.shl`/`l.add`/`l.sub`/`l.and`/`l.fix.word` past branches into the
-;; lowest common dominator of all uses when no `loop-header` sits on `(lca .. B]`.
-;; ============================================================================
-
+;; === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) ===
 (def- xa-air-r1-lca2 ((a i64) (b i64) idom (nb i64)) -> i64
   (cond
     ((fx= a b) a)
@@ -2401,8 +2364,7 @@
     (let ((is-lh (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "loop-header")))
       (xa-air-r1-lh-set blocks (fx+ b 1) nb (if is-lh (put m b t) m)))))
 
-;; True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
-;; use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+;; True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.
 (def- xa-air-r1-sbr-user-moves-p ((insts vec) (i i64) (n i64) (tb i64) dset lm vt)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
@@ -2412,8 +2374,7 @@
         t
         (xa-air-r1-sbr-user-moves-p insts (fx+ i 1) n tb dset lm vt)))))
 
-;; Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
-;; non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
+;; Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 (def- xa-air-r1-sbr-scan ((blocks vec) (insts vec) (i i64) (b i64) lm um idom lh-m vt (nb i64) taken sink-m csub-m sunk-from kept chg)
   (if (fx< i 0) (list (xa-air-list-to-vec kept) taken sink-m csub-m chg)
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins)))
@@ -2472,15 +2433,8 @@
             (if (not (nth 3 r)) fn
               (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
 
-;; ============================================================================
-;; R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))`
-;; for `sw(x) <= 61`, `1 <= K <= 16`. For `x in [-2^60, 2^60-1-K]` both sides are bit-identical;
-;; for `x in [2^60-K, 2^60-1]` and any `0 <= obj_len < 2^56`, both `s_orig <u lim`, `s_orig <u len`,
-;; and `(s_orig + len) <u len` are FALSE (identical trap path), so rewriting is 100% exact on all 2^61 fixnums.
-;; ============================================================================
-
-;; True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
-;; subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+;; === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+;; True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
 (def- xa-air-r1-lim56-p (v len-m def-m)
   (or (has len-m v)
       (let ((ins (get def-m v)))
@@ -2499,9 +2453,7 @@
                                (equal (nth 0 cas) (nth 0 sas))
                                (equal (nth 1 cas) (nth 1 sas))))))))))))
 
-;; True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
-;; (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
-;; and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
+;; True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass).
 (def- xa-air-r1-ua-blk-ok-p ((blocks vec) (nb i64) (blk vec) (b i64) dn safe-m len-m def-m)
   (if (has safe-m b)
     t
@@ -2567,8 +2519,7 @@
     ((not (xa-air-r1-ua-blk-ok-p blocks nb (vec-ref blocks b) b dn safe-m len-m def-m)) nil)
     (t (xa-air-r1-ua-all-ok-p blocks (fx+ b 1) nb dn safe-m len-m def-m))))
 
-;; Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
-;; and `b` ends with `(br (l.ult dn lim56) T F)`.
+;; Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`.
 (def- xa-air-r1-ua-rw-blk ((blocks vec) (b i64) (nb i64) blkidx pred-cnt idom len-m def-m sw-m)
   (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (n (vec-len insts)) (tm (xa-air-blk-term blk)))
     (if (or (fx< n 2) (null tm) (not (equal (str (xa-air-term-op tm)) "br"))) nil
@@ -2639,14 +2590,7 @@
     (let ((f1 (xa-air-opt-r1-sink-br-once fn)))
       (if (eq f1 fn) fn (xa-air-opt-r1-sink-br-once f1)))))
 
-;; ============================================================================
-;; R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`).
-;; When `v` (`m8(v)` and `sw(v) <= 62`, so `v === s << 3`) and `s = (l.sar v 3)`
-;; are defined in the same block `B` and EVERY other use of `v` is `(l.and/l.xor v (i 8*M))`
-;; in blocks dominated by `B`, rewrite all those uses to use `s` so `v` drops to single-use
-;; and its upstream `shl3`/`add`/`sub` chain cancels cleanly in `xa-air-opt-r1-sar3-fn`.
-;; ============================================================================
-
+;; === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) ===
 (def- xa-air-r1-ut-ok-insts ((insts vec) (i i64) (n i64) v s (b i64) (db i64) idom (nb i64))
   (if (fx>= i n) t
     (let* ((ins (vec-ref insts i)) (as (xa-air-inst-args ins)))
@@ -2748,14 +2692,7 @@
 (def xa-air-opt-r1-untag-use-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r1-ut-loop fn 4)))
 
-;; ============================================================================
-;; R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`).
-;; Fuses consecutive `B1: x <u len -> (B2 x)` + `B2((p1)): ld1=loadx m p1 S D; ex1=sext/zext ld1;
-;; x2=x+K; x2 <u len -> (B3 x2)` + `B3((p2)): ld2=loadx m p2 S D; ex2=sext/zext ld2; tail` into
-;; a single fast check `x <u max(len-K, 0)` with back-to-back `loadx m x S D` + `loadx m x S (D+S*K)`
-;; and exact cold fallback to the original slow path.
-;; ============================================================================
-
+;; === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
 ;; Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
 (def- xa-air-r1-l2-match-ld2-at ((insts vec) (off i64) pnm)
   (if (fx< (vec-len insts) (fx+ off 2)) nil
@@ -2843,9 +2780,7 @@
   (and (not (null blk)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
        (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) (not (has inst-tgts (str (xa-air-blk-name blk))))))
 
-;; Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-;; neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
-;; `B2`/`B3` lie strictly in blocks dominated by `B3`).
+;; Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses).
 (def- xa-air-r1-l2-find ((blocks vec) (b i64) (nb i64) blkidx idom preds-m inst-tgts len-m vdb)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (n (vec-len insts)) (tm (xa-air-blk-term blk)))
