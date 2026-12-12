@@ -966,14 +966,14 @@ function xaStdParseEnd(items, pfx, parents) {
   }
 }
 
-/** Wraps pending prefixes and adds a non-dot value to the current frame. */
+/** Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity). */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @returns {[string, unknown]} */
 function xaStdAttach(val, s, idx, n, items, pfx, kind, parents) {
   const v = ((pfx === null) ? val : xaStdWrapQuotes(val, pfx));
   return xaStdParseLoop(s, idx, n, cons(v, items), null, kind, parents);
 }
 
-/** Closes the active frame, restoring the suspended list, prefixes, and delimiter kind. */
+/** Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack). */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @returns {[string, unknown]} */
 function xaStdParseRparen(s, idx, n, items, pfx, kind, parents) {
   if ((parents === null)) {
@@ -990,7 +990,7 @@ function xaStdParseRparen(s, idx, n, items, pfx, kind, parents) {
   }
 }
 
-/** Reads an escaped string or symbol, interning only the latter, and resumes at the next byte. */
+/** Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack). */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @param {bigint} cc @returns {[string, unknown]} */
 function xaStdParseDelimited(s, idx, n, items, pfx, kind, parents, cc) {
   const [nidx, sv] = xaStdReadDelimited(s, idx, n, cc);
@@ -1001,7 +1001,10 @@ function xaStdParseDelimited(s, idx, n, items, pfx, kind, parents, cc) {
   }
 }
 
-/** Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel. */
+/**
+ * Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+ * Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
+ */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @returns {[string, unknown]} */
 function xaStdParseLoop(s, idx, n, items, pfx, kind, parents) {
   const idx_2 = xaStdSkipWs(s, idx, n);
@@ -1017,7 +1020,20 @@ function xaStdParseLoop(s, idx, n, items, pfx, kind, parents) {
     if ((cc === 40n)) {
       return xaStdParseLoop(s, next, n, null, null, 1n, cons(cons(cons(kind, items), pfx), parents));
     } else if ((cc === 41n)) {
-      return xaStdParseRparen(s, next, n, items, pfx, kind, parents);
+      if ((parents === null)) {
+        return xaStdTokLoop(s, next, n, "Unexpected ')'");
+      } else if ((!(pfx === null))) {
+        return xaStdTokLoop(s, next, n, "Dangling quote before ')'");
+      } else if (((kind === 6n) && al_truthy(xaStdDotPenultP(items)))) {
+        return xaStdTokLoop(s, next, n, "Dotted pair syntax not allowed inside vector literal");
+      } else {
+        const val = xaStdCloseFrame(kind, items);
+        const parent = head(parents);
+        const head_2 = head(parent);
+        const ppfx = tail(parent);
+        const v = ((ppfx === null) ? val : xaStdWrapQuotes(val, ppfx));
+        return xaStdParseLoop(s, next, n, cons(v, tail(head_2)), null, head(head_2), tail(parents));
+      }
     } else if ((cc === 59n)) {
       return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents);
     } else if (((cc === 35n) && (next < n) && (al_at(s, next) === 40n))) {
@@ -1033,7 +1049,14 @@ function xaStdParseLoop(s, idx, n, items, pfx, kind, parents) {
         return xaStdParseLoop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents);
       }
     } else if (((cc === 34n) || (cc === 124n))) {
-      return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc);
+      const [nidx, sv] = xaStdReadDelimited(s, next, n, cc);
+      if ((nidx === null)) {
+        return [sym("err"), sv];
+      } else {
+        const val = ((cc === 124n) ? stringToSymbol(sv) : sv);
+        const v = ((pfx === null) ? val : xaStdWrapQuotes(val, pfx));
+        return xaStdParseLoop(s, nidx, n, cons(v, items), null, kind, parents);
+      }
     } else {
       const end = xaStdScanAtom(s, next, n);
       if (((end === next) && (cc === 46n))) {

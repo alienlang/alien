@@ -4616,10 +4616,17 @@ export function xaBeX64ChkLocalRefs(refs: unknown, definedLbls: unknown, errs: u
 
 /** Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size. */
 export function xaBeX64CheckIrFull(x86IrList: unknown, countedP: unknown, nGcSlots: unknown, noguardP: unknown, minFrame: unknown): unknown {
-  if (((x86IrList === null) || (!pairp(head(x86IrList))) || (!(al_equal(head(head(x86IrList)), 0n))))) {
+  const body = (
+    (pairp(x86IrList) &&
+      pairp(head(x86IrList)) &&
+      (al_equal(head(head(x86IrList)), 51n) || al_equal(head(head(x86IrList)), 191n)))
+      ? tail(x86IrList)
+      : x86IrList
+  );
+  if (((body === null) || (!pairp(head(body))) || (!(al_equal(head(head(body)), 0n))))) {
     return cons(null, ["x86-ir-list must start with (0 fn-lbl)"]);
   } else {
-    const sr = xaBeX64ChkScanLoop(x86IrList, 0n, null, null, null, null, null, new Map(), null, null, minFrame);
+    const sr = xaBeX64ChkScanLoop(body, 0n, null, null, null, null, null, new Map(), null, null, minFrame);
     const hasGuard = nth(0n, sr);
     const hasPush = nth(1n, sr);
     const hasMov = nth(2n, sr);
