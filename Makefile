@@ -1597,7 +1597,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln
+	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1), R1+R2 wrapper state machines, Section 3.3/4.2/7.7
 # protocol state machines, and Section 5/8 compositor & media state machines: runtime witnesses, AOSD1 golden vector,
@@ -1803,6 +1804,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
+	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock
