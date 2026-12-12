@@ -1,7 +1,8 @@
 ;;; HTML element name table: interned tag ids, ASCII case-insensitive slice lookup, names, parser categories and the
 ;;; SVG/MathML case adjustments the HTML serializer applies to foreign elements and attributes.
 (module html5_tags
-  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-name html-tag-props html-svg-tag-case html-foreign-attr-case)
+  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name
+          html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case)
 
   ;; Lists every element name the tree builder, serializer, sanitizer or selector engine names directly; ids are the
   ;; 1-based positions in this list and 0 means an unknown (interned) name.
@@ -96,10 +97,13 @@
   (def- props-table () -> str
     (make-props))
 
+  ;; Returns the category bits of a known tag id (0 for unknown ids), without polymorphic int dispatch.
+  (def html-tag-props-i64 ((i i64)) -> i64
+    (if (and (fx> i 0) (fx< i (fxshr (len (props-table)) 1))) (bytes-u16-at (props-table) (fx* i 2)) 0))
+
   ;; Returns the category bits of a known tag id (0 for unknown ids).
   (def html-tag-props ((id int)) -> i64
-    (let ((i (if (fixnump id) id 0)))
-      (if (and (fx> i 0) (fx< i (fxshr (len (props-table)) 1))) (bytes-u16-at (props-table) (fx* i 2)) 0)))
+    (html-tag-props-i64 (if (fixnump id) id 0)))
 
   ;; Expands to a case over ids returning each known name.
   (defmacro make-name-case (id)
@@ -121,47 +125,85 @@
     (or (fx>= k e)
         (and (fx= (lc (byte s (fx+ a k))) (byte w k)) (ci-eq? s a w (fx+ k 1) e))))
 
-  ;; Expands to a case on (length, first, last byte) whose arms verify only unchecked middle bytes:
-  ;; len 1-2 need zero extra checks, len 3-4 inline 1-2 byte tests (exact letter |32 check), len >= 5 check [1..len-1).
+  ;; Expands to a dense length-dispatched jump table using single-word case-folded comparisons:
+  ;; len 1-4 match in one word load+OR, len 5-7 match first 4 bytes + 1-3 inline tail bytes, len 8-14 match first 4 + ci-eq?.
   (defmacro make-lookup (s a b)
-    (let* ((key (lambda (nm) (+ (* (len nm) 65536) (+ (* (byte nm 0) 256) (byte nm (- (len nm) 1))))))
-           (ins (lambda (self arms k nm id)
-                  (cond ((null arms) (list (list k (list (cons nm id)))))
-                        ((= (car (car arms)) k) (cons (list k (cons (cons nm id) (car (cdr (car arms))))) (cdr arms)))
-                        (t (cons (car arms) (self self (cdr arms) k nm id))))))
-           (build (lambda (self xs i arms)
-                    (if (null xs) arms
-                      (let ((nm (symbol-to-string (car xs))))
-                        (self self (cdr xs) (+ i 1) (ins ins arms (key nm) nm i))))))
-           (chk-byte (lambda (idx ch)
-                       (let ((atx (list 'byte s (list 'fx+ a idx))))
-                         (if (and (>= ch 97) (<= ch 122))
-                           (list 'fx= (list 'fxor atx 32) ch)
-                           (list 'fx= atx ch)))))
-           (chk (lambda (nm)
-                  (let ((ln (len nm)))
-                    (cond
-                      ((<= ln 2) t)
-                      ((= ln 3) (chk-byte 1 (byte nm 1)))
-                      ((= ln 4) (list 'and (chk-byte 1 (byte nm 1)) (chk-byte 2 (byte nm 2))))
-                      (t (list 'ci-eq? s a nm 1 (- ln 1)))))))
-           (test (lambda (self cands)
-                   (if (null cands) 0
-                     (let ((c (chk (car (car cands)))))
-                       (if (eq c t) (cdr (car cands))
-                         (list 'if c (cdr (car cands)) (self self (cdr cands))))))))
-           (arm (lambda (self arms acc)
-                  (if (null arms) (reverse acc)
-                    (self self (cdr arms) (cons (list (list (car (car arms))) (test test (car (cdr (car arms))))) acc)))))
-           (k (list 'fx+ (list 'fx* (list 'fx- b a) 65536)
-                (list 'fx+ (list 'fx* (list 'lc (list 'byte s a)) 256) (list 'lc (list 'byte s (list 'fx- b 1)))))))
-      (append (list 'case k) (append (arm arm (build build (tag-list) 1 nil) nil) (list (list 'else 0))))))
+    (let* ((u16 (lambda (nm o) (+ (byte nm o) (* (byte nm (+ o 1)) 256))))
+           (u24 (lambda (nm o) (+ (u16 nm o) (* (byte nm (+ o 2)) 65536))))
+           (u32 (lambda (nm o) (+ (u24 nm o) (* (byte nm (+ o 3)) 16777216))))
+           (ins (lambda (self grp k item)
+                  (cond ((null grp) (list (list k (list item))))
+                        ((= (car (car grp)) k) (cons (list k (cons item (car (cdr (car grp))))) (cdr grp)))
+                        (t (cons (car grp) (self self (cdr grp) k item))))))
+           (by-len (lambda (self xs i acc)
+                     (if (null xs) acc
+                       (let ((nm (symbol-to-string (car xs))))
+                         (self self (cdr xs) (+ i 1) (ins ins acc (len nm) (cons nm i)))))))
+           (tail-chk (lambda (nm ln)
+                       (cond
+                         ((<= ln 4) t)
+                         ((= ln 5) (list 'fx= (list 'fxor (list 'byte s (list 'fx+ a 4)) 32) (byte nm 4)))
+                         ((= ln 6) (list 'fx= (list 'fxor (list 'bytes-u16-at s (list 'fx+ a 4)) 8224) (u16 nm 4)))
+                         ((= ln 7) (list 'fx= (list 'fxor (list 'fxor (list 'bytes-u16-at s (list 'fx+ a 4))
+                                                                (list 'fxshl (list 'byte s (list 'fx+ a 6)) 16)) 2105376)
+                                         (u24 nm 4)))
+                         (t (list 'ci-eq? s a nm 4 ln)))))
+           (chain (lambda (self cands ln)
+                    (if (null cands) 0
+                      (let ((c (tail-chk (car (car cands)) ln)))
+                        (if (eq c t) (cdr (car cands)) (list 'if c (cdr (car cands)) (self self (cdr cands) ln)))))))
+           (u32-arms (lambda (self cands acc)
+                       (if (null cands) acc
+                         (self self (cdr cands) (ins ins acc (u32 (car (car cands)) 0) (car cands))))))
+           (u32-case (lambda (self grp ln acc)
+                       (if (null grp) (append (list 'case (list 'fxor (list 'bytes-u32-at s a) 538976288))
+                                              (append (reverse acc) (list (list 'else 0))))
+                         (self self (cdr grp) ln
+                               (cons (list (list (car (car grp))) (chain chain (car (cdr (car grp))) ln)) acc)))))
+           (len1-arms (lambda (self xs acc)
+                        (if (null xs) (append (list 'case (list 'fxor (list 'byte s a) 32))
+                                              (append (reverse acc) (list (list 'else 0))))
+                          (self self (cdr xs) (cons (list (list (byte (car (car xs)) 0)) (cdr (car xs))) acc)))))
+           (len2-h (lambda (self xs acc)
+                     (if (null xs) (append (list 'case (list 'fxshr 'w--2 8)) (append (reverse acc) (list (list 'else 0))))
+                       (let ((nm (car (car xs))) (id (cdr (car xs))))
+                         (if (not (= (byte nm 0) 104)) (self self (cdr xs) acc)
+                           (let ((c1 (byte nm 1)))
+                             (self self (cdr xs)
+                                   (cons (list (if (and (>= c1 97) (<= c1 122)) (list c1 (- c1 32)) (list c1)) id) acc))))))))
+           (len2-o (lambda (self xs acc)
+                     (if (null xs) (append (list 'case (list 'fxor 'w--2 8224)) (append (reverse acc) (list (list 'else 0))))
+                       (let ((nm (car (car xs))) (id (cdr (car xs))))
+                         (if (= (byte nm 0) 104) (self self (cdr xs) acc)
+                           (self self (cdr xs) (cons (list (list (u16 nm 0)) id) acc)))))))
+           (len3-arms (lambda (self xs acc)
+                        (if (null xs) (append (list 'case (list 'fxor (list 'fxor (list 'bytes-u16-at s a)
+                                                                            (list 'fxshl (list 'byte s (list 'fx+ a 2)) 16))
+                                                                2105376))
+                                              (append (reverse acc) (list (list 'else 0))))
+                          (self self (cdr xs) (cons (list (list (u24 (car (car xs)) 0)) (cdr (car xs))) acc)))))
+           (len-body (lambda (ln xs)
+                       (cond
+                         ((= ln 1) (len1-arms len1-arms xs nil))
+                         ((= ln 2) (list 'let (list (list 'w--2 (list 'bytes-u16-at s a)))
+                                         (list 'if (list 'fx= (list 'fxand 'w--2 223) 72)
+                                               (len2-h len2-h xs nil) (len2-o len2-o xs nil))))
+                         ((= ln 3) (len3-arms len3-arms xs nil))
+                         (t (u32-case u32-case (u32-arms u32-arms xs nil) ln nil)))))
+           (all-arms (lambda (self grp acc)
+                       (if (null grp) (append (list 'case (list 'fx- b a)) (append (reverse acc) (list (list 'else 0))))
+                         (let ((ln (car (car grp))) (xs (car (cdr (car grp)))))
+                           (self self (cdr grp) (cons (list (list ln) (len-body ln xs)) acc)))))))
+      (all-arms all-arms (by-len by-len (tag-list) 1 nil) nil)))
+
+  ;; Fast i64-typed lookup of the element name s[a..b) ASCII case-insensitively, or 0 when not in the table.
+  (def html-tag-id-i64 ((s str) (i i64) (j i64)) -> i64
+    (if (or (fx< i 0) (fx< j 0) (fx> j (len s)) (fx< (fx- j i) 1) (fx> (fx- j i) 14)) 0
+      (make-lookup s i j)))
 
   ;; Returns the id of the element name s[a..b) compared ASCII case-insensitively, or 0 when it is not in the table.
   (def html-tag-id ((s str) (a int) (b int)) -> i64
-    (let ((i (if (fixnump a) a -1)) (j (if (fixnump b) b -1)))
-      (if (or (fx< i 0) (fx< j 0) (fx> j (len s)) (fx< (fx- j i) 1) (fx> (fx- j i) 14)) 0
-        (make-lookup s i j))))
+    (html-tag-id-i64 s (if (fixnump a) a -1) (if (fixnump b) b -1)))
 
   ;; Finds name in an (lower . adjusted) table, returning the adjusted spelling or name itself.
   (def- adjust ((name str) (tbl (list (pair str str)))) -> str
