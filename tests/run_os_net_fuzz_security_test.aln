@@ -57,7 +57,8 @@
 ;; Verify S1: cancelling stream 1 ignores in-flight DATA (crediting conn window) and
 ;; decodes/commits HPACK dynamic table updates from in-flight HEADERS so stream 3 stays synchronized.
 (def- test-s1-h2-local-reset ((ok bool)) -> bool (!io)
-  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES)) ((res/Ok c) c) ((res/Err e) (error e))))
+  (let* ((c0-raw (match (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES)) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c0 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))))
          (op1 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/s1" nil "" 65536)
                 ((res/Ok p) p) ((res/Err e) (error e))))
          (c1 (car op1))
@@ -418,7 +419,8 @@
          ;; B. H2 HPACK integer overflow & WINDOW_UPDATE zero/overflow bombs.
          (hpack-ovf (bytes-of '(127 255 255 255 255 255 255 255 255 255 255 255 1) (strbuf-new 13)))
          (r-hp-ovf (h2/os-net-h2-hpack-decode-block (h2/os-net-h2-hpack-dyn-new 4096) hpack-ovf))
-         (c0 (res/ok-val (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES))))
+         (c0-raw (res/ok-val (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES))))
+         (c0 (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))
          (r-wu0 (h2/os-net-h2-feed c0 (h2/os-net-h2-encode-frame (h2/H2-FRAME-WINDOW-UPDATE) 0 0 (u32-be 0)) 1001))
          (r-wu-ovf (h2/os-net-h2-feed c0 (h2/os-net-h2-encode-window-update 0 2147483647) 1002))
          (ok (chk (and (res/err-p r-hp-ovf)

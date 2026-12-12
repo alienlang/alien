@@ -895,23 +895,79 @@
                   "refinement TL8: tls-native-emit-alert-cut matches os-net-tls-alert-post-ok" ok)))
     ok))
 
+;; Repeat ASCII byte b n times into a string for TLS backpressure testing.
+(def- mk-rep-str ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-rep-str b (fx- n 1) (strbuf-push-byte! sb b))))
+
 ;; Regress affine ctx scrub on multi-record feed error, close-orderly fatal scrub & negative cert-chain-bytes.
 (def- test-v2-hardening-regressions ((acc bool)) -> bool !io
   (let* ((iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
          (port (mk-test-port-v2 (good-prov-opts (tacc/TLS-AEAD-LIMIT-GCM))))
          (cfg (tls/make-tlssansioconfig 3 1 "sensor.lan" "http/1.1" nil (list (test-pin32)) nil nil 10))
          ;; Bug 2: Multi-record feed where record 1 advances HS (next-record-id 2 -> 3, ctx0 -> ctx1)
-         ;; and record 2 triggers ERR_NET_RESET MUST scrub the updated state (next-record-id == 3).
+         ;; and record 2 (unauthenticated pre-Ready alert, type 21) triggers ERR_NET_RESET MUST scrub ctx1.
          (st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
                             port cfg 3 (prof/PROFILE-T1-TLS) nil
                             (tls/tls-backing-bufs-new) (test-seed32) 11 22 1)))
-         (two-recs (cat (enc-rec 23 "HS-OK") (enc-rec 23 "EXTRA-IN-FIN-QUEUED")))
+         (two-recs (cat (enc-rec 23 "HS-OK") (enc-rec 21 "AL")))
          (fo2 (tls/tls-sans-io-feed-ciphertext st0 two-recs (len two-recs) nil iv))
          (st-fo2 (tls/tlsfeedoutcome-state fo2))
          (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo2) "ERR_NET_RESET")
                        (tls/tlssansiostate-scrubbed st-fo2)
                        (fx= (tls/tlssansiostate-next-record-id st-fo2) 3))
                   "v2 regress: multi-record feed error scrubs latest ctx1 state (next-record-id == 3)" acc))
+         ;; 3-LLM Audit Regressions:
+         ;; (a) Coalesced Server Finished + 0.5-RTT REC-APP (type 23) pauses cleanly at FINISHED-QUEUED
+         ;;     and decrypts cleanly once ClientFinished drains via os-net-tls-native-pump-tx-to-tcp!
+         (st0-05 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                               port cfg 3 (prof/PROFILE-T1-TLS) nil
+                               (tls/tls-backing-bufs-new) (test-seed32) 11 22 1)))
+         (c0-05 (tcp/os-net-tcp-conn-empty 1 16640 8192))
+         (tw0-05 (tcp/os-net-tcp-tw-table-new 8))
+         (op-05 (tcp/os-net-tcp-open c0-05 tw0-05 t t 10000 1 nil 1 1 1 1 11 22 1 1 1 4
+                                     (prof/os-net-ipv4-bytes 192 168 1 20) 49152
+                                     (prof/os-net-ipv4-bytes 192 168 1 10) 443 1500 nil t 1000))
+         (sa-05 (tcp/make-tcpsegment 443 49152 50000 10001 5 18 16384 0 0 1460 ""))
+         (est-05 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op-05) (tcp/tcpstepout-tw-table op-05)
+                                            sa-05 1005 0 10))
+         (p1-05 (tls/os-net-tls-native-pump-tx-to-tcp
+                  st0-05 (tcp/tcpstepout-conn est-05) (tcp/tcpstepout-tw-table est-05) 8192 1010 11 22 1 t))
+         (coal-05 (cat (enc-rec 23 "HS-OK") (enc-rec 23 "APP:0.5RTT-DATA")))
+         (fo-05 (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p1-05) coal-05 (len coal-05) nil iv))
+         (st-05a (tls/tlsfeedoutcome-state fo-05))
+         (p2-05 (tls/os-net-tls-native-pump-tx-to-tcp
+                  st-05a (tls/tlstcpstepoutcome-tcp p1-05) (tls/tlstcpstepoutcome-tw p1-05)
+                  8192 1015 11 22 1 t))
+         (fo-05b (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p2-05) "" 0 nil iv))
+         (rd-05 (tls/tls-sans-io-read-plaintext (tls/tlsfeedoutcome-state fo-05b) (tls/tls-span-new 79 64) 64))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-05) "")
+                       (fx= (tls/tlsfeedoutcome-status fo-05) (tls/TLS-FEED-HANDSHAKE-DONE))
+                       (fx> (len (tls/tlssansiostate-rx-pending-ct st-05a)) 0)
+                       (equal (tls/tlsfeedoutcome-err-code fo-05b) "")
+                       (equal (sub (tls/tlsbytespan-data (tls/tlsreadoutcome-span rd-05))
+                                   0 (tls/tlsreadoutcome-written-bytes rd-05))
+                              "APP:0.5RTT-DATA"))
+                  "3-LLM: coalesced ServerFinished + 0.5-RTT app record defers & decrypts after Ready cut" ok))
+         ;; (b) Malformed CCS in CH-SENT and post-handshake CCS in READY rejected with ERR_NET_PROTO
+         (bad-ccs (enc-rec 20 "BAD!"))
+         (good-ccs (cat (bytes-byte 20) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (fo-bccs (tls/tls-sans-io-feed-ciphertext st0-05 bad-ccs (len bad-ccs) nil iv))
+         (ses-ccs (open-ready-v2-session port 10 iv))
+         (fo-pccs (tls/tls-sans-io-feed-ciphertext (car ses-ccs) good-ccs (len good-ccs) nil iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo-bccs) "ERR_NET_PROTO")
+                       (equal (tls/tlsfeedoutcome-err-code fo-pccs) "ERR_NET_PROTO"))
+                  "3-LLM: malformed and post-handshake ChangeCipherSpec rejected with ERR_NET_PROTO" ok))
+         ;; (c) rx-plaintext high-water backpressure bounds buffered plaintext (pauses at >= 32 KiB)
+         (ses-bp (open-ready-v2-session port 10 iv))
+         (pt16 (cat "APP:" (mk-rep-str 65 16380 (strbuf-new 16380))))
+         (rec16 (enc-rec 23 pt16))
+         (fb1 (tls/tls-sans-io-feed-ciphertext (car ses-bp) rec16 (len rec16) nil iv))
+         (fb2 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fb1) rec16 (len rec16) nil iv))
+         (fb3 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fb2) (enc-rec 23 "APP:OVER") 13 nil iv))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fb3) "")
+                       (fx= (tls/tlsfeedoutcome-status fb3) (tls/TLS-FEED-NEED-RX-DRAIN))
+                       (fx= (len (tls/tlssansiostate-rx-pending-ct (tls/tlsfeedoutcome-state fb3))) 13))
+                  "3-LLM: rx-plaintext high-water backpressure defers app records past 32 KiB" ok))
          ;; Bug 3a: close-notify TlsFatal with dirty out-span MUST fail closed ERR_STATE with scrubbed span.
          (dirty-cn-port
           (tls/make-tlssansioportv2
