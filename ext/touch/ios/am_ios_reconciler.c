@@ -769,11 +769,18 @@ static int flush_frame_run(ShadowTree *cand, const AmBpOp *ops,
 
 /* The parsed header bounds count before we reserve reusable replay storage. */
 static bool reserve_decoded_ops(AmIosHost *host, uint32_t count) {
+  if (count > AM_MAX_PATCH_OPS)
+    return false;
   if (count <= host->decoded_ops_cap)
     return true;
   uint32_t cap = host->decoded_ops_cap ? host->decoded_ops_cap : 16U;
-  while (cap < count)
+  while (cap < count) {
+    if (cap > UINT32_MAX / 2U) {
+      cap = count;
+      break;
+    }
     cap *= 2U;
+  }
   if ((uint64_t)cap * sizeof(*host->decoded_ops) > SIZE_MAX)
     return false;
   AmBpOp *p = ios_realloc(host->decoded_ops, (size_t)cap * sizeof(*p));

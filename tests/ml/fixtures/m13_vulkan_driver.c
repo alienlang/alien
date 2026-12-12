@@ -1336,9 +1336,58 @@ static void verifier_mutations(void) {
     sw = swap_ins(m, SpvOpAccessChain, SpvOpLoad);
     expect_reject("use before definition", sw, n);
     free(sw);
+    {
+        /* Truncated 3-word function-local OpVariable (missing storage class word) must fail in layout pass
+         * without reading past instruction bounds in flow verification. */
+        uint32_t trunc_var[] = {
+            RT_SPV_MAGIC, RT_SPV_VERSION, 0u, 8u, 0u,
+            (2u << 16) | SpvOpCapability, 1u,
+            (3u << 16) | SpvOpMemoryModel, 0u, 1u,
+            (4u << 16) | SpvOpEntryPoint, SpvExecModelGLCompute, 4u, 0x0000006Du,
+            (2u << 16) | SpvOpTypeVoid, 1u,
+            (3u << 16) | SpvOpTypeFunction, 2u, 1u,
+            (4u << 16) | SpvOpTypePointer, 3u, SpvSCFunction, 1u,
+            (5u << 16) | SpvOpFunction, 1u, 4u, 0u, 2u,
+            (2u << 16) | SpvOpLabel, 5u,
+            (3u << 16) | SpvOpVariable, 3u, 6u,
+            (1u << 16) | SpvOpReturn,
+            (1u << 16) | SpvOpFunctionEnd
+        };
+        expect_reject("truncated 3-word OpVariable", trunc_var, sizeof(trunc_var) / sizeof(trunc_var[0]));
+        /* Truncated 3-word OpTypePointer (missing pointee type id) must fail even when unused. */
+        uint32_t trunc_ptr[] = {
+            RT_SPV_MAGIC, RT_SPV_VERSION, 0u, 7u, 0u,
+            (2u << 16) | SpvOpCapability, 1u,
+            (3u << 16) | SpvOpMemoryModel, 0u, 1u,
+            (4u << 16) | SpvOpEntryPoint, SpvExecModelGLCompute, 4u, 0x0000006Du,
+            (2u << 16) | SpvOpTypeVoid, 1u,
+            (3u << 16) | SpvOpTypeFunction, 2u, 1u,
+            (3u << 16) | SpvOpTypePointer, 3u, SpvSCFunction,
+            (5u << 16) | SpvOpFunction, 1u, 4u, 0u, 2u,
+            (2u << 16) | SpvOpLabel, 5u,
+            (1u << 16) | SpvOpReturn,
+            (1u << 16) | SpvOpFunctionEnd
+        };
+        expect_reject("truncated 3-word OpTypePointer", trunc_ptr, sizeof(trunc_ptr) / sizeof(trunc_ptr[0]));
+        /* Truncated 3-word OpMemberDecorate (missing decoration enum word). */
+        uint32_t trunc_mdec[] = {
+            RT_SPV_MAGIC, RT_SPV_VERSION, 0u, 7u, 0u,
+            (2u << 16) | SpvOpCapability, 1u,
+            (3u << 16) | SpvOpMemoryModel, 0u, 1u,
+            (4u << 16) | SpvOpEntryPoint, SpvExecModelGLCompute, 4u, 0x0000006Du,
+            (3u << 16) | SpvOpMemberDecorate, 1u, 0u,
+            (2u << 16) | SpvOpTypeVoid, 1u,
+            (3u << 16) | SpvOpTypeFunction, 2u, 1u,
+            (5u << 16) | SpvOpFunction, 1u, 4u, 0u, 2u,
+            (2u << 16) | SpvOpLabel, 5u,
+            (1u << 16) | SpvOpReturn,
+            (1u << 16) | SpvOpFunctionEnd
+        };
+        expect_reject("truncated 3-word OpMemberDecorate", trunc_mdec, sizeof(trunc_mdec) / sizeof(trunc_mdec[0]));
+    }
 #undef MUTATE
     free(w);
-    printf("[%s] SPIR-V verifier rejects 14 structural / semantic corruptions\n", g_failures == before ? "PASS" : "FAIL");
+    printf("[%s] SPIR-V verifier rejects 17 structural / semantic corruptions\n", g_failures == before ? "PASS" : "FAIL");
 }
 
 /* Builds a tiny 64-lane kernel through the public builder for interpreter self-checks.
