@@ -232,6 +232,25 @@
        "         (want '((\"a\" \"b\" \"c\" \"d\") 3 2 2)))\n"
        "    (if (and (equal (at sbr 0) 'ok) (equal (at sbr 1) want)) 1 sbr)))\n"))
 
+;; High-cardinality fixture confirming adaptive 4x grow and max-cap boundary clamp at i64-vec max (2^25).
+(def- src-pvec-cap-clamp () -> str
+  (cat "(def- fill-k ((v !i64-vec) (i i64) (n i64) (m i64)) -> i64-vec\n"
+       "  (if (fx>= i n) v (fill-k (i64-vec-set v i (fx+ (if (fx< i m) i 0) 1)) (fx+ i 1) n m)))\n"
+       "(def- fill-s ((s !i32-vec) (i i64) (n i64) (m i64)) -> i32-vec\n"
+       "  (if (fx>= i n) s (fill-s (i32-vec-set s i (if (fx< i m) i (fxmod i m))) (fx+ i 1) n m)))\n"
+       "(def- check-cd ((m i64) (ns i64)) -> i64\n"
+       "  (i64-vec-count-distinct-sel (fill-k (i64-vec-make m 0) 0 m m) (fill-s (i32-vec-make ns 0) 0 ns m)))\n"
+       "(def- check-hs ((m i64) (n i64)) -> i64\n"
+       "  (let ((pr (i64-vec-hash-sum (fill-k (i64-vec-make n 0) 0 n m) (f64-vec-make n 1.0) 0 n)))\n"
+       "    (if (and (fx= (i64-vec-len (car pr)) m) (f64= (f64-vec-sum (cdr pr)) (f64 n))) m -1)))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((c1 (check-cd 8388609 16777218))\n"
+       "         (c2 (check-cd 16777217 16777218))\n"
+       "         (h1 (check-hs 8388609 8388610)))\n"
+       "    (print (cat (str c1) \":\" (str c2) \":\" (str h1)))\n"
+       "    (if (and (fx= c1 8388609) (fx= c2 16777217) (fx= h1 8388609)) 0 1)))\n"
+       "(def xa-cli-main () -> i64 !io (main))\n"))
+
 ;; Locates a binary by name across PATH and $HOME/bin.
 (def- find-tool ((name str)) -> any (!exec !fs-ro)
   (let* ((w (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
@@ -267,12 +286,20 @@
              (fails (fx+ fails (ck (car c-wasm) "build wasm32-wasi -O2" (cdr c-wasm))))
              (r-o1 (if (car c-o1) (run-bin (list b-o1)) (cons nil "skip")))
              (r-o2 (if (car c-o2) (run-bin (list b-o2)) (cons nil "skip")))
+             (r-16k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "16384")) (cons nil "skip")))
              (r-64k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "65536")) (cons nil "skip")))
              (r-sb (run-bin (list "./build/alien-compiler" "--jit-aln" sb-p "--call" "main")))
+             (cap-p (cat td "/cap_clamp.aln"))
+             (b-cap (cat td "/cap_clamp"))
+             (_w4 (write-file cap-p (src-pvec-cap-clamp)))
+             (c-cap (run-bin (list alien "-O2" "--verify-ir" "--file" cap-p "--bin" b-cap)))
+             (r-cap (if (car c-cap) (run-bin (list b-cap)) (cons nil "skip")))
              (fails (fx+ fails (ck (and (car r-o1) (equal (cdr r-o1) "1:180:135:1:174599:1257900:4674:1")) "run x86-64 -O1" (cdr r-o1))))
              (fails (fx+ fails (ck (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
+             (fails (fx+ fails (ck (and (car r-16k) (equal (cdr r-16k) (cdr r-o1))) "parity -O1 == GC16K" (cdr r-16k))))
              (fails (fx+ fails (ck (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
              (fails (fx+ fails (ck (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
+             (fails (fx+ fails (ck (and (car r-cap) (equal (cdr r-cap) "8388609:16777217:8388609")) "pvec 4x grow cap clamp (8.39M distinct)" (cdr r-cap))))
              (q-bin (or (sh/find-qemu-aarch64) (find-tool "qemu-aarch64")))
              (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
                       (let* ((ra (run-bin (list q-bin b-a64)))
