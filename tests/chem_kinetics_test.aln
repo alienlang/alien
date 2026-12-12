@@ -275,9 +275,43 @@
          (v (endpoint "WGS batch -> Gibbs" x1 eq 1.0e-10 0 0.0)))
     (vec p v)))
 
+;; Verify chem-rosenbrock-euler across 3-species, 4-species, and 5-species fallback paths plus hostile rejections.
+(def- rosenbrock-oracles () -> str
+  (let* ((l (c/chem-default-limits))
+         (rob (isomers 3 (iv (1 0 0 0 1 1 0 2 0)) (iv (0 1 0 1 0 1 0 1 1)) (iv (0 0 0))
+                (fv (0.04 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0  10000.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                     30000000.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)) (f64-vec-make 9 1.0)))
+         (r3 (ok (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 40)))
+         (m3 (close "RB3 mass" (f64-vec-sum r3) 1.0 1.0e-12))
+         (gw (wgs-g 900.0))
+         (wgs4 (ok (k/chem-mechanism l 4 3 (wgs-atoms) (iv (1 1 0 0)) (iv (0 0 1 1))
+                     (fv (2.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)) (fv (1.0 1.0 1.0 1.0)) (iv (1)))))
+         (r4 (ok (k/chem-rosenbrock-euler l wgs4 900.0 gw (fv (1.0 1.0 0.0 0.0)) 0.05 1.15 40)))
+         (m4 (close "RB4 mass" (f64-vec-sum r4) 2.0 1.0e-12))
+         (m5 (isomers 5 (iv (1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0))
+                (iv (0 1 0 0 0  0 0 1 0 0  0 0 0 1 0  0 0 0 0 1)) (iv (0 0 0 0))
+                (fv (1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0  0.8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                     0.6 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0  0.4 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                (f64-vec-make 20 1.0)))
+         (r5 (ok (k/chem-rosenbrock-euler l m5 500.0 (f64-vec-make 5 0.0) (fv (1.0 0.0 0.0 0.0 0.0)) 0.02 1.1 30)))
+         (m5e (close "RB5 mass" (f64-vec-sum r5) 1.0 1.0e-12))
+         (r0 (ok (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 0)))
+         (m0e (close "RB0 id" (lane r0 0) 1.0 1.0e-15))
+         (err-steps (match (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 -1)
+                      ((r/Err _) t) ((r/Ok _) (error "RB accepted steps=-1"))))
+         (err-step (match (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) -1e-4 1.2 10)
+                     ((r/Err _) t) ((r/Ok _) (error "RB accepted negative step"))))
+         (err-neg (match (k/chem-rosenbrock-euler l rob 300.0 (fv (0.0 0.0 0.0)) (fv (-0.1 0.0 0.0)) 1e-4 1.2 10)
+                    ((r/Err _) t) ((r/Ok _) (error "RB accepted negative feed"))))
+         (err-nan (match (k/chem-rosenbrock-euler l rob (f64/ 0.0 0.0) (fv (0.0 0.0 0.0)) (fv (1.0 0.0 0.0)) 1e-4 1.2 10)
+                    ((r/Err _) t) ((r/Ok _) (error "RB accepted NaN temp")))))
+    (if (and err-steps err-step err-neg err-nan)
+      (cat "rb=" (str (vec m0e m3 m4 m5e)))
+      (error "RB error checks failed"))))
+
 ;; This entire numerical transcript is checked for parity on every target and heap mode.
 (def main () -> str
   (check "stoichiometry" (stoich-oracles))
   (cat "stoich=13 exact " (str (nasa-oracles)) " " (str (wgs)) " " (str (haber)) " " (str (syngas)) " "
     (aqueous-oracles) " " (str (elementary-oracles)) " " (str (vec (jac-oracle 1) (jac-oracle 3) (jac-oracle 5) (jac-oracle 7)))
-    " " (str (batch-oracles)) " " (str (detailed-balance)) " ALL_TESTS_PASSED"))
+    " " (str (batch-oracles)) " " (str (detailed-balance)) " " (rosenbrock-oracles) " ALL_TESTS_PASSED"))
