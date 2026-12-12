@@ -2024,28 +2024,34 @@ end, Dyn)
                 R = case al_truthy(StrictPid) of
                     true -> Ap = xa_gtyp_apply_args(Ft0, al_cdr(ArgVals), RemOrig, Env, State, Dyn),
                     case al_truthy(al_nth(3, Ap)) of
-                        true -> xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, al_nth(2, Ap));
+                        true ->
+                            R0 = xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, al_nth(2, Ap)),
+                            Dyn1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_cdr(R0)),
+                            al_cons(al_car(R0), Dyn1);
                         false ->
                             Tl = xa_gtyp_deref(al_cdr(xa_gtyp_split_last(al_cdr(ArgVals), nil)), al_car(Dyn)),
                             _Rt = case (al_truthy(Sp) andalso (is_list(Tl) andalso Tl =/= []) andalso (al_car(Tl) =:= "tp")) of
                                 true -> error(("Type error in " ++ (al_at(State, 0) ++ (": " ++ (Hn ++ (" spread argument must be a typed list under --strict-types, got " ++ xa_gtyp_fmt_eval(Tl, al_car(Dyn), nil)))))));
                                 false -> true
                             end,
-                            Dyn1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap)),
-                            xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, Dyn1)
+                            Dyn1_1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap)),
+                            xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, Dyn1_1)
                     end;
                     false -> case al_truthy(HasVn) of
                         true -> xa_vlu_apply_vn(Hn, Ft0, ArgsOrig, ArgVals, Env, State, Dyn);
                         false -> case al_truthy(StrictMono) of
                             true -> Ap_1 = xa_gtyp_apply_args(Ft0, al_cdr(ArgVals), RemOrig, Env, State, Dyn),
                             case al_truthy(al_nth(3, Ap_1)) of
-                                true -> xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, al_nth(2, Ap_1));
+                                true ->
+                                    R0_1 = xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, al_nth(2, Ap_1)),
+                                    Dyn1_2 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_cdr(R0_1)),
+                                    al_cons(al_car(R0_1), Dyn1_2);
                                 false ->
-                                    Dyn1_1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap_1)),
-                                    xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, Dyn1_1)
+                                    Dyn1_3 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap_1)),
+                                    xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, Dyn1_3)
                             end;
-                            false -> Dyn1_2 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, Dyn),
-                            xa_gtyp_call_fn_type(Hn, Ft0, al_nth(1, Ft0), nil, Env, State, Dyn1_2)
+                            false -> Dyn1_4 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, Dyn),
+                            xa_gtyp_call_fn_type(Hn, Ft0, al_nth(1, Ft0), nil, Env, State, Dyn1_4)
                         end
                     end
                 end,

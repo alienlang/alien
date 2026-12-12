@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 151 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -458,6 +458,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_mty_all_same_p(auto ts, auto rr, auto subst);
 [[nodiscard]] AlVal xa_mty_loose_p(auto t0, auto subst);
 [[nodiscard]] AlVal xa_mty_open_or_inf_p(auto stk, auto subst, auto n);
+[[nodiscard]] AlVal xa_mty_clip_unk_eval(auto t0, auto subst, auto kstk);
+[[nodiscard]] AlVal xa_mty_clip_unk_cont(auto val, auto subst, auto kstk);
 [[nodiscard]] AlVal xa_mty_chk_widen(auto m, auto term, auto cx);
 [[nodiscard]] AlVal xa_mty_same_adt_p(auto m, auto term, auto cx);
 [[nodiscard]] AlVal xa_mty_open_adt(auto term, auto cx);
@@ -2886,8 +2888,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-/// must keep every obligation the member owes (`xa-mty-chk-widen`).
+/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+/// keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 [[nodiscard]] AlVal xa_mty_clip(auto idxs, auto ms, auto term, auto cx, auto acc) {
   if (al_is_null(idxs)) {
     return al_reverse(acc);
@@ -2898,8 +2900,119 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ms,
       term,
       cx,
-      al_cons(al_if((al_truthy(xa_mty_sub_p(m, term, cx)) || al_truthy(xa_mty_same_adt_p(m, term, cx))), [&]() { return m; }, [&]() { return xa_mty_chk_widen(m, term, cx); }), acc)
+      al_cons([&]() -> AlVal {
+        if (al_truthy(xa_mty_sub_p(m, term, cx)) || al_truthy(xa_mty_same_adt_p(m, term, cx))) {
+          return m;
+        } else if (al_equal(m, "__unk__")) {
+          return xa_mty_clip_unk_eval(term, al_nth(int64_t{0}, cx), nullptr);
+        } else {
+          return xa_mty_chk_widen(m, term, cx);
+        }
+      }(), acc)
     );
+  }
+}
+
+/// Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+/// bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+[[nodiscard]] AlVal xa_mty_clip_unk_eval(auto t0, auto subst, auto kstk) {
+  const auto d = xa_gtyp_deref(t0, subst);
+  if (al_is_null(d)) {
+    return xa_mty_clip_unk_cont("__unk__", subst, kstk);
+  } else if (al_truthy(xa_str_in(d, "vec", "tuple"))) {
+    return xa_mty_clip_unk_cont(al_list("g", "vec", al_list("__unk__")), subst, kstk);
+  } else if (al_equal(d, "pair")) {
+    return xa_mty_clip_unk_cont(al_list("g", "pair", al_list("__unk__", "__unk__")), subst, kstk);
+  } else if (al_equal(d, "list")) {
+    return xa_mty_clip_unk_cont(al_list("g", "list", al_list("__unk__")), subst, kstk);
+  } else if (al_equal(d, "map")) {
+    return xa_mty_clip_unk_cont(al_list("g", "map", al_list("__unk__", "__unk__")), subst, kstk);
+  } else if (al_equal(d, "pvec")) {
+    return xa_mty_clip_unk_cont(al_list("g", "pvec", al_list("__unk__")), subst, kstk);
+  } else if (al_equal(d, "future")) {
+    return xa_mty_clip_unk_cont(al_list("g", "future", al_list("__unk__")), subst, kstk);
+  } else if (al_truthy(xa_str_in(d, "fn", "pid"))) {
+    return xa_mty_clip_unk_cont("__unk__", subst, kstk);
+  } else if (al_is_pair(d) && al_equal(al_head(d), "?") && al_is_pair(al_tail(d))) {
+    return xa_mty_clip_unk_eval(
+      al_nth(int64_t{1}, d),
+      subst,
+      al_cons(al_list(al_sym("opt")), kstk)
+    );
+  } else if (al_is_pair(d) &&
+    al_equal(al_head(d), "or") &&
+    al_is_pair(al_tail(d)) &&
+    al_is_pair(al_nth(int64_t{1}, d))) {
+    const auto ms = al_nth(int64_t{1}, d);
+    return xa_mty_clip_unk_eval(
+      al_head(ms),
+      subst,
+      al_cons(al_list(al_sym("or"), nullptr, al_tail(ms)), kstk)
+    );
+  } else if (al_truthy(xa_gtrec_term_p(d))) {
+    const auto fv = xa_gtrec_flat(d, subst);
+    const auto fs = xa_gtrec_f_fields(fv);
+    if (al_is_null(fs)) {
+      return xa_mty_clip_unk_cont(d, subst, kstk);
+    } else {
+      return xa_mty_clip_unk_eval(
+        al_nth(int64_t{2}, al_head(fs)),
+        subst,
+        al_cons(al_list(al_sym("rec"), al_head(fs), nullptr, al_tail(fs), fv), kstk)
+      );
+    }
+  } else {
+    return xa_mty_clip_unk_cont(d, subst, kstk);
+  }
+}
+
+/// Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+[[nodiscard]] AlVal xa_mty_clip_unk_cont(auto val, auto subst, auto kstk) {
+  if (al_is_null(kstk)) {
+    return val;
+  } else {
+    const auto fr = al_head(kstk);
+    const auto rem = al_tail(kstk);
+    const auto kind = al_head(fr);
+    if (al_eq(kind, al_sym("opt"))) {
+      return xa_mty_clip_unk_cont(xa_gtyp_mk_opt(val), subst, rem);
+    } else if (al_eq(kind, al_sym("or"))) {
+      const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
+      const auto todo = al_nth(int64_t{2}, fr);
+      if (al_is_null(todo)) {
+        return xa_mty_clip_unk_cont(xa_gtyp_mk_or(al_reverse(ndone)), subst, rem);
+      } else {
+        return xa_mty_clip_unk_eval(
+          al_head(todo),
+          subst,
+          al_cons(al_list(al_sym("or"), ndone, al_tail(todo)), rem)
+        );
+      }
+    } else {
+      const auto f0 = al_nth(int64_t{1}, fr);
+      const auto nf = al_list(al_nth(int64_t{0}, f0), al_nth(int64_t{1}, f0), val);
+      const auto ndone = al_cons(nf, al_nth(int64_t{2}, fr));
+      const auto todo = al_nth(int64_t{3}, fr);
+      const auto fv = al_nth(int64_t{4}, fr);
+      if (al_is_null(todo)) {
+        return xa_mty_clip_unk_cont(
+          xa_gtrec_mk(
+            al_reverse(ndone),
+            al_nth(int64_t{1}, fv),
+            al_nth(int64_t{2}, fv),
+            al_nth(int64_t{3}, fv)
+          ),
+          subst,
+          rem
+        );
+      } else {
+        return xa_mty_clip_unk_eval(
+          al_nth(int64_t{2}, al_head(todo)),
+          subst,
+          al_cons(al_list(al_sym("rec"), al_head(todo), ndone, al_tail(todo), fv), rem)
+        );
+      }
+    }
   }
 }
 
@@ -3032,6 +3145,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_mty_member_field(auto m, auto k, auto mode, auto cx) {
   if (al_is_null(m)) {
     return nullptr;
+  } else if (al_equal(m, "__unk__")) {
+    if (al_equal(mode, "opt")) {
+      return xa_gtyp_mk_opt("__unk__");
+    } else {
+      return "__unk__";
+    }
   } else if (al_is_pair(m) &&
     al_equal(al_head(m), "g") &&
     al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, m)))) {

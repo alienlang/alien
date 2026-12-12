@@ -1472,7 +1472,13 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
         r = ((
             lambda ap:
                 (
-                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    (
+                        lambda r0:
+                            (
+                                lambda dyn1:
+                                    cons(head(r0), dyn1)
+                            )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, tail(r0)))
+                    )(xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap)))
                     if al_truthy(nth(3, ap))
                     else (
                         lambda tl:
@@ -1492,7 +1498,13 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
         )(xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn)) if al_truthy(strict_pid) else (xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn) if al_truthy(has_vn) else ((
             lambda ap:
                 (
-                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    (
+                        lambda r0:
+                            (
+                                lambda dyn1:
+                                    cons(head(r0), dyn1)
+                            )(xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, tail(r0)))
+                    )(xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap)))
                     if al_truthy(nth(3, ap))
                     else (
                         lambda dyn1:

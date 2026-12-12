@@ -4796,7 +4796,7 @@ func xaGtypF64pKind(tp0 any, subst any) any {
 		return alSym("keep")
 	} else if ((in == nil) ||
 		alEqual(in, 0) ||
-		alTruthy(xaStrIn(in, "f64", "float", "any", "__err__", "num"))) {
+		alTruthy(xaStrIn(in, "f64", "float", "any", "__err__", "__unk__", "num"))) {
 		return alSym("f64")
 	} else if (pairp(in) && alEqual(alHead(in), "uv")) {
 		if alTruthy(isopt) {

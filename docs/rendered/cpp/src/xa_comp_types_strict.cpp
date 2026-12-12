@@ -2475,7 +2475,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (al_truthy(strict_pid)) {
         const auto ap = xa_gtyp_apply_args(ft0, al_tail(arg_vals), rem_orig, env, state, dyn);
         if (al_truthy(al_nth(int64_t{3}, ap))) {
-          return xa_gtyp_call_fn_type(
+          const auto r0 = xa_gtyp_call_fn_type(
             hn,
             ft0,
             al_nth(int64_t{0}, ap),
@@ -2484,6 +2484,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
             state,
             al_nth(int64_t{2}, ap)
           );
+          const auto dyn1 = xa_gtyp_chk_apply_claims(
+            hn,
+            al_tail(arg_vals),
+            rem_orig,
+            al_nth(int64_t{1}, ft0),
+            env,
+            state,
+            al_tail(r0)
+          );
+          return al_cons(al_head(r0), dyn1);
         } else {
           const auto tl = xa_gtyp_deref(al_tail(xa_gtyp_split_last(al_tail(arg_vals), nullptr)), al_head(dyn));
           [[maybe_unused]] const auto _rt = [&]() -> AlVal {
@@ -2517,7 +2527,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else if (al_truthy(strict_mono)) {
         const auto ap = xa_gtyp_apply_args(ft0, al_tail(arg_vals), rem_orig, env, state, dyn);
         if (al_truthy(al_nth(int64_t{3}, ap))) {
-          return xa_gtyp_call_fn_type(
+          const auto r0 = xa_gtyp_call_fn_type(
             hn,
             ft0,
             al_nth(int64_t{0}, ap),
@@ -2526,6 +2536,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
             state,
             al_nth(int64_t{2}, ap)
           );
+          const auto dyn1 = xa_gtyp_chk_apply_claims(
+            hn,
+            al_tail(arg_vals),
+            rem_orig,
+            al_nth(int64_t{1}, ft0),
+            env,
+            state,
+            al_tail(r0)
+          );
+          return al_cons(al_head(r0), dyn1);
         } else {
           const auto dyn1 = xa_gtyp_chk_apply_claims(
             hn,

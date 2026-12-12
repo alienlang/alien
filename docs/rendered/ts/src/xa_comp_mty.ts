@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2210,8 +2210,8 @@ export function xaMtyOpenOrInfP(stk: unknown, subst: unknown, n: unknown): unkno
 }
 
 /**
- * Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
- * must keep every obligation the member owes (`xa-mty-chk-widen`).
+ * Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+ * keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
  */
 export function xaMtyClip(idxs: unknown, ms: unknown, term: unknown, cx: unknown, acc: unknown): unknown {
   if ((idxs === null)) {
@@ -2219,13 +2219,82 @@ export function xaMtyClip(idxs: unknown, ms: unknown, term: unknown, cx: unknown
   } else {
     const m = nth(head(idxs), ms);
     return xaMtyClip(tail(idxs), ms, term, cx, cons(
-      (
-        (al_truthy(xaMtySubP(m, term, cx)) || al_truthy(xaMtySameAdtP(m, term, cx)))
-          ? m
-          : xaMtyChkWiden(m, term, cx)
-      ),
+      ((al_truthy(xaMtySubP(m, term, cx)) || al_truthy(xaMtySameAdtP(m, term, cx))) ? m : (al_equal(m, "__unk__") ? xaMtyClipUnkEval(term, nth(0n, cx), null) : xaMtyChkWiden(m, term, cx))),
       acc
     ));
+  }
+}
+
+/**
+ * Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+ * bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+ */
+export function xaMtyClipUnkEval(t0: unknown, subst: unknown, kstk: unknown): unknown {
+  const d = xaGtypDeref(t0, subst);
+  if ((d === null)) {
+    return xaMtyClipUnkCont("__unk__", subst, kstk);
+  } else if (al_truthy(xaStrIn(d, "vec", "tuple"))) {
+    return xaMtyClipUnkCont(["g", "vec", ["__unk__"]], subst, kstk);
+  } else if (al_equal(d, "pair")) {
+    return xaMtyClipUnkCont(["g", "pair", ["__unk__", "__unk__"]], subst, kstk);
+  } else if (al_equal(d, "list")) {
+    return xaMtyClipUnkCont(["g", "list", ["__unk__"]], subst, kstk);
+  } else if (al_equal(d, "map")) {
+    return xaMtyClipUnkCont(["g", "map", ["__unk__", "__unk__"]], subst, kstk);
+  } else if (al_equal(d, "pvec")) {
+    return xaMtyClipUnkCont(["g", "pvec", ["__unk__"]], subst, kstk);
+  } else if (al_equal(d, "future")) {
+    return xaMtyClipUnkCont(["g", "future", ["__unk__"]], subst, kstk);
+  } else if (al_truthy(xaStrIn(d, "fn", "pid"))) {
+    return xaMtyClipUnkCont("__unk__", subst, kstk);
+  } else if ((pairp(d) && al_equal(head(d), "?") && pairp(tail(d)))) {
+    return xaMtyClipUnkEval(nth(1n, d), subst, cons([sym("opt")], kstk));
+  } else if ((pairp(d) && al_equal(head(d), "or") && pairp(tail(d)) && pairp(nth(1n, d)))) {
+    const ms = nth(1n, d);
+    return xaMtyClipUnkEval(head(ms), subst, cons([sym("or"), null, tail(ms)], kstk));
+  } else if (al_truthy(xaGtrecTermP(d))) {
+    const fv = xaGtrecFlat(d, subst);
+    const fs = xaGtrecFFields(fv);
+    if ((fs === null)) {
+      return xaMtyClipUnkCont(d, subst, kstk);
+    } else {
+      return xaMtyClipUnkEval(nth(2n, head(fs)), subst, cons([sym("rec"), head(fs), null, tail(fs), fv], kstk));
+    }
+  } else {
+    return xaMtyClipUnkCont(d, subst, kstk);
+  }
+}
+
+/** Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`. */
+export function xaMtyClipUnkCont(val: unknown, subst: unknown, kstk: unknown): unknown {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const kind = head(fr);
+    if (al_eq(kind, sym("opt"))) {
+      return xaMtyClipUnkCont(xaGtypMkOpt(val), subst, rem);
+    } else if (al_eq(kind, sym("or"))) {
+      const ndone = cons(val, nth(1n, fr));
+      const todo = nth(2n, fr);
+      if ((todo === null)) {
+        return xaMtyClipUnkCont(xaGtypMkOr(reverse(ndone)), subst, rem);
+      } else {
+        return xaMtyClipUnkEval(head(todo), subst, cons([sym("or"), ndone, tail(todo)], rem));
+      }
+    } else {
+      const f0 = nth(1n, fr);
+      const nf = [nth(0n, f0), nth(1n, f0), val];
+      const ndone = cons(nf, nth(2n, fr));
+      const todo = nth(3n, fr);
+      const fv = nth(4n, fr);
+      if ((todo === null)) {
+        return xaMtyClipUnkCont(xaGtrecMk(reverse(ndone), nth(1n, fv), nth(2n, fv), nth(3n, fv)), subst, rem);
+      } else {
+        return xaMtyClipUnkEval(nth(2n, head(todo)), subst, cons([sym("rec"), head(todo), ndone, tail(todo), fv], rem));
+      }
+    }
   }
 }
 
@@ -2359,6 +2428,12 @@ export function xaMtyNils(n: unknown, acc: unknown): unknown {
 export function xaMtyMemberField(m: unknown, k: unknown, mode: unknown, cx: unknown): unknown {
   if ((m === null)) {
     return null;
+  } else if (al_equal(m, "__unk__")) {
+    if (al_equal(mode, "opt")) {
+      return xaGtypMkOpt("__unk__");
+    } else {
+      return "__unk__";
+    }
   } else if ((pairp(m) && al_equal(head(m), "g") && al_truthy(xaGtrecNameP(nth(1n, m))))) {
     const fv = xaGtrecFlat(m, nth(0n, cx));
     const rf = xaGtrecField(xaGtrecFFields(fv), k);

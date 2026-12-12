@@ -4833,7 +4833,7 @@ xa_gtyp_f64p_kind(Tp0, Subst) ->
             true -> keep;
             false -> case ((In =:= nil orelse In =:= []) orelse
                 (In =:= 0) orelse
-                al_truthy(xa_str_in(In, "f64", "float", "any", "__err__", "num"))) of
+                al_truthy(xa_str_in(In, "f64", "float", "any", "__err__", "__unk__", "num"))) of
                 true -> f64;
                 false -> case ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "uv")) of
                     true -> case al_truthy(Isopt) of

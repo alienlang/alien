@@ -1423,7 +1423,12 @@ func xaGtypChkElseArm(hd any, args any, expr any, env any, exp any, rem any, sta
 		} else if (alEqual(hn, "__xa_contract_fail") || alEqual(hn, "__xa_b_error")) {
 			return alCons(rem, alTail(xaGtypEval(expr, env, nil, state, dyn)))
 		} else if alEqual(hn, "__xa_uniq") {
-			if (pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
+			mspec := xaMtyMarkerSpec(args)
+			if (pairp(mspec) && alEqual(alStr(alHead(mspec)), "__xa_mexh") && pairp(alTail(args))) {
+				r := xaMtySync(nth(1, mspec), env, state, dyn)
+				_a := xaMtyAnalyze(alHead(r), nth(2, mspec), nth(3, mspec), xaMtyCx(state, alTail(r)))
+				return alCons(alCons([]any{nth(1, args), env, exp}, rem), alTail(r))
+			} else if (pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 				return alCons(rem, xaGtypChkRet(expr, env, exp, state, dyn))
 			} else {
 				return alCons(func() any { if pairp(alTail(args)) { return alCons([]any{nth(1, args), env, exp}, rem) }; return rem }(), dyn)

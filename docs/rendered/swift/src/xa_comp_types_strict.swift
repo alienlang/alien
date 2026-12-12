@@ -1569,7 +1569,9 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
             if strictPid != nil {
                 let ap = xaGtypApplyArgs(ft0, arg_vals.1, remOrig, env, state, dyn)
                 if (nth(3, ap)) != nil {
-                    return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    let r0 = xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, r0.1)
+                    return (r0.0, dyn1)
                 } else {
                     let tl = xaGtypDeref((xaGtypSplitLast(arg_vals.1, nil)).1, dyn.0)
                     let _rt = ((sp != nil && pairp(tl) && tl.0 == "tp") ? fatalError("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.0, nil)) : true)
@@ -1581,7 +1583,9 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
             } else if strictMono != nil {
                 let ap = xaGtypApplyArgs(ft0, arg_vals.1, remOrig, env, state, dyn)
                 if (nth(3, ap)) != nil {
-                    return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    let r0 = xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                    let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, r0.1)
+                    return (r0.0, dyn1)
                 } else {
                     let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, nth(2, ap))
                     return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
