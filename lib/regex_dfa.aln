@@ -1318,35 +1318,32 @@
   (def- copy-i32-vec ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32-vec src (fx+ i 1) n (put dst i (at src i)))))
 
-  ;; Builds transitions for classes c..nbc-1 of state q from read-only w (storing pre-scaled next_row | (mask << 13)).
-  (def- op-fill-row ((d Dfa) (m i64) (k i64) (nbc i64) (stride i64) (fixmask i64) (q i64) (c i64) (w i64-vec)
-                     (queue (list str)) (pending (list str)) (seen (map str i64)) (nst i64)
-                     (tab !i32-vec)) -> (? OnePass)
-    (if (fx>= c nbc)
-      (op-bfs d m k nbc stride fixmask (fx+ q 1) queue pending seen nst tab)
-      (let ((mask (at w (fx+ (fx+ 2 m) c)))
-            (ti (fx+ (fx* q stride) c)))
-        (if (fx< mask 0)
-          (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst (put tab ti -1))
-          (let ((key (op-key w (fx+ (fx+ (fx+ 2 m) nbc) (fx* 3 c)) 0 m (strbuf-new 16))))
-            (cond
-              ((has seen key)
-               (let ((nid (get-or seen key 0)))
-                 (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst
-                              (put tab ti (fxor (fx* nid stride) (fxshl mask 13))))))
-              ((fx>= nst 64) nil)
-              (t
-               (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue (cons key pending) (put seen key nst)
-                            (fx+ nst 1) (put tab ti (fxor (fx* nst stride) (fxshl mask 13)))))))))))
-
-  ;; BFS over one-pass states in reverse-queued pending list, returning nil if non-one-pass or > 64 states.
-  (def- op-bfs ((d Dfa) (m i64) (k i64) (nbc i64) (stride i64) (fixmask i64) (q i64) (queue (list str))
-                (pending (list str)) (seen (map str i64)) (nst i64) (tab !i32-vec)) -> (? OnePass)
+  ;; Strictly self-tail-recursive BFS + row filler over one-pass states (c < 0 pops next state; c >= 0 fills row q).
+  (def- op-bfs ((d Dfa) (m i64) (k i64) (nbc i64) (stride i64) (fixmask i64) (q i64) (c i64) (w i64-vec)
+                (queue (list str)) (pending (list str)) (seen (map str i64)) (nst i64)
+                (tab !i32-vec)) -> (? OnePass)
     (cond
+      ((fx>= c 0)
+       (if (fx>= c nbc)
+         (op-bfs d m k nbc stride fixmask (fx+ q 1) -1 w queue pending seen nst tab)
+         (let ((mask (at w (fx+ (fx+ 2 m) c)))
+               (ti (fx+ (fx* q stride) c)))
+           (if (fx< mask 0)
+             (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst (put tab ti -1))
+             (let ((key (op-key w (fx+ (fx+ (fx+ 2 m) nbc) (fx* 3 c)) 0 m (strbuf-new 16))))
+               (cond
+                 ((has seen key)
+                  (let ((nid (get-or seen key 0)))
+                    (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst
+                            (put tab ti (fxor (fx* nid stride) (fxshl mask 13))))))
+                 ((fx>= nst 64) nil)
+                 (t
+                  (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue (cons key pending) (put seen key nst)
+                          (fx+ nst 1) (put tab ti (fxor (fx* nst stride) (fxshl mask 13)))))))))))
       ((null queue)
        (if (null pending)
          (op-finalize d tab nst nbc stride)
-         (op-bfs d m k nbc stride fixmask q (reverse pending) nil seen nst tab)))
+         (op-bfs d m k nbc stride fixmask q -1 w (reverse pending) nil seen nst tab)))
       (t (let* ((ks (car queue))
                 ((w0 !i64-vec) (op-clear-w (i64-vec-make (fx+ (fx+ 2 m) (fx* 4 nbc)) 0) 0 m nbc))
                 ((w1 !i64-vec) (op-close (dfa-fcode d) (dfa-fctab d) (dfa-rep d) m k nbc fixmask
@@ -1355,7 +1352,7 @@
              nil
              (let* ((w-ro w1)
                     ((tab1 !i32-vec) (put tab (fx+ (fx* q stride) nbc) (at w-ro 1))))
-               (op-fill-row d m k nbc stride fixmask q 0 w-ro (cdr queue) pending seen nst tab1)))))))
+               (op-bfs d m k nbc stride fixmask q 0 w-ro (cdr queue) pending seen nst tab1)))))))
 
   ;; Compiles a provably sound one-pass capture DFA for (d, m, ng), or returns nil if ambiguous or oversized.
   (def onepass-compile ((d Dfa) (m i64) (ng i64)) -> (? OnePass)
@@ -1369,7 +1366,8 @@
                (stride (fx+ nbc 1))
                (k0 (bytes-byte 0))
                ((seen0 (map str i64)) (put (map) k0 0)))
-          (op-bfs d m k nbc stride fixmask 0 (list k0) nil seen0 1 (i32-vec-make (fx* 64 stride) -1))))))
+          (op-bfs d m k nbc stride fixmask 0 -1 (i64-vec-make 0 0) (list k0) nil seen0 1
+                  (i32-vec-make (fx* 64 stride) -1))))))
 
   ;; Sets every slot bit present in sm (shifted right by 2, so bit 0 is slot 2) inside mem[best+2..best+16) to pos.
   (def- op-apply-mask ((mem !i32-vec) (base i64) (sm i64) (pos i64)) -> !i32-vec

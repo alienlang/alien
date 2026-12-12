@@ -631,11 +631,14 @@
       (if (and (int-zero-p (dec-coef d)) (> e 0))
         (r/Ok (if (fx= (dec-sign d) 1) "-0" "0"))
         (let* ((n (dec-nd d))
-               (size
+               (sgn (if (fx= (dec-sign d) 1) 1 0))
+               (body
                  (cond
                    ((> e 0) (+ n e))
-                   ((> (- 0 e) n) (+ (- 0 e) 2))
-                   (t (+ n 1)))))
+                   ((= e 0) n)
+                   ((>= (- 0 e) n) (+ (- 0 e) 2))
+                   (t (+ n 1))))
+               (size (+ sgn body)))
           (if (> size (declimits-max-chars lim))
             (r/Err "decimal: limit: formatted text too long")
             (let ((ds (str (dec-coef d)))) (r/Ok (render (dec-sign d) ds (+ e (len ds)) nil 0))))))))
@@ -649,16 +652,20 @@
 
   ;; Python's unary plus: the value fitted to ctx, with -0 becoming 0 except under ROUND_FLOOR.
   (def dec-plus ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
-    (let ((s (if (and (= (dec-coef d) 0) (not (floor-p ctx))) 0 (dec-sign d))))
-      (dec-fix ctx s (dec-coef d) (dec-ex d) (dec-nd d))))
+    (if (not (ctx-ok-p ctx))
+      (r/Err "decimal: invalid context")
+      (let ((s (if (and (= (dec-coef d) 0) (not (floor-p ctx))) 0 (dec-sign d))))
+        (dec-fix ctx s (dec-coef d) (dec-ex d) (dec-nd d)))))
 
   ;; True when ctx rounds toward negative infinity.
   (def- floor-p ((ctx DecCtx)) -> bool (match (decctx-rnd ctx) ((RFloor) t) (_ nil)))
 
   ;; Python's unary minus: the negation fitted to ctx (-0 is 0 except under ROUND_FLOOR).
   (def dec-neg ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
-    (let ((s (if (and (= (dec-coef d) 0) (not (floor-p ctx))) 0 (fx- 1 (dec-sign d)))))
-      (dec-fix ctx s (dec-coef d) (dec-ex d) (dec-nd d))))
+    (if (not (ctx-ok-p ctx))
+      (r/Err "decimal: invalid context")
+      (let ((s (if (and (= (dec-coef d) 0) (not (floor-p ctx))) 0 (fx- 1 (dec-sign d)))))
+        (dec-fix ctx s (dec-coef d) (dec-ex d) (dec-nd d)))))
 
   ;; Python's abs(): the magnitude fitted to ctx.
   (def dec-abs ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
@@ -991,11 +998,13 @@
 
   ;; Python's normalize: fitted to ctx, then trailing zeros stripped (zero becomes 0 with exponent 0).
   (def dec-normalize ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
-    (ok-let ((f (dec-fix ctx (dec-sign d) (dec-coef d) (dec-ex d) (dec-nd d))))
-      (if (= (dec-coef f) 0) (r/Ok (make-dec (dec-sign f) 0 0 1))
-        (let* ((top (if (fx= (decctx-clamp ctx) 1) (etop ctx) (decctx-emax ctx)))
-               (st (strip-zeros (dec-coef f) (- top (dec-ex f)))) (c (car st)))
-          (r/Ok (make-dec (dec-sign f) c (+ (dec-ex f) (cdr st)) (ndigits c)))))))
+    (if (not (ctx-ok-p ctx))
+      (r/Err "decimal: invalid context")
+      (ok-let ((f (dec-fix ctx (dec-sign d) (dec-coef d) (dec-ex d) (dec-nd d))))
+        (if (= (dec-coef f) 0) (r/Ok (make-dec (dec-sign f) 0 0 1))
+          (let* ((top (if (fx= (decctx-clamp ctx) 1) (etop ctx) (decctx-emax ctx)))
+                 (st (strip-zeros (dec-coef f) (- top (dec-ex f)))) (c (car st)))
+            (r/Ok (make-dec (dec-sign f) c (+ (dec-ex f) (cdr st)) (ndigits c))))))))
 
   ;; True when both values have the same exponent.
   (def dec-same-quantum ((a Dec) (b Dec)) -> bool (= (dec-ex a) (dec-ex b)))
