@@ -77,6 +77,26 @@
       (if (one i v lim tiny x) (fuzz (fx+ i 1) st v lim tiny)
         (error (cat "color edge case " (str i) " seed=" (str seed)))))))
 
+;; Verifies large multi-chunk CIE Lab, CIEDE2000, and CAM16-UCS batches run in O(1) stack and reject late bad lanes.
+(def- batch-o1-stack-ok? ((v cam/Cam16View) (lim c/ColorLimits)) -> bool
+  (let* ((n (fx* 36 768))
+         (s0 (f64-vec-make n 0.4))
+         (a0 (f64-vec-make n 50.0))
+         (b0 (f64-vec-make n 60.0))
+         (s-bad (f64-vec-set s0 (fx- n 3) -0.1))
+         (a-bad (f64-vec-set a0 (fx- n 3) (f64/ 1.0 0.0))))
+    (and (ok-finite? (c/color-batch-srgb-to-lab s0 lim) n)
+         (err? (c/color-batch-srgb-to-lab s-bad lim))
+         (ok-finite? (c/color-batch-delta-e2000 a0 b0 1.0 1.0 1.0 lim) (fx/ n 3))
+         (err? (c/color-batch-delta-e2000 a-bad b0 1.0 1.0 1.0 lim))
+         (match (cam/color-batch-xyz-to-cam16-ucs v s0 lim)
+           ((r/Err _) nil)
+           ((r/Ok ucs)
+            (and (fx= (len ucs) n) (finite-vec? ucs 0)
+                 (ok-finite? (cam/color-batch-cam16-ucs-to-xyz v ucs lim) n)
+                 (err? (cam/color-batch-cam16-ucs-to-xyz v (f64-vec-set ucs (fx- n 3) -5.0) lim)))))
+         (err? (cam/color-batch-xyz-to-cam16-ucs v s-bad lim)))))
+
 ;; Checks hard bounds and performs the same campaign in both nursery configurations.
 (def main () -> str
   (if (and (err? (c/color-limits 33554433)) (err? (c/color-limits 0))
@@ -88,5 +108,9 @@
     (match (cam/color-cam16-view 'average 0.95 1.0 1.09 64.0 0.2 -1.0)
       ((r/Err e) (error e))
       ((r/Ok v) (match (c/color-limits 2)
-                 ((r/Err e) (error e)) ((r/Ok tiny) (fuzz 0 712869 v (c/color-default-limits) tiny)))))
+                  ((r/Err e) (error e))
+                  ((r/Ok tiny)
+                   (if (batch-o1-stack-ok? v (c/color-default-limits))
+                     (fuzz 0 712869 v (c/color-default-limits) tiny)
+                     (error "batch O(1)-stack check failed"))))))
     (error "hard limit validation failed")))
