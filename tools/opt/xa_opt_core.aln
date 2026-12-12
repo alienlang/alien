@@ -354,13 +354,17 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
-;; Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+;; Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 (def xao-parse-uint-loop (s i n acc)
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 57))
-        (xao-parse-uint-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 115292150460684697)
+                  (and (fx= acc 115292150460684697) (fx> d 5)))
+            nil
+            (xao-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         nil))))
 
 ;; Parse a non-empty unsigned decimal string for CLI integer flags (--iters, --node-cap).

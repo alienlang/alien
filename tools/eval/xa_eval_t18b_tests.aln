@@ -240,7 +240,23 @@
       "(trait (Step s) (step ((x s)) -> i64))
        (def use-d ((d (dyn Step))) -> i64 (step d))
        (use-d (vec 'wrong 1 2))"
-      "Runtime type error" (xae-make-env))))
+      "Runtime type error" (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-unnom-fixnum-wrap-rej"
+      "(trait (Step s) (step ((x s)) -> i64))
+       (def run ((x any)) -> i64 (step x))
+       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))"
+      "does not implement trait step" (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-unnom-max-fixnum-add-overflow-rej"
+      "(trait (Step s) (step ((x s)) -> i64))
+       (def run ((x any)) -> i64 (step x))
+       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))"
+      "does not implement trait step" (xae-make-env))
+    (fx= (xae-parse-uint-loop "1152921504606846975" 0 19 0) 1152921504606846975)
+    (fx= (xae-parse-uint-loop "1152921504606846976" 0 19 0) -1)
+    (fx= (xae-parse-uint-loop "2305843009213693956" 0 19 0) -1)
+    (equal (xae-t18b-dyn-unnom "|2305843009213693956:step") "|2305843009213693956:step")
+    (equal (xae-t18b-dyn-unnom "|1152921504606846975:step") "|1152921504606846975:step")
+    (not (xae-type-ok-p "vecn:2305843009213693954" (vec 1 2) (map)))))
 
 ;; Suite 20 part 4: diamond supertrait canonical DFS pre-order with first-visit deduplication (A, B, D, C).
 (def xae-test-t18b-dyn-diamond () (!io !fs !net !exec !actors !jit !try)

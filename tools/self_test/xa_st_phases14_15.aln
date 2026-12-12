@@ -190,7 +190,13 @@
          (:fail (cli-bin "--eval-fast" "(def sq (x) x)" "--run" "sq" "--max-steps" "00" "--json")
           ("positive decimal") "SecA5 --max-steps 00")
          (:fail (cli-bin "--eval-fast" "(def sq (x) x)" "--run" "sq" "--max-bytes" "99999999999999999999" "--json")
-          ("positive decimal") "SecA5 --max-bytes huge"))))))
+          ("positive decimal") "SecA5 --max-bytes huge")
+         (:fail (cli-bin "--file" "a.aln" "--workers" "2305843009213693954" "--json")
+          ("invalid non-negative integer") "SecA5 --workers fixnum overflow")
+         (:fail (cli-bin "--file" "a.aln" "--bench" "2305843009213693954" "--json")
+          ("invalid non-negative integer") "SecA5 --bench fixnum overflow")
+         (:fail (cli-bin "--file" "a.aln" "--gc-size" "99999999999999999999" "--json")
+          ("invalid --gc-size") "SecA5 --gc-size fixnum overflow"))))))
 
 ;; A6: bare --out-elf names still run (CLI execs "./name"), sys-exec failures are never
 ;; silent, and --setup-git-diff refuses a .gitattributes symlink.
