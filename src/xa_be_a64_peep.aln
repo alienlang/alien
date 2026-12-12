@@ -2175,6 +2175,13 @@
     ((or (eq (car (at v j)) 'lbl) (eq (car (at v j)) 'blr) (xa-be-a64-ev-br-p (at v j))) nil)
     (t (xa-be-a64-ev-straight-p v (fx+ j 1) e))))
 
+;; End of a cold sub-run in `ov` starting at `j` with owner `o`, splitting at any `(lbl _)` after `ret`/`brk`/`b`.
+(def- xa-be-a64-ev-cold-run-end (v ov k lim o)
+  (cond
+    ((or (fx>= k lim) (not (equal (at ov k) o))) k)
+    ((and (eq (car (at v k)) 'lbl) (member (car (at v (fx- k 1))) '(ret brk b b-far))) k)
+    (t (xa-be-a64-ev-cold-run-end v ov (fx+ k 1) lim o))))
+
 ;; Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 ;; its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 ;; to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
@@ -2184,7 +2191,7 @@
     (let ((o (at ov j)))
       (if (not (and (vecp o) (at o 2) (fx>= (at o 0) 0)))
         (xa-be-a64-ev-fix-cold-owners v ov (fx+ j 1) n cset bmap (cons o acc))
-        (let* ((e (xa-be-a64-ev-same-run ov j n o))
+        (let* ((e (xa-be-a64-ev-cold-run-end v ov (fx+ j 1) n o))
                (l0 (at v j))
                (lbl (if (eq (car l0) 'lbl) (nth 1 l0) nil))
                (hos (if (null lbl) nil (get bmap lbl)))
@@ -2894,6 +2901,7 @@
          (ds (if (or (null nx) (xa-be-a64-ev-term-p afn (at o 0) (fx+ (at o 1) 1))) nil (xa-air-inst-dsts nx)))
          (rn (if (pairp ds) (xa-be-a64-ev-ra-reg bind (xa-air-v-dst-name (car ds))) "")))
     (and (pairp r) (fx>= (nth 1 r) (nth 2 r)) (pairp ds) (null (xa-be-a64-ev-copy-src nx))
+         (not (equal (str (xa-air-v-dst-type (car ds))) "b1"))
          (not (xa-be-a64-ev-call-op-p (xa-be-a64-op-str (xa-air-inst-op nx))))
          (or (and (not (equal rn "")) (equal rn rloc))
              (and (not (equal rn ""))
