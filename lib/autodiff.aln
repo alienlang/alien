@@ -15,6 +15,10 @@
           hyper-sin hyper-cos hyper-tan hyper-tanh hyper-sigmoid hyper-softplus hyper-atan hyper-atan2 hyper-abs
           hyper-max hyper-min hyper-hypot
           hyper-scale hyper-sq hyper-rsub-const
+          hyper-u-add hyper-u-sub hyper-u-mul hyper-u-sq hyper-u-scale hyper-u-rsub-const hyper-u-sin hyper-u-cos hyper-u-exp
+          ad-hessian-u
+          ad-jet-init-var ad-jet-add ad-jet-sub ad-jet-mul ad-jet-scale ad-jet-sq ad-jet-rsub-const ad-jet-sub-const ad-jet-exp
+          ad-jet4-add ad-jet4-mul ad-jet4-scale ad-jet4-sq ad-jet4-rsub-const ad-jet4-exp
           ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp)
   (import result :as res)
   (import autodiff_rules :as r)
@@ -530,4 +534,267 @@
       (if (and (r/ad-shape? limits n 1) (fx= (len v) n) (r/ad-finite-vec? x) (r/ad-finite-vec? v))
         (let ((base (hyper-base x v t 0 n (vec-make n (make-hyperdual 0.0 0.0 0.0 0.0)))))
           (hvp-loop f x v base 0 n (f64-vec-make n 0.0)))
-        (res/Err "autodiff: invalid HVP input")))))
+        (res/Err "autodiff: invalid HVP input"))))
+
+  ;; === Unboxed 4-f64 Hyper-Dual Arithmetic (zero struct allocation) ===
+
+  ;; Unboxed hyper-dual addition returning (v, d1, d2, d12) in registers.
+  (def hyper-u-add ((av f64) (a1 f64) (a2 f64) (a12 f64)
+                    (bv f64) (b1 f64) (b2 f64) (b12 f64)) -> (values f64 f64 f64 f64)
+    (values (f64+ av bv) (f64+ a1 b1) (f64+ a2 b2) (f64+ a12 b12)))
+
+  ;; Unboxed hyper-dual subtraction returning (v, d1, d2, d12) in registers.
+  (def hyper-u-sub ((av f64) (a1 f64) (a2 f64) (a12 f64)
+                    (bv f64) (b1 f64) (b2 f64) (b12 f64)) -> (values f64 f64 f64 f64)
+    (values (f64- av bv) (f64- a1 b1) (f64- a2 b2) (f64- a12 b12)))
+
+  ;; Unboxed hyper-dual multiplication returning (v, d1, d2, d12) in registers.
+  (def hyper-u-mul ((a f64) (u f64) (v f64) (w1 f64)
+                    (b f64) (s f64) (t0 f64) (w2 f64)) -> (values f64 f64 f64 f64)
+    (values (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
+      (f64+ (f64+ (f64* w1 b) (f64* a w2)) (f64+ (f64* u t0) (f64* v s)))))
+
+  ;; Unboxed hyper-dual squaring returning (v, d1, d2, d12) in registers.
+  (def hyper-u-sq ((a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
+    (let ((a2 (f64+ a a)))
+      (values (f64* a a) (f64* a2 u) (f64* a2 v) (f64+ (f64* a2 w) (f64* (f64+ u u) v)))))
+
+  ;; Unboxed hyper-dual scalar scaling returning (v, d1, d2, d12) in registers.
+  (def hyper-u-scale ((s f64) (a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
+    (values (f64* s a) (f64* s u) (f64* s v) (f64* s w)))
+
+  ;; Unboxed hyper-dual c - x returning (v, d1, d2, d12) in registers.
+  (def hyper-u-rsub-const ((c f64) (a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
+    (values (f64- c a) (f64- 0.0 u) (f64- 0.0 v) (f64- 0.0 w)))
+
+  ;; Unboxed hyper-dual sine macro using inline <=0.51 ULP minimax polynomial (zero multi-value boxing).
+  (defmacro hyper-u-sin (v a b ab)
+    `(let* ((_v ,v) (_a ,a) (_b ,b) (_ab ,ab))
+       (if (not (and (f64= (f64- _v _v) 0.0) (f64= (f64- _a _a) 0.0) (f64= (f64- _b _b) 0.0) (f64= (f64- _ab _ab) 0.0)))
+         (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+         (let ((_ax (if (f64< _v 0.0) (f64- 0.0 _v) _v)))
+           (cond
+             ((f64< _ax 7.450580596923828e-9)
+              (values _v _a _b (f64+ _ab (if (or (f64= _v 0.0) (f64= _a 0.0) (f64= _b 0.0)) 0.0 (f64* (f64* (f64- 0.0 _v) _a) _b)))))
+             ((not (f64> _ax 0.7853981633974483))
+              (let* ((_z (f64* _v _v)) (_vv (f64* _z _v)) (_z2 (f64* _z _z))
+                     (_p (f64+ (f64+ 0.008333333333333331 (f64* _z -0.00019841269841265063))
+                           (f64* _z2 (f64+ (f64+ 2.755731921933705e-06 (f64* _z -2.505210623165715e-08))
+                                       (f64* _z2 (f64+ 1.6058531486513813e-10 (f64* _z -7.586688955864934e-13)))))))
+                     (_s (f64+ _v (f64+ (f64* _vv -0.16666666666666666) (f64* (f64* _vv _z) _p))))
+                     (_q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 _z))
+                           (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 _z))
+                                   (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 _z)) _z2))
+                             _z2)))
+                     (_hz (f64* 0.5 _z)) (_w (f64- 1.0 _hz))
+                     (_c (f64+ _w (f64+ (f64- (f64- 1.0 _w) _hz) (f64* _q _z2)))))
+                (values _s (if (f64= _a 0.0) 0.0 (f64* _c _a)) (if (f64= _b 0.0) 0.0 (f64* _c _b))
+                  (f64+ (if (f64= _ab 0.0) 0.0 (f64* _c _ab))
+                    (if (or (f64= _s 0.0) (f64= _a 0.0) (f64= _b 0.0)) 0.0 (f64* (f64* (f64- 0.0 _s) _a) _b))))))
+             (t (let ((_s (math/sin _v)) (_c (math/cos _v)))
+                  (values _s (if (f64= _a 0.0) 0.0 (f64* _c _a)) (if (f64= _b 0.0) 0.0 (f64* _c _b))
+                    (f64+ (if (f64= _ab 0.0) 0.0 (f64* _c _ab))
+                      (if (or (f64= _s 0.0) (f64= _a 0.0) (f64= _b 0.0)) 0.0 (f64* (f64* (f64- 0.0 _s) _a) _b)))))))))))
+
+  ;; Unboxed hyper-dual cosine using fused <=0.51 ULP minimax sincos-u.
+  (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab)))
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (bind ((s f64) (c f64)) (sincos-u v)
+        (values c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
+          (f64+ (prod-i (f64- 0.0 s) ab) (if (or (f64= c 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* (f64- 0.0 c) a) b)))))))
+
+  ;; Unboxed hyper-dual exponential using ml.math_pure/exp.
+  (def hyper-u-exp ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let ((v (math/exp xv)))
+        (values v (prod-i v a) (prod-i v b)
+          (f64+ (prod-i v ab) (if (or (f64= v 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* v a) b)))))))
+
+  ;; Fills upper triangle of the Hessian using an unboxed hyper-dual callback (zero struct/vec allocations).
+  (def- hessian-u-loop ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
+                        (x f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i n) (res/Ok out))
+      ((fx= j n) (hessian-u-loop f x n (fx+ i 1) (fx+ i 1) out))
+      (t
+       (bind ((v f64) (d1 f64) (d2 f64) (d12 f64)) (f x i j)
+         (if (not (and (fin? v) (fin? d1) (fin? d2) (fin? d12)))
+           (res/Err "autodiff: nonfinite Hessian coefficient")
+           (let (((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) d12)))
+             (hessian-u-loop f x n i (fx+ j 1)
+               (if (fx= i j) o1 (f64-vec-set o1 (fx+ (fx* j n) i) d12)))))))))
+
+  ;; Computes a dense exact-rule Hessian using unboxed 4-f64 hyper-duals without allocating input Dual vectors.
+  (def ad-hessian-u ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
+                     (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (f64-vec-len x)))
+      (if (and (r/ad-shape? limits n n) (r/ad-finite-vec? x))
+        (hessian-u-loop f x n 0 0 (f64-vec-make (fx* n n) 0.0))
+        (res/Err "autodiff: invalid Hessian input"))))
+
+  ;; === Vector-Mode Forward AD (flat SoA multi-tangent Jet registers, zero allocation) ===
+  ;; A flat workspace !f64-vec stores slot s (stride = k+1) as [primal, d_0, ..., d_{k-1}].
+
+  ;; Zeroes tangent lanes [i..k) of slot base, setting lane var-idx to 1.0.
+  (def- jet-seed-loop ((ws !f64-vec) (base i64) (var-idx i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) ws
+      (jet-seed-loop (f64-vec-set ws (fx+ base (fx+ 1 i)) (if (fx= i var-idx) 1.0 0.0)) base var-idx (fx+ i 1) k)))
+
+  ;; Initializes slot dst in ws as independent variable var-idx with value val and unit basis tangent e_{var-idx}.
+  (def ad-jet-init-var ((ws !f64-vec) (stride i64) (dst i64) (val f64) (var-idx i64)) -> !f64-vec
+    (let ((base (fx* dst stride)))
+      (jet-seed-loop (f64-vec-set ws base val) base var-idx 0 (fx- stride 1))))
+
+  ;; Vector-mode loop for dst = a + b over [0..stride).
+  (def- jet-add-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (i i64) (st i64)) -> !f64-vec
+    (if (fx>= i st) ws
+      (jet-add-loop (f64-vec-set ws (fx+ dd i) (f64+ (f64-vec-ref ws (fx+ da i)) (f64-vec-ref ws (fx+ db i))))
+        da db dd (fx+ i 1) st)))
+
+  ;; Vector-mode forward AD addition: slot dst = slot a + slot b.
+  (def ad-jet-add ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
+    (jet-add-loop ws (fx* a stride) (fx* b stride) (fx* dst stride) 0 stride))
+
+  ;; Vector-mode loop for dst = a - b over [0..stride).
+  (def- jet-sub-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (i i64) (st i64)) -> !f64-vec
+    (if (fx>= i st) ws
+      (jet-sub-loop (f64-vec-set ws (fx+ dd i) (f64- (f64-vec-ref ws (fx+ da i)) (f64-vec-ref ws (fx+ db i))))
+        da db dd (fx+ i 1) st)))
+
+  ;; Vector-mode forward AD subtraction: slot dst = slot a - slot b.
+  (def ad-jet-sub ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
+    (jet-sub-loop ws (fx* a stride) (fx* b stride) (fx* dst stride) 0 stride))
+
+  ;; Vector-mode loop for product rule tangent lanes [1..stride).
+  (def- jet-mul-loop ((ws !f64-vec) (da i64) (db i64) (dd i64) (va f64) (vb f64) (i i64) (st i64)) -> !f64-vec
+    (if (fx>= i st) ws
+      (let ((ua (f64-vec-ref ws (fx+ da i))) (ub (f64-vec-ref ws (fx+ db i))))
+        (jet-mul-loop (f64-vec-set ws (fx+ dd i) (f64+ (f64* ua vb) (f64* va ub))) da db dd va vb (fx+ i 1) st))))
+
+  ;; Vector-mode forward AD multiplication: slot dst = slot a * slot b.
+  (def ad-jet-mul ((ws !f64-vec) (stride i64) (dst i64) (a i64) (b i64)) -> !f64-vec
+    (let* ((da (fx* a stride)) (db (fx* b stride)) (dd (fx* dst stride))
+           (va (f64-vec-ref ws da)) (vb (f64-vec-ref ws db)))
+      (jet-mul-loop (f64-vec-set ws dd (f64* va vb)) da db dd va vb 1 stride)))
+
+  ;; Vector-mode loop scaling tangent/primal lanes by scalar s.
+  (def- jet-scale-loop ((ws !f64-vec) (da i64) (dd i64) (s f64) (i i64) (st i64)) -> !f64-vec
+    (if (fx>= i st) ws
+      (jet-scale-loop (f64-vec-set ws (fx+ dd i) (f64* s (f64-vec-ref ws (fx+ da i)))) da dd s (fx+ i 1) st)))
+
+  ;; Vector-mode forward AD scalar scaling: slot dst = s * slot a.
+  (def ad-jet-scale ((ws !f64-vec) (stride i64) (dst i64) (s f64) (a i64)) -> !f64-vec
+    (jet-scale-loop ws (fx* a stride) (fx* dst stride) s 0 stride))
+
+  ;; Vector-mode forward AD squaring: slot dst = (slot a)^2.
+  (def ad-jet-sq ((ws !f64-vec) (stride i64) (dst i64) (a i64)) -> !f64-vec
+    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
+      (jet-scale-loop (f64-vec-set ws dd (f64* va va)) da dd (f64+ va va) 1 stride)))
+
+  ;; Vector-mode forward AD c - a: slot dst = c - slot a.
+  (def ad-jet-rsub-const ((ws !f64-vec) (stride i64) (dst i64) (c f64) (a i64)) -> !f64-vec
+    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
+      (jet-scale-loop (f64-vec-set ws dd (f64- c va)) da dd -1.0 1 stride)))
+
+  ;; Vector-mode loop copying tangent lanes [1..stride).
+  (def- jet-copy-loop ((ws !f64-vec) (da i64) (dd i64) (i i64) (st i64)) -> !f64-vec
+    (if (fx>= i st) ws
+      (jet-copy-loop (f64-vec-set ws (fx+ dd i) (f64-vec-ref ws (fx+ da i))) da dd (fx+ i 1) st)))
+
+  ;; Vector-mode forward AD a - c: slot dst = slot a - c.
+  (def ad-jet-sub-const ((ws !f64-vec) (stride i64) (dst i64) (a i64) (c f64)) -> !f64-vec
+    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (va (f64-vec-ref ws da)))
+      (jet-copy-loop (f64-vec-set ws dd (f64- va c)) da dd 1 stride)))
+
+  ;; Vector-mode forward AD exponential: slot dst = exp(slot a), evaluating exp once across all tangent lanes.
+  (def ad-jet-exp ((ws !f64-vec) (stride i64) (dst i64) (a i64)) -> !f64-vec
+    (let* ((da (fx* a stride)) (dd (fx* dst stride)) (v (math/exp (f64-vec-ref ws da))))
+      (jet-scale-loop (f64-vec-set ws dd v) da dd v 1 stride)))
+
+  ;; Unrolled 4-tangent vector-mode forward AD macros (stride = 5, zero inner loop, zero boxing).
+
+  ;; Unrolled 4-tangent addition: slot dst = slot a + slot b.
+  (defmacro ad-jet4-add (ws dst a b)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_db (fx* ,b 5)) (_dd (fx* ,dst 5))
+            (_r0 (f64+ (f64-vec-ref _ws _da) (f64-vec-ref _ws _db)))
+            (_r1 (f64+ (f64-vec-ref _ws (fx+ _da 1)) (f64-vec-ref _ws (fx+ _db 1))))
+            (_r2 (f64+ (f64-vec-ref _ws (fx+ _da 2)) (f64-vec-ref _ws (fx+ _db 2))))
+            (_r3 (f64+ (f64-vec-ref _ws (fx+ _da 3)) (f64-vec-ref _ws (fx+ _db 3))))
+            (_r4 (f64+ (f64-vec-ref _ws (fx+ _da 4)) (f64-vec-ref _ws (fx+ _db 4))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd _r0))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4)))
+
+  ;; Unrolled 4-tangent multiplication: slot dst = slot a * slot b.
+  (defmacro ad-jet4-mul (ws dst a b)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_db (fx* ,b 5)) (_dd (fx* ,dst 5))
+            (_va (f64-vec-ref _ws _da)) (_vb (f64-vec-ref _ws _db))
+            (_r1 (f64+ (f64* (f64-vec-ref _ws (fx+ _da 1)) _vb) (f64* _va (f64-vec-ref _ws (fx+ _db 1)))))
+            (_r2 (f64+ (f64* (f64-vec-ref _ws (fx+ _da 2)) _vb) (f64* _va (f64-vec-ref _ws (fx+ _db 2)))))
+            (_r3 (f64+ (f64* (f64-vec-ref _ws (fx+ _da 3)) _vb) (f64* _va (f64-vec-ref _ws (fx+ _db 3)))))
+            (_r4 (f64+ (f64* (f64-vec-ref _ws (fx+ _da 4)) _vb) (f64* _va (f64-vec-ref _ws (fx+ _db 4)))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd (f64* _va _vb)))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4)))
+
+  ;; Unrolled 4-tangent scalar scaling: slot dst = s * slot a.
+  (defmacro ad-jet4-scale (ws dst s a)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5)) (_s ,s)
+            (_r0 (f64* _s (f64-vec-ref _ws _da)))
+            (_r1 (f64* _s (f64-vec-ref _ws (fx+ _da 1))))
+            (_r2 (f64* _s (f64-vec-ref _ws (fx+ _da 2))))
+            (_r3 (f64* _s (f64-vec-ref _ws (fx+ _da 3))))
+            (_r4 (f64* _s (f64-vec-ref _ws (fx+ _da 4))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd _r0))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4)))
+
+  ;; Unrolled 4-tangent squaring: slot dst = (slot a)^2.
+  (defmacro ad-jet4-sq (ws dst a)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5))
+            (_va (f64-vec-ref _ws _da)) (_a2 (f64+ _va _va))
+            (_r1 (f64* _a2 (f64-vec-ref _ws (fx+ _da 1))))
+            (_r2 (f64* _a2 (f64-vec-ref _ws (fx+ _da 2))))
+            (_r3 (f64* _a2 (f64-vec-ref _ws (fx+ _da 3))))
+            (_r4 (f64* _a2 (f64-vec-ref _ws (fx+ _da 4))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd (f64* _va _va)))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4)))
+
+  ;; Unrolled 4-tangent reverse constant subtraction: slot dst = c - slot a.
+  (defmacro ad-jet4-rsub-const (ws dst c a)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5))
+            (_r0 (f64- ,c (f64-vec-ref _ws _da)))
+            (_r1 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 1))))
+            (_r2 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 2))))
+            (_r3 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 3))))
+            (_r4 (f64- 0.0 (f64-vec-ref _ws (fx+ _da 4))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd _r0))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4)))
+
+  ;; Unrolled 4-tangent exponential: slot dst = exp(slot a), evaluating exp once across all 4 tangent lanes.
+  (defmacro ad-jet4-exp (ws dst a)
+    `(let* (((_ws !f64-vec) ,ws) (_da (fx* ,a 5)) (_dd (fx* ,dst 5))
+            (_v (math/exp (f64-vec-ref _ws _da)))
+            (_r1 (f64* _v (f64-vec-ref _ws (fx+ _da 1))))
+            (_r2 (f64* _v (f64-vec-ref _ws (fx+ _da 2))))
+            (_r3 (f64* _v (f64-vec-ref _ws (fx+ _da 3))))
+            (_r4 (f64* _v (f64-vec-ref _ws (fx+ _da 4))))
+            ((_w0 !f64-vec) (f64-vec-set _ws _dd _v))
+            ((_w1 !f64-vec) (f64-vec-set _w0 (fx+ _dd 1) _r1))
+            ((_w2 !f64-vec) (f64-vec-set _w1 (fx+ _dd 2) _r2))
+            ((_w3 !f64-vec) (f64-vec-set _w2 (fx+ _dd 3) _r3)))
+       (f64-vec-set _w3 (fx+ _dd 4) _r4))))
