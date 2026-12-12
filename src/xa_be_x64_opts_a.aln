@@ -2738,16 +2738,17 @@
                     (if (not (null r4)) r4
                       (xa-be-x64-avx-try-pure-v256-nv l-hdr latch plan info orig-rev tmp cmod 1))))))))))))
 
-;; Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-(def- xa-be-x64-avx-exit-live (rev-body live l-hdr lbl-to-bid live-in-m ret-mask)
-  (if (null rev-body)
-    -1
-    (let* ((ins (car rev-body)) (op (car ins)))
-      (if (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) l-hdr))
-        live
-        (xa-be-x64-avx-exit-live (cdr rev-body)
-          (xa-be-x64-lv-step ins live lbl-to-bid live-in-m nil ret-mask)
-          l-hdr lbl-to-bid live-in-m ret-mask)))))
+;; Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+;; (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+;; inside the same `lv-split` block can never mask live uses between the first and second backedges).
+(def xa-be-x64-avx-exit-live (rev-body skip-n live jcc lbl-to-bid live-in-m ret-mask)
+  (cond
+    ((or (null rev-body) (fx< skip-n 0)) -1)
+    ((fx= skip-n 0) (if (equal (car rev-body) jcc) live -1))
+    (t
+     (xa-be-x64-avx-exit-live (cdr rev-body) (fx- skip-n 1)
+       (xa-be-x64-lv-step (car rev-body) live lbl-to-bid live-in-m nil ret-mask)
+       jcc lbl-to-bid live-in-m ret-mask))))
 
 ;; Collect instructions of a single-block loop starting right after `(0 l-hdr)` up to `(5/6 cc l-hdr)`.
 ;; Returns `(cons rev-loop-insts-incl-jcc rest-after-jcc)` or nil if another label/branch/call occurs first.
@@ -2837,7 +2838,9 @@
                    (ft-live (if (null ft-raw) 0 ft-raw))
                    (ent-raw (xa-be-x64-lv-get live-in-m bid))
                    (entry-live (if (null ent-raw) 131071 ent-raw))
-                   (exit-live (xa-be-x64-avx-exit-live (vec-ref blk 2) ft-live lh lbl-to-bid live-in-m ret-mask))
+                   (exit-live (xa-be-x64-avx-exit-live (vec-ref blk 2)
+                                (fx- (xa-list-len (vec-ref blk 2)) (xa-list-len orig-rev))
+                                ft-live (car orig-rev) lbl-to-bid live-in-m ret-mask))
                    (latch (if (fx< exit-live 0) nil (xa-be-x64-avx-match-latch (cdr orig-rev) (car orig-rev))))
                    (plan (if (null latch) nil (xa-be-x64-avx-analyze latch exit-live)))
                    (built (cond
