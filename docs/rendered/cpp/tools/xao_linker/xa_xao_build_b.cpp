@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 113 fns, 0 structs | 30 effectful]
+// [Alien pure view (cpp) | 125 fns, 0 structs | 35 effectful]
 // effects: sys-exec=10, spawn=2
 
 #include <any>
@@ -899,17 +899,260 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+/// Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid.
+// local
+[[nodiscard]] int64_t xal_hex_popcnt(int64_t c) {
+  const auto v = [&]() -> AlVal {
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      return al_fx_sub(c, int64_t{48});
+    } else if ((c >= int64_t{97}) && (c <= int64_t{102})) {
+      return al_fx_sub(c, int64_t{87});
+    } else if ((c >= int64_t{65}) && (c <= int64_t{70})) {
+      return al_fx_sub(c, int64_t{55});
+    } else {
+      return int64_t{-1};
+    }
+  }();
+  if (v < int64_t{0}) {
+    return int64_t{-1};
+  } else {
+    return al_fx_add(al_fx_add((v & int64_t{1}), (al_shr(v, int64_t{1}) & int64_t{1})), al_fx_add((al_shr(v, int64_t{2}) & int64_t{1}), (al_shr(v, int64_t{3}) & int64_t{1})));
+  }
+}
+
+/// Count set bits in the `Cpus_allowed:` hex bitmask slice `txt[i..n)`, returning 0 on unexpected characters.
+// local
+[[nodiscard]] int64_t xal_count_cpus_mask(std::string txt, int64_t i, int64_t n, int64_t acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto c = al_at(txt, i);
+    if (c == int64_t{10}) {
+      return acc;
+    } else if ((c == int64_t{44}) || (c == int64_t{9}) || (c == int64_t{32})) {
+      return xal_count_cpus_mask(txt, al_fx_add(i, int64_t{1}), n, acc);
+    } else {
+      const auto pc = xal_hex_popcnt(c);
+      if (pc < int64_t{0}) {
+        return int64_t{0};
+      } else {
+        return xal_count_cpus_mask(txt, al_fx_add(i, int64_t{1}), n, al_fx_add(acc, pc));
+      }
+    }
+  }
+}
+
+/// Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
+// local
+[[nodiscard]] int64_t xal_parse_mem_kb(std::string txt, int64_t i, int64_t n, int64_t acc, bool seen) {
+  if (i >= n) {
+    if (seen) {
+      return acc;
+    } else {
+      return int64_t{-1};
+    }
+  } else {
+    const auto c = al_at(txt, i);
+    if ((!seen) && ((c == int64_t{32}) || (c == int64_t{9}))) {
+      return xal_parse_mem_kb(txt, al_fx_add(i, int64_t{1}), n, acc, false);
+    } else if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      return xal_parse_mem_kb(
+        txt,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48})),
+        true
+      );
+    } else {
+      if (seen) {
+        return acc;
+      } else {
+        return int64_t{-1};
+      }
+    }
+  }
+}
+
+/// Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_cg_read_limit(std::string path) {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file(path);
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r))) {
+    return xal_parse_mem_kb(al_at_c<1>(r), int64_t{0}, al_len(al_at_c<1>(r)), int64_t{0}, false);
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Drop the last `/` component of cgroup path `cg`, reaching "" at the root.
+// local
+[[nodiscard]] std::string xal_cg_parent(std::string cg) {
+  const auto sl = xal_xif_last_slash(cg, int64_t{0}, al_len(cg), int64_t{-1});
+  if (sl <= int64_t{0}) {
+    return "";
+  } else {
+    return al_sub(cg, int64_t{0}, sl);
+  }
+}
+
+/// Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_cg_mem_walk(std::string cg, int64_t best) {
+  const auto v = xal_cg_read_limit(al_cat("/sys/fs/cgroup", cg, "/memory.max"));
+  const auto nb = al_if(((v >= int64_t{0}) && ((best < int64_t{0}) || (v < best))), [&]() { return v; }, [&]() { return best; });
+  if (al_equal(cg, "")) {
+    return nb;
+  } else {
+    return xal_cg_mem_walk(xal_cg_parent(cg), nb);
+  }
+}
+
+/// Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_cg_mem_limit_kb() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file("/proc/self/cgroup");
+  });
+  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+    return int64_t{-1};
+  } else {
+    const auto txt = al_at_c<1>(r);
+    const auto pos = [&]() -> AlVal {
+      if (al_string_eq_at(txt, int64_t{0}, "0::")) {
+        return int64_t{0};
+      } else {
+        const auto p = al_string_find(txt, "\n0::", int64_t{0});
+        if (p < int64_t{0}) {
+          return int64_t{-1};
+        } else {
+          return al_fx_add(p, int64_t{1});
+        }
+      }
+    }();
+    if (pos < int64_t{0}) {
+      return int64_t{-1};
+    } else {
+      const auto st = al_fx_add(pos, int64_t{3});
+      const auto nl = al_bytes_find_byte(txt, st, int64_t{10});
+      const auto raw = al_sub(txt, st, al_if((nl < int64_t{0}), [&]() { return al_len(txt); }, [&]() { return nl; }));
+      const auto lim = xal_cg_mem_walk((al_equal(raw, "/") ? al_str("") : al_str(raw)), int64_t{-1});
+      if (lim < int64_t{0}) {
+        return int64_t{-1};
+      } else {
+        return al_fx_div(lim, int64_t{1024});
+      }
+    }
+  }
+}
+
+/// Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
+/// `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_default_worker_cap() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file("/proc/meminfo");
+  });
+  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+    return int64_t{4};
+  } else {
+    const auto txt = al_at_c<1>(r);
+    const auto pos = al_string_find(txt, "\nMemAvailable:", int64_t{0});
+    const auto avail = al_if((pos < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xal_parse_mem_kb(txt, al_fx_add(pos, int64_t{14}), al_len(txt), int64_t{0}, false); });
+    const auto cg = xal_cg_mem_limit_kb();
+    const auto eff = al_if(((cg >= int64_t{0}) && ((avail < int64_t{0}) || (cg < avail))), [&]() { return cg; }, [&]() { return avail; });
+    if (eff >= int64_t{16777216}) {
+      return int64_t{12};
+    } else {
+      return int64_t{4};
+    }
+  }
+}
+
+/// Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
+/// `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+// effects: (!fs-ro !try)
+[[nodiscard]] int64_t xal_default_workers() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file("/proc/self/status");
+  });
+  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+    return int64_t{4};
+  } else {
+    const auto txt = al_at_c<1>(r);
+    const auto pos = al_string_find(txt, "\nCpus_allowed:\t", int64_t{0});
+    if (pos < int64_t{0}) {
+      return int64_t{4};
+    } else {
+      const auto ncpu = xal_count_cpus_mask(txt, al_fx_add(pos, int64_t{15}), al_len(txt), int64_t{0});
+      const auto cap = xal_default_worker_cap();
+      if (ncpu <= int64_t{0}) {
+        return int64_t{4};
+      } else if (ncpu > cap) {
+        return cap;
+      } else {
+        return ncpu;
+      }
+    }
+  }
+}
+
+/// Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
+// local
+[[nodiscard]] XalStrlist xal_dedup_paths(XalStrlist xs, XalStrset seen, XalStrlist acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto p = al_head(xs);
+    if (al_has(seen, p)) {
+      return xal_dedup_paths(al_tail(xs), seen, acc);
+    } else {
+      return xal_dedup_paths(al_tail(xs), al_put(seen, p, true), al_cons(p, acc));
+    }
+  }
+}
+
+/// Zip unique paths `ps` with their `/usr/bin/stat` output lines `ls` into a path -> line map.
+// local
+[[nodiscard]] std::unordered_map<std::string, std::string> xal_zip_stat_map(XalStrlist ps, XalStrlist ls, std::unordered_map<std::string, std::string> acc) {
+  if (al_is_null(ps) || al_is_null(ls)) {
+    return acc;
+  } else {
+    return xal_zip_stat_map(al_tail(ps), al_tail(ls), al_put(acc, al_head(ps), al_head(ls)));
+  }
+}
+
+/// Reconstruct stat lines in exact `all-p` order from deduplicated map `smap` (nil if any lookup fails).
+// local
+[[nodiscard]] AlVal xal_expand_stat_lines(XalStrlist ps, std::unordered_map<std::string, std::string> smap, XalStrlist acc) {
+  if (al_is_null(ps)) {
+    return al_reverse(acc);
+  } else {
+    const auto ln = al_get(smap, al_head(ps));
+    if (al_is_null(ln)) {
+      return nullptr;
+    } else {
+      return xal_expand_stat_lines(al_tail(ps), smap, al_cons(ln, acc));
+    }
+  }
+}
+
+/// Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
 /// Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
 // local
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_linux_fast([[maybe_unused]] std::string cdir_clean, std::string cdir_r, std::string raw_kd, std::string kdir_r, std::string kf_r, std::string od_r, AlVal comp_r, std::string me) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_linux_fast(std::string cdir_clean, std::string cdir_r, std::string raw_kd, std::string kdir_r, std::string kf_r, std::string od_r, AlVal comp_r, std::string me) {
   const auto rd = al_try([=]() -> AlVal {
     return sys_readdir(cdir_r);
   });
-  const auto bad_pfx = ((!al_is_null(xal_path_symlink_hit(cdir_r))) ||
+  const auto bad_pfx = (((!(al_equal(cdir_r, cdir_clean))) && (!al_is_null(xal_path_symlink_hit(cdir_r)))) ||
     (!al_is_null(xal_path_symlink_hit(raw_kd))) ||
-    (!al_is_null(xal_path_symlink_hit(kdir_r))));
+    ((!(al_equal(kdir_r, raw_kd))) && (!al_is_null(xal_path_symlink_hit(kdir_r)))));
   if (al_truthy(bad_pfx) || (!(al_eq(al_at_c<0>(rd), al_sym("ok"))))) {
     return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
   } else {
@@ -925,7 +1168,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       const auto has_c = (al_is_str(comp_r) && (al_len(comp_r) > int64_t{0}));
       const auto core = al_if(al_truthy(has_c), [&]() { return al_list(cdir_r, kdir_r, kf_r, od_r, comp_r); }, [&]() { return al_list(cdir_r, kdir_r, kf_r, od_r); });
       const auto all_p = al_append(core, al_append(anc_c, al_append(anc_k, al_append(anc_o, epaths))));
-      const auto lines = xal_stat_linux_batched(all_p, nullptr);
+      const auto uniq_p = xal_dedup_paths(all_p, AlMap{}, nullptr);
+      const auto ulines = xal_stat_linux_batched(uniq_p, nullptr);
+      const auto lines = al_if(al_is_null(ulines), [&]() { return nullptr; }, [&]() { return xal_expand_stat_lines(all_p, xal_zip_stat_map(uniq_p, ulines, {}), nullptr); });
       if (al_is_null(lines)) {
         return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
       } else {
@@ -2101,7 +2346,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   } else {
     return xal_let_chain(
       xal_fail_staged(stage_info),
-      (nw(al_if((workers <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return workers; })))(t_scan0(al_sys_time_ns()), plan_path(xal_path_join(cache_dir, xal_plan_file_name_for(target))), bind_ok(
+      (nw(al_if((workers <= int64_t{0}), [&]() { return xal_default_workers(); }, [&]() { return workers; })))(t_scan0(al_sys_time_ns()), plan_path(xal_path_join(cache_dir, xal_plan_file_name_for(target))), bind_ok(
         calias(cerr),
         xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir)
       ), fail_if(calias), [&]() -> AlVal {
@@ -3275,7 +3520,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 /// Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_build_ext_target_manifest(std::string target, std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0) {
-  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return xal_default_workers(); }, [&]() { return al_head(wb_pair); });
   const auto comp_key = al_at_c<1>(compiler);
   const auto compiler_label = al_at_c<2>(compiler);
   const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);
@@ -3787,7 +4032,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 /// Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xal_build_linux_dbg_manifest(std::string target, std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0) {
-  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return xal_default_workers(); }, [&]() { return al_head(wb_pair); });
   const auto bss_size = al_tail(wb_pair);
   const auto compiler_label = al_at_c<2>(compiler);
   const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);

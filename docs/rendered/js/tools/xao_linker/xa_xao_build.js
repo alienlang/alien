@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 49 effectful]
+// [Alien pure view (js) | 146 fns, 0 structs | 51 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -576,11 +576,241 @@ function xalRefModEntriesLoop(ks, modMap, acc) {
   }
 }
 
-/** Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses. */
-/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} prePath @param {string} preSha @param {readonly unknown[]} preParts @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
-function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
+/** Return the index of the first `/` byte in `s[i..n)`, or -1 if absent. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xalFirstSlash(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else if ((al_at(s, i) === 47n)) {
+    return i;
+  } else {
+    return xalFirstSlash(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`. */
+// local
+/** @param {string} nm @param {XalStrset} acc @returns {XalStrset} */
+function xalPreAddMacName(nm, acc) {
+  const low = stringDowncase(nm);
+  const n = al_len(low);
+  const a1 = mapPut(acc, low, true);
+  const sf = xalFirstSlash(low, 0n, n);
+  const a2 = (
+    ((sf > 0n) && (al_wrap((sf + 1n)) < n))
+      ? mapPut(a1, al_sub(low, al_wrap((sf + 1n)), n), true)
+      : a1
+  );
+  const sl = xalXifLastSlash(low, 0n, n, -1n);
+  if (((sl > 0n) && (al_wrap((sl + 1n)) < n) && (!(sl === sf)))) {
+    return mapPut(a2, al_sub(low, al_wrap((sl + 1n)), n), true);
+  } else {
+    return a2;
+  }
+}
+
+/** Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`). */
+// local
+/** @param {string} mnm @param {XalStrset} acc @returns {XalStrset} */
+function xalPreAddModMacs(mnm, macs, acc) {
+  if ((!pairp(macs))) {
+    return acc;
+  } else {
+    const m = head(macs);
+    return xalPreAddModMacs(mnm, tail(macs), (stringp(m) ? xalPreAddMacName((mnm + "/" + m), acc) : acc));
+  }
+}
+
+/** Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`. */
+// local
+/** @param {XalStrset} acc @returns {XalStrset} */
+function xalPreCollectModsMacs(ms, acc) {
+  if ((!pairp(ms))) {
+    return acc;
+  } else {
+    const e = head(ms);
+    const mnm = ((pairp(e) && stringp(head(e))) ? stringDowncase(head(e)) : "");
+    const macs = ((pairp(e) && (xalListLen(e) >= 5n)) ? nth(4n, e) : null);
+    return xalPreCollectModsMacs(tail(ms), (((al_len(mnm) > 0n) && pairp(macs)) ? xalPreAddModMacs(mnm, macs, acc) : acc));
+  }
+}
+
+/**
+ * Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+ * prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+ * or any unrecognized prelude form.
+ */
+// local
+/** @param {XalStrset} mnames @param {boolean} hasItems */
+function xalPreHdrScan(items, hdrRev, mnames, hasItems) {
+  if ((items === null)) {
+    if ((al_truthy(hasItems) && (!(hdrRev === null)))) {
+      return [xalFormatSexpLines(reverse(hdrRev), null), mnames];
+    } else {
+      return null;
+    }
+  } else {
+    const it = head(items);
+    if ((pairp(it) && symbolp(head(it)))) {
+      const tag = stringDowncase(al_str(head(it)));
+      if ((al_equal(tag, "xao-pre-types") && pairp(tail(it)) && (tail(tail(it)) === null))) {
+        return xalPreHdrScan(tail(items), cons(it, hdrRev), mnames, hasItems);
+      } else if ((al_equal(tag, "xao-pre-mods") && pairp(tail(it)) && (tail(tail(it)) === null))) {
+        return xalPreHdrScan(tail(items), cons(it, hdrRev), xalPreCollectModsMacs(head(tail(it)), mnames), hasItems);
+      } else if ((al_equal(tag, "xao-pre-item") &&
+        pairp(tail(it)) &&
+        pairp(tail(tail(it))) &&
+        (tail(tail(tail(it))) === null))) {
+        const fm = nth(2n, it);
+        if ((pairp(fm) && symbolp(head(fm)) && pairp(tail(fm)) && symbolp(nth(1n, fm)))) {
+          const ft = stringDowncase(al_str(head(fm)));
+          const fn = stringDowncase(al_str(nth(1n, fm)));
+          if (al_equal(ft, "defmacro")) {
+            return xalPreHdrScan(tail(items), hdrRev, xalPreAddMacName(fn, mnames), true);
+          } else if (((al_equal(ft, "def") || al_equal(ft, "def-") || al_equal(ft, "defun")) &&
+            (al_len(fn) >= 6n) &&
+            al_truthy(stringEqAt(fn, 0n, "__xam_")))) {
+            return xalPreHdrScan(tail(items), hdrRev, mnames, true);
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude. */
+// local
+/** @param {string} preTxt @caps !try */
+function xalPreHdrInfo(preTxt) {
+  const pr = xalDupParse(preTxt);
+  if (al_truthy(head(pr))) {
+    return xalPreHdrScan(tail(pr), null, new Map(), null);
+  } else {
+    return null;
+  }
+}
+
+/** Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`. */
+// local
+/** @param {string} tok @param {bigint} tl @param {XalStrset} mnames @returns {boolean} */
+function xalTokHitsMacP(tok, tl, mnames) {
+  if (mnames.has(tok)) {
+    return true;
+  } else {
+    const sf = xalFirstSlash(tok, 0n, tl);
+    if ((sf <= 0n)) {
+      return null;
+    } else {
+      return (
+        ((al_wrap((sf + 1n)) < tl) && mnames.has(al_sub(tok, al_wrap((sf + 1n)), tl)))
+          ? true
+          : (() => {
+            const sl = xalXifLastSlash(tok, 0n, tl, -1n);
+            return (
+              al_bool((sl > sf)) &&
+              (al_bool((al_wrap((sl + 1n)) < tl)) && al_bool(mnames.has(al_sub(tok, al_wrap((sl + 1n)), tl))))
+            );
+          })()
+      );
+    }
+  }
+}
+
+/**
+ * Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+ * (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+ * `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+ * never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrset} mnames @param {boolean} afterLp @param {boolean} hasThr @param {boolean} anyHit @returns {boolean} */
+function xalUnitUsesPreMacrosLoop(s, i, n, mnames, afterLp, hasThr, anyHit) {
+  if ((i >= n)) {
+    return (al_truthy(hasThr) ? anyHit : null);
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 10n) || (c === 9n) || (c === 13n))) {
+      return xalUnitUsesPreMacrosLoop(s, bytesSkipWs(s, al_wrap((i + 1n))), n, mnames, afterLp, hasThr, anyHit);
+    } else if ((c < 32n)) {
+      return true;
+    } else if ((c === 59n)) {
+      return xalUnitUsesPreMacrosLoop(s, xalMacSkipCmt(s, al_wrap((i + 1n)), n), n, mnames, afterLp, hasThr, anyHit);
+    } else if ((c === 34n)) {
+      return xalUnitUsesPreMacrosLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, mnames, null, hasThr, anyHit);
+    } else if (((c === 35n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 124n))) {
+      return true;
+    } else if (((c === 124n) || (c === 92n))) {
+      return true;
+    } else if (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n))) {
+      return xalUnitUsesPreMacrosLoop(s, al_wrap((i + 2n)), n, mnames, null, hasThr, anyHit);
+    } else if ((c === 40n)) {
+      return xalUnitUsesPreMacrosLoop(s, al_wrap((i + 1n)), n, mnames, true, hasThr, anyHit);
+    } else if (al_truthy(xalPrescanDelimP(c))) {
+      return xalUnitUsesPreMacrosLoop(s, al_wrap((i + 1n)), n, mnames, null, hasThr, anyHit);
+    } else {
+      const e = xalPrescanAtomEnd(s, i, n);
+      if (((e < n) &&
+        ((al_at(s, e) === 124n) ||
+          (al_at(s, e) === 92n) ||
+          ((al_at(s, e) < 32n) &&
+            (!((al_at(s, e) === 9n) || (al_at(s, e) === 10n) || (al_at(s, e) === 13n))))))) {
+        return true;
+      } else {
+        const tok = stringDowncase(al_sub(s, i, e));
+        const tl = al_len(tok);
+        const mhit = xalTokHitsMacP(tok, tl, mnames);
+        if ((al_equal(tok, "defmacro") || al_equal(tok, "macroexpand"))) {
+          return true;
+        } else if ((al_truthy(afterLp) &&
+          (al_equal(tok, "load") || al_equal(tok, "include") || al_equal(tok, "require")))) {
+          return true;
+        } else if (((tl >= 6n) && al_truthy(stringEqAt(tok, 0n, "__xam_")))) {
+          return true;
+        } else if ((al_truthy(mhit) && (al_truthy(afterLp) || al_truthy(hasThr)))) {
+          return true;
+        } else if ((al_truthy(afterLp) && (al_equal(tok, "->>") || al_equal(tok, "progn")))) {
+          if (al_truthy(anyHit)) {
+            return true;
+          } else {
+            return xalUnitUsesPreMacrosLoop(s, e, n, mnames, null, true, null);
+          }
+        } else {
+          return xalUnitUsesPreMacrosLoop(s, e, n, mnames, null, hasThr, (al_truthy(anyHit) ? anyHit : mhit));
+        }
+      }
+    }
+  }
+}
+
+/** Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true). */
+// local
+/** @param {unknown} src @returns {boolean} */
+function xalUnitUsesPreMacrosP(src, mnames) {
+  if (((mnames === null) || (src === null))) {
+    return true;
+  } else {
+    const n = al_len(src);
+    return xalUnitUsesPreMacrosLoop(src, xalSkipShebang(src, n), n, mnames, null, null, null);
+  }
+}
+
+/**
+ * Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+ * header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
+ */
+/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} prePath @param {string} preSha @param {readonly unknown[]} preParts @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @param {boolean} needHdr @caps (!fs-ro !try) */
+function xalXmeCollectLoopEx(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, hdrCtx, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev, needHdr) {
   if ((fstats === null)) {
-    return [reverse(jobsRev), reverse(entriesRev)];
+    return [reverse(jobsRev), reverse(entriesRev), needHdr];
   } else {
     const fs = head(fstats);
     const idx = al_at(fs, 0n);
@@ -590,10 +820,17 @@ function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, prePar
     const srcSha = head(srcShas);
     const src = head(srcs);
     if ((!(al_truthy(xalUnitNeedsMexpP(src, pmset))))) {
-      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(null, fs), entriesRev));
+      return xalXmeCollectLoopEx(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, hdrCtx, compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(null, fs), entriesRev), needHdr);
     } else {
       const [uTypesSha, uModsSha] = xalUnitNarrowPreShas(src, preParts);
-      const xp = xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, al_at(preParts, 3n), uModsSha);
+      const useHdr = (
+        al_bool((!(hdrCtx === null))) &&
+        al_bool((!(al_truthy(xalUnitUsesPreMacrosP(src, al_at(hdrCtx, 2n))))))
+      );
+      const effMacSha = (al_truthy(useHdr) ? "nomac" : al_at(preParts, 3n));
+      const effPrePath = (al_truthy(useHdr) ? al_at(hdrCtx, 0n) : prePath);
+      const effPreSha = (al_truthy(useHdr) ? al_at(hdrCtx, 1n) : preSha);
+      const xp = xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, effMacSha, uModsSha);
       const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
       const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
       const jobs2 = (
@@ -603,8 +840,8 @@ function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, prePar
               sym("mexp"),
               compilerBin,
               p,
-              prePath,
-              [cacheDir, idx, h16, srcSha, preSha, compKey],
+              effPrePath,
+              [cacheDir, idx, h16, srcSha, effPreSha, compKey],
               xp,
               sz,
               secret
@@ -613,9 +850,16 @@ function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, prePar
           )
           : jobsRev
       );
-      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(true, xp), entriesRev));
+      return xalXmeCollectLoopEx(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, preParts, hdrCtx, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(true, xp), entriesRev), (al_truthy(needHdr) ? needHdr : (al_truthy(need) ? useHdr : null)));
     }
   }
+}
+
+/** Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path). */
+/** @param {XalVeclist} fstats @param {XalStrlist} srcShas @param {XalStrlist} srcs @param {string} prePath @param {string} preSha @param {readonly unknown[]} preParts @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrset} queued @param {XalVeclist} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
+function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
+  const [jobs, entries, _nh] = xalXmeCollectLoopEx(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, null, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev, null);
+  return [jobs, entries];
 }
 
 /**
@@ -1802,16 +2046,52 @@ function xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, com
     } else {
       const pmset = xalPreludeMacroNames(preTxt);
       const preParts = xalSplitPrelude(preTxt, preSha);
-      const [jobs, entries] = xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
-      const jerr = xalRunCompileJobs(jobs, nw);
-      if (al_truthy(jerr)) {
-        return [null, null, "", new Map(), new Map(), jerr];
+      const hinfo = xalPreHdrInfo(preTxt);
+      const hdrCtx = (
+        (hinfo === null)
+          ? null
+          : (() => {
+            const htxt = al_at(hinfo, 0n);
+            const hsha = xalSha256MultiHex([compKey, "xmac2", htxt]);
+            const hpath = xalPathJoin(cacheDir, ("xmp_" + hsha + ".xmp"));
+            return [hpath, hsha, al_at(hinfo, 1n), htxt];
+          })()
+      );
+      const [jobs, entries, needHdr] = xalXmeCollectLoopEx(fstats, srcShas, srcs, pmset, prePath, preSha, preParts, hdrCtx, compKey, cacheDir, compilerBin, secret, new Map(), null, null, null);
+      const hres = (
+        (al_truthy(needHdr) && (!(hdrCtx === null)))
+          ? (() => {
+            const hpath = al_at(hdrCtx, 0n);
+            const htxt = al_at(hdrCtx, 3n);
+            const exH = xalReadAuthentic(secret, hpath);
+            if (((!(exH === null)) && al_equal(exH, htxt))) {
+              return [sym("ok"), true];
+            } else {
+              return xaTry(
+                (() => {
+                  return xalAtomicWriteAuthTs(secret, htxt, hpath, 420n, "xmh", ts);
+                })
+              );
+            }
+          })()
+          : [sym("ok"), true]
+      );
+      if (((!(al_eq(al_at(hres, 0n), sym("ok")))) || (!(al_truthy(al_at(hres, 1n)))))) {
+        if (al_truthy(hdrCtx)) {
+          xalCleanupAtomicTmps(al_at(hdrCtx, 0n), "xmh", ts);
+        }
+        return [null, null, "", new Map(), new Map(), "Failed writing header-only macro prelude cache"];
       } else {
-        const [effPaths, effFstats, xmeM, xmeI, lerr] = xalXmeLoadFstats(entries, secret, 0n, null, null, new Map(), new Map());
-        if (al_truthy(lerr)) {
-          return [null, null, "", new Map(), new Map(), lerr];
+        const jerr = xalRunCompileJobs(jobs, nw);
+        if (al_truthy(jerr)) {
+          return [null, null, "", new Map(), new Map(), jerr];
         } else {
-          return [effPaths, effFstats, preTxt, xmeM, xmeI, null];
+          const [effPaths, effFstats, xmeM, xmeI, lerr] = xalXmeLoadFstats(entries, secret, 0n, null, null, new Map(), new Map());
+          if (al_truthy(lerr)) {
+            return [null, null, "", new Map(), new Map(), lerr];
+          } else {
+            return [effPaths, effFstats, preTxt, xmeM, xmeI, null];
+          }
         }
       }
     }

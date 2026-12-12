@@ -4686,7 +4686,7 @@ xal_darwin_link_plain(OutPath, ObjPath, StageInfo) ->
 % -spec xal_build_macho_manifest(string(), string(), list(), string(), xal_intpair(), integer()) -> any().
 xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot0) ->
     Nw = case (al_car(WbPair) =< 0) of
-        true -> 4;
+        true -> xal_default_workers();
         false -> al_car(WbPair)
     end,
     CompKey = al_at(Compiler, 1),

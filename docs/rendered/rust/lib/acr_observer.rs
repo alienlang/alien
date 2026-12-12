@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 112 fns, 15 structs | 60 effectful]
-// effects: spawn=2
+// [Alien pure view (rust) | 111 fns, 16 structs | 62 effectful]
+// effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,13 +14,12 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
-fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_observer {
-    // export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
+    // export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obstargetdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
 
     use acr_http as http;
 
@@ -44,20 +43,27 @@ pub mod acr_observer {
         ObsOpts { event_cap, allow_kill, node_name, ws_enabled, read_timeout_ms }
     }
 
-    /// Opaque message marker for user-registered actors: the observer only monitors
-    /// and optionally sends exit signals to observed handles, never mailbox messages.
+    /// Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors.
+    pub type ObsPidKey = String;
+
+    /// Control messages sent from the observer engine to a typed per-target watch/kill proxy actor.
     #[derive(Debug, Clone, PartialEq)]
-    pub enum ObsTargetMsg {
-        ObsTargetOpaque,
+    pub enum ObsProxyCmd {
+        ObsProxyArm(Pid<ObsCmd>),
+        ObsProxyKill,
+        ObsProxyStop,
     }
 
-    /// Typed actor handle stored for observed actors and supervisors.
-    pub type ObsTargetPid = Pid<ObsTargetMsg>;
+    /// One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ObsProxyAck {
+        ObsProxyReady(Pid<ObsProxyCmd>),
+    }
 
     /// Snapshot record for a tracked actor in the observer registry.
     pub struct ObsProcess {
         pub id: i64,
-        pub pid: ObsTargetPid,
+        pub pid: ObsPidKey,
         pub name: String,
         pub status: Symbol,
         pub role: String,
@@ -69,7 +75,7 @@ pub mod acr_observer {
         pub exit_reason: String,
     }
 
-    pub fn make_obsprocess(id: i64, pid: ObsTargetPid, name: String, status: Symbol, role: String, tags: Vec<String>, msg_count: i64, latency_us: i64, registered_ms: i64, exited_ms: i64, exit_reason: String) -> ObsProcess {
+    pub fn make_obsprocess(id: i64, pid: ObsPidKey, name: String, status: Symbol, role: String, tags: Vec<String>, msg_count: i64, latency_us: i64, registered_ms: i64, exited_ms: i64, exit_reason: String) -> ObsProcess {
         ObsProcess { id, pid, name, status, role, tags, msg_count, latency_us, registered_ms, exited_ms, exit_reason }
     }
 
@@ -111,7 +117,7 @@ pub mod acr_observer {
     /// Tracked supervisor node in the application topology tree.
     pub struct ObsSupNode {
         pub id: i64,
-        pub pid: ObsTargetPid,
+        pub pid: ObsPidKey,
         pub name: String,
         pub strategy: String,
         pub parent_id: i64,
@@ -120,7 +126,7 @@ pub mod acr_observer {
         pub health: String,
     }
 
-    pub fn make_obssupnode(id: i64, pid: ObsTargetPid, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> ObsSupNode {
+    pub fn make_obssupnode(id: i64, pid: ObsPidKey, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> ObsSupNode {
         ObsSupNode { id, pid, name, strategy, parent_id, children, restarts, health }
     }
 
@@ -166,28 +172,28 @@ pub mod acr_observer {
     /// Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue.
     pub struct DeadQueue {
         pub procs: HashMap<i64, ObsProcess>,
-        pub p2id: HashMap<ObsTargetPid, i64>,
+        pub p2id: HashMap<ObsPidKey, i64>,
         pub head: Vec<i64>,
         pub tail: Vec<i64>,
         pub count: i64,
         pub q_len: i64,
     }
 
-    pub fn make_deadqueue(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsTargetPid, i64>, head: Vec<i64>, tail: Vec<i64>, count: i64, q_len: i64) -> DeadQueue {
+    pub fn make_deadqueue(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsPidKey, i64>, head: Vec<i64>, tail: Vec<i64>, count: i64, q_len: i64) -> DeadQueue {
         DeadQueue { procs, p2id, head, tail, count, q_len }
     }
 
     /// Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue.
     pub struct SupDeadQueue {
         pub sups: HashMap<i64, ObsSupNode>,
-        pub sp2id: HashMap<ObsTargetPid, i64>,
+        pub sp2id: HashMap<ObsPidKey, i64>,
         pub head: Vec<i64>,
         pub tail: Vec<i64>,
         pub count: i64,
         pub q_len: i64,
     }
 
-    pub fn make_supdeadqueue(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsTargetPid, i64>, head: Vec<i64>, tail: Vec<i64>, count: i64, q_len: i64) -> SupDeadQueue {
+    pub fn make_supdeadqueue(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsPidKey, i64>, head: Vec<i64>, tail: Vec<i64>, count: i64, q_len: i64) -> SupDeadQueue {
         SupDeadQueue { sups, sp2id, head, tail, count, q_len }
     }
 
@@ -200,15 +206,15 @@ pub mod acr_observer {
         pub next_id: i64,
         pub next_sup_id: i64,
         pub procs: HashMap<i64, ObsProcess>,
-        pub pid_to_id: HashMap<ObsTargetPid, i64>,
-        pub monitored: HashMap<ObsTargetPid, i64>,
+        pub pid_to_id: HashMap<ObsPidKey, i64>,
+        pub monitored: HashMap<ObsPidKey, Pid<ObsProxyCmd>>,
         pub dead_head: Vec<i64>,
         pub dead_tail: Vec<i64>,
         pub dead_count: i64,
         pub dead_q_len: i64,
         pub max_dead: i64,
         pub sups: HashMap<i64, ObsSupNode>,
-        pub sup_pid_to_id: HashMap<ObsTargetPid, i64>,
+        pub sup_pid_to_id: HashMap<ObsPidKey, i64>,
         pub sup_dead_head: Vec<i64>,
         pub sup_dead_tail: Vec<i64>,
         pub sup_dead_count: i64,
@@ -217,10 +223,10 @@ pub mod acr_observer {
         pub ring: EventRing,
         pub total_messages: i64,
         pub crashes: i64,
-        pub ws_subs: HashMap<Pid<WsSubCmd>, i64>,
+        pub ws_subs: HashMap<ObsPidKey, (Pid<WsSubCmd>, i64)>,
     }
 
-    pub fn make_obsstate(start_ns: i64, opts: ObsOpts, http_port: i64, my_node: i64, next_id: i64, next_sup_id: i64, procs: HashMap<i64, ObsProcess>, pid_to_id: HashMap<ObsTargetPid, i64>, monitored: HashMap<ObsTargetPid, i64>, dead_head: Vec<i64>, dead_tail: Vec<i64>, dead_count: i64, dead_q_len: i64, max_dead: i64, sups: HashMap<i64, ObsSupNode>, sup_pid_to_id: HashMap<ObsTargetPid, i64>, sup_dead_head: Vec<i64>, sup_dead_tail: Vec<i64>, sup_dead_count: i64, sup_dead_q_len: i64, max_dead_sups: i64, ring: EventRing, total_messages: i64, crashes: i64, ws_subs: HashMap<Pid<WsSubCmd>, i64>) -> ObsState {
+    pub fn make_obsstate(start_ns: i64, opts: ObsOpts, http_port: i64, my_node: i64, next_id: i64, next_sup_id: i64, procs: HashMap<i64, ObsProcess>, pid_to_id: HashMap<ObsPidKey, i64>, monitored: HashMap<ObsPidKey, Pid<ObsProxyCmd>>, dead_head: Vec<i64>, dead_tail: Vec<i64>, dead_count: i64, dead_q_len: i64, max_dead: i64, sups: HashMap<i64, ObsSupNode>, sup_pid_to_id: HashMap<ObsPidKey, i64>, sup_dead_head: Vec<i64>, sup_dead_tail: Vec<i64>, sup_dead_count: i64, sup_dead_q_len: i64, max_dead_sups: i64, ring: EventRing, total_messages: i64, crashes: i64, ws_subs: HashMap<ObsPidKey, (Pid<WsSubCmd>, i64)>) -> ObsState {
         ObsState { start_ns, opts, http_port, my_node, next_id, next_sup_id, procs, pid_to_id, monitored, dead_head, dead_tail, dead_count, dead_q_len, max_dead, sups, sup_pid_to_id, sup_dead_head, sup_dead_tail, sup_dead_count, sup_dead_q_len, max_dead_sups, ring, total_messages, crashes, ws_subs }
     }
 
@@ -237,16 +243,16 @@ pub mod acr_observer {
     pub enum ObsCmd {
         ObsSetHttpPort(Pid<ObsReply>, i64, i64),
         ObsGetHttpPort(Pid<ObsReply>, i64),
-        ObsReg(Pid<ObsReply>, i64, ObsTargetPid, String, String, Vec<String>),
-        ObsUnreg(Pid<ObsReply>, i64, ObsTargetPid),
-        ObsMetric(Pid<ObsReply>, i64, ObsTargetPid, i64, i64),
+        ObsReg(Pid<ObsReply>, i64, ObsPidKey, Pid<ObsProxyCmd>, String, String, Vec<String>),
+        ObsUnreg(Pid<ObsReply>, i64, ObsPidKey),
+        ObsMetric(Pid<ObsReply>, i64, ObsPidKey, i64, i64),
         ObsRecordEvent(Pid<ObsReply>, i64, String, i64, String, String, i64),
         ObsGetProcesses(Pid<ObsReply>, i64),
-        ObsGetProcessInfo(Pid<ObsReply>, i64, ObsTargetPid),
+        ObsGetProcessInfo(Pid<ObsReply>, i64, ObsPidKey),
         ObsGetSummary(Pid<ObsReply>, i64),
         ObsGetInternals(Pid<ObsReply>, i64),
-        ObsRegSup(Pid<ObsReply>, i64, ObsTargetPid, String, String, i64, Vec<i64>, i64, String),
-        ObsUnregSup(Pid<ObsReply>, i64, ObsTargetPid),
+        ObsRegSup(Pid<ObsReply>, i64, ObsPidKey, Pid<ObsProxyCmd>, String, String, i64, Vec<i64>, i64, String),
+        ObsUnregSup(Pid<ObsReply>, i64, ObsPidKey),
         ObsRecordRestart(Pid<ObsReply>, i64, i64, String),
         ObsGetTree(Pid<ObsReply>, i64),
         ObsGetEvents(Pid<ObsReply>, i64),
@@ -262,6 +268,7 @@ pub mod acr_observer {
         ObsShutdown(Pid<ObsReply>, i64),
         ObsEngineUp(Pid<ObsCmd>),
         ObsPushHttpPort(i64),
+        ObsTargetDown(ObsPidKey, Symbol),
         ObsGetEngine(Pid<ObsReply>, i64),
         ObsRouterStop(Pid<ObsReply>, i64),
     }
@@ -351,8 +358,7 @@ pub mod acr_observer {
 
     /// Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
     // local
-    fn parse_pid_parts(p: ObsTargetPid) -> (i64, i64) {
-        let s = p.to_string();
+    fn parse_pid_parts(s: ObsPidKey) -> (i64, i64) {
         let n = s.len();
         if ((n < 10) ||
             (!((&s[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<pid:")) ||
@@ -449,7 +455,7 @@ pub mod acr_observer {
 
     /// Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
     // local
-    fn compact_dead_queue(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsTargetPid, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> DeadQueue {
+    fn compact_dead_queue(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsPidKey, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> DeadQueue {
         if (cnt <= 0) {
             make_deadqueue(procs, p2id, None, None, 0, 0)
         } else if (q_len <= al_wrap((2 * max_dead))) {
@@ -463,7 +469,7 @@ pub mod acr_observer {
 
     /// Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
     // local
-    fn evict_dead_loop(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsTargetPid, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> DeadQueue {
+    fn evict_dead_loop(procs: HashMap<i64, ObsProcess>, p2id: HashMap<ObsPidKey, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> DeadQueue {
         if (cnt <= max_dead) {
             compact_dead_queue(procs, p2id, head_2, tail_2, cnt, q_len, max_dead)
         } else if (!head_2.is_none()) {
@@ -503,7 +509,7 @@ pub mod acr_observer {
 
     /// Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
     // local
-    fn compact_dead_sup_queue(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsTargetPid, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> SupDeadQueue {
+    fn compact_dead_sup_queue(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsPidKey, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> SupDeadQueue {
         if (cnt <= 0) {
             make_supdeadqueue(sups, sp2id, None, None, 0, 0)
         } else if (q_len <= al_wrap((2 * max_dead))) {
@@ -517,7 +523,7 @@ pub mod acr_observer {
 
     /// Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
     // local
-    fn evict_dead_sups_loop(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsTargetPid, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> SupDeadQueue {
+    fn evict_dead_sups_loop(sups: HashMap<i64, ObsSupNode>, sp2id: HashMap<ObsPidKey, i64>, head_2: Vec<i64>, tail_2: Vec<i64>, cnt: i64, q_len: i64, max_dead: i64) -> SupDeadQueue {
         if (cnt <= max_dead) {
             compact_dead_sup_queue(sups, sp2id, head_2, tail_2, cnt, q_len, max_dead)
         } else if (!head_2.is_none()) {
@@ -896,18 +902,24 @@ pub mod acr_observer {
     /// Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
     // local
     // !caps: (!actors !try)
-    fn ws_broadcast_loop(keys: Vec<Pid<WsSubCmd>>, subs: HashMap<Pid<WsSubCmd>, i64>, payload: String) -> HashMap<Pid<WsSubCmd>, i64> {
+    fn ws_broadcast_loop(keys: Vec<ObsPidKey>, subs: HashMap<ObsPidKey, (Pid<WsSubCmd>, i64)>, payload: String) -> HashMap<ObsPidKey, (Pid<WsSubCmd>, i64)> {
         if keys.is_none() {
             subs
         } else {
-            let sub = head(keys);
-            let inflight = al_map_get_or(subs, sub, 0);
-            if (inflight >= 64) {
+            let k = head(keys);
+            if (!subs.contains_key(k)) {
                 ws_broadcast_loop(tail(keys), subs, payload)
-            } else if al_truthy(&(try_send_ws(sub, acr_observer::WsSubCmd::WsPushJson(payload)))) {
-                ws_broadcast_loop(tail(keys), map_put(subs, sub, al_wrap((inflight + 1))), payload)
             } else {
-                ws_broadcast_loop(tail(keys), map_del(subs, sub), payload)
+                let ent = subs.get(k);
+                let sub = head(ent);
+                let inflight = tail(ent);
+                if (inflight >= 64) {
+                    ws_broadcast_loop(tail(keys), subs, payload)
+                } else if al_truthy(&(try_send_ws(sub, acr_observer::WsSubCmd::WsPushJson(payload)))) {
+                    ws_broadcast_loop(tail(keys), map_put(subs, k, cons(sub, al_wrap((inflight + 1)))), payload)
+                } else {
+                    ws_broadcast_loop(tail(keys), map_del(subs, k), payload)
+                }
             }
         }
     }
@@ -928,27 +940,124 @@ pub mod acr_observer {
     /// Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
     // local
     // !caps: (!actors !try)
-    fn ws_stop_all_loop(subs: Vec<Pid<WsSubCmd>>) -> bool {
-        if subs.is_none() {
+    fn ws_stop_all_loop(keys: Vec<ObsPidKey>, subs: HashMap<ObsPidKey, (Pid<WsSubCmd>, i64)>) -> bool {
+        if keys.is_none() {
             true
         } else {
-            try_send_ws(head(subs), acr_observer::WsSubCmd::WsSubStop);
-            ws_stop_all_loop(tail(subs))
+            if subs.contains_key(head(keys)) {
+                try_send_ws(head(subs.get(head(keys))), acr_observer::WsSubCmd::WsSubStop);
+            }
+            ws_stop_all_loop(tail(keys), subs)
         }
     }
 
-    /// Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
+    /// Safely send a control message to a per-target watch/kill proxy actor without crashing the engine.
     // local
-    fn as_target_pid<M>(p: Pid<M>) -> ObsTargetPid {
-        let k = 1;
-        al_vec_ref(vec![0, p], k)
+    // !caps: (!actors !try)
+    fn try_send_proxy(px: Pid<ObsProxyCmd>, cmd: ObsProxyCmd) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(px, cmd);
+                true
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
-    /// Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
+    /// Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request.
     // local
-    fn as_ws_sub_key(p: ObsTargetPid) -> Pid<WsSubCmd> {
-        let k = 1;
-        al_vec_ref(vec![0, p], k)
+    // !caps: !actors
+    fn obs_proxy_armed<M>(target: Pid<M>, engine: Pid<ObsCmd>, key: ObsPidKey, mref: i64) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_observer::ObsProxyCmd::ObsProxyKill) {
+            sup::exit_actor(target, sym("kill"));
+            obs_proxy_armed(target, engine, key, mref)
+        } else if matches!(__xar_msg, acr_observer::ObsProxyCmd::ObsProxyStop) {
+            if (mref > 0) {
+                __acr_rt_demonitor(mref);
+            }
+            sym("stopped")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p, reason| ((p == target) && symbolp(reason)))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let p = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            send(engine, acr_observer::ObsCmd::ObsTargetDown(key, reason));
+            sym("target-down")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p, reason| ((p == target) && symbolp(reason)))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let p = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            send(engine, acr_observer::ObsCmd::ObsTargetDown(key, reason));
+            sym("target-down")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym(":down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) &&
+            (|_ref, p, reason| ((p == target) && symbolp(reason)))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))), head(tail(tail(tail(__xar_msg)))))) {
+            let _ref = head(tail(__xar_msg));
+            let p = head(tail(tail(__xar_msg)));
+            let reason = head(tail(tail(tail(__xar_msg))));
+            send(engine, acr_observer::ObsCmd::ObsTargetDown(key, reason));
+            sym("target-down")
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p| (p == engine))(head(tail(__xar_msg)))) {
+            let p = head(tail(__xar_msg));
+            if (mref > 0) {
+                __acr_rt_demonitor(mref);
+            }
+            sym("engine-down")
+        } else {
+            None
+        }
+    }
+
+    /// Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+    /// returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+    /// any early 'down notice stays queued in the proxy until the engine commits registration.
+    // local
+    // !caps: !actors
+    fn spawn_target_proxy<M>(target: Pid<M>, router: Pid<ObsCmd>, key: ObsPidKey) -> Pid<ObsProxyCmd> {
+        let caller: Pid<ObsProxyAck> = self_();
+        let px: Pid<ObsProxyCmd> = spawn(
+            (|| -> Symbol {
+                let mr = monitor(target);
+                monitor(router);
+                send(caller, acr_observer::ObsProxyAck::ObsProxyReady(self_()));
+                let mref = (if numberp(mr) { al_wrap((mr + 0)) } else { 0 });
+                let __xar_msg = recv(); // recv-match
+                if matches!(__xar_msg, acr_observer::ObsProxyCmd::ObsProxyArm(..)) {
+                    let engine = __xar_msg.engine;
+                    monitor(engine);
+                    obs_proxy_armed(target, engine, key, mref)
+                } else if matches!(__xar_msg, acr_observer::ObsProxyCmd::ObsProxyStop) {
+                    if (mref > 0) {
+                        __acr_rt_demonitor(mref);
+                    }
+                    sym("stopped")
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|p| (p == router))(head(tail(__xar_msg)))) {
+                    let p = head(tail(__xar_msg));
+                    if (mref > 0) {
+                        __acr_rt_demonitor(mref);
+                    }
+                    sym("router-down")
+                } else {
+                    None
+                }
+            }),
+            None
+        );
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                px
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_observer::ObsProxyAck::ObsProxyReady(p) if (p == px) => {
+                        px
+                    }
+                    _ => None
+                }
+            }
+        }
     }
 
     /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
@@ -966,7 +1075,7 @@ pub mod acr_observer {
 
     /// Return t iff target belongs to a remote cluster node rather than my-node.
     // local
-    fn is_remote_pid_p(target: ObsTargetPid, my_node: i64) -> bool {
+    fn is_remote_pid_p(target: ObsPidKey, my_node: i64) -> bool {
         let parts = parse_pid_parts(target);
         let dst_node = head(parts);
         ((dst_node > 0) && (!(dst_node == my_node)))
@@ -974,88 +1083,63 @@ pub mod acr_observer {
 
     /// Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
     // local
-    fn target_still_tracked_p(st: ObsState, target: ObsTargetPid) -> bool {
+    fn target_still_tracked_p(st: ObsState, target: ObsPidKey) -> bool {
         (
             obsstate_pid_to_id(st).contains_key(target) ||
-            (
-                obsstate_sup_pid_to_id(st).contains_key(target) ||
-                obsstate_ws_subs(st).contains_key(as_ws_sub_key(target))
-            )
+            (obsstate_sup_pid_to_id(st).contains_key(target) || obsstate_ws_subs(st).contains_key(target))
         )
     }
 
-    /// Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-    /// target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-    /// a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+    /// Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring.
     // local
-    // !caps: !actors
-    fn ensure_monitored(mon: HashMap<ObsTargetPid, i64>, target: ObsTargetPid, my_node: i64) -> HashMap<ObsTargetPid, i64> {
+    // !caps: (!actors !try)
+    fn ensure_monitored(mon: HashMap<ObsPidKey, Pid<ObsProxyCmd>>, target: ObsPidKey, proxy: Pid<ObsProxyCmd>, engine: Pid<ObsCmd>) -> HashMap<ObsPidKey, Pid<ObsProxyCmd>> {
         if mon.contains_key(target) {
-            if (mon.get(target) < 0) {
-                map_put(mon, target, 0)
-            } else {
-                mon
-            }
-        } else if al_truthy(&(is_remote_pid_p(target, my_node))) {
-            let mref = monitor(target);
-            map_put(mon, target, (if numberp(mref) { al_wrap((mref + 0)) } else { 0 }))
+            try_send_proxy(proxy, acr_observer::ObsProxyCmd::ObsProxyStop);
+            mon
         } else {
-            monitor(target);
-            map_put(mon, target, 0)
+            try_send_proxy(proxy, acr_observer::ObsProxyCmd::ObsProxyArm(engine));
+            map_put(mon, target, proxy)
         }
     }
 
-    /// Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-    /// it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+    /// Release the watch proxy for target cleanly (stops the proxy and removes its map entry).
     // local
-    // !caps: !actors
-    fn unwatch_target(mon: HashMap<ObsTargetPid, i64>, target: ObsTargetPid) -> HashMap<ObsTargetPid, i64> {
+    // !caps: (!actors !try)
+    fn unwatch_target(mon: HashMap<ObsPidKey, Pid<ObsProxyCmd>>, target: ObsPidKey) -> HashMap<ObsPidKey, Pid<ObsProxyCmd>> {
         if (!mon.contains_key(target)) {
             mon
-        } else if (mon.get(target) <= 0) {
-            map_put(mon, target, -1)
         } else {
-            __acr_rt_demonitor(mon.get(target));
+            try_send_proxy(mon.get(target), acr_observer::ObsProxyCmd::ObsProxyStop);
             map_del(mon, target)
         }
     }
 
-    /// Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
+    /// Stop all active watch proxies on observer engine shutdown.
     // local
-    // !caps: !actors
-    fn unwatch_all_loop(ks: Vec<ObsTargetPid>, mon: HashMap<ObsTargetPid, i64>) -> bool {
+    // !caps: (!actors !try)
+    fn unwatch_all_loop(ks: Vec<ObsPidKey>, mon: HashMap<ObsPidKey, Pid<ObsProxyCmd>>) -> bool {
         if ks.is_none() {
             true
         } else {
-            if (mon.contains_key(head(ks)) && (mon.get(head(ks)) > 0)) {
-                __acr_rt_demonitor(mon.get(head(ks)));
+            if mon.contains_key(head(ks)) {
+                try_send_proxy(mon.get(head(ks)), acr_observer::ObsProxyCmd::ObsProxyStop);
             }
             unwatch_all_loop(tail(ks), mon)
         }
     }
 
-    /// Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
-    // local
-    fn active_watch_count(ks: Vec<ObsTargetPid>, mon: HashMap<ObsTargetPid, i64>, acc: i64) -> i64 {
-        if ks.is_none() {
-            acc
-        } else {
-            active_watch_count(tail(ks), mon, (if (mon.get(head(ks)) >= 0) { al_wrap((acc + 1)) } else { acc }))
-        }
-    }
-
-    /// Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
+    /// Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs.
     // local
     // !caps: (!io !actors !try)
-    fn handle_down_notice(st: ObsState, dead_pid: ObsTargetPid, reason: Symbol) -> ObsState {
+    fn handle_down_notice(st: ObsState, dead_pid: ObsPidKey, reason: Symbol) -> ObsState {
         let now_ms = elapsed_ms(obsstate_start_ns(st));
         let rstr = reason_to_str(reason);
         let is_crash = ((!(al_eq(reason, sym("normal")))) && (!(al_eq(reason, sym("shutdown")))));
         let mon0 = obsstate_monitored(st);
-        let mon1 = (if mon0.contains_key(dead_pid) { map_del(mon0, dead_pid) } else { mon0 });
+        let mon1 = unwatch_target(mon0, dead_pid);
         let subs0 = obsstate_ws_subs(st);
-        let sub_key = as_ws_sub_key(dead_pid);
-        let subs1 = (if subs0.contains_key(sub_key) { map_del(subs0, sub_key) } else { subs0 });
+        let subs1 = (if subs0.contains_key(dead_pid) { map_del(subs0, dead_pid) } else { subs0 });
         let st0 = obsstate_with_monitored(obsstate_with_ws_subs(st, subs1), mon1);
         let p2id = obsstate_pid_to_id(st0);
         let procs0 = obsstate_procs(st0);
@@ -1177,7 +1261,7 @@ pub mod acr_observer {
     /// Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
     // local
     // !caps: (!io !actors !try)
-    fn handle_reg(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsTargetPid, name: String, role: String, tags: Vec<String>) -> ObsState {
+    fn handle_reg(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: String, role: String, tags: Vec<String>) -> ObsState {
         let now_ms = elapsed_ms(obsstate_start_ns(st));
         let p2id = obsstate_pid_to_id(st);
         let procs0 = obsstate_procs(st);
@@ -1204,9 +1288,12 @@ pub mod acr_observer {
             make_obsprocess(id, target, name, sym("alive"), role, tags, 0, 0, now_ms, 0, "")
         };
         let mon1 = if al_truthy(&(was_dead)) {
-            obsstate_monitored(st)
+            {
+                try_send_proxy(proxy, acr_observer::ObsProxyCmd::ObsProxyStop);
+                obsstate_monitored(st)
+            }
         } else {
-            ensure_monitored(obsstate_monitored(st), target, obsstate_my_node(st))
+            ensure_monitored(obsstate_monitored(st), target, proxy, self_())
         };
         let pr = ring_push(obsstate_ring(st), now_ms, "register", id, name, role, 0);
         let st1 = make_obsstate(
@@ -1244,7 +1331,7 @@ pub mod acr_observer {
     /// Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
     // local
     // !caps: (!io !actors !try)
-    fn handle_unreg(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsTargetPid) -> ObsState {
+    fn handle_unreg(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsPidKey) -> ObsState {
         let p2id = obsstate_pid_to_id(st);
         if (!p2id.contains_key(target)) {
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, None));
@@ -1265,10 +1352,7 @@ pub mod acr_observer {
             let procs1 = (if al_truthy(&(has_p)) { map_del(procs0, id) } else { procs0 });
             let p2id1 = map_del(p2id, target);
             let dq = compact_dead_queue(procs1, p2id1, obsstate_dead_head(st), obsstate_dead_tail(st), dc1, obsstate_dead_q_len(st), obsstate_max_dead(st));
-            let still_tracked = (
-                obsstate_sup_pid_to_id(st).contains_key(target) ||
-                obsstate_ws_subs(st).contains_key(as_ws_sub_key(target))
-            );
+            let still_tracked = (obsstate_sup_pid_to_id(st).contains_key(target) || obsstate_ws_subs(st).contains_key(target));
             let mon1 = if al_truthy(&(still_tracked)) {
                 obsstate_monitored(st)
             } else {
@@ -1311,7 +1395,7 @@ pub mod acr_observer {
     /// Handle ObsMetric: update message count and latency sample for target actor and global counter.
     // local
     // !caps: (!io !actors !try)
-    fn handle_metric(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsTargetPid, msg_delta: i64, latency_us: i64) -> ObsState {
+    fn handle_metric(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, target: ObsPidKey, msg_delta: i64, latency_us: i64) -> ObsState {
         let p2id = obsstate_pid_to_id(st);
         if (!p2id.contains_key(target)) {
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, None));
@@ -1363,7 +1447,7 @@ pub mod acr_observer {
     /// Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
     // local
     // !caps: (!io !actors !try)
-    fn handle_reg_sup(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, sup_pid: ObsTargetPid, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> ObsState {
+    fn handle_reg_sup(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, sup_pid: ObsPidKey, proxy: Pid<ObsProxyCmd>, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> ObsState {
         let now_ms = elapsed_ms(obsstate_start_ns(st));
         let sp2id = obsstate_sup_pid_to_id(st);
         let sups0 = obsstate_sups(st);
@@ -1383,9 +1467,12 @@ pub mod acr_observer {
             (if al_truthy(&(was_dead)) { "dead" } else { health })
         );
         let mon1 = if al_truthy(&(was_dead)) {
-            obsstate_monitored(st)
+            {
+                try_send_proxy(proxy, acr_observer::ObsProxyCmd::ObsProxyStop);
+                obsstate_monitored(st)
+            }
         } else {
-            ensure_monitored(obsstate_monitored(st), sup_pid, obsstate_my_node(st))
+            ensure_monitored(obsstate_monitored(st), sup_pid, proxy, self_())
         };
         let pr = ring_push(obsstate_ring(st), now_ms, "supervisor", sid, name, strategy, 0);
         let st1 = make_obsstate(
@@ -1423,7 +1510,7 @@ pub mod acr_observer {
     /// Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
     // local
     // !caps: (!io !actors !try)
-    fn handle_unreg_sup(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, sup_pid: ObsTargetPid) -> ObsState {
+    fn handle_unreg_sup(st: ObsState, reply_to: Pid<ObsReply>, ref_: i64, sup_pid: ObsPidKey) -> ObsState {
         let sp2id = obsstate_sup_pid_to_id(st);
         if (!sp2id.contains_key(sup_pid)) {
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, None));
@@ -1444,10 +1531,7 @@ pub mod acr_observer {
             let sups1 = (if al_truthy(&(has_sn)) { map_del(sups0, sid) } else { sups0 });
             let sp2id1 = map_del(sp2id, sup_pid);
             let sdq = compact_dead_sup_queue(sups1, sp2id1, obsstate_sup_dead_head(st), obsstate_sup_dead_tail(st), sdc1, obsstate_sup_dead_q_len(st), obsstate_max_dead_sups(st));
-            let still_tracked = (
-                obsstate_pid_to_id(st).contains_key(sup_pid) ||
-                obsstate_ws_subs(st).contains_key(as_ws_sub_key(sup_pid))
-            );
+            let still_tracked = (obsstate_pid_to_id(st).contains_key(sup_pid) || obsstate_ws_subs(st).contains_key(sup_pid));
             let mon1 = if al_truthy(&(still_tracked)) {
                 obsstate_monitored(st)
             } else {
@@ -1536,12 +1620,17 @@ pub mod acr_observer {
             } else if (dst_local == 1) {
                 try_send_reply(reply_to, acr_observer::ObsReply::ObsKillReply(ref_, 403, "{\"ok\":false,\"error\":\"cannot_kill_main\"}"));
                 st
-            } else if (target == as_target_pid(self_())) {
+            } else if (target == self_().to_string()) {
                 try_send_reply(reply_to, acr_observer::ObsReply::ObsKillReply(ref_, 403, "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"));
                 st
             } else {
                 let now_ms = elapsed_ms(obsstate_start_ns(st));
-                let _k = sup::exit_actor(target, sym("kill"));
+                let mon = obsstate_monitored(st);
+                let _k = if mon.contains_key(target) {
+                    try_send_proxy(mon.get(target), acr_observer::ObsProxyCmd::ObsProxyKill)
+                } else {
+                    None
+                };
                 let pr = ring_push(obsstate_ring(st), now_ms, "kill", id, obsprocess_name(p), "api_kill", 0);
                 let next_st = broadcast_event(obsstate_with_ring(st, head(pr)), tail(pr));
                 try_send_reply(reply_to, acr_observer::ObsReply::ObsKillReply(
@@ -1563,7 +1652,7 @@ pub mod acr_observer {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
             if (al_truthy(&(pidp(p))) && symbolp(reason)) {
-                obs_engine_loop(handle_down_notice(st, p, reason))
+                obs_engine_loop(handle_down_notice(st, p.to_string(), reason))
             } else {
                 obs_engine_loop(st)
             }
@@ -1571,7 +1660,7 @@ pub mod acr_observer {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
             if (al_truthy(&(pidp(p))) && symbolp(reason)) {
-                obs_engine_loop(handle_down_notice(st, p, reason))
+                obs_engine_loop(handle_down_notice(st, p.to_string(), reason))
             } else {
                 obs_engine_loop(st)
             }
@@ -1580,10 +1669,14 @@ pub mod acr_observer {
             let p = head(tail(tail(__xar_msg)));
             let reason = head(tail(tail(tail(__xar_msg))));
             if (al_truthy(&(pidp(p))) && symbolp(reason)) {
-                obs_engine_loop(handle_down_notice(st, p, reason))
+                obs_engine_loop(handle_down_notice(st, p.to_string(), reason))
             } else {
                 obs_engine_loop(st)
             }
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsTargetDown(..)) {
+            let target = __xar_msg.target;
+            let reason = __xar_msg.reason;
+            obs_engine_loop(handle_down_notice(st, target, reason))
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsSetHttpPort(..)) {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
@@ -1599,10 +1692,11 @@ pub mod acr_observer {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
             let target = __xar_msg.target;
+            let proxy = __xar_msg.proxy;
             let name = __xar_msg.name;
             let role = __xar_msg.role;
             let tags = __xar_msg.tags;
-            obs_engine_loop(handle_reg(st, reply_to, ref_, target, name, role, tags))
+            obs_engine_loop(handle_reg(st, reply_to, ref_, target, proxy, name, role, tags))
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsUnreg(..)) {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
@@ -1663,7 +1757,7 @@ pub mod acr_observer {
                     obsstate_dead_q_len(st),
                     obsstate_sup_dead_count(st),
                     obsstate_sup_dead_q_len(st),
-                    active_watch_count(map_keys(obsstate_monitored(st)), obsstate_monitored(st), 0)
+                    obsstate_monitored(st).len()
                 )
             ));
             obs_engine_loop(st)
@@ -1671,13 +1765,14 @@ pub mod acr_observer {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
             let sup_pid = __xar_msg.sup_pid;
+            let proxy = __xar_msg.proxy;
             let name = __xar_msg.name;
             let strategy = __xar_msg.strategy;
             let parent_id = __xar_msg.parent_id;
             let children = __xar_msg.children;
             let restarts = __xar_msg.restarts;
             let health = __xar_msg.health;
-            obs_engine_loop(handle_reg_sup(st, reply_to, ref_, sup_pid, name, strategy, parent_id, children, restarts, health))
+            obs_engine_loop(handle_reg_sup(st, reply_to, ref_, sup_pid, proxy, name, strategy, parent_id, children, restarts, health))
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsUnregSup(..)) {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
@@ -1754,35 +1849,41 @@ pub mod acr_observer {
             let ref_ = __xar_msg.ref_;
             let sub = __xar_msg.sub;
             let subs0 = obsstate_ws_subs(st);
-            let already = subs0.contains_key(sub);
+            let sk = sub.to_string();
+            let already = subs0.contains_key(sk);
             let mon1 = if al_truthy(&(already)) {
                 obsstate_monitored(st)
             } else {
-                ensure_monitored(obsstate_monitored(st), as_target_pid(sub), obsstate_my_node(st))
+                ensure_monitored(obsstate_monitored(st), sk, spawn_target_proxy(sub, self_(), sk), self_())
             };
-            let subs1 = (if al_truthy(&(already)) { subs0 } else { map_put(subs0, sub, 0) });
+            let subs1 = (if al_truthy(&(already)) { subs0 } else { map_put(subs0, sk, cons(sub, 0)) });
             let next_st = obsstate_with_monitored(obsstate_with_ws_subs(st, subs1), mon1);
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, true));
             obs_engine_loop(next_st)
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsWsAck(..)) {
             let sub = __xar_msg.sub;
             let subs0 = obsstate_ws_subs(st);
-            if subs0.contains_key(sub) {
-                let n = subs0.get(sub);
-                obs_engine_loop(obsstate_with_ws_subs(st, map_put(subs0, sub, (if (n > 0) { al_wrap((n - 1)) } else { 0 }))))
+            let sk = sub.to_string();
+            if subs0.contains_key(sk) {
+                let ent = subs0.get(sk);
+                let n = tail(ent);
+                obs_engine_loop(obsstate_with_ws_subs(
+                    st,
+                    map_put(subs0, sk, cons(head(ent), (if (n > 0) { al_wrap((n - 1)) } else { 0 })))
+                ))
             } else {
                 obs_engine_loop(st)
             }
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsWsDetach(..)) {
             let sub = __xar_msg.sub;
             let subs0 = obsstate_ws_subs(st);
-            let subs1 = (if subs0.contains_key(sub) { map_del(subs0, sub) } else { subs0 });
+            let sk = sub.to_string();
+            let subs1 = (if subs0.contains_key(sk) { map_del(subs0, sk) } else { subs0 });
             let st1 = obsstate_with_ws_subs(st, subs1);
-            let tpid = as_target_pid(sub);
-            let mon1 = if al_truthy(&(target_still_tracked_p(st1, tpid))) {
+            let mon1 = if al_truthy(&(target_still_tracked_p(st1, sk))) {
                 obsstate_monitored(st1)
             } else {
-                unwatch_target(obsstate_monitored(st1), tpid)
+                unwatch_target(obsstate_monitored(st1), sk)
             };
             obs_engine_loop(obsstate_with_monitored(st1, mon1))
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsPushHttpPort(..)) {
@@ -1803,7 +1904,7 @@ pub mod acr_observer {
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsShutdown(..)) {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
-            ws_stop_all_loop(map_keys(obsstate_ws_subs(st)));
+            ws_stop_all_loop(map_keys(obsstate_ws_subs(st)), obsstate_ws_subs(st));
             unwatch_all_loop(map_keys(obsstate_monitored(st)), obsstate_monitored(st));
             try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, true));
             sym("shutdown")
@@ -1818,7 +1919,7 @@ pub mod acr_observer {
     // !caps: (!io !actors !try)
     fn obs_engine_entry(router: Pid<ObsCmd>, start_ns: i64, opts: ObsOpts) -> Symbol {
         let _trap = sup::trap_exit(true);
-        let parts = parse_pid_parts(as_target_pid(self_()));
+        let parts = parse_pid_parts(self_().to_string());
         let my_node = (if (head(parts) >= 0) { head(parts) } else { 0 });
         send(router, acr_observer::ObsCmd::ObsEngineUp(self_()));
         obs_engine_loop(make_obsstate(
@@ -1848,23 +1949,6 @@ pub mod acr_observer {
             0,
             HashMap::new()
         ))
-    }
-
-    /// Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-    /// engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-    // local
-    // !caps: !actors
-    fn router_forward<M>(engine: Pid<ObsCmd>, msg: M) -> bool {
-        let erased = {
-            let k__ = 1;
-            al_vec_ref(vec![0, msg], k__)
-        };
-        if pairp(erased) {
-            None
-        } else {
-            send(engine, erased);
-            true
-        }
     }
 
     /// Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
@@ -1933,7 +2017,7 @@ pub mod acr_observer {
     }
 
     /// Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-    /// engine dies, and forward every other command (replies flow straight from the engine to the caller).
+    /// engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
     // local
     // !caps: (!io !actors !try)
     fn router_loop(eng_sup: Pid<sup::Supctl>, port: i64, engine: Pid<ObsCmd>) -> Symbol {
@@ -1962,10 +2046,172 @@ pub mod acr_observer {
             router_wait(eng_sup, port)
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("sup-max-restarts")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) {
             sym("engine-gone")
-        } else {
-            let msg = __xar_msg;
-            router_forward(engine, msg);
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             router_loop(eng_sup, port, engine)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("sup-ready")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
+            router_loop(eng_sup, port, engine)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("child-done")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
+            router_loop(eng_sup, port, engine)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("child-restarted")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && (is_pair(tail(tail(tail(tail(__xar_msg))))) && tail(tail(tail(tail(tail(__xar_msg))))).is_none()))))) {
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetHttpPort(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetHttpPort(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsReg(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.target;
+            let px = __xar_msg.proxy;
+            let nm = __xar_msg.name;
+            let ro = __xar_msg.role;
+            let tg = __xar_msg.tags;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsReg(rt, r, pk, px, nm, ro, tg));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsUnreg(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.target;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsUnreg(rt, r, pk));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsMetric(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.target;
+            let d = __xar_msg.msg_delta;
+            let l = __xar_msg.latency_us;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsMetric(rt, r, pk, d, l));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRecordEvent(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let k = __xar_msg.kind;
+            let pid = __xar_msg.pid_id;
+            let nm = __xar_msg.name;
+            let det = __xar_msg.detail;
+            let l = __xar_msg.latency_us;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsRecordEvent(rt, r, k, pid, nm, det, l));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetProcesses(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetProcesses(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetProcessInfo(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.target;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetProcessInfo(rt, r, pk));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetSummary(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetSummary(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetInternals(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetInternals(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRegSup(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.sup_pid;
+            let px = __xar_msg.proxy;
+            let nm = __xar_msg.name;
+            let st = __xar_msg.strategy;
+            let pid = __xar_msg.parent_id;
+            let ch = __xar_msg.children;
+            let rs = __xar_msg.restarts;
+            let hl = __xar_msg.health;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsRegSup(rt, r, pk, px, nm, st, pid, ch, rs, hl));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsUnregSup(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let pk = __xar_msg.sup_pid;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsUnregSup(rt, r, pk));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRecordRestart(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let sid = __xar_msg.sup_id;
+            let det = __xar_msg.detail;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsRecordRestart(rt, r, sid, det));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetTree(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetTree(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetEvents(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetEvents(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetSnapshotJson(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetSnapshotJson(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetSummaryJson(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetSummaryJson(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetProcessesJson(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetProcessesJson(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetTreeJson(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetTreeJson(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetEventsJson(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsGetEventsJson(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsKillById(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let id = __xar_msg.id;
+            let orig = __xar_msg.origin;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(rt, r, id, orig));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsWsAttach(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            let sub = __xar_msg.sub;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(rt, r, sub));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsWsAck(..)) {
+            let sub = __xar_msg.sub;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsWsAck(sub));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsWsDetach(..)) {
+            let sub = __xar_msg.sub;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsWsDetach(sub));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsShutdown(..)) {
+            let rt = __xar_msg.reply_to;
+            let r = __xar_msg.ref_;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsShutdown(rt, r));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsPushHttpPort(..)) {
+            let p = __xar_msg.port;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsPushHttpPort(p));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsTargetDown(..)) {
+            let pk = __xar_msg.target;
+            let why = __xar_msg.reason;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsTargetDown(pk, why));
+            router_loop(eng_sup, port, engine)
+        } else {
+            None
         }
     }
 
@@ -2049,11 +2295,11 @@ pub mod acr_observer {
     // local
     // !caps: !actors
     fn await_obs_reply(ref_: i64) -> ObsReply {
-        let __xar_t18_tmp738 = await_obs_reply_opt(ref_, 5000);
-        if (__xar_t18_tmp738).is_none() {
+        let __xar_t18_tmp757 = await_obs_reply_opt(ref_, 5000);
+        if (__xar_t18_tmp757).is_none() {
             panic!("{}", "acr_observer: engine rpc timeout");
         } else {
-            let rep = __xar_t18_tmp738;
+            let rep = __xar_t18_tmp757;
             rep
         }
     }
@@ -2065,11 +2311,11 @@ pub mod acr_observer {
         if (!(al_truthy(&(try_send_engine(engine, cmd))))) {
             None
         } else {
-            let __xar_t18_tmp738 = await_obs_reply_opt(ref_, timeout_ms);
-            if (__xar_t18_tmp738).is_none() {
+            let __xar_t18_tmp757 = await_obs_reply_opt(ref_, timeout_ms);
+            if (__xar_t18_tmp757).is_none() {
                 None
             } else {
-                let rep = __xar_t18_tmp738;
+                let rep = __xar_t18_tmp757;
                 match rep {
                     acr_observer::ObsReply::ObsJsonReply(_, j) => {
                         j
@@ -2220,14 +2466,14 @@ pub mod acr_observer {
     /// Extract lowercase HTTP header hname from request record req, returning "" if absent.
     // local
     fn req_header(req: http::Httpreq, hname: String) -> String {
-        let __xar_t18_tmp738 = req;
-        if (mapp(__xar_t18_tmp738) && ((__xar_t18_tmp738).contains_key(&(sym(":headers"))))) {
-            let hdrs = ((__xar_t18_tmp738).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let __xar_t18_tmp738_2 = hdrs.get(hname);
-            if (__xar_t18_tmp738_2).is_none() {
+        let __xar_t18_tmp757 = req;
+        if (mapp(__xar_t18_tmp757) && ((__xar_t18_tmp757).contains_key(&(sym(":headers"))))) {
+            let hdrs = ((__xar_t18_tmp757).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let __xar_t18_tmp757_2 = hdrs.get(hname);
+            if (__xar_t18_tmp757_2).is_none() {
                 ""
             } else {
-                let val = __xar_t18_tmp738_2;
+                let val = __xar_t18_tmp757_2;
                 if stringp(val) {
                     val
                 } else {
@@ -2242,9 +2488,9 @@ pub mod acr_observer {
     /// Report whether request record req carries header hname at all, so an empty value is told apart from absence.
     // local
     fn req_has_header(req: http::Httpreq, hname: String) -> bool {
-        let __xar_t18_tmp738 = req;
-        if (mapp(__xar_t18_tmp738) && ((__xar_t18_tmp738).contains_key(&(sym(":headers"))))) {
-            let hdrs = ((__xar_t18_tmp738).get(&(sym(":headers"))).cloned()).expect("record key present");
+        let __xar_t18_tmp757 = req;
+        if (mapp(__xar_t18_tmp757) && ((__xar_t18_tmp757).contains_key(&(sym(":headers"))))) {
+            let hdrs = ((__xar_t18_tmp757).get(&(sym(":headers"))).cloned()).expect("record key present");
             hdrs.contains_key(hname)
         } else {
             panic!("{}", "Match failure");
@@ -2255,11 +2501,11 @@ pub mod acr_observer {
     // local
     // !caps: (!actors !try)
     fn http_json_rpc_resp(engine: Pid<ObsCmd>, ref_: i64, cmd: ObsCmd) -> http::Httpresp {
-        let __xar_t18_tmp738 = rpc_json_opt(engine, ref_, cmd, 1500);
-        if (__xar_t18_tmp738).is_none() {
+        let __xar_t18_tmp757 = rpc_json_opt(engine, ref_, cmd, 1500);
+        if (__xar_t18_tmp757).is_none() {
             http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
         } else {
-            let body = __xar_t18_tmp738;
+            let body = __xar_t18_tmp757;
             http_json_resp(200, body)
         }
     }
@@ -2289,11 +2535,11 @@ pub mod acr_observer {
                     if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(self_(), ref_, id, origin)))))) {
                         http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                     } else {
-                        let __xar_t18_tmp738 = await_obs_reply_opt(ref_, 1500);
-                        if (__xar_t18_tmp738).is_none() {
+                        let __xar_t18_tmp757 = await_obs_reply_opt(ref_, 1500);
+                        if (__xar_t18_tmp757).is_none() {
                             http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                         } else {
-                            let rep = __xar_t18_tmp738;
+                            let rep = __xar_t18_tmp757;
                             match rep {
                                 acr_observer::ObsReply::ObsKillReply(_, st, body) => {
                                     http_json_resp(st, body)
@@ -2319,48 +2565,48 @@ pub mod acr_observer {
         if (!(al_truthy(&(host_header_ok_p(req_has_header(req, "host"), req_header(req, "host")))))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
         } else {
-            let __xar_t18_tmp738 = req;
-            if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/"))) {
+            let __xar_t18_tmp757 = req;
+            if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/"))) {
                 http_html_resp(200, html_body)
-            } else if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/summary"))) {
+            } else if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/summary"))) {
                 let ref_ = next_rpc_ref();
                 http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetSummaryJson(self_(), ref_))
-            } else if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/processes"))) {
+            } else if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/processes"))) {
                 let ref_ = next_rpc_ref();
                 http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetProcessesJson(self_(), ref_))
-            } else if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/tree"))) {
+            } else if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/tree"))) {
                 let ref_ = next_rpc_ref();
                 http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetTreeJson(self_(), ref_))
-            } else if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/events"))) {
+            } else if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "GET")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/events"))) {
                 let ref_ = next_rpc_ref();
                 http_json_rpc_resp(engine, ref_, acr_observer::ObsCmd::ObsGetEventsJson(self_(), ref_))
-            } else if (mapp(__xar_t18_tmp738) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":method")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":method"))).cloned()).expect("record key present") == "POST")) &&
-                (((__xar_t18_tmp738).contains_key(&(sym(":path")))) &&
-                    (((__xar_t18_tmp738).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/kill")) &&
-                ((__xar_t18_tmp738).contains_key(&(sym(":query"))))) {
-                let query = ((__xar_t18_tmp738).get(&(sym(":query"))).cloned()).expect("record key present");
+            } else if (mapp(__xar_t18_tmp757) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":method")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":method"))).cloned()).expect("record key present") == "POST")) &&
+                (((__xar_t18_tmp757).contains_key(&(sym(":path")))) &&
+                    (((__xar_t18_tmp757).get(&(sym(":path"))).cloned()).expect("record key present") == "/api/kill")) &&
+                ((__xar_t18_tmp757).contains_key(&(sym(":query"))))) {
+                let query = ((__xar_t18_tmp757).get(&(sym(":query"))).cloned()).expect("record key present");
                 handle_http_kill(engine, opts, kill_token, query, req_header(req, "origin"), req_header(req, "x-observer-token"))
             } else {
                 http_json_resp(404, "{\"error\":\"not_found\"}")
@@ -2398,11 +2644,11 @@ pub mod acr_observer {
         } else if al_eq(k, sym("text")) {
             if ((ws::wsmessage_data(msg) == "snapshot") || (ws::wsmessage_data(msg) == "refresh")) {
                 let ref_ = next_rpc_ref();
-                let __xar_t18_tmp738 = rpc_json_opt(engine, ref_, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), ref_), 1500);
-                if (__xar_t18_tmp738).is_none() {
+                let __xar_t18_tmp757 = rpc_json_opt(engine, ref_, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), ref_), 1500);
+                if (__xar_t18_tmp757).is_none() {
                     None
                 } else {
-                    let snap = __xar_t18_tmp738;
+                    let snap = __xar_t18_tmp757;
                     ws::acr_ws_send_text(conn, snap)
                 }
             } else {
@@ -2437,20 +2683,20 @@ pub mod acr_observer {
         if al_truthy(&(pusher_dead)) {
             sym("pusher-dead")
         } else {
-            let __xar_t18_tmp738 = ws::acr_ws_recv_timeout(conn, 2000);
-            if (__xar_t18_tmp738).is_none() {
+            let __xar_t18_tmp757 = ws::acr_ws_recv_timeout(conn, 2000);
+            if (__xar_t18_tmp757).is_none() {
                 let t0 = sys_time_ns();
                 let probe = ws::acr_ws_recv_timeout(conn, 60);
                 let dt_ms = al_div((sys_time_ns() - t0), 1000000);
-                let __xar_t18_tmp738_2 = probe;
-                if (__xar_t18_tmp738_2).is_none() {
+                let __xar_t18_tmp757_2 = probe;
+                if (__xar_t18_tmp757_2).is_none() {
                     if (dt_ms < 25) {
                         sym("eof")
                     } else {
                         ws_recv_loop(conn, engine, pusher)
                     }
                 } else {
-                    let pmsg = __xar_t18_tmp738_2;
+                    let pmsg = __xar_t18_tmp757_2;
                     if al_truthy(&(ws_handle_incoming(conn, engine, pmsg))) {
                         ws_recv_loop(conn, engine, pusher)
                     } else {
@@ -2458,7 +2704,7 @@ pub mod acr_observer {
                     }
                 }
             } else {
-                let msg = __xar_t18_tmp738;
+                let msg = __xar_t18_tmp757;
                 if al_truthy(&(ws_handle_incoming(conn, engine, msg))) {
                     ws_recv_loop(conn, engine, pusher)
                 } else {
@@ -2476,11 +2722,11 @@ pub mod acr_observer {
         if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsGetHttpPort(self_(), ref_)))))) {
             -1
         } else {
-            let __xar_t18_tmp738 = await_obs_reply_opt(ref_, 1500);
-            if (__xar_t18_tmp738).is_none() {
+            let __xar_t18_tmp757 = await_obs_reply_opt(ref_, 1500);
+            if (__xar_t18_tmp757).is_none() {
                 -1
             } else {
-                let rep = __xar_t18_tmp738;
+                let rep = __xar_t18_tmp757;
                 match rep {
                     acr_observer::ObsReply::ObsIdReply(_, p) => {
                         p
@@ -2523,11 +2769,11 @@ pub mod acr_observer {
             if (al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher)))) &&
                 (!((await_obs_reply_opt(aref, 1500)).is_none()))) {
                 let sref = next_rpc_ref();
-                let __xar_t18_tmp738 = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
-                if (__xar_t18_tmp738).is_none() {
+                let __xar_t18_tmp757 = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
+                if (__xar_t18_tmp757).is_none() {
                     None;
                 } else {
-                    let snap = __xar_t18_tmp738;
+                    let snap = __xar_t18_tmp757;
                     if al_truthy(&(ws::acr_ws_send_text(conn, snap))) {
                         ws_recv_loop(conn, engine, pusher);
                     }
@@ -2575,11 +2821,11 @@ pub mod acr_observer {
         let router = observer_router(o);
         let ref_ = next_rpc_ref();
         send(router, acr_observer::ObsCmd::ObsGetEngine(self_(), ref_));
-        let __xar_t18_tmp738 = await_obs_reply_opt(ref_, 2000);
-        if (__xar_t18_tmp738).is_none() {
+        let __xar_t18_tmp757 = await_obs_reply_opt(ref_, 2000);
+        if (__xar_t18_tmp757).is_none() {
             router
         } else {
-            let rep = __xar_t18_tmp738;
+            let rep = __xar_t18_tmp757;
             match rep {
                 acr_observer::ObsReply::ObsEngineReply(_, e) => {
                     e
@@ -2599,11 +2845,11 @@ pub mod acr_observer {
         if (!(al_truthy(&(try_send_engine(router, acr_observer::ObsCmd::ObsRouterStop(self_(), ref_)))))) {
             None
         } else {
-            let __xar_t18_tmp738 = await_obs_reply_opt(ref_, 6000);
-            if (__xar_t18_tmp738).is_none() {
+            let __xar_t18_tmp757 = await_obs_reply_opt(ref_, 6000);
+            if (__xar_t18_tmp757).is_none() {
                 None
             } else {
-                let rep = __xar_t18_tmp738;
+                let rep = __xar_t18_tmp757;
                 match rep {
                     acr_observer::ObsReply::ObsAck(_, ok) => {
                         ok
@@ -2653,11 +2899,11 @@ pub mod acr_observer {
                     None
                 };
                 let wport = {
-                    let __xar_t18_tmp738 = ws_srv;
-                    if (__xar_t18_tmp738).is_none() {
+                    let __xar_t18_tmp757 = ws_srv;
+                    if (__xar_t18_tmp757).is_none() {
                         0
                     } else {
-                        let w = __xar_t18_tmp738;
+                        let w = __xar_t18_tmp757;
                         ws::acr_ws_port(w)
                     }
                 };
@@ -2672,15 +2918,15 @@ pub mod acr_observer {
                         hopts
                     }
                 );
-                let __xar_t18_tmp738 = http_srv;
-                if (__xar_t18_tmp738).is_none() {
+                let __xar_t18_tmp757 = http_srv;
+                if (__xar_t18_tmp757).is_none() {
                     let sref = next_rpc_ref();
                     {
-                        let __xar_t18_tmp738_2 = ws_srv;
-                        if (__xar_t18_tmp738_2).is_none() {
+                        let __xar_t18_tmp757_2 = ws_srv;
+                        if (__xar_t18_tmp757_2).is_none() {
                             None;
                         } else {
-                            let w = __xar_t18_tmp738_2;
+                            let w = __xar_t18_tmp757_2;
                             ws::acr_ws_stop(w);
                         }
                     }
@@ -2689,7 +2935,7 @@ pub mod acr_observer {
                     stop_router(router);
                     None
                 } else {
-                    let srv = __xar_t18_tmp738;
+                    let srv = __xar_t18_tmp757;
                     let bound_port = http::acr_http_port(srv);
                     let pref = next_rpc_ref();
                     send(router, acr_observer::ObsCmd::ObsSetHttpPort(me, pref, bound_port));
@@ -2726,11 +2972,11 @@ pub mod acr_observer {
         let sref = next_rpc_ref();
         http::acr_http_stop(observer_http_srv(o));
         {
-            let __xar_t18_tmp738 = ws_srv;
-            if (__xar_t18_tmp738).is_none() {
+            let __xar_t18_tmp757 = ws_srv;
+            if (__xar_t18_tmp757).is_none() {
                 None;
             } else {
-                let w = __xar_t18_tmp738;
+                let w = __xar_t18_tmp757;
                 ws::acr_ws_stop(w);
             }
         }
@@ -2759,19 +3005,22 @@ pub mod acr_observer {
     /// Returns the assigned stable integer process ID.
     // !caps: (!io !actors)
     pub fn observer_register<M>(o: Observer, target: Pid<M>, name: String, role: String, tags: Vec<String>) -> i64 {
-        obs_call(observer_router(o), obsreg, as_target_pid(target)(name, role, tags), obsidreply, 0)
+        let router = observer_router(o);
+        let key = target.to_string();
+        let proxy = spawn_target_proxy(target, router, key);
+        obs_call(router, obsreg, key(proxy, name, role, tags), obsidreply, 0)
     }
 
     /// Remove actor target from the observer registry and log an unregister event.
     // !caps: (!io !actors)
     pub fn observer_unregister<M>(o: Observer, target: Pid<M>) -> bool {
-        obs_call(observer_router(o), obsunreg, as_target_pid(target)(), obsack, None)
+        obs_call(observer_router(o), obsunreg, target.to_string()(), obsack, None)
     }
 
     /// Record message count delta and optional latency sample (microseconds) for target actor.
     // !caps: (!io !actors)
     pub fn observer_record_metric<M>(o: Observer, target: Pid<M>, msg_delta: i64, latency_us: i64) -> bool {
-        obs_call(observer_router(o), obsmetric, as_target_pid(target)(msg_delta, latency_us), obsack, None)
+        obs_call(observer_router(o), obsmetric, target.to_string()(msg_delta, latency_us), obsack, None)
     }
 
     /// Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
@@ -2789,7 +3038,7 @@ pub mod acr_observer {
     /// Return the tracked ObsProcess record for target actor, or nil if not registered.
     // !caps: (!io !actors)
     pub fn observer_process_info<M>(o: Observer, target: Pid<M>) -> Option<ObsProcess> {
-        obs_call(observer_router(o), obsgetprocessinfo, as_target_pid(target)(), obsprocinforeply, None)
+        obs_call(observer_router(o), obsgetprocessinfo, target.to_string()(), obsprocinforeply, None)
     }
 
     /// Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
@@ -2808,13 +3057,16 @@ pub mod acr_observer {
     /// Returns the assigned supervisor ID.
     // !caps: (!io !actors)
     pub fn observer_register_supervisor<M>(o: Observer, sup_pid: Pid<M>, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> i64 {
-        obs_call(observer_router(o), obsregsup, as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health), obsidreply, 0)
+        let router = observer_router(o);
+        let key = sup_pid.to_string();
+        let proxy = spawn_target_proxy(sup_pid, router, key);
+        obs_call(router, obsregsup, key(proxy, name, strategy, parent_id, children, restarts, health), obsidreply, 0)
     }
 
     /// Remove supervisor node sup-pid from the observer topology registry.
     // !caps: (!io !actors)
     pub fn observer_unregister_supervisor<M>(o: Observer, sup_pid: Pid<M>) -> bool {
-        obs_call(observer_router(o), obsunregsup, as_target_pid(sup_pid)(), obsack, None)
+        obs_call(observer_router(o), obsunregsup, sup_pid.to_string()(), obsack, None)
     }
 
     /// Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.

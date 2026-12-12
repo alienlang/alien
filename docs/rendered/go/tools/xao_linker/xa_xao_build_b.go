@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 35 effectful]
 // effects: sys-exec=10, spawn=2
 package alien
 
@@ -474,7 +474,252 @@ func xalPreflightLinuxVerify(cdirR string, kfR string, odR string, me string, ha
 	}
 }
 
-// Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+// Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid.
+// local
+func xalHexPopcnt(c int64) int64 {
+	v := func() any {
+		if ((c >= 48) && (c <= 57)) {
+			return alWrap((c - 48))
+		} else if ((c >= 97) && (c <= 102)) {
+			return alWrap((c - 87))
+		} else if ((c >= 65) && (c <= 70)) {
+			return alWrap((c - 55))
+		} else {
+			return -1
+		}
+	}()
+	if (v < 0) {
+		return -1
+	} else {
+		return alWrap((alWrap(((v & 1) + (alShr(v, 1) & 1))) + alWrap(((alShr(v, 2) & 1) + (alShr(v, 3) & 1)))))
+	}
+}
+
+// Count set bits in the `Cpus_allowed:` hex bitmask slice `txt[i..n)`, returning 0 on unexpected characters.
+// local
+func xalCountCpusMask(txt string, i int64, n int64, acc int64) int64 {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(txt, i)
+		if (c == 10) {
+			return acc
+		} else if ((c == 44) || (c == 9) || (c == 32)) {
+			return xalCountCpusMask(txt, alWrap((i + 1)), n, acc)
+		} else {
+			pc := xalHexPopcnt(c)
+			if (pc < 0) {
+				return 0
+			} else {
+				return xalCountCpusMask(txt, alWrap((i + 1)), n, alWrap((acc + pc)))
+			}
+		}
+	}
+}
+
+// Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
+// local
+func xalParseMemKb(txt string, i int64, n int64, acc int64, seen bool) int64 {
+	if (i >= n) {
+		if alTruthy(seen) {
+			return acc
+		} else {
+			return -1
+		}
+	} else {
+		c := alAt(txt, i)
+		if ((!alTruthy(seen)) && ((c == 32) || (c == 9))) {
+			return xalParseMemKb(txt, alWrap((i + 1)), n, acc, nil)
+		} else if ((c >= 48) && (c <= 57)) {
+			return xalParseMemKb(txt, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))), true)
+		} else {
+			if alTruthy(seen) {
+				return acc
+			} else {
+				return -1
+			}
+		}
+	}
+}
+
+// Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
+// local
+// !caps: (!fs-ro !try)
+func xalCgReadLimit(path string) int64 {
+	r := xaTry(
+		func() any {
+			return readFile(path)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1))) {
+		return xalParseMemKb(alAt(r, 1), 0, alLen(alAt(r, 1)), 0, nil)
+	} else {
+		return -1
+	}
+}
+
+// Drop the last `/` component of cgroup path `cg`, reaching "" at the root.
+// local
+func xalCgParent(cg string) string {
+	sl := xalXifLastSlash(cg, 0, alLen(cg), -1)
+	if (sl <= 0) {
+		return ""
+	} else {
+		return alSub(cg, 0, sl)
+	}
+}
+
+// Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
+// local
+// !caps: (!fs-ro !try)
+func xalCgMemWalk(cg string, best int64) int64 {
+	v := xalCgReadLimit(alCat("/sys/fs/cgroup", cg, "/memory.max"))
+	nb := func() any { if ((v >= 0) && ((best < 0) || (v < best))) { return v }; return best }()
+	if alEqual(cg, "") {
+		return nb
+	} else {
+		return xalCgMemWalk(xalCgParent(cg), nb)
+	}
+}
+
+// Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
+// local
+// !caps: (!fs-ro !try)
+func xalCgMemLimitKb() int64 {
+	r := xaTry(
+		func() any {
+			return readFile("/proc/self/cgroup")
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)))) {
+		return -1
+	} else {
+		txt := alAt(r, 1)
+		pos := func() any {
+			if alTruthy(stringEqAt(txt, 0, "0::")) {
+				return 0
+			} else {
+				p := stringFind(txt, "\n0::", 0)
+				if (p < 0) {
+					return -1
+				} else {
+					return alWrap((p + 1))
+				}
+			}
+		}()
+		if (pos < 0) {
+			return -1
+		} else {
+			st := alWrap((pos + 3))
+			nl := bytesFindByte(txt, st, 10)
+			raw := alSub(txt, st, func() any { if (nl < 0) { return alLen(txt) }; return nl }())
+			lim := xalCgMemWalk(func() any { if alEqual(raw, "/") { return "" }; return raw }(), -1)
+			if (lim < 0) {
+				return -1
+			} else {
+				return alWrap(alDiv(lim, 1024))
+			}
+		}
+	}
+}
+
+// Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
+// `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
+// local
+// !caps: (!fs-ro !try)
+func xalDefaultWorkerCap() int64 {
+	r := xaTry(
+		func() any {
+			return readFile("/proc/meminfo")
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)))) {
+		return 4
+	} else {
+		txt := alAt(r, 1)
+		pos := stringFind(txt, "\nMemAvailable:", 0)
+		avail := func() any { if (pos < 0) { return -1 }; return xalParseMemKb(txt, alWrap((pos + 14)), alLen(txt), 0, nil) }()
+		cg := xalCgMemLimitKb()
+		eff := func() any { if ((cg >= 0) && ((avail < 0) || (cg < avail))) { return cg }; return avail }()
+		if (eff >= 16777216) {
+			return 12
+		} else {
+			return 4
+		}
+	}
+}
+
+// Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
+// `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+// !caps: (!fs-ro !try)
+func xalDefaultWorkers() int64 {
+	r := xaTry(
+		func() any {
+			return readFile("/proc/self/status")
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)))) {
+		return 4
+	} else {
+		txt := alAt(r, 1)
+		pos := stringFind(txt, "\nCpus_allowed:\t", 0)
+		if (pos < 0) {
+			return 4
+		} else {
+			ncpu := xalCountCpusMask(txt, alWrap((pos + 15)), alLen(txt), 0)
+			cap_2 := xalDefaultWorkerCap()
+			if (ncpu <= 0) {
+				return 4
+			} else if (ncpu > cap_2) {
+				return cap_2
+			} else {
+				return ncpu
+			}
+		}
+	}
+}
+
+// Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
+// local
+func xalDedupPaths(xs XalStrlist, seen XalStrset, acc XalStrlist) XalStrlist {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(xs)
+		if alHas(seen, p) {
+			return xalDedupPaths(alTail(xs), seen, acc)
+		} else {
+			return xalDedupPaths(alTail(xs), alPut(seen, p, true), alCons(p, acc))
+		}
+	}
+}
+
+// Zip unique paths `ps` with their `/usr/bin/stat` output lines `ls` into a path -> line map.
+// local
+func xalZipStatMap(ps XalStrlist, ls XalStrlist, acc map[string]string) map[string]string {
+	if ((ps == nil) || (ls == nil)) {
+		return acc
+	} else {
+		return xalZipStatMap(alTail(ps), alTail(ls), alPut(acc, alHead(ps), alHead(ls)))
+	}
+}
+
+// Reconstruct stat lines in exact `all-p` order from deduplicated map `smap` (nil if any lookup fails).
+// local
+func xalExpandStatLines(ps XalStrlist, smap map[string]string, acc XalStrlist) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		ln := smap[alHead(ps)]
+		if (ln == nil) {
+			return nil
+		} else {
+			return xalExpandStatLines(alTail(ps), smap, alCons(ln, acc))
+		}
+	}
+}
+
+// Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
 // Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
 // local
 // !caps: (!fs-ro !exec !try)
@@ -484,9 +729,9 @@ func xalPreflightLinuxFast(cdirClean string, cdirR string, rawKd string, kdirR s
 			return sysReaddir(cdirR)
 		},
 	)
-	badPfx := ((!(xalPathSymlinkHit(cdirR) == nil)) ||
+	badPfx := (((!(alEqual(cdirR, cdirClean))) && (!(xalPathSymlinkHit(cdirR) == nil))) ||
 		(!(xalPathSymlinkHit(rawKd) == nil)) ||
-		(!(xalPathSymlinkHit(kdirR) == nil)))
+		((!(alEqual(kdirR, rawKd))) && (!(xalPathSymlinkHit(kdirR) == nil))))
 	if (alTruthy(badPfx) || (!(alEq(alAt(rd, 0), alSym("ok"))))) {
 		return alSym("fallback"), nil, nil, nil, nil, nil
 	} else {
@@ -502,7 +747,9 @@ func xalPreflightLinuxFast(cdirClean string, cdirR string, rawKd string, kdirR s
 			hasC := (stringp(compR) && (alLen(compR) > 0))
 			core := func() any { if alTruthy(hasC) { return []any{cdirR, kdirR, kfR, odR, compR} }; return []any{cdirR, kdirR, kfR, odR} }()
 			allP := append(core, append(ancC, append(ancK, append(ancO, epaths))))
-			lines := xalStatLinuxBatched(allP, nil)
+			uniqP := xalDedupPaths(allP, map[any]any{}, nil)
+			ulines := xalStatLinuxBatched(uniqP, nil)
+			lines := func() any { if (ulines == nil) { return nil }; return xalExpandStatLines(allP, xalZipStatMap(uniqP, ulines, map[any]any{}), nil) }()
 			if (lines == nil) {
 				return alSym("fallback"), nil, nil, nil, nil, nil
 			} else {
@@ -1577,7 +1824,7 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 	} else {
 		return xalLetChain(
 			xalFailStaged(stageInfo),
-			(nw(func() any { if (workers <= 0) { return 4 }; return workers }()))(
+			(nw(func() any { if (workers <= 0) { return xalDefaultWorkers() }; return workers }()))(
 				tScan0(sysTimeNs()),
 				planPath(xalPathJoin(cacheDir, xalPlanFileNameFor(target))),
 				bindOk(calias(cerr), xalOutputCacheAlias(outElf, cacheDir, keyPath, planPath, stagingDir)),
@@ -2627,7 +2874,7 @@ func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits
 // Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildExtTargetManifest(target string, manifestPath string, outPath string, compiler []any, cacheDir string, wbPair XalIntpair, tTot0 int64) (any, any) {
-	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	nw := func() any { if (alHead(wbPair) <= 0) { return xalDefaultWorkers() }; return alHead(wbPair) }()
 	compKey := alAt(compiler, 1)
 	compilerLabel := alAt(compiler, 2)
 	keyPath := alVecGetOr(compiler, 5, nil)
@@ -3107,7 +3354,7 @@ func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, c
 // Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildLinuxDbgManifest(target string, manifestPath string, outElf string, compiler []any, cacheDir string, wbPair XalIntpair, tTot0 int64) any {
-	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	nw := func() any { if (alHead(wbPair) <= 0) { return xalDefaultWorkers() }; return alHead(wbPair) }()
 	bssSize := alTail(wbPair)
 	compilerLabel := alAt(compiler, 2)
 	keyPath := alVecGetOr(compiler, 5, nil)

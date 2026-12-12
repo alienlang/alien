@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 51 effectful]
 // effects: sys-exec=7
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -508,11 +508,229 @@ pub fn xal_ref_mod_entries_loop(ks: XalStrlist, mod_map: HashMap<String, String>
     }
 }
 
-/// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+/// Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
+// local
+fn xal_first_slash(s: String, i: i64, n: i64) -> i64 {
+    if (i >= n) {
+        -1
+    } else if (al_at(s, i) == 47) {
+        i
+    } else {
+        xal_first_slash(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
+// local
+fn xal_pre_add_mac_name(nm: String, acc: XalStrset) -> XalStrset {
+    let low = string_downcase(nm);
+    let n = low.len();
+    let a1 = map_put(acc, low, true);
+    let sf = xal_first_slash(low, 0, n);
+    let a2 = if ((sf > 0) && (al_wrap((sf + 1)) < n)) {
+        map_put(a1, (&low[al_wrap((sf + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
+    } else {
+        a1
+    };
+    let sl = xal_xif_last_slash(low, 0, n, -1);
+    if ((sl > 0) && (al_wrap((sl + 1)) < n) && (!(sl == sf))) {
+        map_put(a2, (&low[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
+    } else {
+        a2
+    }
+}
+
+/// Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`).
+// local
+fn xal_pre_add_mod_macs(mnm: String, macs: Val, acc: XalStrset) -> XalStrset {
+    if (!pairp(macs)) {
+        acc
+    } else {
+        let m = head(macs);
+        xal_pre_add_mod_macs(mnm, tail(macs), (if stringp(m) { xal_pre_add_mac_name(concat(mnm, "/", m), acc) } else { acc }))
+    }
+}
+
+/// Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`.
+// local
+fn xal_pre_collect_mods_macs(ms: Val, acc: XalStrset) -> XalStrset {
+    if (!pairp(ms)) {
+        acc
+    } else {
+        let e = head(ms);
+        let mnm = (if (pairp(e) && stringp(head(e))) { string_downcase(head(e)) } else { "" });
+        let macs = (if (pairp(e) && (xal_list_len(e) >= 5)) { nth(4, e) } else { None });
+        xal_pre_collect_mods_macs(tail(ms), (if ((mnm.len() > 0) && pairp(macs)) { xal_pre_add_mod_macs(mnm, macs, acc) } else { acc }))
+    }
+}
+
+/// Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+/// prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+/// or any unrecognized prelude form.
+// local
+fn xal_pre_hdr_scan(items: Val, hdr_rev: Val, mnames: XalStrset, has_items: bool) -> Val {
+    if items.is_none() {
+        if (al_truthy(&(has_items)) && (!hdr_rev.is_none())) {
+            vec![xal_format_sexp_lines(reverse(hdr_rev), None), mnames]
+        } else {
+            None
+        }
+    } else {
+        let it = head(items);
+        if (pairp(it) && symbolp(head(it))) {
+            let tag = string_downcase(head(it).to_string());
+            if ((tag == "xao-pre-types") && pairp(tail(it)) && tail(tail(it)).is_none()) {
+                xal_pre_hdr_scan(tail(items), cons(it, hdr_rev), mnames, has_items)
+            } else if ((tag == "xao-pre-mods") && pairp(tail(it)) && tail(tail(it)).is_none()) {
+                xal_pre_hdr_scan(tail(items), cons(it, hdr_rev), xal_pre_collect_mods_macs(head(tail(it)), mnames), has_items)
+            } else if ((tag == "xao-pre-item") &&
+                pairp(tail(it)) &&
+                pairp(tail(tail(it))) &&
+                tail(tail(tail(it))).is_none()) {
+                let fm = nth(2, it);
+                if (pairp(fm) && symbolp(head(fm)) && pairp(tail(fm)) && symbolp(nth(1, fm))) {
+                    let ft = string_downcase(head(fm).to_string());
+                    let fn_ = string_downcase((nth(1, fm)).to_string());
+                    if (ft == "defmacro") {
+                        xal_pre_hdr_scan(tail(items), hdr_rev, xal_pre_add_mac_name(fn_, mnames), true)
+                    } else if (((ft == "def") || (ft == "def-") || (ft == "defun")) &&
+                        (fn_.len() >= 6) &&
+                        al_truthy(&(string_eq_at(fn_, 0, "__xam_")))) {
+                        xal_pre_hdr_scan(tail(items), hdr_rev, mnames, true)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude.
+// local
+// !caps: !try
+fn xal_pre_hdr_info(pre_txt: String) -> Val {
+    let pr = xal_dup_parse(pre_txt);
+    if al_truthy(&(head(pr))) {
+        xal_pre_hdr_scan(tail(pr), None, HashMap::new(), None)
+    } else {
+        None
+    }
+}
+
+/// Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`.
+// local
+fn xal_tok_hits_mac_p(tok: String, tl: i64, mnames: XalStrset) -> bool {
+    if mnames.contains_key(tok) {
+        true
+    } else {
+        let sf = xal_first_slash(tok, 0, tl);
+        if (sf <= 0) {
+            None
+        } else {
+            if ((al_wrap((sf + 1)) < tl) &&
+                    mnames.contains_key((&tok[al_wrap((sf + 1))..tl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+                true
+            } else {
+                {
+                    let sl = xal_xif_last_slash(tok, 0, tl, -1);
+                    (
+                        (sl > sf) &&
+                        (
+                            (al_wrap((sl + 1)) < tl) &&
+                            mnames.contains_key((&tok[al_wrap((sl + 1))..tl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+/// (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+/// `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+/// never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+// local
+fn xal_unit_uses_pre_macros_loop(s: String, i: i64, n: i64, mnames: XalStrset, after_lp: bool, has_thr: bool, any_hit: bool) -> bool {
+    if (i >= n) {
+        (if al_truthy(&(has_thr)) { any_hit } else { None })
+    } else {
+        let c = al_at(s, i);
+        if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+            xal_unit_uses_pre_macros_loop(s, bytes_skip_ws(s, al_wrap((i + 1))), n, mnames, after_lp, has_thr, any_hit)
+        } else if (c < 32) {
+            true
+        } else if (c == 59) {
+            xal_unit_uses_pre_macros_loop(s, xal_mac_skip_cmt(s, al_wrap((i + 1)), n), n, mnames, after_lp, has_thr, any_hit)
+        } else if (c == 34) {
+            xal_unit_uses_pre_macros_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, mnames, None, has_thr, any_hit)
+        } else if ((c == 35) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 124)) {
+            true
+        } else if ((c == 124) || (c == 92)) {
+            true
+        } else if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) {
+            xal_unit_uses_pre_macros_loop(s, al_wrap((i + 2)), n, mnames, None, has_thr, any_hit)
+        } else if (c == 40) {
+            xal_unit_uses_pre_macros_loop(s, al_wrap((i + 1)), n, mnames, true, has_thr, any_hit)
+        } else if al_truthy(&(xal_prescan_delim_p(c))) {
+            xal_unit_uses_pre_macros_loop(s, al_wrap((i + 1)), n, mnames, None, has_thr, any_hit)
+        } else {
+            let e = xal_prescan_atom_end(s, i, n);
+            if ((e < n) &&
+                ((al_at(s, e) == 124) ||
+                    (al_at(s, e) == 92) ||
+                    ((al_at(s, e) < 32) && (!((al_at(s, e) == 9) || (al_at(s, e) == 10) || (al_at(s, e) == 13)))))) {
+                true
+            } else {
+                let tok = string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let tl = tok.len();
+                let mhit = xal_tok_hits_mac_p(tok, tl, mnames);
+                if ((tok == "defmacro") || (tok == "macroexpand")) {
+                    true
+                } else if (al_truthy(&(after_lp)) && ((tok == "load") || (tok == "include") || (tok == "require"))) {
+                    true
+                } else if ((tl >= 6) && al_truthy(&(string_eq_at(tok, 0, "__xam_")))) {
+                    true
+                } else if (al_truthy(&(mhit)) && (al_truthy(&(after_lp)) || al_truthy(&(has_thr)))) {
+                    true
+                } else if (al_truthy(&(after_lp)) && ((tok == "->>") || (tok == "progn"))) {
+                    if al_truthy(&(any_hit)) {
+                        true
+                    } else {
+                        xal_unit_uses_pre_macros_loop(s, e, n, mnames, None, true, None)
+                    }
+                } else {
+                    xal_unit_uses_pre_macros_loop(s, e, n, mnames, None, has_thr, (if al_truthy(&(any_hit)) { any_hit } else { mhit }))
+                }
+            }
+        }
+    }
+}
+
+/// Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true).
+// local
+fn xal_unit_uses_pre_macros_p(src: Val, mnames: Val) -> bool {
+    if (mnames.is_none() || src.is_none()) {
+        true
+    } else {
+        let n = src.len();
+        xal_unit_uses_pre_macros_loop(src, xal_skip_shebang(src, n), n, mnames, None, None, None)
+    }
+}
+
+/// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+/// header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
 // !caps: (!fs-ro !try)
-pub fn xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset: Val, pre_path: String, pre_sha: String, pre_parts: Vec<Val>, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: Vec<Val>) -> Val {
+pub fn xal_xme_collect_loop_ex(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset: Val, pre_path: String, pre_sha: String, pre_parts: Vec<Val>, hdr_ctx: Val, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: Vec<Val>, need_hdr: bool) -> Val {
     if fstats.is_none() {
-        (reverse(jobs_rev), reverse(entries_rev))
+        (reverse(jobs_rev), reverse(entries_rev), need_hdr)
     } else {
         let fs = head(fstats);
         let idx = al_at(fs, 0);
@@ -522,10 +740,14 @@ pub fn xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalS
         let src_sha = head(src_shas);
         let src = head(srcs);
         if (!(al_truthy(&(xal_unit_needs_mexp_p(src, pmset))))) {
-            xal_xme_collect_loop(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, cons(cons(None, fs), entries_rev))
+            xal_xme_collect_loop_ex(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, cons(cons(None, fs), entries_rev), need_hdr)
         } else {
             let (u_types_sha, u_mods_sha) = xal_unit_narrow_pre_shas(src, pre_parts);
-            let xp = xal_xme_path_narrow(cache_dir, comp_key, idx, src_sha, u_types_sha, al_at(pre_parts, 3), u_mods_sha);
+            let use_hdr = ((!hdr_ctx.is_none()) && (!(al_truthy(&(xal_unit_uses_pre_macros_p(src, al_at(hdr_ctx, 2)))))));
+            let eff_mac_sha = (if al_truthy(&(use_hdr)) { "nomac" } else { al_at(pre_parts, 3) });
+            let eff_pre_path = (if al_truthy(&(use_hdr)) { al_at(hdr_ctx, 0) } else { pre_path });
+            let eff_pre_sha = (if al_truthy(&(use_hdr)) { al_at(hdr_ctx, 1) } else { pre_sha });
+            let xp = xal_xme_path_narrow(cache_dir, comp_key, idx, src_sha, u_types_sha, eff_mac_sha, u_mods_sha);
             let need = ((!queued.contains_key(xp)) && (!(al_truthy(&(xal_authentic_p(secret, xp))))));
             let queued2 = (if al_truthy(&(need)) { map_put(queued, xp, true) } else { queued });
             let jobs2 = if al_truthy(&(need)) {
@@ -534,8 +756,8 @@ pub fn xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalS
                         sym("mexp"),
                         compiler_bin,
                         p,
-                        pre_path,
-                        vec![cache_dir, idx, h16, src_sha, pre_sha, comp_key],
+                        eff_pre_path,
+                        vec![cache_dir, idx, h16, src_sha, eff_pre_sha, comp_key],
                         xp,
                         sz,
                         secret
@@ -545,9 +767,20 @@ pub fn xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalS
             } else {
                 jobs_rev
             };
-            xal_xme_collect_loop(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(cons(true, xp), entries_rev))
+            xal_xme_collect_loop_ex(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(cons(true, xp), entries_rev), if al_truthy(&(need_hdr)) {
+                need_hdr
+            } else {
+                (if al_truthy(&(need)) { use_hdr } else { None })
+            })
         }
     }
+}
+
+/// Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
+// !caps: (!fs-ro !try)
+pub fn xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset: Val, pre_path: String, pre_sha: String, pre_parts: Vec<Val>, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: Vec<Val>) -> Val {
+    let (jobs, entries, _nh) = xal_xme_collect_loop_ex(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, None, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, entries_rev, None);
+    (jobs, entries)
 }
 
 /// Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
@@ -1718,16 +1951,52 @@ pub fn xal_macro_fstats_from_prelude(pre_txt: String, user_paths: XalStrlist, fs
         } else {
             let pmset = xal_prelude_macro_names(pre_txt);
             let pre_parts = xal_split_prelude(pre_txt, pre_sha);
-            let (jobs, entries) = xal_xme_collect_loop(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, HashMap::new(), None, None);
-            let jerr = xal_run_compile_jobs(jobs, nw);
-            if al_truthy(&(jerr)) {
-                (None, None, "", HashMap::new(), HashMap::new(), jerr)
+            let hinfo = xal_pre_hdr_info(pre_txt);
+            let hdr_ctx = if hinfo.is_none() {
+                None
             } else {
-                let (eff_paths, eff_fstats, xme_m, xme_i, lerr) = xal_xme_load_fstats(entries, secret, 0, None, None, HashMap::new(), HashMap::new());
-                if al_truthy(&(lerr)) {
-                    (None, None, "", HashMap::new(), HashMap::new(), lerr)
+                {
+                    let htxt = al_at(hinfo, 0);
+                    let hsha = xal_sha256_multi_hex(vec![comp_key, "xmac2", htxt]);
+                    let hpath = xal_path_join(cache_dir, concat("xmp_", hsha, ".xmp"));
+                    vec![hpath, hsha, al_at(hinfo, 1), htxt]
+                }
+            };
+            let (jobs, entries, need_hdr) = xal_xme_collect_loop_ex(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, HashMap::new(), None, None, None);
+            let hres = if (al_truthy(&(need_hdr)) && (!hdr_ctx.is_none())) {
+                {
+                    let hpath = al_at(hdr_ctx, 0);
+                    let htxt = al_at(hdr_ctx, 3);
+                    let ex_h = xal_read_authentic(secret, hpath);
+                    if ((!ex_h.is_none()) && (ex_h == htxt)) {
+                        vec![sym("ok"), true]
+                    } else {
+                        xa_try(
+                            (|| {
+                                xal_atomic_write_auth_ts(secret, htxt, hpath, 420, "xmh", ts)
+                            })
+                        )
+                    }
+                }
+            } else {
+                vec![sym("ok"), true]
+            };
+            if ((!(al_eq(al_at(hres, 0), sym("ok")))) || (!(al_truthy(&(al_at(hres, 1)))))) {
+                if al_truthy(&(hdr_ctx)) {
+                    xal_cleanup_atomic_tmps(al_at(hdr_ctx, 0), "xmh", ts);
+                }
+                (None, None, "", HashMap::new(), HashMap::new(), "Failed writing header-only macro prelude cache")
+            } else {
+                let jerr = xal_run_compile_jobs(jobs, nw);
+                if al_truthy(&(jerr)) {
+                    (None, None, "", HashMap::new(), HashMap::new(), jerr)
                 } else {
-                    (eff_paths, eff_fstats, pre_txt, xme_m, xme_i, None)
+                    let (eff_paths, eff_fstats, xme_m, xme_i, lerr) = xal_xme_load_fstats(entries, secret, 0, None, None, HashMap::new(), HashMap::new());
+                    if al_truthy(&(lerr)) {
+                        (None, None, "", HashMap::new(), HashMap::new(), lerr)
+                    } else {
+                        (eff_paths, eff_fstats, pre_txt, xme_m, xme_i, None)
+                    }
                 }
             }
         }

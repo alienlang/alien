@@ -105,10 +105,10 @@ function xalTcGetPrefix(cur: string): string {
   }
 }
 
-/** Construct the default CLI options vector expected by xal-parse-cli. */
+/** Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers). */
 // local
 function xalDefaultCliOpts(): readonly unknown[] {
-  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null, "", null, "", "", ""];
+  return ["", "", "", "", 0n, 180224n, null, null, "x86_64-linux", "", null, "", null, "", "", ""];
 }
 
 /** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode. */
