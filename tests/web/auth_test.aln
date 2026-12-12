@@ -446,7 +446,20 @@
                (match (mw/jwt-profile-verify prof bad-sur 1500) ((res/Err _) t) (_ nil))
                (match (mw/jwt-profile-verify prof ok-utf8 1500)
                  ((res/Ok sub-v) (equal sub-v (cat "u" (bytes-byte 195) (bytes-byte 169))))
-                 (_ nil))))))))
+                 (_ nil)))))
+      ;; Direct make-csrfcfg with mixed-case header name must match lowercase incoming request headers.
+      (chk "csrf-middleware-mixed-case-cfg-header"
+        (let* ((ctok (match (auth/csrf-token-make secret "sess-mc" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ "")))
+               (cfg (auth/make-csrfcfg secret "csrf" "X-CSRF-Token" "https://app.example"))
+               (wrap (auth/csrf-middleware cfg (lambda ((_r wt/WebReq)) -> (? str) "sess-mc")))
+               (handler (funcall wrap (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok"))))
+               (req (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "app.example"
+                      (list (cons "origin" "https://app.example")
+                            (cons "cookie" (cat "csrf=" ctok))
+                            (cons "x-csrf-token" ctok))
+                      (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "r-mc"))
+               (env (wt/make-reqenv 1500 1500000 "" nil "" "")))
+          (fx= (wt/webresp-status (funcall handler req env)) 200))))))
 
 ;; Run all web.auth tests.
 (def main () -> i64
