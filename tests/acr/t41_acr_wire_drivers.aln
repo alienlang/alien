@@ -1576,10 +1576,55 @@
      (pg/pg-close conn)))
   t)
 
+;; Wrap RespVal v inside depth nested single-element RespArray/RespMap/RespSet layers for O(1)-stack testing.
+(def- wrap-resp-nested ((v redis/RespVal) (depth i64)) -> redis/RespVal
+  (if (fx<= depth 0)
+    v
+    (let ((m (fxmod depth 3)))
+      (wrap-resp-nested
+        (cond
+          ((fx= m 0) (redis/RespArray (list v)))
+          ((fx= m 1) (redis/RespMap (list (cons (redis/RespInt depth) v))))
+          (t (redis/RespSet (list v))))
+        (fx- depth 1)))))
+
+;; Build a depth-nested RESP3 attribute chain `|1\r\n+k\r\n+v\r\n...|0\r\n+OK\r\n` for O(1)-stack decode testing.
+(def- build-resp-attrs ((depth i64) (acc (list str))) -> str
+  (if (fx<= depth 0)
+    (bytes-concat (reverse (cons "+OK\r\n" acc)))
+    (build-resp-attrs (fx- depth 1) (cons "|1\r\n+k\r\n+v\r\n" acc))))
+
+;; Verify O(1)-stack RESP3 encode/decode at exact max depth 64 (Array/Map/Set/Push/Attr) and rejection at 65.
+(def- test-redis-o1-stack-nesting () -> bool
+  (let* ((deep64 (wrap-resp-nested (redis/RespBulk "leaf64") 64))
+         (deep65 (wrap-resp-nested (redis/RespBulk "leaf65") 65))
+         (empty64 (wrap-resp-nested (redis/RespArray nil) 64))
+         (attr64 (build-resp-attrs 64 nil))
+         (attr65 (build-resp-attrs 65 nil)))
+    (match (redis/resp-encode deep64)
+      ((Err e) (check (cat "redis O(1) encode depth 64: " e) nil))
+      ((Ok wire)
+       (match (redis/resp-decode wire)
+         ((Err e) (check (cat "redis O(1) decode depth 64: " e) nil))
+         ((Ok v) (check "redis O(1) roundtrip depth 64 mixed Array/Map/Set" (equal v deep64))))))
+    (check "redis O(1) encode rejects depth 65" (is-err (redis/resp-encode deep65)))
+    (match (redis/resp-encode empty64)
+      ((Err e) (check (cat "redis O(1) encode empty array at depth 64: " e) nil))
+      ((Ok wire)
+       (match (redis/resp-decode wire)
+         ((Err e) (check (cat "redis O(1) decode empty array at depth 64: " e) nil))
+         ((Ok v) (check "redis O(1) roundtrip empty array at depth 64" (equal v empty64))))))
+    (match (redis/resp-decode attr64)
+      ((Ok (redis/RespSimple s)) (check "redis O(1) decode 64 nested attributes" (equal s "OK")))
+      (_ (check "redis O(1) decode 64 nested attributes" nil)))
+    (check "redis O(1) decode rejects 65 nested attributes" (is-err (redis/resp-decode attr65)))
+    t))
+
 ;; Entry point: run Protobuf/gRPC, Redis RESP3, and PostgreSQL v3.0 test suites.
 (def xa-cli-main () -> i64 (!io !actors)
   (test-proto-and-grpc)
   (test-redis)
+  (test-redis-o1-stack-nesting)
   (test-postgres)
   (print "PASS t41_acr_wire_drivers: proto_grpc=ok redis_resp3_pool=ok pg_v3_md5=ok fuzz=ok")
   0)

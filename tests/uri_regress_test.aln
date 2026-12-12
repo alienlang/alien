@@ -68,16 +68,28 @@
 (def- rep-uri-s ((unit str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-uri-s unit (fx- n 1) (strbuf-push-str! sb unit))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on dot-segment resolution, percent-encoded query, and RFC 6570 expansion.
+;; Build a 63-scalar label of distinct non-ASCII Unicode code points (U+00E0..U+011E) to exercise O(1)-stack puny-matches.
+(def- mk-distinct-utf8-label ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((cp (fx+ 224 i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+      (mk-distinct-utf8-label (fx+ i 1) n (strbuf-push-byte! s1 (fxor 128 (fxand cp 63)))))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on dot-segment resolution, percent-encoded query, RFC 6570, and Punycode.
 (def- wasm-stack-uri () -> bool
   (let* ((dot-ref (rep-uri-s "a/../b/" 2000 (strbuf-new 16384)))
          (q-src (rep-uri-s "%61=1&" 4000 (strbuf-new 32768)))
          (tpl-w (rep-uri-s "{a}" 3000 (strbuf-new 12000)))
-         (tpl-p (rep-uri-s "%20" 5000 (strbuf-new 16384))))
+         (tpl-p (rep-uri-s "%20" 5000 (strbuf-new 16384)))
+         (u63 (mk-distinct-utf8-label 0 63 (strbuf-new 128))))
     (and (match (u/uri-resolve "https://example.com/root/" dot-ref) ((r/Ok s) (fx> (len s) 4000)) ((r/Err _) nil))
          (match (u/uri-query-parse q-src 'rfc3986) ((r/Ok ps) (fx= (len ps) 4000)) ((r/Err _) nil))
          (match (expand tpl-w (map "a" "x")) ((r/Ok s) (fx= (len s) 3000)) ((r/Err _) nil))
-         (match (expand tpl-p (map)) ((r/Ok s) (fx= (len s) 15000)) ((r/Err _) nil)))))
+         (match (expand tpl-p (map)) ((r/Ok s) (fx= (len s) 15000)) ((r/Err _) nil))
+         (match (u/punycode-encode u63)
+           ((r/Ok enc) (match (u/punycode-decode enc) ((r/Ok dec) (equal dec u63)) ((r/Err _) nil)))
+           ((r/Err _) nil)))))
 
 ;; Verify uri-resolve and uri-resolve-span-into! agree on single/multi /./, trailing /., rare punctuation, and short tails.
 (def- span-resolve-cases? ((base str) (cases (list (pair str str)))) -> bool
