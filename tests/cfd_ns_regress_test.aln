@@ -73,7 +73,13 @@
              (same-plane? (n/nsstate-u a) (n/nsstate-u b)) (same-plane? (n/nsstate-v a) (n/nsstate-v b)))
       t (error "reseed reused a stale pressure impulse"))))
 
+;; Verifies 4,000-step split Red-Black cfd-ns-run runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def wasm-multistep-rb () -> bool
+  (let* ((s (ok (n/cfd-ns-init 4 4 1.0 0.16 0.1 0.0 0.0 (n/Lid 0.4) (n/Upwind) (c/cfd-limits))))
+         (done (ok (n/cfd-ns-run s 4000))))
+    (certified done)))
+
 ;; Run every regression under the same zero-capability compiler and runtime matrix.
 (def main () -> str
-  (if (and (lid-zero) (forced-seed) (divergent-seed) (open-sixteen) (open-eight) (lid-four) (cold-reseed))
+  (if (and (lid-zero) (forced-seed) (divergent-seed) (open-sixteen) (open-eight) (lid-four) (cold-reseed) (wasm-multistep-rb))
     "CFD_NS_REGRESS_OK 7 cases" (error "MAC regression")))

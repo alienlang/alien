@@ -126,15 +126,19 @@
       (if pass (trials (fx+ k 1) lo hi x (if accept (fx+ ok 1) ok) (if accept bad (fx+ bad 1)))
         (cat "GOPT_EDGE_FAILED case=" (str j) " trial=" (str k))))))
 
-;; Verify 4,000-eval DIRECT runs in O(1) stack (Wasm32 --wasm-no-tail-call) and CMA-ES survives subnormal scales.
+;; Verify 4,000-eval DIRECT and CMA-ES run in O(1) stack (Wasm32 --wasm-no-tail-call) and CMA-ES survives subnormal scales.
 (def- wasm-and-scale-regress? () -> bool
   (let* ((lim (g/gopt-default-limits))
          (lo6 (f64-vec-make 6 -5.0)) (hi6 (f64-vec-make 6 5.0))
          (r-dir (d/gopt-direct-solve sphere lo6 hi6 'direct 1.0e-4 4000 5000 lim))
          (lo2 (f64-vec-make 2 -1.0e-155)) (hi2 (f64-vec-make 2 1.0e-155))
          (x2 (f64-vec-make 2 0.0))
-         (r-cma (c/gopt-cmaes-solve sphere x2 lo2 hi2 1.0e-156 7 60 0.0 t 'clip 'none 0 lim)))
-    (and (r/ok-p r-dir) (r/ok-p r-cma))))
+         (r-cma (c/gopt-cmaes-solve sphere x2 lo2 hi2 1.0e-156 7 60 0.0 t 'clip 'none 0 lim))
+         (lo2b (f64-vec-make 2 -5.0)) (hi2b (f64-vec-make 2 5.0))
+         (x2b (f64-vec-from-list (list 3.0 -2.0)))
+         (r-cma4k (c/gopt-cmaes-solve sphere x2b lo2b hi2b 1.0 42 4000 0.0 nil 'clip 'none 0 lim)))
+    (and (r/ok-p r-dir) (r/ok-p r-cma)
+         (match r-cma4k ((r/Ok ans) (f64< (at ans 1) 1.0e-10)) ((r/Err _) nil)))))
 
 ;; Default and small-heap binaries run the same corpus without try or exception recovery.
 (def main () -> str
