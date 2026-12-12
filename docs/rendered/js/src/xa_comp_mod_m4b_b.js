@@ -3147,10 +3147,14 @@ function xaAirPwfPtwApplyCargs(fns, esc, cam, acc) {
     const ok = (
       (nb >= 1n)
         ? (
-          al_truthy(xaAirPwfPtwNoSelfCallP(blks, 0n, nb, nm))
+          (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final"))))
             ? (
-              al_bool((!xaAirFnBlkidx(fn).has("ptwc_pre0"))) &&
-              al_bool((!al_truthy(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))))))
+              al_truthy(xaAirPwfPtwNoSelfCallP(blks, 0n, nb, nm))
+                ? (
+                  al_bool((!xaAirFnBlkidx(fn).has("ptwc_pre0"))) &&
+                  al_bool((!al_truthy(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))))))
+                )
+                : null
             )
             : null
         )

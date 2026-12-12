@@ -3041,10 +3041,14 @@ def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, acc):
         ok = (
             (
                 (
-                    al_bool((not ("ptwc_pre0" in xa_air_fn_blkidx(fn)))) and
-                    al_bool((not al_truthy(xa_air_pwf_ptw_has_ptwc_p(map_keys(xa_air_fn_valtbl(fn))))))
+                    (
+                        al_bool((not ("ptwc_pre0" in xa_air_fn_blkidx(fn)))) and
+                        al_bool((not al_truthy(xa_air_pwf_ptw_has_ptwc_p(map_keys(xa_air_fn_valtbl(fn))))))
+                    )
+                    if al_truthy(xa_air_pwf_ptw_no_self_call_p(blks, 0, nb, nm))
+                    else None
                 )
-                if al_truthy(xa_air_pwf_ptw_no_self_call_p(blks, 0, nb, nm))
+                if (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final")))
                 else None
             )
             if (nb >= 1)
