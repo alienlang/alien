@@ -3531,7 +3531,7 @@ private fun xaAirR1PushPinned(v: List<Any?>, i: Long, n: Long, acc: Any?): Any? 
     }
 }
 
-private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, coldM: Any?, um: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, kept: Any?, chg: Any?): Any? {
+private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, coldM: Any?, um: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, kept: Any?, chg: Any?): Any? {
     if (i < 0L) {
         return listOf(xaAirListToVec(kept), taken, sinkM, csubM, chg)
     } else {
@@ -3542,6 +3542,7 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
         val tgts = if (dn == null) null else um[dn]
         val can = (pairp(tgts) &&
             !(tgts == "many") &&
+            !csubM.containsKey(b) &&
             xaAirR1PureSinkOpP(op) != null &&
             (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != null)
         when {
@@ -3549,6 +3550,7 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
                 tgts.second == null &&
                 !(tgts.first == b) &&
                 coldM.containsKey(tgts.first) &&
+                !csubM.containsKey(tgts.first) &&
                 !((xaAirR1BlkPinnedUsesP(blocks, tgts.first, dn)) != null)) -> {
                 val t0 = tgts.first
                 return xaAirR1SinkScanBlk(
@@ -3562,6 +3564,7 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
                     taken,
                     (sinkM + (t0 to Pair(ins, sinkM[t0]))),
                     csubM,
+                    sunkFrom,
                     kept,
                     true
                 )
@@ -3573,6 +3576,12 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
                 !(cadr(tgts) == b) &&
                 coldM.containsKey(tgts.first) &&
                 coldM.containsKey(cadr(tgts)) &&
+                !sunkFrom.containsKey(tgts.first) &&
+                !sunkFrom.containsKey(cadr(tgts)) &&
+                !sinkM.containsKey(tgts.first) &&
+                !sinkM.containsKey(cadr(tgts)) &&
+                !csubM.containsKey(tgts.first) &&
+                !csubM.containsKey(cadr(tgts)) &&
                 !((xaAirR1BlkPinnedUsesP(blocks, tgts.first, dn)) != null) &&
                 !((xaAirR1BlkPinnedUsesP(blocks, cadr(tgts), dn)) != null)) -> {
                 val t0 = tgts.first
@@ -3601,6 +3610,7 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
                     (taken + (dn2 to true)),
                     sm2,
                     cs1,
+                    sunkFrom,
                     kept,
                     true
                 )
@@ -3617,6 +3627,7 @@ private fun xaAirR1SinkScanBlk(blocks: List<Any?>, insts: List<Any?>, i: Long, b
                     taken,
                     sinkM,
                     csubM,
+                    sunkFrom,
                     Pair(ins, kept),
                     chg
                 )
@@ -3634,15 +3645,16 @@ private fun xaAirR1ColdSet(blocks: List<Any?>, b: Long, nb: Long, m: Any?): Any?
     }
 }
 
-private fun xaAirR1SinkBlks(blocks: List<Any?>, b: Long, nb: Long, coldM: Any?, um: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, edits: Any?, chg: Any?): Any? {
+private fun xaAirR1SinkBlks(blocks: List<Any?>, rrpo: Any?, coldM: Any?, um: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, edits: Any?, chg: Any?): Any? {
     when {
-        b >= nb -> {
+        rrpo == null -> {
             return listOf(edits, sinkM, csubM, chg)
         }
-        coldM.containsKey(b) -> {
-            return xaAirR1SinkBlks(blocks, b + 1L, nb, coldM, um, vt, taken, sinkM, csubM, edits, chg)
+        coldM.containsKey(rrpo.first) -> {
+            return xaAirR1SinkBlks(blocks, rrpo.second, coldM, um, vt, taken, sinkM, csubM, sunkFrom, edits, chg)
         }
         else -> {
+            val b = rrpo.first
             val blk = blocks[b.toInt()]
             val insts = xaAirBlkInsts(blk)
             val r = xaAirR1SinkScanBlk(
@@ -3656,11 +3668,13 @@ private fun xaAirR1SinkBlks(blocks: List<Any?>, b: Long, nb: Long, coldM: Any?, 
                 taken,
                 sinkM,
                 csubM,
+                sunkFrom,
                 null,
                 null
             )
+            val bchg = nth(4L, r)
             val ed1 = run {
-                if ((nth(4L, r)) != null) {
+                if (bchg != null) {
                     (edits + (b to xaAirMkBlk(
                         b,
                         xaAirBlkName(blk),
@@ -3675,16 +3689,16 @@ private fun xaAirR1SinkBlks(blocks: List<Any?>, b: Long, nb: Long, coldM: Any?, 
             }
             return xaAirR1SinkBlks(
                 blocks,
-                b + 1L,
-                nb,
+                rrpo.second,
                 coldM,
                 um,
                 vt,
                 nth(1L, r),
                 nth(2L, r),
                 nth(3L, r),
+                if (bchg != null) (sunkFrom + (b to true)) else sunkFrom,
                 ed1,
-                (chg != null || (nth(4L, r)) != null)
+                (chg != null || bchg != null)
             )
         }
     }
@@ -3758,27 +3772,33 @@ private fun xaAirOptR1SinkOnce(fn: Any?): Any? {
     if (coldM.size == 0L) {
         return fn
     } else {
-        val um = xaAirR1UsesBlks(blocks, 0L, nb, emptyMap())
-        val r = xaAirR1SinkBlks(
-            blocks,
-            0L,
-            nb,
-            coldM,
-            um,
-            vt,
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            null
-        )
-        if (!((nth(3L, r)) != null)) {
+        val pri = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+        val rpo = nth(1L, pri)
+        if (!(xaListLen(rpo) == nb)) {
             return fn
         } else {
-            return xaAirOptRebuildFn(
-                fn,
-                xaAirR1SinkApply(blocks, 0L, nb, nth(0L, r), nth(1L, r), nth(2L, r), null)
+            val um = xaAirR1UsesBlks(blocks, 0L, nb, emptyMap())
+            val r = xaAirR1SinkBlks(
+                blocks,
+                reverse(rpo),
+                coldM,
+                um,
+                vt,
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                null
             )
+            if (!((nth(3L, r)) != null)) {
+                return fn
+            } else {
+                return xaAirOptRebuildFn(
+                    fn,
+                    xaAirR1SinkApply(blocks, 0L, nb, nth(0L, r), nth(1L, r), nth(2L, r), null)
+                )
+            }
         }
     }
 }

@@ -1881,7 +1881,7 @@ func xaAirOptPwfFnRo(_ fn: Any?, _ roFns: Any?) -> Any? {
         }
     }())
     let nm = String(xaAirFnName(res))
-    if (xaAirOptLoopEnabledP(res) != nil && nm == xaAirOptKdBaseNm(nm)) {
+    if (xaAirOptLoopEnabledP(res) != nil && nm == xaAirOptKdPwfOwner(res, nm)) {
         return xaAirOptLShlFactorFn(res)
     } else {
         return res
@@ -4744,11 +4744,16 @@ func xaAirOptKdCollectSeeds(_ fns: Any?, _ data: Any?) -> Any? {
     }
 }
 
-/// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
-private func xaAirOptKdBaseNm(_ nm: Any?) -> Any? {
+/// Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
+private func xaAirOptKdPwfOwner(_ fn: Any?, _ nm: Any?) -> Any? {
     let n = Int64(nm.count)
     if (n > 5 && (stringEqAt(nm, n - 5, "__pwf")) != nil) {
-        return substring(nm, 0, n - 5)
+        let base = substring(nm, 0, n - 5)
+        if xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner") == (true, base) {
+            return base
+        } else {
+            return nm
+        }
     } else {
         return nm
     }
@@ -4760,7 +4765,7 @@ func xaAirOptKdApplyOne(_ fn: Any?, _ kdCtx: Any?) -> Any? {
         return fn
     } else {
         let nm = String(xaAirFnName(fn))
-        let bnm = xaAirOptKdBaseNm(nm)
+        let bnm = xaAirOptKdPwfOwner(fn, nm)
         let okEsc = (!(kdCtx.0.index(forKey: nm) != nil) && !(kdCtx.0.index(forKey: bnm) != nil))
         let okMl = (okEsc != nil && xaAirOptKdModLocalOkP(fn) != nil)
         let fn1 = ({
@@ -4782,7 +4787,7 @@ func xaAirOptKdApplyOne(_ fn: Any?, _ kdCtx: Any?) -> Any? {
                 }
             }
         }())
-        let hr = ((okEsc != nil && (okMl != nil || !(nm == bnm))) ? kdCtx.0["__hrel_ipa__"] : nil)
+        let hr = (okMl != nil ? kdCtx.0["__hrel_ipa__"] : nil)
         if hr == nil {
             return fn1
         } else {

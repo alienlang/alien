@@ -6561,7 +6561,7 @@ xa_air_opt_sf_w60_p(W, Blocks, Valtbl) ->
 
 %% True when `val (fix)` var `q` is provably in `[-2^58, 2^58 - 1]` (via `(range)` fact or join of `l.fix.word(w60)` edges).
 % local
-xa_air_opt_sf_vfix60_p(Q, Blocks, Nb, Valtbl) ->
+xa_air_opt_sf_vfix60_p(Q, Blocks, Nb, Valtbl, InstTgts) ->
     Rg = xa_air_opt_kb_param_rng(xa_air_v_val_facts(Q, Valtbl)),
     case ((is_list(Rg) andalso Rg =/= []) andalso
         (al_car(Rg) >= -288230376151711744) andalso
@@ -6589,9 +6589,18 @@ xa_air_opt_sf_vfix60_p(Q, Blocks, Nb, Valtbl) ->
                     end;
                     false -> case (al_nth(0, St) > 0) of
                         true -> Blk = al_at(Blocks, al_nth(0, St)),
-                        Pos = xa_air_opt_sf_param_pos(xa_air_blk_params(Blk), Q, 0),
+                        Bn = al_str(xa_air_blk_name(Blk)),
+                        Bad = case xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler") of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                maps:is_key(Bn, InstTgts)
+                        end,
+                        Pos = case al_truthy(Bad) of
+                            true -> -1;
+                            false -> xa_air_opt_sf_param_pos(xa_air_blk_params(Blk), Q, 0)
+                        end,
                         Eds = case (Pos >= 0) of
-                            true -> xa_air_uiv2_edges(Blocks, 0, Nb, al_str(xa_air_blk_name(Blk)), Pos, nil);
+                            true -> xa_air_uiv2_edges(Blocks, 0, Nb, Bn, Pos, nil);
                             false -> nil
                         end,
                         case (is_list(Eds) andalso Eds =/= []) of
@@ -6678,26 +6687,26 @@ xa_air_opt_sf_vfix60_eds_ok(Eds, Q, Blocks, Valtbl) ->
 
 %% Check whether every incoming edge arg to `(bn, pos)` (ignoring self-id `pn`) is `fit61` (`mode=0`) or `fit60` (`mode=1`).
 % local
-% -spec xa_air_opt_sf_bp_fit_p(any(), integer(), any(), list(), integer(), any(), integer()) -> any().
-xa_air_opt_sf_bp_fit_p(Bn, Pos, Pn, Blocks, Nb, Valtbl, Mode) ->
+% -spec xa_air_opt_sf_bp_fit_p(any(), integer(), any(), list(), integer(), any(), any(), integer()) -> any().
+xa_air_opt_sf_bp_fit_p(Bn, Pos, Pn, Blocks, Nb, Valtbl, InstTgts, Mode) ->
     Eds = xa_air_uiv2_edges(Blocks, 0, Nb, Bn, Pos, nil),
     case (is_list(Eds) andalso Eds =/= []) of
         true ->
-            xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode);
+            xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, InstTgts, Mode);
         false -> nil
     end.
 
 %% Verifies every non-self incoming edge of an `i64` block param satisfies `fit61` (`mode=0`) or `fit60` (`mode=1`).
 % local
-% -spec xa_air_opt_sf_bp_eds_ok(any(), any(), any(), integer(), any(), integer()) -> any().
-xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode) ->
+% -spec xa_air_opt_sf_bp_eds_ok(any(), any(), any(), integer(), any(), any(), integer()) -> any().
+xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, InstTgts, Mode) ->
     case (Eds =:= nil orelse Eds =:= []) of
         true -> true;
         false ->
             A = al_cdr(al_car(Eds)),
             Tg = xa_air_v_op_tag(A),
             case ((Tg =:= var) andalso (xa_air_v_op_arg1(A) =:= Pn)) of
-                true -> xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, Mode);
+                true -> xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, InstTgts, Mode);
                 false -> case (Tg =:= 'imm-i') of
                     true -> K = xa_air_v_op_arg1(A),
                     case al_truthy(xa_air_opt_kb_word_p(K)) of
@@ -6707,7 +6716,7 @@ xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode) ->
                                 false -> ((K >= -288230376151711744) andalso (K =< 288230376151711743))
                             end) of
                                 true ->
-                                    xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, Mode);
+                                    xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, InstTgts, Mode);
                                 false -> nil
                             end;
                         false -> nil
@@ -6767,7 +6776,7 @@ xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode) ->
                                                                                             true ->
                                                                                                 case (xa_air_v_op_tag(al_car(A2)) =:= var) of
                                                                                                     true ->
-                                                                                                        xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(al_car(A2)), Blocks, Nb, Valtbl);
+                                                                                                        xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(al_car(A2)), Blocks, Nb, Valtbl, InstTgts);
                                                                                                     false -> nil
                                                                                                 end;
                                                                                             false -> nil
@@ -6806,7 +6815,7 @@ xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode) ->
                         end,
                         case al_truthy(Ok) of
                             true ->
-                                xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, Mode);
+                                xa_air_opt_sf_bp_eds_ok(al_cdr(Eds), Pn, Blocks, Nb, Valtbl, InstTgts, Mode);
                             false -> nil
                         end;
                         false -> nil
@@ -6817,8 +6826,8 @@ xa_air_opt_sf_bp_eds_ok(Eds, Pn, Blocks, Nb, Valtbl, Mode) ->
 
 %% Seed `fit61-m` and `fit60-m` for `i64` block params of block `blk`.
 % local
-% -spec xa_air_opt_sf_seed_bps(any(), any(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_opt_sf_seed_bps(Bn, Bps, J, Blocks, Nb, Valtbl, F61, F60) ->
+% -spec xa_air_opt_sf_seed_bps(any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_sf_seed_bps(Bn, Bps, J, Blocks, Nb, Valtbl, InstTgts, F61, F60) ->
     case (Bps =:= nil orelse Bps =:= []) of
         true -> al_cons(F61, F60);
         false ->
@@ -6827,12 +6836,12 @@ xa_air_opt_sf_seed_bps(Bn, Bps, J, Blocks, Nb, Valtbl, F61, F60) ->
             Pty = al_str(xa_air_v_param_type(P)),
             Ok61 = case (Pty =:= "i64") of
                 true ->
-                    xa_air_opt_sf_bp_fit_p(Bn, J, Pn, Blocks, Nb, Valtbl, 0);
+                    xa_air_opt_sf_bp_fit_p(Bn, J, Pn, Blocks, Nb, Valtbl, InstTgts, 0);
                 false -> nil
             end,
             Ok60 = case al_truthy(Ok61) of
                 true ->
-                    xa_air_opt_sf_bp_fit_p(Bn, J, Pn, Blocks, Nb, Valtbl, 1);
+                    xa_air_opt_sf_bp_fit_p(Bn, J, Pn, Blocks, Nb, Valtbl, InstTgts, 1);
                 false -> nil
             end,
             xa_air_opt_sf_seed_bps(
@@ -6842,6 +6851,7 @@ xa_air_opt_sf_seed_bps(Bn, Bps, J, Blocks, Nb, Valtbl, F61, F60) ->
                 Blocks,
                 Nb,
                 Valtbl,
+                InstTgts,
                 case al_truthy(Ok61) of
                     true -> al_put(F61, Pn, true);
                     false -> F61
@@ -7014,7 +7024,7 @@ xa_air_opt_sf_insts(Insts, I, N, Valtbl, UsesM, Sar3M, ShlM, Fit61M, Fit60M, LtM
                             end,
                             K_1 = al_nth(3, M),
                             Fp2 = xa_air_opt_sf_track_fit61(Tv, Op, [XOp, YOp], Valtbl, Fit1, Fit01, LtM, Ge0M),
-                            NeedF61 = ((not (Mk =:= both)) andalso (K_1 =:= 3) andalso ((Op =:= "l.add") orelse (Op =:= "l.sub"))),
+                            NeedF61 = ((K_1 =:= 3) andalso ((Op =:= "l.add") orelse (Op =:= "l.sub"))),
                             case (al_truthy(NeedF61) andalso (not maps:is_key(Tv, al_car(Fp2)))) of
                                 true ->
                                     xa_air_opt_sf_insts(
@@ -7352,8 +7362,8 @@ end, G1_2);
 
 %% Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 % local
-% -spec xa_air_opt_sf_rpo(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
-xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60Seed, Nomv, StEm, EdgeM, Subst, Tid, Edits) ->
+% -spec xa_air_opt_sf_rpo(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60Seed, Nomv, InstTgts, StEm, EdgeM, Subst, Tid, Edits) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [Edits, Subst];
         false ->
@@ -7361,7 +7371,12 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
             Blk = al_at(Blocks, B),
             Iv = xa_air_blk_insts(Blk),
             Nb = al_len(Blocks),
-            Hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"),
+            Bn = al_str(xa_air_blk_name(Blk)),
+            Hnd = case xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    maps:is_key(Bn, InstTgts)
+            end,
             D = case ((B > 0) andalso (not al_truthy(Hnd))) of
                 true -> maps:get(B, Idom, nil);
                 false -> nil
@@ -7377,7 +7392,7 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                 end
             end,
             ShlOk = case Nomv of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     (maps:get(B, PredCnt, nil) =:= 1)
             end,
@@ -7410,17 +7425,7 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                 false -> #{}
             end,
             Bf = case ((B > 0) andalso (not al_truthy(Hnd)) andalso al_pairp(xa_air_blk_params(Blk))) of
-                true ->
-                    xa_air_opt_sf_seed_bps(
-                        al_str(xa_air_blk_name(Blk)),
-                        xa_air_blk_params(Blk),
-                        0,
-                        Blocks,
-                        Nb,
-                        Valtbl,
-                        F61a,
-                        F60a
-                    );
+                true -> xa_air_opt_sf_seed_bps(Bn, xa_air_blk_params(Blk), 0, Blocks, Nb, Valtbl, InstTgts, F61a, F60a);
                 false -> al_cons(F61a, F60a)
             end,
             R = xa_air_opt_sf_insts(
@@ -7450,7 +7455,7 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                 false -> xa_air_opt_subst_term(Tm0, Nsubst)
             end,
             Bchg = case al_nth(3, R) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                 _ ->
                     (not (Ntm =:= Tm0))
             end,
@@ -7574,6 +7579,7 @@ xa_air_opt_sf_rpo(Rpo, Blocks, Blkidx, Idom, PredCnt, Valtbl, UsesM, Sar3M, F60S
                 Sar3M,
                 F60Seed,
                 Nomv,
+                InstTgts,
                 al_put(StEm, B, Ex),
                 Em1,
                 Nsubst,
@@ -7606,6 +7612,7 @@ xa_air_opt_l_shl_factor_core_ex(Fn, F60Seed) ->
             PredCnt = xa_air_opt_l_dp_pred_counts(Blocks, 0, Nb, Blkidx, #{}),
             UsesM = xa_air_opt_count_uses_blks(Blocks, 0, Nb, #{}),
             Sar3M = xa_air_opt_sf_sar3_uses(lists:reverse(Rpo), Blocks, #{}),
+            It = xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
             R = xa_air_opt_sf_rpo(
                 Rpo,
                 Blocks,
@@ -7617,6 +7624,7 @@ xa_air_opt_l_shl_factor_core_ex(Fn, F60Seed) ->
                 Sar3M,
                 F60Seed,
                 Nomv,
+                It,
                 #{},
                 #{},
                 #{},

@@ -2954,7 +2954,7 @@ fn xa_air_r1_push_pinned(v: Vec<Val>, i: i64, n: i64, acc: Val) -> Val {
 }
 
 // local
-fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, kept: Val, chg: Val) -> Val {
+fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, kept: Val, chg: Val) -> Val {
     if (i < 0) {
         vec![xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     } else {
@@ -2965,8 +2965,12 @@ fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, co
         let tgts = (if dn.is_none() { None } else { um.get(dn) });
         let can = if pairp(tgts) {
             if (!(al_eq(tgts, sym("many")))) {
-                if al_truthy(&(xa_air_r1_pure_sink_op_p(op))) {
-                    xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
+                if (!csub_m.contains_key(b)) {
+                    if al_truthy(&(xa_air_r1_pure_sink_op_p(op))) {
+                        xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2980,9 +2984,10 @@ fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, co
             tail(tgts).is_none() &&
             (!(head(tgts) == b)) &&
             cold_m.contains_key(head(tgts)) &&
+            (!csub_m.contains_key(head(tgts))) &&
             (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn)))))) {
             let t0 = head(tgts);
-            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, true)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, sunk_from, kept, true)
         } else if (al_truthy(&(can)) &&
             pairp(tail(tgts)) &&
             tail(tail(tgts)).is_none() &&
@@ -2990,6 +2995,12 @@ fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, co
             (!(head(tail(tgts)) == b)) &&
             cold_m.contains_key(head(tgts)) &&
             cold_m.contains_key(head(tail(tgts))) &&
+            (!sunk_from.contains_key(head(tgts))) &&
+            (!sunk_from.contains_key(head(tail(tgts)))) &&
+            (!sink_m.contains_key(head(tgts))) &&
+            (!sink_m.contains_key(head(tail(tgts)))) &&
+            (!csub_m.contains_key(head(tgts))) &&
+            (!csub_m.contains_key(head(tail(tgts)))) &&
             (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn))))) &&
             (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(tgts)), dn)))))) {
             let t0 = head(tgts);
@@ -3007,9 +3018,9 @@ fn xa_air_r1_sink_scan_blk(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, co
             let sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)));
             let sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)));
             let cs1 = map_put(csub_m, t1, map_put((if csub_m.contains_key(t1) { csub_m.get(t1) } else { HashMap::new() }), dn, vec![sym("var"), dn2]));
-            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, true), sm2, cs1, kept, true)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, true), sm2, cs1, sunk_from, kept, true)
         } else {
-            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
+            xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, cons(ins, kept), chg)
         }
     }
 }
@@ -3025,16 +3036,18 @@ fn xa_air_r1_cold_set(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
 }
 
 // local
-fn xa_air_r1_sink_blks(blocks: Vec<Val>, b: i64, nb: i64, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, edits: Val, chg: Val) -> Val {
-    if (b >= nb) {
+fn xa_air_r1_sink_blks(blocks: Vec<Val>, rrpo: Val, cold_m: Val, um: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, edits: Val, chg: Val) -> Val {
+    if rrpo.is_none() {
         vec![edits, sink_m, csub_m, chg]
-    } else if cold_m.contains_key(b) {
-        xa_air_r1_sink_blks(blocks, al_wrap((b + 1)), nb, cold_m, um, vt, taken, sink_m, csub_m, edits, chg)
+    } else if cold_m.contains_key(head(rrpo)) {
+        xa_air_r1_sink_blks(blocks, tail(rrpo), cold_m, um, vt, taken, sink_m, csub_m, sunk_from, edits, chg)
     } else {
+        let b = head(rrpo);
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((insts.len() - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None);
-        let ed1 = if al_truthy(&(nth(4, r))) {
+        let r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((insts.len() - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, None, None);
+        let bchg = nth(4, r);
+        let ed1 = if al_truthy(&(bchg)) {
             map_put(edits, b, xa_air_mk_blk(
                 b,
                 xa_air_blk_name(blk),
@@ -3046,7 +3059,7 @@ fn xa_air_r1_sink_blks(blocks: Vec<Val>, b: i64, nb: i64, cold_m: Val, um: Val, 
         } else {
             edits
         };
-        xa_air_r1_sink_blks(blocks, al_wrap((b + 1)), nb, cold_m, um, vt, nth(1, r), nth(2, r), nth(3, r), ed1, (if al_truthy(&(chg)) { chg } else { nth(4, r) }))
+        xa_air_r1_sink_blks(blocks, tail(rrpo), cold_m, um, vt, nth(1, r), nth(2, r), nth(3, r), (if al_truthy(&(bchg)) { map_put(sunk_from, b, true) } else { sunk_from }), ed1, (if al_truthy(&(chg)) { chg } else { bchg }))
     }
 }
 
@@ -3119,15 +3132,21 @@ fn xa_air_opt_r1_sink_once(fn_: Val) -> Val {
     if (cold_m.len() == 0) {
         fn_
     } else {
-        let um = xa_air_r1_uses_blks(blocks, 0, nb, HashMap::new());
-        let r = xa_air_r1_sink_blks(blocks, 0, nb, cold_m, um, vt, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None);
-        if (!(al_truthy(&(nth(3, r))))) {
+        let pri = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn_));
+        let rpo = nth(1, pri);
+        if (!(xa_list_len(rpo) == nb)) {
             fn_
         } else {
-            xa_air_opt_rebuild_fn(
-                fn_,
-                xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
-            )
+            let um = xa_air_r1_uses_blks(blocks, 0, nb, HashMap::new());
+            let r = xa_air_r1_sink_blks(blocks, reverse(rpo), cold_m, um, vt, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None);
+            if (!(al_truthy(&(nth(3, r))))) {
+                fn_
+            } else {
+                xa_air_opt_rebuild_fn(
+                    fn_,
+                    xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
+                )
+            }
         }
     }
 }

@@ -4984,8 +4984,8 @@ xa_air_r1_lh_set(Blocks, B, Nb, M) ->
 %% Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 %% non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 % local
-% -spec xa_air_r1_sbr_scan(list(), list(), integer(), integer(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM, CsubM, Kept, Chg) ->
+% -spec xa_air_r1_sbr_scan(list(), list(), integer(), integer(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM, CsubM, SunkFrom, Kept, Chg) ->
     case (I < 0) of
         true -> [xa_air_list_to_vec(Kept), Taken, SinkM, CsubM, Chg];
         false ->
@@ -5002,9 +5002,13 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
             end,
             Can = case (not (Dn =:= nil orelse Dn =:= [])) of
                 true ->
-                    case al_truthy(xa_air_r1_pure_sink_op_p(Op)) of
+                    case (not maps:is_key(B, CsubM)) of
                         true ->
-                            xa_air_r1_no_val_args_p(xa_air_inst_args(Ins), Vt);
+                            case al_truthy(xa_air_r1_pure_sink_op_p(Op)) of
+                                true ->
+                                    xa_air_r1_no_val_args_p(xa_air_inst_args(Ins), Vt);
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -5012,6 +5016,7 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
             case (al_truthy(Can) andalso
                 (not (Lca =:= nil orelse Lca =:= [])) andalso
                 (not (Lca =:= B)) andalso
+                (not maps:is_key(Lca, CsubM)) andalso
                 al_truthy(xa_air_r1_dom_p(B, Lca, Idom, Nb)) andalso
                 al_truthy(xa_air_r1_no_lh_path_p(Lca, B, Idom, LhM, Nb)) andalso
                 (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, Lca, Dn)))) of
@@ -5029,6 +5034,7 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
                     Taken,
                     al_put(SinkM, Lca, al_cons(Ins, maps:get(Lca, SinkM, nil))),
                     CsubM,
+                    SunkFrom,
                     Kept,
                     true
                 );
@@ -5049,16 +5055,40 @@ xa_air_r1_sbr_scan(Blocks, Insts, I, B, Lm, Um, Idom, LhM, Vt, Nb, Taken, SinkM,
                                                             true ->
                                                                 case (not (al_car(al_cdr(Us)) =:= B)) of
                                                                     true ->
-                                                                        case al_truthy(xa_air_r1_dom_p(B, al_car(Us), Idom, Nb)) of
+                                                                        case (not maps:is_key(al_car(Us), SunkFrom)) of
                                                                             true ->
-                                                                                case al_truthy(xa_air_r1_dom_p(B, al_car(al_cdr(Us)), Idom, Nb)) of
+                                                                                case (not maps:is_key(al_car(al_cdr(Us)), SunkFrom)) of
                                                                                     true ->
-                                                                                        case al_truthy(xa_air_r1_no_lh_path_p(al_car(Us), B, Idom, LhM, Nb)) of
+                                                                                        case (not maps:is_key(al_car(Us), SinkM)) of
                                                                                             true ->
-                                                                                                case al_truthy(xa_air_r1_no_lh_path_p(al_car(al_cdr(Us)), B, Idom, LhM, Nb)) of
+                                                                                                case (not maps:is_key(al_car(al_cdr(Us)), SinkM)) of
                                                                                                     true ->
-                                                                                                        ((not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(Us), Dn))) andalso
-                                                                                                            (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(al_cdr(Us)), Dn))));
+                                                                                                        case (not maps:is_key(al_car(Us), CsubM)) of
+                                                                                                            true ->
+                                                                                                                case (not maps:is_key(al_car(al_cdr(Us)), CsubM)) of
+                                                                                                                    true ->
+                                                                                                                        case al_truthy(xa_air_r1_dom_p(B, al_car(Us), Idom, Nb)) of
+                                                                                                                            true ->
+                                                                                                                                case al_truthy(xa_air_r1_dom_p(B, al_car(al_cdr(Us)), Idom, Nb)) of
+                                                                                                                                    true ->
+                                                                                                                                        case al_truthy(xa_air_r1_no_lh_path_p(al_car(Us), B, Idom, LhM, Nb)) of
+                                                                                                                                            true ->
+                                                                                                                                                case al_truthy(xa_air_r1_no_lh_path_p(al_car(al_cdr(Us)), B, Idom, LhM, Nb)) of
+                                                                                                                                                    true ->
+                                                                                                                                                        ((not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(Us), Dn))) andalso
+                                                                                                                                                            (not al_truthy(xa_air_r1_blk_pinned_uses_p(Blocks, al_car(al_cdr(Us)), Dn))));
+                                                                                                                                                    false -> nil
+                                                                                                                                                end;
+                                                                                                                                            false -> nil
+                                                                                                                                        end;
+                                                                                                                                    false -> nil
+                                                                                                                                end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
+                                                                                                        end;
                                                                                                     false -> nil
                                                                                                 end;
                                                                                             false -> nil
@@ -5112,6 +5142,7 @@ end, Dn, [var, Dn2])),
                         al_put(Taken, Dn2, true),
                         Sm2,
                         Cs1,
+                        SunkFrom,
                         Kept,
                         true
                     );
@@ -5129,6 +5160,7 @@ end, Dn, [var, Dn2])),
                         Taken,
                         SinkM,
                         CsubM,
+                        SunkFrom,
                         al_cons(Ins, Kept),
                         Chg
                     )
@@ -5137,11 +5169,12 @@ end, Dn, [var, Dn2])),
     end.
 
 % local
-% -spec xa_air_r1_sbr_blks(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r1_sbr_blks(Blocks, B, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, Edits, Chg) ->
-    case (B >= Nb) of
+% -spec xa_air_r1_sbr_blks(list(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_sbr_blks(Blocks, Rrpo, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, SunkFrom, Edits, Chg) ->
+    case (Rrpo =:= nil orelse Rrpo =:= []) of
         true -> [Edits, SinkM, CsubM, Chg];
         false ->
+            B = al_car(Rrpo),
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
             R = xa_air_r1_sbr_scan(
@@ -5158,10 +5191,12 @@ xa_air_r1_sbr_blks(Blocks, B, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, Ed
                 Taken,
                 SinkM,
                 CsubM,
+                SunkFrom,
                 nil,
                 nil
             ),
-            Ed1 = case al_truthy(al_nth(4, R)) of
+            Bchg = al_nth(4, R),
+            Ed1 = case al_truthy(Bchg) of
                 true ->
                     al_put(Edits, B, xa_air_mk_blk(
     B,
@@ -5175,7 +5210,7 @@ xa_air_r1_sbr_blks(Blocks, B, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, Ed
             end,
             xa_air_r1_sbr_blks(
                 Blocks,
-                al_wrap((B + 1)),
+                al_cdr(Rrpo),
                 Nb,
                 Lm,
                 Um,
@@ -5185,8 +5220,12 @@ xa_air_r1_sbr_blks(Blocks, B, Nb, Lm, Um, Idom, LhM, Vt, Taken, SinkM, CsubM, Ed
                 al_nth(1, R),
                 al_nth(2, R),
                 al_nth(3, R),
+                case al_truthy(Bchg) of
+                    true -> al_put(SunkFrom, B, true);
+                    false -> SunkFrom
+                end,
                 Ed1,
-                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(4, R) end
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Bchg end
             )
     end.
 
@@ -5200,18 +5239,38 @@ xa_air_opt_r1_sink_br_once(Fn) ->
         true -> Fn;
         false ->
             Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
+            Rpo = al_nth(1, Pri),
             Idom = al_nth(2, Pri),
-            LhM = xa_air_r1_lh_set(Blocks, 0, Nb, #{}),
-            Lm = xa_air_r1_lca_blks(Blocks, 0, Nb, #{}, Idom),
-            Um = xa_air_r1_uses_blks(Blocks, 0, Nb, #{}),
-            R = xa_air_r1_sbr_blks(Blocks, 0, Nb, Lm, Um, Idom, LhM, Vt, #{}, #{}, #{}, #{}, nil),
-            case (not al_truthy(al_nth(3, R))) of
+            case (not (xa_list_len(Rpo) =:= Nb)) of
                 true -> Fn;
                 false ->
-                    xa_air_opt_rebuild_fn(
-                        Fn,
-                        xa_air_r1_sink_apply(Blocks, 0, Nb, al_nth(0, R), al_nth(1, R), al_nth(2, R), nil)
-                    )
+                    LhM = xa_air_r1_lh_set(Blocks, 0, Nb, #{}),
+                    Lm = xa_air_r1_lca_blks(Blocks, 0, Nb, #{}, Idom),
+                    Um = xa_air_r1_uses_blks(Blocks, 0, Nb, #{}),
+                    R = xa_air_r1_sbr_blks(
+                        Blocks,
+                        lists:reverse(Rpo),
+                        Nb,
+                        Lm,
+                        Um,
+                        Idom,
+                        LhM,
+                        Vt,
+                        #{},
+                        #{},
+                        #{},
+                        #{},
+                        #{},
+                        nil
+                    ),
+                    case (not al_truthy(al_nth(3, R))) of
+                        true -> Fn;
+                        false ->
+                            xa_air_opt_rebuild_fn(
+                                Fn,
+                                xa_air_r1_sink_apply(Blocks, 0, Nb, al_nth(0, R), al_nth(1, R), al_nth(2, R), nil)
+                            )
+                    end
             end
     end.
 

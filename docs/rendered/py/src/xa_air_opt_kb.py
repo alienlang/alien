@@ -4529,7 +4529,7 @@ def xa_air_opt_l_cold_sink_fn(fn):
         preds_m = nth(0, pri)
         rpo = nth(1, pri)
         idom = nth(2, pri)
-        if al_truthy(xa_air_opt_rpo_has_hcase_p(rpo, blocks)):
+        if ((not al_num_eq(xa_list_len(rpo), nb)) or al_truthy(xa_air_opt_rpo_has_hcase_p(rpo, blocks))):
             return fn
         else:
             rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, {})

@@ -7888,14 +7888,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_is_pair(al_tail(args)) &&
         al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var"))) {
         const auto lb = al_get(st, al_cat("lbv:", xa_air_v_op_arg1(al_nth(int64_t{0}, args))));
+        const auto ra = xa_air_ipa_lr_val_rng(al_nth(int64_t{0}, args), vrm);
         const auto rb = xa_air_ipa_lr_val_rng(al_nth(int64_t{1}, args), vrm);
+        const auto k = al_if((al_is_pair(rb) && (!al_is_null(al_head(rb))) && al_equal(al_head(rb), al_tail(rb))), [&]() { return al_head(rb); }, [&]() { return nullptr; });
+        const auto no_wrap = ((!al_is_null(k)) &&
+          al_is_pair(ra) &&
+          (!al_is_null(al_head(ra))) &&
+          ((al_head(ra) - k) >= int64_t{-1152921504606846976LL}) &&
+          ((k >= int64_t{0}) ||
+            ((!al_is_null(al_tail(ra))) && ((al_tail(ra) - k) <= int64_t{1152921504606846975LL}))));
         if (al_is_pair(lb) &&
-          al_is_pair(rb) &&
-          (!al_is_null(al_head(rb))) &&
-          al_equal(al_head(rb), al_tail(rb)) &&
-          ((al_tail(lb) + al_head(rb)) >= int64_t{0}) &&
-          ((al_tail(lb) + al_head(rb)) <= int64_t{64})) {
-          return al_put(st, al_cat("lbv:", d0), al_cons(al_head(lb), (al_tail(lb) + al_head(rb))));
+          al_truthy(no_wrap) &&
+          ((al_tail(lb) + k) >= int64_t{0}) &&
+          ((al_tail(lb) + k) <= int64_t{64})) {
+          return al_put(st, al_cat("lbv:", d0), al_cons(al_head(lb), (al_tail(lb) + k)));
         } else {
           return st;
         }
