@@ -119,16 +119,23 @@
       (f64+ (f64+ (corner z zx zy zxy k00 vx0 dx0 vy0 dy0) (corner z zx zy zxy k01 vx0 dx0 vy1 dy1))
             (f64+ (corner z zx zy zxy k10 vx1 dx1 vy0 dy0) (corner z zx zy zxy k11 vx1 dx1 vy1 dy1)))))
 
+  ;; Computes normalized cell coordinate (q - a) / (b - a) without overflowing when b - a or q - a exceeds f64 range.
+  (def- cell-coord ((a f64) (b f64) (q f64)) -> (values f64 f64)
+    (let ((h (f64- b a)) (d (f64- q a)))
+      (if (and (finite-p h) (finite-p d))
+        (values (f64/ d h) h)
+        (let ((h2 (f64- (f64* 0.5 b) (f64* 0.5 a))))
+          (values (f64/ (f64- (f64* 0.5 q) (f64* 0.5 a)) h2) h)))))
+
   ;; Evaluates on already-located cell (i, j) (shared by scalar and hinted batch paths).
   (def- eval-cell ((g Grid2D) (x f64-vec) (y f64-vec) (i i64) (j i64) (xq f64) (yq f64)) -> f64
-    (let* ((x0 (f64-vec-ref x i)) (hx (f64- (f64-vec-ref x (fx+ i 1)) x0))
-           (y0 (f64-vec-ref y j)) (hy (f64- (f64-vec-ref y (fx+ j 1)) y0))
-           (s (f64/ (f64- xq x0) hx)) (u (f64/ (f64- yq y0) hy)))
-      (if (grid2d-cubic-p g)
-        (patch g i j s u hx hy)
-        (let* ((ny (f64-vec-len y)) (z (grid2d-z g)) (k (fx+ (fx* i ny) j)))
-          (f64+ (f64* (f64- 1.0 s) (f64+ (f64* (f64- 1.0 u) (f64-vec-ref z k)) (f64* u (f64-vec-ref z (fx+ k 1)))))
-                (f64* s (f64+ (f64* (f64- 1.0 u) (f64-vec-ref z (fx+ k ny))) (f64* u (f64-vec-ref z (fx+ (fx+ k ny) 1))))))))))
+    (bind ((s f64) (hx f64)) (cell-coord (f64-vec-ref x i) (f64-vec-ref x (fx+ i 1)) xq)
+      (bind ((u f64) (hy f64)) (cell-coord (f64-vec-ref y j) (f64-vec-ref y (fx+ j 1)) yq)
+        (if (grid2d-cubic-p g)
+          (patch g i j s u hx hy)
+          (let* ((ny (f64-vec-len y)) (z (grid2d-z g)) (k (fx+ (fx* i ny) j)))
+            (f64+ (f64* (f64- 1.0 s) (f64+ (f64* (f64- 1.0 u) (f64-vec-ref z k)) (f64* u (f64-vec-ref z (fx+ k 1)))))
+                  (f64* s (f64+ (f64* (f64- 1.0 u) (f64-vec-ref z (fx+ k ny))) (f64* u (f64-vec-ref z (fx+ (fx+ k ny) 1)))))))))))
 
   ;; Interpolates at (xq, yq): NaN for NaN input or, without extrapolation, outside the grid.
   (def interp2d-eval ((g Grid2D) (xq f64) (yq f64)) -> f64
