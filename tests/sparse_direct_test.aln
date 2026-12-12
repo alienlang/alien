@@ -848,6 +848,39 @@
            (r/Err "reortho permuted huge singular shift-invert mismatch"))
           (t (r/Ok "reortho-ok")))))))
 
+;; Verifies bit-for-bit equality between sparse-chol-solve-multi and sparse-chol-solve on non-unit diagonals and signed zeros.
+(def- vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+         (vec-bits-eq? a b (fx+ i 1) n))))
+
+;; Checks multi-RHS Cholesky solve bit-exact parity across 5 RHS including non-unit diagonals and -0.0 lanes.
+(def- test-chol-multi-bitexact () -> (r/Result str str)
+  (let-result ((a (sp/csr-from-coo 5 5
+                    (i64-vec-from-list (list 0 0 1 1 1 2 2 2 3 3 3 4 4))
+                    (i64-vec-from-list (list 0 1 0 1 2 1 2 3 2 3 4 3 4))
+                    (f64-vec-from-list (list 3.0 -0.7 -0.7 7.0 -1.3 -1.3 11.0 -0.9 -0.9 13.0 -1.7 -1.7 17.0))))
+               (fac (sd/sparse-chol-factor a)))
+    (let* ((b0 (f64-vec-from-list (list 0.0 -0.0 1.0 -2.5 3.1)))
+           (b1 (f64-vec-from-list (list -0.0 0.0 -0.0 4.7 -1.1)))
+           (b2 (f64-vec-from-list (list 1.3 -2.7 3.9 -5.1 6.3)))
+           (b3 (f64-vec-from-list (list 0.0 0.0 0.0 0.0 -0.0)))
+           (b4 (f64-vec-from-list (list 1.0e-7 -3.0e-7 7.0e-7 -1.1e-6 1.3e-6)))
+           (bs (vec b0 b1 b2 b3 b4)))
+      (let-result ((xm (sd/sparse-chol-solve-multi fac bs))
+                   (x0 (sd/sparse-chol-solve fac b0))
+                   (x1 (sd/sparse-chol-solve fac b1))
+                   (x2 (sd/sparse-chol-solve fac b2))
+                   (x3 (sd/sparse-chol-solve fac b3))
+                   (x4 (sd/sparse-chol-solve fac b4)))
+        (if (and (vec-bits-eq? (vec-ref xm 0) x0 0 5)
+                 (vec-bits-eq? (vec-ref xm 1) x1 0 5)
+                 (vec-bits-eq? (vec-ref xm 2) x2 0 5)
+                 (vec-bits-eq? (vec-ref xm 3) x3 0 5)
+                 (vec-bits-eq? (vec-ref xm 4) x4 0 5))
+          (r/Ok "multi-bitexact-ok")
+          (r/Err "sparse-chol-solve-multi diverged from sparse-chol-solve"))))))
+
 ;; Main test entrypoint: runs all exact oracles and hashes deterministic transcript with SHA-256.
 (def main () -> str
   (match (let-result ((s1 (test-amd-laplacian))
@@ -858,7 +891,8 @@
                       (s6 (test-svds-oracles))
                       (s7 (test-review-regressions))
                       (_s8 (test-subnormal-spectral))
-                      (_s9 (test-reortho-scale-conditioning)))
+                      (_s9 (test-reortho-scale-conditioning))
+                      (_s10 (test-chol-multi-bitexact)))
            (let* ((transcript (cat s1 "|" (str s2) "|" (str s3) "|" s4 "|" s5 "|" s6 "|" s7))
                   (digest (cr/sha256-hex transcript)))
              (r/Ok (cat "SPARSE_DIRECT_OK ALL_TESTS_PASSED SHA256=" digest))))

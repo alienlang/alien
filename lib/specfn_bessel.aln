@@ -353,15 +353,14 @@
            (g0 (f64-vec-ref o1 0)) (h0 (f64-vec-ref o1 1)) (s0 (if modified (m/exp x) -1.0)))
       (f64-vec-set (f64-vec-set o1 0 (f64* s0 g0)) 1 (f64/ (f64* (f64* 2.0 s0) h0) x))))
 
-  ;; Zero-boxing complex Lentz CF2 loop writing (p, q) into out[0..1], using one invdn reciprocal per step.
+  ;; Zero-boxing complex Lentz CF2 loop writing (p, q) into out[0..1] (8 raw f64s + 2 GPRs, zero entry boxes).
   (def- cf2-jy-into ((ki i64) (cr f64) (ci f64) (dr f64) (di f64) (p f64) (q f64)
                      (bx f64) (v2 f64) (out !f64-vec)) -> !f64-vec
     (let* ((k (f64 ki)) (km (f64- k 0.5)) (a (f64- (f64* km km) v2)) (by (f64* 2.0 k))
            (rr (f64/ a (f64+ (f64* cr cr) (f64* ci ci))))
            (c (f64+ bx (f64* cr rr))) (c0 (f64- by (f64* ci rr)))
            (d (f64+ bx (f64* a dr))) (d0 (f64+ by (f64* a di)))
-           (invdn (f64/ 1.0 (f64+ (f64* d d) (f64* d0 d0))))
-           (dd (f64* d invdn)) (dd0 (f64* (f64- 0.0 d0) invdn))
+           (dn (f64+ (f64* d d) (f64* d0 d0))) (dd (f64/ d dn)) (dd0 (f64/ (f64* -1.0 d0) dn))
            (u (f64- (f64* c dd) (f64* c0 dd0))) (w (f64+ (f64* c dd0) (f64* c0 dd)))
            (pp (f64- (f64* p u) (f64* q w))) (qq (f64+ (f64* p w) (f64* q u)))
            (du (f64- u 1.0)))
@@ -371,130 +370,49 @@
         ((fx>= ki 512) (f64-vec-set (f64-vec-set out 0 (invalid)) 1 (invalid)))
         (t (cf2-jy-into (fx+ ki 1) c c0 dd dd0 pp qq bx v2 out)))))
 
-  ;; Division-free unrolled first 4 terms of Hankel (P, Q) with single-exit tail into hankel-pq-fast (zero divsd for k<=4).
-  (def- hankel-pq-head ((mu f64) (ix f64) (out !f64-vec)) -> !f64-vec
-    (let* ((b1 (f64* (f64- mu 1.0) ix)) (a1 (if (f64< b1 0.0) (f64- 0.0 b1) b1)))
-      (if (f64> a1 1.0)
-        (f64-vec-set (f64-vec-set out 0 1.0) 1 0.0)
-        (let* ((b2 (f64* b1 (f64* (f64- mu 9.0) (f64* 0.5 ix)))) (a2 (if (f64< b2 0.0) (f64- 0.0 b2) b2))
-               (w2 (f64- 0.0 b2)) (p2 (f64+ 1.0 w2)))
-          (if (or (f64> a2 a1) (f64= p2 1.0))
-            (f64-vec-set (f64-vec-set out 0 (if (f64> a2 a1) 1.0 p2)) 1 b1)
-            (let* ((b3 (f64* w2 (f64* (f64- mu 25.0) (f64* 0.3333333333333333 ix))))
-                   (a3 (if (f64< b3 0.0) (f64- 0.0 b3) b3)) (q3 (f64+ b1 b3)))
-              (if (or (f64> a3 a2) (f64= q3 b1))
-                (f64-vec-set (f64-vec-set out 0 p2) 1 (if (f64> a3 a2) b1 q3))
-                (let* ((b4 (f64* b3 (f64* (f64- mu 49.0) (f64* 0.25 ix))))
-                       (a4 (if (f64< b4 0.0) (f64- 0.0 b4) b4))
-                       (w4 (f64- 0.0 b4)) (p4 (f64+ p2 w4)))
-                  (if (or (f64> a4 a3) (f64= p4 p2))
-                    (f64-vec-set (f64-vec-set out 0 (if (f64> a4 a3) p2 p4)) 1 q3)
-                    (hankel-pq-fast mu ix 5.0 w4 a4 p4 q3 out))))))))))
-
-  ;; Compact 1-exit 2x-unrolled Hankel (P, Q) sum writing out[0..1] once with exact IEEE no-op stopping.
-  (def- hankel-pq-fast ((mu f64) (ix f64) (kf f64) (t0 f64) (at0 f64) (p f64) (q f64) (out !f64-vec)) -> !f64-vec
-    (let* ((a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
-           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
-      (if (or (f64> kf 64.0) (f64> ab at0))
-        (f64-vec-set (f64-vec-set out 0 p) 1 q)
-        (let ((qq (f64+ q b)))
-          (if (and (f64= qq q) (f64> kf 2.0))
-            (f64-vec-set (f64-vec-set out 0 p) 1 qq)
-            (let* ((kf2 (f64+ kf 1.0)) (a2 (f64- (f64* 2.0 kf2) 1.0))
-                   (b2 (f64* b (f64* (f64/ (f64- mu (f64* a2 a2)) kf2) ix)))
-                   (ab2 (if (f64< b2 0.0) (f64- 0.0 b2) b2)))
-              (if (or (f64> kf2 64.0) (f64> ab2 ab))
-                (f64-vec-set (f64-vec-set out 0 p) 1 qq)
-                (let* ((w2 (f64- 0.0 b2)) (pp (f64+ p w2)))
-                  (if (f64= pp p)
-                    (f64-vec-set (f64-vec-set out 0 pp) 1 qq)
-                    (hankel-pq-fast mu ix (f64+ kf 2.0) w2 ab2 pp qq out))))))))))
-
-  ;; Exact IEEE no-op stopping K asymptotic loop for k >= 7.
-  (def- ik-sum-pos-tail ((mu f64) (ix f64) (kf f64) (t0 f64) (at0 f64) (p f64)) -> f64
-    (let* ((a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
-           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
-      (if (or (f64> kf 64.0) (f64> ab at0)) p
-        (let ((pp (f64+ p b)))
-          (if (f64= pp p) pp (ik-sum-pos-tail mu ix (f64+ kf 1.0) b ab pp))))))
-
-  ;; Division-free unrolled first 6 terms of modified-Bessel K asymptotic sum with exact IEEE stopping.
-  (def- ik-sum-pos-fast ((mu f64) (ix f64)) -> f64
-    (let* ((b1 (f64* (f64- mu 1.0) ix)) (a1 (if (f64< b1 0.0) (f64- 0.0 b1) b1)))
-      (if (f64> a1 1.0) 1.0
-        (let ((p1 (f64+ 1.0 b1)))
-          (if (f64= p1 1.0) p1
-            (let* ((b2 (f64* b1 (f64* (f64- mu 9.0) (f64* 0.5 ix)))) (a2 (if (f64< b2 0.0) (f64- 0.0 b2) b2)))
-              (if (f64> a2 a1) p1
-                (let ((p2 (f64+ p1 b2)))
-                  (if (f64= p2 p1) p2
-                    (let* ((b3 (f64* b2 (f64* (f64- mu 25.0) (f64* 0.3333333333333333 ix)))) (a3 (if (f64< b3 0.0) (f64- 0.0 b3) b3)))
-                      (if (f64> a3 a2) p2
-                        (let ((p3 (f64+ p2 b3)))
-                          (if (f64= p3 p2) p3
-                            (let* ((b4 (f64* b3 (f64* (f64- mu 49.0) (f64* 0.25 ix)))) (a4 (if (f64< b4 0.0) (f64- 0.0 b4) b4)))
-                              (if (f64> a4 a3) p3
-                                (let ((p4 (f64+ p3 b4)))
-                                  (if (f64= p4 p3) p4
-                                    (let* ((b5 (f64* b4 (f64* (f64- mu 81.0) (f64* 0.2 ix)))) (a5 (if (f64< b5 0.0) (f64- 0.0 b5) b5)))
-                                      (if (f64> a5 a4) p4
-                                        (let ((p5 (f64+ p4 b5)))
-                                          (if (f64= p5 p4) p5
-                                            (let* ((b6 (f64* b5 (f64* (f64- mu 121.0) (f64* 0.16666666666666666 ix)))) (a6 (if (f64< b6 0.0) (f64- 0.0 b6) b6)))
-                                              (if (f64> a6 a5) p5
-                                                (let ((p6 (f64+ p5 b6)))
-                                                  (if (f64= p6 p5) p6
-                                                    (ik-sum-pos-tail mu ix 7.0 b6 a6 p6))))))))))))))))))))))))))
-
-  ;; Advances the unscaled cylindrical J recurrence counting down jf as f64 (zero rt_b_f64_to_int).
-  (def- forward-j-val ((v f64) (dx f64) (left f64) (a f64) (b f64)) -> f64
+  ;; Advances the unscaled cylindrical J recurrence returning the final raw J_v mantissa (zero boxing).
+  (def- forward-j-val ((v f64) (dx f64) (left i64) (a f64) (b f64)) -> f64
     (cond
-      ((f64= left 0.0) a)
+      ((fx= left 0) a)
       ((or (f64> b 1e140) (f64< b -1e140))
        (forward-j-val v dx left (f64* a 7.458340731200207e-155) (f64* b 7.458340731200207e-155)))
-      (t (forward-j-val (f64+ v 1.0) dx (f64- left 1.0) b (f64- (f64* (f64* v dx) b) a)))))
+      (t (forward-j-val (f64+ v 1.0) dx (fx- left 1) b (f64- (f64* (f64* v dx) b) a)))))
 
-  ;; Advances cylindrical Y recurrence for x > 2 and x >= |v| counting down left as f64 (zero f64->int for v >= 0).
-  (def- forward-y-direct ((fv f64) (dx f64) (left f64) (ya f64) (yb f64) (e i64)
-                          (v f64) (u f64) (j0 f64) (jf f64) (out !f64-vec)) -> !f64-vec
+  ;; Advances cylindrical Y recurrence for x > 2 and x >= |v| and writes final [J_v, Y_v] into out[0..1].
+  (def- forward-y-direct ((fv f64) (dx f64) (left i64) (ya f64) (yb f64) (e i64)
+                          (v f64) (u f64) (j0 f64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
-      ((f64= left 0.0)
-       (if (f64< v 0.0)
-         (let ((k (f64->int jf)))
-           (f64-vec-set (f64-vec-set out 0 (jy-mix j0 ya e v u k nil)) 1 (jy-mix j0 ya e v u k t)))
-         (f64-vec-set (f64-vec-set out 0 j0) 1 (scale2 ya e))))
+      ((fx= left 0)
+       (f64-vec-set (f64-vec-set out 0 (jy-mix j0 ya e v u k nil)) 1 (jy-mix j0 ya e v u k t)))
       ((or (f64> yb 1e140) (f64< yb -1e140))
        (forward-y-direct fv dx left (f64* ya 7.458340731200207e-155) (f64* yb 7.458340731200207e-155)
-         (fx+ e 512) v u j0 jf out))
-      (t (forward-y-direct (f64+ fv 1.0) dx (f64- left 1.0) yb (f64- (f64* (f64* fv dx) yb) ya) e v u j0 jf out))))
+         (fx+ e 512) v u j0 k out))
+      (t (forward-y-direct (f64+ fv 1.0) dx (fx- left 1) yb (f64- (f64* (f64* fv dx) yb) ya) e v u j0 k out))))
 
-  ;; Advances cylindrical Y recurrence for the Wronskian branch counting down left as f64 (zero f64->int for v >= 0).
-  (def- forward-y-wronsk ((fv f64) (dx f64) (left f64) (ya f64) (yb f64) (e i64)
-                          (v f64) (x f64) (u f64) (f f64) (jf f64) (out !f64-vec)) -> !f64-vec
+  ;; Advances cylindrical Y recurrence for the Wronskian branch and writes final [J_v, Y_v] into out[0..1].
+  (def- forward-y-wronsk ((fv f64) (dx f64) (left i64) (ya f64) (yb f64) (e i64)
+                          (v f64) (x f64) (u f64) (f f64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
-      ((f64= left 0.0)
+      ((fx= left 0)
        (let ((j0 (scale2 (f64/ (f64/ 0.6366197723675814 x) (f64- (f64* f ya) yb)) (fx- 0 e))))
-         (if (f64< v 0.0)
-           (let ((k (f64->int jf)))
-             (f64-vec-set (f64-vec-set out 0 (jy-mix j0 ya e v u k nil)) 1 (jy-mix j0 ya e v u k t)))
-           (f64-vec-set (f64-vec-set out 0 j0) 1 (scale2 ya e)))))
+         (f64-vec-set (f64-vec-set out 0 (jy-mix j0 ya e v u k nil)) 1 (jy-mix j0 ya e v u k t))))
       ((or (f64> yb 1e140) (f64< yb -1e140))
        (forward-y-wronsk fv dx left (f64* ya 7.458340731200207e-155) (f64* yb 7.458340731200207e-155)
-         (fx+ e 512) v x u f jf out))
-      (t (forward-y-wronsk (f64+ fv 1.0) dx (f64- left 1.0) yb (f64- (f64* (f64* fv dx) yb) ya) e v x u f jf out))))
+         (fx+ e 512) v x u f k out))
+      (t (forward-y-wronsk (f64+ fv 1.0) dx (fx- left 1) yb (f64- (f64* (f64* fv dx) yb) ya) e v x u f k out))))
 
-  ;; Dispatches cylindrical forward recurrence + optional Wronskian normalization into out[0..1] (zero f64->int).
+  ;; Dispatches cylindrical forward recurrence + optional Wronskian normalization into out[0..1] (zero boxing).
   (def- jy-finish-into ((v f64) (a f64) (x f64) (u f64) (j f64) (j1 f64) (y f64) (y1 f64)
-                        (jf f64) (out !f64-vec)) -> !f64-vec
+                        (k i64) (out !f64-vec)) -> !f64-vec
     (let ((dx (f64/ 2.0 x)) (start (f64+ u 1.0)))
       (if (and (f64> x 2.0) (or (f64> x a) (f64= x a)))
-        (let ((j0 (forward-j-val start dx jf j j1)))
-          (forward-y-direct start dx jf y y1 0 v u j0 jf out))
+        (let ((j0 (forward-j-val start dx k j j1)))
+          (forward-y-direct start dx k y y1 0 v u j0 k out))
         (let ((f (cf1-val a dx -1.0 1.0 1e-150 0.0 1e-150)))
-          (forward-y-wronsk start dx jf y y1 0 v x u f jf out)))))
+          (forward-y-wronsk start dx k y y1 0 v x u f k out)))))
 
-  ;; Zero-boxing Steed base evaluator for 2 < x < 18.5 tail-calling jy-finish-into.
-  (def- jy-steed-into ((v f64) (av f64) (x f64) (u f64) (jf f64) (out !f64-vec)) -> !f64-vec
+  ;; Zero-boxing Steed base evaluator for 2 < x < 24 tail-calling jy-finish-into.
+  (def- jy-steed-into ((v f64) (av f64) (x f64) (u f64) (k i64) (out !f64-vec)) -> !f64-vec
     (let* ((vv (f64* u u)) (a (f64/ (f64- 0.25 vv) x)) (p (f64/ -0.5 x)) (b (f64* 2.0 x))
            (s (f64/ a (f64+ 1.0 (f64* p p)))) (cr (f64+ b s)) (ci (f64+ 2.0 (f64* p s)))
            (dn (f64+ (f64* b b) 4.0)) (dr (f64/ b dn)) (di (f64/ -2.0 dn))
@@ -508,69 +426,31 @@
            (scale (fmax 1.0 (fabs g))) (aa (f64/ 1.0 scale)) (bb (f64/ g scale))
            (j0 (f64* sg (f64sqrt (f64/ (f64/ 0.6366197723675814 x) (f64* qq (f64+ (f64* aa aa) (f64* bb bb)))))))
            (j (f64* aa j0)) (y (f64* bb j0)))
-      (jy-finish-into v av x u j (f64* f j) y (f64- (f64* d y) (f64* qq j)) jf o2)))
+      (jy-finish-into v av x u j (f64* f j) y (f64- (f64* d y) (f64* qq j)) k o2)))
 
-  ;; Pure-XMM sin(r) on |r| <= pi/4 to < 0.5 ULP (frameless, zero calls).
-  (def- sin-poly ((r f64) (r2 f64)) -> f64
-    (f64+ r (f64* (f64* r r2)
-                  (horner r2 -0.16666666666666574 0.008333333333315424 -0.000198412698267708
-                    2.755731306161959e-06 -2.505069472248419e-08 1.5894382897204882e-10))))
-
-  ;; Pure-XMM cos(r) on |r| <= pi/4 to < 0.5 ULP (frameless, zero calls).
-  (def- cos-poly ((r2 f64)) -> f64
-    (f64+ 1.0 (f64* r2
-                    (horner r2 -0.5 0.041666666666666664 -0.001388888888888889
-                      2.48015873015873e-05 -2.7557319223985893e-07 2.08767569878681e-09
-                      -1.1470745597729725e-11 4.779477332387385e-14))))
-
-  ;; Evaluates direct single-sum Hankel [J_v, Y_v] when x >= 18.5 + 0.55*v^2 (1 Hankel sum, zero forward recurrence).
-  (def- jy-hankel-direct ((v f64) (a f64) (x f64) (u f64) (jf f64) (out !f64-vec)) -> !f64-vec
-    (let* ((sx (m/sin x)) (cx (m/cos x))
-           (ru (f64* 1.5707963267948966 u)) (ru2 (f64* ru ru))
-           (sru (sin-poly ru ru2)) (cru (cos-poly ru2))
-           (sp0 (f64* 0.7071067811865476 (f64+ cru sru))) (cp0 (f64* 0.7071067811865476 (f64- cru sru)))
-           (q4 (f64- jf (f64* 4.0 (floor-nonneg (f64* 0.25 jf)))))
-           (sp (cond ((f64= q4 0.0) sp0) ((f64= q4 1.0) cp0) ((f64= q4 2.0) (f64- 0.0 sp0)) (t (f64- 0.0 cp0))))
-           (cp (cond ((f64= q4 0.0) cp0) ((f64= q4 1.0) (f64- 0.0 sp0)) ((f64= q4 2.0) (f64- 0.0 cp0)) (t sp0)))
-           (s (f64- (f64* sx cp) (f64* cx sp))) (c (f64+ (f64* cx cp) (f64* sx sp)))
-           (sc (f64/ 0.7978845608028654 (f64sqrt x))) (ix (f64/ 0.125 x))
-           (tv (f64* 2.0 a)) ((o1 !f64-vec) (hankel-pq-head (f64* tv tv) ix out))
-           (p0 (f64-vec-ref o1 0)) (q0 (f64-vec-ref o1 1))
-           (j0 (f64* sc (f64- (f64* p0 c) (f64* q0 s)))) (y0 (f64* sc (f64+ (f64* p0 s) (f64* q0 c)))))
-      (if (f64< v 0.0)
-        (let ((k (f64->int jf)))
-          (f64-vec-set (f64-vec-set o1 0 (jy-mix j0 y0 0 v u k nil)) 1 (jy-mix j0 y0 0 v u k t)))
-        (f64-vec-set (f64-vec-set o1 0 j0) 1 y0))))
-
-  ;; Evaluates base-order Hankel [J_v, Y_v] with zero-reduction phase rotation for |u| <= 0.5.
-  (def- jy-hankel-into ((v f64) (a f64) (x f64) (u f64) (jf f64) (out !f64-vec)) -> !f64-vec
-    (if (not (f64< x (f64+ 18.5 (f64* 0.55 (f64* a a)))))
-      (jy-hankel-direct v a x u jf out)
-      (let* ((sx (m/sin x)) (cx (m/cos x))
-             (ru (f64* 1.5707963267948966 u)) (ru2 (f64* ru ru))
-             (sru (sin-poly ru ru2)) (cru (cos-poly ru2))
-             (sp (f64* 0.7071067811865476 (f64+ cru sru))) (cp (f64* 0.7071067811865476 (f64- cru sru)))
-             (s (f64- (f64* sx cp) (f64* cx sp))) (c (f64+ (f64* cx cp) (f64* sx sp)))
-             (sc (f64/ 0.7978845608028654 (f64sqrt x))) (ix (f64/ 0.125 x))
-             (tv0 (f64* 2.0 u)) ((o1 !f64-vec) (hankel-pq-head (f64* tv0 tv0) ix out))
-             (p0 (f64-vec-ref o1 0)) (q0 (f64-vec-ref o1 1))
-             (j (f64* sc (f64- (f64* p0 c) (f64* q0 s)))) (y (f64* sc (f64+ (f64* p0 s) (f64* q0 c))))
-             (tv1 (f64* 2.0 (f64+ u 1.0))) ((o2 !f64-vec) (hankel-pq-head (f64* tv1 tv1) ix o1))
-             (p1 (f64-vec-ref o2 0)) (q1 (f64-vec-ref o2 1))
-             (s1 (f64- 0.0 c))
-             (j1 (f64* sc (f64- (f64* p1 s) (f64* q1 s1)))) (y1 (f64* sc (f64+ (f64* p1 s1) (f64* q1 s)))))
-        (jy-finish-into v a x u j j1 y y1 jf o2))))
-
-  ;; Zero-boxing cylindrical [J_v, Y_v] evaluator writing directly into the caller's 2-lane result vector (zero f64->int).
+  ;; Zero-boxing cylindrical [J_v, Y_v] evaluator writing directly into the caller's 2-lane result vector.
   (def- jy-into ((v f64) (x f64) (out !f64-vec)) -> !f64-vec
-    (let* ((a (fabs v)) (jf (floor-nonneg (f64+ a 0.5))) (u (f64- a jf)))
+    (let* ((a (fabs v)) (jf (floor-nonneg (f64+ a 0.5))) (k (f64->int jf)) (u (f64- a jf)))
       (cond
-        ((not (f64< x 18.5)) (jy-hankel-into v a x u jf out))
+        ((or (f64> x 24.0) (f64= x 24.0))
+         (let* ((sx (m/sin x)) (cx (m/cos x))
+                (ph (f64* 3.141592653589793 (f64+ 0.25 (f64* 0.5 u))))
+                (sp (m/sin ph)) (cp (m/cos ph))
+                (s (f64- (f64* sx cp) (f64* cx sp))) (c (f64+ (f64* cx cp) (f64* sx sp)))
+                (sc (f64/ 0.7978845608028654 (f64sqrt x))) (ix (f64/ 0.125 x))
+                (tv0 (f64* 2.0 u)) ((o1 !f64-vec) (hankel-pq-into (f64* tv0 tv0) ix 1.0 1.0 1.0 1.0 0.0 out))
+                (p0 (f64-vec-ref o1 0)) (q0 (f64-vec-ref o1 1))
+                (j (f64* sc (f64- (f64* p0 c) (f64* q0 s)))) (y (f64* sc (f64+ (f64* p0 s) (f64* q0 c))))
+                (tv1 (f64* 2.0 (f64+ u 1.0))) ((o2 !f64-vec) (hankel-pq-into (f64* tv1 tv1) ix 1.0 1.0 1.0 1.0 0.0 o1))
+                (p1 (f64-vec-ref o2 0)) (q1 (f64-vec-ref o2 1))
+                (s1 (f64* -1.0 c))
+                (j1 (f64* sc (f64- (f64* p1 s) (f64* q1 s1)))) (y1 (f64* sc (f64+ (f64* p1 s1) (f64* q1 s)))))
+           (jy-finish-into v a x u j j1 y y1 k o2)))
         ((or (f64< x 2.0) (f64= x 2.0))
          (let* (((o1 !f64-vec) (temme-into u x nil out))
                 (y (f64-vec-ref o1 0)) (y1 (f64-vec-ref o1 1)))
-           (jy-finish-into v a x u 0.0 0.0 y y1 jf o1)))
-        (t (jy-steed-into v a x u jf out)))))
+           (jy-finish-into v a x u 0.0 0.0 y y1 k o1)))
+        (t (jy-steed-into v a x u k out)))))
 
   ;; Computes J or Y after splitting the order into a nearest integer and small remainder.
   (def- jy-one ((v f64) (x f64) (want-y bool)) -> f64
@@ -646,29 +526,29 @@
                 (lo (f64- (f64- x (f64* j 0.6931471803691238)) (f64* j 1.9082149292705877e-10))))
            (scale2 (f64* a (m/exp lo)) (fx+ e k))))))
 
-  ;; Zero-boxing forward recurrence for K_v counting down left as f64 (zero rt_b_f64_to_int).
-  (def- k-forward-exp ((v f64) (dx f64) (left f64) (a f64) (b f64) (e i64) (x f64) (scaled bool)) -> f64
+  ;; Zero-boxing forward recurrence for K_v tail-calling exp-scale directly (5 raw f64s, 3 GPRs).
+  (def- k-forward-exp ((v f64) (dx f64) (left i64) (a f64) (b f64) (e i64) (x f64) (scaled bool)) -> f64
     (cond
-      ((f64= left 0.0) (exp-scale a e (if scaled 0.0 (f64* -1.0 x))))
+      ((fx= left 0) (exp-scale a e (if scaled 0.0 (f64* -1.0 x))))
       ((or (f64> b 1e140) (f64< b -1e140))
        (k-forward-exp v dx left (f64* a 7.458340731200207e-155) (f64* b 7.458340731200207e-155) (fx+ e 512) x scaled))
-      (t (k-forward-exp (f64+ v 1.0) dx (f64- left 1.0) b (f64+ (f64* (f64* v dx) b) a) e x scaled))))
+      (t (k-forward-exp (f64+ v 1.0) dx (fx- left 1) b (f64+ (f64* (f64* v dx) b) a) e x scaled))))
 
   ;; Zero-boxing Temme sum for K_v tail-calling k-forward-exp directly.
   (def- temme-kv-sum ((k f64) (f f64) (p f64) (q f64) (c f64) (a f64) (b f64)
-                      (v2 f64) (x2 f64) (u f64) (x f64) (ord-jf f64) (scaled bool)) -> f64
+                      (v2 f64) (x2 f64) (u f64) (x f64) (ord-k i64) (scaled bool)) -> f64
     (let* ((ff (f64/ (f64+ (f64* k f) (f64+ p q)) (f64- (f64* k k) v2)))
            (pp (f64/ p (f64- k u))) (qq (f64/ q (f64+ k u)))
            (h (f64- pp (f64* k ff))) (cc (f64* c (f64/ x2 k)))
            (aa (f64+ a (f64* cc ff))) (bb (f64+ b (f64* cc h))))
       (if (or (f64> k 28.0) (f64= k 28.0) (and (or (f64> k 4.0) (f64= k 4.0)) (f64= a aa) (f64= b bb)))
         (let ((s0 (m/exp x)))
-          (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-jf (f64* s0 aa) (f64/ (f64* (f64* 2.0 s0) bb) x) 0 x scaled))
-        (temme-kv-sum (f64+ k 1.0) ff pp qq cc aa bb v2 x2 u x ord-jf scaled))))
+          (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-k (f64* s0 aa) (f64/ (f64* (f64* 2.0 s0) bb) x) 0 x scaled))
+        (temme-kv-sum (f64+ k 1.0) ff pp qq cc aa bb v2 x2 u x ord-k scaled))))
 
   ;; Zero-return-boxing Thompson-Barnett CF2 for K_v tail-calling k-forward-exp directly.
   (def- cf2-ik-kv ((ki i64) (b f64) (d f64) (del f64) (f f64) (q0 f64) (q1 f64) (c f64) (qsum f64) (s f64)
-                   (a0 f64) (u f64) (x f64) (ord-jf f64) (scaled bool)) -> f64
+                   (a0 f64) (u f64) (x f64) (ord-k i64) (scaled bool)) -> f64
     (let* ((k (f64 ki)) (aa (f64+ a0 (f64* k (f64- 1.0 k)))) (bb (f64+ b 2.0))
            (dd (f64/ 1.0 (f64+ bb (f64* aa d)))) (delta (f64* del (f64- (f64* bb dd) 1.0)))
            (ff (f64+ f delta)) (q (f64/ (f64- q0 (f64* b q1)) aa))
@@ -677,36 +557,27 @@
       (cond
         ((f64< (if (f64< uu 0.0) (f64- 0.0 uu) uu) (f64* 2.22e-16 (if (f64< ss 0.0) (f64- 0.0 ss) ss)))
          (let ((b0 (f64/ (f64/ 1.2533141373155003 (f64sqrt x)) ss)))
-           (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-jf b0
+           (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-k b0
              (f64* b0 (f64+ 1.0 (f64/ (f64+ (f64+ 0.5 u) (f64* a0 ff)) x))) 0 x scaled)))
         ((fx>= ki 512) (invalid))
         ((and (not (f64= q 0.0)) (f64< q 1e-20) (f64> q -1e-20))
-         (cf2-ik-kv (fx+ ki 1) bb dd delta ff (f64/ q1 q) 1.0 (f64* cc q) qs ss a0 u x ord-jf scaled))
-        (t (cf2-ik-kv (fx+ ki 1) bb dd delta ff q1 q cc qs ss a0 u x ord-jf scaled)))))
+         (cf2-ik-kv (fx+ ki 1) bb dd delta ff (f64/ q1 q) 1.0 (f64* cc q) qs ss a0 u x ord-k scaled))
+        (t (cf2-ik-kv (fx+ ki 1) bb dd delta ff q1 q cc qs ss a0 u x ord-k scaled)))))
 
-  ;; Zero-boxing scalar evaluator for K_v and e^x K_v with direct single-sum asymptotic fast path when x >= 18.5 + 0.55*v^2.
+  ;; Zero-boxing scalar evaluator for K_v and e^x K_v (zero internal return boxing or rt_b_f64 across all x regimes).
   (def- kv-one ((v f64) (x f64) (scaled bool)) -> f64
-    (let* ((a (fabs v)) (jf (floor-nonneg (f64+ a 0.5))) (u (f64- a jf)))
+    (let* ((a (fabs v)) (jf (floor-nonneg (f64+ a 0.5))) (ord-k (f64->int jf)) (u (f64- a jf)))
       (cond
-        ((not (f64< x (f64+ 18.5 (f64* 0.55 (f64* a a)))))
-         (let* ((tv (f64* 2.0 a))
-                (kv0 (f64* (f64/ 1.2533141373155003 (f64sqrt x)) (ik-sum-pos-fast (f64* tv tv) (f64/ 0.125 x)))))
-           (exp-scale kv0 0 (if scaled 0.0 (f64* -1.0 x)))))
-        ((not (f64< x 18.5))
-         (let* ((invx (f64/ 1.0 x)) (dx (f64* 2.0 invx)) (ix (f64* 0.125 invx))
-                (sc (f64/ 1.2533141373155003 (f64sqrt x)))
-                (tv0 (f64* 2.0 u)) (tv1 (f64* 2.0 (f64+ u 1.0)))
-                (k0 (f64* sc (ik-sum-pos-fast (f64* tv0 tv0) ix)))
-                (k1 (f64* sc (ik-sum-pos-fast (f64* tv1 tv1) ix))))
-           (k-forward-exp (f64+ u 1.0) dx jf k0 k1 0 x scaled)))
+        ((or (f64> x 24.0) (f64= x 24.0))
+         (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-k (ik-asym u x 2) (ik-asym (f64+ u 1.0) x 2) 0 x scaled))
         ((or (f64< x 2.0) (f64= x 2.0))
          (let* ((vv (f64* u u)) (ev (f64* vv (lgamma-even vv))) (od (lgamma-odd vv))
                 (d (f64- od (m/log (f64* 0.5 x)))) (au (f64* u d))
                 (p (f64* 0.5 (m/exp (f64+ ev au)))) (q (f64* 0.5 (m/exp (f64- ev au))))
                 (f (f64* (m/exp ev) (f64* d (sinhc au)))) (hx (f64* 0.5 x)))
-           (temme-kv-sum 1.0 f p q 1.0 f p vv (f64* hx hx) u x jf scaled)))
+           (temme-kv-sum 1.0 f p q 1.0 f p vv (f64* hx hx) u x ord-k scaled)))
         (t (let* ((a0 (f64- (f64* u u) 0.25)) (b (f64* 2.0 (f64+ x 1.0))) (d (f64/ 1.0 b)) (c (f64* -1.0 a0)))
-             (cf2-ik-kv 2 b d d d 0.0 1.0 c c (f64+ 1.0 (f64* c d)) a0 u x jf scaled))))))
+             (cf2-ik-kv 2 b d d d 0.0 1.0 c c (f64+ 1.0 (f64* c d)) a0 u x ord-k scaled))))))
 
   ;; Uses the modified Wronskian for scaled I when K's two neighboring orders are known.
   (def- i-normalize ((v f64) (x f64) (k f64) (k1 f64) (e i64) (unscale f64)) -> f64
