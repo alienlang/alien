@@ -87,7 +87,7 @@ private fun xaAirRtW1r5CloneI64vRoutine(): Any? {
                     "i64",
                     listOf("i64->ptr", "obj"),
                     0L,
-                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "dsrc"), 0L), -5L)
+                    listOf("or", listOf("shl", "total", 8L), 136L)
                 ),
                 listOf("ret", listOf("i64->val", listOf("or", "obj", 5L)))
             )

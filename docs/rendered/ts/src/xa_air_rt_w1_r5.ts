@@ -109,7 +109,7 @@ function xaAirRtW1r5CloneI64vRoutine(): unknown {
           sym("i64"),
           [sym("i64->ptr"), sym("obj")],
           0n,
-          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0n], -5n]
+          [sym("or"), [sym("shl"), sym("total"), 8n], 136n]
         ],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5n]]]
       ]

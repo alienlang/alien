@@ -4417,7 +4417,7 @@ private fun xaAirRtW1fCloneU8vRoutine(): Any? {
                     "i64",
                     listOf("i64->ptr", "obj"),
                     0L,
-                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "dsrc"), 0L), -5L)
+                    listOf("or", listOf("shl", "total", 8L), 248L)
                 ),
                 listOf("ret", listOf("i64->val", listOf("or", "obj", 5L)))
             )
@@ -4458,7 +4458,7 @@ private fun xaAirRtW1fCloneI32vRoutine(): Any? {
                     "i64",
                     listOf("i64->ptr", "obj"),
                     0L,
-                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "dsrc"), 0L), -5L)
+                    listOf("or", listOf("shl", "total", 8L), 184L)
                 ),
                 listOf("ret", listOf("i64->val", listOf("or", "obj", 5L)))
             )
