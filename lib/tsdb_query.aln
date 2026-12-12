@@ -452,14 +452,30 @@
         (let ((m (abs-dev-max vs i j 0.0 0.0)))
           (f64* (f64/ (fsum-scaled vs i j m 0.0) n) m)))))
 
+  ;; Sequential sum of ((0.5 * vs[k] - c-half) / s)^2 over [i, j) when |vs[k] - mean| overflows f64.
+  (def- sq-dev-half ((vs f64-vec) (i i64) (j i64) (c-half f64) (s f64) (acc f64)) -> f64
+    (if (fx>= i j) acc
+      (let ((d (f64/ (f64- (f64* (f64-vec-ref vs i) 0.5) c-half) s)))
+        (sq-dev-half vs (fx+ i 1) j c-half s (f64+ acc (f64* d d))))))
+
+  ;; The largest |0.5 * vs[k] - c-half| over vs[i..j), avoiding overflow on opposite-sign extreme finite values.
+  (def- abs-dev-max-half ((vs f64-vec) (i i64) (j i64) (c-half f64) (m f64)) -> f64
+    (if (fx>= i j) m
+      (let* ((d (f64- (f64* (f64-vec-ref vs i) 0.5) c-half)) (a (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (abs-dev-max-half vs (fx+ i 1) j c-half (if (f64> a m) a m)))))
+
   ;; Population standard deviation of vs[i..j) without overflow or underflow: with s the largest deviation from
   ;; the mean, s * sqrt(mean(((v - mean) / s)^2)); 0.0 when every deviation is 0 and NaN when the mean is not
-  ;; finite (a NaN or an infinity among the values).
+  ;; finite (a NaN or an infinity among the values). Half-scales when |v - mean| overflows f64 on extreme opposite signs.
   (def- sd-of ((vs f64-vec) (i i64) (j i64)) -> f64
     (let ((mean (mean-of vs i j)))
       (if (not (finite-p mean)) (qnan)
         (let ((s (abs-dev-max vs i j mean 0.0)))
-          (if (f64= s 0.0) 0.0 (f64* s (f64sqrt (f64/ (sq-dev vs i j mean s 0.0) (f64 (fx- j i))))))))))
+          (cond
+            ((f64= s 0.0) 0.0)
+            ((finite-p s) (f64* s (f64sqrt (f64/ (sq-dev vs i j mean s 0.0) (f64 (fx- j i))))))
+            (t (let* ((mh (f64* mean 0.5)) (sh (abs-dev-max-half vs i j mh 0.0)))
+                 (f64* sh (f64* 2.0 (f64sqrt (f64/ (sq-dev-half vs i j mh sh 0.0) (f64 (fx- j i)))))))))))))
 
   ;; Writes the rolling standard deviation of each window ending at i into out[i - k + 1].
   (def- sd-loop ((vs f64-vec) (i i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
@@ -475,10 +491,14 @@
   ;; An anomalous sample: its timestamp, value and z-score.
   (struct Anomaly (ts int) (value f64) (z f64))
 
-  ;; Collects anomalies for samples i..n-1 (reversed).
+  ;; Collects anomalies for samples i..n-1 (reversed), half-scaling when x - mean overflows on finite extremes.
   (def- z-loop ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (k i64) (thr f64) (acc (list Anomaly))) -> (list Anomaly)
     (if (fx>= i n) acc
-      (let* ((a (fx- i k)) (sd (sd-of vs a i)) (x (f64-vec-ref vs i)) (z (f64/ (f64- x (mean-of vs a i)) sd)))
+      (let* ((a (fx- i k)) (mean (mean-of vs a i)) (sd (sd-of vs a i)) (x (f64-vec-ref vs i))
+             (dx (f64- x mean))
+             (z (if (or (finite-p dx) (not (finite-p x)) (not (finite-p mean)))
+                  (f64/ dx sd)
+                  (f64/ (f64- (f64* x 0.5) (f64* mean 0.5)) (f64* sd 0.5)))))
         (z-loop ts vs (fx+ i 1) n k thr
           (if (and (f64> sd 0.0) (or (f64> z thr) (f64< z (f64- 0.0 thr)))) (cons (make-anomaly (i64-vec-ref ts i) x z) acc) acc)))))
 

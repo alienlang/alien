@@ -830,8 +830,21 @@
 (def- mk-bm25-stack-docs ((i i64) (n i64) (out (!vec str))) -> (vec str)
   (if (fx>= i n) out (mk-bm25-stack-docs (fx+ i 1) n (put out i "alpha beta"))))
 
+;; Builds a string of n copies of byte c for bounded Levenshtein O(1)-stack Wasm32 regression testing.
+(def- mk-rep-byte ((c i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-rep-byte c (fx- n 1) (strbuf-push-byte! sb c))))
+
+;; Builds n distinct ascending ASCII query terms (t10000 t10001 ...) for insert-qterm O(1)-stack regression.
+(def- mk-asc-qterms ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 "t"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (str (fx+ 10000 i)))))
+      (mk-asc-qterms (fx+ i 1) n s3))))
+
 ;; Verifies z-score variance underflow fallback on tiny distinct scores (< 1e-154), large O(1)-stack RRF fusion,
-;; and 6,000-doc BM25 exhaustive + single-term BMW O(1)-stack search parity.
+;; 6,000-doc BM25 exhaustive + single-term BMW O(1)-stack parity, 6,000-byte edit-distance-bounded & 4,096-term
+;; insert-qterm O(1)-stack Wasm32 safety, and scan-exact-max +Inf sentinel soundness for dnorm >= 1e300.
 (def- test-search-zscore-and-stack? () -> bool
   (let* ((tiny (list (bm25/make-bm25hit 1 1e-200) (bm25/make-bm25hit 2 2e-200)))
          (zh (srch/zscore-fuse tiny nil 1.0 0.0 2))
@@ -850,8 +863,28 @@
                          (_ nil))
                        (match (bm25/bm25-search-bmw bidx "alpha" 5)
                          ((res/Ok hs) (fx= (len hs) 5))
-                         (_ nil)))))))
-    (and z-ok r-ok b-ok)))
+                         (_ nil))))))
+         (lev-ok (let* ((la (mk-rep-byte 97 6000 (strbuf-new 6000)))
+                        (lb (cat (mk-rep-byte 97 5999 (strbuf-new 6000)) "b")))
+                   (fx= (bm25/edit-distance-bounded la lb 2) 1)))
+         (qt-doc (mk-asc-qterms 0 4096 (strbuf-new 30000)))
+         (qt-sl (bm25/make-searchlimits 67108864 2000000 2000000 16000000 16000000 65536 4096 4096 128 32 4096))
+         (qt-ok (match (bm25/bm25-build-cfg (vec qt-doc "t10000")
+                                            (bm25/bm25config-with-limits (bm25/default-bm25-config) qt-sl))
+                  ((res/Err _) nil)
+                  ((res/Ok qidx)
+                   (match (bm25/bm25-search qidx qt-doc 5)
+                     ((res/Ok hs) (fx= (len hs) 2))
+                     (_ nil)))))
+         (inf-cfg (bcore/make-bm25config 1e304 1.0 (bm25/default-tok-opts) nil (bm25/default-search-limits)))
+         (inf-idx (bcore/build-derived-index inf-cfg 2 1 1001 (i32-vec-from-list '(1 1000))
+                                             "a" (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 2))
+                                             (i32-vec-from-list '(0 1)) (i32-vec-from-list '(1 2))
+                                             (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         (inf-ok (match (bm25/bm25-score-doc inf-idx "a" 0)
+                   ((res/Ok sc0) (and (f64> sc0 1.0) (not (f64< (f64-vec-ref (bcore/bm25index-blk-max-score inf-idx) 0) sc0))))
+                   (_ nil))))
+    (and z-ok r-ok b-ok lev-ok qt-ok inf-ok)))
 
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
