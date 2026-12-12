@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2609,8 +2609,9 @@ pub fn xa_be_x64_leaf_r11_dead_p(xs: Val, r: Val, tails: Val, seen: Val) -> Val 
     xa_be_x64_leaf_r11_dead_wl(vec![xs], r, tails, seen)
 }
 
-/// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-pub fn xa_be_x64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, params: Val, ret_ty: Val, win64_p: Val, td: Val) -> Val {
+/// Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+/// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+pub fn xa_be_x64_leaf_compile_clone_opts(lfn: Val, flbl: Val, c_sym: Val, params: Val, ret_ty: Val, win64_p: Val, td: Val, untag_p: Val) -> Val {
     let ra_tgt = if al_truthy(&(win64_p)) {
         xa_be_x64_leaf_ra_tgt_win64()
     } else {
@@ -2644,12 +2645,21 @@ pub fn xa_be_x64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, params: Val
                 flbl,
                 concat(".Lleaf_", c_sym),
                 concat(".Llf_", concat(c_sym, "_")),
-                xa_be_x64_leaf_fix_regs_td(params, (if al_truthy(&(win64_p)) { vec![1, 2, 8, 9] } else { vec![7, 6, 2, 1, 8, 9] }), 0, None),
+                if al_truthy(&(untag_p)) {
+                    None
+                } else {
+                    xa_be_x64_leaf_fix_regs_td(params, (if al_truthy(&(win64_p)) { vec![1, 2, 8, 9] } else { vec![7, 6, 2, 1, 8, 9] }), 0, None)
+                },
                 ret_ty,
                 win64_p
             )
         }
     }
+}
+
+/// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+pub fn xa_be_x64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, params: Val, ret_ty: Val, win64_p: Val, td: Val) -> Val {
+    xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, ret_ty, win64_p, td, None)
 }
 
 /// AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
@@ -2732,8 +2742,9 @@ pub fn xa_be_a64_leaf_ra_tgt() -> Val {
     )
 }
 
-/// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-pub fn xa_be_a64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, ps: Val, rt: Val) -> Val {
+/// Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+/// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+pub fn xa_be_a64_leaf_compile_clone_opts(lfn: Val, flbl: Val, c_sym: Val, ps: Val, rt: Val, untag_p: Val) -> Val {
     let fm = map_put(HashMap::new(), xa_air_fn_name(lfn), vec![flbl, ""]);
     let cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         lfn,
@@ -2760,13 +2771,18 @@ pub fn xa_be_a64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, ps: Val, rt
                 ir,
                 flbl,
                 c_sym,
-                xa_be_a64_leaf_fix_regs(ps, 0, None),
+                (if al_truthy(&(untag_p)) { None } else { xa_be_a64_leaf_fix_regs(ps, 0, None) }),
                 head(rc),
                 tail(rc),
                 rt
             )
         }
     }
+}
+
+/// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+pub fn xa_be_a64_leaf_compile_clone(lfn: Val, flbl: Val, c_sym: Val, ps: Val, rt: Val) -> Val {
+    xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, ps, rt, None)
 }
 
 /// True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
@@ -3005,18 +3021,16 @@ fn xa_be_leaf_ut_cmp_bound(cn: Val, want_t: Val, fdef: Val, p_al: Val) -> Val {
             let rx = xa_be_leaf_ut_root(xa_air_v_op_arg1(nth(0, as_)), fdef, p_al, 12);
             if (q.is_none() || (q < -1000000000) || (q > 1000000000)) {
                 None
+            } else if ((al_truthy(&(want_t)) && (op == "l.lt")) || ((!al_truthy(&(want_t))) && (op == "l.ge"))) {
+                vec![rx, sym("hi"), (q - 1)]
+            } else if ((al_truthy(&(want_t)) && (op == "l.le")) || ((!al_truthy(&(want_t))) && (op == "l.gt"))) {
+                vec![rx, sym("hi"), q]
+            } else if ((al_truthy(&(want_t)) && (op == "l.gt")) || ((!al_truthy(&(want_t))) && (op == "l.le"))) {
+                vec![rx, sym("lo"), (q + 1)]
+            } else if ((al_truthy(&(want_t)) && (op == "l.ge")) || ((!al_truthy(&(want_t))) && (op == "l.lt"))) {
+                vec![rx, sym("lo"), q]
             } else {
-                if ((al_truthy(&(want_t)) && (op == "l.lt")) || ((!al_truthy(&(want_t))) && (op == "l.ge"))) {
-                    vec![rx, sym("hi"), (q - 1)]
-                } else if ((al_truthy(&(want_t)) && (op == "l.le")) || ((!al_truthy(&(want_t))) && (op == "l.gt"))) {
-                    vec![rx, sym("hi"), q]
-                } else if ((al_truthy(&(want_t)) && (op == "l.gt")) || ((!al_truthy(&(want_t))) && (op == "l.le"))) {
-                    vec![rx, sym("lo"), (q + 1)]
-                } else if ((al_truthy(&(want_t)) && (op == "l.ge")) || ((!al_truthy(&(want_t))) && (op == "l.lt"))) {
-                    vec![rx, sym("lo"), q]
-                } else {
-                    None
-                }
+                None
             }
         }
     }
@@ -3616,8 +3630,8 @@ fn xa_be_leaf_ut_rw_inst(ins: Val, sc_m: Val, b01_m: Val, sar_m: Val, ub_m: Val,
             (xa_list_len(as_) == 2) &&
             al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
-            (!((sar_m.get(xa_air_v_op_arg1(nth(0, as_)))).is_none())) &&
-            (!((xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)))).is_none()))) {
+            (!(sar_m.get(xa_air_v_op_arg1(nth(0, as_)))).is_none()) &&
+            (!(xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)))).is_none())) {
             let sv = xa_air_v_op_arg1(nth(0, as_));
             let sr = sar_m.get(sv);
             let q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)));
@@ -3946,7 +3960,7 @@ pub fn xa_be_x64_leaf_untag_clone_try(d: Val, flbl: Val, idx: Val, td: Val) -> V
         if lfn.is_none() {
             None
         } else {
-            xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, "void", None, td)
+            xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", None, td, true)
         }
     } else {
         None
@@ -3966,7 +3980,7 @@ pub fn xa_be_a64_leaf_untag_clone_try(d: Val, flbl: Val, idx: Val) -> Val {
         if lfn.is_none() {
             None
         } else {
-            xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, params, "void")
+            xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", true)
         }
     } else {
         None
