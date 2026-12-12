@@ -193,40 +193,39 @@
                        (store val (i64->ptr (+ slots (shl i 3))) 0 bv) (set! p (+ (+ p 4) n)) (set! i (+ i 1)))))) tail)
         tail))))
 
-;; Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-;; and skips unused nursery mmap when `uses-heap` is nil.
-(def- xa-be-wasm-diet-init-tc-routine (uses-syms uses-heap)
-  (list 'routine "rt_init_main_tc" '((argc i64) (argv i64) (nursery_bytes i64)) '-> nil
-    '(attrs noguard)
-    (if uses-heap
-      '(let ((nur i64 (call "rt_pal_mmap_anon_raw" nursery_bytes)))
-         (if (or (<= nur 0) (u> nur -4096)) (call-void "rt_pal_exit" 1))
-         (store i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes)
-         (let ((end i64 (+ nur nursery_bytes)))
-           (tc-store nursery-start nur)
-           (tc-store nursery-end end)
-           (tc-store nursery-size nursery_bytes)
-           (tc-store semi-size nursery_bytes)
-           (tc-store ffi-saved-hp nur)
-           (tc-store ffi-saved-hl end)
-           (hp-set nur)
-           (hl-set end)))
-      '(store i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes))
-    '(store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0 -7046029254386353131)
-    '(store i64 (i64->ptr (sym-addr "rt_val_empty_str")) 0 (+ (sym-addr "rt_str_empty") 2))
-    (if uses-syms
-      '(progn
-         (let ((tab i64 (call "rt_pal_mmap_anon_raw" 135168)))
-           (if (or (<= tab 0) (u> tab -4096)) (call-void "rt_pal_exit" 1))
-           (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab))
-         (let ((tv val (call "rt_intern_buf_ptr" (+ (sym-addr "rt_wasm_static_str_t") 16) 1)))
-           (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv)))
-      '(progn
-         (store i64 (i64->ptr (sym-addr "rt_wasm_static_sym_t")) 8 (+ (sym-addr "rt_wasm_static_str_t") 2))
-         (store i64 (i64->ptr (sym-addr "rt_val_t")) 0 (+ (sym-addr "rt_wasm_static_sym_t") 3))))
-    '(tc-store ffi-saved-hp (hp-get))
-    '(tc-store ffi-saved-hl (hl-get))
-    '(tc-store ffi-tramp-prev 1)))
+;; Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+;; skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
+(def- xa-be-wasm-diet-init-tc-routine (uses-syms uses-heap mcu-p)
+  (xa-append-fast
+    (list 'routine "rt_init_main_tc" '((argc i64) (argv i64) (nursery_bytes i64)) '-> nil
+      '(attrs noguard)
+      (if uses-heap
+        '(let ((nur i64 (call "rt_pal_mmap_anon_raw" nursery_bytes)))
+           (if (or (<= nur 0) (u> nur -4096)) (call-void "rt_pal_exit" 1))
+           (store i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes)
+           (let ((end i64 (+ nur nursery_bytes)))
+             (tc-store nursery-start nur)
+             (tc-store nursery-end end)
+             (tc-store nursery-size nursery_bytes)
+             (tc-store semi-size nursery_bytes)
+             (tc-store ffi-saved-hp nur)
+             (tc-store ffi-saved-hl end)
+             (hp-set nur)
+             (hl-set end)))
+        '(store i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes))
+      '(store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0 -7046029254386353131)
+      '(store i64 (i64->ptr (sym-addr "rt_val_empty_str")) 0 (+ (sym-addr "rt_str_empty") 2))
+      (if uses-syms
+        '(progn
+           (let ((tab i64 (call "rt_pal_mmap_anon_raw" 135168)))
+             (if (or (<= tab 0) (u> tab -4096)) (call-void "rt_pal_exit" 1))
+             (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab))
+           (let ((tv val (call "rt_intern_buf_ptr" (+ (sym-addr "rt_wasm_static_str_t") 16) 1)))
+             (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv)))
+        '(progn
+           (store i64 (i64->ptr (sym-addr "rt_wasm_static_sym_t")) 8 (+ (sym-addr "rt_wasm_static_str_t") 2))
+           (store i64 (i64->ptr (sym-addr "rt_val_t")) 0 (+ (sym-addr "rt_wasm_static_sym_t") 3)))))
+    (if mcu-p nil '((tc-store ffi-saved-hp (hp-get)) (tc-store ffi-saved-hl (hl-get)) (tc-store ffi-tramp-prev 1)))))
 
 ;; Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
 ;; `has-big` is false), plus a compact loop `rt_w1n_fmt_u64` under `--wasm-compact` (dropping ~4.4 KiB of unrolled helpers).
@@ -1310,14 +1309,14 @@
         (call-void "rt_err_not_num") (ret 0)))))
 
 ;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
-(def- xa-be-wasm-rt-diet-overrides-for (caps rt-set compact-p ffi-fix-p)
+(def- xa-be-wasm-rt-diet-overrides-for (caps rt-set compact-p ffi-fix-p mcu-p)
   (let* ((uses-syms (not (null (get caps "uses-syms"))))
          (uses-heap (not (null (get caps "uses-heap"))))
          (has-big (not (null (get caps "has-big"))))
          (has-flt (or (not (null (get caps "has-f64"))) (not (null (get caps "has-f64v")))
                       (not (null (get caps "has-f32v"))) (not (null (get caps "has-f64s")))))
          (r0 (cons '(routine "rt_restore_heap_regs" () -> () (attrs noguard) (ret))
-               (cons (xa-be-wasm-diet-init-tc-routine uses-syms uses-heap)
+               (cons (xa-be-wasm-diet-init-tc-routine uses-syms uses-heap mcu-p)
                  (xa-append-fast (xa-be-wasm-diet-gc-hooks uses-syms rt-set compact-p)
                    (xa-append-fast (xa-be-wasm-diet-eq-routines caps has-flt compact-p)
                      (xa-append-fast (xa-be-wasm-diet-hamt-routines rt-set)
@@ -1710,11 +1709,11 @@
       (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f) acc))))))
 
 ;; Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
-(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p)
+(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p mcu-p)
   (let* ((ovrs0 (xa-append-fast own-base
                   (xa-append-fast (xa-be-wasm-rt-override-routines)
                     (xa-append-fast (xa-be-wasm-bulk-rt-overrides)
-                      (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p ffi-fix-p)))))
+                      (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p ffi-fix-p mcu-p)))))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
          (zb (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre))
          (st (if (null zb) st-pre (xa-be-wasm-overlay-forms zb st-pre t)))
@@ -1725,7 +1724,7 @@
       ((and (not (null vis)) (xa-be-wasm-map-eq-p caps caps-next) (xa-be-wasm-map-eq-p vis vis-next))
        (list caps-next vis-next st))
       ((fx<= rem 1) (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
-      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p)))))
+      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p mcu-p)))))
 
 ;; True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 (def- xa-be-wasm-has-str-p (xs s)
@@ -1819,15 +1818,15 @@
 (def- xa-be-wasm-find-fn (nm fns)
   (cond ((null fns) nil) ((equal (str (xa-air-fn-name (car fns))) nm) (car fns)) (t (xa-be-wasm-find-fn nm (cdr fns)))))
 
-;; Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-;; Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-(def xa-be-wasm-build-rt (td lmod cmod dm bclo-flbls bclo-refs0 exps exts caps0)
+;; Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+(def xa-be-wasm-build-rt-mode (td lmod cmod dm bclo-flbls bclo-refs0 exps exts caps0 lib-p allow-mcu)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (ufns (xa-air-mod-funcs lmod))
          (ffi-fix-p (and (pairp exps) (xa-be-wasm-exps-fix-p exps ufns)))
          (caps-in (if ffi-fix-p (xa-be-wasm-analyze-caps lmod dm nil exts bclo-flbls) caps0))
-         (r0 (xa-be-wasm-root-fns ufns dm
-               (xa-append-fast bclo-flbls '("rt_init_main_tc" "rt_wasm_ffi_alloc" "rt_wasm_ffi_free"))))
+         (mcu-p (and allow-mcu (xa-be-wasm-mcu-cand-p td lib-p caps-in exps exts bclo-flbls ufns)))
+         (seed-rt (if mcu-p '("rt_init_main_tc") '("rt_init_main_tc" "rt_wasm_ffi_alloc" "rt_wasm_ffi_free")))
+         (r0 (xa-be-wasm-root-fns ufns dm (xa-append-fast bclo-flbls seed-rt)))
          (r1 (if (pairp bclo-flbls) (cons "rt_err_arity_clo" r0) r0))
          (r2 (if (pairp exps) (xa-be-wasm-exp-roots exps r1) r1))
          (r3a (if (or (pairp exts) (get caps-in "uses-ffi-cleanup")) (cons "rt_ffi_cleanup_unwind" r2) r2))
@@ -1844,7 +1843,7 @@
                         (null (get caps-in "uses-arena")) (null (get caps-in "uses-ffi-cleanup"))
                         (null exps) (null exts) (null bclo-flbls)))
          (fast-forms (if fast-try
-                       (cons (xa-be-wasm-diet-init-tc-routine nil nil)
+                       (cons (xa-be-wasm-diet-init-tc-routine nil nil nil)
                          (cons '(routine "rt_restore_heap_regs" () -> () (attrs noguard) (ret))
                            (cons '(routine "rt_sb_stack_err" () -> () (attrs noguard noreturn) (call-void "rt_wasm_stack_trap") (ret))
                              own-base)))
@@ -1857,11 +1856,11 @@
     (if (and fast-try (xa-be-wasm-all-fast-ok-p (map-keys fvis) (nth 1 fst)))
       (let* ((ofrms (xa-be-wasm-pick-own (map-keys (nth 5 fst)) fvis (nth 4 fst) (map) nil))
              (ofns (xa-air-rt-lower-routines ofrms td (nth 2 fst))))
-        (list nil ofns (map) (map) nil caps-in bclo-refs0))
-      (xa-be-wasm-build-rt-general td cmod r6 own-base bclo-refs0 bclo-tbl caps-in ffi-fix-p))))
+        (list nil ofns (map) (map) nil caps-in bclo-refs0 nil))
+      (xa-be-wasm-build-rt-general td cmod r6 own-base bclo-refs0 bclo-tbl caps-in ffi-fix-p mcu-p))))
 
 ;; General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
-(def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p)
+(def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p mcu-p)
   (let* ((wo (nth 8 td))
          (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
          (forms (xa-air-rt-full-merged-forms-for td))
@@ -1873,7 +1872,7 @@
                       "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh"))
          (base-roots (xa-append-fast sys-roots roots))
          (eb-fmap (xa-be-wasm-eb-collect-forms forms (map)))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p mcu-p))
          (caps (nth 0 fp))
          (vis (nth 1 fp))
          (st (nth 2 fp))
@@ -1887,7 +1886,7 @@
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod)))
          (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
          (rt-lbl-map (xa-air-rt-add-tramp-lbls (nth 3 st))))
-    (list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)))
+    (list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1 mcu-p)))
 
 ;; Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.
 (def xa-be-wasm-stub-missing-dep (nm mc)
