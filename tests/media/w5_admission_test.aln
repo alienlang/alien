@@ -676,13 +676,33 @@
                            (res/err-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits wb (fx- wk 1)))))
                       "w6-lut2d-fusion-admission" errs)))))))))))
 
+;; Verifies wide ResizeArea plan construction and resize (16384x1 -> 8192x1) runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-wide-area-resize-plan ((errs (list str))) -> (list str)
+  (let* ((p (mres/resize-build-plan 16384 2 8192 2 4 (mres/ResizeArea)))
+         (fl (mf/frame-default-limits))
+         (pl (mf/pipeline-default-limits))
+         (ok-run
+          (match (mf/frame-make-packed 16384 1 'rgba8 (u8-vec-make (fx* 16384 4) 120) fl)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (mres/resize-frame f 8192 1 (mres/ResizeArea) fl pl)
+               ((res/Err _) nil)
+               ((res/Ok out)
+                (let ((pd (at (mf/frame-buffers out) 0)))
+                  (and (fx= (mf/frame-width out) 8192)
+                       (fx= (mf/frame-height out) 1)
+                       (fx= (u8-vec-ref pd 0) 120)
+                       (fx= (u8-vec-ref pd (fx- (fx* 8192 4) 1)) 120)))))))))
+    (chk (and (mres/resizeplan-p p) ok-run) "wide-area-resize-plan-8192" errs)))
+
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)
   (let* ((e0 (test-png-admission nil))
          (e1 (test-pipeline-admission e0))
          (e2 (test-h1-and-h3 e1))
          (e3 (test-w6-admission-bounds e2))
-         (errs (test-lut2d-fusion-admission e3)))
+         (e4 (test-lut2d-fusion-admission e3))
+         (errs (test-wide-area-resize-plan e4)))
     (if (null errs)
       "MEDIA_W5_ADMISSION_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
