@@ -871,17 +871,23 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
           ? xacErrOpts(opts, "compile", "output aliases the XAO linker", 1n, t0)
           : (() => {
             const manOpt = (opts.get("manifest") ?? null);
+            const mtxt = (
+              (manOpt === null)
+                ? (() => {
+                  const xfiles = (opts.get("xao-files") ?? null);
+                  if ((xfiles === null)) {
+                    return ((opts.get("file") ?? null) + "\n");
+                  } else {
+                    return (stringJoin(xfiles, "\n") + "\n");
+                  }
+                })()
+                : null
+            );
             return xacLetOkWith(
               e(xacErrOpts(opts, "compile", e, 1n, t0)),
-              (tmpDir(((manOpt === null) ? xacMktempDir("xa_cli_man") : cons(true, null))))(),
+              (manStage(((manOpt === null) ? xacStageSource(mtxt) : cons(true, null))))(),
               (() => {
-                const tmpMan = ((manOpt === null) ? xacPathJoin(tmpDir, "tmp.manifest") : null);
-                const manPath = ((manOpt === null) ? tmpMan : manOpt);
-                if ((!(tmpMan === null))) {
-                  const xfiles = (opts.get("xao-files") ?? null);
-                  const mtxt = ((xfiles === null) ? ((opts.get("file") ?? null) + "\n") : (stringJoin(xfiles, "\n") + "\n"));
-                  writeFile(tmpMan, mtxt);
-                }
+                const manPath = ((manOpt === null) ? tail(manStage) : manOpt);
                 const workersS = (opts.get("workers") ?? null);
                 const r0 = reverse([linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir]);
                 const r1 = (al_truthy(xacPosUintStr(workersS)) ? xacPushOptKv(r0, "--workers", workersS) : r0);
@@ -909,7 +915,7 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
                 const err = nth(2n, ex);
-                xacRmTempDir(tmpDir);
+                xacCleanupSourceStage(manStage);
                 if (((!(rc === 0n)) &&
                   al_truthy(xacElfExeTargetP(opts)) &&
                   al_truthy((opts.get("xao-nan-fallback") ?? null)) &&

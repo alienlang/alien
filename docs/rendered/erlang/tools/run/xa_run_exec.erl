@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 72 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 73 fns, 0 structs | 58 effectful]
 % effects: sys-exec=28
 -module(alien_mod).
 -export([xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/11, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_stamp/2, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4]).
@@ -820,10 +820,34 @@ xar_read_valid_hint_key(CanonDir, Hkey) ->
             end
     end.
 
+%% Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
+% local
+% !caps: (!fs-ro !try)
+% -spec xar_fast_canon_reg(string()) -> any().
+xar_fast_canon_reg(P) ->
+    St0 = case al_truthy(xar_abs_clean_p(P)) of
+        true -> sys_lstat(P);
+        false -> nil
+    end,
+    case al_truthy(xar_reg_stat_p(St0)) of
+        true -> al_cons(P, St0);
+        false ->
+            Rp = xar_realpath(P),
+            case (Rp =:= nil orelse Rp =:= []) of
+                true -> nil;
+                false ->
+                    St = sys_lstat(Rp),
+                    case al_truthy(xar_reg_stat_p(St)) of
+                        true -> al_cons(Rp, St);
+                        false -> nil
+                    end
+            end
+    end.
+
 %% Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 % !caps: (!fs-ro !exec !try)
 % -spec xar_verify_fast_warm_entry(string(), any(), string(), any(), string(), any(), string(), any(), string(), xar_opts(), string(), string()) -> xar_tagresult().
-xar_verify_fast_warm_entry(CanonDir, StDir0, Sent, StSent, RpComp, StC1, RpCli, StC2, CandKey, Opts, BodyBlob, UidStr) ->
+xar_verify_fast_warm_entry(CanonDir, StDir0, Sent, StSent, RpComp, StC1, RpCli, StC2, CandKey, Opts, BodySha, UidStr) ->
     Entry = xar_path_join(CanonDir, ("script-" ++ CandKey)),
     Sidecar = (Entry ++ ".sha256"),
     StBin = sys_lstat(Entry),
@@ -854,7 +878,7 @@ xar_verify_fast_warm_entry(CanonDir, StDir0, Sent, StSent, RpComp, StC1, RpCli, 
                         true -> [miss];
                         false ->
                             ToolFp = (RpComp ++ ":" ++ al_at(RComp, 3) ++ "\n" ++ RpCli ++ ":" ++ al_at(RCli, 3)),
-                            RealKey = xar_compute_cache_key_blob(Opts, ToolFp, BodyBlob),
+                            RealKey = xar_compute_cache_key_sha(Opts, ToolFp, BodySha),
                             case (not (RealKey =:= CandKey)) of
                                 true -> [miss];
                                 false ->
@@ -902,46 +926,51 @@ xar_try_fast_warm_hit(RawDir, Opts, Compiler, Cli, Src, Mods, ProcEnv, ProcSt, M
                     case (not (al_truthy(xar_dir_stat_p(StDir0)) andalso ((al_nth(2, StDir0) band 4095) =:= 448))) of
                         true -> [miss];
                         false ->
-                            CanonDir = xar_realpath(Clean),
+                            CanonDir = case al_truthy(xar_abs_clean_p(Clean)) of
+                                true -> Clean;
+                                false -> xar_realpath(Clean)
+                            end,
                             case ((CanonDir =:= nil orelse CanonDir =:= []) orelse
                                 (not al_truthy(xar_posix_dac_mount_p(Mnts, CanonDir)))) of
                                 true -> [miss];
                                 false ->
                                     Sent = xar_path_join(CanonDir, ".alien-run-v2-owner"),
                                     StSent = sys_lstat(Sent),
-                                    RpComp = xar_realpath(Compiler),
-                                    RpCli = xar_realpath(Cli),
-                                    case ((not (al_truthy(xar_reg_stat_p(StSent)) andalso ((al_nth(2, StSent) band 4095) =:= 384))) orelse
-                                        (RpComp =:= nil orelse RpComp =:= []) orelse
-                                        (RpCli =:= nil orelse RpCli =:= [])) of
+                                    C1 = case (al_truthy(xar_reg_stat_p(StSent)) andalso ((al_nth(2, StSent) band 4095) =:= 384)) of
+                                        true -> xar_fast_canon_reg(Compiler);
+                                        false -> nil
+                                    end,
+                                    C2 = case (not (C1 =:= nil orelse C1 =:= [])) of
+                                        true -> xar_fast_canon_reg(Cli);
+                                        false -> nil
+                                    end,
+                                    case (C2 =:= nil orelse C2 =:= []) of
                                         true -> [miss];
                                         false ->
-                                            StC1 = sys_lstat(RpComp),
-                                            StC2 = sys_lstat(RpCli),
-                                            case ((not al_truthy(xar_reg_stat_p(StC1))) orelse (not al_truthy(xar_reg_stat_p(StC2)))) of
+                                            RpComp = al_car(C1),
+                                            StC1 = al_cdr(C1),
+                                            RpCli = al_car(C2),
+                                            StC2 = al_cdr(C2),
+                                            BodySha = xar_build_key_body_sha(Src, Mods),
+                                            Hkey = xar_compute_hint_key_sha(Opts, RpComp, StC1, RpCli, StC2, BodySha),
+                                            CandKey = xar_read_valid_hint_key(CanonDir, Hkey),
+                                            case (CandKey =:= nil orelse CandKey =:= []) of
                                                 true -> [miss];
                                                 false ->
-                                                    BodyBlob = xar_build_key_body_blob(Src, Mods),
-                                                    Hkey = xar_compute_hint_key_blob(Opts, RpComp, StC1, RpCli, StC2, BodyBlob),
-                                                    CandKey = xar_read_valid_hint_key(CanonDir, Hkey),
-                                                    case (CandKey =:= nil orelse CandKey =:= []) of
-                                                        true -> [miss];
-                                                        false ->
-                                                            xar_verify_fast_warm_entry(
-                                                                CanonDir,
-                                                                StDir0,
-                                                                Sent,
-                                                                StSent,
-                                                                RpComp,
-                                                                StC1,
-                                                                RpCli,
-                                                                StC2,
-                                                                CandKey,
-                                                                Opts,
-                                                                BodyBlob,
-                                                                UidStr
-                                                            )
-                                                    end
+                                                    xar_verify_fast_warm_entry(
+                                                        CanonDir,
+                                                        StDir0,
+                                                        Sent,
+                                                        StSent,
+                                                        RpComp,
+                                                        StC1,
+                                                        RpCli,
+                                                        StC2,
+                                                        CandKey,
+                                                        Opts,
+                                                        BodySha,
+                                                        UidStr
+                                                    )
                                             end
                                     end
                             end

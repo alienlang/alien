@@ -4822,6 +4822,22 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "cache-conc-elf-parity",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "ccelf",
+        xrt_aln_script(
+          repo,
+          "tests/multi_target/cache_concurrency_elf_parity_test.aln",
+          nullptr
+        ),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p9-a64-lib-simd-ffi",
       "",
       std::vector<AlVal>{
