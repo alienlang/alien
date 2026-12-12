@@ -414,6 +414,40 @@
       (equal mnem ".short") (equal mnem ".long") (equal mnem ".quad")
       (equal mnem "(bad)")))
 
+;; Parse the positive byte magnitude of a negative %rbp/%ebp displacement (e.g. "-0x2000(%rbp" -> 8192),
+;; returning 0 if no negative %rbp displacement is present, or -1 if unparseable.
+(def- x64-neg-rbp-disp ((clean str)) -> i64
+  (let ((d1 (x64-neg-disp-val clean "(%rbp" 0 0))
+        (d2 (x64-neg-disp-val clean "(%ebp" 0 0)))
+    (cond ((or (fx< d1 0) (fx< d2 0)) -1)
+          ((fx> d1 d2) d1)
+          (t d2))))
+
+;; Scan clean for negative displacements before needle and return maximum magnitude (or -1 on error).
+(def- x64-neg-disp-val ((s str) (needle str) (from i64) (best i64)) -> i64
+  (let ((pos (string-find s needle from)))
+    (if (fx< pos 0)
+      best
+      (let ((mpos (x64-minus-pos-before s (fx- pos 1))))
+        (if (fx< mpos 0)
+          (x64-neg-disp-val s needle (fx+ pos 1) best)
+          (let ((v (parse-imm (sub s (fx+ mpos 1) pos))))
+            (if (fx< v 0)
+              -1
+              (x64-neg-disp-val s needle (fx+ pos 1) (if (fx> v best) v best)))))))))
+
+;; Walk backward over hex/dec/x digits before '(' and return index of '-', or -1.
+(def- x64-minus-pos-before ((s str) (i i64)) -> i64
+  (if (fx< i 0)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 45) i)
+        ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))
+             (and (fx>= c 65) (fx<= c 70)) (fx= c 120) (fx= c 88))
+         (x64-minus-pos-before s (fx- i 1)))
+        (t -1)))))
+
 ;; Return true iff AT&T x86-64 operand list contains a negative displacement off %rsp or %esp (red-zone access).
 (def- x64-neg-sp-ref-p ((clean str)) -> bool
   (or (x64-neg-disp-before-p clean "(%rsp") (x64-neg-disp-before-p clean "(%esp")))
@@ -556,8 +590,16 @@
          (if (fx< imm 0)
            (vec nil (cat "unparseable AArch64 pre-index sp imm: " ops) 0 nil nil)
            (vec t "" imm nil nil))))
+      ((s/contains clean "[sp], #-")
+       (vec nil (cat "forbidden negative AArch64 post-index sp writeback: " mnem " " ops) 0 nil nil))
       ((and (or (equal mnem "ldp") (equal mnem "ldr")) (s/contains clean "[sp], #"))
-       (vec t "" 0 nil nil))
+       (let* ((p0 (string-find clean "[sp], #" 0))
+              (imm (parse-imm (s/trim (sub clean (fx+ p0 7) (len clean))))))
+         (if (fx< imm 0)
+           (vec nil (cat "unparseable/negative AArch64 post-index sp imm: " ops) 0 nil nil)
+           (vec t "" 0 nil nil))))
+      ((s/contains clean "[sp],")
+       (vec nil (cat "unmodelled AArch64 post-index sp writeback: " mnem " " ops) 0 nil nil))
       ((or (equal mnem "blr") (equal mnem "br") (equal mnem "blraa")
            (equal mnem "blrab") (equal mnem "braa") (equal mnem "brab"))
        (vec nil (cat "indirect AArch64 call/branch forbidden: " mnem " " ops) 0 nil nil))
@@ -603,28 +645,47 @@
               (cons rest "")
               (cons (sub rest 0 cut) (s/trim (sub rest (fx+ cut 1) (len rest)))))))))))
 
+;; Verify every x86-64 function's max negative %rbp displacement fits within its allocated local stack frame.
+(def- check-rbp-bounds-loop ((fns (list str)) (frames (map str i64)) (rbp-max (map str i64))) -> (pair bool str)
+  (if (null fns)
+    (cons t "")
+    (let* ((f (car fns))
+           (need (map-get-or rbp-max f 0))
+           (have (map-get-or frames f 0)))
+      (if (fx> need have)
+        (cons nil (cat f ": x86-64 negative %rbp red-zone access (-" (str need) " B) exceeds allocated frame (" (str have) " B)"))
+        (check-rbp-bounds-loop (cdr fns) frames rbp-max)))))
+
 ;; Parse all functions from `objdump -d` output into (vec ok err-msg frame-map edges-map).
 ;; Each edge entry is (cons callee-name is-tail-bool).
 (def- parse-objdump-loop ((lines (list str)) (arch str) (cur str)
                           (frames (map str i64)) (edges (map str list))) -> (vec any)
+  (parse-objdump-loop-ex lines arch cur frames edges (map)))
+
+;; Inner loop tracking frames, call/tail edges, and x86-64 negative %rbp displacement watermarks.
+(def- parse-objdump-loop-ex ((lines (list str)) (arch str) (cur str)
+                             (frames (map str i64)) (edges (map str list))
+                             (rbp-max (map str i64))) -> (vec any)
   (if (null lines)
-    (vec t "" frames edges)
+    (let ((rc (if (equal arch "x64") (check-rbp-bounds-loop (map-keys rbp-max) frames rbp-max) (cons t ""))))
+      (if (car rc) (vec t "" frames edges) (vec nil (cdr rc) frames edges)))
     (let* ((ln (car lines))
            (tr (s/trim ln)))
       (cond
         ((and (s/ends-with tr ">:") (s/contains tr "<"))
          (let ((fn-nm (extract-angle-sym tr)))
-           (parse-objdump-loop (cdr lines) arch fn-nm
+           (parse-objdump-loop-ex (cdr lines) arch fn-nm
              (if (has frames fn-nm) frames (put frames fn-nm 0))
-             (if (has edges fn-nm) edges (put edges fn-nm nil)))))
+             (if (has edges fn-nm) edges (put edges fn-nm nil))
+             rbp-max)))
         ((fx= (len cur) 0)
-         (parse-objdump-loop (cdr lines) arch cur frames edges))
+         (parse-objdump-loop-ex (cdr lines) arch cur frames edges rbp-max))
         (t
          (let* ((mo (split-objdump-insn ln))
                 (mnem (car mo))
                 (ops (cdr mo)))
            (if (fx= (len mnem) 0)
-             (parse-objdump-loop (cdr lines) arch cur frames edges)
+             (parse-objdump-loop-ex (cdr lines) arch cur frames edges rbp-max)
              (let ((res (if (equal arch "x64")
                           (analyze-x64-insn mnem ops cur)
                           (analyze-a64-insn mnem ops cur))))
@@ -633,13 +694,19 @@
                  (let* ((delta (at res 2))
                         (callee (at res 3))
                         (is-tail (at res 4))
+                        (rbp-d (if (equal arch "x64") (x64-neg-rbp-disp (strip-op-comment ops "x64")) 0))
                         (frames1 (if (fx> delta 0)
                                    (put frames cur (fx+ (map-get-or frames cur 0) delta))
                                    frames))
                         (edges1 (if (stringp callee)
                                   (put edges cur (cons (cons callee is-tail) (map-get-or edges cur nil)))
-                                  edges)))
-                   (parse-objdump-loop (cdr lines) arch cur frames1 edges1)))))))))))
+                                  edges))
+                        (rbp1 (if (fx> rbp-d (map-get-or rbp-max cur 0))
+                                (put rbp-max cur rbp-d)
+                                rbp-max)))
+                   (if (fx< rbp-d 0)
+                     (vec nil (cat cur ": unparseable x86-64 negative %rbp displacement: " ops) frames edges)
+                     (parse-objdump-loop-ex (cdr lines) arch cur frames1 edges1 rbp1))))))))))))
 
 ;; Fold worst-case stack depth over one function's callee list (each item is (cons callee is-tail)).
 (def- dfs-callees-loop ((fn-nm str) (self-sz i64) (arch str)
