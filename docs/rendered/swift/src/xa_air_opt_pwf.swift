@@ -747,18 +747,10 @@ func xaAirPwfRoBlksP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     }
 }
 
+/// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 func xaAirPwfRoFns(_ fns: Any?, _ acc: Any?) -> Any? {
-    if fns == nil {
-        return acc
-    } else {
-        let fn = fns.0
-        let blks = xaAirFnBlocks(fn)
-        let nb = (vecp(blks) ? Int64(blks.count) : 0)
-        return xaAirPwfRoFns(
-            fns.1,
-            ((nb > 0 && xaAirPwfRoBlksP(blks, 0, nb) != nil) ? acc.merging([String(xaAirFnName(fn)): true]) { _, new in new } : acc)
-        )
-    }
+    _ = acc
+    return xaAirPwfRoFnsGfp(fns)
 }
 
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -1796,7 +1788,7 @@ func xaAirPwfRun(_ fn: Any?, _ blocks: Any?, _ nb: Any?, _ roFns: Any?) -> Any? 
     let defs0 = xaAirPwfDefs(blocks, 0, nb, nil, 0, [:])
     let uses0 = xaAirPwfUses(blocks, 0, nb, [:])
     let sites0 = xaAirPwfSites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, nil)
-    let fnC = (xaListLen(sites0) >= 3 ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, uses0, sites0) : fn)
+    let fnC = (xaListLen(sites0) >= 3 ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, cfg0.1, uses0, sites0) : fn)
     let fused = !(fnC == fn)
     let fn_2 = fnC
     let blocks_2 = (fused != nil ? xaAirFnBlocks(fn_2) : blocks)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2878,6 +2878,27 @@ fn xa_air_dp_vec_kind_p(fs: Val) -> Val {
     }
 }
 
+/// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+// local
+fn xa_air_dp_packed_vec_kind_p(fs: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if (pairp(head(fs)) &&
+        (head(head(fs)).to_string() == "kind") &&
+        pairp(tail(head(fs))) &&
+        al_truthy(&({
+            let k = (nth(1, head(fs))).to_string();
+            (
+                (k == "i64-vec") ||
+                ((k == "i32-vec") || ((k == "f64-vec") || ((k == "f32-vec") || (k == "u8-vec"))))
+            )
+        }))) {
+        true
+    } else {
+        xa_air_dp_packed_vec_kind_p(tail(fs))
+    }
+}
+
 /// Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 pub fn xa_air_opt_kb_low_step(m: Val, step: i64) -> Val {
     if ((step >= 65536) || (!(al_mod(m, al_wrap((step * 2))) == 0))) {
@@ -2939,7 +2960,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
         let k = (if al_truthy(&(vk)) { xa_air_dp_len_is_fact(fs) } else { None });
         if (!k.is_none()) {
             cons(sym("imm"), k)
-        } else if (al_truthy(&(vk)) ||
+        } else if (al_truthy(&(xa_air_dp_packed_vec_kind_p(fs))) ||
             ((ptr_m.len() > 0) &&
                 (ptr_m.contains_key(concat("s104:", vn)) || ptr_m.contains_key(concat("s104:", rv))))) {
             let ck = concat("vl:", rv);
