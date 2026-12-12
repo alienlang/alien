@@ -614,6 +614,17 @@
                 (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 1))
                 (fx= (len (http/httpcachecontrol-directives cc)) 8)))
           ((res/Err _) nil)))
+      ;; Wasm32 O(1)-stack Cache-Control regression: 256 directives ok, 257 rejected.
+      (ck "cache-control 256 directives ok in O(1) stack and 257 rejected"
+        (let* ((d256 (rep "x=1, " 255))
+               (cc256 (cat d256 "x=1"))
+               (cc257 (cat d256 "x=1, x=1")))
+          (and (match (http/http-parse-cache-control cc256)
+                 ((res/Ok cc) (fx= (len (http/httpcachecontrol-directives cc)) 256))
+                 ((res/Err _) nil))
+               (match (http/http-parse-cache-control cc257)
+                 ((res/Err _) t)
+                 ((res/Ok _) nil)))))
       ;; http-parse-byte-range and http-resolve-byte-range
       (ck "byte-range multi-spec + 64-bit offsets"
         (match (http/http-parse-byte-range "BYTES=0-499, 500-, -200, 10000000000-20000000000")

@@ -271,18 +271,6 @@
           (fxor (fxshl (i32-vec-ref lut (fx+ 4192 (fx+ (i32-vec-ref lut (fx+ 4160 l)) k))) 5) l)
           (long-scan32 lut w (fx+ l 1))))))
 
-  ;; Decodes one code longer than 12 bits on i32-vec lut, enforcing lim before appending to block long-code DoS bypasses.
-  (def- dec-long32 ((lut i32-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
-    (let* ((w (if (fx>= nb 30) (fxshr acc (fx- nb 30)) (fxshl acc (fx- 30 nb))))
-           (hit (long-scan32 lut w 13))
-           (l (fxand hit 31)))
-      (cond
-        ((or (fx< hit 0) (fx> l nb)) (dec-end acc nb lim sb))
-        ((fx= (fxshr hit 5) 256) (values "" 1))
-        ((fx>= (strbuf-len sb) lim) (values "" 4))
-        (t (let ((r (fx- nb l)))
-             (dec32 lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim))))))
-
   ;; Finishes the final nb < 12 bits on i32-vec lut (no remaining input bytes).
   (def- dec-tail32 ((lut i32-vec) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
     (if (fx= nb 0)
@@ -298,8 +286,8 @@
           (t (let ((r (fx- nb l1)))
                (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255)))))))))
 
-  ;; Fast decode loop on i32-vec lut: leaves high bits of acc unmasked while draining nb >= 12 (masking only on
-  ;; refill/long/tail), keeping full unpacked lim without any artificial 64 MiB cap.
+  ;; Fast decode loop on i32-vec lut (self-tail-recursive for O(1) Wasm32 stack): leaves high bits of acc unmasked while
+  ;; draining nb >= 12 (masking only on refill/long/tail), keeping full unpacked lim without any artificial 64 MiB cap.
   (def- dec32 ((lut i32-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
     (if (fx>= nb 12)
       (let* ((e (i32-vec-ref lut (fxand (fxshr acc (fx- nb 12)) 4095)))
@@ -308,7 +296,15 @@
           (let ((a0 (fxand acc (fx- (fxshl 1 nb) 1))))
             (if (and (fx< nb 30) (fx< i n))
               (dec32 lut s (fx+ i 1) n (fxor (fxshl a0 8) (byte s i)) (fx+ nb 8) sb lim)
-              (dec-long32 lut s i n a0 nb sb lim)))
+              (let* ((w (if (fx>= nb 30) (fxshr a0 (fx- nb 30)) (fxshl a0 (fx- 30 nb))))
+                     (hit (long-scan32 lut w 13))
+                     (l (fxand hit 31)))
+                (cond
+                  ((or (fx< hit 0) (fx> l nb)) (dec-end a0 nb lim sb))
+                  ((fx= (fxshr hit 5) 256) (values "" 1))
+                  ((fx>= (strbuf-len sb) lim) (values "" 4))
+                  (t (let ((r (fx- nb l)))
+                       (dec32 lut s i n (fxand a0 (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim)))))))
           (let ((l2 (fxand (fxshr e 4) 15)))
             (if (fx> l2 0)
               (dec32 lut s i n acc (fx- nb l2) (strbuf-push-u16! sb (fxshr e 8)) lim)
@@ -345,18 +341,6 @@
           (fxor (fxshl (i64-vec-ref lut (fx+ 4192 (fx+ (i64-vec-ref lut (fx+ 4160 l)) k))) 5) l)
           (long-scan lut w (fx+ l 1))))))
 
-  ;; Decodes one code longer than 12 bits on i64-vec lut, enforcing lim before appending to block long-code DoS bypasses.
-  (def- dec-long ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
-    (let* ((w (if (fx>= nb 30) (fxshr acc (fx- nb 30)) (fxshl acc (fx- 30 nb))))
-           (hit (long-scan lut w 13))
-           (l (fxand hit 31)))
-      (cond
-        ((or (fx< hit 0) (fx> l nb)) (dec-end acc nb lim sb))
-        ((fx= (fxshr hit 5) 256) (values "" 1))
-        ((fx>= (strbuf-len sb) lim) (values "" 4))
-        (t (let ((r (fx- nb l)))
-             (dec lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim))))))
-
   ;; Finishes the final nb < 12 bits on i64-vec lut.
   (def- dec-tail ((lut i64-vec) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
     (if (fx= nb 0)
@@ -372,7 +356,7 @@
           (t (let ((r (fx- nb l1)))
                (dec-tail lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255)))))))))
 
-  ;; Main decode loop on legacy i64-vec lut using unmasked hot accumulator and full unpacked lim.
+  ;; Main decode loop on legacy i64-vec lut (self-tail-recursive for O(1) Wasm32 stack) using unmasked hot accumulator and full unpacked lim.
   (def- dec ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
     (if (fx>= nb 12)
       (let* ((e (i64-vec-ref lut (fxand (fxshr acc (fx- nb 12)) 4095)))
@@ -381,7 +365,15 @@
           (let ((a0 (fxand acc (fx- (fxshl 1 nb) 1))))
             (if (and (fx< nb 30) (fx< i n))
               (dec lut s (fx+ i 1) n (fxor (fxshl a0 8) (byte s i)) (fx+ nb 8) sb lim)
-              (dec-long lut s i n a0 nb sb lim)))
+              (let* ((w (if (fx>= nb 30) (fxshr a0 (fx- nb 30)) (fxshl a0 (fx- 30 nb))))
+                     (hit (long-scan lut w 13))
+                     (l (fxand hit 31)))
+                (cond
+                  ((or (fx< hit 0) (fx> l nb)) (dec-end a0 nb lim sb))
+                  ((fx= (fxshr hit 5) 256) (values "" 1))
+                  ((fx>= (strbuf-len sb) lim) (values "" 4))
+                  (t (let ((r (fx- nb l)))
+                       (dec lut s i n (fxand a0 (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim)))))))
           (let ((l2 (fxand (fxshr e 4) 15)))
             (if (fx> l2 0)
               (dec lut s i n acc (fx- nb l2) (strbuf-push-u16! sb (fxshr e 8)) lim)

@@ -267,11 +267,11 @@
         (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
           (jwt-skip-ws s (fx+ i 1) n) i))))
 
-  ;; End quote index of an unescaped RFC 8259 JSON string starting at i (rejects controls < 32 and escapes).
+  ;; End quote index of an unescaped ASCII RFC 8259 JSON string starting at i (controls, escapes, or non-ASCII fall back).
   (def- jwt-simple-str-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
       (let ((b (byte s i)))
-        (cond ((fx= b 34) i) ((or (fx= b 92) (fx< b 32)) -1) (t (jwt-simple-str-end s (fx+ i 1) n))))))
+        (cond ((fx= b 34) i) ((or (fx= b 92) (fx< b 32) (fx>= b 128)) -1) (t (jwt-simple-str-end s (fx+ i 1) n))))))
 
   ;; Check every byte in s[i..end) is ASCII digit 0..9.
   (def- jwt-digits-loop ((s str) (i i64) (end i64)) -> bool
