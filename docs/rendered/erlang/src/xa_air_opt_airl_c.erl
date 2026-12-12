@@ -4313,7 +4313,7 @@ xa_air_opt_l_c3_selftest() ->
         (xa_air_opt_st_count_callee(Fc, "h_fix") =:= 1) andalso
         (xa_air_opt_st_count_callee(Fc, "id_i") =:= 1) andalso
         (xa_air_opt_st_count_callee(Fc, "lp_fix") =:= 1)),
-    xa_air_opt_licm_st_fails([xa_air_opt_licm_st_check(Ok, "c3-sl-fix-imm-loop-guards")], nil).
+    (xa_air_opt_licm_st_fails([xa_air_opt_licm_st_check(Ok, "c3-sl-fix-imm-loop-guards")], nil) ++ xa_air_opt_r2_selftest()).
 
 %% True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow.
 % local

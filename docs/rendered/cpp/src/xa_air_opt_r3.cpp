@@ -1758,7 +1758,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                                 return al_and(
                                   (!(al_has(frefs, dn))),
                                   [&]() -> AlVal {
-                                    return xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, int64_t{16});
+                                    return al_and(
+                                      (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, tgt, dn)))),
+                                      [&]() -> AlVal {
+                                        return xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, int64_t{16});
+                                      }
+                                    );
                                   }
                                 );
                               }
@@ -1867,18 +1872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto blk = al_vec_ref(blocks, b);
     const auto iv0 = al_if(al_has(strip_m, b), [&]() { return al_get(strip_m, b); }, [&]() { return xa_air_blk_insts(blk); });
     const auto mv = al_get(moved_m, b);
-    const auto iv1 = [&]() -> AlVal {
-      if (al_is_null(mv)) {
-        return iv0;
-      } else {
-        return xa_air_list_to_vec(
-          xa_append_fast(
-            al_reverse(mv),
-            al_reverse(xa_air_opt_gvn_prefix(iv0, int64_t{0}, al_len(iv0), nullptr))
-          )
-        );
-      }
-    }();
+    const auto iv1 = al_if(al_is_null(mv), [&]() { return iv0; }, [&]() { return xa_air_r1_prepend_vec(al_reverse(mv), iv0, int64_t{0}, al_len(iv0), nullptr); });
     const auto nbk = [&]() -> AlVal {
       if ((!(al_has(strip_m, b))) && al_is_null(mv)) {
         return blk;
@@ -2047,28 +2041,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_r3ol_reorder(std::vector<AlVal> blocks, int64_t i, int64_t nb, int64_t after, int64_t mv, auto acc) {
   if (i >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
+  } else if (i == mv) {
+    return xa_air_r3ol_reorder(blocks, al_fx_add(i, int64_t{1}), nb, after, mv, acc);
+  } else if (i == after) {
+    return xa_air_r3ol_reorder(
+      blocks,
+      al_fx_add(i, int64_t{1}),
+      nb,
+      after,
+      mv,
+      al_cons(al_vec_ref(blocks, mv), al_cons(al_vec_ref(blocks, i), acc))
+    );
   } else {
-    if (i == mv) {
-      return xa_air_r3ol_reorder(blocks, al_fx_add(i, int64_t{1}), nb, after, mv, acc);
-    } else if (i == after) {
-      return xa_air_r3ol_reorder(
-        blocks,
-        al_fx_add(i, int64_t{1}),
-        nb,
-        after,
-        mv,
-        al_cons(al_vec_ref(blocks, mv), al_cons(al_vec_ref(blocks, i), acc))
-      );
-    } else {
-      return xa_air_r3ol_reorder(
-        blocks,
-        al_fx_add(i, int64_t{1}),
-        nb,
-        after,
-        mv,
-        al_cons(al_vec_ref(blocks, i), acc)
-      );
-    }
+    return xa_air_r3ol_reorder(
+      blocks,
+      al_fx_add(i, int64_t{1}),
+      nb,
+      after,
+      mv,
+      al_cons(al_vec_ref(blocks, i), acc)
+    );
   }
 }
 

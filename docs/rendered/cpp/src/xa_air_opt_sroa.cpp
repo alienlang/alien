@@ -1419,23 +1419,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// 2^k for 0 <= k < 62.
-[[nodiscard]] AlVal xa_air_sroa_pow2(int64_t k, int64_t acc) {
+/// Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+[[nodiscard]] AlVal xa_air_sroa_pow2(int64_t k, auto acc) {
   if (k <= int64_t{0}) {
     return acc;
   } else {
-    return xa_air_sroa_pow2(al_fx_sub(k, int64_t{1}), al_fx_mul(acc, int64_t{2}));
+    return xa_air_sroa_pow2(al_fx_sub(k, int64_t{1}), (acc * int64_t{2}));
   }
 }
 
-/// Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+/// Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 [[nodiscard]] AlVal xa_air_sroa_fold_i64(auto op, auto args, auto ci) {
   const auto a = xa_air_sroa_ci_of(al_nth(int64_t{0}, args), ci);
   const auto k = xa_air_sroa_imm_int(al_nth(int64_t{1}, args));
   if (al_is_null(a) || al_is_null(k) || (a < int64_t{0}) || (k < int64_t{0})) {
     return nullptr;
-  } else if (al_equal(op, "l.shr") && (k < int64_t{62})) {
-    return al_fx_div(a, xa_air_sroa_pow2(k, int64_t{1}));
+  } else if (al_equal(op, "l.shr") && (k < int64_t{64})) {
+    if (k >= int64_t{60}) {
+      return int64_t{0};
+    } else {
+      return al_shr(a, k);
+    }
   } else if (al_equal(op, "l.and")) {
     return (a & k);
   } else {

@@ -1207,7 +1207,12 @@ func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom an
 																return alAnd(
 																	(!(alHas(frefs, dn))),
 																	func() any {
-																		return xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16)
+																		return alAnd(
+																			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, tgt, dn)))),
+																			func() any {
+																				return xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16)
+																			},
+																		)
 																	},
 																)
 															},
@@ -1293,7 +1298,7 @@ func xaAirR3sdRebuild(blocks []any, b int64, nb int64, stripM any, movedM any, a
 		blk := alVecRef(blocks, b)
 		iv0 := func() any { if alHas(stripM, b) { return alGet(stripM, b) }; return xaAirBlkInsts(blk) }()
 		mv := alGet(movedM, b)
-		iv1 := func() any { if (mv == nil) { return iv0 }; return xaAirListToVec(xaAppendFast(reverse(mv), reverse(xaAirOptGvnPrefix(iv0, 0, alLen(iv0), nil)))) }()
+		iv1 := func() any { if (mv == nil) { return iv0 }; return xaAirR1PrependVec(reverse(mv), iv0, 0, alLen(iv0), nil) }()
 		nbk := func() any {
 			if ((!(alHas(stripM, b))) && (mv == nil)) {
 				return blk
@@ -1425,21 +1430,19 @@ func xaAirR3olFind(blocks []any, b int64, nb int64, blkidx any, predCnt any) any
 func xaAirR3olReorder(blocks []any, i int64, nb int64, after int64, mv int64, acc any) any {
 	if (i >= nb) {
 		return xaAirListToVec(reverse(acc))
+	} else if (i == mv) {
+		return xaAirR3olReorder(blocks, alWrap((i + 1)), nb, after, mv, acc)
+	} else if (i == after) {
+		return xaAirR3olReorder(
+			blocks,
+			alWrap((i + 1)),
+			nb,
+			after,
+			mv,
+			alCons(alVecRef(blocks, mv), alCons(alVecRef(blocks, i), acc)),
+		)
 	} else {
-		if (i == mv) {
-			return xaAirR3olReorder(blocks, alWrap((i + 1)), nb, after, mv, acc)
-		} else if (i == after) {
-			return xaAirR3olReorder(
-				blocks,
-				alWrap((i + 1)),
-				nb,
-				after,
-				mv,
-				alCons(alVecRef(blocks, mv), alCons(alVecRef(blocks, i), acc)),
-			)
-		} else {
-			return xaAirR3olReorder(blocks, alWrap((i + 1)), nb, after, mv, alCons(alVecRef(blocks, i), acc))
-		}
+		return xaAirR3olReorder(blocks, alWrap((i + 1)), nb, after, mv, alCons(alVecRef(blocks, i), acc))
 	}
 }
 
@@ -2497,7 +2500,15 @@ func xaAirR3lpRecArgs(ps any, as any, pm any) any {
 		return xaAirR3lpRecArgs(
 			alTail(ps),
 			alTail(as),
-			alPut(pm, pn, func() any { if (v == nil) { return alSym("bad") }; return func() any { if alEq(cur, alSym("bad")) { return alSym("bad") }; return alCons(v, cur) }() }()),
+			alPut(pm, pn, func() any {
+				if (v == nil) {
+					return alSym("bad")
+				} else if alEq(cur, alSym("bad")) {
+					return alSym("bad")
+				} else {
+					return alCons(v, cur)
+				}
+			}()),
 		)
 	}
 }

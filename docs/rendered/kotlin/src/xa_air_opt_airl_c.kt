@@ -3758,7 +3758,10 @@ fun xaAirOptLC3Selftest(): Any? {
         xaAirOptStCountCallee(fc, "h_fix") == 1L &&
         xaAirOptStCountCallee(fc, "id_i") == 1L &&
         xaAirOptStCountCallee(fc, "lp_fix") == 1L)
-    return xaAirOptLicmStFails(listOf(xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")), null)
+    return append(
+        xaAirOptLicmStFails(listOf(xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")), null),
+        xaAirOptR2Selftest()
+    )
 }
 
 // True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow.

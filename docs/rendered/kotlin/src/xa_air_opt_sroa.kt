@@ -722,8 +722,8 @@ fun xaAirSroaCvOf(op: Any?, cv: Any?): Any? {
     }
 }
 
-// 2^k for 0 <= k < 62.
-fun xaAirSroaPow2(k: Long, acc: Long): Any? {
+// Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+fun xaAirSroaPow2(k: Long, acc: Any?): Any? {
     if (k <= 0L) {
         return acc
     } else {
@@ -731,7 +731,7 @@ fun xaAirSroaPow2(k: Long, acc: Long): Any? {
     }
 }
 
-// Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+// Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 fun xaAirSroaFoldI64(op: Any?, args: Any?, ci: Any?): Any? {
     val a = xaAirSroaCiOf(nth(0L, args), ci)
     val k = xaAirSroaImmInt(nth(1L, args))
@@ -739,8 +739,12 @@ fun xaAirSroaFoldI64(op: Any?, args: Any?, ci: Any?): Any? {
         (a == null || k == null || a < 0L || k < 0L) -> {
             return null
         }
-        (op == "l.shr" && k < 62L) -> {
-            return a / xaAirSroaPow2(k, 1L)
+        (op == "l.shr" && k < 64L) -> {
+            if (k >= 60L) {
+                return 0L
+            } else {
+                return a shr k
+            }
         }
         op == "l.and" -> {
             return a and k

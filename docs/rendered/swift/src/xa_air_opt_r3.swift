@@ -836,6 +836,7 @@ private func xaAirR3sdScanBlk(_ iv: [Any], _ i: Int64, _ n: Int64, _ src: Int64,
             xaAirInstFacts(ins) == nil &&
             xaAirInstAttrs(ins) == nil &&
             !(frefs.index(forKey: dn) != nil) &&
+            !((xaAirR1BlkPinnedUsesP(blocks, tgt, dn)) != nil) &&
             (xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16)) != nil)
         if ok != nil {
             return xaAirR3sdScanBlk(
@@ -893,7 +894,7 @@ private func xaAirR3sdRebuild(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ stripM
         let blk = blocks[b]
         let iv0 = ((stripM.index(forKey: b) != nil) ? stripM[b] : xaAirBlkInsts(blk))
         let mv = movedM[b]
-        let iv1 = (mv == nil ? iv0 : xaAirListToVec(xaAppendFast(reverse(mv), reverse(xaAirOptGvnPrefix(iv0, 0, Int64(iv0.count), nil)))))
+        let iv1 = (mv == nil ? iv0 : xaAirR1PrependVec(reverse(mv), iv0, 0, Int64(iv0.count), nil))
         let nbk = ({
             if (!(stripM.index(forKey: b) != nil) && mv == nil) {
                 return blk
@@ -992,14 +993,12 @@ private func xaAirR3olFind(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: A
 private func xaAirR3olReorder(_ blocks: [Any], _ i: Int64, _ nb: Int64, _ after: Int64, _ mv: Int64, _ acc: Any?) -> Any? {
     if i >= nb {
         return xaAirListToVec(reverse(acc))
+    } else if i == mv {
+        return xaAirR3olReorder(blocks, i + 1, nb, after, mv, acc)
+    } else if i == after {
+        return xaAirR3olReorder(blocks, i + 1, nb, after, mv, (blocks[mv], (blocks[i], acc)))
     } else {
-        if i == mv {
-            return xaAirR3olReorder(blocks, i + 1, nb, after, mv, acc)
-        } else if i == after {
-            return xaAirR3olReorder(blocks, i + 1, nb, after, mv, (blocks[mv], (blocks[i], acc)))
-        } else {
-            return xaAirR3olReorder(blocks, i + 1, nb, after, mv, (blocks[i], acc))
-        }
+        return xaAirR3olReorder(blocks, i + 1, nb, after, mv, (blocks[i], acc))
     }
 }
 
@@ -1885,7 +1884,15 @@ private func xaAirR3lpRecArgs(_ ps: Any?, _ `as`: Any?, _ pm: Any?) -> Any? {
         return xaAirR3lpRecArgs(
             ps.1,
             `as`.1,
-            pm.merging([pn: (v == nil ? "bad" : (cur == "bad" ? "bad" : (v, cur)))]) { _, new in new }
+            pm.merging([pn: ({
+                if v == nil {
+                    return "bad"
+                } else if cur == "bad" {
+                    return "bad"
+                } else {
+                    return (v, cur)
+                }
+            }())]) { _, new in new }
         )
     }
 }
@@ -5136,7 +5143,15 @@ private func xaAirR3wgOnce(_ fn: Any?) -> Any? {
                 let aOp = (kmin == 0 ? ["var", base] : ["var", anm])
                 let aIs = (kmin == 0 ? nil : [xaAirMkInst([[anm, "i64"]], "l.add", [["var", base], ["imm-i", kmin]], nil, nil, nil)])
                 let isImm = xaAirVOpTag(lim) == "imm-i"
-                let lOp = (isImm != nil ? ["imm-i", (xaAirVOpArg1(lim) >= span ? xaAirVOpArg1(lim) - span : 0)] : (span == 0 ? lim : ["var", lnm]))
+                let lOp = ({
+                    if isImm != nil {
+                        return ["imm-i", (xaAirVOpArg1(lim) >= span ? xaAirVOpArg1(lim) - span : 0)]
+                    } else if span == 0 {
+                        return lim
+                    } else {
+                        return ["var", lnm]
+                    }
+                }())
                 let lIs = ({
                     if (isImm != nil || span == 0) {
                         return nil

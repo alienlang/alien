@@ -736,22 +736,25 @@ xa_air_sroa_cv_of(Op, Cv) ->
         end
     end.
 
-%% 2^k for 0 <= k < 62.
-% -spec xa_air_sroa_pow2(integer(), integer()) -> any().
+%% Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+% -spec xa_air_sroa_pow2(integer(), any()) -> any().
 xa_air_sroa_pow2(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
-        false -> xa_air_sroa_pow2(al_wrap((K - 1)), al_wrap((Acc * 2)))
+        false -> xa_air_sroa_pow2(al_wrap((K - 1)), (Acc * 2))
     end.
 
-%% Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+%% Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 xa_air_sroa_fold_i64(Op, Args, Ci) ->
     A = xa_air_sroa_ci_of(al_nth(0, Args), Ci),
     K = xa_air_sroa_imm_int(al_nth(1, Args)),
     case ((A =:= nil orelse A =:= []) orelse (K =:= nil orelse K =:= []) orelse (A < 0) orelse (K < 0)) of
         true -> nil;
-        false -> case ((Op =:= "l.shr") andalso (K < 62)) of
-            true -> al_wrap(al_div(A, xa_air_sroa_pow2(K, 1)));
+        false -> case ((Op =:= "l.shr") andalso (K < 64)) of
+            true -> case (K >= 60) of
+                true -> 0;
+                false -> (A bsr (K band 63))
+            end;
             false -> case (Op =:= "l.and") of
                 true -> (A band K);
                 false -> nil

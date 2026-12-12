@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 178 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_o2_sra_used_loop/2, xa_o2_sra_used_init/3, xa_o2_sra_fresh_sym/5, xa_o2_sra_mk_syms/8, xa_o2_rw_infer_typ/4, xa_o2_sra_all_typ_p/5, xa_o2_sra_tag_const_p/1, xa_o2_sra_rhs_spec/5, xa_o2_sra_valid_read_p/7, xa_o2_sra_push_check/5, xa_o2_sra_push_cond_chk/5, xa_o2_sra_push_case_chk/5, xa_o2_sra_letstar_chk/6, xa_o2_sra_check_loop/5, xa_o2_sra_repl_val/5, xa_o2_sra_rw_list/9, xa_o2_sra_rw_clauses/9, xa_o2_sra_rw_letstar/10, xa_o2_sra_rw_eval/9, xa_o2_sra_rw_cont/7, xa_o2_try_sra/11, xa_o2_rw_strict_fixnum_p/6, xa_o2_rw_elem_types_loop/5, xa_o2_rw_vec_elem_types/5, xa_o2_rw_bind_let_cvenv/8, xa_o2_rw_bind_let_tenv/5, xa_o2_rw_bind_let_sfenv/8, xa_o2_simplify_let_loop/12, xa_o2_simplify_letstar_loop/7, xa_o2_simplify_let_with/11, xa_o2_rw_list/9, xa_o2_rw_clauses/9, xa_o2_rw_let/10, xa_o2_rw_cond/10, xa_o2_rw_eval/9, xa_o2_rw_cont/5, xa_o2_ctor_param_idx/3, xa_o2_ctor_subst_eval/4, xa_o2_ctor_subst_list/4, xa_o2_ctor_subst_cont/4, xa_o2_quoted_sym_p/1, xa_o2_var_call1_p/3, xa_o2_vec_ref0_p/2, xa_o2_ctor_direct_elems_p/3, xa_o2_ctor_arg_match_p/8, xa_o2_ctor_args_ok_p/8, xa_o2_ctor_all_syms_unshad_p/2, xa_o2_ctor_syms_unshad_tenv_p/3, xa_o2_ctor_no_param_collide_p/2, xa_o2_ctor_body_hygienic_p/5, xa_o2_pred_tail_match_p/3, xa_o2_adt_acc_body_p/3, xa_o2_pred_body_p/3, xa_o2_ctor_local_immut_sym_p/3, xa_o2_ctor_ret_ok_p/9, xa_o2_ctor_field_proven_p/11, xa_o2_try_expand_ctor_call/7, xa_o2_rw_fixpt_pseed/10, xa_o2_rw_defuns_loop_mres/14, xa_o2_is_cdr_of_p/2, xa_o2_f64abi_bind_params/4, xa_o2_f64abi_st_raw_f64_nf/2, xa_o2_f64abi_raw_acc_fn_info/4, xa_o2_f64abi_expr_typ/6, xa_o2_f64abi_fixexpr_p/7, xa_o2_f64abi_gpr_arg_ok_p/8, xa_o2_f64abi_push_exprs/2, xa_o2_f64abi_all_f64_loop/8, xa_o2_f64abi_all_f64_p/8, xa_o2_f64abi_nonraw_vec_p/3, xa_o2_f64abi_is_f64_expr_p/8, xa_o2_f64abi_gpr_bi_p/10, xa_o2_f64abi_push_all/6, xa_o2_f64abi_push_seq/6, xa_o2_f64abi_push_andor/5, xa_o2_f64abi_push_cond/7, xa_o2_f64abi_bind_let/11, xa_o2_f64abi_bind_letstar/9, xa_o2_f64abi_push_call_args/9, xa_o2_f64abi_step_call_f64/11, xa_o2_f64abi_step_call_gpr/12, xa_o2_f64abi_body_loop/8, xa_o2_f64abi_fn_ok_p/6, xa_o2_f64abi_seed/5, xa_o2_f64abi_fixpt_step/9, xa_o2_f64abi_fixpt/6, xa_o2_attach_f64abi/1, xa_o2_mv_last_expr/1, xa_cond_is_default_p/2, xa_case_is_def_head_p/1, xa_o2_mv_push_cond/5, xa_o2_mv_push_case/6, xa_o2_single_ret_opaque_p/1, xa_o2_single_ret_call_target/6, xa_o2_single_ret_call/5, xa_o2_single_ret_push/4, xa_o2_single_ret_loop/3, xa_o2_function_single_ret_p/4, xa_air_opt_r1_dedup_phi_fn/1, xa_air_opt_r1_unbox_lh_fn/1, xa_air_opt_r1_ult_add_fn/1, xa_air_opt_r1_sink_br_fn/1, xa_air_opt_r1_untag_use_fn/1, xa_air_opt_r1_load2_win_fn/1]).
 
@@ -6248,11 +6248,31 @@ xa_air_r1_vdb_blks(Blocks, B, Nb, M) ->
             )
     end.
 
-%% Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-%% and all uses of `ex1`/`ex2` outside `B2`/`B3` lie strictly in blocks dominated by `B3`).
+%% True when no predecessor in `ps` lies inside `dom-m` (rejects backedges from `b3`'s dominated subtree into `b2`/`b3`).
 % local
-% -spec xa_air_r1_l2_find(list(), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
+xa_air_r1_l2_no_back_p(Ps, DomM) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case maps:is_key(al_car(Ps), DomM) of
+            true -> nil;
+            false -> xa_air_r1_l2_no_back_p(al_cdr(Ps), DomM)
+        end
+    end.
+
+%% True when block `blk` is neither a loop header, exception handler, nor abnormal instruction-edge target.
+% local
+xa_air_r1_l2_plain_blk_p(Blk, InstTgts) ->
+    ((not (Blk =:= nil orelse Blk =:= [])) andalso
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "loop-header"))) andalso
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) andalso
+        (not maps:is_key(al_str(xa_air_blk_name(Blk)), InstTgts))).
+
+%% Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
+%% neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
+%% `B2`/`B3` lie strictly in blocks dominated by `B3`).
+% local
+% -spec xa_air_r1_l2_find(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, PredsM, InstTgts, LenM, Vdb) ->
     case (B >= Nb) of
         true -> nil;
         false ->
@@ -6264,7 +6284,7 @@ xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
                 (Tm =:= nil orelse Tm =:= []) orelse
                 (not (al_str(xa_air_term_op(Tm)) =:= "br")) orelse
                 al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold"))) of
-                true -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, LenM, Vdb);
+                true -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, PredsM, InstTgts, LenM, Vdb);
                 false ->
                     Last = al_at(Insts, al_wrap((N - 1))),
                     Ld = xa_air_inst_dsts(Last),
@@ -6297,10 +6317,14 @@ xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
                         true -> maps:get(xa_air_v_op_arg1(al_nth(1, Tas)), Blkidx, nil);
                         false -> nil
                     end,
-                    M2 = case ((not (B2id =:= nil orelse B2id =:= [])) andalso
+                    B2 = case ((not (B2id =:= nil orelse B2id =:= [])) andalso
                         (not (B2id =:= B)) andalso
                         al_truthy(xa_air_r1_dom_p(B, B2id, Idom, Nb))) of
-                        true -> xa_air_r1_l2_match_b2(al_at(Blocks, B2id), X, Ln);
+                        true -> al_at(Blocks, B2id);
+                        false -> nil
+                    end,
+                    M2 = case al_truthy(xa_air_r1_l2_plain_blk_p(B2, InstTgts)) of
+                        true -> xa_air_r1_l2_match_b2(B2, X, Ln);
                         false -> nil
                     end,
                     B3id = case (M2 =:= nil orelse M2 =:= []) of
@@ -6314,19 +6338,18 @@ xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
                         true -> al_at(Blocks, B3id);
                         false -> nil
                     end,
-                    B3ps = case (B3 =:= nil orelse B3 =:= []) of
-                        true -> nil;
-                        false -> xa_air_blk_params(B3)
+                    B3ps = case al_truthy(xa_air_r1_l2_plain_blk_p(B3, InstTgts)) of
+                        true -> xa_air_blk_params(B3);
+                        false -> nil
                     end,
-                    M3 = case ((not (B3 =:= nil orelse B3 =:= [])) andalso
-                        (xa_list_len(B3ps) =:= 1) andalso
+                    M3 = case ((xa_list_len(B3ps) =:= 1) andalso
                         (al_str(xa_air_v_dst_type(al_car(B3ps))) =:= "i64") andalso
                         (al_len(xa_air_blk_insts(B3)) >= 2)) of
                         true -> xa_air_r1_l2_match_b3(xa_air_blk_insts(B3), xa_air_v_dst_name(al_car(B3ps)));
                         false -> nil
                     end,
                     case (M3 =:= nil orelse M3 =:= []) of
-                        true -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, LenM, Vdb);
+                        true -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, PredsM, InstTgts, LenM, Vdb);
                         false ->
                             Ml1 = al_nth(1, M2),
                             K = al_nth(2, M2),
@@ -6355,58 +6378,66 @@ xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
                                                         true ->
                                                             case al_truthy(xa_air_r1_dom_p(Mdb, B, Idom, Nb)) of
                                                                 true ->
-                                                                    case ((S1 =:= 1) orelse (S1 =:= 2) orelse (S1 =:= 4) orelse (S1 =:= 8)) of
+                                                                    case al_truthy(xa_air_r1_l2_no_back_p(maps:get(B2id, PredsM, nil), B3dom)) of
                                                                         true ->
-                                                                            case (D1 >= 0) of
+                                                                            case al_truthy(xa_air_r1_l2_no_back_p(maps:get(B3id, PredsM, nil), B3dom)) of
                                                                                 true ->
-                                                                                    case (D2 =< 255) of
+                                                                                    case ((S1 =:= 1) orelse (S1 =:= 2) orelse (S1 =:= 4) orelse (S1 =:= 8)) of
                                                                                         true ->
-                                                                                            case (not al_truthy(xa_air_sbb_bref_uses_any_p(
-                                                                                                xa_air_v_op_arg2(al_nth(2, Tas)),
-                                                                                                al_put(#{}, xa_air_v_dst_name(al_car(Ld)), true)
-                                                                                            ))) of
+                                                                                            case (D1 >= 0) of
                                                                                                 true ->
-                                                                                                    case (not al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_nth(6, M2)), al_put(#{}, Ex1, true)))) of
+                                                                                                    case (D2 =< 255) of
                                                                                                         true ->
-                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(
-                                                                                                                Blocks,
-                                                                                                                0,
-                                                                                                                Nb,
-                                                                                                                al_put(#{}, B, true),
+                                                                                                            case (not al_truthy(xa_air_sbb_bref_uses_any_p(
+                                                                                                                xa_air_v_op_arg2(al_nth(2, Tas)),
                                                                                                                 al_put(#{}, xa_air_v_dst_name(al_car(Ld)), true)
-                                                                                                            )) of
+                                                                                                            ))) of
                                                                                                                 true ->
-                                                                                                                    case al_truthy(xa_air_sbb_no_escape_p(
-                                                                                                                        Blocks,
-                                                                                                                        0,
-                                                                                                                        Nb,
-                                                                                                                        al_put(#{}, B2id, true),
-                                                                                                                        al_put(al_put(al_put(#{}, al_nth(0, M2), true), al_nth(4, Ml1), true), al_nth(4, M2), true)
-                                                                                                                    )) of
+                                                                                                                    case (not al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_nth(6, M2)), al_put(#{}, Ex1, true)))) of
                                                                                                                         true ->
-                                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(Blocks, 0, Nb, B2f2, al_put(#{}, al_nth(3, M2), true))) of
+                                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(
+                                                                                                                                Blocks,
+                                                                                                                                0,
+                                                                                                                                Nb,
+                                                                                                                                al_put(#{}, B, true),
+                                                                                                                                al_put(#{}, xa_air_v_dst_name(al_car(Ld)), true)
+                                                                                                                            )) of
                                                                                                                                 true ->
                                                                                                                                     case al_truthy(xa_air_sbb_no_escape_p(
                                                                                                                                         Blocks,
                                                                                                                                         0,
                                                                                                                                         Nb,
-                                                                                                                                        al_put(#{}, B3id, true),
-                                                                                                                                        al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
+                                                                                                                                        al_put(#{}, B2id, true),
+                                                                                                                                        al_put(al_put(al_put(#{}, al_nth(0, M2), true), al_nth(4, Ml1), true), al_nth(4, M2), true)
                                                                                                                                     )) of
                                                                                                                                         true ->
-                                                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(Blocks, 0, Nb, B3dom, al_put(al_put(#{}, Ex1, true), Ex2, true))) of
+                                                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(Blocks, 0, Nb, B2f2, al_put(#{}, al_nth(3, M2), true))) of
                                                                                                                                                 true ->
-                                                                                                                                                    ((not al_truthy(xa_air_sbb_insts_uses_any_p(
-                                                                                                                                                            B3tail,
-                                                                                                                                                            0,
-                                                                                                                                                            al_len(B3tail),
-                                                                                                                                                            al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
-                                                                                                                                                        ))) andalso
-                                                                                                                                                        (al_null(xa_air_blk_term(B3)) orelse
-                                                                                                                                                            (not al_truthy(xa_air_sbb_ops_uses_any_p(
-                                                                                                                                                                xa_air_term_args(xa_air_blk_term(B3)),
-                                                                                                                                                                al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
-                                                                                                                                                            )))));
+                                                                                                                                                    case al_truthy(xa_air_sbb_no_escape_p(
+                                                                                                                                                        Blocks,
+                                                                                                                                                        0,
+                                                                                                                                                        Nb,
+                                                                                                                                                        al_put(#{}, B3id, true),
+                                                                                                                                                        al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
+                                                                                                                                                    )) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xa_air_sbb_no_escape_p(Blocks, 0, Nb, B3dom, al_put(al_put(#{}, Ex1, true), Ex2, true))) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    ((not al_truthy(xa_air_sbb_insts_uses_any_p(
+                                                                                                                                                                            B3tail,
+                                                                                                                                                                            0,
+                                                                                                                                                                            al_len(B3tail),
+                                                                                                                                                                            al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
+                                                                                                                                                                        ))) andalso
+                                                                                                                                                                        (al_null(xa_air_blk_term(B3)) orelse
+                                                                                                                                                                            (not al_truthy(xa_air_sbb_ops_uses_any_p(
+                                                                                                                                                                                xa_air_term_args(xa_air_blk_term(B3)),
+                                                                                                                                                                                al_put(al_put(#{}, P2nm, true), al_nth(4, M3), true)
+                                                                                                                                                                            )))));
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
                                                                                                                                                 false -> nil
                                                                                                                                             end;
                                                                                                                                         false -> nil
@@ -6439,7 +6470,7 @@ xa_air_r1_l2_find(Blocks, B, Nb, Blkidx, Idom, LenM, Vdb) ->
                             end,
                             case al_truthy(NoEsc) of
                                 true -> [B, B2id, B3id, X, Ln, M2, M3, B3dom];
-                                false -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, LenM, Vdb)
+                                false -> xa_air_r1_l2_find(Blocks, al_wrap((B + 1)), Nb, Blkidx, Idom, PredsM, InstTgts, LenM, Vdb)
                             end
                     end
             end
@@ -6615,7 +6646,7 @@ end)),
         Sl = xa_air_r1_vec_slice(I3, al_wrap((O3 + 2)), N3, nil),
         case (O3 =:= 0) of
             true -> Sl;
-            false -> xa_air_r1_prepend_vec([al_at(I3, 0)], Sl, 0, al_len(Sl), [al_at(I3, 0)])
+            false -> xa_air_r1_prepend_vec([al_at(I3, 0)], Sl, 0, al_len(Sl), nil)
         end
     end,
     Bj = xa_air_r1_l2_subst_blk(
@@ -6772,9 +6803,11 @@ xa_air_r1_l2_loop(Fn, Rounds) ->
                 true -> Fn;
                 false ->
                     Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
+                    PredsM = al_nth(0, Pri),
                     Idom = al_nth(2, Pri),
+                    InstTgts = xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
                     Vdb = xa_air_r1_vdb_blks(Blocks, 0, Nb, #{}),
-                    Hit = xa_air_r1_l2_find(Blocks, 0, Nb, Blkidx, Idom, LenM, Vdb),
+                    Hit = xa_air_r1_l2_find(Blocks, 0, Nb, Blkidx, Idom, PredsM, InstTgts, LenM, Vdb),
                     case (Hit =:= nil orelse Hit =:= []) of
                         true -> Fn;
                         false -> xa_air_r1_l2_loop(xa_air_r1_l2_apply(Fn, Blocks, Nb, Blkidx, Vt, LenM, Hit), al_wrap((Rounds - 1)))
