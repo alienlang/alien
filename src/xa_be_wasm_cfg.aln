@@ -313,9 +313,9 @@
     (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks1 i)))
            (min-j (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "switch")) (fx+ i 1) (fx+ i 2)))
            (il (get inlif i))
-           (skip-j (if (null il) nil (nth 1 il))))
-      (xa-be-wasm-scfg-need-lbls blks1 succs1 inlif (fx+ i 1) nr
-        (xa-be-wasm-scfg-mark-vs (get succs1 i) min-j skip-j m)))))
+           (is2 (and (not (null il)) (pairp (cdr (cdr (cdr (cdr il)))))))
+           (m1 (if is2 m (xa-be-wasm-scfg-mark-vs (get succs1 i) min-j (if (null il) nil (nth 1 il)) m))))
+      (xa-be-wasm-scfg-need-lbls blks1 succs1 inlif (if is2 (fx+ i 3) (fx+ i 1)) nr m1))))
 
 ;; Build a set of block indices that are the closing end of any loop in `lend`.
 (def- xa-be-wasm-scfg-end-set (hs lend m)
@@ -353,7 +353,11 @@
                       (null (get ends bi)) (null (get ends mid))
                       (xa-be-wasm-scfg-inlif-tm-ok-p (xa-air-blk-term (xa-air-v-blk-at blks1 mid)) bidx1 mid join))))
        (if (not ok0)
-         (xa-be-wasm-scfg-inlif-scan blks1 bidx1 preds1 lend ends (fx+ i 1) nr inlif skip)
+         (let ((il2 (xa-be-wasm-scfg-inlif2-try blks1 bidx1 preds1 lend ends bi nr)))
+           (if (not (null il2))
+             (xa-be-wasm-scfg-inlif-scan blks1 bidx1 preds1 lend ends (fx+ i 3) nr
+               (put inlif bi il2) (put (put skip (fx+ bi 1) t) (fx+ bi 2) t))
+             (xa-be-wasm-scfg-inlif-scan blks1 bidx1 preds1 lend ends (fx+ i 1) nr inlif skip)))
          (let* ((args (xa-air-term-args tm))
                 (bt (nth 1 args)) (bf (nth 2 args))
                 (ti (get bidx1 (xa-air-v-op-arg1 bt))) (fi (get bidx1 (xa-air-v-op-arg1 bf)))
@@ -393,23 +397,25 @@
          (xa-be-wasm-edge-copy jedge join fx (cdr r0) a1)))
       (t (xa-be-wasm-lower-term tm mid fx mc acc)))))
 
-;; Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+;; Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 (def xa-be-wasm-scfg-emit-inlif (blks bi il fx mc acc)
-  (let* ((mid (nth 0 il)) (join (nth 1 il)) (ej (nth 2 il)) (inv-p (nth 3 il))
-         (b0 (xa-air-v-blk-at blks bi))
-         (i0 (xa-air-blk-insts b0))
-         (r0 (xa-be-wasm-emit-insts i0 0 (xa-air-v-ninsts i0) bi fx mc acc))
-         (bm (xa-air-v-blk-at blks mid))
-         (c0 (nth 0 (xa-air-term-args (xa-air-blk-term b0))))
-         (sel (xa-be-wasm-scfg-try-select bm join ej c0 inv-p fx (cdr r0) (car r0))))
-    (if (not (null sel))
-      sel
-      (let* ((r1 (xa-be-wasm-edge-copy ej join fx (cdr r0) (car r0)))
-             (r2 (xa-be-wasm-push-br-cond c0 inv-p fx (cdr r1) (car r1)))
-             (im (xa-air-blk-insts bm))
-             (r3 (xa-be-wasm-emit-insts im 0 (xa-air-v-ninsts im) mid (put fx "cur-bi" mid) (cdr r2) (xa-obj-wasm-if 64 (car r2))))
-             (r4 (xa-be-wasm-scfg-emit-mid-term (xa-air-blk-term bm) mid join (put fx "cur-bi" mid) (cdr r3) (car r3))))
-        (cons (xa-obj-wasm-end (car r4)) (cdr r4))))))
+  (if (pairp (cdr (cdr (cdr (cdr il)))))
+    (xa-be-wasm-scfg-emit-inlif2 blks bi il fx mc acc)
+    (let* ((mid (nth 0 il)) (join (nth 1 il)) (ej (nth 2 il)) (inv-p (nth 3 il))
+           (b0 (xa-air-v-blk-at blks bi))
+           (i0 (xa-air-blk-insts b0))
+           (r0 (xa-be-wasm-emit-insts i0 0 (xa-air-v-ninsts i0) bi fx mc acc))
+           (bm (xa-air-v-blk-at blks mid))
+           (c0 (nth 0 (xa-air-term-args (xa-air-blk-term b0))))
+           (sel (xa-be-wasm-scfg-try-select bm join ej c0 inv-p fx (cdr r0) (car r0))))
+      (if (not (null sel))
+        sel
+        (let* ((r1 (xa-be-wasm-edge-copy ej join fx (cdr r0) (car r0)))
+               (r2 (xa-be-wasm-push-br-cond c0 inv-p fx (cdr r1) (car r1)))
+               (im (xa-air-blk-insts bm))
+               (r3 (xa-be-wasm-emit-insts im 0 (xa-air-v-ninsts im) mid (put fx "cur-bi" mid) (cdr r2) (xa-obj-wasm-if 64 (car r2))))
+               (r4 (xa-be-wasm-scfg-emit-mid-term (xa-air-blk-term bm) mid join (put fx "cur-bi" mid) (cdr r3) (car r3))))
+          (cons (xa-obj-wasm-end (car r4)) (cdr r4)))))))
 
 ;; Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
 (def- xa-be-wasm-scfg-owner (t0 hs lend best)
@@ -2276,6 +2282,7 @@
        (error (cat "p6 dedup M2 collapsed mutable data: " (format-sexp al))))
       ((not (and (equal (get al "xstr_2") "xstr_1") (equal (get al "xbw_df64_1") "xbw_df64_0")))
        (error (cat "p6 dedup M2 missed immutable dedup: " (format-sexp al))))
+      ((not (xa-be-wasm-wave2-selftest)) (error "wasm wave2 selftest failed"))
       (t t))))
 
 ;; CLI self-test (`alien-compiler --call xa-be-wasm-p4-selftest-cli`) verifying indexed check skip, mixed-width guard,
@@ -2617,6 +2624,7 @@
                  ((fx= op 66)
                   (let ((m0 (xa-be-wasm-peep-i64and-ne0 rest acc)))
                     (if (not (null m0)) (list (car m0) nil (cdr m0)) (xa-be-wasm-peep-i64-const rest acc))))
+                 ((fx= op 167) (xa-be-wasm-peep-wrap-ext rest acc))
                  ((or (fx= op 172) (fx= op 173))
                   (let ((m0 (xa-be-wasm-peep-ext-z rest acc)))
                     (if (not (null m0))
@@ -2664,11 +2672,11 @@
                           (t cstk))))
             (xa-be-wasm-peep-bytes (car cp) (xa-be-wasm-peep-next-prev op) cstk2 (cdr cp)))))))))
 
-;; Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+;; Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 (def xa-be-wasm-peep-opt (body np)
   (let* ((b0 (xa-be-wasm-peep-copy-fwd body np))
          (cnt (xa-be-wasm-peep-count b0 (map) (map) (map)))
-         (b1 (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil))
+         (b1 (xa-be-wasm-hoist-blk-suf (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil)))
          (b2 (xa-be-wasm-peep-bytes b1 nil nil nil)))
     (xa-be-wasm-peep-dead-blocks b2)))
 
@@ -2920,7 +2928,7 @@
          (cp (xa-be-wasm-color-locals-map (car rw) np (nth 1 r) (nth 3 r)))
          (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m))
          (cmap (cdr cp))
-         (lr (xa-obj-wasm-pp-relocal crev np (nth 3 r)))
+         (lr (xa-be-wasm-relocal-freq crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))
          (crev2 (if (null nspec) crev (xa-be-wasm-patch-nat crev np (xa-obj-wasm-len (car lr)) nspec)))
          (lmap (if (mapp cmap) (xa-be-wasm-clr-compose-lmap (map-keys cmap) cmap (cdr lr) np) (cdr lr))))

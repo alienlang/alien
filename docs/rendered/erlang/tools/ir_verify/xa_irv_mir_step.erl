@@ -4860,7 +4860,7 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, Bopts) ->
                 true -> (FnName ++ ": AIR MIR function must start with (0 fn-lbl)");
                 false -> case (al_null(al_nth(3, Fent)) andalso (not al_truthy(xav_amir_has_guard_p(Insts, ReqFrame)))) of
                     true -> (FnName ++ ": missing entry stack guard (gs:[504])");
-                    false -> xav_amir_check_bounds_loop(
+                    false -> Berr = xav_amir_check_bounds_loop(
                         Insts,
                         0,
                         FnName,
@@ -4872,7 +4872,21 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, Bopts) ->
                         CodeLbls,
                         StrictP,
                         Bopts
-                    )
+                    ),
+                    case (not (Berr =:= nil orelse Berr =:= [])) of
+                        true -> Berr;
+                        false -> case al_truthy(xav_bopts_fpx_p(Bopts)) of
+                            true -> nil;
+                            false -> xav_amir_fpx_guard_err(
+                                Insts,
+                                FnName,
+                                case (Flen =:= 6) of
+                                    true -> al_nth(5, Fent);
+                                    false -> nil
+                                end
+                            )
+                        end
+                    end
                 end
             end
     end.

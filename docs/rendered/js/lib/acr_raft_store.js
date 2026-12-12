@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 83 fns, 6 structs | 21 effectful]
+// [Alien pure view (js) | 86 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -139,30 +139,55 @@ function acr_raft_store__votersHas(vs, id) {
   }
 }
 
+/** Reverse-prepend an i64 prefix onto tail in O(1) stack. */
+// local
+/** @param {readonly bigint[]} pre @param {readonly bigint[]} tail_2 @returns {readonly bigint[]} */
+function acr_raft_store__revI64Onto(pre, tail_2) {
+  if ((pre === null)) {
+    return tail_2;
+  } else {
+    return acr_raft_store__revI64Onto(tail(pre), cons(head(pre), tail_2));
+  }
+}
+
+/** Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack). */
+// local
+/** @param {readonly bigint[]} vs @param {bigint} id @param {readonly bigint[]} pre @returns {readonly bigint[]} */
+function acr_raft_store__votersAddGo(vs, id, pre) {
+  if ((vs === null)) {
+    return acr_raft_store__revI64Onto(pre, [id]);
+  } else if ((head(vs) === id)) {
+    return acr_raft_store__revI64Onto(pre, vs);
+  } else if ((id < head(vs))) {
+    return acr_raft_store__revI64Onto(pre, cons(id, vs));
+  } else {
+    return acr_raft_store__votersAddGo(tail(vs), id, cons(head(vs), pre));
+  }
+}
+
 /** Insert id into sorted voter list vs without duplicates. */
 /** @param {readonly bigint[]} vs @param {bigint} id @returns {readonly bigint[]} */
 function acr_raft_store__votersAdd(vs, id) {
+  return acr_raft_store__votersAddGo(vs, id, null);
+}
+
+/** Tail-recursive removal of id from voter list vs (O(1) stack). */
+// local
+/** @param {readonly bigint[]} vs @param {bigint} id @param {readonly bigint[]} pre @returns {readonly bigint[]} */
+function acr_raft_store__votersRemGo(vs, id, pre) {
   if ((vs === null)) {
-    return [id];
+    return reverse(pre);
   } else if ((head(vs) === id)) {
-    return vs;
-  } else if ((id < head(vs))) {
-    return cons(id, vs);
+    return acr_raft_store__revI64Onto(pre, tail(vs));
   } else {
-    return cons(head(vs), acr_raft_store__votersAdd(tail(vs), id));
+    return acr_raft_store__votersRemGo(tail(vs), id, cons(head(vs), pre));
   }
 }
 
 /** Remove id from voter list vs. */
 /** @param {readonly bigint[]} vs @param {bigint} id @returns {readonly bigint[]} */
 function acr_raft_store__votersRem(vs, id) {
-  if ((vs === null)) {
-    return null;
-  } else if ((head(vs) === id)) {
-    return tail(vs);
-  } else {
-    return cons(head(vs), acr_raft_store__votersRem(tail(vs), id));
-  }
+  return acr_raft_store__votersRemGo(vs, id, null);
 }
 
 /** Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed. */

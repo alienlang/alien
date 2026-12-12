@@ -327,18 +327,20 @@ fun xalFormatMs(dtNs: Any?): Any? {
     return whole.toString() + "." + frac.toString()
 }
 
-// Checks via sys-stat that a path exists and is not a directory.
-// !caps: !fs-ro
+// Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+// !caps: (!fs-ro !try)
 fun xalRegularFileP(path: String): Boolean {
-    val st = sysStat(path)
-    return (st != null && !((nth(3L, st)) != null))
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L)
 }
 
-// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-// !caps: !fs-ro
+// Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+// !caps: (!fs-ro !try)
 fun xalExecutableP(path: String): Boolean {
-    val st = sysStat(path)
-    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.

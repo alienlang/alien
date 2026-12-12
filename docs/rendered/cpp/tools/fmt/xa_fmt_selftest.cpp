@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 50 fns, 0 structs | 46 effectful]
-// effects: sys-exec=21
+// effects: sys-exec=24
 
 #include <any>
 #include <cstddef>
@@ -3165,13 +3165,67 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   );
 }
 
-/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+/// Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
 /// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 // local
-// effects: (!io !fs-ro !try)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] AlVal xaf_st_io_errors() {
   const auto [ok_dir, msg_dir] = xaf_read_source_safe("/tmp");
   const auto [ok_miss, msg_miss] = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
+  const auto td_ex = al_sys_exec(al_list(
+    "/bin/sh",
+    "-c",
+    "PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\""
+  ), "");
+  const auto td = al_if((al_nth(int64_t{0}, td_ex) == int64_t{0}), [&]() { return al_nth(int64_t{1}, td_ex); }, [&]() { return ""; });
+  const auto fifo_p = al_cat(td, "/p.fifo");
+  const auto loop_a = al_cat(td, "/loop_a");
+  const auto loop_b = al_cat(td, "/loop_b");
+  const auto nr_p = al_cat(td, "/no_read.aln");
+  [[maybe_unused]] const auto _s1 = [&]() -> AlVal {
+    if (al_len(td) > int64_t{0}) {
+      return al_sys_exec(al_list(
+        "/bin/sh",
+        "-c",
+        "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\"",
+        "_",
+        fifo_p,
+        loop_a,
+        loop_b,
+        nr_p
+      ), "");
+    } else {
+      return al_list(int64_t{1}, "", "");
+    }
+  }();
+  const auto io_hard_ok = [&]() -> AlVal {
+    if (al_len(td) == int64_t{0}) {
+      return nullptr;
+    } else {
+      const auto [ok_fifo, msg_fifo] = xaf_read_source_safe(fifo_p);
+      const auto [ok_loop, msg_loop] = xaf_read_source_safe(loop_a);
+      const auto [ok_nr, _msg_nr] = xaf_read_source_safe(nr_p);
+      return (al_is_null(ok_fifo) &&
+        (al_string_find(msg_fifo, "not a regular file", int64_t{0}) >= int64_t{0}) &&
+        al_is_null(ok_loop) &&
+        (al_string_find(msg_loop, "cannot stat", int64_t{0}) >= int64_t{0}) &&
+        al_is_null(ok_nr));
+    }
+  }();
+  [[maybe_unused]] const auto _cl = [&]() -> AlVal {
+    if (al_len(td) > int64_t{0}) {
+      return al_sys_exec(al_list(
+        "/bin/sh",
+        "-c",
+        "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"",
+        "_",
+        nr_p,
+        td
+      ), "");
+    } else {
+      return nullptr;
+    }
+  }();
   const auto sp120k = xaf_st_repeat(int64_t{12000}, "          ", nullptr);
   const auto src_sp = al_cat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n");
   const auto src_crlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n";
@@ -3193,16 +3247,21 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                 (al_string_find(msg_miss, "not found", int64_t{0}) >= int64_t{0}),
                 [&]() -> AlVal {
                   return al_and(
-                    ok_f,
+                    io_hard_ok,
                     [&]() -> AlVal {
                       return al_and(
-                        (al_string_find(fmt_sp, "(let* ((a 1)", int64_t{0}) >= int64_t{0}),
+                        ok_f,
                         [&]() -> AlVal {
                           return al_and(
-                            ok_cr,
+                            (al_string_find(fmt_sp, "(let* ((a 1)", int64_t{0}) >= int64_t{0}),
                             [&]() -> AlVal {
-                              return ((al_string_find(fmt_cr, "(list\r\n\r\n", int64_t{0}) >= int64_t{0}) &&
-                                (al_string_find(fmt_cr, " \r\n", int64_t{0}) < int64_t{0}));
+                              return al_and(
+                                ok_cr,
+                                [&]() -> AlVal {
+                                  return ((al_string_find(fmt_cr, "(list\r\n\r\n", int64_t{0}) >= int64_t{0}) &&
+                                    (al_string_find(fmt_cr, " \r\n", int64_t{0}) < int64_t{0}));
+                                }
+                              );
                             }
                           );
                         }

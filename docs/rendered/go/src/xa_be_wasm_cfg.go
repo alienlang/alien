@@ -774,14 +774,26 @@ func xaBeWasmScfgNeedLbls(blks1 any, succs1 any, inlif any, i any, nr any, m any
 		tm := xaAirBlkTerm(xaAirVBlkAt(blks1, i))
 		minJ := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "switch")) { return alWrap((i + 1)) }; return alWrap((i + 2)) }()
 		il := alGet(inlif, i)
-		skipJ := func() any { if (il == nil) { return nil }; return nth(1, il) }()
+		is2 := ((!(il == nil)) && pairp(alTail(alTail(alTail(alTail(il))))))
+		m1 := func() any {
+			if alTruthy(is2) {
+				return m
+			} else {
+				return xaBeWasmScfgMarkVs(
+					alGet(succs1, i),
+					minJ,
+					func() any { if (il == nil) { return nil }; return nth(1, il) }(),
+					m,
+				)
+			}
+		}()
 		return xaBeWasmScfgNeedLbls(
 			blks1,
 			succs1,
 			inlif,
-			alWrap((i + 1)),
+			func() any { if alTruthy(is2) { return alWrap((i + 3)) }; return alWrap((i + 1)) }(),
 			nr,
-			xaBeWasmScfgMarkVs(alGet(succs1, i), minJ, skipJ, m),
+			m1,
 		)
 	}
 }
@@ -875,7 +887,22 @@ func xaBeWasmScfgInlifScan(blks1 any, bidx1 any, preds1 any, lend any, ends any,
 			},
 		)
 		if (!alTruthy(ok0)) {
-			return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, alWrap((i + 1)), nr, inlif, skip)
+			il2 := xaBeWasmScfgInlif2Try(blks1, bidx1, preds1, lend, ends, bi, nr)
+			if (!(il2 == nil)) {
+				return xaBeWasmScfgInlifScan(
+					blks1,
+					bidx1,
+					preds1,
+					lend,
+					ends,
+					alWrap((i + 3)),
+					nr,
+					alPut(inlif, bi, il2),
+					alPut(alPut(skip, alWrap((bi + 1)), true), alWrap((bi + 2)), true),
+				)
+			} else {
+				return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, alWrap((i + 1)), nr, inlif, skip)
+			}
 		} else {
 			args := xaAirTermArgs(tm)
 			bt := nth(1, args)
@@ -950,42 +977,46 @@ func xaBeWasmScfgEmitMidTerm(tm any, mid any, join any, fx_2 any, mc any, acc an
 	}
 }
 
-// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+// Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 func xaBeWasmScfgEmitInlif(blks any, bi any, il any, fx_2 any, mc any, acc any) any {
-	mid := nth(0, il)
-	join := nth(1, il)
-	ej := nth(2, il)
-	invP := nth(3, il)
-	b0 := xaAirVBlkAt(blks, bi)
-	i0 := xaAirBlkInsts(b0)
-	r0 := xaBeWasmEmitInsts(i0, 0, xaAirVNinsts(i0), bi, fx_2, mc, acc)
-	bm := xaAirVBlkAt(blks, mid)
-	c0 := nth(0, xaAirTermArgs(xaAirBlkTerm(b0)))
-	sel := xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, alTail(r0), alHead(r0))
-	if (!(sel == nil)) {
-		return sel
+	if pairp(alTail(alTail(alTail(alTail(il))))) {
+		return xaBeWasmScfgEmitInlif2(blks, bi, il, fx_2, mc, acc)
 	} else {
-		r1 := xaBeWasmEdgeCopy(ej, join, fx_2, alTail(r0), alHead(r0))
-		r2 := xaBeWasmPushBrCond(c0, invP, fx_2, alTail(r1), alHead(r1))
-		im := xaAirBlkInsts(bm)
-		r3 := xaBeWasmEmitInsts(
-			im,
-			0,
-			xaAirVNinsts(im),
-			mid,
-			alPut(fx_2, "cur-bi", mid),
-			alTail(r2),
-			xaObjWasmIf(64, alHead(r2)),
-		)
-		r4 := xaBeWasmScfgEmitMidTerm(
-			xaAirBlkTerm(bm),
-			mid,
-			join,
-			alPut(fx_2, "cur-bi", mid),
-			alTail(r3),
-			alHead(r3),
-		)
-		return alCons(xaObjWasmEnd(alHead(r4)), alTail(r4))
+		mid := nth(0, il)
+		join := nth(1, il)
+		ej := nth(2, il)
+		invP := nth(3, il)
+		b0 := xaAirVBlkAt(blks, bi)
+		i0 := xaAirBlkInsts(b0)
+		r0 := xaBeWasmEmitInsts(i0, 0, xaAirVNinsts(i0), bi, fx_2, mc, acc)
+		bm := xaAirVBlkAt(blks, mid)
+		c0 := nth(0, xaAirTermArgs(xaAirBlkTerm(b0)))
+		sel := xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, alTail(r0), alHead(r0))
+		if (!(sel == nil)) {
+			return sel
+		} else {
+			r1 := xaBeWasmEdgeCopy(ej, join, fx_2, alTail(r0), alHead(r0))
+			r2 := xaBeWasmPushBrCond(c0, invP, fx_2, alTail(r1), alHead(r1))
+			im := xaAirBlkInsts(bm)
+			r3 := xaBeWasmEmitInsts(
+				im,
+				0,
+				xaAirVNinsts(im),
+				mid,
+				alPut(fx_2, "cur-bi", mid),
+				alTail(r2),
+				xaObjWasmIf(64, alHead(r2)),
+			)
+			r4 := xaBeWasmScfgEmitMidTerm(
+				xaAirBlkTerm(bm),
+				mid,
+				join,
+				alPut(fx_2, "cur-bi", mid),
+				alTail(r3),
+				alHead(r3),
+			)
+			return alCons(xaObjWasmEnd(alHead(r4)), alTail(r4))
+		}
 	}
 }
 
@@ -4855,6 +4886,8 @@ func xaBeWasmP6PeepDedupSelftest() any {
 		panic(alCat("p6 dedup M2 collapsed mutable data: ", formatSexp(al)))
 	} else if (!(alEqual(alGet(al, "xstr_2"), "xstr_1") && alEqual(alGet(al, "xbw_df64_1"), "xbw_df64_0"))) {
 		panic(alCat("p6 dedup M2 missed immutable dedup: ", formatSexp(al)))
+	} else if (!alTruthy(xaBeWasmWave2Selftest())) {
+		panic("wasm wave2 selftest failed")
 	} else {
 		return true
 	}
@@ -5464,6 +5497,8 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 				} else {
 					return xaBeWasmPeepI64Const(rest, acc)
 				}
+			} else if (op == 167) {
+				return xaBeWasmPeepWrapExt(rest, acc)
 			} else if ((op == 172) || (op == 173)) {
 				m0 := xaBeWasmPeepExtZ(rest, acc)
 				if (!(m0 == nil)) {
@@ -5544,11 +5579,11 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 	}
 }
 
-// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+// Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 func xaBeWasmPeepOpt(body any, np any) any {
 	b0 := xaBeWasmPeepCopyFwd(body, np)
 	cnt := xaBeWasmPeepCount(b0, map[any]any{}, map[any]any{}, map[any]any{})
-	b1 := xaBeWasmPeepDeadRw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil)
+	b1 := xaBeWasmHoistBlkSuf(xaBeWasmPeepDeadRw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil))
 	b2 := xaBeWasmPeepBytes(b1, nil, nil, nil)
 	return xaBeWasmPeepDeadBlocks(b2)
 }
@@ -6017,7 +6052,7 @@ func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any, stubM 
 	cp := xaBeWasmColorLocalsMap(alHead(rw), np, nth(1, r), nth(3, r))
 	crev := xaBeWasmPcpExt(xaBeWasmPostColorPeep(alHead(cp)), np, stubM)
 	cmap := alTail(cp)
-	lr := xaObjWasmPpRelocal(crev, np, nth(3, r))
+	lr := xaBeWasmRelocalFreq(crev, np, nth(3, r))
 	nspec := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(r)))))) { return nth(5, r) }; return nil }()
 	crev2 := func() any { if (nspec == nil) { return crev }; return xaBeWasmPatchNat(crev, np, xaObjWasmLen(alHead(lr)), nspec) }()
 	lmap := func() any { if mapp(cmap) { return xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, alTail(lr), np) }; return alTail(lr) }()

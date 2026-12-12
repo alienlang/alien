@@ -3155,6 +3155,12 @@ function xavAmirClobDeadMask(ins: readonly unknown[], prevIns: unknown, c0: bigi
     } else {
       return ((c0 & notw) | xavBitm(xavI1(ins)));
     }
+  } else if (al_truthy(xavAmirBsxCmoveP(ins, prevIns))) {
+    if (((c0 & (xavBitm(xavI2(prevIns)) | xavBitm(xavI3(ins)))) === 0n)) {
+      return (c0 & notw);
+    } else {
+      return ((c0 & notw) | xavBitm(xavI2(ins)));
+    }
   } else if ((op === 76n)) {
     if (((c0 & (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))) === 0n)) {
       return c0;

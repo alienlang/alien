@@ -3791,6 +3791,21 @@ func xaBeA64PostPeepLoop(xs any, lblM any, linM any, flagM any, callUseM any, si
 				rawMvP,
 				acc,
 			)
+		} else if alTruthy(func() any {
+			em := xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return (!(em == nil))
+		}()) {
+			em := xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return xaBeA64PostPeepLoop(
+				alTail(em),
+				lblM,
+				linM,
+				flagM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+				xaRevPrepend(alHead(em), acc),
+			)
 		} else {
 			return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, alCons(ins, acc))
 		}
@@ -3988,7 +4003,8 @@ func xaBeA64PostPeepEx(ir any, callUseM any, singleRetP any, rawMvP any, safeMin
 	if alTruthy(ladrP) {
 		return ir
 	} else {
-		ir0 := xaBeA64PpValCse(ir)
+		ir0a := xaBeA64PpValCse(ir)
+		ir0 := xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir0a, safeMin))
 		sp := func() any {
 			if alEq(ir0, ir) {
 				return sp0
@@ -4027,8 +4043,8 @@ func xaBeA64PostPeepEx(ir any, callUseM any, singleRetP any, rawMvP any, safeMin
 			),
 		)
 		ir1 := xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, nil)
-		ir2 := xaBeA64PpFwdFpReloads(ir1, safeMin)
-		ir3 := xaBeA64PpRePair(ir2, fpOnly, safeMin)
+		ir2 := xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir1, safeMin))
+		ir3 := xaBeA64PpFoldDeadFpSt(xaBeA64PpRePair(ir2, fpOnly, safeMin), safeMin)
 		ir4 := xaBeA64RotRun(ir3)
 		sp2 := xaBeA64PeepSplitBlksEx(
 			ir4,
@@ -4087,7 +4103,45 @@ func xaBeA64PostPeepEx(ir any, callUseM any, singleRetP any, rawMvP any, safeMin
 				)
 			}
 		}()
-		return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+		ir6 := xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+		sp4 := func() any {
+			if alEq(ir6, ir5) {
+				return sp3
+			} else {
+				return xaBeA64PeepSplitBlksEx(
+					ir6,
+					0,
+					nil,
+					nil,
+					nil,
+					0,
+					0,
+					477630463,
+					477626369,
+					callUseM,
+					rawMvP,
+					nil,
+					map[any]any{},
+					nil,
+				)
+			}
+		}()
+		lm4 := func() any { if alEq(ir6, ir5) { return lm3 }; return nth(1, sp4) }()
+		li4 := func() any {
+			if alEq(ir6, ir5) {
+				return li3
+			} else {
+				return xaBeA64PeepLiveSolve(
+					func() any { if alTruthy(singleRetP) { return xaBeA64PpFixRetLive(nth(0, sp4), nil) }; return nth(0, sp4) }(),
+					lm4,
+					map[any]any{},
+					477626369,
+					callUseM,
+					8,
+				)
+			}
+		}()
+		return xaBeA64PpHoistSegBase(ir6, lm4, li4, callUseM, singleRetP, rawMvP)
 	}
 }
 

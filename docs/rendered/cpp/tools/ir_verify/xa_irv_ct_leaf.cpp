@@ -347,6 +347,12 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -553,6 +559,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 
 [[nodiscard]] AlVal xcl_set_args(auto st, auto args);
@@ -4700,19 +4707,27 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-// effects: (!io !fs-ro)
+// effects: (!io !fs-ro !try)
 [[nodiscard]] bool xcl_run_elf(std::string path, auto want) {
-  const auto s = al_read_file(path);
-  const auto pe = xcl_elf(s);
-  if (al_is_str(pe)) {
-    (void)(al_print(al_cat("CT-LEAF FAIL ", path, ": ", pe)));
+  const auto rf = al_try([=]() -> std::string {
+    return al_read_file(path);
+  });
+  if (!(al_is_vec(rf) && al_eq(al_at_c<0>(rf), al_sym("ok")))) {
+    (void)(al_print(al_cat("CT-LEAF FAIL ", path, ": read error: ", al_str(al_if(al_is_vec(rf), [&]() { return al_at_c<1>(rf); }, [&]() { return rf; })))));
     return false;
   } else {
-    const auto arch = al_at_c<0>(pe);
-    const auto syms = al_at_c<1>(pe);
-    const auto r = al_if(al_is_null(want), [&]() { return xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), false, true, int64_t{0}); }, [&]() { return xcl_run_syms(s, arch, syms, want, true, true, int64_t{0}); });
-    (void)(al_print(al_cat("CT-LEAF SUMMARY ", arch, " ", path, ": ", al_str(al_tail(r)), " leaves audited, ", (al_truthy(al_head(r)) ? "all pass" : "FAIL"))));
-    return (al_truthy(al_head(r)) && (al_tail(r) > int64_t{0}));
+    const auto s = al_at_c<1>(rf);
+    const auto pe = xcl_elf(s);
+    if (al_is_str(pe)) {
+      (void)(al_print(al_cat("CT-LEAF FAIL ", path, ": ", pe)));
+      return false;
+    } else {
+      const auto arch = al_at_c<0>(pe);
+      const auto syms = al_at_c<1>(pe);
+      const auto r = al_if(al_is_null(want), [&]() { return xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), false, true, int64_t{0}); }, [&]() { return xcl_run_syms(s, arch, syms, want, true, true, int64_t{0}); });
+      (void)(al_print(al_cat("CT-LEAF SUMMARY ", arch, " ", path, ": ", al_str(al_tail(r)), " leaves audited, ", (al_truthy(al_head(r)) ? "all pass" : "FAIL"))));
+      return (al_truthy(al_head(r)) && (al_tail(r) > int64_t{0}));
+    }
   }
 }
 

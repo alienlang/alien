@@ -389,11 +389,14 @@ func xaBeWasmPushCmp(op any, args any, invertP any, fx any, mc any, acc any) any
 	}
 }
 
-// Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+// Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 func xaBeWasmPushBrCond(condOp any, invertP any, fx any, mc any, acc any) any {
 	tr := func() any { if alEq(xaAirVOpTag(condOp), alSym("var")) { return xaBeWasmTreeOf(xaAirVOpArg1(condOp), fx) }; return nil }()
 	top := func() any { if (tr == nil) { return "" }; return alStr(xaAirInstOp(tr)) }()
-	if (alEqual(top, "l.eq") ||
+	if (alEqual(top, "l.not") &&
+		alEqual(xaBeWasmTyname(xaAirVDstType(alHead(xaAirInstDsts(tr)))), "b1")) {
+		return xaBeWasmPushBrCond(alHead(xaAirInstArgs(tr)), (!alTruthy(invertP)), fx, mc, acc)
+	} else if (alEqual(top, "l.eq") ||
 		alEqual(top, "l.ne") ||
 		alEqual(top, "l.lt") ||
 		alEqual(top, "l.le") ||
@@ -714,6 +717,12 @@ func xaBeWasmDietStubSpecs() any {
 		[]any{"__wasm_w13", []any{"i64"}, nil, []any{126}, nil},
 		[]any{"__wasm_w14", []any{"i64"}, nil, []any{126}, nil},
 		[]any{"__wasm_w15", []any{"i64"}, nil, []any{126}, nil},
+		[]any{"__wasm_r01", nil, []any{"i64", "i64"}, nil, []any{126, 126}},
+		[]any{"__wasm_r012", nil, []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}},
+		[]any{"__wasm_r23", nil, []any{"i64", "i64"}, nil, []any{126, 126}},
+		[]any{"__wasm_w01", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
+		[]any{"__wasm_w012", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
+		[]any{"__wasm_w23", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
 	}
 }
 
@@ -827,6 +836,12 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		"__wasm_w13"(xaBeWasmWslotBody(13)),
 		"__wasm_w14"(xaBeWasmWslotBody(14)),
 		"__wasm_w15"(xaBeWasmWslotBody(15)),
+		"__wasm_r01"(xaBeWasmRslot2Body(0, 1)),
+		"__wasm_r012"(xaBeWasmRslot3Body(0, 1, 2)),
+		"__wasm_r23"(xaBeWasmRslot2Body(2, 3)),
+		"__wasm_w01"(xaBeWasmWslot2Body(0, 1)),
+		"__wasm_w012"(xaBeWasmWslot3Body(0, 1, 2)),
+		"__wasm_w23"(xaBeWasmWslot2Body(2, 3)),
 		"__wasm_pro_nat"(xaBeWasmProNatBody(nil, mc)),
 		"__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
 		"__wasm_epi_ssp"(
@@ -950,7 +965,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		),
 		"__wasm_memcpy"(
 			[]any{
-				[]any{127, 127},
+				[]any{126},
 				xaBeWasmAsm(
 					nil,
 					lget(2),
@@ -961,30 +976,25 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					gget(xaBeWasmGMemlim()),
 					op(86),
 					trapIf("rt_wasm_oob_trap", mc),
-					lget(0),
-					callFn("__wasm_chk1", mc),
-					lset(3),
+					gget(xaBeWasmGMemlim()),
+					lget(2),
+					op(125),
+					ltee(3),
 					lget(0),
 					i64(4096),
 					op(125),
-					lget(2),
-					op(124),
-					gget(xaBeWasmGMemlim()),
-					op(86),
+					op(84),
 					trapIf("rt_wasm_oob_trap", mc),
-					lget(1),
-					callFn("__wasm_chk1", mc),
-					lset(4),
 					lget(1),
 					i64(4096),
 					op(125),
-					lget(2),
-					op(124),
-					gget(xaBeWasmGMemlim()),
-					op(86),
-					trapIf("rt_wasm_oob_trap", mc),
 					lget(3),
-					lget(4),
+					op(86),
+					trapIf("rt_wasm_oob_trap", mc),
+					lget(0),
+					op(167),
+					lget(1),
+					op(167),
 					lget(2),
 					op(167),
 					mcopy(),
@@ -994,7 +1004,7 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		),
 		"__wasm_memset"(
 			[]any{
-				[]any{127},
+				nil,
 				xaBeWasmAsm(
 					nil,
 					lget(2),
@@ -1006,17 +1016,15 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 					op(86),
 					trapIf("rt_wasm_oob_trap", mc),
 					lget(0),
-					callFn("__wasm_chk1", mc),
-					lset(3),
-					lget(0),
 					i64(4096),
 					op(125),
-					lget(2),
-					op(124),
 					gget(xaBeWasmGMemlim()),
+					lget(2),
+					op(125),
 					op(86),
 					trapIf("rt_wasm_oob_trap", mc),
-					lget(3),
+					lget(0),
+					op(167),
 					lget(1),
 					lget(2),
 					op(167),

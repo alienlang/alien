@@ -3453,19 +3453,29 @@ func xclRunSyms(s string, arch string, syms any, names any, req bool, ok bool, c
 }
 
 // --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 func xclRunElf(path string, want any) bool {
-	s := readFile(path)
-	pe := xclElf(s)
-	if stringp(pe) {
-		print(alCat("CT-LEAF FAIL ", path, ": ", pe))
+	rf := xaTry(
+		func() string {
+			return readFile(path)
+		},
+	)
+	if (!(vecp(rf) && alEq(alAt(rf, 0), alSym("ok")))) {
+		print(alCat("CT-LEAF FAIL ", path, ": read error: ", alStr(func() any { if vecp(rf) { return alAt(rf, 1) }; return rf }())))
 		return nil
 	} else {
-		arch := alAt(pe, 0)
-		syms := alAt(pe, 1)
-		r := func() any { if (want == nil) { return xclRunSyms(s, arch, syms, xclKnownLeaves(arch), nil, true, 0) }; return xclRunSyms(s, arch, syms, want, true, true, 0) }()
-		print(alCat("CT-LEAF SUMMARY ", arch, " ", path, ": ", alStr(alTail(r)), " leaves audited, ", func() any { if alTruthy(alHead(r)) { return "all pass" }; return "FAIL" }()))
-		return (alTruthy(alHead(r)) && (alTail(r) > 0))
+		s := alAt(rf, 1)
+		pe := xclElf(s)
+		if stringp(pe) {
+			print(alCat("CT-LEAF FAIL ", path, ": ", pe))
+			return nil
+		} else {
+			arch := alAt(pe, 0)
+			syms := alAt(pe, 1)
+			r := func() any { if (want == nil) { return xclRunSyms(s, arch, syms, xclKnownLeaves(arch), nil, true, 0) }; return xclRunSyms(s, arch, syms, want, true, true, 0) }()
+			print(alCat("CT-LEAF SUMMARY ", arch, " ", path, ": ", alStr(alTail(r)), " leaves audited, ", func() any { if alTruthy(alHead(r)) { return "all pass" }; return "FAIL" }()))
+			return (alTruthy(alHead(r)) && (alTail(r) > 0))
+		}
 	}
 }
 

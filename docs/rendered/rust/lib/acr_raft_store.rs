@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 6 structs | 21 effectful]
+// [Alien pure view (rust) | 86 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -99,28 +99,50 @@ pub mod acr_raft_store {
         }
     }
 
+    /// Reverse-prepend an i64 prefix onto tail in O(1) stack.
+    // local
+    fn rev_i64_onto(pre: Vec<i64>, tail_2: Vec<i64>) -> Vec<i64> {
+        if pre.is_none() {
+            tail_2
+        } else {
+            rev_i64_onto(tail(pre), cons(head(pre), tail_2))
+        }
+    }
+
+    /// Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+    // local
+    fn voters_add_go(vs: Vec<i64>, id: i64, pre: Vec<i64>) -> Vec<i64> {
+        if vs.is_none() {
+            rev_i64_onto(pre, vec![id])
+        } else if (head(vs) == id) {
+            rev_i64_onto(pre, vs)
+        } else if (id < head(vs)) {
+            rev_i64_onto(pre, cons(id, vs))
+        } else {
+            voters_add_go(tail(vs), id, cons(head(vs), pre))
+        }
+    }
+
     /// Insert id into sorted voter list vs without duplicates.
     pub fn voters_add(vs: Vec<i64>, id: i64) -> Vec<i64> {
+        voters_add_go(vs, id, None)
+    }
+
+    /// Tail-recursive removal of id from voter list vs (O(1) stack).
+    // local
+    fn voters_rem_go(vs: Vec<i64>, id: i64, pre: Vec<i64>) -> Vec<i64> {
         if vs.is_none() {
-            vec![id]
+            reverse(pre)
         } else if (head(vs) == id) {
-            vs
-        } else if (id < head(vs)) {
-            cons(id, vs)
+            rev_i64_onto(pre, tail(vs))
         } else {
-            cons(head(vs), voters_add(tail(vs), id))
+            voters_rem_go(tail(vs), id, cons(head(vs), pre))
         }
     }
 
     /// Remove id from voter list vs.
     pub fn voters_rem(vs: Vec<i64>, id: i64) -> Vec<i64> {
-        if vs.is_none() {
-            None
-        } else if (head(vs) == id) {
-            tail(vs)
-        } else {
-            cons(head(vs), voters_rem(tail(vs), id))
-        }
+        voters_rem_go(vs, id, None)
     }
 
     /// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.

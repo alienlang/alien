@@ -1106,7 +1106,7 @@ private func xavCheckCompactEncoding(_ comp: String, _ td: String) -> (Bool, Str
 }
 
 /// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private func xavRunCheckEncVsGasQuiet(_ comp: String, _ td: String) -> Any? {
     let objdump = xavResolveTool("objdump")
     let gas = xavResolveTool("as")
@@ -1229,7 +1229,7 @@ private func xavCheckAvx2IntEncoding(_ comp: String, _ td: String) -> (Bool, Str
 }
 
 /// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xavRunCheckEncoderQuiet(_ comp: String, _ td: String) -> Any? {
     let (ok, msg) = xavCheckCompactEncoding(comp, td)
     if ok == nil {
@@ -1255,7 +1255,7 @@ func xavRunCheckEncoderQuiet(_ comp: String, _ td: String) -> Any? {
 }
 
 /// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xavRunCheckEncoder(_ comp: String, _ td: String) -> Any? {
     let (ok, msg, skipMsg) = xavRunCheckEncoderQuiet(comp, td)
     if skipMsg != nil {

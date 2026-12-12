@@ -544,21 +544,32 @@ pub fn xav_path_join(dir: String, name: String) -> String {
     }
 }
 
-/// Return true if a filesystem path exists according to sys-stat.
-// !caps: !fs-ro
+/// Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+// !caps: (!fs-ro !try)
 pub fn xav_file_exists_p(path: String) -> bool {
-    (!sys_stat(path).is_none())
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && ((nth(2, st) & 61440) == 32768))
 }
 
-/// Return true if path is an existing non-directory file with any execute bit set.
-// !caps: !fs-ro
+/// Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 pub fn xav_executable_p(path: String) -> bool {
-    let st = sys_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xav_resolve_tool(name: String) -> Option<String> {
     if al_truthy(&(xav_executable_p(concat("/usr/bin/", name)))) {
         concat("/usr/bin/", name)

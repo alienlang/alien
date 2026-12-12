@@ -169,17 +169,28 @@ pub fn xaf_path_join(dir: String, name: String) -> String {
     }
 }
 
-/// Check whether a path exists on disk via sys-stat.
-// !caps: !fs-ro
+/// Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+// !caps: (!fs-ro !try)
 pub fn xaf_file_exists_p(path: String) -> bool {
-    (!sys_stat(path).is_none())
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && ((nth(2, st) & 61440) == 32768))
 }
 
-/// Check that a path is a non-directory entry with at least one execute mode bit set.
-// !caps: !fs-ro
+/// Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 pub fn xaf_executable_p(path: String) -> bool {
-    let st = sys_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
+    let sr = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+    ((!st.is_none()) && (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -1201,7 +1212,7 @@ pub fn xaf_curated_cases() -> XafzCuratedList {
 }
 
 /// Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xaf_resolve_lean(explicit: Option<String>) -> Option<String> {
     if (!explicit.is_none()) {
         if al_truthy(&(xaf_executable_p(explicit))) {
@@ -1488,7 +1499,7 @@ fn xaf_compile_lean_prelude(lean_bin: String, td: String) -> bool {
 
 /// Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
 // local
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fn xaf_lean_extract_case(lean_tool: String, td: String, case_id: String, lp: String) -> Option<String> {
     if (!al_truthy(&(xaf_executable_p(lean_tool)))) {
         concat(case_id, " Lean oracle requested but alien-lean unavailable")
@@ -1876,7 +1887,7 @@ pub fn xaf_verify_ir_case(cfg: XafzCfg, case_id: String, lp: String) -> Option<S
 }
 
 /// Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 pub fn xaf_verify_air_eval_case(cfg: XafzCfg, td: String, case_id: String, lp: String, expected: String) -> Option<String> {
     let comp = cfg.get("compiler");
     let air_bin = cfg.get("air-eval");
@@ -2007,7 +2018,7 @@ fn xaf_m_build_run3(cfg: XafzCfg, td: String, case_id: String, lp: String, c_o1:
 /// Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 /// first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
 // local
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fn xaf_m_opt_eval_check(cfg: XafzCfg, td: String, case_id: String, lp: String, c_o2: String, want: String, opt_pfx: String, eval_pfx: String) -> Option<String> {
     let comp = cfg.get("compiler");
     let eval_bin = cfg.get("eval");
@@ -2056,7 +2067,7 @@ fn xaf_m_opt_eval_check(cfg: XafzCfg, td: String, case_id: String, lp: String, c
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
 // local
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fn xaf_verify_adv_case_ex(cfg: XafzCfg, td: String, case_id: String, lp: String, src: String) -> (Option<String>, i64) {
     let exp_res = xaf_adv_expected_output(src);
     if head(exp_res).is_none() {
@@ -2085,7 +2096,7 @@ fn xaf_verify_adv_case_ex(cfg: XafzCfg, td: String, case_id: String, lp: String,
 }
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String, src: String) -> Option<String> {
     let (err, _sk): (Option<String>, i64) = xaf_verify_adv_case_ex(cfg, td, case_id, lp, src);
     err

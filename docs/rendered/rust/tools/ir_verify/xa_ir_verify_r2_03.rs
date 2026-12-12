@@ -753,17 +753,20 @@ fn xav_amir_adr_cd_step(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, cd: i64, rw
             let s = xav_i3(ins);
             let db = xav_bitm(d);
             let sb = xav_bitm(s);
+            let bsx_p = xav_amir_bsx_cmove_p(ins, prev_ins);
+            let a0 = (if al_truthy(&(bsx_p)) { xav_i2(prev_ins) } else { d });
+            let a0b = xav_bitm(a0);
             let amask = al_at(st, 3);
             let aux = al_at(st, 8);
             let fpm = al_at(st, 10);
             let clr = (al_wrap((db << 21)) | al_wrap((db << 37)));
-            let set_a = if (al_truthy(&(xav_amir_adr_reg_p(d, amask, aux, fpm, cd))) ||
+            let set_a = if (al_truthy(&(xav_amir_adr_reg_p(a0, amask, aux, fpm, cd))) ||
                     al_truthy(&(xav_amir_adr_reg_p(s, amask, aux, fpm, cd)))) {
                 al_wrap((db << 21))
             } else {
                 0
             };
-            let set_p = (if ((xav_cd_ptr60(cd) & (db | sb)) == 0) { 0 } else { al_wrap((db << 37)) });
+            let set_p = (if ((xav_cd_ptr60(cd) & (a0b | sb)) == 0) { 0 } else { al_wrap((db << 37)) });
             ((if ((cd & clr) == 0) { cd } else { (cd & (clr ^ -1)) }) | (set_a | set_p))
         }
         40 | 42 | 44 | 120 | 187 | 246 | 247 => {

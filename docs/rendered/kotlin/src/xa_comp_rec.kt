@@ -5062,7 +5062,12 @@ private fun xaAirPtwReplaceB0(blocks: Any?, i: Any?, nb: Any?, nb0: Any?, acc: A
 
 private fun xaAirPtwTwinAttrs(attrs: Any?, acc: Any?): Any? {
     if (attrs == null) {
-        return reverse(acc)
+        val res = reverse(acc)
+        if ((xaAirVHasAttrP(res, "mod-local")) != null) {
+            return res
+        } else {
+            return Pair("mod-local", res)
+        }
     } else {
         val a = attrs.first
         if (a == "entry" || a == "ffi-export") {

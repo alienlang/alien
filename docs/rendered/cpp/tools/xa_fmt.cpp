@@ -456,25 +456,31 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+/// Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 // effects: (!fs-ro !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xaf_read_source_safe(std::string path) {
   const auto st_r = al_try([=]() -> AlVal {
     return al_sys_stat(path);
   });
-  const auto st = al_if((al_is_vec(st_r) && al_eq(al_at_c<0>(st_r), al_sym("ok"))), [&]() { return al_at_c<1>(st_r); }, [&]() { return nullptr; });
-  if (al_is_null(st)) {
-    return std::make_tuple(nullptr, al_cat("cannot read ", path, ": file not found"));
-  } else if (al_truthy(al_nth(int64_t{3}, st))) {
-    return std::make_tuple(nullptr, al_cat("cannot read ", path, ": is a directory"));
+  if (!(al_is_vec(st_r) && al_eq(al_at_c<0>(st_r), al_sym("ok")))) {
+    return std::make_tuple(nullptr, al_cat("cannot stat ", path, ": ", al_str(al_if(al_is_vec(st_r), [&]() { return al_at_c<1>(st_r); }, [&]() { return st_r; }))));
   } else {
-    const auto rd = al_try([=]() -> AlVal {
-      return al_read_file(path);
-    });
-    if (al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok"))) {
-      return std::make_tuple(true, al_at_c<1>(rd));
+    const auto st = al_at_c<1>(st_r);
+    if (al_is_null(st)) {
+      return std::make_tuple(nullptr, al_cat("cannot read ", path, ": file not found"));
+    } else if (al_truthy(al_nth(int64_t{3}, st))) {
+      return std::make_tuple(nullptr, al_cat("cannot read ", path, ": is a directory"));
+    } else if (!((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768})) {
+      return std::make_tuple(nullptr, al_cat("cannot read ", path, ": not a regular file"));
     } else {
-      return std::make_tuple(nullptr, al_cat("cannot read ", path, ": ", al_str(al_if(al_is_vec(rd), [&]() { return al_at_c<1>(rd); }, [&]() { return rd; }))));
+      const auto rd = al_try([=]() -> AlVal {
+        return al_read_file(path);
+      });
+      if (al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok"))) {
+        return std::make_tuple(true, al_at_c<1>(rd));
+      } else {
+        return std::make_tuple(nullptr, al_cat("cannot read ", path, ": ", al_str(al_if(al_is_vec(rd), [&]() { return al_at_c<1>(rd); }, [&]() { return rd; }))));
+      }
     }
   }
 }

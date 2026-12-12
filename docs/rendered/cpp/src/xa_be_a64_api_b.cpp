@@ -4821,6 +4821,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         raw_mv_p,
         acc
       );
+    } else if (al_truthy([&]() -> AlVal {
+      const auto em = xa_be_a64_pp_ext_multi(
+        ins,
+        r1,
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p
+      );
+      return (!al_is_null(em));
+    }())) {
+      const auto em = xa_be_a64_pp_ext_multi(
+        ins,
+        r1,
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p
+      );
+      return xa_be_a64_post_peep_loop(
+        al_tail(em),
+        lbl_m,
+        lin_m,
+        flag_m,
+        call_use_m,
+        single_ret_p,
+        raw_mv_p,
+        xa_rev_prepend(al_head(em), acc)
+      );
     } else {
       return xa_be_a64_post_peep_loop(
         r1,
@@ -5043,7 +5076,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_truthy(ladr_p)) {
     return ir;
   } else {
-    const auto ir0 = xa_be_a64_pp_val_cse(ir);
+    const auto ir0a = xa_be_a64_pp_val_cse(ir);
+    const auto ir0 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir0a, safe_min));
     const auto sp = [&]() -> AlVal {
       if (al_eq(ir0, ir)) {
         return sp0;
@@ -5088,8 +5122,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       raw_mv_p,
       nullptr
     );
-    const auto ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min);
-    const auto ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min);
+    const auto ir2 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min));
+    const auto ir3 = xa_be_a64_pp_fold_dead_fp_st(xa_be_a64_pp_re_pair(ir2, fp_only, safe_min), safe_min);
     const auto ir4 = xa_be_a64_rot_run(ir3);
     const auto sp2 = xa_be_a64_peep_split_blks_ex(
       ir4,
@@ -5148,7 +5182,45 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
-    return xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p);
+    const auto ir6 = xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p);
+    const auto sp4 = [&]() -> AlVal {
+      if (al_eq(ir6, ir5)) {
+        return sp3;
+      } else {
+        return xa_be_a64_peep_split_blks_ex(
+          ir6,
+          int64_t{0},
+          nullptr,
+          nullptr,
+          nullptr,
+          int64_t{0},
+          int64_t{0},
+          int64_t{477630463},
+          int64_t{477626369},
+          call_use_m,
+          raw_mv_p,
+          nullptr,
+          AlMap{},
+          nullptr
+        );
+      }
+    }();
+    const auto lm4 = al_if(al_eq(ir6, ir5), [&]() { return lm3; }, [&]() { return al_nth(int64_t{1}, sp4); });
+    const auto li4 = [&]() -> AlVal {
+      if (al_eq(ir6, ir5)) {
+        return li3;
+      } else {
+        return xa_be_a64_peep_live_solve(
+          al_if(al_truthy(single_ret_p), [&]() { return xa_be_a64_pp_fix_ret_live(al_nth(int64_t{0}, sp4), nullptr); }, [&]() { return al_nth(int64_t{0}, sp4); }),
+          lm4,
+          AlMap{},
+          int64_t{477626369},
+          call_use_m,
+          int64_t{8}
+        );
+      }
+    }();
+    return xa_be_a64_pp_hoist_seg_base(ir6, lm4, li4, call_use_m, single_ret_p, raw_mv_p);
   }
 }
 

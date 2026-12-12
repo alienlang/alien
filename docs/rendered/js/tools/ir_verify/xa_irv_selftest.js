@@ -6300,7 +6300,7 @@ function xavCollectAirReg2mode(rmap, tag, af, mf, mi, verbose) {
 
 /** Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`. */
 // local
-/** @param {string} comp @caps (!fs-ro !exec) @returns {string} */
+/** @param {string} comp @caps (!fs-ro !exec !try) @returns {string} */
 function xavFindAlienCli(comp) {
   const i = xavLastSlash(comp, al_wrap((al_len(comp) - 1n)));
   const cdir = ((i > 0n) ? al_sub(comp, 0n, i) : ((i === 0n) ? "/" : null));
@@ -6317,7 +6317,7 @@ function xavFindAlienCli(comp) {
 
 /** Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job. */
 // local
-/** @param {string} comp @param {string} td @caps (!fs-ro !exec) @returns {string} */
+/** @param {string} comp @param {string} td @caps (!fs-ro !exec !try) @returns {string} */
 function xavWriteGqlReg(comp, td) {
   const outP = (td + "/reg_gql.aln");
   const cli = xavFindAlienCli(comp);
