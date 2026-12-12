@@ -767,14 +767,24 @@
 ;; Imperative shell: preflight, engine execution, and atomic output
 ;; ---------------------------------------------------------------------------
 
+;; Guarded sh/file-p that fails closed on ELOOP/EACCES instead of trapping.
+(def- try-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/file-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Guarded sh/exec-p that fails closed on ELOOP/EACCES instead of trapping.
+(def- try-exec-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/exec-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
 ;; Resolves the engine path (supporting PATH lookup for bare names) and verifies it is executable.
-(def- resolve-engine! ((raw str)) -> (pair sym str) (!fs-ro !exec)
+(def- resolve-engine! ((raw str)) -> (pair sym str) (!fs-ro !exec !try)
   (if (s/contains raw "/")
     (let ((p (sh/abs-path raw)))
       (cond
         ((null p) (cons 'err (cat "cannot resolve engine path: " raw)))
-        ((not (sh/file-p p)) (cons 'err (cat "engine binary not found: " p)))
-        ((not (sh/exec-p p)) (cons 'err (cat "engine binary is not executable: " p)))
+        ((not (try-file-p p)) (cons 'err (cat "engine binary not found: " p)))
+        ((not (try-exec-p p)) (cons 'err (cat "engine binary is not executable: " p)))
         (t (cons 'ok p))))
     (let ((hit (sh/which raw)))
       (if (null hit)
@@ -789,11 +799,11 @@
       (sh/abs-path path))))
 
 ;; Verifies an optional input path exists as a regular file and returns its canonical path.
-(def- check-opt-input-file! ((path (? str)) (flag str)) -> (pair sym str) (!fs-ro !exec)
+(def- check-opt-input-file! ((path (? str)) (flag str)) -> (pair sym str) (!fs-ro !exec !try)
   (if (null path)
     (cons 'ok "")
     (let ((abs (canon-path! path)))
-      (if (and (not (null abs)) (sh/file-p abs))
+      (if (and (not (null abs)) (try-file-p abs))
         (cons 'ok abs)
         (cons 'err (cat flag " file not found or not regular: " path))))))
 
@@ -816,7 +826,7 @@
         (t (cons 'ok abs))))))
 
 ;; Validates optional input files and rejects --ckpt-save or --out-json clobbering any input or engine.
-(def- validate-io-paths! ((cfg RunnerCfg) (engine-abs str)) -> (pair sym str) (!fs-ro !exec)
+(def- validate-io-paths! ((cfg RunnerCfg) (engine-abs str)) -> (pair sym str) (!fs-ro !exec !try)
   (let* ((eng-c (if (fx> (len engine-abs) 0) (or (canon-path! engine-abs) engine-abs) ""))
          (r-spec (check-opt-input-file! (runnercfg-spec cfg) "--spec"))
          (r-shard (if (eq (car r-spec) 'ok) (check-opt-input-file! (runnercfg-shard cfg) "--shard") r-spec))

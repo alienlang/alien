@@ -449,9 +449,19 @@
       (equal low "os") (equal low "uikit") (equal low "appkit") (equal low "combine") (equal low "coregraphics")
       (equal low "security") (equal low "network")))
 
+;; Guarded sh/file-p failing closed on ELOOP/EACCES instead of trapping.
+(def- try-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/file-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Guarded sh/symlink-p failing closed on EACCES instead of trapping.
+(def- try-symlink-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/symlink-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
 ;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
 ;; case-insensitively with the generated wrapper and test targets.
-(def- swift-option-error ((opts (map str any))) -> (? str) !fs-ro
+(def- swift-option-error ((opts (map str any))) -> (? str) (!fs-ro !try)
   (let* ((pkg (get opts "emit-swift-package"))
          (name (get opts "name"))
          (module-name (get-or opts "swift-module" name))
@@ -459,7 +469,7 @@
     (cond
       ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
       ((not (path-safe-p pkg)) "--emit-swift-package must be a safe non-empty path without '..' traversal")
-      ((sh/symlink-p pkg) "--emit-swift-package must not be a symlink")
+      ((try-symlink-p pkg) "--emit-swift-package must not be a symlink")
       ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
       ((or (swift-reserved-p low)
            (equal low (string-downcase (cat module-name "Swift"))) (equal low (string-downcase (cat module-name "SwiftTests"))))
@@ -467,15 +477,15 @@
       (t nil))))
 
 ;; Validate source, target selection and compile flags before touching build output.
-(def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str))) -> (? str) !fs-ro
+(def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str))) -> (? str) (!fs-ro !try)
   (let ((pfx (get-or opts "lib-prefix" ""))
         (out (get opts "out")))
     (cond
-      ((or (null (get opts "file")) (not (path-safe-p (get opts "file"))) (not (sh/file-p (get opts "file"))))
+      ((or (null (get opts "file")) (not (path-safe-p (get opts "file"))) (not (try-file-p (get opts "file"))))
        "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (ident-p (get opts "name"))) "--name must be a C/Swift module identifier")
       ((and (not (null out)) (not (path-safe-p out))) "--out must be a safe non-empty path without '..' traversal")
-      ((and (not (null out)) (sh/symlink-p out)) "--out must not be a symlink")
+      ((and (not (null out)) (try-symlink-p out)) "--out must not be a symlink")
       ((and (fx> (len pfx) 0) (not (ident-p pfx))) "--lib-prefix must be a valid ASCII C identifier")
       ((and (has opts "gc-size") (null gc)) "--gc-size must be a positive byte count or K/M/G size (at most 4 GiB)")
       ((not slices-ok) "--slices must list unique slice IDs: macos-arm64,ios-arm64,ios-arm64-simulator")

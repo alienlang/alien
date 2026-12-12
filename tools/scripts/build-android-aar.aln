@@ -153,22 +153,42 @@
          (t (parse-args (cdr (cdr args)) (put opts k (cadr args)))))))
     (t (cons 'err (cat "unexpected argument: " (car args))))))
 
+;; Guarded sh/file-p failing closed on ELOOP/EACCES instead of trapping.
+(def- try-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/file-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Guarded sh/dir-p failing closed on ELOOP/EACCES instead of trapping.
+(def- try-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/dir-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Guarded sh/exists-p failing closed on ELOOP/EACCES instead of trapping.
+(def- try-exists-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/exists-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Guarded sh/symlink-p failing closed (returning nil) on EACCES instead of trapping.
+(def- try-symlink-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/symlink-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
 ;; Validate the --out path so packaging never clobbers an existing directory or symlink.
-(def- validate-out-path ((out str) (name str)) -> (? str) !fs-ro
+(def- validate-out-path ((out str) (name str)) -> (? str) (!fs-ro !try)
   (let ((aar (if (s/ends-with out ".aar") out (sh/path-join out (cat name ".aar")))))
     (cond
-      ((sh/symlink-p out) "--out must not be a symlink")
-      ((and (s/ends-with out ".aar") (sh/dir-p out))
+      ((try-symlink-p out) "--out must not be a symlink")
+      ((and (s/ends-with out ".aar") (try-dir-p out))
        "--out ends with .aar but already exists as a directory")
-      ((and (not (s/ends-with out ".aar")) (sh/exists-p out) (not (sh/dir-p out)))
+      ((and (not (s/ends-with out ".aar")) (try-exists-p out) (not (try-dir-p out)))
        "--out exists as a non-directory file (use a .aar suffix or a directory path)")
-      ((sh/symlink-p aar) "resolved .aar output path must not be a symlink")
-      ((sh/dir-p aar) "resolved .aar output path already exists as a directory")
+      ((try-symlink-p aar) "resolved .aar output path must not be a symlink")
+      ((try-dir-p aar) "resolved .aar output path already exists as a directory")
       (t nil))))
 
 ;; Validate all parsed options before invoking any compiler or tool; returns nil or an error string.
 ;; build/alien has only the -O1 and -O2 tiers, so --opt-level accepts exactly those two.
-(def- validate-opts ((opts (map str any))) -> (? str) !fs-ro
+(def- validate-opts ((opts (map str any))) -> (? str) (!fs-ro !try)
   (let ((file (get opts "file"))
         (name (get opts "name"))
         (pkg (get opts "package"))
@@ -181,7 +201,7 @@
         (gr (get opts "emit-gradle"))
         (src (get opts "emit-sources")))
     (cond
-      ((or (null file) (not (path-safe-p file)) (not (sh/file-p file)))
+      ((or (null file) (not (path-safe-p file)) (not (try-file-p file)))
        "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (lib-name-valid-p name))
        "--name must match ^[A-Za-z][A-Za-z0-9_]*$ and not be a Java/Kotlin keyword or a type the wrapper uses")
@@ -199,11 +219,11 @@
        "--gc-size must be a positive integer byte count (<= 15 digits)")
       ((and (not (null gr)) (not (path-safe-p gr)))
        "--emit-gradle must be a safe path without '..' traversal")
-      ((and (not (null gr)) (sh/symlink-p gr))
+      ((and (not (null gr)) (try-symlink-p gr))
        "--emit-gradle must not be a symlink")
       ((and (not (null src)) (not (path-safe-p src)))
        "--emit-sources must be a safe path without '..' traversal")
-      ((and (not (null src)) (sh/symlink-p src))
+      ((and (not (null src)) (try-symlink-p src))
        "--emit-sources must not be a symlink")
       ((and (not (null (get opts "lib-dir"))) (not (path-safe-p (get opts "lib-dir"))))
        "--lib-dir must be a safe path without '..' traversal")
