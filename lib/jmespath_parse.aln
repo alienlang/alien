@@ -287,170 +287,225 @@
       (values (fx+ i 1) nil)
       (values 0 (syn (tok-pos (tok-at ps i)) (cat "unexpected token, expected " what)))))
 
-  ;; Parses an expression from token i whose operators bind tighter than rbp.
-  (def- expr ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
-    (if (fx> depth (ps-max-depth ps))
-      (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
-      (bind ((n Jm) (j i64) (e (? str))) (nud ps i depth)
-        (if (not (null e)) (values n j e) (led-loop ps n j rbp depth 0)))))
+  ;; Trampoline task for O(1)-stack JMESPath Pratt parsing (prevents Wasm32 overflow up to max-depth 1024).
+  (data PTask
+    (PTExpr (i i64) (rbp i64) (depth i64))
+    (PTLedLoop (left Jm) (i i64) (rbp i64) (depth i64) (chain i64))
+    (PTProjRhs (i i64) (rbp i64) (depth i64))
+    (PTDotRhs (i i64) (rbp i64) (depth i64))
+    (PTMList (i i64) (depth i64) (acc (list Jm)) (cnt i64))
+    (PTMHash (i i64) (depth i64) (ks (list str)) (vs (list Jm)) (cnt i64))
+    (PTArgs (fid i64) (name str) (i i64) (depth i64) (acc (list Jm)) (cnt i64))
+    (PTRet (n Jm) (j i64))
+    (PTDone (n Jm) (j i64) (err (? str))))
 
-  ;; Applies infix operators while their binding power exceeds rbp; chain counts the operators applied, since each
-  ;; one nests the tree built so far one level deeper (a.b.c, a | b | c) and evaluation recurses that deep.
-  (def- led-loop ((ps Ps) (left Jm) (i i64) (rbp i64) (depth i64) (chain i64)) -> Pr
-    (let ((k (kind-at ps i)))
-      (cond
-        ((fx>= rbp (bp k)) (values left i nil))
-        ((fx> (fx+ depth chain) (ps-max-depth ps))
-         (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels")))
-        (t
-         (bind ((n Jm) (j i64) (e (? str))) (led ps left k (fx+ i 1) (fx+ depth chain))
-           (if (not (null e)) (values n j e) (led-loop ps n j rbp depth (fx+ chain 1))))))))
+  ;; Explicit continuation frame for O(1)-stack JMESPath Pratt parsing on Wasm32.
+  (data PK
+    (PKLedLoop (rbp i64) (depth i64) (chain i64))
+    (PKParen)
+    (PKNot)
+    (PKRef)
+    (PKWrap (kind i64) (left Jm))
+    (PKFilterC (left Jm) (depth i64))
+    (PKFilterR (left Jm) (cond Jm))
+    (PKDotM (rbp i64) (depth i64))
+    (PKMList (depth i64) (acc (list Jm)) (cnt i64))
+    (PKMHash (key str) (depth i64) (ks (list str)) (vs (list Jm)) (cnt i64))
+    (PKArgs (fid i64) (name str) (depth i64) (acc (list Jm)) (cnt i64)))
 
-  ;; Prefix (null denotation) parsers.
-  (def- nud ((ps Ps) (i i64) (depth i64)) -> Pr
-    (let* ((t0 (tok-at ps i))
-           (j (fx+ i 1)))
+  ;; Terminal error task for p-run.
+  (def- pt-err ((msg str)) -> (values PTask (list PK))
+    (values (PTDone (JmCurrent) 0 msg) nil))
+
+  ;; Unexpected-token terminal error task at token index i.
+  (def- pt-unexpected ((ps Ps) (i i64) (what str)) -> (values PTask (list PK))
+    (pt-err (syn (tok-pos (tok-at ps i)) (cat "unexpected token, expected " what))))
+
+  ;; Checks arity for built-in fid with n arguments and emits PTRet or error task.
+  (def- finish-call ((fid i64) (name str) (args (vec Jm)) (n i64) (j i64) (ks (list PK))) -> (values PTask (list PK))
+    (let ((want (fn-arity fid)))
+      (if (or (and (fx< want 0) (fx< n 1)) (and (fx>= want 0) (not (fx= n want))))
+        (pt-err (cat "jmespath: invalid-arity: " name " expects " (if (fx< want 0) "at least 1" (str want))
+                     " arguments, got " (str n)))
+        (values (PTRet (JmCall fid args) j) ks))))
+
+  ;; Parses an index [n] or slice [a:b:c] (the "[" consumed) as a non-recursive trampoline step.
+  (def- step-index ((ps Ps) (left Jm) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
+    (if (or (fx= (kind-at ps i) 17) (fx= (kind-at ps (fx+ i 1)) 17))
+      (bind ((sl Jm) (j i64) (e (? str))) (slice-parts ps i 0 (slice-none) (slice-none) (slice-none))
+        (cond
+          ((not (null e)) (pt-err e))
+          ((and (ps-compat ps) (indexed? left)) (values (PTRet (JmSub left sl) j) ks))
+          (t (values (PTProjRhs j 20 depth) (cons (PKWrap 2 (JmSub left sl)) ks)))))
+      (bind ((j i64) (e (? str))) (expect ps (fx+ i 1) 9 "']' after an index")
+        (if (not (null e)) (pt-err e) (values (PTRet (JmSub left (JmIndex (tok-num (tok-at ps i)))) j) ks)))))
+
+  ;; Prefix (null denotation) trampoline step at token i.
+  (def- step-nud ((ps Ps) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
+    (let* ((t0 (tok-at ps i)) (j (fx+ i 1)))
       (case (tok-kind t0)
-        ((1) (values (JmField (tok-text t0)) j nil))
+        ((1) (values (PTRet (JmField (tok-text t0)) j) ks))
         ((2) (if (fx= (kind-at ps j) 14)
-               (pr-err (syn (tok-pos t0) "a quoted identifier cannot name a function"))
-               (values (JmField (tok-text t0)) j nil)))
-        ((4 5) (values (JmLit (tok-val t0)) j nil))
-        ((22) (values (JmCurrent) j nil))
+               (pt-err (syn (tok-pos t0) "a quoted identifier cannot name a function"))
+               (values (PTRet (JmField (tok-text t0)) j) ks)))
+        ((4 5) (values (PTRet (JmLit (tok-val t0)) j) ks))
+        ((22) (values (PTRet (JmCurrent) j) ks))
         ((7) (if (fx= (kind-at ps j) 9)
-               (values (JmVProj (JmCurrent) (JmCurrent)) j nil)
-               (bind ((r Jm) (k i64) (e (? str))) (proj-rhs ps j 20 depth)
-                 (if (not (null e)) (values r k e) (values (JmVProj (JmCurrent) r) k nil)))))
-        ((11) (led-filter ps (JmCurrent) j depth))
-        ((12) (mhash ps j depth))
-        ((14) (bind ((n Jm) (k i64) (e (? str))) (expr ps j 0 (fx+ depth 1))
-                (if (not (null e))
-                  (values n k e)
-                  (bind ((k2 i64) (e2 (? str))) (expect ps k 15 "')'")
-                    (if (not (null e2)) (pr-err e2) (values n k2 nil))))))
-        ((10) (bind ((r Jm) (k i64) (e (? str))) (proj-rhs ps j 9 depth)
-                (if (not (null e)) (values r k e) (values (JmProj (JmFlatten (JmCurrent)) r) k nil))))
-        ((21) (bind ((n Jm) (k i64) (e (? str))) (expr ps j 45 (fx+ depth 1))
-                (if (not (null e)) (values n k e) (values (JmNot n) k nil))))
-        ((8) (nud-bracket ps j depth))
-        ((23) (bind ((n Jm) (k i64) (e (? str))) (expr ps j 0 (fx+ depth 1))
-                (if (not (null e)) (values n k e) (values (JmRef n) k nil))))
-        ((0) (pr-err (syn (tok-pos t0) "unexpected end of expression")))
-        (else (unexpected-pr ps i "an expression")))))
+               (values (PTRet (JmVProj (JmCurrent) (JmCurrent)) j) ks)
+               (values (PTProjRhs j 20 depth) (cons (PKWrap 0 (JmCurrent)) ks))))
+        ((11) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKFilterC (JmCurrent) depth) ks)))
+        ((12) (values (PTMHash j depth nil nil 0) ks))
+        ((14) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKParen) ks)))
+        ((10) (values (PTProjRhs j 9 depth) (cons (PKWrap 2 (JmFlatten (JmCurrent))) ks)))
+        ((21) (values (PTExpr j 45 (fx+ depth 1)) (cons (PKNot) ks)))
+        ((8)
+         (let ((k (kind-at ps j)))
+           (cond
+             ((or (fx= k 3) (fx= k 17)) (step-index ps (JmCurrent) j depth ks))
+             ((and (fx= k 7) (fx= (kind-at ps (fx+ j 1)) 9))
+              (values (PTProjRhs (fx+ j 2) 20 depth) (cons (PKWrap 2 (JmCurrent)) ks)))
+             (t (values (PTMList j depth nil 0) ks)))))
+        ((23) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKRef) ks)))
+        ((0) (pt-err (syn (tok-pos t0) "unexpected end of expression")))
+        (else (pt-unexpected ps i "an expression")))))
 
-  ;; A "[" at the start of an expression: an index or slice, [*], or a multi-select list.
-  (def- nud-bracket ((ps Ps) (j i64) (depth i64)) -> Pr
-    (let ((k (kind-at ps j)))
-      (cond
-        ((or (fx= k 3) (fx= k 17)) (index-expr ps (JmCurrent) j depth))
-        ((and (fx= k 7) (fx= (kind-at ps (fx+ j 1)) 9))
-         (bind ((r Jm) (k2 i64) (e (? str))) (proj-rhs ps (fx+ j 2) 20 depth)
-           (if (not (null e)) (values r k2 e) (values (JmProj (JmCurrent) r) k2 nil))))
-        (t (mlist ps j depth)))))
-
-  ;; Infix (left denotation) parsers; i is the index after the operator token. An object projection (x.*) keeps
-  ;; projecting at the binding power of the other projections; jmespath.py ends it at the next dot (power 40).
-  (def- led ((ps Ps) (left Jm) (k i64) (i i64) (depth i64)) -> Pr
+  ;; Infix (left denotation) trampoline step; i is the index after operator token kind k.
+  (def- step-led ((ps Ps) (left Jm) (k i64) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
     (case k
       ((6) (if (fx= (kind-at ps i) 7)
-             (bind ((r Jm) (j i64) (e (? str))) (proj-rhs ps (fx+ i 1) (if (ps-compat ps) 40 20) depth)
-               (if (not (null e)) (values r j e) (values (JmVProj left r) j nil)))
-             (bind ((r Jm) (j i64) (e (? str))) (dot-rhs ps i 40 depth)
-               (if (not (null e)) (values r j e) (values (JmSub left r) j nil)))))
-      ((18) (binary ps left i 1 depth 0))
-      ((19) (binary ps left i 2 depth 1))
-      ((20) (binary ps left i 3 depth 2))
-      ((24 25 26 27 28 29) (binary ps left i 5 depth (fx+ 3 (fx- k 24))))
-      ((14) (call ps left i depth))
-      ((11) (led-filter ps left i depth))
-      ((10) (bind ((r Jm) (j i64) (e (? str))) (proj-rhs ps i 9 depth)
-              (if (not (null e)) (values r j e) (values (JmProj (JmFlatten left) r) j nil))))
+             (values (PTProjRhs (fx+ i 1) (if (ps-compat ps) 40 20) depth) (cons (PKWrap 0 left) ks))
+             (values (PTDotRhs i 40 depth) (cons (PKWrap 1 left) ks))))
+      ((18) (values (PTExpr i 1 (fx+ depth 1)) (cons (PKWrap 3 left) ks)))
+      ((19) (values (PTExpr i 2 (fx+ depth 1)) (cons (PKWrap 4 left) ks)))
+      ((20) (values (PTExpr i 3 (fx+ depth 1)) (cons (PKWrap 5 left) ks)))
+      ((24 25 26 27 28 29) (values (PTExpr i 5 (fx+ depth 1)) (cons (PKWrap (fx+ 6 (fx- k 24)) left) ks)))
+      ((14)
+       (match left
+         ((JmField name)
+          (if (or (ps-compat ps) (fx= (kind-at ps (fx- i 2)) 1))
+            (let ((fid (fn-id name)))
+              (cond
+                ((fx< fid 0) (pt-err (cat "jmespath: unknown-function: " (if (fx> (len name) 64) (sub name 0 64) name))))
+                ((fx= (kind-at ps i) 15) (finish-call fid name (vec) 0 (fx+ i 1) ks))
+                (t (values (PTArgs fid name i depth nil 0) ks))))
+            (pt-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name"))))
+         (_ (pt-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name")))))
+      ((11) (values (PTExpr i 0 (fx+ depth 1)) (cons (PKFilterC left depth) ks)))
+      ((10) (values (PTProjRhs i 9 depth) (cons (PKWrap 2 (JmFlatten left)) ks)))
       ((8)
        (let ((n (kind-at ps i)))
          (if (or (fx= n 3) (fx= n 17))
-           (index-expr ps left i depth)
+           (step-index ps left i depth ks)
            (bind ((j i64) (e1 (? str))) (expect ps i 7 "'*' or an index")
              (if (not (null e1))
-               (pr-err e1)
+               (pt-err e1)
                (bind ((j2 i64) (e2 (? str))) (expect ps j 9 "']'")
                  (if (not (null e2))
-                   (pr-err e2)
-                   (bind ((r Jm) (j3 i64) (e3 (? str))) (proj-rhs ps j2 20 depth)
-                     (if (not (null e3)) (values r j3 e3) (values (JmProj left r) j3 nil))))))))))
-      (else (unexpected-pr ps (fx- i 1) "an operator"))))
+                   (pt-err e2)
+                   (values (PTProjRhs j2 20 depth) (cons (PKWrap 2 left) ks)))))))))
+      (else (pt-unexpected ps (fx- i 1) "an operator"))))
 
-  ;; Binary operator: which 0 pipe, 1 or, 2 and, 3.. comparison op 0..5.
-  (def- binary ((ps Ps) (left Jm) (i i64) (rbp i64) (depth i64) (which i64)) -> Pr
-    (bind ((r Jm) (j i64) (e (? str))) (expr ps i rbp (fx+ depth 1))
-      (if (not (null e))
-        (values r j e)
-        (values (case which
-                  ((0) (JmPipe left r))
-                  ((1) (JmOr left r))
-                  ((2) (JmAnd left r))
-                  (else (JmCmp (fx- which 3) left r)))
-                j nil))))
+  ;; Delivers a parsed expression (n, j) to the top continuation frame in ks.
+  (def- step-ret ((ps Ps) (n Jm) (j i64) (ks (list PK))) -> (values PTask (list PK))
+    (if (null ks)
+      (values (PTDone n j nil) nil)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((PKLedLoop rbp depth chain) (values (PTLedLoop n j rbp depth chain) rest))
+          ((PKParen)
+           (bind ((k2 i64) (e2 (? str))) (expect ps j 15 "')'")
+             (if (not (null e2)) (pt-err e2) (values (PTRet n k2) rest))))
+          ((PKNot) (values (PTRet (JmNot n) j) rest))
+          ((PKRef) (values (PTRet (JmRef n) j) rest))
+          ((PKWrap kind left)
+           (values (PTRet (case kind
+                            ((0) (JmVProj left n)) ((1) (JmSub left n)) ((2) (JmProj left n))
+                            ((3) (JmPipe left n)) ((4) (JmOr left n)) ((5) (JmAnd left n))
+                            (else (JmCmp (fx- kind 6) left n))) j) rest))
+          ((PKFilterC left depth)
+           (bind ((j2 i64) (e2 (? str))) (expect ps j 9 "']' closing the filter")
+             (cond
+               ((not (null e2)) (pt-err e2))
+               ((fx= (kind-at ps j2) 10) (values (PTRet (JmFilter left (JmCurrent) n) j2) rest))
+               (t (values (PTProjRhs j2 21 depth) (cons (PKFilterR left n) rest))))))
+          ((PKFilterR left c) (values (PTRet (JmFilter left n c) j) rest))
+          ((PKDotM rbp depth)
+           (if (ps-compat ps) (values (PTRet n j) rest) (values (PTLedLoop n j rbp (fx+ depth 1) 0) rest)))
+          ((PKMList depth acc cnt)
+           (case (kind-at ps j)
+             ((9) (values (PTRet (JmMList (jm-rvec (cons n acc) (fx+ cnt 1))) (fx+ j 1)) rest))
+             ((16) (values (PTMList (fx+ j 1) depth (cons n acc) (fx+ cnt 1)) rest))
+             (else (pt-unexpected ps j "',' or ']'"))))
+          ((PKMHash key depth ks0 vs0 cnt)
+           (let ((ks2 (cons key ks0)) (vs2 (cons n vs0)) (c2 (fx+ cnt 1)))
+             (case (kind-at ps j)
+               ((13) (values (PTRet (JmMHash (str-rvec ks2 c2) (jm-rvec vs2 c2)) (fx+ j 1)) rest))
+               ((16) (values (PTMHash (fx+ j 1) depth ks2 vs2 c2) rest))
+               (else (pt-unexpected ps j "',' or '}'")))))
+          ((PKArgs fid name depth acc cnt)
+           (let ((c2 (fx+ cnt 1)))
+             (case (kind-at ps j)
+               ((15) (finish-call fid name (jm-rvec (cons n acc) c2) c2 (fx+ j 1) rest))
+               ((16) (values (PTArgs fid name (fx+ j 1) depth (cons n acc) c2) rest))
+               (else (pt-unexpected ps j "',' or ')'")))))))))
 
-  ;; Parses the right side of a projection directly without allocating a wrapper closure: JmCurrent when the next
-  ;; token binds below 10 (the projection ends), else a bracket specifier, filter or dot continuation.
-  (def- proj-rhs ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
-    (let ((k (kind-at ps i)))
-      (cond
-        ((fx< (bp k) 10) (values (JmCurrent) i nil))
-        ((and (fx= k 8) (not (ps-compat ps)) (not (bracket-spec? ps (fx+ i 1))))
-         (unexpected-pr ps (fx+ i 1) "a number, ':' or '*' in a bracket after a projection"))
-        ((or (fx= k 8) (fx= k 11)) (expr ps i rbp (fx+ depth 1)))
-        ((fx= k 6) (dot-rhs ps (fx+ i 1) rbp (fx+ depth 1)))
-        (t (unexpected-pr ps i "'.', '[' or the end of the projection")))))
+  ;; Single self-tail-recursive Pratt parser trampoline (O(1) Wasm32 stack up to max-depth 1024).
+  (def- p-run ((ps Ps) (t0 PTask) (ks (list PK))) -> Pr
+    (match t0
+      ((PTDone n j e) (values n j e))
+      ((PTExpr i rbp depth)
+       (if (fx> depth (ps-max-depth ps))
+         (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
+         (bind ((t1 PTask) (ks1 (list PK))) (step-nud ps i depth (cons (PKLedLoop rbp depth 0) ks)) (p-run ps t1 ks1))))
+      ((PTLedLoop left i rbp depth chain)
+       (let ((k (kind-at ps i)))
+         (cond
+           ((fx>= rbp (bp k)) (p-run ps (PTRet left i) ks))
+           ((fx> (fx+ depth chain) (ps-max-depth ps))
+            (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels")))
+           (t (bind ((t1 PTask) (ks1 (list PK)))
+                    (step-led ps left k (fx+ i 1) (fx+ depth chain) (cons (PKLedLoop rbp depth (fx+ chain 1)) ks))
+                (p-run ps t1 ks1))))))
+      ((PTProjRhs i rbp depth)
+       (let ((k (kind-at ps i)))
+         (cond
+           ((fx< (bp k) 10) (p-run ps (PTRet (JmCurrent) i) ks))
+           ((and (fx= k 8) (not (ps-compat ps)) (not (bracket-spec? ps (fx+ i 1))))
+            (unexpected-pr ps (fx+ i 1) "a number, ':' or '*' in a bracket after a projection"))
+           ((or (fx= k 8) (fx= k 11)) (p-run ps (PTExpr i rbp (fx+ depth 1)) ks))
+           ((fx= k 6) (p-run ps (PTDotRhs (fx+ i 1) rbp (fx+ depth 1)) ks))
+           (t (unexpected-pr ps i "'.', '[' or the end of the projection")))))
+      ((PTDotRhs i rbp depth)
+       (if (fx> depth (ps-max-depth ps))
+         (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
+         (let ((k (kind-at ps i)))
+           (cond
+             ((or (fx= k 1) (fx= k 2) (fx= k 7)) (p-run ps (PTExpr i rbp (fx+ depth 1)) ks))
+             ((fx= k 8) (p-run ps (PTMList (fx+ i 1) depth nil 0) (cons (PKDotM rbp depth) ks)))
+             ((fx= k 12) (p-run ps (PTMHash (fx+ i 1) depth nil nil 0) (cons (PKDotM rbp depth) ks)))
+             (t (unexpected-pr ps i "an identifier, '*', '[' or '{' after '.'"))))))
+      ((PTMList i depth acc cnt)
+       (p-run ps (PTExpr i 0 (fx+ depth 1)) (cons (PKMList depth acc cnt) ks)))
+      ((PTMHash i depth ks0 vs0 cnt)
+       (let ((t0k (tok-at ps i)))
+         (if (not (or (fx= (tok-kind t0k) 1) (fx= (tok-kind t0k) 2)))
+           (unexpected-pr ps i "a key name")
+           (bind ((j i64) (e1 (? str))) (expect ps (fx+ i 1) 17 "':'")
+             (if (not (null e1)) (pr-err e1)
+               (p-run ps (PTExpr j 0 (fx+ depth 1)) (cons (PKMHash (tok-text t0k) depth ks0 vs0 cnt) ks)))))))
+      ((PTArgs fid name i depth acc cnt)
+       (p-run ps (PTExpr i 0 (fx+ depth 1)) (cons (PKArgs fid name depth acc cnt) ks)))
+      ((PTRet n j)
+       (bind ((t1 PTask) (ks1 (list PK))) (step-ret ps n j ks) (p-run ps t1 ks1)))))
+
+  ;; Parses an expression from token i whose operators bind tighter than rbp in O(1) call stack.
+  (def- expr ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
+    (p-run ps (PTExpr i rbp depth) nil))
 
   ;; True when the bracket whose contents start at j is an index, a slice or [*] rather than a multi-select list.
   (def- bracket-spec? ((ps Ps) (j i64)) -> bool
     (let ((k (kind-at ps j)))
       (or (fx= k 3) (fx= k 17) (and (fx= k 7) (fx= (kind-at ps (fx+ j 1)) 9)))))
-
-  ;; Parses what follows a ".": an identifier, *, a function call, a multi-select list or hash. Operators binding
-  ;; tighter than rbp then apply to a multi-select too, so inside a projection a[*].[b, c][0] indexes each element's
-  ;; list (jmespath.py applies them to the projected result instead).
-  (def- dot-rhs ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
-    (if (fx> depth (ps-max-depth ps))
-      (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
-      (let ((k (kind-at ps i)))
-        (cond
-          ((or (fx= k 1) (fx= k 2) (fx= k 7)) (expr ps i rbp (fx+ depth 1)))
-          ((or (fx= k 8) (fx= k 12))
-           (bind ((m Jm) (j i64) (e (? str))) (if (fx= k 8) (mlist ps (fx+ i 1) depth) (mhash ps (fx+ i 1) depth))
-             (cond
-               ((not (null e)) (values m j e))
-               ((ps-compat ps) (values m j nil))
-               (t (led-loop ps m j rbp (fx+ depth 1) 0)))))
-          (t (unexpected-pr ps i "an identifier, '*', '[' or '{' after '.'"))))))
-
-  ;; Parses a filter whose condition starts at i, projecting the rest over left.
-  (def- led-filter ((ps Ps) (left Jm) (i i64) (depth i64)) -> Pr
-    (bind ((c Jm) (ci i64) (e1 (? str))) (expr ps i 0 (fx+ depth 1))
-      (if (not (null e1))
-        (values c ci e1)
-        (bind ((j i64) (e2 (? str))) (expect ps ci 9 "']' closing the filter")
-          (cond
-            ((not (null e2)) (pr-err e2))
-            ((fx= (kind-at ps j) 10)
-             (values (JmFilter left (JmCurrent) c) j nil))
-            (t
-             (bind ((r Jm) (j2 i64) (e3 (? str))) (proj-rhs ps j 21 depth)
-               (if (not (null e3)) (values r j2 e3) (values (JmFilter left r c) j2 nil)))))))))
-
-  ;; Parses an index [n] or slice [a:b:c] (the "[" consumed), projecting a slice over the rest (in compat mode not a
-  ;; slice that follows an index, see indexed?).
-  (def- index-expr ((ps Ps) (left Jm) (i i64) (depth i64)) -> Pr
-    (if (or (fx= (kind-at ps i) 17) (fx= (kind-at ps (fx+ i 1)) 17))
-      (bind ((sl Jm) (j i64) (e (? str))) (slice-parts ps i 0 (slice-none) (slice-none) (slice-none))
-        (cond
-          ((not (null e)) (values sl j e))
-          ((and (ps-compat ps) (indexed? left)) (values (JmSub left sl) j nil))
-          (t (bind ((rhs Jm) (j2 i64) (e2 (? str))) (proj-rhs ps j 20 depth)
-               (if (not (null e2)) (values rhs j2 e2) (values (JmProj (JmSub left sl) rhs) j2 nil))))))
-      (bind ((j i64) (e (? str))) (expect ps (fx+ i 1) 9 "']' after an index")
-        (if (not (null e)) (pr-err e) (values (JmSub left (JmIndex (tok-num (tok-at ps i)))) j nil)))))
 
   ;; True for an index expression: a node ending in an index, or (compat mode only) in a slice folded into one.
   ;; jmespath.py appends a slice that follows an index to that index expression, so x[0][1:] starts no projection.
@@ -477,79 +532,6 @@
              ((1) (if (fx= b (slice-none)) (slice-parts ps (fx+ i 1) part a v c) (unexpected-pr ps i "':'")))
              (else (if (fx= c (slice-none)) (slice-parts ps (fx+ i 1) part a b v) (unexpected-pr ps i "':' or ']'"))))))
         (t (unexpected-pr ps i "a number, ':' or ']'")))))
-
-  ;; Parses a multi-select list (the "[" consumed).
-  (def- mlist ((ps Ps) (i i64) (depth i64)) -> Pr
-    (mlist-loop ps i depth nil 0))
-
-  ;; Parses comma-separated expressions up to "]".
-  (def- mlist-loop ((ps Ps) (i i64) (depth i64) (acc (list Jm)) (cnt i64)) -> Pr
-    (bind ((n Jm) (j i64) (e (? str))) (expr ps i 0 (fx+ depth 1))
-      (if (not (null e))
-        (values n j e)
-        (case (kind-at ps j)
-          ((9) (values (JmMList (jm-rvec (cons n acc) (fx+ cnt 1))) (fx+ j 1) nil))
-          ((16) (mlist-loop ps (fx+ j 1) depth (cons n acc) (fx+ cnt 1)))
-          (else (unexpected-pr ps j "',' or ']'"))))))
-
-  ;; Parses a multi-select hash (the "{" consumed).
-  (def- mhash ((ps Ps) (i i64) (depth i64)) -> Pr
-    (mhash-loop ps i depth nil nil 0))
-
-  ;; Parses key: expression pairs up to "}".
-  (def- mhash-loop ((ps Ps) (i i64) (depth i64) (ks (list str)) (vs (list Jm)) (cnt i64)) -> Pr
-    (let ((t0 (tok-at ps i)))
-      (if (not (or (fx= (tok-kind t0) 1) (fx= (tok-kind t0) 2)))
-        (unexpected-pr ps i "a key name")
-        (bind ((j i64) (e1 (? str))) (expect ps (fx+ i 1) 17 "':'")
-          (if (not (null e1))
-            (pr-err e1)
-            (bind ((n Jm) (j2 i64) (e2 (? str))) (expr ps j 0 (fx+ depth 1))
-              (if (not (null e2))
-                (values n j2 e2)
-                (let ((ks2 (cons (tok-text t0) ks))
-                      (vs2 (cons n vs))
-                      (c2 (fx+ cnt 1)))
-                  (case (kind-at ps j2)
-                    ((13) (values (JmMHash (str-rvec ks2 c2) (jm-rvec vs2 c2)) (fx+ j2 1) nil))
-                    ((16) (mhash-loop ps (fx+ j2 1) depth ks2 vs2 c2))
-                    (else (unexpected-pr ps j2 "',' or '}'")))))) )))))
-
-  ;; Parses a function call whose "(" is consumed; left must be the unquoted identifier just before "(" naming a
-  ;; built-in (jmespath.py also takes a parenthesized one, as in (length)(@)).
-  (def- call ((ps Ps) (left Jm) (i i64) (depth i64)) -> Pr
-    (match left
-      ((JmField name)
-       (if (or (ps-compat ps) (fx= (kind-at ps (fx- i 2)) 1))
-         (call-named ps name i depth)
-         (pr-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name"))))
-      (_ (pr-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name")))))
-
-  ;; Parses the arguments of built-in name (the "(" consumed) and checks its arity.
-  (def- call-named ((ps Ps) (name str) (i i64) (depth i64)) -> Pr
-    (let ((fid (fn-id name)))
-      (if (fx< fid 0)
-        (pr-err (cat "jmespath: unknown-function: " (if (fx> (len name) 64) (sub name 0 64) name)))
-        (bind ((args (vec Jm)) (n i64) (j i64) (e (? str)))
-              (if (fx= (kind-at ps i) 15) (values (vec) 0 (fx+ i 1) nil) (args-loop ps i depth nil 0))
-          (if (not (null e))
-            (pr-err e)
-            (let ((want (fn-arity fid)))
-              (if (or (and (fx< want 0) (fx< n 1)) (and (fx>= want 0) (not (fx= n want))))
-                (pr-err (cat "jmespath: invalid-arity: " name " expects " (if (fx< want 0) "at least 1" (str want))
-                             " arguments, got " (str n)))
-                (values (JmCall fid args) j nil))))))))
-
-  ;; Parses comma-separated arguments up to ")", returning them directly as a vector.
-  (def- args-loop ((ps Ps) (i i64) (depth i64) (acc (list Jm)) (cnt i64)) -> (values (vec Jm) i64 i64 (? str))
-    (bind ((n Jm) (j i64) (e (? str))) (expr ps i 0 (fx+ depth 1))
-      (if (not (null e))
-        (values (vec) 0 0 e)
-        (let ((c2 (fx+ cnt 1)))
-          (case (kind-at ps j)
-            ((15) (values (jm-rvec (cons n acc) c2) c2 (fx+ j 1) nil))
-            ((16) (args-loop ps (fx+ j 1) depth (cons n acc) c2))
-            (else (values (vec) 0 0 (syn (tok-pos (tok-at ps j)) "unexpected token, expected ',' or ')'"))))))))
 
   ;; Parses a whole expression (at most max-bytes bytes, nesting at most max-depth), with the jmespath.py 1.0.1 grammar
   ;; when compat.
