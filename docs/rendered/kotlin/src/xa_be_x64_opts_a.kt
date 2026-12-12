@@ -35,6 +35,9 @@ fun xaBeX64LvCallUseMask(tgt: Any?, callArityM: Any?): Any? {
         (tgt == "rt_tail_guard_chk" || tgt == "rt_tail_guard") -> {
             return 65535L
         }
+        (tgt == "rt_call_clo" || tgt == "rt_call_clo_vec") -> {
+            return 13556L
+        }
         arity != null -> {
             return xaBeX64LvArityUseMask(arity)
         }

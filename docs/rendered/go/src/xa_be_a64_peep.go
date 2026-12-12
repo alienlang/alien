@@ -4800,7 +4800,7 @@ func xaBeA64EvCallMatchP(ins any, m any, coldP any, fnLblMap any) any {
 		return (alEq(alHead(m), alSym("bl")) &&
 			(!alTruthy(coldP)) &&
 			alEqual(nth(1, m), xaAirVCalleeName(xaAirInstArgs(ins))))
-	} else if alEqual(op, "call.clo") {
+	} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
 		if alEq(alHead(m), alSym("blr")) {
 			return (!alTruthy(coldP))
 		} else {
@@ -5562,6 +5562,7 @@ func xaBeA64EvCallOpP(op any) any {
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.rt") ||
 		alEqual(op, "call.clo") ||
+		alEqual(op, "h.mv.call") ||
 		alEqual(op, "call.ext") ||
 		alEqual(op, "call.ext.raw"))
 }

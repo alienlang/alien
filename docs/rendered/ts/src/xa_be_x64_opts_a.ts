@@ -97,6 +97,8 @@ export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown
   const arity = ((callArityM === null) ? null : (callArityM.get(tgt) ?? null));
   if ((al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard"))) {
     return 65535n;
+  } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec"))) {
+    return 13556n;
   } else if ((!(arity === null))) {
     return xaBeX64LvArityUseMask(arity);
   } else if ((stringp(tgt) && (al_len(tgt) >= 4n) && al_truthy(stringEqAt(tgt, 0n, "rt_")))) {

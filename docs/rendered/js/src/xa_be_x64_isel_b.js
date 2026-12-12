@@ -134,28 +134,31 @@ function xaBeX64EmitCatchEnter(args, blkLblMap, bmap, st) {
   const leR = xaBeX64NewLbl(".Lcte_", tail(lpR));
   const lerr = head(leR);
   const __th_1 = tail(leR);
-  const __th_2 = xaBeX64Emit([70n, 1n, 208n], __th_1);
-  const __th_3 = xaBeX64Emit([10n, 1n, 0n], __th_2);
+  const __th_2 = xaBeX64Emit([70n, 10n, 208n], __th_1);
+  const __th_3 = xaBeX64Emit([10n, 10n, 0n], __th_2);
   const __th_4 = xaBeX64Emit([5n, "e", lzer], __th_3);
-  const __th_5 = xaBeX64Emit([14n, 2n, 1n, 32n], __th_4);
+  const __th_5 = xaBeX64Emit([14n, 11n, 10n, 32n], __th_4);
   const __th_6 = xaBeX64Emit([70n, 0n, 0n], __th_5);
   const __th_7 = xaBeX64Emit([11n, 0n, 63392n], __th_6);
-  const __th_8 = xaBeX64Emit([22n, 2n, 0n], __th_7);
+  const __th_8 = xaBeX64Emit([22n, 11n, 0n], __th_7);
   const __th_9 = xaBeX64Emit([5n, "ae", lerr], __th_8);
   const __th_10 = xaBeX64EmitCold([0n, lerr], __th_9);
   const __th_11 = xaBeX64EmitCold([9n, "rt_err_catch_depth"], __th_10);
   const __th_12 = xaBeX64EmitCold([75n], __th_11);
   const __th_13 = xaBeX64Emit([7n, lpush], __th_12);
   const __th_14 = xaBeX64Emit([0n, lzer], __th_13);
-  const __th_15 = xaBeX64Emit([70n, 2n, 0n], __th_14);
-  const __th_16 = xaBeX64Emit([11n, 2n, 8704n], __th_15);
+  const __th_15 = xaBeX64Emit([70n, 11n, 0n], __th_14);
+  const __th_16 = xaBeX64Emit([11n, 11n, 8704n], __th_15);
   const __th_17 = xaBeX64Emit([0n, lpush], __th_16);
-  const __th_18 = xaBeX64Emit([3n, 2n, 0n, 1n], __th_17);
-  const __th_19 = xaBeX64Emit([3n, 2n, 8n, 5n], __th_18);
-  const __th_20 = xaBeX64Emit([3n, 2n, 16n, 4n], __th_19);
+  const __th_18 = xaBeX64Emit([3n, 11n, 0n, 10n], __th_17);
+  const __th_19 = xaBeX64Emit([3n, 11n, 8n, 5n], __th_18);
+  const __th_20 = xaBeX64Emit([3n, 11n, 16n, 4n], __th_19);
   const __th_21 = xaBeX64Emit([15n, 0n, hlbl], __th_20);
-  const __th_22 = xaBeX64Emit([3n, 2n, 24n, 0n], __th_21);
-  return xaBeX64Emit([71n, 208n, 2n], __th_22);
+  const __th_22 = xaBeX64Emit([3n, 11n, 24n, 0n], __th_21);
+  const __th_23 = xaBeX64Emit([71n, 208n, 11n], __th_22);
+  const __th_24 = xaBeX64Emit([163n, 0n, 0n], __th_23);
+  const __th_25 = xaBeX64Emit([163n, 10n, 10n], __th_24);
+  return xaBeX64Emit([163n, 11n, 11n], __th_25);
 }
 
 /** Lower l.clz via `bsr` + `xor 63` with an explicit zero branch returning 64 (baseline x86-64, no LZCNT required). */

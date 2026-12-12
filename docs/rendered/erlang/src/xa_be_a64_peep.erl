@@ -4507,7 +4507,7 @@ xa_be_a64_ev_call_match_p(Ins, M, ColdP, FnLblMap) ->
             true -> ((al_car(M) =:= bl) andalso
                 (not al_truthy(ColdP)) andalso
                 (al_nth(1, M) =:= xa_air_v_callee_name(xa_air_inst_args(Ins))));
-            false -> case (Op =:= "call.clo") of
+            false -> case ((Op =:= "call.clo") orelse (Op =:= "h.mv.call")) of
                 true -> case (al_car(M) =:= blr) of
                     true -> (not al_truthy(ColdP));
                     false -> (al_nth(1, M) =:= "rt_call_clo")
@@ -5244,6 +5244,7 @@ xa_be_a64_ev_call_op_p(Op) ->
         (Op =:= "call.u") orelse
         (Op =:= "call.rt") orelse
         (Op =:= "call.clo") orelse
+        (Op =:= "h.mv.call") orelse
         (Op =:= "call.ext") orelse
         (Op =:= "call.ext.raw")).
 

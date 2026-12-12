@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 33 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -237,6 +237,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
     const int64_t m = x % y;
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -2980,9 +2986,31 @@ inline std::string al_string_downcase(std::string s) {
     [[maybe_unused]] const auto _x_th_1 = st;
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{70}, int64_t{11}, int64_t{208}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{2}, int64_t{11}, int64_t{11}, int64_t{0}), _x_th_2);
-    return xa_be_x64_emit(al_list(int64_t{71}, int64_t{208}, int64_t{11}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit(al_list(int64_t{71}, int64_t{208}, int64_t{11}), _x_th_3);
+    return xa_be_x64_emit(al_list(int64_t{163}, int64_t{11}, int64_t{11}), _x_th_4);
   } else {
     throw std::runtime_error(al_str(al_cat("Unsupported AIR-L instruction in xa_be_x64: ", opstr)));
+  }
+}
+
+/// Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+[[nodiscard]] AlVal xa_be_x64_scrub_unused_mv_regs(auto xlocs, auto lives, auto mask, auto st) {
+  if (al_is_null(xlocs)) {
+    const auto st1 = al_if(((mask & int64_t{2}) == int64_t{0}), [&]() { return xa_be_x64_emit(al_list(int64_t{163}, int64_t{1}, int64_t{1}), st); }, [&]() { return st; });
+    const auto st2 = al_if(((mask & int64_t{4}) == int64_t{0}), [&]() { return xa_be_x64_emit(al_list(int64_t{163}, int64_t{2}, int64_t{2}), st1); }, [&]() { return st1; });
+    if ((mask & int64_t{256}) == int64_t{0}) {
+      return xa_be_x64_emit(al_list(int64_t{163}, int64_t{8}, int64_t{8}), st2);
+    } else {
+      return st2;
+    }
+  } else {
+    const auto g = al_if(al_truthy(al_head(lives)), [&]() { return xa_be_x64_op_gpr_id(al_head(xlocs)); }, [&]() { return int64_t{-1}; });
+    return xa_be_x64_scrub_unused_mv_regs(
+      al_tail(xlocs),
+      al_tail(lives),
+      al_if((g >= int64_t{0}), [&]() { return (mask | al_shl(int64_t{1}, g)); }, [&]() { return mask; }),
+      st
+    );
   }
 }
 

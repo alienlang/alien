@@ -4108,7 +4108,7 @@ pub fn xa_be_a64_ev_call_match_p(ins: Val, m: Val, cold_p: Val, fn_lbl_map: Val)
             al_eq(head(m), sym("bl")) &&
             ((!al_truthy(&(cold_p))) && (nth(1, m) == xa_air_v_callee_name(xa_air_inst_args(ins))))
         )
-    } else if (op == "call.clo") {
+    } else if ((op == "call.clo") || (op == "h.mv.call")) {
         if al_eq(head(m), sym("blr")) {
             (!al_truthy(&(cold_p)))
         } else {
@@ -4800,7 +4800,10 @@ pub fn xa_be_a64_ev_call_op_p(op: Val) -> Val {
         (op == "call") ||
         (
             (op == "call.u") ||
-            ((op == "call.rt") || ((op == "call.clo") || ((op == "call.ext") || (op == "call.ext.raw"))))
+            (
+                (op == "call.rt") ||
+                ((op == "call.clo") || ((op == "h.mv.call") || ((op == "call.ext") || (op == "call.ext.raw"))))
+            )
         )
     )
 }

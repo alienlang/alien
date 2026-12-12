@@ -26,6 +26,8 @@ func xaBeX64LvCallUseMask(_ tgt: Any?, _ callArityM: Any?) -> Any? {
     let arity = (callArityM == nil ? nil : callArityM[tgt])
     if (tgt == "rt_tail_guard_chk" || tgt == "rt_tail_guard") {
         return 65535
+    } else if (tgt == "rt_call_clo" || tgt == "rt_call_clo_vec") {
+        return 13556
     } else if arity != nil {
         return xaBeX64LvArityUseMask(arity)
     } else if (stringp(tgt) && Int64(tgt.count) >= 4 && stringEqAt(tgt, 0, "rt_") != nil) {

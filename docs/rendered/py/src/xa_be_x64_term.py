@@ -2289,30 +2289,33 @@ def xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, ra_acc, xl_acc, 
         xloc = xa_be_x64_resolve_loc(raloc, fr)
         return xa_be_x64_collect_handler_params(tail(params), loc_map, vmap, fr, cons(raloc, ra_acc), cons(xloc, xl_acc), cons(live_p, live_acc))
 
-# Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-# and receive single- or multi-value caught payloads while clearing the MV marker.
+# Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+# (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 def xa_be_x64_emit_handler_entry(blk, ctx, st):
     fr = al_at(ctx, 4)
     loc_map = al_at(ctx, 2)
     vmap = al_at(ctx, 3)
     params = xa_air_blk_params(blk)
     np = xa_list_len(params)
-    st1 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), 0, st)
+    st0 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), 0, st)
+    st1 = xa_be_x64_emit_seq([[163, 6, 6], [163, 7, 7], [163, 9, 9], [163, 10, 10]], st0)
     if al_num_eq(np, 0):
-        return xa_be_x64_emit([150, 224, 0], st1)
+        return xa_be_x64_emit_seq([[163, 1, 1], [163, 2, 2], [163, 8, 8], [150, 224, 0]], st1)
     elif al_num_eq(np, 1):
         p0 = head(params)
         pname = xa_air_v_param_name(p0)
         live0 = xa_be_x64_vname_live_p(pname, vmap, xa_be_x64_fr_live_m(fr))
+        st1b = xa_be_x64_emit_seq([[163, 1, 1], [163, 2, 2], [163, 8, 8]], st1)
         st2 = (
-            xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), 0, st1)
+            xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), 0, st1b)
             if al_truthy(live0)
-            else st1
+            else st1b
         )
         return xa_be_x64_emit([150, 224, 0], st2)
     else:
         hp = xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, None, None, None)
-        return xa_be_x64_emit_mv_gpr_recv_core(nth(0, hp), nth(1, hp), nth(2, hp), fr, None, st1)
+        st2 = xa_be_x64_emit_mv_gpr_recv_core(nth(0, hp), nth(1, hp), nth(2, hp), fr, None, st1)
+        return xa_be_x64_scrub_unused_mv_regs(nth(1, hp), nth(2, hp), 0, st2)
 
 # Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
 # the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.

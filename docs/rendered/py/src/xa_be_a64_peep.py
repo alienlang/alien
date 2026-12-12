@@ -3543,7 +3543,7 @@ def xa_be_a64_ev_call_match_p(ins, m, cold_p, fn_lbl_map):
                 al_equal(nth(1, m), xa_air_v_callee_name(xa_air_inst_args(ins)))
             )
         )
-    elif al_equal(op, "call.clo"):
+    elif (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")):
         if al_eq(head(m), sym("blr")):
             return al_bool((not al_truthy(cold_p)))
         else:
@@ -4152,7 +4152,10 @@ def xa_be_a64_ev_call_op_p(op):
             al_equal(op, "call.u") or
             (
                 al_equal(op, "call.rt") or
-                (al_equal(op, "call.clo") or (al_equal(op, "call.ext") or al_equal(op, "call.ext.raw")))
+                (
+                    al_equal(op, "call.clo") or
+                    (al_equal(op, "h.mv.call") or (al_equal(op, "call.ext") or al_equal(op, "call.ext.raw")))
+                )
             )
         )
     )
