@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for Loop BCE on l.eq/l.ne-guarded loops: strengthening fast-clone guards to l.uge/l.ult
+;; when 0 <= B0 < L preserves non-negativity across AIR-L and MIR constant-time taint checks while
+;; leaving negative-start l.eq loops untouched.
+
+;; Read 21-bit packed lane i from a little-endian 32-byte string.
+(def- read-lane21 ((s str) (i i64)) -> i64
+  (let* ((bit (fx* 21 i))
+         (bpos (fxshr bit 3))
+         (boff (fxand bit 7)))
+    (fxand (fxshr (bytes-u32-at s bpos) boff) 2097151)))
+
+;; Fill a 13-slot vector from s with an l.eq exit guard (`i == 12`).
+(def- fill-eq-loop ((s str) (i i64) (v (!i64-vec 13))) -> (!i64-vec 13)
+  (if (fx= i 12)
+    (put v 12 (fxshr (byte s 31) 4))
+    (let (((v (!i64-vec 13)) (put v i (read-lane21 s i))))
+      (fill-eq-loop s (fx+ i 1) v))))
+
+;; Fill a 13-slot vector from s with an l.ne continue guard (`i != 12`).
+(def- fill-ne-loop ((s str) (i i64) (v (!i64-vec 13))) -> (!i64-vec 13)
+  (if (not (fx= i 12))
+    (let (((v (!i64-vec 13)) (put v i (read-lane21 s i))))
+      (fill-ne-loop s (fx+ i 1) v))
+    (put v 12 (fxshr (byte s 31) 4))))
+
+;; Fill a 13-slot vector from s with a swapped-operand l.eq exit guard (`12 == i`).
+(def- fill-swap-loop ((s str) (i i64) (v (!i64-vec 13))) -> (!i64-vec 13)
+  (if (fx= 12 i)
+    (put v 12 (fxshr (byte s 31) 4))
+    (let (((v (!i64-vec 13)) (put v i (read-lane21 s i))))
+      (fill-swap-loop s (fx+ i 1) v))))
+
+;; Fill a 13-slot vector starting from dynamic non-negative index `i` with an l.eq guard.
+(def- fill-dyn-loop ((s str) (i i64) (lim i64) (v (!i64-vec 13))) -> (!i64-vec 13)
+  (if (fx= i lim)
+    v
+    (let (((v (!i64-vec 13)) (put v i (read-lane21 s i))))
+      (fill-dyn-loop s (fx+ i 1) lim v))))
+
+;; Fold all 13 lanes of v using an l.eq exit guard (`i == 13`).
+(def- fold-lanes13 ((v (i64-vec 13)) (i i64) (acc i64)) -> i64
+  (if (fx= i 13)
+    acc
+    (fold-lanes13 v (fx+ i 1) (fxxor (fx+ acc (at v i)) (fxshl i 7)))))
+
+;; Constant-time entry point using an l.eq-guarded vector fill and fold.
+(def ct-load-fold ((s str)) -> i64
+  (if (not (fx= (len s) 32))
+    0
+    (fold-lanes13 (fill-eq-loop s 0 (i64-vec-make 13 0)) 0 0)))
+
+;; Constant-time entry point using an l.ne-guarded vector fill and fold.
+(def ct-load-fold-ne ((s str)) -> i64
+  (if (not (fx= (len s) 32))
+    0
+    (fold-lanes13 (fill-ne-loop s 0 (i64-vec-make 13 0)) 0 0)))
+
+;; Constant-time entry point using a swapped-operand l.eq-guarded vector fill and fold.
+(def ct-load-fold-swap ((s str)) -> i64
+  (if (not (fx= (len s) 32))
+    0
+    (fold-lanes13 (fill-swap-loop s 0 (i64-vec-make 13 0)) 0 0)))
+
+;; Constant-time entry point using a dynamic-start l.eq-guarded vector fill and fold.
+(def ct-load-fold-dyn ((s str) (start i64)) -> i64
+  (let ((st (fxand start 7)))
+    (if (not (fx= (len s) 32))
+      0
+      (fold-lanes13 (fill-dyn-loop s st 12 (i64-vec-make 13 0)) 0 0))))
+
+;; Negative-start l.eq loop (`i = -4..4`) writing `v[i + 4]`: must NOT strengthen l.eq to l.uge.
+(def- neg-start-loop ((i i64) (v (!i64-vec 8))) -> (!i64-vec 8)
+  (if (fx= i 4)
+    v
+    (let (((v (!i64-vec 8)) (put v (fx+ i 4) (fx+ (fx* i 10) 100))))
+      (neg-start-loop (fx+ i 1) v))))
+
+;; Sum all 8 elements of `v`.
+(def- sum8 ((v (i64-vec 8)) (i i64) (acc i64)) -> i64
+  (if (fx= i 8) acc (sum8 v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Entry point verifying parity across all l.eq/l.ne BCE variants and negative-start soundness.
+(def main () !io
+  (let* ((s "01234567890123456789012345678901")
+         (r1 (ct-load-fold s))
+         (r2 (ct-load-fold-ne s))
+         (r3 (ct-load-fold-swap s))
+         (r4 (ct-load-fold-dyn s 0))
+         (r5 (sum8 (neg-start-loop -4 (i64-vec-make 8 0)) 0 0)))
+    (print (list r1 (fx= r1 r2) (fx= r1 r3) r4 r5))))
