@@ -1172,7 +1172,8 @@
        (null (get opts "gc-size"))
        (null (get opts "gc-max-heap"))
        (null (get opts "verify-ir"))
-       ;; The daemon protocol has no FP-contraction slot; use the cold path for this mode.
+       ;; The daemon protocol has no -Os or FP-contraction slot; use the cold path for these modes.
+       (null (get opts "opt-size"))
        (not (equal (get opts "fp-contract") "fast"))
        (null (get opts "profile"))
        (null (get opts "debug-info"))))
