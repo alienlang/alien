@@ -531,7 +531,7 @@
   ;; Safely read regular file bytes via single-open `O_RDONLY|O_NOFOLLOW`, `fstat` (`fd-size`), and bounded `fd-pread`
   ;; (eliminates stat-then-read-file TOCTOU, rejects symlinks/FIFOs/dirs, and enforces `max-bytes`).
   (def- safe-read-capped ((path str) (max-bytes i64)) -> (res/Result str s/DwErr) (!fs !fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> any (sys-lstat path))))
+    (match (res/from-try (xa-try (lambda () -> (? (list i64)) (sys-lstat path))))
       ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed on " path ": " msg))))
       ((res/Ok st)
        (cond

@@ -202,24 +202,24 @@
                     (res/Err (s/DwErrUnsupported (cat "UDF sandbox rejected/failed: " (str (at sb 1)))))))))))))))
 
   ;; Execute generated Alien query source returning f64 inside W^X xa-jit-sandbox (caps "none").
-  (def dw-jit-run-forms-f64 ((src str) (entry str) (args (list any)) (max-bytes i64) (max-steps i64))
+  (def (dw-jit-run-forms-f64 a) ((src str) (entry str) (args a) (max-bytes i64) (max-steps i64))
                             -> (res/Result f64 s/DwErr) (!jit !try)
     (let ((pr (try-parse-lisp src)))
       (if (not (eq (at pr 0) 'ok))
         (res/Err (s/DwErrInvalidArg (cat "JIT codegen parse error: " (str (at pr 1)))))
-        (let ((sb (xa-jit-sandbox (at pr 1) entry args "none" max-bytes max-steps)))
+        (let ((sb (xa-jit-sandbox (at pr 1) entry (get (map 0 args) 0) "none" max-bytes max-steps)))
           (if (eq (at sb 0) 'ok)
             (let ((v (at sb 1)))
               (if (numberp v) (res/Ok (f64 v)) (res/Err (s/DwErrTypeError "JIT sandbox did not return number"))))
             (res/Err (s/DwErrUnsupported (cat "JIT sandbox rejected/failed: " (str (at sb 1))))))))))
 
   ;; Execute generated Alien query source returning i64 inside W^X xa-jit-sandbox (caps "none").
-  (def dw-jit-run-forms-i64 ((src str) (entry str) (args (list any)) (max-bytes i64) (max-steps i64))
+  (def (dw-jit-run-forms-i64 a) ((src str) (entry str) (args a) (max-bytes i64) (max-steps i64))
                             -> (res/Result i64 s/DwErr) (!jit !try)
     (let ((pr (try-parse-lisp src)))
       (if (not (eq (at pr 0) 'ok))
         (res/Err (s/DwErrInvalidArg (cat "JIT codegen parse error: " (str (at pr 1)))))
-        (let ((sb (xa-jit-sandbox (at pr 1) entry args "none" max-bytes max-steps)))
+        (let ((sb (xa-jit-sandbox (at pr 1) entry (get (map 0 args) 0) "none" max-bytes max-steps)))
           (if (eq (at sb 0) 'ok)
             (let ((v (at sb 1)))
               (if (fixnump v) (res/Ok v) (res/Err (s/DwErrTypeError "JIT sandbox did not return i64"))))
