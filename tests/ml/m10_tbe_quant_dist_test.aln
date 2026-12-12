@@ -864,7 +864,7 @@
     (t (plan-has-strategy (cdr plan) st))))
 
 ;; Runs Gate 4: verifies plan-embedding-shards and verify-shard-plan across world_size 2, 4, 8.
-(def test-sharding-planner! () (!io)
+(def test-sharding-planner! () (!io !try)
   (print "[Gate 4] Sharding planner invariants (world_size = 2, 4, 8)...")
   (let* ((specs (list (tbe/make-tbetablespec "small_a" 32 16 2.0)
                       (tbe/make-tbetablespec "small_b" 48 16 1.5)
@@ -885,7 +885,50 @@
     (assert-true "gap plan fails verify" (not (tbe/verify-shard-plan specs 4 (cdr p4))))
     (assert-true "overlap plan fails verify" (not (tbe/verify-shard-plan specs 4 (cons (car p4) p4))))
     (assert-true "bad world-size fails verify" (not (tbe/verify-shard-plan specs 2 p4)))
+    (test-tbe-overflow-and-scale-hardening!)
     (print "  [OK] Sharding planner verified for W=2, 4, 8 (table-wise + row-wise + column-wise + negative checks)")
+    t))
+
+;; Builds w unit row-wise placements over table "t" in O(1) stack.
+(def make-many-row-shards (r w acc)
+  (if (fx>= r w)
+    acc
+    (make-many-row-shards (fx+ r 1) w (cons (tbe/make-shardplacement "t" 'row-wise r r 1 0 4) acc))))
+
+;; Verifies 61-bit wrap guards in quantize/dequantize/spec-bytes/shard-bounds/verifier and O(1)-stack interval sorting.
+(def test-tbe-overflow-and-scale-hardening! () (!io !try)
+  (let* ((q8-tr (xa-try (lambda () (tbe/tbe-quantize-int8-ref '() 1073741824 2147483648))))
+         (q4-tr (xa-try (lambda () (tbe/tbe-quantize-int4-ref '() 1073741824 2147483648))))
+         (dq8-tr (xa-try (lambda () (tbe/tbe-dequantize-int8-ref '() '() 1073741824 2147483648))))
+         (dq4-tr (xa-try (lambda () (tbe/tbe-dequantize-int4-ref '() '() 1073741824 4294967296))))
+         (sp-huge (tbe/make-tbetablespec "big" 1073741824 536870912 1.0))
+         (pl-huge (tbe/plan-embedding-shards (list sp-huge) 4 1024))
+         (sp-tall (tbe/make-tbetablespec "tall" 144115188075855872 1 1.0))
+         (pl-tall (tbe/plan-embedding-shards (list sp-tall) 16 100))
+         (sp-small (tbe/make-tbetablespec "s" 10 10 1.0))
+         (bad-wrap (tbe/make-shardplacement "s" 'row-wise 0 1152921504606846975 1 0 10))
+         (many-sp (list (tbe/make-tbetablespec "t" 2500 4 1.0)))
+         (many-pl (make-many-row-shards 0 2500 '())))
+    (assert-true "q8 rows*d wrap rejected with extent msg"
+                 (and (eq (at q8-tr 0) 'err) (strx/contains (str (at q8-tr 1)) "weights length")))
+    (assert-true "q4 rows*d wrap rejected with extent msg"
+                 (and (eq (at q4-tr 0) 'err) (strx/contains (str (at q4-tr 1)) "weights length")))
+    (assert-true "dq8 rows*d wrap rejected with extent msg"
+                 (and (eq (at dq8-tr 0) 'err) (strx/contains (str (at dq8-tr 1)) "q-bytes length")))
+    (assert-true "dq4 rows*qstride wrap rejected with extent msg"
+                 (and (eq (at dq4-tr 0) 'err) (strx/contains (str (at dq4-tr 1)) "q-bytes length")))
+    (assert-true "spec-bytes wrap shards huge table"
+                 (and (fx= (length pl-huge) 4)
+                      (eq (tbe/shardplacement-strategy (car pl-huge)) 'column-wise)
+                      (tbe/verify-shard-plan (list sp-huge) 4 pl-huge)))
+    (assert-true "shard-bounds wrap produces 16 verified shards"
+                 (and (fx= (length pl-tall) 16)
+                      (fx= (tbe/shardplacement-row-start (nth 8 pl-tall)) 72057594037927936)
+                      (tbe/verify-shard-plan (list sp-tall) 16 pl-tall)))
+    (assert-true "verify-shard-plan rejects wrapping r0+rc"
+                 (not (tbe/verify-shard-plan (list sp-small) 2 (list bad-wrap))))
+    (assert-true "verify-shard-plan handles 2500 shards in O(1) stack"
+                 (tbe/verify-shard-plan many-sp 2500 many-pl))
     t))
 
 ;; ---------------------------------------------------------------------------
