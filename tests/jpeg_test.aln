@@ -8,6 +8,7 @@
 (import png_zlib :as pz)
 (import image :as img)
 (import jpeg :as jpeg)
+(import jpeg_color :as jcol)
 (import jpeg_idct :as jidct)
 
 ;; Value of one lowercase hex digit.
@@ -376,8 +377,18 @@
          ((pn0 !i32-vec) (i32-vec-make 16 0))
          ((pn1 !i32-vec) (jidct/idct-full-8x8-i32-base! sn2 pn0 0 2))
          (sat-neg-ok (and (fx= (fxand (i32-vec-ref pn1 0) 255) 0)
-                          (fx= (fxand (fxshr (i32-vec-ref pn1 15) 24) 255) 0))))
-    (and prog-ok cmyk-ok ff-ok sat-pos-ok sat-neg-ok)))
+                          (fx= (fxand (fxshr (i32-vec-ref pn1 15) 24) 255) 0)))
+         ;; 5. Direct R5 4:2:0 decoder rejects out-of-range dimensions, bad offsets, and short tables without trapping.
+         (emp64 (i64-vec-make 0 0))
+         (ok-h (i64-vec-make 2336 0))
+         (ok-q (i64-vec-make 64 1))
+         (r5-neg-ok (and (res/err-p (jcol/decode-420-r5-direct "" 0 0 65536 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                         (res/err-p (jcol/decode-420-r5-direct "" 0 0 32 65536 ok-h ok-h ok-h ok-h ok-q ok-q))
+                         (res/err-p (jcol/decode-420-r5-direct "abcd" -1 4 32 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                         (res/err-p (jcol/decode-420-r5-direct "abcd" 0 9 32 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                         (res/err-p (jcol/decode-420-r5-direct "abcd" 0 4 32 16 emp64 ok-h ok-h ok-h ok-q ok-q))
+                         (res/err-p (jcol/decode-420-r5-direct "abcd" 0 4 32 16 ok-h ok-h ok-h ok-h emp64 ok-q)))))
+    (and prog-ok cmyk-ok ff-ok sat-pos-ok sat-neg-ok r5-neg-ok)))
 
 ;; Runs all jpeg pure tests.
 (def main () -> str

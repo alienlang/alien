@@ -967,6 +967,81 @@
          (match (png/png-decode-image p-oob2) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
          (match (png/png-decode-image p-oob4) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
 
+;; Pushes nb LSB-first bits from val into bit buffer (bb, bc) and drains whole bytes into buf at pos.
+(def- r5z-push-bits ((buf u8-vec) (pos i64) (bb i64) (bc i64) (val i64) (nb i64)) -> (values u8-vec i64 i64 i64)
+  (let ((bb1 (fxor bb (fxshl val bc))) (bc1 (fx+ bc nb)))
+    (if (fx>= bc1 8)
+      (r5z-push-bits (u8-vec-set buf pos (fxand bb1 255)) (fx+ pos 1) (fxshr bb1 8) (fx- bc1 8) 0 0)
+      (values buf pos bb1 bc1))))
+
+;; Emits k empty non-final fixed Huffman DEFLATE blocks (10 bits each: fin=0, ty=1, EOB=7 zero bits).
+(def- r5z-emit-empty-fixed ((buf u8-vec) (pos i64) (bb i64) (bc i64) (k i64)) -> (values u8-vec i64 i64 i64)
+  (if (fx<= k 0)
+    (values buf pos bb bc)
+    (bind ((b1 u8-vec) (p1 i64) (bb1 i64) (bc1 i64)) (r5z-push-bits buf pos bb bc 2 10)
+      (r5z-emit-empty-fixed b1 p1 bb1 bc1 (fx- k 1)))))
+
+;; Appends one zero-filled stored DEFLATE block header + payload of length ln to buf at pos.
+(def- r5z-put-stored ((buf u8-vec) (pos i64) (ln i64) (fin i64)) -> (values u8-vec i64)
+  (let* ((nln (fx- 65535 ln))
+         (b1 (u8-vec-set buf pos fin))
+         (b2 (u8-vec-set (u8-vec-set b1 (fx+ pos 1) (fxand ln 255)) (fx+ pos 2) (fxshr ln 8)))
+         (b3 (u8-vec-set (u8-vec-set b2 (fx+ pos 3) (fxand nln 255)) (fx+ pos 4) (fxshr nln 8))))
+    (values b3 (fx+ (fx+ pos 5) ln))))
+
+;; Appends k non-final zero-filled stored blocks of length ln to buf.
+(def- r5z-put-stored-rep ((buf u8-vec) (pos i64) (k i64) (ln i64)) -> (values u8-vec i64)
+  (if (fx<= k 0)
+    (values buf pos)
+    (bind ((b1 u8-vec) (p1 i64)) (r5z-put-stored buf pos ln 0)
+      (r5z-put-stored-rep b1 p1 (fx- k 1) ln))))
+
+;; Builds a valid zlib stream of 288 zero bytes with 1-byte stored prefix + n-empty fixed blocks (exercises r5-block O(1) stack).
+(def- r5z-build-288 ((n-empty i64)) -> str
+  (let* ((b0 (u8-vec-make (fx+ 400 (fx* n-empty 2)) 0))
+         (b1 (u8-vec-set (u8-vec-set b0 0 120) 1 1)))
+    (bind ((b2 u8-vec) (p2 i64)) (r5z-put-stored b1 2 1 0)
+      (bind ((b3 u8-vec) (p3 i64) (bb3 i64) (bc3 i64)) (r5z-emit-empty-fixed b2 p2 0 0 n-empty)
+        (bind ((b4 u8-vec) (p4 i64) (bb4 i64) (bc4 i64)) (r5z-push-bits b3 p3 bb3 bc3 1 3)
+          (let* ((b5 (if (fx> bc4 0) (u8-vec-set b4 p4 bb4) b4))
+                 (p5 (if (fx> bc4 0) (fx+ p4 1) p4))
+                 (b6 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b5 p5 31) (fx+ p5 1) 1) (fx+ p5 2) 224) (fx+ p5 3) 254))
+                 (p6 (fx+ p5 (fx+ 4 287)))
+                 (b7 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b6 p6 1) (fx+ p6 1) 32) (fx+ p6 2) 0) (fx+ p6 3) 1)))
+            (bytes-from-tvec b7 0 (fx+ p6 4))))))))
+
+;; Builds a valid zlib stream for 512x342 RGB8 (525654 zero bytes) with n-empty fixed blocks (exercises stream-block O(1) stack).
+(def- r5z-build-stream ((n-empty i64)) -> str
+  (let* ((b0 (u8-vec-make (fx+ 535000 (fx* n-empty 2)) 0))
+         (b1 (u8-vec-set (u8-vec-set b0 0 120) 1 1)))
+    (bind ((b2 u8-vec) (p2 i64)) (r5z-put-stored-rep b1 2 8 65535)
+      (bind ((b3 u8-vec) (p3 i64)) (r5z-put-stored b2 p2 1087 0)
+        (bind ((b4 u8-vec) (p4 i64) (bb4 i64) (bc4 i64)) (r5z-emit-empty-fixed b3 p3 0 0 n-empty)
+          (bind ((b5 u8-vec) (p5 i64) (bb5 i64) (bc5 i64)) (r5z-push-bits b4 p4 bb4 bc4 1 3)
+            (let* ((b6 (if (fx> bc5 0) (u8-vec-set b5 p5 bb5) b5))
+                   (p6 (if (fx> bc5 0) (fx+ p5 1) p5))
+                   (b7 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b6 p6 31) (fx+ p6 1) 1) (fx+ p6 2) 224) (fx+ p6 3) 254))
+                   (p7 (fx+ p6 (fx+ 4 287)))
+                   (b8 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b7 p7 5) (fx+ p7 1) 206) (fx+ p7 2) 0) (fx+ p7 3) 1)))
+              (bytes-from-tvec b8 0 (fx+ p7 4)))))))))
+
+;; Verifies R5 r5-block and stream-block stay O(1) stack on Wasm32 --wasm-no-tail-call and reject invalid direct-stream dims.
+(def- test-r5-zlib-stack-and-bounds () -> bool
+  (let* ((z288 (r5z-build-288 4000))
+         (ok-r5 (match (pz/zlib-inflate-png z288 0 (len z288) 288)
+                  ((res/Ok _) t) ((res/Err _) nil)))
+         (zst (r5z-build-stream 4000))
+         (ok-st (match (pz/zlib-inflate-direct-stream zst (list (cons 0 (len zst))) (len zst) 512 342 3)
+                  ((res/Ok pix) (fx= (u8-vec-len pix) (fx* (fx* 512 342) 3)))
+                  ((res/Err _) nil)))
+         (sl (list (cons 0 (len zst))))
+         (bad-dims (and (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 0 600000 3))
+                        (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) -10 -100000 1))
+                        (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 512 342 0))
+                        (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 512 342 5))
+                        (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 1000000000 1000000000 3)))))
+    (and ok-r5 ok-st bad-dims)))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -982,4 +1057,5 @@
     ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
     ((not (test-wide-row-64k)) "FAIL: test-wide-row-64k")
     ((not (test-pal8-fast-path)) "FAIL: test-pal8-fast-path")
+    ((not (test-r5-zlib-stack-and-bounds)) "FAIL: test-r5-zlib-stack-and-bounds")
     (t "ALL_TESTS_PASSED")))
