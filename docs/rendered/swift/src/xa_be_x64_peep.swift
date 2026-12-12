@@ -2548,7 +2548,30 @@ func xaBeX64PeepRunExTailB(_ ins: Any?, _ op: Any?, _ r1: Any?, _ refM: Any?, _ 
     case 71:
         let off = cadr(ins)
         let r = nth(2, ins)
-        if (off == 224 && constM != nil && xaBeX64PeepAlGet(r, constM) == 0) {
+        if (off == 216 &&
+            r == 11 &&
+            constM != nil &&
+            !(pairp(acc) && acc.0.0 == 4 && cadr(acc.0) == 11) &&
+            ({
+                let kv = xaBeX64PeepAlGet(11, constM)
+                return (numberp(kv) && !f64p(kv) && kv >= 2 && kv <= 8)
+            }())) {
+            let kv = xaBeX64PeepAlGet(11, constM)
+            return xaBeX64PeepRunEx(
+                r1,
+                refM,
+                safeSlotMin,
+                hasJtblP,
+                copyM,
+                andM,
+                slotM,
+                constM,
+                lastFlags,
+                backM,
+                edgeCm,
+                ([150, 216, kv], acc)
+            )
+        } else if (off == 224 && constM != nil && xaBeX64PeepAlGet(r, constM) == 0) {
             let km1 = ((xaBeX64PeepAlGet(-1, constM)) != nil ? constM : ((-1, true), constM))
             return xaBeX64PeepRunEx(
                 r1,

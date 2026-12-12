@@ -2697,6 +2697,30 @@ fun xaBeX64PeepRunExTailB(ins: Any?, op: Any?, r1: Any?, refM: Any?, safeSlotMin
             val off = cadr(ins)
             val r = nth(2L, ins)
             when {
+                (off == 216L &&
+                    r == 11L &&
+                    constM != null &&
+                    !(pairp(acc) && acc.first.first == 4L && cadr(acc.first) == 11L) &&
+                    run {
+                        val kv = xaBeX64PeepAlGet(11L, constM)
+                        (numberp(kv) && !f64p(kv) && kv >= 2L && kv <= 8L)
+                    }) -> {
+                    val kv = xaBeX64PeepAlGet(11L, constM)
+                    return xaBeX64PeepRunEx(
+                        r1,
+                        refM,
+                        safeSlotMin,
+                        hasJtblP,
+                        copyM,
+                        andM,
+                        slotM,
+                        constM,
+                        lastFlags,
+                        backM,
+                        edgeCm,
+                        Pair(listOf(150L, 216L, kv), acc)
+                    )
+                }
                 (off == 224L && constM != null && xaBeX64PeepAlGet(r, constM) == 0L) -> {
                     val km1 = if ((xaBeX64PeepAlGet(-1L, constM)) != null) constM else Pair(Pair(-1L, true), constM)
                     return xaBeX64PeepRunEx(
@@ -4127,12 +4151,16 @@ private fun xaBeX64PpR2DeadWl(r: Long, xs: Any?, wl: Any?, seen: Any?, ltM: Any?
                     return xaBeX64PpR2DeadWl(r, xs.second, wl, seen, ltM, fuel - 1L)
                 }
                 ((op == 7L || op == 9L) && (xaBeX64NoreturnRtP(nth(1L, ins))) != null) -> {
-                    if (r == 1L || r == 2L || r == 6L || r == 7L || r == 8L || r == 9L) {
-                        return null
-                    } else if (wl == null) {
-                        return true
-                    } else {
-                        return xaBeX64PpR2DeadWl(r, wl.first, wl.second, seen, ltM, fuel - 1L)
+                    when {
+                        (r == 1L || r == 2L || r == 6L || r == 7L || r == 8L || r == 9L) -> {
+                            return null
+                        }
+                        wl == null -> {
+                            return true
+                        }
+                        else -> {
+                            return xaBeX64PpR2DeadWl(r, wl.first, wl.second, seen, ltM, fuel - 1L)
+                        }
                     }
                 }
                 op == 7L -> {
