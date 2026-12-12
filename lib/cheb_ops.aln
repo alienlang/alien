@@ -583,32 +583,45 @@
     (if (not (and (f64> x0 xlo) (f64< x0 xhi) (fin-m dp0) (not (f64= dp0 0.0))))
       (f64/ 0.0 0.0)
       (let* ((v0 (eval-y-rd s x0))
-             (x1 (f64- x0 (f64/ v0 dp0))))
+             (st0 (f64/ v0 dp0))
+             (x1 (f64- x0 st0))
+             (ulp0 (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x0)))))
         (cond
-          ((f64= v0 0.0) x0)
+          ((or (f64= v0 0.0) (f64= x1 x0)) x0)
+          ((and (fle-m (fabs-m st0) (f64* 4.0 ulp0)) (f64> x1 xlo) (f64< x1 xhi)) x1)
           ((not (and (f64> x1 xlo) (f64< x1 xhi))) (f64/ 0.0 0.0))
           (t
            (let* ((v1 (eval-y-rd s x1))
-                  (dv (f64- v1 v0)))
+                  (dv (f64- v1 v0))
+                  (ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1)))))
              (cond
                ((f64= v1 0.0) x1)
+               ((fle-m (fabs-m (f64/ v1 dp0)) (f64* 4.0 ulp))
+                (let ((x2 (f64- x1 (f64/ v1 dp0))))
+                  (if (and (f64> x2 xlo) (f64< x2 xhi)) x2 x1)))
                ((or (f64= dv 0.0) (not (f64< (fabs-m v1) (f64* 0.01 (fabs-m v0))))) (f64/ 0.0 0.0))
                (t
                 (let* ((step (f64/ (f64* v1 (f64- x1 x0)) dv))
-                       (x2 (f64- x1 step))
-                       (ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1)))))
+                       (x2 (f64- x1 step)))
                   (if (and (f64> x2 xlo) (f64< x2 xhi) (fle-m (fabs-m step) (f64* 4.0 ulp)))
                     x2
                     (f64/ 0.0 0.0)))))))))))
 
-  ;; Simultaneous 2-root polish using eval-y2-rd (1 Clenshaw/Reinsch pass per root); writes (ra, rb) into pv[0..1] (NaN on miss).
+  ;; Simultaneous 2-root polish using eval-y2-rd; accepts 1-pass convergence when Hermite seed is already within 4 ULPs.
   (def- fast-polish-pair ((s RootData) (loa f64) (hia f64) (x0a f64) (dp0a f64)
                           (lob f64) (hib f64) (x0b f64) (dp0b f64) (pv !f64-vec)) -> !f64-vec
     (let* (((pv1 !f64-vec) (eval-y2-rd s x0a x0b pv))
            (v0a (f64-vec-ref pv1 0)) (v0b (f64-vec-ref pv1 1))
-           (x1a (f64- x0a (f64/ v0a dp0a))) (x1b (f64- x0b (f64/ v0b dp0b)))
-           (oka (and (not (f64= v0a 0.0)) (f64> x1a loa) (f64< x1a hia)))
-           (okb (and (not (f64= v0b 0.0)) (f64> x1b lob) (f64< x1b hib)))
+           (st0a (f64/ v0a dp0a)) (st0b (f64/ v0b dp0b))
+           (x1a (f64- x0a st0a)) (x1b (f64- x0b st0b))
+           (ulp0a (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x0a))))
+           (ulp0b (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x0b))))
+           (donea (or (f64= v0a 0.0) (f64= x1a x0a)
+                      (and (fle-m (fabs-m st0a) (f64* 4.0 ulp0a)) (f64> x1a loa) (f64< x1a hia))))
+           (doneb (or (f64= v0b 0.0) (f64= x1b x0b)
+                      (and (fle-m (fabs-m st0b) (f64* 4.0 ulp0b)) (f64> x1b lob) (f64< x1b hib))))
+           (oka (and (not donea) (f64> x1a loa) (f64< x1a hia)))
+           (okb (and (not doneb) (f64> x1b lob) (f64< x1b hib)))
            ((pv2 !f64-vec) (cond
                              ((and oka okb) (eval-y2-rd s x1a x1b pv1))
                              (oka (f64-vec-set pv1 0 (eval-y-rd s x1a)))
@@ -616,21 +629,27 @@
                              (t pv1)))
            (v1a (f64-vec-ref pv2 0)) (v1b (f64-vec-ref pv2 1))
            (ra (cond
-                 ((f64= v0a 0.0) x0a)
+                 (donea (if (and (f64> x1a loa) (f64< x1a hia)) x1a x0a))
                  ((not oka) (f64/ 0.0 0.0))
                  ((f64= v1a 0.0) x1a)
-                 ((or (f64= v1a v0a) (not (f64< (fabs-m v1a) (f64* 0.01 (fabs-m v0a))))) (f64/ 0.0 0.0))
-                 (t (let* ((st (f64/ (f64* v1a (f64- x1a x0a)) (f64- v1a v0a))) (x2 (f64- x1a st))
-                           (ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1a)))))
-                      (if (and (f64> x2 loa) (f64< x2 hia) (fle-m (fabs-m st) (f64* 4.0 ulp))) x2 (f64/ 0.0 0.0))))))
+                 (t (let ((ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1a)))))
+                      (cond
+                        ((fle-m (fabs-m (f64/ v1a dp0a)) (f64* 4.0 ulp))
+                         (let ((x2 (f64- x1a (f64/ v1a dp0a)))) (if (and (f64> x2 loa) (f64< x2 hia)) x2 x1a)))
+                        ((or (f64= v1a v0a) (not (f64< (fabs-m v1a) (f64* 0.01 (fabs-m v0a))))) (f64/ 0.0 0.0))
+                        (t (let* ((st (f64/ (f64* v1a (f64- x1a x0a)) (f64- v1a v0a))) (x2 (f64- x1a st)))
+                             (if (and (f64> x2 loa) (f64< x2 hia) (fle-m (fabs-m st) (f64* 4.0 ulp))) x2 (f64/ 0.0 0.0)))))))))
            (rb (cond
-                 ((f64= v0b 0.0) x0b)
+                 (doneb (if (and (f64> x1b lob) (f64< x1b hib)) x1b x0b))
                  ((not okb) (f64/ 0.0 0.0))
                  ((f64= v1b 0.0) x1b)
-                 ((or (f64= v1b v0b) (not (f64< (fabs-m v1b) (f64* 0.01 (fabs-m v0b))))) (f64/ 0.0 0.0))
-                 (t (let* ((st (f64/ (f64* v1b (f64- x1b x0b)) (f64- v1b v0b))) (x2 (f64- x1b st))
-                           (ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1b)))))
-                      (if (and (f64> x2 lob) (f64< x2 hib) (fle-m (fabs-m st) (f64* 4.0 ulp))) x2 (f64/ 0.0 0.0)))))))
+                 (t (let ((ulp (f64* 2.220446049250313e-16 (fmax-m 1.0 (fabs-m x1b)))))
+                      (cond
+                        ((fle-m (fabs-m (f64/ v1b dp0b)) (f64* 4.0 ulp))
+                         (let ((x2 (f64- x1b (f64/ v1b dp0b)))) (if (and (f64> x2 lob) (f64< x2 hib)) x2 x1b)))
+                        ((or (f64= v1b v0b) (not (f64< (fabs-m v1b) (f64* 0.01 (fabs-m v0b))))) (f64/ 0.0 0.0))
+                        (t (let* ((st (f64/ (f64* v1b (f64- x1b x0b)) (f64- v1b v0b))) (x2 (f64- x1b st)))
+                             (if (and (f64> x2 lob) (f64< x2 hib) (fle-m (fabs-m st) (f64* 4.0 ulp))) x2 (f64/ 0.0 0.0))))))))))
       (f64-vec-set (f64-vec-set pv2 0 ra) 1 rb)))
 
   ;; Polishes an isolated sign-change bracket inside certify (out-of-line helper keeps certify compact across callers).

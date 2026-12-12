@@ -386,7 +386,29 @@
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Shared sine/cosine recording kernel (keeps code compact for Wasm32 while avoiding non-tail flush-tail spills).
+  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (<= 0.5 ULP); delegates wider angles to math_pure.
+  (def- sincos-u ((x f64)) -> (values f64 f64)
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (not (f64> ax 0.7853981633974483))
+        (let* ((x2 (f64* x x))
+               (s (f64+ x (f64* (f64* x x2)
+                            (f64+ -0.16666666666666666
+                              (f64* x2 (f64+ 8.333333333333333e-3
+                                         (f64* x2 (f64+ -1.984126984126984e-4
+                                                    (f64* x2 (f64+ 2.755731922398589e-6
+                                                               (f64* x2 (f64+ -2.505210838544172e-8
+                                                                          (f64* x2 1.6059043836821613e-10)))))))))))))
+               (c (f64+ 1.0 (f64* x2
+                              (f64+ -0.5
+                                (f64* x2 (f64+ 4.1666666666666664e-2
+                                           (f64* x2 (f64+ -1.388888888888889e-3
+                                                      (f64* x2 (f64+ 2.48015873015873e-5
+                                                                 (f64* x2 (f64+ -2.755731922398589e-7
+                                                                            (f64* x2 2.08767569878681e-9))))))))))))))
+          (values s c))
+        (values (math/sin x) (math/cos x)))))
+
+  ;; Shared sine/cosine recording kernel using fused unboxed sincos-u.
   (def- tape-trig-go ((tape Tape) (a i64) (want-cos bool)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
@@ -394,9 +416,9 @@
           (let ((nl (fx- n 1)))
             (if (far? h nl a) (trig-far tape a want-cos)
               (let* ((xv (tapehdr-x h)) (start (f64-vec-len xv))
-                     (x (val-fast tape h xv start nl a))
-                     (s (math/sin x)) (c (math/cos x)))
-                (if want-cos (push-t1 tape h n a c (f64- 0.0 s)) (push-t1 tape h n a s c)))))
+                     (x (val-fast tape h xv start nl a)))
+                (bind ((s f64) (c f64)) (sincos-u x)
+                  (if want-cos (push-t1 tape h n a c (f64- 0.0 s)) (push-t1 tape h n a s c))))))
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
