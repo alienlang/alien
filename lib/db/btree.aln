@@ -7,6 +7,7 @@
     OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
     OrdTree OrdEmpty OrdNode
     ord-empty ord-size ord-height ord-max-key ord-insert ord-insert-i64
+    ord-from-sorted-rows ord-from-permuted-rows
     ord-append-asc ord-append-mono-rev ord-delete ord-contains
     ord-range ord-range-after ord-range-desc ord-eq-pks ord-to-list
     IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode
@@ -147,6 +148,65 @@
               (mid (cdr lp))
               (rp (build-asc (cdr mid) (fx- (fx- n 1) nl))))
          (cons (mk-node (car mid) (car lp) (car rp)) (cdr rp))))))
+
+  ;; Recursive bottom-up balanced OrdTree builder over ascending rows[lo..hi) reusing boxed column values.
+  (def- build-sorted-rows-rec ((rows (vec dbt/DbRow)) (col i64) (lo i64) (hi i64) (empty OrdTree)) -> OrdTree
+    (let ((sz (fx- hi lo)))
+      (cond
+        ((fx<= sz 0) empty)
+        ((fx= sz 1)
+         (let ((r0 (at rows lo)))
+           (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)))
+        ((fx= sz 2)
+         (let ((r0 (at rows lo)) (r1 (at rows (fx+ lo 1))))
+           (OrdNode 2 2 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty) empty)))
+        ((fx= sz 3)
+         (let ((r0 (at rows lo)) (r1 (at rows (fx+ lo 1))) (r2 (at rows (fx+ lo 2))))
+           (OrdNode 2 3 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r2) col) (dbt/dbrow-pk r2)) empty empty))))
+        (t
+         (let* ((mid (fxshr (fx+ lo hi) 1))
+                (l (build-sorted-rows-rec rows col lo mid empty))
+                (r (build-sorted-rows-rec rows col (fx+ mid 1) hi empty))
+                (row (at rows mid)))
+           (OrdNode (fx+ 1 (h-of l)) sz
+             (make-ordkey (at (dbt/dbrow-vals row) col) (dbt/dbrow-pk row)) l r))))))
+
+  ;; Build a balanced OrdTree in O(N) from rows already sorted by (col, pk), avoiding cross-module key calls.
+  (def ord-from-sorted-rows ((rows (vec dbt/DbRow)) (col i64) (n i64)) -> OrdTree
+    (build-sorted-rows-rec rows col 0 n (OrdEmpty)))
+
+  ;; Recursive bottom-up balanced OrdTree builder over permuted row ordinals perm[lo..hi).
+  (def- build-perm-rows-rec ((rows (vec dbt/DbRow)) (perm i64-vec) (col i64) (lo i64) (hi i64) (empty OrdTree)) -> OrdTree
+    (let ((sz (fx- hi lo)))
+      (cond
+        ((fx<= sz 0) empty)
+        ((fx= sz 1)
+         (let ((r0 (at rows (i64-vec-ref perm lo))))
+           (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)))
+        ((fx= sz 2)
+         (let ((r0 (at rows (i64-vec-ref perm lo))) (r1 (at rows (i64-vec-ref perm (fx+ lo 1)))))
+           (OrdNode 2 2 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty) empty)))
+        ((fx= sz 3)
+         (let ((r0 (at rows (i64-vec-ref perm lo))) (r1 (at rows (i64-vec-ref perm (fx+ lo 1))))
+               (r2 (at rows (i64-vec-ref perm (fx+ lo 2)))))
+           (OrdNode 2 3 (make-ordkey (at (dbt/dbrow-vals r1) col) (dbt/dbrow-pk r1))
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r0) col) (dbt/dbrow-pk r0)) empty empty)
+             (OrdNode 1 1 (make-ordkey (at (dbt/dbrow-vals r2) col) (dbt/dbrow-pk r2)) empty empty))))
+        (t
+         (let* ((mid (fxshr (fx+ lo hi) 1))
+                (l (build-perm-rows-rec rows perm col lo mid empty))
+                (r (build-perm-rows-rec rows perm col (fx+ mid 1) hi empty))
+                (row (at rows (i64-vec-ref perm mid))))
+           (OrdNode (fx+ 1 (h-of l)) sz
+             (make-ordkey (at (dbt/dbrow-vals row) col) (dbt/dbrow-pk row)) l r))))))
+
+  ;; Build a balanced OrdTree in O(N) from row ordinals permuted in ascending (col, pk) order.
+  (def ord-from-permuted-rows ((rows (vec dbt/DbRow)) (perm i64-vec) (col i64) (n i64)) -> OrdTree
+    (build-perm-rows-rec rows perm col 0 n (OrdEmpty)))
 
   ;; Build the same height-balanced tree from the first n keys of descending ks-rev with zero list reversal.
   (def- build-rev ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))

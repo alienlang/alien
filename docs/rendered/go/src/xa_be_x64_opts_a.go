@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -217,7 +218,7 @@ func xaBeX64LvCallUseMask(tgt any, callArityM any) any {
 		} else {
 			rk := xaBeX64RtFixedArity1(tgt)
 			if (rk >= 0) {
-				return xaBeX64LvArityUseMask(rk)
+				return (xaBeX64LvArityUseMask(rk) & 64511)
 			} else {
 				return 14326
 			}
@@ -4014,6 +4015,1974 @@ func xaBeX64XsPeep(ir any, fr any, hasFpGetP any, safeSlotMin any) any {
 			}
 		}()
 		return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, nil), nil, nil)
+	}
+}
+
+// Compute the `pmuludq` power-of-2 multiplier (`2^e`, `1 <= e <= 31`) for SSE2 shift/rotate `(op k)`, or nil for `k=32`.
+// local
+func xaBeX64AvxShMult(op any, k int64) any {
+	if (k == 32) {
+		return nil
+	} else {
+		return xaBeX64AvxPow2(
+			func() any {
+				if alEq(op, alSym("shl")) {
+					if (k < 32) {
+						return k
+					} else {
+						return alWrap((k - 32))
+					}
+				} else if (k < 32) {
+					return alWrap((32 - k))
+				} else {
+					return alWrap((64 - k))
+				}
+			}(),
+		)
+	}
+}
+
+// Deduplicate shift multiplier `m` in `sh-m` / `sh-rev`, returning `(cons new-m new-rev)`.
+// local
+func xaBeX64AvxAddSh(m any, shM any, shRev any) any {
+	if ((m == nil) || alHas(shM, m)) {
+		return alCons(shM, shRev)
+	} else {
+		return alCons(alPut(shM, m, true), alCons(m, shRev))
+	}
+}
+
+// Scan template DAG `tdag` to compute node use-counts, shift-mult list, `h2l`/`l2h`/`ones`/`zero`/`mul` flags, and `mul-inv`.
+// local
+func xaBeX64AvxDagInfoLoop(tdag any, i any, n any, uses any, ivUses any, flg any, shM any, shRev any, mulInv any) any {
+	if (i >= n) {
+		return []any{
+			uses,
+			ivUses,
+			nth(0, flg),
+			nth(1, flg),
+			nth(2, flg),
+			nth(3, flg),
+			nth(4, flg),
+			reverse(shRev),
+			mulInv,
+		}
+	} else {
+		nd := alVecRef(tdag, i)
+		tag := alHead(nd)
+		h2l := nth(0, flg)
+		l2h := nth(1, flg)
+		ones := nth(2, flg)
+		zr := nth(3, flg)
+		hmul := nth(4, flg)
+		if (alEq(tag, alSym("iv")) || alEq(tag, alSym("inv"))) {
+			return xaBeX64AvxDagInfoLoop(tdag, alWrap((i + 1)), n, uses, ivUses, flg, shM, shRev, mulInv)
+		} else if alEq(tag, alSym("un")) {
+			op := nth(1, nd)
+			a := nth(2, nd)
+			u1 := i64VecSet(uses, a, alWrap((alVecRef(uses, a) + 1)))
+			return xaBeX64AvxDagInfoLoop(
+				tdag,
+				alWrap((i + 1)),
+				n,
+				u1,
+				ivUses,
+				[]any{
+					h2l,
+					l2h,
+					alOr(ones, func() any { return alEq(op, alSym("not")) }),
+					alOr(zr, func() any { return alEq(op, alSym("neg")) }),
+					hmul,
+				},
+				shM,
+				shRev,
+				mulInv,
+			)
+		} else if alEq(tag, alSym("sh")) {
+			op := nth(1, nd)
+			a := nth(2, nd)
+			k := nth(3, nd)
+			u1 := i64VecSet(uses, a, alWrap((alVecRef(uses, a) + 1)))
+			sm := xaBeX64AvxAddSh(xaBeX64AvxShMult(op, k), shM, shRev)
+			return xaBeX64AvxDagInfoLoop(
+				tdag,
+				alWrap((i + 1)),
+				n,
+				u1,
+				ivUses,
+				[]any{
+					alOr(h2l, func() any { return alEq(op, alSym("shr")) }),
+					alOr(l2h, func() any { return alEq(op, alSym("shl")) }),
+					ones,
+					zr,
+					hmul,
+				},
+				alHead(sm),
+				alTail(sm),
+				mulInv,
+			)
+		} else {
+			op := nth(1, nd)
+			a := nth(2, nd)
+			b := nth(3, nd)
+			u1 := i64VecSet(uses, a, alWrap((alVecRef(uses, a) + 1)))
+			u2 := i64VecSet(u1, b, alWrap((alVecRef(u1, b) + 1)))
+			mp := alEq(op, alSym("mul"))
+			mi1 := func() any {
+				if alTruthy(mp) {
+					na := alVecRef(tdag, a)
+					nb := alVecRef(tdag, b)
+					if alEq(alHead(nb), alSym("inv")) {
+						return alPut(mulInv, nth(1, nb), true)
+					} else if alEq(alHead(na), alSym("inv")) {
+						return alPut(mulInv, nth(1, na), true)
+					} else {
+						return mulInv
+					}
+				} else {
+					return mulInv
+				}
+			}()
+			return xaBeX64AvxDagInfoLoop(
+				tdag,
+				alWrap((i + 1)),
+				n,
+				u2,
+				ivUses,
+				[]any{h2l, alOr(l2h, func() any { return mp }), ones, zr, alOr(hmul, func() any { return mp })},
+				shM,
+				shRev,
+				mi1,
+			)
+		}
+	}
+}
+
+// Add accumulator root references into `uses`.
+// local
+func xaBeX64AvxDagAddRoots(roots any, uses any) any {
+	if (roots == nil) {
+		return uses
+	} else {
+		tid := nth(2, alHead(roots))
+		return xaBeX64AvxDagAddRoots(alTail(roots), i64VecSet(uses, tid, alWrap((alVecRef(uses, tid) + 1))))
+	}
+}
+
+// Sum total DAG uses per deduplicated `iv-vec` index into `iv-uses`.
+// local
+func xaBeX64AvxDagSumIvs(tdag any, i any, n any, uses any, ivUses any) any {
+	if (i >= n) {
+		return ivUses
+	} else {
+		nd := alVecRef(tdag, i)
+		if alEq(alHead(nd), alSym("iv")) {
+			idx := nth(1, nd)
+			return xaBeX64AvxDagSumIvs(
+				tdag,
+				alWrap((i + 1)),
+				n,
+				uses,
+				i64VecSet(ivUses, idx, alWrap((alVecRef(ivUses, idx) + alVecRef(uses, i)))),
+			)
+		} else {
+			return xaBeX64AvxDagSumIvs(tdag, alWrap((i + 1)), n, uses, ivUses)
+		}
+	}
+}
+
+// Build a list `(0 1 k k+1 ... 15)` of free XMM register indices with reserved scratch `0` and `1` first.
+// local
+func xaBeX64AvxFreeList(k any, acc any) any {
+	if (k >= 16) {
+		return alCons(0, alCons(1, reverse(acc)))
+	} else {
+		return xaBeX64AvxFreeList(alWrap((k + 1)), alCons(k, acc))
+	}
+}
+
+// Allocate sequential XMM registers for list `xs` starting at `nxt`, returning `(list vec-of-xmms next-xmm)`.
+// local
+func xaBeX64AvxAllocSeq(xs any, nxt any, acc any) any {
+	if (xs == nil) {
+		return []any{xaAirListToVec(reverse(acc)), nxt}
+	} else {
+		return xaBeX64AvxAllocSeq(alTail(xs), alWrap((nxt + 1)), alCons(nxt, acc))
+	}
+}
+
+// Allocate sequential XMM registers for each key in `ks`, returning `(list map next-xmm)`.
+// local
+func xaBeX64AvxAllocMap(ks any, nxt any, m any) any {
+	if (ks == nil) {
+		return []any{m, nxt}
+	} else {
+		return xaBeX64AvxAllocMap(alTail(ks), alWrap((nxt + 1)), alPut(m, alHead(ks), nxt))
+	}
+}
+
+// Extract IV register numbers from `ivs` alist.
+// local
+func xaBeX64AvxIvRegs(ivs any, acc any) any {
+	if (ivs == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeX64AvxIvRegs(alTail(ivs), alCons(alHead(alHead(ivs)), acc))
+	}
+}
+
+// Assign pinned XMM registers (starting at `xmm2`, keeping `xmm0`/`xmm1` always free) for `nv` (`1` or `2`) 2-lane groups.
+// Returns a 13-slot vec: `0:inv-xs 1:mhi-m 2:sh-m 3:h2l-x 4:l2h-x 5:ones-x 6:zero-x 7:delta-m 8:iv0 9:iv1 10:acc0 11:acc1 12:free`.
+// local
+func xaBeX64AvxAllocPins(plan any, info any, nv int64) any {
+	ivVecs := nth(1, plan)
+	invConsts := nth(2, plan)
+	accRoots := nth(3, plan)
+	ivs := nth(4, plan)
+	h2lP := nth(2, info)
+	l2hP := nth(3, info)
+	onesP := nth(4, info)
+	zeroP := nth(5, info)
+	shKs := nth(7, info)
+	mulInv := nth(8, info)
+	r0 := xaBeX64AvxAllocSeq(invConsts, 2, nil)
+	r1 := xaBeX64AvxAllocMap(mapKeys(mulInv), nth(1, r0), map[any]any{})
+	rsh := xaBeX64AvxAllocMap(shKs, nth(1, r1), map[any]any{})
+	n0 := nth(1, rsh)
+	h2lX := func() any { if alTruthy(h2lP) { return n0 }; return -1 }()
+	n1 := func() any { if alTruthy(h2lP) { return alWrap((n0 + 1)) }; return n0 }()
+	l2hX := func() any { if alTruthy(l2hP) { return n1 }; return -1 }()
+	n2 := func() any { if alTruthy(l2hP) { return alWrap((n1 + 1)) }; return n1 }()
+	onesX := func() any { if alTruthy(onesP) { return n2 }; return -1 }()
+	n3 := func() any { if alTruthy(onesP) { return alWrap((n2 + 1)) }; return n2 }()
+	zeroX := func() any { if alTruthy(zeroP) { return n3 }; return -1 }()
+	n4 := func() any { if alTruthy(zeroP) { return alWrap((n3 + 1)) }; return n3 }()
+	ivRs := xaBeX64AvxIvRegs(ivs, nil)
+	rd := xaBeX64AvxAllocMap(ivRs, n4, map[any]any{})
+	ri0 := xaBeX64AvxAllocSeq(ivVecs, nth(1, rd), nil)
+	ri1 := func() any { if (nv == 2) { return xaBeX64AvxAllocSeq(ivVecs, nth(1, ri0), nil) }; return []any{nil, nth(1, ri0)} }()
+	ra0 := xaBeX64AvxAllocSeq(accRoots, nth(1, ri1), nil)
+	ra1 := func() any { if (nv == 2) { return xaBeX64AvxAllocSeq(accRoots, nth(1, ra0), nil) }; return []any{nil, nth(1, ra0)} }()
+	endX := nth(1, ra1)
+	if (endX > 16) {
+		return nil
+	} else {
+		return []any{
+			nth(0, r0),
+			nth(0, r1),
+			nth(0, rsh),
+			h2lX,
+			l2hX,
+			onesX,
+			zeroX,
+			nth(0, rd),
+			nth(0, ri0),
+			nth(0, ri1),
+			nth(0, ra0),
+			nth(0, ra1),
+			xaBeX64AvxFreeList(endX, nil),
+		}
+	}
+}
+
+// Emit GPR instructions computing affine `(base pos neg imm)` into `tmp`, prepended onto reversed `acc`.
+// local
+func xaBeX64AvxEmitAff(tmp any, base any, pos any, neg any, imm any, acc any) any {
+	initSt := func() any {
+		if (!(base == nil)) {
+			return []any{alCons([]any{1, tmp, base}, acc), pos, imm}
+		} else if (!(imm == 0)) {
+			return []any{alCons([]any{4, tmp, imm}, acc), pos, 0}
+		} else if pairp(pos) {
+			return []any{alCons([]any{1, tmp, alHead(pos)}, acc), alTail(pos), imm}
+		} else {
+			return []any{alCons([]any{163, tmp, tmp}, acc), nil, 0}
+		}
+	}()
+	a1 := xaBeX64AvxEmitAffOps(tmp, 23, nth(1, initSt), nth(0, initSt))
+	a2 := xaBeX64AvxEmitAffOps(tmp, 24, neg, a1)
+	remI := nth(2, initSt)
+	if (remI == 0) {
+		return a2
+	} else {
+		return alCons([]any{11, tmp, remI}, a2)
+	}
+}
+
+// Emit `(op tmp r)` for each register `r` in `rs`, prepended onto reversed `acc`.
+// local
+func xaBeX64AvxEmitAffOps(tmp any, op any, rs any, acc any) any {
+	if (rs == nil) {
+		return acc
+	} else {
+		return xaBeX64AvxEmitAffOps(tmp, op, alTail(rs), alCons([]any{op, tmp, alHead(rs)}, acc))
+	}
+}
+
+// Emit SSE2 preheader broadcasts for invariant constants and `pshufd $0xB1` high-dword multiplier copies.
+// local
+func xaBeX64AvxEmitConsts(ics any, i any, invXs any, mhiM any, tmp any, acc any) any {
+	if (ics == nil) {
+		return acc
+	} else {
+		ck := alHead(ics)
+		x := alVecRef(invXs, i)
+		a1 := func() any { if alEq(alHead(ck), alSym("reg")) { return xaBeX64AvxS2Bcast(x, alTail(ck), acc) }; return xaBeX64AvxS2BcastImm(x, alTail(ck), tmp, acc) }()
+		mh := alGet(mhiM, i)
+		a2 := func() any { if (mh == nil) { return a1 }; return alCons([]any{155, mh, x, 177}, a1) }()
+		return xaBeX64AvxEmitConsts(alTail(ics), alWrap((i + 1)), invXs, mhiM, tmp, a2)
+	}
+}
+
+// Emit SSE2 preheader broadcasts for all deduplicated `pmuludq` shift multipliers in `sh-ks`.
+// local
+func xaBeX64AvxEmitShKs(shKs any, shM any, tmp any, acc any) any {
+	if (shKs == nil) {
+		return acc
+	} else {
+		m := alHead(shKs)
+		x := alGet(shM, m)
+		return xaBeX64AvxEmitShKs(alTail(shKs), shM, tmp, xaBeX64AvxS2BcastImm(x, m, tmp, acc))
+	}
+}
+
+// Emit `pshufb` shuffle masks (`h2l` and `l2h`), `ones` (`pcmpeqb`), and `zero` (`pxor`) using Stage-0-safe fixnums.
+// local
+func xaBeX64AvxEmitS2Masks(pins any, tmp any, acc any) any {
+	h2l := alVecRef(pins, 3)
+	a1 := func() any { if (h2l < 0) { return acc }; return alCons([]any{85, h2l, 0}, alCons([]any{79, 0, tmp}, alCons([]any{4, tmp, -4042388212}, alCons([]any{79, h2l, tmp}, alCons([]any{4, tmp, -4177132284}, acc))))) }()
+	l2h := alVecRef(pins, 4)
+	a2 := func() any { if (l2h < 0) { return a1 }; return alCons([]any{85, l2h, 0}, alCons([]any{79, 0, tmp}, alCons([]any{12, tmp, 1}, alCons([]any{34, tmp, 32}, alCons([]any{4, tmp, 185207049}, alCons([]any{79, l2h, tmp}, alCons([]any{12, tmp, 1}, alCons([]any{34, tmp, 32}, alCons([]any{4, tmp, 50462977}, a1))))))))) }()
+	ox := alVecRef(pins, 5)
+	a3 := func() any { if (ox < 0) { return a2 }; return alCons([]any{82, ox, ox}, a2) }()
+	zx := alVecRef(pins, 6)
+	if (zx < 0) {
+		return a3
+	} else {
+		return alCons([]any{168, zx, zx}, a3)
+	}
+}
+
+// Emit SSE2 IV delta broadcasts `xd = (2^doublings) * D` for each IV in `ivs`.
+// local
+func xaBeX64AvxEmitDeltas(ivs any, deltaM any, doublings int64, tmp any, acc any) any {
+	if (ivs == nil) {
+		return acc
+	} else {
+		ent := alHead(ivs)
+		r := alHead(ent)
+		d := alTail(ent)
+		xd := alGet(deltaM, r)
+		__th_1 := acc
+		__th_2 := xaBeX64AvxEmitAff(tmp, nil, nth(1, d), nth(2, d), nth(3, d), __th_1)
+		__th_3 := xaBeX64AvxS2Bcast(xd, tmp, __th_2)
+		__th_4 := xaBeX64AvxDoubleX(xd, doublings, __th_3)
+		return xaBeX64AvxEmitDeltas(alTail(ivs), deltaM, doublings, tmp, __th_4)
+	}
+}
+
+// Double `xmm_x` `k` times via `(192 x x)` (`paddq`).
+// local
+func xaBeX64AvxDoubleX(x any, k int64, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaBeX64AvxDoubleX(x, alWrap((k - 1)), alCons([]any{192, x, x}, acc))
+	}
+}
+
+// Pack one 2-lane SSE2 vector `[r + oa, r + ob]` (with optional `+ D` shift when `add-d-p`) into `xmm_x`.
+// local
+func xaBeX64AvxPack2(x any, r any, oa any, ob any, d any, addDP any, tmp any, acc any) any {
+	a0 := xaBeX64AvxEmitAff(tmp, r, nth(1, oa), nth(2, oa), nth(3, oa), acc)
+	a1 := func() any { if alTruthy(addDP) { return xaBeX64AvxEmitAffAdd(tmp, d, a0) }; return a0 }()
+	a2 := alCons([]any{79, x, tmp}, a1)
+	a3 := xaBeX64AvxEmitAff(tmp, r, nth(1, ob), nth(2, ob), nth(3, ob), a2)
+	a4 := func() any { if alTruthy(addDP) { return xaBeX64AvxEmitAffAdd(tmp, d, a3) }; return a3 }()
+	return alCons([]any{85, x, 0}, alCons([]any{79, 0, tmp}, a4))
+}
+
+// Add invariant affine delta `d = (nil pos neg imm)` into GPR `tmp`.
+// local
+func xaBeX64AvxEmitAffAdd(tmp any, d any, acc any) any {
+	a1 := xaBeX64AvxEmitAffOps(tmp, 23, nth(1, d), acc)
+	a2 := xaBeX64AvxEmitAffOps(tmp, 24, nth(2, d), a1)
+	im := nth(3, d)
+	if (im == 0) {
+		return a2
+	} else {
+		return alCons([]any{11, tmp, im}, a2)
+	}
+}
+
+// Emit identity initialization (`0` via `pxor`, `-1` via `pcmpeqb`) for each SSE2 accumulator in `acc-roots`.
+// local
+func xaBeX64AvxEmitAccInits(accRoots any, i any, accXs any, acc any) any {
+	if (accRoots == nil) {
+		return acc
+	} else {
+		rop := nth(1, alHead(accRoots))
+		xa := alVecRef(accXs, i)
+		ins := func() any { if alEq(rop, alSym("and")) { return []any{82, xa, xa} }; return []any{168, xa, xa} }()
+		return xaBeX64AvxEmitAccInits(alTail(accRoots), alWrap((i + 1)), accXs, alCons(ins, acc))
+	}
+}
+
+// Emit common SSE2 preheader constants, shift multipliers, masks, and IV deltas (with `doublings` on `D`).
+// local
+func xaBeX64AvxEmitS2Base(plan any, info any, pins any, doublings int64, tmp any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaBeX64AvxEmitConsts(nth(2, plan), 0, alVecRef(pins, 0), alVecRef(pins, 1), tmp, __th_1)
+	__th_3 := xaBeX64AvxEmitShKs(nth(7, info), alVecRef(pins, 2), tmp, __th_2)
+	__th_4 := xaBeX64AvxEmitS2Masks(pins, tmp, __th_3)
+	return xaBeX64AvxEmitDeltas(nth(4, plan), alVecRef(pins, 7), doublings, tmp, __th_4)
+}
+
+// Copy an `i64-vec` of length `n` into a fresh `i64-vec`.
+// local
+func xaBeX64AvxCopyIv(src any, i any, n any, dst any) any {
+	if (i >= n) {
+		return dst
+	} else {
+		return xaBeX64AvxCopyIv(src, alWrap((i + 1)), n, i64VecSet(dst, i, alVecRef(src, i)))
+	}
+}
+
+// Decrement remaining use of `cid`: frees dead temp XMM, or advances IV via `paddq` on final consumer.
+// local
+func xaBeX64AvxS2Dec(cid any, keepX any, tdag any, ivVecs any, rem any, ivRem any, loc any, ivXs any, deltaM any, free any, acc any) any {
+	r1 := alWrap((alVecRef(rem, cid) - 1))
+	rem1 := i64VecSet(rem, cid, r1)
+	nd := alVecRef(tdag, cid)
+	tag := alHead(nd)
+	if alEq(tag, alSym("iv")) {
+		idx := nth(1, nd)
+		ir1 := alWrap((alVecRef(ivRem, idx) - 1))
+		ivr1 := i64VecSet(ivRem, idx, ir1)
+		if (ir1 == 0) {
+			xiv := alVecRef(ivXs, idx)
+			xd := alGet(deltaM, nth(0, nth(idx, ivVecs)))
+			return []any{rem1, ivr1, free, alCons([]any{192, xiv, xd}, acc)}
+		} else {
+			return []any{rem1, ivr1, free, acc}
+		}
+	} else if alEq(tag, alSym("inv")) {
+		return []any{rem1, ivRem, free, acc}
+	} else if ((r1 == 0) && (!(alVecRef(loc, cid) == keepX))) {
+		return []any{rem1, ivRem, alCons(alVecRef(loc, cid), free), acc}
+	} else {
+		return []any{rem1, ivRem, free, acc}
+	}
+}
+
+// True when DAG node `cid` is a non-pinned temp whose last remaining use is the current op (`rem[cid] == 1`).
+// local
+func xaBeX64AvxTempDiesP(cid any, tdag any, rem any) any {
+	tag := alHead(alVecRef(tdag, cid))
+	return ((!(alEq(tag, alSym("iv")))) && (!(alEq(tag, alSym("inv")))) && (alVecRef(rem, cid) == 1))
+}
+
+// Emit first-class SSE2/SSSE3 64-bit shift or rotate `(op ra k)` (2×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
+// local
+func xaBeX64AvxEmitS2Sh(op any, a any, k any, tdag any, ivVecs any, rem any, ivRem any, loc any, pins any, ivXs any, deltaM any, free any, acc any) any {
+	ra := alVecRef(loc, a)
+	reuse := xaBeX64AvxTempDiesP(a, tdag, rem)
+	h2l := alVecRef(pins, 3)
+	l2h := alVecRef(pins, 4)
+	if (k == 32) {
+		if ((!alTruthy(reuse)) && (free == nil)) {
+			return nil
+		} else {
+			dst := func() any { if alTruthy(reuse) { return ra }; return alHead(free) }()
+			f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+			__th_1 := func() any {
+				if alEq(op, alSym("ror")) {
+					return alCons([]any{155, dst, ra, 177}, acc)
+				} else if alEq(op, alSym("shr")) {
+					return alCons([]any{156, dst, h2l}, func() any { if alTruthy(reuse) { return acc }; return alCons([]any{152, dst, ra}, acc) }())
+				} else {
+					return alCons([]any{156, dst, l2h}, func() any { if alTruthy(reuse) { return acc }; return alCons([]any{152, dst, ra}, acc) }())
+				}
+			}()
+			__th_2 := xaBeX64AvxS2Dec(a, dst, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f1, __th_1)
+			return alCons(dst, __th_2)
+		}
+	} else if ((alEq(op, alSym("shr")) || alEq(op, alSym("shl"))) && (k > 32)) {
+		if ((!alTruthy(reuse)) && (free == nil)) {
+			return nil
+		} else {
+			dst := func() any { if alTruthy(reuse) { return ra }; return alHead(free) }()
+			f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+			xc := alGet(alVecRef(pins, 2), xaBeX64AvxShMult(op, k))
+			__th_1 := func() any { if alEq(op, alSym("shr")) { return alCons([]any{156, dst, h2l}, alCons([]any{205, dst, xc}, alCons([]any{155, dst, ra, 177}, acc))) }; return alCons([]any{156, dst, l2h}, alCons([]any{205, dst, xc}, func() any { if alTruthy(reuse) { return acc }; return alCons([]any{152, dst, ra}, acc) }())) }()
+			__th_2 := xaBeX64AvxS2Dec(a, dst, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f1, __th_1)
+			return alCons(dst, __th_2)
+		}
+	} else {
+		if ((free == nil) || ((!alTruthy(reuse)) && (alTail(free) == nil))) {
+			return nil
+		} else {
+			t0 := func() any { if alTruthy(reuse) { return ra }; return alHead(free) }()
+			t1 := func() any { if alTruthy(reuse) { return alHead(free) }; return alHead(alTail(free)) }()
+			f1 := func() any { if alTruthy(reuse) { return alTail(free) }; return alTail(alTail(free)) }()
+			xc := alGet(alVecRef(pins, 2), xaBeX64AvxShMult(op, k))
+			a0 := alCons([]any{155, t1, ra, 177}, acc)
+			a1 := func() any { if alTruthy(reuse) { return a0 }; return alCons([]any{152, t0, ra}, a0) }()
+			a2 := alCons([]any{205, t1, xc}, alCons([]any{205, t0, xc}, a1))
+			__th_1 := func() any {
+				if (alEq(op, alSym("ror")) && (k > 32)) {
+					return alCons([]any{83, t0, t1}, alCons([]any{155, t1, t1, 177}, a2))
+				} else if alEq(op, alSym("ror")) {
+					return alCons([]any{83, t0, t1}, alCons([]any{155, t0, t0, 177}, a2))
+				} else if alEq(op, alSym("shr")) {
+					return alCons([]any{83, t0, t1}, alCons([]any{156, t0, h2l}, a2))
+				} else {
+					return alCons([]any{83, t0, t1}, alCons([]any{156, t1, l2h}, a2))
+				}
+			}()
+			__th_2 := xaBeX64AvxS2Dec(a, t0, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, alCons(t1, f1), __th_1)
+			return alCons(t0, __th_2)
+		}
+	}
+}
+
+// Emit first-class SSE2/SSSE3 64-bit multiply `(a * b)` mod 2^64 (invariant or variable); returns `(list dst rem iv-rem free acc)` or nil.
+// local
+func xaBeX64AvxEmitS2Mul(a any, b any, tdag any, ivVecs any, rem any, ivRem any, loc any, pins any, ivXs any, deltaM any, free any, acc any) any {
+	na := alVecRef(tdag, a)
+	nb := alVecRef(tdag, b)
+	invB := alEq(alHead(nb), alSym("inv"))
+	invA := ((!alTruthy(invB)) && alEq(alHead(na), alSym("inv")))
+	l2h := alVecRef(pins, 4)
+	if (alTruthy(invB) || alTruthy(invA)) {
+		xid := func() any { if alTruthy(invB) { return a }; return b }()
+		mid := func() any { if alTruthy(invB) { return b }; return a }()
+		invIdx := nth(1, func() any { if alTruthy(invB) { return nb }; return na }())
+		rx := alVecRef(loc, xid)
+		xm := alVecRef(alVecRef(pins, 0), invIdx)
+		xmh := alGet(alVecRef(pins, 1), invIdx)
+		reuseX := xaBeX64AvxTempDiesP(xid, tdag, rem)
+		if ((free == nil) ||
+			(alTail(free) == nil) ||
+			((!alTruthy(reuseX)) && (alTail(alTail(free)) == nil))) {
+			return nil
+		} else {
+			t0 := func() any { if alTruthy(reuseX) { return rx }; return alHead(free) }()
+			t1 := func() any { if alTruthy(reuseX) { return alHead(free) }; return alHead(alTail(free)) }()
+			t2 := func() any { if alTruthy(reuseX) { return alHead(alTail(free)) }; return nth(2, free) }()
+			f1 := func() any { if alTruthy(reuseX) { return alTail(alTail(free)) }; return alTail(alTail(alTail(free))) }()
+			a0 := alCons([]any{152, t2, rx}, alCons([]any{155, t1, rx, 177}, acc))
+			a1 := func() any { if alTruthy(reuseX) { return a0 }; return alCons([]any{152, t0, rx}, a0) }()
+			a2 := alCons([]any{192, t0, t2}, alCons([]any{156, t2, l2h}, alCons([]any{154, t2, t1}, alCons([]any{205, t2, xmh}, alCons([]any{205, t1, xm}, alCons([]any{205, t0, xm}, a1))))))
+			f2 := alCons(t1, alCons(t2, f1))
+			d1 := xaBeX64AvxS2Dec(xid, t0, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f2, a2)
+			d2 := xaBeX64AvxS2Dec(
+				mid,
+				t0,
+				tdag,
+				ivVecs,
+				nth(0, d1),
+				nth(1, d1),
+				loc,
+				ivXs,
+				deltaM,
+				nth(2, d1),
+				nth(3, d1),
+			)
+			return alCons(t0, d2)
+		}
+	} else if ((free == nil) || (alTail(free) == nil) || (alTail(alTail(free)) == nil)) {
+		return nil
+	} else {
+		ra := alVecRef(loc, a)
+		rb := alVecRef(loc, b)
+		t0 := alHead(free)
+		t1 := alHead(alTail(free))
+		t2 := nth(2, free)
+		f1 := alTail(alTail(alTail(free)))
+		a1 := alCons([]any{192, t0, t2}, alCons([]any{205, t0, rb}, alCons([]any{152, t0, ra}, alCons([]any{156, t2, l2h}, alCons([]any{154, t2, t1}, alCons([]any{205, t2, ra}, alCons([]any{205, t1, rb}, alCons([]any{155, t2, rb, 177}, alCons([]any{155, t1, ra, 177}, acc)))))))))
+		f2 := alCons(t1, alCons(t2, f1))
+		d1 := xaBeX64AvxS2Dec(a, t0, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f2, a1)
+		d2 := xaBeX64AvxS2Dec(
+			b,
+			t0,
+			tdag,
+			ivVecs,
+			nth(0, d1),
+			nth(1, d1),
+			loc,
+			ivXs,
+			deltaM,
+			nth(2, d1),
+			nth(3, d1),
+		)
+		return alCons(t0, d2)
+	}
+}
+
+// Emit one SSE2 template DAG node `i`, returning `(list loc rem iv-rem free acc)` or nil on XMM exhaustion.
+// local
+func xaBeX64AvxEmitS2Node(i any, tdag any, ivVecs any, rem any, ivRem any, loc any, pins any, ivXs any, deltaM any, free any, acc any) any {
+	nd := alVecRef(tdag, i)
+	tag := alHead(nd)
+	if alEq(tag, alSym("iv")) {
+		return []any{i64VecSet(loc, i, alVecRef(ivXs, nth(1, nd))), rem, ivRem, free, acc}
+	} else if alEq(tag, alSym("inv")) {
+		return []any{i64VecSet(loc, i, alVecRef(alVecRef(pins, 0), nth(1, nd))), rem, ivRem, free, acc}
+	} else if alEq(tag, alSym("un")) {
+		op := nth(1, nd)
+		a := nth(2, nd)
+		ra := alVecRef(loc, a)
+		if alEq(op, alSym("not")) {
+			reuse := xaBeX64AvxTempDiesP(a, tdag, rem)
+			if ((!alTruthy(reuse)) && (free == nil)) {
+				return nil
+			} else {
+				dst := func() any { if alTruthy(reuse) { return ra }; return alHead(free) }()
+				f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+				__th_1 := alCons([]any{168, dst, alVecRef(pins, 5)}, func() any { if alTruthy(reuse) { return acc }; return alCons([]any{152, dst, ra}, acc) }())
+				__th_2 := xaBeX64AvxS2Dec(a, dst, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f1, __th_1)
+				return alCons(i64VecSet(loc, i, dst), __th_2)
+			}
+		} else if (free == nil) {
+			return nil
+		} else {
+			dst := alHead(free)
+			f1 := alTail(free)
+			__th_1 := alCons([]any{193, dst, ra}, alCons([]any{152, dst, alVecRef(pins, 6)}, acc))
+			__th_2 := xaBeX64AvxS2Dec(a, dst, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f1, __th_1)
+			return alCons(i64VecSet(loc, i, dst), __th_2)
+		}
+	} else if alEq(tag, alSym("sh")) {
+		sr := xaBeX64AvxEmitS2Sh(
+			nth(1, nd),
+			nth(2, nd),
+			nth(3, nd),
+			tdag,
+			ivVecs,
+			rem,
+			ivRem,
+			loc,
+			pins,
+			ivXs,
+			deltaM,
+			free,
+			acc,
+		)
+		if (sr == nil) {
+			return nil
+		} else {
+			return alCons(i64VecSet(loc, i, alHead(sr)), alTail(sr))
+		}
+	} else {
+		op := nth(1, nd)
+		a := nth(2, nd)
+		b := nth(3, nd)
+		if alEq(op, alSym("mul")) {
+			mr := xaBeX64AvxEmitS2Mul(a, b, tdag, ivVecs, rem, ivRem, loc, pins, ivXs, deltaM, free, acc)
+			if (mr == nil) {
+				return nil
+			} else {
+				return alCons(i64VecSet(loc, i, alHead(mr)), alTail(mr))
+			}
+		} else {
+			ra := alVecRef(loc, a)
+			rb := alVecRef(loc, b)
+			raOk := xaBeX64AvxTempDiesP(a, tdag, rem)
+			rbOk := alAnd(
+				(!alTruthy(raOk)),
+				func() any {
+					return alAnd((!(alEq(op, alSym("sub")))), func() any { return xaBeX64AvxTempDiesP(b, tdag, rem) })
+				},
+			)
+			reuse := alOr(raOk, func() any { return rbOk })
+			if ((!alTruthy(reuse)) && (free == nil)) {
+				return nil
+			} else {
+				dst := func() any {
+					if alTruthy(raOk) {
+						return ra
+					} else if alTruthy(rbOk) {
+						return rb
+					} else {
+						return alHead(free)
+					}
+				}()
+				f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+				a1 := func() any {
+					if alTruthy(raOk) {
+						return alCons(xaBeX64AvxS2Bin(op, ra, rb), acc)
+					} else if alTruthy(rbOk) {
+						return alCons(xaBeX64AvxS2Bin(op, rb, ra), acc)
+					} else {
+						return alCons(xaBeX64AvxS2Bin(op, dst, rb), alCons([]any{152, dst, ra}, acc))
+					}
+				}()
+				d1 := xaBeX64AvxS2Dec(a, dst, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, f1, a1)
+				d2 := xaBeX64AvxS2Dec(
+					b,
+					dst,
+					tdag,
+					ivVecs,
+					nth(0, d1),
+					nth(1, d1),
+					loc,
+					ivXs,
+					deltaM,
+					nth(2, d1),
+					nth(3, d1),
+				)
+				return alCons(i64VecSet(loc, i, dst), d2)
+			}
+		}
+	}
+}
+
+// Emit all SSE2 DAG nodes `0..n-1`, returning `(list loc rem iv-rem free acc)` or nil.
+// local
+func xaBeX64AvxEmitS2Loop(i any, n any, tdag any, ivVecs any, rem any, ivRem any, loc any, pins any, ivXs any, deltaM any, free any, acc any) any {
+	if (i >= n) {
+		return []any{loc, rem, ivRem, free, acc}
+	} else {
+		r := xaBeX64AvxEmitS2Node(i, tdag, ivVecs, rem, ivRem, loc, pins, ivXs, deltaM, free, acc)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaBeX64AvxEmitS2Loop(
+				alWrap((i + 1)),
+				n,
+				tdag,
+				ivVecs,
+				nth(1, r),
+				nth(2, r),
+				nth(0, r),
+				pins,
+				ivXs,
+				deltaM,
+				nth(3, r),
+				nth(4, r),
+			)
+		}
+	}
+}
+
+// Fold each DAG accumulator root into its SSE2 accumulator `acc-xs[j]`.
+// local
+func xaBeX64AvxEmitS2Accs(roots any, j any, tdag any, ivVecs any, rem any, ivRem any, loc any, ivXs any, deltaM any, accXs any, free any, acc any) any {
+	if (roots == nil) {
+		return acc
+	} else {
+		rt := alHead(roots)
+		rop := nth(1, rt)
+		tid := nth(2, rt)
+		xa := alVecRef(accXs, j)
+		ins := xaBeX64AvxS2Bin(rop, xa, alVecRef(loc, tid))
+		d1 := xaBeX64AvxS2Dec(tid, -1, tdag, ivVecs, rem, ivRem, loc, ivXs, deltaM, free, alCons(ins, acc))
+		return xaBeX64AvxEmitS2Accs(
+			alTail(roots),
+			alWrap((j + 1)),
+			tdag,
+			ivVecs,
+			nth(0, d1),
+			nth(1, d1),
+			loc,
+			ivXs,
+			deltaM,
+			accXs,
+			nth(2, d1),
+			nth(3, d1),
+		)
+	}
+}
+
+// Emit one complete 2-lane SSE2 DAG body + accumulator updates; returns reversed IR or nil.
+// local
+func xaBeX64AvxEmitS2Dag(plan any, info any, pins any, ivXs any, deltaM any, accXs any, free any, acc any) any {
+	tdag := nth(0, plan)
+	nt := alLen(tdag)
+	ivVecs := nth(1, plan)
+	ni := xaListLen(ivVecs)
+	rem := xaBeX64AvxCopyIv(nth(0, info), 0, nt, i64VecMake(nt, 0))
+	ivRem := xaBeX64AvxCopyIv(nth(1, info), 0, ni, i64VecMake(ni, 0))
+	r := xaBeX64AvxEmitS2Loop(
+		0,
+		nt,
+		tdag,
+		ivVecs,
+		rem,
+		ivRem,
+		i64VecMake(nt, -1),
+		pins,
+		ivXs,
+		deltaM,
+		free,
+		acc,
+	)
+	if (r == nil) {
+		return nil
+	} else {
+		return xaBeX64AvxEmitS2Accs(
+			nth(3, plan),
+			0,
+			tdag,
+			ivVecs,
+			nth(1, r),
+			nth(2, r),
+			nth(0, r),
+			ivXs,
+			deltaM,
+			accXs,
+			nth(3, r),
+			nth(4, r),
+		)
+	}
+}
+
+// Decrement scalar DAG node use in hybrid emitter; advances scalar IV on final use unless ping-pong already stepped it.
+// local
+func xaBeX64AvxScDec(cid any, keepR any, tdag any, invConsts any, rem any, loc any, ppP any, ivStep any, free any, acc any) any {
+	r1 := alWrap((alVecRef(rem, cid) - 1))
+	rem1 := i64VecSet(rem, cid, r1)
+	tag := alHead(alVecRef(tdag, cid))
+	pinP := ((alEq(tag, alSym("iv")) && (!alTruthy(ppP))) ||
+		(alEq(tag, alSym("inv")) &&
+			alEq(alHead(nth(nth(1, alVecRef(tdag, cid)), invConsts)), alSym("reg"))))
+	if (alEq(tag, alSym("iv")) && (!alTruthy(ppP)) && (r1 == 0)) {
+		return []any{rem1, free, alCons(ivStep, acc)}
+	} else if (alTruthy(pinP) || (!(r1 == 0)) || (alVecRef(loc, cid) == keepR)) {
+		return []any{rem1, free, acc}
+	} else {
+		return []any{rem1, alCons(alVecRef(loc, cid), free), acc}
+	}
+}
+
+// True when scalar DAG node `cid` is a modifiable temp dying at this use (`rem[cid] == 1`).
+// local
+func xaBeX64AvxScDiesP(cid any, tdag any, invConsts any, rem any, ppP any) any {
+	nd := alVecRef(tdag, cid)
+	return alAnd(
+		(alVecRef(rem, cid) == 1),
+		func() any {
+			return alOr(
+				alAnd(alEq(alHead(nd), alSym("iv")), func() any { return ppP }),
+				func() any {
+					return ((!(alEq(alHead(nd), alSym("iv")))) &&
+						(!(alEq(alHead(nd), alSym("inv")) && alEq(alHead(nth(nth(1, nd), invConsts)), alSym("reg")))))
+				},
+			)
+		},
+	)
+}
+
+// Emit one scalar GPR DAG node `i` for a hybrid scalar lane; returns `(list loc rem free acc)` or nil.
+// local
+func xaBeX64AvxEmitScNode(i any, tdag any, invConsts any, rem any, loc any, rIv any, ppP any, ivStep any, free any, acc any) any {
+	nd := alVecRef(tdag, i)
+	tag := alHead(nd)
+	if alEq(tag, alSym("iv")) {
+		return []any{i64VecSet(loc, i, rIv), rem, free, acc}
+	} else if alEq(tag, alSym("inv")) {
+		ck := nth(nth(1, nd), invConsts)
+		if alEq(alHead(ck), alSym("reg")) {
+			return []any{i64VecSet(loc, i, alTail(ck)), rem, free, acc}
+		} else if (free == nil) {
+			return nil
+		} else {
+			dst := alHead(free)
+			return []any{i64VecSet(loc, i, dst), rem, alTail(free), alCons([]any{4, dst, alTail(ck)}, acc)}
+		}
+	} else if (alEq(tag, alSym("un")) || alEq(tag, alSym("sh"))) {
+		op := nth(1, nd)
+		a := nth(2, nd)
+		ra := alVecRef(loc, a)
+		reuse := xaBeX64AvxScDiesP(a, tdag, invConsts, rem, ppP)
+		if ((!alTruthy(reuse)) && (free == nil)) {
+			return nil
+		} else {
+			dst := func() any { if alTruthy(reuse) { return ra }; return alHead(free) }()
+			f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+			a0 := func() any { if alTruthy(reuse) { return acc }; return alCons([]any{1, dst, ra}, acc) }()
+			ins := func() any {
+				if alEq(op, alSym("not")) {
+					return []any{62, dst}
+				} else if alEq(op, alSym("neg")) {
+					return []any{61, dst}
+				} else if alEq(op, alSym("shl")) {
+					return []any{34, dst, nth(3, nd)}
+				} else if alEq(op, alSym("shr")) {
+					return []any{35, dst, nth(3, nd)}
+				} else {
+					return []any{183, dst, nth(3, nd)}
+				}
+			}()
+			d1 := xaBeX64AvxScDec(a, dst, tdag, invConsts, rem, loc, ppP, ivStep, f1, alCons(ins, a0))
+			return alCons(i64VecSet(loc, i, dst), d1)
+		}
+	} else {
+		op := nth(1, nd)
+		a := nth(2, nd)
+		b := nth(3, nd)
+		ra := alVecRef(loc, a)
+		rb := alVecRef(loc, b)
+		raOk := xaBeX64AvxScDiesP(a, tdag, invConsts, rem, ppP)
+		rbOk := alAnd(
+			(!alTruthy(raOk)),
+			func() any {
+				return alAnd(
+					(!(alEq(op, alSym("sub")))),
+					func() any {
+						return xaBeX64AvxScDiesP(b, tdag, invConsts, rem, ppP)
+					},
+				)
+			},
+		)
+		reuse := alOr(raOk, func() any { return rbOk })
+		if ((!alTruthy(reuse)) && (free == nil)) {
+			return nil
+		} else {
+			dst := func() any {
+				if alTruthy(raOk) {
+					return ra
+				} else if alTruthy(rbOk) {
+					return rb
+				} else {
+					return alHead(free)
+				}
+			}()
+			f1 := func() any { if alTruthy(reuse) { return free }; return alTail(free) }()
+			a1 := func() any {
+				if alTruthy(raOk) {
+					return alCons(xaBeX64AvxScBin(op, ra, rb), acc)
+				} else if alTruthy(rbOk) {
+					return alCons(xaBeX64AvxScBin(op, rb, ra), acc)
+				} else {
+					return alCons(xaBeX64AvxScBin(op, dst, rb), alCons([]any{1, dst, ra}, acc))
+				}
+			}()
+			d1 := xaBeX64AvxScDec(a, dst, tdag, invConsts, rem, loc, ppP, ivStep, f1, a1)
+			d2 := xaBeX64AvxScDec(b, dst, tdag, invConsts, nth(0, d1), loc, ppP, ivStep, nth(1, d1), nth(2, d1))
+			return alCons(i64VecSet(loc, i, dst), d2)
+		}
+	}
+}
+
+// Loop emitting all scalar DAG nodes `0..n-1` for one hybrid scalar lane.
+// local
+func xaBeX64AvxEmitScLoop(i any, n any, tdag any, invConsts any, rem any, loc any, rIv any, ppP any, ivStep any, free any, acc any) any {
+	if (i >= n) {
+		return []any{loc, rem, free, acc}
+	} else {
+		r := xaBeX64AvxEmitScNode(i, tdag, invConsts, rem, loc, rIv, ppP, ivStep, free, acc)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaBeX64AvxEmitScLoop(
+				alWrap((i + 1)),
+				n,
+				tdag,
+				invConsts,
+				nth(1, r),
+				nth(0, r),
+				rIv,
+				ppP,
+				ivStep,
+				nth(2, r),
+				nth(3, r),
+			)
+		}
+	}
+}
+
+// Emit one complete scalar lane for single-IV/single-acc hybrid loop, returning forward IR list or nil.
+// local
+func xaBeX64AvxEmitScLane(plan any, info any, rIv any, ppP any, ivStep any, rAcc any, free any) any {
+	tdag := nth(0, plan)
+	nt := alLen(tdag)
+	invConsts := nth(2, plan)
+	rt := alHead(nth(3, plan))
+	rop := nth(1, rt)
+	tid := nth(2, rt)
+	rem := xaBeX64AvxCopyIv(nth(0, info), 0, nt, i64VecMake(nt, 0))
+	a0 := func() any { if alTruthy(ppP) { return []any{ivStep} }; return nil }()
+	r := xaBeX64AvxEmitScLoop(
+		0,
+		nt,
+		tdag,
+		invConsts,
+		rem,
+		i64VecMake(nt, -1),
+		rIv,
+		ppP,
+		ivStep,
+		free,
+		a0,
+	)
+	if (r == nil) {
+		return nil
+	} else {
+		loc := nth(0, r)
+		a1 := alCons(xaBeX64AvxScBin(rop, rAcc, alVecRef(loc, tid)), nth(3, r))
+		d1 := xaBeX64AvxScDec(tid, -1, tdag, invConsts, nth(1, r), loc, ppP, ivStep, nth(2, r), a1)
+		return reverse(nth(2, d1))
+	}
+}
+
+// Split forward instruction list `xs` by taking up to `k` elements onto reversed `acc`; returns `(cons new-acc rest)`.
+// local
+func xaBeX64AvxTakeRev(xs any, k int64, acc any) any {
+	if ((xs == nil) || (k <= 0)) {
+		return alCons(acc, xs)
+	} else {
+		return xaBeX64AvxTakeRev(alTail(xs), alWrap((k - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Interleave forward SSE2 instruction list `vxs` evenly across a list of forward scalar lane lists `slanes` onto reversed `acc`.
+// local
+func xaBeX64AvxInterleave(slanes any, vxs any, nRem int64, acc any) any {
+	if (slanes == nil) {
+		return xaRevPrepend(vxs, acc)
+	} else {
+		a1 := xaRevPrepend(alHead(slanes), acc)
+		vlen := xaListLen(vxs)
+		q := func() any { if (nRem <= 1) { return vlen }; return alDiv(alWrap((vlen + alWrap((nRem - 1)))), nRem) }()
+		tk := xaBeX64AvxTakeRev(vxs, q, a1)
+		return xaBeX64AvxInterleave(alTail(slanes), alTail(tk), alWrap((nRem - 1)), alHead(tk))
+	}
+}
+
+// Collect bitmask of GPRs referenced as `(reg . r)` inside `inv-consts`.
+// local
+func xaBeX64AvxInvRegMask(ics any, m any) any {
+	if (ics == nil) {
+		return m
+	} else {
+		ck := alHead(ics)
+		return xaBeX64AvxInvRegMask(
+			alTail(ics),
+			func() any { if alEq(alHead(ck), alSym("reg")) { return (m | alWrap(alShl(1, alTail(ck)))) }; return m }(),
+		)
+	}
+}
+
+// Collect all caller-saved GPRs in `cands` whose bit is 0 in `mask`.
+// local
+func xaBeX64AvxFreeGprs(mask any, cands any, acc any) any {
+	if (cands == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeX64AvxFreeGprs(
+			mask,
+			alTail(cands),
+			func() any { if ((mask & alWrap(alShl(1, alHead(cands)))) == 0) { return alCons(alHead(cands), acc) }; return acc }(),
+		)
+	}
+}
+
+// Pair up to `need` stashable GPRs from `cands` (absent from `forbid`) with spare XMMs (keeping `>= 3` XMMs free).
+// Returns `(list stashed-pairs rem-free-xmms)`.
+// local
+func xaBeX64AvxStashGprs(cands any, forbid any, freeXs any, need int64, acc any) any {
+	if ((cands == nil) || (need <= 0) || (xaListLen(freeXs) <= 3)) {
+		return []any{reverse(acc), freeXs}
+	} else {
+		r := alHead(cands)
+		if (!((forbid & alWrap(alShl(1, r))) == 0)) {
+			return xaBeX64AvxStashGprs(alTail(cands), forbid, freeXs, need, acc)
+		} else {
+			rx := reverse(freeXs)
+			xs := alHead(rx)
+			f1 := reverse(alTail(rx))
+			return xaBeX64AvxStashGprs(
+				alTail(cands),
+				(forbid | alWrap(alShl(1, r))),
+				f1,
+				alWrap((need - 1)),
+				alCons(alCons(r, xs), acc),
+			)
+		}
+	}
+}
+
+// Emit `(79 x r)` saves for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+// local
+func xaBeX64AvxEmitStashes(stashes any, acc any) any {
+	if (stashes == nil) {
+		return acc
+	} else {
+		return xaBeX64AvxEmitStashes(
+			alTail(stashes),
+			alCons([]any{79, alTail(alHead(stashes)), alHead(alHead(stashes))}, acc),
+		)
+	}
+}
+
+// Emit `(80 r x)` restores for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+// local
+func xaBeX64AvxEmitRestores(stashes any, acc any) any {
+	if (stashes == nil) {
+		return acc
+	} else {
+		return xaBeX64AvxEmitRestores(
+			alTail(stashes),
+			alCons([]any{80, alHead(alHead(stashes)), alTail(alHead(stashes))}, acc),
+		)
+	}
+}
+
+// Emit scalar accumulator identity init (`xor r, r` for xor/add/or, `mov r, -1` for and) onto reversed `acc`.
+// local
+func xaBeX64AvxInitScAcc(r any, rop any, acc any) any {
+	return alCons(func() any { if alEq(rop, alSym("and")) { return []any{4, r, -1} }; return []any{163, r, r} }(), acc)
+}
+
+// Merge 2nd-group SSE2 accumulators `acc1-xs` into `acc0-xs`.
+// local
+func xaBeX64AvxMergeAccs(roots any, j any, acc0Xs any, acc1Xs any, acc any) any {
+	if (roots == nil) {
+		return acc
+	} else {
+		rop := nth(1, alHead(roots))
+		x0 := alVecRef(acc0Xs, j)
+		x1 := alVecRef(acc1Xs, j)
+		return xaBeX64AvxMergeAccs(
+			alTail(roots),
+			alWrap((j + 1)),
+			acc0Xs,
+			acc1Xs,
+			alCons(xaBeX64AvxS2Bin(rop, x0, x1), acc),
+		)
+	}
+}
+
+// Horizontally reduce each 2-lane SSE2 accumulator `acc0-xs[j]` into its scalar GPR `r` via `tmp`.
+// local
+func xaBeX64AvxHreduceAccs(roots any, j any, acc0Xs any, tmp any, acc any) any {
+	if (roots == nil) {
+		return acc
+	} else {
+		rt := alHead(roots)
+		r := nth(0, rt)
+		rop := nth(1, rt)
+		x0 := alVecRef(acc0Xs, j)
+		a1 := alCons(xaBeX64AvxScBin(rop, r, tmp), alCons([]any{80, tmp, x0}, alCons([]any{153, x0, x0}, alCons(xaBeX64AvxScBin(rop, r, tmp), alCons([]any{80, tmp, x0}, acc)))))
+		return xaBeX64AvxHreduceAccs(alTail(roots), alWrap((j + 1)), acc0Xs, tmp, a1)
+	}
+}
+
+// Locate the first `iv-vec` entry whose base GPR is `r`, returning `(cons index lane0-offset)`.
+// local
+func xaBeX64AvxFindIvVec(r any, ivVecs any, i any) any {
+	if (nth(0, alHead(ivVecs)) == r) {
+		return alCons(i, nth(1, alHead(ivVecs)))
+	} else {
+		return xaBeX64AvxFindIvVec(r, alTail(ivVecs), alWrap((i + 1)))
+	}
+}
+
+// Recover final scalar value for each IV `r` as `lane0(xmmIV0) - off_0` (exact mod 2^64).
+// local
+func xaBeX64AvxRecoverIvs(ivs any, ivVecs any, iv0Xs any, tmp any, acc any) any {
+	if (ivs == nil) {
+		return acc
+	} else {
+		r := alHead(alHead(ivs))
+		ivInfo := xaBeX64AvxFindIvVec(r, ivVecs, 0)
+		idx := alHead(ivInfo)
+		o0 := alTail(ivInfo)
+		a1 := alCons([]any{80, r, alVecRef(iv0Xs, idx)}, acc)
+		hasOff := (pairp(nth(1, o0)) || pairp(nth(2, o0)) || (!(nth(3, o0) == 0)))
+		a2 := func() any { if alTruthy(hasOff) { return alCons([]any{24, r, tmp}, xaBeX64AvxEmitAff(tmp, nil, nth(1, o0), nth(2, o0), nth(3, o0), a1)) }; return a1 }()
+		return xaBeX64AvxRecoverIvs(alTail(ivs), ivVecs, iv0Xs, tmp, a2)
+	}
+}
+
+// Recover scalar IV `r` directly from live scalar `r = s_final + o0` as `r - o0` via `tmp`.
+// local
+func xaBeX64AvxRecoverScIv(r any, o0 any, tmp any, acc any) any {
+	hasOff := (pairp(nth(1, o0)) || pairp(nth(2, o0)) || (!(nth(3, o0) == 0)))
+	if alTruthy(hasOff) {
+		return alCons([]any{24, r, tmp}, xaBeX64AvxEmitAff(tmp, nil, nth(1, o0), nth(2, o0), nth(3, o0), acc))
+	} else {
+		return acc
+	}
+}
+
+// Emit trip-count guard jumping to `skip-lbl` unless strictly more than `4 * vstep` counter units remain (`vstep` when
+// a `jl-i` limit would leave i32): the fixed preheader/epilogue cost loses below about 5 vector steps.
+// local
+func xaBeX64AvxEmitGuard(kind any, cnt any, vstep0 any, lim any, tmp any, skipLbl any, acc any) any {
+	return xaBeX64AvxEmitGuardK(
+		kind,
+		cnt,
+		func() any { if (alEq(kind, alSym("jl-i")) && (!(alTruthy(xaBeX64I32Fits((lim - (4 * vstep0))))))) { return vstep0 }; return alWrap((4 * vstep0)) }(),
+		lim,
+		tmp,
+		skipLbl,
+		acc,
+	)
+}
+
+// Emit the guard of `xa-be-x64-avx-emit-guard` for minimum remaining counter units `vstep`.
+// local
+func xaBeX64AvxEmitGuardK(kind any, cnt any, vstep any, lim any, tmp any, skipLbl any, acc any) any {
+	__xar_case_k := kind
+	switch __xar_case_k {
+	case alSym("js"):
+		return alCons([]any{5, "ge", skipLbl}, alCons([]any{10, cnt, alWrap((0 - vstep))}, acc))
+	case alSym("jl-i"):
+		return alCons([]any{5, "ge", skipLbl}, alCons([]any{10, cnt, alWrap((lim - vstep))}, acc))
+	case alSym("jl-r"):
+		return alCons([]any{5, "le", skipLbl}, alCons([]any{10, tmp, vstep}, alCons([]any{5, "o", skipLbl}, alCons([]any{24, tmp, cnt}, alCons([]any{1, tmp, lim}, acc)))))
+	case alSym("jl-m"):
+		return alCons([]any{5, "le", skipLbl}, alCons([]any{10, tmp, vstep}, alCons([]any{5, "o", skipLbl}, alCons([]any{24, tmp, cnt}, alCons([]any{2, tmp, 5, alHead(lim)}, acc)))))
+	default:
+		return alCons([]any{5, "le", skipLbl}, alCons([]any{10, cnt, vstep}, acc))
+	}
+}
+
+// Emit counter bias (`js`/`jg`/`jne1`) or `tmp = lim - vstep` (`jl-r`/`jl-m`) right before entering a stepped loop.
+// local
+func xaBeX64AvxEmitBias(kind any, cnt any, vstep any, lim any, tmp any, acc any) any {
+	__xar_case_k := kind
+	switch __xar_case_k {
+	case alSym("js"):
+		return alCons([]any{11, cnt, vstep}, acc)
+	case alSym("jl-r"):
+		return alCons([]any{12, tmp, vstep}, alCons([]any{1, tmp, lim}, acc))
+	case alSym("jl-m"):
+		return alCons([]any{12, tmp, vstep}, alCons([]any{2, tmp, 5, alHead(lim)}, acc))
+	case alSym("jg"), alSym("jne1"):
+		return alCons([]any{12, cnt, vstep}, acc)
+	default:
+		return acc
+	}
+}
+
+// Emit counter unbias after exiting a biased loop.
+// local
+func xaBeX64AvxEmitUnbias(kind any, cnt any, vstep any, acc any) any {
+	__xar_case_k := kind
+	switch __xar_case_k {
+	case alSym("js"):
+		return alCons([]any{12, cnt, vstep}, acc)
+	case alSym("jg"), alSym("jne1"):
+		return alCons([]any{11, cnt, vstep}, acc)
+	default:
+		return acc
+	}
+}
+
+// Emit backedge latch for a biased stepped loop.
+// local
+func xaBeX64AvxEmitLatch(kind any, cnt any, vstep any, lim any, tmp any, lbl any, acc any) any {
+	__xar_case_k := kind
+	switch __xar_case_k {
+	case alSym("js"):
+		return alCons([]any{5, "s", lbl}, alCons([]any{11, cnt, vstep}, acc))
+	case alSym("jl-i"):
+		return alCons([]any{5, "l", lbl}, alCons([]any{10, cnt, alWrap((lim - vstep))}, alCons([]any{11, cnt, vstep}, acc)))
+	case alSym("jl-r"):
+		return alCons([]any{5, "l", lbl}, alCons([]any{22, cnt, tmp}, alCons([]any{11, cnt, vstep}, acc)))
+	case alSym("jl-m"):
+		return alCons([]any{5, "l", lbl}, alCons([]any{22, cnt, tmp}, alCons([]any{11, cnt, vstep}, acc)))
+	case alSym("jg"):
+		return alCons([]any{5, "g", lbl}, alCons([]any{12, cnt, vstep}, acc))
+	default:
+		return alCons([]any{5, "g", lbl}, alCons([]any{12, cnt, vstep}, acc))
+	}
+}
+
+// Rewrite `orig-loop` (instructions between `L_hdr` and its backedge) with its backedge targeting `l-sc`.
+// local
+func xaBeX64AvxRetargetSc(origRev any, lSc any) any {
+	jcc := alHead(origRev)
+	nj := []any{alHead(jcc), nth(1, jcc), lSc}
+	return reverse(alCons(nj, alTail(origRev)))
+}
+
+// Allocate `k` module-unique numeric local labels from `cmod`, returning `(cons lbls new-cmod)`.
+// local
+func xaBeX64AvxAllocLbls(k int64, cmod any, acc any) any {
+	if (k <= 0) {
+		return alCons(reverse(acc), cmod)
+	} else {
+		lp := xaCmodLabel(".Lavx_", cmod)
+		return xaBeX64AvxAllocLbls(alWrap((k - 1)), alTail(lp), alCons(alHead(lp), acc))
+	}
+}
+
+// Count `(iv ...)` nodes in `tdag`; hybrid scalar modes require exactly one `(iv 0)` node (at index 0).
+// local
+func xaBeX64AvxCountIvNodes(tdag any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaBeX64AvxCountIvNodes(
+			tdag,
+			alWrap((i + 1)),
+			n,
+			func() any { if alEq(alHead(alVecRef(tdag, i)), alSym("iv")) { return alWrap((acc + 1)) }; return acc }(),
+		)
+	}
+}
+
+// Compute bitmask of all GPRs in list `rs`.
+// local
+func xaBeX64AvxRegListMask(rs any, m any) any {
+	if (rs == nil) {
+		return m
+	} else {
+		return xaBeX64AvxRegListMask(alTail(rs), (m | alWrap(alShl(1, alHead(rs)))))
+	}
+}
+
+// Build Hybrid Mode 1 (`4s + 4v` zero-mov 2-round ping-pong = 16 lanes/iter, `vstep = 4 * step`), or nil.
+// local
+func xaBeX64AvxTryHybPp(lHdr any, latch any, plan any, info any, origRev any, freeGs any, forbidSt any, tmp any, cmod any) any {
+	kind := nth(0, latch)
+	cnt := nth(1, latch)
+	step := nth(2, latch)
+	lim := nth(3, latch)
+	tdag := nth(0, plan)
+	ivVecs := nth(1, plan)
+	accRoots := nth(3, plan)
+	ivs := nth(4, plan)
+	u := nth(5, plan)
+	s4 := alWrap((4 * step))
+	ok := alAnd(
+		(u == 4),
+		func() any {
+			return alAnd(
+				(xaListLen(ivs) == 1),
+				func() any {
+					return alAnd(
+						(xaListLen(ivVecs) == 1),
+						func() any {
+							return alAnd(
+								(xaListLen(accRoots) == 1),
+								func() any {
+									return alAnd(
+										(xaBeX64AvxCountIvNodes(tdag, 0, alLen(tdag), 0) == 1),
+										func() any {
+											return alAnd(
+												alEq(alHead(alVecRef(tdag, 0)), alSym("iv")),
+												func() any {
+													return alAnd(
+														(!(alTruthy(nth(6, info)))),
+														func() any {
+															return alAnd(
+																(alLen(tdag) <= 6),
+																func() any {
+																	return alAnd(
+																		(alVecRef(nth(0, info), 0) == 1),
+																		func() any {
+																			return alAnd(
+																				(xaListLen(freeGs) >= 4),
+																				func() any {
+																					return alAnd(
+																						xaBeX64I32Fits((4 * step)),
+																						func() any {
+																							return alOr((!(alEq(kind, alSym("jl-i")))), func() any { return xaBeX64I32Fits((lim - (4 * step))) })
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if (!alTruthy(ok)) {
+		return nil
+	} else {
+		pins := xaBeX64AvxAllocPins(plan, info, 2)
+		if (pins == nil) {
+			return nil
+		} else {
+			s0 := alHead(alHead(ivs))
+			d := alTail(alHead(ivs))
+			ivk := alHead(ivVecs)
+			o0 := nth(1, ivk)
+			o1 := nth(2, ivk)
+			o2 := nth(3, ivk)
+			o3 := nth(4, ivk)
+			a0 := nth(0, alHead(accRoots))
+			rop := nth(1, alHead(accRoots))
+			s1 := nth(0, freeGs)
+			s2 := nth(1, freeGs)
+			s3 := nth(2, freeGs)
+			st8 := nth(3, freeGs)
+			restGs := alTail(alTail(alTail(alTail(freeGs))))
+			needSt := alWrap((3 - xaListLen(restGs)))
+			fb := (forbidSt | xaBeX64AvxRegListMask(freeGs, 0))
+			sr := func() any { if (needSt > 0) { return xaBeX64AvxStashGprs([]any{7, 8, 9, 10, 11, 0, 1, 2, 6}, fb, alVecRef(pins, 12), needSt, nil) }; return []any{nil, alVecRef(pins, 12)} }()
+			stashes := nth(0, sr)
+			fxs := nth(1, sr)
+			pool := xaAppendFast(restGs, xaBeX64AvxIvRegs(stashes, nil))
+			if (xaListLen(pool) < 2) {
+				return nil
+			} else {
+				p0 := nth(0, pool)
+				p1 := nth(1, pool)
+				a1 := func() any { if (xaListLen(pool) >= 3) { return nth(2, pool) }; return -1 }()
+				accB := func() any { if (a1 >= 0) { return a1 }; return a0 }()
+				l0 := xaBeX64AvxEmitScLane(plan, info, s0, true, []any{148, p0, s0, st8, 0, 0}, a0, nil)
+				l1 := xaBeX64AvxEmitScLane(plan, info, s1, true, []any{148, p1, s1, st8, 0, 0}, accB, nil)
+				l2 := xaBeX64AvxEmitScLane(plan, info, s2, true, []any{148, s0, s2, st8, 0, 0}, a0, nil)
+				l3 := xaBeX64AvxEmitScLane(plan, info, s3, true, []any{148, s1, s3, st8, 0, 0}, accB, nil)
+				l4 := xaBeX64AvxEmitScLane(plan, info, s0, true, []any{148, s2, s0, st8, 0, 0}, a0, nil)
+				l5 := xaBeX64AvxEmitScLane(plan, info, s1, true, []any{148, s3, s1, st8, 0, 0}, accB, nil)
+				l6 := xaBeX64AvxEmitScLane(plan, info, p0, true, []any{148, s0, p0, st8, 0, 0}, a0, nil)
+				l7 := xaBeX64AvxEmitScLane(plan, info, p1, true, []any{148, s1, p1, st8, 0, 0}, accB, nil)
+				v0 := xaBeX64AvxEmitS2Dag(
+					plan,
+					info,
+					pins,
+					alVecRef(pins, 8),
+					alVecRef(pins, 7),
+					alVecRef(pins, 10),
+					fxs,
+					nil,
+				)
+				v1 := xaBeX64AvxEmitS2Dag(
+					plan,
+					info,
+					pins,
+					alVecRef(pins, 9),
+					alVecRef(pins, 7),
+					alVecRef(pins, 11),
+					fxs,
+					nil,
+				)
+				if ((l0 == nil) ||
+					(l1 == nil) ||
+					(l2 == nil) ||
+					(l3 == nil) ||
+					(l4 == nil) ||
+					(l5 == nil) ||
+					(l6 == nil) ||
+					(l7 == nil) ||
+					(v0 == nil) ||
+					(v1 == nil)) {
+					return nil
+				} else {
+					al := xaBeX64AvxAllocLbls(2, cmod, nil)
+					ls := alHead(al)
+					cm1 := alTail(al)
+					lHyb := nth(0, ls)
+					lSc := nth(1, ls)
+					p0_2 := xaBeX64AvxEmitGuard(kind, cnt, s4, lim, tmp, lSc, []any{[]any{0, lHdr}})
+					p1_2 := alCons([]any{5, "e", lSc}, alCons([]any{28, tmp, tmp}, alCons([]any{16, tmp, "rt_has_avx2_fma"}, p0_2)))
+					p2 := xaBeX64AvxEmitS2Base(plan, info, pins, 1, tmp, p1_2)
+					p3 := xaBeX64AvxPack2(alVecRef(alVecRef(pins, 8), 0), s0, o0, o1, d, true, tmp, p2)
+					p4 := xaBeX64AvxPack2(alVecRef(alVecRef(pins, 9), 0), s0, o2, o3, d, true, tmp, p3)
+					p5 := xaBeX64AvxEmitAccInits(accRoots, 0, alVecRef(pins, 10), p4)
+					p6 := xaBeX64AvxEmitAccInits(accRoots, 0, alVecRef(pins, 11), p5)
+					p7 := xaBeX64AvxEmitAff(s1, s0, nth(1, o1), nth(2, o1), nth(3, o1), p6)
+					p8 := xaBeX64AvxEmitAff(s2, s0, nth(1, o2), nth(2, o2), nth(3, o2), p7)
+					p9 := xaBeX64AvxEmitAff(s3, s0, nth(1, o3), nth(2, o3), nth(3, o3), p8)
+					p10 := xaBeX64AvxEmitAffAdd(s0, o0, p9)
+					p11 := alCons([]any{23, st8, st8}, xaBeX64AvxEmitAff(st8, nil, nth(1, d), nth(2, d), nth(3, d), p10))
+					p12 := xaBeX64AvxEmitStashes(stashes, p11)
+					p13 := func() any { if (a1 >= 0) { return xaBeX64AvxInitScAcc(a1, rop, p12) }; return p12 }()
+					p14 := xaBeX64AvxEmitBias(kind, cnt, s4, lim, tmp, p13)
+					b0_2 := alCons([]any{0, lHyb}, alCons([]any{191}, p14))
+					b1 := xaBeX64AvxInterleave([]any{l0, l1}, reverse(v0), 2, b0_2)
+					b2 := xaBeX64AvxInterleave([]any{l2, l3}, reverse(v1), 2, b1)
+					b3 := xaBeX64AvxInterleave([]any{l4, l5}, reverse(v0), 2, b2)
+					b4 := xaBeX64AvxInterleave([]any{l6, l7}, reverse(v1), 2, b3)
+					e0 := xaBeX64AvxEmitLatch(kind, cnt, s4, lim, tmp, lHyb, b4)
+					e1 := func() any { if (a1 >= 0) { return alCons(xaBeX64AvxScBin(rop, a0, a1), e0) }; return e0 }()
+					e2 := xaBeX64AvxMergeAccs(accRoots, 0, alVecRef(pins, 10), alVecRef(pins, 11), e1)
+					e3 := xaBeX64AvxHreduceAccs(accRoots, 0, alVecRef(pins, 10), p0, e2)
+					e4 := xaBeX64AvxEmitRestores(stashes, e3)
+					e5 := xaBeX64AvxRecoverScIv(s0, o0, s1, e4)
+					e6 := xaBeX64AvxEmitUnbias(kind, cnt, s4, e5)
+					sc := alCons([]any{0, lSc}, xaBeX64AvxRetargetSc(origRev, lSc))
+					return alCons(xaRevPrepend(e6, sc), cm1)
+				}
+			}
+		}
+	}
+}
+
+// Build Hybrid Mode 2 (`6s + 2v` = 8 lanes/iter, `vstep = 2 * step`, 2 scalar IVs + interleaved SSE2), or nil.
+// local
+func xaBeX64AvxTryHyb6s2v(lHdr any, latch any, plan any, info any, origRev any, freeGs any, forbidSt any, tmp any, cmod any) any {
+	kind := nth(0, latch)
+	cnt := nth(1, latch)
+	step := nth(2, latch)
+	lim := nth(3, latch)
+	tdag := nth(0, plan)
+	ivVecs := nth(1, plan)
+	accRoots := nth(3, plan)
+	ivs := nth(4, plan)
+	u := nth(5, plan)
+	s2 := alWrap((2 * step))
+	step2 := func() any {
+		if ((u == 4) &&
+			(xaListLen(ivs) == 1) &&
+			(xaListLen(ivVecs) == 1) &&
+			(xaListLen(accRoots) == 1) &&
+			(xaBeX64AvxCountIvNodes(tdag, 0, alLen(tdag), 0) == 1)) {
+			ivk := alHead(ivVecs)
+			return xaBeX64AvxStep2(nth(1, ivk), nth(2, ivk), nth(3, ivk), nth(4, ivk), alTail(alHead(ivs)))
+		} else {
+			return nil
+		}
+	}()
+	ok := alAnd(
+		(!(step2 == nil)),
+		func() any {
+			return alAnd(
+				(xaListLen(freeGs) >= 2),
+				func() any {
+					return alAnd(
+						xaBeX64I32Fits((2 * step)),
+						func() any {
+							return alOr((!(alEq(kind, alSym("jl-i")))), func() any { return xaBeX64I32Fits((lim - (2 * step))) })
+						},
+					)
+				},
+			)
+		},
+	)
+	if (!alTruthy(ok)) {
+		return nil
+	} else {
+		pins := xaBeX64AvxAllocPins(plan, info, 1)
+		if (pins == nil) {
+			return nil
+		} else {
+			s0 := alHead(alHead(ivs))
+			d := alTail(alHead(ivs))
+			ivk := alHead(ivVecs)
+			o0 := nth(1, ivk)
+			o1 := nth(2, ivk)
+			o2 := nth(3, ivk)
+			o3 := nth(4, ivk)
+			a0 := nth(0, alHead(accRoots))
+			rop := nth(1, alHead(accRoots))
+			s1 := nth(0, freeGs)
+			st2 := nth(1, freeGs)
+			restGs := alTail(alTail(freeGs))
+			needSt := alWrap((3 - xaListLen(restGs)))
+			fb := (forbidSt | xaBeX64AvxRegListMask(freeGs, 0))
+			sr := func() any { if (needSt > 0) { return xaBeX64AvxStashGprs([]any{10, 8, 9, 11, 0, 1, 2, 6, 7}, fb, alVecRef(pins, 12), needSt, nil) }; return []any{nil, alVecRef(pins, 12)} }()
+			stashes := nth(0, sr)
+			fxs := nth(1, sr)
+			pool := xaAppendFast(restGs, xaBeX64AvxIvRegs(stashes, nil))
+			if (xaListLen(pool) < 2) {
+				return nil
+			} else {
+				scT0 := nth(0, pool)
+				scT1 := nth(1, pool)
+				a1 := func() any { if (xaListLen(pool) >= 3) { return nth(2, pool) }; return -1 }()
+				accB := func() any { if (a1 >= 0) { return a1 }; return a0 }()
+				scFree := []any{scT0, scT1}
+				l0 := xaBeX64AvxEmitScLane(plan, info, s0, nil, []any{23, s0, st2}, a0, scFree)
+				l1 := xaBeX64AvxEmitScLane(plan, info, s1, nil, []any{23, s1, st2}, accB, scFree)
+				l2 := xaBeX64AvxEmitScLane(plan, info, s0, nil, []any{23, s0, st2}, a0, scFree)
+				l3 := xaBeX64AvxEmitScLane(plan, info, s1, nil, []any{23, s1, st2}, accB, scFree)
+				l4 := xaBeX64AvxEmitScLane(plan, info, s0, nil, []any{148, s0, s0, st2, 1, 0}, a0, scFree)
+				l5 := xaBeX64AvxEmitScLane(plan, info, s1, nil, []any{148, s1, s1, st2, 1, 0}, accB, scFree)
+				v0 := xaBeX64AvxEmitS2Dag(
+					plan,
+					info,
+					pins,
+					alVecRef(pins, 8),
+					alVecRef(pins, 7),
+					alVecRef(pins, 10),
+					fxs,
+					nil,
+				)
+				if ((l0 == nil) ||
+					(l1 == nil) ||
+					(l2 == nil) ||
+					(l3 == nil) ||
+					(l4 == nil) ||
+					(l5 == nil) ||
+					(v0 == nil)) {
+					return nil
+				} else {
+					al := xaBeX64AvxAllocLbls(2, cmod, nil)
+					ls := alHead(al)
+					cm1 := alTail(al)
+					lHyb := nth(0, ls)
+					lSc := nth(1, ls)
+					p0_2 := xaBeX64AvxEmitGuard(kind, cnt, s2, lim, tmp, lSc, []any{[]any{0, lHdr}})
+					p1_2 := alCons([]any{5, "e", lSc}, alCons([]any{28, tmp, tmp}, alCons([]any{16, tmp, "rt_has_avx2_fma"}, p0_2)))
+					p2 := xaBeX64AvxEmitS2Base(plan, info, pins, 1, tmp, p1_2)
+					p3 := xaBeX64AvxPack2(alVecRef(alVecRef(pins, 8), 0), s0, o2, o3, d, true, tmp, p2)
+					p4 := xaBeX64AvxEmitAccInits(accRoots, 0, alVecRef(pins, 10), p3)
+					p5 := xaBeX64AvxEmitAff(s1, s0, nth(1, o1), nth(2, o1), nth(3, o1), p4)
+					p6 := xaBeX64AvxEmitAffAdd(s0, o0, p5)
+					p7 := xaBeX64AvxEmitAff(st2, nil, nth(1, step2), nth(2, step2), nth(3, step2), p6)
+					p8 := xaBeX64AvxEmitStashes(stashes, p7)
+					p9 := func() any { if (a1 >= 0) { return xaBeX64AvxInitScAcc(a1, rop, p8) }; return p8 }()
+					p10 := xaBeX64AvxEmitBias(kind, cnt, s2, lim, tmp, p9)
+					b0_2 := alCons([]any{0, lHyb}, alCons([]any{191}, p10))
+					b1 := xaBeX64AvxInterleave([]any{l0, l1, l2, l3, l4, l5}, reverse(v0), 6, b0_2)
+					e0 := xaBeX64AvxEmitLatch(kind, cnt, s2, lim, tmp, lHyb, b1)
+					e1 := func() any { if (a1 >= 0) { return alCons(xaBeX64AvxScBin(rop, a0, a1), e0) }; return e0 }()
+					e2 := xaBeX64AvxHreduceAccs(accRoots, 0, alVecRef(pins, 10), scT0, e1)
+					e3 := xaBeX64AvxEmitRestores(stashes, e2)
+					e4 := xaBeX64AvxRecoverScIv(s0, o0, s1, e3)
+					e5 := xaBeX64AvxEmitUnbias(kind, cnt, s2, e4)
+					sc := alCons([]any{0, lSc}, xaBeX64AvxRetargetSc(origRev, lSc))
+					return alCons(xaRevPrepend(e5, sc), cm1)
+				}
+			}
+		}
+	}
+}
+
+// Pack initial 2-lane SSE2 IV vectors for Pure SSE2 mode (`nv = 2`: `[o0,o1]` and `[o2,o3]`; `nv = 1`: `[o0,o1]`).
+// local
+func xaBeX64AvxPackPureIvs(ivVecs any, i any, iv0Xs any, iv1Xs any, nv int64, tmp any, acc any) any {
+	if (ivVecs == nil) {
+		return acc
+	} else {
+		ivk := alHead(ivVecs)
+		r := nth(0, ivk)
+		a1 := xaBeX64AvxPack2(alVecRef(iv0Xs, i), r, nth(1, ivk), nth(2, ivk), nil, nil, tmp, acc)
+		a2 := func() any { if (nv == 2) { return xaBeX64AvxPack2(alVecRef(iv1Xs, i), r, nth(3, ivk), nth(4, ivk), nil, nil, tmp, a1) }; return a1 }()
+		return xaBeX64AvxPackPureIvs(alTail(ivVecs), alWrap((i + 1)), iv0Xs, iv1Xs, nv, tmp, a2)
+	}
+}
+
+// Build Pure SSE2 fallback mode (multi-IV / multi-acc / `U=1,2` / tight GPRs, mul-free when `U=4`), or nil.
+// local
+func xaBeX64AvxTryPureS2(lHdr any, latch any, plan any, info any, origRev any, tmp any, cmod any) any {
+	kind := nth(0, latch)
+	cnt := nth(1, latch)
+	step := nth(2, latch)
+	lim := nth(3, latch)
+	u := nth(5, plan)
+	nv := func() any { if (u == 4) { return 2 }; return 1 }()
+	mult := func() any {
+		__xar_case_k := u
+		switch __xar_case_k {
+		case 4:
+			return 1
+		case 2:
+			return 1
+		default:
+			return 2
+		}
+	}()
+	doub := func() any { if (u == 1) { return 1 }; return 0 }()
+	vstep := alWrap((mult * step))
+	limOk := alOr((!(alEq(kind, alSym("jl-i")))), func() any { return xaBeX64I32Fits((lim - vstep)) })
+	if ((!alTruthy(limOk)) || ((u == 4) && alTruthy(nth(6, info)))) {
+		return nil
+	} else {
+		pins := xaBeX64AvxAllocPins(plan, info, nv)
+		if (pins == nil) {
+			return nil
+		} else {
+			fxs := alVecRef(pins, 12)
+			b0 := xaBeX64AvxEmitS2Dag(
+				plan,
+				info,
+				pins,
+				alVecRef(pins, 8),
+				alVecRef(pins, 7),
+				alVecRef(pins, 10),
+				fxs,
+				nil,
+			)
+			b1_2 := func() any {
+				if ((b0 == nil) || (nv == 1)) {
+					return b0
+				} else {
+					return xaBeX64AvxEmitS2Dag(
+						plan,
+						info,
+						pins,
+						alVecRef(pins, 9),
+						alVecRef(pins, 7),
+						alVecRef(pins, 11),
+						fxs,
+						b0,
+					)
+				}
+			}()
+			if (b1_2 == nil) {
+				return nil
+			} else {
+				al := xaBeX64AvxAllocLbls(2, cmod, nil)
+				ls := alHead(al)
+				cm1 := alTail(al)
+				lVec := nth(0, ls)
+				lSc := nth(1, ls)
+				a0 := xaBeX64AvxEmitGuard(kind, cnt, vstep, lim, tmp, lSc, []any{[]any{0, lHdr}})
+				a1 := alCons([]any{5, "e", lSc}, alCons([]any{28, tmp, tmp}, alCons([]any{16, tmp, "rt_has_avx2_fma"}, a0)))
+				a2 := xaBeX64AvxEmitS2Base(plan, info, pins, doub, tmp, a1)
+				a3 := xaBeX64AvxPackPureIvs(nth(1, plan), 0, alVecRef(pins, 8), alVecRef(pins, 9), nv, tmp, a2)
+				a4 := xaBeX64AvxEmitAccInits(nth(3, plan), 0, alVecRef(pins, 10), a3)
+				a5 := func() any { if (nv == 2) { return xaBeX64AvxEmitAccInits(nth(3, plan), 0, alVecRef(pins, 11), a4) }; return a4 }()
+				a6 := xaBeX64AvxEmitBias(kind, cnt, vstep, lim, tmp, a5)
+				a7 := xaAppendFast(b1_2, alCons([]any{0, lVec}, alCons([]any{191}, a6)))
+				a8 := xaBeX64AvxEmitLatch(kind, cnt, vstep, lim, tmp, lVec, a7)
+				a9 := func() any { if (nv == 2) { return xaBeX64AvxMergeAccs(nth(3, plan), 0, alVecRef(pins, 10), alVecRef(pins, 11), a8) }; return a8 }()
+				a10 := xaBeX64AvxHreduceAccs(nth(3, plan), 0, alVecRef(pins, 10), tmp, a9)
+				a11 := xaBeX64AvxRecoverIvs(nth(4, plan), nth(1, plan), alVecRef(pins, 8), tmp, a10)
+				a12 := xaBeX64AvxEmitUnbias(kind, cnt, vstep, a11)
+				sc := alCons([]any{0, lSc}, xaBeX64AvxRetargetSc(origRev, lSc))
+				return alCons(xaRevPrepend(a12, sc), cm1)
+			}
+		}
+	}
+}
+
+// Build guarded Hybrid Scalar+SSE2 or Pure SSE2 loop IR for one analyzed loop using 100% first-class opcodes 0..248.
+// local
+func xaBeX64AvxBuildLoop(lHdr any, latch any, plan any, origRev any, entryLive any, exitLive any, cmod any) any {
+	kind := nth(0, latch)
+	cnt := nth(1, latch)
+	lim := nth(3, latch)
+	copyR := nth(5, latch)
+	defM := nth(6, plan)
+	useM := nth(7, plan)
+	tdag := nth(0, plan)
+	nt := alLen(tdag)
+	ni := xaListLen(nth(1, plan))
+	busyAll := (48 | (entryLive | (exitLive | (defM | (useM | (alWrap(alShl(1, cnt)) | (func() any { if alEq(kind, alSym("jl-r")) { return alWrap(alShl(1, lim)) }; return 0 }() | func() any { if (copyR >= 0) { return alWrap(alShl(1, copyR)) }; return 0 }())))))))
+	tmpCands := xaBeX64AvxFreeGprs(busyAll, []any{11, 10, 0, 1, 2, 6, 7, 8, 9}, nil)
+	tmp := func() any { if (tmpCands == nil) { return -1 }; return alHead(tmpCands) }()
+	if ((tmp < 0) || (!((entryLive & 65536) == 0)) || (!((exitLive & 65536) == 0))) {
+		return nil
+	} else {
+		i0 := xaBeX64AvxDagInfoLoop(
+			tdag,
+			0,
+			nt,
+			i64VecMake(nt, 0),
+			i64VecMake(ni, 0),
+			[]any{nil, nil, nil, nil, nil},
+			map[any]any{},
+			nil,
+			map[any]any{},
+		)
+		u1 := xaBeX64AvxDagAddRoots(nth(3, plan), nth(0, i0))
+		info := []any{
+			u1,
+			xaBeX64AvxDagSumIvs(tdag, 0, nt, u1, nth(1, i0)),
+			nth(2, i0),
+			nth(3, i0),
+			nth(4, i0),
+			nth(5, i0),
+			nth(6, i0),
+			nth(7, i0),
+			nth(8, i0),
+		}
+		invRm := xaBeX64AvxInvRegMask(nth(2, plan), 0)
+		keepTmp := func() any { if (alEq(kind, alSym("jl-r")) || alEq(kind, alSym("jl-m"))) { return alWrap(alShl(1, tmp)) }; return 0 }()
+		liveHyb := (48 | (entryLive | (exitLive | (invRm | (keepTmp | (alWrap(alShl(1, cnt)) | (func() any { if alEq(kind, alSym("jl-r")) { return alWrap(alShl(1, lim)) }; return 0 }() | func() any { if (copyR >= 0) { return alWrap(alShl(1, copyR)) }; return 0 }())))))))
+		freeGs := xaBeX64AvxFreeGprs(liveHyb, []any{2, 11, 6, 7, 9, 10, 0, 1, 8}, nil)
+		forbidSt := (61496 | ((exitLive & 65535) | (invRm | (keepTmp | (alWrap(alShl(1, cnt)) | (func() any { if alEq(kind, alSym("jl-r")) { return alWrap(alShl(1, lim)) }; return 0 }() | (func() any { if (copyR >= 0) { return alWrap(alShl(1, copyR)) }; return 0 }() | (func() any { if pairp(nth(4, plan)) { return alWrap(alShl(1, alHead(alHead(nth(4, plan))))) }; return 0 }() | func() any { if pairp(nth(3, plan)) { return alWrap(alShl(1, nth(0, alHead(nth(3, plan))))) }; return 0 }()))))))))
+		r1 := xaBeX64AvxTryHybPp(lHdr, latch, plan, info, origRev, freeGs, forbidSt, tmp, cmod)
+		if (!(r1 == nil)) {
+			return r1
+		} else {
+			r2 := xaBeX64AvxTryHyb6s2v(lHdr, latch, plan, info, origRev, freeGs, forbidSt, tmp, cmod)
+			if (!(r2 == nil)) {
+				return r2
+			} else {
+				return xaBeX64AvxTryPureS2(lHdr, latch, plan, info, origRev, tmp, cmod)
+			}
+		}
+	}
+}
+
+// Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
+// local
+func xaBeX64AvxExitLive(revBody any, live any, lHdr any, lblToBid any, liveInM any, retMask any) any {
+	if (revBody == nil) {
+		return -1
+	} else {
+		ins := alHead(revBody)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), lHdr)) {
+			return live
+		} else {
+			return xaBeX64AvxExitLive(
+				alTail(revBody),
+				xaBeX64LvStep(ins, live, lblToBid, liveInM, nil, retMask),
+				lHdr,
+				lblToBid,
+				liveInM,
+				retMask,
+			)
+		}
+	}
+}
+
+// Collect instructions of a single-block loop starting right after `(0 l-hdr)` up to `(5/6 cc l-hdr)`.
+// Returns `(cons rev-loop-insts-incl-jcc rest-after-jcc)` or nil if another label/branch/call occurs first.
+// local
+func xaBeX64AvxCollectLoop(xs any, lHdr any, n any, acc any) any {
+	if ((xs == nil) || (n > 160)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), lHdr)) {
+			return alCons(alCons(ins, acc), alTail(xs))
+		} else if ((op == 0) ||
+			(op == 5) ||
+			(op == 6) ||
+			(op == 7) ||
+			(op == 8) ||
+			(op == 9) ||
+			(op == 21) ||
+			(op == 59) ||
+			(op == 60)) {
+			return nil
+		} else {
+			return xaBeX64AvxCollectLoop(alTail(xs), lHdr, alWrap((n + 1)), alCons(ins, acc))
+		}
+	}
+}
+
+// Walk IR `xs`, rewriting eligible single-block counted loops (up to `budget` loops per function).
+// local
+func xaBeX64AvxRewriteIr(xs any, prevLblP any, blks any, nb any, lblToBid any, liveInM any, retMask any, cmod any, budget int64, chg any, acc any) any {
+	if (xs == nil) {
+		return []any{reverse(acc), cmod, chg}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if ((op == 0) &&
+			(budget > 0) &&
+			(!alTruthy(prevLblP)) &&
+			numberp(nth(1, ins)) &&
+			(!(pairp(r1) && (alHead(alHead(r1)) == 0)))) {
+			lh := nth(1, ins)
+			col := xaBeX64AvxCollectLoop(r1, lh, 0, nil)
+			bid := func() any { if (col == nil) { return nil }; return alGet(lblToBid, lh) }()
+			if ((col == nil) || (bid == nil)) {
+				return xaBeX64AvxRewriteIr(
+					r1,
+					true,
+					blks,
+					nb,
+					lblToBid,
+					liveInM,
+					retMask,
+					cmod,
+					budget,
+					chg,
+					alCons(ins, acc),
+				)
+			} else {
+				origRev := alHead(col)
+				afterJcc := alTail(col)
+				blk := alVecRef(blks, bid)
+				nxtB := alWrap((bid + 1))
+				ftRaw := func() any { if (alTruthy(alVecRef(blk, 3)) && (nxtB < nb)) { return xaBeX64LvGet(liveInM, nxtB) }; return nil }()
+				ftLive := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
+				entRaw := xaBeX64LvGet(liveInM, bid)
+				entryLive := func() any { if (entRaw == nil) { return 131071 }; return entRaw }()
+				exitLive := xaBeX64AvxExitLive(alVecRef(blk, 2), ftLive, lh, lblToBid, liveInM, retMask)
+				latch := func() any { if (exitLive < 0) { return nil }; return xaBeX64AvxMatchLatch(alTail(origRev), alHead(origRev)) }()
+				plan := func() any { if (latch == nil) { return nil }; return xaBeX64AvxAnalyze(latch, exitLive) }()
+				built := func() any { if (plan == nil) { return nil }; return xaBeX64AvxBuildLoop(lh, latch, plan, origRev, entryLive, exitLive, cmod) }()
+				if (built == nil) {
+					return xaBeX64AvxRewriteIr(
+						r1,
+						true,
+						blks,
+						nb,
+						lblToBid,
+						liveInM,
+						retMask,
+						cmod,
+						budget,
+						chg,
+						alCons(ins, acc),
+					)
+				} else {
+					return xaBeX64AvxRewriteIr(
+						afterJcc,
+						nil,
+						blks,
+						nb,
+						lblToBid,
+						liveInM,
+						retMask,
+						alTail(built),
+						alWrap((budget - 1)),
+						true,
+						xaRevPrepend(alHead(built), acc),
+					)
+				}
+			}
+		} else {
+			return xaBeX64AvxRewriteIr(
+				r1,
+				(op == 0),
+				blks,
+				nb,
+				lblToBid,
+				liveInM,
+				retMask,
+				cmod,
+				budget,
+				chg,
+				alCons(ins, acc),
+			)
+		}
+	}
+}
+
+// General-purpose x86-64 Hybrid Scalar + SSE2/SSSE3 counted-loop auto-vectorizer over `(cons ir cmod)`.
+// Vectorizes pure 64-bit integer affine-IV + associative-reduction loops behind `rt_has_avx2_fma` using first-class MIR opcodes.
+func xaBeX64Avx2VecWrap(pair any, airFn any, fr any) any {
+	ir := alHead(pair)
+	cmod := alTail(pair)
+	if (!(alTruthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) {
+		return pair
+	} else {
+		refM := xaBeX64CollectRefLbls(ir, map[any]any{})
+		mvRetP := (xaBeX64RetGprCount(xaAirFnRets(airFn), 0) >= 2)
+		sp := xaBeX64LvSplit(ir, refM, nil, 0, nil, nil, nil, mvRetP, nil, map[any]any{})
+		blksRaw := nth(0, sp)
+		lblToBid := nth(1, sp)
+		retMask := func() any { if alTruthy(nth(2, sp)) { return 61759 }; return 61497 }()
+		if (blksRaw == nil) {
+			return pair
+		} else {
+			blks := xaBeX64LvPrepBlks(blksRaw, lblToBid, nil, retMask, nil)
+			nb := alLen(blks)
+			liveInM := xaBeX64LvSolve(blks, nb)
+			if (liveInM == nil) {
+				return pair
+			} else {
+				rw := xaBeX64AvxRewriteIr(ir, nil, blks, nb, lblToBid, liveInM, retMask, cmod, 4, nil, nil)
+				if alTruthy(nth(2, rw)) {
+					return alCons(nth(0, rw), nth(1, rw))
+				} else {
+					return pair
+				}
+			}
+		}
 	}
 }
 

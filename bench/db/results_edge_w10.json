@@ -26,82 +26,124 @@
     },
     "node": {
       "runtime": "node v24.19.0",
+      "alien_gc_size_bytes": 16777216,
       "insert_methodology": {
-        "build_10k_js_batch_ms": "JS pack plus one Wasm bulk load and secondary index build; no column projection.",
-        "build_10k_in_wasm_staged_ms": "One host call: generate and stage 10k rows in Wasm, then commit the snapshot, indexes and balance ColSegment.",
-        "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm.",
+        "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+        "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+        "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+        "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
         "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
       },
       "dataset": {
         "rows": 10000,
         "pk_lookups": 50000,
         "idx_lookups": 10000,
+        "short_idx_lookups": 5000,
+        "large_aggregate_rows": 50000,
         "sum_reps": 50,
         "sum_thresh": 50000,
-        "runs_median": 5
+        "runs_median": 9
       },
       "checksums": {
         "pk_50k": "2499175000",
         "bnd_10k": "499835000",
         "idx_10k": "999670000",
+        "idx_5k": "499835000",
         "sum_ge": "374807471",
+        "sum_ge_50k_rows": "1874699941",
         "reactive_10k": "9576244"
       },
       "aliendb_aql_wasm32": {
-        "wasm_raw_bytes": 465965,
-        "wasm_gzip_bytes": 194399,
-        "cold_start_ms": 4.315,
-        "build_10k_ms": 17.089,
-        "build_10k_js_batch_ms": 17.089,
-        "build_10k_in_wasm_ms": 9.175,
-        "build_10k_single_row_ms": 90.333,
-        "build_10k_in_wasm_staged_ms": 15.264,
+        "wasm_raw_bytes": 217688,
+        "wasm_gzip_bytes": 84170,
+        "cold_start_ms": 2.997,
+        "build_10k_ms": 13.403,
+        "build_10k_js_batch_ms": 13.403,
+        "packed_10k_samples_ms": [
+          15.623,
+          17.632,
+          14.198,
+          12.908,
+          13.95,
+          11.768,
+          13.403,
+          12.617,
+          13.124
+        ],
+        "build_10k_in_wasm_ms": 15.416,
+        "build_10k_single_row_ms": 157.683,
+        "build_10k_in_wasm_staged_ms": 18.95,
         "js_glue_raw_bytes": 0,
         "js_glue_gzip_bytes": 0,
-        "total_raw_bytes": 465965,
-        "total_gzip_bytes": 194399,
-        "pk_50k_in_wasm_batch_ms": 9.869,
-        "pk_50k_js_wasm_boundary_ms": 6.278,
-        "pk_50k_projected_per_call_ms": 16.147,
-        "pk_50k_stateless_e2e_ms": 22.092,
-        "idx_10k_in_wasm_batch_ms": 24.179,
-        "idx_10k_js_wasm_boundary_ms": 1.319,
-        "idx_10k_projected_per_call_ms": 25.498,
-        "idx_10k_stateless_e2e_ms": 42.994,
-        "sum_ge_50x_in_wasm_batch_ms": 2.662,
-        "sum_ge_50x_stateless_e2e_ms": 19.311,
+        "total_raw_bytes": 217688,
+        "total_gzip_bytes": 84170,
+        "pk_50k_in_wasm_batch_ms": 11.303,
+        "pk_50k_js_wasm_boundary_ms": 6.026,
+        "pk_50k_projected_per_call_ms": 17.329,
+        "pk_50k_stateless_e2e_ms": 19.318,
+        "idx_10k_in_wasm_batch_ms": 16.067,
+        "idx_10k_js_wasm_boundary_ms": 1.246,
+        "idx_10k_projected_per_call_ms": 17.313,
+        "idx_10k_stateless_e2e_ms": 29.887,
+        "idx_5k_stateless_e2e_ms": 25.378,
+        "sum_50k_rows_stateless_e2e_ms": 1.186,
+        "sum_50k_rows_marginal_ms": 0.122,
+        "sum_ge_50x_in_wasm_batch_ms": 1.231,
+        "sum_ge_50x_stateless_e2e_ms": 1.638,
         "multimodal": {
-          "hnsw_1k_64d_build_ms": 1034.913,
-          "hnsw_1k_64d_50q_ms": 37.61,
-          "hnsw_1k_64d_total_ms": 1072.523,
+          "hnsw_1k_64d_build_ms": 367.971,
+          "hnsw_1k_64d_50q_ms": 0.516,
+          "hnsw_1k_64d_total_ms": 368.486,
           "hnsw_50q_checksum": "24881",
           "hnsw_recall_at_10_bps": 9940,
           "hnsw_recall_at_10_pct": 99.4,
-          "fts_2k_build_ms": 3.213,
-          "fts_2k_200q_ms": 4.976,
-          "fts_2k_total_ms": 8.189,
+          "fts_2k_build_ms": 2.516,
+          "fts_2k_200q_ms": 4.292,
+          "fts_2k_total_ms": 6.808,
           "fts_200q_checksum": "13380",
           "fts_ground_truth_verified": true,
-          "reactive_10k_ticks_ms": 10.195,
+          "reactive_10k_ticks_ms": 9.898,
           "reactive_verified_sum": "9576244"
         }
       },
       "aliendb_lite_wasm32": {
-        "wasm_raw_bytes": 292552,
-        "wasm_gzip_bytes": 121388,
-        "cold_start_ms": 2.7,
-        "build_10k_ms": 14.28,
-        "build_10k_js_batch_ms": 14.28,
-        "build_10k_in_wasm_ms": 9.804,
-        "build_10k_single_row_ms": 80.248,
-        "build_10k_in_wasm_staged_ms": 13.968
+        "wasm_raw_bytes": 82801,
+        "wasm_gzip_bytes": 32967,
+        "cold_start_ms": 2.578,
+        "build_10k_ms": 9.399,
+        "build_10k_js_batch_ms": 9.399,
+        "packed_10k_samples_ms": [
+          10.047,
+          9.525,
+          9.29,
+          9.185,
+          9.399,
+          9.22,
+          9.502,
+          9.259,
+          9.402
+        ],
+        "build_10k_in_wasm_ms": 12.995,
+        "build_10k_single_row_ms": 114.749,
+        "build_10k_in_wasm_staged_ms": 14.207
       },
       "aliendb_host_rows_wasm32": {
-        "wasm_raw_bytes": 249549,
-        "wasm_gzip_bytes": 105014,
-        "insert_10k_js_per_row_transaction_ms": 13.509,
-        "stage_10k_js_per_row_ms": 2.071,
-        "bulk_commit_10k_ms": 11.589
+        "wasm_raw_bytes": 73818,
+        "wasm_gzip_bytes": 29935,
+        "insert_10k_js_per_row_transaction_ms": 11.714,
+        "stage_10k_js_per_row_ms": 2.433,
+        "bulk_commit_10k_ms": 9.407,
+        "transaction_10k_samples_ms": [
+          16.266,
+          12.15,
+          12.659,
+          10.493,
+          13.288,
+          11.714,
+          10.724,
+          10.113,
+          11.513
+        ]
       },
       "sql_js": {
         "wasm_raw_bytes": 688280,
@@ -110,106 +152,183 @@
         "js_glue_gzip_bytes": 22446,
         "total_raw_bytes": 751972,
         "total_gzip_bytes": 360275,
-        "cold_start_ms": 12.641,
-        "build_10k_ms": 10.398,
-        "insert_10k_js_per_row_transaction_ms": 12.824,
-        "pk_50k_ms": 473.24,
-        "idx_10k_ms": 104.053,
-        "sum_ge_50x_ms": 25.681
+        "cold_start_ms": 13.09,
+        "build_10k_ms": 11.408,
+        "build_10k_samples_ms": [
+          16.693,
+          12.347,
+          11.283,
+          11.693,
+          11.657,
+          11.135,
+          10.784,
+          11.408,
+          10.529
+        ],
+        "insert_10k_js_per_row_transaction_ms": 16.247,
+        "pk_50k_ms": 595.203,
+        "idx_10k_ms": 127.329,
+        "idx_5k_ms": 64.666,
+        "sum_ge_50x_ms": 34.111,
+        "sum_50k_rows_ms": 3.373
+      },
+      "sweep_medians_ms": {
+        "packed_10k": [
+          13.403,
+          11.408
+        ],
+        "staged_10k_host_calls": [
+          11.714,
+          16.247
+        ],
+        "pk_50k_stateless": [
+          19.318,
+          595.203
+        ],
+        "secondary_5k_stateless": [
+          25.378,
+          64.666
+        ],
+        "aggregate_50k_rows_excluding_build": [
+          0.122,
+          3.373
+        ]
       },
       "ratios": {
-        "insert_10k_js_per_row_transaction_speedup": 0.95,
-        "gzip_total_size_ratio_sqljs_over_aliendb": 1.85,
-        "cold_start_speedup": 2.93,
-        "build_10k_speedup": 0.61,
-        "build_10k_js_batch_speedup": 0.61,
-        "build_10k_in_wasm_speedup": 1.13,
-        "build_10k_single_row_speedup": 0.12,
-        "pk_50k_in_wasm_batch_speedup": 47.95,
-        "pk_50k_projected_per_call_speedup": 29.31,
-        "idx_10k_in_wasm_batch_speedup": 4.3,
-        "idx_10k_projected_per_call_speedup": 4.08,
-        "sum_ge_50x_in_wasm_batch_speedup": 9.65
+        "insert_10k_js_per_row_transaction_speedup": 1.39,
+        "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+        "cold_start_speedup": 4.37,
+        "build_10k_speedup": 0.85,
+        "build_10k_js_batch_speedup": 0.85,
+        "build_10k_in_wasm_speedup": 0.74,
+        "build_10k_single_row_speedup": 0.07,
+        "pk_50k_in_wasm_batch_speedup": 52.66,
+        "pk_50k_projected_per_call_speedup": 34.35,
+        "idx_10k_in_wasm_batch_speedup": 7.92,
+        "idx_10k_projected_per_call_speedup": 7.35,
+        "sum_ge_50x_in_wasm_batch_speedup": 27.71
       }
     },
     "bun": {
       "runtime": "bun 1.3.11",
+      "alien_gc_size_bytes": 16777216,
       "insert_methodology": {
-        "build_10k_js_batch_ms": "JS pack plus one Wasm bulk load and secondary index build; no column projection.",
-        "build_10k_in_wasm_staged_ms": "One host call: generate and stage 10k rows in Wasm, then commit the snapshot, indexes and balance ColSegment.",
-        "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm.",
+        "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+        "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+        "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+        "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
         "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
       },
       "dataset": {
         "rows": 10000,
         "pk_lookups": 50000,
         "idx_lookups": 10000,
+        "short_idx_lookups": 5000,
+        "large_aggregate_rows": 50000,
         "sum_reps": 50,
         "sum_thresh": 50000,
-        "runs_median": 5
+        "runs_median": 9
       },
       "checksums": {
         "pk_50k": "2499175000",
         "bnd_10k": "499835000",
         "idx_10k": "999670000",
+        "idx_5k": "499835000",
         "sum_ge": "374807471",
+        "sum_ge_50k_rows": "1874699941",
         "reactive_10k": "9576244"
       },
       "aliendb_aql_wasm32": {
-        "wasm_raw_bytes": 465965,
-        "wasm_gzip_bytes": 194326,
-        "cold_start_ms": 34.029,
-        "build_10k_ms": 16.89,
-        "build_10k_js_batch_ms": 16.89,
-        "build_10k_in_wasm_ms": 15.581,
-        "build_10k_single_row_ms": 98.459,
-        "build_10k_in_wasm_staged_ms": 17.743,
+        "wasm_raw_bytes": 217688,
+        "wasm_gzip_bytes": 84133,
+        "cold_start_ms": 33.937,
+        "build_10k_ms": 10.48,
+        "build_10k_js_batch_ms": 10.48,
+        "packed_10k_samples_ms": [
+          13.635,
+          13.39,
+          9.814,
+          9.115,
+          10.73,
+          8.907,
+          10.48,
+          12.902,
+          9.631
+        ],
+        "build_10k_in_wasm_ms": 16.616,
+        "build_10k_single_row_ms": 138.179,
+        "build_10k_in_wasm_staged_ms": 18.326,
         "js_glue_raw_bytes": 0,
         "js_glue_gzip_bytes": 0,
-        "total_raw_bytes": 465965,
-        "total_gzip_bytes": 194326,
-        "pk_50k_in_wasm_batch_ms": 13.935,
-        "pk_50k_js_wasm_boundary_ms": 4.063,
-        "pk_50k_projected_per_call_ms": 17.998,
-        "pk_50k_stateless_e2e_ms": 27.055,
-        "idx_10k_in_wasm_batch_ms": 29.511,
-        "idx_10k_js_wasm_boundary_ms": 0.825,
-        "idx_10k_projected_per_call_ms": 30.336,
-        "idx_10k_stateless_e2e_ms": 48.182,
-        "sum_ge_50x_in_wasm_batch_ms": 2.769,
-        "sum_ge_50x_stateless_e2e_ms": 15.996,
+        "total_raw_bytes": 217688,
+        "total_gzip_bytes": 84133,
+        "pk_50k_in_wasm_batch_ms": 8.42,
+        "pk_50k_js_wasm_boundary_ms": 6.596,
+        "pk_50k_projected_per_call_ms": 15.016,
+        "pk_50k_stateless_e2e_ms": 20.278,
+        "idx_10k_in_wasm_batch_ms": 20.141,
+        "idx_10k_js_wasm_boundary_ms": 1.384,
+        "idx_10k_projected_per_call_ms": 21.526,
+        "idx_10k_stateless_e2e_ms": 30.596,
+        "idx_5k_stateless_e2e_ms": 24.198,
+        "sum_50k_rows_stateless_e2e_ms": 1.417,
+        "sum_50k_rows_marginal_ms": 0.12,
+        "sum_ge_50x_in_wasm_batch_ms": 1.123,
+        "sum_ge_50x_stateless_e2e_ms": 1.905,
         "multimodal": {
-          "hnsw_1k_64d_build_ms": 996.779,
-          "hnsw_1k_64d_50q_ms": 22.169,
-          "hnsw_1k_64d_total_ms": 1018.948,
+          "hnsw_1k_64d_build_ms": 470.46,
+          "hnsw_1k_64d_50q_ms": 16.47,
+          "hnsw_1k_64d_total_ms": 486.931,
           "hnsw_50q_checksum": "24881",
           "hnsw_recall_at_10_bps": 9940,
           "hnsw_recall_at_10_pct": 99.4,
-          "fts_2k_build_ms": 2.288,
-          "fts_2k_200q_ms": 4.585,
-          "fts_2k_total_ms": 6.873,
+          "fts_2k_build_ms": 5.15,
+          "fts_2k_200q_ms": 5.066,
+          "fts_2k_total_ms": 10.216,
           "fts_200q_checksum": "13380",
           "fts_ground_truth_verified": true,
-          "reactive_10k_ticks_ms": 12.199,
+          "reactive_10k_ticks_ms": 9.605,
           "reactive_verified_sum": "9576244"
         }
       },
       "aliendb_lite_wasm32": {
-        "wasm_raw_bytes": 292552,
-        "wasm_gzip_bytes": 121350,
-        "cold_start_ms": 28.87,
-        "build_10k_ms": 14.22,
-        "build_10k_js_batch_ms": 14.22,
-        "build_10k_in_wasm_ms": 12.345,
-        "build_10k_single_row_ms": 89.867,
-        "build_10k_in_wasm_staged_ms": 17.181
+        "wasm_raw_bytes": 82801,
+        "wasm_gzip_bytes": 32958,
+        "cold_start_ms": 30.462,
+        "build_10k_ms": 8.544,
+        "build_10k_js_batch_ms": 8.544,
+        "packed_10k_samples_ms": [
+          8.834,
+          7.996,
+          10.105,
+          8.271,
+          9.322,
+          8.189,
+          8.544,
+          12.423,
+          8.264
+        ],
+        "build_10k_in_wasm_ms": 12.399,
+        "build_10k_single_row_ms": 120.967,
+        "build_10k_in_wasm_staged_ms": 12.987
       },
       "aliendb_host_rows_wasm32": {
-        "wasm_raw_bytes": 249549,
-        "wasm_gzip_bytes": 104995,
-        "insert_10k_js_per_row_transaction_ms": 14.198,
-        "stage_10k_js_per_row_ms": 1.536,
-        "bulk_commit_10k_ms": 12.595
+        "wasm_raw_bytes": 73818,
+        "wasm_gzip_bytes": 29921,
+        "insert_10k_js_per_row_transaction_ms": 9.132,
+        "stage_10k_js_per_row_ms": 1.147,
+        "bulk_commit_10k_ms": 7.741,
+        "transaction_10k_samples_ms": [
+          10.424,
+          10.135,
+          9.132,
+          8.888,
+          9.263,
+          9.513,
+          8.646,
+          8.038,
+          7.78
+        ]
       },
       "sql_js": {
         "wasm_raw_bytes": 688280,
@@ -218,29 +337,64 @@
         "js_glue_gzip_bytes": 22446,
         "total_raw_bytes": 751972,
         "total_gzip_bytes": 360102,
-        "cold_start_ms": 54.83,
-        "build_10k_ms": 18.93,
-        "insert_10k_js_per_row_transaction_ms": 16.265,
-        "pk_50k_ms": 770.069,
-        "idx_10k_ms": 158.371,
-        "sum_ge_50x_ms": 28.375
+        "cold_start_ms": 49.922,
+        "build_10k_ms": 13.752,
+        "build_10k_samples_ms": [
+          19.272,
+          15.923,
+          14.597,
+          13.752,
+          11.834,
+          11.975,
+          11.976,
+          12.599,
+          14.133
+        ],
+        "insert_10k_js_per_row_transaction_ms": 18.662,
+        "pk_50k_ms": 868.751,
+        "idx_10k_ms": 195.72,
+        "idx_5k_ms": 93.171,
+        "sum_ge_50x_ms": 34.48,
+        "sum_50k_rows_ms": 3.39
+      },
+      "sweep_medians_ms": {
+        "packed_10k": [
+          10.48,
+          13.752
+        ],
+        "staged_10k_host_calls": [
+          9.132,
+          18.662
+        ],
+        "pk_50k_stateless": [
+          20.278,
+          868.751
+        ],
+        "secondary_5k_stateless": [
+          24.198,
+          93.171
+        ],
+        "aggregate_50k_rows_excluding_build": [
+          0.12,
+          3.39
+        ]
       },
       "ratios": {
-        "insert_10k_js_per_row_transaction_speedup": 1.15,
-        "gzip_total_size_ratio_sqljs_over_aliendb": 1.85,
-        "cold_start_speedup": 1.61,
-        "build_10k_speedup": 1.12,
-        "build_10k_js_batch_speedup": 1.12,
-        "build_10k_in_wasm_speedup": 1.21,
-        "build_10k_single_row_speedup": 0.19,
-        "pk_50k_in_wasm_batch_speedup": 55.26,
-        "pk_50k_projected_per_call_speedup": 42.79,
-        "idx_10k_in_wasm_batch_speedup": 5.37,
-        "idx_10k_projected_per_call_speedup": 5.22,
-        "sum_ge_50x_in_wasm_batch_speedup": 10.25
+        "insert_10k_js_per_row_transaction_speedup": 2.04,
+        "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+        "cold_start_speedup": 1.47,
+        "build_10k_speedup": 1.31,
+        "build_10k_js_batch_speedup": 1.31,
+        "build_10k_in_wasm_speedup": 0.83,
+        "build_10k_single_row_speedup": 0.1,
+        "pk_50k_in_wasm_batch_speedup": 103.18,
+        "pk_50k_projected_per_call_speedup": 57.86,
+        "idx_10k_in_wasm_batch_speedup": 9.72,
+        "idx_10k_projected_per_call_speedup": 9.09,
+        "sum_ge_50x_in_wasm_batch_speedup": 30.7
       }
     },
-    "run_methodology": "Node and Bun ran sequentially on identical prebuilt Wasm files and the same four low-utilization CPUs. No concurrent 10M-row DB benchmark process was detected during the timed runs; other host activity was not isolated."
+    "run_methodology": "Node v24.19.0 and Bun 1.3.11 ran sequentially on identical freshly built wasm32 binaries (--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16 --gc-size 16777216 at top level; both 4 MiB stock and 16 MiB nursery recorded under wave_16_mature)."
   },
   "native_and_mobile": {
     "x86_64_linux_aliendb_aql": {
@@ -3049,6 +3203,754 @@
           "idx_10k_in_wasm_batch_speedup": 11.48,
           "idx_10k_projected_per_call_speedup": 10.81,
           "sum_ge_50x_in_wasm_batch_speedup": 22.91
+        }
+      }
+    }
+  },
+  "wave_16_mature": {
+    "summary": "Restored worst-case O(N log N) in-place heapsort + O(N) bottom-up OrdTree construction in load-unsorted (via st/db-ordered-index-from-ints), consolidated unrolled leaf OrdTree builders into db.btree (ord-from-sorted-rows, ord-from-permuted-rows), specialized packed/staged collectors without double-unboxing, and restored with-arena on alndb_put_batch and put-staged-batch. embed_lite_wasm.wasm.gz is 33,342 B (32.6 KiB, 10.09x smaller than sql.js) and embed_wasm.wasm.gz is 84,291 B (82.3 KiB).",
+    "single_row_immutability_ceiling": "build_10k_single_row_ms commits 10,000 persistent immutable MVCC snapshots (~410,000 heap allocations preserving all 10,000 historical roots across HAMT + 2 AVL trees) vs sql.js mutating 1 B-tree in-place inside 1 BEGIN...COMMIT transaction.",
+    "stock_4m": {
+      "node": {
+        "runtime": "node v24.19.0",
+        "alien_gc_size_bytes": 4194304,
+        "insert_methodology": {
+          "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+          "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+          "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+          "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
+          "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
+        },
+        "dataset": {
+          "rows": 10000,
+          "pk_lookups": 50000,
+          "idx_lookups": 10000,
+          "short_idx_lookups": 5000,
+          "large_aggregate_rows": 50000,
+          "sum_reps": 50,
+          "sum_thresh": 50000,
+          "runs_median": 9
+        },
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "aliendb_aql_wasm32": {
+          "wasm_raw_bytes": 217688,
+          "wasm_gzip_bytes": 84170,
+          "cold_start_ms": 2.505,
+          "build_10k_ms": 14.439,
+          "build_10k_js_batch_ms": 14.439,
+          "packed_10k_samples_ms": [
+            20.912,
+            14.439,
+            13.652,
+            10.529,
+            14.636,
+            16.692,
+            12.793,
+            15.563,
+            10.203
+          ],
+          "build_10k_in_wasm_ms": 15.811,
+          "build_10k_single_row_ms": 140.177,
+          "build_10k_in_wasm_staged_ms": 22.404,
+          "js_glue_raw_bytes": 0,
+          "js_glue_gzip_bytes": 0,
+          "total_raw_bytes": 217688,
+          "total_gzip_bytes": 84170,
+          "pk_50k_in_wasm_batch_ms": 3.957,
+          "pk_50k_js_wasm_boundary_ms": 6.203,
+          "pk_50k_projected_per_call_ms": 10.16,
+          "pk_50k_stateless_e2e_ms": 26.044,
+          "idx_10k_in_wasm_batch_ms": 17.788,
+          "idx_10k_js_wasm_boundary_ms": 1.33,
+          "idx_10k_projected_per_call_ms": 19.119,
+          "idx_10k_stateless_e2e_ms": 25.448,
+          "idx_5k_stateless_e2e_ms": 19.67,
+          "sum_50k_rows_stateless_e2e_ms": 1.12,
+          "sum_50k_rows_marginal_ms": 0.121,
+          "sum_ge_50x_in_wasm_batch_ms": 1.183,
+          "sum_ge_50x_stateless_e2e_ms": 1.632,
+          "multimodal": {
+            "hnsw_1k_64d_build_ms": 334.233,
+            "hnsw_1k_64d_50q_ms": 5.752,
+            "hnsw_1k_64d_total_ms": 339.985,
+            "hnsw_50q_checksum": "24881",
+            "hnsw_recall_at_10_bps": 9940,
+            "hnsw_recall_at_10_pct": 99.4,
+            "fts_2k_build_ms": 2.203,
+            "fts_2k_200q_ms": 4.193,
+            "fts_2k_total_ms": 6.397,
+            "fts_200q_checksum": "13380",
+            "fts_ground_truth_verified": true,
+            "reactive_10k_ticks_ms": 9.927,
+            "reactive_verified_sum": "9576244"
+          }
+        },
+        "aliendb_lite_wasm32": {
+          "wasm_raw_bytes": 82801,
+          "wasm_gzip_bytes": 32967,
+          "cold_start_ms": 4.68,
+          "build_10k_ms": 11.431,
+          "build_10k_js_batch_ms": 11.431,
+          "packed_10k_samples_ms": [
+            14.906,
+            15.454,
+            11.431,
+            10.341,
+            10.787,
+            14.401,
+            11.173,
+            13.573,
+            8.145
+          ],
+          "build_10k_in_wasm_ms": 13.238,
+          "build_10k_single_row_ms": 123.564,
+          "build_10k_in_wasm_staged_ms": 17.362
+        },
+        "aliendb_host_rows_wasm32": {
+          "wasm_raw_bytes": 73818,
+          "wasm_gzip_bytes": 29935,
+          "insert_10k_js_per_row_transaction_ms": 16.465,
+          "stage_10k_js_per_row_ms": 2.23,
+          "bulk_commit_10k_ms": 14.353,
+          "transaction_10k_samples_ms": [
+            20.975,
+            13.791,
+            17.98,
+            16.465,
+            13.797,
+            19.378,
+            11.441,
+            12.406,
+            19.334
+          ]
+        },
+        "sql_js": {
+          "wasm_raw_bytes": 688280,
+          "wasm_gzip_bytes": 337829,
+          "js_glue_raw_bytes": 63692,
+          "js_glue_gzip_bytes": 22446,
+          "total_raw_bytes": 751972,
+          "total_gzip_bytes": 360275,
+          "cold_start_ms": 17.102,
+          "build_10k_ms": 11.01,
+          "build_10k_samples_ms": [
+            17.283,
+            14.212,
+            11.128,
+            11.147,
+            10.001,
+            10.263,
+            10.923,
+            11.01,
+            10.408
+          ],
+          "insert_10k_js_per_row_transaction_ms": 13.89,
+          "pk_50k_ms": 589.59,
+          "idx_10k_ms": 120.1,
+          "idx_5k_ms": 59.231,
+          "sum_ge_50x_ms": 34.881,
+          "sum_50k_rows_ms": 3.545
+        },
+        "sweep_medians_ms": {
+          "packed_10k": [
+            14.439,
+            11.01
+          ],
+          "staged_10k_host_calls": [
+            16.465,
+            13.89
+          ],
+          "pk_50k_stateless": [
+            26.044,
+            589.59
+          ],
+          "secondary_5k_stateless": [
+            19.67,
+            59.231
+          ],
+          "aggregate_50k_rows_excluding_build": [
+            0.121,
+            3.545
+          ]
+        },
+        "ratios": {
+          "insert_10k_js_per_row_transaction_speedup": 0.84,
+          "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+          "cold_start_speedup": 6.83,
+          "build_10k_speedup": 0.76,
+          "build_10k_js_batch_speedup": 0.76,
+          "build_10k_in_wasm_speedup": 0.7,
+          "build_10k_single_row_speedup": 0.08,
+          "pk_50k_in_wasm_batch_speedup": 149,
+          "pk_50k_projected_per_call_speedup": 58.03,
+          "idx_10k_in_wasm_batch_speedup": 6.75,
+          "idx_10k_projected_per_call_speedup": 6.28,
+          "sum_ge_50x_in_wasm_batch_speedup": 29.49
+        }
+      },
+      "bun": {
+        "runtime": "bun 1.3.11",
+        "alien_gc_size_bytes": 4194304,
+        "insert_methodology": {
+          "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+          "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+          "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+          "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
+          "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
+        },
+        "dataset": {
+          "rows": 10000,
+          "pk_lookups": 50000,
+          "idx_lookups": 10000,
+          "short_idx_lookups": 5000,
+          "large_aggregate_rows": 50000,
+          "sum_reps": 50,
+          "sum_thresh": 50000,
+          "runs_median": 9
+        },
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "aliendb_aql_wasm32": {
+          "wasm_raw_bytes": 217688,
+          "wasm_gzip_bytes": 84133,
+          "cold_start_ms": 35.372,
+          "build_10k_ms": 17.574,
+          "build_10k_js_batch_ms": 17.574,
+          "packed_10k_samples_ms": [
+            25.491,
+            16.831,
+            15.992,
+            11.318,
+            17.574,
+            20.407,
+            19.884,
+            23.635,
+            13.529
+          ],
+          "build_10k_in_wasm_ms": 21.718,
+          "build_10k_single_row_ms": 188.679,
+          "build_10k_in_wasm_staged_ms": 37.836,
+          "js_glue_raw_bytes": 0,
+          "js_glue_gzip_bytes": 0,
+          "total_raw_bytes": 217688,
+          "total_gzip_bytes": 84133,
+          "pk_50k_in_wasm_batch_ms": 15.325,
+          "pk_50k_js_wasm_boundary_ms": 9.934,
+          "pk_50k_projected_per_call_ms": 25.26,
+          "pk_50k_stateless_e2e_ms": 46.041,
+          "idx_10k_in_wasm_batch_ms": 16.831,
+          "idx_10k_js_wasm_boundary_ms": 2.247,
+          "idx_10k_projected_per_call_ms": 19.078,
+          "idx_10k_stateless_e2e_ms": 34.305,
+          "idx_5k_stateless_e2e_ms": 19.181,
+          "sum_50k_rows_stateless_e2e_ms": 2.846,
+          "sum_50k_rows_marginal_ms": 0.111,
+          "sum_ge_50x_in_wasm_batch_ms": 1.184,
+          "sum_ge_50x_stateless_e2e_ms": 1.737,
+          "multimodal": {
+            "hnsw_1k_64d_build_ms": 463.319,
+            "hnsw_1k_64d_50q_ms": 20.817,
+            "hnsw_1k_64d_total_ms": 484.136,
+            "hnsw_50q_checksum": "24881",
+            "hnsw_recall_at_10_bps": 9940,
+            "hnsw_recall_at_10_pct": 99.4,
+            "fts_2k_build_ms": 4.991,
+            "fts_2k_200q_ms": 5.238,
+            "fts_2k_total_ms": 10.229,
+            "fts_200q_checksum": "13380",
+            "fts_ground_truth_verified": true,
+            "reactive_10k_ticks_ms": 9.876,
+            "reactive_verified_sum": "9576244"
+          }
+        },
+        "aliendb_lite_wasm32": {
+          "wasm_raw_bytes": 82801,
+          "wasm_gzip_bytes": 32958,
+          "cold_start_ms": 30.314,
+          "build_10k_ms": 11.749,
+          "build_10k_js_batch_ms": 11.749,
+          "packed_10k_samples_ms": [
+            17.221,
+            11.187,
+            11.749,
+            10.535,
+            11.321,
+            15.192,
+            13.692,
+            15.726,
+            9.123
+          ],
+          "build_10k_in_wasm_ms": 16.546,
+          "build_10k_single_row_ms": 130.935,
+          "build_10k_in_wasm_staged_ms": 32.406
+        },
+        "aliendb_host_rows_wasm32": {
+          "wasm_raw_bytes": 73818,
+          "wasm_gzip_bytes": 29921,
+          "insert_10k_js_per_row_transaction_ms": 19.908,
+          "stage_10k_js_per_row_ms": 1.325,
+          "bulk_commit_10k_ms": 18.649,
+          "transaction_10k_samples_ms": [
+            29.15,
+            19.908,
+            14.592,
+            20.841,
+            16.209,
+            21.947,
+            13.069,
+            14.408,
+            24.4
+          ]
+        },
+        "sql_js": {
+          "wasm_raw_bytes": 688280,
+          "wasm_gzip_bytes": 337656,
+          "js_glue_raw_bytes": 63692,
+          "js_glue_gzip_bytes": 22446,
+          "total_raw_bytes": 751972,
+          "total_gzip_bytes": 360102,
+          "cold_start_ms": 49.249,
+          "build_10k_ms": 19.991,
+          "build_10k_samples_ms": [
+            24.952,
+            22.686,
+            21.22,
+            21.548,
+            19.991,
+            17.162,
+            17.183,
+            17.415,
+            18.936
+          ],
+          "insert_10k_js_per_row_transaction_ms": 18.354,
+          "pk_50k_ms": 909.193,
+          "idx_10k_ms": 200.647,
+          "idx_5k_ms": 92.604,
+          "sum_ge_50x_ms": 35.059,
+          "sum_50k_rows_ms": 3.458
+        },
+        "sweep_medians_ms": {
+          "packed_10k": [
+            17.574,
+            19.991
+          ],
+          "staged_10k_host_calls": [
+            19.908,
+            18.354
+          ],
+          "pk_50k_stateless": [
+            46.041,
+            909.193
+          ],
+          "secondary_5k_stateless": [
+            19.181,
+            92.604
+          ],
+          "aggregate_50k_rows_excluding_build": [
+            0.111,
+            3.458
+          ]
+        },
+        "ratios": {
+          "insert_10k_js_per_row_transaction_speedup": 0.92,
+          "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+          "cold_start_speedup": 1.39,
+          "build_10k_speedup": 1.14,
+          "build_10k_js_batch_speedup": 1.14,
+          "build_10k_in_wasm_speedup": 0.92,
+          "build_10k_single_row_speedup": 0.11,
+          "pk_50k_in_wasm_batch_speedup": 59.33,
+          "pk_50k_projected_per_call_speedup": 35.99,
+          "idx_10k_in_wasm_batch_speedup": 11.92,
+          "idx_10k_projected_per_call_speedup": 10.52,
+          "sum_ge_50x_in_wasm_batch_speedup": 29.61
+        }
+      }
+    },
+    "nursery_16m": {
+      "node": {
+        "runtime": "node v24.19.0",
+        "alien_gc_size_bytes": 16777216,
+        "insert_methodology": {
+          "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+          "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+          "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+          "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
+          "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
+        },
+        "dataset": {
+          "rows": 10000,
+          "pk_lookups": 50000,
+          "idx_lookups": 10000,
+          "short_idx_lookups": 5000,
+          "large_aggregate_rows": 50000,
+          "sum_reps": 50,
+          "sum_thresh": 50000,
+          "runs_median": 9
+        },
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "aliendb_aql_wasm32": {
+          "wasm_raw_bytes": 217688,
+          "wasm_gzip_bytes": 84170,
+          "cold_start_ms": 2.997,
+          "build_10k_ms": 13.403,
+          "build_10k_js_batch_ms": 13.403,
+          "packed_10k_samples_ms": [
+            15.623,
+            17.632,
+            14.198,
+            12.908,
+            13.95,
+            11.768,
+            13.403,
+            12.617,
+            13.124
+          ],
+          "build_10k_in_wasm_ms": 15.416,
+          "build_10k_single_row_ms": 157.683,
+          "build_10k_in_wasm_staged_ms": 18.95,
+          "js_glue_raw_bytes": 0,
+          "js_glue_gzip_bytes": 0,
+          "total_raw_bytes": 217688,
+          "total_gzip_bytes": 84170,
+          "pk_50k_in_wasm_batch_ms": 11.303,
+          "pk_50k_js_wasm_boundary_ms": 6.026,
+          "pk_50k_projected_per_call_ms": 17.329,
+          "pk_50k_stateless_e2e_ms": 19.318,
+          "idx_10k_in_wasm_batch_ms": 16.067,
+          "idx_10k_js_wasm_boundary_ms": 1.246,
+          "idx_10k_projected_per_call_ms": 17.313,
+          "idx_10k_stateless_e2e_ms": 29.887,
+          "idx_5k_stateless_e2e_ms": 25.378,
+          "sum_50k_rows_stateless_e2e_ms": 1.186,
+          "sum_50k_rows_marginal_ms": 0.122,
+          "sum_ge_50x_in_wasm_batch_ms": 1.231,
+          "sum_ge_50x_stateless_e2e_ms": 1.638,
+          "multimodal": {
+            "hnsw_1k_64d_build_ms": 367.971,
+            "hnsw_1k_64d_50q_ms": 0.516,
+            "hnsw_1k_64d_total_ms": 368.486,
+            "hnsw_50q_checksum": "24881",
+            "hnsw_recall_at_10_bps": 9940,
+            "hnsw_recall_at_10_pct": 99.4,
+            "fts_2k_build_ms": 2.516,
+            "fts_2k_200q_ms": 4.292,
+            "fts_2k_total_ms": 6.808,
+            "fts_200q_checksum": "13380",
+            "fts_ground_truth_verified": true,
+            "reactive_10k_ticks_ms": 9.898,
+            "reactive_verified_sum": "9576244"
+          }
+        },
+        "aliendb_lite_wasm32": {
+          "wasm_raw_bytes": 82801,
+          "wasm_gzip_bytes": 32967,
+          "cold_start_ms": 2.578,
+          "build_10k_ms": 9.399,
+          "build_10k_js_batch_ms": 9.399,
+          "packed_10k_samples_ms": [
+            10.047,
+            9.525,
+            9.29,
+            9.185,
+            9.399,
+            9.22,
+            9.502,
+            9.259,
+            9.402
+          ],
+          "build_10k_in_wasm_ms": 12.995,
+          "build_10k_single_row_ms": 114.749,
+          "build_10k_in_wasm_staged_ms": 14.207
+        },
+        "aliendb_host_rows_wasm32": {
+          "wasm_raw_bytes": 73818,
+          "wasm_gzip_bytes": 29935,
+          "insert_10k_js_per_row_transaction_ms": 11.714,
+          "stage_10k_js_per_row_ms": 2.433,
+          "bulk_commit_10k_ms": 9.407,
+          "transaction_10k_samples_ms": [
+            16.266,
+            12.15,
+            12.659,
+            10.493,
+            13.288,
+            11.714,
+            10.724,
+            10.113,
+            11.513
+          ]
+        },
+        "sql_js": {
+          "wasm_raw_bytes": 688280,
+          "wasm_gzip_bytes": 337829,
+          "js_glue_raw_bytes": 63692,
+          "js_glue_gzip_bytes": 22446,
+          "total_raw_bytes": 751972,
+          "total_gzip_bytes": 360275,
+          "cold_start_ms": 13.09,
+          "build_10k_ms": 11.408,
+          "build_10k_samples_ms": [
+            16.693,
+            12.347,
+            11.283,
+            11.693,
+            11.657,
+            11.135,
+            10.784,
+            11.408,
+            10.529
+          ],
+          "insert_10k_js_per_row_transaction_ms": 16.247,
+          "pk_50k_ms": 595.203,
+          "idx_10k_ms": 127.329,
+          "idx_5k_ms": 64.666,
+          "sum_ge_50x_ms": 34.111,
+          "sum_50k_rows_ms": 3.373
+        },
+        "sweep_medians_ms": {
+          "packed_10k": [
+            13.403,
+            11.408
+          ],
+          "staged_10k_host_calls": [
+            11.714,
+            16.247
+          ],
+          "pk_50k_stateless": [
+            19.318,
+            595.203
+          ],
+          "secondary_5k_stateless": [
+            25.378,
+            64.666
+          ],
+          "aggregate_50k_rows_excluding_build": [
+            0.122,
+            3.373
+          ]
+        },
+        "ratios": {
+          "insert_10k_js_per_row_transaction_speedup": 1.39,
+          "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+          "cold_start_speedup": 4.37,
+          "build_10k_speedup": 0.85,
+          "build_10k_js_batch_speedup": 0.85,
+          "build_10k_in_wasm_speedup": 0.74,
+          "build_10k_single_row_speedup": 0.07,
+          "pk_50k_in_wasm_batch_speedup": 52.66,
+          "pk_50k_projected_per_call_speedup": 34.35,
+          "idx_10k_in_wasm_batch_speedup": 7.92,
+          "idx_10k_projected_per_call_speedup": 7.35,
+          "sum_ge_50x_in_wasm_batch_speedup": 27.71
+        }
+      },
+      "bun": {
+        "runtime": "bun 1.3.11",
+        "alien_gc_size_bytes": 16777216,
+        "insert_methodology": {
+          "diagnostic_builds": "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances.",
+          "build_10k_js_batch_ms": "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer.",
+          "build_10k_in_wasm_staged_ms": "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark.",
+          "build_10k_single_row_ms": "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer.",
+          "insert_10k_js_per_row_transaction_ms": "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance."
+        },
+        "dataset": {
+          "rows": 10000,
+          "pk_lookups": 50000,
+          "idx_lookups": 10000,
+          "short_idx_lookups": 5000,
+          "large_aggregate_rows": 50000,
+          "sum_reps": 50,
+          "sum_thresh": 50000,
+          "runs_median": 9
+        },
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "aliendb_aql_wasm32": {
+          "wasm_raw_bytes": 217688,
+          "wasm_gzip_bytes": 84133,
+          "cold_start_ms": 33.937,
+          "build_10k_ms": 10.48,
+          "build_10k_js_batch_ms": 10.48,
+          "packed_10k_samples_ms": [
+            13.635,
+            13.39,
+            9.814,
+            9.115,
+            10.73,
+            8.907,
+            10.48,
+            12.902,
+            9.631
+          ],
+          "build_10k_in_wasm_ms": 16.616,
+          "build_10k_single_row_ms": 138.179,
+          "build_10k_in_wasm_staged_ms": 18.326,
+          "js_glue_raw_bytes": 0,
+          "js_glue_gzip_bytes": 0,
+          "total_raw_bytes": 217688,
+          "total_gzip_bytes": 84133,
+          "pk_50k_in_wasm_batch_ms": 8.42,
+          "pk_50k_js_wasm_boundary_ms": 6.596,
+          "pk_50k_projected_per_call_ms": 15.016,
+          "pk_50k_stateless_e2e_ms": 20.278,
+          "idx_10k_in_wasm_batch_ms": 20.141,
+          "idx_10k_js_wasm_boundary_ms": 1.384,
+          "idx_10k_projected_per_call_ms": 21.526,
+          "idx_10k_stateless_e2e_ms": 30.596,
+          "idx_5k_stateless_e2e_ms": 24.198,
+          "sum_50k_rows_stateless_e2e_ms": 1.417,
+          "sum_50k_rows_marginal_ms": 0.12,
+          "sum_ge_50x_in_wasm_batch_ms": 1.123,
+          "sum_ge_50x_stateless_e2e_ms": 1.905,
+          "multimodal": {
+            "hnsw_1k_64d_build_ms": 470.46,
+            "hnsw_1k_64d_50q_ms": 16.47,
+            "hnsw_1k_64d_total_ms": 486.931,
+            "hnsw_50q_checksum": "24881",
+            "hnsw_recall_at_10_bps": 9940,
+            "hnsw_recall_at_10_pct": 99.4,
+            "fts_2k_build_ms": 5.15,
+            "fts_2k_200q_ms": 5.066,
+            "fts_2k_total_ms": 10.216,
+            "fts_200q_checksum": "13380",
+            "fts_ground_truth_verified": true,
+            "reactive_10k_ticks_ms": 9.605,
+            "reactive_verified_sum": "9576244"
+          }
+        },
+        "aliendb_lite_wasm32": {
+          "wasm_raw_bytes": 82801,
+          "wasm_gzip_bytes": 32958,
+          "cold_start_ms": 30.462,
+          "build_10k_ms": 8.544,
+          "build_10k_js_batch_ms": 8.544,
+          "packed_10k_samples_ms": [
+            8.834,
+            7.996,
+            10.105,
+            8.271,
+            9.322,
+            8.189,
+            8.544,
+            12.423,
+            8.264
+          ],
+          "build_10k_in_wasm_ms": 12.399,
+          "build_10k_single_row_ms": 120.967,
+          "build_10k_in_wasm_staged_ms": 12.987
+        },
+        "aliendb_host_rows_wasm32": {
+          "wasm_raw_bytes": 73818,
+          "wasm_gzip_bytes": 29921,
+          "insert_10k_js_per_row_transaction_ms": 9.132,
+          "stage_10k_js_per_row_ms": 1.147,
+          "bulk_commit_10k_ms": 7.741,
+          "transaction_10k_samples_ms": [
+            10.424,
+            10.135,
+            9.132,
+            8.888,
+            9.263,
+            9.513,
+            8.646,
+            8.038,
+            7.78
+          ]
+        },
+        "sql_js": {
+          "wasm_raw_bytes": 688280,
+          "wasm_gzip_bytes": 337656,
+          "js_glue_raw_bytes": 63692,
+          "js_glue_gzip_bytes": 22446,
+          "total_raw_bytes": 751972,
+          "total_gzip_bytes": 360102,
+          "cold_start_ms": 49.922,
+          "build_10k_ms": 13.752,
+          "build_10k_samples_ms": [
+            19.272,
+            15.923,
+            14.597,
+            13.752,
+            11.834,
+            11.975,
+            11.976,
+            12.599,
+            14.133
+          ],
+          "insert_10k_js_per_row_transaction_ms": 18.662,
+          "pk_50k_ms": 868.751,
+          "idx_10k_ms": 195.72,
+          "idx_5k_ms": 93.171,
+          "sum_ge_50x_ms": 34.48,
+          "sum_50k_rows_ms": 3.39
+        },
+        "sweep_medians_ms": {
+          "packed_10k": [
+            10.48,
+            13.752
+          ],
+          "staged_10k_host_calls": [
+            9.132,
+            18.662
+          ],
+          "pk_50k_stateless": [
+            20.278,
+            868.751
+          ],
+          "secondary_5k_stateless": [
+            24.198,
+            93.171
+          ],
+          "aggregate_50k_rows_excluding_build": [
+            0.12,
+            3.39
+          ]
+        },
+        "ratios": {
+          "insert_10k_js_per_row_transaction_speedup": 2.04,
+          "gzip_total_size_ratio_sqljs_over_aliendb": 4.28,
+          "cold_start_speedup": 1.47,
+          "build_10k_speedup": 1.31,
+          "build_10k_js_batch_speedup": 1.31,
+          "build_10k_in_wasm_speedup": 0.83,
+          "build_10k_single_row_speedup": 0.1,
+          "pk_50k_in_wasm_batch_speedup": 103.18,
+          "pk_50k_projected_per_call_speedup": 57.86,
+          "idx_10k_in_wasm_batch_speedup": 9.72,
+          "idx_10k_projected_per_call_speedup": 9.09,
+          "sum_ge_50x_in_wasm_batch_speedup": 30.7
         }
       }
     }

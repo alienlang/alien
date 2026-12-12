@@ -745,7 +745,7 @@ fn xa_air_opt_l_idx_fold_storex(ins: Val, args: Val, add_m: Val) -> Val {
 
 /// Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 // local
-fn xa_air_opt_l_idx_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, add_m: Val, sar3_m: Val, bsar_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_air_opt_l_idx_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, add_m: Val, sar3_m: Val, bsar_m: Val, safe_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         cons((if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }), chg)
     } else {
@@ -756,7 +756,7 @@ fn xa_air_opt_l_idx_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, add_m: V
         let dsts = xa_air_inst_dsts(ins);
         let rw0 = (if (add_m.len() == 0) { None } else { (if (op == "l.loadx") { xa_air_opt_l_idx_fold_loadx(ins, args, add_m) } else { (if (op == "l.storex") { xa_air_opt_l_idx_fold_storex(ins, args, add_m) } else { None }) }) });
         let sr = if (rw0.is_none() && (sar3_m.len() > 0) && ((op == "l.loadx") || (op == "l.storex"))) {
-            xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m)
+            xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m, safe_m, valtbl)
         } else {
             cons(None, bsar_m)
         };
@@ -809,8 +809,9 @@ fn xa_air_opt_l_idx_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, add_m: V
                 map_put(sar3_m, xa_air_v_dst_name(head(dsts)), se)
             }
         } } else { sar3_m }) });
+        let nsafe = xa_air_opt_l_idx_safe_track(op, args, dsts, safe_m, valtbl);
         let nbsar = (if al_truthy(&(is_bar)) { HashMap::new() } else { bsar1 });
-        xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
+        xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1)
     }
 }
 
@@ -822,7 +823,7 @@ fn xa_air_opt_l_idx_blks(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, acc: Va
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r0 = xa_air_opt_l_idx_insts(insts, 0, insts.len(), valtbl, HashMap::new(), HashMap::new(), HashMap::new(), None, None);
+        let r0 = xa_air_opt_l_idx_insts(insts, 0, insts.len(), valtbl, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, None);
         let r1 = xa_air_opt_l_sink_cmp_sel(head(r0), 0, head(r0).len(), None, None);
         let bchg = al_or(tail(r0), || tail(r1));
         let nblk = if al_truthy(&(bchg)) {

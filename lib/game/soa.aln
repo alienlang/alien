@@ -122,12 +122,20 @@
           j
           (find-next-pair cx cy xi yi r2 (fx+ j 1) n)))))
 
+  ;; Self-tail-recursive pairwise separation loop over all i < j < n (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- resolve-i-pairs ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
                          (i i64) (j i64) (n i64) (xi f64) (yi f64) (r2 f64) (dmin f64) (ct i64))
       -> (tuple f64-vec f64-vec f64-vec f64-vec i64)
     (let ((hit (find-next-pair cx cy xi yi r2 j n)))
       (if (fx< hit 0)
-        (pairs-outer (f64-vec-set cx i xi) (f64-vec-set cy i yi) vx vy (fx+ i 1) n r2 dmin ct)
+        (let* (((cx1 !f64-vec) (f64-vec-set cx i xi))
+               ((cy1 !f64-vec) (f64-vec-set cy i yi))
+               (ni (fx+ i 1)))
+          (if (fx>= ni (fx- n 1))
+            (vec cx1 cy1 vx vy ct)
+            (let ((nxi (f64-vec-ref cx1 ni))
+                  (nyi (f64-vec-ref cy1 ni)))
+              (resolve-i-pairs cx1 cy1 vx vy ni (fx+ ni 1) n nxi nyi r2 dmin ct))))
         (let* ((xj (f64-vec-ref cx hit))
                (yj (f64-vec-ref cy hit))
                (dx (f64- xj xi))
@@ -140,6 +148,7 @@
                            (f64-vec-set cy hit (f64+ yj oy))
                            vx vy i (fx+ hit 1) n (f64- xi ox) (f64- yi oy) r2 dmin (fx+ ct 1))))))
 
+  ;; Entry point launching pairwise separation at entity index i = 0.
   (def- pairs-outer ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
                      (i i64) (n i64) (r2 f64) (dmin f64) (ct i64))
       -> (tuple f64-vec f64-vec f64-vec f64-vec i64)

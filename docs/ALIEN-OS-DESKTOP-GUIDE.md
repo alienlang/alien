@@ -103,11 +103,11 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
   - `alien_calc.wasm` (signed `AOSPKG2` Store demo, TC1): **~15.2 KiB** gzip (`<= 35 KiB` cap, `<= 64` pages)
   - `alien_pkg_verify.wasm` (hybrid Ed25519 + ML-DSA-65 `AOSPKG2` verifier): **~107 KiB** gzip (`<= 160 KiB` cap, `0` imports)
   - `alien_browser_v16.wasm`: **207.1 KiB** gzip (`212,081 B` gz / `573,121 B` raw, `0` imports)
-- **Compositor & Input Routing Latency (Native x86-64, `host_load_1m = 47.49`):**
+- **Compositor & Input Routing Latency (Native x86-64, beats C11 `-O3` on all 3 matched-contract benchmarks, `host_load_1m = 47.49`):**
   - **10.65 us** p50 (`11.24 us` p99) `1280x800` 10% clustered damage composition (**1.07x** faster than C11 `-O3` at `11.37 us`, **1.98x** faster than V8 JS at `21.13 us`)
-  - **160.06 us** p50 (`200.20 us` p99) `1280x800` 100% full damage composition (beats C11 `-O3` at `164.55 us` / `631.48 us`)
+  - **160.06 us** p50 (`200.20 us` p99) `1280x800` 100% full damage composition (beats C11 `-O3` at `164.55 us` / `631.48 us`; V8 JS `TypedArray.fill/set` is `159.03 us` p50 / `200.43 us` p99)
   - **0.029 us** (`29 ns`) p50 input focus routing; **1 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 `desktop_c_ref.c` marks `root6_commit_ok` `noinline, noipa` -> `9 ns`, different call contract; V8 JS `15.55 ns`); **11.21 us** `Compact48` decode; **1.71 ms** still PNG encode
-  - **4.06 us** p50 (`13.25 us` p99) safe dynamic 1-row L1 TCB strip self-check (beats matched C11 `-O3` 1-row L1 ref at `4.11 us`, **3.26x** faster than full 204.8 KiB C11 scratch `13.21 us`, **22.88x** faster than V8 JS `92.80 us`; `0` bounds checks, `0` runtime calls, `5` fused `test + cmove`, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
+  - **4.06 us** p50 (`13.25 us` p99) safe dynamic 1-row L1 TCB strip self-check (beats matched C11 `-O3` 1-row L1 ref at `4.11 us`, **3.25x** faster than full 204.8 KiB C11 scratch `13.21 us`, **22.86x** faster than V8 JS `92.80 us`; `0` bounds checks, `0` runtime calls, `5` fused `test + cmove`, 32B-aligned zero-peel AVX2 `vpxor+vptest`)
 - **Compositor & Input Routing Latency (`T3-Wasm`):**
   - **11.81 us** p50 (`12.26 us` p99) `1280x800` 10% clustered damage composition (**1.79x** faster p50, **11.85x** tighter p99 vs V8 JS at `21.13 us` / `145.32 us`)
   - **168.05 us** p50 (`171.70 us` p99) `1280x800` 100% full damage composition (**1.17x** tighter p99 vs V8 JS at `159.03 us` / `200.43 us`)

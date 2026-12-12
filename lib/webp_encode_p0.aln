@@ -32,7 +32,6 @@
   (struct LzCfg (src i32-vec) (w i64) (n i64) (chain i64) (max-rej i64) (max-d i64)
                 (hmask i64) (rmask i64) (cb i64) (is-pal bool) (lazy bool) (dlut str) (dmap str))
 
-
   ;; Overflow-free 16-bit-split modulo-2^32 Fibonacci hash bucket in 0..1023 for ARGB word v.
   (def fib-hash-bucket ((v i64)) -> i64
     (let* ((a (fxand v 4294967295))
@@ -216,7 +215,6 @@
           (check-chunks-len chunks (fx+ k 1) nchunks h crows row-b)
           nil))))
 
-
   ;; Packs RGBA u8-vec to signed i32 ARGB vector (2-pixel unrolled opaque fast path; writes alpha-used flag at out[n],
   ;; zeroing RGB at alpha == 0 when exact is nil).
   (def pack-argb-u8! ((raw u8-vec) (i i64) (n i64) (exact bool) (a-used i64) (out !i32-vec)) -> i32-vec
@@ -283,10 +281,40 @@
   ;; Branch A: Exact ARGB palette scan (1024-slot Fibonacci hash + 4*n probe cap)
   ;; ---------------------------------------------------------------------------
 
-  ;; Open-addressing probe in 1024-slot table with hard total-probe cap (4 * n) and work debit.
-  (def- pal-probe ((raw u8-vec) (exact bool) (i i64) (n i64) (v i64) (v32 i64) (slot i64) (probes i64) (max-p i64)
-                   (dict !i64-vec) (colors !i32-vec) (indices !u8-vec) (count i64) (rem i64)) -> PalRes
+  ;; Strictly self-tail-recursive palette scan + open-addressing probe (O(1) stack under --wasm-no-tail-call).
+  ;; When `slot < 0`, starts pixel `i`; when `slot >= 0`, continues linear probing for cached `(v, v32)` at `slot`.
+  (def- pal-scan! ((raw u8-vec) (exact bool) (i i64) (n i64) (slot i64) (v i64) (v32 i64)
+                   (probes i64) (max-p i64) (dict !i64-vec) (colors !i32-vec) (indices !u8-vec)
+                   (count i64) (rem i64)) -> PalRes
     (cond
+      ((fx< slot 0)
+       (cond
+         ((fx>= i n) (make-palres count colors indices rem))
+         ((fx<= rem 0) (make-palres -1 colors indices rem))
+         ((fx>= probes max-p) (make-palres 0 colors indices rem))
+         (t
+          (let* ((u (u8-vec-u32-at raw (fxshl i 2)))
+                 (nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
+                         0
+                         (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
+                 (nv (if (fx>= nv32 2147483648) (fx- nv32 4294967296) nv32))
+                 (lo (fx* (fxand nv32 65535) 2654435761))
+                 (hi (fxand (fx* (fxand (fxshr nv32 16) 65535) 2654435761) 65535))
+                 (bkt (fxshr (fxand (fx+ lo (fxshl hi 16)) 4294967295) 22))
+                 (entry (i64-vec-ref dict bkt)))
+            (cond
+              ((fx= entry 0)
+               (if (fx= count 256)
+                 (make-palres 0 colors indices (fx- rem 1))
+                 (pal-scan! raw exact (fx+ i 1) n -1 0 0 (fx+ probes 1) max-p
+                            (i64-vec-set dict bkt (fxor (fxshl nv32 9) (fx+ count 1)))
+                            (i32-vec-set colors count nv) (u8-vec-set indices i count)
+                            (fx+ count 1) (fx- rem 1))))
+              ((fx= (fxshr entry 9) nv32)
+               (pal-scan! raw exact (fx+ i 1) n -1 0 0 (fx+ probes 1) max-p dict colors
+                          (u8-vec-set indices i (fx- (fxand entry 511) 1)) count (fx- rem 1)))
+              (t (pal-scan! raw exact i n (fxand (fx+ bkt 1) 1023) nv nv32 (fx+ probes 1) max-p
+                            dict colors indices count (fx- rem 1))))))))
       ((fx<= rem 0) (make-palres -1 colors indices rem))
       ((fx>= probes max-p) (make-palres 0 colors indices rem))
       (t
@@ -295,31 +323,20 @@
            ((fx= entry 0)
             (if (fx= count 256)
               (make-palres 0 colors indices (fx- rem 1))
-              (pal-loop raw exact (fx+ i 1) n (fx+ probes 1) max-p
-                        (i64-vec-set dict slot (fxor (fxshl v32 9) (fx+ count 1)))
-                        (i32-vec-set colors count v) (u8-vec-set indices i count)
-                        (fx+ count 1) (fx- rem 1))))
+              (pal-scan! raw exact (fx+ i 1) n -1 0 0 (fx+ probes 1) max-p
+                         (i64-vec-set dict slot (fxor (fxshl v32 9) (fx+ count 1)))
+                         (i32-vec-set colors count v) (u8-vec-set indices i count)
+                         (fx+ count 1) (fx- rem 1))))
            ((fx= (fxshr entry 9) v32)
-            (pal-loop raw exact (fx+ i 1) n (fx+ probes 1) max-p dict colors
-                      (u8-vec-set indices i (fx- (fxand entry 511) 1)) count (fx- rem 1)))
-           (t (pal-probe raw exact i n v v32 (fxand (fx+ slot 1) 1023) (fx+ probes 1) max-p
+            (pal-scan! raw exact (fx+ i 1) n -1 0 0 (fx+ probes 1) max-p dict colors
+                       (u8-vec-set indices i (fx- (fxand entry 511) 1)) count (fx- rem 1)))
+           (t (pal-scan! raw exact i n (fxand (fx+ slot 1) 1023) v v32 (fx+ probes 1) max-p
                          dict colors indices count (fx- rem 1))))))))
 
   ;; Scans raw RGBA8 u8-vec directly for <= 256 unique ARGB words using 16-bit-split Fibonacci hash.
   (def pal-loop ((raw u8-vec) (exact bool) (i i64) (n i64) (probes i64) (max-p i64) (dict !i64-vec)
                   (colors !i32-vec) (indices !u8-vec) (count i64) (rem i64)) -> PalRes
-    (if (fx>= i n)
-      (make-palres count colors indices rem)
-      (let* ((u (u8-vec-u32-at raw (fxshl i 2)))
-             (v32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
-                    0
-                    (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
-             (v (if (fx>= v32 2147483648) (fx- v32 4294967296) v32))
-             (lo (fx* (fxand v32 65535) 2654435761))
-             (hi (fxand (fx* (fxand (fxshr v32 16) 65535) 2654435761) 65535))
-             (bucket (fxshr (fxand (fx+ lo (fxshl hi 16)) 4294967295) 22)))
-        (pal-probe raw exact i n v v32 bucket probes max-p dict colors indices count rem))))
-
+    (pal-scan! raw exact i n -1 0 0 probes max-p dict colors indices count rem))
 
   ;; Delta-encodes palette colors[0..cnt) into ARGB deltas for the VP8L color-index sub-image.
   (def delta-pal-colors! ((colors i32-vec) (i i64) (cnt i64) (prev i64) (out !i32-vec)) -> i32-vec
@@ -342,7 +359,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Branch B Step 3: Forward Cross-Color (type 1, presets 4..6, 32x32 tiles, 1-pass OLS)
   ;; ---------------------------------------------------------------------------
-
 
   ;; Single-loop 4x4-subsampled 5-mode SAD scorer unpacking ARGB channels once per pixel (zero pack/unpack or mutual calls).
   (def- pred-sad5-loop ((src i32-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (i i64) (end i64)
@@ -444,7 +460,6 @@
       (let ((row (fx* y w)))
         (pred-sad5-op-loop src w x0 x1 y y1 (fx+ row x0) (fx+ row x1) 0 0 0 0 0))))
 
-
   ;; Specialized forward predictor + Subtract-Green residual row for mode 0 (0xFF000000).
   (def pa-m0! ((src i32-vec) (i i64) (end i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= i end) out (pa-m0! src (fx+ i 1) end (i32-vec-set out i (sub-argb-sg (i32-vec-ref src i) -16777216)))))
@@ -509,7 +524,6 @@
       out
       (let ((i (fx* y w)))
         (pred-col0! src w (fx+ y 1) h (i32-vec-set out i (sub-argb-sg (i32-vec-ref src i) (i32-vec-ref src (fx- i w))))))))
-
 
   ;; Specialized opaque forward predictor + Subtract-Green residual row for mode 1 (L).
   (def- pa-m1-op! ((src i32-vec) (i i64) (end i64) (l i64) (out !i32-vec)) -> !i32-vec
@@ -642,14 +656,12 @@
       ((not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))) k)
       (t (extend-match-bounded src i cand (fx+ k 1) max-len (fx- rem 1)))))
 
-
   ;; Updates color cache for every pixel of an emitted match src[j..end) in exact scan order.
   (def cc-update-span! ((src i32-vec) (j i64) (end i64) (cb i64) (cache !i32-vec)) -> !i32-vec
     (if (fx>= j end)
       cache
       (let ((px (i32-vec-ref src j)))
         (cc-update-span! src (fx+ j 1) end cb (i32-vec-set cache (cc-hash px cb) px)))))
-
 
   ;; Tail helper for final 0..2 pixels of lz-p0-branch-b-nc! (cb == 0).
   (def- lz-p0-nc-tail! ((src i32-vec) (i i64) (n i64) (ntok i64)
@@ -816,7 +828,6 @@
              (lz-p0-pal! cfg (fx+ i 1) (fx+ ntok 1) h1
                          (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 2))))))))
 
-
   ;; Runs Preset-0 direct-mapped LZ77 (chain = 1, n <= 33,554,431): palette or Branch-B (cb == 0 / cb > 0).
   (def run-lz77-p0 ((src i32-vec) (w i64) (n i64) (cb i64) (is-pal bool)
                     (dlut str) (dmap str) (rem i64)) -> LzRes
@@ -886,7 +897,6 @@
            ((s2 !strbuf) (strbuf-push-str! (c/push-u32le s1 n) s)))
       (if (fx= pad 0) (strbuf-to-str s2) (strbuf-to-str (strbuf-push-byte! s2 0)))))
 
-
   ;; Returns conservative peak working bytes across VP8L encoder phases 1..4, or -1 if inputs are out of range.
   (def webp-encode-peak-mem ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64)
                              (preset i64) (eff-file-cap i64)) -> i64
@@ -922,7 +932,6 @@
       (and (fx> peak 0) (fx<= eff-file-cap (c/codeclimits-max-input lim))
            (fx<= (fxshl n 2) 268435456) (fx<= (fxshl n 2) (c/codeclimits-max-bytes lim))
            (fx<= (fx* tw 1344) 134217724) (fx<= (fx* tw th) 134217724))))
-
 
   ;; Encodes Preset-0 Branch A (palette) payload.
   (def- encode-palette-p0 ((bw0 eh/BitW) (pal PalRes) (w i64) (h i64) (n i64) (cap i64)
