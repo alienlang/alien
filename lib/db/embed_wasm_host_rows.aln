@@ -37,11 +37,11 @@
   (def- put-staged-batch ((ptr int) (n int) (thresh int)) -> i64 !ffi
     (if (or (not (fixnump n)) (not (acct/valid-rows-p n)) (not (fixnump thresh))
             (not (row-span? ptr (fx* n 24)))) -1
-      (with-arena
-        (let* ((lanes (ffi-read-i64-vec ptr (fx* n 3)))
-               (fast (acct/load-ordered-staged lanes n)))
-          (if fast (acct/batch-result fast thresh)
-            (let ((rows (decode-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))
-              (if rows (acct/batch-result (acct/load-integer-rows rows) thresh) -1)))))))
+      (let ((lanes (ffi-read-i64-vec ptr (fx* n 3))))
+        (with-arena
+          (let ((fast (acct/load-ordered-staged lanes n)))
+            (if fast (acct/batch-result fast thresh)
+              (let ((rows (decode-rows lanes (vec-make n (acct/account-row 0 0 0)) 0 n)))
+                (if rows (acct/batch-result (acct/load-integer-rows rows) thresh) -1))))))))
 
   (export-c "alndb_put_staged_batch" put-staged-batch ((ptr i64) (n i64) (thresh i64)) -> i64))

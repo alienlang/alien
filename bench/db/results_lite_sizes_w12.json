@@ -16,21 +16,21 @@
   "wasm32": {
     "embed_lite_wasm": {
       "source": "lib/db/embed_lite_wasm.aln",
-      "raw_bytes": 200607,
-      "gzip_bytes": 84741,
-      "raw_kib": 195.9,
-      "gzip_kib": 82.8,
+      "raw_bytes": 84514,
+      "gzip_bytes": 33342,
+      "raw_kib": 82.5,
+      "gzip_kib": 32.6,
       "imports": ["result", "db.types", "db.store", "db.embed_wasm_accounts", "db.embed_lite_core"]
     },
     "embed_wasm_full": {
       "source": "lib/db/embed_wasm.aln",
-      "raw_bytes": 396340,
-      "gzip_bytes": 170315,
-      "raw_kib": 387.1,
-      "gzip_kib": 166.3,
+      "raw_bytes": 219401,
+      "gzip_bytes": 84291,
+      "raw_kib": 214.3,
+      "gzip_kib": 82.3,
       "imports": ["result", "db.types", "db.store", "db.embed_lite_wasm", "db.vector", "db.fts"]
     },
-    "reduction_lite_vs_full_gzip_pct": 50.24,
+    "reduction_lite_vs_full_gzip_pct": 60.44,
     "sql_js": {
       "source": "sql.js/dist/sql-wasm.wasm",
       "raw_bytes": 688280,
@@ -38,96 +38,96 @@
       "raw_kib": 672.1,
       "gzip_kib": 328.5
     },
-    "reduction_lite_vs_sqljs_gzip_pct": 74.81,
-    "ratio_sqljs_over_lite_gzip": 3.97
+    "reduction_lite_vs_sqljs_gzip_pct": 90.09,
+    "ratio_sqljs_over_lite_gzip": 10.09
   },
   "c_abi_object": {
     "x86_64_linux": {
       "embed_lite_c": {
         "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 778616,
-        "gzip_bytes": 219401,
-        "raw_kib": 760.4,
-        "gzip_kib": 214.3
+        "raw_bytes": 635888,
+        "gzip_bytes": 197940,
+        "raw_kib": 621.0,
+        "gzip_kib": 193.3
       },
       "embed_wasm_full": {
         "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 712688,
-        "gzip_bytes": 218191,
-        "raw_kib": 696.0,
-        "gzip_kib": 213.1
+        "raw_bytes": 644600,
+        "gzip_bytes": 211580,
+        "raw_kib": 629.5,
+        "gzip_kib": 206.6
       },
-      "reduction_gzip_pct": -0.55
+      "reduction_gzip_pct": 6.45
     },
     "aarch64_linux": {
       "embed_lite_c": {
         "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 728512,
-        "gzip_bytes": 208699,
-        "raw_kib": 711.4,
-        "gzip_kib": 203.8
+        "raw_bytes": 542496,
+        "gzip_bytes": 185842,
+        "raw_kib": 529.8,
+        "gzip_kib": 181.5
       },
       "embed_wasm_full": {
         "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 627536,
-        "gzip_bytes": 196508,
-        "raw_kib": 612.8,
-        "gzip_kib": 191.9
+        "raw_bytes": 537056,
+        "gzip_bytes": 193518,
+        "raw_kib": 524.5,
+        "gzip_kib": 189.0
       },
-      "reduction_gzip_pct": -6.20
+      "reduction_gzip_pct": 3.97
     },
     "aarch64_apple_darwin": {
       "embed_lite_c": {
         "source": "lib/db/embed_lite_c.aln",
-        "raw_bytes": 641704,
-        "gzip_bytes": 204989,
-        "raw_kib": 626.7,
-        "gzip_kib": 200.2
+        "raw_bytes": 487752,
+        "gzip_bytes": 181742,
+        "raw_kib": 476.3,
+        "gzip_kib": 177.5
       },
       "embed_wasm_full": {
         "source": "lib/db/embed_wasm.aln",
-        "raw_bytes": 556160,
-        "gzip_bytes": 193273,
-        "raw_kib": 543.1,
-        "gzip_kib": 188.7
+        "raw_bytes": 484448,
+        "gzip_bytes": 191429,
+        "raw_kib": 473.1,
+        "gzip_kib": 186.9
       },
-      "reduction_gzip_pct": -6.06
+      "reduction_gzip_pct": 5.06
     }
   },
   "aql_standalone_elf": {
     "x86_64_linux": {
       "aql_core": {
         "source": "lib/db/aql.aln",
-        "raw_bytes": 932648,
-        "gzip_bytes": 316419,
-        "raw_kib": 910.8,
-        "gzip_kib": 309.0
+        "raw_bytes": 969256,
+        "gzip_bytes": 326413,
+        "raw_kib": 946.5,
+        "gzip_kib": 318.8
       },
       "aql_multi_full": {
         "source": "lib/db/aql_multi.aln",
-        "raw_bytes": 1716792,
-        "gzip_bytes": 580185,
-        "raw_kib": 1676.6,
-        "gzip_kib": 566.6
+        "raw_bytes": 1775856,
+        "gzip_bytes": 599116,
+        "raw_kib": 1734.2,
+        "gzip_kib": 585.1
       },
-      "reduction_gzip_pct": 45.46
+      "reduction_gzip_pct": 45.52
     },
     "aarch64_linux": {
       "aql_core": {
         "source": "lib/db/aql.aln",
-        "raw_bytes": 758952,
-        "gzip_bytes": 248009,
-        "raw_kib": 741.2,
-        "gzip_kib": 242.2
+        "raw_bytes": 741272,
+        "gzip_bytes": 258745,
+        "raw_kib": 723.9,
+        "gzip_kib": 252.7
       },
       "aql_multi_full": {
         "source": "lib/db/aql_multi.aln",
-        "raw_bytes": 1370536,
-        "gzip_bytes": 441563,
-        "raw_kib": 1338.4,
-        "gzip_kib": 431.2
+        "raw_bytes": 1344608,
+        "gzip_bytes": 467532,
+        "raw_kib": 1313.1,
+        "gzip_kib": 456.6
       },
-      "reduction_gzip_pct": 43.83
+      "reduction_gzip_pct": 44.66
     }
   }
 }
