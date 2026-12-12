@@ -5461,7 +5461,7 @@ fn xa_air_opt_sf_w60_p(w: Val, blocks: Val, valtbl: Val) -> Val {
 
 /// True when `val (fix)` var `q` is provably in `[-2^58, 2^58 - 1]` (via `(range)` fact or join of `l.fix.word(w60)` edges).
 // local
-fn xa_air_opt_sf_vfix60_p(q: Val, blocks: Val, nb: Val, valtbl: Val) -> Val {
+fn xa_air_opt_sf_vfix60_p(q: Val, blocks: Val, nb: Val, valtbl: Val, inst_tgts: Val) -> Val {
     let rg = xa_air_opt_kb_param_rng(xa_air_v_val_facts(q, valtbl));
     if (pairp(rg) && (head(rg) >= -288230376151711744) && (tail(rg) <= 288230376151711743)) {
         true
@@ -5487,12 +5487,10 @@ fn xa_air_opt_sf_vfix60_p(q: Val, blocks: Val, nb: Val, valtbl: Val) -> Val {
             }
         } else if (nth(0, st) > 0) {
             let blk = al_vec_ref(blocks, nth(0, st));
-            let pos = xa_air_opt_sf_param_pos(xa_air_blk_params(blk), q, 0);
-            let eds = if (pos >= 0) {
-                xa_air_uiv2_edges(blocks, 0, nb, xa_air_blk_name(blk).to_string(), pos, None)
-            } else {
-                None
-            };
+            let bn = xa_air_blk_name(blk).to_string();
+            let bad = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), || inst_tgts.contains_key(bn));
+            let pos = (if al_truthy(&(bad)) { -1 } else { xa_air_opt_sf_param_pos(xa_air_blk_params(blk), q, 0) });
+            let eds = (if (pos >= 0) { xa_air_uiv2_edges(blocks, 0, nb, bn, pos, None) } else { None });
             (if pairp(eds) { xa_air_opt_sf_vfix60_eds_ok(eds, q, blocks, valtbl) } else { None })
         } else {
             None
@@ -5563,21 +5561,25 @@ fn xa_air_opt_sf_vfix60_eds_ok(eds: Val, q: Val, blocks: Val, valtbl: Val) -> Va
 
 /// Check whether every incoming edge arg to `(bn, pos)` (ignoring self-id `pn`) is `fit61` (`mode=0`) or `fit60` (`mode=1`).
 // local
-fn xa_air_opt_sf_bp_fit_p(bn: Val, pos: i64, pn: Val, blocks: Vec<Val>, nb: i64, valtbl: Val, mode: i64) -> Val {
+fn xa_air_opt_sf_bp_fit_p(bn: Val, pos: i64, pn: Val, blocks: Vec<Val>, nb: i64, valtbl: Val, inst_tgts: Val, mode: i64) -> Val {
     let eds = xa_air_uiv2_edges(blocks, 0, nb, bn, pos, None);
-    (if pairp(eds) { xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb, valtbl, mode) } else { None })
+    if pairp(eds) {
+        xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb, valtbl, inst_tgts, mode)
+    } else {
+        None
+    }
 }
 
 /// Verifies every non-self incoming edge of an `i64` block param satisfies `fit61` (`mode=0`) or `fit60` (`mode=1`).
 // local
-fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val, mode: i64) -> Val {
+fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val, inst_tgts: Val, mode: i64) -> Val {
     if eds.is_none() {
         true
     } else {
         let a = tail(head(eds));
         let tg = xa_air_v_op_tag(a);
         if (al_eq(tg, sym("var")) && (xa_air_v_op_arg1(a) == pn)) {
-            xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode)
+            xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
         } else if al_eq(tg, sym("imm-i")) {
             let k = xa_air_v_op_arg1(a);
             if al_truthy(&(xa_air_opt_kb_word_p(k))) {
@@ -5586,7 +5588,7 @@ fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val,
                     } else {
                         ((k >= -288230376151711744) && (k <= 288230376151711743))
                     })) {
-                    xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode)
+                    xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
                 } else {
                     None
                 }
@@ -5623,7 +5625,7 @@ fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val,
                                             || if (op2 == "l.val.bits") {
                                                 if pairp(a2) {
                                                     if al_eq(xa_air_v_op_tag(head(a2)), sym("var")) {
-                                                        xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(head(a2)), blocks, nb, valtbl)
+                                                        xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(head(a2)), blocks, nb, valtbl, inst_tgts)
                                                     } else {
                                                         None
                                                     }
@@ -5658,7 +5660,7 @@ fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val,
                 }
             } } else { None }) }) });
             if al_truthy(&(ok)) {
-                xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode)
+                xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
             } else {
                 None
             }
@@ -5670,20 +5672,24 @@ fn xa_air_opt_sf_bp_eds_ok(eds: Val, pn: Val, blocks: Val, nb: i64, valtbl: Val,
 
 /// Seed `fit61-m` and `fit60-m` for `i64` block params of block `blk`.
 // local
-fn xa_air_opt_sf_seed_bps(bn: Val, bps: Val, j: i64, blocks: Val, nb: Val, valtbl: Val, f61: Val, f60: Val) -> Val {
+fn xa_air_opt_sf_seed_bps(bn: Val, bps: Val, j: i64, blocks: Val, nb: Val, valtbl: Val, inst_tgts: Val, f61: Val, f60: Val) -> Val {
     if bps.is_none() {
         cons(f61, f60)
     } else {
         let p = head(bps);
         let pn = xa_air_v_param_name(p);
         let pty = xa_air_v_param_type(p).to_string();
-        let ok61 = (if (pty == "i64") { xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, 0) } else { None });
-        let ok60 = if al_truthy(&(ok61)) {
-            xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, 1)
+        let ok61 = if (pty == "i64") {
+            xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, inst_tgts, 0)
         } else {
             None
         };
-        xa_air_opt_sf_seed_bps(bn, tail(bps), al_wrap((j + 1)), blocks, nb, valtbl, (if al_truthy(&(ok61)) { map_put(f61, pn, true) } else { f61 }), (if al_truthy(&(ok60)) { map_put(f60, pn, true) } else { f60 }))
+        let ok60 = if al_truthy(&(ok61)) {
+            xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, inst_tgts, 1)
+        } else {
+            None
+        };
+        xa_air_opt_sf_seed_bps(bn, tail(bps), al_wrap((j + 1)), blocks, nb, valtbl, inst_tgts, (if al_truthy(&(ok61)) { map_put(f61, pn, true) } else { f61 }), (if al_truthy(&(ok60)) { map_put(f60, pn, true) } else { f60 }))
     }
 }
 
@@ -5782,7 +5788,7 @@ fn xa_air_opt_sf_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, uses_m: Val
                 let y_op = (if al_eq(mk, sym("imm-r")) { vec![sym("imm-i"), nth(2, m)] } else { nth(2, m) });
                 let k = nth(3, m);
                 let fp2 = xa_air_opt_sf_track_fit61(tv, op, vec![x_op, y_op], valtbl, fit1, fit01, lt_m, ge0_m);
-                let need_f61 = ((!(al_eq(mk, sym("both")))) && ((k == 3) && ((op == "l.add") || (op == "l.sub"))));
+                let need_f61 = ((k == 3) && ((op == "l.add") || (op == "l.sub")));
                 if (al_truthy(&(need_f61)) && (!head(fp2).contains_key(tv))) {
                     xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm_m, len1, ak1, subst, tid, kacc, schg)
                 } else {
@@ -5931,7 +5937,7 @@ fn xa_air_opt_sf_edge_lt(ci: Val, pol: Val, lt_m: Val, ge0_m: Val, f61: Val, len
 
 /// Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 // local
-fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cnt: Val, valtbl: Val, uses_m: Val, sar3_m: Val, f60_seed: Val, nomv: Val, st_em: Val, edge_m: Val, subst: Val, tid: i64, edits: Val) -> Val {
+fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cnt: Val, valtbl: Val, uses_m: Val, sar3_m: Val, f60_seed: Val, nomv: Val, inst_tgts: Val, st_em: Val, edge_m: Val, subst: Val, tid: i64, edits: Val) -> Val {
     if rpo.is_none() {
         vec![edits, subst]
     } else {
@@ -5939,7 +5945,8 @@ fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cn
         let blk = al_vec_ref(blocks, b);
         let iv = xa_air_blk_insts(blk);
         let nb = blocks.len();
-        let hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler");
+        let bn = xa_air_blk_name(blk).to_string();
+        let hnd = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), || inst_tgts.contains_key(bn));
         let d = (if ((b > 0) && (!al_truthy(&(hnd)))) { idom.get(b) } else { None });
         let inh = (if al_truthy(&(hnd)) { None } else { (if edge_m.contains_key(b) { edge_m.get(b) } else { (if (!d.is_none()) { st_em.get(d) } else { None }) }) });
         let shl_ok = (if al_truthy(&(nomv)) { nomv } else { (pred_cnt.get(b) == 1) });
@@ -5951,7 +5958,7 @@ fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cn
         let len0 = (if pairp(inh) { nth(5, inh) } else { HashMap::new() });
         let ak0 = (if pairp(inh) { nth(6, inh) } else { HashMap::new() });
         let bf = if ((b > 0) && (!al_truthy(&(hnd))) && pairp(xa_air_blk_params(blk))) {
-            xa_air_opt_sf_seed_bps(xa_air_blk_name(blk).to_string(), xa_air_blk_params(blk), 0, blocks, nb, valtbl, f61a, f60a)
+            xa_air_opt_sf_seed_bps(bn, xa_air_blk_params(blk), 0, blocks, nb, valtbl, inst_tgts, f61a, f60a)
         } else {
             cons(f61a, f60a)
         };
@@ -6046,7 +6053,7 @@ fn xa_air_opt_sf_rpo(rpo: Val, blocks: Vec<Val>, blkidx: Val, idom: Val, pred_cn
         } else {
             edge_m
         };
-        xa_air_opt_sf_rpo(tail(rpo), blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, map_put(st_em, b, ex), em1, nsubst, nth(2, r), ned)
+        xa_air_opt_sf_rpo(tail(rpo), blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, inst_tgts, map_put(st_em, b, ex), em1, nsubst, nth(2, r), ned)
     }
 }
 
@@ -6072,7 +6079,8 @@ pub fn xa_air_opt_l_shl_factor_core_ex(fn_: Val, f60_seed: Val) -> Val {
         let pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, HashMap::new());
         let uses_m = xa_air_opt_count_uses_blks(blocks, 0, nb, HashMap::new());
         let sar3_m = xa_air_opt_sf_sar3_uses(reverse(rpo), blocks, HashMap::new());
-        let r = xa_air_opt_sf_rpo(rpo, blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new());
+        let it = xa_air_dbp_inst_tgts_blks(blocks, 0, nb, HashMap::new());
+        let r = xa_air_opt_sf_rpo(rpo, blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, it, HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new());
         let ed = nth(0, r);
         let sub = nth(1, r);
         if (ed.len() == 0) {

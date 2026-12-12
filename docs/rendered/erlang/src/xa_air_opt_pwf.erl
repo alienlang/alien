@@ -2255,7 +2255,7 @@ xa_air_opt_pwf_fn_ro(Fn, RoFns) ->
         end
     end,
     Nm = al_str(xa_air_fn_name(Res)),
-    case (al_truthy(xa_air_opt_loop_enabled_p(Res)) andalso (Nm =:= xa_air_opt_kd_base_nm(Nm))) of
+    case (al_truthy(xa_air_opt_loop_enabled_p(Res)) andalso (Nm =:= xa_air_opt_kd_pwf_owner(Res, Nm))) of
         true -> xa_air_opt_l_shl_factor_fn(Res);
         false -> Res
     end.
@@ -5694,12 +5694,17 @@ xa_air_opt_kd_collect_seeds(Fns, Data) ->
         false -> al_cons(al_put(al_car(Sr), '__hrel_ipa__', Hr), al_cdr(Sr))
     end.
 
-%% Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
+%% Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
 % local
-xa_air_opt_kd_base_nm(Nm) ->
+xa_air_opt_kd_pwf_owner(Fn, Nm) ->
     N = al_len(Nm),
     case ((N > 5) andalso al_truthy(string_eq_at(Nm, al_wrap((N - 5)), "__pwf"))) of
-        true -> al_sub(Nm, 0, al_wrap((N - 5)));
+        true ->
+            Base = al_sub(Nm, 0, al_wrap((N - 5))),
+            case (xa_air_v_get_attr(xa_air_fn_attrs(Fn), "ipa-owner") =:= al_cons(true, Base)) of
+                true -> Base;
+                false -> Nm
+            end;
         false -> Nm
     end.
 
@@ -5709,7 +5714,7 @@ xa_air_opt_kd_apply_one(Fn, KdCtx) ->
         true -> Fn;
         false ->
             Nm = al_str(xa_air_fn_name(Fn)),
-            Bnm = xa_air_opt_kd_base_nm(Nm),
+            Bnm = xa_air_opt_kd_pwf_owner(Fn, Nm),
             OkEsc = ((not maps:is_key(Nm, al_car(KdCtx))) andalso (not maps:is_key(Bnm, al_car(KdCtx)))),
             OkMl = case al_truthy(OkEsc) of true -> xa_air_opt_kd_mod_local_ok_p(Fn); false -> nil end,
             Fn1 = case ((not al_truthy(OkMl)) orelse
@@ -5730,7 +5735,7 @@ xa_air_opt_kd_apply_one(Fn, KdCtx) ->
                         false -> Fn
                     end
             end,
-            Hr = case (al_truthy(OkEsc) andalso (al_truthy(OkMl) orelse (not (Nm =:= Bnm)))) of
+            Hr = case al_truthy(OkMl) of
                 true -> maps:get('__hrel_ipa__', al_car(KdCtx), nil);
                 false -> nil
             end,

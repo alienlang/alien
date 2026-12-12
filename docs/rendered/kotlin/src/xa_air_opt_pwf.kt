@@ -2122,7 +2122,7 @@ fun xaAirOptPwfFnRo(fn: Any?, roFns: Any?): Any? {
         }
     }
     val nm = xaAirFnName(res).toString()
-    if (xaAirOptLoopEnabledP(res) != null && nm == xaAirOptKdBaseNm(nm)) {
+    if (xaAirOptLoopEnabledP(res) != null && nm == xaAirOptKdPwfOwner(res, nm)) {
         return xaAirOptLShlFactorFn(res)
     } else {
         return res
@@ -5363,11 +5363,16 @@ fun xaAirOptKdCollectSeeds(fns: Any?, data: Any?): Any? {
     }
 }
 
-// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
-private fun xaAirOptKdBaseNm(nm: Any?): Any? {
+// Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
+private fun xaAirOptKdPwfOwner(fn: Any?, nm: Any?): Any? {
     val n = nm.size
     if (n > 5L && (stringEqAt(nm, n - 5L, "__pwf")) != null) {
-        return substring(nm, 0L, n - 5L)
+        val base = substring(nm, 0L, n - 5L)
+        if (xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner") == Pair(true, base)) {
+            return base
+        } else {
+            return nm
+        }
     } else {
         return nm
     }
@@ -5379,7 +5384,7 @@ fun xaAirOptKdApplyOne(fn: Any?, kdCtx: Any?): Any? {
         return fn
     } else {
         val nm = xaAirFnName(fn).toString()
-        val bnm = xaAirOptKdBaseNm(nm)
+        val bnm = xaAirOptKdPwfOwner(fn, nm)
         val okEsc = (!kdCtx.first.containsKey(nm) && !kdCtx.first.containsKey(bnm))
         val okMl = (okEsc != null && xaAirOptKdModLocalOkP(fn) != null)
         val fn1 = run {
@@ -5401,7 +5406,7 @@ fun xaAirOptKdApplyOne(fn: Any?, kdCtx: Any?): Any? {
                 }
             }
         }
-        val hr = if (okEsc != null && (okMl != null || !(nm == bnm))) kdCtx.first["__hrel_ipa__"] else null
+        val hr = if (okMl != null) kdCtx.first["__hrel_ipa__"] else null
         if (hr == null) {
             return fn1
         } else {

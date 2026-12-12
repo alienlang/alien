@@ -5146,7 +5146,7 @@ pub fn xa_air_opt_l_cold_sink_fn(fn_: Val) -> Val {
         let preds_m = nth(0, pri);
         let rpo = nth(1, pri);
         let idom = nth(2, pri);
-        if al_truthy(&(xa_air_opt_rpo_has_hcase_p(rpo, blocks))) {
+        if ((!(xa_list_len(rpo) == nb)) || al_truthy(&(xa_air_opt_rpo_has_hcase_p(rpo, blocks)))) {
             fn_
         } else {
             let rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());

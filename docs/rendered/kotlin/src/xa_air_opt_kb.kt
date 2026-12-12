@@ -5643,7 +5643,7 @@ fun xaAirOptLColdSinkFn(fn: Any?): Any? {
         val predsM = nth(0L, pri)
         val rpo = nth(1L, pri)
         val idom = nth(2L, pri)
-        if ((xaAirOptRpoHasHcaseP(rpo, blocks)) != null) {
+        if (!(xaListLen(rpo) == nb) || (xaAirOptRpoHasHcaseP(rpo, blocks)) != null) {
             return fn
         } else {
             val rpoPos = xaAirOptBuildRpoNum(rpo, 0L, emptyMap())

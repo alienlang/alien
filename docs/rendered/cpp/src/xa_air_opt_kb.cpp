@@ -6889,7 +6889,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto preds_m = al_nth(int64_t{0}, pri);
     const auto rpo = al_nth(int64_t{1}, pri);
     const auto idom = al_nth(int64_t{2}, pri);
-    if (al_truthy(xa_air_opt_rpo_has_hcase_p(rpo, blocks))) {
+    if ((!(xa_list_len(rpo) == nb)) || al_truthy(xa_air_opt_rpo_has_hcase_p(rpo, blocks))) {
       return fn;
     } else {
       const auto rpo_pos = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});

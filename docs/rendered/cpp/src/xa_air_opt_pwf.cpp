@@ -518,7 +518,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_pwf_gc_param_set(auto ps, auto acc);
 [[nodiscard]] AlVal xa_air_opt_l_dp_loop_insts_ok_p(std::vector<AlVal> insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_opt_l_dp_loop_srng_rec(auto from_b, auto tid, auto cfg, auto srng, auto cmp_m, int64_t depth);
-[[nodiscard]] AlVal xa_air_opt_kd_base_nm(auto nm);
+[[nodiscard]] AlVal xa_air_opt_kd_pwf_owner(auto fn, auto nm);
 [[nodiscard]] AlVal xa_air_opt_kd_apply_one(auto fn, auto kd_ctx);
 [[nodiscard]] AlVal xa_air_opt_kd_st_hoist_sub64_ok();
 [[nodiscard]] AlVal xa_air_ipa_lsub_fp(auto fns, auto pris, auto cands, auto rel_m, int64_t rnd);
@@ -2849,7 +2849,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto nm = al_str(xa_air_fn_name(res));
-  if (al_truthy(xa_air_opt_loop_enabled_p(res)) && al_equal(nm, xa_air_opt_kd_base_nm(nm))) {
+  if (al_truthy(xa_air_opt_loop_enabled_p(res)) &&
+    al_equal(nm, xa_air_opt_kd_pwf_owner(res, nm))) {
     return xa_air_opt_l_shl_factor_fn(res);
   } else {
     return res;
@@ -6576,12 +6577,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
+/// Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
 // local
-[[nodiscard]] AlVal xa_air_opt_kd_base_nm(auto nm) {
+[[nodiscard]] AlVal xa_air_opt_kd_pwf_owner(auto fn, auto nm) {
   const auto n = al_len(nm);
   if ((n > int64_t{5}) && al_string_eq_at(nm, al_fx_sub(n, int64_t{5}), "__pwf")) {
-    return al_sub(nm, int64_t{0}, al_fx_sub(n, int64_t{5}));
+    const auto base = al_sub(nm, int64_t{0}, al_fx_sub(n, int64_t{5}));
+    if (al_equal(xa_air_v_get_attr(xa_air_fn_attrs(fn), "ipa-owner"), al_cons(true, base))) {
+      return base;
+    } else {
+      return nm;
+    }
   } else {
     return nm;
   }
@@ -6593,7 +6599,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return fn;
   } else {
     const auto nm = al_str(xa_air_fn_name(fn));
-    const auto bnm = xa_air_opt_kd_base_nm(nm);
+    const auto bnm = xa_air_opt_kd_pwf_owner(fn, nm);
     const auto ok_esc = ((!(al_has(al_head(kd_ctx), nm))) && (!(al_has(al_head(kd_ctx), bnm))));
     const auto ok_ml = al_and(ok_esc, [&]() -> AlVal { return xa_air_opt_kd_mod_local_ok_p(fn); });
     const auto fn1 = [&]() -> AlVal {
@@ -6617,7 +6623,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       }
     }();
-    const auto hr = al_if((al_truthy(ok_esc) && (al_truthy(ok_ml) || (!(al_equal(nm, bnm))))), [&]() { return al_get(al_head(kd_ctx), al_sym("__hrel_ipa__")); }, [&]() { return nullptr; });
+    const auto hr = al_if(al_truthy(ok_ml), [&]() { return al_get(al_head(kd_ctx), al_sym("__hrel_ipa__")); }, [&]() { return nullptr; });
     if (al_is_null(hr)) {
       return fn1;
     } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 314 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5813,7 +5813,7 @@ function xaAirUiv2IvGcP(iv: readonly unknown[], i: bigint, n: bigint): unknown {
           () => (
             pairp(as) &&
             (
-              al_eq(xaAirVOpTag(head(as)), sym("sym")) &&
+              al_eq(xaAirVOpTag(head(as)), sym("imm-sym")) &&
               al_equal(al_str(xaAirVOpArg1(head(as))), "rt_w1d_vec_writable")
             )
           )
@@ -5824,6 +5824,22 @@ function xaAirUiv2IvGcP(iv: readonly unknown[], i: bigint, n: bigint): unknown {
       return true;
     } else {
       return xaAirUiv2IvGcP(iv, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly. */
+// local
+function xaAirUiv2PickFix(bps: unknown, h: bigint, bn: unknown, bodySet: unknown, allKs: unknown, blocks: unknown, nb: bigint, valtbl: unknown, frefs: unknown, cm: unknown, onlyPos: bigint): unknown {
+  if ((al_len(cm) === 0n)) {
+    return null;
+  } else {
+    const sel = xaAirUiv2FilterPos(xaAirUiv2PickParams(bps, 0n, h, bn, bodySet, allKs, blocks, nb, valtbl, frefs, cm, null), onlyPos);
+    const cm1 = xaAirUiv2SelPosSet(sel, new Map());
+    if (((sel === null) || (al_len(cm1) === al_len(cm)))) {
+      return sel;
+    } else {
+      return xaAirUiv2PickFix(bps, h, bn, bodySet, allKs, blocks, nb, valtbl, frefs, cm1, onlyPos);
     }
   }
 }
@@ -5883,17 +5899,7 @@ function xaAirUiv2TryRpo(fn: unknown, rpo: unknown, allKs: unknown, blocks: read
       const bodyKs = mapKeys(bodySet);
       const hotGc = xaAirUiv2BodyHotGcP(bodyKs, blocks);
       const cm0 = (al_truthy(hotGc) ? new Map() : ((onlyPos >= 0n) ? mapPut(new Map(), onlyPos, true) : xaAirUiv2CandPos(bps, 0n, frefs, valtbl, new Map())));
-      const sel0 = (
-        (al_len(cm0) === 0n)
-          ? null
-          : xaAirUiv2FilterPos(xaAirUiv2PickParams(bps, 0n, h, bn, bodySet, allKs, blocks, al_len(blocks), valtbl, frefs, cm0, null), onlyPos)
-      );
-      const cm1 = xaAirUiv2SelPosSet(sel0, new Map());
-      const sel = (
-        (sel0 === null)
-          ? null
-          : xaAirUiv2FilterPos(xaAirUiv2PickParams(bps, 0n, h, bn, bodySet, allKs, blocks, al_len(blocks), valtbl, frefs, cm1, null), onlyPos)
-      );
+      const sel = xaAirUiv2PickFix(bps, h, bn, bodySet, allKs, blocks, al_len(blocks), valtbl, frefs, cm0, onlyPos);
       if ((sel === null)) {
         return xaAirUiv2TryRpo(fn, tail(rpo), allKs, blocks, predsM, idom, beM, valtbl, frefs, instTgts, onlyPos, f60M);
       } else {

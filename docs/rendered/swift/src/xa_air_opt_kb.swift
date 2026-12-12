@@ -4991,7 +4991,7 @@ func xaAirOptLColdSinkFn(_ fn: Any?) -> Any? {
         let predsM = nth(0, pri)
         let rpo = nth(1, pri)
         let idom = nth(2, pri)
-        if (xaAirOptRpoHasHcaseP(rpo, blocks)) != nil {
+        if (!(xaListLen(rpo) == nb) || (xaAirOptRpoHasHcaseP(rpo, blocks)) != nil) {
             return fn
         } else {
             let rpoPos = xaAirOptBuildRpoNum(rpo, 0, [:])

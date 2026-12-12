@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5809,7 +5809,7 @@ fn xa_air_uiv2_iv_gc_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
                 || (
                     pairp(as_) &&
                     (
-                        al_eq(xa_air_v_op_tag(head(as_)), sym("sym")) &&
+                        al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
                         (xa_air_v_op_arg1(head(as_)).to_string() == "rt_w1d_vec_writable")
                     )
                 )
@@ -5821,6 +5821,22 @@ fn xa_air_uiv2_iv_gc_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
             true
         } else {
             xa_air_uiv2_iv_gc_p(iv, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
+// local
+fn xa_air_uiv2_pick_fix(bps: Val, h: i64, bn: Val, body_set: Val, all_ks: Val, blocks: Val, nb: i64, valtbl: Val, frefs: Val, cm: Val, only_pos: i64) -> Val {
+    if (cm.len() == 0) {
+        None
+    } else {
+        let sel = xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, nb, valtbl, frefs, cm, None), only_pos);
+        let cm1 = xa_air_uiv2_sel_pos_set(sel, HashMap::new());
+        if (sel.is_none() || (cm1.len() == cm.len())) {
+            sel
+        } else {
+            xa_air_uiv2_pick_fix(bps, h, bn, body_set, all_ks, blocks, nb, valtbl, frefs, cm1, only_pos)
         }
     }
 }
@@ -5880,17 +5896,7 @@ fn xa_air_uiv2_try_rpo(fn_: Val, rpo: Val, all_ks: Val, blocks: Vec<Val>, preds_
             let body_ks = map_keys(body_set);
             let hot_gc = xa_air_uiv2_body_hot_gc_p(body_ks, blocks);
             let cm0 = (if al_truthy(&(hot_gc)) { HashMap::new() } else { (if (only_pos >= 0) { map_put(HashMap::new(), only_pos, true) } else { xa_air_uiv2_cand_pos(bps, 0, frefs, valtbl, HashMap::new()) }) });
-            let sel0 = if (cm0.len() == 0) {
-                None
-            } else {
-                xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, blocks.len(), valtbl, frefs, cm0, None), only_pos)
-            };
-            let cm1 = xa_air_uiv2_sel_pos_set(sel0, HashMap::new());
-            let sel = if sel0.is_none() {
-                None
-            } else {
-                xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, blocks.len(), valtbl, frefs, cm1, None), only_pos)
-            };
+            let sel = xa_air_uiv2_pick_fix(bps, h, bn, body_set, all_ks, blocks, blocks.len(), valtbl, frefs, cm0, only_pos);
             if sel.is_none() {
                 xa_air_uiv2_try_rpo(fn_, tail(rpo), all_ks, blocks, preds_m, idom, be_m, valtbl, frefs, inst_tgts, only_pos, f60_m)
             } else {

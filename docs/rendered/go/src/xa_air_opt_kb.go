@@ -5840,7 +5840,7 @@ func xaAirOptLColdSinkFn(fn any) any {
 		predsM := nth(0, pri)
 		rpo := nth(1, pri)
 		idom := nth(2, pri)
-		if alTruthy(xaAirOptRpoHasHcaseP(rpo, blocks)) {
+		if ((!(xaListLen(rpo) == nb)) || alTruthy(xaAirOptRpoHasHcaseP(rpo, blocks))) {
 			return fn
 		} else {
 			rpoPos := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})

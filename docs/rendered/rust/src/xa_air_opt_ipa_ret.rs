@@ -5665,14 +5665,24 @@ fn xa_air_ipa_hrel_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, vr
             pairp(tail(args)) &&
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var"))) { {
             let lb = st.get(concat("lbv:", xa_air_v_op_arg1(nth(0, args))));
+            let ra = xa_air_ipa_lr_val_rng(nth(0, args), vrm);
             let rb = xa_air_ipa_lr_val_rng(nth(1, args), vrm);
-            if (pairp(lb) &&
-                pairp(rb) &&
-                (!head(rb).is_none()) &&
-                (head(rb) == tail(rb)) &&
-                ((tail(lb) + head(rb)) >= 0) &&
-                ((tail(lb) + head(rb)) <= 64)) {
-                map_put(st, concat("lbv:", d0), cons(head(lb), (tail(lb) + head(rb))))
+            let k = (if (pairp(rb) && (!head(rb).is_none()) && (head(rb) == tail(rb))) { head(rb) } else { None });
+            let no_wrap = (
+                (!k.is_none()) &&
+                (
+                    pairp(ra) &&
+                    (
+                        (!head(ra).is_none()) &&
+                        (
+                            ((head(ra) - k) >= -1152921504606846976) &&
+                            ((k >= 0) || ((!tail(ra).is_none()) && ((tail(ra) - k) <= 1152921504606846975)))
+                        )
+                    )
+                )
+            );
+            if (pairp(lb) && al_truthy(&(no_wrap)) && ((tail(lb) + k) >= 0) && ((tail(lb) + k) <= 64)) {
+                map_put(st, concat("lbv:", d0), cons(head(lb), (tail(lb) + k)))
             } else {
                 st
             }

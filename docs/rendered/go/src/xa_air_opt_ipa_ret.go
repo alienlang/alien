@@ -6484,14 +6484,16 @@ func xaAirIpaHrelInsts(insts any, i int64, n int64, valtbl any, cands any, vrm a
 				pairp(alTail(args)) &&
 				alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
 				lb := alGet(st, alCat("lbv:", xaAirVOpArg1(nth(0, args))))
+				ra := xaAirIpaLrValRng(nth(0, args), vrm)
 				rb := xaAirIpaLrValRng(nth(1, args), vrm)
-				if (pairp(lb) &&
-					pairp(rb) &&
-					(!(alHead(rb) == nil)) &&
-					alEqual(alHead(rb), alTail(rb)) &&
-					((alTail(lb) + alHead(rb)) >= 0) &&
-					((alTail(lb) + alHead(rb)) <= 64)) {
-					return alPut(st, alCat("lbv:", d0), alCons(alHead(lb), (alTail(lb) + alHead(rb))))
+				k := func() any { if (pairp(rb) && (!(alHead(rb) == nil)) && alEqual(alHead(rb), alTail(rb))) { return alHead(rb) }; return nil }()
+				noWrap := ((!(k == nil)) &&
+					pairp(ra) &&
+					(!(alHead(ra) == nil)) &&
+					((alHead(ra) - k) >= -1152921504606846976) &&
+					((k >= 0) || ((!(alTail(ra) == nil)) && ((alTail(ra) - k) <= 1152921504606846975))))
+				if (pairp(lb) && alTruthy(noWrap) && ((alTail(lb) + k) >= 0) && ((alTail(lb) + k) <= 64)) {
+					return alPut(st, alCat("lbv:", d0), alCons(alHead(lb), (alTail(lb) + k)))
 				} else {
 					return st
 				}

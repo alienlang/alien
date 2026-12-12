@@ -5937,14 +5937,16 @@ private fun xaAirIpaHrelInsts(insts: Any?, i: Long, n: Long, valtbl: Any?, cands
                 }
                 (op == "h.fx.sub" && pairp(args) && pairp(args.second) && xaAirVOpTag(nth(0L, args)) == "var") -> {
                     val lb = st["lbv:" + xaAirVOpArg1(nth(0L, args))]
+                    val ra = xaAirIpaLrValRng(nth(0L, args), vrm)
                     val rb = xaAirIpaLrValRng(nth(1L, args), vrm)
-                    if (pairp(lb) &&
-                        pairp(rb) &&
-                        rb.first != null &&
-                        rb.first == rb.second &&
-                        (lb.second + rb.first) >= 0L &&
-                        (lb.second + rb.first) <= 64L) {
-                        (st + ("lbv:" + d0 to Pair(lb.first, lb.second + rb.first)))
+                    val k = if (pairp(rb) && rb.first != null && rb.first == rb.second) rb.first else null
+                    val noWrap = (k != null &&
+                        pairp(ra) &&
+                        ra.first != null &&
+                        (ra.first - k) >= -1152921504606846976L &&
+                        (k >= 0L || (ra.second != null && (ra.second - k) <= 1152921504606846975L)))
+                    if (pairp(lb) && noWrap != null && (lb.second + k) >= 0L && (lb.second + k) <= 64L) {
+                        (st + ("lbv:" + d0 to Pair(lb.first, lb.second + k)))
                     } else {
                         st
                     }

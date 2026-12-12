@@ -6052,7 +6052,7 @@ xa_air_opt_l_cold_sink_fn(Fn) ->
             PredsM = al_nth(0, Pri),
             Rpo = al_nth(1, Pri),
             Idom = al_nth(2, Pri),
-            case al_truthy(xa_air_opt_rpo_has_hcase_p(Rpo, Blocks)) of
+            case ((not (xa_list_len(Rpo) =:= Nb)) orelse al_truthy(xa_air_opt_rpo_has_hcase_p(Rpo, Blocks))) of
                 true -> Fn;
                 false ->
                     RpoPos = xa_air_opt_build_rpo_num(Rpo, 0, #{}),

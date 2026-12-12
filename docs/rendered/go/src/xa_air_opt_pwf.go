@@ -2302,7 +2302,7 @@ func xaAirOptPwfFnRo(fn any, roFns any) any {
 		}
 	}()
 	nm := alStr(xaAirFnName(res))
-	if (alTruthy(xaAirOptLoopEnabledP(res)) && alEqual(nm, xaAirOptKdBaseNm(nm))) {
+	if (alTruthy(xaAirOptLoopEnabledP(res)) && alEqual(nm, xaAirOptKdPwfOwner(res, nm))) {
 		return xaAirOptLShlFactorFn(res)
 	} else {
 		return res
@@ -5531,12 +5531,17 @@ func xaAirOptKdCollectSeeds(fns any, data any) any {
 	}
 }
 
-// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
+// Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
 // local
-func xaAirOptKdBaseNm(nm any) any {
+func xaAirOptKdPwfOwner(fn any, nm any) any {
 	n := alLen(nm)
 	if ((n > 5) && alTruthy(stringEqAt(nm, alWrap((n - 5)), "__pwf"))) {
-		return alSub(nm, 0, alWrap((n - 5)))
+		base := alSub(nm, 0, alWrap((n - 5)))
+		if alEqual(xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner"), alCons(true, base)) {
+			return base
+		} else {
+			return nm
+		}
 	} else {
 		return nm
 	}
@@ -5548,7 +5553,7 @@ func xaAirOptKdApplyOne(fn any, kdCtx any) any {
 		return fn
 	} else {
 		nm := alStr(xaAirFnName(fn))
-		bnm := xaAirOptKdBaseNm(nm)
+		bnm := xaAirOptKdPwfOwner(fn, nm)
 		okEsc := ((!(alHas(alHead(kdCtx), nm))) && (!(alHas(alHead(kdCtx), bnm))))
 		okMl := alAnd(okEsc, func() any { return xaAirOptKdModLocalOkP(fn) })
 		fn1 := func() any {
@@ -5570,7 +5575,7 @@ func xaAirOptKdApplyOne(fn any, kdCtx any) any {
 				}
 			}
 		}()
-		hr := func() any { if (alTruthy(okEsc) && (alTruthy(okMl) || (!(alEqual(nm, bnm))))) { return alGet(alHead(kdCtx), alSym("__hrel_ipa__")) }; return nil }()
+		hr := func() any { if alTruthy(okMl) { return alGet(alHead(kdCtx), alSym("__hrel_ipa__")) }; return nil }()
 		if (hr == nil) {
 			return fn1
 		} else {

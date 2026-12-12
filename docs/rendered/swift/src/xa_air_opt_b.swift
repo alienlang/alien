@@ -5012,7 +5012,7 @@ private func xaAirOptSfW60P(_ w: Any?, _ blocks: Any?, _ valtbl: Any?) -> Any? {
 }
 
 /// True when `val (fix)` var `q` is provably in `[-2^58, 2^58 - 1]` (via `(range)` fact or join of `l.fix.word(w60)` edges).
-private func xaAirOptSfVfix60P(_ q: Any?, _ blocks: Any?, _ nb: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptSfVfix60P(_ q: Any?, _ blocks: Any?, _ nb: Any?, _ valtbl: Any?, _ instTgts: Any?) -> Any? {
     let rg = xaAirOptKbParamRng(xaAirVValFacts(q, valtbl))
     if (pairp(rg) && rg.0 >= -288230376151711744 && rg.1 <= 288230376151711743) {
         return true
@@ -5029,8 +5029,10 @@ private func xaAirOptSfVfix60P(_ q: Any?, _ blocks: Any?, _ nb: Any?, _ valtbl: 
                 (xaAirOptSfW60P(xaAirVOpArg1(`as`.0), blocks, valtbl)) != nil)
         } else if nth(0, st) > 0 {
             let blk = blocks[nth(0, st)]
-            let pos = xaAirOptSfParamPos(xaAirBlkParams(blk), q, 0)
-            let eds = (pos >= 0 ? xaAirUiv2Edges(blocks, 0, nb, String(xaAirBlkName(blk)), pos, nil) : nil)
+            let bn = String(xaAirBlkName(blk))
+            let bad = ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil || (instTgts.index(forKey: bn) != nil))
+            let pos = (bad != nil ? -1 : xaAirOptSfParamPos(xaAirBlkParams(blk), q, 0))
+            let eds = (pos >= 0 ? xaAirUiv2Edges(blocks, 0, nb, bn, pos, nil) : nil)
             return (pairp(eds) && (xaAirOptSfVfix60EdsOk(eds, q, blocks, valtbl)) != nil)
         } else {
             return nil
@@ -5079,25 +5081,25 @@ private func xaAirOptSfVfix60EdsOk(_ eds: Any?, _ q: Any?, _ blocks: Any?, _ val
 }
 
 /// Check whether every incoming edge arg to `(bn, pos)` (ignoring self-id `pn`) is `fit61` (`mode=0`) or `fit60` (`mode=1`).
-private func xaAirOptSfBpFitP(_ bn: Any?, _ pos: Int64, _ pn: Any?, _ blocks: [Any], _ nb: Int64, _ valtbl: Any?, _ mode: Int64) -> Any? {
+private func xaAirOptSfBpFitP(_ bn: Any?, _ pos: Int64, _ pn: Any?, _ blocks: [Any], _ nb: Int64, _ valtbl: Any?, _ instTgts: Any?, _ mode: Int64) -> Any? {
     let eds = xaAirUiv2Edges(blocks, 0, nb, bn, pos, nil)
-    return (pairp(eds) && (xaAirOptSfBpEdsOk(eds, pn, blocks, nb, valtbl, mode)) != nil)
+    return (pairp(eds) && (xaAirOptSfBpEdsOk(eds, pn, blocks, nb, valtbl, instTgts, mode)) != nil)
 }
 
 /// Verifies every non-self incoming edge of an `i64` block param satisfies `fit61` (`mode=0`) or `fit60` (`mode=1`).
-private func xaAirOptSfBpEdsOk(_ eds: Any?, _ pn: Any?, _ blocks: Any?, _ nb: Int64, _ valtbl: Any?, _ mode: Int64) -> Any? {
+private func xaAirOptSfBpEdsOk(_ eds: Any?, _ pn: Any?, _ blocks: Any?, _ nb: Int64, _ valtbl: Any?, _ instTgts: Any?, _ mode: Int64) -> Any? {
     if eds == nil {
         return true
     } else {
         let a = eds.0.1
         let tg = xaAirVOpTag(a)
         if (tg == "var" && xaAirVOpArg1(a) == pn) {
-            return xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, mode)
+            return xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, instTgts, mode)
         } else if tg == "imm-i" {
             let k = xaAirVOpArg1(a)
             return (xaAirOptKbWordP(k) != nil &&
                 (mode == 0 ? (k >= -1152921504606846976 && k <= 1152921504606846975) : (k >= -288230376151711744 && k <= 288230376151711743)) &&
-                (xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, mode)) != nil)
+                (xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, instTgts, mode)) != nil)
         } else if tg == "var" {
             let st = xaAirOptLicmSite(xaAirVOpArg1(a), valtbl, blocks)
             let ins = (pairp(st) ? nth(1, st) : nil)
@@ -5124,7 +5126,7 @@ private func xaAirOptSfBpEdsOk(_ eds: Any?, _ pn: Any?, _ blocks: Any?, _ nb: In
                                                 (op2 == "l.val.bits" &&
                                                     pairp(a2) &&
                                                     xaAirVOpTag(a2.0) == "var" &&
-                                                    (xaAirOptSfVfix60P(xaAirVOpArg1(a2.0), blocks, nb, valtbl)) != nil))
+                                                    (xaAirOptSfVfix60P(xaAirVOpArg1(a2.0), blocks, nb, valtbl, instTgts)) != nil))
                                         }()) != nil))
                             }
                         }()) != nil)
@@ -5139,7 +5141,7 @@ private func xaAirOptSfBpEdsOk(_ eds: Any?, _ pn: Any?, _ blocks: Any?, _ nb: In
                     return nil
                 }
             }())
-            return (ok != nil && (xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, mode)) != nil)
+            return (ok != nil && (xaAirOptSfBpEdsOk(eds.1, pn, blocks, nb, valtbl, instTgts, mode)) != nil)
         } else {
             return nil
         }
@@ -5147,15 +5149,15 @@ private func xaAirOptSfBpEdsOk(_ eds: Any?, _ pn: Any?, _ blocks: Any?, _ nb: In
 }
 
 /// Seed `fit61-m` and `fit60-m` for `i64` block params of block `blk`.
-private func xaAirOptSfSeedBps(_ bn: Any?, _ bps: Any?, _ j: Int64, _ blocks: Any?, _ nb: Any?, _ valtbl: Any?, _ f61: Any?, _ f60: Any?) -> Any? {
+private func xaAirOptSfSeedBps(_ bn: Any?, _ bps: Any?, _ j: Int64, _ blocks: Any?, _ nb: Any?, _ valtbl: Any?, _ instTgts: Any?, _ f61: Any?, _ f60: Any?) -> Any? {
     if bps == nil {
         return (f61, f60)
     } else {
         let p = bps.0
         let pn = xaAirVParamName(p)
         let pty = String(xaAirVParamType(p))
-        let ok61 = (pty == "i64" && (xaAirOptSfBpFitP(bn, j, pn, blocks, nb, valtbl, 0)) != nil)
-        let ok60 = (ok61 != nil && (xaAirOptSfBpFitP(bn, j, pn, blocks, nb, valtbl, 1)) != nil)
+        let ok61 = (pty == "i64" && (xaAirOptSfBpFitP(bn, j, pn, blocks, nb, valtbl, instTgts, 0)) != nil)
+        let ok60 = (ok61 != nil && (xaAirOptSfBpFitP(bn, j, pn, blocks, nb, valtbl, instTgts, 1)) != nil)
         return xaAirOptSfSeedBps(
             bn,
             bps.1,
@@ -5163,6 +5165,7 @@ private func xaAirOptSfSeedBps(_ bn: Any?, _ bps: Any?, _ j: Int64, _ blocks: An
             blocks,
             nb,
             valtbl,
+            instTgts,
             (ok61 != nil ? f61.merging([pn: true]) { _, new in new } : f61),
             (ok60 != nil ? f60.merging([pn: true]) { _, new in new } : f60)
         )
@@ -5300,7 +5303,7 @@ private func xaAirOptSfInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: A
                 let yOp = (mk == "imm-r" ? ["imm-i", nth(2, m)] : nth(2, m))
                 let k = nth(3, m)
                 let fp2 = xaAirOptSfTrackFit61(tv, op, [xOp, yOp], valtbl, fit1, fit01, ltM, ge0M)
-                let needF61 = (!(mk == "both") && k == 3 && (op == "l.add" || op == "l.sub"))
+                let needF61 = (k == 3 && (op == "l.add" || op == "l.sub"))
                 if (needF61 != nil && !(fp2.0.index(forKey: tv) != nil)) {
                     return xaAirOptSfInsts(
                         insts,
@@ -5563,7 +5566,7 @@ private func xaAirOptSfEdgeLt(_ ci: Any?, _ pol: Any?, _ ltM: Any?, _ ge0M: Any?
 }
 
 /// Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
-private func xaAirOptSfRpo(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ idom: Any?, _ predCnt: Any?, _ valtbl: Any?, _ usesM: Any?, _ sar3M: Any?, _ f60Seed: Any?, _ nomv: Any?, _ stEm: Any?, _ edgeM: Any?, _ subst: Any?, _ tid: Int64, _ edits: Any?) -> Any? {
+private func xaAirOptSfRpo(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ idom: Any?, _ predCnt: Any?, _ valtbl: Any?, _ usesM: Any?, _ sar3M: Any?, _ f60Seed: Any?, _ nomv: Any?, _ instTgts: Any?, _ stEm: Any?, _ edgeM: Any?, _ subst: Any?, _ tid: Int64, _ edits: Any?) -> Any? {
     if rpo == nil {
         return [edits, subst]
     } else {
@@ -5571,7 +5574,8 @@ private func xaAirOptSfRpo(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ idom:
         let blk = blocks[b]
         let iv = xaAirBlkInsts(blk)
         let nb = Int64(blocks.count)
-        let hnd = xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")
+        let bn = String(xaAirBlkName(blk))
+        let hnd = ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil || (instTgts.index(forKey: bn) != nil))
         let d = ((b > 0 && !(hnd != nil)) ? idom[b] : nil)
         let inh = ({
             if hnd != nil {
@@ -5592,22 +5596,7 @@ private func xaAirOptSfRpo(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ idom:
         let ge0 = (pairp(inh) ? nth(4, inh) : [:])
         let len0 = (pairp(inh) ? nth(5, inh) : [:])
         let ak0 = (pairp(inh) ? nth(6, inh) : [:])
-        let bf = ({
-            if (b > 0 && !(hnd != nil) && pairp(xaAirBlkParams(blk))) {
-                return xaAirOptSfSeedBps(
-                    String(xaAirBlkName(blk)),
-                    xaAirBlkParams(blk),
-                    0,
-                    blocks,
-                    nb,
-                    valtbl,
-                    f61a,
-                    f60a
-                )
-            } else {
-                return (f61a, f60a)
-            }
-        }())
+        let bf = ((b > 0 && !(hnd != nil) && pairp(xaAirBlkParams(blk))) ? xaAirOptSfSeedBps(bn, xaAirBlkParams(blk), 0, blocks, nb, valtbl, instTgts, f61a, f60a) : (f61a, f60a))
         let r = xaAirOptSfInsts(
             iv,
             0,
@@ -5694,6 +5683,7 @@ private func xaAirOptSfRpo(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ idom:
             sar3M,
             f60Seed,
             nomv,
+            instTgts,
             stEm.merging([b: ex]) { _, new in new },
             em1,
             nsubst,
@@ -5719,6 +5709,7 @@ func xaAirOptLShlFactorCoreEx(_ fn: Any?, _ f60Seed: Any?) -> Any? {
         let predCnt = xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, [:])
         let usesM = xaAirOptCountUsesBlks(blocks, 0, nb, [:])
         let sar3M = xaAirOptSfSar3Uses(reverse(rpo), blocks, [:])
+        let it = xaAirDbpInstTgtsBlks(blocks, 0, nb, [:])
         let r = xaAirOptSfRpo(
             rpo,
             blocks,
@@ -5730,6 +5721,7 @@ func xaAirOptLShlFactorCoreEx(_ fn: Any?, _ f60Seed: Any?) -> Any? {
             sar3M,
             f60Seed,
             nomv,
+            it,
             [:],
             [:],
             [:],

@@ -4662,7 +4662,7 @@ private fun xaAirR1LhSet(blocks: List<Any?>, b: Long, nb: Long, m: Any?): Any? {
 
 // Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 // non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
-private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, nb: Long, taken: Any?, sinkM: Any?, csubM: Any?, kept: Any?, chg: Any?): Any? {
+private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, nb: Long, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, kept: Any?, chg: Any?): Any? {
     if (i < 0L) {
         return listOf(xaAirListToVec(kept), taken, sinkM, csubM, chg)
     } else {
@@ -4672,12 +4672,14 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
         val dn = if (pairp(ds) && ds.second == null) xaAirVDstName(ds.first) else null
         val lca = if (dn == null) null else lm[dn]
         val can = (dn != null &&
+            !csubM.containsKey(b) &&
             xaAirR1PureSinkOpP(op) != null &&
             (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != null)
         when {
             (can != null &&
                 lca != null &&
                 !(lca == b) &&
+                !csubM.containsKey(lca) &&
                 (xaAirR1DomP(b, lca, idom, nb)) != null &&
                 (xaAirR1NoLhPathP(lca, b, idom, lhM, nb)) != null &&
                 !((xaAirR1BlkPinnedUsesP(blocks, lca, dn)) != null)) -> {
@@ -4695,6 +4697,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     taken,
                     (sinkM + (lca to Pair(ins, sinkM[lca]))),
                     csubM,
+                    sunkFrom,
                     kept,
                     true
                 )
@@ -4710,6 +4713,12 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                         us.second.second == null &&
                         !(us.first == b) &&
                         !(cadr(us) == b) &&
+                        !sunkFrom.containsKey(us.first) &&
+                        !sunkFrom.containsKey(cadr(us)) &&
+                        !sinkM.containsKey(us.first) &&
+                        !sinkM.containsKey(cadr(us)) &&
+                        !csubM.containsKey(us.first) &&
+                        !csubM.containsKey(cadr(us)) &&
                         (xaAirR1DomP(b, us.first, idom, nb)) != null &&
                         (xaAirR1DomP(b, cadr(us), idom, nb)) != null &&
                         (xaAirR1NoLhPathP(us.first, b, idom, lhM, nb)) != null &&
@@ -4746,6 +4755,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     (taken + (dn2 to true)),
                     sm2,
                     cs1,
+                    sunkFrom,
                     kept,
                     true
                 )
@@ -4765,6 +4775,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     taken,
                     sinkM,
                     csubM,
+                    sunkFrom,
                     Pair(ins, kept),
                     chg
                 )
@@ -4773,10 +4784,11 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
     }
 }
 
-private fun xaAirR1SbrBlks(blocks: List<Any?>, b: Long, nb: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, edits: Any?, chg: Any?): Any? {
-    if (b >= nb) {
+private fun xaAirR1SbrBlks(blocks: List<Any?>, rrpo: Any?, nb: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, edits: Any?, chg: Any?): Any? {
+    if (rrpo == null) {
         return listOf(edits, sinkM, csubM, chg)
     } else {
+        val b = rrpo.first
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
         val r = xaAirR1SbrScan(
@@ -4793,11 +4805,13 @@ private fun xaAirR1SbrBlks(blocks: List<Any?>, b: Long, nb: Long, lm: Any?, um: 
             taken,
             sinkM,
             csubM,
+            sunkFrom,
             null,
             null
         )
+        val bchg = nth(4L, r)
         val ed1 = run {
-            if ((nth(4L, r)) != null) {
+            if (bchg != null) {
                 (edits + (b to xaAirMkBlk(
                     b,
                     xaAirBlkName(blk),
@@ -4812,7 +4826,7 @@ private fun xaAirR1SbrBlks(blocks: List<Any?>, b: Long, nb: Long, lm: Any?, um: 
         }
         return xaAirR1SbrBlks(
             blocks,
-            b + 1L,
+            rrpo.second,
             nb,
             lm,
             um,
@@ -4822,8 +4836,9 @@ private fun xaAirR1SbrBlks(blocks: List<Any?>, b: Long, nb: Long, lm: Any?, um: 
             nth(1L, r),
             nth(2L, r),
             nth(3L, r),
+            if (bchg != null) (sunkFrom + (b to true)) else sunkFrom,
             ed1,
-            (chg != null || (nth(4L, r)) != null)
+            (chg != null || bchg != null)
         )
     }
 }
@@ -4837,32 +4852,38 @@ private fun xaAirOptR1SinkBrOnce(fn: Any?): Any? {
         return fn
     } else {
         val pri = xaAirOptBlksPri(blocks, blkidx)
+        val rpo = nth(1L, pri)
         val idom = nth(2L, pri)
-        val lhM = xaAirR1LhSet(blocks, 0L, nb, emptyMap())
-        val lm = xaAirR1LcaBlks(blocks, 0L, nb, emptyMap(), idom)
-        val um = xaAirR1UsesBlks(blocks, 0L, nb, emptyMap())
-        val r = xaAirR1SbrBlks(
-            blocks,
-            0L,
-            nb,
-            lm,
-            um,
-            idom,
-            lhM,
-            vt,
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            null
-        )
-        if (!((nth(3L, r)) != null)) {
+        if (!(xaListLen(rpo) == nb)) {
             return fn
         } else {
-            return xaAirOptRebuildFn(
-                fn,
-                xaAirR1SinkApply(blocks, 0L, nb, nth(0L, r), nth(1L, r), nth(2L, r), null)
+            val lhM = xaAirR1LhSet(blocks, 0L, nb, emptyMap())
+            val lm = xaAirR1LcaBlks(blocks, 0L, nb, emptyMap(), idom)
+            val um = xaAirR1UsesBlks(blocks, 0L, nb, emptyMap())
+            val r = xaAirR1SbrBlks(
+                blocks,
+                reverse(rpo),
+                nb,
+                lm,
+                um,
+                idom,
+                lhM,
+                vt,
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                null
             )
+            if (!((nth(3L, r)) != null)) {
+                return fn
+            } else {
+                return xaAirOptRebuildFn(
+                    fn,
+                    xaAirR1SinkApply(blocks, 0L, nb, nth(0L, r), nth(1L, r), nth(2L, r), null)
+                )
+            }
         }
     }
 }

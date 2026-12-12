@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 314 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8584,7 +8584,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           xa_air_opt_l_dp_nogc_call_p(op, xa_air_inst_attrs(ins)),
           [&]() -> AlVal {
             return (al_is_pair(as) &&
-              al_eq(xa_air_v_op_tag(al_head(as)), al_sym("sym")) &&
+              al_eq(xa_air_v_op_tag(al_head(as)), al_sym("imm-sym")) &&
               al_equal(al_str(xa_air_v_op_arg1(al_head(as))), "rt_w1d_vec_writable"));
           }
         );
@@ -8594,6 +8594,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return true;
     } else {
       return xa_air_uiv2_iv_gc_p(iv, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
+// local
+[[nodiscard]] AlVal xa_air_uiv2_pick_fix(auto bps, int64_t h, auto bn, auto body_set, auto all_ks, auto blocks, int64_t nb, auto valtbl, auto frefs, auto cm, int64_t only_pos) {
+  if (al_len(cm) == int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto sel = xa_air_uiv2_filter_pos(
+      xa_air_uiv2_pick_params(
+        bps,
+        int64_t{0},
+        h,
+        bn,
+        body_set,
+        all_ks,
+        blocks,
+        nb,
+        valtbl,
+        frefs,
+        cm,
+        nullptr
+      ),
+      only_pos
+    );
+    const auto cm1 = xa_air_uiv2_sel_pos_set(sel, AlMap{});
+    if (al_is_null(sel) || (al_len(cm1) == al_len(cm))) {
+      return sel;
+    } else {
+      return xa_air_uiv2_pick_fix(
+        bps,
+        h,
+        bn,
+        body_set,
+        all_ks,
+        blocks,
+        nb,
+        valtbl,
+        frefs,
+        cm1,
+        only_pos
+      );
     }
   }
 }
@@ -8651,53 +8695,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return xa_air_uiv2_cand_pos(bps, int64_t{0}, frefs, valtbl, AlMap{});
         }
       }();
-      const auto sel0 = [&]() -> AlVal {
-        if (al_len(cm0) == int64_t{0}) {
-          return nullptr;
-        } else {
-          return xa_air_uiv2_filter_pos(
-            xa_air_uiv2_pick_params(
-              bps,
-              int64_t{0},
-              h,
-              bn,
-              body_set,
-              all_ks,
-              blocks,
-              al_len(blocks),
-              valtbl,
-              frefs,
-              cm0,
-              nullptr
-            ),
-            only_pos
-          );
-        }
-      }();
-      const auto cm1 = xa_air_uiv2_sel_pos_set(sel0, AlMap{});
-      const auto sel = [&]() -> AlVal {
-        if (al_is_null(sel0)) {
-          return nullptr;
-        } else {
-          return xa_air_uiv2_filter_pos(
-            xa_air_uiv2_pick_params(
-              bps,
-              int64_t{0},
-              h,
-              bn,
-              body_set,
-              all_ks,
-              blocks,
-              al_len(blocks),
-              valtbl,
-              frefs,
-              cm1,
-              nullptr
-            ),
-            only_pos
-          );
-        }
-      }();
+      const auto sel = xa_air_uiv2_pick_fix(
+        bps,
+        h,
+        bn,
+        body_set,
+        all_ks,
+        blocks,
+        al_len(blocks),
+        valtbl,
+        frefs,
+        cm0,
+        only_pos
+      );
       if (al_is_null(sel)) {
         return xa_air_uiv2_try_rpo(
           fn,

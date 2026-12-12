@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7082,7 +7082,7 @@ func xaAirUiv2IvGcP(iv []any, i int64, n int64) any {
 					xaAirOptLDpNogcCallP(op, xaAirInstAttrs(ins)),
 					func() any {
 						return (pairp(as) &&
-							alEq(xaAirVOpTag(alHead(as)), alSym("sym")) &&
+							alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")) &&
 							alEqual(alStr(xaAirVOpArg1(alHead(as))), "rt_w1d_vec_writable"))
 					},
 				)
@@ -7092,6 +7092,25 @@ func xaAirUiv2IvGcP(iv []any, i int64, n int64) any {
 			return true
 		} else {
 			return xaAirUiv2IvGcP(iv, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
+// local
+func xaAirUiv2PickFix(bps any, h int64, bn any, bodySet any, allKs any, blocks any, nb int64, valtbl any, frefs any, cm any, onlyPos int64) any {
+	if (alLen(cm) == 0) {
+		return nil
+	} else {
+		sel := xaAirUiv2FilterPos(
+			xaAirUiv2PickParams(bps, 0, h, bn, bodySet, allKs, blocks, nb, valtbl, frefs, cm, nil),
+			onlyPos,
+		)
+		cm1 := xaAirUiv2SelPosSet(sel, map[any]any{})
+		if ((sel == nil) || (alLen(cm1) == alLen(cm))) {
+			return sel
+		} else {
+			return xaAirUiv2PickFix(bps, h, bn, bodySet, allKs, blocks, nb, valtbl, frefs, cm1, onlyPos)
 		}
 	}
 }
@@ -7148,53 +7167,7 @@ func xaAirUiv2TryRpo(fn any, rpo any, allKs any, blocks []any, predsM any, idom 
 					return xaAirUiv2CandPos(bps, 0, frefs, valtbl, map[any]any{})
 				}
 			}()
-			sel0 := func() any {
-				if (alLen(cm0) == 0) {
-					return nil
-				} else {
-					return xaAirUiv2FilterPos(
-						xaAirUiv2PickParams(
-							bps,
-							0,
-							h,
-							bn,
-							bodySet,
-							allKs,
-							blocks,
-							alLen(blocks),
-							valtbl,
-							frefs,
-							cm0,
-							nil,
-						),
-						onlyPos,
-					)
-				}
-			}()
-			cm1 := xaAirUiv2SelPosSet(sel0, map[any]any{})
-			sel := func() any {
-				if (sel0 == nil) {
-					return nil
-				} else {
-					return xaAirUiv2FilterPos(
-						xaAirUiv2PickParams(
-							bps,
-							0,
-							h,
-							bn,
-							bodySet,
-							allKs,
-							blocks,
-							alLen(blocks),
-							valtbl,
-							frefs,
-							cm1,
-							nil,
-						),
-						onlyPos,
-					)
-				}
-			}()
+			sel := xaAirUiv2PickFix(bps, h, bn, bodySet, allKs, blocks, alLen(blocks), valtbl, frefs, cm0, onlyPos)
 			if (sel == nil) {
 				return xaAirUiv2TryRpo(
 					fn,
