@@ -2682,7 +2682,7 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, DivOk) ->
     Am = al_at(Dk, 2),
     Pval = al_at(Iv, 2),
     C = al_at(Iv, 5),
-    B0 = xa_air_opt_loop_b0(Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
+    B0 = xa_air_opt_loop_b0_lp(Lp, Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
     Ml = xa_air_opt_loop_mat(al_at(Iv, 4), Lp, Fx, Am, al_cdr(B0), 0),
     Mt = case (xa_list_len(Cks) >= 4) of
         true -> 3;
@@ -2733,15 +2733,27 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, DivOk) ->
                 true -> al_cdr(Dv);
                 false -> xa_air_opt_loop_good("l.eq", al_car(Dv), ['imm-i', 0], al_cdr(Dv), Fx)
             end,
-            Lm1 = xa_air_opt_loop_semit(S3, "lv_lm1", "i64", "l.sub", [Lim, ['imm-i', 1]], Fx),
-            P2 = ((C > 1) andalso ((C band al_wrap((C - 1))) =:= 0)),
-            Np2 = case al_truthy(DivOk) of
+            T0S8 = case al_truthy(Pval) of
                 true ->
-                    ((not al_truthy(P2)) andalso
-                        (C > case al_truthy(Pval) of
-                            true -> 8;
-                            false -> 1
-                        end));
+                    ((C =:= 8) andalso (al_at(Iv, 4) =:= "lt") andalso (al_car(B0) =:= ['imm-i', 0]));
+                false -> nil
+            end,
+            Lm1 = case al_truthy(T0S8) of
+                true -> nil;
+                false -> xa_air_opt_loop_semit(S3, "lv_lm1", "i64", "l.sub", [Lim, ['imm-i', 1]], Fx)
+            end,
+            P2 = ((not al_truthy(T0S8)) andalso (C > 1) andalso ((C band al_wrap((C - 1))) =:= 0)),
+            Np2 = case (not al_truthy(T0S8)) of
+                true ->
+                    case al_truthy(DivOk) of
+                        true ->
+                            ((not al_truthy(P2)) andalso
+                                (C > case al_truthy(Pval) of
+                                    true -> 8;
+                                    false -> 1
+                                end));
+                        false -> nil
+                    end;
                 false -> nil
             end,
             Rd = case (al_truthy(P2) orelse al_truthy(Np2)) of
@@ -2762,11 +2774,14 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, DivOk) ->
                     false -> Rd
                 end
             end,
-            Xhi = case (al_truthy(P2) orelse al_truthy(Np2)) of
-                true -> xa_air_opt_loop_semit(al_cdr(Rm), "lv_xh", "i64", "l.sub", [al_car(Lm1), al_car(Rm)], Fx);
-                false -> case al_truthy(Pval) of
-                    true -> xa_air_opt_loop_semit(al_cdr(Lm1), "lv_xh", "i64", "l.and", [al_car(Lm1), ['imm-i', -8]], Fx);
-                    false -> Lm1
+            Xhi = case al_truthy(T0S8) of
+                true -> xa_air_opt_loop_semit(S3, "lv_xh", "i64", "l.sub", [Lim, ['imm-i', 8]], Fx);
+                false -> case (al_truthy(P2) orelse al_truthy(Np2)) of
+                    true -> xa_air_opt_loop_semit(al_cdr(Rm), "lv_xh", "i64", "l.sub", [al_car(Lm1), al_car(Rm)], Fx);
+                    false -> case al_truthy(Pval) of
+                        true -> xa_air_opt_loop_semit(al_cdr(Lm1), "lv_xh", "i64", "l.and", [al_car(Lm1), ['imm-i', -8]], Fx);
+                        false -> Lm1
+                    end
                 end
             end,
             Ulo = case al_truthy(Pval) of
@@ -4699,7 +4714,7 @@ xa_air_opt_loop_lsr(Fn, Fx, Lp, Iv) ->
         true -> nil;
         false ->
             Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
-            B0 = xa_air_opt_loop_b0(Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
+            B0 = xa_air_opt_loop_b0_lp(Lp, Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
             Ir = xa_air_opt_loop_sr_inits(Cands, al_car(B0), Lp, Iv, Fx, al_at(Dk, 2), al_cdr(B0), nil),
             xa_air_opt_loop_lsr_apply(Fn, Fx, Lp, Cands, Dk, Ir)
     end.

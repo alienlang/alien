@@ -4712,7 +4712,7 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
             }()) &&
             pairp(r1) &&
             r1.0.0 == 0 &&
-            xaBeX64PpTightLoopP(nth(1, r1.0), r1.1, 18) != nil) {
+            xaBeX64PpTightLoopP(nth(1, r1.0), r1.1, 42) != nil) {
             return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, ([191], acc))
         } else if (op == 3 &&
             nth(1, ins) == 5 &&

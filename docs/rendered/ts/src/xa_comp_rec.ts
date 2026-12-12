@@ -3177,8 +3177,7 @@ function xaAirPtwXferInsts(insts: unknown, i: unknown, n: unknown, st: unknown, 
           return xaAirPtwXferInsts(insts, al_wrap((i + 1n)), n, st1, cands, roFns, retp);
         }
       } else if (roFns.has(cn)) {
-        const st1 = ((dst === null) ? st : xaAirPwfKill(st, dst));
-        return xaAirPtwXferInsts(insts, al_wrap((i + 1n)), n, st1, cands, roFns, retp);
+        return xaAirPtwXferInsts(insts, al_wrap((i + 1n)), n, xaAirPtwKillDsts(xaAirInstDsts(ins), st), cands, roFns, retp);
       } else {
         return cons(null, st);
       }
@@ -4952,8 +4951,12 @@ function xaAirOptLPwfReopt(fn: unknown): unknown {
     al_truthy(xaAirOptLoopEnabledP(fn)))) {
     const f0 = xaAirOptLFnCore(xaAirOptBrSelectFn(fn));
     const f1 = xaAirOptLicmFn(f0);
-    const f2 = xaAirOptBwFn(xaAirOptLoopFn(f1));
-    return xaAirOptLO2Post(xaAirOptBrSelectFn(f2));
+    const f1b = (al_eq(f1, f0) ? f1 : xaAirOptLicmFn(xaAirOptLFnCore(f1)));
+    const f2 = xaAirOptBwFn(xaAirOptLoopFn(f1b));
+    const f3 = xaAirOptBrSelectFn(f2);
+    const f4a = ((al_eq(f2, f1b) && al_eq(f3, f2)) ? f3 : xaAirOptLFnCore(f3));
+    const f4 = (al_eq(f4a, f3) ? f3 : xaAirOptLicmFn(xaAirOptLFnCore(f4a)));
+    return xaAirOptLO2Post(f4);
   } else {
     return fn;
   }
@@ -5092,7 +5095,7 @@ export function xaAirOptLoopShortTripP(lim: unknown, iv: unknown, fx_2: unknown,
 /** Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions. */
 export function xaAirPtwModPass(fns: unknown, modData: unknown): unknown {
   const allNames = xaAirPtwAllNames(fns, new Map());
-  const roFns = xaAirPwfRoFns(fns, new Map());
+  const roFns = xaAirPtwCollectLeafs(fns, xaAirPwfRoFns(fns, new Map()));
   const c0 = xaAirPtwCollect(fns, allNames, new Map());
   if ((al_len(c0) === 0n)) {
     return fns;

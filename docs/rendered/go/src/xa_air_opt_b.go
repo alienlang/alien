@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5114,11 +5114,27 @@ func xaAirOptLCbrSingleUsesP(names any, usesM any) any {
 	)
 }
 
-// True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+// True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+// local
+func xaAirOptLicmVecKindP(facts any) any {
+	if (facts == nil) {
+		return nil
+	} else if (pairp(alHead(facts)) &&
+		alEqual(alHead(alHead(facts)), "kind") &&
+		pairp(alTail(alHead(facts))) &&
+		alEqual(nth(1, alHead(facts)), "vec")) {
+		return true
+	} else {
+		return xaAirOptLicmVecKindP(alTail(facts))
+	}
+}
+
+// True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 // never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 func xaAirOptLicmDconstP(ins any) any {
 	dsts := xaAirInstDsts(ins)
 	args := xaAirInstArgs(ins)
+	facts := xaAirInstFacts(ins)
 	return alAnd(
 		pairp(dsts),
 		func() any {
@@ -5137,7 +5153,12 @@ func xaAirOptLicmDconstP(ins any) any {
 											return alAnd(
 												alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")),
 												func() any {
-													return xaAirOptLicmStrKindP(xaAirInstFacts(ins))
+													return alOr(
+														xaAirOptLicmStrKindP(facts),
+														func() any {
+															return alOr(xaAirOptLicmVecKindP(facts), func() any { return xaAirOptLicmPvecKindP(facts) })
+														},
+													)
 												},
 											)
 										},

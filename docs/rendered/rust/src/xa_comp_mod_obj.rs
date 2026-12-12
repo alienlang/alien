@@ -1501,7 +1501,7 @@ fn xa_obj_x64_emit_bundle_with_tmpl(code_insts: Val, data_insts: Val, bss_size: 
     let ndata = xa_norm_insts(data_insts);
     let cp1 = xa_obj_x64_pass1(ncode, 0, HashMap::new(), None);
     let text_sz0 = nth(0, cp1);
-    let rt_pad = xa_align16_pad(text_sz0);
+    let rt_pad = xa_align32_pad(text_sz0);
     let rt_base = al_wrap((text_sz0 + rt_pad));
     let text_sz = al_wrap((rt_base + rt_pos));
     let shifted = xa_obj_x64_shift_sdefs(reverse(rt_sdefs), rt_base, nth(1, cp1), None);
