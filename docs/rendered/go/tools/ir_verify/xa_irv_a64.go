@@ -3319,6 +3319,11 @@ func xavA64StepClo(ins []any, st []any, wmask int64, nconsts XaiIntIntMap) (int6
 			(xavI2(ins) < 31) &&
 			(!((alAt(st, 11) & xavBit(xavI2(ins))) == 0))) {
 			return (clo0 | rbit)
+		} else if (alEq(op, alSym("adr-lbl-add")) &&
+			(rbit > 0) &&
+			alTruthy(xavA64CloLblP(xavI2(ins))) &&
+			(xavI3(ins) == 4)) {
+			return (clo0 | rbit)
 		} else {
 			return clo0
 		}

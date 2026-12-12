@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2619,21 +2619,58 @@ def xa_be_a64_peep_epi_const_lbl_p(lbl):
         else None
     )
 
+# True when instruction list `xs` publishes a multi-value return count to `[x28 + 216]`.
+# local
+def xa_be_a64_peep_has_mv_store_p(xs):
+    if (xs is None):
+        return None
+    elif al_truthy((
+        lambda ins:
+            (
+                pairp(ins) and
+                (
+                    (al_eq(head(ins), sym("str-x")) or al_eq(head(ins), sym("stur-x"))) and
+                    (al_equal(nth(2, ins), 28) and al_equal(nth(3, ins), 216))
+                )
+            )
+    )(head(xs))):
+        return True
+    else:
+        return xa_be_a64_peep_has_mv_store_p(tail(xs))
+
 # Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 # returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-# `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+# `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`, or split from MV-publish
+# epilogues preceded by `(str-x r 28 224)` (`r != 31`) when `has-mv` is true so single-value returns never merge into
+# multi-value `(ret)` epilogues).
 # local
-def xa_be_a64_peep_epi_match(term, rev_pref):
+def xa_be_a64_peep_epi_match(term, rev_pref, has_mv):
     if (pairp(rev_pref) and al_equal(head(rev_pref), [sym("ldp-post"), 29, 30, 31, 2])):
         tk = xa_be_a64_peep_epi_take(rev_pref, None, 0)
         n = nth(0, tk)
         core = nth(1, tk)
         rem = nth(2, tk)
         has_clr = (pairp(rem) and al_equal(head(rem), [sym("str-x"), 31, 28, 224]))
-        if (n >= 2):
-            return [n, has_clr, cons(term, core)]
-        else:
+        is_mv_pub = (
+            (
+                pairp(rem) and
+                (
+                    al_eq(head(head(rem)), sym("str-x")) and
+                    (
+                        al_equal(nth(2, head(rem)), 28) and
+                        (al_equal(nth(3, head(rem)), 224) and al_bool((not al_equal(nth(1, head(rem)), 31))))
+                    )
+                )
+            )
+            if al_truthy(has_mv)
+            else None
+        )
+        if (n < 2):
             return None
+        elif al_truthy(is_mv_pub):
+            return None
+        else:
+            return [n, has_clr, cons(term, core)]
     elif (al_eq(head(term), sym("ret")) and
         pairp(rev_pref) and
         al_equal(head(rev_pref), [sym("str-x"), 31, 28, 224]) and
@@ -2653,18 +2690,18 @@ def xa_be_a64_peep_epi_match(term, rev_pref):
 
 # Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
 # local
-def xa_be_a64_peep_epi_scan(xs, rev_pref, lbls_m, cnt_m, order):
+def xa_be_a64_peep_epi_scan(xs, rev_pref, lbls_m, cnt_m, order, has_mv):
     if (xs is None):
         return [lbls_m, cnt_m, reverse(order)]
     else:
         ins = head(xs)
         op = head(ins)
         if al_eq(op, sym("lbl")):
-            return xa_be_a64_peep_epi_scan(tail(xs), None, map_put(lbls_m, nth(1, ins), True), cnt_m, order)
+            return xa_be_a64_peep_epi_scan(tail(xs), None, map_put(lbls_m, nth(1, ins), True), cnt_m, order, has_mv)
         elif al_truthy(xa_be_a64_peep_epi_term_p(ins)):
-            mt = xa_be_a64_peep_epi_match(ins, rev_pref)
+            mt = xa_be_a64_peep_epi_match(ins, rev_pref, has_mv)
             if (mt is None):
-                return xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, cnt_m, order)
+                return xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, cnt_m, order, has_mv)
             else:
                 has_clr = nth(1, mt)
                 key = nth(2, mt)
@@ -2672,9 +2709,9 @@ def xa_be_a64_peep_epi_scan(xs, rev_pref, lbls_m, cnt_m, order):
                 tot = al_wrap(((0 if (prev is None) else head(prev)) + 1))
                 clr = al_wrap(((0 if (prev is None) else tail(prev)) + (1 if al_truthy(has_clr) else 0)))
                 ord1 = (cons(key, order) if (prev is None) else order)
-                return xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, map_put(cnt_m, key, cons(tot, clr)), ord1)
+                return xa_be_a64_peep_epi_scan(tail(xs), None, lbls_m, map_put(cnt_m, key, cons(tot, clr)), ord1, has_mv)
         else:
-            return xa_be_a64_peep_epi_scan(tail(xs), cons(ins, rev_pref), lbls_m, cnt_m, order)
+            return xa_be_a64_peep_epi_scan(tail(xs), cons(ins, rev_pref), lbls_m, cnt_m, order, has_mv)
 
 # Pick a collision-free module-unique local `.Ltm_<fn>_<n>` label name absent from `lbls-m`.
 # local
@@ -2724,16 +2761,16 @@ def xa_be_a64_peep_drop_n(xs, n):
 # Rewrite duplicate framed return/tail-call epilogues (including mixed `str xzr, [x28, #224]` + elided sites)
 # and `rt_val_t` return tails using pre-assigned `plan-m`.
 # local
-def xa_be_a64_peep_epi_rw(xs, plan_m, emitted_m, acc, chg):
+def xa_be_a64_peep_epi_rw(xs, plan_m, emitted_m, acc, chg, has_mv):
     if (xs is None):
         return cons(chg, reverse(acc))
     else:
         ins = head(xs)
         if al_truthy(xa_be_a64_peep_epi_term_p(ins)):
-            mt = xa_be_a64_peep_epi_match(ins, acc)
+            mt = xa_be_a64_peep_epi_match(ins, acc, has_mv)
             plan = (None if (mt is None) else plan_m.get(nth(2, mt)))
             if (plan is None):
-                return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg)
+                return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg, has_mv)
             else:
                 n = nth(0, mt)
                 has_clr = nth(1, mt)
@@ -2746,28 +2783,28 @@ def xa_be_a64_peep_epi_rw(xs, plan_m, emitted_m, acc, chg):
                 done = al_bool((key in emitted_m))
                 if al_eq(pk, sym("clr-only")):
                     if al_truthy(done):
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_clr), True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_clr), True, has_mv)
                     else:
                         acc1 = cons(ins, xa_rev_prepend(seq, cons([sym("str-x"), 31, 28, 224], cons([sym("lbl"), l0], base_clr))))
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True, has_mv)
                 elif al_eq(pk, sym("core-only")):
                     if al_truthy(done):
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_core), True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_core), True, has_mv)
                     else:
                         acc1 = cons(ins, xa_rev_prepend(seq, cons([sym("lbl"), l0], base_core)))
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True, has_mv)
                 elif al_eq(pk, sym("one-clr")):
                     if al_truthy(has_clr):
                         acc1 = cons(ins, xa_rev_prepend(seq, cons([sym("lbl"), l0], base_core)))
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, acc1, True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, acc1, True, has_mv)
                     else:
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_core), True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_core), True, has_mv)
                 else:
                     l1 = nth(2, plan)
                     if (not al_truthy(has_clr)):
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l1], base_core), True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l1], base_core), True, has_mv)
                     elif al_truthy(done):
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_clr), True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons([sym("b"), l0], base_clr), True, has_mv)
                     else:
                         acc1 = cons(
                             ins,
@@ -2776,9 +2813,9 @@ def xa_be_a64_peep_epi_rw(xs, plan_m, emitted_m, acc, chg):
                                 cons([sym("lbl"), l1], cons([sym("str-x"), 31, 28, 224], cons([sym("lbl"), l0], base_clr)))
                             )
                         )
-                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True)
+                        return xa_be_a64_peep_epi_rw(tail(xs), plan_m, map_put(emitted_m, key, True), acc1, True, has_mv)
         else:
-            return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg)
+            return xa_be_a64_peep_epi_rw(tail(xs), plan_m, emitted_m, cons(ins, acc), chg, has_mv)
 
 # Tail-merge identical framed return/tail-call epilogues (suffix-aware across `str xzr, [x28, #224]`) and `rt_val_t`
 # return tails inside functions, then thread jump stubs and strip orphaned unreachable `(lbl L) (b .Ltm_...)` stubs.
@@ -2788,7 +2825,8 @@ def xa_be_a64_peep_merge_epilogues(xs):
         al_truthy(xa_be_a64_str_pfx_p(head(tail(head(xs))), "__xat_"))):
         return xs
     else:
-        sc = xa_be_a64_peep_epi_scan(xs, None, {}, {}, None)
+        has_mv = xa_be_a64_peep_has_mv_store_p(xs)
+        sc = xa_be_a64_peep_epi_scan(xs, None, {}, {}, None, has_mv)
         lbls_m = nth(0, sc)
         cnt_m = nth(1, sc)
         order = nth(2, sc)
@@ -2800,7 +2838,7 @@ def xa_be_a64_peep_merge_epilogues(xs):
             if al_num_eq(al_len(plan_m), 0):
                 return xs
             else:
-                rw = xa_be_a64_peep_epi_rw(xs, plan_m, {}, None, None)
+                rw = xa_be_a64_peep_epi_rw(xs, plan_m, {}, None, None, has_mv)
                 if al_truthy(head(rw)):
                     return xa_be_a64_peep_strip_dead_blks(xa_be_a64_peep_thread_jmps(tail(rw)))
                 else:
