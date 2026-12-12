@@ -1,6 +1,6 @@
 {
   "schema": "alien-awfy-bench/1",
-  "commit": "c4e07f2c9",
+  "commit": "9dd748a19",
   "arch": "x86_64",
   "rounds": 9,
   "warmup": 3,
@@ -12,23 +12,23 @@
     "bun": "1.3.11"
   },
   "geomean_vs_alien": {
-    "cpp": 0.832,
-    "rust": 0.965,
-    "go": 1.255,
-    "node": 1.720,
-    "bun": 1.958
+    "cpp": 1.082,
+    "rust": 1.264,
+    "go": 1.622,
+    "node": 2.320,
+    "bun": 2.515
   },
   "benchmarks": [
-    {"id":"Richards","inner":10,"alien_ms":8.098,"cpp_ms":3.737,"rust_ms":5.214,"go_ms":4.577,"node_ms":7.515,"bun_ms":12.068,"vs_cpp":0.461,"vs_rust":0.644,"vs_go":0.565,"vs_node":0.928,"vs_bun":1.490},
-    {"id":"DeltaBlue","inner":12000,"alien_ms":12.482,"cpp_ms":7.568,"rust_ms":9.922,"go_ms":15.921,"node_ms":14.647,"bun_ms":16.337,"vs_cpp":0.606,"vs_rust":0.795,"vs_go":1.276,"vs_node":1.173,"vs_bun":1.309},
-    {"id":"NBody","inner":250000,"alien_ms":19.271,"cpp_ms":19.718,"rust_ms":13.303,"go_ms":23.365,"node_ms":23.772,"bun_ms":33.636,"vs_cpp":1.023,"vs_rust":0.690,"vs_go":1.212,"vs_node":1.234,"vs_bun":1.745},
-    {"id":"Mandelbrot","inner":500,"alien_ms":47.486,"cpp_ms":47.561,"rust_ms":47.218,"go_ms":46.888,"node_ms":46.573,"bun_ms":46.462,"vs_cpp":1.002,"vs_rust":0.994,"vs_go":0.987,"vs_node":0.981,"vs_bun":0.978},
-    {"id":"Sieve","inner":3000,"alien_ms":25.895,"cpp_ms":23.936,"rust_ms":20.665,"go_ms":36.596,"node_ms":66.147,"bun_ms":57.875,"vs_cpp":0.924,"vs_rust":0.798,"vs_go":1.413,"vs_node":2.554,"vs_bun":2.235},
-    {"id":"Queens","inner":1000,"alien_ms":14.599,"cpp_ms":7.433,"rust_ms":6.529,"go_ms":13.601,"node_ms":37.529,"bun_ms":34.303,"vs_cpp":0.509,"vs_rust":0.447,"vs_go":0.932,"vs_node":2.571,"vs_bun":2.350},
-    {"id":"Permute","inner":1000,"alien_ms":24.206,"cpp_ms":16.926,"rust_ms":16.890,"go_ms":22.470,"node_ms":65.207,"bun_ms":66.359,"vs_cpp":0.699,"vs_rust":0.698,"vs_go":0.928,"vs_node":2.694,"vs_bun":2.741},
-    {"id":"Towers","inner":600,"alien_ms":32.452,"cpp_ms":14.234,"rust_ms":24.673,"go_ms":16.448,"node_ms":74.320,"bun_ms":81.378,"vs_cpp":0.439,"vs_rust":0.760,"vs_go":0.507,"vs_node":2.290,"vs_bun":2.508},
-    {"id":"Bounce","inner":1500,"alien_ms":22.009,"cpp_ms":13.561,"rust_ms":14.878,"go_ms":25.383,"node_ms":36.777,"bun_ms":42.517,"vs_cpp":0.616,"vs_rust":0.676,"vs_go":1.153,"vs_node":1.671,"vs_bun":1.932},
-    {"id":"List","inner":1500,"alien_ms":20.243,"cpp_ms":21.453,"rust_ms":33.791,"go_ms":24.290,"node_ms":46.973,"bun_ms":46.872,"vs_cpp":1.060,"vs_rust":1.669,"vs_go":1.200,"vs_node":2.320,"vs_bun":2.315},
-    {"id":"Storage","inner":1000,"alien_ms":39.452,"cpp_ms":192.607,"rust_ms":356.000,"go_ms":647.012,"node_ms":74.365,"bun_ms":119.239,"vs_cpp":4.882,"vs_rust":9.024,"vs_go":16.400,"vs_node":1.885,"vs_bun":3.022}
+    {"id":"Richards","inner":10,"alien_ms":5.466,"cpp_ms":3.746,"rust_ms":5.009,"go_ms":4.355,"node_ms":7.599,"bun_ms":12.219,"vs_cpp":0.685,"vs_rust":0.916,"vs_go":0.797,"vs_node":1.390,"vs_bun":2.235},
+    {"id":"DeltaBlue","inner":12000,"alien_ms":9.734,"cpp_ms":7.825,"rust_ms":10.448,"go_ms":16.551,"node_ms":16.182,"bun_ms":15.587,"vs_cpp":0.804,"vs_rust":1.073,"vs_go":1.700,"vs_node":1.662,"vs_bun":1.601},
+    {"id":"NBody","inner":250000,"alien_ms":16.305,"cpp_ms":19.569,"rust_ms":13.898,"go_ms":21.964,"node_ms":35.749,"bun_ms":33.734,"vs_cpp":1.200,"vs_rust":0.852,"vs_go":1.347,"vs_node":2.193,"vs_bun":2.069},
+    {"id":"Mandelbrot","inner":500,"alien_ms":46.850,"cpp_ms":46.947,"rust_ms":46.739,"go_ms":47.530,"node_ms":47.565,"bun_ms":46.416,"vs_cpp":1.002,"vs_rust":0.998,"vs_go":1.015,"vs_node":1.015,"vs_bun":0.991},
+    {"id":"Sieve","inner":3000,"alien_ms":20.449,"cpp_ms":20.710,"rust_ms":21.432,"go_ms":37.506,"node_ms":70.436,"bun_ms":57.840,"vs_cpp":1.013,"vs_rust":1.048,"vs_go":1.834,"vs_node":3.444,"vs_bun":2.829},
+    {"id":"Queens","inner":1000,"alien_ms":7.597,"cpp_ms":7.663,"rust_ms":6.487,"go_ms":13.809,"node_ms":42.261,"bun_ms":33.876,"vs_cpp":1.009,"vs_rust":0.854,"vs_go":1.818,"vs_node":5.563,"vs_bun":4.459},
+    {"id":"Permute","inner":1000,"alien_ms":15.526,"cpp_ms":17.473,"rust_ms":16.644,"go_ms":22.425,"node_ms":59.716,"bun_ms":63.638,"vs_cpp":1.125,"vs_rust":1.072,"vs_go":1.444,"vs_node":3.846,"vs_bun":4.099},
+    {"id":"Towers","inner":600,"alien_ms":23.643,"cpp_ms":12.623,"rust_ms":25.133,"go_ms":15.509,"node_ms":76.519,"bun_ms":80.911,"vs_cpp":0.534,"vs_rust":1.063,"vs_go":0.656,"vs_node":3.236,"vs_bun":3.422},
+    {"id":"Bounce","inner":1500,"alien_ms":15.756,"cpp_ms":15.144,"rust_ms":13.867,"go_ms":24.758,"node_ms":27.539,"bun_ms":45.881,"vs_cpp":0.961,"vs_rust":0.880,"vs_go":1.571,"vs_node":1.748,"vs_bun":2.912},
+    {"id":"List","inner":1500,"alien_ms":19.403,"cpp_ms":21.401,"rust_ms":33.377,"go_ms":24.262,"node_ms":47.283,"bun_ms":40.950,"vs_cpp":1.103,"vs_rust":1.720,"vs_go":1.250,"vs_node":2.437,"vs_bun":2.110},
+    {"id":"Storage","inner":1000,"alien_ms":35.364,"cpp_ms":194.218,"rust_ms":359.239,"go_ms":629.065,"node_ms":70.917,"bun_ms":112.983,"vs_cpp":5.492,"vs_rust":10.158,"vs_go":17.788,"vs_node":2.005,"vs_bun":3.195}
   ]
 }

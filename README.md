@@ -136,8 +136,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Fast Compilation & Native Speed:**
   - Compiles **5.2x-37.7x faster** than C `-O2` / Rust `-O` (**67.9 ms** `-O1` cold)
   - Beats C `-O2` (**1.4x-2.5x**), Rust `-O` (**2.2x-5.3x**), Go (**1.3x-3.0x**), Node, Erlang, and Python across `parse-audit`, `eval-symbolic`, and `parallel-batch` on the 3.89M-node [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison) suite, leads `live-codegen` (**1.14x** Node, **3.55x** Python, **19.93x** C `-O2`, **68.95x** Rust `-O`), and compiles at `-O1` in **67.9 ms** (**1.06x** faster than Go `72.1 ms`)
-  - Beats Bun (**1.96x**), Node.js (**1.72x**), and Go (**1.26x**) geomean across all 11 [Are We Fast Yet](bench/awfy/README.md) benchmarks (**0.97x** Rust `-O`, **0.83x** C++ `-O3`, full safety)
-  - Wins **#1 overall** on AWFY `Storage` (**4.88x** C++, **9.02x** Rust, **16.40x** Go) and `List` (**1.06x** C++, **1.67x** Rust)
+  - **#1 overall** geomean across all 11 [Are We Fast Yet](bench/awfy/README.md) benchmarks vs 6 runtimes: **1.08x** faster than hand-devirtualized C++ (`clang++ 23.1 -O3`), **1.26x** faster than Rust (`rustc 1.99 -O`), **1.62x** Go, **2.32x** Node.js (V8), and **2.52x** Bun (JSC) with full bounds, overflow, and stack safety
+  - Wins **#1 overall** on AWFY `Storage` (**5.49x** C++, **10.16x** Rust, **17.79x** Go), `List` (**1.10x** C++, **1.72x** Rust), `Permute` (**1.13x** C++, **1.07x** Rust), and `Sieve` (**1.01x** C++, **1.05x** Rust), plus beats C++ `-O3` on `NBody` (**1.20x**) and `Queens` (**1.01x**) and beats Rust `-O` on `DeltaBlue` (**1.07x**) and `Towers` (**1.06x**)
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.8x fewer LLM tokens** (**12.2k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
@@ -151,7 +151,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **221-module** compiler (**201** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
+  - **222-module** compiler (**202** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (NIST FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, and non-moving `SecretSlot` key slabs) verified across **27** machine-checked Lean 4 proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - Faster than or at parity with OpenSSL 3.5.9 (up to **3.46x**) and Go 1.27.3 (up to **4.73x**) across PQC, ECC, AEAD, and hashes ([benchmarks](bench/crypto/README.md)).
@@ -1227,13 +1227,13 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 221-module compiler (`201` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 222-module compiler (`202` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 221 Stage-0 compiler sources (`201` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 222 Stage-0 compiler sources (`202` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 16 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
