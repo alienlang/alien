@@ -71,7 +71,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#5-web-alienweb">5. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>1.33x-4.21x</strong> TechEmpower vs Bun/Go, <strong>623.1k RPC/s</strong> (1.11x C), <strong>925</strong> public Lean proofs.
+      • <strong>43.2k req/s</strong> full-stack SSR (10.1x Go, 1.56x Bun), <strong>1.44x-6.26x</strong> TechEmpower vs Bun/Go, <strong>454.9k RPC/s</strong> (1.03x C), <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -632,23 +632,23 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
   - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
   - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
   - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
-  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
-  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
-  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
-  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
+  - **43.2k req/s** full-stack SSR (**10.1x** Go, **1.56x** Bun; **2.8x** lower RAM & **2.7x** lower p99 than Bun at `48.1 MB`)
+  - **115.7k req/s** Bearer JSON (**1.18x** Bun, **2.28x** Go; `682 us` p99 at `28.9 MB`)
+  - **138.8k req/s** MVCC writes (**1.20x** Go at **1.77x** lower p99, `653 us`)
+  - **202.6k req/s** `422` SSR re-renders (**2.08x** Bun, **2.52x** Go; `388 us` p99 at `23.2 MB`)
 - **TechEmpower-style 5-endpoint HTTP + AlienDB suite ([benchmarks](bench/web/techempower/README.md)):**
-  - **357.9k req/s** `/json` (**1.60x** Bun, **2.47x** Go)
-  - **276.7k req/s** `/db` (**1.45x** Bun)
-  - **215.4k req/s** `/fortunes` (**1.90x** Bun, **4.21x** Go)
-  - **174.8k req/s** `/queries` (**1.43x** Bun)
-  - **151.9k req/s** `/updates` (**1.33x** Bun & Go)
+  - **454.0k req/s** `/json` (**1.55x** Bun, **2.49x** Go)
+  - **342.4k req/s** `/db` (**1.44x** Bun, **1.83x** Go)
+  - **346.4k req/s** `/fortunes` (**2.51x** Bun, **6.26x** Go)
+  - **299.7k req/s** `/queries` (**1.55x** Bun, **2.09x** Go)
+  - **279.6k req/s** `/updates` (**1.92x** Bun, **2.23x** Go)
 - **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
-  - **567.0k req/s** JSON API (**1.03x** C, **2.62x** Go, **5.01x** Node)
-  - **623.1k RPC/s** typed binary RPC (**1.11x** C, **1.27x** Go)
-  - **123.8k pages/s** escaped SSR (**1.40x** C, **19.1x** Go)
-  - **580.7k req/s** HTTP + 10k KV (**1.14x** C in sweep; `630.4k` vs C `653.3k` sustained)
-  - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
-  - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
+  - **444.5k req/s** JSON API (**1.05x** C, **2.65x** Go, **3.82x** Node; **486.0k** vs C `455.2k` sustained, **1.07x** C)
+  - **454.9k RPC/s** typed binary RPC (**1.03x** C, **1.29x** Go)
+  - **89.1k / 104.3k pages/s** escaped SSR default / 64 KiB nursery (**1.25x / 1.47x** C, **15.3x / 17.9x** Go)
+  - **457.2k req/s** HTTP + 10k KV (**1.01x** C in burst; **489.5k** vs C `455.6k` sustained, **1.07x** C)
+  - **1.36M / 983.1k deliv/s** live CDC at 1k / 5k subscribers (**1.65x / 1.24x** Go, **2.1x-2.3x** lower p99)
+  - **38.5k req/s** pure-Alien TLS 1.3 + HTTP/2 (**1.50x** Go) and **29.2k req/s** pure-Alien HTTP/3 + QUIC
   - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
 - **Injection-proof & verified:**
   - Closed `SafeHtml` tree with zero raw-HTML escape hatch and strict URL allowlists.

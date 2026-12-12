@@ -964,12 +964,12 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/aliengames-benchmarks-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/aliengames-benchmarks.svg"><img src="assets/aliengames-benchmarks.svg" alt="AlienGames Wasm32 Benchmarks: Speed, Footprint and Live Hot-Reload" width="390"></picture>
 </p>
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
-  - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):
-    - `/json`: **357.9k req/s**
-    - `/db`: **276.7k req/s**
-    - `/queries?queries=20`: **174.8k req/s**
-    - `/fortunes`: **215.4k req/s**
-    - `/updates?queries=20`: **151.9k req/s** (1.33x Bun & Go medians)
+  - Fastest across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (pinned disjoint cores, non-overlapping wins on every endpoint):
+    - `/json`: **454.0k req/s** (**1.55x** Bun, **2.49x** Go)
+    - `/db`: **342.4k req/s** (**1.44x** Bun, **1.83x** Go)
+    - `/queries?queries=20`: **299.7k req/s** (**1.55x** Bun, **2.09x** Go)
+    - `/fortunes`: **346.4k req/s** (**2.51x** Bun, **6.26x** Go)
+    - `/updates?queries=20`: **279.6k req/s** (**1.92x** Bun, **2.23x** Go)
   - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
 - **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm`, K3 Multi-Domain MMU, K4 1,000-Domain Density & KVM Boot):**
   - **IPC & Layer-0:** Pinned IPC **142.0 ns** (vs Go `373.3 ns`, `2.63x`); 4-CPU fan-out **10.10M req/s** (vs `6.81M`, `1.48x`); supervised recovery **3.65 us**; Layer-0 controls beat GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`).
