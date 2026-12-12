@@ -15,6 +15,7 @@
     dw-par-mp2-eq-m1m
     dw-par-mp-chunk-states
     dw-par-base-blk-state
+    dw-par-grp-blks-merged
     dw-par-grp-blks
     dw-par-glob-filt-agg)
 
@@ -505,23 +506,36 @@
         ((res/Err e) (res/Err e))
         ((res/Ok xs) (grp-flatten-grps (cdr rs) (append acc xs))))))
 
-  ;; Worker-count-independent, w-bounded fixed-block runner for ANY DwGrpPlan (cap0<=256 -> 64, <=8192 -> 16, else 8 blocks; exact T=1 == T=W!).
-  (def dw-par-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                        (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+  ;; Worker-count-independent, w-bounded fixed-block DwGrpPlan runner returning the single merged DwGrpResult (or nil).
+  ;; Direct modes (0/3) stream-fold at w<=1; hash modes (1/2) collect <=16 blocks & run single-pass dw-vec-grp-merge so
+  ;; hash-table slot order (and LIMIT selection!) is 100% identical between T=1 and T=W!
+  (def dw-par-grp-blks-merged ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                               (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (? av/DwGrpResult) s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
       (if (fx<= nw0 0) (res/Ok nil)
-        (let* ((cap0 (av/dwgrpplan-cap0 gpl))
+        (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (mode (av/dwgrpplan-mode gpl))
                (bcap (cond ((fx<= cap0 256) 64) ((fx<= cap0 8192) 16) (t 8)))
                (rgs (data-blk-ranges nw0 bcap)))
-          (if (fx<= w 1)
-            (match (grp-fold-blks-seq sc work pred gpl rgs nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg))))
-            (let* ((grps (group-rgs-w rgs w (length rgs) nil))
-                   (rs (pmap (lambda ((gr (list (pair i64 i64)))) (grp-run-blk-grp sc work pred gpl gr nil)) grps)))
-              (match (grp-flatten-grps rs nil)
-                ((res/Err e) (res/Err e))
-                ((res/Ok gs) (if (null gs) (res/Ok nil) (av/dw-vec-grp-finalize (av/dw-vec-grp-merge gpl gs)))))))))))
+          (cond
+            ((and (fx<= w 1) (or (fx= mode 0) (fx= mode 3)))
+             (grp-fold-blks-seq sc work pred gpl rgs nil))
+            ((fx<= w 1)
+             (match (grp-run-blk-grp sc work pred gpl rgs nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok gs) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs))))))
+            (t
+             (let* ((grps (group-rgs-w rgs w (length rgs) nil))
+                    (rs (pmap (lambda ((gr (list (pair i64 i64)))) (grp-run-blk-grp sc work pred gpl gr nil)) grps)))
+               (match (grp-flatten-grps rs nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok gs) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs))))))))))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for ANY DwGrpPlan returning finalized rows.
+  (def dw-par-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                        (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (match (dw-par-grp-blks-merged w sc work pred gpl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg)))))
 
   ;; Run Q6 fixed-block partials for one worker batch in order -> list of `(ok . (sum . cnt))`.
   (def- run-q6-blks-seq ((work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64))) (q6p sf/Q6Mul2Plan)
