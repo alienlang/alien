@@ -32,7 +32,7 @@
   (import fft_plan :as fp)
   (import fft_core :as fc)
 
-  ;; Hard upper bound on 1D FFT length (16,777,216 elements).
+  ;; Hard upper bound on 1D FFT length (4,194,304 elements).
   (def fft-max-len () -> i64 (fp/fft-max-len))
   (type ComplexVec fp/ComplexVec)
   (type ComplexMatrix fp/ComplexMatrix)
