@@ -3214,10 +3214,12 @@ xa_be_x64_pp_flags_dead_p(Xs, Fuel) ->
                         (Op =:= 191) orelse
                         (Op =:= 135) orelse
                         (Op =:= 136) orelse
+                        (Op =:= 137) orelse
                         (Op =:= 142) orelse
                         (Op =:= 143) orelse
                         (Op =:= 144) orelse
                         (Op =:= 148) orelse
+                        (Op =:= 183) orelse
                         (Op =:= 187) orelse
                         (Op =:= 188) orelse
                         (Op =:= 245) orelse

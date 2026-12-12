@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 135 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3315,6 +3315,1304 @@ function xaBeX64PeepKeepCallTrap(ir, keepCallTrapP) {
       return out;
     } else {
       throw new Error("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail");
+    }
+  }
+}
+
+/** Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`. */
+function xaBeX64AvxS2Bin(op, d, s) {
+  switch (op) {
+    case sym("xor"):
+    {
+      return [168n, d, s];
+    }
+    case sym("add"):
+    {
+      return [192n, d, s];
+    }
+    case sym("sub"):
+    {
+      return [193n, d, s];
+    }
+    case sym("or"):
+    {
+      return [83n, d, s];
+    }
+    default:
+    {
+      return [195n, d, s];
+    }
+  }
+}
+
+/** Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`. */
+function xaBeX64AvxScBin(op, d, s) {
+  switch (op) {
+    case sym("xor"):
+    {
+      return [27n, d, s];
+    }
+    case sym("add"):
+    {
+      return [23n, d, s];
+    }
+    case sym("sub"):
+    {
+      return [24n, d, s];
+    }
+    case sym("or"):
+    {
+      return [25n, d, s];
+    }
+    case sym("and"):
+    {
+      return [26n, d, s];
+    }
+    default:
+    {
+      return [37n, d, s];
+    }
+  }
+}
+
+/** Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`). */
+function xaBeX64AvxS2Bcast(x, r, acc) {
+  return cons([85n, x, x], cons([79n, x, r], acc));
+}
+
+/** Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`. */
+function xaBeX64AvxS2BcastImm(x, k, tmp, acc) {
+  return xaBeX64AvxS2Bcast(x, tmp, cons([4n, tmp, k], acc));
+}
+
+/** Insert integer `x` into ascending list `xs` (length <= 12). */
+// local
+/** @param {bigint} x */
+function xaBeX64AvxInsInt(x, xs, revPfx) {
+  if (((xs === null) || (x <= head(xs)))) {
+    return xaRevPrepend(revPfx, cons(x, xs));
+  } else {
+    return xaBeX64AvxInsInt(x, tail(xs), cons(head(xs), revPfx));
+  }
+}
+
+/** Sort a short integer list `xs` into ascending order. */
+// local
+function xaBeX64AvxSortInts(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaBeX64AvxSortInts(tail(xs), xaBeX64AvxInsInt(head(xs), acc, null));
+  }
+}
+
+/** True when two affine tuples `a` and `b` represent the same multiset sum `(base, pos, neg, imm)`. */
+// local
+function xaBeX64AvxAffEqP(a, b) {
+  return (
+    al_equal(nth(0n, a), nth(0n, b)) &&
+    (
+      al_equal(nth(3n, a), nth(3n, b)) &&
+      (
+        al_equal(xaBeX64AvxSortInts(nth(1n, a), null), xaBeX64AvxSortInts(nth(1n, b), null)) &&
+        al_equal(xaBeX64AvxSortInts(nth(2n, a), null), xaBeX64AvxSortInts(nth(2n, b), null))
+      )
+    )
+  );
+}
+
+/** Halve a sorted register multiset `rs` when every element occurs in adjacent pairs, else `(cons nil nil)`. */
+// local
+function xaBeX64AvxHalfRs(rs, acc) {
+  if ((rs === null)) {
+    return cons(true, reverse(acc));
+  } else if (((tail(rs) === null) || (!(head(rs) === head(tail(rs)))))) {
+    return cons(null, null);
+  } else {
+    return xaBeX64AvxHalfRs(tail(tail(rs)), cons(head(rs), acc));
+  }
+}
+
+/** Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even. */
+function xaBeX64AvxAffHalf(d) {
+  if (((d === null) || (!(nth(0n, d) === null)) || (!((nth(3n, d) & 1n) === 0n)))) {
+    return null;
+  } else {
+    const hp = xaBeX64AvxHalfRs(xaBeX64AvxSortInts(nth(1n, d), null), null);
+    const hn = (
+      al_truthy(head(hp))
+        ? xaBeX64AvxHalfRs(xaBeX64AvxSortInts(nth(2n, d), null), null)
+        : cons(null, null)
+    );
+    if (al_truthy(head(hn))) {
+      const im = nth(3n, d);
+      const him = ((im < 0n) ? al_wrap((0n - (al_wrap((0n - im)) >> 1n))) : (im >> 1n));
+      return [null, tail(hp), tail(hn), him];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return `step2 = D / 2` when `(o0, o1, o2, o3, D)` satisfies `o2 = o0+step2`, `o3 = o1+step2`, `D = 2*step2`, else nil. */
+function xaBeX64AvxStep2(o0, o1, o2, o3, d) {
+  const h = xaBeX64AvxAffHalf(d);
+  if ((h === null)) {
+    return null;
+  } else {
+    const c2 = xaBeX64AvxAffComb(o0, h, 1n);
+    const c3 = xaBeX64AvxAffComb(o1, h, 1n);
+    if (((!(c2 === null)) &&
+      (!(c3 === null)) &&
+      al_truthy(xaBeX64AvxAffEqP(c2, o2)) &&
+      al_truthy(xaBeX64AvxAffEqP(c3, o3)))) {
+      return h;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`). */
+/** @param {bigint} e */
+function xaBeX64AvxPow2(e) {
+  if ((e === 31n)) {
+    return 2147483648n;
+  } else {
+    return al_wrap((1n << (e & 63n)));
+  }
+}
+
+/** Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc. */
+// local
+function xaBeX64AvxFnPrescan(xs, seen, hasBack) {
+  if ((xs === null)) {
+    return hasBack;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 60n) || (op === 47n))) {
+      return null;
+    } else if ((op === 0n)) {
+      const l = nth(1n, ins);
+      return xaBeX64AvxFnPrescan(tail(xs), (numberp(l) ? mapPut(seen, l, true) : seen), hasBack);
+    } else if (((op === 5n) || (op === 6n))) {
+      const tgt = nth(2n, ins);
+      return xaBeX64AvxFnPrescan(tail(xs), seen, (al_truthy(hasBack) ? hasBack : (numberp(tgt) && al_bool(seen.has(tgt)))));
+    } else if (((!(op === 7n)) &&
+      (!(op === 8n)) &&
+      (!(op === 9n)) &&
+      (!(op === 21n)) &&
+      (!(xaBeX64XsClass(op) === 0n)))) {
+      return null;
+    } else {
+      return xaBeX64AvxFnPrescan(tail(xs), seen, hasBack);
+    }
+  }
+}
+
+/** True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization. */
+function xaBeX64AvxFnOkP(ir, airFn, fr, cmod) {
+  if (((ir === null) ||
+    (airFn === null) ||
+    (cmod === null) ||
+    al_truthy(xaCmodSandboxP(cmod)) ||
+    al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))) ||
+    al_truthy(xaBeX64FrHasSimd(fr)) ||
+    al_truthy(xaDwsIrMarkedP(ir)))) {
+    return null;
+  } else {
+    const fname = xaAirFnName(airFn);
+    const attrs = xaAirFnAttrs(airFn);
+    if (((stringp(fname) && (al_len(fname) >= 3n) && al_truthy(stringEqAt(fname, 0n, "rt_"))) ||
+      al_truthy(xaAirVHasAttrP(attrs, "no-tc")) ||
+      al_truthy(xaAirVHasAttrP(attrs, "isr")) ||
+      al_truthy(xaAirVHasAttrP(attrs, "opt-size")) ||
+      al_truthy(xaAirVHasAttrP(attrs, "no-loop-vec")))) {
+      return null;
+    } else {
+      return xaBeX64AvxFnPrescan(ir, new Map(), null);
+    }
+  }
+}
+
+/** True when `ins` mentions GPR `r` (only pure ALU ops appear in candidate loop bodies). */
+// local
+function xaBeX64AvxBodyUsesRP(ins, r) {
+  const op = head(ins);
+  switch (op) {
+    case 1n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 37n:
+    case 163n:
+    {
+      return (al_bool((nth(1n, ins) === r)) || al_bool((nth(2n, ins) === r)));
+    }
+    case 4n:
+    case 11n:
+    case 12n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 61n:
+    case 62n:
+    case 183n:
+    {
+      return al_bool((nth(1n, ins) === r));
+    }
+    case 14n:
+    case 77n:
+    {
+      return (al_bool((nth(1n, ins) === r)) || al_bool((nth(2n, ins) === r)));
+    }
+    case 148n:
+    {
+      return (
+        al_bool((nth(1n, ins) === r)) ||
+        (al_bool((nth(2n, ins) === r)) || al_bool((nth(3n, ins) === r)))
+      );
+    }
+    default:
+    {
+      return true;
+    }
+  }
+}
+
+/**
+ * Find a single `(11/14 cnt step)` (when `inc-p`) or `(12 cnt step)` (when not `inc-p`) within `fuel` ops of latch,
+ * optionally allowing one trailing exit copy `(1 copy-r cnt)` after the increment.
+ * Returns `(list step cleaned-rev-body copy-r)` or nil (`copy-r` is `-1` when absent).
+ */
+// local
+/** @param {bigint} fuel */
+function xaBeX64AvxFindCntStep(rev, cnt, incP, fuel, copyR, skipped) {
+  if (((rev === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(rev);
+    const op = head(ins);
+    if ((al_truthy(incP) &&
+      (op === 11n) &&
+      (nth(1n, ins) === cnt) &&
+      numberp(nth(2n, ins)) &&
+      (nth(2n, ins) > 0n) &&
+      (nth(2n, ins) <= 131072n))) {
+      return [nth(2n, ins), xaRevPrepend(skipped, tail(rev)), copyR];
+    } else if ((al_truthy(incP) &&
+      (op === 14n) &&
+      (nth(1n, ins) === cnt) &&
+      (nth(2n, ins) === cnt) &&
+      numberp(nth(3n, ins)) &&
+      (nth(3n, ins) > 0n) &&
+      (nth(3n, ins) <= 131072n))) {
+      return [nth(3n, ins), xaRevPrepend(skipped, tail(rev)), copyR];
+    } else if (((!al_truthy(incP)) &&
+      (op === 12n) &&
+      (nth(1n, ins) === cnt) &&
+      numberp(nth(2n, ins)) &&
+      (nth(2n, ins) > 0n) &&
+      (nth(2n, ins) <= 131072n))) {
+      return [nth(2n, ins), xaRevPrepend(skipped, tail(rev)), copyR];
+    } else if (((!al_truthy(incP)) &&
+      (op === 14n) &&
+      (nth(1n, ins) === cnt) &&
+      (nth(2n, ins) === cnt) &&
+      numberp(nth(3n, ins)) &&
+      (nth(3n, ins) < 0n) &&
+      (nth(3n, ins) >= -131072n))) {
+      return [al_wrap((0n - nth(3n, ins))), xaRevPrepend(skipped, tail(rev)), copyR];
+    } else if (((copyR < 0n) &&
+      (op === 1n) &&
+      (nth(2n, ins) === cnt) &&
+      (!(nth(1n, ins) === cnt)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)))) {
+      return xaBeX64AvxFindCntStep(tail(rev), cnt, incP, al_wrap((fuel - 1n)), nth(1n, ins), skipped);
+    } else if (al_truthy(xaBeX64AvxBodyUsesRP(ins, cnt))) {
+      return null;
+    } else {
+      return xaBeX64AvxFindCntStep(tail(rev), cnt, incP, al_wrap((fuel - 1n)), copyR, cons(ins, skipped));
+    }
+  }
+}
+
+/**
+ * Match a counted-loop latch ending in `jcc = (5/6 cc lbl)` on reversed loop instructions `rev-before-jcc`.
+ * Returns `(list kind cnt step lim body-fwd copy-r)` where `kind` is `'js`, `'jl-r`, `'jl-m`, `'jl-i`, `'jg`, or `'jne1`,
+ * and `copy-r` is `-1` or a GPR assigned `cnt` right after the counter step for the exit edge; else nil.
+ */
+function xaBeX64AvxMatchLatch(revBeforeJcc, jcc) {
+  if ((revBeforeJcc === null)) {
+    return null;
+  } else {
+    const cc = nth(1n, jcc);
+    const i0 = head(revBeforeJcc);
+    const op0 = head(i0);
+    const r0 = tail(revBeforeJcc);
+    if (al_equal(cc, "s")) {
+      if (((op0 === 11n) &&
+        (!(nth(1n, i0) === 4n)) &&
+        (!(nth(1n, i0) === 5n)) &&
+        numberp(nth(2n, i0)) &&
+        (nth(2n, i0) > 0n) &&
+        (nth(2n, i0) <= 131072n))) {
+        return [sym("js"), nth(1n, i0), nth(2n, i0), null, reverse(r0), -1n];
+      } else if (((op0 === 28n) &&
+        (nth(1n, i0) === nth(2n, i0)) &&
+        (!(nth(1n, i0) === 4n)) &&
+        (!(nth(1n, i0) === 5n)))) {
+        const f = xaBeX64AvxFindCntStep(r0, nth(1n, i0), true, 5n, -1n, null);
+        if ((f === null)) {
+          return null;
+        } else {
+          return [sym("js"), nth(1n, i0), nth(0n, f), null, reverse(nth(1n, f)), nth(2n, f)];
+        }
+      } else {
+        return null;
+      }
+    } else if (al_equal(cc, "l")) {
+      if (((op0 === 22n) &&
+        (!(nth(1n, i0) === nth(2n, i0))) &&
+        (!(nth(1n, i0) === 4n)) &&
+        (!(nth(1n, i0) === 5n)) &&
+        (!(nth(2n, i0) === 4n)) &&
+        (!(nth(2n, i0) === 5n)))) {
+        const cnt = nth(1n, i0);
+        const lr = nth(2n, i0);
+        const spLd = (
+          pairp(r0) &&
+          (
+            al_bool((head(head(r0)) === 2n)) &&
+            (
+              al_bool((nth(1n, head(r0)) === lr)) &&
+              (
+                al_bool((nth(2n, head(r0)) === 5n)) &&
+                (numberp(nth(3n, head(r0))) && al_bool((nth(3n, head(r0)) < 0n)))
+              )
+            )
+          )
+        );
+        if (al_truthy(spLd)) {
+          const f = xaBeX64AvxFindCntStep(tail(r0), cnt, true, 5n, -1n, null);
+          if (((f === null) || (nth(2n, f) === lr))) {
+            return null;
+          } else {
+            return [sym("jl-m"), cnt, nth(0n, f), cons(nth(3n, head(r0)), lr), reverse(nth(1n, f)), nth(2n, f)];
+          }
+        } else {
+          const f = xaBeX64AvxFindCntStep(r0, cnt, true, 5n, -1n, null);
+          if (((f === null) || (nth(2n, f) === lr))) {
+            return null;
+          } else {
+            return [sym("jl-r"), cnt, nth(0n, f), lr, reverse(nth(1n, f)), nth(2n, f)];
+          }
+        }
+      } else if (((op0 === 10n) &&
+        (!(nth(1n, i0) === 4n)) &&
+        (!(nth(1n, i0) === 5n)) &&
+        numberp(nth(2n, i0)) &&
+        al_truthy(xaBeX64I32Fits(nth(2n, i0))))) {
+        const f = xaBeX64AvxFindCntStep(r0, nth(1n, i0), true, 5n, -1n, null);
+        if ((f === null)) {
+          return null;
+        } else {
+          return [sym("jl-i"), nth(1n, i0), nth(0n, f), nth(2n, i0), reverse(nth(1n, f)), nth(2n, f)];
+        }
+      } else {
+        return null;
+      }
+    } else if ((al_equal(cc, "g") &&
+      (op0 === 12n) &&
+      (!(nth(1n, i0) === 4n)) &&
+      (!(nth(1n, i0) === 5n)) &&
+      numberp(nth(2n, i0)) &&
+      (nth(2n, i0) > 0n) &&
+      (nth(2n, i0) <= 131072n))) {
+      return [sym("jg"), nth(1n, i0), nth(2n, i0), null, reverse(r0), -1n];
+    } else if ((al_equal(cc, "ne") &&
+      (op0 === 12n) &&
+      (!(nth(1n, i0) === 4n)) &&
+      (!(nth(1n, i0) === 5n)) &&
+      al_equal(nth(2n, i0), 1n))) {
+      return [sym("jne1"), nth(1n, i0), 1n, null, reverse(r0), -1n];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Hash-cons a symbolic DAG node `spec` into `(nodes-rev . (next-id . node-m))`, returning `(id . new-st)`. */
+// local
+function xaBeX64AvxIntern(spec, st) {
+  const nodes = head(st);
+  const nid = head(tail(st));
+  const nm = tail(tail(st));
+  const hit = (nm.get(spec) ?? null);
+  if ((!(hit === null))) {
+    return cons(hit, st);
+  } else {
+    return cons(nid, cons(cons(spec, nodes), cons(al_wrap((nid + 1n)), mapPut(nm, spec, nid))));
+  }
+}
+
+/** Initialize symbolic environment for GPRs `0..15` with nodes `(init 0)..(init 15)`. */
+// local
+function xaBeX64AvxInitSym(r, env, nodes, nm) {
+  if ((r >= 16n)) {
+    return [xaAirListToVec(reverse(env)), cons(nodes, cons(16n, nm))];
+  } else {
+    const sp = [sym("init"), r];
+    return xaBeX64AvxInitSym(al_wrap((r + 1n)), cons(r, env), cons(sp, nodes), mapPut(nm, sp, r));
+  }
+}
+
+/** Record upward-exposed read of GPR `r` (only if not yet in `def-m`). */
+// local
+function xaBeX64AvxReadBit(r, defM, useM) {
+  const b = al_wrap((1n << (r & 63n)));
+  if (((defM & b) === 0n)) {
+    return (useM | b);
+  } else {
+    return useM;
+  }
+}
+
+/** Symbolically execute one pure 64-bit integer instruction, returning `(list env st def-m use-m)` or nil. */
+// local
+function xaBeX64AvxSymStep(ins, env, st, defM, useM, cnt, limR) {
+  const op = head(ins);
+  if (((op === 51n) || (op === 191n))) {
+    return [env, st, defM, useM];
+  } else {
+    const d = nth(1n, ins);
+    const badD = (
+      al_bool((!numberp(d))) ||
+      (
+        al_bool((d < 0n)) ||
+        (
+          al_bool((d >= 16n)) ||
+          (
+            al_bool((d === 4n)) ||
+            (al_bool((d === 5n)) || (al_bool((d === cnt)) || (numberp(limR) && al_bool((d === limR)))))
+          )
+        )
+      )
+    );
+    if (al_truthy(badD)) {
+      return null;
+    } else {
+      switch (op) {
+        case 1n:
+        {
+          const s = nth(2n, ins);
+          if (((s === 4n) || (s === 5n) || (s === cnt))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(s, defM, useM);
+            return [vecSet(env, d, al_vec_ref(env, s)), st, (defM | al_wrap((1n << (d & 63n)))), u1];
+          }
+        }
+        case 4n:
+        {
+          const k = nth(2n, ins);
+          if (((!numberp(k)) || f64p(k))) {
+            return null;
+          } else {
+            const n = xaBeX64AvxIntern([sym("const"), k], st);
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), useM];
+          }
+        }
+        case 163n:
+        {
+          if ((!(d === nth(2n, ins)))) {
+            return null;
+          } else {
+            const n = xaBeX64AvxIntern([sym("const"), 0n], st);
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), useM];
+          }
+        }
+        case 11n:
+        case 12n:
+        case 31n:
+        case 32n:
+        case 33n:
+        {
+          const k = nth(2n, ins);
+          if (((!numberp(k)) || f64p(k))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(d, defM, useM);
+            const ck = xaBeX64AvxIntern([sym("const"), k], st);
+            const kop = (() => {
+              switch (op) {
+                case 11n:
+                {
+                  return sym("add");
+                }
+                case 12n:
+                {
+                  return sym("sub");
+                }
+                case 31n:
+                {
+                  return sym("and");
+                }
+                case 32n:
+                {
+                  return sym("or");
+                }
+                default:
+                {
+                  return sym("xor");
+                }
+              }
+            })();
+            const n = xaBeX64AvxIntern([kop, al_vec_ref(env, d), head(ck)], tail(ck));
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+          }
+        }
+        case 34n:
+        case 35n:
+        case 183n:
+        {
+          const k = nth(2n, ins);
+          if (((!numberp(k)) || (k < 0n) || (k > 63n))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(d, defM, useM);
+            const sop = (() => {
+              switch (op) {
+                case 34n:
+                {
+                  return sym("shl");
+                }
+                case 35n:
+                {
+                  return sym("shr");
+                }
+                default:
+                {
+                  return sym("ror");
+                }
+              }
+            })();
+            if ((k === 0n)) {
+              return [env, st, (defM | al_wrap((1n << (d & 63n)))), u1];
+            } else {
+              const n = xaBeX64AvxIntern([sop, al_vec_ref(env, d), k], st);
+              return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+            }
+          }
+        }
+        case 61n:
+        case 62n:
+        {
+          const u1 = xaBeX64AvxReadBit(d, defM, useM);
+          const n = xaBeX64AvxIntern([((op === 61n) ? sym("neg") : sym("not")), al_vec_ref(env, d)], st);
+          return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+        }
+        case 23n:
+        case 24n:
+        case 25n:
+        case 26n:
+        case 27n:
+        case 37n:
+        {
+          const s = nth(2n, ins);
+          if (((s === 4n) || (s === 5n) || (s === cnt))) {
+            return null;
+          } else if (((op === 27n) && (d === s))) {
+            const n = xaBeX64AvxIntern([sym("const"), 0n], st);
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), useM];
+          } else {
+            const u1 = xaBeX64AvxReadBit(s, defM, xaBeX64AvxReadBit(d, defM, useM));
+            const bop = (() => {
+              switch (op) {
+                case 23n:
+                {
+                  return sym("add");
+                }
+                case 24n:
+                {
+                  return sym("sub");
+                }
+                case 25n:
+                {
+                  return sym("or");
+                }
+                case 26n:
+                {
+                  return sym("and");
+                }
+                case 27n:
+                {
+                  return sym("xor");
+                }
+                default:
+                {
+                  return sym("mul");
+                }
+              }
+            })();
+            const n = xaBeX64AvxIntern([bop, al_vec_ref(env, d), al_vec_ref(env, s)], st);
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+          }
+        }
+        case 14n:
+        {
+          const b = nth(2n, ins);
+          const dp = nth(3n, ins);
+          if (((b === 4n) || (b === 5n) || (b === cnt) || (!numberp(dp)) || f64p(dp))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(b, defM, useM);
+            if ((dp === 0n)) {
+              return [vecSet(env, d, al_vec_ref(env, b)), st, (defM | al_wrap((1n << (d & 63n)))), u1];
+            } else {
+              const ck = xaBeX64AvxIntern([sym("const"), dp], st);
+              const n = xaBeX64AvxIntern([sym("add"), al_vec_ref(env, b), head(ck)], tail(ck));
+              return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+            }
+          }
+        }
+        case 77n:
+        {
+          const s = nth(2n, ins);
+          const k = nth(3n, ins);
+          if (((s === 4n) || (s === 5n) || (s === cnt) || (!numberp(k)) || f64p(k))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(s, defM, useM);
+            const ck = xaBeX64AvxIntern([sym("const"), k], st);
+            const n = xaBeX64AvxIntern([sym("mul"), al_vec_ref(env, s), head(ck)], tail(ck));
+            return [vecSet(env, d, head(n)), tail(n), (defM | al_wrap((1n << (d & 63n)))), u1];
+          }
+        }
+        case 148n:
+        {
+          const b = nth(2n, ins);
+          const ix = nth(3n, ins);
+          const sc = nth(4n, ins);
+          const dp = nth(5n, ins);
+          if (((b === 4n) ||
+            (b === 5n) ||
+            (b === cnt) ||
+            (ix === 4n) ||
+            (ix === 5n) ||
+            (ix === cnt) ||
+            (!numberp(sc)) ||
+            (sc < 0n) ||
+            (sc > 3n) ||
+            (!numberp(dp)) ||
+            f64p(dp))) {
+            return null;
+          } else {
+            const u1 = xaBeX64AvxReadBit(ix, defM, xaBeX64AvxReadBit(b, defM, useM));
+            const i1 = (
+              (sc === 0n)
+                ? cons(al_vec_ref(env, ix), st)
+                : xaBeX64AvxIntern([sym("shl"), al_vec_ref(env, ix), sc], st)
+            );
+            const s1 = xaBeX64AvxIntern([sym("add"), al_vec_ref(env, b), head(i1)], tail(i1));
+            const s2 = (
+              (dp === 0n)
+                ? s1
+                : (() => {
+                  const ck = xaBeX64AvxIntern([sym("const"), dp], tail(s1));
+                  return xaBeX64AvxIntern([sym("add"), head(s1), head(ck)], tail(ck));
+                })()
+            );
+            return [vecSet(env, d, head(s2)), tail(s2), (defM | al_wrap((1n << (d & 63n)))), u1];
+          }
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Execute all body instructions symbolically; cap node count at 240; return `(list env nodes-vec def-m use-m)` or nil. */
+// local
+function xaBeX64AvxSymLoop(xs, env, st, defM, useM, cnt, limR) {
+  if ((xs === null)) {
+    return [env, xaAirListToVec(reverse(head(st))), defM, useM];
+  } else if ((head(tail(st)) > 240n)) {
+    return null;
+  } else {
+    const r = xaBeX64AvxSymStep(head(xs), env, st, defM, useM, cnt, limR);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaBeX64AvxSymLoop(tail(xs), nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r), cnt, limR);
+    }
+  }
+}
+
+/** Compute 16-bit initial-register dependency bitmask bottom-up for every DAG node `0..n-1`. */
+// local
+function xaBeX64AvxRegMasks(nodes, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const sp = al_vec_ref(nodes, i);
+    const op = head(sp);
+    const m = (() => {
+      switch (op) {
+        case sym("init"):
+        {
+          return al_wrap((1n << (nth(1n, sp) & 63n)));
+        }
+        case sym("const"):
+        {
+          return 0n;
+        }
+        case sym("neg"):
+        case sym("not"):
+        case sym("shl"):
+        case sym("shr"):
+        case sym("ror"):
+        {
+          return nth(al_wrap((al_wrap((i - 1n)) - nth(1n, sp))), acc);
+        }
+        default:
+        {
+          return (nth(al_wrap((al_wrap((i - 1n)) - nth(1n, sp))), acc) | nth(al_wrap((al_wrap((i - 1n)) - nth(2n, sp))), acc));
+        }
+      }
+    })();
+    return xaBeX64AvxRegMasks(nodes, al_wrap((i + 1n)), n, cons(m, acc));
+  }
+}
+
+/** Combine two affine expressions `a` and `b` (`sign = 1` for add, `-1` for sub) if i32-safe and <= 12 terms. */
+/** @param {bigint} sign */
+function xaBeX64AvxAffComb(a, b, sign) {
+  if (((a === null) || (b === null))) {
+    return null;
+  } else {
+    const ba = nth(0n, a);
+    const bb = nth(0n, b);
+    if ((((sign < 0n) && (!(bb === null))) || ((!(ba === null)) && (!(bb === null))))) {
+      return null;
+    } else {
+      const pa = nth(1n, a);
+      const na = nth(2n, a);
+      const ia = nth(3n, a);
+      const pb = ((sign > 0n) ? nth(1n, b) : nth(2n, b));
+      const nb = ((sign > 0n) ? nth(2n, b) : nth(1n, b));
+      const ib = ((sign > 0n) ? nth(3n, b) : (0n - nth(3n, b)));
+      const isum = (ia + ib);
+      const p = xaAppendFast(pa, pb);
+      const ng = xaAppendFast(na, nb);
+      if ((al_truthy(xaBeX64I32Fits(isum)) && (al_wrap((xaListLen(p) + xaListLen(ng))) <= 12n))) {
+        return [((ba === null) ? bb : ba), p, ng, isum];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Compute bottom-up affine expression table `(list base pos neg imm)` (or nil) for every DAG node `0..n-1`. */
+// local
+function xaBeX64AvxAffTbl(nodes, i, n, invM, tbl) {
+  if ((i >= n)) {
+    return tbl;
+  } else {
+    const sp = al_vec_ref(nodes, i);
+    const op = head(sp);
+    const v = (() => {
+      switch (op) {
+        case sym("init"):
+        {
+          const r = nth(1n, sp);
+          if ((!((invM & al_wrap((1n << (r & 63n)))) === 0n))) {
+            return [null, [r], null, 0n];
+          } else {
+            return [r, null, null, 0n];
+          }
+        }
+        case sym("const"):
+        {
+          if (al_truthy(xaBeX64I32Fits(nth(1n, sp)))) {
+            return [null, null, null, nth(1n, sp)];
+          } else {
+            return null;
+          }
+        }
+        case sym("add"):
+        {
+          return xaBeX64AvxAffComb(al_vec_ref(tbl, nth(1n, sp)), al_vec_ref(tbl, nth(2n, sp)), 1n);
+        }
+        case sym("sub"):
+        {
+          return xaBeX64AvxAffComb(al_vec_ref(tbl, nth(1n, sp)), al_vec_ref(tbl, nth(2n, sp)), -1n);
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    return xaBeX64AvxAffTbl(nodes, al_wrap((i + 1n)), n, invM, vecSet(tbl, i, v));
+  }
+}
+
+/** Peel an associative-commutative reduction spine of `rop` rooted at `nid` down to `(init r)`; returns terms or nil. */
+// local
+function xaBeX64AvxPeelRed(nid, r, rop, nodes, rmasks, terms) {
+  const sp = al_vec_ref(nodes, nid);
+  const rbit = al_wrap((1n << (r & 63n)));
+  if ((al_eq(head(sp), sym("init")) && (nth(1n, sp) === r))) {
+    return terms;
+  } else if ((!(al_eq(head(sp), rop)))) {
+    return null;
+  } else {
+    const a = nth(1n, sp);
+    const b = nth(2n, sp);
+    const ha = al_bool((!((al_vec_ref(rmasks, a) & rbit) === 0n)));
+    const hb = al_bool((!((al_vec_ref(rmasks, b) & rbit) === 0n)));
+    if ((al_truthy(ha) && (!al_truthy(hb)))) {
+      return xaBeX64AvxPeelRed(a, r, rop, nodes, rmasks, cons(b, terms));
+    } else if ((al_truthy(hb) && (!al_truthy(ha)))) {
+      return xaBeX64AvxPeelRed(b, r, rop, nodes, rmasks, cons(a, terms));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Verify no bit in `bad-m` appears in any DAG node id of `nids`. */
+// local
+function xaBeX64AvxNoBitsP(nids, rmasks, badM) {
+  if ((nids === null)) {
+    return true;
+  } else if ((!((al_vec_ref(rmasks, head(nids)) & badM) === 0n))) {
+    return null;
+  } else {
+    return xaBeX64AvxNoBitsP(tail(nids), rmasks, badM);
+  }
+}
+
+/** Partition `state-m` into affine IVs `((r . delta-aff) ...)` and associative reductions `((r rop terms) ...)`. */
+// local
+function xaBeX64AvxClassifyLoop(r, stateM, env, nodes, rmasks, affs, ivs, accs, accM, uWant) {
+  if ((r >= 16n)) {
+    if (((ivs === null) || (accs === null) || (uWant < 1n))) {
+      return null;
+    } else {
+      return [reverse(ivs), reverse(accs), accM, uWant];
+    }
+  } else if (((stateM & al_wrap((1n << (r & 63n)))) === 0n)) {
+    return xaBeX64AvxClassifyLoop(al_wrap((r + 1n)), stateM, env, nodes, rmasks, affs, ivs, accs, accM, uWant);
+  } else {
+    const nid = al_vec_ref(env, r);
+    const af = al_vec_ref(affs, nid);
+    if (((!(af === null)) &&
+      al_equal(nth(0n, af), r) &&
+      (pairp(nth(1n, af)) || pairp(nth(2n, af)) || (!(nth(3n, af) === 0n))))) {
+      return xaBeX64AvxClassifyLoop(al_wrap((r + 1n)), stateM, env, nodes, rmasks, affs, cons(cons(r, [null, nth(1n, af), nth(2n, af), nth(3n, af)]), ivs), accs, accM, uWant);
+    } else {
+      const rop = head(al_vec_ref(nodes, nid));
+      if ((!(al_eq(rop, sym("xor")) ||
+        al_eq(rop, sym("add")) ||
+        al_eq(rop, sym("or")) ||
+        al_eq(rop, sym("and"))))) {
+        return null;
+      } else {
+        const ts = xaBeX64AvxPeelRed(nid, r, rop, nodes, rmasks, null);
+        const nt = ((ts === null) ? 0n : xaListLen(ts));
+        if (((!((nt === 1n) || (nt === 2n) || (nt === 4n))) || ((uWant > 0n) && (!(nt === uWant))))) {
+          return null;
+        } else {
+          return xaBeX64AvxClassifyLoop(al_wrap((r + 1n)), stateM, env, nodes, rmasks, affs, ivs, cons([r, rop, ts], accs), (accM | al_wrap((1n << (r & 63n)))), nt);
+        }
+      }
+    }
+  }
+}
+
+/** Verify no reduction register in `acc-m` appears inside any reduction term across `accs`. */
+// local
+function xaBeX64AvxAccsCleanP(accs, rmasks, accM) {
+  if ((accs === null)) {
+    return true;
+  } else if ((!(al_truthy(xaBeX64AvxNoBitsP(nth(2n, head(accs)), rmasks, accM))))) {
+    return null;
+  } else {
+    return xaBeX64AvxAccsCleanP(tail(accs), rmasks, accM);
+  }
+}
+
+/** Look up affine delta of IV register `r` in alist `ivs`, or nil. */
+// local
+function xaBeX64AvxIvDelta(r, ivs) {
+  if ((ivs === null)) {
+    return null;
+  } else if ((head(head(ivs)) === r)) {
+    return tail(head(ivs));
+  } else {
+    return xaBeX64AvxIvDelta(r, tail(ivs));
+  }
+}
+
+/** Build a 4-lane `(iv-vec r o0 o1 o2 o3)` tuple from `u` (`1`, `2`, or `4`) affine nodes of IV `r`, or nil. */
+// local
+function xaBeX64AvxMakeIvKey(ts, u, affs, ivs) {
+  const a0 = al_vec_ref(affs, nth(0n, ts));
+  const r = ((a0 === null) ? null : nth(0n, a0));
+  const d = ((r === null) ? null : xaBeX64AvxIvDelta(r, ivs));
+  if ((d === null)) {
+    return null;
+  } else {
+    const o0 = [null, nth(1n, a0), nth(2n, a0), nth(3n, a0)];
+    if ((u === 1n)) {
+      const o1 = xaBeX64AvxAffComb(o0, d, 1n);
+      const o2 = xaBeX64AvxAffComb(o1, d, 1n);
+      const o3 = xaBeX64AvxAffComb(o2, d, 1n);
+      if (((o1 === null) || (o2 === null) || (o3 === null))) {
+        return null;
+      } else {
+        return [r, o0, o1, o2, o3];
+      }
+    } else if ((u === 2n)) {
+      const a1 = al_vec_ref(affs, nth(1n, ts));
+      if (((a1 === null) || (!(al_equal(nth(0n, a1), r))))) {
+        return null;
+      } else {
+        const o1 = [null, nth(1n, a1), nth(2n, a1), nth(3n, a1)];
+        const o2 = xaBeX64AvxAffComb(o0, d, 1n);
+        const o3 = xaBeX64AvxAffComb(o1, d, 1n);
+        if (((o2 === null) || (o3 === null))) {
+          return null;
+        } else {
+          return [r, o0, o1, o2, o3];
+        }
+      }
+    } else {
+      const a1 = al_vec_ref(affs, nth(1n, ts));
+      const a2 = al_vec_ref(affs, nth(2n, ts));
+      const a3 = al_vec_ref(affs, nth(3n, ts));
+      if (((a1 === null) ||
+        (a2 === null) ||
+        (a3 === null) ||
+        (!(al_equal(nth(0n, a1), r))) ||
+        (!(al_equal(nth(0n, a2), r))) ||
+        (!(al_equal(nth(0n, a3), r))))) {
+        return null;
+      } else {
+        return [
+          r,
+          o0,
+          [null, nth(1n, a1), nth(2n, a1), nth(3n, a1)],
+          [null, nth(1n, a2), nth(2n, a2), nth(3n, a2)],
+          [null, nth(1n, a3), nth(2n, a3), nth(3n, a3)]
+        ];
+      }
+    }
+  }
+}
+
+/** True when all `u` nodes in `ts` share the same DAG op (and same shift/rot immediate for shifts). */
+// local
+function xaBeX64AvxSameOpP(ts, op, imm, nodes) {
+  if ((ts === null)) {
+    return true;
+  } else {
+    const sp = al_vec_ref(nodes, head(ts));
+    if ((al_eq(head(sp), op) && ((imm === null) || al_equal(nth(2n, sp), imm)))) {
+      return xaBeX64AvxSameOpP(tail(ts), op, imm, nodes);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Extract aligned `(lhs-tuple . rhs-tuple)` child operand tuples from binary nodes `ts`, swapping commutative pairs
+ * to match lane 0's operand op tags.
+ */
+// local
+function xaBeX64AvxBinChildren(ts, commP, nodes) {
+  const sp0 = al_vec_ref(nodes, head(ts));
+  const a0 = nth(1n, sp0);
+  const b0 = nth(2n, sp0);
+  const opA0 = head(al_vec_ref(nodes, a0));
+  const opB0 = head(al_vec_ref(nodes, b0));
+  return xaBeX64AvxBinChLoop(tail(ts), commP, opA0, opB0, nodes, [a0], [b0]);
+}
+
+/** Align child operands across `ts`, swapping commutative pairs whose operand op tags match `(op-b0, op-a0)`. */
+// local
+function xaBeX64AvxBinChLoop(ts, commP, opA0, opB0, nodes, as, bs) {
+  if ((ts === null)) {
+    return cons(reverse(as), reverse(bs));
+  } else {
+    const sp = al_vec_ref(nodes, head(ts));
+    const a = nth(1n, sp);
+    const b = nth(2n, sp);
+    const swap = (
+      al_truthy(commP)
+        ? (
+          al_bool((!(al_eq(head(al_vec_ref(nodes, a)), opA0)))) &&
+          (al_eq(head(al_vec_ref(nodes, b)), opA0) && al_eq(head(al_vec_ref(nodes, a)), opB0))
+        )
+        : null
+    );
+    return xaBeX64AvxBinChLoop(tail(ts), commP, opA0, opB0, nodes, cons((al_truthy(swap) ? b : a), as), cons((al_truthy(swap) ? a : b), bs));
+  }
+}
+
+/** True when every node id in `ts` equals `id0`. */
+// local
+function xaBeX64AvxAllEqP(ts, id0) {
+  if ((ts === null)) {
+    return true;
+  } else if ((head(ts) === id0)) {
+    return xaBeX64AvxAllEqP(tail(ts), id0);
+  } else {
+    return null;
+  }
+}
+
+/** Deduplicate `key` in `key-m` / `items-rev`: returns `(idx . (new-m . new-rev))`. */
+// local
+function xaBeX64AvxDedupItem(key, keyM, itemsRev) {
+  const hit = (keyM.get(key) ?? null);
+  if ((!(hit === null))) {
+    return cons(hit, cons(keyM, itemsRev));
+  } else {
+    const idx = al_len(keyM);
+    return cons(idx, cons(mapPut(keyM, key, idx), cons(key, itemsRev)));
+  }
+}
+
+/**
+ * Iterative tail-recursive worklist unifier turning `u`-lane tuples into a shared 4-lane template DAG.
+ * Stack items are either `(cons 'visit ts)` or `(cons 'build (list ts kind op imm c1 c2))`.
+ */
+// local
+function xaBeX64AvxUnifyWl(stk, memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM) {
+  if ((xaListLen(tdagRev) > 96n)) {
+    return null;
+  } else if ((stk === null)) {
+    return [xaAirListToVec(reverse(tdagRev)), reverse(ivRev), reverse(icRev), memo];
+  } else {
+    const top = head(stk);
+    const rest = tail(stk);
+    if (al_eq(head(top), sym("build"))) {
+      const b = tail(top);
+      const ts = nth(0n, b);
+      const kind = nth(1n, b);
+      const op = nth(2n, b);
+      const imm = nth(3n, b);
+      const tid = xaListLen(tdagRev);
+      const tnode = (al_eq(kind, sym("un")) ? [sym("un"), op, (memo.get(nth(4n, b)) ?? null)] : (al_eq(kind, sym("sh")) ? [sym("sh"), op, (memo.get(nth(4n, b)) ?? null), imm] : (() => {
+        const la = (memo.get(nth(4n, b)) ?? null);
+        const lb = (memo.get(nth(5n, b)) ?? null);
+        return [sym("bin"), op, la, lb];
+      })()));
+      if (memo.has(ts)) {
+        return xaBeX64AvxUnifyWl(rest, memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+      } else {
+        return xaBeX64AvxUnifyWl(rest, mapPut(memo, ts, tid), cons(tnode, tdagRev), ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+      }
+    } else {
+      const ts = tail(top);
+      if (memo.has(ts)) {
+        return xaBeX64AvxUnifyWl(rest, memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+      } else {
+        const id0 = head(ts);
+        const sp0 = al_vec_ref(nodes, id0);
+        const op0 = head(sp0);
+        const tid = xaListLen(tdagRev);
+        const invLeaf = (
+          al_truthy(xaBeX64AvxAllEqP(tail(ts), id0))
+            ? (
+              al_bool(((al_vec_ref(rmasks, id0) & stateM) === 0n)) &&
+              (al_eq(op0, sym("init")) || al_eq(op0, sym("const")))
+            )
+            : null
+        );
+        const ik = (al_truthy(invLeaf) ? null : xaBeX64AvxMakeIvKey(ts, u, affs, ivs));
+        if (al_truthy(invLeaf)) {
+          const ckey = (al_eq(op0, sym("init")) ? cons(sym("reg"), nth(1n, sp0)) : cons(sym("imm"), nth(1n, sp0)));
+          const dd = xaBeX64AvxDedupItem(ckey, icM, icRev);
+          const tnode = [sym("inv"), head(dd)];
+          return xaBeX64AvxUnifyWl(rest, mapPut(memo, ts, tid), cons(tnode, tdagRev), ivM, ivRev, head(tail(dd)), tail(tail(dd)), u, nodes, rmasks, affs, ivs, stateM);
+        } else if ((!(ik === null))) {
+          const dd = xaBeX64AvxDedupItem(ik, ivM, ivRev);
+          const tnode = [sym("iv"), head(dd)];
+          return xaBeX64AvxUnifyWl(rest, mapPut(memo, ts, tid), cons(tnode, tdagRev), head(tail(dd)), tail(tail(dd)), icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+        } else if (((al_eq(op0, sym("neg")) || al_eq(op0, sym("not"))) &&
+          al_truthy(xaBeX64AvxSameOpP(tail(ts), op0, null, nodes)))) {
+          const c1 = xaBeX64AvxNthChild(ts, 1n, nodes, null);
+          return xaBeX64AvxUnifyWl(cons(cons(sym("visit"), c1), cons(cons(sym("build"), [ts, sym("un"), op0, null, c1, null]), rest)), memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+        } else if (((al_eq(op0, sym("shl")) || al_eq(op0, sym("shr")) || al_eq(op0, sym("ror"))) &&
+          al_truthy(xaBeX64AvxSameOpP(tail(ts), op0, nth(2n, sp0), nodes)))) {
+          const c1 = xaBeX64AvxNthChild(ts, 1n, nodes, null);
+          return xaBeX64AvxUnifyWl(cons(
+            cons(sym("visit"), c1),
+            cons(cons(sym("build"), [ts, sym("sh"), op0, nth(2n, sp0), c1, null]), rest)
+          ), memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+        } else if (((al_eq(op0, sym("add")) ||
+            al_eq(op0, sym("sub")) ||
+            al_eq(op0, sym("xor")) ||
+            al_eq(op0, sym("or")) ||
+            al_eq(op0, sym("and")) ||
+            al_eq(op0, sym("mul"))) &&
+          al_truthy(xaBeX64AvxSameOpP(tail(ts), op0, null, nodes)))) {
+          const comm = al_bool((!(al_eq(op0, sym("sub")))));
+          const ch = xaBeX64AvxBinChildren(ts, comm, nodes);
+          return xaBeX64AvxUnifyWl(cons(
+            cons(sym("visit"), head(ch)),
+            cons(
+              cons(sym("visit"), tail(ch)),
+              cons(cons(sym("build"), [ts, sym("bin"), op0, null, head(ch), tail(ch)]), rest)
+            )
+          ), memo, tdagRev, ivM, ivRev, icM, icRev, u, nodes, rmasks, affs, ivs, stateM);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Extract operand `idx` from every DAG node in `ts`. */
+// local
+function xaBeX64AvxNthChild(ts, idx, nodes, acc) {
+  if ((ts === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeX64AvxNthChild(tail(ts), idx, nodes, cons(nth(idx, al_vec_ref(nodes, head(ts))), acc));
+  }
+}
+
+/** True when every IV register in `ivs` appears as the base of at least one `iv-vec` in `iv-vecs`. */
+// local
+function xaBeX64AvxAllIvsUsedP(ivs, ivVecs) {
+  if ((ivs === null)) {
+    return true;
+  } else if (al_truthy(xaBeX64AvxIvInVecsP(head(head(ivs)), ivVecs))) {
+    return xaBeX64AvxAllIvsUsedP(tail(ivs), ivVecs);
+  } else {
+    return null;
+  }
+}
+
+/** True when GPR `r` appears as the base of any entry in `iv-vecs`. */
+// local
+function xaBeX64AvxIvInVecsP(r, ivVecs) {
+  if ((ivVecs === null)) {
+    return null;
+  } else if ((nth(0n, head(ivVecs)) === r)) {
+    return true;
+  } else {
+    return xaBeX64AvxIvInVecsP(r, tail(ivVecs));
+  }
+}
+
+/** Collect initial worklist `(visit ts)` for all reduction accumulators. */
+// local
+function xaBeX64AvxInitWl(accs, acc) {
+  if ((accs === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeX64AvxInitWl(tail(accs), cons(cons(sym("visit"), nth(2n, head(accs))), acc));
+  }
+}
+
+/** Map each accumulator `(r rop ts)` to `(list r rop (get memo ts))`. */
+// local
+function xaBeX64AvxAccRoots(accs, memo, acc) {
+  if ((accs === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(accs);
+    return xaBeX64AvxAccRoots(tail(accs), memo, cons([nth(0n, a), nth(1n, a), (memo.get(nth(2n, a)) ?? null)], acc));
+  }
+}
+
+/** Allocate a `vec` of length `n` filled with `v` (Stage-0 safe). */
+// local
+/** @param {bigint} n */
+function xaBeX64AvxMkvec(n, v, acc) {
+  if ((n <= 0n)) {
+    return xaAirListToVec(acc);
+  } else {
+    return xaBeX64AvxMkvec(al_wrap((n - 1n)), v, cons(v, acc));
+  }
+}
+
+/**
+ * Analyze candidate counted loop `(latch, exit-live)` into a SIMD vectorization plan, or nil if ineligible.
+ * Returns `(list tdag iv-vecs inv-consts acc-roots ivs u def-m use-m)`.
+ */
+function xaBeX64AvxAnalyze(latch, exitLive) {
+  const kind = nth(0n, latch);
+  const cnt = nth(1n, latch);
+  const limR = (al_eq(kind, sym("jl-r")) ? nth(3n, latch) : null);
+  const copyR = nth(5n, latch);
+  const body = nth(4n, latch);
+  const init = xaBeX64AvxInitSym(0n, null, null, new Map());
+  const sym_2 = xaBeX64AvxSymLoop(body, nth(0n, init), nth(1n, init), 0n, 0n, cnt, limR);
+  if ((sym_2 === null)) {
+    return null;
+  } else {
+    const env = nth(0n, sym_2);
+    const nodes = nth(1n, sym_2);
+    const defM = nth(2n, sym_2);
+    const useM = nth(3n, sym_2);
+    const cBad = (
+      al_bool((copyR >= 0n)) &&
+      al_bool((!(((defM | useM) & al_wrap((1n << (copyR & 63n)))) === 0n)))
+    );
+    const lmR = (al_eq(kind, sym("jl-m")) ? tail(nth(3n, latch)) : -1n);
+    const lmBad = (
+      al_bool((lmR >= 0n)) &&
+      al_bool((!((((defM | useM) | (exitLive & 65535n)) & al_wrap((1n << (lmR & 63n)))) === 0n)))
+    );
+    const stateM = (defM & (useM | (exitLive & 65535n)));
+    const invM = (useM & (65535n ^ defM));
+    const nn = al_len(nodes);
+    if ((al_truthy(cBad) || al_truthy(lmBad) || (stateM === 0n) || (nn < 17n))) {
+      return null;
+    } else {
+      const rmasks = xaBeX64AvxRegMasks(nodes, 0n, nn, null);
+      const affs = xaBeX64AvxAffTbl(nodes, 0n, nn, invM, xaBeX64AvxMkvec(nn, null, null));
+      const cls = xaBeX64AvxClassifyLoop(0n, stateM, env, nodes, rmasks, affs, null, null, 0n, 0n);
+      if (((cls === null) || (!(al_truthy(xaBeX64AvxAccsCleanP(nth(1n, cls), rmasks, nth(2n, cls))))))) {
+        return null;
+      } else {
+        const ivs = nth(0n, cls);
+        const accs = nth(1n, cls);
+        const u = nth(3n, cls);
+        const uni = xaBeX64AvxUnifyWl(xaBeX64AvxInitWl(accs, null), new Map(), null, new Map(), null, new Map(), null, u, nodes, rmasks, affs, ivs, stateM);
+        if (((uni === null) || (!(al_truthy(xaBeX64AvxAllIvsUsedP(ivs, nth(1n, uni))))))) {
+          return null;
+        } else {
+          const tdag = nth(0n, uni);
+          const ivVecs = nth(1n, uni);
+          const invConsts = nth(2n, uni);
+          const accRoots = xaBeX64AvxAccRoots(accs, nth(3n, uni), null);
+          if ((al_len(tdag) < 2n)) {
+            return null;
+          } else {
+            return [tdag, ivVecs, invConsts, accRoots, ivs, u, defM, useM];
+          }
+        }
+      }
     }
   }
 }

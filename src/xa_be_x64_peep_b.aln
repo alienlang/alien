@@ -1650,3 +1650,672 @@
       (if (xa-be-x64-trap-call-only-p out)
         out
         (error "xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")))))
+
+;;; ============================================================================
+;;; 8e. General-purpose x86-64 Hybrid Scalar + SSE2/SSSE3 counted-loop vectorizer
+;;; ============================================================================
+
+;; Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`.
+(def xa-be-x64-avx-s2-bin (op d s)
+  (case op
+    (xor (list 168 d s))
+    (add (list 192 d s))
+    (sub (list 193 d s))
+    (or (list 83 d s))
+    (else (list 195 d s))))
+
+;; Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`.
+(def xa-be-x64-avx-sc-bin (op d s)
+  (case op
+    (xor (list 27 d s))
+    (add (list 23 d s))
+    (sub (list 24 d s))
+    (or (list 25 d s))
+    (and (list 26 d s))
+    (else (list 37 d s))))
+
+;; Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`).
+(def xa-be-x64-avx-s2-bcast (x r acc)
+  (cons (list 85 x x) (cons (list 79 x r) acc)))
+
+;; Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`.
+(def xa-be-x64-avx-s2-bcast-imm (x k tmp acc)
+  (xa-be-x64-avx-s2-bcast x tmp (cons (list 4 tmp k) acc)))
+
+;; Insert integer `x` into ascending list `xs` (length <= 12).
+(def- xa-be-x64-avx-ins-int ((x i64) xs rev-pfx)
+  (if (or (null xs) (fx<= x (car xs)))
+    (xa-rev-prepend rev-pfx (cons x xs))
+    (xa-be-x64-avx-ins-int x (cdr xs) (cons (car xs) rev-pfx))))
+
+;; Sort a short integer list `xs` into ascending order.
+(def- xa-be-x64-avx-sort-ints (xs acc)
+  (if (null xs) acc (xa-be-x64-avx-sort-ints (cdr xs) (xa-be-x64-avx-ins-int (car xs) acc nil))))
+
+;; True when two affine tuples `a` and `b` represent the same multiset sum `(base, pos, neg, imm)`.
+(def- xa-be-x64-avx-aff-eq-p (a b)
+  (and (equal (nth 0 a) (nth 0 b))
+       (equal (nth 3 a) (nth 3 b))
+       (equal (xa-be-x64-avx-sort-ints (nth 1 a) nil) (xa-be-x64-avx-sort-ints (nth 1 b) nil))
+       (equal (xa-be-x64-avx-sort-ints (nth 2 a) nil) (xa-be-x64-avx-sort-ints (nth 2 b) nil))))
+
+;; Halve a sorted register multiset `rs` when every element occurs in adjacent pairs, else `(cons nil nil)`.
+(def- xa-be-x64-avx-half-rs (rs acc)
+  (cond
+    ((null rs) (cons t (reverse acc)))
+    ((or (null (cdr rs)) (not (fx= (car rs) (cadr rs)))) (cons nil nil))
+    (t (xa-be-x64-avx-half-rs (cdr (cdr rs)) (cons (car rs) acc)))))
+
+;; Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
+(def xa-be-x64-avx-aff-half (d)
+  (if (or (null d) (not (null (nth 0 d))) (not (fx= (fxand (nth 3 d) 1) 0)))
+    nil
+    (let* ((hp (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 1 d) nil) nil))
+           (hn (if (car hp) (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 2 d) nil) nil) (cons nil nil))))
+      (if (car hn)
+        (let* ((im (nth 3 d)) (him (if (fx< im 0) (fx- 0 (fxshr (fx- 0 im) 1)) (fxshr im 1))))
+          (list nil (cdr hp) (cdr hn) him))
+        nil))))
+
+;; Return `step2 = D / 2` when `(o0, o1, o2, o3, D)` satisfies `o2 = o0+step2`, `o3 = o1+step2`, `D = 2*step2`, else nil.
+(def xa-be-x64-avx-step2 (o0 o1 o2 o3 d)
+  (let ((h (xa-be-x64-avx-aff-half d)))
+    (if (null h)
+      nil
+      (let ((c2 (xa-be-x64-avx-aff-comb o0 h 1))
+            (c3 (xa-be-x64-avx-aff-comb o1 h 1)))
+        (if (and (not (null c2)) (not (null c3))
+                 (xa-be-x64-avx-aff-eq-p c2 o2)
+                 (xa-be-x64-avx-aff-eq-p c3 o3))
+          h
+          nil)))))
+
+;; Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`).
+(def xa-be-x64-avx-pow2 ((e i64))
+  (if (fx= e 31) 2147483648 (fxshl 1 e)))
+
+;; Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc.
+(def- xa-be-x64-avx-fn-prescan (xs seen has-back)
+  (if (null xs)
+    has-back
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 60) (fx= op 47)) nil)
+        ((fx= op 0)
+         (let ((l (nth 1 ins)))
+           (xa-be-x64-avx-fn-prescan (cdr xs) (if (numberp l) (put seen l t) seen) has-back)))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((tgt (nth 2 ins)))
+           (xa-be-x64-avx-fn-prescan (cdr xs) seen (or has-back (and (numberp tgt) (has seen tgt))))))
+        ((and (not (fx= op 7)) (not (fx= op 8)) (not (fx= op 9)) (not (fx= op 21))
+              (not (fx= (xa-be-x64-xs-class op) 0)))
+         nil)
+        (t (xa-be-x64-avx-fn-prescan (cdr xs) seen has-back))))))
+
+;; True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
+(def xa-be-x64-avx-fn-ok-p (ir air-fn fr cmod)
+  (if (or (null ir) (null air-fn) (null cmod)
+          (xa-cmod-sandbox-p cmod)
+          (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod))
+          (xa-be-x64-fr-has-simd fr)
+          (xa-dws-ir-marked-p ir))
+    nil
+    (let ((fname (xa-air-fn-name air-fn))
+          (attrs (xa-air-fn-attrs air-fn)))
+      (if (or (and (stringp fname) (fx>= (len fname) 3) (string-eq-at fname 0 "rt_"))
+              (xa-air-v-has-attr-p attrs "no-tc")
+              (xa-air-v-has-attr-p attrs "isr")
+              (xa-air-v-has-attr-p attrs "opt-size")
+              (xa-air-v-has-attr-p attrs "no-loop-vec"))
+        nil
+        (xa-be-x64-avx-fn-prescan ir (map) nil)))))
+
+;; True when `ins` mentions GPR `r` (only pure ALU ops appear in candidate loop bodies).
+(def- xa-be-x64-avx-body-uses-r-p (ins r)
+  (let ((op (car ins)))
+    (case op
+      ((1 23 24 25 26 27 37 163) (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)))
+      ((4 11 12 31 32 33 34 35 61 62 183) (fx= (nth 1 ins) r))
+      ((14 77) (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)))
+      (148 (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
+      (else t))))
+
+;; Find a single `(11/14 cnt step)` (when `inc-p`) or `(12 cnt step)` (when not `inc-p`) within `fuel` ops of latch,
+;; optionally allowing one trailing exit copy `(1 copy-r cnt)` after the increment.
+;; Returns `(list step cleaned-rev-body copy-r)` or nil (`copy-r` is `-1` when absent).
+(def- xa-be-x64-avx-find-cnt-step (rev cnt inc-p (fuel i64) copy-r skipped)
+  (if (or (null rev) (fx<= fuel 0))
+    nil
+    (let* ((ins (car rev)) (op (car ins)))
+      (cond
+        ((and inc-p (fx= op 11) (fx= (nth 1 ins) cnt) (numberp (nth 2 ins))
+              (fx> (nth 2 ins) 0) (fx<= (nth 2 ins) 131072))
+         (list (nth 2 ins) (xa-rev-prepend skipped (cdr rev)) copy-r))
+        ((and inc-p (fx= op 14) (fx= (nth 1 ins) cnt) (fx= (nth 2 ins) cnt) (numberp (nth 3 ins))
+              (fx> (nth 3 ins) 0) (fx<= (nth 3 ins) 131072))
+         (list (nth 3 ins) (xa-rev-prepend skipped (cdr rev)) copy-r))
+        ((and (not inc-p) (fx= op 12) (fx= (nth 1 ins) cnt) (numberp (nth 2 ins))
+              (fx> (nth 2 ins) 0) (fx<= (nth 2 ins) 131072))
+         (list (nth 2 ins) (xa-rev-prepend skipped (cdr rev)) copy-r))
+        ((and (not inc-p) (fx= op 14) (fx= (nth 1 ins) cnt) (fx= (nth 2 ins) cnt) (numberp (nth 3 ins))
+              (fx< (nth 3 ins) 0) (fx>= (nth 3 ins) -131072))
+         (list (fx- 0 (nth 3 ins)) (xa-rev-prepend skipped (cdr rev)) copy-r))
+        ((and (fx< copy-r 0) (fx= op 1) (fx= (nth 2 ins) cnt)
+              (not (fx= (nth 1 ins) cnt)) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (xa-be-x64-avx-find-cnt-step (cdr rev) cnt inc-p (fx- fuel 1) (nth 1 ins) skipped))
+        ((xa-be-x64-avx-body-uses-r-p ins cnt) nil)
+        (t (xa-be-x64-avx-find-cnt-step (cdr rev) cnt inc-p (fx- fuel 1) copy-r (cons ins skipped)))))))
+
+;; Match a counted-loop latch ending in `jcc = (5/6 cc lbl)` on reversed loop instructions `rev-before-jcc`.
+;; Returns `(list kind cnt step lim body-fwd copy-r)` where `kind` is `'js`, `'jl-r`, `'jl-m`, `'jl-i`, `'jg`, or `'jne1`,
+;; and `copy-r` is `-1` or a GPR assigned `cnt` right after the counter step for the exit edge; else nil.
+(def xa-be-x64-avx-match-latch (rev-before-jcc jcc)
+  (if (null rev-before-jcc)
+    nil
+    (let* ((cc (nth 1 jcc))
+           (i0 (car rev-before-jcc))
+           (op0 (car i0))
+           (r0 (cdr rev-before-jcc)))
+      (cond
+        ((equal cc "s")
+         (cond
+           ((and (fx= op0 11) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))
+                 (numberp (nth 2 i0)) (fx> (nth 2 i0) 0) (fx<= (nth 2 i0) 131072))
+            (list 'js (nth 1 i0) (nth 2 i0) nil (reverse r0) -1))
+           ((and (fx= op0 28) (fx= (nth 1 i0) (nth 2 i0))
+                 (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5)))
+            (let ((f (xa-be-x64-avx-find-cnt-step r0 (nth 1 i0) t 5 -1 nil)))
+              (if (null f) nil (list 'js (nth 1 i0) (nth 0 f) nil (reverse (nth 1 f)) (nth 2 f)))))
+           (t nil)))
+        ((equal cc "l")
+         (cond
+           ((and (fx= op0 22) (not (fx= (nth 1 i0) (nth 2 i0)))
+                 (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))
+                 (not (fx= (nth 2 i0) 4)) (not (fx= (nth 2 i0) 5)))
+            (let* ((cnt (nth 1 i0)) (lr (nth 2 i0))
+                   (sp-ld (and (pairp r0) (fx= (car (car r0)) 2) (fx= (nth 1 (car r0)) lr)
+                               (fx= (nth 2 (car r0)) 5) (numberp (nth 3 (car r0))) (fx< (nth 3 (car r0)) 0))))
+              (if sp-ld
+                (let ((f (xa-be-x64-avx-find-cnt-step (cdr r0) cnt t 5 -1 nil)))
+                  (if (or (null f) (fx= (nth 2 f) lr)) nil
+                    (list 'jl-m cnt (nth 0 f) (cons (nth 3 (car r0)) lr) (reverse (nth 1 f)) (nth 2 f))))
+                (let ((f (xa-be-x64-avx-find-cnt-step r0 cnt t 5 -1 nil)))
+                  (if (or (null f) (fx= (nth 2 f) lr)) nil
+                    (list 'jl-r cnt (nth 0 f) lr (reverse (nth 1 f)) (nth 2 f)))))))
+           ((and (fx= op0 10) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))
+                 (numberp (nth 2 i0)) (xa-be-x64-i32-fits (nth 2 i0)))
+            (let ((f (xa-be-x64-avx-find-cnt-step r0 (nth 1 i0) t 5 -1 nil)))
+              (if (null f) nil (list 'jl-i (nth 1 i0) (nth 0 f) (nth 2 i0) (reverse (nth 1 f)) (nth 2 f)))))
+           (t nil)))
+        ((and (equal cc "g") (fx= op0 12) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))
+              (numberp (nth 2 i0)) (fx> (nth 2 i0) 0) (fx<= (nth 2 i0) 131072))
+         (list 'jg (nth 1 i0) (nth 2 i0) nil (reverse r0) -1))
+        ((and (equal cc "ne") (fx= op0 12) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))
+              (equal (nth 2 i0) 1))
+         (list 'jne1 (nth 1 i0) 1 nil (reverse r0) -1))
+        (t nil)))))
+
+;; Hash-cons a symbolic DAG node `spec` into `(nodes-rev . (next-id . node-m))`, returning `(id . new-st)`.
+(def- xa-be-x64-avx-intern (spec st)
+  (let* ((nodes (car st))
+         (nid (car (cdr st)))
+         (nm (cdr (cdr st)))
+         (hit (get nm spec)))
+    (if (not (null hit))
+      (cons hit st)
+      (cons nid (cons (cons spec nodes) (cons (fx+ nid 1) (put nm spec nid)))))))
+
+;; Initialize symbolic environment for GPRs `0..15` with nodes `(init 0)..(init 15)`.
+(def- xa-be-x64-avx-init-sym (r env nodes nm)
+  (if (fx>= r 16)
+    (list (xa-air-list-to-vec (reverse env)) (cons nodes (cons 16 nm)))
+    (let ((sp (list 'init r)))
+      (xa-be-x64-avx-init-sym (fx+ r 1) (cons r env) (cons sp nodes) (put nm sp r)))))
+
+;; Record upward-exposed read of GPR `r` (only if not yet in `def-m`).
+(def- xa-be-x64-avx-read-bit (r def-m use-m)
+  (let ((b (fxshl 1 r)))
+    (if (fx= (fxand def-m b) 0) (fxor use-m b) use-m)))
+
+;; Symbolically execute one pure 64-bit integer instruction, returning `(list env st def-m use-m)` or nil.
+(def- xa-be-x64-avx-sym-step (ins env st def-m use-m cnt lim-r)
+  (let ((op (car ins)))
+    (if (or (fx= op 51) (fx= op 191))
+      (list env st def-m use-m)
+      (let* ((d (nth 1 ins))
+             (bad-d (or (not (numberp d)) (fx< d 0) (fx>= d 16) (fx= d 4) (fx= d 5) (fx= d cnt)
+                        (and (numberp lim-r) (fx= d lim-r)))))
+        (if bad-d
+          nil
+          (case op
+            (1
+             (let ((s (nth 2 ins)))
+               (if (or (fx= s 4) (fx= s 5) (fx= s cnt)) nil
+                 (let ((u1 (xa-be-x64-avx-read-bit s def-m use-m)))
+                   (list (vec-set env d (vec-ref env s)) st (fxor def-m (fxshl 1 d)) u1)))))
+            (4
+             (let ((k (nth 2 ins)))
+               (if (or (not (numberp k)) (f64p k)) nil
+                 (let ((n (xa-be-x64-avx-intern (list 'const k) st)))
+                   (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) use-m)))))
+            (163
+             (if (not (fx= d (nth 2 ins))) nil
+               (let ((n (xa-be-x64-avx-intern '(const 0) st)))
+                 (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) use-m))))
+            ((11 12 31 32 33)
+             (let ((k (nth 2 ins)))
+               (if (or (not (numberp k)) (f64p k)) nil
+                 (let* ((u1 (xa-be-x64-avx-read-bit d def-m use-m))
+                        (ck (xa-be-x64-avx-intern (list 'const k) st))
+                        (kop (case op (11 'add) (12 'sub) (31 'and) (32 'or) (else 'xor)))
+                        (n (xa-be-x64-avx-intern (list kop (vec-ref env d) (car ck)) (cdr ck))))
+                   (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))
+            ((34 35 183)
+             (let ((k (nth 2 ins)))
+               (if (or (not (numberp k)) (fx< k 0) (fx> k 63)) nil
+                 (let* ((u1 (xa-be-x64-avx-read-bit d def-m use-m))
+                        (sop (case op (34 'shl) (35 'shr) (else 'ror))))
+                   (if (fx= k 0)
+                     (list env st (fxor def-m (fxshl 1 d)) u1)
+                     (let ((n (xa-be-x64-avx-intern (list sop (vec-ref env d) k) st)))
+                       (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))))
+            ((61 62)
+             (let* ((u1 (xa-be-x64-avx-read-bit d def-m use-m))
+                    (n (xa-be-x64-avx-intern (list (if (fx= op 61) 'neg 'not) (vec-ref env d)) st)))
+               (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))
+            ((23 24 25 26 27 37)
+              (let ((s (nth 2 ins)))
+                (cond
+                  ((or (fx= s 4) (fx= s 5) (fx= s cnt)) nil)
+                  ((and (fx= op 27) (fx= d s))
+                   (let ((n (xa-be-x64-avx-intern '(const 0) st)))
+                     (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) use-m)))
+                  (t
+                   (let* ((u1 (xa-be-x64-avx-read-bit s def-m (xa-be-x64-avx-read-bit d def-m use-m)))
+                          (bop (case op (23 'add) (24 'sub) (25 'or) (26 'and) (27 'xor) (else 'mul)))
+                          (n (xa-be-x64-avx-intern (list bop (vec-ref env d) (vec-ref env s)) st)))
+                     (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1))))))
+            (14
+             (let ((b (nth 2 ins)) (dp (nth 3 ins)))
+               (if (or (fx= b 4) (fx= b 5) (fx= b cnt) (not (numberp dp)) (f64p dp)) nil
+                 (let ((u1 (xa-be-x64-avx-read-bit b def-m use-m)))
+                   (if (fx= dp 0)
+                     (list (vec-set env d (vec-ref env b)) st (fxor def-m (fxshl 1 d)) u1)
+                     (let* ((ck (xa-be-x64-avx-intern (list 'const dp) st))
+                            (n (xa-be-x64-avx-intern (list 'add (vec-ref env b) (car ck)) (cdr ck))))
+                       (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))))
+            (77
+             (let ((s (nth 2 ins)) (k (nth 3 ins)))
+               (if (or (fx= s 4) (fx= s 5) (fx= s cnt) (not (numberp k)) (f64p k)) nil
+                 (let* ((u1 (xa-be-x64-avx-read-bit s def-m use-m))
+                        (ck (xa-be-x64-avx-intern (list 'const k) st))
+                        (n (xa-be-x64-avx-intern (list 'mul (vec-ref env s) (car ck)) (cdr ck))))
+                   (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))
+            (148
+             (let ((b (nth 2 ins)) (ix (nth 3 ins)) (sc (nth 4 ins)) (dp (nth 5 ins)))
+               (if (or (fx= b 4) (fx= b 5) (fx= b cnt) (fx= ix 4) (fx= ix 5) (fx= ix cnt)
+                       (not (numberp sc)) (fx< sc 0) (fx> sc 3) (not (numberp dp)) (f64p dp))
+                 nil
+                 (let* ((u1 (xa-be-x64-avx-read-bit ix def-m (xa-be-x64-avx-read-bit b def-m use-m)))
+                        (i1 (if (fx= sc 0)
+                              (cons (vec-ref env ix) st)
+                              (xa-be-x64-avx-intern (list 'shl (vec-ref env ix) sc) st)))
+                        (s1 (xa-be-x64-avx-intern (list 'add (vec-ref env b) (car i1)) (cdr i1)))
+                        (s2 (if (fx= dp 0)
+                              s1
+                              (let ((ck (xa-be-x64-avx-intern (list 'const dp) (cdr s1))))
+                                (xa-be-x64-avx-intern (list 'add (car s1) (car ck)) (cdr ck))))))
+                   (list (vec-set env d (car s2)) (cdr s2) (fxor def-m (fxshl 1 d)) u1)))))
+            (else nil)))))))
+
+;; Execute all body instructions symbolically; cap node count at 240; return `(list env nodes-vec def-m use-m)` or nil.
+(def- xa-be-x64-avx-sym-loop (xs env st def-m use-m cnt lim-r)
+  (cond
+    ((null xs) (list env (xa-air-list-to-vec (reverse (car st))) def-m use-m))
+    ((fx> (car (cdr st)) 240) nil)
+    (t
+     (let ((r (xa-be-x64-avx-sym-step (car xs) env st def-m use-m cnt lim-r)))
+       (if (null r) nil
+         (xa-be-x64-avx-sym-loop (cdr xs) (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) cnt lim-r))))))
+
+;; Compute 16-bit initial-register dependency bitmask bottom-up for every DAG node `0..n-1`.
+(def- xa-be-x64-avx-reg-masks (nodes i n acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((sp (vec-ref nodes i))
+           (op (car sp))
+           (m (case op
+                (init (fxshl 1 (nth 1 sp)))
+                (const 0)
+                ((neg not shl shr ror) (nth (fx- (fx- i 1) (nth 1 sp)) acc))
+                (else (fxor (nth (fx- (fx- i 1) (nth 1 sp)) acc)
+                            (nth (fx- (fx- i 1) (nth 2 sp)) acc))))))
+      (xa-be-x64-avx-reg-masks nodes (fx+ i 1) n (cons m acc)))))
+
+;; Combine two affine expressions `a` and `b` (`sign = 1` for add, `-1` for sub) if i32-safe and <= 12 terms.
+(def xa-be-x64-avx-aff-comb (a b (sign i64))
+  (if (or (null a) (null b))
+    nil
+    (let ((ba (nth 0 a)) (bb (nth 0 b)))
+      (if (or (and (fx< sign 0) (not (null bb))) (and (not (null ba)) (not (null bb))))
+        nil
+        (let* ((pa (nth 1 a)) (na (nth 2 a)) (ia (nth 3 a))
+               (pb (if (fx> sign 0) (nth 1 b) (nth 2 b)))
+               (nb (if (fx> sign 0) (nth 2 b) (nth 1 b)))
+               (ib (if (fx> sign 0) (nth 3 b) (- 0 (nth 3 b))))
+               (isum (+ ia ib))
+               (p (xa-append-fast pa pb))
+               (ng (xa-append-fast na nb)))
+          (if (and (xa-be-x64-i32-fits isum) (fx<= (fx+ (xa-list-len p) (xa-list-len ng)) 12))
+            (list (if (null ba) bb ba) p ng isum)
+            nil))))))
+
+;; Compute bottom-up affine expression table `(list base pos neg imm)` (or nil) for every DAG node `0..n-1`.
+(def- xa-be-x64-avx-aff-tbl (nodes i n inv-m tbl)
+  (if (fx>= i n)
+    tbl
+    (let* ((sp (vec-ref nodes i))
+           (op (car sp))
+           (v (case op
+                (init
+                 (let ((r (nth 1 sp)))
+                   (if (not (fx= (fxand inv-m (fxshl 1 r)) 0))
+                     (list nil (list r) nil 0)
+                     (list r nil nil 0))))
+                (const (if (xa-be-x64-i32-fits (nth 1 sp)) (list nil nil nil (nth 1 sp)) nil))
+                (add (xa-be-x64-avx-aff-comb (vec-ref tbl (nth 1 sp)) (vec-ref tbl (nth 2 sp)) 1))
+                (sub (xa-be-x64-avx-aff-comb (vec-ref tbl (nth 1 sp)) (vec-ref tbl (nth 2 sp)) -1))
+                (else nil))))
+      (xa-be-x64-avx-aff-tbl nodes (fx+ i 1) n inv-m (vec-set tbl i v)))))
+
+;; Peel an associative-commutative reduction spine of `rop` rooted at `nid` down to `(init r)`; returns terms or nil.
+(def- xa-be-x64-avx-peel-red (nid r rop nodes rmasks terms)
+  (let ((sp (vec-ref nodes nid))
+        (rbit (fxshl 1 r)))
+    (cond
+      ((and (eq (car sp) 'init) (fx= (nth 1 sp) r)) terms)
+      ((not (eq (car sp) rop)) nil)
+      (t
+       (let* ((a (nth 1 sp))
+              (b (nth 2 sp))
+              (ha (not (fx= (fxand (vec-ref rmasks a) rbit) 0)))
+              (hb (not (fx= (fxand (vec-ref rmasks b) rbit) 0))))
+         (cond
+           ((and ha (not hb)) (xa-be-x64-avx-peel-red a r rop nodes rmasks (cons b terms)))
+           ((and hb (not ha)) (xa-be-x64-avx-peel-red b r rop nodes rmasks (cons a terms)))
+           (t nil)))))))
+
+;; Verify no bit in `bad-m` appears in any DAG node id of `nids`.
+(def- xa-be-x64-avx-no-bits-p (nids rmasks bad-m)
+  (cond
+    ((null nids) t)
+    ((not (fx= (fxand (vec-ref rmasks (car nids)) bad-m) 0)) nil)
+    (t (xa-be-x64-avx-no-bits-p (cdr nids) rmasks bad-m))))
+
+;; Partition `state-m` into affine IVs `((r . delta-aff) ...)` and associative reductions `((r rop terms) ...)`.
+(def- xa-be-x64-avx-classify-loop (r state-m env nodes rmasks affs ivs accs acc-m u-want)
+  (cond
+    ((fx>= r 16)
+     (if (or (null ivs) (null accs) (fx< u-want 1))
+       nil
+       (list (reverse ivs) (reverse accs) acc-m u-want)))
+    ((fx= (fxand state-m (fxshl 1 r)) 0)
+     (xa-be-x64-avx-classify-loop (fx+ r 1) state-m env nodes rmasks affs ivs accs acc-m u-want))
+    (t
+     (let* ((nid (vec-ref env r))
+            (af (vec-ref affs nid)))
+       (if (and (not (null af)) (equal (nth 0 af) r)
+                (or (pairp (nth 1 af)) (pairp (nth 2 af)) (not (fx= (nth 3 af) 0))))
+         (xa-be-x64-avx-classify-loop (fx+ r 1) state-m env nodes rmasks affs
+           (cons (cons r (list nil (nth 1 af) (nth 2 af) (nth 3 af))) ivs) accs acc-m u-want)
+         (let ((rop (car (vec-ref nodes nid))))
+           (if (not (or (eq rop 'xor) (eq rop 'add) (eq rop 'or) (eq rop 'and)))
+             nil
+             (let* ((ts (xa-be-x64-avx-peel-red nid r rop nodes rmasks nil))
+                    (nt (if (null ts) 0 (xa-list-len ts))))
+               (if (or (not (or (fx= nt 1) (fx= nt 2) (fx= nt 4)))
+                       (and (fx> u-want 0) (not (fx= nt u-want))))
+                 nil
+                 (xa-be-x64-avx-classify-loop (fx+ r 1) state-m env nodes rmasks affs ivs
+                   (cons (list r rop ts) accs) (fxor acc-m (fxshl 1 r)) nt))))))))))
+
+;; Verify no reduction register in `acc-m` appears inside any reduction term across `accs`.
+(def- xa-be-x64-avx-accs-clean-p (accs rmasks acc-m)
+  (cond
+    ((null accs) t)
+    ((not (xa-be-x64-avx-no-bits-p (nth 2 (car accs)) rmasks acc-m)) nil)
+    (t (xa-be-x64-avx-accs-clean-p (cdr accs) rmasks acc-m))))
+
+;; Look up affine delta of IV register `r` in alist `ivs`, or nil.
+(def- xa-be-x64-avx-iv-delta (r ivs)
+  (cond ((null ivs) nil) ((fx= (car (car ivs)) r) (cdr (car ivs))) (t (xa-be-x64-avx-iv-delta r (cdr ivs)))))
+
+;; Build a 4-lane `(iv-vec r o0 o1 o2 o3)` tuple from `u` (`1`, `2`, or `4`) affine nodes of IV `r`, or nil.
+(def- xa-be-x64-avx-make-iv-key (ts u affs ivs)
+  (let* ((a0 (vec-ref affs (nth 0 ts)))
+         (r (if (null a0) nil (nth 0 a0)))
+         (d (if (null r) nil (xa-be-x64-avx-iv-delta r ivs))))
+    (if (null d)
+      nil
+      (let ((o0 (list nil (nth 1 a0) (nth 2 a0) (nth 3 a0))))
+        (cond
+          ((fx= u 1)
+           (let* ((o1 (xa-be-x64-avx-aff-comb o0 d 1))
+                  (o2 (xa-be-x64-avx-aff-comb o1 d 1))
+                  (o3 (xa-be-x64-avx-aff-comb o2 d 1)))
+             (if (or (null o1) (null o2) (null o3)) nil (list r o0 o1 o2 o3))))
+          ((fx= u 2)
+           (let ((a1 (vec-ref affs (nth 1 ts))))
+             (if (or (null a1) (not (equal (nth 0 a1) r))) nil
+               (let* ((o1 (list nil (nth 1 a1) (nth 2 a1) (nth 3 a1)))
+                      (o2 (xa-be-x64-avx-aff-comb o0 d 1))
+                      (o3 (xa-be-x64-avx-aff-comb o1 d 1)))
+                 (if (or (null o2) (null o3)) nil (list r o0 o1 o2 o3))))))
+          (t
+           (let ((a1 (vec-ref affs (nth 1 ts))) (a2 (vec-ref affs (nth 2 ts))) (a3 (vec-ref affs (nth 3 ts))))
+             (if (or (null a1) (null a2) (null a3)
+                     (not (equal (nth 0 a1) r)) (not (equal (nth 0 a2) r)) (not (equal (nth 0 a3) r)))
+               nil
+               (list r o0 (list nil (nth 1 a1) (nth 2 a1) (nth 3 a1))
+                     (list nil (nth 1 a2) (nth 2 a2) (nth 3 a2))
+                     (list nil (nth 1 a3) (nth 2 a3) (nth 3 a3)))))))))))
+
+;; True when all `u` nodes in `ts` share the same DAG op (and same shift/rot immediate for shifts).
+(def- xa-be-x64-avx-same-op-p (ts op imm nodes)
+  (if (null ts)
+    t
+    (let ((sp (vec-ref nodes (car ts))))
+      (if (and (eq (car sp) op) (or (null imm) (equal (nth 2 sp) imm)))
+        (xa-be-x64-avx-same-op-p (cdr ts) op imm nodes)
+        nil))))
+
+;; Extract aligned `(lhs-tuple . rhs-tuple)` child operand tuples from binary nodes `ts`, swapping commutative pairs
+;; to match lane 0's operand op tags.
+(def- xa-be-x64-avx-bin-children (ts comm-p nodes)
+  (let* ((sp0 (vec-ref nodes (car ts)))
+         (a0 (nth 1 sp0))
+         (b0 (nth 2 sp0))
+         (op-a0 (car (vec-ref nodes a0)))
+         (op-b0 (car (vec-ref nodes b0))))
+    (xa-be-x64-avx-bin-ch-loop (cdr ts) comm-p op-a0 op-b0 nodes (list a0) (list b0))))
+
+;; Align child operands across `ts`, swapping commutative pairs whose operand op tags match `(op-b0, op-a0)`.
+(def- xa-be-x64-avx-bin-ch-loop (ts comm-p op-a0 op-b0 nodes as bs)
+  (if (null ts)
+    (cons (reverse as) (reverse bs))
+    (let* ((sp (vec-ref nodes (car ts)))
+           (a (nth 1 sp))
+           (b (nth 2 sp))
+           (swap (and comm-p (not (eq (car (vec-ref nodes a)) op-a0))
+                      (eq (car (vec-ref nodes b)) op-a0)
+                      (eq (car (vec-ref nodes a)) op-b0))))
+      (xa-be-x64-avx-bin-ch-loop (cdr ts) comm-p op-a0 op-b0 nodes
+        (cons (if swap b a) as) (cons (if swap a b) bs)))))
+
+;; True when every node id in `ts` equals `id0`.
+(def- xa-be-x64-avx-all-eq-p (ts id0)
+  (cond ((null ts) t) ((fx= (car ts) id0) (xa-be-x64-avx-all-eq-p (cdr ts) id0)) (t nil)))
+
+;; Deduplicate `key` in `key-m` / `items-rev`: returns `(idx . (new-m . new-rev))`.
+(def- xa-be-x64-avx-dedup-item (key key-m items-rev)
+  (let ((hit (get key-m key)))
+    (if (not (null hit))
+      (cons hit (cons key-m items-rev))
+      (let ((idx (map-len key-m)))
+        (cons idx (cons (put key-m key idx) (cons key items-rev)))))))
+
+;; Iterative tail-recursive worklist unifier turning `u`-lane tuples into a shared 4-lane template DAG.
+;; Stack items are either `(cons 'visit ts)` or `(cons 'build (list ts kind op imm c1 c2))`.
+(def- xa-be-x64-avx-unify-wl (stk memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)
+  (cond
+    ((fx> (xa-list-len tdag-rev) 96) nil)
+    ((null stk)
+     (list (xa-air-list-to-vec (reverse tdag-rev)) (reverse iv-rev) (reverse ic-rev) memo))
+    (t
+     (let ((top (car stk)) (rest (cdr stk)))
+       (if (eq (car top) 'build)
+         (let* ((b (cdr top))
+                (ts (nth 0 b))
+                (kind (nth 1 b))
+                (op (nth 2 b))
+                (imm (nth 3 b))
+                (tid (xa-list-len tdag-rev))
+                (tnode (cond
+                         ((eq kind 'un) (list 'un op (get memo (nth 4 b))))
+                         ((eq kind 'sh) (list 'sh op (get memo (nth 4 b)) imm))
+                         (t (let ((la (get memo (nth 4 b))) (lb (get memo (nth 5 b))))
+                              (list 'bin op la lb))))))
+           (if (has memo ts)
+             (xa-be-x64-avx-unify-wl rest memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)
+             (xa-be-x64-avx-unify-wl rest (put memo ts tid) (cons tnode tdag-rev)
+               iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)))
+         (let ((ts (cdr top)))
+           (if (has memo ts)
+             (xa-be-x64-avx-unify-wl rest memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)
+             (let* ((id0 (car ts))
+                    (sp0 (vec-ref nodes id0))
+                    (op0 (car sp0))
+                    (tid (xa-list-len tdag-rev))
+                    (inv-leaf (and (xa-be-x64-avx-all-eq-p (cdr ts) id0)
+                                   (fx= (fxand (vec-ref rmasks id0) state-m) 0)
+                                   (or (eq op0 'init) (eq op0 'const))))
+                    (ik (if inv-leaf nil (xa-be-x64-avx-make-iv-key ts u affs ivs))))
+               (cond
+                 ;; Identical loop-invariant leaf (register or constant)
+                 (inv-leaf
+                  (let* ((ckey (if (eq op0 'init) (cons 'reg (nth 1 sp0)) (cons 'imm (nth 1 sp0))))
+                         (dd (xa-be-x64-avx-dedup-item ckey ic-m ic-rev))
+                         (tnode (list 'inv (car dd))))
+                    (xa-be-x64-avx-unify-wl rest (put memo ts tid) (cons tnode tdag-rev)
+                      iv-m iv-rev (car (cdr dd)) (cdr (cdr dd)) u nodes rmasks affs ivs state-m)))
+                 ;; 4-lane affine IV leaf
+                 ((not (null ik))
+                  (let* ((dd (xa-be-x64-avx-dedup-item ik iv-m iv-rev))
+                         (tnode (list 'iv (car dd))))
+                    (xa-be-x64-avx-unify-wl rest (put memo ts tid) (cons tnode tdag-rev)
+                      (car (cdr dd)) (cdr (cdr dd)) ic-m ic-rev u nodes rmasks affs ivs state-m)))
+                 ;; Unary op (`neg`/`not`)
+                 ((and (or (eq op0 'neg) (eq op0 'not)) (xa-be-x64-avx-same-op-p (cdr ts) op0 nil nodes))
+                  (let ((c1 (xa-be-x64-avx-nth-child ts 1 nodes nil)))
+                    (xa-be-x64-avx-unify-wl
+                      (cons (cons 'visit c1) (cons (cons 'build (list ts 'un op0 nil c1 nil)) rest))
+                      memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)))
+                 ;; Immediate shift / rotate (`shl`/`shr`/`ror`)
+                 ((and (or (eq op0 'shl) (eq op0 'shr) (eq op0 'ror))
+                       (xa-be-x64-avx-same-op-p (cdr ts) op0 (nth 2 sp0) nodes))
+                  (let ((c1 (xa-be-x64-avx-nth-child ts 1 nodes nil)))
+                    (xa-be-x64-avx-unify-wl
+                      (cons (cons 'visit c1) (cons (cons 'build (list ts 'sh op0 (nth 2 sp0) c1 nil)) rest))
+                      memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)))
+                 ;; Binary op (`add`/`sub`/`xor`/`or`/`and`/`mul`)
+                 ((and (or (eq op0 'add) (eq op0 'sub) (eq op0 'xor) (eq op0 'or) (eq op0 'and) (eq op0 'mul))
+                       (xa-be-x64-avx-same-op-p (cdr ts) op0 nil nodes))
+                  (let* ((comm (not (eq op0 'sub)))
+                         (ch (xa-be-x64-avx-bin-children ts comm nodes)))
+                    (xa-be-x64-avx-unify-wl
+                      (cons (cons 'visit (car ch))
+                        (cons (cons 'visit (cdr ch))
+                          (cons (cons 'build (list ts 'bin op0 nil (car ch) (cdr ch))) rest)))
+                      memo tdag-rev iv-m iv-rev ic-m ic-rev u nodes rmasks affs ivs state-m)))
+                 (t nil))))))))))
+
+;; Extract operand `idx` from every DAG node in `ts`.
+(def- xa-be-x64-avx-nth-child (ts idx nodes acc)
+  (if (null ts)
+    (reverse acc)
+    (xa-be-x64-avx-nth-child (cdr ts) idx nodes (cons (nth idx (vec-ref nodes (car ts))) acc))))
+
+;; True when every IV register in `ivs` appears as the base of at least one `iv-vec` in `iv-vecs`.
+(def- xa-be-x64-avx-all-ivs-used-p (ivs iv-vecs)
+  (cond
+    ((null ivs) t)
+    ((xa-be-x64-avx-iv-in-vecs-p (car (car ivs)) iv-vecs)
+     (xa-be-x64-avx-all-ivs-used-p (cdr ivs) iv-vecs))
+    (t nil)))
+
+;; True when GPR `r` appears as the base of any entry in `iv-vecs`.
+(def- xa-be-x64-avx-iv-in-vecs-p (r iv-vecs)
+  (cond
+    ((null iv-vecs) nil)
+    ((fx= (nth 0 (car iv-vecs)) r) t)
+    (t (xa-be-x64-avx-iv-in-vecs-p r (cdr iv-vecs)))))
+
+;; Collect initial worklist `(visit ts)` for all reduction accumulators.
+(def- xa-be-x64-avx-init-wl (accs acc)
+  (if (null accs) (reverse acc) (xa-be-x64-avx-init-wl (cdr accs) (cons (cons 'visit (nth 2 (car accs))) acc))))
+
+;; Map each accumulator `(r rop ts)` to `(list r rop (get memo ts))`.
+(def- xa-be-x64-avx-acc-roots (accs memo acc)
+  (if (null accs)
+    (reverse acc)
+    (let ((a (car accs)))
+      (xa-be-x64-avx-acc-roots (cdr accs) memo (cons (list (nth 0 a) (nth 1 a) (get memo (nth 2 a))) acc)))))
+
+;; Allocate a `vec` of length `n` filled with `v` (Stage-0 safe).
+(def- xa-be-x64-avx-mkvec ((n i64) v acc)
+  (if (fx<= n 0) (xa-air-list-to-vec acc) (xa-be-x64-avx-mkvec (fx- n 1) v (cons v acc))))
+
+;; Analyze candidate counted loop `(latch, exit-live)` into a SIMD vectorization plan, or nil if ineligible.
+;; Returns `(list tdag iv-vecs inv-consts acc-roots ivs u def-m use-m)`.
+(def xa-be-x64-avx-analyze (latch exit-live)
+  (let* ((kind (nth 0 latch))
+         (cnt (nth 1 latch))
+         (lim-r (if (eq kind 'jl-r) (nth 3 latch) nil))
+         (copy-r (nth 5 latch))
+         (body (nth 4 latch))
+         (init (xa-be-x64-avx-init-sym 0 nil nil (map)))
+         (sym (xa-be-x64-avx-sym-loop body (nth 0 init) (nth 1 init) 0 0 cnt lim-r)))
+    (if (null sym)
+      nil
+      (let* ((env (nth 0 sym))
+             (nodes (nth 1 sym))
+             (def-m (nth 2 sym))
+             (use-m (nth 3 sym))
+             (c-bad (and (fx>= copy-r 0) (not (fx= (fxand (fxor def-m use-m) (fxshl 1 copy-r)) 0))))
+             (lm-r (if (eq kind 'jl-m) (cdr (nth 3 latch)) -1))
+             (lm-bad (and (fx>= lm-r 0) (not (fx= (fxand (fxor (fxor def-m use-m) (fxand exit-live 65535)) (fxshl 1 lm-r)) 0))))
+             (state-m (fxand def-m (fxor use-m (fxand exit-live 65535))))
+             (inv-m (fxand use-m (fxxor 65535 def-m)))
+             (nn (vec-len nodes)))
+        (if (or c-bad lm-bad (fx= state-m 0) (fx< nn 17))
+          nil
+          (let* ((rmasks (xa-be-x64-avx-reg-masks nodes 0 nn nil))
+                 (affs (xa-be-x64-avx-aff-tbl nodes 0 nn inv-m (xa-be-x64-avx-mkvec nn nil nil)))
+                 (cls (xa-be-x64-avx-classify-loop 0 state-m env nodes rmasks affs nil nil 0 0)))
+            (if (or (null cls) (not (xa-be-x64-avx-accs-clean-p (nth 1 cls) rmasks (nth 2 cls))))
+              nil
+              (let* ((ivs (nth 0 cls))
+                     (accs (nth 1 cls))
+                     (u (nth 3 cls))
+                     (uni (xa-be-x64-avx-unify-wl (xa-be-x64-avx-init-wl accs nil)
+                            (map) nil (map) nil (map) nil u nodes rmasks affs ivs state-m)))
+                (if (or (null uni) (not (xa-be-x64-avx-all-ivs-used-p ivs (nth 1 uni))))
+                  nil
+                  (let* ((tdag (nth 0 uni))
+                         (iv-vecs (nth 1 uni))
+                         (inv-consts (nth 2 uni))
+                         (acc-roots (xa-be-x64-avx-acc-roots accs (nth 3 uni) nil)))
+                    ;; Require at least 2 template DAG nodes per lane before vectorizing.
+                    (if (fx< (vec-len tdag) 2)
+                      nil
+                      (list tdag iv-vecs inv-consts acc-roots ivs u def-m use-m))))))))))))

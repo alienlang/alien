@@ -5278,10 +5278,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{191}) ||
       (op == int64_t{135}) ||
       (op == int64_t{136}) ||
+      (op == int64_t{137}) ||
       (op == int64_t{142}) ||
       (op == int64_t{143}) ||
       (op == int64_t{144}) ||
       (op == int64_t{148}) ||
+      (op == int64_t{183}) ||
       (op == int64_t{187}) ||
       (op == int64_t{188}) ||
       (op == int64_t{245}) ||
