@@ -292,7 +292,49 @@
 (def- passed? ((xs (list str))) -> bool
   (or (null xs) (and (not (and (fx>= (len (car xs)) 4) (equal (sub (car xs) 0 4) "FAIL"))) (passed? (cdr xs)))))
 
+;; Compares batch output slice [base..base+n) bit-for-bit against single-vector matvec output.
+(def- slice-bits-eq? ((batch f64-vec) (single f64-vec) (base i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (equal (f64->bits (rf batch (fx+ base i))) (f64->bits (rf single i)))
+         (slice-bits-eq? batch single base (fx+ i 1) n))))
+
+;; Concatenates two n-lane vectors into one 2n-lane batch input.
+(def- concat2 ((a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (concat2 a b (fx+ i 1) n (f64-vec-set (f64-vec-set out i (rf a i)) (fx+ n i) (rf b i)))))
+
+;; Unwraps a Result inside seal-batch-oracle, raising on unexpected failure.
+(def- (ok-r a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err msg) (error msg))))
+
+;; Verifies matvec-batch bit-parity with per-vector matvec, forged 7-slot seal rejection, and eval-many limit invariance.
+(def- seal-batch-oracle ((lim p/BemLimits)) -> str
+  (let* ((n 64) (forged (parse-lisp "#(__struct_bem_hmatrix/bemhmatrix nil 1 2 3 4 5)"))
+         (x0 (signal 0 n (f64-vec-make n 0.0)))
+         (x1 (f64-vec-set (signal 0 n (f64-vec-make n 0.0)) 0 0.75))
+         (xs (concat2 x0 x1 0 n (f64-vec-make (fx* 2 n) 0.0)))
+         (forged-ok (match (h/bem-hmatrix-matvec forged x0) ((r/Err _) t) ((r/Ok _) nil)))
+         (lim-tight (ok-r (p/bem-limits-with 64 200)))
+         (xy (ok-r (p/bem-boundary-vertices (ok-r (p/bem-circle 1.0 n lim)))))
+         (row (ring-row xy n 0 (f64-vec-make n 0.0)))
+         (kernel (lambda ((i i64) (j i64)) -> f64 (rf row (fxmod (fx+ n (fx- j i)) n))))
+         (hm (ok-r (h/bem-hmatrix-build-aca xy 2 kernel 16 32 2.5 1e-10 lim)))
+         (y0 (ok-r (h/bem-hmatrix-matvec hm x0)))
+         (y1 (ok-r (h/bem-hmatrix-matvec hm x1)))
+         (yb (ok-r (h/bem-hmatrix-matvec-batch hm xs)))
+         (poly (ok-r (p/bem-polygon (square 8 0 (f64-vec-make 64 0.0)) lim)))
+         (u (ok-r (l/bem-laplace-dirichlet poly harmonic 'interior 0.0 0.0 0.0 lim)))
+         (pts (f64-vec-from-list (list 0.19 -0.13 -0.25 0.31)))
+         (e1 (ok-r (l/bem-laplace-eval-many u pts lim)))
+         (e2 (ok-r (l/bem-laplace-eval-many u pts lim-tight))))
+    (if (and forged-ok (slice-bits-eq? yb y0 0 0 n) (slice-bits-eq? yb y1 n 0 n)
+             (slice-bits-eq? e1 e2 0 0 (len e1)))
+      "seal-batch-limit=ok"
+      "FAIL seal-batch parity or forgery check")))
+
 ;; Prints the checked transcript consumed by exact SHA-256 cross-target parity.
 (def main () -> (list str)
-  (let* ((lim (p/bem-limits)) (xs (append (list (panel-oracle)) (append (physics lim) (append (h-oracle 512 lim) (h-oracle 1024 lim))))))
+  (let* ((lim (p/bem-limits))
+         (xs (append (list (panel-oracle) (seal-batch-oracle lim))
+               (append (physics lim) (append (h-oracle 512 lim) (h-oracle 1024 lim))))))
     (if (passed? xs) (append xs (list "ALL_TESTS_PASSED")) xs)))
