@@ -2725,26 +2725,35 @@ func xaBeX64CollectHandlerParams(params any, locMap any, vmap any, fr any, raAcc
 	}
 }
 
-// Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-// and receive single- or multi-value caught payloads while clearing the MV marker.
+// Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+// (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 func xaBeX64EmitHandlerEntry(blk any, ctx any, st any) any {
 	fr := alAt(ctx, 4)
 	locMap := alAt(ctx, 2)
 	vmap := alAt(ctx, 3)
 	params := xaAirBlkParams(blk)
 	np := xaListLen(params)
-	st1 := xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0, st)
+	st0 := xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0, st)
+	st1 := xaBeX64EmitSeq(
+		[]any{[]any{163, 6, 6}, []any{163, 7, 7}, []any{163, 9, 9}, []any{163, 10, 10}},
+		st0,
+	)
 	if (np == 0) {
-		return xaBeX64Emit([]any{150, 224, 0}, st1)
+		return xaBeX64EmitSeq(
+			[]any{[]any{163, 1, 1}, []any{163, 2, 2}, []any{163, 8, 8}, []any{150, 224, 0}},
+			st1,
+		)
 	} else if (np == 1) {
 		p0 := alHead(params)
 		pname := xaAirVParamName(p0)
 		live0 := xaBeX64VnameLiveP(pname, vmap, xaBeX64FrLiveM(fr))
-		st2 := func() any { if alTruthy(live0) { return xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0, st1) }; return st1 }()
+		st1b := xaBeX64EmitSeq([]any{[]any{163, 1, 1}, []any{163, 2, 2}, []any{163, 8, 8}}, st1)
+		st2 := func() any { if alTruthy(live0) { return xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0, st1b) }; return st1b }()
 		return xaBeX64Emit([]any{150, 224, 0}, st2)
 	} else {
 		hp := xaBeX64CollectHandlerParams(params, locMap, vmap, fr, nil, nil, nil)
-		return xaBeX64EmitMvGprRecvCore(nth(0, hp), nth(1, hp), nth(2, hp), fr, nil, st1)
+		st2 := xaBeX64EmitMvGprRecvCore(nth(0, hp), nth(1, hp), nth(2, hp), fr, nil, st1)
+		return xaBeX64ScrubUnusedMvRegs(nth(1, hp), nth(2, hp), 0, st2)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1866,9 +1866,26 @@ pub fn xa_be_x64_lower_inst_op_h(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st:
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit(vec![70, 11, 208], __th_1);
         let __th_3 = xa_be_x64_emit(vec![2, 11, 11, 0], __th_2);
-        xa_be_x64_emit(vec![71, 208, 11], __th_3)
+        let __th_4 = xa_be_x64_emit(vec![71, 208, 11], __th_3);
+        xa_be_x64_emit(vec![163, 11, 11], __th_4)
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
+    }
+}
+
+/// Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+pub fn xa_be_x64_scrub_unused_mv_regs(xlocs: Val, lives: Val, mask: Val, st: Val) -> Val {
+    if xlocs.is_none() {
+        let st1 = (if ((mask & 2) == 0) { xa_be_x64_emit(vec![163, 1, 1], st) } else { st });
+        let st2 = (if ((mask & 4) == 0) { xa_be_x64_emit(vec![163, 2, 2], st1) } else { st1 });
+        if ((mask & 256) == 0) {
+            xa_be_x64_emit(vec![163, 8, 8], st2)
+        } else {
+            st2
+        }
+    } else {
+        let g = (if al_truthy(&(head(lives))) { xa_be_x64_op_gpr_id(head(xlocs)) } else { -1 });
+        xa_be_x64_scrub_unused_mv_regs(tail(xlocs), tail(lives), (if (g >= 0) { (mask | al_wrap((1 << (g & 63)))) } else { mask }), st)
     }
 }
 

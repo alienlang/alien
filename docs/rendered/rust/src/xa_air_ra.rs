@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 302 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 303 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4605,6 +4605,31 @@ pub fn xa_air_ra_density_len(w: i64, rlen: i64) -> i64 {
         0
     } else {
         al_wrap(al_div(al_wrap((w * 1024)), (if (rlen > 0) { al_wrap((16 + rlen)) } else { 16 })))
+    }
+}
+
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+pub fn xa_air_ra_wv_depri_pwf(vregs: Val, i: i64, n: i64, wm: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        wm
+    } else {
+        let vr = al_vec_ref(vregs, i);
+        let vid = vr[0];
+        let nm = vr[1];
+        xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, if (stringp(nm) &&
+                (nm.len() >= 4) &&
+                al_truthy(&(string_eq_at(nm, 0, "pwf_"))) &&
+                numberp(vid) &&
+                (vid >= 0) &&
+                (vid < wm.len())) {
+            {
+                let cur = al_vec_ref(wm, vid);
+                i64_vec_set(wm, vid, (if (cur > 8) { (cur >> 3) } else { (if (cur > 0) { 1 } else { 0 }) }))
+            }
+        } else {
+            wm
+        })
     }
 }
 

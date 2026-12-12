@@ -22,45 +22,48 @@ xa_be_x64_lv_call_use_mask(Tgt, CallArityM) ->
     end,
     case ((Tgt =:= "rt_tail_guard_chk") orelse (Tgt =:= "rt_tail_guard")) of
         true -> 65535;
-        false -> case (not (Arity =:= nil orelse Arity =:= [])) of
-            true -> xa_be_x64_lv_arity_use_mask(Arity);
-            false -> case (is_list(Tgt) andalso (al_len(Tgt) >= 4) andalso al_truthy(string_eq_at(Tgt, 0, "rt_"))) of
-                true -> case ((Tgt =:= "rt_prim_oob") orelse
-                    (Tgt =:= "rt_prim_oob_val") orelse
-                    (Tgt =:= "rt_gc_oom") orelse
-                    (Tgt =:= "rt_sandbox_fuel_err") orelse
-                    (Tgt =:= "rt_sb_stack_err") orelse
-                    (Tgt =:= "rt_err_catch_depth")) of
-                    true -> 13360;
-                    false -> case (Tgt =:= "rt_fatal_str") of
-                        true -> 13488;
-                        false -> case al_truthy(xa_be_x64_rt_variadic_p(Tgt)) of
-                            true -> 13552;
-                            false -> case ((Tgt =:= "rt_err_type") orelse
-                                (Tgt =:= "rt_err_pair") orelse
-                                (Tgt =:= "rt_err_not_num") orelse
-                                (Tgt =:= "rt_err_i64_val") orelse
-                                (Tgt =:= "rt_err_arity") orelse
-                                (Tgt =:= "rt_err_i64raw_ovf") orelse
-                                (Tgt =:= "rt_err_not_str") orelse
-                                (Tgt =:= "rt_err_not_vec") orelse
-                                (Tgt =:= "rt_err_not_map") orelse
-                                (Tgt =:= "rt_err_not_slice") orelse
-                                (Tgt =:= "rt_err_notfn") orelse
-                                (Tgt =:= "rt_err_expects")) of
+        false -> case ((Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_call_clo_vec")) of
+            true -> 13556;
+            false -> case (not (Arity =:= nil orelse Arity =:= [])) of
+                true -> xa_be_x64_lv_arity_use_mask(Arity);
+                false -> case (is_list(Tgt) andalso (al_len(Tgt) >= 4) andalso al_truthy(string_eq_at(Tgt, 0, "rt_"))) of
+                    true -> case ((Tgt =:= "rt_prim_oob") orelse
+                        (Tgt =:= "rt_prim_oob_val") orelse
+                        (Tgt =:= "rt_gc_oom") orelse
+                        (Tgt =:= "rt_sandbox_fuel_err") orelse
+                        (Tgt =:= "rt_sb_stack_err") orelse
+                        (Tgt =:= "rt_err_catch_depth")) of
+                        true -> 13360;
+                        false -> case (Tgt =:= "rt_fatal_str") of
+                            true -> 13488;
+                            false -> case al_truthy(xa_be_x64_rt_variadic_p(Tgt)) of
                                 true -> 13552;
-                                false -> Rk = xa_be_x64_rt_fixed_arity_1(Tgt),
-                                case (Rk >= 0) of
-                                    true -> (xa_be_x64_lv_arity_use_mask(Rk) band 64511);
-                                    false -> 14326
+                                false -> case ((Tgt =:= "rt_err_type") orelse
+                                    (Tgt =:= "rt_err_pair") orelse
+                                    (Tgt =:= "rt_err_not_num") orelse
+                                    (Tgt =:= "rt_err_i64_val") orelse
+                                    (Tgt =:= "rt_err_arity") orelse
+                                    (Tgt =:= "rt_err_i64raw_ovf") orelse
+                                    (Tgt =:= "rt_err_not_str") orelse
+                                    (Tgt =:= "rt_err_not_vec") orelse
+                                    (Tgt =:= "rt_err_not_map") orelse
+                                    (Tgt =:= "rt_err_not_slice") orelse
+                                    (Tgt =:= "rt_err_notfn") orelse
+                                    (Tgt =:= "rt_err_expects")) of
+                                    true -> 13552;
+                                    false -> Rk = xa_be_x64_rt_fixed_arity_1(Tgt),
+                                    case (Rk >= 0) of
+                                        true -> (xa_be_x64_lv_arity_use_mask(Rk) band 64511);
+                                        false -> 14326
+                                    end
                                 end
                             end
                         end
+                    end;
+                    false -> case (is_list(Tgt) andalso (al_len(Tgt) >= 4) andalso al_truthy(string_eq_at(Tgt, 0, "xfn_"))) of
+                        true -> 14326;
+                        false -> 14327
                     end
-                end;
-                false -> case (is_list(Tgt) andalso (al_len(Tgt) >= 4) andalso al_truthy(string_eq_at(Tgt, 0, "xfn_"))) of
-                    true -> 14326;
-                    false -> 14327
                 end
             end
         end

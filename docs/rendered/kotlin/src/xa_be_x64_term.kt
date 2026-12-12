@@ -2645,29 +2645,38 @@ fun xaBeX64CollectHandlerParams(params: Any?, locMap: Any?, vmap: Any?, fr: Any?
     }
 }
 
-// Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-// and receive single- or multi-value caught payloads while clearing the MV marker.
+// Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+// (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 fun xaBeX64EmitHandlerEntry(blk: Any?, ctx: Any?, st: Any?): Any? {
     val fr = ctx[4]
     val locMap = ctx[2]
     val vmap = ctx[3]
     val params = xaAirBlkParams(blk)
     val np = xaListLen(params)
-    val st1 = xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0L, st)
+    val st0 = xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0L, st)
+    val st1 = xaBeX64EmitSeq(
+        listOf(listOf(163L, 6L, 6L), listOf(163L, 7L, 7L), listOf(163L, 9L, 9L), listOf(163L, 10L, 10L)),
+        st0
+    )
     when {
         np == 0L -> {
-            return xaBeX64Emit(listOf(150L, 224L, 0L), st1)
+            return xaBeX64EmitSeq(
+                listOf(listOf(163L, 1L, 1L), listOf(163L, 2L, 2L), listOf(163L, 8L, 8L), listOf(150L, 224L, 0L)),
+                st1
+            )
         }
         np == 1L -> {
             val p0 = params.first
             val pname = xaAirVParamName(p0)
             val live0 = xaBeX64VnameLiveP(pname, vmap, xaBeX64FrLiveM(fr))
-            val st2 = if (live0 != null) xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0L, st1) else st1
+            val st1b = xaBeX64EmitSeq(listOf(listOf(163L, 1L, 1L), listOf(163L, 2L, 2L), listOf(163L, 8L, 8L)), st1)
+            val st2 = if (live0 != null) xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0L, st1b) else st1b
             return xaBeX64Emit(listOf(150L, 224L, 0L), st2)
         }
         else -> {
             val hp = xaBeX64CollectHandlerParams(params, locMap, vmap, fr, null, null, null)
-            return xaBeX64EmitMvGprRecvCore(nth(0L, hp), nth(1L, hp), nth(2L, hp), fr, null, st1)
+            val st2 = xaBeX64EmitMvGprRecvCore(nth(0L, hp), nth(1L, hp), nth(2L, hp), fr, null, st1)
+            return xaBeX64ScrubUnusedMvRegs(nth(1L, hp), nth(2L, hp), 0L, st2)
         }
     }
 }
