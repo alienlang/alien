@@ -1276,18 +1276,26 @@
       (let ((a (car rs)))
         (if (null a) nil (collect-dq1-accs (cdr rs) (cons a acc))))))
 
-  ;; Execute DirectQ1Plan across workers; returns nil if any worker declined so caller falls back to D2Q1Plan.
+  ;; Fold DirectQ1Plan 1-RG tasks in bounded waves of at most `w` pmap tasks (respects caller `w` cap + resets worker nursery per RG!).
+  (def- fold-dq1-waves ((w i64) (sp i64) (sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
+                        (tasks (list WkTask)) (acc (? DirectQ1Acc))) -> (? DirectQ1Acc) !actors
+    (if (null tasks)
+      (if (null acc) (make-directq1acc (i64-vec-make (fxshl sp 1) 0) (f64-vec-make (fxshl sp 2) 0.0)) acc)
+      (let* ((pr (take-wktasks tasks w nil))
+             (wres (pmap (lambda ((wt WkTask)) (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil)) (car pr)))
+             (accs (collect-dq1-accs wres nil)))
+        (if (null accs) nil
+          (fold-dq1-waves w sp sc dq pos-map n-cols (cdr pr)
+                          (dq1-merge-accs sp (if (null acc) accs (cons acc accs))))))))
+
+  ;; Execute DirectQ1Plan across at most `w` workers; returns nil if any worker declined so caller falls back to D2Q1Plan.
   (def- run-direct-q1-rows ((w i64) (sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
                             (tasks (list WkTask))) -> (? (list (pvec s/DwVal))) !actors
     (let* ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq)))
-           (wres (if (fx<= w 1)
-                   (list (wk-direct-q1-lp sc dq pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) nil))
-                   (pmap (lambda ((wt WkTask))
-                           (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil))
-                         tasks)))
-           (accs (collect-dq1-accs wres nil)))
-      (if (null accs) nil
-        (dq1-finalize dq (dq1-merge-accs sp accs) 0 sp nil))))
+           (tot (if (fx<= w 1)
+                  (wk-direct-q1-lp sc dq pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) nil)
+                  (fold-dq1-waves w sp sc dq pos-map n-cols tasks nil))))
+      (if (null tot) nil (dq1-finalize dq tot 0 sp nil))))
 
   ;; Direct-on-page plan for Q6 (kind=0) and Range+Count+M1M (kind=1) global scalar aggs.
   (struct DirectGlobPlan
@@ -1482,7 +1490,28 @@
         (run-dglob-seq sc dg pos-map n-cols (cdr tasks)
                        (cons (wk-direct-glob-lp sc dg pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) 0.0 0) acc)))))
 
-  ;; Execute DirectGlobPlan across workers with a data-only (worker-count-independent!) reduction tree for T=1 == T=W.
+  ;; Take at most `k` Q6PartTasks from `xs` -> `(batch . rest)`.
+  (def- take-q6parts ((xs (list Q6PartTask)) (k i64) (acc (list Q6PartTask))) -> (pair (list Q6PartTask) (list Q6PartTask))
+    (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (take-q6parts (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Group Q6PartTasks into at most `w` contiguous worker batches (strictly respects caller `w` cap!).
+  (def- group-q6parts-w ((xs (list Q6PartTask)) (rem-w i64) (rem-n i64) (acc (list (list Q6PartTask))))
+                        -> (list (list Q6PartTask))
+    (if (or (null xs) (fx<= rem-w 0)) (reverse acc)
+      (let* ((k (fx/ (fx+ rem-n (fx- rem-w 1)) rem-w)) (pr (take-q6parts xs k nil)))
+        (group-q6parts-w (cdr pr) (fx- rem-w 1) (fx- rem-n k) (cons (car pr) acc)))))
+
+  ;; Group WkTasks into at most `w` contiguous worker batches (strictly respects caller `w` cap!).
+  (def- group-wktasks-w ((xs (list WkTask)) (rem-w i64) (rem-n i64) (acc (list (list WkTask)))) -> (list (list WkTask))
+    (if (or (null xs) (fx<= rem-w 0)) (reverse acc)
+      (let* ((k (fx/ (fx+ rem-n (fx- rem-w 1)) rem-w)) (pr (take-wktasks xs k nil)))
+        (group-wktasks-w (cdr pr) (fx- rem-w 1) (fx- rem-n k) (cons (car pr) acc)))))
+
+  ;; Flatten worker `(list (? (pair f64 i64)))` batches left-to-right.
+  (def- flatten-dglob-grps ((gs (list (list (? (pair f64 i64))))) (acc (list (? (pair f64 i64))))) -> (list (? (pair f64 i64)))
+    (if (null gs) acc (flatten-dglob-grps (cdr gs) (append acc (car gs)))))
+
+  ;; Execute DirectGlobPlan across at most `w` workers with a data-only (worker-count-independent!) reduction tree.
   (def- run-direct-glob-rows ((w i64) (sc s/DwSchema) (dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64)
                               (tasks (list WkTask))) -> (? (list (pvec s/DwVal))) !actors
     (let* ((wres (cond
@@ -1490,11 +1519,17 @@
                     (let ((qts (make-q6-half-tasks dg pos-map n-cols tasks nil)))
                       (if (fx<= w 1)
                         (run-q6-parts-seq dg pos-map n-cols qts nil)
-                        (pmap (lambda ((qt Q6PartTask)) (dglob-q6-part dg pos-map n-cols qt)) qts))))
+                        (flatten-dglob-grps
+                          (pmap (lambda ((gr (list Q6PartTask))) (run-q6-parts-seq dg pos-map n-cols gr nil))
+                                (group-q6parts-w qts w (length qts) nil))
+                          nil))))
                    ((fx<= w 1)
                     (run-dglob-seq sc dg pos-map n-cols tasks nil))
                    (t
-                    (pmap (lambda ((wt WkTask)) (wk-direct-glob-lp sc dg pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) 0.0 0)) tasks))))
+                    (flatten-dglob-grps
+                      (pmap (lambda ((gr (list WkTask))) (run-dglob-seq sc dg pos-map n-cols gr nil))
+                            (group-wktasks-w tasks w (length tasks) nil))
+                      nil))))
            (tot (fold-dglob-res wres 0.0 0)))
       (if (null tot) nil
         (let* ((sm (car tot)) (cnt (cdr tot))
@@ -1507,7 +1542,7 @@
   (def- take-wktasks ((xs (list WkTask)) (k i64) (acc (list WkTask))) -> (pair (list WkTask) (list WkTask))
     (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (take-wktasks (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Streaming serial fold of 1-RG fallback global-agg tasks at w <= 1 (<= 2 live DwGlobalAccs max; exact RG order!).
+  ;; Streaming serial fold of 1-RG fallback global-agg tasks at w <= 1 (O(1) live states: <= 3 during merge; exact RG order!).
   (def- fold-fused-glob-seq ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
                              (aggs (pvec p/DwAggSpec)) (tasks (list WkTask)) (acc (? av/DwGlobalAcc)))
                             -> (res/Result (? av/DwGlobalAcc) s/DwErr)
@@ -1517,7 +1552,7 @@
         ((res/Ok g) (fold-fused-glob-seq sc tab cv pos-map pp aggs (cdr tasks)
                                          (if (null acc) g (av/dw-vec-global-merge acc g)))))))
 
-  ;; Bounded-wave parallel fold of 1-RG fallback global-agg tasks (at most `w` tasks per wave; <= w+1 live states, exact T=1==T=W!).
+  ;; Bounded-wave parallel fold of 1-RG fallback global-agg tasks (at most `w` tasks per wave; O(w) live states during merge, exact T=1==T=W!).
   (def- fold-fused-glob-waves ((w i64) (sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
                                (aggs (pvec p/DwAggSpec)) (tasks (list WkTask)) (acc (? av/DwGlobalAcc)))
                               -> (res/Result (? av/DwGlobalAcc) s/DwErr) !actors

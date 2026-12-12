@@ -513,7 +513,7 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
 - **Streaming Disk-to-Disk Spill (8M rows, 3M groups):**
   - **Workload:** External HashAgg under RAM cap (`128 MB` input)
   - **AlienDW (AlienQL):** **850.0 ms** at **107.7 MB measured peak RSS**
-  - **DuckDB 1.4.5:** **OOM** at `48/64/96/128 MB` `memory_limit`; runs `929.4 ms` at `256 MB` `memory_limit` (**1.09x** faster, **2.4x** below DuckDB's required `memory_limit`)
+  - **DuckDB 1.4.5:** **OOM** at `48/64/96/128 MB` `memory_limit`; runs `929.4 ms` at `256 MB` `memory_limit` (**1.09x** faster, **2.4x** below DuckDB 1.4.5's lowest passing tested `memory_limit`)
 - **Zero-Copy GPU VRAM OLAP->Alien-ML SGD (NVIDIA A100):**
   - **Workload:** 15.3M rows x 4 features pack + 10-epoch CUDA SGD in HBM2e
   - **AlienDW (AlienQL):** **6.88 ms** (`2.99 ms` pack + `3.89 ms` train; MSE `3.66 -> 0.0085`)
