@@ -1014,6 +1014,8 @@
                (t (list fps nil dyn nil)))))
           ((and (> npre 0) (<= npre want))
            (list (xa-append-fast pvals (xa-gtyp-drop-n npre fps)) nil dyn nil))
+          ((and sp (> npre want))
+           (list pvals porig dyn t))
           (t (list fps nil dyn nil)))))))
 
 ;; True when `(apply f ...)` has no prefix arguments and a spread tail statically known to be empty (`nil`, `'()`,
@@ -1036,7 +1038,8 @@
 ;; Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 ;; `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 ;; obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-;; `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+;; `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+;; callee parameters are concrete), and checks claims/effects.
 (def xa-gtyp-eval-apply-like (hn args_orig arg_vals env state dyn)
   (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn))))
     (cond
@@ -1075,10 +1078,15 @@
              (cat ": cannot "
                (cat hn " untyped callable to typed (pid ...) argument under --strict-types"))))))
       ((and (pairp ft0) (equal (car ft0) "fn"))
-       (let* ((strict-pid-args (and (vec-ref state 10) (xa-gtyp-any-typed-pid-p (cdr arg_vals) (car dyn))))
+       (let* ((sp (vec-ref state 10))
+              (strict-pid-args (and sp (xa-gtyp-any-typed-pid-p (cdr arg_vals) (car dyn))))
               (strict-pid (or strict-pid-args
-                              (and (vec-ref state 10) (xa-gtyp-any-typed-pid-p (nth 1 ft0) (car dyn)))
-                              (and (vec-ref state 10) (xa-gtyp-type-has-tp-p (list "values" (nth 1 ft0)) (car dyn)))))
+                              (and sp (xa-gtyp-any-typed-pid-p (nth 1 ft0) (car dyn)))
+                              (and sp (xa-gtyp-type-has-tp-p (list "values" (nth 1 ft0)) (car dyn)))))
+              (has-vn (xa-vlu-type-has-vn-p ft0 (car dyn)))
+              (is-rest (and (pairp args_orig) (symbolp (car args_orig)) (not (null (car args_orig)))
+                            (not (null (xa-sb-get (cat " ?rest:" (str (car args_orig))) (vec-ref state 3))))))
+              (strict-mono (and sp (null has-vn) (null is-rest) (null (xa-gtyp-has-uv-ge-p (nth 1 ft0) 0 (car dyn)))))
               (_pe (if (and strict-pid-args
                             (xa-gtyp-type-has-bare-pid-p (list "values" (nth 1 ft0)) (car dyn)))
                      (error
@@ -1098,7 +1106,7 @@
                      (if (nth 3 ap)
                        (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
                        (let* ((tl (xa-gtyp-deref (cdr (xa-gtyp-split-last (cdr arg_vals) nil)) (car dyn)))
-                              (_rt (if (and (vec-ref state 10) (pairp tl) (equal (car tl) "tp"))
+                              (_rt (if (and sp (pairp tl) (equal (car tl) "tp"))
                                      (error
                                        (cat "Type error in "
                                          (cat (vec-ref state 0)
@@ -1109,8 +1117,14 @@
                                      t))
                               (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
-                  ((xa-vlu-type-has-vn-p ft0 (car dyn))
+                  (has-vn
                    (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
+                  (strict-mono
+                   (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
+                     (if (nth 3 ap)
+                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
+                         (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
                   (t
                    (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state dyn)))
                      (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1))))))

@@ -23,13 +23,14 @@
        (not (null (car pat)))
        (equal (string-downcase (str (car pat))) ":")))
 
-;; True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+;; True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 (def xae-t18-valid-var-sym-p (x) -> bool
   (if (or (null x) (eq x t) (not (symbolp x)))
     nil
     (let ((s (string-downcase (str x))))
       (and (not (equal s "nil"))
            (not (equal s "t"))
+           (not (equal s "_"))
            (not (xae-t15-kw-sym-p s))))))
 
 ;; True when `x` is the symbol `t` or `nil` (returns "t", "nil", or nil).
@@ -907,6 +908,7 @@
         (xae-eval-seq-d body cur-lenv mg d)))
     (let* ((b (car bnds))
            (var (at b 0))
+           (rawt (at b 1))
            (init (at b 2)))
       (bind (v ng) (xae-eval-nt-d init cur-lenv genv d)
         (if (null v)
@@ -917,7 +919,10 @@
                  (ng2 (if (and (fx= (xae-genv-hot-redef ng) 0) (xae-hot-bi-p var))
                         (put ng 16 1)
                         ng)))
-            (xae-t18-eval-some-loop (cdr bnds) nl base-lenv ng2 is-if body has-else else-e d)))))))
+            (if (null rawt)
+              (xae-t18-eval-some-loop (cdr bnds) nl base-lenv ng2 is-if body has-else else-e d)
+              (bind (_ok ng3) (xae-t12-check-typed-binder (list var rawt) nl ng2 (if is-if "if-some" "when-some"))
+                (xae-t18-eval-some-loop (cdr bnds) nl base-lenv ng3 is-if body has-else else-e d)))))))))
 
 ;; Evaluates `(if-some ...)` or `(when-some ...)` in tail position.
 (def xae-t18-eval-some-d ((hn str) args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
