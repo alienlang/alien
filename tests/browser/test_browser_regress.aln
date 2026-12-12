@@ -2593,6 +2593,72 @@
                    "r493-v18-cos-and-grad-clip-61bit-seals" p)))
     p))
 
+;; Build a nested LegacyNode chain of depth d for O(1)-stack regression checks.
+(def mk-deep-legacy-r627 ((d i64) (acc lp/LegacyNode)) -> lp/LegacyNode
+  (if (fx<= d 0) acc
+    (mk-deep-legacy-r627 (fx- d 1) (lp/make-legacynode "div" (map) "" (list acc) -1))))
+
+;; Build a nested LayoutBox chain of depth d (alternating clip containers and plain boxes).
+(def mk-deep-box-r627 ((d i64) (st ast/ComputedStyle) (cst ast/ComputedStyle) (acc lay/LayoutBox)) -> lay/LayoutBox
+  (if (fx<= d 0) acc
+    (let ((use-st (if (fx= (fxmod d 50) 0) cst st)))
+      (mk-deep-box-r627 (fx- d 1) st cst
+        (lay/make-layoutbox d (ast/NK-BOX) (lay/make-rectq4 0 0 1600 1600) use-st "" nil -1 "" (list acc) 1600)))))
+
+;; Verify R627 seals: fail-closed :not()/@supports overflow, O(1)-stack DOM/SelDoc/paint walks,
+;; PDF viewport 61-bit shift cap, and CSS Grid span trailing-gap / negative-index bounds.
+(def test-r627-browser-seals ((p0 i64)) -> i64 !io
+  (let* ((p p0)
+         ;; 1. web_v16_sel: :not() step-budget exhaustion and @supports depth exhaustion fail closed.
+         (s70 (cat "div:not(" (rep-str-r493 "*" 70 (strbuf-new 70)) "div)"))
+         (p (check (and (not (wsel/v16-match-compound-elem? s70 "div" "t" "" (map) 1 1))
+                        (wsel/v16-match-compound-elem? "div:not(.other)" "div" "t" "btn" (map) 1 1)
+                        (not (wsel/v16-supports-matches? "not (((((display: block)))))"))
+                        (wsel/v16-supports-matches? "not (bogus-prop: 1)"))
+                   "r627-sel-not-and-supports-fail-closed" p))
+         ;; 2. web_v16_sel + legacy_parse: O(1)-stack normalize-legacy-dom-ids & seldoc-from-legacy at depth 2000,
+         ;;    plus all 4 combinators (' ', '>', '+', '~') in sel-matches-selector? and :not() depth/budget caps.
+         (deep-leg (mk-deep-legacy-r627 2000 (lp/make-legacynode "span" (map "id" "leaf") "hi" nil -1)))
+         (norm-leg (lp/normalize-legacy-dom-ids deep-leg))
+         (sd (wsel/seldoc-from-legacy (lp/make-legacydoc "" deep-leg nil nil nil nil nil)))
+         (sib-tree (lp/make-legacynode "section" (map) ""
+                     (list (lp/make-legacynode "h1" (map) "t" nil -1)
+                           (lp/make-legacynode "p" (map) "a" nil -1)
+                           (lp/make-legacynode "em" (map) "b" nil -1))
+                     -1))
+         (sd-sib (wsel/seldoc-from-legacy (lp/make-legacydoc "" sib-tree nil nil nil nil nil)))
+         (p (check (and (fx= (lp/legacynode-dom-id norm-leg) 1)
+                        (fx= (wsel/seldoc-root-id sd) 1)
+                        (fx= (len (wsel/seldoc-nodes sd)) 2001)
+                        (wsel/sel-matches-selector? sd 2001 "div > span#leaf")
+                        (wsel/sel-matches-selector? sd 2001 "div div span#leaf")
+                        (wsel/sel-matches-selector? sd-sib 3 "h1 + p")
+                        (not (wsel/sel-matches-selector? sd-sib 4 "h1 + em"))
+                        (wsel/sel-matches-selector? sd-sib 4 "h1 ~ em")
+                        (not (wsel/sel-matches-selector? sd 2001 "span:not(:not(:not(:not(:not(div)))))")))
+                   "r627-legacy-norm-and-seldoc-o1-stack" p))
+         ;; 3. paint: O(1)-stack build-display-list & build-display-list-visible with clip push/pop parity at depth 2000.
+         (st0 (ast/default-computed-style))
+         (cst (st/style-with-text-flags st0 16))
+         (leaf-bx (lay/make-layoutbox 0 (ast/NK-TEXT) (lay/make-rectq4 0 0 1600 320) st0 "hi" (list "hi") -1 "" nil 320))
+         (deep-bx (mk-deep-box-r627 2000 st0 cst leaf-bx))
+         (dl1 (pt/build-display-list deep-bx))
+         (dl2 (pt/build-display-list-visible deep-bx (map) (lay/make-rectq4 0 0 1600 1600)))
+         (p (check (and (fx= (len dl1) 81) (fx= (len dl2) 81))
+                   "r627-paint-dl-and-visible-o1-stack" p))
+         ;; 4. pdf_view: reject oversized viewport dimensions before Q4 fxshl 61-bit wrap.
+         (pdoc (pv/make-pdfviewdoc "t" 0 0 nil nil nil))
+         (p (check (and (err-with? (pv/pdf-render-frame pdoc 72057594037927936 100 nil (lim/browser-default-limits)) "ERR_PDF_VIEWPORT")
+                        (err-with? (pv/pdf-render-frame pdoc 20000 100 nil (lim/browser-default-limits)) "ERR_PDF_VIEWPORT"))
+                   "r627-pdf-viewport-61bit-cap" p))
+         ;; 5. web_grid_table: no trailing gap past end of col-ws and negative column index clamped.
+         (p (check (and (fx= (wgt/grid-span-w (vec 100 100) 1 3 10) 100)
+                        (fx= (wgt/grid-span-w (vec 100 100) 0 2 10) 210)
+                        (fx= (wgt/grid-span-w (vec 100 100) -2 2 10) 210)
+                        (fx= (wgt/grid-span-x (vec 100 100) -2 10) 0))
+                   "r627-grid-span-bounds" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2615,7 +2681,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))
+         (p23 (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))
