@@ -352,7 +352,7 @@ def xa_be_wasm_pro(fx, mc, acc):
                 return xa_obj_wasm_local_set(fx.get("tsb"), a0)
         else:
             ta = fx.get("ta")
-            lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
+            lim = (xa_be_wasm_shadow_lo_mc(mc) if al_truthy(ng) else xa_be_wasm_shadow_soft_mc(mc))
             err = xa_be_wasm_fidx(("rt_wasm_stack_trap" if al_truthy(ng) else "rt_sb_stack_err"), mc)
             a0 = xa_be_wasm_asm(
                 acc,

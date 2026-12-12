@@ -5132,7 +5132,7 @@ func xaAirRaLxRelocFixed(_ fi: Int64, _ rs: Any?, _ s: Int64, _ cx: Any?, _ acti
         return nil
     } else {
         let v = ent.1.1
-        if (v[2] < 0 ||
+        if (v[2] <= 0 ||
             v[6] != nil ||
             xaAirRaIvEin(v) != nil ||
             xaAirRaIvEout(v) != nil ||

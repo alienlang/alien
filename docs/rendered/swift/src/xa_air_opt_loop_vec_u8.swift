@@ -2477,7 +2477,7 @@ func xaAirOptLO2Post(_ fn: Any?) -> Any? {
     if !(xaAirOptLoopEnabledP(fn) != nil) {
         return fn
     } else {
-        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn))))
+        return xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn)))))
     }
 }
 

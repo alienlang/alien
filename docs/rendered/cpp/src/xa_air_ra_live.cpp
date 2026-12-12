@@ -7036,7 +7036,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto v = al_tail(al_tail(ent));
-    if ((al_at_c<2>(v) < int64_t{0}) ||
+    if ((al_at_c<2>(v) <= int64_t{0}) ||
       (!al_is_null(al_at_c<6>(v))) ||
       (!al_is_null(xa_air_ra_iv_ein(v))) ||
       (!al_is_null(xa_air_ra_iv_eout(v))) ||

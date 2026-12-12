@@ -390,7 +390,7 @@ pub fn xa_be_wasm_pro(fx: Val, mc: Val, acc: Val) -> Val {
             }
         } else {
             let ta = fx.get("ta");
-            let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
+            let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo_mc(mc) } else { xa_be_wasm_shadow_soft_mc(mc) });
             let err = xa_be_wasm_fidx((if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" }), mc);
             let a0 = xa_be_wasm_asm(
                 acc,
