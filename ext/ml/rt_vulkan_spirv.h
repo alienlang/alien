@@ -1490,7 +1490,7 @@ static inline int rt_spv_verify_layout(const uint32_t *w, size_t n, RtSpvIdInfo 
     bool in_fn = false;
     for (size_t at = 5; at < n;) {
         uint32_t wc = w[at] >> 16, op = w[at] & 0xFFFFu;
-        if (wc == 0 || at + wc > n) return rt_spv_fail(err, errsz, at, "bad instruction word count");
+        if (wc == 0 || wc > n - at) return rt_spv_fail(err, errsz, at, "bad instruction word count");
         int sec = rt_spv_op_section(op);
         if (sec < 0) return rt_spv_fail(err, errsz, at, "unsupported opcode");
         if (op == SpvOpVariable && in_fn) sec = 10;
@@ -1512,14 +1512,24 @@ static inline int rt_spv_verify_layout(const uint32_t *w, size_t n, RtSpvIdInfo 
             if (ids[id].op != 0) return rt_spv_fail(err, errsz, at, "result id defined twice (SSA)");
             ids[id].op = op;
             ids[id].fn_local = in_fn;
-            if (op == SpvOpTypePointer && wc == 4) { ids[id].sc = w[at + 2]; ids[id].pointee = w[at + 3]; }
-            if (op == SpvOpVariable && wc >= 4) { ids[id].sc = w[at + 3]; ids[id].pointee = w[at + 1]; }
+            if (op == SpvOpTypePointer) {
+                if (wc != 4u) return rt_spv_fail(err, errsz, at, "OpTypePointer must have 4 words");
+                ids[id].sc = w[at + 2];
+                ids[id].pointee = w[at + 3];
+            }
+            if (op == SpvOpVariable) {
+                if (wc < 4u) return rt_spv_fail(err, errsz, at, "OpVariable missing storage class");
+                ids[id].sc = w[at + 3];
+                ids[id].pointee = w[at + 1];
+            }
             if (op == SpvOpTypeStruct) ids[id].nmembers = wc - 2u;
         }
-        if ((op == SpvOpDecorate || op == SpvOpMemberDecorate) && wc >= 3) {
+        if (op == SpvOpDecorate || op == SpvOpMemberDecorate) {
+            uint32_t min_wc = (op == SpvOpDecorate) ? 3u : 4u;
+            if (wc < min_wc) return rt_spv_fail(err, errsz, at, "truncated decoration instruction");
             uint32_t t = w[at + 1];
             if (t == 0 || t >= bound) return rt_spv_fail(err, errsz, at, "decoration target out of bound");
-            uint32_t d = (op == SpvOpDecorate) ? w[at + 2] : (wc >= 4 ? w[at + 3] : 0u);
+            uint32_t d = (op == SpvOpDecorate) ? w[at + 2] : w[at + 3];
             if (op == SpvOpDecorate) {
                 if (d == SpvDecBlock) ids[t].decor |= 1u;
                 if (d == SpvDecDescriptorSet) ids[t].decor |= 2u;
@@ -1586,7 +1596,7 @@ static inline int rt_spv_verify_flow(const uint32_t *w, size_t n, RtSpvIdInfo *i
             }
         } else if (op == SpvOpVariable && in_fn) {
             if (!in_block || !first_block) { rc = rt_spv_fail(err, errsz, at, "Function OpVariable outside first block"); break; }
-            if (w[at + 3] != SpvSCFunction) { rc = rt_spv_fail(err, errsz, at, "non-Function OpVariable in function"); break; }
+            if (wc < 4u || w[at + 3] != SpvSCFunction) { rc = rt_spv_fail(err, errsz, at, "non-Function OpVariable in function"); break; }
         }
         at += wc;
     }
