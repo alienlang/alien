@@ -227,7 +227,7 @@
              (xa-obj-wasm-local-set (get fx "tsb") a0))))
         (t
          (let* ((ta (get fx "ta"))
-                (lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
+                (lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
                 (err (xa-be-wasm-fidx (if ng "rt_wasm_stack_trap" "rt_sb_stack_err") mc))
                 (a0 (xa-be-wasm-asm acc
                       (gget (xa-be-wasm-g-ssp)) (i64 tot) (op 125) (ltee ta)

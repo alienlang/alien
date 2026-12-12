@@ -1159,8 +1159,10 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (ur (xa-obj-x64-compile-fns-td-ir (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt tgt-desc check-p nil))
          (cmod2 (car ur))
-         (u-irs (cdr ur))
-         (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod1) u-irs))
+         (u-irs (cdr ur)))
+    (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
+      (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
+      (let* ((exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod1) u-irs))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
@@ -1282,7 +1284,7 @@
                      (tt (xa-cmod-typtbl modf))
                      (extra (vec (cdr sp) (xa-cmod-xcmdbg modf) (xa-cmod-xcmfuns modf) (if (pairp tt) (car tt) nil))))
                 (xa-obj-coff-emit-dbg (car sp) dbg extra))))
-          (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))))
+          (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))))))
 
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
@@ -1423,8 +1425,10 @@
          (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt
                (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod1) cmod0) check-p nil))
          (cmod2 (car ur))
-         (u-irs (cdr ur))
-         (exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod1) u-irs (map)) nil))
+         (u-irs (cdr ur)))
+    (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
+      (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
+      (let* ((exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod1) u-irs (map)) nil))
          (exp-ir (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p exp-idx (xa-be-a64-use-lse-p cmod0) nil))
          (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p tgt-desc fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -1518,7 +1522,7 @@
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
          (_xcol (xa-obj-check-extern-collisions exts
                   (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-obj-pair-key-set (cddr rt-split) (map)))))))
-    (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf))))
+    (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf))))))
 
 ;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 (def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
@@ -1724,9 +1728,11 @@
 
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
-  (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
+  (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
+         (o2-real (if fs-p (cdr o2) o2))
+         (mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
          (cmod0a (xa-xao-cmod-fp-contract-mode
-                   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)
+                   (xa-air-prep-cmod-mt-stash forms caps-str shk o2-real contracts tc-mode mt-opts allow-stash)
                    fp-contract))
          (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
          (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
@@ -1743,7 +1749,11 @@
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (hmod2 (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
-         (hmod (if (eq o2 'size) (xa-obj-add-fn-attr-mod hmod2 "opt-size") hmod2))
+         (hmod3 (if (eq o2-real 'size) (xa-obj-add-fn-attr-mod hmod2 "opt-size") hmod2))
+         (hmod (if fs-p
+                 (xa-air-mk-mod (xa-air-mod-name hmod3) (xa-air-mod-data hmod3) (xa-air-mod-funcs hmod3)
+                   (cons "freestanding" (xa-air-mod-attrs hmod3)))
+                 hmod3))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod nil hmod))
@@ -1982,6 +1992,7 @@
              (error "xa-compile-air-obj-cli: missing --gc-size value")
              (xa-obj-cli-parse (cdr rest) (put opts "gc-size" (car rest)))))
           ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
+          ((equal a "--freestanding") (xa-obj-cli-parse rest (put opts "freestanding" t)))
           ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
           ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
           ((equal a "--emit-modulemap") (xa-obj-cli-parse (cdr rest) (put opts "emit-modulemap" (car rest))))
@@ -2127,6 +2138,12 @@
                    ((not (null adbg)) (xa-append-fast td0 (list adbg)))
                    (t td0)))
          (lib-p (not (null (get opts "lib"))))
+         (fs-p (not (null (get opts "freestanding"))))
+         (_fchk (if (or (not fs-p)
+                        (and lib-p (null wo) (or (equal tname "x86-64-linux") (equal tname "aarch64-linux"))))
+                  t
+                  (error (cat "Target error: --freestanding requires --lib on x86-64-linux or aarch64-linux, got "
+                              (str tname)))))
          (lib-pfx (get opts "lib-prefix"))
          (hdr (get opts "emit-header"))
          (modmap (get opts "emit-modulemap"))
@@ -2134,7 +2151,7 @@
          (sdk (get opts "sdk-version"))
          (caps (get opts "caps"))
          (shk (not (null (get opts "shake"))))
-         (o2 (get opts "o2"))
+         (o2 (if fs-p (cons 'fs (get opts "o2")) (get opts "o2")))
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
          ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
@@ -2524,3 +2541,4 @@
            (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
              txt
              (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))
+
