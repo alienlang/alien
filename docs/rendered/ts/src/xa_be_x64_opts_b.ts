@@ -3125,66 +3125,72 @@ export function xaBeX64SwRewritePfx(xs: unknown, pro: unknown, rem: unknown, air
  * single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
  */
 export function xaBeX64ShrinkWrapEx(ir: unknown, airLFn: unknown, fr: unknown, fnLbl: unknown, noguardP: unknown, svM: unknown, useCntM: unknown, cmod: unknown): unknown {
-  if (((ir === null) ||
-    al_truthy(xaBeX64FrFramelessP(fr)) ||
-    (!(xaBeX64FrProfFid(fr) === null)) ||
-    (xaBeX64FrAllocaBase(fr) < 0n) ||
-    al_truthy(xaCmodSandboxP(cmod)))) {
-    return cons(ir, cmod);
-  } else {
-    const sp = xaBeX64SwSplitPro(ir, 0n, null, null, 0n, 0n);
-    if ((sp === null)) {
-      return cons(ir, cmod);
-    } else {
-      const prePro = nth(0n, sp);
-      const pro = nth(1n, sp);
-      const rest = nth(2n, sp);
-      const spillM = nth(3n, sp);
-      const forbidWm = (61496n | spillM);
-      const candM = xaBeX64SwPrefixCands(rest, new Map(), forbidWm, 0n, null);
-      if (((candM === null) || ((!(cmod === null)) && al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))))) {
-        return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
-      } else {
-        const allowEt = (
-          al_truthy(noguardP)
-            ? (
-              stringp(fnLbl) &&
-              (
-                al_bool((al_len(fnLbl) >= 3n)) &&
-                (
-                  al_bool((al_at(fnLbl, 0n) === 114n)) &&
-                  (al_bool((al_at(fnLbl, 1n) === 116n)) && al_bool((al_at(fnLbl, 2n) === 95n)))
-                )
-              )
-            )
-            : null
-        );
-        const allowSplit = al_bool((xaListLen(pro) <= 16n));
-        const cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, new Map());
-        if ((al_len(cleanExits) === 0n)) {
-          return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
-        } else {
-          const cut = xaBeX64SwScanPrefix(rest, cleanExits, new Map(), null, forbidWm, 0n, allowEt, null, null);
-          if ((cut === null)) {
-            return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+  return xaBeX64Avx2VecWrap(
+    (
+      ((ir === null) ||
+        al_truthy(xaBeX64FrFramelessP(fr)) ||
+        (!(xaBeX64FrProfFid(fr) === null)) ||
+        (xaBeX64FrAllocaBase(fr) < 0n) ||
+        al_truthy(xaCmodSandboxP(cmod)))
+        ? cons(ir, cmod)
+        : (() => {
+          const sp = xaBeX64SwSplitPro(ir, 0n, null, null, 0n, 0n);
+          if ((sp === null)) {
+            return cons(ir, cmod);
           } else {
-            const rem = nth(1n, cut);
-            const sunkMovs = nth(2n, cut);
-            const rw = xaBeX64SwRewritePfx(reverse(nth(0n, cut)), pro, rem, airLFn, fr, spillM, svM, useCntM, new Map(), new Map(), cmod, null, null);
-            const pfxRw = nth(0n, rw);
-            const stubs = nth(1n, rw);
-            const injM = nth(2n, rw);
-            const cmod1 = nth(3n, rw);
-            const rem1 = ((al_len(injM) === 0n) ? rem : xaBeX64SwInjectLbls(rem, 0n, injM, null));
-            const bodyTail = ((stubs === null) ? rem1 : xaAppendFast(rem1, stubs));
-            const proTail = ((sunkMovs === null) ? bodyTail : xaAppendFast(sunkMovs, bodyTail));
-            const ir1 = xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)));
-            return cons(ir1, cmod1);
+            const prePro = nth(0n, sp);
+            const pro = nth(1n, sp);
+            const rest = nth(2n, sp);
+            const spillM = nth(3n, sp);
+            const forbidWm = (61496n | spillM);
+            const candM = xaBeX64SwPrefixCands(rest, new Map(), forbidWm, 0n, null);
+            if (((candM === null) || ((!(cmod === null)) && al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))))) {
+              return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+            } else {
+              const allowEt = (
+                al_truthy(noguardP)
+                  ? (
+                    stringp(fnLbl) &&
+                    (
+                      al_bool((al_len(fnLbl) >= 3n)) &&
+                      (
+                        al_bool((al_at(fnLbl, 0n) === 114n)) &&
+                        (al_bool((al_at(fnLbl, 1n) === 116n)) && al_bool((al_at(fnLbl, 2n) === 95n)))
+                      )
+                    )
+                  )
+                  : null
+              );
+              const allowSplit = al_bool((xaListLen(pro) <= 16n));
+              const cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, new Map());
+              if ((al_len(cleanExits) === 0n)) {
+                return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+              } else {
+                const cut = xaBeX64SwScanPrefix(rest, cleanExits, new Map(), null, forbidWm, 0n, allowEt, null, null);
+                if ((cut === null)) {
+                  return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+                } else {
+                  const rem = nth(1n, cut);
+                  const sunkMovs = nth(2n, cut);
+                  const rw = xaBeX64SwRewritePfx(reverse(nth(0n, cut)), pro, rem, airLFn, fr, spillM, svM, useCntM, new Map(), new Map(), cmod, null, null);
+                  const pfxRw = nth(0n, rw);
+                  const stubs = nth(1n, rw);
+                  const injM = nth(2n, rw);
+                  const cmod1 = nth(3n, rw);
+                  const rem1 = ((al_len(injM) === 0n) ? rem : xaBeX64SwInjectLbls(rem, 0n, injM, null));
+                  const bodyTail = ((stubs === null) ? rem1 : xaAppendFast(rem1, stubs));
+                  const proTail = ((sunkMovs === null) ? bodyTail : xaAppendFast(sunkMovs, bodyTail));
+                  const ir1 = xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)));
+                  return cons(ir1, cmod1);
+                }
+              }
+            }
           }
-        }
-      }
-    }
-  }
+        })()
+    ),
+    airLFn,
+    fr
+  );
 }
 
 /** Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping. */
