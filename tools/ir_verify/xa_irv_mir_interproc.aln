@@ -1652,7 +1652,7 @@
 ;; True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
 ;; `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
 ;; which preserves `x0..x7` identically without consuming dead argument lanes.
-(def- xav-a64-arena-uw-bracket-p ((imap vec) (i i64) (e i64)) -> bool
+(def xav-a64-arena-uw-bracket-p ((imap vec) (i i64) (e i64)) -> bool
   (and (fx<= (fx+ i 13) e)
        (equal (at imap i) '(stp-pre 0 1 31 -2))
        (equal (at imap (fx+ i 1)) '(stp-pre 2 3 31 -2))

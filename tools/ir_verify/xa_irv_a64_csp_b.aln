@@ -524,6 +524,7 @@
                (frame-p (fxor (xav-a64-csp-store-src-mask ins) (if (fx< (car ss) 31) (xav-bit (car ss)) 0)))
                ((and (not air-p) (xav-a64-csp-sp-push-p ins)) 0)
                ((xav-a64-csp-far-x16-save-p v j) 0)
+               ((xav-a64-csp-arena-uw-push-p v j) 0)
                (t gm0)))
          (fm (if frame-p 0 (xav-a64-csp-fp-reads ins)))
          (g (xav-a64-csp-first-clob st gm 0 31 0))
@@ -536,6 +537,17 @@
       ((fx>= (xav-a64-csp-first-stale st fm 0 32 32) 0)
        (cat "@" (str j) ": d" (str (xav-a64-csp-first-stale st fm 0 32 32)) " read after a safepoint left it stale (a GC word outside the roots)"))
       (t nil))))
+
+;; True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+;; save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+(def- xav-a64-csp-arena-uw-push-p ((v vec) (j i64)) -> bool
+  (let ((n (vec-len v)))
+    (and (fx>= j 0) (fx< j n) (eq (car (at v j)) 'stp-pre)
+         (or (xav-a64-arena-uw-bracket-p v j n)
+             (and (fx>= j 1) (xav-a64-arena-uw-bracket-p v (fx- j 1) n))
+             (and (fx>= j 2) (xav-a64-arena-uw-bracket-p v (fx- j 2) n))
+             (and (fx>= j 3) (xav-a64-arena-uw-bracket-p v (fx- j 3) n))
+             (and (fx>= j 4) (xav-a64-arena-uw-bracket-p v (fx- j 4) n))))))
 
 ;; True for an X store or pair store through `sp` (a register push below the frame, as the Typed Alien-S `l.cas`
 ;; lowering saves its scratch registers): the pushed registers' values travel into the stack, not into a computation.
