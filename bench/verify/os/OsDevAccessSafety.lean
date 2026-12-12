@@ -49,7 +49,7 @@ theorem aFxWrap_inFix61 (n : Int) : inFix61 (aFxWrap n) := by
   have h2 : Int.emod n 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos _ (by decide)
   split <;> omega
 
-theorem aFxWrap_idem (n : Int) : aFxWrap (aFxWrap n) = aFxWrap n :=
+theorem dev_aFxWrap_idem (n : Int) : aFxWrap (aFxWrap n) = aFxWrap n :=
   aFxWrap_of_inFix61 (aFxWrap_inFix61 n)
 
 theorem aFxAndInt_inFix61 (a b : Int) : inFix61 (aFxAndInt a b) := by
@@ -241,7 +241,7 @@ theorem H3_mmio_map_confinement (cap_active : Int) (anc_alive : Int) (cap_boot :
       (msix_lo = msix_hi \/ map_off + map_len <= msix_lo \/ msix_hi <= map_off) := by
   unfold ACC_MAX_ID
   intro h
-  simp only [os_dev_access_os_dev_mmio_map_ok_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_req_perm, aFxWrap_of_inFix61 h_win_off, aFxWrap_of_inFix61 h_win_len, aFxWrap_of_inFix61 h_map_off, aFxWrap_of_inFix61 h_map_len, aFxWrap_of_inFix61 h_msix_lo, aFxWrap_of_inFix61 h_msix_hi, wl_0, wl_1, wl_3, wl_63, wl_4096, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_dev_mmio_map_ok_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, aFxAddInt, dev_aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_req_perm, aFxWrap_of_inFix61 h_win_off, aFxWrap_of_inFix61 h_win_len, aFxWrap_of_inFix61 h_map_off, aFxWrap_of_inFix61 h_map_len, aFxWrap_of_inFix61 h_msix_lo, aFxWrap_of_inFix61 h_msix_hi, wl_0, wl_1, wl_3, wl_63, wl_4096, wl_4503599627370495] at h -- S0
   have e1 : aFxWrap (4503599627370495 - win_len) = 4503599627370495 - win_len := by
     exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
   have e2 : aFxWrap (map_off - win_off) = map_off - win_off := by
@@ -270,7 +270,7 @@ theorem H5_dma_frame_confinement (cap_active : Int) (anc_alive : Int) (cap_boot 
       aFxAndInt iova 4095 = 0 /\ aFxAndInt len 4095 = 0 /\ iova_lo <= iova /\ iova + len <= iova_hi /\
       aFxAndInt cap_ops perm = perm /\ (aFxAndInt cap_flags 4 = 4 -> iommu_ok = 1) := by
   intro h
-  simp only [os_dev_access_os_dev_dma_map_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_dma_frame_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, bit_or_iff, ge_iff_le, aFxSubInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_cap_flags, aFxWrap_of_inFix61 h_iova_lo, aFxWrap_of_inFix61 h_iova_hi, aFxWrap_of_inFix61 h_iova, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_perm, aFxWrap_of_inFix61 h_frame_kind, aFxWrap_of_inFix61 h_frame_owner, aFxWrap_of_inFix61 h_frame_holder, aFxWrap_of_inFix61 h_owner_hwm, aFxWrap_of_inFix61 h_owner_sinks, aFxWrap_of_inFix61 h_owner_frozen, aFxWrap_of_inFix61 h_iommu_ok, wl_0, wl_1, wl_2, wl_3, wl_4, wl_31, wl_63, wl_4096, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_dev_dma_map_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_dma_frame_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, bit_or_iff, ge_iff_le, aFxSubInt, dev_aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_cap_flags, aFxWrap_of_inFix61 h_iova_lo, aFxWrap_of_inFix61 h_iova_hi, aFxWrap_of_inFix61 h_iova, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_perm, aFxWrap_of_inFix61 h_frame_kind, aFxWrap_of_inFix61 h_frame_owner, aFxWrap_of_inFix61 h_frame_holder, aFxWrap_of_inFix61 h_owner_hwm, aFxWrap_of_inFix61 h_owner_sinks, aFxWrap_of_inFix61 h_owner_frozen, aFxWrap_of_inFix61 h_iommu_ok, wl_0, wl_1, wl_2, wl_3, wl_4, wl_31, wl_63, wl_4096, wl_4503599627370495] at h -- S0
   have e1 : aFxWrap (iova_hi - iova) = iova_hi - iova := by
     exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
   omega
@@ -283,7 +283,7 @@ theorem H6_dma_provenance (cap_active : Int) (anc_alive : Int) (cap_boot : Int) 
       (frame_kind = 0 -> frame_owner = caller_dom /\ owner_hwm <= 1 /\ owner_sinks = 63 /\ owner_frozen = 0) /\
       (frame_kind = 2 -> frame_owner = 1) := by
   intro h
-  simp only [os_dev_access_os_dev_dma_map_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_dma_frame_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, bit_or_iff, ge_iff_le, aFxSubInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_cap_flags, aFxWrap_of_inFix61 h_iova_lo, aFxWrap_of_inFix61 h_iova_hi, aFxWrap_of_inFix61 h_iova, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_perm, aFxWrap_of_inFix61 h_frame_kind, aFxWrap_of_inFix61 h_frame_owner, aFxWrap_of_inFix61 h_frame_holder, aFxWrap_of_inFix61 h_owner_hwm, aFxWrap_of_inFix61 h_owner_sinks, aFxWrap_of_inFix61 h_owner_frozen, aFxWrap_of_inFix61 h_iommu_ok, wl_0, wl_1, wl_2, wl_3, wl_4, wl_31, wl_63, wl_4096, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_dev_dma_map_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_page_p_typed, os_dev_access_lease_ok_typed, os_dev_access_dma_frame_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, bit_or_iff, ge_iff_le, aFxSubInt, dev_aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_cap_ops, aFxWrap_of_inFix61 h_cap_flags, aFxWrap_of_inFix61 h_iova_lo, aFxWrap_of_inFix61 h_iova_hi, aFxWrap_of_inFix61 h_iova, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_perm, aFxWrap_of_inFix61 h_frame_kind, aFxWrap_of_inFix61 h_frame_owner, aFxWrap_of_inFix61 h_frame_holder, aFxWrap_of_inFix61 h_owner_hwm, aFxWrap_of_inFix61 h_owner_sinks, aFxWrap_of_inFix61 h_owner_frozen, aFxWrap_of_inFix61 h_iommu_ok, wl_0, wl_1, wl_2, wl_3, wl_4, wl_31, wl_63, wl_4096, wl_4503599627370495] at h -- S0
   omega
 
 /-- Root 6 true implies a durable parent and child of the same derivable kind with no lease, op, window and vector narrowing, sticky flags, untrusted confinement, depth + 1 <= 8 and a slot below the quota. -/
@@ -297,7 +297,7 @@ theorem H7_dev_derive_monotonic (cap_active : Int) (anc_alive : Int) (cap_boot :
         (c_kind = 2 -> aFxAndInt c_flags 16 = 16)) /\
       c_depth = p_depth + 1 /\ c_depth <= 8 /\ dom_slots < 128 := by
   intro h
-  simp only [os_dev_access_os_dev_derive_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_lease_ok_typed, os_dev_access_derive_shape_ok_typed, os_dev_access_derive_bounds_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_p_kind, aFxWrap_of_inFix61 h_c_kind, aFxWrap_of_inFix61 h_p_ops, aFxWrap_of_inFix61 h_c_ops, aFxWrap_of_inFix61 h_p_off, aFxWrap_of_inFix61 h_p_len, aFxWrap_of_inFix61 h_c_off, aFxWrap_of_inFix61 h_c_len, aFxWrap_of_inFix61 h_p_irqs, aFxWrap_of_inFix61 h_c_irqs, aFxWrap_of_inFix61 h_p_flags, aFxWrap_of_inFix61 h_c_flags, aFxWrap_of_inFix61 h_p_depth, aFxWrap_of_inFix61 h_c_depth, aFxWrap_of_inFix61 h_c_lease, aFxWrap_of_inFix61 h_target_untrusted, aFxWrap_of_inFix61 h_dom_slots, wl_0, wl_1, wl_2, wl_3, wl_7, wl_12, wl_16, wl_31, wl_63, wl_127, wl_2048, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_dev_derive_allowed_core_typed, os_dev_access_id_p_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_lease_ok_typed, os_dev_access_derive_shape_ok_typed, os_dev_access_derive_bounds_ok_typed, os_dev_access_os_dev_lifecycle_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, dev_aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_dev_ep, aFxWrap_of_inFix61 h_live_dev_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp, aFxWrap_of_inFix61 h_dev_quarantined, aFxWrap_of_inFix61 h_p_kind, aFxWrap_of_inFix61 h_c_kind, aFxWrap_of_inFix61 h_p_ops, aFxWrap_of_inFix61 h_c_ops, aFxWrap_of_inFix61 h_p_off, aFxWrap_of_inFix61 h_p_len, aFxWrap_of_inFix61 h_c_off, aFxWrap_of_inFix61 h_c_len, aFxWrap_of_inFix61 h_p_irqs, aFxWrap_of_inFix61 h_c_irqs, aFxWrap_of_inFix61 h_p_flags, aFxWrap_of_inFix61 h_c_flags, aFxWrap_of_inFix61 h_p_depth, aFxWrap_of_inFix61 h_c_depth, aFxWrap_of_inFix61 h_c_lease, aFxWrap_of_inFix61 h_target_untrusted, aFxWrap_of_inFix61 h_dom_slots, wl_0, wl_1, wl_2, wl_3, wl_7, wl_12, wl_16, wl_31, wl_63, wl_127, wl_2048, wl_4503599627370495] at h -- S0
   have e1 : aFxWrap (c_off - p_off) = c_off - p_off := by
     exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
   have e2 : aFxWrap (p_len - aFxWrap (c_off - p_off)) = p_len - (c_off - p_off) := by
@@ -313,7 +313,7 @@ theorem H8_blk_range_confinement (cap_lo : Int) (cap_hi : Int) (lba : Int) (coun
     os_dev_access_os_dev_blk_range_ok_typed cap_lo cap_hi lba count ns_lbas = true ->
       cap_lo <= lba /\ lba + count <= cap_hi /\ cap_hi <= ns_lbas /\ 1 <= count /\ count <= 65536 := by
   intro h
-  simp only [os_dev_access_os_dev_blk_range_ok_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, aFxWrap_idem, aFxWrap_of_inFix61 h_cap_lo, aFxWrap_of_inFix61 h_cap_hi, aFxWrap_of_inFix61 h_lba, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_ns_lbas, wl_0, wl_1, wl_65536, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_dev_blk_range_ok_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_cap_lo, aFxWrap_of_inFix61 h_cap_hi, aFxWrap_of_inFix61 h_lba, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_ns_lbas, wl_0, wl_1, wl_65536, wl_4503599627370495] at h -- S0
   have e1 : aFxWrap (cap_hi - lba) = cap_hi - lba := aFxWrap_of_inFix61 (by unfold inFix61; omega)
   omega
 
@@ -411,7 +411,7 @@ theorem lo_at_spec (lo e p floor : Int) (h_lo : inFix61 lo) (h_e : inFix61 e) (h
   have mx := max2_spec (aFxWrap_inFix61 (aFxWrap (lo + e) - aFxWrap (os_dev_access_drift_ms_typed e p))) h_floor
   simp only [os_dev_access_os_time_lo_at_typed, os_dev_access_widen_ok_typed, os_dev_access_nat_p_typed,
     os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, aFxSubInt,
-    aFxAddInt, aFxWrap_idem, aFxWrap_of_inFix61 h_lo, aFxWrap_of_inFix61 h_e, aFxWrap_of_inFix61 h_p,
+    aFxAddInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_lo, aFxWrap_of_inFix61 h_e, aFxWrap_of_inFix61 h_p,
     aFxWrap_of_inFix61 h_floor, wl_0, wl_1000, wl_4398046511104, wl_4503599627370495, gt_iff_lt]
   repeat' split
   all_goals omega
@@ -442,7 +442,7 @@ theorem hi_at_spec (hi e p : Int) (h_hi : inFix61 hi) (h_e : inFix61 e) (h_p : i
       exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
   simp only [os_dev_access_os_time_hi_at_typed, os_dev_access_widen_ok_typed, os_dev_access_nat_p_typed,
     os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, aFxAddInt,
-    aFxWrap_idem, aFxWrap_of_inFix61 h_hi, aFxWrap_of_inFix61 h_e, aFxWrap_of_inFix61 h_p, wl_0, wl_1000,
+    dev_aFxWrap_idem, aFxWrap_of_inFix61 h_hi, aFxWrap_of_inFix61 h_e, aFxWrap_of_inFix61 h_p, wl_0, wl_1000,
     wl_4398046511104, wl_4503599627370495, gt_iff_lt]
   repeat' split
   all_goals omega
@@ -494,7 +494,7 @@ theorem H14_rct_exact (count : Int) (same : Int) (cutoff : Int)
       else -1) := by
   have e : (1 <= count /\ count <= 65535) -> aFxWrap (count + 1) = count + 1 :=
     fun hb => aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [os_dev_access_os_rng_rct_next_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, bit_or_iff, ge_iff_le, aFxAddInt, aFxWrap_idem, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_same, aFxWrap_of_inFix61 h_cutoff, wl_0, wl_1, wl_2, wl_65535] -- S0
+  simp only [os_dev_access_os_rng_rct_next_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, bit_or_iff, ge_iff_le, aFxAddInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_same, aFxWrap_of_inFix61 h_cutoff, wl_0, wl_1, wl_2, wl_65535] -- S0
   repeat' split
   all_goals omega
 
@@ -520,7 +520,7 @@ theorem H15_apt_exact (count : Int) (pos : Int) (mtch : Int) (window : Int) (cut
     fun hb => by
       rw [e1 hb, e3 hb]
       exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [os_dev_access_os_rng_apt_next_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, bit_or_iff, ge_iff_le, aFxAddInt, aFxMulInt, aFxWrap_idem, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_pos, aFxWrap_of_inFix61 h_mtch, aFxWrap_of_inFix61 h_window, aFxWrap_of_inFix61 h_cutoff, wl_0, wl_1, wl_2, wl_4096, wl_65536] -- S0
+  simp only [os_dev_access_os_rng_apt_next_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, bit_or_iff, ge_iff_le, aFxAddInt, aFxMulInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_count, aFxWrap_of_inFix61 h_pos, aFxWrap_of_inFix61 h_mtch, aFxWrap_of_inFix61 h_window, aFxWrap_of_inFix61 h_cutoff, wl_0, wl_1, wl_2, wl_4096, wl_65536] -- S0
   repeat' split
   all_goals omega
 
@@ -548,7 +548,7 @@ theorem H17_wdt_alive_exact (now_ms : Int) (last_hb_ms : Int) (period_ms : Int) 
   have e2 : (0 <= period_ms /\ period_ms <= 86400000 /\ 0 <= grace_ms /\ grace_ms <= 86400000) -> aFxWrap (period_ms + grace_ms) = period_ms + grace_ms :=
     fun hb => by
       exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [os_dev_access_os_wdt_client_alive_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_last_hb_ms, aFxWrap_of_inFix61 h_period_ms, aFxWrap_of_inFix61 h_grace_ms, wl_0, wl_1, wl_86400000, wl_4503599627370495] -- S0
+  simp only [os_dev_access_os_wdt_client_alive_typed, os_dev_access_nat_p_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, aFxSubInt, aFxAddInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_last_hb_ms, aFxWrap_of_inFix61 h_period_ms, aFxWrap_of_inFix61 h_grace_ms, wl_0, wl_1, wl_86400000, wl_4503599627370495] -- S0
   constructor
   . intro h
     omega
@@ -598,7 +598,7 @@ theorem H21_flash_discipline (op : Int) (off : Int) (len : Int) (erase_blk : Int
       (op = 4 -> in_erase = 1 /\ reprog_ok = 1 /\ erase_no_rev = 1) /\
       (Not (op = 1) -> power_fail = 0 /\ quarantined = 0 /\ read_only = 0) := by
   intro h
-  simp only [os_dev_access_os_flash_op_ok_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_pow2_p_typed, os_dev_access_flash_geom_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.ite_eq_true_distrib, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_op, aFxWrap_of_inFix61 h_off, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_erase_blk, aFxWrap_of_inFix61 h_prog_unit, aFxWrap_of_inFix61 h_ppage, aFxWrap_of_inFix61 h_part_size, aFxWrap_of_inFix61 h_part_off, aFxWrap_of_inFix61 h_wp_lo, aFxWrap_of_inFix61 h_wp_hi, aFxWrap_of_inFix61 h_blank_cert, aFxWrap_of_inFix61 h_reprog_ok, aFxWrap_of_inFix61 h_erase_no_rev, aFxWrap_of_inFix61 h_in_erase, aFxWrap_of_inFix61 h_power_fail, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_read_only, wl_0, wl_1, wl_2, wl_3, wl_4, wl_4096, wl_4503599627370495] at h -- S0
+  simp only [os_dev_access_os_flash_op_ok_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_pow2_p_typed, os_dev_access_flash_geom_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.ite_eq_true_distrib, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, dev_aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_op, aFxWrap_of_inFix61 h_off, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_erase_blk, aFxWrap_of_inFix61 h_prog_unit, aFxWrap_of_inFix61 h_ppage, aFxWrap_of_inFix61 h_part_size, aFxWrap_of_inFix61 h_part_off, aFxWrap_of_inFix61 h_wp_lo, aFxWrap_of_inFix61 h_wp_hi, aFxWrap_of_inFix61 h_blank_cert, aFxWrap_of_inFix61 h_reprog_ok, aFxWrap_of_inFix61 h_erase_no_rev, aFxWrap_of_inFix61 h_in_erase, aFxWrap_of_inFix61 h_power_fail, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_read_only, wl_0, wl_1, wl_2, wl_3, wl_4, wl_4096, wl_4503599627370495] at h -- S0
   have h_op1 := h.1.1
   have h_op4 := h.1.2
   have hg := h.2.1
@@ -737,7 +737,7 @@ theorem H24_journal_step (blk_state : Int) (cert_from : Int) (units_per_blk : In
     fun hb => by
       rw [e3 hb]
       exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [os_dev_access_os_ej_cert_next_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, ge_iff_le, aFxAddInt, aFxMulInt, aFxWrap_idem, aFxWrap_of_inFix61 h_blk_state, aFxWrap_of_inFix61 h_cert_from, aFxWrap_of_inFix61 h_units_per_blk, aFxWrap_of_inFix61 h_rec_kind, aFxWrap_of_inFix61 h_rec_a, aFxWrap_of_inFix61 h_rec_b, wl_0, wl_1, wl_2, wl_3, wl_4, wl_5, wl_6, wl_32768, wl_4294967295] -- S0
+  simp only [os_dev_access_os_ej_cert_next_typed, os_dev_access_in_p_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not, Bool.not_and, Bool.or_eq_false_iff, ge_iff_le, aFxAddInt, aFxMulInt, dev_aFxWrap_idem, aFxWrap_of_inFix61 h_blk_state, aFxWrap_of_inFix61 h_cert_from, aFxWrap_of_inFix61 h_units_per_blk, aFxWrap_of_inFix61 h_rec_kind, aFxWrap_of_inFix61 h_rec_a, aFxWrap_of_inFix61 h_rec_b, wl_0, wl_1, wl_2, wl_3, wl_4, wl_5, wl_6, wl_32768, wl_4294967295] -- S0
   repeat' split
   all_goals omega
 
@@ -779,7 +779,7 @@ end OsDevAccessSafety
 
 #print axioms OsDevAccessSafety.aFxWrap_of_inFix61
 #print axioms OsDevAccessSafety.aFxWrap_inFix61
-#print axioms OsDevAccessSafety.aFxWrap_idem
+#print axioms OsDevAccessSafety.dev_aFxWrap_idem
 #print axioms OsDevAccessSafety.aFxAndInt_inFix61
 #print axioms OsDevAccessSafety.aFxWrap_aFxAndInt
 #print axioms OsDevAccessSafety.aFxAndInt_small_eq
