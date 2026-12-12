@@ -784,12 +784,12 @@
       (if (or (fx>= l0 l1) (fx= (at text l0) 35))
         (xal-read-manifest-loop text nxt n man-dir acc)
         (let ((line (sub text l0 l1)))
-          (if (xal-stat-quiet line)
+          (if (xal-reg-stat-p (xal-stat-quiet line))
             (xal-read-manifest-loop text nxt n man-dir (cons line acc))
             (let ((rel (xal-path-join man-dir line)))
-              (if (xal-stat-quiet rel)
+              (if (xal-reg-stat-p (xal-stat-quiet rel))
                 (xal-read-manifest-loop text nxt n man-dir (cons rel acc))
-                (values nil (cat "Manifest entry not found: " line))))))))))
+                (values nil (cat "Manifest entry not found or not a regular file: " line))))))))))
 
 ;; Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
 ;; `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
@@ -813,12 +813,15 @@
     nil))
 
 ;; Parse and check a list of manifest source files for cross-file duplicate definitions.
-(def xal-dup-scan-files ((paths xal-StrList) (seen (map str (pair str any))) (strict bool)) !fs-ro
+(def xal-dup-scan-files ((paths xal-StrList) (seen (map str (pair str any))) (strict bool)) (!fs-ro !try)
   (if (null paths)
     nil
-    (let* ((pr (xal-dup-parse (read-file (car paths))))
-           (r (if (car pr) (xal-dup-merge-one (xal-dup-extract-defs (cdr pr) nil) (car paths) seen strict) seen)))
-      (if (stringp r) r (xal-dup-scan-files (cdr paths) r strict)))))
+    (let ((src (xal-read-input (car paths))))
+      (if (null src)
+        (cat "Cannot read source during duplicate check: " (car paths))
+        (let* ((pr (xal-dup-parse src))
+               (r (if (car pr) (xal-dup-merge-one (xal-dup-extract-defs (cdr pr) nil) (car paths) seen strict) seen)))
+          (if (stringp r) r (xal-dup-scan-files (cdr paths) r strict)))))))
 
 ;; Parse Alien source via pure try-parse-lisp for duplicate-definition checking, returning (nil . nil) on parse error.
 (def xal-dup-parse ((src str)) -> (pair bool (list any))
@@ -1030,9 +1033,9 @@
             (cat "Cannot read source during duplicate check: " werr)
             (xal-dup-merge-all paths 0 res-map (map) nil)))))))
 
-;; Read and resolve all source file paths from an Alien manifest file.
+;; Read and resolve all source file paths from a regular Alien manifest file.
 (def xal-read-manifest ((manifest-path str)) (!fs-ro !try)
-  (let ((text (if (null (xal-stat-quiet manifest-path)) nil (xal-read-input manifest-path))))
+  (let ((text (xal-read-regular manifest-path)))
     (if (null text)
       (values nil (cat "Manifest file not found or unreadable: " manifest-path))
       (xal-read-manifest-loop text 0 (len text) (xal-path-dirname manifest-path) nil))))
