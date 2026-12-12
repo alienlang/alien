@@ -6,7 +6,7 @@
 (module jpeg_color
   (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
-          assemble-jpeg-image)
+          assemble-jpeg-image decode-420-r5-direct)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -766,4 +766,234 @@
                                    ranges)))
             (vec (concat-u8-strips (u8-vec-make tot 0) strips 0 (vec-len strips) 0) (vec) 0))
           (vec (render-color-strip-u8 planes geom yb0 tabs mode w drow 0 h) (vec) 0))
-        (vec (u8-vec-make 0 0) (render-chunked planes geom yb0 tabs mode w h drow max-srows 0 nil) max-srows)))))
+        (vec (u8-vec-make 0 0) (render-chunked planes geom yb0 tabs mode w h drow max-srows 0 nil) max-srows))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused R5 flt=16 (Huffman + Pure-VEX AVX2 IDCT) + flt=10 (4:2:0 YCbCr->RGB24) streaming decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes 1024 fused 10-bit JPEG Huffman i32 entries from tab[1312..2336) into dst[off..off+4096).
+  (def- pack-jh-fused! ((tab i64-vec) (i i64) (off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 1024)
+      dst
+      (pack-jh-fused! tab (fx+ i 1) off
+                      (u8-vec-set-u32 dst (fx+ off (fxshl i 2)) (i64-vec-ref tab (fx+ 1312 i))))))
+
+  ;; Writes 16 i32 entries from tab[src-off..src-off+16) into dst[dst-off..dst-off+64).
+  (def- pack-jh-i32-16! ((tab i64-vec) (src-off i64) (i i64) (dst-off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 16)
+      dst
+      (pack-jh-i32-16! tab src-off (fx+ i 1) dst-off
+                       (u8-vec-set-u32 dst (fx+ dst-off (fxshl i 2)) (i64-vec-ref tab (fx+ src-off i))))))
+
+  ;; Writes 256 u8 huffval bytes from tab[1056..1312) into dst[dst-off..dst-off+256).
+  (def- pack-jh-u8-256! ((tab i64-vec) (i i64) (dst-off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 256)
+      dst
+      (pack-jh-u8-256! tab (fx+ i 1) dst-off
+                       (u8-vec-set dst (fx+ dst-off i) (i64-vec-ref tab (fx+ 1056 i))))))
+
+  ;; Packs one 512-byte slow canonical JPEG Huffman table [maxcode(64B) | valoff(64B) | huffval(256B)].
+  (def- pack-jh-slow! ((tab i64-vec) (off i64) (dst !u8-vec)) -> !u8-vec
+    (let* (((d1 !u8-vec) (pack-jh-i32-16! tab 1024 0 off dst))
+           ((d2 !u8-vec) (pack-jh-i32-16! tab 1040 0 (fx+ off 64) d1)))
+      (pack-jh-u8-256! tab 0 (fx+ off 128) d2)))
+
+  ;; Writes 64 signed 16-bit LE quantizers (already zigzag-ordered in qt[0..63]) into dst[off..off+128).
+  (def- pack-q-i16! ((qt i64-vec) (i i64) (off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 64)
+      dst
+      (let* ((q (i64-vec-ref qt i))
+             (o (fx+ off (fxshl i 1)))
+             ((d1 !u8-vec) (u8-vec-set dst o (fxand q 255))))
+        (pack-q-i16! qt (fx+ i 1) off (u8-vec-set d1 (fx+ o 1) (fxand (fxshr q 8) 255))))))
+
+  ;; Maps natural 8x8 index (0..63) to JPEG zigzag position (0..63).
+  (def- nat-to-zz-idx ((nat i64)) -> i64
+    (let* ((r (fxshr nat 3)) (c (fxand nat 7)) (s (fx+ r c)))
+      (if (fx<= s 7)
+        (let ((tri (fxshr (fx* s (fx+ s 1)) 1)))
+          (if (fx= (fxand s 1) 0) (fx+ tri c) (fx+ tri r)))
+        (let* ((s2 (fx- 14 s)) (tri (fx- 64 (fxshr (fx* (fx+ s2 1) (fx+ s2 2)) 1))))
+          (if (fx= (fxand s 1) 0) (fx+ tri (fx- c (fx- s 7))) (fx+ tri (fx- r (fx- s 7))))))))
+
+  ;; Writes 64-byte zigzag-to-natural index map into dst[off..off+64).
+  (def- pack-zz-bytes! ((nat i64) (off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= nat 64)
+      dst
+      (pack-zz-bytes! (fx+ nat 1) off (u8-vec-set dst (fx+ off (nat-to-zz-idx nat)) nat))))
+
+  ;; Builds 18944-byte R5 flt=16 Baseline 4:2:0 decoder table once per scan.
+  (def- build-jdec-r5-tab ((dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                           (qy i64-vec) (qc i64-vec)) -> u8-vec
+    (let* (((t0 !u8-vec) (pack-jh-fused! dc0 0 0 (u8-vec-make 18944 0)))
+           ((t1 !u8-vec) (pack-jh-fused! ac0 0 4096 t0))
+           ((t2 !u8-vec) (pack-jh-fused! dc1 0 8192 t1))
+           ((t3 !u8-vec) (pack-jh-fused! ac1 0 12288 t2))
+           ((t4 !u8-vec) (pack-q-i16! qy 0 16384 t3))
+           ((t5 !u8-vec) (pack-q-i16! qc 0 16512 t4))
+           ((t6 !u8-vec) (pack-zz-bytes! 0 16640 t5))
+           ((t7 !u8-vec) (pack-jh-slow! dc0 16768 t6))
+           ((t8 !u8-vec) (pack-jh-slow! ac0 17280 t7))
+           ((t9 !u8-vec) (pack-jh-slow! dc1 17792 t8)))
+      (ops/freeze-u8-local (pack-jh-slow! ac1 18304 t9))))
+
+  ;; Writes a signed 64-bit little-endian integer into affine u8-vec v at byte offset o.
+  (def- put-s64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+    (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+
+  ;; Reads a signed 64-bit little-endian integer from u8-vec/!u8-vec v at byte offset o without consuming v.
+  (defmacro get-s64-le (v o)
+    `(let* ((o# ,o)
+            (lo# (u8-vec-u32-at ,v o#))
+            (hi# (u8-vec-u32-at ,v (fx+ o# 4))))
+       (fxor lo# (fxshl hi# 32))))
+
+  ;; Renders one RGB24 row at y using luma ys[yoff..] and 2 chroma pairs packed into reusable cpack[0..4*cw).
+  ;; Borrows ys/cb/cr (&u8-vec) and cpack (&u8-vec -> written via u8-vec-copy) with zero per-row allocation.
+  (def- pack-420-cpack! ((cpack !u8-vec) (cw i64) (cb0s &u8-vec) (cb0o i64) (cb1s &u8-vec) (cb1o i64)
+                         (cr0s &u8-vec) (cr0o i64) (cr1s &u8-vec) (cr1o i64)) -> !u8-vec
+    (let* (((p1 !u8-vec) (u8-vec-copy cpack 0 cb0s cb0o cw))
+           ((p2 !u8-vec) (u8-vec-copy p1 cw cb1s cb1o cw))
+           ((p3 !u8-vec) (u8-vec-copy p2 (fxshl cw 1) cr0s cr0o cw)))
+      (u8-vec-copy p3 (fx* cw 3) cr1s cr1o cw)))
+
+  ;; Calls fused AVX2 flt=10 on borrowed luma ys[yoff..] and borrowed chroma cpack[0..4*cw).
+  (def- apply-flt10-row! ((dst !u8-vec) (y i64) (w i64) (ys &u8-vec) (yoff i64) (cpack &u8-vec)) -> !u8-vec
+    (u8-vec-png-unfilter-row 10 3 dst (fx* y (fx* w 3)) ys yoff cpack 0 w))
+
+  ;; Renders rows r = 0..rend-1 of cur-s (inside MCU row my) into dst via fused AVX2 flt=10 with zero per-row alloc.
+  ;; prev-seam holds [Y_row15(pw) | Cb_row7(cw) | Cr_row7(cw)] from MCU row my-1.
+  (def- render-420-cur-rows! ((dst !u8-vec) (prev-seam &u8-vec) (cur-s &u8-vec) (my i64) (r i64) (rend i64)
+                              (w i64) (h i64) (pw i64) (cw i64) (ch i64) (cpack !u8-vec)) -> !u8-vec
+    (if (fx>= r rend)
+      dst
+      (let* ((y (fx+ (fxshl my 4) r))
+             (yoff (fx* r pw))
+             (cb-base (fxshl pw 4))
+             (cr-base (fx+ cb-base (fxshl cw 3)))
+             (cy (fxshr y 1))
+             (cy-loc (fx- cy (fxshl my 3)))
+             (ny (if (fx= (fxand y 1) 0) (imax 0 (fx- cy 1)) (imin (fx- ch 1) (fx+ cy 1))))
+             (cb0o (fx+ cb-base (fx* cy-loc cw)))
+             (cr0o (fx+ cr-base (fx* cy-loc cw)))
+             ((cp1 !u8-vec)
+              (if (and (fx= r 0) (fx> my 0))
+                (pack-420-cpack! cpack cw cur-s cb0o prev-seam pw cur-s cr0o prev-seam (fx+ pw cw))
+                (let* ((ny-loc (fx- ny (fxshl my 3)))
+                       (cb1o (fx+ cb-base (fx* ny-loc cw)))
+                       (cr1o (fx+ cr-base (fx* ny-loc cw))))
+                  (pack-420-cpack! cpack cw cur-s cb0o cur-s cb1o cur-s cr0o cur-s cr1o))))
+             ((d1 !u8-vec) (apply-flt10-row! dst y w cur-s yoff cp1)))
+        (render-420-cur-rows! d1 prev-seam cur-s my (fx+ r 1) rend w h pw cw ch cp1))))
+
+  ;; Renders deferred seam row 15 of MCU row my-1 using prev-seam [Y15(pw) | Cb7(cw) | Cr7(cw)] + cur-s row 0 chroma.
+  (def- render-420-seam-row! ((dst !u8-vec) (y-seam i64) (w i64) (pw i64) (cw i64)
+                              (prev-seam &u8-vec) (cur-s &u8-vec) (cpack !u8-vec)) -> !u8-vec
+    (let* ((cb-base (fxshl pw 4))
+           (cr-base (fx+ cb-base (fxshl cw 3)))
+           ((cp1 !u8-vec) (pack-420-cpack! cpack cw prev-seam pw cur-s cb-base prev-seam (fx+ pw cw) cur-s cr-base)))
+      (apply-flt10-row! dst y-seam w prev-seam 0 cp1)))
+
+  ;; Copies row 15 of Y and row 7 of Cb/Cr from cur-s into reusable prev-seam [Y15(pw) | Cb7(cw) | Cr7(cw)].
+  (def- save-420-seam! ((prev-seam !u8-vec) (cur-s &u8-vec) (pw i64) (cw i64)) -> !u8-vec
+    (let* ((cb-base (fxshl pw 4))
+           (cr-base (fx+ cb-base (fxshl cw 3)))
+           ((p1 !u8-vec) (u8-vec-copy prev-seam 0 cur-s (fx* 15 pw) pw))
+           ((p2 !u8-vec) (u8-vec-copy p1 pw cur-s (fx+ cb-base (fx* 7 cw)) cw)))
+      (u8-vec-copy p2 (fx+ pw cw) cur-s (fx+ cr-base (fx* 7 cw)) cw)))
+
+  ;; Immutable scan geometry for R5 flt=16 streaming 4:2:0 decoder.
+  (struct JdecR5Cfg (data str) (end i64) (w i64) (h i64) (pw i64) (cw i64) (ch i64)
+                    (mc i64) (mrows i64) (st-off i64) (tab u8-vec))
+
+  ;; Checks whether EOI marker (0xFF 0xD9) sits cleanly at p (skipping 0xFF fill bytes).
+  (def- check-eoi-skip ((data str) (end i64) (q i64)) -> bool
+    (cond
+      ((fx>= q end) nil)
+      ((fx= (byte data q) 255) (check-eoi-skip data end (fx+ q 1)))
+      (t (fx= (byte data q) 217))))
+
+  ;; Checks whether EOI marker (0xFF 0xD9) starts at byte offset p.
+  (def- check-eoi-at ((data str) (end i64) (p i64)) -> bool
+    (if (or (fx< p 0) (fx>= p end) (not (fx= (byte data p) 255)))
+      nil
+      (check-eoi-skip data end (fx+ p 1))))
+
+  ;; Zero-alloc streaming MCU-row loop: reuses ONE 46 KiB cur-s + ONE 3.8 KiB prev-seam across all rows.
+  (def- jdec-420-r5-rows ((cfg JdecR5Cfg) (my i64) (pos i64) (bb i64) (bc i64)
+                          (dc0 i64) (dc1 i64) (dc2 i64)
+                          (prev-seam !u8-vec) (cur-s !u8-vec) (dst !u8-vec)) -> (res/Result u8-vec str)
+    (let ((mrows (jdecr5cfg-mrows cfg)))
+      (if (fx>= my mrows)
+        (let* ((data (jdecr5cfg-data cfg))
+               (end (jdecr5cfg-end cfg))
+               (p-back (fx- pos (fxshr bc 3))))
+          (if (or (check-eoi-at data end p-back) (check-eoi-at data end pos))
+            (res/Ok (ops/freeze-u8-local dst))
+            (res/Err "")))
+        (let* ((st-off (jdecr5cfg-st-off cfg))
+               (pw (jdecr5cfg-pw cfg))
+               (cw (jdecr5cfg-cw cfg))
+               (w (jdecr5cfg-w cfg))
+               (h (jdecr5cfg-h cfg))
+               (ch (jdecr5cfg-ch cfg))
+               (mc (jdecr5cfg-mc cfg))
+               ((s0 !u8-vec) (put-s64-le! cur-s st-off pos))
+               ((s1 !u8-vec) (put-s64-le! s0 (fx+ st-off 8) bb))
+               ((s2 !u8-vec) (put-s64-le! s1 (fx+ st-off 16) bc))
+               ((s3 !u8-vec) (put-s64-le! s2 (fx+ st-off 24) dc0))
+               ((s4 !u8-vec) (put-s64-le! s3 (fx+ st-off 32) dc1))
+               ((s5 !u8-vec) (put-s64-le! s4 (fx+ st-off 40) dc2))
+               ((s6 !u8-vec) (u8-vec-png-unfilter-row 16 0 s5 pw (jdecr5cfg-data cfg)
+                                                      (jdecr5cfg-end cfg) (jdecr5cfg-tab cfg) st-off mc))
+               (done (get-s64-le s6 (fx+ st-off 48)))
+               (stat (get-s64-le s6 (fx+ st-off 56))))
+          (if (or (not (fx= done mc)) (not (fx= stat 0)))
+            (res/Err "")
+            (let* ((pos1 (get-s64-le s6 st-off))
+                   (bb1 (get-s64-le s6 (fx+ st-off 8)))
+                   (bc1 (get-s64-le s6 (fx+ st-off 16)))
+                   (dc01 (get-s64-le s6 (fx+ st-off 24)))
+                   (dc11 (get-s64-le s6 (fx+ st-off 32)))
+                   (dc21 (get-s64-le s6 (fx+ st-off 40)))
+                   ((d1 !u8-vec)
+                    (if (fx> my 0)
+                      (render-420-seam-row! dst (fx- (fxshl my 4) 1) w pw cw prev-seam s6
+                                            (u8-vec-make (fxshl cw 2) 0))
+                      dst))
+                   (rem-y (fx- h (fxshl my 4)))
+                   (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
+                   ((d2 !u8-vec) (render-420-cur-rows! d1 prev-seam s6 my 0 rend w h pw cw ch
+                                                       (u8-vec-make (fxshl cw 2) 0)))
+                   ((ps1 !u8-vec) (if (fx< (fx+ my 1) mrows) (save-420-seam! prev-seam s6 pw cw) prev-seam)))
+              (jdec-420-r5-rows cfg (fx+ my 1) pos1 bb1 bc1 dc01 dc11 dc21 ps1 s6 d2)))))))
+
+  ;; Returns true when all 64 quantizers fit signed 16-bit (1 <= q <= 32767; excludes 16-bit DQT >= 32768).
+  (def- qtab-s16-ok? ((qt i64-vec) (i i64)) -> bool
+    (if (fx>= i 64)
+      t
+      (let ((q (i64-vec-ref qt i)))
+        (if (or (fx< q 1) (fx> q 32767)) nil (qtab-s16-ok? qt (fx+ i 1))))))
+
+  ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder (zero intermediate full-frame planes).
+  ;; Returns (Ok rgb-u8-vec) on complete EOI-verified decode, or (Err "") to fall back to generic jpeg_scan.
+  (def decode-420-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64)
+                             (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                             (qy i64-vec) (qc i64-vec)) -> (res/Result u8-vec str)
+    (let* ((mc (fxshr (fx+ w 15) 4))
+           (mrows (fxshr (fx+ h 15) 4))
+           (pw (fxshl mc 4))
+           (cw (fxshr pw 1))
+           (ch (fxshr (fx+ h 1) 1))
+           (st-off (fx* pw 24)))
+      (if (or (fx< w 32) (fx< h 16) (not (fx= cw (fxshr (fx+ w 1) 1)))
+              (not (qtab-s16-ok? qy 0)) (not (qtab-s16-ok? qc 0))
+              (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes)))
+        (res/Err "")
+        (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
+               (cfg (make-jdecr5cfg data end w h pw cw ch mc mrows st-off tab)))
+          (jdec-420-r5-rows cfg 0 pos 0 0 0 0 0
+                            (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
+                            (u8-vec-make (fx+ st-off 64) 0)
+                            (u8-vec-make (fx* (fx* w h) 3) 0)))))))
