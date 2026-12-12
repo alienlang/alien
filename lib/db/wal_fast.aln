@@ -180,25 +180,26 @@
           (if (and snapshot? (fx= (at buf p) 1)) (error "duplicate checkpoint key") (store-row buf p a b c)))
         (error "invalid fast WAL record"))))
 
-  ;; Replay chunks ending on a frame boundary unless this is the final chunk.
-  ;; Checkpoint frames (< req) always fail closed; past req, FastSync (strict?) only discards a torn final frame,
-  ;; whereas FastBuffered/FastUnbuffered truncate cleanly at the first bad frame from unsynced writeback.
-  (def- replay-rows ((raw str) (i i64) (fd i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec))
-      -> !u8-vec (!fs-ro !try)
+  ;; Replay rows inside one chunk buffer raw[i..), setting scratch byte buf[0]=1 if tail ended early.
+  ;; Strictly self-tail-recursive so outer replay stays O(1) Wasm32 call stack under --wasm-no-tail-call.
+  (def- replay-rows ((raw str) (i i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec))
+      -> !u8-vec
     (let* ((pos (fx+ off i)) (r (fx/ (fx- pos 24) 48)) (rem (fx- (len raw) i)))
       (cond
-        ((fx= rem 0) (replay fd pos end base req strict? buf))
+        ((fx= rem 0) buf)
         ((or (fx< rem 48) (not (fx= (crc32c-str 0 raw i 44) (bytes-u32-at raw (fx+ i 44)))))
-         (if (and (fx>= pos req) (or (not strict?) (fx<= (fx- end pos) 48))) (cursor buf r 0)
+         (if (and (fx>= pos req) (or (not strict?) (fx<= (fx- end pos) 48))) (u8-vec-set (cursor buf r 0) 0 1)
            (error "fast WAL interior or checkpoint CRC mismatch")))
-        (t (replay-rows raw (fx+ i 48) fd off end base req strict?
+        (t (replay-rows raw (fx+ i 48) off end base req strict?
              (apply-record raw i (fx+ base (fx+ r 1)) (fx< pos req) buf))))))
 
-  ;; A read failure is not a torn tail. Bound each pread so log length does not drive allocation size.
+  ;; A read failure is not a torn tail. Bound each pread so log length does not drive allocation size (O(1) stack).
   (def- replay ((fd i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec)) -> !u8-vec (!fs-ro !try)
     (if (fx= off end) (cursor buf (fx/ (fx- off 24) 48) 0)
       (let* ((rem (fx- end off)) (n (if (fx< rem 65520) rem 65520)) (raw (read-at fd off n)))
-        (if (and raw (fx= n (len raw))) (replay-rows raw 0 fd off end base req strict? buf)
+        (if (and raw (fx= n (len raw)))
+          (let (((b2 !u8-vec) (replay-rows raw 0 off end base req strict? buf)))
+            (if (fx= (at b2 0) 1) (u8-vec-set b2 0 0) (replay fd (fx+ off n) end base req strict? b2)))
           (error "fast WAL short read")))))
 
   ;; Allocate the one transferable buffer with room for scratch, cursor and dense KV slots.

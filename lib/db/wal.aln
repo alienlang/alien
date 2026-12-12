@@ -1148,23 +1148,8 @@
         (torn-recovery rs slen)
         (res/Err (dbt/DbErrCorruptWal off msg)))))
 
-  ;; Verify the payload CRC of the header-validated frame at off and apply it, classifying a mismatch as a torn tail
-  ;; or corruption via tail-or-corrupt.
-  (def- replay-frame ((tbl i64-vec) (s str) (off i64) (slen i64) (salvage bool) (rs ReplayState) (hdr FrameHdr))
-      -> (res/Result WalRecovery dbt/DbErr)
-    (let* ((plen (framehdr-plen hdr))
-           (total (fx+ 36 plen)))
-      (if (fx< (fx- slen off) total)
-        (torn-recovery rs slen)
-        (let* ((fend (fx+ off total))
-               (pcrc-off (fx- fend 4)))
-          (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c-with-table tbl s off pcrc-off)))
-            (tail-or-corrupt s off slen salvage rs pcrc-off "frame payload_crc32c mismatch")
-            (match (step-frame s off (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen fend rs)
-              ((res/Err e) (if salvage (torn-recovery rs slen) (res/Err e)))
-              ((res/Ok rs2) (replay-loop tbl s fend slen salvage rs2))))))))
-
-  ;; Tail-recursive WAL replay loop implementing two-stage header-CRC validation and fail-closed corruption detection.
+  ;; Self-tail-recursive WAL replay loop implementing two-stage header-CRC validation and fail-closed corruption detection.
+  ;; Keeps O(1) Wasm32 call stack under --wasm-no-tail-call across arbitrarily many WAL frames.
   (def- replay-loop ((tbl i64-vec) (s str) (off i64) (slen i64) (salvage bool) (rs ReplayState)) -> (res/Result WalRecovery dbt/DbErr)
     (let ((rem (fx- slen off)))
       (cond
@@ -1178,7 +1163,18 @@
         (t
          (match (validate-frame-header s off rs)
            ((res/Err e) (if salvage (torn-recovery rs slen) (res/Err e)))
-           ((res/Ok hdr) (replay-frame tbl s off slen salvage rs hdr)))))))
+           ((res/Ok hdr)
+            (let* ((plen (framehdr-plen hdr))
+                   (total (fx+ 36 plen)))
+              (if (fx< rem total)
+                (torn-recovery rs slen)
+                (let* ((fend (fx+ off total))
+                       (pcrc-off (fx- fend 4)))
+                  (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c-with-table tbl s off pcrc-off)))
+                    (tail-or-corrupt s off slen salvage rs pcrc-off "frame payload_crc32c mismatch")
+                    (match (step-frame s off (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen fend rs)
+                      ((res/Err e) (if salvage (torn-recovery rs slen) (res/Err e)))
+                      ((res/Ok rs2) (replay-loop tbl s fend slen salvage rs2)))))))))))))
 
   ;; Hard WAL file ceiling (256 MiB): keeps WAL bounded well below any u32 decode limit; checkpoint required past this.
   (def WAL-HARD-CEILING () -> i64 268435456)
@@ -1207,25 +1203,14 @@
         ((or (fx<= z off) (and (fx< z fsize) (fx<= z data-end))) (torn-recovery rs fsize))
         (t (res/Err (dbt/DbErrCorruptWal off msg))))))
 
-  ;; Verify payload CRC and step one header-validated frame during chunked file replay (4 MiB pread window).
-  (def- replay-file-frame ((tbl i64-vec) (fd i64) (fsize i64) (off i64) (buf str) (boff i64)
-                           (rs ReplayState) (hdr FrameHdr)) -> (res/Result WalRecovery dbt/DbErr) (!fs-ro !try)
-    (let* ((plen (framehdr-plen hdr)) (total (fx+ 36 plen)) (rem (fx- fsize off)) (bpos (fx- off boff)))
-      (cond
-        ((fx< rem total) (torn-recovery rs fsize))
-        ((fx< (fx- (len buf) bpos) total)
-         (let ((nb (wal-pread-exact fd (if (fx> total 4194304) total (if (fx< rem 4194304) rem 4194304)) off)))
-           (if (null nb) (res/Err (dbt/DbErrIo "WAL chunk pread failed"))
-             (replay-file-frame tbl fd fsize off nb off rs hdr))))
-        (t
-         (let ((pcrc-b (fx- (fx+ bpos total) 4)))
-           (if (not (fx= (bytes-u32-at buf pcrc-b) (dbt/crc32c-with-table tbl buf bpos pcrc-b)))
-             (file-tail-or-corrupt fd off fsize rs (fx+ off (fx- total 4)) "frame payload_crc32c mismatch")
-             (match (step-frame buf bpos (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen (fx+ off total) rs)
-               ((res/Err e) (res/Err e))
-               ((res/Ok rs2) (replay-file-loop tbl fd fsize (fx+ off total) buf boff rs2)))))))))
+  ;; Ensure the file replay window buf[off-boff..] holds at least total bytes, reloading via pread when needed.
+  (def- ensure-file-win ((fd i64) (off i64) (rem i64) (total i64) (buf str) (boff i64)) -> (values (? str) i64) (!fs-ro !try)
+    (if (fx>= (fx- (len buf) (fx- off boff)) total)
+      (values buf boff)
+      (let ((nb (wal-pread-exact fd (if (fx> total 4194304) total (if (fx< rem 4194304) rem 4194304)) off)))
+        (values nb off))))
 
-  ;; Stream ADBW frames from fd in bounded 4 MiB windows with exact two-stage CRC validation.
+  ;; Self-tail-recursive file WAL streamer in bounded 4 MiB windows with exact two-stage CRC validation (O(1) Wasm32 stack).
   (def- replay-file-loop ((tbl i64-vec) (fd i64) (fsize i64) (off i64) (buf str) (boff i64)
                           (rs ReplayState)) -> (res/Result WalRecovery dbt/DbErr) (!fs-ro !try)
     (let ((rem (fx- fsize off)) (bpos (fx- off boff)))
@@ -1243,7 +1228,19 @@
         (t
          (match (validate-frame-header buf bpos rs)
            ((res/Err e) (res/Err e))
-           ((res/Ok hdr) (replay-file-frame tbl fd fsize off buf boff rs hdr)))))))
+           ((res/Ok hdr)
+            (let* ((plen (framehdr-plen hdr)) (total (fx+ 36 plen)))
+              (if (fx< rem total)
+                (torn-recovery rs fsize)
+                (bind (b2 bo2) (ensure-file-win fd off rem total buf boff)
+                  (if (null b2)
+                    (res/Err (dbt/DbErrIo "WAL chunk pread failed"))
+                    (let* ((bp2 (fx- off bo2)) (pcrc-b (fx- (fx+ bp2 total) 4)))
+                      (if (not (fx= (bytes-u32-at b2 pcrc-b) (dbt/crc32c-with-table tbl b2 bp2 pcrc-b)))
+                        (file-tail-or-corrupt fd off fsize rs (fx+ off (fx- total 4)) "frame payload_crc32c mismatch")
+                        (match (step-frame b2 bp2 (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen (fx+ off total) rs)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok rs2) (replay-file-loop tbl fd fsize (fx+ off total) b2 bo2 rs2)))))))))))))))
 
   ;; Replay an ADBW v1 WAL file from disk in bounded chunks via fd-pread (falls back to read-file when pread is ENOSYS).
   (def wal-replay-file ((base-snap st/DbSnap) (exp-epoch i64) (path str))

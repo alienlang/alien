@@ -1162,31 +1162,12 @@
 
   ;; Apply batch entries ord[i..n) (entry i when ord is empty), counting new keys: a sorted entry outside the cached
   ;; leaf first locates its leaf with a pin-free descent (batch-locate), so a run of keys in one leaf merges in one pass.
-  (def- batch-loop ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64)) -> !i64-vec
-    (!fs !fs-ro !try)
-    (if (or (fx>= i n) (errp st))
-      (wr (wr st (hx r1) (if (errp st) 0 1)) (hx r0) new)
-      (let* ((k (i64-vec-ref keys (if (fx> (i64-vec-len ord) 0) (i64-vec-ref ord i) i)))
-             (cf (fx- (rd st (hx bf)) 1))
-             (hit (and (fx>= cf 0) (fx<= (rd st (hx blo)) k) (fx< k (rd st (hx bhi))) (fx= (rd st (fmx cf 0)) (rd st (hx bpid))))))
-        (if (or hit (fx= (i64-vec-len ord) 0)) (batch-run st keys vals ord i n new) (batch-run (batch-locate st k) keys vals ord i n new)))))
-
-  ;; Cache the leaf covering key as the put hint (frame, page id and separator bounds): from the cached leaf parent when
-  ;; key lies in its bounds (a sorted batch walks one parent's leaves in turn), else through a pin-free descent.
-  (def- batch-locate ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((root (rd st (hx root)))
-           (pf (fx- (rd st (hx pfr)) 1))
-           (ph (and (fx>= pf 0) (fx= (rd st (fmx pf 0)) (rd st (hx ppid))) (fx<= (rd st (hx plo)) key) (fx< key (rd st (hx phi)))))
-           ((s1 !i64-vec) (if ph (upd-child st pf key) (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 1)))
-           (f (rd s1 (hx r2))))
-      (if (or (fx< f 0) ph) s1 (let ((pid (rd s1 (fmx f 0)))) (wr (wr s1 (hx bf) (fx+ f 1)) (hx bpid) pid)))))
-
-  ;; One batch-loop step: merge the run of entries from i that fall in the cached leaf (run-merge), overwrite a run in
-  ;; a full cached leaf in place, or apply entry i alone through put-key.
-  (def- batch-run ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64)) -> !i64-vec
-    (!fs !fs-ro !try)
+  ;; Execute one batch-loop step at i: merge a run into the cached leaf, overwrite a full cached leaf in place,
+  ;; or apply entry i alone via put-key; writes next-i into r2 and next-new into r3 so batch-loop stays self-tail.
+  (def- batch-step ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64))
+      -> !i64-vec (!fs !fs-ro !try)
     (if (errp st)
-      (batch-loop st keys vals ord i n new)
+      (wr (wr st (hx r2) i) (hx r3) new)
       (let* ((so (fx> (i64-vec-len ord) 0))
              (j (if so (i64-vec-ref ord i) i)) (k (i64-vec-ref keys j)) (cf (fx- (rd st (hx bf)) 1))
              (hi (rd st (hx bhi)))
@@ -1197,19 +1178,41 @@
           ((and hit (fx= room 0))
            (let* (((s1 !i64-vec) (full-leaf-run (op-begin st) cf keys vals ord i (if (fx< (fx- n i) 252) n (fx+ i 252)) hi))
                   (next (rd s1 (hx r3))))
-             (if (fx> next i) (batch-loop (op-end s1) keys vals ord next n new)
-               (batch-single s1 keys vals ord i n new k j))))
+             (if (fx> next i)
+               (wr (wr (op-end s1) (hx r2) next) (hx r3) new)
+               (let* (((s2 !i64-vec) (op-end (put-key s1 k (i64-vec-ref vals j)))) (nw (fx+ new (rd s2 (hx r1)))))
+                 (wr (wr s2 (hx r2) (fx+ i 1)) (hx r3) nw)))))
           ((fx> e (fx+ i 1))
            (let* (((s1 !i64-vec) (op-end (run-merge (gp/gap-close (op-begin st) cb) cf keys vals ord i e)))
                   (nw (fx+ new (rd s1 (hx r1)))))
-             (batch-loop s1 keys vals ord e n nw)))
-          (t (batch-single (op-begin st) keys vals ord i n new k j))))))
+             (wr (wr s1 (hx r2) e) (hx r3) nw)))
+          (t
+           (let* (((s1 !i64-vec) (op-end (put-key (op-begin st) k (i64-vec-ref vals j)))) (nw (fx+ new (rd s1 (hx r1)))))
+             (wr (wr s1 (hx r2) (fx+ i 1)) (hx r3) nw)))))))
 
-  ;; Apply one entry after op-begin when no cached run can handle it.
-  (def- batch-single ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64) (k i64) (j i64))
-      -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (op-end (put-key st k (i64-vec-ref vals j)))) (nw (fx+ new (rd s1 (hx r1)))))
-      (batch-loop s1 keys vals ord (fx+ i 1) n nw)))
+  ;; Self-tail-recursive batch put loop (O(1) Wasm32 call stack under --wasm-no-tail-call).
+  (def- batch-loop ((st !i64-vec) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (n i64) (new i64)) -> !i64-vec
+    (!fs !fs-ro !try)
+    (if (or (fx>= i n) (errp st))
+      (wr (wr st (hx r1) (if (errp st) 0 1)) (hx r0) new)
+      (let* ((k (i64-vec-ref keys (if (fx> (i64-vec-len ord) 0) (i64-vec-ref ord i) i)))
+             (cf (fx- (rd st (hx bf)) 1))
+             (hit (and (fx>= cf 0) (fx<= (rd st (hx blo)) k) (fx< k (rd st (hx bhi))) (fx= (rd st (fmx cf 0)) (rd st (hx bpid)))))
+             ((s0 !i64-vec) (if (or hit (fx= (i64-vec-len ord) 0)) st (batch-locate st k)))
+             ((s1 !i64-vec) (batch-step s0 keys vals ord i n new))
+             (ni (rd s1 (hx r2)))
+             (nw (rd s1 (hx r3))))
+        (batch-loop s1 keys vals ord ni n nw))))
+
+  ;; Cache the leaf covering key as the put hint (frame, page id and separator bounds): from the cached leaf parent when
+  ;; key lies in its bounds (a sorted batch walks one parent's leaves in turn), else through a pin-free descent.
+  (def- batch-locate ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((root (rd st (hx root)))
+           (pf (fx- (rd st (hx pfr)) 1))
+           (ph (and (fx>= pf 0) (fx= (rd st (fmx pf 0)) (rd st (hx ppid))) (fx<= (rd st (hx plo)) key) (fx< key (rd st (hx phi)))))
+           ((s1 !i64-vec) (if ph (upd-child st pf key) (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 1)))
+           (f (rd s1 (hx r2))))
+      (if (or (fx< f 0) ph) s1 (let ((pid (rd s1 (fmx f 0)))) (wr (wr s1 (hx bf) (fx+ f 1)) (hx bpid) pid)))))
 
   ;; Overwrite the existing prefix of a full leaf's run without splitting or relayout. Return the next index in r3.
   (def- full-leaf-run ((st !i64-vec) (f i64) (keys i64-vec) (vals i64-vec) (ord i64-vec) (i i64) (end i64) (hi i64))
@@ -1443,38 +1446,32 @@
   ;; 9. Range scan cursor
   ;; ---------------------------------------------------------------------------
 
-  ;; Visit entries i.. of the leaf in frame f while key <= hi and fewer than limit rows were taken (cnt so far, value
-  ;; sum so far), storing the first pager-scan-max pairs in the scan buffer, then follow the right sibling. No page is
-  ;; pinned: a leaf is finished before the next fetch may evict it. The count and sum land in their registers at the end.
-  (def- scan-leaf ((st !i64-vec) (f i64) (i i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((b (fb st f))
-           (eb (ebase st b))
-           (end (fx+ eb (fx* (rd st (fx+ b (px n))) 2))))
-      (scan-run st f (fx+ eb (fx* i 2)) end hi limit cnt sum)))
-
-  ;; Inner scan loop over the entry words e .. end-1 of the leaf in frame f (entry base and count read once per leaf).
-  (def- scan-run ((st !i64-vec) (f i64) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
-    (!fs !fs-ro !try)
+  ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
+  (def- scan-run ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
     (cond
-      ((fx>= cnt limit) (wr (wr st (hx scann) cnt) (hx r0) sum))
-      ((fx>= e end) (scan-next st f hi limit cnt sum))
+      ((fx>= cnt limit) (wr (wr (wr st (hx scann) cnt) (hx r0) sum) (hx r1) 1))
+      ((fx>= e end) (wr (wr (wr st (hx scann) cnt) (hx r0) sum) (hx r1) 0))
       (t
        (let ((k (rd st e)) (v (rd st (fx+ e 1))))
          (cond
-           ((fx> k hi) (wr (wr st (hx scann) cnt) (hx r0) sum))
+           ((fx> k hi) (wr (wr (wr st (hx scann) cnt) (hx r0) sum) (hx r1) 1))
            ((fx< cnt 1024)
             (let ((o (fx+ (rx scan) (fx* cnt 2))))
-              (scan-run (wr (wr st o k) (fx+ o 1) v) f (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))
-           (t (scan-run st f (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))))))
+              (scan-run (wr (wr st o k) (fx+ o 1) v) (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))
+           (t (scan-run st (fx+ e 2) end hi limit (fx+ cnt 1) (fx+ sum v))))))))
 
-  ;; Continue a scan at the right sibling of the leaf in frame f, or finish at the last leaf.
-  (def- scan-next ((st !i64-vec) (f i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let ((rp (rd st (fx+ (fb st f) (px right)))))
-      (if (fx= rp 0)
-        (wr (wr st (hx scann) cnt) (hx r0) sum)
-        (let* (((s1 !i64-vec) (fetch st rp -1))
-               (g (rd s1 (hx r2))))
-          (if (fx< g 0) s1 (let ((gb (fb s1 g))) (scan-leaf (gp/gap-close s1 gb) g 0 hi limit cnt sum)))))))
+  ;; Self-tail-recursive leaf-chain range scan (O(1) Wasm32 call stack under --wasm-no-tail-call).
+  (def- scan-leaf ((st !i64-vec) (f i64) (i i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((b (fb st f)) (eb (ebase st b)) (end (fx+ eb (fx* (rd st (fx+ b (px n))) 2)))
+           ((s1 !i64-vec) (scan-run st (fx+ eb (fx* i 2)) end hi limit cnt sum)))
+      (if (fx= (rd s1 (hx r1)) 1) s1
+        (let ((rp (rd s1 (fx+ (fb s1 f) (px right))))
+              (c1 (rd s1 (hx scann))) (sm1 (rd s1 (hx r0))))
+          (if (fx= rp 0) s1
+            (let* (((s2 !i64-vec) (fetch s1 rp -1)) (g (rd s2 (hx r2))))
+              (if (fx< g 0) s2
+                (let ((gb (fb s2 g)))
+                  (scan-leaf (gp/gap-close s2 gb) g 0 hi limit c1 sm1)))))))))
 
   ;; Range scan over lo <= key <= hi returning at most limit rows: the row count goes to the scan-n register, the sum
   ;; of their values to r0 and the first pager-scan-max (key, value) pairs to the scan buffer.
