@@ -2157,7 +2157,16 @@
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil)))
           (if (or (null declt) (equal st "__err__"))
             (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
-            (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+            (let* ((dst (xa-gtyp-deref st (car dyn)))
+                   (_sa (if (and (vec-ref state 10) (null dst) (null (xa-gtyp-ea-p declt)))
+                          (error
+                            (cat "Type error in "
+                              (cat (vec-ref state 0)
+                                (cat ": bind variable "
+                                  (cat nm (cat " expected " (cat (xa-gtyp-fmt-eval declt (car dyn) nil) ", got any")))))))
+                          t))
+                   (_pe (xa-gtyp-strict-pid-chk-erasure (cat "bind " nm) (list st) (list declt) state dyn))
+                   (_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
                    (_nt (xa-nt-gchk-refined st declt state dyn))
                    (ur (xa-gtyp-unify-one st declt dyn)))
               (if (car ur)
@@ -2177,7 +2186,8 @@
 
 ;; Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 ;; any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-;; annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+;; annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+;; `--strict-types`, no typed binder accepts an `any` producer.
 (def xa-gtyp-bind-mvlet-any (vars prod env state dyn)
   (if (null vars)
     (cons env dyn)
@@ -2190,7 +2200,9 @@
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
                (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
                (_nt (if (equal prod "__err__") t (xa-nt-gchk-refined nil declt state dyn)))
-               (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
+               (_c (if (and (not (equal prod "__err__"))
+                            (or (xa-gtyp-eff-cast-bad-p declt (car dyn))
+                                (and (vec-ref state 10) (not (null declt)) (null (xa-gtyp-ea-p declt)))))
                      (error
                        (cat "Type error in "
                          (cat (vec-ref state 0)
@@ -2198,7 +2210,11 @@
                              (cat nm (cat " expected " (cat (xa-gtyp-fmt-eval declt (car dyn) nil) ", got any")))))))
                      t)))
           (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm declt env) state dyn))
-        (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm nil env) state dyn)))))
+        (xa-gtyp-bind-mvlet-any (cdr vars) prod
+          (xa-gtyp-env-put nm
+            (if (and (vec-ref state 10) (null prod) (null (xa-gtyp-curfn-untyped-p state))) "__unk__" nil)
+            env)
+          state dyn)))))
 
 ;; Type-checks `mv-let`/`bind` binders against producer type `pt`, enforcing slot arity on typed `bind`, declared
 ;; `-> (values ...)`, and `--strict-types` while keeping legacy untyped nil-padding semantics intact.
