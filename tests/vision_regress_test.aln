@@ -257,6 +257,37 @@
     (assert! (vis/vision-gray-equal? g8 b-r) "bilat tiny sigma-r preserves image without NaN")
     t))
 
+;; Builds a w x h dot grid for dense Harris corner O(1)-stack Wasm32 testing.
+(def- fill-dot-grid ((v !u8-vec) (y i64) (h i64) (w i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x w) (fill-dot-grid v (fx+ y 1) h w 0))
+    (t (fill-dot-grid (u8-vec-set v (fx+ (fx* y w) x)
+                        (if (and (fx= (fxmod x 3) 0) (fx= (fxmod y 3) 0)) 255 0))
+                      y h w (fx+ x 1)))))
+
+;; Builds a periodic stripe pattern of length n for tall Canny/box-blur and wide morphology O(1)-stack tests.
+(def- fill-stripe-1d ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (fill-stripe-1d (u8-vec-set v i (if (fx= (fxand i 3) 0) 255 0)) (fx+ i 1) n)))
+
+;; Verifies O(1) stack on Wasm32 --wasm-no-tail-call across CCL, box-blur, Canny, Harris, and 1D deque morphology.
+(def- test-wasm-no-tail-call-stack () -> bool
+  (let* ((g-fg (vis/make-grayimg 80 80 (u8-vec-make 6400 255)))
+         (cc (match (vis/vision-connected-components g-fg 4) ((res/Ok v) v) ((res/Err e) (error e))))
+         (g-tall (vis/make-grayimg 4 5000 (fill-stripe-1d (u8-vec-make 20000 0) 0 20000)))
+         (bb (ok-g (vis/vision-box-blur g-tall 2 'clamp) "wasm-box-tall"))
+         (cn (ok-g (vis/vision-canny g-tall 1.0 10.0 20.0) "wasm-canny-tall"))
+         (g-dots (vis/make-grayimg 128 128 (fill-dot-grid (u8-vec-make 16384 0) 0 128 128 0)))
+         (hc (match (vis/vision-harris-corners g-dots 1.0 0.04 0.0) ((res/Ok v) v) ((res/Err e) (error e))))
+         (g-wide (vis/make-grayimg 5000 4 (fill-stripe-1d (u8-vec-make 20000 0) 0 20000)))
+         (er (ok-g (vis/vision-erode g-wide 3) "wasm-erode-wide")))
+    (assert! (fx= (vis/ccresult-count cc) 1) "wasm O(1)-stack 80x80 all-fg CCL count=1")
+    (assert! (fx= (vis/grayimg-h bb) 5000) "wasm O(1)-stack 4x5000 box-blur height")
+    (assert! (fx= (vis/grayimg-h cn) 5000) "wasm O(1)-stack 4x5000 canny height")
+    (assert! (fx> (vec-len hc) 500) "wasm O(1)-stack 128x128 harris corners > 500")
+    (assert! (fx= (vis/grayimg-w er) 5000) "wasm O(1)-stack 5000x4 erode width")
+    t))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
@@ -264,4 +295,5 @@
   (test-m3)
   (test-lows)
   (test-persp-and-bilateral)
+  (test-wasm-no-tail-call-stack)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")
