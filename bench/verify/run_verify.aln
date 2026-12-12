@@ -3554,7 +3554,13 @@
          "bench/verify/alien_s/isr_atomics_fixture.aln"
          (list "--file" "bench/verify/alien_s/isr_atomics_fixture.aln"
                "--import-prelude" "--module" "AlienOS.ExtractedIsrAtomics"))
-    (vec "IsrAtomicsProofs" 'proof "bench/verify/alien_s/IsrAtomicsProofs.lean" nil nil)))
+    (vec "IsrAtomicsProofs" 'proof "bench/verify/alien_s/IsrAtomicsProofs.lean" nil nil)
+    (vec "ExtractedAlienFsS2" 'alien-s-extracted "bench/verify/alien_s/ExtractedAlienFsS2.lean"
+         "bench/alien_os/alienfs_s2_leaves.aln"
+         (list "--file" "bench/alien_os/alienfs_s2_leaves.aln"
+               "--quoted-def" "afs-s2-src"
+               "--import-prelude" "--module" "AlienOS.ExtractedAlienFsS2"))
+    (vec "AlienFsS2Proofs" 'proof "bench/verify/alien_s/AlienFsS2Proofs.lean" nil nil)))
 
 ;; Appends the Alien-S suite to the crypto/OS bridge registry.
 (def rv-crypto-modules ()
@@ -9878,6 +9884,50 @@
     (cons "isr_spin_lock_wait_timeout_when_held" "629230fbf239e5eab590d02ed1bc7630abd45c9a661e5c383835a344b9897070")
     (cons "isr_counter_inc_and_read_roundtrip" "b1a27b4e04bbb4cfcd4a518d72bdc4d79a7024b31753e95e37eb115722cd7c28")))
 
+;; Statement SHA-256 pins for bench/verify/alien_s/AlienFsS2Proofs.lean (40 public theorems).
+(def rv-alien-s-afs-pins ()
+  (list
+    (cons "afs_s2_access_rejects_short" "fa7ec463201d5595c278521c41482ed85605a358cd7cd3aebc357004b982da5e")
+    (cons "afs_s2_crc_init_rejects_short" "7988fd3529504df7b48f58d074b2eb950188304a814ee4a8d3437582467bea36")
+    (cons "afs_s2_crc_rejects_short_tbl" "de772f1ee4662f5c38cd81facc911688d3f32f59d5d63abe70c7fb42d3c13e23")
+    (cons "afs_s2_crc_rejects_neg_off_or_len" "39a950bb91f3edaa7825daf68258e7122d0f9262851a8bca56b276117d195801")
+    (cons "afs_s2_frame_verify_rejects_short_or_neg" "f7acd6a74226c606bdeadc499ac06332b8a9489198abe695492e4cef1dfe440d")
+    (cons "afs_s2_append_rejects_short_ring" "483289e0474a4ef1a88bba18310db9e912aa32c48b7c122485873a6d61badd93")
+    (cons "afs_s2_read_rejects_short" "0faf90d094d97bb8d012c492340cc4d852df46fa68bbb8b509db95fa6c45cb76")
+    (cons "afs_s2_snap_pin_rejects_short_tbl" "078068420ea091296e377b88ed8231779b60463106712e8cb0aa388fe865d087")
+    (cons "afs_s2_access_denies_inactive" "ca53fc055f0f2bdde0c4f8b2e67f3d20a038baa1eb12b1f5c349eb5e087f35f4")
+    (cons "afs_s2_access_denies_erased" "624a636399c5622f2c0c47c32011ed30b70f3e78900301039801d81449993b5d")
+    (cons "afs_s2_access_denies_dead_anc" "6dc2ee37e7659ac4230e7773c924ee468b6b81d127c40e8ebc2afd8c9c028d67")
+    (cons "afs_s2_access_denies_boot_mismatch" "0fafd1b660150054c645c60516a386abb511fe6642037d885adddb32f1bd93e3")
+    (cons "afs_s2_access_denies_owner_mismatch" "5d0a72f770365916f356f808d3acbd117625a677bf383b5aae3dbdc25ae7496e")
+    (cons "afs_s2_access_denies_space_mismatch" "e1af13361d76f5de1885d60b5b126fa73efcb04d8db5d142d358d7694ff565e5")
+    (cons "afs_s2_access_denies_expired_lease" "6681027badbabd58f4b7cf42652d2aa176bc47949f459eac8f7b0c2a4f3390af")
+    (cons "afs_s2_access_positive_read_witness" "093ae1d6e0adaffaa2159a91df2cf0f8551facdb2eb2e05fb1b3f0a33a69ff91")
+    (cons "afs_s2_access_denies_op_sink_sealed_witnesses" "7202534e7a660b515f299edc19aeaefed03636f0078e5213de5bc1bff9a4c48a")
+    (cons "afs_s2_frame_verify_rejects_bad_magic_or_ver" "2b5c3371c4efacfeb45fd051f7f44347ac38396aba6b850f62c1507097bf34ca")
+    (cons "afs_s2_frame_verify_rejects_bad_rt" "d2e2fbe64ad38e9d9166ea5a094671b17117d99b690a6bef4e2d609a1fd6da96")
+    (cons "afs_s2_frame_verify_rejects_bad_flags" "dbc3e40fbed1e256fa6dbcd374447aba996534f7caeb1a6cc1477283cef823b8")
+    (cons "afs_s2_frame_verify_rejects_seq_sid_over_52bit" "1dcee3f2342846dfaa66337fd261b589347eea016004997f9e45da1256568156")
+    (cons "afs_s2_frame_verify_rejects_plen_exceeds_max_pl" "91cec4e076db69fd4448eb2d49e9ba0ea4c618d3700b9092fb43d2e407e34b5a")
+    (cons "afs_s2_crc_tbl_init_inner_256" "732a361f26b351285d723e8cc1e1c4b924b8a5ba7a7330aa85ec7a80ee791488")
+    (cons "afs_s2_crc32c_rfc3720_check_value" "efa0146f081d98f12a8fdfaaefe2ab553877fa3fd09318c2b2b0ffc468d88df1")
+    (cons "afs_s2_frame_verify_valid_and_tamper_witnesses" "726524cc802c52710c68aaf3250f3f6a5fe2c71ddcc01f37c500f29183340880")
+    (cons "afs_s2_append_rejects_nonpow2_cap" "0b02eee0ee620776216caed19c5e5de1c21f2016892059eeba08ae946ee3f8d7")
+    (cons "afs_s2_append_rejects_neg_eoff" "fba3872a60a5226785314ca44310ef2d183681e7f976fe27579dcd47a1a804ed")
+    (cons "afs_s2_append_rejects_nonpos_elen" "f2709bf9dd14ea49649d4ce22c1164e15a618e236d44bf9cc1ff65c225698670")
+    (cons "afs_s2_append_rejects_int64_min_elen" "442ab16e69b93a31045cb85c864063c0378d5cddd15c4fedb2e6f4a6c43265d2")
+    (cons "afs_s2_append_rejects_seq_ceiling" "eeefedaaa65bc5da994231f87e32232f0139daef8e0d119a679cdbc0b909e2bd")
+    (cons "afs_s2_append_positive_witness" "35002fb682e21f5ce785a65236e37e0ede3eb3f877a53a75bc808ecf3e40e098")
+    (cons "afs_s2_append_full_and_quota_witnesses" "397c3aa1216afc5542b659a03f9ed9f092e964f0496d13580f5915aeb5fb23bb")
+    (cons "afs_s2_read_rejects_bad_header" "0f395f023d2fa3deb58547020428460f075719efd18decaca38a41998efaa3d6")
+    (cons "afs_s2_read_rejects_neg_start_or_maxn" "42061d35bbd735422408a2033835dcb34f1c2822b32bd4a2abfe7bd3a7ffb0c7")
+    (cons "afs_s2_read_zero_writes_fnv1a_seed_witness" "36264834fdb77c82cb376ca47f2615a037c1d00b0eaf334850efdca940e03316")
+    (cons "afs_s2_read_nonzero_payload_and_digest_witness" "d64588636434660daef90cd9a8d7c6f2588ca2bef1530278a722f4c57daad34f")
+    (cons "afs_s2_snap_pin_rejects_zero_root_cid" "f375f06808d781f16686d90eca9eb5de1d2ba66bc8fd51ba3696185d2a31b3a7")
+    (cons "afs_s2_snap_pin_rejects_stale_gen" "cd92c3e8a68f729691f5415f72773df7f39d4804ceb1a594cdb244a38896e570")
+    (cons "afs_s2_snap_pin_rejects_quota_full" "d6d48417144dffd76365ec26066b8b6293fd27a0f6cff55dfe17b8f076331c06")
+    (cons "afs_s2_snap_pin_positive_witness" "cf62c34fa9a31bbd22a72dfb89d99dec33bf6e8dad9b5ef8645a2073abe4767e")))
+
 ;; Returns (namespace-prefix . pin-list) for an Alien-S Lean file with pinned public theorems, or nil.
 (def rv-alien-s-pins-for (label)
   (cond
@@ -9885,6 +9935,7 @@
     ((equal label "A64HalRefinementProofs.lean") (cons "AlienOS.A64HalRefinementProofs." (rv-alien-s-a64-pins)))
     ((equal label "RuntimeLeavesProofs.lean") (cons "AlienRuntime.RuntimeLeavesProofs." (rv-alien-s-rt-pins)))
     ((equal label "IsrAtomicsProofs.lean") (cons "AlienOS.IsrAtomicsProofs." (rv-alien-s-isr-pins)))
+    ((equal label "AlienFsS2Proofs.lean") (cons "AlienOS.AlienFsS2Proofs." (rv-alien-s-afs-pins)))
     (t nil)))
 
 ;; Converts raw 32-byte digest to 64 lowercase hex characters.
@@ -10184,7 +10235,8 @@
          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))))
     ((or (equal label "ExtractedA64Hal.lean")
          (equal label "ExtractedRuntimeLeaves.lean")
-         (equal label "ExtractedIsrAtomics.lean"))
+         (equal label "ExtractedIsrAtomics.lean")
+         (equal label "ExtractedAlienFsS2.lean"))
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel"))))
        (cond
@@ -10225,6 +10277,17 @@
           (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
          ((null (member "ExtractedIsrAtomics" imps))
           (cons 'err (cat label ": missing mandatory 'import ExtractedIsrAtomics'")))
+         (t (cons 'ok nil)))))
+    ((equal label "AlienFsS2Proofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel" "ExtractedAlienFsS2"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         ((null (member "ExtractedAlienFsS2" imps))
+          (cons 'err (cat label ": missing mandatory 'import ExtractedAlienFsS2'")))
          (t (cons 'ok nil)))))
     ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem"))
      (let* ((imps (rv-lean-file-imports raw)) (allowed (rv-alienfs-allowed-imports label))
