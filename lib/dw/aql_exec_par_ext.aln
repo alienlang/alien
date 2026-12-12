@@ -15,11 +15,8 @@
     dw-par-mp2-eq-m1m
     dw-par-mp-chunk-states
     dw-par-base-blk-state
-    dw-par-grp-small-blks
-    dw-par-glob-filt-agg
-    dw-mp-unwrap-filter
-    dw-serial-mp-or-q6-p
-    dw-try-serial-scan-glob)
+    dw-par-grp-blks
+    dw-par-glob-filt-agg)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -489,12 +486,14 @@
         ((res/Err e) (res/Err e))
         ((res/Ok xs) (grp-flatten-grps (cdr rs) (append acc xs))))))
 
-  ;; Worker-count-independent, w-bounded fixed-block runner for small-span DwGrpPlan (exact T=1 == T=W!).
-  (def dw-par-grp-small-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                              (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+  ;; Worker-count-independent, w-bounded fixed-block runner for ANY DwGrpPlan (cap0<=256 -> 64, <=8192 -> 16, else 8 blocks; exact T=1 == T=W!).
+  (def dw-par-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                        (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
       (if (fx<= nw0 0) (res/Ok nil)
-        (let ((rgs (data-blk-ranges nw0 64)))
+        (let* ((cap0 (av/dwgrpplan-cap0 gpl))
+               (bcap (cond ((fx<= cap0 256) 64) ((fx<= cap0 8192) 16) (t 8)))
+               (rgs (data-blk-ranges nw0 bcap)))
           (if (fx<= w 1)
             (match (grp-fold-blks-seq sc work pred gpl rgs nil)
               ((res/Err e) (res/Err e))
@@ -589,44 +588,4 @@
                  ((res/Ok mg)
                   (if (null mg)
                     (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs))
-                    (av/dw-vec-global-finalize sc mg)))))))))))
-
-  ;; Unwrap optional PlanFilter around a multi-way join spine -> (inner-plan . pred-or-nil).
-  (def dw-mp-unwrap-filter ((inp p/DwPlan)) -> (pair p/DwPlan (? p/DwPred))
-    (match inp ((p/PlanFilter jn fp) (cons jn fp)) (_ (cons inp nil))))
-
-  ;; True iff `inp` (after optional PlanFilter) is a >= 2-join multi-probe spine (never matches a bare PlanScan!).
-  (def- mp-spine-2p ((inp p/DwPlan)) -> bool
-    (let ((sp (au/dw-mp-spine (car (dw-mp-unwrap-filter inp)) nil)))
-      (and (not (null sp)) (not (null (cdr sp))) (not (null (cdr (cdr sp)))))))
-
-  ;; True iff `inp` is a filtered PlanScan eligible for global Q6 fixed-block reduction.
-  (def- scan-filt-p ((inp p/DwPlan)) -> bool
-    (match inp ((p/PlanScan _ _ pp) (not (null pp))) (_ nil)))
-
-  ;; True iff `pl` has a >= 2-join spine or filtered global Scan agg (Q6) at its leaf; keeps PlanLimit(PlanScan)
-  ;; and grouped fused Top-K shapes on sv/dw-vec-eval-plan so serial early-termination and fused Top-K are preserved!
-  (def dw-serial-mp-or-q6-p ((pl p/DwPlan)) -> bool
-    (match pl
-      ((p/PlanProject inp _ _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanLimit inp _ _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanFilter inp _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanDistinct inp) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanWindow inp _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanSort inp _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanTopN inp _ _ _) (dw-serial-mp-or-q6-p inp))
-      ((p/PlanHashAgg inp gcs _) (or (and (fx= (pvec-len gcs) 0) (scan-filt-p inp)) (mp-spine-2p inp)))
-      (_ nil)))
-
-  ;; Evaluate a filtered global PlanScan agg at nw=1 via fixed data-block reduction (or fall back to sv/dw-vec-eval-plan).
-  (def dw-try-serial-scan-glob ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (pred (? p/DwPred))
-                                (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (orig p/DwPlan))
-                               -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
-    (if (and (fx= (pvec-len gcs) 0) (not (null pred)) (map-has tables tn))
-      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
-             (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
-             (sc (c/dwtable-schema tbl)))
-        (if (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc))
-          (dw-par-glob-filt-agg 1 cfg tables (p/PlanScan tn proj pred) tbl sc (c/dwtable-stripes tbl) pred gcs aggs)
-          (sv/dw-vec-eval-plan cfg tables orig)))
-      (sv/dw-vec-eval-plan cfg tables orig))))
+                    (av/dw-vec-global-finalize sc mg))))))))))))
