@@ -117,6 +117,19 @@
          ((d1 !i64-vec) (put dst i v)))
     (i64-vec-ref d1 i)))
 
+;; 9. Pinned `h.refine` prefix preservation under R1 sinking + multi-inst `licm_pre0` countdown IV unboxing.
+(def r1-sink-refine ((x any) (k i64)) -> i64
+  (let* ((a (fx+ (fxshl k 2) 5))
+         (b (fxand (fxxor a 11) 255)))
+    (cond
+      ((pairp x) (fx+ (car x) (fx+ a b)))
+      ((stringp x) (fx+ (len x) b))
+      (t (fx- a 1)))))
+
+(def r1-octal-down ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
+  (if (fx< shift 0) sb
+    (r1-octal-down (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr v shift) 7))) v (fx- shift 3))))
+
 (def main () !try
   (let* (((t0 !i32-vec) (build-torus))
          (minc (find-min-col t0 8 4 65536))
@@ -136,5 +149,7 @@
          (r-rot8 (rot8-loop small 10 0 1 2 3 4 5 6 nil))
          (r-d4 (depth4-xor-idx small 1))
          (negv (put (i32-vec-make 2 0) 0 -1))
-         (r-neg64 (neg-i32-to-i64 negv (i64-vec-make 2 0) 0)))
-    (list minc after-cov after-unc s1 s2 r-add1 r-pair2 r-rot8 r-d4 r-neg64)))
+         (r-neg64 (neg-i32-to-i64 negv (i64-vec-make 2 0) 0))
+         (r-ref (fx+ (r1-sink-refine (cons 7 8) 3) (fx+ (r1-sink-refine "abc" 4) (r1-sink-refine 0 5))))
+         (r-oct (strbuf-to-str (r1-octal-down (strbuf-new 32) 493 15))))
+    (list minc after-cov after-unc s1 s2 r-add1 r-pair2 r-rot8 r-d4 r-neg64 r-ref r-oct)))
