@@ -318,7 +318,6 @@
   ;; ReqEnv cache across same-millisecond RPCs. Falls through to alnr-conn-loop on any partial/pipelined/non-unary frame.
   (def- (alnr-conn-fast-u !e) ((fd i64) (buf str) (last-sid i64) (cfg (AlnrConnCfg !e)) (sb !strbuf)
                                (wall-off-s i64) (max-frame i64) (svc-id i64) (svc-sh i64) (cmid i64)
-                               (cfn (fn (str wt/ReqEnv) (res/Result str rpc/RpcErr) !e))
                                (ms-floor-ns i64) (last-ms i64) (last-env wt/ReqEnv))
     -> bool (!io !e)
     (let ((n (len buf)))
@@ -360,7 +359,7 @@
                                   (wt/make-reqenv (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)
                                     mono-ms "" nil "" "")))
                            (res (if (and (fx> cmid 0) (fx= meth-id cmid))
-                                  (funcall cfn body env)
+                                  (funcall (alnrconncfg-cfn cfg) body env)
                                   (rpc/rpc-call-local (alnrconncfg-svc cfg) meth-id body env)))
                            ((sb1 !strbuf) (match res
                                             ((res/Err re) (append-resp-err! sb sid (rpc/rpcerr-code re) (rpc/rpcerr-msg re) max-frame))
@@ -373,17 +372,17 @@
                           (if (or (not (stringp chunk)) (fx= (len chunk) 0))
                             nil
                             (alnr-conn-fast-u fd chunk sid cfg (strbuf-clear! sb1)
-                              wall-off-s max-frame svc-id svc-sh cmid cfn next-fl mono-ms env))))))))))))))
+                              wall-off-s max-frame svc-id svc-sh cmid next-fl mono-ms env))))))))))))))
 
   ;; Entry wrapper unpacking AlnrConnCfg once before entering the tight unary REQ_OPEN(FIN) fast loop.
   (def- (alnr-conn-fast !e) ((fd i64) (buf str) (last-sid i64) (cfg (AlnrConnCfg !e)) (sb !strbuf))
     -> bool (!io !e)
     (match cfg
-      ((AlnrConnCfg wall-off-s max-frame svc-id svc-sh cmid cfn _)
+      ((AlnrConnCfg wall-off-s max-frame svc-id svc-sh cmid _ _)
        (let* ((mono-ms (fx/ (__acr_rt_monotonic_ns 0) 1000000))
               (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
               (env0 (wt/make-reqenv now-u mono-ms "" nil "" "")))
-         (alnr-conn-fast-u fd buf last-sid cfg sb wall-off-s max-frame svc-id svc-sh cmid cfn
+         (alnr-conn-fast-u fd buf last-sid cfg sb wall-off-s max-frame svc-id svc-sh cmid
            (fx* mono-ms 1000000) mono-ms env0)))))
 
   ;; Drain buffered frames by cursor with a single 64-bit fast-path check for unary REQ_OPEN(FIN).
