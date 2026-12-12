@@ -159,11 +159,11 @@
              (b2r (f64-vec-ref re i1)) (b2i (f64-vec-ref im i1))
              (b3r (f64-vec-ref re i3)) (b3i (f64-vec-ref im i3))
              (a1r (f64- (f64* b1r w1r) (f64* b1i w1i)))
-             (a1i (f64-fma b1r w1i (f64* b1i w1r)))
+             (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
              (a2r (f64- (f64* b2r w2r) (f64* b2i w2i)))
-             (a2i (f64-fma b2r w2i (f64* b2i w2r)))
+             (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
              (a3r (f64- (f64* b3r w3r) (f64* b3i w3i)))
-             (a3i (f64-fma b3r w3i (f64* b3i w3r)))
+             (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
              (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i))
              (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
              (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
@@ -568,12 +568,14 @@
            (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0)))))
 
   ;; Runs one zero-alloc tiled 2D FFT axis pass (nr x nc -> transposed nc x nr) reusing one scratch tile set.
+  ;; Skips tre/tim tile allocation completely when nc <= tile (direct-p reads in-re/in-im straight into stage 1).
   (def fft2-flat-pass ((in-re f64-vec) (in-im f64-vec) (wre f64-vec) (wim f64-vec)
                        (nr i64) (nc i64) (tile i64)) -> (pair f64-vec f64-vec)
     (if (fx<= nr 1)
       (cons (f64-vec-scale in-re 1.0) (f64-vec-scale in-im 1.0))
       (let* ((tw (if (fx< nc tile) nc tile))
              (ttot (fx* nr tw))
+             (tbuf (if (fx<= nc tile) 0 ttot))
              (tot (fx* nr nc))
              (emp (f64-vec-make 0 0.0))
              (ctx (make-flatfftctx wre wim nr tw 1 3 in-re in-im emp emp nc 0 tile nil nil)))
@@ -581,7 +583,7 @@
           (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
           (f64-vec-make tw 0.0) (f64-vec-make tw 0.0) (f64-vec-make tw 0.0)
           (f64-vec-make tw 0.0) (f64-vec-make tw 0.0) (f64-vec-make tw 0.0)
-          (f64-vec-make ttot 0.0) (f64-vec-make ttot 0.0)
+          (f64-vec-make tbuf 0.0) (f64-vec-make tbuf 0.0)
           (f64-vec-make tot 0.0) (f64-vec-make tot 0.0) 0))))
 
   ;; Copies nr rows of width w starting at column c0 from flat nr x nc src into reused flat nr x w dst.
@@ -760,9 +762,9 @@
          (apply-tw-strided-im-all sre sim (apply-tw-strided-im sre sim di0 wre wim doff k j0 w ti0)
            wre wim (fx+ k 1) nr c0 w j0)))))
 
-  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (balances vector length vs L2 footprint).
+  ;; Picks L2-resident tile width for nr-row flat Stockham FFT (uses full width up to 256x256 for zero-copy direct-p).
   (def- flat-tile-width ((nr i64) (other i64)) -> i64
-    (let ((lim (cond ((fx<= nr 1024) 128) (t 64))))
+    (let ((lim (cond ((fx<= nr 256) 256) ((fx<= nr 1024) 128) (t 64))))
       (if (fx< other lim) other lim)))
 
   ;; Splits N into balanced nr x nc = 2^floor(log2(N)/2) x 2^ceil(log2(N)/2) so both passes fit in L2.
@@ -770,6 +772,7 @@
     (fxshr (fp/log2-exact n) 1))
 
   ;; Executes L2-tiled zero-alloc 256-bit AVX2 Four-Step Stockham FFT reusing one scratch set per pass.
+  ;; Skips tile extract/scatter buffers when a pass fits in one full-width tile (direct-p + cmode=0).
   (def- fft-pow2-avx-fwd ((in-re f64-vec) (in-im f64-vec) (n i64)
                            (wre f64-vec) (wim f64-vec) (pre f64-vec) (pim f64-vec) (real-p bool)) -> fp/ComplexVec
     (let* ((pr (fourstep-log-rows n))
@@ -779,21 +782,25 @@
            (tile2 (flat-tile-width nc nr))
            (packed-p (and (fx= (f64-vec-len pre) n) (fx= (f64-vec-len pim) n)))
            (t1tot (fx* nr tile1))
+           (t1buf (if (and (not real-p) (fx<= nc tile1)) 0 t1tot))
            (ctx1 (make-flatfftctx wre wim nr tile1 nc 1 in-re in-im pre pim nc 0 tile1 packed-p real-p))
            (mid (flat-tile-next ctx1
                   (f64-vec-make t1tot 0.0) (f64-vec-make t1tot 0.0) (f64-vec-make t1tot 0.0) (f64-vec-make t1tot 0.0)
                   (f64-vec-make tile1 0.0) (f64-vec-make tile1 0.0) (f64-vec-make tile1 0.0)
                   (f64-vec-make tile1 0.0) (f64-vec-make tile1 0.0) (f64-vec-make tile1 0.0)
-                  (f64-vec-make t1tot 0.0) (f64-vec-make t1tot 0.0)
+                  (f64-vec-make t1buf 0.0) (f64-vec-make t1buf 0.0)
                   (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0))
            (t2tot (fx* nc tile2))
-           (ctx2 (make-flatfftctx wre wim nc tile2 nr 2 (car mid) (cdr mid) pre pim nr 0 tile2 nil nil))
+           (dir2 (fx<= nr tile2))
+           (t2buf (if dir2 0 t2tot))
+           (o2buf (if dir2 0 n))
+           (ctx2 (make-flatfftctx wre wim nc tile2 nr (if dir2 0 2) (car mid) (cdr mid) pre pim nr 0 tile2 nil nil))
            (out (flat-tile-next ctx2
                   (f64-vec-make t2tot 0.0) (f64-vec-make t2tot 0.0) (f64-vec-make t2tot 0.0) (f64-vec-make t2tot 0.0)
                   (f64-vec-make tile2 0.0) (f64-vec-make tile2 0.0) (f64-vec-make tile2 0.0)
                   (f64-vec-make tile2 0.0) (f64-vec-make tile2 0.0) (f64-vec-make tile2 0.0)
-                  (f64-vec-make t2tot 0.0) (f64-vec-make t2tot 0.0)
-                  (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0)))
+                  (f64-vec-make t2buf 0.0) (f64-vec-make t2buf 0.0)
+                  (f64-vec-make o2buf 0.0) (f64-vec-make o2buf 0.0) 0)))
       (fp/make-complexvec (car out) (cdr out))))
 
   ;; ---------------------------------------------------------------------------

@@ -47,9 +47,11 @@
   (let ((p (locate tool)))
     (if (equal p "") (error (cat "[SKIP] h2_ws bench: " tool " not found")) p)))
 
-;; First line of a tool's version banner.
+;; First line of a tool's version banner without build suffixes.
 (def- version ((bin str) (opt str)) -> str !exec
-  (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+  (let* ((ln (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Builds one compiled comparator (standard library only; Go downloads disabled), or prints [SKIP].
 (def- compiled ((name str) (tool str) (src str) (dir str)) -> (list Arm) (!io !fs-ro !exec)
@@ -77,8 +79,8 @@
             (compiled "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/baseline.c") dir)
             (compiled "rust" "rustc" (cat src "/baseline.rs") dir)
             (compiled "go" "go" (cat src "/baseline.go") dir)
-            (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")))
-            (interpreted "python" "/usr/bin/python3" (list "-I" (cat src "/baseline.py"))))))
+            (interpreted "node" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node") (list (cat src "/baseline.js")))
+            (interpreted "python" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3") (list "-I" (cat src "/baseline.py"))))))
 
 ;; Pinned, timeout-bounded command with a clean environment (affinity setup stays outside the wait4 measurement).
 (def- pinned ((cpu str) (argv (list str))) -> (list str)
