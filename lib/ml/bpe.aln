@@ -169,18 +169,18 @@
   ;; lexicographically, so equal major keys pop in minor-key order; nil is the empty heap.
 
   ;; One heap node; s is the length of its right spine.
-  (struct LhNode (s i64) (k1 i64) (k2 i64) (l any) (r any))
+  (struct LhNode (s i64) (k1 i64) (k2 i64) (l (? LhNode)) (r (? LhNode)))
 
   ;; Returns t iff entry (a1, a2) orders strictly before entry (b1, b2).
   (def- heap-lt-p ((a1 i64) (a2 i64) (b1 i64) (b2 i64)) -> bool
     (or (fx< a1 b1) (and (fx= a1 b1) (fx< a2 b2))))
 
   ;; Returns the right-spine length of heap h (0 when empty).
-  (def- lh-s ((h any)) -> i64
+  (def- lh-s ((h (? LhNode))) -> i64
     (if (null h) 0 (lhnode-s h)))
 
   ;; Merges heaps a and b along their right spines.
-  (def- lh-merge ((a any) (b any)) -> any
+  (def- lh-merge ((a (? LhNode)) (b (? LhNode))) -> (? LhNode)
     (cond
       ((null a) b)
       ((null b) a)
@@ -193,11 +193,11 @@
            (make-lhnode (fx+ (lh-s l) 1) (lhnode-k1 a) (lhnode-k2 a) m l))))))
 
   ;; Returns heap h with entry (k1, k2) added.
-  (def- lh-push ((h any) (k1 i64) (k2 i64)) -> any
+  (def- lh-push ((h (? LhNode)) (k1 i64) (k2 i64)) -> (? LhNode)
     (lh-merge (make-lhnode 1 k1 k2 nil nil) h))
 
   ;; Returns non-empty heap h without its minimum entry.
-  (def- lh-pop ((h any)) -> any
+  (def- lh-pop ((h LhNode)) -> (? LhNode)
     (lh-merge (lhnode-l h) (lhnode-r h)))
 
   ;; ---------------------------------------------------------------------------
