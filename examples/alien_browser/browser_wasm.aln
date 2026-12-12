@@ -73,16 +73,24 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap v) n))))
 
+;; Tail-recursively append SecFinding JSON entries into a strbuf for O(1) Wasm32 stack and O(N) time.
+(def- findings-to-json-loop ((fs (list lim/SecFinding)) (first bool) (sb !strbuf)) -> str
+  (if (null fs)
+    (strbuf-to-str sb)
+    (let* ((f (car fs))
+           ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 "{\"severity\":"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (str (lim/secfinding-severity f))))
+           ((s4 !strbuf) (strbuf-push-str! s3 ",\"code\":"))
+           ((s5 !strbuf) (strbuf-push-str! s4 (json/quote-str (lim/secfinding-code f))))
+           ((s6 !strbuf) (strbuf-push-str! s5 ",\"detail\":"))
+           ((s7 !strbuf) (strbuf-push-str! s6 (json/quote-str (lim/secfinding-detail f))))
+           ((s8 !strbuf) (strbuf-push-byte! s7 125)))
+      (findings-to-json-loop (cdr fs) nil s8))))
+
 ;; Convert SecFinding list into JSON array string.
 (def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
-  (if (null fs)
-    ""
-    (let* ((f (car fs))
-           (sep (if first "" ","))
-           (item (cat sep "{\"severity\":" (str (lim/secfinding-severity f))
-                      ",\"code\":" (json/quote-str (lim/secfinding-code f))
-                      ",\"detail\":" (json/quote-str (lim/secfinding-detail f)) "}")))
-      (cat item (findings-to-json (cdr fs) nil)))))
+  (findings-to-json-loop fs first (strbuf-new 64)))
 
 ;; Audit an .aml document string, returning JSON report with risk tier, no_auto_fetch, .amlb byte size, and findings.
 (def browser-audit-aml-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
