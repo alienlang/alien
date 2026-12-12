@@ -2429,7 +2429,7 @@ fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, f
     val am = dk[2]
     val pval = iv[2]
     val c = iv[5]
-    val b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
+    val b0 = xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(dk[3]), fx)
     val ml = xaAirOptLoopMat(iv[4], lp, fx, am, b0.second, 0L)
     val mt = run {
         when {
@@ -2476,9 +2476,10 @@ fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, f
         val s2 = xaAirOptLoopGood("l.gt", lc.first, lim, lc.second, fx)
         val dv = if (!(iv[15] != null) || c == 1L) Pair(null, s2) else xaAirOptLoopSemit(s2, "lv_dv", "i64", "l.and", listOf(tc.first, listOf("imm-i", c - 1L)), fx)
         val s3 = if (dv.first == null) dv.second else xaAirOptLoopGood("l.eq", dv.first, listOf("imm-i", 0L), dv.second, fx)
-        val lm1 = xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", listOf(lim, listOf("imm-i", 1L)), fx)
-        val p2 = (c > 1L && (c and (c - 1L)) == 0L)
-        val np2 = (divOk != null && !(p2 != null) && c > (if (pval != null) 8L else 1L))
+        val t0S8 = (pval != null && c == 8L && iv[4] == "lt" && b0.first == listOf("imm-i", 0L))
+        val lm1 = if (t0S8 != null) null else xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", listOf(lim, listOf("imm-i", 1L)), fx)
+        val p2 = (!(t0S8 != null) && c > 1L && (c and (c - 1L)) == 0L)
+        val np2 = (!(t0S8 != null) && divOk != null && !(p2 != null) && c > (if (pval != null) 8L else 1L))
         val rd = if (p2 != null || np2 != null) xaAirOptLoopSemit(lm1.second, "lv_rd", "i64", "l.sub", listOf(lm1.first, b0.first), fx) else lm1
         val rm = run {
             when {
@@ -2502,6 +2503,9 @@ fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, f
         }
         val xhi = run {
             when {
+                t0S8 != null -> {
+                    xaAirOptLoopSemit(s3, "lv_xh", "i64", "l.sub", listOf(lim, listOf("imm-i", 8L)), fx)
+                }
                 (p2 != null || np2 != null) -> {
                     xaAirOptLoopSemit(rm.second, "lv_xh", "i64", "l.sub", listOf(lm1.first, rm.first), fx)
                 }
@@ -4438,7 +4442,7 @@ fun xaAirOptLoopLsr(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
         return null
     } else {
         val dk = xaAirOptLoopDisp(lp, fx, emptyMap())
-        val b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
+        val b0 = xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(dk[3]), fx)
         val ir = xaAirOptLoopSrInits(cands, b0.first, lp, iv, fx, dk[2], b0.second, null)
         return xaAirOptLoopLsrApply(fn, fx, lp, cands, dk, ir)
     }

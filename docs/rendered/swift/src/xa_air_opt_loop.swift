@@ -2131,7 +2131,7 @@ func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ 
     let am = dk[2]
     let pval = iv[2]
     let c = iv[5]
-    let b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
+    let b0 = xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(dk[3]), fx)
     let ml = xaAirOptLoopMat(iv[4], lp, fx, am, b0.1, 0)
     let mt = ({
         if xaListLen(cks) >= 4 {
@@ -2161,9 +2161,10 @@ func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ 
         let s2 = xaAirOptLoopGood("l.gt", lc.0, lim, lc.1, fx)
         let dv = ((!(iv[15] != nil) || c == 1) ? (nil, s2) : xaAirOptLoopSemit(s2, "lv_dv", "i64", "l.and", [tc.0, ["imm-i", c - 1]], fx))
         let s3 = (dv.0 == nil ? dv.1 : xaAirOptLoopGood("l.eq", dv.0, ["imm-i", 0], dv.1, fx))
-        let lm1 = xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", [lim, ["imm-i", 1]], fx)
-        let p2 = (c > 1 && (c & (c - 1)) == 0)
-        let np2 = (divOk != nil && !(p2 != nil) && c > ((pval != nil ? 8 : 1)))
+        let t0S8 = (pval != nil && c == 8 && iv[4] == "lt" && b0.0 == ["imm-i", 0])
+        let lm1 = (t0S8 != nil ? nil : xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", [lim, ["imm-i", 1]], fx))
+        let p2 = (!(t0S8 != nil) && c > 1 && (c & (c - 1)) == 0)
+        let np2 = (!(t0S8 != nil) && divOk != nil && !(p2 != nil) && c > ((pval != nil ? 8 : 1)))
         let rd = ((p2 != nil || np2 != nil) ? xaAirOptLoopSemit(lm1.1, "lv_rd", "i64", "l.sub", [lm1.0, b0.0], fx) : lm1)
         let rm = ({
             if p2 != nil {
@@ -2175,7 +2176,9 @@ func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ 
             }
         }())
         let xhi = ({
-            if (p2 != nil || np2 != nil) {
+            if t0S8 != nil {
+                return xaAirOptLoopSemit(s3, "lv_xh", "i64", "l.sub", [lim, ["imm-i", 8]], fx)
+            } else if (p2 != nil || np2 != nil) {
                 return xaAirOptLoopSemit(rm.1, "lv_xh", "i64", "l.sub", [lm1.0, rm.0], fx)
             } else if pval != nil {
                 return xaAirOptLoopSemit(lm1.1, "lv_xh", "i64", "l.and", [lm1.0, ["imm-i", -8]], fx)
@@ -3902,7 +3905,7 @@ func xaAirOptLoopLsr(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
         return nil
     } else {
         let dk = xaAirOptLoopDisp(lp, fx, [:])
-        let b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
+        let b0 = xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(dk[3]), fx)
         let ir = xaAirOptLoopSrInits(cands, b0.0, lp, iv, fx, dk[2], b0.1, nil)
         return xaAirOptLoopLsrApply(fn, fx, lp, cands, dk, ir)
     }

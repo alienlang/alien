@@ -10114,8 +10114,91 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               int64_t{-8}
             )
           ),
-          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_alloc", al_sym("totb"))),
+          sexp(
+            al_sym("ap"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">="), al_sym("n"), int64_t{256}),
+                sexp(al_sym("!="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2})
+              ),
+              int64_t{1},
+              int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("p0"),
+            al_sym("i64"),
+            sexp(
+              al_sym("call"),
+              "rt_alloc",
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("!="), al_sym("ap"), int64_t{0}),
+                sexp(al_sym("+"), al_sym("totb"), int64_t{40}),
+                al_sym("totb")
+              )
+            )
+          ),
+          sexp(
+            al_sym("r32"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("!="), al_sym("ap"), int64_t{0}),
+                sexp(al_sym("=="), sexp(al_sym("and"), al_sym("p0"), int64_t{7}), int64_t{0})
+              ),
+              sexp(al_sym("and"), sexp(al_sym("+"), al_sym("p0"), int64_t{16}), int64_t{31}),
+              int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("pad"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("r32"), int64_t{0}),
+              int64_t{0},
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("r32"), int64_t{24}),
+                int64_t{40},
+                sexp(al_sym("-"), int64_t{32}, al_sym("r32"))
+              )
+            )
+          ),
+          sexp(
+            al_sym("tail"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), al_sym("ap"), int64_t{0}),
+              sexp(al_sym("-"), int64_t{40}, al_sym("pad")),
+              int64_t{0}
+            )
+          ),
+          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("+"), al_sym("p0"), al_sym("pad"))),
           sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), al_sym("pad"), int64_t{0}),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("fp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p0")))),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              al_sym("fp"),
+              int64_t{0},
+              sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("pad"), int64_t{8}), int64_t{248})
+            ),
+            sexp(al_sym("store"), al_sym("i64"), al_sym("fp"), int64_t{8}, int64_t{0})
+          )
         ),
         sexp(
           al_sym("store"),
@@ -10125,6 +10208,28 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("totb"), int64_t{8}), int64_t{248})
         ),
         sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("n")),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), al_sym("tail"), int64_t{0}),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("tp"),
+                al_sym("ptr"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("p"), al_sym("totb")))
+              )
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              al_sym("tp"),
+              int64_t{0},
+              sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("tail"), int64_t{8}), int64_t{248})
+            ),
+            sexp(al_sym("store"), al_sym("i64"), al_sym("tp"), int64_t{8}, int64_t{0})
+          )
+        ),
         sexp(
           al_sym("if"),
           sexp(al_sym(">"), al_sym("n"), int64_t{0}),
@@ -10217,14 +10322,45 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                       int64_t{-8}
                     )
                   ),
-                  sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("hp-get"))),
+                  sexp(al_sym("cur0"), al_sym("i64"), sexp(al_sym("hp-get"))),
                   sexp(al_sym("lim"), al_sym("i64"), sexp(al_sym("hl-get"))),
+                  sexp(
+                    al_sym("r32"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(
+                        al_sym("and"),
+                        sexp(al_sym(">="), al_sym("n"), int64_t{256}),
+                        sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cur0"), int64_t{7}), int64_t{0})
+                      ),
+                      sexp(al_sym("and"), sexp(al_sym("+"), al_sym("cur0"), int64_t{16}), int64_t{31}),
+                      int64_t{0}
+                    )
+                  ),
+                  sexp(
+                    al_sym("pad"),
+                    al_sym("i64"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("=="), al_sym("r32"), int64_t{0}),
+                      int64_t{0},
+                      sexp(
+                        al_sym("if"),
+                        sexp(al_sym("=="), al_sym("r32"), int64_t{24}),
+                        int64_t{40},
+                        sexp(al_sym("-"), int64_t{32}, al_sym("r32"))
+                      )
+                    )
+                  ),
+                  sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("+"), al_sym("cur0"), al_sym("pad"))),
                   sexp(al_sym("nxt"), al_sym("i64"), sexp(al_sym("+"), al_sym("cur"), al_sym("totb")))
                 ),
                 sexp(
                   al_sym("if"),
                   sexp(
                     al_sym("or"),
+                    sexp(al_sym("u<"), al_sym("cur"), al_sym("cur0")),
                     sexp(al_sym("u<"), al_sym("nxt"), al_sym("cur")),
                     sexp(al_sym("u>"), al_sym("nxt"), al_sym("lim"))
                   ),
@@ -10236,6 +10372,22 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   )
                 ),
                 sexp(al_sym("hp-set"), al_sym("nxt")),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("!="), al_sym("pad"), int64_t{0}),
+                  sexp(
+                    al_sym("let"),
+                    sexp(sexp(al_sym("fp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("cur0")))),
+                    sexp(
+                      al_sym("store"),
+                      al_sym("i64"),
+                      al_sym("fp"),
+                      int64_t{0},
+                      sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("pad"), int64_t{8}), int64_t{248})
+                    ),
+                    sexp(al_sym("store"), al_sym("i64"), al_sym("fp"), int64_t{8}, int64_t{0})
+                  )
+                ),
                 sexp(
                   al_sym("let"),
                   sexp(sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("cur")))),

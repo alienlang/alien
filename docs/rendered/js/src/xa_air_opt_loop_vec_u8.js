@@ -734,7 +734,7 @@ function xaAirOptLIdxFoldStorex(ins, args, addM) {
 /** Rewrites one block's indexed loads and stores without crossing any safepoint barrier. */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirOptLIdxInsts(insts, i, n, valtbl, addM, acc, chg) {
+function xaAirOptLIdxInsts(insts, i, n, valtbl, addM, sar3M, bsarM, acc, chg) {
   if ((i >= n)) {
     return cons((al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), chg);
   } else {
@@ -743,12 +743,29 @@ function xaAirOptLIdxInsts(insts, i, n, valtbl, addM, acc, chg) {
     const args = xaAirInstArgs(ins);
     const attrs = xaAirInstAttrs(ins);
     const dsts = xaAirInstDsts(ins);
-    const rw = ((al_len(addM) === 0n) ? null : (al_equal(op, "l.loadx") ? xaAirOptLIdxFoldLoadx(ins, args, addM) : (al_equal(op, "l.storex") ? xaAirOptLIdxFoldStorex(ins, args, addM) : null)));
+    const rw0 = ((al_len(addM) === 0n) ? null : (al_equal(op, "l.loadx") ? xaAirOptLIdxFoldLoadx(ins, args, addM) : (al_equal(op, "l.storex") ? xaAirOptLIdxFoldStorex(ins, args, addM) : null)));
+    const sr = (
+      ((rw0 === null) &&
+        (al_len(sar3M) > 0n) &&
+        (al_equal(op, "l.loadx") || al_equal(op, "l.storex")))
+        ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM)
+        : cons(null, bsarM)
+    );
+    const rw = ((rw0 === null) ? head(sr) : rw0);
+    const bsar1 = tail(sr);
     const ins1 = ((rw === null) ? ins : rw);
     const chg1 = (al_truthy(chg) ? chg : al_bool((!(rw === null))));
     const nacc = (al_truthy(chg) ? cons(ins1, acc) : ((!(rw === null)) ? cons(ins1, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-    const nadd = ((al_equal(op, "h.arena.exit") ||
-      (al_truthy(xaAirOptGvnBarrierP(op, attrs)) && (!(al_truthy(xaAirOptGvnStoreOnlyP(op, attrs)))))) ? new Map() : (((al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
+    const isBar = (
+      al_equal(op, "h.arena.exit")
+        ? true
+        : (
+          al_truthy(xaAirOptGvnBarrierP(op, attrs))
+            ? al_bool((!(al_truthy(xaAirOptGvnStoreOnlyP(op, attrs)))))
+            : null
+        )
+    );
+    const nadd = (al_truthy(isBar) ? new Map() : (((al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
       pairp(dsts) &&
       (tail(dsts) === null) &&
       al_equal(xaAirVDstType(head(dsts)), "i64")) ? (() => {
@@ -772,11 +789,23 @@ function xaAirOptLIdxInsts(insts, i, n, valtbl, addM, acc, chg) {
         const k = xaAirVOpArg1(nth(1n, args));
         return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k === 2n)) || al_bool((k === 3n)))));
       })())) ? mapPut(addM, xaAirVDstName(head(dsts)), [sym("shl"), xaAirVOpArg1(nth(0n, args)), xaAirVOpArg1(nth(1n, args))]) : addM)));
-    return xaAirOptLIdxInsts(insts, al_wrap((i + 1n)), n, valtbl, nadd, nacc, chg1);
+    const nsar3 = (al_truthy(isBar) ? new Map() : ((al_equal(op, "l.sar") &&
+      pairp(dsts) &&
+      (tail(dsts) === null) &&
+      al_equal(xaAirVDstType(head(dsts)), "i64")) ? (() => {
+      const se = xaAirOptLIdxSar3Entry(args, addM, valtbl);
+      if ((se === null)) {
+        return sar3M;
+      } else {
+        return mapPut(sar3M, xaAirVDstName(head(dsts)), se);
+      }
+    })() : sar3M));
+    const nbsar = (al_truthy(isBar) ? new Map() : bsar1);
+    return xaAirOptLIdxInsts(insts, al_wrap((i + 1n)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1);
   }
 }
 
-/** Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`. */
+/** Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`. */
 // local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
 function xaAirOptLIdxBlks(blocks, b, nb, valtbl, acc, chg) {
@@ -785,20 +814,22 @@ function xaAirOptLIdxBlks(blocks, b, nb, valtbl, acc, chg) {
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r = xaAirOptLIdxInsts(insts, 0n, al_len(insts), valtbl, new Map(), null, null);
+    const r0 = xaAirOptLIdxInsts(insts, 0n, al_len(insts), valtbl, new Map(), new Map(), new Map(), null, null);
+    const r1 = xaAirOptLSinkCmpSel(head(r0), 0n, al_len(head(r0)), null, null);
+    const bchg = al_or(tail(r0), () => tail(r1));
     const nblk = (
-      al_truthy(tail(r))
+      al_truthy(bchg)
         ? xaAirMkBlk(
           xaAirBlkId(blk),
           xaAirBlkName(blk),
           xaAirBlkParams(blk),
-          head(r),
+          head(r1),
           xaAirBlkTerm(blk),
           xaAirBlkAttrs(blk)
         )
         : blk
     );
-    return xaAirOptLIdxBlks(blocks, al_wrap((b + 1n)), nb, valtbl, cons(nblk, acc), (al_truthy(chg) ? chg : tail(r)));
+    return xaAirOptLIdxBlks(blocks, al_wrap((b + 1n)), nb, valtbl, cons(nblk, acc), (al_truthy(chg) ? chg : bchg));
   }
 }
 

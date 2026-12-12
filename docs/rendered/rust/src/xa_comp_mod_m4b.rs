@@ -2678,7 +2678,7 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let bclos = (if al_truthy(&(jit0)) { None } else { reverse(tail(b3)) });
         let jit_f = (if al_truthy(&(jit0)) { jit0 } else { xa_air_m4b_any_full_runtime_ref_p(bclos) });
         let cpos0 = head(csst);
-        let cpad = xa_align16_pad(cpos0);
+        let cpad = xa_align32_pad(cpos0);
         let cpos = al_wrap((cpos0 + cpad));
         let cacc = xa_push_nops(cpad, nth(2, csst));
         let packed = xa_par_pack_cacc(cacc, 0, None, None);

@@ -2667,7 +2667,7 @@ function xaAirM4bParFusedChunk(task) {
     const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
     const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
     const cpos0 = head(csst);
-    const cpad = xaAlign16Pad(cpos0);
+    const cpad = xaAlign32Pad(cpos0);
     const cpos = al_wrap((cpos0 + cpad));
     const cacc = xaPushNops(cpad, nth(2n, csst));
     const packed = xaParPackCacc(cacc, 0n, null, null);

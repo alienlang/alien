@@ -5674,7 +5674,7 @@ function xaBeX64PpRawLoop(xs, ltM, align32P, singleRetP, acc) {
       })()) &&
       pairp(r1) &&
       (head(head(r1)) === 0n) &&
-      al_truthy(xaBeX64PpTightLoopP(nth(1n, head(r1)), tail(r1), 18n)))) {
+      al_truthy(xaBeX64PpTightLoopP(nth(1n, head(r1)), tail(r1), 42n)))) {
       return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, cons([191n], acc));
     } else if (((op === 3n) &&
       (nth(1n, ins) === 5n) &&

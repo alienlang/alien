@@ -3354,8 +3354,15 @@ private fun xaAirPtwXferInsts(insts: Any?, i: Any?, n: Any?, st: Any?, cands: An
                         }
                     }
                     roFns.containsKey(cn) -> {
-                        val st1 = if (dst == null) st else xaAirPwfKill(st, dst)
-                        return xaAirPtwXferInsts(insts, i + 1L, n, st1, cands, roFns, retp)
+                        return xaAirPtwXferInsts(
+                            insts,
+                            i + 1L,
+                            n,
+                            xaAirPtwKillDsts(xaAirInstDsts(ins), st),
+                            cands,
+                            roFns,
+                            retp
+                        )
                     }
                     else -> {
                         return Pair(null, st)
@@ -5571,8 +5578,12 @@ private fun xaAirOptLPwfReopt(fn: Any?): Any? {
     if (nl > 5L && substring(nm, nl - 5L, nl) == "__pwf" && xaAirOptLoopEnabledP(fn) != null) {
         val f0 = xaAirOptLFnCore(xaAirOptBrSelectFn(fn))
         val f1 = xaAirOptLicmFn(f0)
-        val f2 = xaAirOptBwFn(xaAirOptLoopFn(f1))
-        return xaAirOptLO2Post(xaAirOptBrSelectFn(f2))
+        val f1b = if (f1 == f0) f1 else xaAirOptLicmFn(xaAirOptLFnCore(f1))
+        val f2 = xaAirOptBwFn(xaAirOptLoopFn(f1b))
+        val f3 = xaAirOptBrSelectFn(f2)
+        val f4a = if (f2 == f1b && f3 == f2) f3 else xaAirOptLFnCore(f3)
+        val f4 = if (f4a == f3) f3 else xaAirOptLicmFn(xaAirOptLFnCore(f4a))
+        return xaAirOptLO2Post(f4)
     } else {
         return fn
     }
@@ -5725,7 +5736,7 @@ fun xaAirOptLoopShortTripP(lim: Any?, iv: Any?, fx_2: Any?, c: Long, mt: Long): 
 // Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 fun xaAirPtwModPass(fns: Any?, modData: Any?): Any? {
     val allNames = xaAirPtwAllNames(fns, emptyMap())
-    val roFns = xaAirPwfRoFns(fns, emptyMap())
+    val roFns = xaAirPtwCollectLeafs(fns, xaAirPwfRoFns(fns, emptyMap()))
     val c0 = xaAirPtwCollect(fns, allNames, emptyMap())
     if (c0.size == 0L) {
         return fns

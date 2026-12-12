@@ -2372,7 +2372,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto ndata = xa_norm_insts(data_insts);
   const auto cp1 = xa_obj_x64_pass1(ncode, int64_t{0}, AlMap{}, nullptr);
   const auto text_sz0 = al_nth(int64_t{0}, cp1);
-  const auto rt_pad = xa_align16_pad(text_sz0);
+  const auto rt_pad = xa_align32_pad(text_sz0);
   const auto rt_base = al_fx_add(text_sz0, rt_pad);
   const auto text_sz = al_fx_add(rt_base, rt_pos);
   const auto shifted = xa_obj_x64_shift_sdefs(al_reverse(rt_sdefs), rt_base, al_nth(int64_t{1}, cp1), nullptr);

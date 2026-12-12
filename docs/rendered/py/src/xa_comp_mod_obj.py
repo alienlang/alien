@@ -1300,7 +1300,7 @@ def xa_obj_x64_emit_bundle_with_tmpl(code_insts, data_insts, bss_size, global_de
     ndata = xa_norm_insts(data_insts)
     cp1 = xa_obj_x64_pass1(ncode, 0, {}, None)
     text_sz0 = nth(0, cp1)
-    rt_pad = xa_align16_pad(text_sz0)
+    rt_pad = xa_align32_pad(text_sz0)
     rt_base = al_wrap((text_sz0 + rt_pad))
     text_sz = al_wrap((rt_base + rt_pos))
     shifted = xa_obj_x64_shift_sdefs(reverse(rt_sdefs), rt_base, nth(1, cp1), None)

@@ -647,7 +647,7 @@ private func xaAirOptLIdxFoldStorex(_ ins: Any?, _ args: Any?, _ addM: Any?) -> 
 }
 
 /// Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
-private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ addM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ addM: Any?, _ sar3M: Any?, _ bsarM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         return ((chg != nil ? xaAirListToVec(reverse(acc)) : insts), chg)
     } else {
@@ -656,7 +656,7 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
         let args = xaAirInstArgs(ins)
         let attrs = xaAirInstAttrs(ins)
         let dsts = xaAirInstDsts(ins)
-        let rw = ({
+        let rw0 = ({
             if Int64(addM.count) == 0 {
                 return nil
             } else if op == "l.loadx" {
@@ -667,6 +667,9 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 return nil
             }
         }())
+        let sr = ((rw0 == nil && Int64(sar3M.count) > 0 && (op == "l.loadx" || op == "l.storex")) ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM) : (nil, bsarM))
+        let rw = (rw0 == nil ? sr.0 : rw0)
+        let bsar1 = sr.1
         let ins1 = (rw == nil ? ins : rw)
         let chg1 = (chg != nil || rw != nil)
         let nacc = ({
@@ -678,9 +681,10 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 return nil
             }
         }())
+        let isBar = (op == "h.arena.exit" ||
+            (xaAirOptGvnBarrierP(op, attrs) != nil && !(xaAirOptGvnStoreOnlyP(op, attrs) != nil)))
         let nadd = ({
-            if (op == "h.arena.exit" ||
-                (xaAirOptGvnBarrierP(op, attrs) != nil && !(xaAirOptGvnStoreOnlyP(op, attrs) != nil))) {
+            if isBar != nil {
                 return [:]
             } else if ((op == "l.add" || op == "l.sub") &&
                 pairp(dsts) &&
@@ -711,25 +715,42 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 return addM
             }
         }())
-        return xaAirOptLIdxInsts(insts, i + 1, n, valtbl, nadd, nacc, chg1)
+        let nsar3 = ({
+            if isBar != nil {
+                return [:]
+            } else if (op == "l.sar" && pairp(dsts) && dsts.1 == nil && xaAirVDstType(dsts.0) == "i64") {
+                let se = xaAirOptLIdxSar3Entry(args, addM, valtbl)
+                if se == nil {
+                    return sar3M
+                } else {
+                    return sar3M.merging([xaAirVDstName(dsts.0): se]) { _, new in new }
+                }
+            } else {
+                return sar3M
+            }
+        }())
+        let nbsar = (isBar != nil ? [:] : bsar1)
+        return xaAirOptLIdxInsts(insts, i + 1, n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
     }
 }
 
-/// Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`.
+/// Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 private func xaAirOptLIdxBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if b >= nb {
         return ((chg != nil ? xaAirListToVec(reverse(acc)) : blocks), chg)
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        let r = xaAirOptLIdxInsts(insts, 0, Int64(insts.count), valtbl, [:], nil, nil)
+        let r0 = xaAirOptLIdxInsts(insts, 0, Int64(insts.count), valtbl, [:], [:], [:], nil, nil)
+        let r1 = xaAirOptLSinkCmpSel(r0.0, 0, Int64(r0.0.count), nil, nil)
+        let bchg = (r0.1 != nil || r1.1 != nil)
         let nblk = ({
-            if r.1 != nil {
+            if bchg != nil {
                 return xaAirMkBlk(
                     xaAirBlkId(blk),
                     xaAirBlkName(blk),
                     xaAirBlkParams(blk),
-                    r.0,
+                    r1.0,
                     xaAirBlkTerm(blk),
                     xaAirBlkAttrs(blk)
                 )
@@ -737,7 +758,7 @@ private func xaAirOptLIdxBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl
                 return blk
             }
         }())
-        return xaAirOptLIdxBlks(blocks, b + 1, nb, valtbl, (nblk, acc), (chg != nil || r.1 != nil))
+        return xaAirOptLIdxBlks(blocks, b + 1, nb, valtbl, (nblk, acc), (chg != nil || bchg != nil))
     }
 }
 

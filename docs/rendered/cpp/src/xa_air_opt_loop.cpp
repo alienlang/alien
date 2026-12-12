@@ -3443,7 +3443,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto am = al_at_c<2>(dk);
   const auto pval = al_at_c<2>(iv);
   const auto c = al_at_c<5>(iv);
-  const auto b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
+  const auto b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
   const auto ml = xa_air_opt_loop_mat(al_at_c<4>(iv), lp, fx, am, al_tail(b0), int64_t{0});
   const auto mt = [&]() -> AlVal {
     if (xa_list_len(cks) >= int64_t{4}) {
@@ -3530,19 +3530,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       }
     }();
-    const auto lm1 = xa_air_opt_loop_semit(
-      s3,
-      "lv_lm1",
-      "i64",
-      "l.sub",
-      al_list(lim, al_list(al_sym("imm-i"), int64_t{1})),
-      fx
-    );
-    const auto p2 = ((c > int64_t{1}) && ((c & al_fx_sub(c, int64_t{1})) == int64_t{0}));
-    const auto np2 = al_and(
-      div_ok,
+    const auto t0_s8 = al_and(
+      pval,
       [&]() -> AlVal {
-        return ((!al_truthy(p2)) && (c > (al_truthy(pval) ? int64_t{8} : int64_t{1})));
+        return ((c == int64_t{8}) &&
+          al_equal(al_at_c<4>(iv), "lt") &&
+          al_equal(al_head(b0), al_list(al_sym("imm-i"), int64_t{0})));
+      }
+    );
+    const auto lm1 = [&]() -> AlVal {
+      if (al_truthy(t0_s8)) {
+        return nullptr;
+      } else {
+        return xa_air_opt_loop_semit(
+          s3,
+          "lv_lm1",
+          "i64",
+          "l.sub",
+          al_list(lim, al_list(al_sym("imm-i"), int64_t{1})),
+          fx
+        );
+      }
+    }();
+    const auto p2 = ((!al_truthy(t0_s8)) && (c > int64_t{1}) && ((c & al_fx_sub(c, int64_t{1})) == int64_t{0}));
+    const auto np2 = al_and(
+      (!al_truthy(t0_s8)),
+      [&]() -> AlVal {
+        return al_and(
+          div_ok,
+          [&]() -> AlVal {
+            return ((!al_truthy(p2)) && (c > (al_truthy(pval) ? int64_t{8} : int64_t{1})));
+          }
+        );
       }
     );
     const auto rd = [&]() -> AlVal {
@@ -3583,7 +3602,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     }();
     const auto xhi = [&]() -> AlVal {
-      if (al_truthy(p2) || al_truthy(np2)) {
+      if (al_truthy(t0_s8)) {
+        return xa_air_opt_loop_semit(
+          s3,
+          "lv_xh",
+          "i64",
+          "l.sub",
+          al_list(lim, al_list(al_sym("imm-i"), int64_t{8})),
+          fx
+        );
+      } else if (al_truthy(p2) || al_truthy(np2)) {
         return xa_air_opt_loop_semit(
           al_tail(rm),
           "lv_xh",
@@ -5888,7 +5916,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto dk = xa_air_opt_loop_disp(lp, fx, AlMap{});
-    const auto b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
+    const auto b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
     const auto ir = xa_air_opt_loop_sr_inits(
       cands,
       al_head(b0),

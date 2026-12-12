@@ -308,7 +308,7 @@ func xaAcrCParCompileUserChunk(_ task: Any?) -> Any? {
     let sdefs = nth(2, res)
     let chunkMf = nth(3, res)
     let cpos0 = csst.0
-    let cpad = xaAlign16Pad(cpos0)
+    let cpad = xaAlign32Pad(cpos0)
     let cpos = cpos0 + cpad
     let cacc = xaAcrCNormCaccStrs(xaPushNops(cpad, nth(2, csst)), nil)
     let packed = xaParPackCacc(cacc, 0, nil, nil)
@@ -350,7 +350,7 @@ private func xaAcrCCompileUserFns(_ funcs: Any?, _ modData: Any?, _ fnLblMap: An
         let resVec = pmapVec(xaAcrCParCompileUserChunk, tasks)
         let mf1 = xaAcrCFoldChunkMf(resVec, 0, Int64(resVec.count), mf)
         let pos0 = sst.0
-        let pad0 = xaAlign16Pad(pos0)
+        let pad0 = xaAlign32Pad(pos0)
         let pos0a = pos0 + pad0
         let acc0a = xaPushNops(pad0, nth(2, sst))
         let merged = xaParMergeChunksOpts(
@@ -399,7 +399,7 @@ private func xaAcrCCompileOptFns(_ optFns: Any?, _ optData: Any?, _ mergedLbls: 
         let tasks = xaAirSplitChunksRr(optFns, nworkers, id0, 10000000, cmodw, mergedLbls, optDm, nil, nil)
         let resVec = pmapVec(xaAirParCompileChunk, tasks)
         let pos0 = sst2.0
-        let pad0 = xaAlign16Pad(pos0)
+        let pad0 = xaAlign32Pad(pos0)
         let pos0a = pos0 + pad0
         let acc0a = xaPushNops(pad0, nth(2, sst2))
         return xaParMergeChunksOpts(

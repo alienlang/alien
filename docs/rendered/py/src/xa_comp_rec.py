@@ -2616,8 +2616,7 @@ def xa_air_ptw_xfer_insts(insts, i, n, st, cands, ro_fns, retp):
                     st1 = (st if (dst is None) else (xa_air_pwf_kill(st, dst) if (rk is None) else map_put(st, dst, rk)))
                     return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
             elif (cn in ro_fns):
-                st1 = (st if (dst is None) else xa_air_pwf_kill(st, dst))
-                return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
+                return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), cands, ro_fns, retp)
             else:
                 return cons(None, st)
         elif (al_equal(op, "call.rt") and al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))):
@@ -4284,8 +4283,12 @@ def xa_air_opt_l_pwf_reopt(fn):
         al_truthy(xa_air_opt_loop_enabled_p(fn))):
         f0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(fn))
         f1 = xa_air_opt_licm_fn(f0)
-        f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1))
-        return xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(f2))
+        f1b = (f1 if al_eq(f1, f0) else xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f1)))
+        f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1b))
+        f3 = xa_air_opt_br_select_fn(f2)
+        f4a = (f3 if (al_eq(f2, f1b) and al_eq(f3, f2)) else xa_air_opt_l_fn_core(f3))
+        f4 = (f3 if al_eq(f4a, f3) else xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f4a)))
+        return xa_air_opt_l_o2_post(f4)
     else:
         return fn
 
@@ -4404,7 +4407,7 @@ def xa_air_opt_loop_short_trip_p(lim, iv, fx, c: int, mt: int):
 # Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 def xa_air_ptw_mod_pass(fns, mod_data):
     all_names = xa_air_ptw_all_names(fns, {})
-    ro_fns = xa_air_pwf_ro_fns(fns, {})
+    ro_fns = xa_air_ptw_collect_leafs(fns, xa_air_pwf_ro_fns(fns, {}))
     c0 = xa_air_ptw_collect(fns, all_names, {})
     if al_num_eq(al_len(c0), 0):
         return fns

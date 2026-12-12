@@ -1492,7 +1492,7 @@ function xaObjX64EmitBundleWithTmpl(codeInsts, dataInsts, bssSize, globalDefs, e
   const ndata = xaNormInsts(dataInsts);
   const cp1 = xaObjX64Pass1(ncode, 0n, new Map(), null);
   const textSz0 = nth(0n, cp1);
-  const rtPad = xaAlign16Pad(textSz0);
+  const rtPad = xaAlign32Pad(textSz0);
   const rtBase = al_wrap((textSz0 + rtPad));
   const textSz = al_wrap((rtBase + rtPos));
   const shifted = xaObjX64ShiftSdefs(reverse(rtSdefs), rtBase, nth(1n, cp1), null);

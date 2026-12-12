@@ -3039,8 +3039,7 @@ fn xa_air_ptw_xfer_insts(insts: Val, i: Val, n: Val, st: Val, cands: Val, ro_fns
                     xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
                 }
             } else if ro_fns.contains_key(cn) {
-                let st1 = (if dst.is_none() { st } else { xa_air_pwf_kill(st, dst) });
-                xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
+                xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), cands, ro_fns, retp)
             } else {
                 cons(None, st)
             }
@@ -5094,8 +5093,12 @@ fn xa_air_opt_l_pwf_reopt(fn_: Val) -> Val {
         al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) {
         let f0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(fn_));
         let f1 = xa_air_opt_licm_fn(f0);
-        let f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1));
-        xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(f2))
+        let f1b = (if al_eq(f1, f0) { f1 } else { xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f1)) });
+        let f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1b));
+        let f3 = xa_air_opt_br_select_fn(f2);
+        let f4a = (if (al_eq(f2, f1b) && al_eq(f3, f2)) { f3 } else { xa_air_opt_l_fn_core(f3) });
+        let f4 = (if al_eq(f4a, f3) { f3 } else { xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f4a)) });
+        xa_air_opt_l_o2_post(f4)
     } else {
         fn_
     }
@@ -5232,7 +5235,7 @@ pub fn xa_air_opt_loop_short_trip_p(lim: Val, iv: Val, fx: Val, c: i64, mt: i64)
 /// Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 pub fn xa_air_ptw_mod_pass(fns: Val, mod_data: Val) -> Val {
     let all_names = xa_air_ptw_all_names(fns, HashMap::new());
-    let ro_fns = xa_air_pwf_ro_fns(fns, HashMap::new());
+    let ro_fns = xa_air_ptw_collect_leafs(fns, xa_air_pwf_ro_fns(fns, HashMap::new()));
     let c0 = xa_air_ptw_collect(fns, all_names, HashMap::new());
     if (c0.len() == 0) {
         fns

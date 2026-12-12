@@ -3944,11 +3944,36 @@ xa_air_rt_w1d_pvec_part_18() ->
                 [
                     [bv, i8, [trunc, i8, [call, "rt_w1d_val_to_u8", init]]],
                     [totb, i64, ['and', ['+', ['+', 16, n], 7], -8]],
-                    [p, i64, [call, "rt_alloc", totb]],
+                    [ap, i64, ['if', ['and', ['>=', n, 256], ['!=', ['tc-load', sandbox], 2]], 1, 0]],
+                    [p0, i64, [call, "rt_alloc", ['if', ['!=', ap, 0], ['+', totb, 40], totb]]],
+                    [r32, i64, ['if', ['and', ['!=', ap, 0], ['==', ['and', p0, 7], 0]], ['and', ['+', p0, 16], 31], 0]],
+                    [pad, i64, ['if', ['==', r32, 0], 0, ['if', ['==', r32, 24], 40, ['-', 32, r32]]]],
+                    [tail, i64, ['if', ['!=', ap, 0], ['-', 40, pad], 0]],
+                    [p, i64, ['+', p0, pad]],
                     [pp, ptr, ['i64->ptr', p]]
+                ],
+                [
+                    'if',
+                    ['!=', pad, 0],
+                    [
+                        'let',
+                        [[fp, ptr, ['i64->ptr', p0]]],
+                        [store, i64, fp, 0, ['or', [shl, pad, 8], 248]],
+                        [store, i64, fp, 8, 0]
+                    ]
                 ],
                 [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
                 [store, i64, pp, 8, n],
+                [
+                    'if',
+                    ['!=', tail, 0],
+                    [
+                        'let',
+                        [[tp, ptr, ['i64->ptr', ['+', p, totb]]]],
+                        [store, i64, tp, 0, ['or', [shl, tail, 8], 248]],
+                        [store, i64, tp, 8, 0]
+                    ]
+                ],
                 [
                     'if',
                     ['>', n, 0],
@@ -3994,16 +4019,33 @@ xa_air_rt_w1d_pvec_part_18() ->
                                 'let*',
                                 [
                                     [totb, i64, ['and', ['+', ['+', 16, n], 7], -8]],
-                                    [cur, i64, ['hp-get']],
+                                    [cur0, i64, ['hp-get']],
                                     [lim, i64, ['hl-get']],
+                                    [
+                                        r32,
+                                        i64,
+                                        ['if', ['and', ['>=', n, 256], ['==', ['and', cur0, 7], 0]], ['and', ['+', cur0, 16], 31], 0]
+                                    ],
+                                    [pad, i64, ['if', ['==', r32, 0], 0, ['if', ['==', r32, 24], 40, ['-', 32, r32]]]],
+                                    [cur, i64, ['+', cur0, pad]],
                                     [nxt, i64, ['+', cur, totb]]
                                 ],
                                 [
                                     'if',
-                                    ['or', ['u<', nxt, cur], ['u>', nxt, lim]],
+                                    ['or', ['u<', cur, cur0], ['u<', nxt, cur], ['u>', nxt, lim]],
                                     [tailcall, "rt_w1d_u8_vec_make_slow", n, ['i64->val', wi]]
                                 ],
                                 ['hp-set', nxt],
+                                [
+                                    'if',
+                                    ['!=', pad, 0],
+                                    [
+                                        'let',
+                                        [[fp, ptr, ['i64->ptr', cur0]]],
+                                        [store, i64, fp, 0, ['or', [shl, pad, 8], 248]],
+                                        [store, i64, fp, 8, 0]
+                                    ]
+                                ],
                                 [
                                     'let',
                                     [[pp, ptr, ['i64->ptr', cur]]],

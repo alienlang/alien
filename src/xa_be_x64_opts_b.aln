@@ -2478,12 +2478,12 @@
         ((and (fx= op 34) (not (null (xa-be-x64-pp-try-shl-lea ins r1 acc lt-m))))
          (let ((m (xa-be-x64-pp-try-shl-lea ins r1 acc lt-m)))
            (xa-be-x64-pp-raw-loop (nth 2 m) lt-m align32-p single-ret-p (append (nth 0 m) (nth 1 m)))))
-        ;; (9) Upgrade `(51)` (`align16`) right before a tight call-free inner loop (<= 18 insns) to `(191)` (`align32`)
+        ;; (9) Upgrade `(51)` (`align16`) right before a tight call-free inner loop (<= 42 insns) to `(191)` (`align32`)
         ;; only after an unconditional transfer (never on a fall-through path, avoiding executed NOP padding).
         ((and align32-p (fx= op 51) (pairp acc)
               (let ((pop (car (car acc)))) (or (fx= pop 7) (fx= pop 8) (fx= pop 21) (fx= pop 75)))
               (pairp r1) (fx= (car (car r1)) 0)
-              (xa-be-x64-pp-tight-loop-p (nth 1 (car r1)) (cdr r1) 18))
+              (xa-be-x64-pp-tight-loop-p (nth 1 (car r1)) (cdr r1) 42))
          (xa-be-x64-pp-raw-loop r1 lt-m align32-p single-ret-p (cons '(191) acc)))
         ;; (10) Post-loop-duplication store-to-load forward on `[rbp+off]`: `(3 5 off s) (2 d 5 off)` -> `(3 5 off s) (1 d s)`
         ;; and `(142 5 off imm) (2 d 5 off)` -> `(142 5 off imm) (163 d d)` (when imm=0 and flags dead) or `(4 d imm)`.

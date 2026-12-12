@@ -2390,15 +2390,27 @@
 ;;; 6. LICM Helpers (Data-Address Hoisting, Alias Pressure, Non-Cold Size Bound)
 ;;; ============================================================================
 
-;; True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+;; True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+(def- xa-air-opt-licm-vec-kind-p (facts)
+  (cond
+    ((null facts) nil)
+    ((and (pairp (car facts)) (equal (car (car facts)) "kind") (pairp (cdr (car facts)))
+          (equal (nth 1 (car facts)) "vec"))
+     t)
+    (t (xa-air-opt-licm-vec-kind-p (cdr facts)))))
+
+;; True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 ;; never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 (def xa-air-opt-licm-dconst-p (ins)
   (let ((dsts (xa-air-inst-dsts ins))
-        (args (xa-air-inst-args ins)))
+        (args (xa-air-inst-args ins))
+        (facts (xa-air-inst-facts ins)))
     (and (pairp dsts) (equal (nth 1 (car dsts)) "val")
          (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "h.const")
          (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'imm-data)
-         (xa-air-opt-licm-str-kind-p (xa-air-inst-facts ins)))))
+         (or (xa-air-opt-licm-str-kind-p facts)
+             (xa-air-opt-licm-vec-kind-p facts)
+             (xa-air-opt-licm-pvec-kind-p facts)))))
 
 ;; True when `ins` is a static lookup-table string (`(attr slen N)` with `N >= 128`) worth hoisting past cold safepoints.
 (def- xa-air-opt-licm-lut-str-p (ins)

@@ -1667,7 +1667,7 @@ xa_obj_x64_emit_bundle_with_tmpl(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtS
     Ndata = xa_norm_insts(DataInsts),
     Cp1 = xa_obj_x64_pass1(Ncode, 0, #{}, nil),
     TextSz0 = al_nth(0, Cp1),
-    RtPad = xa_align16_pad(TextSz0),
+    RtPad = xa_align32_pad(TextSz0),
     RtBase = al_wrap((TextSz0 + RtPad)),
     TextSz = al_wrap((RtBase + RtPos)),
     Shifted = xa_obj_x64_shift_sdefs(lists:reverse(RtSdefs), RtBase, al_nth(1, Cp1), nil),

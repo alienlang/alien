@@ -1533,39 +1533,21 @@ private fun xaR4xVptestYy(acc: Any?, a: Any?, b: Any?): Any? {
 }
 
 // Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
-// Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
-// final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+// Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
+// aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
 private fun xaR4xEqBytesAvxValIr(): Any? {
     val a0 = xaAsm(
         null,
         align16(),
         label("rt_w1x_eq_bytes_avx_val"),
-        movRr(8L, 7L),
-        addRr(8L, 2L),
-        subRi(8L, 32L),
-        movRr(9L, 6L),
-        addRr(9L, 2L),
-        subRi(9L, 32L),
-        vmovdquYm(1L, 7L, 0L)
-    )
-    val a1 = xaAsm(
-        xaR4xVptestYy(xaCrcxVpxorYm(a0, 1L, 1L, 6L, 0L), 1L, 1L),
-        jcc("ne", 5L),
-        movRr(1L, 7L),
-        andRi(1L, 31L),
-        movRi(10L, 32L),
-        subRr(10L, 1L),
-        addRr(7L, 10L),
-        addRr(6L, 10L),
-        subRr(2L, 10L),
+        testRi(7L, 31L),
+        jcc("ne", 9L),
         cmpRi(2L, 256L),
-        jcc("b", 3L),
+        jcc("b", 9L),
         addRi(7L, 128L),
-        addRi(6L, 128L),
-        align16(),
-        label(1L),
-        vmovdquYm(1L, 7L, -128L)
+        addRi(6L, 128L)
     )
+    val a1 = xaAsm(Pair(listOf(191L), a0), label(1L), vmovdquYm(1L, 7L, -128L))
     val a2 = xaAsm(xaCrcxVpxorYm(a1, 1L, 1L, 6L, -128L), vmovdquYm(2L, 7L, -96L))
     val a3 = xaAsm(xaCrcxVpxorYm(a2, 2L, 2L, 6L, -96L), vporYyy(1L, 1L, 2L), vmovdquYm(2L, 7L, -64L))
     val a4 = xaAsm(xaCrcxVpxorYm(a3, 2L, 2L, 6L, -64L), vmovdquYm(3L, 7L, -32L))
@@ -1578,7 +1560,7 @@ private fun xaR4xEqBytesAvxValIr(): Any? {
     val a6 = xaAsm(xaCrcxVpxorYm(a5, 2L, 2L, 6L, 0L), vmovdquYm(3L, 7L, 32L))
     val a7 = xaAsm(xaCrcxVpxorYm(a6, 3L, 3L, 6L, 32L), vporYyy(2L, 2L, 3L), vmovdquYm(3L, 7L, 64L))
     val a8 = xaAsm(xaCrcxVpxorYm(a7, 3L, 3L, 6L, 64L), vmovdquYm(4L, 7L, 96L))
-    val a9 = xaAsm(
+    val a9a = xaAsm(
         xaR4xVptestYy(
             xaAsm(
                 xaCrcxVpxorYm(a8, 4L, 4L, 6L, 96L),
@@ -1595,20 +1577,74 @@ private fun xaR4xEqBytesAvxValIr(): Any? {
         subRi(2L, 256L),
         cmpRi(2L, 256L),
         jcc("ae", 1L),
+        testRr(2L, 2L),
+        jcc("e", 6L),
         subRi(7L, 128L),
         subRi(6L, 128L),
+        jmp(3L),
+        label(9L),
+        vmovdquYm(1L, 7L, 0L)
+    )
+    val a9 = xaAsm(
+        xaR4xVptestYy(xaCrcxVpxorYm(a9a, 1L, 1L, 6L, 0L), 1L, 1L),
+        jcc("ne", 5L),
+        movRr(1L, 7L),
+        andRi(1L, 31L),
+        movRi(10L, 32L),
+        subRr(10L, 1L),
+        addRr(7L, 10L),
+        addRr(6L, 10L),
+        subRr(2L, 10L),
+        cmpRi(2L, 256L),
+        jcc("b", 3L),
+        addRi(7L, 128L),
+        addRi(6L, 128L),
+        jmp(1L),
         label(3L),
+        movRr(8L, 7L),
+        addRr(8L, 2L),
+        subRi(8L, 32L),
+        movRr(9L, 6L),
+        addRr(9L, 2L),
+        subRi(9L, 32L),
+        cmpRi(2L, 128L),
+        jcc("b", 7L),
+        vmovdquYm(1L, 7L, 0L)
+    )
+    val a10 = xaAsm(xaCrcxVpxorYm(a9, 1L, 1L, 6L, 0L), vmovdquYm(2L, 7L, 32L))
+    val a11 = xaAsm(xaCrcxVpxorYm(a10, 2L, 2L, 6L, 32L), vporYyy(1L, 1L, 2L), vmovdquYm(2L, 7L, 64L))
+    val a12 = xaAsm(xaCrcxVpxorYm(a11, 2L, 2L, 6L, 64L), vmovdquYm(3L, 7L, 96L))
+    val a13 = xaAsm(
+        xaR4xVptestYy(
+            xaAsm(xaCrcxVpxorYm(a12, 3L, 3L, 6L, 96L), vporYyy(2L, 2L, 3L), vporYyy(1L, 1L, 2L)),
+            1L,
+            1L
+        ),
+        jcc("ne", 5L),
+        addRi(7L, 128L),
+        addRi(6L, 128L),
+        subRi(2L, 128L),
+        label(7L),
+        cmpRi(2L, 64L),
+        jcc("b", 8L),
+        vmovdquYm(1L, 7L, 0L)
+    )
+    val a14 = xaAsm(xaCrcxVpxorYm(a13, 1L, 1L, 6L, 0L), vmovdquYm(2L, 7L, 32L))
+    val a15 = xaAsm(
+        xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a14, 2L, 2L, 6L, 32L), vporYyy(1L, 1L, 2L)), 1L, 1L),
+        jcc("ne", 5L),
+        addRi(7L, 64L),
+        addRi(6L, 64L),
+        subRi(2L, 64L),
+        label(8L),
         cmpRi(2L, 32L),
         jcc("b", 4L),
         vmovdquYm(1L, 7L, 0L)
     )
     val aa = xaAsm(
-        xaR4xVptestYy(xaCrcxVpxorYm(a9, 1L, 1L, 6L, 0L), 1L, 1L),
+        xaR4xVptestYy(xaCrcxVpxorYm(a15, 1L, 1L, 6L, 0L), 1L, 1L),
         jcc("ne", 5L),
-        addRi(7L, 32L),
-        addRi(6L, 32L),
         subRi(2L, 32L),
-        jmp(3L),
         label(4L),
         testRr(2L, 2L),
         jcc("e", 6L),

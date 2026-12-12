@@ -4036,8 +4036,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return xa_air_ptw_xfer_insts(insts, al_fx_add(i, int64_t{1}), n, st1, cands, ro_fns, retp);
         }
       } else if (al_has(ro_fns, cn)) {
-        const auto st1 = al_if(al_is_null(dst), [&]() { return st; }, [&]() { return xa_air_pwf_kill(st, dst); });
-        return xa_air_ptw_xfer_insts(insts, al_fx_add(i, int64_t{1}), n, st1, cands, ro_fns, retp);
+        return xa_air_ptw_xfer_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st),
+          cands,
+          ro_fns,
+          retp
+        );
       } else {
         return al_cons(nullptr, st);
       }
@@ -6655,8 +6662,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_air_opt_loop_enabled_p(fn))) {
     const auto f0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(fn));
     const auto f1 = xa_air_opt_licm_fn(f0);
-    const auto f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1));
-    return xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(f2));
+    const auto f1b = al_if(al_eq(f1, f0), [&]() { return f1; }, [&]() { return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f1)); });
+    const auto f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1b));
+    const auto f3 = xa_air_opt_br_select_fn(f2);
+    const auto f4a = al_if((al_eq(f2, f1b) && al_eq(f3, f2)), [&]() { return f3; }, [&]() { return xa_air_opt_l_fn_core(f3); });
+    const auto f4 = al_if(al_eq(f4a, f3), [&]() { return f3; }, [&]() { return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f4a)); });
+    return xa_air_opt_l_o2_post(f4);
   } else {
     return fn;
   }
@@ -6811,7 +6822,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 [[nodiscard]] AlVal xa_air_ptw_mod_pass(auto fns, [[maybe_unused]] auto mod_data) {
   const auto all_names = xa_air_ptw_all_names(fns, AlMap{});
-  const auto ro_fns = xa_air_pwf_ro_fns(fns, AlMap{});
+  const auto ro_fns = xa_air_ptw_collect_leafs(fns, xa_air_pwf_ro_fns(fns, AlMap{}));
   const auto c0 = xa_air_ptw_collect(fns, all_names, AlMap{});
   if (al_len(c0) == int64_t{0}) {
     return fns;

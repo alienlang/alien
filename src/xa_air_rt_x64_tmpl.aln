@@ -270,10 +270,11 @@
     ((xa-air-m4b-tmpl-align-op-p (car (car ir))) t)
     (t (xa-air-m4b-tmpl-align-p (cdr ir)))))
 
-;; Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
+;; Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
+;; aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
 (def xa-air-m4b-tmpl-align (sst)
   (let* ((pos (car sst))
-         (pad (xa-align16-pad pos)))
+         (pad (xa-align32-pad pos)))
     (if (fx= pad 0)
       sst
       (list (fx+ pos pad) (nth 1 sst) (xa-push-nops-raw pad (nth 2 sst))))))
