@@ -123,10 +123,10 @@
 
 ;; Parse --android-api into an integer in 26..36, or return -1 when invalid.
 (def- parse-api ((raw str)) -> i64
-  (if (not (s/digits-p raw))
+  (if (or (not (s/digits-p raw)) (fx> (len raw) 15))
     -1
     (let ((n (s/parse-uint raw)))
-      (if (and (fx>= n 26) (fx<= n 36)) n -1))))
+      (if (and (fixnump n) (fx>= n 26) (fx<= n 36)) n -1))))
 
 ;; ---- CLI Argument Parsing ----
 
