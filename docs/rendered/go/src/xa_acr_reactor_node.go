@@ -742,9 +742,9 @@ func xaAcrReactorNodeDialRoutines() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
 			[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("fd"), 0},
 			[]any{alSym("sys-void"), alSym("shutdown"), alSym("fd"), 2},
+			[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
 		},
 	}
 }
@@ -2627,8 +2627,8 @@ func xaAcrReactorNodeWatchRoutines() any {
 									},
 									[]any{
 										alSym("progn"),
-										[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
 										[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("my_fd"), 0},
+										[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
 									},
 								},
 								[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
@@ -3517,6 +3517,15 @@ func xaAcrReactorNodeConnectPthreadForms() any {
 							},
 							[]any{alSym("new_gen"), alSym("i64"), []any{alSym("+"), alSym("old_gen"), 1}},
 						},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">="), alSym("old_fd"), 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0},
+								[]any{alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2},
+							},
+						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 0, alSym("fd")},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 8, alSym("peer")},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 24, alSym("ni")},
@@ -3536,88 +3545,45 @@ func xaAcrReactorNodeConnectPthreadForms() any {
 						},
 						[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, alSym("fd")},
 						[]any{
-							alSym("if"),
-							[]any{alSym(">="), alSym("old_fd"), 0},
+							alSym("let"),
 							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0},
-								[]any{alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2},
-							},
-						},
-						[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
-						[]any{
-							alSym("if"),
-							[]any{alSym(">="), alSym("old_fd"), 0},
-							[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("<"),
 								[]any{
-									alSym("call"),
-									"rt_pal_thread_spawn_tc",
-									[]any{alSym("sym-addr"), "rt_acr_peer_watch_loop"},
-									alSym("ctx"),
-									alSym("tc"),
-									alSym("tid_out"),
-								},
-								0,
-							},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("now2"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
+									alSym("sres"),
+									alSym("i64"),
 									[]any{
-										alSym("if"),
-										[]any{
-											alSym("and"),
-											[]any{alSym(">="), alSym("now2"), 0},
-											[]any{
-												alSym("=="),
-												[]any{
-													alSym("call"),
-													"rt_acr_node_lock_peer",
-													alSym("peer"),
-													[]any{alSym("+"), alSym("now2"), 2000000000},
-												},
-												0,
-											},
-										},
-										[]any{
-											alSym("progn"),
-											[]any{
-												alSym("if"),
-												[]any{
-													alSym("and"),
-													[]any{
-														alSym("=="),
-														[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8},
-														alSym("fd"),
-													},
-													[]any{
-														alSym("=="),
-														[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 32},
-														alSym("new_gen"),
-													},
-												},
-												[]any{
-													alSym("progn"),
-													[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
-													[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("fd"), 0},
-												},
-											},
-											[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
-										},
+										alSym("call"),
+										"rt_pal_thread_spawn_tc",
+										[]any{alSym("sym-addr"), "rt_acr_peer_watch_loop"},
+										alSym("ctx"),
+										alSym("tc"),
+										alSym("tid_out"),
 									},
 								},
-								[]any{alSym("call-void"), "rt_acr_conn_release", alSym("ctx")},
-								[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
-								[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
-								[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("new_gen")},
-								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_clone_err"}},
-								[]any{alSym("ret"), []any{nil}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("sres"), 0},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
+									[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
+									[]any{
+										alSym("if"),
+										[]any{alSym(">="), alSym("old_fd"), 0},
+										[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
+									},
+									[]any{alSym("call-void"), "rt_acr_conn_release", alSym("ctx")},
+									[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
+									[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
+									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_clone_err"}},
+									[]any{alSym("ret"), []any{nil}},
+								},
+							},
+							[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
+							[]any{
+								alSym("if"),
+								[]any{alSym(">="), alSym("old_fd"), 0},
+								[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
 							},
 						},
 					},
@@ -3707,6 +3673,15 @@ func xaAcrReactorNodeConnectPthreadForms() any {
 							},
 							[]any{alSym("new_gen"), alSym("i64"), []any{alSym("+"), alSym("old_gen"), 1}},
 						},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">="), alSym("old_fd"), 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0},
+								[]any{alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2},
+							},
+						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 0, alSym("fd")},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 8, alSym("peer")},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ctx")}, 24, alSym("ni")},
@@ -3726,88 +3701,45 @@ func xaAcrReactorNodeConnectPthreadForms() any {
 						},
 						[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, alSym("fd")},
 						[]any{
-							alSym("if"),
-							[]any{alSym(">="), alSym("old_fd"), 0},
+							alSym("let"),
 							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0},
-								[]any{alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2},
-							},
-						},
-						[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
-						[]any{
-							alSym("if"),
-							[]any{alSym(">="), alSym("old_fd"), 0},
-							[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("<"),
 								[]any{
-									alSym("call"),
-									"rt_pal_thread_spawn_tc",
-									[]any{alSym("sym-addr"), "rt_acr_peer_watch_loop"},
-									alSym("ctx"),
-									alSym("tc"),
-									alSym("tid_out"),
-								},
-								0,
-							},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("now2"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
+									alSym("sres"),
+									alSym("i64"),
 									[]any{
-										alSym("if"),
-										[]any{
-											alSym("and"),
-											[]any{alSym(">="), alSym("now2"), 0},
-											[]any{
-												alSym("=="),
-												[]any{
-													alSym("call"),
-													"rt_acr_node_lock_peer",
-													alSym("peer"),
-													[]any{alSym("+"), alSym("now2"), 2000000000},
-												},
-												0,
-											},
-										},
-										[]any{
-											alSym("progn"),
-											[]any{
-												alSym("if"),
-												[]any{
-													alSym("and"),
-													[]any{
-														alSym("=="),
-														[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8},
-														alSym("fd"),
-													},
-													[]any{
-														alSym("=="),
-														[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 32},
-														alSym("new_gen"),
-													},
-												},
-												[]any{
-													alSym("progn"),
-													[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
-													[]any{alSym("call-void"), "rt_acr_reactor_del_fd", alSym("fd"), 0},
-												},
-											},
-											[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
-										},
+										alSym("call"),
+										"rt_pal_thread_spawn_tc",
+										[]any{alSym("sym-addr"), "rt_acr_peer_watch_loop"},
+										alSym("ctx"),
+										alSym("tc"),
+										alSym("tid_out"),
 									},
 								},
-								[]any{alSym("call-void"), "rt_acr_conn_release", alSym("ctx")},
-								[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
-								[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
-								[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("new_gen")},
-								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_clone_err"}},
-								[]any{alSym("ret"), []any{nil}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("sres"), 0},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("peer")}, 8, -1},
+									[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
+									[]any{
+										alSym("if"),
+										[]any{alSym(">="), alSym("old_fd"), 0},
+										[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
+									},
+									[]any{alSym("call-void"), "rt_acr_conn_release", alSym("ctx")},
+									[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
+									[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
+									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_clone_err"}},
+									[]any{alSym("ret"), []any{nil}},
+								},
+							},
+							[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("peer"), 16}},
+							[]any{
+								alSym("if"),
+								[]any{alSym(">="), alSym("old_fd"), 0},
+								[]any{alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen")},
 							},
 						},
 					},
@@ -3821,7 +3753,7 @@ func xaAcrReactorNodeConnectPthreadForms() any {
 // Emit node-connect.
 // local
 func xaAcrReactorNodeConnectRoutines() any {
-	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_node_connect", alList(alList(alSym("node_id"), alSym("val")), alList(alSym("host"), alSym("val")), alList(alSym("port"), alSym("val"))), alSym("->"), alList(alSym("val")), alList(alSym("call-void"), "rt_w1s_chk_cap", 8), alList(alSym("let"), alList(alList(alSym("wn"), alSym("i64"), alList(alSym("val->i64"), alSym("node_id"))), alList(alSym("wh"), alSym("i64"), alList(alSym("val->i64"), alSym("host"))), alList(alSym("wp"), alSym("i64"), alList(alSym("val->i64"), alSym("port")))), alList(alSym("if"), alList(alSym("or"), alList(alSym("!="), alList(alSym("and"), alSym("wn"), 7), 0), alList(alSym("!="), alList(alSym("and"), alSym("wp"), 7), 0)), alList(alSym("progn"), alList(alSym("call-void"), "rt_err_not_num"), alList(alSym("ret"), alList(nil)))), alList(alSym("if"), alList(alSym("!="), alList(alSym("and"), alSym("wh"), 7), 2), alList(alSym("progn"), alList(alSym("call-void"), "rt_err_not_str"), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("ni"), alSym("i64"), alList(alSym("sar"), alSym("wn"), 3)), alList(alSym("pi"), alSym("i64"), alList(alSym("sar"), alSym("wp"), 3))), alList(alSym("if"), alList(alSym("or"), alList(alSym("=="), alSym("ni"), 0), alList(alSym("=="), alSym("ni"), 4294967295)), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_id0")), alList(alSym("ret"), alList(nil)))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("ni"), 0), alList(alSym("u>"), alSym("ni"), 4294967295), alList(alSym("<"), alSym("pi"), 1), alList(alSym(">"), alSym("pi"), 65535)), alList(alSym("progn"), alList(alSym("call-void"), "rt_prim_oob"), alList(alSym("ret"), alList(nil)))), alList(alSym("let-mv"), alList(alList(alSym("ck_p"), alSym("i64")), alList(alSym("ck_l"), alSym("i64"))), alList(alSym("call"), "rt_w2p_cookie_get"), alList(alSym("if"), alList(alSym("=="), alSym("ck_p"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_cookie")), alList(alSym("ret"), alList(nil))))), alList(alSym("call-void"), "rt_w2p_enter_multicore"), alList(alSym("call-void"), "rt_acr_ensure_sched"), alList(alSym("call-void"), "rt_acr_reactor_ensure"), alList(alSym("let*"), alList(alList(alSym("ho"), alSym("i64"), alList(alSym("-"), alList(alSym("val->i64"), alSym("host")), 2)), alList(alSym("hlen"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ho")), 8)), alList(alSym("ip"), alSym("i64"), alList(alSym("call"), "rt_w2p_parse_ipv4", alList(alSym("+"), alSym("ho"), 16), alSym("hlen")))), alList(alSym("if"), alList(alSym("<"), alSym("ip"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_host")), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("fd"), alSym("i64"), alList(alSym("sys"), alSym("socket"), 2, 526337, 0))), alList(alSym("if"), alList(alSym("<"), alSym("fd"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_net_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("hrc"), alSym("i64"), alList(alSym("call"), "rt_acr_node_dial", alSym("fd"), alSym("ip"), alSym("pi")))), alList(alSym("if"), alList(alSym("!="), alSym("hrc"), 1), alList(alSym("progn"), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("let"), alList(alList(alSym("emsg"), alSym("val"), alList(alSym("data"), "acr_d_node_msg_auth"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 2), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_cap"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 3), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_to"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 4), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_sh"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 5), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_rst"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 6), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_conn"))), alList(alSym("call-void"), "rt_fatal_str", alSym("emsg"))), alList(alSym("ret"), alList(nil))))), alList(alSym("let"), alList(alList(alSym("peer"), alSym("i64"), alList(alSym("call"), "rt_acr_node_peer_get", alSym("ni")))), alList(alSym("if"), alList(alSym("=="), alSym("peer"), 0), alList(alSym("progn"), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_gc_oom"), alList(alSym("ret"), alList(nil)))), alList(alSym("call-void"), "rt_w2p_reap_dead_threads"), alList(alSym("impl"), alUnquoteSplice(xaAcrReactorNodeConnectPthreadForms()), alList(alSym("portable"), alList(alSym("let"), alList(alList(alSym("ctx"), alSym("i64"), alList(alSym("call"), "rt_acr_conn_alloc")), alList(alSym("stk"), alSym("i64"), alList(alSym("sys"), alSym("mmap"), 0, 524288, 3, 34, -1, 0))), alList(alSym("if"), alList(alSym("or"), alList(alSym("=="), alSym("ctx"), 0), alList(alSym("<="), alSym("stk"), 0), alList(alSym("u>"), alSym("stk"), -4096)), alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alSym("ctx"), 0), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx"))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("stk"), 0), alList(alSym("u<="), alSym("stk"), -4096)), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288)), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("sys-void"), alSym("mprotect"), alSym("stk"), 4096, 0), alList(alSym("let"), alList(alList(alSym("tc"), alSym("i64"), alList(alSym("call"), "rt_w2p_alloc_thread_tc", 0, 3, 0, alList(alSym("+"), alSym("stk"), 65536), 0, 0, 0))), alList(alSym("if"), alList(alSym("=="), alSym("tc"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tc")), 584, alSym("stk")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tc")), 592, 524288), alList(alSym("let"), alList(alList(alSym("now"), alSym("i64"), alList(alSym("call"), "rt_acr_now_ns"))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("now"), 0), alList(alSym("!="), alList(alSym("call"), "rt_acr_node_lock_peer", alSym("peer"), alList(alSym("+"), alSym("now"), 10000000000)), 0)), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_net_err")), alList(alSym("ret"), alList(nil))))), alList(alSym("let*"), alList(alList(alSym("old_fd"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8)), alList(alSym("old_gen"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 32)), alList(alSym("new_gen"), alSym("i64"), alList(alSym("+"), alSym("old_gen"), 1))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 0, alSym("fd")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 8, alSym("peer")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 24, alSym("ni")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 32, alSym("new_gen")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 32, alSym("new_gen")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8, alSym("fd")), alList(alSym("if"), alList(alSym(">="), alSym("old_fd"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0), alList(alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2))), alList(alSym("call-void"), "rt_spin_unlock", alList(alSym("+"), alSym("peer"), 16)), alList(alSym("if"), alList(alSym(">="), alSym("old_fd"), 0), alList(alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen"))), alList(alSym("let"), alList(alList(alSym("tid"), alSym("i64"), alList(alSym("call"), "rt_clone_thread", alList(alSym("sym-addr"), "rt_acr_peer_watch_loop"), alSym("ctx"), alList(alSym("+"), alSym("stk"), 524272), alSym("tc")))), alList(alSym("if"), alList(alSym("<"), alSym("tid"), 0), alList(alSym("progn"), alList(alSym("let"), alList(alList(alSym("now2"), alSym("i64"), alList(alSym("call"), "rt_acr_now_ns"))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">="), alSym("now2"), 0), alList(alSym("=="), alList(alSym("call"), "rt_acr_node_lock_peer", alSym("peer"), alList(alSym("+"), alSym("now2"), 2000000000)), 0)), alList(alSym("progn"), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8), alSym("fd")), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 32), alSym("new_gen"))), alList(alSym("progn"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8, -1), alList(alSym("call-void"), "rt_acr_reactor_del_fd", alSym("fd"), 0))), alList(alSym("call-void"), "rt_spin_unlock", alList(alSym("+"), alSym("peer"), 16))))), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("new_gen")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))))), alList(alSym("ret"), alList(alSym("true")))))))))))))))
+	return alQuasiquote(alList(alList(alSym("routine"), "rt_acr_node_connect", alList(alList(alSym("node_id"), alSym("val")), alList(alSym("host"), alSym("val")), alList(alSym("port"), alSym("val"))), alSym("->"), alList(alSym("val")), alList(alSym("call-void"), "rt_w1s_chk_cap", 8), alList(alSym("let"), alList(alList(alSym("wn"), alSym("i64"), alList(alSym("val->i64"), alSym("node_id"))), alList(alSym("wh"), alSym("i64"), alList(alSym("val->i64"), alSym("host"))), alList(alSym("wp"), alSym("i64"), alList(alSym("val->i64"), alSym("port")))), alList(alSym("if"), alList(alSym("or"), alList(alSym("!="), alList(alSym("and"), alSym("wn"), 7), 0), alList(alSym("!="), alList(alSym("and"), alSym("wp"), 7), 0)), alList(alSym("progn"), alList(alSym("call-void"), "rt_err_not_num"), alList(alSym("ret"), alList(nil)))), alList(alSym("if"), alList(alSym("!="), alList(alSym("and"), alSym("wh"), 7), 2), alList(alSym("progn"), alList(alSym("call-void"), "rt_err_not_str"), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("ni"), alSym("i64"), alList(alSym("sar"), alSym("wn"), 3)), alList(alSym("pi"), alSym("i64"), alList(alSym("sar"), alSym("wp"), 3))), alList(alSym("if"), alList(alSym("or"), alList(alSym("=="), alSym("ni"), 0), alList(alSym("=="), alSym("ni"), 4294967295)), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_id0")), alList(alSym("ret"), alList(nil)))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("ni"), 0), alList(alSym("u>"), alSym("ni"), 4294967295), alList(alSym("<"), alSym("pi"), 1), alList(alSym(">"), alSym("pi"), 65535)), alList(alSym("progn"), alList(alSym("call-void"), "rt_prim_oob"), alList(alSym("ret"), alList(nil)))), alList(alSym("let-mv"), alList(alList(alSym("ck_p"), alSym("i64")), alList(alSym("ck_l"), alSym("i64"))), alList(alSym("call"), "rt_w2p_cookie_get"), alList(alSym("if"), alList(alSym("=="), alSym("ck_p"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_cookie")), alList(alSym("ret"), alList(nil))))), alList(alSym("call-void"), "rt_w2p_enter_multicore"), alList(alSym("call-void"), "rt_acr_ensure_sched"), alList(alSym("call-void"), "rt_acr_reactor_ensure"), alList(alSym("let*"), alList(alList(alSym("ho"), alSym("i64"), alList(alSym("-"), alList(alSym("val->i64"), alSym("host")), 2)), alList(alSym("hlen"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ho")), 8)), alList(alSym("ip"), alSym("i64"), alList(alSym("call"), "rt_w2p_parse_ipv4", alList(alSym("+"), alSym("ho"), 16), alSym("hlen")))), alList(alSym("if"), alList(alSym("<"), alSym("ip"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_host")), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("fd"), alSym("i64"), alList(alSym("sys"), alSym("socket"), 2, 526337, 0))), alList(alSym("if"), alList(alSym("<"), alSym("fd"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_net_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("let"), alList(alList(alSym("hrc"), alSym("i64"), alList(alSym("call"), "rt_acr_node_dial", alSym("fd"), alSym("ip"), alSym("pi")))), alList(alSym("call-void"), "rt_acr_reactor_del_fd", alSym("fd"), 0), alList(alSym("if"), alList(alSym("!="), alSym("hrc"), 1), alList(alSym("progn"), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("let"), alList(alList(alSym("emsg"), alSym("val"), alList(alSym("data"), "acr_d_node_msg_auth"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 2), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_cap"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 3), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_to"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 4), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_sh"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 5), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_rst"))), alList(alSym("if"), alList(alSym("=="), alSym("hrc"), 6), alList(alSym("set!"), alSym("emsg"), alList(alSym("data"), "acr_d_node_msg_nc_conn"))), alList(alSym("call-void"), "rt_fatal_str", alSym("emsg"))), alList(alSym("ret"), alList(nil))))), alList(alSym("let"), alList(alList(alSym("peer"), alSym("i64"), alList(alSym("call"), "rt_acr_node_peer_get", alSym("ni")))), alList(alSym("if"), alList(alSym("=="), alSym("peer"), 0), alList(alSym("progn"), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_gc_oom"), alList(alSym("ret"), alList(nil)))), alList(alSym("call-void"), "rt_w2p_reap_dead_threads"), alList(alSym("impl"), alUnquoteSplice(xaAcrReactorNodeConnectPthreadForms()), alList(alSym("portable"), alList(alSym("let"), alList(alList(alSym("ctx"), alSym("i64"), alList(alSym("call"), "rt_acr_conn_alloc")), alList(alSym("stk"), alSym("i64"), alList(alSym("sys"), alSym("mmap"), 0, 524288, 3, 34, -1, 0))), alList(alSym("if"), alList(alSym("or"), alList(alSym("=="), alSym("ctx"), 0), alList(alSym("<="), alSym("stk"), 0), alList(alSym("u>"), alSym("stk"), -4096)), alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alSym("ctx"), 0), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx"))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("stk"), 0), alList(alSym("u<="), alSym("stk"), -4096)), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288)), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("sys-void"), alSym("mprotect"), alSym("stk"), 4096, 0), alList(alSym("let"), alList(alList(alSym("tc"), alSym("i64"), alList(alSym("call"), "rt_w2p_alloc_thread_tc", 0, 3, 0, alList(alSym("+"), alSym("stk"), 65536), 0, 0, 0))), alList(alSym("if"), alList(alSym("=="), alSym("tc"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tc")), 584, alSym("stk")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("tc")), 592, 524288), alList(alSym("let"), alList(alList(alSym("now"), alSym("i64"), alList(alSym("call"), "rt_acr_now_ns"))), alList(alSym("if"), alList(alSym("or"), alList(alSym("<"), alSym("now"), 0), alList(alSym("!="), alList(alSym("call"), "rt_acr_node_lock_peer", alSym("peer"), alList(alSym("+"), alSym("now"), 10000000000)), 0)), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_net_err")), alList(alSym("ret"), alList(nil))))), alList(alSym("let*"), alList(alList(alSym("old_fd"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8)), alList(alSym("old_gen"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 32)), alList(alSym("new_gen"), alSym("i64"), alList(alSym("+"), alSym("old_gen"), 1))), alList(alSym("if"), alList(alSym(">="), alSym("old_fd"), 0), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_reactor_del_fd", alSym("old_fd"), 0), alList(alSym("sys-void"), alSym("shutdown"), alSym("old_fd"), 2))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 0, alSym("fd")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 8, alSym("peer")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 24, alSym("ni")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("ctx")), 32, alSym("new_gen")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 32, alSym("new_gen")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8, alSym("fd")), alList(alSym("let"), alList(alList(alSym("tid"), alSym("i64"), alList(alSym("call"), "rt_clone_thread", alList(alSym("sym-addr"), "rt_acr_peer_watch_loop"), alSym("ctx"), alList(alSym("+"), alSym("stk"), 524272), alSym("tc")))), alList(alSym("if"), alList(alSym("<"), alSym("tid"), 0), alList(alSym("progn"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("peer")), 8, -1), alList(alSym("call-void"), "rt_spin_unlock", alList(alSym("+"), alSym("peer"), 16)), alList(alSym("if"), alList(alSym(">="), alSym("old_fd"), 0), alList(alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen"))), alList(alSym("call-void"), "rt_acr_conn_release", alSym("ctx")), alList(alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072), alList(alSym("sys-void"), alSym("munmap"), alSym("stk"), 524288), alList(alSym("sys-void"), alSym("close"), alSym("fd")), alList(alSym("call-void"), "rt_fatal_str", alList(alSym("data"), "acr_d_node_msg_clone_err")), alList(alSym("ret"), alList(nil)))), alList(alSym("call-void"), "rt_spin_unlock", alList(alSym("+"), alSym("peer"), 16)), alList(alSym("if"), alList(alSym(">="), alSym("old_fd"), 0), alList(alSym("call-void"), "rt_acr_rmon_flush_node_gen", alSym("ni"), alSym("old_gen"))))), alList(alSym("ret"), alList(alSym("true")))))))))))))))
 }
 
 // Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
