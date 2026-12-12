@@ -97,42 +97,73 @@
   (def- nth-bool ((bs (list bool)) (i i64)) -> bool
     (cond ((null bs) nil) ((fx= i 0) (car bs)) (t (nth-bool (cdr bs) (fx- i 1)))))
 
+  ;; True iff f64 x is finite (neither NaN nor +/-Inf).
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
   ;; Build penalized eligible candidates from f64 logits (each converted from binary32).
+  ;; Returns (ok-p . cands); ok-p is nil when any eligible logit is non-finite (matches ampk_sample.c AMPK_ERR_NONFINITE).
   (def- build-cands ((logits (list f64)) (mask (? (list bool))) (hset (map i64 bool)) (rp f64)
-                     (id i64) (acc (list Cand))) -> (list Cand)
+                     (id i64) (acc (list Cand))) -> (pair bool (list Cand))
     (if (null logits)
-      (reverse acc)
+      (cons t (reverse acc))
       (let* ((el (eligible-p id mask))
-             (l0 (car logits))
-             (l1 (if (and el (has hset id))
-                   (if (f64> l0 0.0) (f64/ l0 rp) (f64* l0 rp))
-                   l0)))
-        (build-cands (cdr logits) mask hset rp (fx+ id 1)
-                     (if el (cons (make-cand id l1) acc) acc)))))
+             (l0 (car logits)))
+        (cond
+          ((not el) (build-cands (cdr logits) mask hset rp (fx+ id 1) acc))
+          ((not (finite-f64-p l0)) (cons nil nil))
+          (t
+           (let ((l1 (if (has hset id)
+                       (if (f64> l0 0.0) (f64/ l0 rp) (f64* l0 rp))
+                       l0)))
+             (if (not (finite-f64-p l1))
+               (cons nil nil)
+               (build-cands (cdr logits) mask hset rp (fx+ id 1) (cons (make-cand id l1) acc)))))))))
 
   ;; Candidate comparator: descending val, lowest id first among ties.
   (def- cand-before ((a Cand) (b Cand)) -> bool
     (or (f64> (cand-val a) (cand-val b))
         (and (f64= (cand-val a) (cand-val b)) (fx< (cand-id a) (cand-id b)))))
 
-  ;; Merge-sort candidates by cand-before.
-  (def- sort-cands ((xs (list Cand))) -> (list Cand)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-cands xs nil nil)))
-        (merge-cands (sort-cands (car sp)) (sort-cands (cdr sp))))))
+  ;; Tail-recursive reverse-append of reversed prefix onto sorted tail.
+  (def- rev-append-cands ((rev (list Cand)) (tail (list Cand))) -> (list Cand)
+    (if (null rev) tail (rev-append-cands (cdr rev) (cons (car rev) tail))))
 
-  ;; Split list into halves.
-  (def- split-cands ((xs (list Cand)) (a (list Cand)) (b (list Cand))) -> (pair (list Cand) (list Cand))
-    (if (null xs) (cons a b) (split-cands (cdr xs) b (cons (car xs) a))))
-
-  ;; Merge sorted halves.
-  (def- merge-cands ((a (list Cand)) (b (list Cand))) -> (list Cand)
+  ;; Tail-recursive merge of two sorted candidate runs (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- merge-cands-loop ((a (list Cand)) (b (list Cand)) (acc (list Cand))) -> (list Cand)
     (cond
-      ((null a) b)
-      ((null b) a)
-      ((cand-before (car a) (car b)) (cons (car a) (merge-cands (cdr a) b)))
-      (t (cons (car b) (merge-cands a (cdr b))))))
+      ((null a) (rev-append-cands acc b))
+      ((null b) (rev-append-cands acc a))
+      ((cand-before (car a) (car b)) (merge-cands-loop (cdr a) b (cons (car a) acc)))
+      (t (merge-cands-loop a (cdr b) (cons (car b) acc)))))
+
+  ;; Seed bottom-up merge sort with 2-element ordered runs (O(1) stack).
+  (def- make-cand-runs ((xs (list Cand)) (acc (list (list Cand)))) -> (list (list Cand))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons xs acc))
+      (t (let ((a (car xs)) (b (car (cdr xs))))
+           (make-cand-runs (cdr (cdr xs))
+                           (cons (if (cand-before a b) (list a b) (list b a)) acc))))))
+
+  ;; Pairwise-merge adjacent sorted runs in one bottom-up pass (O(1) stack).
+  (def- merge-cand-pass ((runs (list (list Cand))) (acc (list (list Cand)))) -> (list (list Cand))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-cand-pass (cdr (cdr runs))
+                          (cons (merge-cands-loop (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up merge sort of candidates by cand-before (strictly O(1) call stack under --wasm-no-tail-call).
+  (def- sort-cands-runs ((runs (list (list Cand)))) -> (list Cand)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (sort-cands-runs (merge-cand-pass runs nil)))))
+
+  ;; Sort candidates descending by val, ascending by id on ties.
+  (def- sort-cands ((xs (list Cand))) -> (list Cand)
+    (if (or (null xs) (null (cdr xs))) xs (sort-cands-runs (make-cand-runs xs nil))))
 
   ;; Take at most k elements from list.
   (def- take-cands ((xs (list Cand)) (k i64) (acc (list Cand))) -> (list Cand)
@@ -201,8 +232,10 @@
          (cons 1 -1))
         (t
          (let* ((hset (history-set hist (map)))
-                (cands (build-cands logits mask hset rp 0 nil)))
+                (cr (build-cands logits mask hset rp 0 nil))
+                (cands (cdr cr)))
            (cond
+             ((not (car cr)) (cons 5 -1))
              ((null cands) (cons 9 -1))
              ((f64= temp 0.0) (cons 0 (argmax-cands (cdr cands) (car cands))))
              (t

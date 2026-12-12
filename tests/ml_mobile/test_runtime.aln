@@ -867,10 +867,20 @@
          (r1 (rand-logits 32 777 nil))
          (r2 (rand-logits 64 (cdr r1) nil))
          (r3 (rand-logits 128 (cdr r2) nil))
+         (r4 (rand-logits 2048 (cdr r3) nil))
+         (nan-v (f64/ 0.0 0.0))
+         (pinf-v (f64/ 1.0 0.0))
+         (ninf-v (f64/ -1.0 0.0))
          (all-false (list nil nil nil nil nil nil nil nil))
          (half-mask (list nil t nil t t nil nil t))
          (fixed
           (list
+            ;; Non-finite eligible logits -> AMPK_ERR_NONFINITE (5), masked non-finite ignored, and large-vocab O(1)-stack sort
+            (fmt-sample-case (list 1.0 nan-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
+            (fmt-sample-case (list 1.0 pinf-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
+            (fmt-sample-case (list 1.0 ninf-v 2.0) nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+            (fmt-sample-case (list nan-v 1.0 pinf-v 2.0) (list nil t nil t) nil 0.8 0 0.9 0.05 1.0 7 3 1 0)
+            (fmt-sample-case (car r4) nil nil 0.8 64 0.9 0.05 1.1 19 23 5 0)
             ;; Greedy + ties favoring lowest id + repetition penalty on positive/negative/duplicate history
             (fmt-sample-case tie nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
             (fmt-sample-case tie nil (list 1 1 1) 0.0 0 1.0 0.0 1.5 1 0 0 0)

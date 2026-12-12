@@ -46,14 +46,37 @@
   ;; Dtype and scalar conversion helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Converts an integer, float, or bool scalar value to i64.
-  (def- to-i64 ((v any)) -> i64
+  ;; Converts an integer (fixnum or BigInt), float, or bool scalar value to an exact integer.
+  (def- to-int ((v any)) -> any
     (cond
       ((numberp v) v)
       ((f64p v) (f64->int (num/f64-trunc v)))
       ((eq v t) 1)
       ((null v) 0)
-      (t (error "tensor: cannot convert value to i64"))))
+      (t (error "tensor: cannot convert value to integer"))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into unsigned 8-bit [0, 255].
+  (def- wrap-u8 ((v any)) -> i64
+    (if (fixnump v)
+      (fxand v 255)
+      (let ((m (mod v 256)))
+        (if (< m 0) (fx+ 0 (+ m 256)) (fx+ 0 m)))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into signed 32-bit two's complement [-2^31, 2^31 - 1].
+  (def- wrap-i32 ((v any)) -> i64
+    (if (fixnump v)
+      (num/u32-to-i32 (num/i32-to-u32 v))
+      (let* ((m (mod v 4294967296))
+             (u (if (< m 0) (+ m 4294967296) m)))
+        (fx+ 0 (if (>= u 2147483648) (- u 4294967296) u)))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into signed 64-bit two's complement [-2^63, 2^63 - 1].
+  (def- wrap-i64 ((v any)) -> any
+    (if (and (>= v -9223372036854775808) (<= v 9223372036854775807))
+      v
+      (let* ((m (mod v 18446744073709551616))
+             (u (if (< m 0) (+ m 18446744073709551616) m)))
+        (if (>= u 9223372036854775808) (- u 18446744073709551616) u))))
 
   ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0.
   ;; Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
@@ -83,10 +106,10 @@
       ((eq dt 'i32)
        (if (f64p v)
          (f64-to-int-sat v -2147483648 2147483647)
-         (num/u32-to-i32 (num/i32-to-u32 (to-i64 v)))))
-      ((eq dt 'i64) (if (f64p v) (f64-to-tensor-i64 v) (to-i64 v)))
-      ((eq dt 'u8) (if (f64p v) (f64-to-int-sat v 0 255) (fxand (to-i64 v) 255)))
-      ((eq dt 'bool) (if (or (null v) (and (numberp v) (fx= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
+         (wrap-i32 (to-int v))))
+      ((eq dt 'i64) (if (f64p v) (f64-to-tensor-i64 v) (wrap-i64 (to-int v))))
+      ((eq dt 'u8) (if (f64p v) (f64-to-int-sat v 0 255) (wrap-u8 (to-int v))))
+      ((eq dt 'bool) (if (or (null v) (and (numberp v) (= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
       (t (error "tensor: unsupported dtype"))))
 
   ;; Rounds an f64 output value to the precision of dtype.
@@ -1106,11 +1129,11 @@
                   (t (error "ml-eval-pure: unsupported float unary op")))))
          (round-float-dtype dt r)))
       (t
-       (let* ((x (to-i64 v)))
+       (let* ((x (to-int v)))
          (cond
-           ((eq op 'neg) (normalize-scalar dt (fx- 0 x)))
-           ((eq op 'abs) (normalize-scalar dt (if (fx< x 0) (fx- 0 x) x)))
-           ((eq op 'relu) (if (fx> x 0) x 0))
+           ((eq op 'neg) (normalize-scalar dt (- 0 x)))
+           ((eq op 'abs) (normalize-scalar dt (if (< x 0) (- 0 x) x)))
+           ((eq op 'relu) (if (> x 0) x 0))
            (t (error "ml-eval-pure: unsupported int unary op")))))))
 
   ;; Evaluates a unary op elementwise across a contiguous pvec.
@@ -1140,21 +1163,21 @@
           ((eq op 'gt) (if (f64> a b) 1 0))
           ((eq op 'ge) (if (num/f64-ge a b) 1 0))
           (t (error "ml-eval-pure: unsupported float binary op"))))
-      (let* ((a (to-i64 va))
-             (b (to-i64 vb)))
+      (let* ((a (to-int va))
+             (b (to-int vb)))
         (cond
-          ((eq op 'add) (normalize-scalar out-dt (fx+ a b)))
-          ((eq op 'sub) (normalize-scalar out-dt (fx- a b)))
-          ((eq op 'mul) (normalize-scalar out-dt (fx* a b)))
-          ((eq op 'div) (normalize-scalar out-dt (fx/ a b)))
-          ((eq op 'max) (if (fx>= a b) a b))
-          ((eq op 'min) (if (fx<= a b) a b))
-          ((eq op 'eq) (if (fx= a b) 1 0))
-          ((eq op 'ne) (if (fx= a b) 0 1))
-          ((eq op 'lt) (if (fx< a b) 1 0))
-          ((eq op 'le) (if (fx<= a b) 1 0))
-          ((eq op 'gt) (if (fx> a b) 1 0))
-          ((eq op 'ge) (if (fx>= a b) 1 0))
+          ((eq op 'add) (normalize-scalar out-dt (+ a b)))
+          ((eq op 'sub) (normalize-scalar out-dt (- a b)))
+          ((eq op 'mul) (normalize-scalar out-dt (* a b)))
+          ((eq op 'div) (if (= b 0) (error "ml-eval-pure: integer division by zero") (normalize-scalar out-dt (/ a b))))
+          ((eq op 'max) (if (>= a b) a b))
+          ((eq op 'min) (if (<= a b) a b))
+          ((eq op 'eq) (if (= a b) 1 0))
+          ((eq op 'ne) (if (= a b) 0 1))
+          ((eq op 'lt) (if (< a b) 1 0))
+          ((eq op 'le) (if (<= a b) 1 0))
+          ((eq op 'gt) (if (> a b) 1 0))
+          ((eq op 'ge) (if (>= a b) 1 0))
           (t (error "ml-eval-pure: unsupported int binary op"))))))
 
   ;; Detects a scalar broadcast without allocating the repeated values.
@@ -1183,7 +1206,7 @@
     (if (fx>= i n)
       dst
       (let* ((c (pvec-ref cpv i))
-             (v (if (not (fx= (to-i64 c) 0)) (pvec-ref xpv i) (pvec-ref ypv i))))
+             (v (if (not (= (to-int c) 0)) (pvec-ref xpv i) (pvec-ref ypv i))))
         (eval-where-loop cpv xpv ypv (fx+ i 1) n (pvec-push dst v)))))
 
   ;; Returns the first k elements of a list of i64.
@@ -1272,10 +1295,10 @@
                  ((eq op 'sum)
                   (if (kern/float-dtype-p dt)
                     (f64+ (kern/to-f64 acc) (kern/to-f64 v))
-                    (normalize-scalar dt (fx+ (to-i64 acc) (to-i64 v)))))
+                    (normalize-scalar dt (+ (to-int acc) (to-int v)))))
                  ((kern/float-dtype-p dt)
                   (num/f64-max-nan (kern/to-f64 acc) (kern/to-f64 v)))
-                 ((fx>= (to-i64 acc) (to-i64 v)) acc)
+                 ((>= (to-int acc) (to-int v)) acc)
                  (t v))))
         (reduce-axis-slice op dt pv base step (fx+ j 1) alen next-acc))))
 
@@ -1327,8 +1350,8 @@
   (def- eval-gather-loop ((tbl-pv any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst any)) -> any
     (if (fx>= i n-idx)
       dst
-      (let* ((r (to-i64 (pvec-ref idx-pv i))))
-        (if (or (fx< r 0) (fx>= r v-rows))
+      (let* ((r (to-int (pvec-ref idx-pv i))))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
           (error "ml-eval-pure: gather index out of bounds")
           (eval-gather-loop tbl-pv idx-pv v-rows row-len (fx+ i 1) n-idx
                             (copy-row-loop tbl-pv (fx* r row-len) 0 row-len dst))))))
@@ -1350,15 +1373,15 @@
              (addv (pvec-ref src-pv (fx+ src-off c)))
              (nv (if (kern/float-dtype-p dt)
                    (round-float-dtype dt (f64+ (kern/to-f64 cur) (kern/to-f64 addv)))
-                   (normalize-scalar dt (fx+ (to-i64 cur) (to-i64 addv))))))
+                   (normalize-scalar dt (+ (to-int cur) (to-int addv))))))
         (scatter-add-row src-pv src-off dst-off dt (fx+ c 1) cols (pvec-set dst (fx+ dst-off c) nv)))))
 
   ;; Loops over all index entries for scatter-add.
   (def- scatter-add-loop ((idx-pv any) (src-pv any) (rows i64) (cols i64) (dt sym) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n)
       dst
-      (let* ((r (to-i64 (pvec-ref idx-pv i))))
-        (if (or (fx< r 0) (fx>= r rows))
+      (let* ((r (to-int (pvec-ref idx-pv i))))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r rows))
           (error "ml-eval-pure: scatter-add index out of bounds")
           (scatter-add-loop idx-pv src-pv rows cols dt (fx+ i 1) n
                             (scatter-add-row src-pv (fx* i cols) (fx* r cols) dt 0 cols dst))))))
