@@ -4934,6 +4934,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "x64-avx2-u64-loop-vec",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "x64avx2u64",
+        xrt_aln_script(repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "r434-frontend-soundness-hygiene",
       "",
       std::vector<AlVal>{
