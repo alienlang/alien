@@ -557,17 +557,32 @@
           (kill-src-loop (cdr ks) m dst src-tag acc)
           (kill-src-loop (cdr ks) m dst src-tag (map-put acc k v))))))
 
-  ;; Central register-write state transition: invalidates `reg-src`, `fr-adm` (x22), `seg-ok`, `ev-ok`, and `ge-pair` for modified `rd`!
+  ;; Invalidate `lreg`/`rreg` in `NZCmp` whenever GPR `rd` (`0 <= rd < 31`) is overwritten.
+  (def- nz-kill-reg ((nz av/NZState) (rd i64)) -> av/NZState
+    (if (or (fx< rd 0) (fx>= rd 31))
+      nz
+      (match nz
+        ((av/NZCmp sf lreg lval rreg rval)
+         (let ((nl (if (fx= rd lreg) -1 lreg))
+               (nr (if (fx= rd rreg) -1 rreg)))
+           (cond
+             ((and (fx= nl lreg) (fx= nr rreg)) nz)
+             ((and (fx< nl 0) (fx< nr 0)) (av/NZOther))
+             (t (av/NZCmp sf nl lval nr rval)))))
+        (_ nz))))
+
+  ;; Central register-write state transition: invalidates `reg-src`, `nz` operands, `fr-adm` (x22), `seg-ok`, `ev-ok`, and `ge-pair` for modified `rd`!
   (def- st-regs-wr ((st av/BState) (rs (vec av/AVal)) (rd i64)) -> av/BState
     (let* ((rm (if (fx< rd 0) (av/bstate-reg-src st)
                  (kill-src-loop (map-keys (av/bstate-reg-src st)) (av/bstate-reg-src st) rd rd (map))))
+           (nz1 (nz-kill-reg (av/bstate-nz st) rd))
            (fa (if (fx= rd 22) nil (av/bstate-fr-adm st)))
            (s-ok (if (or (fx= rd 22) (fx= rd 23)) nil (av/bstate-seg-ok st)))
            (e-ok (if (or (fx= rd 26) (fx= rd 27)) nil (av/bstate-ev-ok st)))
            (g-kill (and (fx>= rd 0) (or (fx= rd (av/bstate-ge-lhs st)) (fx= rd (av/bstate-ge-rhs st)))))
            (gl (if g-kill -1 (av/bstate-ge-lhs st)))
            (gr (if g-kill -1 (av/bstate-ge-rhs st))))
-      (av/make-BState rs (av/bstate-slots st) rm (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
+      (av/make-BState rs (av/bstate-slots st) rm nz1 (av/bstate-nz-used st) (av/bstate-nz-pure st)
                       fa (av/bstate-vec-rem st) s-ok e-ok gl gr (av/bstate-fpcr-dirty st)
                       (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
                       (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))))
@@ -586,13 +601,15 @@
                       (av/bstate-saw-ring-wr st1) (av/bstate-saw-prod-pub st1) (av/bstate-saw-evs-wr st1)
                       (av/bstate-saw-cons-pub st1) (av/bstate-saw-pos-pub st1) (av/bstate-saw-init-pub st1))))
 
-  ;; Update `BState` NZCV flags (invalidating `rd` if non-ZR) and flagging dead overwritten pure compares.
+  ;; Update `BState` NZCV flags (invalidating `rd` if non-ZR in both `BState` and new `nz`) and flagging dead overwritten pure compares.
   (def- st-set-nz ((ctx av/AuditCtx) (st av/BState) (o Obs) (rs (vec av/AVal)) (rd i64) (nz av/NZState)
                    (pure-cmp bool) (pc i64)) -> (pair av/BState Obs)
     (let* ((clob (and (av/bstate-nz-pure st) (not (av/bstate-nz-used st))))
            (o1 (if clob (obs-err o (cat (av/auditctx-nm ctx) ": clobbered condition flags before branch at #" (str pc))) o))
-           (st1 (st-regs-wr st rs (if (fx= rd (enc/REG-ZR)) -1 rd))))
-      (cons (av/make-BState rs (av/bstate-slots st1) (av/bstate-reg-src st1) nz nil pure-cmp
+           (wrd (if (fx= rd (enc/REG-ZR)) -1 rd))
+           (st1 (st-regs-wr st rs wrd))
+           (nz1 (nz-kill-reg nz wrd)))
+      (cons (av/make-BState rs (av/bstate-slots st1) (av/bstate-reg-src st1) nz1 nil pure-cmp
                             (av/bstate-fr-adm st1) (av/bstate-vec-rem st1) (av/bstate-seg-ok st1) (av/bstate-ev-ok st1)
                             (av/bstate-ge-lhs st1) (av/bstate-ge-rhs st1) (av/bstate-fpcr-dirty st1)
                             (av/bstate-saw-ring-wr st1) (av/bstate-saw-prod-pub st1) (av/bstate-saw-evs-wr st1)
@@ -922,15 +939,15 @@
   (def- upper-bound-of ((v av/AVal)) -> i64
     (match v ((av/AVConst c) (if (fx>= c 0) c -1)) ((av/AVRange _ h _ _) (if (fx< h 1073741824) h -1)) (_ -1)))
 
-  ;; Extract exact non-negative `[lo, hi]` interval from `AVal`, or `nil` if unbounded/dirty.
+  ;; Extract exact clean 64-bit non-negative `[lo, hi]` interval from `AVal`, or `nil` if unbounded or dirty (`AVRange32` excluded).
   (def- aval-eq-bounds ((v av/AVal)) -> (? (pair i64 i64))
     (match v
       ((av/AVConst c) (if (fx>= c 0) (cons c c) nil))
       ((av/AVRange lo hi _ _) (if (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824)) (cons lo hi) nil))
-      ((av/AVRange32 lo hi) (if (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824)) (cons lo hi) nil))
       (_ nil)))
 
-  ;; Refine `vl` under equality `vl == vr`: only produces `AVConst k` when the intersection is a singleton `[k, k]`.
+  ;; Refine `vl` under equality `vl == vr`: only produces `AVConst k` when the intersection is a singleton `[k, k]`,
+  ;; and keeps `AVRange32` whenever `sf = 0` on a dirty-upper-32-bit `vl`.
   (def- refine-eq-val ((sf i64) (vl av/AVal) (vr av/AVal)) -> av/AVal
     (if-some (rb (aval-eq-bounds vr))
       (let* ((rlo (car rb))
@@ -945,33 +962,36 @@
                (cond
                  ((null lb) rhi)
                  ((fx< (cdr lb) rhi) (cdr lb))
-                 (t rhi))))
+                 (t rhi)))
+             (vl-dirty (or (dirty32-p vl) (match vl ((av/AVRange32 _ _) t) (_ nil)))))
         (cond
           ((fx> nlo nhi) vl)
-          ((and (fx= sf 0) (dirty32-p vl)) (av/AVRange32 nlo nhi))
+          ((and (fx= sf 0) vl-dirty) (av/AVRange32 nlo nhi))
           ((fx= nlo nhi) (av/AVConst nlo))
           (t (av/AVRange nlo nhi 1 3))))
       vl))
 
   ;; Propagate refined value `nv` of `lreg` to its intra-block copy/stack-reload origin (`SFor`/`SLoopExit`/`start-xf`).
   (def- apply-refined ((st av/BState) (nr (vec av/AVal)) (lreg i64)) -> av/BState
-    (let ((nv (av/reg-get nr lreg))
-          (src (map-get (av/bstate-reg-src st) lreg)))
-      (cond
-        ((null src) (st-regs st nr))
-        ((fx>= src 0) (st-regs st (av/reg-set nr src nv)))
-        ((fx<= src -2)
-         (let* ((off (fx- -2 src))
-                (old (map-get (av/bstate-slots st) off))
-                (w (if (null old) 4 (av/slotval-width old))))
-           (av/make-BState nr (av/slot-write (av/bstate-slots st) off w nv) (av/bstate-reg-src st)
-                           (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                           (av/bstate-fr-adm st) (av/bstate-vec-rem st)
-                           (av/bstate-seg-ok st) (av/bstate-ev-ok st)
-                           (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-fpcr-dirty st)
-                           (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
-                           (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))))
-        (t (st-regs st nr)))))
+    (if (or (fx< lreg 0) (fx>= lreg 31))
+      st
+      (let ((nv (av/reg-get nr lreg))
+            (src (map-get (av/bstate-reg-src st) lreg)))
+        (cond
+          ((null src) (st-regs st nr))
+          ((fx>= src 0) (st-regs st (av/reg-set nr src nv)))
+          ((fx<= src -2)
+           (let* ((off (fx- -2 src))
+                  (old (map-get (av/bstate-slots st) off))
+                  (w (if (null old) 4 (av/slotval-width old))))
+             (av/make-BState nr (av/slot-write (av/bstate-slots st) off w nv) (av/bstate-reg-src st)
+                             (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
+                             (av/bstate-fr-adm st) (av/bstate-vec-rem st)
+                             (av/bstate-seg-ok st) (av/bstate-ev-ok st)
+                             (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-fpcr-dirty st)
+                             (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
+                             (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))))
+          (t (st-regs st nr))))))
 
   ;; Set `seg-ok`, `ev-ok`, or `(ge-lhs, ge-rhs)` relational fact on `st`.
   (def- st-with-rel ((st av/BState) (seg-ok bool) (ev-ok bool) (gl i64) (gr i64)) -> av/BState
@@ -1053,27 +1073,29 @@
                   ((or (and (fx= cc (enc/CC-NE)) (not taken-p))
                        (and (fx= cc (enc/CC-EQ)) taken-p))
                    (let* ((rv1 (if (and (fx= sf 0) (not (w32-exact-p rval))) (av/AVDirty32) rval))
-                          (nl (refine-eq-val sf lval rv1))
-                          (st1 (apply-refined st (av/reg-set regs lreg nl) lreg)))
+                          (st1 (if (fx>= lreg 0)
+                                 (let ((nl (refine-eq-val sf lval rv1)))
+                                   (apply-refined st (av/reg-set regs lreg nl) lreg))
+                                 st)))
                      (if (fx>= rreg 0)
                        (let ((nr (refine-eq-val sf rv1 lval)))
                          (cons (apply-refined st1 (av/reg-set (av/bstate-regs st1) rreg nr) rreg) o))
                        (cons st1 o))))
                   ;; Relational event-unit bound: `cmp j, usz/n_mem; b.cs exit` (`S-EV-IDX` or `S-EV-MEM`)
-                  ((and (not taken-p) (fx= cc (enc/CC-CS)) (not (dirty32-p lval))
+                  ((and (fx>= lreg 0) (not taken-p) (fx= cc (enc/CC-CS)) (not (dirty32-p lval))
                         (or (equal rval (av/AVSym (av/S-EV-IDX))) (equal rval (av/AVSym (av/S-EV-MEM)))))
                    (cons (apply-refined st (av/reg-set regs lreg rval) lreg) o))
                   ;; Unsigned `>=` fallthrough of `cmp lhs, rhs; b.cc exit` (proves `lhs >= rhs` for non-wrapping `sub lhs, rhs`!)
-                  ((and (not taken-p) (fx= cc (enc/CC-CC)) (fx>= rreg 0))
+                  ((and (fx>= lreg 0) (fx>= rreg 0) (not taken-p) (fx= cc (enc/CC-CC)))
                    (cons (st-with-rel st (av/bstate-seg-ok st) (av/bstate-ev-ok st) lreg rreg) o))
                   ;; Non-strict `<= hb` refinement: `b.hi` fallthrough (`lreg <= rval`, e.g. `gr <= G`, `gr <= avail`)
-                  ((and (fx>= hb 0) (not taken-p) (fx= cc (enc/CC-HI)))
+                  ((and (fx>= lreg 0) (fx>= hb 0) (not taken-p) (fx= cc (enc/CC-HI)))
                    (if-some (nr (refine-le sf regs lreg lval hb))
                      (cons (apply-refined st nr lreg) o)
                      (cons nil o)))
                   ;; Strict `< hb` refinement: unsigned (`b.cs` fallthrough, `b.cc` taken) or signed `b.ge` fallthrough
                   ;; ONLY when `lval` is already proven non-negative below the signed width limit!
-                  ((and (fx> hb 0)
+                  ((and (fx>= lreg 0) (fx> hb 0)
                         (or (and (not taken-p) (fx= cc (enc/CC-CS)))
                             (and (not taken-p) (fx= cc (enc/CC-GE)) (signed-nonneg-p sf lval))
                             (and taken-p (fx= cc (enc/CC-CC)))))
