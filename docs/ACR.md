@@ -10,7 +10,7 @@ Its preemptive reduction scheduling, isolated per-actor heaps, and link/supervis
 
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
-- **Compiler & runtime modules (`src/`, 20 of 219 `COMPILER_MODULES`):**
+- **Compiler & runtime modules (`src/`, 20 of 220 `COMPILER_MODULES`):**
   - Core & switching: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, `src/xa_acr_compile_a64.aln`.
   - Runtime & parallelism: `src/xa_acr_runtime.aln`, `src/xa_acr_runtime_core.aln`, `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln).
   - Reactor & `io_uring`: `src/xa_acr_reactor.aln`, `src/xa_acr_reactor_uring.aln`, `src/xa_acr_reactor_core.aln`, `src/xa_acr_reactor_net.aln`, `src/xa_acr_reactor_node.aln`, `src/xa_acr_reactor_tcp.aln`, `src/xa_acr_uring_pbuf.aln`.
@@ -197,7 +197,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1722). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1729). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`

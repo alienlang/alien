@@ -430,7 +430,7 @@ function xcaStepAlu(c, st, ins, idx) {
   if (al_eq(op, sym("subs-r"))) {
     const va0 = (((n === 31n) || (d === n)) ? null : xcbVn(st, n));
     const needVn = (al_bool((!(n === 31n))) && (al_bool((!(d === n))) && al_bool((va0 === null))));
-    const va = (al_truthy(needVn) ? xcbFresh(idx) : va0);
+    const va = (al_truthy(needVn) ? ("n" + al_str(idx)) : va0);
     const st2 = (al_truthy(needVn) ? xcbSetVn(st1, n, a, va) : st1);
     return [c, xcbSetFlagsXk(
       st2,
@@ -476,7 +476,7 @@ function xcaStepAddi(c, st, ins, idx) {
         ? (al_bool((!(rn === 31n))) && (al_bool((!(d === rn))) && al_bool((va0 === null))))
         : null
     );
-    const va = (al_truthy(needVn) ? xcbFresh(idx) : va0);
+    const va = (al_truthy(needVn) ? ("n" + al_str(idx)) : va0);
     const st2 = (al_truthy(needVn) ? xcbSetVn(st1, rn, a, va) : st1);
     return [c, xcbSetFlagsXk(
       st2,
@@ -520,7 +520,7 @@ function xcaStepBfm(c, st, ins, idx) {
   const immr = nth(3n, ins);
   const imms = nth(4n, ins);
   const a = xcaRz(st, nth(2n, ins));
-  const vn = xcbVn(st, nth(2n, ins));
+  const vn = ((nth(2n, ins) === 31n) ? null : xcbVn(st, nth(2n, ins)));
   const lslK = (
     ((!al_truthy(sg)) && (imms < 63n) && (al_wrap((imms + 1n)) === immr))
       ? al_wrap((64n - immr))
@@ -613,9 +613,9 @@ function xcaStepMul(c, st, ins, idx) {
   );
   const c1 = ((al_truthy(div) && (al_truthy(xctS(a)) || al_truthy(xctS(b)))) ? xctViol(c, (xcbWhere(c, idx) + ": secret operand to variable-latency " + al_str(op))) : ((al_truthy(vsh) && al_truthy(xctS(b))) ? xctViol(c, (xcbWhere(c, idx) + ": secret variable shift count in " + al_str(op))) : c));
   const ftag = ((al_eq(op, sym("mul")) || al_eq(op, sym("smulh"))) ? xcaMulFixTag(st, rn, a, rm, b) : null);
-  const r = (al_eq(op, sym("mul")) ? ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b))) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("udiv32")) ||
+  const r = (al_eq(op, sym("mul")) ? ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b))) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("asrv")) && al_truthy(xctFx(a))) ? mapPut(xctData([a, b]), 4n, true) : ((al_eq(op, sym("udiv32")) ||
     al_eq(op, sym("rorv32")) ||
-    al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b]))))));
+    al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b])))))));
   const nvn = xcbFresh(idx);
   const st1 = xcaWz(st, d, r, nvn);
   const st2 = (

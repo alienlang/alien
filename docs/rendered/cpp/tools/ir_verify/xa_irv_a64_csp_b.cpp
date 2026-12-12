@@ -1056,10 +1056,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_is_pair(al_tail(al_head(as))) &&
           al_truthy(fixnump(al_head(al_tail(al_head(as)))))) {
           const auto al = al_at_c<3>(ax);
+          const auto pty = al_tail(al_head(ps));
+          const auto n = al_head(al_tail(al_head(as)));
+          const auto kw = [&]() -> AlVal {
+            if (al_equal(pty, "val")) {
+              const auto s = al_shl(n, int64_t{3});
+              if (al_shr(s, int64_t{3}) == n) {
+                return s;
+              } else {
+                return nullptr;
+              }
+            } else if (al_truthy(al_member(pty, sexp("i64", "i32", "i16", "i8", "b1")))) {
+              return n;
+            } else {
+              return nullptr;
+            }
+          }();
           const auto tp = xav_a64_csp_root(al, al_head(al_head(ps)), int64_t{16});
           const auto sl = al_map_get_or(al_at_c<6>(ax), al_head(al_head(ps)), int64_t{-1});
-          if (!(sl == int64_t{-1})) {
-            return al_cons(al_cons(sl, al_cons(al_cons(al_sym("k"), al_head(al_tail(al_head(as)))), al_cons(al_sym("v"), tp))), acc);
+          if ((!(sl == int64_t{-1})) && al_truthy(fixnump(kw))) {
+            return al_cons(al_cons(sl, al_cons(al_cons(al_sym("k"), kw), al_cons(al_sym("v"), tp))), acc);
           } else {
             return acc;
           }

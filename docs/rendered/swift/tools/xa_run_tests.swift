@@ -1515,6 +1515,7 @@ func xrtCompilerModules() -> Any? {
         "src/xa_air_opt_loop_slp.aln",
         "src/xa_air_opt_loop_bw.aln",
         "src/xa_air_opt_kb.aln",
+        "src/xa_air_opt_airl_c.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_pwf.aln",
         "src/xa_air_opt_selftest.aln",
@@ -2682,6 +2683,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             180
         ),
         xrtCmdJob(
+            "wasm32-codegen-opt",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
             "wasm32-simd-2x128",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),
@@ -2733,6 +2742,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             "a64-scalar-codegen",
             "",
             xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", nil),
+            env,
+            wd,
+            300
+        ),
+        xrtCmdJob(
+            "a64-branch-mulovf-pairing",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),
             env,
             wd,
             300
@@ -2829,6 +2846,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             "alien-s-freestanding-e2e",
             "",
             xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
+            "lib-cold-attach-syscall",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nil),
             env,
             wd,
             180
@@ -3668,6 +3693,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
         ),
         xrtMkJob(
             "temp-cmd",
+            "cache-conc-elf-parity",
+            "",
+            [
+                repo,
+                needCd,
+                "ccelf",
+                xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p9-a64-lib-simd-ffi",
             "",
             [
@@ -3783,6 +3820,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
                 needCd,
                 "o1mvleaf",
                 xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "ra-coalesce-loop-spills",
+            "",
+            [
+                repo,
+                needCd,
+                "racoal",
+                xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nil),
                 envS
             ]
         )

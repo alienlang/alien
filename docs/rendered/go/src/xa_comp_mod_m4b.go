@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1449,10 +1449,10 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 	}
 }
 
-// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
-func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
+func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
@@ -1482,7 +1482,18 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 			},
 		)
 		rr := func() any { if alTruthy(jit1) { return alCons(rtSeen, rtAcc) }; return xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc) }()
-		res := xaBeX64CompileFnWithFactsNhr(afn4, fnLblMap, dataMap, mod, nil, nil, target, nil, nil, nhrCtx)
+		res := xaBeX64CompileFnWithFactsNhr(
+			afn4,
+			fnLblMap,
+			dataMap,
+			mod,
+			nil,
+			nil,
+			target,
+			nil,
+			ptwNogc,
+			nhrCtx,
+		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -1505,6 +1516,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 				nsst,
 				nsdefs,
 				target,
+				ptwNogc,
 				nhrCtx,
 				jit1,
 				nbSeen,
@@ -1518,10 +1530,44 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 	}
 }
 
-// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
-	if (xaListLen(hfuncs) > 32) {
+// Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+// local
+func xaAirM4bUnionSets(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if (b == nil) {
+		return a
+	} else {
+		return xaAirM4bUnionKeys(mapKeys(b), a)
+	}
+}
+
+// local
+func xaAirM4bUnionKeys(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirM4bUnionKeys(alTail(ks), alPut(acc, alHead(ks), true))
+	}
+}
+
+// Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+// local
+func xaAirM4bMergeNhrCtx(nhrCtx any, ptwNhr any, target any) any {
+	if (ptwNhr == nil) {
+		return nhrCtx
+	} else if (pairp(nhrCtx) && alTruthy(xaCmodMapP(alHead(nhrCtx)))) {
+		return alCons(xaAirM4bUnionSets(alHead(nhrCtx), ptwNhr), alTail(nhrCtx))
+	} else {
+		return alCons(ptwNhr, xaAirRaTargetX64ForNhr(target))
+	}
+}
+
+// Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, ptwFacts any) any {
+	ptwNogc := func() any { if pairp(ptwFacts) { return alHead(ptwFacts) }; return nil }()
+	ptwNhr := func() any { if pairp(ptwFacts) { return alTail(ptwFacts) }; return nil }()
+	if (xaListLen(hfuncs) > 128) {
 		return xaAirM4bParFusedStreamLoop(
 			hfuncs,
 			dataKinds,
@@ -1532,7 +1578,8 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 			sst,
 			sdefs,
 			target,
-			alCons(alSym("local"), xaAirRaTargetX64ForNhr(target)),
+			ptwNogc,
+			func() any { if (ptwNhr == nil) { return alCons(alSym("local"), xaAirRaTargetX64ForNhr(target)) }; return alCons(ptwNhr, xaAirRaTargetX64ForNhr(target)) }(),
 			jitP,
 			bcloSeen,
 			bcloAcc,
@@ -1556,11 +1603,34 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 			nil,
 		)
 		lfuncs := nth(0, lr)
-		nogcFns := xaBeX64ComputeNogcFns(lfuncs)
-		nhrCtx := xaBeX64MkNhrCtx(lfuncs, target)
+		nogcFns := xaAirM4bUnionSets(xaBeX64ComputeNogcFns(lfuncs), ptwNogc)
+		nhrCtx := xaAirM4bMergeNhrCtx(xaBeX64MkNhrCtx(lfuncs, target), ptwNhr, target)
 		br := xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, target, nogcFns, nhrCtx)
 		return []any{nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)}
 	}
+}
+
+// Fused M4b worker inner loop (wrapper without precomputed PTW facts).
+func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
+	return xaAirM4bParFusedChunkLoopEx(
+		hfuncs,
+		dataKinds,
+		fnLblMap,
+		dataMap,
+		bcloTbl,
+		mod,
+		sst,
+		sdefs,
+		target,
+		jitP,
+		bcloSeen,
+		bcloAcc,
+		rtSeen,
+		rtAcc,
+		pctx,
+		kdCtx,
+		nil,
+	)
 }
 
 // Whether source-level instrumentation requires preserving M4b calls as written.
@@ -3140,7 +3210,7 @@ func xaAirM4bParFusedChunk(task any) any {
 		bclos := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
 		jitF := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bclos) })
 		cpos0 := alHead(csst)
-		cpad := xaAlign16Pad(cpos0)
+		cpad := xaAlign32Pad(cpos0)
 		cpos := alWrap((cpos0 + cpad))
 		cacc := xaPushNops(cpad, nth(2, csst))
 		packed := xaParPackCacc(cacc, 0, nil, nil)

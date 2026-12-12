@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1633,6 +1633,61 @@ pub fn xa_mac_validate_fields(fields: Val, pfx: Val, ctx: Val, seen: Val) -> Val
     }
 }
 
+/// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+/// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+pub fn xa_mac_promotable_builtin_p(s: Val) -> Val {
+    if al_truthy(&(al_or(xa_builtin_type_name_p(s), || xa_numeric_type_name_p(s)))) {
+        (xa_str_in(
+            s,
+            "type",
+            "module",
+            "import",
+            "struct",
+            "data",
+            "values",
+            "_",
+            "t",
+            "nil",
+            "?",
+            "tuple",
+            "or",
+            "record",
+            "dyn"
+        )).is_none()
+    } else {
+        None
+    }
+}
+
+/// Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
+/// (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
+/// type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
+/// `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
+/// NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
+/// ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
+/// (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
+/// parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
+/// field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
+pub fn xa_mac_rewrite_fields_type_promote(fields: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else if (!pairp(fields)) {
+        xa_rev_prepend(acc, fields)
+    } else {
+        let sp = head(fields);
+        let bare = (symbolp(sp) && ((!sp.is_none()) && (!(al_eq(sp, true)))));
+        if bare.is_none() {
+            xa_mac_rewrite_fields_type_promote(tail(fields), stbl, tpset, cons(sp, acc))
+        } else {
+            let fnm = string_downcase(sp.to_string());
+            let td = xa_avl_get(concat("__typ_decl:", fnm), stbl);
+            let nt = (if td.is_none() { xa_avl_get(concat(" ?ntmeta:", fnm), stbl) } else { None });
+            let prom = (if (!td.is_none()) { (nth(1, tail(td)) == 0) } else { (if (!nt.is_none()) { (nth(1, tail(nt)) == 0) } else { (if ((!(xa_sb_has_p(fnm, tpset)).is_none()) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) }) });
+            xa_mac_rewrite_fields_type_promote(tail(fields), stbl, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
+        }
+    }
+}
+
 /// Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, acc: Val, racc: Val, stbl: Val, tpset: Val) -> Val {
     if vars.is_none() {
@@ -1650,7 +1705,8 @@ pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, ac
             if al_truthy(&(xa_str_in(vname, "nil", "t", "_", "record", ":"))) {
                 panic!("{}", concat("Data error: reserved variant name ", vname));
             } else {
-                let fspecs = (if pairp(v) { tail(v) } else { None });
+                let fspecs0 = (if pairp(v) { tail(v) } else { None });
+                let fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, None);
                 let _fchk = xa_mac_validate_fields(fspecs, "Data error", concat(tname, concat("/", vname)), None);
                 let fnames = xa_mac_struct_fnames(fspecs, None);
                 let ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None);
@@ -1861,7 +1917,8 @@ pub fn xa_mac_collect_bodies(forms: Val, stbl: Val) -> Val {
                 let ntparams = nth(1, hinfo);
                 let tparams = nth(2, hinfo);
                 let tpset = xa_str_list_to_avl(tparams, None);
-                let fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
+                let fields0 = xa_mac_struct_fields_in_with(f, stbl, tpset);
+                let fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, None);
                 let _fchk = xa_mac_validate_fields(fields, "Struct error", nstr, None);
                 let ftypes = xa_mac_struct_ftypes_in(fields, stbl, tpset, None);
                 let isf64raw = (if (ntparams == 0) { xa_typ_all_f64_fields_p(ftypes) } else { None });
@@ -2050,7 +2107,8 @@ pub fn xa_mac_expand_defstruct(form: Val, stbl: Val, acc: Val) -> Val {
     let tparams = nth(2, hinfo);
     let tpsyms = (if pairp(hdr) { tail(hdr) } else { None });
     let tpset = xa_str_list_to_avl(tparams, None);
-    let fields = xa_mac_struct_fields_in_with(form, stbl, tpset);
+    let fields0 = xa_mac_struct_fields_in_with(form, stbl, tpset);
+    let fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, None);
     let tag = string_to_symbol(concat("__struct_", nstr));
     let nf = xa_list_len(fields);
     let fnames = xa_mac_struct_fnames(fields, None);
@@ -2140,7 +2198,8 @@ pub fn xa_mac_data_expand_vars(vars: Val, tsym: Val, tpsyms: Val, base: Val, idx
     } else {
         let v = head(vars);
         let vname = (if symbolp(v) { string_downcase(v.to_string()) } else { string_downcase(head(v).to_string()) });
-        let fspecs = (if symbolp(v) { None } else { tail(v) });
+        let fspecs0 = (if symbolp(v) { None } else { tail(v) });
+        let fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, None);
         let tagk = (base + idx);
         let m = xa_list_len(fspecs);
         let fnames = xa_mac_struct_fnames(fspecs, None);

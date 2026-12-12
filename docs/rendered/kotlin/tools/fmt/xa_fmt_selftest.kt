@@ -2590,15 +2590,21 @@ private fun xafStSpliceLiterals(): Any? {
     )
 }
 
-// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 // !caps: (!io !fs-ro !try)
 private fun xafStIoErrors(): Any? {
     val (okDir, msgDir) = xafReadSourceSafe("/tmp")
     val (okMiss, msgMiss) = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
+    val sp120k = xafStRepeat(12000L, "          ", null)
+    val srcSp = "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n"
+    val (okF, _chg, fmtSp) = xafFormatSource(srcSp, listOf(true, true, true, true, null, null))
     val ok = (okDir == null &&
         stringFind(msgDir, "directory", 0L) >= 0L &&
         okMiss == null &&
-        stringFind(msgMiss, "not found", 0L) >= 0L)
+        stringFind(msgMiss, "not found", 0L) >= 0L &&
+        okF != null &&
+        stringFind(fmtSp, "(let* ((a 1)", 0L) >= 0L)
     println((if (ok != null) "  [PASS] " else "[FAIL] ") + "io-errors-clean-no-backtrace")
     return ok
 }

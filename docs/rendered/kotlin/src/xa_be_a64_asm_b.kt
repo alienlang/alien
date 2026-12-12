@@ -3318,6 +3318,41 @@ private fun xaBeA64PeepRunR6G4(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                     d < 31L &&
                     rn < 31L &&
                     pairp(r1) &&
+                    r1.first.first == "and-bm" &&
+                    nth(1L, r1.first) == d &&
+                    nth(2L, r1.first) == d &&
+                    run {
+                        val ir1 = nth(3L, r1.first)
+                        val lo = if (ir1 == 0L) 0L else 64L - ir1
+                        val hi = lo + nth(4L, r1.first)
+                        (lo <= lslK && hi < 63L)
+                    }) -> {
+                    val ir1 = nth(3L, r1.first)
+                    val lo = if (ir1 == 0L) 0L else 64L - ir1
+                    val hi = lo + nth(4L, r1.first)
+                    val repl = if (hi < lslK) listOf("movz", d, 0L, 0L) else listOf("ubfm", d, rn, immr, hi - lslK)
+                    return xaBeA64PeepRunR6(
+                        Pair(repl, r1.second),
+                        cfg,
+                        safeSlotMin,
+                        fpdEnv,
+                        fpd1,
+                        copyM,
+                        andM,
+                        slotM,
+                        qslotM,
+                        extM,
+                        kt,
+                        cmpSig,
+                        mvclrP,
+                        edgeM,
+                        acc
+                    )
+                }
+                (isLsl != null &&
+                    d < 31L &&
+                    rn < 31L &&
+                    pairp(r1) &&
                     (r1.first.first == "sbfm" || r1.first.first == "ubfm") &&
                     nth(1L, r1.first) == d &&
                     nth(2L, r1.first) == d &&
@@ -7032,9 +7067,10 @@ private fun xaBeA64TrampRestTcX9(specs: Any?, acc: Any?): Any? {
 // Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 fun xaBeA64TrampSharedHelpers(): Any? {
     val specs = xaBeA64TrampTcSpecs()
-    val a1 = xaBeA64TrampSaveTcX9(specs, listOf(listOf("lbl", "__xa_a64_tramp_tc_save")))
-    val a2 = xaBeA64TrampRestTcX9(specs, Pair(listOf("lbl", "__xa_a64_tramp_tc_rest"), a1))
-    return reverse(a2)
+    val __th_1 = xaBeA64TrampSaveTcX9(specs, listOf(listOf("lbl", "__xa_a64_tramp_tc_save")))
+    val __th_2 = Pair(listOf("lbl", "__xa_a64_tramp_tc_rest"), __th_1)
+    val __th_3 = xaBeA64TrampRestTcX9(specs, __th_2)
+    return reverse(__th_3)
 }
 
 // Emit inline or outlined AArch64 15-slot TC save onto `acc`.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 163 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -403,6 +403,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
@@ -2361,7 +2376,7 @@ template <typename V = AlVal>
       const auto a = al_nth(int64_t{1}, ins);
       const auto b = al_nth(int64_t{2}, ins);
       const auto fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), [&]() -> AlVal { return (b == int64_t{17}); });
-      const auto na = al_if(al_truthy(fp_base), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
+      const auto na = al_if((al_truthy(fp_base) && (!(a == int64_t{17}))), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
       const auto nb = xa_be_a64_peep_cp_reg(b, copy_m);
       if ((na == a) && (nb == b)) {
         return ins;
@@ -2394,8 +2409,8 @@ template <typename V = AlVal>
       const auto b = al_nth(int64_t{2}, ins);
       const auto c = al_nth(int64_t{3}, ins);
       const auto fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), [&]() -> AlVal { return (c == int64_t{17}); });
-      const auto na = al_if(al_truthy(fp_base), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
-      const auto nb = al_if(al_truthy(fp_base), [&]() { return b; }, [&]() { return xa_be_a64_peep_cp_reg(b, copy_m); });
+      const auto na = al_if((al_truthy(fp_base) && (!(a == int64_t{17}))), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
+      const auto nb = al_if((al_truthy(fp_base) && (!(b == int64_t{17}))), [&]() { return b; }, [&]() { return xa_be_a64_peep_cp_reg(b, copy_m); });
       const auto nc = xa_be_a64_peep_cp_reg(c, copy_m);
       if ((na == a) && (nb == b) && (nc == c)) {
         return ins;
@@ -3756,9 +3771,38 @@ template <typename V = AlVal>
       (!(al_truthy(xa_be_a64_peep_local_lbl_p(al_nth(int64_t{1}, ins)))))));
 }
 
+/// True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_epi_const_lbl_p(auto lbl) {
+  return al_and(
+    al_is_str(lbl),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(lbl, "rt_val_t"),
+        [&]() -> AlVal {
+          return al_or(
+            al_equal(lbl, "rt_val_empty_str"),
+            [&]() -> AlVal {
+              return al_and(
+                (al_len(lbl) >= int64_t{5}),
+                [&]() -> AlVal {
+                  return [&]() -> AlVal {
+                    const auto p5 = al_sub(lbl, int64_t{0}, int64_t{5});
+                    return (al_equal(p5, "xsym_") || al_equal(p5, "xstr_") || al_equal(p5, "xbig_"));
+                  }();
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 /// returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
+/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_epi_match(auto term, auto rev_pref) {
   if (al_is_pair(rev_pref) &&
@@ -3778,16 +3822,24 @@ template <typename V = AlVal>
     al_is_pair(rev_pref) &&
     al_equal(al_head(rev_pref), sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224})) &&
     al_is_pair(al_tail(rev_pref)) &&
-    al_equal(al_head(al_tail(rev_pref)), sexp(al_sym("adr-ldr-x"), int64_t{0}, "rt_val_t"))) {
+    al_eq(al_head(al_head(al_tail(rev_pref))), al_sym("adr-ldr-x")) &&
+    al_equal(al_nth(int64_t{1}, al_head(al_tail(rev_pref))), int64_t{0}) &&
+    al_truthy(xa_be_a64_peep_epi_const_lbl_p(al_nth(int64_t{2}, al_head(al_tail(rev_pref)))))) {
     return al_list(
       int64_t{2},
       nullptr,
       al_list(
         term,
-        sexp(al_sym("adr-ldr-x"), int64_t{0}, "rt_val_t"),
+        al_head(al_tail(rev_pref)),
         sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224})
       )
     );
+  } else if (al_eq(al_head(term), al_sym("ret")) &&
+    al_is_pair(rev_pref) &&
+    al_eq(al_head(al_head(rev_pref)), al_sym("adr-ldr-x")) &&
+    al_equal(al_nth(int64_t{1}, al_head(rev_pref)), int64_t{0}) &&
+    al_truthy(xa_be_a64_peep_epi_const_lbl_p(al_nth(int64_t{2}, al_head(rev_pref))))) {
+    return al_list(int64_t{1}, nullptr, al_list(term, al_head(rev_pref)));
   } else {
     return nullptr;
   }

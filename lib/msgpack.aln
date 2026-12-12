@@ -643,12 +643,36 @@
                    (t
                     (let (((sb2 !strbuf) (guard-emit val df l1 cend sb1)))
                       (if (fx= (strbuf-len sb2) cend) sb2 (strbuf-clear! sb2)))))))))))))
-  ;; Minimal-frame recursive value step for ge-pairs so item/ep/key/s0/s stay off the Wasm32 shadow stack.
-  (def- (ge-pairs-val a) ((orig a) (tail a) (rem i64) (n i64) (df i64) (l1 i64) (cend i64) (k1 i64)
-                          (m1 i64) (val a) (sb1 !strbuf)) -> !strbuf
-    (let* (((sb2 !strbuf) (guard-emit val df l1 cend sb1)) (l2 (strbuf-len sb2)))
-      (if (fx= l2 0) sb2 (ge-pairs orig tail rem n df l2 cend k1 m1 sb2))))
-  ;; Single-pass guarded map emitter in insertion order with zero-strbuf-len inline <= 8B MStr keys and bloom uniqueness.
+  ;; Extracts (values val k-after m-after) for one map entry, with k-after < 0 on shape or budget failure.
+  (def- (ge-pair-meta a) ((item a) (df i64) (krem i64) (mask i64)) -> (values a i64 i64)
+    (if (not (pairp item))
+      (values item -1 0)
+      (let* (((ep (pair a a)) (narrow item))
+             (key (car ep))
+             (val (cdr ep))
+             (vk (if (vecp val) (node-items val) -1)))
+        (cond
+          ((fx< vk 0) (values val -1 0))
+          ((mstr-p key)
+           (let ((s0 (vec-ref (narrow key) 1)))
+             (if (not (stringp s0))
+               (values val -1 0)
+               (let* ((s (as-str s0)) (sn (string-length s))
+                      (m1 (if (fx= (fxand df 2) 0) 0 (mark-bit mask (str-bit-at s 0 sn)))))
+                 (values val (fx- (fx- krem 1) vk) m1)))))
+          ((vecp key) (values val (fx- (fx- krem (node-items key)) vk) -1))
+          (t (values val -1 0))))))
+  ;; Emits one validated map key into sb, returning an empty strbuf on error (keeps key temps off ge-pairs's stack).
+  (def- (ge-pair-emit-key a) ((item a) (df i64) (l0 i64) (cend i64) (sb !strbuf)) -> !strbuf
+    (let* (((ep (pair a a)) (narrow item))
+           (key (car ep)))
+      (if (mstr-p key)
+        (let* ((s (as-str (vec-ref (narrow key) 1))) (sn (string-length s)) (utf8 (not (fx= (fxand df 1) 0))))
+          (if (and (fx> sn 0) (fx<= sn 8) (fx<= (fx+ (fx+ l0 1) sn) cend) (or (not utf8) (span-utf8? s 0 sn)))
+            (push-fixstr8 sb s sn)
+            (emit-str-checked s utf8 l0 cend sb)))
+        (guard-emit key df l0 cend sb))))
+  ;; Single-pass guarded map emitter in insertion order (direct self-tail-recursive for O(1) Wasm32 stack).
   (def- (ge-pairs a) ((orig a) (raw a) (rem i64) (n i64) (df i64) (l0 i64) (cend i64) (krem i64) (mask i64) (sb !strbuf)) -> !strbuf
     (cond
       ((fx= rem 0)
@@ -657,47 +681,16 @@
       ((not (pairp raw)) (strbuf-clear! sb))
       (t
        (let* (((xs (pair a a)) (narrow raw))
-              (item (car xs)))
-         (if (not (pairp item))
-           (strbuf-clear! sb)
-           (let* (((ep (pair a a)) (narrow item))
-                  (key (car ep))
-                  (val (cdr ep)))
-             (cond
-               ((mstr-p key)
-                (let ((s0 (vec-ref (narrow key) 1)))
-                  (if (not (stringp s0)) (strbuf-clear! sb)
-                    (let* ((s (as-str s0)) (sn (string-length s)) (utf8 (not (fx= (fxand df 1) 0)))
-                           (m1 (if (fx= (fxand df 2) 0) 0 (mark-bit mask (str-bit-at s 0 sn)))))
-                      (if (and (fx> sn 0) (fx<= sn 8) (fx<= (fx+ (fx+ l0 1) sn) cend) (or (not utf8) (span-utf8? s 0 sn)))
-                        (let (((sb1 !strbuf) (push-fixstr8 sb s sn)) (l1 (fx+ (fx+ l0 1) sn)))
-                          (if (fx>= df 640)
-                            (ge-emit-val val df l1 cend (fx- krem 1) sb1 sb2 l2 k1
-                                         (ge-pairs orig (cdr xs) (fx- rem 1) n df l2 cend k1 m1 sb2))
-                            (let ((vk (if (vecp val) (node-items val) -1)))
-                              (if (or (fx< vk 0) (fx< (fx- (fx- krem 1) vk) 0)) (strbuf-clear! sb1)
-                                (ge-pairs-val orig (cdr xs) (fx- rem 1) n df l1 cend (fx- (fx- krem 1) vk) m1 val sb1)))))
-                        (let* (((sb1 !strbuf) (emit-str-checked s utf8 l0 cend sb)) (l1 (strbuf-len sb1)))
-                          (cond
-                            ((fx= l1 0) sb1)
-                            ((fx>= df 640)
-                             (ge-emit-val val df l1 cend (fx- krem 1) sb1 sb2 l2 k1
-                                          (ge-pairs orig (cdr xs) (fx- rem 1) n df l2 cend k1 m1 sb2)))
-                            (t (let ((vk (if (vecp val) (node-items val) -1)))
-                                 (if (or (fx< vk 0) (fx< (fx- (fx- krem 1) vk) 0)) (strbuf-clear! sb1)
-                                   (ge-pairs-val orig (cdr xs) (fx- rem 1) n df l1 cend (fx- (fx- krem 1) vk) m1 val sb1)))))))))))
-               (t
-                (let* (((sb1 !strbuf) (guard-emit key df l0 cend sb)) (l1 (strbuf-len sb1)))
-                  (if (fx= l1 0) sb1
-                    (let ((k1 (fx- krem (node-items key))))
-                      (cond
-                        ((fx< k1 0) (strbuf-clear! sb1))
-                        ((fx>= df 640)
-                         (ge-emit-val val df l1 cend k1 sb1 sb2 l2 k2
-                                      (ge-pairs orig (cdr xs) (fx- rem 1) n df l2 cend k2 -1 sb2)))
-                        (t (let ((vk (if (vecp val) (node-items val) -1)))
-                             (if (or (fx< vk 0) (fx< (fx- k1 vk) 0)) (strbuf-clear! sb1)
-                               (ge-pairs-val orig (cdr xs) (fx- rem 1) n df l1 cend (fx- k1 vk) -1 val sb1))))))))))))))))
+              (item (car xs))
+              (tail (cdr xs)))
+         (bind ((val a) (k2 i64) (m1 i64)) (ge-pair-meta item df krem mask)
+           (if (fx< k2 0)
+             (strbuf-clear! sb)
+             (let* (((sb1 !strbuf) (ge-pair-emit-key item df l0 cend sb)) (l1 (strbuf-len sb1)))
+               (if (fx= l1 0)
+                 sb1
+                 (let* (((sb2 !strbuf) (guard-emit val df l1 cend sb1)) (l2 (strbuf-len sb2)))
+                   (if (fx= l2 0) sb2 (ge-pairs orig tail (fx- rem 1) n df l2 cend k2 m1 sb2)))))))))))
   ;; Inserts an MStr entry into an all-MStr sorted prefix v[0..j] with direct slot read (no ADT match per compare).
   (def- insert-str-only ((v (!vec (pair MpVal MpVal))) (j i64) (s str) (ls i64) (b0 i64) (e (pair MpVal MpVal)))
     -> (!vec (pair MpVal MpVal))
@@ -1166,36 +1159,39 @@
                     (cond ((or (fx> cost b) (fx<= k 0)) (values (narrow nil) -1 0))
                           ((not (span-utf8? s 0 sn)) (values (narrow nil) -11 0))
                           (t (gj-pair1-val s (cdr ep) (fx- b cost) (fx- k 1) d))))))))))))
-  ;; Single-pass validated JSON array builder filling a pre-sized vector forward in place.
+  ;; Single-pass validated JSON array builder filling a pre-sized vector forward in place (direct self-tail-recursive).
   (def- (gj-items a b) ((raw a) (i i64) (n i64) (b i64) (k i64) (d i64) (dst (!vec b))) -> (values b i64 i64)
     (cond ((fx= i n) (if (null raw) (values (narrow dst) b k) (values (narrow nil) -1 0)))
           ((not (pairp raw)) (values (narrow nil) -1 0))
-          (t (let (((xs (pair a a)) (narrow raw)))
-               (gj-items-val (cdr xs) i n (car xs) b k d dst)))))
-  ;; Minimal-frame element step for gj-items so only the spine tail and cursor stay live across guard-to-json on Wasm32.
-  (def- (gj-items-val a b) ((tail a) (i i64) (n i64) (elem a) (b i64) (k i64) (d i64) (dst (!vec b))) -> (values b i64 i64)
-    (bind (v (b1 i64) (k1 i64)) (guard-to-json elem b k d)
-      (if (fx< b1 0) (values (narrow nil) b1 0) (gj-items tail (fx+ i 1) n b1 k1 d (put dst i v)))))
-  ;; Single-pass validated JSON object builder using direct map-has and map-put without checking empty maps.
+          (t (let* (((xs (pair a a)) (narrow raw)) (tail (cdr xs)))
+               (bind (v (b1 i64) (k1 i64)) (guard-to-json (car xs) b k d)
+                 (if (fx< b1 0) (values (narrow nil) b1 0) (gj-items tail (fx+ i 1) n b1 k1 d (put dst i v))))))))
+  ;; Validates one JSON object map key for gj-pairs, returning (values key-str val b1 k1) with b1 < 0 on error.
+  (def- (gj-pair-key a b) ((item a) (first bool) (b i64) (k i64) (acc (map str b))) -> (values str a i64 i64)
+    (if (not (pairp item))
+      (values "" item -1 0)
+      (let* (((ep (pair a a)) (narrow item)) (key (car ep)) (val (cdr ep)))
+        (if (not (mstr-p key))
+          (values "" val -13 0)
+          (let ((s0 (vec-ref (narrow key) 1)))
+            (if (not (stringp s0))
+              (values "" val -1 0)
+              (let* ((s (as-str s0)) (sn (string-length s)) (cost (fx+ sn (len-head sn 32 t))))
+                (cond ((or (fx> cost b) (fx<= k 0)) (values "" val -1 0))
+                      ((not (span-utf8? s 0 sn)) (values "" val -11 0))
+                      ((and (not first) (map-has acc s)) (values "" val -12 0))
+                      (t (values s val (fx- b cost) (fx- k 1)))))))))))
+  ;; Single-pass validated JSON object builder (direct self-tail-recursive for O(1) Wasm32 stack).
   (def- (gj-pairs a b) ((raw a) (rem i64) (first bool) (b i64) (k i64) (d i64) (acc (map str b))) -> (values b i64 i64)
     (cond
       ((fx= rem 0) (if (null raw) (values (narrow acc) b k) (values (narrow nil) -1 0)))
       ((not (pairp raw)) (values (narrow nil) -1 0))
-      (t (let* (((xs (pair a a)) (narrow raw)) (item (car xs)))
-           (if (not (pairp item)) (values (narrow nil) -1 0)
-             (let* (((ep (pair a a)) (narrow item)) (key (car ep)))
-               (if (not (mstr-p key)) (values (narrow nil) -13 0)
-                 (let ((s0 (vec-ref (narrow key) 1)))
-                   (if (not (stringp s0)) (values (narrow nil) -1 0)
-                     (let* ((s (as-str s0)) (sn (string-length s)) (cost (fx+ sn (len-head sn 32 t))))
-                       (cond ((or (fx> cost b) (fx<= k 0)) (values (narrow nil) -1 0))
-                             ((not (span-utf8? s 0 sn)) (values (narrow nil) -11 0))
-                             ((and (not first) (map-has acc s)) (values (narrow nil) -12 0))
-                             (t (gj-pairs-val (cdr xs) (fx- rem 1) s (cdr ep) (fx- b cost) (fx- k 1) d acc)))))))))))))
-  ;; Minimal-frame value step for gj-pairs so item/ep/key/s0/sn stay off the Wasm32 shadow stack across guard-to-json.
-  (def- (gj-pairs-val a b) ((tail a) (rem i64) (s str) (val a) (b i64) (k i64) (d i64) (acc (map str b))) -> (values b i64 i64)
-    (bind (v (b1 i64) (k1 i64)) (guard-to-json val b k d)
-      (if (fx< b1 0) (values (narrow nil) b1 0) (gj-pairs tail rem nil b1 k1 d (map-put acc s v)))))
+      (t (let* (((xs (pair a a)) (narrow raw)) (tail (cdr xs)))
+           (bind ((s str) (val a) (b0 i64) (k0 i64)) (gj-pair-key (car xs) first b k acc)
+             (if (fx< b0 0)
+               (values (narrow nil) b0 0)
+               (bind (v (b1 i64) (k1 i64)) (guard-to-json val b0 k0 d)
+                 (if (fx< b1 0) (values (narrow nil) b1 0) (gj-pairs tail (fx- rem 1) nil b1 k1 d (map-put acc s v))))))))))
   ;; Single-pass arity-indexed guarded converter to native JSON; negative b1 encodes structural (-1) or JSON (-10..-15) errors.
   (def- (guard-to-json a b) ((raw a) (b i64) (k i64) (d i64)) -> (values b i64 i64)
     (if (or (fx<= b 0) (fx<= k 0) (not (vecp raw))) (values (narrow nil) -1 0)
@@ -1259,26 +1255,31 @@
     (bind ((v MpVal) (rem2 i64) (k2 i64)) (from-json val bytes left depth)
       (if (fx< rem2 0) (values (MNil) rem2 k2)
         (values (MMap (list (cons (MStr ks) v)) 1 (fx+ (fx- rem0 rem2) 1) (fx+ 1 (fx- k0 k2)) (fx+ (child-depth v) 1)) rem2 k2))))
-  ;; Minimal-frame value step for multi-entry JSON object conversion so key/kn/ksz stay off the Wasm32 shadow stack.
-  (def- (from-pairs-val a c) ((m (map c a)) (rest (list c)) (ks str) (val a) (n i64) (hd i64) (rem0 i64) (k0 i64)
-                              (bytes i64) (left i64) (depth i64) (acc (list (pair MpVal MpVal))) (d i64)) -> (values MpVal i64 i64)
-    (bind ((v MpVal) (rem2 i64) (k2 i64)) (from-json val bytes left depth)
-      (if (fx< rem2 0) (values (MNil) rem2 k2)
-        (let ((vd (child-depth v)))
-          (from-pairs m rest n hd rem0 k0 rem2 k2 depth (cons (cons (MStr ks) v) acc) (if (fx> vd d) vd d))))))
-  ;; Converts JSON object keys and values in one frame per nesting level, building MMap directly on completion.
+  ;; Validates one JSON object key for from-pairs, returning (values ks b1 k1) with b1 < 0 on error.
+  (def- (from-pair-key c) ((key c) (bytes i64) (left i64)) -> (values str i64 i64)
+    (cond
+      ((fx< left 2) (values "" -2 0))
+      ((not (stringp key)) (values "" -9 0))
+      (t (let* ((ks (as-str key)) (kn (string-length ks)) (ksz (fx+ kn (len-head kn 32 t))))
+           (cond ((fx> ksz bytes) (values "" -4 0))
+                 ((not (span-utf8? ks 0 kn)) (values "" -5 0))
+                 (t (values ks (fx- bytes ksz) (fx- left 1))))))))
+  ;; Converts JSON object keys and values (direct self-tail-recursive for O(1) Wasm32 stack).
   (def- (from-pairs a c) ((m (map c a)) (keys (list c)) (n i64) (hd i64) (rem0 i64) (k0 i64)
                           (bytes i64) (left i64) (depth i64) (acc (list (pair MpVal MpVal))) (d i64)) -> (values MpVal i64 i64)
     (if (null keys)
       (values (MMap (rev-onto acc nil) n (fx+ (fx- rem0 bytes) hd) (fx+ 1 (fx- k0 left)) (fx+ d 1)) bytes left)
-      (let ((key (car keys)))
-        (cond
-          ((fx< left 2) (values (MNil) -2 0)) ((not (stringp key)) (values (MNil) -9 0))
-          (t (let* ((ks (as-str key)) (kn (string-length ks)) (ksz (fx+ kn (len-head kn 32 t))))
-               (cond ((fx> ksz bytes) (values (MNil) -4 0)) ((not (span-utf8? ks 0 kn)) (values (MNil) -5 0))
-                     ((and (fx= n 1) (null (cdr keys)))
-                      (from-pair1-val ks (get m key) rem0 k0 (fx- bytes ksz) (fx- left 1) depth))
-                     (t (from-pairs-val m (cdr keys) ks (get m key) n hd rem0 k0 (fx- bytes ksz) (fx- left 1) depth acc d)))))))))
+      (let ((key (car keys)) (rest (cdr keys)))
+        (bind ((ks str) (b1 i64) (k1 i64)) (from-pair-key key bytes left)
+          (cond
+            ((fx< b1 0) (values (MNil) b1 0))
+            ((and (fx= n 1) (null rest))
+             (from-pair1-val ks (get m key) rem0 k0 b1 k1 depth))
+            (t (bind ((v MpVal) (rem2 i64) (k2 i64)) (from-json (get m key) b1 k1 depth)
+                 (if (fx< rem2 0)
+                   (values (MNil) rem2 k2)
+                   (let ((vd (child-depth v)))
+                     (from-pairs m rest n hd rem0 k0 rem2 k2 depth (cons (cons (MStr ks) v) acc) (if (fx> vd d) vd d)))))))))))
   ;; Converts one native JSON node, consuming budgets before descending or allocating.
   (def- (from-json a) ((x a) (bytes i64) (left i64) (depth i64)) -> (values MpVal i64 i64)
     (cond

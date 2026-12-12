@@ -495,6 +495,19 @@
           (fence-accept-loop (cdr q) new-ifc-ep (cons c kept) evicted)
           (fence-accept-loop (cdr q) new-ifc-ep kept (fx+ evicted 1))))))
 
+  ;; Persist an updated listener and decrement active-count if it transitioned open -> closed.
+  (def- table-put-listener ((tbl TcpSrvTable) (listen-id i64) (was-open bool)
+                            (lsn TcpListener)) -> TcpSrvTable
+    (let ((ac (if (and was-open (not (tcplistener-open lsn)))
+                (sub-clamp0 (tcpsrvtable-active-count tbl) 1)
+                (tcpsrvtable-active-count tbl))))
+      (make-tcpsrvtable
+        (put (tcpsrvtable-listeners tbl) listen-id lsn)
+        (tcpsrvtable-active-conns tbl) (tcpsrvtable-tw-table tbl)
+        (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+        ac (tcpsrvtable-max-listeners tbl) (tcpsrvtable-max-conns-total tbl)
+        (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl))))
+
   ;; Interface fence handler: rotates cookie secret past both epochs (so zero pre-fence cookies
   ;; survive), updates ifc-epoch, clears half-open backlog, flushes consumed-cookie ledger,
   ;; and evicts accept-queue children bound to the old ifc-epoch (releasing their TW & conn credits).
@@ -509,6 +522,9 @@
              (fq (fence-accept-loop (tcplistener-accept-queue lsn) new-ifc-ep nil 0))
              (evicted (cdr fq))
              (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted))
+             (ac2 (if (and sat (tcplistener-open lsn))
+                    (sub-clamp0 (tcpsrvtable-active-count tbl) 1)
+                    (tcpsrvtable-active-count tbl)))
              (lsn2 (tcplistener-with-open
                      (tcplistener-with-reserved-conns
                        (tcplistener-with-accept-queue
@@ -524,7 +540,7 @@
           (put (tcpsrvtable-listeners tbl) listen-id lsn2)
           (tcpsrvtable-active-conns tbl) tw2
           (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
-          (tcpsrvtable-active-count tbl) (tcpsrvtable-max-listeners tbl)
+          ac2 (tcpsrvtable-max-listeners tbl)
           (tcpsrvtable-max-conns-total tbl)
           (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) evicted)
           (tcpsrvtable-conn-listeners tbl)))))
@@ -739,12 +755,15 @@
       (make-tcpsrvstepout tbl nil "ERR_ENOENT")
       (let* ((lsn0 (get (tcpsrvtable-listeners tbl) listen-id))
              (lsn (maybe-auto-rotate-cookie lsn0 now-ms t))
+             (tbl-base (if (and (tcplistener-open lsn0) (not (tcplistener-open lsn)))
+                         (table-put-listener tbl listen-id t lsn)
+                         tbl))
              (pisn32 (ta/os-net-tcp-u32 peer-isn))
              (exp-fbit (if (fx= (tcplistener-family lsn) 6) 2 1))
              (mss-floor (if (fx= (tcplistener-family lsn) 6) (sa/SRV-MIN-MSS-V6) (sa/SRV-MIN-MSS-V4))))
         (if (or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)
                 (and (fx> peer-mss 0) (fx< peer-mss mss-floor)))
-          (make-tcpsrvstepout tbl nil "ERR_ARG")
+          (make-tcpsrvstepout tbl-base nil "ERR_ARG")
           (let* ((zone-ok (b01 (and (or (fx= peer-zone 1) (fx= peer-zone 2))
                                     (fx= peer-family-bit exp-fbit)
                                     (fx= (fxand (tcplistener-family-mask lsn) peer-family-bit)
@@ -765,14 +784,14 @@
             (if (not (null dup-ent))
               ;; Duplicate (peer-ip, peer-port, peer-isn): treat as SYN+ACK retransmit.
               (if (or (fx<= syn-rem 0) (fx= zone-ok 0) (fx= live-ok 0))
-                (make-tcpsrvstepout tbl nil "ERR_QUOTA")
+                (make-tcpsrvstepout tbl-base nil "ERR_QUOTA")
                 (match (l2/l2l3-rate-window-try (tcplistener-syn-rate lsn) now-ms)
-                  ((res/Err _e) (make-tcpsrvstepout tbl nil "ERR_QUOTA"))
+                  ((res/Err _e) (make-tcpsrvstepout tbl-base nil "ERR_QUOTA"))
                   ((res/Ok sr2)
                    (let* ((lsn2 (tcplistener-with-syn-rate
                                   (tcplistener-with-syn-backlog lsn (cdr dup)) sr2))
                           (tbl2 (tcpsrvtable-with-listeners
-                                  tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2))))
+                                  tbl-base (put (tcpsrvtable-listeners tbl-base) listen-id lsn2))))
                      (make-tcpsrvstepout tbl2
                                          (list (make-synack-cmd lsn2 peer-ip peer-port
                                                                 (srvsynentry-srv-isn dup-ent)
@@ -788,7 +807,7 @@
                 (if (not (sa/os-net-tcp-srv-syn-admit-ok
                            syn-rem src-cnt (length bl-eff) (tcplistener-max-syn-backlog lsn)
                            zone-ok live-ok))
-                  (make-tcpsrvstepout tbl nil "ERR_QUOTA")
+                  (make-tcpsrvstepout tbl-base nil "ERR_QUOTA")
                   (match (l2/l2l3-rate-window-try (tcplistener-syn-rate lsn) now-ms)
                     ((res/Err _e) (make-tcpsrvstepout tbl nil "ERR_QUOTA"))
                     ((res/Ok sr2)
@@ -938,10 +957,11 @@
       ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535))
        (make-tcpsrvstepout tbl nil "ERR_ARG"))
       (t
-       (let* ((lsn0 (maybe-auto-rotate-cookie (get (tcpsrvtable-listeners tbl) listen-id) now-ms nil))
+       (let* ((lsn-pre (get (tcpsrvtable-listeners tbl) listen-id))
+             (lsn0 (maybe-auto-rotate-cookie lsn-pre now-ms nil))
              (bl-sw (sweep-syn-backlog (tcplistener-syn-backlog lsn0) now-ms nil))
              (lsn (tcplistener-with-syn-backlog lsn0 bl-sw))
-             (tbl-sw (tcpsrvtable-with-listeners tbl (put (tcpsrvtable-listeners tbl) listen-id lsn)))
+             (tbl-sw (table-put-listener tbl listen-id (tcplistener-open lsn-pre) lsn))
              (tk (take-syn-entry bl-sw peer-ip peer-port nil))
              (ent (car tk)))
         (if (null ent)

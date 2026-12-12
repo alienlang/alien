@@ -877,18 +877,24 @@
            "(export-c \"s1_entry\" s1-entry () -> i64)\n"))
     t))
 
-;; Run live Node.js verification of bpk_wasm.wasm AND instantiate s1_tree.wasm (proving Element table layout valid at instantiation).
+;; Run live Node.js verification of bpk_wasm.wasm, bpk_lab.mjs interactive inspector, AND instantiate s1_tree.wasm.
 (def- run-wasm-node-check ((nd-p str) (wasm-o str) (s1-tw str)) -> bool (!io !exec)
-  (let ((js (cat "const fs=require('fs'),b=fs.readFileSync(process.argv[1]),s1=fs.readFileSync(process.argv[2]);"
-                 "const si=new WebAssembly.Instance(new WebAssembly.Module(s1),{}).exports;"
-                 "si.alien_lib_init();if(si.s1_entry()!==1n)process.exit(1);"
-                 "const e=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;"
-                 "e.alien_lib_init();"
-                 "if(e.bpk_wasm_boot_init()!==0n||e.bpk_wasm_neg_checks()!==0n||e.bpk_wasm_verify_sig(1n)!==0n)process.exit(1);"
-                 "if(e.bpk_wasm_init()!==1n||e.bpk_wasm_boot_init()!==1n||e.bpk_wasm_neg_checks()!==1n)process.exit(1);"
-                 "if(e.bpk_wasm_verify_sig(1n)!==1n||e.bpk_wasm_verify_blob(1n)!==262144n)process.exit(1);"
-                 "if(e.bpk_wasm_verify_aosa1(2n)!==2n||e.bpk_wasm_run_roots(10n)!==10n)process.exit(1);")))
-    (fx= (at (sh/exec-cmd (list nd-p "-e" js wasm-o s1-tw) "") 0) 0)))
+  (let* ((js (cat "const fs=require('fs'),b=fs.readFileSync(process.argv[1]),s1=fs.readFileSync(process.argv[2]);"
+                  "const si=new WebAssembly.Instance(new WebAssembly.Module(s1),{}).exports;"
+                  "si.alien_lib_init();if(si.s1_entry()!==1n)process.exit(1);"
+                  "const e=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;"
+                  "e.alien_lib_init();"
+                  "if(e.bpk_wasm_boot_init()!==0n||e.bpk_wasm_neg_checks()!==0n||e.bpk_wasm_verify_sig(1n)!==0n)process.exit(1);"
+                  "if(e.bpk_wasm_init()!==1n||e.bpk_wasm_boot_init()!==1n||e.bpk_wasm_neg_checks()!==1n)process.exit(1);"
+                  "if(e.bpk_wasm_verify_sig(1n)!==1n||e.bpk_wasm_verify_blob(1n)!==262144n)process.exit(1);"
+                  "if(e.bpk_wasm_verify_aosa1(2n)!==2n||e.bpk_wasm_run_roots(10n)!==10n)process.exit(1);"))
+         (lab-js (cat "import fs from 'node:fs'; import { pathToFileURL } from 'node:url';"
+                      "const { loadBpkLab } = await import(pathToFileURL('examples/alien_os/bpk_lab/web/bpk_lab.mjs').href);"
+                      "const r = (await loadBpkLab(fs.readFileSync(process.argv[1]))).runAll();"
+                      "const wantHx = '554d698e83c364bf505a5c0a58448e5195da87772f4259e1f11346a5d6568fe8';"
+                      "if (!r.ok || r.boot.handoff_digest_sha256 !== wantHx || !r.tamper.ok) process.exit(1);")))
+    (and (fx= (at (sh/exec-cmd (list nd-p "-e" js wasm-o s1-tw) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list nd-p "--input-type=module" "-e" lab-js wasm-o) "") 0) 0))))
 
 ;; Audit one ELF64 .o probe at path: returns (vec ok text-bytes denied-mod syms mods) enforcing valid SHT_SYMTAB, anchor & deny list.
 (def- audit-elf-probe ((root str) (td str) (nm str) (anchor str) (deny (list str))) -> (vec any) (!io !fs-ro !exec)

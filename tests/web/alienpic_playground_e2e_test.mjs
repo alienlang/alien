@@ -370,6 +370,24 @@ const ddlRes = JSON.parse((await engine2.request({
 assert.equal(ddlRes.ok, true);
 assert(ddlRes.rendered_sql.includes("CREATE TABLE"), "render-ddl must render CREATE TABLE DDL via db.sql_render");
 
+// Wasm32 stack-safety regressions: wide 2,000-clause AQL (and ...) and non-tail recursive backend.aln must never trap.
+const wideAndAql = `(query :from posts :select (id) :where (and${" (= id 99)".repeat(2000)}))`;
+const wideRes = JSON.parse((await engine2.request({
+  method: "POST",
+  path: "/api/aql",
+  body: JSON.stringify({ aql: wideAndAql }),
+})).body);
+assert.equal(wideRes.ok, true, "Wide 2000-clause AQL (and ...) must succeed in O(1) Wasm32 stack");
+assert.equal(wideRes.rows.length, 1);
+
+const savedBackend = presets.auth_route.backend;
+const recChk = engine2.setBackendSrc('(def f () (+ 1 (f))) (route "GET" "/api/deep-rec" (f))');
+assert.equal(recChk.ok, true);
+const recResp = await engine2.request({ method: "GET", path: "/api/deep-rec" });
+assert(recResp.status >= 400, "Deep non-tail recursion in backend.aln must fail closed without Wasm32 stack trap");
+assert(recResp.body.includes("depth limit"), `Expected recursion depth error, got: ${recResp.body}`);
+engine2.setBackendSrc(savedBackend);
+
 const delRes = JSON.parse((await engine2.request({
   method: "POST",
   path: "/api/aql",
@@ -913,6 +931,8 @@ assert.equal(plusCfg.ok, true);
 const badRow = [1e39, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 0, 0];
 assert.equal(mlCall("ml_eval_split", TE2.encode(JSON.stringify({ pack_b64: recB64, rows: [badRow, mlSplit.val[0]] }))).ok, false, "Non-finite eval row must fail closed");
 assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: recB64, batch: [badRow], lr: 0.035, optimizer: "adamw" }))).ok, false, "Non-finite train row must fail closed");
+assert.equal(mlCall("ml_score_online", TE2.encode(JSON.stringify({ pack_b64: recB64, mode: "engagement", posts: [123] }))).ok, false, "Non-map online post [123] must fail closed");
+assert.equal(mlCall("ml_score_online", TE2.encode(JSON.stringify({ pack_b64: recB64, mode: "engagement", posts: [null] }))).ok, false, "Null online post [null] must fail closed");
 // Zero-mean Box-Muller sanity on ml_init_pack: odd-indexed weights (z1 = r*sin(u2)) must include negative values and balanced mean!
 const initBox = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
   model_src: '(ml-model (:arch "mlp") (:hidden-dims (32 32)))', seed: 99,

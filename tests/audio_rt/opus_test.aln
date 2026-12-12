@@ -8,6 +8,9 @@
 (import audio_rt.opus_celt_tables :as ct)
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt.opus_silk_enc :as senc)
+(import audio_rt.opus_silk_exact :as sx)
+(import audio_rt.opus_silk_dec :as sdec)
+(import audio_rt.opus_celt_dec :as cdec)
 (import audio_rt.opus :as opus)
 (import audio_rt.check :as ck)
 (import audio_rt.bounds :as bn)
@@ -570,7 +573,77 @@
                            (_ nil)))))))))))))
     (and mb10-ok silk-plc-ok celt-plc-ok)))
 
-;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, and multi-page Ogg.
+;; Verify SILK round-trip for `(ch, bw, br, nsam)` over `nf` frames returns finite non-zero energy.
+(def- check-silk-rt-case ((ch i64) (bw toc/OpusBw) (br i64) (nsam i64) (nf i64) (dc-p bool)) -> bool
+  (match (opus/opus-encoder-new ch (toc/ModeSilk) bw br)
+    ((res/Err _) nil)
+    ((res/Ok e0)
+     (match (opus/opus-decoder-new ch)
+       ((res/Err _) nil)
+       ((res/Ok d0) (check-silk-rt-loop 0 nf ch nsam dc-p e0 d0))))))
+
+;; Run `nf` frames of SILK encode + decode and check final frame has finite positive energy.
+(def- check-silk-rt-loop ((f i64) (nf i64) (ch i64) (nsam i64) (dc-p bool)
+                          (enc opus/OpusEncoder) (dec opus/OpusDecoder)) -> bool
+  (let* ((tot (fx* nsam ch))
+         (pcm (if dc-p
+                (fill-const-f64 (f64-vec-make tot 0.0) 0 tot 0.3)
+                (gen-pcm nsam ch 0 (f64-vec-make tot 0.0)))))
+    (match (opus/opus-encode-packet enc pcm nsam)
+      ((res/Err _) nil)
+      ((res/Ok ep)
+       (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+         ((res/Err _) nil)
+         ((res/Ok dp)
+          (if (fx>= (fx+ f 1) nf)
+            (and (fx= (opus/opusdecodedpacket-frames dp) nsam)
+                 (finite-energy-p (opus/opusdecodedpacket-samples dp) 0 tot 0.0 0.5))
+            (check-silk-rt-loop (fx+ f 1) nf ch nsam dc-p
+                                (opus/opusencodedpacket-encoder ep)
+                                (opus/opusdecodedpacket-decoder dp)))))))))
+
+;; Verify bit-exact `opus_silk_exact` edge cases: hostile `0`/`INT32_MIN`/`2^32`, negative truncating div,
+;; and `silk_LSHIFT_SAT32` even-mask saturation (`2147483646` at `sh=1`).
+(def- check-silk-exact-edges () -> bool
+  (and (fx= (sx/silk-div32-varq-exact 12345 0 16) 0)
+       (fx= (sx/silk-div32-varq-exact 0 -2147483648 16) 0)
+       (fx= (sx/silk-div32-varq-exact 12345 4294967296 16) 0)
+       (fx= (sx/silk-inv32-varq-exact 0 30) 0)
+       (fx= (sx/silk-inv32-varq-exact 4294967296 30) 0)
+       ;; Hostile INT32_MIN must not crash.
+       (fx>= (sx/silk-div32-varq-exact -2147483648 -2147483648 16) -2147483648)
+       (fx>= (sx/silk-inv32-varq-exact -2147483648 30) -2147483648)
+       ;; Saturating left shift by 2 matches `silk_LSHIFT_SAT32` (`2147483647 >> 2 << 2 = 2147483644`).
+       (fx= (sx/silk-div32-varq-exact 2100000 1 10) 2147483644)
+       ;; Negative operand truncating division matches C `silk_DIV32_varQ(-1000, 3, 10) = -341334`.
+       (fx= (sx/silk-div32-varq-exact -1000 3 10) -341334)))
+
+;; Verify range-coder ICDF/tell-frac/patch bounds and CELT/SILK decoder entrypoint validation fail closed.
+(def- check-rc-and-decoder-bounds () -> bool
+  (let* ((ff (mk-bytes 4 255))
+         (unterm (i64-vec-from-list (list 128 64)))
+         (good-icdf (i64-vec-from-list (list 128 0)))
+         (d-unterm (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) unterm 0 8) (rc/ecdec-error d1)))
+         (d-neg-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf -1 8) (rc/ecdec-error d1)))
+         (d-oob-idx (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 9 8) (rc/ecdec-error d1)))
+         (d-bad-ftb (bind (_s d1) (rc/ec-dec-icdf (rc/ec-dec-init ff) good-icdf 0 31) (rc/ecdec-error d1)))
+         (d-zero-rng (rc/ec-dec-update (rc/ec-dec-init "\x00\x00") 1 1 2))
+         (tf-zero (rc/ec-dec-tell-frac d-zero-rng))
+         (e-patch0 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 0)))
+         (e-patch9 (rc/ecenc-error (rc/ec-enc-patch-initial-bits (rc/ec-enc-init 16) 1 9)))
+         (e-icdf-oob (rc/ecenc-error (rc/ec-enc-icdf (rc/ec-enc-init 16) 5 good-icdf 0 8)))
+         (e-uint-bad (rc/ecenc-error (rc/ec-enc-uint (rc/ec-enc-init 16) 3 2)))
+         (c-bad-lm (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 5 0 21 1 nil) (f64-vec-len p)))
+         (c-bad-end (bind (p _s _d) (cdec/celt-decode-frame (cdec/celt-dec-new 1) (rc/ec-dec-init "abcd") 4 2 0 25 1 nil) (f64-vec-len p)))
+         (s-bad-fs (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 0 40 1 nil) (f64-vec-len p)))
+         (s-bad-dur (bind (p _s _d) (sdec/silk-decode-packet-frame (sdec/silk-dec-new 1) (rc/ec-dec-init "abcd") 16 -20 1 nil) (f64-vec-len p))))
+    (and d-unterm d-neg-idx d-oob-idx d-bad-ftb
+         (fx= tf-zero (fxshl (rc/ec-dec-tell d-zero-rng) 3))
+         e-patch0 e-patch9 e-icdf-oob e-uint-bad
+         (fx= c-bad-lm 0) (fx= c-bad-end 0) (fx= s-bad-fs 0) (fx= s-bad-dur 0))))
+
+;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, SILK edge regressions,
+;; `opus_silk_exact` guards, and multi-page Ogg.
 (def- test-group-6-adversarial () -> bool
   (let* ((se0 (senc/silk-enc-new 1 16))
          (ec0 (rc/ec-enc-init 16))
@@ -614,7 +687,14 @@
          (check-extreme-finite-no-poison (toc/ModeSilk) (toc/BwWb) 1e300)
          (check-extreme-finite-no-poison (toc/ModeHybrid) (toc/BwFb) 1e300)
          (check-rc-hardening)
+         (check-rc-and-decoder-bounds)
          (check-silk-mb10-and-plc)
+         ;; Regression: MB 12 kHz 10 ms mono (`flen=120 < plen=128`), WB 10 ms mono, DC 10 ms, stereo 6 kbps mid-only.
+         (check-silk-rt-case 1 (toc/BwMb) 16000 480 6 nil)
+         (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 nil)
+         (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 t)
+         (check-silk-rt-case 2 (toc/BwWb) 6000 960 6 nil)
+         (check-silk-exact-edges)
          multi-ogg-ok)))
 
 ;; Run all 6 pure Opus test groups; returns `0` on full pass or 1-based failing group index.

@@ -226,8 +226,28 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                     ],
                     [
                         "if",
-                        ["and", ["!=", "wt", 0], ["!=", "want", 0], ["==", ["and", "cell", 16711680], 0]],
-                        ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
+                        ["and", ["!=", "wt", 0], ["!=", "want", 0]],
+                        [
+                            "progn",
+                            [
+                                "if",
+                                ["==", ["and", "cell", 16711680], 0],
+                                ["progn", ["store-rel", "i64", ["i64->ptr", "hp"], 0, ["+", "cell", 65536]], ["ret", 0]]
+                            ],
+                            [
+                                "if",
+                                [
+                                    "and",
+                                    ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0],
+                                    [
+                                        ">",
+                                        ["load-acq", "i64", ["i64->ptr", "nsb"], 32],
+                                        ["+", ["load", "i64", ["i64->ptr", "sp"], 32], 1]
+                                    ]
+                                ],
+                                ["ret", 0]
+                            ]
+                        ]
                     ],
                     [
                         "if",
@@ -296,6 +316,7 @@ private func xaAcrReactorCoreShardRoutines() -> Any? {
                                     ["ret", 1]
                                 ]
                             ],
+                            ["if", ["!=", ["load", "i64", ["i64->ptr", "sp"], 64], 0], ["ret", 0]],
                             [
                                 "store-rel",
                                 "i64",
@@ -1251,6 +1272,20 @@ private func xaAcrReactorCoreFdstRoutines() -> Any? {
                     "portable",
                     ["if", ["<=", "ns", 0], ["tailcall", "rt_acr_sys_epoll_pwait", "epfd", "buf", 64, "ns", 0, 8]],
                     [
+                        "if",
+                        [">=", "ns", 10000000],
+                        [
+                            "tailcall",
+                            "rt_acr_sys_epoll_pwait",
+                            "epfd",
+                            "buf",
+                            64,
+                            ["sdiv", ["+", "ns", 999999], 1000000],
+                            0,
+                            8
+                        ]
+                    ],
+                    [
                         "let",
                         [["disabled", "i64", ["sym-addr", "acr_reactor_no_pwait2"]]],
                         [
@@ -1490,24 +1525,44 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                     ["if", ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 2], 0], 1, 0]
                                 ],
                                 [
-                                    "now",
+                                    "need_clk",
                                     "i64",
                                     [
                                         "if",
                                         [
                                             "or",
                                             ["!=", "ndl", 0],
-                                            ["!=", "def_rel", 0],
-                                            ["and", ["!=", "blocking", 0], [">", "timer_dl", 0]]
+                                            ["and", ["!=", "blocking", 0], ["or", [">", "timer_dl", 0], ["!=", "def_rel", 0]]],
+                                            ["and", ["!=", "def_rel", 0], ["==", "is_own", 0]]
                                         ],
-                                        ["call", "rt_acr_now_ns"],
+                                        1,
                                         0
                                     ]
                                 ],
+                                ["now", "i64", 0],
                                 ["arm_now", "i64", 0],
                                 ["ns", "i64", 0],
                                 ["do_wait", "i64", 1]
                             ],
+                            [
+                                "if",
+                                ["and", ["==", "need_clk", 0], ["!=", "def_rel", 0], ["!=", "is_own", 0]],
+                                [
+                                    "let",
+                                    [["pc_d", "i64", ["+", ["load", "i64", ["i64->ptr", ["+", "stc", 128104]], 0], 1]]],
+                                    ["store", "i64", ["i64->ptr", ["+", "stc", 128104]], 0, "pc_d"],
+                                    [
+                                        "if",
+                                        [
+                                            "or",
+                                            ["==", ["and", "pc_d", 3], 0],
+                                            ["<=", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0], 1]
+                                        ],
+                                        ["set!", "need_clk", 1]
+                                    ]
+                                ]
+                            ],
+                            ["if", ["!=", "need_clk", 0], ["set!", "now", ["call", "rt_acr_now_ns"]]],
                             [
                                 "if",
                                 ["!=", "is_own", 0],
@@ -1524,7 +1579,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                         ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0],
                                         [
                                             "if",
-                                            ["==", "blocking", 0],
+                                            ["!=", "need_clk", 0],
                                             [
                                                 "let",
                                                 [["t0", "i64", ["load", "i64", ["i64->ptr", ["+", "stc", 127512]], 0]]],
@@ -4793,7 +4848,7 @@ private func xaAcrReactorWaitParkFastRoutines() -> Any? {
                             ],
                             ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0],
                             ["if", ["!=", "ps_u", 0], ["store-rel", "i64", ["i64->ptr", "ps_u"], 0, 0]],
-                            ["call-void", "rt_acr_park_wait_io", "act"],
+                            xaAcrLinksIoFastHandoffForm(127),
                             [
                                 "while",
                                 ["==", ["load-acq", "i64", ["i64->ptr", "w"], 56], 0],

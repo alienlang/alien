@@ -2234,10 +2234,12 @@ fn xa_air_rt_w1d_aead_aes_dispatch() -> Val {
                         vec![sym("!="), vec![sym("and"), sym("fl"), 2], 0],
                         vec![
                             sym("let"),
-                            vec![vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 24]]],
+                            vec![vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 40]]],
                             vec![sym("store"), sym("i64"), sym("ctx"), 0, sym("kp")],
                             vec![sym("store"), sym("i64"), sym("ctx"), 8, sym("bp")],
                             vec![sym("store"), sym("i64"), sym("ctx"), 16, sym("op")],
+                            vec![sym("store"), sym("i64"), sym("ctx"), 24, 0],
+                            vec![sym("store"), sym("i64"), sym("ctx"), 32, 0],
                             vec![
                                 sym("let"),
                                 vec![

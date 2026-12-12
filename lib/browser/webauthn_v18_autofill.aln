@@ -33,5 +33,19 @@
                            (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair (pair vb/VaultBroker bv17/VaultV17PwdStore) vbr/VaultBrowserBlindOut)
                      (pair vb/VaultBroker abi/VaultCommittedErr))
-    (bv17/vlt-v17-blind-form-autofill b pwd-st lease-id caller-dom bctx live-bctx req live-req
-      t-lo-ms t-hi-ms now-ms mid-b-fn rng)))
+    (let ((cross-ok
+            (and (equal (bv17/vaultv17autofillreq-ctl-name req) (bv17/vaultv17autofillreq-ctl-name live-req))
+                 (bv17/vaultv17autofillreq-is-pwd req)
+                 (bv17/vaultv17autofillreq-is-pwd live-req)
+                 (fx= (bv17/vaultv17autofillreq-parse-gen req) (vbr/vaultbrowserctx-doc-gen bctx))
+                 (fx= (bv17/vaultv17autofillreq-parse-gen live-req) (vbr/vaultbrowserctx-doc-gen live-bctx))
+                 (fx= (bv17/vaultv17autofillreq-form-id req) (vbr/vaultbrowserctx-form-id bctx))
+                 (fx= (bv17/vaultv17autofillreq-ctl-id req) (vbr/vaultbrowserctx-ctl-id bctx))
+                 (fx= (bv17/vaultv17autofillreq-ctl-kind req) (vbr/vaultbrowserctx-ctl-kind bctx))
+                 (equal (vbr/vaultbrowserctx-origin-str bctx) (vbr/vaultbrowserctx-origin-str live-bctx))
+                 (not (vbr/vaultbrowserctx-tab-drained bctx))
+                 (not (vbr/vaultbrowserctx-tab-drained live-bctx)))))
+      (if (not cross-ok)
+        (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "autofill req/bctx cross-binding mismatch" nil)))
+        (bv17/vlt-v17-blind-form-autofill b pwd-st lease-id caller-dom bctx live-bctx req live-req
+          t-lo-ms t-hi-ms now-ms mid-b-fn rng)))))

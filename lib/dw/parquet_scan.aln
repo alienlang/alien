@@ -819,22 +819,31 @@
       (_ t)))
 
   ;; Footer zone zm reconciled with the decoded chunk col of `rows` rows. Footer statistics are untrusted input: NULL
-  ;; counts come from the validity bitmap, and an integer zone whose [min, max] misses a decoded lane is rebuilt from
-  ;; the data, so the non-NULL kernels and DirectArray grouping never act on statistics the pages contradict. zst is
-  ;; the fast-path lane status against [min, max] (2 every lane inside, 1 one outside, -1 not checked).
+  ;; counts come from the validity bitmap, float/string zones and wide or contradicted integer zones are rebuilt from
+  ;; the decoded data so downstream pruning and metadata aggregates never act on untrusted footer bounds.
   (def- reconcile-zone ((zm c/DwZoneMap) (col c/DwColChunk) (rows i64) (zst i64)) -> c/DwZoneMap
     (let* ((bm (c/dw-col-valid col))
            (nv (if (null bm) rows (c/dw-valid-count bm rows)))
            (nl (if (fx< nv rows) (fx- rows nv) 0))
-           (nn (fx- rows nl)))
+           (nn (fx- rows nl))
+           (full (fx= (c/dw-col-len col) rows)))
       (match zm
         ((c/IntZone lo hi _ _ f)
-         (if (cond ((fx= zst 2) t) ((fx= zst 1) nil) (t (int-lanes-in-zone-p col lo hi)))
-           (c/IntZone lo hi nn nl f)
-           (c/dw-zone-build-col col)))
+          (let ((wide (or (fx= lo (s/DW-I61-MIN)) (fx= hi (s/DW-I61-MAX)))))
+            (cond
+              ((and (or (not full) (not wide))
+                    (cond ((fx= zst 2) t) ((fx= zst 1) nil) (t (int-lanes-in-zone-p col lo hi))))
+               (c/IntZone lo hi nn nl f))
+              (full (c/dw-zone-build-col col))
+              (t (c/IntZone lo hi nn nl f)))))
         ((c/FltZone mn mx _ _ _ f)
-         (if (fx> nn 0) (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))) (c/FltZone mn mx 0 nl 0 f)))
-        ((c/StrZone u0 u1 s0 s1 hm _ _ f) (c/StrZone u0 u1 s0 s1 hm nn nl f)))))
+          (cond
+            (full (c/dw-zone-build-col col))
+            ((fx> nn 0)
+             (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))))
+            (t (c/FltZone mn mx 0 nl 0 f))))
+        ((c/StrZone u0 u1 s0 s1 hm _ _ f)
+         (if full (c/dw-zone-build-col col) (c/StrZone u0 u1 s0 s1 hm nn nl f))))))
 
   ;; Chunks and reconciled zones of decode-wk-loop pairs prs as two parallel vectors appended to cs and zs.
   (def- unzip-cz ((prs (list (pair c/DwColChunk c/DwZoneMap))) (cs (pvec c/DwColChunk)) (zs (pvec c/DwZoneMap)))

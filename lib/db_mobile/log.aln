@@ -256,18 +256,24 @@
            ((NextShort) (stop-at hdr acc expected required off t nil))
            ((NextInvalid r) (stop-at hdr acc expected required off t r))))))
 
-  ;; One skipped frame at or below the cut, by header alone (no allocation on the success path).
+  ;; Skip frames at or below the cut by header alone (self-tail-recursive so Wasm32 --wasm-no-tail-call stays O(1) stack).
   (def- skip-step ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
                    (open? bool) (overlap? bool) (budget i64) (acc (list Frame))) -> (res/Result Scan LogErr)
-    (let ((next (skip-at raw off (logheader-salt hdr) expected)))
-      (cond
-        ((fx>= next 0)
-         (if (fx= expected (dbt/DB-U60-MAX))
-           (scan-done hdr acc expected next (and open? (fx< next (len raw))))
-           (scan-loop raw hdr next (fx+ expected 1) cut required stop open? overlap? budget acc)))
-        ((fx= next -3) (stop-at hdr acc expected required off nil nil))
-        ((fx= next -1) (stop-at hdr acc expected required off t nil))
-        (t (stop-at hdr acc expected required off t "frame header invalid")))))
+    (cond
+      ((fx> expected stop)
+       (if (and overlap? (match (next-at raw off (logheader-salt hdr) expected) ((NextFrame _) t) (_ nil)))
+         (res/Err (LogCorrupt "frame beyond the bound overlaps the next log"))
+         (scan-done hdr acc (fx- expected 1) off nil)))
+      ((fx> expected cut) (scan-loop raw hdr off expected cut required stop open? overlap? budget acc))
+      (t (let ((next (skip-at raw off (logheader-salt hdr) expected)))
+           (cond
+             ((fx>= next 0)
+              (if (fx= expected (dbt/DB-U60-MAX))
+                (scan-done hdr acc expected next (and open? (fx< next (len raw))))
+                (skip-step raw hdr next (fx+ expected 1) cut required stop open? overlap? budget acc)))
+             ((fx= next -3) (stop-at hdr acc expected required off nil nil))
+             ((fx= next -1) (stop-at hdr acc expected required off t nil))
+             (t (stop-at hdr acc expected required off t "frame header invalid")))))))
 
   ;; The scan cannot read frame expected at off: an error if that frame is required (truncated when the bytes
   ;; ran out, corrupt when reason is given), else the end of the optional tail (cut? when bytes remain).

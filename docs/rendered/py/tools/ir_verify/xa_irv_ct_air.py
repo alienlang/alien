@@ -2386,11 +2386,13 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     if (not al_truthy(xct_all_p([a, cnt]))):
         return c
     elif (k is None):
+        r0 = xct_data([a, cnt])
+        r = (map_put(r0, 4, True) if (al_equal(op, "l.sar") and al_truthy(xct_fx(a))) else r0)
         return xct_def((
             xct_viol(c, (xct_where(c) + ": secret variable shift count in " + op))
             if al_truthy(xct_s(cnt))
             else c
-        ), dst, xct_data([a, cnt]))
+        ), dst, r)
     elif al_equal(op, "l.shl"):
         c1 = (
             map_put(c, "cdefs", map_put(c.get("cdefs"), ("sh3:" + dst), xct_vn(c, nth(0, args))))

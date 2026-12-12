@@ -1100,6 +1100,8 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 		return alCat(mode, " does not support --sdk-version")
 	} else if (!(alGet(opts, "lib-prefix") == nil)) {
 		return alCat(mode, " does not support --lib-prefix")
+	} else if alTruthy(alGet(opts, "freestanding")) {
+		return alCat(mode, " does not support --freestanding")
 	} else {
 		return nil
 	}

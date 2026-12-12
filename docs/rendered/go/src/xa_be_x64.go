@@ -936,7 +936,6 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 	case 114:
 		if (alEqual(rtName, "rt_b_reverse") ||
 			alEqual(rtName, "rt_b_read_file") ||
-			alEqual(rtName, "rt_b_sys_random_bytes") ||
 			alEqual(rtName, "rt_b_recv_timeout") ||
 			alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
@@ -968,6 +967,7 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_sys_mkdir") ||
 			alEqual(rtName, "rt_b_sys_unlink") ||
 			alEqual(rtName, "rt_b_sys_readdir") ||
+			alEqual(rtName, "rt_b_sys_random_bytes") ||
 			alEqual(rtName, "rt_b_slice_to_string") ||
 			alEqual(rtName, "rt_b_slice_to_symbol") ||
 			alEqual(rtName, "rt_b_shm_ring_attach") ||
@@ -4421,7 +4421,8 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		insts := xaAirBlkInsts(blk)
 		ni := xaAirVNinsts(insts)
 		coldSeed := (cspOff | func() any {
-			if (pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "cold"))) {
+			if (pairp(battrs) &&
+				(alTruthy(xaAirVHasAttrP(battrs, "cold")) || alTruthy(xaAirVHasAttrP(battrs, "pwf-cold")))) {
 				return 1024
 			} else if (i == 0) {
 				return 2048

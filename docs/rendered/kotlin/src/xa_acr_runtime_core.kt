@@ -5631,18 +5631,16 @@ private fun xaAcrRtCoreRunqueuePop(): Any? {
                                 "or",
                                 listOf("==", "stc", 0L),
                                 listOf(
-                                    "<=",
-                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128064L)), 0L),
-                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L)
+                                    "and",
+                                    listOf(
+                                        "<=",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128064L)), 0L),
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L)
+                                    ),
+                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L)
                                 )
                             ),
-                            listOf(
-                                "store-rel",
-                                "i64",
-                                listOf("i64->ptr", "w"),
-                                160L,
-                                listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 160L), 1L)
-                            )
+                            listOf("xadd", "i64", listOf("i64->ptr", "w"), 160L, 1L)
                         )
                     )
                 )
@@ -5797,7 +5795,10 @@ private fun xaAcrRtCorePeerWake(): Any? {
             ),
             listOf(
                 "let",
-                listOf(listOf("cl_q", "i64", 0L)),
+                listOf(
+                    listOf("cl_q", "i64", 0L),
+                    listOf("stc_q", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "skip_w"), 48L))
+                ),
                 xaAcrClLenSetForm("skip_w", "cl_q"),
                 listOf(
                     "let",
@@ -5805,7 +5806,24 @@ private fun xaAcrRtCorePeerWake(): Any? {
                         listOf(
                             "ql",
                             "i64",
-                            listOf("+", listOf("load-acq", "i64", listOf("i64->ptr", "skip_w"), 152L), "cl_q")
+                            listOf(
+                                "+",
+                                listOf("+", listOf("load-acq", "i64", listOf("i64->ptr", "skip_w"), 152L), "cl_q"),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf("!=", "stc_q", 0L),
+                                        listOf(
+                                            "!=",
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc_q", 130304L)), 0L),
+                                            0L
+                                        )
+                                    ),
+                                    1L,
+                                    0L
+                                )
+                            )
                         )
                     ),
                     listOf("if", listOf("<=", "ql", 0L), listOf("ret")),
@@ -5868,9 +5886,17 @@ private fun xaAcrRtCorePeerWake(): Any? {
                     listOf(
                         "if",
                         listOf(
-                            "!=",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
-                            0L
+                            "and",
+                            listOf(
+                                "==",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_nappers")), 0L),
+                                0L
+                            ),
+                            listOf(
+                                "!=",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                0L
+                            )
                         ),
                         listOf("tailcall", "rt_acr_signal_sleeping_peer", "w")
                     ),
@@ -5934,7 +5960,11 @@ private fun xaAcrRtCorePeerWake(): Any? {
                             listOf(
                                 "and",
                                 listOf("!=", "peer", "w"),
-                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 80L), 0L)
+                                listOf(
+                                    "or",
+                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 80L), 0L),
+                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 152L), 0L)
+                                )
                             ),
                             listOf("ret", 1L)
                         )
@@ -6095,9 +6125,31 @@ private fun xaAcrRtCoreSteal(): Any? {
                                 ),
                                 listOf("v_cl", "i64", listOf("if", listOf(">", "v_cl0", 0L), "v_cl0", 0L)),
                                 listOf(
+                                    "v_inb",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", "v_stc", 0L),
+                                            listOf(
+                                                "!=",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "v_stc", 130304L)), 0L),
+                                                0L
+                                            )
+                                        ),
+                                        1L,
+                                        0L
+                                    )
+                                ),
+                                listOf(
                                     "vlen",
                                     "i64",
-                                    listOf("+", "v_cl", listOf("load-acq", "i64", listOf("i64->ptr", "victim"), 152L))
+                                    listOf(
+                                        "+",
+                                        listOf("+", "v_cl", "v_inb"),
+                                        listOf("load-acq", "i64", listOf("i64->ptr", "victim"), 152L)
+                                    )
                                 ),
                                 listOf(
                                     "vrn_h",
@@ -6183,6 +6235,21 @@ private fun xaAcrRtCoreSteal(): Any? {
                                 "if",
                                 listOf("and", listOf("!=", "go", 0L), listOf(">", "v_cl", 0L), listOf("!=", "v_stc", 0L)),
                                 xaAcrClStealVictimForm("w", "wid", "victim", "v_stc", "v_cl", "snap")
+                            ),
+                            listOf(
+                                "if",
+                                listOf("and", listOf("!=", "go", 0L), listOf("!=", "v_inb", 0L), listOf("!=", "v_stc", 0L)),
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf(
+                                            "isa",
+                                            "i64",
+                                            listOf("call", "rt_acr_inbox_steal", "w", "wid", "victim", "v_stc", "snap")
+                                        )
+                                    ),
+                                    listOf("if", listOf("!=", "isa", 0L), listOf("ret", "isa"))
+                                )
                             ),
                             listOf(
                                 "if",
@@ -6493,30 +6560,49 @@ private fun xaAcrRtCoreIoWake(): Any? {
                         listOf("ret", 0L)
                     ),
                     listOf(
-                        "let*",
-                        listOf(
-                            listOf("sh", "i64", listOf("+", "shs", listOf("shl", "wid", 7L))),
-                            listOf("r", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 48L))
-                        ),
+                        "let",
+                        listOf(listOf("sh", "i64", listOf("+", "shs", listOf("shl", "wid", 7L)))),
                         listOf(
                             "if",
                             listOf(">", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 32L), 0L),
                             listOf("ret", 1L)
                         ),
-                        listOf("if", listOf("==", "r", 0L), listOf("ret", 0L)),
                         listOf(
-                            "ret",
+                            "if",
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 48L), 0L),
+                            listOf("ret", 0L)
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "sh"), 0L, 1L), 0L),
+                            listOf("call-void", "rt_spin_lock", "sh")
+                        ),
+                        listOf(
+                            "let*",
                             listOf(
-                                "if",
+                                listOf("r", "i64", listOf("load", "i64", listOf("i64->ptr", "sh"), 48L)),
                                 listOf(
-                                    "or",
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 232L), 0L),
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 392L), 0L),
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 216L), 0L)
-                                ),
-                                1L,
-                                0L
-                            )
+                                    "act",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", "r", 0L),
+                                            listOf(
+                                                "or",
+                                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 232L), 0L),
+                                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 392L), 0L),
+                                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "r"), 216L), 0L)
+                                            )
+                                        ),
+                                        1L,
+                                        0L
+                                    )
+                                )
+                            ),
+                            listOf("store-rel", "i64", listOf("i64->ptr", "sh"), 0L, 0L),
+                            listOf("ret", "act")
                         )
                     )
                 )
@@ -7085,17 +7171,7 @@ private fun xaAcrRtCoreCapPool(): Any? {
                                 0L,
                                 listOf("-", listOf("load", "i64", listOf("i64->ptr", "cp"), 0L), 1L)
                             ),
-                            listOf(
-                                "store-rel",
-                                "i64",
-                                listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")),
-                                0L,
-                                listOf(
-                                    "+",
-                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")), 0L),
-                                    1L
-                                )
-                            ),
+                            listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")), 0L, 1L),
                             listOf("call-void", "rt_spin_unlock", "lk"),
                             listOf("ret", "hd")
                         )
@@ -7162,6 +7238,11 @@ private fun xaAcrRtCoreCapPool(): Any? {
                                             ),
                                             listOf("store", "i64", listOf("i64->ptr", "mslot"), 0L, "base"),
                                             listOf("store", "i64", listOf("i64->ptr", "mslot"), 8L, listOf("+", "cnt", 1L)),
+                                            listOf(
+                                                "if",
+                                                listOf("==", "cnt", 4L),
+                                                listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")), 0L, 1L)
+                                            ),
                                             listOf("ret")
                                         )
                                     )
@@ -7200,17 +7281,7 @@ private fun xaAcrRtCoreCapPool(): Any? {
                                         ),
                                         listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, "base"),
                                         listOf("store", "i64", listOf("i64->ptr", "cp"), 0L, listOf("+", "gcnt", 1L)),
-                                        listOf(
-                                            "store-rel",
-                                            "i64",
-                                            listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")),
-                                            0L,
-                                            listOf(
-                                                "+",
-                                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")), 0L),
-                                                1L
-                                            )
-                                        ),
+                                        listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_act")), 0L, 1L),
                                         listOf("call-void", "rt_spin_unlock", "lk"),
                                         listOf("ret")
                                     )
@@ -7261,11 +7332,7 @@ private fun xaAcrRtCoreCapPool(): Any? {
                             "keep"
                         )
                     ),
-                    listOf(
-                        "progn",
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_ns")), 0L, 0L),
-                        listOf("ret")
-                    )
+                    listOf("ret")
                 ),
                 listOf(
                     "if",
@@ -7369,16 +7436,6 @@ private fun xaAcrRtCoreCapPool(): Any? {
                                 )
                             )
                         )
-                    ),
-                    listOf(
-                        "if",
-                        listOf(
-                            "and",
-                            listOf(">", "keep", 0L),
-                            listOf("<=", listOf("load-acq", "i64", listOf("i64->ptr", "cp"), 0L), "keep"),
-                            listOf("<=", listOf("load", "i64", listOf("i64->ptr", "mslot"), 8L), "keep")
-                        ),
-                        listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_ns")), 0L, 0L)
                     )
                 ),
                 listOf("ret")

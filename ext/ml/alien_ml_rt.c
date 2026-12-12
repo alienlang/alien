@@ -1,4 +1,5 @@
 #include "rt_common.h"
+#include "rt_path_guard.h"
 #include "rt_cublas.h"
 #include "rt_cublaslt.h"
 #include "rt_cuda_kernels.h"
@@ -45,7 +46,6 @@
 #include "rt_cuda_lora.h"
 #include "rt_cuda_sampling.h"
 #include "rt_cuda_quant_w4_turbo.h"
-#include "rt_path_guard.h"
 #include "rt_shm.h"
 /* CR1-W4 begin */
 #include "rt_ann_ops.h"

@@ -217,7 +217,7 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
 /* LazyList window kernel (TOUCH 4.2 steps 1-4)                         */
 /* ========================================================================= */
 
-int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
+static int lazy_compute_window_inner(const AmLazyIn *in, AmLazyOut *o) {
     am_memset(o, 0, sizeof(*o));
     int64_t content = (int64_t)in->total * (int64_t)in->item_h;
     int64_t vh = in->viewport_h < 0 ? 0 : (int64_t)in->viewport_h;
@@ -267,6 +267,19 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
     o->end_idx = (uint32_t)(vis_end + ov_bot);
     o->window_origin = (int64_t)o->first_idx * ih;
     return AM_OK;
+}
+
+int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
+    if (in == NULL || o == NULL) return AM_ERR_INVALID;
+    am_memset(o, 0, sizeof(*o));
+    if (in->total > AM_MAX_LAZY_TOTAL ||
+        (uint32_t)in->item_h - (uint32_t)AM_LAZY_ITEM_H_MIN >
+            (uint32_t)(AM_LAZY_ITEM_H_MAX - AM_LAZY_ITEM_H_MIN) ||
+        (uint32_t)in->display_scale - (uint32_t)AM_SCALE_Q4_MIN >
+            (uint32_t)(AM_SCALE_Q4_MAX - AM_SCALE_Q4_MIN)) {
+        return AM_ERR_INVALID;
+    }
+    return lazy_compute_window_inner(in, o);
 }
 
 /* ========================================================================= */
@@ -1604,7 +1617,7 @@ static int lay_lists(Lay *L, uint32_t main_count) {
             sample = ss->sample_seq;
         }
         AmLazyOut out;
-        rc = am_lazy_compute_window(&in, &out);
+        rc = lazy_compute_window_inner(&in, &out);
         if (rc != AM_OK) return rc;
         n->first_idx = out.first_idx;
         n->end_idx = out.end_idx;

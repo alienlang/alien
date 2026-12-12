@@ -333,7 +333,18 @@
        "\n      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
        "    (block hit () (ret z81))\n"
        "    (block next () (= (a1 i64) (l.add acc z81)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
-       "    (block done () (ret acc)))\n"))
+       "    (block done () (ret acc)))\n"
+       "  (func sar_narrow_i32_tree ((k i64)) -> (i64)\n"
+       "    (attrs (effects) (caps))\n"
+       "    (block entry ((k i64)) (= (x i32) (l.sar (i 4294967295) k)) (= (y i64) (l.sext x)) (ret y)))\n"
+       "  (func sar_narrow_i8_tree ((k i64)) -> (i64)\n"
+       "    (attrs (effects) (caps))\n"
+       "    (block entry ((k i64)) (= (x i8) (l.sar (i 200) k)) (= (y i64) (l.sext x)) (ret y)))\n"
+       "  (func sar_narrow_i32_multi ((k i64)) -> (i64)\n"
+       "    (attrs (effects) (caps))\n"
+       "    (block entry ((k i64))\n"
+       "      (= (x i32) (l.sar (i 4294967295) k))\n"
+       "      (= (y1 i64) (l.sext x)) (= (y2 i64) (l.zext x)) (= (r i64) (l.sub y1 y2)) (ret r)))\n"))
 
 ;; Assemble the complete AIR-L fixture module covering all positive and negative hoisting cases.
 (def- p7w-air-fixture-src () -> str
@@ -570,6 +581,9 @@
        "assert.equal(ax.neg_outer_nested(BigInt(BASE), 4n, 3n, 12n), 2n, 'neg_outer_nested early hit');\n"
        "assert.equal(ax.neg_over_80(BigInt(BASE), 0n, 4n, 11n), 92n, 'neg_over_80 hit');\n"
        "assert.equal(ax.neg_over_80(BigInt(BASE), 0n, 4n, 999n), (10n + 81n) + (11n + 81n) + (12n + 81n) + (40n + 81n), 'neg_over_80 miss');\n"
+       "assert.equal(ax.sar_narrow_i32_tree(1n), -1n, 'sar_narrow_i32_tree');\n"
+       "assert.equal(ax.sar_narrow_i8_tree(1n), -28n, 'sar_narrow_i8_tree');\n"
+       "assert.equal(ax.sar_narrow_i32_multi(1n), -4294967296n, 'sar_narrow_i32_multi');\n"
        "expectTrap('neg_nonuniform_step oob', 'OOB', () => ax.neg_nonuniform_step(BigInt(131072 - 8), 0n, 4n));\n"
        "expectTrap('neg_iv_mod_continue oob', 'OOB', () => ax.neg_iv_mod_continue(BigInt(131072 - 8), 0n, 4n));\n"
        "expectTrap('neg_base_in_loop oob', 'OOB', () => ax.neg_base_in_loop(BigInt(131072 - 8), 0n, 4n));\n"
