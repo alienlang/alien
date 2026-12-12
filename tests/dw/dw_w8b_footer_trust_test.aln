@@ -851,16 +851,28 @@
          (tbl (c/dw-table-from-stripes sc (s/dw-pvec-from-list (list z z z z z z (mk-st 1e16) (mk-st -1e16) (mk-st 1.0)))))
          (fp (cat dir "/q6_cancel_9rg.parquet"))
          (q "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 0.5) (<= disc 1.5) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
-         (cfg (s/dw-default-config)))
+         (q-fb "(query :from li :where (and (>= sd 730) (< sd 1095) (< qty 24)) :select ((as (sum ep) s)))")
+         (cfg (s/dw-default-config))
+         (val1-p (lambda ((r (res/Result aql/DwAqlResult s/DwErr))) -> bool
+                   (match r
+                     ((res/Ok ar)
+                      (match (aql/dwaqlresult-rows ar)
+                        ((cons row nil) (match (pvec-ref row 0) ((s/DwValF64 v) (f64= v 1.0)) (_ nil)))
+                        (_ nil)))
+                     (_ nil)))))
     (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) 1)
       ((res/Err _) (check "MP-14: encode 9-RG cancellation parquet" nil))
       ((res/Ok pqb)
        (let* ((_w (write-file fp pqb))
               (r1 (pqs/dw-parquet-query-file 1 cfg fp "li" q))
               (r2 (pqs/dw-parquet-query-file 2 cfg fp "li" q))
-              (r8 (pqs/dw-parquet-query-file 8 cfg fp "li" q)))
-         (check "MP-14: end-to-end 9-RG Parquet Q6 cancellation T=1 == T=2 == T=8"
-                (and (res/ok-p r1) (equal r1 r2) (equal r2 r8))))))))
+              (r8 (pqs/dw-parquet-query-file 8 cfg fp "li" q))
+              (f1 (pqs/dw-parquet-query-file 1 cfg fp "li" q-fb))
+              (f2 (pqs/dw-parquet-query-file 2 cfg fp "li" q-fb))
+              (f8 (pqs/dw-parquet-query-file 8 cfg fp "li" q-fb)))
+         (check "MP-14: end-to-end 9-RG Parquet Q6 & non-lockstep fallback cancellation T=1 == T=2 == T=8 == 1.0"
+                (and (funcall val1-p r1) (equal r1 r2) (equal r2 r8)
+                     (funcall val1-p f1) (equal f1 f2) (equal f2 f8))))))))
 
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)

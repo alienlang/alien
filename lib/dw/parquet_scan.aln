@@ -1503,14 +1503,30 @@
             (list (pvec-push (pvec-empty) sv))
             (list (pvec-push (pvec-push (pvec-empty) (s/DwValI64 cnt)) sv)))))))
 
-  ;; Run 1-RG fallback global-agg tasks sequentially when w <= 1 so non-lockstep fallback also preserves T=1 == T=W!
-  (def- run-fused-glob-seq ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
-                            (aggs (pvec p/DwAggSpec)) (tasks (list WkTask))
-                            (acc (list (res/Result av/DwGlobalAcc s/DwErr))))
-                           -> (list (res/Result av/DwGlobalAcc s/DwErr))
-    (if (null tasks) (reverse acc)
-      (run-fused-glob-seq sc tab cv pos-map pp aggs (cdr tasks)
-                          (cons (wk-fused-glob-agg sc tab cv pos-map pp aggs (car tasks)) acc))))
+  ;; Take at most `k` WkTasks from `xs` -> `(batch . rest)` for bounded w-task parallel waves.
+  (def- take-wktasks ((xs (list WkTask)) (k i64) (acc (list WkTask))) -> (pair (list WkTask) (list WkTask))
+    (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (take-wktasks (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Streaming serial fold of 1-RG fallback global-agg tasks at w <= 1 (<= 2 live DwGlobalAccs max; exact RG order!).
+  (def- fold-fused-glob-seq ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
+                             (aggs (pvec p/DwAggSpec)) (tasks (list WkTask)) (acc (? av/DwGlobalAcc)))
+                            -> (res/Result (? av/DwGlobalAcc) s/DwErr)
+    (if (null tasks) (res/Ok acc)
+      (match (wk-fused-glob-agg sc tab cv pos-map pp aggs (car tasks))
+        ((res/Err e) (res/Err e))
+        ((res/Ok g) (fold-fused-glob-seq sc tab cv pos-map pp aggs (cdr tasks)
+                                         (if (null acc) g (av/dw-vec-global-merge acc g)))))))
+
+  ;; Bounded-wave parallel fold of 1-RG fallback global-agg tasks (at most `w` tasks per wave; <= w+1 live states, exact T=1==T=W!).
+  (def- fold-fused-glob-waves ((w i64) (sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
+                               (aggs (pvec p/DwAggSpec)) (tasks (list WkTask)) (acc (? av/DwGlobalAcc)))
+                              -> (res/Result (? av/DwGlobalAcc) s/DwErr) !actors
+    (if (null tasks) (res/Ok acc)
+      (let* ((pr (take-wktasks tasks w nil))
+             (wres (pmap (lambda ((wt WkTask)) (wk-fused-glob-agg sc tab cv pos-map pp aggs wt)) (car pr))))
+        (match (fold-glob-accs wres acc)
+          ((res/Err e) (res/Err e))
+          ((res/Ok acc2) (fold-fused-glob-waves w sc tab cv pos-map pp aggs (cdr pr) acc2))))))
 
   ;; Try fused 1-pass worker-local decode + aggregate directly over io_uring byte slices (0 MB cross-worker copy!).
   (def- try-fused-parquet-eval ((nw i64) (sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
@@ -1523,8 +1539,7 @@
            (tab (pqm/file-pow2 pf))
            (pos-map (build-col-pos-map cv 0 n-cols (i64-vec-make nc -1)))
            (w0 (cond ((fx< nw 1) 1) ((fx> nw 64) 64) (t nw)))
-           (w (if (fx> w0 n-surv) n-surv w0))
-           (tasks (make-rg-worker-tasks sc pf rv cv n-cols bufs 0 w n-surv nil)))
+           (w (if (fx> w0 n-surv) n-surv w0)))
       (match pl
         ;; Global scalar agg directly over Parquet scan (PQ2, PQ3, PQ5 -> 0 MB returned from workers!).
         ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
@@ -1534,14 +1549,14 @@
                   (drs (if (null dg) nil (run-direct-glob-rows w sc dg pos-map n-cols rg1-tasks))))
              (if (not (null drs))
                (res/Ok drs)
-               (let ((wres (if (fx<= w 1)
-                             (run-fused-glob-seq sc tab cv pos-map pp aggs rg1-tasks nil)
-                             (pmap (lambda ((wt WkTask)) (wk-fused-glob-agg sc tab cv pos-map pp aggs wt)) rg1-tasks))))
-                 (match (fold-glob-accs wres nil)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok mg)
-                    (if (null mg) (res/Ok nil) (av/dw-vec-global-finalize sc mg)))))))
-           (let* ((zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
+               (match (if (fx<= w 1)
+                        (fold-fused-glob-seq sc tab cv pos-map pp aggs rg1-tasks nil)
+                        (fold-fused-glob-waves w sc tab cv pos-map pp aggs rg1-tasks nil))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok mg)
+                  (if (null mg) (res/Ok nil) (av/dw-vec-global-finalize sc mg))))))
+           (let* ((tasks (make-rg-worker-tasks sc pf rv cv n-cols bufs 0 w n-surv nil))
+                  (zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                   (dq (match-direct-q1-plan sc zsts pp gcs aggs))
                   (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil) tasks))
                   (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
@@ -1551,7 +1566,8 @@
                  (if (null d2q) (res/Ok nil) (fused-d2q1-rows w sc tab cv pos-map pp d2q tasks)))))))
         ;; Sorted Direct2 Q1 agg directly over Parquet scan (PQ4 -> 0 MB returned from workers!).
         ((p/PlanSort (p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs) keys)
-         (let* ((zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
+         (let* ((tasks (make-rg-worker-tasks sc pf rv cv n-cols bufs 0 w n-surv nil))
+                (zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                 (dq (match-direct-q1-plan sc zsts pp gcs aggs))
                 (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil) tasks))
                 (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
