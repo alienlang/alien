@@ -647,7 +647,7 @@ private func xaAirOptLIdxFoldStorex(_ ins: Any?, _ args: Any?, _ addM: Any?) -> 
 }
 
 /// Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
-private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ addM: Any?, _ sar3M: Any?, _ bsarM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ addM: Any?, _ sar3M: Any?, _ bsarM: Any?, _ safeM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         return ((chg != nil ? xaAirListToVec(reverse(acc)) : insts), chg)
     } else {
@@ -667,7 +667,7 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 return nil
             }
         }())
-        let sr = ((rw0 == nil && Int64(sar3M.count) > 0 && (op == "l.loadx" || op == "l.storex")) ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM) : (nil, bsarM))
+        let sr = ((rw0 == nil && Int64(sar3M.count) > 0 && (op == "l.loadx" || op == "l.storex")) ? xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM, safeM, valtbl) : (nil, bsarM))
         let rw = (rw0 == nil ? sr.0 : rw0)
         let bsar1 = sr.1
         let ins1 = (rw == nil ? ins : rw)
@@ -729,8 +729,9 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 return sar3M
             }
         }())
+        let nsafe = xaAirOptLIdxSafeTrack(op, args, dsts, safeM, valtbl)
         let nbsar = (isBar != nil ? [:] : bsar1)
-        return xaAirOptLIdxInsts(insts, i + 1, n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
+        return xaAirOptLIdxInsts(insts, i + 1, n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1)
     }
 }
 
@@ -741,7 +742,7 @@ private func xaAirOptLIdxBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        let r0 = xaAirOptLIdxInsts(insts, 0, Int64(insts.count), valtbl, [:], [:], [:], nil, nil)
+        let r0 = xaAirOptLIdxInsts(insts, 0, Int64(insts.count), valtbl, [:], [:], [:], [:], nil, nil)
         let r1 = xaAirOptLSinkCmpSel(r0.0, 0, Int64(r0.0.count), nil, nil)
         let bchg = (r0.1 != nil || r1.1 != nil)
         let nblk = ({

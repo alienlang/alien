@@ -448,12 +448,30 @@
 ;; Builtin docs parsed from api-reference table rows override the embedded entries.
 (def- test-api-docs () -> bool
   (let* ((md "| Op | Sig |\n| [`len`](../src/x.aln#L1) | `(len x)` | `pure` | Length of [`str`](a.md#b) values. |\n## 11. Standard Library ([`lib/macros.aln`](x))\n| [`when`](y) | `(when c)` | `pure` | Macro. |\n")
+         (bmd (cat "- **`pure`:** No capability required.\n"
+                   "- **[`bytes-crc32c`](../src/x.aln#L1):**\n"
+                   "  - **Signature:** `(bytes-crc32c src start len)`\n"
+                   "  - **Cap:** `pure`\n"
+                   "  - **Supported Types & Behavior:** CRC32C of [`str`](a.md) slice.\n"
+                   "- **`if-some`:**\n"
+                   "  - **Signature:** `(if-some (x e) then [else])`\n"
+                   "  - **Cap:** `pure`\n"
+                   "  - **Description:** Binds non-nil values.\n"
+                   "## 11. Standard Library ([`lib/macros.aln`](x))\n"
+                   "- **`when`:**\n"
+                   "  - **Signature:** `(when c body)`\n"))
          (ds (lsp/parse-api-docs md))
-         (srv (lsp/server-with-api-docs (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/a.aln" "(len \"x\")\n")))) md)))
+         (bds (lsp/parse-api-docs bmd))
+         (srv (lsp/server-with-api-docs (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/a.aln" "(len \"x\")\n")))) md))
+         (bsrv (lsp/server-with-api-docs (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc "file:///w/b.aln" "(bytes-crc32c \"x\" 0 1)\n")))) bmd)))
     (and
       (check-int "api rows before lib sections" 1 (length ds))
       (check-eq "api row fields" "len|(len x)|pure|Length of `str` values." (let ((d (car ds))) (cat (lsp/bdoc-name d) "|" (lsp/bdoc-sig d) "|" (lsp/bdoc-cap d) "|" (lsp/bdoc-desc d))))
       (check-has "api docs in hover" (ask srv (req 2 "textDocument/hover" (tdp "file:///w/a.aln" 0 2))) "Length of `str` values.")
+      (check-int "bullet api entries before lib sections" 2 (length bds))
+      (check-eq "bullet api first entry" "bytes-crc32c|(bytes-crc32c src start len)|pure|CRC32C of `str` slice."
+                (let ((d (car bds))) (cat (lsp/bdoc-name d) "|" (lsp/bdoc-sig d) "|" (lsp/bdoc-cap d) "|" (lsp/bdoc-desc d))))
+      (check-has "bullet api docs in hover" (ask bsrv (req 2 "textDocument/hover" (tdp "file:///w/b.aln" 0 3))) "CRC32C of `str` slice.")
       (check "core docs present" (> (length (lsp/core-bdocs)) 100)))))
 
 ;; Regressions for review round 1: case-insensitive resync (M1), strict header blocks (M2), one error per
@@ -1015,6 +1033,8 @@
       (check "6000-key JSON object parses in O(1) stack"
         (match (lsp/json-parse obj-js) ((r/Ok (lsp/JObj kvs)) (fx= (length kvs) 6000)) (_ nil)))
       (check-int "5000-form read-source parses in O(1) stack" 5000 (length (lsp/rd-forms (lsp/read-source rd-src))))
+      (check-int "5000-form tpl-count (try-parse-lisp) parses in O(1) stack" 5000 (car (lsp/tpl-count rd-src)))
+      (check-int "uppercase DEF indexed like lowercase def" 1 (length (lsp/index-defs (lsp/index-source "(DEF Foo (X) X)"))))
       (check-int "pos-to-offset enc=8 clamps max-fixnum col to line end" 11
                  (lsp/pos-to-offset s ls 1 1152921504606846975 8)))))
 

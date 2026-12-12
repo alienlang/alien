@@ -816,7 +816,7 @@
   ;; Indexes one form f inside container cont (prev bounds the docblock search).
   (def- index-form ((s str) (ls (vec i64)) (f Sx) (prev i64) (cont str) (ix Ix)) -> Ix
     (let* ((kids (sx-kids f))
-           (head (sx-head f)))
+           (head (string-downcase (sx-head f))))
       (if (or (null kids) (null (cdr kids)) (fx= (len head) 0))
         ix
         (let ((doc (docblock s ls (sx-start f) prev))
@@ -938,33 +938,16 @@
   (def core-bdocs () -> (list BDoc)
     (core-rows (split-lf (core-table)) nil))
 
-  ;; Doc entry of one api-reference table row "| [`name`](link) | `(sig)` | `cap` | description |".
-  (def- api-row ((line str)) -> (r/Option BDoc)
-    (let* ((cells (split-on line " | " 0 nil))
-           (c0 (car cells))
-           (a (string-find c0 "[`" 0))
-           (b (if (fx< a 0) -1 (string-find c0 "`]" (fx+ a 2)))))
-      (if (or (fx< b 0) (fx< (length cells) 4))
-        (r/None)
-        (let* ((desc (trim (string-join (cdr (cdr (cdr cells))) " | ")))
-               (d1 (if (ends-with desc " |") (sub desc 0 (fx- (len desc) 2)) desc))
-               (d2 (if (ends-with d1 "|") (sub d1 0 (fx- (len d1) 1)) d1)))
-          (r/Some (make-bdoc (sub c0 (fx+ a 2) b) (strip-ticks (trim (car (cdr cells))))
-                             (strip-ticks (trim (car (cdr (cdr cells))))) (strip-links (trim d2)) "builtin"))))))
-
-  ;; Builtin docs of docs/api-reference.md: table rows up to the first library section.
-  (def parse-api-docs ((text str)) -> (list BDoc)
-    (api-lines (split-lf text) nil))
-
-  ;; Collects table rows until a "## " heading that names a lib/ module.
-  (def- api-lines ((lines (list str)) (acc (list BDoc))) -> (list BDoc)
-    (if (null lines)
+  ;; Converts parsed api-doc-rows vectors into BDoc records.
+  (def- api-bdocs-loop ((rows (list (vec str))) (acc (list BDoc))) -> (list BDoc)
+    (if (null rows)
       (reverse acc)
-      (let ((ln (strip-cr (car lines))))
-        (cond
-          ((and (starts-with ln "## ") (has-sub ln "lib/")) (reverse acc))
-          ((starts-with ln "| [`") (api-lines (cdr lines) (match (api-row ln) ((r/Some d) (cons d acc)) (_ acc))))
-          (t (api-lines (cdr lines) acc))))))
+      (let ((r (car rows)))
+        (api-bdocs-loop (cdr rows) (cons (make-bdoc (at r 0) (at r 1) (at r 2) (at r 3) "builtin") acc)))))
+
+  ;; Builtin docs of docs/api-reference.md: bullet entries (and legacy table rows) up to the first library section.
+  (def parse-api-docs ((text str)) -> (list BDoc)
+    (api-bdocs-loop (api-doc-rows text) nil))
 
   ;; Adds doc entries to a table; keywords keep their embedded entry.
   (def- bdocs-put ((m (map str BDoc)) (ds (list BDoc))) -> (map str BDoc)

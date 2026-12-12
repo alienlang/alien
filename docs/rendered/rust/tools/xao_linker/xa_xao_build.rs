@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 49 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1067,8 +1067,17 @@ fn xal_pre_push_list(xs: Val, stk: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-/// ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+/// True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+// local
+fn xal_pre_dyn_sym_fn_p(hn: String) -> bool {
+    (
+        (hn == "sym") ||
+        ((hn == "string-to-symbol") || ((hn == "parse-lisp") || (hn == "try-parse-lisp")))
+    )
+}
+
+/// Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+/// (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 // local
 fn xal_pre_ast_calls_sym_p(stk: Vec<Val>) -> bool {
     if stk.is_none() {
@@ -1080,16 +1089,13 @@ fn xal_pre_ast_calls_sym_p(stk: Vec<Val>) -> bool {
             let hd = head(x);
             if (symbolp(hd) && (!hd.is_none())) {
                 let hn = string_downcase(hd.to_string());
-                if ((hn == "sym") || (hn == "string-to-symbol")) {
+                if al_truthy(&(xal_pre_dyn_sym_fn_p(hn))) {
                     true
                 } else if ((hn == "funcall") || (hn == "apply")) {
                     if (pairp(tail(x)) &&
                         symbolp(head(tail(x))) &&
                         (!head(tail(x)).is_none()) &&
-                        al_truthy(&({
-                            let fn_ = string_downcase(head(tail(x)).to_string());
-                            ((fn_ == "sym") || (fn_ == "string-to-symbol"))
-                        }))) {
+                        al_truthy(&(xal_pre_dyn_sym_fn_p(string_downcase(head(tail(x)).to_string()))))) {
                         true
                     } else {
                         xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
@@ -1108,7 +1114,7 @@ fn xal_pre_ast_calls_sym_p(stk: Vec<Val>) -> bool {
     }
 }
 
-/// Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+/// Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 // local
 fn xal_pre_forms_safe_p(forms: Val, exp_set: Val, in_mod: bool, has_priv: bool, has_sym: bool) -> (bool, (bool, bool)) {
     if (!pairp(forms)) {
@@ -1122,10 +1128,12 @@ fn xal_pre_forms_safe_p(forms: Val, exp_set: Val, in_mod: bool, has_priv: bool, 
             if ((hn == "module") && pairp(tail(f))) {
                 let es = xal_pre_mod_exp_set(tail(tail(f)), HashMap::new());
                 let sub = xal_pre_forms_safe_p(tail(tail(f)), es, true, None, None);
-                if (!al_truthy(&(head(sub)))) {
+                let hp2 = (if al_truthy(&(has_priv)) { has_priv } else { head(tail(sub)) });
+                let hs2 = (if al_truthy(&(has_sym)) { has_sym } else { tail(tail(sub)) });
+                if ((!al_truthy(&(head(sub)))) || (al_truthy(&(hp2)) && al_truthy(&(hs2)))) {
                     cons(None, cons(true, true))
                 } else {
-                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, has_sym)
+                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, hp2, hs2)
                 }
             } else if (hn == "defmacro") {
                 let body = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { tail(tail(tail(f))) } else { None });
@@ -1139,29 +1147,47 @@ fn xal_pre_forms_safe_p(forms: Val, exp_set: Val, in_mod: bool, has_priv: bool, 
                 } else {
                     None
                 };
-                if al_truthy(&(xal_pre_ast_has_sym_p(vec![body], "defmacro"))) {
+                let hp2 = (if al_truthy(&(has_priv)) { has_priv } else { is_priv });
+                let hs2 = (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![body]) });
+                if (al_truthy(&(xal_pre_ast_has_sym_p(vec![body], "defmacro"))) ||
+                    (al_truthy(&(hp2)) && al_truthy(&(hs2)))) {
                     cons(None, cons(true, true))
                 } else {
-                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, (if al_truthy(&(has_priv)) { has_priv } else { is_priv }), (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![body]) }))
+                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, hp2, hs2)
                 }
             } else {
-                xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![f]) }))
+                let hs2 = (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![f]) });
+                if (al_truthy(&(has_priv)) && al_truthy(&(hs2))) {
+                    cons(None, cons(true, true))
+                } else {
+                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, hs2)
+                }
             }
         }
     }
 }
 
-/// True when unit source `src` is safe for filtered macro-prelude extraction.
+/// Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 // local
-fn xal_unit_safe_for_filtered_pre_p(src: String) -> bool {
-    if (!al_truthy(&(xal_may_have_defmacro_p(src)))) {
-        true
-    } else {
+fn xal_unit_pre_safety(src: String) -> (bool, (bool, bool)) {
+    if al_truthy(&(xal_may_have_defmacro_p(src))) {
         let pr = try_parse_lisp(src);
         if al_eq(al_at(pr, 0), sym("ok")) {
-            head(xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None))
+            xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None)
         } else {
-            None
+            cons(None, cons(true, true))
+        }
+    } else {
+        let low = string_downcase(src);
+        if ((string_find(low, "sym", 0) < 0) && (string_find(low, "parse-lisp", 0) < 0)) {
+            cons(true, cons(None, None))
+        } else {
+            let pr = try_parse_lisp(src);
+            if al_eq(al_at(pr, 0), sym("ok")) {
+                cons(true, cons(None, xal_pre_ast_calls_sym_p(al_at(pr, 1))))
+            } else {
+                cons(None, cons(true, true))
+            }
         }
     }
 }
@@ -1328,26 +1354,29 @@ fn xal_pre_add_src_imps(s: String, tok_set: XalStrset) -> XalStrset {
     }
 }
 
-/// Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+/// Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 /// Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 /// plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
 // local
-fn xal_pre_scan_wl(wl: XalIntlist, umap: HashMap<i64, Val>, tok_set: XalStrset, seed_p: bool) -> (bool, XalStrset) {
+fn xal_pre_scan_wl(wl: XalIntlist, umap: HashMap<i64, Val>, tok_set: XalStrset, seed_p: bool, has_priv: bool, has_sym: bool) -> Vec<Val> {
     if wl.is_none() {
-        cons(true, tok_set)
+        vec![true, tok_set, has_priv, has_sym]
     } else {
         let ent = umap.get(head(wl));
         let s = head(ent);
         let u = tail(ent);
-        if (!al_truthy(&(xal_unit_safe_for_filtered_pre_p(s)))) {
-            cons(None, tok_set)
+        let sf = xal_unit_pre_safety(s);
+        let hp2 = (if al_truthy(&(has_priv)) { has_priv } else { head(tail(sf)) });
+        let hs2 = (if al_truthy(&(has_sym)) { has_sym } else { tail(tail(sf)) });
+        if ((!al_truthy(&(head(sf)))) || (al_truthy(&(hp2)) && al_truthy(&(hs2)))) {
+            vec![None, tok_set, true, true]
         } else {
             let ts1 = if (al_truthy(&(seed_p)) && (nth(5, u)).is_none()) {
                 xal_pre_add_src_imps(s, xal_pre_add_ext_refs(nth(7, u), tok_set))
             } else {
                 xal_pre_scan_toks(s, xal_skip_shebang(s, s.len()), s.len(), tok_set)
             };
-            xal_pre_scan_wl(tail(wl), umap, ts1, seed_p)
+            xal_pre_scan_wl(tail(wl), umap, ts1, seed_p, hp2, hs2)
         }
     }
 }
@@ -1369,9 +1398,9 @@ fn xal_pre_pull_deps(i: i64, n: i64, umap: HashMap<i64, Val>, tok_set: XalStrset
     }
 }
 
-/// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+/// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
 // local
-fn xal_pre_closure_loop(wl: XalIntlist, n: i64, umap: HashMap<i64, Val>, tok_set: XalStrset, rset: HashMap<i64, bool>, seed_p: bool) -> Val {
+fn xal_pre_closure_loop(wl: XalIntlist, n: i64, umap: HashMap<i64, Val>, tok_set: XalStrset, rset: HashMap<i64, bool>, seed_p: bool, has_priv: bool, has_sym: bool) -> Val {
     if wl.is_none() {
         if (rset.len() < n) {
             rset
@@ -1379,12 +1408,12 @@ fn xal_pre_closure_loop(wl: XalIntlist, n: i64, umap: HashMap<i64, Val>, tok_set
             None
         }
     } else {
-        let sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p);
-        if (!al_truthy(&(head(sc)))) {
+        let sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p, has_priv, has_sym);
+        if (!(al_truthy(&(al_at(sc, 0))))) {
             None
         } else {
-            let pr = xal_pre_pull_deps(0, n, umap, tail(sc), rset, None);
-            xal_pre_closure_loop(tail(pr), n, umap, tail(sc), head(pr), None)
+            let pr = xal_pre_pull_deps(0, n, umap, al_at(sc, 1), rset, None);
+            xal_pre_closure_loop(tail(pr), n, umap, al_at(sc, 1), head(pr), None, al_at(sc, 2), al_at(sc, 3))
         }
     }
 }
@@ -1417,8 +1446,13 @@ fn xal_pre_skip_balanced(s: String, i: i64, n: i64, depth: i64) -> i64 {
             } else {
                 xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth - 1)))
             }
-        } else {
+        } else if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) {
+            xal_pre_skip_balanced(s, al_wrap((i + 2)), n, depth)
+        } else if al_truthy(&(xal_is_lisp_delim(c))) {
             xal_pre_skip_balanced(s, al_wrap((i + 1)), n, depth)
+        } else {
+            let (e, _up) = xal_scan_lisp_atom(s, i, n, None);
+            xal_pre_skip_balanced(s, (if (e > i) { e } else { al_wrap((i + 1)) }), n, depth)
         }
     }
 }
@@ -1553,7 +1587,7 @@ pub fn xal_prepare_macro_fstats_with(user_paths: Val, fstats: Val, src_map: Val,
                         None
                     };
                     let rset = if al_truthy(&(seed)) {
-                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), HashMap::new(), al_at(seed, 1), true)
+                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), HashMap::new(), al_at(seed, 1), true, None, None)
                     } else {
                         None
                     };

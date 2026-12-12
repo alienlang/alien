@@ -625,7 +625,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 - **[`map-keys`](../src/xa_air_rt_w1_data_hamt_b.aln#L2380):**
   - **Signature:** `(map-keys m)`
   - **Cap:** `pure`
-  - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
+  - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1547); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
 - **[`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L2563):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)
@@ -647,27 +647,27 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing. `pvec` / `(pvec T)` is a first-class type distinct from `vec` (runtime guards verify the 5-element `'__pvec` tag; `vec-ref`, `at`, `vec-set`, and `put` are statically rejected on `(pvec T)`).
 
-- **[`pvec-empty`](../src/xa_stdlib_embed.aln#L1155):**
+- **[`pvec-empty`](../src/xa_stdlib_embed.aln#L1173):**
   - **Signature:** `(pvec-empty)`
   - **Cap:** `pure`
   - **Description:** Return an empty persistent 32-way vector (`(pvec a)`).
-- **[`pvecp`](../src/xa_stdlib_embed.aln#L1158):**
+- **[`pvecp`](../src/xa_stdlib_embed.aln#L1176):**
   - **Signature:** `(pvecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a `pvec`.
-- **[`pvec-len`](../src/xa_stdlib_embed.aln#L1161):**
+- **[`pvec-len`](../src/xa_stdlib_embed.aln#L1179):**
   - **Signature:** `(pvec-len pv)`
   - **Cap:** `pure`
   - **Description:** Number of elements in `pv` (`(pvec a) -> i64`).
-- **[`pvec-ref`](../src/xa_stdlib_embed.aln#L1163):**
+- **[`pvec-ref`](../src/xa_stdlib_embed.aln#L1181):**
   - **Signature:** `(pvec-ref pv i)`
   - **Cap:** `pure`
   - **Description:** Read element at 0-based index `i` (`(pvec a) i64 -> a`).
-- **[`pvec-set`](../src/xa_stdlib_embed.aln#L1165):**
+- **[`pvec-set`](../src/xa_stdlib_embed.aln#L1183):**
   - **Signature:** `(pvec-set pv i val)`
   - **Cap:** `pure`
   - **Description:** Return new `pvec` with index `i` updated to `val` (`(pvec a) i64 a -> (pvec a)`).
-- **[`pvec-push`](../src/xa_stdlib_embed.aln#L1176):**
+- **[`pvec-push`](../src/xa_stdlib_embed.aln#L1194):**
   - **Signature:** `(pvec-push pv val)`
   - **Cap:** `pure`
   - **Description:** Return new `pvec` with `val` appended at the end (`(pvec a) a -> (pvec a)`).
@@ -676,28 +676,28 @@ Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` 
 
 Together with the 6 `pvec-*` operations above, these **6** embedded public stdlib helpers bring the embedded public stdlib to **12 functions** available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with zero imports and `--caps none`.
 
-- **[`map-get-or`](../src/xa_stdlib_embed.aln#L1189):**
+- **[`map-get-or`](../src/xa_stdlib_embed.aln#L1207):**
   - **Signature:** `(map-get-or m k default)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `(map k v) k v -> v`. Checks `(map-has m k)` so present `nil` values are preserved instead of returning `default`. On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `T` when `default <: T` (or `(? T)` when `default` is `nil`), unknown key on a rigid record is a static error. Raises `map-get-or: expected map` on non-map input. **Uniqueness**: borrows `!map` / `!record` arg 0 without consuming ownership; arg 2 `default` is consumed.
-- **[`get-or`](../src/xa_stdlib_embed.aln#L1195):**
+- **[`get-or`](../src/xa_stdlib_embed.aln#L1213):**
   - **Signature:** `(get-or m k default)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `(map k v) k v -> v`. Concise alias for `map-get-or` with identical `map-has` preservation, record field typing, and arg-0 `!map`/`!record` borrow semantics.
-- **[`vec-get-or`](../src/xa_stdlib_embed.aln#L1201):**
+- **[`vec-get-or`](../src/xa_stdlib_embed.aln#L1219):**
   - **Signature:** `(vec-get-or v i default)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds).
   - **Bounds, Errors & Uniqueness:** Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. Borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed.
-- **[`pvec-get-or`](../src/xa_stdlib_embed.aln#L1211):**
+- **[`pvec-get-or`](../src/xa_stdlib_embed.aln#L1229):**
   - **Signature:** `(pvec-get-or pv i default)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `(pvec a) i64 a -> a`. Safe persistent-vector lookup supporting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `pvec-get-or: expected pvec` or `pvec-get-or: expected integer index` on invalid types.
-- **[`list-head-or`](../src/xa_stdlib_embed.aln#L1221):**
+- **[`list-head-or`](../src/xa_stdlib_embed.aln#L1239):**
   - **Signature:** `(list-head-or xs default)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `(list a) a -> a`. Returns `(car xs)` on any pair (preserving `nil` cars and supporting dotted pairs), `default` on `nil`, and raises `list-head-or: expected list` on non-list values.
-- **[`try-parse-lisp`](../src/xa_stdlib_embed.aln#L1228):**
+- **[`try-parse-lisp`](../src/xa_stdlib_embed.aln#L1246):**
   - **Signature:** `(try-parse-lisp src)`
   - **Cap:** `pure`
   - **Polymorphic Type & Semantics:** `str -> vec`. Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (`Unexpected ')'`, `Unclosed '(' or '#(' or dangling quote`, `Dangling quote before ')'`, `Dotted pair syntax not allowed inside vector literal`, `Unterminated string literal`, `Unterminated |symbol|`). Raises `Expected string` on non-string input.
@@ -3092,7 +3092,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1836):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1823):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).

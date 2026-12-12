@@ -1541,8 +1541,8 @@ static void pq_cleanup_owner(const void *owner) {
         if (pq_readers[i].id && pq_readers[i].owner == owner) pq_destroy(&pq_readers[i]);
     }
 }
-static PqStatus pq_open_path(PqReader *r, bool arrow, const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+static PqStatus pq_open_ref(PqReader *r, bool arrow, const RtPathRef *ref) {
+    int fd = rt_pg_open_read(ref);
     if (fd < 0) return PQ_IO;
     struct stat sb;
     if (fstat(fd, &sb) || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || (uintmax_t)sb.st_size > PTRDIFF_MAX) {
@@ -1691,8 +1691,15 @@ static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, cha
             path[i] = (char)((a << 4) | b);
         }
         path[bytes / 2] = '\0';
+        RtPathRef ref;
+        const char *pcode = NULL, *pmsg = NULL;
+        if (!rt_pg_resolve(st, path, false, &ref, &pcode, &pmsg)) {
+            send_err(fd, req, 0, pcode, pmsg);
+            return true;
+        }
         for (size_t i = 0; i < PQ_OPEN_MAX; ++i) if (!pq_readers[i].id) {
-            PqStatus s = pq_open_path(&pq_readers[i], arrow, path);
+            PqStatus s = pq_open_ref(&pq_readers[i], arrow, &ref);
+            rt_pg_release(&ref);
             if (s != PQ_OK) pq_error(fd, req, s, arrow, true);
             else {
                 pq_readers[i].id = pq_next_id++;
@@ -1701,6 +1708,7 @@ static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, cha
             }
             return true;
         }
+        rt_pg_release(&ref);
         send_err(fd, req, 0, "ERR_ALLOC", "too many open columnar readers");
         return true;
     }

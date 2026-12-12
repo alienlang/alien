@@ -412,8 +412,8 @@
   (progn
     ;; Exact O(N^2) DFT + roundtrip + Parseval + RFFT/IRFFT on pow2, primes, and composites
     (check-lengths-list (list 1 2 4 8 16 64 3 5 7 13 97 6 12 100) 101 t)
-    ;; Larger lengths including AVX2 Four-Step Stockham (4096, 8192, 65536) and large Bluestein (360, 1009)
-    (check-lengths-list (list 360 1009 1024 4096 8192 65536) 505 nil)
+    ;; Larger lengths including scalar Radix-4 (1024, 2048 for Wasm32 O(1) stack), Four-Step Stockham (4096..65536), and Bluestein
+    (check-lengths-list (list 360 1009 1024 2048 4096 8192 65536) 505 nil)
     (test-analytical)
     (test-fft2)
     (test-conv-corr)
