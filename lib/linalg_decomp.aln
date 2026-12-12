@@ -952,30 +952,43 @@
               (qr-q-band col v-cols taus (fx- i 1) lo)
               (qr-q-band (f64-vec-axpy sc vi col) v-cols taus (fx- i 1) lo)))))))
 
-  ;; 256-bit AVX2+FMA3 2x3 GEMM inner loop for W = Y^T * M updating two rows (w0, w1) across 3 rows of M.
+  ;; 256-bit AVX2+FMA3 2x1 remainder loop for W = Y^T * M (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- wy-wt-2x1-j ((ctx WyWtCtx) (r i64) (w0 !f64-vec) (w1 !f64-vec) (m0 f64-vec)
+                     (a00 f64) (a10 f64) (j i64) (w i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= j w)
+      (let ((nr (fx+ r 1)) (h (wywtctx-h ctx)))
+        (if (fx< nr h)
+          (let ((mr (wywtctx-m-rows ctx)) (v0 (wywtctx-v0 ctx)) (v1 (wywtctx-v1 ctx)))
+            (wy-wt-2x1-j ctx nr w0 w1 (vec-ref mr nr) (f64-vec-ref v0 nr) (f64-vec-ref v1 nr) 0 w))
+          (cons w0 w1)))
+      (let* ((x0 (f64-vec-ref m0 j))
+             (r0 (f64-fma a00 x0 (f64-vec-ref w0 j)))
+             (r1 (f64-fma a10 x0 (f64-vec-ref w1 j))))
+        (wy-wt-2x1-j ctx r (f64-vec-set w0 j r0) (f64-vec-set w1 j r1) m0 a00 a10 (fx+ j 1) w))))
+
+  ;; 256-bit AVX2+FMA3 2x3 GEMM inner loop for W = Y^T * M (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- wy-wt-2x3-j ((ctx WyWtCtx) (r i64) (w0 !f64-vec) (w1 !f64-vec)
                      (m0 f64-vec) (m1 f64-vec) (m2 f64-vec)
                      (a00 f64) (a01 f64) (a02 f64) (a10 f64) (a11 f64) (a12 f64)
                      (j i64) (w i64)) -> (pair f64-vec f64-vec)
     (if (fx>= j w)
-      (wy-wt-2x3-r ctx (fx+ r 3) w0 w1)
+      (let ((nr (fx+ r 3)) (h (wywtctx-h ctx)) (mr (wywtctx-m-rows ctx))
+            (v0 (wywtctx-v0 ctx)) (v1 (wywtctx-v1 ctx)))
+        (cond
+          ((fx<= (fx+ nr 3) h)
+           (wy-wt-2x3-j ctx nr w0 w1 (vec-ref mr nr) (vec-ref mr (fx+ nr 1)) (vec-ref mr (fx+ nr 2))
+             (f64-vec-ref v0 nr) (f64-vec-ref v0 (fx+ nr 1)) (f64-vec-ref v0 (fx+ nr 2))
+             (f64-vec-ref v1 nr) (f64-vec-ref v1 (fx+ nr 1)) (f64-vec-ref v1 (fx+ nr 2)) 0 w))
+          ((fx< nr h)
+           (wy-wt-2x1-j ctx nr w0 w1 (vec-ref mr nr) (f64-vec-ref v0 nr) (f64-vec-ref v1 nr) 0 w))
+          (t (cons w0 w1))))
       (let* ((x0 (f64-vec-ref m0 j)) (x1 (f64-vec-ref m1 j)) (x2 (f64-vec-ref m2 j))
              (r0 (f64-fma a02 x2 (f64-fma a01 x1 (f64-fma a00 x0 (f64-vec-ref w0 j)))))
              (r1 (f64-fma a12 x2 (f64-fma a11 x1 (f64-fma a10 x0 (f64-vec-ref w1 j))))))
         (wy-wt-2x3-j ctx r (f64-vec-set w0 j r0) (f64-vec-set w1 j r1)
           m0 m1 m2 a00 a01 a02 a10 a11 a12 (fx+ j 1) w))))
 
-  ;; 256-bit AVX2+FMA3 2x1 remainder step for W = Y^T * M.
-  (def- wy-wt-2x1-j ((ctx WyWtCtx) (r i64) (w0 !f64-vec) (w1 !f64-vec) (m0 f64-vec)
-                     (a00 f64) (a10 f64) (j i64) (w i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= j w)
-      (wy-wt-2x3-r ctx (fx+ r 1) w0 w1)
-      (let* ((x0 (f64-vec-ref m0 j))
-             (r0 (f64-fma a00 x0 (f64-vec-ref w0 j)))
-             (r1 (f64-fma a10 x0 (f64-vec-ref w1 j))))
-        (wy-wt-2x1-j ctx r (f64-vec-set w0 j r0) (f64-vec-set w1 j r1) m0 a00 a10 (fx+ j 1) w))))
-
-  ;; Row driver computing two rows of W = Y^T * M via 256-bit 2x3 FMA.
+  ;; Entry dispatcher computing two rows of W = Y^T * M via 256-bit 2x3 + 2x1 FMA (O(1) Wasm32 stack).
   (def- wy-wt-2x3-r ((ctx WyWtCtx) (r i64) (w0 !f64-vec) (w1 !f64-vec)) -> (pair f64-vec f64-vec)
     (let ((h (wywtctx-h ctx)) (mr (wywtctx-m-rows ctx)) (v0 (wywtctx-v0 ctx)) (v1 (wywtctx-v1 ctx)) (w (wywtctx-w ctx)))
       (cond

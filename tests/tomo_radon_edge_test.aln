@@ -90,6 +90,27 @@
        ((r/Ok p)
         (and (zero-ok (it/tomo-mlem p (f64-vec-make 2 0.0) (f64-vec-make 4 1.0) 2 lim))
              (rejected (it/tomo-mlem p (f64-vec-make 2 1.0) (f64-vec-make 4 1.0) 2 lim))))))))
+;; Builds evenly spaced projection angles for the 64x64 O(1)-stack plan & CSC MLEM regression.
+(def- o1-angles ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (o1-angles (f64-vec-set v i (f64* 3.141592653589793 (f64/ (f64 i) (f64 n)))) (fx+ i 1) n)))
+
+;; Verifies 64x64 tomo-plan and 45-step CSC tomo-mlem stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- o1-stack-ok? ((lim tr/TomoLimits)) -> bool
+  (and
+    (match (tr/tomo-geometry 'parallel 64 64 64 1.0 1.0 0.0 0.0 (o1-angles (f64-vec-make 64 0.0) 0 64) lim)
+      ((r/Err _) nil)
+      ((r/Ok g64) (match (tr/tomo-plan g64 lim) ((r/Ok _) t) ((r/Err _) nil))))
+    (match (tr/tomo-geometry 'parallel 8 8 64 1.0 1.0 0.0 0.0 (o1-angles (f64-vec-make 64 0.0) 0 64) lim)
+      ((r/Err _) nil)
+      ((r/Ok g8)
+       (match (tr/tomo-plan g8 lim)
+         ((r/Err _) nil)
+         ((r/Ok p8)
+          (let ((x0 (f64-vec-make 64 1.0)))
+            (match (tr/tomo-radon-forward p8 x0)
+              ((r/Err _) nil)
+              ((r/Ok y) (match (it/tomo-mlem p8 y x0 45 lim) ((r/Ok v) (fx= (f64-vec-len v) 64)) ((r/Err _) nil)))))))))))
+
 ;; Print no success marker unless every case and the unsupported-ray oracle have executed.
 (def main () -> str
   (let ((a (f64-vec-make 1 0.0)) (z (f64-vec-make 1 0.0)) (lim (tr/tomo-default-limits)))
@@ -100,5 +121,5 @@
          ((r/Err e) e)
          ((r/Ok p)
           (let ((q (fuzz 0 a z p lim)))
-            (if (and (fx= q 51200) (zero-support a lim))
+            (if (and (fx= q 51200) (zero-support a lim) (o1-stack-ok? lim))
               "TOMO_EDGE_OK TRIALS=51200 RAISES=0 ALL_TESTS_PASSED" (cat "TOMO_EDGE_FAIL trial=" (str q))))))))))
