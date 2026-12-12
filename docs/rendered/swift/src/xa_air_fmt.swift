@@ -5047,7 +5047,8 @@ func xaAirOptR2PostFn(_ fn: Any?) -> Any? {
         let f0 = xaAirOptR2SplitDomEqFn(f0b)
         let f1 = xaAirR2uRounds(f0, 10)
         let f1b = (f1 == f0 ? f1 : xaAirR2jLoop(f1, 64))
-        let f2a = xaAirOptR2PostDomFn(xaAirOptLFnCore(xaAirOptR1Sar3Fn(f1b)))
+        let f1s = xaAirOptR1Sar3Fn(f1b)
+        let f2a = xaAirOptR2PostDomFn((f1s == fn ? f1s : xaAirOptLFnCore(f1s)))
         let f2 = (f1b == f0 ? f2a : xaAirOptR2MemfwdFn(xaAirOptR2Slp2Fn(f2a)))
         let f2u = xaAirOptR2UnswitchLeafFn(f2)
         let f2u2 = (f2u == f2 ? f2u : xaAirR2uRounds(f2u, 4))
@@ -5056,10 +5057,11 @@ func xaAirOptR2PostFn(_ fn: Any?) -> Any? {
         let f3 = xaAirOptR2ConstHoistFn(f2b)
         let f3u = xaAirOptUnboxTagIvFn(f3)
         let f4 = xaAirOptR2Unroll2StridedFn(f3u)
-        if f4 == f3u {
-            return f4
+        let f5 = (f4 == f3u ? f4 : xaAirOptR1Sar3Fn(f4))
+        if f5 == fn {
+            return f5
         } else {
-            return xaAirOptR1Sar3Fn(f4)
+            return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f5))
         }
     }
 }
