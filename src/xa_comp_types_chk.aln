@@ -1326,12 +1326,13 @@
          (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
          (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
-         (st0b (if has-gen
-                 (xa-gtyp-with-fn-noms keys
-                   (xa-gtyp-with-pid-noms keys
-                     (xa-gtyp-with-claim-noms keys
-                       (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
-                 st0a))
+         (st0b (xa-gtyp-with-nt-noms keys
+                 (if has-gen
+                   (xa-gtyp-with-fn-noms keys
+                     (xa-gtyp-with-pid-noms keys
+                       (xa-gtyp-with-claim-noms keys
+                         (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                   st0a)))
          (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
          (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
@@ -2302,12 +2303,13 @@
          (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
          (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
-         (st0b (if has-gen
-                 (xa-gtyp-with-fn-noms keys
-                   (xa-gtyp-with-pid-noms keys
-                     (xa-gtyp-with-claim-noms keys
-                       (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
-                 st0a))
+         (st0b (xa-gtyp-with-nt-noms keys
+                 (if has-gen
+                   (xa-gtyp-with-fn-noms keys
+                     (xa-gtyp-with-pid-noms keys
+                       (xa-gtyp-with-claim-noms keys
+                         (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                   st0a)))
          (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
          (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))

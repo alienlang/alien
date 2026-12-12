@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Bare-symbol 0-arity type fields in `data` variants auto-promote identically in AOT and alien-eval exhaustiveness.
+
+(data Two (A) (B))
+(data WrapTwo (WT Two))
+
+;; Exhaustively matches the promoted `Two` field inside `WT`.
+(def- tag-of ((w WrapTwo)) -> i64
+  (match w
+    ((WT (A)) 1)
+    ((WT (B)) 2)))
+
+;; Entry verifying both constructors match cleanly.
+(def main () -> i64
+  (+ (tag-of (WT (A))) (tag-of (WT (B)))))

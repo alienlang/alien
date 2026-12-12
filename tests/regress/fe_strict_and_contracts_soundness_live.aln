@@ -1,0 +1,111 @@
+;; regress: modes=o1,noa64
+;; Flag-dependent frontend soundness checks: --strict-types (record/map typed-pid isolation, nested newtype apply)
+;; and --check-contracts (vec-push/vec-append element refinement checks), plus positive controls.
+
+;; Writes `src` to a unique temp file, runs `./build/alien` with `args`, unlinks the temp file, and returns `(rc . out)`.
+(def- run-case ((tag str) (src str) (extra (list str))) -> (pair i64 str) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_fe_snd_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (sys-exec (append (list "./build/alien") (append extra (list "--file" p "--run" "main"))) ""))
+         (_u (sys-unlink p)))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when `run-case` fails with `needle` in output and without `forbid`.
+(def- rejects-p ((tag str) (src str) (extra (list str)) (needle str) (forbid str)) -> bool (!io !fs !exec)
+  (let* ((r (run-case tag src extra))
+         (out (cdr r)))
+    (and (not (fx= (car r) 0))
+         (fx>= (string-find out needle 0) 0)
+         (or (equal forbid "") (fx< (string-find out forbid 0) 0)))))
+
+;; True when `run-case` succeeds and prints `want` on its final output line.
+(def- runs-ok-p ((tag str) (src str) (extra (list str)) (want str)) -> bool (!io !fs !exec)
+  (let* ((r (run-case tag src extra))
+         (out (cdr r))
+         (sfx (cat "\n" want "\n")))
+    (and (fx= (car r) 0)
+         (fx>= (len out) (len sfx))
+         (equal (sub out (fx- (len out) (len sfx)) (len out)) sfx))))
+
+;; Runs all strict-types, contracts, and positive-control frontend soundness checks.
+(def main () -> (list bool) (!io !fs !exec)
+  (let ((strict-rec-pid
+          "(def- bad ((p1 (pid i64)) (k sym)) -> i64 !actors
+             (let* ((r (map ':a p1 ':b (self))) (q (get r k)))
+               (if (not (null q)) (progn (send q \"WRONG\") 1) 0)))
+           (def main () -> i64 0)\n")
+        (strict-widen-pid
+          "(def- bad ((p1 (pid i64)) (k sym)) -> i64 !actors
+             (let* ((r (map ':a p1)) (m (put r k (self))) (q (get m ':a)))
+               (if (not (null q)) (progn (send q \"WRONG\") 1) 0)))
+           (def main () -> i64 0)\n")
+        (strict-map-pid
+          "(def- bad ((m (map sym (pid i64)))) -> i64 !actors
+             (let ((q (get m ':a)))
+               (if (not (null q)) (progn (send q \"WRONG\") 1) 0)))
+           (def main () -> i64 0)\n")
+        (strict-map-pid-ok
+          "(def- ok ((m (map sym (pid i64)))) -> i64 !actors
+             (let ((q (get m ':a)))
+               (if (not (null q)) (progn (send q 42) 1) 0)))
+           (def main () -> i64 7)\n")
+        (strict-nested-nt-apply
+          "(newtype OrderId i64)
+           (struct Inner (tag str) (o OrderId))
+           (struct Outer (tag str) (in Inner))
+           (def take-out ((x Outer)) -> i64 (orderid-val (inner-o (outer-in x))))
+           (def main () -> i64
+             (let ((fake (vec '__struct_outer \"a\" (vec '__struct_inner \"b\" 42))))
+               (apply take-out (list fake))))\n")
+        (vn-let-erase
+          "(def- call-pure ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 42))
+           (def- io-cb ((x i64)) -> i64 !io (print \"LIVE-IO-IN-PURE\") x)
+           (def main () -> i64 (!io !dyn)
+             (let (((v vec) (vec call-pure))) (funcall (at v 0) io-cb)))\n")
+        (dflt-any-rej
+          "(newtype OrderId i64)
+           (type Inner (record (:a OrderId)))
+           (type Outer (record (:sub :opt Inner)))
+           (def- f ((r Outer) (m any)) -> i64
+             (match r ((record (:sub :opt sub m)) (orderid-val (get sub ':a)))))
+           (def main () -> i64 (f (map) (map ':a 42)))\n")
+        (dflt-rec-ok
+          "(newtype OrderId i64)
+           (type Inner (record (:a OrderId)))
+           (type Outer (record (:sub :opt Inner)))
+           (def- f ((r Outer)) -> i64
+             (match r ((record (:sub :opt sub (map ':a (make-orderid 7)))) (orderid-val (get sub ':a)))))
+           (def main () -> i64 (f (map)))\n")
+        (ref-push-bad
+          "(type Pos (i64 p (> p 0)))
+           (def- f ((xs (vec Pos))) -> i64 (at (vec-push xs -1) 1))
+           (def main () -> i64 (f (vec 1)))\n")
+        (ref-append-bad-r
+          "(type Pos (i64 p (> p 0)))
+           (def- f ((xs (vec Pos))) -> i64 (at (vec-append xs (vec -1)) 1))
+           (def main () -> i64 (f (vec 1)))\n")
+        (ref-append-bad-l
+          "(type Pos (i64 p (> p 0)))
+           (def- f ((xs (vec Pos))) -> i64 (at (vec-append (vec -1) xs) 0))
+           (def main () -> i64 (f (vec 1)))\n")
+        (ref-push-append-ok
+          "(type Pos (i64 p (> p 0)))
+           (def- f ((xs (vec Pos))) -> i64 (len (vec-append (vec-push xs 2) (vec 3))))
+           (def main () -> i64 (f (vec 1)))\n")
+        (nt-vector-len
+          "(newtype (V n) (vector i64 n))
+           (def main () -> i64 0)\n"))
+    (list
+      (rejects-p "srec" strict-rec-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "swid" strict-widen-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "smap" strict-map-pid (list "--strict-types") "expected i64, got str" "")
+      (runs-ok-p "smapok" strict-map-pid-ok (list "--strict-types") "7")
+      (rejects-p "snt" strict-nested-nt-apply (list "--strict-types") "argument to apply" "")
+      (rejects-p "vnlet" vn-let-erase nil "Type error" "LIVE-IO-IN-PURE")
+      (rejects-p "dany" dflt-any-rej nil "cannot cast an untyped value into (record ...) at a record pattern default" "")
+      (runs-ok-p "drecok" dflt-rec-ok nil "7")
+      (rejects-p "rpush" ref-push-bad (list "--check-contracts") "Contract violation: vec-push" "")
+      (rejects-p "rappr" ref-append-bad-r (list "--check-contracts") "Contract violation: vec-append" "")
+      (rejects-p "rappl" ref-append-bad-l (list "--check-contracts") "Contract violation: vec-append" "")
+      (runs-ok-p "rok" ref-push-append-ok (list "--check-contracts") "3")
+      (rejects-p "ntv" nt-vector-len nil "newtype: length parameter n is not supported in a newtype header" ""))))

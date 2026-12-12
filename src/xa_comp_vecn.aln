@@ -389,7 +389,10 @@
            (t (cons nil (cdr lr)))))))
     ((xa-gtyp-vn-p t1)
      (cond
-       ((equal t2 (nth 1 t1)) (xa-gtyp-unify-loop-n rem subst n))
+       ((equal t2 (nth 1 t1))
+        (if (null (xa-gtyp-eff-claim-neg-p (nth 2 t1) subst))
+          (xa-gtyp-unify-loop-n rem subst n)
+          (cons nil subst)))
        ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
           (equal (nth 1 t2) "vec") (equal (xa-list-len (nth 2 t2)) 1))
         (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (car (nth 2 t2)) subst)
