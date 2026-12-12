@@ -15,6 +15,7 @@
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.emit_a64_expr :as eaex)
 (import audio_rt.emit_a64_vec :as vec)
+(import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
 
 ;; Unwrap lowered graph.
@@ -327,13 +328,47 @@
          (cs-imm (vec/cse-for-enter cs0 "i" 8 nil (map) (map) (map)))
          (l2-ok (and (null (map-get (vec/csestate-ib cs-mut) "i"))
                      (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7))))
-         ;; L3: `ix-nonneg-p` MUST return `nil` on signed 32-bit overflow (`IMulc`/`IAdd`) and inverted `IClamp`.
-         (ov-ib (map-put (map-put (map) "a" (cons 0 1073741823)) "b" (cons 0 1500000000)))
-         (l3-ok (and (not (vec/ix-nonneg-p ov-ib (ir/IMulc 4 (ir/IVar "a"))))
-                     (not (vec/ix-nonneg-p ov-ib (ir/IAdd (ir/IVar "b") (ir/IVar "b"))))
+         ;; MED-3: `ix-nonneg-p` must NOT accept signed-32-bit overflowing `IMulc` / `IAdd` of `IMask 30`.
+         (m3-ok (and (not (vec/ix-nonneg-p (map) (ir/IMulc 4 (ir/IMask 30 (ir/IVar "x")))))
+                     (not (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x"))
+                                                          (ir/IAdd (ir/IMask 30 (ir/IVar "y"))
+                                                                   (ir/IMask 30 (ir/IVar "z"))))))
                      (not (vec/ix-nonneg-p (map) (ir/IClamp 5 2 (ir/IConst 3))))
-                     (vec/ix-nonneg-p ov-ib (ir/IAdd (ir/IVar "a") (ir/IConst 4))))))
-    (and m1-ok m2-ok l1-ok l2-ok l3-ok)))
+                     (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x")) (ir/IMask 30 (ir/IVar "y"))))))
+         ;; MED-4: injective `iexpr-key` distinguishes `a + b,$c` from `a,$b + c`, exact `prune-ixc` avoids
+         ;; prefix over-pruning (`i` vs `i0`), and a kernel with those bindings compiles + passes audit cleanly!
+         (k-ab (vec/iexpr-key (ir/IAdd (ir/IVar "a") (ir/IVar "b,$c"))))
+         (k-ba (vec/iexpr-key (ir/IAdd (ir/IVar "a,$b") (ir/IVar "c"))))
+         (k-i (vec/iexpr-key (ir/IAdd (ir/IVar "i") (ir/IConst 1))))
+         (k-i0 (vec/iexpr-key (ir/IAdd (ir/IVar "i0") (ir/IConst 1))))
+         (pr-m (vec/prune-ixc (list k-i k-i0) (map-put (map-put (map) k-i 10) k-i0 11) (vec/iexpr-var-tok "i") (map)))
+         (r-buf (ir/make-region "buf" (ir/EF32) 16 16 (ir/KState) "n0"))
+         (ix1 (ir/IAdd (ir/IMask 2 (ir/IVar "a")) (ir/IMask 2 (ir/IVar "b,$c"))))
+         (ix2 (ir/IAdd (ir/IMask 2 (ir/IVar "a,$b")) (ir/IMask 2 (ir/IVar "c"))))
+         (m4-body (list (ir/SLet "a" (ir/TI32) (ir/XInt (ir/TI32) 1))
+                        (ir/SLet "b,$c" (ir/TI32) (ir/XInt (ir/TI32) 2))
+                        (ir/SLet "a,$b" (ir/TI32) (ir/XInt (ir/TI32) 3))
+                        (ir/SLet "c" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                        (ir/SFor "k" 2
+                          (list (ir/SLet "v1" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix1))
+                                (ir/SLet "v2" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix1))
+                                (ir/SLet "v3" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix2))
+                                (ir/SLet "v4" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix2))
+                                (ir/SStore (ir/TF32) "buf" (ir/IVar "k")
+                                           (ir/XGuard (ir/TF32)
+                                                      (ir/XFBin (ir/FAdd) (ir/TF32)
+                                                                (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "v1") (ir/XVar "v2"))
+                                                                (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "v3") (ir/XVar "v4")))
+                                                      (ir/XF32 0)))))
+                        (ir/SOut 0 (ir/XLoad (ir/TF32) "buf" (ir/IConst 0)))))
+         (k-m4 (ir/make-kernel "adsp_m4_key" 16 0 1 (list 48000) 4 8 4 t 16384
+                               (list r-buf) (list (ir/make-step "n0" (ir/SKFrame) 0 1 m4-body))))
+         (p-m4 (sc/program-build k-m4 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (m4-ok (and (not (equal k-ab k-ba))
+                     (null (map-get pr-m k-i))
+                     (equal (map-get pr-m k-i0) 11)
+                     (match (ea/emit-a64-elf p-m4) ((res/Ok eb) (null (au/audit-a64-elf p-m4 eb))) (_ nil)))))
+    (and m1-ok m2-ok l1-ok l2-ok m3-ok m4-ok)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
