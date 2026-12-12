@@ -583,14 +583,23 @@
           ((fx= (rtsource-src-id (car srcs)) sid) (res/Some (car srcs)))
           (t (find-source (cdr srcs) sid))))
 
-  ;; Insert endpoint event (pos . kind) sorted ascending by pos, then kind (0 start before 1 end).
-  (def- insert-ev ((ev (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  ;; Reverse-prepend endpoint events rev onto tail in O(1) stack.
+  (def- rev-app-evs ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev) tail (rev-app-evs (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion of endpoint event ev into sorted list xs in O(1) stack.
+  (def- insert-ev-loop ((ev (pair i64 i64)) (xs (list (pair i64 i64)))
+                        (pre (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null xs)
-      (list ev)
+      (rev-app-evs pre (list ev))
       (let ((h (car xs)))
         (if (or (fx< (car ev) (car h)) (and (fx= (car ev) (car h)) (fx<= (cdr ev) (cdr h))))
-          (cons ev xs)
-          (cons h (insert-ev ev (cdr xs)))))))
+          (rev-app-evs pre (cons ev xs))
+          (insert-ev-loop ev (cdr xs) (cons h pre))))))
+
+  ;; Insert endpoint event (pos . kind) sorted ascending by pos, then kind (0 start before 1 end).
+  (def- insert-ev ((ev (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (insert-ev-loop ev xs nil))
 
   ;; Build sorted sweep-line events from non-empty (lo . hi) intervals; returns nil if any interval has lo > hi.
   (def- build-events ((ivs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))

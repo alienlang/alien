@@ -897,33 +897,35 @@
           ((http/BodyCloseDelimited) (step-close (parser-with-close base-p 0 nil) rem))))))
 
   ;; Handle one parsed head (1xx informational or final head) under explicit head-opts.
+  ;; Returns (values next-head-parser final-step) so step-head stays strictly self-tail-recursive (O(1) stack).
   (def- handle-parsed-head ((p Http1CodecParser) (ver str) (st i64)
                             (hdrs (list (pair str str))) (framing http/HttpBodyFraming)
-                            (cons-b i64) (rem str) (opts http/HttpOpts)
+                            (cons-b i64) (rem str)
                             (t1-tls-caps bool)
-                            (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
+                            (cand-fn (fn (abi/NetResponseHead) bool)))
+      -> (values (? Http1CodecParser) (? Http1CodecStep))
     (let ((rxf2 (fx+ (http1codecparser-rx-framing p) cons-b)))
       (cond
         ((and t1-tls-caps (fx> cons-b (T1-TLS-HTTP1-HEAD-MAX-BYTES)))
-         (CodecError "ERR_LIMIT" (abi/NetErrReset)))
+         (values nil (CodecError "ERR_LIMIT" (abi/NetErrReset))))
         ((not (validate-response-head-p ver st hdrs cons-b))
-         (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+         (values nil (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
         ((fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES))
-         (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+         (values nil (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
         ((and (fx>= st 100) (fx<= st 199))
          (let ((ic2 (fx+ (http1codecparser-info-count p) 1)))
            (if (or (fx= st 101) (fx> ic2 (HTTP1-MAX-INFO-RESPONSES)))
-             (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
-             (step-head (parser-with-head p ic2 rxf2 rem) opts t1-tls-caps cand-fn))))
+             (values nil (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+             (values (parser-with-head p ic2 rxf2 rem) nil))))
         (t
          (let* ((cl-val (match framing ((http/BodyFixed cl) cl) (_ -1)))
                 (hd (abi/make-netresponsehead st hdrs cl-val)))
            (if (and t1-tls-caps (not (os-net-http1-codec-resp-head-t1-tls-ok-p hd)))
-             (CodecError "ERR_LIMIT" (abi/NetErrReset))
-             (enter-body-phase p hd framing (length hdrs) cons-b rxf2 rem cand-fn)))))))
+             (values nil (CodecError "ERR_LIMIT" (abi/NetErrReset)))
+             (values nil (enter-body-phase p hd framing (length hdrs) cons-b rxf2 rem cand-fn))))))))
 
   ;; Parse buffered response head bytes under explicit HttpOpts (using http-parse-response-for-head-opts
-  ;; ONLY for HEAD requests). Enforces max-head-bytes immediately on incomplete buffers.
+  ;; ONLY for HEAD requests). Enforces max-head-bytes immediately on incomplete buffers in O(1) stack.
   (def- step-head ((p Http1CodecParser) (opts http/HttpOpts) (t1-tls-caps bool)
                    (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
     (let* ((buf (http1codecparser-head-buf p))
@@ -943,10 +945,15 @@
               ((http/Complete resp)
                (let* ((cb (http/httpresponse-consumed-bytes resp))
                       (blen (len buf)) (rem (if (fx>= cb blen) "" (sub buf cb blen))))
-                 (handle-parsed-head p (http/httpresponse-version resp)
-                                     (http/httpresponse-status resp)
-                                     (http/httpresponse-headers resp)
-                                     (http/BodyNone) cb rem opts t1-tls-caps cand-fn)))))))
+                 (bind ((np (? Http1CodecParser)) (st (? Http1CodecStep)))
+                       (handle-parsed-head p (http/httpresponse-version resp)
+                                           (http/httpresponse-status resp)
+                                           (http/httpresponse-headers resp)
+                                           (http/BodyNone) cb rem t1-tls-caps cand-fn)
+                   (cond
+                     ((not (null np)) (step-head np opts t1-tls-caps cand-fn))
+                     ((not (null st)) st)
+                     (t (CodecError err-code (abi/NetErrReset)))))))))))
         (t
          (match (http/http-parse-response-head-opts buf opts)
            ((res/Err _) (CodecError err-code (abi/NetErrReset)))
@@ -959,11 +966,16 @@
               ((http/Complete rhead)
                (let* ((cb (http/httpresponsehead-consumed-bytes rhead))
                       (blen (len buf)) (rem (if (fx>= cb blen) "" (sub buf cb blen))))
-                 (handle-parsed-head p (http/httpresponsehead-version rhead)
-                                     (http/httpresponsehead-status rhead)
-                                     (http/httpresponsehead-headers rhead)
-                                     (http/httpresponsehead-framing rhead) cb rem opts t1-tls-caps
-                                     cand-fn))))))))))
+                 (bind ((np (? Http1CodecParser)) (st (? Http1CodecStep)))
+                       (handle-parsed-head p (http/httpresponsehead-version rhead)
+                                           (http/httpresponsehead-status rhead)
+                                           (http/httpresponsehead-headers rhead)
+                                           (http/httpresponsehead-framing rhead) cb rem t1-tls-caps
+                                           cand-fn)
+                   (cond
+                     ((not (null np)) (step-head np opts t1-tls-caps cand-fn))
+                     ((not (null st)) st)
+                     (t (CodecError err-code (abi/NetErrReset))))))))))))))
 
   ;; Create a fresh incremental HTTP/1.1 codec response parser.
   (def os-net-http1-codec-resp-new ((is-head-req bool) (is-flow bool) (is-tls bool)
@@ -1392,8 +1404,9 @@
         (fxor flags (fxor (fxshl ilen 2) (fxshl s0 18))))))
 
   ;; Cold handler for special headers in fused Phase 2 (comma/duplicate CL, TE, CE, Location, non-common Connection).
-  (def- span-chk-special-cold ((raw str) (sp &i64-vec) (base i64) (end-base i64)
-                               (cl i64) (flags i64)) -> i64
+  ;; Returns (values next-cl next-flags) with next-cl == -2 on failure so span-chk-names-and-specials stays O(1) stack.
+  (def- span-chk-special-cold ((raw str) (sp &i64-vec) (base i64)
+                               (cl i64) (flags i64)) -> (values i64 i64)
     (let* ((pos (i64-vec-ref sp base))
            (nl (i64-vec-ref sp (fx+ base 1)))
            (vs (i64-vec-ref sp (fx+ base 2)))
@@ -1402,17 +1415,15 @@
            (pk (fxor nl (fxshl (fxand flags 17179869183) 5)))
            (res (span-handle-special raw pos vs ve cl pk)))
       (cond
-        ((fx= res -2) -2)
-        ((fx= res -3)
-         (span-chk-names-and-specials raw sp (fx+ base 4) end-base -1 (fxor flags 2)))
-        ((fx>= res 268435456)
-         (span-chk-names-and-specials raw sp (fx+ base 4) end-base (fx- res 268435456) (fxor flags 2)))
+        ((fx= res -2) (values -2 flags))
+        ((fx= res -3) (values -1 (fxor flags 2)))
+        ((fx>= res 268435456) (values (fx- res 268435456) (fxor flags 2)))
         ((and (fx= nl 14) (fx>= res 0) (fx< cl 0))
          (let ((nf (if (fx< (bytes-find-byte-in raw vs ve 44) 0)
                      (fxor flags (fxor (fxshl vl 2) (fxshl vs 18)))
                      (span-record-cl-ref raw vs ve flags))))
-           (span-chk-names-and-specials raw sp (fx+ base 4) end-base res nf)))
-        (t (span-chk-names-and-specials raw sp (fx+ base 4) end-base res flags)))))
+           (values res nf)))
+        (t (values res flags)))))
 
   ;; Pure-leaf fast parser for 1..4 ASCII decimal digits (zero calls for common Content-Length <= 9999); returns -1 otherwise.
   (def- span-parse-dec4 ((raw str) (vs i64) (vl i64)) -> i64
@@ -1434,10 +1445,8 @@
            -1 (fx+ (fx* d0 1000) (fx+ (fx* d1 100) (fx+ (fx* d2 10) d3))))))
       (t -1)))
 
-  ;; Fused Phase 2: single pass over spans[base..end-base) validating BOTH header names (1-4 word pure-leaf SWAR)
-  ;; AND special headers (inline fast paths for first 1-4 digit Content-Length & Connection: keep-alive).
-  ;; Flags bit 0 = no-fr, bit 1 = loc-seen, bits 2..17 = first CL item len, bits 18..33 = first CL item off,
-  ;; bit 34 = fast-u56-safe (bpos + 7 <= n). Returns parsed cl (>= -1) or -2 on error.
+  ;; Fused Phase 2: single strictly self-tail-recursive pass over spans[base..end-base) validating BOTH header names
+  ;; (1-4 word pure-leaf SWAR) AND special headers in O(1) stack. Returns parsed cl (>= -1) or -2 on error.
   (def- span-chk-names-and-specials ((raw str) (sp &i64-vec) (base i64) (end-base i64)
                                      (cl i64) (flags i64)) -> i64
     (if (fx>= base end-base)
@@ -1460,13 +1469,16 @@
                     (span-chk-names-and-specials
                       raw sp (fx+ base 4) end-base pv
                       (fxor flags (fxor (fxshl vl 2) (fxshl vs 18))))
-                    (span-chk-special-cold raw sp base end-base cl flags))))
+                    (bind ((ncl i64) (nfl i64)) (span-chk-special-cold raw sp base cl flags)
+                      (if (fx= ncl -2) -2 (span-chk-names-and-specials raw sp (fx+ base 4) end-base ncl nfl))))))
                ((and (fx= nl 10) (fx= vl 10) (span-ci-eq-conn raw pos)
                      (fx= (bytes-u32-at raw vs) 1885693291)
                      (fx= (bytes-u32-at raw (fx+ vs 4)) 1768710445)
                      (fx= (bytes-u16-at raw (fx+ vs 8)) 25974))
                 (span-chk-names-and-specials raw sp (fx+ base 4) end-base cl flags))
-               (t (span-chk-special-cold raw sp base end-base cl flags)))))
+               (t
+                (bind ((ncl i64) (nfl i64)) (span-chk-special-cold raw sp base cl flags)
+                  (if (fx= ncl -2) -2 (span-chk-names-and-specials raw sp (fx+ base 4) end-base ncl nfl)))))))
           (t
            (span-chk-names-and-specials raw sp (fx+ base 4) end-base cl flags))))))
 
