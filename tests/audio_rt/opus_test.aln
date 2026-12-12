@@ -674,6 +674,11 @@
          (ef-bin-bad (rc/ec-encf-error (rc/ec-encf-encode-bin (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 1 31)))
          (ef-lp-bad (rc/ec-encf-error (rc/ec-encf-bit-logp (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 31)))
          (ef-u0-bad (rc/ec-encf-error (rc/ec-encf-uint (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 0)))
+         ;; Regression: huge 61-bit pad-bytes must return Err instead of wrapping tot negative and raising OOB.
+         (pad61-err
+           (match (toc/opus-packet-serialize-opts 16 nil (list "ab") 1152921504606846900 t)
+             ((res/Err _) t)
+             ((res/Ok _) nil)))
          ;; Multi-page Ogg Opus decode (20 pages, 19200 frames) verifies O(N) chunk reassembly + exact trim.
          (multi-ogg-ok
            (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
@@ -687,6 +692,7 @@
                      ((res/Ok out) (fx= (opus/opusoggaudio-frames out) 19200))
                      (_ nil)))))))))
     (and hyb-oob-ok
+         pad61-err
          (fx= (rc/ecdec-storage d-oob) 0)
          d-ft0 d-bin30 d-lp31 d-u0
          df-unterm df-oob df-bin2-bad ef-bits-bad ef-icdf-bad ef-bin-bad ef-lp-bad ef-u0-bad
