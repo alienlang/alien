@@ -889,7 +889,15 @@ function xaAirR3sdScanBlk(iv, i, n, src, blocks, idom, instTgts, um, frefs, kept
                           (xaAirInstFacts(ins) === null)
                             ? (
                               (xaAirInstAttrs(ins) === null)
-                                ? ((!frefs.has(dn)) ? xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16n) : null)
+                                ? (
+                                  (!frefs.has(dn))
+                                    ? (
+                                      (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, tgt, dn))))
+                                        ? xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16n)
+                                        : null
+                                    )
+                                    : null
+                                )
                                 : null
                             )
                             : null
@@ -941,11 +949,7 @@ function xaAirR3sdRebuild(blocks, b, nb, stripM, movedM, acc) {
     const blk = al_vec_ref(blocks, b);
     const iv0 = (stripM.has(b) ? (stripM.get(b) ?? null) : xaAirBlkInsts(blk));
     const mv = (movedM.get(b) ?? null);
-    const iv1 = (
-      (mv === null)
-        ? iv0
-        : xaAirListToVec(xaAppendFast(reverse(mv), reverse(xaAirOptGvnPrefix(iv0, 0n, al_len(iv0), null))))
-    );
+    const iv1 = ((mv === null) ? iv0 : xaAirR1PrependVec(reverse(mv), iv0, 0n, al_len(iv0), null));
     const nbk = (
       ((!stripM.has(b)) && (mv === null))
         ? blk
@@ -1073,14 +1077,12 @@ function xaAirR3olFind(blocks, b, nb, blkidx, predCnt) {
 function xaAirR3olReorder(blocks, i, nb, after, mv, acc) {
   if ((i >= nb)) {
     return xaAirListToVec(reverse(acc));
+  } else if ((i === mv)) {
+    return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, acc);
+  } else if ((i === after)) {
+    return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, cons(al_vec_ref(blocks, mv), cons(al_vec_ref(blocks, i), acc)));
   } else {
-    if ((i === mv)) {
-      return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, acc);
-    } else if ((i === after)) {
-      return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, cons(al_vec_ref(blocks, mv), cons(al_vec_ref(blocks, i), acc)));
-    } else {
-      return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, cons(al_vec_ref(blocks, i), acc));
-    }
+    return xaAirR3olReorder(blocks, al_wrap((i + 1n)), nb, after, mv, cons(al_vec_ref(blocks, i), acc));
   }
 }
 
@@ -4212,22 +4214,14 @@ function xaAirR3pfApplyBlks(blks, b, nb, mbid, mnm, pidx, bnm, off, ndst, lsrc, 
         ? iv
         : xaAirOptLicmVecAppend(iv, 0n, al_len(iv), reverse(nth(2n, rt)), null)
     );
-    const nbk = (
-      (b === mbid)
-        ? xaAirMkBlk(
-          b,
-          xaAirBlkName(blk),
-          xaAppendFast(xaAirBlkParams(blk), [ndst]),
-          xaAirR1VecSlice(iv, 1n, al_len(iv), null),
-          ntm,
-          xaAirBlkAttrs(blk)
-        )
-        : (
-          al_truthy(nth(1n, rt))
-            ? xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, xaAirBlkAttrs(blk))
-            : blk
-        )
-    );
+    const nbk = ((b === mbid) ? xaAirMkBlk(
+      b,
+      xaAirBlkName(blk),
+      xaAppendFast(xaAirBlkParams(blk), [ndst]),
+      xaAirR1VecSlice(iv, 1n, al_len(iv), null),
+      ntm,
+      xaAirBlkAttrs(blk)
+    ) : (al_truthy(nth(1n, rt)) ? xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, xaAirBlkAttrs(blk)) : blk));
     return xaAirR3pfApplyBlks(blks, al_wrap((b + 1n)), nb, mbid, mnm, pidx, bnm, off, ndst, lsrc, vt, cons(nbk, acc));
   }
 }
@@ -5941,11 +5935,7 @@ function xaAirR3wgOnce(fn) {
             : [xaAirMkInst([[anm, "i64"]], "l.add", [[sym("var"), base], [sym("imm-i"), kmin]], null, null, null)]
         );
         const isImm = al_eq(xaAirVOpTag(lim), sym("imm-i"));
-        const lOp = (
-          al_truthy(isImm)
-            ? [sym("imm-i"), ((xaAirVOpArg1(lim) >= span) ? al_wrap((xaAirVOpArg1(lim) - span)) : 0n)]
-            : ((span === 0n) ? lim : [sym("var"), lnm])
-        );
+        const lOp = (al_truthy(isImm) ? [sym("imm-i"), ((xaAirVOpArg1(lim) >= span) ? al_wrap((xaAirVOpArg1(lim) - span)) : 0n)] : ((span === 0n) ? lim : [sym("var"), lnm]));
         const lIs = (
           (al_truthy(isImm) || (span === 0n))
             ? null

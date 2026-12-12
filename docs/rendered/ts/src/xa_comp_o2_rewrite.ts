@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5034,12 +5034,40 @@ function xaAirR1VdbBlks(blocks: readonly unknown[], b: bigint, nb: bigint, m: un
   }
 }
 
+/** True when no predecessor in `ps` lies inside `dom-m` (rejects backedges from `b3`'s dominated subtree into `b2`/`b3`). */
+// local
+function xaAirR1L2NoBackP(ps: unknown, domM: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (domM.has(head(ps))) {
+    return null;
+  } else {
+    return xaAirR1L2NoBackP(tail(ps), domM);
+  }
+}
+
+/** True when block `blk` is neither a loop header, exception handler, nor abnormal instruction-edge target. */
+// local
+function xaAirR1L2PlainBlkP(blk: unknown, instTgts: unknown): unknown {
+  return (
+    al_bool((!(blk === null))) &&
+    (
+      al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "loop-header"))))) &&
+      (
+        al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))))) &&
+        al_bool((!instTgts.has(al_str(xaAirBlkName(blk)))))
+      )
+    )
+  );
+}
+
 /**
  * Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
- * and all uses of `ex1`/`ex2` outside `B2`/`B3` lie strictly in blocks dominated by `B3`).
+ * neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
+ * `B2`/`B3` lie strictly in blocks dominated by `B3`).
  */
 // local
-function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx: unknown, idom: unknown, lenM: unknown, vdb: unknown): unknown {
+function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx: unknown, idom: unknown, predsM: unknown, instTgts: unknown, lenM: unknown, vdb: unknown): unknown {
   if ((b >= nb)) {
     return null;
   } else {
@@ -5051,7 +5079,7 @@ function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx
       (tm === null) ||
       (!(al_equal(al_str(xaAirTermOp(tm)), "br"))) ||
       al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")))) {
-      return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, lenM, vdb);
+      return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, predsM, instTgts, lenM, vdb);
     } else {
       const last = al_vec_ref(insts, al_wrap((n - 1n)));
       const ld = xaAirInstDsts(last);
@@ -5103,11 +5131,12 @@ function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx
       const x = (al_truthy(ok1) ? xaAirVOpArg1(nth(0n, la)) : null);
       const ln = (al_truthy(ok1) ? xaAirVOpArg1(nth(1n, la)) : null);
       const b2id = (al_truthy(ok1) ? (blkidx.get(xaAirVOpArg1(nth(1n, tas))) ?? null) : null);
-      const m2 = (
+      const b2 = (
         ((!(b2id === null)) && (!(b2id === b)) && al_truthy(xaAirR1DomP(b, b2id, idom, nb)))
-          ? xaAirR1L2MatchB2(al_vec_ref(blocks, b2id), x, ln)
+          ? al_vec_ref(blocks, b2id)
           : null
       );
+      const m2 = (al_truthy(xaAirR1L2PlainBlkP(b2, instTgts)) ? xaAirR1L2MatchB2(b2, x, ln) : null);
       const b3id = ((m2 === null) ? null : (blkidx.get(nth(5n, m2)) ?? null));
       const b3 = (
         ((!(b3id === null)) &&
@@ -5117,17 +5146,16 @@ function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx
           ? al_vec_ref(blocks, b3id)
           : null
       );
-      const b3ps = ((b3 === null) ? null : xaAirBlkParams(b3));
+      const b3ps = (al_truthy(xaAirR1L2PlainBlkP(b3, instTgts)) ? xaAirBlkParams(b3) : null);
       const m3 = (
-        ((!(b3 === null)) &&
-          (xaListLen(b3ps) === 1n) &&
+        ((xaListLen(b3ps) === 1n) &&
           al_equal(al_str(xaAirVDstType(head(b3ps))), "i64") &&
           (al_len(xaAirBlkInsts(b3)) >= 2n))
           ? xaAirR1L2MatchB3(xaAirBlkInsts(b3), xaAirVDstName(head(b3ps)))
           : null
       );
       if ((m3 === null)) {
-        return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, lenM, vdb);
+        return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, predsM, instTgts, lenM, vdb);
       } else {
         const ml1 = nth(1n, m2);
         const k = nth(2n, m2);
@@ -5158,57 +5186,65 @@ function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx
                         ? (
                           al_truthy(xaAirR1DomP(mdb, b, idom, nb))
                             ? (
-                              ((s1 === 1n) || (s1 === 2n) || (s1 === 4n) || (s1 === 8n))
+                              al_truthy(xaAirR1L2NoBackP((predsM.get(b2id) ?? null), b3dom))
                                 ? (
-                                  (d1 >= 0n)
+                                  al_truthy(xaAirR1L2NoBackP((predsM.get(b3id) ?? null), b3dom))
                                     ? (
-                                      (d2 <= 255n)
+                                      ((s1 === 1n) || (s1 === 2n) || (s1 === 4n) || (s1 === 8n))
                                         ? (
-                                          (!(al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(2n, tas)), mapPut(new Map(), xaAirVDstName(head(ld)), true)))))
+                                          (d1 >= 0n)
                                             ? (
-                                              (!(al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(6n, m2)), mapPut(new Map(), ex1, true)))))
+                                              (d2 <= 255n)
                                                 ? (
-                                                  al_truthy(xaAirSbbNoEscapeP(
-                                                    blocks,
-                                                    0n,
-                                                    nb,
-                                                    mapPut(new Map(), b, true),
-                                                    mapPut(new Map(), xaAirVDstName(head(ld)), true)
-                                                  ))
+                                                  (!(al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(2n, tas)), mapPut(new Map(), xaAirVDstName(head(ld)), true)))))
                                                     ? (
-                                                      al_truthy(xaAirSbbNoEscapeP(
-                                                        blocks,
-                                                        0n,
-                                                        nb,
-                                                        mapPut(new Map(), b2id, true),
-                                                        mapPut(mapPut(mapPut(new Map(), nth(0n, m2), true), nth(4n, ml1), true), nth(4n, m2), true)
-                                                      ))
+                                                      (!(al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(nth(6n, m2)), mapPut(new Map(), ex1, true)))))
                                                         ? (
-                                                          al_truthy(xaAirSbbNoEscapeP(blocks, 0n, nb, b2f2, mapPut(new Map(), nth(3n, m2), true)))
+                                                          al_truthy(xaAirSbbNoEscapeP(
+                                                            blocks,
+                                                            0n,
+                                                            nb,
+                                                            mapPut(new Map(), b, true),
+                                                            mapPut(new Map(), xaAirVDstName(head(ld)), true)
+                                                          ))
                                                             ? (
                                                               al_truthy(xaAirSbbNoEscapeP(
                                                                 blocks,
                                                                 0n,
                                                                 nb,
-                                                                mapPut(new Map(), b3id, true),
-                                                                mapPut(mapPut(new Map(), p2nm, true), nth(4n, m3), true)
+                                                                mapPut(new Map(), b2id, true),
+                                                                mapPut(mapPut(mapPut(new Map(), nth(0n, m2), true), nth(4n, ml1), true), nth(4n, m2), true)
                                                               ))
                                                                 ? (
-                                                                  al_truthy(xaAirSbbNoEscapeP(blocks, 0n, nb, b3dom, mapPut(mapPut(new Map(), ex1, true), ex2, true)))
+                                                                  al_truthy(xaAirSbbNoEscapeP(blocks, 0n, nb, b2f2, mapPut(new Map(), nth(3n, m2), true)))
                                                                     ? (
-                                                                      al_bool((!(al_truthy(xaAirSbbInstsUsesAnyP(
-                                                                        b3tail,
+                                                                      al_truthy(xaAirSbbNoEscapeP(
+                                                                        blocks,
                                                                         0n,
-                                                                        al_len(b3tail),
+                                                                        nb,
+                                                                        mapPut(new Map(), b3id, true),
                                                                         mapPut(mapPut(new Map(), p2nm, true), nth(4n, m3), true)
-                                                                      ))))) &&
-                                                                      (
-                                                                        al_bool((xaAirBlkTerm(b3) === null)) ||
-                                                                        al_bool((!(al_truthy(xaAirSbbOpsUsesAnyP(
-                                                                          xaAirTermArgs(xaAirBlkTerm(b3)),
-                                                                          mapPut(mapPut(new Map(), p2nm, true), nth(4n, m3), true)
-                                                                        )))))
-                                                                      )
+                                                                      ))
+                                                                        ? (
+                                                                          al_truthy(xaAirSbbNoEscapeP(blocks, 0n, nb, b3dom, mapPut(mapPut(new Map(), ex1, true), ex2, true)))
+                                                                            ? (
+                                                                              al_bool((!(al_truthy(xaAirSbbInstsUsesAnyP(
+                                                                                b3tail,
+                                                                                0n,
+                                                                                al_len(b3tail),
+                                                                                mapPut(mapPut(new Map(), p2nm, true), nth(4n, m3), true)
+                                                                              ))))) &&
+                                                                              (
+                                                                                al_bool((xaAirBlkTerm(b3) === null)) ||
+                                                                                al_bool((!(al_truthy(xaAirSbbOpsUsesAnyP(
+                                                                                  xaAirTermArgs(xaAirBlkTerm(b3)),
+                                                                                  mapPut(mapPut(new Map(), p2nm, true), nth(4n, m3), true)
+                                                                                )))))
+                                                                              )
+                                                                            )
+                                                                            : null
+                                                                        )
+                                                                        : null
                                                                     )
                                                                     : null
                                                                 )
@@ -5243,7 +5279,7 @@ function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx
         if (al_truthy(noEsc)) {
           return [b, b2id, b3id, x, ln, m2, m3, b3dom];
         } else {
-          return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, lenM, vdb);
+          return xaAirR1L2Find(blocks, al_wrap((b + 1n)), nb, blkidx, idom, predsM, instTgts, lenM, vdb);
         }
       }
     }
@@ -5439,7 +5475,7 @@ function xaAirR1L2Apply(fn: unknown, blocks: readonly unknown[], nb: bigint, blk
     if ((o3 === 0n)) {
       return sl;
     } else {
-      return xaAirR1PrependVec([al_vec_ref(i3, 0n)], sl, 0n, al_len(sl), [al_vec_ref(i3, 0n)]);
+      return xaAirR1PrependVec([al_vec_ref(i3, 0n)], sl, 0n, al_len(sl), null);
     }
   })();
   const bj = xaAirR1L2SubstBlk(xaAirMkBlk(-1n, bjNm, [[p1j, "i64"], [p2j, "i64"]], bjI, xaAirBlkTerm(b3), xaAirBlkAttrs(b3)), sm);
@@ -5527,9 +5563,11 @@ function xaAirR1L2Loop(fn: unknown, rounds: bigint): unknown {
       return fn;
     } else {
       const pri = xaAirOptBlksPri(blocks, blkidx);
+      const predsM = nth(0n, pri);
       const idom = nth(2n, pri);
+      const instTgts = xaAirDbpInstTgtsBlks(blocks, 0n, nb, new Map());
       const vdb = xaAirR1VdbBlks(blocks, 0n, nb, new Map());
-      const hit = xaAirR1L2Find(blocks, 0n, nb, blkidx, idom, lenM, vdb);
+      const hit = xaAirR1L2Find(blocks, 0n, nb, blkidx, idom, predsM, instTgts, lenM, vdb);
       if ((hit === null)) {
         return fn;
       } else {

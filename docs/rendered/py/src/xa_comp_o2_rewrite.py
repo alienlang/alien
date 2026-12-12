@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4439,10 +4439,35 @@ def xa_air_r1_vdb_blks(blocks: list[Any], b: int, nb: int, m):
         insts = xa_air_blk_insts(blk)
         return xa_air_r1_vdb_blks(blocks, al_wrap((b + 1)), nb, xa_air_r1_vdb_insts(insts, 0, al_len(insts), b, m1))
 
-# Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-# and all uses of `ex1`/`ex2` outside `B2`/`B3` lie strictly in blocks dominated by `B3`).
+# True when no predecessor in `ps` lies inside `dom-m` (rejects backedges from `b3`'s dominated subtree into `b2`/`b3`).
 # local
-def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, vdb):
+def xa_air_r1_l2_no_back_p(ps, dom_m):
+    if (ps is None):
+        return True
+    elif (head(ps) in dom_m):
+        return None
+    else:
+        return xa_air_r1_l2_no_back_p(tail(ps), dom_m)
+
+# True when block `blk` is neither a loop header, exception handler, nor abnormal instruction-edge target.
+# local
+def xa_air_r1_l2_plain_blk_p(blk, inst_tgts):
+    return (
+        al_bool((not (blk is None))) and
+        (
+            al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "loop-header")))) and
+            (
+                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) and
+                al_bool((not (str(xa_air_blk_name(blk)) in inst_tgts)))
+            )
+        )
+    )
+
+# Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
+# neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
+# `B2`/`B3` lie strictly in blocks dominated by `B3`).
+# local
+def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, preds_m, inst_tgts, len_m, vdb):
     if (b >= nb):
         return None
     else:
@@ -4454,7 +4479,7 @@ def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, v
             (tm is None) or
             (not al_equal(str(xa_air_term_op(tm)), "br")) or
             al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"))):
-            return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+            return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
         else:
             last = al_vec_ref(insts, al_wrap((n - 1)))
             ld = xa_air_inst_dsts(last)
@@ -4506,11 +4531,16 @@ def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, v
             x = (xa_air_v_op_arg1(nth(0, la)) if al_truthy(ok1) else None)
             ln = (xa_air_v_op_arg1(nth(1, la)) if al_truthy(ok1) else None)
             b2id = (blkidx.get(xa_air_v_op_arg1(nth(1, tas))) if al_truthy(ok1) else None)
-            m2 = (
-                xa_air_r1_l2_match_b2(al_vec_ref(blocks, b2id), x, ln)
+            b2 = (
+                al_vec_ref(blocks, b2id)
                 if ((not (b2id is None)) and
                     (not al_num_eq(b2id, b)) and
                     al_truthy(xa_air_r1_dom_p(b, b2id, idom, nb)))
+                else None
+            )
+            m2 = (
+                xa_air_r1_l2_match_b2(b2, x, ln)
+                if al_truthy(xa_air_r1_l2_plain_blk_p(b2, inst_tgts))
                 else None
             )
             b3id = (None if (m2 is None) else blkidx.get(nth(5, m2)))
@@ -4522,17 +4552,16 @@ def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, v
                     al_truthy(xa_air_r1_dom_p(b2id, b3id, idom, nb)))
                 else None
             )
-            b3ps = (None if (b3 is None) else xa_air_blk_params(b3))
+            b3ps = (xa_air_blk_params(b3) if al_truthy(xa_air_r1_l2_plain_blk_p(b3, inst_tgts)) else None)
             m3 = (
                 xa_air_r1_l2_match_b3(xa_air_blk_insts(b3), xa_air_v_dst_name(head(b3ps)))
-                if ((not (b3 is None)) and
-                    al_num_eq(xa_list_len(b3ps), 1) and
+                if (al_num_eq(xa_list_len(b3ps), 1) and
                     al_equal(str(xa_air_v_dst_type(head(b3ps))), "i64") and
                     (al_len(xa_air_blk_insts(b3)) >= 2))
                 else None
             )
             if (m3 is None):
-                return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+                return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
             else:
                 ml1 = nth(1, m2)
                 k = nth(2, m2)
@@ -4564,69 +4593,77 @@ def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, v
                                                                     (
                                                                         (
                                                                             (
-                                                                                al_bool((not al_truthy(xa_air_sbb_insts_uses_any_p(
-                                                                                    b3tail,
-                                                                                    0,
-                                                                                    al_len(b3tail),
-                                                                                    map_put(map_put({}, p2nm, True), nth(4, m3), True)
-                                                                                )))) and
                                                                                 (
-                                                                                    al_bool((xa_air_blk_term(b3) is None)) or
-                                                                                    al_bool((not al_truthy(xa_air_sbb_ops_uses_any_p(
-                                                                                        xa_air_term_args(xa_air_blk_term(b3)),
-                                                                                        map_put(map_put({}, p2nm, True), nth(4, m3), True)
-                                                                                    ))))
+                                                                                    (
+                                                                                        al_bool((not al_truthy(xa_air_sbb_insts_uses_any_p(
+                                                                                            b3tail,
+                                                                                            0,
+                                                                                            al_len(b3tail),
+                                                                                            map_put(map_put({}, p2nm, True), nth(4, m3), True)
+                                                                                        )))) and
+                                                                                        (
+                                                                                            al_bool((xa_air_blk_term(b3) is None)) or
+                                                                                            al_bool((not al_truthy(xa_air_sbb_ops_uses_any_p(
+                                                                                                xa_air_term_args(xa_air_blk_term(b3)),
+                                                                                                map_put(map_put({}, p2nm, True), nth(4, m3), True)
+                                                                                            ))))
+                                                                                        )
+                                                                                    )
+                                                                                    if al_truthy(xa_air_sbb_no_escape_p(blocks, 0, nb, b3dom, map_put(map_put({}, ex1, True), ex2, True)))
+                                                                                    else None
                                                                                 )
+                                                                                if al_truthy(xa_air_sbb_no_escape_p(
+                                                                                    blocks,
+                                                                                    0,
+                                                                                    nb,
+                                                                                    map_put({}, b3id, True),
+                                                                                    map_put(map_put({}, p2nm, True), nth(4, m3), True)
+                                                                                ))
+                                                                                else None
                                                                             )
-                                                                            if al_truthy(xa_air_sbb_no_escape_p(blocks, 0, nb, b3dom, map_put(map_put({}, ex1, True), ex2, True)))
+                                                                            if al_truthy(xa_air_sbb_no_escape_p(blocks, 0, nb, b2f2, map_put({}, nth(3, m2), True)))
                                                                             else None
                                                                         )
                                                                         if al_truthy(xa_air_sbb_no_escape_p(
                                                                             blocks,
                                                                             0,
                                                                             nb,
-                                                                            map_put({}, b3id, True),
-                                                                            map_put(map_put({}, p2nm, True), nth(4, m3), True)
+                                                                            map_put({}, b2id, True),
+                                                                            map_put(map_put(map_put({}, nth(0, m2), True), nth(4, ml1), True), nth(4, m2), True)
                                                                         ))
                                                                         else None
                                                                     )
-                                                                    if al_truthy(xa_air_sbb_no_escape_p(blocks, 0, nb, b2f2, map_put({}, nth(3, m2), True)))
+                                                                    if al_truthy(xa_air_sbb_no_escape_p(
+                                                                        blocks,
+                                                                        0,
+                                                                        nb,
+                                                                        map_put({}, b, True),
+                                                                        map_put({}, xa_air_v_dst_name(head(ld)), True)
+                                                                    ))
                                                                     else None
                                                                 )
-                                                                if al_truthy(xa_air_sbb_no_escape_p(
-                                                                    blocks,
-                                                                    0,
-                                                                    nb,
-                                                                    map_put({}, b2id, True),
-                                                                    map_put(map_put(map_put({}, nth(0, m2), True), nth(4, ml1), True), nth(4, m2), True)
-                                                                ))
+                                                                if (not al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(nth(6, m2)), map_put({}, ex1, True))))
                                                                 else None
                                                             )
-                                                            if al_truthy(xa_air_sbb_no_escape_p(
-                                                                blocks,
-                                                                0,
-                                                                nb,
-                                                                map_put({}, b, True),
+                                                            if (not al_truthy(xa_air_sbb_bref_uses_any_p(
+                                                                xa_air_v_op_arg2(nth(2, tas)),
                                                                 map_put({}, xa_air_v_dst_name(head(ld)), True)
-                                                            ))
+                                                            )))
                                                             else None
                                                         )
-                                                        if (not al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(nth(6, m2)), map_put({}, ex1, True))))
+                                                        if (d2 <= 255)
                                                         else None
                                                     )
-                                                    if (not al_truthy(xa_air_sbb_bref_uses_any_p(
-                                                        xa_air_v_op_arg2(nth(2, tas)),
-                                                        map_put({}, xa_air_v_dst_name(head(ld)), True)
-                                                    )))
+                                                    if (d1 >= 0)
                                                     else None
                                                 )
-                                                if (d2 <= 255)
+                                                if (al_num_eq(s1, 1) or al_num_eq(s1, 2) or al_num_eq(s1, 4) or al_num_eq(s1, 8))
                                                 else None
                                             )
-                                            if (d1 >= 0)
+                                            if al_truthy(xa_air_r1_l2_no_back_p(preds_m.get(b3id), b3dom))
                                             else None
                                         )
-                                        if (al_num_eq(s1, 1) or al_num_eq(s1, 2) or al_num_eq(s1, 4) or al_num_eq(s1, 8))
+                                        if al_truthy(xa_air_r1_l2_no_back_p(preds_m.get(b2id), b3dom))
                                         else None
                                     )
                                     if al_truthy(xa_air_r1_dom_p(mdb, b, idom, nb))
@@ -4647,7 +4684,7 @@ def xa_air_r1_l2_find(blocks: list[Any], b: int, nb: int, blkidx, idom, len_m, v
                 if al_truthy(no_esc):
                     return [b, b2id, b3id, x, ln, m2, m3, b3dom]
                 else:
-                    return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, len_m, vdb)
+                    return xa_air_r1_l2_find(blocks, al_wrap((b + 1)), nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
 
 # Apply one 2-load window fusion `(b1 b2 b3 x ln m2 m3)`.
 # local
@@ -4851,7 +4888,7 @@ def xa_air_r1_l2_apply(fn, blocks: list[Any], nb: int, blkidx, vt, len_m, hit):
     sm = map_put(map_put({}, ex1, [sym("var"), p1j]), ex2, [sym("var"), p2j])
     bj_i = (
         lambda sl:
-            (sl if al_num_eq(o3, 0) else xa_air_r1_prepend_vec([i3[0]], sl, 0, al_len(sl), [i3[0]]))
+            (sl if al_num_eq(o3, 0) else xa_air_r1_prepend_vec([i3[0]], sl, 0, al_len(sl), None))
     )(xa_air_r1_vec_slice(i3, al_wrap((o3 + 2)), n3, None))
     bj = xa_air_r1_l2_subst_blk(xa_air_mk_blk(
         -1,
@@ -4953,9 +4990,11 @@ def xa_air_r1_l2_loop(fn, rounds: int):
             return fn
         else:
             pri = xa_air_opt_blks_pri(blocks, blkidx)
+            preds_m = nth(0, pri)
             idom = nth(2, pri)
+            inst_tgts = xa_air_dbp_inst_tgts_blks(blocks, 0, nb, {})
             vdb = xa_air_r1_vdb_blks(blocks, 0, nb, {})
-            hit = xa_air_r1_l2_find(blocks, 0, nb, blkidx, idom, len_m, vdb)
+            hit = xa_air_r1_l2_find(blocks, 0, nb, blkidx, idom, preds_m, inst_tgts, len_m, vdb)
             if (hit is None):
                 return fn
             else:
