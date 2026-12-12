@@ -3403,7 +3403,10 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
             xal_st_name_escape(),
             || al_or(
                 xal_st_cache_checks(),
-                || al_or(xal_st_a64_tests(), || al_or(xal_st_dbg_parity(), || xal_st_cgroup_workers()))
+                || al_or(
+                    xal_st_a64_tests(),
+                    || al_or(xal_st_dbg_parity(), || al_or(xal_st_cgroup_workers(), || xal_st_comp_err_order()))
+                )
             )
         )
     );

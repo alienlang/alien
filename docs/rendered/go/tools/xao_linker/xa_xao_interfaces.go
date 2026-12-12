@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 41 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -292,13 +292,13 @@ func xalHashBatchLoop(items []XalIntstrpair, acc XalVeclist) []any {
 		p := alTail(it)
 		st := xalStatQuiet(p)
 		if (!alTruthy(xalRegStatP(st))) {
-			return []any{alSym("err"), alCat("Source file not found or not a regular file: ", p)}
+			return []any{alSym("err"), idx, alCat("Source file not found or not a regular file: ", p)}
 		} else {
 			sz := alHead(st)
 			mt := alHead(alTail(st))
 			src := xalReadInput(p)
 			if (src == nil) {
-				return []any{alSym("err"), alCat("Cannot read source file: ", p)}
+				return []any{alSym("err"), idx, alCat("Cannot read source file: ", p)}
 			} else {
 				return xalHashBatchLoop(alTail(items), alCons([]any{idx, p, sz, mt, xalHash16(src)}, acc))
 			}
@@ -370,30 +370,37 @@ func xalInsertHashBatch(ents XalVeclist, hmap XalIdxvecmap) XalIdxvecmap {
 	}
 }
 
-// Collect results from all spawned hashing workers, preserving the first I/O error if any.
+// Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
 // !caps: !actors
-func xalRecvHashBatches(rem int64, hmap XalIdxvecmap, firstErr any) (any, any) {
+func xalRecvHashBatches(rem int64, hmap XalIdxvecmap, bestIdx int64, firstErr any) (any, any) {
 	if (rem <= 0) {
 		return hmap, firstErr
 	} else {
 		res := func() any {
 			__xar_msg := alRecv() // recv-match
-			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 2) && (alAt(__xar_msg, 0) == alSym("err")) && true) {
-				msg := alAt(__xar_msg, 1)
+			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("err")) && true && true) {
+				idx := alAt(__xar_msg, 1)
+				_ = idx
+				msg := alAt(__xar_msg, 2)
 				_ = msg
-				return alCons(nil, msg)
+				return []any{nil, idx, msg}
 			}
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 2) && (alAt(__xar_msg, 0) == alSym("ok")) && true) {
 				items := alAt(__xar_msg, 1)
 				_ = items
-				return alCons(true, items)
+				return []any{true, -1, items}
 			}
 			return nil
 		}()
-		if alTruthy(alHead(res)) {
-			return xalRecvHashBatches(alWrap((rem - 1)), xalInsertHashBatch(alTail(res), hmap), firstErr)
+		if alTruthy(alAt(res, 0)) {
+			return xalRecvHashBatches(alWrap((rem - 1)), xalInsertHashBatch(alAt(res, 2), hmap), bestIdx, firstErr)
 		} else {
-			return xalRecvHashBatches(alWrap((rem - 1)), hmap, alOr(firstErr, func() any { return alTail(res) }))
+			eidx := alAt(res, 1)
+			if ((bestIdx < 0) || (eidx < bestIdx)) {
+				return xalRecvHashBatches(alWrap((rem - 1)), hmap, eidx, alAt(res, 2))
+			} else {
+				return xalRecvHashBatches(alWrap((rem - 1)), hmap, bestIdx, firstErr)
+			}
 		}
 	}
 }
@@ -507,7 +514,7 @@ func xalHashAllSourcesWithSrcs(paths XalStrlist, workers int64) any {
 			nw := xalMin2(workers, n)
 			bvec := xalSplitBatchesLoop(paths, 0, nw, xalMakeNilVecLoop(nw, nil))
 			xalSpawnHashBatches(bvec, 0, nw, self())
-			hmap, err := xalRecvHashBatches(nw, map[any]any{}, nil)
+			hmap, err := xalRecvHashBatches(nw, map[any]any{}, -1, nil)
 			if alTruthy(err) {
 				return alValues(nil, nil, err)
 			} else {
@@ -518,7 +525,7 @@ func xalHashAllSourcesWithSrcs(paths XalStrlist, workers int64) any {
 		nw := xalMin2(workers, n)
 		bvec := xalSplitBatchesLoop(paths, 0, nw, xalMakeNilVecLoop(nw, nil))
 		xalSpawnHashBatches(bvec, 0, nw, self())
-		hmap, err := xalRecvHashBatches(nw, map[any]any{}, nil)
+		hmap, err := xalRecvHashBatches(nw, map[any]any{}, -1, nil)
 		if alTruthy(err) {
 			return alValues(nil, nil, err)
 		} else {
@@ -1300,7 +1307,39 @@ func xalExecCompileJob(job []any) any {
 	}
 }
 
-// Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+// Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+func xalTagCompJobs(jobs XalVeclist, idx int64, acc XalVeclist) XalVeclist {
+	if (jobs == nil) {
+		return reverse(acc)
+	} else {
+		j := alHead(jobs)
+		return xalTagCompJobs(alTail(jobs), alWrap((idx + 1)), alCons([]any{idx, j, alAt(j, 6)}, acc))
+	}
+}
+
+// Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+func xalCompTakeEarliest(xs XalVeclist, limit int64, best any, restRev XalVeclist) struct{ Head *[]any; Tail XalVeclist } {
+	if (xs == nil) {
+		return struct{ Head *[]any; Tail XalVeclist }{Head: best, Tail: reverse(restRev)}
+	} else {
+		it := alHead(xs)
+		idx := alAt(it, 0)
+		if (idx >= limit) {
+			return xalCompTakeEarliest(alTail(xs), limit, best, restRev)
+		} else if ((best == nil) || (idx < alAt(best, 0))) {
+			return xalCompTakeEarliest(
+				alTail(xs),
+				limit,
+				it,
+				func() any { if (best == nil) { return restRev }; return alCons(best, restRev) }(),
+			)
+		} else {
+			return xalCompTakeEarliest(alTail(xs), limit, best, alCons(it, restRev))
+		}
+	}
+}
+
+// Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 // !caps: (!io !fs !exec !actors !try)
 func xalCompWorkerLoop(parent AlPid[any]) any {
 	cont := func() any {
@@ -1308,8 +1347,10 @@ func xalCompWorkerLoop(parent AlPid[any]) any {
 		if (__xar_msg == nil) {
 			return nil
 		}
-		job := __xar_msg
-		_ = job
+		item := __xar_msg
+		_ = item
+		idx := alAt(item, 0)
+		job := alAt(item, 1)
 		ts := alStr(sysTimeNs())
 		tr := xaTry(
 			func() any {
@@ -1325,9 +1366,9 @@ func xalCompWorkerLoop(parent AlPid[any]) any {
 			}
 		}()
 		if alTruthy(err) {
-			send(parent, []any{alSym("err"), self(), err})
+			send(parent, []any{alSym("err"), self(), idx, err})
 		} else {
-			send(parent, []any{alSym("ok"), self(), nil})
+			send(parent, []any{alSym("ok"), self(), idx})
 		}
 		return true
 	}()
@@ -1338,38 +1379,55 @@ func xalCompWorkerLoop(parent AlPid[any]) any {
 	}
 }
 
-// Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+// Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
 // !caps: !actors
-func xalCompPoolLoop(remJobs XalVeclist, pending int64, firstErr any) any {
+func xalCompPoolLoop(remJobs XalVeclist, pending int64, bestIdx int64, bestErr any) any {
 	if (pending <= 0) {
-		return firstErr
+		return bestErr
 	} else {
 		msg := func() any {
 			__xar_msg := alRecv() // recv-match
-			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("err")) && true && true) {
+			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("err")) && true && true && true) {
 				wpid := alAt(__xar_msg, 1)
 				_ = wpid
-				err := alAt(__xar_msg, 2)
+				idx := alAt(__xar_msg, 2)
+				_ = idx
+				err := alAt(__xar_msg, 3)
 				_ = err
-				return alCons(wpid, err)
+				return []any{wpid, idx, err}
 			}
 			if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 3) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true) {
 				wpid := alAt(__xar_msg, 1)
 				_ = wpid
-				_ok := alAt(__xar_msg, 2)
-				_ = _ok
-				return alCons(wpid, nil)
+				idx := alAt(__xar_msg, 2)
+				_ = idx
+				return []any{wpid, idx, nil}
 			}
 			return nil
 		}()
-		wpid := alHead(msg)
-		nerr := func() any { if (alTruthy(alTail(msg)) && (firstErr == nil)) { return alTail(msg) }; return firstErr }()
-		if ((remJobs == nil) || alTruthy(nerr)) {
+		wpid := alAt(msg, 0)
+		idx := alAt(msg, 1)
+		err := alAt(msg, 2)
+		better := ((!(err == nil)) && ((bestIdx < 0) || (idx < bestIdx)))
+		nbestIdx := func() any { if alTruthy(better) { return idx }; return bestIdx }()
+		nbestErr := func() any { if alTruthy(better) { return err }; return bestErr }()
+		if ((remJobs == nil) || (nbestIdx == 0)) {
 			send(wpid, nil)
-			return xalCompPoolLoop(remJobs, alWrap((pending - 1)), nerr)
-		} else {
+			return xalCompPoolLoop(nil, alWrap((pending - 1)), nbestIdx, nbestErr)
+		} else if (nbestIdx < 0) {
 			send(wpid, alHead(remJobs))
-			return xalCompPoolLoop(alTail(remJobs), pending, nerr)
+			return xalCompPoolLoop(alTail(remJobs), pending, nbestIdx, nbestErr)
+		} else {
+			pick := xalCompTakeEarliest(remJobs, nbestIdx, nil, nil)
+			nxt := alHead(pick)
+			nrem := alTail(pick)
+			if (nxt == nil) {
+				send(wpid, nil)
+				return xalCompPoolLoop(nil, alWrap((pending - 1)), nbestIdx, nbestErr)
+			} else {
+				send(wpid, nxt)
+				return xalCompPoolLoop(nrem, pending, nbestIdx, nbestErr)
+			}
 		}
 	}
 }
@@ -1403,7 +1461,7 @@ func xalSpawnCompWorkers(parent AlPid[any], n int64, acc []AlPid[any]) []AlPid[a
 	}
 }
 
-// Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+// Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunCompileJobs(jobs XalVeclist, workers int64) any {
 	if (jobs == nil) {
@@ -1411,11 +1469,11 @@ func xalRunCompileJobs(jobs XalVeclist, workers int64) any {
 	} else if ((workers <= 1) || (alTail(jobs) == nil)) {
 		return xalRunCompileSeq(jobs)
 	} else {
-		sorted := xalSortVdesc(jobs, 6)
+		sorted := xalSortVdesc(xalTagCompJobs(jobs, 0, nil), 2)
 		nw := xalMin2(workers, xalListLen(sorted))
 		pids := xalSpawnCompWorkers(self(), nw, nil)
 		rem, pend := xalDispatchInit(pids, sorted, 0)
-		return xalCompPoolLoop(rem, pend, nil)
+		return xalCompPoolLoop(rem, pend, -1, nil)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -165,7 +165,7 @@ function xaAirOptLMarkBatchInsts(insts, i, n, batchMap, acc) {
     return xaAirListToVec(reverse(acc));
   } else {
     const ins = xaAirOptLClearBatchInst(al_vec_ref(insts, i));
-    const bval = (batchMap.get(i) ?? null);
+    const bval = ((batchMap === null) ? null : (batchMap.get(i) ?? null));
     const nins = (
       (bval === null)
         ? ins
@@ -230,30 +230,48 @@ function xaAirOptLScanCoalesce(insts, i, n, leaderIdx, members, total, batchMap)
   }
 }
 
-/** Annotates coalesced allocation batches within a single basic block. */
+/** True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute. */
+function xaAirOptLHasBatchAttrP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    if ((al_equal(al_str(xaAirInstOp(ins)), "l.alloc") &&
+      al_truthy((() => {
+        const at = xaAirInstAttrs(ins);
+        return (
+          pairp(at)
+            ? al_or(xaAirVHasAttrP(at, "alloc-batch-total"), () => xaAirVHasAttrP(at, "alloc-batch-member"))
+            : null
+        );
+      })()))) {
+      return true;
+    } else {
+      return xaAirOptLHasBatchAttrP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes. */
 function xaAirOptLCoalesceBlk(blk) {
   const insts = xaAirBlkInsts(blk);
   const n = al_len(insts);
-  if ((n < 2n)) {
+  const bm = ((n < 2n) ? null : xaAirOptLScanCoalesce(insts, 0n, n, -1n, null, 0n, null));
+  if (((bm === null) && (!(al_truthy(xaAirOptLHasBatchAttrP(insts, 0n, n)))))) {
     return cons(blk, null);
   } else {
-    const bm = xaAirOptLScanCoalesce(insts, 0n, n, -1n, null, 0n, null);
-    if ((bm === null)) {
-      return cons(blk, null);
-    } else {
-      const ninsts = xaAirOptLMarkBatchInsts(insts, 0n, n, bm, null);
-      return cons(
-        xaAirMkBlk(
-          xaAirBlkId(blk),
-          xaAirBlkName(blk),
-          xaAirBlkParams(blk),
-          ninsts,
-          xaAirBlkTerm(blk),
-          xaAirBlkAttrs(blk)
-        ),
-        true
-      );
-    }
+    const ninsts = xaAirOptLMarkBatchInsts(insts, 0n, n, bm, null);
+    return cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        ninsts,
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      true
+    );
   }
 }
 

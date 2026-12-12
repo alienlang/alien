@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 41 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 41 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -90,13 +90,13 @@ def xal_hash_batch_loop(items: list[XalIntstrpair], acc: XalVeclist) -> list[Any
         p = tail(it)
         st = xal_stat_quiet(p)
         if (not al_truthy(xal_reg_stat_p(st))):
-            return [sym("err"), ("Source file not found or not a regular file: " + p)]
+            return [sym("err"), idx, ("Source file not found or not a regular file: " + p)]
         else:
             sz = head(st)
             mt = head(tail(st))
             src = xal_read_input(p)
             if (src is None):
-                return [sym("err"), ("Cannot read source file: " + p)]
+                return [sym("err"), idx, ("Cannot read source file: " + p)]
             else:
                 return xal_hash_batch_loop(tail(items), cons([idx, p, sz, mt, xal_hash16(src)], acc))
 
@@ -145,28 +145,32 @@ def xal_insert_hash_batch(ents: XalVeclist, hmap: XalIdxvecmap) -> XalIdxvecmap:
         e = head(ents)
         return xal_insert_hash_batch(tail(ents), map_put(hmap, al_at(e, 0), e))
 
-# Collect results from all spawned hashing workers, preserving the first I/O error if any.
+# Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
 # !caps: !actors
-def xal_recv_hash_batches(rem: int, hmap: XalIdxvecmap, first_err):
+def xal_recv_hash_batches(rem: int, hmap: XalIdxvecmap, best_idx: int, first_err):
     if (rem <= 0):
         return (hmap, first_err)
     else:
         res = (
             lambda __xar_m:
                 (
-                    (lambda msg: cons(None, msg))(__xar_m[1])
-                    if (isinstance(__xar_m, list) and len(__xar_m) == 2 and al_equal(__xar_m[0], sym("err")) and True)
+                    (lambda idx, msg: [None, idx, msg])(__xar_m[1], __xar_m[2])
+                    if (isinstance(__xar_m, list) and len(__xar_m) == 3 and al_equal(__xar_m[0], sym("err")) and True and True)
                     else (
-                        (lambda items: cons(True, items))(__xar_m[1])
+                        (lambda items: [True, -1, items])(__xar_m[1])
                         if (isinstance(__xar_m, list) and len(__xar_m) == 2 and al_equal(__xar_m[0], sym("ok")) and True)
                         else None
                     )
                 )
         )(recv())
-        if al_truthy(head(res)):
-            return xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(tail(res), hmap), first_err)
+        if al_truthy(al_at(res, 0)):
+            return xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(al_at(res, 2), hmap), best_idx, first_err)
         else:
-            return xal_recv_hash_batches(al_wrap((rem - 1)), hmap, (first_err if al_truthy(first_err) else tail(res)))
+            eidx = al_at(res, 1)
+            if ((best_idx < 0) or (eidx < best_idx)):
+                return xal_recv_hash_batches(al_wrap((rem - 1)), hmap, eidx, al_at(res, 2))
+            else:
+                return xal_recv_hash_batches(al_wrap((rem - 1)), hmap, best_idx, first_err)
 
 # Reconstruct the manifest-ordered fstats list from the index-keyed hash result map.
 def xal_collect_ordered_fstats(hmap: XalIdxvecmap, i: int, n: int, acc: XalVeclist) -> XalVeclist:
@@ -248,7 +252,7 @@ def xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: int):
             nw = xal_min2(workers, n)
             bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None))
             xal_spawn_hash_batches(bvec, 0, nw, self())
-            hmap, err = xal_recv_hash_batches(nw, {}, None)
+            hmap, err = xal_recv_hash_batches(nw, {}, -1, None)
             if al_truthy(err):
                 return (None, None, err)
             else:
@@ -257,7 +261,7 @@ def xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: int):
         nw = xal_min2(workers, n)
         bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None))
         xal_spawn_hash_batches(bvec, 0, nw, self())
-        hmap, err = xal_recv_hash_batches(nw, {}, None)
+        hmap, err = xal_recv_hash_batches(nw, {}, -1, None)
         if al_truthy(err):
             return (None, None, err)
         else:
@@ -924,7 +928,29 @@ def xal_exec_compile_job(job: list[Any]):
         xal_cleanup_job_tmps(job, ts)
         return al_at(tr, 1)
 
-# Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+# Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+def xal_tag_comp_jobs(jobs: XalVeclist, idx: int, acc: XalVeclist) -> XalVeclist:
+    if (jobs is None):
+        return reverse(acc)
+    else:
+        j = head(jobs)
+        return xal_tag_comp_jobs(tail(jobs), al_wrap((idx + 1)), cons([idx, j, al_at(j, 6)], acc))
+
+# Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+def xal_comp_take_earliest(xs: XalVeclist, limit: int, best, rest_rev: XalVeclist) -> tuple[list[Any] | None, XalVeclist]:
+    if (xs is None):
+        return cons(best, reverse(rest_rev))
+    else:
+        it = head(xs)
+        idx = al_at(it, 0)
+        if (idx >= limit):
+            return xal_comp_take_earliest(tail(xs), limit, best, rest_rev)
+        elif ((best is None) or (idx < al_at(best, 0))):
+            return xal_comp_take_earliest(tail(xs), limit, it, (rest_rev if (best is None) else cons(best, rest_rev)))
+        else:
+            return xal_comp_take_earliest(tail(xs), limit, best, cons(it, rest_rev))
+
+# Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 # !caps: (!io !fs !exec !actors !try)
 def xal_comp_worker_loop(parent: Pid):
     cont = (
@@ -932,24 +958,30 @@ def xal_comp_worker_loop(parent: Pid):
             (
                 None
                 if (__xar_m is None)
-                else (lambda job: (
-                    lambda ts:
+                else (lambda item: (
+                    lambda idx:
                         (
-                            lambda tr:
+                            lambda job:
                                 (
-                                    lambda err:
-                                        ((
-                                            send(parent, [sym("err"), self(), err])
-                                            if al_truthy(err)
-                                            else send(parent, [sym("ok"), self(), None])
-                                        ), True)[-1]
-                                )((
-                                        al_at(tr, 1)
-                                        if al_eq(al_at(tr, 0), sym("ok"))
-                                        else (xal_cleanup_job_tmps(job, ts), al_at(tr, 1))[-1]
-                                    ))
-                        )(xa_try((lambda : xal_exec_compile_job_nt(job, ts))))
-                )(str(sys_time_ns())))(__xar_m)
+                                    lambda ts:
+                                        (
+                                            lambda tr:
+                                                (
+                                                    lambda err:
+                                                        ((
+                                                            send(parent, [sym("err"), self(), idx, err])
+                                                            if al_truthy(err)
+                                                            else send(parent, [sym("ok"), self(), idx])
+                                                        ), True)[-1]
+                                                )((
+                                                        al_at(tr, 1)
+                                                        if al_eq(al_at(tr, 0), sym("ok"))
+                                                        else (xal_cleanup_job_tmps(job, ts), al_at(tr, 1))[-1]
+                                                    ))
+                                        )(xa_try((lambda : xal_exec_compile_job_nt(job, ts))))
+                                )(str(sys_time_ns()))
+                        )(al_at(item, 1))
+                )(al_at(item, 0)))(__xar_m)
             )
     )(recv())
     if al_truthy(cont):
@@ -957,32 +989,46 @@ def xal_comp_worker_loop(parent: Pid):
     else:
         return None
 
-# Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+# Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
 # !caps: !actors
-def xal_comp_pool_loop(rem_jobs: XalVeclist, pending: int, first_err):
+def xal_comp_pool_loop(rem_jobs: XalVeclist, pending: int, best_idx: int, best_err):
     if (pending <= 0):
-        return first_err
+        return best_err
     else:
         msg = (
             lambda __xar_m:
                 (
-                    (lambda wpid, err: cons(wpid, err))(__xar_m[1], __xar_m[2])
-                    if (isinstance(__xar_m, list) and len(__xar_m) == 3 and al_equal(__xar_m[0], sym("err")) and True and True)
+                    (lambda wpid, idx, err: [wpid, idx, err])(__xar_m[1], __xar_m[2], __xar_m[3])
+                    if (isinstance(__xar_m, list) and len(__xar_m) == 4 and al_equal(__xar_m[0], sym("err")) and True and True and True)
                     else (
-                        (lambda wpid, _ok: cons(wpid, None))(__xar_m[1], __xar_m[2])
+                        (lambda wpid, idx: [wpid, idx, None])(__xar_m[1], __xar_m[2])
                         if (isinstance(__xar_m, list) and len(__xar_m) == 3 and al_equal(__xar_m[0], sym("ok")) and True and True)
                         else None
                     )
                 )
         )(recv())
-        wpid = head(msg)
-        nerr = (tail(msg) if (al_truthy(tail(msg)) and (first_err is None)) else first_err)
-        if ((rem_jobs is None) or al_truthy(nerr)):
+        wpid = al_at(msg, 0)
+        idx = al_at(msg, 1)
+        err = al_at(msg, 2)
+        better = (al_bool((not (err is None))) and (al_bool((best_idx < 0)) or al_bool((idx < best_idx))))
+        nbest_idx = (idx if al_truthy(better) else best_idx)
+        nbest_err = (err if al_truthy(better) else best_err)
+        if ((rem_jobs is None) or al_num_eq(nbest_idx, 0)):
             send(wpid, None)
-            return xal_comp_pool_loop(rem_jobs, al_wrap((pending - 1)), nerr)
-        else:
+            return xal_comp_pool_loop(None, al_wrap((pending - 1)), nbest_idx, nbest_err)
+        elif (nbest_idx < 0):
             send(wpid, head(rem_jobs))
-            return xal_comp_pool_loop(tail(rem_jobs), pending, nerr)
+            return xal_comp_pool_loop(tail(rem_jobs), pending, nbest_idx, nbest_err)
+        else:
+            pick = xal_comp_take_earliest(rem_jobs, nbest_idx, None, None)
+            nxt = head(pick)
+            nrem = tail(pick)
+            if (nxt is None):
+                send(wpid, None)
+                return xal_comp_pool_loop(None, al_wrap((pending - 1)), nbest_idx, nbest_err)
+            else:
+                send(wpid, nxt)
+                return xal_comp_pool_loop(nrem, pending, nbest_idx, nbest_err)
 
 # Execute compile jobs sequentially, stopping on the first error.
 # !caps: (!io !fs !exec !try)
@@ -1004,7 +1050,7 @@ def xal_spawn_comp_workers(parent: Pid, n: int, acc: list[Pid]) -> list[Pid]:
     else:
         return xal_spawn_comp_workers(parent, al_wrap((n - 1)), cons(spawn(xal_comp_worker_loop, [parent]), acc))
 
-# Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+# Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_compile_jobs(jobs: XalVeclist, workers: int):
     if (jobs is None):
@@ -1012,11 +1058,11 @@ def xal_run_compile_jobs(jobs: XalVeclist, workers: int):
     elif ((workers <= 1) or (tail(jobs) is None)):
         return xal_run_compile_seq(jobs)
     else:
-        sorted = xal_sort_vdesc(jobs, 6)
+        sorted = xal_sort_vdesc(xal_tag_comp_jobs(jobs, 0, None), 2)
         nw = xal_min2(workers, xal_list_len(sorted))
         pids = xal_spawn_comp_workers(self(), nw, None)
         rem, pend = xal_dispatch_init(pids, sorted, 0)
-        return xal_comp_pool_loop(rem, pend, None)
+        return xal_comp_pool_loop(rem, pend, -1, None)
 
 # 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
 # Decode cached objects in manifest order, reusing authenticated bytes from a plan-hit list or an incremental path->bytes map.

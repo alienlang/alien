@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -126,7 +126,7 @@ pub fn xa_air_opt_l_mark_batch_insts(insts: Val, i: Val, n: Val, batch_map: Val,
         xa_air_list_to_vec(reverse(acc))
     } else {
         let ins = xa_air_opt_l_clear_batch_inst(al_vec_ref(insts, i));
-        let bval = batch_map.get(i);
+        let bval = (if batch_map.is_none() { None } else { batch_map.get(i) });
         let nins = if bval.is_none() {
             ins
         } else {
@@ -191,30 +191,51 @@ pub fn xa_air_opt_l_scan_coalesce(insts: Val, i: Val, n: Val, leader_idx: Val, m
     }
 }
 
-/// Annotates coalesced allocation batches within a single basic block.
+/// True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+pub fn xa_air_opt_l_has_batch_attr_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        if ((xa_air_inst_op(ins).to_string() == "l.alloc") &&
+            al_truthy(&({
+                let at = xa_air_inst_attrs(ins);
+                if pairp(at) {
+                    al_or(
+                        xa_air_v_has_attr_p(at, "alloc-batch-total"),
+                        || xa_air_v_has_attr_p(at, "alloc-batch-member")
+                    )
+                } else {
+                    None
+                }
+            }))) {
+            true
+        } else {
+            xa_air_opt_l_has_batch_attr_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 pub fn xa_air_opt_l_coalesce_blk(blk: Val) -> Val {
     let insts = xa_air_blk_insts(blk);
     let n = insts.len();
-    if (n < 2) {
+    let bm = (if (n < 2) { None } else { xa_air_opt_l_scan_coalesce(insts, 0, n, -1, None, 0, None) });
+    if (bm.is_none() && (!(al_truthy(&(xa_air_opt_l_has_batch_attr_p(insts, 0, n)))))) {
         cons(blk, None)
     } else {
-        let bm = xa_air_opt_l_scan_coalesce(insts, 0, n, -1, None, 0, None);
-        if bm.is_none() {
-            cons(blk, None)
-        } else {
-            let ninsts = xa_air_opt_l_mark_batch_insts(insts, 0, n, bm, None);
-            cons(
-                xa_air_mk_blk(
-                    xa_air_blk_id(blk),
-                    xa_air_blk_name(blk),
-                    xa_air_blk_params(blk),
-                    ninsts,
-                    xa_air_blk_term(blk),
-                    xa_air_blk_attrs(blk)
-                ),
-                true
-            )
-        }
+        let ninsts = xa_air_opt_l_mark_batch_insts(insts, 0, n, bm, None);
+        cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            true
+        )
     }
 }
 

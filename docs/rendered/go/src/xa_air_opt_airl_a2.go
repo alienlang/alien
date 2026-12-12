@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -260,7 +260,7 @@ func xaAirOptLMarkBatchInsts(insts any, i any, n any, batchMap any, acc any) any
 		return xaAirListToVec(reverse(acc))
 	} else {
 		ins := xaAirOptLClearBatchInst(alVecRef(insts, i))
-		bval := alGet(batchMap, i)
+		bval := func() any { if (batchMap == nil) { return nil }; return alGet(batchMap, i) }()
 		nins := func() any {
 			if (bval == nil) {
 				return ins
@@ -332,27 +332,51 @@ func xaAirOptLScanCoalesce(insts any, i any, n any, leaderIdx any, members any, 
 	}
 }
 
-// Annotates coalesced allocation batches within a single basic block.
+// True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+func xaAirOptLHasBatchAttrP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		if (alEqual(alStr(xaAirInstOp(ins)), "l.alloc") &&
+			alTruthy(func() any {
+				at := xaAirInstAttrs(ins)
+				return alAnd(
+					pairp(at),
+					func() any {
+						return alOr(
+							xaAirVHasAttrP(at, "alloc-batch-total"),
+							func() any {
+								return xaAirVHasAttrP(at, "alloc-batch-member")
+							},
+						)
+					},
+				)
+			}())) {
+			return true
+		} else {
+			return xaAirOptLHasBatchAttrP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 func xaAirOptLCoalesceBlk(blk any) any {
 	insts := xaAirBlkInsts(blk)
 	n := alLen(insts)
-	if (n < 2) {
+	bm := func() any { if (n < 2) { return nil }; return xaAirOptLScanCoalesce(insts, 0, n, -1, nil, 0, nil) }()
+	if ((bm == nil) && (!(alTruthy(xaAirOptLHasBatchAttrP(insts, 0, n))))) {
 		return alCons(blk, nil)
 	} else {
-		bm := xaAirOptLScanCoalesce(insts, 0, n, -1, nil, 0, nil)
-		if (bm == nil) {
-			return alCons(blk, nil)
-		} else {
-			ninsts := xaAirOptLMarkBatchInsts(insts, 0, n, bm, nil)
-			return alCons(xaAirMkBlk(
-				xaAirBlkId(blk),
-				xaAirBlkName(blk),
-				xaAirBlkParams(blk),
-				ninsts,
-				xaAirBlkTerm(blk),
-				xaAirBlkAttrs(blk),
-			), true)
-		}
+		ninsts := xaAirOptLMarkBatchInsts(insts, 0, n, bm, nil)
+		return alCons(xaAirMkBlk(
+			xaAirBlkId(blk),
+			xaAirBlkName(blk),
+			xaAirBlkParams(blk),
+			ninsts,
+			xaAirBlkTerm(blk),
+			xaAirBlkAttrs(blk),
+		), true)
 	}
 }
 
