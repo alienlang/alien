@@ -16,6 +16,7 @@
 (import db.aql_multi :as aqm)
 (import db.vector_1m :as v1m)
 (import db.vector_1m_io :as v1mio)
+(import db.acr_dist_alnr_side :as side)
 
 ;; Assert condition holds or trap with message.
 (def- assert-true ((cond-val bool) (msg str)) -> i64 !io
@@ -581,6 +582,25 @@
          (_ (print "Compact large-batch O(1) stack test PASSED\n")))
     0))
 
+;; Test 9: negative ef-search 61-bit wrap guard, tail-rec hybrid-map-results, and dan-vec-topk DB-I61-MAX guard.
+(def- test-vector-edge-wrap-and-stack () -> i64 !io
+  (let* ((q0 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 2.0 0.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list 3.0 0.0 0.0 0.0)))
+         (hidx (vec/hnsw-build-batch (vec/VecDistL2) 4 8 32 (vec q0 v1 v2)))
+         (f-neg (vec/hnsw-search-filtered hidx q0 2 -288230376151711745 (lambda ((u i64)) t)))
+         (f-min (vec/hnsw-search-filtered hidx q0 2 (dbt/DB-I61-MIN) (lambda ((u i64)) t)))
+         (_ (assert-true (and (fx= (len f-neg) 2) (fx= (car (car f-neg)) 0))
+              "hnsw-search-filtered negative ef-search does not wrap"))
+         (_ (assert-true (and (fx= (len f-min) 2) (fx= (car (car f-min)) 0))
+              "hnsw-search-filtered DB-I61-MIN ef-search does not wrap"))
+         (vs (side/dan-vec-build (list (cons 101 q0) (cons 102 v1) (cons 103 v2))))
+         (tk-max (side/dan-vec-topk vs q0 (dbt/DB-I61-MAX)))
+         (_ (assert-true (and (fx= (len tk-max) 3) (fx= (car (car tk-max)) 101))
+              "dan-vec-topk DB-I61-MAX returns all vectors without n+k wrap"))
+         (_ (print "Vector negative ef-search / DB-I61-MAX dan-vec-topk test PASSED\n")))
+    0))
+
 ;; Run all Wave 9 Track 2 vector tests.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ (test-filter-planner))
@@ -591,5 +611,6 @@
          (_ (test-compact-disk-and-mmap-rerank))
          (_ (test-compact-save-dir-fsync-roundtrip))
          (_ (test-compact-large-batch-o1-stack))
+         (_ (test-vector-edge-wrap-and-stack))
          (_ (print "All vector W9 tests PASSED\n")))
     0))

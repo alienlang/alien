@@ -105,22 +105,37 @@
   ;; 2. Predicate Codec
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode a predicate tree in prefix order: u8 tag, then column (u32) and values, or the child predicates.
-  (def daq-enc-pred ((p aq/AqlPred)) -> str
+  ;; Append one leaf (non-compound) predicate encoding into sb.
+  (def- enc-pred-leaf! ((sb !strbuf) (p aq/AqlPred)) -> !strbuf
     (match p
-      ((aq/AqlTrue) (bytes-byte 0))
-      ((aq/AqlEq c v) (cmp-bytes 1 c v))
-      ((aq/AqlNe c v) (cmp-bytes 2 c v))
-      ((aq/AqlLt c v) (cmp-bytes 3 c v))
-      ((aq/AqlLe c v) (cmp-bytes 4 c v))
-      ((aq/AqlGt c v) (cmp-bytes 5 c v))
-      ((aq/AqlGe c v) (cmp-bytes 6 c v))
-      ((aq/AqlBetween c lo hi) (cat (cmp-bytes 7 c lo) (daq-enc-val hi)))
-      ((aq/AqlIsNull c) (cat (bytes-byte 8) (col32 c)))
-      ((aq/AqlIn c vs) (cat (bytes-byte 9) (col32 c) (bytes-u32 (len vs)) (bytes-concat (vals-parts vs nil))))
-      ((aq/AqlAnd a b) (cat (bytes-byte 10) (daq-enc-pred a) (daq-enc-pred b)))
-      ((aq/AqlOr a b) (cat (bytes-byte 11) (daq-enc-pred a) (daq-enc-pred b)))
-      ((aq/AqlNot a) (cat (bytes-byte 12) (daq-enc-pred a)))))
+      ((aq/AqlTrue) (strbuf-push-byte! sb 0))
+      ((aq/AqlEq c v) (strbuf-push-str! sb (cmp-bytes 1 c v)))
+      ((aq/AqlNe c v) (strbuf-push-str! sb (cmp-bytes 2 c v)))
+      ((aq/AqlLt c v) (strbuf-push-str! sb (cmp-bytes 3 c v)))
+      ((aq/AqlLe c v) (strbuf-push-str! sb (cmp-bytes 4 c v)))
+      ((aq/AqlGt c v) (strbuf-push-str! sb (cmp-bytes 5 c v)))
+      ((aq/AqlGe c v) (strbuf-push-str! sb (cmp-bytes 6 c v)))
+      ((aq/AqlBetween c lo hi) (strbuf-push-str! (strbuf-push-str! sb (cmp-bytes 7 c lo)) (daq-enc-val hi)))
+      ((aq/AqlIsNull c) (strbuf-push-str! (strbuf-push-byte! sb 8) (col32 c)))
+      ((aq/AqlIn c vs)
+       (strbuf-push-str!
+         (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! sb 9) (col32 c)) (bytes-u32 (len vs)))
+         (bytes-concat (vals-parts vs nil))))
+      (_ sb)))
+
+  ;; Strictly self-tail-recursive prefix-order encoder for daq-enc-pred (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- enc-pred-loop! ((work (list aq/AqlPred)) (sb !strbuf)) -> str
+    (if (null work)
+      (strbuf-to-str sb)
+      (match (car work)
+        ((aq/AqlAnd a b) (enc-pred-loop! (cons a (cons b (cdr work))) (strbuf-push-byte! sb 10)))
+        ((aq/AqlOr a b) (enc-pred-loop! (cons a (cons b (cdr work))) (strbuf-push-byte! sb 11)))
+        ((aq/AqlNot a) (enc-pred-loop! (cons a (cdr work)) (strbuf-push-byte! sb 12)))
+        (p (enc-pred-loop! (cdr work) (enc-pred-leaf! sb p))))))
+
+  ;; Encode a predicate tree in prefix order: u8 tag, then column (u32) and values, or the child predicates (O(1) stack).
+  (def daq-enc-pred ((p aq/AqlPred)) -> str
+    (enc-pred-loop! (list p) (strbuf-new 32)))
 
   ;; Comparison node bytes.
   (def- cmp-bytes ((tag i64) (c i64) (v dbt/DbVal)) -> str (cat (bytes-byte tag) (col32 c) (daq-enc-val v)))

@@ -250,8 +250,15 @@
   (def- col-at ((row (vec dbt/DbVal)) (i i64)) -> dbt/DbVal
     (if (and (fx>= i 0) (fx< i (len row))) (at row i) (dbt/DbNull)))
 
-  ;; Evaluate p over row: 1 true, 0 false, -1 unknown.
-  (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
+  ;; Explicit worklist items for O(1)-stack iterative Kleene 3VL evaluation of arbitrary-depth AqlPred trees.
+  (data PredWork
+    (PwEval (p AqlPred))
+    (PwAnd)
+    (PwOr)
+    (PwNot))
+
+  ;; Evaluate one leaf AqlPred (non-compound) over row: 1 true, 0 false, -1 unknown.
+  (def- pred-eval-leaf ((p AqlPred) (row (vec dbt/DbVal))) -> i64
     (match p
       ((AqlTrue) 1)
       ((AqlEq c v) (cmp3 (col-at row c) v 0))
@@ -263,9 +270,36 @@
       ((AqlBetween c lo hi) (and3 (cmp3 (col-at row c) lo 5) (cmp3 (col-at row c) hi 3)))
       ((AqlIsNull c) (match (col-at row c) (dbt/DbNull 1) (_ 0)))
       ((AqlIn c vs) (in3 (col-at row c) vs nil))
-      ((AqlAnd a b) (and3 (aql-pred-eval a row) (aql-pred-eval b row)))
-      ((AqlOr a b) (or3 (aql-pred-eval a row) (aql-pred-eval b row)))
-      ((AqlNot a) (let ((r (aql-pred-eval a row))) (if (fx< r 0) -1 (fx- 1 r))))))
+      (_ 0)))
+
+  ;; Strictly self-tail-recursive worklist loop for aql-pred-eval (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- pred-eval-loop ((work (list PredWork)) (vals (list i64)) (row (vec dbt/DbVal))) -> i64
+    (if (null work)
+      (if (null vals) 0 (car vals))
+      (match (car work)
+        ((PwEval p)
+         (match p
+           ((AqlAnd a b) (pred-eval-loop (cons (PwEval a) (cons (PwEval b) (cons (PwAnd) (cdr work)))) vals row))
+           ((AqlOr a b) (pred-eval-loop (cons (PwEval a) (cons (PwEval b) (cons (PwOr) (cdr work)))) vals row))
+           ((AqlNot a) (pred-eval-loop (cons (PwEval a) (cons (PwNot) (cdr work))) vals row))
+           (_ (pred-eval-loop (cdr work) (cons (pred-eval-leaf p row) vals) row))))
+        ((PwAnd)
+         (let ((b (car vals)) (a (car (cdr vals))))
+           (pred-eval-loop (cdr work) (cons (and3 a b) (cdr (cdr vals))) row)))
+        ((PwOr)
+         (let ((b (car vals)) (a (car (cdr vals))))
+           (pred-eval-loop (cdr work) (cons (or3 a b) (cdr (cdr vals))) row)))
+        ((PwNot)
+         (let ((r (car vals)))
+           (pred-eval-loop (cdr work) (cons (if (fx< r 0) -1 (fx- 1 r)) (cdr vals)) row))))))
+
+  ;; Evaluate p over row: 1 true, 0 false, -1 unknown (O(1)-stack iterative worklist).
+  (def aql-pred-eval ((p AqlPred) (row (vec dbt/DbVal))) -> i64
+    (match p
+      ((AqlAnd _ _) (pred-eval-loop (list (PwEval p)) nil row))
+      ((AqlOr _ _) (pred-eval-loop (list (PwEval p)) nil row))
+      ((AqlNot _) (pred-eval-loop (list (PwEval p)) nil row))
+      (_ (pred-eval-leaf p row))))
 
   ;; All rows of table tid in ascending pk order.
   (def aql-scan ((snap st/DbSnap) (tid i64)) -> (list (vec dbt/DbVal))
@@ -301,17 +335,18 @@
   (def aql-order-by ((rows (list (vec dbt/DbVal))) (ks (list (pair i64 bool)))) -> (list (vec dbt/DbVal))
     (msort rows (len rows) ks))
 
-  ;; OFFSET off LIMIT n (n < 0 keeps every remaining row).
+  ;; OFFSET off LIMIT n (n < 0 keeps every remaining row without fixnum wrap on DB-I61-MIN).
   (def aql-limit ((rows (list (vec dbt/DbVal))) (off i64) (n i64)) -> (list (vec dbt/DbVal))
-    (take-loop (drop-loop rows off) n nil))
+    (let ((rest (drop-loop rows off)))
+      (if (fx< n 0) rest (take-loop rest n nil))))
 
   ;; Drop the first n rows.
   (def- drop-loop ((rows (list (vec dbt/DbVal))) (n i64)) -> (list (vec dbt/DbVal))
     (if (or (fx<= n 0) (null rows)) rows (drop-loop (cdr rows) (fx- n 1))))
 
-  ;; Take the first n rows (n < 0 = all).
+  ;; Take the first n rows (n >= 0).
   (def- take-loop ((rows (list (vec dbt/DbVal))) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (or (fx= n 0) (null rows)) (reverse acc) (take-loop (cdr rows) (fx- n 1) (cons (car rows) acc))))
+    (if (or (fx<= n 0) (null rows)) (reverse acc) (take-loop (cdr rows) (fx- n 1) (cons (car rows) acc))))
 
   ;; Keep the first occurrence of each distinct full row (NULLs equal for DISTINCT), preserving order.
   (def aql-distinct ((rows (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -713,46 +748,66 @@
     (AqlPMergeJoin (kind AqlJoinKind) (l AqlPlan) (r AqlPlan) (lk (list i64)) (rk (list i64)) (rw i64))
     (AqlPGroup (src AqlPlan) (gcols (list i64)) (acol i64)))
 
-  ;; Apply a total row transform to the result of plan src.
-  (def- run-then ((snap st/DbSnap) (src AqlPlan) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
-    (match (aql-run snap src)
-      ((res/Err e) (res/Err e))
-      ((res/Ok rows)
-       (match p
-         ((AqlPFilter _ pr) (res/Ok (aql-filter rows pr)))
-         ((AqlPProject _ cs) (res/Ok (aql-project rows cs)))
-         ((AqlPOrder _ ks) (res/Ok (aql-order-by rows ks)))
-         ((AqlPLimit _ o n) (res/Ok (aql-limit rows o n)))
-         ((AqlPDistinct _) (res/Ok (aql-distinct rows)))
-         ((AqlPGroup _ g a) (aql-agg-group rows g a))
-         (_ (res/Ok rows))))))
+  ;; Explicit worklist items for O(1)-stack iterative execution of arbitrary-depth AqlPlan trees.
+  (data PlanWork
+    (PlEval (p AqlPlan))
+    (PlThen (p AqlPlan))
+    (PlJoin (hash bool) (k AqlJoinKind) (lk (list i64)) (rk (list i64)) (rw i64)))
 
-  ;; Evaluate both join inputs then join them with the hash (hash true) or merge algorithm.
-  (def- run-join ((snap st/DbSnap) (hash bool) (k AqlJoinKind) (l AqlPlan) (r AqlPlan) (lk (list i64)) (rk (list i64)) (rw i64))
-      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
-    (match (aql-run snap l)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ls)
-       (match (aql-run snap r)
-         ((res/Err e) (res/Err e))
-         ((res/Ok rs) (res/Ok (if hash (aql-hash-join k ls rs lk rk rw) (aql-sort-merge-join k ls rs lk rk rw))))))))
-
-  ;; Execute plan p against snap (errors from aggregates and unknown tables propagate).
-  (def aql-run ((snap st/DbSnap) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+  ;; Apply one unary plan transform p to evaluated rows.
+  (def- apply-plan-then ((p AqlPlan) (rows (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
     (match p
-      ((AqlPScan tid) (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-scan snap tid)))))
-      ((AqlPPkRange tid lo hi)
-       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-pk-range snap tid lo hi -1)))))
-      ((AqlPIdxEq tid ix v)
-       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-idx-eq snap tid ix v)))))
-      ((AqlPFilter src _) (run-then snap src p))
-      ((AqlPProject src _) (run-then snap src p))
-      ((AqlPOrder src _) (run-then snap src p))
-      ((AqlPLimit src _ _) (run-then snap src p))
-      ((AqlPDistinct src) (run-then snap src p))
-      ((AqlPGroup src _ _) (run-then snap src p))
-      ((AqlPHashJoin k l r lk rk rw) (run-join snap t k l r lk rk rw))
-      ((AqlPMergeJoin k l r lk rk rw) (run-join snap nil k l r lk rk rw))))
+      ((AqlPFilter _ pr) (res/Ok (aql-filter rows pr)))
+      ((AqlPProject _ cs) (res/Ok (aql-project rows cs)))
+      ((AqlPOrder _ ks) (res/Ok (aql-order-by rows ks)))
+      ((AqlPLimit _ o n) (res/Ok (aql-limit rows o n)))
+      ((AqlPDistinct _) (res/Ok (aql-distinct rows)))
+      ((AqlPGroup _ g a) (aql-agg-group rows g a))
+      (_ (res/Ok rows))))
+
+  ;; Strictly self-tail-recursive worklist executor for aql-run (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- aql-run-loop ((snap st/DbSnap) (work (list PlanWork)) (vals (list (list (vec dbt/DbVal)))))
+      -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (if (null work)
+      (res/Ok (if (null vals) nil (car vals)))
+      (match (car work)
+        ((PlEval p)
+         (match p
+           ((AqlPScan tid)
+            (match (st/db-table-by-id snap tid)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-scan snap tid) vals)))))
+           ((AqlPPkRange tid lo hi)
+            (match (st/db-table-by-id snap tid)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-pk-range snap tid lo hi -1) vals)))))
+           ((AqlPIdxEq tid ix v)
+            (match (st/db-table-by-id snap tid)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (aql-run-loop snap (cdr work) (cons (aql-idx-eq snap tid ix v) vals)))))
+           ((AqlPFilter src _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPProject src _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPOrder src _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPLimit src _ _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPDistinct src) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPGroup src _ _) (aql-run-loop snap (cons (PlEval src) (cons (PlThen p) (cdr work))) vals))
+           ((AqlPHashJoin k l r lk rk rw)
+            (aql-run-loop snap (cons (PlEval l) (cons (PlEval r) (cons (PlJoin t k lk rk rw) (cdr work)))) vals))
+           ((AqlPMergeJoin k l r lk rk rw)
+            (aql-run-loop snap (cons (PlEval l) (cons (PlEval r) (cons (PlJoin nil k lk rk rw) (cdr work)))) vals))))
+        ((PlThen p)
+         (match (apply-plan-then p (car vals))
+           ((res/Err e) (res/Err e))
+           ((res/Ok out) (aql-run-loop snap (cdr work) (cons out (cdr vals))))))
+        ((PlJoin hash k lk rk rw)
+         (let* ((rs (car vals))
+                (ls (car (cdr vals)))
+                (joined (if hash (aql-hash-join k ls rs lk rk rw) (aql-sort-merge-join k ls rs lk rk rw))))
+           (aql-run-loop snap (cdr work) (cons joined (cdr (cdr vals)))))))))
+
+  ;; Execute plan p against snap (errors from aggregates and unknown tables propagate; O(1)-stack worklist).
+  (def aql-run ((snap st/DbSnap) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
+    (aql-run-loop snap (list (PlEval p)) nil))
 
   ;; Precomputed result of plan as of snapshot transaction snap-tx; refreshes counts recomputations.
   (struct AqlMatView

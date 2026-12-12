@@ -199,21 +199,22 @@
   (def- pair-has-id ((ext i64) (xs (list (pair i64 f64)))) -> bool
     (cond ((null xs) nil) ((fx= (car (car xs)) ext) t) (t (pair-has-id ext (cdr xs)))))
 
-  ;; First k pairs of xs.
-  (def- take-pairs ((xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-pairs (cdr xs) (fx- k 1)))))
+  ;; First k pairs of xs onto reversed acc, then return forward order (strictly tail-recursive O(1) stack).
+  (def- take-pairs-acc ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-pairs-acc (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Insert (ext-id . exact-dist) into ascending list xs, deduplicating ext-id and keeping at most k items.
-  (def- ins-topk-raw ((item (pair i64 f64)) (xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
+  ;; Insert (ext-id . exact-dist) into ascending list xs keeping at most k items (strictly tail-recursive O(1) stack).
+  (def- ins-topk-loop ((item (pair i64 f64)) (xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
     (cond
-      ((fx<= k 0) nil)
-      ((null xs) (list item))
-      ((f64< (cdr item) (cdr (car xs))) (cons item (take-pairs xs (fx- k 1))))
-      (t (cons (car xs) (ins-topk-raw item (cdr xs) (fx- k 1))))))
+      ((fx<= k 0) (reverse acc))
+      ((null xs) (reverse (cons item acc)))
+      ((f64< (cdr item) (cdr (car xs))) (take-pairs-acc xs (fx- k 1) (cons item acc)))
+      (t (ins-topk-loop item (cdr xs) (fx- k 1) (cons (car xs) acc)))))
 
-  ;; Deduplicating insert of (ext-id . exact-dist) into ascending top-k list xs.
+  ;; Deduplicating insert of finite (ext-id . exact-dist) into ascending top-k list xs (rejects NaN distances).
   (def- ins-topk ((item (pair i64 f64)) (xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (if (pair-has-id (car item) xs) xs (ins-topk-raw item xs k)))
+    (if (or (not (dbt/db-f64-finite-p (cdr item))) (pair-has-id (car item) xs)) xs (ins-topk-loop item xs k nil)))
 
   ;; True when position p is tombstoned in ix.
   (def- pos-deleted-p ((ix v1m/CompactVecIndex) (p i64)) -> bool
