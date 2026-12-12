@@ -8626,7 +8626,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-/// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+/// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 [[nodiscard]] AlVal xa_be_x64_lr_fn_ok(auto xs, auto gc_lo, auto safe_min, auto slot_ok) {
   if (al_is_null(xs)) {
     return al_cons(true, slot_ok);
@@ -8637,15 +8637,54 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     } else if (!al_truthy(slot_ok)) {
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, nullptr);
+    } else if (al_truthy([&]() -> AlVal {
+        const auto xar_case_k = op;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{0}:
+            case int64_t{5}:
+            case int64_t{6}:
+            case int64_t{7}:
+            case int64_t{8}:
+            case int64_t{9}:
+            case int64_t{21}:
+            case int64_t{59}:
+            {
+              return true;
+            }
+            default: break;
+          }
+        }
+        return nullptr;
+      }()) ||
+      al_equal(ins, sexp(int64_t{18}, int64_t{5})) ||
+      al_equal(ins, sexp(int64_t{19}, int64_t{5})) ||
+      al_equal(ins, sexp(int64_t{1}, int64_t{5}, int64_t{4})) ||
+      al_equal(ins, sexp(int64_t{1}, int64_t{4}, int64_t{5})) ||
+      (al_equal(ins, sexp(int64_t{14}, int64_t{11}, int64_t{5}, int64_t{16})) &&
+        al_is_pair(al_tail(xs)) &&
+        al_equal(al_head(al_tail(xs)), sexp(int64_t{71}, int64_t{224}, int64_t{11}))) ||
+      ((op == int64_t{14}) &&
+        (al_nth(int64_t{2}, ins) == int64_t{5}) &&
+        (al_nth(int64_t{3}, ins) >= gc_lo) &&
+        al_is_pair(al_tail(xs)) &&
+        ((al_head(al_head(al_tail(xs))) == int64_t{9}) ||
+          (al_equal(al_head(al_tail(xs)), sexp(int64_t{163}, int64_t{11}, int64_t{11})) &&
+            al_is_pair(al_tail(al_tail(xs))) &&
+            al_equal(al_nth(int64_t{2}, xs), sexp(int64_t{71}, int64_t{224}, int64_t{11})) &&
+            al_is_pair(al_tail(al_tail(al_tail(xs)))) &&
+            (al_head(al_nth(int64_t{3}, xs)) == int64_t{9}))))) {
+      return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, slot_ok);
     } else if (((op == int64_t{2}) || (op == int64_t{3}) || (op == int64_t{142})) &&
       (al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_nth(int64_t{1}, ins); }) == int64_t{5}) &&
-      (!((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5})))) {
+      (!((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5}))) &&
+      (!((op == int64_t{2}) && (al_nth(int64_t{1}, ins) == int64_t{5})))) {
       const auto off = al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{3}, ins); }, [&]() { return al_nth(int64_t{2}, ins); });
       return xa_be_x64_lr_fn_ok(
         al_tail(xs),
         gc_lo,
         safe_min,
-        ((off >= gc_lo) || ((off >= safe_min) && ((off & int64_t{7}) == int64_t{0})))
+        (((off & int64_t{7}) == int64_t{0}) && ((off >= gc_lo) || (off >= safe_min)))
       );
     } else if (al_truthy([&]() -> AlVal {
         const auto xar_case_k = op;
@@ -8663,111 +8702,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         return nullptr;
       }()) ||
-      ((op == int64_t{1}) &&
-        (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
-        (al_nth(int64_t{2}, ins) == int64_t{5})) ||
-      ((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5})) ||
-      ((op == int64_t{14}) &&
-        (al_nth(int64_t{2}, ins) == int64_t{5}) &&
-        (al_nth(int64_t{3}, ins) < gc_lo)) ||
-      (al_truthy([&]() -> AlVal {
-          const auto xar_case_k = op;
-          if (al_is_int(xar_case_k)) {
-            switch (al_int(xar_case_k)) {
-              case int64_t{40}:
-              case int64_t{42}:
-              case int64_t{44}:
-              case int64_t{120}:
-              case int64_t{148}:
-              case int64_t{187}:
-              case int64_t{196}:
-              case int64_t{197}:
-              case int64_t{210}:
-              case int64_t{246}:
-              case int64_t{247}:
-              {
-                return true;
-              }
-              default: break;
-            }
-          }
-          return nullptr;
-        }()) &&
-        ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5}))) ||
-      (al_truthy([&]() -> AlVal {
-          const auto xar_case_k = op;
-          if (al_is_int(xar_case_k)) {
-            switch (al_int(xar_case_k)) {
-              case int64_t{41}:
-              case int64_t{43}:
-              case int64_t{45}:
-              case int64_t{188}:
-              case int64_t{190}:
-              case int64_t{211}:
-              case int64_t{248}:
-              {
-                return true;
-              }
-              default: break;
-            }
-          }
-          return nullptr;
-        }()) &&
-        ((al_nth(int64_t{1}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{5}))) ||
-      (al_truthy([&]() -> AlVal {
-          const auto xar_case_k = op;
-          if (al_is_int(xar_case_k)) {
-            switch (al_int(xar_case_k)) {
-              case int64_t{38}:
-              case int64_t{81}:
-              case int64_t{95}:
-              case int64_t{97}:
-              case int64_t{106}:
-              case int64_t{111}:
-              case int64_t{114}:
-              case int64_t{121}:
-              case int64_t{126}:
-              case int64_t{127}:
-              case int64_t{134}:
-              case int64_t{135}:
-              case int64_t{143}:
-              case int64_t{171}:
-              case int64_t{245}:
-              {
-                return true;
-              }
-              default: break;
-            }
-          }
-          return nullptr;
-        }()) &&
-        (al_nth(int64_t{2}, ins) == int64_t{5})) ||
-      (al_truthy([&]() -> AlVal {
-          const auto xar_case_k = op;
-          if (al_is_int(xar_case_k)) {
-            switch (al_int(xar_case_k)) {
-              case int64_t{39}:
-              case int64_t{72}:
-              case int64_t{73}:
-              case int64_t{74}:
-              case int64_t{96}:
-              case int64_t{98}:
-              case int64_t{107}:
-              case int64_t{115}:
-              case int64_t{122}:
-              case int64_t{128}:
-              case int64_t{136}:
-              case int64_t{144}:
-              case int64_t{151}:
-              {
-                return true;
-              }
-              default: break;
-            }
-          }
-          return nullptr;
-        }()) &&
-        (al_nth(int64_t{1}, ins) == int64_t{5}))) {
+      (((op == int64_t{2}) || (op == int64_t{3}) || (op == int64_t{142})) &&
+        (al_if((op == int64_t{2}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_nth(int64_t{1}, ins); }) == int64_t{4})) ||
+      (!((xa_be_x64_lv_step(ins, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}) & int64_t{32}) == int64_t{0})) ||
+      ((xa_be_x64_lv_step(ins, int64_t{131071}, nullptr, nullptr, nullptr, int64_t{65535}) & int64_t{32}) == int64_t{0})) {
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, nullptr);
     } else {
       return xa_be_x64_lr_fn_ok(al_tail(xs), gc_lo, safe_min, slot_ok);

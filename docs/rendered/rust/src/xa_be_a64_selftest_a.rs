@@ -2649,6 +2649,22 @@ pub fn xa_be_a64_td_x1617_selftest() -> Val {
     let own_oin = vec![o4, o5, o6, vec![6, 7, None], o8, o10, o10];
     let own_out = vec![i_st, vec![sym("ldr-x"), 19, 0, 24], vec![sym("add-i"), 20, 20, 8], i_b];
     let own_res = xa_be_a64_own_step(own_in, own_oin, own_out);
+    let o56 = vec![56, 0, None];
+    let o57 = vec![57, 0, None];
+    let o59 = vec![59, 0, None];
+    let ld_in = vec![
+        i_st,
+        vec![sym("ldur-x"), 0, 21, 35],
+        vec![sym("ldur-x"), 1, 21, 43],
+        vec![sym("mov-rr"), 2, 1],
+        vec![sym("mov-rr"), 1, 0],
+        i_b
+    ];
+    let ld_res = xa_be_a64_own_step(
+        ld_in,
+        vec![o4, o56, o57, o59, o59, o10],
+        vec![i_st, vec![sym("ldur-x"), 1, 21, 35], vec![sym("ldur-x"), 2, 21, 43], i_b]
+    );
     (
         (xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref_, bm)).is_none() &&
         (
@@ -2661,7 +2677,10 @@ pub fn xa_be_a64_td_x1617_selftest() -> Val {
                         pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref_, bm)) &&
                         (
                             pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref_, bm)) &&
-                            ((nth(1, own_res) == o6) && (nth(2, own_res) == o8))
+                            (
+                                (nth(1, own_res) == o6) &&
+                                ((nth(2, own_res) == o8) && ((nth(1, ld_res) == o56) && (nth(2, ld_res) == o57)))
+                            )
                         )
                     )
                 )

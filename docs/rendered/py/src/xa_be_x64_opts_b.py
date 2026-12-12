@@ -2288,7 +2288,7 @@ def xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod):
         else:
             return xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
 
-# Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+# Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 def xa_be_x64_lr_selftest():
     a = [
         [18, 5],
@@ -2333,12 +2333,58 @@ def xa_be_x64_lr_selftest():
         [19, 5],
         [21]
     ]
+    c = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [1, 10, 5],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -24],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    d = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [14, 10, 5, -8],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -16],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
     ra = xa_be_x64_liveness_opt_r3(a, xa_be_x64_collect_ref_lbls(a, {}), None, None, -1000000000, None)
     rb = xa_be_x64_liveness_opt_r3(b, xa_be_x64_collect_ref_lbls(b, {}), None, None, -1000000000, None)
+    rc = xa_be_x64_liveness_opt_r3(c, xa_be_x64_collect_ref_lbls(c, {}), None, None, -1000000000, None)
+    rd = xa_be_x64_liveness_opt_r3(d, xa_be_x64_collect_ref_lbls(d, {}), None, None, -1000000000, None)
     return [
         al_bool((member([0, ".Llrx_1"], ra) is None)),
         al_bool((not (member([5, "l", ".Llrb_1"], member([3, 5, -24, 2], tail(member([3, 5, -24, 2], ra)))) is None))),
-        al_equal(head(tail(member([0, ".Llrx_1"], rb))), [3, 5, -24, 2])
+        al_equal(head(tail(member([0, ".Llrx_1"], rb))), [3, 5, -24, 2]),
+        al_bool((member([0, ".Llrx_1"], rc) is None)),
+        al_bool((member([0, ".Llrx_1"], rd) is None))
     ]
 
 # Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist

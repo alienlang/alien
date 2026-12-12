@@ -2692,15 +2692,21 @@ xa_be_a64_own_source(Ins, Iv, Dv, Nth) ->
     end,
     case (al_truthy(member(al_car(Ins), ['mov-rr', 'fmov-dd'])) andalso (Kw >= 0)) of
         true -> Kw;
-        false -> case ((Kw >= 0) andalso (al_car(al_at(Iv, Kw)) =:= al_car(Ins))) of
+        false -> case ((Kw >= 0) andalso (al_at(Iv, Kw) =:= Ins)) of
             true -> Kw;
-            false -> case (Km >= 0) of
-                true -> Km;
-                false -> case (K >= 0) of
-                    true -> K;
-                    false -> case (Kw >= 0) of
-                        true -> Kw;
-                        false -> al_at(Dv, 0)
+            false -> case (Km0 >= 0) of
+                true -> Km0;
+                false -> case ((Kw >= 0) andalso (al_car(al_at(Iv, Kw)) =:= al_car(Ins))) of
+                    true -> Kw;
+                    false -> case (Km >= 0) of
+                        true -> Km;
+                        false -> case (K >= 0) of
+                            true -> K;
+                            false -> case (Kw >= 0) of
+                                true -> Kw;
+                                false -> al_at(Dv, 0)
+                            end
+                        end
                     end
                 end
             end

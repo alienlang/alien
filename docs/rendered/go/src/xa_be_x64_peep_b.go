@@ -6030,17 +6030,21 @@ func xaBeX64StSlotDeadP(xs any, off any, fuel int64) any {
 			return xaBeX64StSlotDeadP(alTail(xs), off, alWrap((fuel - 1)))
 		} else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5) && (nth(2, ins) == off)) {
 			return true
-		} else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
-			return nil
-		} else if alTruthy(func() any {
-			__xar_case_k := op
-			switch __xar_case_k {
-			case 1, 2, 3, 4, 11, 12, 14, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 77, 142, 148, 163, 183:
-				return true
-			default:
-				return nil
-			}
-		}()) {
+		} else if ((op == 2) &&
+			(nth(2, ins) == 5) &&
+			((nth(3, ins) >= alWrap((off + 8))) || (alWrap((nth(3, ins) + 8)) <= off))) {
+			return xaBeX64StSlotDeadP(alTail(xs), off, alWrap((fuel - 1)))
+		} else if (alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 1, 3, 4, 11, 12, 14, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 77, 142, 148, 163, 183:
+					return true
+				default:
+					return nil
+				}
+			}()) &&
+			(!(((op == 1) || (op == 14)) && (nth(2, ins) == 5))) &&
+			(!((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))))) {
 			return xaBeX64StSlotDeadP(alTail(xs), off, alWrap((fuel - 1)))
 		} else {
 			return nil

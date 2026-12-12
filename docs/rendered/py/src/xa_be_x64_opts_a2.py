@@ -4580,7 +4580,7 @@ def xa_be_x64_lv_rw_extra(ins, op, rem, o0, o0_op, l0, out, out_lives, lbl_to_bi
         return None
 
 # Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-# proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+# proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 def xa_be_x64_lr_fn_ok(xs, gc_lo, safe_min, slot_ok):
     if (xs is None):
         return cons(True, slot_ok)
@@ -4591,23 +4591,34 @@ def xa_be_x64_lr_fn_ok(xs, gc_lo, safe_min, slot_ok):
             return None
         elif (not al_truthy(slot_ok)):
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
+        elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 9) or al_equal(__xar_k, 21) or al_equal(__xar_k, 59) else None))(op)) or
+            al_equal(ins, [18, 5]) or
+            al_equal(ins, [19, 5]) or
+            al_equal(ins, [1, 5, 4]) or
+            al_equal(ins, [1, 4, 5]) or
+            (al_equal(ins, [14, 11, 5, 16]) and pairp(tail(xs)) and al_equal(head(tail(xs)), [71, 224, 11])) or
+            (al_num_eq(op, 14) and
+                al_num_eq(nth(2, ins), 5) and
+                (nth(3, ins) >= gc_lo) and
+                pairp(tail(xs)) and
+                (al_num_eq(head(head(tail(xs))), 9) or
+                    (al_equal(head(tail(xs)), [163, 11, 11]) and
+                        pairp(tail(tail(xs))) and
+                        al_equal(nth(2, xs), [71, 224, 11]) and
+                        pairp(tail(tail(tail(xs)))) and
+                        al_num_eq(head(nth(3, xs)), 9))))):
+            return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
         elif ((al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 142)) and
             al_num_eq((nth(2, ins) if al_num_eq(op, 2) else nth(1, ins)), 5) and
-            (not (al_num_eq(op, 3) and al_num_eq(nth(3, ins), 5)))):
+            (not (al_num_eq(op, 3) and al_num_eq(nth(3, ins), 5))) and
+            (not (al_num_eq(op, 2) and al_num_eq(nth(1, ins), 5)))):
             off = (nth(3, ins) if al_num_eq(op, 2) else nth(2, ins))
-            return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, (al_bool((off >= gc_lo)) or (al_bool((off >= safe_min)) and al_bool(al_num_eq((off & 7), 0)))))
+            return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, (al_bool(al_num_eq((off & 7), 0)) and (al_bool((off >= gc_lo)) or al_bool((off >= safe_min)))))
         elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 54) or al_equal(__xar_k, 55) or al_equal(__xar_k, 243) or al_equal(__xar_k, 244) else None))(op)) or
-            (al_num_eq(op, 1) and (not al_num_eq(nth(1, ins), 4)) and al_num_eq(nth(2, ins), 5)) or
-            (al_num_eq(op, 3) and al_num_eq(nth(3, ins), 5)) or
-            (al_num_eq(op, 14) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) < gc_lo)) or
-            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 196) or al_equal(__xar_k, 197) or al_equal(__xar_k, 210) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) else None))(op)) and
-                (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5))) or
-            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 41) or al_equal(__xar_k, 43) or al_equal(__xar_k, 45) or al_equal(__xar_k, 188) or al_equal(__xar_k, 190) or al_equal(__xar_k, 211) or al_equal(__xar_k, 248) else None))(op)) and
-                (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5))) or
-            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 38) or al_equal(__xar_k, 81) or al_equal(__xar_k, 95) or al_equal(__xar_k, 97) or al_equal(__xar_k, 106) or al_equal(__xar_k, 111) or al_equal(__xar_k, 114) or al_equal(__xar_k, 121) or al_equal(__xar_k, 126) or al_equal(__xar_k, 127) or al_equal(__xar_k, 134) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 171) or al_equal(__xar_k, 245) else None))(op)) and
-                al_num_eq(nth(2, ins), 5)) or
-            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 39) or al_equal(__xar_k, 72) or al_equal(__xar_k, 73) or al_equal(__xar_k, 74) or al_equal(__xar_k, 96) or al_equal(__xar_k, 98) or al_equal(__xar_k, 107) or al_equal(__xar_k, 115) or al_equal(__xar_k, 122) or al_equal(__xar_k, 128) or al_equal(__xar_k, 136) or al_equal(__xar_k, 144) or al_equal(__xar_k, 151) else None))(op)) and
-                al_num_eq(nth(1, ins), 5))):
+            ((al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 142)) and
+                al_num_eq((nth(2, ins) if al_num_eq(op, 2) else nth(1, ins)), 4)) or
+            (not al_num_eq((xa_be_x64_lv_step(ins, 0, None, None, None, 0) & 32), 0)) or
+            al_num_eq((xa_be_x64_lv_step(ins, 131071, None, None, None, 65535) & 32), 0)):
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         else:
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)

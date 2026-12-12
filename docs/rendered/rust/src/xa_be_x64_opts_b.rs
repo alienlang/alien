@@ -2664,7 +2664,7 @@ fn xa_be_x64_sw_fallback(ir: Val, pre_pro: Val, pro: Val, rest: Val, fr: Val, sp
     }
 }
 
-/// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+/// Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 pub fn xa_be_x64_lr_selftest() -> Val {
     let a = vec![
         vec![18, 5],
@@ -2709,6 +2709,48 @@ pub fn xa_be_x64_lr_selftest() -> Val {
         vec![19, 5],
         vec![21]
     ];
+    let c = vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 32],
+        vec![1, 10, 5],
+        vec![4, 6, 10],
+        vec![4, 0, 0],
+        vec![0, 1],
+        vec![3, 5, -24, 7],
+        vec![22, 7, 6],
+        vec![5, "ge", 2],
+        vec![2, 8, 10, -24],
+        vec![23, 0, 8],
+        vec![11, 7, 1],
+        vec![7, 1],
+        vec![0, 2],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let d = vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 32],
+        vec![14, 10, 5, -8],
+        vec![4, 6, 10],
+        vec![4, 0, 0],
+        vec![0, 1],
+        vec![3, 5, -24, 7],
+        vec![22, 7, 6],
+        vec![5, "ge", 2],
+        vec![2, 8, 10, -16],
+        vec![23, 0, 8],
+        vec![11, 7, 1],
+        vec![7, 1],
+        vec![0, 2],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
     let ra = xa_be_x64_liveness_opt_r3(
         a,
         xa_be_x64_collect_ref_lbls(a, HashMap::new()),
@@ -2725,10 +2767,28 @@ pub fn xa_be_x64_lr_selftest() -> Val {
         -1000000000,
         None
     );
+    let rc = xa_be_x64_liveness_opt_r3(
+        c,
+        xa_be_x64_collect_ref_lbls(c, HashMap::new()),
+        None,
+        None,
+        -1000000000,
+        None
+    );
+    let rd = xa_be_x64_liveness_opt_r3(
+        d,
+        xa_be_x64_collect_ref_lbls(d, HashMap::new()),
+        None,
+        None,
+        -1000000000,
+        None
+    );
     vec![
         (member(vec![0, ".Llrx_1"], ra)).is_none(),
         (!((member(vec![5, "l", ".Llrb_1"], member(vec![3, 5, -24, 2], tail(member(vec![3, 5, -24, 2], ra))))).is_none())),
-        (head(tail(member(vec![0, ".Llrx_1"], rb))) == vec![3, 5, -24, 2])
+        (head(tail(member(vec![0, ".Llrx_1"], rb))) == vec![3, 5, -24, 2]),
+        (member(vec![0, ".Llrx_1"], rc)).is_none(),
+        (member(vec![0, ".Llrx_1"], rd)).is_none()
     ]
 }
 
