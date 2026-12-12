@@ -2685,16 +2685,20 @@ inline std::string al_string_downcase(std::string s) {
       data_map,
       st
     );
-    return xa_be_a64_emit_cc_br(
-      al_head(res),
-      bid,
-      tbref,
-      fbref,
-      next_bid,
-      air_fn,
-      ctx,
-      al_tail(res)
-    );
+    if (al_equal(al_head(res), "never")) {
+      return xa_be_a64_emit_jump_to_bref(bid, fbref, next_bid, air_fn, ctx, al_tail(res));
+    } else {
+      return xa_be_a64_emit_cc_br(
+        al_head(res),
+        bid,
+        tbref,
+        fbref,
+        next_bid,
+        air_fn,
+        ctx,
+        al_tail(res)
+      );
+    }
   }
 }
 

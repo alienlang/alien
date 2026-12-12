@@ -2673,11 +2673,7 @@ function acr_http_pool__httpPoolNew(opts) {
 /** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {string} origin @param {string} host @param {string} auth @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {bigint} timeoutMs @param {ReadonlyMap<string, string>} topts @param {bigint} cap @caps (!io !fs-ro !actors !try) @returns {(AcrHttpPool__HttpPoolResp | null)} */
 function acr_http_pool__poolDispatch(pool, scheme, origin, host, auth, port, method, path, headers, body, timeoutMs, topts, cap) {
   const reqPath = ((al_len(path) > 0n) ? path : "/");
-  const tmo = (
-    (timeoutMs > 0n)
-      ? timeoutMs
-      : acr_http_pool__httppooloptsRequestTimeoutMs(acr_http_pool__httppoolOpts(pool))
-  );
+  const tmo = acr_http_pool__clampPos(timeoutMs, acr_http_pool__httppooloptsRequestTimeoutMs(acr_http_pool__httppoolOpts(pool)), 1n, 86400000n);
   const deadlineNs = al_wrap((net.acrMonotonicNs() + al_wrap((tmo * 1000000n))));
   if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
     al_truthy(hp.wireAtomP(reqPath)) &&
@@ -2946,11 +2942,14 @@ function AcrHttpPool__PoolErrBusy() { return { tag: "AcrHttpPool__PoolErrBusy" }
 /** @returns {AcrHttpPool__HttpPoolErr} */
 function AcrHttpPool__PoolErrClosed() { return { tag: "AcrHttpPool__PoolErrClosed" }; }
 
-/** Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed. */
+/**
+ * Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+ * 16 MiB body cap, reuse allowed.
+ */
 /** @param {bigint} timeoutMs @caps !io @returns {AcrHttpPool__HttpPoolReqOpts} */
 function acr_http_pool__httpPoolReqOptsDefault(timeoutMs) {
   return acr_http_pool__makeHttppoolreqopts(
-    al_wrap((net.acrMonotonicNs() + al_wrap((((timeoutMs > 0n) ? timeoutMs : 10000n) * 1000000n)))),
+    al_wrap((net.acrMonotonicNs() + al_wrap((acr_http_pool__clampPos(timeoutMs, 10000n, 1n, 86400000n) * 1000000n)))),
     65536n,
     16777216n,
     null
