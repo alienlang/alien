@@ -2608,7 +2608,8 @@
       (xa-air-opt-r1-sink-br-fn
         (xa-air-opt-r1-load2-win-fn
           (xa-air-opt-r1-sink-br-fn
-            (xa-air-opt-r1-sar3-fn
+            (xa-air-opt-r2-post-dom-fn
+              (xa-air-opt-r1-sar3-fn
               (xa-air-opt-r1-untag-use-fn
                 (xa-air-opt-r1-bce-win-fn
                   (xa-air-opt-r1-sar3-fn
@@ -2619,7 +2620,7 @@
                             (xa-air-opt-br-select-fn
                               (xa-air-opt-sb-batch-fn
                                 (xa-air-opt-lv-id-tramp-fn
-                                  (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns)))))))))))))))))))
+                                  (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns))))))))))))))))))))
 
 (def xa-air-opt-l-fn-post (fn)
   (xa-air-opt-l-fn-post-ro fn nil))
@@ -2643,7 +2644,7 @@
          (fns1b (xa-air-opt-l-inline-ro-loop-fns fns1))
          (fns2 (xa-air-ipa-svnm-promote-x64 fns1b))
          (ro-fns (xa-air-pwf-ro-fns fns2 (map))))
-    (xa-air-wproof-l-check-pre-ipa (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 ro-fns nil)) nil)))
+    (xa-air-wproof-l-check-pre-ipa (xa-air-opt-r2-post-mod (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 ro-fns nil))) nil)))
 
 (def xa-air-ptw-post-fns-ro (fns ro-fns acc)
   (if (null fns) (reverse acc)
@@ -2911,3 +2912,72 @@
                        (not (null (car ro))) (>= (car ro) 0) (not (null (cdr ro)))
                        (not (null (car rb))) (>= (car rb) 0) (not (null (cdr rb)))
                        (<= (+ (cdr ro) (cdr rb)) 9223372036854775807)))))))))))
+
+;; Shared R2 fresh suffix allocator and memory-forwarding table helpers (placed here to keep `xa_air_fmt` < 3000 LOC).
+(def xa-air-r2-sfx-free-p (keys sfx tbl)
+  (cond ((null keys) t) ((has tbl (cat (car keys) sfx)) nil) (t (xa-air-r2-sfx-free-p (cdr keys) sfx tbl))))
+
+(def xa-air-r2-pick-sfx (pfx vkeys bkeys vt bi (k i64))
+  (let ((sfx (cat pfx (cat (number-to-string k) "_"))))
+    (if (and (xa-air-r2-sfx-free-p vkeys sfx vt) (xa-air-r2-sfx-free-p bkeys sfx bi))
+      sfx (xa-air-r2-pick-sfx pfx vkeys bkeys vt bi (fx+ k 1)))))
+
+(def xa-air-r2m-ty-sz (ty) -> i64
+  (cond ((and (pairp ty) (equal (car ty) 'vec) (equal (nth 1 ty) "f64") (equal (nth 2 ty) 2)) 16)
+        ((or (equal ty "f64") (equal ty "i64") (equal ty "val")) 8)
+        ((or (equal ty "i32") (equal ty "f32")) 4)
+        ((equal ty "i16") 2) ((equal ty "i8") 1) (t 0)))
+
+(def xa-air-r2m-ty-key (ty) -> str
+  (if (pairp ty) (cat "v:" (cat (str (nth 1 ty)) (cat ":" (number-to-string (nth 2 ty))))) (str ty)))
+
+;; Keep ONLY entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is strictly disjoint from `[d, d+sz)`.
+;; Every entry on any different base SSA name (may alias!) and every overlapping entry on the same base is DROPPED.
+(def xa-air-r2m-kill (ent-list base (d i64) (sz i64) acc)
+  (if (null ent-list) acc
+    (let* ((e (car ent-list)) (eb (nth 0 e)) (ed (nth 2 e)) (es (nth 3 e))
+           (keep (and (equal eb base) (or (fx>= ed (fx+ d sz)) (fx>= d (fx+ ed es))))))
+      (xa-air-r2m-kill (cdr ent-list) base d sz (if keep (cons e acc) acc)))))
+
+;; Transitively chase `sub-m` with cycle detection (fail-closed -> nil).
+(def- xa-air-r2m-chase (op sm seen (fuel i64))
+  (cond ((not (eq (xa-air-v-op-tag op) 'var)) op)
+        ((fx<= fuel 0) nil)
+        (t (let ((vn (xa-air-v-op-arg1 op)))
+             (if (has seen vn) nil
+               (let ((nx (get sm vn))) (if (null nx) op (xa-air-r2m-chase nx sm (put seen vn t) (fx- fuel 1)))))))))
+
+(def xa-air-r2m-flatten (ks sm (lim i64) acc)
+  (if (null ks) acc
+    (let ((v (xa-air-r2m-chase (get sm (car ks)) sm (put (map) (car ks) t) lim)))
+      (if (null v) nil (xa-air-r2m-flatten (cdr ks) sm lim (put acc (car ks) v))))))
+
+(def xa-air-r2m-find (ent-list base ty (d i64))
+  (cond ((null ent-list) nil)
+        ((and (equal (nth 0 (car ent-list)) base) (equal (nth 1 (car ent-list)) ty) (fx= (nth 2 (car ent-list)) d)) (car ent-list))
+        (t (xa-air-r2m-find (cdr ent-list) base ty d))))
+
+;; True when `attrs` contains only harmless fixnum-kind hints (`k0`/`k1`) or is nil.
+(def xa-air-r2jt-attrs-ok-p (attrs)
+  (cond ((null attrs) t)
+        ((and (pairp (car attrs)) (or (equal (str (car (car attrs))) "k0") (equal (str (car (car attrs))) "k1")))
+         (xa-air-r2jt-attrs-ok-p (cdr attrs)))
+        (t nil)))
+
+(def xa-air-r2v-def-pos ((insts vec) (i i64) (n i64) def-m pos-m)
+  (if (fx>= i n) (cons def-m pos-m)
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
+      (if (and (pairp ds) (null (cdr ds)))
+        (let ((dn (xa-air-v-dst-name (car ds))))
+          (xa-air-r2v-def-pos insts (fx+ i 1) n (put def-m dn ins) (put pos-m dn i)))
+        (xa-air-r2v-def-pos insts (fx+ i 1) n def-m pos-m)))))
+
+(def xa-air-r2v-ro-pure-p (op)
+  (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
+      (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.bitcast") (equal op "l.val.bits")
+      (equal op "l.fix.word") (equal op "h.const") (equal op "v.add") (equal op "v.sub") (equal op "v.mul")
+      (equal op "v.broadcast") (equal op "v.extract")))
+
+
+
+
