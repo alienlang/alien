@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_opt_sb_batch_fn/1, xa_air_opt_r496_selftest/0]).
 
@@ -3497,61 +3497,6 @@ xa_air_sbb_chain_sets(Ch, Blocks, Blkidx, Bset, Dset, FirstP) ->
                     ),
                     xa_air_sbb_chain_sets(al_cdr(Ch), Blocks, Blkidx, B4, D2, nil)
             end
-    end.
-
-%% True when no block outside `bset` uses any variable in `dset`.
-% local
-% -spec xa_air_sbb_no_escape_p(list(), integer(), integer(), any(), any()) -> any().
-xa_air_sbb_no_escape_p(Blocks, B, Nb, Bset, Dset) ->
-    case (B >= Nb) of
-        true -> true;
-        false -> case maps:is_key(B, Bset) of
-            true -> xa_air_sbb_no_escape_p(Blocks, al_wrap((B + 1)), Nb, Bset, Dset);
-            false -> Blk = al_at(Blocks, B),
-            Insts = xa_air_blk_insts(Blk),
-            Tm = xa_air_blk_term(Blk),
-            case (al_truthy(xa_air_sbb_insts_uses_any_p(Insts, 0, al_len(Insts), Dset)) orelse
-                ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                    al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(Tm), Dset)))) of
-                true -> nil;
-                false -> xa_air_sbb_no_escape_p(Blocks, al_wrap((B + 1)), Nb, Bset, Dset)
-            end
-        end
-    end.
-
-% local
-xa_air_sbb_bref_uses_any_p(As, Dset) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> nil;
-        false -> case ((xa_air_v_op_tag(al_car(As)) =:= var) andalso maps:is_key(xa_air_v_op_arg1(al_car(As)), Dset)) of
-            true -> true;
-            false -> xa_air_sbb_bref_uses_any_p(al_cdr(As), Dset)
-        end
-    end.
-
-% local
-xa_air_sbb_ops_uses_any_p(As, Dset) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> nil;
-        false -> case ((xa_air_v_op_tag(al_car(As)) =:= var) andalso maps:is_key(xa_air_v_op_arg1(al_car(As)), Dset)) of
-            true -> true;
-            false -> case ((xa_air_v_op_tag(al_car(As)) =:= 'blk-ref') andalso
-                al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_car(As)), Dset))) of
-                true -> true;
-                false -> xa_air_sbb_ops_uses_any_p(al_cdr(As), Dset)
-            end
-        end
-    end.
-
-% local
-% -spec xa_air_sbb_insts_uses_any_p(list(), integer(), integer(), any()) -> any().
-xa_air_sbb_insts_uses_any_p(Insts, I, N, Dset) ->
-    case (I >= N) of
-        true -> nil;
-        false -> case al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_at(Insts, I)), Dset)) of
-            true -> true;
-            false -> xa_air_sbb_insts_uses_any_p(Insts, al_wrap((I + 1)), N, Dset)
-        end
     end.
 
 %% Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.

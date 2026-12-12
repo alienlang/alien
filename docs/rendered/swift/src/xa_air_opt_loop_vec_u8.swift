@@ -4719,8 +4719,11 @@ func xaAirOptHMvStampFnsDk(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
 }
 
 /// Compute proven unsigned bit-width (1..64) for `ins` given already-computed intra-block `uw-m`.
-private func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?) -> Int64 {
-    if (op == "l.zext" && pairp(`as`) && pairp(`as`.1) && xaAirVOpTag(nth(1, `as`)) == "var") {
+/// Export `xa-air-s3-inst-uw` and `xa-air-s3-fits60-p` for function-wide SSA analysis helpers in `xa_air_opt_loop_vec.aln`.
+func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?) -> Int64 {
+    if (op == "l.ctz" || op == "l.clz" || op == "l.popcnt") {
+        return 7
+    } else if (op == "l.zext" && pairp(`as`) && pairp(`as`.1) && xaAirVOpTag(nth(1, `as`)) == "var") {
         let st = xaAirVValType(xaAirVOpArg1(nth(1, `as`)), valtbl)
         if xaAirVTypeIsP(st, "i8") != nil {
             return 8
@@ -4733,7 +4736,7 @@ private func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?
         }
     } else if (op == "l.shr" && pairp(`as`) && pairp(`as`.1) && xaAirVOpTag(nth(1, `as`)) == "imm-i") {
         let k = xaAirVOpArg1(nth(1, `as`))
-        if (numberp(k) && !f64p(k) && k >= 1 && k <= 63) {
+        if (xaAirS3FixnumP(k) != nil && k >= 1 && k <= 63) {
             return 64 - k
         } else {
             return 64
@@ -4760,8 +4763,8 @@ private func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?
         xaAirVOpTag(nth(1, `as`)) == "var") {
         let u0 = uwM[xaAirVOpArg1(nth(0, `as`))]
         let u1 = uwM[xaAirVOpArg1(nth(1, `as`))]
-        let w0 = (u0 == nil ? 64 : u0)
-        let w1 = (u1 == nil ? 64 : u1)
+        let w0 = ((u0 != nil && u0 >= 0 && u0 <= 64) ? u0 : 64)
+        let w1 = ((u1 != nil && u1 >= 0 && u1 <= 64) ? u1 : 64)
         if w0 > w1 {
             return w0
         } else {
@@ -4774,8 +4777,8 @@ private func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?
         xaAirVOpTag(nth(1, `as`)) == "imm-i") {
         let k = xaAirVOpArg1(nth(1, `as`))
         let u0 = uwM[xaAirVOpArg1(nth(0, `as`))]
-        let w0 = (u0 == nil ? 64 : u0)
-        if (numberp(k) && !f64p(k) && k >= 0 && (w0 + k) < 64) {
+        let w0 = ((u0 != nil && u0 >= 0 && u0 <= 64) ? u0 : 64)
+        if (xaAirS3FixnumP(k) != nil && k >= 0 && k <= 63 && (w0 + k) < 64) {
             return w0 + k
         } else {
             return 64
@@ -4786,9 +4789,9 @@ private func xaAirS3InstUw(_ op: Any?, _ `as`: Any?, _ uwM: Any?, _ valtbl: Any?
 }
 
 /// True when `(l.sar (l.shl v (i 3)) (i 3)) === v` for all values of `v` (signed or unsigned <= 60 bits).
-private func xaAirS3Fits60P(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) -> Any? {
+func xaAirS3Fits60P(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) -> Any? {
     let u = uwM[v]
-    return ((u != nil && u <= 60) ||
+    return ((u != nil && u >= 0 && u <= 60) ||
         ({
             let ins = defM[v]
             if ins == nil {
@@ -4812,15 +4815,15 @@ private func xaAirS3Fits60P(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?
                         xaAirVOpTag(nth(1, `as`)) == "imm-i" &&
                         ({
                             let k = xaAirVOpArg1(nth(1, `as`))
-                            return (numberp(k) && !f64p(k) && k >= 3 && k <= 63)
-                        }())))
+                            return (xaAirS3FixnumP(k) != nil && k >= 3 && k <= 63)
+                        }()) != nil))
             }
         }()) != nil)
 }
 
 /// Rewrite `(l.sar v (i 3))` in one block using intra-block `def-m`/`uw-m`: cancels `(l.shl x 3)` when `fits60(x)`,
 /// reduces `(l.shl x K)` to `(l.shl x (K-3))` when `K > 3` and `uwidth(x) + K <= 63`.
-private func xaAirS3TryRw(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) -> Any? {
+func xaAirS3TryRw(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) -> Any? {
     let ins = defM[v]
     if ins == nil {
         return nil
@@ -4835,10 +4838,10 @@ private func xaAirS3TryRw(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) 
             let x = xaAirVOpArg1(nth(0, `as`))
             let k = xaAirVOpArg1(nth(1, `as`))
             let ux = uwM[x]
-            let wx = (ux == nil ? 64 : ux)
+            let wx = ((ux != nil && ux >= 0 && ux <= 64) ? ux : 64)
             if (k == 3 && xaAirS3Fits60P(x, defM, uwM, valtbl) != nil) {
                 return ["copy", x]
-            } else if (numberp(k) && !f64p(k) && k > 3 && k <= 60 && (wx + k) <= 63) {
+            } else if (xaAirS3FixnumP(k) != nil && k > 3 && k <= 60 && (wx + k) <= 63) {
                 return ["shl", x, k - 3]
             } else {
                 return nil
@@ -4851,7 +4854,7 @@ private func xaAirS3TryRw(_ v: Any?, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?) 
 
 private func xaAirS3RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?, _ pfx: Any?, _ subM: Any?, _ taken: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
-        return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), chg, taken]
+        return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), chg, taken, subM]
     } else {
         let orig = insts[i]
         let ins = ({
@@ -4882,26 +4885,15 @@ private func xaAirS3RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defM: Any?
             xaAirVOpTag(nth(0, `as`)) == "var" &&
             xaAirVOpTag(nth(1, `as`)) == "imm-i" &&
             xaAirVOpArg1(nth(1, `as`)) == 3)
-        let s0 = (isSar3 != nil ? xaAirVOpArg1(nth(0, `as`)) : nil)
-        let r0 = (isSar3 != nil ? xaAirS3TryRw(s0, defM, uwM, valtbl) : nil)
-        let sins = ((isSar3 != nil && r0 == nil) ? defM[s0] : nil)
-        let sop = (sins == nil ? "" : String(xaAirInstOp(sins)))
-        let sas = (sins == nil ? nil : xaAirInstArgs(sins))
-        let bwOk = ((sop == "l.or" || sop == "l.and" || sop == "l.xor") &&
-            pairp(sas) &&
-            pairp(sas.1) &&
-            sas.1.1 == nil &&
-            xaAirVOpTag(nth(0, sas)) == "var" &&
-            xaAirVOpTag(nth(1, sas)) == "var")
-        let ra = (bwOk != nil ? xaAirS3TryRw(xaAirVOpArg1(nth(0, sas)), defM, uwM, valtbl) : nil)
-        let rb = ((bwOk != nil && ra != nil) ? xaAirS3TryRw(xaAirVOpArg1(nth(1, sas)), defM, uwM, valtbl) : nil)
+        let r0 = (isSar3 != nil ? xaAirS3TryOp(nth(0, `as`), defM, uwM, valtbl, 2) : nil)
         let baseAcc = (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))
+        let cr = (r0 != nil ? nil : xaAirS3TryCmp(ins, op, ds, `as`, defM, uwM, valtbl, pfx + String(i), taken, baseAcc))
         if (r0 != nil && r0.0 == "copy") {
             let xn = nth(1, r0)
             let nins = xaAirMkInst(
                 ds,
-                "l.copy",
-                [["var", xn]],
+                "l.add",
+                [["var", xn], ["imm-i", 0]],
                 xaAirInstFacts(ins),
                 xaAirInstSrc(ins),
                 xaAirInstAttrs(ins)
@@ -4943,17 +4935,14 @@ private func xaAirS3RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defM: Any?
                 (nins, baseAcc),
                 true
             )
-        } else if (ra != nil && rb != nil) {
-            let ta = (ra.0 == "copy" ? nth(1, ra) : xaAirOptLoopFreshBlk(pfx + String(i), "_a", 0, valtbl, taken))
-            let tk1 = (ra.0 == "copy" ? taken : taken.merging([ta: true]) { _, new in new })
-            let tb = (rb.0 == "copy" ? nth(1, rb) : xaAirOptLoopFreshBlk(pfx + String(i), "_b", 0, valtbl, tk1))
-            let tk2 = (rb.0 == "copy" ? tk1 : tk1.merging([tb: true]) { _, new in new })
-            let a1 = (ra.0 == "copy" ? baseAcc : (xaAirMkInst([[ta, "i64"]], "l.shl", [["var", nth(1, ra)], ["imm-i", nth(2, ra)]], nil, nil, nil), baseAcc))
-            let a2 = (rb.0 == "copy" ? a1 : (xaAirMkInst([[tb, "i64"]], "l.shl", [["var", nth(1, rb)], ["imm-i", nth(2, rb)]], nil, nil, nil), a1))
+        } else if (r0 != nil && r0.0 == "bw") {
+            let ipfx = pfx + String(i)
+            let ea = xaAirS3EmitR(nth(2, r0), ipfx + "a", valtbl, taken, baseAcc)
+            let eb = xaAirS3EmitR(nth(3, r0), ipfx + "b", valtbl, nth(2, ea), nth(1, ea))
             let nins = xaAirMkInst(
                 ds,
-                sop,
-                [["var", ta], ["var", tb]],
+                nth(1, r0),
+                [nth(0, ea), nth(0, eb)],
                 xaAirInstFacts(ins),
                 xaAirInstSrc(ins),
                 xaAirInstAttrs(ins)
@@ -4967,18 +4956,19 @@ private func xaAirS3RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defM: Any?
                 valtbl,
                 pfx,
                 subM,
-                tk2,
-                (nins, a2),
+                nth(2, eb),
+                (nins, nth(1, eb)),
                 true
             )
+        } else if cr != nil {
+            return xaAirS3RwInsts(insts, i + 1, n, defM, uwM, valtbl, pfx, subM, nth(1, cr), nth(0, cr), true)
         } else {
-            let nw = (one != nil ? xaAirS3InstUw(op, `as`, uwM, valtbl) : 64)
             return xaAirS3RwInsts(
                 insts,
                 i + 1,
                 n,
-                (one != nil ? defM.merging([d0: ins]) { _, new in new } : defM),
-                ((one != nil && nw < 64) ? uwM.merging([d0: nw]) { _, new in new } : uwM),
+                defM,
+                uwM,
                 valtbl,
                 pfx,
                 subM,
@@ -4998,9 +4988,9 @@ private func xaAirS3RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defM: Any?
     }
 }
 
-private func xaAirS3RwBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl: Any?, _ taken: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaAirS3RwBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: Any?, _ uwM: Any?, _ valtbl: Any?, _ taken: Any?, _ subM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if b >= nb {
-        return ((chg != nil ? xaAirListToVec(reverse(acc)) : blocks), chg)
+        return [(chg != nil ? xaAirListToVec(reverse(acc)) : blocks), chg, subM]
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
@@ -5008,23 +4998,38 @@ private func xaAirS3RwBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl: A
             insts,
             0,
             Int64(insts.count),
-            [:],
-            [:],
+            defM,
+            uwM,
             valtbl,
             "_s3_" + String(b) + "_",
-            [:],
+            subM,
             taken,
             nil,
             nil
         )
+        let tm0 = xaAirBlkTerm(blk)
+        let sm1 = nth(3, r)
+        let tm1 = ({
+            if (tm0 == nil || Int64(sm1.count) == 0) {
+                return tm0
+            } else {
+                return xaAirMkTerm(
+                    xaAirTermOp(tm0),
+                    xaAirOptSubstOps(xaAirTermArgs(tm0), sm1, nil),
+                    xaAirTermSrc(tm0),
+                    xaAirTermAttrs(tm0)
+                )
+            }
+        }())
+        let bchg = (nth(1, r) != nil || !(tm0 == tm1))
         let nblk = ({
-            if nth(1, r) != nil {
+            if bchg != nil {
                 return xaAirMkBlk(
                     xaAirBlkId(blk),
                     xaAirBlkName(blk),
                     xaAirBlkParams(blk),
                     nth(0, r),
-                    xaAirBlkTerm(blk),
+                    tm1,
                     xaAirBlkAttrs(blk)
                 )
             } else {
@@ -5035,25 +5040,36 @@ private func xaAirS3RwBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl: A
             blocks,
             b + 1,
             nb,
+            defM,
+            uwM,
             valtbl,
             nth(2, r),
+            sm1,
             (nblk, acc),
-            (chg != nil || nth(1, r) != nil)
+            (chg != nil || bchg != nil)
         )
     }
 }
 
-/// Public entry: Bit-exact `(l.sar x 3)` cancellation over `-O2` functions.
-func xaAirOptSar3CancelFn(_ fn: Any?) -> Any? {
+/// Public entry: Bit-exact cross-block `(l.sar x 3)` / `l.cmp (l.shl x 3)` cancel + BCE pair merge + raw IV unbox.
+func xaAirOptSar3CancelFn(_ fn0: Any?) -> Any? {
+    let fn = xaAirOptUnboxSarFn(xaAirOptBcePairFn(fn0))
     if !(xaAirOptLoopEnabledP(fn) != nil) {
         return fn
     } else {
         let blocks = xaAirFnBlocks(fn)
-        let r = xaAirS3RwBlks(blocks, 0, Int64(blocks.count), xaAirFnValtbl(fn), [:], nil, nil)
-        if !(r.1 != nil) {
+        let nb = Int64(blocks.count)
+        let vt = xaAirFnValtbl(fn)
+        let defM = xaAirS3CollectDefs(blocks, 0, nb, [:])
+        let uwM = xaAirS3PropUw(blocks, 3, [:], vt)
+        let r = xaAirS3RwBlks(blocks, 0, nb, defM, uwM, vt, [:], [:], nil, nil)
+        if !(nth(1, r) != nil) {
             return fn
         } else {
-            return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, r.0, xaAirFnBlkidx(fn)))
+            let blks1 = nth(0, r)
+            let sm = nth(2, r)
+            let blks2 = (Int64(sm.count) == 0 ? blks1 : xaAirOptApplySubstBlks(blks1, 0, nb, sm, nil))
+            return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, blks2, xaAirFnBlkidx(fn)))
         }
     }
 }

@@ -3325,13 +3325,18 @@ private fun xaAirPwfPtwTagCparams(ps: Any?, idx: Any?, orig: Any?, cam: Any?, ac
 // Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 // BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 // When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, acc: Any?): Any? {
+fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, wtbl: Any?, acc: Any?): Any? {
     if (fns == null) {
         return reverse(acc)
     } else {
         val fn = fns.first
         val nm = xaAirFnName(fn)
-        val blks = if (!esc.containsKey(nm)) xaAirFnBlocks(fn) else null
+        val wpPin = (wtbl != null &&
+            run {
+                val we = xaSbGetVal(nm, wtbl)
+                (we != null && stringp(we[1]))
+            })
+        val blks = if (esc.containsKey(nm) || wpPin != null) null else xaAirFnBlocks(fn)
         val nb = if (vecp(blks)) blks.size else 0L
         val ok = (nb >= 1L &&
             !(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != null) &&
@@ -3339,14 +3344,14 @@ fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, acc: Any?): Any? {
             !xaAirFnBlkidx(fn).containsKey("ptwc_pre0") &&
             !(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))) != null))
         if (!(ok != null)) {
-            return xaAirPwfPtwApplyCargs(fns.second, esc, cam, Pair(fn, acc))
+            return xaAirPwfPtwApplyCargs(fns.second, esc, cam, wtbl, Pair(fn, acc))
         } else {
             val b0 = blks[0]
             val b0n = xaAirBlkName(b0)
             if (!(xaAirPwfPtwB0ReenteredP(blks, 0L, nb, b0n) != null)) {
                 val pr = xaAirPwfPtwTagCparams(xaAirBlkParams(b0), 0L, nm, cam, null, null)
                 if (!(pr.second != null)) {
-                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, Pair(fn, acc))
+                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, wtbl, Pair(fn, acc))
                 } else {
                     val nb0 = xaAirMkBlk(
                         xaAirBlkId(b0),
@@ -3369,12 +3374,12 @@ fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, acc: Any?): Any? {
                         emptyMap(),
                         xaAirFnAttrs(fn)
                     )
-                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, Pair(xaAirOptRebuildFn(fn1, nblks), acc))
+                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, wtbl, Pair(xaAirOptRebuildFn(fn1, nblks), acc))
                 }
             } else {
                 val cp = xaAirPwfPtwCpreBuild(xaAirBlkParams(b0), 0L, nm, cam, null, null, null, null)
                 if (!(nth(3L, cp) != null)) {
-                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, Pair(fn, acc))
+                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, wtbl, Pair(fn, acc))
                 } else {
                     val pre = xaAirMkBlk(
                         0L,
@@ -3397,7 +3402,7 @@ fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, acc: Any?): Any? {
                         emptyMap(),
                         xaAirFnAttrs(fn)
                     )
-                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, Pair(xaAirOptRebuildFn(fn1, nblks), acc))
+                    return xaAirPwfPtwApplyCargs(fns.second, esc, cam, wtbl, Pair(xaAirOptRebuildFn(fn1, nblks), acc))
                 }
             }
         }
@@ -3535,7 +3540,7 @@ fun xaAirPwfPtwParPrep(hfuncs: Any?, dataKinds: Any?, modData: Any?, flm0: Any?)
         } else {
             val pt = xaAirPwfPtwPart(hfuncs, sel, null, null)
             val ca = xaAirPwfPtwScanCargs(hfuncs, emptyMap(), emptyMap())
-            val pfns = xaAirPwfPtwApplyCargs(pt.first, ca.first, ca.second, null)
+            val pfns = xaAirPwfPtwApplyCargs(pt.first, ca.first, ca.second, xaAirWproofTbl(dataKinds), null)
             val tg = xaAirOptParTagAll(pfns, 0L, null, 0L)
             val pre = run {
                 if (nth(1L, tg) < 16L || nth(2L, tg) < 200L) {

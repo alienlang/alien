@@ -249,6 +249,15 @@ fn xa_be_wasm_diet_gc_hooks(uses_syms: Val, rt_set: Val, compact_p: Val) -> Val 
         ],
         vec![
             sym("routine"),
+            "rt_w1s_pfree_large_alloc",
+            vec![vec![sym("sz"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_alloc", sym("sz")]
+        ],
+        vec![
+            sym("routine"),
             "rt_w1s_ring_leave",
             vec![vec![sym("os"), sym("i64")], vec![sym("oe"), sym("i64")]],
             sym("->"),

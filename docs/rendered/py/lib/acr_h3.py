@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 16 structs | 59 effectful]
+# [Alien pure view (python) | 167 fns, 16 structs | 62 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2055,13 +2055,41 @@ def acr_h3__probe_owner_loop(delay_ms: int, n: int) -> bool:
             case AcrH3__H3QpackCancel(_):
                 return acr_h3__probe_owner_loop(delay_ms, n)
 
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_h3____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
+# Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums.
+# local
+def acr_h3__h3_clamp_ms(ms: int) -> int:
+    if (ms <= 0):
+        return 0
+    elif (ms > 86400000):
+        return 86400000
+    else:
+        return ms
+
+# Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums.
+# local
+def acr_h3__h3_clamp_us(us: int) -> int:
+    if (us > 86400000000):
+        return 86400000000
+    else:
+        return us
+
 # Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
 # every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
 # (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
 # !caps: (!io !actors)
 def acr_h3__h3_qpack_parse_probe(wire: str, delay_ms: int, dl_us: int) -> tuple[res.Result[AcrH3__H3Response, str], int]:
     owner: Pid[AcrH3__H3Ctl] = spawn((lambda : acr_h3__probe_owner_loop(delay_ms, 0)), None)
-    dl = (0 if (dl_us <= 0) else al_wrap((sys_time_ns() + al_wrap((dl_us * 1000)))))
+    dl = (0 if (dl_us <= 0) else al_wrap((sys_time_ns() + al_wrap((acr_h3__h3_clamp_us(dl_us) * 1000)))))
     parsed = acr_h3__parse_message_opt(wire, 0, owner, True, True, dl)
     code = acr_h3__h3parsed_code(parsed)
     pr = acr_h3__parsed_response(parsed, None)
@@ -2846,48 +2874,111 @@ def acr_h3__acr_h3_connect(host: str, port: int, cfg: q.Quicconfig, tmo: int) ->
 def acr_h3__acr_h3_client_with_authority(cl: AcrH3__H3Client, authority: str) -> AcrH3__H3Client:
     return acr_h3__h3client_with_host(cl, authority)
 
-# Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
+# Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+# local
+# !caps: !actors
+def acr_h3__h3_await_pair(ctl: Pid[AcrH3__H3Ctl], tag: int, slice: int, rem: int) -> tuple[int, int]:
+    w = (0 if (rem <= 0) else (rem if (rem < slice) else slice))
+    got = (
+        lambda __xar_msg:
+            (
+                cons(None, cons(0, 0))
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda tg, a, b: cons(True, cons(a, b)))(__xar_m.tag, __xar_m.a, __xar_m.b)
+                            if (isinstance(__xar_m, AcrH3__H3Pair) and (lambda tg, a, b: al_num_eq(tg, tag))(__xar_m.tag, __xar_m.a, __xar_m.b))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if al_truthy(head(got)):
+        return tail(got)
+    elif (al_wrap((rem - w)) <= 0):
+        return cons(0, 0)
+    elif al_truthy(acr_h3____acr_rt_pid_alive(ctl)):
+        return acr_h3__h3_await_pair(ctl, tag, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return cons(0, 0)
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3Pair(tg, a, b) if al_num_eq(tg, tag):
+                    return cons(a, b)
+
+# Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+# local
+# !caps: !actors
+def acr_h3__h3_await_ok(ctl: Pid[AcrH3__H3Ctl], tag: int, slice: int, rem: int) -> int:
+    w = (0 if (rem <= 0) else (rem if (rem < slice) else slice))
+    got = (
+        lambda __xar_msg:
+            (
+                cons(None, -1)
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda tg, v: cons(True, v))(__xar_m.tag, __xar_m.v)
+                            if (isinstance(__xar_m, AcrH3__H3Ok) and (lambda tg, v: al_num_eq(tg, tag))(__xar_m.tag, __xar_m.v))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if al_truthy(head(got)):
+        return tail(got)
+    elif (al_wrap((rem - w)) <= 0):
+        return -1
+    elif al_truthy(acr_h3____acr_rt_pid_alive(ctl)):
+        return acr_h3__h3_await_ok(ctl, tag, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return -1
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
+                    return v
+
+# Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed).
 # !caps: (!io !actors)
 def acr_h3__acr_h3_qpack_stats(cl: AcrH3__H3Client) -> tuple[int, int]:
-    tag = sys_time_ns()
-    send(acr_h3__h3client_ctl(cl), AcrH3__H3QpackStats(self(), tag))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    ctl = acr_h3__h3client_ctl(cl)
+    if (not al_truthy(acr_h3____acr_rt_pid_alive(ctl))):
         return cons(0, 0)
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3Pair(tg, a, b) if al_num_eq(tg, tag):
-                return cons(a, b)
+        tag = sys_time_ns()
+        send(ctl, AcrH3__H3QpackStats(self(), tag))
+        return acr_h3__h3_await_pair(ctl, tag, 25, 5000)
 
-# GOAWAY stream id received from the server, or -1 when none arrived yet.
+# GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed.
 # !caps: (!io !actors)
 def acr_h3__acr_h3_goaway(cl: AcrH3__H3Client) -> int:
-    tag = sys_time_ns()
-    send(acr_h3__h3client_ctl(cl), AcrH3__H3Query(self(), tag))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    ctl = acr_h3__h3client_ctl(cl)
+    if (not al_truthy(acr_h3____acr_rt_pid_alive(ctl))):
         return -1
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
-                return v
+        tag = sys_time_ns()
+        send(ctl, AcrH3__H3Query(self(), tag))
+        return acr_h3__h3_await_ok(ctl, tag, 25, 5000)
 
 # Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
-# once it noticed the connection is gone, -1 when the helper does not answer.
+# once it noticed the connection is gone, -1 when the helper does not answer or is closed.
 # !caps: (!io !actors)
 def acr_h3__acr_h3_client_polling(cl: AcrH3__H3Client) -> int:
-    tag = sys_time_ns()
-    send(acr_h3__h3client_ctl(cl), AcrH3__H3Polling(self(), tag))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    ctl = acr_h3__h3client_ctl(cl)
+    if (not al_truthy(acr_h3____acr_rt_pid_alive(ctl))):
         return -1
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
-                return v
+        tag = sys_time_ns()
+        send(ctl, AcrH3__H3Polling(self(), tag))
+        return acr_h3__h3_await_ok(ctl, tag, 25, 5000)
 
 # Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
 # stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
@@ -2926,14 +3017,15 @@ def acr_h3__acr_h3_request_cap_result(cl: AcrH3__H3Client, method: str, path: st
         if (headers is None)
         else append(base, acr_h3__user_headers(acr_h3__lower_headers(headers, None), None), tail_2)
     )
-    deadline = al_wrap((sys_time_ns() + al_wrap((tmo * 1000000))))
+    tmo_c = acr_h3__h3_clamp_ms(tmo)
+    deadline = al_wrap((sys_time_ns() + al_wrap((tmo_c * 1000000))))
     sc0 = acr_h3__make_h3scan(-1, 0, 0, "", acr_h3__ignorable_frame_limit(), 0, 0)
     if (not al_truthy(qon)):
         wire = acr_h3__h3_encode_frames(cons(
             AcrH3__H3Headers(acr_h3__qpack_encode_field_section(fields)),
             acr_h3__data_frames(body, 0, None)
         ))
-        r0 = q.quic_stream_rpc(c, wire, tmo)
+        r0 = q.quic_stream_rpc(c, wire, tmo_c)
         if (r0 is None):
             return res.err(sym("transport"))
         else:
@@ -2983,25 +3075,38 @@ def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], 
             None
         return res.err((tag if (not al_eq(tag, sym("ok"))) else (sym("timeout") if (code < 0) else sym("invalid-response"))))
 
-# Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
+# Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC.
 # !caps: (!io !actors)
 def acr_h3__acr_h3_close(cl: AcrH3__H3Client) -> bool:
     c = acr_h3__h3client_conn(cl)
-    tag = sys_time_ns()
-    q.quic_stream_send(
-        c,
-        acr_h3__h3client_ctl_sid(cl),
-        acr_h3__h3_encode_frame(AcrH3__H3Goaway(0)),
-        None
-    )
-    send(acr_h3__h3client_ctl(cl), AcrH3__H3Stop(self(), tag))
-    __xar_msg = recv_timeout(2000)  # recv-match
-    if __xar_msg is None:
-        None
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3Ok(tg, _) if al_num_eq(tg, tag):
-                True
+    ctl = acr_h3__h3client_ctl(cl)
+    if al_truthy(acr_h3____acr_rt_pid_alive(ctl)):
+        tag = sys_time_ns()
+        q.quic_stream_send(
+            c,
+            acr_h3__h3client_ctl_sid(cl),
+            acr_h3__h3_encode_frame(AcrH3__H3Goaway(0)),
+            None
+        )
+        monitor(ctl)
+        send(ctl, AcrH3__H3Stop(self(), tag))
+        __xar_msg = recv_timeout(2000)  # recv-match
+        if __xar_msg is None:
+            None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3Ok(tg, _) if al_num_eq(tg, tag):
+                    __xar_msg_2 = recv_timeout(2000)  # recv-match
+                    if __xar_msg_2 is None:
+                        None
+                    else:
+                        __xar_m_2 = __xar_msg_2[1]
+                        match __xar_m_2:
+                            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, ctl)):
+                                True
+                    True
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, ctl)):
+                    True
     return q.quic_close(c, 256, "client done")
 

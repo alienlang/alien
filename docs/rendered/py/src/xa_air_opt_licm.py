@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -765,11 +765,24 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
     )
     vl_p = (
         (
-            (xa_air_opt_licm_vec_len_args_p(args, cx[3]) if al_equal(dty, "i64") else None)
-            if al_equal(op, "l.load")
+            (
+                (
+                    al_bool((not al_truthy(cx[11]))) or
+                    (
+                        al_bool(al_num_eq(xa_list_len(args), 3)) and
+                        (
+                            al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) and
+                            al_equal(xa_air_v_op_arg1(nth(2, args)), 6)
+                        )
+                    )
+                )
+                if al_truthy(xa_air_opt_licm_vec_len_args_p(args, cx[3]))
+                else None
+            )
+            if al_equal(dty, "i64")
             else None
         )
-        if (not al_truthy(cx[11]))
+        if al_equal(op, "l.load")
         else None
     )
     clx_p = (
@@ -1718,51 +1731,39 @@ def xa_air_opt_licm_small_p(bids, bm, nb: int, ni: int):
     else:
         return xa_air_opt_licm_small_p(tail(bids), bm, al_wrap((nb + 1)), al_wrap((ni + al_len(bm.get(head(bids))))))
 
-# The moved list without its optional instructions and every later instruction reading a dropped value.
+# The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 def xa_air_opt_licm_drop_opt(us, opt, dropped, acc):
     if (us is None):
         return reverse(acc)
     else:
         ins = head(us)
         dn = nth(0, head(xa_air_inst_dsts(ins)))
-        drop = (True if (dn in opt) else xa_air_opt_licm_uses_dropped_p(ins, dropped))
-        return xa_air_opt_licm_drop_opt(tail(us), opt, (map_put(dropped, dn, True) if al_truthy(drop) else dropped), (acc if al_truthy(drop) else cons(ins, acc)))
-
-# True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
-# like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
-# local
-def xa_air_opt_licm_cnt_opt_dconst(us, opt, acc: int) -> int:
-    if (us is None):
-        return acc
-    else:
-        ins = head(us)
-        ds = xa_air_inst_dsts(ins)
-        dn = (nth(0, head(ds)) if pairp(ds) else None)
-        return xa_air_opt_licm_cnt_opt_dconst(tail(us), opt, (
-            al_wrap((acc + 1))
-            if ((not (dn is None)) and (dn in opt) and al_truthy(xa_air_opt_licm_dconst_p(ins)))
-            else acc
-        ))
-
-# Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs.
-# local
-def xa_air_opt_licm_drop_opt_dconst(us, opt, dropped, acc):
-    if (us is None):
-        return reverse(acc)
-    else:
-        ins = head(us)
-        dn = nth(0, head(xa_air_inst_dsts(ins)))
-        drop = al_or(
-            (xa_air_opt_licm_dconst_p(ins) if (dn in opt) else None),
-            lambda: xa_air_opt_licm_uses_dropped_p(ins, dropped)
+        slen_p = (
+            (
+                lambda as_:
+                    (
+                        al_bool(al_num_eq(xa_list_len(as_), 3)) and
+                        (
+                            al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i")) and
+                            al_equal(xa_air_v_op_arg1(nth(2, as_)), 6)
+                        )
+                    )
+            )(xa_air_inst_args(ins))
+            if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.load")
+            else None
         )
-        return xa_air_opt_licm_drop_opt_dconst(tail(us), opt, (map_put(dropped, dn, True) if al_truthy(drop) else dropped), (acc if al_truthy(drop) else cons(ins, acc)))
+        drop = (
+            True
+            if ((dn in opt) and (not al_truthy(slen_p)))
+            else xa_air_opt_licm_uses_dropped_p(ins, dropped)
+        )
+        return xa_air_opt_licm_drop_opt(tail(us), opt, (map_put(dropped, dn, True) if al_truthy(drop) else dropped), (acc if al_truthy(drop) else cons(ins, acc)))
 
 # Measuring half of xa-air-opt-licm-budget for a small loop.
 def xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx):
     us0 = (
         xa_air_opt_licm_drop_opt_dconst(us, opt, {}, None)
-        if (al_truthy(cx[5]) and (xa_air_opt_licm_cnt_opt_dconst(us, opt, 0) > 2))
+        if (al_truthy(cx[5]) and (xa_air_opt_licm_cnt_opt_dconst(us, opt, {}) > 2))
         else us
     )
     valtbl = cx[3]
