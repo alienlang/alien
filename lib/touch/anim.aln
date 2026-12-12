@@ -337,7 +337,8 @@
           (hi (decayconfig-max-bound cfg)))
       (cond
         ((decaystate-settled st) st)
-        ((or (not (f-finite? pos)) (not (f-finite? vel)) (not (decay-cfg-valid? cfg)))
+        ((or (not (f-finite? pos)) (not (f-finite? vel)) (not (decay-cfg-valid? cfg))
+             (and (decaystate-in-bounce st) (not (f-finite? (decaystate-target st)))))
          (let ((sp (if (f-finite? pos) pos 0.0)))
            (make-decaystate sp 0.0 sp nil t sp)))
         ((decaystate-in-bounce st)

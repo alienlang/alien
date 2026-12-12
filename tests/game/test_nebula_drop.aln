@@ -104,6 +104,8 @@
                  ((not (fx= (nd/nd-state-active-orbs st-r) (nd/nd-state-active-orbs st6))) 9)
                  ((not (gcore/ag-bytes-eq? (nd/nd-snapshot st-r) snap)) 10)
                  (t
-                  (let ((c-rc (check-corrupt-saves snap)))
+                  (let* ((bad-sc (gcore/ag-encode-agst (nd/nd-schema-hash) 0 2147483648 0 0 0 0 (nd/nd-fixed-dt-us) 0 ""
+                                                       (gcore/ag-agst-body snap)))
+                         (c-rc (if (not (r/err-p (nd/nd-restore bad-sc))) 11 (check-corrupt-saves snap))))
                     (if (not (fx= c-rc 0)) c-rc
                       (check-high-grav-snap (nd/nd-init 1337 360 640) ov-hi 0 400))))))))))))))
