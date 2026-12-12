@@ -354,7 +354,17 @@
         (chk "O(1) stack on 15,000-row PNG Up predictor"
              (match (pf/png-unpredict (rep (cat (bytes-byte 2) (bytes-byte 1)) 15000) 1 1 8 100000)
                ((r/Ok out) (and (fx= (len out) 15000) (fx= (byte out 0) 1) (fx= (byte out 14999) 152)))
-               (_ nil)))))
+               (_ nil)))
+        (chk "O(1) stack on 1000-deep PDF dict parse+serialize"
+             (let* ((s (cat (rep "<</A " 1000) "1" (rep ">>" 1000)))
+                    (lim (po/limits-with-max-depth (po/default-limits) 1200)))
+               (bind ((o po/Obj) (q i64)) (po/parse-value s 0 (len s) 0 lim)
+                 (and (fx= q (len s)) (not (po/err? o)) (fx= (len (po/serialize o)) 9001)))))
+        (chk "O(1) stack on 1000-deep PDF array parse+serialize"
+             (let* ((s (cat (rep "[" 1000) "1" (rep "]" 1000)))
+                    (lim (po/limits-with-max-depth (po/default-limits) 1200)))
+               (bind ((o po/Obj) (q i64)) (po/parse-value s 0 (len s) 0 lim)
+                 (and (fx= q (len s)) (not (po/err? o)) (fx= (len (po/serialize o)) 2001)))))))
 
 ;; Entry point: every check must pass.
 (def main () -> str
