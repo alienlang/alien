@@ -152,9 +152,17 @@
                                       "DWARF-unit: xa-dws-peep preserves align32 + entry label + xdbg marker" (at dws-al 1))
                                   (ck (and (fx= (at ls 0) 0)
                                            (s/contains (at ls 1) "(\"four-lane-mix\"")
-                                           (s/contains (at ls 1) "(a64 8 0 0 0 0 48 8)")
-                                           (s/contains (at ls 1) "(\"hot-cold-join\" (x64 1 7 0 0 2 16 710) (a64 0 0 0 0 0 0 10))"))
-                                      "RA-stats: four-lane-mix (a64 0 loop-movs/spills) and hot-cold-join (0 spills) hold" (at ls 1))))))))))
+                                           (s/contains (at ls 1) "(a64 0 0 0 0 0 48 0)")
+                                           (s/contains (at ls 1) "(\"hot-cold-join\" (x64 1 8 0 0 2 16 810) (a64 0 0 0 0 0 0 10))")
+                                           (s/contains (at ls 1) "(\"csp-vec-loop\" (x64 0 10 0 0 3 72 1020) (a64 0 0 0 0 0 80 0))"))
+                                      "RA-stats: four-lane-mix (a64 0 loop-movs/spills), hot-cold-join & csp-vec-loop hold" (at ls 1))))))))))
+
+;; Direct RA unit tests for fused-b1 zeroing, pwf_ ordering, x86-64 const decay, and 32x/0.25x eviction bounds.
+(def- check-ra-extra-units ((comp str)) -> i64 (!io !exec)
+  (let ((st (sh/exec-cmd (list comp "--call" "xa-air-ra-weight-evict-selftest") "")))
+    (ck (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "(t t t t t t t t t)"))
+        "RA-unit: fused-b1 zero, pwf_ order, x64 l.add const decay, and 32x/0.25x eviction bounds hold"
+        (at st 1))))
 
 ;; Verifies AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
 (def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
@@ -209,7 +217,7 @@
                                 (ck (fx= (at ia 0) 0) "standalone alien-ir-verify aarch64 --file" (cat (at ia 1) (at ia 2)))))
                          (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0))))
            (f3 (fx+ f2 (check-a64 alien comp src-p dir want)))
-           (f4 (fx+ f3 (check-ra-units comp alien src-p dir))))
+           (f4 (fx+ (fx+ f3 (check-ra-units comp alien src-p dir)) (check-ra-extra-units comp))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f4 0)
         (progn (print "[OK] ra_coalesce_loop_spills_test: ALL PASSED") 0)

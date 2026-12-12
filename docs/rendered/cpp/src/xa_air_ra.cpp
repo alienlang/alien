@@ -563,10 +563,6 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
-inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
-  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
-  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
-}
 
 /// List of physical register names for target register descriptors and ABI pools.
 using XaAirRaRegList = std::vector<std::string>;
@@ -5999,7 +5995,6 @@ template <typename A = AlVal>
 }
 
 /// Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-// local
 [[nodiscard]] AlVal xa_air_ra_lx_refill_occ(auto ivs, auto loc_map, auto idx_m, auto occ) {
   if (al_is_null(ivs)) {
     return occ;
@@ -6116,13 +6111,17 @@ template <typename A = AlVal>
   }
 }
 
-/// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-/// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+/// Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+/// intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 [[nodiscard]] AlVal xa_air_ra_lx_refill_spills(auto sorted_ivs, auto cx, auto st) {
   const auto spills = al_at_c<2>(st);
   const auto wm = al_at_c<3>(st);
   if (al_is_null(spills) || al_is_vec(wm)) {
-    return st;
+    if (al_len(cx) > int64_t{16}) {
+      return xa_air_ra_lx_recoal_only(sorted_ivs, cx, st);
+    } else {
+      return st;
+    }
   } else {
     const auto n = al_len(al_at_c<4>(cx));
     const auto occ = xa_air_ra_lx_refill_occ(
@@ -6131,13 +6130,17 @@ template <typename A = AlVal>
       al_at_c<5>(cx),
       xa_air_list_to_vec(xa_air_ra_lx_nils(n, nullptr))
     );
-    const auto res = xa_air_ra_lx_refill_loop(
+    const auto hk = xa_air_ra_lx_refill_split(
       xa_air_ra_lx_refill_tag(spills, wm, nullptr),
-      cx,
-      al_at_c<0>(st),
-      occ,
-      al_at_c<4>(st),
+      int64_t{256},
       nullptr
+    );
+    const auto res0 = xa_air_ra_lx_refill_loop(al_head(hk), cx, al_at_c<0>(st), occ, al_at_c<4>(st), nullptr);
+    const auto res = al_list(
+      al_nth(int64_t{0}, res0),
+      xa_air_ra_lx_refill_rest(al_tail(hk), al_nth(int64_t{1}, res0)),
+      al_nth(int64_t{2}, res0),
+      al_nth(int64_t{3}, res0)
     );
     const auto lm1 = xa_air_ra_lx_recoal_loop(
       sorted_ivs,
@@ -6635,46 +6638,8 @@ template <typename A = AlVal>
   }
 }
 
-/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-// !unique: wm: !i64-vec, -> !i64-vec
-[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_depri_pwf(auto vregs, int64_t i, int64_t n, std::vector<int64_t> wm) {
-  if (i >= n) {
-    return wm;
-  } else {
-    const auto vr = al_vec_ref(vregs, i);
-    const auto vid = al_at_c<0>(vr);
-    const auto nm = al_at_c<1>(vr);
-    return xa_air_ra_wv_depri_pwf(
-      vregs,
-      al_fx_add(i, int64_t{1}),
-      n,
-      [&]() -> AlVal {
-        if (al_is_str(nm) &&
-          (al_len(nm) >= int64_t{4}) &&
-          al_string_eq_at(nm, int64_t{0}, "pwf_") &&
-          al_is_int(vid) &&
-          (vid >= int64_t{0}) &&
-          (vid < al_len(wm))) {
-          const auto cur = al_vec_ref(wm, vid);
-          return al_vec_set(wm, vid, [&]() -> AlVal {
-            if (cur > int64_t{8}) {
-              return al_shr(cur, int64_t{3});
-            } else if (cur > int64_t{0}) {
-              return int64_t{1};
-            } else {
-              return int64_t{0};
-            }
-          }());
-        } else {
-          return wm;
-        }
-      }()
-    );
-  }
-}
-
 /// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 [[nodiscard]] int64_t xa_air_ra_evict_one_w(auto ent, int64_t s, int64_t hot_end, int64_t iv_len, int64_t iv_d, int64_t iv_w, auto weight_m) {
   const auto other = al_tail(al_tail(ent));
   const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
@@ -6683,11 +6648,161 @@ template <typename A = AlVal>
   if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
     return ow;
   } else if ((w <= al_fx_mul(iv_w, int64_t{2})) &&
-    (olen > iv_len) &&
-    (al_fx_mul(ow, int64_t{2}) < iv_d)) {
+    (olen >= al_fx_mul(iv_len, int64_t{32})) &&
+    (al_fx_mul(ow, int64_t{4}) < iv_d)) {
     return ow;
   } else {
     return int64_t{-1};
   }
+}
+
+/// Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+[[nodiscard]] AlVal xa_air_ra_weight_evict_selftest() {
+  const auto m0 = std::vector<AlVal>{
+    std::vector<AlVal>{
+      "l.add",
+      nullptr,
+      al_list(std::vector<AlVal>{al_sym("def"), int64_t{0}, al_sym("any")}),
+      nullptr,
+      int64_t{0},
+    },
+    std::vector<AlVal>{
+      "l.ult",
+      al_list(std::vector<AlVal>{al_sym("use"), int64_t{0}, al_sym("any")}),
+      al_list(std::vector<AlVal>{al_sym("def"), int64_t{1}, al_sym("any")}),
+      nullptr,
+      int64_t{0},
+    },
+    std::vector<AlVal>{
+      "br",
+      al_list(std::vector<AlVal>{al_sym("use"), int64_t{1}, al_sym("any")}),
+      nullptr,
+      nullptr,
+      int64_t{0},
+    },
+  };
+  const auto m1 = std::vector<AlVal>{
+    std::vector<AlVal>{
+      "l.add",
+      al_list(
+        std::vector<AlVal>{al_sym("use"), int64_t{0}, al_sym("any")},
+        std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")}
+      ),
+      al_list(std::vector<AlVal>{al_sym("def"), int64_t{3}, al_sym("any")}),
+      nullptr,
+      int64_t{0},
+    },
+  };
+  const auto m2 = std::vector<AlVal>{
+    std::vector<AlVal>{
+      "l.add",
+      al_list(
+        std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")},
+        std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")},
+        std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")},
+        std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")}
+      ),
+      nullptr,
+      nullptr,
+      int64_t{0},
+    },
+    std::vector<AlVal>{
+      "l.eq",
+      al_list(std::vector<AlVal>{al_sym("use"), int64_t{0}, al_sym("any")}),
+      al_list(std::vector<AlVal>{al_sym("def"), int64_t{2}, al_sym("any")}),
+      nullptr,
+      int64_t{0},
+    },
+    std::vector<AlVal>{
+      "br",
+      al_list(std::vector<AlVal>{al_sym("use"), int64_t{2}, al_sym("any")}),
+      nullptr,
+      nullptr,
+      int64_t{0},
+    },
+  };
+  const auto blks = std::vector<AlVal>{
+    std::vector<AlVal>{
+      int64_t{0},
+      "e",
+      nullptr,
+      nullptr,
+      m0,
+      al_list(int64_t{1}),
+      nullptr,
+      nullptr,
+    },
+    std::vector<AlVal>{
+      int64_t{1},
+      "l",
+      nullptr,
+      nullptr,
+      m1,
+      al_list(int64_t{1}, int64_t{2}),
+      nullptr,
+      nullptr,
+    },
+    std::vector<AlVal>{int64_t{2}, "x", nullptr, nullptr, m2, nullptr, nullptr, nullptr},
+  };
+  const auto vrs = std::vector<AlVal>{
+    std::vector<AlVal>{int64_t{0}, "c0", "i64"},
+    std::vector<AlVal>{int64_t{1}, "b0", "b1"},
+    std::vector<AlVal>{int64_t{2}, "pwf_0", "b1"},
+    std::vector<AlVal>{int64_t{3}, "t", "i64"},
+  };
+  const auto wx = xa_air_ra_compute_weights_tgt(
+    al_list(int64_t{0}, int64_t{1}, int64_t{2}),
+    blks,
+    vrs,
+    std::vector<AlVal>{al_sym("ra-target"), "x86-64"}
+  );
+  const auto wa = xa_air_ra_compute_weights(al_list(int64_t{0}, int64_t{1}, int64_t{2}), blks, vrs);
+  const auto wm300 = al_put(AlMap{}, int64_t{0}, int64_t{300});
+  const auto wm500 = al_put(AlMap{}, int64_t{0}, int64_t{500});
+  const auto e200 = al_cons(int64_t{209}, al_cons(al_list(al_cons(int64_t{10}, int64_t{209})), std::vector<AlVal>{int64_t{0}, "i64", int64_t{10}, int64_t{209}}));
+  const auto e400 = al_cons(int64_t{409}, al_cons(al_list(al_cons(int64_t{10}, int64_t{409})), std::vector<AlVal>{int64_t{0}, "i64", int64_t{10}, int64_t{409}}));
+  return al_list(
+    (al_at_c<0>(wx) == int64_t{8}),
+    (al_at_c<0>(wa) == int64_t{130}),
+    (al_at_c<1>(wx) == int64_t{0}),
+    (al_at_c<1>(wa) == int64_t{0}),
+    (al_at_c<2>(wx) == int64_t{20}),
+    (xa_air_ra_evict_one_w(
+      e200,
+      int64_t{10},
+      int64_t{500},
+      int64_t{10},
+      int64_t{7876},
+      int64_t{200},
+      wm300
+    ) == int64_t{-1}),
+    (xa_air_ra_evict_one_w(
+      e400,
+      int64_t{10},
+      int64_t{500},
+      int64_t{10},
+      int64_t{7876},
+      int64_t{200},
+      wm300
+    ) == int64_t{738}),
+    (xa_air_ra_evict_one_w(
+      e400,
+      int64_t{10},
+      int64_t{500},
+      int64_t{10},
+      int64_t{7876},
+      int64_t{200},
+      wm500
+    ) == int64_t{-1}),
+    (xa_air_ra_evict_one_w(
+      e400,
+      int64_t{10},
+      int64_t{500},
+      int64_t{10},
+      int64_t{2000},
+      int64_t{200},
+      wm300
+    ) == int64_t{-1})
+  );
 }
 

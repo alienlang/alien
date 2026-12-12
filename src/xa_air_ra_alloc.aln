@@ -933,7 +933,7 @@
         (xa-air-ra-wv-opnds (vec-ref mi 2) bw (xa-air-ra-wv-opnds (vec-ref mi 1) bw wm))))))
 
 ;; Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
-(def- xa-air-ra-wv-blks (ord blks dv (wm !i64-vec)) -> !i64-vec
+(def xa-air-ra-wv-blks (ord blks dv (wm !i64-vec)) -> !i64-vec
   (if (null ord)
     wm
     (let* ((bid (car ord))
@@ -957,11 +957,18 @@
 
 ;; Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 (def xa-air-ra-compute-weights (order blks vregs)
-  (let ((dv (xa-air-ra-loop-depths order blks))
-        (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
-    (if (fx< n 0)
-      (xa-air-ra-w-blks order blks dv (map))
-      (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs) (xa-air-ra-wv-blks order blks dv (i64-vec-make n 0))))))
+  (xa-air-ra-compute-weights-impl order blks vregs nil))
+;; Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
+(def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl order blks vregs target))
+;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+(def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
+  (if (fx>= i n) wm
+    (let* ((vr (vec-ref vregs i)) (vid (vec-ref vr 0)) (nm (vec-ref vr 1)))
+      (xa-air-ra-wv-depri-pwf vregs (fx+ i 1) n
+        (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
+                 (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
+          (let ((cur (i64-vec-ref wm vid))) (i64-vec-set wm vid (if (fx> cur 8) (fxshr cur 3) (if (fx> cur 0) 1 0))))
+          wm)))))
 
 ;; Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
 ;; table is active.
@@ -1383,7 +1390,7 @@
                 (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs cx loc-map active spills wst used pm))
                (t
                 (let* ((wm (if (vecp wst)
-                             (xa-air-ra-compute-weights (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil))
+                             (xa-air-ra-compute-weights-tgt (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0))
                              wst))
                        (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                        (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
@@ -1450,7 +1457,7 @@
                (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs cx loc-map active spills wst used pm))
               (t
                (let* ((wm (if (vecp wst)
-                            (xa-air-ra-compute-weights (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil))
+                            (xa-air-ra-compute-weights-tgt (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0))
                             wst))
                       (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                       (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
@@ -2829,7 +2836,7 @@
              (nv (vec-len vregs))
              (cap-ok (and (fx> ns 0)
                           (or (fx<= nv (fx* (xa-air-ra-remat-vregs-per-slot) ns))
-                              (and (fx<= nv 520) (fx<= nv (fx* 256 ns))
+                              (and (fx<= nv 2048) (fx<= nv (fx* 1024 ns))
                                    (let* ((bi0 (xa-air-fn-blkidx air-fn))
                                           (bmap (if (and (mapp bi0) (fx= (map-len bi0) nb))
                                                   bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nb (map)))))

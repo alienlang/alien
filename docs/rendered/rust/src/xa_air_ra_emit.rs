@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4750,6 +4750,116 @@ pub fn xa_air_ra_lx_recoal_loop(ivs: Val, cx: Val, loc_map: Val, occ: Val, used:
                 xa_air_ra_lx_recoal_loop(tail(ivs), cx, map_put(loc_map, vid, al_vec_ref(cx[4], r)), occ2, used)
             }
         }
+    }
+}
+
+/// True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+// local
+fn xa_air_ra_fused_cmp_def_p(mi: Val, cv: i64) -> bool {
+    let op = mi[0];
+    let ds = mi[2];
+    if (pairp(ds) && tail(ds).is_none() && (head(ds)[1] == cv)) {
+        (
+            (op == "l.ult") ||
+            (
+                (op == "l.lt") ||
+                (
+                    (op == "l.eq") ||
+                    (
+                        (op == "l.ne") ||
+                        (
+                            (op == "l.gt") ||
+                            (
+                                (op == "l.ge") ||
+                                (
+                                    (op == "l.le") ||
+                                    ((op == "l.ule") || ((op == "l.ugt") || ((op == "l.uge") || (op == "l.fcmp"))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else if (pairp(ds) && pairp(tail(ds)) && (head(tail(ds))[1] == cv)) {
+        (
+            (op == "l.add.ovf") ||
+            ((op == "l.sub.ovf") || ((op == "l.mul.ovf") || ((op == "l.add.c") || (op == "l.sub.c"))))
+        )
+    } else {
+        None
+    }
+}
+
+/// Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_const_insts(minsts: Val, i: i64, n: i64, wm: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        wm
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        let ds = mi[2];
+        let v = if (mi[1].is_none() && pairp(ds) && tail(ds).is_none() && (mi[0] == "l.add")) {
+            head(ds)[1]
+        } else {
+            -1
+        };
+        let c = (if (numberp(v) && (v >= 0) && (v < wm.len())) { al_vec_ref(wm, v) } else { 0 });
+        xa_air_ra_wv_const_insts(minsts, al_wrap((i + 1)), n, (if ((c > 0) && (c <= 450)) { i64_vec_set(wm, v, xa_air_ra_max2(1, (c >> 4))) } else { wm }))
+    }
+}
+
+/// Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+fn xa_air_ra_wv_post_blks(ord: Val, blks: Val, dv: Val, x64_p: Val, wm: Vec<i64>) -> Vec<i64> {
+    if ord.is_none() {
+        wm
+    } else {
+        let bid = head(ord);
+        let blk = al_vec_ref(blks, bid);
+        let ms = blk[4];
+        let nm = ms.len();
+        let bw = xa_air_ra_w_blk_bw(blk, bid, dv);
+        let w1: Vec<i64> = (if al_truthy(&(x64_p)) { xa_air_ra_wv_const_insts(ms, 0, nm, wm) } else { wm }); // !unique
+        let tm = (if (nm >= 2) { al_vec_ref(ms, al_wrap((nm - 1))) } else { None });
+        let tus = (if ((!tm.is_none()) && (tm[0] == "br")) { tm[1] } else { None });
+        let cv = (if (pairp(tus) && tail(tus).is_none()) { head(tus)[1] } else { -1 });
+        let zero_p = if numberp(cv) {
+            if (cv >= 0) {
+                if (cv < w1.len()) {
+                    if (al_vec_ref(w1, cv) == al_wrap((bw * 2))) {
+                        xa_air_ra_fused_cmp_def_p(al_vec_ref(ms, al_wrap((nm - 2))), cv)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_ra_wv_post_blks(tail(ord), blks, dv, x64_p, (if al_truthy(&(zero_p)) { i64_vec_set(w1, cv, 0) } else { w1 }))
+    }
+}
+
+/// Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+pub fn xa_air_ra_compute_weights_impl(order: Val, blks: Val, vregs: Val, target: Val) -> Val {
+    let dv = xa_air_ra_loop_depths(order, blks);
+    let n = (if vecp(vregs) { xa_air_ra_w_dense_len(vregs, 0, vregs.len(), 0) } else { -1 });
+    if (n < 0) {
+        xa_air_ra_w_blks(order, blks, dv, HashMap::new())
+    } else {
+        xa_air_ra_wv_depri_pwf(
+            vregs,
+            0,
+            vregs.len(),
+            xa_air_ra_wv_post_blks(order, blks, dv, ((!target.is_none()) && (xa_air_ra_tgt_name(target) == "x86-64")), xa_air_ra_wv_blks(order, blks, dv, vec![0; (n) as usize]))
+        )
     }
 }
 

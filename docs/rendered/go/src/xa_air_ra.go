@@ -4989,7 +4989,6 @@ func xaAirRaRpoSortHot(ss any, al any, acc any) any {
 }
 
 // Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-// local
 func xaAirRaLxRefillOcc(ivs any, locMap any, idxM any, occ any) any {
 	if (ivs == nil) {
 		return occ
@@ -5115,13 +5114,17 @@ func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem
 	}
 }
 
-// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+// Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+// intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 func xaAirRaLxRefillSpills(sortedIvs any, cx any, st any) any {
 	spills := alVecRef(st, 2)
 	wm := alVecRef(st, 3)
 	if ((spills == nil) || vecp(wm)) {
-		return st
+		if (alLen(cx) > 16) {
+			return xaAirRaLxRecoalOnly(sortedIvs, cx, st)
+		} else {
+			return st
+		}
 	} else {
 		n := alLen(alVecRef(cx, 4))
 		occ := xaAirRaLxRefillOcc(
@@ -5130,14 +5133,9 @@ func xaAirRaLxRefillSpills(sortedIvs any, cx any, st any) any {
 			alVecRef(cx, 5),
 			xaAirListToVec(xaAirRaLxNils(n, nil)),
 		)
-		res := xaAirRaLxRefillLoop(
-			xaAirRaLxRefillTag(spills, wm, nil),
-			cx,
-			alVecRef(st, 0),
-			occ,
-			alVecRef(st, 4),
-			nil,
-		)
+		hk := xaAirRaLxRefillSplit(xaAirRaLxRefillTag(spills, wm, nil), 256, nil)
+		res0 := xaAirRaLxRefillLoop(alHead(hk), cx, alVecRef(st, 0), occ, alVecRef(st, 4), nil)
+		res := []any{nth(0, res0), xaAirRaLxRefillRest(alTail(hk), nth(1, res0)), nth(2, res0), nth(3, res0)}
 		lm1 := xaAirRaLxRecoalLoop(sortedIvs, cx, nth(0, res), nth(3, res), nth(2, res))
 		return []any{lm1, alVecRef(st, 1), nth(1, res), wm, nth(2, res), alVecRef(st, 5)}
 	}
@@ -5587,50 +5585,8 @@ func xaAirRaDensityLen(w int64, rlen int64) int64 {
 	}
 }
 
-// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-// !unique: wm: !i64-vec, -> !i64-vec
-func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
-	if (i >= n) {
-		return wm
-	} else {
-		vr := alVecRef(vregs, i)
-		vid := alVecRef(vr, 0)
-		nm := alVecRef(vr, 1)
-		return xaAirRaWvDepriPwf(
-			vregs,
-			alWrap((i + 1)),
-			n,
-			func() any {
-				if (stringp(nm) &&
-					(alLen(nm) >= 4) &&
-					alTruthy(stringEqAt(nm, 0, "pwf_")) &&
-					numberp(vid) &&
-					(vid >= 0) &&
-					(vid < alLen(wm))) {
-					cur := alVecRef(wm, vid)
-					return i64VecSet(
-						wm,
-						vid,
-						func() any {
-							if (cur > 8) {
-								return alShr(cur, 3)
-							} else if (cur > 0) {
-								return 1
-							} else {
-								return 0
-							}
-						}(),
-					)
-				} else {
-					return wm
-				}
-			}(),
-		)
-	}
-}
-
 // Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 func xaAirRaEvictOneW(ent any, s int64, hotEnd int64, ivLen int64, ivD int64, ivW int64, weightM any) int64 {
 	other := alTail(alTail(ent))
 	w := xaAirRaIvWeight(alVecRef(other, 0), weightM)
@@ -5638,10 +5594,84 @@ func xaAirRaEvictOneW(ent any, s int64, hotEnd int64, ivLen int64, ivD int64, iv
 	ow := xaAirRaDensityLen(w, olen)
 	if ((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD)))) {
 		return ow
-	} else if ((w <= alWrap((ivW * 2))) && (olen > ivLen) && (alWrap((ow * 2)) < ivD)) {
+	} else if ((w <= alWrap((ivW * 2))) && (olen >= alWrap((ivLen * 32))) && (alWrap((ow * 4)) < ivD)) {
 		return ow
 	} else {
 		return -1
+	}
+}
+
+// Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+func xaAirRaWeightEvictSelftest() any {
+	m0 := []any{
+		[]any{"l.add", nil, []any{[]any{alSym("def"), 0, alSym("any")}}, nil, 0},
+		[]any{
+			"l.ult",
+			[]any{[]any{alSym("use"), 0, alSym("any")}},
+			[]any{[]any{alSym("def"), 1, alSym("any")}},
+			nil,
+			0,
+		},
+		[]any{"br", []any{[]any{alSym("use"), 1, alSym("any")}}, nil, nil, 0},
+	}
+	m1 := []any{
+		[]any{
+			"l.add",
+			[]any{[]any{alSym("use"), 0, alSym("any")}, []any{alSym("use"), 2, alSym("any")}},
+			[]any{[]any{alSym("def"), 3, alSym("any")}},
+			nil,
+			0,
+		},
+	}
+	m2 := []any{
+		[]any{
+			"l.add",
+			[]any{
+				[]any{alSym("use"), 2, alSym("any")},
+				[]any{alSym("use"), 2, alSym("any")},
+				[]any{alSym("use"), 2, alSym("any")},
+				[]any{alSym("use"), 2, alSym("any")},
+			},
+			nil,
+			nil,
+			0,
+		},
+		[]any{
+			"l.eq",
+			[]any{[]any{alSym("use"), 0, alSym("any")}},
+			[]any{[]any{alSym("def"), 2, alSym("any")}},
+			nil,
+			0,
+		},
+		[]any{"br", []any{[]any{alSym("use"), 2, alSym("any")}}, nil, nil, 0},
+	}
+	blks := []any{
+		[]any{0, "e", nil, nil, m0, []any{1}, nil, nil},
+		[]any{1, "l", nil, nil, m1, []any{1, 2}, nil, nil},
+		[]any{2, "x", nil, nil, m2, nil, nil, nil},
+	}
+	vrs := []any{
+		[]any{0, "c0", "i64"},
+		[]any{1, "b0", "b1"},
+		[]any{2, "pwf_0", "b1"},
+		[]any{3, "t", "i64"},
+	}
+	wx := xaAirRaComputeWeightsTgt([]any{0, 1, 2}, blks, vrs, []any{alSym("ra-target"), "x86-64"})
+	wa := xaAirRaComputeWeights([]any{0, 1, 2}, blks, vrs)
+	wm300 := alPut(map[any]any{}, 0, 300)
+	wm500 := alPut(map[any]any{}, 0, 500)
+	e200 := alCons(209, alCons([]any{alCons(10, 209)}, []any{0, "i64", 10, 209}))
+	e400 := alCons(409, alCons([]any{alCons(10, 409)}, []any{0, "i64", 10, 409}))
+	return []any{
+		(alVecRef(wx, 0) == 8),
+		(alVecRef(wa, 0) == 130),
+		(alVecRef(wx, 1) == 0),
+		(alVecRef(wa, 1) == 0),
+		(alVecRef(wx, 2) == 20),
+		(xaAirRaEvictOneW(e200, 10, 500, 10, 7876, 200, wm300) == -1),
+		(xaAirRaEvictOneW(e400, 10, 500, 10, 7876, 200, wm300) == 738),
+		(xaAirRaEvictOneW(e400, 10, 500, 10, 7876, 200, wm500) == -1),
+		(xaAirRaEvictOneW(e400, 10, 500, 10, 2000, 200, wm300) == -1),
 	}
 }
 

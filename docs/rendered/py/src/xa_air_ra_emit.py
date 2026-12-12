@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4310,4 +4310,112 @@ def xa_air_ra_lx_recoal_loop(ivs, cx, loc_map, occ, used: int):
                 occ1 = vec_set(occ, cur, xa_air_ra_occ_drop_vid(al_vec_ref(occ, cur), vid, None))
                 occ2 = vec_set(occ1, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ1, r)))
                 return xa_air_ra_lx_recoal_loop(tail(ivs), cx, map_put(loc_map, vid, al_vec_ref(cx[4], r)), occ2, used)
+
+# True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+# local
+def xa_air_ra_fused_cmp_def_p(mi, cv: int) -> bool:
+    op = mi[0]
+    ds = mi[2]
+    if (pairp(ds) and (tail(ds) is None) and al_num_eq(head(ds)[1], cv)):
+        return (
+            al_equal(op, "l.ult") or
+            (
+                al_equal(op, "l.lt") or
+                (
+                    al_equal(op, "l.eq") or
+                    (
+                        al_equal(op, "l.ne") or
+                        (
+                            al_equal(op, "l.gt") or
+                            (
+                                al_equal(op, "l.ge") or
+                                (
+                                    al_equal(op, "l.le") or
+                                    (
+                                        al_equal(op, "l.ule") or
+                                        (al_equal(op, "l.ugt") or (al_equal(op, "l.uge") or al_equal(op, "l.fcmp")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    elif (pairp(ds) and pairp(tail(ds)) and al_num_eq(head(tail(ds))[1], cv)):
+        return (
+            al_equal(op, "l.add.ovf") or
+            (
+                al_equal(op, "l.sub.ovf") or
+                (al_equal(op, "l.mul.ovf") or (al_equal(op, "l.add.c") or al_equal(op, "l.sub.c")))
+            )
+        )
+    else:
+        return None
+
+# Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+# local
+# !unique: wm: !i64-vec, -> !i64-vec
+def xa_air_ra_wv_const_insts(minsts, i: int, n: int, wm: list[int]) -> list[int]:
+    if (i >= n):
+        return wm
+    else:
+        mi = al_vec_ref(minsts, i)
+        ds = mi[2]
+        v = (
+            head(ds)[1]
+            if ((mi[1] is None) and pairp(ds) and (tail(ds) is None) and al_equal(mi[0], "l.add"))
+            else -1
+        )
+        c = (al_vec_ref(wm, v) if (numberp(v) and (v >= 0) and (v < al_len(wm))) else 0)
+        return xa_air_ra_wv_const_insts(minsts, al_wrap((i + 1)), n, (i64_vec_set(wm, v, xa_air_ra_max2(1, (c >> 4))) if ((c > 0) and (c <= 450)) else wm))
+
+# Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+# local
+# !unique: wm: !i64-vec, -> !i64-vec
+def xa_air_ra_wv_post_blks(ord, blks, dv, x64_p, wm: list[int]) -> list[int]:
+    if (ord is None):
+        return wm
+    else:
+        bid = head(ord)
+        blk = al_vec_ref(blks, bid)
+        ms = blk[4]
+        nm = al_len(ms)
+        bw = xa_air_ra_w_blk_bw(blk, bid, dv)
+        w1: list[int] = (xa_air_ra_wv_const_insts(ms, 0, nm, wm) if al_truthy(x64_p) else wm)  # !unique
+        tm = (al_vec_ref(ms, al_wrap((nm - 1))) if (nm >= 2) else None)
+        tus = (tm[1] if ((not (tm is None)) and al_equal(tm[0], "br")) else None)
+        cv = (head(tus)[1] if (pairp(tus) and (tail(tus) is None)) else -1)
+        zero_p = (
+            (
+                (
+                    (
+                        xa_air_ra_fused_cmp_def_p(al_vec_ref(ms, al_wrap((nm - 2))), cv)
+                        if al_num_eq(al_vec_ref(w1, cv), al_wrap((bw * 2)))
+                        else None
+                    )
+                    if (cv < al_len(w1))
+                    else None
+                )
+                if (cv >= 0)
+                else None
+            )
+            if numberp(cv)
+            else None
+        )
+        return xa_air_ra_wv_post_blks(tail(ord), blks, dv, x64_p, (i64_vec_set(w1, cv, 0) if al_truthy(zero_p) else w1))
+
+# Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+def xa_air_ra_compute_weights_impl(order, blks, vregs, target):
+    dv = xa_air_ra_loop_depths(order, blks)
+    n = (xa_air_ra_w_dense_len(vregs, 0, al_len(vregs), 0) if vecp(vregs) else -1)
+    if (n < 0):
+        return xa_air_ra_w_blks(order, blks, dv, {})
+    else:
+        return xa_air_ra_wv_depri_pwf(
+            vregs,
+            0,
+            al_len(vregs),
+            xa_air_ra_wv_post_blks(order, blks, dv, (al_bool((not (target is None))) and al_equal(xa_air_ra_tgt_name(target), "x86-64")), xa_air_ra_wv_blks(order, blks, dv, ([0] * n)))
+        )
 

@@ -4645,7 +4645,7 @@ private fun xaAirRaRpoSortHot(ss: Any?, al: Any?, acc: Any?): Any? {
 }
 
 // Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-private fun xaAirRaLxRefillOcc(ivs: Any?, locMap: Any?, idxM: Any?, occ: Any?): Any? {
+fun xaAirRaLxRefillOcc(ivs: Any?, locMap: Any?, idxM: Any?, occ: Any?): Any? {
     if (ivs == null) {
         return occ
     } else {
@@ -4757,17 +4757,28 @@ private fun xaAirRaLxRefillLoop(pairs: Any?, cx: Any?, locMap: Any?, occ: Any?, 
     }
 }
 
-// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+// Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+// intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 fun xaAirRaLxRefillSpills(sortedIvs: Any?, cx: Any?, st: Any?): Any? {
     val spills = st[2]
     val wm = st[3]
     if (spills == null || vecp(wm)) {
-        return st
+        if (cx.size > 16L) {
+            return xaAirRaLxRecoalOnly(sortedIvs, cx, st)
+        } else {
+            return st
+        }
     } else {
         val n = cx[4].size
         val occ = xaAirRaLxRefillOcc(sortedIvs, st[0], cx[5], xaAirListToVec(xaAirRaLxNils(n, null)))
-        val res = xaAirRaLxRefillLoop(xaAirRaLxRefillTag(spills, wm, null), cx, st[0], occ, st[4], null)
+        val hk = xaAirRaLxRefillSplit(xaAirRaLxRefillTag(spills, wm, null), 256L, null)
+        val res0 = xaAirRaLxRefillLoop(hk.first, cx, st[0], occ, st[4], null)
+        val res = listOf(
+            nth(0L, res0),
+            xaAirRaLxRefillRest(hk.second, nth(1L, res0)),
+            nth(2L, res0),
+            nth(3L, res0)
+        )
         val lm1 = xaAirRaLxRecoalLoop(sortedIvs, cx, nth(0L, res), nth(3L, res), nth(2L, res))
         return listOf(lm1, st[1], nth(1L, res), wm, nth(2L, res), st[5])
     }
@@ -5134,54 +5145,8 @@ fun xaAirRaDensityLen(w: Long, rlen: Long): Long {
     }
 }
 
-// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-// !unique: wm: !i64-vec, -> !i64-vec
-fun xaAirRaWvDepriPwf(vregs: Any?, i: Long, n: Long, wm: LongArray): LongArray {
-    if (i >= n) {
-        return wm
-    } else {
-        val vr = vregs[i.toInt()]
-        val vid = vr[0]
-        val nm = vr[1]
-        return xaAirRaWvDepriPwf(
-            vregs,
-            i + 1L,
-            n,
-            run {
-                if (stringp(nm) &&
-                    nm.size >= 4L &&
-                    (stringEqAt(nm, 0L, "pwf_")) != null &&
-                    numberp(vid) &&
-                    vid >= 0L &&
-                    vid < wm.size) {
-                    val cur = wm[vid.toInt()]
-                    i64VecSet(
-                        wm,
-                        vid,
-                        run {
-                            when {
-                                cur > 8L -> {
-                                    cur shr 3L
-                                }
-                                cur > 0L -> {
-                                    1L
-                                }
-                                else -> {
-                                    0L
-                                }
-                            }
-                        }
-                    )
-                } else {
-                    wm
-                }
-            }
-        )
-    }
-}
-
 // Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 fun xaAirRaEvictOneW(ent: Any?, s: Long, hotEnd: Long, ivLen: Long, ivD: Long, ivW: Long, weightM: Any?): Long {
     val other = ent.second.second
     val w = xaAirRaIvWeight(other[0], weightM)
@@ -5191,12 +5156,74 @@ fun xaAirRaEvictOneW(ent: Any?, s: Long, hotEnd: Long, ivLen: Long, ivD: Long, i
         (w < ivW && (ow < ivD || (olen >= ivLen && ow <= ivD))) -> {
             return ow
         }
-        (w <= (ivW * 2L) && olen > ivLen && (ow * 2L) < ivD) -> {
+        (w <= (ivW * 2L) && olen >= (ivLen * 32L) && (ow * 4L) < ivD) -> {
             return ow
         }
         else -> {
             return -1L
         }
     }
+}
+
+// Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+fun xaAirRaWeightEvictSelftest(): Any? {
+    val m0 = listOf(
+        listOf("l.add", null, listOf(listOf("def", 0L, "any")), null, 0L),
+        listOf("l.ult", listOf(listOf("use", 0L, "any")), listOf(listOf("def", 1L, "any")), null, 0L),
+        listOf("br", listOf(listOf("use", 1L, "any")), null, null, 0L)
+    )
+    val m1 = listOf(
+        listOf(
+            "l.add",
+            listOf(listOf("use", 0L, "any"), listOf("use", 2L, "any")),
+            listOf(listOf("def", 3L, "any")),
+            null,
+            0L
+        )
+    )
+    val m2 = listOf(
+        listOf(
+            "l.add",
+            listOf(
+                listOf("use", 2L, "any"),
+                listOf("use", 2L, "any"),
+                listOf("use", 2L, "any"),
+                listOf("use", 2L, "any")
+            ),
+            null,
+            null,
+            0L
+        ),
+        listOf("l.eq", listOf(listOf("use", 0L, "any")), listOf(listOf("def", 2L, "any")), null, 0L),
+        listOf("br", listOf(listOf("use", 2L, "any")), null, null, 0L)
+    )
+    val blks = listOf(
+        listOf(0L, "e", null, null, m0, listOf(1L), null, null),
+        listOf(1L, "l", null, null, m1, listOf(1L, 2L), null, null),
+        listOf(2L, "x", null, null, m2, null, null, null)
+    )
+    val vrs = listOf(
+        listOf(0L, "c0", "i64"),
+        listOf(1L, "b0", "b1"),
+        listOf(2L, "pwf_0", "b1"),
+        listOf(3L, "t", "i64")
+    )
+    val wx = xaAirRaComputeWeightsTgt(listOf(0L, 1L, 2L), blks, vrs, listOf("ra-target", "x86-64"))
+    val wa = xaAirRaComputeWeights(listOf(0L, 1L, 2L), blks, vrs)
+    val wm300 = (emptyMap() + (0L to 300L))
+    val wm500 = (emptyMap() + (0L to 500L))
+    val e200 = Pair(209L, Pair(listOf(Pair(10L, 209L)), listOf(0L, "i64", 10L, 209L)))
+    val e400 = Pair(409L, Pair(listOf(Pair(10L, 409L)), listOf(0L, "i64", 10L, 409L)))
+    return listOf(
+        wx[0] == 8L,
+        wa[0] == 130L,
+        wx[1] == 0L,
+        wa[1] == 0L,
+        wx[2] == 20L,
+        xaAirRaEvictOneW(e200, 10L, 500L, 10L, 7876L, 200L, wm300) == -1L,
+        xaAirRaEvictOneW(e400, 10L, 500L, 10L, 7876L, 200L, wm300) == 738L,
+        xaAirRaEvictOneW(e400, 10L, 500L, 10L, 7876L, 200L, wm500) == -1L,
+        xaAirRaEvictOneW(e400, 10L, 500L, 10L, 2000L, 200L, wm300) == -1L
+    )
 }
 

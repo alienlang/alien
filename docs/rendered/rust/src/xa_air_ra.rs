@@ -4138,8 +4138,7 @@ fn xa_air_ra_rpo_sort_hot(ss: Val, al: Val, acc: Val) -> Val {
 }
 
 /// Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-// local
-fn xa_air_ra_lx_refill_occ(ivs: Val, loc_map: Val, idx_m: Val, occ: Val) -> Val {
+pub fn xa_air_ra_lx_refill_occ(ivs: Val, loc_map: Val, idx_m: Val, occ: Val) -> Val {
     if ivs.is_none() {
         occ
     } else {
@@ -4228,17 +4227,23 @@ fn xa_air_ra_lx_refill_loop(pairs: Val, cx: Val, loc_map: Val, occ: Val, used: i
     }
 }
 
-/// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-/// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+/// Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+/// intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 pub fn xa_air_ra_lx_refill_spills(sorted_ivs: Val, cx: Val, st: Val) -> Val {
     let spills = st[2];
     let wm = st[3];
     if (spills.is_none() || vecp(wm)) {
-        st
+        if (cx.len() > 16) {
+            xa_air_ra_lx_recoal_only(sorted_ivs, cx, st)
+        } else {
+            st
+        }
     } else {
         let n = cx[4].len();
         let occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)));
-        let res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None);
+        let hk = xa_air_ra_lx_refill_split(xa_air_ra_lx_refill_tag(spills, wm, None), 256, None);
+        let res0 = xa_air_ra_lx_refill_loop(head(hk), cx, st[0], occ, st[4], None);
+        let res = vec![nth(0, res0), xa_air_ra_lx_refill_rest(tail(hk), nth(1, res0)), nth(2, res0), nth(3, res0)];
         let lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, nth(0, res), nth(3, res), nth(2, res));
         vec![lm1, st[1], nth(1, res), wm, nth(2, res), st[5]]
     }
@@ -4608,33 +4613,8 @@ pub fn xa_air_ra_density_len(w: i64, rlen: i64) -> i64 {
     }
 }
 
-/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-// !unique: wm: !i64-vec, -> !i64-vec
-pub fn xa_air_ra_wv_depri_pwf(vregs: Val, i: i64, n: i64, wm: Vec<i64>) -> Vec<i64> {
-    if (i >= n) {
-        wm
-    } else {
-        let vr = al_vec_ref(vregs, i);
-        let vid = vr[0];
-        let nm = vr[1];
-        xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, if (stringp(nm) &&
-                (nm.len() >= 4) &&
-                al_truthy(&(string_eq_at(nm, 0, "pwf_"))) &&
-                numberp(vid) &&
-                (vid >= 0) &&
-                (vid < wm.len())) {
-            {
-                let cur = al_vec_ref(wm, vid);
-                i64_vec_set(wm, vid, (if (cur > 8) { (cur >> 3) } else { (if (cur > 0) { 1 } else { 0 }) }))
-            }
-        } else {
-            wm
-        })
-    }
-}
-
 /// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 pub fn xa_air_ra_evict_one_w(ent: Val, s: i64, hot_end: i64, iv_len: i64, iv_d: i64, iv_w: i64, weight_m: Val) -> i64 {
     let other = tail(tail(ent));
     let w = xa_air_ra_iv_weight(other[0], weight_m);
@@ -4642,10 +4622,67 @@ pub fn xa_air_ra_evict_one_w(ent: Val, s: i64, hot_end: i64, iv_len: i64, iv_d: 
     let ow = xa_air_ra_density_len(w, olen);
     if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
         ow
-    } else if ((w <= al_wrap((iv_w * 2))) && (olen > iv_len) && (al_wrap((ow * 2)) < iv_d)) {
+    } else if ((w <= al_wrap((iv_w * 2))) && (olen >= al_wrap((iv_len * 32))) && (al_wrap((ow * 4)) < iv_d)) {
         ow
     } else {
         -1
     }
+}
+
+/// Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+pub fn xa_air_ra_weight_evict_selftest() -> Val {
+    let m0 = vec![
+        vec!["l.add", None, vec![vec![sym("def"), 0, sym("any")]], None, 0],
+        vec!["l.ult", vec![vec![sym("use"), 0, sym("any")]], vec![vec![sym("def"), 1, sym("any")]], None, 0],
+        vec!["br", vec![vec![sym("use"), 1, sym("any")]], None, None, 0]
+    ];
+    let m1 = vec![
+        vec![
+            "l.add",
+            vec![vec![sym("use"), 0, sym("any")], vec![sym("use"), 2, sym("any")]],
+            vec![vec![sym("def"), 3, sym("any")]],
+            None,
+            0
+        ]
+    ];
+    let m2 = vec![
+        vec![
+            "l.add",
+            vec![
+                vec![sym("use"), 2, sym("any")],
+                vec![sym("use"), 2, sym("any")],
+                vec![sym("use"), 2, sym("any")],
+                vec![sym("use"), 2, sym("any")]
+            ],
+            None,
+            None,
+            0
+        ],
+        vec!["l.eq", vec![vec![sym("use"), 0, sym("any")]], vec![vec![sym("def"), 2, sym("any")]], None, 0],
+        vec!["br", vec![vec![sym("use"), 2, sym("any")]], None, None, 0]
+    ];
+    let blks = vec![
+        vec![0, "e", None, None, m0, vec![1], None, None],
+        vec![1, "l", None, None, m1, vec![1, 2], None, None],
+        vec![2, "x", None, None, m2, None, None, None]
+    ];
+    let vrs = vec![vec![0, "c0", "i64"], vec![1, "b0", "b1"], vec![2, "pwf_0", "b1"], vec![3, "t", "i64"]];
+    let wx = xa_air_ra_compute_weights_tgt(vec![0, 1, 2], blks, vrs, vec![sym("ra-target"), "x86-64"]);
+    let wa = xa_air_ra_compute_weights(vec![0, 1, 2], blks, vrs);
+    let wm300 = map_put(HashMap::new(), 0, 300);
+    let wm500 = map_put(HashMap::new(), 0, 500);
+    let e200 = cons(209, cons(vec![cons(10, 209)], vec![0, "i64", 10, 209]));
+    let e400 = cons(409, cons(vec![cons(10, 409)], vec![0, "i64", 10, 409]));
+    vec![
+        (wx[0] == 8),
+        (wa[0] == 130),
+        (wx[1] == 0),
+        (wa[1] == 0),
+        (wx[2] == 20),
+        (xa_air_ra_evict_one_w(e200, 10, 500, 10, 7876, 200, wm300) == -1),
+        (xa_air_ra_evict_one_w(e400, 10, 500, 10, 7876, 200, wm300) == 738),
+        (xa_air_ra_evict_one_w(e400, 10, 500, 10, 7876, 200, wm500) == -1),
+        (xa_air_ra_evict_one_w(e400, 10, 500, 10, 2000, 200, wm300) == -1)
+    ]
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -265,6 +265,12 @@ template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -432,6 +438,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
 template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
   if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
     using E = typename C::value_type;
@@ -7119,6 +7126,116 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
+  }
+}
+
+/// True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+// local
+[[nodiscard]] bool xa_air_ra_fused_cmp_def_p(auto mi, int64_t cv) {
+  const auto op = al_at_c<0>(mi);
+  const auto ds = al_at_c<2>(mi);
+  if (al_is_pair(ds) && al_is_null(al_tail(ds)) && (al_at_c<1>(al_head(ds)) == cv)) {
+    return (al_equal(op, "l.ult") ||
+      al_equal(op, "l.lt") ||
+      al_equal(op, "l.eq") ||
+      al_equal(op, "l.ne") ||
+      al_equal(op, "l.gt") ||
+      al_equal(op, "l.ge") ||
+      al_equal(op, "l.le") ||
+      al_equal(op, "l.ule") ||
+      al_equal(op, "l.ugt") ||
+      al_equal(op, "l.uge") ||
+      al_equal(op, "l.fcmp"));
+  } else if (al_is_pair(ds) && al_is_pair(al_tail(ds)) && (al_at_c<1>(al_head(al_tail(ds))) == cv)) {
+    return (al_equal(op, "l.add.ovf") ||
+      al_equal(op, "l.sub.ovf") ||
+      al_equal(op, "l.mul.ovf") ||
+      al_equal(op, "l.add.c") ||
+      al_equal(op, "l.sub.c"));
+  } else {
+    return false;
+  }
+}
+
+/// Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_const_insts(auto minsts, int64_t i, int64_t n, std::vector<int64_t> wm) {
+  if (i >= n) {
+    return wm;
+  } else {
+    const auto mi = al_vec_ref(minsts, i);
+    const auto ds = al_at_c<2>(mi);
+    const auto v = [&]() -> AlVal {
+      if (al_is_null(al_at_c<1>(mi)) &&
+        al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_equal(al_at_c<0>(mi), "l.add")) {
+        return al_at_c<1>(al_head(ds));
+      } else {
+        return int64_t{-1};
+      }
+    }();
+    const auto c = al_if((al_is_int(v) && (v >= int64_t{0}) && (v < al_len(wm))), [&]() { return al_vec_ref(wm, v); }, [&]() { return int64_t{0}; });
+    return xa_air_ra_wv_const_insts(
+      minsts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(((c > int64_t{0}) && (c <= int64_t{450})), [&]() { return al_vec_set(wm, v, xa_air_ra_max2(int64_t{1}, al_shr(c, int64_t{4}))); }, [&]() { return wm; })
+    );
+  }
+}
+
+/// Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_post_blks(auto ord, auto blks, auto dv, auto x64_p, std::vector<int64_t> wm) {
+  if (al_is_null(ord)) {
+    return wm;
+  } else {
+    const auto bid = al_head(ord);
+    const auto blk = al_vec_ref(blks, bid);
+    const auto ms = al_at_c<4>(blk);
+    const auto nm = al_len(ms);
+    const auto bw = xa_air_ra_w_blk_bw(blk, bid, dv);
+    const std::vector<int64_t> w1 = al_if(al_truthy(x64_p), [&]() { return xa_air_ra_wv_const_insts(ms, int64_t{0}, nm, wm); }, [&]() { return wm; }); // !unique
+    const auto tm = al_if((nm >= int64_t{2}), [&]() { return al_vec_ref(ms, al_fx_sub(nm, int64_t{1})); }, [&]() { return nullptr; });
+    const auto tus = al_if(((!al_is_null(tm)) && al_equal(al_at_c<0>(tm), "br")), [&]() { return al_at_c<1>(tm); }, [&]() { return nullptr; });
+    const auto cv = al_if((al_is_pair(tus) && al_is_null(al_tail(tus))), [&]() { return al_at_c<1>(al_head(tus)); }, [&]() { return int64_t{-1}; });
+    const auto zero_p = (al_is_int(cv) &&
+      (cv >= int64_t{0}) &&
+      (cv < al_len(w1)) &&
+      (al_vec_ref(w1, cv) == al_fx_mul(bw, int64_t{2})) &&
+      xa_air_ra_fused_cmp_def_p(al_vec_ref(ms, al_fx_sub(nm, int64_t{2})), cv));
+    return xa_air_ra_wv_post_blks(
+      al_tail(ord),
+      blks,
+      dv,
+      x64_p,
+      al_if(al_truthy(zero_p), [&]() { return al_vec_set(w1, cv, int64_t{0}); }, [&]() { return w1; })
+    );
+  }
+}
+
+/// Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+[[nodiscard]] AlVal xa_air_ra_compute_weights_impl(auto order, auto blks, auto vregs, auto target) {
+  const auto dv = xa_air_ra_loop_depths(order, blks);
+  const auto n = al_if(al_is_vec(vregs), [&]() { return xa_air_ra_w_dense_len(vregs, int64_t{0}, al_len(vregs), int64_t{0}); }, [&]() { return int64_t{-1}; });
+  if (n < int64_t{0}) {
+    return xa_air_ra_w_blks(order, blks, dv, AlMap{});
+  } else {
+    return xa_air_ra_wv_depri_pwf(
+      vregs,
+      int64_t{0},
+      al_len(vregs),
+      xa_air_ra_wv_post_blks(
+        order,
+        blks,
+        dv,
+        ((!al_is_null(target)) && al_equal(xa_air_ra_tgt_name(target), "x86-64")),
+        xa_air_ra_wv_blks(order, blks, dv, al_i64_vec_make(n, int64_t{0}))
+      )
+    );
   }
 }
 

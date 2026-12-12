@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 256 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1418,9 +1418,8 @@ function xaAirRaWvInsts(minsts: unknown, i: unknown, n: unknown, bw: unknown, wm
 }
 
 /** Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand. */
-// local
 /** @unique wm: !i64-vec, -> !i64-vec */
-function xaAirRaWvBlks(ord: unknown, blks: unknown, dv: unknown, wm: bigint[]): bigint[] {
+export function xaAirRaWvBlks(ord: unknown, blks: unknown, dv: unknown, wm: bigint[]): bigint[] {
   if ((ord === null)) {
     return wm;
   } else {
@@ -1455,17 +1454,36 @@ export function xaAirRaWDenseLen(vregs: unknown, i: unknown, n: unknown, hi: unk
 
 /** Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map). */
 export function xaAirRaComputeWeights(order: unknown, blks: unknown, vregs: unknown): unknown {
-  const dv = xaAirRaLoopDepths(order, blks);
-  const n = (vecp(vregs) ? xaAirRaWDenseLen(vregs, 0n, al_len(vregs), 0n) : -1n);
-  if ((n < 0n)) {
-    return xaAirRaWBlks(order, blks, dv, new Map());
+  return xaAirRaComputeWeightsImpl(order, blks, vregs, null);
+}
+
+/** Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64). */
+export function xaAirRaComputeWeightsTgt(order: unknown, blks: unknown, vregs: unknown, target: unknown): unknown {
+  return xaAirRaComputeWeightsImpl(order, blks, vregs, target);
+}
+
+/** Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs. */
+/** @unique wm: !i64-vec, -> !i64-vec */
+export function xaAirRaWvDepriPwf(vregs: unknown, i: bigint, n: bigint, wm: bigint[]): bigint[] {
+  if ((i >= n)) {
+    return wm;
   } else {
-    return xaAirRaWvDepriPwf(
-      vregs,
-      0n,
-      al_len(vregs),
-      xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n))
-    );
+    const vr = al_vec_ref(vregs, i);
+    const vid = al_vec_ref(vr, 0n);
+    const nm = al_vec_ref(vr, 1n);
+    return xaAirRaWvDepriPwf(vregs, al_wrap((i + 1n)), n, (
+      (stringp(nm) &&
+        (al_len(nm) >= 4n) &&
+        al_truthy(stringEqAt(nm, 0n, "pwf_")) &&
+        numberp(vid) &&
+        (vid >= 0n) &&
+        (vid < al_len(wm)))
+        ? (() => {
+          const cur = al_vec_ref(wm, vid);
+          return i64VecSet(wm, vid, ((cur > 8n) ? (cur >> 3n) : ((cur > 0n) ? 1n : 0n)));
+        })()
+        : wm
+    ));
   }
 }
 
@@ -2169,7 +2187,7 @@ function xaAirRaLxStepLiveU(iv: unknown, s: bigint, cands: unknown, cmask: unkno
       } else {
         const wm = (
           vecp(wst)
-            ? xaAirRaComputeWeights(al_vec_ref(wst, 1n), al_vec_ref(wst, 2n), ((al_len(wst) > 3n) ? al_vec_ref(wst, 3n) : null))
+            ? xaAirRaComputeWeightsTgt(al_vec_ref(wst, 1n), al_vec_ref(wst, 2n), ((al_len(wst) > 3n) ? al_vec_ref(wst, 3n) : null), al_vec_ref(cx, 0n))
             : wst
         );
         const ivW = xaAirRaIvWeight(al_vec_ref(iv, 0n), wm);
@@ -2286,7 +2304,7 @@ function xaAirRaLxStepRestU(iv: unknown, s: bigint, rs: unknown, cm: unknown, ca
       } else {
         const wm = (
           vecp(wst)
-            ? xaAirRaComputeWeights(al_vec_ref(wst, 1n), al_vec_ref(wst, 2n), ((al_len(wst) > 3n) ? al_vec_ref(wst, 3n) : null))
+            ? xaAirRaComputeWeightsTgt(al_vec_ref(wst, 1n), al_vec_ref(wst, 2n), ((al_len(wst) > 3n) ? al_vec_ref(wst, 3n) : null), al_vec_ref(cx, 0n))
             : wst
         );
         const ivW = xaAirRaIvWeight(al_vec_ref(iv, 0n), wm);
@@ -4168,9 +4186,9 @@ export function xaAirRaRematFn(airFn: unknown, mfn: unknown, raRes: unknown, tar
           (nv <= al_wrap((xaAirRaRematVregsPerSlot() * ns)))
             ? true
             : (
-              (nv <= 520n)
+              (nv <= 2048n)
                 ? (
-                  (nv <= al_wrap((256n * ns)))
+                  (nv <= al_wrap((1024n * ns)))
                     ? (() => {
                       const bi0 = xaAirFnBlkidx(airFn);
                       const bmap = ((mapp(bi0) && (al_len(bi0) === nb)) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0n, nb, new Map()));

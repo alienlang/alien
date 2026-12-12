@@ -2960,3 +2960,40 @@
             (let* ((occ1 (vec-set occ cur (xa-air-ra-occ-drop-vid (vec-ref occ cur) vid nil)))
                    (occ2 (vec-set occ1 r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ1 r)))))
               (xa-air-ra-lx-recoal-loop (cdr ivs) cx (put loc-map vid (vec-ref (vec-ref cx 4) r)) occ2 used))))))))
+
+;; True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+(def- xa-air-ra-fused-cmp-def-p (mi (cv i64)) -> bool
+  (let ((op (vec-ref mi 0)) (ds (vec-ref mi 2)))
+    (cond
+      ((and (pairp ds) (null (cdr ds)) (fx= (vec-ref (car ds) 1) cv))
+       (or (equal op "l.ult") (equal op "l.lt") (equal op "l.eq") (equal op "l.ne") (equal op "l.gt") (equal op "l.ge")
+           (equal op "l.le") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.fcmp")))
+      ((and (pairp ds) (pairp (cdr ds)) (fx= (vec-ref (car (cdr ds)) 1) cv))
+       (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf") (equal op "l.add.c") (equal op "l.sub.c")))
+      (t nil))))
+;; Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+(def- xa-air-ra-wv-const-insts (minsts (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
+  (if (fx>= i n) wm
+    (let* ((mi (vec-ref minsts i)) (ds (vec-ref mi 2))
+           (v (if (and (null (vec-ref mi 1)) (pairp ds) (null (cdr ds)) (equal (vec-ref mi 0) "l.add")) (vec-ref (car ds) 1) -1))
+           (c (if (and (numberp v) (fx>= v 0) (fx< v (i64-vec-len wm))) (i64-vec-ref wm v) 0)))
+      (xa-air-ra-wv-const-insts minsts (fx+ i 1) n
+        (if (and (fx> c 0) (fx<= c 450)) (i64-vec-set wm v (xa-air-ra-max2 1 (fxshr c 4))) wm)))))
+;; Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+(def- xa-air-ra-wv-post-blks (ord blks dv x64-p (wm !i64-vec)) -> !i64-vec
+  (if (null ord) wm
+    (let* ((bid (car ord)) (blk (vec-ref blks bid)) (ms (vec-ref blk 4)) (nm (vec-len ms)) (bw (xa-air-ra-w-blk-bw blk bid dv))
+           ((w1 !i64-vec) (if x64-p (xa-air-ra-wv-const-insts ms 0 nm wm) wm))
+           (tm (if (fx>= nm 2) (vec-ref ms (fx- nm 1)) nil))
+           (tus (if (and (not (null tm)) (equal (vec-ref tm 0) "br")) (vec-ref tm 1) nil))
+           (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
+           (zero-p (and (numberp cv) (fx>= cv 0) (fx< cv (i64-vec-len w1)) (fx= (i64-vec-ref w1 cv) (fx* bw 2))
+                        (xa-air-ra-fused-cmp-def-p (vec-ref ms (fx- nm 2)) cv))))
+      (xa-air-ra-wv-post-blks (cdr ord) blks dv x64-p (if zero-p (i64-vec-set w1 cv 0) w1)))))
+;; Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+(def xa-air-ra-compute-weights-impl (order blks vregs target)
+  (let ((dv (xa-air-ra-loop-depths order blks)) (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
+    (if (fx< n 0) (xa-air-ra-w-blks order blks dv (map))
+      (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs)
+        (xa-air-ra-wv-post-blks order blks dv (and (not (null target)) (equal (xa-air-ra-tgt-name target) "x86-64"))
+          (xa-air-ra-wv-blks order blks dv (i64-vec-make n 0)))))))

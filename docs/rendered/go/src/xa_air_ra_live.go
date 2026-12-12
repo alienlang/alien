@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5970,6 +5970,37 @@ func xaAirRaLxRelocFixed(fi int64, rs any, s int64, cx any, active any, pm any, 
 				}
 			}
 		}
+	}
+}
+
+// Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+func xaAirRaLxRecoalOnly(sortedIvs any, cx any, st any) any {
+	n := alLen(alVecRef(cx, 4))
+	occ := xaAirRaLxRefillOcc(
+		sortedIvs,
+		alVecRef(st, 0),
+		alVecRef(cx, 5),
+		xaAirListToVec(xaAirRaLxNils(n, nil)),
+	)
+	lm1 := xaAirRaLxRecoalLoop(sortedIvs, cx, alVecRef(st, 0), occ, alVecRef(st, 4))
+	return []any{lm1, alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5)}
+}
+
+// Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`.
+func xaAirRaLxRefillSplit(pairs any, k int64, acc any) any {
+	if ((pairs == nil) || (k <= 0)) {
+		return alCons(reverse(acc), pairs)
+	} else {
+		return xaAirRaLxRefillSplit(alTail(pairs), alWrap((k - 1)), alCons(alHead(pairs), acc))
+	}
+}
+
+// Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
+func xaAirRaLxRefillRest(pairs any, rem any) any {
+	if (pairs == nil) {
+		return rem
+	} else {
+		return xaAirRaLxRefillRest(alTail(pairs), alCons(alTail(alHead(pairs)), rem))
 	}
 }
 

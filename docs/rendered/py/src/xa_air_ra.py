@@ -3643,7 +3643,6 @@ def xa_air_ra_rpo_sort_hot(ss, al, acc):
         return xa_air_ra_rpo_sort_hot(tail(ss), al, xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, None))
 
 # Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-# local
 def xa_air_ra_lx_refill_occ(ivs, loc_map, idx_m, occ):
     if (ivs is None):
         return occ
@@ -3718,17 +3717,22 @@ def xa_air_ra_lx_refill_loop(pairs, cx, loc_map, occ, used: int, rem):
             else:
                 return xa_air_ra_lx_refill_loop(tail(pairs), cx, map_put(loc_map, iv[0], al_vec_ref(cx[4], r)), vec_set(occ, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ, r))), (used | al_wrap((1 << (r & 63)))), rem)
 
-# Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-# fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+# Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+# intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 def xa_air_ra_lx_refill_spills(sorted_ivs, cx, st):
     spills = st[2]
     wm = st[3]
     if ((spills is None) or vecp(wm)):
-        return st
+        if (al_len(cx) > 16):
+            return xa_air_ra_lx_recoal_only(sorted_ivs, cx, st)
+        else:
+            return st
     else:
         n = al_len(cx[4])
         occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)))
-        res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None)
+        hk = xa_air_ra_lx_refill_split(xa_air_ra_lx_refill_tag(spills, wm, None), 256, None)
+        res0 = xa_air_ra_lx_refill_loop(head(hk), cx, st[0], occ, st[4], None)
+        res = [nth(0, res0), xa_air_ra_lx_refill_rest(tail(hk), nth(1, res0)), nth(2, res0), nth(3, res0)]
         lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, nth(0, res), nth(3, res), nth(2, res))
         return [lm1, st[1], nth(1, res), wm, nth(2, res), st[5]]
 
@@ -4050,31 +4054,8 @@ def xa_air_ra_density_len(w: int, rlen: int) -> int:
     else:
         return al_wrap((al_wrap((w * 1024)) // (al_wrap((16 + rlen)) if (rlen > 0) else 16)))
 
-# Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-# !unique: wm: !i64-vec, -> !i64-vec
-def xa_air_ra_wv_depri_pwf(vregs, i: int, n: int, wm: list[int]) -> list[int]:
-    if (i >= n):
-        return wm
-    else:
-        vr = al_vec_ref(vregs, i)
-        vid = vr[0]
-        nm = vr[1]
-        return xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, (
-            (
-                lambda cur:
-                    i64_vec_set(wm, vid, ((cur >> 3) if (cur > 8) else (1 if (cur > 0) else 0)))
-            )(al_vec_ref(wm, vid))
-            if (stringp(nm) and
-                (al_len(nm) >= 4) and
-                al_truthy(string_eq_at(nm, 0, "pwf_")) and
-                numberp(vid) and
-                (vid >= 0) and
-                (vid < al_len(wm)))
-            else wm
-        ))
-
 # Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-# too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+# too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 def xa_air_ra_evict_one_w(ent, s: int, hot_end: int, iv_len: int, iv_d: int, iv_w: int, weight_m) -> int:
     other = tail(tail(ent))
     w = xa_air_ra_iv_weight(other[0], weight_m)
@@ -4082,8 +4063,64 @@ def xa_air_ra_evict_one_w(ent, s: int, hot_end: int, iv_len: int, iv_d: int, iv_
     ow = xa_air_ra_density_len(w, olen)
     if ((w < iv_w) and ((ow < iv_d) or ((olen >= iv_len) and (ow <= iv_d)))):
         return ow
-    elif ((w <= al_wrap((iv_w * 2))) and (olen > iv_len) and (al_wrap((ow * 2)) < iv_d)):
+    elif ((w <= al_wrap((iv_w * 2))) and (olen >= al_wrap((iv_len * 32))) and (al_wrap((ow * 4)) < iv_d)):
         return ow
     else:
         return -1
+
+# Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+def xa_air_ra_weight_evict_selftest():
+    m0 = [
+        ["l.add", None, [[sym("def"), 0, sym("any")]], None, 0],
+        ["l.ult", [[sym("use"), 0, sym("any")]], [[sym("def"), 1, sym("any")]], None, 0],
+        ["br", [[sym("use"), 1, sym("any")]], None, None, 0]
+    ]
+    m1 = [
+        [
+            "l.add",
+            [[sym("use"), 0, sym("any")], [sym("use"), 2, sym("any")]],
+            [[sym("def"), 3, sym("any")]],
+            None,
+            0
+        ]
+    ]
+    m2 = [
+        [
+            "l.add",
+            [
+                [sym("use"), 2, sym("any")],
+                [sym("use"), 2, sym("any")],
+                [sym("use"), 2, sym("any")],
+                [sym("use"), 2, sym("any")]
+            ],
+            None,
+            None,
+            0
+        ],
+        ["l.eq", [[sym("use"), 0, sym("any")]], [[sym("def"), 2, sym("any")]], None, 0],
+        ["br", [[sym("use"), 2, sym("any")]], None, None, 0]
+    ]
+    blks = [
+        [0, "e", None, None, m0, [1], None, None],
+        [1, "l", None, None, m1, [1, 2], None, None],
+        [2, "x", None, None, m2, None, None, None]
+    ]
+    vrs = [[0, "c0", "i64"], [1, "b0", "b1"], [2, "pwf_0", "b1"], [3, "t", "i64"]]
+    wx = xa_air_ra_compute_weights_tgt([0, 1, 2], blks, vrs, [sym("ra-target"), "x86-64"])
+    wa = xa_air_ra_compute_weights([0, 1, 2], blks, vrs)
+    wm300 = map_put({}, 0, 300)
+    wm500 = map_put({}, 0, 500)
+    e200 = cons(209, cons([cons(10, 209)], [0, "i64", 10, 209]))
+    e400 = cons(409, cons([cons(10, 409)], [0, "i64", 10, 409]))
+    return [
+        al_bool(al_num_eq(wx[0], 8)),
+        al_bool(al_num_eq(wa[0], 130)),
+        al_bool(al_num_eq(wx[1], 0)),
+        al_bool(al_num_eq(wa[1], 0)),
+        al_bool(al_num_eq(wx[2], 20)),
+        al_bool(al_num_eq(xa_air_ra_evict_one_w(e200, 10, 500, 10, 7876, 200, wm300), -1)),
+        al_bool(al_num_eq(xa_air_ra_evict_one_w(e400, 10, 500, 10, 7876, 200, wm300), 738)),
+        al_bool(al_num_eq(xa_air_ra_evict_one_w(e400, 10, 500, 10, 7876, 200, wm500), -1)),
+        al_bool(al_num_eq(xa_air_ra_evict_one_w(e400, 10, 500, 10, 2000, 200, wm300), -1))
+    ]
 

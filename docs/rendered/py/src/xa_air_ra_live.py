@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3624,4 +3624,25 @@ def xa_air_ra_lx_reloc_fixed(fi: int, rs, s: int, cx, active, pm, used: int):
                     return [fi, ent, r]
                 else:
                     return None
+
+# Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+def xa_air_ra_lx_recoal_only(sorted_ivs, cx, st):
+    n = al_len(cx[4])
+    occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)))
+    lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, st[0], occ, st[4])
+    return [lm1, st[1], st[2], st[3], st[4], st[5]]
+
+# Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`.
+def xa_air_ra_lx_refill_split(pairs, k: int, acc):
+    if ((pairs is None) or (k <= 0)):
+        return cons(reverse(acc), pairs)
+    else:
+        return xa_air_ra_lx_refill_split(tail(pairs), al_wrap((k - 1)), cons(head(pairs), acc))
+
+# Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
+def xa_air_ra_lx_refill_rest(pairs, rem):
+    if (pairs is None):
+        return rem
+    else:
+        return xa_air_ra_lx_refill_rest(tail(pairs), cons(tail(head(pairs)), rem))
 
