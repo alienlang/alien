@@ -91,7 +91,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#7-data-warehouse-aliendw">7. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
-      • <strong>53/53 #1</strong> across Core, TPC-H, ClickBench &amp; Parquet: 22-query TPC-H in <strong>312.0 ms</strong> vs DuckDB 2.0.1 785.6 ms (<strong>2.52x</strong>), ClickBench 1M in <strong>7.87 ms</strong> (<strong>8.1x</strong> DuckDB), <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
+      • <strong>53/53 #1</strong> across Core, TPC-H, ClickBench &amp; Parquet: 22-query TPC-H in <strong>331.1 ms</strong> vs DuckDB 2.0.1 815.7 ms (<strong>2.46x</strong>), ClickBench 1M in <strong>4.66 ms</strong> (<strong>11.6x</strong> DuckDB), <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -906,11 +906,11 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
 
 - **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
   - **53/53 `#1`** across all four matched CPU suites against **DuckDB 2.0.1**, **Polars 2.2.0**, **DataFusion 55.0.0**, **ClickHouse (`chdb` 4.5.1)**, and **SQLite 3.53.1**
-  - Full 22-query TPC-H SF1 Dynamic AQL (`22/22 #1`) in **312.0 ms** (**2.52x** faster than DuckDB 2.0.1 `785.6 ms`, **3.74x** DataFusion 55.0 `1,166.2 ms`, every query **1.25x-7.55x** faster)
-  - ClickBench 1M (`13/13 #1`) in **0.003-1.59 ms** (**7.87 ms** total, **8.1x** faster than DuckDB 2.0.1 `63.5 ms` and up to **41.2x** faster than best rival)
-  - Core 1M OLAP (`13/13 #1`): **1.30x-8.94x** faster than the best rival on every query (including **7.64x** faster ASOF join than Polars 2.2.0)
-  - Direct-on-disk `io_uring` Parquet 6M pushdown (`5/5 #1`): **0.31 ms** footer meta, **4.07 ms** Q6 on disk (**1.19x** Polars 2.2.0), and **29.51 ms** 6M-row Q1 group-by (**1.06x** DuckDB 2.0.1)
-  - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
+  - Full 22-query TPC-H SF1 Dynamic AQL (`22/22 #1`) in **331.1 ms** (**2.46x** faster than DuckDB 2.0.1 `815.7 ms`, **3.63x** DataFusion 55.0 `1,201.8 ms`, every query **1.11x-7.85x** faster)
+  - ClickBench 1M (`13/13 #1`) in **0.003-1.09 ms** (**4.66 ms** total, **11.6x** faster than DuckDB 2.0.1 `54.3 ms` and up to **22.6x** faster than best rival)
+  - Core 1M OLAP (`13/13 #1`): **1.29x-9.45x** faster than the best rival on every query (including **9.45x** faster ASOF join than Polars 2.2.0)
+  - Direct-on-disk `io_uring` Parquet 6M pushdown (`5/5 #1`): **0.28 ms** footer meta, **3.58 ms** Q6 on disk (**1.17x** Polars 2.2.0), and **25.81 ms** 6M-row Q1 group-by (**1.12x** DuckDB 2.0.1)
+  - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB 1.4.5 without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
   - **150** public (**159** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, and GPU slab/CSR safety
@@ -918,10 +918,10 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
 - **Clean AQL perimeter, `<17 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB
   - **Compact stripped deployment profiles:**
-    - **16.2 KiB** gz (`42.2 KiB` raw) `AlienDW-Lite` Wasm (**>800x** smaller than ~35 MiB DuckDB-Wasm)
+    - **16.2 KiB** gz (`42.1 KiB` raw) `AlienDW-Lite` Wasm (**>800x** smaller than ~35 MiB DuckDB-Wasm)
     - **565.5 KiB** gz (`1.85 MiB` raw) full Wasm binary (**>19x** smaller than ~11 MiB gz DuckDB-Wasm)
-    - **103.8 KiB** (`38.6 KiB` gz) AArch64 C-ABI library
-    - **2.71 MiB** gz (`9.20 MiB` raw) standalone `alien-dw` CLI
+    - **103.8 KiB** (`38.9 KiB` gz) AArch64 C-ABI library
+    - **2.74 MiB** gz (`9.33 MiB` raw) standalone `alien-dw` CLI
   - Bidirectional Parquet, Arrow, Iceberg v2, and Nimble-compatible columnar streams, plus **26** verified PTX kernels
 
 <p align="center">
