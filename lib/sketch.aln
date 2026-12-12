@@ -428,12 +428,12 @@
        (let ((w (fx- 64 p)))
          (with-mm-u64 i sl sh h0
            (with-mm-u64 (fx+ i 1) sl sh h1
-             (let* ((c0 (fx+ 5 (u64->fx (u64-and (u64-shr h0 w) 65535))))
+             (let* ((c0 (fx+ 5 (u64->fx (u64-and (u64-shr h0 w) 262143))))
                     (r0 (u64-shl h0 p))
                     (rk0 (if (u64= r0 0) (fx+ w 1) (fx+ (i64-clz r0) 1)))
                     (o0 (fxand (i64-vec-ref v c0) 127))
                     ((v !i64-vec) (if (fx> rk0 o0) (put v c0 rk0) v))
-                    (c1 (fx+ 5 (u64->fx (u64-and (u64-shr h1 w) 65535))))
+                    (c1 (fx+ 5 (u64->fx (u64-and (u64-shr h1 w) 262143))))
                     (r1 (u64-shl h1 p))
                     (rk1 (if (u64= r1 0) (fx+ w 1) (fx+ (i64-clz r1) 1)))
                     (o1 (fxand (i64-vec-ref v c1) 127)))
@@ -442,7 +442,7 @@
       (t
        (with-mm-u64 i sl sh h
          (let* ((w (fx- 64 p))
-                (cell (fx+ 5 (u64->fx (u64-and (u64-shr h w) 65535))))
+                (cell (fx+ 5 (u64->fx (u64-and (u64-shr h w) 262143))))
                 (old (fxand (i64-vec-ref v cell) 127))
                 (rest (u64-shl h p))
                 (rank (if (u64= rest 0) (fx+ w 1) (fx+ (i64-clz rest) 1))))
@@ -491,7 +491,7 @@
         (if (fixnump raw-k)
           (let (((kn i64) (cast raw-k)))
             (with-mm-u64 kn sl sh h
-              (let* ((cell (fx+ 5 (u64->fx (u64-and (u64-shr h w) 65535))))
+              (let* ((cell (fx+ 5 (u64->fx (u64-and (u64-shr h w) 262143))))
                      (old (fxand (i64-vec-ref v cell) 127))
                      (rest (u64-shl h p))
                      (rank (if (u64= rest 0) (fx+ w 1) (fx+ (i64-clz rest) 1))))

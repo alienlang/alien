@@ -117,7 +117,7 @@
     (if (fx>= i n)
       (let* ((bo (band-words cn cm))
              (c (make-mctx xv yv xi yi cn cm (fx+ na 3) bo maxd maxw)))
-        (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))
+        (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk 0))
       (let ((id (i32-vec-ref ids i)))
         (if (fx> (i32-vec-ref cnt (fx* 2 id)) 0)
           (split-kept-b maxd maxw ids cnt na nb cn cm (fx+ i 1) n (fx+ k 1) xv xi
@@ -130,7 +130,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Two flat bands of stride bo live in vv (!i32-vec):
   ;;   vf[d] at index (off + d),   vb[d] at index (bo + off + d), where off = cm + 3.
-  ;; Three result slots at tail = 2*bo hold (dw, hit_x, hit_d).
+  ;; Four result slots at tail = 2*bo hold (dw/w_lo30, hit_x, hit_d, w_hi30).
 
   ;; End x of the forward snake from (x, y) inside the box.
   (def- slide-fwd ((xv i32-vec) (yv i32-vec) (x i64) (x1 i64) (y i64) (y1 i64)) -> i64
@@ -172,9 +172,9 @@
             (,sw-var (if (fx>= _x 1073741822) 0 (fx- _x ,xs-var))))
        ,body))
 
-  ;; Writes diagonal loop return values (dw, hx, hd) into the 3 tail slots at the end of vv.
+  ;; Writes diagonal loop return values (dw, hx, hd) into the first 3 of 4 tail slots at the end of vv.
   (def- pack-res ((vv !i32-vec) (dw i64) (hx i64) (hd i64)) -> !i32-vec
-    (let ((tail (fx- (i32-vec-len vv) 3)))
+    (let ((tail (fx- (i32-vec-len vv) 4)))
       (i32-vec-set (i32-vec-set (i32-vec-set vv tail dw) (fx+ tail 1) hx) (fx+ tail 2) hd)))
 
   ;; Direct flat i32-vec forward diagonal scan without overlap check (param 0 is vv for __pwf writable elision).
@@ -231,7 +231,15 @@
   (def- mm-fail ((mk !u8-vec) (k i64)) -> !u8-vec
     (u8-vec-set mk (fx- (len mk) 1) k))
 
-  ;; Runs forward and backward steps k = 1, 2, ... inside one trimmed box, returning vv with tail=w, tail+1=xm (or -1/-2 on cap), tail+2=ym.
+  ;; Packs full 60-bit non-negative work w and hit coordinates (xm, ym) into vv[tail..tail+3].
+  (def- pack-ms ((vv !i32-vec) (tail i64) (w i64) (xm i64) (ym i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set vv tail (fxand w 1073741823))
+                                          (fx+ tail 1) xm)
+                              (fx+ tail 2) ym)
+                 (fx+ tail 3) (fxshr w 30)))
+
+  ;; Runs forward and backward steps k = 1, 2, ... inside one trimmed box, returning vv with
+  ;; tail=w_lo30, tail+1=xm (or -1/-2 on cap), tail+2=ym, tail+3=w_hi30 (lossless 60-bit work).
   (def- ms-step ((c MCtx) (vv !i32-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
                  (y1 i64) (odd bool) (bo i64) (off i64) (tail i64) (k i64) (fmin i64) (fmax i64)
                  (bmin i64) (bmax i64)) -> !i32-vec
@@ -256,7 +264,7 @@
                   (hx (i32-vec-ref v3 (fx+ tail 1)))
                   (hd (i32-vec-ref v3 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (i32-vec-set (i32-vec-set (i32-vec-set v3 tail w2) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
+               (if (fx> w2 (mctx-maxw c)) (i32-vec-set v3 (fx+ tail 1) -1) (pack-ms v3 tail w2 hx (fx- hx hd)))
                (let* ((blo (fx> bmin (fx- x0 y1)))
                       (nbmin (if blo (fx- bmin 1) (fx+ bmin 1)))
                       ((v4 !i32-vec) (if blo (i32-vec-set v3 (fx+ boff (fx- nbmin 1)) 1073741822) v3))
@@ -283,7 +291,7 @@
                   (hx (i32-vec-ref v6 (fx+ tail 1)))
                   (hd (i32-vec-ref v6 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (i32-vec-set (i32-vec-set (i32-vec-set v6 tail w3) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
+               (if (fx> w3 (mctx-maxw c)) (i32-vec-set v6 (fx+ tail 1) -1) (pack-ms v6 tail w3 hx (fx- hx hd)))
                (ms-step c v6 w3 x0 x1 y0 y1 odd bo off tail (fx+ k 1) nfmin nfmax nbmin nbmax))))))))
 
   ;; Marks a[x..x1) deleted through the original positions, returning updated mk.
@@ -329,7 +337,7 @@
                    ((v3 !i32-vec) (ms-step c v2 w2 x0 x1 y0 y1 odd bo off tail 1 fmid fmid bmid bmid))
                    (xm (i32-vec-ref v3 (fx+ tail 1)))
                    (ym (i32-vec-ref v3 (fx+ tail 2)))
-                   (w3 (i32-vec-ref v3 tail)))
+                   (w3 (fxor (fxshl (i32-vec-ref v3 (fx+ tail 3)) 30) (i32-vec-ref v3 tail))))
               (cond
                 ((fx= xm -1) (mm-fail mk 1))
                 ((fx= xm -2) (mm-fail mk 2))
@@ -531,7 +539,7 @@
        (if (null boxes)
          (let* ((bo (band-words cx cy))
                 (c (make-mctx xv yv xi yi cx cy (fx+ na 3) bo maxd maxw)))
-           (mm-run c cboxes (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))
+           (mm-run c cboxes (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk 0))
          (let* ((bx (car boxes))
                 (ax0 (dbox-x0 bx)) (ax1 (dbox-x1 bx)) (by0 (dbox-y0 bx)) (by1 (dbox-y1 bx))
                 ((s1 !i32-vec) (pat-stamp-a ids st ax0 ax1 seen))
@@ -720,4 +728,4 @@
            (bo (band-words cn cm))
            (c (make-mctx (ids-at ids 0 xi 0 (i32-vec-make cn 0)) (ids-at ids na yi 0 (i32-vec-make cm 0)) xi yi cn cm
                          (fx+ na 3) bo maxd maxw)))
-      (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))))
+      (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk 0))))
