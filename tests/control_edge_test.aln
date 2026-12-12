@@ -200,6 +200,44 @@
                     ((r/Ok sol) (f64< (lqr/dareresult-residual sol) 1e146)))))
     (and p-hi (not p-lo) dare-ok)))
 
+;; Verifies subnormal SISO Markov scaling in control_ss (no 1.0/norm Inf/NaN) and deep ADMM MPC O(1) Wasm32 stack.
+(def- subnormal-and-admm-stack-checks ((l ss/ControlLimits)) -> bool
+  (let* ((a-norm (f64-vec-from-list (list -1.0 0.0  0.0 -2.0)))
+         (b-sub (f64-vec-from-list (list 1.0e-315 0.0)))
+         (c-big (f64-vec-from-list (list 1.0e20 0.0)))
+         (b-big (f64-vec-from-list (list 1.0e20 0.0)))
+         (c-sub (f64-vec-from-list (list 1.0e-315 0.0)))
+         (d0 (f64-vec-from-list (list 0.0)))
+         (ok-m1 (match (ss/ctrl-ss-new a-norm b-sub c-big d0 2 1 1 l)
+                  ((r/Err _) nil)
+                  ((r/Ok sys)
+                   (match (ss/ctrl-margins sys l)
+                     ((r/Err _) nil)
+                     ((r/Ok mg) (let ((gm (ss/stabilitymargins-gain-margin mg))
+                                      (pm (ss/stabilitymargins-phase-margin-deg mg)))
+                                  (and (f64= gm gm) (f64= pm pm))))))))
+         (ok-m2 (match (ss/ctrl-ss-new a-norm b-big c-sub d0 2 1 1 l)
+                  ((r/Err _) nil)
+                  ((r/Ok sys)
+                   (match (ss/ctrl-margins sys l)
+                     ((r/Err _) nil)
+                     ((r/Ok mg) (let ((gm (ss/stabilitymargins-gain-margin mg))
+                                      (pm (ss/stabilitymargins-phase-margin-deg mg)))
+                                  (and (f64= gm gm) (f64= pm pm))))))))
+         (a-mpc (f64-vec-from-list (list 1.0 0.1  0.0 1.0)))
+         (b-mpc (f64-vec-from-list (list 0.005 0.1)))
+         (q-mpc (f64-vec-from-list (list 100.0 0.0  0.0 1.0)))
+         (r-mpc (f64-vec-from-list (list 1.0e-6)))
+         (ok-admm (match (mpc/ctrl-mpc-prepare a-mpc b-mpc q-mpc r-mpc nil
+                           (f64-vec-from-list (list -0.5)) (f64-vec-from-list (list 0.5))
+                           (f64-vec-from-list (list -10.0 -10.0)) (f64-vec-from-list (list 10.0 10.0)) 2 1 15 l)
+                    ((r/Err _) nil)
+                    ((r/Ok prob)
+                     (match (mpc/ctrl-mpc-step-opts prob (f64-vec-from-list (list 5.0 0.0)) nil 1.0e-12 3000 l)
+                       ((r/Ok sol) (f64= (f64- (mpc/mpcsolution-cost sol) (mpc/mpcsolution-cost sol)) 0.0))
+                       ((r/Err msg) (equal msg "control: MPC ADMM did not converge within max-iters")))))))
+    (and ok-m1 ok-m2 ok-admm)))
+
 ;; Entrypoint executing fixed hostile edge checks and 50,000 randomized trials with zero raises.
 (def main () -> str
   (let* ((l (ss/ctrl-default-limits))
@@ -223,7 +261,7 @@
                    (f64-vec-from-list (list -0.5)) (f64-vec-from-list (list 0.5)) 1 1 5 l)
             ((r/Err e) (cat "CONTROL_EDGE_FAILED mpinf=" e))
             ((r/Ok mp-inf)
-             (if (not (and (fixed-checks l ss-ok mp-ok) (m3-psd-scale-checks l)))
+             (if (not (and (fixed-checks l ss-ok mp-ok) (m3-psd-scale-checks l) (subnormal-and-admm-stack-checks l)))
                "CONTROL_EDGE_FAILED fixed checks"
                (let ((k (campaign l ss-ok mp-ok mp-inf 48271 0)))
                  (if (fx= k 50000)

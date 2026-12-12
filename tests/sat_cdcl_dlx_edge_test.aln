@@ -155,6 +155,23 @@
                 (r/Ok 2))
          (equal (d/sat-dlx-count 1030 1030 (wide-rows (vec-make 1029 (i64-vec-make 0 0)) 0 1028) p) (r/Ok 1)))))
 
+;; Builds k disjoint 2-clauses (2i+2, 2i+3) forcing >= k CDCL decisions under assumption [1].
+(def- wide-2clauses ((dst (!vec i64-vec)) (i i64) (k i64)) -> (vec i64-vec)
+  (if (fx>= i k) dst
+    (let* ((a (fx+ (fxshl i 1) 2)) (b (fx+ a 1)))
+      (wide-2clauses (put dst i (i64-vec-from-list (list a b))) (fx+ i 1) k))))
+
+;; Verifies assumption-aware CDCL search-as runs 5,000+ decisions in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- assumption-deep-stack? ((p s/SatLimits)) -> bool
+  (let* ((k 5000) (n (fx+ (fxshl k 1) 1))
+         (cs (wide-2clauses (vec-make k (i64-vec-make 0 0)) 0 k)))
+    (match (s/sat-prepare n cs p)
+      ((r/Err _) nil)
+      ((r/Ok slv)
+       (match (s/sat-solve-assumptions slv (i64-vec-make 1 1))
+         ((r/Ok (s/CdclSat model)) (and (fx= (len model) n) (fx= (i32-vec-ref model 0) 1)))
+         (_ nil))))))
+
 ;; Runs at -O2 and with a 64 KiB nursery; only a complete success emits the gate marker.
 (def main () -> str
   (let* ((p (s/sat-default-limits)) (base (vec (i64-vec-make 1 1)))
@@ -162,5 +179,5 @@
     (match solver
       ((r/Ok template)
        (let ((count (trials 0 p template)))
-         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p) (regression-paths? p) (dlx-pins? p)) " ALL_TESTS_PASSED" " FAIL"))))
+         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p) (regression-paths? p) (dlx-pins? p) (assumption-deep-stack? p)) " ALL_TESTS_PASSED" " FAIL"))))
       (_ "FAIL: setup"))))
