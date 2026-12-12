@@ -483,12 +483,12 @@
           (cat "--out path is a directory: " out-path))
          (t nil))))))
 
-;; Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+;; Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 (def- xal-source-paths (srcs acc)
   (if (null srcs)
     (reverse acc)
     (let* ((s (car srcs))
-           (c (bytes-find-byte s 0 58))
+           (c (xal-as-rfind-byte s (fx- (len s) 1) 58))
            (p (if (fx> c 0) (sub s 0 c) s)))
       (xal-source-paths (cdr srcs) (cons p (cons s acc))))))
 
