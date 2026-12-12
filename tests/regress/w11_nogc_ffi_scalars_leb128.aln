@@ -14,23 +14,25 @@
       (fill-seq p (fx+ i 1) n))))
 
 (def- check-memeq-sizes ((a i64) (b i64) (ns (list i64))) -> bool !ffi
-  (if (null ns) t
-    (let ((n (car ns)))
-      (let ((eq1 (ffi-memeq a 0 b 0 n)))
-        (if (not eq1) nil
-          (if (fx= n 0)
-            (check-memeq-sizes a b (cdr ns))
-            (let* ((last-i (fx- n 1))
-                   (orig (ffi-read-u8 b last-i)))
-              (ffi-write-u8 b last-i (fxxor orig 1))
-              (let ((eq2 (ffi-memeq a 0 b 0 n)))
-                (ffi-write-u8 b last-i orig)
-                (if eq2 nil
-                  (let ((orig0 (ffi-read-u8 b 0)))
-                    (ffi-write-u8 b 0 (fxxor orig0 1))
-                    (let ((eq3 (ffi-memeq a 0 b 0 n)))
-                      (ffi-write-u8 b 0 orig0)
-                      (if eq3 nil (check-memeq-sizes a b (cdr ns))))))))))))))
+  (if (null ns)
+    t
+    (let* ((n (car ns))
+           (eq1 (ffi-memeq a 0 b 0 n)))
+      (cond
+        ((not eq1) nil)
+        ((fx= n 0) (check-memeq-sizes a b (cdr ns)))
+        (t
+         (let* ((last-i (fx- n 1))
+                (orig (ffi-read-u8 b last-i)))
+           (ffi-write-u8 b last-i (fxxor orig 1))
+           (let ((eq2 (ffi-memeq a 0 b 0 n)))
+             (ffi-write-u8 b last-i orig)
+             (if eq2 nil
+               (let ((orig0 (ffi-read-u8 b 0)))
+                 (ffi-write-u8 b 0 (fxxor orig0 1))
+                 (let ((eq3 (ffi-memeq a 0 b 0 n)))
+                   (ffi-write-u8 b 0 orig0)
+                   (if eq3 nil (check-memeq-sizes a b (cdr ns)))))))))))))
 
 (def- test-scalars ((buf i64)) -> list (!ffi !try)
   (ffi-write-i64 buf 0 123456789012345)
@@ -151,6 +153,12 @@
                         (at (xa-try (lambda () (ffi-write-zigzag-from 0 0 b 0 8))) 0)
                         (at (xa-try (lambda () (ffi-read-i64-fx 18446744073709551614 0))) 0)
                         (at (xa-try (lambda () (ffi-read-i32 18446744073709551614 0))) 0)
+                        (at (xa-try (lambda () (ffi-read-i64 18446744073709551614 0))) 0)
+                        (at (xa-try (lambda () (ffi-write-i64 18446744073709551614 0 1))) 0)
+                        (at (xa-try (lambda () (ffi-read-f64 18446744073709551614 0))) 0)
+                        (at (xa-try (lambda () (ffi-write-f64 18446744073709551614 0 1.0))) 0)
+                        (at (xa-try (lambda () (ffi-f64-dot-ptr 18446744073709551614 b 1))) 0)
+                        (at (xa-try (lambda () (ffi-f64-dot-norm-ptr 18446744073709551614 b 1))) 0)
                         (at (xa-try (lambda () (ffi-memeq 18446744073709551614 0 b 0 4))) 0)
                         (at (xa-try (lambda () (ffi-read-zigzag-array 18446744073709551614 0 4 dst 1))) 0)
                         (at (xa-try (lambda () (ffi-write-zigzag-array dst 1 18446744073709551614 0 4))) 0))))

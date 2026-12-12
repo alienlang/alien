@@ -559,7 +559,7 @@ static int32_t ffi_dispatch_internal(RtState *st, char *line, const char **paylo
             while (*p && *p != ' ') p++;
             while (*p == ' ') p++;
         }
-        char code[64];
+        char code[64] = {0};
         size_t cl = 0;
         while (p[cl] && p[cl] != ' ' && cl + 1 < sizeof(code)) {
             code[cl] = p[cl];
