@@ -2483,7 +2483,7 @@ template <typename A = AlVal>
             return al_list(al_sym("fixed"), clo_reg);
           } else if (al_truthy(call_p)) {
             if (al_eq(rk, al_sym("fp"))) {
-              if (fidx < int64_t{8}) {
+              if ((fidx < int64_t{8}) && (fidx < xa_list_len(tfp))) {
                 return al_list(al_sym("fixed"), al_nth(fidx, tfp));
               } else {
                 return al_sym("fp");
@@ -2562,7 +2562,7 @@ template <typename A = AlVal>
         return al_list(al_sym("tied"), int64_t{0});
       } else if (al_truthy(call_p) || al_truthy(ret_p)) {
         if (al_eq(rk, al_sym("fp"))) {
-          if (fidx < int64_t{8}) {
+          if ((fidx < int64_t{8}) && (fidx < xa_list_len(tfp))) {
             return al_list(al_sym("fixed"), al_nth(fidx, tfp));
           } else {
             return al_sym("fp");
@@ -2963,8 +2963,18 @@ template <typename A = AlVal>
         nullptr
       );
     } else {
-      const auto call_p = xa_air_v_any_call_op_p(opstr);
-      if (al_truthy(call_p) && al_is_pair(cstk)) {
+      const auto throw_p = al_or(
+        xa_air_v_any_call_op_p(opstr),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_ra_bridge_is_h_gc_op_p(opstr),
+            [&]() -> AlVal {
+              return (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit"));
+            }
+          );
+        }
+      );
+      if (al_truthy(throw_p) && al_is_pair(cstk)) {
         if (al_truthy(pushed_full)) {
           return xa_air_ra_bridge_catch_step_insts(
             insts,
@@ -3103,7 +3113,7 @@ template <typename A = AlVal>
     const auto stk1 = al_nth(int64_t{0}, sr);
     const auto abn0 = al_nth(int64_t{1}, sr);
     const auto htargets = al_nth(int64_t{2}, sr);
-    const auto abn2 = al_if((al_is_pair(stk1) && al_equal(tm_op, "h.catch-ret")), [&]() { return xa_append_fast(stk1, abn0); }, [&]() { return abn0; });
+    const auto abn2 = al_if((al_is_pair(stk1) && (al_equal(tm_op, "h.catch-ret") || al_equal(tm_op, "trap"))), [&]() { return xa_append_fast(stk1, abn0); }, [&]() { return abn0; });
     const auto abn_m1 = al_if(al_is_null(abn2), [&]() { return abn_edges_m; }, [&]() { return al_put(abn_edges_m, bid, xa_air_ra_iset_from_list(abn2)); });
     const auto succs = xa_air_ra_bridge_catch_succs(blocks, blk, bmap);
     const auto pr1 = xa_air_ra_bridge_catch_wl_push(succs, stk1, cstk_in, q1, vis);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 101 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1233,15 +1233,29 @@ def xa_dws_merge(xs, m, acc):
             else:
                 return xa_dws_merge(tail(xs), map_put(m, ins, tail(hit)), cons(ins, xa_rev_prepend(head(hit), acc)))
 
+# Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+def xa_dws_split_align_prefix(insts, acc):
+    if (pairp(insts) and
+        pairp(head(insts)) and
+        (al_equal(head(insts), [51]) or al_equal(head(insts), [191]))):
+        return xa_dws_split_align_prefix(tail(insts), cons(head(insts), acc))
+    else:
+        return cons(acc, insts)
+
 # The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 def xa_dws_peep(insts, o2):
-    sp = xa_dws_split(tail(tail(insts)), None, None, {})
-    plain = cons(head(insts), head(sp))
+    ap = xa_dws_split_align_prefix(insts, None)
+    lead = head(ap)
+    body = tail(ap)
+    sp = xa_dws_split(tail(tail(body)), None, None, {})
+    plain = cons(head(body), head(sp))
     res = (xa_peephole_o2(plain) if al_truthy(o2) else xa_peephole(plain))
-    if pairp(res):
-        return cons(head(res), cons(head(tail(insts)), xa_dws_merge(tail(res), tail(sp), None)))
-    else:
-        return res
+    out = (
+        cons(head(res), cons(head(tail(body)), xa_dws_merge(tail(res), tail(sp), None)))
+        if pairp(res)
+        else res
+    )
+    return xa_rev_prepend(lead, out)
 
 # Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
 # terminator when present, else the terminator's own position.
