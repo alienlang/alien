@@ -319,15 +319,24 @@
        (seam-pair-ok? 800 740.0000000000075 9.25 9.25 3.7 492.10000000000497 495.80000000000496 t t)
        (seam-pair-ok? 3200 740.0000000000075 16.65 16.65 3.7 492.10000000000497 495.80000000000496 nil nil)))
 
+;; Extreme-T/P single-root Cardano cubic must use exact 2^(1/3) and 2^(2/3) cbrt factors (rel err < 1e-13).
+(def extreme-tp-cbrt-rem () -> bool
+  (let* ((e (ok (te/thermo-eos 'pr (fv (190.6 4599000.0 0.011)) (fv (0.0)))))
+         (z (fv (1.0)))
+         (ph (ok (te/thermo-eos-solve e 1.0e-5 7.937147732541433e-9 z 'liquid)))
+         (zv (te/thermophase-z ph))
+         (ref 2.5590668720519587e-9))
+    (f64< (rm/f64-abs (f64- (f64/ zv ref) 1.0)) 1.0e-13)))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
   (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
         (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
         (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)
-        (cell-bin-seam)))
+        (cell-bin-seam) (extreme-tp-cbrt-rem)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))

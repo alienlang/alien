@@ -526,17 +526,18 @@
   (type Structure (tuple i64 i64 f64-vec f64-vec f64-vec f64-vec f64-vec sym))
 
   ;; Allocates a proper finite prior only after the requested model dimensions are within the policy.
-  (def- structure ((n i64) (p i64) (f f64-vec) (h f64-vec) (kind sym) (lim k/SsmLimits)) -> (r/Result Structure str)
-    (match (k/ssm-budget lim)
-      ((r/Err e) (r/Err e))
-      ((r/Ok b)
-       (if (and (fx> n 0) (fx> p 0) (fx<= n (at b 1)) (fx<= p (at b 1))
-             (fx>= (d/ctrl-checked-mul (fx+ n p) (fx+ n p) (at b 0)) 0)
-             (fx= (f64-vec-len f) (fx* n n)) (fx= (f64-vec-len h) (fx* p n))
-             (d/ctrl-vec-finite? f) (d/ctrl-vec-finite? h))
-         (let (((z Structure) (vec n p f h (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0) (d/mat-eye n) kind)))
-           (r/Ok z))
-         (r/Err "ssm: invalid structural model or workspace")))))
+  (def- structure ((dims (pair i64 i64)) (f f64-vec) (h f64-vec) (kind sym) (lim k/SsmLimits)) -> (r/Result Structure str)
+    (let ((n (car dims)) (p (cdr dims)))
+      (match (k/ssm-budget lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok b)
+         (if (and (fx> n 0) (fx> p 0) (fx<= n (at b 1)) (fx<= p (at b 1))
+               (fx>= (d/ctrl-checked-mul (fx+ n p) (fx+ n p) (at b 0)) 0)
+               (fx= (f64-vec-len f) (fx* n n)) (fx= (f64-vec-len h) (fx* p n))
+               (d/ctrl-vec-finite? f) (d/ctrl-vec-finite? h))
+           (let (((z Structure) (vec n p f h (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0) (d/mat-eye n) kind)))
+             (r/Ok z))
+           (r/Err "ssm: invalid structural model or workspace"))))))
 
   ;; Fills just the selected diagonal, with deterministic zeros for seasonal lag registers.
   (def- diagonal ((n i64) (out !f64-vec) (i i64) (first f64) (second f64) (kind sym)) -> f64-vec
@@ -562,11 +563,11 @@
 
   ;; Builds an integrated local level with H=1 and no finite initial variance.
   (def- level ((lim k/SsmLimits)) -> (r/Result Structure str)
-    (let ((one (f64-vec-make 1 1.0))) (structure 1 1 one one 'iso lim)))
+    (let ((one (f64-vec-make 1 1.0))) (structure (cons 1 1) one one 'iso lim)))
 
   ;; Builds the state (level, slope), where next level adds the current slope.
   (def- trend ((lim k/SsmLimits)) -> (r/Result Structure str)
-    (structure 2 1 (f64-vec-from-list (list 1.0 1.0 0.0 1.0)) (f64-vec-from-list (list 1.0 0.0)) 'split lim))
+    (structure (cons 2 1) (f64-vec-from-list (list 1.0 1.0 0.0 1.0)) (f64-vec-from-list (list 1.0 0.0)) 'split lim))
 
   ;; Writes the dummy seasonal recurrence s[t+1] = -sum of the previous period minus one seasonal states.
   (def- seasonal-transition ((out !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
@@ -587,7 +588,7 @@
        (if (and (fixnump period) (fx>= period 2) (fx<= period (at b 1))
              (fx>= (d/ctrl-checked-mul (fx+ period 1) (fx+ period 1) (at b 0)) 0))
          (let ((h (f64-vec-set (f64-vec-set (f64-vec-make period 0.0) 0 1.0) 1 1.0)))
-           (structure period 1 (seasonal-transition (f64-vec-make (fx* period period) 0.0) period 0 0) h 'split lim))
+           (structure (cons period 1) (seasonal-transition (f64-vec-make (fx* period period) 0.0) period 0 0) h 'split lim))
          (r/Err "ssm: seasonal period or workspace exceeds limits")))))
 
   ;; Creates a local-level system for exact diffuse filtering with P_infinity = [1].
@@ -841,6 +842,6 @@
     (if (not (and (fixnump n) (fixnump p))) (r/Err "ssm: factor dimensions must be fixnums")
       (match (checked-policy limits)
         ((r/Err e) (r/Err e))
-        ((r/Ok lim) (match (structure n p f h 'iso lim)
+        ((r/Ok lim) (match (structure (cons n p) f h 'iso lim)
                       ((r/Err e) (r/Err e))
                       ((r/Ok c) (structural-fit c y mask steps lim))))))))

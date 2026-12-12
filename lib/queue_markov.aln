@@ -77,9 +77,23 @@
       (let ((u (f64* b a)))
         (b-loop-f (fx+ i 1) c (f64+ fi 1.0) a (f64/ u (f64+ fi u))))))
 
-  ;; Keep the blocking recurrence in constant workspace.
+  ;; Reciprocal Erlang-B loop r_i = 1 + (i/a)*r_{i-1} using zero divisions; hands off to b-loop-f if r >= 1e200.
+  (def- b-inv-loop ((i i64) (c i64) (fi f64) (inva f64) (a f64) (r f64)) -> f64
+    (cond
+      ((fx> i c) (f64/ 1.0 r))
+      ((f64< r 1.0e200)
+       (b-inv-loop (fx+ i 1) c (f64+ fi 1.0) inva a (f64+ 1.0 (f64* (f64* fi inva) r))))
+      (t (b-loop-f i c fi a (f64/ 1.0 r)))))
+
+  ;; Keep the blocking recurrence in constant workspace, using division-free reciprocal form when safe.
   (def- b-loop ((i i64) (c i64) (a f64) (b f64)) -> f64
-    (b-loop-f i c (f64 i) a b))
+    (cond
+      ((fx> i c) (f64- b 0.0))
+      ((f64= a 0.0) 0.0)
+      (t (let ((inva (f64/ 1.0 a)))
+           (if (and (f64> inva 0.0) (num/finite? inva) (f64= b 1.0))
+             (b-inv-loop i c (f64 i) inva a 1.0)
+             (b-loop-f i c (f64 i) a b))))))
 
   ;; Evaluate Erlang-B including high load and the empty offered-traffic case.
   (def (queue-erlang-b a) ((lim a) (c int) (load f64)) -> (r/Result f64 str)
@@ -167,6 +181,35 @@
         (if (and (f64< a cf) (not (f64< (service cf a mu time (c-from-b cf a next)) target)))
           i (staff-tailt (fx+ i 1) max a mu time target next)))))
 
+  ;; Exact bit-for-bit queue-service-level check for time=0.0 from reciprocal state r = 1/B(c, a).
+  (def- sl0-meets? ((cf f64) (a f64) (r f64) (target f64)) -> bool
+    (and (f64< a cf) (not (f64< (prob (f64- 1.0 (c-from-b cf a (f64/ 1.0 r)))) target))))
+
+  ;; Scans candidate staffs >= start for time=0.0 in reciprocal r = 1/B coordinates (zero divisions per step),
+  ;; confirming the stopping server count with exact queue-service-level arithmetic on the final candidate.
+  (def- staff-tail0-inv ((i i64) (pre i64) (max i64) (fi f64) (inva f64) (a f64) (one-minus-t f64)
+                         (target f64) (r f64)) -> i64
+    (cond
+      ((fx> i max) 0)
+      ((f64< r 1.0e200)
+       (let ((nr (f64+ 1.0 (f64* (f64* fi inva) r))))
+         (if (and (f64< a fi) (not (f64> fi (f64* (f64* one-minus-t 1.00000000001)
+                                                 (f64+ (f64* (f64- fi a) nr) a)))))
+           (let ((prev (fx- i 1)))
+             (cond
+               ((and (fx> prev pre) (sl0-meets? (f64 prev) a r target)) prev)
+               ((sl0-meets? fi a nr target) i)
+               (t (staff-tail0-inv (fx+ i 1) pre max (f64+ fi 1.0) inva a one-minus-t target nr))))
+           (staff-tail0-inv (fx+ i 1) pre max (f64+ fi 1.0) inva a one-minus-t target nr))))
+      (t (staff-tail0 i max a target (f64/ 1.0 r)))))
+
+  ;; Reciprocal pre-loop returning r = 1/B(pre, a) directly (or -1.0 if overflow forced fallback to b-loop-f).
+  (def- b-inv-raw ((i i64) (c i64) (fi f64) (inva f64) (r f64)) -> f64
+    (cond
+      ((fx> i c) r)
+      ((f64< r 1.0e200) (b-inv-raw (fx+ i 1) c (f64+ fi 1.0) inva (f64+ 1.0 (f64* (f64* fi inva) r))))
+      (t -1.0)))
+
   ;; Find the minimum stable staffing for the service target; time=0 targets no delay.
   (def (queue-staffing a) ((lim a) (load f64) (mu f64) (time f64) (target f64)) -> (r/Result int str)
     (let ((bound (queue-limit-work lim)))
@@ -174,10 +217,16 @@
                (nonnegative? target) (f64< target 1.0))
         (let* ((k0 (f64->int load))
                (pre (if (and (fixnump k0) (fx> k0 0)) (if (fx< k0 bound) k0 bound) 0))
-               (b0 (if (fx> pre 0) (b-loop 1 pre load 1.0) 1.0))
-               (ans (if (f64= time 0.0)
-                      (staff-tail0 (fx+ pre 1) bound load target b0)
-                      (staff-tailt (fx+ pre 1) bound load mu time target b0))))
+               (inva (if (f64> load 0.0) (f64/ 1.0 load) 0.0))
+               (ans (if (and (f64= time 0.0) (f64> inva 0.0) (num/finite? inva))
+                      (let ((r0 (if (fx> pre 0) (b-inv-raw 1 pre 1.0 inva 1.0) 1.0)))
+                        (if (f64> r0 0.0)
+                          (staff-tail0-inv (fx+ pre 1) pre bound (f64 (fx+ pre 1)) inva load (f64- 1.0 target) target r0)
+                          (staff-tail0 (fx+ pre 1) bound load target (b-loop 1 pre load 1.0))))
+                      (let ((b0 (if (fx> pre 0) (b-loop 1 pre load 1.0) 1.0)))
+                        (if (f64= time 0.0)
+                          (staff-tail0 (fx+ pre 1) bound load target b0)
+                          (staff-tailt (fx+ pre 1) bound load mu time target b0))))))
           (if (fx> ans 0) (r/Ok ans) (r/Err "staffing: target not reached in server budget")))
         (r/Err "staffing: invalid input or budget"))))
 
@@ -255,8 +304,8 @@
     (let ((work (queue-limit-work lim)))
       (and (count? size (fx- (queue-limit-cells lim) 1)) (count? size work) (count? c work))))
 
-  ;; Normalizes v[i] for i in [c, hi), accumulates Kahan L, Lq, tail, and builds QueueFinite in one pass.
-  (def- norm-hi-loop ((v !f64-vec) (i i64) (c i64) (last i64) (hi i64) (mu f64) (sum f64)
+  ;; Normalizes v[i] for i in [c, hi) using precomputed inv-sum, accumulates Kahan L, Lq, tail, and builds QueueFinite.
+  (def- norm-hi-loop ((v !f64-vec) (i i64) (c i64) (last i64) (hi i64) (mu f64) (inv-sum f64)
                       (busy-lo f64) (l f64) (el f64) (lq f64) (eq f64) (tl f64) (et f64)) -> (r/Result QueueFinite str)
     (if (fx>= i hi)
       (let* ((busy (f64+ busy-lo (f64* (f64 c) tl)))
@@ -267,26 +316,26 @@
         (match (checked-mean l lq w wq x)
           ((r/Err e) (r/Err e))
           ((r/Ok mean) (r/Ok (make-queuefinite mean v full)))))
-      (let* ((p (f64/ (f64-vec-ref v i) sum))
+      (let* ((p (f64* (f64-vec-ref v i) inv-sum))
              (yl (f64- (f64* (f64 i) p) el)) (tl0 (f64+ l yl))
              (yq (f64- (f64* (f64 (fx- i c)) p) eq)) (tq0 (f64+ lq yq))
              (yt (f64- p et)) (tt0 (f64+ tl yt)))
-        (norm-hi-loop (f64-vec-set v i p) (fx+ i 1) c last hi mu sum busy-lo
+        (norm-hi-loop (f64-vec-set v i p) (fx+ i 1) c last hi mu inv-sum busy-lo
           tl0 (f64- (f64- tl0 l) yl) tq0 (f64- (f64- tq0 lq) yq) tt0 (f64- (f64- tt0 tl) yt)))))
 
-  ;; Normalizes v[i] for i in [1, c), accumulating Kahan L (= busy_lo at i=c), then chains to norm-hi-loop.
-  (def- norm-lo-loop ((v !f64-vec) (i i64) (c i64) (last i64) (hi i64) (mu f64) (sum f64)
+  ;; Normalizes v[i] for i in [1, c) using precomputed inv-sum, accumulating Kahan L, then chains to norm-hi-loop.
+  (def- norm-lo-loop ((v !f64-vec) (i i64) (c i64) (last i64) (hi i64) (mu f64) (inv-sum f64)
                       (l f64) (el f64)) -> (r/Result QueueFinite str)
-    (if (fx>= i c) (norm-hi-loop v c c last hi mu sum l l el 0.0 0.0 0.0 0.0)
-      (let* ((p (f64/ (f64-vec-ref v i) sum))
+    (if (fx>= i c) (norm-hi-loop v c c last hi mu inv-sum l l el 0.0 0.0 0.0 0.0)
+      (let* ((p (f64* (f64-vec-ref v i) inv-sum))
              (y (f64- (f64* (f64 i) p) el)) (t0 (f64+ l y)))
-        (norm-lo-loop (f64-vec-set v i p) (fx+ i 1) c last hi mu sum t0 (f64- (f64- t0 l) y)))))
+        (norm-lo-loop (f64-vec-set v i p) (fx+ i 1) c last hi mu inv-sum t0 (f64- (f64- t0 l) y)))))
 
-  ;; Fuses normalize + all 4 moment/total passes into a single sweep (divsd hides behind Kahan).
+  ;; Fuses normalize + all 4 moment/total passes into a single division-free sweep using inv-sum = 1/sum.
   (def- finish-finite ((v !f64-vec) (c i64) (last i64) (mu f64) (sum f64)) -> (r/Result QueueFinite str)
-    (let* ((hi (fx+ last 1))
-           ((v0 !f64-vec) (f64-vec-set v 0 (f64/ (f64-vec-ref v 0) sum))))
-      (norm-lo-loop v0 1 c last hi mu sum 0.0 0.0)))
+    (let* ((hi (fx+ last 1)) (inv-sum (f64/ 1.0 sum))
+           ((v0 !f64-vec) (f64-vec-set v 0 (f64* (f64-vec-ref v 0) inv-sum))))
+      (norm-lo-loop v0 1 c last hi mu inv-sum 0.0 0.0)))
 
   ;; Binary search for the M/M/c/K mode without allocating a Rates struct.
   (def- mode-mmck ((c i64) (lam f64) (mu f64) (lo i64) (hi i64)) -> i64
@@ -310,11 +359,22 @@
       (t (let* ((j (fx+ i 1)) (next (f64* w (f64/ lam (f64* (f64 j) mu)))))
            (up-mmck-lo j c last lam mu r-hi next (f64-vec-set v j next))))))
 
-  ;; Extends M/M/c/K weights downward for i <= c in pure !f64-vec (no composite Result return guard).
-  (def- down-mmck-lo ((i i64) (lam f64) (mu f64) (w f64) (v !f64-vec)) -> !f64-vec
+  ;; Extends M/M/c/K weights downward for i <= c using precomputed mol = mu / lambda (zero divisions per step).
+  (def- down-mmck-lo-fast ((i i64) (fi f64) (mol f64) (w f64) (v !f64-vec)) -> !f64-vec
     (if (or (fx<= i 0) (f64= w 0.0)) v
-      (let* ((j (fx- i 1)) (next (f64* w (f64/ (f64* (f64 i) mu) lam))))
-        (down-mmck-lo j lam mu next (f64-vec-set v j next)))))
+      (let* ((j (fx- i 1)) (next (f64* w (f64* fi mol))))
+        (down-mmck-lo-fast j (f64- fi 1.0) mol next (f64-vec-set v j next)))))
+
+  ;; Extends M/M/c/K weights downward for i <= c in pure !f64-vec, using division-free fast path when mu/lam is normal.
+  (def- down-mmck-lo ((i i64) (lam f64) (mu f64) (w f64) (v !f64-vec)) -> !f64-vec
+    (let ((mol (if (f64> lam 0.0) (f64/ mu lam) 0.0)))
+      (cond
+        ((and (f64> mol 0.0) (num/finite? mol))
+         (down-mmck-lo-fast i (f64 i) mol w v))
+        ((or (fx<= i 0) (f64= w 0.0)) v)
+        (t
+         (let* ((j (fx- i 1)) (next (f64* w (f64/ (f64* (f64 i) mu) lam))))
+           (down-mmck-lo j lam mu next (f64-vec-set v j next)))))))
 
   ;; Extends M/M/c/K weights downward for i > c using the constant ratio (c*mu)/lambda, chaining to down-mmck-lo.
   (def- down-mmck-hi ((i i64) (c i64) (lam f64) (mu f64) (r-lo f64) (w f64) (v !f64-vec)) -> !f64-vec

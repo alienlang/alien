@@ -100,8 +100,20 @@
     ((trial lim (fxmod i 32) (fx/ i 32)) (run-cases lim (fx+ i 1)))
     (t (error (cat "queue edge trial failed: " (str i))))))
 
+;; Verify exact queue-staffing time=0 agreement with queue-service-level on razor-thin boundary targets.
+(def- staffing-time0-boundary ((lim q/QueueLimits) (c i64)) -> bool
+  (if (fx> c 40) t
+    (let ((load 16.305878777522494))
+      (match (q/queue-service-level lim c load 1.0 0.0)
+        ((r/Err _) nil)
+        ((r/Ok sl)
+         (if (not (f64< sl 1.0)) (staffing-time0-boundary lim (fx+ c 1))
+           (match (q/queue-staffing lim load 1.0 0.0 sl)
+             ((r/Err _) nil)
+             ((r/Ok got) (and (equal got c) (staffing-time0-boundary lim (fx+ c 1)))))))))))
+
 ;; A raise, out-of-budget result, or nonfinite success must fail the executable.
 (def main () -> str
-  (if (and (tight-budgets) (run-cases (q/queue-default-limits) 0))
+  (if (and (tight-budgets) (staffing-time0-boundary (q/queue-default-limits) 17) (run-cases (q/queue-default-limits) 0))
     "QUEUE_RELY_EDGE_OK trials=51200 accepted=1600 rejected=49600 raises=0 nonfinite_ok=0"
     (error "queue edge budget assertion failed")))
