@@ -4924,7 +4924,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cublas_calls=%" PRIu64 " lt_tune_scratch_allocs=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
                  "fa4_ready=%d fa4_launches=%" PRIu64 " fa4_fwd_bf16_launches=%" PRIu64 " "
                  "fa4_fwd_fp8_launches=%" PRIu64 " fa4_bwd_bf16_launches=%" PRIu64 " "
-                 "fa4_fwd_b256_launches=%" PRIu64 " "
+                 "fa4_fwd_b256_launches=%" PRIu64 " fa4_fwd_cg2_launches=%" PRIu64 " "
                  "gqa16_tc_launches=%" PRIu64 " flash_bwd_v2_ready=%d flash_bwd_v2_launches=%" PRIu64 " "
                  "flash_det_bwd_launches=%" PRIu64 " xform_det_embed_launches=%" PRIu64 " "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
@@ -4963,6 +4963,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cublas_calls, st->lt_tune_scratch_allocs, st->last_batch_ms,
                  st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
                  fa4_ready, fa4_total, fa4_fwd_bf16, fa4_fwd_fp8, fa4_bwd_bf16, fa4_fwd_b256,
+                 rt_fa4_sm100_cg2_launches(st),
                  st->cu.splitk.gqa16_launches,
                  (st->cu.flash.bwd_v2_fn[0] != NULL && st->cu.flash.bwd_v2_fn[1] != NULL) ? 1 : 0,
                  st->cu.flash.bwd_v2_launches,

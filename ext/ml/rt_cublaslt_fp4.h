@@ -8925,8 +8925,8 @@ typedef struct {
     RtFp4LtKey key;
     RtLtOp op;
     RtLtLayout la, lb, lc;
-    RtLtAlgo algo, no_ws_algo;
-    size_t ws_bytes;
+    RtLtAlgo algo, no_ws_algo, det_algo;
+    size_t ws_bytes, det_ws_bytes;
     bool valid, has_no_ws, tuned;
 } RtFp4LtEntry;
 
@@ -9254,6 +9254,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                 }
             }
         }
+        int heur0_i = best_i;
         /* Empirically autotune up to RT_FP4_LT_HEUR_MAX (64) candidates into a temporary scratch output buffer
          * (skipped under SET_DETERMINISTIC 1 so heuristic #0 stays bitwise reproducible across runs). */
         if (best_i >= 0 && cnt > 1 && !st->cu.is_capturing && !st->deterministic && fs->ev_start && fs->ev_stop &&
@@ -9451,6 +9452,8 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
         if (best_i >= 0) {
             f.algo = hs[best_i].algo;
             f.ws_bytes = hs[best_i].workspace_size;
+            f.det_algo = hs[heur0_i].algo;
+            f.det_ws_bytes = hs[heur0_i].workspace_size;
             found = true;
         }
     }
@@ -9461,7 +9464,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
             c0 == 1 && h0.state == CUBLAS_STATUS_SUCCESS && h0.workspace_size == 0) {
             f.no_ws_algo = h0.algo;
             f.has_no_ws = true;
-            if (!found) { f.algo = h0.algo; f.ws_bytes = 0; found = true; }
+            if (!found) { f.algo = h0.algo; f.ws_bytes = 0; f.det_algo = h0.algo; f.det_ws_bytes = 0; found = true; }
         }
     }
     if (!found) {
@@ -9573,8 +9576,8 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         snprintf(errbuf, errsz, "FP4_LT_GEMM: failed binding scale pointers");
         return -1;
     }
-    const RtLtAlgo *algo = &e->algo;
-    size_t ws_bytes = e->ws_bytes;
+    const RtLtAlgo *algo = st->deterministic ? &e->det_algo : &e->algo;
+    size_t ws_bytes = st->deterministic ? e->det_ws_bytes : e->ws_bytes;
     void *ws = NULL;
     if (ws_bytes > 0) {
         if (st->cu.is_capturing) {

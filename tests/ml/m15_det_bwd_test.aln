@@ -697,6 +697,66 @@
       (print-err (cat "  [BENCH] " label ": SET_DETERMINISTIC 0 = " (str t0) " ms, 1 = " (str t1) " ms"))
       t)))
 
+;; Downloads a 9-element i64 LT_SYM_STATS vector (index 4 = lt_cache_misses, index 6 = lt_bucket_hits).
+(def- lt-sym-stats! ((sess rt/RtSession) (hs i64)) -> i64-vec (!io !fs-ro !net !try)
+  (verb! sess "LT_SYM_STATS" (list (str hs) "0"))
+  (must (rt/rt-download-i64 sess hs) "dl lt sym stats"))
+
+;; Regression test: a BF16 forward epilogue GEMM cached via cold-bucketing under SET_DETERMINISTIC 0
+;; must re-prepare exact-shape heuristic #0 after flipping SET_DETERMINISTIC 0 -> 1 and match a fresh
+;; SET_DETERMINISTIC 1 daemon bit-for-bit.
+(def- lt-det-flip-section! ((rt-bin str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((a1-v (gen (fx* 128 256) 901 0.5 t))
+         (a2-v (gen (fx* 192 256) 902 0.5 t))
+         (b-v (gen (fx* 256 256) 903 0.5 t))
+         (bi-v (gen 256 904 0.25 t))
+         (ha1 (up! sess a1-v t)) (ha2 (up! sess a2-v t))
+         (hb (up! sess b-v t)) (hbi (up! sess bi-v t))
+         (hd1 (alloc! sess "bf16" (fx* 128 256))) (hd2 (alloc! sess "bf16" (fx* 192 256)))
+         (hs (alloc! sess "i64" 9)))
+    (set-det! sess nil)
+    (let ((probe (rt/rt-rpc sess (cat "LT_GEMM bias " (str ha1) " " (str hb) " " (str hd1) " 128 256 256 0 1 " (str hbi) " 0"))))
+      (if (eq (car probe) 'err)
+        (let ((emsg (str (cdr probe))))
+          (free-all! sess (list ha1 ha2 hb hbi hd1 hd2 hs))
+          (if (s/contains emsg "could not load cuBLASLt")
+            (progn (print-err (cat "  [SKIP] LT_GEMM bias det-flip check: " emsg)) t)
+            (error (cat "LT_GEMM bias probe failed: " emsg))))
+        (progn
+          (verb! sess "LT_GEMM" (list "bias" (str ha2) (str hb) (str hd2) "192" "256" "256" "0" "1" (str hbi) "0"))
+          (let* ((st0 (lt-sym-stats! sess hs))
+                 (bhits (i64-vec-ref st0 6))
+                 (miss0 (i64-vec-ref st0 4)))
+            (check! (cat "LT_GEMM bias M=192 cold-bucket hit before det flip (lt_bucket_hits=" (str bhits) ")")
+                    (fx> bhits 0))
+            (set-det! sess t)
+            (verb! sess "LT_GEMM" (list "bias" (str ha2) (str hb) (str hd2) "192" "256" "256" "0" "1" (str hbi) "0"))
+            (let* ((st1 (lt-sym-stats! sess hs))
+                   (miss1 (i64-vec-ref st1 4))
+                   (out-flip (dl! sess hd2)))
+              (check! (cat "LT_GEMM bias 0->1 flip re-prepares exact-shape heuristic #0 (misses "
+                           (str miss0) " -> " (str miss1) ")")
+                      (fx> miss1 miss0))
+              (free-all! sess (list ha1 ha2 hb hbi hd1 hd2 hs))
+              (let* ((s2 (must (rt/rt-start-device rt-bin "cuda" 0) "fresh det daemon"))
+                     (res (xa-try
+                            (lambda () -> f32-vec
+                              (let* ((fa2 (up! s2 a2-v t)) (fb (up! s2 b-v t)) (fbi (up! s2 bi-v t))
+                                     (fd2 (alloc! s2 "bf16" (fx* 192 256))))
+                                (set-det! s2 t)
+                                (verb! s2 "LT_GEMM"
+                                       (list "bias" (str fa2) (str fb) (str fd2) "192" "256" "256" "0" "1" (str fbi) "0"))
+                                (let ((out (dl! s2 fd2)))
+                                  (free-all! s2 (list fa2 fb fbi fd2))
+                                  out))))))
+                (close! s2 "lt det flip fresh")
+                (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil)
+                (check! "LT_GEMM bias 0->1 flip matches fresh SET_DETERMINISTIC 1 daemon bit-for-bit"
+                        (bits-eq out-flip (at res 1)))
+                (print-err (cat "  [PASS] LT_GEMM bias cold-bucket 0->1 det flip: lt_bucket_hits=" (str bhits)
+                                ", misses " (str miss0) " -> " (str miss1) ", bit-identical to fresh det daemon"))
+                t))))))))
+
 ;; Entry: every section on CUDA device 0 (or [SKIP-SUITE] without one); --quick sections 1-2, --bench timings.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -714,6 +774,7 @@
           (t
            (embed-section! sess)
            (fa-section! sess)
+           (lt-det-flip-section! rt-bin sess)
            (close! sess "kernel sections")
            (if (cli-has args "--quick")
              nil

@@ -27,8 +27,8 @@
           RingAttnState ringattnstate-p ringattnstate-sess ringattnstate-pg
           ringattnstate-rank ringattnstate-world ringattnstate-cfg
           ring-attn-new! ring-attn-free!
-          ring-attn-split-zigzag! ring-attn-gather-zigzag!
-          ring-attn-fwd! ring-attn-fwd-timed! ring-attn-bwd!
+          ring-attn-with-io ring-attn-split-zigzag! ring-attn-gather-zigzag!
+          ring-attn-fwd! ring-attn-fwd-save! ring-attn-fwd-timed! ring-attn-bwd!
           ring-attn-o0 ring-attn-o1 ring-attn-lse0 ring-attn-lse1
           ring-attn-norm0 ring-attn-norm1
           ring-attn-dq0 ring-attn-dq1 ring-attn-dk0 ring-attn-dk1
@@ -521,12 +521,21 @@
       (shm-cp-kv-done! sess pg 0)
       (must (cs/stream-wait-event! sess 0 (rg rs "ev-kp")) "shm fwd wait kv put")))
 
-  ;; Runs Zig-Zag Ring FlashAttention-2 forward on rank-local (q0, q1, k0, k1, v0, v1).
-  ;; Populates ring-attn-o0/o1, ring-attn-lse0/lse1 (and norm0/norm1 when need-bwd is set).
-  (def ring-attn-fwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
-                       (overlap bool)) -> any (!io !net !try)
+  ;; Returns a RingAttnState view targeting caller-owned (o0, o1, lse0, lse1) slots with zero copies.
+  (def ring-attn-with-io ((rs RingAttnState) (o0 i64) (o1 i64) (lse0 i64) (lse1 i64)) -> RingAttnState
+    (let* ((st0 (ringattnstate-st rs))
+           (st1 (put (put (put (put st0 "o0-out" o0) "o1-out" o1) "lse0" lse0) "lse1" lse1))
+           (st2 (if (ringattncfg-bf16 (ringattnstate-cfg rs)) st1 (put (put st1 "o0-acc" o0) "o1-acc" o1))))
+      (make-ringattnstate (ringattnstate-sess rs) (ringattnstate-pg rs)
+                          (ringattnstate-rank rs) (ringattnstate-world rs)
+                          (ringattnstate-cfg rs) st2)))
+
+  ;; Runs Zig-Zag Ring FlashAttention-2 forward writing directly into rs's bound o0/o1/lse0/lse1 slots
+  ;; without populating norm0/norm1 (for selective-checkpointing callers that build norm in backward).
+  (def ring-attn-fwd-save! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
+                            (overlap bool)) -> any (!io !net !try)
     (let* ((sess (ringattnstate-sess rs)) (cfg (ringattnstate-cfg rs))
-           (nq (rg rs "nq")) (q-rows (rg rs "q-rows")) (bf (ringattncfg-bf16 cfg)))
+           (nq (rg rs "nq")) (bf (ringattncfg-bf16 cfg)))
       (if (and (rg rs "shm-cp") overlap (fx> (ringattnstate-world rs) 1))
         (shm-fwd-go! rs q0 q1 k0 k1 v0 v1)
         (progn
@@ -537,12 +546,20 @@
           (must (xf/xf-cast! sess (rg rs "o0-acc") (rg rs "o0-out") nq) "cast o0")
           (must (xf/xf-cast! sess (rg rs "o1-acc") (rg rs "o1-out") nq) "cast o1"))
         nil)
+      t))
+
+  ;; Runs Zig-Zag Ring FlashAttention-2 forward on rank-local (q0, q1, k0, k1, v0, v1).
+  ;; Populates ring-attn-o0/o1, ring-attn-lse0/lse1 (and norm0/norm1 when need-bwd is set).
+  (def ring-attn-fwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
+                       (overlap bool)) -> any (!io !net !try)
+    (ring-attn-fwd-save! rs q0 q1 k0 k1 v0 v1 overlap)
+    (let ((sess (ringattnstate-sess rs)) (q-rows (rg rs "q-rows")) (bf (ringattncfg-bf16 (ringattnstate-cfg rs))))
       (if (rg rs "need-bwd")
         (progn
           (must (ring-attn-lse-to-norm! sess (rg rs "lse0") (rg rs "norm0") q-rows bf) "norm0")
           (must (ring-attn-lse-to-norm! sess (rg rs "lse1") (rg rs "norm1") q-rows bf) "norm1"))
-        nil)
-      t))
+        nil))
+    t)
 
   ;; Runs Ring-Attention forward and returns elapsed wall time in ms after syncing the device.
   (def ring-attn-fwd-timed! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
