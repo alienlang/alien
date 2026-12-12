@@ -531,7 +531,11 @@ pub fn xa_gtyp_unify_vn(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
         }
     } else if al_truthy(&(xa_gtyp_vn_p(t1))) {
         if (t2 == nth(1, t1)) {
-            xa_gtyp_unify_loop_n(rem, subst, n)
+            if (xa_gtyp_eff_claim_neg_p(nth(2, t1), subst)).is_none() {
+                xa_gtyp_unify_loop_n(rem, subst, n)
+            } else {
+                cons(None, subst)
+            }
         } else if ((nth(1, t1) == "vec") &&
             pairp(t2) &&
             (head(t2) == "g") &&

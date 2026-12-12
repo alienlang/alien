@@ -1562,16 +1562,19 @@ def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim):
     )
     fnidx = (None if (ft2 is None) else xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, {}))
     st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd)
-    st0b = (
-        xa_gtyp_with_fn_noms(
-            keys,
-            xa_gtyp_with_pid_noms(
+    st0b = xa_gtyp_with_nt_noms(
+        keys,
+        (
+            xa_gtyp_with_fn_noms(
                 keys,
-                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                xa_gtyp_with_pid_noms(
+                    keys,
+                    xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                )
             )
+            if al_truthy(has_gen)
+            else st0a
         )
-        if al_truthy(has_gen)
-        else st0a
     )
     evtbl = (xa_gtyp_effvar_tbl(keys, st0b) if al_truthy(has_gen) else None)
     st0_2 = (st0b if (evtbl is None) else map_put(st0b, " ?effcov", evtbl))
@@ -2920,16 +2923,19 @@ def xa_gtyp_check_mod_lim_sub(names, chk_names, funs, tops, ft2, st0, msets, wli
     )
     fnidx = (None if (ft2 is None) else xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, {}))
     st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd)
-    st0b = (
-        xa_gtyp_with_fn_noms(
-            keys,
-            xa_gtyp_with_pid_noms(
+    st0b = xa_gtyp_with_nt_noms(
+        keys,
+        (
+            xa_gtyp_with_fn_noms(
                 keys,
-                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                xa_gtyp_with_pid_noms(
+                    keys,
+                    xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                )
             )
+            if al_truthy(has_gen)
+            else st0a
         )
-        if al_truthy(has_gen)
-        else st0a
     )
     evtbl = (xa_gtyp_effvar_tbl(keys, st0b) if al_truthy(has_gen) else None)
     st0_2 = (st0b if (evtbl is None) else map_put(st0b, " ?effcov", evtbl))

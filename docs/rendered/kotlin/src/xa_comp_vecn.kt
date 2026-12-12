@@ -581,7 +581,11 @@ fun xaGtypUnifyVn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
         xaGtypVnP(t1) != null -> {
             when {
                 t2 == nth(1L, t1) -> {
-                    return xaGtypUnifyLoopN(rem, subst, n)
+                    if ((xaGtypEffClaimNegP(nth(2L, t1), subst)) == null) {
+                        return xaGtypUnifyLoopN(rem, subst, n)
+                    } else {
+                        return Pair(null, subst)
+                    }
                 }
                 (nth(1L, t1) == "vec" &&
                     pairp(t2) &&

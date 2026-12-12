@@ -267,22 +267,25 @@ pub fn xa_gtyp_eff_erase_args_bad_p(name: Val, mode: Val, args: Val, idx: Val, s
     }
 }
 
-/// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-/// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-/// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+/// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+/// invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+/// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 pub fn xa_gtyp_eff_erase_bad_p(t1: Val, subst: Val) -> Val {
-    if pairp(t1) {
-        if ((head(t1) == "g") || (head(t1) == "m")) {
-            al_or(
-                xa_gtyp_eff_erase_args_bad_p(nth(1, t1), xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), 0, subst),
-                || xa_gtyp_erase_neg_p(t1, subst)
-            )
+    al_or(
+        (if al_truthy(&(xa_gtyp_vn_p(t1))) { xa_gtyp_eff_claim_neg_p(nth(2, t1), subst) } else { None }),
+        || if pairp(t1) {
+            if ((head(t1) == "g") || (head(t1) == "m")) {
+                al_or(
+                    xa_gtyp_eff_erase_args_bad_p(nth(1, t1), xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), 0, subst),
+                    || xa_gtyp_erase_neg_p(t1, subst)
+                )
+            } else {
+                None
+            }
         } else {
             None
         }
-    } else {
-        None
-    }
+    )
 }
 
 /// Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,

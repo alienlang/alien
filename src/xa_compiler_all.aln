@@ -307318,27 +307318,37 @@ RH U2 ^ !RH0 xA8w
          (xa-nt-err (cat "invalid field name " (format-sexp f))))))
     (t (xa-nt-err "expected (newtype Name BaseType [field-name])"))))
 
-;; Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+;; Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 (def xa-nt-len-slot (t0)
   (let* ((hn0 (xa-nt-head-name t0))
          (hn (if (and (stringp hn0) (> (len hn0) 1) (equal (at hn0 0) 33)) (sub hn0 1 (len hn0)) hn0)))
     (cond
       ((null hn) nil)
-      ((and (equal hn "vec") (equal (xa-list-len t0) 3)) (nth 2 t0))
+      ((and (xa-str-in hn "vec" "vector") (equal (xa-list-len t0) 3)) (nth 2 t0))
       ((and (xa-str-in hn "f64-vec" "i64-vec" "f32-vec" "i32-vec" "u8-vec") (equal (xa-list-len t0) 2)) (nth 1 t0))
       (t nil))))
+
+;; Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+(def xa-nt-chk-len-expr (stk tps)
+  (if (null stk)
+    t
+    (let ((e (car stk)))
+      (cond
+        ((and (symbolp e) (not (null e)) (member (string-downcase (str e)) tps))
+         (xa-nt-err (cat "length parameter " (cat (format-sexp e) " is not supported in a newtype header"))))
+        ((pairp e) (xa-nt-chk-len-expr (cons (car e) (cons (cdr e) (cdr stk))) tps))
+        (t (xa-nt-chk-len-expr (cdr stk) tps))))))
 
 ;; Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17).
 (def xa-nt-chk-no-len-param (stk tps)
   (if (null stk)
     t
     (let* ((t0 (car stk))
-           (ls (xa-nt-len-slot t0)))
-      (cond
-        ((and (symbolp ls) (not (null ls)) (member (string-downcase (str ls)) tps))
-         (xa-nt-err (cat "length parameter " (cat (format-sexp ls) " is not supported in a newtype header"))))
-        ((and (pairp t0) (xa-proper-list-p t0)) (xa-nt-chk-no-len-param (xa-rev-prepend t0 (cdr stk)) tps))
-        (t (xa-nt-chk-no-len-param (cdr stk) tps))))))
+           (ls (xa-nt-len-slot t0))
+           (_l (if (null ls) t (xa-nt-chk-len-expr (list ls) tps))))
+      (if (and (pairp t0) (xa-proper-list-p t0))
+        (xa-nt-chk-no-len-param (xa-rev-prepend t0 (cdr stk)) tps)
+        (xa-nt-chk-no-len-param (cdr stk) tps)))))
 
 ;; Lowercased names of a header's plain type parameters.
 (def xa-nt-hdr-tparams (hdr acc)
@@ -339485,13 +339495,14 @@ RH U2 ^ !RH0 xA8w
         t
         (xa-gtyp-eff-erase-args-bad-p name mode (cdr args) (+ idx 1) subst)))))
 
-;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-;; contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+;; invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 (def xa-gtyp-eff-erase-bad-p (t1 subst)
-  (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
-       (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
-           (xa-gtyp-erase-neg-p t1 subst))))
+  (or (and (xa-gtyp-vn-p t1) (xa-gtyp-eff-claim-neg-p (nth 2 t1) subst))
+      (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
+           (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+               (xa-gtyp-erase-neg-p t1 subst)))))
 
 ;; Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
 ;; as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`, or `(pick x r)` of
@@ -347454,12 +347465,17 @@ RH U2 ^ !RH0 xA8w
     nil))
 
 ;; Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-;; claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
-;; which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
-;; unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
+;; claim (`xa-gtyp-eff-claim-p`), owing one (`xa-gtyp-eff-claim-neg-p`), or under `--strict-types` carrying a typed
+;; `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`) is kept. A missing key yields `nil`, through which no callback
+;; or `send` can forge the protocol, so typed-map lookups stay usable while preserving effect and actor contracts.
 (def xa-gtyp-get-claim-val (vt subst)
   (let ((r (xa-gtyp-resolve-eval vt subst nil)))
-    (if (and (not (null r)) (or (xa-gtyp-eff-claim-p (list r) subst 0) (xa-gtyp-eff-claim-neg-p r subst))) r nil)))
+    (if (and (not (null r))
+             (or (xa-gtyp-eff-claim-p (list r) subst 0)
+                 (xa-gtyp-eff-claim-neg-p r subst)
+                 (and (xa-gtyp-subst-strict-p subst) (xa-gtyp-type-has-typed-pid-p r subst))))
+      r
+      nil)))
 
 ;; At a direct call of `hn`, a verified pure higher-order function (`" ?xsafe <hn>"` from the capability pass: its
 ;; dynamic calls of the parameters at those indices need no `!dyn`), refuses an argument there whose function type
@@ -350405,12 +350421,13 @@ RH U2 ^ !RH0 xA8w
          (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
          (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
-         (st0b (if has-gen
-                 (xa-gtyp-with-fn-noms keys
-                   (xa-gtyp-with-pid-noms keys
-                     (xa-gtyp-with-claim-noms keys
-                       (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
-                 st0a))
+         (st0b (xa-gtyp-with-nt-noms keys
+                 (if has-gen
+                   (xa-gtyp-with-fn-noms keys
+                     (xa-gtyp-with-pid-noms keys
+                       (xa-gtyp-with-claim-noms keys
+                         (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                   st0a)))
          (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
          (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
@@ -351381,12 +351398,13 @@ RH U2 ^ !RH0 xA8w
          (fnidx (if (null ft2) nil (xa-gtyp-build-ft2-norm (map-keys ft2) ft2 gidx has-gen st1 (map))))
          (st0a (put (put (put (put (put (put (put st1 " ?gfn-index" gidx) " ?gfntp-index" tpidx) " ?gfneff-index" efidx)
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
-         (st0b (if has-gen
-                 (xa-gtyp-with-fn-noms keys
-                   (xa-gtyp-with-pid-noms keys
-                     (xa-gtyp-with-claim-noms keys
-                       (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
-                 st0a))
+         (st0b (xa-gtyp-with-nt-noms keys
+                 (if has-gen
+                   (xa-gtyp-with-fn-noms keys
+                     (xa-gtyp-with-pid-noms keys
+                       (xa-gtyp-with-claim-noms keys
+                         (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                   st0a)))
          (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
          (st0 (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
@@ -351572,8 +351590,49 @@ RH U2 ^ !RH0 xA8w
       ((not (pairp d)) nil)
       (t (xa-gtyp-type-has-fn-loop (list d) subst)))))
 
-;; Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
-;; generic newtype application).
+;; True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
+(def xa-gtyp-nom-nt-p (t0 st0)
+  (let ((tbl (if (null st0) nil (xa-sb-get-val " ?ntnoms" st0))))
+    (and (not (null tbl))
+      (let ((nm (xa-gtyp-claim-nom-name t0)))
+        (and (not (null nm)) (not (null (get tbl nm))))))))
+
+;; `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
+(def xa-gtyp-with-nt-noms (keys st0)
+  (if (null (xa-nte-needed-p st0))
+    st0
+    (let ((tbl (xa-gtyp-nt-noms keys st0)))
+      (if (null tbl) st0 (put st0 " ?ntnoms" tbl)))))
+
+;; Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
+(def xa-gtyp-nt-noms (keys st0)
+  (let ((decls (xa-gtyp-claim-decls keys st0 nil)))
+    (if (null decls) nil (xa-gtyp-nt-fix decls nil st0))))
+
+;; Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
+(def xa-gtyp-nt-fix (decls tbl st0)
+  (let ((r (xa-gtyp-nt-pass decls tbl st0 nil nil)))
+    (if (nth 0 r) (xa-gtyp-nt-fix (nth 2 r) (nth 1 r) st0) tbl)))
+
+;; One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
+(def xa-gtyp-nt-pass (decls tbl st0 moved pend)
+  (if (null decls)
+    (list moved tbl pend)
+    (let* ((d (car decls))
+           (st1 (if (null tbl) st0 (put st0 " ?ntnoms" tbl))))
+      (if (xa-gtyp-any-nt-p (cdr d) st1)
+        (xa-gtyp-nt-pass (cdr decls) (xa-avl-put (car d) t tbl) st0 t pend)
+        (xa-gtyp-nt-pass (cdr decls) tbl st0 moved (cons d pend))))))
+
+;; True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
+(def xa-gtyp-any-nt-p (ts st0)
+  (cond
+    ((null ts) nil)
+    ((xa-gtyp-type-has-nt-p (car ts) st0 nil) t)
+    (t (xa-gtyp-any-nt-p (cdr ts) st0))))
+
+;; Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+;; generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
 (def xa-gtyp-type-has-nt-loop (stk st0 subst)
   (if (null stk)
     nil
@@ -351581,10 +351640,11 @@ RH U2 ^ !RH0 xA8w
           (rem (cdr stk)))
       (cond
         ((null d) (xa-gtyp-type-has-nt-loop rem st0 subst))
-        ((stringp d) (if (xa-nt-code-p d) t (xa-gtyp-type-has-nt-loop rem st0 subst)))
+        ((stringp d) (if (or (xa-nt-code-p d) (xa-gtyp-nom-nt-p d st0)) t (xa-gtyp-type-has-nt-loop rem st0 subst)))
         ((not (pairp d)) (xa-gtyp-type-has-nt-loop rem st0 subst))
         ((or (equal (car d) "g") (equal (car d) "m"))
-         (if (and (stringp (nth 1 d)) (not (null (xa-nt-rep (nth 1 d) st0))))
+         (if (or (and (stringp (nth 1 d)) (not (null (xa-nt-rep (nth 1 d) st0))))
+                 (xa-gtyp-nom-nt-p d st0))
            t
            (let* ((s1 (xa-rev-prepend (nth 2 d) rem))
                   (lits (xa-nth-safe 3 d))
@@ -351607,14 +351667,15 @@ RH U2 ^ !RH0 xA8w
          (xa-gtyp-type-has-nt-loop (xa-rev-prepend (nth 1 d) rem) st0 subst))
         (t (xa-gtyp-type-has-nt-loop rem st0 subst))))))
 
-;; True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+;; True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+;; declared fields; O(1) nil when the module declares no newtypes).
 (def xa-gtyp-type-has-nt-p (t0 st0 subst)
   (if (null (xa-nte-needed-p st0))
     nil
     (let ((d (xa-gtyp-deref t0 subst)))
       (cond
         ((null d) nil)
-        ((stringp d) (xa-nt-code-p d))
+        ((stringp d) (or (xa-nt-code-p d) (xa-gtyp-nom-nt-p d st0)))
         ((not (pairp d)) nil)
         (t (xa-gtyp-type-has-nt-loop (list d) st0 subst))))))
 
@@ -369359,7 +369420,10 @@ RH U2 ^ !RH0 xA8w
            (t (cons nil (cdr lr)))))))
     ((xa-gtyp-vn-p t1)
      (cond
-       ((equal t2 (nth 1 t1)) (xa-gtyp-unify-loop-n rem subst n))
+       ((equal t2 (nth 1 t1))
+        (if (null (xa-gtyp-eff-claim-neg-p (nth 2 t1) subst))
+          (xa-gtyp-unify-loop-n rem subst n)
+          (cons nil subst)))
        ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
           (equal (nth 1 t2) "vec") (equal (xa-list-len (nth 2 t2)) 1))
         (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (car (nth 2 t2)) subst)
@@ -375315,10 +375379,10 @@ RH U2 ^ !RH0 xA8w
       (list '__xa_contract_check expr (xa-ref-wr-var) (cdr p)
         (cat "Contract violation: " (cat hs (cat " element written into " (cat (str nm) " failed refinement check"))))))))
 
-;; Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-;; `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-;; binder in scope with a refined-element container type, so the written key and element are checked; every other
-;; node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+;; Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+;; `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+;; `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+;; key and element are checked; every other node is returned unchanged.
 (def xa-ref-wr-fix (node env cx)
   (let ((hs (if (and (pairp node) (symbolp (car node))) (xa-ref-low (car node)) "")))
     (if (and (equal hs "funcall") (pairp (cdr node)) (symbolp (nth 1 node)) (not (null (nth 1 node)))
@@ -375326,29 +375390,57 @@ RH U2 ^ !RH0 xA8w
       (cons (car node) (xa-ref-wr-fix-direct (cdr node) env cx))
       (xa-ref-wr-fix-direct node env cx))))
 
+;; Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+(def xa-ref-wr-recv-parts (c hs env cx)
+  (let* ((rc (xa-ref-wr-recv c))
+         (ty (if (and (symbolp rc) (not (null rc)) (null (xa-sb-get-val hs env))) (xa-sb-get-val (xa-ref-low rc) env) nil)))
+    (if (or (null ty) (equal ty " ?sh")) nil (cons rc (xa-ref-wr-parts ty (nth 0 cx) (nth 1 cx))))))
+
+;; Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+;; refined binder of matching container kind `want` (`"vec"` or `"map"`).
+(def xa-ref-wr-merge-fix (node hs want env cx)
+  (let* ((a (nth 1 node))
+         (b (nth 2 node))
+         (pa (xa-ref-wr-recv-parts a hs env cx))
+         (pb (xa-ref-wr-recv-parts b hs env cx))
+         (a-ok (and (not (null pa)) (not (null (cdr pa))) (equal (nth 0 (cdr pa)) want)))
+         (b-ok (and (not (null pb)) (not (null (cdr pb))) (equal (nth 0 (cdr pb)) want))))
+    (cond
+      ((and a-ok b-ok)
+       (list (car node) (xa-ref-wr-wrap-all a (cdr pb) cx hs (car pb)) (xa-ref-wr-wrap-all b (cdr pa) cx hs (car pa))))
+      (a-ok (list (car node) a (xa-ref-wr-wrap-all b (cdr pa) cx hs (car pa))))
+      (b-ok (list (car node) (xa-ref-wr-wrap-all a (cdr pb) cx hs (car pb)) b))
+      (t node))))
+
 ;; `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
 ;; container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-;; see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
+;; see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
 (def xa-ref-wr-fix-direct (node env cx)
   (let* ((hs (if (and (pairp node) (symbolp (car node))) (xa-ref-low (car node)) ""))
-         (n (if (xa-str-in hs "vec-set" "put" "map-put" "pvec-set" "pvec-push" "map-merge") (xa-list-len node) 0))
-         (c (if (> n 2) (nth 1 node) nil))
-         (rc (xa-ref-wr-recv c))
-         (ty (if (and (symbolp rc) (not (null rc)) (null (xa-sb-get-val hs env))) (xa-sb-get-val (xa-ref-low rc) env) nil))
-         (parts (if (or (null ty) (equal ty " ?sh")) nil (xa-ref-wr-parts ty (nth 0 cx) (nth 1 cx))))
-         (kind (if (null parts) "" (nth 0 parts))))
+         (n (if (xa-str-in hs "vec-set" "vec-push" "vec-append" "put" "map-put" "pvec-set" "pvec-push" "map-merge")
+              (xa-list-len node) 0)))
     (cond
-      ((and (equal n 4) (equal kind "vec") (xa-str-in hs "vec-set" "put"))
-       (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 4) (equal kind "map") (xa-str-in hs "put" "map-put"))
-       (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 1 parts) cx hs rc) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 4) (equal kind "pvec") (equal hs "pvec-set"))
-       (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 3) (equal kind "pvec") (equal hs "pvec-push"))
-       (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 3) (equal kind "map") (equal hs "map-merge"))
-       (list (car node) c (xa-ref-wr-wrap-all (nth 2 node) parts cx hs rc)))
-      (t node))))
+      ((and (equal n 3) (equal hs "vec-append")) (xa-ref-wr-merge-fix node hs "vec" env cx))
+      ((and (equal n 3) (equal hs "map-merge")) (xa-ref-wr-merge-fix node hs "map" env cx))
+      ((<= n 2) node)
+      (t
+       (let* ((c (nth 1 node))
+              (rp (xa-ref-wr-recv-parts c hs env cx))
+              (rc (if (null rp) nil (car rp)))
+              (parts (if (null rp) nil (cdr rp)))
+              (kind (if (null parts) "" (nth 0 parts))))
+         (cond
+           ((and (equal n 4) (equal kind "vec") (xa-str-in hs "vec-set" "put"))
+            (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 3) (equal kind "vec") (equal hs "vec-push"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 4) (equal kind "map") (xa-str-in hs "put" "map-put"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 1 parts) cx hs rc) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 4) (equal kind "pvec") (equal hs "pvec-set"))
+            (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 3) (equal kind "pvec") (equal hs "pvec-push"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
+           (t node)))))))
 
 ;; Wraps a whole merged-in map `expr` in a `__xa_contract_check` of the refined map's all-entries predicate.
 (def xa-ref-wr-wrap-all (expr parts cx hs nm)
@@ -379386,12 +379478,12 @@ RH U2 ^ !RH0 xA8w
   (if (nth 1 f) (nth 2 f) (xa-gtyp-mk-opt (nth 2 f))))
 
 ;; Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-(def xa-gtrec-join-all (fields acc dyn)
+(def xa-gtrec-join-all (fields acc dyn strict-p)
   (cond
     ((null fields) (cons (if (eq acc 'none) "nil" acc) dyn))
-    ((eq acc 'none) (xa-gtrec-join-all (cdr fields) (nth 2 (car fields)) dyn))
-    (t (let ((jr (xa-gtyp-join2-strict acc (nth 2 (car fields)) dyn nil)))
-         (xa-gtrec-join-all (cdr fields) (car jr) (cdr jr))))))
+    ((eq acc 'none) (xa-gtrec-join-all (cdr fields) (nth 2 (car fields)) dyn strict-p))
+    (t (let ((jr (xa-gtyp-join2-strict acc (nth 2 (car fields)) dyn strict-p)))
+         (xa-gtrec-join-all (cdr fields) (car jr) (cdr jr) strict-p)))))
 
 ;; Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
 (def xa-gtrec-key-union (kt subst)
@@ -379432,7 +379524,7 @@ RH U2 ^ !RH0 xA8w
       ((and (xa-gtrec-f-open fv) (vec-ref state 10))
        (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
       ((xa-gtrec-f-open fv) (cons nil dyn))
-      (t (let ((jr (xa-gtrec-join-all fs 'none dyn)))
+      (t (let ((jr (xa-gtrec-join-all fs 'none dyn (vec-ref state 10))))
            (cons (xa-gtyp-mk-opt (car jr)) (cdr jr)))))))
 
 ;; Checks that a value of type `vt` fits field type `ft`, returning the updated dyn or nil. `put` and `get-or` carry
@@ -379452,12 +379544,13 @@ RH U2 ^ !RH0 xA8w
 (def xa-gtrec-op-get-or (fv kt dt state dyn)
   (let* ((k (xa-gtrec-key-lit kt (car dyn)))
          (fs (xa-gtrec-f-fields fv))
-         (dd (xa-gtyp-deref dt (car dyn))))
+         (dd (xa-gtyp-deref dt (car dyn)))
+         (sp (vec-ref state 10)))
     (cond
-      ((and (null k) (xa-gtrec-f-open fv) (vec-ref state 10))
+      ((and (null k) (xa-gtrec-f-open fv) sp)
        (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
       ((null k)
-       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn)))
+       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn sp)))
       ((null (xa-gtrec-field fs k))
        (if (xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state k fs) (cons dt dyn)))
       (t
@@ -379466,9 +379559,9 @@ RH U2 ^ !RH0 xA8w
               (fit (if (equal dd "nil") dyn (xa-gtrec-fits dt ft dyn))))
          (cond
            ((and (null (nth 1 f)) (xa-gtyp-ja-wash-p dt ft (car dyn)))
-            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn sp))
            ((and (null fit) (null (xa-gtrec-f-rigid-p fv)) (null (xa-gtyp-eff-cast-bad-p ft (car dyn))))
-            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn sp))
            ((null fit)
             (xa-gtrec-err state (cat "default for record key " (cat k (cat " expects " (cat (xa-gtyp-fmt-eval ft (car dyn) nil)
               (cat ", got " (xa-gtyp-fmt-eval dt (car dyn) nil))))))))
@@ -379493,11 +379586,13 @@ RH U2 ^ !RH0 xA8w
             (xa-gtrec-put-rigid-keys (cdr ks) fv vt state d1)))))))
 
 ;; Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-(def xa-gtrec-widen-map (fs kt vt dyn)
+(def xa-gtrec-widen-map (fs kt vt dyn strict-p)
   (if (xa-gtrec-neg-claim-p fs (car dyn))
     (error "Type error: a record whose fields make a negative effect claim cannot widen to a map")
-    (let* ((jk (xa-gtyp-join2-strict kt "sym" dyn nil))
-           (jv (if (eq vt 'none) (xa-gtrec-join-all fs 'none (cdr jk)) (xa-gtrec-join-all fs vt (cdr jk)))))
+    (let* ((jk (xa-gtyp-join2-strict kt "sym" dyn strict-p))
+           (jv (if (eq vt 'none)
+                 (xa-gtrec-join-all fs 'none (cdr jk) strict-p)
+                 (xa-gtrec-join-all fs vt (cdr jk) strict-p))))
       (cons (list "g" "map" (list (car jk) (car jv))) (cdr jv)))))
 
 ;; Types `(put r k v)` (Section 4.4): rigid records keep their type and check the value; literal records grow or
@@ -379513,7 +379608,7 @@ RH U2 ^ !RH0 xA8w
          (cons (xa-gtyp-resolve-eval t0 (car dyn) nil) (xa-gtrec-put-rigid-keys ks fv pv state dyn))))
       ((not (null k))
        (cons (xa-gtrec-mk (xa-gtrec-field-put (xa-gtrec-f-fields fv) k t pv nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)) dyn))
-      (t (xa-gtrec-widen-map (xa-gtrec-f-fields fv) kt pv dyn)))))
+      (t (xa-gtrec-widen-map (xa-gtrec-f-fields fv) kt pv dyn (vec-ref state 10))))))
 
 ;; Types `(del r k)` (Section 4.4): a rigid record may drop only an optional declared key; a literal record removes
 ;; the field functionally.
@@ -379524,7 +379619,7 @@ RH U2 ^ !RH0 xA8w
     (cond
       ((and (null k) (xa-gtrec-f-rigid-p fv))
        (xa-gtrec-err state (cat "del on a record needs a declared key, got " (xa-gtyp-fmt-eval kt (car dyn) nil))))
-      ((null k) (xa-gtrec-widen-map fs kt 'none dyn))
+      ((null k) (xa-gtrec-widen-map fs kt 'none dyn (vec-ref state 10)))
       ((and (null f) (xa-gtrec-f-rigid-p fv)) (xa-gtrec-no-key state k fs))
       ((null f) (cons t0 dyn))
       ((and (xa-gtrec-f-rigid-p fv) (eq (nth 1 f) 'has))
@@ -381352,13 +381447,15 @@ RH U2 ^ !RH0 xA8w
     (let ((r (xa-mty-sync (car sdxs) env state dyn)))
       (xa-mty-msrc (cdr sdxs) env state (cdr r) (cons (car r) acc)))))
 
-;; Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
-;; default never binds as a refined newtype); returns `(type . dyn)`.
+;; Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
+;; and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
 (def xa-mty-eval-dflt (spec e env state dyn)
   (let* ((mr (xa-mty-sync (nth 1 spec) env state dyn))
          (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-nth-safe 4 spec) (xa-mty-cx state (cdr mr))))
          (exp (car fr))
          (dr (xa-mty-sync e env state (cdr fr)))
+         (_bc (if (or (null exp) (equal (car dr) "__err__")) t
+                (xa-gtrec-chk-binder-cast (car dr) exp (car (cdr dr)) "record pattern default")))
          (_nt (if (null exp) t (xa-nt-gchk-refined (car dr) exp state (cdr dr)))))
     (cond
       ((null exp) dr)

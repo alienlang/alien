@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 70 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -393,6 +393,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_gtyp_fn_pass(auto decls, auto tbl, auto moved, auto pend);
 [[nodiscard]] AlVal xa_gtyp_any_fn_p(auto ts, auto subst);
 [[nodiscard]] AlVal xa_gtyp_type_has_fn_p(auto t0, auto subst);
+[[nodiscard]] AlVal xa_gtyp_nt_noms(auto keys, auto st0);
+[[nodiscard]] AlVal xa_gtyp_nt_fix(auto decls, auto tbl, auto st0);
+[[nodiscard]] AlVal xa_gtyp_nt_pass(auto decls, auto tbl, auto st0, auto moved, auto pend);
+[[nodiscard]] AlVal xa_gtyp_any_nt_p(auto ts, auto st0);
+[[nodiscard]] AlVal xa_gtyp_type_has_nt_p(auto t0, auto st0, auto subst);
 [[nodiscard]] AlVal xa_gtyp_any_typed_pid_p(auto ts, auto subst);
 [[nodiscard]] AlVal xa_gtyp_strict_pid_rebind_loop(auto stk, auto dyn, auto n, auto chg);
 [[nodiscard]] AlVal xa_gtyp_strict_pid_bare_erasure_loop(auto stk, auto dyn, auto n);
@@ -712,8 +717,82 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
-/// generic newtype application).
+/// True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
+[[nodiscard]] AlVal xa_gtyp_nom_nt_p(auto t0, auto st0) {
+  const auto tbl = al_if(al_is_null(st0), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(" ?ntnoms", st0); });
+  return al_and(
+    (!al_is_null(tbl)),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto nm = xa_gtyp_claim_nom_name(t0);
+        return ((!al_is_null(nm)) && (!(al_is_null(al_get(tbl, nm)))));
+      }();
+    }
+  );
+}
+
+/// `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
+[[nodiscard]] AlVal xa_gtyp_with_nt_noms(auto keys, auto st0) {
+  if (al_is_null(xa_nte_needed_p(st0))) {
+    return st0;
+  } else {
+    const auto tbl = xa_gtyp_nt_noms(keys, st0);
+    if (al_is_null(tbl)) {
+      return st0;
+    } else {
+      return al_put(st0, " ?ntnoms", tbl);
+    }
+  }
+}
+
+/// Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
+[[nodiscard]] AlVal xa_gtyp_nt_noms(auto keys, auto st0) {
+  const auto decls = xa_gtyp_claim_decls(keys, st0, nullptr);
+  if (al_is_null(decls)) {
+    return nullptr;
+  } else {
+    return xa_gtyp_nt_fix(decls, nullptr, st0);
+  }
+}
+
+/// Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
+[[nodiscard]] AlVal xa_gtyp_nt_fix(auto decls, auto tbl, auto st0) {
+  const auto r = xa_gtyp_nt_pass(decls, tbl, st0, nullptr, nullptr);
+  if (al_truthy(al_nth(int64_t{0}, r))) {
+    return xa_gtyp_nt_fix(al_nth(int64_t{2}, r), al_nth(int64_t{1}, r), st0);
+  } else {
+    return tbl;
+  }
+}
+
+/// One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
+[[nodiscard]] AlVal xa_gtyp_nt_pass(auto decls, auto tbl, auto st0, auto moved, auto pend) {
+  if (al_is_null(decls)) {
+    return al_list(moved, tbl, pend);
+  } else {
+    const auto d = al_head(decls);
+    const auto st1 = al_if(al_is_null(tbl), [&]() { return st0; }, [&]() { return al_put(st0, " ?ntnoms", tbl); });
+    if (al_truthy(xa_gtyp_any_nt_p(al_tail(d), st1))) {
+      return xa_gtyp_nt_pass(al_tail(decls), xa_avl_put(al_head(d), true, tbl), st0, true, pend);
+    } else {
+      return xa_gtyp_nt_pass(al_tail(decls), tbl, st0, moved, al_cons(d, pend));
+    }
+  }
+}
+
+/// True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
+[[nodiscard]] AlVal xa_gtyp_any_nt_p(auto ts, auto st0) {
+  if (al_is_null(ts)) {
+    return nullptr;
+  } else if (al_truthy(xa_gtyp_type_has_nt_p(al_head(ts), st0, nullptr))) {
+    return true;
+  } else {
+    return xa_gtyp_any_nt_p(al_tail(ts), st0);
+  }
+}
+
+/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+/// generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
 [[nodiscard]] AlVal xa_gtyp_type_has_nt_loop(auto stk, auto st0, auto subst) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -723,7 +802,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_is_null(d)) {
       return xa_gtyp_type_has_nt_loop(rem, st0, subst);
     } else if (al_is_str(d)) {
-      if (al_truthy(xa_nt_code_p(d))) {
+      if (al_truthy(xa_nt_code_p(d)) || al_truthy(xa_gtyp_nom_nt_p(d, st0))) {
         return true;
       } else {
         return xa_gtyp_type_has_nt_loop(rem, st0, subst);
@@ -731,7 +810,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (!al_is_pair(d)) {
       return xa_gtyp_type_has_nt_loop(rem, st0, subst);
     } else if (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) {
-      if (al_is_str(al_nth(int64_t{1}, d)) && (!(al_is_null(xa_nt_rep(al_nth(int64_t{1}, d), st0))))) {
+      if ((al_is_str(al_nth(int64_t{1}, d)) && (!(al_is_null(xa_nt_rep(al_nth(int64_t{1}, d), st0))))) ||
+        al_truthy(xa_gtyp_nom_nt_p(d, st0))) {
         return true;
       } else {
         const auto s1 = xa_rev_prepend(al_nth(int64_t{2}, d), rem);
@@ -772,7 +852,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+/// True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+/// declared fields; O(1) nil when the module declares no newtypes).
 [[nodiscard]] AlVal xa_gtyp_type_has_nt_p(auto t0, auto st0, auto subst) {
   if (al_is_null(xa_nte_needed_p(st0))) {
     return nullptr;
@@ -781,7 +862,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_is_null(d)) {
       return nullptr;
     } else if (al_is_str(d)) {
-      return xa_nt_code_p(d);
+      return al_or(xa_nt_code_p(d), [&]() -> AlVal { return xa_gtyp_nom_nt_p(d, st0); });
     } else if (!al_is_pair(d)) {
       return nullptr;
     } else {

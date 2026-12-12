@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 89 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1395,10 +1395,10 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-/// `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-/// binder in scope with a refined-element container type, so the written key and element are checked; every other
-/// node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+/// Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+/// `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+/// `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+/// key and element are checked; every other node is returned unchanged.
 [[nodiscard]] AlVal xa_ref_wr_fix(auto node, auto env, auto cx) {
   const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node))), [&]() { return xa_ref_low(al_head(node)); }, [&]() { return ""; });
   if (al_equal(hs, "funcall") &&
@@ -1412,56 +1412,119 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-/// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-/// see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
-[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto env, auto cx) {
-  const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node))), [&]() { return xa_ref_low(al_head(node)); }, [&]() { return ""; });
-  const auto n = al_if(al_truthy(xa_str_in(hs, "vec-set", "put", "map-put", "pvec-set", "pvec-push", "map-merge")), [&]() { return xa_list_len(node); }, [&]() { return int64_t{0}; });
-  const auto c = al_if((n > int64_t{2}), [&]() { return al_nth(int64_t{1}, node); }, [&]() { return nullptr; });
+/// Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+[[nodiscard]] AlVal xa_ref_wr_recv_parts(auto c, auto hs, auto env, auto cx) {
   const auto rc = xa_ref_wr_recv(c);
   const auto ty = al_if((al_is_sym(rc) && (!al_is_null(rc)) && al_is_null(xa_sb_get_val(hs, env))), [&]() { return xa_sb_get_val(xa_ref_low(rc), env); }, [&]() { return nullptr; });
-  const auto parts = al_if((al_is_null(ty) || al_equal(ty, " ?sh")), [&]() { return nullptr; }, [&]() { return xa_ref_wr_parts(ty, al_nth(int64_t{0}, cx), al_nth(int64_t{1}, cx)); });
-  const auto kind = al_if(al_is_null(parts), [&]() { return ""; }, [&]() { return al_nth(int64_t{0}, parts); });
-  if (al_equal(n, int64_t{4}) &&
-    al_equal(kind, "vec") &&
-    al_truthy(xa_str_in(hs, "vec-set", "put"))) {
+  if (al_is_null(ty) || al_equal(ty, " ?sh")) {
+    return nullptr;
+  } else {
+    return al_cons(rc, xa_ref_wr_parts(ty, al_nth(int64_t{0}, cx), al_nth(int64_t{1}, cx)));
+  }
+}
+
+/// Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+/// refined binder of matching container kind `want` (`"vec"` or `"map"`).
+[[nodiscard]] AlVal xa_ref_wr_merge_fix(auto node, auto hs, auto want, auto env, auto cx) {
+  const auto a = al_nth(int64_t{1}, node);
+  const auto b = al_nth(int64_t{2}, node);
+  const auto pa = xa_ref_wr_recv_parts(a, hs, env, cx);
+  const auto pb = xa_ref_wr_recv_parts(b, hs, env, cx);
+  const auto a_ok = ((!al_is_null(pa)) &&
+    (!al_is_null(al_tail(pa))) &&
+    al_equal(al_nth(int64_t{0}, al_tail(pa)), want));
+  const auto b_ok = ((!al_is_null(pb)) &&
+    (!al_is_null(al_tail(pb))) &&
+    al_equal(al_nth(int64_t{0}, al_tail(pb)), want));
+  if (al_truthy(a_ok) && al_truthy(b_ok)) {
     return al_list(
       al_head(node),
-      c,
-      al_nth(int64_t{2}, node),
-      xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      xa_ref_wr_wrap_all(a, al_tail(pb), cx, hs, al_head(pb)),
+      xa_ref_wr_wrap_all(b, al_tail(pa), cx, hs, al_head(pa))
     );
-  } else if (al_equal(n, int64_t{4}) &&
-    al_equal(kind, "map") &&
-    al_truthy(xa_str_in(hs, "put", "map-put"))) {
-    return al_list(
-      al_head(node),
-      c,
-      xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{1}, parts), cx, hs, rc),
-      xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
-    );
-  } else if (al_equal(n, int64_t{4}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-set")) {
-    return al_list(
-      al_head(node),
-      c,
-      al_nth(int64_t{2}, node),
-      xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
-    );
-  } else if (al_equal(n, int64_t{3}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-push")) {
-    return al_list(
-      al_head(node),
-      c,
-      xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
-    );
-  } else if (al_equal(n, int64_t{3}) && al_equal(kind, "map") && al_equal(hs, "map-merge")) {
-    return al_list(
-      al_head(node),
-      c,
-      xa_ref_wr_wrap_all(al_nth(int64_t{2}, node), parts, cx, hs, rc)
-    );
+  } else if (al_truthy(a_ok)) {
+    return al_list(al_head(node), a, xa_ref_wr_wrap_all(b, al_tail(pa), cx, hs, al_head(pa)));
+  } else if (al_truthy(b_ok)) {
+    return al_list(al_head(node), xa_ref_wr_wrap_all(a, al_tail(pb), cx, hs, al_head(pb)), b);
   } else {
     return node;
+  }
+}
+
+/// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
+/// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
+/// see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
+[[nodiscard]] AlVal xa_ref_wr_fix_direct(auto node, auto env, auto cx) {
+  const auto hs = al_if((al_is_pair(node) && al_is_sym(al_head(node))), [&]() { return xa_ref_low(al_head(node)); }, [&]() { return ""; });
+  const auto n = [&]() -> AlVal {
+    if (al_truthy(xa_str_in(
+      hs,
+      "vec-set",
+      "vec-push",
+      "vec-append",
+      "put",
+      "map-put",
+      "pvec-set",
+      "pvec-push",
+      "map-merge"
+    ))) {
+      return xa_list_len(node);
+    } else {
+      return int64_t{0};
+    }
+  }();
+  if (al_equal(n, int64_t{3}) && al_equal(hs, "vec-append")) {
+    return xa_ref_wr_merge_fix(node, hs, "vec", env, cx);
+  } else if (al_equal(n, int64_t{3}) && al_equal(hs, "map-merge")) {
+    return xa_ref_wr_merge_fix(node, hs, "map", env, cx);
+  } else if (n <= int64_t{2}) {
+    return node;
+  } else {
+    const auto c = al_nth(int64_t{1}, node);
+    const auto rp = xa_ref_wr_recv_parts(c, hs, env, cx);
+    const auto rc = al_if(al_is_null(rp), [&]() { return nullptr; }, [&]() { return al_head(rp); });
+    const auto parts = al_if(al_is_null(rp), [&]() { return nullptr; }, [&]() { return al_tail(rp); });
+    const auto kind = al_if(al_is_null(parts), [&]() { return ""; }, [&]() { return al_nth(int64_t{0}, parts); });
+    if (al_equal(n, int64_t{4}) &&
+      al_equal(kind, "vec") &&
+      al_truthy(xa_str_in(hs, "vec-set", "put"))) {
+      return al_list(
+        al_head(node),
+        c,
+        al_nth(int64_t{2}, node),
+        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_equal(kind, "vec") && al_equal(hs, "vec-push")) {
+      return al_list(
+        al_head(node),
+        c,
+        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      );
+    } else if (al_equal(n, int64_t{4}) &&
+      al_equal(kind, "map") &&
+      al_truthy(xa_str_in(hs, "put", "map-put"))) {
+      return al_list(
+        al_head(node),
+        c,
+        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{1}, parts), cx, hs, rc),
+        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      );
+    } else if (al_equal(n, int64_t{4}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-set")) {
+      return al_list(
+        al_head(node),
+        c,
+        al_nth(int64_t{2}, node),
+        xa_ref_wr_wrap(al_nth(int64_t{3}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      );
+    } else if (al_equal(n, int64_t{3}) && al_equal(kind, "pvec") && al_equal(hs, "pvec-push")) {
+      return al_list(
+        al_head(node),
+        c,
+        xa_ref_wr_wrap(al_nth(int64_t{2}, node), al_nth(int64_t{2}, parts), cx, hs, rc)
+      );
+    } else {
+      return node;
+    }
   }
 }
 
