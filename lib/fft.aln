@@ -202,62 +202,37 @@
           (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
           (fx+ k 1) m half-m cosines sines))))
 
-  ;; Reverses w lanes dst[j] = src[end - j] for j in [0, w) into reused L1d scratch buffer.
-  (def- rfft-rev-tile ((src f64-vec) (end i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (rfft-rev-tile src end (f64-vec-set dst j (f64-vec-ref src (fx- end j))) (fx+ j 1) w)))
-
-  ;; 256-bit AVX2+FMA3 SLP real unpack over tile [k0..k0+w): ore[k0+j] = er + (wr*or0 - wi*oi0).
-  (def- rfft-unpack-tile-re ((fre f64-vec) (fim f64-vec) (rre &f64-vec) (rim &f64-vec)
-                             (rwr f64-vec) (rwi f64-vec) (ore !f64-vec) (k0 i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      ore
-      (let* ((k (fx+ k0 j))
-             (h1r (f64* 0.5 (f64-vec-ref fre k))) (h1i (f64* 0.5 (f64-vec-ref fim k)))
-             (h2r (f64* 0.5 (f64-vec-ref rre j))) (h2i (f64* 0.5 (f64-vec-ref rim j)))
+  ;; Fused single-pass zero-alloc rfft unpack over k in [1..m/2], writing both bin k and mirrored bin m-k in one DRAM pass.
+  (def- rfft-unpack-fused ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
+                           (k i64) (m i64) (half-m i64) (rw-re f64-vec) (rw-im f64-vec)) -> fp/ComplexVec
+    (if (fx> k half-m)
+      (fp/make-complexvec ore oim)
+      (let* ((mk (fx- m k))
+             (wr1 (f64-vec-ref rw-re k)) (wi1 (f64-vec-ref rw-im k))
+             (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
+             (h1r (f64* 0.5 (f64-vec-ref zre k))) (h1i (f64* 0.5 (f64-vec-ref zim k)))
+             (h2r (f64* 0.5 (f64-vec-ref zre mk))) (h2i (f64* 0.5 (f64-vec-ref zim mk)))
              (er (f64+ h2r h1r))
              (or0 (f64+ h2i h1i))
-             (oi0 (f64- h2r h1r))
-             (tr (f64- (f64* (f64-vec-ref rwr k) or0) (f64* (f64-vec-ref rwi k) oi0))))
-        (rfft-unpack-tile-re fre fim rre rim rwr rwi (f64-vec-set ore k (f64+ tr er)) k0 (fx+ j 1) w))))
+             (ei1 (f64- h1i h2i))
+             (oi1 (f64- h2r h1r))
+             (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1)))
+             (ti1 (f64-fma wr1 oi1 (f64* wi1 or0)))
+             (ei2 (f64- h2i h1i))
+             (oi2 (f64- h1r h2r))
+             (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2)))
+             (ti2 (f64-fma wr2 oi2 (f64* wi2 or0))))
+        (rfft-unpack-fused zre zim
+          (f64-vec-set (f64-vec-set ore k (f64+ tr1 er)) mk (f64+ tr2 er))
+          (f64-vec-set (f64-vec-set oim k (f64+ ti1 ei1)) mk (f64+ ti2 ei2))
+          (fx+ k 1) m half-m rw-re rw-im))))
 
-  ;; 256-bit AVX2+FMA3 SLP imag unpack over tile [k0..k0+w): oim[k0+j] = ei + (wr*oi0 + wi*or0).
-  (def- rfft-unpack-tile-im ((fre f64-vec) (fim f64-vec) (rre &f64-vec) (rim &f64-vec)
-                             (rwr f64-vec) (rwi f64-vec) (oim !f64-vec) (k0 i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      oim
-      (let* ((k (fx+ k0 j))
-             (h1r (f64* 0.5 (f64-vec-ref fre k))) (h1i (f64* 0.5 (f64-vec-ref fim k)))
-             (h2r (f64* 0.5 (f64-vec-ref rre j))) (h2i (f64* 0.5 (f64-vec-ref rim j)))
-             (ei (f64- h1i h2i))
-             (or0 (f64+ h2i h1i))
-             (oi0 (f64- h2r h1r))
-             (ti (f64-fma (f64-vec-ref rwr k) oi0 (f64* (f64-vec-ref rwi k) or0))))
-        (rfft-unpack-tile-im fre fim rre rim rwr rwi (f64-vec-set oim k (f64+ ti ei)) k0 (fx+ j 1) w))))
-
-  ;; Steps L1d-sized 1024-lane tiles across [1..m) using 256-bit AVX2+FMA3 unpack with reused 16 KiB scratch.
-  (def- rfft-unpack-tiled ((fre f64-vec) (fim f64-vec) (rwr f64-vec) (rwi f64-vec)
-                           (ore !f64-vec) (oim !f64-vec) (rre !f64-vec) (rim !f64-vec)
-                           (k0 i64) (m i64)) -> fp/ComplexVec
-    (if (fx>= k0 m)
-      (fp/make-complexvec ore oim)
-      (let* ((rem (fx- m k0))
-             (w (if (fx< rem 1024) rem 1024))
-             (end (fx- m k0))
-             ((rre1 !f64-vec) (rfft-rev-tile fre end rre 0 w))
-             ((rim1 !f64-vec) (rfft-rev-tile fim end rim 0 w))
-             ((ore1 !f64-vec) (rfft-unpack-tile-re fre fim rre1 rim1 rwr rwi ore k0 0 w))
-             ((oim1 !f64-vec) (rfft-unpack-tile-im fre fim rre1 rim1 rwr rwi oim k0 0 w)))
-        (rfft-unpack-tiled fre fim rwr rwi ore1 oim1 rre1 rim1 (fx+ k0 w) m))))
-
-  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum via L1d-tiled 256-bit AVX2.
+  ;; Unpacks length-m half-complex spectrum into length-(m+1) Hermitian spectrum via single-pass fused symmetric unpack.
   (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> fp/ComplexVec
     (let* ((z0r (f64-vec-ref fre 0)) (z0i (f64-vec-ref fim 0)) (m1 (fx+ m 1))
            ((ore0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make m1 0.0) 0 (f64+ z0r z0i)) m (f64- z0r z0i)))
-           ((oim0 !f64-vec) (f64-vec-make m1 0.0))
-           (sw (if (fx< m 1024) m 1024)))
-      (rfft-unpack-tiled fre fim rw-re rw-im ore0 oim0 (f64-vec-make sw 0.0) (f64-vec-make sw 0.0) 1 m)))
+           ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
+      (rfft-unpack-fused fre fim ore0 oim0 1 m (fxshr m 1) rw-re rw-im)))
 
   ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan.
   (def- rfft-even-exec ((x f64-vec) (n i64) (plan fp/FftPlan)) -> fp/ComplexVec
