@@ -498,7 +498,7 @@ private func xaAirRtW1r5Pal8RowsRoutine() -> Any? {
                                         ["<", "hd", "rb"],
                                         [
                                             "if",
-                                            ["<", ["call", "rt_w1r5_media_ext_sw", 7, 3, "dp", ["+", "rp", 1], "pp", "rb", "hd"], 0],
+                                            ["<", ["call", "rt_w1r5_media_ext_sw", 7, 3, "dp", ["+", "rp", 1], "pp", "rb"], 0],
                                             ["set!", "ok", 0]
                                         ]
                                     ]

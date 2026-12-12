@@ -4257,21 +4257,6 @@ private fun xaR5vIdctOneOnto(acc: Any?): Any? {
         movRm32(0L, 6L, 0L),
         movqXr(0L, 0L)
     )
-    val a2 = xaAsm(
-        xaR4xRaw(a1, listOf(102L, 15L, 96L, 194L, 102L, 15L, 237L, 193L, 102L, 15L, 103L, 192L)),
-        movqRx(0L, 0L),
-        movMr32(6L, 0L, 0L),
-        addRr(6L, 15L),
-        subRi(9L, 1L),
-        jcc("ne", "Lr5vi_dclp"),
-        addRi(4L, 64L),
-        ret(),
-        label("Lr5vi_full"),
-        movdquXm(0L, 10L, 0L),
-        movdquXm(2L, 10L, 16L),
-        movdqaXx(4L, 0L),
-        movdqaXx(5L, 0L)
-    )
     val a2s = xaAsm(
         xaR4xRaw(a1, listOf(102L, 15L, 96L, 194L, 102L, 15L, 237L, 193L, 102L, 15L, 103L, 192L)),
         movqRx(0L, 0L),
@@ -4289,7 +4274,7 @@ private fun xaR5vIdctOneOnto(acc: Any?): Any? {
         movRi(0L, 134154239L),
         movqXr(6L, 0L),
         pshufdXxi(6L, 6L, 0L),
-        movRi(0L, -134154239L),
+        movRi(0L, -134088703L),
         movqXr(7L, 0L),
         pshufdXxi(7L, 7L, 0L)
     )
@@ -4424,7 +4409,7 @@ private fun xaR5vIdctOneOnto(acc: Any?): Any? {
         movRm32(0L, 3L, 0L),
         movqXr(6L, 0L)
     )
-    val a2_2 = xaAsm(
+    val a2 = xaAsm(
         xaR4xRaw(a2z4, listOf(102L, 15L, 96L, 242L, 102L, 15L, 237L, 245L, 102L, 15L, 103L, 246L)),
         movqRx(0L, 6L),
         movMr32(3L, 0L, 0L),
@@ -4439,7 +4424,7 @@ private fun xaR5vIdctOneOnto(acc: Any?): Any? {
         shlRi(11L, 1L),
         addRr(11L, 10L)
     )
-    val a3 = xaAsm(xaR4xRaw(a2_2, listOf(73L, 15L, 191L, 3L)), addRi(11L, 8L))
+    val a3 = xaAsm(xaR4xRaw(a2, listOf(73L, 15L, 191L, 3L)), addRi(11L, 8L))
     val a4 = xaAsm(xaR4xRaw(a3, listOf(73L, 15L, 191L, 11L)), addRi(11L, 8L))
     val a5 = xaAsm(xaR4xRaw(a4, listOf(73L, 15L, 191L, 19L)), addRi(11L, 8L))
     val a6 = xaAsm(
@@ -4529,31 +4514,31 @@ private fun xaR5vIdctOneOnto(acc: Any?): Any? {
         movRr(1L, 12L),
         addRr(1L, 0L),
         sarRi(1L, 3L),
-        andRi(1L, 65535L),
-        movRr(2L, 13L),
-        addRr(2L, 14L),
-        sarRi(2L, 3L),
-        andRi(2L, 65535L),
-        shlRi(2L, 16L),
-        orRr(1L, 2L),
-        movRr(2L, 13L),
-        subRr(2L, 14L),
-        sarRi(2L, 3L),
-        andRi(2L, 65535L),
-        shlRi(2L, 32L),
-        orRr(1L, 2L),
-        movRr(2L, 12L),
-        subRr(2L, 0L),
-        sarRi(2L, 3L),
-        andRi(2L, 65535L),
-        shlRi(2L, 48L),
-        orRr(1L, 2L),
-        movqXr(1L, 1L),
+        movMr32(4L, 0L, 1L),
+        movRr(1L, 13L),
+        addRr(1L, 14L),
+        sarRi(1L, 3L),
+        movMr32(4L, 4L, 1L),
+        movRr(1L, 13L),
+        subRr(1L, 14L),
+        sarRi(1L, 3L),
+        movMr32(4L, 8L, 1L),
+        movRr(1L, 12L),
+        subRr(1L, 0L),
+        sarRi(1L, 3L),
+        movMr32(4L, 12L, 1L),
+        movdquXm(1L, 4L, 0L),
         movRm32(0L, 3L, 0L),
         movqXr(0L, 0L)
     )
     val a7 = xaAsm(
-        xaR4xRaw(a6, listOf(102L, 15L, 96L, 194L, 102L, 15L, 237L, 193L, 102L, 15L, 103L, 192L)),
+        xaR4xRaw(
+            a6,
+            listOf(
+                102L, 15L, 107L, 201L, 102L, 15L, 96L, 194L, 102L, 15L, 237L, 193L, 102L,
+                15L, 103L, 192L
+            )
+        ),
         movqRx(0L, 0L),
         movMr32(3L, 0L, 0L),
         addRr(3L, 15L),
@@ -5271,22 +5256,24 @@ fun xaR5xJpegProgDcOnto(acc: Any?): Any? {
         andRr(0L, 11L),
         movRr(11L, 8L),
         subRi(11L, 1L),
-        shlRi(11L, 5L),
+        shlRi(11L, 2L),
         addRr(11L, 9L),
         addRr(11L, 15L),
-        movRm(6L, 11L, 0L),
+        movRm32(6L, 11L, 0L),
+        movsxRr(32L, 6L, 6L),
         cmpRr(0L, 6L),
-        jcc("g", "Lr5jpd_slnx"),
-        movRm(2L, 11L, 8L),
-        subRr(0L, 2L),
-        movRm(2L, 11L, 16L),
+        jcc("ge", "Lr5jpd_slnx"),
+        movRm32(2L, 11L, 64L),
+        movsxRr(32L, 2L, 2L),
         addRr(0L, 2L),
+        cmpRi(0L, 0L),
+        jcc("l", "Lr5jpd_rb"),
         cmpRi(0L, 255L),
         jcc("a", "Lr5jpd_rb"),
         subRr(13L, 8L),
         addRr(0L, 15L),
         addRr(0L, 9L),
-        movzxRm8(0L, 0L, 256L),
+        movzxRm8(0L, 0L, 128L),
         jmp("Lr5jpd_sym"),
         label("Lr5jpd_slnx"),
         addRi(8L, 1L),
