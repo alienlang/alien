@@ -3302,7 +3302,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else if ((((al_head(al_head(xs)) == int64_t{28}) &&
         (al_nth(int64_t{1}, al_head(xs)) == al_nth(int64_t{2}, al_head(xs)))) ||
       ((al_head(al_head(xs)) == int64_t{10}) && (al_nth(int64_t{2}, al_head(xs)) == int64_t{0}))) &&
-    (xa_list_len(xs) >= int64_t{7}) &&
+    (xa_list_len(xs) >= int64_t{8}) &&
     al_truthy([&]() -> AlVal {
       const auto r = al_nth(int64_t{1}, al_head(xs));
       const auto i1 = al_nth(int64_t{1}, xs);
@@ -3311,25 +3311,102 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       const auto i4 = al_nth(int64_t{4}, xs);
       const auto i5 = al_nth(int64_t{5}, xs);
       const auto i6 = al_nth(int64_t{6}, xs);
-      return ((al_head(i1) == int64_t{140}) &&
-        (al_equal(al_nth(int64_t{1}, i1), "ne") || al_equal(al_nth(int64_t{1}, i1), "nz")) &&
-        (al_nth(int64_t{2}, i1) == r) &&
-        (al_head(i2) == int64_t{141}) &&
-        (al_nth(int64_t{1}, i2) == r) &&
-        (al_head(i3) == int64_t{1}) &&
-        (!(al_nth(int64_t{1}, i3) == r)) &&
-        (!(al_nth(int64_t{2}, i3) == r)) &&
-        (al_head(i4) == int64_t{61}) &&
-        (al_nth(int64_t{1}, i4) == al_nth(int64_t{1}, i3)) &&
-        (((al_head(i5) == int64_t{28}) &&
-            (al_nth(int64_t{1}, i5) == r) &&
-            (al_nth(int64_t{2}, i5) == r)) ||
-          ((al_head(i5) == int64_t{10}) &&
-            (al_nth(int64_t{1}, i5) == r) &&
-            (al_nth(int64_t{2}, i5) == int64_t{0}))) &&
-        (al_head(i6) == int64_t{1}) &&
-        (al_nth(int64_t{1}, i6) == r) &&
-        (!(al_nth(int64_t{2}, i6) == r)));
+      const auto tail7 = al_tail(al_tail(al_tail(al_tail(al_tail(al_tail(al_tail(xs)))))));
+      const auto i7 = al_head(tail7);
+      return al_and(
+        (al_head(i1) == int64_t{140}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_equal(al_nth(int64_t{1}, i1), "ne") || al_equal(al_nth(int64_t{1}, i1), "nz")),
+            [&]() -> AlVal {
+              return al_and(
+                (al_nth(int64_t{2}, i1) == r),
+                [&]() -> AlVal {
+                  return al_and(
+                    (al_head(i2) == int64_t{141}),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (al_nth(int64_t{1}, i2) == r),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (al_head(i3) == int64_t{1}),
+                            [&]() -> AlVal {
+                              return al_and(
+                                (!(al_nth(int64_t{1}, i3) == r)),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    (!(al_nth(int64_t{2}, i3) == r)),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        (al_head(i4) == int64_t{61}),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            (al_nth(int64_t{1}, i4) == al_nth(int64_t{1}, i3)),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                (((al_head(i5) == int64_t{28}) &&
+                                                    (al_nth(int64_t{1}, i5) == r) &&
+                                                    (al_nth(int64_t{2}, i5) == r)) ||
+                                                  ((al_head(i5) == int64_t{10}) &&
+                                                    (al_nth(int64_t{1}, i5) == r) &&
+                                                    (al_nth(int64_t{2}, i5) == int64_t{0}))),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    (al_head(i6) == int64_t{1}),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        (al_nth(int64_t{1}, i6) == r),
+                                                        [&]() -> AlVal {
+                                                          return al_and(
+                                                            (!(al_nth(int64_t{2}, i6) == r)),
+                                                            [&]() -> AlVal {
+                                                              return al_and(
+                                                                al_is_pair(i7),
+                                                                [&]() -> AlVal {
+                                                                  return al_and(
+                                                                    ((al_head(i7) == int64_t{5}) || (al_head(i7) == int64_t{6}) || (al_head(i7) == int64_t{76})),
+                                                                    [&]() -> AlVal {
+                                                                      return al_and(
+                                                                        (al_equal(al_nth(int64_t{1}, i7), "e") ||
+                                                                          al_equal(al_nth(int64_t{1}, i7), "ne") ||
+                                                                          al_equal(al_nth(int64_t{1}, i7), "z") ||
+                                                                          al_equal(al_nth(int64_t{1}, i7), "nz")),
+                                                                        [&]() -> AlVal {
+                                                                          return xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(al_tail(tail7)));
+                                                                        }
+                                                                      );
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
     }())) {
     return xa_fs_x64_peep_mul10(al_tail(al_tail(al_tail(xs))), acc);
   } else if ((al_head(al_head(xs)) == int64_t{31}) &&

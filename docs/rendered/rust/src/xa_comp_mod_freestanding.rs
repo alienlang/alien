@@ -2112,7 +2112,7 @@ fn xa_fs_x64_peep_mul10(xs: Val, acc: Val) -> Val {
         xa_fs_x64_peep_mul10(tail(tail(xs)), cons(vec![148, r, r, r, 0, -1], acc))
     } else if ((((head(head(xs)) == 28) && (nth(1, head(xs)) == nth(2, head(xs)))) ||
             ((head(head(xs)) == 10) && (nth(2, head(xs)) == 0))) &&
-        (xa_list_len(xs) >= 7) &&
+        (xa_list_len(xs) >= 8) &&
         al_truthy(&({
             let r = nth(1, head(xs));
             let i1 = nth(1, xs);
@@ -2121,43 +2121,78 @@ fn xa_fs_x64_peep_mul10(xs: Val, acc: Val) -> Val {
             let i4 = nth(4, xs);
             let i5 = nth(5, xs);
             let i6 = nth(6, xs);
-            (
-                (head(i1) == 140) &&
-                (
-                    ((nth(1, i1) == "ne") || (nth(1, i1) == "nz")) &&
-                    (
-                        (nth(2, i1) == r) &&
-                        (
-                            (head(i2) == 141) &&
-                            (
-                                (nth(1, i2) == r) &&
-                                (
-                                    (head(i3) == 1) &&
-                                    (
-                                        (!(nth(1, i3) == r)) &&
-                                        (
-                                            (!(nth(2, i3) == r)) &&
-                                            (
-                                                (head(i4) == 61) &&
-                                                (
-                                                    (nth(1, i4) == nth(1, i3)) &&
-                                                    (
-                                                        (
-                                                            ((head(i5) == 28) && ((nth(1, i5) == r) && (nth(2, i5) == r))) ||
-                                                            ((head(i5) == 10) && ((nth(1, i5) == r) && (nth(2, i5) == 0)))
-                                                        ) &&
-                                                        ((head(i6) == 1) && ((nth(1, i6) == r) && (!(nth(2, i6) == r))))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+            let tail7 = tail(tail(tail(tail(tail(tail(tail(xs)))))));
+            let i7 = head(tail7);
+            if (head(i1) == 140) {
+                if ((nth(1, i1) == "ne") || (nth(1, i1) == "nz")) {
+                    if (nth(2, i1) == r) {
+                        if (head(i2) == 141) {
+                            if (nth(1, i2) == r) {
+                                if (head(i3) == 1) {
+                                    if (!(nth(1, i3) == r)) {
+                                        if (!(nth(2, i3) == r)) {
+                                            if (head(i4) == 61) {
+                                                if (nth(1, i4) == nth(1, i3)) {
+                                                    if (((head(i5) == 28) && (nth(1, i5) == r) && (nth(2, i5) == r)) ||
+                                                            ((head(i5) == 10) && (nth(1, i5) == r) && (nth(2, i5) == 0))) {
+                                                        if (head(i6) == 1) {
+                                                            if (nth(1, i6) == r) {
+                                                                if (!(nth(2, i6) == r)) {
+                                                                    if pairp(i7) {
+                                                                        if ((head(i7) == 5) || (head(i7) == 6) || (head(i7) == 76)) {
+                                                                            if ((nth(1, i7) == "e") || (nth(1, i7) == "ne") || (nth(1, i7) == "z") || (nth(1, i7) == "nz")) {
+                                                                                xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail7)))
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }))) {
         xa_fs_x64_peep_mul10(tail(tail(tail(xs))), acc)
     } else if ((head(head(xs)) == 31) &&
