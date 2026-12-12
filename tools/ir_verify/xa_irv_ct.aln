@@ -1562,9 +1562,15 @@
 (def xcb-arch-ctx ((c xai-cfg-map) (arch str)) -> xai-cfg-map
   (if (equal arch "a64") (put (put (put c "arch" "a64") "spreg" 31) "nregs" 64) (put c "arch" "x64")))
 
-;; Decimal value of the digit string s from i.
-(def xcb-digits ((s str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len s)) acc (xcb-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)))))
+;; Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+(def xcb-digits ((s str) (i i64) (acc i64)) -> (? i64)
+  (if (fx>= i (len s))
+    acc
+    (let ((d (fx- (at s i) 48)))
+      (if (or (fx> acc 115292150460684697)
+              (and (fx= acc 115292150460684697) (fx> d 5)))
+        nil
+        (xcb-digits s (fx+ i 1) (fx+ (fx* acc 10) d))))))
 
 ;; Parameter kinds for a MIR-only check: raw scalars up to the largest secret index.
 (def xcb-raw-kinds ((idxs list)) -> xai-str-list
