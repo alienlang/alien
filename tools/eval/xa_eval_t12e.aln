@@ -898,11 +898,141 @@
       (xae-t12e-wr-fix-direct node env smap tpset))))
 
 ;; Shadows every variable symbol of a pattern in write-check scope `env`.
+;; Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+(def- xae-t12e-kw-name (x)
+  (if (and (symbolp x) (not (null x)) (not (eq x t)))
+    (let ((s (str x)))
+      (if (and (fx>= (len s) 2) (fx= (at s 0) 58)) s nil))
+    nil))
+
+;; Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+(def xae-t12e-pat-rec-items (its stk)
+  (if (not (pairp its))
+    stk
+    (let ((it (car its)))
+      (if (not (and (pairp it) (xae-proper-list-p it)))
+        (xae-t12e-pat-rec-items (cdr its) stk)
+        (let ((n (xae-proper-list-len-loop it 0)))
+          (cond
+            ((and (fx= n 1) (xae-t12e-kw-name (car it)))
+             (let ((kw (xae-t12e-kw-name (car it))))
+               (xae-t12e-pat-rec-items (cdr its) (cons (sym (sub kw 1 (len kw))) stk))))
+            ((fx= n 2) (xae-t12e-pat-rec-items (cdr its) (cons (nth 1 it) stk)))
+            ((or (fx= n 3) (fx= n 4)) (xae-t12e-pat-rec-items (cdr its) (cons (nth 2 it) stk)))
+            (t (xae-t12e-pat-rec-items (cdr its) stk))))))))
+
+;; Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+(def- xae-t12e-pat-slots-l (stk acc)
+  (if (not (pairp stk))
+    (reverse acc)
+    (let ((p (car stk)) (rem (cdr stk)))
+      (if (not (and (pairp p) (symbolp (car p)) (not (null (car p))) (xae-proper-list-p p)))
+        (xae-t12e-pat-slots-l rem acc)
+        (let ((hs (string-downcase (str (car p)))))
+          (cond
+            ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-t12e-pat-slots-l rem acc))
+            ((and (equal hs ":") (fx= (xae-proper-list-len-loop p 0) 3))
+             (xae-t12e-pat-slots-l (cons (nth 1 p) rem) (cons (list "T" (nth 2 p)) acc)))
+            ((equal hs "record") (xae-t12e-pat-slots-rec (cdr p) rem acc))
+            (t (xae-t12e-pat-slots-l (xae-t12-push-elems (cdr p) rem) acc))))))))
+
+;; Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+(def- xae-t12e-pat-slots-rec (its rem acc)
+  (if (not (pairp its))
+    (xae-t12e-pat-slots-l rem acc)
+    (let ((it (car its)))
+      (if (not (and (pairp it) (xae-proper-list-p it)))
+        (xae-t12e-pat-slots-rec (cdr its) rem acc)
+        (let ((n (xae-proper-list-len-loop it 0)))
+          (cond
+            ((fx= n 4) (xae-t12e-pat-slots-rec (cdr its) rem (cons (list "D" (nth 3 it)) acc)))
+            ((fx= n 3) (xae-t12e-pat-slots-rec (cdr its) (cons (nth 2 it) rem) acc))
+            ((fx= n 2) (xae-t12e-pat-slots-rec (cdr its) (cons (nth 1 it) rem) acc))
+            (t (xae-t12e-pat-slots-rec (cdr its) rem acc))))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+(def xae-t12e-fv-push-pat-code (pat sc smap stk)
+  (xae-t12e-fv-push-slots (xae-t12e-pat-slots-l (list pat) nil) sc smap stk))
+
+;; Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+(def- xae-t12e-fv-push-slots (slots sc smap stk)
+  (if (not (pairp slots))
+    stk
+    (let ((s (car slots)))
+      (xae-t12e-fv-push-slots (cdr slots) sc smap
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) sc) stk))
+          ((equal (car s) "T") (xae-t12-fv-push-spec (nth 1 s) sc smap stk))
+          (t stk))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+(def xae-t12e-sc-push-pat-code (pat env smap stk)
+  (xae-t12e-sc-push-slots (xae-t12e-pat-slots-l (list pat) nil) env smap stk))
+
+;; Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+(def- xae-t12e-sc-push-slots (slots env smap stk)
+  (if (not (pairp slots))
+    stk
+    (let ((s (car slots)))
+      (xae-t12e-sc-push-slots (cdr slots) env smap
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) env) stk))
+          ((equal (car s) "T") (xae-t12-sc-push-spec (nth 1 s) env stk smap))
+          (t stk))))))
+
+;; Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 (def- xae-t12e-wr-shadow-pat (pat env)
+  (xae-t12e-wr-shadow-stk (list pat) env))
+
+;; Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+(def- xae-t12e-wr-shadow-stk (stk env)
   (cond
-    ((and (symbolp pat) (not (null pat))) (put env (string-downcase (str pat)) 'shadow))
-    ((pairp pat) (xae-t12e-wr-shadow-pat (cdr pat) (xae-t12e-wr-shadow-pat (car pat) env)))
-    (t env)))
+    ((not (pairp stk)) env)
+    ((pairp (car stk))
+     (let* ((p (car stk))
+            (hs (if (and (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))) "")))
+       (cond
+         ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-t12e-wr-shadow-stk (cdr stk) env))
+         ((equal hs "record") (xae-t12e-wr-shadow-stk (xae-t12e-pat-rec-items (cdr p) (cdr stk)) env))
+         ((and (equal hs ":") (xae-proper-list-p p) (fx= (xae-proper-list-len-loop p 0) 3))
+          (xae-t12e-wr-shadow-stk (cons (nth 1 p) (cdr stk)) env))
+         (t (xae-t12e-wr-shadow-stk (cons (car p) (cons (cdr p) (cdr stk))) env)))))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (xae-t12e-wr-shadow-stk (cdr stk) (put env (string-downcase (str (car stk))) 'shadow)))
+    (t (xae-t12e-wr-shadow-stk (cdr stk) env))))
+
+;; Rewrites record default expressions inside a pattern under outer scope `env`.
+(def- xae-t12e-wr-pat (pat env smap tpset)
+  (if (not (and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (xae-proper-list-p pat)))
+    pat
+    (let ((hs (string-downcase (str (car pat)))))
+      (cond
+        ((or (equal hs "quote") (equal hs "__xa_vec_lit")) pat)
+        ((equal hs "record") (cons (car pat) (xae-t12e-wr-pat-rec (cdr pat) env smap tpset nil)))
+        ((and (equal hs ":") (fx= (xae-proper-list-len-loop pat 0) 3))
+         (list (car pat) (xae-t12e-wr-pat (nth 1 pat) env smap tpset) (nth 2 pat)))
+        (t (cons (car pat) (xae-t12e-wr-pat-list (cdr pat) env smap tpset nil)))))))
+
+;; Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+(def- xae-t12e-wr-pat-list (ps env smap tpset acc)
+  (if (not (pairp ps))
+    (xae-rev-onto acc ps)
+    (xae-t12e-wr-pat-list (cdr ps) env smap tpset (cons (xae-t12e-wr-pat (car ps) env smap tpset) acc))))
+
+;; Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+(def- xae-t12e-wr-pat-rec (its env smap tpset acc)
+  (if (not (pairp its))
+    (xae-rev-onto acc its)
+    (let ((it (car its)))
+      (if (not (and (pairp it) (xae-proper-list-p it)))
+        (xae-t12e-wr-pat-rec (cdr its) env smap tpset (cons it acc))
+        (let* ((n (xae-proper-list-len-loop it 0))
+               (nit (cond
+                      ((fx= n 4) (list (nth 0 it) (nth 1 it) (nth 2 it) (xae-t12e-wr-expr (nth 3 it) env smap tpset)))
+                      ((fx= n 3) (list (nth 0 it) (nth 1 it) (xae-t12e-wr-pat (nth 2 it) env smap tpset)))
+                      ((fx= n 2) (list (nth 0 it) (xae-t12e-wr-pat (nth 1 it) env smap tpset)))
+                      (t it))))
+          (xae-t12e-wr-pat-rec (cdr its) env smap tpset (cons nit acc)))))))
 
 ;; Rewrites a list of expressions for element write checks under `env`.
 (def- xae-t12e-wr-exprs (xs env smap tpset acc)
@@ -938,15 +1068,16 @@
       (xae-t12e-wr-cond (cdr cls) env smap tpset
         (cons (if (pairp cl) (xae-t12e-wr-exprs cl env smap tpset nil) cl) acc)))))
 
-;; Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+;; Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 (def- xae-t12e-wr-cls (cls env (pat-p bool) smap tpset acc)
   (if (not (pairp cls))
     (reverse acc)
     (let ((cl (car cls)))
       (if (pairp cl)
-        (let ((cenv (if pat-p (xae-t12e-wr-shadow-pat (car cl) env) env)))
+        (let ((npat (if pat-p (xae-t12e-wr-pat (car cl) env smap tpset) (car cl)))
+              (cenv (if pat-p (xae-t12e-wr-shadow-pat (car cl) env) env)))
           (xae-t12e-wr-cls (cdr cls) env pat-p smap tpset
-            (cons (cons (car cl) (xae-t12e-wr-exprs (cdr cl) cenv smap tpset nil)) acc)))
+            (cons (cons npat (xae-t12e-wr-exprs (cdr cl) cenv smap tpset nil)) acc)))
         (xae-t12e-wr-cls (cdr cls) env pat-p smap tpset (cons cl acc))))))
 
 ;; Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`.
@@ -999,14 +1130,15 @@
                    (list hd (car r) (xae-t12e-wr-expr (cadr args) (cdr r) smap tpset)))
                  (cons hd (cons (car r) (xae-t12e-wr-exprs (cdr args) (cdr r) smap tpset nil))))))))
         ((and (or (equal hs "if-match") (equal hs "when-match")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
-         (let ((benv (xae-t12e-wr-shadow-pat (car args) env))
+         (let ((npat (xae-t12e-wr-pat (car args) env smap tpset))
+               (benv (xae-t12e-wr-shadow-pat (car args) env))
                (ne (xae-t12e-wr-expr (cadr args) env smap tpset)))
            (if (equal hs "if-match")
              (if (pairp (cdr (cddr args)))
-               (list hd (car args) ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)
+               (list hd npat ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)
                      (xae-t12e-wr-expr (nth 3 args) env smap tpset))
-               (list hd (car args) ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)))
-             (cons hd (cons (car args) (cons ne (xae-t12e-wr-exprs (cddr args) benv smap tpset nil)))))))
+               (list hd npat ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)))
+             (cons hd (cons npat (cons ne (xae-t12e-wr-exprs (cddr args) benv smap tpset nil)))))))
         (t
          (xae-t12e-wr-fix (xae-t12e-wr-exprs e env smap tpset nil) env smap tpset))))))
 
