@@ -10,33 +10,33 @@ Each arm must match the same signed integer checksum for every timed run. The ch
 
 ## Latest Results (`results.json`)
 
-One pinned logical CPU on an x86-64 Linux host (five interleaved rounds). C used GCC 15.2 `-O3 -march=native -ffp-contract=off`; Rust used `rustc 1.100.1 -O -C target-cpu=native`; the remaining arms used Go 1.27, Node 24, and Python 3.14 with NumPy.
+One pinned logical CPU on an x86-64 Linux host (five interleaved rounds, verified under Clang ASan+UBSan+LSan). C used GCC 15.2 `-O3 -march=native -ffp-contract=off`; Rust used `rustc 1.100.1 -O -C target-cpu=native`; the remaining arms used Go 1.27, Node 24, and Python 3.14 with NumPy.
 
 - **Reverse gradient:**
-  - **Alien `-O2` (ms):** 123.74
-  - **C (ms):** 8.37
-  - **Rust (ms):** 7.02
-  - **Go (ms):** 7.90
-  - **Node (ms):** 21.50
-  - **NumPy (ms):** 22.64
+  - **Alien `-O2` (ms):** 130.76
+  - **C (ms):** 8.40
+  - **Rust (ms):** 7.05
+  - **Go (ms):** 8.23
+  - **Node (ms):** 25.41
+  - **NumPy (ms):** 22.90
   - **Checksum:** `-650304968720`
 - **Hyper-dual Hessian:**
-  - **Alien `-O2` (ms):** 1.69
-  - **C (ms):** 1.19
-  - **Rust (ms):** 1.47
-  - **Go (ms):** 1.66
-  - **Node (ms):** 43.44
-  - **NumPy (ms):** 53.13
+  - **Alien `-O2` (ms):** 1.97
+  - **C (ms):** 1.20
+  - **Rust (ms):** 1.46
+  - **Go (ms):** 1.72
+  - **Node (ms):** 45.27
+  - **NumPy (ms):** 53.23
   - **Checksum:** `1158122900`
 - **LM fits:**
-  - **Alien `-O2` (ms):** 37.02
-  - **C (ms):** 9.46
-  - **Rust (ms):** 7.61
-  - **Go (ms):** 29.25
-  - **Node (ms):** 103.58
-  - **NumPy (ms):** 89.82
+  - **Alien `-O2` (ms):** 39.77
+  - **C (ms):** 9.45
+  - **Rust (ms):** 7.66
+  - **Go (ms):** 29.24
+  - **Node (ms):** 99.43
+  - **NumPy (ms):** 89.25
   - **Checksum:** `40455000`
 
 Open Compiler Optimization Opportunities:
-- On Hessian, cross-module scalar replacement of aggregates (SRoA) on raw-f64 structs (`HyperDual`) and inlining `ad/hyper-*` across module boundaries would eliminate per-operation struct allocations and close the remaining 0.50 ms gap to C.
+- On Hessian, cross-module scalar replacement of aggregates (SRoA) on raw-f64 structs (`HyperDual`) and inlining `ad/hyper-*` across module boundaries would eliminate per-operation struct allocations and close the remaining gap to C.
 - On Gradient and Fit, Alien exercises its general-purpose persistent reverse tape (`ad-rev-grad`) and 4-pass forward-mode Jacobian (`nlsq-solve`) whereas the references specialize the Rosenbrock reverse loop and closed-form Jacobians; cross-module `f64` unboxing and non-optional `Tape` links (avoiding dynamic `(? Tape)` tag checks in `sweep-tail`) are open compiler optimization opportunities.

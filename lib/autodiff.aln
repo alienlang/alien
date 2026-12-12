@@ -200,27 +200,28 @@
   (def dual-rsub-const ((c f64) (x Dual)) -> Dual
     (make-dual (f64- c (dual-val x)) (f64- 0.0 (dual-dot x))))
 
-  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (<= 0.5 ULP); delegates wider angles to math_pure.
+  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 0.51 ULP, preserves -0.0).
   (def- sincos-u ((x f64)) -> (values f64 f64)
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (if (not (f64> ax 0.7853981633974483))
-        (let* ((x2 (f64* x x))
-               (s (f64+ x (f64* (f64* x x2)
-                            (f64+ -0.16666666666666666
-                              (f64* x2 (f64+ 8.333333333333333e-3
-                                         (f64* x2 (f64+ -1.984126984126984e-4
-                                                    (f64* x2 (f64+ 2.755731922398589e-6
-                                                               (f64* x2 (f64+ -2.505210838544172e-8
-                                                                          (f64* x2 1.6059043836821613e-10)))))))))))))
-               (c (f64+ 1.0 (f64* x2
-                              (f64+ -0.5
-                                (f64* x2 (f64+ 4.1666666666666664e-2
-                                           (f64* x2 (f64+ -1.388888888888889e-3
-                                                      (f64* x2 (f64+ 2.48015873015873e-5
-                                                                 (f64* x2 (f64+ -2.755731922398589e-7
-                                                                            (f64* x2 2.08767569878681e-9))))))))))))))
-          (values s c))
-        (values (math/sin x) (math/cos x)))))
+      (cond
+        ((f64< ax 7.450580596923828e-9) (values x 1.0))
+        ((not (f64> ax 0.7853981633974483))
+         (let* ((z (f64* x x))
+                (v (f64* z x))
+                (z2 (f64* z z))
+                (p (f64+ (f64+ 0.008333333333333331 (f64* z -0.00019841269841265063))
+                     (f64* z2 (f64+ (f64+ 2.755731921933705e-06 (f64* z -2.505210623165715e-08))
+                                (f64* z2 (f64+ 1.6058531486513813e-10 (f64* z -7.586688955864934e-13)))))))
+                (s (f64+ x (f64+ (f64* v -0.16666666666666666) (f64* (f64* v z) p))))
+                (q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z))
+                     (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z))
+                             (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z)) z2))
+                       z2)))
+                (hz (f64* 0.5 z))
+                (w (f64- 1.0 hz))
+                (c (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* q z2)))))
+           (values s c)))
+        (t (values (math/sin x) (math/cos x))))))
 
   ;; Unboxed dual sine/cosine using fused sincos-u.
   (def- dual-trig-i ((x Dual) (want-cos bool)) -> Dual

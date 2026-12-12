@@ -296,7 +296,7 @@
                    (self self (+ k 1) (cons (bytes-u64 (* (- 1023 k) 4503599627370496)) acc))))))
       (gen gen 0 nil)))
 
-  ;; Inline zero-call 64-entry table + degree-5 exp(x) for x <= 0 (|r| <= 0.005415, <= 1 ULP, branch-free rounding).
+  ;; Inline zero-call 64-entry table + degree-5 exp(x) for x <= 0 (|r| <= 0.005415, <= 3 ULP, branch-free rounding).
   ;; Uses fixnum-window magic rounding (1.5*2^-900 + x*64/ln2*2^-952), f64->bits, and proven-i64 (f64 _ki)
   ;; (inline cvtsi2sd, zero rt_b_f64_to_int / rt_b_f64 / rt_f64_unbox / rt_err_not_num, zero user calls).
   (defmacro exp-neg-leaf (x)
