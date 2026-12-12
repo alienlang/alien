@@ -1173,38 +1173,32 @@
                           ((m1 !i32-vec) (remap-meta! meta 0 nmeta ba bb last)))
                      (consolidate-clusters! lut s3 m1 nmeta last gsz merge-thresh rem2)))))))))))
 
-  ;; Streams tile bands across ty = 0..th-1, clustering into at most 32 Huffman groups in place, then consolidates.
+  ;; Streams tile bands across ty = 0..th-rows-1 and flushes tiles tx = 0..tw-1 in a single self-tail-recursive loop
+  ;; (O(1) stack under Wasm32 --wasm-no-tail-call), threading unique cstate and meta linearly before consolidating.
   (def- meta-bands-go! ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
-                        (hbits i64) (tw i64) (th-rows i64) (gsz i64) (thresh i64) (ty i64) (i i64) (x i64) (y i64)
-                        (nk i64) (cstate !i64-vec) (meta !i32-vec) (rem i64)) -> MetaRes
-    (cond
-      ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
-      ((fx>= ty th-rows)
-       (consolidate-clusters! lut cstate meta (fx* tw th-rows) nk gsz thresh rem))
-      (t
-       (let* ((rem0 (fx- rem (fx* tw 1344)))
-              (y-end (let ((ye (fxshl (fx+ ty 1) hbits))) (if (fx< ye h) ye h))))
-         (if (fx<= rem0 0)
-           (make-metares -1 (vec) (i32-vec-make 0 0) rem0)
-           (let* ((ab (accum-band! tok-a tok-b ntok w hbits y-end i x y
-                                   (i32-vec-make (fx* tw 1344) 0) (i32-vec-make (fx* tw 5) 0) rem0))
-                  (rem1 (vec-ref ab 5)))
-             (if (fx<= rem1 0)
-               (make-metares -1 (vec) (i32-vec-make 0 0) rem1)
-               (meta-flush-tx! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
-                               (vec-ref ab 0) (vec-ref ab 1) (vec-ref ab 2)
-                               (vec-ref ab 3) (vec-ref ab 4) 0 nk cstate meta rem1))))))))
-
-  ;; Tail-recursive per-tile merge loop inside one tile-row, threading both unique cstate and unique meta linearly.
-  (def- meta-flush-tx! ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
                         (hbits i64) (tw i64) (th-rows i64) (gsz i64) (thresh i64) (ty i64)
-                        (ni i64) (nx i64) (ny i64) (th i32-vec) (tt i32-vec) (tx i64)
+                        (i i64) (x i64) (y i64) (th i32-vec) (tt i32-vec) (tx i64)
                         (nk i64) (cstate !i64-vec) (meta !i32-vec) (rem i64)) -> MetaRes
     (cond
       ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
+      ((fx< tx 0)
+       (if (fx>= ty th-rows)
+         (consolidate-clusters! lut cstate meta (fx* tw th-rows) nk gsz thresh rem)
+         (let* ((rem0 (fx- rem (fx* tw 1344)))
+                (y-end (let ((ye (fxshl (fx+ ty 1) hbits))) (if (fx< ye h) ye h))))
+           (if (fx<= rem0 0)
+             (make-metares -1 (vec) (i32-vec-make 0 0) rem0)
+             (let* ((ab (accum-band! tok-a tok-b ntok w hbits y-end i x y
+                                     (i32-vec-make (fx* tw 1344) 0) (i32-vec-make (fx* tw 5) 0) rem0))
+                    (rem1 (vec-ref ab 5)))
+               (if (fx<= rem1 0)
+                 (make-metares -1 (vec) (i32-vec-make 0 0) rem1)
+                 (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
+                                 (vec-ref ab 0) (vec-ref ab 1) (vec-ref ab 2)
+                                 (vec-ref ab 3) (vec-ref ab 4) 0 nk cstate meta rem1)))))))
       ((fx>= tx tw)
        (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh (fx+ ty 1)
-                       ni nx ny nk cstate meta rem))
+                       i x y th tt -1 nk cstate meta rem))
       (t
        (let ((rem1 (fx- rem (fx* (if (fx= nk 0) 1 nk) 1344))))
          (if (fx<= rem1 0)
@@ -1220,8 +1214,8 @@
                   ((s2 !i64-vec) (add-hist-flat! s1 (fx* k 1344) th (fx* tx 1344) 0))
                   ((s3 !i64-vec) (add-tots-flat! s2 (fx+ 43008 (fx* k 5)) tt (fx* tx 5) 0))
                   ((m1 !i32-vec) (i32-vec-set meta (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl k 8)))))
-             (meta-flush-tx! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
-                             ni nx ny th tt (fx+ tx 1) nk1 s3 m1 rem1)))))))
+             (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh ty
+                             i x y th tt (fx+ tx 1) nk1 s3 m1 rem1)))))))
 
   ;; Configurable tile-row streaming Meta-Huffman clustering (hbits = 5 or 6, thresh Q8, K <= 32).
   (def build-meta-huff-opts ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
@@ -1229,8 +1223,9 @@
     (let* ((mask (fx- (fxshl 1 hbits) 1))
            (tw (fxshr (fx+ w mask) hbits))
            (th-rows (fxshr (fx+ h mask) hbits))
-           (gsz (if (fx> cb 0) (fx+ 280 (fxshl 1 cb)) 280)))
-      (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh 0 0 0 0 0
+           (gsz (if (fx> cb 0) (fx+ 280 (fxshl 1 cb)) 280))
+           (empty32 (i32-vec-make 0 0)))
+      (meta-bands-go! lut tok-a tok-b ntok w h hbits tw th-rows gsz thresh 0 0 0 0 empty32 empty32 -1 0
                       (i64-vec-make 43173 0) (i32-vec-make (fx* tw th-rows) 0) rem)))
 
   ;; Default entry point for tile-row streaming Meta-Huffman clustering (w >= 64, h >= 64, hbits = 5, K <= 32).
