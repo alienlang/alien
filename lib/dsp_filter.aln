@@ -663,7 +663,7 @@
     (if (fx>= k n) dst
       (let ((fk (f64 k))) (fill-invk2 (f64-vec-set dst k (f64/ 1.0 (f64* fk fk))) (fx+ k 1) n))))
 
-  ;; Fast division-free I0(2*sqrt(q)) series using precomputed 1/k^2 table (exact to <= 1 ulp for beta <= 50).
+  ;; Fast division-free I0(2*sqrt(q)) series using precomputed 1/k^2 table (~2.4e-14 relative accuracy for beta <= 50).
   (def- i0-series-fast ((q f64) (invk2 f64-vec) (k i64) (term f64) (sum f64)) -> f64
     (if (or (fx>= k 128) (and (fx> k 1) (f64< term (f64* 1.0e-17 sum))))
       sum
