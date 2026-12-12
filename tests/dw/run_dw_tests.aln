@@ -4107,14 +4107,37 @@
                         (_ nil)))
          (q6-contra "(query :from li :where (and (>= sd 900) (< sd 800) (>= disc 0.05) (<= disc 0.07) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
          (contra-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q6-contra)
-                           (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q6-contra))))
+                           (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q6-contra)))
+         (deep-so-ok (w10-deep-setop-o1-stack-ok cfg)))
     (and (equal r6-1 r6-8) (equal r6e-1 r6e-8) (equal r5-1 r5-8)
          e1-ok h12-ok (equal c6-1 c6-8) (equal c6-8 c6-b) q6-8row-ok
          (funcall c5-zero-ok c5-1) (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8)
          c5cte-ok c5w-ok cte-i32-ok agg-cte-ok q6-sort-ok lim1-ok
-         top0-ok q6-match-ok contra-ok (d2q1-min-guard-ok)
+         top0-ok q6-match-ok contra-ok (d2q1-min-guard-ok) deep-so-ok
          (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
          (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))
+
+;; Build a left-nested PlanSetOp chain of depth n over PlanEmpty for O(1)-stack regression testing.
+(def- w10-chain-setop-l ((cur dw.plan/DwPlan) (n i64)) -> dw.plan/DwPlan
+  (if (fx<= n 0) cur (w10-chain-setop-l (dw.plan/PlanSetOp (dw.plan/SetUnionAll) cur (dw.plan/PlanEmpty 1)) (fx- n 1))))
+
+;; Build a right-nested PlanSetOp chain of depth n over PlanEmpty for O(1)-stack regression testing.
+(def- w10-chain-setop-r ((cur dw.plan/DwPlan) (n i64)) -> dw.plan/DwPlan
+  (if (fx<= n 0) cur (w10-chain-setop-r (dw.plan/PlanSetOp (dw.plan/SetUnionAll) (dw.plan/PlanEmpty 1) cur) (fx- n 1))))
+
+;; Verify 40k-deep left- and right-nested PlanSetOp trees run in O(1) call stack across par (T=1/T=8), vec, and ref.
+(def- w10-deep-setop-o1-stack-ok ((cfg dw.schema/DwExecConfig)) -> bool (!actors)
+  (let ((pl-l (w10-chain-setop-l (dw.plan/PlanEmpty 1) 40000))
+        (pl-r (w10-chain-setop-r (dw.plan/PlanEmpty 1) 40000))
+        (em (make-map)))
+    (and (equal (dw.aql_exec_par/dw-par-eval-plan 1 cfg em pl-l) (result/Ok nil))
+         (equal (dw.aql_exec_par/dw-par-eval-plan 8 cfg em pl-l) (result/Ok nil))
+         (equal (dw.aql_exec_vec/dw-vec-eval-plan cfg em pl-l) (result/Ok nil))
+         (equal (dw.ref_eval/dw-ref-eval-plan cfg em pl-l) (result/Ok nil))
+         (equal (dw.aql_exec_par/dw-par-eval-plan 1 cfg em pl-r) (result/Ok nil))
+         (equal (dw.aql_exec_par/dw-par-eval-plan 8 cfg em pl-r) (result/Ok nil))
+         (equal (dw.aql_exec_vec/dw-vec-eval-plan cfg em pl-r) (result/Ok nil))
+         (equal (dw.ref_eval/dw-ref-eval-plan cfg em pl-r) (result/Ok nil)))))
 
 ;; Run the M1a through Wave 10 verification suites.
 ;; ---------------------------------------------------------------------------
