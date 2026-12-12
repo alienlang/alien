@@ -74,12 +74,17 @@
     (or (equal nm "connection") (equal nm "proxy-connection") (equal nm "keep-alive") (equal nm "transfer-encoding")
         (equal nm "upgrade")))
 
+  ;; Decimal value of an all-digit string of 1..15 digits, or -1 (length checked before folding to avoid 61-bit fx* overflow).
+  (def- digits-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      (t -1)))
+
   ;; Decimal value of an all-digit string of at most 15 digits, or -1.
   (def- digits-value ((s str) (i i64) (acc i64)) -> i64
-    (cond
-      ((fx>= i (len s)) (if (or (fx= (len s) 0) (fx> (len s) 15)) -1 acc))
-      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
-      (t -1)))
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 15)) -1 (digits-loop s i n acc))))
 
   ;; Accumulated scan state of a field list (has-host tells an empty Host field from an absent one).
   (struct Scan

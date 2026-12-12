@@ -47,8 +47,37 @@
   ;; Shared constants, result-size cap and pre-clamped budget cached inside JmQuery so jmes-eval allocates nothing.
   (struct Cx (null jp/JVal) (tru jp/JVal) (fls jp/JVal) (empty-arr jp/JVal) (max-steps i64) (max-nodes i64) (compat bool))
 
-  ;; A compiled expression with its source, AST and precomputed evaluation context.
-  (struct JmQuery (source str) (ast ps/Jm) (cx Cx))
+  ;; A compiled expression with its source, AST, precomputed evaluation context, and deep-AST flag (> 32 levels).
+  (struct JmQuery (source str) (ast ps/Jm) (cx Cx) (deep bool))
+
+  ;; Pushes every node of vec xs onto stk at depth d1 for O(1)-stack AST depth checking.
+  (def- push-jm-vec ((xs (vec ps/Jm)) (i i64) (n i64) (d1 i64) (stk (list (pair ps/Jm i64)))) -> (list (pair ps/Jm i64))
+    (if (fx>= i n) stk (push-jm-vec xs (fx+ i 1) n d1 (cons (cons (at xs i) d1) stk))))
+
+  ;; Self-tail-recursive check whether AST exceeds 32 nesting levels (O(1) Wasm32 stack).
+  (def- ast-deep-work ((stk (list (pair ps/Jm i64)))) -> bool
+    (if (null stk)
+      nil
+      (let* ((top (car stk)) (nd (car top)) (d (cdr top)) (rest (cdr stk)))
+        (if (fx> d 32)
+          t
+          (let ((d1 (fx+ d 1)))
+            (match nd
+              ((ps/JmSub l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmPipe l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmVProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmFilter l r c) (ast-deep-work (cons (cons l d1) (cons (cons r d1) (cons (cons c d1) rest)))))
+              ((ps/JmFlatten c) (ast-deep-work (cons (cons c d1) rest)))
+              ((ps/JmCmp _ l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmOr l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmAnd l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((ps/JmNot c) (ast-deep-work (cons (cons c d1) rest)))
+              ((ps/JmRef c) (ast-deep-work (cons (cons c d1) rest)))
+              ((ps/JmMList xs) (ast-deep-work (push-jm-vec xs 0 (len xs) d1 rest)))
+              ((ps/JmMHash _ vs) (ast-deep-work (push-jm-vec vs 0 (len vs) d1 rest)))
+              ((ps/JmCall _ args) (ast-deep-work (push-jm-vec args 0 (len args) d1 rest)))
+              (_ (ast-deep-work rest))))))))
 
   ;; Clamps a cap (an exact integer of any size) into [1, hi].
   (def- clamp ((x int) (hi i64)) -> i64
@@ -70,12 +99,15 @@
          (let ((cx (make-cx (jp/JNull) (jp/JBool t) (jp/JBool nil) (jp/JArr (vec))
                             (clamp (jmopts-max-steps opts) 1000000000)
                             (clamp (jmopts-max-nodes opts) 1000000000) compat)))
-           (res/Ok (make-jmquery expr ast cx)))))))
+           (res/Ok (make-jmquery expr ast cx (ast-deep-work (list (cons ast 0))))))))))
 
-  ;; Evaluates a compiled expression against doc.
+  ;; Evaluates a compiled expression against doc (direct zero-alloc fast path <= 32 depth, O(1)-stack trampoline deeper).
   (def jmes-eval ((q JmQuery) (doc jp/JVal)) -> (res/Result jp/JVal str)
     (let ((cx (jmquery-cx q)))
-      (bind ((v jp/JVal) (s i64) (e (? str))) (ev cx (jmquery-ast q) doc (cx-max-steps cx))
+      (bind ((v jp/JVal) (s i64) (e (? str)))
+            (if (jmquery-deep q)
+              (ev-tramp cx (jmquery-ast q) doc (cx-max-steps cx))
+              (ev cx (jmquery-ast q) doc (cx-max-steps cx)))
         (cond
           ((not (null e)) (res/Err e))
           ((fx< s 0) (res/Err "jmespath: evaluation exceeds max-steps"))
@@ -163,6 +195,246 @@
       ((jp/JArr xs) (fx> (len xs) 0))
       ((jp/JObj m) (fx> (len m) 0))
       (_ t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(1)-stack trampoline evaluator for deep ASTs (> 32 levels, up to 1024 on Wasm32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Trampoline task for O(1)-stack JMESPath evaluation.
+  (data JmTask
+    (JTEv (node ps/Jm) (cur jp/JVal))
+    (JTRet (v jp/JVal))
+    (JTDone (v jp/JVal) (err (? str))))
+
+  ;; Explicit continuation frame for O(1)-stack JMESPath evaluation on Wasm32.
+  (data JmK
+    (JKSub (r ps/Jm))
+    (JKOr (r ps/Jm) (cur jp/JVal))
+    (JKAnd (r ps/Jm) (cur jp/JVal))
+    (JKNot)
+    (JKFlatten)
+    (JKCmpL (op i64) (r ps/Jm) (cur jp/JVal))
+    (JKCmpR (op i64) (a jp/JVal))
+    (JKProjBase (r ps/Jm))
+    (JKProjElem (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc (list jp/JVal)))
+    (JKVProjBase (r ps/Jm))
+    (JKVProjElem (r ps/Jm) (m (map str jp/JVal)) (keys (list str)) (acc (list jp/JVal)))
+    (JKFiltBase (r ps/Jm) (c ps/Jm))
+    (JKFiltCond (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc (list jp/JVal)))
+    (JKFiltVal (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc (list jp/JVal)))
+    (JKMList (xs (vec ps/Jm)) (i i64) (n i64) (cur jp/JVal) (acc (list jp/JVal)))
+    (JKMHash (ks (vec str)) (vs (vec ps/Jm)) (i i64) (n i64) (cur jp/JVal) (acc (map str jp/JVal)))
+    (JKArgs (fid i64) (args (vec ps/Jm)) (i i64) (cur jp/JVal) (acc (list jp/JVal)))
+    (JKRefMap (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc (list jp/JVal)))
+    (JKRefBest (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (kind i64) (bk jp/JVal) (bv jp/JVal) (max? bool))
+    (JKRefSort (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (acc (list (pair jp/JVal jp/JVal))) (kind i64)))
+
+  ;; Terminal error helper for the JMESPath trampoline.
+  (def- jt-err ((cx Cx) (msg str)) -> (values JmTask (list JmK) i64)
+    (values (JTDone (cx-null cx) msg) nil -1))
+
+  ;; Converts an ER leaf result into a trampoline step.
+  (def- jt-from-er ((cx Cx) (v jp/JVal) (s i64) (e (? str)) (ks (list JmK))) -> (values JmTask (list JmK) i64)
+    (if (not (null e)) (jt-err cx e) (values (JTRet v) ks s)))
+
+  ;; Evaluates comparison operator op on already-evaluated operands a and b.
+  (def- finish-tramp-cmp ((cx Cx) (op i64) (a jp/JVal) (b jp/JVal) (s i64) (ks (list JmK))) -> (values JmTask (list JmK) i64)
+    (if (fx< op 2)
+      (let ((se (scalar-eq a b)))
+        (if (fx>= se 0)
+          (if (fx> 2 s) (jt-err cx "jmespath: evaluation exceeds max-steps")
+            (values (JTRet (if (eq (fx= se 1) (fx= op 0)) (cx-tru cx) (cx-fls cx))) ks (fx- s 2)))
+          (let ((cost (fx+ (vsize a s) (vsize b s))))
+            (if (fx> cost s) (jt-err cx "jmespath: evaluation exceeds max-steps")
+              (values (JTRet (if (eq (jpt/json-equal? a b) (fx= op 0)) (cx-tru cx) (cx-fls cx))) ks (fx- s cost))))))
+      (let ((c (cmp-order a b (cx-compat cx))))
+        (values (JTRet (cond ((fx= c 2) (cx-null cx))
+                             ((case op ((2) (fx< c 0)) ((3) (fx<= c 0)) ((4) (fx> c 0)) (else (fx>= c 0))) (cx-tru cx))
+                             (t (cx-fls cx))))
+                ks (fx- s (fx+ 1 (str-cost a)))))))
+
+  ;; Packs reversed (key . val) pairs into an interleaved affine !vec for sort-kv.
+  (def- fill-kv-pairs ((ps (list (pair jp/JVal jp/JVal))) (i i64) (kv (!vec jp/JVal))) -> (!vec jp/JVal)
+    (if (null ps) kv
+      (let ((p (fxshl i 1)) (e (car ps)))
+        (fill-kv-pairs (cdr ps) (fx- i 1) (put (put kv p (car e)) (fx+ p 1) (cdr e))))))
+
+  ;; Dispatches a function call once all non-ref argument expressions have been evaluated into rev-acc.
+  (def- finish-tramp-call ((cx Cx) (fid i64) (args (vec ps/Jm)) (rev-acc (list jp/JVal)) (s i64) (ks (list JmK)))
+                          -> (values JmTask (list JmK) i64)
+    (let ((vs (reverse rev-acc)))
+      (cond
+        ((or (fx= fid 9) (fx= fid 11) (fx= fid 14) (fx= fid 18))
+         (let ((r0 (ref-of (at args 0))) (r1 (ref-of (at args 1))))
+           (cond
+             ((and (fx= fid 9) (null r0)) (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument 1 must be an expression reference")))
+             ((and (fx= fid 9) (not (null r1))) (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument 2 must be an array")))
+             ((and (not (fx= fid 9)) (null r1)) (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument 2 must be an expression reference")))
+             ((and (not (fx= fid 9)) (not (null r0))) (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument 1 must be an array")))
+             (t
+              (let ((arr (if (fx= fid 9) (car (cdr vs)) (car vs)))
+                    (ref (if (fx= fid 9) r0 r1)))
+                (match arr
+                  ((jp/JArr xs)
+                   (let ((n (len xs)))
+                     (cond
+                       ((null ref) (jt-err cx "jmespath: unreachable"))
+                       ((fx= n 0) (values (JTRet (if (or (fx= fid 9) (fx= fid 18)) arr (cx-null cx))) ks s))
+                       ((fx= fid 9) (values (JTEv ref (at xs 0)) (cons (JKRefMap ref xs 0 n nil) ks) s))
+                       ((fx= fid 18) (values (JTEv ref (at xs 0)) (cons (JKRefSort fid ref xs 0 n nil 0) ks) s))
+                       (t (values (JTEv ref (at xs 0)) (cons (JKRefBest fid ref xs 0 n 0 (cx-null cx) (cx-null cx) (fx= fid 11)) ks) s)))))
+                  (_ (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument " (str (if (fx= fid 9) 2 1)) " must be an array")))))))))
+        ((ref-index args 0)
+         (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument " (str (fx+ (ref-index-of args 0) 1)) " must be a value, not an expression reference")))
+        ((fx= fid 12) (bind ((v jp/JVal) (s1 i64) (e (? str))) (fn-merge cx vs 0 s (make-map)) (jt-from-er cx v s1 e ks)))
+        ((fx= fid 15) (values (JTRet (first-non-null cx vs)) ks s))
+        ((fx= (len args) 1) (bind ((v jp/JVal) (s1 i64) (e (? str))) (call-val1 cx fid (car vs) s) (jt-from-er cx v s1 e ks)))
+        (t
+         (let ((a (car vs)) (b (car (cdr vs))))
+           (bind ((v jp/JVal) (s1 i64) (e (? str)))
+                 (cond ((fx= fid 3) (fn-contains cx a b s)) ((fx= fid 6) (fn-join cx a b s)) (t (fn-affix cx fid a b s)))
+             (jt-from-er cx v s1 e ks)))))))
+
+  ;; Advances argument evaluation for a function call starting at index i (skipping JmRef slots).
+  (def- step-tramp-args ((cx Cx) (fid i64) (args (vec ps/Jm)) (i i64) (cur jp/JVal) (acc (list jp/JVal))
+                         (s i64) (ks (list JmK))) -> (values JmTask (list JmK) i64)
+    (if (fx>= i (len args))
+      (finish-tramp-call cx fid args acc s ks)
+      (let ((ai (at args i)))
+        (if (not (null (ref-of ai)))
+          (step-tramp-args cx fid args (fx+ i 1) cur (cons (cx-null cx) acc) s ks)
+          (values (JTEv ai cur) (cons (JKArgs fid args i cur acc) ks) s)))))
+
+  ;; Single enter step for the O(1)-stack JMESPath trampoline.
+  (def- jt-step-ev ((cx Cx) (node ps/Jm) (cur jp/JVal) (s i64) (ks (list JmK))) -> (values JmTask (list JmK) i64)
+    (if (fx<= s 0)
+      (jt-err cx "jmespath: evaluation exceeds max-steps")
+      (let ((s1 (fx- s 1)))
+        (match node
+          ((ps/JmField name) (values (JTRet (match cur ((jp/JObj m) (get-or m name (cx-null cx))) (_ (cx-null cx)))) ks s1))
+          ((ps/JmCurrent) (values (JTRet cur) ks s1))
+          ((ps/JmLit v) (values (JTRet v) ks s1))
+          ((ps/JmIndex i) (values (JTRet (ev-index cx cur i)) ks s1))
+          ((ps/JmSlice a b c) (bind ((v jp/JVal) (s2 i64) (e (? str))) (ev-slice cx cur a b c s1) (jt-from-er cx v s2 e ks)))
+          ((ps/JmSub l r) (values (JTEv l cur) (cons (JKSub r) ks) s1))
+          ((ps/JmPipe l r) (values (JTEv l cur) (cons (JKSub r) ks) s1))
+          ((ps/JmProj l r) (values (JTEv l cur) (cons (JKProjBase r) ks) s1))
+          ((ps/JmVProj l r) (values (JTEv l cur) (cons (JKVProjBase r) ks) s1))
+          ((ps/JmFilter l r c) (values (JTEv l cur) (cons (JKFiltBase r c) ks) s1))
+          ((ps/JmFlatten c) (values (JTEv c cur) (cons (JKFlatten) ks) s1))
+          ((ps/JmCmp op l r) (values (JTEv l cur) (cons (JKCmpL op r cur) ks) s1))
+          ((ps/JmOr l r) (values (JTEv l cur) (cons (JKOr r cur) ks) s1))
+          ((ps/JmAnd l r) (values (JTEv l cur) (cons (JKAnd r cur) ks) s1))
+          ((ps/JmNot c) (values (JTEv c cur) (cons (JKNot) ks) s1))
+          ((ps/JmMList xs)
+           (match cur
+             ((jp/JNull) (values (JTRet cur) ks s1))
+             (_ (if (fx= (len xs) 0) (values (JTRet (cx-empty-arr cx)) ks s1)
+                  (values (JTEv (at xs 0) cur) (cons (JKMList xs 0 (len xs) cur nil) ks) s1)))))
+          ((ps/JmMHash keys vs)
+           (match cur
+             ((jp/JNull) (values (JTRet cur) ks s1))
+             (_ (if (fx= (len keys) 0) (values (JTRet (jp/JObj (make-map))) ks s1)
+                  (values (JTEv (at vs 0) cur) (cons (JKMHash keys vs 0 (len keys) cur (make-map)) ks) s1)))))
+          ((ps/JmCall fid args) (step-tramp-args cx fid args 0 cur nil s1 ks))
+          ((ps/JmRef _) (jt-err cx "jmespath: invalid-type: an expression reference is only valid as a function argument"))))))
+
+  ;; Single return step delivering value v to the top continuation frame in ks.
+  (def- jt-step-ret ((cx Cx) (v jp/JVal) (s i64) (ks (list JmK))) -> (values JmTask (list JmK) i64)
+    (if (null ks)
+      (values (JTDone v nil) nil s)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((JKSub r) (values (JTEv r v) rest s))
+          ((JKOr r cur) (if (truthy? v) (values (JTRet v) rest s) (values (JTEv r cur) rest s)))
+          ((JKAnd r cur) (if (not (truthy? v)) (values (JTRet v) rest s) (values (JTEv r cur) rest s)))
+          ((JKNot) (values (JTRet (if (truthy? v) (cx-fls cx) (cx-tru cx))) rest s))
+          ((JKFlatten)
+           (match v
+             ((jp/JArr xs) (bind ((r jp/JVal) (s1 i64) (e (? str))) (flat-loop cx xs 0 s nil) (jt-from-er cx r s1 e rest)))
+             (_ (values (JTRet (cx-null cx)) rest s))))
+          ((JKCmpL op r cur) (values (JTEv r cur) (cons (JKCmpR op v) rest) s))
+          ((JKCmpR op a) (finish-tramp-cmp cx op a v s rest))
+          ((JKProjBase r)
+           (match v
+             ((jp/JArr xs) (let ((n (len xs)))
+                             (if (fx= n 0) (values (JTRet (cx-empty-arr cx)) rest s)
+                               (values (JTEv r (at xs 0)) (cons (JKProjElem r xs 0 n nil) rest) s))))
+             (_ (values (JTRet (cx-null cx)) rest s))))
+          ((JKProjElem r xs i n acc)
+           (let ((acc1 (match v ((jp/JNull) acc) (_ (cons v acc)))) (i1 (fx+ i 1)))
+             (if (fx>= i1 n) (values (JTRet (jp/JArr (rvec acc1))) rest s)
+               (values (JTEv r (at xs i1)) (cons (JKProjElem r xs i1 n acc1) rest) s))))
+          ((JKVProjBase r)
+           (match v
+             ((jp/JObj m) (if (fx= (len m) 0) (values (JTRet (cx-empty-arr cx)) rest s)
+                            (let ((keys (map-keys m)))
+                              (values (JTEv r (get m (car keys))) (cons (JKVProjElem r m (cdr keys) nil) rest) s))))
+             (_ (values (JTRet (cx-null cx)) rest s))))
+          ((JKVProjElem r m keys acc)
+           (let ((acc1 (match v ((jp/JNull) acc) (_ (cons v acc)))))
+             (if (null keys) (values (JTRet (jp/JArr (rvec acc1))) rest s)
+               (values (JTEv r (get m (car keys))) (cons (JKVProjElem r m (cdr keys) acc1) rest) s))))
+          ((JKFiltBase r c)
+           (match v
+             ((jp/JArr xs) (let ((n (len xs)))
+                             (if (fx= n 0) (values (JTRet (cx-empty-arr cx)) rest s)
+                               (values (JTEv c (at xs 0)) (cons (JKFiltCond r c xs 0 n nil) rest) s))))
+             (_ (values (JTRet (cx-null cx)) rest s))))
+          ((JKFiltCond r c xs i n acc)
+           (if (truthy? v)
+             (values (JTEv r (at xs i)) (cons (JKFiltVal r c xs i n acc) rest) s)
+             (let ((i1 (fx+ i 1)))
+               (if (fx>= i1 n) (values (JTRet (jp/JArr (rvec acc))) rest s)
+                 (values (JTEv c (at xs i1)) (cons (JKFiltCond r c xs i1 n acc) rest) s)))))
+          ((JKFiltVal r c xs i n acc)
+           (let ((acc1 (match v ((jp/JNull) acc) (_ (cons v acc)))) (i1 (fx+ i 1)))
+             (if (fx>= i1 n) (values (JTRet (jp/JArr (rvec acc1))) rest s)
+               (values (JTEv c (at xs i1)) (cons (JKFiltCond r c xs i1 n acc1) rest) s))))
+          ((JKMList xs i n cur acc)
+           (let ((acc1 (cons v acc)) (i1 (fx+ i 1)))
+             (if (fx>= i1 n) (values (JTRet (jp/JArr (rvec acc1))) rest s)
+               (values (JTEv (at xs i1) cur) (cons (JKMList xs i1 n cur acc1) rest) s))))
+          ((JKMHash keys vs i n cur acc)
+           (let ((acc1 (put acc (at keys i) v)) (i1 (fx+ i 1)))
+             (if (fx>= i1 n) (values (JTRet (jp/JObj acc1)) rest s)
+               (values (JTEv (at vs i1) cur) (cons (JKMHash keys vs i1 n cur acc1) rest) s))))
+          ((JKArgs fid args i cur acc) (step-tramp-args cx fid args (fx+ i 1) cur (cons v acc) s rest))
+          ((JKRefMap r xs i n acc)
+           (let ((acc1 (cons v acc)) (i1 (fx+ i 1)))
+             (if (fx>= i1 n) (values (JTRet (jp/JArr (rvec acc1))) rest s)
+               (values (JTEv r (at xs i1)) (cons (JKRefMap r xs i1 n acc1) rest) s))))
+          ((JKRefBest fid r xs i n kind bk bv max?)
+           (let ((kk (kind-of v)) (x (at xs i)) (i1 (fx+ i 1)))
+             (if (or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
+               (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings"))
+               (let* ((take? (or (fx= kind 0) (let ((c (order v bk))) (if max? (fx> c 0) (fx< c 0)))))
+                      (nk (if take? v bk)) (nv (if take? x bv)))
+                 (if (fx>= i1 n) (values (JTRet nv) rest s)
+                   (values (JTEv r (at xs i1)) (cons (JKRefBest fid r xs i1 n kk nk nv max?) rest) s))))))
+          ((JKRefSort fid r xs i n acc kind)
+           (let ((kk (kind-of v)) (x (at xs i)) (i1 (fx+ i 1)))
+             (if (or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
+               (jt-err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings"))
+               (let ((acc1 (cons (cons v x) acc)))
+                 (if (fx>= i1 n)
+                   (bind ((sv jp/JVal) (s1 i64) (e (? str)))
+                         (sort-kv cx (fill-kv-pairs acc1 (fx- n 1) (vec-make (fxshl n 1) (cx-null cx))) n s)
+                     (jt-from-er cx sv s1 e rest))
+                   (values (JTEv r (at xs i1)) (cons (JKRefSort fid r xs i1 n acc1 kk) rest) s))))))))))
+
+  ;; Single self-tail-recursive trampoline for deep JMESPath AST evaluation (O(1) Wasm32 stack).
+  (def- ev-tramp-loop ((cx Cx) (t0 JmTask) (ks (list JmK)) (s i64)) -> ER
+    (match t0
+      ((JTDone v e) (values v s e))
+      ((JTEv node cur)
+       (bind ((t1 JmTask) (ks1 (list JmK)) (s1 i64)) (jt-step-ev cx node cur s ks) (ev-tramp-loop cx t1 ks1 s1)))
+      ((JTRet v)
+       (bind ((t1 JmTask) (ks1 (list JmK)) (s1 i64)) (jt-step-ret cx v s ks) (ev-tramp-loop cx t1 ks1 s1)))))
+
+  ;; Evaluates a deep JMESPath AST in O(1) call stack up to max-depth 1024.
+  (def- ev-tramp ((cx Cx) (node ps/Jm) (cur jp/JVal) (s i64)) -> ER
+    (ev-tramp-loop cx (JTEv node cur) nil s))
 
   ;; Evaluates node against the current value cur.
   (def- ev ((cx Cx) (node ps/Jm) (cur jp/JVal) (steps i64)) -> ER

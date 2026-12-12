@@ -1224,11 +1224,24 @@
 (def- flat-newlines ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (flat-newlines (fx- n 1) (strbuf-push-byte! sb 10))))
 
-;; Verifies O(1)-stack decode, prepare/equality, and diagnostic escaping on 4000-element flat inputs (Wasm32 --wasm-no-tail-call).
+;; Builds a depth-n nested 2-entry CBOR map {0: 0, 1: {0: 0, 1: ...}} for deterministic depth-512 tests.
+(def- nested-map2-wire ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str (strbuf-push-byte! sb 0))
+    (nested-map2-wire (fx- n 1) (strbuf-push-u32! sb (fxor 162 (fxor (fxshl 0 8) (fxor (fxshl 0 16) (fxshl 1 24))))))))
+
+;; Builds a depth-n nested text-keyed CBOR map {"a": 0, "b": {"a": 0, "b": ...}} for fast-emit depth-512 tests.
+(def- nested-tmap-wire ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str (strbuf-push-byte! sb 0))
+    (nested-tmap-wire (fx- n 1) (strbuf-push-str! sb (cat (bytes-byte 162) (bytes-byte 97) "a" (bytes-byte 0) (bytes-byte 97) "b")))))
+
+;; Verifies O(1)-stack decode, deterministic decode, encode, equality, and diag at depth 512 and 4000-element width.
 (def- t-wasm-o1-stack ((tl Tally)) -> Tally
   (let* ((w (cat (bytes-byte 153) (bytes-byte 15) (bytes-byte 160) (flat-zeros 4000 (strbuf-new 4000))))
          (a (val (c/cbor-array (flat-nulls 4000 nil))))
-         (txt (val (c/cbor-text (flat-newlines 4000 (strbuf-new 4000))))))
+         (txt (val (c/cbor-text (flat-newlines 4000 (strbuf-new 4000)))))
+         (o512 (c/cboropts-with-max-depth (c/cbor-default-opts) 512))
+         (m512 (nested-map2-wire 512 (strbuf-new 2100)))
+         (tm512 (nested-tmap-wire 512 (strbuf-new 3200))))
     (->> tl
       (ck "flat 4000-element cbor-decode stays O(1)-stack"
           (match (c/cbor-decode w)
@@ -1236,7 +1249,20 @@
             (_ nil)))
       (ck "flat 4000-element cbor-equal? / prepare stays O(1)-stack" (c/cbor-equal? a a))
       (ck "4000-newline cbor-to-diag stays O(1)-stack"
-          (match (c/cbor-to-diag txt) ((res/Ok s) (fx= (len s) 8002)) (_ nil))))))
+          (match (c/cbor-to-diag txt) ((res/Ok s) (fx= (len s) 8002)) (_ nil)))
+      (ck "depth-512 2-entry map deterministic decode, equal, encode, and diag stay O(1)-stack"
+          (match (c/cbor-decode-deterministic-opts m512 o512)
+            ((res/Ok v)
+             (and (c/cbor-equal? v v)
+                  (match (c/cbor-encode-opts v o512) ((res/Ok b) (equal b m512)) (_ nil))
+                  (match (c/cbor-to-diag v) ((res/Ok s) (fx> (len s) 5000)) (_ nil))))
+            (_ nil)))
+      (ck "depth-512 text-keyed map decode and encode stay O(1)-stack"
+          (match (c/cbor-decode-opts tm512 o512)
+            ((res/Ok v)
+             (and (c/cbor-equal? v v)
+                  (match (c/cbor-encode-opts v o512) ((res/Ok b) (equal b tm512)) (_ nil))))
+            (_ nil))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point

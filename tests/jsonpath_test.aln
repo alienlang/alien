@@ -843,6 +843,28 @@
     ((null (cdr xs)) (car xs))
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
+;; Builds a depth-n nested JSONPath filter query "$[?@[?@...]...]" for O(1)-stack testing.
+(def- mk-nested-filter ((n i64) (open !strbuf) (close !strbuf)) -> str
+  (if (fx<= n 0) (cat "$" (strbuf-to-str open) (strbuf-to-str close))
+    (mk-nested-filter (fx- n 1) (strbuf-push-str! open "[?@") (strbuf-push-byte! close 93))))
+
+;; Builds a depth-n nested singleton JSON array [[[...v...]]].
+(def- mk-nested-jarr ((n i64) (v jp/JVal)) -> jp/JVal
+  (if (fx<= n 0) v (mk-nested-jarr (fx- n 1) (jp/JArr (vec v)))))
+
+;; Verifies O(1)-stack nested filter evaluation at default depth 250 and explicit depth 500 (Wasm32 --wasm-no-tail-call).
+(def- t-nested-filter-o1-stack ((tl Tally)) -> Tally
+  (let ((q250 (mk-nested-filter 250 (strbuf-new 1200) (strbuf-new 300)))
+        (d252 (mk-nested-jarr 252 (jp/JInt 1)))
+        (q500 (mk-nested-filter 500 (strbuf-new 2200) (strbuf-new 600)))
+        (d502 (mk-nested-jarr 502 (jp/JInt 1)))
+        (o512 (match (jp/jpath-opts-with-max-depth (jp/default-jpath-opts) 512) ((res/Ok o) o) (_ (jp/default-jpath-opts)))))
+    (->> tl
+      (ck "nested filter depth 250 succeeds under default max-depth 256 (O(1) stack)"
+          (match (jp/jpath-query q250 d252) ((res/Ok xs) (fx= (len xs) 1)) (_ nil)))
+      (ck "nested filter depth 500 succeeds under max-depth 512 (O(1) stack)"
+          (match (jp/jpath-query-opts q500 d502 o512) ((res/Ok xs) (fx= (len xs) 1)) (_ nil))))))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -857,7 +879,8 @@
               (t-filters)
               (t-invalid)
               (t-caps)
-              (t-review))))
+              (t-review)
+              (t-nested-filter-o1-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

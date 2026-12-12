@@ -1262,47 +1262,15 @@
       (let ((nd (car nodes)))
         (node-paths (cdr nodes) (cons (cons (text/path-join (reverse (jpnode-path nd))) (jpnode-val nd)) acc)))))
 
-  ;; Evaluates query q from the root ($) or from cur (@); the nodelist comes back in document order.
+  ;; Evaluates query q from the root ($) or from cur (@) in O(1) call stack; nodelist comes back in document order.
   (def- eval-query ((q (ast/JpQuery JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 i64)
-    (if (fx< (ctx-max-nodes cx) 1)
-      (values nil -2 steps)
-      (eval-segs (ast/jpquery-segs q) (list (if (ast/jpquery-rel q) cur (make-jpnode (ctx-root cx) nil 0))) 1 cx steps)))
+    (bind ((acc (list JpNode)) (cnt i64) (_b bool) (s2 i64)) (jp-run (ETQuery q cur) nil cx steps)
+      (values acc cnt s2)))
 
   ;; True when a child segment has a single non-amplifying selector (SelName or SelIndex, output <= input).
   (def- single-nonamp-child? ((desc bool) (sels (list (ast/JpSel JVal)))) -> bool
     (and (not desc) (pairp sels) (null (cdr sels))
          (match (car sels) ((ast/SelName _) t) ((ast/SelIndex _) t) (_ nil))))
-
-  ;; Applies segments in turn to a nodelist (in order, cnt nodes). A filter-free amplifying segment over several nodes
-  ;; is first simulated without building anything, so combinatorial bombs fail before allocating their nodelists.
-  (def- eval-segs ((segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 i64)
-    (if (null segs)
-      (values nodes cnt steps)
-      (let* ((seg (car segs))
-             (desc (match seg ((ast/SegDesc _) t) (_ nil)))
-             (sels (match seg ((ast/SegChild xs) xs) ((ast/SegDesc xs) xs)))
-             (need-cnt (and (fx> cnt 1) (not (single-nonamp-child? desc sels)) (ast/countable? sels))))
-        (bind ((pc i64) (_ps i64))
-          (if need-cnt (count-seg desc sels nodes 0 steps cx) (values 0 steps))
-          (if (fx< pc 0)
-            (values nil pc steps)
-            (bind ((acc (list JpNode)) (c2 i64) (s2 i64))
-              (cond
-                ((and (pairp sels) (null (cdr sels)))
-                 (match (car sels)
-                   ((ast/SelName k)
-                    (let ((kcost (text/text-cost (len k))))
-                      (if desc
-                        (desc-seg-name k kcost nodes nil 0 steps cx)
-                        (child-seg-name k kcost nodes nil 0 steps cx))))
-                   ((ast/SelIndex idx)
-                    (if desc
-                      (desc-seg sels nodes nil 0 steps cx)
-                      (child-seg-index idx nodes nil 0 steps cx)))
-                   (_ (if desc (desc-seg sels nodes nil 0 steps cx) (child-seg sels nodes nil 0 steps cx)))))
-                (desc (desc-seg sels nodes nil 0 steps cx))
-                (t (child-seg sels nodes nil 0 steps cx)))
-              (if (fx< c2 0) (values acc c2 s2) (eval-segs (cdr segs) (reverse acc) c2 cx s2))))))))
 
   ;; Fast single-SelName child segment loop: precomputed key cost, zero apply-sels/apply-sel dispatch.
   (def- child-seg-name ((k str) (kcost i64) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
@@ -1518,95 +1486,9 @@
       ((ast/SelNone) 0)))
 
   ;; Applies a child segment's selectors to each input node.
-  (def- child-seg ((sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                   -> (values (list JpNode) i64 i64)
-    (if (null nodes)
-      (values acc cnt steps)
-      (let ((nd (car nodes)))
-        (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (apply-sels sels (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd)
-                                                                 acc cnt steps cx)
-          (if (fx< c2 0) (values a2 c2 s2) (child-seg sels (cdr nodes) a2 c2 s2 cx))))))
-
-  ;; Applies a descendant segment: each input node and its descendants are visited in pre-order (array elements in
-  ;; index order, members in bytewise name order) and the selectors applied at each visit.
-  (def- desc-seg ((sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                  -> (values (list JpNode) i64 i64)
-    (if (null nodes)
-      (values acc cnt steps)
-      (let ((nd (car nodes)))
-        (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (visit-go sels (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd) nil acc cnt steps cx)
-          (if (fx< c2 0) (values a2 c2 s2) (desc-seg sels (cdr nodes) a2 c2 s2 cx))))))
-
-  ;; Iteratively visits v at (path, depth) and all descendants using DescF worklist (O(1) Wasm32 call stack).
-  (def- visit-go ((sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64) (stk (list DescF))
-                  (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
-    (bind ((s1 (list DescF)) (a1 (list JpNode)) (c1 i64) (st1 i64)) (visit-step sels v path depth stk acc cnt steps cx)
-      (if (fx< c1 0) (values a1 c1 st1) (visit-pop sels s1 a1 c1 st1 cx))))
-
-  ;; Processes one node for descendant traversal, returning (values next-stk acc cnt steps).
-  (def- visit-step ((sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64) (stk (list DescF))
-                    (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                   -> (values (list DescF) (list JpNode) i64 i64)
-    (if (fx>= steps (ctx-max-steps cx))
-      (values stk acc -1 steps)
-      (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (apply-sels sels v path depth acc cnt (fx+ steps 1) cx)
-        (if (fx< c2 0)
-          (values stk a2 c2 s2)
-          (match v
-            ((JArr xs)
-             (cond
-               ((fx= (len xs) 0) (values stk a2 c2 s2))
-               ((fx>= depth (ctx-max-depth cx)) (values stk a2 -3 s2))
-               (t (values (cons (DfArr xs 0 (len xs) path depth) stk) a2 c2 s2))))
-            ((JObj m)
-             (cond
-               ((fx= (len m) 0) (values stk a2 c2 s2))
-               ((fx>= depth (ctx-max-depth cx)) (values stk a2 -3 s2))
-               (t
-                (let* ((ks (map-keys m))
-                       (s3 (fx+ s2 (text/text-cost (text/key-bytes ks 0)))))
-                  (if (fx> s3 (ctx-max-steps cx)) (values stk a2 -1 s3) (values (cons (DfObj m ks path depth) stk) a2 c2 s3))))))
-            (_ (values stk a2 c2 s2)))))))
-
-  ;; Drains the descendant DescF worklist in exact pre-order (self-tail-recursive).
-  (def- visit-pop ((sels (list (ast/JpSel JVal))) (stk (list DescF)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                   -> (values (list JpNode) i64 i64)
-    (if (null stk) (values acc cnt steps)
-      (let ((rest (cdr stk)))
-        (match (car stk)
-          ((DfArr xs i n path depth)
-           (if (fx>= i n) (visit-pop sels rest acc cnt steps cx)
-             (bind ((s1 (list DescF)) (a1 (list JpNode)) (c1 i64) (st1 i64))
-                   (visit-step sels (at xs i) (child-path path i cx) (fx+ depth 1)
-                               (if (fx< (fx+ i 1) n) (cons (DfArr xs (fx+ i 1) n path depth) rest) rest) acc cnt steps cx)
-               (if (fx< c1 0) (values a1 c1 st1) (visit-pop sels s1 a1 c1 st1 cx)))))
-          ((DfObj m keys path depth)
-           (if (null keys) (visit-pop sels rest acc cnt steps cx)
-             (let ((mk (car keys)) (rk (cdr keys)))
-               (bind ((s1 (list DescF)) (a1 (list JpNode)) (c1 i64) (st1 i64))
-                     (visit-step sels (get m mk) (child-path path mk cx) (fx+ depth 1)
-                                 (if (pairp rk) (cons (DfObj m rk path depth) rest) rest) acc cnt steps cx)
-                 (if (fx< c1 0) (values a1 c1 st1) (visit-pop sels s1 a1 c1 st1 cx))))))))))
-
-  ;; Applies each selector of a bracketed selection to one node, in order.
-  (def- apply-sels ((sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64) (steps i64)
-                    (cx Ctx)) -> (values (list JpNode) i64 i64)
-    (if (null sels)
-      (values acc cnt steps)
-      (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (apply-sel (car sels) v path depth acc cnt steps cx)
-        (if (fx< c2 0) (values a2 c2 s2) (apply-sels (cdr sels) v path depth a2 c2 s2 cx)))))
-
-  ;; Applies one selector to the node v at (path, depth), charging one dispatch step first so long selector lists stay
-  ;; within max-steps even when they select nothing.
-  (def- apply-sel ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                   -> (values (list JpNode) i64 i64)
-    (if (fx>= steps (ctx-max-steps cx))
-      (values acc -1 steps)
-      (apply-sel-at sel v path depth acc cnt (fx+ steps 1) cx)))
-
-  ;; Runs one selector once its dispatch step is paid.
-  (def- apply-sel-at ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64) (steps i64)
-                      (cx Ctx)) -> (values (list JpNode) i64 i64)
+  ;; Runs one non-filter selector once its dispatch step is paid (pure, non-recursive).
+  (def- apply-nonfilter-sel ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64)
+                             (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
     (match sel
       ((ast/SelName k)
        (match v
@@ -1621,8 +1503,7 @@
        (match v
          ((JArr xs) (emit-range path depth xs 0 (len xs) 1 acc cnt steps cx))
          ((JObj m)
-          (let* ((ks (map-keys m))
-                 (s1 (fx+ steps (text/text-cost (text/key-bytes ks 0)))))
+          (let* ((ks (map-keys m)) (s1 (fx+ steps (text/text-cost (text/key-bytes ks 0)))))
             (if (fx> s1 (ctx-max-steps cx)) (values acc -1 s1) (emit-members path depth m ks acc cnt s1 cx))))
          (_ (values acc cnt steps))))
       ((ast/SelIndex i)
@@ -1635,45 +1516,7 @@
        (match v
          ((JArr xs) (slice-sel path depth xs st en sp acc cnt steps cx))
          (_ (values acc cnt steps))))
-      ((ast/SelFilter e)
-       (match v
-         ((JArr xs) (filter-arr e path depth xs 0 (len xs) acc cnt steps cx))
-         ((JObj m)
-          (let* ((ks (map-keys m))
-                 (s1 (fx+ steps (text/text-cost (text/key-bytes ks 0)))))
-            (if (fx> s1 (ctx-max-steps cx)) (values acc -1 s1) (filter-obj e path depth m ks acc cnt s1 cx))))
-         (_ (values acc cnt steps))))
-      ((ast/SelNone) (values acc cnt steps))))
-
-  ;; Selects the elements xs[i, n) for which e holds.
-  (def- filter-arr ((e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (xs (vec JVal)) (i i64) (n i64) (acc (list JpNode)) (cnt i64) (steps i64)
-                    (cx Ctx)) -> (values (list JpNode) i64 i64)
-    (if (fx>= i n)
-      (values acc cnt steps)
-      (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (filter-one e path depth (at xs i) i acc cnt steps cx)
-        (if (fx< c2 0) (values a2 c2 s2) (filter-arr e path depth xs (fx+ i 1) n a2 c2 s2 cx)))))
-
-  ;; Selects the member values of m (names keys) for which e holds.
-  (def- filter-obj ((e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (m (map str JVal)) (keys (list str)) (acc (list JpNode)) (cnt i64)
-                    (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
-    (if (null keys)
-      (values acc cnt steps)
-      (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (filter-one e path depth (get m (car keys)) (car keys) acc cnt steps cx)
-        (if (fx< c2 0) (values a2 c2 s2) (filter-obj e path depth m (cdr keys) a2 c2 s2 cx)))))
-
-  ;; Evaluates e with the child (v at step k) as the current node and emits the child when e holds.
-  (def- filter-one ((e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (v JVal) (k JStep) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                    -> (values (list JpNode) i64 i64)
-    (if (fx>= depth (ctx-max-depth cx))
-      (values acc -3 steps)
-      (let ((node (make-jpnode v (child-path path k cx) (fx+ depth 1))))
-        (bind ((b bool) (s2 i64)) (eval-logic e node cx (fx+ steps 1))
-          (cond
-            ((fx< s2 0) (values acc s2 steps))
-            ((not b) (values acc cnt s2))
-            ((fx>= cnt (ctx-max-nodes cx)) (values acc -2 s2))
-            ((fx>= s2 (ctx-max-steps cx)) (values acc -1 s2))
-            (t (values (cons node acc) (fx+ cnt 1) (fx+ s2 1))))))))
+      (_ (values acc cnt steps))))
 
   ;; Extracts the field name when c is a 1-segment relative singular field query @.k, else nil.
   (def- rel-field-name ((c (ast/JpCmp JVal))) -> (? str)
@@ -1739,74 +1582,286 @@
                                 (values (if (fx= op 1) (not eqv) eqv) s4))))))))))))
           (_ (values (fx= op 1) (fx+ s1 1)))))))
 
-  ;; Explicit continuation frame for iterative filter-logic evaluation (O(1) Wasm32 call stack up to max-depth).
-  (data LogicK
-    (LkNot)
-    (LkChain (xs (list (ast/JpExpr JVal))) (stop-on bool)))
+  ;; Unified trampoline task for O(1)-stack JSONPath query, filter, logic, and function evaluation on Wasm32.
+  (data EvalTask
+    (ETQuery (q (ast/JpQuery JVal)) (cur JpNode)) (ETSegs (segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64))
+    (ETChild (sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64))
+    (ETDesc (sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (dstk (list DescF)) (acc (list JpNode)) (cnt i64))
+    (ETSels (sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64))
+    (ETFiltArr (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (xs (vec JVal)) (i i64) (n i64) (acc (list JpNode)) (cnt i64))
+    (ETFiltObj (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (m (map str JVal)) (ks (list str)) (acc (list JpNode)) (cnt i64))
+    (ETLogic (e (ast/JpExpr JVal)) (cur JpNode)) (ETCmp (c (ast/JpCmp JVal)) (cur JpNode)) (ETFn (f (ast/JpFn JVal)) (cur JpNode))
+    (ETRetNodes (nodes (list JpNode)) (cnt i64)) (ETRetBool (b bool)) (ETRetOpt (ov (res/Option JVal)))
+    (ETDone (nodes (list JpNode)) (cnt i64) (b bool)))
 
-  ;; Self-tail-recursive filter-logic evaluator (O(1) Wasm32 stack): entering visits e, else resumes ks with b.
-  (def- eval-logic-loop ((entering bool) (e (ast/JpExpr JVal)) (b bool) (cur JpNode) (cx Ctx) (steps i64)
-                         (ks (list LogicK))) -> (values bool i64)
+  ;; Unified continuation frame for O(1)-stack JSONPath evaluation across nested filters up to max-depth 1024.
+  (data EvalK
+    (EKSegs (rest (list (ast/JpSeg JVal)))) (EKChild (sels (list (ast/JpSel JVal))) (rest (list JpNode)))
+    (EKDesc (sels (list (ast/JpSel JVal))) (rest (list JpNode)) (dstk (list DescF)) (v JVal) (path (list JStep)) (depth i64))
+    (EKSels (rest (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64))
+    (EKFiltArr (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (xs (vec JVal)) (i i64) (n i64) (node JpNode) (acc (list JpNode)) (cnt i64))
+    (EKFiltObj (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (m (map str JVal)) (ks (list str)) (node JpNode) (acc (list JpNode)) (cnt i64))
+    (EKNot) (EKChain (xs (list (ast/JpExpr JVal))) (stop-on bool) (cur JpNode)) (EKExists)
+    (EKCmpL (op i64) (r (ast/JpCmp JVal)) (cur JpNode)) (EKCmpR (op i64) (a (res/Option JVal))) (EKSing) (EKFn (id i64)))
+
+  ;; Fails the trampoline with error code ec (< 0).
+  (def- et-err ((ec i64) (steps i64)) -> (values EvalTask (list EvalK) i64)
+    (values (ETDone nil ec nil) nil steps))
+
+  ;; Advances ETSegs by one segment, using fast filter-free loops when applicable.
+  (def- jp-step-segs ((segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64) (ks (list EvalK))
+                      (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
+    (if (null segs)
+      (values (ETRetNodes nodes cnt) ks steps)
+      (let* ((seg (car segs)) (rest (cdr segs))
+             (desc (match seg ((ast/SegDesc _) t) (_ nil)))
+             (sels (match seg ((ast/SegChild xs) xs) ((ast/SegDesc xs) xs)))
+             (need-cnt (and (fx> cnt 1) (not (single-nonamp-child? desc sels)) (ast/countable? sels))))
+        (bind ((pc i64) (_ps i64)) (if need-cnt (count-seg desc sels nodes 0 steps cx) (values 0 steps))
+          (if (fx< pc 0) (et-err pc steps)
+            (let ((fast (and (pairp sels) (null (cdr sels))
+                             (match (car sels) ((ast/SelName _) t) ((ast/SelIndex _) (not desc)) (_ nil)))))
+              (if fast
+                (bind ((acc (list JpNode)) (c2 i64) (s2 i64))
+                      (match (car sels)
+                        ((ast/SelName k) (let ((kc (text/text-cost (len k))))
+                                           (if desc (desc-seg-name k kc nodes nil 0 steps cx) (child-seg-name k kc nodes nil 0 steps cx))))
+                        ((ast/SelIndex idx) (child-seg-index idx nodes nil 0 steps cx))
+                        (_ (values nil -1 steps)))
+                  (if (fx< c2 0) (et-err c2 s2) (values (ETSegs rest (reverse acc) c2) ks s2)))
+                (let ((ks1 (cons (EKSegs rest) ks)))
+                  (values (if desc (ETDesc sels nodes nil nil 0) (ETChild sels nodes nil 0)) ks1 steps)))))))))
+
+  ;; Advances ETDesc by one pre-order visit step.
+  (def- jp-step-desc ((sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (dstk (list DescF))
+                      (acc (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
     (cond
-      (entering
-       (if (fx>= steps (ctx-max-steps cx))
-         (values nil -1)
-         (match e
-           ((ast/ExOr xs)
-            (if (null xs) (eval-logic-loop nil e nil cur cx steps ks)
-              (eval-logic-loop t (car xs) nil cur cx steps (if (pairp (cdr xs)) (cons (LkChain (cdr xs) t) ks) ks))))
-           ((ast/ExAnd xs)
-            (if (null xs) (eval-logic-loop nil e t cur cx steps ks)
-              (eval-logic-loop t (car xs) nil cur cx steps (if (pairp (cdr xs)) (cons (LkChain (cdr xs) nil) ks) ks))))
-           ((ast/ExNot x) (eval-logic-loop t x nil cur cx steps (cons (LkNot) ks)))
-           ((ast/ExExists q)
-            (if (ast/jpquery-singular q)
-              (bind ((ov (res/Option JVal)) (s2 i64)) (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx (fx+ steps 1))
-                (if (fx< s2 0) (values nil s2) (eval-logic-loop nil e (match ov ((res/Some _) t) ((res/None) nil)) cur cx s2 ks)))
-              (bind ((acc (list JpNode)) (c2 i64) (s2 i64)) (eval-query q cur cx (fx+ steps 1))
-                (if (fx< c2 0) (values nil c2) (eval-logic-loop nil e (pairp acc) cur cx s2 ks)))))
-           ((ast/ExFn _) (values nil -1))
-           ((ast/ExCmp op l r)
-            (bind ((rb bool) (s2 i64))
-                  (let ((fk (rel-field-name l)))
-                    (if fk
-                      (match r
-                        ((ast/CmpLit lit) (eval-cmp-field-lit op fk lit (jpnode-val cur) steps cx))
-                        (_ (eval-cmp-pair op l r cur cx steps)))
-                      (eval-cmp-pair op l r cur cx steps)))
-              (if (fx< s2 0) (values nil s2) (eval-logic-loop nil e rb cur cx s2 ks)))))))
-      ((null ks) (values b steps))
+      ((pairp dstk)
+       (let ((drest (cdr dstk)))
+         (match (car dstk)
+           ((DfArr xs i n path depth)
+             (cond
+               ((fx>= i n)
+                (values (ETDesc sels nodes drest acc cnt) ks steps))
+               ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
+               (t
+                (let ((v1 (at xs i)) (p1 (child-path path i cx)) (d1 (fx+ depth 1))
+                      (d2 (if (fx< (fx+ i 1) n) (cons (DfArr xs (fx+ i 1) n path depth) drest) drest)))
+                  (values (ETSels sels v1 p1 d1 acc cnt) (cons (EKDesc sels nodes d2 v1 p1 d1) ks) (fx+ steps 1))))))
+           ((DfObj m keys path depth)
+             (cond
+               ((null keys)
+                (values (ETDesc sels nodes drest acc cnt) ks steps))
+               ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
+               (t
+                (let* ((mk (car keys)) (rk (cdr keys)) (v1 (get m mk)) (p1 (child-path path mk cx)) (d1 (fx+ depth 1))
+                       (d2 (if (pairp rk) (cons (DfObj m rk path depth) drest) drest)))
+                  (values (ETSels sels v1 p1 d1 acc cnt) (cons (EKDesc sels nodes d2 v1 p1 d1) ks) (fx+ steps 1)))))))))
+      ((null nodes) (values (ETRetNodes acc cnt) ks steps))
+      ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
       (t
-       (let ((rest (cdr ks)))
-         (match (car ks)
-           ((LkNot) (eval-logic-loop nil e (not b) cur cx steps rest))
-           ((LkChain xs stop-on)
-            (if (or (eq b stop-on) (null xs))
-              (eval-logic-loop nil e b cur cx steps rest)
-              (eval-logic-loop t (car xs) nil cur cx steps (if (pairp (cdr xs)) (cons (LkChain (cdr xs) stop-on) rest) rest)))))))))
+       (let ((nd (car nodes)))
+         (values (ETSels sels (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd) acc cnt)
+                 (cons (EKDesc sels (cdr nodes) nil (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd)) ks)
+                 (fx+ steps 1))))))
 
-  ;; Evaluates both sides of a general comparison expression.
-  (def- eval-cmp-pair ((op i64) (l (ast/JpCmp JVal)) (r (ast/JpCmp JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values bool i64)
-    (bind ((a (res/Option JVal)) (s2 i64)) (eval-cmp l cur cx (fx+ steps 1))
-      (if (fx< s2 0)
-        (values nil s2)
-        (bind ((b (res/Option JVal)) (s3 i64)) (eval-cmp r cur cx s2)
-          (if (fx< s3 0) (values nil s3) (compare op a b s3 cx))))))
+  ;; Advances ETSels by one selector on node (v, path, depth).
+  (def- jp-step-sels ((sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64)
+                      (acc (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
+    (cond
+      ((null sels) (values (ETRetNodes acc cnt) ks steps))
+      ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
+      (t
+       (let ((sel (car sels)) (rest (cdr sels)) (s1 (fx+ steps 1)))
+         (match sel
+           ((ast/SelFilter e)
+            (let ((ks1 (if (null rest) ks (cons (EKSels rest v path depth) ks))))
+              (match v
+                ((JArr xs) (values (ETFiltArr e path depth xs 0 (len xs) acc cnt) ks1 s1))
+                ((JObj m)
+                 (let* ((klist (map-keys m)) (s2 (fx+ s1 (text/text-cost (text/key-bytes klist 0)))))
+                   (if (fx> s2 (ctx-max-steps cx)) (et-err -1 s2)
+                     (values (ETFiltObj e path depth m klist acc cnt) ks1 s2))))
+                (_ (values (ETSels rest v path depth acc cnt) ks s1)))))
+           (_ (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (apply-nonfilter-sel sel v path depth acc cnt s1 cx)
+                (if (fx< c2 0) (et-err c2 s2) (values (ETSels rest v path depth a2 c2) ks s2)))))))))
 
-  ;; Evaluates a filter expression for the current node cur.
+  ;; Advances ETLogic by one filter-logic expression step.
+  (def- jp-step-logic ((e (ast/JpExpr JVal)) (cur JpNode) (ks (list EvalK)) (cx Ctx) (steps i64))
+                       -> (values EvalTask (list EvalK) i64)
+    (if (fx>= steps (ctx-max-steps cx))
+      (et-err -1 steps)
+      (match e
+        ((ast/ExOr xs)
+         (if (null xs) (values (ETRetBool nil) ks steps)
+           (values (ETLogic (car xs) cur) (if (pairp (cdr xs)) (cons (EKChain (cdr xs) t cur) ks) ks) steps)))
+        ((ast/ExAnd xs)
+         (if (null xs) (values (ETRetBool t) ks steps)
+           (values (ETLogic (car xs) cur) (if (pairp (cdr xs)) (cons (EKChain (cdr xs) nil cur) ks) ks) steps)))
+        ((ast/ExNot x) (values (ETLogic x cur) (cons (EKNot) ks) steps))
+        ((ast/ExExists q)
+         (if (ast/jpquery-singular q)
+           (bind ((ov (res/Option JVal)) (s2 i64))
+                 (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx (fx+ steps 1))
+             (if (fx< s2 0) (et-err s2 steps) (values (ETRetBool (match ov ((res/Some _) t) ((res/None) nil))) ks s2)))
+           (values (ETQuery q cur) (cons (EKExists) ks) (fx+ steps 1))))
+        ((ast/ExFn _) (et-err -1 steps))
+        ((ast/ExCmp op l r)
+         (let ((fk (rel-field-name l)))
+           (if fk
+             (match r
+               ((ast/CmpLit lit)
+                (bind ((rb bool) (s2 i64)) (eval-cmp-field-lit op fk lit (jpnode-val cur) steps cx)
+                  (if (fx< s2 0) (et-err s2 steps) (values (ETRetBool rb) ks s2))))
+               (_ (values (ETCmp l cur) (cons (EKCmpL op r cur) ks) (fx+ steps 1))))
+             (values (ETCmp l cur) (cons (EKCmpL op r cur) ks) (fx+ steps 1))))))))
+
+  ;; Advances ETFn by one function call step (length, count, or value).
+  (def- jp-step-fn ((f (ast/JpFn JVal)) (cur JpNode) (ks (list EvalK)) (cx Ctx) (steps i64))
+                    -> (values EvalTask (list EvalK) i64)
+    (let ((id (ast/jpfn-id f)) (arg (car (ast/jpfn-args f))))
+      (if (fx= id 0)
+        (let ((ks1 (cons (EKFn 0) ks)))
+          (match arg
+            ((ast/ArgLit v) (values (ETRetOpt (res/Some v)) ks1 steps))
+            ((ast/ArgQuery q)
+             (if (ast/jpquery-singular q)
+               (bind ((ov (res/Option JVal)) (s2 i64))
+                     (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx steps)
+                 (if (fx< s2 0) (et-err s2 steps) (values (ETRetOpt ov) ks1 s2)))
+               (values (ETQuery q cur) (cons (EKSing) ks1) steps)))
+            ((ast/ArgFn f2) (values (ETFn f2 cur) ks1 steps))
+            ((ast/ArgLogic _) (et-err -1 steps))))
+        (match arg
+          ((ast/ArgQuery q) (values (ETQuery q cur) (cons (EKFn id) ks) steps))
+          (_ (et-err -1 steps))))))
+
+  ;; Delivers a nodelist result (nodes, cnt) to the top continuation frame in ks.
+  (def- jp-ret-nodes ((nodes (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64))
+                      -> (values EvalTask (list EvalK) i64)
+    (if (null ks)
+      (values (ETDone nodes cnt nil) nil steps)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((EKSegs rsegs) (values (ETSegs rsegs (reverse nodes) cnt) rest steps))
+          ((EKChild sels rnodes) (values (ETChild sels rnodes nodes cnt) rest steps))
+          ((EKSels rsels v path depth) (values (ETSels rsels v path depth nodes cnt) rest steps))
+          ((EKDesc sels rnodes dstk v path depth)
+           (match v
+             ((JArr xs)
+              (cond ((fx= (len xs) 0) (values (ETDesc sels rnodes dstk nodes cnt) rest steps))
+                    ((fx>= depth (ctx-max-depth cx)) (et-err -3 steps))
+                    (t (values (ETDesc sels rnodes (cons (DfArr xs 0 (len xs) path depth) dstk) nodes cnt) rest steps))))
+             ((JObj m)
+              (cond ((fx= (len m) 0) (values (ETDesc sels rnodes dstk nodes cnt) rest steps))
+                    ((fx>= depth (ctx-max-depth cx)) (et-err -3 steps))
+                    (t (let* ((klist (map-keys m)) (s3 (fx+ steps (text/text-cost (text/key-bytes klist 0)))))
+                         (if (fx> s3 (ctx-max-steps cx)) (et-err -1 s3)
+                           (values (ETDesc sels rnodes (cons (DfObj m klist path depth) dstk) nodes cnt) rest s3))))))
+             (_ (values (ETDesc sels rnodes dstk nodes cnt) rest steps))))
+          ((EKExists) (values (ETRetBool (pairp nodes)) rest steps))
+          ((EKSing) (values (ETRetOpt (if (pairp nodes) (res/Some (jpnode-val (car nodes))) (res/None))) rest steps))
+          ((EKFn id)
+           (values (ETRetOpt (cond ((fx= id 1) (res/Some (JInt cnt)))
+                                   ((and (pairp nodes) (null (cdr nodes))) (res/Some (jpnode-val (car nodes))))
+                                   (t (res/None)))) rest steps))
+          (_ (et-err -1 steps))))))
+
+  ;; Delivers a boolean result b to the top continuation frame in ks.
+  (def- jp-ret-bool ((b bool) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
+    (if (null ks)
+      (values (ETDone nil 0 b) nil steps)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((EKNot) (values (ETRetBool (not b)) rest steps))
+          ((EKChain xs stop-on cur)
+           (if (or (eq b stop-on) (null xs)) (values (ETRetBool b) rest steps)
+             (values (ETLogic (car xs) cur) (if (pairp (cdr xs)) (cons (EKChain (cdr xs) stop-on cur) rest) rest) steps)))
+          ((EKFiltArr e path depth xs i n node acc cnt)
+           (cond ((not b) (values (ETFiltArr e path depth xs (fx+ i 1) n acc cnt) rest steps))
+                 ((fx>= cnt (ctx-max-nodes cx)) (et-err -2 steps))
+                 ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
+                 (t (values (ETFiltArr e path depth xs (fx+ i 1) n (cons node acc) (fx+ cnt 1)) rest (fx+ steps 1)))))
+          ((EKFiltObj e path depth m klist node acc cnt)
+           (cond ((not b) (values (ETFiltObj e path depth m klist acc cnt) rest steps))
+                 ((fx>= cnt (ctx-max-nodes cx)) (et-err -2 steps))
+                 ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
+                 (t (values (ETFiltObj e path depth m klist (cons node acc) (fx+ cnt 1)) rest (fx+ steps 1)))))
+          (_ (et-err -1 steps))))))
+
+  ;; Delivers an Option JVal result ov to the top continuation frame in ks.
+  (def- jp-ret-opt ((ov (res/Option JVal)) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
+    (if (null ks) (et-err -1 steps)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((EKCmpL op r cur) (values (ETCmp r cur) (cons (EKCmpR op ov) rest) steps))
+          ((EKCmpR op a)
+           (bind ((rb bool) (s2 i64)) (compare op a ov steps cx)
+             (if (fx< s2 0) (et-err s2 steps) (values (ETRetBool rb) rest s2))))
+          ((EKFn _id)
+           (match ov
+             ((res/Some (JStr s))
+              (let ((s3 (fx+ steps (text/text-cost (len s)))))
+                (if (fx> s3 (ctx-max-steps cx)) (et-err -1 s3)
+                  (values (ETRetOpt (res/Some (JInt (lex/utf8-count s 0 (len s) 0)))) rest s3))))
+             ((res/Some (JArr xs)) (values (ETRetOpt (res/Some (JInt (len xs)))) rest steps))
+             ((res/Some (JObj m)) (values (ETRetOpt (res/Some (JInt (len m)))) rest steps))
+             (_ (values (ETRetOpt (res/None)) rest steps))))
+          (_ (et-err -1 steps))))))
+
+  ;; Single self-tail-recursive trampoline driving all JSONPath query, filter, and logic evaluation in O(1) Wasm32 stack.
+  (def- jp-run ((t0 EvalTask) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 bool i64)
+    (match t0
+      ((ETDone nodes cnt b) (values nodes cnt b steps))
+      ((ETQuery q cur)
+       (if (fx< (ctx-max-nodes cx) 1) (values nil -2 nil steps)
+         (jp-run (ETSegs (ast/jpquery-segs q) (list (if (ast/jpquery-rel q) cur (make-jpnode (ctx-root cx) nil 0))) 1) ks cx steps)))
+      ((ETSegs segs nodes cnt)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-segs segs nodes cnt ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETChild sels nodes acc cnt)
+       (if (null nodes) (jp-run (ETRetNodes acc cnt) ks cx steps)
+         (let ((nd (car nodes)))
+           (jp-run (ETSels sels (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd) acc cnt)
+                   (if (null (cdr nodes)) ks (cons (EKChild sels (cdr nodes)) ks)) cx steps))))
+      ((ETDesc sels nodes dstk acc cnt)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-desc sels nodes dstk acc cnt ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETSels sels v path depth acc cnt)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-sels sels v path depth acc cnt ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETFiltArr e path depth xs i n acc cnt)
+       (cond ((fx>= i n) (jp-run (ETRetNodes acc cnt) ks cx steps))
+             ((fx>= depth (ctx-max-depth cx)) (values nil -3 nil steps))
+             (t (let ((node (make-jpnode (at xs i) (child-path path i cx) (fx+ depth 1))))
+                  (jp-run (ETLogic e node) (cons (EKFiltArr e path depth xs i n node acc cnt) ks) cx (fx+ steps 1))))))
+      ((ETFiltObj e path depth m klist acc cnt)
+       (cond ((null klist) (jp-run (ETRetNodes acc cnt) ks cx steps))
+             ((fx>= depth (ctx-max-depth cx)) (values nil -3 nil steps))
+             (t (let* ((mk (car klist)) (node (make-jpnode (get m mk) (child-path path mk cx) (fx+ depth 1))))
+                  (jp-run (ETLogic e node) (cons (EKFiltObj e path depth m (cdr klist) node acc cnt) ks) cx (fx+ steps 1))))))
+      ((ETLogic e cur)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-logic e cur ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETCmp c cur)
+       (match c
+         ((ast/CmpLit v) (jp-run (ETRetOpt (res/Some v)) ks cx steps))
+         ((ast/CmpQuery q)
+          (if (ast/jpquery-singular q)
+            (bind ((ov (res/Option JVal)) (s2 i64))
+                  (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx steps)
+              (if (fx< s2 0) (values nil s2 nil steps) (jp-run (ETRetOpt ov) ks cx s2)))
+            (jp-run (ETQuery q cur) (cons (EKSing) ks) cx steps)))
+         ((ast/CmpFn f) (jp-run (ETFn f cur) ks cx steps))))
+      ((ETFn f cur)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-fn f cur ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETRetNodes nodes cnt)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-ret-nodes nodes cnt ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETRetBool b)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-ret-bool b ks cx steps) (jp-run t1 ks1 cx s1)))
+      ((ETRetOpt ov)
+       (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-ret-opt ov ks cx steps) (jp-run t1 ks1 cx s1)))))
+
+  ;; Evaluates a filter expression for the current node cur in O(1) call stack.
   (def- eval-logic ((e (ast/JpExpr JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values bool i64)
-    (eval-logic-loop t e nil cur cx steps nil))
-
-  ;; Value of a singular query: its single node's value, or Nothing. Child name and index segments are followed directly
-  ;; (one step each plus the name's text cost) without building nodelists.
-  (def- singular-value ((q (ast/JpQuery JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
-    (if (ast/jpquery-singular q)
-      (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx steps)
-      (bind ((acc (list JpNode)) (c2 i64) (s2 i64)) (eval-query q cur cx steps)
-        (cond
-          ((fx< c2 0) (values (res/None) c2))
-          ((pairp acc) (values (res/Some (jpnode-val (car acc))) s2))
-          (t (values (res/None) s2))))))
+    (bind ((_n (list JpNode)) (err i64) (b bool) (s2 i64)) (jp-run (ETLogic e cur) nil cx steps)
+      (if (fx< err 0) (values nil err) (values b s2))))
 
   ;; Follows singular segments from v, returning the value reached or Nothing.
   (def- follow-segs ((segs (list (ast/JpSeg JVal))) (v JVal) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
@@ -1832,45 +1887,6 @@
                  (if (and (fx>= j 0) (fx< j (len xs))) (follow-segs (cdr segs) (at xs j) cx (fx+ steps 1)) (values (res/None) (fx+ steps 1)))))
               (_ (values (res/None) (fx+ steps 1)))))
            (_ (values (res/None) (fx+ steps 1))))))))
-
-  ;; Value of a comparison operand.
-  (def- eval-cmp ((c (ast/JpCmp JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
-    (match c
-      ((ast/CmpLit v) (values (res/Some v) steps))
-      ((ast/CmpQuery q) (singular-value q cur cx steps))
-      ((ast/CmpFn f) (eval-fn f cur cx steps))))
-
-  ;; Evaluates a value-typed call: length (scalars of a string, elements, members; Nothing otherwise), count (nodes
-  ;; of a query) or value (the value of a one-node nodelist, else Nothing).
-  (def- eval-fn ((f (ast/JpFn JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
-    (let ((id (ast/jpfn-id f))
-          (arg (car (ast/jpfn-args f))))
-      (if (fx= id 0)
-        (bind ((ov (res/Option JVal)) (s2 i64)) (eval-arg-value arg cur cx steps)
-          (match ov
-            ((res/Some (JStr s))
-             (let ((s3 (fx+ s2 (text/text-cost (len s)))))
-               (if (fx> s3 (ctx-max-steps cx)) (values (res/None) -1) (values (res/Some (JInt (lex/utf8-count s 0 (len s) 0))) s3))))
-            ((res/Some (JArr xs)) (values (res/Some (JInt (len xs))) s2))
-            ((res/Some (JObj m)) (values (res/Some (JInt (len m))) s2))
-            (_ (values (res/None) s2))))
-        (match arg
-          ((ast/ArgQuery q)
-           (bind ((acc (list JpNode)) (cnt i64) (s2 i64)) (eval-query q cur cx steps)
-             (cond
-               ((fx< cnt 0) (values (res/None) cnt))
-               ((fx= id 1) (values (res/Some (JInt cnt)) s2))
-               ((and (pairp acc) (null (cdr acc))) (values (res/Some (jpnode-val (car acc))) s2))
-               (t (values (res/None) s2)))))
-          (_ (values (res/None) -1))))))
-
-  ;; Value of a ValueType argument.
-  (def- eval-arg-value ((a (ast/JpArg JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
-    (match a
-      ((ast/ArgLit v) (values (res/Some v) steps))
-      ((ast/ArgQuery q) (singular-value q cur cx steps))
-      ((ast/ArgFn f) (eval-fn f cur cx steps))
-      ((ast/ArgLogic _) (values (res/None) -1))))
 
   ;; RFC 9535 comparison: == holds when both sides are Nothing or equal values, < orders numbers by value and strings
   ;; by scalar values, and the other operators derive from these two.

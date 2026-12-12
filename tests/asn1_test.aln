@@ -292,8 +292,22 @@
              (r/none-p (a/x509-parse (change der (hex-bytes "551d130101ff") (hex-bytes "551d630101ff"))))
              (r/none-p (a/spki-parse (change spki-der (hex-bytes "032100") (hex-bytes "032101")))))))))
 
+;; Appends n copies of "1." onto sb and terminates with "1" to build a long valid OID string.
+(def- repeat-oid-ones ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str (strbuf-push-str! sb "1"))
+    (repeat-oid-ones (fx- n 1) (strbuf-push-str! sb "1."))))
+
+;; Verify O(1)-stack OID encoding/decoding on a 25,002-arc OID (no mutual recursion overflow on Wasm32).
+(def- deep-oid-cases ((errors (list str))) -> (list str)
+  (let ((long-oid (cat "1.2." (repeat-oid-ones 25000 (strbuf-new 60000)))))
+    (check "25002-arc OID encode/decode round-trip (O(1) stack)"
+      (match (a/oid-encode long-oid)
+        ((r/Some raw) (and (fx= (len raw) 25002) (equal (a/oid-decode raw) (r/Some long-oid))))
+        ((r/None) nil))
+      errors)))
+
 ;; Run all zero-capability conformance and forged-input tests.
 (def main () -> str
-  (let ((errors (->> nil wire-suite extra-types integer-cases ordering-cases oid-cases forged-cases
+  (let ((errors (->> nil wire-suite extra-types integer-cases ordering-cases oid-cases deep-oid-cases forged-cases
                     forged-x509-lists forged-basic-cases dns-length-cases bounds pem-cases cert-cases)))
     (if (null errors) "ALL_TESTS_PASSED" (cat "FAIL: " (string-join (reverse errors) ", ")))))
