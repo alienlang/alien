@@ -831,6 +831,37 @@
                           (f64= (f64+ (car ca0) (car ca1)) 0.0)))))
     (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20))))
 
+;; End-to-end Parquet Q6 T=1 == T=2 == T=8 parity regression on a 9-RG file with [1e16, -1e16, 1.0] cancellation!
+(def- test-parquet-q6-worker-parity ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (match (s/dw-make-schema "li"
+                      (s/dw-pvec-from-list (list (s/make-dwcoldef "sd" (s/DwI32) nil)
+                                                 (s/make-dwcoldef "qty" (s/DwI32) nil)
+                                                 (s/make-dwcoldef "ep" (s/DwF64) nil)
+                                                 (s/make-dwcoldef "disc" (s/DwF64) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "sc-pq6"))))
+         (mk-st (lambda ((e0 f64)) -> c/DwStripe
+                  (let ((ch (c/make-dwchunk 1
+                              (s/dw-pvec-from-list (list (c/ChunkI32 (i32-vec-make 1 800) nil)
+                                                         (c/ChunkI32 (i32-vec-make 1 10) nil)
+                                                         (c/ChunkF64 (f64-vec-make 1 e0) nil)
+                                                         (c/ChunkF64 (f64-vec-make 1 1.0) nil))))))
+                    (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))))
+         (z (mk-st 0.0))
+         (tbl (c/dw-table-from-stripes sc (s/dw-pvec-from-list (list z z z z z z (mk-st 1e16) (mk-st -1e16) (mk-st 1.0)))))
+         (fp (cat dir "/q6_cancel_9rg.parquet"))
+         (q "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 0.5) (<= disc 1.5) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
+         (cfg (s/dw-default-config)))
+    (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) 1)
+      ((res/Err _) (check "MP-14: encode 9-RG cancellation parquet" nil))
+      ((res/Ok pqb)
+       (let* ((_w (write-file fp pqb))
+              (r1 (pqs/dw-parquet-query-file 1 cfg fp "li" q))
+              (r2 (pqs/dw-parquet-query-file 2 cfg fp "li" q))
+              (r8 (pqs/dw-parquet-query-file 8 cfg fp "li" q)))
+         (check "MP-14: end-to-end 9-RG Parquet Q6 cancellation T=1 == T=2 == T=8"
+                (and (res/ok-p r1) (equal r1 r2) (equal r2 r8))))))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -840,6 +871,7 @@
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
                         (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)
-                        (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile)))
+                        (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile)
+                        (test-parquet-q6-worker-parity dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))

@@ -27,7 +27,7 @@
     dw-fj-finalize-global dw-fj-finalize-direct1 dw-fj-finalize-rowid
     dw-fj-finalize-direct1-topn dw-fj-finalize-rowid-topn dw-fj1-fin-rows
     ;; 4. Fused multi-way join+filter+agg
-    dw-fj-mp-slice dw-fj-finalize-direct2
+    dw-fj-mp-aggs-ok-p dw-fj-mp-slice dw-fj-finalize-direct2
     ;; 5. Fused 2-key hash join + optional unique-key join + agg
     Dw2KeyHT dw-fj-build-2k-ht dw-fj-2k-slice
     ;; 6. Single-use probe-CTE inlining & shared pure helpers
@@ -700,7 +700,7 @@
       (let ((st (car sts)))
         (merge-states-lp (cdr sts) tot iv-sz ns na
                          (merge-f64-lp (dwfjstate-fv st) 0 tot fv)
-                         (if (fx<= iv-sz 1) iv (merge-i64-lp (dwfjstate-iv st) 0 iv-sz iv))
+                         (if (fx< iv-sz tot) iv (merge-i64-lp (dwfjstate-iv st) 0 iv-sz iv))
                          (merge-i64-lp (dwfjstate-cv st) 0 tot cv)
                          (merge-u8-lp (dwfjstate-used st) 0 ns us)))))
 
@@ -1034,6 +1034,20 @@
              (if (fx= m 0)
                (mp-work-agg-lp ctx (fx+ lo 1) fv iv cv us)
                (mp-rows-lp ctx lo (c/dwchunk-cols ch) (c/dwselvec-idx sel) 0 m fv iv cv us))))))))
+
+  ;; True iff every aggregate in `aggs[i..na)` is supported by `upd-aggs-mp-cont` (prevents silent skips!).
+  (def dw-fj-mp-aggs-ok-p ((aggs (pvec DwFusedAgg)) (i i64) (na i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((match (pvec-ref aggs i)
+         ((FaCountStar) t)
+         ((FaSumF64M1M _ _) t)
+         ((FaSumCaseF64M1M _ _ _) t)
+         ((FaSumF64Col _) t)
+         ((FaSumI64Col _) t)
+         (_ nil))
+       (dw-fj-mp-aggs-ok-p aggs (fx+ i 1) na))
+      (t nil)))
 
   ;; Fused multi-way unique-key join + post-filter + Global/Direct1/Direct2 agg slice over work[lo..hi).
   (def dw-fj-mp-slice ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
