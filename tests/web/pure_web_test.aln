@@ -6,6 +6,7 @@
 
 (import result :as res)
 (import acr_huff :as huff)
+(import acr_h2_hpack :as h2hp)
 (import crypto :as crypto)
 (import webauth :as webauth)
 (import deflate :as deflate)
@@ -590,12 +591,56 @@
            (let ((u (cat "https://example.com/caf" (bytes-byte 195) (bytes-byte 169))))
              (equal (funcall esc-u u) u))))))
 
+;; Build n 3-byte HPACK literal-without-indexing empty header fields (entry size 32 each).
+(def- make-hpack-lits ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (make-hpack-lits (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0))))
+
+;; Build n 2-byte Protobuf varint fields (field 1, wire type 0, value 1).
+(def- make-pb-varints ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (make-pb-varints (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! sb 8) 1))))
+
+;; Pure ACR codecs (acr_huff, acr_h2_hpack, acr_proto) must stay strictly self-tail-recursive
+;; (O(1) stack on Wasm32 --wasm-no-tail-call) on multi-thousand-byte/field inputs.
+(def- test-acr-codec-wasm-stack () -> bool
+  (let* ((s12k (make-rep-byte 97 12000 (strbuf-new 12000)))
+         (e12k (huff/acr-huff-encode s12k))
+         (d12k (huff/acr-huff-decode e12k))
+         (ctx0 (h2hp/acr-h2-hpack-new 4096))
+         (lit2k (make-hpack-lits 2000 (strbuf-new 6000)))
+         (lit-ok (match (h2hp/hpack-decode-block ctx0 lit2k)
+                   ((h2hp/HpDecOk hs _) (fx= (len hs) 2000))
+                   ((h2hp/HpDecErr _) nil)))
+         ;; 2049 x 32-byte entries = 65568 > 65536 max header list: must fail closed.
+         (lit-bomb (make-hpack-lits 2049 (strbuf-new 6147)))
+         (bomb-rej (match (h2hp/hpack-decode-block ctx0 lit-bomb)
+                     ((h2hp/HpDecErr _) t)
+                     ((h2hp/HpDecOk _ _) nil)))
+         (idx1500 (make-rep-byte 130 1500 (strbuf-new 1500)))
+         (idx-ok (match (h2hp/hpack-decode-block ctx0 idx1500)
+                   ((h2hp/HpDecOk hs _) (fx= (len hs) 1500))
+                   ((h2hp/HpDecErr _) nil)))
+         (pb8k (make-pb-varints 8000 (strbuf-new 16000)))
+         (pb-ok (match (pb/proto-decode-message pb8k)
+                  ((res/Ok fs) (fx= (len fs) 8000))
+                  ((res/Err _) nil))))
+    (and (chk "acr-huff-12k-encode-len" (fx= (len e12k) 7500))
+         (chk "acr-huff-12k-roundtrip" (equal d12k s12k))
+         (chk "acr-h2-hpack-2000-literals" lit-ok)
+         (chk "acr-h2-hpack-bomb-reject" bomb-rej)
+         (chk "acr-h2-hpack-1500-indexed" idx-ok)
+         (chk "acr-proto-8000-fields" pb-ok))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
            (test-batch-overwrites t)
            (test-batch-bookkeeping)
            (test-huffman)
+           (test-acr-codec-wasm-stack)
            (test-router)
            (test-html-xss)
            (test-html-fast-escape-urls)
