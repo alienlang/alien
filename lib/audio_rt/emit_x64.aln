@@ -21,6 +21,7 @@
   (import audio_rt.x64_obj_elf :as oe)
   (import audio_rt.x64_obj_coff :as oc)
   (import audio_rt.x64_regalloc :as ra)
+  (import audio_rt.emit_x64_ops :as ops)
   (import audio_rt.emit_x64_expr :as ex)
   (import audio_rt.emit_x64_rt :as rt)
   (import audio_rt.emit_x64_xf :as xf)
@@ -215,6 +216,8 @@
     (flushes (list ir/Stmt))
     (h-nn (map str bool))
     (h-twos (map str bool))
+    (h-ib (map str (pair i64 i64)))
+    (kregs (map str i64))
     (ymm-p bool)
     (accum-v4s (map str bool)))
 
@@ -257,22 +260,22 @@
                   (inner-pk (car (ra/stmts-peak-regs (cdr sp))))
                   (has-loop (stmts-has-loop-p (cdr sp)))
                   (need-in (cond
-                             (has-loop (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 7) 7) (t inner-pk)))
+                             (has-loop (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 10) 10) (t inner-pk)))
                              ((fx< inner-pk 2) 2)
-                             ((fx> inner-pk 6) 6)
+                             ((fx> inner-pk 11) 11)
                              (t inner-pk)))
                   ;; Pre-plan `KState` promotion first so we know exact state register demand before sizing `hcap`!
                   (excl (opt/excl-kstate-rns k si (delay-rns (sc/program-delays p) nil)))
                   (free-v0 (ra/lp-free-vregs-cap lp vcap))
                   (free-g0 (ra/lp-free-gregs lp))
-                  (ks-res0 (cond ((fx> n-fr 1) 4) ((fx<= inner-pk 3) 2) (has-loop 4) ((fx< need-in 6) need-in) (t 6)))
+                  (ks-res0 (cond ((fx> n-fr 1) 4) ((fx<= inner-pk 3) 2) (has-loop (if (fx> inner-pk 8) 8 inner-pk)) (t need-in)))
                   (ks-cap0 (if (and (fx> free-v0 ks-res0) (fx> free-g0 0))
                              (let ((c (fx- free-v0 ks-res0))) (if (fx> c 10) 10 c)) 0))
                   (kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap0))
                   (kpre0 (car kp0))
                   (n-ks (len kpre0))
                   ;; Reserve `n-ks + need-in` regs for `KState` and inner loop temps so inner temps NEVER spill!
-                  (need-y (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 5) 5) (t inner-pk)))
+                  (need-y (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 10) 10) (t inner-pk)))
                   (rem-hoist-v (if ymm-p
                                  (fx- (fx- vcap (fx+ n-ks need-y)) used-v0)
                                  (fx- (fx- vcap (fx+ n-ks need-in)) used-v0)))
@@ -287,22 +290,32 @@
                   (b1 (car hr)) (lp1 (car (cdr hr))) (henv1 (cdr (cdr hr)))
                   (h-nn (ex/stmts-collect-nn (car sp) (map)))
                   (h-tw (ex/stmts-collect-twos (car sp) (map)))
+                  (h-ib (ex/stmts-collect-ib (car sp) (map)))
                   (free-v (ra/lp-free-vregs-cap lp1 vcap))
                   (free-g (ra/lp-free-gregs lp1))
-                  (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) (has-loop 4) ((fx< need-in 6) need-in) (t 6)))
+                  (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) (has-loop (if (fx> inner-pk 8) 8 inner-pk)) (t need-in)))
                   (ks-cap (if (and (fx> free-v ks-res) (fx> free-g 0))
                             (let ((c (fx- free-v ks-res))) (if (fx> c 10) 10 c)) 0))
                   (kp (if (fx= ks-cap ks-cap0) kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
                   (kpre (car kp)) (body1 (car (cdr kp))) (flushes (cdr (cdr kp)))
                   (kr (if (null kpre) (cons b1 (cons lp1 henv1)) (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
-                  (b2 (car kr)) (lp2 (car (cdr kr))) (henv2 (cdr (cdr kr))))
-             (emit-seg-hoist b2 p (cdr sts) (fx+ si 1) n-fr rem1 eval-base loc-base out-base out-map dmap lp2 stride pin-p
-                             (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw ymm-p av4) plans))))
+                  (b2 (car kr)) (lp2 (car (cdr kr))) (henv2 (cdr (cdr kr)))
+                  (body-pg (ra/stmts-peak-gregs-no-xmasks body1 (ra/find-xmm-mask-vars body1)))
+                  (spare-k (if (and (fx= n-fr 1) (null (sc/program-delays p)))
+                             (fx- (ra/lp-free-gregs lp2) body-pg) 0))
+                  (hk (if (fx> spare-k 0)
+                        (let* ((kmap (ops/build-reg-info (ir/kernel-regions k) (map)))
+                               (cse-p (ops/collect-for-cse body1 kmap h-ib (map) (map) spare-k)))
+                          (ops/emit-hoist-kconsts b2 lp2 4 (car cse-p) (map)))
+                        (cons b2 (cons lp2 (map)))))
+                  (b3 (car hk)) (lp3 (car (cdr hk))) (kregs2 (cdr (cdr hk))))
+             (emit-seg-hoist b3 p (cdr sts) (fx+ si 1) n-fr rem1 eval-base loc-base out-base out-map dmap lp3 stride pin-p
+                             (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ib kregs2 ymm-p av4) plans))))
           (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) n-fr rem-b eval-base loc-base out-base out-map dmap lp stride pin-p plans))))))
 
   ;; Lookup `SegPlan` for step `si`.
   (def- find-plan ((plans (list SegPlan)) (si i64)) -> SegPlan
-    (cond ((null plans) (make-SegPlan si nil (map) nil (map) (map) nil (map)))
+    (cond ((null plans) (make-SegPlan si nil (map) nil (map) (map) (map) (map) nil (map)))
           ((fx= (SegPlan-step-idx (car plans)) si) (car plans))
           (t (find-plan (cdr plans) si))))
 
@@ -375,7 +388,11 @@
                           (ex/stepctx-with-stride (ex/stepctx-with-pin (ex/stepctx-with-vconsts ctx0 vconsts) pin-p) stride)
                           dregs))
                   (ctx2 (ex/stepctx-with-accum-v4s (ex/stepctx-with-ymm ctx1 (SegPlan-ymm-p pl)) (SegPlan-accum-v4s pl)))
-                  (ctx (ex/stepctx-with-twos (ex/stepctx-with-nn ctx2 (SegPlan-h-nn pl)) (SegPlan-h-twos pl)))
+                  (ctx (ex/stepctx-with-kregs
+                         (ex/stepctx-with-ib
+                           (ex/stepctx-with-twos (ex/stepctx-with-nn ctx2 (SegPlan-h-nn pl)) (SegPlan-h-twos pl))
+                           (SegPlan-h-ib pl))
+                         (SegPlan-kregs pl)))
                   (ra (ex/emit-step-body b ctx lp (SegPlan-henv pl) (SegPlan-body pl)))
                   (xb (sc/step-xf-bank p si))
                   (rb (if (null xb) ra
