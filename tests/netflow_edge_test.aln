@@ -237,8 +237,24 @@
         ((r/Ok res) (> (nf/globalmincutresult-cut-weight res) 0))
         ((r/Err _) nil)))))
 
+;; Fills a weighted chain for Radix-Heap min-cost flow O(1)-stack redistribution testing.
+(def- fill-mc-chain ((i i64) (n i64) (u !i32-vec) (v !i32-vec) (cap !i64-vec) (cost !i64-vec))
+    -> (values i32-vec i32-vec i64-vec i64-vec)
+  (if (fx>= i (fx- n 1)) (values u v cap cost)
+    (fill-mc-chain (fx+ i 1) n (i32-vec-set u i i) (i32-vec-set v i (fx+ i 1))
+      (i64-vec-set cap i 1) (i64-vec-set cost i (fx+ 1 (fxand i 255))))))
+
+;; Verifies min-cost flow on a 500-node weighted chain exercises Radix-Heap redistribution in O(1) stack.
+(def- test-mc-chain () -> bool
+  (let ((n 500) (m 499))
+    (bind (u v cap cost) (fill-mc-chain 0 n (i32-vec-make m 0) (i32-vec-make m 0) (i64-vec-make m 0) (i64-vec-make m 0))
+      (match (mc/netflow-mincost-max-flow n u v cap cost 0 (fx- n 1) (nf/netflow-default-limits))
+        ((r/Ok res) (and (= (mc/mincostresult-flow res) 1) (> (mc/mincostresult-cost res) 0)))
+        ((r/Err _) nil)))))
+
 ;; Pure entry point: any raise or failed category aborts with diagnostic.
 (def main () -> str
-  (if (not (test-sw-dense))
-    "FAIL test-sw-dense"
-    (fuzz-loop 0 2463534242 (build-fix))))
+  (cond
+    ((not (test-sw-dense)) "FAIL test-sw-dense")
+    ((not (test-mc-chain)) "FAIL test-mc-chain")
+    (t (fuzz-loop 0 2463534242 (build-fix)))))

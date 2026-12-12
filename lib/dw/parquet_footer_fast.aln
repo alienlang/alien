@@ -759,12 +759,13 @@
 
   ;; Validate and skip one V1 PLAIN data page without decompressing it (used ONLY by half-RG partitioning where the
   ;; sibling half-RG task inflates and validates every skipped page). Returns (next-pos, nv, raw) or (-1, 0, 0).
-  (def- skip-one-plain-page-nv ((raw-s str) (pos i64) (end i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64))
+  (def- skip-one-plain-page-nv ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64))
                                -> (values i64 i64 i64)
     (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
       (parse-ph1 raw-s pos end 0 -1 -1 -1 -1 -1 -1 nil)
       (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0))
               (fx<= nv 0) (fx> nv rem) (and (fx= ldef 1) (not (fx= de 3)))
+              (and (fx= cod 0) (not (fx= csz raw)))
               (fx< csz 0) (fx> csz (fx- end q)))
         (values -1 0 0)
         (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv))))
@@ -772,23 +773,23 @@
             (values -1 0 0)
             (values (fx+ q csz) nv raw))))))
 
-  ;; Validate and skip one V1 PLAIN data page with exact expected row count `expect-nv`.
-  (def- skip-one-plain-page ((raw-s str) (pos i64) (end i64) (ldef i64) (elem-sz i64) (expect-nv i64) (rem-raw i64))
+  ;; Validate and skip one V1 PLAIN data page with exact expected row count `expect-nv` (and csz==raw for cod==0).
+  (def- skip-one-plain-page ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (expect-nv i64) (rem-raw i64))
                             -> (values i64 i64)
-    (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end ldef elem-sz expect-nv rem-raw)
+    (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz expect-nv rem-raw)
       (if (and (fx>= np 0) (fx= nv expect-nv)) (values np raw) (values -1 0))))
 
   ;; Count V1 PLAIN pages in a column chunk via O(#pages) header jumps (returns 0 on any mismatch/violation).
-  (def- count-plain-pages-lp ((raw-s str) (pos i64) (end i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64) (npg i64)) -> i64
+  (def- count-plain-pages-lp ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64) (npg i64)) -> i64
     (if (fx= rem 0)
       (if (fx= pos end) npg 0)
-      (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end ldef elem-sz rem rem-raw)
-        (if (fx< np 0) 0 (count-plain-pages-lp raw-s np end ldef elem-sz (fx- rem nv) (fx- rem-raw raw) (fx+ npg 1))))))
+      (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz rem rem-raw)
+        (if (fx< np 0) 0 (count-plain-pages-lp raw-s np end cod ldef elem-sz (fx- rem nv) (fx- rem-raw raw) (fx+ npg 1))))))
 
   ;; Count valid V1 PLAIN pages in column chunk `raw-s` via O(#pages) header jumps (returns 0 on any mismatch/violation).
   (def dw-pq-fast-count-plain-pages ((raw-s str) (ch m/Chunk) (want-pty i64) (elem-sz i64) (rows i64)) -> i64
     (if (not (fast-col-ok-p ch want-pty elem-sz rows)) 0
-      (count-plain-pages-lp raw-s 0 (len raw-s) (m/leaf-def (m/chunk-leaf ch)) elem-sz rows (s/DW-MAX-COL-UNCOMP) 0)))
+      (count-plain-pages-lp raw-s 0 (len raw-s) (m/chunk-codec ch) (m/leaf-def (m/chunk-leaf ch)) elem-sz rows (s/DW-MAX-COL-UNCOMP) 0)))
 
   ;; Parse, inflate, and validate one V1 PLAIN non-null data page at `raw-s[pos..end)`.
   ;; Returns (next-pos, nv, raw, buf, vstart, stop) on success, or (-1, 0, 0, nil, 0, 0) on any violation.
@@ -1329,15 +1330,15 @@
             (cap (s/DW-MAX-COL-UNCOMP)))
         (if (or (fx< pg-idx pg-lo) (fx>= pg-idx pg-hi))
           (bind ((npd i64) (nvd i64) (rwd i64))
-            (skip-one-plain-page-nv rd pd (len rd) (m/leaf-def (m/chunk-leaf cd)) 8 rem (fx- cap cmd))
+            (skip-one-plain-page-nv rd pd (len rd) (m/chunk-codec cd) (m/leaf-def (m/chunk-leaf cd)) 8 rem (fx- cap cmd))
             (if (fx< npd 0)
               nil
               (bind ((npq i64) (rwq i64))
-                (skip-one-plain-page rq pq (len rq) (m/leaf-def (m/chunk-leaf cq)) 4 nvd (fx- cap cmq))
+                (skip-one-plain-page rq pq (len rq) (m/chunk-codec cq) (m/leaf-def (m/chunk-leaf cq)) 4 nvd (fx- cap cmq))
                 (if (fx< npq 0)
                   nil
                   (bind ((npe i64) (rwe i64))
-                    (skip-one-plain-page re pe (len re) (m/leaf-def (m/chunk-leaf ce)) 8 nvd (fx- cap cme))
+                    (skip-one-plain-page re pe (len re) (m/chunk-codec ce) (m/leaf-def (m/chunk-leaf ce)) 8 nvd (fx- cap cme))
                     (cond
                       ((fx< npe 0) nil)
                       ((or (null rf) (null cf))
@@ -1345,7 +1346,7 @@
                                           rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf pf cmf
                                           (fx+ pg-idx 1) pg-lo pg-hi acc cnt))
                       (t
-                       (bind ((npf i64) (rwf i64)) (skip-one-plain-page rf pf (len rf) (m/leaf-def (m/chunk-leaf cf)) 4 nvd (fx- cap cmf))
+                       (bind ((npf i64) (rwf i64)) (skip-one-plain-page rf pf (len rf) (m/chunk-codec cf) (m/leaf-def (m/chunk-leaf cf)) 4 nvd (fx- cap cmf))
                          (if (fx< npf 0) nil
                            (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
                                               rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf npf (fx+ cmf rwf)
