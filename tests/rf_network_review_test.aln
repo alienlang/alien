@@ -134,7 +134,34 @@
              (f64< (max-diff32 s2y (f64-vec-make 32 0.0) 0 0.0) 1e-14))
       "RF_SUBNORMAL_EXTREME_OK" (error "subnormal or extreme-impedance 4-port RF regression failed"))))
 
-;; All six independent probes also run as one transcript in the library package gate.
+;; Computes sequential Redheffer cascade reference via k calls to rf-cascade.
+(def- ref-repeat ((base f64-vec) (cur f64-vec) (rem i64)) -> f64-vec
+  (if (fx<= rem 0) cur (ref-repeat base (ok (net/rf-cascade cur base)) (fx- rem 1))))
+
+;; Maximum lane difference across an 8-lane two-port S matrix.
+(def- max-diff8 ((a f64-vec) (b f64-vec) (i i64) (m f64)) -> f64
+  (if (fx= i 8) m
+    (let ((d (num/abs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (max-diff8 a b (fx+ i 1) (if (f64> d m) d m)))))
+
+;; Verifies rf-cascade-repeat exact parity against iterative rf-cascade and rejection of invalid inputs.
+(def check-cascade-repeat () -> str
+  (let* ((s (ok (line/rf-line-s 64.0 0.0 0.04 1.25 0.14 50.0)))
+         (r1 (ok (net/rf-cascade-repeat s 1)))
+         (r2 (ok (net/rf-cascade-repeat s 2)))
+         (r3 (ok (net/rf-cascade-repeat s 3)))
+         (r10 (ok (net/rf-cascade-repeat s 10)))
+         (ok-p (and (f64< (max-diff8 r1 s 0 0.0) 1e-15)
+                    (f64< (max-diff8 r2 (ref-repeat s s 1) 0 0.0) 1e-14)
+                    (f64< (max-diff8 r3 (ref-repeat s s 2) 0 0.0) 1e-14)
+                    (f64< (max-diff8 r10 (ref-repeat s s 9) 0 0.0) 1e-14)))
+         (ok-r (and (r/err-p (net/rf-cascade-repeat s 0))
+                    (r/err-p (net/rf-cascade-repeat s -3))
+                    (r/err-p (net/rf-cascade-repeat s 1000001))
+                    (r/err-p (net/rf-cascade-repeat (f64-vec-make 6 0.0) 2)))))
+    (if (and ok-p ok-r) "RF_CASCADE_REPEAT_OK" (error "rf-cascade-repeat parity or rejection failed"))))
+
+;; All seven independent probes also run as one transcript in the library package gate.
 (def main () -> str
   (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " " (check-renorm-close) " "
-    (check-subnormal-extreme) " ALL_TESTS_PASSED"))
+    (check-subnormal-extreme) " " (check-cascade-repeat) " ALL_TESTS_PASSED"))
