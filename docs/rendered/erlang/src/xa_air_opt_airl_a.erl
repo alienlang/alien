@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 166 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_air_pwf_ptw_par_prep/4, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_opt_drop_dead_bp_fn/1, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0, xa_air_opt_st_scan_iv_selftest/0, xa_air_wproof_selftest/0, xa_air_wproof_st_fails/2]).
 
@@ -4170,6 +4170,168 @@ xa_air_pwf_ptw_tag(Lfns, Acc) ->
         false -> xa_air_pwf_ptw_tag(al_cdr(Lfns), al_cons(al_cons('ptw-l', al_car(Lfns)), Acc))
     end.
 
+%% Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+% local
+xa_air_pwf_ptw_h_cs_insts(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = xa_air_pwf_op(Ins),
+            Args = xa_air_inst_args(Ins),
+            Cn = case ((Op =:= "call") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                true -> al_str(xa_air_v_op_arg1(al_car(Args)));
+                false -> nil
+            end,
+            xa_air_pwf_ptw_h_cs_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (Cn =:= nil orelse Cn =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Cn, Acc)
+                end
+            )
+    end.
+
+%% Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+% local
+xa_air_pwf_ptw_h_cs_blks(Blks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blks, B),
+            Ins = xa_air_blk_insts(Blk),
+            A1 = xa_air_pwf_ptw_h_cs_insts(Ins, 0, xa_air_v_ninsts(Ins), Acc),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            Cn = case ((Top =:= "tailcall") andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
+                true -> al_str(xa_air_v_op_arg1(al_car(Targs)));
+                false -> nil
+            end,
+            xa_air_pwf_ptw_h_cs_blks(
+                Blks,
+                al_wrap((B + 1)),
+                Nb,
+                case (Cn =:= nil orelse Cn =:= []) of
+                    true -> A1;
+                    false -> al_cons(Cn, A1)
+                end
+            )
+    end.
+
+%% True when AIR-H block instructions have no obvious allocation/mutation ops.
+% local
+xa_air_pwf_ptw_h_ro_insts_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Op = xa_air_pwf_op(xa_air_v_inst_at(Insts, I)),
+            case ((Op =:= "h.alloc") orelse
+                (Op =:= "l.alloc") orelse
+                (Op =:= "l.store") orelse
+                (Op =:= "l.storex") orelse
+                (Op =:= "l.store.wb") orelse
+                (Op =:= "call.ind") orelse
+                (Op =:= "call.clo") orelse
+                (Op =:= "h.box") orelse
+                (Op =:= "h.cons") orelse
+                (Op =:= "h.make-vec")) of
+                true -> nil;
+                false -> xa_air_pwf_ptw_h_ro_insts_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+% local
+xa_air_pwf_ptw_h_ro_blks_p(Blks, B, Nb) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Blk = al_at(Blks, B),
+            Ins = xa_air_blk_insts(Blk),
+            case (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")) orelse
+                (not al_truthy(xa_air_pwf_ptw_h_ro_insts_p(Ins, 0, xa_air_v_ninsts(Ins))))) of
+                true -> nil;
+                false -> xa_air_pwf_ptw_h_ro_blks_p(Blks, al_wrap((B + 1)), Nb)
+            end
+    end.
+
+%% Index AIR-H functions by name in map `acc`.
+% local
+xa_air_pwf_ptw_h_map(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false -> xa_air_pwf_ptw_h_map(al_cdr(Fns), al_put(Acc, xa_air_fn_name(al_car(Fns)), al_car(Fns)))
+    end.
+
+%% Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+% local
+xa_air_pwf_ptw_fwd_bfs(Wl, Fmap, Sel, Budget) ->
+    case ((Wl =:= nil orelse Wl =:= []) orelse (Budget =< 0)) of
+        true -> Sel;
+        false ->
+            Fn = maps:get(al_car(Wl), Fmap, nil),
+            case (Fn =:= nil orelse Fn =:= []) of
+                true -> xa_air_pwf_ptw_fwd_bfs(al_cdr(Wl), Fmap, Sel, Budget);
+                false ->
+                    Blks = xa_air_fn_blocks(Fn),
+                    Cs = xa_air_pwf_ptw_h_cs_blks(Blks, 0, al_len(Blks), nil),
+                    xa_air_pwf_ptw_fwd_push(Cs, al_cdr(Wl), Fmap, Sel, Budget)
+            end
+    end.
+
+%% Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+% local
+xa_air_pwf_ptw_fwd_push(Cs, Wl, Fmap, Sel, Budget) ->
+    case ((Cs =:= nil orelse Cs =:= []) orelse (Budget =< 0)) of
+        true -> xa_air_pwf_ptw_fwd_bfs(Wl, Fmap, Sel, Budget);
+        false ->
+            C = al_car(Cs),
+            Cfn = case maps:is_key(C, Sel) of
+                true -> nil;
+                false -> maps:get(C, Fmap, nil)
+            end,
+            Ok = case (not (Cfn =:= nil orelse Cfn =:= [])) of
+                true ->
+                    case (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Cfn), "acr-preempt"))) of
+                        true ->
+                            begin
+                                Bs = xa_air_fn_blocks(Cfn),
+                                case (is_tuple(Bs) andalso element(1, Bs) =:= al_vec) of
+                                    true ->
+                                        case (al_len(Bs) > 0) of true -> xa_air_pwf_ptw_h_ro_blks_p(Bs, 0, al_len(Bs)); false -> nil end;
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case al_truthy(Ok) of
+                true ->
+                    xa_air_pwf_ptw_fwd_push(
+                        al_cdr(Cs),
+                        al_cons(C, Wl),
+                        Fmap,
+                        al_put(Sel, C, true),
+                        al_wrap((Budget - 1))
+                    );
+                false -> xa_air_pwf_ptw_fwd_push(al_cdr(Cs), Wl, Fmap, Sel, Budget)
+            end
+    end.
+
 %% Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 %% only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 %% retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
@@ -4180,7 +4342,11 @@ xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
         true -> [Hfuncs, nil, nil];
         false ->
             AllM = al_nth(0, Sc),
-            Sel = xa_air_pwf_ptw_bfs(Seeds, al_nth(1, Sc), AllM, Flm0, #{}),
+            Sel0 = xa_air_pwf_ptw_bfs(Seeds, al_nth(1, Sc), AllM, Flm0, #{}),
+            Sel = case (al_len(Sel0) =:= 0) of
+                true -> Sel0;
+                false -> xa_air_pwf_ptw_fwd_bfs(maps:keys(Sel0), xa_air_pwf_ptw_h_map(Hfuncs, #{}), Sel0, 64)
+            end,
             case (al_len(Sel) =:= 0) of
                 true -> [Hfuncs, nil, nil];
                 false ->
@@ -6561,11 +6727,59 @@ xa_air_opt_st_scan_iv_selftest() ->
                             end
                         end,
                         "o2-interpass-fold-3hop-verified"
-                    )
+                    ),
+                    xa_air_opt_st_hcheck_bp_check()
                 ] ++ xa_air_opt_st_srng_binop_checks()),
                 (xa_air_opt_su_selftest() ++ xa_air_opt_kd_selftest())
             )
     end.
+
+%% Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+% local
+xa_air_opt_st_hcheck_bp_check() ->
+    xa_air_opt_licm_st_check(
+        begin
+            P = xa_air_parse_str(("(air-module o2hchk " ++ "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) " ++ "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) " ++ "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) " ++ "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) " ++ "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) " ++ "(block bad () (trap (sym type))) " ++ "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) " ++ "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) " ++ "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) " ++ "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) " ++ "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))")),
+            Hm = case al_null(al_car(P)) of
+                true -> nil;
+                false -> al_cdr(P)
+            end,
+            Fs = case (Hm =:= nil orelse Hm =:= []) of
+                true -> nil;
+                false -> xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(Hm), #{})
+            end,
+            Fl = case (Fs =:= nil orelse Fs =:= []) of
+                true -> nil;
+                false -> xa_air_opt_st_find_fn_loop(Fs, "lp")
+            end,
+            Bid = case (Fl =:= nil orelse Fl =:= []) of
+                true -> nil;
+                false -> maps:get("body_0", xa_air_fn_blkidx(Fl), nil)
+            end,
+            B0 = case is_number(Bid) of
+                true -> al_at(xa_air_fn_blocks(Fl), Bid);
+                false -> nil
+            end,
+            Vr = case (Fs =:= nil orelse Fs =:= []) of
+                true -> nil;
+                false -> xa_air_verify_mod(xa_air_mk_mod("o2hchk", nil, Fs, nil))
+            end,
+            case (not (B0 =:= nil orelse B0 =:= [])) of
+                true ->
+                    case (not (Vr =:= nil orelse Vr =:= [])) of
+                        true ->
+                            case al_truthy(al_car(Vr)) of
+                                true ->
+                                    ((xa_air_opt_st_count_callee(Fl, "h") =:= 0) andalso (xa_list_len(xa_air_blk_params(B0)) =:= 3));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end,
+        "o2-hcheck-hrefine-kind-bp-kept"
+    ).
 
 %% W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
 %% its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
