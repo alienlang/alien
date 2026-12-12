@@ -681,6 +681,21 @@
     (assert-close "recall-empty" (rm/recall-at-k '() '() 5) 0.0 0.0 1e-12)
     (print "  [OK] 8. Exact online metrics (ROC-AUC, PR-AUC, ECE, NDCG@K, MRR@K, Recall@K) < 1e-12")))
 
+;; Builds descending f64 list (n, n-1, ..., 1) in O(1) stack.
+(def desc-f64-list ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx> i n) acc (desc-f64-list (fx+ i 1) n (cons (f64 i) acc))))
+
+;; Verifies O(N log N) O(1)-stack pure t-argsort on a 2500-element axis (Wasm32 --wasm-no-tail-call safe).
+(def test-argsort-large-pure () -> i64 !io
+  (let* ((n 2500)
+         (t0 (ten/tensor-from-f32-list (list n) (desc-f64-list 1 n nil)))
+         (idx (ten/tensor-to-list (ten/ml-eval-pure (ops/t-argsort t0 0 nil)))))
+    (assert-true "argsort-2500-len" (fx= (length idx) n))
+    (assert-true "argsort-2500-first" (fx= (car idx) (fx- n 1)))
+    (assert-true "argsort-2500-last" (fx= (nth (fx- n 1) idx) 0))
+    (print "  [OK] 9. Pure t-argsort O(N log N) O(1)-stack sort on 2500 elements")
+    0))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -695,5 +710,6 @@
   (test-two-tower-parity)
   (test-compile-fast-plan-run!)
   (test-online-metrics)
+  (test-argsort-large-pure)
   (print "M10_RECSYS_MODELS_OK")
   0)
