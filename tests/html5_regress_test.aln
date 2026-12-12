@@ -225,17 +225,21 @@
              (fx= (length (ids (css/css-query-all d "[title~=\"hello\"]"))) 1)))
       fails)))
 
-;; Stack-safety regressions for script-escaped runs, wide sibling lists, and 64 KiB AFE attributes (O(1) Wasm32 stack).
+;; Stack-safety regressions for script-escaped runs, wide sibling lists, 64 KiB AFE attributes, and wide compound selectors.
 (def- stack-safety ((fails (list str))) -> (list str) !try
   (let* ((script-doc (cat "<script><!--" (rep "a" 2500) "--></script>"))
          (sibs-doc (rep "<b></b>" 2500))
          (big-attr (rep "a" 65536))
-         (afe-doc (cat "<b title=\"" big-attr "\"><b title=\"" big-attr "\">x</b></b>")))
+         (afe-doc (cat "<b title=\"" big-attr "\"><b title=\"" big-attr "\">x</b></b>"))
+         (wide-sel (rep ".a" 3000))
+         (cls-doc (doc-of (h/html-parse "<!DOCTYPE html><div class=\"a\">ok</div>"))))
     (->> fails
       (probe "script-escaped 2500-byte comment parses cleanly"
         (lambda () -> bool (match (h/html-parse script-doc) ((res/Ok _) t) ((res/Err _) nil))))
       (probe "64 KiB active formatting element attribute hashes in O(1) stack"
         (lambda () -> bool (match (h/html-parse afe-doc) ((res/Ok _) t) ((res/Err _) nil))))
+      (probe "3000-class compound selector binds in O(n) time and O(1) stack"
+        (lambda () -> bool (fx= (length (ids (css/css-query-all cls-doc wide-sel))) 1)))
       (probe "2500 sibling elements sanitize and serialize cleanly"
         (lambda () -> bool
           (match (sz/html-sanitize sibs-doc)
