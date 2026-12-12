@@ -626,11 +626,16 @@
                 (h3 (linehdr-with-join-cache h2 (at t3 1))))
            (r/Ok (cons h3 (at t3 2))))))))
 
-  ;; Handle extended opcodes (op == 0), rejecting DW_LNE_define_file in DWARF 5.
+  ;; Updated state-machine registers returned by cold extended/standard opcode helpers so exec-prog stays self-tail-recursive.
+  (struct ProgStep (hdr LineHdr) (p i64) (addr int) (op-idx i64) (file i64) (line i64) (col i64)
+                   (is-stmt bool) (pro-end bool) (epi-beg bool) (isa i64) (disc i64)
+                   (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
+
+  ;; Handle extended opcodes (op == 0), rejecting DW_LNE_define_file in DWARF 5, returning updated state to exec-prog.
   (def- exec-ext ((ctx LineCtx) (hdr LineHdr) (p i64) (end i64) (addr int) (op-idx i64)
                   (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
                   (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
-    -> (r/Result ProgRes str)
+    -> (r/Result ProgStep str)
     (let ((s (linectx-dl ctx))
           (lim (linectx-lim ctx)))
       (match (w/read-uleb128-u32 s p end)
@@ -650,16 +655,16 @@
                     (r/Err "dwarf: line row limit exceeded")
                     (let ((row (make-dwarflineentry addr (lookup-rfile hdr file) (lookup-rdir hdr file)
                                  file line col is-stmt t pro-end epi-beg isa disc)))
-                      (exec-prog ctx hdr eend end 0 0 1 1 0 (linehdr-def-stmt hdr) nil nil 0 0
-                        (cons row rows) (fx+ rcnt 1) bud))))
+                      (r/Ok (make-progstep hdr eend 0 0 1 1 0 (linehdr-def-stmt hdr) nil nil 0 0
+                              (cons row rows) (fx+ rcnt 1) bud)))))
                  ((2)
                   (cond
                     ((fx= arg-n 8)
-                     (exec-prog ctx hdr eend end (w/u64-at s arg-p (linehdr-be hdr)) 0
-                       file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+                     (r/Ok (make-progstep hdr eend (w/u64-at s arg-p (linehdr-be hdr)) 0
+                             file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
                     ((fx= arg-n 4)
-                     (exec-prog ctx hdr eend end (w/u32-at s arg-p (linehdr-be hdr)) 0
-                       file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+                     (r/Ok (make-progstep hdr eend (w/u32-at s arg-p (linehdr-be hdr)) 0
+                             file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
                     (t (r/Err "dwarf: unsupported DW_LNE_set_address width"))))
                  ((3)
                   (if (fx>= (linehdr-version hdr) 5)
@@ -673,23 +678,23 @@
                            (match (add-defined-file hdr (at ft 0) (at ft 2))
                              ((r/Err e) (r/Err e))
                              ((r/Ok hpr)
-                              (exec-prog ctx (car hpr) eend end addr op-idx
-                                file line col is-stmt pro-end epi-beg isa disc rows rcnt (cdr hpr))))))))))
+                              (r/Ok (make-progstep (car hpr) eend addr op-idx
+                                      file line col is-stmt pro-end epi-beg isa disc rows rcnt (cdr hpr)))))))))))
                  ((4)
                   (match (w/read-uleb128-u32 s arg-p eend)
                     ((r/Err e) (r/Err e))
                     ((r/Ok dpr)
-                     (exec-prog ctx hdr eend end addr op-idx file line col is-stmt pro-end epi-beg
-                       isa (car dpr) rows rcnt bud))))
+                     (r/Ok (make-progstep hdr eend addr op-idx file line col is-stmt pro-end epi-beg
+                             isa (car dpr) rows rcnt bud)))))
                  (else
-                  (exec-prog ctx hdr eend end addr op-idx file line col is-stmt pro-end epi-beg
-                    isa disc rows rcnt bud))))))))))
+                  (r/Ok (make-progstep hdr eend addr op-idx file line col is-stmt pro-end epi-beg
+                          isa disc rows rcnt bud)))))))))))
 
-  ;; Handle multi-byte or cold standard opcodes (op in 1..op_base-1), tail-continuing into exec-prog.
+  ;; Handle multi-byte or cold standard opcodes (op in 1..op_base-1), returning updated state to exec-prog.
   (def- exec-std-slow ((ctx LineCtx) (hdr LineHdr) (op i64) (p i64) (end i64) (addr int) (op-idx i64)
                        (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
                        (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
-    -> (r/Result ProgRes str)
+    -> (r/Result ProgStep str)
     (let ((s (linectx-dl ctx)))
       (case op
         ((2)
@@ -697,8 +702,8 @@
            ((r/Err e) (r/Err e))
            ((r/Ok pr)
             (let ((ao (advance-pc-slow hdr addr op-idx (car pr))))
-              (exec-prog ctx hdr (cdr pr) end (car ao) (cdr ao) file line col is-stmt pro-end epi-beg
-                isa disc rows rcnt bud)))))
+              (r/Ok (make-progstep hdr (cdr pr) (car ao) (cdr ao) file line col is-stmt pro-end epi-beg
+                      isa disc rows rcnt bud))))))
         ((3)
          (match (w/read-sleb128 s p end)
            ((r/Err e) (r/Err e))
@@ -706,31 +711,31 @@
             (let ((nl (+ line (car pr))))
               (if (or (not (fixnump nl)) (> nl 1152921504606846000) (< nl -1152921504606846000))
                 (r/Err "dwarf: line number overflow")
-                (exec-prog ctx hdr (cdr pr) end addr op-idx file (int nl) col is-stmt pro-end epi-beg
-                  isa disc rows rcnt bud))))))
+                (r/Ok (make-progstep hdr (cdr pr) addr op-idx file (int nl) col is-stmt pro-end epi-beg
+                        isa disc rows rcnt bud)))))))
         ((4)
          (match (w/read-uleb128-u32 s p end)
            ((r/Err e) (r/Err e))
            ((r/Ok pr)
-            (exec-prog ctx hdr (cdr pr) end addr op-idx (car pr) line col is-stmt pro-end epi-beg
-              isa disc rows rcnt bud))))
+            (r/Ok (make-progstep hdr (cdr pr) addr op-idx (car pr) line col is-stmt pro-end epi-beg
+                    isa disc rows rcnt bud)))))
         ((5)
          (match (w/read-uleb128-u32 s p end)
            ((r/Err e) (r/Err e))
            ((r/Ok pr)
-            (exec-prog ctx hdr (cdr pr) end addr op-idx file line (car pr) is-stmt pro-end epi-beg
-              isa disc rows rcnt bud))))
+            (r/Ok (make-progstep hdr (cdr pr) addr op-idx file line (car pr) is-stmt pro-end epi-beg
+                    isa disc rows rcnt bud)))))
         ((9)
          (if (not (w/fits? p 2 end))
            (r/Err "dwarf: truncated DW_LNS_fixed_advance_pc")
-           (exec-prog ctx hdr (fx+ p 2) end (+ addr (w/u16-at s p (linehdr-be hdr))) 0
-             file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
+           (r/Ok (make-progstep hdr (fx+ p 2) (+ addr (w/u16-at s p (linehdr-be hdr))) 0
+                   file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))))
         ((12)
          (match (w/read-uleb128-u32 s p end)
            ((r/Err e) (r/Err e))
            ((r/Ok pr)
-            (exec-prog ctx hdr (cdr pr) end addr op-idx file line col is-stmt pro-end epi-beg
-              (car pr) disc rows rcnt bud))))
+            (r/Ok (make-progstep hdr (cdr pr) addr op-idx file line col is-stmt pro-end epi-beg
+                    (car pr) disc rows rcnt bud)))))
         (else
          (let* ((sl (linehdr-std-lens hdr))
                 (idx (fx- op 1))
@@ -738,10 +743,10 @@
            (match (skip-ulebs s p end nargs)
              ((r/Err e) (r/Err e))
              ((r/Ok np)
-              (exec-prog ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg
-                isa disc rows rcnt bud))))))))
+              (r/Ok (make-progstep hdr np addr op-idx file line col is-stmt pro-end epi-beg
+                      isa disc rows rcnt bud)))))))))
 
-  ;; Hot tail-recursive state-machine interpreter (zero LineState/path allocations per opcode).
+  ;; Hot self-tail-recursive state-machine interpreter (zero LineState/path allocations per hot opcode; O(1) Wasm32 stack).
   (def- exec-prog ((ctx LineCtx) (hdr LineHdr) (p i64) (end i64) (addr int) (op-idx i64)
                    (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
                    (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
@@ -778,7 +783,13 @@
                       (exec-prog ctx hdr np end (car ao) (cdr ao) file l2 col is-stmt nil nil isa 0
                         (cons row rows) (fx+ rcnt 1) bud))))))))
           ((fx= op 0)
-           (exec-ext ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+           (match (exec-ext ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)
+             ((r/Err e) (r/Err e))
+             ((r/Ok st)
+              (exec-prog ctx (progstep-hdr st) (progstep-p st) end (progstep-addr st) (progstep-op-idx st)
+                (progstep-file st) (progstep-line st) (progstep-col st) (progstep-is-stmt st)
+                (progstep-pro-end st) (progstep-epi-beg st) (progstep-isa st) (progstep-disc st)
+                (progstep-rows st) (progstep-rcnt st) (progstep-bud st)))))
           ((fx= op 1)
            (if (fx>= rcnt (w/binfmtlimits-max-line-rows (linectx-lim ctx)))
              (r/Err "dwarf: line row limit exceeded")
@@ -821,7 +832,13 @@
           ((fx= op 11)
            (exec-prog ctx hdr np end addr op-idx file line col is-stmt pro-end t isa disc rows rcnt bud))
           (t
-           (exec-std-slow ctx hdr op np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))))))
+           (match (exec-std-slow ctx hdr op np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)
+             ((r/Err e) (r/Err e))
+             ((r/Ok st)
+              (exec-prog ctx (progstep-hdr st) (progstep-p st) end (progstep-addr st) (progstep-op-idx st)
+                (progstep-file st) (progstep-line st) (progstep-col st) (progstep-is-stmt st)
+                (progstep-pro-end st) (progstep-epi-beg st) (progstep-isa st) (progstep-disc st)
+                (progstep-rows st) (progstep-rcnt st) (progstep-bud st)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Multi-unit driver, per-CU range construction, and max-segment-tree O(log N) search
