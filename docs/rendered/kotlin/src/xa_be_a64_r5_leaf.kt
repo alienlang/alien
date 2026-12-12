@@ -1656,7 +1656,7 @@ private fun xaBeA64PpGap1Safe(xs: Any?, safeMin: Any?): Any? {
         val q = if (okAlign != null) lo / 8L else 999L
         val lb = nth(2L, i1)
         val lo1 = nth(3L, i1)
-        val disjA = (!(b == 29L) && lb == 29L && lo1 >= safeMin && lo1 < -8L && (!(b == 28L) || lo >= 232L))
+        val disjA = (b < 29L && lb == 29L && lo1 >= safeMin && lo1 < -8L && (!(b == 28L) || lo >= 232L))
         val disjB = (b == 29L && lo >= safeMin && lo < -16L && lb < 29L && !(lb == 16L) && !(lb == 17L))
         val okBase = (okAlign != null &&
             q >= -64L &&
@@ -2790,8 +2790,8 @@ private fun xaBeA64PpFwdFpLoop(xs: Any?, refl: Any?, safeMin: Any?, fm: Any?, ac
             ((op == "stur-x" || op == "str-x") && nth(2L, ins) == 29L) -> {
                 val rv = nth(1L, ins)
                 val off = nth(3L, ins)
-                val fm1 = (fm - off)
-                val fm2 = if (off >= safeMin && off < -8L && rv < 29L && !(rv == 16L) && !(rv == 17L)) (fm1 + (off to rv)) else fm1
+                val fm1 = if (!((off and 7L) == 0L)) emptyMap() else (fm - off)
+                val fm2 = if ((off and 7L) == 0L && off >= safeMin && off < -8L && rv < 29L && !(rv == 16L) && !(rv == 17L)) (fm1 + (off to rv)) else fm1
                 return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm2, Pair(ins, acc), chg)
             }
             (op == "stp-off" && nth(3L, ins) == 29L) -> {
@@ -2817,7 +2817,7 @@ private fun xaBeA64PpFwdFpLoop(xs: Any?, refl: Any?, safeMin: Any?, fm: Any?, ac
             }
             (((run {
                         when (op) {
-                            "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stlr-x", "stlr-w", "stlr-h", "stlr-b" -> {
+                            "stur-x", "str-x", "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stlr-x", "stlr-w", "stlr-h", "stlr-b" -> {
                                 true
                             }
                             else -> {
@@ -2825,10 +2825,10 @@ private fun xaBeA64PpFwdFpLoop(xs: Any?, refl: Any?, safeMin: Any?, fm: Any?, ac
                             }
                         }
                     }) != null &&
-                    nth(2L, ins) == 29L) ||
+                    (nth(2L, ins) == 29L || nth(2L, ins) == 31L)) ||
                 ((run {
                         when (op) {
-                            "stp-d-off", "stp-q-off", "stp-pre", "ldp-post" -> {
+                            "stp-off", "stp-d-off", "stp-q-off", "stp-pre", "ldp-post" -> {
                                 true
                             }
                             else -> {
@@ -2836,7 +2836,7 @@ private fun xaBeA64PpFwdFpLoop(xs: Any?, refl: Any?, safeMin: Any?, fm: Any?, ac
                             }
                         }
                     }) != null &&
-                    nth(3L, ins) == 29L) ||
+                    (nth(3L, ins) == 29L || nth(3L, ins) == 31L)) ||
                 (run {
                     when (op) {
                         "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w", "adr-str-x" -> {
