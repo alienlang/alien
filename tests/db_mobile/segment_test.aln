@@ -531,7 +531,13 @@
                      (fx= (err-code (sg/admn-decode-at wrapped -1)) 1)
                      (fx= (err-code (sg/admn-decode-at wrapped 32)) 1)
                      (fx= (err-code (sg/admn-decode-at "short" 1152921504606846975)) 1)
-                     (fx= (err-code (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26)) 8)))))))
+                     (fx= (err-code (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26)) 8))))
+         (chk "admn-select rejects mixed sealed+plaintext slot pairs even when plaintext slot has higher gen"
+              (let* ((s-hi (ok-str (sg/admn-encode (base-manifest 9 1 2))))
+                     (s-sealed (reseal (set-byte s-base 18 3))))
+                (and (fx= (err-code (sg/admn-select s-sealed s-hi)) 8)
+                     (fx= (err-code (sg/admn-select s-hi s-sealed)) 8)
+                     (fx= (err-code (sg/admn-select s-sealed (flip s-base 100))) 8)))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64

@@ -999,13 +999,19 @@ export class WasmSealBridge {
   sealSync(krHandle, direction, salt24, rawAdmc) {
     this._checkLive();
     const dirBig = validateSealU60(direction, 'direction');
+    if (!(salt24 instanceof Uint8Array) || salt24.byteLength !== 24) {
+      throw new AlienDBError('bad-argument', 'sealSync: salt24 must be 24-byte Uint8Array');
+    }
+    if (!(rawAdmc instanceof Uint8Array) || rawAdmc.byteLength > 3669952) {
+      throw new AlienDBError('bad-argument', 'sealSync: rawAdmc must be Uint8Array <= 3669952 bytes');
+    }
     const reqLen = 24 + rawAdmc.byteLength;
     const req = new Uint8Array(reqLen);
     req.set(salt24, 0);
     req.set(rawAdmc, 24);
-    this._ensureOut(rawAdmc.byteLength + 128);
     let rc = 0n;
     try {
+      this._ensureOut(rawAdmc.byteLength + 128);
       const ptr = this._writeIn(req, 0);
       rc = this._callExport('adm_seal_sync_seal', () =>
         this._exports.adm_seal_sync_seal(
@@ -1031,6 +1037,9 @@ export class WasmSealBridge {
   openSync(krHandle, expectedDir, sealedEnv) {
     this._checkLive();
     const dirBig = validateSealU60(expectedDir, 'expectedDir');
+    if (!(sealedEnv instanceof Uint8Array) || sealedEnv.byteLength > 3670016) {
+      throw new AlienDBError('bad-argument', 'openSync: sealedEnv must be Uint8Array <= 3670016 bytes');
+    }
     this._ensureOut(Math.max(1024, sealedEnv.byteLength));
     let rc = 0n;
     try {
