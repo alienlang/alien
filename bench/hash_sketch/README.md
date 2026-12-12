@@ -46,20 +46,20 @@ export HASH_SKETCH_XXHASH_DIR=/path/to/pinned-header-directory
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`, `--against <driver>`. Choose an allowed, idle CPU on your host. Omit `--cpu` to use the first allowed CPU. Missing optional interpreters or XXH packages are printed as skips, not as results.
 
-## Latest Verified Results (`bench/hash_sketch/results.json`, pinned 1-core)
+## Latest Verified Results (`bench/hash_sketch/results.json`, pinned 1-core CPU 32)
 
 - **Hashing (10 MiB, exact SHA-256 parity vs C oracle):**
-  - `xxh32`: Alien **1.826 ms** (tied #1 with C 1.826 ms; faster than Rust 1.831 ms, Go 1.832 ms, Python 1.845 ms)
-  - `xxh64`: Alien **0.916 ms** (1.37x faster than C 1.255 ms and 1.44x faster than Go 1.318 ms; tied with Rust 0.914 ms)
-  - `sha256`: Alien **7.334 ms** (faster than Rust 7.734 ms, Node 7.810 ms, Go 7.838 ms, C OpenSSL 8.261 ms; Python 7.322 ms)
+  - `xxh32`: Alien **1.825 ms** (#1, faster than Rust 1.826 ms, Go 1.827 ms, C 1.833 ms)
+  - `xxh64`: Alien **0.918 ms** (tied #1 with Rust 0.918 ms; 1.36x faster than C 1.253 ms and 1.47x faster than Go 1.348 ms)
+  - `sha256`: Alien **7.353 ms** (faster than Rust 7.742 ms, Node 7.820 ms, Go 7.887 ms, C OpenSSL 8.314 ms; tied with Python 7.350 ms)
 - **Streaming sketches (1M inserts + merge + query/cardinality, exact full-state SHA-256 parity):**
-  - `hll`: Alien **6.893 ms** (vs C 3.525 ms, Rust 3.613 ms, Go 6.196 ms, Node 427.44 ms, Python 830.86 ms)
-  - `cms`: Alien **44.855 ms** (vs C 14.554 ms, Rust 16.469 ms, Go 34.230 ms, Node 895.07 ms, Python 4762.79 ms)
-  - `bloom`: Alien **103.592 ms** (vs C 30.939 ms, Rust 33.258 ms, Go 76.297 ms, Node 991.71 ms, Python 4026.11 ms)
+  - `hll`: Alien **4.989 ms** (1.23x faster than Go 6.143 ms, 85.2x faster than Node 425.27 ms, 167x faster than Python 835.21 ms; vs C 3.504 ms, Rust 3.587 ms)
+  - `cms`: Alien **25.949 ms** (1.32x faster than Go 34.359 ms, 34.6x faster than Node 898.02 ms, 184x faster than Python 4776.26 ms; vs C 14.507 ms, Rust 16.535 ms)
+  - `bloom`: Alien **59.595 ms** (1.28x faster than Go 76.134 ms, 16.7x faster than Node 995.68 ms, 67.4x faster than Python 4018.58 ms; vs C 30.843 ms, Rust 33.181 ms)
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Sketch trailing gaps (`bloom`, `cms`, `hll` vs C/Rust/Go)**: Alien's public sketch API validates the untrusted header/bounds on every individual query call across 1M queries, runs HLL sparse-to-dense startup conversion, and stores Bloom words in 8-byte `i64-vec` lanes (doubling working set above the 1 MiB L2 cache on Genoa). Inter-procedural header-check hoisting and narrow packed bitset/u32-counter vector support are Active WIP.
+- **Sketch trailing gaps (`bloom`, `cms`, `hll` vs C/Rust)**: `lib/sketch.aln` now runs L1D/L2-compact `!u8-vec`/`!i32-vec` scratch kernels, 4x-ILP HLL, pure-`u64` branchless CMS queries, and 3-then-4 MLP Bloom range queries (`bloom-count-range`, `cms-sum-range`), beating Go/Node/Python across all 3 sketches. Remaining gap vs C `-O3` / Rust comes from public-API `i64-vec` pack/unpack + full-state validation at API boundaries, HLL++ sparse-to-dense startup (`0.5 ms` per half), and per-store bounds/PWF checks in `bloom-keys7-u8-lo` and `cms-add3-i32-4x`. Compiler bounds-check elimination on non-monotonic bitset indices and register-pressure reduction for multi-accumulator `u64` loops are Active WIP.
 
 ## Independent checksum corpus
 

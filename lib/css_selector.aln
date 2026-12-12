@@ -176,35 +176,43 @@
           ((118) (or (equal nm "valign") (equal nm "valuetype") (equal nm "vlink")))
           (else nil)))))
 
+  ;; Returns the string and range holding the value of attribute record r (inlined macro avoids 1.3M calls).
+  (defmacro val-src (cx m r)
+    `(let ((vs--src (at ,m (fx+ ,r 3)))) (if (fx< vs--src 0) (ctx-s ,cx) (pvec-ref (ctx-strs ,cx) vs--src))))
+
   ;; Evaluates an attribute selector on e (Selectors 4 section 6) with zero heap string allocations.
   (def- attr-match? ((cx Ctx) (e i64) (nm str) (op i64) (v str) (vl str) (ci i64)) -> bool
     (let ((r (attr-rec cx e nm)))
       (and (fx>= r 0)
            (or (fx= op 0)
-               (bind (x a b) (val-ref cx r)
-                 (let ((ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (d/nd-ns (ctx-m cx) e) 0))))
-                       (lw (len v)))
-                   (case op
-                     ((1) (range-eq? x a b v vl ci?))
-                     ((2) (and (fx> lw 0) (has-token? x a b v vl ci?)))
-                     ((3) (or (range-eq? x a b v vl ci?)
-                              (and (fx> (fx- b a) lw) (fx= (byte x (fx+ a lw)) 45) (prefix-eq? x a v vl lw ci?))))
-                     ((4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x a v vl lw ci?)))
-                     ((5) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x (fx- b lw) v vl lw ci?)))
-                     (else (and (fx> lw 0) (fx<= (fx+ a lw) b)
-                                (let ((lim (fx- b lw)))
-                                  (if ci? (contains-ci? x a lim vl lw (byte vl 0))
-                                    (contains-cs? x a lim v lw (byte v 0)))))))))))))
+               (let* ((m (ctx-m cx)) (x (val-src cx m r)) (a (at m (fx+ r 4))) (b (at m (fx+ r 5)))
+                      (ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (d/nd-ns m e) 0))))
+                      (lw (len v)))
+                 (case op
+                   ((1) (range-eq? x a b v vl ci?))
+                   ((2) (and (fx> lw 0) (has-token? x a b v vl ci?)))
+                   ((3) (or (range-eq? x a b v vl ci?)
+                            (and (fx> (fx- b a) lw) (fx= (byte x (fx+ a lw)) 45) (prefix-eq? x a v vl lw ci?))))
+                   ((4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x a v vl lw ci?)))
+                   ((5) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq? x (fx- b lw) v vl lw ci?)))
+                   (else (and (fx> lw 0) (fx<= (fx+ a lw) b)
+                              (let ((lim (fx- b lw)))
+                                (if ci? (contains-ci? x a lim vl lw (byte vl 0))
+                                  (contains-cs? x a lim v lw (byte v 0))))))))))))
 
   ;; True when e has class name nm (outside quirks mode, bloom bits were already checked by BP prefilter).
   (def- class-match? ((cx Ctx) (e i64) (nm str) (lc str)) -> bool
     (let ((r (attr-rec cx e "class")))
-      (and (fx>= r 0) (bind (x a b) (val-ref cx r) (has-token? x a b nm lc (ctx-quirks cx))))))
+      (and (fx>= r 0)
+           (let ((m (ctx-m cx)))
+             (has-token? (val-src cx m r) (at m (fx+ r 4)) (at m (fx+ r 5)) nm lc (ctx-quirks cx))))))
 
   ;; True when e's id attribute equals nm (zero allocation in both standard and quirks mode).
   (def- id-match? ((cx Ctx) (e i64) (nm str) (lc str)) -> bool
     (let ((r (attr-rec cx e "id")))
-      (and (fx>= r 0) (bind (x a b) (val-ref cx r) (range-eq? x a b nm lc (ctx-quirks cx))))))
+      (and (fx>= r 0)
+           (let ((m (ctx-m cx)))
+             (range-eq? (val-src cx m r) (at m (fx+ r 4)) (at m (fx+ r 5)) nm lc (ctx-quirks cx))))))
 
   ;; True when sibling position i (1-based) is of the form a*n+b for some n >= 0.
   (def- nth? ((a i64) (b i64) (i i64)) -> bool
@@ -655,6 +663,66 @@
                    (all? (scan1 cx m bp rest combs ft pt hi? fb anc order (fx+ k 3) end3 all? (cons e acc) st))
                    (t (list e)))))))))
 
+  ;; Specialized 2-branch selector-list scan hoisting all prefilter fields out of the element loop (preserves 20-bit tag sentinel).
+  (def- scan2 ((cx Ctx) (m i64-vec) (c0 BC) (ft0 i64) (fb0 i64) (anc0 i64) (c1 BC) (ft1 i64) (fb1 i64) (anc1 i64)
+               (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
+    (if (fx>= k end3) acc
+      (let* ((w0 (at order k)) (e (fxshr w0 20)) (pt (fxand w0 1048575))
+             (tag (if (fx= pt 1048575) (d/nd-tag m e) pt))
+             (ok0 (and (or (fx= ft0 -3) (fx= tag ft0))
+                       (or (fx= fb0 0) (fx= (fxand (at order (fx+ k 1)) fb0) fb0))
+                       (or (fx= anc0 0) (fx= (fxand (at order (fx+ k 2)) anc0) anc0))))
+             (ok1 (and (or (fx= ft1 -3) (fx= tag ft1))
+                       (or (fx= fb1 0) (fx= (fxand (at order (fx+ k 1)) fb1) fb1))
+                       (or (fx= anc1 0) (fx= (fxand (at order (fx+ k 2)) anc1) anc1)))))
+        (cond
+          ((and (not ok0) (not ok1))
+           (scan2 cx m c0 ft0 fb0 anc0 c1 ft1 fb1 anc1 order (fx+ k 3) end3 all? acc steps))
+          ((fx> steps (default-budget)) (cons -1 acc))
+          (t (let* ((w0r (if ok0 (let ((ps (bc-parts c0))) (parts-match cx m (car ps) (cdr ps) (bc-combs c0) e -1 -1 steps)) (pk 1 steps)))
+                    (st1 (pk-steps w0r))
+                    (hit (fx= (pk-code w0r) 0))
+                    (w1r (if (or hit (not ok1)) (pk (if hit 0 1) st1)
+                           (let ((ps (bc-parts c1))) (parts-match cx m (car ps) (cdr ps) (bc-combs c1) e -1 -1 st1))))
+                    (st2 (pk-steps w1r)))
+               (cond ((fx> st2 (default-budget)) (cons -1 acc))
+                     ((not (fx= (pk-code w1r) 0))
+                      (scan2 cx m c0 ft0 fb0 anc0 c1 ft1 fb1 anc1 order (fx+ k 3) end3 all? acc st2))
+                     (all? (scan2 cx m c0 ft0 fb0 anc0 c1 ft1 fb1 anc1 order (fx+ k 3) end3 all? (cons e acc) st2))
+                     (t (list e)))))))))
+
+  ;; Specialized 3-branch tag/bloom prefilter check for scan3 (keeps scan3 body concise and <= 80 LOC).
+  (defmacro br-ok? (tag order k ft fb anc)
+    `(and (or (fx= ,ft -3) (fx= ,tag ,ft))
+          (or (fx= ,fb 0) (fx= (fxand (at ,order (fx+ ,k 1)) ,fb) ,fb))
+          (or (fx= ,anc 0) (fx= (fxand (at ,order (fx+ ,k 2)) ,anc) ,anc))))
+
+  ;; Specialized 3-branch selector-list scan hoisting all 3 prefilters out of the element loop (preserves 20-bit tag sentinel).
+  (def- scan3 ((cx Ctx) (m i64-vec) (c0 BC) (c1 BC) (c2 BC) (ft0 i64) (fb0 i64) (anc0 i64)
+               (ft1 i64) (fb1 i64) (anc1 i64) (ft2 i64) (fb2 i64) (anc2 i64)
+               (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
+    (if (fx>= k end3) acc
+      (let* ((w0 (at order k)) (e (fxshr w0 20)) (pt (fxand w0 1048575))
+             (tag (if (fx= pt 1048575) (d/nd-tag m e) pt))
+             (ok0 (br-ok? tag order k ft0 fb0 anc0))
+             (ok1 (br-ok? tag order k ft1 fb1 anc1))
+             (ok2 (br-ok? tag order k ft2 fb2 anc2)))
+        (cond
+          ((and (not ok0) (not ok1) (not ok2))
+           (scan3 cx m c0 c1 c2 ft0 fb0 anc0 ft1 fb1 anc1 ft2 fb2 anc2 order (fx+ k 3) end3 all? acc steps))
+          ((fx> steps (default-budget)) (cons -1 acc))
+          (t (let* ((r0 (if ok0 (let ((ps (bc-parts c0))) (parts-match cx m (car ps) (cdr ps) (bc-combs c0) e -1 -1 steps)) (pk 1 steps)))
+                    (r1 (if (or (fx= (pk-code r0) 0) (not ok1)) r0
+                          (let ((ps (bc-parts c1))) (parts-match cx m (car ps) (cdr ps) (bc-combs c1) e -1 -1 (pk-steps r0)))))
+                    (r2 (if (or (fx= (pk-code r1) 0) (not ok2)) r1
+                          (let ((ps (bc-parts c2))) (parts-match cx m (car ps) (cdr ps) (bc-combs c2) e -1 -1 (pk-steps r1)))))
+                    (st (pk-steps r2)))
+               (cond ((fx> st (default-budget)) (cons -1 acc))
+                     ((not (fx= (pk-code r2) 0))
+                      (scan3 cx m c0 c1 c2 ft0 fb0 anc0 ft1 fb1 anc1 ft2 fb2 anc2 order (fx+ k 3) end3 all? acc st))
+                     (all? (scan3 cx m c0 c1 c2 ft0 fb0 anc0 ft1 fb1 anc1 ft2 fb2 anc2 order (fx+ k 3) end3 all? (cons e acc) st))
+                     (t (list e)))))))))
+
   ;; Tests candidate elements order[k..end3) (stride 3) against a selector list using preloaded tag/bloom/anc.
   (def- scan ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (list i64)
     (cond
@@ -692,6 +760,15 @@
                            ((and (fx= ft -3) (not (fx= fb 0)))
                             (scan1-bloom cx m bp rest (bc-combs c) fb anc order k0 end3 all? nil 0))
                            (t (scan1 cx m bp rest (bc-combs c) ft pt hi? fb anc order k0 end3 all? nil 0)))))
+                      ((null (cdr (cdr live)))
+                       (let ((c0 (car live)) (c1 (cadr live)))
+                         (scan2 cx m c0 (bc-ftag c0) (bc-fbits c0) (bc-anc c0)
+                                c1 (bc-ftag c1) (bc-fbits c1) (bc-anc c1) order k0 end3 all? nil 0)))
+                      ((null (cdr (cdr (cdr live))))
+                       (let ((c0 (car live)) (c1 (cadr live)) (c2 (cadr (cdr live))))
+                         (scan3 cx m c0 c1 c2 (bc-ftag c0) (bc-fbits c0) (bc-anc c0)
+                                (bc-ftag c1) (bc-fbits c1) (bc-anc c1)
+                                (bc-ftag c2) (bc-fbits c2) (bc-anc c2) order k0 end3 all? nil 0)))
                       (t (scan cx m live order k0 end3 all? nil 0)))))
       (if (and (not (null acc)) (fx< (car acc) 0)) (res/Err "css: query exceeded its work budget") (res/Ok (reverse acc)))))
 

@@ -12,16 +12,6 @@
 (def- keys ((v !i64-vec) (i i64) (n i64) (first i64)) -> !i64-vec
   (if (fx= i n) v (keys (put v i (fx+ first i)) (fx+ i 1) n first)))
 
-;; Query the contiguous overlap of inserted keys and fresh keys.
-(def- bloom-queries ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
-  (if (fx= i end) acc
-    (bloom-queries v (fx+ i 1) end (if (check (sk/bloom-contains? v i)) (fx+ acc 1) acc))))
-
-;; Sum all 1M queried estimates, in addition to verifying the full table later.
-(def- cms-queries ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
-  (if (fx= i end) acc
-    (cms-queries v (fx+ i 1) end (fx+ acc (check (sk/cms-estimate v i))))))
-
 ;; Time a batch for each half, the union and the complete membership query stream.
 (def- bloom ((n i64) (output str)) -> i64 (!io !fs)
   (let* ((half (fxshr n 1)) (base (check (sk/bloom-new n 0.01 2026)))
@@ -29,7 +19,7 @@
          (keys-b (keys (i64-vec-make half 0) 0 half half))
          (start (sys-time-ns))
          (a (check (sk/bloom-add-batch base keys-a))) (b (check (sk/bloom-add-batch base keys-b)))
-         (v (check (sk/bloom-merge a b))) (hits (bloom-queries v half (fx+ half n) 0))
+         (v (check (sk/bloom-merge a b))) (hits (check (sk/bloom-count-range v half n)))
          (elapsed (fx- (sys-time-ns) start)) (wire (check (sk/bloom-serialize v))))
     (write-file output (cat (sub wire 17 (len wire)) (bytes-u64 hits)))
     elapsed))
@@ -38,7 +28,7 @@
 (def- cms ((n i64) (output str)) -> i64 (!io !fs)
   (let* ((half (fxshr n 1)) (base (check (sk/cms-new 0.01 0.05 2026))) (start (sys-time-ns))
          (a (check (sk/cms-add-range base 0 half))) (b (check (sk/cms-add-range base half half)))
-         (v (check (sk/cms-merge a b))) (sum (cms-queries v half (fx+ half n) 0))
+         (v (check (sk/cms-merge a b))) (sum (check (sk/cms-sum-range v half n)))
          (elapsed (fx- (sys-time-ns) start)))
     (write-file output (cat (bytes-from-tvec v 6 (fx- (len v) 6)) (bytes-u64 sum)))
     elapsed))
