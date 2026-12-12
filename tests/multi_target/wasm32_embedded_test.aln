@@ -90,18 +90,20 @@
        "let h = 0; for (let i = 0; i < 200; ++i) { boom = true; try { e.via_host(2n); } catch (x) { ++h; }\n"
        "  boom = false; e.alien_wasm_reset(); }\n"
        "out.push('host-throws=' + h, e.via_host(1n), calls.length);\n"
-       "let mt; try { mt = e.parity(1000000n); } catch (x) { mt = 'overflow'; }\n"
-       "out.push(e.deep(1000000n), e.parity(2001n), e.via_clo(100000n), 'mutual=' + mt, e.deep(10n));\n"
+       "let mt; try { const mv = e.parity(1000000n); mt = (mv === 0n && lastErr() === 'LispError: Stack overflow') ? 'ret:overflow' : String(mv); }\n"
+       "catch (x) { mt = (x instanceof RangeError) ? 'range-error' : ('trap:' + lastErr()); e.alien_wasm_reset(); }\n"
+       "out.push(e.deep(1000000n), e.parity(201n), e.via_clo(100000n), 'mutual=' + mt, e.deep(10n));\n"
        "console.log('pages=' + pages + ' ' + out.join(' '));\n"))
 
 ;; Expected host output after the page count: `fails` returns 0 when exceptions are caught, else traps; a host import
 ;; that throws propagates in both modes and alien_wasm_reset at top level recovers the suspended activation. Self and
 ;; closure tail loops run in constant stack in every mode; the million-deep mutual tail recursion completes only with
-;; return_call (tc), and otherwise overflows the host stack and the next call recovers.
+;; return_call (tc), and otherwise triggers Alien's shadow-stack Stack overflow (returning 0 under EH or trapping
+;; cleanly without EH, never an uncaught host RangeError) and the next call recovers.
 (def- emb-want ((eh bool) (tc bool)) -> str
   (cat "0 6765 2 1 0 10 44 220704 6.5 " (if eh "ret:0" "trap")
        " LispError: embedded-boom 55 21984 6.5 gc=true host-throws=200 11 2 3000000 0 5000250001 mutual="
-       (if tc "1" "overflow") " 30\n"))
+       (cond (tc "1") (eh "ret:overflow") (t "trap:LispError: Stack overflow")) " 30\n"))
 
 ;; ---------------------------------------------------------------------------
 ;; Binary decoder

@@ -927,7 +927,7 @@
       (let ((v (xa-be-x64-lv-get live-in-m tbid))) (if (null v) 0 v)))))
 
 ;; True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-(def- xa-be-x64-lv-tgt-fl-dead-p (lbl lbl-to-bid live-in-m)
+(def xa-be-x64-lv-tgt-fl-dead-p (lbl lbl-to-bid live-in-m)
   (let ((tin (xa-be-x64-lv-tgt-in lbl lbl-to-bid live-in-m)))
     (if (fx>= tin 0) (fx= (fxand tin 65536) 0) (not (xa-be-x64-peep-local-lbl-p lbl)))))
 
@@ -1236,7 +1236,8 @@
            (if (not (null ex))
              ex
              (let ((m (xa-be-x64-lv-find-cmov-pre r (cdr out) (cdr out-lives) 2 nil)))
-               (if (null m)
+               (if (or (null m)
+                       (and (equal (nth 1 (nth 2 m)) "e") (not (xa-be-x64-invertible-cc-p (nth 1 ins)))))
                  nil
                  (let* ((pre-ts (nth 0 m)) (post-ts (nth 1 m)) (cmov (nth 2 m))
                         (l-cmov (nth 3 m)) (tail-o (nth 4 m)) (tail-l (nth 5 m))
