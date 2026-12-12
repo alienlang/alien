@@ -219,7 +219,7 @@ func xaBeWasmDataConst(_ lbl: Any?, _ boxed: Any?, _ fx: Any?, _ mc: Any?, _ acc
                 return (xaObjWasmI64Const(payload, acc), mc)
             } else if (stringp(payload) || pairp(payload) || vecp(payload)) {
                 let rmap = mc["raw-lbls"]
-                let rkey = (rmap == nil ? nil : (fx["rt-p"] != nil ? "r:" : "u:") + String(lbl))
+                let rkey = (rmap == nil ? nil : ((fx["rt-p"] != nil ? "r:" : "u:")) + String(lbl))
                 let hit = (rkey == nil ? nil : rmap[rkey])
                 if hit != nil {
                     if hit.0 == payload {
@@ -941,7 +941,7 @@ func xaBeWasmNativeRetsP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
                     return (op == "br" || op == "jump" || op == "switch" || op == "trap" || op == "unreachable")
                 }
             }()) != nil &&
-            xaBeWasmNativeRetsP(blks, i + 1, n) != nil)
+            (xaBeWasmNativeRetsP(blks, i + 1, n)) != nil)
     }
 }
 
@@ -1001,7 +1001,7 @@ func xaBeWasmNativeToMv(_ vts: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 
 /// Bridge native results at legacy tail calls, closure thunks, and generated entry points.
 func xaBeWasmCallLegacy(_ info: Any?, _ acc: Any?) -> Any? {
-    if !(nth(4, info) != nil) {
+    if !((nth(4, info)) != nil) {
         return acc
     } else {
         let vts = xaBeWasmInfoRvts(info)
@@ -1015,7 +1015,7 @@ func xaBeWasmCallLegacy(_ info: Any?, _ acc: Any?) -> Any? {
 
 /// Actual Wasm result vector of a callable, including all fixed native results when enabled.
 func xaBeWasmInfoRvts(_ info: Any?) -> Any? {
-    if nth(4, info) != nil {
+    if (nth(4, info)) != nil {
         return xaBeWasmTysToVts(nth(2, info), nil)
     } else {
         return xaBeWasmResVts(nth(2, info))
@@ -1048,7 +1048,7 @@ func xaBeWasmInfoRvt(_ info: Any?) -> Any? {
 
 /// Fixed result count of a callable record (nil when var-results).
 func xaBeWasmInfoNres(_ info: Any?) -> Any? {
-    if nth(3, info) != nil {
+    if (nth(3, info)) != nil {
         return nil
     } else {
         return xaListLen(nth(2, info))
@@ -1067,7 +1067,7 @@ func xaBeWasmEmitCallCore(_ nm: Any?, _ cargs: Any?, _ fx: Any?, _ mc: Any?, _ a
     let info = xaBeWasmFnInfo(nm, mc)
     if info == nil {
         fatalError("unsupported on wasm32: call to unknown function " + String(nm))
-    } else if xaBeWasmVariadicP(nm, mc) != nil {
+    } else if (xaBeWasmVariadicP(nm, mc)) != nil {
         let r = xaBeWasmStage(cargs, 0, fx, mc, acc)
         let a1 = ({
             let __th_1 = r.0
@@ -1100,7 +1100,7 @@ func xaBeWasmEmitCall(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any
         let info0 = xaBeWasmFnInfo(nm, mc)
         let dsk = ({
             if (info0 != nil &&
-                !(nth(4, info0) != nil) &&
+                !((nth(4, info0)) != nil) &&
                 xaBeWasmInfoRvt(info0) != nil &&
                 pairp(ds) &&
                 ds.1 == nil) {
@@ -1114,7 +1114,7 @@ func xaBeWasmEmitCall(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any
         let a1 = ({
             if dsk != nil {
                 return xaObjWasmMem(55, 3, 8 * dsk, xaBeWasmConv(nth(2, cr), 126, nth(0, cr)))
-            } else if nth(4, info) != nil {
+            } else if (nth(4, info)) != nil {
                 let p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
                 return xaBeWasmNativePad(p.1, xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(p.0, fx, nth(0, cr)))
             } else {
@@ -1191,7 +1191,7 @@ func xaBeWasmEmitAlloc(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
     let slowIdx = nth(0, xaBeWasmFnInfo("rt_alloc_slow", mc))
     if (immP != nil &&
         xaAirVOpTag(opH) == "imm-i" &&
-        !(xaBeWasmAnyLocalValP(xs, fx) != nil) &&
+        !((xaBeWasmAnyLocalValP(xs, fx)) != nil) &&
         hdrInfo != nil) {
         let sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8)
         let r1 = xaBeWasmOp(opH, 126, nil, fx, mc, xaObjWasmI64Const(sz, xaBeWasmSlotPre(sk, fx, acc)))
@@ -1267,7 +1267,7 @@ func xaBeWasmEmitAllocFill(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc
     let opV = nth(2, args)
     let xs = xaBeWasmAcross(bi, ii, fx)
     let tb = fx["tb"]
-    let vfill = (xaAirVOpTag(opV) == "var" && xaBeWasmValP(xaAirVOpArg1(opV), fx["lvtbl"]) != nil)
+    let vfill = (xaAirVOpTag(opV) == "var" && (xaBeWasmValP(xaAirVOpArg1(opV), fx["lvtbl"])) != nil)
     let wbs = ((xaAirVOpTag(opH) == "imm-i" && (xaAirVOpArg1(opH) % 256) == 104) ? 16 : 8)
     let a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
     let r1 = xaBeWasmOp(opN, 126, nil, fx, mc, a1)
@@ -1903,7 +1903,7 @@ func xaBeWasmUnsupSysMsg(_ nm: Any?, _ wasi: Any?) -> Any? {
         nm == "ftruncate" ||
         nm == "fallocate" ||
         nm == "lseek") {
-        return "unsupported on " + (wasi != nil ? "wasm32-wasi" : "wasm32") + ": filesystem access (" + ({
+        return "unsupported on " + ((wasi != nil ? "wasm32-wasi" : "wasm32")) + ": filesystem access (" + ({
             if nm == "openat" {
                 return "open"
             } else if nm == "statx" {
@@ -2417,7 +2417,7 @@ func xaBeWasmLowerInst(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
         "l.rotr32"(xaBeWasmEmitRotr32(ins, fx, mc, acc)),
         "l.cycles"(xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1, nil), fx, mc, acc)),
         "l.cpu.has"((xaBeWasmSet(d0, 126, fx, xaObjWasmI64Const(0, acc)), mc)),
-        "l.fence"((xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)) != nil ? fatalError("unsupported on wasm32: native hardware I/O fence") : (acc, mc))),
+        "l.fence"(((xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))) != nil ? fatalError("unsupported on wasm32: native hardware I/O fence") : (acc, mc))),
         ("l.spin-hint"("l.icache.flush", "v.zeroupper"))((acc, mc)),
         "l.sys"(xaBeWasmEmitSys(ins, bi, ii, fx, mc, acc)),
         ("call"("call.u", "call.rt"))(xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc)),
@@ -2511,7 +2511,7 @@ func xaBeWasmEmitCallExt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: 
             } else if rvt == nil {
                 return xaBeWasmSet(xaAirVDstName(dsts.0), 126, fx, xaObjWasmI64Const(0, a1))
             } else if rvt == 127 {
-                return xaBeWasmSet(xaAirVDstName(dsts.0), 126, fx, ((nth(3, imp) != nil ? 172 : 173), a1))
+                return xaBeWasmSet(xaAirVDstName(dsts.0), 126, fx, (((nth(3, imp)) != nil ? 172 : 173), a1))
             } else {
                 return xaBeWasmSet(xaAirVDstName(dsts.0), rvt, fx, a1)
             }

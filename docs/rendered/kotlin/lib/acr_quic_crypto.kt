@@ -1549,8 +1549,8 @@ object AcrQuicCrypto {
     // constant time; crypto already rejects low-order points, this guards the combined value too).
     private fun hybridSsOk(ss: String): Boolean {
         return (ss.length == 64L &&
-            !(W.ctEq(sub(ss, 32L, 64L), W.zeros(32L)) != null) &&
-            !(W.ctEq(sub(ss, 0L, 32L), W.zeros(32L)) != null))
+            !((W.ctEq(sub(ss, 32L, 64L), W.zeros(32L))) != null) &&
+            !((W.ctEq(sub(ss, 0L, 32L), W.zeros(32L))) != null))
     }
 
     // Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
@@ -1574,7 +1574,7 @@ object AcrQuicCrypto {
         when {
             peer.length == 32L -> {
                 val ss = Tls.x25519Scalarmult(priv, peer)
-                if (W.ctEq(ss, W.zeros(32L)) != null) {
+                if ((W.ctEq(ss, W.zeros(32L))) != null) {
                     return Pair("", "")
                 } else {
                     return Pair(Tls.x25519Base(priv), ss)
@@ -1609,7 +1609,7 @@ object AcrQuicCrypto {
         when {
             peer.length == 32L -> {
                 val ss = Tls.x25519Scalarmult(priv, peer)
-                if (W.ctEq(ss, W.zeros(32L)) != null) {
+                if ((W.ctEq(ss, W.zeros(32L))) != null) {
                     return ""
                 } else {
                     return ss

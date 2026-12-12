@@ -975,7 +975,7 @@ private fun xafScanUqAndSkip(src: String, i: Long, n: Long, depth: Long, atHead:
                             true
                         }
                         (c == 33L && (end - p) > 1L) -> {
-                            !(xafCapSymP(stringDowncase(sub(src, p, end))) != null)
+                            !((xafCapSymP(stringDowncase(sub(src, p, end)))) != null)
                         }
                         (atHead && (end - p) == 6L && (c == 105L || c == 73L)) -> {
                             stringDowncase(sub(src, p, end)) == "import"
@@ -1042,7 +1042,7 @@ private fun xafStreamConfirmUq(src: String, p: Long, n: Long): String {
         !(st == "ok") -> {
             return "err"
         }
-        xafItemsHaveUqOrImpLoop(listOf(it), null) != null -> {
+        (xafItemsHaveUqOrImpLoop(listOf(it), null)) != null -> {
             return "yes"
         }
         else -> {
@@ -1225,7 +1225,7 @@ private fun xafStreamPrescan(src: String, i: Long, n: Long, decls: List<List<Any
             else -> {
                 val end = bytesScanAtom(src, p)
                 val nuq = (hasUq ||
-                    (c == 33L && (end - p) > 1L && !(xafCapSymP(stringDowncase(sub(src, p, end))) != null)))
+                    (c == 33L && (end - p) > 1L && !((xafCapSymP(stringDowncase(sub(src, p, end)))) != null)))
                 return xafStreamPrescan(src, end, n, decls, ldefs, nuq)
             }
         }
@@ -1292,7 +1292,7 @@ private fun xafFormatParsed(src: String, flags: List<Any?>, items: Any?, trail: 
     val initB0 = (emptyMap() + ("__xaf_src__" to src))
     val initB = if (hasUq != null) (initB0 + ("__xaf_uq_file__" to true)) else initB0
     val (b0, mmods, mexports) = xafCollectMacrosWithMods(items, initB)
-    if (vecGetOr(flags, 4L, null) != null) {
+    if ((vecGetOr(flags, 4L, null)) != null) {
         val fctx0 = xafBuildFoldCtxInit(items, null, null)
         val aconf = xafCollectAliasConflicts(items, mmods, emptyMap())
         val tim = xafCollectTraitImplDefs(items, emptyMap())
@@ -1327,7 +1327,7 @@ fun xafFormatChecked(src: String, flags: List<Any?>): Any? {
 // Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
 // by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
 private fun xafStabilizeOut(orig: String, cur: String, flags: List<Any?>, rem: Long): Any? {
-    if (rem <= 0L || vecGetOr(flags, 5L, null) != null) {
+    if (rem <= 0L || (vecGetOr(flags, 5L, null)) != null) {
         return Triple(true, !(orig == cur), cur)
     } else {
         val res = run {
@@ -1776,7 +1776,7 @@ private fun xafFormatSourceSmall(src: String, flags: List<Any?>): Any? {
 // falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
 fun xafFormatSource(src: String, flags: List<Any?>): Any? {
     val n = src.length
-    if (vecGetOr(flags, 4L, null) != null || n <= 4096L) {
+    if ((vecGetOr(flags, 4L, null)) != null || n <= 4096L) {
         return xafFormatSourceSmall(src, flags)
     } else {
         val sbEnd = xafShebangEnd(src)
@@ -1790,7 +1790,7 @@ fun xafFormatSource(src: String, flags: List<Any?>): Any? {
                 return xafFormatSourceSlow(src, flags)
             }
             else -> {
-                val hasUq = (hasUq0 != null || xafItemsHaveUqOrImpLoop(decls, null) != null)
+                val hasUq = (hasUq0 != null || (xafItemsHaveUqOrImpLoop(decls, null)) != null)
                 val initB00 = (emptyMap() + ("__xaf_src__" to src))
                 val initB0 = if (hasUq != null) (initB00 + ("__xaf_uq_file__" to true)) else initB00
                 val initB = if (ldefs.size > 0L) (initB0 + ("__xaf_ldef_set__" to ldefs)) else initB0
@@ -1809,7 +1809,7 @@ fun xafFormatSource(src: String, flags: List<Any?>): Any? {
 // Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 private fun xafFormatFlatten(src: String, flags: List<Any?>): Any? {
     val n = src.length
-    if (vecGetOr(flags, 4L, null) != null || n <= 4096L) {
+    if ((vecGetOr(flags, 4L, null)) != null || n <= 4096L) {
         return xafFormatFull(src, flags)
     } else {
         val sbEnd = xafShebangEnd(src)
@@ -1823,7 +1823,7 @@ private fun xafFormatFlatten(src: String, flags: List<Any?>): Any? {
                 return xafFormatFull(src, flags)
             }
             else -> {
-                val hasUq = (hasUq0 != null || xafItemsHaveUqOrImpLoop(decls, null) != null)
+                val hasUq = (hasUq0 != null || (xafItemsHaveUqOrImpLoop(decls, null)) != null)
                 val initB00 = (emptyMap() + ("__xaf_src__" to src))
                 val initB0 = if (hasUq != null) (initB00 + ("__xaf_uq_file__" to true)) else initB00
                 val initB = if (ldefs.size > 0L) (initB0 + ("__xaf_ldef_set__" to ldefs)) else initB0

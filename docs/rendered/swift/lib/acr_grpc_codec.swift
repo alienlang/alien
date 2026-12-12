@@ -140,7 +140,7 @@ enum AcrGrpcCodec {
             let b0 = byte(s, i)
             let b1 = (r > 1 ? byte(s, i + 1) : 0)
             let b2 = (r > 2 ? byte(s, i + 2) : 0)
-            let chunk = b64Char(b0 >> 2) + b64Char(((b0 & 3) << 4) | (b1 >> 4)) + (r > 1 ? b64Char(((b1 & 15) << 2) | (b2 >> 6)) : "=") + (r > 2 ? b64Char(b2 & 63) : "=")
+            let chunk = b64Char(b0 >> 2) + b64Char(((b0 & 3) << 4) | (b1 >> 4)) + ((r > 1 ? b64Char(((b1 & 15) << 2) | (b2 >> 6)) : "=")) + ((r > 2 ? b64Char(b2 & 63) : "="))
             return b64EncLoop(s, i + 3, n, (chunk, acc))
         }
     }

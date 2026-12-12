@@ -228,7 +228,7 @@ fun xaBeX64EmitPrologueOpts(fnLbl: Any?, aliases: Any?, noguardP: Any?, fr: Any?
     val kRoots = xaListLen(savedRoots)
     val rawSub = xaBeX64FrRawSub(fr)
     val totBytes = xaBeX64FrTotBytes(fr)
-    val sbP = (!(noguardP != null) && xaCmodSandboxP(nth(2L, st)) != null)
+    val sbP = (!(noguardP != null) && (xaCmodSandboxP(nth(2L, st))) != null)
     val _sbFchk = if (sbP != null && totBytes > 32768L) error("Sandbox frame size limit exceeded") else true
     val _gcFchk = if (countedP != null) xaFrameSlotsCheck(nTot) else 0L
     val st0 = xaBeX64EmitEntryAliases(aliases, xaBeX64Emit(listOf(0L, fnLbl), st))
@@ -382,7 +382,7 @@ fun xaBeX64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
         val simdP = rk == "simd"
         val vid0 = xaAirRaVmapGet(vmap, pname)
         val vid = if (vid0 == null) -1L else vid0
-        val liveP = (vid >= 0L && xaBeX64LiveVidP(liveM, vid) != null)
+        val liveP = (vid >= 0L && (xaBeX64LiveVidP(liveM, vid)) != null)
         val locRaw = if (!(liveP != null)) null else locMap[vid]
         val loc = if (locRaw != null && simdP != null && xaAirRaRawSlotP(locRaw) != null) listOf("simd-slot", nth(1L, locRaw)) else locRaw
         val targs = xaAirRaTgtArgs(target)
@@ -390,7 +390,7 @@ fun xaBeX64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
         when {
             fpOrSimd != null -> {
                 when {
-                    xaAirIntFpArgRegP(null, fidx) != null -> {
+                    (xaAirIntFpArgRegP(null, fidx)) != null -> {
                         return xaBeX64EntryParamSplit(
                             params.second,
                             gidx,
@@ -406,7 +406,7 @@ fun xaBeX64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
                     }
                     else -> {
                         val nextEidx = eidx + (if (simdP != null) 2L else 1L)
-                        if (!(xaBeX64ExtraArgSlotOkP(eidx, rk) != null)) {
+                        if (!((xaBeX64ExtraArgSlotOkP(eidx, rk)) != null)) {
                             error("x64 entry extra-args overflow at slot " + eidx.toString())
                         } else {
                             return xaBeX64EntryParamSplit(
@@ -440,7 +440,7 @@ fun xaBeX64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
                 )
             }
             else -> {
-                if (!(xaBeX64ExtraArgSlotOkP(eidx, "gpr") != null)) {
+                if (!((xaBeX64ExtraArgSlotOkP(eidx, "gpr")) != null)) {
                     error("x64 entry extra-args overflow at slot " + eidx.toString())
                 } else {
                     return xaBeX64EntryParamSplit(
@@ -481,7 +481,7 @@ fun xaBeX64LoadExtraParamsLoop(extras: Any?, fr: Any?, st: Any?): Any? {
         val it = extras.first
         val eidx = nth(0L, it)
         val rk = nth(1L, it)
-        val _chk = if (xaBeX64ExtraArgSlotOkP(eidx, rk) != null) null else error("x64 callee extra-args overflow at slot " + eidx.toString())
+        val _chk = if ((xaBeX64ExtraArgSlotOkP(eidx, rk)) != null) null else error("x64 callee extra-args overflow at slot " + eidx.toString())
         val xloc = xaBeX64ResolveLocTyped(nth(2L, it), rk == "simd", fr)
         val off = 512L + (8L * eidx)
         val st1 = run {
@@ -683,7 +683,7 @@ fun xaBeX64EmitAluGpr(rrOp: Any?, riOp: Any?, dstXloc: Any?, opA0: Any?, opB0: A
                     (riOp == 11L && ag >= 0L && !(rD == ag)) -> {
                         xaBeX64Emit(listOf(14L, rD, ag, imm), st)
                     }
-                    (riOp == 12L && ag >= 0L && !(rD == ag) && xaBeX64I32Fits(0L - imm) != null) -> {
+                    (riOp == 12L && ag >= 0L && !(rD == ag) && (xaBeX64I32Fits(0L - imm)) != null) -> {
                         xaBeX64Emit(listOf(14L, rD, ag, 0L - imm), st)
                     }
                     else -> {
@@ -1199,7 +1199,7 @@ fun xaBeX64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: An
     val u32P = (!(signedP != null) &&
         !(remP != null) &&
         wty == "i64" &&
-        xaBeX64AttrFlagP(attrs, "u32") != null)
+        (xaBeX64AttrFlagP(attrs, "u32")) != null)
     val st0 = run {
         val __th_1 = st
         val __th_2 = xaBeX64LoadOpGpr(opB, 11L, locMap, vmap, fr, null, dataMap, __th_1)
@@ -1491,8 +1491,8 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
             }
         }
         ((mty == "i8" || mty == "b1") &&
-            (xaBeX64SibRegsOkP(bg, og) != null || xaBeX64SibRegsOkP(og, bg) != null)) -> {
-            val swapBo = !(xaBeX64SibRegsOkP(bg, og) != null)
+            ((xaBeX64SibRegsOkP(bg, og)) != null || (xaBeX64SibRegsOkP(og, bg)) != null)) -> {
+            val swapBo = !((xaBeX64SibRegsOkP(bg, og)) != null)
             val sb = if (swapBo != null) og else bg
             val si = if (swapBo != null) bg else og
             val rd = if (dg >= 0L) dg else 11L
@@ -1519,8 +1519,8 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
             }
         }
         ((xaBeX64W64P(mty) != null || (zextP != null && (mty == "i16" || mty == "i32"))) &&
-            (xaBeX64SibRegsOkP(bg, og) != null || xaBeX64SibRegsOkP(og, bg) != null)) -> {
-            val swapBo = !(xaBeX64SibRegsOkP(bg, og) != null)
+            ((xaBeX64SibRegsOkP(bg, og)) != null || (xaBeX64SibRegsOkP(og, bg)) != null)) -> {
+            val swapBo = !((xaBeX64SibRegsOkP(bg, og)) != null)
             val rd = if (dg >= 0L) dg else 11L
             val opc = run {
                 when {
@@ -1837,8 +1837,8 @@ fun xaBeX64EmitStore(args: Any?, scP: Any?, locMap: Any?, vmap: Any?, fr: Any?, 
         }
         (!(scP != null) &&
             mty == "i8" &&
-            (xaBeX64SibRegsOkP(bg, og) != null || xaBeX64SibRegsOkP(og, bg) != null)) -> {
-            val swapBo = !(xaBeX64SibRegsOkP(bg, og) != null)
+            ((xaBeX64SibRegsOkP(bg, og)) != null || (xaBeX64SibRegsOkP(og, bg)) != null)) -> {
+            val swapBo = !((xaBeX64SibRegsOkP(bg, og)) != null)
             val sb = if (swapBo != null) og else bg
             val si = if (swapBo != null) bg else og
             if (vg >= 0L) {
@@ -1851,8 +1851,8 @@ fun xaBeX64EmitStore(args: Any?, scP: Any?, locMap: Any?, vmap: Any?, fr: Any?, 
         }
         (!(scP != null) &&
             xaBeX64W64P(mty) != null &&
-            (xaBeX64SibRegsOkP(bg, og) != null || xaBeX64SibRegsOkP(og, bg) != null)) -> {
-            val swapBo = !(xaBeX64SibRegsOkP(bg, og) != null)
+            ((xaBeX64SibRegsOkP(bg, og)) != null || (xaBeX64SibRegsOkP(og, bg)) != null)) -> {
+            val swapBo = !((xaBeX64SibRegsOkP(bg, og)) != null)
             val sb = if (swapBo != null) og else bg
             val si = if (swapBo != null) bg else og
             if (vg >= 0L) {

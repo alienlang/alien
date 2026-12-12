@@ -29,7 +29,7 @@ fun xalReadInput(path: String): Any? {
 // !caps: !fs-ro
 fun xalReadInputNotry(path: String): Any? {
     val st = sysStat(path)
-    if (st == null || nth(3L, st) != null) {
+    if (st == null || (nth(3L, st)) != null) {
         return null
     } else {
         return readFile(path)
@@ -251,7 +251,7 @@ fun xalReadMatchingSourceNotry(path: String, expected: String): Any? {
 // !caps: (!fs-ro !try)
 fun xalScanMatchingSourceWith(job: Any?, srcMap: Any?): Any? {
     val cached = if (srcMap != null) srcMap[job[0]] else null
-    val source = (cached != null || xalReadMatchingSource(job[1], job[4]) != null)
+    val source = (cached != null || (xalReadMatchingSource(job[1], job[4])) != null)
     if (source == null) {
         return null
     } else {
@@ -543,16 +543,16 @@ private fun xalCompileOneXaoMode(cmd: XalStrlist, outXao2: String, label: String
             return "Compiler produced empty .xao for " + label
         } else {
             val raw = readFile(tmpXao1)
-            if ((raw.length >= 92L && stringEqAt(raw, 0L, "XAO7") != null) || xalT18cXao8P(raw) != null) {
+            if ((raw.length >= 92L && (stringEqAt(raw, 0L, "XAO7")) != null) || xalT18cXao8P(raw) != null) {
                 xalDecodeXao2(raw)
-                if (sysRename(tmpXao1, outXao2) != null &&
-                    xalAtomicWriteTs(
+                if ((sysRename(tmpXao1, outXao2)) != null &&
+                    (xalAtomicWriteTs(
                         hmacSha256(key, xalMacMsg(outXao2, raw)),
                         xalMacPath(outXao2),
                         384L,
                         tag + "m",
                         ts
-                    ) != null) {
+                    )) != null) {
                     return null
                 } else {
                     sysUnlink(tmpXao1)
@@ -565,7 +565,7 @@ private fun xalCompileOneXaoMode(cmd: XalStrlist, outXao2: String, label: String
                     return "Failed parsing XAO1 for " + label + ": " + perr
                 } else {
                     val x2 = xalEncodeXao2(obj)
-                    if (xalAtomicWriteAuthTs(key, x2, outXao2, 420L, tag, ts) != null) {
+                    if ((xalAtomicWriteAuthTs(key, x2, outXao2, 420L, tag, ts)) != null) {
                         return null
                     } else {
                         return "Failed writing XAO2 for " + label
@@ -661,7 +661,7 @@ fun xalExecIfaceJobNt(job: List<Any?>, ts: String): Any? {
                     perr != null -> {
                         return "Compiler produced malformed interface for " + origPath + ": " + perr
                     }
-                    xalAtomicWriteAuthTs(job[7], txt, out, 420L, "xif" + idx.toString(), ts) != null -> {
+                    (xalAtomicWriteAuthTs(job[7], txt, out, 420L, "xif" + idx.toString(), ts)) != null -> {
                         return null
                     }
                     else -> {
@@ -750,7 +750,7 @@ fun xalExecMexpJobNt(job: List<Any?>, ts: String): Any? {
                         (xalParseXmeMeta(txt) == null || !(tryParseLisp(txt)[0] == "ok")) -> {
                             return "Compiler produced malformed macro expansion for " + srcPath
                         }
-                        xalAtomicWriteAuthTs(secret, txt, out, 420L, "xme" + idx.toString(), ts) != null -> {
+                        (xalAtomicWriteAuthTs(secret, txt, out, 420L, "xme" + idx.toString(), ts)) != null -> {
                             return null
                         }
                         else -> {
@@ -1311,7 +1311,7 @@ private fun xalValidPlanPathP(p: String, cacheDir: String): Boolean {
         else -> {
             val start = if (byte(cacheDir, cn - 1L) == 47L) cn else cn + 1L
             return (start < pn &&
-                stringEqAt(p, 0L, cacheDir) != null &&
+                (stringEqAt(p, 0L, cacheDir)) != null &&
                 byte(p, start - 1L) == 47L &&
                 bytesFindByte(p, start, 47L) < 0L &&
                 !(xalBadPlanSegmentP(p, start, pn)))
@@ -1366,10 +1366,10 @@ private fun xalPlanPaths(buf: String, mkey: String, cacheDir: String, workers: L
         buf.length < 76L -> {
             error("Truncated _plan_v2.bin header")
         }
-        !(stringEqAt(buf, 0L, "XPL2") != null) -> {
+        !((stringEqAt(buf, 0L, "XPL2")) != null) -> {
             error("Invalid _plan_v2.bin header")
         }
-        !(stringEqAt(buf, 4L, mkey) != null) -> {
+        !((stringEqAt(buf, 4L, mkey)) != null) -> {
             return listOf(null, null, null, null)
         }
         else -> {
@@ -2073,12 +2073,12 @@ fun xalXifValidMetaP(m: String): Boolean {
         val fs = r[1]
         return (pairp(fs) &&
             fs.second == null &&
-            run {
+            (run {
                 val f = fs.first
                 (pairp(f) &&
                     xalXifProperListP(f) &&
                     symbolp(f.first) &&
-                    run {
+                    (run {
                         val h = stringDowncase(f.first.toString())
                         when {
                             h == "__xa_struct_meta" -> {
@@ -2146,15 +2146,15 @@ fun xalXifValidMetaP(m: String): Boolean {
                                     (xalListLen(f) == 4L || (xalXifProperListP(nth(4L, f)) && xalXifImplConstraintsP(nth(4L, f)))))
                             }
                             h == "__xa_tgen_meta" -> {
-                                (stringEqAt(m, 0L, "(__xa_tgen_meta ") != null && xalTgenValidP(f) != null)
+                                ((stringEqAt(m, 0L, "(__xa_tgen_meta ")) != null && xalTgenValidP(f) != null)
                             }
                             h == "__xa_tgen_retry" -> {
                                 (m == "(__xa_tgen_retry)" && xalListLen(f) == 1L)
                             }
                             h == "__xa_tgen_none" -> {
-                                (stringEqAt(m, 0L, "(__xa_tgen_none ") != null &&
+                                ((stringEqAt(m, 0L, "(__xa_tgen_none ")) != null &&
                                     xalListLen(f) == 3L &&
-                                    xalTgenNameP(nth(1L, f)) != null &&
+                                    (xalTgenNameP(nth(1L, f))) != null &&
                                     stringp(nth(2L, f)) &&
                                     (nth(2L, f)).size > 0L)
                             }
@@ -2170,10 +2170,10 @@ fun xalXifValidMetaP(m: String): Boolean {
                                     xalXifStrListP(nth(4L, f)) &&
                                     xalXifStrListP(nth(5L, f)))
                             }
-                            xalT15MemberP(
+                            (xalT15MemberP(
                                 h,
                                 listOf("__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta")
-                            ) != null -> {
+                            )) != null -> {
                                 xalXifValidMeta2P(h, m, f)
                             }
                             xalXuHeadP(h) != null -> {
@@ -2186,8 +2186,8 @@ fun xalXifValidMetaP(m: String): Boolean {
                                 null
                             }
                         }
-                    } != null)
-            } != null)
+                    }) != null)
+            }) != null)
     }
 }
 
@@ -2426,7 +2426,7 @@ private fun xalXifRefMarkP(m: Any?): Boolean {
         symbolp(m.first) &&
         pairp(m.second) &&
         xalXifMarkCleanP(listOf(m), 0L) &&
-        run {
+        (run {
             val h = stringDowncase(m.first.toString())
             when {
                 h == "refine" -> {
@@ -2441,7 +2441,7 @@ private fun xalXifRefMarkP(m: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
@@ -2483,7 +2483,7 @@ fun xalXifValidStubArP(name: String, ar: Long, stub: String): Boolean {
         val fs = r[1]
         return (pairp(fs) &&
             fs.second == null &&
-            run {
+            (run {
                 val f = fs.first
                 (pairp(f) &&
                     xalXifProperListP(f) &&
@@ -2498,7 +2498,7 @@ fun xalXifValidStubArP(name: String, ar: Long, stub: String): Boolean {
                     xalXifProperListP(nth(2L, f)) &&
                     xalXifRecordsOkP(xalXifStubParamTypes(nth(2L, f), listOf(f.second.second.second)), 0L) &&
                     (ar < 0L || xalXifParamCount(nth(2L, f), 0L) == ar) &&
-                    run {
+                    (run {
                         val hdr = nth(1L, f)
                         when {
                             (symbolp(hdr) && hdr != null) -> {
@@ -2515,8 +2515,8 @@ fun xalXifValidStubArP(name: String, ar: Long, stub: String): Boolean {
                                 null
                             }
                         }
-                    } != null)
-            } != null)
+                    }) != null)
+            }) != null)
     }
 }
 
@@ -2535,7 +2535,7 @@ fun xalXifRecordsOkP(stk: Any?, n: Long): Boolean {
             return xalXifRecordsOkP(stk.second, n + 1L)
         }
         xalXifRecHeadP(stk.first.first) -> {
-            return (xalXifRecItemsOkP(stk.first.second, null) != null &&
+            return ((xalXifRecItemsOkP(stk.first.second, null)) != null &&
                 xalT21RecFieldsOkP(stk.first.second) != null &&
                 xalXifRecordsOkP(xalXifRecPushTypes(stk.first.second, stk.second), n + 1L))
         }

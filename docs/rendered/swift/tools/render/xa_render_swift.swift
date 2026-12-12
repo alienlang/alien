@@ -77,7 +77,7 @@ private func xarSkSanitizeBlkLoop(_ s: String, _ i: Int64, _ n: Int64, _ seg: In
                 return ((cc == 42 && d == 47) || (cc == 47 && d == 42))
             }())) {
             return xarSkSanitizeBlkLoop(s, i + 1, n, i + 1, (" ", xarCgeFlush(s, seg, i + 1, acc)))
-        } else if xarCoreMLsPsP(s, i, n, cc) != nil {
+        } else if (xarCoreMLsPsP(s, i, n, cc)) != nil {
             return xarSkSanitizeBlkLoop(s, i + 3, n, i + 3, (" ", xarCgeFlush(s, seg, i, acc)))
         } else if cc >= 128 {
             let bk = xarCppBidiLen(s, i, n)
@@ -106,9 +106,9 @@ func xarSkSanitizeBlkCmt(_ s: String) -> String {
 private func xarSkSkipBlkCmt(_ s: String, _ i: Int64, _ n: Int64, _ cdepth: Int64) -> Int64 {
     if (cdepth <= 0 || i >= n) {
         return i
-    } else if ((i + 2) <= n && stringEqAt(s, i, "/*") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "/*")) != nil) {
         return xarSkSkipBlkCmt(s, i + 2, n, cdepth + 1)
-    } else if ((i + 2) <= n && stringEqAt(s, i, "*/") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "*/")) != nil) {
         return xarSkSkipBlkCmt(s, i + 2, n, cdepth - 1)
     } else {
         return xarSkSkipBlkCmt(s, i + 1, n, cdepth)
@@ -120,11 +120,11 @@ private func xarSkSkipBlkCmt(_ s: String, _ i: Int64, _ n: Int64, _ cdepth: Int6
 private func xarSkTopCmt(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64) -> Int64 {
     if i >= n {
         return -1
-    } else if (depth == 0 && (i + 4) <= n && stringEqAt(s, i, " /* ") != nil) {
+    } else if (depth == 0 && (i + 4) <= n && (stringEqAt(s, i, " /* ")) != nil) {
         return i
-    } else if ((i + 2) <= n && stringEqAt(s, i, "/*") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "/*")) != nil) {
         return xarSkTopCmt(s, xarSkSkipBlkCmt(s, i + 2, n, 1), n, depth)
-    } else if ((i + 2) <= n && stringEqAt(s, i, "->") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "->")) != nil) {
         return xarSkTopCmt(s, i + 2, n, depth)
     } else if ({
         let c = s[i]
@@ -145,9 +145,9 @@ private func xarSkTopCmt(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64) ->
 private func xarSkTopArrowP(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64) -> Bool {
     if i >= n {
         return nil
-    } else if ((i + 2) <= n && stringEqAt(s, i, "/*") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "/*")) != nil) {
         return xarSkTopArrowP(s, xarSkSkipBlkCmt(s, i + 2, n, 1), n, depth)
-    } else if ((i + 2) <= n && stringEqAt(s, i, "->") != nil) {
+    } else if ((i + 2) <= n && (stringEqAt(s, i, "->")) != nil) {
         if depth == 0 {
             return true
         } else {
@@ -297,7 +297,7 @@ func xarSwKwMap() -> [AnyHashable: Any] {
 
 /// Ensure a Swift identifier is non-empty, not underscore-only, does not start with a digit, and backtick-escapes keywords.
 private func xarSwFixHead(_ s: String, _ kw: Any?) -> String {
-    let s1 = ((Int64(s.count) == 0 || xarGoAllUnderP(s, 0, Int64(s.count)) != nil) ? "v_" : s)
+    let s1 = ((Int64(s.count) == 0 || (xarGoAllUnderP(s, 0, Int64(s.count))) != nil) ? "v_" : s)
     let c0 = s1[0]
     let s2 = ((c0 >= 48 && c0 <= 57) ? "_" + s1 : s1)
     if (kw.index(forKey: s2) != nil) {
@@ -328,7 +328,7 @@ private func xarSwSanitizeIdentBase(_ raw: String, _ kw: Any?) -> String {
     } else {
         let n = Int64(raw.count)
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0, 47) < 0) ? -1 : xarLastSlashLoop(raw, 0, n, -1))
-        if (sl > 0 && (sl + 1) < n && xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil) {
+        if (sl > 0 && (sl + 1) < n && (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil) {
             let pfx = sub(raw, 0, sl)
             let mem = sub(raw, sl + 1, n)
             return xarSwModNs(stringDowncase(pfx), kw) + "." + xarSwSanitizeIdent(mem, kw)
@@ -584,8 +584,8 @@ func xarSwLookupPascal(_ raw: String, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> 
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/") ? -1 : xarLastSlashLoop(raw, 0, n, -1))
         if (sl > 0 &&
             (sl + 1) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil &&
-            !(xarTopTypeP(raw, stbl) != nil)) {
+            (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil &&
+            !((xarTopTypeP(raw, stbl)) != nil)) {
             let pfx = sub(raw, 0, sl)
             let mem_2 = sub(raw, sl + 1, n)
             let hit = (stbl == nil ? nil : stbl["__pascal_" + stringDowncase(raw)])
@@ -665,19 +665,19 @@ private func xarSwRenderAtomType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl: An
         } else {
             return xarSwPascalIdent(nm, kw)
         }
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "Int64"
     } else if nm == "int" {
         return "Int"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "Double"
     } else if nm == "f32" {
         return "Float"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "Bool"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "String"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "String"
     } else if nm == "f64-vec" {
         return "[Double]"
@@ -751,7 +751,7 @@ private func xarSwRenderCompoundType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl
         } else {
             return "(" + stringJoin(ts, ", ") + ")"
         }
-    } else if xarStrEq2(hn, "fn", "function") != nil {
+    } else if (xarStrEq2(hn, "fn", "function")) != nil {
         let ps = ((pairp(args) && xarProperListP(args.0) != nil) ? xarSwRenderTypeList(args.0, kw, env, stbl, tpset, nil) : nil)
         let rt = ((pairp(args) && pairp(args.1)) ? xarSwRenderTypeTp(cadr(args), kw, env, stbl, tpset) : "Any")
         return "(" + stringJoin(ps, ", ") + ") -> " + rt
@@ -775,7 +775,7 @@ private func xarSwRenderCompoundType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl
         } else {
             return "Any?"
         }
-    } else if xarStrEq2(hn, "pid", "future") != nil {
+    } else if (xarStrEq2(hn, "pid", "future")) != nil {
         if pairp(args) {
             let inner = xarSkSanitizeBlkCmt(xarStripBlkCmts(xarSwRenderTypeTp(args.0, kw, env, stbl, tpset)))
             return "Any /* " + hn + "<" + inner + "> */"
@@ -801,11 +801,11 @@ func xarSwRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
         return xarT15RenderRecord(ty, "swift", kw, env, stbl, effTp)
     } else if xarT18bDynTypeP(ty) != nil {
         return xarT18bRenderDynType(ty, "swift", kw, env, stbl, effTp)
-    } else if xarT15ProjectionTrait(ty, stbl) != nil {
+    } else if (xarT15ProjectionTrait(ty, stbl)) != nil {
         return xarT15SwRenderProjection(ty, kw, env, stbl, effTp)
     } else if xarT12SymLitP(ty) != nil {
         return "String" + xarSkSymCmt([xarT12SymLitName(ty)])
-    } else if xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != nil {
+    } else if (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != nil {
         return xarSwRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */"
     } else if symbolp(ty) {
         return xarSwRenderAtomType(ty, kw, env, stbl, effTp)
@@ -898,9 +898,10 @@ func xarSwWrapRecv(_ s: String) -> String {
         return "nil"
     } else {
         let c0 = s[0]
-        let c1 = s[n - 1]
         if (c0 == 45 ||
-            (xarStrContainsP(s, " ") != nil && !(c0 == 40 && c1 == 41) && !(c0 == 91 && c1 == 93))) {
+            ((xarStrContainsP(s, " ")) != nil &&
+                !((xarBalancedWrapP(s, 40, 41)) != nil) &&
+                !((xarBalancedWrapP(s, 91, 93)) != nil))) {
             return "(" + s + ")"
         } else {
             return s
@@ -930,7 +931,7 @@ private func xarSwRenderCondList(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ acc: A
 
 /// Check whether an expression statically produces a Swift `Bool` (so conditions avoid bogus `!= nil`).
 func xarSwBoolExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
-    if xarStaticBoolP(expr, env) != nil {
+    if (xarStaticBoolP(expr, env)) != nil {
         return true
     } else if symbolp(expr) {
         return (stbl != nil &&
@@ -943,14 +944,14 @@ func xarSwBoolExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
         let args = expr.1
         if (hn == "__xar_t15_call" && pairp(args)) {
             let rt = nth(5, args.0)
-            return (symbolp(rt) && xarStrEq2(stringDowncase(String(rt)), "bool", "boolean") != nil)
-        } else if (xarStrEq2(hn, "has", "map-has") != nil && xarProperListLen(args) == 2) {
+            return (symbolp(rt) && (xarStrEq2(stringDowncase(String(rt)), "bool", "boolean")) != nil)
+        } else if ((xarStrEq2(hn, "has", "map-has")) != nil && xarProperListLen(args) == 2) {
             return true
         } else if (hn == "progn" || hn == "with-arena") {
             return (pairp(args) && xarSwBoolExprP(xarListLast(args), env, stbl))
         } else if ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.1)) {
             return xarSwBoolExprP(xarListLast(args.1), env, stbl)
-        } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
+        } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
             return xarSwBoolExprP(xarListLast(cddr(args)), env, stbl)
         } else if (hn == "if" && xarProperListLen(args) >= 3) {
             return (xarSwBoolExprP(cadr(args), env, stbl) && xarSwBoolExprP(cddr(args).0, env, stbl))
@@ -985,7 +986,7 @@ func xarSwRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
         } else {
             return "!" + xarSwWrapRecv(xarSwRenderCond(inner, env, stbl))
         }
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n >= 2) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n >= 2) {
         return xarFmtBinChain(
             xarSwRenderCondList(args, env, stbl, nil),
             (hn == "and" ? "&&" : "||"),
@@ -997,7 +998,7 @@ func xarSwRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
         if xarSwBoolExprP(expr, env, stbl) {
             return s
         } else {
-            return s + " != nil"
+            return xarSwWrapRecv(s) + " != nil"
         }
     }
 }
@@ -1060,7 +1061,7 @@ private func xarSwRenderInfixArg(_ arg: Any?, _ env: Any?, _ stbl: Any?) -> Stri
         symbolp(arg.0) &&
         ({
             let h = String(arg.0)
-            return (xarSwInfixOp(h) != nil || xarStrEq2(h, "and", "or") != nil || h == "if" || h == "null")
+            return (xarSwInfixOp(h) != nil || (xarStrEq2(h, "and", "or")) != nil || h == "if" || h == "null")
         }()) != nil) {
         return "(" + s + ")"
     } else {
@@ -1315,10 +1316,10 @@ private func xarSwRenderLambdaExpr(_ params: Any?, _ rest: Any?, _ env: Any?, _ 
                 return "{ " + hdr + " " + es + " }"
             }
         } else {
-            return "{" + (Int64(hdr.count) == 0 ? "" : " " + hdr) + "\n" + xarSwRenderStmts(b1, "ret", 1, env2, stbl, nil) + "}"
+            return "{" + ((Int64(hdr.count) == 0 ? "" : " " + hdr)) + "\n" + xarSwRenderStmts(b1, "ret", 1, env2, stbl, nil) + "}"
         }
     } else {
-        return "{" + (Int64(hdr.count) == 0 ? "" : " " + hdr) + "\n" + xarSwRenderStmts(b1, "ret", 1, env2, stbl, nil) + "}"
+        return "{" + ((Int64(hdr.count) == 0 ? "" : " " + hdr)) + "\n" + xarSwRenderStmts(b1, "ret", 1, env2, stbl, nil) + "}"
     }
 }
 
@@ -1336,7 +1337,7 @@ private func xarSwFmtClosureParams(_ pnames: Any?, _ ptypes: Any?, _ acc: Any?) 
 
 /// Render Swift collection, string, and conversion builtin expressions, returning nil if unhandled.
 private func xarSwRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarStrEq2(hn, "and", "or") != nil {
+    if (xarStrEq2(hn, "and", "or")) != nil {
         if n == 0 {
             if hn == "and" {
                 return "true"
@@ -1358,13 +1359,12 @@ private func xarSwRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env
     } else if (hn == "null" && n == 1) {
         return xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + " == nil"
     } else if (hn == "string-append" || hn == "cat" || hn == "str-cat") {
-        let vals = xarSwRenderExprList(args, env, stbl, nil)
-        if vals == nil {
+        if args == nil {
             return "\"\""
-        } else if vals.1 == nil {
-            return vals.0
+        } else if args.1 == nil {
+            return xarSwRenderExpr(args.0, env, stbl)
         } else {
-            return stringJoin(vals, " + ")
+            return stringJoin(xarSwRenderInfixArgs(args, env, stbl, nil), " + ")
         }
     } else if ((hn == "str" || hn == "int->str" || hn == "number-to-string") && n == 1) {
         return "String(" + xarSwRenderExpr(args.0, env, stbl) + ")"
@@ -1398,18 +1398,18 @@ private func xarSwRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env
         n == 2) {
         return xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]"
     } else if ((hn == "map-get" || hn == "get") && n == 2) {
-        return (xarT15SwRecordGet(args.0, cadr(args), env, stbl) != nil ||
-            xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]" != nil)
+        return ((xarT15SwRecordGet(args.0, cadr(args), env, stbl)) != nil ||
+            (xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + "]") != nil)
     } else if ((hn == "map-get-or" || hn == "get-or") && n == 3) {
-        return (xarT15SwRecordGetOr(args.0, cadr(args), cddr(args).0, env, stbl) != nil ||
-            xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + ", default: " + xarSwRenderExpr(cddr(args).0, env, stbl) + "]" != nil)
-    } else if (xarStrEq2(hn, "has", "map-has") != nil && n == 2) {
+        return ((xarT15SwRecordGetOr(args.0, cadr(args), cddr(args).0, env, stbl)) != nil ||
+            (xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + "[" + xarSwRenderExpr(cadr(args), env, stbl) + ", default: " + xarSwRenderExpr(cddr(args).0, env, stbl) + "]") != nil)
+    } else if ((xarStrEq2(hn, "has", "map-has")) != nil && n == 2) {
         return "(" + xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + ".index(forKey: " + xarSwRenderExpr(cadr(args), env, stbl) + ") != nil)"
-    } else if (xarStrEq2(hn, "put", "map-put") != nil && n == 3) {
+    } else if ((xarStrEq2(hn, "put", "map-put")) != nil && n == 3) {
         let v0 = xarSwRenderExpr(cddr(args).0, env, stbl)
         let v = (v0 == "nil" ? "Optional<Any>.none as Any" : v0)
         return xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + ".merging([" + xarSwRenderExpr(cadr(args), env, stbl) + ": " + v + "]) { _, new in new }"
-    } else if (xarStrEq2(hn, "del", "map-del") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "del", "map-del")) != nil && n == 2) {
         return xarSwWrapRecv(xarSwRenderExpr(args.0, env, stbl)) + ".filter { $0.key != " + xarSwRenderExpr(cadr(args), env, stbl) + " }"
     } else if (hn == "map-fold" && n == 3) {
         let (fnNm, e1) = xarSwEnvAlloc("mf_fn", env)
@@ -1481,7 +1481,7 @@ private func xarSwRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
     } else if hn == "catch-return" {
         return "alCatchReturn({\n" + xarSwRenderStmts((args == nil ? [nil] : args), "ret", 1, env, stbl, nil) + "})"
     } else if hn == "return-val" {
-        return "alReturnVal(" + (args == nil ? "nil" : xarSwRenderExpr(args.0, env, stbl)) + ")"
+        return "alReturnVal(" + ((args == nil ? "nil" : xarSwRenderExpr(args.0, env, stbl))) + ")"
     } else if hn == "->>" {
         return xarSwRenderExpr(xarDesugarThread(args, env), env, stbl)
     } else if xarSwInfixOp(hn) != nil {
@@ -1490,9 +1490,9 @@ private func xarSwRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
         let c = xarSwRenderCond(args.0, env, stbl)
         let th = xarSwRenderExpr(cadr(args), env, stbl)
         let el = (n >= 3 ? xarSwRenderExpr(cddr(args).0, env, stbl) : "nil")
-        if (xarStrContainsP(c, "\n") != nil ||
-            xarStrContainsP(th, "\n") != nil ||
-            xarStrContainsP(el, "\n") != nil) {
+        if ((xarStrContainsP(c, "\n")) != nil ||
+            (xarStrContainsP(th, "\n")) != nil ||
+            (xarStrContainsP(el, "\n")) != nil) {
             return xarSwRenderIife(expr, env, stbl)
         } else {
             return "(" + c + " ? " + th + " : " + el + ")"
@@ -1535,7 +1535,7 @@ private func xarSwRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
         let std = xarSwRenderStdBuiltin(hn, args, n, env, stbl)
         if std != nil {
             return std
-        } else if xarT21aCallP(hn, env, stbl) != nil {
+        } else if (xarT21aCallP(hn, env, stbl)) != nil {
             return xarT21aSwCall(hn, args, env, stbl)
         } else {
             let sa = xarSwTryStructOrAdtCall(hn, args, n, env, stbl)

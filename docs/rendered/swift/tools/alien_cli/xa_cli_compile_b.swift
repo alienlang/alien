@@ -156,7 +156,7 @@ private func xacMcOptsAllowedLoop(_ opts: XacOpts, _ ks: XacStrlist, _ hashed: X
         let k = ks.0
         if opts[k] == nil {
             return xacMcOptsAllowedLoop(opts, ks.1, hashed, driver)
-        } else if (xacStrListContainsP(hashed, k) != nil || xacStrListContainsP(driver, k) != nil) {
+        } else if ((xacStrListContainsP(hashed, k)) != nil || (xacStrListContainsP(driver, k)) != nil) {
             return xacMcOptsAllowedLoop(opts, ks.1, hashed, driver)
         } else {
             return nil
@@ -287,7 +287,7 @@ private func xacMcArtWrite(_ dir: String, _ path: String, _ key: String, _ paylo
         let hdr = "ALNMC3\n" + csum + "\n" + String(Int64(payload.count)) + "\n"
         let body = bytesConcat([hdr, payload])
         let tmp = xacPathJoin(dir, ".tmp." + id + ".mc3")
-        let wr = xaTry({ (bytesWriteFile(body, tmp, 384) != nil && sysRename(tmp, path) != nil) })
+        let wr = xaTry({ ((bytesWriteFile(body, tmp, 384)) != nil && (sysRename(tmp, path)) != nil) })
         if (wr[0] == "ok" && wr[1] != nil) {
             return xacMcPruneDir(dir, path)
         } else {
@@ -308,7 +308,11 @@ private func xacMcPublishHit(_ opts: XacOpts, _ artHit: String, _ bpair: Any, _ 
     let uuid = (xacStagingDirSafeForFileP(pdir) != nil ? xacReadProcUuid() : nil)
     let fastTmp = (uuid != nil ? xacPathJoin(pdir, ".alien-out." + uuid) : nil)
     if (stringp(fastTmp) && xacTryLstat(fastTmp) == nil) {
-        let wr = xaTry({ (bytesWriteFile(artHit, fastTmp, mode) != nil && sysRename(fastTmp, outP) != nil) })
+        let wr = xaTry(
+            {
+                return ((bytesWriteFile(artHit, fastTmp, mode)) != nil && (sysRename(fastTmp, outP)) != nil)
+            }
+        )
         let ok = (wr[0] == "ok" && wr[1] != nil)
         let _ul = (ok != nil ? nil : xaTry({ sysUnlink(fastTmp) }))
         let _cb = xacCleanupBundle(bpair)
@@ -329,7 +333,7 @@ private func xacMcPublishHit(_ opts: XacOpts, _ artHit: String, _ bpair: Any, _ 
             tmpDir(xacBuildStagingDir(outP))(),
             ({
                 let staged = xacPathJoin(tmpDir, "out.bin")
-                let wr = xaTry({ (bytesWriteFile(artHit, staged, mode) != nil && sysRename(staged, outP) != nil) })
+                let wr = xaTry({ ((bytesWriteFile(artHit, staged, mode)) != nil && (sysRename(staged, outP)) != nil) })
                 let _rm = xacRmTempDir(tmpDir)
                 let _cb = xacCleanupBundle(bpair)
                 if (wr[0] == "ok" && wr[1] != nil) {
@@ -774,7 +778,7 @@ func xacTopDefName(_ f: Any) -> Any {
     if (pairp(f) &&
         symbolp(f.0) &&
         pairp(f.1) &&
-        xacStrListContainsP(["def", "defun", "def-", "defun-local"], String(f.0)) != nil) {
+        (xacStrListContainsP(["def", "defun", "def-", "defun-local"], String(f.0))) != nil) {
         let nm = nth(1, f)
         if symbolp(nm) {
             return String(nm)
@@ -866,7 +870,7 @@ func xacValidateOutPath(_ opts: XacOpts, _ flag: String, _ outP: Any, _ compiler
             return flag + " aliases a compiler input"
         } else if ({
             let st = xacTryStat(outP)
-            return (st != nil && nth(3, st) != nil)
+            return (st != nil && (nth(3, st)) != nil)
         }()) != nil {
             return flag + " path is a directory: " + outP
         } else {
@@ -1052,7 +1056,7 @@ private func xacEvalRpc(_ opts: XacOpts, _ compiler: String, _ req: String) -> X
             let idr = xacUxRpc(sock, "(identity)", "7s", "7000")
             if idr.0 == nil {
                 return idr
-            } else if xacDaemonIdentityMatchesP(idr, endpoint.1) != nil {
+            } else if (xacDaemonIdentityMatchesP(idr, endpoint.1)) != nil {
                 return xacUxRpc(sock, req, "7s", "7000")
             } else {
                 return (nil, "the daemon runs a different compiler build (restart it: --daemon-stop, then --daemon-start)")
@@ -1135,7 +1139,7 @@ func xacDoEvalFast(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
                         ),
                         (compiler(xacResolveCompiler(opts, selfDir)))(rep(xacEvalRpc(opts, compiler, req))),
                         ({
-                            if xacStartsWithP(rep, "OK ") != nil {
+                            if (xacStartsWithP(rep, "OK ")) != nil {
                                 let valS = sub(rep, 3, Int64(rep.count))
                                 let ms = xacFormatMs(sysTimeNs() - t0)
                                 if opts["json"] != nil {
@@ -1154,7 +1158,7 @@ func xacDoEvalFast(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
                                     print(valS)
                                 }
                                 return 0
-                            } else if xacStartsWithP(rep, "ERR ") != nil {
+                            } else if (xacStartsWithP(rep, "ERR ")) != nil {
                                 let emsg = sub(rep, 4, Int64(rep.count))
                                 if opts["json"] != nil {
                                     return xacEmitJsonErrFn("eval-fast", emsg, fnName, 1, t0)
@@ -1318,7 +1322,7 @@ func xacHasLeanWarningLoop(_ text: String, _ i: Int64, _ n: Int64) -> Bool {
         let nl = xacFindNl(text, i, n)
         let line = stringDowncase(sub(text, i, nl))
         let nxt = (nl < n ? nl + 1 : n)
-        if xacStrContainsP(line, "warning:") != nil {
+        if (xacStrContainsP(line, "warning:")) != nil {
             return true
         } else {
             return xacHasLeanWarningLoop(text, nxt, n)

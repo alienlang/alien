@@ -368,7 +368,7 @@ func xavAmirJtblLoadSite(_ imap: XaiInstVec, _ s: Int64, _ cur: Int64, _ dstReg:
                 if (i2.0 == 15 &&
                     xavI1(i2) == xavI2(ins) &&
                     stringp(xavI2(i2)) &&
-                    xavAmirUserNsP(xavI2(i2), "xjtbl_") != nil) {
+                    (xavAmirUserNsP(xavI2(i2), "xjtbl_")) != nil) {
                     return (cur, xavI2(i2))
                 } else {
                     return (-1, nil)
@@ -597,7 +597,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
 /// (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
 private func xavAmirRtInternalErrP(_ lbl: String) -> Bool {
     return (Int64(lbl.count) >= 10 &&
-        stringEqAt(lbl, 0, "rt_err_") != nil &&
+        (stringEqAt(lbl, 0, "rt_err_")) != nil &&
         (lbl == "rt_err_i64_msg" ||
             lbl == "rt_err_arity_clo" ||
             lbl == "rt_err_vsz" ||
@@ -616,19 +616,19 @@ private func xavAmirRtInternalErrP(_ lbl: String) -> Bool {
 private func xavAmirRtCallableFastP(_ lbl: String) -> Bool {
     if xavAmirRtInternalErrP(lbl) {
         return nil
-    } else if stringEqAt(lbl, 0, "rt_b_") != nil {
-        return (!(stringEqAt(lbl, 5, "pal_") != nil) && !(stringEqAt(lbl, 5, "lib_") != nil))
+    } else if (stringEqAt(lbl, 0, "rt_b_")) != nil {
+        return (!((stringEqAt(lbl, 5, "pal_")) != nil) && !((stringEqAt(lbl, 5, "lib_")) != nil))
     } else if xavTrapLabelP(lbl) != nil {
         return true
-    } else if stringEqAt(lbl, 0, "rt_err_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_err_")) != nil {
         return true
-    } else if stringEqAt(lbl, 0, "rt_prim_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_prim_")) != nil {
         return true
-    } else if stringEqAt(lbl, 0, "rt_fbip_") != nil {
-        return (!(stringEqAt(lbl, 8, "pal_") != nil) && !(stringEqAt(lbl, 8, "lib_") != nil))
-    } else if stringEqAt(lbl, 0, "rt_ffi_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_fbip_")) != nil {
+        return (!((stringEqAt(lbl, 8, "pal_")) != nil) && !((stringEqAt(lbl, 8, "lib_")) != nil))
+    } else if (stringEqAt(lbl, 0, "rt_ffi_")) != nil {
         return xavAmirRtFfiAllowP(lbl)
-    } else if stringEqAt(lbl, 0, "rt_acr_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_acr_")) != nil {
         return xavAmirRtAcrAllowP(lbl)
     } else {
         return xavAmirRtCoreAllowP(lbl)
@@ -642,7 +642,7 @@ private func xavAmirRtCallableFastP(_ lbl: String) -> Bool {
 func xavAmirRtCallableP(_ lbl: Any?) -> Bool {
     if !stringp(lbl) {
         return nil
-    } else if !(stringEqAt(lbl, 0, "rt_") != nil) {
+    } else if !((stringEqAt(lbl, 0, "rt_")) != nil) {
         return true
     } else if xavAmirInternalUnwindP(lbl) != nil {
         return nil
@@ -669,58 +669,58 @@ private func xavAmirEffectfulBuiltinSuffixP(_ suf: String) -> Bool {
         case 100:
             return stringEqAt(suf, 0, "demonitor")
         case 101:
-            return (stringEqAt(suf, 0, "exit_signal") != nil ||
-                stringEqAt(suf, 0, "eval") != nil ||
-                stringEqAt(suf, 0, "exit") != nil)
+            return ((stringEqAt(suf, 0, "exit_signal")) != nil ||
+                (stringEqAt(suf, 0, "eval")) != nil ||
+                (stringEqAt(suf, 0, "exit")) != nil)
         case 102:
-            return (stringEqAt(suf, 0, "fd_") != nil ||
-                stringEqAt(suf, 0, "ffi_") != nil ||
-                stringEqAt(suf, 0, "future") != nil ||
-                stringEqAt(suf, 0, "force") != nil)
+            return ((stringEqAt(suf, 0, "fd_")) != nil ||
+                (stringEqAt(suf, 0, "ffi_")) != nil ||
+                (stringEqAt(suf, 0, "future")) != nil ||
+                (stringEqAt(suf, 0, "force")) != nil)
         case 103:
             return stringEqAt(suf, 0, "getenv")
         case 108:
-            return (stringEqAt(suf, 0, "link") != nil ||
-                stringEqAt(suf, 0, "load") != nil ||
-                stringEqAt(suf, 0, "lib_") != nil)
+            return ((stringEqAt(suf, 0, "link")) != nil ||
+                (stringEqAt(suf, 0, "load")) != nil ||
+                (stringEqAt(suf, 0, "lib_")) != nil)
         case 109:
-            return (stringEqAt(suf, 0, "mmap_") != nil ||
-                stringEqAt(suf, 0, "monitor") != nil ||
-                stringEqAt(suf, 0, "monotonic_") != nil ||
-                stringEqAt(suf, 0, "make_pid") != nil)
+            return ((stringEqAt(suf, 0, "mmap_")) != nil ||
+                (stringEqAt(suf, 0, "monitor")) != nil ||
+                (stringEqAt(suf, 0, "monotonic_")) != nil ||
+                (stringEqAt(suf, 0, "make_pid")) != nil)
         case 110:
             return stringEqAt(suf, 0, "node_")
         case 112:
-            return (stringEqAt(suf, 0, "proc_") != nil ||
-                stringEqAt(suf, 0, "print") != nil ||
-                stringEqAt(suf, 0, "pid_alive") != nil ||
-                stringEqAt(suf, 0, "par_run") != nil ||
-                stringEqAt(suf, 0, "pmap") != nil ||
-                stringEqAt(suf, 0, "pfold") != nil ||
-                stringEqAt(suf, 0, "pal_") != nil)
+            return ((stringEqAt(suf, 0, "proc_")) != nil ||
+                (stringEqAt(suf, 0, "print")) != nil ||
+                (stringEqAt(suf, 0, "pid_alive")) != nil ||
+                (stringEqAt(suf, 0, "par_run")) != nil ||
+                (stringEqAt(suf, 0, "pmap")) != nil ||
+                (stringEqAt(suf, 0, "pfold")) != nil ||
+                (stringEqAt(suf, 0, "pal_")) != nil)
         case 114:
-            return (stringEqAt(suf, 0, "read_") != nil || stringEqAt(suf, 0, "recv") != nil)
+            return ((stringEqAt(suf, 0, "read_")) != nil || (stringEqAt(suf, 0, "recv")) != nil)
         case 115:
-            return (stringEqAt(suf, 0, "sys_") != nil ||
-                stringEqAt(suf, 0, "shm_") != nil ||
-                stringEqAt(suf, 0, "spawn") != nil ||
-                stringEqAt(suf, 0, "send") != nil ||
-                stringEqAt(suf, 0, "self") != nil ||
-                stringEqAt(suf, 0, "sleep") != nil ||
-                stringEqAt(suf, 0, "secret_slot_random") != nil)
+            return ((stringEqAt(suf, 0, "sys_")) != nil ||
+                (stringEqAt(suf, 0, "shm_")) != nil ||
+                (stringEqAt(suf, 0, "spawn")) != nil ||
+                (stringEqAt(suf, 0, "send")) != nil ||
+                (stringEqAt(suf, 0, "self")) != nil ||
+                (stringEqAt(suf, 0, "sleep")) != nil ||
+                (stringEqAt(suf, 0, "secret_slot_random")) != nil)
         case 116:
-            return (stringEqAt(suf, 0, "tcp_") != nil ||
-                stringEqAt(suf, 0, "tcp6_") != nil ||
-                stringEqAt(suf, 0, "trap_exit") != nil)
+            return ((stringEqAt(suf, 0, "tcp_")) != nil ||
+                (stringEqAt(suf, 0, "tcp6_")) != nil ||
+                (stringEqAt(suf, 0, "trap_exit")) != nil)
         case 117:
-            return (stringEqAt(suf, 0, "udp_") != nil ||
-                stringEqAt(suf, 0, "unix_") != nil ||
-                stringEqAt(suf, 0, "uring_") != nil ||
-                stringEqAt(suf, 0, "unlink") != nil)
+            return ((stringEqAt(suf, 0, "udp_")) != nil ||
+                (stringEqAt(suf, 0, "unix_")) != nil ||
+                (stringEqAt(suf, 0, "uring_")) != nil ||
+                (stringEqAt(suf, 0, "unlink")) != nil)
         case 119:
-            return (stringEqAt(suf, 0, "write_") != nil || stringEqAt(suf, 0, "wall_") != nil)
+            return ((stringEqAt(suf, 0, "write_")) != nil || (stringEqAt(suf, 0, "wall_")) != nil)
         case 120:
-            return (stringEqAt(suf, 0, "xa_jit_") != nil || stringEqAt(suf, 0, "xa_try") != nil)
+            return ((stringEqAt(suf, 0, "xa_jit_")) != nil || (stringEqAt(suf, 0, "xa_try")) != nil)
         default:
             return nil
         }
@@ -729,13 +729,13 @@ private func xavAmirEffectfulBuiltinSuffixP(_ suf: String) -> Bool {
 
 /// Tier B fast path for an `rt_*` string already cleared by Tier A (`xav-amir-rt-callable-fast-p`).
 private func xavAmirRtStrictUnprivFastP(_ lbl: String) -> Bool {
-    if stringEqAt(lbl, 0, "rt_b_") != nil {
+    if (stringEqAt(lbl, 0, "rt_b_")) != nil {
         return !(xavAmirEffectfulBuiltinSuffixP(sub(lbl, 5, Int64(lbl.count))))
-    } else if stringEqAt(lbl, 0, "rt_ffi_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_ffi_")) != nil {
         return nil
-    } else if stringEqAt(lbl, 0, "rt_fbip_ffi_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_fbip_ffi_")) != nil {
         return nil
-    } else if stringEqAt(lbl, 0, "rt_acr_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_acr_")) != nil {
         return nil
     } else {
         return true
@@ -749,7 +749,7 @@ func xavAmirRtStrictUnprivP(_ lbl: Any?) -> Bool {
         return nil
     } else if !stringp(lbl) {
         return nil
-    } else if !(stringEqAt(lbl, 0, "rt_") != nil) {
+    } else if !((stringEqAt(lbl, 0, "rt_")) != nil) {
         return true
     } else {
         return xavAmirRtStrictUnprivFastP(lbl)
@@ -760,9 +760,9 @@ func xavAmirRtStrictUnprivP(_ lbl: Any?) -> Bool {
 func xavAmirCloStrictUnprivP(_ lbl: Any?) -> Bool {
     if !stringp(lbl) {
         return true
-    } else if stringEqAt(lbl, 0, "rt_acr_clo_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_acr_clo_")) != nil {
         return nil
-    } else if !(stringEqAt(lbl, 0, "rt_clo_") != nil) {
+    } else if !((stringEqAt(lbl, 0, "rt_clo_")) != nil) {
         return true
     } else {
         return !(xavAmirEffectfulBuiltinSuffixP(sub(lbl, 7, Int64(lbl.count))))
@@ -775,15 +775,15 @@ func xavAmirCloStrictUnprivP(_ lbl: Any?) -> Bool {
 func xavAmirStrictCrossUnitLblP(_ lbl: Any?, _ fnEntries: XaiStrSet) -> Bool {
     if !stringp(lbl) {
         return nil
-    } else if stringEqAt(lbl, 0, "rt_") != nil {
+    } else if (stringEqAt(lbl, 0, "rt_")) != nil {
         return nil
     } else if (fnEntries.index(forKey: lbl) != nil) {
         return nil
     } else if xavAmirObjpfxLen(lbl) > 0 {
         return true
-    } else if (stringEqAt(lbl, 0, "xfn_") != nil || stringEqAt(lbl, 0, "xfn:") != nil) {
+    } else if ((stringEqAt(lbl, 0, "xfn_")) != nil || (stringEqAt(lbl, 0, "xfn:")) != nil) {
         return true
-    } else if stringEqAt(lbl, 0, "xclo:") != nil {
+    } else if (stringEqAt(lbl, 0, "xclo:")) != nil {
         return !(fnEntries.index(forKey: "xfn:" + sub(lbl, 5, Int64(lbl.count))) != nil)
     } else {
         return nil
@@ -854,13 +854,13 @@ private func xavAmirStagedWindowErr(_ st: XaiAmirSt, _ cntReg: Int64, _ baseReg:
 private func xavAmirCheckArgReg(_ r: Int64, _ fpm: XaiFpMap, _ dm: Int64, _ tgt: Any?, _ allowFrameR: Int64, _ allowElblR: Int64, _ allowTcR: Int64, _ fnName: String, _ idx: Int64) -> String {
     let bit = xavBitm(r)
     if (!(r == allowTcR) && (fpm.index(forKey: r + 16) != nil)) {
-        return fnName + "@" + String(idx) + ": thread-context pointer passed in " + xavRegName(r) + " to " + (tgt == nil ? "<indirect>" : String(tgt))
+        return fnName + "@" + String(idx) + ": thread-context pointer passed in " + xavRegName(r) + " to " + ((tgt == nil ? "<indirect>" : String(tgt)))
     } else if !((fpm[36, default: 0] & bit) == 0) {
-        return fnName + "@" + String(idx) + ": local code label passed in " + xavRegName(r) + " to " + (tgt == nil ? "<indirect>" : String(tgt))
+        return fnName + "@" + String(idx) + ": local code label passed in " + xavRegName(r) + " to " + ((tgt == nil ? "<indirect>" : String(tgt)))
     } else if (!(r == allowElblR) && !((fpm[37, default: 0] & bit) == 0)) {
-        return fnName + "@" + String(idx) + ": rip-relative label address passed in " + xavRegName(r) + " to " + (tgt == nil ? "<indirect>" : String(tgt))
+        return fnName + "@" + String(idx) + ": rip-relative label address passed in " + xavRegName(r) + " to " + ((tgt == nil ? "<indirect>" : String(tgt)))
     } else if (!(r == allowFrameR) && (fpm.index(forKey: r) != nil)) {
-        return fnName + "@" + String(idx) + ": frame pointer passed in " + xavRegName(r) + " to " + (tgt == nil ? "<indirect>" : String(tgt))
+        return fnName + "@" + String(idx) + ": frame pointer passed in " + xavRegName(r) + " to " + ((tgt == nil ? "<indirect>" : String(tgt)))
     } else if (!((dm & bit) == 0) && xavAmirClobArgCheckedP(tgt, r)) {
         return fnName + "@" + String(idx) + ": call-clobbered register passed in " + xavRegName(r) + " to " + String(tgt)
     } else {
@@ -1145,7 +1145,7 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_f64_fma" ||
             nm == "rt_b_f32_fma") {
             return 3
-        } else if xavStrStartsWithP(nm, "rt_b_fd_") != nil {
+        } else if (xavStrStartsWithP(nm, "rt_b_fd_")) != nil {
             return xavAmirRtArityFd(nm)
         } else if (nm == "rt_b_f64_beam_reset" || nm == "rt_b_f64_vec_mask_dot") {
             return 4
@@ -1162,9 +1162,9 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_f32_vec_dot_rows" ||
             nm == "rt_b_f32_vec_rng_select") {
             return 6
-        } else if (xavStrStartsWithP(nm, "rt_b_fx") != nil ||
-            xavStrStartsWithP(nm, "rt_b_f64_") != nil ||
-            xavStrStartsWithP(nm, "rt_b_f32_") != nil) {
+        } else if ((xavStrStartsWithP(nm, "rt_b_fx")) != nil ||
+            (xavStrStartsWithP(nm, "rt_b_f64_")) != nil ||
+            (xavStrStartsWithP(nm, "rt_b_f32_")) != nil) {
             return 2
         } else {
             return -1
@@ -1210,7 +1210,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             return 5
         } else if (nm == "rt_b_i32_vec_pack_cond" || nm == "rt_b_i32_vec_argon2_fill_block") {
             return 6
-        } else if (xavStrStartsWithP(nm, "rt_b_i64_vec_") != nil || xavStrStartsWithP(nm, "rt_b_i32_vec_") != nil) {
+        } else if ((xavStrStartsWithP(nm, "rt_b_i64_vec_")) != nil ||
+            (xavStrStartsWithP(nm, "rt_b_i32_vec_")) != nil) {
             return 2
         } else {
             return -1
@@ -1394,7 +1395,7 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_secret_slot_aes128_ecb" ||
             nm == "rt_b_secret_slot_ct_eq" ||
             nm == "rt_b_secret_slot_concat" ||
-            xavStrStartsWithP(nm, "rt_b_strbuf_push_") != nil) {
+            (xavStrStartsWithP(nm, "rt_b_strbuf_push_")) != nil) {
             return 2
         } else if (nm == "rt_b_symbolp" ||
             nm == "rt_b_stringp" ||
@@ -1713,7 +1714,7 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
 private func xavAmirRtArityAcr(_ nm: String) -> Int64 {
     if Int64(nm.count) < 9 {
         return -1
-    } else if stringEqAt(nm, 7, "io_") != nil {
+    } else if (stringEqAt(nm, 7, "io_")) != nil {
         if (nm == "rt_acr_io_read_line" || nm == "rt_acr_io_sys_getcwd") {
             return 0
         } else if (nm == "rt_acr_io_proc_read_line" ||
@@ -1741,7 +1742,7 @@ private func xavAmirRtArityAcr(_ nm: String) -> Int64 {
         } else {
             return -1
         }
-    } else if stringEqAt(nm, 7, "tcp") != nil {
+    } else if (stringEqAt(nm, 7, "tcp")) != nil {
         if (nm == "rt_acr_tcp_close" ||
             nm == "rt_acr_tcp_listen" ||
             nm == "rt_acr_tcp_listen_reuseport" ||
@@ -1761,7 +1762,7 @@ private func xavAmirRtArityAcr(_ nm: String) -> Int64 {
         } else {
             return -1
         }
-    } else if stringEqAt(nm, 7, "udp_") != nil {
+    } else if (stringEqAt(nm, 7, "udp_")) != nil {
         if nm == "rt_acr_udp_close" {
             return 1
         } else if (nm == "rt_acr_udp_bind" || nm == "rt_acr_udp_set_gro") {
@@ -1777,7 +1778,7 @@ private func xavAmirRtArityAcr(_ nm: String) -> Int64 {
         } else {
             return -1
         }
-    } else if stringEqAt(nm, 7, "unix_") != nil {
+    } else if (stringEqAt(nm, 7, "unix_")) != nil {
         if (nm == "rt_acr_unix_accept" ||
             nm == "rt_acr_unix_close" ||
             nm == "rt_acr_unix_connect" ||
@@ -1836,7 +1837,7 @@ private func xavAmirRtArityAcr(_ nm: String) -> Int64 {
 private func xavAmirRtArity(_ tgt: String) -> Int64 {
     if xavTrapLabelP(tgt) != nil {
         return 0
-    } else if (Int64(tgt.count) >= 6 && stringEqAt(tgt, 0, "rt_b_") != nil) {
+    } else if (Int64(tgt.count) >= 6 && (stringEqAt(tgt, 0, "rt_b_")) != nil) {
         let c5 = tgt[5]
         let ar = (c5 < 108 ? xavAmirRtArityBLo(tgt, c5) : xavAmirRtArityBHi(tgt, c5))
         if ar >= 0 {
@@ -1844,22 +1845,22 @@ private func xavAmirRtArity(_ tgt: String) -> Int64 {
         } else {
             return 6
         }
-    } else if (Int64(tgt.count) >= 9 && stringEqAt(tgt, 0, "rt_ffi_") != nil) {
+    } else if (Int64(tgt.count) >= 9 && (stringEqAt(tgt, 0, "rt_ffi_")) != nil) {
         let ar = xavAmirRtArityFfi(tgt)
         if ar >= 0 {
             return ar
         } else {
             return 6
         }
-    } else if (Int64(tgt.count) >= 9 && stringEqAt(tgt, 0, "rt_acr_") != nil) {
+    } else if (Int64(tgt.count) >= 9 && (stringEqAt(tgt, 0, "rt_acr_")) != nil) {
         let ar = xavAmirRtArityAcr(tgt)
         if ar >= 0 {
             return ar
         } else {
             return 6
         }
-    } else if (Int64(tgt.count) >= 9 && stringEqAt(tgt, 0, "rt_fbip_") != nil) {
-        if (Int64(tgt.count) >= 13 && stringEqAt(tgt, 8, "ffi_") != nil) {
+    } else if (Int64(tgt.count) >= 9 && (stringEqAt(tgt, 0, "rt_fbip_")) != nil) {
+        if (Int64(tgt.count) >= 13 && (stringEqAt(tgt, 8, "ffi_")) != nil) {
             let ar = xavAmirRtArityFfi("rt_" + sub(tgt, 8, Int64(tgt.count)))
             if ar >= 0 {
                 return ar
@@ -2071,7 +2072,7 @@ func xavAmirVecScratchErr(_ st: XaiAmirSt, _ sz: Int64, _ tgt: String, _ fnName:
         let endEa = be + sz
         if endEa > ((rbpSaved != nil ? -8 : 0)) {
             return fnName + "@" + String(idx) + ": unframed vector scratch buffer overlaps saved rbp/caller frame for " + tgt
-        } else if (soffs != nil && xavAmirSoffsOverlapP(soffs, be, endEa) != nil) {
+        } else if (soffs != nil && (xavAmirSoffsOverlapP(soffs, be, endEa)) != nil) {
             return fnName + "@" + String(idx) + ": vector scratch buffer overlaps saved callee-saved register slot for " + tgt
         } else {
             return ""
@@ -2081,7 +2082,7 @@ func xavAmirVecScratchErr(_ st: XaiAmirSt, _ sz: Int64, _ tgt: String, _ fnName:
         let rbpEnd = rbpOff + sz
         if rbpEnd > -8 {
             return fnName + "@" + String(idx) + ": vector scratch buffer [rbp" + String(rbpOff) + ".." + String(rbpEnd) + ") overlaps protected frame header for " + tgt
-        } else if xavAmirSoffsOverlapP(soffs, rbpOff, rbpEnd) != nil {
+        } else if (xavAmirSoffsOverlapP(soffs, rbpOff, rbpEnd)) != nil {
             return fnName + "@" + String(idx) + ": vector scratch buffer [rbp" + String(rbpOff) + ".." + String(rbpEnd) + ") overlaps saved callee-saved register slot for " + tgt
         } else if (hasPushi != nil && nhi > 0 && rbpOff < -8 && rbpEnd > gcHi) {
             return fnName + "@" + String(idx) + ": vector scratch buffer [rbp" + String(rbpOff) + ".." + String(rbpEnd) + ") overlaps GC-root slots for " + tgt
@@ -2125,7 +2126,7 @@ private func xavAmirRtValArgN(_ tgt: String) -> Int64 {
         return 2
     } else if (tgt == "rt_fbip_vec_set" || tgt == "rt_fbip_map_put") {
         return 3
-    } else if !(Int64(tgt.count) >= 6 && stringEqAt(tgt, 0, "rt_b_") != nil) {
+    } else if !(Int64(tgt.count) >= 6 && (stringEqAt(tgt, 0, "rt_b_")) != nil) {
         return 0
     } else {
         switch tgt[5] {
@@ -2357,7 +2358,7 @@ func xavAmirCallProvErr(_ op: Int64, _ tgt: Any?, _ st: XaiAmirSt, _ rtTbls: Any
         }
     } else if !stringp(tgt) {
         return ""
-    } else if !(stringEqAt(tgt, 0, "rt_") != nil) {
+    } else if !((stringEqAt(tgt, 0, "rt_")) != nil) {
         if clean != nil {
             return ""
         } else {
@@ -2455,7 +2456,7 @@ func xavAmirRetProvErr(_ st: XaiAmirSt, _ fnName: String, _ idx: Int64) -> Strin
     } else {
         let mvraw = xavCdMv(cd)
         let mvk = mvraw & 7
-        let e0 = (xavStrEndsWithP(fnName, "$f64") != nil ? "" : xavAmirCheckArgReg(0, fpm, dm, "<return>", -1, -1, -1, fnName, idx))
+        let e0 = ((xavStrEndsWithP(fnName, "$f64")) != nil ? "" : xavAmirCheckArgReg(0, fpm, dm, "<return>", -1, -1, -1, fnName, idx))
         if !(e0 == "") {
             return e0
         } else if !((mvraw & 8) == 0) {
@@ -2508,7 +2509,8 @@ private func xavAmirClobDeadMask(_ ins: [Any], _ prevIns: Any?, _ c0: Int64, _ s
         op == 70 ||
         op == 80 ||
         op == 93 ||
-        xavAmirSetccZextP(ins, prevIns) != nil ||
+        op == 260 ||
+        (xavAmirSetccZextP(ins, prevIns)) != nil ||
         ((op == 24 || op == 27 || op == 163) && xavI1(ins) == xavI2(ins))) {
         return c0 & notw
     } else if op == 1 {
@@ -2742,7 +2744,7 @@ func xavAmirTgClobErr(_ st: XaiAmirSt, _ imap: XaiInstVec, _ rtTbls: Any, _ fnNa
         let m = ({
             if (tgLbl == "rt_b_apply" || tgLbl == "rt_b_funcall") {
                 return 193
-            } else if (stringp(tgLbl) && !(stringEqAt(tgLbl, 0, "rt_") != nil)) {
+            } else if (stringp(tgLbl) && !((stringEqAt(tgLbl, 0, "rt_")) != nil)) {
                 return 1 | xavAmirUserCalleeMask(tgLbl, rtTbls)
             } else {
                 return 1025 | xavAmirCloArityMask(imap, idx - 1, 11)
@@ -2752,7 +2754,7 @@ func xavAmirTgClobErr(_ st: XaiAmirSt, _ imap: XaiInstVec, _ rtTbls: Any, _ fnNa
         if bad == 0 {
             return ""
         } else {
-            return fnName + "@" + String(idx) + ": call-clobbered register " + xavRegName(xavFirstBitLoop(bad, 0)) + " forwarded through rt_tail_guard to " + (stringp(tgLbl) ? tgLbl : "<dynamic>")
+            return fnName + "@" + String(idx) + ": call-clobbered register " + xavRegName(xavFirstBitLoop(bad, 0)) + " forwarded through rt_tail_guard to " + ((stringp(tgLbl) ? tgLbl : "<dynamic>"))
         }
     }
 }
@@ -3030,7 +3032,7 @@ func xavAmirCfiLoadBits(_ st: XaiAmirSt, _ base: Int64, _ disp: Any?) -> Int64 {
     } else if be != nil {
         return 1
     } else if p != nil {
-        if (pairp(p) && p.0 == "tcb" && numberp(p.1) && xavTcValueOffP(p.1 + disp) != nil) {
+        if (pairp(p) && p.0 == "tcb" && numberp(p.1) && (xavTcValueOffP(p.1 + disp)) != nil) {
             return xavCfmGet(st[16], 1099511627776 + (p.1 + disp))
         } else {
             return 1
@@ -3103,7 +3105,7 @@ func xavAmirCfiStoreMap(_ ins: [Any], _ st: XaiAmirSt, _ a: Int64) -> Any? {
             if (numberp(k) &&
                 k < 0 &&
                 (k + 8) <= -16 &&
-                xavFlagPm(st[2], 1) != nil &&
+                (xavFlagPm(st[2], 1)) != nil &&
                 (sb & 1) == 0 &&
                 xavCfiHasP(st[15], 0, r)) {
                 return 4
@@ -3155,8 +3157,8 @@ func xavAmirCfiStoreMap(_ ins: [Any], _ st: XaiAmirSt, _ a: Int64) -> Any? {
 /// prefix), never a local block label of the current function (xav-amir-code-ref-p) or a runtime routine.
 private func xavAmirCfiEntryLblP(_ lbl: Any?, _ l2b: XaiStrIntMap) -> Bool {
     return (stringp(lbl) &&
-        (xavAmirUserNsP(lbl, "xfn_") != nil || xavAmirUserNsP(lbl, "xfn:") != nil) &&
-        !(xavAmirCodeRefP(lbl, l2b) != nil))
+        ((xavAmirUserNsP(lbl, "xfn_")) != nil || (xavAmirUserNsP(lbl, "xfn:")) != nil) &&
+        !((xavAmirCodeRefP(lbl, l2b)) != nil))
 }
 
 /// `(values cfa cfb)` for GPR destination `d` of a load (or the old memory word of xadd / xchg / cmpxchg) of
@@ -3233,7 +3235,7 @@ func xavAmirCfiRegs(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ fxp: Int64
     case 148:
         return (xavCfaPut(a0, d, !(dfx != nil), xavCfiHasP(a, 16, xavI2(ins)), nil), b0)
     case 16:
-        return (xavCfaPut(a0, d, !(xavAmirRripValLblP(xavI2(ins), codeLbls) != nil), nil, nil), b0)
+        return (xavCfaPut(a0, d, !((xavAmirRripValLblP(xavI2(ins), codeLbls)) != nil), nil, nil), b0)
     case 15:
         return (xavCfaPut(
             a0,
@@ -3270,7 +3272,7 @@ private func xavAmirCfiTagA(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ a:
     let k = (op == 11 ? xavI2(ins) : xavI3(ins))
     if !numberp(k) {
         return a0
-    } else if xavAmirStaticTagP(prevIns, base, k, codeLbls) != nil {
+    } else if (xavAmirStaticTagP(prevIns, base, k, codeLbls)) != nil {
         return xavCfaPut(a0, d, nil, true, nil)
     } else if (!((st[3] & xavBit(base)) == 0) && k >= 1 && k <= 6) {
         return xavCfaPut(a0, d, k == 4, nil, nil)
@@ -3310,7 +3312,7 @@ func xavAmirCfiCall(_ ins: [Any], _ st: XaiAmirSt) -> Any? {
     let res = (((tgc != nil || xavAmirVecScratchSize(tgt) > 0) ? 0 : 1)) | (({
         if (xavMvUserCallP(tgt) != nil &&
             !(tgt == "rt_b_funcall") &&
-            !(stringp(tgt) && xavStrEndsWithP(tgt, "$f64") != nil)) {
+            !(stringp(tgt) && (xavStrEndsWithP(tgt, "$f64")) != nil)) {
             return 262
         } else {
             return 0
@@ -3508,7 +3510,7 @@ private func xavAmirCfiArgv0Err(_ st: XaiAmirSt, _ tgt: String) -> String {
 /// calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 7 rt_f16_widen_v
 /// (needs half selector + cfm taint), 8 rt_f16_narrow_v / rt_fma_soft_v* (needs cfm taint), 0 anything else.
 func xavAmirCfiRtKind(_ tgt: Any?) -> Int64 {
-    if !(stringp(tgt) && stringEqAt(tgt, 0, "rt_") != nil) {
+    if !(stringp(tgt) && (stringEqAt(tgt, 0, "rt_")) != nil) {
         return 0
     } else {
         switch Int64(tgt.count) {
@@ -3808,7 +3810,7 @@ private func xavAmirCfiSlotEligP(_ st: XaiAmirSt, _ base: Int64, _ disp: Any?) -
             return ((ea & 7) == 0 &&
                 (ea + 8) <= -16 &&
                 (xavCfmGet(st[16], ea) & 5) == 0 &&
-                (tag == nil || tag == "nfx"))
+                (tag == nil || tag == "nfx" || tag == "nfx-nil"))
         }()))
 }
 
@@ -3824,7 +3826,7 @@ func xavAmirMarkCloEdges(_ edges: XaiEdgeList, _ gi: Any?, _ acc: XaiEdgeList) -
         let c = nth(1, gi)
         if !(ed.0 == gi.0) {
             return xavAmirMarkCloEdges(edges.1, gi, (ed, acc))
-        } else if nth(5, gi) != nil {
+        } else if (nth(5, gi)) != nil {
             return xavAmirMarkCloEdges(edges.1, gi, acc)
         } else if (c >= 0 && xavAmirCfiEligP(st, c)) {
             let gm = nth(2, gi) | xavBit(c)
@@ -3941,7 +3943,7 @@ func xavAmirCfiEnvErr(_ ins: [Any], _ st: XaiAmirSt, _ imap: XaiInstVec, _ rtTbl
         }
     }())
     let lbl = ({
-        if (stringp(tgt) && !(stringEqAt(tgt, 0, "rt_") != nil)) {
+        if (stringp(tgt) && !((stringEqAt(tgt, 0, "rt_")) != nil)) {
             return tgt
         } else if (fixnump(ireg) != nil &&
             ireg >= 0 &&
@@ -3968,7 +3970,7 @@ func xavAmirCfiEnvErr(_ ins: [Any], _ st: XaiAmirSt, _ imap: XaiInstVec, _ rtTbl
     } else if (lbl == fnName && xavCfeEnP(st[17])) {
         return ""
     } else {
-        return "function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered " + xavAmirEnvEntryWhy(st, lbl == fnName)
+        return "function " + ((stringp(lbl) ? lbl : "<indirect entry>")) + " reads r10 as its closure environment but is entered " + xavAmirEnvEntryWhy(st, lbl == fnName)
     }
 }
 
@@ -4062,7 +4064,7 @@ private func xavAmirAllocCloErr(_ st: XaiAmirSt, _ imap: XaiInstVec, _ idx: Int6
             (xavRtStrictUnprivP(rtTbls) || xavAmirFnSameUnitP(lbl) != nil)) {
             return "rt_alloc_clo of " + lbl + ", a closure body this dump does not define (its captured slots are unknown)"
         } else if (need > 0 && (!(fixnump(arity) != nil) || (arity >= 0 && arity < need))) {
-            return "rt_alloc_clo of " + lbl + " declares arity " + (fixnump(arity) != nil ? String(arity) : "<no same-block constant>") + " in rsi, but its body reads " + String(need) + " argument registers"
+            return "rt_alloc_clo of " + lbl + " declares arity " + ((fixnump(arity) != nil ? String(arity) : "<no same-block constant>")) + " in rsi, but its body reads " + String(need) + " argument registers"
         } else if k == 0 {
             return ""
         } else if k >= xavEnvUnbounded() {
@@ -4135,7 +4137,7 @@ func xavAmirEntryEdgesErr(_ edges: XaiEdgeList) -> String {
         return ""
     } else if (edges.0.0 == 0 && !xavCfeEnP(edges.0.1[17])) {
         let st = edges.0.1
-        return "jump back to the entry of a function that reads r10 as its closure environment with an r10 " + ((!(xavCfiHasP(st[15], 0, 10)) || xavCfiHasP(st[14], 16, 10)) ? "that is not a guarded closure (or is a static closure record)" : "other than its unmodified entry closure")
+        return "jump back to the entry of a function that reads r10 as its closure environment with an r10 " + (((!(xavCfiHasP(st[15], 0, 10)) || xavCfiHasP(st[14], 16, 10)) ? "that is not a guarded closure (or is a static closure record)" : "other than its unmodified entry closure"))
     } else {
         return xavAmirEntryEdgesErr(edges.1)
     }

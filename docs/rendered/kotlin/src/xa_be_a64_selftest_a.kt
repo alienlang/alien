@@ -414,7 +414,7 @@ fun xaBeA64IrMatchP(ir: Any?, pat: Any?): Any? {
         ir == null -> {
             return null
         }
-        xaBeA64InsMatchP(ir.first, pat) != null -> {
+        (xaBeA64InsMatchP(ir.first, pat)) != null -> {
             return true
         }
         else -> {
@@ -440,7 +440,7 @@ fun xaBeA64NeonMissingLoop(ir: Any?, pats: Any?, acc: Any?): Any? {
         return xaBeA64NeonMissingLoop(
             ir,
             pats.second,
-            if (xaBeA64IrMatchP(ir, pats.first) != null) acc else Pair(pats.first, acc)
+            if ((xaBeA64IrMatchP(ir, pats.first)) != null) acc else Pair(pats.first, acc)
         )
     }
 }
@@ -505,8 +505,8 @@ fun xaBeA64NeonLowerCheck(fastP: Any?): Any? {
         xaAirErrP(cr) != null -> {
             return listOf("compile", cr.second)
         }
-        (xaBeA64IrMatchP(ir, listOf("v-mul", "d2", "_", "_", "_")) != null ||
-            xaBeA64IrMatchP(ir, listOf("v-mla", "d2", "_", "_", "_")) != null) -> {
+        ((xaBeA64IrMatchP(ir, listOf("v-mul", "d2", "_", "_", "_"))) != null ||
+            (xaBeA64IrMatchP(ir, listOf("v-mla", "d2", "_", "_", "_"))) != null) -> {
             return listOf("i64-mul-not-emulated")
         }
         else -> {
@@ -618,8 +618,8 @@ private fun xaBeA64P4CodegenSelftestExactArmv8WordEncodings(): Any? {
     val cspIr = if (xaAirErrP(cspCr) != null) null else nth(0L, nth(0L, cspCr.second))
     val cspOk = (!(xaAirErrP(cspCr) != null) &&
         pairp(xaAirRaResSavePlan(cspRa)) &&
-        xaBeA64IrHasOpP(cspIr, "bl") != null &&
-        xaBeA64IrHasOpP(cspIr, "stp-off") != null)
+        (xaBeA64IrHasOpP(cspIr, "bl")) != null &&
+        (xaBeA64IrHasOpP(cspIr, "stp-off")) != null)
     val jtblSrc = stringJoin(
         listOf(
             "(air-module a64_jtbl_mask",
@@ -640,22 +640,22 @@ private fun xaBeA64P4CodegenSelftestExactArmv8WordEncodings(): Any? {
     val jtIrs = if (xaAirErrP(jtCr) != null) null else nth(0L, jtCr.second)
     val jtOk = (pairp(jtIrs) &&
         pairp(jtIrs.second) &&
-        xaBeA64IrHasOpP(nth(0L, jtIrs), "ldr-rx") != null &&
-        xaBeA64IrHasCmpIP(nth(0L, jtIrs), 129L) != null &&
-        xaBeA64IrHasOpP(nth(1L, jtIrs), "ldr-rx") != null &&
-        !(xaBeA64IrHasCmpIP(nth(1L, jtIrs), 8L) != null))
+        (xaBeA64IrHasOpP(nth(0L, jtIrs), "ldr-rx")) != null &&
+        (xaBeA64IrHasCmpIP(nth(0L, jtIrs), 129L)) != null &&
+        (xaBeA64IrHasOpP(nth(1L, jtIrs), "ldr-rx")) != null &&
+        !((xaBeA64IrHasCmpIP(nth(1L, jtIrs), 8L)) != null))
     val fusSrc = "(air-module a64_fus_test\n              (func fus_all ((a i64) (b i64) (c i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((a i64) (b i64) (c i64))\n                  (= (lt b1) (l.ult a (i 4)))\n                  (= (cl i64) (l.select lt a (i 4)))\n                  (= (sh i64) (l.shl b (i 5)))\n                  (= (xr i64) (l.xor cl sh))\n                  (= (sh2 i64) (l.shr xr (i 16)))\n                  (= (bf i64) (l.and sh2 (i 127)))\n                  (= (p1 i64) (l.mul a b))\n                  (= (m1 i64) (l.add p1 bf))\n                  (= (p2 i64) (l.mul b c))\n                  (= (m2 i64) (l.sub m1 p2))\n                  (= (ng i64) (l.sub (i 0) m2))\n                  (ret ng))))"
     val fusPr = xaAirParseStr(fusSrc)
     val fusCr = if (fusPr.first != null) xaBeA64CompileModOpts(fusPr.second, emptyMap(), xaCmodNew(), null, true) else xaAirErr("fus parse")
     val fusIr = if (xaAirErrP(fusCr) != null) null else nth(0L, nth(0L, fusCr.second))
     val fusOk = (!(xaAirErrP(fusCr) != null) &&
-        !(xaBeA64IrHasOpP(fusIr, "cset") != null) &&
-        xaBeA64IrHasOpP(fusIr, "csel") != null &&
-        xaBeA64IrHasOpP(fusIr, "eor-r-lsl") != null &&
-        xaBeA64IrHasOpP(fusIr, "ubfm") != null &&
-        xaBeA64IrHasOpP(fusIr, "madd") != null &&
-        xaBeA64IrHasOpP(fusIr, "msub") != null &&
-        xaBeA64IrHasOpP(fusIr, "neg-r") != null)
+        !((xaBeA64IrHasOpP(fusIr, "cset")) != null) &&
+        (xaBeA64IrHasOpP(fusIr, "csel")) != null &&
+        (xaBeA64IrHasOpP(fusIr, "eor-r-lsl")) != null &&
+        (xaBeA64IrHasOpP(fusIr, "ubfm")) != null &&
+        (xaBeA64IrHasOpP(fusIr, "madd")) != null &&
+        (xaBeA64IrHasOpP(fusIr, "msub")) != null &&
+        (xaBeA64IrHasOpP(fusIr, "neg-r")) != null)
     return listOf(encOk, cspOk, jtOk, fusOk)
 }
 
@@ -712,27 +712,27 @@ private fun xaBeA64P4CodegenSelftestPeepholeUnitChecksJump(): Any? {
         )
     )
     val ld65k = reverse(xaBeA64EmitLoadOffOnto("x", 16L, 28L, 65496L, 17L, null))
-    val peepOk = (xaBeA64IrHasExactOpP(pOut, listOf("and-bm", 1L, 0L, 0L, 2L)) != null &&
+    val peepOk = ((xaBeA64IrHasExactOpP(pOut, listOf("and-bm", 1L, 0L, 0L, 2L))) != null &&
         xaBeA64IrCountOpLoop(pOut, "add-i", 0L) == 2L &&
         xaBeA64IrCountOpLoop(pOut, "movz", 0L) == 2L &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ubfm", 3L, 0L, 16L, 22L)) != null &&
-        !(xaBeA64IrHasOpP(pOut, "sbfm") != null) &&
-        xaBeA64IrHasExactOpP(pOut, listOf("add-i", 6L, 0L, 1L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("tbnz", 0L, 3L, 102L)) != null &&
-        !(xaBeA64IrHasOpP(pOut, "tst-bm") != null) &&
-        !(xaBeA64IrHasExactOpP(pOut, listOf("ldur-q", 30L, 29L, -32L)) != null) &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ldp-q-off", 1L, 2L, 0L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ldur-x", 0L, 0L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ldur-x", 1L, 0L, 8L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("stp-off", 1L, 3L, 2L, 1L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("stur-x", 2L, 29L, -48L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ldr-rx", 7L, 0L, 1L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("ldr-rx", 8L, 0L, 1L, 1L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("cmp-i", 1L, 7L)) != null &&
-        xaBeA64IrHasExactOpP(pOut, listOf("and-bm", 2L, 1L, 0L, 2L)) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ubfm", 3L, 0L, 16L, 22L))) != null &&
+        !((xaBeA64IrHasOpP(pOut, "sbfm")) != null) &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("add-i", 6L, 0L, 1L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("tbnz", 0L, 3L, 102L))) != null &&
+        !((xaBeA64IrHasOpP(pOut, "tst-bm")) != null) &&
+        !((xaBeA64IrHasExactOpP(pOut, listOf("ldur-q", 30L, 29L, -32L))) != null) &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ldp-q-off", 1L, 2L, 0L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ldur-x", 0L, 0L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ldur-x", 1L, 0L, 8L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("stp-off", 1L, 3L, 2L, 1L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("stur-x", 2L, 29L, -48L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ldr-rx", 7L, 0L, 1L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("ldr-rx", 8L, 0L, 1L, 1L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("cmp-i", 1L, 7L))) != null &&
+        (xaBeA64IrHasExactOpP(pOut, listOf("and-bm", 2L, 1L, 0L, 2L))) != null &&
         xaListLen(ld65k) == 2L &&
-        xaBeA64IrHasExactOpP(ld65k, listOf("add-i12", 16L, 28L, 15L)) != null &&
-        xaBeA64IrHasExactOpP(ld65k, listOf("ldr-x", 16L, 16L, 4056L)) != null)
+        (xaBeA64IrHasExactOpP(ld65k, listOf("add-i12", 16L, 28L, 15L))) != null &&
+        (xaBeA64IrHasExactOpP(ld65k, listOf("ldr-x", 16L, 16L, 4056L))) != null)
     val pBX16 = xaBeA64Peephole(
         listOf(
             listOf("lbl", "f_bx16"),
@@ -777,12 +777,12 @@ private fun xaBeA64P4CodegenSelftestPeepholeUnitChecksJump(): Any? {
             listOf("ret")
         )
     )
-    val peepSndOk = (xaBeA64IrHasExactOpP(pBX16, listOf("mov-rr", 16L, 1L)) != null &&
-        xaBeA64IrHasExactOpP(pBRx17, listOf("add-r-lsl", 17L, 20L, 3L, 3L)) != null &&
-        xaBeA64IrHasExactOpP(pOvlQ, listOf("ldur-q", 0L, 29L, -64L)) != null &&
-        xaBeA64IrHasExactOpP(pOvlX, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64InsFpBelowP(listOf("add-r", 1L, 2L, 29L), -8L) != null &&
-        xaBeA64InsFpBelowP(listOf("ldr-rx", 1L, 2L, 29L, 0L), -8L) != null)
+    val peepSndOk = ((xaBeA64IrHasExactOpP(pBX16, listOf("mov-rr", 16L, 1L))) != null &&
+        (xaBeA64IrHasExactOpP(pBRx17, listOf("add-r-lsl", 17L, 20L, 3L, 3L))) != null &&
+        (xaBeA64IrHasExactOpP(pOvlQ, listOf("ldur-q", 0L, 29L, -64L))) != null &&
+        (xaBeA64IrHasExactOpP(pOvlX, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64InsFpBelowP(listOf("add-r", 1L, 2L, 29L), -8L)) != null &&
+        (xaBeA64InsFpBelowP(listOf("ldr-rx", 1L, 2L, 29L, 0L), -8L)) != null)
     val badLdp = xaBeA64CheckIrOpts(
         listOf(listOf("lbl", "f"), listOf("ldp-off", 1L, 1L, 29L, -2L), listOf("ret")),
         null,
@@ -883,10 +883,10 @@ private fun xaBeA64R2CodegenSelftestExactArmv8WordEncodings(): Any? {
         wAadd.second == 2432717824L &&
         wAstr.first == 2415919234L &&
         wAstr.second == 4177528897L &&
-        xaBeA64IrHasExactOpP(xaoExp, listOf("adr-lbl", 0L, "rt_val_t")) != null &&
-        xaBeA64IrHasExactOpP(xaoExp, listOf("ldr-x", 0L, 0L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(xaoExp, listOf("add-i", 1L, 1L, 2L)) != null &&
-        xaBeA64IrHasExactOpP(xaoExp, listOf("str-x", 3L, 4L, 0L)) != null)
+        (xaBeA64IrHasExactOpP(xaoExp, listOf("adr-lbl", 0L, "rt_val_t"))) != null &&
+        (xaBeA64IrHasExactOpP(xaoExp, listOf("ldr-x", 0L, 0L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(xaoExp, listOf("add-i", 1L, 1L, 2L))) != null &&
+        (xaBeA64IrHasExactOpP(xaoExp, listOf("str-x", 3L, 4L, 0L))) != null)
     val bmOk = (xaBeA64EncodeBitmask(7L) == listOf(1L, 0L, 2L) &&
         xaBeA64EncodeBitmask(-8L) == listOf(1L, 61L, 60L) &&
         xaBeA64EncodeBitmask(15L) == listOf(1L, 0L, 3L) &&
@@ -951,19 +951,19 @@ private fun xaBeA64R2CodegenSelftestExactArmv8WordEncodings(): Any? {
         ),
         null
     )
-    val peep2Ok = (!(xaBeA64IrHasExactOpP(r2P, listOf("add-i", 9L, 0L, 99L)) != null) &&
-        xaBeA64IrHasExactOpP(r2P, listOf("add-i", 0L, 0L, 8L)) != null &&
-        !(xaBeA64IrHasExactOpP(r2P, listOf("mov-rr", 0L, 5L)) != null) &&
-        xaBeA64IrHasExactOpP(r2P, listOf("csneg", 1L, 1L, 1L, "ge")) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("csinc", 2L, 2L, 2L, "le")) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("bic-r", 3L, 2L, 3L)) != null &&
-        !(xaBeA64IrHasOpP(r2P, "and-bm") != null) &&
-        xaBeA64IrHasExactOpP(r2P, listOf("sbfm", 6L, 3L, 0L, 7L)) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("cmp-r-lsl", 6L, 4L, 3L)) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("stp-off", 31L, 6L, 29L, -2L)) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("ldp-off", 14L, 15L, 29L, -4L)) != null &&
-        xaBeA64IrHasExactOpP(r2P, listOf("adr-ldr-x", 16L, "rt_val_t")) != null &&
-        !(xaBeA64IrHasOpP(r2Haz, "stp-off") != null))
+    val peep2Ok = (!((xaBeA64IrHasExactOpP(r2P, listOf("add-i", 9L, 0L, 99L))) != null) &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("add-i", 0L, 0L, 8L))) != null &&
+        !((xaBeA64IrHasExactOpP(r2P, listOf("mov-rr", 0L, 5L))) != null) &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("csneg", 1L, 1L, 1L, "ge"))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("csinc", 2L, 2L, 2L, "le"))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("bic-r", 3L, 2L, 3L))) != null &&
+        !((xaBeA64IrHasOpP(r2P, "and-bm")) != null) &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("sbfm", 6L, 3L, 0L, 7L))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("cmp-r-lsl", 6L, 4L, 3L))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("stp-off", 31L, 6L, 29L, -2L))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("ldp-off", 14L, 15L, 29L, -4L))) != null &&
+        (xaBeA64IrHasExactOpP(r2P, listOf("adr-ldr-x", 16L, "rt_val_t"))) != null &&
+        !((xaBeA64IrHasOpP(r2Haz, "stp-off")) != null))
     return listOf(encOk, adrOk, bmOk, r2P, peep2Ok)
 }
 
@@ -979,11 +979,11 @@ private fun xaBeA64R2CodegenSelftestFullAirLCompilation(): Any? {
     val irIsel = if (pairp(r2Irs)) nth(1L, r2Irs) else null
     val irEpi = if (pairp(r2Irs)) nth(2L, r2Irs) else null
     val iselOk = (!(xaAirErrP(r2Cr) != null) &&
-        xaBeA64IrHasOpP(irIsel, "cmp-i12") != null &&
-        xaBeA64IrHasOpP(irIsel, "cmn-i12") != null &&
-        xaBeA64IrHasOpP(irIsel, "adds-i12") != null &&
-        xaBeA64IrHasOpP(irIsel, "csinc") != null &&
-        xaBeA64IrHasOpP(irIsel, "csinv") != null &&
+        (xaBeA64IrHasOpP(irIsel, "cmp-i12")) != null &&
+        (xaBeA64IrHasOpP(irIsel, "cmn-i12")) != null &&
+        (xaBeA64IrHasOpP(irIsel, "adds-i12")) != null &&
+        (xaBeA64IrHasOpP(irIsel, "csinc")) != null &&
+        (xaBeA64IrHasOpP(irIsel, "csinv")) != null &&
         xaBeA64IrCountOpLoop(irEpi, "ret", 0L) == 1L &&
         xaBeA64IrCountOpLoop(irEpi, "csel", 0L) == 1L)
     val badAadd = xaBeA64CheckIrOpts(
@@ -1257,11 +1257,11 @@ private fun xaBeA64R2CodegenSelftestRevOk(revHp: Any?, revFl: Any?, revAl: Any?,
             listOf("ret")
         )
     )
-    val revOk = (xaBeA64IrHasExactOpP(revHp, listOf("add-i", 27L, 27L, 24L)) != null &&
-        xaBeA64IrHasExactOpP(revHp, listOf("mov-rr", 0L, 27L)) != null &&
-        xaBeA64IrHasExactOpP(revHp, listOf("add-i", 26L, 26L, 16L)) != null &&
-        xaBeA64IrHasExactOpP(revFl, listOf("cmp-i", 2L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(revFl, listOf("cset", 2L, "eq")) != null &&
+    val revOk = ((xaBeA64IrHasExactOpP(revHp, listOf("add-i", 27L, 27L, 24L))) != null &&
+        (xaBeA64IrHasExactOpP(revHp, listOf("mov-rr", 0L, 27L))) != null &&
+        (xaBeA64IrHasExactOpP(revHp, listOf("add-i", 26L, 26L, 16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFl, listOf("cmp-i", 2L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(revFl, listOf("cset", 2L, "eq"))) != null &&
         !(xaBeA64PeepAligned8LblP("rt_gc_run") != null) &&
         !(xaBeA64PeepAligned8LblP("rt_gc_entry") != null) &&
         !(xaBeA64PeepAligned8LblP("rt_cli_file_arg") != null) &&
@@ -1269,25 +1269,25 @@ private fun xaBeA64R2CodegenSelftestRevOk(revHp: Any?, revFl: Any?, revAl: Any?,
         xaBeA64PeepAligned8LblP("rt_val_t") != null &&
         xaBeA64PeepAligned8LblP("rt_val_empty_str") != null &&
         xaBeA64PeepAligned8LblP("rt_cli_argc") != null &&
-        !(xaBeA64IrHasOpP(revAl, "adr-ldr-x") != null) &&
-        xaBeA64IrHasExactOpP(revAl, listOf("adr-lbl", 0L, "rt_gc_run")) != null &&
-        xaBeA64IrHasExactOpP(revTr, listOf("add-i", 19L, 0L, 5L)) != null &&
-        xaBeA64IrHasExactOpP(revGcBl, listOf("movz", 19L, 7L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(revGcBl, listOf("movz", 20L, 7L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(revGcTr, listOf("movz", 21L, 7L, 0L)) != null &&
-        xaBeA64IrHasExactOpP(revFpMv, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpSub, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        !(xaBeA64IrHasExactOpP(revXzr, listOf("mov-rr", 31L, 1L)) != null) &&
-        xaBeA64IrHasExactOpP(revFpAlias, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpOff, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpLoop, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpEsc, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpCs, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpBr, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        xaBeA64IrHasExactOpP(revFpCatch, listOf("ldur-x", 0L, 29L, -16L)) != null &&
-        !(xaBeA64IrHasExactOpP(revFpAlloca, listOf("ldur-x", 0L, 29L, -16L)) != null) &&
-        xaBeA64IrHasExactOpP(revFpAlloca, listOf("ldur-x", 5L, 29L, -16L)) != null &&
-        !(xaBeA64IrHasExactOpP(revFpHeap, listOf("ldur-x", 0L, 29L, -16L)) != null))
+        !((xaBeA64IrHasOpP(revAl, "adr-ldr-x")) != null) &&
+        (xaBeA64IrHasExactOpP(revAl, listOf("adr-lbl", 0L, "rt_gc_run"))) != null &&
+        (xaBeA64IrHasExactOpP(revTr, listOf("add-i", 19L, 0L, 5L))) != null &&
+        (xaBeA64IrHasExactOpP(revGcBl, listOf("movz", 19L, 7L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(revGcBl, listOf("movz", 20L, 7L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(revGcTr, listOf("movz", 21L, 7L, 0L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpMv, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpSub, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        !((xaBeA64IrHasExactOpP(revXzr, listOf("mov-rr", 31L, 1L))) != null) &&
+        (xaBeA64IrHasExactOpP(revFpAlias, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpOff, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpLoop, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpEsc, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpCs, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpBr, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        (xaBeA64IrHasExactOpP(revFpCatch, listOf("ldur-x", 0L, 29L, -16L))) != null &&
+        !((xaBeA64IrHasExactOpP(revFpAlloca, listOf("ldur-x", 0L, 29L, -16L))) != null) &&
+        (xaBeA64IrHasExactOpP(revFpAlloca, listOf("ldur-x", 5L, 29L, -16L))) != null &&
+        !((xaBeA64IrHasExactOpP(revFpHeap, listOf("ldur-x", 0L, 29L, -16L))) != null))
     return revOk
 }
 
@@ -1358,15 +1358,15 @@ private fun xaBeA64R3CodegenSelftestPeepholeRound3Cmp(): Any? {
             listOf("ret")
         )
     )
-    val peep3Ok = (xaBeA64IrHasExactOpP(r3P, listOf("tbnz", 0L, 63L, 10L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("tbz", 1L, 2L, 10L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("ubfm", 2L, 2L, 10L, 10L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("sbfm", 3L, 3L, 8L, 47L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("cmp-r-lsl", 2L, 1L, 3L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("bcond", "gt", 10L)) != null &&
-        xaBeA64IrHasExactOpP(r3P, listOf("cmp-i", 8L, 92L)) != null &&
-        !(xaBeA64IrHasExactOpP(r3P, listOf("mov-rr", 9L, 0L)) != null) &&
-        xaBeA64IrHasExactOpP(r3P, listOf("movz", 11L, 5L, 0L)) != null &&
+    val peep3Ok = ((xaBeA64IrHasExactOpP(r3P, listOf("tbnz", 0L, 63L, 10L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("tbz", 1L, 2L, 10L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("ubfm", 2L, 2L, 10L, 10L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("sbfm", 3L, 3L, 8L, 47L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("cmp-r-lsl", 2L, 1L, 3L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("bcond", "gt", 10L))) != null &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("cmp-i", 8L, 92L))) != null &&
+        !((xaBeA64IrHasExactOpP(r3P, listOf("mov-rr", 9L, 0L))) != null) &&
+        (xaBeA64IrHasExactOpP(r3P, listOf("movz", 11L, 5L, 0L))) != null &&
         xaBeA64IrCountOpLoop(r3P, "str-x", 0L) == 2L)
     val frUnc = listOf(
         "a64-frame",
@@ -1440,14 +1440,14 @@ private fun xaBeA64R3CodegenSelftestPeepholeRound3Cmp(): Any? {
         listOf("ret")
     )
     val rcsCatch = xaBeA64RemapCalleeSaved(irCatchCs, frUnc, null, null, emptyMap())
-    val rcsOk = (!(xaBeA64IrHasOpP(rcsLeaf, "stp-off") != null) &&
-        !(xaBeA64IrHasOpP(rcsLeaf, "ldp-off") != null) &&
-        !(xaBeA64IrHasOpP(rcsLeaf, "ldp-post") != null) &&
+    val rcsOk = (!((xaBeA64IrHasOpP(rcsLeaf, "stp-off")) != null) &&
+        !((xaBeA64IrHasOpP(rcsLeaf, "ldp-off")) != null) &&
+        !((xaBeA64IrHasOpP(rcsLeaf, "ldp-post")) != null) &&
         !(xaBeA64IrUsesNegFpP(rcsLeaf) != null) &&
-        xaBeA64IrHasExactOpP(rcsLeaf, listOf("stp-pre", 29L, 30L, 31L, -2L)) != null &&
-        (xaBeA64CheckIrOpts(rcsLeaf, null, 0L, null)).first != null &&
-        xaBeA64IrHasOpP(rcsCatch, "stp-off") != null &&
-        xaBeA64IrHasOpP(rcsCatch, "ldp-off") != null)
+        (xaBeA64IrHasExactOpP(rcsLeaf, listOf("stp-pre", 29L, 30L, 31L, -2L))) != null &&
+        ((xaBeA64CheckIrOpts(rcsLeaf, null, 0L, null)).first) != null &&
+        (xaBeA64IrHasOpP(rcsCatch, "stp-off")) != null &&
+        (xaBeA64IrHasOpP(rcsCatch, "ldp-off")) != null)
     val frCnt = listOf(
         "a64-frame",
         true,
@@ -1716,10 +1716,10 @@ private fun xaBeA64R3CodegenSelftestSwOk(frUnc: Any?, frCnt: Any?, swOut: Any?, 
     val scmOkOut = xaBeA64PeepSinkColdMov(scmOkIr)
     val swOk = (xaBeA64IrIndexExact(swOut, listOf("tst-bm", 0L, 0L, 2L), 0L) < xaBeA64IrIndexExact(swOut, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
         xaBeA64IrIndexExact(swOut, listOf("cbz", 0L, nth(2L, nth(5L, swOut))), 0L) < xaBeA64IrIndexExact(swOut, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
-        (xaBeA64CheckIrOpts(swOut, true, 3L, null)).first != null &&
+        ((xaBeA64CheckIrOpts(swOut, true, 3L, null)).first) != null &&
         xaBeA64IrIndexExact(swHaz, listOf("cbz", 2L, 20L), 0L) > xaBeA64IrIndexExact(swHaz, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
         xaBeA64IrIndexExact(swX16a, listOf("movz", 16L, 46080L, 0L), 0L) < xaBeA64IrIndexExact(swX16a, listOf("movk", 16L, 37282L, 1L), 0L) &&
-        (xaBeA64CheckIrOpts(swX16a, null, 0L, null)).first != null &&
+        ((xaBeA64CheckIrOpts(swX16a, null, 0L, null)).first) != null &&
         xaBeA64IrIndexExact(swX16b, listOf("mul", 3L, 0L, 16L), 0L) > xaBeA64IrIndexExact(swX16b, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
         xaBeA64IrIndexExact(swX16c, listOf("cbz", 0L, 20L), 0L) > xaBeA64IrIndexExact(swX16c, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
         xaBeA64IrIndexExact(swX17a, listOf("csel", 0L, 2L, 17L, "gt"), 0L) > xaBeA64IrIndexExact(swX17a, listOf("stp-pre", 29L, 30L, 31L, -2L), 0L) &&
@@ -1749,10 +1749,10 @@ private fun xaBeA64R3CodegenSelftestFullAirLCompilation(frCnt: Any?): Any? {
     val r3Cr = xaBeA64CompileModOpts(r3Mod, r3Fmap, xaCmodNew(), null, true)
     val irR3 = if (xaAirErrP(r3Cr) != null) null else nth(0L, nth(0L, r3Cr.second))
     val isel3Ok = (!(xaAirErrP(r3Cr) != null) &&
-        (xaBeA64IrHasOpP(irR3, "tbnz") != null || xaBeA64IrHasOpP(irR3, "tbz") != null) &&
-        xaBeA64IrHasExactOpP(irR3, listOf("ubfm", 2L, 0L, 10L, 10L)) != null &&
-        xaBeA64IrHasOpP(irR3, "sbfm") != null &&
-        xaBeA64IrHasOpP(irR3, "cmp-r-lsl") != null &&
+        ((xaBeA64IrHasOpP(irR3, "tbnz")) != null || (xaBeA64IrHasOpP(irR3, "tbz")) != null) &&
+        (xaBeA64IrHasExactOpP(irR3, listOf("ubfm", 2L, 0L, 10L, 10L))) != null &&
+        (xaBeA64IrHasOpP(irR3, "sbfm")) != null &&
+        (xaBeA64IrHasOpP(irR3, "cmp-r-lsl")) != null &&
         xaBeA64RtFixedArity1("rt_b_cons") == 2L &&
         xaBeA64RtFixedArity1("rt_b_self") == 0L &&
         xaBeA64RtFixedArity1("rt_jit_invoke_tramp") == 7L &&
@@ -1784,12 +1784,12 @@ private fun xaBeA64R3CodegenSelftestFullAirLCompilation(frCnt: Any?): Any? {
             )
         )
     )
-    val mv3Ok = (!(xaBeA64IrHasOpP(mvDeadIr, "ldp-off") != null) &&
-        !(xaBeA64IrHasExactOpP(mvDeadIr, listOf("ldr-x", 16L, 28L, 224L)) != null) &&
-        xaBeA64IrHasExactOpP(mvDeadIr, listOf("str-x", 31L, 28L, 224L)) != null &&
-        xaBeA64IrHasExactOpP(mvLiveIr, listOf("ldp-off", 17L, 16L, 28L, 27L)) != null &&
-        xaBeA64IrHasExactOpP(mvLiveIr, listOf("ccmp-i", 17L, 1L, 4L, "eq")) != null &&
-        !(xaBeA64IrHasOpP(mvLiveIr, "bcond") != null))
+    val mv3Ok = (!((xaBeA64IrHasOpP(mvDeadIr, "ldp-off")) != null) &&
+        !((xaBeA64IrHasExactOpP(mvDeadIr, listOf("ldr-x", 16L, 28L, 224L))) != null) &&
+        (xaBeA64IrHasExactOpP(mvDeadIr, listOf("str-x", 31L, 28L, 224L))) != null &&
+        (xaBeA64IrHasExactOpP(mvLiveIr, listOf("ldp-off", 17L, 16L, 28L, 27L))) != null &&
+        (xaBeA64IrHasExactOpP(mvLiveIr, listOf("ccmp-i", 17L, 1L, 4L, "eq"))) != null &&
+        !((xaBeA64IrHasOpP(mvLiveIr, "bcond")) != null))
     return listOf(irR3, isel3Ok, mv3Ok)
 }
 
@@ -2145,7 +2145,7 @@ fun xaBeA64PcmixRun(copies: Any?, fr: Any?): Any? {
     val ins = reverse((xaBeA64EmitParcopyMovs(movs, fr, listOf(null, null, null))).first)
     val init = xaBeA64PcmixInit(copies, emptyMap(), emptyMap(), fr)
     val fin = xaBeA64PcmixSim(ins, init.first, init.second)
-    return (fin != null && xaBeA64PcmixCheck(copies, fin.first, fin.second, fr) != null)
+    return (fin != null && (xaBeA64PcmixCheck(copies, fin.first, fin.second, fr)) != null)
 }
 
 // Compile a standalone privileged AIR-L module with `main () -> (i64)` to a Linux AArch64 ELF64 executable
@@ -2830,8 +2830,8 @@ private fun xaBeA64RtSvMatchesP(fns: Any?, fnLblMap: Any?, svM: Any?): Any? {
         val blks = xaAirFnBlocks(fn)
         val nm = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
         val r = xaBeA64SvScanBlks(blks, 0L, xaAirVNblks(blks), fnLblMap, null)
-        val ok = (r.first != null && xaBeA64SvDepsOkP(r.second, svM) != null)
-        return (ok != null == svM.containsKey(nm) && xaBeA64RtSvMatchesP(fns.second, fnLblMap, svM) != null)
+        val ok = (r.first != null && (xaBeA64SvDepsOkP(r.second, svM)) != null)
+        return (ok != null == svM.containsKey(nm) && (xaBeA64RtSvMatchesP(fns.second, fnLblMap, svM)) != null)
     }
 }
 
@@ -2872,7 +2872,7 @@ private fun xaBeA64FullRtChunk(task: Any?): Any? {
     val fns = xaAirRtLowerRoutines(nth(1L, task), "aarch64", shared.first)
     val svM = shared.second
     val cm = xaBeA64CmodChunkInit(nth(2L, task), task.first)
-    if (xaBeA64RtSvMatchesP(fns, rtLbls, svM) != null) {
+    if ((xaBeA64RtSvMatchesP(fns, rtLbls, svM)) != null) {
         return xaBeA64CompileFnsPackedLoopSv(
             fns,
             rtLbls,
@@ -2891,7 +2891,7 @@ private fun xaBeA64FullRtChunk(task: Any?): Any? {
 
 // A prediction mismatch discards every packed worker result before linking.
 private fun xaBeA64FullRtLoweredP(chunks: Any?, i: Any?, n: Any?): Any? {
-    return (i >= n || (chunks[i.toInt()] != null && xaBeA64FullRtLoweredP(chunks, i + 1L, n) != null))
+    return (i >= n || (chunks[i.toInt()] != null && (xaBeA64FullRtLoweredP(chunks, i + 1L, n)) != null))
 }
 
 // Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
@@ -2927,7 +2927,7 @@ fun xaBeA64CompileFullRtPacked(rforms: Any?, sigs: Any?, fnLblMap: Any?, dataMap
         )
         val resVec = pmapVec(xaBeA64FullRtChunk, tasks)
         val newId = id0 + ((nworkers + 1L) * idStep)
-        if (xaBeA64FullRtLoweredP(resVec, 0L, nworkers) != null) {
+        if ((xaBeA64FullRtLoweredP(resVec, 0L, nworkers)) != null) {
             return xaBeA64ParMergePackedRes(
                 resVec,
                 0L,
@@ -3209,18 +3209,18 @@ fun xaBeA64AstSvExprLoop(stk: Any?, fnSigs: Any?, fnLblMap: Any?, deps: Any?): A
                     hn == "apply" -> {
                         if (pairp(args) &&
                             symbolp(args.first) &&
-                            run {
+                            (run {
                                 val an0 = symbolToString(args.first)
                                 val aAli = xaBiAliasP(an0)
                                 val an = if (aAli != null) xaBiName(an0) else an0
-                                ((aAli != null || !(xaSbHasP(an0, env) != null)) &&
+                                ((aAli != null || !((xaSbHasP(an0, env)) != null)) &&
                                     (an == "+" ||
                                         an == "*" ||
                                         an == "list" ||
                                         an == "vec" ||
                                         an == "append" ||
                                         an == "string-append"))
-                            } != null) {
+                            }) != null) {
                             return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)
                         } else {
                             return Pair(null, null)
@@ -3236,10 +3236,10 @@ fun xaBeA64AstSvExprLoop(stk: Any?, fnSigs: Any?, fnLblMap: Any?, deps: Any?): A
                             return Pair(null, null)
                         }
                     }
-                    xaSbHasP(hn, env) != null -> {
+                    (xaSbHasP(hn, env)) != null -> {
                         return Pair(null, null)
                     }
-                    xaSbHasP(hn, fnSigs) != null -> {
+                    (xaSbHasP(hn, fnSigs)) != null -> {
                         return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, Pair(xaBeA64FnLbl(hn, fnLblMap), deps))
                     }
                     xaBeA64AstSvBuiltinP(hn) != null -> {

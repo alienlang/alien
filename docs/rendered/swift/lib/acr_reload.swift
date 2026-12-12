@@ -302,7 +302,7 @@ enum AcrReload {
                 let pBt = pos[19]
                 if lId == 0 {
                     return Res.err("xao7: empty obj_id")
-                } else if !((flags & 2) == 0) == (lIn == 0) {
+                } else if !(((flags & 2) == 0) == (lIn == 0)) {
                     return Res.err("xao7: init flag does not match init_sym length")
                 } else if (isA64 != nil && !((lTb & 3) == 0)) {
                     return Res.err("xao7: AArch64 .text length is not 4-byte aligned")
@@ -467,7 +467,7 @@ enum AcrReload {
 
     /// Resolve BTBL/EXPORT cdata fields, using -2 for symbols that will be linked externally.
     private static func xao1RefOffset(_ name: String, _ sizes: [String: Int64]) -> Int64 {
-        if stringEqAt(name, 0, "@cdata+") != nil {
+        if (stringEqAt(name, 0, "@cdata+")) != nil {
             if Int64(name.count) == 7 {
                 return -1
             } else {
@@ -657,9 +657,9 @@ enum AcrReload {
             let actualSha = reloadSha256Hex(raw)
             if !(actualSha == expectedSha256) {
                 return Res.err("xao: sha256 mismatch")
-            } else if stringEqAt(raw, 0, "XAO7") != nil {
+            } else if (stringEqAt(raw, 0, "XAO7")) != nil {
                 return validateXao7Bytes(raw, actualSha, expectedArch)
-            } else if stringEqAt(raw, 0, "XAO1") != nil {
+            } else if (stringEqAt(raw, 0, "XAO1")) != nil {
                 return validateXao1Bytes(raw, actualSha, expectedArch)
             } else {
                 return Res.err("xao: unrecognized magic (expected XAO7 or XAO1)")
@@ -1175,7 +1175,7 @@ enum AcrReload {
         case .regcommitfleet(let owner, let vsn, let deadline):
             return regPublish(st, vsn, deadline, (owner, st.committed))
         case .regfleetcommitted(let owner):
-            return (st, (member(owner, st.committed) != nil ? ReloadRegResp.regok("committed") : ReloadRegResp.regerr("not committed")))
+            return (st, ((member(owner, st.committed)) != nil ? ReloadRegResp.regok("committed") : ReloadRegResp.regerr("not committed")))
         case .regforgetfleet(let owner):
             return (RegState(entries: st.entries, current: st.current, historyRev: st.historyRev, nextSeq: st.nextSeq, committed: forgetFleet(st.committed, owner, nil)), ReloadRegResp.regok("forgotten"))
         case .reggetcurrent:
@@ -1618,7 +1618,7 @@ enum AcrReload {
             if refused != nil {
                 return Res.ok(WorkValue.workrefused(phase + " request not deliverable: " + tryErrStr(sent)))
             } else if worker == nil {
-                return Res.err(phase + (remainingMs(deadline) == 0 ? " timed out" : " module unavailable"))
+                return Res.err(phase + ((remainingMs(deadline) == 0 ? " timed out" : " module unavailable")))
             } else if remainingMs(deadline) == 0 {
                 Sup.exitActor(worker, "kill")
                 return Res.err(phase + " timed out")
@@ -2254,7 +2254,7 @@ enum AcrReload {
     private static func fleetDupP<S, Q, R, K, X>(_ workers: [ReloadSrvPid<S, Q, R, K, X>]) -> Bool {
         if workers == nil {
             return nil
-        } else if member(workers.0, workers.1) != nil {
+        } else if (member(workers.0, workers.1)) != nil {
             return true
         } else {
             return fleetDupP(workers.1)

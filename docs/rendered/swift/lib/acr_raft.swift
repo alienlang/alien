@@ -1050,7 +1050,7 @@ enum AcrRaft {
         if vs == nil {
             return acc
         } else {
-            return countVotesVoters(vs.1, votes, (votes[vs.0, default: nil] != nil ? acc + 1 : acc))
+            return countVotesVoters(vs.1, votes, ((votes[vs.0, default: nil]) != nil ? acc + 1 : acc))
         }
     }
 
@@ -1495,8 +1495,8 @@ enum AcrRaft {
         let vs = rt.voters
         if (rt.configIndex > st.commitIndex ||
             nid < 0 ||
-            (tag == "cfg-add" && Rs.votersHas(vs, nid) != nil) ||
-            (tag == "cfg-rem" && (!(Rs.votersHas(vs, nid) != nil) || Int64(vs.count) <= 1))) {
+            (tag == "cfg-add" && (Rs.votersHas(vs, nid)) != nil) ||
+            (tag == "cfg-rem" && (!((Rs.votersHas(vs, nid)) != nil) || Int64(vs.count) <= 1))) {
             send(replyTo, RaftReplyControl.raftreply(ref, RaftResult.resbool(nil)))
             return rt
         } else {
@@ -1695,7 +1695,7 @@ enum AcrRaft {
     private static func nodeProgress(_ old: RaftNodeState, _ rt: RaftNodeRt) -> RaftNodeRt {
         let st0 = rt.st
         let vs = rt.voters
-        let st = ((Int64(vs.count) == 1 && Rs.votersHas(vs, st0.id) != nil) ? advanceCommitVoters(st0, vs, st0.lastIndex) : st0)
+        let st = ((Int64(vs.count) == 1 && (Rs.votersHas(vs, st0.id)) != nil) ? advanceCommitVoters(st0, vs, st0.lastIndex) : st0)
         let rt1 = ({
             if st.commitIndex > st.lastApplied {
                 let ap = applyCollect(st, Int64(rt.pendW.count) > 0, nil)
@@ -1708,7 +1708,7 @@ enum AcrRaft {
         }())
         let st1 = rt1.st
         let selfRemoved = (st1.role == "leader" &&
-            !(Rs.votersHas(rt1.voters, st1.id) != nil) &&
+            !((Rs.votersHas(rt1.voters, st1.id)) != nil) &&
             st1.commitIndex >= rt1.configIndex)
         let rt1b = (selfRemoved != nil ? raftnodertWithSt(rt1, raftnodestateWithRole(st1, "follower")) : rt1)
         let leader = rt1b.st.role == "leader"
@@ -1795,11 +1795,11 @@ enum AcrRaft {
         let lidle = (lidle0 < 100 ? lidle0 + 1 : 100)
         switch st.role {
         case "leader":
-            let rt0 = raftnodertWithLeaderIdle(rt, ((Int64(vs.count) == 1 && Rs.votersHas(vs, st.id) != nil) ? 0 : lidle))
+            let rt0 = raftnodertWithLeaderIdle(rt, ((Int64(vs.count) == 1 && (Rs.votersHas(vs, st.id)) != nil) ? 0 : lidle))
             return leaderRound(rt0)
         case "follower", "candidate":
             let rt0 = raftnodertWithLeaderIdle(rt, lidle)
-            if !(Rs.votersHas(vs, st.id) != nil) {
+            if !((Rs.votersHas(vs, st.id)) != nil) {
                 return rt0
             } else if idle >= electionTicks(st, Int64(vs.count), rt.store != nil) {
                 return startElection(raftnodertWithIdle(rt0, 0))
@@ -2058,13 +2058,13 @@ enum AcrRaft {
             let fwd = rs.statFwd + 1
             let offset = rs.counterOffset
             let c = offset + fwd
-            if Rw.chaosHit(rs.dropEvery, c) != nil {
+            if (Rw.chaosHit(rs.dropEvery, c)) != nil {
                 return setSt(rs, raftrouterstWithCounterOffset(offset + 1), raftrouterstWithStatDrop(rs.statDrop + 1))
-            } else if Rw.chaosHit(rs.dupEvery, c) != nil {
+            } else if (Rw.chaosHit(rs.dupEvery, c)) != nil {
                 routerDeliver(rs, from, to, rpc)
                 routerDeliver(rs, from, to, rpc)
                 return releaseHeld(setSt(rs, raftrouterstWithStatFwd(fwd), raftrouterstWithStatDup(rs.statDup + 1)))
-            } else if (Rw.chaosHit(rs.reorderEvery, c) != nil && rs.held == nil) {
+            } else if ((Rw.chaosHit(rs.reorderEvery, c)) != nil && rs.held == nil) {
                 return setSt(
                     rs,
                     raftrouterstWithCounterOffset(offset + 1),

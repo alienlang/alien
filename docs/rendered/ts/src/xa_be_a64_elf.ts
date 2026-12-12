@@ -4264,7 +4264,7 @@ function xaBeA64FnEncodeLoopEnv(forms: unknown, pos: unknown, fenv: unknown, acc
       case sym("tbnz"):
       {
         const lbl = nth(3n, form);
-        if (((!(al_vec_ref(fenv, 3n) === null)) && stringp(lbl) && (!(al_vec_ref(fenv, 3n)).has(lbl)))) {
+        if (((!(al_vec_ref(fenv, 3n) === null)) && stringp(lbl) && (!((al_vec_ref(fenv, 3n)).has(lbl))))) {
           const invBase = (al_eq(op, sym("tbnz")) ? 905969664n : 922746880n);
           const b = xaBeA64ChkU(nth(2n, form), 63n, "tbz bit");
           const b5 = (b >> 5n);

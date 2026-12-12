@@ -97,7 +97,7 @@ func xaSymWdContNodeP(_ tp: Any?) -> Any? {
         pairp(tp.1.1) &&
         xaProperListP(tp) != nil &&
         stringp(nth(1, tp)) &&
-        xaSymWdCtorP(nth(1, tp)) != nil &&
+        (xaSymWdCtorP(nth(1, tp))) != nil &&
         pairp(nth(2, tp)))
 }
 
@@ -271,7 +271,7 @@ func xaSymDropName(_ ms: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
 func xaSymMembersGen(_ tp: Any?) -> Any? {
     if xaSymLitP(tp) != nil {
         return [tp]
-    } else if (pairp(tp) && tp.0 == "or" && xaSymAllLitP(nth(1, tp)) != nil) {
+    } else if (pairp(tp) && tp.0 == "or" && (xaSymAllLitP(nth(1, tp))) != nil) {
         return nth(1, tp)
     } else {
         return nil
@@ -305,7 +305,7 @@ func xaSymJoinLim() -> Any? {
 func xaSymUnionAdd(_ ms: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return acc
-    } else if xaSymStrMemberP(ms.0, acc) != nil {
+    } else if (xaSymStrMemberP(ms.0, acc)) != nil {
         return xaSymUnionAdd(ms.1, acc)
     } else {
         return xaSymUnionAdd(ms.1, (ms.0, acc))
@@ -335,9 +335,9 @@ func xaSymJoinGen(_ d1: Any?, _ d2: Any?) -> Any? {
         xaGtypOrP(d2) != nil &&
         xaSymOrInfP(d1) == nil &&
         xaSymOrInfP(d2) == nil &&
-        xaSymAllLitP(nth(1, d1)) != nil &&
-        xaSymAllLitP(nth(1, d2)) != nil &&
-        xaGtypOrSetEqP(nth(1, d1), nth(1, d2)) != nil) {
+        (xaSymAllLitP(nth(1, d1))) != nil &&
+        (xaSymAllLitP(nth(1, d2))) != nil &&
+        (xaGtypOrSetEqP(nth(1, d1), nth(1, d2))) != nil) {
         return d1
     } else {
         let a = xaSymMembersGen(d1)
@@ -480,7 +480,7 @@ func xaSymNarrowIn(_ cur: Any?, _ nm: Any?, _ truth: Any?) -> Any? {
     if ms == nil {
         return xaSymNarrowWide(cur, nm, truth)
     } else if truth != nil {
-        if xaSymNameMemberP(nm, ms) != nil {
+        if (xaSymNameMemberP(nm, ms)) != nil {
             return (true, xaSymMk(nm))
         } else {
             return (true, "__err__")
@@ -544,7 +544,7 @@ func xaSymEqTestPair(_ args: Any?, _ mset: Any?) -> Any? {
 func xaSymMonoEqFact(_ hn: Any?, _ args: Any?, _ env: Any?, _ funs: Any?, _ mset: Any?, _ truth: Any?) -> Any? {
     if (xaStrIn(xaBiName(hn), "eq", "equal")) == nil {
         return nil
-    } else if (xaBiAliasP(hn) == nil && (xaSbHasP(hn, env) != nil || xaSbHasP(hn, funs) != nil)) {
+    } else if (xaBiAliasP(hn) == nil && ((xaSbHasP(hn, env)) != nil || (xaSbHasP(hn, funs)) != nil)) {
         return nil
     } else if (pairp(args) && pairp(args.1) && args.1.1 == nil) == nil {
         return nil
@@ -604,7 +604,7 @@ func xaSymMonoRefine(_ tp: Any?, _ tgt: Any?) -> Any? {
     } else {
         let nm = xaSymLitName(tgt)
         if ms != nil {
-            if xaSymNameMemberP(nm, ms) != nil {
+            if (xaSymNameMemberP(nm, ms)) != nil {
                 return tgt
             } else {
                 return "dead"
@@ -699,7 +699,7 @@ func xaSymCaseKeysScan(_ ks: Any?, _ ms: Any?, _ covered: Any?) -> Any? {
             return xaSymQuotedKeyErr(k)
         } else if (nm == nil || (xaSymNameMemberP(nm, ms)) == nil) {
             fatalError("Type error: unreachable case arm " + xaSymKeyDisp(k) + " not in " + xaSymDescDisp(ms))
-        } else if xaSymStrMemberP(nm, covered) != nil {
+        } else if (xaSymStrMemberP(nm, covered)) != nil {
             fatalError("Type error: duplicate case arm '" + nm)
         } else {
             return xaSymCaseKeysScan(ks.1, ms, (nm, covered))
@@ -717,7 +717,7 @@ func xaSymCaseKeysSafe(_ ks: Any?, _ ms: Any?, _ covered: Any?) -> Any? {
         return xaSymCaseKeysSafe(
             ks.1,
             ms,
-            ((nm != nil && xaSymNameMemberP(nm, ms) != nil) ? (nm, covered) : covered)
+            ((nm != nil && (xaSymNameMemberP(nm, ms)) != nil) ? (nm, covered) : covered)
         )
     }
 }
@@ -738,7 +738,7 @@ func xaSymCaseKeysOpen(_ ks: Any?, _ ms: Any?, _ covered: Any?) -> Any? {
             fatalError("Type error: unreachable case arm " + xaSymKeyDisp(k) + " not in " + xaSymDescDisp(ms))
         } else if nm == nil {
             return xaSymCaseKeysOpen(ks.1, ms, covered)
-        } else if xaSymStrMemberP(nm, covered) != nil {
+        } else if (xaSymStrMemberP(nm, covered)) != nil {
             fatalError("Type error: duplicate case arm '" + nm)
         } else {
             return xaSymCaseKeysOpen(ks.1, ms, (nm, covered))
@@ -798,7 +798,7 @@ func xaSymCaseAnyDefP(_ cls: Any?) -> Any? {
 func xaSymCaseMissing(_ ms: Any?, _ covered: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if xaSymStrMemberP(xaSymLitName(ms.0), covered) != nil {
+    } else if (xaSymStrMemberP(xaSymLitName(ms.0), covered)) != nil {
         return xaSymCaseMissing(ms.1, covered)
     } else {
         return ms.0
@@ -847,7 +847,7 @@ func xaSymCaseChkGen(_ scrut: Any?, _ vt: Any?, _ cls: Any?, _ hasdef: Any?) -> 
         if ms == nil {
             return hasdef
         } else {
-            return (xaSymCaseVerify(ms, cls, (pairp(ms.1) && xaSymOrInfP(vt) == nil)) != nil || hasdef != nil)
+            return ((xaSymCaseVerify(ms, cls, (pairp(ms.1) && xaSymOrInfP(vt) == nil))) != nil || hasdef != nil)
         }
     }
 }
@@ -934,7 +934,7 @@ func xaTypNilOkSomeP(_ ms: Any?) -> Any? {
 func xaTypCompatIntoSomeP(_ ms: Any?, _ ta: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if xaTypCompatP(ta, ms.0) != nil {
+    } else if (xaTypCompatP(ta, ms.0)) != nil {
         return true
     } else {
         return xaTypCompatIntoSomeP(ms.1, ta)
@@ -945,7 +945,7 @@ func xaTypCompatIntoSomeP(_ ms: Any?, _ ta: Any?) -> Any? {
 func xaTypCompatSomeP(_ ms: Any?, _ tk: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if xaTypCompatP(ms.0, tk) != nil {
+    } else if (xaTypCompatP(ms.0, tk)) != nil {
         return true
     } else {
         return xaTypCompatSomeP(ms.1, tk)
@@ -977,7 +977,7 @@ func xaGtypNumJoinBase(_ s1: Any?, _ s2: Any?) -> Any? {
         return nil
     } else if ((xaStrIn(s1, "int", "num")) == nil && (xaStrIn(s2, "int", "num")) == nil) {
         return nil
-    } else if (xaStrIn(s1, "i64", "int") != nil && xaStrIn(s2, "i64", "int") != nil) {
+    } else if ((xaStrIn(s1, "i64", "int")) != nil && (xaStrIn(s2, "i64", "int")) != nil) {
         return "int"
     } else {
         return "num"

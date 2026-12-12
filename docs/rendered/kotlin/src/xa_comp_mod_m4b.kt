@@ -82,7 +82,7 @@ fun xaQsInsHasP(ops: Any?, lbls: Any?): Any? {
         !pairp(ops) -> {
             return null
         }
-        (stringp(ops.first) && xaQsLblInP(ops.first, lbls) != null) -> {
+        (stringp(ops.first) && (xaQsLblInP(ops.first, lbls)) != null) -> {
             return true
         }
         else -> {
@@ -98,7 +98,7 @@ fun xaQsRewriteIr(ir: Any?, lbls: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val ins = ir.first
-        val hit = (pairp(ins) && xaQsInsHasP(ins.second, lbls) != null)
+        val hit = (pairp(ins) && (xaQsInsHasP(ins.second, lbls)) != null)
         return xaQsRewriteIr(
             ir.second,
             lbls,
@@ -846,7 +846,7 @@ private fun xaAirM4bExportsArityLoop(names: Any?, cmod: Any?, funs: Any?, mode: 
         return mode == "zero"
     } else {
         val nm = names.first
-        if (!(xaAirM4bExportP(cmod, nm) != null)) {
+        if (!((xaAirM4bExportP(cmod, nm)) != null)) {
             return xaAirM4bExportsArityLoop(names.second, cmod, funs, mode)
         } else {
             val rec = xaSbGetVal(nm, funs)
@@ -873,30 +873,30 @@ private fun xaAirM4bExportsArityLoop(names: Any?, cmod: Any?, funs: Any?, mode: 
 // True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
 fun xaAirM4bExportsAllZeroP(cmod: Any?): Any? {
     return (cmod != null &&
-        xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), "zero") != null)
+        (xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), "zero")) != null)
 }
 
 // True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
 fun xaAirM4bExportsHasReplStepP(cmod: Any?): Any? {
     return (cmod != null &&
-        xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), "repl") != null)
+        (xaAirM4bExportsArityLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), "repl")) != null)
 }
 
 // Compute the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime set `rt-kept`, `u-refs`, and `bclo-refs0`.
 fun xaAirM4bTrampMaskFromKept(cliMainP: Any?, rtKept: Any?, uRefs: Any?, bcloRefs0: Any?): Any? {
     val m0 = if (cliMainP != null) 1L else 0L
-    val m1 = if (xaSbHasP("rt_gc_run", rtKept) != null) m0 or 2L else m0
-    val tryP = (xaSbHasP("rt_b_xa_try", rtKept) != null ||
+    val m1 = if ((xaSbHasP("rt_gc_run", rtKept)) != null) m0 or 2L else m0
+    val tryP = ((xaSbHasP("rt_b_xa_try", rtKept)) != null ||
         xaAirRtRefsUseTryP(uRefs) != null ||
-        xaSbHasP("rt_w2p_try_fresh_arena", rtKept) != null ||
-        xaSbHasP("rt_w2p_exec_future_inline_try", rtKept) != null)
+        (xaSbHasP("rt_w2p_try_fresh_arena", rtKept)) != null ||
+        (xaSbHasP("rt_w2p_exec_future_inline_try", rtKept)) != null)
     val catchP = (!(tryP != null) &&
-        (xaSbHasP("rt_catch_barrier", rtKept) != null ||
-            xaSbHasP("rt_unwind_return", rtKept) != null ||
-            xaSbHasP("rt_bad_ret", rtKept) != null ||
-            xaSbHasP("rt_w2p_call_clo_barrier", rtKept) != null ||
-            xaAirRtInListP("rt_catch_barrier", uRefs) != null ||
-            xaAirRtInListP("rt_unwind_return", uRefs) != null))
+        ((xaSbHasP("rt_catch_barrier", rtKept)) != null ||
+            (xaSbHasP("rt_unwind_return", rtKept)) != null ||
+            (xaSbHasP("rt_bad_ret", rtKept)) != null ||
+            (xaSbHasP("rt_w2p_call_clo_barrier", rtKept)) != null ||
+            (xaAirRtInListP("rt_catch_barrier", uRefs)) != null ||
+            (xaAirRtInListP("rt_unwind_return", uRefs)) != null))
     val m2 = run {
         when {
             tryP != null -> {
@@ -911,54 +911,54 @@ fun xaAirM4bTrampMaskFromKept(cliMainP: Any?, rtKept: Any?, uRefs: Any?, bcloRef
         }
     }
     val m3 = run {
-        if (xaSbHasP("rt_clone_thread", rtKept) != null ||
-            xaSbHasP("rt_pal_spawn_thread", rtKept) != null ||
-            xaSbHasP("rt_pal_thread_spawn", rtKept) != null) {
+        if ((xaSbHasP("rt_clone_thread", rtKept)) != null ||
+            (xaSbHasP("rt_pal_spawn_thread", rtKept)) != null ||
+            (xaSbHasP("rt_pal_thread_spawn", rtKept)) != null) {
             m2 or 8L
         } else {
             m2
         }
     }
     val m4 = run {
-        if (xaSbHasP("rt_tail_guard", rtKept) != null ||
-            xaSbHasP("rt_tail_guard_chk", rtKept) != null ||
-            xaAirRtInListP("rt_tail_guard", uRefs) != null) {
+        if ((xaSbHasP("rt_tail_guard", rtKept)) != null ||
+            (xaSbHasP("rt_tail_guard_chk", rtKept)) != null ||
+            (xaAirRtInListP("rt_tail_guard", uRefs)) != null) {
             m3 or 32L
         } else {
             m3
         }
     }
     val m5 = run {
-        if (xaSbHasP("rt_call_clo_vec", rtKept) != null ||
-            xaSbHasP("rt_b_apply", rtKept) != null ||
-            xaSbHasP("rt_w1s_apply", rtKept) != null ||
-            xaSbHasP("rt_apply_list", rtKept) != null ||
-            xaSbHasP("rt_apply_list_plain", rtKept) != null ||
-            xaSbHasP("rt_w2p_task_vec_entry", rtKept) != null ||
-            xaSbHasP("rt_call_clo_task_vec", rtKept) != null) {
+        if ((xaSbHasP("rt_call_clo_vec", rtKept)) != null ||
+            (xaSbHasP("rt_b_apply", rtKept)) != null ||
+            (xaSbHasP("rt_w1s_apply", rtKept)) != null ||
+            (xaSbHasP("rt_apply_list", rtKept)) != null ||
+            (xaSbHasP("rt_apply_list_plain", rtKept)) != null ||
+            (xaSbHasP("rt_w2p_task_vec_entry", rtKept)) != null ||
+            (xaSbHasP("rt_call_clo_task_vec", rtKept)) != null) {
             m4 or 64L
         } else {
             m4
         }
     }
     val m6 = run {
-        if (xaSbHasP("rt_b_cli_args", rtKept) != null ||
-            xaAirRtInListP("rt_b_cli_args", uRefs) != null ||
-            xaAirRtInListP("rt_clo_cli_args", bcloRefs0) != null) {
+        if ((xaSbHasP("rt_b_cli_args", rtKept)) != null ||
+            (xaAirRtInListP("rt_b_cli_args", uRefs)) != null ||
+            (xaAirRtInListP("rt_clo_cli_args", bcloRefs0)) != null) {
             m5 or 128L
         } else {
             m5
         }
     }
     val sbljP = (tryP != null ||
-        xaSbHasP("rt_fatal_str", rtKept) != null ||
-        xaSbHasP("rt_b_error", rtKept) != null ||
-        xaSbHasP("rt_w2s_error_uncaught", rtKept) != null ||
-        xaSbHasP("rt_sb_longjmp", rtKept) != null ||
-        xaSbHasP("rt_jit_invoke_tramp", rtKept) != null ||
-        xaSbHasP("rt_w2p_actor_catch", rtKept) != null)
+        (xaSbHasP("rt_fatal_str", rtKept)) != null ||
+        (xaSbHasP("rt_b_error", rtKept)) != null ||
+        (xaSbHasP("rt_w2s_error_uncaught", rtKept)) != null ||
+        (xaSbHasP("rt_sb_longjmp", rtKept)) != null ||
+        (xaSbHasP("rt_jit_invoke_tramp", rtKept)) != null ||
+        (xaSbHasP("rt_w2p_actor_catch", rtKept)) != null)
     val m7 = if (sbljP != null) m6 or 256L else m6
-    if (xaSbHasP("rt_crc32c_raw", rtKept) != null || xaSbHasP("rt_crc32c_hw", rtKept) != null) {
+    if ((xaSbHasP("rt_crc32c_raw", rtKept)) != null || (xaSbHasP("rt_crc32c_hw", rtKept)) != null) {
         return m7 or 512L
     } else {
         return m7
@@ -967,16 +967,16 @@ fun xaAirM4bTrampMaskFromKept(cliMainP: Any?, rtKept: Any?, uRefs: Any?, bcloRef
 
 // Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 fun xaAirM4bExportP(cmod: Any?, nm: Any?): Any? {
-    return (xaSbHasP(nm, xaCmodXcmfuns(cmod)) != null &&
-        xaStrInListP(nm, xaCmodXcmfunord(cmod)) != null &&
-        run {
+    return ((xaSbHasP(nm, xaCmodXcmfuns(cmod))) != null &&
+        (xaStrInListP(nm, xaCmodXcmfunord(cmod))) != null &&
+        (run {
             val exps = xaCmodXcmexports(cmod)
             if (exps == null) {
                 (xaSbGetVal(nm, xaCmodXcmlocals(cmod))) == null
             } else {
                 xaStrInListP(nm, exps)
             }
-        } != null)
+        }) != null)
 }
 
 // Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
@@ -986,8 +986,8 @@ fun xaAirM4bMainExportP(cmod: Any?): Any? {
 
 // True when `cmod` exports both `--compile-daemon` hooks (`xa-daemon-prefix` and `xa-daemon-compile`).
 fun xaAirM4bDaemonExportP(cmod: Any?): Any? {
-    return (xaAirM4bExportP(cmod, "xa-daemon-prefix") != null &&
-        xaAirM4bExportP(cmod, "xa-daemon-compile") != null)
+    return ((xaAirM4bExportP(cmod, "xa-daemon-prefix")) != null &&
+        (xaAirM4bExportP(cmod, "xa-daemon-compile")) != null)
 }
 
 // Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
@@ -1011,8 +1011,8 @@ fun xaAirM4bNonjitStubsIr(rtNames: Any?): Any? {
     val a0 = null
     val a1 = if ((xaSbHasP("rt_sandbox_worker_main", rtNames)) == null) xaAsm(a0, label("rt_sandbox_worker_main"), movRi(7L, 1L), movRi(0L, 231L), syscall()) else a0
     val a2 = run {
-        if (!(xaSbHasP("rt_w2s_jit_cli_exec", rtNames) != null ||
-            xaSbHasP("rt_aot_jit_cli_exec", rtNames) != null)) {
+        if (!((xaSbHasP("rt_w2s_jit_cli_exec", rtNames)) != null ||
+            (xaSbHasP("rt_aot_jit_cli_exec", rtNames)) != null)) {
             xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7L, 1L), movRi(0L, 231L), syscall())
         } else {
             a1
@@ -1130,7 +1130,7 @@ private fun xaAirM4bParFusedLowerLoop(hfuncs: Any?, dataKinds: Any?, bcloTbl: An
         val jit1 = (jitP != null ||
             xaAirRtJitFnNameP(xaAirFnName(afn3)) != null ||
             xaAirM4bAnyFullRuntimeRefP(fnRefs) != null ||
-            xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc) != null)
+            (xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)) != null)
         val rr = if (jit1 != null) Pair(rtSeen, rtAcc) else xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc)
         return xaAirM4bParFusedLowerLoop(
             hfuncs.second,
@@ -1202,7 +1202,7 @@ private fun xaAirM4bParFusedStreamLoop(hfuncs: Any?, dataKinds: Any?, fnLblMap: 
         val jit1 = (jitP != null ||
             xaAirRtJitFnNameP(xaAirFnName(afn3)) != null ||
             xaAirM4bAnyFullRuntimeRefP(fnRefs) != null ||
-            xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc) != null)
+            (xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)) != null)
         val rr = if (jit1 != null) Pair(rtSeen, rtAcc) else xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc)
         val res = xaBeX64CompileFnWithFactsNhr(
             afn4, fnLblMap, dataMap, mod, null, null, target, null, ptwNogc, nhrCtx
@@ -1405,8 +1405,8 @@ private fun xaAirM4bInlineThinCands(names: Any?, funs: Any?, counts: Any?, utbl:
             run {
                 if (cost != null &&
                     nth(1L, cost) == 0L &&
-                    cost.first <= (if (xaSbHasP(name, privs) != null) 28L else 16L)) {
-                    (acc + (name to if (xaSbHasP(name, privs) != null) 0L else -1L))
+                    cost.first <= (if ((xaSbHasP(name, privs)) != null) 28L else 16L)) {
+                    (acc + (name to if ((xaSbHasP(name, privs)) != null) 0L else -1L))
                 } else {
                     acc
                 }
@@ -1445,7 +1445,7 @@ fun xaAirM4bInlinePrivate(names: Any?, locals: Any?, exports: Any?, acc: Any?): 
             names.second,
             locals,
             exports,
-            if (xaSbGetVal(name, locals) != null && !(xaSbHasP(name, exports) != null)) Pair(name, acc) else acc
+            if ((xaSbGetVal(name, locals)) != null && !((xaSbHasP(name, exports)) != null)) Pair(name, acc) else acc
         )
     }
 }
@@ -1467,10 +1467,10 @@ fun xaAirM4bInlineSafeInsts(insts: Any?, i: Any?, n: Any?, vt: Any?, kinds: Any?
                 op == "h.mv.call" ||
                 (op == "call.rt" && xaAirVFbipRtP(xaAirVCalleeName(xaAirInstArgs(ins))) != null)) &&
             !(xaAirVIsConsumingP(ins) != null) &&
-            !(xaAirVHasFactP(xaAirInstFacts(ins), "unique") != null) &&
-            !(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt) != null) &&
-            xaAirM4bInlineDataOkP(xaAirInstArgs(ins), kinds) != null &&
-            xaAirM4bInlineSafeInsts(insts, i + 1L, n, vt, kinds) != null)
+            !((xaAirVHasFactP(xaAirInstFacts(ins), "unique")) != null) &&
+            !((xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt)) != null) &&
+            (xaAirM4bInlineDataOkP(xaAirInstArgs(ins), kinds)) != null &&
+            (xaAirM4bInlineSafeInsts(insts, i + 1L, n, vt, kinds)) != null)
     }
 }
 
@@ -1484,7 +1484,7 @@ private fun xaAirM4bInlineDataOkP(args: Any?, kinds: Any?): Any? {
         (xaAirVOpTag(args.first) == "imm-data" && kinds[xaAirVOpArg1(args.first).toString()] == "f64") -> {
             return xaAirM4bInlineDataOkP(args.second, kinds)
         }
-        xaAirOptHInlineDataOkP(listOf(args.first), kinds) != null -> {
+        (xaAirOptHInlineDataOkP(listOf(args.first), kinds)) != null -> {
             return xaAirM4bInlineDataOkP(args.second, kinds)
         }
         else -> {
@@ -1507,7 +1507,7 @@ fun xaAirM4bInlineReturningBlock(blk: Any?, sigs: Any?, nrets: Any?, rets: Any?,
         (sig != null &&
             xaAirTermAttrs(term) == null &&
             nth(1L, sig) == nrets &&
-            ((nrets == 1L && tret == rets.first) || (nrets > 1L && nth(4L, sig) != null))) -> {
+            ((nrets == 1L && tret == rets.first) || (nrets > 1L && (nth(4L, sig)) != null))) -> {
             val fr = xaAirM4bInlineResults(rets, used, next, null)
             val dsts = fr.first
             val c = xaAirMkInst(
@@ -1569,10 +1569,10 @@ fun xaAirM4bInlineCalleeBlocks(blocks: Any?, i: Any?, n: Any?, vt: Any?, kinds: 
         val ins = xaAirBlkInsts(blk)
         val term = xaAirBlkTerm(blk)
         val op = xaAirTermOp(term)
-        if (!(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
-            xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt) != null &&
-            xaAirM4bInlineSafeInsts(ins, 0L, ins.size, vt, kinds) != null &&
-            if (op == "ret") (xaAirTermAttrs(term) == null && xaListLen(xaAirTermArgs(term)) == nrets) else (op == "jump" || op == "br" || op == "switch" || op == "trap" || xaAirVTailcallOpP(op) != null) != null) {
+        if (!((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
+            (xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt)) != null &&
+            (xaAirM4bInlineSafeInsts(ins, 0L, ins.size, vt, kinds)) != null &&
+            (if (op == "ret") (xaAirTermAttrs(term) == null && xaListLen(xaAirTermArgs(term)) == nrets) else (op == "jump" || op == "br" || op == "switch" || op == "trap" || xaAirVTailcallOpP(op) != null)) != null) {
             val r = xaAirM4bInlineReturningBlock(blk, sigs, nrets, rets, vt, next)
             if (r != null) {
                 return xaAirM4bInlineCalleeBlocks(
@@ -1613,12 +1613,12 @@ fun xaAirM4bInlineAirCandidates(fns: Any?, plan: Any?, sigs: Any?, kinds: Any?, 
             if (sig != null &&
                 nrets > 0L &&
                 xaListLen(rets) == nrets &&
-                (nrets == 1L || nth(4L, sig) != null) &&
+                (nrets == 1L || (nth(4L, sig)) != null) &&
                 nb <= 16L &&
                 xaAirFnCaps(fn) == 0L &&
                 !(xaAirOptHInlineFnForbiddenAttrP(fn) != null) &&
-                xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn)) != null &&
-                xaAirM4bInlineCapfreeP(fn, fmap) != null) {
+                (xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))) != null &&
+                (xaAirM4bInlineCapfreeP(fn, fmap)) != null) {
                 xaAirM4bInlineCalleeBlocks(
                     blocks,
                     0L,
@@ -1774,10 +1774,10 @@ fun xaAirM4bInlineCallCandidate(ins: Any?, caller: Any?, candidates: Any?): Any?
     val vt = xaAirFnValtbl(caller)
     if (cand != null &&
         (attrs == null || attrs == listOf(listOf("mv-exact", true))) &&
-        !(xaAirVHasFactP(xaAirInstFacts(ins), "unique") != null) &&
-        !(xaAirOptHInlineDstsUniqueP(dsts, vt) != null) &&
-        xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand)) != null &&
-        xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(cand), vt) != null) {
+        !((xaAirVHasFactP(xaAirInstFacts(ins), "unique")) != null) &&
+        !((xaAirOptHInlineDstsUniqueP(dsts, vt)) != null) &&
+        (xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand))) != null &&
+        (xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(cand), vt)) != null) {
         return cand
     } else {
         return null
@@ -1808,7 +1808,7 @@ fun xaAirM4bInlineBlock(ins: Any?, i: Any?, n: Any?, curName: Any?, params: Any?
                     null
                 }
                 thinP != null -> {
-                    if (nth(7L, ctx) < 16L && !(nth(8L, ctx) != null)) {
+                    if (nth(7L, ctx) < 16L && !((nth(8L, ctx)) != null)) {
                         cand0
                     } else {
                         null
@@ -1963,7 +1963,7 @@ fun xaAirM4bInlineBlocks(blocks: Any?, i: Any?, n: Any?, caller: Any?, candidate
                 nth(5L, r),
                 nth(6L, ctx),
                 nth(6L, r),
-                ((i + 1L) < n && xaAirVHasAttrP(xaAirBlkAttrs(blocks[(i + 1L).toInt()]), "cold") != null)
+                ((i + 1L) < n && (xaAirVHasAttrP(xaAirBlkAttrs(blocks[(i + 1L).toInt()]), "cold")) != null)
             )
         )
     }
@@ -1974,7 +1974,7 @@ fun xaAirM4bInlineBlocks(blocks: Any?, i: Any?, n: Any?, caller: Any?, candidate
 fun xaAirM4bInlineAirOne(fn: Any?, candidates: Any?, thin: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    if (nb <= 0L || !(xaAirOptHInlineHasSiteP(blocks, 0L, nb, candidates, xaAirFnName(fn)) != null)) {
+    if (nb <= 0L || !((xaAirOptHInlineHasSiteP(blocks, 0L, nb, candidates, xaAirFnName(fn))) != null)) {
         return fn
     } else {
         val nf = xaAirM4bInlineBlocks(
@@ -2093,7 +2093,7 @@ private fun xaAirM4bMjScan(blocks: Any?, b: Any?, nb: Any?, cnt: Any?, region: A
             b + 1L,
             nb,
             if (term == null) cnt else xaAirM4bMjCount(xaAirTermArgs(term), cnt),
-            (region != null || xaAirM4bMjRegionP(insts, 0L, insts.size) != null)
+            (region != null || (xaAirM4bMjRegionP(insts, 0L, insts.size)) != null)
         )
     }
 }
@@ -2104,7 +2104,7 @@ private fun xaAirM4bMjFactsInP(pfs: Any?, afs: Any?): Any? {
         pfs == null -> {
             return true
         }
-        xaAirM4bMjMemP(pfs.first, afs) != null -> {
+        (xaAirM4bMjMemP(pfs.first, afs)) != null -> {
             return xaAirM4bMjFactsInP(pfs.second, afs)
         }
         else -> {
@@ -2164,7 +2164,7 @@ private fun xaAirM4bMjBind(ps: Any?, args: Any?, vt: Any?, blocks: Any?, subst: 
         !(xaAirVOpTag(a) == "var") -> {
             return null
         }
-        !(xaAirM4bMjFactsInP(nth(2L, ps.first), xaAirM4bMjArgFacts(xaAirVOpArg1(a), vt, blocks)) != null) -> {
+        !((xaAirM4bMjFactsInP(nth(2L, ps.first), xaAirM4bMjArgFacts(xaAirVOpArg1(a), vt, blocks))) != null) -> {
             return null
         }
         else -> {
@@ -2186,9 +2186,9 @@ private fun xaAirM4bMjTarget(term: Any?, self: Any?, entry: Any?, blocks: Any?, 
         !(nm == entry) &&
         cnt[nm] == 1L &&
         !absorbed.containsKey(ci) &&
-        !(xaAirVHasAttrP(xaAirBlkAttrs(c), "handler") != null) &&
-        !(xaAirVHasAttrP(xaAirBlkAttrs(c), "loop-header") != null) &&
-        xaAirM4bMjUnpinnedP(xaAirBlkInsts(c), 0L, xaAirBlkInsts(c).size) != null) {
+        !((xaAirVHasAttrP(xaAirBlkAttrs(c), "handler")) != null) &&
+        !((xaAirVHasAttrP(xaAirBlkAttrs(c), "loop-header")) != null) &&
+        (xaAirM4bMjUnpinnedP(xaAirBlkInsts(c), 0L, xaAirBlkInsts(c).size)) != null) {
         return ci
     } else {
         return null
@@ -2962,7 +2962,7 @@ private fun xaAirM4bF64RtFreshP(op: Any?, args: Any?): Any? {
 
 // True when `call.rt` callee `rtn` is guaranteed to return a boxed `f64` value (may alias its input, e.g. `rt_b_f64`).
 private fun xaAirM4bF64RtKnownP(op: Any?, args: Any?): Any? {
-    return (xaAirM4bF64RtFreshP(op, args) != null ||
+    return ((xaAirM4bF64RtFreshP(op, args)) != null ||
         (op == "call.rt" &&
             pairp(args) &&
             xaAirVOpTag(args.first) == "imm-sym" &&
@@ -3029,7 +3029,7 @@ private fun xaAirM4bF64EscInsts(insts: Any?, i: Any?, n: Any?, allowUnboxP: Any?
             i + 1L,
             n,
             allowUnboxP,
-            if (xaAirM4bF64RtSafeUseP(op, args, allowUnboxP) != null) esc else xaAirM4bMarkOps(args, esc)
+            if ((xaAirM4bF64RtSafeUseP(op, args, allowUnboxP)) != null) esc else xaAirM4bMarkOps(args, esc)
         )
     }
 }
@@ -3092,7 +3092,7 @@ private fun xaAirM4bHasF64BoxP(blocks: Any?, b: Any?, nb: Any?): Any? {
         return null
     } else {
         val iv = xaAirBlkInsts(blocks[b.toInt()])
-        if (xaAirM4bHasF64BoxInstsP(iv, 0L, iv.size) != null) {
+        if ((xaAirM4bHasF64BoxInstsP(iv, 0L, iv.size)) != null) {
             return true
         } else {
             return xaAirM4bHasF64BoxP(blocks, b + 1L, nb)
@@ -3127,8 +3127,8 @@ private fun xaAirM4bF64CleanInsts(insts: Any?, i: Any?, n: Any?, vt: Any?, kinds
         }
         val ds = xaAirInstDsts(ins)
         val d0 = if (pairp(ds) && ds.second == null) xaAirVDstName(ds.first) else null
-        val uq = (xaAirVHasFactP(xaAirInstFacts(ins), "unique") != null ||
-            (d0 != null && xaAirOptHInlineDstsUniqueP(ds, vt) != null))
+        val uq = ((xaAirVHasFactP(xaAirInstFacts(ins), "unique")) != null ||
+            (d0 != null && (xaAirOptHInlineDstsUniqueP(ds, vt)) != null))
         val a0v = if (pairp(args) && args.second == null && xaAirVOpTag(args.first) == "var") xaAirVOpArg1(args.first) else null
         when {
             (d0 != null &&
@@ -3164,15 +3164,15 @@ private fun xaAirM4bF64CleanInsts(insts: Any?, i: Any?, n: Any?, vt: Any?, kinds
                 a0v != null &&
                 op == "h.f64.box" &&
                 (nth(1L, st)).containsKey(a0v) &&
-                run {
+                (run {
                     val x = (nth(1L, st))[a0v]
-                    (!(xaAirVHasFactP(xaAirVValFacts(x, vt), "unique") != null) &&
+                    (!((xaAirVHasFactP(xaAirVValFacts(x, vt), "unique")) != null) &&
                         (((nth(2L, st)).containsKey(x) &&
                                 xaAirM4bLiveUse(x, uses, nth(4L, st)) == 1L &&
                                 xaAirM4bLiveUse(a0v, uses, nth(4L, st)) == 1L) ||
                             (!esc.containsKey(d0) &&
-                                ((nth(3L, st)).containsKey(x) || xaAirOptHFactsSatisfyP(xaAirVValFacts(x, vt), "f64") != null))))
-                } != null) -> {
+                                ((nth(3L, st)).containsKey(x) || (xaAirOptHFactsSatisfyP(xaAirVValFacts(x, vt), "f64")) != null))))
+                }) != null) -> {
                 val x = (nth(1L, st))[a0v]
                 val fr1 = if ((nth(2L, st)).containsKey(x)) ((nth(2L, st)) - x) else nth(2L, st)
                 val rem1 = xaAirM4bTransferUses(d0, a0v, x, uses, nth(4L, st))
@@ -3200,10 +3200,10 @@ private fun xaAirM4bF64CleanInsts(insts: Any?, i: Any?, n: Any?, vt: Any?, kinds
             else -> {
                 val bs1 = if (d0 != null && !(uq != null) && a0v != null && op == "h.f64.box") ((nth(0L, st)) + (d0 to a0v)) else nth(0L, st)
                 val us1 = if (d0 != null && !(uq != null) && a0v != null && op == "h.f64.unbox") ((nth(1L, st)) + (d0 to a0v)) else nth(1L, st)
-                val isFr = (d0 != null && !(uq != null) && (op == "h.f64.box" || xaAirM4bF64RtFreshP(op, args) != null))
+                val isFr = (d0 != null && !(uq != null) && (op == "h.f64.box" || (xaAirM4bF64RtFreshP(op, args)) != null))
                 val fr1 = if (isFr != null) ((nth(2L, st)) + (d0 to true)) else nth(2L, st)
                 val isKn = (isFr != null ||
-                    (d0 != null && !(uq != null) && xaAirM4bF64RtKnownP(op, args) != null) ||
+                    (d0 != null && !(uq != null) && (xaAirM4bF64RtKnownP(op, args)) != null) ||
                     (d0 != null &&
                         kinds != null &&
                         op == "h.const" &&
@@ -3322,7 +3322,7 @@ private fun xaAirM4bF64CleanBlks(blocks: Any?, b: Any?, nb: Any?, vt: Any?, kind
 fun xaAirM4bF64Clean(fn: Any?, kinds: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    if (!(xaAirM4bHasF64BoxP(blocks, 0L, nb) != null)) {
+    if (!((xaAirM4bHasF64BoxP(blocks, 0L, nb)) != null)) {
         return fn
     } else {
         val vt = xaAirFnValtbl(fn)
@@ -3342,7 +3342,7 @@ fun xaAirM4bF64Clean(fn: Any?, kinds: Any?): Any? {
             null,
             null
         )
-        if (!(nth(3L, r) != null)) {
+        if (!((nth(3L, r)) != null)) {
             return fn
         } else {
             val bs1 = nth(0L, r)
@@ -3373,8 +3373,8 @@ private fun xaAirM4bRmvWorkerP(fn: Any?): Any? {
     val nm = xaAirFnName(fn)
     val rets = xaAirFnRets(fn)
     val n = xaListLen(rets)
-    return (xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world") != null &&
-        (xaAirW13bEndsWithP(nm, "_rmv") != null || xaAirW13bEndsWithP(nm, "_rmv6") != null) &&
+    return ((xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world")) != null &&
+        ((xaAirW13bEndsWithP(nm, "_rmv")) != null || (xaAirW13bEndsWithP(nm, "_rmv6")) != null) &&
         n >= 2L &&
         n <= 8L &&
         xaAirIpaAllValP(rets) != null)
@@ -3386,11 +3386,11 @@ fun xaAirM4bRmvAnyP(fns: Any?): Any? {
         fns == null -> {
             return null
         }
-        run {
+        (run {
             val nm = xaAirFnName(fns.first)
-            (xaAirVHasAttrP(xaAirFnAttrs(fns.first), "closed-world") != null &&
-                (xaAirW13bEndsWithP(nm, "_rmv") != null || xaAirW13bEndsWithP(nm, "_rmv6") != null))
-        } != null -> {
+            ((xaAirVHasAttrP(xaAirFnAttrs(fns.first), "closed-world")) != null &&
+                ((xaAirW13bEndsWithP(nm, "_rmv")) != null || (xaAirW13bEndsWithP(nm, "_rmv6")) != null))
+        }) != null -> {
             return true
         }
         else -> {
@@ -3405,7 +3405,7 @@ fun xaAirM4bAnyRawMvP(fns: Any?): Any? {
         fns == null -> {
             return null
         }
-        xaAirVHasAttrP(xaAirFnAttrs(fns.first), "raw-mv") != null -> {
+        (xaAirVHasAttrP(xaAirFnAttrs(fns.first), "raw-mv")) != null -> {
             return true
         }
         else -> {
@@ -3444,10 +3444,10 @@ private fun xaAirM4bPrivHasValuesP(names: Any?, funs: Any?): Any? {
         names == null -> {
             return null
         }
-        run {
+        (run {
             val rec = xaSbGetVal(names.first, funs)
-            (pairp(rec) && xaAirM4bSexpHasValuesP(nth(3L, rec)) != null)
-        } != null -> {
+            (pairp(rec) && (xaAirM4bSexpHasValuesP(nth(3L, rec))) != null)
+        }) != null -> {
             return true
         }
         else -> {
@@ -3459,11 +3459,11 @@ private fun xaAirM4bPrivHasValuesP(names: Any?, funs: Any?): Any? {
 // Fast AST check for whether `-O1` `cmod` can produce any closed-world `_rmv` workers.
 fun xaAirM4bO1HasRmvP(cmod: Any?): Any? {
     return (xaAirW13bModeOnP(cmod) != null &&
-        run {
+        (run {
             val exports = xaBuildNameSet(xaCmodXcmexports(cmod), null)
             val priv = xaAirM4bInlinePrivate(xaCmodXcmfunord(cmod), xaCmodXcmlocals(cmod), exports, null)
             xaAirM4bPrivHasValuesP(priv, xaCmodXcmfuns(cmod))
-        } != null)
+        }) != null)
 }
 
 // Collect eligible closed-world `_rmv` workers into map `acc`.
@@ -3508,11 +3508,11 @@ private fun xaAirM4bRmvScanInsts(insts: Any?, i: Any?, n: Any?, vt: Any?, esc: A
             return xaAirM4bRmvScanInsts(insts, i + 1L, n, vt, esc, cands, bad, ncm)
         } else {
             val ok = (op == "call" &&
-                xaAirIpaCallOkP(ins, vt) != null &&
+                (xaAirIpaCallOkP(ins, vt)) != null &&
                 xaAirInstFacts(ins) == null &&
                 (xaAirVGetAttr(xaAirInstAttrs(ins), "abi")) == null &&
-                xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(cfn), vt) != null &&
-                xaAirOptHInlineDstsMatchP(xaAirInstDsts(ins), xaAirFnRets(cfn)) != null)
+                (xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(cfn), vt)) != null &&
+                (xaAirOptHInlineDstsMatchP(xaAirInstDsts(ins), xaAirFnRets(cfn))) != null)
             val nbad = if (ok != null) bad else (bad + (cname to true))
             val m0 = run {
                 val v = ncm[cname]
@@ -3629,7 +3629,7 @@ private fun xaAirM4bRmvSlotCls(sites: Any?, j: Any?, ctx: Any?, useCnt: Any?, al
         val c = xaAirIpaF64Class(op, ctx)
         when {
             (c == "fresh" &&
-                xaAirM4bRmvUniqueChainP(op, nth(0L, ctx), nth(1L, ctx), nth(2L, ctx), useCnt, 16L) != null) -> {
+                (xaAirM4bRmvUniqueChainP(op, nth(0L, ctx), nth(1L, ctx), nth(2L, ctx), useCnt, 16L)) != null) -> {
                 return xaAirM4bRmvSlotCls(sites.second, j, ctx, useCnt, allowConst, true)
             }
             (allowConst != null && c == "const") -> {
@@ -3680,8 +3680,8 @@ private fun xaAirM4bRmvLocal(fn: Any?, dk: Any?, ncm: Any?): Any? {
     val nm = xaAirFnName(fn)
     val rets = xaAirFnRets(fn)
     val n = xaListLen(rets)
-    val fpLim = if (xaAirW13bEndsWithP(nm, "_rmv6") != null) 6L else 8L
-    if (!(xaAirIpaCalleeOkP(fn, 600L) != null)) {
+    val fpLim = if ((xaAirW13bEndsWithP(nm, "_rmv6")) != null) 6L else 8L
+    if (!((xaAirIpaCalleeOkP(fn, 600L)) != null)) {
         return null
     } else {
         val blocks = xaAirFnBlocks(fn)
@@ -3699,8 +3699,8 @@ private fun xaAirM4bRmvLocal(fn: Any?, dk: Any?, ncm: Any?): Any? {
             val cls = if ((nth(0L, sf)) == null) null else xaAirM4bRmvClsLoop(nth(0L, sf), 0L, n, ctx, useCnt, ncm, null)
             val sp = run {
                 if (cls != null &&
-                    xaAirVInListP("f64", cls) != null &&
-                    xaAirM4bRmvLanesOkP(cls, fpLim, 0L, 0L) != null) {
+                    (xaAirVInListP("f64", cls)) != null &&
+                    (xaAirM4bRmvLanesOkP(cls, fpLim, 0L, 0L)) != null) {
                     listOf("mv", cls)
                 } else {
                     null
@@ -3819,7 +3819,7 @@ private fun xaAirM4bRmvDemoteTedges(tkeys: Any?, tedges: Any?, specs: Any?, chg:
         val caller = tkeys.first
         val tgts = tedges[caller]
         val csp = specs[caller]
-        if (xaAirM4bRmvTedgeOkP(tgts, caller, csp, specs) != null) {
+        if ((xaAirM4bRmvTedgeOkP(tgts, caller, csp, specs)) != null) {
             return xaAirM4bRmvDemoteTedges(tkeys.second, tedges, specs, chg)
         } else {
             val s1 = if (csp == null) specs else (specs - caller)
@@ -3964,7 +3964,7 @@ private fun xaAirM4bRmvRwInsts(insts: Any?, i: Any?, n: Any?, specs: Any?, used:
             val src = xaAirInstSrc(ins)
             val mr = xaAirIpaMvDsts(nth(1L, sp), xaAirInstDsts(ins), src, used, cnt, null, null)
             val attrs0 = xaAirInstAttrs(ins)
-            val attrs = if (xaAirVHasAttrP(attrs0, "mv-exact") != null) attrs0 else Pair(listOf("mv-exact", true), attrs0)
+            val attrs = if ((xaAirVHasAttrP(attrs0, "mv-exact")) != null) attrs0 else Pair(listOf("mv-exact", true), attrs0)
             val ncall = xaAirMkInst(nth(0L, mr), "call", args, null, src, attrs)
             return xaAirM4bRmvRwInsts(
                 insts,
@@ -4065,7 +4065,7 @@ private fun xaAirM4bRmvKeepCw(fns: Any?, allow: Any?, acc: Any?): Any? {
             fns.second,
             allow,
             Pair(run {
-                if (xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world") != null &&
+                if ((xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world")) != null &&
                     !allow.containsKey(xaAirFnName(fn))) {
                     xaAirMkFn(
                         xaAirFnName(fn),
@@ -4156,7 +4156,7 @@ private fun xaAirM4bO1LeafAstLoop(names: Any?, funs: Any?, utbl: Any?, privs: An
                 pairp(body) &&
                 body.second == null &&
                 xaAirExprWeightLoop(body, 0L, maxNd + 1L) <= maxNd &&
-                !(xaUqFnHasUparamP(name, utbl) != null)) {
+                !((xaUqFnHasUparamP(name, utbl)) != null)) {
                 xaO2InlineAstLoop(body, name, funs, 0L, 0L, 0L)
             } else {
                 null
@@ -4221,7 +4221,7 @@ private fun xaAirM4bO1TrapfreeInstsP(insts: Any?, i: Any?, n: Any?, vt: Any?): A
                     val dop = if (ve == null) "" else nth(5L, ve)
                     (dop == "h.f64.box" ||
                         dop == "call.rt" ||
-                        xaAirOptHFactsSatisfyP(if (ve == null) null else nth(2L, ve), "f64") != null)
+                        (xaAirOptHFactsSatisfyP(if (ve == null) null else nth(2L, ve), "f64")) != null)
                 }
                 (op == "l.load" &&
                     xaListLen(args) == 3L &&
@@ -4265,7 +4265,7 @@ private fun xaAirM4bO1LeafBlksP(blocks: Any?, b: Any?, nb: Any?, vt: Any?): Any?
         val term = xaAirBlkTerm(blk)
         val top = if (term == null) "" else xaAirTermOp(term).toString()
         if ((top == "ret" || top == "jump" || top == "br" || top == "switch") &&
-            xaAirM4bO1TrapfreeInstsP(iv, 0L, iv.size, vt) != null) {
+            (xaAirM4bO1TrapfreeInstsP(iv, 0L, iv.size, vt)) != null) {
             return xaAirM4bO1LeafBlksP(blocks, b + 1L, nb, vt)
         } else {
             return null
@@ -4282,20 +4282,20 @@ private fun xaAirM4bO1TrapfreeParamsP(ps: Any?): Any? {
         !pairp(ps.first) -> {
             return null
         }
-        run {
+        (run {
             val nm = xaAirVParamName(ps.first)
             val ty = xaAirVParamType(ps.first).toString()
             val fs = xaAirVParamFacts(ps.first)
             (ty == "f64" ||
                 ty == "i64" ||
                 ty == "b1" ||
-                xaAirVHasFactP(fs, "fix") != null ||
-                xaAirOptHFactsSatisfyP(fs, "f64") != null ||
+                (xaAirVHasFactP(fs, "fix")) != null ||
+                (xaAirOptHFactsSatisfyP(fs, "f64")) != null ||
                 (nm == "__xa_sv" &&
-                    (xaAirOptHFactsSatisfyP(fs, "vec") != null ||
-                        xaAirOptHFactsSatisfyP(fs, "raw-f64-struct") != null ||
-                        xaAirOptHFactsSatisfyP(fs, "raw-i64-struct") != null)))
-        } != null -> {
+                    ((xaAirOptHFactsSatisfyP(fs, "vec")) != null ||
+                        (xaAirOptHFactsSatisfyP(fs, "raw-f64-struct")) != null ||
+                        (xaAirOptHFactsSatisfyP(fs, "raw-i64-struct")) != null)))
+        }) != null -> {
             return xaAirM4bO1TrapfreeParamsP(ps.second)
         }
         else -> {
@@ -4322,7 +4322,7 @@ fun xaAirM4bO1LeafCands(names: Any?, cands: Any?, plan: Any?, all: Any?, micro: 
             nb <= 2L &&
             ni <= (if (privP != null) 10L else 6L) &&
             xaAirM4bO1TrapfreeParamsP(xaAirFnParams(fn)) != null &&
-            xaAirM4bO1LeafBlksP(bs, 0L, nb, xaAirFnValtbl(fn)) != null)
+            (xaAirM4bO1LeafBlksP(bs, 0L, nb, xaAirFnValtbl(fn))) != null)
         val micP = (ok != null && ni <= 6L)
         return xaAirM4bO1LeafCands(
             names.second,
@@ -4376,7 +4376,7 @@ fun xaAirM4bFilterDefs(defs: Any?, plan: Any?, acc: Any?): Any? {
                         val c = nth(3L, d)
                         (c == null || c == 0L)
                     } &&
-                    xaAirM4bO1TrapfreeParamsP(nth(1L, d)) != null) {
+                    (xaAirM4bO1TrapfreeParamsP(nth(1L, d))) != null) {
                     Pair(d, acc)
                 } else {
                     acc
@@ -4394,7 +4394,7 @@ private fun xaAirM4bRmvDefWorkers(defs: Any?, acc: Any?): Any? {
         val nm = nth(0L, defs.first)
         return xaAirM4bRmvDefWorkers(
             defs.second,
-            if (xaAirW13bEndsWithP(nm, "_rmv") != null || xaAirW13bEndsWithP(nm, "_rmv6") != null) (acc + (nm to true)) else acc
+            if ((xaAirW13bEndsWithP(nm, "_rmv")) != null || (xaAirW13bEndsWithP(nm, "_rmv6")) != null) (acc + (nm to true)) else acc
         )
     }
 }
@@ -4478,7 +4478,7 @@ private fun xaAirM4bSplitRmvDefs(defs: Any?, omap: Any?, rAcc: Any?, oAcc: Any?)
         val nm = nth(0L, d)
         val hit = (omap.containsKey(nm) ||
             omap.containsKey(stringDowncase(nm)) ||
-            xaAirM4bSexpAnyOmapP(listOf(nth(4L, d)), omap) != null)
+            (xaAirM4bSexpAnyOmapP(listOf(nth(4L, d)), omap)) != null)
         return xaAirM4bSplitRmvDefs(
             defs.second,
             omap,
@@ -4603,7 +4603,7 @@ fun xaAirM4bO1ChunkOpt(hfuncs: Any?, o1Ctx: Any?, dataKinds: Any?): Any? {
                     )
                 }
             }
-            if (nth(2L, p2) != null) {
+            if ((nth(2L, p2)) != null) {
                 xaAirM4bF64CleanChanged(hfuncs, nth(0L, p2), dataKinds, null)
             } else {
                 hfuncs

@@ -188,7 +188,7 @@ func xaVecnNormLen(_ pr: Any?, _ typ: Any?, _ stbl: Any?, _ isstypes: Any?, _ tp
         return xaVlinNormLen(nth(2, pr), typ, stbl, isstypes, tpset, allow_alltp)
     } else if nm == nil {
         return xaVecnCheckLen(pr, typ)
-    } else if xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp) != nil {
+    } else if (xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp)) != nil {
         return xaVecnSymSuffix(nm)
     } else {
         fatalError("Type error: undeclared length parameter " + String(nth(2, pr)) + " in " + formatSexp(typ) + "; declare it in the generic header, as (def (f N) ((v (f64-vec N))) ...)")
@@ -212,9 +212,9 @@ func xaVecnParse(_ typ: Any?) -> Any? {
         let kind = ((Int64(raw.count) > 1 && (raw[0] == 33 || xaBorHeadP(raw) != nil)) ? sub(raw, 1, Int64(raw.count)) : raw)
         let args = typ.1
         let argc = xaListLen(args)
-        if (kind == "vec" && argc == 2 && xaVecnLenArgP(nth(1, args)) != nil) {
+        if (kind == "vec" && argc == 2 && (xaVecnLenArgP(nth(1, args))) != nil) {
             return [kind, nth(0, args), nth(1, args)]
-        } else if (xaVecnPackedKindP(kind) != nil && argc == 1 && xaVecnLenArgP(nth(0, args)) != nil) {
+        } else if (xaVecnPackedKindP(kind) != nil && argc == 1 && (xaVecnLenArgP(nth(0, args))) != nil) {
             return [kind, nil, nth(0, args)]
         } else {
             return nil
@@ -284,7 +284,7 @@ func xaVecnRolesLoop(_ stk: Any?, _ tpset: Any?, _ lens: Any?, _ vals: Any?) -> 
             return xaVecnRolesLoop(
                 rem,
                 tpset,
-                (xaSbHasP(s, tpset) != nil ? xaAvlPut(" row:" + s, true, lens) : lens),
+                ((xaSbHasP(s, tpset)) != nil ? xaAvlPut(" row:" + s, true, lens) : lens),
                 vals
             )
         } else if (islen != nil && symbolp(typ)) {
@@ -495,7 +495,7 @@ func xaGtypUnifyVn(_ t1: Any?, _ t2: Any?, _ rem: Any?, _ subst: Any?, _ n: Any?
             let lr = xaVecnUnifyLen(nth(3, t1), nth(3, t2), subst)
             if lr.0 == nil {
                 return (nil, subst)
-            } else if xaGtypCovArgOkP(nth(2, t1), nth(2, t2), lr.1) != nil {
+            } else if (xaGtypCovArgOkP(nth(2, t1), nth(2, t2), lr.1)) != nil {
                 return xaGtypUnifyLoopN(((nth(2, t1), nth(2, t2)), rem), lr.1, n)
             } else {
                 return (nil, lr.1)
@@ -513,7 +513,7 @@ func xaGtypUnifyVn(_ t1: Any?, _ t2: Any?, _ rem: Any?, _ subst: Any?, _ n: Any?
             t2.0 == "g" &&
             nth(1, t2) == "vec" &&
             xaListLen(nth(2, t2)) == 1) {
-            if xaGtypCovArgOkP(nth(2, t1), (nth(2, t2)).0, subst) != nil {
+            if (xaGtypCovArgOkP(nth(2, t1), (nth(2, t2)).0, subst)) != nil {
                 return xaGtypUnifyLoopN(((nth(2, t1), (nth(2, t2)).0), rem), subst, n)
             } else {
                 return (nil, subst)
@@ -551,7 +551,7 @@ func xaGtypUnifyVn(_ t1: Any?, _ t2: Any?, _ rem: Any?, _ subst: Any?, _ n: Any?
         let lr = xaVecnUnifyLen(xaGtypVecLitLen(t1), nth(3, t2), subst)
         if lr.0 == nil {
             return (nil, subst)
-        } else if xaGtypCovArgOkP((nth(2, t1)).0, nth(2, t2), lr.1) != nil {
+        } else if (xaGtypCovArgOkP((nth(2, t1)).0, nth(2, t2), lr.1)) != nil {
             return xaGtypUnifyLoopN((((nth(2, t1)).0, nth(2, t2)), rem), lr.1, n)
         } else {
             return (nil, lr.1)
@@ -640,9 +640,9 @@ func xaGtypPackedFromlistKind(_ hn: Any?, _ argc: Any?) -> Any? {
 func xaGtypPackedKeeplenKind(_ hn: Any?, _ argc: Any?) -> Any? {
     if !(argc == 2) {
         return nil
-    } else if xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale") != nil {
+    } else if (xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")) != nil {
         return "f64-vec"
-    } else if xaStrIn(hn, "f32-vec-add", "f32-vec-scale") != nil {
+    } else if (xaStrIn(hn, "f32-vec-add", "f32-vec-scale")) != nil {
         return "f32-vec"
     } else if hn == "i32-vec-add" {
         return "i32-vec"
@@ -671,7 +671,7 @@ func xaGtypEvalPackedVecn(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ arg_val
         if sub(hn, Int64(hn.count) - 5, Int64(hn.count)) == "-make" {
             let dyn1 = xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
             let nlen = xaVluLenExpr(args_orig.0, env, state, dyn1.0)
-            if (nlen != nil && xaVlinNonnegP(nlen, xaVluFacts(dyn1.0)) != nil) {
+            if (nlen != nil && (xaVlinNonnegP(nlen, xaVluFacts(dyn1.0))) != nil) {
                 return (xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlen, "inf"), dyn1)
             } else {
                 return (vk, dyn1)
@@ -708,7 +708,7 @@ func xaGtypEvalVecMake(_ args_orig: Any?, _ arg_vals: Any?, _ env: Any?, _ state
     let et0 = ((pairp(vt) && vt.0 == "g") ? (nth(2, vt)).0 : nil)
     let nlen = xaVluLenExpr(args_orig.0, env, state, er.1.0)
     let et = ((et0 == "nil" || nlen == 0) ? nil : et0)
-    if (nlen != nil && xaVlinNonnegP(nlen, xaVluFacts(er.1.0)) != nil) {
+    if (nlen != nil && (xaVlinNonnegP(nlen, xaVluFacts(er.1.0))) != nil) {
         return (xaGtypMkVnK("vec", et, nlen, "inf"), er.1)
     } else {
         return (["g", "vec", [et]], er.1)
@@ -891,7 +891,7 @@ func xaVecnLenGuardOf(_ psym: Any?, _ pt: Any?, _ peers: Any?) -> Any? {
 func xaVecnLenGuardOpt(_ psym: Any?, _ popt: Any?, _ peers: Any?) -> Any? {
     if peers == nil {
         return nil
-    } else if xaVecnPeersAnyOptP(popt, peers) != nil {
+    } else if (xaVecnPeersAnyOptP(popt, peers)) != nil {
         return xaVecnLenConj(psym, popt, peers, nil)
     } else {
         return xaVecnLenEqGuard(psym, peers.0.0)
@@ -942,7 +942,7 @@ func xaVecnOccsGuards(_ own: Any?, _ prior: Any?, _ acc: Any?) -> Any? {
         return xaVecnConjList(reverse(acc))
     } else {
         let o = own.0
-        let g = (xaVlinP(nth(1, o)) != nil ? nil : xaVecnLenGuardOpt(nth(0, o), nth(2, o), xaVecnOccPeers(prior, nth(1, o), nth(0, o), nil)))
+        let g = ((xaVlinP(nth(1, o))) != nil ? nil : xaVecnLenGuardOpt(nth(0, o), nth(2, o), xaVecnOccPeers(prior, nth(1, o), nth(0, o), nil)))
         return xaVecnOccsGuards(own.1, xaAppendFast(prior, [o]), (g == nil ? acc : (g, acc)))
     }
 }

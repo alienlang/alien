@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 12 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -426,7 +426,19 @@ def xav_gen_fpx_ops(acc: list[Any]) -> list[Any]:
     __th_14 = xav_gen_cross(235, [[0, 3, 7, 8, 11, 15]], __th_13)
     __th_15 = xav_gen_cross(236, [[0, 3, 7, 8, 11, 15]], __th_14)
     __th_16 = xav_gen_cross(238, [[0, 3, 6, 7, 8, 11, 15]], __th_15)
-    return append([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]], __th_16)
+    __th_17 = xav_gen_cross(249, rrr, __th_16)
+    __th_18 = xav_gen_cross(250, rrr, __th_17)
+    __th_19 = xav_gen_cross(251, rrr, __th_18)
+    __th_20 = xav_gen_cross(252, rrr, __th_19)
+    __th_21 = xav_gen_cross(253, [r, r, [0, 1, 27, 30, 31, 32, 63, 255]], __th_20)
+    __th_22 = xav_gen_cross(254, [r, r, [0, 1, 27, 30, 31, 32, 63, 255]], __th_21)
+    __th_23 = xav_gen_cross(255, [r, r, [0, 177, 238, 255]], __th_22)
+    __th_24 = xav_gen_cross(256, rr, __th_23)
+    __th_25 = xav_gen_cross(257, [r, r, r, [0, 1]], __th_24)
+    __th_26 = xav_gen_cross(258, [r, r, [0, 1]], __th_25)
+    __th_27 = xav_gen_cross(259, rr, __th_26)
+    __th_28 = xav_gen_cross(260, rr, __th_27)
+    return append([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]], __th_28)
 
 # Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 # reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -1128,6 +1140,26 @@ def xav_check_fpx_encoding(comp: str, td: str) -> tuple[bool, str]:
         else:
             return (None, "numeric SIMD x86 fixture: text bytes differ")
 
+# Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes.
+# local
+# !caps: (!fs !exec)
+def xav_check_avx2_int_encoding(comp: str, td: str) -> tuple[bool, str]:
+    path = xav_path_join(td, "enc_avx2_int.elf")
+    args = ("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) " + "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) " + "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)")
+    hex = ("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720" + "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3")
+    ok, msg = xav_run_cmd(
+    [comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+    "AVX2 integer x86 encoder fixture"
+)
+    if (ok is None):
+        return (None, msg)
+    else:
+        raw = read_file(path)
+        if ((al_len(raw) >= 258) and al_truthy(xav_enc_hex_at_p(raw, 192, hex, 0))):
+            return (True, "avx2_int_bytes=OK")
+        else:
+            return (None, "AVX2 integer x86 fixture: text bytes differ")
+
 # Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 # !caps: (!fs !exec)
 def xav_run_check_encoder_quiet(comp: str, td: str):
@@ -1139,11 +1171,15 @@ def xav_run_check_encoder_quiet(comp: str, td: str):
         if (ok_f is None):
             return (None, fpx_msg, None)
         else:
-            ok_g, gas_msg, skip_msg = xav_run_check_enc_vs_gas_quiet(comp, td)
-            if al_truthy(ok_g):
-                return (True, (msg + " " + fpx_msg + " " + gas_msg), skip_msg)
+            ok_a, avx_msg = xav_check_avx2_int_encoding(comp, td)
+            if (ok_a is None):
+                return (None, avx_msg, None)
             else:
-                return (None, gas_msg, skip_msg)
+                ok_g, gas_msg, skip_msg = xav_run_check_enc_vs_gas_quiet(comp, td)
+                if al_truthy(ok_g):
+                    return (True, (msg + " " + fpx_msg + " " + avx_msg + " " + gas_msg), skip_msg)
+                else:
+                    return (None, gas_msg, skip_msg)
 
 # Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 # !caps: (!io !fs !exec)

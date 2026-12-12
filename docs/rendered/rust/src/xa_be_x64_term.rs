@@ -342,7 +342,7 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
     let no_tc_p = xa_be_x64_fn_no_tc_p(air_fn);
     let raw_mv_p = xa_air_int_fn_raw_mv_p(air_fn);
     let win64_p = if (ctx.len() > 13) {
-        (if (!(al_at(ctx, 13)).is_none()) { xa_tgt_win64_abi_p(al_at(ctx, 13)) } else { None })
+        (if (!((al_at(ctx, 13)).is_none())) { xa_tgt_win64_abi_p(al_at(ctx, 13)) } else { None })
     } else {
         None
     };
@@ -814,7 +814,7 @@ pub fn xa_be_x64_jtbl_prep_arms(src_bid: Val, arms: Val, kmap: Val, tramps: Val,
             let bname = xa_air_v_op_arg1(bref);
             let dst_bid = (al_at(ctx, 7)).get(bname);
             let dst_lbl = xa_be_x64_block_label(al_at(ctx, 6), dst_bid);
-            let jbl = if ((ctx.len() > 12) && (!(al_at(ctx, 12)).is_none())) {
+            let jbl = if ((ctx.len() > 12) && (!((al_at(ctx, 12)).is_none()))) {
                 (al_at(ctx, 12)).get(dst_bid)
             } else {
                 None
@@ -880,7 +880,7 @@ pub fn xa_be_x64_emit_switch_jtbl(src_bid: Val, info: Val, next_bid: Val, air_fn
     let blk_lbl_map = al_at(ctx, 6);
     let def_bid = bmap.get(xa_air_v_op_arg1(def_bref));
     let def_lbl = xa_be_x64_block_label(blk_lbl_map, def_bid);
-    let def_jbl = if ((ctx.len() > 12) && (!(al_at(ctx, 12)).is_none())) {
+    let def_jbl = if ((ctx.len() > 12) && (!((al_at(ctx, 12)).is_none()))) {
         (al_at(ctx, 12)).get(def_bid)
     } else {
         None
@@ -1698,12 +1698,12 @@ pub fn xa_be_x64_fusible_br_kind(insts: Val, ni: Val, term: Val, use_cnt_m: Val,
                     pairp(ldsts) &&
                     tail(ldsts).is_none() &&
                     (xa_air_v_dst_name(head(ldsts)) == cname) &&
-                    (!(xa_be_x64_wr_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m)).is_none())) {
+                    (!((xa_be_x64_wr_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m)).is_none()))) {
                     3
                 } else if (al_truthy(&(xa_be_x64_cmp_op_p(lop))) || (lop == "l.fcmp")) {
                     if (pairp(ldsts) && tail(ldsts).is_none() && (xa_air_v_dst_name(head(ldsts)) == cname)) {
                         if ((ni >= 2) &&
-                            (!(xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))).is_none())) {
+                            (!((xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))).is_none()))) {
                             2
                         } else {
                             1
@@ -3421,7 +3421,7 @@ pub fn xa_be_x64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
         };
         let st_al = (if al_truthy(&(lh_align_p)) { xa_be_x64_emit(vec![51], st) } else { st });
         let st0a = xa_be_x64_emit(vec![0, blbl], st_al);
-        let jbl = if ((ctx.len() > 12) && (!(al_at(ctx, 12)).is_none())) {
+        let jbl = if ((ctx.len() > 12) && (!((al_at(ctx, 12)).is_none()))) {
             (al_at(ctx, 12)).get(bid)
         } else {
             None
@@ -3735,8 +3735,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 248) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..248 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 260) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..260 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3779,7 +3779,7 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
                 errs
             }
         } else if ((op == 5) || (op == 6)) {
-            if (al_truthy(&(xa_be_x64_chk_cc_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            if (al_truthy(&(xa_be_x64_chk_cc_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
                 errs
             } else {
                 cons(concat("invalid jcc operand at #", idx.to_string()), errs)
@@ -3808,13 +3808,13 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
                 cons(concat("invalid shift/rot imm operand at #", idx.to_string()), errs)
             }
         } else if ((op == 15) || (op == 16) || (op == 180)) {
-            if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
                 errs
             } else {
                 cons(concat("invalid rip load operand at #", idx.to_string()), errs)
             }
         } else if (op == 17) {
-            if ((!(nth(1, ins)).is_none()) && al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins))))) {
+            if ((!((nth(1, ins)).is_none())) && al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins))))) {
                 errs
             } else {
                 cons(concat("invalid rip store operand at #", idx.to_string()), errs)
@@ -3945,6 +3945,7 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
             if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
                 al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
                 numberp(nth(3, ins)) &&
+                (!(f64p(nth(3, ins)))) &&
                 (nth(3, ins) >= 0) &&
                 (nth(3, ins) <= 255)) {
                 errs
@@ -4113,6 +4114,13 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
                 errs
             } else {
                 cons(concat("invalid 3-reg AVX operand at #", idx.to_string()), errs)
+            }
+        }
+        249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 260 => {
+            if al_truthy(&(xa_be_x64_chk_avx2_int_ok(op, ins))) {
+                errs
+            } else {
+                cons(concat("invalid AVX2 int operand at #", idx.to_string()), errs)
             }
         }
         112 => {
@@ -4687,7 +4695,7 @@ fn xa_be_x64_up_walk(xs: Val, smin: Val, ks: Val, sm: Val, acc: Val) -> Val {
             (!(nth(1, ins) == 4)) &&
             (!(nth(1, ins) == 5)) &&
             (((!ks.is_none()) && numberp(xa_be_x64_peep_al_get(nth(3, ins), ks))) ||
-                ((!sm.is_none()) && (!(xa_be_x64_peep_al_get(nth(3, ins), sm)).is_none())))) {
+                ((!sm.is_none()) && (!((xa_be_x64_peep_al_get(nth(3, ins), sm)).is_none()))))) {
             let d = nth(1, ins);
             let off = nth(3, ins);
             let kv = (if ks.is_none() { None } else { xa_be_x64_peep_al_get(off, ks) });

@@ -132,7 +132,7 @@ private func xacDaemonClientDir(_ opts: XacOpts, _ uid: String) -> XacResult<Str
     let xdg = (explicit != nil ? nil : xacGetenv("XDG_RUNTIME_DIR"))
     let runtime = ((xdg != nil && Int64(xdg.count) > 0) ? xdg : nil)
     let raw = (explicit != nil ||
-        xacPathJoin((runtime != nil || "/tmp" != nil), "alien_daemon_" + uid) != nil)
+        (xacPathJoin((runtime != nil || "/tmp" != nil), "alien_daemon_" + uid)) != nil)
     if (explicit != nil && (Int64(explicit.count) == 0 || xacHasBadPathCtrlP(explicit) != nil)) {
         return (nil, "invalid --daemon-dir path")
     } else if (runtime != nil && xacHasBadPathCtrlP(runtime) != nil) {
@@ -179,9 +179,9 @@ private func xacDaemonClientEndpoint(_ opts: XacOpts, _ compiler: Any) -> XacRes
                 let out = cadr(res)
                 let nl1 = bytesFindByte(out, 0, 10)
                 let nl2 = (nl1 < 0 ? -1 : bytesFindByte(out, nl1 + 1, 10))
-                if (nl1 < 0 || !(stringEqAt(out, 0, uid + ":41c0:") != nil)) {
+                if (nl1 < 0 || !((stringEqAt(out, 0, uid + ":41c0:")) != nil)) {
                     return (nil, (xacTryLstat(dir) == nil ? "daemon not running" : "untrusted or inaccessible daemon directory"))
-                } else if (nl2 < 0 || !(stringEqAt(out, nl1 + 1, uid + ":c180:") != nil)) {
+                } else if (nl2 < 0 || !((stringEqAt(out, nl1 + 1, uid + ":c180:")) != nil)) {
                     return (nil, (xacTryLstat(sock) == nil ? "daemon not running" : "untrusted daemon socket ownership or symlink"))
                 } else if !(res.0 == 0) {
                     return (nil, "could not fingerprint compiler")
@@ -316,8 +316,8 @@ func xacUxRpcWorker(_ sock: String, _ waitMs: Int64, _ pipeP: Bool) -> Int64 {
 // !caps: (!fs-ro !exec)
 func xacUxRpc(_ sock: String, _ reqStr: String, _ deadline: String, _ waitMs: String) -> XacResult<String> {
     if (xacHasBadCtrlP(reqStr) != nil ||
-        xacStrContainsP(reqStr, "\n") != nil ||
-        xacStrContainsP(reqStr, "\r") != nil) {
+        (xacStrContainsP(reqStr, "\n")) != nil ||
+        (xacStrContainsP(reqStr, "\r")) != nil) {
         return (nil, "unsafe control character in daemon request")
     } else if Int64(reqStr.count) > 65535 {
         return (nil, "daemon request too large")

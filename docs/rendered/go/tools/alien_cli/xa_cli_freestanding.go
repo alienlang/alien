@@ -1062,6 +1062,15 @@ func xacLeanAlienSPreErr(opts XacOpts) any {
 		return alCons("lean", alCat("--lean --alien-s accepts only --out (got ", alGet(opts, "lean-out-flag"), ")"))
 	} else if ((!(outP == nil)) && ((alLen(outP) == 0) || alTruthy(xacHasBadPathCtrlP(outP)))) {
 		return alCons("lean", alCat("invalid --out path: ", outP))
+	} else if ((!(outP == nil)) && (!(alTruthy(alGet(opts, "check")))) && (!(xacPathSymlinkHit(outP) == nil))) {
+		return alCons("lean", alCat("Security error: refusing symlinked --out path: ", xacPathSymlinkHit(outP)))
+	} else if ((!(outP == nil)) &&
+		(!(alTruthy(alGet(opts, "check")))) &&
+		alTruthy(func() any {
+			st := xacTryStat(outP)
+			return alAnd(st, func() any { return nth(3, st) })
+		}())) {
+		return alCons("lean", alCat("--out path is a directory: ", outP))
 	} else if ((!(fileP == nil)) && (!(outP == nil)) && alTruthy(xacFsPathsAliasP(fileP, outP))) {
 		return alCons("lean", alCat("path alias: --file and --out refer to the same path (", fileP, ")"))
 	} else if ((!(srcs == nil)) && (!(outP == nil)) && (!(xacLeanSourcesAliasErr(srcs, outP) == nil))) {

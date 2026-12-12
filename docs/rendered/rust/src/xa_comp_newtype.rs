@@ -40,10 +40,10 @@ pub fn xa_nt_head_p(hn: Val, als: Val) -> Val {
     } else if (hn == "macros/newtype") {
         true
     } else if ((hn.len() > 8) && al_truthy(&(string_eq_at(hn, (hn.len() - 8), "/newtype")))) {
-        (!(member(
+        (!((member(
             (&hn[0..(hn.len() - 8)] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
             als
-        )).is_none())
+        )).is_none()))
     } else {
         None
     }
@@ -640,7 +640,7 @@ pub fn xa_nt_collect_metas(forms: Val, tbl: Val) -> Val {
 /// Newtype name an erased-base walk steps into from type `t0`, or nil when `t0` names no newtype.
 pub fn xa_nt_step_name(t0: Val, tbl: Val) -> Val {
     let s = (if (symbolp(t0) && (!t0.is_none())) { string_downcase(t0.to_string()) } else { (if (pairp(t0) && symbolp(head(t0)) && (!head(t0).is_none())) { string_downcase(head(t0).to_string()) } else { None }) });
-    if (stringp(s) && (!(xa_sb_get_val(concat(" ?ntmeta:", s), tbl)).is_none())) {
+    if (stringp(s) && (!((xa_sb_get_val(concat(" ?ntmeta:", s), tbl)).is_none()))) {
         s
     } else {
         None
@@ -815,7 +815,11 @@ pub fn xa_nt_seed_typmeta(ms: Val, st: Val) -> Val {
         let ntp = nth(2, m);
         let tps = nth(3, m);
         let st1 = xa_sb_put(concat(" ?typmeta:", nth(1, m)), vec![ntp, tps, vec![nth(4, m)], None], st);
-        let st2 = (if ((ntp > 0) || (!(nth(6, m)).is_none())) { xa_sb_put(" ?has_gen", true, st1) } else { st1 });
+        let st2 = if ((ntp > 0) || (!((nth(6, m)).is_none()))) {
+            xa_sb_put(" ?has_gen", true, st1)
+        } else {
+            st1
+        };
         let oldall = xa_sb_get_val(" ?all_tparams", st2);
         let st3 = if tps.is_none() {
             st2
@@ -1020,7 +1024,7 @@ pub fn xa_nt_raw_read(refop: Val, idx: Val, sp: Val, stbl: Val) -> Val {
     if (symbolp(refop) &&
         al_truthy(&(xa_str_in(refop.to_string(), "__xa_raw_f64_ref", "__xa_raw_i64_ref"))) &&
         (!ft.is_none()) &&
-        (!(xa_nt_step_name(ft, stbl)).is_none())) {
+        (!((xa_nt_step_name(ft, stbl)).is_none()))) {
         vec![sym("__xa_ntwrap"), vec![sym("quote"), ft], rd]
     } else {
         rd
@@ -1591,7 +1595,7 @@ pub fn xa_nt_refined_name_p(n: Val, st: Val, seen: Val) -> Val {
     let m = xa_sb_get_val(concat(" ?ntmeta:", n), st);
     if (pairp(m).is_none() || al_truthy(&(member(n, seen)))) {
         None
-    } else if (!(nth(5, m)).is_none()) {
+    } else if (!((nth(5, m)).is_none())) {
         true
     } else {
         let nx = xa_nt_step_name(nth(3, m), st);
@@ -1616,7 +1620,7 @@ pub fn xa_nt_refined_claims(keys: Val, st0: Val, acc: Val) -> Val {
         } else {
             None
         };
-        xa_nt_refined_claims(tail(keys), st0, if (pairp(m) && (!(nth(5, m)).is_none())) {
+        xa_nt_refined_claims(tail(keys), st0, if (pairp(m) && (!((nth(5, m)).is_none()))) {
             xa_avl_put(
                 (&k[9..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 true,
@@ -2119,7 +2123,7 @@ pub fn xa_nt_gchk_call(hn: Val, argc: Val, arg_vals: Val, state: Val, dyn_: Val)
         al_truthy(&(xa_nt_coll_op_p(hn))) &&
         (xa_sb_has_p(concat(" ?gfn:", hn), st)).is_none()) {
         xa_nt_chk_coll_call(hn, xa_nt_gcode(head(arg_vals), dyn_, st), st)
-    } else if ((argc == 1) && (!(xa_nt_pred_name(hn, st)).is_none())) {
+    } else if ((argc == 1) && (!((xa_nt_pred_name(hn, st)).is_none()))) {
         let c = xa_nt_gcode(head(arg_vals), dyn_, st);
         xa_nt_chk_pred_call(xa_nt_pred_name(hn, st), (if (pairp(c) && al_truthy(&(member(0, tail(c))))) { 0 } else { c }), st)
     } else {
@@ -2170,7 +2174,7 @@ pub fn xa_nt_geq_code(t0: Val, dyn_: Val, st: Val) -> Val {
         stringp(nth(1, d)) &&
         pairp(tail(tail(d))) &&
         pairp(nth(2, d)) &&
-        (!(xa_nt_rep(nth(1, d), st)).is_none())) {
+        (!((xa_nt_rep(nth(1, d), st)).is_none()))) {
         let f = xa_gtyp_fmt_eval(d, head(dyn_), None);
         let c = xa_nt_code(nth(1, d), st);
         if ((string_find(f, "?", 0) >= 0) || (string_find(f, "any", 0) >= 0)) {
@@ -2596,7 +2600,7 @@ pub fn xa_nt_proj_step_p(a: Val, st: Val, vars: Val) -> Val {
                                 (xa_sb_has_p(s, vars)).is_none() &&
                                 (
                                     (xa_sb_has_p(low, vars)).is_none() &&
-                                    (!(xa_nt_affine_acc_name(low, xa_sb_get_val(" ?nt_names", st), st)).is_none())
+                                    (!((xa_nt_affine_acc_name(low, xa_sb_get_val(" ?nt_names", st), st)).is_none()))
                                 )
                             )
                         }
@@ -2622,7 +2626,7 @@ pub fn xa_nt_proj_step_p(a: Val, st: Val, vars: Val) -> Val {
 pub fn xa_nt_proj_root(a: Val, st: Val, vars: Val) -> Val {
     if (xa_nt_proj_step_p(a, st, vars)).is_none() {
         None
-    } else if (symbolp(nth(1, a)) && (!(nth(1, a)).is_none())) {
+    } else if (symbolp(nth(1, a)) && (!((nth(1, a)).is_none()))) {
         nth(1, a)
     } else {
         xa_nt_proj_root(nth(1, a), st, vars)
@@ -2632,7 +2636,7 @@ pub fn xa_nt_proj_root(a: Val, st: Val, vars: Val) -> Val {
 /// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
 /// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
 pub fn xa_nt_proj_call_p(a: Val, st: Val, vars: Val) -> Val {
-    (!(xa_nt_proj_root(a, st, vars)).is_none())
+    (!((xa_nt_proj_root(a, st, vars)).is_none()))
 }
 
 /// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.

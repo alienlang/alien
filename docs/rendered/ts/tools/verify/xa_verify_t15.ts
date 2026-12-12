@@ -995,7 +995,7 @@ function xanT15RwForm(e: unknown, wenv: unknown, want: unknown): unknown {
     } else {
       return xanT15Ok(al_at(r, 1n), sym("clo"));
     }
-  } else if ((al_truthy(xanT15RecOpNameP(hd)) && (!(al_at(wenv, 2n)).has(stringDowncase(al_str(hd)))))) {
+  } else if ((al_truthy(xanT15RecOpNameP(hd)) && (!((al_at(wenv, 2n)).has(stringDowncase(al_str(hd))))))) {
     return xanT15RwRecop(e, wenv);
   } else if ((al_at(wenv, 2n)).has(stringDowncase(al_str(hd)))) {
     return xanT15RwCall(e, wenv);
@@ -1830,7 +1830,7 @@ function xanT15MergeBuild(ra: unknown, rb: unknown, ri: unknown, rj: unknown, rc
   } else {
     const fs = xanT15Renumber(xanT15SortFields(mf, null), 0n, null);
     const txt = xanT15CanonText(true, fs);
-    if ((!(al_at(rc, 2n)).has(txt))) {
+    if ((!((al_at(rc, 2n)).has(txt)))) {
       return xanT15Bad(("Unmodelled record operation: map-merge result shape " + txt + " is not a declared record type"));
     } else {
       const nm = ((al_at(rc, 2n)).get(txt) ?? null);
@@ -3684,7 +3684,7 @@ function xanT15LegacyOnlyP(cs: unknown, vars: unknown, gt: unknown): boolean {
     (xanProperListLen(head(cs)) === 2n) &&
     symbolp(head(head(cs))) &&
     (!(al_eq(head(head(cs)), sym("=")))) &&
-    (!(al_at(gt, 0n)).has(stringDowncase(al_str(head(head(cs)))))) &&
+    (!((al_at(gt, 0n)).has(stringDowncase(al_str(head(head(cs))))))) &&
     symbolp(head(tail(head(cs)))) &&
     al_truthy(member(al_str(head(tail(head(cs)))), vars)))) {
     return xanT15LegacyOnlyP(tail(cs), vars, gt);
@@ -4157,7 +4157,7 @@ function xanT15ProjArgsOk(ptys: unknown, atys: unknown, bm: unknown, gt: unknown
     return true;
   } else if ((al_truthy(xanT15WildP(head(atys))) ||
     (xanT15Projs([head(ptys)], al_at(gt, 6n), null) === null) ||
-    (symbolp(head(ptys)) && (!(al_at(gt, 6n)).has(al_str(head(ptys))))))) {
+    (symbolp(head(ptys)) && (!((al_at(gt, 6n)).has(al_str(head(ptys)))))))) {
     return xanT15ProjArgsOk(tail(ptys), tail(atys), bm, gt);
   } else {
     const n = xanT15NormOrNil(xanT15Tsubst(head(ptys), bm), gt);
@@ -5322,7 +5322,7 @@ function xanT15UnusedDefault(ms: unknown, is: unknown): unknown {
 function xanT15InheritsP(m: string, is: unknown): boolean {
   if ((is === null)) {
     return null;
-  } else if ((!(al_at(head(is), 2n)).has(m))) {
+  } else if ((!((al_at(head(is), 2n)).has(m)))) {
     return true;
   } else {
     return xanT15InheritsP(m, tail(is));

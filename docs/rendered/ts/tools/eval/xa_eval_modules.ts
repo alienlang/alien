@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1505,6 +1505,76 @@ export function xaeMtpCallHead(s: unknown, sc: unknown, env: unknown): unknown {
   }
 }
 
+/** Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only. */
+export function xaeMtpSomeForm(f: unknown, isIf: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
+  if ((pairp(tail(f)) === null)) {
+    return xaeMtpOpaque(f, mlex, env);
+  } else {
+    const spec = nth(1n, f);
+    const rest = tail(tail(f));
+    if (al_truthy(xaeMtpHoleP(spec))) {
+      return cons(head(f), cons(xaeMtpHole(spec, mlex, env), xaeMtpList(rest, sc, mlex, env)));
+    } else if ((pairp(spec) &&
+      (symbolp(head(spec)) || al_truthy(xaeMtpHoleP(head(spec)))) &&
+      al_truthy(xaeProperListP(spec)) &&
+      (xaeProperListLenLoop(spec, 0n) === 2n))) {
+      const br = xaeMtpBndsLoop([spec], sc, true, sc, mlex, env, null);
+      const nspec = head(head(br));
+      const bsc = tail(br);
+      if ((al_truthy(isIf) && pairp(rest))) {
+        return cons(
+          head(f),
+          cons(nspec, cons(xaeMtpSub(head(rest), bsc, mlex, env), xaeMtpList(tail(rest), sc, mlex, env)))
+        );
+      } else {
+        return cons(head(f), cons(nspec, xaeMtpList(rest, bsc, mlex, env)));
+      }
+    } else if ((pairp(spec) && al_truthy(xaeMtpBndsOk(spec)))) {
+      const br = xaeMtpBndsLoop(spec, sc, true, sc, mlex, env, null);
+      const bsc = tail(br);
+      if ((al_truthy(isIf) && pairp(rest))) {
+        return cons(
+          head(f),
+          cons(head(br), cons(xaeMtpSub(head(rest), bsc, mlex, env), xaeMtpList(tail(rest), sc, mlex, env)))
+        );
+      } else {
+        return cons(head(f), cons(head(br), xaeMtpList(rest, bsc, mlex, env)));
+      }
+    } else {
+      return xaeMtpOpaque(f, mlex, env);
+    }
+  }
+}
+
+/** Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only. */
+export function xaeMtpIfmatchForm(f: unknown, isIf: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
+  if (((pairp(tail(f)) === null) || (pairp(tail(tail(f))) === null))) {
+    return xaeMtpOpaque(f, mlex, env);
+  } else {
+    const pat = nth(1n, f);
+    const nscrut = xaeMtpSub(nth(2n, f), sc, mlex, env);
+    const rest = tail(tail(tail(f)));
+    const pr = (
+      al_truthy(xaeMtpPatHasHole([pat]))
+        ? cons(xaeMtpOpaque(pat, mlex, env), xaeMtpPatSyms([pat], sc))
+        : xaeModPatEval(pat, null, env, sc)
+    );
+    const npat = head(pr);
+    const psc = tail(pr);
+    if ((al_truthy(isIf) && pairp(rest))) {
+      return cons(
+        head(f),
+        cons(
+          npat,
+          cons(nscrut, cons(xaeMtpSub(head(rest), psc, mlex, env), xaeMtpList(tail(rest), sc, mlex, env)))
+        )
+      );
+    } else {
+      return cons(head(f), cons(npat, cons(nscrut, xaeMtpList(rest, psc, mlex, env))));
+    }
+  }
+}
+
 /** Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders. */
 export function xaeMtpExpr(f: unknown, sc: unknown, mlex: unknown, env: unknown): unknown {
   if (vecp(f)) {
@@ -1542,6 +1612,10 @@ export function xaeMtpExpr(f: unknown, sc: unknown, mlex: unknown, env: unknown)
       return xaeMtpLambda(f, sc, mlex, env);
     } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
       return xaeMtpBindForm(f, sc, mlex, env);
+    } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some"))) {
+      return xaeMtpSomeForm(f, al_equal(hn, "if-some"), sc, mlex, env);
+    } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
+      return xaeMtpIfmatchForm(f, al_equal(hn, "if-match"), sc, mlex, env);
     } else if ((al_equal(hn, "def") ||
       al_equal(hn, "defun") ||
       al_equal(hn, "def-") ||

@@ -1848,7 +1848,7 @@ fn xa_air_ipa_svnm_cand_p(fn_: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     if al_truthy(&(al_or(
             xa_air_v_has_attr_p(attrs, "mod-local"),
-            || (!(xa_air_v_get_attr(attrs, "ipa-owner")).is_none())
+            || (!((xa_air_v_get_attr(attrs, "ipa-owner")).is_none()))
         ))) {
         if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) {
             if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export"))))) {
@@ -2021,7 +2021,7 @@ fn xa_air_ipa_svnm_seed(fns: Val, bad_m: Val, ok_m: Val, ipa_m: Val, ks: Val) ->
         let fn_ = head(fns);
         let nm = xa_air_fn_name(fn_);
         if ((!bad_m.contains_key(nm)) && al_truthy(&(xa_air_ipa_svnm_cand_p(fn_)))) {
-            let is_ipa = (!(xa_air_v_get_attr(xa_air_fn_attrs(fn_), "ipa-owner")).is_none());
+            let is_ipa = (!((xa_air_v_get_attr(xa_air_fn_attrs(fn_), "ipa-owner")).is_none()));
             xa_air_ipa_svnm_seed(tail(fns), bad_m, map_put(ok_m, nm, true), (if al_truthy(&(is_ipa)) { map_put(ipa_m, nm, true) } else { ipa_m }), cons(nm, ks))
         } else {
             xa_air_ipa_svnm_seed(tail(fns), bad_m, ok_m, ipa_m, ks)

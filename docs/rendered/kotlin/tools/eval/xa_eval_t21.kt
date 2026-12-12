@@ -846,7 +846,7 @@ fun xaeT21DescSuffix(lin: Any?): String {
 
 // Parses a `#L:...` descriptor suffix back into its canonical compound length slot, or nil.
 fun xaeT21DescParse(suf: String): Any? {
-    if (suf.length >= 3L && stringEqAt(suf, 0L, "#L:") != null) {
+    if (suf.length >= 3L && (stringEqAt(suf, 0L, "#L:")) != null) {
         return (xaeT21ParseData((parseLisp(sub(suf, 3L, suf.length))).first, true)).first
     } else {
         return null
@@ -875,7 +875,7 @@ private fun xaeT21ChkNames(ns: Any?, tpset: Any?, texpr: Any?): Any? {
         ns == null -> {
             return true
         }
-        xaeLrTpP(tpset, ns.first) != null -> {
+        (xaeLrTpP(tpset, ns.first)) != null -> {
             return xaeT21ChkNames(ns.second, tpset, texpr)
         }
         else -> {
@@ -896,22 +896,22 @@ fun xaeT21ChkLenScope(x: Any?, tpset: Any?, texpr: Any?): Any? {
 // Extracts the base vector family head from a length-indexed descriptor prefix, or nil.
 private fun xaeT21PfxKind(pt: String): String? {
     when {
-        xaeStrPfxP(pt, "vecn:") != null -> {
+        (xaeStrPfxP(pt, "vecn:")) != null -> {
             return "vec"
         }
-        xaeStrPfxP(pt, "f64vn:") != null -> {
+        (xaeStrPfxP(pt, "f64vn:")) != null -> {
             return "f64-vec"
         }
-        xaeStrPfxP(pt, "i64vn:") != null -> {
+        (xaeStrPfxP(pt, "i64vn:")) != null -> {
             return "i64-vec"
         }
-        xaeStrPfxP(pt, "f32vn:") != null -> {
+        (xaeStrPfxP(pt, "f32vn:")) != null -> {
             return "f32-vec"
         }
-        xaeStrPfxP(pt, "i32vn:") != null -> {
+        (xaeStrPfxP(pt, "i32vn:")) != null -> {
             return "i32-vec"
         }
-        xaeStrPfxP(pt, "u8vn:") != null -> {
+        (xaeStrPfxP(pt, "u8vn:")) != null -> {
             return "u8-vec"
         }
         else -> {
@@ -934,10 +934,10 @@ private fun xaeT21PtSuffix(pt: String): String {
 fun xaeT21VlinPtP(pt: Any?): Boolean {
     return (stringp(pt) &&
         xaeT21PfxKind(pt) != null &&
-        run {
+        (run {
             val suf = xaeT21PtSuffix(pt)
-            (suf.length >= 3L && stringEqAt(suf, 0L, "#L:") != null)
-        } != null)
+            (suf.length >= 3L && (stringEqAt(suf, 0L, "#L:")) != null)
+        }) != null)
 }
 
 // Returns the vector family head of a plain or optional compound-length descriptor, or nil.
@@ -945,7 +945,7 @@ fun xaeT21VlinPtKind(pt: Any?): String? {
     if (!stringp(pt)) {
         return null
     } else {
-        val inner = if (xaeStrPfxP(pt, "opt:") != null) sub(pt, 4L, pt.size) else pt
+        val inner = if ((xaeStrPfxP(pt, "opt:")) != null) sub(pt, 4L, pt.size) else pt
         if (xaeT21VlinPtP(inner)) {
             return xaeT21PfxKind(inner)
         } else {
@@ -959,7 +959,7 @@ fun xaeT21VlinPtLin(pt: Any?): Any? {
     if (!stringp(pt)) {
         return null
     } else {
-        val inner = if (xaeStrPfxP(pt, "opt:") != null) sub(pt, 4L, pt.size) else pt
+        val inner = if ((xaeStrPfxP(pt, "opt:")) != null) sub(pt, 4L, pt.size) else pt
         if (xaeT21VlinPtP(inner)) {
             return xaeT21DescParse(xaeT21PtSuffix(inner))
         } else {
@@ -1204,7 +1204,7 @@ private fun xaeT21PtOccs(idx: Long, pt: Any?): Any? {
             xaeT12LenvarPtP(inn) != null -> {
                 return listOf(listOf(idx, null, xaeT12LenvarVar(inn), optp))
             }
-            (!(optp != null) && xaeStrPfxP(pt, "rec:") != null) -> {
+            (!(optp != null) && (xaeStrPfxP(pt, "rec:")) != null) -> {
                 val parsed = parseLisp(sub(pt, 4L, pt.size))
                 if (pairp(parsed) && xaeT15RecordFormP(parsed.first) != null) {
                     return xaeT21RecFieldOccs(idx, xaeT15ParseRecord(parsed.first)[1], null)
@@ -1540,10 +1540,10 @@ fun xaeT21RtLenvar(rt: Any?, pts: Any?, vals: Any?): Any? {
                 return listOf("xae-vlin-ret", xaeT21VlinPtKind(rt), xaeT21EvalLin(rlin, vmap), xaeStrPfxP(rt, "opt:"))
             }
             (stringp(rt) &&
-                run {
-                    val inn = if (xaeStrPfxP(rt, "opt:") != null) sub(rt, 4L, rt.size) else rt
+                (run {
+                    val inn = if ((xaeStrPfxP(rt, "opt:")) != null) sub(rt, 4L, rt.size) else rt
                     xaeT12LenvarPtP(inn)
-                } != null) -> {
+                }) != null) -> {
                 val optp = xaeStrPfxP(rt, "opt:")
                 val inn = if (optp != null) sub(rt, 4L, rt.size) else rt
                 val hd = xaeT12LenvarHead(inn)

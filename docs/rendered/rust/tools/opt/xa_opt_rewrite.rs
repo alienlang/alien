@@ -328,7 +328,7 @@ pub fn xao_bcerts_pcerts(bcerts: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let bc = head(bcerts);
-        if ((!bc.is_none()) && (!(al_at(bc, 3)).is_none())) {
+        if ((!bc.is_none()) && (!((al_at(bc, 3)).is_none()))) {
             xao_bcerts_pcerts(tail(bcerts), cons(al_at(bc, 3), acc))
         } else {
             xao_bcerts_pcerts(tail(bcerts), acc)
@@ -823,7 +823,7 @@ pub fn xao_opt_rec_app(hd: Val, expr: Val, laws: Val, max_iters: Val, node_cap: 
 /// Public single-expression entry returning (values opt-expr steps verified-p)
 pub fn xao_optimize_expr(expr: Val, laws: Val, max_iters: Val, node_cap: Val) -> Val {
     let law_idx = xao_ensure_law_index(laws);
-    let has_setq = (!(xao_collect_setq_vars(expr, None)).is_none());
+    let has_setq = (!((xao_collect_setq_vars(expr, None)).is_none()));
     let (opt, steps, ok, chg, _pc) = xao_optimize_expr_rec(expr, law_idx, max_iters, node_cap, None, HashMap::new(), HashMap::new(), has_setq, None);
     (opt, steps, ok)
 }
@@ -1203,7 +1203,7 @@ fn xao_field_read_taint(fty: Val, tps: Vec<String>, raw: bool, aliases: Val) -> 
         sym("ret-exact-int")
     } else if (symbolp(fty) &&
         (!fty.is_none()) &&
-        (!(member(string_downcase(fty.to_string()), tps)).is_none())) {
+        (!((member(string_downcase(fty.to_string()), tps)).is_none()))) {
         sym("ret-num")
     } else {
         xao_decl_result_taint_kind_al(fty, aliases)

@@ -185,7 +185,7 @@ private func xaGtypEvalLambdaArm(_ args: Any?, _ env: Any?, _ kstk: Any?, _ stat
 private func xaGtypEvalElseArm(_ hd: Any?, _ args: Any?, _ expr: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let hn = String(hd)
     if hn == "__xa_vec_lit" {
-        let qr = (xaTypNullaryAdtLiteral(args, state[0], state[3]) != nil ? xaGtypEvalVec("vec", args, ["i64"], state, dyn) : xaGtypQuoteEval(expr, nil, dyn))
+        let qr = ((xaTypNullaryAdtLiteral(args, state[0], state[3])) != nil ? xaGtypEvalVec("vec", args, ["i64"], state, dyn) : xaGtypQuoteEval(expr, nil, dyn))
         return xaGtypCont(qr.0, env, kstk, state, qr.1)
     } else if hn == "__xa_uniq" {
         return xaGtypEvalUniq(args, env, kstk, state, dyn)
@@ -565,7 +565,7 @@ private func xaGtypContAt7(_ val: Any?, _ fr: Any?, _ rem: Any?, _ state: Any?, 
     let ntacc = jr.0
     let dyn1 = jr.1
     let closed = (next == nil || isdef != nil)
-    let exh = (oexh != nil || xaGtypCondLocalNeverNilP(test, oenv, state, dyn1.0) != nil)
+    let exh = (oexh != nil || (xaGtypCondLocalNeverNilP(test, oenv, state, dyn1.0)) != nil)
     if (closed != nil || cls.1 == nil) {
         return xaGtypJoinCondArms(narms, ntacc, (closed != nil || exh != nil), oenv, rem, state, dyn1)
     } else {
@@ -597,7 +597,7 @@ private func xaGtypContAt11(_ val: Any?, _ fr: Any?, _ rem: Any?, _ state: Any?,
         if ur.0 != nil {
             let dyn1 = ur.1
             return xaGtypCont(
-                ((stringp(declt) && xaGtypEffEraseBadP(cval, dyn1.0) != nil) ? xaGtypResolveEval(cval, dyn1.0, nil) : xaGtypResolveEval(declt, dyn1.0, nil)),
+                ((stringp(declt) && (xaGtypEffEraseBadP(cval, dyn1.0)) != nil) ? xaGtypResolveEval(cval, dyn1.0, nil) : xaGtypResolveEval(declt, dyn1.0, nil)),
                 oenv,
                 rem,
                 state,
@@ -611,7 +611,7 @@ private func xaGtypContAt11(_ val: Any?, _ fr: Any?, _ rem: Any?, _ state: Any?,
                 pairp(dk) &&
                 dk.0 == "fn" &&
                 xaListLen(nth(1, da)) == xaListLen(nth(1, dk)) &&
-                !(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)) != nil)) {
+                !((xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))) != nil)) {
                 fatalError("Capability error in " + state[0] + ": function effect " + xaGtypFmtEff(xaGtypFnEff(da)) + " exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk)))
             } else {
                 let _w = xaGtrecRaiseWhy(state, cval, declt, dyn.0)
@@ -658,7 +658,7 @@ func xaGtypChkRet(_ expr: Any?, _ env: Any?, _ exp: Any?, _ state: Any?, _ dyn: 
             pairp(dexp) &&
             dexp.0 == "fn" &&
             xaListLen(nth(1, dtr)) == xaListLen(nth(1, dexp)) &&
-            !(xaGtypEffSubP(xaGtypFnEff(dtr), xaGtypFnEff(dexp)) != nil)) {
+            !((xaGtypEffSubP(xaGtypFnEff(dtr), xaGtypFnEff(dexp))) != nil)) {
             fatalError("Capability error in " + state[0] + ": function effect " + xaGtypFmtEff(xaGtypFnEff(dtr)) + " exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dexp)))
         } else {
             let _w = xaGtrecRaiseWhy(state, tr, exp, dyn1.0)
@@ -757,7 +757,7 @@ func xaGtypChkCondCls(_ cls: Any?, _ env: Any?, _ exp: Any?, _ state: Any?, _ dy
                     state,
                     dyn1,
                     s1,
-                    (exh != nil || xaGtypCondLocalNeverNilP(test, env, state, dyn1.0) != nil)
+                    (exh != nil || (xaGtypCondLocalNeverNilP(test, env, state, dyn1.0)) != nil)
                 )
             }
         }
@@ -919,7 +919,7 @@ func xaGtypChkLoop(_ stk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
                     }())
                     return xaGtypChkLoop(s1, state, dyn1)
                 case "or", "and":
-                    if (pairp(args) && (hd == "or" || args.1 == nil) && xaGtypFnExpP(exp, dyn) != nil) {
+                    if (pairp(args) && (hd == "or" || args.1 == nil) && (xaGtypFnExpP(exp, dyn)) != nil) {
                         if hd == "or" {
                             return xaGtypChkLoop(xaGtypChkPushAll(args, env, exp, rem), state, dyn)
                         } else {
@@ -957,7 +957,7 @@ private func xaGtypChkLambdaArm(_ args: Any?, _ expr: Any?, _ env: Any?, _ exp: 
             let nenv = br.0
             let dyn0 = br.1
             let leff = xaGtypLamEffBody(lbody, nenv, state, dyn0.0)
-            let _efchk = ((deff != nil && !(xaGtypEffSubP(leff, deff) != nil)) ? fatalError("Capability error in " + state[0] + ": function effect " + xaGtypFmtEff(leff) + " exceeds expected " + xaGtypFmtEff(deff)) : true)
+            let _efchk = ((deff != nil && !((xaGtypEffSubP(leff, deff)) != nil)) ? fatalError("Capability error in " + state[0] + ": function effect " + xaGtypFmtEff(leff) + " exceeds expected " + xaGtypFmtEff(deff)) : true)
             if hasret != nil {
                 let _rv = xaGtypValidateBodyType(rawret, state)
                 let dret = xaGtypRawEval(rawret, state[7], state[3], nil)
@@ -1219,7 +1219,7 @@ func xaGtypInferRound(_ names: Any?, _ funs: Any?, _ ft2: Any?, _ st0: Any?, _ h
             let inf1 = r1.0
             let good = (inf1 != nil && !(inf1 == "__err__"))
             let fresh = (good != nil && (old == nil || (xaGtypAlphaEqLoop([(old, inf1)], nil, nil)) == nil))
-            let selfr = (fresh != nil && xaSbHasP(fn, selfs) != nil)
+            let selfr = (fresh != nil && (xaSbHasP(fn, selfs)) != nil)
             let r2 = ({
                 if selfr != nil {
                     return xaGtypInferOne(
@@ -1522,7 +1522,7 @@ private func xaGtypCgWalk(_ x: Any?, _ stk: Any?, _ info: Any?, _ fid: Int64, _ 
             } else {
                 let s = String(hd)
                 let slen = Int64(s.count)
-                if xaStrHasUpperP(s, 0, slen) != nil {
+                if (xaStrHasUpperP(s, 0, slen)) != nil {
                     let k = stringDowncase(s)
                     let isSelf = k == info[4]
                     let r = (!(isSelf != nil) && info[1][k] != nil)
@@ -1718,7 +1718,7 @@ func xaGtypTopoLoop(_ todo: Any?, _ stk: Any?, _ deps: Any?, _ seen: [AnyHashabl
 func xaGtypWidenDeps(_ work: Any?, _ rdeps: Any?, _ grtbl: Any?, _ seen: Any?) -> Any? {
     if work == nil {
         return grtbl
-    } else if xaSbHasP(work.0, seen) != nil {
+    } else if (xaSbHasP(work.0, seen)) != nil {
         return xaGtypWidenDeps(work.1, rdeps, grtbl, seen)
     } else {
         let fn = work.0
@@ -1882,7 +1882,7 @@ func xaGtypChkDefunsIdx(_ names: Any?, _ funs: Any?, _ ft2: Any?, _ st0: Any?, _
                     } else {
                         let fh = xaSbGetVal(fn, ft2)
                         let rb = (fh == nil ? nil : xaGtypNormBase(fh.1))
-                        if (hasGen != nil && xaTypStypesGenericP(rb, st0) != nil) {
+                        if (hasGen != nil && (xaTypStypesGenericP(rb, st0)) != nil) {
                             return nil
                         } else {
                             return rb
@@ -1894,7 +1894,7 @@ func xaGtypChkDefunsIdx(_ names: Any?, _ funs: Any?, _ ft2: Any?, _ st0: Any?, _
                     return xaGtypRawEval(rawret, sktmap, st0, nil)
                 } else {
                     let rbase = (fhit == nil ? nil : xaGtypNormBase(fhit.1))
-                    if (hasGen != nil && xaTypStypesGenericP(rbase, st0) != nil) {
+                    if (hasGen != nil && (xaTypStypesGenericP(rbase, st0)) != nil) {
                         return nil
                     } else {
                         return rbase
@@ -1938,7 +1938,7 @@ func xaGtypIndexAll(_ keys: Any?, _ st0: Any?, _ gidx: Any?, _ tpidx: Any?, _ ef
     } else {
         let k = keys.0
         let n = Int64(k.count)
-        if (n >= 6 && stringEqAt(k, 0, " ?gfn:") != nil) {
+        if (n >= 6 && (stringEqAt(k, 0, " ?gfn:")) != nil) {
             return xaGtypIndexAll(
                 keys.1,
                 st0,
@@ -1948,7 +1948,7 @@ func xaGtypIndexAll(_ keys: Any?, _ st0: Any?, _ gidx: Any?, _ tpidx: Any?, _ ef
                 hasUstd,
                 hasSd
             )
-        } else if (n >= 8 && stringEqAt(k, 0, " ?gfntp:") != nil) {
+        } else if (n >= 8 && (stringEqAt(k, 0, " ?gfntp:")) != nil) {
             return xaGtypIndexAll(
                 keys.1,
                 st0,
@@ -1958,7 +1958,7 @@ func xaGtypIndexAll(_ keys: Any?, _ st0: Any?, _ gidx: Any?, _ tpidx: Any?, _ ef
                 hasUstd,
                 hasSd
             )
-        } else if (n >= 9 && stringEqAt(k, 0, " ?gfneff:") != nil) {
+        } else if (n >= 9 && (stringEqAt(k, 0, " ?gfneff:")) != nil) {
             return xaGtypIndexAll(
                 keys.1,
                 st0,
@@ -1968,10 +1968,11 @@ func xaGtypIndexAll(_ keys: Any?, _ st0: Any?, _ gidx: Any?, _ tpidx: Any?, _ ef
                 hasUstd,
                 hasSd
             )
-        } else if (hasUstd == nil && n >= 11 && stringEqAt(k, 0, " ?user_std:") != nil) {
+        } else if (hasUstd == nil && n >= 11 && (stringEqAt(k, 0, " ?user_std:")) != nil) {
             return xaGtypIndexAll(keys.1, st0, gidx, tpidx, efidx, true, hasSd)
         } else if (hasSd == nil &&
-            ((n >= 7 && stringEqAt(k, 0, "struct:") != nil) || (n >= 5 && stringEqAt(k, 0, "data:") != nil))) {
+            ((n >= 7 && (stringEqAt(k, 0, "struct:")) != nil) ||
+                (n >= 5 && (stringEqAt(k, 0, "data:")) != nil))) {
             return xaGtypIndexAll(keys.1, st0, gidx, tpidx, efidx, hasUstd, true)
         } else {
             return xaGtypIndexAll(keys.1, st0, gidx, tpidx, efidx, hasUstd, hasSd)
@@ -2040,7 +2041,7 @@ func xaGtypBuildFt2Norm(_ ks: Any?, _ ft2: Any?, _ gidx: Any?, _ hasGen: Any?, _
             let fhit = ft2[fn]
             let ptypes = xaGtypNormList(fhit.0, nil)
             let rbase = xaGtypNormBase(fhit.1)
-            let rt = ((hasGen != nil && xaTypStypesGenericP(rbase, st0) != nil) ? nil : rbase)
+            let rt = ((hasGen != nil && (xaTypStypesGenericP(rbase, st0)) != nil) ? nil : rbase)
             let hasc = xaGtypListHasPairP(ptypes)
             let allnil = xaGtypAllAnyP(ptypes)
             return xaGtypBuildFt2Norm(
@@ -2062,7 +2063,7 @@ func xaGtypIndexRaws(_ keys: Any?, _ st0: Any?, _ acc: Any?) -> Any? {
     } else {
         let k = keys.0
         let n = Int64(k.count)
-        let a1 = ((n >= 6 && stringEqAt(k, 0, " ?gfn:") != nil) ? xaSbPut(sub(k, 6, n), st0[k], acc) : acc)
+        let a1 = ((n >= 6 && (stringEqAt(k, 0, " ?gfn:")) != nil) ? xaSbPut(sub(k, 6, n), st0[k], acc) : acc)
         return xaGtypIndexRaws(keys.1, st0, a1)
     }
 }
@@ -2304,7 +2305,7 @@ func xaTypChkDefuns(_ names: Any?, _ funs: Any?, _ ftypes: Any?, _ stypes: Any?,
             let mset = msets[fn]
             let env0 = xaTypEnvBindParams(params, ptypes, nil)
             let state = [fn, ftypes, stypes, mset, nil, funs]
-            if xaTypChkLoop(xaTypChkPushSeq(body, env0, ret, nil), state) != nil {
+            if (xaTypChkLoop(xaTypChkPushSeq(body, env0, ret, nil), state)) != nil {
                 return xaTypChkDefuns(names.1, funs, ftypes, stypes, msets)
             } else {
                 return nil
@@ -2604,7 +2605,7 @@ func xaLamRtTailGuardKind(_ pt: Any?) -> Any? {
     } else if pt == "fn" {
         return "closure"
     } else if (stringp(pt) &&
-        xaStrIn(
+        (xaStrIn(
             pt,
             "f64",
             "pair",
@@ -2620,7 +2621,7 @@ func xaLamRtTailGuardKind(_ pt: Any?) -> Any? {
             "f32-vec",
             "i32-vec",
             "u8-vec"
-        ) != nil) {
+        )) != nil) {
         return pt
     } else {
         return nil
@@ -2716,7 +2717,7 @@ func xaStripLaEval(_ expr: Any?, _ kstk: Any?, _ st0: Any?, _ tpset: Any?) -> An
             } else if hn == "__xa_uniq" {
                 if pairp(args.1) == nil {
                     return xaStripLaCont(expr, kstk, st0, tpset)
-                } else if (args.0 == nil || xaCcBorrowReadP(nth(1, args)) != nil) {
+                } else if (args.0 == nil || (xaCcBorrowReadP(nth(1, args))) != nil) {
                     return xaStripLaEval(nth(1, args), kstk, st0, tpset)
                 } else {
                     return xaStripLaEval(nth(1, args), ([5, hd, args.0], kstk), st0, tpset)
@@ -2993,7 +2994,7 @@ func xaStripLetAnnMod(_ mod: Any?) -> Any? {
     if (st == nil || (xaSbGetVal(" ?has_let_ann", st)) == nil) {
         return mod
     } else {
-        let names = (xaSbHasP(" ?let_ann_fns", st) != nil ? xaSbGetVal(" ?let_ann_fns", st) : xaCmodXcmfunord(mod))
+        let names = ((xaSbHasP(" ?let_ann_fns", st)) != nil ? xaSbGetVal(" ?let_ann_fns", st) : xaCmodXcmfunord(mod))
         let nfuns = xaStripLaDefuns(names, xaCmodXcmfuns(mod), st)
         let ntops = ({
             let ts = xaCmodXcmtops(mod)
@@ -3011,7 +3012,7 @@ func xaStripLetAnnMod(_ mod: Any?) -> Any? {
         let nst = xaSbPut(
             " ?has_let_ann",
             nil,
-            (xaSbHasP(" ?let_ann_fns", st) != nil ? st.filter { $0.key != " ?let_ann_fns" } : st)
+            ((xaSbHasP(" ?let_ann_fns", st)) != nil ? st.filter { $0.key != " ?let_ann_fns" } : st)
         )
         return xaCmodSetTyptbl(mod1, [tt.0, nst])
     }
@@ -3038,7 +3039,7 @@ func xaStrictCheckRawTypeLoop(_ stk: Any?, _ st0: Any?, _ ctx: Any?, _ what: Any
                 fatalError("Strict type error in " + ctx + ": explicit '" + low + "' is forbidden in " + what)
             } else if low == "pid" {
                 fatalError("Strict type error in " + ctx + ": bare pid requires a message type argument (pid M) in " + what)
-            } else if xaStrIn(
+            } else if (xaStrIn(
                 low,
                 "vec",
                 "vector",
@@ -3050,7 +3051,7 @@ func xaStrictCheckRawTypeLoop(_ stk: Any?, _ st0: Any?, _ ctx: Any?, _ what: Any
                 "function",
                 "future",
                 "tuple"
-            ) != nil {
+            )) != nil {
                 fatalError("Strict type error in " + ctx + ": unparameterized container '" + low + "' is forbidden in " + what)
             } else if ({
                 let tm = (st0 == nil ? nil : xaSbGetVal(" ?typmeta:" + low, st0))
@@ -3144,7 +3145,7 @@ func xaStrictCheckBodyLoop(_ stk: Any?, _ st0: Any?, _ fn: Any?) -> Any? {
                 } else if (hn == "lambda" && pairp(args)) {
                     let lh = xaParseLambdaHdr(args)
                     let _pk = xaStrictCheckTypedBinders(nth(0, lh), st0, fn, "lambda parameter")
-                    let _rk = (nth(2, lh) != nil ? xaStrictCheckRawTypeLoop([nth(3, lh)], st0, fn, "lambda return type") : true)
+                    let _rk = ((nth(2, lh)) != nil ? xaStrictCheckRawTypeLoop([nth(3, lh)], st0, fn, "lambda return type") : true)
                     return xaStrictCheckBodyLoop(xaRevPrepend(nth(4, lh), rem), st0, fn)
                 } else if (hn == "mv-let" && pairp(args) && pairp(args.1)) {
                     let _bk = xaStrictCheckTypedBinders(args.0, st0, fn, "bind variable")
@@ -3231,7 +3232,7 @@ func xaStrictCheckUserTypes(_ names: Any?, _ st0: Any?) -> Any? {
         if (tm == nil || xaTrdynNameP(nm) != nil) {
             return xaStrictCheckUserTypes(names.1, st0)
         } else {
-            let _ok = (nth(3, tm) != nil ? xaStrictCheckDataVars(nth(2, tm), st0, "data " + nm) : xaStrictCheckFields(nth(2, tm), st0, "struct " + nm))
+            let _ok = ((nth(3, tm)) != nil ? xaStrictCheckDataVars(nth(2, tm), st0, "data " + nm) : xaStrictCheckFields(nth(2, tm), st0, "struct " + nm))
             return xaStrictCheckUserTypes(names.1, st0)
         }
     }
@@ -3302,7 +3303,7 @@ func xaInferTypesModChkSubset(_ mod: Any?, _ chkNames: Any?) -> Any? {
     let st0pre = (tt0 == nil ? nil : tt0.1.0)
     let untyped_ho = (hasexp == nil &&
         st0pre != nil &&
-        xaSbHasP(" ?has_ho_strong", st0pre) != nil &&
+        (xaSbHasP(" ?has_ho_strong", st0pre)) != nil &&
         xaCmodSandboxP(mod) == nil &&
         (xaSbHasP(" ?o2_transformed", st0pre)) == nil)
     if (hasexp == nil && untyped_ho == nil && xaCmodO2P(mod) == nil && xaNteNeededP(st0pre) == nil) {
@@ -3320,16 +3321,16 @@ func xaInferTypesModChkSubset(_ mod: Any?, _ chkNames: Any?) -> Any? {
             (untyped_ho != nil ||
                 (hasexp != nil &&
                     (strictP != nil ||
-                        xaSbHasP(" ?has_gen", st0) != nil ||
-                        xaSbHasP(" ?has_ho", st0) != nil ||
-                        xaSbHasP(" ?has_ho_strong", st0) != nil ||
+                        (xaSbHasP(" ?has_gen", st0)) != nil ||
+                        (xaSbHasP(" ?has_ho", st0)) != nil ||
+                        (xaSbHasP(" ?has_ho_strong", st0)) != nil ||
                         (xaNteNeededP(st0) != nil && (xaSbHasP(" ?nt_erased", st0)) == nil)) &&
                     (st0 == nil || (xaSbHasP(" ?o2_transformed", st0)) == nil))))
         let ut0 = xaCmodUtbl(mod)
         let msets = ({
             if notc != nil {
                 return [:]
-            } else if (ut0 != nil && xaSbHasP(" ?saw_setq_scan", ut0) != nil) {
+            } else if (ut0 != nil && (xaSbHasP(" ?saw_setq_scan", ut0)) != nil) {
                 let sfns = xaSbGetVal(" ?setq_fns", ut0)
                 if sfns == nil {
                     return [:]
@@ -3368,7 +3369,7 @@ func xaInferTypesModChkSubset(_ mod: Any?, _ chkNames: Any?) -> Any? {
             }
         }())
         if (hasexp != nil && notc == nil) {
-            if xaTypChkDefunsPar(chkNames, funs, ftc, st0, msets, xaCmodSandboxP(mod)) != nil {
+            if (xaTypChkDefunsPar(chkNames, funs, ftc, st0, msets, xaCmodSandboxP(mod))) != nil {
                 if runGtyp != nil {
                     return xaGtypCheckModLimSub(names, chkNames, funs, nil, ftc, stg0, msets, xaGtypWorkLim(mod))
                 } else {
@@ -3414,7 +3415,7 @@ func xaInferTypesModCore(_ mod: Any?, _ doChk: Any?, _ doF64abi: Any?, _ `defer`
     let st0pre = (tt0 == nil ? nil : tt0.1.0)
     let untyped_ho = (hasexp == nil &&
         st0pre != nil &&
-        xaSbHasP(" ?has_ho_strong", st0pre) != nil &&
+        (xaSbHasP(" ?has_ho_strong", st0pre)) != nil &&
         xaCmodSandboxP(mod) == nil &&
         (xaSbHasP(" ?o2_transformed", st0pre)) == nil)
     let fixp0 = xaCmodXcmfixparams(mod)
@@ -3452,16 +3453,16 @@ func xaInferTypesModCore(_ mod: Any?, _ doChk: Any?, _ doF64abi: Any?, _ `defer`
             (untyped_ho != nil ||
                 (hasexp != nil &&
                     (strictP != nil ||
-                        xaSbHasP(" ?has_gen", st0) != nil ||
-                        xaSbHasP(" ?has_ho", st0) != nil ||
-                        xaSbHasP(" ?has_ho_strong", st0) != nil ||
+                        (xaSbHasP(" ?has_gen", st0)) != nil ||
+                        (xaSbHasP(" ?has_ho", st0)) != nil ||
+                        (xaSbHasP(" ?has_ho_strong", st0)) != nil ||
                         (xaNteNeededP(st0) != nil && (xaSbHasP(" ?nt_erased", st0)) == nil)) &&
                     (st0 == nil || (xaSbHasP(" ?o2_transformed", st0)) == nil))))
         let ut0 = xaCmodUtbl(mod)
         let msets = ({
             if notc != nil {
                 return [:]
-            } else if (ut0 != nil && xaSbHasP(" ?saw_setq_scan", ut0) != nil) {
+            } else if (ut0 != nil && (xaSbHasP(" ?saw_setq_scan", ut0)) != nil) {
                 let sfns = xaSbGetVal(" ?setq_fns", ut0)
                 if sfns == nil {
                     return [:]
@@ -3501,7 +3502,7 @@ func xaInferTypesModCore(_ mod: Any?, _ doChk: Any?, _ doF64abi: Any?, _ `defer`
         }())
         let okc = ({
             if (doChk != nil && hasexp != nil && notc == nil) {
-                if xaTypChkDefunsPar(names, funs, ftc, st0, msets, xaCmodSandboxP(mod)) != nil {
+                if (xaTypChkDefunsPar(names, funs, ftc, st0, msets, xaCmodSandboxP(mod))) != nil {
                     let tops = xaCmodXcmtops(mod)
                     let oktop = ({
                         if tops == nil {

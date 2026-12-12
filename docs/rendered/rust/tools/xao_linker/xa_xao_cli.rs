@@ -788,7 +788,7 @@ pub fn xal_st_cache_checks_1() -> Val {
         "cache self-test: sig entry hash did not mix scanner version"
     } else if ((!((al_at(p_stale, 2)).len() == 0)) || (!(xal_list_len(al_at(p_stale, 3)) == 1))) {
         "cache self-test: stale pre-versioning XSG8 entry was not invalidated"
-    } else if ((!((al_at(p_cur, 2)).len() == 1)) || (!(al_at(p_cur, 3)).is_none())) {
+    } else if ((!((al_at(p_cur, 2)).len() == 1)) || (!((al_at(p_cur, 3)).is_none()))) {
         "cache self-test: current-version XSG8 entry did not hit"
     } else if (xal_plan_file_name() == "_plan_v1.bin") {
         "cache self-test: plan cache format not bumped"
@@ -1464,7 +1464,7 @@ pub fn xal_st_moved_plan_check(td: String) -> Val {
     );
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         concat("moved-plan self-test: raised error instead of cache miss: ", (al_at(r, 1)).to_string())
-    } else if (!(al_at(r, 1)).is_none()) {
+    } else if (!((al_at(r, 1)).is_none())) {
         "moved-plan self-test: accepted plan referencing a foreign cache directory"
     } else {
         None

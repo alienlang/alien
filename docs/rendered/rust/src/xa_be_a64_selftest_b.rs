@@ -2637,8 +2637,8 @@ fn xa_be_a64_selftest_audit_backstops_root_gating(cmod0: Val, fmap: Val, mfr: Va
                                                                                                         if (nth(1, xa_be_a64_rt_abi("rt_clone_thread")) == 4) {
                                                                                                             if (nth(1, xa_be_a64_rt_abi("rt_jit_invoke_tramp")) == 7) {
                                                                                                                 if (nth(1, xa_be_a64_rt_abi("rt_sb_longjmp")) == 1) {
-                                                                                                                    if (!(xa_air_rt_find_fn(shk_fns, "rt_b_cons")).is_none()) {
-                                                                                                                        if (!(xa_air_rt_find_fn(shk_fns, "rt_gc_run")).is_none()) {
+                                                                                                                    if (!((xa_air_rt_find_fn(shk_fns, "rt_b_cons")).is_none())) {
+                                                                                                                        if (!((xa_air_rt_find_fn(shk_fns, "rt_gc_run")).is_none())) {
                                                                                                                             if (xa_air_rt_find_fn(shk_fns, "rt_b_reverse")).is_none() {
                                                                                                                                 if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tr_ir, vec![sym("movz"), 17, 65520, 0]))) {
                                                                                                                                     if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tr_ir, vec![sym("movk"), 17, 253, 1]))) {
@@ -3405,7 +3405,7 @@ fn xa_be_a64_selftest_r4_perf_codegen_checks(lmod: Val, cmod0: Val, fmap: Val, i
                                                                                                                         if al_truthy(&(xa_be_a64_ir_has_op_p(ir_tbz, sym("tbnz")))) {
                                                                                                                             if al_truthy(&(xa_be_a64_ir_has_op_p(ir_tbz, sym("tbz")))) {
                                                                                                                                 if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tr_ir, vec![sym("movz"), 21, 64, 1]))) {
-                                                                                                                                    ((!(nth(0, mir_no_hnd)).is_none()) && (!(nth(0, mir_w_hnd)).is_none()))
+                                                                                                                                    ((!((nth(0, mir_no_hnd)).is_none())) && (!((nth(0, mir_w_hnd)).is_none())))
                                                                                                                                 } else {
                                                                                                                                     None
                                                                                                                                 }
@@ -3509,7 +3509,7 @@ fn xa_be_a64_selftest_r4_perf_codegen_checks(lmod: Val, cmod0: Val, fmap: Val, i
                     if head(bad_cbz).is_none() {
                         if al_truthy(&(xa_be_a64_ir_has_op_p(nth(2, widen_cbz), sym("cbz-far")))) {
                             if tail(rt_full_pr).contains_key("rt_call_clo_vec") {
-                                if (!(xa_air_rt_find_fn(xa_air_mod_funcs(head(rt_shk_pr)), "rt_b_cons")).is_none()) {
+                                if (!((xa_air_rt_find_fn(xa_air_mod_funcs(head(rt_shk_pr)), "rt_b_cons")).is_none())) {
                                     if tail(rt_shk_pr).contains_key("rt_gc_entry") {
                                         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_reg, sym("stp-pre")))))) {
                                             if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("stp-pre")))))) {
@@ -3880,8 +3880,8 @@ fn xa_be_a64_selftest_r5_ok(cmod0: Val, er_nojit: Val, sb_tr_ir: Val, ir_clo: Va
                                 if (nth(1, abi_f64str) == 1) {
                                     if (nth(2, abi_f64str)).is_none() {
                                         if (nth(3, abi_f64str) == true) {
-                                            if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_f64_to_str_raw")).is_none()) {
-                                                if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_ryu_format")).is_none()) {
+                                            if (!((xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_f64_to_str_raw")).is_none())) {
+                                                if (!((xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_ryu_format")).is_none())) {
                                                     if (xa_be_a64_inst_word(vec![sym("madd"), 0, 1, 2, 3], 0, HashMap::new()) == 2600602656) {
                                                         if (!bm0.is_none()) {
                                                             if (nth(0, bm0) == 0) {
@@ -3914,9 +3914,9 @@ fn xa_be_a64_selftest_r5_ok(cmod0: Val, er_nojit: Val, sb_tr_ir: Val, ir_clo: Va
                                                                                                                                                                         if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_r5_trap, vec![sym("mov-rr"), 29, 31]))) {
                                                                                                                                                                             if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_r5_trap, vec![sym("bl"), "rt_err_i64_val"]))) {
                                                                                                                                                                                 if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_r5_trap, vec![sym("brk"), 0]))) {
-                                                                                                                                                                                    if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_print_backtrace")).is_none()) {
-                                                                                                                                                                                        if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_any")).is_none()) {
-                                                                                                                                                                                            if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_tbl")).is_none()) {
+                                                                                                                                                                                    if (!((xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_print_backtrace")).is_none())) {
+                                                                                                                                                                                        if (!((xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_any")).is_none())) {
+                                                                                                                                                                                            if (!((xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_tbl")).is_none())) {
                                                                                                                                                                                                 if (nth(2, btbl_a64) == vec![sym("u64"), 1112817986]) {
                                                                                                                                                                                                     (if (head(pk_elf) > 176) { (if (head(pk_elf) < 65536) { r1_ok } else { None }) } else { None })
                                                                                                                                                                                                 } else {

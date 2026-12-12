@@ -50,7 +50,7 @@ fun xanT9cDynamicAnnP(ann: Any?): Any? {
                     return xanT9cDynamicAnnP(nth(1L, ann))
                 }
                 (n == 3L && (h == "pair" || h == "map")) -> {
-                    return (xanT9cDynamicAnnP(nth(1L, ann)) != null && xanT9cDynamicAnnP(nth(2L, ann)) != null)
+                    return ((xanT9cDynamicAnnP(nth(1L, ann))) != null && (xanT9cDynamicAnnP(nth(2L, ann))) != null)
                 }
                 (n >= 3L && (h == "fn" || h == "function")) -> {
                     return xanT9cDynamicAnnP(nth(2L, ann))
@@ -72,7 +72,7 @@ fun xanT9cTvsSubsetP(tvs: Any?, allowed: Any?): Any? {
         tvs == null -> {
             return true
         }
-        !(xanT9cStrMemP(tvs.first, allowed) != null) -> {
+        !((xanT9cStrMemP(tvs.first, allowed)) != null) -> {
             return null
         }
         else -> {
@@ -106,7 +106,7 @@ fun xanT9cMixedArmsP(es: Any?, tvenv: Any?, gt: Any?, hasTv: Any?, hasConc: Any?
         }
         else -> {
             val arm = es.first
-            if (xanT9cMixedJoinP(arm, tvenv, gt) != null) {
+            if ((xanT9cMixedJoinP(arm, tvenv, gt)) != null) {
                 return true
             } else {
                 val tvs = xanT9cTvsOf(arm, tvenv, gt)
@@ -157,15 +157,15 @@ fun xanT9cMixedMatchP(cls: Any?, stags: Any?, tvenv: Any?, gt: Any?, hasTv: Any?
                 val ntv = xanT9cTagPat(c.first, stags, tvenv)
                 val r = xanT9cLastExpr(c.second)
                 val tagged = (xanT9cTvsOf(r, ntv, gt)) != null
-                return (xanT9cMixedJoinP(r, ntv, gt) != null ||
-                    xanT9cMixedMatchP(
+                return ((xanT9cMixedJoinP(r, ntv, gt)) != null ||
+                    (xanT9cMixedMatchP(
                         cls.second,
                         stags,
                         tvenv,
                         gt,
                         (hasTv != null || tagged != null),
                         (hasConc != null || !(tagged != null))
-                    ) != null)
+                    )) != null)
             }
         }
     }
@@ -209,7 +209,7 @@ fun xanT9cFnSlotP(epty: Any?): Any? {
 
 // True when `arg` is a gradual join that the compiler accepts at `epty` (never a tail-lambda join at a fn slot).
 fun xanT9cArgMixedOkP(epty: Any?, arg: Any?, tvenv: Any?, gt: Any?): Any? {
-    return (xanT9cMixedJoinP(arg, tvenv, gt) != null &&
+    return ((xanT9cMixedJoinP(arg, tvenv, gt)) != null &&
         !(xanT9cFnSlotP(epty) != null && xat9TailLambdaP(arg) != null))
 }
 
@@ -238,11 +238,11 @@ fun xanT9cMixedJoinP(arg: Any?, tvenv: Any?, gt: Any?): Any? {
             }
             hn == "cond" -> {
                 return (!(xanT9cCondHasDefP(arg.second) != null) ||
-                    xanT9cMixedArmsP(xanT9cCondResults(arg.second, null), tvenv, gt, null, null) != null)
+                    (xanT9cMixedArmsP(xanT9cCondResults(arg.second, null), tvenv, gt, null, null)) != null)
             }
             (hn == "case" && n >= 2L) -> {
                 return (!(xanT9cCaseHasDefP(cddr(arg)) != null) ||
-                    xanT9cMixedArmsP(xanT9cCaseResults(cddr(arg), null), tvenv, gt, null, null) != null)
+                    (xanT9cMixedArmsP(xanT9cCaseResults(cddr(arg), null), tvenv, gt, null, null)) != null)
             }
             (hn == "match" && n >= 2L) -> {
                 return xanT9cMixedMatchP(cddr(arg), xanT9cTvsOf(cadr(arg), tvenv, gt), tvenv, gt, null, null)
@@ -379,7 +379,7 @@ fun xanT9cPmap(forms: Any?, acc: Any?): Any? {
                 hdr != null &&
                 !(hdr == true) &&
                 xanProperListLen(f) >= 4L &&
-                xanProperListP(nth(2L, f)) != null) -> {
+                (xanProperListP(nth(2L, f))) != null) -> {
                 return xanT9cPmap(forms.second, (acc + (xanT9cLc(hdr) to xanT9cPmapParams(nth(2L, f), null))))
             }
             ((hd == "struct" || hd == "defstruct") && symbolp(hdr) && hdr != null && !(hdr == true)) -> {
@@ -468,9 +468,9 @@ fun xanT9cRawCheckPargs(hn: Any?, ps: Any?, args: Any?, tvenv: Any?, xenv: Any?,
                 (ps.first != null &&
                     !(xanT9cDynamicAnnP(epty) != null) &&
                     (xanT9cTvsOf(args.first, tvenv, gt)) != null &&
-                    !(xat9SlotOkP(epty, args.first, xenv, xctx[0]) != null &&
+                    !((xat9SlotOkP(epty, args.first, xenv, xctx[0])) != null &&
                         !(xanT9cFnSlotP(epty) != null && xat9TailLambdaP(args.first) != null)) &&
-                    !(xanT9cArgMixedOkP(epty, args.first, tvenv, gt) != null)) -> {
+                    !((xanT9cArgMixedOkP(epty, args.first, tvenv, gt)) != null)) -> {
                     return Pair(null, "Unconstrained caller type variable passed to concrete parameter of " + hn + " in " + ctx)
                 }
                 else -> {
@@ -488,7 +488,7 @@ fun xanT9cRawCheckOpArgs(hn: Any?, args: Any?, tvenv: Any?, xenv: Any?, xctx: An
             return Pair(true, null)
         }
         ((xanT9cTvsOf(args.first, tvenv, gt)) != null &&
-            !(xanT9cGradualP(args.first, xenv, xctx) != null)) -> {
+            !((xanT9cGradualP(args.first, xenv, xctx)) != null)) -> {
             return Pair(null, "Unconstrained caller type variable passed to " + hn + " in " + ctx)
         }
         else -> {
@@ -525,8 +525,8 @@ fun xanT9cRawCheckBindPs(ps: Any?, vs: Any?, prod: Any?, ptvs: Any?, gtvs: Any?,
             }
             (typed != null &&
                 !(xanT9cDynamicAnnP(dty) != null) &&
-                !(xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, null)) != null) &&
-                !(xat9SlotOkP(dty, vexpr, xenv, xctx[0]) != null &&
+                !((xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, null))) != null) &&
+                !((xat9SlotOkP(dty, vexpr, xenv, xctx[0])) != null &&
                     !(xanT9cFnSlotP(dty) != null && xat9TailLambdaP(vexpr) != null))) -> {
                 return Pair(null, "Unconstrained typed bind relabels caller type variable in " + ctx)
             }
@@ -576,9 +576,9 @@ fun xanT9cRawCheckBinds(bs: Any?, seq: Any?, itv: Any?, ctv: Any?, iloc: Any?, c
                     }
                     (typed != null &&
                         !(xanT9cDynamicAnnP(dty) != null) &&
-                        !(xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, null)) != null) &&
-                        !(xat9SlotOkP(dty, nth(1L, b), ux, xctx[0]) != null &&
-                            !(xanT9cFnSlotP(dty) != null && xat9TailLambdaP(nth(1L, b)) != null))) -> {
+                        !((xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, null))) != null) &&
+                        !((xat9SlotOkP(dty, nth(1L, b), ux, xctx[0])) != null &&
+                            !(xanT9cFnSlotP(dty) != null && (xat9TailLambdaP(nth(1L, b))) != null))) -> {
                         return Pair(null, "Unconstrained typed let binding relabels caller type variable in " + ctx)
                     }
                     else -> {
@@ -943,7 +943,7 @@ fun xanT9cBodyExprs(es: Any?): Any? {
         es == null -> {
             return null
         }
-        run {
+        (run {
             val e = es.first
             ((symbolp(e) && xanSymBangP(e) != null) ||
                 (pairp(e) &&
@@ -954,7 +954,7 @@ fun xanT9cBodyExprs(es: Any?): Any? {
                             val h = xanT9cLc(e.first)
                             (h == "requires" || h == "ensures" || h == "decreases")
                         })))
-        } != null -> {
+        }) != null -> {
             return xanT9cBodyExprs(es.second)
         }
         else -> {
@@ -994,7 +994,7 @@ fun xanT9cParamCenv(ps: Any?, gtvs: Any?, acc: Any?): Any? {
 // Classify a TV-mentioning return type as `'bare`, `'opt`, `'list`, `'vec`, or nil if concrete arms are permitted.
 fun xanT9cRetTvKind(rawRet: Any?, gtvs: Any?): Any? {
     when {
-        (symbolp(rawRet) && rawRet != null && xanT9cSymMemLcP(rawRet, gtvs) != null) -> {
+        (symbolp(rawRet) && rawRet != null && (xanT9cSymMemLcP(rawRet, gtvs)) != null) -> {
             return "bare"
         }
         !(pairp(rawRet) &&
@@ -1140,7 +1140,7 @@ fun xanT9cRetBinds(bs: Any?, seq: Any?, itv: Any?, ctv: Any?, ic: Any?, cc: Any?
             val nm = if (typed != null) bv.first else bv
             val dty = if (typed != null) xat9ExpandAnn(nth(1L, bv), gt[11], xat9Vars(gtvs, emptyMap())) else null
             val itvs = xanT9cTvsOf(nth(1L, b), ut, gt)
-            val iconc = if (typed != null && dty != null && !(dty == "any")) (!(xanT9cDynamicAnnP(dty) != null) && (xanT9cTyTvs(dty, gtvs, null)) == null) else (itvs == null && xanT9cExprConcreteP(nth(1L, b), ut, uc, ul, gt) != null)
+            val iconc = if (typed != null && dty != null && !(dty == "any")) (!(xanT9cDynamicAnnP(dty) != null) && (xanT9cTyTvs(dty, gtvs, null)) == null) else (itvs == null && (xanT9cExprConcreteP(nth(1L, b), ut, uc, ul, gt)) != null)
             val ntv = run {
                 when {
                     !symbolp(nm) -> {
@@ -1229,7 +1229,7 @@ fun xanT9cCheckRetTv(e: Any?, rkind: Any?, tvenv: Any?, cenv: Any?, locs: Any?, 
         }
         !(pairp(e) && xanProperListP(e) != null && symbolp(e.first) && e.first != null) -> {
             val etvs = xanT9cTvsOf(e, tvenv, gt)
-            if (etvs == null && xanT9cExprConcreteP(e, tvenv, cenv, locs, gt) != null) {
+            if (etvs == null && (xanT9cExprConcreteP(e, tvenv, cenv, locs, gt)) != null) {
                 return err
             } else {
                 return Pair(true, null)
@@ -1303,7 +1303,7 @@ fun xanT9cCheckRetTv(e: Any?, rkind: Any?, tvenv: Any?, cenv: Any?, locs: Any?, 
                         }
                         else -> {
                             val etvs = xanT9cTvsOf(e, tvenv, gt)
-                            if (etvs == null && xanT9cExprConcreteP(xanT9cLastExpr(e.second), tvenv, cenv, locs, gt) != null) {
+                            if (etvs == null && (xanT9cExprConcreteP(xanT9cLastExpr(e.second), tvenv, cenv, locs, gt)) != null) {
                                 return err
                             } else {
                                 return Pair(true, null)
@@ -1348,7 +1348,7 @@ fun xanT9cCheckRetTv(e: Any?, rkind: Any?, tvenv: Any?, cenv: Any?, locs: Any?, 
                 }
                 else -> {
                     val etvs = xanT9cTvsOf(e, tvenv, gt)
-                    if (etvs == null && xanT9cExprConcreteP(e, tvenv, cenv, locs, gt) != null) {
+                    if (etvs == null && (xanT9cExprConcreteP(e, tvenv, cenv, locs, gt)) != null) {
                         return err
                     } else {
                         return Pair(true, null)
@@ -1413,8 +1413,8 @@ fun xanT9cCheckGenericRaw(g: Any?, gt: Any?): Any? {
             (hasRet != null &&
                 !(xanT9cDynamicAnnP(expRet) != null) &&
                 blast != null &&
-                !(xanT9cTvsSubsetP(btvs, retTvs) != null) &&
-                !(xat9SlotOkP(expRet, blast, xenv, xctx[0]) != null &&
+                !((xanT9cTvsSubsetP(btvs, retTvs)) != null) &&
+                !((xat9SlotOkP(expRet, blast, xenv, xctx[0])) != null &&
                     !(xanT9cFnSlotP(expRet) != null && xat9TailLambdaP(blast) != null))) -> {
                 return Pair(null, "Unconstrained return value of caller type variable in " + ctx)
             }

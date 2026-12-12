@@ -862,7 +862,7 @@ function xavA64CspAirTgtErr(prep: readonly unknown[], pi: readonly unknown[], m:
         al_bool((!(al_truthy(xavStrStartsWithP(xavI1(m), "rt_")))))
       )
     )
-  ) : (al_equal(op, "call.rt") ? (al_eq(head(m), sym("bl")) && al_equal(xavI1(m), c)) : (al_equal(op, "call.clo") ? (
+  ) : (al_equal(op, "call.rt") ? (al_eq(head(m), sym("bl")) && al_equal(xavI1(m), c)) : ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call")) ? (
     al_equal(path, "slow")
       ? (al_eq(head(m), sym("bl")) && al_equal(xavI1(m), "rt_call_clo"))
       : (al_eq(head(m), sym("blr")) || (al_eq(head(m), sym("bl")) && al_equal(xavI1(m), "rt_call_clo")))

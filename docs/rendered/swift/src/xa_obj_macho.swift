@@ -348,7 +348,7 @@ func xaMachoRelocRunsLoop(_ xs: Any?, _ prevK: Any?, _ curRun: Any?, _ runs: Any
 func xaMachoSortRelocsDesc(_ rels: Any?) -> Any? {
     if (rels == nil || rels.1 == nil) {
         return rels
-    } else if xaMachoRelocsDescP(rels.1, rels.0.0) != nil {
+    } else if (xaMachoRelocsDescP(rels.1, rels.0.0)) != nil {
         return rels
     } else {
         return xaMachoSortRelocRuns(xaMachoRelocRunsLoop(rels, 0, nil, nil))
@@ -566,7 +566,7 @@ func xaMachoScanWordSpan(_ w: Any?, _ pos: Any?, _ end: Any?, _ curStart: Any?, 
     let op6 = w & 4227858432
     if (op6 == 335544320 || op6 == 2483027968) {
         let tgt = pos + (xaMachoSext(w & 67108863, 33554432, 67108864) * 4)
-        if (tgt >= 0 && tgt < end && !(xaMachoI64vHasP(candsVec, tgt) != nil)) {
+        if (tgt >= 0 && tgt < end && !((xaMachoI64vHasP(candsVec, tgt)) != nil)) {
             return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
         } else {
             return spans
@@ -728,7 +728,7 @@ func xaMachoStreamB26Back(_ s: Any?, _ pos: Any?, _ end: Any?, _ remTr: Any?, _ 
             let op6 = w & 4227858432
             if (op6 == 335544320 || op6 == 2483027968) {
                 let tgt = pos + (xaMachoSext(w & 67108863, 33554432, 67108864) * 4)
-                if (tgt >= 0 && tgt < end && xaMachoI64vHasP(candsVec, tgt) != nil) {
+                if (tgt >= 0 && tgt < end && (xaMachoI64vHasP(candsVec, tgt)) != nil) {
                     let srcRoot = rootsVec[ridx1]
                     let dstRoot = xaMachoI64vFloor(rootsVec, tgt)
                     if (dstRoot < 0 || srcRoot == dstRoot) {
@@ -959,7 +959,7 @@ func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr
         let val = xaMachoSecBase(ord, dataAddr, bssAddr) + off
         let mname = "l_xa_" + String(idx)
         let pk = xaMachoPosKey(ord, off)
-        let isPrim = (xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs)) != nil &&
+        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs))) != nil &&
             !(gpos.index(forKey: pk) != nil) &&
             !(primUsed.index(forKey: pk) != nil))
         let ndesc = (isPrim != nil ? 0 : 512)
@@ -1003,7 +1003,7 @@ func xaMachoBuildGlobals(_ globals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAd
         let val = xaMachoSecBase(ord, dataAddr, bssAddr) + off
         let mname = "_" + nm
         let pk = xaMachoPosKey(ord, off)
-        let isPrim = (xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs)) != nil &&
+        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs))) != nil &&
             !(primUsed.index(forKey: pk) != nil))
         let ndesc = (isPrim != nil ? 0 : 512)
         let pu1 = (isPrim != nil ? primUsed.merging([pk: true]) { _, new in new } : primUsed)

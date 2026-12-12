@@ -34,7 +34,7 @@ private fun xanT18aFindRes(stk: Any?): Any? {
                 return xanT18aFindRes(Pair(stk.first.first, Pair(stk.first.second, stk.second)))
             }
         }
-        xanStrContainsP(xanT18aNm(stk.first), "__xt18a_") != null -> {
+        (xanStrContainsP(xanT18aNm(stk.first), "__xt18a_")) != null -> {
             return stk.first
         }
         else -> {
@@ -56,10 +56,10 @@ private fun xanT18aPresentP(stk: Any?): Boolean {
                 return xanT18aPresentP(Pair(stk.first.first, Pair(stk.first.second, stk.second)))
             }
         }
-        run {
+        (run {
             val s = xanT18aNm(stk.first)
             (s == "record" || s == ":" || xanT18aBformP(stk.first))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -213,7 +213,7 @@ private fun xanT18aParseBinds(b: Any?, who: String): Any? {
                 return Pair(null, msg)
             }
         }
-        xanListAllP({ x -> xanT18aBindOkP(x) }, b) != null -> {
+        (xanListAllP({ x -> xanT18aBindOkP(x) }, b)) != null -> {
             return Pair(true, b)
         }
         else -> {
@@ -628,7 +628,7 @@ private fun xanT18aMentions(stk: Any?, names: Any?): Any? {
         (symbolp(stk.first) &&
             stk.first != null &&
             !(stk.first == "_") &&
-            member(stk.first, names) != null) -> {
+            (member(stk.first, names)) != null) -> {
             return stk.first
         }
         else -> {
@@ -801,8 +801,8 @@ private fun xanT18aAdtTypedP(cls: Any?, vars: Any?): Boolean {
         )
     )
     return (ds != null &&
-        (xanListAnyP({ cl -> (pairp(cl) && cl.first == null) }, cls) != null ||
-            xanListAnyP({ d -> !(d == ds.first) }, ds) != null))
+        ((xanListAnyP({ cl -> (pairp(cl) && cl.first == null) }, cls)) != null ||
+            (xanListAnyP({ d -> !(d == ds.first) }, ds)) != null))
 }
 
 // Second pass over the rewritten program: matches typed by their variant arms gain the fallthrough arm, and in every
@@ -953,7 +953,7 @@ private fun xanT18aTyClassSym(ty: Any?, genv: Any?): Any? {
         pk != null -> {
             return Pair(true, listOf("pk", sym(s + "p"), pk))
         }
-        member(s, listOf("fn", "function", "slice", "pid", "future", "strbuf", "pvec")) != null -> {
+        (member(s, listOf("fn", "function", "slice", "pid", "future", "strbuf", "pvec"))) != null -> {
             return xanT18aUnmod(ty)
         }
         (tps != null && tps.containsKey(ty)) -> {
@@ -978,7 +978,7 @@ private fun xanT18aTyClassNamed(ty: Any?, genv: Any?): Any? {
             val k = rr.second.second
             when {
                 (pairp(k) && k.first == "struct" && cddr(k) == null) -> {
-                    return Pair(true, if (xanStrContainsP(xanT18aNm(cadr(k)), xanT15RecPfx()) != null) listOf("rec", k) else listOf("nom", k))
+                    return Pair(true, if ((xanStrContainsP(xanT18aNm(cadr(k)), xanT15RecPfx())) != null) listOf("rec", k) else listOf("nom", k))
                 }
                 (pairp(k) && k.first == "data" && cddr(k) == null) -> {
                     return Pair(true, listOf("nom", k))
@@ -1041,10 +1041,10 @@ private fun xanT18aTyClassForm(ty: Any?, genv: Any?): Any? {
         (s == "__xan_nom" && n == 1L) -> {
             return xanT18aTyClassNamed(cadr(ty), genv)
         }
-        member(
+        (member(
             s,
             listOf("fn", "pid", "future", "pvec", "record", "!record", "pair", "values", "__xan_ref")
-        ) != null -> {
+        )) != null -> {
             return xanT18aUnmod(ty)
         }
         xanT15RecFormP(ty) != null -> {
@@ -1189,7 +1189,7 @@ private fun xanT18aCmLeaf(c: Any?, m: Any?): Any? {
                     return "maybe"
                 }
                 xanT12SymsetKP(m) != null -> {
-                    if (member("t", m.second) != null) {
+                    if ((member("t", m.second)) != null) {
                         return "maybe"
                     } else {
                         return "no"
@@ -1261,7 +1261,9 @@ private fun xanT18aCmLeaf(c: Any?, m: Any?): Any? {
 
 // True for the struct kind a structural record (Wave-T15 encoding) has.
 private fun xanT18aRecKindP(m: Any?): Boolean {
-    return (pairp(m) && m.first == "struct" && xanStrContainsP(xanT18aNm(cadr(m)), xanT15RecPfx()) != null)
+    return (pairp(m) &&
+        m.first == "struct" &&
+        (xanStrContainsP(xanT18aNm(cadr(m)), xanT15RecPfx())) != null)
 }
 
 // xan-t18a-cm for compound classes.
@@ -1278,7 +1280,7 @@ private fun xanT18aCmForm(c: Any?, m: Any?): Any? {
         hd == "symlit" -> {
             when {
                 xanT12SymsetKP(m) != null -> {
-                    if (member(cadr(c), m.second) != null) {
+                    if ((member(cadr(c), m.second)) != null) {
                         if (cddr(m) == null) {
                             return "yes"
                         } else {
@@ -1400,7 +1402,7 @@ private fun xanT18aNatKind(c: Any?): Any? {
                 }
                 "or" -> {
                     val ks = xanListMap({ x -> xanT18aNatKind(x) }, c.second)
-                    if (member(null, ks) != null) {
+                    if ((member(null, ks)) != null) {
                         return null
                     } else {
                         return xanMakeUnionKind(ks)
@@ -1698,13 +1700,13 @@ fun xanT18aTySplit(c: Any?, ty: Any?, sv: Any?, sk0: Any?, st: Any?): Any? {
     val ms = xanT18aMembers(base)
     val vs = xanListMap({ m -> xanT18aCm(c, m) }, ms)
     when {
-        xanListAllP({ v -> v == "yes" }, vs) != null -> {
+        (xanListAllP({ v -> v == "yes" }, vs)) != null -> {
             return Pair(true, listOf(listOf(listOf(sv, sk0, st)), null))
         }
-        xanListAllP({ v -> v == "no" }, vs) != null -> {
+        (xanListAllP({ v -> v == "no" }, vs)) != null -> {
             return Pair(true, listOf(null, listOf(st)))
         }
-        xanListAnyP({ m -> xanT18aRecKindP(m) }, ms) != null -> {
+        (xanListAnyP({ m -> xanT18aRecKindP(m) }, ms)) != null -> {
             return Pair(null, "Unmodelled type pattern " + formatSexp(ty) + " against a value of kind " + base.toString() + " (structural record member)")
         }
         else -> {
@@ -1733,8 +1735,8 @@ fun xanT18aTySplit(c: Any?, ty: Any?, sv: Any?, sk0: Any?, st: Any?): Any? {
 
 // Members that are pairwise-disjoint runtime classes decided by the verdicts: distinct struct / data types and nil.
 private fun xanT18aNominalMembersP(ms: Any?, vs: Any?): Boolean {
-    return (xanListAllP({ v -> !(v == "maybe") }, vs) != null &&
-        xanListAllP(
+    return ((xanListAllP({ v -> !(v == "maybe") }, vs)) != null &&
+        (xanListAllP(
             { m ->
                 (m == "null" ||
                     (pairp(m) &&
@@ -1743,7 +1745,7 @@ private fun xanT18aNominalMembersP(ms: Any?, vs: Any?): Boolean {
                         !xanT18aRecKindP(m)))
             },
             ms
-        ) != null)
+        )) != null)
 }
 
 // Case split on which member a value of a union of disjoint nominal types holds: a member-index term keyed by the
@@ -1835,7 +1837,7 @@ private fun xanT18aNoTags(ms: Any?, vs: Any?, acc: Any?): Any? {
                 tg == null -> {
                     return null
                 }
-                member(tg, acc) != null -> {
+                (member(tg, acc)) != null -> {
                     return xanT18aNoTags(ms.second, vs.second, acc)
                 }
                 else -> {
@@ -1920,7 +1922,7 @@ private fun xanT18aMapView(sv: Any?, sk0: Any?, st: Any?): Any? {
         xanT18aMapKP(base) -> {
             return Pair(true, listOf(listOf(listOf(sv, xanT18aMapVk(base), st)), null))
         }
-        xanListAnyP({ m -> xanT18aRecKindP(m) }, ms) != null -> {
+        (xanListAnyP({ m -> xanT18aRecKindP(m) }, ms)) != null -> {
             return Pair(null, "Unmodelled record pattern on a structural record value of kind " + base.toString() + " (alien-verify models record patterns over map values)")
         }
         (maps == null && !(anyp != null)) -> {
@@ -2122,7 +2124,7 @@ private fun xanT18aKnownLoop(mid: Any?, terms: Any?, tnes: Any?, acc: Any?): Any
             mid,
             terms,
             tnes.second,
-            if (kid == null || member(kid, acc) != null) acc else Pair(kid, acc)
+            if (kid == null || (member(kid, acc)) != null) acc else Pair(kid, acc)
         )
     }
 }
@@ -2275,7 +2277,7 @@ private fun xanT18aTySplitSts(c: Any?, ty: Any?, sv: Any?, sk0: Any?, sts: Any?,
 // disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
 private fun xanT18aBoolCases(sv: Any?, sk0: Any?, st: Any?): Any? {
     val ms = if (xanUtdP(sk0) != null) null else xanT18aMembers(xanT18aBase(sk0))
-    if (!(member("bool", ms) != null)) {
+    if (!((member("bool", ms)) != null)) {
         return Pair(true, listOf(st))
     } else {
         val root = xanVcNarrowRootVid(sv, st[1])
@@ -2376,7 +2378,7 @@ fun xanT18aGuardEsts(hasg: Any?, guard: Any?, ests: Any?, env: Any?, genv: Any?)
                 if (nth(2L, guard) == true) Pair(true, Pair(e2, null)) else xanVcEvalGuardEsts(nth(2L, guard), e2, genv, null, null)
             )
         }
-        xanListAnyP({ es -> es.first.containsKey(xanT18aPendKey()) }, ests) != null -> {
+        (xanListAnyP({ es -> es.first.containsKey(xanT18aPendKey()) }, ests)) != null -> {
             return Pair(null, "Internal verifier error: record pattern defaults without their carrier guard")
         }
         hasg != null -> {
@@ -2442,7 +2444,7 @@ private fun xanT18aEvalDflt(b: Any?, d: Any?, env: Any?, ests: Any?, genv: Any?,
 
 // A typed match carries the `__xt18a_end` arm (its static exhaustiveness belongs to the compiler's checker).
 fun xanT18aTypedClsP(cls: Any?): Boolean {
-    return (pairp(cls) && xanListAnyP({ cl -> (pairp(cl) && cl.first == "__xt18a_end") }, cls) != null)
+    return (pairp(cls) && (xanListAnyP({ cl -> (pairp(cl) && cl.first == "__xt18a_end") }, cls)) != null)
 }
 
 // Pattern heads the audit walks as structure: record, field and type encodings.
@@ -2465,10 +2467,10 @@ fun xanT18aT15ArmsP(cls: Any?): Boolean {
     return xanListAllP(
         { cl ->
             (pairp(cl) &&
-                run {
+                (run {
                     val p = cl.first
                     (p == "_" || p == "__xt18a_end" || xanT18aNewPatP(p))
-                } != null)
+                }) != null)
         },
         cls
     )
@@ -2515,7 +2517,7 @@ private fun xanT18aT15Unlisted(ri: Any?, fs: Any?, listed: Any?, acc: Any?): Any
         fs == null -> {
             return reverse(acc)
         }
-        member(fs.first[0], listed) != null -> {
+        (member(fs.first[0], listed)) != null -> {
             return xanT18aT15Unlisted(ri, fs.second, listed, acc)
         }
         else -> {

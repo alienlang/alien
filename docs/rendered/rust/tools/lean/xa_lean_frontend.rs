@@ -1943,7 +1943,7 @@ fn xal_check_pure_call_head(hd: Val, expr: Val, bnd: Val, rem: Val, ctx: Val, al
         if li.is_none() {
             cons(None, concat("purity violation in ", ctx, ": malformed or invalid lambda application"))
         } else if al_truthy(&(al_at(li, 5))) {
-            if ((!(al_at(li, 7)).is_none()) &&
+            if ((!((al_at(li, 7)).is_none())) &&
                 (!(al_truthy(&(xal_rest_list_type_p(al_at(li, 7), tmap, epset)))))) {
                 cons(None, concat("Type error: invalid &rest parameter type in lambda in ", ctx))
             } else {
@@ -1982,7 +1982,7 @@ fn xal_check_pure_call_head(hd: Val, expr: Val, bnd: Val, rem: Val, ctx: Val, al
         if li.is_none() {
             cons(None, concat("purity violation in ", ctx, ": malformed or invalid lambda form"))
         } else if al_truthy(&(al_at(li, 5))) {
-            if ((!(al_at(li, 7)).is_none()) &&
+            if ((!((al_at(li, 7)).is_none())) &&
                 (!(al_truthy(&(xal_rest_list_type_p(al_at(li, 7), tmap, epset)))))) {
                 cons(None, concat("Type error: invalid &rest parameter type in lambda in ", ctx))
             } else {
@@ -3936,7 +3936,7 @@ pub fn xal_defstruct_raw_fields_with(r2: Val, tmap: Val, tparams: Val) -> Val {
                 al_truthy(&(xal_reserved_type_name_p(head(tail(f0))))) ||
                 pairp(head(tail(f0))) ||
                 (symbolp(head(tail(f0))) && (xal_last_slash_loop(head(tail(f0)).to_string(), 0, -1) >= 0)) ||
-                ((!tparams.is_none()) && (!(member(head(tail(f0)), tparams)).is_none())) ||
+                ((!tparams.is_none()) && (!((member(head(tail(f0)), tparams)).is_none()))) ||
                 ((!tmap.is_none()) && tmap.contains_key(head(tail(f0)))))) {
             vec![f0]
         } else {
@@ -3967,7 +3967,7 @@ pub fn xal_parse_defstruct_form_with(f: Val, tmap: Val) -> Val {
                 nt_sr
             } else {
                 let pres = xal_parse_param_list(raw);
-                if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
+                if (head(pres).is_none() || (!((al_at(tail(pres), 3)).is_none()))) {
                     None
                 } else {
                     let info = tail(pres);
@@ -3992,7 +3992,7 @@ pub fn xal_parse_data_variant(v: Val) -> Val {
         vec![v, None, None]
     } else if (pairp(v) && al_truthy(&(xal_proper_list_p(v))) && symbolp(head(v))) {
         let pres = xal_parse_param_list(tail(v));
-        if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
+        if (head(pres).is_none() || (!((al_at(tail(pres), 3)).is_none()))) {
             None
         } else {
             let info = tail(pres);

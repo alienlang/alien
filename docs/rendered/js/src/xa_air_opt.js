@@ -3856,9 +3856,7 @@ function xaAirPwfRoScanInsts(insts, i, n, cs) {
     const ins = xaAirVInstAt(insts, i);
     const op = xaAirPwfOp(ins);
     const args = xaAirInstArgs(ins);
-    if ((al_truthy(xaAirPwfSafeOpP(op)) &&
-      (!(al_equal(op, "l.store"))) &&
-      (!(al_equal(op, "l.storex"))))) {
+    if (al_truthy(xaAirPwfRoOpP(op))) {
       return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);
     } else if ((al_equal(op, "call.rt") && pairp(args) && al_truthy(xaAirPwfRoRtOkP(xaAirVCalleeName(args))))) {
       return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);

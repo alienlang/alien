@@ -1372,6 +1372,17 @@ inline int64_t al_sys_time_ns() { return 0; }
   } else if ((!al_is_null(out_p)) &&
     ((al_len(out_p) == int64_t{0}) || al_truthy(xac_has_bad_path_ctrl_p(out_p)))) {
     return al_cons("lean", al_cat("invalid --out path: ", out_p));
+  } else if ((!al_is_null(out_p)) &&
+    (!(al_truthy(al_get(opts, "check")))) &&
+    (!al_is_null(xac_path_symlink_hit(out_p)))) {
+    return al_cons("lean", al_cat("Security error: refusing symlinked --out path: ", xac_path_symlink_hit(out_p)));
+  } else if ((!al_is_null(out_p)) &&
+    (!(al_truthy(al_get(opts, "check")))) &&
+    al_truthy([&]() -> AlVal {
+      const auto st = xac_try_stat(out_p);
+      return al_and(st, [&]() -> AlVal { return al_nth(int64_t{3}, st); });
+    }())) {
+    return al_cons("lean", al_cat("--out path is a directory: ", out_p));
   } else if ((!al_is_null(file_p)) && (!al_is_null(out_p)) && xac_fs_paths_alias_p(file_p, out_p)) {
     return al_cons("lean", al_cat("path alias: --file and --out refer to the same path (", file_p, ")"));
   } else if ((!al_is_null(srcs)) &&

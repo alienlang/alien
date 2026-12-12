@@ -205,7 +205,7 @@ pub fn xae_t12e_app_sty(et: Val, hd: String, smap: Val, tpset: Val) -> Val {
         } else {
             vec![sym("fnref"), ef]
         }
-    } else if ((n == 1) && (!(xae_t12e_sole_eff_param(xae_t12e_struct(hd, smap))).is_none())) {
+    } else if ((n == 1) && (!((xae_t12e_sole_eff_param(xae_t12e_struct(hd, smap))).is_none()))) {
         let ef = xae_t12e_eff_of(head(tail(et)));
         if al_eq(ef, sym("unk")) {
             None
@@ -504,7 +504,7 @@ pub fn xae_t12e_top_defs(forms: Val, acc: Val) -> Val {
 pub fn xae_t12e_def_effs(f: Val, cx: Val) -> Val {
     let hinfo = xae_parse_fn_hdr(head(tail(f)));
     let nm = xae_t12s_def_name(f);
-    if ((al_map_get_or(xae_t12s_cx_counts(cx), nm, 0) > 1) || (!(al_at(hinfo, 3)).is_none())) {
+    if ((al_map_get_or(xae_t12s_cx_counts(cx), nm, 0) > 1) || (!((al_at(hinfo, 3)).is_none()))) {
         None
     } else {
         let cx2 = vec![
@@ -729,7 +729,7 @@ pub fn xae_t12e_fields_claim_p(ftys: Val, tps: Val, cx: Val, depth: i64) -> bool
 pub fn xae_t12e_nom_pure_bad_p(te: Val, tps: Val, s: Val, cx: Val) -> bool {
     let et = xae_t12s_resolve(te, xae_t12s_cx_smap(cx), tps, 32);
     if al_eq(xae_t12s_tag(s), sym("nom")) {
-        if (!(al_at(s, 2)).is_none()) {
+        if (!((al_at(s, 2)).is_none())) {
             if pairp(et) {
                 if al_truthy(&(xae_proper_list_p(et))) {
                     if (xae_proper_list_len_loop(et, 0) == 2) {
@@ -910,7 +910,7 @@ pub fn xae_t12e_chk_arg(callee: String, te: Val, tps: Val, s: Val, cx: Val) -> V
         }
     } else if al_eq(xae_t12s_tag(s), sym("any")) {
         xae_raise(concat("Capability error in ", xae_t12s_cx_fn(cx), ": polymorphic or dynamic effect argument to ", callee, " exceeds expected ", xae_t12e_eff_disp(fe)))
-    } else if (fe.is_none() && al_eq(xae_t12s_tag(s), sym("fnref")) && (!(al_at(s, 1)).is_none())) {
+    } else if (fe.is_none() && al_eq(xae_t12s_tag(s), sym("fnref")) && (!((al_at(s, 1)).is_none()))) {
         xae_raise(concat("Capability error in ", xae_t12s_cx_fn(cx), ": argument to ", callee, " has effect ", xae_t12e_eff_disp(al_at(s, 1)), " exceeding expected ()"))
     } else {
         true
@@ -1135,7 +1135,7 @@ pub fn xae_t12e_ctr_parts(u: Val, smap: Val) -> Val {
     } else {
         let h = string_downcase(head(u).to_string());
         let n = xae_proper_list_len_loop(u, 0);
-        if (!(xae_lookup_tdecl_arity(h, smap)).is_none()) {
+        if (!((xae_lookup_tdecl_arity(h, smap)).is_none())) {
             None
         } else if ((n == 2) && (h == "list")) {
             vec![sym("list"), None, head(tail(u))]
@@ -1179,7 +1179,7 @@ fn xae_t12e_el_preds(texpr: Val, smap: Val, tpset: Val, to: Val, seen: Val) -> V
             let rnm = xae_t12_recal_name(texpr, smap, tpset);
             if ((!(rnm == "")) && seen.contains_key(rnm)) {
                 None
-            } else if (!(xae_t15_rec_refine_preds(texpr, smap, tpset, to)).is_none()) {
+            } else if (!((xae_t15_rec_refine_preds(texpr, smap, tpset, to)).is_none())) {
                 xae_t15_rec_refine_preds(texpr, smap, tpset, to)
             } else {
                 xae_t12e_ctr_preds_for(texpr, smap, tpset, to, seen)
@@ -1196,7 +1196,7 @@ pub fn xae_t12e_ctr_preds_for(texpr: Val, smap: Val, tpset: Val, to: Val, seen: 
             None
         } else {
             let arec = xae_lookup_alias(nm, smap);
-            if (arec.is_none() || (!(al_at(arec, 0)).is_none())) {
+            if (arec.is_none() || (!((al_at(arec, 0)).is_none()))) {
                 None
             } else {
                 let rhs = al_at(arec, 1);

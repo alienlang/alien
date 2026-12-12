@@ -393,7 +393,7 @@ fun xacFnEffSymP(x: Any?, allowPure: Boolean): Boolean {
         return (raw.length > 1L &&
             raw[0] == 33L &&
             bytesFindByte(raw, 0L, 47L) < 0L &&
-            run {
+            (run {
                 val low = stringDowncase(sub(raw, 1L, raw.length))
                 ((allowPure || !(low == "pure")) &&
                     (low == "pure" ||
@@ -405,7 +405,7 @@ fun xacFnEffSymP(x: Any?, allowPure: Boolean): Boolean {
                             low == "f32-vec" ||
                             low == "i32-vec" ||
                             low == "u8-vec")))
-            } != null)
+            }) != null)
     }
 }
 
@@ -756,7 +756,7 @@ fun xacImplConstrainedP(f: Any?): Boolean {
     return (xacIsImplFormP(f) &&
         pairp(f.second) &&
         pairp(cddr(f)) &&
-        run {
+        (run {
             val y = cddr(f).first
             (pairp(y) &&
                 symbolp(y.first) &&
@@ -771,7 +771,7 @@ fun xacImplConstrainedP(f: Any?): Boolean {
                         h == "defun-local" ||
                         (h.length > 0L && h[0] == 58L))
                 })
-        } != null)
+        }) != null)
 }
 
 // Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
@@ -1027,14 +1027,14 @@ fun xacLawBindersValidP(vars: Any?, seen: XacSymset): Boolean {
         return true
     } else {
         return (pairp(vars) &&
-            run {
+            (run {
                 val v = vars.first
                 (symbolp(v) &&
                     v != null &&
                     !(v == true) &&
                     !seen.containsKey(v) &&
                     xacLawBindersValidP(vars.second, (seen + (v to true))))
-            } != null)
+            }) != null)
     }
 }
 
@@ -1736,7 +1736,7 @@ fun xacParamsAliasP(ps: Any?, ra: XacStrset): Boolean {
 // type? The counters add such defs so a verifier that silently drops their synthesized contract is caught.
 fun xacDefAliasRefinedP(f: Any?, ra: XacStrset, params: Boolean): Boolean {
     return (xacPruneDefName(f) != null &&
-        run {
+        (run {
             val after = cddr(f).second
             ((pairp(after) &&
                     xacArrowSymP(after.first) &&
@@ -1744,7 +1744,7 @@ fun xacDefAliasRefinedP(f: Any?, ra: XacStrset, params: Boolean): Boolean {
                     symbolp(cadr(after)) &&
                     ra.containsKey(xacSymBaseName(cadr(after)))) ||
                 (params && xacParamsAliasP(nth(2L, f), ra)))
-        } != null)
+        }) != null)
 }
 
 // Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)?
@@ -2206,7 +2206,7 @@ fun xacExtractStatUintLoop(text: String, key: String, klen: Long, start: Long): 
     if (hit < 0L) {
         return null
     } else {
-        val okBnd = (hit == 0L || xacWsByteP(text[(hit - 1L).toInt()]) != null)
+        val okBnd = (hit == 0L || (xacWsByteP(text[(hit - 1L).toInt()])) != null)
         val dstart = hit + klen
         if (okBnd != null) {
             val dend = xacScanDigitsEnd(text, dstart, text.length)
@@ -2233,7 +2233,7 @@ fun xacExtractStatUintLastLoop(text: String, key: String, klen: Long, start: Lon
     if (hit < 0L) {
         return lastV
     } else {
-        val okBnd = (hit == 0L || xacWsByteP(text[(hit - 1L).toInt()]) != null)
+        val okBnd = (hit == 0L || (xacWsByteP(text[(hit - 1L).toInt()])) != null)
         val dstart = hit + klen
         if (okBnd != null) {
             val dend = xacScanDigitsEnd(text, dstart, text.length)
@@ -2454,7 +2454,7 @@ fun xacLeanScanLoop(s: String, i: Long, n: Long, thm: Long, thmNames: XacStrlist
                 (i + 1L) < n &&
                 s[(i + 1L).toInt()] == 34L &&
                 i > 0L &&
-                xacLeanIdentCharP(s[(i - 1L).toInt()]) != null) -> {
+                (xacLeanIdentCharP(s[(i - 1L).toInt()])) != null) -> {
                 val ir = xacLeanSkipInterpStr(s, i + 2L, n)
                 if (ir.first != null) {
                     return xacLeanScanLoop(s, ir.second, n, thm, thmNames, forb, modName, 0L, Pair(0L, istk))
@@ -2990,9 +2990,9 @@ fun xacVerifyOptCert(leanExe: String, optDir: String, selfDir: String, expectedR
                                 (!(rcR == 0L) || !(xacRegularFileP(oleanPath) != null)) -> {
                                     return Pair(null, xacPickLeanErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"))
                                 }
-                                (xacStrContainsP(fullR, "sorryAx") != null ||
-                                    xacStrContainsP(fullR, "uses 'sorry'") != null ||
-                                    xacStrContainsP(fullR, btSorry) != null) -> {
+                                ((xacStrContainsP(fullR, "sorryAx")) != null ||
+                                    (xacStrContainsP(fullR, "uses 'sorry'")) != null ||
+                                    (xacStrContainsP(fullR, btSorry)) != null) -> {
                                     return Pair(null, "alien_opt_rules.lean output references sorryAx/sorry")
                                 }
                                 xacHasLeanWarningP(fullR) != null -> {
@@ -3012,9 +3012,9 @@ fun xacVerifyOptCert(leanExe: String, optDir: String, selfDir: String, expectedR
                                                 !(rcC == 0L) -> {
                                                     Pair(null, xacPickLeanErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed"))
                                                 }
-                                                (xacStrContainsP(fullC, "sorryAx") != null ||
-                                                    xacStrContainsP(fullC, "uses 'sorry'") != null ||
-                                                    xacStrContainsP(fullC, btSorry) != null) -> {
+                                                ((xacStrContainsP(fullC, "sorryAx")) != null ||
+                                                    (xacStrContainsP(fullC, "uses 'sorry'")) != null ||
+                                                    (xacStrContainsP(fullC, btSorry)) != null) -> {
                                                     Pair(null, "alien-opt Lean certificate output references sorryAx/sorry")
                                                 }
                                                 xacHasLeanWarningP(fullC) != null -> {
@@ -3173,9 +3173,9 @@ fun xacVerifyLeanKernel(opts: XacOpts, fileP: String, leanBin: String, leanExe: 
                             val btSorry = "uses " + bytesByte(96L) + "sorry" + bytesByte(96L)
                             val fullK = outK + "\n" + errK
                             when {
-                                (xacStrContainsP(fullK, "sorryAx") != null ||
-                                    xacStrContainsP(fullK, "uses 'sorry'") != null ||
-                                    xacStrContainsP(fullK, btSorry) != null) -> {
+                                ((xacStrContainsP(fullK, "sorryAx")) != null ||
+                                    (xacStrContainsP(fullK, "uses 'sorry'")) != null ||
+                                    (xacStrContainsP(fullK, btSorry)) != null) -> {
                                     xacErrOpts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1L, t0)
                                 }
                                 xacHasLeanWarningP(fullK) != null -> {
@@ -3810,7 +3810,7 @@ private fun xacStreamFdWithStat(p: String): Pair<Any?, Any?> {
         else -> {
             val st = xacTryStat(p)
             if (st != null &&
-                !(nth(3L, st) != null) &&
+                !((nth(3L, st)) != null) &&
                 run {
                     val ty = nth(2L, st) and 61440L
                     (ty == 4096L || ty == 8192L || ty == 49152L)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 261 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3977,19 +3977,43 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
+/// For multi-param twins (`multi-p`), requires every writable arg to carry a non-nil, pairwise-distinct object provenance
+/// root (so `v` and `v2 = l.copy v`, or unknown-origin call returns, cannot bypass disjointness on twin-to-twin calls).
 // local
-[[nodiscard]] AlVal xa_air_ptw_call_args_ok_p(auto plist, auto cargs, auto st, auto sk) {
+[[nodiscard]] AlVal xa_air_ptw_call_args_ok_loop(auto plist, auto cargs, auto st, auto sk, auto multi_p, auto seen) {
   if (al_is_null(plist)) {
     return true;
   } else {
     const auto ca = al_nth(al_head(al_head(plist)), cargs);
     const auto cv = al_if(al_is_null(ca), [&]() { return nullptr; }, [&]() { return xa_air_pwf_var(ca); });
-    if ((!al_is_null(cv)) && al_eq(al_get(st, cv), sk)) {
-      return xa_air_ptw_call_args_ok_p(al_tail(plist), cargs, st, sk);
+    const auto ve = al_if(al_is_null(cv), [&]() { return nullptr; }, [&]() { return al_get(st, cv); });
+    const auto vr = xa_air_ptw_vroot(ve);
+    if ((!al_is_null(cv)) &&
+      al_eq(xa_air_ptw_vk(ve), sk) &&
+      ((!al_truthy(multi_p)) || ((!al_is_null(vr)) && (!(al_has(seen, vr)))))) {
+      return xa_air_ptw_call_args_ok_loop(
+        al_tail(plist),
+        cargs,
+        st,
+        sk,
+        multi_p,
+        al_if(al_truthy(multi_p), [&]() { return al_put(seen, vr, true); }, [&]() { return seen; })
+      );
     } else {
       return nullptr;
     }
   }
+}
+
+[[nodiscard]] AlVal xa_air_ptw_call_args_ok_p(auto plist, auto cargs, auto st, auto sk) {
+  return xa_air_ptw_call_args_ok_loop(
+    plist,
+    cargs,
+    st,
+    sk,
+    (al_is_pair(plist) && al_is_pair(al_tail(plist))),
+    AlMap{}
+  );
 }
 
 // local
@@ -4028,7 +4052,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             } else if (al_is_null(rk)) {
               return xa_air_pwf_kill(st, dst);
             } else {
-              return al_put(st, dst, rk);
+              return al_put(st, dst, al_cons(rk, nullptr));
             }
           }();
           return xa_air_ptw_xfer_insts(insts, al_fx_add(i, int64_t{1}), n, st1, cands, ro_fns, retp);
@@ -4049,11 +4073,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_equal(op, "call.rt") && al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))) {
       const auto fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
       const auto v = al_if((al_is_pair(args) && al_is_pair(al_tail(args))), [&]() { return xa_air_pwf_var(al_nth(int64_t{1}, args)); }, [&]() { return nullptr; });
-      const auto ok = ((!al_is_null(v)) && al_eq(al_get(st, v), fk));
+      const auto ve = al_if(al_is_null(v), [&]() { return nullptr; }, [&]() { return al_get(st, v); });
+      const auto ok = ((!al_is_null(v)) && al_eq(xa_air_ptw_vk(ve), fk));
       if (!al_truthy(ok)) {
         return al_cons(nullptr, st);
       } else {
-        const auto st1 = al_if(al_is_null(dst), [&]() { return st; }, [&]() { return al_put(st, dst, fk); });
+        const auto st1 = al_if(al_is_null(dst), [&]() { return st; }, [&]() { return al_put(st, dst, ve); });
         return xa_air_ptw_xfer_insts(insts, al_fx_add(i, int64_t{1}), n, st1, cands, ro_fns, retp);
       }
     } else {
@@ -4085,12 +4110,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return acc;
   } else {
     const auto k = al_head(ks);
-    const auto v1 = al_get(m1, k);
+    const auto mv = xa_air_ptw_meet_val(al_get(m1, k), al_get(m2, k));
     return xa_air_ptw_meet_two(
       al_tail(ks),
       m1,
       m2,
-      al_if(al_eq(v1, al_get(m2, k)), [&]() { return al_put(acc, k, v1); }, [&]() { return acc; })
+      al_if(al_is_null(mv), [&]() { return acc; }, [&]() { return al_put(acc, k, mv); })
     );
   }
 }
@@ -4145,19 +4170,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto pn = xa_air_v_param_name(al_head(params));
     const auto av = xa_air_pwf_var(al_head(eargs));
     const auto ak = al_if(al_is_null(av), [&]() { return nullptr; }, [&]() { return al_get(pst, av); });
-    const auto np = [&]() -> AlVal {
-      if (al_truthy(first_p)) {
-        if (al_is_null(ak)) {
-          return pacc;
-        } else {
-          return al_put(pacc, pn, ak);
-        }
-      } else if (al_eq(al_get(pacc, pn), ak)) {
-        return pacc;
-      } else {
-        return xa_air_pwf_kill(pacc, pn);
-      }
-    }();
+    const auto mv = al_if(al_truthy(first_p), [&]() { return ak; }, [&]() { return xa_air_ptw_meet_val(al_get(pacc, pn), ak); });
+    const auto np = al_if(al_is_null(mv), [&]() { return xa_air_pwf_kill(pacc, pn); }, [&]() { return al_put(pacc, pn, mv); });
     return xa_air_ptw_join_pargs(
       al_tail(params),
       al_tail(eargs),
@@ -4283,7 +4297,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           );
         } else if (al_equal(top, "ret")) {
           const auto rv = al_if((al_is_pair(targs) && al_is_null(al_tail(targs))), [&]() { return xa_air_pwf_var(al_head(targs)); }, [&]() { return nullptr; });
-          const auto rk = al_if(al_is_null(rv), [&]() { return nullptr; }, [&]() { return al_get(st1, rv); });
+          const auto rk = al_if(al_is_null(rv), [&]() { return nullptr; }, [&]() { return xa_air_ptw_vk(al_get(st1, rv)); });
           const auto nrk = [&]() -> AlVal {
             if (!al_truthy(ret_seen)) {
               return rk;
@@ -4337,7 +4351,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto s = al_head(sites);
     const auto st = al_get(exits, al_nth(int64_t{0}, s));
-    if ((!al_is_null(st)) && al_eq(al_get(st, al_nth(int64_t{4}, s)), al_nth(int64_t{5}, s))) {
+    if ((!al_is_null(st)) &&
+      al_eq(xa_air_ptw_vk(al_get(st, al_nth(int64_t{4}, s))), al_nth(int64_t{5}, s))) {
       return xa_air_ptw_sites_ok_p(al_tail(sites), exits);
     } else {
       return nullptr;
@@ -4614,7 +4629,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (!((al_truthy(is_i32) || al_truthy(is_u8)) &&
       (!al_is_null(vnm)) &&
       (!al_is_null(b_st)) &&
-      al_eq(al_get(b_st, vnm), sk) &&
+      al_eq(xa_air_ptw_vk(al_get(b_st, vnm)), sk) &&
       (xa_air_ptw_use_cnt(uses, dst) == xa_air_ptw_count_var_ops(jops, dst, int64_t{0})))) {
       return nullptr;
     } else {
@@ -5060,7 +5075,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (!(al_eq(al_nth(int64_t{0}, m), sk))) ||
     al_is_null(vnm) ||
     al_is_null(b_st) ||
-    (!(al_eq(al_get(b_st, vnm), sk))) ||
+    (!(al_eq(xa_air_ptw_vk(al_get(b_st, vnm)), sk))) ||
     (!(xa_air_ptw_use_cnt(uses, al_nth(int64_t{7}, m)) == int64_t{2})) ||
     (!(xa_air_ptw_use_cnt(uses, al_nth(int64_t{8}, m)) == int64_t{1})) ||
     (!(xa_air_ptw_use_cnt(uses, al_nth(int64_t{4}, m)) == xa_air_ptw_count_var_ops(al_nth(int64_t{6}, m), al_nth(int64_t{4}, m), int64_t{0})))) {
@@ -5514,7 +5529,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (!((w > int64_t{0}) &&
       (!al_is_null(vnm)) &&
       (!al_is_null(b_st)) &&
-      al_eq(al_get(b_st, vnm), al_sym("u8")) &&
+      al_eq(xa_air_ptw_vk(al_get(b_st, vnm)), al_sym("u8")) &&
       (xa_air_ptw_use_cnt(uses, dst) == xa_air_ptw_count_var_ops(jops, dst, int64_t{0})))) {
       return nullptr;
     } else {
@@ -5989,7 +6004,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       true,
       al_at_c<9>(rec)
     ));
-    return al_eq(al_get(pm, pname), sk);
+    return al_eq(xa_air_ptw_vk(al_get(pm, pname)), sk);
   }
 }
 

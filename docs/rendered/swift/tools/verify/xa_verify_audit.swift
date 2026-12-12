@@ -5,7 +5,7 @@
 func xanValidBangTypeP(_ sym: Any?) -> Any? {
     let s = stringDowncase(String(sym))
     if (Int64(s.count) > 0 && s[0] == 33) {
-        return (Int64(s.count) > 1 && xanBangBaseP(sub(s, 1, Int64(s.count))) != nil)
+        return (Int64(s.count) > 1 && (xanBangBaseP(sub(s, 1, Int64(s.count)))) != nil)
     } else {
         return true
     }
@@ -129,7 +129,7 @@ func xanFlattenOrTypes(_ xs: Any?, _ hasNil: Any?, _ acc: Any?) -> Any? {
             return xanFlattenOrTypes((cadr(m), xs.1), true, acc)
         } else {
             let cm = xanCanonPrimTypeExpr(m)
-            if xanTypeMemberP(cm, acc) != nil {
+            if (xanTypeMemberP(cm, acc)) != nil {
                 return xanFlattenOrTypes(xs.1, hasNil, acc)
             } else {
                 return xanFlattenOrTypes(xs.1, hasNil, (cm, acc))
@@ -173,7 +173,7 @@ func xanOrTypeArgsP(_ xs: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, _ 
         let a = xs.0
         if a == nil {
             return xanOrTypeArgsP(xs.1, tmap, tparams, epSet, allowNom, seenNonnull)
-        } else if xanTypeExprPIn(a, tmap, tparams, epSet, true, allowNom, nil) != nil {
+        } else if (xanTypeExprPIn(a, tmap, tparams, epSet, true, allowNom, nil)) != nil {
             return xanOrTypeArgsP(xs.1, tmap, tparams, epSet, allowNom, true)
         } else {
             return nil
@@ -187,7 +187,7 @@ func xanOrTypeArgsP(_ xs: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, _ 
 func xanTypeListMentionsFutureP(_ xs: Any?, _ smap: Any?, _ dmap: Any?, _ visited: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xanTypeMentionsFutureP(xs.0, smap, dmap, visited) != nil {
+    } else if (xanTypeMentionsFutureP(xs.0, smap, dmap, visited)) != nil {
         return true
     } else {
         return xanTypeListMentionsFutureP(xs.1, smap, dmap, visited)
@@ -198,7 +198,7 @@ func xanTypeListMentionsFutureP(_ xs: Any?, _ smap: Any?, _ dmap: Any?, _ visite
 func xanFieldsMentionFutureP(_ fspecs: Any?, _ smap: Any?, _ dmap: Any?, _ visited: Any?) -> Any? {
     if fspecs == nil {
         return nil
-    } else if xanTypeMentionsFutureP(fspecs.0.1, smap, dmap, visited) != nil {
+    } else if (xanTypeMentionsFutureP(fspecs.0.1, smap, dmap, visited)) != nil {
         return true
     } else {
         return xanFieldsMentionFutureP(fspecs.1, smap, dmap, visited)
@@ -209,7 +209,7 @@ func xanFieldsMentionFutureP(_ fspecs: Any?, _ smap: Any?, _ dmap: Any?, _ visit
 func xanVariantsMentionFutureP(_ vs: Any?, _ smap: Any?, _ dmap: Any?, _ visited: Any?) -> Any? {
     if vs == nil {
         return nil
-    } else if xanFieldsMentionFutureP(vs.0.1, smap, dmap, visited) != nil {
+    } else if (xanFieldsMentionFutureP(vs.0.1, smap, dmap, visited)) != nil {
         return true
     } else {
         return xanVariantsMentionFutureP(vs.1, smap, dmap, visited)
@@ -245,21 +245,21 @@ func xanTypeMentionsFutureP(_ ty: Any?, _ smap: Any?, _ dmap: Any?, _ visited: A
         } else if (s == "fn" &&
             (xanProperListLen(ty) == 3 || xanProperListLen(ty) == 4) &&
             xanProperListP(cadr(ty)) != nil) {
-            return (xanTypeListMentionsFutureP(cadr(ty), smap, dmap, visited) != nil ||
-                xanTypeMentionsFutureP(nth(2, ty), smap, dmap, visited) != nil)
+            return ((xanTypeListMentionsFutureP(cadr(ty), smap, dmap, visited)) != nil ||
+                (xanTypeMentionsFutureP(nth(2, ty), smap, dmap, visited)) != nil)
         } else if (smap != nil && (smap.index(forKey: hd) != nil)) {
-            return (xanTypeListMentionsFutureP(ty.1, smap, dmap, visited) != nil ||
+            return ((xanTypeListMentionsFutureP(ty.1, smap, dmap, visited)) != nil ||
                 (!(visited.index(forKey: hd) != nil) &&
-                    xanFieldsMentionFutureP(smap[hd][1], smap, dmap, visited.merging([hd: true]) { _, new in new }) != nil))
+                    (xanFieldsMentionFutureP(smap[hd][1], smap, dmap, visited.merging([hd: true]) { _, new in new })) != nil))
         } else if (dmap != nil && (dmap.index(forKey: hd) != nil)) {
-            return (xanTypeListMentionsFutureP(ty.1, smap, dmap, visited) != nil ||
+            return ((xanTypeListMentionsFutureP(ty.1, smap, dmap, visited)) != nil ||
                 (!(visited.index(forKey: hd) != nil) &&
-                    xanVariantsMentionFutureP(
+                    (xanVariantsMentionFutureP(
                         dmap[hd][1],
                         smap,
                         dmap,
                         visited.merging([hd: true]) { _, new in new }
-                    ) != nil))
+                    )) != nil))
         } else {
             return xanTypeListMentionsFutureP(ty.1, smap, dmap, visited)
         }
@@ -273,8 +273,8 @@ func xanTypeExprListP(_ xs: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, 
     if xs == nil {
         return true
     } else if pairp(xs) {
-        return (xanTypeExprPIn(xs.0, tmap, tparams, epSet, intarg, allowNom, allowVal) != nil &&
-            xanTypeExprListP(xs.1, tmap, tparams, epSet, intarg, allowNom, allowVal) != nil)
+        return ((xanTypeExprPIn(xs.0, tmap, tparams, epSet, intarg, allowNom, allowVal)) != nil &&
+            (xanTypeExprListP(xs.1, tmap, tparams, epSet, intarg, allowNom, allowVal)) != nil)
     } else {
         return nil
     }
@@ -307,7 +307,7 @@ func xanTypeExprPIn(_ expr: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, 
         } else if hd == "__xan_ref" {
             return (allowNom != nil &&
                 n >= 3 &&
-                xanTypeExprPIn(args.0, tmap, tparams, epSet, intarg, allowNom, nil) != nil)
+                (xanTypeExprPIn(args.0, tmap, tparams, epSet, intarg, allowNom, nil)) != nil)
         } else if (allowNom != nil && hd == "__xan_nom") {
             return (n == 1 &&
                 xanNameSymP(args.0) != nil &&
@@ -318,41 +318,41 @@ func xanTypeExprPIn(_ expr: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, 
             if intarg != nil {
                 return nil
             } else if s == "!vec" {
-                return ((n == 1 || (n == 2 && xanT12TylenSlotP(cadr(args), tparams) != nil)) &&
-                    xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil) != nil)
+                return ((n == 1 || (n == 2 && (xanT12TylenSlotP(cadr(args), tparams)) != nil)) &&
+                    (xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil)) != nil)
             } else if s == "!map" {
-                return (n == 2 && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil) != nil)
+                return (n == 2 && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil)) != nil)
             } else if xanPackedVecBaseP(bs) != nil {
-                return (n == 1 && xanT12TylenSlotP(args.0, tparams) != nil)
+                return (n == 1 && (xanT12TylenSlotP(args.0, tparams)) != nil)
             } else {
                 return nil
             }
         } else if xanPackedVecBaseP(s) != nil {
-            return (n == 1 && xanT12TylenSlotP(args.0, tparams) != nil)
+            return (n == 1 && (xanT12TylenSlotP(args.0, tparams)) != nil)
         } else if s == "vec" {
-            return ((n == 1 || (n == 2 && xanT12TylenSlotP(cadr(args), tparams) != nil)) &&
-                xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil) != nil)
+            return ((n == 1 || (n == 2 && (xanT12TylenSlotP(cadr(args), tparams)) != nil)) &&
+                (xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil)) != nil)
         } else if (s == "list" || s == "pvec" || s == "?" || s == "future" || s == "pid") {
-            return (n == 1 && xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil) != nil)
+            return (n == 1 && (xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil)) != nil)
         } else if s == "or" {
             return (n >= 2 &&
-                xanT12OrSymlitsOkP(args, intarg == nil) != nil &&
-                xanOrTypeArgsP(
+                (xanT12OrSymlitsOkP(args, intarg == nil)) != nil &&
+                (xanOrTypeArgsP(
                     xanT12DropQuoted(args, nil),
                     tmap,
                     tparams,
                     epSet,
                     allowNom,
                     xanT12AnyQuotedP(args)
-                ) != nil)
+                )) != nil)
         } else if (s == "map" || s == "pair") {
-            return (n == 2 && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil) != nil)
+            return (n == 2 && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil)) != nil)
         } else if s == "tuple" {
-            return (n >= 1 && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil) != nil)
+            return (n >= 1 && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil)) != nil)
         } else if s == "values" {
             return (allowVal != nil &&
                 n >= 1 &&
-                xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil) != nil)
+                (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, nil)) != nil)
         } else if s == "struct" {
             return (n == 1 &&
                 xanNameSymP(args.0) != nil &&
@@ -363,20 +363,20 @@ func xanTypeExprPIn(_ expr: Any?, _ tmap: Any?, _ tparams: Any?, _ epSet: Any?, 
         } else if s == "fn" {
             return ((n == 2 || n == 3) &&
                 xanProperListP(args.0) != nil &&
-                xanTypeExprListP(args.0, tmap, tparams, epSet, true, allowNom, nil) != nil &&
-                xanTypeExprPIn(cadr(args), tmap, tparams, epSet, true, allowNom, true) != nil &&
-                (n == 2 || xanValidFnEffP(nth(2, args), epSet) != nil))
+                (xanTypeExprListP(args.0, tmap, tparams, epSet, true, allowNom, nil)) != nil &&
+                (xanTypeExprPIn(cadr(args), tmap, tparams, epSet, true, allowNom, true)) != nil &&
+                (n == 2 || (xanValidFnEffP(nth(2, args), epSet)) != nil))
         } else if (tmap != nil && (tmap.index(forKey: hd) != nil) && xanTmapArity(tmap, hd) > 0) {
             return (n == xanTmapArity(tmap, hd) &&
-                xanTypeArgsP(
+                (xanTypeArgsP(
                     args,
                     xanTmapEpflags(tmap, hd),
                     tmap,
                     tparams,
                     epSet,
                     allowNom,
-                    (intarg == nil && xanTmapDataP(tmap, hd) != nil)
-                ) != nil)
+                    (intarg == nil && (xanTmapDataP(tmap, hd)) != nil)
+                )) != nil)
         } else {
             return nil
         }
@@ -394,12 +394,12 @@ func xanTypeArgsP(_ args: Any?, _ flags: Any?, _ tmap: Any?, _ tparams: Any?, _ 
     } else if !pairp(args) {
         return nil
     } else if (pairp(flags) && flags.0 != nil) {
-        return (xanValidFnEffP(args.0, epSet) != nil &&
-            xanTypeArgsP(args.1, flags.1, tmap, tparams, epSet, allowNom, allowDataArg) != nil)
+        return ((xanValidFnEffP(args.0, epSet)) != nil &&
+            (xanTypeArgsP(args.1, flags.1, tmap, tparams, epSet, allowNom, allowDataArg)) != nil)
     } else {
         return (((allowDataArg != nil && xanT12ClosedSymsetTypeP(args.0) != nil) ||
-                xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil) != nil) &&
-            xanTypeArgsP(
+                (xanTypeExprPIn(args.0, tmap, tparams, epSet, true, allowNom, nil)) != nil) &&
+            (xanTypeArgsP(
                 args.1,
                 (pairp(flags) ? flags.1 : nil),
                 tmap,
@@ -407,7 +407,7 @@ func xanTypeArgsP(_ args: Any?, _ flags: Any?, _ tmap: Any?, _ tparams: Any?, _ 
                 epSet,
                 allowNom,
                 allowDataArg
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -455,7 +455,7 @@ func xanFlattenUnionKinds(_ ks: Any?, _ hasNil: Any?, _ acc: Any?) -> Any? {
             return xanFlattenUnionKinds((k.1, ks.1), true, acc)
         } else if (pairp(k) && k.0 == "union") {
             return xanFlattenUnionKinds(append(k.1, ks.1), hasNil, acc)
-        } else if xanTypeMemberP(k, acc) != nil {
+        } else if (xanTypeMemberP(k, acc)) != nil {
             return xanFlattenUnionKinds(ks.1, hasNil, acc)
         } else {
             return xanFlattenUnionKinds(ks.1, hasNil, (k, acc))
@@ -1033,7 +1033,7 @@ func xanKindListCompatP(_ `as`: Any?, _ es: Any?) -> Any? {
         return true
     } else if (`as` == nil || es == nil) {
         return nil
-    } else if xanKindCompatP(`as`.0, es.0) != nil {
+    } else if (xanKindCompatP(`as`.0, es.0)) != nil {
         return xanKindListCompatP(`as`.1, es.1)
     } else {
         return nil
@@ -1044,7 +1044,7 @@ func xanKindListCompatP(_ `as`: Any?, _ es: Any?) -> Any? {
 func xanKindAllCompatP(_ actualMembers: Any?, _ expected: Any?) -> Any? {
     if actualMembers == nil {
         return true
-    } else if xanKindCompatP(actualMembers.0, expected) != nil {
+    } else if (xanKindCompatP(actualMembers.0, expected)) != nil {
         return xanKindAllCompatP(actualMembers.1, expected)
     } else {
         return nil
@@ -1055,7 +1055,7 @@ func xanKindAllCompatP(_ actualMembers: Any?, _ expected: Any?) -> Any? {
 func xanKindAnyCompatP(_ actual: Any?, _ expectedMembers: Any?) -> Any? {
     if expectedMembers == nil {
         return nil
-    } else if xanKindCompatP(actual, expectedMembers.0) != nil {
+    } else if (xanKindCompatP(actual, expectedMembers.0)) != nil {
         return true
     } else {
         return xanKindAnyCompatP(actual, expectedMembers.1)
@@ -1079,11 +1079,11 @@ func xanKindCompatP(_ actual: Any?, _ expected: Any?) -> Any? {
     } else if xanUnionKindP(actual) != nil {
         return xanKindAllCompatP(actual.1, expected)
     } else if (xanOptKindP(actual) != nil && xanUnionKindP(expected) != nil) {
-        return (xanKindCompatP(actual.1, expected) != nil && xanKindCompatP("null", expected) != nil)
+        return ((xanKindCompatP(actual.1, expected)) != nil && (xanKindCompatP("null", expected)) != nil)
     } else if xanUnionKindP(expected) != nil {
         return xanKindAnyCompatP(actual, expected.1)
     } else if (pairp(actual) && actual.0 == "pid" && pairp(expected) && expected.0 == "pid") {
-        return (xanKindCompatP(actual.1, expected.1) != nil && xanKindCompatP(expected.1, actual.1) != nil)
+        return ((xanKindCompatP(actual.1, expected.1)) != nil && (xanKindCompatP(expected.1, actual.1)) != nil)
     } else if (actual == "empty-list" && xanListKindP(expected) != nil) {
         return true
     } else if (actual == "null" &&
@@ -1103,7 +1103,7 @@ func xanKindCompatP(_ actual: Any?, _ expected: Any?) -> Any? {
         return xanKindCompatP(actual, cadr(expected))
     } else if (pairp(actual) && actual.0 == "fn" && pairp(expected) && expected.0 == "fn-eff") {
         return actual.1 == cddr(expected)
-    } else if xanT18ContainerWidenCompatP(actual, expected) != nil {
+    } else if (xanT18ContainerWidenCompatP(actual, expected)) != nil {
         return true
     } else {
         return nil
@@ -1178,7 +1178,7 @@ func xanKindGuardListCompatP(_ `as`: Any?, _ es: Any?, _ allowBool: Any?) -> Any
         return true
     } else if (`as` == nil || es == nil) {
         return nil
-    } else if xanKindGuardCompatP(`as`.0, es.0, allowBool) != nil {
+    } else if (xanKindGuardCompatP(`as`.0, es.0, allowBool)) != nil {
         return xanKindGuardListCompatP(`as`.1, es.1, allowBool)
     } else {
         return nil
@@ -1189,7 +1189,7 @@ func xanKindGuardListCompatP(_ `as`: Any?, _ es: Any?, _ allowBool: Any?) -> Any
 /// the top-level shape, so (utd . K) passes where K is expected; unvalidated bool/(? bool) pass only with allow-bool,
 /// and unvalidated tuples or non-bool values into (? T) fail closed to prevent V-01/V-02/V-05 laundering.
 func xanKindGuardCompatP(_ actual: Any?, _ expected: Any?, _ allowBool: Any?) -> Any? {
-    if xanKindCompatP(actual, expected) != nil {
+    if (xanKindCompatP(actual, expected)) != nil {
         return true
     } else if (xanValuesKindP(actual) != nil && xanValuesKindP(expected) != nil) {
         return xanKindGuardListCompatP(actual.1, expected.1, allowBool)
@@ -1207,14 +1207,14 @@ func xanKindGuardCompatP(_ actual: Any?, _ expected: Any?, _ allowBool: Any?) ->
             return (allowBool != nil &&
                 xanBoolOrOptBoolP(expected) != nil &&
                 (inner == "bool" || xanBoolOrOptBoolP(inner) != nil) &&
-                xanKindCompatP(inner, expected) != nil)
+                (xanKindCompatP(inner, expected)) != nil)
         } else if xanUnionKindP(expected) != nil {
             return (allowBool != nil &&
                 xanBoolOrOptBoolP(expected) != nil &&
                 (inner == "bool" || xanBoolOrOptBoolP(inner) != nil) &&
-                xanKindCompatP(inner, expected) != nil)
+                (xanKindCompatP(inner, expected)) != nil)
         } else {
-            return ((allowBool != nil || !(inner == "bool")) && xanKindCompatP(inner, expected) != nil)
+            return ((allowBool != nil || !(inner == "bool")) && (xanKindCompatP(inner, expected)) != nil)
         }
     } else {
         return nil
@@ -1539,7 +1539,7 @@ func xanNormOneAlias(_ an: Any?, _ tmap: Any?, _ amap: Any?, _ visiting: Any?, _
                 let nm1 = er.1
                 if !(xanTypeSizeOkP(ntgt) != nil) {
                     return (nil, "Type alias expansion size limit exceeded for '" + String(an) + "'")
-                } else if !(xanTypeExprExpandedP(ntgt, tmap, tpSet, tpSet, true) != nil) {
+                } else if !((xanTypeExprExpandedP(ntgt, tmap, tpSet, tpSet, true)) != nil) {
                     return (nil, "Invalid expanded target type in type alias '" + String(an) + "': " + String(ntgt))
                 } else {
                     return (true, nm1.merging([an: [tps, ntgt]]) { _, new in new })
@@ -1559,7 +1559,7 @@ func xanCheckAliasTargets(_ anames: Any?, _ tmap: Any?, _ amap: Any?) -> Any? {
         let tps = arec[0]
         let target = arec[1]
         let tpSet = xanModBindSyms(tps, [:])
-        if !(xanTypeExprP(target, tmap, tpSet, tpSet, true) != nil) {
+        if !((xanTypeExprP(target, tmap, tpSet, tpSet, true)) != nil) {
             return (nil, "Invalid target type in type alias '" + String(an) + "': " + String(target))
         } else {
             return xanCheckAliasTargets(anames.1, tmap, amap)
@@ -1658,8 +1658,8 @@ func xanTylenIndexedP(_ ty: Any?, _ tpSet: Any?) -> Any? {
         ({
             let bs = xanUnbangTypeStr(ty.0)
             let n = xanProperListLen(ty.1)
-            return ((bs == "vec" && n == 2 && xanT12TylenSlotP(nth(2, ty), tpSet) != nil) ||
-                (xanPackedVecBaseP(bs) != nil && n == 1 && xanT12TylenSlotP(cadr(ty), tpSet) != nil))
+            return ((bs == "vec" && n == 2 && (xanT12TylenSlotP(nth(2, ty), tpSet)) != nil) ||
+                (xanPackedVecBaseP(bs) != nil && n == 1 && (xanT12TylenSlotP(cadr(ty), tpSet)) != nil))
         }()) != nil)
 }
 
@@ -1674,7 +1674,7 @@ func xanTylenFreeLoop(_ stk: Any?, _ tpSet: Any?) -> Any? {
             return xanTylenFreeLoop(rem, tpSet)
         } else if (e.0 == "__xan_ref" && pairp(e.1)) {
             return xanTylenFreeLoop((cadr(e), rem), tpSet)
-        } else if xanTylenIndexedP(e, tpSet) != nil {
+        } else if (xanTylenIndexedP(e, tpSet)) != nil {
             return nil
         } else {
             return xanTylenFreeLoop((e.0, (e.1, rem)), tpSet)
@@ -1688,7 +1688,7 @@ func xanTylenFreeLoop(_ stk: Any?, _ tpSet: Any?) -> Any? {
 /// A SYMBOLIC index on a float lane is a well-formed annotation that simply contributes nothing (Wave-T12 #5),
 /// so only a LITERAL index on an unmodelled lane keeps today's hard rejection and its exact message.
 func xanTylenUnmodelledP(_ ty: Any?, _ tpSet: Any?) -> Any? {
-    return (xanTylenIndexedP(ty, tpSet) != nil &&
+    return ((xanTylenIndexedP(ty, tpSet)) != nil &&
         xanT12TylenLiteralIndexP(ty) != nil &&
         xanTylenLenOp(xanUnbangTypeStr(ty.0)) == nil)
 }
@@ -1705,7 +1705,7 @@ func xanTylenUnmodelledLoop(_ stk: Any?, _ tpSet: Any?) -> Any? {
             return xanTylenUnmodelledLoop(rem, tpSet)
         } else if (e.0 == "__xan_ref" && pairp(e.1)) {
             return xanTylenUnmodelledLoop((cadr(e), rem), tpSet)
-        } else if xanTylenUnmodelledP(e, tpSet) != nil {
+        } else if (xanTylenUnmodelledP(e, tpSet)) != nil {
             return true
         } else {
             return xanTylenUnmodelledLoop((e.0, (e.1, rem)), tpSet)
@@ -1725,8 +1725,8 @@ func xanTylenModelledOkP(_ ty: Any?, _ tpSet: Any?) -> Any? {
 /// effectful bodies raise no VCs and pure code cannot call them, so nothing assumes it.
 func xanTylenPosOkP(_ ty: Any?, _ allowTop: Any?, _ tpSet: Any?) -> Any? {
     if (allowTop != nil &&
-        xanTylenIndexedP(ty, tpSet) != nil &&
-        !(xanTylenUnmodelledP(ty, tpSet) != nil)) {
+        (xanTylenIndexedP(ty, tpSet)) != nil &&
+        !((xanTylenUnmodelledP(ty, tpSet)) != nil)) {
         return xanTylenFreeLoop([ty.1], tpSet)
     } else {
         return xanTylenFreeLoop([ty], tpSet)
@@ -1735,9 +1735,9 @@ func xanTylenPosOkP(_ ty: Any?, _ allowTop: Any?, _ tpSet: Any?) -> Any? {
 
 /// Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
 private func xanCheckTylenExp(_ exp: Any?, _ ctx: Any?, _ allowLen: Any?, _ tpSet: Any?) -> Any? {
-    if !(xanTylenModelledOkP(exp, tpSet) != nil) {
+    if !((xanTylenModelledOkP(exp, tpSet)) != nil) {
         return (nil, "Unmodelled float-lane length index in " + ctx + ": " + String(exp))
-    } else if !(xanTylenPosOkP(exp, allowLen, tpSet) != nil) {
+    } else if !((xanTylenPosOkP(exp, allowLen, tpSet)) != nil) {
         return (nil, "Unchecked vector length index in " + ctx + ": " + String(exp))
     } else {
         return (true, exp)
@@ -1747,13 +1747,13 @@ private func xanCheckTylenExp(_ exp: Any?, _ ctx: Any?, _ allowLen: Any?, _ tpSe
 /// Validate a raw value-position type expression (forbidding top-level (values ...)), expand aliases, and re-validate,
 /// admitting a top-level length index only where the caller discharges it.
 func xanResolveTypeExprIn(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet: Any?, _ epSet: Any?, _ ctx: Any?, _ allowLen: Any?) -> Any? {
-    if !(xanTypeExprP(ty, tmap, tpSet, epSet, nil) != nil) {
+    if !((xanTypeExprP(ty, tmap, tpSet, epSet, nil)) != nil) {
         let diag = xanT21cDiagnoseBadVecLen(ty, tpSet)
         return (nil, (diag != nil ? diag : "Invalid type in " + ctx + ": " + String(ty)))
     } else {
         return xanLetOk(
             (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
-            (!(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, nil) != nil) ? (nil, "Invalid expanded type in " + ctx + ": " + String(exp)) : xanCheckTylenExp(exp, ctx, allowLen, tpSet))
+            (!((xanTypeExprExpandedP(exp, tmap, tpSet, epSet, nil)) != nil) ? (nil, "Invalid expanded type in " + ctx + ": " + String(exp)) : xanCheckTylenExp(exp, ctx, allowLen, tpSet))
         )
     }
 }
@@ -1771,13 +1771,13 @@ func xanResolveParamTypeExpr(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet
 /// Validate a raw return-position type expression (permitting top-level (values ...)), expand aliases, and re-validate,
 /// admitting a top-level length index only where the caller discharges it.
 func xanResolveRetTypeExprIn(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet: Any?, _ epSet: Any?, _ ctx: Any?, _ allowLen: Any?) -> Any? {
-    if !(xanTypeExprP(ty, tmap, tpSet, epSet, true) != nil) {
+    if !((xanTypeExprP(ty, tmap, tpSet, epSet, true)) != nil) {
         let diag = xanT21cDiagnoseBadVecLen(ty, tpSet)
         return (nil, (diag != nil ? diag : "Invalid return type in " + ctx + ": " + String(ty)))
     } else {
         return xanLetOk(
             (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
-            (!(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true) != nil) ? (nil, "Invalid expanded return type in " + ctx + ": " + String(exp)) : xanCheckTylenExp(exp, ctx, allowLen, tpSet))
+            (!((xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)) != nil) ? (nil, "Invalid expanded return type in " + ctx + ": " + String(exp)) : xanCheckTylenExp(exp, ctx, allowLen, tpSet))
         )
     }
 }
@@ -2340,7 +2340,7 @@ func xanCcRetSplitP(_ rawret: Any?, _ tmap: Any?, _ tpSet: Any?, _ epSet: Any?) 
                 if (!(ment != nil) &&
                     symbolp(p0.0) &&
                     stringDowncase(String(p0.0)) == "or" &&
-                    xanTypeExprP(p0, tmap, tpSet, epSet, nil) != nil) {
+                    (xanTypeExprP(p0, tmap, tpSet, epSet, nil)) != nil) {
                     return nil
                 } else {
                     return (ment != nil || xanCcRetPredHeadP(p0) != nil)
@@ -2363,7 +2363,7 @@ func xanTylenFact(_ ty: Any?, _ subj: Any?) -> Any? {
         let hd = ty.0
         let bs = xanUnbangTypeStr(hd)
         let n = xanProperListLen(ty.1)
-        if (bs == "vec" && n == 2 && xanTylenLitP(nth(2, ty)) != nil) {
+        if (bs == "vec" && n == 2 && (xanTylenLitP(nth(2, ty))) != nil) {
             return ["=", ["vec-len", subj], nth(2, ty)]
         } else if (xanPackedVecBaseP(bs) != nil && n == 1 && xanTylenLitP(cadr(ty)) != nil) {
             let op = xanTylenLenOp(bs)
@@ -2432,11 +2432,11 @@ func xanParseDefun(_ f: Any?, _ tmap: Any?, _ normAmap: Any?) -> Any? {
                             let rest0 = cddr(f.1)
                             let hasRet = (pairp(rest0) && xanArrowSymP(rest0.0) != nil && pairp(rest0.1))
                             let retSpec = (hasRet != nil ? cadr(rest0) : nil)
-                            let retIsRef = (hasRet != nil && xanCcRetSplitP(retSpec, tmap, tpSet, epSet) != nil)
+                            let retIsRef = (hasRet != nil && (xanCcRetSplitP(retSpec, tmap, tpSet, epSet)) != nil)
                             let rawRetTy = (hasRet != nil ? (retIsRef != nil ? retSpec.0 : retSpec) : nil)
                             let iens = (retIsRef != nil ? [cadr(retSpec)] : nil)
                             return xanLetOk(
-                                (_amb(((retIsRef != nil && xanTypeExprP(retSpec, tmap, tpSet, epSet, true) != nil) ? (nil, "Ambiguous return spec in " + String(nm) + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)") : (true, nil))))(retTy((hasRet != nil ? xanResolveDefRetTypeExpr(rawRetTy, tmap, normAmap, tpSet, epSet, "return type of " + String(nm)) : (true, nil)))),
+                                (_amb(((retIsRef != nil && (xanTypeExprP(retSpec, tmap, tpSet, epSet, true)) != nil) ? (nil, "Ambiguous return spec in " + String(nm) + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)") : (true, nil))))(retTy((hasRet != nil ? xanResolveDefRetTypeExpr(rawRetTy, tmap, normAmap, tpSet, epSet, "return type of " + String(nm)) : (true, nil)))),
                                 ({
                                     let rest1 = (hasRet != nil ? cddr(rest0) : rest0)
                                     let hasCap = (pairp(rest1) && xanCapFormP(rest1.0) != nil && pairp(rest1.1))
@@ -2949,7 +2949,7 @@ func xanPatTopCtorCovered(_ pat: Any?, _ vmap: Any?) -> Any? {
         xanProperListP(pat) != nil &&
         symbolp(pat.0) &&
         (vmap.index(forKey: pat.0) != nil)) {
-        if xanAllIrrefPatsP(pat.1, vmap) != nil {
+        if (xanAllIrrefPatsP(pat.1, vmap)) != nil {
             return pat.0
         } else {
             return nil
@@ -2964,7 +2964,7 @@ func xanAllIrrefPatsP(_ ps: Any?, _ vmap: Any?) -> Any? {
     if ps == nil {
         return true
     } else {
-        return (xanPatIrrefutableP(ps.0, vmap) != nil && xanAllIrrefPatsP(ps.1, vmap) != nil)
+        return ((xanPatIrrefutableP(ps.0, vmap)) != nil && (xanAllIrrefPatsP(ps.1, vmap)) != nil)
     }
 }
 
@@ -3135,7 +3135,7 @@ func xanUnguardedPats(_ items: Any?, _ acc: Any?) -> Any? {
 func xanPatListExhaustiveP(_ pats: Any?, _ dmap: Any?, _ vmap: Any?, _ depth: Any?) -> Any? {
     if (depth > 12 || pats == nil) {
         return nil
-    } else if xanAnyIrrefInPatsP(pats, vmap, depth == 0) != nil {
+    } else if (xanAnyIrrefInPatsP(pats, vmap, depth == 0)) != nil {
         return true
     } else {
         let dname = xanFirstAdtInPats(pats, vmap)
@@ -3153,7 +3153,7 @@ func xanAnyIrrefInPatsP(_ pats: Any?, _ vmap: Any?, _ allowTWild: Any?) -> Any? 
         return nil
     } else {
         let p = pats.0
-        if (xanPatIrrefutableP(p, vmap) != nil || (allowTWild != nil && p == true)) {
+        if ((xanPatIrrefutableP(p, vmap)) != nil || (allowTWild != nil && p == true)) {
             return true
         } else {
             return xanAnyIrrefInPatsP(pats.1, vmap, allowTWild)
@@ -3203,7 +3203,7 @@ func xanSpecRowsCtor(_ vn: Any?, _ nf: Any?, _ rows: Any?, _ vmap: Any?, _ acc: 
             return xanSpecRowsCtor(vn, nf, rows.1, vmap, (rest, acc))
         } else if (pairp(p0) && p0.0 == vn && xanProperListLen(p0.1) == nf) {
             return xanSpecRowsCtor(vn, nf, rows.1, vmap, (xanAppendFast(p0.1, rest), acc))
-        } else if xanPatIrrefutableP(p0, vmap) != nil {
+        } else if (xanPatIrrefutableP(p0, vmap)) != nil {
             return xanSpecRowsCtor(vn, nf, rows.1, vmap, (xanAppendFast(xanRepeatKind(nf, "_", nil), rest), acc))
         } else {
             return xanSpecRowsCtor(vn, nf, rows.1, vmap, acc)
@@ -3217,7 +3217,7 @@ func xanFilterIrrefCol0(_ rows: Any?, _ vmap: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let row = rows.0
-        if xanPatIrrefutableP(row.0, vmap) != nil {
+        if (xanPatIrrefutableP(row.0, vmap)) != nil {
             return xanFilterIrrefCol0(rows.1, vmap, (row.1, acc))
         } else {
             return xanFilterIrrefCol0(rows.1, vmap, acc)
@@ -3234,7 +3234,7 @@ func xanAllVariantsRowsCovP(_ vlist: Any?, _ rows: Any?, _ dmap: Any?, _ vmap: A
         let vn = v.0
         let nf = xanProperListLen(v.1)
         let srows = xanSpecRowsCtor(vn, nf, rows, vmap, nil)
-        if xanSubpatRowsExhaustiveP(srows, dmap, vmap, depth + 1) != nil {
+        if (xanSubpatRowsExhaustiveP(srows, dmap, vmap, depth + 1)) != nil {
             return xanAllVariantsRowsCovP(vlist.1, rows, dmap, vmap, depth)
         } else {
             return nil
@@ -3250,7 +3250,7 @@ func xanSubpatRowsExhaustiveP(_ rows: Any?, _ dmap: Any?, _ vmap: Any?, _ depth:
         return true
     } else if rows.0.1 == nil {
         return xanPatListExhaustiveP(xanMapCar(rows, nil), dmap, vmap, depth + 1)
-    } else if xanAnyAllIrrefRowP(rows, vmap) != nil {
+    } else if (xanAnyAllIrrefRowP(rows, vmap)) != nil {
         return true
     } else {
         let col0 = xanMapCar(rows, nil)
@@ -3276,7 +3276,7 @@ func xanMapCar(_ xs: Any?, _ acc: Any?) -> Any? {
 func xanAnyAllIrrefRowP(_ rows: Any?, _ vmap: Any?) -> Any? {
     if rows == nil {
         return nil
-    } else if xanAllIrrefPatsP(rows.0, vmap) != nil {
+    } else if (xanAllIrrefPatsP(rows.0, vmap)) != nil {
         return true
     } else {
         return xanAnyAllIrrefRowP(rows.1, vmap)
@@ -3292,7 +3292,7 @@ func xanAllVariantsNestedCovP(_ vlist: Any?, _ pats: Any?, _ dmap: Any?, _ vmap:
         let vn = v.0
         let nf = xanProperListLen(v.1)
         let rows = xanCollectCtorSubpats(vn, nf, pats, nil)
-        if xanSubpatRowsExhaustiveP(rows, dmap, vmap, depth) != nil {
+        if (xanSubpatRowsExhaustiveP(rows, dmap, vmap, depth)) != nil {
             return xanAllVariantsNestedCovP(vlist.1, pats, dmap, vmap, depth)
         } else {
             return nil
@@ -3327,8 +3327,8 @@ func xanCheckMatchExhaustLoop(_ allItems: Any?, _ items: Any?, _ hasAdt: Any?, _
         let adtCov = (adtTy != nil &&
             !(mixedAdt != nil) &&
             (dmap.index(forKey: adtTy) != nil) &&
-            (xanAllVariantsCovP(dmap[adtTy][1], ungAdts) != nil ||
-                xanPatListExhaustiveP(xanUnguardedPats(allItems, nil), dmap, vmap, 0) != nil))
+            ((xanAllVariantsCovP(dmap[adtTy][1], ungAdts)) != nil ||
+                (xanPatListExhaustiveP(xanUnguardedPats(allItems, nil), dmap, vmap, 0)) != nil))
         let boolCov = (onlyBool != nil && ungBt != nil && ungBf != nil)
         if (sawGuard != nil && !(covWild != nil) && !(adtCov != nil) && !(boolCov != nil)) {
             return (nil, "Match error in " + ctx + ": non-exhaustive match (guarded arm requires unguarded fallback)")
@@ -3356,7 +3356,7 @@ func xanCheckMatchExhaustLoop(_ allItems: Any?, _ items: Any?, _ hasAdt: Any?, _
             let adtDone = (nadt != nil &&
                 !(nmixed != nil) &&
                 (dmap.index(forKey: nadt) != nil) &&
-                xanAllVariantsCovP(dmap[nadt][1], ungAdts) != nil)
+                (xanAllVariantsCovP(dmap[nadt][1], ungAdts)) != nil)
             let nowPrev = (prevCov != nil ||
                 covWild != nil ||
                 adtDone != nil ||
@@ -4089,7 +4089,7 @@ func xanCgClose(_ active: Any?, _ root: Any?, _ seen: Any?) -> Any? {
 /// Skip Gabow DFS when a function's outgoing edges all point to leaf functions with no outgoing edges.
 func xanCgNonterminalEdgeP(_ edges: Any?, _ cg: Any?) -> Any? {
     return (edges != nil &&
-        ((cg.index(forKey: edges.0) != nil) || xanCgNonterminalEdgeP(edges.1, cg) != nil))
+        ((cg.index(forKey: edges.0) != nil) || (xanCgNonterminalEdgeP(edges.1, cg)) != nil))
 }
 
 /// A positive preorder is live only within this scan. Finished vertices
@@ -4107,7 +4107,7 @@ func xanCgScan(_ stack: Any?, _ cg: Any?, _ seen: Any?, _ active: Any?, _ candid
             return xanCgScan(
                 stack.1,
                 cg,
-                seen.merging([fn: (member(fn, cg[fn]) != nil ? "self" : "acyclic")]) { _, new in new },
+                seen.merging([fn: ((member(fn, cg[fn])) != nil ? "self" : "acyclic")]) { _, new in new },
                 active.1,
                 candidates.1,
                 preorder
@@ -4146,7 +4146,7 @@ func xanCgScan(_ stack: Any?, _ cg: Any?, _ seen: Any?, _ active: Any?, _ candid
 
 /// Launch Gabow's path-based SCC scan from one unvisited call-graph root function.
 func xanCgScanRoot(_ fn: Any?, _ outgoing: Any?, _ cg: Any?, _ seen: Any?) -> Any? {
-    if !(xanCgNonterminalEdgeP(outgoing, cg) != nil) {
+    if !((xanCgNonterminalEdgeP(outgoing, cg)) != nil) {
         return seen
     } else {
         let entry = (fn, 1)

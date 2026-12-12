@@ -1044,12 +1044,12 @@ private func xavRunRslotsUbndUnitTests(_ rtA: [Any]) -> Any? {
         xavRsGet(xavRslotsMerge(n0, 0), -16) == "nfx-nil" &&
         xavRsGet(xavRslotsMerge(n19, f19), -168) == "nfx-nil" &&
         xavRsGet(xavRslotsMerge(n39, f39), -328) == "nfx-nil" &&
-        xavAmirRslotsHasGcP(d0, true, true, 1) != nil &&
-        xavAmirRslotsHasGcP(cl0, true, true, 1) != nil &&
-        !(xavAmirRslotsHasGcP(n0, true, true, 1) != nil)) {
+        (xavAmirRslotsHasGcP(d0, true, true, 1)) != nil &&
+        (xavAmirRslotsHasGcP(cl0, true, true, 1)) != nil &&
+        !((xavAmirRslotsHasGcP(n0, true, true, 1)) != nil)) {
         return (nil, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch")
     } else if !(xavRsGet(c0, -16) == "custom" &&
-        xavAmirRslotsHasGcP(c0, true, true, 1) != nil &&
+        (xavAmirRslotsHasGcP(c0, true, true, 1)) != nil &&
         (xavRsGet(xavRslotsMerge(f39, c39), -328)) == nil &&
         (xavRsGet(xavRslotsDropFx(f19), -168)) == nil) {
         return (nil, "rslots unit failed: unknown tag overflow or drop-fx mismatch")
@@ -1099,7 +1099,7 @@ private func xavRunPolNegLoop(_ cases: [Any], _ rtA: [Any], _ rtB: [Any], _ cnt:
         let (ok, msg, _a, _f, _i) = xavVerifyAirFormRt(dump, tbls)
         if ok != nil {
             return (nil, cnt, "V1 policy negative unexpectedly passed: " + nm)
-        } else if !(xavStrContainsP(msg, want) != nil) {
+        } else if !((xavStrContainsP(msg, want)) != nil) {
             return (nil, cnt, "V1 policy negative wrong reason: " + nm + " (want \"" + want + "\", got \"" + msg + "\")")
         } else {
             return xavRunPolNegLoop(cases.1, rtA, rtB, cnt + 1)

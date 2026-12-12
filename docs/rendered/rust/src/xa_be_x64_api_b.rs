@@ -2242,16 +2242,19 @@ fn xa_be_x64_lbl_tail_map(xs: Val, m: Val) -> Val {
 }
 
 /// Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+/// Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 // local
 fn xa_be_x64_r11_dead_wl(cur: Val, wl: Val, lbl_m: Val, defs: Val, seen: Val, budget: i64) -> Val {
     if (budget <= 0) {
         None
-    } else if cur.is_none() {
+    } else if al_eq(cur, sym("done")) {
         if wl.is_none() {
             true
         } else {
             xa_be_x64_r11_dead_wl(head(wl), tail(wl), lbl_m, defs, seen, al_wrap((budget - 1)))
         }
+    } else if cur.is_none() {
+        None
     } else {
         let ins = head(cur);
         let op = head(ins);
@@ -2259,22 +2262,22 @@ fn xa_be_x64_r11_dead_wl(cur: Val, wl: Val, lbl_m: Val, defs: Val, seen: Val, bu
         if (op == 0) {
             let lbl = nth(1, ins);
             if seen.contains_key(lbl) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             } else {
                 xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, map_put(seen, lbl, true), b1)
             }
         } else if (op == 21) {
-            xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+            xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
         } else if ((op == 7) || (op == 8)) {
             let tgt = nth(1, ins);
             if lbl_m.contains_key(tgt) {
                 if seen.contains_key(tgt) {
-                    xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                    xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
                 } else {
                     xa_be_x64_r11_dead_wl(lbl_m.get(tgt), wl, lbl_m, defs, map_put(seen, tgt, true), b1)
                 }
             } else if al_truthy(&(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             } else {
                 None
             }
@@ -2291,7 +2294,7 @@ fn xa_be_x64_r11_dead_wl(cur: Val, wl: Val, lbl_m: Val, defs: Val, seen: Val, bu
             }
         } else if (op == 9) {
             if al_truthy(&(xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs))) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             } else {
                 None
             }
@@ -2307,7 +2310,7 @@ fn xa_be_x64_r11_dead_wl(cur: Val, wl: Val, lbl_m: Val, defs: Val, seen: Val, bu
             if (!((u & 2048) == 0)) {
                 None
             } else if ((a & 2048) == 0) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             } else {
                 xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
             }

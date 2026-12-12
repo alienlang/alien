@@ -3200,6 +3200,7 @@ function xavAmirClobDeadMask(ins, prevIns, c0, spill, rsp, framed, rslots, fpm, 
     (op === 70n) ||
     (op === 80n) ||
     (op === 93n) ||
+    (op === 260n) ||
     al_truthy(xavAmirSetccZextP(ins, prevIns)) ||
     (((op === 24n) || (op === 27n) || (op === 163n)) && al_equal(xavI1(ins), xavI2(ins))))) {
     return (c0 & notw);
@@ -4918,7 +4919,7 @@ function xavAmirCfiSlotEligP(st, base, disp) {
                             al_bool((al_wrap((ea + 8n)) <= -16n)) &&
                             (
                               al_bool(((xavCfmGet(al_at(st, 16n), ea) & 5n) === 0n)) &&
-                              (al_bool((tag === null)) || al_eq(tag, sym("nfx")))
+                              (al_bool((tag === null)) || (al_eq(tag, sym("nfx")) || al_eq(tag, sym("nfx-nil"))))
                             )
                           )
                         );

@@ -172,7 +172,7 @@ pub fn xa_vlu_len_has_uv_in_p(l: Val, uvset: Val) -> Val {
     if uvset.is_none() {
         None
     } else if al_truthy(&(xa_vecn_len_var_p(l))) {
-        (!(xa_sb_has_p((nth(1, l)).to_string(), uvset)).is_none())
+        (!((xa_sb_has_p((nth(1, l)).to_string(), uvset)).is_none()))
     } else if al_truthy(&(xa_vlin_p(l))) {
         xa_vlu_terms_uv_in_p(nth(2, l), uvset)
     } else {
@@ -185,7 +185,7 @@ pub fn xa_vlu_terms_uv_in_p(ts: Val, uvset: Val) -> Val {
     if ts.is_none() {
         None
     } else if (al_truthy(&(xa_vecn_len_var_p(head(head(ts))))) &&
-        (!(xa_sb_has_p((nth(1, head(head(ts)))).to_string(), uvset)).is_none())) {
+        (!((xa_sb_has_p((nth(1, head(head(ts)))).to_string(), uvset)).is_none()))) {
         true
     } else {
         xa_vlu_terms_uv_in_p(tail(ts), uvset)
@@ -737,7 +737,7 @@ pub fn xa_vlu_solve_fix(eqs: Val, subst: Val, facts: Val) -> Val {
 pub fn xa_vlu_any_absorbed_p(fl: Val, absorbed: Val) -> Val {
     if (fl.is_none() || absorbed.is_none()) {
         None
-    } else if (!(xa_sb_has_p(xa_gtyp_uv_key(nth(1, head(head(fl)))), absorbed)).is_none()) {
+    } else if (!((xa_sb_has_p(xa_gtyp_uv_key(nth(1, head(head(fl)))), absorbed)).is_none())) {
         true
     } else {
         xa_vlu_any_absorbed_p(tail(fl), absorbed)
@@ -1298,7 +1298,7 @@ pub fn xa_vlu_le_cont(w: Val, env: Val, state: Val, subst: Val, depth: Val, node
 
 /// Records `vn`'s length-expression value in `env` when `vn` is never assigned via `setq`.
 pub fn xa_vlu_env_bind_len(vn: Val, rhs: Val, evalenv: Val, mset: Val, state: Val, subst: Val, env: Val) -> Val {
-    if (!(xa_sb_has_p(vn, mset)).is_none()) {
+    if (!((xa_sb_has_p(vn, mset)).is_none())) {
         env
     } else {
         let l = xa_vlu_len_expr(rhs, evalenv, state, subst);

@@ -22,7 +22,7 @@ func xacMatchDefmacroAtP(_ s: String, _ i: Int64, _ n: Int64) -> Bool {
         xacAsciiTolower(s[i + 5]) == 99 &&
         xacAsciiTolower(s[i + 6]) == 114 &&
         xacAsciiTolower(s[i + 7]) == 111 &&
-        ((i + 8) == n || xacIsDelim(s[i + 8]) != nil))
+        ((i + 8) == n || (xacIsDelim(s[i + 8])) != nil))
 }
 
 /// Decode a backslash escape character inside a '|...|' escaped Alien symbol.
@@ -226,9 +226,9 @@ private func xacMacroDirState(_ parent: String, _ segs: XacStrlist, _ sticky: Bo
         return dir
     } else {
         let mode = nth(2, st)
-        if !(nth(3, st) != nil) {
+        if !((nth(3, st)) != nil) {
             return "unsafe"
-        } else if ((sticky || segs.1 == nil) && !((mode & 4095) == 448 && xacTryLstat(dir + "/.") != nil)) {
+        } else if ((sticky || segs.1 == nil) && !((mode & 4095) == 448 && (xacTryLstat(dir + "/.")) != nil)) {
             return "unsafe"
         } else if segs.1 == nil {
             return "ready"
@@ -406,8 +406,8 @@ private func xacMacroCompFiles(_ names: XacStrlist, _ acc: XacStrlist) -> XacStr
     } else {
         let name = names.0
         let ok = (Int64(name.count) == 76 &&
-            xacStartsWithP(name, "comp_") != nil &&
-            xacStrEndsWithP(name, ".sha256") != nil &&
+            (xacStartsWithP(name, "comp_")) != nil &&
+            (xacStrEndsWithP(name, ".sha256")) != nil &&
             xacMacroHex64Loop(sub(name, 5, 69), 0))
         return xacMacroCompFiles(names.1, (ok != nil ? (name, acc) : acc))
     }
@@ -441,7 +441,7 @@ private func xacMacroPublishCompSha(_ dir: String, _ cf: String, _ digest: Strin
         let tmp = xacPathJoin(dir, ".tmp." + id + ".sha256")
         _ = xaTry(
             {
-                if (bytesWriteFile(digest, tmp, 384) != nil && sysRename(tmp, cf) != nil) {
+                if ((bytesWriteFile(digest, tmp, 384)) != nil && (sysRename(tmp, cf)) != nil) {
                     let cfs = xacMacroCompFiles(sysReaddir(dir), nil)
                     let n = Int64(cfs.count)
                     if n > 16 {
@@ -569,7 +569,7 @@ private func xacMacroContext(_ opts: XacOpts, _ compiler: String) -> Any {
 
 /// Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 private func xacMacroKey(_ ctx: Any, _ kind: String, _ src: String) -> String {
-    return xacMacroDigest((kind == "prog" ? "alien-macro-cache-v7\n" : "alien-macro-cache-v5\n") + kind + "\n" + ctx.1 + "\n" + src)
+    return xacMacroDigest(((kind == "prog" ? "alien-macro-cache-v7\n" : "alien-macro-cache-v5\n")) + kind + "\n" + ctx.1 + "\n" + src)
 }
 
 /// Give an entry's payload and sidecar the same basename.
@@ -613,9 +613,9 @@ private func xacMacroPruneStems(_ names: XacStrlist, _ acc: XacStrlist) -> XacSt
         let name = names.0
         let n = Int64(name.count)
         let suffix = ({
-            if xacStrEndsWithP(name, ".aln") != nil {
+            if (xacStrEndsWithP(name, ".aln")) != nil {
                 return 4
-            } else if xacStrEndsWithP(name, ".sha256") != nil {
+            } else if (xacStrEndsWithP(name, ".sha256")) != nil {
                 return 7
             } else {
                 return 0
@@ -623,10 +623,10 @@ private func xacMacroPruneStems(_ names: XacStrlist, _ acc: XacStrlist) -> XacSt
         }())
         let stem = sub(name, 0, n - suffix)
         let valid = (suffix > 0 &&
-            ((Int64(stem.count) == 68 && xacStartsWithP(stem, "mod_") != nil) ||
+            ((Int64(stem.count) == 68 && (xacStartsWithP(stem, "mod_")) != nil) ||
                 (Int64(stem.count) == 69 &&
-                    (xacStartsWithP(stem, "skip_") != nil || xacStartsWithP(stem, "prog_") != nil))) &&
-            xacUuidCharsP(stem, Int64(stem.count) - 64, Int64(stem.count)) != nil)
+                    ((xacStartsWithP(stem, "skip_")) != nil || (xacStartsWithP(stem, "prog_")) != nil))) &&
+            (xacUuidCharsP(stem, Int64(stem.count) - 64, Int64(stem.count))) != nil)
         return xacMacroPruneStems(names.1, (valid != nil ? (stem, acc) : acc))
     }
 }
@@ -638,7 +638,7 @@ private func xacMacroPruneLoop(_ dir: String, _ stems: XacStrlist, _ keep: Strin
         return nil
     } else {
         let entry = xacPathJoin(dir, stems.0)
-        let removed = (entry == keep ? 0 : ((sysUnlink(entry + ".aln") != nil ? 1 : 0)) + ((sysUnlink(entry + ".sha256") != nil ? 1 : 0)))
+        let removed = (entry == keep ? 0 : (((sysUnlink(entry + ".aln")) != nil ? 1 : 0)) + (((sysUnlink(entry + ".sha256")) != nil ? 1 : 0)))
         return xacMacroPruneLoop(dir, stems.1, keep, excess - removed)
     }
 }
@@ -652,9 +652,9 @@ private func xacMacroPruneTemps(_ dir: String, _ names: XacStrlist, _ cutoff: In
         let name = names.0
         let n = Int64(name.count)
         let end = ({
-            if xacStrEndsWithP(name, ".aln") != nil {
+            if (xacStrEndsWithP(name, ".aln")) != nil {
                 return n - 4
-            } else if xacStrEndsWithP(name, ".sha256") != nil {
+            } else if (xacStrEndsWithP(name, ".sha256")) != nil {
                 return n - 7
             } else {
                 return 0
@@ -662,8 +662,8 @@ private func xacMacroPruneTemps(_ dir: String, _ names: XacStrlist, _ cutoff: In
         }())
         if (end >= 41 &&
             end <= 69 &&
-            xacStartsWithP(name, ".tmp.") != nil &&
-            xacUuidCharsP(name, 5, end) != nil) {
+            (xacStartsWithP(name, ".tmp.")) != nil &&
+            (xacUuidCharsP(name, 5, end)) != nil) {
             let path = xacPathJoin(dir, name)
             let st = xacTryLstat(path)
             if (xacStatRegularP(st) != nil && nth(1, st) < cutoff) {
@@ -685,10 +685,10 @@ private func xacMacroPublish(_ ctx: Any, _ entry: String, _ body: String) -> Any
         let p = tmp + ".aln"
         _ = xaTry(
             {
-                if (bytesWriteFile(xacMacroDigest(body), s, 384) != nil &&
-                    bytesWriteFile(body, p, 384) != nil &&
-                    sysRename(s, entry + ".sha256") != nil &&
-                    sysRename(p, entry + ".aln") != nil) {
+                if ((bytesWriteFile(xacMacroDigest(body), s, 384)) != nil &&
+                    (bytesWriteFile(body, p, 384)) != nil &&
+                    (sysRename(s, entry + ".sha256")) != nil &&
+                    (sysRename(p, entry + ".aln")) != nil) {
                     let names = sysReaddir(dir)
                     let published = xacTryLstat(entry + ".aln")
                     let stems = xacMacroPruneStems(names, nil)
@@ -1002,7 +1002,7 @@ private func xacMacroProgram(_ runner: Any, _ ctx: Any, _ path: String, _ src: S
                     return xacMacroRunSnapshot(runner, "xa-expand-program-source-cacheable", src)
                 }
             }())
-            if (nth(0, r) == 0 && !(stringEqAt(nth(1, r), 0, ";; xa-nocache:") != nil)) {
+            if (nth(0, r) == 0 && !((stringEqAt(nth(1, r), 0, ";; xa-nocache:")) != nil)) {
                 xacMacroPublish(ctx, entry, nth(1, r))
                 return r
             } else {
@@ -1193,11 +1193,11 @@ func xacValidateExpandOut(_ opts: XacOpts, _ outP: Any, _ compiler: String) -> A
         let shit = xacPathSymlinkHit(outP)
         if shit != nil {
             return "Security error: refusing symlinked --out path: " + shit
-        } else if xacBuildOutputAliasP(opts, outP, compiler) != nil {
+        } else if (xacBuildOutputAliasP(opts, outP, compiler)) != nil {
             return "output aliases a compiler input"
         } else if ({
             let st = xacTryStat(outP)
-            return (st != nil && nth(3, st) != nil)
+            return (st != nil && (nth(3, st)) != nil)
         }()) != nil {
             return "--out path is a directory: " + outP
         } else {
@@ -1274,7 +1274,7 @@ func xacDoExpandMacros(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64
                                 return xacErrOpts(
                                     opts,
                                     "expand-macros",
-                                    "cannot write --out file " + outP + ": " + (stringp(wres[1]) ? wres[1] : formatSexp(wres[1])),
+                                    "cannot write --out file " + outP + ": " + ((stringp(wres[1]) ? wres[1] : formatSexp(wres[1]))),
                                     1,
                                     t0
                                 )
@@ -1345,7 +1345,7 @@ func xacEmitAirConflictErr(_ opts: XacOpts) -> Any {
         if badk == nil {
             return nil
         } else {
-            return (opts["emit-air-l"] != nil ? "--emit-air-l" : "--emit-air") + " cannot be combined with " + xacFlagForKey(opts, badk)
+            return ((opts["emit-air-l"] != nil ? "--emit-air-l" : "--emit-air")) + " cannot be combined with " + xacFlagForKey(opts, badk)
         }
     }
 }
@@ -1353,7 +1353,7 @@ func xacEmitAirConflictErr(_ opts: XacOpts) -> Any {
 /// Serialize caps, shake, and O2 options into the S-expression arg list for AIR text emission.
 func xacEmitAirArgsStr(_ opts: XacOpts) -> String {
     let capsStr = opts["caps", default: "all"]
-    return "(" + xacLispStr(capsStr) + " " + (opts["shake"] != nil ? "t " : "nil ") + (opts["o2"] != nil ? "t)" : "nil)")
+    return "(" + xacLispStr(capsStr) + " " + ((opts["shake"] != nil ? "t " : "nil ")) + ((opts["o2"] != nil ? "t)" : "nil)"))
 }
 
 /// Handle --emit-air and --emit-air-l: bundle imports, invoke the compiler's AIR text emitter, and write stdout or --out.
@@ -1425,7 +1425,7 @@ func xacDoEmitAir(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
                                 return xacErrOpts(
                                     opts,
                                     stage,
-                                    "cannot write --out file " + outP + ": " + (stringp(wres[1]) ? wres[1] : formatSexp(wres[1])),
+                                    "cannot write --out file " + outP + ": " + ((stringp(wres[1]) ? wres[1] : formatSexp(wres[1]))),
                                     1,
                                     t0
                                 )
@@ -1677,7 +1677,7 @@ func xacProcEnvFindLoop(_ buf: String, _ pos: Int64, _ n: Int64, _ name: String,
         let nul = bytesFindByte(buf, pos, 0)
         let end = (nul < 0 ? n : nul)
         let elen = end - pos
-        if (elen > nlen && buf[pos + nlen] == 61 && xacMatchAtLoop(buf, pos, name, 0, nlen) != nil) {
+        if (elen > nlen && buf[pos + nlen] == 61 && (xacMatchAtLoop(buf, pos, name, 0, nlen)) != nil) {
             return (true, sub(buf, pos + (nlen + 1), end))
         } else {
             return xacProcEnvFindLoop(buf, end + 1, n, name, nlen)
@@ -2198,7 +2198,7 @@ func xacMcResolveDirChecked(_ opts: XacOpts) -> XacTagged<Any> {
     } else {
         let optV = opts["mod-cache"]
         if (stringp(optV) && Int64(optV.count) > 0) {
-            if !((xacMcCleanSegs(xacSplitPathSegs(optV), nil)).0 != nil) {
+            if !(((xacMcCleanSegs(xacSplitPathSegs(optV), nil)).0) != nil) {
                 return ("err", "unsafe --mod-cache directory: " + optV + " (--mod-cache path must not contain '..')")
             } else {
                 let norm = (xacMacroCacheDacP() ? xacMcNormAbs(optV) : nil)
@@ -2334,16 +2334,16 @@ private func xacMcPruneFiles(_ names: XacStrlist, _ acc: XacStrlist) -> XacStrli
         let nm = names.0
         let n = Int64(nm.count)
         let ok = ((n == 72 &&
-                xacStartsWithP(nm, "mod_") != nil &&
-                xacStrEndsWithP(nm, ".mc1") != nil &&
+                (xacStartsWithP(nm, "mod_")) != nil &&
+                (xacStrEndsWithP(nm, ".mc1")) != nil &&
                 xacMacroHex64Loop(sub(nm, 4, 68), 0)) ||
             (n == 71 &&
-                xacStartsWithP(nm, "pf_") != nil &&
-                xacStrEndsWithP(nm, ".mc2") != nil &&
+                (xacStartsWithP(nm, "pf_")) != nil &&
+                (xacStrEndsWithP(nm, ".mc2")) != nil &&
                 xacMacroHex64Loop(sub(nm, 3, 67), 0)) ||
             (n == 72 &&
-                xacStartsWithP(nm, "art_") != nil &&
-                xacStrEndsWithP(nm, ".mc3") != nil &&
+                (xacStartsWithP(nm, "art_")) != nil &&
+                (xacStrEndsWithP(nm, ".mc3")) != nil &&
                 xacMacroHex64Loop(sub(nm, 4, 68), 0)))
         return xacMcPruneFiles(names.1, (ok != nil ? (nm, acc) : acc))
     }
@@ -2462,7 +2462,7 @@ private func xacMcWriteMeta(_ dir: String, _ path: String, _ key: String, _ inli
         let csum = xacMacroDigest("ALNMC1-SUM\n" + key + "\n" + payload)
         let body = "ALNMC1\n" + csum + "\n" + payload
         let tmp = xacPathJoin(dir, ".tmp." + id + ".mc1")
-        let wr = xaTry({ (bytesWriteFile(body, tmp, 384) != nil && sysRename(tmp, path) != nil) })
+        let wr = xaTry({ ((bytesWriteFile(body, tmp, 384)) != nil && (sysRename(tmp, path)) != nil) })
         if (wr[0] == "ok" && wr[1] != nil) {
             return xacMcPruneDir(dir, path)
         } else {
@@ -2580,7 +2580,7 @@ private func xacResolveDfsPrepped(_ stack: [Any], _ visiting: XacStrset, _ activ
                                 let imps = info[1]
                                 if !(inlines.index(forKey: mname) != nil) {
                                     return (nil, "Module error: file " + mpath + " must declare (module " + mname + " ...)")
-                                } else if xacStrListContainsP(imps, mname) != nil {
+                                } else if (xacStrListContainsP(imps, mname)) != nil {
                                     return (nil, "Module error: circular import detected: " + mname + " -> " + mname)
                                 } else {
                                     let extImps = xacFilterExtImportsLoop(imps, inlines, nil)
@@ -2634,8 +2634,8 @@ func xacModuleOutputAliasLoop(_ output: Any?, _ outSt: Any?, _ modules: Any?) ->
     if modules == nil {
         return nil
     } else {
-        return (xacOutputAliasStP(output, outSt, modules.0.0) != nil ||
-            xacModuleOutputAliasLoop(output, outSt, modules.1) != nil)
+        return ((xacOutputAliasStP(output, outSt, modules.0.0)) != nil ||
+            (xacModuleOutputAliasLoop(output, outSt, modules.1)) != nil)
     }
 }
 
@@ -2772,7 +2772,7 @@ private func xacMacroHdrName(_ hdr: Any) -> Any {
 
 /// Record a lowercased ambient top-level name unless it is missing or collides with reserved `__mg_` gensyms.
 private func xacMacroAddName(_ nm: Any, _ names: XacStrset) -> Any {
-    if (stringp(nm) && Int64(nm.count) > 0 && !(xacStartsWithP(nm, "__mg_") != nil)) {
+    if (stringp(nm) && Int64(nm.count) > 0 && !((xacStartsWithP(nm, "__mg_")) != nil)) {
         return names.merging([nm: true]) { _, new in new }
     } else {
         return nil
@@ -3334,7 +3334,7 @@ private func xacMacModDefSet(_ body: Any, _ defs: XacStrset, _ typs: XacStrset) 
             } else if (hn == "struct" || hn == "defstruct") {
                 let sn = xacMacroHdrName(cadr(f))
                 let d1 = (sn != nil ? ((defs.merging([sn: true]) { _, new in new }).merging(["make-" + sn: true]) { _, new in new }).merging([sn + "-p": true]) { _, new in new } : defs)
-                let d2 = (sn != nil ? (xacMacroAddStructFields(sn, cddr(f), d1) != nil || d1 != nil) : d1)
+                let d2 = (sn != nil ? ((xacMacroAddStructFields(sn, cddr(f), d1)) != nil || d1 != nil) : d1)
                 return xacMacModDefSet(body.1, d2, (sn != nil ? typs.merging([sn: true]) { _, new in new } : typs))
             } else if hn == "data" {
                 let dn = xacMacroHdrName(cadr(f))
@@ -3345,7 +3345,7 @@ private func xacMacModDefSet(_ body: Any, _ defs: XacStrset, _ typs: XacStrset) 
             } else if hn == "trait" {
                 let tn = xacMacroHdrName(cadr(f))
                 let d1 = (tn != nil ? defs.merging([tn: true]) { _, new in new } : defs)
-                let d2 = (tn != nil ? (xacMacroAddTraitMethods(cddr(f), d1) != nil || d1 != nil) : d1)
+                let d2 = (tn != nil ? ((xacMacroAddTraitMethods(cddr(f), d1)) != nil || d1 != nil) : d1)
                 return xacMacModDefSet(body.1, d2, typs)
             } else {
                 return xacMacModDefSet(body.1, defs, typs)
@@ -3507,7 +3507,7 @@ private func xacMacIndexTarget(_ body: Any, _ depExps: [String: XacStrset], _ ma
             } else if (hn == "struct" || hn == "defstruct") {
                 let sn = xacMacroHdrName(cadr(f))
                 let d1 = (sn != nil ? ((defs.merging([sn: true]) { _, new in new }).merging(["make-" + sn: true]) { _, new in new }).merging([sn + "-p": true]) { _, new in new } : defs)
-                let d2 = (sn != nil ? (xacMacroAddStructFields(sn, cddr(f), d1) != nil || d1 != nil) : d1)
+                let d2 = (sn != nil ? ((xacMacroAddStructFields(sn, cddr(f), d1)) != nil || d1 != nil) : d1)
                 let v1 = ({
                     if sn != nil {
                         return xacMacPutStructVmap(
@@ -3547,7 +3547,7 @@ private func xacMacIndexTarget(_ body: Any, _ depExps: [String: XacStrset], _ ma
             } else if hn == "trait" {
                 let tn = xacMacroHdrName(cadr(f))
                 let d1 = (tn != nil ? defs.merging([tn: true]) { _, new in new } : defs)
-                let d2 = (tn != nil ? (xacMacroAddTraitMethods(cddr(f), d1) != nil || d1 != nil) : d1)
+                let d2 = (tn != nil ? ((xacMacroAddTraitMethods(cddr(f), d1)) != nil || d1 != nil) : d1)
                 return xacMacIndexTarget(body.1, depExps, macs, mset, d2, vmap, tmap)
             } else {
                 return xacMacIndexTarget(body.1, depExps, macs, mset, defs, vmap, tmap)
@@ -3600,7 +3600,7 @@ private func xacMacAnyMultiWaveP(_ macs: [Any], _ mset: XacStrset) -> Bool {
             let mlex = xacMacBindPs(ps, [:])
             let esyms = xacMacScanEvalSyms(xacMacPushLex(body, mlex, nil), nil)
             let allS = xacMacAllSyms([body], nil)
-            if (xacMacAnyInSetP(esyms, mset) || xacStrListContainsP(allS, "defmacro") != nil) {
+            if (xacMacAnyInSetP(esyms, mset) || (xacStrListContainsP(allS, "defmacro")) != nil) {
                 return true
             } else {
                 return xacMacAnyMultiWaveP(macs.1, mset)
@@ -3853,7 +3853,7 @@ private func xacMacroDepsLoop(_ pending: [Any], _ cleanDeps: [String: Any], _ co
             return ("conflict", nil)
         } else if (cleanDeps.index(forKey: item) != nil) {
             let dep = cleanDeps[item]
-            let dm = (needExps ? (dep[2] != nil || xacMacPartMeta(dep[0].1, dep[3], ambTyps) != nil) : nil)
+            let dm = (needExps ? (dep[2] != nil || (xacMacPartMeta(dep[0].1, dep[3], ambTyps)) != nil) : nil)
             if (needExps && (dm == nil || dm[1] != nil)) {
                 return ("conflict", nil)
             } else {

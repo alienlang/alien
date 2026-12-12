@@ -54,7 +54,7 @@ private fun xarT15TestHasList(hay: String, needles: Any?): Boolean {
         needles == null -> {
             return true
         }
-        xarStrContainsP(hay, needles.first) != null -> {
+        (xarStrContainsP(hay, needles.first)) != null -> {
             return xarT15TestHasList(hay, needles.second)
         }
         else -> {
@@ -65,7 +65,7 @@ private fun xarT15TestHasList(hay: String, needles: Any?): Boolean {
 
 // Confirm that internal Wave-T15 resolution markers never leak into target code.
 private fun xarT15TestNoMarkersP(out: String): Boolean {
-    return (out.length > 0L && xarStMHasNone(out, "__xar_t15_call", "__xar_t15_generic") != null)
+    return (out.length > 0L && (xarStMHasNone(out, "__xar_t15_call", "__xar_t15_generic")) != null)
 }
 
 // Type-check rendered TypeScript with `tsc --noEmit --strict` when installed, else emit `[SKIP]`.
@@ -242,26 +242,26 @@ private fun xarT15TestConvTextOk(py: String, js: String, ts: String, rs: String,
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(py, "Protocol", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != null &&
-        xarHasAll(js, "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != null &&
-        xarHasAll(ts, "interface Convert", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool") != null &&
-        xarHasAll(
+        (xarHasAll(py, "Protocol", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != null &&
+        (xarHasAll(js, "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != null &&
+        (xarHasAll(ts, "interface Convert", "Convert_i64_str", "Convert_i64_f64", "Convert_i64_bool")) != null &&
+        (xarHasAll(
             rs,
             "pub trait Convert",
             "impl Convert<String> for i64",
             "impl Convert<f64> for i64",
             "impl Convert<bool> for i64"
-        ) != null &&
-        xarHasAll(go, "type Convert[", "interface") != null &&
-        xarHasAll(erl, "convert_i64_str", "convert_i64_f64", "convert_i64_bool") != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(go, "type Convert[", "interface")) != null &&
+        (xarHasAll(erl, "convert_i64_str", "convert_i64_f64", "convert_i64_bool")) != null &&
+        (xarHasAll(
             cpp,
             "struct Convert",
             "template <>",
             "Convert<int64_t, std::string>",
             "Convert<int64_t, double>",
             "Convert<int64_t, bool>"
-        ) != null)
+        )) != null)
 }
 
 // Build the Rust main driver exercising all Convert impls and return-only call sites.
@@ -380,20 +380,20 @@ private fun xarT15TestSeqTextOk(py: String, js: String, ts: String, rs: String, 
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(py, "Seq", "Elem", "Seq_str", "Seq_i64") != null &&
-        xarHasAll(js, "Seq_str", "Seq_i64") != null &&
-        xarHasAll(ts, "interface Seq", "Seq_str", "Seq_i64") != null &&
-        xarHasAll(
+        (xarHasAll(py, "Seq", "Elem", "Seq_str", "Seq_i64")) != null &&
+        (xarHasAll(js, "Seq_str", "Seq_i64")) != null &&
+        (xarHasAll(ts, "interface Seq", "Seq_str", "Seq_i64")) != null &&
+        (xarHasAll(
             rs,
             "pub trait Seq",
             "type Elem;",
             "type Elem = i64;",
             "type Elem = String;",
             "<C as Seq>::Elem"
-        ) != null &&
-        xarHasAll(go, "type Seq[", "interface") != null &&
-        xarHasAll(erl, "seq_head_str", "seq_head_i64", "Elem") != null &&
-        xarHasAll(cpp, "struct Seq", "using Elem = int64_t;", "using Elem = std::string;") != null)
+        )) != null &&
+        (xarHasAll(go, "type Seq[", "interface")) != null &&
+        (xarHasAll(erl, "seq_head_str", "seq_head_i64", "Elem")) != null &&
+        (xarHasAll(cpp, "struct Seq", "using Elem = int64_t;", "using Elem = std::string;")) != null)
 }
 
 // Self-test: associated types Seq/Elem and :where constraints across all 10 targets with live execution.
@@ -606,25 +606,25 @@ private fun xarT15TestRecTextOk(py: String, js: String, ts: String, rs: String, 
         xarT15TestNoMarkersP(go) &&
         xarT15TestNoMarkersP(erl) &&
         xarT15TestNoMarkersP(cpp) &&
-        xarHasAll(
+        (xarHasAll(
             py,
             "Annotated[dict[_AlSym, Any], \"record :host",
             ":timeout",
             "Annotated[dict[Any, Any], \"record :host",
             "open",
             "@unique"
-        ) != null &&
-        xarHasAll(js, "Map<symbol, *>", "@unique") != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(js, "Map<symbol, *>", "@unique")) != null &&
+        (xarHasAll(
             ts,
             "AlRecord<{ \":host\": string; \":note\"?: string | null; \":port\": bigint; \":timeout\"?: bigint | null; \":tls\": boolean | null }>",
             "ReadonlyMap<unknown, unknown>",
             "/** @unique */"
-        ) != null &&
-        xarHasAll(rs, "HashMap<Val, Val> /* record {:host: String", "/* record {:host: String} open */") != null &&
-        xarHasAll(go, "map[any]any /* record {:host string", "/* record {:host string} open */") != null &&
-        xarHasAll(erl, "#{':host' := string()", "':timeout' => integer()", "_ => term()") != null &&
-        xarHasAll(cpp, "AlMap /* record {:host: std::string", "/* record {:host: std::string} open */") != null)
+        )) != null &&
+        (xarHasAll(rs, "HashMap<Val, Val> /* record {:host: String", "/* record {:host: String} open */")) != null &&
+        (xarHasAll(go, "map[any]any /* record {:host string", "/* record {:host string} open */")) != null &&
+        (xarHasAll(erl, "#{':host' := string()", "':timeout' => integer()", "_ => term()")) != null &&
+        (xarHasAll(cpp, "AlMap /* record {:host: std::string", "/* record {:host: std::string} open */")) != null)
 }
 
 // Build the Rust driver exercising closed, open (with numeric key), row-polymorphic, and unique records.
@@ -755,7 +755,7 @@ private fun xarT15TestDiagRaisesAll(src: String, langs: Any?, needle: String): B
         return true
     } else {
         val (ok, msg) = xarT15TestTryRender(src, langs.first)
-        if (!(ok != null) && xarStrContainsP(msg, needle) != null) {
+        if (!(ok != null) && (xarStrContainsP(msg, needle)) != null) {
             return xarT15TestDiagRaisesAll(src, langs.second, needle)
         } else {
             return null
@@ -826,16 +826,16 @@ private fun xarT15TestRecordCalls(): Boolean {
     val rowSrc = "(def (with-host r) ((cfg (record (:host str) &open r)) (h str))\n" + "  -> (record (:host str) &open r) (put cfg ':host h))\n" + "(def use-host () (get (with-host (map ':host \"a\" ':port 1) \"b\") ':port))\n"
     val langs = listOf("py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin", "compact-ast")
     val check = { src -> xarAllP(langs, { lang -> xarT15TestNoMarkersP(xarT15TestRender(src, lang)) }) }
-    return (xarStReport(
+    return ((xarStReport(
             "t15-record-refinement-call",
             check(portSrc),
             "refinement binder shares its alias name"
-        ) != null &&
-        xarStReport(
+        )) != null &&
+        (xarStReport(
             "t15-record-row-call",
             check(rowSrc),
             "row-polymorphic record call across all 10 targets"
-        ) != null)
+        )) != null)
 }
 
 // Check that C++ aliases and flattened witness names get an explicit collision diagnostic.

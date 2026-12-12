@@ -575,7 +575,7 @@ object AcrHttpPool {
             val pr1 = pruneIdleList(o.idle, now, null, 0L)
             val pr2 = pruneH2Slots(o.h2Slots, now, idleNs, null, 0L)
             val ticket = freshTicketOrEmpty(o.ticket)
-            val o1 = (o.copy(idle = pr1.first)).copy(h2Slots = pr2.first).copy(ticket = ticket)
+            val o1 = ((o.copy(idle = pr1.first)).copy(h2Slots = pr2.first)).copy(ticket = ticket)
             val ev = pr1.second + pr2.second
             val empty = (pr1.first == null && pr2.first == null && ticket == "" && originQuiescentP(o1))
             val origins = st.origins
@@ -726,7 +726,7 @@ object AcrHttpPool {
             failWaiters(o.waiters, "pool closed")
             failWaiters(o.h2Waiters, "pool closed")
             val remH2 = drainH2SlotsOnClose(o.h2Slots, null)
-            val o1 = (o.copy(idle = null)).copy(waiters = null).copy(h2Slots = remH2).copy(h2Waiters = null)
+            val o1 = (((o.copy(idle = null)).copy(waiters = null)).copy(h2Slots = remH2)).copy(h2Waiters = null)
             return beginCloseOrigins((origins + (k to o1)), ks.second)
         }
     }
@@ -833,7 +833,7 @@ object AcrHttpPool {
     private fun grantH1(st: PoolSt, origin: String, holder: Any? /* pid<PoolReply> */, tok: Long, c: IdleConn?, ticket: String): Pair<PoolSt, Boolean> {
         val next = trackLease(st, holder, tok, PoolLease.Leaseh1(origin, if (c == null) null else idleHandle(c)))
         val ok = (__acr_rt_pid_alive(holder) &&
-            run {
+            (run {
                 when (c) {
                     is IdleConn.Idletcp -> {
                         val fd = c.fd
@@ -847,7 +847,7 @@ object AcrHttpPool {
                         safeSend(holder, PoolReply.Checkoutfresh(tok, ticket))
                     }
                 }
-            } != null)
+            }) != null)
         return Pair(next, ok)
     }
 
@@ -929,7 +929,7 @@ object AcrHttpPool {
                 slot != null -> {
                     if (safeSend(replyTo, PoolReply.Checkouth2use(tok, slot.id, slot.client, true))) {
                         return trackLease(
-                            (st0.copy(origins = (st0.origins + (origin to o.copy(h2Slots = acq.second))))).copy(reuses = st0.reuses + 1L).copy(h2StreamsMuxed = st0.h2StreamsMuxed + 1L),
+                            ((st0.copy(origins = (st0.origins + (origin to o.copy(h2Slots = acq.second))))).copy(reuses = st0.reuses + 1L)).copy(h2StreamsMuxed = st0.h2StreamsMuxed + 1L),
                             replyTo,
                             tok,
                             PoolLease.Leaseh2stream(origin, slot.id)
@@ -1067,7 +1067,7 @@ object AcrHttpPool {
         } else {
             val o0 = st0.origins.getOrDefault(origin, emptyOrigin())
             val o1 = if (ticket.length > 0L) o0.copy(ticket = ticket) else o0
-            val st1 = (st0.copy(origins = (st0.origins + (origin to o1)))).copy(connects = if (connected) st0.connects + 1L else st0.connects).copy(staleRetries = if (staleRetry) st0.staleRetries + 1L else st0.staleRetries).copy(pskResumptions = if (resumed) st0.pskResumptions + 1L else st0.pskResumptions)
+            val st1 = (((st0.copy(origins = (st0.origins + (origin to o1)))).copy(connects = if (connected) st0.connects + 1L else st0.connects)).copy(staleRetries = if (staleRetry) st0.staleRetries + 1L else st0.staleRetries)).copy(pskResumptions = if (resumed) st0.pskResumptions + 1L else st0.pskResumptions)
             when (lease) {
                 is PoolLease.Leaseh1 -> {
                     val fd = lease.handle
@@ -1145,7 +1145,7 @@ object AcrHttpPool {
                     safeSend(replyTo, PoolReply.Checkouth2use(regTok, sid, client, null)))
                 val slot = H2Slot(sid, client, if (delivered != null) 1L else 0L, now, null)
                 val o2 = o1.copy(h2Slots = Pair(slot, o1.h2Slots))
-                val stBase = (st0.copy(nextH2Id = sid + 1L)).copy(connects = st0.connects + 1L).copy(pskResumptions = if (resumed) st0.pskResumptions + 1L else st0.pskResumptions).copy(h2ConnsOpened = st0.h2ConnsOpened + 1L)
+                val stBase = (((st0.copy(nextH2Id = sid + 1L)).copy(connects = st0.connects + 1L)).copy(pskResumptions = if (resumed) st0.pskResumptions + 1L else st0.pskResumptions)).copy(h2ConnsOpened = st0.h2ConnsOpened + 1L)
                 val st1 = run {
                     if (delivered != null) {
                         trackLease(
@@ -1183,7 +1183,7 @@ object AcrHttpPool {
                     if (dr != null && inf == 0L) {
                         return Pair(s.client, append(reverse(acc), slots.second))
                     } else {
-                        val s1 = (s.copy(inFlight = inf)).copy(lastUsedNs = now).copy(draining = dr)
+                        val s1 = ((s.copy(inFlight = inf)).copy(lastUsedNs = now)).copy(draining = dr)
                         return Pair(null, append(reverse(acc), Pair(s1, slots.second)))
                     }
                 }
@@ -1289,7 +1289,7 @@ object AcrHttpPool {
         val mon = st.monitored
         val mon1 = if (mon.containsKey(who)) (mon - who) else mon
         val origins1 = purgeWaitersAll(st.origins, mapKeys(st.origins), who)
-        val st0 = (st.copy(leases = if (hm == null) ls else (ls - who))).copy(origins = origins1).copy(monitored = mon1)
+        val st0 = ((st.copy(leases = if (hm == null) ls else (ls - who))).copy(origins = origins1)).copy(monitored = mon1)
         if (hm == null) {
             return st0
         } else {
@@ -1301,7 +1301,7 @@ object AcrHttpPool {
     // !caps: (!io !actors !try)
     private fun coordBeginClose(st: PoolSt, replyTo: Any? /* pid<PoolReply> */, tok: Long): PoolSt {
         val origins1 = beginCloseOrigins(st.origins, mapKeys(st.origins))
-        val st1 = (st.copy(origins = origins1)).copy(closing = true).copy(closeWaiters = Pair(Pair(replyTo, tok), st.closeWaiters))
+        val st1 = ((st.copy(origins = origins1)).copy(closing = true)).copy(closeWaiters = Pair(Pair(replyTo, tok), st.closeWaiters))
         return st1
     }
 
@@ -1465,7 +1465,7 @@ object AcrHttpPool {
             val body = sub(ticket, 32L, ticket.length)
             val d0 = if (now0 < 0L) null else Psk.tlsPskDecodeClientTicket(body, now0)
             val d1 = if (d0 == null && now0 >= 0L) Psk.tlsPskDecodeClientTicket(body, now0 + 1L) else d0
-            if (d1 != null && Psk.tlsPskClientFreshP(d1, if (d0 == null) now0 + 1L else now0) != null) {
+            if (d1 != null && (Psk.tlsPskClientFreshP(d1, if (d0 == null) now0 + 1L else now0)) != null) {
                 return ticket
             } else {
                 return ""
@@ -2187,7 +2187,7 @@ object AcrHttpPool {
         val tmo = clampPos(timeoutMs, pool.opts.requestTimeoutMs, 1L, 86400000L)
         val deadlineNs = Net.acrMonotonicNs() + (tmo * 1000000L)
         when {
-            !(Hp.httpTokenRangeP(method, 0L, method.length) != null &&
+            !((Hp.httpTokenRangeP(method, 0L, method.length)) != null &&
                 Hp.wireAtomP(reqPath) != null &&
                 Hp.wireAtomP(host) != null &&
                 port > 0L) -> {
@@ -2828,7 +2828,7 @@ object AcrHttpPool {
             !(scheme == "http" || scheme == "https") -> {
                 return Res.err(HttpPoolErr.Poolerrinvalid("ERR_POOL_SCHEME"))
             }
-            !(Hp.httpTokenRangeP(method, 0L, method.length) != null &&
+            !((Hp.httpTokenRangeP(method, 0L, method.length)) != null &&
                 !(method == "CONNECT") &&
                 Hp.wireAtomP(reqPath) != null &&
                 poolH1HeadersSafeP(headers, mapKeys(headers))) -> {

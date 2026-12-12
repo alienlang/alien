@@ -684,6 +684,30 @@ func xaOpIdV2(op string) int64 {
 		return 175
 	} else if alEqual(op, "vfmadd213ps-yyy") {
 		return 176
+	} else if alEqual(op, "vpsubq-yyy") {
+		return 249
+	} else if alEqual(op, "vpand-yyy") {
+		return 250
+	} else if alEqual(op, "vpmuludq-yyy") {
+		return 251
+	} else if alEqual(op, "vpunpcklqdq-yyy") {
+		return 252
+	} else if alEqual(op, "vpsrlq-yyi") {
+		return 253
+	} else if alEqual(op, "vpsllq-yyi") {
+		return 254
+	} else if alEqual(op, "vpshufd-yyi") {
+		return 255
+	} else if alEqual(op, "vpbroadcastq-yx") {
+		return 256
+	} else if alEqual(op, "vinserti128-yyxi") {
+		return 257
+	} else if alEqual(op, "vextracti128-xyi") {
+		return 258
+	} else if alEqual(op, "vmovq-xr") {
+		return 259
+	} else if alEqual(op, "vmovq-rx") {
+		return 260
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -2627,9 +2651,9 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 248, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 248, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177, 260:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -3566,13 +3590,13 @@ func xaGcdRegpos(op any) any {
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236, 260:
 		return []any{1}
 	case 2, 14, 38, 135, 143, 245:
 		return []any{1}
 	case 3, 39, 136, 144, 72, 73, 74:
 		return []any{3}
-	case 17, 71, 79, 92, 140:
+	case 17, 71, 79, 92, 140, 259:
 		return []any{2}
 	case 40, 42, 44, 187, 120, 148, 246, 247:
 		return []any{1, 3}
@@ -3584,7 +3608,7 @@ func xaGcdRegpos(op any) any {
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
-	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 239, 240, 241, 242:
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 239, 240, 241, 242, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258:
 		return nil
 	default:
 		return alSym("unk")
@@ -5112,14 +5136,78 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaCat5("  mov qword ptr gs:[", alStr(nth(1, ins)), "], ", alStr(nth(2, ins)), "\n")
 	case 151:
 		return xaGasMr("  movdqu xmmword ptr ", nth(1, ins), nth(2, ins), xaXmmName(nth(3, ins)))
-	case 152:
-		return xaGasXx("  movdqa ", nth(1, ins), nth(2, ins))
-	case 153:
-		return xaGasXx("  punpckhqdq ", nth(1, ins), nth(2, ins))
-	case 154:
-		return xaGasXx("  paddd ", nth(1, ins), nth(2, ins))
-	case 179:
-		return xaGasXx("  paddb ", nth(1, ins), nth(2, ins))
+	case 152, 153, 154, 156, 159, 160, 168, 169, 170, 179, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 240, 241, 242:
+		return xaGasXx(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 152:
+					return "  movdqa "
+				case 153:
+					return "  punpckhqdq "
+				case 154:
+					return "  paddd "
+				case 156:
+					return "  pshufb "
+				case 159:
+					return "  sha256msg1 "
+				case 160:
+					return "  sha256msg2 "
+				case 168:
+					return "  pxor "
+				case 169:
+					return "  addps "
+				case 170:
+					return "  mulps "
+				case 179:
+					return "  paddb "
+				case 181:
+					return "  pcmpgtb "
+				case 184:
+					return "  minsd "
+				case 185:
+					return "  maxsd "
+				case 192:
+					return "  paddq "
+				case 193:
+					return "  psubq "
+				case 194:
+					return "  subpd "
+				case 195:
+					return "  pand "
+				case 198:
+					return "  subps "
+				case 199:
+					return "  psubd "
+				case 200:
+					return "  minps "
+				case 201:
+					return "  minpd "
+				case 202:
+					return "  maxps "
+				case 203:
+					return "  maxpd "
+				case 204:
+					return "  pcmpgtd "
+				case 205:
+					return "  pmuludq "
+				case 206:
+					return "  punpckldq "
+				case 208:
+					return "  divpd "
+				case 209:
+					return "  sqrtpd "
+				case 240:
+					return "  sha1nexte "
+				case 241:
+					return "  sha1msg1 "
+				default:
+					return "  sha1msg2 "
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+		)
 	case 155:
 		return xaCat5(
 			"  pshufd ",
@@ -5128,8 +5216,6 @@ func xaGasInstHigh(op any, ins any) any {
 			xaXmmName(nth(2, ins)),
 			xaCat3(", ", alStr(nth(3, ins)), "\n"),
 		)
-	case 156:
-		return xaGasXx("  pshufb ", nth(1, ins), nth(2, ins))
 	case 157:
 		return xaCat5(
 			"  palignr ",
@@ -5140,10 +5226,6 @@ func xaGasInstHigh(op any, ins any) any {
 		)
 	case 158:
 		return xaCat5("  sha256rnds2 ", xaXmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), ", xmm0\n")
-	case 159:
-		return xaGasXx("  sha256msg1 ", nth(1, ins), nth(2, ins))
-	case 160:
-		return xaGasXx("  sha256msg2 ", nth(1, ins), nth(2, ins))
 	case 239:
 		return xaCat5(
 			"  sha1rnds4 ",
@@ -5152,12 +5234,6 @@ func xaGasInstHigh(op any, ins any) any {
 			xaXmmName(nth(2, ins)),
 			xaCat3(", ", alStr(nth(3, ins)), "\n"),
 		)
-	case 240:
-		return xaGasXx("  sha1nexte ", nth(1, ins), nth(2, ins))
-	case 241:
-		return xaGasXx("  sha1msg1 ", nth(1, ins), nth(2, ins))
-	case 242:
-		return xaGasXx("  sha1msg2 ", nth(1, ins), nth(2, ins))
 	case 243:
 		return "  rep stosb\n"
 	case 244:
@@ -5213,24 +5289,33 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaCat5("  vbroadcastss ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
 	case 167:
 		return xaCat5("  vcvtps2pd ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
-	case 168:
-		return xaGasXx("  pxor ", nth(1, ins), nth(2, ins))
-	case 169:
-		return xaGasXx("  addps ", nth(1, ins), nth(2, ins))
-	case 170:
-		return xaGasXx("  mulps ", nth(1, ins), nth(2, ins))
 	case 171:
 		return xaGasYm("  vpmovsxdq ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-	case 172:
-		return xaGasYyy("  vpaddq ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 173:
 		return xaCat5("  vpmovsxdq ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
-	case 174:
-		return xaGasYyy("  vpor ", nth(1, ins), nth(2, ins), nth(3, ins))
-	case 175:
-		return xaGasYyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
-	case 176:
-		return xaGasYyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 172, 174, 175, 176, 212, 213:
+		return xaGasYyy(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 172:
+					return "  vpaddq "
+				case 174:
+					return "  vpor "
+				case 175:
+					return "  vfmadd213pd "
+				case 176:
+					return "  vfmadd213ps "
+				case 212:
+					return "  vsubpd "
+				default:
+					return "  vdivpd "
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			nth(3, ins),
+		)
 	case 177:
 		return xaCat3("  rdgsbase ", xaRegName(nth(1, ins)), "\n")
 	case 178:
@@ -5243,46 +5328,6 @@ func xaGasInstHigh(op any, ins any) any {
 			xaGasLbl(nth(2, ins)),
 			"]\n",
 		)
-	case 181:
-		return xaGasXx("  pcmpgtb ", nth(1, ins), nth(2, ins))
-	case 184:
-		return xaGasXx("  minsd ", nth(1, ins), nth(2, ins))
-	case 185:
-		return xaGasXx("  maxsd ", nth(1, ins), nth(2, ins))
-	case 192:
-		return xaGasXx("  paddq ", nth(1, ins), nth(2, ins))
-	case 193:
-		return xaGasXx("  psubq ", nth(1, ins), nth(2, ins))
-	case 194:
-		return xaGasXx("  subpd ", nth(1, ins), nth(2, ins))
-	case 195:
-		return xaGasXx("  pand ", nth(1, ins), nth(2, ins))
-	case 198:
-		return xaGasXx("  subps ", nth(1, ins), nth(2, ins))
-	case 199:
-		return xaGasXx("  psubd ", nth(1, ins), nth(2, ins))
-	case 200:
-		return xaGasXx("  minps ", nth(1, ins), nth(2, ins))
-	case 201:
-		return xaGasXx("  minpd ", nth(1, ins), nth(2, ins))
-	case 202:
-		return xaGasXx("  maxps ", nth(1, ins), nth(2, ins))
-	case 203:
-		return xaGasXx("  maxpd ", nth(1, ins), nth(2, ins))
-	case 204:
-		return xaGasXx("  pcmpgtd ", nth(1, ins), nth(2, ins))
-	case 205:
-		return xaGasXx("  pmuludq ", nth(1, ins), nth(2, ins))
-	case 206:
-		return xaGasXx("  punpckldq ", nth(1, ins), nth(2, ins))
-	case 208:
-		return xaGasXx("  divpd ", nth(1, ins), nth(2, ins))
-	case 209:
-		return xaGasXx("  sqrtpd ", nth(1, ins), nth(2, ins))
-	case 212:
-		return xaGasYyy("  vsubpd ", nth(1, ins), nth(2, ins), nth(3, ins))
-	case 213:
-		return xaGasYyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 214:
 		return xaCat5("  vsqrtpd ", xaYmmName(nth(1, ins)), ", ", xaYmmName(nth(2, ins)), "\n")
 	case 238:
@@ -5313,6 +5358,8 @@ func xaGasInst(ins any) any {
 		return xaGasInstLow(op, ins)
 	} else if (op < 120) {
 		return xaGasInstMid(op, ins)
+	} else if (op >= 249) {
+		return xaGasAvx2Int(op, ins)
 	} else {
 		return xaGasInstHigh(op, ins)
 	}

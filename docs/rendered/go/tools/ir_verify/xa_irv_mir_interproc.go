@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3338,7 +3338,6 @@ func xavA64ArgReadMask(ins []any) int64 {
 // True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
 // `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
 // which preserves `x0..x7` identically without consuming dead argument lanes.
-// local
 func xavA64ArenaUwBracketP(imap []any, i int64, e int64) bool {
 	return ((alWrap((i + 13)) <= e) &&
 		alEqual(alAt(imap, i), []any{alSym("stp-pre"), 0, 1, 31, -2}) &&
@@ -3423,19 +3422,78 @@ func xavA64ArgXferUse(imap []any, s int64, i int64, ins []any, op any, tgt any, 
 	}
 }
 
+// Return the bitmask of `x1..x7` saved by an ISR prologue store `ins = imap[i]` whose private frame slot is only
+// restored verbatim in pure epilogue tails (never read/aliased in the body, no `[x28 + 216]` MV count store).
+// local
+func xavA64ArgProSkip(imap []any, i int64, ins []any, bmap []any, l2b XaiStrIntMap) int64 {
+	op := alHead(ins)
+	n := alLen(imap)
+	if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+		alEqual(xavI2(ins), 29) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alTruthy(fixnump(xavI3(ins)))) {
+		r := xavI1(ins)
+		sl := xavI3(ins)
+		if ((r >= 1) &&
+			(r <= 7) &&
+			(sl >= -4096) &&
+			(sl <= -8) &&
+			alTruthy(xavA64RegSlotOkP(imap, 0, n, i, sl, r, nil, 0, bmap, l2b))) {
+			return xavBit(r)
+		} else {
+			return 0
+		}
+	} else if (alEq(op, alSym("stp-off")) &&
+		alEqual(xavI3(ins), 29) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		alTruthy(fixnump(xavI4(ins))) &&
+		(!(alEqual(xavI1(ins), xavI2(ins))))) {
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		sl := alWrap((8 * xavI4(ins)))
+		m1 := func() any {
+			if ((r1 >= 1) &&
+				(r1 <= 7) &&
+				(sl >= -4096) &&
+				(sl <= -8) &&
+				alTruthy(xavA64RegSlotOkP(imap, 0, n, i, sl, r1, nil, 0, bmap, l2b))) {
+				return xavBit(r1)
+			} else {
+				return 0
+			}
+		}()
+		m2 := func() any {
+			if ((r2 >= 1) &&
+				(r2 <= 7) &&
+				(alWrap((sl + 8)) >= -4096) &&
+				(alWrap((sl + 8)) <= -8) &&
+				alTruthy(xavA64RegSlotOkP(imap, 0, n, i, alWrap((sl + 8)), r2, nil, 0, bmap, l2b))) {
+				return xavBit(r2)
+			} else {
+				return 0
+			}
+		}()
+		return (m1 | m2)
+	} else {
+		return 0
+	}
+}
+
 // Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 // writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
 // tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
-// `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
+// `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`; pure ISR prologue saves of `x1..x7`
+// in block 0 restored only in epilogue tails do not count as argument reads).
 // local
-func xavA64ArgBlk(imap []any, s int64, i int64, e int64, l2b XaiStrIntMap, use int64, def_2 int64, cs []any) (int64, int64, []any) {
+func xavA64ArgBlk(imap []any, s int64, i int64, e int64, bmap []any, l2b XaiStrIntMap, entryP bool, use int64, def_2 int64, cs []any) (int64, int64, []any) {
 	if (i >= e) {
 		return use, def_2, cs
 	} else {
 		ins := alAt(imap, i)
 		op := alHead(ins)
 		if (alEq(op, alSym("stp-pre")) && alTruthy(xavA64ArenaUwBracketP(imap, i, e))) {
-			return xavA64ArgBlk(imap, s, alWrap((i + 13)), e, l2b, use, def_2, cs)
+			return xavA64ArgBlk(imap, s, alWrap((i + 13)), e, bmap, l2b, entryP, use, def_2, cs)
 		} else {
 			avail := (255 & (def_2 ^ -1))
 			tgt := func() any {
@@ -3456,13 +3514,17 @@ func xavA64ArgBlk(imap []any, s int64, i int64, e int64, l2b XaiStrIntMap, use i
 			tg := func() any { if (alTruthy(rt) && alEqual(tgt, "rt_tail_guard")) { return xavA64BlkRegSrc(imap, alWrap((i - 1)), 10, 256, true) }; return nil }()
 			tgu := (stringp(tg) && (!(alTruthy(stringEqAt(tg, 0, "rt_")))))
 			xu := func() any { if alTruthy(tgu) { return 0 }; return xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt) }()
-			u1 := (use | (((xavA64ArgReadMask(ins) & 255) | xu) & avail))
+			pskip := func() any { if alTruthy(entryP) { return xavA64ArgProSkip(imap, i, ins, bmap, l2b) }; return 0 }()
+			rm := ((xavA64ArgReadMask(ins) & 255) & (pskip ^ -1))
+			u1 := (use | ((rm | xu) & avail))
 			return xavA64ArgBlk(
 				imap,
 				s,
 				alWrap((i + 1)),
 				e,
+				bmap,
 				l2b,
+				entryP,
 				u1,
 				func() any { if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) { return (def_2 | 255) }; return (def_2 | (xavA64GprWriteMask(ins) & 255)) }(),
 				func() any {
@@ -3487,15 +3549,16 @@ func xavA64ArgSums(cfg []any, b int64, acc []any) []any {
 		return acc
 	} else {
 		imap := nth(0, cfg)
-		br := alAt(nth(1, cfg), b)
-		u, d, cs := xavA64ArgBlk(imap, alHead(br), alHead(br), alTail(br), nth(3, cfg), 0, 0, nil)
+		bmap := nth(1, cfg)
+		br := alAt(bmap, b)
+		u, d, cs := xavA64ArgBlk(imap, alHead(br), alHead(br), alTail(br), bmap, nth(3, cfg), (b == 0), 0, 0, nil)
 		return xavA64ArgSums(
 			cfg,
 			alWrap((b + 1)),
 			alCons([]any{
 				u,
 				d,
-				xavA64X9Succs(imap, nth(1, cfg), b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)),
+				xavA64X9Succs(imap, bmap, b, nth(2, cfg), nth(3, cfg), nth(4, cfg), nth(5, cfg)),
 				cs,
 			}, acc),
 		)
@@ -4206,12 +4269,12 @@ func xavA64X9EpiTailP(imap []any, i int64, n int64, bmap []any, l2b XaiStrIntMap
 	}
 }
 
-// True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
+// True when `ins` is a load from x29-relative `slot` exclusively into `reg` (and not aliasing `reg` with another reg).
 // local
-func xavA64X9SlotReloadP(ins []any, slot int64) bool {
+func xavA64RegSlotReloadP(ins []any, slot int64, reg int64) bool {
 	op := alHead(ins)
 	if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) &&
-		alEqual(xavI1(ins), 9) &&
+		alEqual(xavI1(ins), reg) &&
 		alEqual(xavI2(ins), 29) &&
 		alEqual(xavI3(ins), slot)) {
 		return true
@@ -4219,8 +4282,8 @@ func xavA64X9SlotReloadP(ins []any, slot int64) bool {
 		alEqual(xavI3(ins), 29) &&
 		alTruthy(fixnump(xavI4(ins))) &&
 		(!(alEqual(xavI1(ins), xavI2(ins))))) {
-		return ((alEqual(xavI1(ins), 9) && (alWrap((8 * xavI4(ins))) == slot)) ||
-			(alEqual(xavI2(ins), 9) && (alWrap((alWrap((8 * xavI4(ins))) + 8)) == slot)))
+		return ((alEqual(xavI1(ins), reg) && (alWrap((8 * xavI4(ins))) == slot)) ||
+			(alEqual(xavI2(ins), reg) && (alWrap((alWrap((8 * xavI4(ins))) + 8)) == slot)))
 	} else {
 		return nil
 	}
@@ -4242,49 +4305,54 @@ func xavA64AnyMemBase(ins []any) int64 {
 }
 
 // True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
-// via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
-// `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
-// Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+// via epilogue reloads into `reg`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+// `sp` (`depth` tracks push depth and must return to 0), sees at least one such epilogue reload (`seen-reload`), and
+// for `reg != 9` (ISR callee-saves of `x1..x7`) never stores a multi-value count `[x28 + 216]`.
 // local
-func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, seenReload bool, depth int64, bmap []any, l2b XaiStrIntMap) bool {
+func xavA64RegSlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, reg int64, seenReload bool, depth int64, bmap []any, l2b XaiStrIntMap) bool {
 	if (i >= n) {
 		return (alTruthy(seenReload) && (depth == 0))
 	} else if (i == saveIdx) {
-		return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+		return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 	} else {
 		ins := alAt(imap, i)
 		op := alHead(ins)
 		rng := xavA64X29SlotRange(ins)
-		if (!(rng == nil)) {
+		if ((!(reg == 9)) &&
+			(alEq(op, alSym("str-x")) || alEq(op, alSym("stur-x"))) &&
+			alEqual(xavI2(ins), 28) &&
+			alEqual(xavI3(ins), 216)) {
+			return nil
+		} else if (!(rng == nil)) {
 			if ((alHead(rng) < alWrap((slot + 8))) && (alTail(rng) > slot)) {
-				return (alTruthy(xavA64X9SlotReloadP(ins, slot)) &&
+				return (alTruthy(xavA64RegSlotReloadP(ins, slot, reg)) &&
 					alTruthy(xavA64X9EpiTailP(imap, alWrap((i + 1)), n, bmap, l2b, 4)) &&
-					alTruthy(xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, true, depth, bmap, l2b)))
+					alTruthy(xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, true, depth, bmap, l2b)))
 			} else {
-				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+				return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 			}
 		} else if alEq(op, alSym("lbl")) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+			return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 		} else if ((i < saveIdx) &&
 			(alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) ||
 				alEqual(ins, []any{alSym("mov-rr"), 29, 31}) ||
 				((alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12")) || alEq(op, alSym("sub-ext"))) &&
 					alEqual(xavI1(ins), 31) &&
 					alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+			return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
 			(alWrap((i + 2)) < n) &&
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
 			alEqual(alAt(imap, alWrap((i + 2))), []any{alSym("ret")})) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+			return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
 			(i > 0) &&
 			alEqual(alAt(imap, alWrap((i - 1))), []any{alSym("mov-rr"), 31, 29}) &&
 			(alWrap((i + 1)) < n) &&
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("ret")})) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+			return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEq(op, alSym("stp-pre")) &&
 			alEqual(xavI3(ins), 31) &&
@@ -4293,12 +4361,13 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 			(!(alEqual(xavI2(ins), 29))) &&
 			(!(alEqual(xavI1(ins), 31))) &&
 			(!(alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(
+			return xavA64RegSlotOkP(
 				imap,
 				alWrap((i + 1)),
 				n,
 				saveIdx,
 				slot,
+				reg,
 				seenReload,
 				alWrap((depth + 1)),
 				bmap,
@@ -4313,12 +4382,13 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 			(!(alEqual(xavI2(ins), 29))) &&
 			(!(alEqual(xavI1(ins), 31))) &&
 			(!(alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(
+			return xavA64RegSlotOkP(
 				imap,
 				alWrap((i + 1)),
 				n,
 				saveIdx,
 				slot,
+				reg,
 				seenReload,
 				alWrap((depth - 1)),
 				bmap,
@@ -4336,7 +4406,7 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 				(!((xavA64GprWriteMask(ins) & xavBit(29)) == 0))) {
 				return nil
 			} else {
-				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+				return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 			}
 		} else if ((!((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0)) ||
 			(!((xavA64GprWriteMask(ins) & xavBit(29)) == 0)) ||
@@ -4352,7 +4422,7 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 				alEqual(xavI1(ins), 31))) {
 			return nil
 		} else {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
+			return xavA64RegSlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, reg, seenReload, depth, bmap, l2b)
 		}
 	}
 }
@@ -4390,7 +4460,7 @@ func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entr
 		} else if (alTruthy(entryP) &&
 			(sl >= -4096) &&
 			(sl <= -8) &&
-			alTruthy(xavA64X9SlotOkP(imap, 0, alLen(imap), i, sl, nil, 0, bmap, l2b))) {
+			alTruthy(xavA64RegSlotOkP(imap, 0, alLen(imap), i, sl, 9, nil, 0, bmap, l2b))) {
 			return xavA64X9BlkEff(imap, alWrap((i + 1)), e, env, x10e, nil, bmap, l2b)
 		} else if (alTruthy(xavA64X9ReadP(ins, env)) ||
 			(alTruthy(x10e) &&

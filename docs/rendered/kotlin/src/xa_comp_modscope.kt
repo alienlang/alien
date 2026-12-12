@@ -35,7 +35,7 @@ fun xaModTraitElemName(x: Any?): Any? {
         symbolp(x.first) == null -> {
             return null
         }
-        xaStrIn(stringDowncase(x.first.toString()), "def", "def-", "defun", "defun-local") != null -> {
+        (xaStrIn(stringDowncase(x.first.toString()), "def", "def-", "defun", "defun-local")) != null -> {
             return xaDefHdrName(xaListNthSafe(x, 1L))
         }
         stringFind(x.first.toString(), "/", 0L) >= 0L -> {
@@ -197,7 +197,7 @@ fun xaModUsesLoop(stk: Any?, acc: Any?): Any? {
             pairp(x) == null -> {
                 return xaModUsesLoop(rem, acc)
             }
-            xaStrIn(hn, "quote", "__xa_vec_lit") != null -> {
+            (xaStrIn(hn, "quote", "__xa_vec_lit")) != null -> {
                 return xaModUsesLoop(rem, acc)
             }
             hn == "quasiquote" -> {
@@ -206,10 +206,10 @@ fun xaModUsesLoop(stk: Any?, acc: Any?): Any? {
                     acc
                 )
             }
-            xaStrIn(hn, "let", "let*", "par-let") != null -> {
+            (xaStrIn(hn, "let", "let*", "par-let")) != null -> {
                 return xaModUsesLoop(xaModUsesLet(x, hn, bnd, rem), acc)
             }
-            xaStrIn(hn, "lambda", "bind", "mv-let") != null -> {
+            (xaStrIn(hn, "lambda", "bind", "mv-let")) != null -> {
                 return xaModUsesLoop(
                     xaModUsesPush(
                         xaListTailSafe(x, if (hn == "lambda") 2L else 3L),
@@ -219,7 +219,7 @@ fun xaModUsesLoop(stk: Any?, acc: Any?): Any? {
                     acc
                 )
             }
-            xaStrIn(hn, "match", "recv-match") != null -> {
+            (xaStrIn(hn, "match", "recv-match")) != null -> {
                 return xaModUsesLoop(
                     xaModUsesClauses(
                         xaListTailSafe(x, 2L),
@@ -244,7 +244,7 @@ fun xaModUsesLoop(stk: Any?, acc: Any?): Any? {
             hn == "cond" -> {
                 return xaModUsesLoop(xaModUsesCondClauses(xaListTailSafe(x, 1L), bnd, rem), acc)
             }
-            xaStrIn(hn, "->>", "->") != null -> {
+            (xaStrIn(hn, "->>", "->")) != null -> {
                 return xaModUsesLoop(xaModUsesSteps(xaListTailSafe(x, 1L), bnd, rem), acc)
             }
             else -> {
@@ -375,10 +375,10 @@ fun xaModUsesParamNames(ps: Any?, bnd: Any?): Any? {
 fun xaModFormUses(f: Any?, acc: Any?): Any? {
     val hn = xaMpmHead(f)
     when {
-        xaStrIn(hn, "import", "export", "type") != null -> {
+        (xaStrIn(hn, "import", "export", "type")) != null -> {
             return acc
         }
-        xaStrIn(hn, "struct", "defstruct") != null -> {
+        (xaStrIn(hn, "struct", "defstruct")) != null -> {
             return xaModUsesLoop(xaModUsesSpecs(xaListTailSafe(f, 2L), null, null), acc)
         }
         hn == "data" -> {
@@ -390,7 +390,7 @@ fun xaModFormUses(f: Any?, acc: Any?): Any? {
         (hn == "defmacro" && pairp(f.second)) -> {
             return xaMpmSymSetLoop(listOf(xaListTailSafe(f, 2L)), acc)
         }
-        (xaStrIn(hn, "def", "def-", "defun", "defun-local") != null && pairp(f.second)) -> {
+        ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null && pairp(f.second)) -> {
             val bnd = xaModUsesParamNames(xaListNthSafe(f, 2L), null)
             return xaModUsesLoop(
                 xaModUsesPush(
@@ -445,7 +445,7 @@ fun xaModTraitUses(ms: Any?, acc: Any?): Any? {
             run {
                 if (pairp(ms.first) &&
                     symbolp(ms.first.first) &&
-                    xaStrIn(stringDowncase(ms.first.first.toString()), "def", "def-", "defun", "defun-local") != null) {
+                    (xaStrIn(stringDowncase(ms.first.first.toString()), "def", "def-", "defun", "defun-local")) != null) {
                     xaModFormUses(ms.first, acc)
                 } else {
                     acc
@@ -487,7 +487,7 @@ fun xaModScopeBinds(ks: Any?, own: Any?, uses: Any?, pfx: Any?, mname: Any?, acc
             pfx,
             mname,
             run {
-                if (xaSbHasP(ks.first, own) != null || (xaSbHasP(ks.first, uses)) == null) {
+                if ((xaSbHasP(ks.first, own)) != null || (xaSbHasP(ks.first, uses)) == null) {
                     acc
                 } else {
                     xaAvlPut(
@@ -512,7 +512,7 @@ fun xaModImportBinds(body: Any?, modmap: Any?, uses: Any?, mname: Any?, acc: Any
         val mhit = if (tname == null) null else xaAvlGet(tname, modmap)
         val expmap = if (mhit == null) null else nth(0L, mhit.second)
         val opts = if (mhit == null) null else xaModParseImpOpts(f.second.second, tname, expmap, null, null, null)
-        val ks = if (opts == null || (nth(0L, opts)) != null) null else xaAvlKeysStk(listOf(if (nth(2L, opts) != null) nth(1L, opts) else expmap), null)
+        val ks = if (opts == null || (nth(0L, opts)) != null) null else xaAvlKeysStk(listOf(if ((nth(2L, opts)) != null) nth(1L, opts) else expmap), null)
         return xaModImportBinds(
             body.second,
             modmap,
@@ -611,7 +611,7 @@ fun xaModTraitForms(forms: Any?, acc: Any?): Any? {
         val hn = xaMpmHead(forms.first)
         return xaModTraitForms(
             forms.second,
-            if (xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2") != null) Pair(forms.first, acc) else acc
+            if ((xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2")) != null) Pair(forms.first, acc) else acc
         )
     }
 }
@@ -957,7 +957,7 @@ fun xaMppSource(forms0: Any?, ref: Any?): Any? {
         )
         if (chk[0] == "ok" &&
             chk[1] != null &&
-            xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk[1])) != null) {
+            (xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk[1]))) != null) {
             return txt
         } else {
             return null
@@ -1036,7 +1036,7 @@ fun xaExpandProgramSourceMode(forms0: Any?, cacheable: Any?): Any? {
         forms == null -> {
             return ""
         }
-        (cacheable != null && xaEsqLoop(forms, emptyMap()) != null) -> {
+        (cacheable != null && (xaEsqLoop(forms, emptyMap())) != null) -> {
             return ";; xa-nocache: shared vector literal\n"
         }
         else -> {
@@ -1081,7 +1081,7 @@ fun xaModFlatDeclP(forms: Any?, owners: Any?): Any? {
         pairp(forms) == null -> {
             return null
         }
-        xaModDeclOwnerP(forms.first, owners) != null -> {
+        (xaModDeclOwnerP(forms.first, owners)) != null -> {
             return true
         }
         else -> {
@@ -1093,7 +1093,7 @@ fun xaModFlatDeclP(forms: Any?, owners: Any?): Any? {
 // Whether one form declares a `struct`, `data`, `trait` or `impl` owned by a module of `owners`.
 fun xaModDeclOwnerP(f: Any?, owners: Any?): Any? {
     val hn = xaMpmHead(f)
-    val hdr = if (xaStrIn(hn, "struct", "defstruct", "data", "trait", "impl") != null) xaListNthSafe(f, 1L) else null
+    val hdr = if ((xaStrIn(hn, "struct", "defstruct", "data", "trait", "impl")) != null) xaListNthSafe(f, 1L) else null
     val nm0 = if (pairp(hdr)) hdr.first else hdr
     val nm = if (symbolp(nm0) && nm0 != null) stringDowncase(nm0.toString()) else null
     val sl = if (nm == null) -1L else xaModLastSlash(nm, 0L, -1L)
@@ -1381,7 +1381,7 @@ fun xaXmeRestoreLoop(stk: Any?, vals: Any?, i: Any?, pending: Any?, saved: Any?)
                     else -> {
                         val v = run {
                             when {
-                                xaNvlSameP(elems, kids) != null -> {
+                                (xaNvlSameP(elems, kids)) != null -> {
                                     orig
                                 }
                                 vecp(orig) -> {
@@ -1463,7 +1463,7 @@ fun xaEsqPlen(x: Any?, n: Any?): Any? {
 // Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
 fun xaEsqKey(d: Any?): Any? {
     when {
-        xaAirLSmallSexpP(d, null, 128L) != null -> {
+        (xaAirLSmallSexpP(d, null, 128L)) != null -> {
             return "C:" + xaStdFormatSexp(d)
         }
         vecp(d) -> {
@@ -1571,7 +1571,7 @@ private fun xaObjFsFnTrivialP(fn: Any?): Any? {
         val insts = xaAirBlkInsts(b0)
         return (tm != null &&
             xaAirTermOp(tm).toString() == "ret" &&
-            xaObjFsOnlyConstP(insts, 0L, insts.size) != null)
+            (xaObjFsOnlyConstP(insts, 0L, insts.size)) != null)
     }
 }
 
@@ -1796,7 +1796,7 @@ private fun xaObjFsAirBlksCallees(blks: Any?, b: Any?, nb: Any?, fnLblMap: Any?,
                 val rvOk = (reqFix == null ||
                     (xaAirVOpTag(rv) == "imm-i" && xaAirLFixnumFits(xaAirVOpArg1(rv)) != null) ||
                     (xaAirVOpTag(rv) == "var" &&
-                        xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix") != null))
+                        (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")) != null))
                 if (rvOk != null) {
                     return xaObjFsAirBlksCallees(blks, b + 1L, nb, fnLblMap, vt, reqFix, ir.second)
                 } else {
@@ -1873,7 +1873,7 @@ private fun xaObjFsMergeKeys(ks: Any?, dst: Any?): Any? {
 }
 
 private fun xaObjFsCallSigOkP(params: Any?, retTy: Any?): Any? {
-    return (xaBeX64LeafSigOkTdP(params, retTy, null, 0L, 0L) != null &&
+    return ((xaBeX64LeafSigOkTdP(params, retTy, null, 0L, 0L)) != null &&
         !(xaBeLeafHasF64P(params) != null) &&
         (retTy == "i64" || retTy == "int" || retTy == "bool" || retTy == "void"))
 }
@@ -2008,10 +2008,10 @@ private fun xaObjFsX64ParseProlSaves(xs: Any?, slotM: Any?, sOffs: Any?, pushOff
         val ins = xs.first
         val op = if (pairp(ins)) ins.first else -1L
         when {
-            (!(subSeen != null) && op == 20L && !(xaObjFsOffHitsSlotP(pushOff, sOffs) != null)) -> {
+            (!(subSeen != null) && op == 20L && !((xaObjFsOffHitsSlotP(pushOff, sOffs)) != null)) -> {
                 return xaObjFsX64ParseProlSaves(xs.second, slotM, Pair(pushOff, sOffs), pushOff - 8L, null)
             }
-            (!(subSeen != null) && op == 18L && !(xaObjFsOffHitsSlotP(pushOff, sOffs) != null)) -> {
+            (!(subSeen != null) && op == 18L && !((xaObjFsOffHitsSlotP(pushOff, sOffs)) != null)) -> {
                 return xaObjFsX64ParseProlSaves(
                     xs.second,
                     (slotM + (nth(1L, ins) to pushOff)),
@@ -2025,10 +2025,10 @@ private fun xaObjFsX64ParseProlSaves(xs: Any?, slotM: Any?, sOffs: Any?, pushOff
             }
             (op == 3L &&
                 nth(1L, ins) == 5L &&
-                xaObjFsX64CsaveP(nth(3L, ins)) != null &&
+                (xaObjFsX64CsaveP(nth(3L, ins))) != null &&
                 numberp(nth(2L, ins)) &&
                 nth(2L, ins) <= -8L &&
-                !(xaObjFsOffHitsSlotP(nth(2L, ins), sOffs) != null)) -> {
+                !((xaObjFsOffHitsSlotP(nth(2L, ins), sOffs)) != null)) -> {
                 return xaObjFsX64ParseProlSaves(
                     xs.second,
                     (slotM + (nth(3L, ins) to nth(2L, ins))),
@@ -2062,7 +2062,7 @@ private fun xaObjFsX64CollectRestores(revPrev: Any?, m: Any?): Any? {
     } else {
         val ins = revPrev.first
         val op = if (pairp(ins)) ins.first else -1L
-        if (op == 2L && nth(2L, ins) == 5L && xaObjFsX64CsaveP(nth(1L, ins)) != null) {
+        if (op == 2L && nth(2L, ins) == 5L && (xaObjFsX64CsaveP(nth(1L, ins))) != null) {
             val r = nth(1L, ins)
             return xaObjFsX64CollectRestores(
                 revPrev.second,
@@ -2172,7 +2172,7 @@ private fun xaObjFsX64BlkStep(xs: Any?, st: Any?, slotM: Any?, sOffs: Any?, code
                     !(nth(1L, ins) == 5L) ||
                     !(numberp(nth(2L, ins))) ||
                     nth(2L, ins) > -8L ||
-                    xaObjFsOffHitsSlotP(nth(2L, ins), sOffs) != null))
+                    (xaObjFsOffHitsSlotP(nth(2L, ins), sOffs)) != null))
             val isEpilMovRsp = (st == "framed" &&
                 ins == listOf(1L, 4L, 5L) &&
                 pairp(xs.second) &&
@@ -2194,11 +2194,11 @@ private fun xaObjFsX64BlkStep(xs: Any?, st: Any?, slotM: Any?, sOffs: Any?, code
                         pairp(prev.second) &&
                         prev.first == listOf(19L, 5L) &&
                         nth(1L, prev) == listOf(1L, 4L, 5L) &&
-                        xaObjFsSlotsMatchP(
+                        (xaObjFsSlotsMatchP(
                             mapKeys(slotM),
                             slotM,
                             xaObjFsX64CollectRestores(prev.second.second, emptyMap())
-                        ) != null)
+                        )) != null)
                 }
             }
             val err = run {
@@ -2401,13 +2401,15 @@ private fun xaObjFsX64Tramp(d: Any?, flbl: Any?, idx: Any?, fnLblMap: Any?, td: 
     val params = xaFfiExpParams(d)
     val retTy = xaFfiExpRet(d).toString()
     val onErr = xaFfiExpOnError(d)
-    val clone0 = xaBeX64LeafCloneTry(d, flbl, idx, td)
+    val untag0 = xaBeX64LeafUntagCloneTry(d, flbl, idx, td)
+    val clone0 = if (untag0 == null) xaBeX64LeafCloneTry(d, flbl, idx, td) else untag0
+    val untagP = untag0 != null
     val clRes = run {
         when {
             clone0 != null -> {
                 Pair(clone0, need)
             }
-            !(xaObjFsCallSigOkP(params, retTy) != null) -> {
+            !((xaObjFsCallSigOkP(params, retTy)) != null) -> {
                 null
             }
             else -> {
@@ -2439,7 +2441,7 @@ private fun xaObjFsX64Tramp(d: Any?, flbl: Any?, idx: Any?, fnLblMap: Any?, td: 
         val g0a = Pair(listOf(16L, 11L, "rt_lib_fs_guard"), listOf(listOf(0L, cSym)))
         val g0 = if (has64 != null) g0a else Pair(listOf(10L, 11L, 0L), g0a)
         val g1 = Pair(listOf(5L, "ne", lSlow), xaBeX64LeafChkArgsTd(params, null, g0))
-        val g2 = xaBeX64LeafTagArgsTd(params, 0L, 0L, 0L, null, Pair(listOf(0L, lTag), g1))
+        val g2 = if (untagP != null) Pair(listOf(0L, lTag), g1) else xaBeX64LeafTagArgsTd(params, 0L, 0L, 0L, null, Pair(listOf(0L, lTag), g1))
         val s0 = Pair(listOf(27L, 11L, 11L), listOf(listOf(0L, lSlow)))
         val s1 = if (has64 != null) Pair(listOf(5L, "ne", lOvf), xaBeX64LeafChkArgsTd(params, null, s0)) else s0
         val s2 = run {
@@ -2762,8 +2764,8 @@ private fun xaObjFsA64ParseProlSaves(xs: Any?, slotM: Any?, sOffs: Any?): Any? {
                 run {
                     val b0 = nth(4L, ins) * 8L
                     (b0 <= -16L &&
-                        !(xaObjFsOffHitsSlotP(b0, sOffs) != null) &&
-                        !(xaObjFsOffHitsSlotP(b0 + 8L, sOffs) != null))
+                        !((xaObjFsOffHitsSlotP(b0, sOffs)) != null) &&
+                        !((xaObjFsOffHitsSlotP(b0 + 8L, sOffs)) != null))
                 }) -> {
                 val r1 = nth(1L, ins)
                 val r2 = nth(2L, ins)
@@ -2777,7 +2779,7 @@ private fun xaObjFsA64ParseProlSaves(xs: Any?, slotM: Any?, sOffs: Any?): Any? {
                 nth(2L, ins) == 29L &&
                 numberp(nth(3L, ins)) &&
                 nth(3L, ins) <= -8L &&
-                !(xaObjFsOffHitsSlotP(nth(3L, ins), sOffs) != null)) -> {
+                !((xaObjFsOffHitsSlotP(nth(3L, ins), sOffs)) != null)) -> {
                 val r1 = nth(1L, ins)
                 val off = nth(3L, ins)
                 return xaObjFsA64ParseProlSaves(
@@ -2889,14 +2891,14 @@ private fun xaObjFsA64BlkStep(xs: Any?, st: Any?, slotM: Any?, sOffs: Any?, code
                         !(nth(3L, ins) == 29L) ||
                         !(numberp(nth(4L, ins))) ||
                         (nth(4L, ins) * 8L) > -16L ||
-                        xaObjFsOffHitsSlotP(nth(4L, ins) * 8L, sOffs) != null ||
-                        xaObjFsOffHitsSlotP((nth(4L, ins) * 8L) + 8L, sOffs) != null)) ||
+                        (xaObjFsOffHitsSlotP(nth(4L, ins) * 8L, sOffs)) != null ||
+                        (xaObjFsOffHitsSlotP((nth(4L, ins) * 8L) + 8L, sOffs)) != null)) ||
                 (isStr != null &&
                     (!(st == "framed") ||
                         !(nth(2L, ins) == 29L) ||
                         !(numberp(nth(3L, ins))) ||
                         nth(3L, ins) > -8L ||
-                        xaObjFsOffHitsSlotP(nth(3L, ins), sOffs) != null)))
+                        (xaObjFsOffHitsSlotP(nth(3L, ins), sOffs)) != null)))
             val isEpilMovSp = (st == "framed" &&
                 ins == listOf("mov-rr", 31L, 29L) &&
                 pairp(xs.second) &&
@@ -2917,11 +2919,11 @@ private fun xaObjFsA64BlkStep(xs: Any?, st: Any?, slotM: Any?, sOffs: Any?, code
                         pairp(prev.second) &&
                         prev.first == listOf("ldp-post", 29L, 30L, 31L, 2L) &&
                         nth(1L, prev) == listOf("mov-rr", 31L, 29L) &&
-                        xaObjFsSlotsMatchP(
+                        (xaObjFsSlotsMatchP(
                             mapKeys(slotM),
                             slotM,
                             xaObjFsA64CollectRestores(prev.second.second, emptyMap())
-                        ) != null)
+                        )) != null)
                 }
             }
             val wrOk = run {
@@ -3090,13 +3092,15 @@ private fun xaObjFsA64Tramp(d: Any?, flbl: Any?, idx: Any?, fnLblMap: Any?, need
     val params = xaFfiExpParams(d)
     val retTy = xaFfiExpRet(d).toString()
     val onErr = xaFfiExpOnError(d)
-    val clone0 = xaBeA64LeafCloneTry(d, flbl, idx)
+    val untag0 = xaBeA64LeafUntagCloneTry(d, flbl, idx)
+    val clone0 = if (untag0 == null) xaBeA64LeafCloneTry(d, flbl, idx) else untag0
+    val untagP = untag0 != null
     val clRes = run {
         when {
             clone0 != null -> {
                 Pair(clone0, need)
             }
-            !(xaObjFsCallSigOkP(params, retTy) != null) -> {
+            !((xaObjFsCallSigOkP(params, retTy)) != null) -> {
                 null
             }
             else -> {
@@ -3151,7 +3155,7 @@ private fun xaObjFsA64Tramp(d: Any?, flbl: Any?, idx: Any?, fnLblMap: Any?, need
             Pair(listOf("cbnz", 9L, lSlow), __th_3)
         }
         val g1 = xaBeA64LeafCheckArgs(params, 0L, lSlow, g0)
-        val g2 = xaBeA64LeafTagArgs(params, 0L, Pair(listOf("lbl", lTag), g1))
+        val g2 = if (untagP != null) Pair(listOf("lbl", lTag), g1) else xaBeA64LeafTagArgs(params, 0L, Pair(listOf("lbl", lTag), g1))
         val s0 = xaBeA64LeafCheckArgs(params, 0L, lOvf, listOf(listOf("lbl", lSlow)))
         val s1 = run {
             val __th_1 = s0

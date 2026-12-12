@@ -512,8 +512,8 @@ func xatCheckP15dTcp(_ comp: Any?, _ td: Any?) -> Any? {
         "(defun run-n2 () (!net !actors) (progn (node-listen 2 " + p2S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(let* ((rm (make-pid 1 1)) " + "(pay (list (f32-vec-from-list (list (f64 \"0.5\") (f64 \"1.5\") (f64 2))) " + "(i32-vec-from-list '(10 -20 30)) " + "(u8-vec-from-list '(5 10 250))))) " + "(send rm (list (self) " + p2S + " pay)) " + "(let* ((ans (recv)) (rpay (nth 5 ans)) " + "(back-ok (and (equal (nth 0 rpay) (nth 0 pay)) " + "(and (equal (nth 1 rpay) (nth 1 pay)) (equal (nth 2 rpay) (nth 2 pay)))))) " + "(send rm 'bye) (list (nth 0 ans) (nth 1 ans) (nth 2 ans) (nth 3 ans) (nth 4 ans) back-ok)))))\n"
     )
     let n2Bp = xatPathJoin(td, "p15d_n2_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2") != nil ||
-        xatTcpPairRun(comp, n1Lp, n2Bp, "(tcp-pvec-ok t 4 1400 2 t)", "Phase15D") != nil)
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2")) != nil ||
+        (xatTcpPairRun(comp, n1Lp, n2Bp, "(tcp-pvec-ok t 4 1400 2 t)", "Phase15D")) != nil)
 }
 
 /// Helper string list for the Phase 15E fixture: optimizer helpers, trap funcs, CSE/LICM building blocks.
@@ -774,12 +774,12 @@ func xatCheckP15e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 true,
                 "Phase15E-F5-raw"
             ),
-            (xatExpectOkTokens(
+            ((xatExpectOkTokens(
                     [cliBin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bpChk],
                     ["Built"],
                     "Phase15E build -O2 --check-contracts"
-                ) != nil ||
-                xatChecks(
+                )) != nil ||
+                (xatChecks(
                     xatCallOk(bpChk, "p15e-run", exp, "Phase15E -O2 --check-contracts"),
                     xatCmdCallOk(
                         bpChk,
@@ -832,8 +832,8 @@ func xatCheckP15e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     _fail(bp2("--call", "p15e-bad-f6"), ("Type error: expected i64")(), "Phase15E-bad-f6 -O2"),
                     _fail(bp1("--call", "p15e-bad-f6b"), ("Type error: expected i64")(), "Phase15E-bad-f6b -O1"),
                     _fail(bp2("--call", "p15e-bad-f6b"), ("Type error: expected i64")(), "Phase15E-bad-f6b -O2")
-                ) != nil ||
-                xatCheckCliRejectsLoop(
+                )) != nil ||
+                (xatCheckCliRejectsLoop(
                     cliBin,
                     comp,
                     td,
@@ -923,7 +923,7 @@ func xatCheckP15e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                             "Phase15E-rej-dead-lam1032 -O2"
                         ]
                     ]
-                ) != nil)
+                )) != nil)
         )
     )
 }
@@ -968,13 +968,13 @@ func xatRunPhase16(_ cfg: Any?, _ td: Any?) -> Any? {
                         if gcD <= 0 {
                             return "Phase15D GC64K expected >0 minor GCs for packed vec FBIP/CoW test, got " + String(gcD)
                         } else {
-                            return (xatCheckP15dTcp(comp, td) != nil ||
-                                xatCheckP15e(cliBin, comp, td) != nil ||
-                                xatPass(
+                            return ((xatCheckP15dTcp(comp, td)) != nil ||
+                                (xatCheckP15e(cliBin, comp, td)) != nil ||
+                                (xatPass(
                                     t0,
                                     "Phase 16",
                                     "env-telem+dual-$u+shrink-wrap+29sym-case+HAMT-sym-inline+GPR-LICM+" + "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) " + "-O1==-O2==GC64K(" + String(gcA) + "," + String(gcB) + "," + String(gcC) + "," + String(gcD) + ") OK"
-                                ) != nil)
+                                )) != nil)
                         }
                     }())
                 )
@@ -1054,7 +1054,7 @@ func xatCheckP16a(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     if (_ab < 0 || _ab >= 32768) {
                         return "Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + String(_ab)
                     } else {
-                        return (xatCheckCliRejectsLoop(
+                        return ((xatCheckCliRejectsLoop(
                                 cliBin,
                                 comp,
                                 td,
@@ -1130,8 +1130,8 @@ func xatCheckP16a(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                         "Phase16A-rej-lambda-uniq"
                                     ]
                                 ]
-                            ) != nil ||
-                            xatCheckP16aMac(cliBin, comp, td) != nil)
+                            )) != nil ||
+                            (xatCheckP16aMac(cliBin, comp, td)) != nil)
                     }
                 }())
             )
@@ -1478,7 +1478,7 @@ func xatCheckP16cXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         writeFile(okMan, c1 + "\n" + c2Ok + "\n")
         writeFile(dynMan, d1 + "\n" + d2 + "\n")
         writeFile(dbadMan, d1 + "\n" + d3Bad + "\n")
-        return (xatExpectFailTokens(
+        return ((xatExpectFailTokens(
                 [
                     linkerBin,
                     "--manifest",
@@ -1494,8 +1494,8 @@ func xatCheckP16cXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 ],
                 ["Capability error"],
                 "Phase16C-xao-bad"
-            ) != nil ||
-            xatBindOk(
+            )) != nil ||
+            (xatBindOk(
                 ok(out, _err),
                 xatExecCheck(
                     [
@@ -1514,8 +1514,8 @@ func xatCheckP16cXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     "",
                     "Phase16C-xao-ok-link"
                 ),
-                (xatExpectOkTokens([okElf, "--call", "main-c"], ["0", "42"], "Phase16C-xao-ok-run") != nil ||
-                    xatBindOk(
+                ((xatExpectOkTokens([okElf, "--call", "main-c"], ["0", "42"], "Phase16C-xao-ok-run")) != nil ||
+                    (xatBindOk(
                         okd(outd, _errd),
                         xatExecCheck(
                             [
@@ -1534,8 +1534,8 @@ func xatCheckP16cXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                             "",
                             "Phase16C-xao-dyn-link"
                         ),
-                        (xatExpectOkTokens([dynElf, "--call", "main-d"], ["77"], "Phase16C-xao-dyn-run") != nil ||
-                            xatExpectFailTokens(
+                        ((xatExpectOkTokens([dynElf, "--call", "main-d"], ["77"], "Phase16C-xao-dyn-run")) != nil ||
+                            (xatExpectFailTokens(
                                 [
                                     linkerBin,
                                     "--manifest",
@@ -1551,9 +1551,9 @@ func xatCheckP16cXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                 ],
                                 ["Link error"],
                                 "Phase16C-xao-dyn-pure-ind"
-                            ) != nil)
-                    ) != nil)
-            ) != nil)
+                            )) != nil)
+                    )) != nil)
+            )) != nil)
     }
 }
 
@@ -1731,20 +1731,20 @@ func xatCheckP16c(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td: Any?) -
     return xatBindOk(
         ok(_out, _err),
         eb,
-        (xatExpectOkTokens(
+        ((xatExpectOkTokens(
                 [bpPos, "--call", "p16c-run"],
                 ["hi", "10", "(42 (11 21) \"hello-caps\" 42)"],
                 "Phase16C run pos"
-            ) != nil ||
-            xatBindOk(
+            )) != nil ||
+            (xatBindOk(
                 okd(outd, _errd),
                 xatExecCheck(
                     [cliBin, "--compiler", comp, "--file", lpDyn, "--caps", "io", "-O2", "--bin", bpDyn],
                     "",
                     "Phase16C build dyn"
                 ),
-                (xatCallOk(bpDyn, "p16c-dyn-run", "5\n6\n(6 7)", "Phase16C run dyn") != nil ||
-                    xatCheckCliRejectsLoop(
+                ((xatCallOk(bpDyn, "p16c-dyn-run", "5\n6\n(6 7)", "Phase16C run dyn")) != nil ||
+                    (xatCheckCliRejectsLoop(
                         cliBin,
                         comp,
                         td,
@@ -1899,10 +1899,10 @@ func xatCheckP16c(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ td: Any?) -
                                 "Phase16C-rej-fc-spawn"
                             ]
                         ]
-                    ) != nil ||
-                    xatCheckP16cXao(linkerBin, comp, td) != nil ||
-                    xatCheckP16cXaoTarg(linkerBin, comp, td) != nil)
-            ) != nil)
+                    )) != nil ||
+                    (xatCheckP16cXao(linkerBin, comp, td)) != nil ||
+                    (xatCheckP16cXaoTarg(linkerBin, comp, td)) != nil)
+            )) != nil)
     )
 }
 
@@ -1942,7 +1942,7 @@ func xatCheckP16d(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         )
     )
     let exp = "((hit 25) (num 5) (other \"skip\") timed0 timed25 (42 \"hi\") t (3 \"lo\"))"
-    return (xatChecks(
+    return ((xatChecks(
             _ok(
                 cliBin("--compiler", comp, "--file", lp, "--caps", "actors", "--bin", bp1),
                 "Built"(),
@@ -1953,7 +1953,7 @@ func xatCheckP16d(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 "Built"(),
                 "Phase16D build -O2"
             )
-        ) != nil ||
+        )) != nil ||
         ({
             let t0 = sysTimeNs()
             let er = xatFirstErr(
@@ -2015,7 +2015,7 @@ func xatCheckP16aXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let bad3Man = xatPutFile(xd, "bad3.manifest", u1 + "\n" + u2Bad3 + "\n")
     let bad3Elf = xatPathJoin(xd, "bad3_elf")
     let c4 = xatPathJoin(xd, "c4")
-    return (xatChecks(
+    return ((xatChecks(
             _fail(
                 linkerBin(
                     "--manifest",
@@ -2064,8 +2064,8 @@ func xatCheckP16aXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 ("Uniqueness error")(),
                 "Phase16A-xao-bad-mixedcase"
             )
-        ) != nil ||
-        xatBindOk(
+        )) != nil ||
+        (xatBindOk(
             ok(out, _err),
             xatExecCheck(
                 [
@@ -2085,7 +2085,7 @@ func xatCheckP16aXao(_ linkerBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 "Phase16A-xao-ok-link"
             ),
             xatCallOk(okElf, "main-u", "99", "Phase16A-xao-ok-run")
-        ) != nil)
+        )) != nil)
 }
 
 /// Write each `(file . source)` unit under `cd`, returning the manifest text (one absolute path per line).
@@ -2160,7 +2160,7 @@ func xatO4r9CliXaoCase(_ cliBin: Any?, _ comp: Any?, _ linkerBin: Any?, _ xd: An
             ok(out, _err),
             xatExecCheck(argv, "", label),
             ({
-                if xatContains(out, want) != nil {
+                if (xatContains(out, want)) != nil {
                     return nil
                 } else {
                     return label + " expected output containing '" + want + "', got: " + xatTrunc(out, 200)
@@ -2905,7 +2905,7 @@ func xatCheckP17ResultIoHygiene(_ cliBin: Any?, _ comp: Any?, _ libd: Any?, _ td
     let out = cadr(expanded)
     if !(expanded.0 == 0) {
         return "Phase17 result_io --macroexpand failed: " + nth(2, expanded)
-    } else if xatCheckAllTokens(
+    } else if (xatCheckAllTokens(
         out,
         [
             "_rio-path str)",
@@ -2914,7 +2914,7 @@ func xatCheckP17ResultIoHygiene(_ cliBin: Any?, _ comp: Any?, _ libd: Any?, _ td
             "_rio-stdin str)",
             "_rio-res (result/result"
         ]
-    ) != nil {
+    )) != nil {
         return "Phase17 result_io --macroexpand missing gensymed macro-local bindings"
     } else if (stringFind(out, "((rio-path str) rio-data)", 0) >= 0 ||
         stringFind(out, "((rio-data str) rio-path)", 0) >= 0 ||
@@ -2923,12 +2923,12 @@ func xatCheckP17ResultIoHygiene(_ cliBin: Any?, _ comp: Any?, _ libd: Any?, _ td
         stringFind(out, "((rio-stdin str) rio-stdin)", 0) >= 0) {
         return "Phase17 result_io --macroexpand emitted an ordinary macro-local binding"
     } else {
-        return (xatExpectOkTokens(append(argv, ["--bin", bin]), nil, "Phase17 build result_io hygiene fixture") != nil ||
-            xatExpectOkExact(
+        return ((xatExpectOkTokens(append(argv, ["--bin", bin]), nil, "Phase17 build result_io hygiene fixture")) != nil ||
+            (xatExpectOkExact(
                 [bin, "--call", "main", "--args", formatSexp(["payload", dst, "stdin", ["/bin/cat"]])],
                 "(t \"payload\" \"payload\" (0 \"stdin\" \"\") \"outer\")",
                 "Phase17 result_io caller names and swapped args"
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -3425,7 +3425,7 @@ func xatCheckP16e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
             true,
             "Phase16E-conc"
         ),
-        (xatFirstErr(
+        ((xatFirstErr(
                 [
                     xatCmdCallOk(
                         comp,
@@ -3441,7 +3441,7 @@ func xatCheckP16e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                         "Phase16E xa-jit-sandbox future/with-arena GC64K"
                     )
                 ]
-            ) != nil ||
+            )) != nil ||
             ({
                 let hygSrc = "(module M\n" + "  (export main)\n" + "  (def vec (a b) !io (print \"x\") a)\n" + "  (def vec-ref (a b) !io (print \"y\") b)\n" + "  (def main () (par-let ((x 1) (y 2)) (+ x y))))\n" + "(import M :only (main))\n" + "(def p16e-hyg-run () (main))\n"
                 let cgSrc = stringJoin(xatP16eMk180Defuns(0, 179, nil), "\n") + "\n"
@@ -3461,7 +3461,7 @@ func xatCheckP16e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                         let cgLp = xatPutFile(td, "p16e_180.aln", cgSrc)
                         let cgB1 = xatPathJoin(td, "p16e_180_o1_elf")
                         let cgB2 = xatPathJoin(td, "p16e_180_o2_elf")
-                        return (xatFirstErr(
+                        return ((xatFirstErr(
                                 [
                                     xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgB1, "Phase16E-par-cg-180 -O1"),
                                     xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", cgLp, cgB2, "Phase16E-par-cg-180 -O2"),
@@ -3486,8 +3486,8 @@ func xatCheckP16e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                         "Phase16E-par-cg-180 -O2 GC64K"
                                     )
                                 ]
-                            ) != nil ||
-                            xatCheckCliRejectsLoop(
+                            )) != nil ||
+                            (xatCheckCliRejectsLoop(
                                 cliBin,
                                 comp,
                                 td,
@@ -3498,7 +3498,7 @@ func xatCheckP16e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                         append(xatP16eAcrRejectCasesAt("-O1", "o1"), xatP16eAcrRejectCasesAt("-O2", "o2"))
                                     )
                                 )
-                            ) != nil)
+                            )) != nil)
                     }())
                 )
             }()) != nil)
@@ -3512,7 +3512,7 @@ func xatRunPhase17(_ cfg: Any?, _ td: Any?) -> Any? {
     let comp = cfg["compiler"]
     let cliBin = cfg["cli"]
     let linkerBin = cfg["linker"]
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatCheckP16a(cliBin, comp, td),
                 xatCheckP16aXao(linkerBin, comp, td),
@@ -3527,12 +3527,12 @@ func xatRunPhase17(_ cfg: Any?, _ td: Any?) -> Any? {
                 xatCheckP16e(cliBin, comp, td),
                 xatT21cRetGuards(cfg)
             ]
-        ) != nil ||
-        xatPass(
+        )) != nil ||
+        (xatPass(
             t0,
             "Phase 17",
             "!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02, refined-unit sibling-typed fields)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" + "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" + "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"
-        ) != nil)
+        )) != nil)
 }
 
 /// Return the Phase 18A generics fixture testing parameterized `(Option a)`, `(Result ok err)`, `(Box a)`, and nested generic `match`.

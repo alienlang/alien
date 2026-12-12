@@ -594,6 +594,11 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                             sym("if"),
                             vec![sym("!="), vec![sym("and"), sym("pal_flags"), 512], 0],
                             vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 2048]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("pal_flags"), 1024], 0],
+                            vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 131072]]
                         ]
                     ],
                     vec![
@@ -637,6 +642,11 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                             sym("if"),
                             vec![sym("!="), vec![sym("and"), sym("pal_flags"), 512], 0],
                             vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 128]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("pal_flags"), 1024], 0],
+                            vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 256]]
                         ]
                     ],
                     vec![
@@ -680,6 +690,11 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                             sym("if"),
                             vec![sym("!="), vec![sym("and"), sym("pal_flags"), 512], 0],
                             vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 128]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("pal_flags"), 1024], 0],
+                            vec![sym("set!"), sym("out"), vec![sym("or"), sym("out"), 256]]
                         ]
                     ]
                 ],
@@ -5312,6 +5327,11 @@ fn xa_air_rt_pal_compat_memory_and_time() -> Val {
                             sym("if"),
                             vec![sym("!="), vec![sym("and"), sym("lfl"), 16384], 0],
                             vec![sym("set!"), sym("pfl"), vec![sym("or"), sym("pfl"), 256]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("lfl"), 256], 0],
+                            vec![sym("set!"), sym("pfl"), vec![sym("or"), sym("pfl"), 1024]]
                         ],
                         vec![
                             sym("let*"),

@@ -2933,14 +2933,14 @@ function xavT2StepTokX64(ins, idx, rmap, proSp, lblToAir, tmap) {
       const ta = (tmap.has(sk) ? (tmap.get(sk) ?? null) : null);
       const tag = (al_equal(op, 92n) ? "(i2f " : "(f32tof64 ");
       return mapPut(tmap, dk, (stringp(ta) ? (tag + ta + ")") : ("inst:" + al_str(idx))));
-    } else if ((al_equal(op, 79n) &&
+    } else if (((al_equal(op, 79n) || al_equal(op, 259n)) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))) &&
       al_truthy(fixnump(nth(2n, ins))))) {
       const sk = ("g:" + al_str(nth(2n, ins)));
       const dk = ("f:" + al_str(nth(1n, ins)));
       return mapPut(tmap, dk, (tmap.has(sk) ? (tmap.get(sk) ?? null) : ("inst:" + al_str(idx))));
-    } else if ((al_equal(op, 80n) &&
+    } else if (((al_equal(op, 80n) || al_equal(op, 260n)) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))) &&
       al_truthy(fixnump(nth(2n, ins))))) {

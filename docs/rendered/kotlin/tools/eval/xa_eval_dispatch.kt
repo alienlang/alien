@@ -835,7 +835,7 @@ private fun xaeDispatchStrbuf(bname: String, args: List<Any?>, genv: Any?): Any?
         }
     )
     val prefix = "strbuf: expected builder, got "
-    if (r[0] == "err" && xaeStrPfxP(r[1], prefix) != null) {
+    if (r[0] == "err" && (xaeStrPfxP(r[1], prefix)) != null) {
         return xaeRaiseNonl(prefix + xaeTypeName(args.first) + "\n")
     } else {
         return xaeUnwrapGuardMv(r)

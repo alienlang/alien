@@ -377,9 +377,9 @@ private func xacCheckOnlyConflictErr(_ opts: XacOpts) -> Any {
     } else if opts["strict-c-abi"] != nil {
         return "--check-only cannot be combined with --strict-c-abi"
     } else if opts["a64-lse"] != nil {
-        return "--check-only cannot be combined with " + (opts["a64-lse"] == "off" ? "--no-a64-lse" : "--a64-lse")
+        return "--check-only cannot be combined with " + ((opts["a64-lse"] == "off" ? "--no-a64-lse" : "--a64-lse"))
     } else if opts["a64-dotprod"] != nil {
-        return "--check-only cannot be combined with " + (opts["a64-dotprod"] == "off" ? "--no-a64-dotprod" : "--a64-dotprod")
+        return "--check-only cannot be combined with " + ((opts["a64-dotprod"] == "off" ? "--no-a64-dotprod" : "--a64-dotprod"))
     } else if opts["assemble"] != nil {
         return "--check-only cannot be combined with --assemble"
     } else {
@@ -639,17 +639,17 @@ func xacRcCorpusPath() -> Any {
 // !caps: (!io !fs-ro !try)
 func xacReaderSelfTest() -> Int64 {
     let e1 = xacRcCheckAll(xacRcSnippets(), 0)
-    let impOk = (xacMayHaveImportP("(def a () '|\"|) (import m)") != nil &&
-        xacMayHaveImportP("(def a () '|;|) (IMPORT m)") != nil &&
-        xacMayHaveImportP("(ImPoRt m)") != nil &&
-        xacMayHaveImportP("(|i\\mport| m)") != nil &&
+    let impOk = ((xacMayHaveImportP("(def a () '|\"|) (import m)")) != nil &&
+        (xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) != nil &&
+        (xacMayHaveImportP("(ImPoRt m)")) != nil &&
+        (xacMayHaveImportP("(|i\\mport| m)")) != nil &&
         xacMayHaveImportP("\\") != nil &&
-        !(xacMayHaveImportP("(def a () 1)") != nil))
+        !((xacMayHaveImportP("(def a () 1)")) != nil))
     let argsOk = (xacValidateArgs("").0 != nil &&
-        (xacValidateArgs("  ")).0 != nil &&
-        (xacValidateArgs("; comment")).0 != nil &&
+        ((xacValidateArgs("  ")).0) != nil &&
+        ((xacValidateArgs("; comment")).0) != nil &&
         xacValidateArgs("()").0 != nil &&
-        (xacValidateArgs("(|a b| 2.5) ; comment")).0 != nil &&
+        ((xacValidateArgs("(|a b| 2.5) ; comment")).0) != nil &&
         ((xacValidateArgs("(42) (43)")).0) == nil &&
         ((xacValidateArgs("(42) tail")).0) == nil &&
         ((xacValidateArgs("(42 . 43)")).0) == nil)
@@ -679,14 +679,14 @@ func xacReaderSelfTest() -> Int64 {
     if cp == nil {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     } else {
-        print((e2 == nil ? "[PASS] " : "[FAIL] ") + "reader-corpus " + cp + (e2 == nil ? "" : ": " + e2))
+        print(((e2 == nil ? "[PASS] " : "[FAIL] ")) + "reader-corpus " + cp + ((e2 == nil ? "" : ": " + e2)))
     }
-    print((e1 == nil ? "[PASS] " : "[FAIL] ") + "reader-snippets" + (e1 == nil ? "" : ": " + e1))
-    print((e3 == nil ? "[PASS] " : "[FAIL] ") + "reader-agreed-syntax" + (e3 == nil ? "" : ": " + e3))
-    print((impOk != nil ? "[PASS] " : "[FAIL] ") + "import-prescan sees import after |...| tokens")
-    print((bOk != nil ? "[PASS] " : "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely")
-    print((argsOk != nil ? "[PASS] " : "[FAIL] ") + "--args accepts one proper list")
-    print((dupOk != nil ? "[PASS] " : "[FAIL] ") + "dup-scan detects cross-file generic (def (f a) ...) duplicates")
+    print(((e1 == nil ? "[PASS] " : "[FAIL] ")) + "reader-snippets" + ((e1 == nil ? "" : ": " + e1)))
+    print(((e3 == nil ? "[PASS] " : "[FAIL] ")) + "reader-agreed-syntax" + ((e3 == nil ? "" : ": " + e3)))
+    print(((impOk != nil ? "[PASS] " : "[FAIL] ")) + "import-prescan sees import after |...| tokens")
+    print(((bOk != nil ? "[PASS] " : "[FAIL] ")) + "bundle-concat strips per-file byte-0 shebangs safely")
+    print(((argsOk != nil ? "[PASS] " : "[FAIL] ")) + "--args accepts one proper list")
+    print(((dupOk != nil ? "[PASS] " : "[FAIL] ")) + "dup-scan detects cross-file generic (def (f a) ...) duplicates")
     if (e1 == nil &&
         e2 == nil &&
         e3 == nil &&
@@ -777,7 +777,7 @@ func xacAcrConflictErr(_ opts: XacOpts) -> Any {
         (opts["check-contracts"] != nil ||
             opts["debug-info"] != nil ||
             (opts["caps"] != nil && !(opts["caps"] == "all")))) {
-        return ("compile", "--acr on " + (opts["target"] != nil || "x86-64-linux" != nil) + " does not support --caps (other than all), --check-contracts or -g")
+        return ("compile", "--acr on " + ((opts["target"] != nil || "x86-64-linux" != nil)) + " does not support --caps (other than all), --check-contracts or -g")
     } else if (!(xacAcrObjTargetP(opts) != nil) && !(xacElfExeTargetP(opts) != nil)) {
         return ("compile", "--acr is not supported on " + opts["target"] + " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")
     } else if (!(xacAcrObjTargetP(opts) != nil) && (xacObjModeP(opts) != nil || opts["lib"] != nil)) {
@@ -1091,9 +1091,9 @@ func xacMtConflictErr(_ opts: XacOpts) -> Any {
     } else if (opts["android-api"] != nil && !(xacAndroidTargetP(opts) != nil)) {
         return ("cli", "--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " + tgt)
     } else if (opts["a64-lse"] != nil && !(xacAnyA64TargetP(opts) != nil)) {
-        return ("cli", (opts["a64-lse"] == "off" ? "--no-a64-lse" : "--a64-lse") + " is only supported on AArch64 targets; got " + tgt)
+        return ("cli", ((opts["a64-lse"] == "off" ? "--no-a64-lse" : "--a64-lse")) + " is only supported on AArch64 targets; got " + tgt)
     } else if (opts["a64-dotprod"] != nil && !(xacAnyA64TargetP(opts) != nil)) {
-        return ("cli", (opts["a64-dotprod"] == "off" ? "--no-a64-dotprod" : "--a64-dotprod") + " is only supported on AArch64 targets; got " + tgt)
+        return ("cli", ((opts["a64-dotprod"] == "off" ? "--no-a64-dotprod" : "--a64-dotprod")) + " is only supported on AArch64 targets; got " + tgt)
     } else if (opts["emit-modulemap"] != nil && opts["emit-header"] == nil) {
         return ("cli", "--emit-modulemap requires --emit-header <path>")
     } else if (ios != nil && opts["link-exe"] != nil) {
@@ -1192,7 +1192,7 @@ func xaCliMain() -> Int64 {
         return xacErr("no arguments given (use --help for usage)")
     } else {
         return xacLetOkWith(
-            e((xacListContainsP(args, "--json") != nil ? xacEmitJsonErr("cli", e, 1, t0) : xacErr(e))),
+            e(((xacListContainsP(args, "--json")) != nil ? xacEmitJsonErr("cli", e, 1, t0) : xacErr(e))),
             (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts0["args"]))),
             ({
                 let sourceOutputErr = xacSourceOutputConflictErr(opts0)

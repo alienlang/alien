@@ -2617,7 +2617,7 @@ xav_inst_needs_ubnd_p(Ins, Op) ->
 % -spec xav_inst_needs_ptr60_p(list(), integer()) -> boolean().
 xav_inst_needs_ptr60_p(Ins, Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 17; AlCase_1 =:= 26; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 92; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 106; AlCase_1 =:= 111; AlCase_1 =:= 114; AlCase_1 =:= 121; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 134; AlCase_1 =:= 171 -> true;
+        AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 17; AlCase_1 =:= 26; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 92; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 106; AlCase_1 =:= 111; AlCase_1 =:= 114; AlCase_1 =:= 121; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 134; AlCase_1 =:= 171; AlCase_1 =:= 259 -> true;
         31 -> case al_pairp(al_cdr(Ins)) of
             true ->
                 case (not (xav_i1(Ins) =:= 4)) of

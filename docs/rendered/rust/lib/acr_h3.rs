@@ -678,13 +678,13 @@ pub mod acr_h3 {
             if al_truthy(&(conn_specific(n, tail(head(fs))))) {
                 None
             } else if (n == "te") {
-                if (!(member("te", seen)).is_none()) {
+                if (!((member("te", seen)).is_none())) {
                     None
                 } else {
                     fields_allowed(tail(fs), allowed, cons("te", seen))
                 }
             } else if al_truthy(&(pseudo_p(n))) {
-                if ((member(n, allowed)).is_none() || (!(member(n, seen)).is_none())) {
+                if ((member(n, allowed)).is_none() || (!((member(n, seen)).is_none()))) {
                     None
                 } else {
                     fields_allowed(tail(fs), allowed, cons(n, seen))
@@ -1496,7 +1496,7 @@ pub mod acr_h3 {
     pub fn h3_uni_check(claimed: Vec<i64>, ty: i64) -> i64 {
         if (ty == 1) {
             259
-        } else if (((ty == 0) || (ty == 2) || (ty == 3)) && (!(member(ty, claimed)).is_none())) {
+        } else if (((ty == 0) || (ty == 2) || (ty == 3)) && (!((member(ty, claimed)).is_none()))) {
             259
         } else {
             0

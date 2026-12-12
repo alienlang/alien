@@ -121,7 +121,7 @@ fn xal_t18b_eff_flat(e: Val, em: Val, eps: Val, acc: Val) -> Val {
             cons(true, cons(low, acc))
         } else if (al_truthy(&(xal_eff_var_sym_p(e))) && em.contains_key(low)) {
             cons(true, xal_append_fast(em.get(low), acc))
-        } else if (al_truthy(&(xal_eff_var_sym_p(e))) && (!(member(low, eps)).is_none())) {
+        } else if (al_truthy(&(xal_eff_var_sym_p(e))) && (!((member(low, eps)).is_none()))) {
             cons(true, cons(low, acc))
         } else if al_truthy(&(xal_eff_var_sym_p(e))) {
             cons(None, low)
@@ -209,8 +209,8 @@ fn xal_t18b_syms(xs: Val) -> Val {
 // local
 fn xal_t18b_cap_in_p(c: String, b: Val) -> bool {
     (
-        (!(member(c, b)).is_none()) ||
-        (((c == "!fs-ro") || (c == "!fs-rw")) && (!(member("!fs", b)).is_none()))
+        (!((member(c, b)).is_none())) ||
+        (((c == "!fs-ro") || (c == "!fs-rw")) && (!((member("!fs", b)).is_none())))
     )
 }
 
@@ -354,7 +354,7 @@ pub fn xal_t18b_present_p(forms: Val) -> bool {
         true
     } else if (al_truthy(&(xal_t15_pimpl_p(head(forms)))) &&
         pairp(head(tail(head(forms)))) &&
-        (!(member(sym(":where"), head(tail(head(forms))))).is_none())) {
+        (!((member(sym(":where"), head(tail(head(forms))))).is_none()))) {
         true
     } else {
         xal_t18b_present_p(tail(forms))
@@ -1302,7 +1302,7 @@ fn xal_t18b_chk_impl_complete(tr: Val, defs: Val, binds: Val, what: String) -> V
 fn xal_t18b_missing_method(ms: Val, defs: Val) -> Val {
     if ms.is_none() {
         None
-    } else if (defs.contains_key(al_at(head(ms), 0)) || (!(al_at(head(ms), 5)).is_none())) {
+    } else if (defs.contains_key(al_at(head(ms), 0)) || (!((al_at(head(ms), 5)).is_none()))) {
         xal_t18b_missing_method(tail(ms), defs)
     } else {
         al_at(head(ms), 0)
@@ -1580,9 +1580,9 @@ fn xal_t18b_map_car(xs: Val) -> Val {
 /// Two impl target patterns unify (ignoring effect arguments, per Rule 11).
 // local
 fn xal_t18b_unify_pos(p: Val, q: Val, vp: Val, vq: Val) -> bool {
-    if (symbolp(p) && (!p.is_none()) && (!(member(p.to_string(), vp)).is_none())) {
+    if (symbolp(p) && (!p.is_none()) && (!((member(p.to_string(), vp)).is_none()))) {
         true
-    } else if (symbolp(q) && (!q.is_none()) && (!(member(q.to_string(), vq)).is_none())) {
+    } else if (symbolp(q) && (!q.is_none()) && (!((member(q.to_string(), vq)).is_none()))) {
         true
     } else if (pairp(p) &&
         pairp(q) &&
@@ -1693,7 +1693,7 @@ fn xal_t18b_find_inst_loop(is: Val, k: String) -> Val {
 /// Check whether a concrete tuple `tup` satisfies plain trait `tn` in `other-impls`.
 // local
 fn xal_t18b_other_impl_p(tn: String, tup: Val, st: Val) -> bool {
-    (!(member(format_sexp(tup), al_map_get_or(al_at(st, 5), tn, None))).is_none())
+    (!((member(format_sexp(tup), al_map_get_or(al_at(st, 5), tn, None))).is_none()))
 }
 
 /// Match a list of pattern types against concrete types over `vars`.
@@ -1743,7 +1743,7 @@ fn xal_t18b_match_eff_args(eas: Val, ieffs: Val, eps: Val, varmap: Val, em: Val,
         let actual = head(ieffs);
         let ep = head(eps);
         if (al_truthy(&(xal_eff_var_sym_p(ea))) &&
-            (!(member(string_downcase(ea.to_string()), iep_set)).is_none())) {
+            (!((member(string_downcase(ea.to_string()), iep_set)).is_none()))) {
             let ev = string_downcase(ea.to_string());
             let u = xal_t18b_eff_union(al_map_get_or(em, ev, None), actual);
             xal_t18b_match_eff_args(tail(eas), tail(ieffs), tail(eps), varmap, map_put(em, ev, u), iep_set, tn, ty)
@@ -1885,7 +1885,7 @@ fn xal_t18b_subst_binds(ks: Val, binds: Val, bm: Val, acc: Val) -> Val {
 /// Add instance `inst` to `st` if not already present.
 // local
 fn xal_t18b_add_inst(inst: Val, st: Val) -> Val {
-    if (inst.is_none() || (!(xal_t18b_find_inst(al_at(inst, 0), al_at(inst, 1), st)).is_none())) {
+    if (inst.is_none() || (!((xal_t18b_find_inst(al_at(inst, 0), al_at(inst, 1), st)).is_none()))) {
         st
     } else {
         vec![
@@ -2323,7 +2323,7 @@ fn xal_t18b_vars_in(stk: Val, tvars: Val, acc: Val) -> Val {
         xal_t18b_vars_in(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), tvars, acc)
     } else if (symbolp(head(stk)) &&
         (!head(stk).is_none()) &&
-        (!(member(head(stk).to_string(), tvars)).is_none()) &&
+        (!((member(head(stk).to_string(), tvars)).is_none())) &&
         (member(head(stk).to_string(), acc)).is_none()) {
         xal_t18b_vars_in(tail(stk), tvars, cons(head(stk).to_string(), acc))
     } else {
@@ -2816,7 +2816,7 @@ fn xal_t18b_res_method(tr: Val, mrec: Val, atys: Val, want: Val, st: Val) -> Val
     let tps = al_at(tr, 1);
     let ptys = xal_t18b_param_tys(al_at(mrec, 1), None);
     let m1 = xal_t18b_match_list(ptys, atys, tps, HashMap::new(), al_at(st, 6));
-    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!(al_at(mrec, 2)).is_none())) {
+    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!((al_at(mrec, 2)).is_none()))) {
         xal_t15_match(al_at(mrec, 2), want, tps, tail(m1), al_at(st, 6))
     } else {
         m1
@@ -3676,11 +3676,11 @@ fn xal_t18b_emit_forms(forms: Val, st: Val, reach: Val, dts: Val, has_roots: Val
             }
         } else if (al_eq(head(f), sym("type")) &&
             pairp(tail(f)) &&
-            (!(xal_t18b_dyn_in_type(nth(2, f), dts)).is_none())) {
+            (!((xal_t18b_dyn_in_type(nth(2, f), dts)).is_none()))) {
             xal_t18b_emit_forms(tail(forms), st, reach, dts, has_roots, acc)
         } else if (al_truthy(&(member(head(f), vec![sym("struct"), sym("defstruct"), sym("data")]))) &&
             pairp(tail(f)) &&
-            (!(xal_t18b_dyn_in_type(tail(tail(f)), dts)).is_none())) {
+            (!((xal_t18b_dyn_in_type(tail(tail(f)), dts)).is_none()))) {
             xal_t18b_emit_forms(tail(forms), st, reach, dts, has_roots, acc)
         } else {
             xal_t18b_emit_forms(tail(forms), st, reach, dts, has_roots, cons(f, acc))
@@ -3842,7 +3842,7 @@ fn xal_t18b_pure_insts(is: Val, acc: Val) -> Val {
 fn xal_t18b_unused_default(ms: Val, is: Val) -> Val {
     if ms.is_none() {
         None
-    } else if ((!(al_at(head(ms), 5)).is_none()) &&
+    } else if ((!((al_at(head(ms), 5)).is_none())) &&
         (!(al_truthy(&(xal_t18b_inherits_p(al_at(head(ms), 0), is)))))) {
         al_at(head(ms), 0)
     } else {
@@ -3855,7 +3855,7 @@ fn xal_t18b_unused_default(ms: Val, is: Val) -> Val {
 fn xal_t18b_inherits_p(m: String, is: Val) -> bool {
     if is.is_none() {
         None
-    } else if (!(al_at(head(is), 3)).contains_key(m)) {
+    } else if (!((al_at(head(is), 3)).contains_key(m))) {
         true
     } else {
         xal_t18b_inherits_p(m, tail(is))
@@ -4002,7 +4002,9 @@ fn xal_t18b_rounds(forms: Val, st: Val, reach: Val, direct_roots: Val, dts: Val,
                     ),
                     cons(true, xal_append_fast(al_at(r, 1), reverse(al_at(gg, 1))))
                 )
-            } else if ((!(al_at(gg, 3)).is_none()) && (n < 8) && (!(xal_t18b_serve_need(al_at(gg, 3), st)).is_none())) {
+            } else if ((!((al_at(gg, 3)).is_none())) &&
+                (n < 8) &&
+                (!((xal_t18b_serve_need(al_at(gg, 3), st)).is_none()))) {
                 xal_t18b_rounds(forms, xal_t18b_add_inst(xal_t18b_serve_need(al_at(gg, 3), st), st), reach, direct_roots, dts, has_roots, al_wrap((n + 1)))
             } else {
                 cons(None, al_at(gg, 1))

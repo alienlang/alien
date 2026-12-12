@@ -340,7 +340,7 @@ fn xal_t21c_parse_rec(e: Val, tparams: Val, depth: i64, nodes: i64, root: Val) -
             cons(true, cons(cons(e, None), n1))
         }
     } else if (symbolp(e) && (!e.is_none()) && (!(al_eq(e, true))) && (!(al_eq(e, sym("_"))))) {
-        if (!(member(e, tparams)).is_none()) {
+        if (!((member(e, tparams)).is_none())) {
             cons(true, cons(cons(0, vec![cons(e, 1)]), n1))
         } else {
             cons(None, concat("Type error: undeclared length parameter ", e.to_string()))
@@ -430,7 +430,7 @@ pub fn xal_t21c_lin_slot_ok_p(x: Val, tmap: Val) -> bool {
         None
     } else {
         let tps = (if tmap.is_none() { None } else { xal_t21c_tmap_zero_syms(map_keys(tmap), tmap, None) });
-        (!(head(xal_t21c_parse_lin(x, tps))).is_none())
+        (!((head(xal_t21c_parse_lin(x, tps))).is_none()))
     }
 }
 
@@ -576,7 +576,7 @@ fn xal_t21c_nested_len_p(ty: Val, top_p: bool, tparams: Val) -> bool {
             (!al_truthy(&(top_p))) &&
             ((!xal_vec_len_lit_p(tail(parts)).is_none()) ||
                 al_truthy(&(xal_t21c_lin_shape_p(tail(parts)))) ||
-                (symbolp(tail(parts)) && (!(member(tail(parts), tparams)).is_none())))) {
+                (symbolp(tail(parts)) && (!((member(tail(parts), tparams)).is_none()))))) {
             true
         } else if ((!parts.is_none()) && al_truthy(&(top_p))) {
             if (head(parts) == "vec") {
@@ -660,7 +660,7 @@ fn xal_t21c_add_term_vars(ts: Val, acc: Vec<Val>) -> Vec<Val> {
         acc
     } else {
         let v = head(head(ts));
-        xal_t21c_add_term_vars(tail(ts), (if (!(member(v, acc)).is_none()) { acc } else { cons(v, acc) }))
+        xal_t21c_add_term_vars(tail(ts), (if (!((member(v, acc)).is_none())) { acc } else { cons(v, acc) }))
     }
 }
 
@@ -694,7 +694,7 @@ fn xal_t21c_count_var_params(pents: Val, v: Val, n: i64) -> i64 {
     if pents.is_none() {
         n
     } else {
-        let has_v = (!(assoc(v, tail(al_at(head(pents), 3)))).is_none());
+        let has_v = (!((assoc(v, tail(al_at(head(pents), 3)))).is_none()));
         xal_t21c_count_var_params(tail(pents), v, (if al_truthy(&(has_v)) { al_wrap((n + 1)) } else { n }))
     }
 }

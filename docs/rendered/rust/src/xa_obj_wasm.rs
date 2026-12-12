@@ -1134,7 +1134,7 @@ pub fn xa_obj_wasm_pp_simple_push(xs: Val, pend: Val, lp: Val) -> Val {
 /// Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
 /// Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
 pub fn xa_obj_wasm_pp_match_spg(xs: Val, pend: Val, lp: Val) -> Val {
-    if ((pend < 0) || (!(al_eq((nth(0, lp)).get(pend), 1))) || (!(nth(2, lp)).get(pend).is_none())) {
+    if ((pend < 0) || (!(al_eq((nth(0, lp)).get(pend), 1))) || (!(((nth(2, lp)).get(pend)).is_none()))) {
         None
     } else {
         let p = xa_obj_wasm_pp_simple_push(xs, pend, lp);
@@ -1208,7 +1208,7 @@ pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, c
 pub fn xa_obj_wasm_pp_rw_set(op: Val, r: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     let v = head(r);
     let a = xa_obj_wasm_pp_flush(pend, acc);
-    if ((nth(0, lp)).get(v).is_none() && (nth(2, lp)).get(v).is_none()) {
+    if (((nth(0, lp)).get(v)).is_none() && ((nth(2, lp)).get(v)).is_none()) {
         xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, (if (op == 33) { xa_obj_wasm_drop(a) } else { a }))
     } else if (op == 33) {
         xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (if (pend < 0) { lc } else { 0 }), cs, a)
@@ -1221,7 +1221,7 @@ pub fn xa_obj_wasm_pp_rw_set(op: Val, r: Val, lp: Val, d: Val, w: Val, pend: Val
 pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if (!(v == pend)) {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
-    } else if (al_eq((nth(0, lp)).get(v), 1) && (nth(2, lp)).get(v).is_none()) {
+    } else if (al_eq((nth(0, lp)).get(v), 1) && ((nth(2, lp)).get(v)).is_none()) {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
     } else {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, acc))

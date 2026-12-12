@@ -450,7 +450,7 @@ func xalThreadExpandTopLoop(_ forms: Any?, _ n: Any?, _ used: Any?, _ acc: Any?)
             } else if ((hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") &&
                 pairp(f.1) &&
                 pairp(cddr(f)) &&
-                xalProperListP(nth(2, f)) != nil) {
+                (xalProperListP(nth(2, f))) != nil) {
                 let (ok, ps2, n1, u1) = xalThreadExpandParams(nth(2, f), n, used, nil)
                 if ok == nil {
                     return (nil, ps2)
@@ -465,7 +465,7 @@ func xalThreadExpandTopLoop(_ forms: Any?, _ n: Any?, _ used: Any?, _ acc: Any?)
             } else if ((hn == "law" || hn == "bidi-law" || hn == "verify-theorem") &&
                 xalProperListLen(f) >= 5 &&
                 symbolp(cadr(f)) &&
-                xalProperListP(nth(2, f)) != nil) {
+                (xalProperListP(nth(2, f))) != nil) {
                 let (ok1, l2, n1, u1) = xalThreadExpandExpr(nth(3, f), n, used)
                 if ok1 == nil {
                     return (nil, l2)
@@ -769,7 +769,7 @@ func xalTranslateValidate(_ tdecls: Any?, _ defuns: Any?, _ laws: Any?, _ topOth
 func xalCollectReqNames(_ defuns: Any?, _ tenv: Any?, _ acc: Any?) -> Any? {
     if defuns == nil {
         return acc
-    } else if (defuns.0[6] != nil || xalT14SignatureProofP(defuns.0, tenv) != nil) {
+    } else if (defuns.0[6] != nil || (xalT14SignatureProofP(defuns.0, tenv)) != nil) {
         return xalCollectReqNames(defuns.1, tenv, acc.merging([defuns.0[0]: true]) { _, new in new })
     } else {
         return xalCollectReqNames(defuns.1, tenv, acc)
@@ -835,7 +835,7 @@ private func xalCheckLawReqCalls(_ laws: [Any], _ reqs: [String: Bool]) -> (Bool
 private func xalLineTheoremName(_ s: String, _ i: Int64, _ eol: Int64) -> Any {
     let atP = stringEqAt(s, i, "@[")
     let k = ({
-        if stringEqAt(s, i, "theorem ") != nil {
+        if (stringEqAt(s, i, "theorem ")) != nil {
             return i + 8
         } else if atP != nil {
             let j = stringFind(s, "] theorem ", i)
@@ -889,7 +889,7 @@ private func xalCollectTheoremNames(_ s: String, _ i: Int64, _ acc: [String]) ->
 /// Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
 /// so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
 private func xalPreludeAxiomAudits(_ sPre: String, _ body: String, _ usePre: Any?) -> String {
-    if (usePre != nil || !(xalStrContainsP(body, "\n#print axioms ") != nil)) {
+    if (usePre != nil || !((xalStrContainsP(body, "\n#print axioms ")) != nil)) {
         return ""
     } else {
         let rnames = xalCollectTheoremNames(sPre, 0, nil)
@@ -1126,7 +1126,7 @@ func xalTranslateProgramRoots(_ forms0: Any?, _ modName: Any?, _ usePre: Any?, _
         xalFailMv4,
         (_internal(
             ({
-                if xalHasSymLoop([forms0], "__xat_match_field") != nil {
+                if (xalHasSymLoop([forms0], "__xat_match_field")) != nil {
                     return (nil, "Type error: reserved ADT field marker")
                 } else if (xalT15FindSym([forms0], "__xal_t18_")) != nil {
                     return (nil, "Reserved extractor name is not allowed in source: __xal_t18_")
@@ -1203,7 +1203,7 @@ private func xalT9cReservedHit(_ stk: [Any]) -> String? {
         return nil
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        xalStrContainsP(stringDowncase(String(stk.0)), "__xat_") != nil) {
+        (xalStrContainsP(stringDowncase(String(stk.0)), "__xat_")) != nil) {
         return String(stk.0)
     } else if pairp(stk.0) {
         return xalT9cReservedHit((caar(stk), (cdar(stk), stk.1)))
@@ -1298,7 +1298,7 @@ private func xalT9cSplitAt(_ xs: Any, _ n: Int64, _ acc: [Any]) -> (Any, Any) {
 /// Recognizes a def's effect annotation, either one `!tag` symbol or a parenthesized list of them.
 private func xalT9cEffSpecP(_ x: Any) -> Bool {
     return (xalSymBangP(x) != nil ||
-        (pairp(x) && xalProperListP(x) != nil && xalListAllP({ (y) in xalSymBangP(y) }, x) != nil))
+        (pairp(x) && xalProperListP(x) != nil && (xalListAllP({ (y) in xalSymBangP(y) }, x)) != nil))
 }
 
 /// Structural type comparison with ASCII case folding: an impl signature must equal the trait signature with
@@ -1473,7 +1473,7 @@ private func xalT9cReservedBaseP(_ low: String) -> Bool {
         low == "unquote" ||
         low == "unquote-splicing" ||
         low == "quasiquote" ||
-        xalStrStartsWithP(low, "__") != nil ||
+        (xalStrStartsWithP(low, "__")) != nil ||
         !(xalT9cHasLetterP(low, 0)))
 }
 
@@ -2551,7 +2551,7 @@ private func xalT9cLowerImpl(_ f: Any, _ traits: [String: Any], _ impls: [String
         symbolp(hdr.0) &&
         hdr.0 != nil &&
         ((symbolp(nth(1, hdr)) && (nth(1, hdr)) != nil) ||
-            (pairp(nth(1, hdr)) && xalProperListP(nth(1, hdr)) != nil))) {
+            (pairp(nth(1, hdr)) && (xalProperListP(nth(1, hdr))) != nil))) {
         return (nil, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
     } else {
         let tlow = stringDowncase(String(hdr.0))
@@ -2570,7 +2570,7 @@ private func xalT9cLowerImpl(_ f: Any, _ traits: [String: Any], _ impls: [String
         let key = tlow + "/" + ctys
         if !(traits.index(forKey: tlow) != nil) {
             return (nil, "Trait error: impl of undeclared trait " + tlow)
-        } else if !(xalT9cConcreteTyP(cty, mts) || (gen && xalT9cContainerTyP(cty, mts) != nil)) {
+        } else if !(xalT9cConcreteTyP(cty, mts) || (gen && (xalT9cContainerTyP(cty, mts)) != nil)) {
             return (nil, "Trait error: unmodeled trait type " + ctys + "; only i64, bool, str and declared pure struct or data types whose fields are" + " themselves modelled may carry an impl, and a container type only through a" + " parameterized impl")
         } else if (impls.index(forKey: key) != nil) {
             return (nil, "Trait error: duplicate impl of trait " + tlow + " for " + ctys)
@@ -3702,7 +3702,7 @@ private func xalT9cPlainRetTy(_ hn: String, _ atys: [Any], _ ctx: [Any]) -> Any 
     if dr != nil {
         if (chk != nil &&
             (ctx[8].index(forKey: hn) != nil) &&
-            !(xalT9cPsigAllKnownP(ctx[8][hn], atys) != nil)) {
+            !((xalT9cPsigAllKnownP(ctx[8][hn], atys)) != nil)) {
             return nil
         } else {
             return dr

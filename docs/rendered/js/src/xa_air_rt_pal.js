@@ -571,6 +571,11 @@ function xaAirRtPalCoreOpenFlags() {
               sym("if"),
               [sym("!="), [sym("and"), sym("pal_flags"), 512n], 0n],
               [sym("set!"), sym("out"), [sym("or"), sym("out"), 2048n]]
+            ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("pal_flags"), 1024n], 0n],
+              [sym("set!"), sym("out"), [sym("or"), sym("out"), 131072n]]
             ]
           ],
           [
@@ -614,6 +619,11 @@ function xaAirRtPalCoreOpenFlags() {
               sym("if"),
               [sym("!="), [sym("and"), sym("pal_flags"), 512n], 0n],
               [sym("set!"), sym("out"), [sym("or"), sym("out"), 128n]]
+            ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("pal_flags"), 1024n], 0n],
+              [sym("set!"), sym("out"), [sym("or"), sym("out"), 256n]]
             ]
           ],
           [
@@ -657,6 +667,11 @@ function xaAirRtPalCoreOpenFlags() {
               sym("if"),
               [sym("!="), [sym("and"), sym("pal_flags"), 512n], 0n],
               [sym("set!"), sym("out"), [sym("or"), sym("out"), 128n]]
+            ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("pal_flags"), 1024n], 0n],
+              [sym("set!"), sym("out"), [sym("or"), sym("out"), 256n]]
             ]
           ]
         ],
@@ -4900,6 +4915,11 @@ function xaAirRtPalCompatMemoryAndTime() {
               sym("if"),
               [sym("!="), [sym("and"), sym("lfl"), 16384n], 0n],
               [sym("set!"), sym("pfl"), [sym("or"), sym("pfl"), 256n]]
+            ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("lfl"), 256n], 0n],
+              [sym("set!"), sym("pfl"), [sym("or"), sym("pfl"), 1024n]]
             ],
             [
               sym("let*"),

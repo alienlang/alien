@@ -298,16 +298,16 @@ fn xav_amir_step_fpm_fast(ins: Vec<Val>, prev_ins: Val, rsp: i64, framed: bool, 
 /// code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 /// no mark follows (op 95's XMM escape checks, for an unknown offset).
 pub fn xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: i64, framed: bool, b: i64, i: i64) -> bool {
-    if (!(xav_fp_base_ea(b, rsp, framed, fpm)).is_none()) {
+    if (!((xav_fp_base_ea(b, rsp, framed, fpm)).is_none())) {
         true
     } else {
-        if (!(xav_fp_base_ea(i, rsp, framed, fpm)).is_none()) {
+        if (!((xav_fp_base_ea(i, rsp, framed, fpm)).is_none())) {
             true
         } else {
-            if (!(xav_fpm_tc_prov(fpm, b)).is_none()) {
+            if (!((xav_fpm_tc_prov(fpm, b)).is_none())) {
                 true
             } else {
-                if (!(xav_fpm_tc_prov(fpm, i)).is_none()) {
+                if (!((xav_fpm_tc_prov(fpm, i)).is_none())) {
                     true
                 } else {
                     al_or(xav_amir_llbl_reg_p(fpm, b), || xav_amir_llbl_reg_p(fpm, i))
@@ -341,8 +341,8 @@ fn xav_amir_fn_t2_in_b(rt_tbls: Val, fn_name: String) -> i64 {
 fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap, t2_in_b: i64) -> bool {
     if (mkind == 6) {
         (
-            (!(xav_fp_base_ea(base, rsp, framed, fpm)).is_none()) ||
-            (!(xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none())
+            (!((xav_fp_base_ea(base, rsp, framed, fpm)).is_none())) ||
+            (!((xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none()))
         )
     } else if (!((mkind == 1) || (mkind == 2))) {
         None
@@ -486,7 +486,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
     } else if (al_truthy(&(xav_flag_pm(flags, 1024))) &&
         al_truthy(&(framed)) &&
         (meta_ngc > 0) &&
-        (!(xav_amir_uncounted_gc_addr_off(ins, rsp, framed, fpm, meta_ngc, gc_lo)).is_none())) {
+        (!((xav_amir_uncounted_gc_addr_off(ins, rsp, framed, fpm, meta_ngc, gc_lo)).is_none()))) {
         let loff = xav_amir_uncounted_gc_addr_off(ins, rsp, framed, fpm, meta_ngc, gc_lo);
         (None, st, concat(fn_name, "@", idx.to_string(), ": address of GC slot [rbp", loff.to_string(), "] escapes outside the counted window (nslots=", nslots.to_string(), ")"))
     } else if ((mkind == 2) &&
@@ -505,7 +505,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
         (None, st, concat(fn_name, "@", idx.to_string(), ": frame, thread-context or code-label word escapes into an XMM register"))
     } else if (al_truthy(&(is_sib_wr)) && (!be.is_none())) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": forbidden SIB store via ", xav_reg_name(base)))
-    } else if (al_truthy(&(is_sib_wr)) && (!(xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none())) {
+    } else if (al_truthy(&(is_sib_wr)) && (!((xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none()))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": forbidden SIB store with frame-derived index"))
     } else if (al_truthy(&(is_bd)) && (!al_truthy(&(framed))) && al_truthy(&(fb)) && (fea < rsp)) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": unframed access [", xav_reg_name(base), "+", disp.to_string(), "] below rsp"))
@@ -626,7 +626,8 @@ fn xav_amir_step_regs_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, l2b: XaiS
         "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
     } else if (al_truthy(&(fpm_ne)) &&
         al_truthy(&(is_sib_wr)) &&
-        ((!(xav_fpm_tc_prov(fpm, base)).is_none()) || (!(xav_fpm_tc_prov(fpm, xav_i2(ins))).is_none()))) {
+        ((!((xav_fpm_tc_prov(fpm, base)).is_none())) ||
+            (!((xav_fpm_tc_prov(fpm, xav_i2(ins))).is_none())))) {
         "forbidden SIB store into the thread context"
     } else if (!(xav_amir_implicit_mem_err(ins, fpm) == "")) {
         xav_amir_implicit_mem_err(ins, fpm)
@@ -870,8 +871,8 @@ fn xav_amir_stack_read_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstV
     let w = (if (op == 19) { 8 } else { width });
     let u = (if a.is_none() { None } else { xav_fpm_us(fpm) });
     if ((mkind == 6) &&
-        ((!(xav_fp_base_ea(base, rsp, framed, fpm)).is_none()) ||
-            (!(xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none()))) {
+        ((!((xav_fp_base_ea(base, rsp, framed, fpm)).is_none())) ||
+            (!((xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none())))) {
         "R4 violation: SIB load through a frame register"
     } else if al_eq(be, sym("raw")) {
         "R4 violation: load through a frame address of unknown offset"
@@ -1027,7 +1028,8 @@ fn xav_amir_step_regs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
                 (op == 71) ||
                 (op == 79) ||
                 (op == 92) ||
-                (op == 150)))) {
+                (op == 150) ||
+                (op == 259)))) {
         ""
     } else {
         xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be, xav_rt_in_raw_mv_p(rt_tbls, fn_name))
@@ -3816,7 +3818,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Val, code_l
         let llist = nth(5, idx_res);
         let need_ptr60 = nth(7, idx_res);
         let cd0 = (if al_truthy(&(need_ptr60)) { 72057594037927936 } else { 0 });
-        let cfi_p = if (!(nth(8, idx_res)).is_none()) {
+        let cfi_p = if (!((nth(8, idx_res)).is_none())) {
             true
         } else {
             {
@@ -3968,8 +3970,8 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 248))) {
-            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..248): ", ins.to_string()), code_lbls, owners, dup_err, ll)
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 260))) {
+            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..260): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         } else {
@@ -4028,7 +4030,7 @@ fn xav_amir_pre_fns(fents: Val, code_lbls: XaiStrSet, owners: XaiStrStrMap, dup_
     } else {
         let fe = head(fents);
         let flen = (if pairp(fe) { xav_list_len(fe) } else { -1 });
-        let cl0 = if (pairp(fe) && (!(nth(0, fe)).is_none())) {
+        let cl0 = if (pairp(fe) && (!((nth(0, fe)).is_none()))) {
             map_put(code_lbls, xav_lbl_key((nth(0, fe)).to_string()), true)
         } else {
             code_lbls
@@ -4067,7 +4069,7 @@ pub fn xav_amir_dump_pre(form: Val) -> Val {
         ("malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)", HashMap::new(), None, None)
     } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
         ("empty xa-air-mir-dump (no AIR or MIR input)", HashMap::new(), None, None)
-    } else if (!(xav_mir_dump_form_ev_err(form, "x64")).is_none()) {
+    } else if (!((xav_mir_dump_form_ev_err(form, "x64")).is_none())) {
         (concat("[", (nth(1, form)).to_string(), " MIR] ", (xav_mir_dump_form_ev_err(form, "x64")).to_string()), HashMap::new(), None, None)
     } else {
         let (owners0, jerr) = if (xav_list_len(nth(4, form)) < 0) {

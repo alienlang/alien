@@ -2199,7 +2199,7 @@ pub fn xa_air_opt_licm_sink_has_box_insts_p(insts: Vec<Val>, i: i64, n: i64) -> 
     if (i >= n) {
         None
     } else if (al_truthy(&(xa_air_opt_licm_sink_alloc_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i)))))) &&
-        (!(xa_air_opt_licm_sink_box_at(insts, i, n)).is_none())) {
+        (!((xa_air_opt_licm_sink_box_at(insts, i, n)).is_none()))) {
         true
     } else {
         xa_air_opt_licm_sink_has_box_insts_p(insts, al_wrap((i + 1)), n)
@@ -2387,8 +2387,8 @@ pub fn xa_air_opt_licm_sink_entry_ok_p(blk: Val, r: Val) -> Val {
     let k = xa_air_opt_licm_sink_pfx(insts, 0, insts.len());
     let w = map_put(HashMap::new(), r, true);
     (
-        (head(xa_air_opt_licm_sink_ops(xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(blk), None), 0, w, HashMap::new(), HashMap::new(), None))).get(r).is_none() &&
-        (head(xa_air_opt_licm_sink_use_insts(insts, 0, k, 0, w, HashMap::new(), cons(HashMap::new(), None)))).get(r).is_none()
+        ((head(xa_air_opt_licm_sink_ops(xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(blk), None), 0, w, HashMap::new(), HashMap::new(), None))).get(r)).is_none() &&
+        ((head(xa_air_opt_licm_sink_use_insts(insts, 0, k, 0, w, HashMap::new(), cons(HashMap::new(), None)))).get(r)).is_none()
     )
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,33 +16,11 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-// local
-fn xar_kt_strip_outer_parens_loop(s: String, i: i64, n: i64, d: i64) -> bool {
-    if (i >= al_wrap((n - 1))) {
-        (d == 1)
-    } else if (al_at(s, i) == 40) {
-        xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, al_wrap((d + 1)))
-    } else if (al_at(s, i) == 41) {
-        if (d <= 1) {
-            None
-        } else {
-            xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, al_wrap((d - 1)))
-        }
-    } else {
-        xar_kt_strip_outer_parens_loop(s, al_wrap((i + 1)), n, d)
-    }
-}
-
-/// Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+/// Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 // local
 fn xar_kt_strip_outer_parens(s: String) -> String {
-    let n = s.len();
-    if ((n >= 2) &&
-        (al_at(s, 0) == 40) &&
-        (al_at(s, al_wrap((n - 1))) == 41) &&
-        al_truthy(&(xar_kt_strip_outer_parens_loop(s, 1, n, 1)))) {
-        (&s[1..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    if al_truthy(&(xar_balanced_wrap_p(s, 40, 41))) {
+        (&s[1..al_wrap((s.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         s
     }
@@ -362,7 +340,7 @@ fn xar_kt_when_subj_pat_p(pat: Val, env: Val, stbl: Val) -> bool {
     } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
         true
     } else if (symbolp(head(pat)) &&
-        (!(xar_kt_prescan_lookup("__kt_adts", head(pat).to_string(), env, stbl)).is_none())) {
+        (!((xar_kt_prescan_lookup("__kt_adts", head(pat).to_string(), env, stbl)).is_none()))) {
         xar_all_p(
             tail(pat),
             (|p| {
@@ -526,7 +504,7 @@ fn xar_kt_pat_binds(pat: Val, access: String, env: Val, stbl: Val, acc: Val) -> 
         if ((nm == "_") ||
             (nm == "nil") ||
             (nm == "t") ||
-            (!(xar_kt_prescan_lookup("__kt_adts", nm, env, stbl)).is_none())) {
+            (!((xar_kt_prescan_lookup("__kt_adts", nm, env, stbl)).is_none()))) {
             acc
         } else {
             cons(cons(pat, access), acc)

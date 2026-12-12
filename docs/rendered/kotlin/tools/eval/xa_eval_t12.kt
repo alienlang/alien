@@ -49,7 +49,7 @@ fun xaeT12SingletonOkP(pt: String, v: Any?): Boolean {
 
 // Recognizes a length-variable vector descriptor `xlen:<head>:<var>`, built for `(f64-vec N)` with a symbolic N.
 fun xaeT12LenvarPtP(pt: Any?): Boolean {
-    return (stringp(pt) && xaeStrPfxP(pt, "xlen:") != null)
+    return (stringp(pt) && (xaeStrPfxP(pt, "xlen:")) != null)
 }
 
 // Container head name of a length-variable descriptor (`vec`, `f64-vec`, `u8-vec`, ...).
@@ -93,7 +93,7 @@ fun xaeT12LenSymP(x: Any?): Boolean {
 
 // Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 fun xaeT12ChkLenvarScope(x: Any?, tpset: Any?, texpr: Any?): Any? {
-    if (xaeT12LenSymP(x) && !(xaeLrTpP(tpset, stringDowncase(x.toString())) != null)) {
+    if (xaeT12LenSymP(x) && !((xaeLrTpP(tpset, stringDowncase(x.toString()))) != null)) {
         return xaeRaise("Type error: undeclared length variable " + stringDowncase(x.toString()) + " in " + xaeFormatSexp(texpr))
     } else {
         return true
@@ -301,7 +301,7 @@ fun xaeT12RaiseTapp(texpr: Any?, smap: Any?): Any? {
 // checked over the whole program by `xae-t12-sc-walk`.
 fun xaeT12ChkBinderTpOwn(texpr: Any?, smap: Any?, tpset: Any?): Any? {
     if (xaeT12BinderTpP(texpr, smap, tpset) &&
-        !(smap.getOrDefault("__all_tparams", emptyMap())).containsKey(stringDowncase(cadr(texpr).toString()))) {
+        !((smap.getOrDefault("__all_tparams", emptyMap())).containsKey(stringDowncase(cadr(texpr).toString())))) {
         return xaeT12ChkBinderTp(texpr, smap, tpset)
     } else {
         return true
@@ -1803,7 +1803,7 @@ fun xaeT12AnyRefinedFieldP(xs: Any?, smap: Any?): Boolean {
         !pairp(xs) -> {
             return null
         }
-        xaeT12FieldRefinedP(xs.first, smap) != null -> {
+        (xaeT12FieldRefinedP(xs.first, smap)) != null -> {
             return true
         }
         else -> {
@@ -1875,6 +1875,8 @@ fun xaeT12FvBinderHeadP(s: String): Boolean {
         s == "par-let" ||
         s == "bind" ||
         s == "mv-let" ||
+        s == "if-some" ||
+        s == "when-some" ||
         s == "case" ||
         s == "match" ||
         s == "recv-match" ||
@@ -2333,7 +2335,7 @@ fun xaeT12CtrRefElems(u: Any?, smap: Any?): Any? {
     if (pairp(u) &&
         symbolp(u.first) &&
         u.first != null &&
-        stringEqAt(u.first.toString(), 0L, "!") != null) {
+        (stringEqAt(u.first.toString(), 0L, "!")) != null) {
         return null
     } else {
         return xaeT12CtrElems(u, smap)
@@ -2569,6 +2571,20 @@ fun xaeT12FvPushBinder(e: Any?, sc: Any?, smap: Any?, rem: Any?): Any? {
                 xaeT12FvPushInitsSeq(bs, sc, xaeT12FvPushBody(cddr(e), nsc, rem))
             )
         }
+        (hs == "if-some" || hs == "when-some") -> {
+            val sbs = if (pairp(bs) && symbolp(bs.first)) listOf(bs) else bs
+            val snsc = xaeT12FvAddNames(sbs, sc)
+            val rest = cddr(e)
+            val thenEs = if (hs == "if-some") if (pairp(rest)) listOf(rest.first) else null else rest
+            val elseEs = if (hs == "if-some" && pairp(rest)) rest.second else null
+            return xaeT12FvPushBndSpecs(
+                sbs,
+                sc,
+                true,
+                smap,
+                xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem)))
+            )
+        }
         (hs == "bind" || hs == "mv-let") -> {
             return xaeT12FvPushVarSpecs(
                 bs,
@@ -2708,7 +2724,7 @@ fun xaeT12ChkAliasFv(f: Any?, smap: Any?, bans: Any?, mode: Long): Any? {
     if (!(pairp(f) &&
         xaeProperListLenLoop(f, 0L) == 3L &&
         (xaeT12RefineShapeP(nth(2L, f)) ||
-            xaeT15RecordFormP(nth(2L, f)) != null ||
+            (xaeT15RecordFormP(nth(2L, f))) != null ||
             xaeT12CtrFormP(nth(2L, f), smap)))) {
         return true
     } else {
@@ -2835,7 +2851,7 @@ fun xaeT12RecAliasSeed(tfs: Any?, acc: Any?): Any? {
         !pairp(tfs) -> {
             return acc
         }
-        xaeT15RecordFormP(nth(2L, tfs.first)) != null -> {
+        (xaeT15RecordFormP(nth(2L, tfs.first))) != null -> {
             return xaeT12RecAliasSeed(tfs.second, xaeT12AddNom(cadr(tfs.first), acc))
         }
         else -> {
@@ -4005,7 +4021,7 @@ fun xaeT12ScPushDecl(f: Any?, hs: String, env: Any?, stk: Any?, smap: Any?): Any
         !(xaeProperListLenLoop(f, 0L) == 3L) -> {
             return stk
         }
-        xaeT15RecordFormP(nth(2L, f)) != null -> {
+        (xaeT15RecordFormP(nth(2L, f))) != null -> {
             return xaeT12ScPushRawLeaves(xaeT12RecLeaves(listOf(nth(2L, f)), null), env, stk, smap)
         }
         (symbolp(cadr(f)) && cadr(f) != null && xaeT12RefineP(nth(2L, f), smap, env.second)) -> {
@@ -4069,6 +4085,20 @@ fun xaeT12ScPush(x: Any?, hs: String, env: Any?, stk: Any?, smap: Any?): Any? {
                 env,
                 true,
                 xaeT12ScPushSeq(xaeT12NthOr(1L, x), env, xaeT12Tail(2L, x), stk),
+                smap
+            )
+        }
+        (hs == "if-some" || hs == "when-some") -> {
+            val bs0 = xaeT12NthOr(1L, x)
+            val sbs = if (pairp(bs0) && symbolp(bs0.first)) listOf(bs0) else bs0
+            val rest = xaeT12Tail(2L, x)
+            val thenEs = if (hs == "if-some") if (pairp(rest)) listOf(rest.first) else null else rest
+            val elseEs = if (hs == "if-some" && pairp(rest)) rest.second else null
+            return xaeT12ScPushBndSpecs(
+                sbs,
+                env,
+                true,
+                xaeT12ScPushSeq(sbs, env, thenEs, xaeT12ScPushList(elseEs, env, stk)),
                 smap
             )
         }
@@ -4502,6 +4532,14 @@ fun xaeT12ScChkNode(x: Any?, hs: String, env: Any?, smap: Any?): Any? {
         hs == "let*" -> {
             return xaeT12ScChkSeq(xaeT12NthOr(1L, x), env.first, smap, tps)
         }
+        (hs == "if-some" || hs == "when-some") -> {
+            val bs = xaeT12NthOr(1L, x)
+            if (pairp(bs) && pairp(bs.first)) {
+                return xaeT12ScChkSeq(bs, env.first, smap, tps)
+            } else {
+                return true
+            }
+        }
         (hs == "bind" || hs == "mv-let") -> {
             return xaeT12ScChkVars(
                 xaeT12NthOr(1L, x),
@@ -4697,7 +4735,7 @@ fun xaeT12ChkExported(forms: Any?, smap: Any?, privmap: Any?): Any? {
             f.first != null &&
             stringDowncase(f.first.toString()) == "type" &&
             xaeProperListLenLoop(f, 0L) == 3L)
-        val rec = (ty != null && xaeT15RecordFormP(nth(2L, f)) != null)
+        val rec = (ty != null && (xaeT15RecordFormP(nth(2L, f))) != null)
         val hdr = if (ty != null) cadr(f) else null
         val ctr = (ty != null && !(rec != null) && !(xaeT12CtralName(hdr, smap, emptyMap()) == ""))
         val nm = run {
@@ -4935,7 +4973,7 @@ fun xaeT12ModCtrP(texpr: Any?, tpset: Any?, env: Any?): Boolean {
         xaeProperListP(texpr) != null &&
         symbolp(texpr.first) &&
         texpr.first != null &&
-        run {
+        (run {
             val h = stringDowncase(texpr.first.toString())
             val n = xaeProperListLenLoop(texpr, 0L)
             (((n == 2L && (h == "list" || h == "vec" || h == "vector" || h == "pvec" || h == "!vec")) ||
@@ -4948,7 +4986,7 @@ fun xaeT12ModCtrP(texpr: Any?, tpset: Any?, env: Any?): Boolean {
                     env[5],
                     env[6]
                 )) == null)
-        } != null)
+        }) != null)
 }
 
 // True for a container annotation the module rewriter reads (`xae-t12-mod-ctr-p`) whose key or element types reach an

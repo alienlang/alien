@@ -12,7 +12,7 @@ func xarEnsureCacheDirSlow(_ dir: String) -> XarResult {
     if (rc == 0 && xarAbsPathP(out) != nil) {
         return (true, out)
     } else if rc == 2 {
-        return (nil, "Security error: refusing symlinked cache directory: " + (Int64(out.count) > 0 ? out : dir))
+        return (nil, "Security error: refusing symlinked cache directory: " + ((Int64(out.count) > 0 ? out : dir)))
     } else if rc == 3 {
         return (nil, "cache directory path is not a directory: " + dir)
     } else if rc == 4 {
@@ -29,7 +29,7 @@ func xarEnsureCacheDirSlow(_ dir: String) -> XarResult {
 /// Check whether a mode-0600 nlink=1 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
 // !caps: (!fs-ro !exec !try)
 func xarCacheSentinelOkP(_ canonDir: String, _ procSt: XarVecres, _ mnts: Any) -> Bool {
-    if !(vecGetOr(procSt, 2, nil) != nil && xarPosixDacMountP(mnts, canonDir) != nil) {
+    if !((vecGetOr(procSt, 2, nil)) != nil && (xarPosixDacMountP(mnts, canonDir)) != nil) {
         return nil
     } else {
         let uidStr = vecGetOr(procSt, 1, "")
@@ -40,8 +40,8 @@ func xarCacheSentinelOkP(_ canonDir: String, _ procSt: XarVecres, _ mnts: Any) -
         } else {
             let bs = xarStatBatch(nil, [canonDir, sent])
             if (bs.0 == nil ||
-                !(xarStatRecDir0700P(nth(0, bs.1), uidStr) != nil) ||
-                !(xarStatRecRegP(nth(1, bs.1), uidStr, 384) != nil)) {
+                !((xarStatRecDir0700P(nth(0, bs.1), uidStr)) != nil) ||
+                !((xarStatRecRegP(nth(1, bs.1), uidStr, 384)) != nil)) {
                 return nil
             } else {
                 let sr = xarTryMmapFile(sent)
@@ -68,7 +68,7 @@ func xarEnsureCacheDir(_ dir: Any, _ procEnv: Any, _ procSt: XarVecres, _ mnts: 
         } else {
             let clean = xarStripTrailingSlashes(dir, Int64(dir.count))
             let st = sysLstat(clean)
-            if (xarDirStatP(st) != nil && (nth(2, st) & 4095) == 448 && vecGetOr(procSt, 2, nil) != nil) {
+            if (xarDirStatP(st) != nil && (nth(2, st) & 4095) == 448 && (vecGetOr(procSt, 2, nil)) != nil) {
                 let rp = xarRealpath(clean)
                 if (rp != nil && xarCacheSentinelOkP(rp, procSt, mnts)) {
                     return (true, rp)
@@ -85,7 +85,7 @@ func xarEnsureCacheDir(_ dir: Any, _ procEnv: Any, _ procSt: XarVecres, _ mnts: 
 /// Compute the per-user fallback cache path ${TMPDIR:-/tmp}/alien-script-cache-<uid> using /proc/self data (zero forks).
 // !caps: !exec
 func xarDefaultTmpCache(_ procEnv: Any, _ procSt: XarVecres) -> XarResult {
-    if (vecGetOr(procSt, 0, nil) != nil && (vecGetOr(procSt, 1, nil)) != nil) {
+    if ((vecGetOr(procSt, 0, nil)) != nil && (vecGetOr(procSt, 1, nil)) != nil) {
         let tdRaw = xarGetenv(procEnv, "TMPDIR")
         let td = ((tdRaw != nil && Int64(tdRaw.count) > 0) ? tdRaw : "/tmp")
         return (true, td + "/alien-script-cache-" + vecGetOr(procSt, 1, ""))
@@ -120,7 +120,7 @@ func xarResolveCacheDir(_ explicit: Any, _ repoRoot: Any, _ procEnv: Any, _ proc
             let r = xarEnsureCacheDir(repoC, procEnv, procSt, mnts)
             if r.0 != nil {
                 return r
-            } else if xarStrContainsP(r.1, "Security error") != nil {
+            } else if (xarStrContainsP(r.1, "Security error")) != nil {
                 return r
             } else {
                 return xarLetOk(
@@ -162,13 +162,13 @@ func xarCacheCheck(_ cacheDir: String, _ key: String, _ procSt: XarVecres, _ mnt
         return nil
     } else {
         let ownOk = ({
-            if (vecGetOr(procSt, 2, nil) != nil && xarPosixDacMountP(mnts, cacheDir) != nil) {
+            if ((vecGetOr(procSt, 2, nil)) != nil && (xarPosixDacMountP(mnts, cacheDir)) != nil) {
                 let uidStr = vecGetOr(procSt, 1, "")
                 let bs = xarStatBatch(nil, [cacheDir, entry, sidecar])
                 return (bs.0 != nil &&
-                    xarStatRecDir0700P(nth(0, bs.1), uidStr) != nil &&
-                    xarStatRecRegP(nth(1, bs.1), uidStr, 448) != nil &&
-                    xarStatRecRegP(nth(2, bs.1), uidStr, 384) != nil)
+                    (xarStatRecDir0700P(nth(0, bs.1), uidStr)) != nil &&
+                    (xarStatRecRegP(nth(1, bs.1), uidStr, 448)) != nil &&
+                    (xarStatRecRegP(nth(2, bs.1), uidStr, 384)) != nil)
             } else {
                 return xarCacheCheckOwnersSlow(cacheDir, entry, sidecar)
             }
@@ -202,11 +202,11 @@ func xarCacheCheck(_ cacheDir: String, _ key: String, _ procSt: XarVecres, _ mnt
 func xarBuildAlienCmd(_ cli: String, _ compiler: String, _ libDir: Any, _ opts: XarOpts, _ scriptPath: String, _ outBin: String) -> XarStrlist {
     let p0 = [cli, "--compiler", compiler]
     let p1 = (libDir != nil ? append(p0, ["--lib-dir", libDir]) : p0)
-    let p2 = (opts["o2", default: nil] != nil ? append(p1, ["-O2"]) : p1)
+    let p2 = ((opts["o2", default: nil]) != nil ? append(p1, ["-O2"]) : p1)
     let p3 = ({
-        if opts["no-typecheck", default: nil] != nil {
+        if (opts["no-typecheck", default: nil]) != nil {
             return append(p2, ["--no-typecheck"])
-        } else if opts["strict-types", default: nil] != nil {
+        } else if (opts["strict-types", default: nil]) != nil {
             return append(p2, ["--strict-types"])
         } else {
             return p2
@@ -214,9 +214,9 @@ func xarBuildAlienCmd(_ cli: String, _ compiler: String, _ libDir: Any, _ opts: 
     }())
     let caps = opts["caps", default: nil]
     let p4 = (caps != nil ? append(p3, ["--caps", caps]) : p3)
-    let p5 = (opts["check-contracts", default: nil] != nil ? append(p4, ["--check-contracts"]) : p4)
-    let p6 = (opts["fast", default: nil] != nil ? append(p5, ["--fast"]) : p5)
-    let p7 = (opts["shake", default: nil] != nil ? append(p6, ["--shake"]) : p6)
+    let p5 = ((opts["check-contracts", default: nil]) != nil ? append(p4, ["--check-contracts"]) : p4)
+    let p6 = ((opts["fast", default: nil]) != nil ? append(p5, ["--fast"]) : p5)
+    let p7 = ((opts["shake", default: nil]) != nil ? append(p6, ["--shake"]) : p6)
     let safeScript = ({
         if (xarStartsWithDashP(scriptPath) != nil &&
             xarLastSlash(scriptPath, Int64(scriptPath.count) - 1) < 0) {
@@ -291,7 +291,7 @@ func xarRefreshHintBestEffort(_ cacheDir: String, _ hintKey: Any, _ fullKey: Str
             let st = sysLstat(tmpPath)
             if (xarRegStatP(st) != nil && (nth(2, st) & 4095) == 384) {
                 let rn = xaTry({ sysRename(tmpPath, hintPath) })
-                if (vecGetOr(rn, 0, "err") == "ok" && vecGetOr(rn, 1, nil) != nil) {
+                if (vecGetOr(rn, 0, "err") == "ok" && (vecGetOr(rn, 1, nil)) != nil) {
                     return nil
                 } else {
                     let _u = xaTry({ sysUnlink(tmpPath) })
@@ -433,10 +433,10 @@ private func xarWriteSnapshot(_ stageDir: String, _ src: String, _ mods: [XarVec
 /// True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
 private func xarStaleTempNameP(_ name: String) -> Bool {
     return (Int64(name.count) > 5 &&
-        stringEqAt(name, 0, ".tmp.") != nil &&
-        (stringEqAt(name, 5, "stage.") != nil ||
-            stringEqAt(name, 5, "hint-") != nil ||
-            stringEqAt(name, 5, "owner.") != nil))
+        (stringEqAt(name, 0, ".tmp.")) != nil &&
+        ((stringEqAt(name, 5, "stage.")) != nil ||
+            (stringEqAt(name, 5, "hint-")) != nil ||
+            (stringEqAt(name, 5, "owner.")) != nil))
 }
 
 /// Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
@@ -533,10 +533,10 @@ private func xarCachePublishStaged(_ stageDir: String, _ stagedBin: String, _ st
             } else if !(xarEnsureFileMode(stagedSha, 384, "0600")) {
                 xarRmTempDir(stageDir)
                 return ["sys-err", "failed to chmod 0600 cache sha256 sidecar"]
-            } else if !(sysRename(stagedSha, sidecar) != nil) {
+            } else if !((sysRename(stagedSha, sidecar)) != nil) {
                 xarRmTempDir(stageDir)
                 return ["sys-err", "failed to publish cache sha256 sidecar"]
-            } else if !(sysRename(stagedBin, entry) != nil) {
+            } else if !((sysRename(stagedBin, entry)) != nil) {
                 xarRmTempDir(stageDir)
                 return ["sys-err", "failed to publish cached script binary"]
             } else {
@@ -676,7 +676,7 @@ func xarPickFastCacheDir(_ explicit: Any, _ repoRoot: Any, _ procEnv: Any, _ pro
             return envC
         } else if repoRoot != nil {
             return xarPathJoin(xarPathJoin(repoRoot, ".build_cache"), "scripts")
-        } else if (vecGetOr(procSt, 0, nil) != nil && (vecGetOr(procSt, 1, nil)) != nil) {
+        } else if ((vecGetOr(procSt, 0, nil)) != nil && (vecGetOr(procSt, 1, nil)) != nil) {
             let tdRaw = xarGetenv(procEnv, "TMPDIR")
             let td = ((tdRaw != nil && Int64(tdRaw.count) > 0) ? tdRaw : "/tmp")
             return td + "/alien-script-cache-" + vecGetOr(procSt, 1, "")
@@ -771,12 +771,12 @@ func xarVerifyFastWarmEntry(_ canonDir: String, _ stDir0: Any, _ sent: String, _
             let rCli = nth(3, recs)
             let rBin = nth(4, recs)
             let rSha = nth(5, recs)
-            if !(xarStatRecDir0700P(rDir, uidStr) != nil &&
-                xarStatRecRegP(rSent, uidStr, 384) != nil &&
+            if !((xarStatRecDir0700P(rDir, uidStr)) != nil &&
+                (xarStatRecRegP(rSent, uidStr, 384)) != nil &&
                 xarStatRecAnyRegP(rComp) != nil &&
                 xarStatRecAnyRegP(rCli) != nil &&
-                xarStatRecRegP(rBin, uidStr, 448) != nil &&
-                xarStatRecRegP(rSha, uidStr, 384) != nil) {
+                (xarStatRecRegP(rBin, uidStr, 448)) != nil &&
+                (xarStatRecRegP(rSha, uidStr, 384)) != nil) {
                 return ("miss", nil)
             } else {
                 let toolFp = rpComp + ":" + rComp[3] + "\n" + rpCli + ":" + rCli[3]
@@ -819,7 +819,7 @@ func xarTryFastWarmHit(_ rawDir: Any, _ opts: XarOpts, _ compiler: String, _ cli
         let shit = xarPathSymlinkHit(rawDir, procEnv)
         if shit != nil {
             return ("sec", "Security error: refusing symlinked cache directory: " + shit)
-        } else if !(vecGetOr(procSt, 2, nil) != nil) {
+        } else if !((vecGetOr(procSt, 2, nil)) != nil) {
             return ("miss", nil)
         } else {
             let uidStr = vecGetOr(procSt, 1, "")
@@ -829,7 +829,7 @@ func xarTryFastWarmHit(_ rawDir: Any, _ opts: XarOpts, _ compiler: String, _ cli
                 return ("miss", nil)
             } else {
                 let canonDir = (xarAbsCleanP(clean) != nil ? clean : xarRealpath(clean))
-                if (canonDir == nil || !(xarPosixDacMountP(mnts, canonDir) != nil)) {
+                if (canonDir == nil || !((xarPosixDacMountP(mnts, canonDir)) != nil)) {
                     return ("miss", nil)
                 } else {
                     let sent = xarPathJoin(canonDir, ".alien-run-v2-owner")
@@ -983,7 +983,8 @@ func xarCapsPartsValidLoop(_ s: Any?, _ n: Any?, _ start: Any?, _ i: Any?) -> An
     if i >= n {
         return xarCapsNameOkP(sub(s, start, n))
     } else if s[i] == 44 {
-        return (xarCapsNameOkP(sub(s, start, i)) != nil && xarCapsPartsValidLoop(s, n, i + 1, i + 1) != nil)
+        return ((xarCapsNameOkP(sub(s, start, i))) != nil &&
+            (xarCapsPartsValidLoop(s, n, i + 1, i + 1)) != nil)
     } else {
         return xarCapsPartsValidLoop(s, n, start, i + 1)
     }
@@ -995,7 +996,7 @@ func xarCapsValidP(_ s: Any?) -> Any? {
         s == "none" ||
         s == "all" ||
         s == "*" ||
-        xarCapsPartsValidLoop(s, Int64(s.count), 0, 0) != nil)
+        (xarCapsPartsValidLoop(s, Int64(s.count), 0, 0)) != nil)
 }
 
 /// Print alien-run usage and option reference to stdout.
@@ -1116,10 +1117,10 @@ func xarStRecord(_ ok: Bool, _ name: String, _ detail: String, _ st: [Int64]) ->
     let failed = vecGetOr(st, 1, 0)
     let label = String((passed + failed) + 1) + ". " + name
     if ok {
-        print("[PASS] " + label + (Int64(detail.count) > 0 ? " (" + detail + ")" : ""))
+        print("[PASS] " + label + ((Int64(detail.count) > 0 ? " (" + detail + ")" : "")))
         return [passed + 1, failed]
     } else {
-        print("[FAIL] " + label + (Int64(detail.count) > 0 ? ": " + detail : ""))
+        print("[FAIL] " + label + ((Int64(detail.count) > 0 ? ": " + detail : "")))
         return [passed, failed + 1]
     }
 }
@@ -1162,7 +1163,7 @@ func xarStCountRealEntries(_ xs: XarStrlist, _ acc: Int64) -> Int64 {
 func xarStAllDistinctP(_ xs: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xarStrListContainsP(xs.1, xs.0) != nil {
+    } else if (xarStrListContainsP(xs.1, xs.0)) != nil {
         return nil
     } else {
         return xarStAllDistinctP(xs.1)
@@ -1219,7 +1220,7 @@ func xarStExecEnvNocache(_ tmpdir: String, _ cmd: XarStrlist) -> XarVecres {
 func xarEndsWithP(_ s: String, _ sfx: String) -> Bool {
     let slen = Int64(s.count)
     let flen = Int64(sfx.count)
-    return (slen >= flen && xarMatchAtLoop(s, slen - flen, sfx, 0, flen) != nil)
+    return (slen >= flen && (xarMatchAtLoop(s, slen - flen, sfx, 0, flen)) != nil)
 }
 
 /// Read inode:nlink to verify hardlink rejection and inode replacement.
@@ -1236,11 +1237,11 @@ private func xarStAuditFsChecks(_ base: XarStrlist, _ work: String, _ st0: [Int6
     let mi3 = mi2 + "104 102 0:82 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n"
     let mi4 = "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - ext4 /dev/vda2 rw\n" + "102 100 0:80 / /a/parent rw,relatime - fuse fuse rw\n"
     let mi5 = "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,relatime - vfat /dev/vda3 rw\n"
-    let ok15 = (!(xarMountExecOkP(mi1, "/a/parent/sub/comp") != nil) &&
-        xarMountExecOkP(mi2, "/a/parent/sub/comp") != nil &&
-        !(xarMountExecOkP(mi3, "/a/parent/sub/comp") != nil) &&
-        !(xarPosixDacMountP(mi4, "/a/parent/sub/c") != nil) &&
-        !(xarPosixDacMountP(mi5, "/a/parent/sub/c") != nil))
+    let ok15 = (!((xarMountExecOkP(mi1, "/a/parent/sub/comp")) != nil) &&
+        (xarMountExecOkP(mi2, "/a/parent/sub/comp")) != nil &&
+        !((xarMountExecOkP(mi3, "/a/parent/sub/comp")) != nil) &&
+        !((xarPosixDacMountP(mi4, "/a/parent/sub/c")) != nil) &&
+        !((xarPosixDacMountP(mi5, "/a/parent/sub/c")) != nil))
     let st15 = xarStRecord(
         ok15,
         "mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
@@ -1270,14 +1271,14 @@ private func xarStAuditFsChecks(_ base: XarStrlist, _ work: String, _ st0: [Int6
     let r163 = xarMStRun(base, "--cache-dir", hlCache, hlScript)
     let sh4 = xarStInoNlink(hlSha)
     let ok16 = (xarMRc0(r160) != nil &&
-        xarMOkOut(r161, "hl-ok\n") != nil &&
+        (xarMOkOut(r161, "hl-ok\n")) != nil &&
         !(in1 == in2) &&
         xarEndsWithP(in2, ":1") &&
         xarEndsWithP(sn2, ":1") &&
-        xarMOkOut(r162, "hl-ok\n") != nil &&
+        (xarMOkOut(r162, "hl-ok\n")) != nil &&
         !(in2 == in3) &&
         xarEndsWithP(in3, ":1") &&
-        xarMOkOut(r163, "hl-ok\n") != nil &&
+        (xarMOkOut(r163, "hl-ok\n")) != nil &&
         !(sh3 == sh4) &&
         xarEndsWithP(sh4, ":1"))
     let st16 = xarStRecord(
@@ -1379,7 +1380,7 @@ private func xarStEntryRejectedP(_ base: XarStrlist, _ flags: XarStrlist, _ scri
     let r = xarStExec(append(base, append(flags, [script])))
     return (vecGetOr(r, 0, 0) == 1 &&
         vecGetOr(r, 1, "x") == "" &&
-        xarStrContainsP(vecGetOr(r, 2, ""), diagSub) != nil)
+        (xarStrContainsP(vecGetOr(r, 2, ""), diagSub)) != nil)
 }
 
 /// Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
@@ -1433,8 +1434,8 @@ func xarStRunEntryChecks(_ cli: String, _ base: XarStrlist, _ work: String, _ st
     let rGen = xarStExec(append(base, append(cf, [epGen])))
     let left = (xarDirP(epCache) != nil ? xarStDirEntryCount(epCache) : 0)
     let ok24 = (rejOk != nil &&
-        xarMOkOut(rTop, "top-ran\n") != nil &&
-        xarMOkOut(rCall, "called-ran\n") != nil &&
+        (xarMOkOut(rTop, "top-ran\n")) != nil &&
+        (xarMOkOut(rCall, "called-ran\n")) != nil &&
         vecGetOr(rMac, 0, 1) == 5 &&
         vecGetOr(rMac, 1, "") == "macro-ran\n" &&
         vecGetOr(rGen, 0, 1) == 6 &&
@@ -1442,7 +1443,7 @@ func xarStRunEntryChecks(_ cli: String, _ base: XarStrlist, _ work: String, _ st
     let st24 = xarStRecord(
         ok24,
         "missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0",
-        (ok24 != nil ? "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run" : "rejected=" + (rejOk != nil ? "ok" : "FAIL") + " top=" + xarMRcStr(rTop) + " call=" + xarMRcStr(rCall) + " macro=" + xarMRcStr(rMac) + " generic=" + xarMRcStr(rGen) + " cache-entries=" + String(left)),
+        (ok24 != nil ? "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run" : "rejected=" + ((rejOk != nil ? "ok" : "FAIL")) + " top=" + xarMRcStr(rTop) + " call=" + xarMRcStr(rCall) + " macro=" + xarMRcStr(rMac) + " generic=" + xarMRcStr(rGen) + " cache-entries=" + String(left)),
         st0
     )
     let ttDir = xarPathJoin(work, "toctou")
@@ -1462,7 +1463,7 @@ func xarStRunEntryChecks(_ cli: String, _ base: XarStrlist, _ work: String, _ st
     let r25a = xarStExec(ttCmd)
     let _wv2 = writeFile(ttScript, v1Src)
     let r25b = xarStExec(ttCmd)
-    let ok25 = (xarMOkOut(r25a, "v2\n") != nil && xarMOkOut(r25b, "v1\n") != nil)
+    let ok25 = ((xarMOkOut(r25a, "v2\n")) != nil && (xarMOkOut(r25b, "v1\n")) != nil)
     let st25 = xarStRecord(
         ok25,
         "source edited mid-compile is never cached under the pre-edit key",
@@ -1479,10 +1480,10 @@ func xarStRunEntryChecks(_ cli: String, _ base: XarStrlist, _ work: String, _ st
     let r26b = xarMStRun(base, "--cache-dir", swCache, swScript)
     let ok26 = (xarMRc0(r26a) != nil &&
         xarMRc0(r26s) != nil &&
-        xarMOkOut(r26b, "sw2\n") != nil &&
+        (xarMOkOut(r26b, "sw2\n")) != nil &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.stage.OLDX"))) == nil &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.hint-1"))) == nil &&
-        xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX")) != nil &&
+        (xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX"))) != nil &&
         (xarTryLstat(xarPathJoin(swCache, ".tmp.keep"))) != nil)
     let st26 = xarStRecord(
         ok26,
@@ -1532,10 +1533,10 @@ private func xarStRunLibcacheChecks(_ cli: String, _ base: XarStrlist, _ work: S
     let r27b = xarStExec(append(base, append(lcArgs, [lcScript])))
     let b27 = xarStExec(append(base, append(lcArgs, ["--build-only", lcScript])))
     let d27 = (xarMRc0(b27) != nil ? xarStExec([xarMOut1(b27)]) : [1, "", "", 0])
-    let ok27 = (xarMOkOut(r27a, "ab=41\n") != nil &&
+    let ok27 = ((xarMOkOut(r27a, "ab=41\n")) != nil &&
         xarMRc0(r27e) != nil &&
-        xarMOkOut(r27b, "ab=42\n") != nil &&
-        xarMOkOut(d27, "ab=42\n") != nil)
+        (xarMOkOut(r27b, "ab=42\n")) != nil &&
+        (xarMOkOut(d27, "ab=42\n")) != nil)
     let st27 = xarStRecord(
         ok27,
         "edit to only an imported --lib-dir module is seen by run, --build-only and its binary",
@@ -1554,9 +1555,9 @@ private func xarStRunLibcacheChecks(_ cli: String, _ base: XarStrlist, _ work: S
     let r28b = xarStExec(append(abEnv, append(base, append(abArgs, [lcScript]))))
     let b28 = xarStExec(append(abEnv, append(base, append(abArgs, ["--build-only", lcScript]))))
     let d28 = (xarMRc0(b28) != nil ? xarStExec([xarMOut1(b28)]) : [1, "", "", 0])
-    let ok28 = (xarMOkOut(r28a, "ab=42\n") != nil &&
-        xarMOkOut(r28b, "ab=42\n") != nil &&
-        xarMOkOut(d28, "ab=42\n") != nil)
+    let ok28 = ((xarMOkOut(r28a, "ab=42\n")) != nil &&
+        (xarMOkOut(r28b, "ab=42\n")) != nil &&
+        (xarMOkOut(d28, "ab=42\n")) != nil)
     return xarStRecord(
         ok28,
         "module edited and restored mid-compile (A-B-A, same content hash) is never cached stale",
@@ -1586,7 +1587,7 @@ private func xarStSnapCase(_ cli: String, _ base: XarStrlist, _ dir: String, _ w
     let r2 = xarStExec(append(env, append(base, append(args, [script]))))
     let b = xarStExec(append(env, append(base, append(args, ["--build-only", script]))))
     let d = (xarMRc0(b) != nil ? xarStExec([xarMOut1(b)]) : [1, "", "", 0])
-    return ((xarMOkOut(r1, want) != nil && xarMOkOut(r2, want) != nil && xarMOkOut(d, want) != nil), "run1=" + xarMOut1(r1) + " run2=" + xarMOut1(r2) + " built=" + xarMOut1(d) + " " + vecGetOr(r1, 2, ""))
+    return (((xarMOkOut(r1, want)) != nil && (xarMOkOut(r2, want)) != nil && (xarMOkOut(d, want)) != nil), "run1=" + xarMOut1(r1) + " run2=" + xarMOut1(r2) + " built=" + xarMOut1(d) + " " + vecGetOr(r1, 2, ""))
 }
 
 /// Run self-test checks 29 and 30: the binary cached under a key is built from exactly the sources the key hashes, even
@@ -1664,8 +1665,8 @@ func xarStRunSafetyAndSpeed(_ base: XarStrlist, _ work: String, _ cacheDir: Stri
     let r10Io = xarMStRun(base, "--cache-dir", cacheDir, "--caps", "none", ioScript)
     let r10IoOk = xarMStRun(base, "--cache-dir", cacheDir, "--caps", "io", ioScript)
     let ok10 = (xarMRc0(r10Pure) != nil &&
-        xarMFailHas(r10Io, "Capability error") != nil &&
-        xarMOkOut(r10IoOk, "io-ok\n") != nil)
+        (xarMFailHas(r10Io, "Capability error")) != nil &&
+        (xarMOkOut(r10IoOk, "io-ok\n")) != nil)
     let st10 = xarStRecord(
         ok10,
         "--caps static isolation (pure ok, !io rejected under none)",
@@ -1675,9 +1676,9 @@ func xarStRunSafetyAndSpeed(_ base: XarStrlist, _ work: String, _ cacheDir: Stri
     let r11Ok = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript)
     let r11Req = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript, "req")
     let r11Ens = xarMStRun(base, "--cache-dir", cacheDir, "--check-contracts", ccScript, "ens")
-    let ok11 = (xarMOkOut(r11Ok, "6\n") != nil &&
-        xarMFailHas(r11Req, "Contract violation") != nil &&
-        xarMFailHas(r11Ens, "Contract violation") != nil)
+    let ok11 = ((xarMOkOut(r11Ok, "6\n")) != nil &&
+        (xarMFailHas(r11Req, "Contract violation")) != nil &&
+        (xarMFailHas(r11Ens, "Contract violation")) != nil)
     let st11 = xarStRecord(
         ok11,
         "--check-contracts catches requires & ensures violations",
@@ -1722,8 +1723,8 @@ func xarStRunSafetyAndSpeed(_ base: XarStrlist, _ work: String, _ cacheDir: Stri
     let ok13 = (xarMRc0(r13Sp) != nil &&
         wantSp != nil &&
         xarMOut1(r13Sp) == wantSp &&
-        xarMOkOut(r13Cold, "fast-ok\n") != nil &&
-        xarMOkOut(r13Warm, "fast-ok\n") != nil &&
+        (xarMOkOut(r13Cold, "fast-ok\n")) != nil &&
+        (xarMOkOut(r13Warm, "fast-ok\n")) != nil &&
         vecGetOr(r13Warm, 3, 0) < vecGetOr(r13Cold, 3, 0) &&
         vecGetOr(r13Warm, 3, 0) < 50000000)
     let st13 = xarStRecord(
@@ -1744,10 +1745,10 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
     let b1 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     let bin1 = xarTrim(vecGetOr(b1, 1, ""))
     let stamp1 = xarStStamp("%i:%Z", bin1)
-    let ok1 = (xarMOkOut(r1, "val=15\n") != nil &&
+    let ok1 = ((xarMOkOut(r1, "val=15\n")) != nil &&
         xarMRc0(b1) != nil &&
         xarRegularFileP(bin1) != nil &&
-        xarRegularFileP(bin1 + ".sha256") != nil)
+        (xarRegularFileP(bin1 + ".sha256")) != nil)
     let st1 = xarStRecord(
         ok1,
         "cold compile + transitive --lib-dir import",
@@ -1756,7 +1757,7 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
     )
     let r2 = xarStExec(cmdApp)
     let stamp2 = xarStStamp("%i:%Z", bin1)
-    let ok2 = (xarMOkOut(r2, "val=15\n") != nil &&
+    let ok2 = ((xarMOkOut(r2, "val=15\n")) != nil &&
         Int64(stamp1.count) > 0 &&
         stamp1 == stamp2 &&
         vecGetOr(r2, 3, 0) < vecGetOr(r1, 3, 0))
@@ -1773,7 +1774,7 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
     let r3 = xarStExec(cmdApp)
     let b3 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     let bin3 = xarTrim(vecGetOr(b3, 1, ""))
-    let ok3 = (xarMOkOut(r3, "val2=15\n") != nil && !(bin3 == bin1))
+    let ok3 = ((xarMOkOut(r3, "val2=15\n")) != nil && !(bin3 == bin1))
     let st3 = xarStRecord(
         ok3,
         "cache invalidation on script change",
@@ -1784,7 +1785,7 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
     let r4 = xarStExec(cmdApp)
     let b4 = xarMStRun(base, "--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript)
     let bin4 = xarTrim(vecGetOr(b4, 1, ""))
-    let ok4 = (xarMOkOut(r4, "val2=42\n") != nil && !(bin4 == bin3))
+    let ok4 = ((xarMOkOut(r4, "val2=42\n")) != nil && !(bin4 == bin3))
     let st4 = xarStRecord(
         ok4,
         "cache invalidation on transitive module change",
@@ -1804,8 +1805,8 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
         "4"
     )
     let r5b = xarMStRun(base, "--cache-dir", cacheDir, "--", argsScript, "--help")
-    let ok5 = (xarMOkOut(r5a, "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") != nil &&
-        xarMOkOut(r5b, "(\"--help\")\n") != nil)
+    let ok5 = ((xarMOkOut(r5a, "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n")) != nil &&
+        (xarMOkOut(r5b, "(\"--help\")\n")) != nil)
     let st5 = xarStRecord(
         ok5,
         "verbatim argument forwarding (--help/--unknown/--)",
@@ -1831,7 +1832,7 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
     let d7 = ((xarMRc0(b7) != nil && xarAbsPathP(bin7) != nil && xarExecutableP(bin7) != nil) ? xarStExec([bin7, "direct", "--ok"]) : [1, "", "", 0])
     let bad7 = xarMStRun(base, "--build-only", "--no-cache", argsScript)
     let ok7 = (xarMRc0(b7) != nil &&
-        xarMOkOut(d7, "(\"direct\" \"--ok\")\n") != nil &&
+        (xarMOkOut(d7, "(\"direct\" \"--ok\")\n")) != nil &&
         vecGetOr(bad7, 0, 0) == 2)
     let st7 = xarStRecord(
         ok7,
@@ -1852,11 +1853,11 @@ private func xarStRunCoreChecks(_ base: XarStrlist, _ rawBase: XarStrlist, _ wor
         tmpRoot,
         append(rawBase, ["--cache-dir", cacheDir, "--build-only", argsScript])
     )
-    let ok8 = (xarMOkOut(r8a, "(\"nocache\")\n") != nil &&
+    let ok8 = ((xarMOkOut(r8a, "(\"nocache\")\n")) != nil &&
         left8a == 0 &&
         vecGetOr(r8b, 0, 0) == 42 &&
         left8b == 0 &&
-        xarMOkOut(r8c, "(\"env-nocache\")\n") != nil &&
+        (xarMOkOut(r8c, "(\"env-nocache\")\n")) != nil &&
         left8c == 0 &&
         !(xarDirP(unusedCache) != nil) &&
         xarMRc0(r8d) != nil &&
@@ -1916,12 +1917,12 @@ private func xarStRunSymlinkChecks(_ base: XarStrlist, _ work: String, _ cacheDi
         "./app.aln"
     )
     let tgtCnt = xarStDirEntryCount(realSymTgt)
-    let ok9 = (xarMAllFailHas("symlink", r9a, r9c, r9e, r9j, r9k, r9l, r9h, r9i, r9m) != nil &&
+    let ok9 = ((xarMAllFailHas("symlink", r9a, r9c, r9e, r9j, r9k, r9l, r9h, r9i, r9m)) != nil &&
         xarMRc0(r9b) != nil &&
         tgtCnt == 0 &&
-        xarMOkOut(r9d, "(\"sgid-ok\")\n") != nil &&
-        xarMOkOut(r9f, "(\"dpwd-ok\")\n") != nil &&
-        xarMOkOut(r9g, "val2=42\n") != nil)
+        (xarMOkOut(r9d, "(\"sgid-ok\")\n")) != nil &&
+        (xarMOkOut(r9f, "(\"dpwd-ok\")\n")) != nil &&
+        (xarMOkOut(r9g, "val2=42\n")) != nil)
     return xarStRecord(
         ok9,
         "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
@@ -1941,10 +1942,10 @@ private func xarStRunTypecheckChecks(_ base: XarStrlist, _ work: String, _ cache
     let bin14a = xarMOut1(b14a)
     let bin14b = xarMOut1(b14b)
     let ok14 = (!(vecGetOr(r14a, 0, 0) == 0) &&
-        (xarStrContainsP(vecGetOr(r14a, 2, ""), "Type error") != nil ||
-            xarStrContainsP(vecGetOr(r14a, 1, ""), "Type error") != nil) &&
-        xarMOkOut(r14b, "2\n") != nil &&
-        xarMOkOut(r14c, "2\n") != nil &&
+        ((xarStrContainsP(vecGetOr(r14a, 2, ""), "Type error")) != nil ||
+            (xarStrContainsP(vecGetOr(r14a, 1, ""), "Type error")) != nil) &&
+        (xarMOkOut(r14b, "2\n")) != nil &&
+        (xarMOkOut(r14c, "2\n")) != nil &&
         xarMRc0(b14a) != nil &&
         xarMRc0(b14b) != nil &&
         xarRegularFileP(bin14a) != nil &&
@@ -1966,8 +1967,8 @@ private func xarStRunTypecheckChecks(_ base: XarStrlist, _ work: String, _ cache
     let bin15d = xarMOut1(b15d)
     let bin15n = xarMOut1(b15n)
     let bin15s = xarMOut1(b15s)
-    let ok15s = (xarMFailHas(r15Cf, "--strict-types cannot be combined with --no-typecheck") != nil &&
-        xarMOkOut(r15Run, "strict-ok\n") != nil &&
+    let ok15s = ((xarMFailHas(r15Cf, "--strict-types cannot be combined with --no-typecheck")) != nil &&
+        (xarMOkOut(r15Run, "strict-ok\n")) != nil &&
         xarMRc0(b15d) != nil &&
         xarMRc0(b15n) != nil &&
         xarMRc0(b15s) != nil &&

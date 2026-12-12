@@ -3,7 +3,7 @@
 
 /// Compare internal label prefixes without allocating slices for every audit or branch.
 func xaAcrPStartsWithP(_ s: Any?, _ pfx: Any?) -> Any? {
-    return (stringp(s) && stringEqAt(s, 0, pfx) != nil)
+    return (stringp(s) && (stringEqAt(s, 0, pfx)) != nil)
 }
 
 /// Index of the last "/" in nm at or before byte i, or -1 when nm has no module qualifier there.
@@ -153,7 +153,7 @@ private func xaAcrPAllValOpsP(_ ops: Any?, _ valtbl: Any?) -> Any? {
         return true
     } else if !pairp(ops) {
         return nil
-    } else if (!(xaAirVOpTag(ops.0) == "imm-data") && xaAcrPValTypeP(xaAirVOpType(ops.0, valtbl)) != nil) {
+    } else if (!(xaAirVOpTag(ops.0) == "imm-data") && (xaAcrPValTypeP(xaAirVOpType(ops.0, valtbl))) != nil) {
         return xaAcrPAllValOpsP(ops.1, valtbl)
     } else {
         return nil
@@ -178,7 +178,7 @@ private func xaAcrPHookModCaps(_ hk: Any?) -> Any? {
     let sc = nth(1, hk)
     if rt == "rt_acr_tcp_sendfile" {
         return ["io", "net", "fs-ro"]
-    } else if (xaAcrPStartsWithP(rt, "rt_acr_tcp") != nil || xaAcrPStartsWithP(rt, "rt_acr_udp") != nil) {
+    } else if ((xaAcrPStartsWithP(rt, "rt_acr_tcp")) != nil || (xaAcrPStartsWithP(rt, "rt_acr_udp")) != nil) {
         return ["io", "net"]
     } else if pairp(sc) {
         return sc
@@ -207,7 +207,7 @@ private func xaAcrPCheckHookSite(_ hk: Any?, _ tgt: Any?, _ ops: Any?, _ dstsOkP
         fatalError("Capability error in " + fnName + ": " + tgt + " requires capability " + nth(3, hk))
     } else if !(xaListLen(ops) == nth(2, hk)) {
         fatalError("acr-pass: hook stub " + tgt + " called with " + String(xaListLen(ops)) + " argument(s) in " + fnName + " (" + opstr + "), expected " + String(nth(2, hk)))
-    } else if !(xaAcrPAllValOpsP(ops, valtbl) != nil) {
+    } else if !((xaAcrPAllValOpsP(ops, valtbl)) != nil) {
         fatalError("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fnName + " (" + opstr + ")")
     } else if !(dstsOkP != nil) {
         fatalError("acr-pass: hook stub " + tgt + " result is not a single val in " + fnName + " (" + opstr + ")")
@@ -305,7 +305,7 @@ private func xaAcrPForbiddenBareP(_ nm: Any?) -> Any? {
 
 /// Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 private func xaAcrPForbiddenSymP(_ nm: Any?) -> Any? {
-    return (xaAcrPStartsWithP(nm, "rt_") != nil &&
+    return ((xaAcrPStartsWithP(nm, "rt_")) != nil &&
         (xaAcrPForbiddenRtP(nm) != nil || xaAcrPForbiddenCloP(nm) != nil))
 }
 
@@ -621,7 +621,7 @@ private func xaAcrPForbiddenHcloP(_ nm: Any?, _ userFns: Any?) -> Any? {
         return nil
     } else {
         let prefixedP = xaAcrPStartsWithP(nm, "__xa_b_")
-        let shadowedP = (!(prefixedP != nil) && xaSbHasP(nm, userFns) != nil)
+        let shadowedP = (!(prefixedP != nil) && (xaSbHasP(nm, userFns)) != nil)
         if xaAcrPForbiddenSymP(nm) != nil {
             return true
         } else if shadowedP != nil {
@@ -630,7 +630,8 @@ private func xaAcrPForbiddenHcloP(_ nm: Any?, _ userFns: Any?) -> Any? {
             let subnm = xaAcrPStripBPfx(nm)
             let bi = xaBuiltinInfo(subnm)
             return (xaAcrPForbiddenBareP(subnm) != nil ||
-                (bi != nil && (xaAcrPForbiddenRtP(nth(1, bi)) != nil || xaAcrPForbiddenCloP(nth(2, bi)) != nil)))
+                (bi != nil &&
+                    ((xaAcrPForbiddenRtP(nth(1, bi))) != nil || (xaAcrPForbiddenCloP(nth(2, bi))) != nil)))
         }
     }
 }
@@ -695,7 +696,7 @@ private func xaAcrPFilterBcloRefs(_ refs: Any?, _ acc: Any?) -> Any? {
 private func xaAcrPFnDeclaresCapP(_ fn: Any?, _ cap: Any?) -> Any? {
     let c = xaAirFnCaps(fn)
     let b = xaAcrPHookCapMask(cap)
-    return (numberp(c) && b > 0 && xaAirCapAllowedP(b, c) != nil)
+    return (numberp(c) && b > 0 && (xaAirCapAllowedP(b, c)) != nil)
 }
 
 /// Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
@@ -718,7 +719,7 @@ private func xaAcrPVarResultsP(_ attrs: Any?) -> Any? {
 private func xaAcrPCheckHookStub(_ fn: Any?, _ hk: Any?) -> Any? {
     let nm = xaAirFnName(fn)
     let params = xaAirFnParams(fn)
-    if !(xaAcrPFnDeclaresCapP(fn, nth(1, hk)) != nil) {
+    if !((xaAcrPFnDeclaresCapP(fn, nth(1, hk))) != nil) {
         fatalError(xaCat4("acr-pass: hook stub ", nm, " must declare !", xaAcrPHookCapStr(nth(1, hk))))
     } else if !(xaListLen(params) == nth(2, hk)) {
         fatalError("acr-pass: hook stub " + nm + " takes " + String(xaListLen(params)) + " parameter(s), expected " + String(nth(2, hk)))
@@ -850,13 +851,13 @@ private func xaAcrPRwInst(_ ins: Any?, _ fnName: Any?, _ userFns: Any?, _ valtbl
         }
     } else if opstr == "h.clo.new" {
         let tgt = xaAirVCalleeName(args)
-        if xaAcrPForbiddenHcloP(tgt, userFns) != nil {
+        if (xaAcrPForbiddenHcloP(tgt, userFns)) != nil {
             fatalError(xaCat4("acr-pass: unsupported closure target in ", fnName, ": ", tgt))
         } else if (xaAcrPRewriteLinkHook(tgt, userFns)) != nil {
             fatalError(xaCat4("acr-pass: hook stub used as a first-class value in ", fnName, ": ", tgt))
         } else {
             let prefixedP = xaAcrPStartsWithP(tgt, "__xa_b_")
-            let shadowedP = (!(prefixedP != nil) && xaSbHasP(tgt, userFns) != nil)
+            let shadowedP = (!(prefixedP != nil) && (xaSbHasP(tgt, userFns)) != nil)
             let rw = (shadowedP != nil ? nil : xaAcrPRewriteActorClo(tgt))
             xaAcrPAuditOpsStk((pairp(args) ? args.1 : nil), fnName, opstr)
             if rw == nil {
@@ -981,7 +982,7 @@ private func xaAcrPCollectSuccArgs(_ args: Any?, _ blkidx: Any?, _ seen: Any?, _
             }
         }())
         let bhit = (bname == nil ? nil : xaSbGet(bname, blkidx))
-        if (bhit == nil || xaSbHasP(bhit.1, seen) != nil) {
+        if (bhit == nil || (xaSbHasP(bhit.1, seen)) != nil) {
             return xaAcrPCollectSuccArgs(args.1, blkidx, seen, acc)
         } else {
             let bid = bhit.1
@@ -1060,7 +1061,7 @@ private func xaAcrPFindHeadersDfs(_ stk: Any?, _ state: Any?, _ headers: Any?, _
 private func xaAcrPFindAllHeaders(_ b: Any?, _ nb: Any?, _ state: Any?, _ headers: Any?, _ succsM: Any?) -> Any? {
     if b >= nb {
         return headers
-    } else if xaSbHasP(b, state) != nil {
+    } else if (xaSbHasP(b, state)) != nil {
         return xaAcrPFindAllHeaders(b + 1, nb, state, headers, succsM)
     } else {
         let sb = xaSbGetVal(b, succsM)
@@ -1113,7 +1114,7 @@ private func xaAcrPProcBlks(_ blocks: Any?, _ i: Any?, _ nb: Any?, _ fnName: Any
         let bname = xaAirBlkName(blk)
         let bparams = xaAirBlkParams(blk)
         let insts = xaAirBlkInsts(blk)
-        let isHdr = (preemptP != nil && xaSbHasP(i, headers) != nil)
+        let isHdr = (preemptP != nil && (xaSbHasP(i, headers)) != nil)
         _ = (isHdr != nil ? xaAcrPCheckNoPtrParams(bparams, fnName, bname) : true)
         let ir = xaAcrPRwInstsLoop(insts, 0, xaAirVNinsts(insts), fnName, userFns, valtbl, nil, 0)
         let insts1 = ir.0
@@ -1541,8 +1542,8 @@ func xaAcrVerifyModPar(_ mod: Any?, _ allowPrivP: Any?) -> Any? {
         return xaAirVerifyModOpts(mod, allowPrivP)
     } else {
         let modAttrs = xaAirModAttrs(mod)
-        let ep = ((allowPrivP == nil && xaAirVHasAttrP(modAttrs, "privileged") != nil) ? ["[AIR verify] " + String(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"] : nil)
-        let modPrivP = (allowPrivP != nil && xaAirVHasAttrP(modAttrs, "privileged") != nil)
+        let ep = ((allowPrivP == nil && (xaAirVHasAttrP(modAttrs, "privileged")) != nil) ? ["[AIR verify] " + String(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"] : nil)
+        let modPrivP = (allowPrivP != nil && (xaAirVHasAttrP(modAttrs, "privileged")) != nil)
         let dmRes = xaAirVBuildDataMapOpts(xaAirModData(mod), [:], modPrivP, ep)
         let dataMap = dmRes.0
         let fmRes = xaAirVBuildFnMap(funcs, [:], dmRes.1)
@@ -1694,7 +1695,7 @@ private func xaAcrFrCheckStubs(_ fns: Any?, _ userFns: Any?) -> Any? {
 /// checks, then the ACR audit/rewrite/poll. Returns (rewritten-fns n-fns n-rw n-polls jit-p bclo-refs-in-first-use-order).
 private func xaAcrFrChunk(_ task: Any?) -> Any? {
     let lfns = xaAirParVhlList(nth(0, task), nth(1, task), nil, nil)
-    let jitP = (xaAirRtAnyJitFnP(lfns) != nil || xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, nil)) != nil)
+    let jitP = (xaAirRtAnyJitFnP(lfns) != nil || (xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, nil))) != nil)
     let br = xaAirRtCollectFnsBclos(lfns, nth(5, task), [:], nil)
     let _stubs = xaAcrFrCheckStubs(lfns, nth(2, task))
     let pr = xaAcrPProcFns(lfns, nth(2, task), nth(3, task), nth(4, task), nil, 0, 0, 0)
@@ -1724,7 +1725,7 @@ private func xaAcrFrIndexRes(_ resVec: Any?, _ p: Any?, _ idxs: Any?, _ m: Any?)
 private func xaAcrFrMergeRefs(_ refs: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if refs == nil {
         return (seen, acc)
-    } else if xaSbHasP(refs.0, seen) != nil {
+    } else if (xaSbHasP(refs.0, seen)) != nil {
         return xaAcrFrMergeRefs(refs.1, seen, acc)
     } else {
         return xaAcrFrMergeRefs(refs.1, xaSbPut(refs.0, true, seen), (refs.0, acc))
@@ -1746,7 +1747,7 @@ private func xaAcrFrFold(_ rm: Any?, _ i: Any?, _ n: Any?, _ accRev: Any?, _ nFn
             nFns + nth(1, r),
             nRw + nth(2, r),
             nPolls + nth(3, r),
-            (jitP != nil || nth(4, r) != nil),
+            (jitP != nil || (nth(4, r)) != nil),
             mr.0,
             mr.1
         )
@@ -1803,7 +1804,7 @@ func xaAcrFrFast(_ cmod0: Any?, _ topFn: Any?, _ fnLblMap0: Any?, _ preemptP: An
         let cmod0b = xaAirEmitLamClos(lfns, fnLblMap, topFn, cmod0)
         let dataMap = xaAirBuildDataMapLoop(modData, [:])
         let b1 = xaAirRtScanSexpBclos(modData, bcloTbl, nth(5, fr), nth(6, fr))
-        if (nth(4, fr) != nil || xaAirRtAnyJitRefP(b1.1) != nil) {
+        if ((nth(4, fr)) != nil || xaAirRtAnyJitRefP(b1.1) != nil) {
             fatalError(jitMsg)
         } else {
             let b2 = xaAirRtScanSexpBclos(xaCmodXcmdata(cmod0b), bcloTbl, b1.0, b1.1)
@@ -1918,9 +1919,9 @@ func xaAcrFront(_ forms: Any?, _ o2P: Any?, _ preemptP: Any?, _ jitMsg: Any?) ->
 /// Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
 private func xaAcrCfgKnownTrapP(_ lbl: Any?) -> Any? {
     return (stringp(lbl) &&
-        (xaAcrPStartsWithP(lbl, "rt_err_") != nil ||
-            xaAcrPStartsWithP(lbl, "rt_prim_oob") != nil ||
-            xaAcrPStartsWithP(lbl, "rt_tail_guard") != nil ||
+        ((xaAcrPStartsWithP(lbl, "rt_err_")) != nil ||
+            (xaAcrPStartsWithP(lbl, "rt_prim_oob")) != nil ||
+            (xaAcrPStartsWithP(lbl, "rt_tail_guard")) != nil ||
             lbl == "rt_div_zero" ||
             lbl == "rt_fatal_str" ||
             lbl == "rt_gc_oom" ||
@@ -1937,7 +1938,7 @@ private func xaAcrCfgStepJtbl(_ op: Any?, _ ins: Any?, _ jst: Any?, _ tpfx: Any?
     if op == 15 {
         let r = nth(1, ins)
         let lbl = nth(2, ins)
-        if (stringp(lbl) && xaAcrPStartsWithP(lbl, tpfx) != nil) {
+        if (stringp(lbl) && (xaAcrPStartsWithP(lbl, tpfx)) != nil) {
             return ["lea", r, lbl]
         } else {
             return nil
@@ -2068,18 +2069,18 @@ private func xaAcrCfgScanColdStubs(_ xs: Any?, _ addrRefs: Any?, _ cm: Any?) -> 
         let rest = xs.1
         if (pairp(ins) && ins.0 == 0 && pairp(ins.1)) {
             let lbl = nth(1, ins)
-            if xaSbHasP(lbl, cm) != nil {
+            if (xaSbHasP(lbl, cm)) != nil {
                 return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, "bad", cm))
             } else if (stringp(lbl) &&
-                xaAcrPStartsWithP(lbl, ".L") != nil &&
-                !(xaSbHasP(lbl, addrRefs) != nil) &&
+                (xaAcrPStartsWithP(lbl, ".L")) != nil &&
+                !((xaSbHasP(lbl, addrRefs)) != nil) &&
                 pairp(rest) &&
                 pairp(rest.1) &&
                 rest.0 == [9, "rt_acr_poll_slow"] &&
                 pairp(rest.1.0) &&
                 (rest.1.0.0 == 7 || rest.1.0.0 == 8) &&
                 pairp(rest.1.0.1) &&
-                xaAcrCfgLocalLblP(nth(1, rest.1.0)) != nil) {
+                (xaAcrCfgLocalLblP(nth(1, rest.1.0))) != nil) {
                 return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, ("ok", nth(1, rest.1.0)), cm))
             } else {
                 return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, "bad", cm))
@@ -2093,7 +2094,7 @@ private func xaAcrCfgScanColdStubs(_ xs: Any?, _ addrRefs: Any?, _ cm: Any?) -> 
 /// Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
 /// Returns resume-lbl on exact match, or nil.
 private func xaAcrCfgMatchInlinePoll(_ ins: Any?, _ rest: Any?, _ coldMap: Any?, _ decB: Any?) -> Any? {
-    if (xaAcrCfgInlineDecP(ins, decB) != nil && pairp(rest) && pairp(rest.1)) {
+    if ((xaAcrCfgInlineDecP(ins, decB)) != nil && pairp(rest) && pairp(rest.1)) {
         let jins = rest.0
         let lins = rest.1.0
         if (pairp(jins) &&
@@ -2246,7 +2247,7 @@ private func xaAcrCfgSplit(_ xs: Any?, _ bid: Any?, _ icnt: Any?, _ jst: Any?, _
 private func xaAcrCfgLblsHasPfxP(_ lbls: Any?, _ pfx: Any?) -> Any? {
     if lbls == nil {
         return nil
-    } else if xaAcrPStartsWithP(lbls.0, pfx) != nil {
+    } else if (xaAcrPStartsWithP(lbls.0, pfx)) != nil {
         return true
     } else {
         return xaAcrCfgLblsHasPfxP(lbls.1, pfx)
@@ -2260,11 +2261,11 @@ private func xaAcrCfgScanLocalJtbl(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ apfx
         return reverse(acc)
     } else {
         let lbls = nth(6, rawVec[i])
-        if xaAcrCfgLblsHasPfxP(lbls, apfx) != nil {
+        if (xaAcrCfgLblsHasPfxP(lbls, apfx)) != nil {
             return xaAcrCfgScanLocalJtbl(rawVec, i + 1, nb, apfx, dpfx, (i, acc))
-        } else if xaAcrCfgLblsHasPfxP(lbls, dpfx) != nil {
+        } else if (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != nil {
             return reverse((i, acc))
-        } else if xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_") != nil {
+        } else if (xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_")) != nil {
             return xaAcrCfgScanLocalJtbl(rawVec, i + 1, nb, apfx, dpfx, acc)
         } else {
             return reverse(acc)
@@ -2278,7 +2279,7 @@ private func xaAcrCfgAllJtblTargets(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ apf
         return reverse(acc)
     } else {
         let lbls = nth(6, rawVec[i])
-        if (xaAcrCfgLblsHasPfxP(lbls, apfx) != nil || xaAcrCfgLblsHasPfxP(lbls, dpfx) != nil) {
+        if ((xaAcrCfgLblsHasPfxP(lbls, apfx)) != nil || (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != nil) {
             return xaAcrCfgAllJtblTargets(rawVec, i + 1, nb, apfx, dpfx, (i, acc))
         } else {
             return xaAcrCfgAllJtblTargets(rawVec, i + 1, nb, apfx, dpfx, acc)
@@ -2288,7 +2289,7 @@ private func xaAcrCfgAllJtblTargets(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ apf
 
 /// Append block ID dst to succs if not already present.
 private func xaAcrCfgAddSucc(_ dst: Any?, _ succs: Any?) -> Any? {
-    if xaAirVInListP(dst, succs) != nil {
+    if (xaAirVInListP(dst, succs)) != nil {
         return succs
     } else {
         return (dst, succs)
@@ -2305,7 +2306,7 @@ func xaAcrExtractJtblsPfx(_ cur: Any?, _ stopTail: Any?, _ tgts: Any?, _ acc: An
         let op = ((pairp(it) && numberp(it.0)) ? it.0 : -1)
         if (op == 47 && pairp(it.1) && stringp(nth(1, it))) {
             return xaAcrExtractJtblsPfx(cur.1, stopTail, (nth(1, it), tgts), acc, tpfx)
-        } else if (op == 0 && pairp(it.1) && stringp(nth(1, it)) && xaAcrPStartsWithP(nth(1, it), tpfx) != nil) {
+        } else if (op == 0 && pairp(it.1) && stringp(nth(1, it)) && (xaAcrPStartsWithP(nth(1, it), tpfx)) != nil) {
             return xaAcrExtractJtblsPfx(cur.1, stopTail, nil, xaSbPut(nth(1, it), tgts, acc), tpfx)
         } else {
             return xaAcrExtractJtblsPfx(cur.1, stopTail, nil, acc, tpfx)
@@ -2326,7 +2327,7 @@ private func xaAcrCfgResolveJtblTgts(_ tgts: Any?, _ lblMap: Any?, _ fnName: Any
         let bid = xaSbGetVal(tgts.0, lblMap)
         if bid == nil {
             fatalError(xaCat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fnName))
-        } else if xaSbHasP(bid, seen) != nil {
+        } else if (xaSbHasP(bid, seen)) != nil {
             return xaAcrCfgResolveJtblTgts(tgts.1, lblMap, fnName, tlbl, seen, acc)
         } else {
             return xaAcrCfgResolveJtblTgts(tgts.1, lblMap, fnName, tlbl, xaSbPut(bid, true, seen), (bid, acc))
@@ -2426,7 +2427,7 @@ private func xaAcrCfgCollectIndeg(_ rawVec: Any?, _ succsV: Any?, _ i: Any?, _ n
 /// True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
 /// function) or a ".L" string. Any other string label is global and can be entered from outside.
 private func xaAcrCfgLocalLblP(_ lbl: Any?) -> Any? {
-    return (numberp(lbl) || xaAcrPStartsWithP(lbl, ".L") != nil)
+    return (numberp(lbl) || (xaAcrPStartsWithP(lbl, ".L")) != nil)
 }
 
 /// True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
@@ -2435,8 +2436,8 @@ private func xaAcrCfgLblsGlobalP(_ lbls: Any?, _ apfx: Any?, _ dpfx: Any?) -> An
     if lbls == nil {
         return nil
     } else if (!(xaAcrCfgLocalLblP(lbls.0) != nil) &&
-        !(xaAcrPStartsWithP(lbls.0, apfx) != nil) &&
-        !(xaAcrPStartsWithP(lbls.0, dpfx) != nil)) {
+        !((xaAcrPStartsWithP(lbls.0, apfx)) != nil) &&
+        !((xaAcrPStartsWithP(lbls.0, dpfx)) != nil)) {
         return true
     } else {
         return xaAcrCfgLblsGlobalP(lbls.1, apfx, dpfx)
@@ -2481,7 +2482,7 @@ private func xaAcrCfgAddrRefs(_ xs: Any?, _ refs: Any?) -> Any? {
 private func xaAcrCfgLblsInRefsP(_ lbls: Any?, _ refs: Any?) -> Any? {
     if lbls == nil {
         return nil
-    } else if xaSbHasP(lbls.0, refs) != nil {
+    } else if (xaSbHasP(lbls.0, refs)) != nil {
         return true
     } else {
         return xaAcrCfgLblsInRefsP(lbls.1, refs)
@@ -2498,8 +2499,8 @@ private func xaAcrCfgCollectRoots(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ refs:
     } else {
         let lbls = nth(6, rawVec[i])
         if (i == 0 ||
-            xaAcrCfgLblsGlobalP(lbls, apfx, dpfx) != nil ||
-            xaAcrCfgLblsInRefsP(lbls, refs) != nil) {
+            (xaAcrCfgLblsGlobalP(lbls, apfx, dpfx)) != nil ||
+            (xaAcrCfgLblsInRefsP(lbls, refs)) != nil) {
             return xaAcrCfgCollectRoots(rawVec, i + 1, nb, refs, apfx, dpfx, (i, acc))
         } else {
             return xaAcrCfgCollectRoots(rawVec, i + 1, nb, refs, apfx, dpfx, acc)
@@ -2513,8 +2514,8 @@ private func xaAcrCfgCheckJtblCovered(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ h
         return true
     } else {
         let lbls = nth(6, rawVec[i])
-        if ((xaAcrCfgLblsHasPfxP(lbls, apfx) != nil || xaAcrCfgLblsHasPfxP(lbls, dpfx) != nil) &&
-            !(xaSbHasP(i, hasIn) != nil)) {
+        if (((xaAcrCfgLblsHasPfxP(lbls, apfx)) != nil || (xaAcrCfgLblsHasPfxP(lbls, dpfx)) != nil) &&
+            !((xaSbHasP(i, hasIn)) != nil)) {
             fatalError(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", String(i)))
         } else {
             return xaAcrCfgCheckJtblCovered(rawVec, i + 1, nb, hasIn, fnName, apfx, dpfx)
@@ -2529,7 +2530,7 @@ private func xaAcrCfgCheckEntryTail(_ stk: Any?, _ seen: Any?, _ succsV: Any?, _
     } else {
         let u = stk.0
         let rest = stk.1
-        if xaSbHasP(u, seen) != nil {
+        if (xaSbHasP(u, seen)) != nil {
             return xaAcrCfgCheckEntryTail(rest, seen, succsV, extV, fnName)
         } else {
             let ext = extV[u]
@@ -2606,7 +2607,7 @@ private func xaAcrCfgDfsPaths(_ stk: Any?, _ state: Any?, _ mx: Any?, _ icntV: A
 func xaAcrCfgAllPaths(_ b: Any?, _ nb: Any?, _ state: Any?, _ mx: Any?, _ icntV: Any?, _ succsV: Any?, _ fnName: Any?, _ prefix: Any?) -> Any? {
     if b >= nb {
         return mx
-    } else if xaSbHasP(b, state) != nil {
+    } else if (xaSbHasP(b, state)) != nil {
         return xaAcrCfgAllPaths(b + 1, nb, state, mx, icntV, succsV, fnName, prefix)
     } else {
         let r = xaAcrCfgDfsPaths(

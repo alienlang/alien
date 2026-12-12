@@ -500,8 +500,8 @@ object AcrTls {
         return (bPt != null &&
             kbPt != null &&
             edBaseEncode5(lb) == idEnc &&
-            edVerifyFlat5(kbPt, bPt, k, zeroBytes(32L)) != null &&
-            edVerifyFlat5(bPt, kbPt, bytesByte(1L) + zeroBytes(31L), zeroBytes(32L)) != null)
+            (edVerifyFlat5(kbPt, bPt, k, zeroBytes(32L))) != null &&
+            (edVerifyFlat5(bPt, kbPt, bytesByte(1L) + zeroBytes(31L), zeroBytes(32L))) != null)
     }
 
     // ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
@@ -777,7 +777,7 @@ object AcrTls {
                 }
             }
         }
-        check(pair(word64, str) != null) { "ensures contract failed" }
+        check((pair(word64, str)) != null) { "ensures contract failed" }
         return result
     }
 
@@ -806,7 +806,7 @@ object AcrTls {
     private fun tlsReadHs(fd: Long, deadline: Long, key: String, iv: String, seq: Word64, buf: String, expectedType: Long, allowCcs: Boolean): Tlshandshake? {
         val n = buf.length
         when {
-            (n > 0L && !(tlsHsTypeOk(byte(buf, 0L), expectedType) != null)) -> {
+            (n > 0L && !((tlsHsTypeOk(byte(buf, 0L), expectedType)) != null)) -> {
                 return null
             }
             n < 4L -> {
@@ -908,7 +908,7 @@ object AcrTls {
     // Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
     private fun tlsSharedSecret(priv: String, peer: String): String? {
         val shared = x25519Scalarmult(priv, peer)
-        if (bytesCtEq(shared, zeroKey()) != null) {
+        if ((bytesCtEq(shared, zeroKey())) != null) {
             return null
         } else {
             return shared
@@ -952,11 +952,11 @@ object AcrTls {
         val inner = tlsStripInner(pad, pad.length - 1L)
         val full = tlsStripInner(zeroBytes(16384L) + bytesByte(23L) + zeroBytes(239L), 16623L)
         val priv = "abcd" + zeroBytes(28L)
-        return (tlsRecordHeaderOk(tlsHeader(22L, 16384L)) != null &&
-            !(tlsRecordHeaderOk(tlsHeader(22L, 16385L)) != null) &&
-            tlsRecordHeaderOk(tlsHeader(23L, 16640L)) != null &&
-            !(tlsRecordHeaderOk(tlsHeader(23L, 16641L)) != null) &&
-            !(tlsRecordHeaderOk(tlsHeader(23L, 16L)) != null) &&
+        return ((tlsRecordHeaderOk(tlsHeader(22L, 16384L))) != null &&
+            !((tlsRecordHeaderOk(tlsHeader(22L, 16385L))) != null) &&
+            (tlsRecordHeaderOk(tlsHeader(23L, 16640L))) != null &&
+            !((tlsRecordHeaderOk(tlsHeader(23L, 16641L))) != null) &&
+            !((tlsRecordHeaderOk(tlsHeader(23L, 16L))) != null) &&
             tlsSeqOk(last) != null &&
             !(tlsSeqOk(spent) != null) &&
             word64Be(carry) == bytesU32Be(1L) + bytesU32Be(0L) &&
@@ -998,11 +998,11 @@ object AcrTls {
             aes128GcmDecrypt(k, iv, "", tc2) == zeroBytes(16L) &&
             (aes128GcmDecrypt(k, iv, "", bad)) == null &&
             (aes128GcmDecrypt(k, iv, "x", tc2)) == null &&
-            tlsAlpnCsvOk("", 0L) != null &&
-            tlsAlpnCsvOk("h2,http/1.1", 0L) != null &&
-            !(tlsAlpnCsvOk(",h2", 0L) != null) &&
-            !(tlsAlpnCsvOk("h2,", 0L) != null) &&
-            !(tlsAlpnCsvOk("a,,b", 0L) != null) &&
+            (tlsAlpnCsvOk("", 0L)) != null &&
+            (tlsAlpnCsvOk("h2,http/1.1", 0L)) != null &&
+            !((tlsAlpnCsvOk(",h2", 0L)) != null) &&
+            !((tlsAlpnCsvOk("h2,", 0L)) != null) &&
+            !((tlsAlpnCsvOk("a,,b", 0L)) != null) &&
             tlsAlpnCsv("h2,http/1.1", 0L, null) == listOf("h2", "http/1.1") &&
             tlsAlpnParse(bytesU16Be(wire.size) + wire) == listOf("h2", "http/1.1") &&
             (tlsAlpnParse(bytesU16Be(3L) + bytesByte(0L) + "h2")) == null &&
@@ -1124,8 +1124,8 @@ object AcrTls {
                     if (shares != null &&
                         tkt != null &&
                         now > 0L &&
-                        tlsPskClientFreshP(tkt, now) != null &&
-                        i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg)) != null) {
+                        (tlsPskClientFreshP(tkt, now)) != null &&
+                        (i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg))) != null) {
                         tlsPskAppendChExt(ch0, tkt, now, "")
                     } else {
                         ch0
@@ -1256,9 +1256,9 @@ object AcrTls {
             groups == null ||
             ident == null ||
             timeout < 0L ||
-            !(tlsAlpnCsvOk(alpnS, 0L) != null) ||
+            !((tlsAlpnCsvOk(alpnS, 0L)) != null) ||
             !(pin == "" || pin.size == 32L) ||
-            !(member((opts.getOrDefault("ephemeral-seed", "")).size, listOf(0L, 32L)) != null) ||
+            !((member((opts.getOrDefault("ephemeral-seed", "")).size, listOf(0L, 32L))) != null) ||
             !(insecure != null || verifyOpt == "false") ||
             (caArg == "" && pin == "" && !(insecure != null)) ||
             (!(caArg == "") && !(httpsWireAtomP(idName) != null))) {
@@ -1284,7 +1284,7 @@ object AcrTls {
             val now = x509NowSeconds()
             val baseNs = sysTimeNs()
             val baseSec = if (now > 0L) now else 0L
-            val tkt = if (baseSec > 0L && tktRaw.size > 32L && bytesCtEq(sub(tktRaw, 0L, 32L), scope) != null) tlsPskDecodeClientTicket(sub(tktRaw, 32L, tktRaw.size), baseSec) else null
+            val tkt = if (baseSec > 0L && tktRaw.size > 32L && (bytesCtEq(sub(tktRaw, 0L, 32L), scope)) != null) tlsPskDecodeClientTicket(sub(tktRaw, 32L, tktRaw.size), baseSec) else null
             return tlsConnectPskImpl(
                 host,
                 port,
@@ -1342,8 +1342,8 @@ object AcrTls {
             budget <= 0L -> {
                 return makeX509pathres(null, 0L)
             }
-            (!(x509EkuPermits(roots.first, clientAuth) != null) ||
-                !(x509IssuerEligible(cert, roots.first, now, caBelow) != null)) -> {
+            (!((x509EkuPermits(roots.first, clientAuth)) != null) ||
+                !((x509IssuerEligible(cert, roots.first, now, caBelow)) != null)) -> {
                 return x509TryRoots(cert, roots.second, now, caBelow, clientAuth, budget)
             }
             x509VerifySignature(cert, roots.first) -> {
@@ -1372,8 +1372,8 @@ object AcrTls {
             else -> {
                 val cand = cands.first
                 when {
-                    (!(x509EkuPermits(cand, clientAuth) != null) ||
-                        !(x509IssuerEligible(cert, cand, now, caBelow) != null)) -> {
+                    (!((x509EkuPermits(cand, clientAuth)) != null) ||
+                        !((x509IssuerEligible(cert, cand, now, caBelow)) != null)) -> {
                         return x509TryIntermediates(
                             cert, cands.second, allInter, roots, now, caBelow, depth, clientAuth, budget
                         )
@@ -1455,20 +1455,20 @@ object AcrTls {
             roots != null &&
             now >= 0L &&
             chain.size <= tlsMaxPeerChain() &&
-            run {
+            (run {
                 val leaf = chain.first
-                (x509TimeValid(leaf, now) != null &&
-                    x509LeafUsageOk(leaf, null) != null &&
+                ((x509TimeValid(leaf, now)) != null &&
+                    (x509LeafUsageOk(leaf, null)) != null &&
                     x509certificateSanPresent(leaf) != null &&
-                    x509EndpointMatch(
+                    (x509EndpointMatch(
                         hostname,
                         x509certificateSanDnsNames(leaf),
                         x509certificateSanIpNames(leaf),
                         "",
                         true
-                    ) != null &&
-                    x509pathresOk(x509ValidatePathLoop(leaf, chain.second, roots, now, 0L, 0L, null, x509MaxSigChecks())) != null)
-            } != null)
+                    )) != null &&
+                    (x509pathresOk(x509ValidatePathLoop(leaf, chain.second, roots, now, 0L, 0L, null, x509MaxSigChecks()))) != null)
+            }) != null)
     }
 
     // Validate an mTLS client chain (no endpoint name): leaf validity, digitalSignature and clientAuth usage,
@@ -1478,12 +1478,12 @@ object AcrTls {
             roots != null &&
             now >= 0L &&
             chain.size <= tlsMaxPeerChain() &&
-            run {
+            (run {
                 val leaf = chain.first
-                (x509TimeValid(leaf, now) != null &&
-                    x509LeafUsageOk(leaf, true) != null &&
-                    x509pathresOk(x509ValidatePathLoop(leaf, chain.second, roots, now, 0L, 0L, true, x509MaxSigChecks())) != null)
-            } != null)
+                ((x509TimeValid(leaf, now)) != null &&
+                    (x509LeafUsageOk(leaf, true)) != null &&
+                    (x509pathresOk(x509ValidatePathLoop(leaf, chain.second, roots, now, 0L, 0L, true, x509MaxSigChecks()))) != null)
+            }) != null)
     }
 
     // Parse and verify a supported TLS 1.3 CertificateVerify signature over the cipher's transcript hash, using
@@ -1504,7 +1504,7 @@ object AcrTls {
                 when {
                     !(mk == "none") -> {
                         return (x509publickeyKind(certPub) == mk &&
-                            tlsMldsaVerify(mk, x509publickeyKey(certPub), ctx, sig) != null)
+                            (tlsMldsaVerify(mk, x509publickeyKey(certPub), ctx, sig)) != null)
                     }
                     (scheme == 2055L && x509publickeyKind(certPub) == "ed25519" && sigLen == 64L) -> {
                         return ed25519Verify(x509publickeyKey(certPub), ctx, sig)
@@ -1602,7 +1602,7 @@ object AcrTls {
                     val pinned = (pin == "" ||
                         (key != null &&
                             x509publickeyKind(key) == "ed25519" &&
-                            bytesCtEq(x509publickeyKey(key), pin) != null))
+                            (bytesCtEq(x509publickeyKey(key), pin)) != null))
                     if (key == null || !(trusted != null) || !(pinned != null)) {
                         return tlsAbort(fd)
                     } else {
@@ -1647,7 +1647,7 @@ object AcrTls {
                     }
                 }
                 expected == 20L -> {
-                    if (rest == "" && tlsFinishedOk(msg, hk["s-hs"], tlsTh(cipher, tr)) != null) {
+                    if (rest == "" && (tlsFinishedOk(msg, hk["s-hs"], tlsTh(cipher, tr))) != null) {
                         return tlsClientSendFinished(fd, hk, cfg, tr + msg, cipher, alpn, creq, peer, resumed)
                     } else {
                         return tlsAbort(fd)
@@ -1699,7 +1699,7 @@ object AcrTls {
         val asked = !(creq == "")
         val useCert = (asked != null &&
             tlsclientcfgCertChain(cfg) != null &&
-            tlsIdOffered(creq, 2L, tlsKeyScheme(kind)) != null)
+            (tlsIdOffered(creq, 2L, tlsKeyScheme(kind))) != null)
         val certMsg = run {
             when {
                 !(asked != null) -> {
@@ -1794,13 +1794,13 @@ object AcrTls {
         val groups = tlsGroupsOpt(opts.getOrDefault("groups", ""), tlsServerGroupsDefault())
         val timeout = tlsOptMs(opts, "timeout-ms", 10000L)
         val tkRaw = opts.getOrDefault("ticket-key", "")
-        val tkOn = (!(tkRaw == "") || tlsOptFlag(opts, "session-tickets") != null)
+        val tkOn = (!(tkRaw == "") || (tlsOptFlag(opts, "session-tickets")) != null)
         val tlife = tlsOptMs(opts, "ticket-lifetime", 3600L)
         if (kind == "none" ||
             !(key.length == 32L) ||
             (kind == "p256" && !(p256ScalarOk(key) != null)) ||
             certDer == "" ||
-            !(tlsAlpnCsvOk(alpnS, 0L) != null) ||
+            !((tlsAlpnCsvOk(alpnS, 0L)) != null) ||
             pref < 0L ||
             timeout < 0L ||
             groups == null ||
@@ -1858,7 +1858,7 @@ object AcrTls {
                 pref == 0L -> {
                     suites.first
                 }
-                i64Member(pref, suites) != null -> {
+                (i64Member(pref, suites)) != null -> {
                     pref
                 }
                 else -> {
@@ -1869,7 +1869,7 @@ object AcrTls {
         val salpn = cfg.alpn
         val calpn = hello[3]
         when {
-            (cipher == 0L || !(tlsIdOffered(hello[4], 2L, tlsKeyScheme(cfg.keyKind)) != null)) -> {
+            (cipher == 0L || !((tlsIdOffered(hello[4], 2L, tlsKeyScheme(cfg.keyKind))) != null)) -> {
                 return 0L
             }
             (salpn != null && calpn != null && tlsAlpnSelect(salpn, calpn) == "") -> {
@@ -1940,7 +1940,7 @@ object AcrTls {
                 (tlsHelloShare(hello, group) == "" ||
                     !(hello[1] == sid) ||
                     tlsServerPick(hello, cfg) == 0L ||
-                    !(i64Member(cipher, hello[2]) != null)) -> {
+                    !((i64Member(cipher, hello[2])) != null)) -> {
                     return tlsAbort(fd)
                 }
                 else -> {
@@ -1995,7 +1995,7 @@ object AcrTls {
                 }
             }
         }
-        check(pair(i64, tlsserverticket) != null) { "ensures contract failed" }
+        check((pair(i64, tlsserverticket)) != null) { "ensures contract failed" }
         return result
     }
 
@@ -2208,7 +2208,7 @@ object AcrTls {
             return tlsAbort(fd)
         } else {
             val finHash = tlsTh(cipher, ftr)
-            if (!(tlsFinishedOk(fin[0], hk["c-hs"], finHash) != null)) {
+            if (!((tlsFinishedOk(fin[0], hk["c-hs"], finHash)) != null)) {
                 return tlsAbort(fd)
             } else {
                 val hs = hk["hs-secret"]
@@ -2292,7 +2292,7 @@ object AcrTls {
             }
         }
         when {
-            ((!(lane == 0L) && !(lane == dir)) || !(acrTcpOwnerCas(c.fd, lane, e, next) != null)) -> {
+            ((!(lane == 0L) && !(lane == dir)) || !((acrTcpOwnerCas(c.fd, lane, e, next)) != null)) -> {
                 return null
             }
             (!retire && next == -1L) -> {
@@ -2353,14 +2353,14 @@ object AcrTls {
     // !caps: !io
     private fun tlsFlush(c: TLSConnection, acc: List<String>, deadline: Long): Boolean {
         return (acc == null ||
-            run {
+            (run {
                 val left = tlsMsLeft(deadline)
                 (!(left == 0L) &&
                     run {
                         val pending = bytesConcat(reverse(acc))
                         acrTcpWriteOpt(c.fd, pending, if (left < 0L) 10000L else left) == pending.length
                     })
-            } != null)
+            }) != null)
     }
 
     // Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
@@ -2490,11 +2490,11 @@ object AcrTls {
     // !caps: !io
     fun acrTlsHandoffDuplex(conn: TLSConnection): Pair<TLSConnection, TLSConnection>? {
         val m = conn.meta
-        if (m.lane == 0L && acrTcpOwnerCas(conn.fd, 0L, m.epoch, -2L) != null) {
+        if (m.lane == 0L && (acrTcpOwnerCas(conn.fd, 0L, m.epoch, -2L)) != null) {
             val cli = conn.client
             val mTx0 = if (cli != null) (m.copy(sKeySlot = 0L)).copy(sSecSlot = 0L) else (m.copy(cKeySlot = 0L)).copy(cSecSlot = 0L)
             val mRx0 = if (cli != null) (m.copy(cKeySlot = 0L)).copy(cSecSlot = 0L) else (m.copy(sKeySlot = 0L)).copy(sSecSlot = 0L)
-            return Pair(conn.copy(meta = (mTx0.copy(lane = 1L)).copy(epoch = -2L)), conn.copy(meta = (mRx0.copy(lane = 2L)).copy(epoch = 0L).copy(updateOwed = null)))
+            return Pair(conn.copy(meta = (mTx0.copy(lane = 1L)).copy(epoch = -2L)), conn.copy(meta = ((mRx0.copy(lane = 2L)).copy(epoch = 0L)).copy(updateOwed = null)))
         } else {
             return null
         }
@@ -2759,7 +2759,7 @@ object AcrTls {
                 }
             }
         }
-        check(tuple(tlsrecord, str, i64) != null) { "ensures contract failed" }
+        check((tuple(tlsrecord, str, i64)) != null) { "ensures contract failed" }
         return result
     }
 

@@ -4303,7 +4303,7 @@ private fun xavAirNegExpectedGroup06(): XaiStrPairList {
         Pair("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         Pair("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
         Pair("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        Pair("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
+        Pair("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..260: 182"),
         Pair("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         Pair("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         Pair("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4745,7 +4745,13 @@ private fun xavAirNegExpectedGroup18(): XaiStrPairList {
         Pair("air-mir-neg-d4a-in8-raw-root", "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         Pair("air-mir-neg-d4a-rdmsr-raw-root", "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         Pair("air-mir-neg-d4a-rdrand-raw-root", "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        Pair("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+        Pair("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-avx2-vinserti128-imm2", "xfn_avx2_1@1: invalid vinserti128 operand in op 257"),
+        Pair("air-mir-neg-avx2-vextracti128-imm2", "xfn_avx2_2@1: invalid vextracti128 operand in op 258"),
+        Pair("air-mir-neg-avx2-vpsrlq-imm256", "xfn_avx2_3@1: invalid SSE/SSSE3 xxi imm8 operand in op 253"),
+        Pair("air-mir-neg-avx2-vmovq-frame-escape", "xfn_avx2_4@4: frame-derived address escapes into an XMM register"),
+        Pair("air-mir-neg-avx2-vmovq-raw-root", "xfn_avx2_5@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-avx2-op261-oob", "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..260): (261 0 1)")
     )
 }
 
@@ -5066,10 +5072,10 @@ private fun xavStV2DumpErr(rtTbls: List<Any?>): String? {
         ok1 == null -> {
             return "-v2 x86-64 MIR dump was rejected: " + m1
         }
-        (ok2 != null || !(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element") != null)) -> {
+        (ok2 != null || !((xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element")) != null)) -> {
             return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
         }
-        (ok3 != null || !(xavStrContainsP(m3, "requires linked-image verification") != null)) -> {
+        (ok3 != null || !((xavStrContainsP(m3, "requires linked-image verification")) != null)) -> {
             return "dump-only verifier ignored the rt-air-v1 extension"
         }
         else -> {
@@ -5187,7 +5193,7 @@ private fun xavStNativeTypingCase(comp: String, inst: Any?, reason: String): Boo
     val src = formatSexp(listOf(listOf("air-mod", "typing", null, listOf(fn), null), null))
     val ex = sysExec(listOf(comp, "--call", "xa-air-verify-mod-opts", "--args", src), "")
     val out = nth(1L, ex)
-    return (ex.first == 0L && stringEqAt(out, 0L, "(nil ") != null && stringFind(out, reason, 0L) >= 0L)
+    return (ex.first == 0L && (stringEqAt(out, 0L, "(nil ")) != null && stringFind(out, reason, 0L) >= 0L)
 }
 
 // Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
@@ -6228,7 +6234,7 @@ fun xavShUnitErr(c: Any?, comp: String, rtTbls: List<Any?>): String? {
                         return name + ": stub-hoist output fails verification: " + msg1
                     }
                     !(hoisted == nth(3L, c)) -> {
-                        return name + ": stub-hoist " + (if (hoisted != null) "rewrote" else "refused") + " the fixture (expected " + (if (nth(3L, c) != null) "a hoist" else "no rewrite") + ")"
+                        return name + ": stub-hoist " + (if (hoisted != null) "rewrote" else "refused") + " the fixture (expected " + (if ((nth(3L, c)) != null) "a hoist" else "no rewrite") + ")"
                     }
                     else -> {
                         return null
@@ -6422,10 +6428,10 @@ fun xavRunSelfTest(comp: String, td: String, verbose: Any?, jobs: Long): Any? {
                                         cl[0] == null -> {
                                             return Pair(null, "CT leaf auditor unit failed: " + cl[1].toString())
                                         }
-                                        !((rmap.getOrDefault("m4b-o2", listOf(null, "missing worker result")))[0] != null) -> {
+                                        !(((rmap.getOrDefault("m4b-o2", listOf(null, "missing worker result")))[0]) != null) -> {
                                             return Pair(null, "Shaken -O2 self-test: " + (rmap.getOrDefault("m4b-o2", listOf(null, "missing worker result")))[1])
                                         }
-                                        !((rmap.getOrDefault("native-typing", listOf(null, "missing worker result")))[0] != null) -> {
+                                        !(((rmap.getOrDefault("native-typing", listOf(null, "missing worker result")))[0]) != null) -> {
                                             return Pair(null, "Compiler AIR typing self-test: " + (rmap.getOrDefault("native-typing", listOf(null, "missing worker result")))[1])
                                         }
                                         !(rmap["sip"] != null) -> {

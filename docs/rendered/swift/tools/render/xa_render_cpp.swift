@@ -152,7 +152,7 @@ func xarCppEndsWithBsP(_ s: Any?, _ i: Any?) -> Any? {
 func xarCppSanitizeCommentLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ isBlock: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         let out = ((acc == nil && seg == 0) ? s : bytesConcat(reverse(xarCgeFlush(s, seg, i, acc))))
-        if (!(isBlock != nil) && xarCppEndsWithBsP(out, Int64(out.count) - 1) != nil) {
+        if (!(isBlock != nil) && (xarCppEndsWithBsP(out, Int64(out.count) - 1)) != nil) {
             return out + " //"
         } else {
             return out
@@ -599,7 +599,7 @@ func xarCppNoDunderLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ acc: Any
 
 /// Ensure a C++ identifier is non-empty, avoids reserved `__` / `_[A-Z]` / leading digits, and avoids C++ keywords and C macros.
 func xarCppFixHead(_ s: Any?, _ kw: Any?) -> Any? {
-    let s0 = ((Int64(s.count) == 0 || xarCppAllUnderP(s, 0, Int64(s.count)) != nil) ? "v_" : s)
+    let s0 = ((Int64(s.count) == 0 || (xarCppAllUnderP(s, 0, Int64(s.count))) != nil) ? "v_" : s)
     let s1 = (stringFind(s0, "__", 0) >= 0 ? xarCppNoDunderLoop(s0, 0, Int64(s0.count), 0, nil) : s0)
     let c0 = s1[0]
     let s2 = ({
@@ -630,7 +630,7 @@ func xarCppSanitizeIdentBase(_ raw: Any?, _ kw: Any?) -> Any? {
     } else {
         let n = Int64(raw.count)
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/" || raw == "/=" || bytesFindByte(raw, 0, 47) < 0) ? -1 : xarLastSlashLoop(raw, 0, n, -1))
-        if (sl > 0 && (sl + 1) < n && xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil) {
+        if (sl > 0 && (sl + 1) < n && (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil) {
             let pfx = sub(raw, 0, sl)
             let mem = sub(raw, sl + 1, n)
             return xarCppFmtModPath(pfx, kw) + "::" + xarCppSanitizeIdent(mem, kw)
@@ -742,7 +742,7 @@ func xarCppLookupPascal(_ raw: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> A
     } else {
         let n = Int64(raw.count)
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/" || raw == "/=" || bytesFindByte(raw, 0, 47) < 0) ? -1 : xarLastSlashLoop(raw, 0, n, -1))
-        if (sl > 0 && (sl + 1) < n && xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil) {
+        if (sl > 0 && (sl + 1) < n && (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil) {
             let pfx = sub(raw, 0, sl)
             let mem_2 = sub(raw, sl + 1, n)
             let low = stringDowncase(raw)
@@ -905,7 +905,7 @@ private func xarCppProjectionOwner(_ ty: Any?, _ env: Any?, _ stbl: Any?) -> Any
         let home = xarKeyMod(raw)
         if home != nil {
             let aliases = (env != nil ? xarEnvAliases(env) : nil)
-            return stbl["__t15_assoc_" + (aliases != nil ? aliases[home, default: home] : home) + "/" + xarKeyBase(raw)]
+            return stbl["__t15_assoc_" + ((aliases != nil ? aliases[home, default: home] : home)) + "/" + xarKeyBase(raw)]
         } else {
             return xarT15ProjectionTrait(ty, stbl)
         }
@@ -959,7 +959,7 @@ func xarCppRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tp
     let boxSet = (stbl == nil ? nil : stbl["__cpp_box_types"])
     if xarT12SymLitP(ty) != nil {
         return xarT12SymUnionAlsym([xarT12SymLitName(ty)])
-    } else if xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != nil {
+    } else if (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != nil {
         return xarT12RefineDecorate(
             xarCppRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
             xarT12RefineNote(ty),
@@ -981,11 +981,11 @@ func xarCppRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tp
             } else {
                 return xarCppPascalIdent(nm, kw)
             }
-        } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+        } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "int64_t"
         } else if nm == "int" {
             return xarT11IntName(stbl, "cpp")
-        } else if xarStrEq2(nm, "num", "number") != nil {
+        } else if (xarStrEq2(nm, "num", "number")) != nil {
             return "AlVal"
         } else if nm == "i32" {
             return "int32_t"
@@ -995,15 +995,15 @@ func xarCppRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tp
             return "uint64_t"
         } else if nm == "u8" {
             return "uint8_t"
-        } else if xarStrEq2(nm, "f64", "float") != nil {
+        } else if (xarStrEq2(nm, "f64", "float")) != nil {
             return "double"
         } else if nm == "f32" {
             return "float"
-        } else if xarStrEq2(nm, "bool", "boolean") != nil {
+        } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
             return "bool"
         } else if (nm == "str" || nm == "string" || nm == "slice") {
             return "std::string"
-        } else if xarStrEq2(nm, "sym", "symbol") != nil {
+        } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "AlSym"
         } else if nm == "f64-vec" {
             return "std::vector<double>"
@@ -1091,7 +1091,7 @@ func xarCppRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tp
             } else {
                 return "std::tuple<" + stringJoin(ts, ", ") + ">"
             }
-        } else if xarStrEq2(hn, "fn", "function") != nil {
+        } else if (xarStrEq2(hn, "fn", "function")) != nil {
             let ps = ((pairp(args) && xarProperListP(args.0) != nil) ? xarCppRenderTypeList(args.0, kw, env, stblNobox, tpset, nil) : nil)
             let rt = ((pairp(args) && pairp(args.1)) ? xarCppRenderRetTypeTp(cadr(args), kw, env, stblNobox, tpset) : "AlVal")
             return "std::function<" + rt + "(" + stringJoin(ps, ", ") + ")>"
@@ -1193,7 +1193,7 @@ func xarCppConceptParamsOne(_ params: Any?, _ mraw: String, _ env: Any?, _ stbl:
             stbl,
             kw,
             tpset,
-            ((hasTy != nil ? xarCppRenderTypeTp(ty, kw, env, stbl, tpset) : "AlVal") + " " + xarCppConceptPname(mraw, String(psym), kw), acc)
+            (((hasTy != nil ? xarCppRenderTypeTp(ty, kw, env, stbl, tpset) : "AlVal")) + " " + xarCppConceptPname(mraw, String(psym), kw), acc)
         )
     }
 }
@@ -1220,7 +1220,7 @@ func xarCppConceptParams(_ ms: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ tp
 /// a trait-qualified name when an ordinary function in that module already owns that name.
 func xarCppMethodRaw(_ tkey: String, _ mraw: String, _ stbl: Any?) -> String {
     let mlow = stringDowncase(mraw)
-    if xarTraitOwnsMethodP(tkey, mlow, stbl) != nil {
+    if (xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil {
         return mraw
     } else {
         return xarSlashToDash(tkey) + "-" + mlow
@@ -1407,7 +1407,7 @@ func xarCppImplMemberFor(_ f: Any?, _ d: Any?, _ tkey: String, _ env: Any?, _ st
     if (crossNs != nil || collides != nil || xarCppBoolWrapP(f, d, tkey, env, stbl)) {
         let (_traw, ty) = xarImplHdr(f)
         return xarImplMemberRename(xarImplBaseRawIn(tkey, cm, ty), d, cs)
-    } else if xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl) != nil {
+    } else if (xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl)) != nil {
         return xarImplMemberGeneric(d, cs)
     } else {
         return xarImplMemberGeneric((d.0, (sym(xarCppMethodRaw(tkey, mraw, stbl)), cddr(d))), cs)
@@ -1526,16 +1526,16 @@ func xarCppRenderTraitEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             xarTraitSuperRaws(f),
             { (r) in xarCppTraitNameIn(r, env, stbl, kw) + "<" + tv + ">" }
         )
-        let supPfx = (sups == nil ? "" : stringJoin(sups, " && ") + (Int64(reqs.count) == 0 ? "" : " && "))
-        return (Int64(protos.count) == 0 ? "" : protos + "\n") + "// " + xarCppSanitizeComment(xarTraitNote(cname), nil) + "\n" + xarT18bTraitEffComment(f, "// ") + (sups == nil ? "" : "// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n") + "template <typename " + tv + ">\n" + ({
+        let supPfx = (sups == nil ? "" : stringJoin(sups, " && ") + ((Int64(reqs.count) == 0 ? "" : " && ")))
+        return ((Int64(protos.count) == 0 ? "" : protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), nil) + "\n" + xarT18bTraitEffComment(f, "// ") + ((sups == nil ? "" : "// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n")) + "template <typename " + tv + ">\n" + ({
             if (Int64(reqs.count) == 0 && sups == nil) {
                 return "concept " + cname + " = true;\n\n"
             } else if Int64(reqs.count) == 0 {
                 return "concept " + cname + " = " + supPfx + ";\n\n"
             } else {
-                return "concept " + cname + " = " + supPfx + "requires" + (Int64(ps.count) == 0 ? "" : "(" + ps + ")") + " {\n" + reqs + "};\n\n"
+                return "concept " + cname + " = " + supPfx + "requires" + ((Int64(ps.count) == 0 ? "" : "(" + ps + ")")) + " {\n" + reqs + "};\n\n"
             }
-        }()) + (xarTraitDefaults(f) == nil ? "" : "// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n") + xarT18bCppDynCompanion(f, env, stbl)
+        }()) + ((xarTraitDefaults(f) == nil ? "" : "// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")) + xarT18bCppDynCompanion(f, env, stbl)
     }
 }
 
@@ -1562,7 +1562,7 @@ func xarCppConsNote(_ cs: Any?, _ stbl: Any?, _ kw: Any?) -> String {
 /// Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 /// top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 func xarCppRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarT15ImplP(f, env, stbl) != nil {
+    if (xarT15ImplP(f, env, stbl)) != nil {
         return xarT15CppRenderImpl(f, env, stbl)
     } else {
         let (traw, ty) = xarImplHdr(f)
@@ -1573,7 +1573,7 @@ func xarCppRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let cname = xarCppTraitNameIn(traw, env, stbl, kw)
         let wraps = ((xarTraitFormOf(tkey, stbl)) == nil ? xarCppImplBoolWraps(f, xarImplMembers(f), tkey, env, stbl, nil) : "")
         let defs = xarCppRenderImplDefs(xarCppImplMembersNamed(f, tkey, env, stbl), env, stbl, nil)
-        let body = "// " + xarCppSanitizeComment("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")", nil) + "\n" + (xarImplParamP(f) != nil ? "// requires: " + xarCppSanitizeComment(xarCppConsNote(xarImplCons(f), stbl, kw), nil) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n" : "") + defs + wraps
+        let body = "// " + xarCppSanitizeComment("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")", nil) + "\n" + ((xarImplParamP(f) != nil ? "// requires: " + xarCppSanitizeComment(xarCppConsNote(xarImplCons(f), stbl, kw), nil) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n" : "")) + defs + wraps
         if (cm == nil && tmod != nil) {
             let ns = xarCppFmtModPath(tmod, kw)
             return "namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n"
@@ -1682,7 +1682,7 @@ func xarCppTparamsDeclB(_ tvars: Any?, _ bounds: Any?, _ env: Any?, _ stbl: Any?
     } else if xarCppBoundOutOfNsP(bounds, env, stbl) {
         return "// requires: " + stringJoin(xarCppRequiresTerms(tvars, bounds, env, stbl, kw, nil), " && ") + " (checked by Alien; a concept declared outside this namespace cannot see its impl overloads)\n" + xarCppFmtTparamsDeclOpts(tvars, withDefaults, nil)
     } else {
-        return "template <" + stringJoin(xarCppTparamEntries(tvars, bounds, env, stbl, kw, withDefaults, multi, nil), ", ") + ">\n" + (multi != nil ? "requires (" + stringJoin(xarCppRequiresTerms(tvars, bounds, env, stbl, kw, nil), " && ") + ")\n" : "")
+        return "template <" + stringJoin(xarCppTparamEntries(tvars, bounds, env, stbl, kw, withDefaults, multi, nil), ", ") + ">\n" + ((multi != nil ? "requires (" + stringJoin(xarCppRequiresTerms(tvars, bounds, env, stbl, kw, nil), " && ") + ")\n" : ""))
     }
 }
 
@@ -1805,7 +1805,7 @@ func xarCppSplitTargs(_ targsStr: Any?) -> Any? {
 
 /// Extract element type strings from a `std::tuple<T1, T2, ...>` string, or `nil` if not a tuple.
 func xarCppTupleElemTys(_ tyRes: Any?) -> Any? {
-    if (stringp(tyRes) && Int64(tyRes.count) > 12 && stringEqAt(tyRes, 0, "std::tuple<") != nil) {
+    if (stringp(tyRes) && Int64(tyRes.count) > 12 && (stringEqAt(tyRes, 0, "std::tuple<")) != nil) {
         return xarCppSplitTargs(sub(tyRes, 10, Int64(tyRes.count)))
     } else {
         return nil
@@ -1887,11 +1887,12 @@ func xarCppWrapRecv(_ s: Any?) -> Any? {
         return "nullptr"
     } else {
         let c0 = s[0]
-        let c1 = s[-1]
         if (c0 == 45 ||
             c0 == 33 ||
             c0 == 126 ||
-            (xarStrContainsP(s, " ") != nil && !(c0 == 40 && c1 == 41) && !(c0 == 91 && c1 == 93))) {
+            ((xarStrContainsP(s, " ")) != nil &&
+                !((xarBalancedWrapP(s, 40, 41)) != nil) &&
+                !((xarBalancedWrapP(s, 91, 93)) != nil))) {
             return "(" + s + ")"
         } else {
             return s
@@ -1901,7 +1902,7 @@ func xarCppWrapRecv(_ s: Any?) -> Any? {
 
 /// Check whether an expression statically yields C++20 `bool` (including `string-eq-at`, `mapp`, `futurep`, and prescanned `-> bool` calls).
 func xarCppStaticBoolP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarStaticBoolP(expr, env) != nil {
+    if (xarStaticBoolP(expr, env)) != nil {
         return !(pairp(expr) && symbolp(expr.0) && String(expr.0) == "or" && expr.1 == nil)
     } else if !(pairp(expr) && symbolp(expr.0)) {
         return nil
@@ -1937,7 +1938,7 @@ func xarCppAllStaticBoolP(_ xs: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return true
     } else if !pairp(xs) {
         return nil
-    } else if xarCppStaticBoolP(xs.0, env, stbl) != nil {
+    } else if (xarCppStaticBoolP(xs.0, env, stbl)) != nil {
         return xarCppAllStaticBoolP(xs.1, env, stbl)
     } else {
         return nil
@@ -1991,9 +1992,9 @@ func xarCppExprIsListP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         } else if (!(local != nil) && hn == "if" && n >= 2) {
             let th = cadr(args)
             let el = (n >= 3 ? cddr(args).0 : nil)
-            return ((xarCppExprIsListP(th, env, stbl) != nil &&
-                    (el == nil || xarCppExprIsListP(el, env, stbl) != nil)) ||
-                (th == nil && xarCppExprIsListP(el, env, stbl) != nil))
+            return (((xarCppExprIsListP(th, env, stbl)) != nil &&
+                    (el == nil || (xarCppExprIsListP(el, env, stbl)) != nil)) ||
+                (th == nil && (xarCppExprIsListP(el, env, stbl)) != nil))
         } else {
             let lfns = stbl["__cpp_fn_list"]
             if lfns == nil {
@@ -2025,9 +2026,9 @@ func xarCppRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return "true"
     } else if (!(local != nil) && hn == "or" && n == 0) {
         return "false"
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n == 1) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n == 1) {
         return xarCppRenderCond(args.0, env, stbl)
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n >= 2) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n >= 2) {
         return xarFmtBinChain(
             xarCppRenderCondList(args, env, stbl, nil),
             (hn == "and" ? "&&" : "||"),
@@ -2036,10 +2037,10 @@ func xarCppRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         )
     } else {
         let s = xarCppRenderExpr(expr, env, stbl)
-        if (xarCppStaticBoolP(expr, env, stbl) != nil ||
+        if ((xarCppStaticBoolP(expr, env, stbl)) != nil ||
             (symbolp(expr) && stbl != nil && stbl["__cpp_ltype_" + s] == "bool")) {
             return s
-        } else if xarCppExprIsListP(expr, env, stbl) != nil {
+        } else if (xarCppExprIsListP(expr, env, stbl)) != nil {
             return "(!al_list_empty(" + s + "))"
         } else {
             return "al_truthy(" + s + ")"
@@ -2058,7 +2059,7 @@ func xarCppRenderAndor(_ hn: Any?, _ args: Any?, _ env: Any?, _ stbl: Any?) -> A
         }
     } else if n == 1 {
         return xarCppRenderExpr(args.0, env, stbl)
-    } else if xarCppAllStaticBoolP(args, env, stbl) != nil {
+    } else if (xarCppAllStaticBoolP(args, env, stbl)) != nil {
         let vals = xarCppRenderExprList(args, env, stbl, nil)
         return xarFmtBinChain(vals, (hn == "and" ? "&&" : "||"), "  ", 92)
     } else {
@@ -2278,9 +2279,9 @@ func xarCppTypeMatchesP(_ lt: Any?, _ tname: Any?) -> Any? {
     } else {
         let short = xarCppShortTypeName(tname)
         return (lt == tname ||
-            (Int64(lt.count) > Int64(tname.count) && stringEqAt(lt, 0, tname + "<") != nil) ||
+            (Int64(lt.count) > Int64(tname.count) && (stringEqAt(lt, 0, tname + "<")) != nil) ||
             lt == short ||
-            (Int64(lt.count) > Int64(short.count) && stringEqAt(lt, 0, short + "<") != nil))
+            (Int64(lt.count) > Int64(short.count) && (stringEqAt(lt, 0, short + "<")) != nil))
     }
 }
 
@@ -2403,7 +2404,7 @@ func xarCppTyMentionsTpsetP(_ ty: Any?, _ tpset: Any?) -> Any? {
         let (_b, nm) = xarStripBang(stringDowncase(String(ty)))
         return (tpset.index(forKey: nm) != nil)
     } else if pairp(ty) {
-        return (xarCppTyMentionsTpsetP(ty.0, tpset) != nil || xarCppTyMentionsTpsetP(ty.1, tpset) != nil)
+        return ((xarCppTyMentionsTpsetP(ty.0, tpset)) != nil || (xarCppTyMentionsTpsetP(ty.1, tpset)) != nil)
     } else {
         return nil
     }
@@ -2421,7 +2422,7 @@ func xarCppRenderCallArgs(_ xs: Any?, _ ptys: Any?, _ calleeTpset: Any?, _ env: 
         let etIsTup = etHead == "tuple"
         let nilGeneric = (a == nil &&
             et0 != nil &&
-            xarCppTyMentionsTpsetP(et0, calleeTpset) != nil &&
+            (xarCppTyMentionsTpsetP(et0, calleeTpset)) != nil &&
             ({
                 if (etHead == "list" || etHead == "vec" || etHead == "pvec" || etHead == "map") {
                     return "{}"
@@ -2431,8 +2432,8 @@ func xarCppRenderCallArgs(_ xs: Any?, _ ptys: Any?, _ calleeTpset: Any?, _ env: 
                     return nil
                 }
             }()) != nil)
-        let strToTparam = (stringp(a) && et0 != nil && xarCppTyMentionsTpsetP(et0, calleeTpset) != nil)
-        let et = ((et0 != nil && !(etIsTup != nil) && xarCppTyMentionsTpsetP(et0, calleeTpset) != nil) ? nil : et0)
+        let strToTparam = (stringp(a) && et0 != nil && (xarCppTyMentionsTpsetP(et0, calleeTpset)) != nil)
+        let et = ((et0 != nil && !(etIsTup != nil) && (xarCppTyMentionsTpsetP(et0, calleeTpset)) != nil) ? nil : et0)
         let etStr = (et == nil ? nil : xarCppRenderType(et, xarEnvKw(env), tyEnv, stbl))
         let s = ({
             if stringp(nilGeneric) {
@@ -2459,7 +2460,7 @@ func xarCppExprIsBoxedP(_ arg: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let s = xarCppEnvLookup(String(arg), env, stbl)
         let lt = stbl["__cpp_ltype_" + s]
         return (stringp(lt) &&
-            (stringEqAt(lt, 0, "AlBox<") != nil || stringEqAt(lt, 0, "std::shared_ptr<") != nil))
+            ((stringEqAt(lt, 0, "AlBox<")) != nil || (stringEqAt(lt, 0, "std::shared_ptr<")) != nil))
     } else if (pairp(arg) && symbolp(arg.0) && xarProperListLen(arg.1) == 1) {
         let bx = stbl["__cpp_acc_boxed"]
         let hn = String(arg.0)
@@ -2512,7 +2513,7 @@ func xarCppTryStructAcc(_ hn: Any?, _ arg: Any?, _ env: Any?, _ stbl: Any?) -> A
             }())
             let fld = accs[low]
             if stringp(fld) {
-                let op = (xarCppExprIsBoxedP(arg, env, stbl) != nil ? "->" : ".")
+                let op = ((xarCppExprIsBoxedP(arg, env, stbl)) != nil ? "->" : ".")
                 return xarCppWrapRecv(xarCppRenderExpr(arg, env, stbl)) + op + fld
             } else {
                 return nil
@@ -2585,8 +2586,8 @@ func xarCppMutatesOuterP(_ forms: Any?, _ outerRmap: Any?, _ localSet: Any?) -> 
             return xarCppMutatesOuterP(cddr(forms), outerRmap, localSet)
         }
     } else {
-        return (xarCppMutatesOuterP(forms.0, outerRmap, localSet) != nil ||
-            xarCppMutatesOuterP(forms.1, outerRmap, localSet) != nil)
+        return ((xarCppMutatesOuterP(forms.0, outerRmap, localSet)) != nil ||
+            (xarCppMutatesOuterP(forms.1, outerRmap, localSet)) != nil)
     }
 }
 
@@ -2632,7 +2633,7 @@ func xarCppRenderLambdaExpr(_ params: Any?, _ rest: Any?, _ env: Any?, _ stbl: A
     let needRef = (xarCppInFnP(stbl) != nil &&
         lamMuts != nil &&
         Int64(mapKeys(lamMuts).count) > 0 &&
-        xarCppMutatesOuterP(b1, xarEnvRmap(env), (pmSet == nil ? [:] : pmSet)) != nil)
+        (xarCppMutatesOuterP(b1, xarEnvRmap(env), (pmSet == nil ? [:] : pmSet))) != nil)
     let cap = ({
         if !(xarCppInFnP(stbl) != nil) {
             return "[]"
@@ -2681,9 +2682,9 @@ func xarCppStaticIntExprP(_ e: Any?, _ env: Any?) -> Any? {
 
 /// Infer a statically known non-`AlVal` C++20 type for `e` when guaranteed identical across branches (preventing `AlVal` ternary ambiguity).
 func xarCppStaticTy(_ e: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarCppStaticIntExprP(e, env) != nil {
+    if (xarCppStaticIntExprP(e, env)) != nil {
         return "int64_t"
-    } else if xarCppStaticBoolP(e, env, stbl) != nil {
+    } else if (xarCppStaticBoolP(e, env, stbl)) != nil {
         return "bool"
     } else if f64p(e) {
         return "double"
@@ -2691,7 +2692,7 @@ func xarCppStaticTy(_ e: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return "AlSym"
     } else if (symbolp(e) && e != nil && !(e == true) && stbl != nil) {
         let lt = xarCppResolveAlias(stbl["__cpp_ltype_" + xarCppEnvLookup(String(e), env, stbl)], env, stbl)
-        if (stringp(lt) && !(lt == "AlVal") && !(lt == "auto") && !(stringEqAt(lt, 0, "AlBox<") != nil)) {
+        if (stringp(lt) && !(lt == "AlVal") && !(lt == "auto") && !((stringEqAt(lt, 0, "AlBox<")) != nil)) {
             return lt
         } else {
             return nil
@@ -2728,10 +2729,11 @@ func xarCppRenderTupleArgs(_ xs: Any?, _ etys: Any?, _ env: Any?, _ stbl: Any?, 
 /// Render a C++20 expression in typed value/return position, adapting `nil`, `bool`, strings, lists, tuples, pairs, optional narrowing, and generic ADT constructors.
 func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let rtyRes = xarCppResolveAlias(rty, env, stbl)
-    let isOpt = (stringp(rtyRes) && stringEqAt(rtyRes, 0, "std::optional<") != nil)
-    let isVec = (stringp(rtyRes) && stringEqAt(rtyRes, 0, "std::vector<") != nil)
-    let isMap = (stringp(rtyRes) && (rtyRes == "AlMap" || stringEqAt(rtyRes, 0, "std::unordered_map<") != nil))
-    let isPair = (stringp(rtyRes) && stringEqAt(rtyRes, 0, "std::pair<") != nil)
+    let isOpt = (stringp(rtyRes) && (stringEqAt(rtyRes, 0, "std::optional<")) != nil)
+    let isVec = (stringp(rtyRes) && (stringEqAt(rtyRes, 0, "std::vector<")) != nil)
+    let isMap = (stringp(rtyRes) &&
+        (rtyRes == "AlMap" || (stringEqAt(rtyRes, 0, "std::unordered_map<")) != nil))
+    let isPair = (stringp(rtyRes) && (stringEqAt(rtyRes, 0, "std::pair<")) != nil)
     let tupEts = xarCppTupleElemTys(rtyRes)
     if (expr == nil && isOpt != nil) {
         return "std::nullopt"
@@ -2749,7 +2751,7 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
     } else if (tupEts != nil &&
         pairp(expr) &&
         symbolp(expr.0) &&
-        xarStrEq2(String(expr.0), "vec", "__xa_vec_lit") != nil) {
+        (xarStrEq2(String(expr.0), "vec", "__xa_vec_lit")) != nil) {
         let vals = xarCppRenderTupleArgs(expr.1, tupEts, env, stbl, nil)
         return xarFmtDelim("std::make_tuple(", ")", vals, "  ", nil, 88)
     } else if (isPair != nil &&
@@ -2779,9 +2781,9 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
         let c = xarCppRenderCond(args.0, env, stbl)
         let th = xarCppRenderExpr(aTh, env, stbl)
         let el = (pairp(cddr(args)) ? xarCppRenderExpr(aEl, env, stbl) : "\"\"")
-        if (xarStrContainsP(c, "\n") != nil ||
-            xarStrContainsP(th, "\n") != nil ||
-            xarStrContainsP(el, "\n") != nil ||
+        if ((xarStrContainsP(c, "\n")) != nil ||
+            (xarStrContainsP(th, "\n")) != nil ||
+            (xarStrContainsP(el, "\n")) != nil ||
             xarCppCompoundFormP(aTh) != nil ||
             xarCppCompoundFormP(aEl) != nil) {
             return xarCppRenderExpr(expr, env, stbl)
@@ -2792,13 +2794,13 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
         Int64(rtyRes.count) > 0 &&
         pairp(expr) &&
         symbolp(expr.0) &&
-        xarAdtCtorHeadP(String(expr.0), env, stbl) != nil) {
+        (xarAdtCtorHeadP(String(expr.0), env, stbl)) != nil) {
         return xarCppRenderAdtLitTy(String(expr.0), expr.1, env, stbl, rtyRes)
     } else if (stringp(rtyRes) &&
         Int64(rtyRes.count) > 0 &&
         symbolp(expr) &&
         xarEnvRmap(env)[String(expr)] == nil &&
-        xarAdtZeroFieldInP(expr, env, stbl) != nil) {
+        (xarAdtZeroFieldInP(expr, env, stbl)) != nil) {
         return xarCppRenderAdtLitTy(String(expr), nil, env, stbl, rtyRes)
     } else if (stringp(rtyRes) &&
         Int64(rtyRes.count) > 0 &&
@@ -2817,7 +2819,7 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
         ({
             let hn = String(expr.0)
             let rc = xarStripBlkCmts(rtyRes)
-            return ((xarStrEq2(hn, "get", "map-get") != nil || xarStrEq2(hn, "get-or", "map-get-or") != nil) &&
+            return (((xarStrEq2(hn, "get", "map-get")) != nil || (xarStrEq2(hn, "get-or", "map-get-or")) != nil) &&
                 !(rc == "AlVal") &&
                 !(rc == "auto") &&
                 !(rc == "void"))
@@ -2832,17 +2834,17 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
         if (!(isOpt != nil) &&
             !(rtyC == "AlVal") &&
             stringp(ltC) &&
-            stringEqAt(ltC, 0, "std::optional<") != nil) {
+            (stringEqAt(ltC, 0, "std::optional<")) != nil) {
             if (ltC == "std::optional<>" || ltC == "std::optional<" + rtyC + ">") {
                 return "(*" + v + ")"
             } else {
                 return "al_narrow<" + rty + ">(" + v + ")"
             }
-        } else if (isVec != nil && stringp(ltC) && stringEqAt(ltC, 0, "std::vector<") != nil && !(ltC == rtyC)) {
+        } else if (isVec != nil && stringp(ltC) && (stringEqAt(ltC, 0, "std::vector<")) != nil && !(ltC == rtyC)) {
             return "al_narrow<" + rty + ">(" + v + ")"
         } else if (isOpt != nil &&
             stringp(ltC) &&
-            ((stringEqAt(ltC, 0, "std::optional<") != nil && !(ltC == "std::optional<>") && !(ltC == rtyC)) ||
+            (((stringEqAt(ltC, 0, "std::optional<")) != nil && !(ltC == "std::optional<>") && !(ltC == rtyC)) ||
                 ltC == "AlVal" ||
                 ltC == "auto")) {
             return "al_narrow<" + rty + ">(" + v + ")"
@@ -2860,7 +2862,7 @@ func xarCppRenderTypedExpr(_ expr: Any?, _ rty: Any?, _ env: Any?, _ stbl: Any?)
 func xarCppRenderRetExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let rty = (stbl == nil ? nil : stbl["__cpp_cur_ret_ty"])
     let s = xarCppRenderTypedExpr(expr, rty, env, stbl)
-    if xarCppRetNeedsNarrowP(expr, rty, s, env, stbl) != nil {
+    if (xarCppRetNeedsNarrowP(expr, rty, s, env, stbl)) != nil {
         return "al_narrow<" + rty + ">(" + s + ")"
     } else {
         return s
@@ -2906,7 +2908,7 @@ func xarCppRetNeedsNarrowP(_ expr: Any?, _ rty: Any?, _ s: Any?, _ env: Any?, _ 
         Int64(rty.count) > 0 &&
         !(rty == "auto") &&
         !(rty == "void") &&
-        !(stringEqAt(rty, 0, "AlVal") != nil) &&
+        !((stringEqAt(rty, 0, "AlVal")) != nil) &&
         expr != nil &&
         symbolp(expr) &&
         s == xarCppEnvLookup(String(expr), env, stbl) &&
@@ -2915,9 +2917,9 @@ func xarCppRetNeedsNarrowP(_ expr: Any?, _ rty: Any?, _ s: Any?, _ env: Any?, _ 
             return (stringp(lt) &&
                 !(lt == rty) &&
                 (lt == "auto" ||
-                    stringEqAt(lt, 0, "AlVal") != nil ||
-                    stringEqAt(lt, 0, "std::optional<") != nil ||
-                    xarCppDynAliasP(lt, stbl) != nil))
+                    (stringEqAt(lt, 0, "AlVal")) != nil ||
+                    (stringEqAt(lt, 0, "std::optional<")) != nil ||
+                    (xarCppDynAliasP(lt, stbl)) != nil))
         }()) != nil)
 }
 
@@ -3210,7 +3212,7 @@ private func xarCppRenderCompoundCall(_ expr: Any?, _ hn: String, _ args: Any?, 
             ({
                 let de = xarT18bCppDynListElem(args, env, stbl)
                 return xarFmtDelim(
-                    "std::vector<" + (de == nil ? "AlVal" : de) + ">{",
+                    "std::vector<" + ((de == nil ? "AlVal" : de)) + ">{",
                     "}",
                     xarCppRenderExprList(args, env, stbl, nil),
                     "  ",
@@ -3260,7 +3262,7 @@ private func xarCppRenderCompoundCall(_ expr: Any?, _ hn: String, _ args: Any?, 
                 return "al_catch_return(" + cap + "() -> AlVal {\n" + bstr + "})"
             }())
         ),
-        (hn == "return-val")("al_return_val(" + (args == nil ? "nullptr" : xarCppRenderExpr(args.0, env, stbl)) + ")"),
+        (hn == "return-val")("al_return_val(" + ((args == nil ? "nullptr" : xarCppRenderExpr(args.0, env, stbl))) + ")"),
         (hn == "error")(
             ({
                 let vals = xarCppRenderExprList(args, env, stbl, nil)
@@ -3283,7 +3285,7 @@ private func xarCppRenderCompoundCall(_ expr: Any?, _ hn: String, _ args: Any?, 
             ({
                 if (hn == "setq" && !(xarProperListLen(args) == 2 && symbolp(args.0))) {
                     return "nullptr"
-                } else if (xarStrEq2(hn, "mv-let", "bind") != nil && !(pairp(args) && pairp(args.1))) {
+                } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && !(pairp(args) && pairp(args.1))) {
                     return "nullptr"
                 } else if ((hn == "let" ||
                         hn == "par-let" ||
@@ -3353,13 +3355,13 @@ func xarCppRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         (xarStrEq2(hn, "and", "or"))(xarCppRenderAndor(hn, args, env, stbl)),
         "al_eq"(2, "eq"),
         "al_equal"(2, "equal"),
-        (xarStrEq2(hn, "fxnot", "bit-not") != nil && n == 1)("(~" + xarCppWrapRecv(xarCppRenderExpr(args.0, env, stbl)) + ")"),
+        ((xarStrEq2(hn, "fxnot", "bit-not")) != nil && n == 1)("(~" + xarCppWrapRecv(xarCppRenderExpr(args.0, env, stbl)) + ")"),
         xarCppInfixOp(hn)(xarCppRenderInfix(hn, args, env, stbl)),
         (hn == "not" && n == 1)(xarCppRenderCond(expr, env, stbl)),
         (hn == "null" && n == 1)(
             ({
                 let arg = args.0
-                return (xarCppExprIsListP(arg, env, stbl) != nil ? "al_list_empty(" : "al_is_null(") + xarCppRenderExpr(arg, env, stbl) + ")"
+                return (((xarCppExprIsListP(arg, env, stbl)) != nil ? "al_list_empty(" : "al_is_null(")) + xarCppRenderExpr(arg, env, stbl) + ")"
             }())
         ),
         (hn == "if" && n >= 2)(
@@ -3369,13 +3371,13 @@ func xarCppRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 let c = xarCppRenderCond(args.0, env, stbl)
                 let th = xarCppRenderExpr(aTh, env, stbl)
                 let el = (n >= 3 ? xarCppRenderExpr(aEl, env, stbl) : "nullptr")
-                if (xarStrContainsP(c, "\n") != nil ||
-                    xarStrContainsP(th, "\n") != nil ||
-                    xarStrContainsP(el, "\n") != nil ||
+                if ((xarStrContainsP(c, "\n")) != nil ||
+                    (xarStrContainsP(th, "\n")) != nil ||
+                    (xarStrContainsP(el, "\n")) != nil ||
                     xarCppCompoundFormP(aTh) != nil ||
                     xarCppCompoundFormP(aEl) != nil) {
                     return xarCppRenderIife(expr, env, stbl)
-                } else if (n >= 3 && xarCppTernarySameKindP(aTh, aEl, env, stbl) != nil) {
+                } else if (n >= 3 && (xarCppTernarySameKindP(aTh, aEl, env, stbl)) != nil) {
                     return "(" + c + " ? " + th + " : " + el + ")"
                 } else {
                     let cap = xarCppCapRef(stbl)
@@ -3405,7 +3407,7 @@ func xarCppRenderExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let raw = String(expr)
         if (xarCppKeywordSymP(raw) != nil && xarEnvRmap(env)[raw] == nil) {
             return "al_sym(" + xarCppEscapeStr(raw) + ")"
-        } else if (xarEnvRmap(env)[raw] == nil && xarAdtZeroFieldInP(expr, env, stbl) != nil) {
+        } else if (xarEnvRmap(env)[raw] == nil && (xarAdtZeroFieldInP(expr, env, stbl)) != nil) {
             return xarCppRenderAdtLit(raw, nil, env, stbl)
         } else {
             return xarCppEnvLookup(raw, env, stbl)

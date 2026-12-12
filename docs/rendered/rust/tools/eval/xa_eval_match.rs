@@ -241,7 +241,7 @@ pub fn xae_smv_ta(te: Val, submap: Val, vis: Val, tbl: Val, fuel: i64) -> Val {
             } else {
                 te
             }
-        } else if ((!(al_at(ent, 0)).is_none()) || vis.contains_key(low)) {
+        } else if ((!((al_at(ent, 0)).is_none())) || vis.contains_key(low)) {
             te
         } else {
             xae_smv_ta(al_at(ent, 1), HashMap::new(), map_put(vis, low, true), tbl, al_wrap((fuel - 1)))
@@ -548,7 +548,7 @@ pub fn xae_smv_any_adt_pat(stk: Val, tbl: Val) -> Val {
         } else if (hn == "record") {
             let it = xae_t18_rec_extract_items(tail(pat), None, None);
             xae_smv_any_adt_pat(append(tail(it), tail(stk)), tbl)
-        } else if (!(xae_smv_var(tbl, hn)).is_none()) {
+        } else if (!((xae_smv_var(tbl, hn)).is_none())) {
             true
         } else {
             xae_smv_any_adt_pat(append((if al_truthy(&(xae_proper_list_p(tail(pat)))) { tail(pat) } else { None }), tail(stk)), tbl)
@@ -557,7 +557,7 @@ pub fn xae_smv_any_adt_pat(stk: Val, tbl: Val) -> Val {
         let sn = string_downcase(head(stk).to_string());
         if ((sn == "_") || (sn == "else") || (sn == "t") || (sn == "nil")) {
             xae_smv_any_adt_pat(tail(stk), tbl)
-        } else if (!(xae_smv_var(tbl, sn)).is_none()) {
+        } else if (!((xae_smv_var(tbl, sn)).is_none())) {
             true
         } else {
             xae_smv_any_adt_pat(tail(stk), tbl)
@@ -584,7 +584,7 @@ pub fn xae_smv_simple_fields_p(pats: Val, tbl: Val) -> Val {
         true
     } else if symbolp(head(pats)) {
         let nm = string_downcase(head(pats).to_string());
-        if ((nm == "nil") || (nm == "t") || (!(xae_smv_var(tbl, nm)).is_none())) {
+        if ((nm == "nil") || (nm == "t") || (!((xae_smv_var(tbl, nm)).is_none()))) {
             None
         } else {
             xae_smv_simple_fields_p(tail(pats), tbl)
@@ -1092,7 +1092,7 @@ pub fn xae_smv_pt_chk(pat: Val, allow_adt: Val, tbl: Val) -> Val {
             } else {
                 xae_raise("match: cons pattern expects 2 args")
             }
-        } else if (!(tbl.get(concat("s:", hn))).is_none()) {
+        } else if (!((tbl.get(concat("s:", hn))).is_none())) {
             if (xae_proper_list_len_loop(args, 0) == tbl.get(concat("s:", hn))) {
                 xae_smv_pt_chk_list(args, allow_adt, tbl)
             } else {
@@ -1520,7 +1520,7 @@ pub fn xae_smv_walk(e: Val, ctx: Val) -> Val {
                 );
                 xae_smv_walk_recv_bodies(al_at(pr, 0), ctx);
                 xae_smv_walk_list(al_at(pr, 2), ctx);
-                xae_smv_recv_loop(reverse(al_at(pr, 0)), if (!(xae_smv_detect_recv(al_at(pr, 0), rtbl)).is_none()) {
+                xae_smv_recv_loop(reverse(al_at(pr, 0)), if (!((xae_smv_detect_recv(al_at(pr, 0), rtbl)).is_none())) {
                     true
                 } else {
                     xae_smv_any_adt_recv(al_at(pr, 0), rtbl)

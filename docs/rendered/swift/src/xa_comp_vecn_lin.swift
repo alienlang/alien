@@ -10,7 +10,7 @@ func xaVlinP(_ x: Any?) -> Any? {
 func xaVlinKey(_ v: Any?) -> Any? {
     if xaVecnLenVarP(v) != nil {
         let k = xaGtypUvKey(nth(1, v))
-        return (numberp(k) ? "un:" : "us:") + String(k)
+        return ((numberp(k) ? "un:" : "us:")) + String(k)
     } else if xaVecnLenRigidP(v) != nil {
         return "r:" + xaStdFormatSexp(nth(1, v))
     } else {
@@ -46,9 +46,9 @@ func xaVlinInsert(_ v: Any?, _ vk: Any?, _ c: Any?, _ ts: Any?, _ acc: Any?) -> 
     } else {
         let e = ts.0
         let ek = xaVlinKey(e.0)
-        if xaRecStrLt(vk, ek) != nil {
+        if (xaRecStrLt(vk, ek)) != nil {
             return (true, xaAppendFast(reverse(((v, c), acc)), ts))
-        } else if xaRecStrLt(ek, vk) != nil {
+        } else if (xaRecStrLt(ek, vk)) != nil {
             return xaVlinInsert(v, vk, c, ts.1, (e, acc))
         } else {
             let n = c + e.1
@@ -70,7 +70,7 @@ func xaVlinInsertAll(_ xs: Any?, _ ts: Any?) -> Any? {
     } else {
         let v = xs.0.0
         let c = xs.0.1
-        let r = (xaVlinInBoundP(c, 1073741824) != nil ? xaVlinInsert(v, xaVlinKey(v), c, ts, nil) : nil)
+        let r = ((xaVlinInBoundP(c, 1073741824)) != nil ? xaVlinInsert(v, xaVlinKey(v), c, ts, nil) : nil)
         if r == nil {
             return nil
         } else {
@@ -83,7 +83,7 @@ func xaVlinInsertAll(_ xs: Any?, _ ts: Any?) -> Any? {
 func xaVlinCoeffsInBoundP(_ ts: Any?, _ lim: Any?) -> Any? {
     if ts == nil {
         return true
-    } else if xaVlinInBoundP(ts.0.1, lim) != nil {
+    } else if (xaVlinInBoundP(ts.0.1, lim)) != nil {
         return xaVlinCoeffsInBoundP(ts.1, lim)
     } else {
         return nil
@@ -103,9 +103,9 @@ func xaVlinCollapse(_ c: Any?, _ ts: Any?) -> Any? {
 
 /// Canonicalizes a sum, widening rather than returning an over-budget inferred slot.
 func xaVlinPack(_ c: Any?, _ terms: Any?) -> Any? {
-    if (xaVlinInBoundP(c, 1048576) != nil && xaListLen(terms) <= 16) {
+    if ((xaVlinInBoundP(c, 1048576)) != nil && xaListLen(terms) <= 16) {
         let r = xaVlinInsertAll(terms, nil)
-        if (r != nil && xaVlinCoeffsInBoundP(r.1, 1048576) != nil) {
+        if (r != nil && (xaVlinCoeffsInBoundP(r.1, 1048576)) != nil) {
             return xaVlinCollapse(c, r.1)
         } else {
             return nil
@@ -121,7 +121,7 @@ func xaVlinScaleTerms(_ ts: Any?, _ k: Any?, _ acc: Any?) -> Any? {
         return (true, reverse(acc))
     } else {
         let n = k * ts.0.1
-        if xaVlinInBoundP(n, 1073741824) != nil {
+        if (xaVlinInBoundP(n, 1073741824)) != nil {
             return xaVlinScaleTerms(ts.1, k, (n == 0 ? acc : ((ts.0.0, n), acc)))
         } else {
             return nil
@@ -134,7 +134,7 @@ func xaVlinWorkAdd(_ a: Any?, _ b: Any?) -> Any? {
     if (a != nil && b != nil) {
         let c = a.0 + b.0
         let r = xaVlinInsertAll(nth(1, b), nth(1, a))
-        if (r != nil && xaVlinInBoundP(c, 1073741824) != nil && xaListLen(r.1) <= 16) {
+        if (r != nil && (xaVlinInBoundP(c, 1073741824)) != nil && xaListLen(r.1) <= 16) {
             return [c, r.1]
         } else {
             return nil
@@ -146,10 +146,10 @@ func xaVlinWorkAdd(_ a: Any?, _ b: Any?) -> Any? {
 
 /// Scales a work form within the intermediate limit, not the final declaration limit.
 func xaVlinWorkScale(_ a: Any?, _ k: Any?) -> Any? {
-    if (a != nil && xaVlinInBoundP(k, 1073741824) != nil) {
+    if (a != nil && (xaVlinInBoundP(k, 1073741824)) != nil) {
         let c = a.0 * k
         let r = xaVlinScaleTerms(nth(1, a), k, nil)
-        if (r != nil && xaVlinInBoundP(c, 1073741824) != nil) {
+        if (r != nil && (xaVlinInBoundP(c, 1073741824)) != nil) {
             return [c, r.1]
         } else {
             return nil
@@ -162,8 +162,8 @@ func xaVlinWorkScale(_ a: Any?, _ k: Any?) -> Any? {
 /// Reifies a work result only when it is small enough to remain a static slot.
 func xaVlinWorkSlot(_ w: Any?) -> Any? {
     if (w != nil &&
-        xaVlinInBoundP(w.0, 1048576) != nil &&
-        xaVlinCoeffsInBoundP(nth(1, w), 1048576) != nil) {
+        (xaVlinInBoundP(w.0, 1048576)) != nil &&
+        (xaVlinCoeffsInBoundP(nth(1, w), 1048576)) != nil) {
         return xaVlinCollapse(w.0, nth(1, w))
     } else {
         return nil
@@ -233,7 +233,7 @@ func xaVlinPushNodes(_ xs: Any?, _ depth: Any?, _ acc: Any?) -> Any? {
 /// Normalizes a subexpression while preserving the larger intermediate limit.
 func xaVlinParseWork(_ x: Any?, _ expr: Any?, _ signed: Any?) -> Any? {
     let nm = xaVecnLenSymName(x)
-    if xaVlinInBoundP(x, 1048576) != nil {
+    if (xaVlinInBoundP(x, 1048576)) != nil {
         return [x, nil]
     } else if xaVecnIntLitP(x) != nil {
         return xaVlinBudgetError(expr)
@@ -278,11 +278,11 @@ func xaVlinParseOp(_ x: Any?, _ expr: Any?, _ signed: Any?) -> Any? {
     } else if op == "*" {
         if !(n == 2) {
             return xaVlinBudgetError(expr)
-        } else if xaVlinInBoundP(xs.0, 1048576) != nil {
+        } else if (xaVlinInBoundP(xs.0, 1048576)) != nil {
             return xaVlinWorkScale(xaVlinParseWork(nth(1, xs), expr, signed), xs.0)
-        } else if xaVlinInBoundP(nth(1, xs), 1048576) != nil {
+        } else if (xaVlinInBoundP(nth(1, xs), 1048576)) != nil {
             return xaVlinWorkScale(xaVlinParseWork(xs.0, expr, signed), nth(1, xs))
-        } else if (xaVecnIntLitP(xs.0) != nil || xaVecnIntLitP(nth(1, xs)) != nil) {
+        } else if (xaVecnIntLitP(xs.0) != nil || (xaVecnIntLitP(nth(1, xs))) != nil) {
             return xaVlinBudgetError(expr)
         } else {
             fatalError("Type error: nonlinear length " + xaStdFormatSexp(x) + ": a length may multiply a variable only by a non-negative integer literal")
@@ -387,7 +387,7 @@ func xaVlinDescSuffix(_ x: Any?) -> Any? {
 
 /// Detects the compound encoding without confusing it with a bar-quoted length name.
 func xaVlinDescSuffixP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) >= 3 && stringEqAt(s, 0, "#L:") != nil)
+    return (stringp(s) && Int64(s.count) >= 3 && (stringEqAt(s, 0, "#L:")) != nil)
 }
 
 /// Reads only a compound descriptor's suffix, never source text supplied by a user.
@@ -401,7 +401,7 @@ func xaVlinDescParse(_ s: Any?) -> Any? {
 
 /// Recognizes a sum whose constant and every coefficient are non-negative.
 func xaVlinWorkNonnegP(_ w: Any?) -> Any? {
-    return (w != nil && w.0 >= 0 && xaVlinTermsNonnegP(nth(1, w)) != nil)
+    return (w != nil && w.0 >= 0 && (xaVlinTermsNonnegP(nth(1, w))) != nil)
 }
 
 /// Tests positivity over length variables, all of which denote non-negative integers.
@@ -424,7 +424,7 @@ func xaVlinNonnegSynP(_ x: Any?) -> Any? {
 func xaVlinNonnegFacts(_ w: Any?, _ fs: Any?) -> Any? {
     if fs == nil {
         return nil
-    } else if xaVlinWorkNonnegP(xaVlinWorkAdd(w, xaVlinWorkScale(xaVlinParts(fs.0), -1))) != nil {
+    } else if (xaVlinWorkNonnegP(xaVlinWorkAdd(w, xaVlinWorkScale(xaVlinParts(fs.0), -1)))) != nil {
         return true
     } else {
         return xaVlinNonnegFacts(w, fs.1)
@@ -434,7 +434,7 @@ func xaVlinNonnegFacts(_ w: Any?, _ fs: Any?) -> Any? {
 /// Entails non-negativity from the orthant or one already established signature fact.
 func xaVlinNonnegP(_ x: Any?, _ facts: Any?) -> Any? {
     let w = xaVlinParts(x)
-    return (xaVlinWorkNonnegP(w) != nil || xaVlinNonnegFacts(w, facts) != nil)
+    return (xaVlinWorkNonnegP(w) != nil || (xaVlinNonnegFacts(w, facts)) != nil)
 }
 
 /// Rejects a compound length anywhere inside a record field before record metadata is normalized.
@@ -459,7 +459,7 @@ func xaVlinCheckRecordFields(_ pending: Any?) -> Any? {
 func xaVlinCheckNames(_ ns: Any?, _ typ: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?, _ allow_alltp: Any?) -> Any? {
     if ns == nil {
         return true
-    } else if xaVecnLenDeclaredP(ns.0, stbl, isstypes, tpset, allow_alltp) != nil {
+    } else if (xaVecnLenDeclaredP(ns.0, stbl, isstypes, tpset, allow_alltp)) != nil {
         return xaVlinCheckNames(ns.1, typ, stbl, isstypes, tpset, allow_alltp)
     } else {
         fatalError("Type error: undeclared length parameter " + ns.0 + " in " + xaStdFormatSexp(typ))
@@ -494,7 +494,7 @@ func xaVlinRawName(_ nm: Any?, _ rawt: Any?, _ tmap: Any?, _ st0: Any?) -> Any? 
     let hit = xaGtypLrGet(nm, tmap)
     if hit != nil {
         return hit.1
-    } else if xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)) != nil {
+    } else if (xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0))) != nil {
         return ["tp", nm]
     } else {
         fatalError("Type error: undeclared length parameter " + nm + " in " + xaStdFormatSexp(rawt))
@@ -581,7 +581,7 @@ func xaVlinChkAnchorNames(_ terms: Any?, _ tbl: Any?, _ raw: Any?) -> Any? {
         return true
     } else {
         let v = terms.0.0
-        if xaAvlGet(v, tbl) != nil {
+        if (xaAvlGet(v, tbl)) != nil {
             return xaVlinChkAnchorNames(terms.1, tbl, raw)
         } else {
             fatalError("Type error: length parameter " + v + " in " + xaStdFormatSexp(raw) + " has no guaranteed-present anchor; give some non-nullable parameter the length " + v)
@@ -633,7 +633,7 @@ func xaVlinAtomicAnchors(_ occs: Any?, _ p: Any?, _ tbl: Any?) -> Any? {
         return xaVlinAtomicAnchors(
             occs.1,
             p,
-            ((stringp(v) && (nth(2, o)) == nil && xaVlinDirectP(e, p) != nil && (xaAvlGet(v, tbl)) == nil) ? xaAvlPut(v, [["__xa_b_len", e], nil, nil], tbl) : tbl)
+            ((stringp(v) && (nth(2, o)) == nil && (xaVlinDirectP(e, p)) != nil && (xaAvlGet(v, tbl)) == nil) ? xaAvlPut(v, [["__xa_b_len", e], nil, nil], tbl) : tbl)
         )
     }
 }
@@ -645,8 +645,8 @@ func xaVlinMentionedP(_ v: Any?, _ occs: Any?) -> Any? {
     } else {
         let x = nth(1, occs.0)
         return (v == x ||
-            (xaVlinP(x) != nil && assoc(v, nth(2, x)) != nil) ||
-            xaVlinMentionedP(v, occs.1) != nil)
+            (xaVlinP(x) != nil && (assoc(v, nth(2, x))) != nil) ||
+            (xaVlinMentionedP(v, occs.1)) != nil)
     }
 }
 
@@ -694,7 +694,7 @@ func xaVlinAnchorSelves(_ os: Any?, _ before: Any?, _ tbl: Any?) -> Any? {
         return tbl
     } else {
         let o = os.0
-        let tbl1 = (xaVlinP(nth(1, o)) != nil ? xaVlinSelfAnchor(o, xaAppendFast(before, os.1), tbl) : tbl)
+        let tbl1 = ((xaVlinP(nth(1, o))) != nil ? xaVlinSelfAnchor(o, xaAppendFast(before, os.1), tbl) : tbl)
         return xaVlinAnchorSelves(os.1, (o, before), tbl1)
     }
 }
@@ -759,7 +759,7 @@ func xaVlinParamRelation(_ o: Any?, _ tbl: Any?) -> Any? {
     let x = nth(1, o)
     let e = xaVlinGuardExpr(x, tbl)
     let eqg = ["__xa_b_=", ["__xa_b_len", p], e]
-    let g = (nth(2, o) != nil ? ["or", ["__xa_b_null", p], eqg] : eqg)
+    let g = ((nth(2, o)) != nil ? ["or", ["__xa_b_null", p], eqg] : eqg)
     if xaVlinNonnegSynP(x) != nil {
         return g
     } else {
@@ -1127,7 +1127,7 @@ func xaVlinSvKm(_ st: Any?) -> Any? {
 /// True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely.
 func xaVlinSvNotcP(_ st: Any?) -> Any? {
     let km = xaVlinSvKm(st)
-    return (km != nil && xaSbHasP(" ?notc", km) != nil)
+    return (km != nil && (xaSbHasP(" ?notc", km)) != nil)
 }
 
 /// Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair.
@@ -1310,7 +1310,7 @@ func xaVlinSvPredHeadSubtag(_ hd: Any?, _ env: Any?, _ fnSigs: Any?) -> Any? {
         let bn = (isAlias != nil ? xaBiName(raw) : raw)
         if raw == "__xa_plain_vec_p" {
             return 104
-        } else if (!(isAlias != nil) && !(xaAirLKwFreeP(raw, env, fnSigs) != nil)) {
+        } else if (!(isAlias != nil) && !((xaAirLKwFreeP(raw, env, fnSigs)) != nil)) {
             return nil
         } else if bn == "f64-vecp" {
             return 56
@@ -1340,7 +1340,7 @@ func xaVlinSvLenCallP(_ e: Any?, _ p: Any?, _ sub: Any?, _ env: Any?, _ fnSigs: 
             let isAlias = xaBiAliasP(raw)
             let bn = (isAlias != nil ? xaBiName(raw) : raw)
             let ks = xaVlinSvSubtagKind(sub)
-            return ((isAlias != nil || xaAirLKwFreeP(raw, env, fnSigs) != nil) &&
+            return ((isAlias != nil || (xaAirLKwFreeP(raw, env, fnSigs)) != nil) &&
                 (bn == "len" || (stringp(ks) && bn == ks + "-len")))
         }()) != nil)
 }
@@ -1355,14 +1355,14 @@ func xaVlinSvLenEqN(_ e: Any?, _ p: Any?, _ sub: Any?, _ env: Any?, _ fnSigs: An
         let bn = (isAlias != nil ? xaBiName(raw) : raw)
         let a1 = nth(1, e)
         let a2 = nth(2, e)
-        if ((isAlias != nil || xaAirLKwFreeP(raw, env, fnSigs) != nil) && (bn == "fx=" || bn == "=")) {
-            if (xaVlinSvLenCallP(a1, p, sub, env, fnSigs) != nil &&
+        if ((isAlias != nil || (xaAirLKwFreeP(raw, env, fnSigs)) != nil) && (bn == "fx=" || bn == "=")) {
+            if ((xaVlinSvLenCallP(a1, p, sub, env, fnSigs)) != nil &&
                 numberp(a2) &&
                 !f64p(a2) &&
                 a2 >= 0 &&
                 a2 <= xaVlinSvMaxLen(sub)) {
                 return a2
-            } else if (xaVlinSvLenCallP(a2, p, sub, env, fnSigs) != nil &&
+            } else if ((xaVlinSvLenCallP(a2, p, sub, env, fnSigs)) != nil &&
                 numberp(a1) &&
                 !f64p(a1) &&
                 a1 >= 0 &&
@@ -1385,7 +1385,7 @@ func xaVlinSvIfGuard(_ tst: Any?, _ env: Any?, _ fnSigs: Any?, _ st: Any?) -> An
             xaListLen(tst) == 3 &&
             symbolp(tst.0) &&
             symbolToString(tst.0) == "and" &&
-            xaAirLKwFreeP("and", env, fnSigs) != nil)) {
+            (xaAirLKwFreeP("and", env, fnSigs)) != nil)) {
         return nil
     } else {
         let g1 = nth(1, tst)
@@ -1447,8 +1447,8 @@ func xaVlinSvNoteRtRes(_ rtName: Any?, _ vnames: Any?, _ resV: Any?, _ st: Any?)
         !stringp(resV) ||
         xaVlinSvNotcP(st) != nil ||
         vnames == nil ||
-        !(stringEqAt(rtName, rlen - 9, "_vec_make") != nil ||
-            stringEqAt(rtName, rlen - 8, "_vec_set") != nil)) {
+        !((stringEqAt(rtName, rlen - 9, "_vec_make")) != nil ||
+            (stringEqAt(rtName, rlen - 8, "_vec_set")) != nil)) {
         return st
     } else {
         let msub = xaVlinSvMakeSubtag(rtName)

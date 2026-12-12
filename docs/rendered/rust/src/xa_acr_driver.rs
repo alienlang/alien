@@ -182,7 +182,7 @@ pub fn xa_acr_index_expected_sigs(xs: Val, seen: Val) -> Val {
             xa_acr_err("acr-manifest: malformed expected-sigs entry")
         } else {
             let nm = nth(0, it);
-            if (!(xa_sb_get(nm, seen)).is_none()) {
+            if (!((xa_sb_get(nm, seen)).is_none())) {
                 xa_acr_err(concat("acr-manifest: duplicate expected signature for ", nm))
             } else {
                 xa_acr_index_expected_sigs(tail(xs), xa_sb_put(nm, cons(nth(1, it), nth(2, it)), seen))
@@ -203,7 +203,7 @@ pub fn xa_acr_scan_asm_ir(insts: Val, lbls: Val, relocs: Val) -> Val {
             let nm = nth(1, ins);
             if (!stringp(nm)) {
                 xa_acr_err("acr-manifest: non-string label in IR")
-            } else if (!(xa_sb_get(nm, lbls)).is_none()) {
+            } else if (!((xa_sb_get(nm, lbls)).is_none())) {
                 xa_acr_err(concat("acr-manifest: duplicate IR label ", nm))
             } else {
                 xa_acr_scan_asm_ir(tail(insts), xa_sb_put(nm, true, lbls), relocs)
@@ -229,11 +229,11 @@ pub fn xa_acr_val_aliases(aliases: Val, arity: Val, stock_rt: Val, stock_data: V
         let al = head(aliases);
         if (!stringp(al)) {
             xa_acr_err("acr-manifest: non-string entry alias")
-        } else if (!(xa_sb_get(al, stock_rt)).is_none()) {
+        } else if (!((xa_sb_get(al, stock_rt)).is_none())) {
             xa_acr_err(concat("acr-manifest: entry alias collides with stock routine ", al))
-        } else if (!(xa_sb_get(al, stock_data)).is_none()) {
+        } else if (!((xa_sb_get(al, stock_data)).is_none())) {
             xa_acr_err(concat("acr-manifest: entry alias collides with stock data ", al))
-        } else if (!(xa_sb_get(al, seen_syms)).is_none()) {
+        } else if (!((xa_sb_get(al, seen_syms)).is_none())) {
             xa_acr_err(concat("acr-manifest: duplicate symbol/alias ", al))
         } else {
             xa_acr_val_aliases(tail(aliases), arity, stock_rt, stock_data, xa_sb_put(al, vec![al, None, arity], opt_lbls), xa_sb_put(al, true, seen_syms))
@@ -258,11 +258,11 @@ pub fn xa_acr_val_rt_forms(forms: Val, exp_sigs: Val, stock_rt: Val, stock_data:
                 } else {
                     let drec = tail(dr);
                     let dnm = nth(0, drec);
-                    if (!(xa_sb_get(dnm, stock_rt)).is_none()) {
+                    if (!((xa_sb_get(dnm, stock_rt)).is_none())) {
                         xa_acr_err(concat("acr-manifest: AIR data collides with stock routine ", dnm))
-                    } else if (!(xa_sb_get(dnm, stock_data)).is_none()) {
+                    } else if (!((xa_sb_get(dnm, stock_data)).is_none())) {
                         xa_acr_err(concat("acr-manifest: AIR data collides with stock data ", dnm))
-                    } else if (!(xa_sb_get(dnm, seen_syms)).is_none()) {
+                    } else if (!((xa_sb_get(dnm, seen_syms)).is_none())) {
                         xa_acr_err(concat("acr-manifest: duplicate AIR data symbol ", dnm))
                     } else {
                         xa_acr_val_rt_forms(tail(forms), exp_sigs, stock_rt, stock_data, cons(drec, data_rev), rforms_rev, opt_sigs, opt_lbls, xa_sb_put(dnm, true, seen_syms), matched_sigs, rt_ptypes)
@@ -278,11 +278,11 @@ pub fn xa_acr_val_rt_forms(forms: Val, exp_sigs: Val, stock_rt: Val, stock_data:
                 let arity = xa_list_len(ptypes);
                 let aliases = xa_acr_collect_entry_aliases(attrs, None);
                 let ehit = xa_sb_get(nm, exp_sigs);
-                if (!(xa_sb_get(nm, stock_rt)).is_none()) {
+                if (!((xa_sb_get(nm, stock_rt)).is_none())) {
                     xa_acr_err(concat("acr-manifest: routine overrides stock symbol ", nm))
-                } else if (!(xa_sb_get(nm, stock_data)).is_none()) {
+                } else if (!((xa_sb_get(nm, stock_data)).is_none())) {
                     xa_acr_err(concat("acr-manifest: routine collides with stock data ", nm))
-                } else if (!(xa_sb_get(nm, seen_syms)).is_none()) {
+                } else if (!((xa_sb_get(nm, seen_syms)).is_none())) {
                     xa_acr_err(concat("acr-manifest: duplicate routine ", nm))
                 } else if ehit.is_none() {
                     xa_acr_err(concat("acr-manifest: routine not in signature allowlist: ", nm))
@@ -322,9 +322,9 @@ pub fn xa_acr_check_asm_no_stock_coll(ks: Val, stock_rt: Val, stock_data: Val) -
         xa_acr_ok(true)
     } else if ((head(ks) == "_start") || (head(ks) == "xa_bss_base")) {
         xa_acr_err(concat("acr-manifest: reserved ELF label ", head(ks)))
-    } else if (!(xa_sb_get(head(ks), stock_rt)).is_none()) {
+    } else if (!((xa_sb_get(head(ks), stock_rt)).is_none())) {
         xa_acr_err(concat("acr-manifest: extra-asm-ir label collides with stock routine ", head(ks)))
-    } else if (!(xa_sb_get(head(ks), stock_data)).is_none()) {
+    } else if (!((xa_sb_get(head(ks), stock_data)).is_none())) {
         xa_acr_err(concat("acr-manifest: extra-asm-ir label collides with stock data ", head(ks)))
     } else {
         xa_acr_check_asm_no_stock_coll(tail(ks), stock_rt, stock_data)
@@ -335,7 +335,7 @@ pub fn xa_acr_check_asm_no_stock_coll(ks: Val, stock_rt: Val, stock_data: Val) -
 pub fn xa_acr_join_asm_names(ks: Val, seen: Val) -> Val {
     if ks.is_none() {
         xa_acr_ok(seen)
-    } else if (!(xa_sb_get(head(ks), seen)).is_none()) {
+    } else if (!((xa_sb_get(head(ks), seen)).is_none())) {
         xa_acr_err(concat("acr-manifest: duplicate text/data label ", head(ks)))
     } else {
         xa_acr_join_asm_names(tail(ks), xa_sb_put(head(ks), true, seen))
@@ -359,11 +359,11 @@ pub fn xa_acr_val_asm_roots(roots: Val, asm_lbls: Val, stock_rt: Val, stock_data
             let nm = nth(0, it);
             let arity = xa_list_len(nth(1, it));
             let rets = nth(2, it);
-            if (!(xa_sb_get(nm, stock_rt)).is_none()) {
+            if (!((xa_sb_get(nm, stock_rt)).is_none())) {
                 xa_acr_err(concat("acr-manifest: asm root collides with stock routine ", nm))
-            } else if (!(xa_sb_get(nm, stock_data)).is_none()) {
+            } else if (!((xa_sb_get(nm, stock_data)).is_none())) {
                 xa_acr_err(concat("acr-manifest: asm root collides with stock data ", nm))
-            } else if (!(xa_sb_get(nm, seen_syms)).is_none()) {
+            } else if (!((xa_sb_get(nm, seen_syms)).is_none())) {
                 xa_acr_err(concat("acr-manifest: duplicate asm root ", nm))
             } else if (xa_sb_get(nm, asm_lbls)).is_none() {
                 xa_acr_err(concat("acr-manifest: asm root not defined in extra-asm-ir: ", nm))
@@ -384,11 +384,11 @@ pub fn xa_acr_val_data_labels(dlbls: Val, ir_lbls: Val, stock_rt: Val, stock_dat
             xa_acr_err("acr-manifest: non-string entry in data-labels")
         } else if ((nm == "_start") || (nm == "xa_bss_base")) {
             xa_acr_err(concat("acr-manifest: reserved ELF label ", nm))
-        } else if (!(xa_sb_get(nm, stock_rt)).is_none()) {
+        } else if (!((xa_sb_get(nm, stock_rt)).is_none())) {
             xa_acr_err(concat("acr-manifest: data label collides with stock routine ", nm))
-        } else if (!(xa_sb_get(nm, stock_data)).is_none()) {
+        } else if (!((xa_sb_get(nm, stock_data)).is_none())) {
             xa_acr_err(concat("acr-manifest: data label collides with stock data ", nm))
-        } else if (!(xa_sb_get(nm, seen_syms)).is_none()) {
+        } else if (!((xa_sb_get(nm, seen_syms)).is_none())) {
             xa_acr_err(concat("acr-manifest: duplicate data label ", nm))
         } else if (xa_sb_get(nm, ir_lbls)).is_none() {
             xa_acr_err(concat("acr-manifest: declared data label missing from extra-data-ir: ", nm))
@@ -459,7 +459,7 @@ pub fn xa_acr_val_bridge_map(bmap: Val, rt_ptypes: Val, seen_users: Val) -> Val 
             let rtgt = nth(1, it);
             let arity = nth(2, it);
             let rhit = xa_sb_get(rtgt, rt_ptypes);
-            if (!(xa_sb_get(ufn, seen_users)).is_none()) {
+            if (!((xa_sb_get(ufn, seen_users)).is_none())) {
                 xa_acr_err(concat("acr-manifest: duplicate bridge user function ", ufn))
             } else if rhit.is_none() {
                 xa_acr_err(concat("acr-manifest: bridge target is not an optional routine: ", rtgt))
@@ -619,7 +619,7 @@ pub fn xa_acr_filter_bridged_lfuncs(lfuncs: Val, bridge_map_by_user: Val, acc: V
     } else {
         let fn_ = head(lfuncs);
         let nm = xa_air_fn_name(fn_);
-        xa_acr_filter_bridged_lfuncs(tail(lfuncs), bridge_map_by_user, (if (!(xa_sb_get(nm, bridge_map_by_user)).is_none()) { acc } else { cons(fn_, acc) }))
+        xa_acr_filter_bridged_lfuncs(tail(lfuncs), bridge_map_by_user, (if (!((xa_sb_get(nm, bridge_map_by_user)).is_none())) { acc } else { cons(fn_, acc) }))
     }
 }
 

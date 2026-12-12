@@ -53,7 +53,7 @@ private fun xaoStT15AllInP(txt: String, needles: List<String>): Boolean {
         needles == null -> {
             return true
         }
-        xaoStrContainsP(txt, needles.first) != null -> {
+        (xaoStrContainsP(txt, needles.first)) != null -> {
             return xaoStT15AllInP(txt, needles.second)
         }
         else -> {
@@ -68,7 +68,7 @@ private fun xaoStT15NoneInP(txt: String, needles: List<String>): Boolean {
         needles == null -> {
             return true
         }
-        xaoStrContainsP(txt, needles.first) != null -> {
+        (xaoStrContainsP(txt, needles.first)) != null -> {
             return null
         }
         else -> {
@@ -123,37 +123,37 @@ private fun xaoStT15TraitsOk(laws: Any?): Boolean {
         ),
         xaoStReport(
             "t15-shared-pimpl-rule",
-            (xaoOptParamImplFormP(
+            ((xaoOptParamImplFormP(
                     listOf(
                         "impl",
                         listOf("a"),
                         listOf("seq", listOf("list", "a")),
                         listOf("def", "f", listOf(listOf("x", "i64")), "->", "i64", "x")
                     )
-                ) != null &&
-                xaoOptImplFormP(
+                )) != null &&
+                (xaoOptImplFormP(
                     listOf(
                         "impl",
                         listOf("seq", "str"),
                         listOf(":type", "elem", "i64"),
                         listOf("def", "f", listOf(listOf("x", "i64")), "->", "i64", "x")
                     )
-                ) != null &&
-                xaoOptImplFormP(
+                )) != null &&
+                (xaoOptImplFormP(
                     listOf(
                         "impl",
                         listOf("tr", "i64"),
                         listOf("def-", "f", listOf(listOf("x", "i64")), "->", "i64", "x")
                     )
-                ) != null &&
-                xaoOptImplFormP(
+                )) != null &&
+                (xaoOptImplFormP(
                     listOf(
                         "impl",
                         listOf("tr", "i64"),
                         listOf("defun-local", "f", listOf(listOf("x", "i64")), "->", "i64", "x")
                     )
-                ) != null &&
-                xaoOptImplFormP(listOf("impl", listOf("convert", "i64", "str"))) != null &&
+                )) != null &&
+                (xaoOptImplFormP(listOf("impl", listOf("convert", "i64", "str")))) != null &&
                 (xaoOptImplFormP(
                     listOf(
                         "impl",
@@ -181,8 +181,8 @@ private fun xaoStT15TraitsOk(laws: Any?): Boolean {
         ),
         xaoStReport(
             "t15-header-where-grammar",
-            (xaoFnHdrValidP(listOf("f", "a", "b", ":where", listOf("convert", "a", "b"))) != null &&
-                xaoFnHdrValidP(listOf("f", "c", ":where", listOf("seq", "c"), listOf("=", listOf("elem", "c"), "i64"))) != null &&
+            ((xaoFnHdrValidP(listOf("f", "a", "b", ":where", listOf("convert", "a", "b")))) != null &&
+                (xaoFnHdrValidP(listOf("f", "c", ":where", listOf("seq", "c"), listOf("=", listOf("elem", "c"), "i64")))) != null &&
                 xaoFnHdrTparams(listOf("f", "a", "b", ":where", listOf("convert", "a", "b"))) == listOf("a", "b") &&
                 (xaoFnHdrValidP(listOf("f", "a", ":where"))) == null &&
                 (xaoFnHdrValidP(listOf("f", ":where", listOf("seq", "c")))) == null &&
@@ -293,7 +293,7 @@ private fun xaoStT15RecGrammar(): Boolean {
     val rs = (emptyMap() + ("r" to true))
     return xaoStReport(
         "t15-record-type-grammar",
-        (xaoTypeExprPWith(
+        ((xaoTypeExprPWith(
                 listOf(
                     "record",
                     listOf(":host", "str"),
@@ -302,16 +302,16 @@ private fun xaoStT15RecGrammar(): Boolean {
                 ),
                 null,
                 true
-            ) != null &&
-            xaoTypeExprPWith(listOf("record"), null, true) != null &&
-            xaoTypeExprPWith(listOf("record", "&open"), null, true) != null &&
-            xaoTypeExprPWith(listOf("record", listOf(":host", "str"), "&open", "r"), rs, true) != null &&
-            xaoTypeExprPWith(listOf("!record", listOf(":n", "i64")), null, true) != null &&
-            xaoTypeExprPWith(
+            )) != null &&
+            (xaoTypeExprPWith(listOf("record"), null, true)) != null &&
+            (xaoTypeExprPWith(listOf("record", "&open"), null, true)) != null &&
+            (xaoTypeExprPWith(listOf("record", listOf(":host", "str"), "&open", "r"), rs, true)) != null &&
+            (xaoTypeExprPWith(listOf("!record", listOf(":n", "i64")), null, true)) != null &&
+            (xaoTypeExprPWith(
                 listOf("record", listOf(":inner", listOf("record", listOf(":z", listOf("?", "bool"))))),
                 null,
                 true
-            ) != null &&
+            )) != null &&
             (xaoTypeExprPWith(listOf("record", listOf(":host", "str"), "&open", "r"), null, true)) == null &&
             (xaoTypeExprPWith(listOf("record", listOf(":a", "i64"), listOf(":a", "str")), null, true)) == null &&
             (xaoTypeExprPWith(listOf("record", listOf(":a", "i64"), listOf(":a", "str")), null, true)) == null &&
@@ -325,9 +325,9 @@ private fun xaoStT15RecGrammar(): Boolean {
             (xaoTypeExprPWith("record", null, true)) == null &&
             (xaoTypeExprPWith(" rec:c", null, true)) == null &&
             (xaoTypeExprPWith(xaoStT15Nest(17L), null, true)) == null &&
-            xaoTypeExprPWith(xaoStT15Nest(16L), null, true) != null &&
+            (xaoTypeExprPWith(xaoStT15Nest(16L), null, true)) != null &&
             xaoReservedTypeAliasNameP("record") != null &&
-            xaoReservedTypeAliasNameP(" rec:c") != null),
+            (xaoReservedTypeAliasNameP(" rec:c")) != null),
         "fields, optional keys, rows, uniqueness, nesting cap and reserved names"
     )
 }
@@ -534,7 +534,7 @@ private fun xaoStT15LitgetModes(laws: Any?): Boolean {
         xaoStReport(
             "t15-litget-flag-reserved",
             (((xaoParseLawForms(listOf(listOf("law", xaoT15LitgetFlag(), listOf("x"), listOf("fx+", "x", 0L), "x")))).first) == null &&
-                xaoT15LitgetOnP(null, (emptyMap() + (xaoT15LitgetFlag() to true))) != null &&
+                (xaoT15LitgetOnP(null, (emptyMap() + (xaoT15LitgetFlag() to true)))) != null &&
                 (xaoT15LitgetOnP(true, (emptyMap() + (xaoT15LitgetFlag() to true)))) == null &&
                 (xaoT15LitgetOnP(null, emptyMap())) == null),
             "the enabling sentinel cannot be forged by a custom law and is ignored under the Lean mode"
@@ -549,7 +549,7 @@ private fun xaoStT15LitgetVerifier(): Boolean {
     val iv = (emptyMap() + ("x" to "fix"))
     return xaoStReport(
         "t15-litget-verifier",
-        (xaoLitgetVerify(
+        ((xaoLitgetVerify(
                 listOf(
                     "get",
                     listOf("map", listOf("quote", ":a"), 1L, listOf("quote", ":b"), 2L),
@@ -559,14 +559,14 @@ private fun xaoStT15LitgetVerifier(): Boolean {
                 emptyMap(),
                 emptyMap(),
                 null
-            ) != null &&
-            xaoLitgetVerify(
+            )) != null &&
+            (xaoLitgetVerify(
                 listOf("f", listOf("get", listOf("map", listOf("quote", ":a"), "x"), listOf("quote", ":a"))),
                 listOf("f", "x"),
                 sh,
                 iv,
                 null
-            ) != null &&
+            )) != null &&
             (xaoLitgetVerify(
                 listOf(
                     "get",

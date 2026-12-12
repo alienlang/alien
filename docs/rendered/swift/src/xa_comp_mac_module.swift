@@ -83,29 +83,29 @@ func xaModRwRetSig(_ rawret: Any?, _ lex: Any?, _ env: Any?) -> Any? {
         let rlex = xaAvlPut("result", true, lex)
         let resIsTp = (fntps != nil && (xaSbHasP("result", fntps)) != nil)
         let mentRes = (resIsTp == nil && xaRetMentionsResultP(p0) != nil)
-        if (pairp(t0) && xaRefRetPredFormP(p0, xaModResultTn(env), fntps) != nil) {
+        if (pairp(t0) && (xaRefRetPredFormP(p0, xaModResultTn(env), fntps)) != nil) {
             return [xaModRwTypeLex(t0, fntps, env, rlex), xaModRwExpr(p0, rlex, env)]
-        } else if xaModRetResultP(t0, p0, env, fntps) != nil {
+        } else if (xaModRetResultP(t0, p0, env, fntps)) != nil {
             return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)]
         } else if pairp(p0) == nil {
             return xaModRwType(rawret, fntps, env)
         } else if symbolp(t0) {
             let ts = stringDowncase(String(t0))
             if (xaXifLenvecRetP(rawret) != nil ||
-                xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record") != nil) {
+                (xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) != nil) {
                 return xaModRwTypeLex(
                     rawret,
                     fntps,
                     env,
-                    (xaStrIn(ts, "values", "?", "record", "!record") != nil ? rlex : nil)
+                    ((xaStrIn(ts, "values", "?", "record", "!record")) != nil ? rlex : nil)
                 )
             } else {
                 let ar = xaModTypeArity(t0, env)
                 if ((ar != nil && ar == 1 && mentRes == nil) ||
-                    (xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid") != nil &&
+                    ((xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid")) != nil &&
                         mentRes == nil &&
                         (xaRetPredHeadCtxP(p0, ["env", env])) == nil) ||
-                    xaModCtrSpecP(rawret, fntps, env) != nil) {
+                    (xaModCtrSpecP(rawret, fntps, env)) != nil) {
                     return xaModRwTypeLex(rawret, fntps, env, rlex)
                 } else {
                     return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)]
@@ -628,7 +628,7 @@ func xaModRwImplMethod(_ d: Any?, _ curmod: Any?, _ env: Any?, _ tdisp: Any?) ->
     if (pairp(d) &&
         symbolp(d.0) &&
         xaProperListP(d) != nil &&
-        xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local") != nil &&
+        (xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local")) != nil &&
         pairp(d.1) &&
         symbolp(nth(1, d)) &&
         (nth(1, d)) != nil &&
@@ -1309,11 +1309,11 @@ func xaModValidMetaP(_ m: Any?) -> Any? {
         symbolp(m.0) &&
         stringDowncase(String(m.0)) == "__xa_mod_meta" &&
         stringp(nth(1, m)) &&
-        xaModValidNameP(stringDowncase(nth(1, m))) != nil &&
-        xaModValidStrListP(nth(2, m)) != nil &&
-        xaModValidTypListP(nth(3, m)) != nil &&
-        xaModValidStrListP(nth(4, m)) != nil &&
-        xaModValidStrListP(nth(5, m)) != nil)
+        (xaModValidNameP(stringDowncase(nth(1, m)))) != nil &&
+        (xaModValidStrListP(nth(2, m))) != nil &&
+        (xaModValidTypListP(nth(3, m))) != nil &&
+        (xaModValidStrListP(nth(4, m))) != nil &&
+        (xaModValidStrListP(nth(5, m))) != nil)
 }
 
 /// Inserts every lowercased string in `xs` into an AVL map bound to `val`.
@@ -1393,7 +1393,7 @@ func xaModExportedNullaries(_ ks: Any?, _ adtset: Any?, _ expmap: Any?, _ acc: A
         return reverse(acc)
     } else {
         let k = ks.0
-        if ((xaSbHasP(k, expmap)) != nil && xaModIsNullaryAdtP(k, adtset) != nil) {
+        if ((xaSbHasP(k, expmap)) != nil && (xaModIsNullaryAdtP(k, adtset)) != nil) {
             return xaModExportedNullaries(ks.1, adtset, expmap, (k, acc))
         } else {
             return xaModExportedNullaries(ks.1, adtset, expmap, acc)
@@ -1535,7 +1535,7 @@ func xaModAnyVmetaPubP(_ vmeta: Any?, _ pubSet: Any?, _ pubKeys: Any?) -> Any? {
         let vpfx = vname + "-"
         if ((xaSbHasP(vname, pubSet)) != nil ||
             (xaSbHasP(vname + "-p", pubSet)) != nil ||
-            xaModAnyKeyPrefixP(pubKeys, vpfx, Int64(vpfx.count)) != nil) {
+            (xaModAnyKeyPrefixP(pubKeys, vpfx, Int64(vpfx.count))) != nil) {
             return true
         } else {
             return xaModAnyVmetaPubP(vmeta.1, pubSet, pubKeys)
@@ -1558,7 +1558,7 @@ func xaModFilterPubMetas(_ metas: Any?, _ privmap: Any?, _ pubSet: Any?, _ pubKe
         let keep = ({
             if mh == "__xa_type_meta" {
                 return ((xaSbHasP(nm, privmap)) == nil || inSig != nil)
-            } else if xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta") != nil {
+            } else if (xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta")) != nil {
                 if ((xaSbHasP(nm, privmap)) == nil || inSig != nil) {
                     return true
                 } else {
@@ -1567,14 +1567,14 @@ func xaModFilterPubMetas(_ metas: Any?, _ privmap: Any?, _ pubSet: Any?, _ pubKe
                     let spfx = nm + "-"
                     return ((xaSbHasP(mk, pubSet)) != nil ||
                         (xaSbHasP(nm + "-p", pubSet)) != nil ||
-                        xaModAnyKeyPrefixP(pubKeys, spfx, Int64(spfx.count)) != nil)
+                        (xaModAnyKeyPrefixP(pubKeys, spfx, Int64(spfx.count))) != nil)
                 }
             } else if mh == "__xa_data_meta" {
                 if ((xaSbHasP(nm, privmap)) == nil || inSig != nil) {
                     return true
                 } else {
                     return ((xaSbHasP(nm + "-p", pubSet)) != nil ||
-                        (pairp(m.1.1.1) && xaModAnyVmetaPubP(nth(3, m), pubSet, pubKeys) != nil))
+                        (pairp(m.1.1.1) && (xaModAnyVmetaPubP(nth(3, m), pubSet, pubKeys)) != nil))
                 }
             } else {
                 return true
@@ -2006,7 +2006,7 @@ func xaModChkPrivLoopEx(_ stk: Any?, _ privmap: Any?, _ ownmod: Any?, _ chkTypes
                     let _tok = ({
                         if chkTypesP != nil {
                             let ts0 = xaModPushParamTypes(nth(0, lh), nil)
-                            let ts1 = (nth(2, lh) != nil ? (nth(3, lh), ts0) : ts0)
+                            let ts1 = ((nth(2, lh)) != nil ? (nth(3, lh), ts0) : ts0)
                             return xaModChkPrivQuote(ts1, privmap, ownmod)
                         } else {
                             return true
@@ -2142,7 +2142,7 @@ func xaModChkMtopInnerDef(_ inner: Any?) -> Any? {
             } else {
                 return xaModChkMtopMembers(hn, inner)
             }
-        } else if xaStrIn(hn, "trait", "impl", "extern-c") != nil {
+        } else if (xaStrIn(hn, "trait", "impl", "extern-c")) != nil {
             return xaModChkNamesOwn(xaModDeclNames(hn, inner), nil)
         } else {
             return true
@@ -2202,7 +2202,7 @@ func xaModImplMembers(_ xs: Any?, _ acc: Any?) -> Any? {
                 if (pairp(x) &&
                     symbolp(x.0) &&
                     x.0 != nil &&
-                    xaStrIn(stringDowncase(String(x.0)), "def", "defun", "def-", "defun-local") != nil &&
+                    (xaStrIn(stringDowncase(String(x.0)), "def", "defun", "def-", "defun-local")) != nil &&
                     pairp(x.1) &&
                     symbolp(nth(1, x)) &&
                     (nth(1, x)) != nil) {
@@ -2348,7 +2348,7 @@ func xaModEnforceLoop(_ forms: Any?, _ privmap: Any?, _ hasauth: Any?, _ authcou
             } else if hn == "export" {
                 let _ok = xaModChkExportPriv(f.1, privmap)
                 return xaModEnforceLoop(forms.1, privmap, hasauth, authcounts, chkTypesP, (f, acc))
-            } else if xaStrIn(hn, "trait", "impl", "extern-c") != nil {
+            } else if (xaStrIn(hn, "trait", "impl", "extern-c")) != nil {
                 let names = xaModDeclNames(hn, f)
                 let own = ((names == nil || hn == "extern-c") ? nil : xaTrNameMod(names.0))
                 let _m = xaModChkNamesOwn(names, own)
@@ -2356,7 +2356,7 @@ func xaModEnforceLoop(_ forms: Any?, _ privmap: Any?, _ hasauth: Any?, _ authcou
                 let _auth = (cr.0 != nil ? true : fatalError("Module error: identifier cannot contain '/': " + names.0))
                 let _ok = xaModChkPrivLoopEx([f], privmap, own, chkTypesP)
                 return xaModEnforceLoop(forms.1, privmap, hasauth, cr.1, chkTypesP, (f, acc))
-            } else if xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta") != nil {
+            } else if (xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta")) != nil {
                 if (hasauth != nil && pairp(f.1) && stringp(nth(1, f)) && (xaTrdynNameP(nth(1, f))) == nil) {
                     let tname = nth(1, f)
                     if stringFind(tname, "/", 0) >= 0 {
@@ -2466,7 +2466,7 @@ func xaModGenScan(_ rest: Any?, _ units: Any?, _ seen: Any?, _ pins: Any?, _ dec
         let f = rest.0.1
         let hn = xaModGenHead(f)
         let r = ({
-            if xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil {
+            if (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil {
                 let nm = xaModGenHdrStr(f)
                 if (nm == "" || stringFind(nm, "/", 0) >= 0) {
                     return (seen, pins)
@@ -2474,14 +2474,14 @@ func xaModGenScan(_ rest: Any?, _ units: Any?, _ seen: Any?, _ pins: Any?, _ dec
                     return xaModGenNote(
                         nm,
                         own,
-                        ((xaStrIn(hn, "def", "defun") != nil ? "def" : "def-"), f.1),
+                        (((xaStrIn(hn, "def", "defun")) != nil ? "def" : "def-"), f.1),
                         units,
                         seen,
                         pins,
                         decls
                     )
                 }
-            } else if xaStrIn(hn, "struct", "defstruct", "data") != nil {
+            } else if (xaStrIn(hn, "struct", "defstruct", "data")) != nil {
                 let _m = xaModChkDeclMembers(hn, f, decls)
                 return xaModGenNoteAll(
                     xaModGenDeclNames(hn, f, decls),
@@ -2524,10 +2524,10 @@ func xaModGenNote(_ nm: Any?, _ own: Any?, _ form: Any?, _ units: Any?, _ seen: 
     } else {
         let e = hit.1
         let pins1 = ((pins != nil || nth(3, e) == form) ? pins : [xaModGenPins(units, nil, decls)])
-        if xaModGenSameP(nth(3, e), form, pins1.0) != nil {
-            return ((nth(1, e) != nil ? seen : xaAvlPut(nm, [nth(0, e), true, own, nth(3, e)], seen)), pins1)
+        if (xaModGenSameP(nth(3, e), form, pins1.0)) != nil {
+            return (((nth(1, e)) != nil ? seen : xaAvlPut(nm, [nth(0, e), true, own, nth(3, e)], seen)), pins1)
         } else {
-            fatalError("Module error: generated definition `" + nm + "` in " + xaModGenScope(own) + " conflicts with the one in " + xaModGenScope(((nth(1, e) != nil && own == nth(0, e)) ? nth(2, e) : nth(0, e))) + " (macro-generated definition names are global; give each expansion a distinct name)")
+            fatalError("Module error: generated definition `" + nm + "` in " + xaModGenScope(own) + " conflicts with the one in " + xaModGenScope((((nth(1, e)) != nil && own == nth(0, e)) ? nth(2, e) : nth(0, e))) + " (macro-generated definition names are global; give each expansion a distinct name)")
         }
     }
 }
@@ -2565,7 +2565,7 @@ func xaModGenSfields(_ hdr: Any?, _ r2: Any?, _ decls: Any?) -> Any? {
     } else if (symbolp(f0.0) &&
         pairp(f0.1) &&
         xaRefFieldTailOkP(f0.1.1) != nil &&
-        xaModGenSureTypeP(nth(1, f0), hdr, decls) != nil) {
+        (xaModGenSureTypeP(nth(1, f0), hdr, decls)) != nil) {
         return r2
     } else {
         return f0
@@ -2584,7 +2584,7 @@ func xaModGenSureTypeP(_ x: Any?, _ hdr: Any?, _ decls: Any?) -> Any? {
             (Int64(s.count) > 1 && s[0] == 33) ||
             xaModGenBuiltinTypeP(s) != nil ||
             (xaAvlGet(s, decls)) != nil ||
-            (pairp(hdr) && xaModGenSymInP(s, hdr.1) != nil))
+            (pairp(hdr) && (xaModGenSymInP(s, hdr.1)) != nil))
     } else {
         return nil
     }
@@ -2594,7 +2594,7 @@ func xaModGenSureTypeP(_ x: Any?, _ hdr: Any?, _ decls: Any?) -> Any? {
 /// `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
 func xaModGenBuiltinTypeP(_ s: Any?) -> Any? {
     return (xaPrimTypeNameP(s) != nil &&
-        !(xaStrIn(
+        !((xaStrIn(
             s,
             "values",
             "struct",
@@ -2608,7 +2608,7 @@ func xaModGenBuiltinTypeP(_ s: Any?) -> Any? {
             "?",
             "or",
             "tuple"
-        ) != nil))
+        )) != nil))
 }
 
 /// The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
@@ -2623,7 +2623,7 @@ func xaModGenDecls(_ forms: Any?, _ acc: Any?) -> Any? {
         let declP = (pairp(f) &&
             symbolp(f.0) &&
             pairp(f.1) &&
-            xaStrIn(stringDowncase(String(f.0)), "struct", "defstruct", "data", "type") != nil)
+            (xaStrIn(stringDowncase(String(f.0)), "struct", "defstruct", "data", "type")) != nil)
         let nm = (declP != nil ? xaModGenHdrStr(f) : "")
         return xaModGenDecls(forms.1, (nm == "" ? acc : xaAvlPut(nm, true, acc)))
     }
@@ -2726,7 +2726,7 @@ func xaModGenVariantNames(_ vars: Any?, _ acc: Any?) -> Any? {
 /// own expansion's quoted tag, never compare equal.
 func xaModGenSameP(_ a: Any?, _ b: Any?, _ pins: Any?) -> Any? {
     return (a == b ||
-        xaMpmTokensEq(xaModGenCanon([a], nil, nil, 0, pins), xaModGenCanon([b], nil, nil, 0, pins)) != nil)
+        (xaMpmTokensEq(xaModGenCanon([a], nil, nil, 0, pins), xaModGenCanon([b], nil, nil, 0, pins))) != nil)
 }
 
 /// `xa-mpm-canon-loop` keeping every symbol of `pins` (lowercase names) as a plain symbol.
@@ -2785,9 +2785,9 @@ func xaModGenPins(_ units: Any?, _ acc: Any?, _ decls: Any?) -> Any? {
         return xaModGenPins(
             units.1,
             ({
-                if xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil {
+                if (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil {
                     return xaModGenPinWalk([(f, nil)], xaModGenPinStrs([xaModGenHdrStr(f)], acc))
-                } else if xaStrIn(hn, "struct", "defstruct", "data") != nil {
+                } else if (xaStrIn(hn, "struct", "defstruct", "data")) != nil {
                     return xaModGenPinWalk(
                         [(f, nil)],
                         xaModGenPinStrs((xaModGenHdrStr(f), xaModGenDeclNames(hn, f, decls)), acc)
@@ -2826,7 +2826,7 @@ func xaModGenPinWalk(_ stk: Any?, _ acc: Any?) -> Any? {
         let hn = ((pairp(x) && symbolp(x.0) && x.0 != nil) ? stringDowncase(String(x.0)) : "")
         if (symbolp(x) && x != nil) {
             return xaModGenPinWalk(rem, (d != nil ? xaModGenPinStrs([stringDowncase(String(x))], acc) : acc))
-        } else if xaStrIn(hn, "quote", "__xa_vec_lit") != nil {
+        } else if (xaStrIn(hn, "quote", "__xa_vec_lit")) != nil {
             return xaModGenPinWalk(((x.1, true), rem), acc)
         } else if hn == "quasiquote" {
             return xaModGenPinWalk(
@@ -2841,11 +2841,11 @@ func xaModGenPinWalk(_ stk: Any?, _ acc: Any?) -> Any? {
                 }())), rem),
                 acc
             )
-        } else if (xaStrIn(hn, "unquote", "unquote-splicing") != nil && numberp(d)) {
+        } else if ((xaStrIn(hn, "unquote", "unquote-splicing")) != nil && numberp(d)) {
             return xaModGenPinWalk(((x.1, (d > 1 ? d - 1 : nil)), rem), acc)
         } else if (hn == "case" && pairp(x.1)) {
             return xaModGenPinWalk(((nth(1, x), d), xaModGenPinClauses(x.1.1, d, rem)), acc)
-        } else if xaStrIn(hn, "record", "!record") != nil {
+        } else if (xaStrIn(hn, "record", "!record")) != nil {
             return xaModGenPinWalk(xaModGenPinRec(x.1, d, rem), acc)
         } else if pairp(x) {
             return xaModGenPinWalk(((x.0, d), ((x.1, d), rem)), acc)
@@ -3020,7 +3020,7 @@ func xaTaValidMetaP(_ m: Any?) -> Any? {
     return (pairp(m) &&
         xaProperListP(m) != nil &&
         (xaListLen(m) == 5 ||
-            (xaListLen(m) == 6 && (nth(5, m) == true || xaRefMarkShapeP(nth(5, m)) != nil))) &&
+            (xaListLen(m) == 6 && (nth(5, m) == true || (xaRefMarkShapeP(nth(5, m))) != nil))) &&
         symbolp(m.0) &&
         stringDowncase(String(m.0)) == "__xa_type_meta" &&
         ({
@@ -3034,7 +3034,7 @@ func xaTaValidMetaP(_ m: Any?) -> Any? {
                 numberp(ar) &&
                 xaFixnumFits(ar) != nil &&
                 ar >= 0 &&
-                xaTaValidTparamsP(tps, nil) != nil &&
+                (xaTaValidTparamsP(tps, nil)) != nil &&
                 xaListLen(tps) == ar)
         }()) != nil)
 }
@@ -3152,7 +3152,7 @@ func xaTaExpEvalAt(_ texpr: Any?, _ submap: Any?, _ vis: Any?, _ sdmap: Any?, _ 
                 let ar = ent.0
                 let tgt = nth(2, ent)
                 if ar > 0 {
-                    fatalError("Type error: Type alias " + low + " expects " + String(ar) + (ar == 1 ? " type argument, got 0" : " type arguments, got 0"))
+                    fatalError("Type error: Type alias " + low + " expects " + String(ar) + ((ar == 1 ? " type argument, got 0" : " type arguments, got 0")))
                 } else if (xaSbHasP(low, vis)) != nil {
                     fatalError("Type error: cyclic type alias " + low)
                 } else {
@@ -3198,7 +3198,7 @@ func xaTaExpEvalAt(_ texpr: Any?, _ submap: Any?, _ vis: Any?, _ sdmap: Any?, _ 
                 let tgt = nth(2, ent)
                 let got = xaListLen(args)
                 if !(ar == got) {
-                    fatalError("Type error: Type alias " + hs + " expects " + String(ar) + (ar == 1 ? " type argument, got " : " type arguments, got ") + String(got))
+                    fatalError("Type error: Type alias " + hs + " expects " + String(ar) + ((ar == 1 ? " type argument, got " : " type arguments, got ")) + String(got))
                 } else if (xaSbHasP(hs, vis)) != nil {
                     fatalError("Type error: cyclic type alias " + hs)
                 } else if args == nil {
@@ -3275,7 +3275,7 @@ func xaTaExpCont(_ val: Any?, _ sdmap: Any?, _ tamap: Any?, _ kstk: Any?, _ step
                 )
             }
         } else if kind == 2 {
-            if nth(3, fr) != nil {
+            if (nth(3, fr)) != nil {
                 return xaTaExpCont([nth(1, fr), nth(2, fr), val, nth(4, fr)], sdmap, tamap, rem, steps)
             } else {
                 return xaTaExpCont([nth(1, fr), nth(2, fr), val], sdmap, tamap, rem, steps)
@@ -3368,7 +3368,7 @@ func xaTaUnwrapNt(_ ty: Any?, _ submap: Any?, _ nts: Any?) -> Any? {
         symbolp(nth(1, ty)) &&
         (nth(1, ty)) != nil) {
         let low = stringDowncase(String(nth(1, ty)))
-        if (xaSbHasP(low, nts) != nil && (xaAvlGet(low, submap)) == nil) {
+        if ((xaSbHasP(low, nts)) != nil && (xaAvlGet(low, submap)) == nil) {
             return nth(1, ty)
         } else {
             return ty
@@ -3396,7 +3396,7 @@ func xaTaCheckTarget(_ etgt: Any?, _ declstbl: Any?, _ tpset: Any?) -> Any? {
         let s = stringDowncase(String(etgt))
         if (Int64(s.count) > 0 && s[0] == 33) {
             return true
-        } else if xaPrimTypeNameInP(s, declstbl, nil) != nil {
+        } else if (xaPrimTypeNameInP(s, declstbl, nil)) != nil {
             if (s == "values" ||
                 s == "struct" ||
                 s == "data" ||
@@ -3637,7 +3637,7 @@ func xaTaRwNeedExpr(_ x: Any?, _ kind: Any?, _ rest: Any?, _ stk: Any?) -> Any? 
             return true
         default:
             let hn = String(hd)
-            if xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != nil {
+            if (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != nil {
                 return true
             } else if hn == "__xa_vec_lit" {
                 return xaRwNeedLoop(kind, rest, stk, 1)
@@ -3693,12 +3693,12 @@ func xaTaRwExprEval(_ expr: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, 
                 if pairp(args) {
                     let lh = xaParseLambdaHdr(args)
                     let nps = xaTaRwParams(nth(0, lh), submap, sdmap, tamap, tlim, nil)
-                    let pfx = (nth(2, lh) != nil ? [hd, nps, "->", xaTaRwType(nth(3, lh), submap, sdmap, tamap, tlim)] : [hd, nps])
+                    let pfx = ((nth(2, lh)) != nil ? [hd, nps, "->", xaTaRwType(nth(3, lh), submap, sdmap, tamap, tlim)] : [hd, nps])
                     return xaTaRwExprList(nth(4, lh), submap, sdmap, tamap, tlim, ([1, pfx], kstk))
                 } else {
                     return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
                 }
-            } else if (xaStrIn(hn, "if-some", "when-some") != nil && pairp(args)) {
+            } else if ((xaStrIn(hn, "if-some", "when-some")) != nil && pairp(args)) {
                 return xaTaRwExprList(
                     args.1,
                     submap,
@@ -3707,7 +3707,7 @@ func xaTaRwExprEval(_ expr: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, 
                     tlim,
                     ([1, [hd, xaTaRwSomeSpec(args.0, submap, sdmap, tamap, tlim)]], kstk)
                 )
-            } else if (xaStrIn(hn, "if-match", "when-match") != nil && pairp(args)) {
+            } else if ((xaStrIn(hn, "if-match", "when-match")) != nil && pairp(args)) {
                 return xaTaRwExprList(
                     args.1,
                     submap,
@@ -3912,7 +3912,7 @@ func xaTaRwRet(_ rawret: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, _ t
                     ]
                 }
             } else if (ts == "list" || ts == "vec" || ts == "pvec" || ts == "!vec" || ts == "future" || ts == "pid") {
-                if (mentRes != nil || xaRetPredHeadCtxP(p0, ["ta", sdmap, tamap]) != nil) {
+                if (mentRes != nil || (xaRetPredHeadCtxP(p0, ["ta", sdmap, tamap])) != nil) {
                     return [
                         xaTaRwType(t0, submap, sdmap, tamap, tlim),
                         xaTaRwExprEval(p0, submap, sdmap, tamap, tlim, nil)
@@ -4057,7 +4057,7 @@ func xaTaRwTopLoop(_ forms: Any?, _ sdmap: Any?, _ declstbl: Any?, _ tamap: Any?
                 let hascap = nth(2, sig)
                 let rawcap = nth(3, sig)
                 let body = nth(4, sig)
-                let nbody = (xaRwNeedLoop(0, body, nil, 1) != nil ? xaTaRwExprList(body, sub0, sdmap, tamap, tlim, nil) : body)
+                let nbody = ((xaRwNeedLoop(0, body, nil, 1)) != nil ? xaTaRwExprList(body, sub0, sdmap, tamap, tlim, nil) : body)
                 let withcap = (hascap != nil ? (rawcap, nbody) : nbody)
                 let nrest = (hasret != nil ? ("->", (nret, withcap)) : withcap)
                 return xaTaRwTopLoop(forms.1, sdmap, declstbl, tamap, tlim, ((f.0, (hdr, (nps, nrest))), acc))

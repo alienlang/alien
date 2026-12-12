@@ -1175,7 +1175,7 @@ pub fn xa_be_x64_emit_recv_results(dsts: Val, loc_map: Val, vmap: Val, fr: Val, 
 pub fn xa_be_x64_dsts_unused_p(dsts: Val, use_cnt_m: Val) -> Val {
     if dsts.is_none() {
         true
-    } else if (!(xa_be_x64_use_cnt(use_cnt_m, xa_air_v_dst_name(head(dsts)))).is_none()) {
+    } else if (!((xa_be_x64_use_cnt(use_cnt_m, xa_air_v_dst_name(head(dsts)))).is_none())) {
         None
     } else {
         xa_be_x64_dsts_unused_p(tail(dsts), use_cnt_m)

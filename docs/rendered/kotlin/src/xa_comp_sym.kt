@@ -106,7 +106,7 @@ fun xaSymWdContNodeP(tp: Any?): Any? {
         pairp(tp.second.second) &&
         xaProperListP(tp) != null &&
         stringp(nth(1L, tp)) &&
-        xaSymWdCtorP(nth(1L, tp)) != null &&
+        (xaSymWdCtorP(nth(1L, tp))) != null &&
         pairp(nth(2L, tp)))
 }
 
@@ -337,7 +337,7 @@ fun xaSymMembersGen(tp: Any?): Any? {
         xaSymLitP(tp) != null -> {
             return listOf(tp)
         }
-        (pairp(tp) && tp.first == "or" && xaSymAllLitP(nth(1L, tp)) != null) -> {
+        (pairp(tp) && tp.first == "or" && (xaSymAllLitP(nth(1L, tp))) != null) -> {
             return nth(1L, tp)
         }
         else -> {
@@ -379,7 +379,7 @@ fun xaSymUnionAdd(ms: Any?, acc: Any?): Any? {
         ms == null -> {
             return acc
         }
-        xaSymStrMemberP(ms.first, acc) != null -> {
+        (xaSymStrMemberP(ms.first, acc)) != null -> {
             return xaSymUnionAdd(ms.second, acc)
         }
         else -> {
@@ -414,9 +414,9 @@ fun xaSymJoinGen(d1: Any?, d2: Any?): Any? {
             xaGtypOrP(d2) != null &&
             xaSymOrInfP(d1) == null &&
             xaSymOrInfP(d2) == null &&
-            xaSymAllLitP(nth(1L, d1)) != null &&
-            xaSymAllLitP(nth(1L, d2)) != null &&
-            xaGtypOrSetEqP(nth(1L, d1), nth(1L, d2)) != null) -> {
+            (xaSymAllLitP(nth(1L, d1))) != null &&
+            (xaSymAllLitP(nth(1L, d2))) != null &&
+            (xaGtypOrSetEqP(nth(1L, d1), nth(1L, d2))) != null) -> {
             return d1
         }
         else -> {
@@ -583,7 +583,7 @@ fun xaSymNarrowIn(cur: Any?, nm: Any?, truth: Any?): Any? {
             return xaSymNarrowWide(cur, nm, truth)
         }
         truth != null -> {
-            if (xaSymNameMemberP(nm, ms) != null) {
+            if ((xaSymNameMemberP(nm, ms)) != null) {
                 return Pair(true, xaSymMk(nm))
             } else {
                 return Pair(true, "__err__")
@@ -664,7 +664,7 @@ fun xaSymMonoEqFact(hn: Any?, args: Any?, env: Any?, funs: Any?, mset: Any?, tru
         (xaStrIn(xaBiName(hn), "eq", "equal")) == null -> {
             return null
         }
-        (xaBiAliasP(hn) == null && (xaSbHasP(hn, env) != null || xaSbHasP(hn, funs) != null)) -> {
+        (xaBiAliasP(hn) == null && ((xaSbHasP(hn, env)) != null || (xaSbHasP(hn, funs)) != null)) -> {
             return null
         }
         (pairp(args) && pairp(args.second) && args.second.second == null) == null -> {
@@ -737,7 +737,7 @@ fun xaSymMonoRefine(tp: Any?, tgt: Any?): Any? {
         val nm = xaSymLitName(tgt)
         when {
             ms != null -> {
-                if (xaSymNameMemberP(nm, ms) != null) {
+                if ((xaSymNameMemberP(nm, ms)) != null) {
                     return tgt
                 } else {
                     return "dead"
@@ -838,7 +838,7 @@ fun xaSymCaseKeysScan(ks: Any?, ms: Any?, covered: Any?): Any? {
             (nm == null || (xaSymNameMemberP(nm, ms)) == null) -> {
                 error("Type error: unreachable case arm " + xaSymKeyDisp(k) + " not in " + xaSymDescDisp(ms))
             }
-            xaSymStrMemberP(nm, covered) != null -> {
+            (xaSymStrMemberP(nm, covered)) != null -> {
                 error("Type error: duplicate case arm '" + nm)
             }
             else -> {
@@ -858,7 +858,7 @@ fun xaSymCaseKeysSafe(ks: Any?, ms: Any?, covered: Any?): Any? {
         return xaSymCaseKeysSafe(
             ks.second,
             ms,
-            if (nm != null && xaSymNameMemberP(nm, ms) != null) Pair(nm, covered) else covered
+            if (nm != null && (xaSymNameMemberP(nm, ms)) != null) Pair(nm, covered) else covered
         )
     }
 }
@@ -883,7 +883,7 @@ fun xaSymCaseKeysOpen(ks: Any?, ms: Any?, covered: Any?): Any? {
             nm == null -> {
                 return xaSymCaseKeysOpen(ks.second, ms, covered)
             }
-            xaSymStrMemberP(nm, covered) != null -> {
+            (xaSymStrMemberP(nm, covered)) != null -> {
                 error("Type error: duplicate case arm '" + nm)
             }
             else -> {
@@ -963,7 +963,7 @@ fun xaSymCaseMissing(ms: Any?, covered: Any?): Any? {
         ms == null -> {
             return null
         }
-        xaSymStrMemberP(xaSymLitName(ms.first), covered) != null -> {
+        (xaSymStrMemberP(xaSymLitName(ms.first), covered)) != null -> {
             return xaSymCaseMissing(ms.second, covered)
         }
         else -> {
@@ -1018,7 +1018,7 @@ fun xaSymCaseChkGen(scrut: Any?, vt: Any?, cls: Any?, hasdef: Any?): Any? {
         if (ms == null) {
             return hasdef
         } else {
-            return (xaSymCaseVerify(ms, cls, (pairp(ms.second) && xaSymOrInfP(vt) == null)) != null ||
+            return ((xaSymCaseVerify(ms, cls, (pairp(ms.second) && xaSymOrInfP(vt) == null))) != null ||
                 hasdef != null)
         }
     }
@@ -1116,7 +1116,7 @@ fun xaTypCompatIntoSomeP(ms: Any?, ta: Any?): Any? {
         ms == null -> {
             return null
         }
-        xaTypCompatP(ta, ms.first) != null -> {
+        (xaTypCompatP(ta, ms.first)) != null -> {
             return true
         }
         else -> {
@@ -1131,7 +1131,7 @@ fun xaTypCompatSomeP(ms: Any?, tk: Any?): Any? {
         ms == null -> {
             return null
         }
-        xaTypCompatP(ms.first, tk) != null -> {
+        (xaTypCompatP(ms.first, tk)) != null -> {
             return true
         }
         else -> {
@@ -1172,7 +1172,7 @@ fun xaGtypNumJoinBase(s1: Any?, s2: Any?): Any? {
         ((xaStrIn(s1, "int", "num")) == null && (xaStrIn(s2, "int", "num")) == null) -> {
             return null
         }
-        (xaStrIn(s1, "i64", "int") != null && xaStrIn(s2, "i64", "int") != null) -> {
+        ((xaStrIn(s1, "i64", "int")) != null && (xaStrIn(s2, "i64", "int")) != null) -> {
             return "int"
         }
         else -> {

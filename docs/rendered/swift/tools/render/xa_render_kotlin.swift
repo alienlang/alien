@@ -99,7 +99,7 @@ func xarKtKwMap() -> [AnyHashable: Any] {
 
 /// Ensure a Kotlin identifier is non-empty, not underscore-only, does not start with a digit, and backtick-escapes hard keywords.
 private func xarKtFixHead(_ s: String, _ kw: Any?) -> String {
-    let s1 = ((Int64(s.count) == 0 || xarGoAllUnderP(s, 0, Int64(s.count)) != nil) ? "v_" : s)
+    let s1 = ((Int64(s.count) == 0 || (xarGoAllUnderP(s, 0, Int64(s.count))) != nil) ? "v_" : s)
     let c0 = s1[0]
     let s2 = ((c0 >= 48 && c0 <= 57) ? "_" + s1 : s1)
     if (kw.index(forKey: s2) != nil) {
@@ -130,7 +130,7 @@ private func xarKtSanitizeIdentBase(_ raw: String, _ kw: Any?) -> String {
     } else {
         let n = Int64(raw.count)
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0, 47) < 0) ? -1 : xarLastSlashLoop(raw, 0, n, -1))
-        if (sl > 0 && (sl + 1) < n && xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil) {
+        if (sl > 0 && (sl + 1) < n && (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil) {
             let pfx = sub(raw, 0, sl)
             let mem = sub(raw, sl + 1, n)
             return xarKtModNs(stringDowncase(pfx), kw) + "." + xarKtSanitizeIdent(mem, kw)
@@ -385,8 +385,8 @@ func xarKtLookupPascal(_ raw: String, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> 
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/") ? -1 : xarLastSlashLoop(raw, 0, n, -1))
         if (sl > 0 &&
             (sl + 1) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil &&
-            !(xarTopTypeP(raw, stbl) != nil)) {
+            (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil &&
+            !((xarTopTypeP(raw, stbl)) != nil)) {
             let pfx = sub(raw, 0, sl)
             let mem_2 = sub(raw, sl + 1, n)
             let hit = (stbl == nil ? nil : stbl["__pascal_" + stringDowncase(raw)])
@@ -468,11 +468,11 @@ private func xarKtRenderAtomType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl: An
         }
     } else if (nm == "i64" || nm == "fixnum" || nm == "int") {
         return "Long"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "Double"
     } else if nm == "f32" {
         return "Float"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "Boolean"
     } else if (nm == "str" || nm == "string" || nm == "slice" || nm == "sym" || nm == "symbol") {
         return "String"
@@ -557,7 +557,7 @@ private func xarKtRenderCompoundType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl
         return "Pair<" + at + ", " + bt + ">"
     } else if (hn == "tuple" || hn == "values") {
         return xarKtRenderTupleType(xarKtRenderTypeList(args, kw, env, stbl, tpset, nil))
-    } else if xarStrEq2(hn, "fn", "function") != nil {
+    } else if (xarStrEq2(hn, "fn", "function")) != nil {
         let ps = ((pairp(args) && xarProperListP(args.0) != nil) ? xarKtRenderTypeList(args.0, kw, env, stbl, tpset, nil) : nil)
         let rt = ((pairp(args) && pairp(args.1)) ? xarKtRenderTypeTp(cadr(args), kw, env, stbl, tpset) : "Any?")
         return "(" + stringJoin(ps, ", ") + ") -> " + rt
@@ -581,7 +581,7 @@ private func xarKtRenderCompoundType(_ ty: Any?, _ kw: Any?, _ env: Any?, _ stbl
         } else {
             return "Any?"
         }
-    } else if xarStrEq2(hn, "pid", "future") != nil {
+    } else if (xarStrEq2(hn, "pid", "future")) != nil {
         if pairp(args) {
             let inner = xarSkSanitizeBlkCmt(xarStripBlkCmts(xarKtRenderTypeTp(args.0, kw, env, stbl, tpset)))
             return "Any? /* " + hn + "<" + inner + "> */"
@@ -607,11 +607,11 @@ func xarKtRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
         return xarT15RenderRecord(ty, "kotlin", kw, env, stbl, effTp)
     } else if xarT18bDynTypeP(ty) != nil {
         return xarT18bRenderDynType(ty, "kotlin", kw, env, stbl, effTp)
-    } else if xarT15ProjectionTrait(ty, stbl) != nil {
+    } else if (xarT15ProjectionTrait(ty, stbl)) != nil {
         return xarT15KtRenderProjection(ty, kw, env, stbl, effTp)
     } else if xarT12SymLitP(ty) != nil {
         return "String" + xarSkSymCmt([xarT12SymLitName(ty)])
-    } else if xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != nil {
+    } else if (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != nil {
         return xarKtRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */"
     } else if symbolp(ty) {
         return xarKtRenderAtomType(ty, kw, env, stbl, effTp)
@@ -708,8 +708,7 @@ func xarKtWrapRecv(_ s: String) -> String {
         return "null"
     } else {
         let c0 = s[0]
-        let c1 = s[n - 1]
-        if (c0 == 45 || (xarStrContainsP(s, " ") != nil && !(c0 == 40 && c1 == 41))) {
+        if (c0 == 45 || ((xarStrContainsP(s, " ")) != nil && !((xarBalancedWrapP(s, 40, 41)) != nil))) {
             return "(" + s + ")"
         } else {
             return s
@@ -739,7 +738,7 @@ private func xarKtRenderCondList(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ acc: A
 
 /// Check whether an expression statically produces a Kotlin `Boolean` (so conditions avoid bogus `!= null`).
 func xarKtBoolExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
-    if xarStaticBoolP(expr, env) != nil {
+    if (xarStaticBoolP(expr, env)) != nil {
         return true
     } else if symbolp(expr) {
         return (stbl != nil &&
@@ -752,14 +751,14 @@ func xarKtBoolExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
         let args = expr.1
         if (hn == "__xar_t15_call" && pairp(args)) {
             let rt = nth(5, args.0)
-            return (symbolp(rt) && xarStrEq2(stringDowncase(String(rt)), "bool", "boolean") != nil)
-        } else if (xarStrEq2(hn, "has", "map-has") != nil && xarProperListLen(args) == 2) {
+            return (symbolp(rt) && (xarStrEq2(stringDowncase(String(rt)), "bool", "boolean")) != nil)
+        } else if ((xarStrEq2(hn, "has", "map-has")) != nil && xarProperListLen(args) == 2) {
             return true
         } else if (hn == "progn" || hn == "with-arena") {
             return (pairp(args) && xarKtBoolExprP(xarListLast(args), env, stbl))
         } else if ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.1)) {
             return xarKtBoolExprP(xarListLast(args.1), env, stbl)
-        } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
+        } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
             return xarKtBoolExprP(xarListLast(cddr(args)), env, stbl)
         } else if (hn == "if" && xarProperListLen(args) >= 3) {
             return (xarKtBoolExprP(cadr(args), env, stbl) && xarKtBoolExprP(cddr(args).0, env, stbl))
@@ -779,7 +778,7 @@ func xarKtBoolExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
 func xarKtIsStringTyP(_ ty: String) -> Bool {
     return (ty == "String" ||
         (Int64(ty.count) >= 7 &&
-            (stringEqAt(ty, 0, "String ") != nil || stringEqAt(ty, 0, "String?") != nil)))
+            ((stringEqAt(ty, 0, "String ")) != nil || (stringEqAt(ty, 0, "String?")) != nil)))
 }
 
 /// Check whether a built-in Alien operation always returns a `String` in Kotlin.
@@ -835,7 +834,7 @@ func xarKtStrExprP(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
             return (pairp(args) && xarKtStrExprP(xarListLast(args), env, stbl))
         } else if ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.1)) {
             return xarKtStrExprP(xarListLast(args.1), env, stbl)
-        } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
+        } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
             return xarKtStrExprP(xarListLast(cddr(args)), env, stbl)
         } else if (hn == "if" && xarProperListLen(args) >= 3) {
             return (xarKtStrExprP(cadr(args), env, stbl) && xarKtStrExprP(cddr(args).0, env, stbl))
@@ -870,7 +869,7 @@ func xarKtRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
         } else {
             return "!" + xarKtWrapRecv(xarKtRenderCond(inner, env, stbl))
         }
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n >= 2) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n >= 2) {
         return xarFmtBinChain(
             xarKtRenderCondList(args, env, stbl, nil),
             (hn == "and" ? "&&" : "||"),
@@ -882,7 +881,7 @@ func xarKtRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
         if xarKtBoolExprP(expr, env, stbl) {
             return s
         } else {
-            return s + " != null"
+            return xarKtWrapRecv(s) + " != null"
         }
     }
 }
@@ -943,10 +942,10 @@ private func xarKtRenderInfixArg(_ arg: Any?, _ env: Any?, _ stbl: Any?) -> Stri
     let s = xarKtRenderExpr(arg, env, stbl)
     if (pairp(arg) &&
         symbolp(arg.0) &&
-        !(Int64(s.count) >= 5 && stringEqAt(s, 0, "run {") != nil) &&
+        !(Int64(s.count) >= 5 && (stringEqAt(s, 0, "run {")) != nil) &&
         ({
             let h = String(arg.0)
-            return (xarKtInfixOp(h) != nil || xarStrEq2(h, "and", "or") != nil || h == "if" || h == "null")
+            return (xarKtInfixOp(h) != nil || (xarStrEq2(h, "and", "or")) != nil || h == "if" || h == "null")
         }()) != nil) {
         return "(" + s + ")"
     } else {
@@ -1125,10 +1124,10 @@ private func xarKtRenderLambdaExpr(_ params: Any?, _ rest: Any?, _ env: Any?, _ 
                 return "{ " + hdr + " " + es + " }"
             }
         } else {
-            return "{" + (Int64(hdr.count) == 0 ? "" : " " + hdr) + "\n" + xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil) + "}"
+            return "{" + ((Int64(hdr.count) == 0 ? "" : " " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil) + "}"
         }
     } else {
-        return "{" + (Int64(hdr.count) == 0 ? "" : " " + hdr) + "\n" + xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil) + "}"
+        return "{" + ((Int64(hdr.count) == 0 ? "" : " " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil) + "}"
     }
 }
 
@@ -1215,7 +1214,7 @@ func xarKtRenderQq(_ q: Any?, _ env: Any?, _ stbl: Any?, _ depth: Int64) -> Stri
 
 /// Render Kotlin collection, string, and conversion builtin expressions, returning nil if unhandled.
 private func xarKtRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarStrEq2(hn, "and", "or") != nil {
+    if (xarStrEq2(hn, "and", "or")) != nil {
         if n == 0 {
             if hn == "and" {
                 return "true"
@@ -1276,16 +1275,16 @@ private func xarKtRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env
         n == 2) {
         return xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + "[" + xarKtRenderIdxExpr(cadr(args), env, stbl) + "]"
     } else if ((hn == "map-get" || hn == "get") && n == 2) {
-        return (xarT15KtRecordGet(args.0, cadr(args), env, stbl) != nil ||
-            xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + "[" + xarKtRenderExpr(cadr(args), env, stbl) + "]" != nil)
+        return ((xarT15KtRecordGet(args.0, cadr(args), env, stbl)) != nil ||
+            (xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + "[" + xarKtRenderExpr(cadr(args), env, stbl) + "]") != nil)
     } else if ((hn == "map-get-or" || hn == "get-or") && n == 3) {
-        return (xarT15KtRecordGetOr(args.0, cadr(args), cddr(args).0, env, stbl) != nil ||
-            xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(cadr(args), env, stbl) + ", " + xarKtRenderExpr(cddr(args).0, env, stbl) + ")" != nil)
-    } else if (xarStrEq2(hn, "has", "map-has") != nil && n == 2) {
+        return ((xarT15KtRecordGetOr(args.0, cadr(args), cddr(args).0, env, stbl)) != nil ||
+            (xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(cadr(args), env, stbl) + ", " + xarKtRenderExpr(cddr(args).0, env, stbl) + ")") != nil)
+    } else if ((xarStrEq2(hn, "has", "map-has")) != nil && n == 2) {
         return xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + ".containsKey(" + xarKtRenderExpr(cadr(args), env, stbl) + ")"
-    } else if (xarStrEq2(hn, "put", "map-put") != nil && n == 3) {
+    } else if ((xarStrEq2(hn, "put", "map-put")) != nil && n == 3) {
         return "(" + xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + " + (" + xarKtRenderExpr(cadr(args), env, stbl) + " to " + xarKtRenderExpr(cddr(args).0, env, stbl) + "))"
-    } else if (xarStrEq2(hn, "del", "map-del") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "del", "map-del")) != nil && n == 2) {
         return "(" + xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + " - " + xarKtRenderExpr(cadr(args), env, stbl) + ")"
     } else if (hn == "map-fold" && n == 3) {
         let (fnNm, e1) = xarKtEnvAlloc("mf_fn", env)
@@ -1298,7 +1297,7 @@ private func xarKtRenderStdBuiltin(_ hn: String, _ args: Any?, _ n: Int64, _ env
         return xarKtWrapRecv(xarKtRenderExpr(args.0, env, stbl)) + ".length"
     } else if (hn == "len" && n == 1) {
         let a0 = args.0
-        return xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)) + (xarKtStrExprP(a0, env, stbl) ? ".length" : ".size")
+        return xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)) + ((xarKtStrExprP(a0, env, stbl) ? ".length" : ".size"))
     } else if ((hn == "vec-len" ||
             hn == "map-len" ||
             hn == "length" ||
@@ -1362,7 +1361,7 @@ private func xarKtRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
     } else if hn == "catch-return" {
         return "alCatchReturn {\n" + xarKtRenderStmts((args == nil ? [nil] : args), "expr", 1, env, stbl, nil) + "}"
     } else if hn == "return-val" {
-        return "alReturnVal(" + (args == nil ? "null" : xarKtRenderExpr(args.0, env, stbl)) + ")"
+        return "alReturnVal(" + ((args == nil ? "null" : xarKtRenderExpr(args.0, env, stbl))) + ")"
     } else if hn == "->>" {
         return xarKtRenderExpr(xarDesugarThread(args, env), env, stbl)
     } else if xarKtInfixOp(hn) != nil {
@@ -1371,9 +1370,9 @@ private func xarKtRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
         let c = xarKtStripOuterParens(xarKtRenderCond(args.0, env, stbl))
         let th = xarKtRenderExpr(cadr(args), env, stbl)
         let el = (n >= 3 ? xarKtRenderExpr(cddr(args).0, env, stbl) : "null")
-        if (xarStrContainsP(c, "\n") != nil ||
-            xarStrContainsP(th, "\n") != nil ||
-            xarStrContainsP(el, "\n") != nil) {
+        if ((xarStrContainsP(c, "\n")) != nil ||
+            (xarStrContainsP(th, "\n")) != nil ||
+            (xarStrContainsP(el, "\n")) != nil) {
             return xarKtRenderIife(expr, env, stbl)
         } else {
             return "if (" + c + ") " + th + " else " + el
@@ -1409,7 +1408,7 @@ private func xarKtRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> 
         let std = xarKtRenderStdBuiltin(hn, args, n, env, stbl)
         if std != nil {
             return std
-        } else if xarT21aCallP(hn, env, stbl) != nil {
+        } else if (xarT21aCallP(hn, env, stbl)) != nil {
             return xarT21aKtCall(hn, args, env, stbl)
         } else {
             let sa = xarKtTryStructOrAdtCall(hn, args, n, env, stbl)

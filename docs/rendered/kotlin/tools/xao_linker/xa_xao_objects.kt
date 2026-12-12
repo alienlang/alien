@@ -886,7 +886,7 @@ fun xalMkdirP(dir: String): Boolean {
         return true
     } else {
         val st = sysStat(dir)
-        if (st != null && nth(3L, st) != null) {
+        if (st != null && (nth(3L, st)) != null) {
             return true
         } else {
             return xalMkdirPLoop(dir, 1L, dir.length)
@@ -902,7 +902,7 @@ fun xalAtomicWriteTs(data: String, path: String, mode: Long, tag: String, ts: St
     val tmp = xalPathJoin(dir, ".tmp_" + tag + "_" + ts + "_" + base)
     xalMkdirP(dir)
     bytesWriteFile(data, tmp, mode)
-    if (sysRename(tmp, path) != null) {
+    if ((sysRename(tmp, path)) != null) {
         return true
     } else {
         sysUnlink(tmp)
@@ -976,7 +976,7 @@ fun xalReadlinkQuiet(p: String): Any? {
 // !caps: (!fs-ro !try)
 fun xalReadRegular(path: String): Any? {
     val st = xalStatQuiet(path)
-    if (st == null || nth(3L, st) != null) {
+    if (st == null || (nth(3L, st)) != null) {
         return null
     } else {
         return xalReadInput(path)
@@ -1251,7 +1251,7 @@ private fun xalPublishFromStaging(data: String, path: String, staging: String): 
     val file = xalPathJoin(staging, "elf")
     val destination = xalPathJoin(xalPathDirname(staging), xalPathBasename(path))
     val written = xaTry({ bytesWriteFile(data, file, 493L) })
-    val published = (written[0] == "ok" && sysRename(file, destination) != null)
+    val published = (written[0] == "ok" && (sysRename(file, destination)) != null)
     xalRmEmptyStage(staging)
     return published
 }
@@ -1281,7 +1281,7 @@ fun xalPublishElfWithStage(data: Any?, path: Any?, stageInfo: Any?): Any? {
             val dest = xalPathJoin(odir, base)
             val tmp = xalPathJoin(odir, ".tmp_elf_" + ts + "_" + sub(xalHash16(base), 0L, 8L))
             val written = xaTry({ bytesWriteFile(data, tmp, 493L) })
-            if (written[0] == "ok" && sysRename(tmp, dest) != null) {
+            if (written[0] == "ok" && (sysRename(tmp, dest)) != null) {
                 return true
             } else {
                 sysUnlink(tmp)
@@ -1610,7 +1610,7 @@ fun xalObjHasLocalPfx(objId: String): Boolean {
 // Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
 fun xalBodySuffixP(sym: String): Boolean {
     val n = sym.length
-    return (n >= 5L && stringEqAt(sym, n - 5L, "_body") != null)
+    return (n >= 5L && (stringEqAt(sym, n - 5L, "_body")) != null)
 }
 
 // Every compiler-emitted public function has a corresponding closure.
@@ -1622,20 +1622,20 @@ fun xalBodyNameClosures(defs: List<XalStrIntPair>, acc: XalStrSet): XalStrSet {
         val sym = defs.first.first
         return xalBodyNameClosures(
             defs.second,
-            if (stringEqAt(sym, 0L, "xclo:") != null && xalBodySuffixP(sym)) (acc + (sym to true)) else acc
+            if ((stringEqAt(sym, 0L, "xclo:")) != null && xalBodySuffixP(sym)) (acc + (sym to true)) else acc
         )
     }
 }
 
 // Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
 fun xalIsPrivateSym(sym: String, objId: String, hasPfx: Boolean): Boolean {
-    return (hasPfx && stringEqAt(sym, 0L, objId) != null)
+    return (hasPfx && (stringEqAt(sym, 0L, objId)) != null)
 }
 
 // Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
 fun xalIsPrivateTextSym(sym: String, bodyClosures: XalStrSet): Boolean {
-    return (stringEqAt(sym, 0L, "xbody:") != null ||
-        (stringEqAt(sym, 0L, "xfn:") != null &&
+    return ((stringEqAt(sym, 0L, "xbody:")) != null ||
+        ((stringEqAt(sym, 0L, "xfn:")) != null &&
             xalBodySuffixP(sym) &&
             !(bodyClosures.containsKey("xclo:" + xalSliceOpt(sym, 4L, sym.length)))))
 }
@@ -1717,7 +1717,7 @@ fun xalSplitCdataDefsLoop(defs: List<XalStrIntPair>, objId: String, hasPfx: Bool
                     xacc
                 )
             }
-            (sym.size >= 5L && stringEqAt(sym, 0L, "xclo:") != null) -> {
+            (sym.size >= 5L && (stringEqAt(sym, 0L, "xclo:")) != null) -> {
                 return xalSplitCdataDefsLoop(
                     defs.second,
                     objId,
@@ -1845,7 +1845,7 @@ fun xalPackSymsLoop(syms: XalStrList, acc: XalStrList): String {
 
 // Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
 fun xalParseCdataRef(sym: String, clen: Long, need: Long): Any? {
-    if (sym.length >= 7L && stringEqAt(sym, 0L, "@cdata+") != null) {
+    if (sym.length >= 7L && (stringEqAt(sym, 0L, "@cdata+")) != null) {
         val (off, ok) = xalParseIntSlice(sym, 7L, sym.length)
         if (ok != null && off >= 0L && (off + need) <= clen) {
             return off
@@ -1997,7 +1997,7 @@ fun xalBuildCdataOffMap(defs: List<XalStrIntPair>, mp: XalIntMap): XalIntMap {
 
 // Pack one BTBL closure or cstring field as a direct .cdata u32 offset (rejecting out-of-bounds local defs) or external symbol name.
 fun xalPackBtblField(sym: String, cmap: XalIntMap, clen: Long, need: Long, acc: XalStrList): XalStrList {
-    if (sym.length >= 7L && stringEqAt(sym, 0L, "@cdata+") != null) {
+    if (sym.length >= 7L && (stringEqAt(sym, 0L, "@cdata+")) != null) {
         val (off, ok) = xalParseIntSlice(sym, 7L, sym.length)
         if (ok != null && off >= 0L && (off + need) <= clen) {
             return Pair(bytesU32(off), acc)
@@ -2410,7 +2410,7 @@ fun xalDecodeXao2(raw: String): Any? {
     val is8 = xalT18cXao8P(raw)
     val hdr = if (is8 != null) 100L else 92L
     val last = if (is8 != null) 22L else 20L
-    if (n < hdr || !(is8 != null || stringEqAt(raw, 0L, "XAO7") != null)) {
+    if (n < hdr || !(is8 != null || (stringEqAt(raw, 0L, "XAO7")) != null)) {
         error("Invalid XAO7 magic or truncated header")
     } else {
         val flags = bytesU32At(raw, 4L)
@@ -2466,7 +2466,7 @@ fun xalDecodeXao2(raw: String): Any? {
             !(xalValidateBtblBin(raw, pv[19], pv[20], lCb)) -> {
                 error("Malformed XAO7 btbl section")
             }
-            (is8 != null && !(xalT18cBorSecsOk(raw, pv) != null)) -> {
+            (is8 != null && !((xalT18cBorSecsOk(raw, pv)) != null)) -> {
                 error("Malformed XAO8 borrow-mask section")
             }
             else -> {
@@ -2956,7 +2956,7 @@ fun xalParseBtblArgs(s: String, p0: Long, end: Long): Any? {
 
 // Validate '@cdata+<off>' and local CDATA_DEF symbol refs in parsed XAO1 EXPORT or BTBL entries against .cdata length.
 fun xalCheckBtblFieldBounds(sym: String, cmap: XalIntMap, clen: Long, need: Long, objId: String, tag: String): Any? {
-    if (sym.length >= 7L && stringEqAt(sym, 0L, "@cdata+") != null) {
+    if (sym.length >= 7L && (stringEqAt(sym, 0L, "@cdata+")) != null) {
         val (off, ok) = xalParseIntSlice(sym, 7L, sym.length)
         if (ok != null && off >= 0L && (off + need) <= clen) {
             return null
@@ -3143,17 +3143,17 @@ fun xalXao1Finish(st: List<Any?>, sawEnd: Boolean): Any? {
     val btbl = reverse(st[27])
     val ute = st[28]
     val defErr = (objId != null &&
-        run {
+        (run {
             val cmap = if (exps == null && btbl == null) emptyMap() else xalBuildCdataOffMap(cdefs, emptyMap())
-            (xalCheckDefsBounds(tdefs, tb.size, null, "TEXT_DEF", objId) != null ||
-                xalCheckDefsBounds(gdefs, gb.size, true, "GDATA_DEF", objId) != null ||
-                xalCheckDefsBounds(mdefs, mb.size, true, "MDATA_DEF", objId) != null ||
-                xalCheckDefsBounds(cdefs, cb.size, true, "CDATA_DEF", objId) != null ||
-                xalCheckExportsBounds(exps, cmap, cb.size, objId) != null ||
-                xalCheckBtblBounds(btbl, cmap, cb.size, objId) != null ||
-                xalCheckRelsBounds(trels, tb.size, isA64, null, objId) != null ||
-                xalCheckRelsBounds(crels, cb.size, isA64, true, objId) != null)
-        } != null)
+            ((xalCheckDefsBounds(tdefs, tb.size, null, "TEXT_DEF", objId)) != null ||
+                (xalCheckDefsBounds(gdefs, gb.size, true, "GDATA_DEF", objId)) != null ||
+                (xalCheckDefsBounds(mdefs, mb.size, true, "MDATA_DEF", objId)) != null ||
+                (xalCheckDefsBounds(cdefs, cb.size, true, "CDATA_DEF", objId)) != null ||
+                (xalCheckExportsBounds(exps, cmap, cb.size, objId)) != null ||
+                (xalCheckBtblBounds(btbl, cmap, cb.size, objId)) != null ||
+                (xalCheckRelsBounds(trels, tb.size, isA64, null, objId)) != null ||
+                (xalCheckRelsBounds(crels, cb.size, isA64, true, objId)) != null)
+        }) != null)
     when {
         objId == null -> {
             return Pair(null, "Missing XAO1 header")
@@ -3876,7 +3876,7 @@ private fun xalMachoWriteMetaCache(path: String, mkey: String, meta: Pair<XalStr
     val csum = xalSha256Hex("ALNMM1-SUM\n" + mkey + "\n" + payload)
     val body = "ALNMM1\n" + csum + "\n" + payload
     val tmp = path + ".tmp." + sysTimeNs().toString()
-    val wr = xaTry({ (bytesWriteFile(body, tmp, 384L) != null && sysRename(tmp, path) != null) })
+    val wr = xaTry({ ((bytesWriteFile(body, tmp, 384L)) != null && (sysRename(tmp, path)) != null) })
     if (wr[0] == "ok" && wr[1] != null) {
         return null
     } else {
@@ -3912,7 +3912,7 @@ private fun xalMachoLoadMetasLoop(idx: Long, n: Long, fvec: List<Any?>, srcMap: 
             )
         } else {
             val cached = if (srcMap != null) srcMap[idx] else null
-            val src = (cached != null || xalReadMatchingSource(fpath, fhash) != null || readFile(fpath) != null)
+            val src = (cached != null || (xalReadMatchingSource(fpath, fhash)) != null || readFile(fpath) != null)
             val meta = xalMachoFileMeta(src)
             xalMachoWriteMetaCache(mpath, mkey, meta)
             return xalMachoLoadMetasLoop(
@@ -4177,13 +4177,13 @@ private fun xalMachoStageSrcs(idxs: List<Long>, fvec: List<Any?>, srcMap: Any?, 
         val p = fs[1]
         val fhash = fs[4]
         val cached = if (srcMap != null) srcMap[midx] else null
-        val src = (cached != null || xalReadMatchingSource(p, fhash) != null)
+        val src = (cached != null || (xalReadMatchingSource(p, fhash)) != null)
         if (!stringp(src)) {
             return Pair(reverse(acc), "Source changed or unreadable during Mach-O staging: " + p)
         } else {
             val stem = xalSafeStem(xalStripExt(xalPathBasename(p)), "mod")
             val sp = xalPathJoin(stageDir, "u" + outI.toString() + "_" + stem + ".aln")
-            if (bytesWriteFile(src, sp, 384L) != null) {
+            if ((bytesWriteFile(src, sp, 384L)) != null) {
                 return xalMachoStageSrcs(idxs.second, fvec, srcMap, stageDir, outI + 1L, Pair(sp, acc))
             } else {
                 return Pair(reverse(acc), "Cannot write staged Mach-O source snapshot: " + sp)
@@ -4274,9 +4274,9 @@ private fun xalMachoEnsureObj(topoIdxs: List<Long>, fvec: List<Any?>, orderedHas
                             val tmpSha = shaPath + ".tmp." + tmpTag
                             val chOk = (sysExec(listOf("/bin/chmod", "0600", tmpObj), "")).first == 0L
                             val pubOk = (chOk != null &&
-                                bytesWriteFile(dig, tmpSha, 384L) != null &&
-                                sysRename(tmpObj, objPath) != null &&
-                                sysRename(tmpSha, shaPath) != null)
+                                (bytesWriteFile(dig, tmpSha, 384L)) != null &&
+                                (sysRename(tmpObj, objPath)) != null &&
+                                (sysRename(tmpSha, shaPath)) != null)
                             if (pubOk != null) {
                                 return listOf(objPath, bs, null, null)
                             } else {
@@ -4315,10 +4315,10 @@ private fun xalMachoPlanSafeErr(planP: String, cacheDir: String, keyPath: Any?, 
         xalLstatSymlinkP(planP) != null -> {
             return "Refusing symlinked " + lbl + " output: " + planP
         }
-        run {
+        (run {
             val st = xalLstatOrErr(planP)
-            (pairp(st) && nth(3L, st) != null)
-        } != null -> {
+            (pairp(st) && (nth(3L, st)) != null)
+        }) != null -> {
             return lbl + " output is a directory: " + planP
         }
         else -> {
@@ -4391,10 +4391,10 @@ private fun xalMachoPublishPair(outPath: String, arBytes: String, planP: String,
                 !(wPl[0] == "ok" && wPl[1] != null) -> {
                     "Cannot write " + lbl + ": " + planP
                 }
-                !(sysRename(arTmp, arDst) != null) -> {
+                !((sysRename(arTmp, arDst)) != null) -> {
                     "Cannot publish archive: " + outPath
                 }
-                !(sysRename(plTmp, plDst) != null) -> {
+                !((sysRename(plTmp, plDst)) != null) -> {
                     "Cannot publish " + lbl + ": " + planP
                 }
                 else -> {
@@ -4471,10 +4471,10 @@ private fun xalDarwinFinishDsym(dsymutil: String, stagedExe: String, stagedDsym:
         xalLstatSymlinkP(outDst) != null -> {
             return "Refusing symlinked Darwin output: " + outDst
         }
-        run {
+        (run {
             val ost = xalLstatOrErr(outDst)
-            (pairp(ost) && nth(3L, ost) != null)
-        } != null -> {
+            (pairp(ost) && (nth(3L, ost)) != null)
+        }) != null -> {
             return "Darwin output is a directory: " + outDst
         }
         xalLstatSymlinkP(dsymDst) != null -> {
@@ -4485,10 +4485,10 @@ private fun xalDarwinFinishDsym(dsymutil: String, stagedExe: String, stagedDsym:
                 xalRmTempDir(dsymDst)
             }
             when {
-                !(sysRename(stagedDsym, dsymDst) != null) -> {
+                !((sysRename(stagedDsym, dsymDst)) != null) -> {
                     return "Cannot publish dSYM bundle: " + dsymDst
                 }
-                !(sysRename(stagedExe, outDst) != null) -> {
+                !((sysRename(stagedExe, outDst)) != null) -> {
                     xalRmTempDir(dsymDst)
                     return "Cannot publish Darwin executable: " + outDst
                 }
@@ -4608,7 +4608,7 @@ private fun xalDarwinLinkPlain(outPath: String, objPath: String, stageInfo: Any?
                         xalLstatSymlinkP(outDst) != null -> {
                             "Refusing symlinked Darwin output: " + outDst
                         }
-                        !(sysRename(stagedExe, outDst) != null) -> {
+                        !((sysRename(stagedExe, outDst)) != null) -> {
                             "Cannot publish Darwin executable: " + outDst
                         }
                         else -> {

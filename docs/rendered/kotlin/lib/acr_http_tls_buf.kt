@@ -81,7 +81,7 @@ object AcrHttpTlsBuf {
                 null
             }
         }
-        check(pair(Tls.tlsconnection, str) != null) { "ensures contract failed" }
+        check((pair(Tls.tlsconnection, str)) != null) { "ensures contract failed" }
         return result
     }
 

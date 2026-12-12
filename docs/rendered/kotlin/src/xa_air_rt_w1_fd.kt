@@ -23,7 +23,8 @@ fun xaAirRtW1fData(): Any? {
 }
 
 // Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+// When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 fun xaAirRtW1fOpenFlagsRoutine(): Any? {
     return listOf(
         "routine",
@@ -65,6 +66,16 @@ fun xaAirRtW1fOpenFlagsRoutine(): Any? {
                 )
             ),
             listOf(
+                "if",
+                listOf("!=", listOf("and", "af", 128L), 0L),
+                listOf("set!", "kf", listOf("or", "kf", 2048L))
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("and", "af", 384L), 0L),
+                listOf("set!", "kf", listOf("or", "kf", 256L))
+            ),
+            listOf(
                 "ret",
                 listOf("or", "kf", listOf("if", listOf("==", listOf("arch-id"), 0L), 524288L, 524288L))
             )
@@ -73,6 +84,7 @@ fun xaAirRtW1fOpenFlagsRoutine(): Any? {
 }
 
 // Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+// When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 fun xaAirRtW1fFdOpenRoutine(): Any? {
     return listOf(
         "routine",
@@ -109,6 +121,27 @@ fun xaAirRtW1fFdOpenRoutine(): Any? {
                 "while",
                 listOf("==", "rc", -4L),
                 listOf("set!", "rc", listOf("sys", "openat", -100L, "cpath", "kf", "am"))
+            ),
+            listOf(
+                "if",
+                listOf("and", listOf(">=", "rc", 0L), listOf("!=", listOf("and", "af", 256L), 0L)),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("st", "ptr", listOf("alloca", 48L)),
+                        listOf("src", "i64", listOf("call", "rt_w1s_stat_fd", "rc", "st")),
+                        listOf(
+                            "fmode",
+                            "i64",
+                            listOf("if", listOf("<", "src", 0L), 0L, listOf("load", "i64", "st", 0L))
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("or", listOf("<", "src", 0L), listOf("!=", listOf("and", "fmode", 61440L), 32768L)),
+                        listOf("progn", listOf("sys-void", "close", "rc"), listOf("set!", "rc", -22L))
+                    )
+                )
             ),
             listOf("ret", listOf("fix-word", listOf("shl", "rc", 3L)))
         )

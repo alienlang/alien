@@ -13,7 +13,7 @@ fun xaoCompilePatArgs(args: Any?, vars: Any?, acc: Any?): Any? {
 // Compile an S-expression rewrite pattern into tagged pvar, plit, and papp nodes.
 fun xaoCompilePat(sexp: Any?, vars: Any?): Any? {
     when {
-        (symbolp(sexp) && member(sexp, vars) != null) -> {
+        (symbolp(sexp) && (member(sexp, vars)) != null) -> {
             return Pair("pvar", sexp)
         }
         !pairp(sexp) -> {
@@ -93,7 +93,7 @@ fun <A> xaoAllInListP(need: List<A>, have: List<A>): Boolean {
         need == null -> {
             return true
         }
-        member(need.first, have) != null -> {
+        (member(need.first, have)) != null -> {
             return xaoAllInListP(need.second, have)
         }
         else -> {
@@ -230,7 +230,7 @@ fun xaoBuildLawMap(laws: List<List<Any?>>): XaoLawMap {
 
 // Parse and structurally validate one custom (law ...) or (bidi-law ...) S-expression.
 fun xaoParseLawForm(form: Any?): Any? {
-    if (!(pairp(form) && xaoListLenEq(form, 5L) != null)) {
+    if (!(pairp(form) && (xaoListLenEq(form, 5L)) != null)) {
         return Pair(null, "invalid law form (expected 5 elements): " + formatSexp(form))
     } else {
         val hd = nth(0L, form)
@@ -1100,7 +1100,7 @@ fun xaoIntExprListP(args: Any?, shadow: Any?, intVars: Any?): Any? {
         args == null -> {
             return true
         }
-        xaoIntResultP(args.first, shadow, intVars) != null -> {
+        (xaoIntResultP(args.first, shadow, intVars)) != null -> {
             return xaoIntExprListP(args.second, shadow, intVars)
         }
         else -> {
@@ -1133,7 +1133,7 @@ fun xaoIntResultP(expr: Any?, shadow: Any?, intVars: Any?): Any? {
                 }
                 (op == "+" || op == "-" || op == "*") -> {
                     return ((alen == 2L || (op == "-" && alen == 1L)) &&
-                        xaoIntExprListP(expr.second, shadow, intVars) != null)
+                        (xaoIntExprListP(expr.second, shadow, intVars)) != null)
                 }
                 else -> {
                     return null
@@ -1174,7 +1174,7 @@ fun xaoTotalFixListP(args: Any?, shadow: Any?, intVars: Any?): Any? {
         args == null -> {
             return true
         }
-        xaoTotalFixP(args.first, shadow, intVars) != null -> {
+        (xaoTotalFixP(args.first, shadow, intVars)) != null -> {
             return xaoTotalFixListP(args.second, shadow, intVars)
         }
         else -> {
@@ -1199,7 +1199,8 @@ fun xaoTotalFixP(expr: Any?, shadow: Any?, intVars: Any?): Any? {
                 return null
             } else {
                 val alen = xaoProperListLen(args)
-                return ((alen == 2L || (op == "fx-" && alen == 1L)) && xaoTotalFixListP(args, shadow, intVars) != null)
+                return ((alen == 2L || (op == "fx-" && alen == 1L)) &&
+                    (xaoTotalFixListP(args, shadow, intVars)) != null)
             }
         }
         else -> {
@@ -1214,7 +1215,7 @@ fun xaoTotalIntListP(args: Any?, shadow: Any?, intVars: Any?): Any? {
         args == null -> {
             return true
         }
-        xaoTotalIntP(args.first, shadow, intVars) != null -> {
+        (xaoTotalIntP(args.first, shadow, intVars)) != null -> {
             return xaoTotalIntListP(args.second, shadow, intVars)
         }
         else -> {
@@ -1241,11 +1242,12 @@ fun xaoTotalIntP(expr: Any?, shadow: Any?, intVars: Any?): Any? {
                 }
                 (op == "+" || op == "-" || op == "*") -> {
                     val alen = xaoProperListLen(args)
-                    return ((alen == 2L || (op == "-" && alen == 1L)) && xaoTotalIntListP(args, shadow, intVars) != null)
+                    return ((alen == 2L || (op == "-" && alen == 1L)) && (xaoTotalIntListP(args, shadow, intVars)) != null)
                 }
                 xaoFixOpP(op) != null -> {
                     val alen = xaoProperListLen(args)
-                    return ((alen == 2L || (op == "fx-" && alen == 1L)) && xaoTotalFixListP(args, shadow, intVars) != null)
+                    return ((alen == 2L || (op == "fx-" && alen == 1L)) &&
+                        (xaoTotalFixListP(args, shadow, intVars)) != null)
                 }
                 else -> {
                     return null
@@ -1271,7 +1273,7 @@ fun xaoListResultP(expr: Any?, shadow: Any?, intVars: Any?): Any? {
             val op = expr.first
             when {
                 op == "quote" -> {
-                    return (xaoListLenEq(expr, 2L) != null && xaoProperListP(cadr(expr)) != null)
+                    return ((xaoListLenEq(expr, 2L)) != null && xaoProperListP(cadr(expr)) != null)
                 }
                 shadow.containsKey(op) -> {
                     return null
@@ -1283,8 +1285,8 @@ fun xaoListResultP(expr: Any?, shadow: Any?, intVars: Any?): Any? {
                     return xaoListLenEq(expr.second, 1L)
                 }
                 op == "cons" -> {
-                    return (xaoListLenEq(expr.second, 2L) != null &&
-                        xaoListResultP(nth(2L, expr), shadow, intVars) != null)
+                    return ((xaoListLenEq(expr.second, 2L)) != null &&
+                        (xaoListResultP(nth(2L, expr), shadow, intVars)) != null)
                 }
                 op == "append" -> {
                     val args = expr.second
@@ -1410,7 +1412,7 @@ fun xaoTotalExprListCtxP(args: Any?, shadow: Any?, intVars: Any?, tctx: Any?): A
         args == null -> {
             return true
         }
-        xaoTotalExprCtxP(args.first, shadow, intVars, tctx) != null -> {
+        (xaoTotalExprCtxP(args.first, shadow, intVars, tctx)) != null -> {
             return xaoTotalExprListCtxP(args.second, shadow, intVars, tctx)
         }
         else -> {
@@ -1442,7 +1444,7 @@ fun xaoTotalExprCtxP(expr: Any?, shadow: Any?, intVars: Any?, tctx: Any?): Any? 
                 }
                 op == "if" -> {
                     val alen = xaoProperListLen(args)
-                    return ((alen == 2L || alen == 3L) && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != null)
+                    return ((alen == 2L || alen == 3L) && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != null)
                 }
                 (op == "and" || op == "or" || op == "progn") -> {
                     return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
@@ -1454,28 +1456,29 @@ fun xaoTotalExprCtxP(expr: Any?, shadow: Any?, intVars: Any?, tctx: Any?): Any? 
                     val alen = xaoProperListLen(args)
                     when {
                         xaoTotalPred1OpP(op) != null -> {
-                            return (alen == 1L && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != null)
+                            return (alen == 1L && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != null)
                         }
                         (op == "eq" || op == "equal" || op == "cons" || op == "append") -> {
-                            return (alen == 2L && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != null)
+                            return (alen == 2L && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != null)
                         }
                         op == "reverse" -> {
-                            return (alen == 1L && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != null)
+                            return (alen == 1L && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != null)
                         }
                         (op == "list" || op == "vec") -> {
                             return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
                         }
                         (op == "+" || op == "-" || op == "*") -> {
-                            return ((alen == 2L || (op == "-" && alen == 1L)) && xaoTotalIntListP(args, shadow, intVars) != null)
+                            return ((alen == 2L || (op == "-" && alen == 1L)) && (xaoTotalIntListP(args, shadow, intVars)) != null)
                         }
                         xaoTotalCmpIntOpP(op) != null -> {
-                            return (alen == 2L && xaoTotalIntListP(args, shadow, intVars) != null)
+                            return (alen == 2L && (xaoTotalIntListP(args, shadow, intVars)) != null)
                         }
                         xaoFixOpP(op) != null -> {
-                            return ((alen == 2L || (op == "fx-" && alen == 1L)) && xaoTotalFixListP(args, shadow, intVars) != null)
+                            return ((alen == 2L || (op == "fx-" && alen == 1L)) &&
+                                (xaoTotalFixListP(args, shadow, intVars)) != null)
                         }
                         xaoTotalCmpFixOpP(op) != null -> {
-                            return (alen == 2L && xaoTotalFixListP(args, shadow, intVars) != null)
+                            return (alen == 2L && (xaoTotalFixListP(args, shadow, intVars)) != null)
                         }
                         else -> {
                             return null
@@ -1530,7 +1533,7 @@ fun xaoPatUsesShadowListP(pats: Any?, shadow: Any?): Any? {
         pats == null -> {
             return null
         }
-        xaoPatUsesShadowP(pats.first, shadow) != null -> {
+        (xaoPatUsesShadowP(pats.first, shadow)) != null -> {
             return true
         }
         else -> {
@@ -1547,7 +1550,7 @@ fun xaoPatUsesShadowP(pat: Any?, shadow: Any?): Any? {
         val tag = pat.first
         when {
             tag == "papp" -> {
-                return (shadow.containsKey(nth(1L, pat)) || xaoPatUsesShadowListP(nth(2L, pat), shadow) != null)
+                return (shadow.containsKey(nth(1L, pat)) || (xaoPatUsesShadowListP(nth(2L, pat), shadow)) != null)
             }
             tag == "plit" -> {
                 val v = pat.second
@@ -1580,7 +1583,7 @@ fun xaoCheckEnvPureCtx(pvars: Any?, env: Any?, impureFns: Any?, shadow: Any?, tc
             !env.containsKey(v) -> {
                 return null
             }
-            xaoPureExprShCtxP(env[v], shadow, impureFns, tctx) != null -> {
+            (xaoPureExprShCtxP(env[v], shadow, impureFns, tctx)) != null -> {
                 return xaoCheckEnvPureCtx(pvars.second, env, impureFns, shadow, tctx)
             }
             else -> {
@@ -1607,7 +1610,7 @@ fun xaoCheckEnvReqsCtx(reqs: Any?, env: Any?, shadow: Any?, intVars: Any?, tctx:
             !env.containsKey(v) -> {
                 return null
             }
-            xaoExprSatisfiesReqCtxP(env[v], kind, shadow, intVars, tctx) != null -> {
+            (xaoExprSatisfiesReqCtxP(env[v], kind, shadow, intVars, tctx)) != null -> {
                 return xaoCheckEnvReqsCtx(reqs.second, env, shadow, intVars, tctx)
             }
             else -> {
@@ -1676,7 +1679,7 @@ fun xaoBranchClass(e: Any?, shadow: Any?, intVars: XaoSymAnyMap): Any? {
             return null
         }
         e.first == "quote" -> {
-            if (xaoListLenEq(e, 2L) != null && symbolp(cadr(e)) && cadr(e) != null) {
+            if ((xaoListLenEq(e, 2L)) != null && symbolp(cadr(e)) && cadr(e) != null) {
                 return "sym"
             } else {
                 return null
@@ -1686,14 +1689,14 @@ fun xaoBranchClass(e: Any?, shadow: Any?, intVars: XaoSymAnyMap): Any? {
             return null
         }
         xaoFixOpP(e.first) != null -> {
-            if (xaoListLenEq(e, 3L) != null || (e.first == "fx-" && xaoListLenEq(e, 2L) != null)) {
+            if ((xaoListLenEq(e, 3L)) != null || (e.first == "fx-" && (xaoListLenEq(e, 2L)) != null)) {
                 return "i64"
             } else {
                 return null
             }
         }
         xaoIntRet1OpP(e.first) != null -> {
-            if (xaoListLenEq(e, 2L) != null) {
+            if ((xaoListLenEq(e, 2L)) != null) {
                 return "i64"
             } else {
                 return null
@@ -1735,7 +1738,7 @@ fun xaoIfDropOkP(kept: Any?, dropped: Any?, shadow: Any?, intVars: XaoSymAnyMap)
 fun xaoRootNarrowOkP(rname: Any?, env: Any?, res: Any?, shadow: Any?, intVars: XaoSymAnyMap, k: Any?): Boolean {
     return (k != null &&
         xaoBranchClass(res, shadow, intVars) == k &&
-        run {
+        (run {
             when {
                 rname == "car-cons" -> {
                     (env.containsKey("b") && xaoTrivialTermP(env["b"], shadow, intVars))
@@ -1747,7 +1750,7 @@ fun xaoRootNarrowOkP(rname: Any?, env: Any?, res: Any?, shadow: Any?, intVars: X
                     true
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Return true if a built-in rewrite law is an i64/integer-specific algebraic rule.
@@ -2118,7 +2121,7 @@ private fun xaoTypeTaintKind(ty: Any?, al: Any?, visiting: Any?, depth: Long): A
                     return null
                 }
                 hs == "?" -> {
-                    if (xaoListLenEq(args, 1L) != null &&
+                    if ((xaoListLenEq(args, 1L)) != null &&
                         (xaoTypeTaintKind(args.first, al1, visiting, depth + 1L)) == null) {
                         return null
                     } else {
@@ -2198,7 +2201,7 @@ private fun xaoExprStaticType(e: Any?, shadow: Any?, iv: XaoSymAnyMap, aliases: 
                 }
             }
         }
-        (xaoFixResultP(e, shadow, iv) != null && !(xaoExprHasNonfixTypedP(e, iv))) -> {
+        ((xaoFixResultP(e, shadow, iv)) != null && !(xaoExprHasNonfixTypedP(e, iv))) -> {
             return Pair("i64", aliases)
         }
         else -> {
@@ -2445,7 +2448,7 @@ private fun xaoPatWalk(pat: Any?, expTy: Any?, expAl: Any?, isTop: Boolean, scru
                     return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc)
                 }
                 hn == "cons" -> {
-                    if (!(xaoListLenEq(args, 2L) != null)) {
+                    if (!((xaoListLenEq(args, 2L)) != null)) {
                         return xaoPatTaintAllList(args, acc)
                     } else {
                         return xaoPatWalkHomog(args, null, null, ctors, aliases, acc)
@@ -2614,7 +2617,7 @@ private fun xaoExprHasKindCtxLoop(stk: List<Any?>, shadow: Any?, tctx: Any?, num
                     ((hd == "let" || hd == "par-let") &&
                         xaoProperListLen(e) >= 3L &&
                         xaoProperListP(cadr(e)) != null &&
-                        xaoValidLetBindsWithP(cadr(e), null, tctx) != null) -> {
+                        (xaoValidLetBindsWithP(cadr(e), null, tctx)) != null) -> {
                         val bnds = cadr(e)
                         val body = cddr(e)
                         val muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null))
@@ -2628,7 +2631,7 @@ private fun xaoExprHasKindCtxLoop(stk: List<Any?>, shadow: Any?, tctx: Any?, num
                     (hd == "let*" &&
                         xaoProperListLen(e) >= 3L &&
                         xaoProperListP(cadr(e)) != null &&
-                        xaoValidLetBindsWithP(cadr(e), null, tctx) != null) -> {
+                        (xaoValidLetBindsWithP(cadr(e), null, tctx)) != null) -> {
                         val bnds = cadr(e)
                         val body = cddr(e)
                         val muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null))
@@ -2700,7 +2703,7 @@ fun xaoExprTaintKindCtx(e: Any?, shadow: Any?, intVars: XaoSymAnyMap, tctx: Any?
             return null
         }
         (!(xaoExprHasNumTypedCtxP(e, shadow, intVars, tctx)) &&
-            xaoIntResultP(e, shadow, intVars) != null) -> {
+            (xaoIntResultP(e, shadow, intVars)) != null) -> {
             return "exact-int"
         }
         else -> {
@@ -2901,7 +2904,7 @@ fun xaoBindMvValuesLoop(vars: Any?, vals: Any?, shadow: Any?, evalIv: Any?, targ
                     !(hasVal != null) -> {
                         (targetIv + (ps to "non-int"))
                     }
-                    (symbolp(vals.first) && xaoIvkNonIntP(evalIv.getOrDefault(vals.first, null)) != null) -> {
+                    (symbolp(vals.first) && (xaoIvkNonIntP(evalIv.getOrDefault(vals.first, null))) != null) -> {
                         (targetIv + (ps to evalIv[vals.first]))
                     }
                     xaoExprMayBeNonIntCtxP(vals.first, shadow, evalIv, tctx) -> {
@@ -3004,14 +3007,14 @@ fun xaoExprMayBeNonIntLoopCtx(stk: Any?, tctx: Any?): Boolean {
                 val hd = e.first
                 val args = e.second
                 when {
-                    xaoIntResultP(e, sh, iv) != null -> {
+                    (xaoIntResultP(e, sh, iv)) != null -> {
                         return xaoExprMayBeNonIntLoopCtx(rem, tctx)
                     }
                     sh.containsKey(hd) -> {
                         return true
                     }
                     hd == "if" -> {
-                        if (xaoListLenEq(args, 3L) != null) {
+                        if ((xaoListLenEq(args, 3L)) != null) {
                             return xaoExprMayBeNonIntLoopCtx(
                                 Pair(listOf(cadr(args), sh, iv), Pair(listOf(nth(2L, args), sh, iv), rem)),
                                 tctx
@@ -3037,7 +3040,7 @@ fun xaoExprMayBeNonIntLoopCtx(stk: Any?, tctx: Any?): Boolean {
                     ((hd == "let" || hd == "par-let") &&
                         xaoProperListLen(e) >= 3L &&
                         xaoProperListP(cadr(e)) != null &&
-                        xaoValidLetBindsWithP(cadr(e), null, tctx) != null) -> {
+                        (xaoValidLetBindsWithP(cadr(e), null, tctx)) != null) -> {
                         val bnds = cadr(e)
                         val body = cddr(e)
                         val muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null))
@@ -3049,7 +3052,7 @@ fun xaoExprMayBeNonIntLoopCtx(stk: Any?, tctx: Any?): Boolean {
                     (hd == "let*" &&
                         xaoProperListLen(e) >= 3L &&
                         xaoProperListP(cadr(e)) != null &&
-                        xaoValidLetBindsWithP(cadr(e), null, tctx) != null) -> {
+                        (xaoValidLetBindsWithP(cadr(e), null, tctx)) != null) -> {
                         val bnds = cadr(e)
                         val body = cddr(e)
                         val muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null))
@@ -3060,7 +3063,7 @@ fun xaoExprMayBeNonIntLoopCtx(stk: Any?, tctx: Any?): Boolean {
                     ((hd == "bind" || hd == "mv-let") &&
                         xaoProperListLen(e) >= 4L &&
                         xaoProperListP(cadr(e)) != null &&
-                        xaoValidTypedBindersWithP(cadr(e), tctx) != null) -> {
+                        (xaoValidTypedBindersWithP(cadr(e), tctx)) != null) -> {
                         val vars = cadr(e)
                         val rhs = nth(2L, e)
                         val body = cddr(e).second
@@ -3203,7 +3206,7 @@ fun xaoVerifyRootStepKCtx(subFrom: Any?, subTo: Any?, ruleName: Any?, dir: Any?,
         ruleName == "const-fold" -> {
             if (dir == "fwd" &&
                 pairp(subFrom) &&
-                xaoListLenEq(subFrom, 3L) != null &&
+                (xaoListLenEq(subFrom, 3L)) != null &&
                 symbolp(subFrom.first) &&
                 !shadow.containsKey(subFrom.first)) {
                 val ev0 = xaoEvalConstFold(nth(0L, subFrom), nth(1L, subFrom), nth(2L, subFrom))
@@ -3219,8 +3222,8 @@ fun xaoVerifyRootStepKCtx(subFrom: Any?, subTo: Any?, ruleName: Any?, dir: Any?,
         else -> {
             val law = lawMap[ruleName]
             when {
-                (xaoPatUsesShadowP(xaoLawLhs(law), shadow) != null ||
-                    xaoPatUsesShadowP(xaoLawRhs(law), shadow) != null) -> {
+                ((xaoPatUsesShadowP(xaoLawLhs(law), shadow)) != null ||
+                    (xaoPatUsesShadowP(xaoLawRhs(law), shadow)) != null) -> {
                     return null
                 }
                 dir == "fwd" -> {
@@ -3229,8 +3232,8 @@ fun xaoVerifyRootStepKCtx(subFrom: Any?, subTo: Any?, ruleName: Any?, dir: Any?,
                         return null
                     } else {
                         val env = m.second
-                        if (!(xaoCheckEnvPureCtx(xaoLawFwdPure(law), env, impureFns, shadow, tctx) != null &&
-                            xaoCheckEnvReqsCtx(xaoLawFwdReqs(law), env, shadow, intVars, tctx) != null &&
+                        if (!((xaoCheckEnvPureCtx(xaoLawFwdPure(law), env, impureFns, shadow, tctx)) != null &&
+                            (xaoCheckEnvReqsCtx(xaoLawFwdReqs(law), env, shadow, intVars, tctx)) != null &&
                             xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx))) {
                             return null
                         } else {
@@ -3245,8 +3248,8 @@ fun xaoVerifyRootStepKCtx(subFrom: Any?, subTo: Any?, ruleName: Any?, dir: Any?,
                         return null
                     } else {
                         val env = m.second
-                        if (!(xaoCheckEnvPureCtx(xaoLawBwdPure(law), env, impureFns, shadow, tctx) != null &&
-                            xaoCheckEnvReqsCtx(xaoLawBwdReqs(law), env, shadow, intVars, tctx) != null &&
+                        if (!((xaoCheckEnvPureCtx(xaoLawBwdPure(law), env, impureFns, shadow, tctx)) != null &&
+                            (xaoCheckEnvReqsCtx(xaoLawBwdReqs(law), env, shadow, intVars, tctx)) != null &&
                             xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx))) {
                             return null
                         } else {
@@ -3315,8 +3318,8 @@ fun xaoFindSingleBindDiff(b1: Any?, b2: Any?, found: Any?): Any? {
             when {
                 !(pairp(p1) &&
                     pairp(p2) &&
-                    xaoListLenEq(p1, 2L) != null &&
-                    xaoListLenEq(p2, 2L) != null &&
+                    (xaoListLenEq(p1, 2L)) != null &&
+                    (xaoListLenEq(p2, 2L)) != null &&
                     p1.first == p2.first) -> {
                     return null
                 }
@@ -3342,7 +3345,7 @@ fun xaoBindUpdateIntvarsIntoCtx(b: Any?, shadow: Any?, evalIv: Any?, targetIv: A
     if (vs == null) {
         return targetIv
     } else {
-        val hasRhs = (pairp(b) && xaoListLenEq(b, 2L) != null)
+        val hasRhs = (pairp(b) && (xaoListLenEq(b, 2L)) != null)
         val bt = xaoBindVarType(b)
         val al = xaoTctxCallerAliases(tctx)
         val dk = xaoDeclaredTypeKindAl(bt, al)
@@ -3352,7 +3355,9 @@ fun xaoBindUpdateIntvarsIntoCtx(b: Any?, shadow: Any?, evalIv: Any?, targetIv: A
                 return (targetIv + (vs to dk))
             }
             xaoNonIntTypeP(bt) != null -> {
-                if (hasRhs != null && xaoListTypeP(bt) != null && xaoListResultP(cadr(b), shadow, evalIv) != null) {
+                if (hasRhs != null &&
+                    xaoListTypeP(bt) != null &&
+                    (xaoListResultP(cadr(b), shadow, evalIv)) != null) {
                     return (targetIv + (vs to xaoMkListIv(bt, al)))
                 } else {
                     return (targetIv + (vs to xaoMkNonIntIv(bt, al)))
@@ -3361,14 +3366,14 @@ fun xaoBindUpdateIntvarsIntoCtx(b: Any?, shadow: Any?, evalIv: Any?, targetIv: A
             tk != null -> {
                 return (targetIv + (vs to tk))
             }
-            (hasRhs != null && xaoFixResultP(cadr(b), shadow, evalIv) != null) -> {
+            (hasRhs != null && (xaoFixResultP(cadr(b), shadow, evalIv)) != null) -> {
                 return (targetIv + (vs to "fix"))
             }
-            (hasRhs != null && xaoIntResultP(cadr(b), shadow, evalIv) != null) -> {
+            (hasRhs != null && (xaoIntResultP(cadr(b), shadow, evalIv)) != null) -> {
                 return (targetIv + (vs to "int"))
             }
-            (hasRhs != null && xaoListResultP(cadr(b), shadow, evalIv) != null) -> {
-                if (symbolp(cadr(b)) && xaoIvkListP(evalIv.getOrDefault(cadr(b), null)) != null) {
+            (hasRhs != null && (xaoListResultP(cadr(b), shadow, evalIv)) != null) -> {
+                if (symbolp(cadr(b)) && (xaoIvkListP(evalIv.getOrDefault(cadr(b), null))) != null) {
                     return (targetIv + (vs to evalIv[cadr(b)]))
                 } else {
                     return (targetIv + (vs to "list"))
@@ -3376,7 +3381,7 @@ fun xaoBindUpdateIntvarsIntoCtx(b: Any?, shadow: Any?, evalIv: Any?, targetIv: A
             }
             (hasRhs != null &&
                 symbolp(cadr(b)) &&
-                xaoIvkNonIntP(evalIv.getOrDefault(cadr(b), null)) != null) -> {
+                (xaoIvkNonIntP(evalIv.getOrDefault(cadr(b), null))) != null) -> {
                 return (targetIv + (vs to evalIv[cadr(b)]))
             }
             (hasRhs != null && xaoExprMayBeNonIntCtxP(cadr(b), shadow, evalIv, tctx)) -> {
@@ -3493,8 +3498,8 @@ fun xaoFindSingleBindDiffIv(b1: Any?, b2: Any?, iv: Any?, found: Any?): Any? {
             when {
                 !(pairp(p1) &&
                     pairp(p2) &&
-                    xaoListLenEq(p1, 2L) != null &&
-                    xaoListLenEq(p2, 2L) != null &&
+                    (xaoListLenEq(p1, 2L)) != null &&
+                    (xaoListLenEq(p2, 2L)) != null &&
                     p1.first == p2.first) -> {
                     return null
                 }
@@ -3532,8 +3537,8 @@ fun xaoFindLetstarBindDiffCtx(b1: Any?, b2: Any?, shadow: Any?, iv: Any?, muts: 
             when {
                 !(pairp(p1) &&
                     pairp(p2) &&
-                    xaoListLenEq(p1, 2L) != null &&
-                    xaoListLenEq(p2, 2L) != null &&
+                    (xaoListLenEq(p1, 2L)) != null &&
+                    (xaoListLenEq(p2, 2L)) != null &&
                     p1.first == p2.first) -> {
                     return null
                 }
@@ -3603,7 +3608,7 @@ fun xaoVstepLet(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?,
     val body2 = cddr(to_2)
     when {
         b1 == b2 -> {
-            if (!(xaoProperListP(b1) != null && xaoValidLetBindsWithP(b1, null, tctx) != null)) {
+            if (!(xaoProperListP(b1) != null && (xaoValidLetBindsWithP(b1, null, tctx)) != null)) {
                 return null
             } else {
                 val muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, null))
@@ -3612,24 +3617,24 @@ fun xaoVstepLet(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?,
                 val biv = xaoIntvarsDelMutSyms(muts, biv0)
                 val d = xaoFindSingleDiffPrefix(body1, body2, biv, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, bsh, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
         }
         body1 == body2 -> {
-            if (!(xaoProperListP(b1) != null && xaoValidLetBindsWithP(b1, null, tctx) != null)) {
+            if (!(xaoProperListP(b1) != null && (xaoValidLetBindsWithP(b1, null, tctx)) != null)) {
                 return null
             } else {
                 val muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, null))
                 val iv0 = xaoIntvarsDelMutSyms(muts, intVars)
                 val d = xaoFindSingleBindDiffIv(b1, b2, iv0, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, shadow, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
         }
         else -> {
@@ -3647,7 +3652,7 @@ fun xaoVstepLetstar(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: A
     val body2 = cddr(to_2)
     when {
         b1 == b2 -> {
-            if (!(xaoProperListP(b1) != null && xaoValidLetBindsWithP(b1, null, tctx) != null)) {
+            if (!(xaoProperListP(b1) != null && (xaoValidLetBindsWithP(b1, null, tctx)) != null)) {
                 return null
             } else {
                 val muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, null))
@@ -3655,24 +3660,24 @@ fun xaoVstepLetstar(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: A
                 val (bsh, biv) = xaoLetstarFinalEnvsCtx(b1, shadow, iv0, muts, tctx)
                 val d = xaoFindSingleDiffPrefix(body1, body2, biv, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, bsh, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
         }
         body1 == body2 -> {
-            if (!(xaoProperListP(b1) != null && xaoValidLetBindsWithP(b1, null, tctx) != null)) {
+            if (!(xaoProperListP(b1) != null && (xaoValidLetBindsWithP(b1, null, tctx)) != null)) {
                 return null
             } else {
                 val muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, null))
                 val iv0 = xaoIntvarsDelMutSyms(muts, intVars)
                 val d = xaoFindLetstarBindDiffCtx(b1, b2, shadow, iv0, muts, null, tctx)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, rec[2], rec[3], tctx)
-                    } != null)
+                    }) != null)
             }
         }
         else -> {
@@ -3684,7 +3689,7 @@ fun xaoVstepLetstar(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: A
 // Congruence step under lambda: params and return prefix must match, and one body form differs under the
 // param-shadowed envs.
 fun xaoVstepLambda(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?, impureFns: Any?, shadow: Any?, intVars: Any?, tctx: Any?): Any? {
-    if (!(xaoProperListLen(from) >= 3L && xaoListLenEq(from, xaoProperListLen(to_2)) != null)) {
+    if (!(xaoProperListLen(from) >= 3L && (xaoListLenEq(from, xaoProperListLen(to_2))) != null)) {
         return null
     } else {
         val (ok1, ps1, rpre1, body1) = xaoSplitLambdaPartsWith(from, tctx)
@@ -3700,10 +3705,10 @@ fun xaoVstepLambda(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: An
             )
             val d = xaoFindSingleDiffPrefix(body1, body2, piv, null)
             return (d != null &&
-                run {
+                (run {
                     val rec = d.second
                     xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, psh, rec[2], tctx)
-                } != null)
+                }) != null)
         }
     }
 }
@@ -3712,10 +3717,10 @@ fun xaoVstepLambda(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: An
 // differs under the binder-shadowed envs.
 fun xaoVstepMvBind(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?, impureFns: Any?, shadow: Any?, intVars: Any?, tctx: Any?): Any? {
     if (!(xaoProperListLen(from) >= 4L &&
-        xaoListLenEq(from, xaoProperListLen(to_2)) != null &&
+        (xaoListLenEq(from, xaoProperListLen(to_2))) != null &&
         cadr(from) == cadr(to_2) &&
         xaoProperListP(cadr(from)) != null &&
-        xaoValidTypedBindersWithP(cadr(from), tctx) != null)) {
+        (xaoValidTypedBindersWithP(cadr(from), tctx)) != null)) {
         return null
     } else {
         val rhs1 = nth(2L, from)
@@ -3732,10 +3737,10 @@ fun xaoVstepMvBind(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: An
                 val biv = xaoBindUpdateMvIntvars(cadr(from), rhs1, shadow, intVars, iv0, tctx)
                 val d = xaoFindSingleDiffPrefix(body1, body2, biv, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, bsh, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
             else -> {
                 return null
@@ -3774,10 +3779,10 @@ fun xaoVstepCase(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?
                     val iv0 = xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, null), intVars)
                     val db = xaoFindSingleDiffPrefix(c1.second, c2.second, iv0, null)
                     return (db != null &&
-                        run {
+                        (run {
                             val rec = db.second
                             xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, shadow, rec[2], tctx)
-                        } != null)
+                        }) != null)
                 }
             }
         }
@@ -3841,10 +3846,10 @@ fun xaoVstepMatch(hd: Any?, from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, l
                                 val iv0 = xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(a1.second, null), intVars)
                                 val db = xaoFindSingleDiffPrefix(c1.second, c2.second, iv0, null)
                                 return (db != null &&
-                                    run {
+                                    (run {
                                         val rec = db.second
                                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, shadow, rec[2], tctx)
-                                    } != null)
+                                    }) != null)
                             }
                             else -> {
                                 return null
@@ -3853,10 +3858,10 @@ fun xaoVstepMatch(hd: Any?, from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, l
                     }
                     !(c1.first == c2.first) -> {
                         return (c1.second == c2.second &&
-                            run {
+                            (run {
                                 val iv0 = if (isM != null) xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, null), intVars) else intVars
                                 xaoT18VstepPat(c1.first, c2.first, ruleName, dir, lawMap, impureFns, shadow, iv0, tctx)
-                            } != null)
+                            }) != null)
                     }
                     else -> {
                         val pvars = xaoCollectMatchPatVars(c1.first, null)
@@ -3868,10 +3873,10 @@ fun xaoVstepMatch(hd: Any?, from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, l
                         val db = xaoFindSingleDiffPrefix(c1.second, c2.second, civ, null)
                         return (db != null &&
                             !(symbolp(db.second[0].first) && stringDowncase(db.second[0].first.toString()) == ":when") &&
-                            run {
+                            (run {
                                 val rec = db.second
                                 xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, csh, rec[2], tctx)
-                            } != null)
+                            }) != null)
                     }
                 }
             }
@@ -3897,7 +3902,7 @@ fun xaoVstepCond(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?
             pairp(c2) &&
             xaoProperListP(c1) != null &&
             xaoProperListP(c2) != null &&
-            xaoListLenEq(c1, xaoProperListLen(c2)) != null)) {
+            (xaoListLenEq(c1, xaoProperListLen(c2))) != null)) {
             return null
         } else {
             val dc = xaoFindSingleDiffPrefix(c1, c2, iv0, null)
@@ -3931,7 +3936,7 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
         from == to_2 -> {
             return null
         }
-        xaoVerifyRootStepKCtx(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, null, tctx) != null -> {
+        (xaoVerifyRootStepKCtx(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, null, tctx)) != null -> {
             return true
         }
         !(pairp(from) &&
@@ -3954,7 +3959,7 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
                 hd == "->>" -> {
                     return null
                 }
-                (hd == "future" && xaoListLenEq(from, 2L) != null && xaoListLenEq(to_2, 2L) != null) -> {
+                (hd == "future" && (xaoListLenEq(from, 2L)) != null && (xaoListLenEq(to_2, 2L)) != null) -> {
                     return xaoVerifyOneStepCtxEff(
                         cadr(from),
                         cadr(to_2),
@@ -3969,12 +3974,12 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
                 }
                 ((hd == "let" || hd == "par-let") &&
                     xaoProperListLen(from) >= 3L &&
-                    xaoListLenEq(from, xaoProperListLen(to_2)) != null) -> {
+                    (xaoListLenEq(from, xaoProperListLen(to_2))) != null) -> {
                     return xaoVstepLet(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
                 (hd == "let*" &&
                     xaoProperListLen(from) >= 3L &&
-                    xaoListLenEq(from, xaoProperListLen(to_2)) != null) -> {
+                    (xaoListLenEq(from, xaoProperListLen(to_2))) != null) -> {
                     return xaoVstepLetstar(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
                 hd == "lambda" -> {
@@ -3985,12 +3990,12 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
                 }
                 (hd == "case" &&
                     xaoProperListLen(from) >= 2L &&
-                    xaoListLenEq(from, xaoProperListLen(to_2)) != null) -> {
+                    (xaoListLenEq(from, xaoProperListLen(to_2))) != null) -> {
                     return xaoVstepCase(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
                 ((hd == "match" || hd == "recv-match") &&
                     xaoProperListLen(from) >= (if (hd == "match") 2L else 1L) &&
-                    xaoListLenEq(from, xaoProperListLen(to_2)) != null) -> {
+                    (xaoListLenEq(from, xaoProperListLen(to_2))) != null) -> {
                     return xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
                 (hd == "if-some" || hd == "when-some") -> {
@@ -3999,18 +4004,18 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
                 (hd == "if-match" || hd == "when-match") -> {
                     return xaoT18VstepIfmatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
-                (hd == "cond" && xaoListLenEq(from, xaoProperListLen(to_2)) != null) -> {
+                (hd == "cond" && (xaoListLenEq(from, xaoProperListLen(to_2))) != null) -> {
                     return xaoVstepCond(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
                 }
                 hd == "while" -> {
                     val ivW = xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(from.second, null), intVars)
                     val d = xaoFindSingleDiffLoop(from.second, to_2.second, null)
                     return (d != null &&
-                        xaoVerifyOneStepCtxEff(cadr(d), cddr(d), ruleName, dir, lawMap, impureFns, shadow, ivW, tctx) != null)
+                        (xaoVerifyOneStepCtxEff(cadr(d), cddr(d), ruleName, dir, lawMap, impureFns, shadow, ivW, tctx)) != null)
                 }
                 (hd == "setq" &&
-                    xaoListLenEq(from, 3L) != null &&
-                    xaoListLenEq(to_2, 3L) != null &&
+                    (xaoListLenEq(from, 3L)) != null &&
+                    (xaoListLenEq(to_2, 3L)) != null &&
                     cadr(from) == cadr(to_2)) -> {
                     return xaoVerifyOneStepCtxEff(
                         nth(2L, from),
@@ -4027,10 +4032,10 @@ fun xaoVerifyOneStepCtxEff(from: Any?, to_2: Any?, ruleName: Any?, dir: Any?, la
                 else -> {
                     val d = xaoFindSingleDiffPrefix(from.second, to_2.second, intVars, null)
                     return (d != null &&
-                        run {
+                        (run {
                             val rec = d.second
                             xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, shadow, rec[2], tctx)
-                        } != null)
+                        }) != null)
                 }
             }
         }
@@ -4076,9 +4081,9 @@ fun xaoVerifyChainLoopKCtx(cur: Any?, target: Any?, steps: Any?, lawMap: Any?, i
             !(cur == sfrom) -> {
                 return null
             }
-            !(xaoVerifyOneStepCtxEff(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, tctx) != null ||
+            !((xaoVerifyOneStepCtxEff(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, tctx)) != null ||
                 (k != null &&
-                    xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k, tctx) != null)) -> {
+                    (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k, tctx)) != null)) -> {
                 return null
             }
             else -> {

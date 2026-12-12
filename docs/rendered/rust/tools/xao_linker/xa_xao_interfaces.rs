@@ -1794,7 +1794,7 @@ pub fn xal_xif_trait_methods_p(ms: Val) -> bool {
             stringp(nth(0, m)) &&
             ((nth(0, m)).len() > 0) &&
             al_truthy(&(xal_xif_trait_params_p(nth(1, m)))) &&
-            (!(nth(2, m)).is_none()) &&
+            (!((nth(2, m)).is_none())) &&
             al_truthy(&(xal_xif_str_list_p(nth(3, m))))) {
             xal_xif_trait_methods_p(tail(ms))
         } else {

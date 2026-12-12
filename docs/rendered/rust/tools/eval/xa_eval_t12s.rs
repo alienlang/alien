@@ -201,7 +201,7 @@ pub fn xae_t12s_resolve(te: Val, smap: Val, tpset: Val, depth: i64) -> Val {
             let arec = xae_lookup_alias(s, smap);
             if arec.is_none() {
                 te
-            } else if (!(al_at(arec, 0)).is_none()) {
+            } else if (!((al_at(arec, 0)).is_none())) {
                 None
             } else {
                 xae_t12s_resolve(al_at(arec, 1), smap, tpset, al_wrap((depth - 1)))

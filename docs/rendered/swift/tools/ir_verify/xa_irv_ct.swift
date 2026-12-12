@@ -191,7 +191,7 @@ func xcbSer(_ st: Any?) -> String {
 /// Location string for violation messages.
 func xcbWhere(_ c: XaiCfgMap, _ idx: Int64) -> String {
     let iv = c["iv"]
-    return "[B] " + c["fnname"] + " (" + c["fn"] + "): inst " + String(idx) + ((vecp(iv) && idx >= 0 && idx < Int64(iv.count)) ? " " + String(iv[idx]) : "")
+    return "[B] " + c["fnname"] + " (" + c["fn"] + "): inst " + String(idx) + (((vecp(iv) && idx >= 0 && idx < Int64(iv.count)) ? " " + String(iv[idx]) : ""))
 }
 
 /// Canonical condition-code name (aliases folded).
@@ -330,8 +330,8 @@ func xcbArithSrc(_ r: Any?) -> Any? {
 
 /// Sink checks for a memory operand [base + idx*scale + disp]: secret base or index registers leak the address.
 func xcbAddrCheck(_ c: XaiCfgMap, _ st: Any?, _ b: Int64, _ ix: Int64, _ idx: Int64) -> XaiCfgMap {
-    let c1 = (xctS(xcbReg(st, b)) != nil ? xctViol(c, xcbWhere(c, idx) + ": secret base address register in memory operand") : c)
-    if (ix >= 0 && xctS(xcbReg(st, ix)) != nil) {
+    let c1 = ((xctS(xcbReg(st, b))) != nil ? xctViol(c, xcbWhere(c, idx) + ": secret base address register in memory operand") : c)
+    if (ix >= 0 && (xctS(xcbReg(st, ix))) != nil) {
         return xctViol(
             c1,
             xcbWhere(c, idx) + ": secret index register in memory operand (secret table lookup)"
@@ -376,7 +376,7 @@ func xcbNarrow(_ v: Any?, _ w: Int64, _ signedP: Bool) -> Any? {
 /// and any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a sub-word result; both
 /// join the "tcb" region taint.
 func xcbTcLoadW(_ c: XaiCfgMap, _ st: Any?, _ off: Int64, _ w: Int64, _ signedP: Bool, _ `where`: String) -> Any? {
-    if !(xctTcInBlockP(off, w) != nil) {
+    if !((xctTcInBlockP(off, w)) != nil) {
         return (xctViol(c, `where` + ": thread-context load outside the 128 KiB block (fail closed)"), xcbNarrow(xctTop(), w, signedP))
     } else if (off == 0 && w == 8) {
         return xcbTcSelfAv(c, st, `where`)
@@ -440,7 +440,7 @@ func xcbLoad(_ c: XaiCfgMap, _ st: Any?, _ b: Int64, _ ix: Int64, _ disp: Int64,
         return (c1, ({
             if fv != nil {
                 return fv
-            } else if (ix < 0 && xctMetaLoadP(c1, ab, orel) != nil) {
+            } else if (ix < 0 && (xctMetaLoadP(c1, ab, orel)) != nil) {
                 return xctMetaAv(v, orel)
             } else {
                 return v
@@ -499,16 +499,16 @@ func xcbStackLoad(_ st: Any?, _ off: Int64, _ w: Int64, _ signedP: Bool) -> Any?
 /// True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
 func xcbRawRegionsP(_ c: XaiCfgMap, _ base: Any?) -> Bool {
     return (xctRs(base) != nil &&
-        xavListAllP(
+        (xavListAllP(
             { (id: String) -> Bool in xctMetaKindP((xctRgGet(c, id))[3]) },
             mapKeys(xctRs(base))
-        ) != nil)
+        )) != nil)
 }
 
 /// True when index register ix holds a value proven non-negative (by value or a dominating unsigned bounds check).
 func xcbIdxNnP(_ st: Any?, _ ix: Int64) -> Bool {
     return (ix >= 0 &&
-        (xctNn(xcbReg(st, ix)) != nil ||
+        ((xctNn(xcbReg(st, ix))) != nil ||
             ({
                 let vn = xcbVn(st, ix)
                 return (vn != nil && (st[3].index(forKey: "nn" + vn) != nil))
@@ -820,7 +820,7 @@ func xcbStepFlagUse(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> An
         let same = d == nth(2, ins)
         let s = (fs != nil ||
             (!(same != nil && op == 30) &&
-                (xctS(xcbReg(st, d)) != nil || xctS(xcbReg(st, nth(2, ins))) != nil)))
+                ((xctS(xcbReg(st, d))) != nil || (xctS(xcbReg(st, nth(2, ins)))) != nil)))
         let rs = ((same != nil && op == 30) ? nil : xctRsUnion(xctMemRs(xcbReg(st, d)), xctMemRs(xcbReg(st, nth(2, ins)))))
         return (c, xcbSetFlags(xcbSet(st, d, xctMk(s, 0, 0, nil, nil, rs, nil)), s, nil), 0, nil)
     } else if op == 76 {
@@ -866,7 +866,7 @@ func xcbStepFlagUse(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> An
 /// does, so a pointer reassembled from sign-extended halves still reaches its regions.
 func xcbStepMov(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let op = nth(0, ins)
-    if (op == 1 && nth(2, ins) == 12 && xctHpRegP(xcbReg(st, 12)) != nil) {
+    if (op == 1 && nth(2, ins) == 12 && (xctHpRegP(xcbReg(st, 12))) != nil) {
         let (c2, st2) = xcbHpCopy(c, st, nth(1, ins), 12, idx)
         return (c2, st2, 0, nil)
     } else if op == 1 {
@@ -883,7 +883,7 @@ func xcbStepMov(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
                 (nth(1, ins) == nth(2, ins) ? xctConst(0) : xctZext(xctXor(xcbReg(st, nth(1, ins)), xcbReg(st, nth(2, ins))), 32))
             ),
             (!(nth(1, ins) == nth(2, ins)) &&
-                (xctS(xcbReg(st, nth(1, ins))) != nil || xctS(xcbReg(st, nth(2, ins))) != nil)),
+                ((xctS(xcbReg(st, nth(1, ins)))) != nil || (xctS(xcbReg(st, nth(2, ins)))) != nil)),
             nil
         ), 0, nil)
     } else if op == 14 {
@@ -1154,7 +1154,7 @@ func xcbStepMem(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
 /// `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
 /// add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
 func xcbStepRmw(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
-    if !(fixnump(nth(5, ins)) != nil && nth(5, ins) >= 23 && nth(5, ins) <= 27) {
+    if !((fixnump(nth(5, ins))) != nil && nth(5, ins) >= 23 && nth(5, ins) <= 27) {
         return (xctViol(
             c,
             xcbWhere(c, idx) + ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)"
@@ -1201,7 +1201,7 @@ func xcbXmmStoreW(_ op: Int64) -> Any? {
 /// XMM/YMM load (dst xmm, base, disp) with its true width; vcvtps2pd from memory is a floating-point sink.
 func xcbLdX(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let (c2, st2, ctl, tgt) = xcbLd(c, st, idx, 16 + nth(1, ins), nth(2, ins), -1, nth(3, ins), xcbXmmLoadW(nth(0, ins)), nil)
-    if (nth(0, ins) == 134 && xctS(xcbReg(st2, 16 + nth(1, ins))) != nil) {
+    if (nth(0, ins) == 134 && (xctS(xcbReg(st2, 16 + nth(1, ins)))) != nil) {
         return (xctViol(c2, xcbWhere(c, idx) + ": secret operand to floating-point MIR opcode 134"), st2, ctl, tgt)
     } else {
         return (c2, st2, ctl, tgt)
@@ -1292,7 +1292,7 @@ func xctTcSelfOverlapP(_ off: Int64, _ w: Int64) -> Bool {
 /// secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
 /// public value, whose taint the slot keeps for every reader.
 func xcbTcStoreCheck(_ c: XaiCfgMap, _ tco: Any?, _ w: Int64, _ v: Any?, _ `where`: String) -> XaiCfgMap {
-    let c0 = ((tco != nil && !(xctTcInBlockP(tco, w) != nil)) ? xctViol(c, `where` + ": store outside the 128 KiB thread-context block (fail closed)") : c)
+    let c0 = ((tco != nil && !((xctTcInBlockP(tco, w)) != nil)) ? xctViol(c, `where` + ": store outside the 128 KiB thread-context block (fail closed)") : c)
     let c1 = ((tco != nil && xctTcSelfOverlapP(tco, w)) ? xctViol(c0, `where` + ": store overlapping the TCB self-pointer word [0, 8) (fail closed)") : c0)
     let c2 = ({
         if (xctSo(v) != nil && !(tco == 224 && w == 8)) {
@@ -1306,8 +1306,8 @@ func xcbTcStoreCheck(_ c: XaiCfgMap, _ tco: Any?, _ w: Int64, _ v: Any?, _ `wher
     }())
     let fixOk = (tco != nil &&
         w == 8 &&
-        (xctTcFixSlotP(tco, v) != nil || (xctTcValSlotP(tco) != nil && !(xctS(v) != nil))))
-    if (xctReachTaint(c2, v) != nil && !(fixOk != nil)) {
+        ((xctTcFixSlotP(tco, v)) != nil || (xctTcValSlotP(tco) != nil && !(xctS(v) != nil))))
+    if ((xctReachTaint(c2, v)) != nil && !(fixOk != nil)) {
         return xctViol(c2, `where` + ": secret store into the thread control block")
     } else {
         return c2
@@ -1378,7 +1378,7 @@ func xcbDropTc(_ st: Any?) -> Any? {
     return [
         xavListFold(
             { (acc: XctAmap, k) -> XctAmap in
-                if (stringp(k) && xavStrStartsWithP(k, "tc") != nil) {
+                if (stringp(k) && (xavStrStartsWithP(k, "tc")) != nil) {
                     return acc.filter { $0.key != k }
                 } else {
                     return acc
@@ -1441,9 +1441,9 @@ func xcbStepSimd(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     let three = xcbSimdThreeP(op)
     let d = 16 + nth(1, ins)
     let avs = ({
-        if op == 79 {
+        if (op == 79 || op == 259) {
             return [xcbReg(st, nth(2, ins))]
-        } else if (op == 80 || op == 84 || op == 132 || op == 93) {
+        } else if (op == 80 || op == 84 || op == 132 || op == 93 || op == 260) {
             return [xcbReg(st, 16 + nth(2, ins))]
         } else if op == 92 {
             return [xcbReg(st, d), xcbReg(st, nth(2, ins))]
@@ -1459,7 +1459,12 @@ func xcbStepSimd(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
             op == 133 ||
             op == 214 ||
             op == 225 ||
-            op == 226) {
+            op == 226 ||
+            op == 253 ||
+            op == 254 ||
+            op == 255 ||
+            op == 256 ||
+            op == 258) {
             return [xcbReg(st, 16 + nth(2, ins))]
         } else if op == 220 {
             return [xcbReg(st, d)]
@@ -1486,12 +1491,12 @@ func xcbStepSimd(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
     )
     let r = xctData(avs2)
     let c1 = ((fl != nil && xctS(r) != nil) ? xctViol(c, xcbWhere(c, idx) + ": secret operand to floating-point MIR opcode " + String(op)) : c)
-    let dst = ((op == 80 || op == 84 || op == 132 || op == 93) ? nth(1, ins) : d)
+    let dst = ((op == 80 || op == 84 || op == 132 || op == 93 || op == 260) ? nth(1, ins) : d)
     if op == 91 {
         return (c1, xcbSetFlags(st, xctS(r), nil), 0, nil)
     } else if op == 94 {
         return (c1, xcbSet(st, dst, xctJoin(avs2.0, nth(1, avs2))), 0, nil)
-    } else if (op == 79 || op == 80 || op == 152 || op == 164) {
+    } else if (op == 79 || op == 80 || op == 152 || op == 164 || op == 259 || op == 260) {
         return (c1, xcbSet(st, dst, avs2.0), 0, nil)
     } else {
         return (c1, xcbSet(st, dst, r), 0, nil)
@@ -1561,7 +1566,31 @@ func xcbFmaP(_ op: Int64) -> Bool {
 func xcbSimdThreeP(_ op: Int64) -> Bool {
     return xavListAnyP(
         { (x: Int64) -> Bool in x == op },
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
+        [
+            108,
+            109,
+            110,
+            113,
+            123,
+            124,
+            125,
+            129,
+            130,
+            131,
+            161,
+            162,
+            172,
+            174,
+            175,
+            176,
+            212,
+            213,
+            249,
+            250,
+            251,
+            252,
+            257
+        ]
     )
 }
 
@@ -1569,7 +1598,7 @@ func xcbSimdThreeP(_ op: Int64) -> Bool {
 func xcbSimdOpP(_ op: Int64) -> Bool {
     return (xcbSimdFloatP(op) ||
         xcbSimdThreeP(op) ||
-        xavListAnyP(
+        (xavListAnyP(
             { (x: Int64) -> Bool in x == op },
             [
                 79,
@@ -1617,9 +1646,16 @@ func xcbSimdOpP(_ op: Int64) -> Bool {
                 239,
                 240,
                 241,
-                242
+                242,
+                253,
+                254,
+                255,
+                256,
+                258,
+                259,
+                260
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Argument registers of the runtime helper ABI (rdi, rsi, rdx, rcx, r8, r9).
@@ -1696,7 +1732,7 @@ func xcbRtWriteAv(_ name: String, _ args: [Any]) -> Any? {
         return xctArg(args, 2)
     } else if kind == "sbpush" {
         return xctArg(args, 1)
-    } else if (xavStrStartsWithP(name, "rt_fbip_") != nil &&
+    } else if ((xavStrStartsWithP(name, "rt_fbip_")) != nil &&
         (kind == "vntt" ||
             kind == "vpqmul" ||
             kind == "vecc" ||
@@ -1724,7 +1760,7 @@ func xcbRtUnkWrite(_ c: XaiCfgMap, _ st: Any?, _ name: String, _ args: [Any], _ 
     } else if xcaTcP(a0) != nil {
         let c1 = xcbTcStoreCheck(c, nil, 8, v, `where`)
         return xcbUnkStore(xctRgWriteLoop(c1, ["unk"], nil, xctStoreTaint(c1, v), nil), st, v)
-    } else if xavListAnyP({ (id: String) -> Bool in id == "unk" }, xctBaseIds(a0)) != nil {
+    } else if (xavListAnyP({ (id: String) -> Bool in id == "unk" }, xctBaseIds(a0))) != nil {
         return xcbUnkStore(c, st, v)
     } else {
         return (c, st)
@@ -1755,7 +1791,7 @@ func xcbRtConsume(_ c: XaiCfgMap, _ st: Any?, _ name: String, _ args: [Any], _ r
         )
         let rs = xavListFold(
             { (acc, id: String) in
-                if xavListAnyP({ (d: String) -> Bool in d == id }, ids) != nil {
+                if (xavListAnyP({ (d: String) -> Bool in d == id }, ids)) != nil {
                     return acc
                 } else {
                     return acc.merging([id: true]) { _, new in new }
@@ -1765,7 +1801,7 @@ func xcbRtConsume(_ c: XaiCfgMap, _ st: Any?, _ name: String, _ args: [Any], _ r
             mapKeys(xctRs(r))
         )
         return (xcbDangleFld(
-            (xavListAnyP({ (id: String) -> Bool in id == "unk" }, all) != nil ? xctViol(c, `where` + ": " + name + " consumes a builder of unattributed region (fail closed)") : c),
+            ((xavListAnyP({ (id: String) -> Bool in id == "unk" }, all)) != nil ? xctViol(c, `where` + ": " + name + " consumes a builder of unattributed region (fail closed)") : c),
             ids
         ), xcbSbfreeAdd(xcbDangle(st, ids), ids), xctWithRs(r, rs, nil))
     }
@@ -1790,7 +1826,7 @@ func xcbDangleFld(_ c: XaiCfgMap, _ ids: XaiStrList) -> XaiCfgMap {
     } else {
         return xavListFold(
             { (acc: XaiCfgMap, id: String) -> XaiCfgMap in
-                if !(xctFldLiveP(acc, id) != nil) {
+                if !((xctFldLiveP(acc, id)) != nil) {
                     return acc
                 } else {
                     let m = acc["fld"][id]
@@ -1815,10 +1851,10 @@ func xcbDangleMap(_ m: XctAmap, _ ids: XaiStrList) -> XctAmap {
             let v = m[k]
             if (!(k == "sbfree") &&
                 xctRs(v) != nil &&
-                xavListAnyP(
+                (xavListAnyP(
                     { (id: String) -> Bool in (id == "unk" || (xctRs(v).index(forKey: id) != nil)) },
                     ids
-                ) != nil) {
+                )) != nil) {
                 return acc.merging([k: xctWithRs(v, xctRsAddUnk(xctRs(v)), xctSo(v))]) { _, new in new }
             } else {
                 return acc
@@ -1961,7 +1997,7 @@ func xcbStepCall(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
         } else {
             return (c2, st2, 0, nil)
         }
-    } else if (stringp(tgt) && xavStrStartsWithP(tgt, "rt_") != nil) {
+    } else if (stringp(tgt) && (xavStrStartsWithP(tgt, "rt_")) != nil) {
         let (c2, st2) = xcbRtCall(c, st, tgt, idx)
         if st2 == nil {
             return (c2, st, 3, nil)
@@ -1979,7 +2015,7 @@ func xcbTail(_ c: XaiCfgMap, _ st: Any?, _ tgt: String, _ idx: Int64) -> Any? {
     if ((c["mfns"].index(forKey: tgt) != nil) && sp != nil) {
         let (c2, ex) = xcbUserCall(c, st, tgt, sp, true, idx)
         return xcbAddExit(c2, ex)
-    } else if xavStrStartsWithP(tgt, "rt_") != nil {
+    } else if (xavStrStartsWithP(tgt, "rt_")) != nil {
         let (c2, st2) = xcbRtCall(c, st, tgt, idx)
         return xcbAddExit(c2, st2)
     } else {
@@ -2002,7 +2038,7 @@ func xcbPureTailP(_ c: XaiCfgMap, _ i: Int64, _ n: Int64) -> Bool {
     } else if (op == 2 && (nth(2, ins) == 5 || nth(2, ins) == 4)) {
         return xcbPureTailP(c, i + 1, n + 1)
     } else if ((op == 7 || op == 8) &&
-        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && xavStrStartsWithP(nth(1, ins), ".") != nil)) &&
+        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && (xavStrStartsWithP(nth(1, ins), ".")) != nil)) &&
         (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
         return xcbPureTailP(c, c["lmap"][nth(1, ins)], n + 1)
     } else {
@@ -2016,10 +2052,10 @@ func xcbStepJcc(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let fl = xcbFlags(st)
     let dec = xcbDecide(nth(1, ins), fl[1])
     let tgt = nth(2, ins)
-    let local = ((numberp(tgt) || (stringp(tgt) && xavStrStartsWithP(tgt, ".") != nil)) &&
+    let local = ((numberp(tgt) || (stringp(tgt) && (xavStrStartsWithP(tgt, ".")) != nil)) &&
         (c["lmap"].index(forKey: tgt) != nil))
     let sel = (local != nil &&
-        xctDeclassP(c, c["fnname"]) != nil &&
+        (xctDeclassP(c, c["fnname"])) != nil &&
         xcbPureTailP(c, c["lmap"][tgt], 0) &&
         xcbPureTailP(c, idx + 1, 0))
     let cc = xcbCc(nth(1, ins))
@@ -2122,7 +2158,7 @@ func xcbJtblIdxs(_ c: XaiCfgMap) -> Any? {
                     return tg
                 } else if (stringp(tg) && (c["lmap"].index(forKey: tg) != nil)) {
                     return tg
-                } else if (stringp(tg) && Int64(tg.count) > 0 && xavAllDigitsP(tg, 0, Int64(tg.count)) != nil) {
+                } else if (stringp(tg) && Int64(tg.count) > 0 && (xavAllDigitsP(tg, 0, Int64(tg.count))) != nil) {
                     return xcbDigits(tg, 0, 0)
                 } else {
                     return nil
@@ -2149,7 +2185,7 @@ func xcbStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             return (xctViol(c, xcbWhere(c, idx) + ": ret with unbalanced or untracked stack (fail closed)"), st, 3, nil)
         }
     } else if ((op == 7 || op == 8) &&
-        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && xavStrStartsWithP(nth(1, ins), ".") != nil)) &&
+        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && (xavStrStartsWithP(nth(1, ins), ".")) != nil)) &&
         (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
         return (c, st, 2, c["lmap"][nth(1, ins)])
     } else if (op == 7 && stringp(nth(1, ins))) {
@@ -2157,11 +2193,11 @@ func xcbStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     } else if op == 59 {
         return (xctViol(
             c,
-            xcbWhere(c, idx) + (xctS(xcbReg(st, nth(1, ins))) != nil ? ": indirect call on secret target register" : ": indirect call (unaudited control transfer, fail closed)")
+            xcbWhere(c, idx) + (((xctS(xcbReg(st, nth(1, ins)))) != nil ? ": indirect call on secret target register" : ": indirect call (unaudited control transfer, fail closed)"))
         ), st, 3, nil)
     } else if op == 60 {
         let js = xcbJtblIdxs(c)
-        if xctS(xcbReg(st, nth(1, ins))) != nil {
+        if (xctS(xcbReg(st, nth(1, ins)))) != nil {
             return (xctViol(c, xcbWhere(c, idx) + ": indirect jmp on secret target register"), st, 3, nil)
         } else if (js == "bad" || js == nil) {
             return (xctViol(c, xcbWhere(c, idx) + ": indirect jmp without audited jump table"), st, 3, nil)
@@ -2201,7 +2237,7 @@ func xcbStep(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return (c, st, 0, nil)
     } else if ((op == 11 || op == 12 || op == 31) && nth(1, ins) == 4) {
         return xcbStepRsp(c, st, ins, idx)
-    } else if xavListAnyP({ (x: Int64) -> Bool in x == op }, [11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 37]) != nil {
+    } else if (xavListAnyP({ (x: Int64) -> Bool in x == op }, [11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 37])) != nil {
         return xcbStepAlu(c, st, ins, idx)
     } else if (op == 34 || op == 35 || op == 36) {
         return xcbStepShiftK(c, st, ins, idx)
@@ -2211,14 +2247,14 @@ func xcbStep(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return xcbStepCmp(c, st, ins, idx)
     } else if (op == 29 || op == 30 || op == 76 || op == 140) {
         return xcbStepFlagUse(c, st, ins, idx)
-    } else if xavListAnyP({ (x: Int64) -> Bool in x == op }, [1, 4, 14, 56, 141, 145, 148, 163]) != nil {
+    } else if (xavListAnyP({ (x: Int64) -> Bool in x == op }, [1, 4, 14, 56, 141, 145, 148, 163])) != nil {
         return xcbStepMov(c, st, ins, idx)
-    } else if xavListAnyP(
+    } else if (xavListAnyP(
         { (x: Int64) -> Bool in x == op },
         [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
-    ) != nil {
+    )) != nil {
         return xcbStepUnary(c, st, ins, idx)
-    } else if xavListAnyP(
+    } else if (xavListAnyP(
         { (x: Int64) -> Bool in x == op },
         [
             2,
@@ -2270,15 +2306,15 @@ func xcbStep(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             151,
             171
         ]
-    ) != nil {
+    )) != nil {
         return xcbStepMem(c, st, ins, idx)
-    } else if xavListAnyP({ (x: Int64) -> Bool in x == op }, [15, 16, 17, 70, 71, 150, 180]) != nil {
+    } else if (xavListAnyP({ (x: Int64) -> Bool in x == op }, [15, 16, 17, 70, 71, 150, 180])) != nil {
         return xcbStepGlobal(c, st, ins, idx)
     } else if (op == 5 || op == 6) {
         return xcbStepJcc(c, st, ins, idx)
     } else if op == 9 {
         return xcbStepCall(c, st, ins, idx)
-    } else if xavListAnyP({ (x: Int64) -> Bool in x == op }, [7, 8, 21, 59, 60]) != nil {
+    } else if (xavListAnyP({ (x: Int64) -> Bool in x == op }, [7, 8, 21, 59, 60])) != nil {
         return xcbStepJmp(c, st, ins, idx)
     } else if (op == 75 || op == 105 || op == 51 || op == 191) {
         return (c, st, 0, nil)
@@ -2672,10 +2708,10 @@ func xcbCheckMir(_ lmod: Any?, _ mir: [Any], _ want: String, _ idxs: [Any], _ ov
         return (nil, "AIR-L/MIR function count mismatch (" + String(xavListLen(lnames)) + " vs " + String(xavListLen(labels)) + "): cannot map " + want + " to its MIR label", nil)
     } else if (f != nil && xcbMixedOverflowP(nth(2, f), xcbNreg(arch), 0, 0)) {
         return (nil, want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)", nil)
-    } else if (xavListAnyP({ (i) -> Bool in i >= xcbNreg(arch) }, idxs) != nil &&
+    } else if ((xavListAnyP({ (i) -> Bool in i >= xcbNreg(arch) }, idxs)) != nil &&
         (f == nil || !(xcbGprParamsP(nth(2, f))))) {
         return (nil, want + ": secret parameter index >= " + String(xcbNreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)", nil)
-    } else if xavListAnyP({ (i) -> Bool in i >= xavListLen(kinds) }, idxs) != nil {
+    } else if (xavListAnyP({ (i) -> Bool in i >= xavListLen(kinds) }, idxs)) != nil {
         return (nil, want + ": secret parameter index out of range", nil)
     } else {
         let c0 = xctHpInit(
@@ -2807,7 +2843,7 @@ func xcbSplitDump(_ form: Any?) -> Any? {
         return (true, form, nil, nil, "x64")
     } else if (pairp(ri) && ri.0 == "x64" && xavListLen(form) == 6) {
         return (nil, nil, nil, "rt-air-v1 requires linked-image verification with --image", "x64")
-    } else if (pairp(ri) && xavMirDumpLenOkP(ri, form) != nil) {
+    } else if (pairp(ri) && (xavMirDumpLenOkP(ri, form)) != nil) {
         let ee = xavMirDumpEvErr(nth(1, ri), nth(4, form))
         if ee == nil {
             return (true, nth(3, form), xavMirDumpStripEvFns(nth(4, form)), nil, nth(0, ri))
@@ -2829,13 +2865,13 @@ func xcbCheckForm(_ form: Any?, _ spec: String, _ tag: String, _ level: String, 
         return (nil, ["CT-CHECK FAIL [" + tag + "] " + spec + " error: " + serr])
     } else if okd == nil {
         return (nil, ["CT-CHECK FAIL [" + tag + "] " + spec + " error: " + derr])
-    } else if xcbLevelMissing(level, lmod, mir) != nil {
+    } else if (xcbLevelMissing(level, lmod, mir)) != nil {
         return (nil, ["CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir)])
     } else {
         let (oka, msga, va, namea) = ((!(level == "b") && lmod != nil) ? xctCheckAir(lmod, fname, idxs, ovr, declass) : (true, "skipped", nil, fname))
         let (okb, msgb, vb) = ((!(level == "a") && mir != nil) ? xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) : (true, "skipped", nil))
         let ok = (oka != nil && okb != nil)
-        let head = "CT-CHECK " + (ok != nil ? "PASS" : "FAIL") + " [" + tag + "] " + spec + " levelA=" + ({
+        let head = "CT-CHECK " + ((ok != nil ? "PASS" : "FAIL")) + " [" + tag + "] " + spec + " levelA=" + ({
             if !(msga == "skipped") {
                 if oka != nil {
                     return "pass"
@@ -2863,7 +2899,7 @@ func xcbCheckForm(_ form: Any?, _ spec: String, _ tag: String, _ level: String, 
             } else {
                 return "x86-64"
             }
-        }()) + " opt=" + xcbOptOf(tag) + " fn=" + (stringp(namea) ? namea : fname) + " secret=" + xcbSecretDesc(idxs, ovr)
+        }()) + " opt=" + xcbOptOf(tag) + " fn=" + ((stringp(namea) ? namea : fname)) + " secret=" + xcbSecretDesc(idxs, ovr)
         return (ok, (head, xavAppendFast(
             xavAppendFast(
                 ((oka == nil && va == nil) ? ["  error: " + msga] : xcbViolLines(va)),
@@ -2876,9 +2912,9 @@ func xcbCheckForm(_ form: Any?, _ spec: String, _ tag: String, _ level: String, 
 
 /// Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 func xcbOptOf(_ tag: String) -> String {
-    if xavStrContainsP(tag, "O1") != nil {
+    if (xavStrContainsP(tag, "O1")) != nil {
         return "-O1"
-    } else if xavStrContainsP(tag, "O2") != nil {
+    } else if (xavStrContainsP(tag, "O2")) != nil {
         return "-O2"
     } else {
         return tag
@@ -2917,7 +2953,7 @@ func xcbSecretDesc(_ idxs: [Any], _ ovr: XctAmap) -> String {
 /// Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
 /// itself checked as a secret branch.
 func xcbKindNote(_ idxs: [Any], _ ovr: XctAmap) -> XaiStrList {
-    if xavListAnyP({ (i: Int64) -> Bool in ovr[i] == nil }, idxs) != nil {
+    if (xavListAnyP({ (i: Int64) -> Bool in ovr[i] == nil }, idxs)) != nil {
         return ["  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"]
     } else {
         return nil

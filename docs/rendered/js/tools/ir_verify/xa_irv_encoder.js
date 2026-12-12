@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 62 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 63 fns, 0 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -559,9 +559,21 @@ function xavGenFpxOps(acc) {
   const __th_14 = xavGenCross(235n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_13);
   const __th_15 = xavGenCross(236n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_14);
   const __th_16 = xavGenCross(238n, [[0n, 3n, 6n, 7n, 8n, 11n, 15n]], __th_15);
+  const __th_17 = xavGenCross(249n, rrr, __th_16);
+  const __th_18 = xavGenCross(250n, rrr, __th_17);
+  const __th_19 = xavGenCross(251n, rrr, __th_18);
+  const __th_20 = xavGenCross(252n, rrr, __th_19);
+  const __th_21 = xavGenCross(253n, [r, r, [0n, 1n, 27n, 30n, 31n, 32n, 63n, 255n]], __th_20);
+  const __th_22 = xavGenCross(254n, [r, r, [0n, 1n, 27n, 30n, 31n, 32n, 63n, 255n]], __th_21);
+  const __th_23 = xavGenCross(255n, [r, r, [0n, 177n, 238n, 255n]], __th_22);
+  const __th_24 = xavGenCross(256n, rr, __th_23);
+  const __th_25 = xavGenCross(257n, [r, r, r, [0n, 1n]], __th_24);
+  const __th_26 = xavGenCross(258n, [r, r, [0n, 1n]], __th_25);
+  const __th_27 = xavGenCross(259n, rr, __th_26);
+  const __th_28 = xavGenCross(260n, rr, __th_27);
   return append(
     [[227n], [228n], [229n], [230n], [231n], [232n], [233n], [234n], [237n], [243n], [244n]],
-    __th_16
+    __th_28
   );
 }
 
@@ -1376,6 +1388,29 @@ function xavCheckFpxEncoding(comp, td) {
   }
 }
 
+/** Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes. */
+// local
+/** @param {string} comp @param {string} td @caps (!fs !exec) @returns {[boolean, string]} */
+function xavCheckAvx2IntEncoding(comp, td) {
+  const path = xavPathJoin(td, "enc_avx2_int.elf");
+  const args = ("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) " + "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) " + "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)");
+  const hex = ("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720" + "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3");
+  const [ok, msg] = xavRunCmd(
+  [comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+  "AVX2 integer x86 encoder fixture"
+);
+  if ((ok === null)) {
+    return [null, msg];
+  } else {
+    const raw = readFile(path);
+    if (((al_len(raw) >= 258n) && al_truthy(xavEncHexAtP(raw, 192n, hex, 0n)))) {
+      return [true, "avx2_int_bytes=OK"];
+    } else {
+      return [null, "AVX2 integer x86 fixture: text bytes differ"];
+    }
+  }
+}
+
 /** Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools. */
 /** @param {string} comp @param {string} td @caps (!fs !exec) */
 function xavRunCheckEncoderQuiet(comp, td) {
@@ -1387,11 +1422,16 @@ function xavRunCheckEncoderQuiet(comp, td) {
     if ((okF === null)) {
       return [null, fpxMsg, null];
     } else {
-      const [okG, gasMsg, skipMsg] = xavRunCheckEncVsGasQuiet(comp, td);
-      if (al_truthy(okG)) {
-        return [true, (msg + " " + fpxMsg + " " + gasMsg), skipMsg];
+      const [okA, avxMsg] = xavCheckAvx2IntEncoding(comp, td);
+      if ((okA === null)) {
+        return [null, avxMsg, null];
       } else {
-        return [null, gasMsg, skipMsg];
+        const [okG, gasMsg, skipMsg] = xavRunCheckEncVsGasQuiet(comp, td);
+        if (al_truthy(okG)) {
+          return [true, (msg + " " + fpxMsg + " " + avxMsg + " " + gasMsg), skipMsg];
+        } else {
+          return [null, gasMsg, skipMsg];
+        }
       }
     }
   }

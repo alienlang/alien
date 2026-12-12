@@ -321,7 +321,7 @@ private fun xaoCollectExtModTdecls(extForms: List<Any?>, mname: String, modTdecl
         val al = ar[1]
         val mt1 = ar[2]
         val seen = ar[3]
-        if (xaoHasTopModuleP(extForms, mname) != null) {
+        if ((xaoHasTopModuleP(extForms, mname)) != null) {
             return Pair(true, mt1)
         } else {
             val er = xaoCollectModBodyExps(extForms, emptyMap(), null)
@@ -539,7 +539,7 @@ fun xaoOptDefunFormP(f: Any?): Boolean {
         xaoDefunHeadP(f.first) != null &&
         xaoProperListLen(f) >= 4L &&
         xaoFnHdrValidP(cadr(f)) != null &&
-        xaoProperListP(nth(2L, f)) != null)
+        (xaoProperListP(nth(2L, f))) != null)
 }
 
 // Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
@@ -548,7 +548,7 @@ fun xaoMgGuardedDefP(f: Any?, macros: Any?): Boolean {
         xaoDefunHeadP(f.first) != null &&
         xaoProperListLen(f) >= 4L &&
         xaoFnHdrValidP(cadr(f)) != null &&
-        xaoProperListP(nth(2L, f)) != null &&
+        (xaoProperListP(nth(2L, f))) != null &&
         xaoMgWalk(cddr(f).second, macros))
 }
 

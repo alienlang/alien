@@ -2725,14 +2725,14 @@ fn xav_t2_step_tok_x64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
             let ta = (if tmap.contains_key(sk) { tmap.get(sk) } else { None });
             let tag = (if (op == 92) { "(i2f " } else { "(f32tof64 " });
             map_put(tmap, dk, (if stringp(ta) { concat(tag, ta, ")") } else { concat("inst:", idx.to_string()) }))
-        } else if ((op == 79) &&
+        } else if (((op == 79) || (op == 259)) &&
             (xav_list_len(ins) >= 3) &&
             al_truthy(&(fixnump(nth(1, ins)))) &&
             al_truthy(&(fixnump(nth(2, ins))))) {
             let sk = concat("g:", (nth(2, ins)).to_string());
             let dk = concat("f:", (nth(1, ins)).to_string());
             map_put(tmap, dk, (if tmap.contains_key(sk) { tmap.get(sk) } else { concat("inst:", idx.to_string()) }))
-        } else if ((op == 80) &&
+        } else if (((op == 80) || (op == 260)) &&
             (xav_list_len(ins) >= 3) &&
             al_truthy(&(fixnump(nth(1, ins)))) &&
             al_truthy(&(fixnump(nth(2, ins))))) {

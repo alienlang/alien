@@ -128,7 +128,7 @@ private func xaoStT21BuiltinsAndGuards(_ laws: Any?) -> Bool {
         (xaoTotalExprP(["vec-tail", "v"], [:].merging(["v": true]) { _, new in new }, [:])) == nil &&
         (xaoIntResultP(["vec-push", "v", 1], [:], [:])) == nil &&
         (xaoFixResultP(["vec-tail", "v"], [:], [:])) == nil)
-    let okShadow = (xaoPureExprP(["vec-append", "a", "b"]) != nil &&
+    let okShadow = ((xaoPureExprP(["vec-append", "a", "b"])) != nil &&
         (xaoPureExprShP(
             ["vec-append", "a", "b"],
             [:].merging(["vec-append": true]) { _, new in new },

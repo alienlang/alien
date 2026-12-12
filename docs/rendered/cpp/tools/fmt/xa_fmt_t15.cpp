@@ -716,8 +716,9 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if (!(al_eq(al_at_c<0>(hdr_nd), al_sym("list")) && al_is_pair(al_at_c<1>(hdr_nd)))) {
     return std::make_tuple(nullptr, hdr_nd);
   } else {
-    const auto [_pre, w_it, ctrs] = xaf_t15_split_where(al_at_c<1>(hdr_nd), nullptr);
-    if ((!al_is_null(w_it)) &&
+    const auto [pre, w_it, ctrs] = xaf_t15_split_where(al_at_c<1>(hdr_nd), nullptr);
+    if (al_is_pair(pre) &&
+      (!al_is_null(w_it)) &&
       al_is_pair(ctrs) &&
       (al_truthy(xaf_node_over_col_p(hdr_nd, al_get(bound, "__xaf_src__"), int64_t{80})) ||
         al_truthy(xaf_t18b_trait_hdr_change_p(ctrs, bound)))) {
@@ -810,8 +811,16 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return al_cat("(", al_sub(inl, int64_t{1}, al_len(inl)), ")");
   } else {
     const auto [pre, w_it, ctrs] = xaf_t15_split_where(items, nullptr);
-    const auto pre_inl = xaf_emit_inline_args(src, pre, al_fx_add(col, int64_t{1}), nullptr);
-    const auto pre_s = al_if((!al_is_null(pre_inl)), [&]() { return al_sub(pre_inl, int64_t{1}, al_len(pre_inl)); }, [&]() { return xaf_emit_lines_loop(src, pre, al_fx_add(col, int64_t{2}), nullptr); });
+    const auto pre_inl = al_if(al_is_null(pre), [&]() { return nullptr; }, [&]() { return xaf_emit_inline_args(src, pre, al_fx_add(col, int64_t{1}), nullptr); });
+    const auto pre_s = [&]() -> AlVal {
+      if (al_is_null(pre)) {
+        return "";
+      } else if ((!al_is_null(pre_inl)) && (al_len(pre_inl) > int64_t{0})) {
+        return al_sub(pre_inl, int64_t{1}, al_len(pre_inl));
+      } else {
+        return xaf_emit_lines_loop(src, pre, al_fx_add(col, int64_t{2}), nullptr);
+      }
+    }();
     const auto w_s = xaf_emit_item_body(src, w_it, al_fx_add(col, int64_t{2}));
     const auto c0 = al_head(ctrs);
     const auto on_same_col = (col + int64_t{3} + al_len(pre_s) + al_len(w_s));
@@ -869,6 +878,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       "t15-where-long-wraps-under-first",
       al_cat("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n", "  (convert (convert x)))\n"),
       al_cat("(def (transform-seq-values a b c :where (Convert a b)\n", "                                        (Convert b c)\n", "                                        (Show a)\n", "                                        (Show c))\n", "  ((x a)) -> c\n", "  (convert (convert x)))\n"),
+      all
+    ),
+    xaf_st_unchanged(
+      "t15-where-empty-prefix-malformed-no-corrupt",
+      "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
       all
     ),
     xaf_st_unchanged(

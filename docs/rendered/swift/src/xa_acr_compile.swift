@@ -18,7 +18,7 @@ private func xaAcrCAsmArgsMatch(_ args: Any?, _ types: Any?, _ table: Any?) -> A
 private func xaAcrCAsmSigOk(_ args: Any?, _ rets: Any?, _ table: Any?, _ rootsM: Any?) -> Any? {
     let root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
     return (root == nil ||
-        (nth(2, root) == rets && xaAcrCAsmArgsMatch(args.1, nth(1, root), table) != nil))
+        (nth(2, root) == rets && (xaAcrCAsmArgsMatch(args.1, nth(1, root), table)) != nil))
 }
 
 /// Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -29,7 +29,7 @@ private func xaAcrCCheckAsmInsts(_ `is`: Any?, _ i: Any?, _ n: Any?, _ table: An
         let ins = xaAirVInstAt(`is`, i)
         let op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != nil &&
-            !(xaAcrCAsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM) != nil)) {
+            !((xaAcrCAsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM)) != nil)) {
             fatalError("acr-compile: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrCCheckAsmInsts(`is`, i + 1, n, table, rootsM)
@@ -48,7 +48,7 @@ private func xaAcrCCheckAsmBlocks(_ bs: Any?, _ i: Any?, _ n: Any?, _ table: Any
         let op = xaAirTermOp(term)
         xaAcrCCheckAsmInsts(`is`, 0, xaAirVNinsts(`is`), table, rootsM)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrCAsmSigOk(xaAirTermArgs(term), rets, table, rootsM) != nil)) {
+            !((xaAcrCAsmSigOk(xaAirTermArgs(term), rets, table, rootsM)) != nil)) {
             fatalError("acr-compile: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrCCheckAsmBlocks(bs, i + 1, n, table, rets, rootsM)
@@ -3437,7 +3437,7 @@ func xaAcrSelftestFrameGuard() -> Any? {
         fatalError("acr-frame-guard-selftest: frame bytes " + String(fb) + " != 4344")
     } else if !(mf == 4344) {
         fatalError("acr-frame-guard-selftest: max frame " + String(mf) + " != 4344")
-    } else if !(xaAcrCQuadAfterP(pd, "acr_max_frame", 12345) != nil) {
+    } else if !((xaAcrCQuadAfterP(pd, "acr_max_frame", 12345)) != nil) {
         fatalError("acr-frame-guard-selftest: acr_max_frame was not patched")
     } else if !(xaListLen(pd) == xaListLen(dn)) {
         fatalError("acr-frame-guard-selftest: patch changed the .data length")
@@ -3486,9 +3486,9 @@ func xaAcrSelftestX64Android() -> Any? {
     let asmLnx = xaNormInsts(xaAcrManExtraAsmIr(xaAcrCFullManifest()))
     if !(xaAcrOkP(vr) != nil) {
         fatalError("acr-x64-android-selftest: manifest failed: " + vr.1)
-    } else if xaAcrX64IrBadAndroidP(asmR15, [158, 56, 435, 425, 426, 427, 441], nil) != nil {
+    } else if (xaAcrX64IrBadAndroidP(asmR15, [158, 56, 435, 425, 426, 427, 441], nil)) != nil {
         fatalError("acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall")
-    } else if !(xaAcrX64IrBadAndroidP(asmLnx, [158], nil) != nil) {
+    } else if !((xaAcrX64IrBadAndroidP(asmLnx, [158], nil)) != nil) {
         fatalError("acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)")
     } else {
         return "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"
@@ -3527,8 +3527,8 @@ private func xaAcrCCheckDekkerPeerWake() -> Any? {
     let qlPat = ["<=", "ql", 2]
     if !(sp != nil &&
         dl != nil &&
-        xaAcrCFormHasSubP([sp], qlPat) != nil &&
-        xaAcrCFormHasSubP([dl], qlPat) != nil) {
+        (xaAcrCFormHasSubP([sp], qlPat)) != nil &&
+        (xaAcrCFormHasSubP([dl], qlPat)) != nil) {
         fatalError("acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
     } else {
         return true

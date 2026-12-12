@@ -54,7 +54,7 @@ pub fn xa_ref_ctr_parts(rawt: Val, tnames: Val) -> Val {
         (!head(rawt).is_none())) {
         let h = xa_ref_low(head(rawt));
         let n = xa_list_len(rawt);
-        if (!(xa_sb_has_p(h, tnames)).is_none()) {
+        if (!((xa_sb_has_p(h, tnames)).is_none())) {
             None
         } else if ((n == 2) && al_truthy(&(xa_str_in(h, "list", "vec", "pvec")))) {
             vec![h, None, nth(1, rawt)]
@@ -84,7 +84,7 @@ pub fn xa_ref_ctr_parts(rawt: Val, tnames: Val) -> Val {
 /// not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 pub fn xa_ref_talias_target_p(tgt: Val, tnames: Val) -> Val {
     if xa_bor_type_p(tgt).is_none() {
-        if (!(xa_ref_ctr_parts(tgt, tnames)).is_none()) {
+        if (!((xa_ref_ctr_parts(tgt, tnames)).is_none())) {
             true
         } else {
             if (symbolp(tgt) && (!tgt.is_none()) && (!(al_eq(tgt, true)))) {
@@ -114,7 +114,7 @@ pub fn xa_ref_ctr_alias_entry(f: Val, tnames: Val, acc: Val) -> Val {
         al_truthy(&(xa_proper_list_p(f))) &&
         (xa_list_len(f) == 3) &&
         symbolp(nth(1, f)) &&
-        (!(nth(1, f)).is_none()) &&
+        (!((nth(1, f)).is_none())) &&
         al_truthy(&(xa_ref_talias_target_p(nth(2, f), tnames)))) {
         xa_avl_put(xa_ref_low(nth(1, f)), nth(2, f), acc)
     } else {
@@ -162,7 +162,7 @@ pub fn xa_ref_ctr_acyc_walk(stk: Val, ctab: Val, ratab: Val, tnames: Val, st: Va
 /// the types inside it (`xa-ref-type-kids`).
 pub fn xa_ref_ctr_acyc_type(u: Val, rem: Val, ctab: Val, ratab: Val, tnames: Val, st: Val, n: Val) -> Val {
     let nm = (if (symbolp(u) && (!u.is_none())) { xa_ref_low(u) } else { "" });
-    let tgt = (if (nm == "") { None } else { (if (!(xa_sb_get_val(nm, ctab)).is_none()) { xa_sb_get_val(nm, ctab) } else { xa_rec_refine_target(u, ratab) }) });
+    let tgt = (if (nm == "") { None } else { (if (!((xa_sb_get_val(nm, ctab)).is_none())) { xa_sb_get_val(nm, ctab) } else { xa_rec_refine_target(u, ratab) }) });
     let s = (if tgt.is_none() { None } else { xa_sb_get_val(nm, st) });
     if (s == 1) {
         None
@@ -548,8 +548,9 @@ pub fn xa_ref_ctr_add_helpers(forms: Val) -> Val {
 pub fn xa_ref_ctr_helpers_for(nms: Val, used: Val, forms: Val, acc: Val) -> Val {
     if nms.is_none() {
         reverse(acc)
-    } else if (((!(xa_sb_has_p(head(nms), used)).is_none()) ||
-            ((head(nms) == "__xa_ref_all_pvec_l") && (!(xa_sb_has_p("__xa_ref_all_pvec", used)).is_none()))) &&
+    } else if (((!((xa_sb_has_p(head(nms), used)).is_none())) ||
+            ((head(nms) == "__xa_ref_all_pvec_l") &&
+                (!((xa_sb_has_p("__xa_ref_all_pvec", used)).is_none())))) &&
         (xa_ref_defines_p(forms, head(nms))).is_none()) {
         xa_ref_ctr_helpers_for(tail(nms), used, forms, cons(xa_ref_ctr_helper(head(nms)), acc))
     } else {
@@ -864,7 +865,7 @@ pub fn xa_ref_wr_fix(node: Val, env: Val, cx: Val) -> Val {
     if ((hs == "funcall") &&
         pairp(tail(node)) &&
         symbolp(nth(1, node)) &&
-        (!(nth(1, node)).is_none()) &&
+        (!((nth(1, node)).is_none())) &&
         (xa_sb_get_val("funcall", env)).is_none()) {
         cons(head(node), xa_ref_wr_fix_direct(tail(node), env, cx))
     } else {
@@ -1033,7 +1034,7 @@ pub fn xa_ref_wr_any_ctr_p(ps: Val, rtab: Val, tnames: Val) -> Val {
         None
     } else if (pairp(head(ps)) &&
         pairp(tail(head(ps))) &&
-        (!(xa_ref_wr_parts(nth(1, head(ps)), rtab, tnames)).is_none())) {
+        (!((xa_ref_wr_parts(nth(1, head(ps)), rtab, tnames)).is_none()))) {
         true
     } else {
         xa_ref_wr_any_ctr_p(tail(ps), rtab, tnames)
@@ -1173,7 +1174,7 @@ pub fn xa_ref_mark_top_type_p(x: Val) -> Val {
             xa_rec_type_p(t0),
             || (
                 ((tail(uw) > 0) && (symbolp(t0) && ((!t0.is_none()) && (!(al_eq(t0, true)))))) ||
-                ((!(xa_ref_ctr_parts(t0, None)).is_none()) && (!(head(xa_ref_ctr_parts(t0, None)) == "uniq")))
+                ((!((xa_ref_ctr_parts(t0, None)).is_none())) && (!(head(xa_ref_ctr_parts(t0, None)) == "uniq")))
             )
         )
     } else {
@@ -1197,7 +1198,7 @@ pub fn xa_ref_chk_type_mark(stk: Val, nm: Val, n: Val) -> Val {
             xa_ref_chk_type_mark(rem, nm, (n + 1))
         } else if (if pairp(x) { xa_proper_list_p(x) } else { None }).is_none() {
             xa_ref_mark_err(nm)
-        } else if (!(xa_ref_ctr_parts(x, None)).is_none()) {
+        } else if (!((xa_ref_ctr_parts(x, None)).is_none())) {
             if (head(xa_ref_ctr_parts(x, None)) == "uniq") {
                 xa_ref_mark_err(nm)
             } else {
@@ -1286,7 +1287,7 @@ pub fn xa_ref_plain_ctr_target(tgt: Val) -> Val {
 /// siblings were known keeps a chained base unexpanded); a cycle stops the walk for the alias validator to reject.
 pub fn xa_ref_foreign_resolve(nm: Val, at: Val, seen: Val, acc: Val) -> Val {
     let e = xa_sb_get_val(nm, at);
-    if (e.is_none() || (!(xa_sb_has_p(nm, seen)).is_none())) {
+    if (e.is_none() || (!((xa_sb_has_p(nm, seen)).is_none()))) {
         acc
     } else {
         let acc1 = xa_append_fast(head(e), acc);
@@ -1487,12 +1488,12 @@ pub fn xa_ref_ctr_reaches_p(stk: Val, ctab: Val, ratab: Val, tnames: Val, seen: 
     } else {
         let u = head(xa_ref_unwrap_opt(head(stk), 0));
         let nm = (if (symbolp(u) && (!u.is_none())) { xa_ref_low(u) } else { "" });
-        let ct = if ((nm == "") || (!(xa_sb_has_p(nm, seen)).is_none())) {
+        let ct = if ((nm == "") || (!((xa_sb_has_p(nm, seen)).is_none()))) {
             None
         } else {
             xa_sb_get_val(nm, ctab)
         };
-        if (xa_rec_type_p(u).is_none() && (!(xa_rec_refine_target(u, ratab)).is_none())) {
+        if (xa_rec_type_p(u).is_none() && (!((xa_rec_refine_target(u, ratab)).is_none()))) {
             true
         } else if (!ct.is_none()) {
             xa_ref_ctr_reaches_p(cons(ct, tail(stk)), ctab, ratab, tnames, xa_avl_put(nm, true, seen), (n + 1))
@@ -1516,7 +1517,7 @@ pub fn xa_ref_chk_ctr_self(forms: Val, ctab: Val, ban: Val, tn: Val) -> Val {
         (xa_list_len(head(forms)) == 3) &&
         symbolp(nth(1, head(forms))) &&
         pairp(nth(2, head(forms))) &&
-        (!(xa_sb_has_p(xa_ref_low2(nth(1, head(forms))), ctab)).is_none())) {
+        (!((xa_sb_has_p(xa_ref_low2(nth(1, head(forms))), ctab)).is_none()))) {
         let hit = xa_ref_rec_self_hit(xa_ref_spec_leaves(vec![nth(2, head(forms))], tn, None), ban, tn, None);
         if hit.is_none() {
             xa_ref_chk_ctr_self(tail(forms), ctab, ban, tn)
@@ -1557,7 +1558,7 @@ pub fn xa_ref_fv_chk_type(stk: Val, tnames: Val, ctx: Val, n: Val) -> Val {
         let rem = tail(stk);
         if (if pairp(x) { xa_proper_list_p(x) } else { None }).is_none() {
             xa_ref_fv_chk_type(rem, tnames, ctx, (n + 1))
-        } else if (!(xa_ref_ctr_parts(x, tnames)).is_none()) {
+        } else if (!((xa_ref_ctr_parts(x, tnames)).is_none())) {
             xa_ref_fv_chk_type(xa_append_fast(tail(x), rem), tnames, ctx, (n + 1))
         } else if ((xa_list_len(x) == 2) && al_truthy(&(xa_rec_sym_is_p(head(x), "?")))) {
             xa_ref_fv_chk_type(cons(nth(1, x), rem), tnames, ctx, (n + 1))
@@ -1584,10 +1585,10 @@ pub fn xa_ref_own_mark(nm: Val, rtab: Val, tnames: Val) -> Val {
         cons(sym("refine"), lvs)
     } else if ((!cfin.is_none()) &&
         (!(head(xa_ref_ctr_parts(head(xa_ref_unwrap_opt(cfin, 0)), tnames)) == "uniq")) &&
-        (!(xa_ref_type_pred(cfin, sym("__xa_re"), rtab, tnames, None, concat("type ", nm))).is_none())) {
+        (!((xa_ref_type_pred(cfin, sym("__xa_re"), rtab, tnames, None, concat("type ", nm))).is_none()))) {
         vec![sym("ctr"), cfin]
     } else if ((!rtgt.is_none()) &&
-        (!(xa_rec_refine_pred(
+        (!((xa_rec_refine_pred(
             rtgt,
             sym("__xa_re"),
             rtab,
@@ -1595,7 +1596,7 @@ pub fn xa_ref_own_mark(nm: Val, rtab: Val, tnames: Val) -> Val {
             None,
             concat("type ", nm),
             xa_sb_get_val(" ?recalias", rtab)
-        )).is_none())) {
+        )).is_none()))) {
         vec![sym("ctr"), rtgt]
     } else {
         None

@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 13 effectful]
-% effects: sys-exec=5
+% [Alien pure view (erlang) | 36 fns, 0 structs | 19 effectful]
+% effects: sys-exec=6
 -module(alien_mod).
 -export([xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_as_verify_lean/5, xal_run_extract_file/1, xa_cli_main/0]).
 
@@ -242,7 +242,10 @@ xal_parse_args_loop(Args, Opts) ->
                                                                                             false -> case (A =:= "--self-test") of
                                                                                                 true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
                                                                                                 false -> case (A =:= "--") of
-                                                                                                    true -> al_cons(true, Opts);
+                                                                                                    true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                                        true -> al_cons(true, Opts);
+                                                                                                        false -> al_cons(nil, ("unexpected argument after --: " ++ al_car(Rest)))
+                                                                                                    end;
                                                                                                     false -> al_cons(nil, ("unknown argument: " ++ A))
                                                                                                 end
                                                                                             end
@@ -511,9 +514,13 @@ xal_as_finish_output(Opts, ModName, Res, ImportPre, PreMod, Stats, T0) ->
                 true -> xal_err("--check requires --out <existing.lean>");
                 false -> case (not al_truthy(xal_regular_file_p(OutPath))) of
                     true -> xal_err(("--check target not found: " ++ OutPath));
-                    false -> case (not (read_file(OutPath) =:= Res)) of
-                        true -> xal_err(("--check drift detected: " ++ OutPath ++ " differs from freshly extracted Lean 4"));
-                        false -> 0
+                    false -> Rd = xal_safe_read_file(OutPath),
+                    case al_null(al_car(Rd)) of
+                        true -> xal_err(al_cdr(Rd));
+                        false -> case (not (al_cdr(Rd) =:= Res)) of
+                            true -> xal_err(("--check drift detected: " ++ OutPath ++ " differs from freshly extracted Lean 4"));
+                            false -> 0
+                        end
                     end
                 end
             end;
@@ -521,14 +528,26 @@ xal_as_finish_output(Opts, ModName, Res, ImportPre, PreMod, Stats, T0) ->
                 true -> ("ALIEN-S prelude=1 lines=" ++ al_str(xal_count_lines(Res)) ++ " ms=" ++ al_str(xal_ms_since(T0)));
                 false -> ("ALIEN-S structs=" ++ al_str(al_at(Stats, 0)) ++ " leaves=" ++ al_str(al_at(Stats, 1)) ++ " isr_leaves=" ++ al_str(al_at(Stats, 2)) ++ " priv_leaves=" ++ al_str(al_at(Stats, 3)) ++ " lines=" ++ al_str(al_at(Stats, 4)) ++ " ms=" ++ al_str(xal_ms_since(T0)))
             end,
+            Inputs = begin
+                F = al_map_get_or(Opts, "file", nil),
+                Srcs = xal_source_paths(al_map_get_or(Opts, "sources", nil), nil),
+                case (F =:= nil orelse F =:= []) of
+                    true -> Srcs;
+                    false -> al_cons(F, Srcs)
+                end
+            end,
             case (not (OutPath =:= nil orelse OutPath =:= [])) of
                 true ->
-                    write_file(OutPath, Res),
-                    case al_truthy(WantStats) of
-                        true -> print(StLine);
-                        false -> nil
-                    end,
-                    0;
+                    Werr = xal_safe_write_out(OutPath, Res, Inputs),
+                    case (not (Werr =:= nil orelse Werr =:= [])) of
+                        true -> xal_err(Werr);
+                        false ->
+                            case al_truthy(WantStats) of
+                                true -> print(StLine);
+                                false -> nil
+                            end,
+                            0
+                    end;
                 false ->
                     xal_write_stdout(Res),
                     case al_truthy(WantStats) of
@@ -685,81 +704,274 @@ xal_check_no_alien_s_flags(Opts) ->
         end
     end.
 
+%% Return true when `p` contains ASCII control bytes unsafe in file paths.
+% local
+% -spec xal_path_bad_ctrl_p(string(), integer(), integer()) -> boolean().
+xal_path_bad_ctrl_p(P, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            C = al_at(P, I),
+            ((C < 32) orelse (C =:= 127))
+        end) of
+            true -> true;
+            false -> xal_path_bad_ctrl_p(P, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Strip trailing slashes from a path while preserving `"/"`.
+% local
+% -spec xal_strip_slashes(string(), integer()) -> string().
+xal_strip_slashes(P, N) ->
+    case ((N > 1) andalso (al_at(P, al_wrap((N - 1))) =:= 47)) of
+        true -> xal_strip_slashes(P, al_wrap((N - 1)));
+        false -> al_sub(P, 0, N)
+    end.
+
+%% Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xal_out_symlink_hit_loop(string(), integer(), integer()) -> any().
+xal_out_symlink_hit_loop(P, I, N) ->
+    case (I > N) of
+        true -> nil;
+        false -> case ((I < N) andalso (not (al_at(P, I) =:= 47))) of
+            true -> xal_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+            false -> Pfx = al_sub(P, 0, I),
+            case ((al_len(Pfx) =:= 0) orelse (Pfx =:= ".") orelse (Pfx =:= "..")) of
+                true -> xal_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+                false ->
+                    Lr = al_try(fun() -> sys_lstat(Pfx) end),
+                    St = case ((is_tuple(Lr) andalso element(1, Lr) =:= al_vec) andalso (al_at(Lr, 0) =:= ok)) of
+                        true -> al_at(Lr, 1);
+                        false -> nil
+                    end,
+                    case ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 40960)) of
+                        true -> Pfx;
+                        false -> xal_out_symlink_hit_loop(P, al_wrap((I + 1)), N)
+                    end
+            end
+        end
+    end.
+
+%% Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xal_same_file_p(string(), string()) -> boolean().
+xal_same_file_p(A, B) ->
+    Ra = al_try(fun() -> sys_stat(A) end),
+    Rb = al_try(fun() -> sys_stat(B) end),
+    Sa = case ((is_tuple(Ra) andalso element(1, Ra) =:= al_vec) andalso (al_at(Ra, 0) =:= ok)) of
+        true -> al_at(Ra, 1);
+        false -> nil
+    end,
+    Sb = case ((is_tuple(Rb) andalso element(1, Rb) =:= al_vec) andalso (al_at(Rb, 0) =:= ok)) of
+        true -> al_at(Rb, 1);
+        false -> nil
+    end,
+    case ((Sa =:= nil orelse Sa =:= []) orelse (Sb =:= nil orelse Sb =:= [])) of
+        true -> nil;
+        false -> case ((not (al_nth(0, Sa) =:= al_nth(0, Sb))) orelse
+            (not (al_nth(1, Sa) =:= al_nth(1, Sb))) orelse
+            (not (al_nth(2, Sa) =:= al_nth(2, Sb)))) of
+            true -> nil;
+            false -> case (A =:= B) of
+                true -> true;
+                false -> (al_car(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", A, B], "")) =:= 0)
+            end
+        end
+    end.
+
+%% Check whether `out-path` aliases any input path in `inputs`.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xal_aliases_any_p(string(), any()) -> boolean().
+xal_aliases_any_p(OutPath, Inputs) ->
+    case (Inputs =:= nil orelse Inputs =:= []) of
+        true -> nil;
+        false -> case (is_list(al_car(Inputs)) andalso al_truthy(xal_same_file_p(OutPath, al_car(Inputs)))) of
+            true -> true;
+            false -> xal_aliases_any_p(OutPath, al_cdr(Inputs))
+        end
+    end.
+
+%% Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+% local
+% !caps: (!fs-ro !exec !try)
+xal_validate_out_path(OutPath, Inputs) ->
+    case (OutPath =:= nil orelse OutPath =:= []) of
+        true -> nil;
+        false -> case ((al_len(OutPath) =:= 0) orelse al_truthy(xal_path_bad_ctrl_p(OutPath, 0, al_len(OutPath)))) of
+            true -> ("invalid --out path: " ++ OutPath);
+            false -> P = xal_strip_slashes(OutPath, al_len(OutPath)),
+            Shit = xal_out_symlink_hit_loop(
+                P,
+                case ((al_len(P) > 0) andalso (al_at(P, 0) =:= 47)) of
+                    true -> 1;
+                    false -> 0
+                end,
+                al_len(P)
+            ),
+            case (not (Shit =:= nil orelse Shit =:= [])) of
+                true -> ("Security error: refusing symlinked --out path: " ++ Shit);
+                false -> case al_truthy(xal_aliases_any_p(OutPath, Inputs)) of
+                    true -> ("refusing to overwrite input file: " ++ OutPath);
+                    false -> case al_truthy(begin
+                        Sr = al_try(fun() -> sys_stat(OutPath) end),
+                        St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                            true -> al_at(Sr, 1);
+                            false -> nil
+                        end,
+                        case (not (St =:= nil orelse St =:= [])) of true -> al_nth(3, St); false -> nil end
+                    end) of
+                        true -> ("--out path is a directory: " ++ OutPath);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+% local
+xal_source_paths(Srcs, Acc) ->
+    case (Srcs =:= nil orelse Srcs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            S = al_car(Srcs),
+            C = bytes_find_byte(S, 0, 58),
+            P = case (C > 0) of
+                true -> al_sub(S, 0, C);
+                false -> S
+            end,
+            xal_source_paths(al_cdr(Srcs), [P | al_cons(S, Acc)])
+    end.
+
+%% Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
+% local
+% !caps: (!fs !fs-ro !exec !try)
+% -spec xal_safe_write_out(string(), string(), any()) -> any().
+xal_safe_write_out(OutPath, Text, Inputs) ->
+    Oerr = xal_validate_out_path(OutPath, Inputs),
+    case (not (Oerr =:= nil orelse Oerr =:= [])) of
+        true -> Oerr;
+        false ->
+            Wr = al_try(fun() -> write_file(OutPath, Text) end),
+            case ((is_tuple(Wr) andalso element(1, Wr) =:= al_vec) andalso (al_at(Wr, 0) =:= ok)) of
+                true -> nil;
+                false -> ("cannot write output file: " ++ OutPath)
+            end
+    end.
+
+%% Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+% local
+% !caps: (!fs-ro !try)
+% -spec xal_safe_read_file(string()) -> any().
+xal_safe_read_file(Path) ->
+    Rd = al_try(fun() -> read_file(Path) end),
+    case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok)) of
+        true -> al_cons(true, al_at(Rd, 1));
+        false -> al_cons(nil, ("cannot read file: " ++ Path))
+    end.
+
 %% Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-% !caps: (!io !fs)
+% !caps: (!io !fs !exec !try)
 % -spec xal_run_extract_file(#{string() => any()}) -> integer().
 xal_run_extract_file(Opts) ->
     InPath = al_map_get_or(Opts, "file", nil),
+    OutPath = al_map_get_or(Opts, "out", nil),
     case (InPath =:= nil orelse InPath =:= []) of
         true -> xal_err("missing --file <in.aln> (or pass --self-test / --help)");
         false -> case (not al_truthy(xal_regular_file_p(InPath))) of
             true -> xal_err(("input file not found: " ++ InPath));
-            false -> T0 = sys_time_ns(),
-            RootsS = al_map_get_or(Opts, "roots", nil),
-            Roots = case (RootsS =:= nil orelse RootsS =:= []) of
-                true -> nil;
-                false -> xal_split_commas(RootsS, 0, 0, nil)
-            end,
-            Src = read_file(InPath),
-            Pres = case ((not (RootsS =:= nil orelse RootsS =:= [])) andalso (Roots =:= nil orelse Roots =:= [])) of
-                true -> al_cons(nil, "--roots needs at least one name");
-                false -> case (Roots =:= nil orelse Roots =:= []) of
-                    true -> xal_parse_lisp_guarded(Src);
-                    false -> xal_parse_lisp_for_roots(Src)
-                end
-            end,
-            case al_null(al_car(Pres)) of
-                true -> xal_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
-                false ->
-                    ModName = al_map_get_or(Opts, "module", "AlienExtracted"),
-                    OutPath = al_map_get_or(Opts, "out", nil),
-                    WantStats = al_map_get_or(Opts, "stats", nil),
-                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(
-                        xal_t18c_lean_erase_forms(al_cdr(Pres), nil),
-                        ModName,
-                        case al_truthy(maps:get("import-prelude", Opts, nil)) of
-                            true -> open;
-                            false -> nil
+            false -> case (not al_null(xal_validate_out_path(OutPath, [InPath]))) of
+                true -> xal_err(xal_validate_out_path(OutPath, [InPath]));
+                false -> T0 = sys_time_ns(),
+                RootsS = al_map_get_or(Opts, "roots", nil),
+                Roots = case (RootsS =:= nil orelse RootsS =:= []) of
+                    true -> nil;
+                    false -> xal_split_commas(RootsS, 0, 0, nil)
+                end,
+                Rd = xal_safe_read_file(InPath),
+                case al_null(al_car(Rd)) of
+                    true -> xal_err(al_cdr(Rd));
+                    false ->
+                        Src = al_cdr(Rd),
+                        Pres = case ((not (RootsS =:= nil orelse RootsS =:= [])) andalso (Roots =:= nil orelse Roots =:= [])) of
+                            true -> al_cons(nil, "--roots needs at least one name");
+                            false -> case (Roots =:= nil orelse Roots =:= []) of
+                                true -> xal_parse_lisp_guarded(Src);
+                                false -> xal_parse_lisp_for_roots(Src)
+                            end
                         end,
-                        Roots
-                    ),
-                    case (Ok =:= nil orelse Ok =:= []) of
-                        true -> xal_err(Res);
-                        false ->
-                            Ms = xal_ms_since(T0),
-                            StLine = xal_format_stats(Dcnt, true, Lcnt, Ms),
-                            case (not (OutPath =:= nil orelse OutPath =:= [])) of
-                                true ->
-                                    write_file(OutPath, Res),
-                                    case al_truthy(WantStats) of
-                                        true -> print(StLine);
-                                        false -> nil
-                                    end;
-                                false ->
-                                    xal_write_stdout(Res),
-                                    case al_truthy(WantStats) of
-                                        true -> xal_write_stderr((StLine ++ "\n"));
-                                        false -> nil
-                                    end
-                            end,
-                            0
-                    end
+                        case al_null(al_car(Pres)) of
+                            true -> xal_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
+                            false ->
+                                ModName = al_map_get_or(Opts, "module", "AlienExtracted"),
+                                WantStats = al_map_get_or(Opts, "stats", nil),
+                                case (not al_truthy(xal_as_valid_lean_mod_p(ModName))) of
+                                    true -> xal_err(("invalid Lean --module name: " ++ ModName));
+                                    false ->
+                                        {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(
+                                            xal_t18c_lean_erase_forms(al_cdr(Pres), nil),
+                                            ModName,
+                                            case al_truthy(maps:get("import-prelude", Opts, nil)) of
+                                                true -> open;
+                                                false -> nil
+                                            end,
+                                            Roots
+                                        ),
+                                        case (Ok =:= nil orelse Ok =:= []) of
+                                            true -> xal_err(Res);
+                                            false ->
+                                                Ms = xal_ms_since(T0),
+                                                StLine = xal_format_stats(Dcnt, true, Lcnt, Ms),
+                                                case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                                                    true ->
+                                                        Werr = xal_safe_write_out(OutPath, Res, [InPath]),
+                                                        case (not (Werr =:= nil orelse Werr =:= [])) of
+                                                            true -> xal_err(Werr);
+                                                            false ->
+                                                                case al_truthy(WantStats) of
+                                                                    true -> print(StLine);
+                                                                    false -> nil
+                                                                end,
+                                                                0
+                                                        end;
+                                                    false ->
+                                                        xal_write_stdout(Res),
+                                                        case al_truthy(WantStats) of
+                                                            true -> xal_write_stderr((StLine ++ "\n"));
+                                                            false -> nil
+                                                        end,
+                                                        0
+                                                end
+                                        end
+                                end
+                        end
+                end
             end
         end
     end.
 
 %% Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
 % local
-% !caps: (!io !fs)
+% !caps: (!io !fs !exec !try)
 % -spec xal_run_emit_prelude(#{string() => any()}) -> integer().
 xal_run_emit_prelude(Opts) ->
     OutPath = al_map_get_or(Opts, "out", nil),
     Res = xal_emit_prelude_standalone(),
     case (not (OutPath =:= nil orelse OutPath =:= [])) of
-        true -> write_file(OutPath, Res);
-        false -> xal_write_stdout(Res)
-    end,
-    0.
+        true ->
+            Werr = xal_safe_write_out(OutPath, Res, nil),
+            case (not (Werr =:= nil orelse Werr =:= [])) of
+                true -> xal_err(Werr);
+                false -> 0
+            end;
+        false ->
+            xal_write_stdout(Res),
+            0
+    end.
 
 %% Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 % !caps: (!io !fs !exec !actors !try)

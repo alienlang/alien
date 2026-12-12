@@ -341,7 +341,7 @@ object AcrReload {
                         lId == 0L -> {
                             return Res.err("xao7: empty obj_id")
                         }
-                        !((flags and 2L) == 0L) == (lIn == 0L) -> {
+                        !(((flags and 2L) == 0L) == (lIn == 0L)) -> {
                             return Res.err("xao7: init flag does not match init_sym length")
                         }
                         (isA64 != null && !((lTb and 3L) == 0L)) -> {
@@ -522,10 +522,10 @@ object AcrReload {
             (tag == "UNIQ_EXPORT" || tag == "UNIQ_CHECKED" || tag == "CAP_EXPORT" || tag == "CAP_CHECKED") -> {
                 return (n == 2L &&
                     xao1NameOk(a, 0L) &&
-                    run {
+                    (run {
                         val v = parseNonnegDec(b, 0L, 0L, 1152921504606846975L)
                         (v >= 0L && (!(tag == "CAP_CHECKED") || xaoCchkMaskOk(v)))
-                    } != null)
+                    }) != null)
             }
             else -> {
                 return null
@@ -535,7 +535,7 @@ object AcrReload {
 
     // Resolve BTBL/EXPORT cdata fields, using -2 for symbols that will be linked externally.
     private fun xao1RefOffset(name: String, sizes: Map<String, Long>): Long {
-        if (stringEqAt(name, 0L, "@cdata+") != null) {
+        if ((stringEqAt(name, 0L, "@cdata+")) != null) {
             if (name.length == 7L) {
                 return -1L
             } else {
@@ -746,10 +746,10 @@ object AcrReload {
                 !(actualSha == expectedSha256) -> {
                     return Res.err("xao: sha256 mismatch")
                 }
-                stringEqAt(raw, 0L, "XAO7") != null -> {
+                (stringEqAt(raw, 0L, "XAO7")) != null -> {
                     return validateXao7Bytes(raw, actualSha, expectedArch)
                 }
-                stringEqAt(raw, 0L, "XAO1") != null -> {
+                (stringEqAt(raw, 0L, "XAO1")) != null -> {
                     return validateXao1Bytes(raw, actualSha, expectedArch)
                 }
                 else -> {
@@ -1329,7 +1329,7 @@ object AcrReload {
             }
             is ReloadRegReq.Regfleetcommitted -> {
                 val owner = req.owner
-                return Pair(st, if (member(owner, st.committed) != null) ReloadRegResp.Regok("committed") else ReloadRegResp.Regerr("not committed"))
+                return Pair(st, if ((member(owner, st.committed)) != null) ReloadRegResp.Regok("committed") else ReloadRegResp.Regerr("not committed"))
             }
             is ReloadRegReq.Regforgetfleet -> {
                 val owner = req.owner
@@ -2607,7 +2607,7 @@ object AcrReload {
             workers == null -> {
                 return null
             }
-            member(workers.first, workers.second) != null -> {
+            (member(workers.first, workers.second)) != null -> {
                 return true
             }
             else -> {

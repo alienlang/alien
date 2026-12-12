@@ -12,12 +12,12 @@ fun xaBeX64WideOpsP(ops: Any?, valtbl: Any?): Any? {
         !pairp(ops) -> {
             return null
         }
-        run {
+        (run {
             val op = ops.first
             (pairp(op) &&
                 ((xaAirVOpTag(op) == "imm-type" && xaBeX64WideTyP(xaAirVOpArg1(op)) != null) ||
-                    (xaAirVOpTag(op) == "var" && xaBeX64WideTyP(xaAirVOpType(op, valtbl)) != null)))
-        } != null -> {
+                    (xaAirVOpTag(op) == "var" && (xaBeX64WideTyP(xaAirVOpType(op, valtbl))) != null)))
+        }) != null -> {
             return true
         }
         else -> {
@@ -117,7 +117,7 @@ fun xaBeX64WideAbiBlks(blks: Any?, b: Any?, nb: Any?, valtbl: Any?): Any? {
                 return hit
             }
             ((top == "ret" || xaAirVTailcallOpP(top) != null) &&
-                xaBeX64WideOpsP(xaAirTermArgs(tm), valtbl) != null) -> {
+                (xaBeX64WideOpsP(xaAirTermArgs(tm), valtbl)) != null) -> {
                 return "a " + top + " operand"
             }
             else -> {
@@ -136,7 +136,7 @@ fun xaBeX64WideAbiInsts(insts: Any?, i: Any?, n: Any?, valtbl: Any?): Any? {
         val opstr = xaAirInstOp(ins).toString()
         if (xaBeX64CallOpP(opstr) != null &&
             (xaBeX64WideDstsP(xaAirInstDsts(ins)) != null ||
-                xaBeX64WideOpsP(xaAirInstArgs(ins), valtbl) != null)) {
+                (xaBeX64WideOpsP(xaAirInstArgs(ins), valtbl)) != null)) {
             return "a " + opstr + " argument or result"
         } else {
             return xaBeX64WideAbiInsts(insts, i + 1L, n, valtbl)
@@ -876,7 +876,7 @@ fun xaBeX64LowerInstOpLc(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?
             val ldn = ldnR.first
             val st0 = if (srcR == ag) ldnR.second else xaBeX64LoadOpGpr(opA, 11L, locMap, vmap, fr, null, dataMap, ldnR.second)
             when {
-                xaBeX64NzCtzP(ctx, d0) != null -> {
+                (xaBeX64NzCtzP(ctx, d0)) != null -> {
                     val __th_1 = if (rD == srcR) st0 else xaBeX64Emit(listOf(163L, rD, rD), st0)
                     val __th_2 = xaBeX64Emit(listOf(189L, rD, srcR), __th_1)
                     return xaBeX64StoreGpr(d0Xloc, rD, __th_2)
@@ -1042,8 +1042,8 @@ fun xaBeX64LowerInstOpLc(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?
 fun xaBeX64LowerInstOpLf(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?, opstr: Any?, c0: Any?, c2: Any?, args: Any?, dsts: Any?, dataMap: Any?, locMap: Any?, vmap: Any?, fr: Any?, valtbl: Any?, hasD0: Any?, d0: Any?, d0Ty: Any?, d0Xloc: Any?): Any? {
     when {
         opstr == "l.fix.word" -> {
-            if (xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null ||
-                xaBeX64OpShl3P(args.first, airFn) != null) {
+            if ((xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != null ||
+                (xaBeX64OpShl3P(args.first, airFn)) != null) {
                 return xaBeX64MoveOpToXloc(d0Xloc, args.first, locMap, vmap, fr, null, dataMap, st)
             } else {
                 val rD = if (xaBeX64OpGprId(d0Xloc) >= 0L) xaBeX64OpGprId(d0Xloc) else 11L
@@ -1411,7 +1411,7 @@ fun xaBeX64LowerInstOpLz(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?
                 !(sty == "b1") -> {
                     xaBeX64WrapRegWidth(rD, sty, null, st1)
                 }
-                xaAirOptLCmpResultP(srcOp, valtbl) != null -> {
+                (xaAirOptLCmpResultP(srcOp, valtbl)) != null -> {
                     st1
                 }
                 else -> {
@@ -2014,7 +2014,7 @@ fun xaBeX64LowerInstOpV(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?,
         fast != null -> {
             return fast
         }
-        xaBeX64VWideInstP(opstr, args, d0Ty, valtbl) != null -> {
+        (xaBeX64VWideInstP(opstr, args, d0Ty, valtbl)) != null -> {
             error("x64 SIMD: 256-bit " + opstr + " has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst " + formatSexp(d0Xloc) + " args " + formatSexp(args))
         }
         opstr == "v.load" -> {

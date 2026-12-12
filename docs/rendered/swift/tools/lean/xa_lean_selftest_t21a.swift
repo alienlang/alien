@@ -147,7 +147,7 @@ private func xalStT21aChkNegs(_ cases: Any?, _ n: Int64) -> Any? {
             let (ok, msg, _dc, _lc) = xalTranslateProgramOpts(pr.1, "T21aNeg", nil)
             if ok != nil {
                 return (nil, "accepted negative case: " + src)
-            } else if !(xalStrContainsP(msg, want) != nil) {
+            } else if !((xalStrContainsP(msg, want)) != nil) {
                 return (nil, "wrong diagnostic (" + msg + ") expected (" + want + ")")
             } else {
                 return xalStT21aChkNegs(cases.1, n + 1)
@@ -159,42 +159,42 @@ private func xalStT21aChkNegs(_ cases: Any?, _ n: Int64) -> Any? {
 /// Verifies structural properties of extracted positive Lean code: typed `structure` without proof field,
 /// erased untyped `AVal` path (no `AVal.rawStruct` / `__struct_userid` / `__struct_port`), and 0 `sorry`.
 private func xalStT21aModelOkP(_ c1: String, _ c2: String) -> Bool {
-    return (!(xalStrContainsP(c1, "sorry") != nil) &&
-        !(xalStrContainsP(c2, "sorry") != nil) &&
-        xalStrContainsP(c1, "structure Userid where\n  val : Int") != nil &&
-        xalStrContainsP(c1, "structure Port where\n  val : Int") != nil &&
-        xalStrContainsP(c1, "structure Meters where\n  val : Float") != nil &&
-        xalStrContainsP(c1, "structure Name where\n  val : List UInt8") != nil &&
-        xalStrContainsP(c1, "structure Id (a : Type) where\n  val : Int") != nil &&
-        !(xalStrContainsP(c1, "__struct_userid") != nil) &&
-        !(xalStrContainsP(c1, "__struct_port") != nil) &&
-        !(xalStrContainsP(c1, "__struct_meters") != nil) &&
-        !(xalStrContainsP(c1, "AVal.rawStruct 0 \"__struct_userid\"") != nil) &&
-        xalStrContainsP(
+    return (!((xalStrContainsP(c1, "sorry")) != nil) &&
+        !((xalStrContainsP(c2, "sorry")) != nil) &&
+        (xalStrContainsP(c1, "structure Userid where\n  val : Int")) != nil &&
+        (xalStrContainsP(c1, "structure Port where\n  val : Int")) != nil &&
+        (xalStrContainsP(c1, "structure Meters where\n  val : Float")) != nil &&
+        (xalStrContainsP(c1, "structure Name where\n  val : List UInt8")) != nil &&
+        (xalStrContainsP(c1, "structure Id (a : Type) where\n  val : Int")) != nil &&
+        !((xalStrContainsP(c1, "__struct_userid")) != nil) &&
+        !((xalStrContainsP(c1, "__struct_port")) != nil) &&
+        !((xalStrContainsP(c1, "__struct_meters")) != nil) &&
+        !((xalStrContainsP(c1, "AVal.rawStruct 0 \"__struct_userid\"")) != nil) &&
+        (xalStrContainsP(
             c1,
             "def wrap_p (v : AVal) : AVal := if (aIsRawStruct 0 \"__struct_pt\" 1) v then aTrue else AVal.nil"
-        ) != nil &&
-        xalStrContainsP(
+        )) != nil &&
+        (xalStrContainsP(
             c1,
             "def flag_p (v : AVal) : AVal := if aIsBoolMember v then aTrue else AVal.nil"
-        ) != nil &&
-        xalStrContainsP(c1, "theorem rt_uid_spec") != nil &&
-        xalStrContainsP(c1, "theorem use_port_spec") != nil &&
-        xalStrContainsP(c1, "theorem srv_port_spec") != nil &&
-        xalStrContainsP(c1, "theorem ep_ok_spec") != nil &&
-        xalStrContainsP(c1, "theorem tag_u_spec") != nil &&
-        xalStrContainsP(c1, "theorem eq_uid_spec") != nil &&
-        xalStrContainsP(c1, "theorem eq_name_spec") != nil &&
-        xalStrContainsP(c1, "theorem uid_p_ok_spec") != nil &&
-        xalStrContainsP(c1, "theorem opt_uid_spec") != nil &&
-        xalStrContainsP(c1, "theorem mk_opt_uid_spec") != nil &&
-        xalStrContainsP(c1, "theorem eq_b_spec") != nil &&
-        xalStrContainsP(c1, "theorem opt_port_spec") != nil &&
-        xalStrContainsP(c1, "theorem uid_p_req_spec") != nil &&
-        xalStrContainsP(c2, "theorem ok_mod_spec") != nil &&
-        xalStrContainsP(c2, "theorem ok_mport_spec") != nil &&
-        xalStrContainsP(c2, "theorem peek_buf_spec") != nil &&
-        xalStrContainsP(c2, "theorem peek_ids_spec") != nil)
+        )) != nil &&
+        (xalStrContainsP(c1, "theorem rt_uid_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem use_port_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem srv_port_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem ep_ok_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem tag_u_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem eq_uid_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem eq_name_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem uid_p_ok_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem opt_uid_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem mk_opt_uid_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem eq_b_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem opt_port_spec")) != nil &&
+        (xalStrContainsP(c1, "theorem uid_p_req_spec")) != nil &&
+        (xalStrContainsP(c2, "theorem ok_mod_spec")) != nil &&
+        (xalStrContainsP(c2, "theorem ok_mport_spec")) != nil &&
+        (xalStrContainsP(c2, "theorem peek_buf_spec")) != nil &&
+        (xalStrContainsP(c2, "theorem peek_ids_spec")) != nil)
 }
 
 /// Extracts and writes one kernel-negative `.lean` file, returning `(cons t (list key path))` or `(cons nil err)`.
@@ -242,8 +242,8 @@ private func xalStT21aChkKnegs(_ jobs: Any?, _ leanBin: Any?, _ tmpDir: Any?, _ 
         let e = xalStGetLeanRes(leanBin, tmpDir, resMap, nth(0, j), nth(1, j), usePre)
         let out = nth(1, e) + "\n" + nth(2, e)
         if (!(nth(0, e) == 0) &&
-            (xalStrContainsP(out, "unsolved goals") != nil ||
-                xalStrContainsP(out, "could not synthesize default value") != nil)) {
+            ((xalStrContainsP(out, "unsolved goals")) != nil ||
+                (xalStrContainsP(out, "could not synthesize default value")) != nil)) {
             return xalStT21aChkKnegs(jobs.1, leanBin, tmpDir, resMap, usePre, n + 1)
         } else {
             return (nil, nth(0, j) + " rc=" + String(nth(0, e)) + " out=" + out)
@@ -306,17 +306,17 @@ func xalStFinishT21a(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: An
         let e1 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t21a_pos", st[0], usePre)
         let e2 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t21a_mod", st[1], usePre)
         let ok1 = (nth(0, e1) == 0 &&
-            xalStNoSorryAxP(nth(1, e1), nth(2, e1)) != nil &&
-            xalStNoWarnP(nth(1, e1), nth(2, e1)) != nil)
+            (xalStNoSorryAxP(nth(1, e1), nth(2, e1))) != nil &&
+            (xalStNoWarnP(nth(1, e1), nth(2, e1))) != nil)
         let ok2 = (nth(0, e2) == 0 &&
-            xalStNoSorryAxP(nth(1, e2), nth(2, e2)) != nil &&
-            xalStNoWarnP(nth(1, e2), nth(2, e2)) != nil)
+            (xalStNoSorryAxP(nth(1, e2), nth(2, e2))) != nil &&
+            (xalStNoWarnP(nth(1, e2), nth(2, e2))) != nil)
         let kr = xalStT21aChkKnegs(st[2], leanBin, tmpDir, resMap, usePre, 0)
         let pass = (st[5] != nil && ok1 != nil && ok2 != nil && kr.0 != nil)
         return xalStReport(
             "t21a-newtypes-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[3]) + " extract_rej=" + String(st[4]) + " kernel_refuted=" + String(kr.1) + "/" + String(kr.1) : "mok=" + (st[5] != nil ? "t" : "nil") + " ok1=" + (ok1 != nil ? "t" : "nil") + " rc1=" + String(nth(0, e1)) + " err1=" + nth(2, e1) + " ok2=" + (ok2 != nil ? "t" : "nil") + " rc2=" + String(nth(0, e2)) + " err2=" + nth(2, e2) + " kneg=" + (kr.0 != nil ? "ok" : String(kr.1)))
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[3]) + " extract_rej=" + String(st[4]) + " kernel_refuted=" + String(kr.1) + "/" + String(kr.1) : "mok=" + ((st[5] != nil ? "t" : "nil")) + " ok1=" + ((ok1 != nil ? "t" : "nil")) + " rc1=" + String(nth(0, e1)) + " err1=" + nth(2, e1) + " ok2=" + ((ok2 != nil ? "t" : "nil")) + " rc2=" + String(nth(0, e2)) + " err2=" + nth(2, e2) + " kneg=" + ((kr.0 != nil ? "ok" : String(kr.1))))
         )
     }
 }

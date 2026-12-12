@@ -1346,7 +1346,7 @@ enum AcrHttpPool {
             let body = sub(ticket, 32, Int64(ticket.count))
             let d0 = (now0 < 0 ? nil : Psk.tlsPskDecodeClientTicket(body, now0))
             let d1 = ((d0 == nil && now0 >= 0) ? Psk.tlsPskDecodeClientTicket(body, now0 + 1) : d0)
-            if (d1 != nil && Psk.tlsPskClientFreshP(d1, (d0 == nil ? now0 + 1 : now0)) != nil) {
+            if (d1 != nil && (Psk.tlsPskClientFreshP(d1, (d0 == nil ? now0 + 1 : now0))) != nil) {
                 return ticket
             } else {
                 return ""
@@ -1800,7 +1800,7 @@ enum AcrHttpPool {
                     xaTry({ () -> Bool in Tls.acrTlsClose(conn) })
                     return [nil, resumed, tkt]
                 } else {
-                    let a1 = (Int64(auth.count) > 0 ? auth : (Int64(sni.count) > 0 ? sni : host) + ":" + String(port))
+                    let a1 = (Int64(auth.count) > 0 ? auth : ((Int64(sni.count) > 0 ? sni : host)) + ":" + String(port))
                     let cli = H2.acrH2ConnectTransportOpts(sp.0, a1, "https", cap)
                     return [cli, resumed, tkt]
                 }
@@ -2014,7 +2014,7 @@ enum AcrHttpPool {
         let reqPath = (Int64(path.count) > 0 ? path : "/")
         let tmo = clampPos(timeoutMs, pool.opts.requestTimeoutMs, 1, 86400000)
         let deadlineNs = Net.acrMonotonicNs() + (tmo * 1000000)
-        if !(Hp.httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+        if !((Hp.httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
             Hp.wireAtomP(reqPath) != nil &&
             Hp.wireAtomP(host) != nil &&
             port > 0) {
@@ -2591,7 +2591,7 @@ enum AcrHttpPool {
             return Res.err(HttpPoolErr.poolerrinvalid(code))
         } else if !(scheme == "http" || scheme == "https") {
             return Res.err(HttpPoolErr.poolerrinvalid("ERR_POOL_SCHEME"))
-        } else if !(Hp.httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
+        } else if !((Hp.httpTokenRangeP(method, 0, Int64(method.count))) != nil &&
             !(method == "CONNECT") &&
             Hp.wireAtomP(reqPath) != nil &&
             poolH1HeadersSafeP(headers, mapKeys(headers))) {
@@ -2606,7 +2606,7 @@ enum AcrHttpPool {
             let to_2 = (buildTlsOpts(pool.opts.tlsOpts, d.tlsOpts, "", "")).filter { $0.key != "session-ticket" }
             let topts = to_2.merging(["sni": Hc.httpAuthoritySplit(auth).0]) { _, new in new }
             let nr = o.noReuse
-            let origin = dialOriginKey(scheme, ip, port, auth, d.partitionKey, topts, mb) + (nr != nil ? "#no-reuse" : "#ex")
+            let origin = dialOriginKey(scheme, ip, port, auth, d.partitionKey, topts, mb) + ((nr != nil ? "#no-reuse" : "#ex"))
             let wire = Hc.formatHttpRequestWire(
                 ip,
                 port,

@@ -524,13 +524,16 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(al_string_downcase(al_str(al_head(pat))), ":"));
 }
 
-/// True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+/// True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 [[nodiscard]] bool xae_t18_valid_var_sym_p(auto x) {
   if (al_is_null(x) || al_eq(x, true) || (!al_is_sym(x))) {
     return false;
   } else {
     const auto s = al_string_downcase(al_str(x));
-    return ((!(al_equal(s, "nil"))) && (!(al_equal(s, "t"))) && (!al_truthy(xae_t15_kw_sym_p(s))));
+    return ((!(al_equal(s, "nil"))) &&
+      (!(al_equal(s, "t"))) &&
+      (!(al_equal(s, "_"))) &&
+      (!al_truthy(xae_t15_kw_sym_p(s))));
   }
 }
 
@@ -1991,6 +1994,7 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto b = al_head(bnds);
     const auto var = al_at_c<0>(b);
+    const auto rawt = al_at_c<1>(b);
     const auto init = al_at_c<2>(b);
     const auto [v, ng] = xae_eval_nt_d(init, cur_lenv, genv, d);
     if (al_is_null(v)) {
@@ -2002,17 +2006,37 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       const auto nl = al_cons(al_cons(var, v), cur_lenv);
       const auto ng2 = al_if(((xae_genv_hot_redef(ng) == int64_t{0}) && al_truthy(xae_hot_bi_p(var))), [&]() { return al_put(ng, int64_t{16}, int64_t{1}); }, [&]() { return ng; });
-      return xae_t18_eval_some_loop(
-        al_tail(bnds),
-        nl,
-        base_lenv,
-        ng2,
-        is_if,
-        body,
-        has_else,
-        else_e,
-        d
-      );
+      if (al_is_null(rawt)) {
+        return xae_t18_eval_some_loop(
+          al_tail(bnds),
+          nl,
+          base_lenv,
+          ng2,
+          is_if,
+          body,
+          has_else,
+          else_e,
+          d
+        );
+      } else {
+        const auto [_ok, ng3] = xae_t12_check_typed_binder(
+          al_list(var, rawt),
+          nl,
+          ng2,
+          (is_if ? "if-some" : "when-some")
+        );
+        return xae_t18_eval_some_loop(
+          al_tail(bnds),
+          nl,
+          base_lenv,
+          ng3,
+          is_if,
+          body,
+          has_else,
+          else_e,
+          d
+        );
+      }
     }
   }
 }

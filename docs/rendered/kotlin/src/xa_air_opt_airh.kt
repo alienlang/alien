@@ -45,7 +45,7 @@ private fun xaAirOptHFilterRpreds(preds: Any?, rpoNum: Any?, acc: Any?): Any? {
         return xaAirOptHFilterRpreds(
             preds.second,
             rpoNum,
-            if (xaAirOptRnHas(rpoNum, p) != null) Pair(p, acc) else acc
+            if ((xaAirOptRnHas(rpoNum, p)) != null) Pair(p, acc) else acc
         )
     }
 }
@@ -57,7 +57,7 @@ private fun xaAirOptHRpreds(preds: Any?, rpoNum: Any?): Any? {
             return preds
         }
         preds.second == null -> {
-            if (xaAirOptRnHas(rpoNum, preds.first) != null) {
+            if ((xaAirOptRnHas(rpoNum, preds.first)) != null) {
                 return preds
             } else {
                 return null
@@ -678,7 +678,7 @@ fun xaAirOptHOpSmallConstP(opnd: Any?, cintM: Any?): Any? {
 
 // Checks whether a 'var operand is known to come from a fixnum right-shift by 1..60 bits.
 fun xaAirOptHOpShr1P(opnd: Any?, shr1M: Any?): Any? {
-    return (xaAirVOpTag(opnd) == "var" && xaAirOptPmapHasP(shr1M, xaAirVOpArg1(opnd)) != null)
+    return (xaAirVOpTag(opnd) == "var" && (xaAirOptPmapHasP(shr1M, xaAirVOpArg1(opnd))) != null)
 }
 
 // Intersects two string-keyed maps, retaining only keys present in both with equal values.
@@ -759,8 +759,8 @@ private fun xaAirOptHFactsResult(singleDst: Any?, opstr: Any?, args: Any?, cintM
         pairp(args.second)) {
         val a0 = nth(0L, args)
         val a1 = nth(1L, args)
-        if ((xaAirOptHOpSmallConstP(a0, cintM) != null && xaAirOptHOpShr1P(a1, shr1M) != null) ||
-            (xaAirOptHOpSmallConstP(a1, cintM) != null && xaAirOptHOpShr1P(a0, shr1M) != null)) {
+        if (((xaAirOptHOpSmallConstP(a0, cintM)) != null && (xaAirOptHOpShr1P(a1, shr1M)) != null) ||
+            ((xaAirOptHOpSmallConstP(a1, cintM)) != null && (xaAirOptHOpShr1P(a0, shr1M)) != null)) {
             return "fix"
         } else {
             return null
@@ -853,7 +853,7 @@ private fun xaAirOptHFactsShr1Map(opstr: Any?, d0: Any?, args: Any?, cintM: Any?
         (opstr == "h.refine" &&
             stringp(d0) &&
             pairp(args) &&
-            xaAirOptHOpShr1P(args.first, shr1M) != null) -> {
+            (xaAirOptHOpShr1P(args.first, shr1M)) != null) -> {
             return xaAirOptPmapPut(shr1M, d0, true)
         }
         else -> {
@@ -902,7 +902,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
                 val kind = xaAirVOpArg1(nth(0L, args))
                 val xOp = nth(1L, args)
                 val xf = xaAirOptHOpFacts(xOp, fm)
-                val canElide = (xaAirOptHFactsSatisfyP(xf, kind) != null && !(xaAirOptTagsHasP(facts0, "unique") != null))
+                val canElide = ((xaAirOptHFactsSatisfyP(xf, kind)) != null && !((xaAirOptTagsHasP(facts0, "unique")) != null))
                 if (canElide != null) {
                     if (xaAirVOpTag(xOp) == "var") {
                         val nsubst = xaAirOptHFactsCheckSubst(subst, chkM, d0, xOp, kind)
@@ -1141,10 +1141,10 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                             val f1 = xaAirOptHOpFacts(nth(1L, args), fm)
                             val a1 = run {
                                 when {
-                                    xaAirOptHFactsSatisfyP(f1, "string") != null -> {
+                                    (xaAirOptHFactsSatisfyP(f1, "string")) != null -> {
                                         xaAirOptAttrsSet(attrs, "k1", "string")
                                     }
-                                    xaAirOptHFactsSatisfyP(f1, "vec") != null -> {
+                                    (xaAirOptHFactsSatisfyP(f1, "vec")) != null -> {
                                         xaAirOptAttrsSet(attrs, "k1", "vec")
                                     }
                                     else -> {
@@ -1155,7 +1155,7 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                             val a2 = run {
                                 if (rtn == "rt_b_at" &&
                                     pairp(args.second.second) &&
-                                    xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(2L, args), fm), "fix") != null) {
+                                    (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(2L, args), fm), "fix")) != null) {
                                     xaAirOptAttrsSet(a1, "k2", "fix")
                                 } else {
                                     a1
@@ -1164,7 +1164,7 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                             return Pair(a2, null)
                         }
                         (rtn == "rt_b_f64" || rtn == "rt_b_f64_i64" || rtn == "rt_b_f64_to_str") -> {
-                            if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) {
+                            if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) {
                                 return Pair(xaAirOptAttrsSet(attrs, "k1", "fix"), null)
                             } else {
                                 return null
@@ -1187,14 +1187,14 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                     val f0 = xaAirOptHOpFacts(a0, fm)
                     val v = if (xaAirVOpTag(a0) == "var") xaAirVOpArg1(a0) else null
                     when {
-                        (xaAirOptHFactsSatisfyP(f0, "pair") != null ||
-                            (xaAirOptHFactsSatisfyP(f0, "list") != null && xaAirOptHFactsNonNilP(f0) != null)) -> {
+                        ((xaAirOptHFactsSatisfyP(f0, "pair")) != null ||
+                            ((xaAirOptHFactsSatisfyP(f0, "list")) != null && xaAirOptHFactsNonNilP(f0) != null)) -> {
                             return Pair(xaAirOptAttrsSet(attrs, "k0", "pair"), null)
                         }
                         xaAirOptHFactsNonNilP(f0) != null -> {
                             return Pair(xaAirOptAttrsSet(attrs, "non-nil", true), if (v == null) null else Pair(v, "pair"))
                         }
-                        xaAirOptHFactsSatisfyP(f0, "list") != null -> {
+                        (xaAirOptHFactsSatisfyP(f0, "list")) != null -> {
                             return Pair(xaAirOptAttrsSet(attrs, "k0", "list"), null)
                         }
                         else -> {
@@ -1212,15 +1212,15 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
             c2 == 118L -> {
                 when {
                     opstr == "h.vec.len" -> {
-                        if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "vec") != null) {
+                        if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "vec")) != null) {
                             return Pair(xaAirOptAttrsSet(attrs, "k0", "vec"), null)
                         } else {
                             return null
                         }
                     }
                     (opstr == "h.vec.ref" && pairp(args.second)) -> {
-                        val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "vec") != null) xaAirOptAttrsSet(attrs, "k0", "vec") else attrs
-                        val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
+                        val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "vec")) != null) xaAirOptAttrsSet(attrs, "k0", "vec") else attrs
+                        val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
                         return Pair(a2, null)
                     }
                     else -> {
@@ -1231,20 +1231,20 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
             c2 == 115L -> {
                 when {
                     opstr == "h.str.len" -> {
-                        if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "string") != null) {
+                        if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "string")) != null) {
                             return Pair(xaAirOptAttrsSet(attrs, "k0", "string"), null)
                         } else {
                             return null
                         }
                     }
                     (opstr == "h.str.byte" && pairp(args.second)) -> {
-                        val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "string") != null) xaAirOptAttrsSet(attrs, "k0", "string") else attrs
-                        val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
+                        val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "string")) != null) xaAirOptAttrsSet(attrs, "k0", "string") else attrs
+                        val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
                         return Pair(a2, null)
                     }
                     (opstr == "h.sub" && pairp(args.second)) -> {
-                        val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix") != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
-                        val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
+                        val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix")) != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
+                        val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
                         return Pair(a2, null)
                     }
                     else -> {
@@ -1255,13 +1255,13 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
             c2 == 109L -> {
                 when {
                     (opstr == "h.map.get" && pairp(args.second)) -> {
-                        val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "map") != null) xaAirOptAttrsSet(attrs, "k0", "map") else attrs
-                        val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "symbol") != null) xaAirOptAttrsSet(a1, "k1", "symbol") else a1
+                        val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "map")) != null) xaAirOptAttrsSet(attrs, "k0", "map") else attrs
+                        val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "symbol")) != null) xaAirOptAttrsSet(a1, "k1", "symbol") else a1
                         return Pair(a2, null)
                     }
                     ((opstr == "h.mul" || opstr == "h.mod") && pairp(args.second)) -> {
-                        val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix") != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
-                        val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
+                        val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix")) != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
+                        val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
                         return Pair(a2, null)
                     }
                     else -> {
@@ -1270,15 +1270,15 @@ fun xaAirOptHEnrichConsumer(opstr: Any?, args: Any?, attrs: Any?, fm: Any?): Any
                 }
             }
             (c2 == 102L && opstr == "h.f64.unbox") -> {
-                if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "f64") != null) {
+                if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "f64")) != null) {
                     return Pair(xaAirOptAttrsSet(attrs, "k0", "f64"), null)
                 } else {
                     return null
                 }
             }
             (pairp(args.second) && xaAirOptHFix2OpP(opstr) != null) -> {
-                val a1 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix") != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
-                val a2 = if (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix") != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
+                val a1 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "fix")) != null) xaAirOptAttrsSet(attrs, "k0", "fix") else attrs
+                val a2 = if ((xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "fix")) != null) xaAirOptAttrsSet(a1, "k1", "fix") else a1
                 return Pair(a2, null)
             }
             else -> {
@@ -1352,9 +1352,9 @@ fun xaAirOptHFindLhBparams(rpo: Any?, blocks: Any?, predsM: Any?, inEdgesM: Any?
         val blk = blocks[b.toInt()]
         if (!(b == 0L) &&
             pairp(xaAirBlkParams(blk)) &&
-            !(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler") != null) &&
+            !((xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) != null) &&
             !(xaAirOptHHasHandlerInEdgeP(inEdgesM[b]) != null) &&
-            xaAirOptHHasBackedgeP(predsM[b], xaAirOptRnGet(rpoNum, b), rpoNum) != null) {
+            (xaAirOptHHasBackedgeP(predsM[b], xaAirOptRnGet(rpoNum, b), rpoNum)) != null) {
             return xaAirOptHFindLhBparams(rpo.second, blocks, predsM, inEdgesM, rpoNum, Pair(b, acc))
         } else {
             return xaAirOptHFindLhBparams(rpo.second, blocks, predsM, inEdgesM, rpoNum, acc)
@@ -1425,7 +1425,7 @@ fun xaAirOptHLhScanInsts(insts: Any?, i: Any?, n: Any?, fm: Any?, condM: Any?, c
                     if ((opstr == "h.car" || opstr == "h.cdr") &&
                         pairp(args) &&
                         xaAirVOpTag(nth(0L, args)) == "var" &&
-                        xaAirOptHFactsNonNilP(xaAirOptHOpFacts(nth(0L, args), fm2)) != null) {
+                        (xaAirOptHFactsNonNilP(xaAirOptHOpFacts(nth(0L, args), fm2))) != null) {
                         val xv = xaAirVOpArg1(nth(0L, args))
                         xaAirOptHAddCarcdrParents(xv, carcdrM, xaAirOptFmapAdd(fm2, xv, listOf("kind", "pair")), 0L)
                     } else {
@@ -1486,7 +1486,7 @@ fun xaAirOptHLhScanRpo(rpo: Any?, blocks: Any?, predsM: Any?, inEdgesM: Any?, rp
         val insts = xaAirBlkInsts(blk)
         val inEdges = inEdgesM[b]
         val isHandler = (xaAirOptHHasHandlerInEdgeP(inEdges) != null ||
-            xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler") != null)
+            (xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) != null)
         val rpreds = if (b == 0L || isHandler != null) null else xaAirOptHRpreds(predsM[b], rpoNum)
         val allDone = if (rpreds == null) null else xaAirOptHAllDoneP(rpreds, exitM)
         val inFm = run {
@@ -1556,7 +1556,7 @@ fun xaAirOptHLhScanRpo(rpo: Any?, blocks: Any?, predsM: Any?, inEdgesM: Any?, rp
         val efm = nth(0L, sr)
         val ncond = nth(1L, sr)
         val ncarcdr = nth(4L, sr)
-        val pre = if (nth(3L, sr) != null) nth(2L, sr) else null
+        val pre = if ((nth(3L, sr)) != null) nth(2L, sr) else null
         return xaAirOptHLhScanRpo(
             rpo.second,
             blocks,
@@ -1641,7 +1641,7 @@ fun xaAirOptHHasHandlerInEdgeP(inEdges: Any?): Any? {
         inEdges == null -> {
             return null
         }
-        nth(2L, inEdges.first) != null -> {
+        (nth(2L, inEdges.first)) != null -> {
             return true
         }
         else -> {
@@ -1667,7 +1667,7 @@ fun xaAirOptHLivePreds(ps: Any?, liveM: Any?, bname: Any?, acc: Any?): Any? {
             ps.second,
             liveM,
             bname,
-            if (xaAirOptHEdgeLiveP(ps.first, liveM, bname) != null) Pair(ps.first, acc) else acc
+            if ((xaAirOptHEdgeLiveP(ps.first, liveM, bname)) != null) Pair(ps.first, acc) else acc
         )
     }
 }
@@ -1681,7 +1681,7 @@ fun xaAirOptHLiveInEdges(eds: Any?, liveM: Any?, bname: Any?, acc: Any?): Any? {
             eds.second,
             liveM,
             bname,
-            if (xaAirOptHEdgeLiveP(eds.first.first, liveM, bname) != null) Pair(eds.first, acc) else acc
+            if ((xaAirOptHEdgeLiveP(eds.first.first, liveM, bname)) != null) Pair(eds.first, acc) else acc
         )
     }
 }
@@ -1703,7 +1703,7 @@ fun xaAirOptHDecidedSucc(term: Any?, condM: Any?): Any? {
                 !(pairp(ci) && ci.first == "k") -> {
                     return null
                 }
-                nth(1L, ci) != null -> {
+                (nth(1L, ci)) != null -> {
                     return xaAirVOpArg1(tRef)
                 }
                 else -> {
@@ -1740,7 +1740,7 @@ private fun xaAirOptHFactsRpoLoop(rpo: Any?, blocks: List<Any?>, predsM: Any?, i
         val bparams = ap.first
         val pchg = ap.second
         val inEdges0 = inEdgesM[b]
-        val isHandler = (xaAirOptHHasHandlerInEdgeP(inEdges0) != null || xaAirOptTagsHasP(battrs, "handler") != null)
+        val isHandler = (xaAirOptHHasHandlerInEdgeP(inEdges0) != null || (xaAirOptTagsHasP(battrs, "handler")) != null)
         val rpreds = if (b == 0L || isHandler != null) null else xaAirOptHRpreds(predsM[b], rpoNum)
         val allDone = if (rpreds == null) null else xaAirOptHAllDoneP(rpreds, exitM)
         val lpreds = if (allDone != null && liveM.size > 0L) xaAirOptHLivePreds(rpreds, liveM, bname, null) else rpreds
@@ -1942,7 +1942,7 @@ fun xaAirOptHAnyBackedgeP(rpo: Any?, predsM: Any?, rpoNum: Any?): Any? {
         return null
     } else {
         val b = rpo.first
-        if (xaAirOptHHasBackedgeP(predsM[b], xaAirOptRnGet(rpoNum, b), rpoNum) != null) {
+        if ((xaAirOptHHasBackedgeP(predsM[b], xaAirOptRnGet(rpoNum, b), rpoNum)) != null) {
             return true
         } else {
             return xaAirOptHAnyBackedgeP(rpo.second, predsM, rpoNum)
@@ -1976,7 +1976,7 @@ private fun xaAirOptHFactsOne(blocks: Any?, mvM: Any?): Any? {
         mvM
     )
     val nt = xaAirOptSubstTerm(term, nth(6L, ir))
-    if (nth(7L, ir) != null || !(term == nt)) {
+    if ((nth(7L, ir)) != null || !(term == nt)) {
         return listOf(
             listOf(xaAirMkBlk(0L, xaAirBlkName(blk), params, ir.first, nt, xaAirBlkAttrs(blk))),
             true,
@@ -2297,7 +2297,7 @@ fun xaAirOptHCfoldInsts(insts: Any?, i: Any?, n: Any?, cvalM: Any?, cb1M: Any?, 
                 if (pairp(cv) &&
                     cv.first == "fix" &&
                     attrs == null &&
-                    xaAirOptHRefinePrefixOkP(insts, i + 1L, n, (cvalM + (d0 to cv))) != null) {
+                    (xaAirOptHRefinePrefixOkP(insts, i + 1L, n, (cvalM + (d0 to cv)))) != null) {
                     return xaAirOptHCfoldInsts(
                         insts,
                         i + 1L,
@@ -2527,13 +2527,13 @@ fun xaAirOptHDce(fn: Any?): Any? {
 // Rejects AIR-H candidates with instrumentation, a special entry ABI, or dynamic return arity.
 fun xaAirOptHInlineFnForbiddenAttrP(fn: Any?): Any? {
     val attrs = xaAirFnAttrs(fn)
-    return (xaAirVHasAttrP(attrs, "noinline") != null ||
-        xaAirVHasAttrP(attrs, "entry") != null ||
-        xaAirVHasAttrP(attrs, "noguard") != null ||
-        xaAirVHasAttrP(attrs, "prof-fid") != null ||
-        xaAirVHasAttrP(attrs, "trace") != null ||
-        xaAirVHasAttrP(attrs, "noreturn") != null ||
-        xaAirVHasAttrP(attrs, "var-results") != null)
+    return ((xaAirVHasAttrP(attrs, "noinline")) != null ||
+        (xaAirVHasAttrP(attrs, "entry")) != null ||
+        (xaAirVHasAttrP(attrs, "noguard")) != null ||
+        (xaAirVHasAttrP(attrs, "prof-fid")) != null ||
+        (xaAirVHasAttrP(attrs, "trace")) != null ||
+        (xaAirVHasAttrP(attrs, "noreturn")) != null ||
+        (xaAirVHasAttrP(attrs, "var-results")) != null)
 }
 
 // Checks whether any destination SSA value carries the "unique" FBIP ownership fact (blocking inlining).
@@ -2542,7 +2542,7 @@ fun xaAirOptHInlineDstsUniqueP(dsts: Any?, valtbl: Any?): Any? {
         dsts == null -> {
             return null
         }
-        xaAirVHasFactP(xaAirVValFacts(xaAirVDstName(dsts.first), valtbl), "unique") != null -> {
+        (xaAirVHasFactP(xaAirVValFacts(xaAirVDstName(dsts.first), valtbl), "unique")) != null -> {
             return true
         }
         else -> {
@@ -2558,8 +2558,8 @@ fun xaAirOptHInlineParamsOkP(params: Any?, valtbl: Any?): Any? {
     } else {
         val p = params.first
         val nm = xaAirVParamName(p)
-        if (xaAirVHasFactP(xaAirVParamFacts(p), "unique") != null ||
-            xaAirVHasFactP(xaAirVValFacts(nm, valtbl), "unique") != null) {
+        if ((xaAirVHasFactP(xaAirVParamFacts(p), "unique")) != null ||
+            (xaAirVHasFactP(xaAirVValFacts(nm, valtbl), "unique")) != null) {
             return null
         } else {
             return xaAirOptHInlineParamsOkP(params.second, valtbl)
@@ -2650,19 +2650,19 @@ fun xaAirOptHInlineDirCallOkP(opstr: Any?, calleeName: Any?, valtbl: Any?, dataK
         pairp(args) &&
         xaAirVOpTag(args.first) == "imm-sym" &&
         !(xaAirVOpArg1(args.first).toString() == calleeName) &&
-        !(xaAirVHasAttrP(attrs, "ret-guard") != null) &&
-        !(xaAirVHasAttrP(attrs, "handler") != null) &&
-        !(xaAirVHasAttrP(attrs, "noinline") != null) &&
+        !((xaAirVHasAttrP(attrs, "ret-guard")) != null) &&
+        !((xaAirVHasAttrP(attrs, "handler")) != null) &&
+        !((xaAirVHasAttrP(attrs, "noinline")) != null) &&
         run {
             val ca = xaAirVGetAttr(attrs, "cap")
             (ca == null || ca.second.toString() == "ffi")
         } &&
-        !(xaAirVHasAttrP(attrs, "caps") != null) &&
-        !(xaAirVHasAttrP(attrs, "safepoint") != null) &&
-        !(xaAirVHasAttrP(attrs, "unique") != null) &&
-        !(xaAirVHasFactP(facts, "unique") != null) &&
-        !(xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null) &&
-        xaAirOptHInlineDataOkP(args, dataKinds) != null)
+        !((xaAirVHasAttrP(attrs, "caps")) != null) &&
+        !((xaAirVHasAttrP(attrs, "safepoint")) != null) &&
+        !((xaAirVHasAttrP(attrs, "unique")) != null) &&
+        !((xaAirVHasFactP(facts, "unique")) != null) &&
+        !((xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null) &&
+        (xaAirOptHInlineDataOkP(args, dataKinds)) != null)
 }
 
 // True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
@@ -2670,19 +2670,19 @@ fun xaAirOptHInlineDirCallOkP(opstr: Any?, calleeName: Any?, valtbl: Any?, dataK
 fun xaAirOptHInlineCallRtOkP(ins: Any?, valtbl: Any?, dataKinds: Any?, args: Any?, attrs: Any?, facts: Any?, dsts: Any?): Any? {
     return (pairp(args) &&
         xaAirVOpTag(args.first) == "imm-sym" &&
-        xaAirOptSroaInlRtP(xaAirVOpArg1(args.first).toString(), dataKinds) != null &&
-        !(xaAirVHasAttrP(attrs, "ret-guard") != null) &&
-        !(xaAirVHasAttrP(attrs, "handler") != null) &&
-        !(xaAirVHasAttrP(attrs, "noinline") != null) &&
+        (xaAirOptSroaInlRtP(xaAirVOpArg1(args.first).toString(), dataKinds)) != null &&
+        !((xaAirVHasAttrP(attrs, "ret-guard")) != null) &&
+        !((xaAirVHasAttrP(attrs, "handler")) != null) &&
+        !((xaAirVHasAttrP(attrs, "noinline")) != null) &&
         run {
             val ca = xaAirVGetAttr(attrs, "cap")
             (ca == null || ca.second.toString() == "ffi")
         } &&
-        !(xaAirVHasAttrP(attrs, "caps") != null) &&
-        !(xaAirVHasAttrP(attrs, "safepoint") != null) &&
-        !(xaAirVHasFactP(facts, "unique") != null) &&
-        !(xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null) &&
-        xaAirOptHInlineDataOkP(args, dataKinds) != null)
+        !((xaAirVHasAttrP(attrs, "caps")) != null) &&
+        !((xaAirVHasAttrP(attrs, "safepoint")) != null) &&
+        !((xaAirVHasFactP(facts, "unique")) != null) &&
+        !((xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null) &&
+        (xaAirOptHInlineDataOkP(args, dataKinds)) != null)
 }
 
 // Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
@@ -2718,8 +2718,8 @@ fun xaAirOptHInlineInstOkP(ins: Any?, valtbl: Any?, dataKinds: Any?, allowRefine
                 return (allowRefineP != null &&
                     ty0 != null &&
                     ty0.toString() == "val" &&
-                    !(xaAirVHasFactP(facts, "unique") != null) &&
-                    !(xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null))
+                    !((xaAirVHasFactP(facts, "unique")) != null) &&
+                    !((xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null))
             }
             (opstr == "h.catch.enter" ||
                 opstr == "h.catch.exit" ||
@@ -2741,15 +2741,15 @@ fun xaAirOptHInlineInstOkP(ins: Any?, valtbl: Any?, dataKinds: Any?, allowRefine
                     xaAirVOpArg1(args.first) == "i64" &&
                     xaAirVOpTag(cadr(args)) == "imm-sym" &&
                     xaAirVOpArg1(cadr(args)) == "sandbox" &&
-                    !(xaAirVHasFactP(facts, "unique") != null) &&
-                    !(xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null))
+                    !((xaAirVHasFactP(facts, "unique")) != null) &&
+                    !((xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null))
             }
             opstr == "l.i64.to.ptr" -> {
                 val ca = xaAirVGetAttr(attrs, "cap")
                 return (ca != null &&
                     ca.second.toString() == "ffi" &&
-                    !(xaAirVHasFactP(facts, "unique") != null) &&
-                    !(xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null))
+                    !((xaAirVHasFactP(facts, "unique")) != null) &&
+                    !((xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null))
             }
             !((flags and 1510L) == 0L) -> {
                 return null
@@ -2757,13 +2757,13 @@ fun xaAirOptHInlineInstOkP(ins: Any?, valtbl: Any?, dataKinds: Any?, allowRefine
             xaAirVIsConsumingP(ins) != null -> {
                 return null
             }
-            xaAirVHasFactP(facts, "unique") != null -> {
+            (xaAirVHasFactP(facts, "unique")) != null -> {
                 return null
             }
-            xaAirOptHInlineDstsUniqueP(dsts, valtbl) != null -> {
+            (xaAirOptHInlineDstsUniqueP(dsts, valtbl)) != null -> {
                 return null
             }
-            !(xaAirOptHInlineDataOkP(args, dataKinds) != null) -> {
+            !((xaAirOptHInlineDataOkP(args, dataKinds)) != null) -> {
                 return null
             }
             else -> {
@@ -2779,7 +2779,7 @@ fun xaAirOptHInlineInstsOkP(insts: Any?, i: Any?, n: Any?, valtbl: Any?, dataKin
         i >= n -> {
             return true
         }
-        !(xaAirOptHInlineInstOkP(insts[i.toInt()], valtbl, dataKinds, allowRefineP, calleeName) != null) -> {
+        !((xaAirOptHInlineInstOkP(insts[i.toInt()], valtbl, dataKinds, allowRefineP, calleeName)) != null) -> {
             return null
         }
         else -> {
@@ -2799,8 +2799,8 @@ fun xaAirOptHInlineTermOkP(term: Any?, nrets: Any?, dataKinds: Any?, allowCtrlP:
         val opstr = xaAirTermOp(term).toString()
         val targs = xaAirTermArgs(term)
         val tattrs = xaAirTermAttrs(term)
-        return (xaAirOptHInlineDataOkP(targs, dataKinds) != null &&
-            run {
+        return ((xaAirOptHInlineDataOkP(targs, dataKinds)) != null &&
+            (run {
                 when {
                     opstr == "ret" -> {
                         xaListLen(targs) == nrets
@@ -2816,22 +2816,22 @@ fun xaAirOptHInlineTermOkP(term: Any?, nrets: Any?, dataKinds: Any?, allowCtrlP:
                         (pairp(targs) &&
                             xaAirVOpTag(targs.first) == "imm-sym" &&
                             !(xaAirVOpArg1(targs.first).toString() == calleeName) &&
-                            !(xaAirVHasAttrP(tattrs, "ret-guard") != null) &&
-                            !(xaAirVHasAttrP(tattrs, "handler") != null) &&
-                            !(xaAirVHasAttrP(tattrs, "noinline") != null) &&
+                            !((xaAirVHasAttrP(tattrs, "ret-guard")) != null) &&
+                            !((xaAirVHasAttrP(tattrs, "handler")) != null) &&
+                            !((xaAirVHasAttrP(tattrs, "noinline")) != null) &&
                             run {
                                 val ca = xaAirVGetAttr(tattrs, "cap")
                                 (ca == null || ca.second.toString() == "ffi")
                             } &&
-                            !(xaAirVHasAttrP(tattrs, "caps") != null) &&
-                            !(xaAirVHasAttrP(tattrs, "safepoint") != null) &&
-                            !(xaAirVHasAttrP(tattrs, "unique") != null))
+                            !((xaAirVHasAttrP(tattrs, "caps")) != null) &&
+                            !((xaAirVHasAttrP(tattrs, "safepoint")) != null) &&
+                            !((xaAirVHasAttrP(tattrs, "unique")) != null))
                     }
                     else -> {
                         null
                     }
                 }
-            } != null)
+            }) != null)
     }
 }
 
@@ -2871,7 +2871,7 @@ fun xaAirOptHInlineEntryHasPredP(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?):
         return null
     } else {
         val succs = xaAirOptBlkSuccs(blocks[b.toInt()], blkidx)
-        if (xaAirOptListHasEqP(succs, 0L) != null) {
+        if ((xaAirOptListHasEqP(succs, 0L)) != null) {
             return true
         } else {
             return xaAirOptHInlineEntryHasPredP(blocks, b + 1L, nb, blkidx)
@@ -2933,8 +2933,8 @@ fun xaAirOptHInlineAcyclicAllP(b: Any?, nb: Any?, color: Any?, blocks: Any?, blk
 // Proves a multi-block callee is acyclic and has an entry block with no predecessors before splicing.
 fun xaAirOptHInlineAcyclicP(blocks: Any?, blkidx: Any?): Any? {
     val nb = blocks.size
-    return (!(xaAirOptHInlineEntryHasPredP(blocks, 0L, nb, blkidx) != null) &&
-        xaAirOptHInlineAcyclicAllP(0L, nb, emptyMap(), blocks, blkidx) != null)
+    return (!((xaAirOptHInlineEntryHasPredP(blocks, 0L, nb, blkidx)) != null) &&
+        (xaAirOptHInlineAcyclicAllP(0L, nb, emptyMap(), blocks, blkidx)) != null)
 }
 
 // Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
@@ -2951,11 +2951,11 @@ fun xaAirOptHInlineMultiBlksOkP(blocks: Any?, b: Any?, nb: Any?, nrets: Any?, va
         val term = xaAirBlkTerm(blk)
         val nret = if (xaAirTermOp(term).toString() == "ret") retCount + 1L else retCount
         if ((ntot + nb) <= maxInsts &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
-            xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl) != null &&
-            xaAirOptHInlineInstsOkP(insts, 0L, ni, valtbl, dataKinds, true, calleeName) != null &&
-            xaAirOptHInlineTermOkP(term, nrets, dataKinds, true, calleeName) != null &&
-            xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx) != null) {
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
+            (xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) != null &&
+            (xaAirOptHInlineInstsOkP(insts, 0L, ni, valtbl, dataKinds, true, calleeName)) != null &&
+            (xaAirOptHInlineTermOkP(term, nrets, dataKinds, true, calleeName)) != null &&
+            (xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx)) != null) {
             return xaAirOptHInlineMultiBlksOkP(
                 blocks,
                 b + 1L,
@@ -2992,7 +2992,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
         val nrets = xaListLen(xaAirFnRets(fn))
         val pureP = xaAirFnCaps(fn) == 0L
         val compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
-        val sizeP = (compactP != null || xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null)
+        val sizeP = (compactP != null || (xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) != null)
         val maxInsts = run {
             when {
                 compactP != null -> {
@@ -3022,7 +3022,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                 val insts = xaAirBlkInsts(blk0)
                 val term = xaAirBlkTerm(blk0)
                 val dk1 = xaAirOptSroaInlKinds(fn, dataKinds)
-                return (!(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler") != null) &&
+                return (!((xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")) != null) &&
                     insts.size <= run {
                         when {
                             compactP != null -> {
@@ -3039,15 +3039,15 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                             }
                         }
                     } &&
-                    xaAirOptHInlineTermOkP(term, nrets, dk1, null, xaAirFnName(fn)) != null &&
+                    (xaAirOptHInlineTermOkP(term, nrets, dk1, null, xaAirFnName(fn))) != null &&
                     xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
-                    xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl) != null &&
-                    xaAirOptHInlineInstsOkP(insts, 0L, insts.size, valtbl, dk1, null, xaAirFnName(fn)) != null)
+                    (xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl)) != null &&
+                    (xaAirOptHInlineInstsOkP(insts, 0L, insts.size, valtbl, dk1, null, xaAirFnName(fn))) != null)
             }
-            (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null) &&
+            (!((xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) != null) &&
                 nb >= 2L &&
                 nrets <= 4L &&
-                run {
+                (run {
                     when {
                         compactP != null -> {
                             nb <= 3L
@@ -3059,11 +3059,11 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                             nb <= (if (nrets > 1L) 28L else 36L)
                         }
                     }
-                } != null) -> {
+                }) != null) -> {
                 val blk0 = blocks[0]
                 val blkidx = xaAirFnBlkidx(fn)
                 return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
-                    xaAirOptHInlineMultiBlksOkP(
+                    (xaAirOptHInlineMultiBlksOkP(
                         blocks,
                         0L,
                         nb,
@@ -3075,8 +3075,8 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                         0L,
                         maxInsts,
                         xaAirFnName(fn)
-                    ) != null &&
-                    xaAirOptHInlineAcyclicP(blocks, blkidx) != null)
+                    )) != null &&
+                    (xaAirOptHInlineAcyclicP(blocks, blkidx)) != null)
             }
             else -> {
                 return null
@@ -3129,8 +3129,8 @@ fun xaAirOptHInlineBuildCandsLoop(fns: Any?, dataKinds: Any?, retsMap: Any?, acc
     } else {
         val fn = fns.first
         val blks = xaAirFnBlocks(fn)
-        val ok = (xaAirOptHInlineCalleeOkP(fn, dataKinds) != null &&
-            xaAirOptHInlineTcRetsMatchP(blks, 0L, blks.size, xaAirFnRets(fn), retsMap) != null)
+        val ok = ((xaAirOptHInlineCalleeOkP(fn, dataKinds)) != null &&
+            (xaAirOptHInlineTcRetsMatchP(blks, 0L, blks.size, xaAirFnRets(fn), retsMap)) != null)
         val nacc = if (ok != null) (acc + (xaAirFnName(fn) to fn)) else acc
         return xaAirOptHInlineBuildCandsLoop(fns.second, dataKinds, retsMap, nacc)
     }
@@ -3153,7 +3153,7 @@ fun xaAirOptHInlineArgsMatchP(cargs: Any?, cparams: Any?, valtbl: Any?): Any? {
         else -> {
             val aty = xaAirVOpType(cargs.first, valtbl)
             val pty = xaAirVParamType(cparams.first)
-            if (aty != null && xaAirTypeEqP(aty, pty) != null) {
+            if (aty != null && (xaAirTypeEqP(aty, pty)) != null) {
                 return xaAirOptHInlineArgsMatchP(cargs.second, cparams.second, valtbl)
             } else {
                 return null
@@ -3172,7 +3172,7 @@ fun xaAirOptHInlineDstsMatchP(dsts: Any?, frets: Any?): Any? {
             return null
         }
         else -> {
-            if (xaAirTypeEqP(xaAirVDstType(dsts.first), frets.first) != null) {
+            if ((xaAirTypeEqP(xaAirVDstType(dsts.first), frets.first)) != null) {
                 return xaAirOptHInlineDstsMatchP(dsts.second, frets.second)
             } else {
                 return null
@@ -3565,7 +3565,7 @@ fun xaAirOptHInlineCloneTermTc(term: Any?, postBname: Any?, callSrc: Any?, inlSu
                 if (mvExactP != null &&
                     nrets >= 2L &&
                     (xaAirVGetAttr(tattrs0, "mv-exact")) == null &&
-                    !(xaAirVHasAttrP(tattrs0, "ret-guard") != null)) {
+                    !((xaAirVHasAttrP(tattrs0, "ret-guard")) != null)) {
                     Pair(listOf("mv-exact", true), tattrs0)
                 } else {
                     tattrs0
@@ -3668,7 +3668,7 @@ fun xaAirOptHInlineCalleeTcSafeP(blocks: Any?, b: Any?, nb: Any?, callerName: An
         b >= nb -> {
             return true
         }
-        xaAirOptHInlineBlkTcTargetsP(blocks[b.toInt()], callerName) != null -> {
+        (xaAirOptHInlineBlkTcTargetsP(blocks[b.toInt()], callerName)) != null -> {
             return null
         }
         else -> {
@@ -3786,7 +3786,7 @@ fun xaAirOptHRetArgsFix(args: Any?, valtbl: Any?, i: Any?, nrets: Any?, acc: Any
             valtbl,
             i + 1L,
             nrets,
-            Pair((a != null && xaAirOptHOpProvenFixP(a, valtbl) != null), acc)
+            Pair((a != null && (xaAirOptHOpProvenFixP(a, valtbl)) != null), acc)
         )
     }
 }
@@ -3993,12 +3993,12 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
             if (opstr == "call" &&
                 pairp(args) &&
                 xaAirVOpTag(args.first) == "imm-sym" &&
-                !(xaAirVHasAttrP(attrs, "noinline") != null) &&
-                !(xaAirVHasAttrP(attrs, "ret-guard") != null) &&
-                !(xaAirVHasAttrP(attrs, "cap") != null) &&
-                !(xaAirVHasAttrP(attrs, "caps") != null) &&
-                !(xaAirVHasFactP(xaAirInstFacts(ins), "unique") != null) &&
-                !(xaAirOptHInlineDstsUniqueP(dsts, curVt) != null)) {
+                !((xaAirVHasAttrP(attrs, "noinline")) != null) &&
+                !((xaAirVHasAttrP(attrs, "ret-guard")) != null) &&
+                !((xaAirVHasAttrP(attrs, "cap")) != null) &&
+                !((xaAirVHasAttrP(attrs, "caps")) != null) &&
+                !((xaAirVHasFactP(xaAirInstFacts(ins), "unique")) != null) &&
+                !((xaAirOptHInlineDstsUniqueP(dsts, curVt)) != null)) {
                 val cn = xaAirVOpArg1(args.first).toString()
                 if (cn == callerName) {
                     null
@@ -4077,11 +4077,11 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                     }
                 }
             }
-            val canInline = (xaAirCapAllowedP(calleeCaps, callerCaps) != null &&
+            val canInline = ((xaAirCapAllowedP(calleeCaps, callerCaps)) != null &&
                 (added + estMax) <= callerBudget &&
-                xaAirOptHInlineArgsMatchP(cargs, cparams, curVt) != null &&
-                xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee)) != null &&
-                xaAirOptHInlineCalleeTcSafeP(cblocks, 0L, cnb, callerName) != null)
+                (xaAirOptHInlineArgsMatchP(cargs, cparams, curVt)) != null &&
+                (xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee))) != null &&
+                (xaAirOptHInlineCalleeTcSafeP(cblocks, 0L, cnb, callerName)) != null)
             when {
                 canInline == null -> {
                     return xaAirOptHInlineInsts(
@@ -4335,7 +4335,7 @@ fun xaAirOptHInlineAppendExtra(b: Any?, endB: Any?, extraBlksM: Any?, acc: Any?)
 fun xaAirOptHInlineFn(fn: Any?, candMap: Any?, fnFixM: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    if (nb <= 0L || !(xaAirOptHInlineHasSiteP(blocks, 0L, nb, candMap, xaAirFnName(fn)) != null)) {
+    if (nb <= 0L || !((xaAirOptHInlineHasSiteP(blocks, 0L, nb, candMap, xaAirFnName(fn))) != null)) {
         return fn
     } else {
         val valtbl = run {
@@ -4489,7 +4489,7 @@ fun xaAirOptHFnLeafOnlyP(fn: Any?): Any? {
 fun xaAirOptHTcDevirtOkP(callee: Any?, callerCaps: Any?): Any? {
     return (callee != null &&
         !(xaAirOptHInlineFnForbiddenAttrP(callee) != null) &&
-        run {
+        (run {
             val cc = run {
                 val c = xaAirFnCaps(callee)
                 if (numberp(c)) {
@@ -4498,8 +4498,8 @@ fun xaAirOptHTcDevirtOkP(callee: Any?, callerCaps: Any?): Any? {
                     0L
                 }
             }
-            ((cc == 0L || cc == 512L) && xaAirCapAllowedP(cc, callerCaps) != null)
-        } != null &&
+            ((cc == 0L || cc == 512L) && (xaAirCapAllowedP(cc, callerCaps)) != null)
+        }) != null &&
         xaListLen(xaAirFnRets(callee)) == 1L &&
         xaAirOptHFnLeafOnlyP(callee) != null)
 }
@@ -4520,7 +4520,7 @@ fun xaAirOptHTcDevirtBlk(blk: Any?, callerName: Any?, callerCaps: Any?, callerRe
         val callee = if (cnm == null || cnm == callerName) null else candMap[cnm]
         val ok = (callee != null &&
             xaAirTermAttrs(term) == null &&
-            xaAirOptHTcDevirtOkP(callee, callerCaps) != null &&
+            (xaAirOptHTcDevirtOkP(callee, callerCaps)) != null &&
             xaListLen(callerRets) == 1L &&
             callerRets.first == xaAirFnRets(callee).first)
         if (!(ok != null)) {
@@ -4643,7 +4643,7 @@ private fun xaAirOptHInlineFoldOne(fn: Any?): Any? {
     val f1 = xaAirOptHFnWithLiterals(fn, null)
     val bs = xaAirFnBlocks(f1)
     val nb = bs.size
-    if (nb <= 1L || xaAirOptHasHandlerP(bs, 0L, nb) != null) {
+    if (nb <= 1L || (xaAirOptHasHandlerP(bs, 0L, nb)) != null) {
         return f1
     } else {
         val sc = xaAirOptLSimpCfgCore(bs, bs, xaAirFnBlkidx(f1), xaAirFnValtbl(f1), null, null, true)
@@ -4677,7 +4677,7 @@ private fun xaAirOptHInlinePassLoop(funcs: Any?, dataKinds: Any?, retsMap: Any?,
     } else {
         val devirtFns = xaAirOptParTcDevirtFns(funcs, funcs, candMap)
         val candMap2 = if (devirtFns == funcs) candMap else xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
-        val fixM = if (xaAirOptHMvCandsP(mapKeys(candMap2), candMap2) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null)) else emptyMap()
+        val fixM = if ((xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null)) else emptyMap()
         val pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM, null, null)
         if (pass1 == devirtFns || rem <= 1L) {
             return pass1
@@ -4725,7 +4725,7 @@ fun xaAirOptHKnownCloCall(args: Any?, caller: Any?, targets: Any?): Any? {
     } else {
         val callee = targets[xaAirVCalleeName(ca)]
         if (callee != null &&
-            xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(callee), xaAirFnValtbl(caller)) != null) {
+            (xaAirOptHInlineArgsMatchP(args.second, xaAirFnParams(callee), xaAirFnValtbl(caller))) != null) {
             return Pair(ca.first, args.second)
         } else {
             return null
@@ -4827,7 +4827,7 @@ fun xaAirOptHScalarTailTarget(term: Any?, targets: Any?): Any? {
 fun xaAirOptHScalarTailTerm(term: Any?, targets: Any?): Any? {
     if (term != null &&
         xaAirTermAttrs(term) == listOf(listOf("ret-guard", "any")) &&
-        xaAirOptHScalarTailTarget(term, targets) != null) {
+        (xaAirOptHScalarTailTarget(term, targets)) != null) {
         return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermSrc(term), null)
     } else {
         return term
@@ -4860,7 +4860,7 @@ fun xaAirOptHKnownCloDeadP(ins: Any?, uses: Any?, targets: Any?): Any? {
     return (xaAirInstOp(ins) == "h.clo.new" &&
         xaAirInstArgs(ins).second == null &&
         targets.containsKey(xaAirVCalleeName(xaAirInstArgs(ins))) &&
-        xaAirOptAllDstsUnusedP(xaAirInstDsts(ins), uses) != null)
+        (xaAirOptAllDstsUnusedP(xaAirInstDsts(ins), uses)) != null)
 }
 
 // Keep every live closure and all potentially allocating captured closures in the rebuilt block.
@@ -4875,7 +4875,7 @@ fun xaAirOptHKnownCloLiveInsts(insts: Any?, i: Any?, n: Any?, uses: Any?, target
             n,
             uses,
             targets,
-            if (xaAirOptHKnownCloDeadP(ins, uses, targets) != null) acc else Pair(ins, acc)
+            if ((xaAirOptHKnownCloDeadP(ins, uses, targets)) != null) acc else Pair(ins, acc)
         )
     }
 }
@@ -5001,7 +5001,7 @@ private fun xaAirOptHAnyCompactP(fns: Any?): Any? {
         fns == null -> {
             return null
         }
-        xaAirVHasAttrP(xaAirFnAttrs(fns.first), "wasm-compact") != null -> {
+        (xaAirVHasAttrP(xaAirFnAttrs(fns.first), "wasm-compact")) != null -> {
             return true
         }
         else -> {
@@ -5106,7 +5106,7 @@ fun xaAirOptHFnWithLiterals(fn: Any?, literals: Any?): Any? {
     val nbh = (nth(0L, fr)).size
     val hasHnd = if (nbh <= 1L) null else xaAirOptHasHandlerP(nth(0L, fr), 0L, nbh)
     val gv = xaAirOptGvnJt(nth(0L, fr), blkidx0, rr0, true, valtbl0, hasHnd, true)
-    val pre = if (nth(2L, gv) != null) xaAirOptHPreAfterJt(nth(0L, gv), blkidx0, valtbl0, hasHnd) else Pair(nth(0L, gv), null)
+    val pre = if ((nth(2L, gv)) != null) xaAirOptHPreAfterJt(nth(0L, gv), blkidx0, valtbl0, hasHnd) else Pair(nth(0L, gv), null)
     val preChg = pre.second
     val preBlks = pre.first
     val blkidx1 = if (preChg != null && preBlks.size > nbh) xaAirOptHPreBlkidx(preBlks, nbh, preBlks.size, blkidx0) else blkidx0
@@ -5120,29 +5120,29 @@ fun xaAirOptHFnWithLiterals(fn: Any?, literals: Any?): Any? {
     val hasHcase = (!(hasHnd != null) &&
         (nth(0L, pr)).size > 1L &&
         !(nth(3L, pr) == (if (gvRr == null) null else gvRr.first)) &&
-        xaAirOptRpoHasHcaseP(nth(3L, pr), nth(0L, pr)) != null)
+        (xaAirOptRpoHasHcaseP(nth(3L, pr), nth(0L, pr))) != null)
     val dr = xaAirOptDceAfterPrune(pr, (hasHnd != null || hasHcase != null))
     val rf = run {
         if (pt.second != null ||
-            nth(2L, gv) != null ||
+            (nth(2L, gv)) != null ||
             preChg != null ||
             cr.second != null ||
-            nth(2L, pr) != null) {
+            (nth(2L, pr)) != null) {
             xaAirOptHRefoldLoop(dr.first, nth(1L, pr), dr.first.size + 2L, null, literals, mvM)
         } else {
             null
         }
     }
     when {
-        (pairp(rf) && nth(1L, rf) != null) -> {
+        (pairp(rf) && (nth(1L, rf)) != null) -> {
             return xaAirOptRebuildFnBi(fn, nth(0L, rf), nth(2L, rf))
         }
         (pt.second != null ||
-            nth(1L, fr) != null ||
-            nth(1L, gv) != null ||
+            (nth(1L, fr)) != null ||
+            (nth(1L, gv)) != null ||
             preChg != null ||
             cr.second != null ||
-            nth(2L, pr) != null ||
+            (nth(2L, pr)) != null ||
             dr.second != null) -> {
             return xaAirOptRebuildFnBi(fn, dr.first, nth(1L, pr))
         }
@@ -5181,8 +5181,8 @@ fun xaAirOptHRefoldLoop(blocks: Any?, blkidx: Any?, fuel: Long, chg: Any?, liter
         val pr = xaAirOptPruneUnreachableWithRpo(cr.first, blkidx, if (cr.second != null) null else rr)
         val dr = xaAirOptDceWithRpo(nth(0L, pr), nth(1L, pr), nth(3L, pr))
         if (fuel > 0L &&
-            (nth(2L, pr) != null ||
-                (cr.second != null && xaAirOptHTermFoldedP(fb, cr.first, 0L, fb.size) != null))) {
+            ((nth(2L, pr)) != null ||
+                (cr.second != null && (xaAirOptHTermFoldedP(fb, cr.first, 0L, fb.size)) != null))) {
             return xaAirOptHRefoldLoop(dr.first, nth(1L, pr), fuel - 1L, true, literals, mvM)
         } else {
             return listOf(dr.first, true, nth(1L, pr))

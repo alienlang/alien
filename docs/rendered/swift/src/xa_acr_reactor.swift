@@ -443,7 +443,7 @@ private func xaAcrX64DropToRet(_ ir: Any?) -> Any? {
 private func xaAcrX64AndroidStubLoop(_ ir: Any?, _ acc: Any?) -> Any? {
     if ir == nil {
         return reverse(acc)
-    } else if (ir.0.0 == 0 && xaAcrAndroidBlockedStubP(nth(1, ir.0)) != nil) {
+    } else if (ir.0.0 == 0 && (xaAcrAndroidBlockedStubP(nth(1, ir.0))) != nil) {
         return xaAcrX64AndroidStubLoop(xaAcrX64DropToRet(ir.1), ([21], ([4, 0, -38], (ir.0, acc))))
     } else {
         return xaAcrX64AndroidStubLoop(ir.1, (ir.0, acc))
@@ -470,7 +470,7 @@ private func xaAcrA64DropToRet(_ ir: Any?) -> Any? {
 private func xaAcrA64AndroidStubLoop(_ ir: Any?, _ acc: Any?) -> Any? {
     if ir == nil {
         return reverse(acc)
-    } else if (ir.0.0 == "lbl" && xaAcrAndroidBlockedStubP(nth(1, ir.0)) != nil) {
+    } else if (ir.0.0 == "lbl" && (xaAcrAndroidBlockedStubP(nth(1, ir.0))) != nil) {
         return xaAcrA64AndroidStubLoop(xaAcrA64DropToRet(ir.1), (["ret"], (["movn", 0, 37, 0], (ir.0, acc))))
     } else {
         return xaAcrA64AndroidStubLoop(ir.1, (ir.0, acc))

@@ -130,15 +130,15 @@ func xaAirH2lTvecRefKind(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: 
     } else {
         let ak1h = xaAirVGetAttr(attrs, "k1")
         let ak1 = (ak1h == nil ? nil : ak1h.1)
-        if xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64-vec") != nil {
+        if (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64-vec")) != nil {
             return "f64"
-        } else if xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f32-vec") != nil {
+        } else if (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f32-vec")) != nil {
             return "f32"
-        } else if xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "i64-vec") != nil {
+        } else if (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "i64-vec")) != nil {
             return "i64"
-        } else if xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "i32-vec") != nil {
+        } else if (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "i32-vec")) != nil {
             return "i32"
-        } else if xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec") != nil {
+        } else if (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec")) != nil {
             return "u8"
         } else {
             return nil
@@ -177,7 +177,7 @@ func xaAirH2lEmitTvecRef(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ kn
     if (inb != nil &&
         known != nil &&
         constK != nil &&
-        (!(ek == "i64") || xaSbHasP(dst, xaAirH2lStElideu64(st)) != nil)) {
+        (!(ek == "i64") || (xaSbHasP(dst, xaAirH2lStElideu64(st))) != nil)) {
         let er = xaAirH2lTvecLoadRaw(ek, xOp, nil, constK, st)
         if ek == "i64" {
             return xaWordU64PutMap(dst, er.0, true, er.1)
@@ -247,7 +247,7 @@ private func xaAirH2lTvecRefFinish(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: 
 /// Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 /// `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 func xaAirH2lEmitTvecRefChk(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
-    if xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st) != nil {
+    if (xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st)) != nil {
         return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
     } else {
         return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
@@ -260,7 +260,7 @@ func xaAirH2lEmitTvecRefChk(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _
 private func xaAirH2lTvecTrapP(_ ek: Any?, _ rtn: Any?, _ known: Any?, _ attrs: Any?, _ dst: Any?, _ st: Any?) -> Any? {
     return ((!(ek == "i64") ||
             (xaAirVGetAttr(attrs, "fxuse")) != nil ||
-            xaSbHasP(dst, xaAirH2lStElideu64(st)) != nil) &&
+            (xaSbHasP(dst, xaAirH2lStElideu64(st))) != nil) &&
         (known != nil || !(rtn == "rt_b_at")))
 }
 
@@ -372,7 +372,7 @@ private func xaAirH2lTvecRefFinishTr(_ ek: Any?, _ er: Any?, _ dst: Any?, _ fact
     } else if ek == "f32" {
         let wr = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [["var", er.0]], st)
         return (xaAirH2lBoxF64To(wr.0, dst, facts, attrs, wr.1)).1
-    } else if (ek == "i64" && xaSbHasP(dst, xaAirH2lStElideu64(st)) != nil) {
+    } else if (ek == "i64" && (xaSbHasP(dst, xaAirH2lStElideu64(st))) != nil) {
         return xaWordU64PutMap(dst, er.0, true, st)
     } else if ek == "i64" {
         let src = xaAirH2lStSrc(st)
@@ -463,7 +463,7 @@ private func xaAirH2lEmitPackedSetStore(_ ek: Any?, _ v: Any?, _ iVar: Any?, _ x
         )
     } else if (ek == "i64" &&
         xaAirVOpTag(x) == "var" &&
-        xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st)) != nil &&
+        (xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st))) != nil &&
         (xaWordU64LookupSigned(x, st)) != nil) {
         return xaAirH2lEmitFacts(
             nil,
@@ -523,7 +523,7 @@ func xaAirH2lEmitPackedSet(_ ek: Any?, _ args: Any?, _ knownV: Any?, _ knownI: A
     let u64X = ({
         if (ek == "i64" &&
             xaAirVOpTag(x) == "var" &&
-            xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st)) != nil) {
+            (xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st))) != nil) {
             return xaWordU64LookupSigned(x, st)
         } else {
             return nil
@@ -586,7 +586,8 @@ func xaAirWproofTwinName(_ nm: Any?) -> Any? {
 
 /// True for a worker symbol only a certified direct call may name: a twin (`__air_u_`) or an unchecked f64 worker.
 func xaAirWproofWorkerSymP(_ s: Any?) -> Any? {
-    return (stringp(s) && (stringEqAt(s, 0, "__air_u_") != nil || stringEqAt(s, 0, "__air_lamu_") != nil))
+    return (stringp(s) &&
+        ((stringEqAt(s, 0, "__air_u_")) != nil || (stringEqAt(s, 0, "__air_lamu_")) != nil))
 }
 
 /// Checked same-rep partner of worker symbol `s` (a twin's `<name>`, the raw-only `__air_lam_<name>_f64` of an
@@ -594,9 +595,9 @@ func xaAirWproofWorkerSymP(_ s: Any?) -> Any? {
 func xaAirWproofPartner(_ s: Any?) -> Any? {
     if !stringp(s) {
         return nil
-    } else if stringEqAt(s, 0, "__air_u_") != nil {
+    } else if (stringEqAt(s, 0, "__air_u_")) != nil {
         return sub(s, 8, Int64(s.count))
-    } else if stringEqAt(s, 0, "__air_lamu_") != nil {
+    } else if (stringEqAt(s, 0, "__air_lamu_")) != nil {
         return "__air_lam_" + sub(s, 11, Int64(s.count))
     } else {
         return nil
@@ -734,7 +735,7 @@ func xaAirWproofFactMemP(_ f: Any?, _ fs: Any?) -> Any? {
 func xaAirWproofFactsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if a == nil {
         return reverse(acc)
-    } else if xaAirWproofFactMemP(a.0, b) != nil {
+    } else if (xaAirWproofFactMemP(a.0, b)) != nil {
         return xaAirWproofFactsAnd(a.1, b, (a.0, acc))
     } else {
         return xaAirWproofFactsAnd(a.1, b, acc)
@@ -745,7 +746,7 @@ func xaAirWproofFactsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
 func xaAirWproofFactsSubP(_ need: Any?, _ have: Any?) -> Any? {
     if need == nil {
         return true
-    } else if xaAirWproofFactMemP(need.0, have) != nil {
+    } else if (xaAirWproofFactMemP(need.0, have)) != nil {
         return xaAirWproofFactsSubP(need.1, have)
     } else {
         return nil
@@ -756,7 +757,7 @@ func xaAirWproofFactsSubP(_ need: Any?, _ have: Any?) -> Any? {
 func xaAirWproofFactsUnion(_ fs: Any?, _ xs: Any?) -> Any? {
     if (xs == nil || xaListLen(fs) >= 16) {
         return fs
-    } else if xaAirWproofFactMemP(xs.0, fs) != nil {
+    } else if (xaAirWproofFactMemP(xs.0, fs)) != nil {
         return xaAirWproofFactsUnion(fs, xs.1)
     } else {
         return xaAirWproofFactsUnion(xaAppendFast(fs, [xs.0]), xs.1)
@@ -767,7 +768,7 @@ func xaAirWproofFactsUnion(_ fs: Any?, _ xs: Any?) -> Any? {
 func xaAirWproofPosMap(_ roots: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if roots == nil {
         return acc
-    } else if (stringp(roots.0) && !(xaSbHasP(roots.0, acc) != nil)) {
+    } else if (stringp(roots.0) && !((xaSbHasP(roots.0, acc)) != nil)) {
         return xaAirWproofPosMap(roots.1, i + 1, xaSbPut(roots.0, i, acc))
     } else {
         return xaAirWproofPosMap(roots.1, i + 1, acc)
@@ -785,7 +786,7 @@ func xaAirWproofSolveRel(_ d: Any?, _ rs: Any?, _ i: Any?, _ pos: Any?, _ acc: A
             rs.1,
             i + 1,
             pos,
-            ((f == nil || xaAirWproofFactMemP(f, acc) != nil) ? acc : (f, acc))
+            ((f == nil || (xaAirWproofFactMemP(f, acc)) != nil) ? acc : (f, acc))
         )
     }
 }
@@ -810,7 +811,7 @@ func xaAirWproofRelEqP(_ d1: Any?, _ d2: Any?) -> Any? {
 func xaAirWproofRelMemP(_ d: Any?, _ ds: Any?) -> Any? {
     if ds == nil {
         return nil
-    } else if xaAirWproofRelEqP(d, ds.0) != nil {
+    } else if (xaAirWproofRelEqP(d, ds.0)) != nil {
         return true
     } else {
         return xaAirWproofRelMemP(d, ds.1)
@@ -821,7 +822,7 @@ func xaAirWproofRelMemP(_ d: Any?, _ ds: Any?) -> Any? {
 func xaAirWproofRelsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if a == nil {
         return reverse(acc)
-    } else if xaAirWproofRelMemP(a.0, b) != nil {
+    } else if (xaAirWproofRelMemP(a.0, b)) != nil {
         return xaAirWproofRelsAnd(a.1, b, (a.0, acc))
     } else {
         return xaAirWproofRelsAnd(a.1, b, acc)
@@ -832,7 +833,7 @@ func xaAirWproofRelsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
 func xaAirWproofRelsUnion(_ a: Any?, _ xs: Any?) -> Any? {
     if (xs == nil || xaListLen(a) >= 16) {
         return a
-    } else if (xs.0 == nil || xs.0.1 == nil || xaAirWproofRelMemP(xs.0, a) != nil) {
+    } else if (xs.0 == nil || xs.0.1 == nil || (xaAirWproofRelMemP(xs.0, a)) != nil) {
         return xaAirWproofRelsUnion(a, xs.1)
     } else {
         return xaAirWproofRelsUnion(xaAppendFast(a, [xs.0]), xs.1)
@@ -1091,7 +1092,7 @@ func xaAirWproofEdgeRels(_ fi: Any?, _ p: Any?, _ x: Any?, _ lvl: Any?) -> Any? 
             return xaAirWproofHCondRels(fi, nth(0, targs), tr == true)
         }
     }())
-    if (pairp(rs) && xaAirWproofOpsKfP(fi, lvl, [nth(0, targs)], p, -1) != nil) {
+    if (pairp(rs) && (xaAirWproofOpsKfP(fi, lvl, [nth(0, targs)], p, -1)) != nil) {
         return rs
     } else {
         return nil
@@ -1178,7 +1179,7 @@ func xaAirWproofCtorRels(_ fi: Any?, _ roots: Any?, _ lvl: Any?, _ b: Any?, _ i:
                 return xaAirWproofHCtorRel(fi, roots.0)
             }
         }())
-        let d = ((pairp(d0) && xaAirWproofOpsKfP(fi, lvl, [["var", roots.0]], b, i) != nil) ? d0 : nil)
+        let d = ((pairp(d0) && (xaAirWproofOpsKfP(fi, lvl, [["var", roots.0]], b, i)) != nil) ? d0 : nil)
         return xaAirWproofCtorRels(fi, roots.1, lvl, b, i, (d == nil ? acc : xaAirWproofRelsUnion(acc, [d])))
     }
 }
@@ -1199,7 +1200,7 @@ private func xaAirWproofSiteFactsOpt(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: A
     let upto = (i < 0 ? Int64(insts.count) : i)
     let roots = xaAirWproofArgRoots(args, fi[3], nil)
     let pos = xaAirWproofPosMap(roots, 0, [:])
-    let r0 = (xaAirWproofSafeInstsP(insts, 0, upto) != nil ? ins[b] : nil)
+    let r0 = ((xaAirWproofSafeInstsP(insts, 0, upto)) != nil ? ins[b] : nil)
     let rels = xaAirWproofCtorRels(fi, roots, lvl, b, i, r0)
     let base = xaAirWproofSolveRels(rels, roots, pos, nil)
     if needShapeP != nil {
@@ -1232,7 +1233,7 @@ func xaAirWproofInstSites(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ name
             n,
             b,
             names,
-            ((stringp(cn) && xaSbHasP(cn, names) != nil && xaAirVOpTag(args.0) == "imm-sym") ? ([b, i, cn, args.1], acc) : acc)
+            ((stringp(cn) && (xaSbHasP(cn, names)) != nil && xaAirVOpTag(args.0) == "imm-sym") ? ([b, i, cn, args.1], acc) : acc)
         )
     }
 }
@@ -1254,7 +1255,7 @@ func xaAirWproofBlkSites(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ names: Any?, _
             b + 1,
             nb,
             names,
-            ((stringp(cn) && xaSbHasP(cn, names) != nil && xaAirVOpTag(targs.0) == "imm-sym") ? ([b, -1, cn, targs.1], a1) : a1)
+            ((stringp(cn) && (xaSbHasP(cn, names)) != nil && xaAirVOpTag(targs.0) == "imm-sym") ? ([b, -1, cn, targs.1], a1) : a1)
         )
     }
 }
@@ -1269,7 +1270,7 @@ private func xaAirWproofInstSitesFl(_ insts: Any?, _ i: Int64, _ n: Int64, _ b: 
         let op = (stringp(op0) ? op0 : String(op0))
         let args = xaAirInstArgs(ins)
         let cn = ((op == "call" || op == "call.u") ? xaAirVCalleeName(args) : nil)
-        let hit = (stringp(cn) && xaSbHasP(cn, names) != nil && xaAirVOpTag(args.0) == "imm-sym")
+        let hit = (stringp(cn) && (xaSbHasP(cn, names)) != nil && xaAirVOpTag(args.0) == "imm-sym")
         let f1 = ({
             if op == "h.num.eq" {
                 return fl | 1
@@ -1322,7 +1323,7 @@ private func xaAirWproofBlkSitesFl(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ na
         }())
         let targs = (term == nil ? nil : xaAirTermArgs(term))
         let cn = ((top == "tailcall" || top == "tailcall.u") ? xaAirVCalleeName(targs) : nil)
-        let hit = (stringp(cn) && xaSbHasP(cn, names) != nil && xaAirVOpTag(targs.0) == "imm-sym")
+        let hit = (stringp(cn) && (xaSbHasP(cn, names)) != nil && xaAirVOpTag(targs.0) == "imm-sym")
         let f2 = ((hit != nil && (f1 & 4) == 0 && nm[cn] != nil) ? f1 | 4 : f1)
         return xaAirWproofBlkSitesFl(
             blocks,
@@ -1449,7 +1450,7 @@ func xaAirWproofBackIdP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ bname: Any?, _ 
     } else {
         let term = xaAirBlkTerm(blocks[b])
         let eds = (term == nil ? nil : xaAirWproofEdgesTo(xaAirTermArgs(term), bname, nil))
-        if xaAirWproofArgsIdP(eds, j, pn) != nil {
+        if (xaAirWproofArgsIdP(eds, j, pn)) != nil {
             return xaAirWproofBackIdP(blocks, b + 1, nb, bname, j, pn)
         } else {
             return nil
@@ -1518,8 +1519,8 @@ func xaAirWproofIdxsFitP(_ js: Any?, _ fn: Any?) -> Any? {
             xaListLen(ps) == xaListLen(xaAirFnParams(fn)) &&
             String(xaAirVParamType(p)) == "val" &&
             xaAirVParamName(p) == xaAirVParamName(nth(j, xaAirFnParams(fn))) &&
-            xaAirWproofBackIdP(blocks, 0, Int64(blocks.count), xaAirBlkName(b0), j, xaAirVParamName(p)) != nil &&
-            xaAirWproofIdxsFitP(js.1, fn) != nil)
+            (xaAirWproofBackIdP(blocks, 0, Int64(blocks.count), xaAirBlkName(b0), j, xaAirVParamName(p))) != nil &&
+            (xaAirWproofIdxsFitP(js.1, fn)) != nil)
     }
 }
 
@@ -1527,7 +1528,7 @@ func xaAirWproofIdxsFitP(_ js: Any?, _ fn: Any?) -> Any? {
 func xaAirWproofFitFacts(_ fs: Any?, _ fn: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
-    } else if xaAirWproofFactFitsP(fs.0, fn) != nil {
+    } else if (xaAirWproofFactFitsP(fs.0, fn)) != nil {
         return xaAirWproofFitFacts(fs.1, fn, (fs.0, acc))
     } else {
         return xaAirWproofFitFacts(fs.1, fn, acc)
@@ -1613,17 +1614,17 @@ func xaAirWproofTrialP(_ fn: Any?, _ efs: Any?, _ dk: Any?) -> Any? {
 /// the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
 /// single checked body).
 func xaAirWproofLoopKernelP(_ fn: Any?) -> Any? {
-    return (xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil &&
-        xaAirWproofHasLoopP(xaAirFnBlocks(fn), 0) != nil)
+    return ((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil &&
+        (xaAirWproofHasLoopP(xaAirFnBlocks(fn), 0)) != nil)
 }
 
 /// True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
 func xaAirWproofHasLoopP(_ blocks: Any?, _ b: Any?) -> Any? {
     if b >= Int64(blocks.count) {
         return nil
-    } else if xaAirVHasAttrP(xaAirBlkAttrs(blocks[b]), "loop-header") != nil {
+    } else if (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b]), "loop-header")) != nil {
         return true
-    } else if xaAirWproofHasCallP(xaAirBlkInsts(blocks[b]), 0) != nil {
+    } else if (xaAirWproofHasCallP(xaAirBlkInsts(blocks[b]), 0)) != nil {
         return true
     } else {
         return xaAirWproofHasLoopP(blocks, b + 1)
@@ -1651,7 +1652,7 @@ func xaAirWproofPickTwins(_ ks: Any?, _ em: Any?, _ fm: Any?, _ dk: Any?, _ acc:
         let fn = fm[f]
         let efs = ({
             if (fn == nil ||
-                xaSbHasP(xaAirWproofTwinName(f), fm) != nil ||
+                (xaSbHasP(xaAirWproofTwinName(f), fm)) != nil ||
                 !(xaAirWproofLoopKernelP(fn) != nil)) {
                 return nil
             } else {
@@ -1663,7 +1664,7 @@ func xaAirWproofPickTwins(_ ks: Any?, _ em: Any?, _ fm: Any?, _ dk: Any?, _ acc:
             em,
             fm,
             dk,
-            ((pairp(efs) && xaAirWproofTrialP(fn, efs, dk) != nil) ? acc.merging([f: efs]) { _, new in new } : acc)
+            ((pairp(efs) && (xaAirWproofTrialP(fn, efs, dk)) != nil) ? acc.merging([f: efs]) { _, new in new } : acc)
         )
     }
 }
@@ -1684,7 +1685,7 @@ func xaAirWproofW3Facts(_ gefs: Any?, _ cps: Any?, _ roots: Any?, _ pos: Any?, _
         let f = ({
             if (sh != nil && numberp(i)) {
                 return (i, gf.1)
-            } else if (pairp(cn) && xaAirWproofTermIdxFreeP(cn.1, i) != nil) {
+            } else if (pairp(cn) && (xaAirWproofTermIdxFreeP(cn.1, i)) != nil) {
                 return (i, cn)
             } else {
                 return nil
@@ -1695,7 +1696,7 @@ func xaAirWproofW3Facts(_ gefs: Any?, _ cps: Any?, _ roots: Any?, _ pos: Any?, _
             cps,
             roots,
             pos,
-            ((f == nil || xaAirWproofFactMemP(f, acc) != nil) ? acc : (f, acc))
+            ((f == nil || (xaAirWproofFactMemP(f, acc)) != nil) ? acc : (f, acc))
         )
     }
 }
@@ -1772,7 +1773,7 @@ private func xaAirWproofRetargetFnOpt(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cp
             return xaAirWproofRetargetFnOpt(ss.1, tw, gefs, cps, subst, fi, fn, acc)
         } else {
             let roots = xaAirWproofArgRoots(s[3], subst, nil)
-            let w3 = ((gefs == nil || !(xaAirWproofKfP(fi, [:], 0, -1, s[0], s[1]) != nil)) ? nil : xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, [:]), nil))
+            let w3 = ((gefs == nil || !((xaAirWproofKfP(fi, [:], 0, -1, s[0], s[1])) != nil)) ? nil : xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, [:]), nil))
             let sfs0 = s[4]
             let sfs = ((fn != nil && xaAirWproofAnyShapeP(efs) != nil && !(xaAirWproofHasRawShapeP(sfs0) != nil)) ? xaAirWproofShapeRaw((fi == nil ? xaAirWproofHInfo(fn) : fi), roots, nil, s[0], s[1], 0, sfs0) : sfs0)
             let sfs1 = ((gefs == nil && xaAirWproofAnyShapeP(efs) != nil) ? xaAirWproofFactsUnion(sfs, xaAirWproofShapeUp(efs, sfs, nil)) : sfs)
@@ -1786,7 +1787,7 @@ private func xaAirWproofRetargetFnOpt(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cp
                 subst,
                 fi,
                 fn,
-                (xaAirWproofFactsSubP(efs, have) != nil ? acc.merging([xaAirWproofSiteKey(s[0], s[1]): [xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs1, nil)]]) { _, new in new } : acc)
+                ((xaAirWproofFactsSubP(efs, have)) != nil ? acc.merging([xaAirWproofSiteKey(s[0], s[1]): [xaAirWproofTwinName(s[2]), xaAirWproofWits(efs, sfs1, nil)]]) { _, new in new } : acc)
             )
         }
     }
@@ -1800,7 +1801,7 @@ func xaAirWproofWits(_ efs: Any?, _ w12: Any?, _ acc: Any?) -> Any? {
         return xaAirWproofWits(
             efs.1,
             w12,
-            ([efs.0.0, (xaAirWproofFactMemP(efs.0, w12) != nil ? "w12" : "w3"), efs.0.1], acc)
+            ([efs.0.0, ((xaAirWproofFactMemP(efs.0, w12)) != nil ? "w12" : "w3"), efs.0.1], acc)
         )
     }
 }
@@ -1813,7 +1814,7 @@ func xaAirWproofAllSites(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ acc: Any?) -> Any
     } else {
         let f = sl.0.0
         let ss = sl.0.1
-        if !(xaAirWproofSitesHitTwP(ss, tw) != nil) {
+        if !((xaAirWproofSitesHitTwP(ss, tw)) != nil) {
             return xaAirWproofAllSites(sl.1, fm, tw, acc)
         } else {
             let fn = fm[f]
@@ -2015,7 +2016,7 @@ func xaAirWproofW3CandSites(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _
         let s = ss.0
         let f = s[2]
         let roots = xaAirWproofArgRoots(s[3], fi[3], nil)
-        let w3 = (xaAirWproofKfP(fi, [:], 0, -1, s[0], s[1]) != nil ? xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, [:]), nil) : nil)
+        let w3 = ((xaAirWproofKfP(fi, [:], 0, -1, s[0], s[1])) != nil ? xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, [:]), nil) : nil)
         let h0 = xaAirWproofFactsUnion(s[4], w3)
         let have = (tw[f] == nil ? xaAirWproofCooked(xaAirWproofFactsUnion(h0, xaAirWproofShapeUp(nm[f], h0, nil)), nil) : nil)
         let cur = em[f]
@@ -2044,7 +2045,7 @@ func xaAirWproofW3CandSites(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _
 func xaAirWproofTwinsOf(_ fns: Any?, _ tw: Any?, _ live: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
-    } else if xaSbHasP(xaAirWproofTwinName(xaAirFnName(fns.0)), live) != nil {
+    } else if (xaSbHasP(xaAirWproofTwinName(xaAirFnName(fns.0)), live)) != nil {
         return xaAirWproofTwinsOf(fns.1, tw, live, (xaAirWproofMkTwin(fns.0, tw[xaAirFnName(fns.0)]), acc))
     } else {
         return xaAirWproofTwinsOf(fns.1, tw, live, acc)
@@ -2081,7 +2082,7 @@ func xaAirWproofSiteLists(_ fns: Any?, _ names: Any?, _ nm: Any?, _ acc: Any?) -
 func xaAirWproofPreP(_ fns: Any?, _ names: Any?) -> Any? {
     if fns == nil {
         return nil
-    } else if xaAirWproofFnPreP(xaAirFnBlocks(fns.0), 0, names, nil, nil) != nil {
+    } else if (xaAirWproofFnPreP(xaAirFnBlocks(fns.0), 0, names, nil, nil)) != nil {
         return true
     } else {
         return xaAirWproofPreP(fns.1, names)
@@ -2100,7 +2101,7 @@ func xaAirWproofFnPreP(_ blocks: Any?, _ b: Any?, _ names: Any?, _ c: Any?, _ w:
         let term = xaAirBlkTerm(blk)
         let tc = (term != nil &&
             String(xaAirTermOp(term)) == "tailcall" &&
-            xaSbHasP(xaAirVCalleeName(xaAirTermArgs(term)), names) != nil)
+            (xaSbHasP(xaAirVCalleeName(xaAirTermArgs(term)), names)) != nil)
         let r = xaAirWproofInstsPre(insts, 0, Int64(insts.count), names, (c != nil || tc != nil), w)
         return xaAirWproofFnPreP(blocks, b + 1, names, r.0, r.1)
     }
@@ -2114,7 +2115,7 @@ func xaAirWproofInstsPre(_ insts: Any?, _ i: Any?, _ n: Any?, _ names: Any?, _ c
         let ins = insts[i]
         let op = String(xaAirInstOp(ins))
         let args = xaAirInstArgs(ins)
-        let c1 = (c != nil || (op == "call" && xaSbHasP(xaAirVCalleeName(args), names) != nil))
+        let c1 = (c != nil || (op == "call" && (xaSbHasP(xaAirVCalleeName(args), names)) != nil))
         let w1 = (w != nil ||
             op == "h.num.eq" ||
             op == "h.vec.new" ||
@@ -2130,7 +2131,7 @@ func xaAirWproofInstsPre(_ insts: Any?, _ i: Any?, _ n: Any?, _ names: Any?, _ c
 
 /// Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
 func xaAirWproofMarkFinal(_ fn: Any?) -> Any? {
-    if xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != nil {
+    if (xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) != nil {
         return fn
     } else {
         return xaAirMkFn(
@@ -2408,8 +2409,8 @@ func xaAirWproofStripRaw(_ blks: Any?) -> Any? {
 func xaAirWproofRawClaimP(_ blks: Any?) -> Any? {
     if blks == nil {
         return nil
-    } else if (xaAirWproofParamsClaimP(nth(1, blks.0)) != nil ||
-        xaAirWproofInstsClaimP(nth(2, blks.0)) != nil) {
+    } else if ((xaAirWproofParamsClaimP(nth(1, blks.0))) != nil ||
+        (xaAirWproofInstsClaimP(nth(2, blks.0))) != nil) {
         return true
     } else {
         return xaAirWproofRawClaimP(blks.1)
@@ -2464,7 +2465,7 @@ func xaAirWproofStripRawLoop(_ blks: Any?, _ acc: Any?) -> Any? {
             ([
                 nth(0, b),
                 xaAirWproofStripPs(nth(1, b)),
-                (xaAirWproofInstsClaimP(nth(2, b)) != nil ? xaAirWproofStripInsts(nth(2, b), nil) : nth(2, b)),
+                ((xaAirWproofInstsClaimP(nth(2, b))) != nil ? xaAirWproofStripInsts(nth(2, b), nil) : nth(2, b)),
                 nth(3, b),
                 nth(4, b)
             ], acc)
@@ -2501,9 +2502,9 @@ func xaAirWproofRefsBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tbl: Any?, _ b
         let term = xaAirBlkTerm(blk)
         let insts = xaAirBlkInsts(blk)
         return ((term != nil &&
-                xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl, bases) != nil) ||
-            xaAirWproofRefsInsts(insts, 0, Int64(insts.count), tbl, bases) != nil ||
-            xaAirWproofRefsBlks(blocks, b + 1, nb, tbl, bases) != nil)
+                (xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl, bases)) != nil) ||
+            (xaAirWproofRefsInsts(insts, 0, Int64(insts.count), tbl, bases)) != nil ||
+            (xaAirWproofRefsBlks(blocks, b + 1, nb, tbl, bases)) != nil)
     }
 }
 
@@ -2517,7 +2518,7 @@ func xaAirWproofRefsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, _ ba
         let o0 = (isv != nil ? ins[2] : xaAirInstOp(ins))
         let o = (stringp(o0) ? o0 : String(o0))
         if ((o == "call" || o == "call.u") &&
-            xaAirWproofCertCalleeP(xaAirVCalleeName((isv != nil ? ins[3] : xaAirInstArgs(ins))), tbl, bases) != nil) {
+            (xaAirWproofCertCalleeP(xaAirVCalleeName((isv != nil ? ins[3] : xaAirInstArgs(ins))), tbl, bases)) != nil) {
             return true
         } else {
             return xaAirWproofRefsInsts(insts, i + 1, n, tbl, bases)
@@ -2530,7 +2531,7 @@ func xaAirWproofRefsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, _ ba
 func xaAirWproofCertCalleeP(_ cn: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
     if (!stringp(cn) ||
         (bases == nil &&
-            !(Int64(cn.count) >= 8 && charCodeAt(cn, 0) == 95 && stringEqAt(cn, 0, "__air_u_") != nil))) {
+            !(Int64(cn.count) >= 8 && charCodeAt(cn, 0) == 95 && (stringEqAt(cn, 0, "__air_u_")) != nil))) {
         return nil
     } else {
         let e = xaSbGetVal(cn, tbl)
@@ -2550,9 +2551,9 @@ func xaAirWproofGate(_ fn: Any?, _ dataMap: Any?) -> Any? {
     } else {
         let nm = xaAirFnName(fn)
         let e = xaSbGetVal(nm, tbl)
-        if ((e == nil && xaAirWproofRefsCertP(fn, tbl, true) != nil) ||
+        if ((e == nil && (xaAirWproofRefsCertP(fn, tbl, true)) != nil) ||
             (e != nil && stringp(e[1]) && !(e[1] == xaAirPrintFn(fn))) ||
-            (e != nil && e[0] == "seen" && xaAirWproofRefsCertP(fn, tbl, nil) != nil)) {
+            (e != nil && e[0] == "seen" && (xaAirWproofRefsCertP(fn, tbl, nil)) != nil)) {
             fatalError("wproof: " + nm + " changed after certification")
         } else if e == nil {
             return xaAirWproofReshape(fn, nil)
@@ -2858,7 +2859,7 @@ func xaAirWproofLInfo(_ fn: Any?) -> Any? {
     let dagRnv = ({
         if nb <= xaAirOptDenseCap() {
             let rnv = xaAirOptRpoRank(rpo, nb)
-            if xaAirWproofDagP(sm, rnv, 0, nb) != nil {
+            if (xaAirWproofDagP(sm, rnv, 0, nb)) != nil {
                 return rnv
             } else {
                 return nil
@@ -2926,7 +2927,7 @@ func xaAirWproofLTag0P(_ fi: Any?, _ v: Any?, _ b: Any?, _ steps: Any?) -> Any? 
         return nil
     } else {
         let ps = fi[5][b]
-        if (pairp(ps) && ps.1 == nil && xaAirWproofLTag0EdgeP(fi, ps.0, b, v) != nil) {
+        if (pairp(ps) && ps.1 == nil && (xaAirWproofLTag0EdgeP(fi, ps.0, b, v)) != nil) {
             return true
         } else if b == 0 {
             return nil
@@ -2952,7 +2953,7 @@ func xaAirWproofLTag0EdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ v: Any?) -> Any? 
         if (c != nil &&
             String(xaAirInstOp(c)) == "l.eq" &&
             xaListLen(ca) == 2 &&
-            xaAirWproofImmP(nth(1, ca), 0) != nil) {
+            (xaAirWproofImmP(nth(1, ca), 0)) != nil) {
             return xaAirWproofLDef(fi, nth(0, ca))
         } else {
             return nil
@@ -2961,7 +2962,7 @@ func xaAirWproofLTag0EdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ v: Any?) -> Any? 
     let w = ({
         if (a != nil &&
             String(xaAirInstOp(a)) == "l.and" &&
-            xaAirWproofImmP(nth(1, xaAirInstArgs(a)), 7) != nil) {
+            (xaAirWproofImmP(nth(1, xaAirInstArgs(a)), 7)) != nil) {
             return xaAirWproofLDef(fi, nth(0, xaAirInstArgs(a)))
         } else {
             return nil
@@ -3041,7 +3042,7 @@ func xaAirWproofLVecP(_ fi: Any?, _ x: Any?, _ b: Any?, _ steps: Any?) -> Any? {
         return nil
     } else {
         let ps = fi[5][b]
-        let hit = (pairp(ps) && ps.1 == nil && xaAirWproofLSubtagEdgeP(fi, ps.0, b, x) != nil)
+        let hit = (pairp(ps) && ps.1 == nil && (xaAirWproofLSubtagEdgeP(fi, ps.0, b, x)) != nil)
         if hit != nil {
             return true
         } else if b == 0 {
@@ -3061,12 +3062,12 @@ func xaAirWproofLVecP(_ fi: Any?, _ x: Any?, _ b: Any?, _ steps: Any?) -> Any? {
 /// closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
 func xaAirWproofLVecKindP(_ fi: Any?, _ x: Any?) -> Any? {
     let fs = xaAirVValFacts(x, fi[2])
-    return (xaAirH2lBceMemFactP(["kind", "vec"], fs) != nil ||
-        xaAirH2lBceMemFactP(["kind", "f64-vec"], fs) != nil ||
-        xaAirH2lBceMemFactP(["kind", "i64-vec"], fs) != nil ||
-        xaAirH2lBceMemFactP(["kind", "f32-vec"], fs) != nil ||
-        xaAirH2lBceMemFactP(["kind", "i32-vec"], fs) != nil ||
-        xaAirH2lBceMemFactP(["kind", "u8-vec"], fs) != nil)
+    return ((xaAirH2lBceMemFactP(["kind", "vec"], fs)) != nil ||
+        (xaAirH2lBceMemFactP(["kind", "f64-vec"], fs)) != nil ||
+        (xaAirH2lBceMemFactP(["kind", "i64-vec"], fs)) != nil ||
+        (xaAirH2lBceMemFactP(["kind", "f32-vec"], fs)) != nil ||
+        (xaAirH2lBceMemFactP(["kind", "i32-vec"], fs)) != nil ||
+        (xaAirH2lBceMemFactP(["kind", "u8-vec"], fs)) != nil)
 }
 
 /// True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
@@ -3081,7 +3082,7 @@ func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any
             String(xaAirInstOp(c)) == "l.eq" &&
             xaListLen(ca) == 2 &&
             xaAirVOpTag(nth(1, ca)) == "imm-i" &&
-            xaAirWproofVecSubtagP(xaAirVOpArg1(nth(1, ca))) != nil) {
+            (xaAirWproofVecSubtagP(xaAirVOpArg1(nth(1, ca)))) != nil) {
             return xaAirWproofLDef(fi, nth(0, ca))
         } else {
             return nil
@@ -3090,7 +3091,7 @@ func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any
     let h = ({
         if (a != nil &&
             String(xaAirInstOp(a)) == "l.and" &&
-            xaAirWproofImmP(nth(1, xaAirInstArgs(a)), 248) != nil) {
+            (xaAirWproofImmP(nth(1, xaAirInstArgs(a)), 248)) != nil) {
             return xaAirWproofLDef(fi, nth(0, xaAirInstArgs(a)))
         } else {
             return nil
@@ -3099,7 +3100,7 @@ func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any
     return (h != nil &&
         String(xaAirInstOp(h)) == "l.load" &&
         xaListLen(xaAirInstArgs(h)) == 3 &&
-        xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5) != nil &&
+        (xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5)) != nil &&
         xaAirH2lVsRoot(nth(1, xaAirInstArgs(h)), fi[3]) == x)
 }
 
@@ -3113,7 +3114,7 @@ func xaAirWproofLFixP(_ fi: Any?, _ op: Any?) -> Any? {
     } else {
         let pd = (r == nil ? nil : xaSbGetVal(r, fi[4].0))
         let eds = (pd == nil ? nil : xaSbGetVal(xaAirBlkName(fi[1][pd.0]), fi[4].1))
-        return (pairp(eds) && !(pd.0 == 0) && xaAirWproofLFixEdsP(fi, eds, pd.1) != nil)
+        return (pairp(eds) && !(pd.0 == 0) && (xaAirWproofLFixEdsP(fi, eds, pd.1)) != nil)
     }
 }
 
@@ -3142,14 +3143,14 @@ func xaAirWproofLFixDefP(_ ins: Any?) -> Any? {
     return (o == "l.fix.word" ||
         (o == "h.const" && xaAirVOpTag(xaAirInstArgs(ins).0) == "imm-i") ||
         (stringp(cn) && (cn == "rt_b_len" || xaAirH2lVsTlenRtP(cn) != nil)) ||
-        xaAirVHasFactP(xaAirInstFacts(ins), "fix") != nil)
+        (xaAirVHasFactP(xaAirInstFacts(ins), "fix")) != nil)
 }
 
 /// True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
 /// by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
 func xaAirWproofLNoovfP(_ fi: Any?, _ ovf: Any?, _ b: Any?) -> Any? {
     let fl = nth(1, xaAirInstDsts(ovf))
-    return (pairp(fl) && xaAirWproofLNoovfAt(fi, fl.0, b, 64) != nil)
+    return (pairp(fl) && (xaAirWproofLNoovfAt(fi, fl.0, b, 64)) != nil)
 }
 
 /// Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
@@ -3158,7 +3159,7 @@ func xaAirWproofLNoovfAt(_ fi: Any?, _ flag: Any?, _ b: Any?, _ steps: Any?) -> 
         return nil
     } else {
         let ps = fi[5][b]
-        if (pairp(ps) && ps.1 == nil && xaAirWproofLFalseEdgeP(fi, ps.0, b, flag) != nil) {
+        if (pairp(ps) && ps.1 == nil && (xaAirWproofLFalseEdgeP(fi, ps.0, b, flag)) != nil) {
             return true
         } else if b == 0 {
             return nil
@@ -3210,7 +3211,7 @@ func xaAirWproofNfScaleTs(_ ts: Any?, _ k: Any?, _ c0: Any?, _ acc: Any?) -> Any
         return nil
     } else if ts == nil {
         return (c0, reverse(acc))
-    } else if !(xaAirLinOkP(k * ts.0.1) != nil) {
+    } else if !((xaAirLinOkP(k * ts.0.1)) != nil) {
         return nil
     } else {
         return xaAirWproofNfScaleTs(ts.1, k, c0, ((ts.0.0, k * ts.0.1), acc))
@@ -3313,7 +3314,7 @@ func xaAirWproofLEvalEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ fuel: Any?, _ acc
             return nil
         } else if (first != nil || e == acc) {
             return xaAirWproofLEvalEds(fi, eds.1, j, fuel, e, nil)
-        } else if xaAirWproofRelEqP(xaAirLinSub(e, acc, 0), (0, nil)) != nil {
+        } else if (xaAirWproofRelEqP(xaAirLinSub(e, acc, 0), (0, nil))) != nil {
             return xaAirWproofLEvalEds(fi, eds.1, j, fuel, acc, nil)
         } else {
             return nil
@@ -3331,10 +3332,10 @@ func xaAirWproofLIeval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
     if ins == nil {
         return nil
     } else if ((o == "l.add.ovf" || o == "l.sub.ovf" || o == "l.mul.ovf") &&
-        !(xaAirWproofLNoovfP(fi, ins, fi[8]) != nil)) {
+        !((xaAirWproofLNoovfP(fi, ins, fi[8])) != nil)) {
         return nil
     } else if o == "l.val.bits" {
-        if (xaAirWproofLFixP(fi, args.0) != nil || xaAirWproofLTag0P(fi, args.0, fi[8], 64) != nil) {
+        if ((xaAirWproofLFixP(fi, args.0)) != nil || (xaAirWproofLTag0P(fi, args.0, fi[8], 64)) != nil) {
             let e = xaAirWproofLEval(fi, args.0, fuel - 1)
             if e == nil {
                 return nil
@@ -3344,23 +3345,23 @@ func xaAirWproofLIeval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if (o == "l.load" && xaListLen(args) == 3 && xaAirWproofImmP(nth(2, args), 3) != nil) {
+    } else if (o == "l.load" && xaListLen(args) == 3 && (xaAirWproofImmP(nth(2, args), 3)) != nil) {
         let x = xaAirH2lVsRoot(nth(1, args), fi[3])
         if (x != nil &&
-            (xaAirWproofLVecKindP(fi, x) != nil ||
-                xaAirWproofLVecP(fi, x, xaAirWproofLDefBlk(fi, xaAirInstDsts(ins).0.0), 64) != nil)) {
+            ((xaAirWproofLVecKindP(fi, x)) != nil ||
+                (xaAirWproofLVecP(fi, x, xaAirWproofLDefBlk(fi, xaAirInstDsts(ins).0.0), 64)) != nil)) {
             return (1, (0, [(x, 1)]))
         } else {
             return nil
         }
-    } else if (o == "l.shl" && xaAirWproofImmP(nth(1, args), 3) != nil) {
+    } else if (o == "l.shl" && (xaAirWproofImmP(nth(1, args), 3)) != nil) {
         let e = xaAirWproofLIev(fi, args.0, fuel)
         if (pairp(e) && e.0 == 1 && xaAirWproofSmallNfP(e.1) != nil) {
             return (8, e.1)
         } else {
             return nil
         }
-    } else if (o == "l.sar" && xaAirWproofImmP(nth(1, args), 3) != nil) {
+    } else if (o == "l.sar" && (xaAirWproofImmP(nth(1, args), 3)) != nil) {
         let e = xaAirWproofLIev(fi, args.0, fuel)
         if (pairp(e) && e.0 == 8) {
             return (1, e.1)
@@ -3387,7 +3388,7 @@ func xaAirWproofLIevalAdd(_ fi: Any?, _ o: Any?, _ args0: Any?, _ fuel: Any?) ->
             return nil
         } else if xaAirVOpTag(b) == "imm-i" {
             let m = xaAirVOpArg1(b)
-            if (numberp(m) && (m % ea.0) == 0 && xaAirLinOkP(m / ea.0) != nil) {
+            if (numberp(m) && (m % ea.0) == 0 && (xaAirLinOkP(m / ea.0)) != nil) {
                 return (ea.0, (m / ea.0, nil))
             } else {
                 return nil
@@ -3530,7 +3531,7 @@ func xaAirWproofLCmpRels(_ fi0: Any?, _ ins: Any?, _ truth: Any?) -> Any? {
             return nil
         }
     } else if (((o == "l.ne" && truth != nil) || (o == "l.eq" && !(truth != nil))) &&
-        xaAirWproofImmP(nth(1, args), 7) != nil &&
+        (xaAirWproofImmP(nth(1, args), 7)) != nil &&
         a != nil &&
         String(xaAirInstOp(a)) == "l.val.bits") {
         let q = xaAirWproofLDef(fi, xaAirInstArgs(a).0)
@@ -3614,13 +3615,13 @@ func xaAirWproofLSiteOkP(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ cl: A
     let wits = ((pairp(cl) && pairp(cl.1) && pairp(nth(2, cl))) ? (nth(2, cl)).1 : nil)
     let need = xaAirWproofWitFacts(wits, nil)
     let fn = fi[0]
-    if (need == nil || xaAirWproofFactMemP("bad", need) != nil) {
+    if (need == nil || (xaAirWproofFactMemP("bad", need)) != nil) {
         return nil
     } else {
         let w12 = xaAirWproofSiteFacts(fi, b, i, args, ins, true)
         let gefs = xaAirWproofFitFacts(xaAirWproofTwinFacts(fn), fn, nil)
         let roots = (gefs == nil ? nil : xaAirWproofArgRoots(args, fi[3], nil))
-        let w3 = ((gefs == nil || !(xaAirWproofKfP(fi, [:], 0, -1, b, i) != nil)) ? nil : xaAirWproofW3Facts(gefs, xaAirFnParams(fn), roots, xaAirWproofPosMap(roots, 0, [:]), nil))
+        let w3 = ((gefs == nil || !((xaAirWproofKfP(fi, [:], 0, -1, b, i)) != nil)) ? nil : xaAirWproofW3Facts(gefs, xaAirFnParams(fn), roots, xaAirWproofPosMap(roots, 0, [:]), nil))
         let have = xaAirWproofFactsUnion(w12, w3)
         return xaAirWproofFactsSubP(need, xaAirWproofFactsUnion(have, xaAirWproofShapeUp(need, have, nil)))
     }
@@ -3633,7 +3634,7 @@ func xaAirWproofLSite(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ attrs: A
     let cn = xaAirVCalleeName(args)
     let cl = xaAirWproofClauseOf(attrs)
     let fname = xaAirFnName(fi[0])
-    let ok = (pairp(cl) && xaAirWproofLSiteOkP(fi, b, i, args.1, cl.1, ins) != nil)
+    let ok = (pairp(cl) && (xaAirWproofLSiteOkP(fi, b, i, args.1, cl.1, ins)) != nil)
     let pt = xaAirWproofPartner(cn)
     if ok != nil {
         return [
@@ -3663,7 +3664,7 @@ func xaAirWproofWorkerCallP(_ op: Any?, _ args: Any?, _ ws: Any?) -> Any? {
     return ((op == "call" || op == "call.u" || op == "tailcall" || op == "tailcall.u") &&
         pairp(args) &&
         xaAirVOpTag(args.0) == "imm-sym" &&
-        xaSbHasP(xaAirVCalleeName(args), ws) != nil)
+        (xaSbHasP(xaAirVCalleeName(args), ws)) != nil)
 }
 
 /// Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
@@ -3711,10 +3712,10 @@ func xaAirWproofLHasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ws: Any?) -> A
         let term = xaAirBlkTerm(blk)
         let insts = xaAirBlkInsts(blk)
         return ((term != nil &&
-                (xaAirWproofWorkerCallP(String(xaAirTermOp(term)), xaAirTermArgs(term), ws) != nil ||
+                ((xaAirWproofWorkerCallP(String(xaAirTermOp(term)), xaAirTermArgs(term), ws)) != nil ||
                     pairp(xaAirWproofClauseOf(xaAirTermAttrs(term))))) ||
-            xaAirWproofLHasInsts(insts, 0, Int64(insts.count), ws) != nil ||
-            xaAirWproofLHasBlks(blocks, b + 1, nb, ws) != nil)
+            (xaAirWproofLHasInsts(insts, 0, Int64(insts.count), ws)) != nil ||
+            (xaAirWproofLHasBlks(blocks, b + 1, nb, ws)) != nil)
     }
 }
 
@@ -3724,7 +3725,7 @@ func xaAirWproofLHasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ws: Any?) -> An
         return nil
     } else if ({
         let ins = insts[i]
-        return (xaAirWproofWorkerCallP(String(xaAirInstOp(ins)), xaAirInstArgs(ins), ws) != nil ||
+        return ((xaAirWproofWorkerCallP(String(xaAirInstOp(ins)), xaAirInstArgs(ins), ws)) != nil ||
             pairp(xaAirWproofClauseOf(xaAirInstAttrs(ins))))
     }()) != nil {
         return true
@@ -3741,7 +3742,7 @@ func xaAirWproofLInsts(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any
         let x = insts[i]
         let op = String(xaAirInstOp(x))
         let args = xaAirInstArgs(x)
-        let site = (xaAirWproofWorkerCallP(op, args, fi[9]) != nil ||
+        let site = ((xaAirWproofWorkerCallP(op, args, fi[9])) != nil ||
             pairp(xaAirWproofClauseOf(xaAirInstAttrs(x))))
         let r = (site != nil ? xaAirWproofLSite(fi, b, i, args, xaAirInstAttrs(x), ins, strict) : nil)
         return xaAirWproofLInsts(
@@ -3769,7 +3770,7 @@ func xaAirWproofLBlks(_ fi: Any?, _ b: Any?, _ nb: Any?, _ ins: Any?, _ strict: 
         let term = xaAirBlkTerm(blk)
         let top = (term == nil ? "" : String(xaAirTermOp(term)))
         let tsite = (term != nil &&
-            (xaAirWproofWorkerCallP(top, xaAirTermArgs(term), fi[9]) != nil ||
+            ((xaAirWproofWorkerCallP(top, xaAirTermArgs(term), fi[9])) != nil ||
                 pairp(xaAirWproofClauseOf(xaAirTermAttrs(term)))))
         let tr = (tsite != nil ? xaAirWproofLSite(fi, b, -1, xaAirTermArgs(term), xaAirTermAttrs(term), ins, strict) : nil)
         let nterm = (tr == nil ? term : xaAirMkTerm(xaAirTermOp(term), tr[0], xaAirTermSrc(term), tr[1]))
@@ -3795,7 +3796,7 @@ func xaAirWproofLBlks(_ fi: Any?, _ b: Any?, _ nb: Any?, _ ins: Any?, _ strict: 
 /// `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
 /// or that carries a clause (demoting, or with `strict` reporting).
 func xaAirWproofLRun(_ fn: Any?, _ strict: Any?, _ ws: Any?) -> Any? {
-    if !(xaAirWproofLHasSitesP(fn, ws) != nil) {
+    if !((xaAirWproofLHasSitesP(fn, ws)) != nil) {
         return (fn, nil)
     } else {
         let fi = xaAirWproofFiWs(xaAirWproofLInfo(fn), ws)
@@ -3832,7 +3833,7 @@ func xaAirWproofU2Ops(_ ops: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> An
             ops.1,
             fname,
             ws,
-            ((pairp(o) && (o.0 == "imm-sym" || o.0 == "imm-str") && xaSbHasP(String(nth(1, o)), ws) != nil) ? ("[AIR verify] " + fname + ": worker " + String(nth(1, o)) + " referenced outside a direct call (C-U2)", acc) : acc)
+            ((pairp(o) && (o.0 == "imm-sym" || o.0 == "imm-str") && (xaSbHasP(String(nth(1, o)), ws)) != nil) ? ("[AIR verify] " + fname + ": worker " + String(nth(1, o)) + " referenced outside a direct call (C-U2)", acc) : acc)
         )
     }
 }
@@ -3849,7 +3850,7 @@ func xaAirWproofU2Blks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ w
                 return acc
             } else {
                 return xaAirWproofU2Ops(
-                    (xaAirWproofWorkerCallP(String(xaAirTermOp(term)), xaAirTermArgs(term), ws) != nil ? xaAirTermArgs(term).1 : xaAirTermArgs(term)),
+                    ((xaAirWproofWorkerCallP(String(xaAirTermOp(term)), xaAirTermArgs(term), ws)) != nil ? xaAirTermArgs(term).1 : xaAirTermArgs(term)),
                     fname,
                     ws,
                     acc
@@ -3880,7 +3881,7 @@ func xaAirWproofU2Insts(_ insts: Any?, _ i: Any?, _ fname: Any?, _ ws: Any?, _ a
             fname,
             ws,
             xaAirWproofU2Ops(
-                (xaAirWproofWorkerCallP(String(xaAirInstOp(x)), args, ws) != nil ? args.1 : args),
+                ((xaAirWproofWorkerCallP(String(xaAirInstOp(x)), args, ws)) != nil ? args.1 : args),
                 fname,
                 ws,
                 acc
@@ -3901,7 +3902,7 @@ func xaAirWproofVerifyFns(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
         let blocks = xaAirFnBlocks(fn)
         let fname = String(xaAirFnName(fn))
         let ws = xaAirWproofFnWorkers(fn, tm)
-        let e1 = ((vecp(blocks) && xaAirWproofLHasSitesP(fn, ws) != nil) ? xaAppendFast((xaAirWproofLRun(fn, true, ws)).1, errs) : errs)
+        let e1 = ((vecp(blocks) && (xaAirWproofLHasSitesP(fn, ws)) != nil) ? xaAppendFast((xaAirWproofLRun(fn, true, ws)).1, errs) : errs)
         let e2 = (vecp(blocks) ? xaAirWproofU2Blks(blocks, 0, Int64(blocks.count), fname, ws, e1) : e1)
         let e3 = (xaAirWproofCertLeftP(xaAirFnParams(fn)) != nil ? ("[AIR verify] " + fname + ": internal (cert ...) fact on a parameter (C-F2)", e2) : e2)
         let e4 = (vecp(blocks) ? xaAirWproofFactErrs(fn, fname, e3) : e3)
@@ -3937,7 +3938,7 @@ func xaAirWproofXchk(_ xs: Any?, _ tm: Any?, _ fname: Any?, _ acc: Any?) -> Any?
             ({
                 if (pairp(cl) &&
                     pairp(want) &&
-                    !(xaAirWproofFactsSubP(want, have) != nil && xaAirWproofFactsSubP(have, want) != nil)) {
+                    !((xaAirWproofFactsSubP(want, have)) != nil && (xaAirWproofFactsSubP(have, want)) != nil)) {
                     return ("[AIR verify] " + fname + ": wproof site of " + cn + " does not match its twin entry facts", acc)
                 } else {
                     return acc
@@ -4038,10 +4039,10 @@ func xaAirWproofKfInstP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?) -> An
     let o = (d == nil ? "" : String(xaAirInstOp(d)))
     return (xaAirWproofSafeInstP(ins) != nil ||
         ((o == "l.alloc" || o == "l.alloc.fill") &&
-            xaAirWproofDstsHaveP(xaAirInstDsts(d), b) != nil &&
+            (xaAirWproofDstsHaveP(xaAirInstDsts(d), b)) != nil &&
             xaAirBlkInsts(fi[1][nth(3, ve)]) == insts &&
             nth(4, ve) < i &&
-            xaAirWproofNoescP(fi, b, insts, nth(4, ve) + 1, i) != nil))
+            (xaAirWproofNoescP(fi, b, insts, nth(4, ve) + 1, i)) != nil))
 }
 
 /// True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
@@ -4052,7 +4053,7 @@ func xaAirWproofNoescP(_ fi: Any?, _ b: Any?, _ insts: Any?, _ k: Any?, _ i: Any
     let st = (x != nil && String(xaAirInstOp(x)) == "l.store" && pairp(`as`) && pairp(`as`.1))
     if x == nil {
         return true
-    } else if xaAirWproofEscP((st != nil ? (`as`.0, `as`.1.1) : `as`), b, fi[3]) != nil {
+    } else if (xaAirWproofEscP((st != nil ? (`as`.0, `as`.1.1) : `as`), b, fi[3])) != nil {
         return nil
     } else {
         return xaAirWproofNoescP(fi, b, insts, k + 1, i)
@@ -4076,7 +4077,7 @@ func xaAirWproofEscP(_ ops: Any?, _ b: Any?, _ subst: Any?) -> Any? {
 func xaAirWproofKfInstsP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return true
-    } else if xaAirWproofKfInstP(fi, own, insts, i) != nil {
+    } else if (xaAirWproofKfInstP(fi, own, insts, i)) != nil {
         return xaAirWproofKfInstsP(fi, own, insts, i + 1, n)
     } else {
         return nil
@@ -4190,7 +4191,7 @@ private func xaAirWproofMidKfV(_ fi: Any?, _ own: Any?, _ ks: Any?, _ bk: [Int64
     } else if (!(bk[ks.0] == 0) &&
         ({
             let `is` = xaAirBlkInsts(fi[1][ks.0])
-            return !(xaAirWproofKfInstsP(fi, own, `is`, 0, Int64(`is`.count)) != nil)
+            return !((xaAirWproofKfInstsP(fi, own, `is`, 0, Int64(`is`.count))) != nil)
         }())) {
         return nil
     } else {
@@ -4208,7 +4209,7 @@ func xaAirWproofKfP(_ fi: Any?, _ own: Any?, _ q: Any?, _ j: Any?, _ p: Any?, _ 
     let pis = xaAirBlkInsts(blocks[p])
     let pn = (upto < 0 ? Int64(pis.count) : upto)
     let direct = (q == p && j < pn)
-    if (direct != nil && !(xaAirWproofKfInstsP(fi, own, qis, j + 1, pn) != nil)) {
+    if (direct != nil && !((xaAirWproofKfInstsP(fi, own, qis, j + 1, pn)) != nil)) {
         return nil
     } else {
         let dr = (Int64(fi.count) > 11 ? fi[11] : nil)
@@ -4225,9 +4226,9 @@ func xaAirWproofKfP(_ fi: Any?, _ own: Any?, _ q: Any?, _ j: Any?, _ p: Any?, _ 
                 if !(around != nil) {
                     return direct
                 } else {
-                    return (xaAirWproofKfInstsP(fi, own, qis, j + 1, Int64(qis.count)) != nil &&
-                        xaAirWproofKfInstsP(fi, own, pis, 0, pn) != nil &&
-                        xaAirWproofMidKfV(fi, own, fwr.1, xaAirWproofReachM(fi[5][p], fi[5], i64VecMake(nb, 0))) != nil)
+                    return ((xaAirWproofKfInstsP(fi, own, qis, j + 1, Int64(qis.count))) != nil &&
+                        (xaAirWproofKfInstsP(fi, own, pis, 0, pn)) != nil &&
+                        (xaAirWproofMidKfV(fi, own, fwr.1, xaAirWproofReachM(fi[5][p], fi[5], i64VecMake(nb, 0)))) != nil)
                 }
             }
         }
@@ -4241,7 +4242,7 @@ func xaAirWproofMidKfP(_ fi: Any?, _ own: Any?, _ ks: Any?, _ bk: Any?) -> Any? 
     } else if ((bk.index(forKey: ks.0) != nil) &&
         ({
             let `is` = xaAirBlkInsts(fi[1][ks.0])
-            return !(xaAirWproofKfInstsP(fi, own, `is`, 0, Int64(`is`.count)) != nil)
+            return !((xaAirWproofKfInstsP(fi, own, `is`, 0, Int64(`is`.count))) != nil)
         }())) {
         return nil
     } else {
@@ -4324,7 +4325,7 @@ func xaAirWproofDefPos(_ fi: Any?, _ r: Any?) -> Any? {
         if (numberp(vi) &&
             vi >= 0 &&
             vi < Int64(insts.count) &&
-            xaAirWproofDstsHaveP(xaAirInstDsts(insts[vi]), r) != nil) {
+            (xaAirWproofDstsHaveP(xaAirInstDsts(insts[vi]), r)) != nil) {
             return (b, vi)
         } else {
             let i = xaAirWproofDstIdx(insts, 0, r)
@@ -4341,7 +4342,7 @@ func xaAirWproofDefPos(_ fi: Any?, _ r: Any?) -> Any? {
 func xaAirWproofDstIdx(_ insts: Any?, _ i: Any?, _ r: Any?) -> Any? {
     if i >= Int64(insts.count) {
         return -1
-    } else if xaAirWproofDstsHaveP(xaAirInstDsts(insts[i]), r) != nil {
+    } else if (xaAirWproofDstsHaveP(xaAirInstDsts(insts[i]), r)) != nil {
         return i
     } else {
         return xaAirWproofDstIdx(insts, i + 1, r)
@@ -4363,14 +4364,14 @@ func xaAirWproofDstsHaveP(_ ds: Any?, _ r: Any?) -> Any? {
 /// (-1: its terminator) along kill-free paths only.
 func xaAirWproofOpsKfP(_ fi: Any?, _ lvl: Any?, _ ops: Any?, _ b: Any?, _ i: Any?) -> Any? {
     let a = xaAirWproofAnchors(fi, lvl, ops, 64, [:], nil)
-    return (!(a == "bad") && xaAirWproofPossKfP(fi, a.1, a.0, b, i) != nil)
+    return (!(a == "bad") && (xaAirWproofPossKfP(fi, a.1, a.0, b, i)) != nil)
 }
 
 /// True when each origin `(q . j)` of `as` reaches the target kill-free.
 func xaAirWproofPossKfP(_ fi: Any?, _ own: Any?, _ `as`: Any?, _ b: Any?, _ i: Any?) -> Any? {
     if `as` == nil {
         return true
-    } else if xaAirWproofKfP(fi, own, `as`.0.0, `as`.0.1, b, i) != nil {
+    } else if (xaAirWproofKfP(fi, own, `as`.0.0, `as`.0.1, b, i)) != nil {
         return xaAirWproofPossKfP(fi, own, `as`.1, b, i)
     } else {
         return nil
@@ -4444,7 +4445,7 @@ func xaAirWproofObjAtoms(_ fi: Any?, _ r: Any?) -> Any? {
     if o == "h.vec.new" {
         let s = (pairp(args) ? xaAirWproofSymOf(fi, args.0) : nil)
         return ("tag5", ("sub:104", (xaAirWproofWAtom(3, "i", String(xaListLen(args))), (stringp(s) ? [xaAirWproofWAtom(11, "s", s)] : nil))))
-    } else if (o == "l.tag" && xaListLen(args) == 2 && xaAirWproofImmP(nth(1, args), 5) != nil) {
+    } else if (o == "l.tag" && xaListLen(args) == 2 && (xaAirWproofImmP(nth(1, args), 5)) != nil) {
         return xaAirWproofAllocAtoms(fi, r, args.0)
     } else {
         return nil
@@ -4507,7 +4508,7 @@ func xaAirWproofStoreAtoms(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ x:
                 }
             }())
             return xaAirWproofStoreAtoms(fi, insts, i + 1, n, x, (at == nil ? kept : (at, kept)))
-        } else if xaAirWproofUsesP(args, x) != nil {
+        } else if (xaAirWproofUsesP(args, x)) != nil {
             return nil
         } else {
             return xaAirWproofStoreAtoms(fi, insts, i + 1, n, x, acc)
@@ -4519,7 +4520,7 @@ func xaAirWproofStoreAtoms(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ x:
 func xaAirWproofDropPfx(_ `as`: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
-    } else if stringEqAt(`as`.0, 0, pfx) != nil {
+    } else if (stringEqAt(`as`.0, 0, pfx)) != nil {
         return xaAirWproofDropPfx(`as`.1, pfx, acc)
     } else {
         return xaAirWproofDropPfx(`as`.1, pfx, (`as`.0, acc))
@@ -4540,7 +4541,7 @@ func xaAirWproofUsesP(_ args: Any?, _ x: Any?) -> Any? {
 /// Element count `k` of a plain vector whose atoms `as` hold subtag 104 and the count word `w:3:i:k`, else nil.
 func xaAirWproofVecCount(_ `as`: Any?) -> Any? {
     let c = xaAirWproofAtomTail(`as`, "w:3:i:")
-    let n = ((stringp(c) && xaAirWproofAtomMemP("sub:104", `as`) != nil) ? (Int64(c) ?? 0) : nil)
+    let n = ((stringp(c) && (xaAirWproofAtomMemP("sub:104", `as`)) != nil) ? (Int64(c) ?? 0) : nil)
     if (numberp(n) && !f64p(n) && n >= 0 && xaAirLinOkP(n) != nil) {
         return n
     } else {
@@ -4552,7 +4553,7 @@ func xaAirWproofVecCount(_ `as`: Any?) -> Any? {
 func xaAirWproofAtomTail(_ `as`: Any?, _ pfx: Any?) -> Any? {
     if `as` == nil {
         return nil
-    } else if stringEqAt(`as`.0, 0, pfx) != nil {
+    } else if (stringEqAt(`as`.0, 0, pfx)) != nil {
         return sub(`as`.0, Int64(pfx.count), Int64(`as`.0.count))
     } else {
         return xaAirWproofAtomTail(`as`.1, pfx)
@@ -4574,7 +4575,7 @@ func xaAirWproofAtomMemP(_ a: Any?, _ `as`: Any?) -> Any? {
 func xaAirWproofAtomsSubP(_ `as`: Any?, _ bs: Any?) -> Any? {
     if `as` == nil {
         return true
-    } else if xaAirWproofAtomMemP(`as`.0, bs) != nil {
+    } else if (xaAirWproofAtomMemP(`as`.0, bs)) != nil {
         return xaAirWproofAtomsSubP(`as`.1, bs)
     } else {
         return nil
@@ -4585,7 +4586,7 @@ func xaAirWproofAtomsSubP(_ `as`: Any?, _ bs: Any?) -> Any? {
 func xaAirWproofAtomsUnion(_ acc: Any?, _ `as`: Any?) -> Any? {
     if `as` == nil {
         return acc
-    } else if xaAirWproofAtomMemP(`as`.0, acc) != nil {
+    } else if (xaAirWproofAtomMemP(`as`.0, acc)) != nil {
         return xaAirWproofAtomsUnion(acc, `as`.1)
     } else {
         return xaAirWproofAtomsUnion(xaAppendFast(acc, [`as`.0]), `as`.1)
@@ -4671,14 +4672,14 @@ func xaAirWproofProbe(_ fi: Any?, _ op: Any?, _ r: Any?) -> Any? {
         xaAirWproofIntOf(fi, nth(1, `as`)) == 0) {
         return ["w", 11]
     } else if o == "l.load" {
-        if xaAirWproofLoadOfP(fi, d, r) != nil {
+        if (xaAirWproofLoadOfP(fi, d, r)) != nil {
             return ["w", xaAirVOpArg1(nth(2, `as`))]
         } else {
             return nil
         }
     } else if o == "l.val.bits" {
         let q = xaAirWproofLDef(fi, `as`.0)
-        if (q != nil && xaAirWproofLoadOfP(fi, q, r) != nil) {
+        if (q != nil && (xaAirWproofLoadOfP(fi, q, r)) != nil) {
             return ["w", xaAirVOpArg1(nth(2, xaAirInstArgs(q)))]
         } else {
             return nil
@@ -4686,23 +4687,23 @@ func xaAirWproofProbe(_ fi: Any?, _ op: Any?, _ r: Any?) -> Any? {
     } else if h == nil {
         return nil
     } else if (o == "l.and" &&
-        xaAirWproofImmP(nth(1, `as`), 7) != nil &&
+        (xaAirWproofImmP(nth(1, `as`), 7)) != nil &&
         ho == "l.val.bits" &&
         xaAirH2lVsRoot(xaAirInstArgs(h).0, fi[3]) == r) {
         return ["tag"]
-    } else if !(ho == "l.load" && xaAirWproofLoadOfP(fi, h, r) != nil) {
+    } else if !(ho == "l.load" && (xaAirWproofLoadOfP(fi, h, r)) != nil) {
         return nil
     } else if (o == "l.and" &&
-        xaAirWproofImmP(nth(1, `as`), 248) != nil &&
-        xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5) != nil) {
+        (xaAirWproofImmP(nth(1, `as`), 248)) != nil &&
+        (xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5)) != nil) {
         return ["sub"]
     } else if (o == "l.shr" &&
-        xaAirWproofImmP(nth(1, `as`), 8) != nil &&
-        xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5) != nil) {
+        (xaAirWproofImmP(nth(1, `as`), 8)) != nil &&
+        (xaAirWproofImmP(nth(2, xaAirInstArgs(h)), -5)) != nil) {
         return ["hsz"]
     } else if (o == "l.shl" &&
-        xaAirWproofImmP(nth(1, `as`), 3) != nil &&
-        xaAirWproofImmP(nth(2, xaAirInstArgs(h)), 3) != nil) {
+        (xaAirWproofImmP(nth(1, `as`), 3)) != nil &&
+        (xaAirWproofImmP(nth(2, xaAirInstArgs(h)), 3)) != nil) {
         return ["cnt8"]
     } else {
         return nil

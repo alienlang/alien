@@ -1586,11 +1586,10 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     return "nil";
   } else {
     const auto c0 = al_at_c<0>(s);
-    const auto c1 = al_at(s, al_fx_sub(n, int64_t{1}));
     if ((c0 == int64_t{45}) ||
       (al_truthy(xar_str_contains_p(s, " ")) &&
-        (!((c0 == int64_t{40}) && (c1 == int64_t{41}))) &&
-        (!((c0 == int64_t{91}) && (c1 == int64_t{93}))))) {
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{40}, int64_t{41})))) &&
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{91}, int64_t{93})))))) {
       return al_cat("(", s, ")");
     } else {
       return s;
@@ -1705,7 +1704,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     if (xar_sw_bool_expr_p(expr, env, stbl)) {
       return s;
     } else {
-      return al_cat(s, " != nil");
+      return al_cat(xar_sw_wrap_recv(s), " != nil");
     }
   }
 }
@@ -2143,13 +2142,12 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   } else if (al_equal(hn, "null") && (n == int64_t{1})) {
     return al_cat(xar_sw_wrap_recv(xar_sw_render_expr(al_head(args), env, stbl)), " == nil");
   } else if (al_equal(hn, "string-append") || al_equal(hn, "cat") || al_equal(hn, "str-cat")) {
-    const auto vals = xar_sw_render_expr_list(args, env, stbl, nullptr);
-    if (al_is_null(vals)) {
+    if (al_is_null(args)) {
       return "\"\"";
-    } else if (al_is_null(al_tail(vals))) {
-      return al_head(vals);
+    } else if (al_is_null(al_tail(args))) {
+      return xar_sw_render_expr(al_head(args), env, stbl);
     } else {
-      return al_string_join(vals, " + ");
+      return al_string_join(xar_sw_render_infix_args(args, env, stbl, nullptr), " + ");
     }
   } else if ((al_equal(hn, "str") || al_equal(hn, "int->str") || al_equal(hn, "number-to-string")) &&
     (n == int64_t{1})) {

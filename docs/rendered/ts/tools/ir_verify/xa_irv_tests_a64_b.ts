@@ -3045,6 +3045,69 @@ function xavA64IsrX9PosCases(): readonly unknown[] {
           ]
         ]
       ]
+    ],
+    [
+      "a64-pos-isr-arg-save-loop",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        null,
+        null,
+        [
+          [
+            "isr_loop_p",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "isr_loop_p"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 19n, 0n],
+              [sym("movz"), 20n, 0n, 0n],
+              [sym("lbl"), 1n],
+              [sym("cmp-r"), 20n, 19n],
+              [sym("bcond"), "ge", 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("movz"), 1n, 1n, 0n],
+              [sym("bl"), "isr_hlp_p"],
+              [sym("add-i"), 20n, 20n, 1n],
+              [sym("b"), 1n],
+              [sym("lbl"), 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("ldp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "isr_hlp_p",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "isr_hlp_p"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 48n],
+              [sym("stp-off"), 3n, 2n, 29n, -2n],
+              [sym("stp-off"), 5n, 4n, 29n, -4n],
+              [sym("stp-off"), 7n, 6n, 29n, -6n],
+              [sym("add-r"), 0n, 0n, 1n],
+              [sym("ldp-off"), 3n, 2n, 29n, -2n],
+              [sym("ldp-off"), 5n, 4n, 29n, -4n],
+              [sym("ldp-off"), 7n, 6n, 29n, -6n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
     ]
   ];
 }
@@ -3102,6 +3165,128 @@ function xavA64IsrX9NegCases(): readonly unknown[] {
         ]
       ],
       "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-arg-mid-reload",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        null,
+        null,
+        [
+          [
+            "isr_loop_n1",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "isr_loop_n1"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 19n, 0n],
+              [sym("movz"), 20n, 0n, 0n],
+              [sym("lbl"), 1n],
+              [sym("cmp-r"), 20n, 19n],
+              [sym("bcond"), "ge", 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("movz"), 1n, 1n, 0n],
+              [sym("bl"), "isr_hlp_n1"],
+              [sym("add-i"), 20n, 20n, 1n],
+              [sym("b"), 1n],
+              [sym("lbl"), 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("ldp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "isr_hlp_n1",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "isr_hlp_n1"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stp-off"), 3n, 2n, 29n, -2n],
+              [sym("ldur-x"), 0n, 29n, -16n],
+              [sym("ldp-off"), 3n, 2n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "call-clobbered dead register passed in x3 to isr_hlp_n1"
+    ],
+    [
+      "a64-neg-isr-arg-mv-store",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        null,
+        null,
+        [
+          [
+            "isr_loop_n2",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "isr_loop_n2"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 19n, 0n],
+              [sym("movz"), 20n, 0n, 0n],
+              [sym("lbl"), 1n],
+              [sym("cmp-r"), 20n, 19n],
+              [sym("bcond"), "ge", 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("movz"), 1n, 1n, 0n],
+              [sym("bl"), "isr_hlp_n2"],
+              [sym("add-i"), 20n, 20n, 1n],
+              [sym("b"), 1n],
+              [sym("lbl"), 2n],
+              [sym("mov-rr"), 0n, 20n],
+              [sym("ldp-off"), 19n, 20n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "isr_hlp_n2",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "isr_hlp_n2"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stp-off"), 3n, 2n, 29n, -2n],
+              [sym("movz"), 16n, 4n, 0n],
+              [sym("stur-x"), 16n, 28n, 216n],
+              [sym("add-r"), 0n, 0n, 1n],
+              [sym("ldp-off"), 3n, 2n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "call-clobbered dead register passed in x2 to isr_hlp_n2"
     ],
     [
       "a64-neg-isr-x9-sp-ldpoff",

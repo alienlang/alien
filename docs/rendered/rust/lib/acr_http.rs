@@ -3094,7 +3094,7 @@ pub mod acr_http {
         };
         let retain = (if (!fresh.is_none()) { al_at(result, 1) } else { None });
         let hit = if al_truthy(&(clean)) {
-            (if al_truthy(&(al_at(first, 2))) { (!(al_at(first, 0)).is_none()) } else { None })
+            (if al_truthy(&(al_at(first, 2))) { (!((al_at(first, 0)).is_none())) } else { None })
         } else {
             None
         };

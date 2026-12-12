@@ -464,10 +464,10 @@ fun xalTraitUses(ms: Any?, acc: XalStrset): XalStrset {
             run {
                 if (pairp(ms.first) &&
                     symbolp(ms.first.first) &&
-                    run {
+                    (run {
                         val h = stringDowncase(ms.first.first.toString())
                         (xalHead2P(h, "def", "def-") || xalHead2P(h, "defun", "defun-local"))
-                    } != null) {
+                    }) != null) {
                     xalFormUses(ms.first, acc)
                 } else {
                     acc
@@ -529,10 +529,10 @@ fun xalTraitElemName(x: Any?): Any? {
         !symbolp(x.first) -> {
             return null
         }
-        run {
+        (run {
             val h = stringDowncase(x.first.toString())
             (xalHead2P(h, "def", "def-") || xalHead2P(h, "defun", "defun-local"))
-        } != null -> {
+        }) != null -> {
             val hdr = xalListNth(x, 1L)
             if (pairp(hdr)) {
                 return hdr.first
@@ -859,7 +859,7 @@ fun xalPutOwner(names: XalStrlist, i: Long, acc: Map<String, Long>): Map<String,
 // those carry the compiler's module privacy record, and only their compile and interface entry points read one.
 fun xalXmeSourceP(path: String): Boolean {
     val n = path.length
-    return (n > 4L && stringEqAt(path, n - 4L, ".xme") != null)
+    return (n > 4L && (stringEqAt(path, n - 4L, ".xme")) != null)
 }
 
 // The `-xme` entry name for an authenticated macro expansion, or `fn` unchanged for a user source file.

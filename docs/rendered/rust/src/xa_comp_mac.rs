@@ -273,7 +273,7 @@ pub fn xa_cmod_caps(mod_: Val) -> Val {
 pub fn xa_cmod_sandbox_p(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     if (pairp(cf) && pairp(tail(cf)) && pairp(tail(tail(cf)))) {
-        (!(nth(2, cf)).is_none())
+        (!((nth(2, cf)).is_none()))
     } else {
         None
     }
@@ -352,7 +352,7 @@ pub fn xa_nth_safe(n: i64, xs: Val) -> Val {
 /// Rejects incompatible `--strict-types` and `--no-typecheck` flags when both `cflags` slots 6 and 8 are set.
 pub fn xa_check_strict_notc_conflict(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
-    if ((!(xa_nth_safe(6, cf)).is_none()) && (!(xa_nth_safe(8, cf)).is_none())) {
+    if ((!((xa_nth_safe(6, cf)).is_none())) && (!((xa_nth_safe(8, cf)).is_none()))) {
         panic!("{}", "CLI error: --strict-types cannot be combined with --no-typecheck");
     } else {
         true
@@ -590,7 +590,7 @@ pub fn xa_upd_parse_kvs(kvs: Val, fields: Val, seen: Val) -> Val {
         let kn = string_downcase(head(kvs).to_string());
         if (xa_upd_assoc_get(kn, fields)).is_none() {
             panic!("{}", concat("xa-upd: unknown field ", kn));
-        } else if (!(xa_upd_assoc_get(kn, seen)).is_none()) {
+        } else if (!((xa_upd_assoc_get(kn, seen)).is_none())) {
             panic!("{}", concat("xa-upd: duplicate field ", kn));
         } else {
             xa_upd_parse_kvs(tail(tail(kvs)), fields, cons(cons(kn, head(tail(kvs))), seen))
@@ -2331,12 +2331,12 @@ pub fn xa_tdecl_any_p(s: Val, stbl: Val) -> Val {
     (
         (!stbl.is_none()) &&
         (
-            (!(xa_avl_get(concat("__typ_decl:", s), stbl)).is_none()) ||
+            (!((xa_avl_get(concat("__typ_decl:", s), stbl)).is_none())) ||
             (
-                (!(xa_sb_get_val(concat(" ?typmeta:", s), stbl)).is_none()) ||
+                (!((xa_sb_get_val(concat(" ?typmeta:", s), stbl)).is_none())) ||
                 (
-                    (!(xa_sb_has_p(concat("data:", s), stbl)).is_none()) ||
-                    (!(xa_sb_has_p(concat("struct:", s), stbl)).is_none())
+                    (!((xa_sb_has_p(concat("data:", s), stbl)).is_none())) ||
+                    (!((xa_sb_has_p(concat("struct:", s), stbl)).is_none()))
                 )
             )
         )
@@ -2414,7 +2414,7 @@ pub fn xa_parse_tparams_loop(ps: Val, nstr: Val, seen: Val, acc: Val) -> Val {
                 (string_find(raw, "/", 0) >= 0) ||
                 al_truthy(&(xa_prim_type_name_p(low)))) {
                 panic!("{}", concat("Type error: invalid type parameter ", concat(raw, concat(" in ", nstr))));
-            } else if (!(xa_sb_has_p(low, seen)).is_none()) {
+            } else if (!((xa_sb_has_p(low, seen)).is_none())) {
                 panic!("{}", concat("Type error: duplicate type parameter ", concat(low, concat(" in ", nstr))));
             } else {
                 xa_parse_tparams_loop(tail(ps), nstr, xa_avl_put(low, true, seen), cons(low, acc))
@@ -2452,14 +2452,14 @@ pub fn xa_parse_tparams_ord_loop(ps: Val, nstr: Val, seen_tp: Val, seen_eff: Val
                     al_truthy(&(xa_cap_name_valid_p(ename))) ||
                     al_truthy(&(xa_type_fbip_base_p(ename)))) {
                     panic!("{}", concat("Type error: invalid effect parameter ", concat(raw, concat(" in ", nstr))));
-                } else if (!(xa_sb_has_p(ename, seen_eff)).is_none()) {
+                } else if (!((xa_sb_has_p(ename, seen_eff)).is_none())) {
                     panic!("{}", concat("Type error: duplicate effect parameter ", concat(raw, concat(" in ", nstr))));
                 } else {
                     xa_parse_tparams_ord_loop(tail(ps), nstr, seen_tp, xa_avl_put(ename, true, seen_eff), cons(low, acc))
                 }
             } else if al_truthy(&(xa_prim_type_name_p(low))) {
                 panic!("{}", concat("Type error: invalid type parameter ", concat(raw, concat(" in ", nstr))));
-            } else if (!(xa_sb_has_p(low, seen_tp)).is_none()) {
+            } else if (!((xa_sb_has_p(low, seen_tp)).is_none())) {
                 panic!("{}", concat("Type error: duplicate type parameter ", concat(low, concat(" in ", nstr))));
             } else {
                 xa_parse_tparams_ord_loop(tail(ps), nstr, xa_avl_put(low, true, seen_tp), seen_eff, cons(low, acc))
@@ -2607,14 +2607,14 @@ pub fn xa_parse_fn_tparams_loop(ps: Val, nstr: Val, seen_tp: Val, seen_eff: Val,
                     al_truthy(&(xa_cap_name_valid_p(ename))) ||
                     al_truthy(&(xa_type_fbip_base_p(ename)))) {
                     panic!("{}", concat("Type error: invalid effect parameter ", concat(raw, concat(" in ", nstr))));
-                } else if (!(xa_sb_has_p(ename, seen_eff)).is_none()) {
+                } else if (!((xa_sb_has_p(ename, seen_eff)).is_none())) {
                     panic!("{}", concat("Type error: duplicate effect parameter ", concat(raw, concat(" in ", nstr))));
                 } else {
                     xa_parse_fn_tparams_loop(tail(ps), nstr, seen_tp, xa_avl_put(ename, true, seen_eff), tp_acc, cons(ename, eff_acc))
                 }
             } else if al_truthy(&(xa_prim_type_name_p(low))) {
                 panic!("{}", concat("Type error: invalid type parameter ", concat(raw, concat(" in ", nstr))));
-            } else if (!(xa_sb_has_p(low, seen_tp)).is_none()) {
+            } else if (!((xa_sb_has_p(low, seen_tp)).is_none())) {
                 panic!("{}", concat("Type error: duplicate type parameter ", concat(low, concat(" in ", nstr))));
             } else {
                 xa_parse_fn_tparams_loop(tail(ps), nstr, xa_avl_put(low, true, seen_tp), seen_eff, cons(low, tp_acc), eff_acc)
@@ -2868,14 +2868,14 @@ pub fn xa_all_tparams_has_p(low: Val, stbl: Val, isstypes: Val) -> Val {
         if hit.is_none() {
             None
         } else {
-            (!(xa_sb_has_p(low, tail(hit))).is_none())
+            (!((xa_sb_has_p(low, tail(hit))).is_none()))
         }
     } else {
         let hit = xa_avl_get("__all_tparams", stbl);
         if hit.is_none() {
             None
         } else {
-            (!(xa_sb_has_p(low, tail(hit))).is_none())
+            (!((xa_sb_has_p(low, tail(hit))).is_none()))
         }
     }
 }
@@ -2994,7 +2994,7 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
                 } else {
                     xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                 }
-            } else if ((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) {
+            } else if ((!tpset.is_none()) && (!((xa_sb_has_p(s, tpset)).is_none()))) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             } else if (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes)))) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
@@ -3119,7 +3119,7 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
 
 /// Validates a type expression, leaving a field provisional only in isolated XIF discovery.
 pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
-    xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, (isstypes.is_none() && (!(xa_avl_get("__xif_partial_fields", stbl)).is_none())), None)
+    xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, (isstypes.is_none() && (!((xa_avl_get("__xif_partial_fields", stbl)).is_none()))), None)
 }
 
 /// Explicit-stack validation; returns nil if a Phase-1 field refers to any unresolved external type argument. A nested
@@ -3183,7 +3183,7 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                 } else {
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
-            } else if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
+            } else if (((!tpset.is_none()) && (!((xa_sb_has_p(s, tpset)).is_none()))) ||
                 (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
                 xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             } else {
@@ -3501,7 +3501,7 @@ pub fn xa_norm_own_tparam_p(typ: Val, tpset: Val) -> Val {
         symbolp(typ) &&
         (
             (!typ.is_none()) &&
-            ((!tpset.is_none()) && (!(xa_sb_has_p(string_downcase(typ.to_string()), tpset)).is_none()))
+            ((!tpset.is_none()) && (!((xa_sb_has_p(string_downcase(typ.to_string()), tpset)).is_none())))
         )
     )
 }
@@ -3521,7 +3521,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
     } else if (al_truthy(&(xa_nt_ntu_p(typ))) || al_truthy(&(xa_nt_ntb_p(typ)))) {
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-    } else if ((!(xa_nt_code_of_raw(typ, stbl)).is_none()) && (xa_norm_own_tparam_p(typ, tpset)).is_none()) {
+    } else if ((!((xa_nt_code_of_raw(typ, stbl)).is_none())) && (xa_norm_own_tparam_p(typ, tpset)).is_none()) {
         xa_nt_norm_code(typ, stbl)
     } else if al_truthy(&(xa_bor_type_p(typ))) {
         xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -3547,11 +3547,11 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         }
     } else if symbolp(typ) {
         let s = string_downcase(typ.to_string());
-        if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
+        if (((!tpset.is_none()) && (!((xa_sb_has_p(s, tpset)).is_none()))) ||
             (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
             0
         } else if (al_truthy(&(xa_num_prim_name_p(s))) &&
-            ((!(xa_lookup_tdecl_info(s, stbl, isstypes)).is_none()) ||
+            ((!((xa_lookup_tdecl_info(s, stbl, isstypes)).is_none())) ||
                 al_truthy(&(xa_tdecl_any_p(s, stbl))))) {
             concat("struct:", s)
         } else {

@@ -716,8 +716,10 @@ fn xal_t21a_st_records() -> Option<String> {
     let tmap = map_put(HashMap::new(), "buf", vec![0]);
     let (hk1, may1) = xal_iface_header_key("(newtype UserId i64)\n", "0123456789abcdef");
     let (hk2, may2) = xal_iface_header_key("(newtype UserId f64)\n", "fedcba9876543210");
-    if (!(xal_sig_scanner_ver() == "xsg8-scan-v9")) {
-        "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9"
+    if (!(xal_sig_scanner_ver() == "xsg8-scan-v10")) {
+        "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10"
+    } else if (!(al_map_get_or(al_at(xal_scan_sigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"), 8), "f-rec", 0) == 1)) {
+        "Self-test failed: xal-scan-sigs missed !record uniqueness bit"
     } else if (!(al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t21\")"))) &&
         (xal_xif_meta_dup_key("(__xa_xif_feat \"t21\")")).is_none())) {
         "Self-test failed: t21a feature marker validation or dup key"

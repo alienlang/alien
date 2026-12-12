@@ -87,9 +87,9 @@ pub fn xat_phase0_t9a_selfcheck() -> Val {
         "t9a missed a !unique typed &rest lambda binder"
     } else if (member("xa-t9a-bad-ub:unbound:qq", bad_iss)).is_none() {
         "t9a missed an unbound variable in a typed &rest def body"
-    } else if (!(member("xa-t9a-call3:arity:xa-t9a-r2", ba_iss)).is_none()) {
+    } else if (!((member("xa-t9a-call3:arity:xa-t9a-r2", ba_iss)).is_none())) {
         "t9a flagged a valid variadic call with two rest arguments as over-application"
-    } else if (!(member("xa-t9a-call1:arity:xa-t9a-r2", ba_iss)).is_none()) {
+    } else if (!((member("xa-t9a-call1:arity:xa-t9a-r2", ba_iss)).is_none())) {
         "t9a flagged a valid variadic call with zero rest arguments as an arity error"
     } else if (member("xa-t9a-call0:arity:xa-t9a-r2", ba_iss)).is_none() {
         "t9a missed an under-applied call to a typed &rest def"
@@ -954,7 +954,7 @@ fn xat_sl_parse_funcs(es: Val, fnmap: Val, order: Val) -> Val {
         let ok = if pairp(e) {
             if (xat_list_len(e) == 4) {
                 if al_truthy(&(xat_sl_canon_path_p(head(e)))) {
-                    if (!(xat_sl_scope_text(nth(1, e))).is_none()) {
+                    if (!((xat_sl_scope_text(nth(1, e))).is_none())) {
                         if stringp(nth(2, e)) {
                             if ((nth(2, e)).len() > 0) {
                                 (if (nth(2, e) == string_downcase(nth(2, e))) { xat_sl_limit_p(nth(3, e), 0) } else { None })

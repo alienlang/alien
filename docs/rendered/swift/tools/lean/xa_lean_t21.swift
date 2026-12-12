@@ -16,7 +16,7 @@ func xalT21DynDesugar(_ forms: Any?, _ pre: Any?, _ roots: Any?) -> Any? {
 
 /// True for a `(dyn spec)` type form.
 func xalT21DynTypeP(_ e: Any?) -> Bool {
-    return (pairp(e) && xat21Is(e.0, "dyn") != nil && xat21Plen(e) == 2)
+    return (pairp(e) && (xat21Is(e.0, "dyn")) != nil && xat21Plen(e) == 2)
 }
 
 /// Module rewriting of a `dyn` spec: the trait head names a definition (traits live in the module's definition

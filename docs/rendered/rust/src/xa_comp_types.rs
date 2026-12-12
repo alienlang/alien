@@ -896,7 +896,7 @@ pub fn xa_typ_stypes_has_ri64_ref_p(fname: Val, body: Val, stypes: Val) -> Val {
     if xa_typ_body_is_raw_i64_ref_p(body).is_none() {
         None
     } else if ((!stypes.is_none()) && al_truthy(&(xa_sb_has_p(" ?ri64_tracked", stypes)))) {
-        (!(xa_sb_get_val(concat(" ?ri64ref:", fname), stypes)).is_none())
+        (!((xa_sb_get_val(concat(" ?ri64ref:", fname), stypes)).is_none()))
     } else {
         true
     }
@@ -907,7 +907,7 @@ pub fn xa_typ_stypes_has_ri64_ctor_p(fname: Val, body: Val, stypes: Val) -> Val 
     if xa_typ_body_is_raw_i64_ctor_p(body).is_none() {
         None
     } else if ((!stypes.is_none()) && al_truthy(&(xa_sb_has_p(" ?ri64_tracked", stypes)))) {
-        (!(xa_sb_get_val(concat(" ?ri64ctor:", fname), stypes)).is_none())
+        (!((xa_sb_get_val(concat(" ?ri64ctor:", fname), stypes)).is_none()))
     } else {
         true
     }
@@ -950,7 +950,7 @@ pub fn xa_typ_eval_fn_ret(hn: Val, kstk: Val, state: Val) -> Val {
     let fhit = xa_sb_get_val(hn, nth(1, state));
     let rt = (if fhit.is_none() { 0 } else { tail(fhit) });
     if (!(rt == 0)) {
-        if ((!(nth(4, state)).is_none()) &&
+        if ((!((nth(4, state)).is_none())) &&
             (rt == 1) &&
             al_truthy(&(xa_typ_fn_is_raw_i64_p(hn, nth(5, state), nth(2, state))))) {
             xa_typ_cont(0, kstk, state)
@@ -975,7 +975,7 @@ pub fn xa_typ_eval_call(hn0: Val, args: Val, env: Val, kstk: Val, state: Val) ->
         xa_typ_cont("future", kstk, state)
     } else if al_truthy(&(xa_nt_cast_head_p(hn0))) {
         xa_typ_cont(xa_nt_cast_code(args, nth(2, state), head(state)), kstk, state)
-    } else if (!(xa_sb_has_p(hn0, env)).is_none()) {
+    } else if (!((xa_sb_has_p(hn0, env)).is_none())) {
         xa_typ_cont(0, kstk, state)
     } else if al_truthy(&(xa_sb_has_p(hn0, nth(5, state)))) {
         let fhit = xa_sb_get_val(hn0, nth(1, state));
@@ -1062,9 +1062,9 @@ pub fn xa_typ_ann_num_name(tag: Val, state: Val) -> Val {
         pairp(tail(tag)) &&
         tail(tail(tag)).is_none() &&
         symbolp(nth(1, tag)) &&
-        (!(nth(1, tag)).is_none())) {
+        (!((nth(1, tag)).is_none()))) {
         let s = string_downcase((nth(1, tag)).to_string());
-        if (!(xa_typ_stypes_rec(s, nth(2, state))).is_none()) {
+        if (!((xa_typ_stypes_rec(s, nth(2, state))).is_none())) {
             None
         } else if (s == "int") {
             "int"
@@ -1137,7 +1137,7 @@ pub fn xa_typ_eval_mty_marker(args: Val, env: Val, kstk: Val, state: Val) -> Val
 pub fn xa_typ_mfld_call(args: Val, env: Val) -> Val {
     let spec = xa_gtyp_mfld_spec(args);
     let rhs = (if spec.is_none() { None } else { nth(1, args) });
-    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs)).is_none())) {
+    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!((nth(1, rhs)).is_none()))) {
         nth(1, rhs)
     } else {
         None
@@ -1340,7 +1340,7 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
             let lastb = nth(3, fr);
             let oenv = nth(4, fr);
             let cenv = nth(5, fr);
-            let btyp = (if ((val == "__err__") || (!(xa_sb_has_p(vn, nth(3, state))).is_none())) { 0 } else { val });
+            let btyp = (if ((val == "__err__") || (!((xa_sb_has_p(vn, nth(3, state))).is_none()))) { 0 } else { val });
             let nenv = xa_avl_put(vn, btyp, cenv);
             if btodo.is_none() {
                 xa_typ_eval(lastb, nenv, rem, state)
@@ -1354,7 +1354,7 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
             let btodo = nth(2, fr);
             let lastb = nth(3, fr);
             let cenv = nth(4, fr);
-            let btyp = (if ((val == "__err__") || (!(xa_sb_has_p(vn, nth(3, state))).is_none())) { 0 } else { val });
+            let btyp = (if ((val == "__err__") || (!((xa_sb_has_p(vn, nth(3, state))).is_none()))) { 0 } else { val });
             let nenv = xa_avl_put(vn, btyp, cenv);
             if btodo.is_none() {
                 xa_typ_eval(lastb, nenv, rem, state)
@@ -1434,7 +1434,7 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
             let k = xa_vlu_mono_vec_kind(val);
             if stringp(k) {
                 xa_typ_cont(k, rem, state)
-            } else if (!(nth(1, fr)).is_none()) {
+            } else if (!((nth(1, fr)).is_none())) {
                 xa_typ_eval(nth(1, fr), nth(2, fr), cons(vec![16, None, None], rem), state)
             } else {
                 xa_typ_cont(0, rem, state)
@@ -2753,7 +2753,7 @@ pub fn xa_gtyp_mk_opt_k(t0: Val, inf: Val) -> Val {
     } else if ((t0 == "bool") || (t0 == "list") || (t0 == "nil")) {
         t0
     } else if (pairp(t0) && (head(t0) == "?")) {
-        if (al_truthy(&(inf)) && (!(xa_nth_safe(2, t0)).is_none())) {
+        if (al_truthy(&(inf)) && (!((xa_nth_safe(2, t0)).is_none()))) {
             t0
         } else {
             vec!["?", nth(1, t0)]
@@ -3262,7 +3262,7 @@ pub fn xa_gtyp_chk_targ_kinds(hs: Val, params: Val, args: Val) -> Val {
 /// Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 /// declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 pub fn xa_gtyp_sym_type(low: Val, st0: Val) -> Val {
-    if (!(xa_nt_code_of_raw(string_to_symbol(low), st0)).is_none()) {
+    if (!((xa_nt_code_of_raw(string_to_symbol(low), st0)).is_none())) {
         xa_nt_norm_code(string_to_symbol(low), st0)
     } else if (al_truthy(&(xa_num_prim_name_p(low))) && al_truthy(&(xa_tdecl_any_p(low, st0)))) {
         concat("struct:", low)
@@ -3533,7 +3533,7 @@ pub fn xa_gtyp_fresh_tmap_walk(stk: Val, alltp: Val, tmap: Val, gid: Val, st0: V
         let rem = tail(stk);
         if symbolp(x) {
             let low = string_downcase(x.to_string());
-            if ((xa_sb_has_p(low, alltp)).is_none() || (!(xa_sb_has_p(low, tmap)).is_none())) {
+            if ((xa_sb_has_p(low, alltp)).is_none() || (!((xa_sb_has_p(low, tmap)).is_none()))) {
                 xa_gtyp_fresh_tmap_walk(rem, alltp, tmap, gid, st0, sig, shd)
             } else if (st0.is_none() || (xa_tparam_shadowed_p(low, st0, true)).is_none()) {
                 xa_gtyp_fresh_tmap_walk(rem, alltp, xa_avl_put(low, vec!["uv", gid], tmap), (gid + 1), st0, sig, shd)
@@ -3603,7 +3603,7 @@ pub fn xa_gtyp_fresh_lr_loop(stk: Val, shd: Val, tmap: Val, gid: Val, st0: Val) 
         if ((!tail(it).is_none()) && symbolp(typ) && (!typ.is_none())) {
             let low = string_downcase(typ.to_string());
             let k = xa_gtyp_lr_key(low);
-            if ((!(xa_sb_has_p(low, shd)).is_none()) && (xa_sb_has_p(k, tmap)).is_none()) {
+            if ((!((xa_sb_has_p(low, shd)).is_none())) && (xa_sb_has_p(k, tmap)).is_none()) {
                 xa_gtyp_fresh_lr_loop(rem, shd, xa_avl_put(k, vec!["uv", gid], tmap), (gid + 1), st0)
             } else {
                 xa_gtyp_fresh_lr_loop(rem, shd, tmap, gid, st0)
@@ -3735,7 +3735,7 @@ pub fn xa_gtyp_trole_targs(hs: Val, tm: Val, args: Val, idx: Val, frs: Val, vis:
             stringp(q).is_none() ||
             (string_downcase(a.to_string()) == head(top)).is_none()) {
             xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), cons(cons(head(top), cons(cons(a, None), tail(top))), tail(frs)), vis, st0, ln, rw, vl)
-        } else if (!(xa_sb_has_p(k, vis)).is_none()) {
+        } else if (!((xa_sb_has_p(k, vis)).is_none())) {
             xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), frs, vis, st0, ln, rw, vl)
         } else {
             xa_gtyp_trole_targs(hs, tm, tail(args), (idx + 1), cons(top, cons(cons(q, xa_gtyp_tm_role_items(tm)), tail(frs))), xa_avl_put(k, true, vis), st0, ln, rw, vl)
@@ -3753,7 +3753,7 @@ pub fn xa_gtyp_lr_slot_p(kstk: Val, st0: Val) -> Val {
             (head(fr) == 0) &&
             (
                 stringp(nth(1, fr)) &&
-                (!(xa_gtyp_tparam_role(nth(1, fr), xa_list_len(nth(2, fr)), st0)).is_none())
+                (!((xa_gtyp_tparam_role(nth(1, fr), xa_list_len(nth(2, fr)), st0)).is_none()))
             )
         )
     )
@@ -3946,11 +3946,11 @@ pub fn xa_gtyp_make_state(fn_: Val, funs: Val, ft2: Val, st0: Val, mset: Val, gr
         sktmap,
         wlim,
         xa_sb_get_val(" ?gfn-index", st0),
-        ((!st0.is_none()) && (!(xa_sb_get_val(" ?strict_tc", st0)).is_none())),
+        ((!st0.is_none()) && (!((xa_sb_get_val(" ?strict_tc", st0)).is_none()))),
         xa_sb_get_val(" ?gfn-mono", st0),
         xa_sb_get_val(" ?ft2-norm", st0),
-        ((!st0.is_none()) && (!(xa_sb_get_val(" ?has-user-std", st0)).is_none())),
-        ((!st0.is_none()) && (!(xa_sb_get_val(" ?has-struct-data", st0)).is_none()))
+        ((!st0.is_none()) && (!((xa_sb_get_val(" ?has-user-std", st0)).is_none()))),
+        ((!st0.is_none()) && (!((xa_sb_get_val(" ?has-struct-data", st0)).is_none())))
     ]
 }
 
@@ -4171,7 +4171,7 @@ pub fn xa_gtyp_fmt_eval_n(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
             (nth(1, d) == "vec") &&
             pairp(nth(2, d)) &&
             (xa_gtyp_deref(head(nth(2, d)), subst)).is_none() &&
-            (!(xa_nth_safe(3, d)).is_none())) {
+            (!((xa_nth_safe(3, d)).is_none()))) {
             xa_gtyp_fmt_cont_n("vec", subst, kstk, n1)
         } else if (pairp(d) && ((head(d) == "g") || (head(d) == "m")) && pairp(nth(2, d))) {
             let args = nth(2, d);

@@ -1123,11 +1123,10 @@ xar_sw_wrap_recv(S) ->
         true -> "nil";
         false ->
             C0 = al_at(S, 0),
-            C1 = al_at(S, al_wrap((N - 1))),
             case ((C0 =:= 45) orelse
                 (al_truthy(xar_str_contains_p(S, " ")) andalso
-                    (not ((C0 =:= 40) andalso (C1 =:= 41))) andalso
-                    (not ((C0 =:= 91) andalso (C1 =:= 93))))) of
+                    (not al_truthy(xar_balanced_wrap_p(S, 40, 41))) andalso
+                    (not al_truthy(xar_balanced_wrap_p(S, 91, 93))))) of
                 true -> ("(" ++ S ++ ")");
                 false -> S
             end
@@ -1267,7 +1266,7 @@ xar_sw_render_cond(Expr, Env, Stbl) ->
                 false -> S = xar_sw_render_expr(Expr, Env, Stbl),
                 case al_truthy(xar_sw_bool_expr_p(Expr, Env, Stbl)) of
                     true -> S;
-                    false -> (S ++ " != nil")
+                    false -> (xar_sw_wrap_recv(S) ++ " != nil")
                 end
             end
         end
@@ -1758,12 +1757,11 @@ xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl) ->
             false -> case ((Hn =:= "null") andalso (N =:= 1)) of
                 true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ " == nil");
                 false -> case ((Hn =:= "string-append") orelse (Hn =:= "cat") orelse (Hn =:= "str-cat")) of
-                    true -> Vals = xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                    case (Vals =:= nil orelse Vals =:= []) of
+                    true -> case (Args =:= nil orelse Args =:= []) of
                         true -> "\"\"";
-                        false -> case al_null(al_cdr(Vals)) of
-                            true -> al_car(Vals);
-                            false -> string_join(Vals, " + ")
+                        false -> case al_null(al_cdr(Args)) of
+                            true -> xar_sw_render_expr(al_car(Args), Env, Stbl);
+                            false -> string_join(xar_sw_render_infix_args(Args, Env, Stbl, nil), " + ")
                         end
                     end;
                     false -> case (((Hn =:= "str") orelse (Hn =:= "int->str") orelse (Hn =:= "number-to-string")) andalso

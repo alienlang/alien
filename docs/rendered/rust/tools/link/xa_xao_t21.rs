@@ -350,7 +350,7 @@ pub fn xal_t21_vlin_ok_p(expr: Val, signed: bool) -> bool {
         if (!w.is_none()) {
             if al_truthy(&(xal_t21_in_bound_p(head(w), 1048576))) {
                 if al_truthy(&(xal_t21_coeffs_in_bound_p(nth(1, w), 1048576))) {
-                    (if al_truthy(&(signed)) { signed } else { ((!(nth(1, w)).is_none()) || (head(w) >= 0)) })
+                    (if al_truthy(&(signed)) { signed } else { ((!((nth(1, w)).is_none())) || (head(w) >= 0)) })
                 } else {
                     None
                 }

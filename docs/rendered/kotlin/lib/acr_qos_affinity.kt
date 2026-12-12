@@ -53,7 +53,7 @@ object AcrQosAffinity {
             return null
         } else {
             val e = qosNulAt(env, i, n)
-            if (stringEqAt(env, i, pfx) != null) {
+            if ((stringEqAt(env, i, pfx)) != null) {
                 return sub(env, i + pfx.length, e)
             } else {
                 return qosEnvironScan(env, pfx, e + 1L, n)
@@ -280,7 +280,7 @@ object AcrQosAffinity {
     // Value of a `Key:\tvalue` line in a /proc status image, or nil when the key is absent.
     private fun qosStatusField(text: String, key: String): String? {
         val pfx = key + ":"
-        val p0 = if (stringEqAt(text, 0L, pfx) != null) 0L else stringFind(text, "\n" + pfx, 0L)
+        val p0 = if ((stringEqAt(text, 0L, pfx)) != null) 0L else stringFind(text, "\n" + pfx, 0L)
         val start = run {
             when {
                 p0 < 0L -> {

@@ -625,7 +625,7 @@ pub fn xa_dw_chunk_split(l: Val) -> Val {
     if (al_truthy(&(xa_dw_prefix_p(l, "_c"))) && (l.len() > 3)) {
         let us = string_find(l, "_", 2);
         if ((us > 2) &&
-            (!(xa_dw_digits((&l[0..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 2)).is_none())) {
+            (!((xa_dw_digits((&l[0..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 2)).is_none()))) {
             cons(
                 (&l[0..al_wrap((us + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 (&l[al_wrap((us + 1))..l.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)

@@ -84,7 +84,7 @@ fun xanT12SymlitNames(xs: Any?, acc: Any?): Any? {
         }
         else -> {
             val nm = xanT12SymlitName(xs.first)
-            if (member(nm, acc) != null) {
+            if ((member(nm, acc)) != null) {
                 return Pair(null, "Duplicate singleton symbol union arm '" + nm + "'")
             } else {
                 return xanT12SymlitNames(xs.second, xanInsertStrSorted(nm, acc))
@@ -206,7 +206,7 @@ fun xanT12NamesSubsetP(`as`: Any?, bs: Any?): Any? {
         `as` == null -> {
             return true
         }
-        member(`as`.first, bs) != null -> {
+        (member(`as`.first, bs)) != null -> {
             return xanT12NamesSubsetP(`as`.second, bs)
         }
         else -> {
@@ -370,7 +370,7 @@ fun xanT12CaseCheckKeys(ks: Any?, names: Any?): Any? {
         !symbolp(ks.first) -> {
             return Pair(null, "Case key " + ks.first.toString() + " can never match a symbol scrutinee")
         }
-        (names != null && !(member(stringDowncase(ks.first.toString()), names) != null)) -> {
+        (names != null && !((member(stringDowncase(ks.first.toString()), names)) != null)) -> {
             return Pair(null, "Unreachable case arm: key '" + ks.first.toString() + "' is not a member of the closed symbol union of the scrutinee")
         }
         else -> {
@@ -414,7 +414,7 @@ fun xanT12CaseMissing(names: Any?, cov: Any?): Any? {
         names == null -> {
             return null
         }
-        member(names.first, cov) != null -> {
+        (member(names.first, cov)) != null -> {
             return xanT12CaseMissing(names.second, cov)
         }
         else -> {
@@ -479,7 +479,7 @@ fun xanT12NarrowSymKind(k: Any?, nm: Any?, polarity: Any?): Any? {
         xanT12SymsetKP(`in`) != null -> {
             val ms = `in`.second
             if (polarity != null) {
-                if (member(nm, ms) != null) {
+                if ((member(nm, ms)) != null) {
                     val nk = listOf("symset-inf", nm)
                     if (utd != null) {
                         return Pair("utd", nk)
@@ -616,7 +616,7 @@ fun xanT12TermKindView(k: Any?): Any? {
 fun xanT12TylenSlotP(x: Any?, tpSet: Any?): Any? {
     return (xanTylenLitP(x) != null ||
         (xanNameSymP(x) != null && tpSet != null && tpSet.containsKey(x)) ||
-        xanT21cLinSlotP(x, tpSet) != null)
+        (xanT21cLinSlotP(x, tpSet)) != null)
 }
 
 // Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
@@ -835,7 +835,7 @@ fun xanT12VlenFold(names: Any?, types: Any?, retTy: Any?, tps: Any?, tpSet: Any?
 // type, then return the implicit length preconditions and the implicit length return obligation.
 fun xanT12VlenSigFacts(names: Any?, types: Any?, retTy: Any?, tps: Any?, ctx: Any?): Any? {
     when {
-        xanT21cSigHasCompoundP(types, retTy) != null -> {
+        (xanT21cSigHasCompoundP(types, retTy)) != null -> {
             return xanT21cVlenSigFacts(names, types, retTy, tps, xanModBindSyms(tps, emptyMap()), ctx)
         }
         tps == null -> {
@@ -1188,7 +1188,7 @@ fun xanT12SplitRefine(an: Any?, tps: Any?, ty: Any?, tmap: Any?, amap: Any?): An
         xanProperListLen(cddr(ty)) > xanT12MaxRefPreds() -> {
             return Pair(null, "Refinement type alias '" + an.toString() + "' declares more than " + xanT12MaxRefPreds().toString() + " predicates")
         }
-        xanT12BadBinderP(cadr(ty), tmap, amap, an) != null -> {
+        (xanT12BadBinderP(cadr(ty), tmap, amap, an)) != null -> {
             return Pair(null, "Refinement binder '" + cadr(ty).toString() + "' of type alias '" + an.toString() + "' shadows a declared type or a builtin operation")
         }
         bad != null -> {
@@ -1217,7 +1217,7 @@ fun xanT12CollectRefines(anames: Any?, tmap: Any?, amap: Any?, rawmap: Any?): An
         val arec = amap[an]
         val tps = arec[0]
         val tgt = arec[1]
-        if (!(xanT12RefineShapeP(tgt, tmap) != null)) {
+        if (!((xanT12RefineShapeP(tgt, tmap)) != null)) {
             return xanT12CollectRefines(anames.second, tmap, amap, rawmap)
         } else {
             return xanLetOk(
@@ -1323,7 +1323,7 @@ fun xanT12RefineFacts(ref: Any?, subj: Any?, ctx: Any?, acc: Any?): Any? {
     val binder = ref[0]
     val preds = ref[1]
     when {
-        (!(subj == binder) && xanT12PredMentionsLoop(preds, subj) != null) -> {
+        (!(subj == binder) && (xanT12PredMentionsLoop(preds, subj)) != null) -> {
             return Pair(null, "Refinement predicate of " + ctx + " already mentions '" + subj.toString() + "', so binding it would capture that name (rename the parameter or the predicate)")
         }
         else -> {
@@ -1476,7 +1476,7 @@ fun xanT12DataRefArgsOkP(args: Any?, normAmap: Any?, tpSet: Any?): Any? {
             return null
         }
         ((xanT12TypeRefineIn(args.first, normAmap, tpSet)) != null ||
-            !(xanT12MentionsRefineLoop(listOf(args.first), normAmap, tpSet) != null)) -> {
+            !((xanT12MentionsRefineLoop(listOf(args.first), normAmap, tpSet)) != null)) -> {
             return xanT12DataRefArgsOkP(args.second, normAmap, tpSet)
         }
         else -> {
@@ -1491,9 +1491,9 @@ fun xanT12DataRefAppP(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?): Any? {
     return (pairp(ty) &&
         xanProperListP(ty) != null &&
         symbolp(ty.first) &&
-        xanTmapDataP(tmap, ty.first) != null &&
+        (xanTmapDataP(tmap, ty.first)) != null &&
         xanTmapArity(tmap, ty.first) > 0L &&
-        xanT12DataRefArgsOkP(ty.second, normAmap, tpSet) != null)
+        (xanT12DataRefArgsOkP(ty.second, normAmap, tpSet)) != null)
 }
 
 // The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`.
@@ -1536,9 +1536,9 @@ fun xanT12CheckRefinePosIn(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, ct
     val top = (allowTop != null &&
         ((xanT12TypeRefineIn(ty, normAmap, tpSet)) != null ||
             (xanT12OptTypeRefineIn(ty, normAmap, tpSet)) != null ||
-            xanT12DataRefAppP(ty, tmap, normAmap, tpSet) != null ||
-            xanT18RefContainerAppP(ty, normAmap, tpSet) != null))
-    if (top != null || !(xanT12MentionsRefineLoop(listOf(ty), normAmap, tpSet) != null)) {
+            (xanT12DataRefAppP(ty, tmap, normAmap, tpSet)) != null ||
+            (xanT18RefContainerAppP(ty, normAmap, tpSet)) != null))
+    if (top != null || !((xanT12MentionsRefineLoop(listOf(ty), normAmap, tpSet)) != null)) {
         return Pair(true, ty)
     } else {
         return Pair(null, "Refinement type alias in " + ctx + " where nothing discharges its predicate: " + ty.toString())
@@ -1578,13 +1578,13 @@ fun xanT12ExpandDataArgs(args: Any?, normAmap: Any?, tpSet: Any?, acc: Any?): An
 // arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
 fun xanT12ExpandType(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, allowTop: Any?): Any? {
     when {
-        (allowTop != null && xanT12DataRefAppP(ty, tmap, normAmap, tpSet) != null) -> {
+        (allowTop != null && (xanT12DataRefAppP(ty, tmap, normAmap, tpSet)) != null) -> {
             return xanLetOk(
                 (eargs(xanT12ExpandDataArgs(ty.second, normAmap, tpSet, null)))(),
                 Pair(true, Pair(ty.first, eargs))
             )
         }
-        (allowTop != null && xanT18RefContainerAppP(ty, normAmap, tpSet) != null) -> {
+        (allowTop != null && (xanT18RefContainerAppP(ty, normAmap, tpSet)) != null) -> {
             return xanT18ExpandContainerType(ty, normAmap, tpSet)
         }
         else -> {
@@ -1679,7 +1679,7 @@ fun xanT12StructValuedP(a: Any?, env: Any?, smap: Any?, dmap: Any?): Any? {
     return (symbolp(a) &&
         env != null &&
         env.containsKey(a) &&
-        xanT12KindHasInvP(env[a].second, smap, dmap) != null)
+        (xanT12KindHasInvP(env[a].second, smap, dmap)) != null)
 }
 
 // Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
@@ -1692,16 +1692,16 @@ fun xanT12MkRefinedField(base: Any?, binder: Any?, preds: Any?, tmap: Any?, amap
         xanProperListLen(preds) > xanT12MaxRefPreds() -> {
             return Pair(null, "Refined field in " + ctx + " declares more than " + xanT12MaxRefPreds().toString() + " predicates")
         }
-        xanT12BadBinderP(binder, tmap, amap, null) != null -> {
+        (xanT12BadBinderP(binder, tmap, amap, null)) != null -> {
             return Pair(null, "Refinement binder '" + binder.toString() + "' in " + ctx + " shadows a declared type or a builtin operation")
         }
         (xanT12PredFreeBad(preds, binder)) != null -> {
             return Pair(null, "Refined field in " + ctx + " uses the free name '" + (xanT12PredFreeBad(preds, binder)).toString() + "' in its predicate; a refinement may only constrain its own binder '" + binder.toString() + "'")
         }
-        !(xanTypeExprExpandedP(base, tmap, tpSet, tpSet, null) != null) -> {
+        !((xanTypeExprExpandedP(base, tmap, tpSet, tpSet, null)) != null) -> {
             return Pair(null, "Invalid base type of refined field in " + ctx + ": " + base.toString())
         }
-        !(xanTylenFreeLoop(listOf(base), tpSet) != null) -> {
+        !((xanTylenFreeLoop(listOf(base), tpSet)) != null) -> {
             return Pair(null, "Refined field in " + ctx + " may not carry a vector length index: " + base.toString())
         }
         else -> {
@@ -1734,7 +1734,7 @@ fun xanT12ResolveFieldType(fty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, c
                     ctx
                 )
             }
-            xanT12RefineShapeP(fty, tmap) != null -> {
+            (xanT12RefineShapeP(fty, tmap)) != null -> {
                 if ((xanT12TypeRefineIn(fty.first, normAmap, tpSet)) != null) {
                     return Pair(null, "Inline refined field in " + ctx + " may not refine another refinement alias; name the chained refinement with (type ...)")
                 } else {
@@ -1804,7 +1804,7 @@ fun xanT12RefKRef(k: Any?): Any? {
 // Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
 // plain aliases over the same refinement share one structural kind.
 fun xanT12RefKMake(baseK: Any?, binder: Any?, preds: Any?): Any? {
-    if (!(binder == "__xan_refv") && xanT12PredMentionsLoop(preds, "__xan_refv") != null) {
+    if (!(binder == "__xan_refv") && (xanT12PredMentionsLoop(preds, "__xan_refv")) != null) {
         return Pair("ref", Pair(baseK, Pair(binder, preds)))
     } else {
         return Pair("ref", Pair(baseK, Pair("__xan_refv", xanT12SubstPredList(preds, binder, "__xan_refv", null))))
@@ -2273,7 +2273,7 @@ fun xanT12CollectInvFnsLoop(names: Any?, tsigs: Any?, invSet: Any?, acc: Any?): 
     } else {
         val nm = names.first
         val sig = tsigs[nm]
-        val hasInv = (sig != null && (sig[3] != null || xanT12ParamsHaveInvP(sig[1], invSet) != null))
+        val hasInv = (sig != null && (sig[3] != null || (xanT12ParamsHaveInvP(sig[1], invSet)) != null))
         return xanT12CollectInvFnsLoop(
             names.second,
             tsigs,
@@ -2420,7 +2420,7 @@ fun xanT12WalkEffExpr(e: Any?, bnd: Any?, sopmap: Any?, vmap: Any?, invAdts: Any
                 (bnd != null && bnd.containsKey(e)) -> {
                     return Pair(true, null)
                 }
-                xanT12InvCtorP(e, sopmap, vmap, invAdts) != null -> {
+                (xanT12InvCtorP(e, sopmap, vmap, invAdts)) != null -> {
                     return Pair(null, "Effectful function '" + fname.toString() + "' builds or references '" + e.toString() + "', whose type declares a field invariant: an effectful body raises no proof" + " obligations, so nothing could establish it (construct the value in a pure function)")
                 }
                 ((e == "vec-set" || e == "put") && invFns != null && invFns.containsKey(e)) -> {
@@ -2566,7 +2566,7 @@ fun xanT12CheckAliasRefines(anames: Any?, amap: Any?, rawmap: Any?): Any? {
         val an = anames.first
         val arec = amap[an]
         val tgt = if (arec == null) null else arec[1]
-        if (rawmap.containsKey(an) || arec == null || !(xanT12RawRefLoop(listOf(tgt), rawmap) != null)) {
+        if (rawmap.containsKey(an) || arec == null || !((xanT12RawRefLoop(listOf(tgt), rawmap)) != null)) {
             return xanT12CheckAliasRefines(anames.second, amap, rawmap)
         } else {
             return Pair(null, "Type alias '" + an.toString() + "' mentions a refinement type alias where its predicate would be erased: " + tgt.toString())
@@ -2651,7 +2651,7 @@ fun xanT14InvRound(names: Any?, smap: Any?, dmap: Any?, set: Any?, changed: Any?
                 }
             }
         }
-        if (set.containsKey(nm) || !(xanT14TyInvP(ftys, set) != null)) {
+        if (set.containsKey(nm) || !((xanT14TyInvP(ftys, set)) != null)) {
             return xanT14InvRound(names.second, smap, dmap, set, changed)
         } else {
             return xanT14InvRound(names.second, smap, dmap, (set + (nm to true)), true)
@@ -2716,7 +2716,7 @@ fun xanT14SlotInvP(k: Any?, invSet: Any?): Any? {
             return true
         }
         ((kk.first == "struct" || kk.first == "data") && pairp(kk.second)) -> {
-            return (invSet.containsKey(cadr(kk)) || xanT14KindInvInP(cddr(kk), invSet) != null)
+            return (invSet.containsKey(cadr(kk)) || (xanT14KindInvInP(cddr(kk), invSet)) != null)
         }
         kk.first == "opt" -> {
             return xanT14SlotInvP(kk.second, invSet)
@@ -2736,7 +2736,7 @@ fun xanT14SlotsInvP(ks: Any?, invSet: Any?): Any? {
         !pairp(ks) -> {
             return null
         }
-        xanT14SlotInvP(ks.first, invSet) != null -> {
+        (xanT14SlotInvP(ks.first, invSet)) != null -> {
             return true
         }
         else -> {
@@ -2778,8 +2778,8 @@ fun xanT14UtdInvLoop(aks: Any?, aids: Any?, evs: Any?, pkinds: Any?, invSet: Any
             return Pair(true, null)
         }
         (xanUtdP(aks.first) != null &&
-            xanT14SlotInvP(pkinds.first, invSet) != null &&
-            !(xanT14EvInvOkP(aids.first, evs) != null)) -> {
+            (xanT14SlotInvP(pkinds.first, invSet)) != null &&
+            !((xanT14EvInvOkP(aids.first, evs)) != null)) -> {
             return Pair(null, "Verification error: unvalidated argument passed to " + what + " where the slot type carries a field invariant nothing checked (fail closed)")
         }
         else -> {

@@ -51,7 +51,7 @@ private func xaoStT18ReservedAndThread() -> Bool {
             ((xaoParseProgram("(def f () (->> 1 (if-some (x 2))))")).0) == nil &&
             ((xaoParseProgram("(def f () (->> 1 (when-match _ 2)))")).0) == nil &&
             ((xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->>))) x)))")).0) == nil &&
-            (xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->> 1 inc))) x)))")).0 != nil),
+            ((xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->> 1 inc))) x)))")).0) != nil),
         "if-some/when-some/if-match/when-match reserved and bad ->> heads; defaults checked for ->>"
     )
 }
@@ -61,13 +61,13 @@ private func xaoStT18ReservedAndThread() -> Bool {
 private func xaoStT18Purity() -> Bool {
     return xaoStReport(
         "t18-purity-defaults-and-binding-forms",
-        (xaoPureExprP(["match", "v", [["record", [":a", "x"], [":b", ":opt", "y", ["+", 1, 2]]], ["+", "x", "y"]]]) != nil &&
+        ((xaoPureExprP(["match", "v", [["record", [":a", "x"], [":b", ":opt", "y", ["+", 1, 2]]], ["+", "x", "y"]]])) != nil &&
             (xaoPureExprP(["match", "v", [["record", [":a", "x"], [":b", ":opt", "y", ["print", 1]]], ["+", "x", "y"]]])) == nil &&
-            xaoPureExprP(["if-some", [["x", 1], ["y", ["+", "x", 2]]], ["+", "x", "y"], 0]) != nil &&
+            (xaoPureExprP(["if-some", [["x", 1], ["y", ["+", "x", 2]]], ["+", "x", "y"], 0])) != nil &&
             (xaoPureExprP(["if-some", [["x", 1], ["y", ["print", "x"]]], ["+", "x", "y"], 0])) == nil &&
             (xaoPureExprP(["if-some", ["x", 1], "x", ["print", 0]])) == nil &&
-            xaoPureExprP(["when-some", ["x", 1], ["+", "x", 2]]) != nil &&
-            xaoPureExprP(["if-match", ["record", [":a", "x"], [":b", ":opt", "y", ["+", 1, 2]]], "v", ["+", "x", "y"], 0]) != nil &&
+            (xaoPureExprP(["when-some", ["x", 1], ["+", "x", 2]])) != nil &&
+            (xaoPureExprP(["if-match", ["record", [":a", "x"], [":b", ":opt", "y", ["+", 1, 2]]], "v", ["+", "x", "y"], 0])) != nil &&
             (xaoPureExprP(
                 [
                     "if-match",
@@ -77,7 +77,7 @@ private func xaoStT18Purity() -> Bool {
                     0
                 ]
             )) == nil &&
-            xaoPureExprP(["when-match", [":", "x", "i64"], "v", ["+", "x", 1]]) != nil),
+            (xaoPureExprP(["when-match", [":", "x", "i64"], "v", ["+", "x", 1]])) != nil),
         "record defaults and if-some/when-some/if-match/when-match purity classification"
     )
 }
@@ -181,7 +181,7 @@ private func xaoStT18Verifier(_ laws: Any?) -> Bool {
     let iv = [:].merging(["x": "fix"]) { _, new in new }
     return xaoStReport(
         "t18-pattern-congruence-verifier",
-        (xaoT18VstepPat(
+        ((xaoT18VstepPat(
                 ["record", [":a", ":opt", "y", ["fx+", "x", 0]]],
                 ["record", [":a", ":opt", "y", "x"]],
                 "fxadd-zero-r",
@@ -191,7 +191,7 @@ private func xaoStT18Verifier(_ laws: Any?) -> Bool {
                 [:],
                 iv,
                 nil
-            ) != nil &&
+            )) != nil &&
             (xaoT18VstepPat(
                 [":", "y", ["fx+", "x", 0]],
                 [":", "y", "x"],

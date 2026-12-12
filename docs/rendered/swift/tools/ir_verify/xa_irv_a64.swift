@@ -149,7 +149,9 @@ private func xavA64ChkInstG1(_ ins: [Any], _ fnName: String, _ idx: Int64, _ op:
             return fnName + "@" + String(idx) + ": invalid lbl"
         } else if (l == fnName && (idx == 0 || idx == 1)) {
             return ""
-        } else if (xavA64LocalLblP(l) && !(xavAmirRtReservedLblP(l) != nil) && !(xavStrContainsP(l, "#") != nil)) {
+        } else if (xavA64LocalLblP(l) &&
+            !(xavAmirRtReservedLblP(l) != nil) &&
+            !((xavStrContainsP(l, "#")) != nil)) {
             return ""
         } else {
             return fnName + "@" + String(idx) + ": forbidden AArch64 label definition outside local code namespaces: " + l
@@ -625,12 +627,12 @@ func xavA64LocalLblP(_ lbl: Any?) -> Bool {
         return true
     } else if !stringp(lbl) {
         return nil
-    } else if (Int64(lbl.count) >= 2 && stringEqAt(lbl, 0, ".L") != nil) {
+    } else if (Int64(lbl.count) >= 2 && (stringEqAt(lbl, 0, ".L")) != nil) {
         return true
     } else if (Int64(lbl.count) >= 5 &&
-        (stringEqAt(lbl, 0, "xjta_") != nil ||
-            stringEqAt(lbl, 0, "xjtd_") != nil ||
-            stringEqAt(lbl, 0, "xjtb_") != nil)) {
+        ((stringEqAt(lbl, 0, "xjta_")) != nil ||
+            (stringEqAt(lbl, 0, "xjtd_")) != nil ||
+            (stringEqAt(lbl, 0, "xjtb_")) != nil)) {
         return true
     } else {
         return nil
@@ -642,18 +644,18 @@ private func xavA64DataLblP(_ lbl: Any?) -> Bool {
     if !stringp(lbl) {
         return nil
     } else {
-        return (xavStrStartsWithP(lbl, "xjtbl_") != nil ||
-            xavStrStartsWithP(lbl, "xstr_") != nil ||
-            xavStrStartsWithP(lbl, "xraw_") != nil ||
-            xavStrStartsWithP(lbl, "xglb_") != nil ||
-            xavStrStartsWithP(lbl, "xbig_") != nil ||
-            xavStrStartsWithP(lbl, "xsym_") != nil ||
-            xavStrStartsWithP(lbl, "xquo_") != nil ||
-            xavStrStartsWithP(lbl, "xf64_") != nil ||
-            xavStrStartsWithP(lbl, "xclo_") != nil ||
-            xavStrStartsWithP(lbl, "xrt_") != nil ||
-            xavStrStartsWithP(lbl, "rt_clo_") != nil ||
-            xavStrStartsWithP(lbl, "rt_acr_clo_") != nil)
+        return ((xavStrStartsWithP(lbl, "xjtbl_")) != nil ||
+            (xavStrStartsWithP(lbl, "xstr_")) != nil ||
+            (xavStrStartsWithP(lbl, "xraw_")) != nil ||
+            (xavStrStartsWithP(lbl, "xglb_")) != nil ||
+            (xavStrStartsWithP(lbl, "xbig_")) != nil ||
+            (xavStrStartsWithP(lbl, "xsym_")) != nil ||
+            (xavStrStartsWithP(lbl, "xquo_")) != nil ||
+            (xavStrStartsWithP(lbl, "xf64_")) != nil ||
+            (xavStrStartsWithP(lbl, "xclo_")) != nil ||
+            (xavStrStartsWithP(lbl, "xrt_")) != nil ||
+            (xavStrStartsWithP(lbl, "rt_clo_")) != nil ||
+            (xavStrStartsWithP(lbl, "rt_acr_clo_")) != nil)
     }
 }
 
@@ -662,7 +664,7 @@ private func xavA64DataLblP(_ lbl: Any?) -> Bool {
 func xavA64TrapLblP(_ lbl: Any?) -> Bool {
     return (stringp(lbl) &&
         (xavTrapLabelP(lbl) != nil ||
-            xavStrStartsWithP(lbl, "rt_err_") != nil ||
+            (xavStrStartsWithP(lbl, "rt_err_")) != nil ||
             lbl == "rt_sb_stack_err" ||
             lbl == "rt_sb_cap_err" ||
             lbl == "rt_sandbox_fuel_err" ||
@@ -685,7 +687,7 @@ func xavA64TargetPolicyErr(_ tgt: Any?, _ fnEntries: XaiStrSet, _ strictP: Bool,
         return fnName + "@" + String(idx) + ": invalid non-string external target: " + String(tgt)
     } else if xavA64DataLblP(tgt) {
         return fnName + "@" + String(idx) + ": forbidden transfer to data/closure label: " + tgt
-    } else if xavStrStartsWithP(tgt, "rt_") != nil {
+    } else if (xavStrStartsWithP(tgt, "rt_")) != nil {
         if xavAmirVecScratchSize(tgt) > 0 {
             return fnName + "@" + String(idx) + ": x86-64-only scratch helper on AArch64: " + tgt
         } else if !(xavAmirRtCallableP(tgt) != nil) {
@@ -724,13 +726,13 @@ private func xavA64AdrPolicyErr(_ lbl: Any?, _ fnEntries: XaiStrSet, _ localLbls
         }
     } else if (xavAmirRtReservedLblP(lbl) != nil || xavAmirRtTrampCodeLblP(lbl) != nil) {
         return fnName + "@" + String(idx) + ": forbidden adr-lbl of runtime or trampoline label: " + lbl
-    } else if (xavStrStartsWithP(lbl, "rt_") != nil &&
+    } else if ((xavStrStartsWithP(lbl, "rt_")) != nil &&
         !xavA64CloLblP(lbl) &&
         (!(xavAmirRtCallableP(lbl) != nil) || xavAmirVecScratchSize(lbl) > 0)) {
         return fnName + "@" + String(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl
     } else if (strictP && !(xavAmirCloStrictUnprivP(lbl) != nil)) {
         return fnName + "@" + String(idx) + ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " + lbl
-    } else if ((xavAmirUserNsP(lbl, "xfn_") != nil || xavAmirUserNsP(lbl, "xfn:") != nil) &&
+    } else if (((xavAmirUserNsP(lbl, "xfn_")) != nil || (xavAmirUserNsP(lbl, "xfn:")) != nil) &&
         !(fnEntries.index(forKey: lbl) != nil)) {
         if strictP {
             return fnName + "@" + String(idx) + ": forbidden cross-unit code address under --strict-unpriv: " + lbl
@@ -752,13 +754,13 @@ private func xavA64AdrLdrPolicyErr(_ lbl: Any?, _ fnEntries: XaiStrSet, _ fnName
         return fnName + "@" + String(idx) + ": forbidden adr-ldr-x of local code label: " + String(lbl)
     } else if (xavA64LocalLblP(lbl) ||
         (fnEntries.index(forKey: lbl) != nil) ||
-        xavAmirUserNsP(lbl, "xfn_") != nil ||
-        xavAmirUserNsP(lbl, "xfn:") != nil ||
-        xavAmirUserNsP(lbl, "xjtbl_") != nil ||
+        (xavAmirUserNsP(lbl, "xfn_")) != nil ||
+        (xavAmirUserNsP(lbl, "xfn:")) != nil ||
+        (xavAmirUserNsP(lbl, "xjtbl_")) != nil ||
         xavAmirRtTrampCodeLblP(lbl) != nil) {
         return fnName + "@" + String(idx) + ": forbidden adr-ldr-x of code or jump-table label: " + lbl
     } else if (xavAmirRtReservedLblP(lbl) != nil ||
-        (xavStrStartsWithP(lbl, "rt_") != nil && !(xavStrStartsWithP(lbl, "rt_val_") != nil))) {
+        ((xavStrStartsWithP(lbl, "rt_")) != nil && !((xavStrStartsWithP(lbl, "rt_val_")) != nil))) {
         return fnName + "@" + String(idx) + ": forbidden adr-ldr-x of runtime cell: " + lbl
     } else {
         return ""
@@ -769,11 +771,11 @@ private func xavA64AdrLdrPolicyErr(_ lbl: Any?, _ fnEntries: XaiStrSet, _ fnName
 /// `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_*`), not raw constant-pool bits.
 private func xavA64ValueCellLblP(_ lbl: Any?) -> Bool {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "xglb_") != nil ||
-            xavStrStartsWithP(lbl, "xsym_") != nil ||
-            xavStrStartsWithP(lbl, "xq_") != nil ||
-            xavStrStartsWithP(lbl, "xbig_") != nil ||
-            xavStrStartsWithP(lbl, "rt_val_") != nil))
+        ((xavStrStartsWithP(lbl, "xglb_")) != nil ||
+            (xavStrStartsWithP(lbl, "xsym_")) != nil ||
+            (xavStrStartsWithP(lbl, "xq_")) != nil ||
+            (xavStrStartsWithP(lbl, "xbig_")) != nil ||
+            (xavStrStartsWithP(lbl, "rt_val_")) != nil))
 }
 
 /// Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
@@ -1787,7 +1789,8 @@ private func xavA64StepFsa(_ ins: [Any], _ st: [Any], _ csa: Int64) -> Int64 {
                     let bT = (roF64 != nil ? 0 : xavA64RegBit(b, nil))
                     let iT = (xavA64DynIndex(ins) >= 0 ? xavA64RegBit(xavI3(ins), nil) : 0)
                     return ((!(roF64 != nil) &&
-                            (xavA64LoadReadsSaP(ins, st) || (Int64(st[23].count) > 0 && xavA64LoadReadsHiP(ins, st) != nil))) ||
+                            (xavA64LoadReadsSaP(ins, st) ||
+                                (Int64(st[23].count) > 0 && (xavA64LoadReadsHiP(ins, st)) != nil))) ||
                         !((saAll & (bT | iT)) == 0))
                 default:
                     return !((f & xavA64FpSrcMask(ins)) == 0)
@@ -1951,14 +1954,14 @@ private func xavA64StepConsts(_ ins: [Any], _ consts: XaiIntIntMap, _ wmask: Int
         op == "adr-lbl" &&
         xavI1(ins) < 31 &&
         stringp(xavI2(ins)) &&
-        xavAmirUserNsP(xavI2(ins), "xba_dfk_") != nil) {
+        (xavAmirUserNsP(xavI2(ins), "xba_dfk_")) != nil) {
         return c0.merging([xavI1(ins): -281474976710667]) { _, new in new }
     } else if (roP &&
         op == "adr-lbl-add" &&
         xavI1(ins) < 31 &&
         xavI3(ins) == 2 &&
         stringp(xavI2(ins)) &&
-        xavAmirUserNsP(xavI2(ins), "xstr_") != nil) {
+        (xavAmirUserNsP(xavI2(ins), "xstr_")) != nil) {
         let bl = xlens[xavI2(ins), default: -1]
         if (bl > 0 && bl <= 16777215) {
             return c0.merging([xavI1(ins): -281474976720000 - bl]) { _, new in new }
@@ -2177,7 +2180,7 @@ private func xavA64StepPtrs(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ framed:
                 return (tc0, stk0, unk0 | xavA64LinkTaintMask(ins, st, wmask, t2InB), ctop0, ccand0, crec0)
             } else if (op == "ldr-x" && (toff + xavI3(ins)) == 208) {
                 return (tc0, stk0, unk0 | rbit, ctop0 | rbit, ccand0, crec0)
-            } else if xavA64TcPlainLoadP(ins, toff) != nil {
+            } else if (xavA64TcPlainLoadP(ins, toff)) != nil {
                 return (tc0, stk0, unk0, ctop0, ccand0, crec0)
             } else {
                 return (tc0, stk0, unk0 | rbit, ctop0, ccand0, crec0)
@@ -2314,10 +2317,10 @@ private func xavA64StepHpPre(_ ins: [Any], _ hpPre: XaiIntIntMap, _ consts: XaiI
 /// whose tagged address `+ 4` is a real closure value.
 private func xavA64CloLblP(_ lbl: Any?) -> Bool {
     return (stringp(lbl) &&
-        ((xavStrStartsWithP(lbl, "rt_clo_") != nil &&
+        (((xavStrStartsWithP(lbl, "rt_clo_")) != nil &&
                 !(lbl == "rt_clo_name") &&
                 !(lbl == "rt_clo_name_in_table")) ||
-            xavStrStartsWithP(lbl, "rt_acr_clo_") != nil ||
+            (xavStrStartsWithP(lbl, "rt_acr_clo_")) != nil ||
             xavScloLblP(lbl) != nil))
 }
 
@@ -2365,7 +2368,7 @@ private func xavA64CodeAddrMark(_ lbl: Any?, _ fnEntries: XaiStrSet, _ strictP: 
     if !stringp(lbl) {
         return 0
     } else if (xavA64TrapLblP(lbl) ||
-        xavStrStartsWithP(lbl, "rt_tail_guard") != nil ||
+        (xavStrStartsWithP(lbl, "rt_tail_guard")) != nil ||
         lbl == "rt_alloc_clo" ||
         lbl == "rt_arena_unwind_to") {
         return 0
@@ -2375,7 +2378,7 @@ private func xavA64CodeAddrMark(_ lbl: Any?, _ fnEntries: XaiStrSet, _ strictP: 
         return xavA64DispMark(xavA64CloDispKind(lbl))
     } else if xavRtVariadicNameP(lbl) != nil {
         return 0
-    } else if xavA64EnvFnP(lbl, fnEntries) != nil {
+    } else if (xavA64EnvFnP(lbl, fnEntries)) != nil {
         return xavA64EnvEntryMark()
     } else {
         return xavA64FnEntryMark()
@@ -2662,7 +2665,7 @@ private func xavA64StepSa(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ csa: Int6
             let lm1 = (xstrB ? lm & (xavA64RegBit(xavI2(ins), nil) ^ 2147483647) : lm)
             let lSa = (!((lm1 & sa) == 0) || (!xstrB && xavA64LoadReadsSaP(ins, st)))
             let lHi = (!((lm1 & hi) == 0) ||
-                (!xstrB && Int64(st[23].count) > 0 && xavA64LoadReadsHiP(ins, st) != nil))
+                (!xstrB && Int64(st[23].count) > 0 && (xavA64LoadReadsHiP(ins, st)) != nil))
             return ((lSa != nil ? sa0 | w30 : sa0)) | (((lHi != nil ? hi0 | w30 : hi0)) << 30)
         } else if (op == "and-bm" && xavI4(ins) <= 7 && (xavI4(ins) + ((64 - xavI3(ins)) & 63)) < 12) {
             return sa0 | (hi0 << 30)
@@ -2703,14 +2706,14 @@ private func xavA64LoadReadsSaP(_ ins: [Any], _ st: [Any]) -> Bool {
         let (isStk, boff) = xavA64StkBaseOff(b, st)
         if isStk != nil {
             let lo = boff + off
-            return (lo < st[0] || xavA64WordBitOverlapP(st[23], lo, lo + w, 2) != nil)
+            return (lo < st[0] || (xavA64WordBitOverlapP(st[23], lo, lo + w, 2)) != nil)
         } else {
             let (isTc, toff) = xavA64TcBaseOff(b, st[14])
             return (isTc != nil &&
                 ({
                     let lo = toff + off
-                    return (xavA64WordBitOverlapP(st[24], lo, lo + w, 2) != nil ||
-                        ((st[24].index(forKey: -16) != nil) && xavA64TcWrOverlapP(lo, lo + w) != nil))
+                    return ((xavA64WordBitOverlapP(st[24], lo, lo + w, 2)) != nil ||
+                        ((st[24].index(forKey: -16) != nil) && (xavA64TcWrOverlapP(lo, lo + w)) != nil))
                 }()) != nil)
         }
     }
@@ -2784,7 +2787,7 @@ private func xavA64CheckInstPolicy(_ ins: [Any], _ st: [Any], _ fnEntries: XaiSt
     } else if op == "adr-str-x" {
         let glbl = xavI3(ins)
         if !(stringp(glbl) &&
-            (xavStrStartsWithP(glbl, "xglb_") != nil || xavStrStartsWithP(glbl, "xpc_") != nil)) {
+            ((xavStrStartsWithP(glbl, "xglb_")) != nil || (xavStrStartsWithP(glbl, "xpc_")) != nil)) {
             return fnName + "@" + String(idx) + ": forbidden adr-str-x to non-global/counter label: " + String(glbl)
         } else if !((xavA64GprValReadMask(ins) & (xavA64AllPtrMask(st) | st[33])) == 0) {
             return fnName + "@" + String(idx) + ": forbidden adr-str-x escaping TC/frame/stack pointer to global: " + glbl
@@ -3042,7 +3045,7 @@ private func xavA64StepInst(_ ins: [Any], _ st: [Any], _ fnEntries: XaiStrSet, _
                     }
                 }()))
                 let f0b = ((op == "bl" && xavI1(ins) == "rt_alloc") ? f0 | 1 : f0)
-                let f1 = (xavA64MvFlagsActiveP(op, ins, f0b, isCall, ctx) != nil ? xavA64StepMvFlags(ins, st, f0b, wmask, ctx[4], ctx[2]) : f0b)
+                let f1 = ((xavA64MvFlagsActiveP(op, ins, f0b, isCall, ctx)) != nil ? xavA64StepMvFlags(ins, st, f0b, wmask, ctx[4], ctx[2]) : f0b)
                 let ncd = ({
                     if isCall != nil {
                         return xavA64StepCd(ins, st, wmask, ctx[1])
@@ -3089,7 +3092,7 @@ private func xavA64StepInst(_ ins: [Any], _ st: [Any], _ fnEntries: XaiStrSet, _
                             wmask,
                             csa,
                             ((op == "ldr-rb" || op == "ldr-rx" || op == "ldr-rw" || op == "ldr-rh") &&
-                                xavA64RoLoadOkP(ins, st[13][xavI2(ins), default: 0], st[6], st[7]) != nil)
+                                (xavA64RoLoadOkP(ins, st[13][xavI2(ins), default: 0], st[6], st[7])) != nil)
                         )
                     }
                 }())
@@ -3444,7 +3447,7 @@ private func xavA64MatchJtblBr(_ imap: [Any], _ s: Int64, _ i0: Int64, _ dst: In
             ad.0 == "adr-lbl" &&
             xavI1(ad) == xavI2(ld) &&
             stringp(xavI2(ad)) &&
-            xavStrStartsWithP(xavI2(ad), "xjtbl_") != nil) {
+            (xavStrStartsWithP(xavI2(ad), "xjtbl_")) != nil) {
             return (true, xavI2(ad), xavI3(ld))
         } else {
             return (nil, "", -1)
@@ -3854,8 +3857,8 @@ private func xavA64StepTerm(_ imap: [Any], _ b: Int64, _ nb: Int64, _ s: Int64, 
             if !(pe == "") {
                 return (nil, nil, pe)
             } else if (!(ee == "") &&
-                !(xavStrStartsWithP(tgt, "rt_") != nil) &&
-                !(xavA64EnvFnP(tgt, fnEntries) != nil)) {
+                !((xavStrStartsWithP(tgt, "rt_")) != nil) &&
+                !((xavA64EnvFnP(tgt, fnEntries)) != nil)) {
                 return (nil, nil, ee)
             } else if !(se == "") {
                 return (nil, nil, se)
@@ -3919,8 +3922,8 @@ private func xavA64StepTerm(_ imap: [Any], _ b: Int64, _ nb: Int64, _ s: Int64, 
                 if !(pe == "") {
                     return (nil, nil, pe)
                 } else if (!(ee == "") &&
-                    !(xavStrStartsWithP(tgt, "rt_") != nil) &&
-                    !(xavA64EnvFnP(tgt, fnEntries) != nil)) {
+                    !((xavStrStartsWithP(tgt, "rt_")) != nil) &&
+                    !((xavA64EnvFnP(tgt, fnEntries)) != nil)) {
                     return (nil, nil, ee)
                 } else if !(se == "") {
                     return (nil, nil, se)
@@ -4029,8 +4032,8 @@ private func xavA64EntryEdgesBad(_ edges: [Any]) -> Any? {
 /// x9 (instruction `i` names the branch in the diagnostic).
 private func xavA64PushEdgesEnv(_ edges: [Any], _ inMap: [Int64: [Any]], _ wl: [Any], _ fnName: String, _ fnEntries: XaiStrSet, _ i: Int64) -> (Bool, [Int64: [Any]], [Any], String) {
     let bad = xavA64EntryEdgesBad(edges)
-    if (bad != nil && xavA64EnvFnP(fnName, fnEntries) != nil) {
-        return (nil, inMap, nil, fnName + "@" + String(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 " + (xavA64EnvX9OkP(bad) ? "other than its unmodified entry closure" : "that is not a guarded closure (or is a static closure record)"))
+    if (bad != nil && (xavA64EnvFnP(fnName, fnEntries)) != nil) {
+        return (nil, inMap, nil, fnName + "@" + String(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 " + ((xavA64EnvX9OkP(bad) ? "other than its unmodified entry closure" : "that is not a guarded closure (or is a static closure record)")))
     } else {
         return xavA64PushEdges(edges, inMap, wl, fnName)
     }
@@ -4197,7 +4200,7 @@ private func xavA64DupEntryErr(_ fents: Any?, _ seen: XaiStrSet, _ sModeP: Bool)
         let fe = fents.0
         if !(pairp(fe) && stringp(fe.0)) {
             return "malformed AArch64 MIR function entry"
-        } else if !(xavA64FnLblOkP(fe.0, sModeP) != nil) {
+        } else if !((xavA64FnLblOkP(fe.0, sModeP)) != nil) {
             return "forbidden AArch64 MIR function label outside the user code namespaces: " + fe.0
         } else if (seen.index(forKey: fe.0) != nil) {
             return "duplicate AArch64 MIR function label: " + fe.0
@@ -4236,10 +4239,10 @@ func xavA64VerifyFn(_ fent: [Any], _ fnEntries: XaiStrSet, _ strictP: Bool) -> (
 /// A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 private func xavA64VerifyFnCfg(_ fent: [Any], _ fnEntries: XaiStrSet, _ strictP: Bool, _ cfg: Any?, _ lmod: Any?, _ ctx: [Any]) -> (Bool, String, Int64) {
     let flen = xavListLen(fent)
-    if !((flen == 5 || flen == 6 || (flen == 7 && xavMirEvElemP(nth(6, fent)) != nil)) &&
+    if !((flen == 5 || flen == 6 || (flen == 7 && (xavMirEvElemP(nth(6, fent))) != nil)) &&
         stringp(nth(0, fent)) &&
-        fixnump(nth(1, fent)) != nil &&
-        fixnump(nth(2, fent)) != nil &&
+        (fixnump(nth(1, fent))) != nil &&
+        (fixnump(nth(2, fent))) != nil &&
         pairp(nth(4, fent))) {
         return (nil, "malformed AArch64 MIR function entry shape", 0)
     } else {
@@ -4353,7 +4356,7 @@ private func xavA64VerifyFnsLoop(_ fents: Any?, _ fnEntries: XaiStrSet, _ strict
 /// Verify a `(xa-air-a64-mir-dump[-v2] <mode> <air-h> <air-l> <mir-fns>)` form (`-v2` entries carry their evidence).
 func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, Int64, Int64) {
     if !(pairp(xavMirDumpRootOf(form, "a64")) &&
-        xavMirDumpLenOkP(xavMirDumpRootOf(form, "a64"), form) != nil &&
+        (xavMirDumpLenOkP(xavMirDumpRootOf(form, "a64"), form)) != nil &&
         stringp(nth(1, form))) {
         return (nil, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
     } else if ((nth(2, form)) == nil && (nth(3, form)) == nil && (nth(4, form)) == nil) {
@@ -4381,7 +4384,7 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
             } else if mirFns == nil {
                 return (true, "OK", nfH + nfL, 0, 0)
             } else {
-                let dup = (xavA64DupEntryErr(mirFns, [:], mode == "a64-alien-s") != nil ||
+                let dup = ((xavA64DupEntryErr(mirFns, [:], mode == "a64-alien-s")) != nil ||
                     ((!(strictP != nil) && (hmod != nil || lmod != nil)) ? xavA64CheckUnprivD4aFns(mirFns) : nil) != nil)
                 if dup != nil {
                     return (nil, "[" + mode + " A64-MIR] " + dup, nfH + nfL, 0, 0)
@@ -4412,13 +4415,13 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
                     )
                     let am1 = ({
                         if (am == nil &&
-                            xavListFold(
+                            (xavListFold(
                                 { (acc: Bool, c) -> Bool in
-                                    return (acc != nil || (pairp(c.1) && xavA64AnyInSetP(nth(6, c.1), cfgm) != nil))
+                                    return (acc != nil || (pairp(c.1) && (xavA64AnyInSetP(nth(6, c.1), cfgm)) != nil))
                                 },
                                 nil,
                                 cfgs
-                            ) != nil) {
+                            )) != nil) {
                             return xavA64ArgMasks(cfgs)
                         } else {
                             return am

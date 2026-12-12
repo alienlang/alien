@@ -71,7 +71,7 @@ def xae_t18_ty_pat_p(pat) -> bool:
         )
     )
 
-# True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+# True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 def xae_t18_valid_var_sym_p(x) -> bool:
     if ((x is None) or al_eq(x, True) or (not symbolp(x))):
         return None
@@ -79,7 +79,10 @@ def xae_t18_valid_var_sym_p(x) -> bool:
         s = string_downcase(str(x))
         return (
             al_bool((not al_equal(s, "nil"))) and
-            (al_bool((not al_equal(s, "t"))) and al_bool((not al_truthy(xae_t15_kw_sym_p(s)))))
+            (
+                al_bool((not al_equal(s, "t"))) and
+                (al_bool((not al_equal(s, "_"))) and al_bool((not al_truthy(xae_t15_kw_sym_p(s)))))
+            )
         )
 
 # True when `x` is the symbol `t` or `nil` (returns "t", "nil", or nil).
@@ -1182,6 +1185,7 @@ def xae_t18_eval_some_loop(bnds, cur_lenv, base_lenv, genv, is_if: bool, body, h
     else:
         b = head(bnds)
         var = al_at(b, 0)
+        rawt = al_at(b, 1)
         init = al_at(b, 2)
         v, ng = xae_eval_nt_d(init, cur_lenv, genv, d)
         if (v is None):
@@ -1196,7 +1200,11 @@ def xae_t18_eval_some_loop(bnds, cur_lenv, base_lenv, genv, is_if: bool, body, h
                 if (al_num_eq(xae_genv_hot_redef(ng), 0) and al_truthy(xae_hot_bi_p(var)))
                 else ng
             )
-            return xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng2, is_if, body, has_else, else_e, d)
+            if (rawt is None):
+                return xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng2, is_if, body, has_else, else_e, d)
+            else:
+                _ok, ng3 = xae_t12_check_typed_binder([var, rawt], nl, ng2, ("if-some" if al_truthy(is_if) else "when-some"))
+                return xae_t18_eval_some_loop(tail(bnds), nl, base_lenv, ng3, is_if, body, has_else, else_e, d)
 
 # Evaluates `(if-some ...)` or `(when-some ...)` in tail position.
 # !caps: (!io !fs !net !exec !actors !jit !try)

@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
@@ -563,14 +564,28 @@ function xarT21PatBindersList(ps, acc) {
   }
 }
 
-/** Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`). */
+/** Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`). */
 // local
 function xarT21PatRecBinders(fs, acc) {
   if ((!pairp(fs))) {
     return acc;
   } else {
     const f = head(fs);
-    return xarT21PatRecBinders(tail(fs), ((symbolp(f) && (al_len(al_str(f)) > 1n) && (al_at(al_str(f), 0n) === 58n)) ? cons(stringToSymbol(al_sub(al_str(f), 1n, al_len(al_str(f)))), acc) : ((pairp(f) && pairp(tail(f))) ? xarT21PatBinders(head(tail(f)), acc) : acc)));
+    return xarT21PatRecBinders(tail(fs), (al_eq(f, sym("&open")) ? acc : ((symbolp(f) && (al_len(al_str(f)) > 1n) && (al_at(al_str(f), 0n) === 58n)) ? cons(stringToSymbol(al_sub(al_str(f), 1n, al_len(al_str(f)))), acc) : (pairp(f) ? (() => {
+      const n = xarProperListLen(f);
+      const k = head(f);
+      const ks = (symbolp(k) ? al_str(k) : "");
+      const opt = (pairp(tail(f)) && al_eq(head(tail(f)), sym(":opt")));
+      if (((n === 1n) && (al_len(ks) > 1n) && (al_at(ks, 0n) === 58n))) {
+        return cons(stringToSymbol(al_sub(ks, 1n, al_len(ks))), acc);
+      } else if ((al_truthy(opt) && pairp(tail(tail(f))))) {
+        return xarT21PatBinders(nth(2n, f), acc);
+      } else if (((!al_truthy(opt)) && pairp(tail(f)))) {
+        return xarT21PatBinders(head(tail(f)), acc);
+      } else {
+        return acc;
+      }
+    })() : acc))));
   }
 }
 

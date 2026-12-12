@@ -150,7 +150,7 @@ func xaUmacXamPreDigitsP(_ low: Any?, _ i: Any?, _ n: Any?) -> Any? {
 func xaUmacXamPreP(_ s: Any?) -> Any? {
     let low = stringDowncase(s)
     let n = Int64(low.count)
-    return (n >= 10 && sub(low, 0, 7) == "__xam_p" && xaUmacXamPreDigitsP(low, 7, n) != nil)
+    return (n >= 10 && sub(low, 0, 7) == "__xam_p" && (xaUmacXamPreDigitsP(low, 7, n)) != nil)
 }
 
 /// Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders).
@@ -166,7 +166,7 @@ func xaUmacChkNoXamIn(_ stk: Any?, _ allowPre: Any?) -> Any? {
         let e = stk.0
         let rem = stk.1
         if symbolp(e) {
-            if xaUmacXamBadP(String(e), allowPre) != nil {
+            if (xaUmacXamBadP(String(e), allowPre)) != nil {
                 fatalError("Forbidden internal macro symbol in user code: " + String(e))
             } else {
                 return xaUmacChkNoXamIn(rem, allowPre)
@@ -289,7 +289,7 @@ func xaUmacParseParamsLoop(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any
             pn == "t" ||
             pn == "&rest" ||
             xaUmacXamPfxP(pn) != nil ||
-            xaChkBadBindP(pn, nil) != nil) {
+            (xaChkBadBindP(pn, nil)) != nil) {
             fatalError("Invalid defmacro rest parameter in " + mname)
         } else if (xaAvlGet(pn, seen)) != nil {
             fatalError("Duplicate defmacro parameter " + pn + " in " + mname)
@@ -308,7 +308,7 @@ func xaUmacParseParamsLoop(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any
                     fatalError("Malformed &rest parameter in defmacro " + mname)
                 } else {
                     let rn = stringDowncase(String(tl.0))
-                    if (rn == "&rest" || xaUmacXamPfxP(rn) != nil || xaChkBadBindP(rn, nil) != nil) {
+                    if (rn == "&rest" || xaUmacXamPfxP(rn) != nil || (xaChkBadBindP(rn, nil)) != nil) {
                         fatalError("Invalid &rest parameter name in defmacro " + mname)
                     } else if (xaAvlGet(rn, seen)) != nil {
                         fatalError("Duplicate defmacro parameter " + rn + " in " + mname)
@@ -316,7 +316,7 @@ func xaUmacParseParamsLoop(_ ps: Any?, _ seen: Any?, _ fixed: Any?, _ mname: Any
                         return (reverse(fixed), tl.0)
                     }
                 }
-            } else if (xaUmacXamPfxP(pn) != nil || xaChkBadBindP(pn, nil) != nil) {
+            } else if (xaUmacXamPfxP(pn) != nil || (xaChkBadBindP(pn, nil)) != nil) {
                 fatalError("Invalid defmacro parameter " + pn + " in " + mname)
             } else if (xaAvlGet(pn, seen)) != nil {
                 fatalError("Duplicate defmacro parameter " + pn + " in " + mname)
@@ -452,7 +452,7 @@ private func xaUmacMaxMgSym(_ x: Any?, _ best: Any?) -> Any? {
     let n = Int64(raw.count)
     if (n > 6 && raw[0] == 95 && raw[1] == 95) {
         let s = stringDowncase(raw)
-        if stringEqAt(s, 0, "__mg_") != nil {
+        if (stringEqAt(s, 0, "__mg_")) != nil {
             let v = xaUmacParseMgIdLoop(s, 5, n, 0)
             if v > best {
                 return v
@@ -710,7 +710,7 @@ func xaUmacIndexHelpersIn(_ forms: Any?, _ vmap: Any?, _ tmap: Any?, _ allowPre:
                 (xaDefHdrName(nth(1, f))) != nil) {
                 let sig = xaSplitDefunSig(f.1.1.1)
                 let nm = stringDowncase(String(xaDefHdrName(nth(1, f))))
-                if (nth(2, sig) != nil || xaUmacXamBadP(nm, allowPre) != nil) {
+                if ((nth(2, sig)) != nil || (xaUmacXamBadP(nm, allowPre)) != nil) {
                     return xaUmacIndexHelpersIn(forms.1, vmap, tmap, allowPre)
                 } else {
                     return xaUmacIndexHelpersIn(forms.1, xaAvlPut(nm, f, vmap), tmap, allowPre)
@@ -720,7 +720,7 @@ func xaUmacIndexHelpersIn(_ forms: Any?, _ vmap: Any?, _ tmap: Any?, _ allowPre:
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
                 let hinfo = xaParseTypeHdr(nth(1, f), "Type error")
                 let tn = nth(0, hinfo)
-                if xaUmacXamBadP(tn, allowPre) != nil {
+                if (xaUmacXamBadP(tn, allowPre)) != nil {
                     return xaUmacIndexHelpersIn(forms.1, vmap, tmap, allowPre)
                 } else {
                     return xaUmacIndexHelpersIn(forms.1, vmap, xaAvlPut(tn, f, tmap), allowPre)
@@ -729,7 +729,7 @@ func xaUmacIndexHelpersIn(_ forms: Any?, _ vmap: Any?, _ tmap: Any?, _ allowPre:
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
                 let hinfo = xaParseTypeHdr(nth(1, f), "Struct error")
                 let sn = nth(0, hinfo)
-                if xaUmacXamBadP(sn, allowPre) != nil {
+                if (xaUmacXamBadP(sn, allowPre)) != nil {
                     return xaUmacIndexHelpersIn(forms.1, vmap, tmap, allowPre)
                 } else {
                     let tpset = xaStrListToAvl(nth(2, hinfo), nil)
@@ -746,7 +746,7 @@ func xaUmacIndexHelpersIn(_ forms: Any?, _ vmap: Any?, _ tmap: Any?, _ allowPre:
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
                 let hinfo = xaParseTypeHdr(nth(1, f), "Data error")
                 let tn = nth(0, hinfo)
-                if xaUmacXamBadP(tn, allowPre) != nil {
+                if (xaUmacXamBadP(tn, allowPre)) != nil {
                     return xaUmacIndexHelpersIn(forms.1, vmap, tmap, allowPre)
                 } else {
                     let v1 = xaAvlPut(tn + "-p", f, vmap)
@@ -1661,7 +1661,7 @@ func xaMresOwners(_ ready: Any?, _ preMset: Any?, _ acc: Any?) -> Any? {
         return xaMresOwners(
             ready.1,
             preMset,
-            ((own == nil || Int64(own.count) == 0 || xaSbHasP(own, acc) != nil) ? acc : xaAvlPut(own, true, acc))
+            ((own == nil || Int64(own.count) == 0 || (xaSbHasP(own, acc)) != nil) ? acc : xaAvlPut(own, true, acc))
         )
     }
 }
@@ -1818,7 +1818,7 @@ func xaUmacDigitsP(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 func xaUmacMacFnNameP(_ nm: Any?) -> Any? {
     return (Int64(nm.count) > 7 &&
         sub(nm, 0, 7) == "__xam_m" &&
-        xaUmacDigitsP(nm, 7, Int64(nm.count)) != nil)
+        (xaUmacDigitsP(nm, 7, Int64(nm.count))) != nil)
 }
 
 /// True when `x` is a proper list headed by the symbol named `name` (lowercase).
@@ -1959,7 +1959,7 @@ func xaUmacShdEx(_ x: Any?, _ bnd: Any?, _ snames: Any?, _ wk: Any?) -> Any? {
         let hn = stringDowncase(String(x.0))
         let n = xaListLen(x)
         if (hn == "let" || hn == "let*" || hn == "par-let") {
-            if (n >= 2 && xaUmacShdBndsOkP(nth(1, x)) != nil) {
+            if (n >= 2 && (xaUmacShdBndsOkP(nth(1, x))) != nil) {
                 return ([1, x.0], xaUmacShdBwk(
                     nth(1, x),
                     hn == "let*",
@@ -1972,7 +1972,7 @@ func xaUmacShdEx(_ x: Any?, _ bnd: Any?, _ snames: Any?, _ wk: Any?) -> Any? {
             }
         } else if hn == "lambda" {
             if (n >= 2 &&
-                xaUmacShdSymsP(nth(1, x)) != nil &&
+                (xaUmacShdSymsP(nth(1, x))) != nil &&
                 !(n >= 3 && symbolp(nth(2, x)) && String(nth(2, x)) == "->")) {
                 return ([1, x.0], ([1, nth(1, x)], xaUmacShdSeq(x.1.1, xaUmacShdBind(nth(1, x), bnd), ([2, n], wk))))
             } else {
@@ -2001,7 +2001,7 @@ func xaUmacShdEx(_ x: Any?, _ bnd: Any?, _ snames: Any?, _ wk: Any?) -> Any? {
             xaBuiltinInfo(hn) != nil) {
             return ([
                 1,
-                ((xaStrInListP(hn, snames) != nil && (xaAvlGet(hn, bnd)) == nil) ? stringToSymbol("__xa_b_" + hn) : x.0)
+                (((xaStrInListP(hn, snames)) != nil && (xaAvlGet(hn, bnd)) == nil) ? stringToSymbol("__xa_b_" + hn) : x.0)
             ], xaUmacShdSeq(x.1, bnd, ([2, n], wk)))
         } else {
             return ([1, x], wk)
@@ -2044,7 +2044,7 @@ func xaUmacShdArgbsP(_ bs: Any?) -> Any? {
         xaListLen(bs.0) == 2 &&
         ({
             let e = nth(1, bs.0)
-            return ((xaUmacShdHeadP(e, "nth") != nil || xaUmacShdHeadP(e, "__xam_drop") != nil) &&
+            return (((xaUmacShdHeadP(e, "nth")) != nil || (xaUmacShdHeadP(e, "__xam_drop")) != nil) &&
                 xaListLen(e) == 3 &&
                 numberp(nth(1, e)) &&
                 symbolp(nth(2, e)) &&
@@ -2075,10 +2075,10 @@ func xaUmacShdMacfn(_ f: Any?, _ bnd: Any?, _ snames: Any?) -> Any? {
     } else {
         let `in` = nth(3, e)
         let in2 = ({
-            if (xaUmacShdHeadP(`in`, "let") != nil &&
+            if ((xaUmacShdHeadP(`in`, "let")) != nil &&
                 xaListLen(`in`) == 3 &&
                 pairp(nth(1, `in`)) &&
-                xaUmacShdArgbsP(nth(1, `in`)) != nil) {
+                (xaUmacShdArgbsP(nth(1, `in`))) != nil) {
                 return [`in`.0, xaUmacShdArgbs(nth(1, `in`), bnd, snames, nil), nth(2, `in`)]
             } else {
                 return `in`
@@ -2196,8 +2196,8 @@ private func xaUmacSymInRmetaP(_ s: Any?, _ rmeta: Any?) -> Any? {
             }())
             if cand2 != nil {
                 let rset = rmeta[0]
-                return (xaSbHasP(raw, rset) != nil ||
-                    (xaStrHasUpperP(raw, 0, n) != nil && xaSbHasP(stringDowncase(raw), rset) != nil))
+                return ((xaSbHasP(raw, rset)) != nil ||
+                    ((xaStrHasUpperP(raw, 0, n)) != nil && (xaSbHasP(stringDowncase(raw), rset)) != nil))
             } else {
                 return nil
             }
@@ -2212,12 +2212,12 @@ private func xaUmacMentionsFastSpine(_ x: Any?, _ rem: Any?, _ rmeta: Any?) -> A
         let tl = x.1
         if pairp(hd) {
             return xaUmacMentionsFastSpine(hd, (tl == nil ? rem : (tl, rem)), rmeta)
-        } else if (symbolp(hd) && xaUmacSymInRmetaP(hd, rmeta) != nil) {
+        } else if (symbolp(hd) && (xaUmacSymInRmetaP(hd, rmeta)) != nil) {
             return true
         } else {
             return xaUmacMentionsFastSpine(tl, rem, rmeta)
         }
-    } else if (symbolp(x) && xaUmacSymInRmetaP(x, rmeta) != nil) {
+    } else if (symbolp(x) && (xaUmacSymInRmetaP(x, rmeta)) != nil) {
         return true
     } else if rem == nil {
         return nil
@@ -2232,12 +2232,12 @@ func xaUmacMentionsSpine(_ x: Any?, _ rem: Any?, _ rset: Any?) -> Any? {
         let hd = x.0
         if pairp(hd) {
             return xaUmacMentionsSpine(hd, (x.1, rem), rset)
-        } else if (symbolp(hd) && xaSbHasP(stringDowncase(String(hd)), rset) != nil) {
+        } else if (symbolp(hd) && (xaSbHasP(stringDowncase(String(hd)), rset)) != nil) {
             return true
         } else {
             return xaUmacMentionsSpine(x.1, rem, rset)
         }
-    } else if (symbolp(x) && xaSbHasP(stringDowncase(String(x)), rset) != nil) {
+    } else if (symbolp(x) && (xaSbHasP(stringDowncase(String(x)), rset)) != nil) {
         return true
     } else {
         return xaUmacMentionsAny(rem, rset)
@@ -2264,9 +2264,9 @@ private func xaUmacPartitionFast(_ forms: Any?, _ rmeta: Any?, _ idx: Any?, _ sk
             (f.0 == "defmacro" || stringDowncase(String(f.0)) == "defmacro") &&
             pairp(f.1) &&
             symbolp(nth(1, f)) &&
-            xaUmacSymInRmetaP(nth(1, f), rmeta) != nil) {
+            (xaUmacSymInRmetaP(nth(1, f), rmeta)) != nil) {
             return xaUmacPartitionFast(forms.1, rmeta, idx, skel, work)
-        } else if xaUmacMentionsFastSpine(f, nil, rmeta) != nil {
+        } else if (xaUmacMentionsFastSpine(f, nil, rmeta)) != nil {
             return xaUmacPartitionFast(forms.1, rmeta, idx + 1, (("slot", idx), skel), ((idx, f), work))
         } else {
             return xaUmacPartitionFast(forms.1, rmeta, idx, (("keep", f), skel), work)
@@ -2287,7 +2287,7 @@ func xaUmacPartition(_ forms: Any?, _ rset: Any?, _ idx: Any?, _ skel: Any?, _ w
             symbolp(nth(1, f)) &&
             (xaAvlGet(stringDowncase(String(nth(1, f))), rset)) != nil) {
             return xaUmacPartition(forms.1, rset, idx, skel, work)
-        } else if xaUmacMentionsAny([f], rset) != nil {
+        } else if (xaUmacMentionsAny([f], rset)) != nil {
             return xaUmacPartition(forms.1, rset, idx + 1, (("slot", idx), skel), ((idx, f), work))
         } else {
             return xaUmacPartition(forms.1, rset, idx, (("keep", f), skel), work)
@@ -2768,8 +2768,8 @@ func xaUmacDefHasSpecP(_ f: Any?) -> Any? {
     } else {
         let sig = xaSplitDefunSig(f.1.1.1)
         let cs = xaSplitDefunContracts(nth(4, sig), nil, nil, nil)
-        return (xaUmacParamsHaveRefP(nth(2, f)) != nil ||
-            (sig.0 != nil && xaUmacRetRefP(nth(1, sig)) != nil) ||
+        return ((xaUmacParamsHaveRefP(nth(2, f))) != nil ||
+            (sig.0 != nil && (xaUmacRetRefP(nth(1, sig))) != nil) ||
             (nth(0, cs)) != nil ||
             (nth(1, cs)) != nil ||
             (nth(2, cs)) != nil)
@@ -2814,7 +2814,7 @@ func xaUmacAllSymsInLoop(_ stk: Any?, _ cmap: Any?, _ out: Any?) -> Any? {
         let rem = stk.1
         if symbolp(e) {
             let s = stringDowncase(String(e))
-            if xaSbHasP(s, cmap) != nil {
+            if (xaSbHasP(s, cmap)) != nil {
                 return xaUmacAllSymsInLoop(rem, cmap, (s, out))
             } else {
                 return xaUmacAllSymsInLoop(rem, cmap, out)
@@ -2861,7 +2861,7 @@ func xaUmacFilterLivePrivs(_ forms: Any?, _ cmap: Any?, _ dups: Any?, _ live: An
         return reverse(acc)
     } else {
         let f = forms.0
-        if (xaUmacIsPrunableCandP(f, cmap, dups) != nil && (xaAvlGet(xaUmacPrivDefName(f), live)) == nil) {
+        if ((xaUmacIsPrunableCandP(f, cmap, dups)) != nil && (xaAvlGet(xaUmacPrivDefName(f), live)) == nil) {
             return xaUmacFilterLivePrivs(forms.1, cmap, dups, live, acc)
         } else {
             return xaUmacFilterLivePrivs(forms.1, cmap, dups, live, (f, acc))
@@ -2956,7 +2956,7 @@ private func xaUmacFwInvoke(_ hn: Any?, _ args: Any?, _ lex: Any?, _ ctx: Any?, 
     let gm = st[2]
     let fuel = st[3]
     let wmem = st[4]
-    if (tot >= 200000 || wmem <= 0 || !(xaUmacFwArgOkP([(args, 0)], 16384, 256) != nil)) {
+    if (tot >= 200000 || wmem <= 0 || !((xaUmacFwArgOkP([(args, 0)], 16384, 256)) != nil)) {
         return nil
     } else {
         let cmem = (wmem < 16777216 ? wmem : 16777216)
@@ -3118,7 +3118,7 @@ private func xaUmacFwEv(_ expr: Any?, _ lex: Any?, _ step: Any?, _ ctx: Any?, _ 
         return xaUmacFwCo(expr, ctx, st, kstk)
     } else if xaUmacFwLen(expr, 0) < 0 {
         if (symbolp(expr.0) &&
-            xaSbHasP(stringDowncase(String(expr.0)), ctx[1]) != nil &&
+            (xaSbHasP(stringDowncase(String(expr.0)), ctx[1])) != nil &&
             !(lex.index(forKey: stringDowncase(String(expr.0))) != nil)) {
             return nil
         } else {
@@ -3135,7 +3135,7 @@ private func xaUmacFwEv(_ expr: Any?, _ lex: Any?, _ step: Any?, _ ctx: Any?, _ 
                 return xaUmacFwCo(expr, ctx, st, kstk)
             } else if (hn == "quasiquote" && pairp(args) && args.1 == nil) {
                 return xaUmacFwQqEv(args.0, 0, lex, ctx, st, ([15, hd], kstk))
-            } else if (xaSbHasP(hn, ctx[1]) != nil && !(lex.index(forKey: hn) != nil)) {
+            } else if ((xaSbHasP(hn, ctx[1])) != nil && !(lex.index(forKey: hn) != nil)) {
                 if step >= 256 {
                     return nil
                 } else {
@@ -3216,7 +3216,7 @@ private func xaUmacFwEv(_ expr: Any?, _ lex: Any?, _ step: Any?, _ ctx: Any?, _ 
                 } else {
                     return xaUmacFwCo(expr, ctx, st, kstk)
                 }
-            } else if (pairp(args) && xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != nil) {
+            } else if (pairp(args) && (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != nil) {
                 return nil
             } else {
                 return xaUmacFwEvList(args, lex, ctx, st, ([1, [hd]], kstk))
@@ -3342,7 +3342,7 @@ private func xaUmacFwCo(_ val: Any?, _ ctx: Any?, _ st: Any?, _ kstk: Any?) -> A
                 return xaUmacFwTstep(td.0, nil, td.1, nth(3, fr), ctx, st, ([1, [nth(1, fr), val]], rem))
             }
         } else if k == 12 {
-            let st0 = (nth(4, fr) != nil ? (nth(3, fr), val) : val)
+            let st0 = ((nth(4, fr)) != nil ? (nth(3, fr), val) : val)
             let nd = (st0, nth(1, fr))
             let td = nth(2, fr)
             if td == nil {
@@ -3467,13 +3467,13 @@ private func xaUmacFwRetRefP(_ rt: Any?) -> Any? {
         let p0 = nth(1, rt)
         if (symbolp(t0) && t0 != nil) {
             let ts = stringDowncase(String(t0))
-            if xaStrIn(ts, "values", "fn", "function", "struct", "?", "tuple") != nil {
+            if (xaStrIn(ts, "values", "fn", "function", "struct", "?", "tuple")) != nil {
                 return nil
-            } else if xaStrIn(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future") != nil {
+            } else if (xaStrIn(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future")) != nil {
                 return (xaUmacFwHasResL([p0]) != nil ||
                     (pairp(p0) &&
                         symbolp(p0.0) &&
-                        xaStrIn(
+                        (xaStrIn(
                             stringDowncase(String(p0.0)),
                             "=",
                             "<",
@@ -3504,7 +3504,7 @@ private func xaUmacFwRetRefP(_ rt: Any?) -> Any? {
                             "stringp",
                             "symbolp",
                             "futurep"
-                        ) != nil))
+                        )) != nil))
             } else {
                 return true
             }
@@ -3564,7 +3564,7 @@ private func xaUmacFwExpRest(_ rest: Any?, _ lex: Any?, _ ctx: Any?, _ st: Any?)
 
 /// Expand a top-level macro call chain (mirror of `__xam_exp_top_mac`); returns `(cons ef st2)` or `nil`.
 private func xaUmacFwTopMac(_ f: Any?, _ step: Any?, _ lex: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
-    if (pairp(f) && symbolp(f.0) && xaSbHasP(stringDowncase(String(f.0)), ctx[1]) != nil) {
+    if (pairp(f) && symbolp(f.0) && (xaSbHasP(stringDowncase(String(f.0)), ctx[1])) != nil) {
         if (xaUmacFwLen(f, 0) < 0 || step >= 256) {
             return nil
         } else {
@@ -3617,7 +3617,7 @@ private func xaUmacFwTl(_ todo: Any?, _ acc: Any?, _ own: Any?, _ ctx: Any?, _ s
                 hn == "bidi-law" ||
                 hn == "verify-theorem") {
                 return nil
-            } else if xaSbHasP(hn, ctx[1]) != nil {
+            } else if (xaSbHasP(hn, ctx[1])) != nil {
                 let r = xaUmacFwTopMac(f, 0, xaUmacFwCtx(own), ctx, st)
                 if r == nil {
                     return nil
@@ -3635,7 +3635,7 @@ private func xaUmacFwTl(_ todo: Any?, _ acc: Any?, _ own: Any?, _ ctx: Any?, _ s
                 }
             } else if (hn == "progn" && xaUmacFwLen(f, 0) >= 1) {
                 return xaUmacFwTl(xaAppendFast(f.1, rem), acc, own, ctx, st, tk)
-            } else if xaStrIn(
+            } else if (xaStrIn(
                 hn,
                 "struct",
                 "defstruct",
@@ -3648,7 +3648,7 @@ private func xaUmacFwTl(_ todo: Any?, _ acc: Any?, _ own: Any?, _ ctx: Any?, _ s
                 "__xa_struct_meta",
                 "__xa_data_meta",
                 "__xa_mod_priv_meta"
-            ) != nil {
+            )) != nil {
                 return xaUmacFwTl(rem, (f, acc), own, ctx, st, tk)
             } else if (xaUmacMentionsFastSpine(f, nil, ctx[6])) == nil {
                 return xaUmacFwTl(rem, (f, acc), own, ctx, st, tk)
@@ -4334,7 +4334,7 @@ func xaFmtSrcF64(_ x: Any?) -> Any? {
             return "1e999"
         } else if s == "-inf" {
             return "-1e999"
-        } else if xaFmtF64HasDotExpP(s, 0, Int64(s.count)) != nil {
+        } else if (xaFmtF64HasDotExpP(s, 0, Int64(s.count))) != nil {
             return s
         } else {
             return s + ".0"

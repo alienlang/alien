@@ -2097,7 +2097,10 @@ func xavA64CspAirIns(af []any, bid int64, idx int64) any {
 // True for the AIR call opcodes with a machine call per lowering path.
 // local
 func xavA64CspCallOpP(op any) bool {
-	return member(op, []any{"call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"})
+	return member(
+		op,
+		[]any{"call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw"},
+	)
 }
 
 // Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
@@ -3151,8 +3154,10 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			(!(alTruthy(xavA64CspPtrSrcP(c, alAt(cx, 2), alAt(cx, 6))))) &&
 			alTruthy(fixnump(xavI3(ins))) &&
 			alTruthy(fixnump(xavI4(ins))) &&
-			(xavI3(ins) == alWrap((xavI4(ins) + 1))) &&
-			(xavI4(ins) <= 60)) {
+			(xavI3(ins) >= 1) &&
+			(xavI3(ins) <= 61) &&
+			(xavI4(ins) >= 0) &&
+			(xavI4(ins) < xavI3(ins))) {
 			return xavA64CspGset(st, d, alSym("tag0"))
 		} else {
 			return xavA64CspStepMem(st, ins, j, cx)

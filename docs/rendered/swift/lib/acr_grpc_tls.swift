@@ -554,7 +554,7 @@ enum AcrGrpcTls {
                 }
             }
         }()
-        precondition(pair(H2.h2transport, pid(grpctlsctl)) != nil, "ensures contract failed")
+        precondition((pair(H2.h2transport, pid(grpctlsctl))) != nil, "ensures contract failed")
         return result
     }
 
@@ -587,7 +587,7 @@ enum AcrGrpcTls {
                 }
             }
         }()
-        precondition(pair(H2.h2transport, pid(grpctlsctl)) != nil, "ensures contract failed")
+        precondition((pair(H2.h2transport, pid(grpctlsctl))) != nil, "ensures contract failed")
         return result
     }
 

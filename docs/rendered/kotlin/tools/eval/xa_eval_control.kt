@@ -33,7 +33,7 @@ fun xaeUnsyncDepth(genv: List<Any?>, gSync: List<Any?>, ng: List<Any?>): List<An
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fun xaeEvalNtRawD(expr: Any?, lenv: Any?, genv: Any?, d: Long): Any? {
     if (pairp(expr)) {
-        if (xaeDepthLimitM(d, genv) != null) {
+        if ((xaeDepthLimitM(d, genv)) != null) {
             return xaeRaise("Maximum recursion depth exceeded")
         } else {
             return xaeEvalRawD(expr, lenv, genv, d + 1L)
@@ -69,7 +69,7 @@ private fun xaeEvalNtD(expr: Any?, lenv: Any?, genv: Any?, d: Long): Any? {
             }
         }
         pairp(expr) -> {
-            if (xaeDepthLimitM(d, genv) != null) {
+            if ((xaeDepthLimitM(d, genv)) != null) {
                 return xaeRaise("Maximum recursion depth exceeded")
             } else {
                 val (v, ng) = xaeEvalRawD(expr, lenv, genv, d + 1L)
@@ -353,7 +353,7 @@ fun xaeCaseMatchList(key: Any?, datums: Any?): Any? {
             return null
         }
         pairp(datums) -> {
-            if (xaeEqual(key, datums.first) != null) {
+            if ((xaeEqual(key, datums.first)) != null) {
                 return true
             } else {
                 return xaeCaseMatchList(key, datums.second)
@@ -1188,7 +1188,7 @@ private fun xaeCallTypedBodyD(body: Any?, frame: Any?, genv: Any?, flags: Long, 
                 val cur = genv[10]
                 (cur == null || !(cur.first == d))
             }) -> {
-            if (xaeDepthLimitM(d, genv) != null) {
+            if ((xaeDepthLimitM(d, genv)) != null) {
                 return xaeRaise("Maximum recursion depth exceeded")
             } else {
                 val (res, ng) = if (pairp(body) && body.second == null) xaeEvalRawD(body.first, frame, genv, d + 1L) else xaeEvalSeqD(body, frame, genv, d + 1L)
@@ -1231,7 +1231,7 @@ private fun xaeCallTypedD(desc: Any?, args: Any?, lenv: Any?, genv: Any?, d: Lon
             when {
                 (p1 == null && a1 == null) -> {
                     val (v0, ng1) = xaeEvalNtD(args.first, lenv, genv, d)
-                    if (!((flags and 2L) == 0L) && pairp(pts) && !(xaePtOkFast(pts.first, v0) != null)) {
+                    if (!((flags and 2L) == 0L) && pairp(pts) && !((xaePtOkFast(pts.first, v0)) != null)) {
                         xaeCheckPtypes(pts, listOf(v0), ng1[5], cname)
                     }
                     return xaeCallTypedBodyD(body, Pair(Pair(params.first, v0), clenv), ng1, flags, rt, cname, d)
@@ -1248,8 +1248,8 @@ private fun xaeCallTypedD(desc: Any?, args: Any?, lenv: Any?, genv: Any?, d: Lon
                             val (v1, ng2) = xaeEvalNtD(a1.first, lenv, ng1, d)
                             if (!((flags and 2L) == 0L) &&
                                 pairp(pts) &&
-                                (!(xaePtOkFast(pts.first, v0) != null) ||
-                                    (pairp(pts.second) && !(xaePtOkFast(cadr(pts), v1) != null)))) {
+                                (!((xaePtOkFast(pts.first, v0)) != null) ||
+                                    (pairp(pts.second) && !((xaePtOkFast(cadr(pts), v1)) != null)))) {
                                 xaeCheckPtypes(pts, listOf(v0, v1), ng2[5], cname)
                             }
                             return xaeCallTypedBodyD(
@@ -1299,11 +1299,11 @@ private fun xaeCallFnDirectD(fn: Any?, args: Any?, lenv: Any?, genv: Any?, d: Lo
         val desc = fn()
         if (desc[0] == "xae-clo" &&
             desc[4][7] == genv[7] &&
-            run {
+            (run {
                 val dc = if (desc.size > 13L) desc[13] else -1L
                 ((fixnump(dc) != null && dc < 0L) ||
-                    xaeCapsKeepsP(if (genv.size > 18L) genv[18] else 767L, dc) != null)
-            } != null) {
+                    (xaeCapsKeepsP(if (genv.size > 18L) genv[18] else 767L, dc)) != null)
+            }) != null) {
             val fl = desc[11]
             when {
                 fl == 0L -> {
@@ -1382,7 +1382,7 @@ fun xaeMatchOrPats(pats: Any?, `val`: Any?, lenv: Any?, genv: Any?): Any? {
 
 // Looks up a struct descriptor in the registry with case-insensitive symbol fallback.
 fun xaeStructLookup(s: Any?, smap: XaeSymMap): Any? {
-    return (smap[s] != null || if (symbolp(s)) smap[sym(stringDowncase(s.toString()))] else null != null)
+    return (smap[s] != null || (if (symbolp(s)) smap[sym(stringDowncase(s.toString()))] else null) != null)
 }
 
 // Looks up an ADT variant descriptor (vtag . arity) in the registry under its dedicated __dvar: namespace.
@@ -1499,7 +1499,7 @@ private fun xaePatternPayload(`val`: Any?, tag: Any?, n: Long, smap: XaeSymMap):
 // Resolves an ADT or struct pattern and checks its arity before inspecting the scrutinee.
 private fun xaeMatchConstructor(hd: Any?, pargs: Any?, `val`: Any?, lenv: Any?, genv: Any?): Any? {
     val smap = xaeGenvStructs(genv)
-    val st = (xaeDvarLookup(hd, smap) != null || xaeStructLookup(hd, smap) != null)
+    val st = ((xaeDvarLookup(hd, smap)) != null || (xaeStructLookup(hd, smap)) != null)
     when {
         st == null -> {
             return xaeRaise("match: unknown pattern head: " + hd.toString())
@@ -1585,7 +1585,7 @@ fun xaeMatchPat(pat: Any?, `val`: Any?, lenv: Any?, genv: Any?): Any? {
             }
         }
         !pairp(pat) -> {
-            if (xaeEqual(`val`, pat) != null) {
+            if ((xaeEqual(`val`, pat)) != null) {
                 return Pair(true, lenv)
             } else {
                 return null
@@ -1599,14 +1599,14 @@ fun xaeMatchPat(pat: Any?, `val`: Any?, lenv: Any?, genv: Any?): Any? {
                     return xaeRaise("match: invalid pattern")
                 }
                 hd == "quote" -> {
-                    if (pairp(pargs) && xaeEqual(`val`, pargs.first) != null) {
+                    if (pairp(pargs) && (xaeEqual(`val`, pargs.first)) != null) {
                         return Pair(true, lenv)
                     } else {
                         return null
                     }
                 }
                 hd == "__xa_vec_lit" -> {
-                    if (xaeEqual(`val`, apply(vec, pargs)) != null) {
+                    if ((xaeEqual(`val`, apply(vec, pargs))) != null) {
                         return Pair(true, lenv)
                     } else {
                         return null
@@ -1830,7 +1830,7 @@ fun xaePatCheckOrAlts(alts: Any?, genv: Any?, ref: Any?): Any? {
         return true
     } else {
         val vs = xaePatOrVars(alts.first, genv, emptyMap())
-        if (vs.size == ref.size && xaeVarKeysInP(mapKeys(vs), ref) != null) {
+        if (vs.size == ref.size && (xaeVarKeysInP(mapKeys(vs), ref)) != null) {
             return xaePatCheckOrAlts(alts.second, genv, ref)
         } else {
             return xaeRaise("Match error: or-pattern alternatives must bind identical variables")
@@ -1960,7 +1960,7 @@ fun xaeEvalMatchClausesD(scrut: Any?, cls: Any?, lenv: Any?, genv: Any?, isAdt: 
                 }
                 else -> {
                     val (alenv, ng0) = xaeT18FinishArmD(res.second, lenv, genv, d)
-                    val mg = if (xaeGenvHotRedef(ng0) == 0L && xaeLenvHasHotBiP(alenv, lenv) != null) (ng0 + (16L to 1L)) else ng0
+                    val mg = if (xaeGenvHotRedef(ng0) == 0L && (xaeLenvHasHotBiP(alenv, lenv)) != null) (ng0 + (16L to 1L)) else ng0
                     if (!(hasg != null)) {
                         if (body == null) {
                             return Pair(null, mg)

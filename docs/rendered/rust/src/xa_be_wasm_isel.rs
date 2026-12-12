@@ -751,7 +751,7 @@ pub fn xa_be_wasm_code_lbl_name(lbl: Val, mc: Val) -> Val {
     let nm = mc.get("lbl2name").get(lbl);
     if (!nm.is_none()) {
         nm
-    } else if (!(xa_be_wasm_fn_info(lbl, mc)).is_none()) {
+    } else if (!((xa_be_wasm_fn_info(lbl, mc)).is_none())) {
         lbl
     } else {
         None
@@ -1348,7 +1348,7 @@ pub fn xa_be_wasm_emit_clo_new(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc
         let nenv = xa_list_len(envs);
         let h = fx.get("flm").get(fname);
         let arity = (if h.is_none() { 0 } else { nth(2, h) });
-        let tnm = if ((!(xa_be_wasm_fn_info(fname, mc)).is_none()) || h.is_none()) {
+        let tnm = if ((!((xa_be_wasm_fn_info(fname, mc)).is_none())) || h.is_none()) {
             fname
         } else {
             xa_be_wasm_code_lbl_name(nth(0, h), mc)
@@ -1630,7 +1630,7 @@ pub fn xa_be_wasm_emit_load(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let off = (if pairp(tail(rest)) { nth(1, rest) } else { vec![sym("imm-i"), 0] });
     let ld_info = xa_be_wasm_fn_info("__wasm_ld64_o", mc);
     let ld8_info = xa_be_wasm_fn_info("__wasm_ld8_o", mc);
-    let chk_p = (!(xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none());
+    let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
     if ((!ld_info.is_none()) && (xa_be_wasm_mem_vt(mty) == 126) && (xa_be_wasm_mem_width(mty) == 8)) {
         let spec = if al_eq(xa_air_v_op_tag(off), sym("imm-i")) {
             xa_be_wasm_ld64_off_stub(xa_air_v_op_arg1(off))
@@ -1664,7 +1664,7 @@ pub fn xa_be_wasm_emit_load(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
             let r1 = xa_be_wasm_op(off, 126, None, fx, tail(r0), head(r0));
             cons(xa_be_wasm_set_pre(dn, sk, 126, fx, xa_obj_wasm_call(nth(0, ld8_info), head(r1))), tail(r1))
         }
-    } else if ((!(xa_be_wasm_fn_info("__wasm_ld32_o", mc)).is_none()) && (mty == "i32")) {
+    } else if ((!((xa_be_wasm_fn_info("__wasm_ld32_o", mc)).is_none())) && (mty == "i32")) {
         let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0);
         if (al_eq(xa_air_v_op_tag(off), sym("imm-i")) && (xa_air_v_op_arg1(off) == 0)) {
             cons(
@@ -1721,7 +1721,7 @@ pub fn xa_be_wasm_emit_store(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
     let st_info = xa_be_wasm_fn_info("__wasm_st64_o", mc);
     let st8_info = xa_be_wasm_fn_info("__wasm_st8_o", mc);
-    let chk_p = (!(xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none());
+    let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
     if ((!st_info.is_none()) && (xa_be_wasm_mem_vt(mty) == 126) && (xa_be_wasm_mem_width(mty) == 8)) {
         let spec = if al_eq(xa_air_v_op_tag(off), sym("imm-i")) {
             xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off))
@@ -1747,7 +1747,7 @@ pub fn xa_be_wasm_emit_store(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
             let r2 = xa_be_wasm_op(vop, 126, None, fx, tail(r1), head(r1));
             cons(xa_obj_wasm_call(nth(0, st8_info), head(r2)), tail(r2))
         }
-    } else if ((!(xa_be_wasm_fn_info("__wasm_st32_o", mc)).is_none()) && (mty == "i32")) {
+    } else if ((!((xa_be_wasm_fn_info("__wasm_st32_o", mc)).is_none())) && (mty == "i32")) {
         let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc);
         if (al_eq(xa_air_v_op_tag(off), sym("imm-i")) && (xa_air_v_op_arg1(off) == 0)) {
             let r1 = xa_be_wasm_op(vop, 126, None, fx, tail(r0), head(r0));
@@ -2029,7 +2029,7 @@ pub fn xa_be_wasm_emit_sys(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Va
     let nm = string_downcase(xa_air_v_op_arg1(head(args)).to_string());
     let dsts = xa_air_inst_dsts(ins);
     let rnm = concat("rt_wasm_sys_", nm);
-    if (al_truthy(&(xa_be_wasm_sys_routine_p(nm))) && (!(xa_be_wasm_fn_info(rnm, mc)).is_none())) {
+    if (al_truthy(&(xa_be_wasm_sys_routine_p(nm))) && (!((xa_be_wasm_fn_info(rnm, mc)).is_none()))) {
         let info = xa_be_wasm_fn_info(rnm, mc);
         let np = xa_list_len(nth(1, info));
         let cargs = xa_be_wasm_take_pad(tail(args), np, None);

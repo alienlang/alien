@@ -3889,10 +3889,32 @@ xa_air_opt_r496_selftest() ->
             end;
         false -> nil
     end,
+    Pst = al_put(al_put(al_put(al_put(#{}, "v0", al_cons(f64, "p0")), "v1", al_cons(f64, "p1")), "v2", al_cons(f64, "p0")), "v3", [f64]),
+    Pl2 = [al_cons(0, "a"), al_cons(1, "b")],
+    Pl1 = [al_cons(0, "a")],
+    PtwProvOk = case al_truthy(xa_air_ptw_call_args_ok_p(Pl2, [[var, "v0"], [var, "v1"]], Pst, f64)) of
+        true ->
+            case (not al_truthy(xa_air_ptw_call_args_ok_p(Pl2, [[var, "v0"], [var, "v2"]], Pst, f64))) of
+                true ->
+                    case (not al_truthy(xa_air_ptw_call_args_ok_p(Pl2, [[var, "v0"], [var, "v3"]], Pst, f64))) of
+                        true ->
+                            case al_truthy(xa_air_ptw_call_args_ok_p(Pl1, [[var, "v3"]], Pst, f64)) of
+                                true ->
+                                    ((xa_air_ptw_meet_val(al_cons(f64, "p0"), al_cons(f64, "p1")) =:= [f64]) andalso
+                                        (xa_air_ptw_meet_val(al_cons(f64, "p0"), al_cons(f64, "p0")) =:= al_cons(f64, "p0")));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     (xa_air_opt_licm_st_fails(
     [
         xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-        xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst")
+        xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst"),
+        xa_air_opt_licm_st_check(PtwProvOk, "ptw-provenance-alias-guard")
     ],
     nil
 ) ++ xa_air_opt_l_c3_selftest()).

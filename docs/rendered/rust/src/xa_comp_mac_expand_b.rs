@@ -1656,7 +1656,7 @@ fn xa_fev_collect_hnames(helpers: Val, harity: Val) -> Val {
                 xa_fev_collect_hnames(tail(helpers), xa_umac_fev_add_tdecl(hhd, hf, harity))
             } else if ((xa_fev_plen(hf, 0) >= 4) &&
                 symbolp(nth(1, hf)) &&
-                (!(nth(1, hf)).is_none()) &&
+                (!((nth(1, hf)).is_none())) &&
                 ((hhd == "def") || (hhd == "defun") || (hhd == "def-") || (hhd == "defun-local"))) {
                 let hnm = string_downcase((nth(1, hf)).to_string());
                 let np = xa_fev_plen(nth(2, hf), 0);
@@ -1718,9 +1718,9 @@ fn xa_fev_index_helpers(helpers: Val, harity: Val, fn_map: Val, typed_p: Val) ->
                 rty.is_none() ||
                 al_truthy(&(nth(2, sig))) ||
                 al_truthy(&(xa_fev_has_veclit_p(body))) ||
-                (!(nth(0, cs)).is_none()) ||
-                (!(nth(1, cs)).is_none()) ||
-                (!(nth(2, cs)).is_none()) ||
+                (!((nth(0, cs)).is_none())) ||
+                (!((nth(1, cs)).is_none())) ||
+                (!((nth(2, cs)).is_none())) ||
                 body.is_none()) {
                 None
             } else {
@@ -2527,7 +2527,7 @@ fn xa_fev_infer_rtys(fm: Val, n: Val) -> Val {
 /// Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 /// helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 pub fn xa_fev_build_env(ready: Val, helpers: Val, forms: Val) -> Val {
-    if (!(xa_prep_shadow_names(forms, None)).is_none()) {
+    if (!((xa_prep_shadow_names(forms, None)).is_none())) {
         None
     } else {
         let hset = xa_fev_collect_hnames(helpers, HashMap::new());
@@ -2719,7 +2719,7 @@ fn xa_fev_case_match(k: Val, v: Val, fuel: Val) -> Val {
         if m.is_none() {
             None
         } else {
-            vec![true, (!(nth(1, m)).is_none()), nth(2, m)]
+            vec![true, (!((nth(1, m)).is_none())), nth(2, m)]
         }
     } else {
         xa_fev_safe_equal(vec![cons(k, v)], fuel)

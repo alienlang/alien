@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1370,11 +1370,35 @@ def xa_air_ptw_pick_params(params, idx, limit, acc):
         else:
             return xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), limit, acc)
 
+# Extract kind symbol and object-provenance root from a PTW state entry `(kind . root)` (or nil).
+def xa_air_ptw_vk(v):
+    if pairp(v):
+        return head(v)
+    else:
+        return v
+
+def xa_air_ptw_vroot(v):
+    if pairp(v):
+        return tail(v)
+    else:
+        return None
+
+# Lattice meet of two PTW entries `(kind . root)`: keeps kind when equal, and keeps root only when equal & non-nil.
+def xa_air_ptw_meet_val(v1, v2):
+    k1 = xa_air_ptw_vk(v1)
+    k2 = xa_air_ptw_vk(v2)
+    if ((k1 is None) or (not al_eq(k1, k2))):
+        return None
+    else:
+        r1 = xa_air_ptw_vroot(v1)
+        r2 = xa_air_ptw_vroot(v2)
+        return cons(k1, (r1 if ((not (r1 is None)) and al_equal(r1, r2)) else None))
+
 def xa_air_ptw_seed_est(plist, sk, acc):
     if (plist is None):
         return acc
     else:
-        return xa_air_ptw_seed_est(tail(plist), sk, map_put(acc, tail(head(plist)), sk))
+        return xa_air_ptw_seed_est(tail(plist), sk, map_put(acc, tail(head(plist)), cons(sk, tail(head(plist)))))
 
 # local
 def xa_air_ptw_local_xfer(insts, i, n, st):
@@ -1393,9 +1417,10 @@ def xa_air_ptw_local_xfer(insts, i, n, st):
         elif (al_equal(op, "call.rt") and al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))):
             fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
             v = (xa_air_pwf_var(nth(1, args)) if (pairp(args) and pairp(tail(args))) else None)
+            ve = (None if (v is None) else st.get(v))
             st1 = (
-                map_put(st, dst, fk)
-                if ((not (v is None)) and al_eq(st.get(v), fk) and (not (dst is None)))
+                map_put(st, dst, ve)
+                if ((not (v is None)) and al_eq(xa_air_ptw_vk(ve), fk) and (not (dst is None)))
                 else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
             )
             return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
@@ -1449,26 +1474,55 @@ def xa_air_ptw_wrap_checks(plist, k, bid, wvs, sub, fbref, acc):
         v_vb = ("ptw_vb" + ks)
         v_t = ("ptw_t" + ks)
         v_tc = ("ptw_tc" + ks)
+        v_dx = ("ptw_dx" + ks)
+        v_ds = ("ptw_ds" + ks)
+        v_td = ("ptw_td" + ks)
         v_h = ("ptw_h" + ks)
         v_st = ("ptw_st" + ks)
         v_hc = ("ptw_hc" + ks)
         v_ob = ("ptw_ob" + ks)
         v_ow = ("ptw_ow" + ks)
         v_oc = ("ptw_oc" + ks)
+        tg_base = [
+            xa_air_mk_inst([[v_vb, "i64"]], "l.val.bits", [vp], None, None, None),
+            xa_air_mk_inst([[v_t, "i64"]], "l.and", [[sym("var"), v_vb], [sym("imm-i"), 7]], None, None, None),
+            xa_air_mk_inst([[v_tc, "b1"]], "l.eq", [[sym("var"), v_t], [sym("imm-i"), 5]], None, None, None)
+        ]
+        tg_ins = (
+            tg_base
+            if al_num_eq(k, 0)
+            else append(
+                tg_base,
+                [
+                    xa_air_mk_inst(
+                        [[v_dx, "i64"]],
+                        "l.xor",
+                        [[sym("var"), v_vb], [sym("var"), "ptw_vb"]],
+                        None,
+                        None,
+                        None
+                    ),
+                    xa_air_mk_inst(
+                        [[v_ds, "i64"]],
+                        "l.select",
+                        [[sym("var"), v_tc], [sym("var"), v_dx], [sym("imm-i"), 0]],
+                        None,
+                        None,
+                        None
+                    ),
+                    xa_air_mk_inst([[v_td, "b1"]], "l.ne", [[sym("var"), v_ds], [sym("imm-i"), 0]], None, None, None)
+                ]
+            )
+        )
+        tg_c = (v_tc if al_num_eq(k, 0) else v_td)
         b_tg = xa_air_mk_blk(
             bid,
             ("ptw_tg" + ks),
             None,
-            xa_air_list_to_vec(
-                [
-                    xa_air_mk_inst([[v_vb, "i64"]], "l.val.bits", [vp], None, None, None),
-                    xa_air_mk_inst([[v_t, "i64"]], "l.and", [[sym("var"), v_vb], [sym("imm-i"), 7]], None, None, None),
-                    xa_air_mk_inst([[v_tc, "b1"]], "l.eq", [[sym("var"), v_t], [sym("imm-i"), 5]], None, None, None)
-                ]
-            ),
+            xa_air_list_to_vec(tg_ins),
             xa_air_mk_term(
                 "br",
-                [[sym("var"), v_tc], [sym("blk-ref"), ("ptw_hd" + ks), None], fbref],
+                [[sym("var"), tg_c], [sym("blk-ref"), ("ptw_hd" + ks), None], fbref],
                 None,
                 None
             ),
@@ -1925,7 +1979,7 @@ def xa_air_brs_rewrite_blks(blocks, i: int, nb: int, bmap, uses_m, k: int, taken
         else:
             extra = xa_append_fast(nth(1, r1), xa_append_fast(nth(1, r2), nth(0, m)))
             ninsts = xa_air_brs_append_insts(xa_air_blk_insts(blk), extra)
-            nterm = xa_air_opt_loop_jump([sym("blk-ref"), nth(0, r1), nth(1, m)])
+            nterm = xa_air_mk_term("jump", [[sym("blk-ref"), nth(0, r1), nth(1, m)]], xa_air_term_src(term), None)
             nblk = xa_air_mk_blk(xa_air_blk_id(blk), bnm, xa_air_blk_params(blk), ninsts, nterm, xa_air_blk_attrs(blk))
             return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, uses_m, nth(2, m), nth(3, m), cons(nblk, acc), True)
 

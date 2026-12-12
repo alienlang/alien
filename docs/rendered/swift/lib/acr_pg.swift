@@ -1083,7 +1083,7 @@ enum AcrPg {
         let sev = (sevS == nil ? findErrField(fields, 86) : sevS)
         let sqlstate = findErrField(fields, 67)
         let msg = findErrField(fields, 77)
-        return (sev == nil ? "ERROR" : sev) + (sqlstate == nil ? "" : " [" + sqlstate + "]") + ": " + (msg == nil ? "unknown Postgres error" : msg)
+        return ((sev == nil ? "ERROR" : sev)) + ((sqlstate == nil ? "" : " [" + sqlstate + "]")) + ": " + ((msg == nil ? "unknown Postgres error" : msg))
     }
 
     /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).

@@ -118,7 +118,7 @@ private func xaeT15AddCnsTrait(_ tp: String, _ tr: String, _ cns: Any?) -> Any? 
     if !pairp(cns) {
         return [[tp, tr]]
     } else if cns.0.0 == tp {
-        if xaeEffMemberP(tr, cns.0.1) != nil {
+        if (xaeEffMemberP(tr, cns.0.1)) != nil {
             return cns
         } else {
             return ((tp, (tr, cns.0.1)), cns.1)
@@ -247,7 +247,7 @@ private func xaeT15ChkRecDepth(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ dep
                 let rec = xaeT15ParseRecord(et)
                 return xaeT15ChkRecFieldsDepth(rec[1], smap, tpset, depth + 1)
             }
-        } else if xaeT12RefineP(et, smap, tpset) != nil {
+        } else if (xaeT12RefineP(et, smap, tpset)) != nil {
             return xaeT15ChkRecDepth(et.0, smap, tpset, depth)
         } else if xaeT12QuoteTypeP(et) != nil {
             return true
@@ -318,7 +318,7 @@ func xaeT15ValidateRecord(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: 
         let rec = xaeT15ParseRecord(texpr)
         let fields = rec[1]
         let rvar = rec[2]
-        if (rvar != nil && !(xaeLrTpP(tpset, rvar) != nil)) {
+        if (rvar != nil && !((xaeLrTpP(tpset, rvar)) != nil)) {
             return xaeRaise("Type error: row variable " + rvar + " is not declared in the header")
         } else {
             return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth)
@@ -430,27 +430,27 @@ private func xaeT15PtToSexp(_ pt: Any?) -> Any? {
         return ["?", xaeT15PtToSexp(pt.1)]
     } else if pairp(pt) {
         return ["struct", pt.0]
-    } else if xaeStrPfxP(pt, "rec:") != nil {
+    } else if (xaeStrPfxP(pt, "rec:")) != nil {
         return (parseLisp(sub(pt, 4, Int64(pt.count)))).0
-    } else if xaeStrPfxP(pt, "sym:") != nil {
+    } else if (xaeStrPfxP(pt, "sym:")) != nil {
         return ["quote", sym(sub(pt, 4, Int64(pt.count)))]
-    } else if xaeStrPfxP(pt, "tup:") != nil {
+    } else if (xaeStrPfxP(pt, "tup:")) != nil {
         return ("tuple", xaeT15RepeatAny(xaeParseUintLoop(pt, 4, Int64(pt.count), 0), nil))
-    } else if xaeStrPfxP(pt, "vecn:") != nil {
+    } else if (xaeStrPfxP(pt, "vecn:")) != nil {
         return ["vec", "any", xaeParseUintLoop(pt, 5, Int64(pt.count), 0)]
-    } else if xaeStrPfxP(pt, "f64vn:") != nil {
+    } else if (xaeStrPfxP(pt, "f64vn:")) != nil {
         return ["f64-vec", xaeParseUintLoop(pt, 6, Int64(pt.count), 0)]
-    } else if xaeStrPfxP(pt, "i64vn:") != nil {
+    } else if (xaeStrPfxP(pt, "i64vn:")) != nil {
         return ["i64-vec", xaeParseUintLoop(pt, 6, Int64(pt.count), 0)]
-    } else if xaeStrPfxP(pt, "f32vn:") != nil {
+    } else if (xaeStrPfxP(pt, "f32vn:")) != nil {
         return ["f32-vec", xaeParseUintLoop(pt, 6, Int64(pt.count), 0)]
-    } else if xaeStrPfxP(pt, "i32vn:") != nil {
+    } else if (xaeStrPfxP(pt, "i32vn:")) != nil {
         return ["i32-vec", xaeParseUintLoop(pt, 6, Int64(pt.count), 0)]
-    } else if xaeStrPfxP(pt, "u8vn:") != nil {
+    } else if (xaeStrPfxP(pt, "u8vn:")) != nil {
         return ["u8-vec", xaeParseUintLoop(pt, 5, Int64(pt.count), 0)]
     } else if xaeT12LenvarPtP(pt) != nil {
         return xaeT21LenvarToSexp(pt)
-    } else if xaeStrPfxP(pt, "opt:") != nil {
+    } else if (xaeStrPfxP(pt, "opt:")) != nil {
         let inn = xaeOptInnerPt(pt)
         return ["?", xaeT15PtToSexp(inn)]
     } else if stringp(pt) {
@@ -516,7 +516,7 @@ private func xaeT15RecFieldsOkP(_ fields: Any?, _ v: Any?, _ smap: Any?, _ nreq:
             return (nil, 0, 0)
         } else if !(present != nil) {
             return xaeT15RecFieldsOkP(fields.1, v, smap, nreq, nopt)
-        } else if !(xaeTypeOkP(fpt, v[ksym], smap) != nil) {
+        } else if !((xaeTypeOkP(fpt, v[ksym], smap)) != nil) {
             return (nil, 0, 0)
         } else if optp != nil {
             return xaeT15RecFieldsOkP(fields.1, v, smap, nreq, nopt + 1)
@@ -774,7 +774,7 @@ func xaeT15ImplNeedsMpP(_ args: Any?, _ smap: Any?) -> Bool {
     if !(pairp(args) && xaeProperListP(args) != nil) {
         return nil
     } else {
-        let isp = (xaeT15ImplParFormP(args) && !(xaeImplPlainHdrP(args.0, smap) != nil))
+        let isp = (xaeT15ImplParFormP(args) && !((xaeImplPlainHdrP(args.0, smap)) != nil))
         let hdr = (isp != nil ? cadr(args) : args.0)
         let body = (isp != nil ? cddr(args) : args.1)
         let tname = ((pairp(hdr) && symbolp(hdr.0) && hdr.0 != nil) ? stringDowncase(String(hdr.0)) : "")
@@ -868,7 +868,7 @@ func xaeT15AssocProjShapeP(_ s: String, _ args: Any?, _ smap: Any?, _ tpset: Any
     let arec = xaeT15LookupAssoc(s, smap)
     return (arec != nil &&
         xaeProperListLenLoop(args, 0) == arec[1] &&
-        xaeTypeExprListP(args, smap, tpset) != nil)
+        (xaeTypeExprListP(args, smap, tpset)) != nil)
 }
 
 /// Parses N >= 1 trait type parameters, rejecting duplicates, keywords, `!`-effects, builtins, and slashes.
@@ -973,7 +973,7 @@ private func xaeT15ParseSupers(_ es: Any?, _ tname: String, _ tps: Any?, _ smap:
                         tps,
                         smap,
                         seen.merging([skey: true]) { _, new in new },
-                        (xaeEffMemberP(sn, nacc) != nil ? nacc : (sn, nacc)),
+                        ((xaeEffMemberP(sn, nacc)) != nil ? nacc : (sn, nacc)),
                         ((sn, idxs), macc)
                     )
                 }
@@ -1009,7 +1009,7 @@ private func xaeT15ParseAssocs(_ aes: Any?, _ tname: String, _ tps: Any?, _ tpse
             let bnds = xaeT15ParseAssocBounds(cddr(a), anm, tname, smap, nil)
             if (xaeSymBangP(cadr(a)) != nil || xaeT15KwSymP(base) || !(xaeQualNameOkP(anm) != nil)) {
                 return xaeRaise("Trait error: invalid associated type name " + anm + " in trait " + tname)
-            } else if !(xaeT15rAssocClash(anm, tname, tpset, smap, seen) != nil) {
+            } else if !((xaeT15rAssocClash(anm, tname, tpset, smap, seen)) != nil) {
                 return nil
             } else {
                 return xaeT15ParseAssocs(
@@ -1343,7 +1343,7 @@ private func xaeT15SplitImplItems(_ items: Any?, _ bacc: Any?, _ dacc: Any?) -> 
 private func xaeT15HasUniqBangP(_ texpr: Any?) -> Bool {
     if symbolp(texpr) {
         return (xaeSymBangP(texpr) != nil &&
-            !(xaeCapNameValidP(sub(stringDowncase(String(texpr)), 1, Int64(String(texpr).count))) != nil) &&
+            !((xaeCapNameValidP(sub(stringDowncase(String(texpr)), 1, Int64(String(texpr).count)))) != nil) &&
             !(stringDowncase(String(texpr)) == "!pure"))
     } else if (pairp(texpr) && symbolp(texpr.0) && texpr.0 != nil) {
         let hs = stringDowncase(String(texpr.0))
@@ -1385,7 +1385,7 @@ private func xaeT15ChkAssocNoRefine(_ texpr: Any?, _ anm: String, _ smap: Any?, 
         } else {
             return true
         }
-    } else if xaeT12RefineP(texpr, smap, tpset) != nil {
+    } else if (xaeT12RefineP(texpr, smap, tpset)) != nil {
         return xaeRaise("Type error: associated type " + anm + " cannot be bound to a refined type; bind its base type")
     } else if pairp(texpr) {
         xaeT15ChkAssocNoRefine(texpr.0, anm, smap, tpset)
@@ -1414,7 +1414,7 @@ private func xaeT15ParseImplAssocs(_ bs: Any?, _ trec: Any?, _ tname: String, _ 
                 return xaeRaise("Impl error: trait " + tname + " has no associated type " + anm)
             } else if (acc.index(forKey: anm) != nil) {
                 return xaeRaise("Impl error: duplicate binding for associated type " + anm + " in impl " + tname)
-            } else if (xaeT15rChkBinding(ty, ty, smap) != nil && xaeT15HasUniqBangP(ty)) {
+            } else if ((xaeT15rChkBinding(ty, ty, smap)) != nil && xaeT15HasUniqBangP(ty)) {
                 return xaeRaise("Type error: associated type " + anm + " cannot be bound to a unique type")
             } else {
                 xaeValidateTypeExpr(ty, smap, tpset, [:], nil, nil)
@@ -1471,7 +1471,7 @@ private func xaeT15ChkConcTargets(_ ts: Any?, _ tname: String, _ smap: Any?, _ a
             return xaeRaise("Impl error: invalid target type " + xaeFormatSexp(t0) + " for trait " + tname)
         } else {
             let ty = stringDowncase(String(t0))
-            if !(xaeImplTargetOkP(ty, smap) != nil) {
+            if !((xaeImplTargetOkP(ty, smap)) != nil) {
                 return xaeRaise("Impl error: invalid target type " + ty + " for trait " + tname)
             } else {
                 return xaeT15ChkConcTargets(ts.1, tname, smap, (ty, acc))
@@ -1492,7 +1492,7 @@ private func xaeT15ParsePatPos(_ p: Any?, _ tpset: Any?, _ tname: String, _ smap
             }
         } else if xaeT15RecordFormP(xaeExpandType(p, smap, [:], [:], [:])) {
             return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
-        } else if xaeImplTargetOkP(low, smap) != nil {
+        } else if (xaeImplTargetOkP(low, smap)) != nil {
             return (["conc", low], seen, true)
         } else {
             return xaeRaise("Impl error: invalid target type " + low + " for trait " + tname)
@@ -1809,7 +1809,7 @@ private func xaeT15FillDefaults(_ ms: Any?, _ tname: String, _ key: String, _ su
 /// Evaluates a Wave-T15 concrete or parameterized N-ary / associated-type `(impl ...)` declaration.
 func xaeT15EvalImpl(_ args: Any?, _ genv: Any?) -> Any? {
     let smap = xaeGenvStructs(genv)
-    let isp = (xaeT15ImplParFormP(args) && !(xaeImplPlainHdrP(args.0, smap) != nil))
+    let isp = (xaeT15ImplParFormP(args) && !((xaeImplPlainHdrP(args.0, smap)) != nil))
     let hdr = (isp != nil ? cadr(args) : args.0)
     let items = (isp != nil ? cddr(args) : args.1)
     if !(pairp(hdr) && xaeProperListP(hdr) != nil && symbolp(hdr.0) && hdr.0 != nil) {
@@ -1922,7 +1922,7 @@ private func xaeT15RtBindArgs(_ ps: Any?, _ args: Any?, _ tps: Any?, _ smap: Any
     } else {
         let pty = cadr(ps.0)
         let v = args.0
-        if (symbolp(pty) && pty != nil && xaeEffMemberP(stringDowncase(String(pty)), tps) != nil) {
+        if (symbolp(pty) && pty != nil && (xaeEffMemberP(stringDowncase(String(pty)), tps)) != nil) {
             return xaeT15RtBindArgs(
                 ps.1,
                 args.1,
@@ -2176,7 +2176,7 @@ private func xaeT15CollectLoop(_ forms: Any?, _ smap: Any?, _ traits: Any?, _ im
             )
         } else if (h == "data" && pairp(f.1)) {
             return xaeT15CollectLoop(forms.1, xaeT15RegDataForm(f, smap), traits, impls, methods, fsigs)
-        } else if (xaeImplDefHeadP((pairp(f) ? f.0 : nil)) != nil && pairp(f.1) && pairp(cddr(f))) {
+        } else if ((xaeImplDefHeadP((pairp(f) ? f.0 : nil))) != nil && pairp(f.1) && pairp(cddr(f))) {
             let hinfo = xaeParseFnHdr(cadr(f))
             let fnm = stringDowncase(String(hinfo[0]))
             let ptys = xaeT15ParamTys(nth(2, f), nil)
@@ -2394,7 +2394,7 @@ private func xaeT15StaticTy(_ texpr: Any?, _ smap: Any?, _ tpset: Any?) -> Any? 
             return ["rec", r[0], fmap, r[2], true]
         } else if (pairp(et) && symbolp(et.0) && et.0 != nil) {
             let hs = xaeUnbangTypeStr(et.0)
-            if xaeT12RefineP(et, smap, tpset) != nil {
+            if (xaeT12RefineP(et, smap, tpset)) != nil {
                 return xaeT15StaticTy(et.0, smap, tpset)
             } else if (hs == "map" && xaeProperListLenLoop(et.1, 0) == 2) {
                 return ["map", xaeT15StaticTy(cadr(et), smap, tpset), xaeT15StaticTy(nth(2, et), smap, tpset)]
@@ -2881,7 +2881,7 @@ private func xaeT15RecExprTy(_ e: Any?, _ env: Any?, _ want: Any?, _ ctx: Any?) 
             xaeT15RecTyP(want[2]) &&
             xaeT15BuiltinHeadP(h, env, ctx)) {
             return xaeT15RecContLit(args, env, want, ctx)
-        } else if xaeT15rStaticHookP(h, env, ctx) != nil {
+        } else if (xaeT15rStaticHookP(h, env, ctx)) != nil {
             return xaeT15rStaticHook(h, args, env, ctx)
         } else {
             return xaeT15RecAuditCall(h, args, env, ctx)
@@ -4026,7 +4026,7 @@ private func xaeT15GuardParamSpecs(_ ps: Any?, _ b2: Any?, _ tpset: Any?, _ ctx:
         let rawT = ((pairp(p) && pairp(p.1)) ? cadr(p) : nil)
         let subT = (rawT == nil ? nil : xaeT15SubstAndProj(rawT, b2, ctx, 0))
         let smap = ctx[0]
-        let okT = (subT != nil && !(xaeT15HasOpenTyP(subT, tpset, smap) != nil))
+        let okT = (subT != nil && !((xaeT15HasOpenTyP(subT, tpset, smap)) != nil))
         let spec = (okT != nil ? [nm, xaeT15StripBangTy(subT)] : nm)
         return xaeT15GuardParamSpecs(ps.1, b2, tpset, ctx, fresh, idx + 1, (spec, acc), (nm, nacc))
     }
@@ -4034,7 +4034,7 @@ private func xaeT15GuardParamSpecs(_ ps: Any?, _ b2: Any?, _ tpset: Any?, _ ctx:
 
 /// Builds a typed `(funcall (lambda <gsps> [-> <gret>] <body...>) <sargs...>)` enforcing specialized runtime guards.
 private func xaeT15MakeGuardCall(_ gsps: Any?, _ hasRet: Any?, _ retSub: Any?, _ bodyForms: Any?, _ sargs: Any?, _ tpset: Any?, _ smap: Any?) -> Any? {
-    let okR = (hasRet != nil && retSub != nil && !(xaeT15HasOpenTyP(retSub, tpset, smap) != nil))
+    let okR = (hasRet != nil && retSub != nil && !((xaeT15HasOpenTyP(retSub, tpset, smap)) != nil))
     let lamTail = (okR != nil ? ("->", (xaeT15StripBangTy(retSub), bodyForms)) : bodyForms)
     return ("funcall", (("lambda", (gsps, lamTail)), sargs))
 }
@@ -4078,8 +4078,8 @@ private func xaeT15StampWhereCall(_ h: String, _ sig: Any?, _ args: Any?, _ env:
                 let hasCap = (pairp(after1) && pairp(after1.1) && xaeTraitCapFormP(after1.0) != nil)
                 let rem = (hasCap != nil ? after1.1 : after1)
                 let needG = (!xaeT15HasRestP(ps) &&
-                    (xaeT15ListNeedsGuardP(ptys, tpset, smap) != nil ||
-                        (hasRet != nil && xaeT15NeedsGuardTyP(rawRet, tpset, smap) != nil)))
+                    ((xaeT15ListNeedsGuardP(ptys, tpset, smap)) != nil ||
+                        (hasRet != nil && (xaeT15NeedsGuardTyP(rawRet, tpset, smap)) != nil)))
                 let (rawCtrs, body) = xaeT15SplitRawContracts(rem, nil)
                 if (xaeT15BodyHasMpCallP(body, ctx) && !(xaeT15BodyCallsFnP(body, h))) {
                     let (sps, _pns) = xaeT15GuardParamSpecs(ps, b2, tpset, ctx, nil, 0, nil, nil)

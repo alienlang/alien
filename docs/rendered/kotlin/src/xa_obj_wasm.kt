@@ -479,7 +479,7 @@ fun xaObjWasmEncGlobals(gs: Any?, acc: Any?): Any? {
         val g = gs.first
         return xaObjWasmEncGlobals(
             gs.second,
-            Pair(11L, xaObjWasmBs(nth(2L, g), Pair(if (nth(1L, g) != null) 1L else 0L, Pair(nth(0L, g), acc))))
+            Pair(11L, xaObjWasmBs(nth(2L, g), Pair(if ((nth(1L, g)) != null) 1L else 0L, Pair(nth(0L, g), acc))))
         )
     }
 }
@@ -1565,7 +1565,7 @@ fun xaObjWasmPpBodyRw(body: Any?, np: Any?, locals: Any?, rv: Any?, trapFn: Any?
             ntbr == 0L -> {
                 0L
             }
-            xaObjWasmPpNoreturnP(nth(3L, sc)) != null -> {
+            (xaObjWasmPpNoreturnP(nth(3L, sc))) != null -> {
                 1L
             }
             else -> {
@@ -1928,7 +1928,7 @@ fun xaObjWasmPpHotMerge(a: Any?, b: Any?, acc: Any?): Any? {
         b == null -> {
             return xaObjWasmPpRevcat(a, acc)
         }
-        xaObjWasmPpHotLt(a.first, b.first) != null -> {
+        (xaObjWasmPpHotLt(a.first, b.first)) != null -> {
             return xaObjWasmPpHotMerge(a.second, b, Pair(a.first, acc))
         }
         else -> {

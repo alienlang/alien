@@ -3,7 +3,7 @@
 
 /// True when a binary object payload is a Wave-T18 `XAO8` object (magic plus the 100-byte header).
 func xalT18cXao8P(_ raw: String) -> Bool {
-    return (Int64(raw.count) >= 100 && stringEqAt(raw, 0, "XAO8") != nil)
+    return (Int64(raw.count) >= 100 && (stringEqAt(raw, 0, "XAO8")) != nil)
 }
 
 /// XAO8 wire section names in header order: the 20 XAO7 sections, then the borrow-mask sections.
@@ -339,9 +339,9 @@ func xalStT18cObjChecks() -> Any {
         return rd1
     } else if stringp(rd2) {
         return rd2
-    } else if !(stringEqAt(rc[1], 0, "XAO8") != nil) {
+    } else if !((stringEqAt(rc[1], 0, "XAO8")) != nil) {
         return "Self-test failed: t18c borrowing object not encoded as XAO8"
-    } else if !(stringEqAt(rn[1], 0, "XAO7") != nil) {
+    } else if !((stringEqAt(rn[1], 0, "XAO7")) != nil) {
         return "Self-test failed: t18c borrow-free object not encoded as XAO7"
     } else if !(xalT18cObjBexp(rn[0]) == "" && xalT18cObjBchk(rn[0]) == "") {
         return "Self-test failed: t18c XAO7 object did not decode with empty borrow slots"
@@ -349,13 +349,13 @@ func xalStT18cObjChecks() -> Any {
         return "Self-test failed: t18c XAO8 bexp slot lost"
     } else if stringFind(xalSerializeXao1(rk[0]), "UNIQ_BORROW_CHECKED rd 1\n", 0) < 0 {
         return "Self-test failed: t18c UNIQ_BORROW_CHECKED missing from XAO1 serialization"
-    } else if xalVerifyBorrowLinks(xalIdxList([rc[0], rk[0]], 0, nil)) != nil {
+    } else if (xalVerifyBorrowLinks(xalIdxList([rc[0], rk[0]], 0, nil))) != nil {
         return "Self-test failed: t18c valid borrow link rejected"
     } else if !(xalVerifyBorrowLinks(xalIdxList([rn[0], rk[0]], 0, nil)) == "Link error: cross-unit &borrow contract mismatch for rd") {
         return "Self-test failed: t18c stale callee borrow mask not rejected (no unit exports any mask)"
     } else if (xalCheckDupSyms(xalIdxList([rd1[0], rd2[0]], 0, nil))) == nil {
         return "Self-test failed: t18c COMDAT duplicates with different borrow masks were folded"
-    } else if xalCheckDupSyms(xalIdxList([rd1[0], rd1[0]], 0, nil)) != nil {
+    } else if (xalCheckDupSyms(xalIdxList([rd1[0], rd1[0]], 0, nil))) != nil {
         return "Self-test failed: t18c identical COMDAT borrow masks rejected"
     } else {
         return nil
@@ -423,7 +423,7 @@ func xalStT18cBorrowChecks() -> Any {
 /// the caller instantiates itself, links; a borrow escape and a sibling update of a lent variable are rejected.
 // !caps: (!io !fs !exec !actors !try)
 func xalStT18cXif(_ comp: String) -> Any? {
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit &borrow lend",
             [
@@ -432,8 +432,8 @@ func xalStT18cXif(_ comp: String) -> Any? {
             ],
             "49",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow sibling update",
             [
@@ -442,8 +442,8 @@ func xalStT18cXif(_ comp: String) -> Any? {
             ],
             "cannot consume borrowed unique variable v in sibling argument",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow constrained generic",
             [
@@ -452,14 +452,14 @@ func xalStT18cXif(_ comp: String) -> Any? {
             ],
             "47",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow escape",
             ["(def keep ((v (&vec i64))) -> (vec i64) v)", "(def main () -> i64 (len (keep (vec 1))))"],
             "Borrow error: borrowed parameter v of keep cannot be returned",
             true
-        ) != nil)
+        )) != nil)
 }
 
 /// True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21.
@@ -585,14 +585,14 @@ func xalT18TraitEffP(_ slot: Any?) -> Bool {
         xalT18EffKwP(nth(0, slot)) &&
         pairp(nth(1, slot)) &&
         xalT18EffVarsP(nth(1, slot)) &&
-        xalT15DistinctP(nth(1, slot), [:]) != nil &&
+        (xalT15DistinctP(nth(1, slot), [:])) != nil &&
         xalT18VariancesP(nth(2, slot)) &&
         xalListLen(nth(1, slot)) == xalListLen(nth(2, slot)))
 }
 
 /// True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
 func xalT18MethodEffOkP(_ e: Any?, _ eparams: XalStrlist) -> Bool {
-    return (stringp(e) && (e == "!pure" || xalT18CapStrP(e) || xalT15MemberP(e, eparams) != nil))
+    return (stringp(e) && (e == "!pure" || xalT18CapStrP(e) || (xalT15MemberP(e, eparams)) != nil))
 }
 
 /// Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
@@ -630,7 +630,7 @@ func xalT18EffNormListP(_ xs: Any?, _ eparams: XalStrlist, _ prev: String?) -> B
     } else {
         let s = xs.0
         return (stringp(s) &&
-            (xalT18CapStrP(s) || xalT15MemberP(s, eparams) != nil) &&
+            (xalT18CapStrP(s) || (xalT15MemberP(s, eparams)) != nil) &&
             (prev == nil || xalT18StrLtP(prev, s)) &&
             xalT18EffNormListP(xs.1, eparams, s))
     }
@@ -667,13 +667,13 @@ func xalT18CollectDet(_ e: Any?, _ eparams: XalStrlist, _ det: XalStrset) -> Xal
     if e == nil {
         return det
     } else if stringp(e) {
-        if xalT15MemberP(e, eparams) != nil {
+        if (xalT15MemberP(e, eparams)) != nil {
             return det.merging([e: true]) { _, new in new }
         } else {
             return det
         }
     } else if pairp(e) {
-        let d1 = ((stringp(e.0) && xalT15MemberP(e.0, eparams) != nil) ? det.merging([e.0: true]) { _, new in new } : det)
+        let d1 = ((stringp(e.0) && (xalT15MemberP(e.0, eparams)) != nil) ? det.merging([e.0: true]) { _, new in new } : det)
         return xalT18CollectDet(e.1, eparams, d1)
     } else {
         return det
@@ -704,7 +704,7 @@ func xalT18ConsArgsP(_ args: Any?, _ ivars: XalStrlist, _ eparams: XalStrlist, _
     } else if !pairp(args) {
         return nil
     } else if (stringp(args.0) && Int64(args.0.count) > 0 && !(args.0[0] == 33)) {
-        if (args.0 == stringDowncase(args.0) && (xalT15MemberP(args.0, ivars) != nil || args.0[0] == 40)) {
+        if (args.0 == stringDowncase(args.0) && ((xalT15MemberP(args.0, ivars)) != nil || args.0[0] == 40)) {
             return xalT18ConsArgsP(args.1, ivars, eparams, ntys + 1, det)
         } else {
             return nil
@@ -755,7 +755,7 @@ func xalT18ImplEffP(_ slot: Any?, _ ivars: XalStrlist) -> Bool {
         xalListLen(slot) == 4 &&
         xalT18EffKwP(nth(0, slot)) &&
         xalT18EffVarsP(nth(1, slot)) &&
-        xalT15DistinctP(nth(1, slot), [:]) != nil &&
+        (xalT15DistinctP(nth(1, slot), [:])) != nil &&
         (pairp(nth(1, slot)) || pairp(nth(2, slot))) &&
         xalT18EffArgsP(nth(2, slot), nth(1, slot)) &&
         ({
@@ -793,7 +793,7 @@ func xalT18MetasNeedMarkerP(_ ms: XalStrlist) -> Bool {
 
 /// Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
 func xalT18IfaceMetaOkP(_ metas: XalStrlist) -> Bool {
-    if xalT15MemberP("(__xa_xif_feat \"t18\")", metas) != nil {
+    if (xalT15MemberP("(__xa_xif_feat \"t18\")", metas)) != nil {
         return true
     } else {
         return !xalT18MetasNeedMarkerP(metas)
@@ -914,7 +914,7 @@ func xalT18DynAssocP(_ x: Any?) -> Bool {
         (nth(0, x)) != nil &&
         String(nth(0, x)) == "=" &&
         pairp(nth(1, x)) &&
-        xalXifProperListP(nth(1, x)) != nil &&
+        (xalXifProperListP(nth(1, x))) != nil &&
         xalListLen(nth(1, x)) == 1 &&
         xalT18TraitSymP((nth(1, x)).0) &&
         (nth(2, x)) != nil)
@@ -1008,8 +1008,8 @@ func xalT18StMeta() -> String? {
         "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"z\" (\"!e\")))))",
         "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))"
     ]
-    if !(xalXifValidMetaP("(__xa_xif_feat \"t15\")") != nil &&
-        xalXifValidMetaP("(__xa_xif_feat \"t18\")") != nil &&
+    if !((xalXifValidMetaP("(__xa_xif_feat \"t15\")")) != nil &&
+        (xalXifValidMetaP("(__xa_xif_feat \"t18\")")) != nil &&
         (xalXifMetaDupKey("(__xa_xif_feat \"t18\")")) == nil) {
         return "Self-test failed: Wave-T18 feature marker validation or dup key"
     } else if !(xalXifValidMetaP(tr8c) != nil &&
@@ -1052,39 +1052,39 @@ func xalT18StIface() -> String? {
         return "Self-test failed: XIF1 rejected a valid Wave-T18 interface with t18 marker"
     } else if !(xalErrOf(xalXifParse(xifNoT18Tr)) != nil && xalErrOf(xalXifParse(xifNoT18Im)) != nil) {
         return "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker"
-    } else if !(xalStHasP(xalT15OverlapCheck(0, 2, imap, paths, nil), "overlapping impls of trait store") != nil) {
+    } else if !((xalStHasP(xalT15OverlapCheck(0, 2, imap, paths, nil), "overlapping impls of trait store")) != nil) {
         return "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2"
-    } else if !(xalXifValidStubP(
+    } else if !((xalXifValidStubP(
             "lookup",
             "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)"
-        ) != nil &&
-        xalXifValidStubP(
+        )) != nil &&
+        (xalXifValidStubP(
             "lookup",
             "(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)"
-        ) != nil &&
-        xalXifHdrTparamP(((tryParseLisp("(Store a (!io !fs))"))[1]).0) != nil) {
+        )) != nil &&
+        (xalXifHdrTparamP(((tryParseLisp("(Store a (!io !fs))"))[1]).0)) != nil) {
         return "Self-test failed: XIF1 rejected :where effect args in generic stub header"
-    } else if !(xalXifValidStubP(
+    } else if !((xalXifValidStubP(
             "total",
             "(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)"
-        ) != nil &&
-        xalXifValidStubP("mk", "(def mk () -> (dyn (source !pure)) nil)") != nil &&
-        xalXifValidStubP(
+        )) != nil &&
+        (xalXifValidStubP("mk", "(def mk () -> (dyn (source !pure)) nil)")) != nil &&
+        (xalXifValidStubP(
             "it",
             "(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)"
-        ) != nil &&
-        xalXifValidStubP("bare", "(def bare ((x (dyn show))) -> str nil)") != nil &&
-        xalXifValidStubP("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)") != nil) {
+        )) != nil &&
+        (xalXifValidStubP("bare", "(def bare ((x (dyn show))) -> str nil)")) != nil &&
+        (xalXifValidStubP("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)")) != nil) {
         return "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub"
-    } else if (xalXifValidStubP("bad1", "(def bad1 ((x (dyn))) -> i64 nil)") != nil ||
-        xalXifValidStubP("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)") != nil ||
-        xalXifValidStubP("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)") != nil ||
-        xalXifValidStubP("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)") != nil ||
-        xalXifValidStubP(
+    } else if ((xalXifValidStubP("bad1", "(def bad1 ((x (dyn))) -> i64 nil)")) != nil ||
+        (xalXifValidStubP("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")) != nil ||
+        (xalXifValidStubP("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")) != nil ||
+        (xalXifValidStubP("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")) != nil ||
+        (xalXifValidStubP(
             "bad5",
             "(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)"
-        ) != nil ||
-        xalXifValidStubP("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)") != nil) {
+        )) != nil ||
+        (xalXifValidStubP("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)")) != nil) {
         return "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub"
     } else {
         return nil

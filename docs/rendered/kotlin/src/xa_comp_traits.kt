@@ -326,7 +326,7 @@ fun xaTrUnstruct(ty: Any?, tvs: Any?): Any? {
             return ty
         }
         xaTrStructRefP(ty) != null -> {
-            if (xaStrInListP(stringDowncase(ty.second.first.toString()), tvs) != null) {
+            if ((xaStrInListP(stringDowncase(ty.second.first.toString()), tvs)) != null) {
                 return ty
             } else {
                 return ty.second.first
@@ -457,7 +457,7 @@ fun xaTrTyCompJoin(acc: Any?, c: Any?): Any? {
 // container types a parameterized or structured impl may target besides the program's own generic types.
 fun xaTrCtorArity(h: Any?): Any? {
     when {
-        xaStrIn(h, "list", "vec", "pvec", "?") != null -> {
+        (xaStrIn(h, "list", "vec", "pvec", "?")) != null -> {
             return 1L
         }
         h == "pair" -> {
@@ -764,7 +764,7 @@ fun xaTrEffSubsetP(`as`: Any?, bs: Any?): Any? {
         `as` == null -> {
             return true
         }
-        xaTrEffMemberP(`as`.first, bs) != null -> {
+        (xaTrEffMemberP(`as`.first, bs)) != null -> {
             return xaTrEffSubsetP(`as`.second, bs)
         }
         else -> {
@@ -775,7 +775,7 @@ fun xaTrEffSubsetP(`as`: Any?, bs: Any?): Any? {
 
 // Compares two effect clauses as sets so declaration order never changes acceptance.
 fun xaTrEffSameP(`as`: Any?, bs: Any?): Any? {
-    return (xaTrEffSubsetP(`as`, bs) != null && xaTrEffSubsetP(bs, `as`) != null)
+    return ((xaTrEffSubsetP(`as`, bs)) != null && (xaTrEffSubsetP(bs, `as`)) != null)
 }
 
 // Validates one typed trait method parameter, returning `(name . type)`. A parameter may not be named `result`,
@@ -827,7 +827,7 @@ fun xaTrParseParams(ps: Any?, mdisp: Any?, tdisp: Any?, seen: Any?, acc: Any?): 
         }
         else -> {
             val pr = xaTrParseParam(ps.first, mdisp, tdisp)
-            val _dup = if (xaSbHasP(pr.first, seen) != null) error("Trait error: duplicate parameter " + pr.first + " in method " + mdisp + " of trait " + tdisp) else true
+            val _dup = if ((xaSbHasP(pr.first, seen)) != null) error("Trait error: duplicate parameter " + pr.first + " in method " + mdisp + " of trait " + tdisp) else true
             return xaTrParseParams(ps.second, mdisp, tdisp, xaAvlPut(pr.first, true, seen), Pair(pr, acc))
         }
     }
@@ -858,11 +858,11 @@ fun xaTrBuiltinNameP(nm: Any?): Any? {
         xaChkShapeSpecialP(nm) != null ||
         xaBuiltinTypeNameP(nm) != null ||
         xaPubStdNameP(nm) != null ||
-        xaStrIn(
+        (xaStrIn(
             nm, "t", "nil", "result", "requires", "ensures", "decreases", "trait",
             "impl", "type", "extern-c", "export-c", "law", "bidi-law", "verify-theorem",
             "->"
-        ) != null)
+        )) != null)
 }
 
 // Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
@@ -882,7 +882,7 @@ fun xaTrChkContracts(cs: Any?, mdisp: Any?, tdisp: Any?): Any? {
             xaProperListP(cs.first) != null &&
             symbolp(cs.first.first) &&
             pairp(cs.first.second) &&
-            xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures", "decreases") != null) -> {
+            (xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures", "decreases")) != null) -> {
             return xaTrChkContracts(cs.second, mdisp, tdisp)
         }
         else -> {
@@ -939,7 +939,7 @@ fun xaTrDmethodP(m: Any?): Any? {
         xaProperListP(m) != null &&
         symbolp(m.first) &&
         m.first != null &&
-        xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def", "defun") != null &&
+        (xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def", "defun")) != null &&
         pairp(m.second) &&
         symbolp(nth(1L, m)) &&
         (nth(1L, m)) != null &&
@@ -953,7 +953,7 @@ fun xaTrSplitCtrs(body: Any?, acc: Any?): Any? {
         pairp(body.first) &&
         symbolp(body.first.first) &&
         body.first.first != null &&
-        xaStrIn(stringDowncase(body.first.first.toString()), "requires", "ensures", "decreases") != null) {
+        (xaStrIn(stringDowncase(body.first.first.toString()), "requires", "ensures", "decreases")) != null) {
         return xaTrSplitCtrs(body.second, Pair(body.first, acc))
     } else {
         return Pair(reverse(acc), body)
@@ -968,13 +968,13 @@ fun xaTrSplitCtrs(body: Any?, acc: Any?): Any? {
 fun xaTrParseDmethod(m: Any?, tdisp: Any?, tp: Any?): Any? {
     val mdisp = (nth(1L, m)).toString()
     val sig = xaSplitDefunSig(m.second.second.second)
-    val _r = if (nth(0L, sig) != null) true else error("Trait error: default method " + mdisp + " of trait " + tdisp + " must declare a return type")
+    val _r = if ((nth(0L, sig)) != null) true else error("Trait error: default method " + mdisp + " of trait " + tdisp + " must declare a return type")
     val sp = xaTrSplitCtrs(nth(4L, sig), null)
     val body = sp.second
     val _b = if (pairp(body)) true else error("Trait error: default method " + mdisp + " of trait " + tdisp + " has no body")
     val hdr = xaAppendFast(
         listOf(nth(1L, m), nth(2L, m), "->", nth(1L, sig)),
-        xaAppendFast(if (nth(2L, sig) != null) listOf(nth(3L, sig)) else null, sp.first)
+        xaAppendFast(if ((nth(2L, sig)) != null) listOf(nth(3L, sig)) else null, sp.first)
     )
     return xaAppendFast(xaTrParseMethod(hdr, tdisp, tp), listOf(body))
 }
@@ -995,7 +995,7 @@ fun xaTrChkTraitEntry(m: Any?, tdisp: Any?): Any? {
     if (pairp(m) &&
         symbolp(m.first) &&
         m.first != null &&
-        xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def-", "defun-local") != null) {
+        (xaStrIn(xaTrBaseName(stringDowncase(m.first.toString())), "def-", "defun-local")) != null) {
         error("Trait error: trait " + tdisp + " may not declare a private " + m.first.toString() + " method; every method of a trait is a member of it, so a default method is written (def ...)")
     } else {
         return true
@@ -1016,8 +1016,8 @@ fun xaTrParseMethods(ms: Any?, tdisp: Any?, tp: Any?, ctx: Any?, seen: Any?, acc
             val rec = if (xaTrDmethodP(ms.first) != null) xaTrParseDmethod(ms.first, tdisp, tp) else xaTrParseMethod(ms.first, tdisp, tp)
             val mlow = nth(0L, rec)
             val _bal = xaBorChkTraitRec(rec, tdisp, ctx)
-            val _dup = if (xaSbHasP(mlow, seen) != null) error("Trait error: duplicate method " + nth(1L, rec) + " in trait " + tdisp) else true
-            val hit = if (xaSbHasP("at:" + mlow, ctx) != null) xaAvlGet("at:" + mlow, ctx) else xaAvlGet("m:" + mlow, ctx)
+            val _dup = if ((xaSbHasP(mlow, seen)) != null) error("Trait error: duplicate method " + nth(1L, rec) + " in trait " + tdisp) else true
+            val hit = if ((xaSbHasP("at:" + mlow, ctx)) != null) xaAvlGet("at:" + mlow, ctx) else xaAvlGet("m:" + mlow, ctx)
             val _col = if (hit == null) true else error("Trait error: method " + nth(1L, rec) + " of trait " + tdisp + " collides with trait " + hit.second)
             return xaTrParseMethods(ms.second, tdisp, tp, ctx, xaAvlPut(mlow, true, seen), Pair(rec, acc))
         }
@@ -1102,8 +1102,8 @@ fun xaTrSuperName(e: Any?, disp: Any?, tp: Any?, low: Any?, ctx: Any?): Any? {
     val slow = stringDowncase(sdisp)
     val _tv = if (stringDowncase((nth(1L, e)).toString()) == tp) true else error("Trait error: supertrait " + sdisp + " of trait " + disp + " must be applied to the type parameter " + tp)
     val _self = if (slow == low) error("Trait error: trait " + disp + " is its own supertrait") else true
-    val _k = if (xaSbHasP("t:" + slow, ctx) != null) true else error("Trait error: unknown supertrait " + sdisp + " of trait " + disp)
-    val _cy = if (xaTrEffMemberP(low, xaTrAllSupers(slow, ctx)) != null) error("Trait error: supertrait cycle between " + disp + " and " + sdisp) else true
+    val _k = if ((xaSbHasP("t:" + slow, ctx)) != null) true else error("Trait error: unknown supertrait " + sdisp + " of trait " + disp)
+    val _cy = if ((xaTrEffMemberP(low, xaTrAllSupers(slow, ctx))) != null) error("Trait error: supertrait cycle between " + disp + " and " + sdisp) else true
     return slow
 }
 
@@ -1119,7 +1119,7 @@ fun xaTrSuperNames(es: Any?, disp: Any?, tp: Any?, low: Any?, ctx: Any?, acc: An
             tp,
             low,
             ctx,
-            if (xaTrEffMemberP(s, acc) != null) acc else Pair(s, acc)
+            if ((xaTrEffMemberP(s, acc)) != null) acc else Pair(s, acc)
         )
     }
 }
@@ -1141,7 +1141,7 @@ fun xaTrSuperClose(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? 
         (pairp(work) == null || n > xaTrSuperCap()) -> {
             return reverse(acc)
         }
-        xaSbHasP(work.first, seen) != null -> {
+        (xaSbHasP(work.first, seen)) != null -> {
             return xaTrSuperClose(work.second, ctx, seen, acc, n + 1L)
         }
         else -> {
@@ -1215,7 +1215,7 @@ fun xaTrAddTrait1(f: Any?, ctx: Any?): Any? {
             true
         }
     }
-    val _dup = if (xaSbHasP("t:" + low, ctx) != null) error("Trait error: duplicate trait " + disp) else true
+    val _dup = if ((xaSbHasP("t:" + low, ctx)) != null) error("Trait error: duplicate trait " + disp) else true
     val sp = xaTrSplitSuper(f.second.second, disp)
     val supers = xaTrSuperNames(sp.first, disp, tp, low, ctx, null)
     val ms = sp.second
@@ -1453,7 +1453,7 @@ fun xaTrLowerMethod(d: Any?, trec: Any?, tlow: Any?, tdisp: Any?, tycomp: Any?, 
         if (pairp(d) &&
             symbolp(d.first) &&
             xaProperListP(d) != null &&
-            xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local") != null &&
+            (xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local")) != null &&
             pairp(d.second) &&
             symbolp(nth(1L, d)) &&
             pairp(d.second.second)) {
@@ -1468,7 +1468,7 @@ fun xaTrLowerMethod(d: Any?, trec: Any?, tlow: Any?, tdisp: Any?, tycomp: Any?, 
     val mrec = xaTrFindMethod(nth(2L, trec), mlow0)
     val mlow = if (mrec == null) mlow0 else nth(0L, mrec)
     val _known = if (mrec == null) error("Impl error: trait " + tdisp + " has no method " + mdisp) else true
-    val _dup = if (xaSbHasP(mlow, seen) != null) error("Impl error: duplicate method " + mdisp + " in impl of trait " + tdisp + " for " + tydisp) else true
+    val _dup = if ((xaSbHasP(mlow, seen)) != null) error("Impl error: duplicate method " + mdisp + " in impl of trait " + tdisp + " for " + tydisp) else true
     val ips = nth(2L, d)
     val sig = xaSplitDefunSig(d.second.second.second)
     val hasret = nth(0L, sig)
@@ -1485,10 +1485,10 @@ fun xaTrLowerMethod(d: Any?, trec: Any?, tlow: Any?, tdisp: Any?, tycomp: Any?, 
     val want = xaTrSubstTp(nth(3L, mrec), tp, tysym)
     val _rt = if (xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)) == xaTrTyKey(want)) true else error("Impl error: method " + mdisp + " of trait " + tdisp + " for " + tydisp + " must return " + xaTrTyShow(want))
     val _ef = run {
-        if (xaTrefSetEqP(
+        if ((xaTrefSetEqP(
             xaTrefNorm(if (hascap != null) rawcap else null, null),
             xaTrefNorm(nth(4L, mrec), null)
-        ) != null) {
+        )) != null) {
             true
         } else {
             error("Impl error: method " + mdisp + " of trait " + tdisp + " for " + tydisp + " declares effects that differ from the trait")
@@ -1564,7 +1564,7 @@ fun xaTrCtrCaptureHit(cs: Any?, tset: Any?, iset: Any?, refs: Any?, tn: Any?): A
         }
         (pairp(cs.first) &&
             symbolp(cs.first.first) &&
-            xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures") != null) -> {
+            (xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures")) != null) -> {
             val hit = xaTrCapturePreds(cs.first.second, tset, iset, refs, tn)
             if (hit == null) {
                 return xaTrCtrCaptureHit(cs.second, tset, iset, refs, tn)
@@ -1639,7 +1639,7 @@ fun xaTrCarryCtrs(cs: Any?, binds: Any?, acc: Any?): Any? {
         pairp(cs) == null -> {
             return reverse(acc)
         }
-        xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures") != null -> {
+        (xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures")) != null -> {
             return xaTrCarryCtrs(
                 cs.second,
                 binds,
@@ -1728,16 +1728,16 @@ fun xaTrDmExpr(x: Any?, tp: Any?, tysym: Any?): Any? {
             hn == null -> {
                 return xaTrDmList(x, tp, tysym, null)
             }
-            xaStrIn(hn, "quote", "quasiquote", "__xa_vec_lit") != null -> {
+            (xaStrIn(hn, "quote", "quasiquote", "__xa_vec_lit")) != null -> {
                 return x
             }
-            (xaStrIn(hn, "let", "let*", "par-let") != null && pairp(x.second) && pairp(nth(1L, x))) -> {
+            ((xaStrIn(hn, "let", "let*", "par-let")) != null && pairp(x.second) && pairp(nth(1L, x))) -> {
                 return Pair(x.first, Pair(xaTrDmBnds(nth(1L, x), tp, tysym, null), xaTrDmList(x.second.second, tp, tysym, null)))
             }
             (hn == "lambda" && pairp(x.second)) -> {
                 return xaTrDmLambda(x, tp, tysym)
             }
-            (xaStrIn(hn, "bind", "mv-let") != null && pairp(x.second) && pairp(x.second.second)) -> {
+            ((xaStrIn(hn, "bind", "mv-let")) != null && pairp(x.second) && pairp(x.second.second)) -> {
                 return Pair(x.first, Pair(xaTrDmBinders(nth(1L, x), tp, tysym, null), xaTrDmList(x.second.second, tp, tysym, null)))
             }
             else -> {
@@ -1847,7 +1847,7 @@ fun xaTrInheritMethods(recs: Any?, seen: Any?, tlow: Any?, tp: Any?, tdisp: Any?
         recs == null -> {
             return reverse(acc)
         }
-        xaSbHasP(nth(0L, recs.first), seen) != null -> {
+        (xaSbHasP(nth(0L, recs.first), seen)) != null -> {
             return xaTrInheritMethods(recs.second, seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc)
         }
         (xaNthSafe(7L, recs.first)) == null -> {
@@ -1955,7 +1955,7 @@ fun xaTrLowerImpl(f: Any?, ctx: Any?): Any? {
     val _tyk = if ((tylow != null && xaTrPrimTypeP(tylow) != null) || tyhit != null) true else error("Impl error: invalid target type " + tydisp + " for trait " + tdisp + "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")
     val tycomp = xaTrZenc(tylow)
     val ikey = "i:" + xaTrK2(tlow, tylow)
-    val _dup = if (xaSbHasP(ikey, ctx) != null) error("Impl error: duplicate impl of trait " + tdisp + " for " + tydisp) else true
+    val _dup = if ((xaSbHasP(ikey, ctx)) != null) error("Impl error: duplicate impl of trait " + tdisp + " for " + tydisp) else true
     val ds = f.second.second
     val _d0 = if (pairp(ds)) true else error("Impl error: impl of trait " + tdisp + " for " + tydisp + " has no methods")
     val lr = xaTrLowerMethods(ds, trec, tlow, tdisp, tycomp, tydisp, tysym, null, null, null, ctx)
@@ -2018,7 +2018,7 @@ fun xaTrPimplTps(xs: Any?, disp: Any?, seen: Any?, acc: Any?): Any? {
                 if (xaPrimTypeNameP(nm) != null ||
                     xaSymBangP(s) != null ||
                     stringFind(s.toString(), "/", 0L) >= 0L ||
-                    xaSbHasP(nm, seen) != null) {
+                    (xaSbHasP(nm, seen)) != null) {
                     error("Impl error: invalid type parameter " + s.toString() + " of impl of trait " + disp)
                 } else {
                     true
@@ -2058,7 +2058,7 @@ fun xaTrTargNames(xs: Any?, tps: Any?, seen: Any?, acc: Any?): Any? {
         }
         else -> {
             val nm = stringDowncase(xs.first.toString())
-            if ((xaTrCpMemberP(nm, tps)) == null || xaSbHasP(nm, seen) != null) {
+            if ((xaTrCpMemberP(nm, tps)) == null || (xaSbHasP(nm, seen)) != null) {
                 return null
             } else {
                 return xaTrTargNames(xs.second, tps, xaAvlPut(nm, true, seen), Pair(nm, acc))
@@ -2124,7 +2124,7 @@ fun xaTrLowerPimpl(f: Any?, ctx: Any?): Any? {
     val _ta = if (targs != null && xaListLen(targs) == xaListLen(tps)) true else error("Impl error: target " + tydisp + " of trait " + tdisp + " must apply its constructor to each declared type parameter exactly once")
     val _ca = xaTrChkCtor(chead, xaListLen(targs), tdisp, tydisp, ctx)
     val pkey = "p:" + xaTrK2(tlow, chead)
-    val _dup = if (xaSbHasP(pkey, ctx) != null) error("Impl error: overlapping impls of trait " + tdisp + " for " + tydisp + " and for an earlier target of the same constructor") else true
+    val _dup = if ((xaSbHasP(pkey, ctx)) != null) error("Impl error: overlapping impls of trait " + tdisp + " for " + tydisp + " and for an earlier target of the same constructor") else true
     val hps = xaTrefPimplHps(xaTrPimplHps(tps0, null), nth(1L, psplit), nth(2L, psplit))
     val hcomp = xaTrZenc(chead)
     val ds = f.second.second.second
@@ -2288,7 +2288,7 @@ fun xaTrBinderNames(f: Any?): Any? {
                     return null
                 }
             }
-            xaStrIn(hn, "def", "def-", "defun", "defun-local") != null -> {
+            (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null -> {
                 val nm = xaTrDefName(f)
                 if (nm == null) {
                     return null
@@ -2296,7 +2296,7 @@ fun xaTrBinderNames(f: Any?): Any? {
                     return listOf(nm)
                 }
             }
-            xaStrIn(hn, "defmacro", "extern-c", "defvar") != null -> {
+            (xaStrIn(hn, "defmacro", "extern-c", "defvar")) != null -> {
                 if (symbolp(nth(1L, f)) && (nth(1L, f)) != null) {
                     return listOf(stringDowncase((nth(1L, f)).toString()))
                 } else {
@@ -2306,7 +2306,7 @@ fun xaTrBinderNames(f: Any?): Any? {
             disp == null -> {
                 return null
             }
-            xaStrIn(hn, "struct", "defstruct") != null -> {
+            (xaStrIn(hn, "struct", "defstruct")) != null -> {
                 return xaTrFieldNames(f.second.second, listOf(stringDowncase(disp)))
             }
             hn == "data" -> {
@@ -2387,14 +2387,14 @@ fun xaTrNeedsLoop(forms: Any?): Any? {
                 (hn == "trait" || hn == "impl") -> {
                     return true
                 }
-                (xaStrIn(hn, "def", "def-", "defun", "defun-local") != null &&
-                    xaTrCparamHdrP(nth(1L, f)) != null) -> {
+                ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null &&
+                    (xaTrCparamHdrP(nth(1L, f))) != null) -> {
                     return true
                 }
                 xaTrFirstReserved(xaTrBinderNames(f)) != null -> {
                     return true
                 }
-                xaTrdynNeedsP(listOf(f), 0L) != null -> {
+                (xaTrdynNeedsP(listOf(f), 0L)) != null -> {
                     return true
                 }
                 else -> {
@@ -2428,13 +2428,13 @@ fun xaTrIfmNeedsP(ifm: Any?): Any? {
         val f = ifm.first
         if (pairp(f) &&
             symbolp(f.first) &&
-            xaStrIn(
+            (xaStrIn(
                 stringDowncase(f.first.toString()),
                 "__xa_trait_meta",
                 "__xa_impl_meta",
                 "__xa_trait_meta2",
                 "__xa_impl_meta2"
-            ) != null) {
+            )) != null) {
             return true
         } else {
             return xaTrIfmNeedsP(ifm.second)
@@ -2459,7 +2459,7 @@ fun xaTrImplOwnerLoop(xs: Any?): Any? {
         (pairp(xs.first) &&
             symbolp(xs.first.first) &&
             xs.first.first != null &&
-            xaStrIn(stringDowncase(xs.first.first.toString()), "def", "defun", "def-", "defun-local") != null &&
+            (xaStrIn(stringDowncase(xs.first.first.toString()), "def", "defun", "def-", "defun-local")) != null &&
             pairp(xs.first.second) &&
             symbolp(nth(1L, xs.first)) &&
             (nth(1L, xs.first)) != null) -> {
@@ -2482,7 +2482,7 @@ fun xaTrNoteOwners(ds: Any?, owner: Any?, ctx: Any?): Any? {
         return xaTrNoteOwners(
             ds.second,
             owner,
-            if (nm == null || xaSbHasP("io:" + nm, ctx) != null) ctx else xaAvlPut("io:" + nm, owner, ctx)
+            if (nm == null || (xaSbHasP("io:" + nm, ctx)) != null) ctx else xaAvlPut("io:" + nm, owner, ctx)
         )
     }
 }
@@ -2516,7 +2516,7 @@ fun xaTrLowerLoop(forms: Any?, ctx: Any?, acc: Any?): Any? {
                     val _rt = xaTrmpChkRecTargets(f, ctx)
                     val r = run {
                         when {
-                            xaTrmpImplFormP(f, ctx) != null -> {
+                            (xaTrmpImplFormP(f, ctx)) != null -> {
                                 xaTrmpLowerImpl(f, ctx)
                             }
                             xaTrPimplFormP(f) != null -> {
@@ -2546,8 +2546,8 @@ fun xaTrLowerLoop(forms: Any?, ctx: Any?, acc: Any?): Any? {
 fun xaTrHasAnyImplP(tlow: Any?, ty: Any?, ctx: Any?): Any? {
     val ident = xaTrTyIdent(ty)
     val head = xaTrTyHead(ty)
-    return ((ident != null && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != null) ||
-        (pairp(ty) && head != null && xaSbHasP("p:" + xaTrK2(tlow, head), ctx) != null))
+    return ((ident != null && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != null) ||
+        (pairp(ty) && head != null && (xaSbHasP("p:" + xaTrK2(tlow, head), ctx)) != null))
 }
 
 // Fails closed when one impl's target type implements the trait but not every supertrait the trait requires.
@@ -2556,7 +2556,7 @@ fun xaTrChkSuperList(ss: Any?, rec: Any?, ctx: Any?): Any? {
         ss == null -> {
             return true
         }
-        xaTrSuperOkP(ss.first, rec, ctx) != null -> {
+        (xaTrSuperOkP(ss.first, rec, ctx)) != null -> {
             return xaTrChkSuperList(ss.second, rec, ctx)
         }
         else -> {
@@ -2587,7 +2587,7 @@ fun xaTrPsuperOkP(slow: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
     val head = if (pairp(ty) && xaProperListP(ty) != null) xaTrTyHead(ty) else null
     val hit = if (head == null) null else xaAvlGet("p:" + xaTrK2(slow, head), ctx)
     when {
-        (ident != null && xaSbHasP("i:" + xaTrK2(slow, ident), ctx) != null) -> {
+        (ident != null && (xaSbHasP("i:" + xaTrK2(slow, ident), ctx)) != null) -> {
             return true
         }
         hit == null -> {
@@ -2609,7 +2609,7 @@ fun xaTrEntailArgs(stps: Any?, targs: Any?, cps: Any?, ctx: Any?): Any? {
         pairp(targs) == null -> {
             return null
         }
-        xaTrEntailOne(stps.first.second, targs.first, cps, ctx) != null -> {
+        (xaTrEntailOne(stps.first.second, targs.first, cps, ctx)) != null -> {
             return xaTrEntailArgs(stps.second, targs.second, cps, ctx)
         }
         else -> {
@@ -2648,7 +2648,7 @@ fun xaTrTraitsCoverP(need: Any?, have: Any?): Any? {
         need == null -> {
             return true
         }
-        xaTrEffMemberP(need.first, have) != null -> {
+        (xaTrEffMemberP(need.first, have)) != null -> {
             return xaTrTraitsCoverP(need.second, have)
         }
         else -> {
@@ -2781,7 +2781,7 @@ fun xaTrImplMetaMethods(ds: Any?, tlow: Any?, tylow: Any?, bp: Any?, acc: Any?):
                 symbolp(d.first) &&
                 pairp(d.second) &&
                 symbolp(nth(1L, d)) &&
-                xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local") != null) {
+                (xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local")) != null) {
                 xaTrBaseName(stringDowncase((nth(1L, d)).toString()))
             } else {
                 null
@@ -2872,7 +2872,7 @@ fun xaTrDeclP(forms: Any?): Any? {
         (pairp(forms.first) &&
             symbolp(forms.first.first) &&
             pairp(forms.first.second) &&
-            xaStrIn(stringDowncase(forms.first.first.toString()), "trait", "impl") != null) -> {
+            (xaStrIn(stringDowncase(forms.first.first.toString()), "trait", "impl")) != null) -> {
             return true
         }
         else -> {
@@ -3011,7 +3011,7 @@ fun xaTrValidCtrsP(cs: Any?): Any? {
             xaProperListP(cs.first) != null &&
             symbolp(cs.first.first) &&
             pairp(cs.first.second) &&
-            xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures", "decreases") != null) -> {
+            (xaStrIn(stringDowncase(cs.first.first.toString()), "requires", "ensures", "decreases")) != null) -> {
             return xaTrValidCtrsP(cs.second)
         }
         else -> {
@@ -3054,11 +3054,11 @@ fun xaTrValidMethodsP(ms: Any?): Any? {
             (xaListLen(ms.first) == 4L ||
                 (xaListLen(ms.first) == 5L &&
                     pairp(nth(4L, ms.first)) &&
-                    xaTrValidCtrsP(nth(4L, ms.first)) != null)) &&
-            xaTrMetaStrP(nth(0L, ms.first)) != null &&
-            xaTrValidParamsP(nth(1L, ms.first)) != null &&
+                    (xaTrValidCtrsP(nth(4L, ms.first))) != null)) &&
+            (xaTrMetaStrP(nth(0L, ms.first))) != null &&
+            (xaTrValidParamsP(nth(1L, ms.first))) != null &&
             (nth(2L, ms.first)) != null &&
-            xaTrValidEffsP(nth(3L, ms.first)) != null) -> {
+            (xaTrValidEffsP(nth(3L, ms.first))) != null) -> {
             return xaTrValidMethodsP(ms.second)
         }
         else -> {
@@ -3079,8 +3079,8 @@ fun xaTrValidImplMethodsP(ms: Any?): Any? {
         (pairp(ms.first) &&
             xaProperListP(ms.first) != null &&
             xaListLen(ms.first) == 2L &&
-            xaTrMetaStrP(nth(0L, ms.first)) != null &&
-            xaTrMetaStrP(nth(1L, ms.first)) != null) -> {
+            (xaTrMetaStrP(nth(0L, ms.first))) != null &&
+            (xaTrMetaStrP(nth(1L, ms.first))) != null) -> {
             return xaTrValidImplMethodsP(ms.second)
         }
         else -> {
@@ -3095,32 +3095,32 @@ fun xaTrValidImplMethodsP(ms: Any?): Any? {
 fun xaTrValidMetaP(m: Any?): Any? {
     val h = stringDowncase(m.first.toString())
     when {
-        xaStrIn(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat") != null -> {
+        (xaStrIn(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat")) != null -> {
             return xaTrmpValidMetaP(m)
         }
         h == "__xa_trait_meta" -> {
             return (xaProperListP(m) != null &&
                 xaListLen(m) >= 5L &&
                 xaListLen(m) <= 6L &&
-                xaTrMetaStrP(nth(1L, m)) != null &&
-                xaTrMetaStrP(nth(2L, m)) != null &&
-                xaTrMetaStrP(nth(3L, m)) != null &&
+                (xaTrMetaStrP(nth(1L, m))) != null &&
+                (xaTrMetaStrP(nth(2L, m))) != null &&
+                (xaTrMetaStrP(nth(3L, m))) != null &&
                 pairp(nth(4L, m)) &&
-                xaProperListP(nth(4L, m)) != null &&
-                xaTrValidMethodsP(nth(4L, m)) != null &&
+                (xaProperListP(nth(4L, m))) != null &&
+                (xaTrValidMethodsP(nth(4L, m))) != null &&
                 (xaListLen(m) == 5L ||
-                    (xaProperListP(nth(5L, m)) != null && xaTrValidSupersP(nth(5L, m)) != null)))
+                    ((xaProperListP(nth(5L, m))) != null && (xaTrValidSupersP(nth(5L, m))) != null)))
         }
         h == "__xa_impl_meta" -> {
             return (xaProperListP(m) != null &&
                 xaListLen(m) >= 4L &&
                 xaListLen(m) <= 5L &&
-                xaTrMetaStrP(nth(1L, m)) != null &&
-                xaTrMetaStrP(nth(2L, m)) != null &&
+                (xaTrMetaStrP(nth(1L, m))) != null &&
+                (xaTrMetaStrP(nth(2L, m))) != null &&
                 pairp(nth(3L, m)) &&
-                xaProperListP(nth(3L, m)) != null &&
-                xaTrValidImplMethodsP(nth(3L, m)) != null &&
-                (xaListLen(m) == 4L || xaTrValidImplConsP(nth(4L, m)) != null))
+                (xaProperListP(nth(3L, m))) != null &&
+                (xaTrValidImplMethodsP(nth(3L, m))) != null &&
+                (xaListLen(m) == 4L || (xaTrValidImplConsP(nth(4L, m))) != null))
         }
         else -> {
             return null
@@ -3219,7 +3219,7 @@ fun xaTgxDefName(f: Any?): Any? {
         symbolp(f.first) &&
         pairp(f.second) &&
         pairp(f.second.second) &&
-        xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local") != null) {
+        (xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local")) != null) {
         return xaTrDefName(f)
     } else {
         return null
@@ -3243,7 +3243,7 @@ fun xaTgxDefTable(forms: Any?, acc: Any?): Any? {
 
 // Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
 fun xaTgxPubP(f: Any?, nm: Any?, privmap: Any?): Any? {
-    return (xaStrIn(stringDowncase(f.first.toString()), "def", "defun") != null &&
+    return ((xaStrIn(stringDowncase(f.first.toString()), "def", "defun")) != null &&
         (privmap == null || (xaModPrivHit(nm, privmap)) == null))
 }
 
@@ -3324,7 +3324,7 @@ fun xaTgxClosure(work: Any?, dtab: Any?, ts: Any?, fs: Any?): Any? {
         return Pair(ts, fs)
     } else {
         val nm = work.first
-        if (xaSbHasP(nm, ts) != null) {
+        if ((xaSbHasP(nm, ts)) != null) {
             return xaTgxClosure(work.second, dtab, ts, fs)
         } else {
             val r = xaTgxClassify(xaTgxDefSyms((xaAvlGet(nm, dtab)).second), nm, dtab, work.second, fs)
@@ -3342,7 +3342,7 @@ fun xaTgxLinkableP(nm: Any?, f: Any?, privmap: Any?): Any? {
     return (xaProperListP(ps) != null &&
         xaRestMarkerIdx(ps, 0L) < 0L &&
         (pairp(hdr) == null || xaXifHdrHasEffvarP(hdr.second) == null) &&
-        (xaTgxPubP(f, nm, privmap) != null || stringFind(nm, "/", 0L) > 0L))
+        ((xaTgxPubP(f, nm, privmap)) != null || stringFind(nm, "/", 0L) > 0L))
 }
 
 // Tests every function of a closure with `xa-tgx-linkable-p`.
@@ -3351,7 +3351,7 @@ fun xaTgxAllLinkableP(ks: Any?, dtab: Any?, privmap: Any?): Any? {
         ks == null -> {
             return true
         }
-        xaTgxLinkableP(ks.first, (xaAvlGet(ks.first, dtab)).second, privmap) != null -> {
+        (xaTgxLinkableP(ks.first, (xaAvlGet(ks.first, dtab)).second, privmap)) != null -> {
             return xaTgxAllLinkableP(ks.second, dtab, privmap)
         }
         else -> {
@@ -3379,7 +3379,7 @@ fun xaTgxPubRoots(ks: Any?, dtab: Any?, privmap: Any?, acc: Any?): Any? {
             ks.second,
             dtab,
             privmap,
-            if (xaTgxTmplP(f) != null && xaTgxPubP(f, ks.first, privmap) != null) Pair(ks.first, acc) else acc
+            if (xaTgxTmplP(f) != null && (xaTgxPubP(f, ks.first, privmap)) != null) Pair(ks.first, acc) else acc
         )
     }
 }
@@ -3410,7 +3410,7 @@ fun xaTgxFirstUnlinkable(ks: Any?, dtab: Any?, privmap: Any?): Any? {
         ks == null -> {
             return null
         }
-        xaTgxLinkableP(ks.first, (xaAvlGet(ks.first, dtab)).second, privmap) != null -> {
+        (xaTgxLinkableP(ks.first, (xaAvlGet(ks.first, dtab)).second, privmap)) != null -> {
             return xaTgxFirstUnlinkable(ks.second, dtab, privmap)
         }
         else -> {
@@ -3444,16 +3444,16 @@ fun xaTgxNoneRecords(bad: Any?, acc: Any?): Any? {
 fun xaTgxLinkEntry(nm: Any?, f: Any?, privmap: Any?): Any? {
     val ps = nth(2L, f)
     val sig = xaSplitDefunSig(f.second.second.second)
-    val caps = if (nth(2L, sig) != null) ((xaParseFnCapSpecIn(nth(3L, sig), null)).first).first else null
+    val caps = if ((nth(2L, sig)) != null) ((xaParseFnCapSpecIn(nth(3L, sig), null)).first).first else null
     val sp = xaXifStripParams(ps, null)
-    val ctail = if (nth(2L, sig) != null) listOf(nth(3L, sig), null) else listOf(null)
-    val stub = Pair("defun", Pair(nth(1L, f), Pair(sp, if (nth(0L, sig) != null) Pair("->", Pair(nth(1L, sig), ctail)) else ctail)))
+    val ctail = if ((nth(2L, sig)) != null) listOf(nth(3L, sig), null) else listOf(null)
+    val stub = Pair("defun", Pair(nth(1L, f), Pair(sp, if ((nth(0L, sig)) != null) Pair("->", Pair(nth(1L, sig), ctail)) else ctail)))
     return listOf(
         nm,
         xaXifParamCount(ps, 0L),
         xaXaoPuMask((xaParseParamUniques(ps, null, null)).first, 0L, 0L),
         xaCapsToMask(caps),
-        if (xaTgxPubP(f, nm, privmap) != null) true else null,
+        if ((xaTgxPubP(f, nm, privmap)) != null) true else null,
         stub
     )
 }
@@ -3487,7 +3487,7 @@ fun xaTgxRecords(ks: Any?, dtab: Any?, privmap: Any?, acc: Any?): Any? {
             Pair(listOf(
                 "__xa_tgen_meta",
                 ks.first,
-                if (xaTgxPubP(f, ks.first, privmap) != null) true else null,
+                if ((xaTgxPubP(f, ks.first, privmap)) != null) true else null,
                 f,
                 xaTgxLinks(xaTgxDefSyms(f), ks.first, dtab, privmap, null),
                 xaTgxFrees(f, dtab)
@@ -3541,7 +3541,7 @@ fun xaTgxPrivateFns(ks: Any?, dtab: Any?, privmap: Any?, acc: Any?): Any? {
             ks.second,
             dtab,
             privmap,
-            if (xaTgxPubP((xaAvlGet(ks.first, dtab)).second, ks.first, privmap) != null) acc else Pair(ks.first, acc)
+            if ((xaTgxPubP((xaAvlGet(ks.first, dtab)).second, ks.first, privmap)) != null) acc else Pair(ks.first, acc)
         )
     }
 }
@@ -3580,10 +3580,10 @@ fun xaTgxMaybeP(forms: Any?): Any? {
         (pairp(forms.first) && symbolp(forms.first.first) && pairp(forms.first.second)) -> {
             val hn = stringDowncase(forms.first.first.toString())
             when {
-                (xaStrIn(hn, "def", "defun") != null && xaTrCparamHdrP(nth(1L, forms.first)) != null) -> {
+                ((xaStrIn(hn, "def", "defun")) != null && (xaTrCparamHdrP(nth(1L, forms.first))) != null) -> {
                     return true
                 }
-                xaTrxuMaybeFormP(hn, forms.first) != null -> {
+                (xaTrxuMaybeFormP(hn, forms.first)) != null -> {
                     return true
                 }
                 (hn == "module" && xaProperListP(forms.first) != null) -> {
@@ -3689,7 +3689,7 @@ fun xaTgxTriggerNames(recs: Any?, acc: Any?): Any? {
         recs == null -> {
             return acc
         }
-        (xaStrIn(stringDowncase(recs.first.first.toString()), "__xa_tgen_meta", "__xa_tgen_none") != null &&
+        ((xaStrIn(stringDowncase(recs.first.first.toString()), "__xa_tgen_meta", "__xa_tgen_none")) != null &&
             stringp(nth(1L, recs.first))) -> {
             return xaTgxTriggerNames(recs.second, Pair(nth(1L, recs.first), acc))
         }
@@ -3705,7 +3705,7 @@ fun xaTgxPickItems(items: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val it = items.first
-        val m = if (xaXifItemKindP(it, "xif-meta") != null && pairp(it.second)) nth(1L, it) else null
+        val m = if ((xaXifItemKindP(it, "xif-meta")) != null && pairp(it.second)) nth(1L, it) else null
         return xaTgxPickItems(
             items.second,
             if (xaTgxMetaP(m) != null || xaTrxuTdefHeadP(xaTrxuHead(m)) != null) Pair(m, acc) else acc
@@ -3720,12 +3720,12 @@ fun xaTgxMetaP(m: Any?): Any? {
     return (pairp(m) &&
         symbolp(m.first) &&
         m.first != null &&
-        (xaStrIn(
+        ((xaStrIn(
                 stringDowncase(m.first.toString()),
                 "__xa_tgen_meta",
                 "__xa_tgen_none",
                 "__xa_tgen_retry"
-            ) != null ||
+            )) != null ||
             xaTrxuPimplHeadP(stringDowncase(m.first.toString())) != null))
 }
 
@@ -3755,7 +3755,7 @@ fun xaTgxChkNone(ns: Any?, used: Any?): Any? {
         ns == null -> {
             return true
         }
-        xaSbHasP(nth(1L, ns.first), used) != null -> {
+        (xaSbHasP(nth(1L, ns.first), used)) != null -> {
             error("Trait error: constrained generic " + nth(1L, ns.first) + " of a separately compiled unit cannot be instantiated across units: " + nth(2L, ns.first))
         }
         else -> {
@@ -3771,7 +3771,7 @@ fun xaTgxValidNoneP(m: Any?): Any? {
         xaListLen(m) == 3L &&
         symbolp(m.first) &&
         xaTgxNoneP(m) != null &&
-        xaTgxValidNameP(nth(1L, m)) != null &&
+        (xaTgxValidNameP(nth(1L, m))) != null &&
         stringp(nth(2L, m)) &&
         (nth(2L, m)).size > 0L)
 }
@@ -3781,7 +3781,7 @@ fun xaTgxValidNoneP(m: Any?): Any? {
 // record claiming otherwise.
 fun xaTgxPrivP(nm: Any?, pub: Any?, mods: Any?): Any? {
     return (pub == null ||
-        run {
+        (run {
             val m = xaTrNameMod(nm)
             if (m == null) {
                 null
@@ -3789,13 +3789,13 @@ fun xaTgxPrivP(nm: Any?, pub: Any?, mods: Any?): Any? {
                 val hit = xaAvlGet(m, mods)
                 (hit != null && (xaSbHasP(xaSplitModPrefix(nm).second, nth(0L, hit.second))) == null)
             }
-        } != null)
+        }) != null)
 }
 
 // Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
 // in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
 fun xaTgxChkCapture(nm: Any?, own: Any?): Any? {
-    if (xaSbHasP(nm, own) != null) {
+    if ((xaSbHasP(nm, own)) != null) {
         error("Trait error: this unit defines " + nm + ", which a constrained generic of a separately compiled unit calls; rename the local definition")
     } else {
         return true
@@ -3829,7 +3829,7 @@ fun xaTgxLinkPrivs(ls: Any?, own: Any?, mods: Any?, priv: Any?): Any? {
             ls.second,
             own,
             mods,
-            if (xaTgxPrivP(nth(0L, e), nth(4L, e), mods) != null) xaAvlPut(nth(0L, e), true, priv) else priv
+            if ((xaTgxPrivP(nth(0L, e), nth(4L, e), mods)) != null) xaAvlPut(nth(0L, e), true, priv) else priv
         )
     }
 }
@@ -3853,7 +3853,7 @@ fun xaTgxImports(recs: Any?, own: Any?, mods: Any?, defs: Any?, priv: Any?): Any
         val nm = nth(1L, r)
         val _cap = xaTgxChkCapture(nm, own)
         val _fcap = xaTgxChkCaptureAll(nth(5L, r), own)
-        val priv1 = if (xaTgxPrivP(nm, nth(2L, r), mods) != null) xaAvlPut(nm, true, priv) else priv
+        val priv1 = if ((xaTgxPrivP(nm, nth(2L, r), mods)) != null) xaAvlPut(nm, true, priv) else priv
         return xaTgxImports(
             recs.second,
             own,
@@ -3870,7 +3870,7 @@ fun xaTgxFirstPriv(ks: Any?, priv: Any?): Any? {
         ks == null -> {
             return null
         }
-        xaSbHasP(ks.first, priv) != null -> {
+        (xaSbHasP(ks.first, priv)) != null -> {
             return ks.first
         }
         else -> {
@@ -3918,7 +3918,7 @@ fun xaTgxGlobalize(forms: Any?, names: Any?, acc: Any?): Any? {
             return xaTgxGlobalize(
                 forms.second,
                 names,
-                Pair(if (nm != null && xaSbHasP(nm, names) != null) Pair("defun", f.second) else f, acc)
+                Pair(if (nm != null && (xaSbHasP(nm, names)) != null) Pair("defun", f.second) else f, acc)
             )
         }
     }
@@ -4017,15 +4017,15 @@ fun xaTgxValidDefP(f: Any?, nm: Any?): Any? {
         xaListLen(f) >= 4L &&
         symbolp(f.first) &&
         f.first != null &&
-        xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local") != null &&
+        (xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local")) != null &&
         pairp(nth(1L, f)) &&
-        xaProperListP(nth(1L, f)) != null &&
+        (xaProperListP(nth(1L, f))) != null &&
         symbolp((nth(1L, f)).first) &&
         ((nth(1L, f)).first) != null &&
         stringDowncase(((nth(1L, f)).first).toString()) == nm &&
-        xaTgxValidTpsP((nth(1L, f)).second) != null &&
-        xaTrCparamHdrP(nth(1L, f)) != null &&
-        xaProperListP(nth(2L, f)) != null &&
+        (xaTgxValidTpsP((nth(1L, f)).second)) != null &&
+        (xaTrCparamHdrP(nth(1L, f))) != null &&
+        (xaProperListP(nth(2L, f))) != null &&
         xaTgxHasBodyP(f.second.second.second) != null)
 }
 
@@ -4054,18 +4054,18 @@ fun xaTgxValidLinksP(ls: Any?, mod: Any?): Any? {
             return (pairp(e) &&
                 xaProperListP(e) != null &&
                 xaListLen(e) == 6L &&
-                xaTgxValidNameP(nth(0L, e)) != null &&
+                (xaTgxValidNameP(nth(0L, e))) != null &&
                 xaTrNameMod(nth(0L, e)) == mod &&
-                xaTgxFxInP(nth(1L, e), 0L, 4096L) != null &&
+                (xaTgxFxInP(nth(1L, e), 0L, 4096L)) != null &&
                 numberp(nth(2L, e)) &&
                 (f64p(nth(2L, e))) == null &&
-                xaFixnumFits(nth(2L, e)) != null &&
+                (xaFixnumFits(nth(2L, e))) != null &&
                 nth(2L, e) >= 0L &&
-                xaTgxFxInP(nth(3L, e), 0L, 1024L) != null &&
+                (xaTgxFxInP(nth(3L, e), 0L, 1024L)) != null &&
                 ((nth(4L, e)) == null || nth(4L, e) == true) &&
                 (mod != null || nth(4L, e) == true) &&
-                xaTgxValidStubP(nth(5L, e), nth(0L, e), nth(1L, e)) != null &&
-                xaTgxValidLinksP(ls.second, mod) != null)
+                (xaTgxValidStubP(nth(5L, e), nth(0L, e), nth(1L, e))) != null &&
+                (xaTgxValidLinksP(ls.second, mod)) != null)
         }
     }
 }
@@ -4107,7 +4107,7 @@ fun xaTgxValidStubP(st: Any?, nm: Any?, ar: Any?): Any? {
         st.first == "defun" &&
         xaListLen(st) >= 4L &&
         xaTgxValidStubTailP(st.second.second.second) != null &&
-        run {
+        (run {
             val hdr = nth(1L, st)
             ((symbolp(hdr) && hdr != null && stringDowncase(hdr.toString()) == nm) ||
                 (pairp(hdr) &&
@@ -4116,8 +4116,8 @@ fun xaTgxValidStubP(st: Any?, nm: Any?, ar: Any?): Any? {
                     hdr.first != null &&
                     stringDowncase(hdr.first.toString()) == nm &&
                     xaTgxAllSymsP(hdr.second) != null))
-        } != null &&
-        xaProperListP(nth(2L, st)) != null &&
+        }) != null &&
+        (xaProperListP(nth(2L, st))) != null &&
         xaRestMarkerIdx(nth(2L, st), 0L) < 0L &&
         xaXifParamCount(nth(2L, st), 0L) == ar)
 }
@@ -4130,11 +4130,11 @@ fun xaTgxValidMetaP(m: Any?): Any? {
         xaListLen(m) == 6L &&
         symbolp(m.first) &&
         stringDowncase(m.first.toString()) == "__xa_tgen_meta" &&
-        xaTgxValidNameP(nth(1L, m)) != null &&
+        (xaTgxValidNameP(nth(1L, m))) != null &&
         ((nth(2L, m)) == null || nth(2L, m) == true) &&
-        xaTgxValidDefP(nth(3L, m), nth(1L, m)) != null &&
-        xaTgxValidLinksP(nth(4L, m), xaTrNameMod(nth(1L, m))) != null &&
-        xaTgxValidFreesP(nth(5L, m)) != null)
+        (xaTgxValidDefP(nth(3L, m), nth(1L, m))) != null &&
+        (xaTgxValidLinksP(nth(4L, m), xaTrNameMod(nth(1L, m)))) != null &&
+        (xaTgxValidFreesP(nth(5L, m))) != null)
 }
 
 // Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
@@ -4158,7 +4158,7 @@ fun xaTgxDropNames(names: Any?, set: Any?, acc: Any?): Any? {
         names == null -> {
             return reverse(acc)
         }
-        xaSbHasP(names.first, set) != null -> {
+        (xaSbHasP(names.first, set)) != null -> {
             return xaTgxDropNames(names.second, set, acc)
         }
         else -> {
@@ -4188,7 +4188,7 @@ fun xaTgxChkStubsLoop(defs: Any?, used: Any?, ctx: Any?, acc: Any?): Any? {
             defs.second,
             used,
             ctx,
-            if (hit != null && xaSbHasP(xaTrChkName(nm), used) != null) Pair(xaTgxChkStub(nm, hit.second, ctx), acc) else acc
+            if (hit != null && (xaSbHasP(xaTrChkName(nm), used)) != null) Pair(xaTgxChkStub(nm, hit.second, ctx), acc) else acc
         )
     }
 }
@@ -4202,9 +4202,9 @@ fun xaTgxChkStub(nm: Any?, g: Any?, ctx: Any?): Any? {
     )
     val nhdr = Pair(sym(xaTrChkName(nm)), hps)
     val body = listOf(listOf("error", "unreachable: cross-unit template check stub"))
-    val tail = if (nth(5L, g) != null) Pair(nth(6L, g), body) else body
+    val tail = if ((nth(5L, g)) != null) Pair(nth(6L, g), body) else body
     val ret = xaTratFixTy(nth(4L, g), ab.first, ctx)
-    val full = if (nth(3L, g) != null) Pair("->", Pair(xaTrSplitRet(ret).first, tail)) else tail
+    val full = if ((nth(3L, g)) != null) Pair("->", Pair(xaTrSplitRet(ret).first, tail)) else tail
     return Pair("defun-local", Pair(nhdr, Pair(xaTrmpFixParams(nth(2L, g), ab.first, ctx, null), full)))
 }
 
@@ -4226,7 +4226,7 @@ fun xaTgxSigNames(items: Any?, acc: Any?): Any? {
         items == null -> {
             return acc
         }
-        (xaXifItemKindP(items.first, "xif-sig") != null && stringp(nth(1L, items.first))) -> {
+        ((xaXifItemKindP(items.first, "xif-sig")) != null && stringp(nth(1L, items.first))) -> {
             return xaTgxSigNames(items.second, xaAvlPut(stringDowncase(nth(1L, items.first)), true, acc))
         }
         else -> {
@@ -4257,7 +4257,7 @@ fun xaTgxLinkSigOne(ls: Any?, seen: Any?, acc: Any?): Any? {
         pairp(ls) == null -> {
             return Pair(seen, acc)
         }
-        xaSbHasP(nth(0L, ls.first), seen) != null -> {
+        (xaSbHasP(nth(0L, ls.first), seen)) != null -> {
             return xaTgxLinkSigOne(ls.second, seen, acc)
         }
         else -> {

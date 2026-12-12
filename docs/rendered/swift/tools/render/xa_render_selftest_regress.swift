@@ -153,7 +153,7 @@ func xarStWave2Typing(_ td: Any?) -> Any? {
                             "al_at(P, 0)"
                         )
                         let cmpSrcOk = (xarParseLisp(cmpSrc).0 != nil &&
-                            xarStMChk(
+                            (xarStMChk(
                                 cmpSrc,
                                 _has(
                                     "(type Score i64)",
@@ -166,9 +166,9 @@ func xarStWave2Typing(_ td: Any?) -> Any? {
                                     "(def- (const-fn a b) ((x a) (y b)) -> a"
                                 ),
                                 _no("(defun ", "(defun-local ")
-                            ) != nil)
+                            )) != nil)
                         let cmpAstOk = (xarParseLisp(cmpAst).0 != nil &&
-                            xarStMChk(
+                            (xarStMChk(
                                 cmpAst,
                                 _has(
                                     "(type score i64)",
@@ -181,7 +181,7 @@ func xarStWave2Typing(_ td: Any?) -> Any? {
                                     "(def- (const-fn a b)"
                                 ),
                                 _no("(fn nil ", "(defun ", "(defun-local ")
-                            ) != nil)
+                            )) != nil)
                         let ok = (pySynOk != nil &&
                             jsSynOk != nil &&
                             goFmtOk != nil &&
@@ -210,7 +210,7 @@ func xarStWave2Typing(_ td: Any?) -> Any? {
                                         "js_syn"(jsSynOk, jsSynErr),
                                         "gofmt"(goFmtOk, goFmtErr),
                                         "erlc"(erlcOk, erlcErr)
-                                    ) + " py_run=" + (pyRun != nil ? "t" : "nil:" + pyDet) + " js_run=" + (jsRun != nil ? "t" : "nil:" + jsDet) + xarStMFlags(
+                                    ) + " py_run=" + ((pyRun != nil ? "t" : "nil:" + pyDet)) + " js_run=" + ((jsRun != nil ? "t" : "nil:" + jsDet)) + xarStMFlags(
                                         "py"(pyChk),
                                         "js"(jsChk),
                                         "ts"(tsChk),
@@ -341,33 +341,33 @@ func xarStNeonN23N24N25(_ td: Any?) -> Any? {
                             lrsOk(lrsErr, "n25_let_fn.rs", letRs, "rust")
                         ),
                         ({
-                            let n23Chk = (!(xarStrContainsP(mPy, "defmacro(") != nil) &&
-                                !(xarStrContainsP(mJs, "defmacro(") != nil) &&
-                                !(xarStrContainsP(mTs, "defmacro(") != nil) &&
-                                !(xarStrContainsP(mRs, "defmacro(") != nil) &&
-                                xarHasAll(
+                            let n23Chk = (!((xarStrContainsP(mPy, "defmacro(")) != nil) &&
+                                !((xarStrContainsP(mJs, "defmacro(")) != nil) &&
+                                !((xarStrContainsP(mTs, "defmacro(")) != nil) &&
+                                !((xarStrContainsP(mRs, "defmacro(")) != nil) &&
+                                (xarHasAll(
                                     mPy,
                                     "# Top-level addition macro.\n# macro\ndef add_mac(a, b):",
                                     "# macro\ndef m_mac__try_it(thunk):",
                                     "# macro\ndef m_mac__when_mac(c, *body):"
-                                ) != nil &&
-                                xarHasAll(
+                                )) != nil &&
+                                (xarHasAll(
                                     mJs,
                                     "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)",
                                     "// macro\nfunction m_mac__whenMac(c, ...body)"
-                                ) != nil &&
-                                xarHasAll(
+                                )) != nil &&
+                                (xarHasAll(
                                     mTs,
                                     "import * as result from \"./result\";",
                                     "// macro\nexport function addMac(a: unknown, b: unknown): unknown",
                                     "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown"
-                                ) != nil &&
-                                xarHasAll(
+                                )) != nil &&
+                                (xarHasAll(
                                     mRs,
                                     "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val",
                                     "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val",
                                     "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val"
-                                ) != nil)
+                                )) != nil)
                             let impSPos = stringFind(tsOut, "import * as s from \"./str\";", 0)
                             let impSDup = (impSPos < 0 ? -1 : stringFind(tsOut, "import * as s from \"./str\";", impSPos + 1))
                             let nsAPos = stringFind(tsOut, "/** First module doc. */\nexport namespace mod_a", 0)
@@ -380,7 +380,7 @@ func xarStNeonN23N24N25(_ td: Any?) -> Any? {
                                 impJPos >= 0 &&
                                 nsBPos >= 0 &&
                                 impJPos < nsBPos &&
-                                xarStMChk(
+                                (xarStMChk(
                                     tsOut,
                                     _has(
                                         "import * as result from \"./result\";",
@@ -388,7 +388,7 @@ func xarStNeonN23N24N25(_ td: Any?) -> Any? {
                                         "  /** Child doc after imports. */\n  export function fa("
                                     ),
                                     _no("  import ")
-                                ) != nil)
+                                )) != nil)
                             let n25Chk = xarStMChk(
                                 letRs,
                                 _has(
@@ -641,8 +641,8 @@ func xarStT7TypesAllLangs(_ td: Any?) -> Any? {
                         )
                         let cmpOk = (xarParseLisp(cmpSrc).0 != nil &&
                             xarParseLisp(cmpAst).0 != nil &&
-                            !(xarStrContainsP(cmpAst, "verylongreturntypename\n      nil") != nil) &&
-                            xarHasAll(
+                            !((xarStrContainsP(cmpAst, "verylongreturntypename\n      nil")) != nil) &&
+                            (xarHasAll(
                                 cmpSrc,
                                 "(? i64)",
                                 "(tuple i64 str bool)",
@@ -652,8 +652,8 @@ func xarStT7TypesAllLangs(_ td: Any?) -> Any? {
                                 "(def (option-map a b !e)",
                                 "(lambda ((x i64) y) -> i64",
                                 "(bind ((a i64) (b str))"
-                            ) != nil &&
-                            xarHasAll(
+                            )) != nil &&
+                            (xarHasAll(
                                 cmpAst,
                                 "(? i64)",
                                 "(tuple i64 str bool)",
@@ -663,7 +663,7 @@ func xarStT7TypesAllLangs(_ td: Any?) -> Any? {
                                 "(def (option-map a b !e)",
                                 "(lambda ((x i64) y) -> i64",
                                 "(bind ((a i64) (b str))"
-                            ) != nil)
+                            )) != nil)
                         let ok = (pySynOk != nil &&
                             jsSynOk != nil &&
                             tsOk != nil &&
@@ -691,7 +691,7 @@ func xarStT7TypesAllLangs(_ td: Any?) -> Any? {
                                         "ts"(tsOk, tsErr),
                                         "go"(goOk, goErr),
                                         "erl"(erlOk, erlErr)
-                                    ) + " py-run=" + (pyRun != nil ? "t" : "nil(" + pyDet + ")") + " js-run=" + (jsRun != nil ? "t" : "nil(" + jsDet + ")") + xarStMFlags(
+                                    ) + " py-run=" + ((pyRun != nil ? "t" : "nil(" + pyDet + ")")) + " js-run=" + ((jsRun != nil ? "t" : "nil(" + jsDet + ")")) + xarStMFlags(
                                         "py"(pyChk),
                                         "js"(jsChk),
                                         "ts-c"(tsChk),
@@ -767,7 +767,7 @@ func xarStReadableMultiline(_ td: Any?) -> Any? {
                                 _no("func() bool { _, ok :=", "&& func(")
                             )
                             let jsClean = xarStMChk(js, _has("const replyPid = __xar_m.replyPid;"), _no("&& ((replyPid"))
-                            let pyClean = (xarStrContainsP(py, "\n            (a > 0) and\n") != nil &&
+                            let pyClean = ((xarStrContainsP(py, "\n            (a > 0) and\n")) != nil &&
                                 xarWrapPyCond("(a) and\n(b)") == "(\n    (a) and\n    (b)\n)")
                             let lensOk = (mxPy <= 125 && mxRs <= 125 && mxGo <= 105 && mxEr <= 175)
                             let ok = (pyOk != nil &&
@@ -800,7 +800,7 @@ func xarStR17ImproperCaseOk(_ forms: Any?, _ langs: Any?) -> Any? {
     } else {
         let lg = langs.0
         let tr = xaTry({ xarRenderProgram(forms, lg, nil) })
-        if (vecp(tr) && tr[0] == "err" && xarStrContainsP(String(tr[1]), "proper list") != nil) {
+        if (vecp(tr) && tr[0] == "err" && (xarStrContainsP(String(tr[1]), "proper list")) != nil) {
             return xarStR17ImproperCaseOk(forms, langs.1)
         } else {
             return nil
@@ -892,19 +892,19 @@ func xarStNeonR1R9(_ td: Any?) -> Any? {
                                 "r8 f64-vec js",
                                 td + "/x"
                             )
-                            let txtOk = (xarStMChk(
+                            let txtOk = ((xarStMChk(
                                     r2Rs,
                                     _has("#[repr(transparent)]", "pub struct Score(pub i64);"),
                                     _no("newtype(", "al_toplevel")
-                                ) != nil &&
-                                xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]") != nil &&
-                                xarStrContainsP(r2Go, "alList(alSym(\"unquote\"), alUnquote(x))") != nil &&
-                                xarStMChk(r3Ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;")) != nil &&
-                                xarStMChk(r456Erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)")) != nil &&
-                                xarStrContainsP(r8Go, "alVecFromList(") != nil &&
-                                xarHasAll(r9Py, "def sum_all(a, *xs):", "def m_var(*xs):") != nil &&
-                                xarHasAll(r9Go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any") != nil &&
-                                xarHasAll(r9Erl, "sum_all(1, [2, 3])", "m_var([4, 5, 6])") != nil)
+                                )) != nil &&
+                                (xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]")) != nil &&
+                                (xarStrContainsP(r2Go, "alList(alSym(\"unquote\"), alUnquote(x))")) != nil &&
+                                (xarStMChk(r3Ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;"))) != nil &&
+                                (xarStMChk(r456Erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)"))) != nil &&
+                                (xarStrContainsP(r8Go, "alVecFromList(")) != nil &&
+                                (xarHasAll(r9Py, "def sum_all(a, *xs):", "def m_var(*xs):")) != nil &&
+                                (xarHasAll(r9Go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any")) != nil &&
+                                (xarHasAll(r9Erl, "sum_all(1, [2, 3])", "m_var([4, 5, 6])")) != nil)
                             let allOk = (ok1j != nil &&
                                 ok1t != nil &&
                                 ok1g != nil &&
@@ -1052,21 +1052,21 @@ func xarStNeonR10R17(_ td: Any?) -> Any? {
                             td + "/x"
                         )
                         let ok17b = xarStR17ImproperCaseOk(p17b.1, ["py", "js", "ts", "rust", "go", "erl"])
-                        let txtOk = (xarHasAll(r10Erl, "al_f64(", "error:badarg ->", "_h") != nil &&
-                            xarHasAll(
+                        let txtOk = ((xarHasAll(r10Erl, "al_f64(", "error:badarg ->", "_h")) != nil &&
+                            (xarHasAll(
                                 r11Go,
                                 "if __xar_v, ok := __xar_m.(Va); ok",
                                 "if __xar_v, ok := __xar_m.(Vb); ok",
                                 "x := __xar_v.V"
-                            ) != nil &&
+                            )) != nil &&
                             bytesFindByte(r12Py, 0, 0) < 0 &&
-                            !(xarStrContainsP(r13Py, "GBox = GBox[A]") != nil) &&
-                            xarStMChk(r13Go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface")) != nil &&
-                            xarHasAll(r14Py, "from __future__ import annotations", "al_div(1.0, 0.0)") != nil &&
-                            xarStrContainsP(r15Js, "al_equal(") != nil &&
-                            xarStrContainsP(r16Go, "alShl(1, 64)") != nil &&
-                            xarHasAll(r16Erl, "(64 band 63)", "al_cons(1, T)") != nil &&
-                            xarHasAll(r17Out, "; Alien: (defun f (x)", "(def f (x) (cat x \"!\"))") != nil)
+                            !((xarStrContainsP(r13Py, "GBox = GBox[A]")) != nil) &&
+                            (xarStMChk(r13Go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface"))) != nil &&
+                            (xarHasAll(r14Py, "from __future__ import annotations", "al_div(1.0, 0.0)")) != nil &&
+                            (xarStrContainsP(r15Js, "al_equal(")) != nil &&
+                            (xarStrContainsP(r16Go, "alShl(1, 64)")) != nil &&
+                            (xarHasAll(r16Erl, "(64 band 63)", "al_cons(1, T)")) != nil &&
+                            (xarHasAll(r17Out, "; Alien: (defun f (x)", "(def f (x) (cat x \"!\"))")) != nil)
                         let allOk = (ok10 != nil &&
                             ok10r != nil &&
                             ok11 != nil &&
@@ -1187,26 +1187,26 @@ func xarStNeonAdvH1H6(_ td: Any?) -> Any? {
                             "[2, 1, 1, [None, 99, True], [99, 0, None], [99, 5, None], None, 2, 0, 1]"
                         )
                         let ok3p = xarStRunPy(td, "h3 multi-variant py", h3Py, "print(main())", "[[9, 0], [9, 0]]")
-                        let txtOk = (xarHasAll(h1Go, "alTruthy(t)", "alAnd(t,", "alOr(t,") != nil &&
-                            xarHasAll(h1Erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))") != nil &&
-                            xarStMChk(h2aTs, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b.")) != nil &&
-                            xarHasAll(h2bTs, "import * as a_2 from \"./ext/pkg\";", "a_2.g()") != nil &&
-                            xarHasAll(
+                        let txtOk = ((xarHasAll(h1Go, "alTruthy(t)", "alAnd(t,", "alOr(t,")) != nil &&
+                            (xarHasAll(h1Erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))")) != nil &&
+                            (xarStMChk(h2aTs, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b."))) != nil &&
+                            (xarHasAll(h2bTs, "import * as a_2 from \"./ext/pkg\";", "a_2.g()")) != nil &&
+                            (xarHasAll(
                                 h2cTs,
                                 "import * as s from \"./ext/foo\";",
                                 "import * as s_2 from \"./ext/bar\";",
                                 "s_2.b()"
-                            ) != nil &&
-                            xarHasAll(
+                            )) != nil &&
+                            (xarHasAll(
                                 h3Go,
                                 "type GBoxVariant[A any] struct",
                                 "GBoxVariant[int64]{V: 9}",
                                 "GEmpty[int64]{}",
                                 "type BoxVariant struct",
                                 "BoxVariant{V: 9}"
-                            ) != nil &&
-                            xarHasAll(h4Erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})") != nil &&
-                            xarStMChk(h6Rs, _has("pub fn _wild(", "_wild(0)"), _no("pub fn _(")) != nil)
+                            )) != nil &&
+                            (xarHasAll(h4Erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})")) != nil &&
+                            (xarStMChk(h6Rs, _has("pub fn _wild(", "_wild(0)"), _no("pub fn _("))) != nil)
                         let allOk = (ok1j != nil &&
                             ok1e != nil &&
                             ok2a != nil &&
@@ -1271,14 +1271,14 @@ func xarStNeonAdvM1L2(_ td: Any?) -> Any? {
                             "3.5 inf -inf True"
                         )
                         let okl2 = xarStRunPy(td, "l2 py param ann", l2Py, "print(main())", "7")
-                        let txtOk = (xarHasAll(m3Go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)") != nil &&
-                            xarHasAll(
+                        let txtOk = ((xarHasAll(m3Go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)")) != nil &&
+                            (xarHasAll(
                                 m4Go,
                                 "func() bool { x := __xar_m.(Va).V; _ = x; return (x > 0) }()",
                                 "func() bool { x := __xar_m.(Vb).V; _ = x; return (x > 0) }()"
-                            ) != nil &&
-                            xarStrContainsP(l1Go, "alVecSum(") != nil &&
-                            xarStrContainsP(l2Py, "from __future__ import annotations") != nil)
+                            )) != nil &&
+                            (xarStrContainsP(l1Go, "alVecSum(")) != nil &&
+                            (xarStrContainsP(l2Py, "from __future__ import annotations")) != nil)
                         let allOk = (ok1j != nil &&
                             ok1t != nil &&
                             ok3g != nil &&
@@ -1327,18 +1327,18 @@ func xarStNeonAdvExtra(_ td: Any?) -> Any? {
         xarSafeUnlink(fT2)
         xarSafeUnlink(fGo)
         let okp = xarStRunPy(td, "py top annotated let", pPy, "print(x)", "7")
-        let txtOk = (xarStMChk(
+        let txtOk = ((xarStMChk(
                 t1Ts,
                 _has("import { join, dir } from \"./path\";", "import { base } from \"./path\";"),
                 _no("import { join } from")
-            ) != nil &&
-            xarHasAll(t2Ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()") != nil &&
-            xarStMChk(
+            )) != nil &&
+            (xarHasAll(t2Ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()")) != nil &&
+            (xarStMChk(
                 gGo,
                 _has("panic(\"non-exhaustive\")", "return GBoxVariant[int64]{V: n}", "return GEmpty[int64]{}"),
                 _no("return nil")
-            ) != nil &&
-            xarStrContainsP(pPy, "from __future__ import annotations") != nil)
+            )) != nil &&
+            (xarStrContainsP(pPy, "from __future__ import annotations")) != nil)
         let allOk = (okt1 != nil && okt2 != nil && okg != nil && okp != nil && txtOk != nil)
         return (allOk, (allOk != nil ? "" : "extra[t1=" + xarOkstr(okt1, et1) + " t2=" + xarOkstr(okt2, et2) + " go=" + xarOkstr(okg, eg) + xarStMFlags("py"(okp), "txt"(txtOk)) + "]"))
     }
@@ -1467,10 +1467,10 @@ func xarStValidateAll7(_ td: Any?, _ tag: Any?, _ rv: Any?, _ rustLive: Any?) ->
 /// Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
 /// struct record, enum and variants on every target (AdvRev-B R1 regression).
 func xarStW8SlashAdtOk(_ rv: Any?) -> Any? {
-    return (xarHasAll(rv[0], "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA") != nil &&
-        xarHasAll(rv[1], "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"") != nil &&
-        xarHasAll(rv[2], "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"") != nil &&
-        xarHasAll(
+    return ((xarHasAll(rv[0], "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA")) != nil &&
+        (xarHasAll(rv[1], "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"")) != nil &&
+        (xarHasAll(rv[2], "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"")) != nil &&
+        (xarHasAll(
             rv[3],
             "pub struct SDivA",
             "pub enum DDivA",
@@ -1478,46 +1478,46 @@ func xarStW8SlashAdtOk(_ rv: Any?) -> Any? {
             "SDivA { x }",
             "DDivA::VDivA(y)",
             "DDivA::WDivA(z)"
-        ) != nil &&
-        !(xarStrContainsP(rv[3], "VDivDDivA") != nil) &&
-        !(xarStrContainsP(rv[3], "SDivA(x)") != nil) &&
-        xarHasAll(rv[4], "type SDivA struct", "type VDivA struct", "type WDivA struct") != nil &&
-        xarHasAll(
+        )) != nil &&
+        !((xarStrContainsP(rv[3], "VDivDDivA")) != nil) &&
+        !((xarStrContainsP(rv[3], "SDivA(x)")) != nil) &&
+        (xarHasAll(rv[4], "type SDivA struct", "type VDivA struct", "type WDivA struct")) != nil &&
+        (xarHasAll(
             rv[5],
             "-record(s_div_a, {x})",
             "#s_div_a{x = X}",
             "{v_div_a, Y}",
             "{w_div_a, Z}",
             "make_s_div_a(10)"
-        ) != nil &&
-        !(xarStrContainsP(rv[5], "#s__a{") != nil) &&
-        !(xarStrContainsP(rv[5], "{a, Y}") != nil) &&
-        xarHasAll(
+        )) != nil &&
+        !((xarStrContainsP(rv[5], "#s__a{")) != nil) &&
+        !((xarStrContainsP(rv[5], "{a, Y}")) != nil) &&
+        (xarHasAll(
             rv[6],
             "(struct |S/a| (x i64))",
             "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))",
             "(|make-S/a| 10)"
-        ) != nil)
+        )) != nil)
 }
 
 /// Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
 /// top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
 func xarStW8SlashModOk(_ rv: Any?, _ rva: Any?) -> Any? {
-    return (xarHasAll(rv[0], "class M__MyStruct:", "class MDivS:", "m__foo()") != nil &&
-        xarHasAll(rv[3], "pub struct MDivS", "MDivD::MDivV", "m::foo()") != nil &&
-        !(xarStrContainsP(rv[3], "MDivMDivD") != nil) &&
-        xarHasAll(rv[5], "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()") != nil &&
-        xarHasAll(rva[0], "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()") != nil &&
-        !(xarStrContainsP(rva[0], "m__s_x") != nil) &&
-        xarHasAll(rva[3], "m_div_s_x(make_m_div_s(6))", "m::foo()") != nil &&
-        !(xarStrContainsP(rva[3], "m::s_x") != nil) &&
-        xarHasAll(
+    return ((xarHasAll(rv[0], "class M__MyStruct:", "class MDivS:", "m__foo()")) != nil &&
+        (xarHasAll(rv[3], "pub struct MDivS", "MDivD::MDivV", "m::foo()")) != nil &&
+        !((xarStrContainsP(rv[3], "MDivMDivD")) != nil) &&
+        (xarHasAll(rv[5], "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()")) != nil &&
+        (xarHasAll(rva[0], "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()")) != nil &&
+        !((xarStrContainsP(rva[0], "m__s_x")) != nil) &&
+        (xarHasAll(rva[3], "m_div_s_x(make_m_div_s(6))", "m::foo()")) != nil &&
+        !((xarStrContainsP(rva[3], "m::s_x")) != nil) &&
+        (xarHasAll(
             rva[5],
             "m_div_s_x(#m_div_s{x = Val}) -> Val.",
             "m_div_s_x(make_m_div_s(6))",
             "m__foo()"
-        ) != nil &&
-        !(xarStrContainsP(rva[5], "m__s_x") != nil))
+        )) != nil &&
+        !((xarStrContainsP(rva[5], "m__s_x")) != nil))
 }
 
 /// Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
@@ -1542,8 +1542,8 @@ func xarStW8CtorMangle(_ td: Any?) -> Any? {
         let (ok5, e5) = xarValidateRust(f5, td)
         xarSafeUnlink(f4)
         xarSafeUnlink(f5)
-        let namesOk = (xarHasAll(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2") != nil &&
-            xarHasAll(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64") != nil)
+        let namesOk = ((xarHasAll(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2")) != nil &&
+            (xarHasAll(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64")) != nil)
         let ok = (ok4 != nil && ok5 != nil && namesOk != nil)
         return [
             ok,
@@ -1619,18 +1619,18 @@ func xarStW8BugRender(_ td: Any?) -> Any? {
                     let (ok3, e3) = xarStValidateAll7(td, "w8_s3", rv3, true)
                     let (ok3m, e3m) = xarStValidateAll7(td, "w8_s3m", rv3m, true)
                     let (ok3a, e3a) = xarStValidateAll7(td, "w8_s3a", rv3a, nil)
-                    let t1Ok = (xarHasAll(r1Py, "type TDivA =", "class SDivA:") != nil &&
-                        xarHasAll(r1Js, "TDivA", "class SDivA") != nil &&
-                        xarHasAll(r1Ts, "export type TDivA =", "export interface SDivA") != nil &&
-                        xarHasAll(r1Rs, "pub type TDivA =", "pub struct SDivA") != nil &&
-                        xarHasAll(r1Go, "type TDivA =", "type SDivA struct") != nil &&
-                        !(xarStrContainsP(r1Py, "t.TDivA") != nil) &&
-                        !(xarStrContainsP(r1Rs, "t::TDivA") != nil) &&
-                        !(xarStrContainsP(r1Go, "t.TDivA") != nil))
-                    let tmOk = (xarHasAll(r1mPy, "type MDivA =", "M__MyStruct") != nil &&
-                        xarHasAll(r1mTs, "export type MDivA =", "m.MyStruct") != nil &&
-                        xarHasAll(r1mRs, "pub type MDivA =", "m::MyStruct") != nil &&
-                        xarHasAll(r1mGo, "type MDivA =", "M__MyStruct") != nil)
+                    let t1Ok = ((xarHasAll(r1Py, "type TDivA =", "class SDivA:")) != nil &&
+                        (xarHasAll(r1Js, "TDivA", "class SDivA")) != nil &&
+                        (xarHasAll(r1Ts, "export type TDivA =", "export interface SDivA")) != nil &&
+                        (xarHasAll(r1Rs, "pub type TDivA =", "pub struct SDivA")) != nil &&
+                        (xarHasAll(r1Go, "type TDivA =", "type SDivA struct")) != nil &&
+                        !((xarStrContainsP(r1Py, "t.TDivA")) != nil) &&
+                        !((xarStrContainsP(r1Rs, "t::TDivA")) != nil) &&
+                        !((xarStrContainsP(r1Go, "t.TDivA")) != nil))
+                    let tmOk = ((xarHasAll(r1mPy, "type MDivA =", "M__MyStruct")) != nil &&
+                        (xarHasAll(r1mTs, "export type MDivA =", "m.MyStruct")) != nil &&
+                        (xarHasAll(r1mRs, "pub type MDivA =", "m::MyStruct")) != nil &&
+                        (xarHasAll(r1mGo, "type MDivA =", "M__MyStruct")) != nil)
                     let c2Ok = xarStMChk(
                         r2Cmp,
                         _has(
@@ -1860,7 +1860,7 @@ func xarStT9aCppExtraSrc() -> Any? {
 /// typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
 /// `const std::vector<T>&` parameter the call site fills with a braced list.
 func xarStT9aCppOk(_ cppOut: Any?, _ cppX: Any?) -> Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             cppOut,
             _has(
                 "template <typename M = void>\nstruct AlPid {",
@@ -1883,20 +1883,20 @@ func xarStT9aCppOk(_ cppOut: Any?, _ cppX: Any?) -> Any? {
                 "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})"
             ),
             _no("Or<", ", _rest", "using AlPid = int64_t;")
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             cppX,
             "using AnyWorker = AlPid<>;",
             "using Nested = AlVal /* int64_t | std::string | bool */;",
             "[[nodiscard]] AlPid<> t9a_cpp_any_pid(AlPid<> p) {"
-        ) != nil)
+        )) != nil)
 }
 
 /// Assert both compact rewriters round-trip every Wave-T9A form verbatim and still re-read as Alien.
 func xarStT9aCmpOk(_ cmpSrc: Any?, _ cmpAst: Any?) -> Any? {
     return (xarParseLisp(cmpSrc).0 != nil &&
         xarParseLisp(cmpAst).0 != nil &&
-        xarHasAll(
+        (xarHasAll(
             cmpSrc,
             "(type IntOrStr (or i64 str))",
             "(type IntWorker (pid i64))",
@@ -1905,8 +1905,8 @@ func xarStT9aCmpOk(_ cmpSrc: Any?, _ cmpAst: Any?) -> Any? {
             "&rest (xs (list i64))",
             "(def t9a-str-rest (&rest (ss (list str))) -> i64",
             "(def t9a-plain-rest ((a i64) &rest xs) -> i64"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             cmpAst,
             "(type intorstr (or i64 str))",
             "(type intworker (pid i64))",
@@ -1914,7 +1914,7 @@ func xarStT9aCmpOk(_ cmpSrc: Any?, _ cmpAst: Any?) -> Any? {
             "&rest (xs (list i64))",
             "(def t9a-str-rest (&rest (ss (list str))) -> i64",
             "(def t9a-plain-rest ((a i64) &rest xs) -> i64"
-        ) != nil)
+        )) != nil)
 }
 
 /// Check Wave-T9A closed unions, typed actor handles and variadics across the render targets.
@@ -1983,14 +1983,14 @@ func xarStT9aTypesAllLangs(_ td: Any?) -> Any? {
                             let jsChk = xarStT9aJsOk(js)
                             let tsChk = xarStT9aTsOk(ts)
                             let rsChk = (xarStT9aRsOk(rs) != nil &&
-                                xarHasAll(
+                                (xarHasAll(
                                     rsLive,
                                     "pub type Nested = AlienVal<(i64, String, bool)>;",
                                     "pub fn t9a_rs_union(x: AlienVal<(i64, String)>) -> AlienVal<(i64, String)> {",
                                     "pub fn t9a_rs_pid(p: Pid<i64>) -> Pid<i64> {",
                                     "pub fn t9a_rs_rest(a: i64, xs: Vec<i64>) -> i64 {",
                                     "(t9a_rs_rest(1, vec![2, 3, 4]) + t9a_rs_rest(5, vec![]))"
-                                ) != nil)
+                                )) != nil)
                             let goChk = xarStT9aGoOk(goOut)
                             let erlChk = xarStT9aErlOk(erlOut)
                             let cmpOk = xarStT9aCmpOk(cmpSrc, cmpAst)
@@ -2029,7 +2029,7 @@ func xarStT9aTypesAllLangs(_ td: Any?) -> Any? {
                                             "erl"(erlOk, erlErr),
                                             "cpp"(cppOk, cppErr),
                                             "cppx"(cppxOk, cppxErr)
-                                        ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + (jsRun != nil ? "t" : "nil(" + jsDet + ")") + xarStMFlags(
+                                        ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + ((jsRun != nil ? "t" : "nil(" + jsDet + ")")) + xarStMFlags(
                                             "py"(pyChk),
                                             "js"(jsChk),
                                             "ts-c"(tsChk),
@@ -2246,7 +2246,7 @@ func xarStT9aFixTsOk(_ ts: Any?) -> Any? {
 /// Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
 /// `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
 func xarStT9aFixRsOk(_ rs: Any?, _ rsLive: Any?) -> Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             rs,
             _has(
                 "pub type T9afIds = Vec<i64>;",
@@ -2258,13 +2258,13 @@ func xarStT9aFixRsOk(_ rs: Any?, _ rsLive: Any?) -> Any? {
                 "})(n, vec![4, 5])"
             ),
             _no("Vec<T9afIds>")
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             rsLive,
             "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {",
             "pub fn t9af_rs_null(x: Option<i64>) -> Option<i64> {",
             "t9af_rs_rest(n, vec![4, 5])"
-        ) != nil)
+        )) != nil)
 }
 
 /// Assert the Go view keeps the aliased `&rest` tail as a native `...int64` variadic and renders both
@@ -2411,7 +2411,7 @@ func xarStT9aFixes(_ td: Any?) -> Any? {
                                             "erl"(erlOk, erlErr),
                                             "cpp"(cppOk, cppErr),
                                             "or-cpp"(orcOk, orcErr)
-                                        ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + (jsRun != nil ? "t" : "nil(" + jsDet + ")") + xarStMFlags(
+                                        ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + ((jsRun != nil ? "t" : "nil(" + jsDet + ")")) + xarStMFlags(
                                             "py"(pyChk),
                                             "js"(jsChk),
                                             "ts-c"(tsChk),
@@ -2478,7 +2478,7 @@ func xarStCppRegress(_ td: Any?) -> Any? {
         let dosOk = ({
             let dosCpp = xarStMR(presDos.1, "cpp", nil)
             let ms = xarMsSince(t0)
-            return (ms < 250 && xarStrContainsP(dosCpp, "p.x->x->x") != nil)
+            return (ms < 250 && (xarStrContainsP(dosCpp, "p.x->x->x")) != nil)
         }())
         let regRes = ({
             let cppCode = xarStMRs(regSrc, presReg.1, "cpp", true)
@@ -2490,7 +2490,7 @@ func xarStCppRegress(_ td: Any?) -> Any? {
             xarCppSanitizeIdent("a____b", dunderKw) == "a_x_x_x_b" &&
             stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0) < 0)
         let txtOk = (dunderOk != nil &&
-            xarStMChk(
+            (xarStMChk(
                 regRes,
                 _has(
                     "OkT",
@@ -2507,7 +2507,7 @@ func xarStCppRegress(_ td: Any?) -> Any? {
                     "// effects: !io"
                 ),
                 _no("... return", "__xar_", "__v")
-            ) != nil)
+            )) != nil)
         let cp = xarPathJoin(td, "cpp_regress.cpp")
         writeFile(cp, regRes + driverCpp)
         let (gOk, gErr) = xarCompileRunCpp("g++", cp, td, "CPP20_REGRESS_OK\n")
@@ -2625,10 +2625,10 @@ func xarStRenderEscInject(_ td: Any?) -> Any? {
             )
         )
         let cppOk = xarStMChk(cpp, _has("\\ //"), _no("\nevil_param", "\nevil_eff2", "??=", rlo))
-        let otherOk = (xarStMChk(go, _no("\nevil_param", "\nevil_eff2", rlo)) != nil &&
-            xarStMChk(erl, _no("\nevil_param", "\nevil_eff2", rlo)) != nil &&
-            xarStMChk(sw, _no("\nevil_param", "\nevil_eff2", rlo)) != nil &&
-            xarStMChk(kt, _no("\nevil_param", "\nevil_eff2", rlo)) != nil)
+        let otherOk = ((xarStMChk(go, _no("\nevil_param", "\nevil_eff2", rlo))) != nil &&
+            (xarStMChk(erl, _no("\nevil_param", "\nevil_eff2", rlo))) != nil &&
+            (xarStMChk(sw, _no("\nevil_param", "\nevil_eff2", rlo))) != nil &&
+            (xarStMChk(kt, _no("\nevil_param", "\nevil_eff2", rlo))) != nil)
         let pyb = xarWhichCached("python3", td)
         let nodeb = xarWhichCached("node", td)
         let pyf = xarPathJoin(td, "esc_inj.py")

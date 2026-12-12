@@ -517,13 +517,13 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 /// Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 [[nodiscard]] std::vector<AlVal> xal_self_test_build_obj2() {
   return xal_binds(
-    (c1(r1, l1))(xal_emit_rip(
+    ((c1(r1, l1))(xal_emit_rip(
       nullptr,
       {},
       int64_t{0},
       xal_bytes_of(sexp(int64_t{72}, int64_t{141}, int64_t{5})),
       "xg_const_val"
-    ))(c2(l2)(xal_emit_raw(
+    )))(c2(l2)(xal_emit_raw(
       c1,
       l1,
       xal_bytes_of(
@@ -564,13 +564,13 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
       const auto c5 = al_if((pad > int64_t{0}), [&]() { return al_cons(xal_nops(pad), c4); }, [&]() { return c4; });
       const auto fn_off = al_fx_add(l4, pad);
       return xal_binds(
-        (c6(r6, l6))(xal_emit_rip(
+        ((c6(r6, l6))(xal_emit_rip(
           c5,
           r3,
           fn_off,
           xal_bytes_of(sexp(int64_t{72}, int64_t{141}, int64_t{53})),
           "obj2_glob_bounds"
-        ))(c7(l7)(xal_emit_raw(
+        )))(c7(l7)(xal_emit_raw(
           c6,
           l6,
           xal_bytes_of(

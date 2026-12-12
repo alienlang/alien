@@ -269,11 +269,11 @@ private fun xalStT15PrepMods(tmpDir: String, usePre: Any?): Any? {
                 return listOf("T15 module positive failed to extract: " + code)
             } else {
                 val p = tmpDir + "/t15_mods.lean"
-                val hasModel = (!(xalStrContainsP(code, "sorry") != null) &&
-                    xalStrContainsP(code, "theorem demo1_spec") != null &&
-                    xalStrContainsP(code, "theorem demo2_spec") != null &&
-                    xalStrContainsP(code, "theorem m2_z_spec") != null &&
-                    xalStrContainsP(code, "def __xt15_impl_sqz2fseq_str_sqz2fseqz2dlen") != null)
+                val hasModel = (!((xalStrContainsP(code, "sorry")) != null) &&
+                    (xalStrContainsP(code, "theorem demo1_spec")) != null &&
+                    (xalStrContainsP(code, "theorem demo2_spec")) != null &&
+                    (xalStrContainsP(code, "theorem m2_z_spec")) != null &&
+                    (xalStrContainsP(code, "def __xt15_impl_sqz2fseq_str_sqz2fseqz2dlen")) != null)
                 val nr = run {
                     writeFile(p, code)
                     xalStT15WriteModNegs(xalStT15ModKernelNegs(), tmpDir, usePre, 0L, null, null)
@@ -316,18 +316,18 @@ fun xalStPrepT15(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 val opn = xalStT15PredName("opn", null, forms)
                 val p = tmpDir + "/t15_types.lean"
                 val full = xalStT15Insert(leanCode, "T15Test", xalStT15PosThms(rec, ref, opn))
-                val hasModel = (xalStrContainsP(leanCode, "def " + rec + " (v : AVal) : Bool") != null &&
-                    xalStrContainsP(leanCode, "aMapNoDup v") != null &&
-                    xalStrContainsP(
+                val hasModel = ((xalStrContainsP(leanCode, "def " + rec + " (v : AVal) : Bool")) != null &&
+                    (xalStrContainsP(leanCode, "aMapNoDup v")) != null &&
+                    (xalStrContainsP(
                         leanCode,
                         "decide (aMapLenN v = 3 + (if aMapHasB v (AVal.sym \":timeout\") then 1 else 0))"
-                    ) != null &&
-                    xalStrContainsP(leanCode, "def " + ref + " (v : AVal) : Bool") != null &&
-                    xalStrContainsP(leanCode, "def __xt15_impl_convert_i64__bool_convert") != null &&
-                    xalStrContainsP(leanCode, "def __xt15_impl_seq_z28listz20i64z29_seqz2dlen") != null &&
-                    xalStrContainsP(leanCode, "def sum_seq__xt15_z28listz20i64z29") != null &&
-                    xalStrContainsP(leanCode, "theorem demo4_spec") != null)
-                val noSorrySrc = !(xalStrContainsP(full, "sorry") != null)
+                    )) != null &&
+                    (xalStrContainsP(leanCode, "def " + ref + " (v : AVal) : Bool")) != null &&
+                    (xalStrContainsP(leanCode, "def __xt15_impl_convert_i64__bool_convert")) != null &&
+                    (xalStrContainsP(leanCode, "def __xt15_impl_seq_z28listz20i64z29_seqz2dlen")) != null &&
+                    (xalStrContainsP(leanCode, "def sum_seq__xt15_z28listz20i64z29")) != null &&
+                    (xalStrContainsP(leanCode, "theorem demo4_spec")) != null)
+                val noSorrySrc = !((xalStrContainsP(full, "sorry")) != null)
                 val nr = run {
                     writeFile(p, full)
                     xalStT15WriteNegs(xalStT15NegThms(rec, ref, opn), leanCode, tmpDir, 0L, null, null)
@@ -359,9 +359,9 @@ private fun xalStT15NegsRefutedP(leanBin: Any?, tmpDir: Any?, resMap: Any?, keys
             val ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.first.first, keys.first.second, usePre)
             val both = nth(1L, ex) + "\n" + nth(2L, ex)
             return (!(nth(0L, ex) == 0L) &&
-                xalStrContainsP(both, "unsolved goals") != null &&
-                xalStrContainsP(both, "⊢ False") != null &&
-                xalStT15NegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre) != null)
+                (xalStrContainsP(both, "unsolved goals")) != null &&
+                (xalStrContainsP(both, "⊢ False")) != null &&
+                (xalStT15NegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre)) != null)
         }
     }
 }
@@ -389,9 +389,9 @@ fun xalStFinishT15(leanBin: Any?, tmpDir: Any?, prep: Any?, resMap: Any?, usePre
             val mex = xalStGetLeanRes(leanBin, tmpDir, resMap, "t15_mods", mp[2], usePre)
             val modsOk = (nth(0L, mex) == 0L &&
                 mp[3] != null &&
-                xalStNoSorryAxP(nth(1L, mex), nth(2L, mex)) != null &&
-                xalStNoWarnP(nth(1L, mex), nth(2L, mex)) != null &&
-                xalStT15NegsRefutedP(leanBin, tmpDir, resMap, mp[4], usePre) != null)
+                (xalStNoSorryAxP(nth(1L, mex), nth(2L, mex))) != null &&
+                (xalStNoWarnP(nth(1L, mex), nth(2L, mex))) != null &&
+                (xalStT15NegsRefutedP(leanBin, tmpDir, resMap, mp[4], usePre)) != null)
             val pass = (nth(0L, ex) == 0L &&
                 st[3] != null &&
                 noSorryAx != null &&

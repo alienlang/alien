@@ -6,7 +6,7 @@ func xaMtySpecP(_ q: Any?) -> Any? {
     return (pairp(q) &&
         symbolp(q.0) &&
         q.0 != nil &&
-        xaStrIn(
+        (xaStrIn(
             String(q.0),
             "__xa_many",
             "__xa_mty",
@@ -16,7 +16,7 @@ func xaMtySpecP(_ q: Any?) -> Any? {
             "__xa_mdflt",
             "__xa_mfld",
             "__xa_mchk"
-        ) != nil)
+        )) != nil)
 }
 
 /// Spec of a Wave-T18 marker `(__xa_uniq nil e nil (quote spec))` given its argument list, else nil.
@@ -29,7 +29,7 @@ func xaMtyMarkerSpec(_ args: Any?) -> Any? {
         pairp(args.1.1.1) &&
         args.1.1.1.1 == nil) {
         let q = nth(3, args)
-        if (pairp(q) && q.0 == "quote" && pairp(q.1) && xaMtySpecP(nth(1, q)) != nil) {
+        if (pairp(q) && q.0 == "quote" && pairp(q.1) && (xaMtySpecP(nth(1, q))) != nil) {
             return nth(1, q)
         } else {
             return nil
@@ -43,7 +43,7 @@ func xaMtyMarkerSpec(_ args: Any?) -> Any? {
 /// default); the other markers wrap compiler reads the legacy pass leaves unknown.
 func xaMtyLegacyInnerP(_ args: Any?) -> Any? {
     let spec = xaMtyMarkerSpec(args)
-    return (pairp(spec) && xaStrIn(String(spec.0), "__xa_mexh", "__xa_mdflt") != nil)
+    return (pairp(spec) && (xaStrIn(String(spec.0), "__xa_mexh", "__xa_mdflt")) != nil)
 }
 
 /// Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
@@ -60,7 +60,7 @@ func xaMtyMembersLoop(_ stk: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
             return xaMtyMembersLoop(xaAppendFast(nth(1, d), rem), subst, acc)
         } else if (pairp(d) && d.0 == "u") {
             return xaMtyMembersLoop((nth(1, d), (nth(2, d), rem)), subst, acc)
-        } else if xaGtypOrMemberP(d, acc) != nil {
+        } else if (xaGtypOrMemberP(d, acc)) != nil {
             return xaMtyMembersLoop(rem, subst, acc)
         } else {
             return xaMtyMembersLoop(rem, subst, (d, acc))
@@ -101,7 +101,7 @@ func xaMtyVarClasses(_ rawvars: Any?, _ acc: Any?) -> Any? {
 /// Classes of a nominal: one per variant for an ADT, `"S"` for a struct.
 func xaMtyNomClasses(_ nm: Any?, _ st0: Any?) -> Any? {
     let tm = xaSbGetVal(" ?typmeta:" + nm, st0)
-    if (pairp(tm) && nth(3, tm) != nil) {
+    if (pairp(tm) && (nth(3, tm)) != nil) {
         return xaMtyVarClasses(nth(2, tm), nil)
     } else {
         return ["S"]
@@ -114,11 +114,11 @@ func xaMtyBaseClasses(_ m: Any?, _ st0: Any?) -> Any? {
         return ["ANY"]
     } else if xaNtCodeP(m) != nil {
         return xaMtyNtClasses(xaNtCodeName(m), st0)
-    } else if xaStrIn(m, "i64", "fixnum") != nil {
+    } else if (xaStrIn(m, "i64", "fixnum")) != nil {
         return ["FIX"]
-    } else if xaStrIn(m, "int", "integer") != nil {
+    } else if (xaStrIn(m, "int", "integer")) != nil {
         return ["FIX", "BIG"]
-    } else if xaStrIn(m, "num", "number") != nil {
+    } else if (xaStrIn(m, "num", "number")) != nil {
         return ["FIX", "BIG", "F64"]
     } else if m == "f64" {
         return ["F64"]
@@ -136,7 +136,7 @@ func xaMtyBaseClasses(_ m: Any?, _ st0: Any?) -> Any? {
         return ["NIL", "PAIR"]
     } else if m == "pair" {
         return ["PAIR"]
-    } else if xaStrIn(m, "vec", "tuple") != nil {
+    } else if (xaStrIn(m, "vec", "tuple")) != nil {
         return ["VEC"]
     } else if m == "pvec" {
         return ["PVEC"]
@@ -220,7 +220,7 @@ func xaMtyNtTestAllP(_ c: Any?) -> Any? {
 /// Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
 /// its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
 func xaMtyNtRtMember(_ m: Any?, _ st0: Any?) -> Any? {
-    if xaMtyNtMemberP(m, st0) != nil {
+    if (xaMtyNtMemberP(m, st0)) != nil {
         return xaNteNameCode((stringp(m) ? xaNtCodeName(m) : nth(1, m)), st0)
     } else {
         return m
@@ -269,13 +269,13 @@ func xaMtyClasses(_ m: Any?, _ st0: Any?) -> Any? {
             return ["NIL", "PAIR"]
         } else if nm == "pair" {
             return ["PAIR"]
-        } else if xaStrIn(nm, "vec", "tuple") != nil {
+        } else if (xaStrIn(nm, "vec", "tuple")) != nil {
             return ["VEC"]
         } else if nm == "pvec" {
             return ["PVEC"]
         } else if nm == "map" {
             return ["MAP"]
-        } else if xaStrIn(nm, "pid", "future") != nil {
+        } else if (xaStrIn(nm, "pid", "future")) != nil {
             return ["K:" + nm]
         } else {
             return xaMtyNomClasses(nm, st0)
@@ -330,7 +330,7 @@ func xaMtyHasAnyP(_ atoms: Any?) -> Any? {
 
 /// True when string `s` starts with `pfx`.
 func xaMtyPfxP(_ s: Any?, _ pfx: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) >= Int64(pfx.count) && stringEqAt(s, 0, pfx) != nil)
+    return (stringp(s) && Int64(s.count) >= Int64(pfx.count) && (stringEqAt(s, 0, pfx)) != nil)
 }
 
 /// Evaluates a raw pattern type into `(term . refined-p)`; the expander wraps types naming a refined alias in
@@ -353,7 +353,7 @@ func xaMtySubP(_ m: Any?, _ tm: Any?, _ cx: Any?) -> Any? {
         return nil
     } else if m == tm {
         return true
-    } else if xaMtyHolesP([m], nth(0, cx), 0) != nil {
+    } else if (xaMtyHolesP([m], nth(0, cx), 0)) != nil {
         return nil
     } else {
         return ((xaGtypUnifyOne(m, tm, nth(3, cx))).0) != nil
@@ -371,14 +371,15 @@ func xaMtyHolesP(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
         let rem = stk.1
         if (n > 0 && d == nil) {
             return true
-        } else if (pairp(d) && xaStrIn(d.0, "g", "h", "m") != nil && pairp(d.1) && pairp(d.1.1)) {
-            if (xaMpatMemberEqualP(nil, nth(2, d)) != nil || xaMpatMemberEqualP("__het__", nth(2, d)) != nil) {
+        } else if (pairp(d) && (xaStrIn(d.0, "g", "h", "m")) != nil && pairp(d.1) && pairp(d.1.1)) {
+            if ((xaMpatMemberEqualP(nil, nth(2, d))) != nil ||
+                (xaMpatMemberEqualP("__het__", nth(2, d))) != nil) {
                 return true
             } else {
                 return xaMtyHolesP(xaAppendFast(nth(2, d), rem), subst, n + 1)
             }
         } else if (pairp(d) && d.0 == "fn") {
-            if (xaMpatMemberEqualP(nil, nth(1, d)) != nil || (nth(2, d)) == nil) {
+            if ((xaMpatMemberEqualP(nil, nth(1, d))) != nil || (nth(2, d)) == nil) {
                 return true
             } else {
                 return xaMtyHolesP((nth(2, d), xaAppendFast(nth(1, d), rem)), subst, n + 1)
@@ -389,12 +390,12 @@ func xaMtyHolesP(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
             } else {
                 return xaMtyHolesP((nth(2, d), rem), subst, n + 1)
             }
-        } else if (pairp(d) && xaStrIn(d.0, "?", "or", "u") != nil) {
+        } else if (pairp(d) && (xaStrIn(d.0, "?", "or", "u")) != nil) {
             return xaMtyHolesP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, n + 1)
         } else if (pairp(d) && d.0 == "uv") {
             return true
         } else if (stringp(d) &&
-            xaStrIn(d, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future") != nil) {
+            (xaStrIn(d, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future")) != nil) {
             return true
         } else {
             return xaMtyHolesP(rem, subst, n + 1)
@@ -404,8 +405,8 @@ func xaMtyHolesP(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
 
 /// True when a type carries an effect claim of either polarity (what a runtime test cannot check).
 func xaMtyClaimP(_ t0: Any?, _ subst: Any?) -> Any? {
-    return (xaGtypEffClaimPolP([(t0, true)], subst, 0) != nil ||
-        xaGtypEffClaimPolP([(t0, nil)], subst, 0) != nil)
+    return ((xaGtypEffClaimPolP([(t0, true)], subst, 0)) != nil ||
+        (xaGtypEffClaimPolP([(t0, nil)], subst, 0)) != nil)
 }
 
 /// Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
@@ -420,7 +421,7 @@ func xaMtyExactLoop(_ stk: Any?, _ cx: Any?) -> Any? {
         let rem = stk.1
         if d == nil {
             return xaMtyExactLoop(rem, cx)
-        } else if (pairp(d) && xaStrIn(d.0, "?", "or", "u") != nil) {
+        } else if (pairp(d) && (xaStrIn(d.0, "?", "or", "u")) != nil) {
             return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0, cx)), rem), cx)
         } else if xaNtCodeP(d) != nil {
             return nil
@@ -437,7 +438,7 @@ func xaMtyExactLoop(_ stk: Any?, _ cx: Any?) -> Any? {
             } else {
                 return xaMtyExactLoop(rem, cx)
             }
-        } else if (pairp(d) && d.0 == "g" && xaGtrecNameP(nth(1, d)) != nil) {
+        } else if (pairp(d) && d.0 == "g" && (xaGtrecNameP(nth(1, d))) != nil) {
             let fv = xaGtrecFlat(d, nth(0, cx))
             if xaGtrecFRow(fv) == nil {
                 return xaMtyExactLoop(xaMtyFieldTypes(xaGtrecFFields(fv), rem), cx)
@@ -461,12 +462,12 @@ func xaMtyFieldTypes(_ fs: Any?, _ rem: Any?) -> Any? {
 
 /// Exactness of a pattern type term (claims make any type inexact).
 func xaMtyExactP(_ tm: Any?, _ refined: Any?, _ cx: Any?) -> Any? {
-    return (refined == nil && (xaMtyClaimP(tm, nth(0, cx))) == nil && xaMtyExactLoop([tm], cx) != nil)
+    return (refined == nil && (xaMtyClaimP(tm, nth(0, cx))) == nil && (xaMtyExactLoop([tm], cx)) != nil)
 }
 
 /// Classes the plain-vector predicate `vecp` passes.
 func xaMtyVecpClsP(_ cls: Any?) -> Any? {
-    return (cls == "VEC" || cls == "S" || cls == "PVEC" || xaMtyPfxP(cls, "D:") != nil)
+    return (cls == "VEC" || cls == "S" || cls == "PVEC" || (xaMtyPfxP(cls, "D:")) != nil)
 }
 
 /// True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
@@ -488,7 +489,7 @@ func xaMtyVecSymP(_ m: Any?, _ hk: Any?, _ cx: Any?) -> Any? {
 func xaMtyHdrMemsP(_ ms: Any?, _ hk: Any?, _ st0: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if (ms.0 == "__het__" || xaMtyHdrClsP(xaMtyClasses(ms.0, st0), hk) != nil) {
+    } else if (ms.0 == "__het__" || (xaMtyHdrClsP(xaMtyClasses(ms.0, st0), hk)) != nil) {
         return true
     } else {
         return xaMtyHdrMemsP(ms.1, hk, st0)
@@ -501,8 +502,8 @@ func xaMtyHdrClsP(_ cs: Any?, _ hk: Any?) -> Any? {
     if cs == nil {
         return nil
     } else if (cs.0 == "ANY" ||
-        (!(hk == "D") && (xaStrIn(cs.0, "SYM", "T") != nil || xaMtyPfxP(cs.0, "SYM:") != nil)) ||
-        (!(hk == "S") && xaStrIn(cs.0, "FIX", "BIG") != nil)) {
+        (!(hk == "D") && ((xaStrIn(cs.0, "SYM", "T")) != nil || (xaMtyPfxP(cs.0, "SYM:")) != nil)) ||
+        (!(hk == "S") && (xaStrIn(cs.0, "FIX", "BIG")) != nil)) {
         return true
     } else {
         return xaMtyHdrClsP(cs.1, hk)
@@ -515,7 +516,7 @@ func xaMtyHdrKind(_ nm: Any?, _ cx: Any?) -> Any? {
     let tm = xaSbGetVal(" ?typmeta:" + nm, nth(1, cx))
     if pairp(tm) == nil {
         return "B"
-    } else if nth(3, tm) != nil {
+    } else if (nth(3, tm)) != nil {
         return "D"
     } else {
         return "S"
@@ -525,26 +526,26 @@ func xaMtyHdrKind(_ nm: Any?, _ cx: Any?) -> Any? {
 /// Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
 /// runtime test sees it), plus plain vectors that may hold its header (forgeries).
 func xaMtyNomMayP(_ nm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
-    return ((cls == "VEC" && xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) != nil) ||
-        (xaMtyRtNomP(m, nm, nth(1, cx)) != nil && (cls == "S" || xaMtyPfxP(cls, "D:") != nil)))
+    return ((cls == "VEC" && (xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx)) != nil) ||
+        ((xaMtyRtNomP(m, nm, nth(1, cx))) != nil && (cls == "S" || (xaMtyPfxP(cls, "D:")) != nil)))
 }
 
 /// Predicate inclusion for a base-type string member `tm` of a pattern type.
 func xaMtyStrMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if xaNtCodeP(tm) != nil {
         return xaMtyNtMayP(xaNtCodeName(tm), m, cls, cx)
-    } else if xaStrIn(tm, "i64", "fixnum") != nil {
+    } else if (xaStrIn(tm, "i64", "fixnum")) != nil {
         return cls == "FIX"
-    } else if xaStrIn(tm, "int", "integer") != nil {
+    } else if (xaStrIn(tm, "int", "integer")) != nil {
         return xaStrIn(cls, "FIX", "BIG")
-    } else if xaStrIn(tm, "num", "number") != nil {
+    } else if (xaStrIn(tm, "num", "number")) != nil {
         return xaStrIn(cls, "FIX", "BIG", "F64")
     } else if tm == "f64" {
         return cls == "F64"
     } else if tm == "str" {
         return cls == "STR"
     } else if tm == "sym" {
-        return (cls == "SYM" || cls == "T" || xaMtyPfxP(cls, "SYM:") != nil)
+        return (cls == "SYM" || cls == "T" || (xaMtyPfxP(cls, "SYM:")) != nil)
     } else if xaSymLitP(tm) != nil {
         return (cls == "SYM" || cls == "SYM:" + xaSymLitName(tm))
     } else if tm == "bool" {
@@ -555,7 +556,7 @@ func xaMtyStrMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
         return xaStrIn(cls, "NIL", "PAIR")
     } else if tm == "pair" {
         return cls == "PAIR"
-    } else if xaStrIn(tm, "vec", "tuple") != nil {
+    } else if (xaStrIn(tm, "vec", "tuple")) != nil {
         return xaMtyVecpClsP(cls)
     } else if tm == "pvec" {
         return cls == "PVEC"
@@ -573,9 +574,9 @@ func xaMtyStrMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
 func xaMtyRecsDisjointP(_ tm: Any?, _ m: Any?, _ cx: Any?) -> Any? {
     let a = xaGtrecFlat(tm, nth(0, cx))
     let b = xaGtrecFlat(m, nth(0, cx))
-    return (xaMtyLacksReqP(xaGtrecFFields(a), b) != nil ||
-        xaMtyLacksReqP(xaGtrecFFields(b), a) != nil ||
-        xaMtySingClashP(xaGtrecFFields(a), xaGtrecFFields(b), nth(0, cx)) != nil)
+    return ((xaMtyLacksReqP(xaGtrecFFields(a), b)) != nil ||
+        (xaMtyLacksReqP(xaGtrecFFields(b), a)) != nil ||
+        (xaMtySingClashP(xaGtrecFFields(a), xaGtrecFFields(b), nth(0, cx))) != nil)
 }
 
 /// True when closed record view `fv` lacks a key that field list `fs` requires.
@@ -584,7 +585,7 @@ func xaMtyLacksReqP(_ fs: Any?, _ fv: Any?) -> Any? {
         return nil
     } else if fs == nil {
         return nil
-    } else if (nth(1, fs.0) != nil && (xaGtrecField(xaGtrecFFields(fv), fs.0.0)) == nil) {
+    } else if ((nth(1, fs.0)) != nil && (xaGtrecField(xaGtrecFFields(fv), fs.0.0)) == nil) {
         return true
     } else {
         return xaMtyLacksReqP(fs.1, fv)
@@ -610,7 +611,7 @@ func xaMtySingClashP(_ `as`: Any?, _ bs: Any?, _ subst: Any?) -> Any? {
 
 /// Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 func xaMtyTmMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
-    if xaTrdynMtyOpaqueP(tm, m) != nil {
+    if (xaTrdynMtyOpaqueP(tm, m)) != nil {
         return xaMtyErr(cx, "dyn values are opaque; call a trait method of " + xaTrdynMtyTrait(m))
     } else if tm == nil {
         return true
@@ -626,13 +627,13 @@ func xaMtyTmMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
             return xaStrIn(cls, "NIL", "PAIR")
         } else if nm == "pair" {
             return cls == "PAIR"
-        } else if xaStrIn(nm, "vec", "tuple") != nil {
+        } else if (xaStrIn(nm, "vec", "tuple")) != nil {
             return xaMtyVecpClsP(cls)
         } else if nm == "pvec" {
             return cls == "PVEC"
         } else if nm == "map" {
             return xaStrIn(cls, "MAP", "R")
-        } else if xaStrIn(nm, "pid", "future") != nil {
+        } else if (xaStrIn(nm, "pid", "future")) != nil {
             return cls == "K:" + nm
         } else if (xaNtRep(nm, nth(1, cx))) != nil {
             return xaMtyNtMayP(nm, m, cls, cx)
@@ -668,10 +669,10 @@ func xaMtyTmCoversP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ ex: Any?, _ cx: Any?) 
         return nil
     } else if (cls == "VEC" && xaMtyNom(tm) != nil) {
         return nil
-    } else if (cls == "MAP" && pairp(tm) && tm.0 == "g" && xaGtrecNameP(nth(1, tm)) != nil) {
+    } else if (cls == "MAP" && pairp(tm) && tm.0 == "g" && (xaGtrecNameP(nth(1, tm))) != nil) {
         return nil
     } else {
-        return ((ex != nil && (xaMtyNtMemberP(m, nth(1, cx))) == nil) || xaMtySubP(m, tm, cx) != nil)
+        return ((ex != nil && (xaMtyNtMemberP(m, nth(1, cx))) == nil) || (xaMtySubP(m, tm, cx)) != nil)
     }
 }
 
@@ -679,7 +680,7 @@ func xaMtyTmCoversP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ ex: Any?, _ cx: Any?) 
 func xaMtyTmsMayP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if tms == nil {
         return nil
-    } else if xaMtyTmMayP(tms.0, m, cls, cx) != nil {
+    } else if (xaMtyTmMayP(tms.0, m, cls, cx)) != nil {
         return true
     } else {
         return xaMtyTmsMayP(tms.1, m, cls, cx)
@@ -690,7 +691,7 @@ func xaMtyTmsMayP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
 func xaMtyTmsCoversP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ ex: Any?, _ cx: Any?) -> Any? {
     if tms == nil {
         return nil
-    } else if xaMtyTmCoversP(tms.0, m, cls, ex, cx) != nil {
+    } else if (xaMtyTmCoversP(tms.0, m, cls, ex, cx)) != nil {
         return true
     } else {
         return xaMtyTmsCoversP(tms.1, m, cls, ex, cx)
@@ -706,15 +707,15 @@ func xaMtyTyInfo(_ rawt: Any?, _ cx: Any?) -> Any? {
 /// True when a record pattern summary (fields `fs`, closed flag) can never match record member `m`.
 func xaMtyPatRecDisjointP(_ closed: Any?, _ fs: Any?, _ m: Any?, _ cx: Any?) -> Any? {
     let fv = xaGtrecFlat(m, nth(0, cx))
-    return ((closed != nil && xaMtyOmitsReqP(xaGtrecFFields(fv), fs) != nil) ||
-        xaMtyPatKeyClashP(fs, fv, cx) != nil)
+    return ((closed != nil && (xaMtyOmitsReqP(xaGtrecFFields(fv), fs)) != nil) ||
+        (xaMtyPatKeyClashP(fs, fv, cx)) != nil)
 }
 
 /// True when a closed pattern's field summaries `fs` omit a required key of record fields `rfs`.
 func xaMtyOmitsReqP(_ rfs: Any?, _ fs: Any?) -> Any? {
     if rfs == nil {
         return nil
-    } else if (nth(1, rfs.0) != nil && (assoc(rfs.0.0, fs)) == nil) {
+    } else if ((nth(1, rfs.0)) != nil && (assoc(rfs.0.0, fs)) == nil) {
         return true
     } else {
         return xaMtyOmitsReqP(rfs.1, fs)
@@ -785,7 +786,7 @@ func xaMtyLitMayP(_ k: Any?, _ cls: Any?) -> Any? {
 func xaMtySumsMayP(_ ss: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if ss == nil {
         return nil
-    } else if xaMtySumMayP(ss.0, m, cls, cx) != nil {
+    } else if (xaMtySumMayP(ss.0, m, cls, cx)) != nil {
         return true
     } else {
         return xaMtySumsMayP(ss.1, m, cls, cx)
@@ -818,11 +819,11 @@ func xaMtySumMayP(_ s: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     } else if k == "rec" {
         return (cls == "MAP" || (cls == "R" && (xaMtyPatRecDisjointP(nth(1, s), nth(2, s), m, cx)) == nil))
     } else if k == "var" {
-        return ((cls == "VEC" && xaMtyVecSymP(m, "D", cx) != nil) ||
-            (cls == "D:" + nth(2, s) && xaMtyRtNomP(m, nth(1, s), nth(1, cx)) != nil))
+        return ((cls == "VEC" && (xaMtyVecSymP(m, "D", cx)) != nil) ||
+            (cls == "D:" + nth(2, s) && (xaMtyRtNomP(m, nth(1, s), nth(1, cx))) != nil))
     } else if k == "struct" {
-        return ((cls == "VEC" && xaMtyVecSymP(m, "S", cx) != nil) ||
-            (cls == "S" && xaMtyRtNomP(m, nth(1, s), nth(1, cx)) != nil))
+        return ((cls == "VEC" && (xaMtyVecSymP(m, "S", cx)) != nil) ||
+            (cls == "S" && (xaMtyRtNomP(m, nth(1, s), nth(1, cx))) != nil))
     } else {
         return true
     }
@@ -832,7 +833,7 @@ func xaMtySumMayP(_ s: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
 func xaMtySumsCoversP(_ ss: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if ss == nil {
         return nil
-    } else if xaMtySumCoversP(ss.0, m, cls, cx) != nil {
+    } else if (xaMtySumCoversP(ss.0, m, cls, cx)) != nil {
         return true
     } else {
         return xaMtySumsCoversP(ss.1, m, cls, cx)
@@ -853,9 +854,9 @@ func xaMtySumCoversP(_ s: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     } else if k == "sym" {
         return cls == "SYM:" + nth(1, s)
     } else if k == "pair" {
-        return (nth(1, s) != nil && cls == "PAIR")
+        return ((nth(1, s)) != nil && cls == "PAIR")
     } else if k == "ty" {
-        return (nth(2, s) != nil &&
+        return ((nth(2, s)) != nil &&
             ({
                 let ti = xaMtyTyInfo(nth(1, s), cx)
                 return xaMtyTmsCoversP(ti.0, m, cls, ti.1, cx)
@@ -863,9 +864,9 @@ func xaMtySumCoversP(_ s: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     } else if k == "rec" {
         return xaMtyRecCoversP(nth(1, s), nth(2, s), m, cls, cx)
     } else if k == "var" {
-        return (nth(3, s) != nil && cls == "D:" + nth(2, s) && xaMtyNom(m) == nth(1, s))
+        return ((nth(3, s)) != nil && cls == "D:" + nth(2, s) && xaMtyNom(m) == nth(1, s))
     } else if k == "struct" {
-        return (nth(2, s) != nil && cls == "S" && xaMtyNom(m) == nth(1, s))
+        return ((nth(2, s)) != nil && cls == "S" && xaMtyNom(m) == nth(1, s))
     } else {
         return nil
     }
@@ -881,9 +882,9 @@ func xaMtySubOkP(_ sub: Any?, _ ft: Any?, _ cx: Any?) -> Any? {
     } else if sub.0 == "nil" {
         return d == "nil"
     } else if sub.0 == "rec" {
-        return (xaGtrecTermP(d) != nil && xaMtyRecCoversP(nth(1, sub), nth(2, sub), d, "R", cx) != nil)
+        return (xaGtrecTermP(d) != nil && (xaMtyRecCoversP(nth(1, sub), nth(2, sub), d, "R", cx)) != nil)
     } else if sub.0 == "ty" {
-        return (nth(2, sub) != nil && xaMtyTyCoversAllP(nth(1, sub), d, cx) != nil)
+        return ((nth(2, sub)) != nil && (xaMtyTyCoversAllP(nth(1, sub), d, cx)) != nil)
     } else {
         return nil
     }
@@ -900,7 +901,7 @@ func xaMtyTyCoversAllP(_ rawt: Any?, _ d: Any?, _ cx: Any?) -> Any? {
 func xaMtyCoversAtomsP(_ atoms: Any?, _ ms: Any?, _ tms: Any?, _ ex: Any?, _ cx: Any?) -> Any? {
     if atoms == nil {
         return true
-    } else if xaMtyTmsCoversP(tms, nth(atoms.0.0, ms), atoms.0.1, ex, cx) != nil {
+    } else if (xaMtyTmsCoversP(tms, nth(atoms.0.0, ms), atoms.0.1, ex, cx)) != nil {
         return xaMtyCoversAtomsP(atoms.1, ms, tms, ex, cx)
     } else {
         return nil
@@ -920,7 +921,7 @@ func xaMtyRecFieldsOkP(_ fs: Any?, _ fv: Any?, _ cx: Any?) -> Any? {
                 return (mode == "dflt" ||
                     (mode == "opt" &&
                         ((nth(2, pf)).0 == "w" || ((nth(2, pf)).0 == "nil" && xaGtrecFOpen(fv) == nil))))
-            } else if nth(1, rf) != nil {
+            } else if (nth(1, rf)) != nil {
                 return xaMtySubOkP(nth(2, pf), nth(2, rf), cx)
             } else if mode == "req" {
                 return nil
@@ -930,7 +931,7 @@ func xaMtyRecFieldsOkP(_ fs: Any?, _ fv: Any?, _ cx: Any?) -> Any? {
                 return ((nth(2, pf)).0 == "w" && true)
             }
         }())
-        return (ok != nil && xaMtyRecFieldsOkP(fs.1, fv, cx) != nil)
+        return (ok != nil && (xaMtyRecFieldsOkP(fs.1, fv, cx)) != nil)
     }
 }
 
@@ -953,8 +954,8 @@ func xaMtyRecCoversP(_ closed: Any?, _ fs: Any?, _ m: Any?, _ cls: Any?, _ cx: A
     } else if cls == "R" {
         let fv = xaGtrecFlat(m, nth(0, cx))
         return ((!(closed != nil) ||
-                (xaGtrecFOpen(fv) == nil && xaMtyAllListedP(xaGtrecFFields(fv), fs) != nil)) &&
-            xaMtyRecFieldsOkP(fs, fv, cx) != nil)
+                (xaGtrecFOpen(fv) == nil && (xaMtyAllListedP(xaGtrecFFields(fv), fs)) != nil)) &&
+            (xaMtyRecFieldsOkP(fs, fv, cx)) != nil)
     } else {
         return nil
     }
@@ -971,7 +972,7 @@ func xaMtyUncovered(_ atoms: Any?, _ sums: Any?, _ ms: Any?, _ cx: Any?, _ acc: 
             sums,
             ms,
             cx,
-            (xaMtySumsCoversP(sums, nth(a.0, ms), a.1, cx) != nil ? acc : (a, acc))
+            ((xaMtySumsCoversP(sums, nth(a.0, ms), a.1, cx)) != nil ? acc : (a, acc))
         )
     }
 }
@@ -980,7 +981,7 @@ func xaMtyUncovered(_ atoms: Any?, _ sums: Any?, _ ms: Any?, _ cx: Any?, _ acc: 
 func xaMtyAnyMayP(_ s: Any?, _ atoms: Any?, _ ms: Any?, _ cx: Any?) -> Any? {
     if atoms == nil {
         return nil
-    } else if xaMtySumMayP(s, nth(atoms.0.0, ms), atoms.0.1, cx) != nil {
+    } else if (xaMtySumMayP(s, nth(atoms.0.0, ms), atoms.0.1, cx)) != nil {
         return true
     } else {
         return xaMtyAnyMayP(s, atoms.1, ms, cx)
@@ -1007,9 +1008,9 @@ func xaMtyAtomDisp(_ a: Any?, _ ms: Any?, _ cx: Any?) -> Any? {
         return "nil"
     } else if cls == "PAIR" {
         return "non-empty list"
-    } else if xaMtyPfxP(cls, "SYM:") != nil {
+    } else if (xaMtyPfxP(cls, "SYM:")) != nil {
         return "'" + sub(cls, 4, Int64(cls.count))
-    } else if xaMtyPfxP(cls, "D:") != nil {
+    } else if (xaMtyPfxP(cls, "D:")) != nil {
         return "variant " + sub(cls, 2, Int64(cls.count)) + " of " + xaMtyFmt(m, cx)
     } else {
         return xaMtyFmt(m, cx)
@@ -1034,12 +1035,12 @@ func xaMtyAdmLoop(_ res: Any?, _ tms: Any?, _ term: Any?, _ ex: Any?, _ rawt: An
         let a = res.0
         let m = nth(a.0, ms)
         let cls = a.1
-        if xaMtyAdmBadP(m, cls, tms, term, ex, cx) != nil {
+        if (xaMtyAdmBadP(m, cls, tms, term, ex, cx)) != nil {
             return xaMtyErr(
                 cx,
                 "type pattern " + xaMtyRawDisp(rawt) + " cannot be decided against " + xaMtyFmt(st, cx) + ": " + xaMtyFmt(m, cx) + " passes the same runtime test" + xaMtyAdmHint(
                     m,
-                    (xaMtyNtMemberP(m, nth(1, cx)) != nil || xaMtyNtTmsMayP(tms, m, cls, cx) != nil),
+                    ((xaMtyNtMemberP(m, nth(1, cx))) != nil || (xaMtyNtTmsMayP(tms, m, cls, cx)) != nil),
                     cx
                 )
             )
@@ -1052,9 +1053,11 @@ func xaMtyAdmLoop(_ res: Any?, _ tms: Any?, _ term: Any?, _ ex: Any?, _ rawt: An
 /// True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
 /// value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
 func xaMtyAdmBadP(_ m: Any?, _ cls: Any?, _ tms: Any?, _ term: Any?, _ ex: Any?, _ cx: Any?) -> Any? {
-    return (xaMtyTmsMayP(tms, m, cls, cx) != nil &&
+    return ((xaMtyTmsMayP(tms, m, cls, cx)) != nil &&
         (cls == "ANY" || (xaMtySubP(m, term, cx)) == nil) &&
-        (ex == nil || xaMtyNtMemberP(m, nth(1, cx)) != nil || xaMtyTmsForgeP(tms, m, cls, cx) != nil))
+        (ex == nil ||
+            (xaMtyNtMemberP(m, nth(1, cx))) != nil ||
+            (xaMtyTmsForgeP(tms, m, cls, cx)) != nil))
 }
 
 /// True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
@@ -1063,7 +1066,7 @@ func xaMtyAdmBadP(_ m: Any?, _ cls: Any?, _ tms: Any?, _ term: Any?, _ ex: Any?,
 func xaMtyTmsForgeP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if tms == nil {
         return nil
-    } else if xaMtyTmForgeP(tms.0, m, cls, cx) != nil {
+    } else if (xaMtyTmForgeP(tms.0, m, cls, cx)) != nil {
         return true
     } else {
         return xaMtyTmsForgeP(tms.1, m, cls, cx)
@@ -1073,13 +1076,13 @@ func xaMtyTmsForgeP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
 /// `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
 func xaMtyTmForgeP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     let nm = xaMtyNom(tm)
-    if xaMtyNtMemberP(tm, nth(1, cx)) != nil {
+    if (xaMtyNtMemberP(tm, nth(1, cx))) != nil {
         return nil
     } else if (xaMtyTmMayP(tm, m, cls, cx)) == nil {
         return nil
     } else if nm != nil {
         return xaMtyForgeP(nm, nil, m, cls, cx)
-    } else if (pairp(tm) && tm.0 == "g" && xaGtrecNameP(nth(1, tm)) != nil) {
+    } else if (pairp(tm) && tm.0 == "g" && (xaGtrecNameP(nth(1, tm))) != nil) {
         return xaMtyRecFldBadP(tm, m, cx)
     } else {
         return nil
@@ -1100,7 +1103,7 @@ func xaMtyRecFldLoop(_ fs: Any?, _ m: Any?, _ cx: Any?) -> Any? {
         return nil
     } else if ({
         let kt = xaMtyKeyType(m, fs.0.0, cx)
-        return (!(kt == "none") && xaMtyTypeAdmBadP(nth(2, fs.0), kt, cx) != nil)
+        return (!(kt == "none") && (xaMtyTypeAdmBadP(nth(2, fs.0), kt, cx)) != nil)
     }()) != nil {
         return true
     } else {
@@ -1115,7 +1118,7 @@ func xaMtyRecFldLoop(_ fs: Any?, _ m: Any?, _ cx: Any?) -> Any? {
 func xaMtyKeyType(_ m: Any?, _ k: Any?, _ cx: Any?) -> Any? {
     if m == nil {
         return nil
-    } else if (pairp(m) && m.0 == "g" && xaGtrecNameP(nth(1, m)) != nil) {
+    } else if (pairp(m) && m.0 == "g" && (xaGtrecNameP(nth(1, m))) != nil) {
         let fv = xaGtrecFlat(m, nth(0, cx))
         let rf = xaGtrecField(xaGtrecFFields(fv), k)
         if rf != nil {
@@ -1125,7 +1128,7 @@ func xaMtyKeyType(_ m: Any?, _ k: Any?, _ cx: Any?) -> Any? {
         } else {
             return "none"
         }
-    } else if (pairp(m) && xaStrIn(m.0, "g", "m") != nil && nth(1, m) == "map" && pairp((nth(2, m)).1)) {
+    } else if (pairp(m) && (xaStrIn(m.0, "g", "m")) != nil && nth(1, m) == "map" && pairp((nth(2, m)).1)) {
         if xaGtypDeref(nth(1, nth(2, m)), nth(0, cx)) == "__het__" {
             return nil
         } else {
@@ -1157,7 +1160,7 @@ func xaMtyTypeAdmBadP(_ tk: Any?, _ kt: Any?, _ cx: Any?) -> Any? {
 func xaMtyAtomsAdmBadP(_ atoms: Any?, _ ms: Any?, _ tms: Any?, _ tk: Any?, _ ex: Any?, _ cx: Any?) -> Any? {
     if atoms == nil {
         return nil
-    } else if xaMtyAdmBadP(nth(atoms.0.0, ms), atoms.0.1, tms, tk, ex, cx) != nil {
+    } else if (xaMtyAdmBadP(nth(atoms.0.0, ms), atoms.0.1, tms, tk, ex, cx)) != nil {
         return true
     } else {
         return xaMtyAtomsAdmBadP(atoms.1, ms, tms, tk, ex, cx)
@@ -1184,7 +1187,7 @@ func xaMtyAdmHint(_ m: Any?, _ nt: Any?, _ cx: Any?) -> Any? {
 func xaMtyNtTmsMayP(_ tms: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     if tms == nil {
         return nil
-    } else if (xaMtyNtMemberP(tms.0, nth(1, cx)) != nil && xaMtyTmMayP(tms.0, m, cls, cx) != nil) {
+    } else if ((xaMtyNtMemberP(tms.0, nth(1, cx))) != nil && (xaMtyTmMayP(tms.0, m, cls, cx)) != nil) {
         return true
     } else {
         return xaMtyNtTmsMayP(tms.1, m, cls, cx)
@@ -1216,7 +1219,7 @@ func xaMtyNomNtHit(_ stk: Any?, _ res: Any?, _ ms: Any?, _ cx: Any?) -> Any? {
         return nil
     } else if (stk.0.0 == "or" && pairp(nth(1, stk.0))) {
         return xaMtyNomNtHit(xaAppendFast(nth(1, stk.0), stk.1), res, ms, cx)
-    } else if xaStrIn(stk.0.0, "struct", "var", "rec") != nil {
+    } else if (xaStrIn(stk.0.0, "struct", "var", "rec")) != nil {
         let a = (stk.0.0 == "rec" ? xaMtyRecNtAtom(stk.0, res, ms, cx) : xaMtyNomNtAtom(stk.0, res, ms, cx))
         if a == nil {
             return xaMtyNomNtHit(stk.1, res, ms, cx)
@@ -1235,7 +1238,7 @@ func xaMtyRecNtAtom(_ s: Any?, _ res: Any?, _ ms: Any?, _ cx: Any?) -> Any? {
         return nil
     } else {
         let m = nth(res.0.0, ms)
-        if (xaMtyNtMemberP(m, nth(1, cx)) != nil && xaMtySumMayP(s, m, res.0.1, cx) != nil) {
+        if ((xaMtyNtMemberP(m, nth(1, cx))) != nil && (xaMtySumMayP(s, m, res.0.1, cx)) != nil) {
             return res.0
         } else {
             return xaMtyRecNtAtom(s, res.1, ms, cx)
@@ -1252,11 +1255,11 @@ func xaMtyNomNtAtom(_ s: Any?, _ res: Any?, _ ms: Any?, _ cx: Any?) -> Any? {
     } else {
         let m = nth(res.0.0, ms)
         let cls = res.0.1
-        if ((xaMtyNtMemberP(m, nth(1, cx)) != nil &&
+        if (((xaMtyNtMemberP(m, nth(1, cx))) != nil &&
                 (cls == "ANY" ||
-                    (xaMtyRtNomP(m, nth(1, s), nth(1, cx)) != nil &&
+                    ((xaMtyRtNomP(m, nth(1, s), nth(1, cx))) != nil &&
                         (s.0 == "var" ? cls == "D:" + nth(2, s) : cls == "S")))) ||
-            xaMtyNomForgeP(s, m, cls, cx) != nil) {
+            (xaMtyNomForgeP(s, m, cls, cx)) != nil) {
             return res.0
         } else {
             return xaMtyNomNtAtom(s, res.1, ms, cx)
@@ -1282,17 +1285,17 @@ func xaMtyNomForgeP(_ s: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
 func xaMtyForgeP(_ nm: Any?, _ v: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
     let nt = xaMtyOpenAdt("struct:" + nm, cx)
     if cls == "VEC" {
-        return (xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) != nil &&
+        return ((xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx)) != nil &&
             ((xaMtyExactP(nt, nil, cx)) == nil ||
-                ((xaMtyRawStructP(nm, cx)) == nil && xaMtyVecForgeBadP(nm, v, m, cx) != nil)))
+                ((xaMtyRawStructP(nm, cx)) == nil && (xaMtyVecForgeBadP(nm, v, m, cx)) != nil)))
     } else if cls == "ANY" {
         return (xaMtyRigidP(m) != nil ||
             (m == "__unk__" && (xaMtyRawStructP(nm, cx)) == nil) ||
-            xaGtypEffCastBadP(nt, nth(0, cx)) != nil ||
+            (xaGtypEffCastBadP(nt, nth(0, cx))) != nil ||
             (m == nil &&
                 (xaMtyRawStructP(nm, cx)) == nil &&
-                xaGtypSubstStrictP(nth(0, cx)) != nil &&
-                xaMtyPayloadP(nm, v, cx) != nil))
+                (xaGtypSubstStrictP(nth(0, cx))) != nil &&
+                (xaMtyPayloadP(nm, v, cx)) != nil))
     } else {
         return nil
     }
@@ -1304,7 +1307,7 @@ func xaMtyPayloadP(_ nm: Any?, _ v: Any?, _ cx: Any?) -> Any? {
     let tm = xaSbGetVal(" ?typmeta:" + nm, nth(1, cx))
     if pairp(tm) == nil {
         return true
-    } else if nth(3, tm) != nil {
+    } else if (nth(3, tm)) != nil {
         return xaMtyVarsPayloadP(nth(2, tm), v)
     } else {
         return pairp(nth(2, tm))
@@ -1343,7 +1346,7 @@ func xaMtyRawStructP(_ nm: Any?, _ cx: Any?) -> Any? {
 /// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 /// classes of their own (`xa-mty-classes`).
 func xaMtyRigidP(_ m: Any?) -> Any? {
-    return (pairp(m) && !(xaStrIn(m.0, "uv", "g", "m", "h", "fn", "vn") != nil))
+    return (pairp(m) && !((xaStrIn(m.0, "uv", "g", "m", "h", "fn", "vn")) != nil))
 }
 
 /// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1354,7 +1357,7 @@ func xaMtyVecForgeBadP(_ nm: Any?, _ v: Any?, _ m: Any?, _ cx: Any?) -> Any? {
     let tm = xaSbGetVal(" ?typmeta:" + nm, nth(1, cx))
     if pairp(tm) == nil {
         return true
-    } else if nth(3, tm) != nil {
+    } else if (nth(3, tm)) != nil {
         return xaMtyVarsBadP(nth(2, tm), v, nth(1, tm), m, cx, nil)
     } else {
         return xaMtyFldsBadP(nth(2, tm), nth(1, tm), m, cx)
@@ -1367,7 +1370,7 @@ func xaMtyVarsBadP(_ vs: Any?, _ v: Any?, _ tps: Any?, _ m: Any?, _ cx: Any?, _ 
     if vs == nil {
         return (v != nil && hit == nil)
     } else if (pairp(vs.0) && (v == nil || stringDowncase(String(vs.0.0)) == v)) {
-        if xaMtyFldsBadP(vs.0.1, tps, m, cx) != nil {
+        if (xaMtyFldsBadP(vs.0.1, tps, m, cx)) != nil {
             return true
         } else {
             return xaMtyVarsBadP(vs.1, v, tps, m, cx, true)
@@ -1395,11 +1398,11 @@ func xaMtyFldsBadP(_ raws: Any?, _ tps: Any?, _ m: Any?, _ cx: Any?) -> Any? {
 /// bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
 /// newtype, whose base slots are not read here.
 func xaMtyVecSlots(_ m: Any?, _ n: Any?, _ cx: Any?) -> Any? {
-    if xaMtyNtMemberP(m, nth(1, cx)) != nil {
+    if (xaMtyNtMemberP(m, nth(1, cx))) != nil {
         return "bad"
-    } else if (pairp(m) && xaStrIn(m.0, "g", "m") != nil && nth(1, m) == "vec" && pairp(nth(2, m))) {
+    } else if (pairp(m) && (xaStrIn(m.0, "g", "m")) != nil && nth(1, m) == "vec" && pairp(nth(2, m))) {
         return xaMtyRepN((nth(2, m)).0, n, nil)
-    } else if (pairp(m) && xaStrIn(m.0, "g", "m") != nil && nth(1, m) == "tuple" && pairp(nth(2, m))) {
+    } else if (pairp(m) && (xaStrIn(m.0, "g", "m")) != nil && nth(1, m) == "tuple" && pairp(nth(2, m))) {
         if xaListLen(nth(2, m)) == (n + 1) {
             return (nth(2, m)).1
         } else {
@@ -1441,7 +1444,7 @@ func xaMtyHetSlots(_ ds: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 func xaMtySlotsOkP(_ ss: Any?, _ fs: Any?, _ cx: Any?) -> Any? {
     if (ss == nil || fs == nil) {
         return true
-    } else if xaMtySlotOkP(ss.0, fs.0, cx) != nil {
+    } else if (xaMtySlotOkP(ss.0, fs.0, cx)) != nil {
         return xaMtySlotsOkP(ss.1, fs.1, cx)
     } else {
         return nil
@@ -1452,9 +1455,9 @@ func xaMtySlotsOkP(_ ss: Any?, _ fs: Any?, _ cx: Any?) -> Any? {
 /// `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
 /// value cast to the nominal itself is).
 func xaMtySlotOkP(_ s: Any?, _ f: Any?, _ cx: Any?) -> Any? {
-    return (xaMtySubP(s, f, cx) != nil ||
+    return ((xaMtySubP(s, f, cx)) != nil ||
         ((xaGtypSubstStrictP(nth(0, cx))) == nil &&
-            ((xaGtypDeref(s, nth(0, cx))) == nil || xaMtyHolesP([s], nth(0, cx), 0) != nil) &&
+            ((xaGtypDeref(s, nth(0, cx))) == nil || (xaMtyHolesP([s], nth(0, cx), 0)) != nil) &&
             ((xaGtypUnifyOne(s, f, nth(3, cx))).0) != nil))
 }
 
@@ -1462,7 +1465,7 @@ func xaMtySlotOkP(_ s: Any?, _ f: Any?, _ cx: Any?) -> Any? {
 func xaMtyRecMembers(_ ms: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
-    } else if (pairp(ms.0) && ms.0.0 == "g" && xaGtrecNameP(nth(1, ms.0)) != nil) {
+    } else if (pairp(ms.0) && ms.0.0 == "g" && (xaGtrecNameP(nth(1, ms.0))) != nil) {
         return xaMtyRecMembers(ms.1, (ms.0, acc))
     } else {
         return xaMtyRecMembers(ms.1, acc)
@@ -1480,7 +1483,7 @@ func xaMtyChkRecSingle(_ fs: Any?, _ r: Any?, _ cx: Any?) -> Any? {
         let rf = xaGtrecField(xaGtrecFFields(fv), pf.0)
         if (rf == nil && xaGtrecFOpen(fv) == nil) {
             return xaMtyErr(cx, "record pattern key " + pf.0 + " is not a key of " + xaMtyFmt(r, cx))
-        } else if (rf != nil && nth(1, rf) != nil && !(nth(1, pf) == "req")) {
+        } else if (rf != nil && (nth(1, rf)) != nil && !(nth(1, pf) == "req")) {
             return xaMtyErr(cx, "key " + pf.0 + " is required in " + xaMtyFmt(r, cx) + "; drop :opt")
         } else {
             return xaMtyChkRecSingle(fs.1, r, cx)
@@ -1507,7 +1510,7 @@ func xaMtyChkRecOptOnly(_ fs: Any?, _ r: Any?, _ cx: Any?) -> Any? {
     } else {
         let pf = fs.0
         let rf = xaGtrecField(xaGtrecFFields(xaGtrecFlat(r, nth(0, cx))), pf.0)
-        if (rf != nil && nth(1, rf) != nil && !(nth(1, pf) == "req")) {
+        if (rf != nil && (nth(1, rf)) != nil && !(nth(1, pf) == "req")) {
             return xaMtyErr(cx, "key " + pf.0 + " is required in " + xaMtyFmt(r, cx) + "; drop :opt")
         } else {
             return xaMtyChkRecOptOnly(fs.1, r, cx)
@@ -1517,7 +1520,7 @@ func xaMtyChkRecOptOnly(_ fs: Any?, _ r: Any?, _ cx: Any?) -> Any? {
 
 /// Reachability (rule 8) and the never-matching arm diagnostic (rule 5).
 func xaMtyChkReach(_ s: Any?, _ pat: Any?, _ i: Any?, _ res: Any?, _ atoms: Any?, _ ms: Any?, _ st: Any?, _ cx: Any?) -> Any? {
-    if xaMtyAnyMayP(s, res, ms, cx) != nil {
+    if (xaMtyAnyMayP(s, res, ms, cx)) != nil {
         return true
     } else if (xaMtyAnyMayP(s, atoms, ms, cx)) == nil {
         return xaMtyErr(
@@ -1562,14 +1565,14 @@ func xaMtyGradualAnyP(_ atoms: Any?, _ ms: Any?) -> Any? {
 /// Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
 /// exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 func xaMtyChkExhaust(_ res: Any?, _ atoms: Any?, _ ms: Any?, _ st: Any?, _ info: Any?, _ cx: Any?) -> Any? {
-    if ((xaGtypSubstStrictP(nth(0, cx))) == nil && xaMtyGradualAnyP(atoms, ms) != nil) {
+    if ((xaGtypSubstStrictP(nth(0, cx))) == nil && (xaMtyGradualAnyP(atoms, ms)) != nil) {
         return true
     } else if res == nil {
         return true
     } else {
         let a = res.0
         let cls = a.1
-        let miss = (xaMtyPfxP(cls, "D:") != nil ? xaMtyInfoMissing(xaMtyNom(nth(a.0, ms)), info) : "all")
+        let miss = ((xaMtyPfxP(cls, "D:")) != nil ? xaMtyInfoMissing(xaMtyNom(nth(a.0, ms)), info) : "all")
         if (!(miss == "all") && (xaMpatMemberEqualP(sub(cls, 2, Int64(cls.count)), miss)) == nil) {
             return xaMtyChkExhaust(res.1, atoms, ms, st, info, cx)
         } else {
@@ -1590,10 +1593,10 @@ func xaMtyArmLoop(_ arms: Any?, _ i: Any?, _ res: Any?, _ atoms: Any?, _ ms: Any
         let pat = nth(0, a)
         let s = nth(1, a)
         let _adm = (s.0 == "ty" ? xaMtyChkAdmissible(s, res, ms, st, cx) : true)
-        let _nom = (xaStrIn(s.0, "struct", "var", "or", "rec") != nil ? xaMtyChkNomAdm(s, pat, res, ms, st, cx) : true)
+        let _nom = ((xaStrIn(s.0, "struct", "var", "or", "rec")) != nil ? xaMtyChkNomAdm(s, pat, res, ms, st, cx) : true)
         let _rec = (s.0 == "rec" ? xaMtyChkRecArm(s, pat, i, atoms, ms, st, cx) : true)
-        let _reach = (nth(3, a) != nil ? true : xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx))
-        let nres = (nth(2, a) != nil ? res : xaMtyUncovered(res, [s], ms, cx, nil))
+        let _reach = ((nth(3, a)) != nil ? true : xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx))
+        let nres = ((nth(2, a)) != nil ? res : xaMtyUncovered(res, [s], ms, cx, nil))
         return xaMtyArmLoop(arms.1, i + 1, nres, atoms, ms, st, info, cx)
     }
 }
@@ -1615,7 +1618,7 @@ func xaMtyNtOverNom(_ t0: Any?, _ nm: Any?, _ cx: Any?) -> Any? {
 func xaMtyNtOverLoop(_ ms: Any?, _ nm: Any?, _ cx: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if (xaMtyNtMemberP(ms.0, nth(1, cx)) != nil && xaMtyRtNomP(ms.0, nm, nth(1, cx)) != nil) {
+    } else if ((xaMtyNtMemberP(ms.0, nth(1, cx))) != nil && (xaMtyRtNomP(ms.0, nm, nth(1, cx))) != nil) {
         return ms.0
     } else {
         return xaMtyNtOverLoop(ms.1, nm, cx)
@@ -1786,7 +1789,7 @@ func xaMtyResIdx(_ atoms: Any?, _ ms: Any?, _ tms: Any?, _ cx: Any?, _ acc: Any?
             ms,
             tms,
             cx,
-            (((xaMpatMemberEqualP(a.0, acc)) == nil && xaMtyTmsMayP(tms, nth(a.0, ms), a.1, cx) != nil) ? (a.0, acc) : acc)
+            (((xaMpatMemberEqualP(a.0, acc)) == nil && (xaMtyTmsMayP(tms, nth(a.0, ms), a.1, cx)) != nil) ? (a.0, acc) : acc)
         )
     }
 }
@@ -1794,7 +1797,7 @@ func xaMtyResIdx(_ atoms: Any?, _ ms: Any?, _ tms: Any?, _ cx: Any?, _ acc: Any?
 /// Join of candidate types; a `nil` candidate makes the join of the others optional (`str` + `nil` = `(? str)`)
 /// rather than leaving it to the gradual join.
 func xaMtyJoinAll(_ ts: Any?, _ dflt: Any?, _ dyn: Any?) -> Any? {
-    if xaMpatMemberEqualP("nil", ts) != nil {
+    if (xaMpatMemberEqualP("nil", ts)) != nil {
         let r = xaMtyJoinRaw(xaMtyDropNil(ts, nil), "nil", dyn)
         return ((r.0 == "nil" ? "nil" : xaGtypMkOpt(r.0)), r.1)
     } else {
@@ -1823,11 +1826,11 @@ func xaMtyJoinRaw(_ ts: Any?, _ dflt: Any?, _ dyn: Any?) -> Any? {
         return (dflt, dyn)
     } else if ts.1 == nil {
         return (ts.0, dyn)
-    } else if xaMtyAnyCandP(ts, dyn.0) != nil {
+    } else if (xaMtyAnyCandP(ts, dyn.0)) != nil {
         return xaMtyJoinFold(ts, dyn, nil)
     } else {
         let r = xaMtyJoinFold(ts, dyn, true)
-        if xaMtyJoinLossyP(r.0, ts, r.1.0) != nil {
+        if (xaMtyJoinLossyP(r.0, ts, r.1.0)) != nil {
             return (xaGtypMkOr(ts), dyn)
         } else {
             return r
@@ -1847,7 +1850,7 @@ func xaMtyJoinFold(_ ts: Any?, _ dyn: Any?, _ bailP: Any?) -> Any? {
         let r = xaGtypJoin2(ts.0, nth(1, ts), dyn)
         if (bailP != nil &&
             pairp(ts.1.1) &&
-            ((xaGtypDeref(r.0, r.1.0)) == nil || xaMtyLooseP(r.0, r.1.0) != nil)) {
+            ((xaGtypDeref(r.0, r.1.0)) == nil || (xaMtyLooseP(r.0, r.1.0)) != nil)) {
             return (nil, r.1)
         } else {
             return xaMtyJoinFold((r.0, ts.1.1), r.1, bailP)
@@ -1861,14 +1864,14 @@ func xaMtyJoinFold(_ ts: Any?, _ dyn: Any?, _ bailP: Any?) -> Any? {
 /// `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
 /// `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
 func xaMtyJoinLossyP(_ r: Any?, _ ts: Any?, _ subst: Any?) -> Any? {
-    if xaMtyAnyCandP(ts, subst) != nil {
+    if (xaMtyAnyCandP(ts, subst)) != nil {
         return nil
     } else if (xaGtypDeref(r, subst)) == nil {
         return true
     } else if (xaMtyLooseP(r, subst)) == nil {
         return nil
     } else {
-        return !(xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, nil), subst) != nil)
+        return !((xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, nil), subst)) != nil)
     }
 }
 
@@ -1897,7 +1900,7 @@ func xaMtyAllSameP(_ ts: Any?, _ rr: Any?, _ subst: Any?) -> Any? {
 /// True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
 /// depth (`xa-mty-open-or-inf-p`).
 func xaMtyLooseP(_ t0: Any?, _ subst: Any?) -> Any? {
-    return (xaMtyHolesP([t0], subst, 0) != nil || xaMtyOpenOrInfP([t0], subst, 0) != nil)
+    return ((xaMtyHolesP([t0], subst, 0)) != nil || (xaMtyOpenOrInfP([t0], subst, 0)) != nil)
 }
 
 /// True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
@@ -1910,7 +1913,7 @@ func xaMtyOpenOrInfP(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
     } else {
         let d = xaGtypDeref(stk.0, subst)
         let rem = stk.1
-        if (xaGtrecTermP(d) != nil && xaGtrecFOpen(xaGtrecFlat(d, subst)) != nil) {
+        if (xaGtrecTermP(d) != nil && (xaGtrecFOpen(xaGtrecFlat(d, subst))) != nil) {
             return true
         } else if xaGtypVnP(d) != nil {
             if xaGtypVnInferredP(d) != nil {
@@ -1919,14 +1922,14 @@ func xaMtyOpenOrInfP(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
                 return xaMtyOpenOrInfP((nth(2, d), rem), subst, n + 1)
             }
         } else if (pairp(d) &&
-            xaStrIn(d.0, "g", "h", "m") != nil &&
+            (xaStrIn(d.0, "g", "h", "m")) != nil &&
             pairp(d.1) &&
             pairp(d.1.1) &&
             pairp(nth(2, d))) {
             return xaMtyOpenOrInfP(xaAppendFast(nth(2, d), rem), subst, n + 1)
         } else if (pairp(d) && d.0 == "fn" && pairp(d.1) && pairp(d.1.1)) {
             return xaMtyOpenOrInfP((nth(2, d), xaAppendFast(nth(1, d), rem)), subst, n + 1)
-        } else if (pairp(d) && xaStrIn(d.0, "?", "or", "u") != nil) {
+        } else if (pairp(d) && (xaStrIn(d.0, "?", "or", "u")) != nil) {
             return xaMtyOpenOrInfP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, n + 1)
         } else {
             return xaMtyOpenOrInfP(rem, subst, n + 1)
@@ -1946,7 +1949,7 @@ func xaMtyClip(_ idxs: Any?, _ ms: Any?, _ term: Any?, _ cx: Any?, _ acc: Any?) 
             ms,
             term,
             cx,
-            (((xaMtySubP(m, term, cx) != nil || xaMtySameAdtP(m, term, cx) != nil) ? m : xaMtyChkWiden(m, term, cx)), acc)
+            ((((xaMtySubP(m, term, cx)) != nil || (xaMtySameAdtP(m, term, cx)) != nil) ? m : xaMtyChkWiden(m, term, cx)), acc)
         )
     }
 }
@@ -1959,7 +1962,7 @@ func xaMtyChkWiden(_ m: Any?, _ term: Any?, _ cx: Any?) -> Any? {
         return term
     } else {
         let _nt = xaNtGchkRefinedIn(m, term, nth(1, cx), nth(0, cx))
-        if (xaGtypEffClaimNegP(m, nth(0, cx)) != nil && (xaGtypEffClaimNegP(term, nth(0, cx))) == nil) {
+        if ((xaGtypEffClaimNegP(m, nth(0, cx))) != nil && (xaGtypEffClaimNegP(term, nth(0, cx))) == nil) {
             return xaMtyErr(
                 cx,
                 "type pattern " + xaMtyFmt(term, cx) + " would widen " + xaMtyFmt(m, cx) + ", dropping the effect obligation it owes (match it at its own type)"
@@ -2023,7 +2026,7 @@ func xaMtyBinderType(_ st: Any?, _ rawt: Any?, _ pri: Any?, _ cx: Any?) -> Any? 
 func xaMtyOpenAdt(_ term: Any?, _ cx: Any?) -> Any? {
     let n = ((stringp(term) && Int64(term.count) > 7 && sub(term, 0, 7) == "struct:") ? sub(term, 7, Int64(term.count)) : "")
     let tm = (n == "" ? nil : xaSbGetVal(" ?typmeta:" + n, nth(1, cx)))
-    if (pairp(tm) && nth(0, tm) > 0 && xaMtyNoEffParamsP(nth(1, tm)) != nil) {
+    if (pairp(tm) && nth(0, tm) > 0 && (xaMtyNoEffParamsP(nth(1, tm))) != nil) {
         return ["g", n, xaMtyNils(nth(0, tm), nil)]
     } else {
         return term
@@ -2057,7 +2060,7 @@ func xaMtyNils(_ n: Any?, _ acc: Any?) -> Any? {
 func xaMtyMemberField(_ m: Any?, _ k: Any?, _ mode: Any?, _ cx: Any?) -> Any? {
     if m == nil {
         return nil
-    } else if (pairp(m) && m.0 == "g" && xaGtrecNameP(nth(1, m)) != nil) {
+    } else if (pairp(m) && m.0 == "g" && (xaGtrecNameP(nth(1, m))) != nil) {
         let fv = xaGtrecFlat(m, nth(0, cx))
         let rf = xaGtrecField(xaGtrecFFields(fv), k)
         if rf == nil {
@@ -2073,7 +2076,7 @@ func xaMtyMemberField(_ m: Any?, _ k: Any?, _ mode: Any?, _ cx: Any?) -> Any? {
         } else {
             return nth(2, rf)
         }
-    } else if (pairp(m) && xaStrIn(m.0, "g", "m") != nil && nth(1, m) == "map" && pairp((nth(2, m)).1)) {
+    } else if (pairp(m) && (xaStrIn(m.0, "g", "m")) != nil && nth(1, m) == "map" && pairp((nth(2, m)).1)) {
         let v = nth(1, nth(2, m))
         if xaGtypDeref(v, nth(0, cx)) == "__het__" {
             return xaMtyUnkField(m, cx)
@@ -2084,11 +2087,11 @@ func xaMtyMemberField(_ m: Any?, _ k: Any?, _ mode: Any?, _ cx: Any?) -> Any? {
         }
     } else if m == "map" {
         return nil
-    } else if xaMtyNtMemberP(m, nth(1, cx)) != nil {
+    } else if (xaMtyNtMemberP(m, nth(1, cx))) != nil {
         return xaMtyNtField(m, cx)
     } else if (pairp(m) && m.0 == "tp") {
         return xaMtyTpField(m, mode, cx)
-    } else if xaMtyMayMapP(m, cx) != nil {
+    } else if (xaMtyMayMapP(m, cx)) != nil {
         return xaMtyUnkField(m, cx)
     } else {
         return "none"
@@ -2107,14 +2110,14 @@ func xaMtyOpenField(_ m: Any?, _ k: Any?, _ cx: Any?) -> Any? {
 /// True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
 /// or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
 func xaMtyMayMapP(_ m: Any?, _ cx: Any?) -> Any? {
-    return ((pairp(m) && m.0 == "vn") == nil && xaMtyClsMapP(xaMtyClasses(m, nth(1, cx))) != nil)
+    return ((pairp(m) && m.0 == "vn") == nil && (xaMtyClsMapP(xaMtyClasses(m, nth(1, cx)))) != nil)
 }
 
 /// True when class list `cs` holds a map, record or unknown class.
 func xaMtyClsMapP(_ cs: Any?) -> Any? {
     if cs == nil {
         return nil
-    } else if xaStrIn(cs.0, "MAP", "R", "ANY") != nil {
+    } else if (xaStrIn(cs.0, "MAP", "R", "ANY")) != nil {
         return true
     } else {
         return xaMtyClsMapP(cs.1)
@@ -2124,7 +2127,7 @@ func xaMtyClsMapP(_ cs: Any?) -> Any? {
 /// Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
 /// member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
 func xaMtyUnkField(_ m: Any?, _ cx: Any?) -> Any? {
-    if xaGtypEffClaimNegP(m, nth(0, cx)) != nil {
+    if (xaGtypEffClaimNegP(m, nth(0, cx))) != nil {
         return xaMtyErr(
             cx,
             "record pattern cannot type a field of " + xaMtyFmt(m, cx) + ", which holds a value owing an effect obligation (give it a precise record or map type)"
@@ -2140,7 +2143,7 @@ func xaMtyTpField(_ m: Any?, _ mode: Any?, _ cx: Any?) -> Any? {
     let rk = xaGtypTpRefKind(m)
     if (stringp(rk) && !(rk == "map")) {
         return "none"
-    } else if xaGtypSubstStrictP(nth(0, cx)) != nil {
+    } else if (xaGtypSubstStrictP(nth(0, cx))) != nil {
         let e = xaGtypTpElem(m, "#v")
         if mode == "opt" {
             return xaGtypMkOpt(e)
@@ -2155,7 +2158,7 @@ func xaMtyTpField(_ m: Any?, _ mode: Any?, _ cx: Any?) -> Any? {
 /// A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
 /// would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
 func xaMtyNtField(_ m: Any?, _ cx: Any?) -> Any? {
-    if xaMtyMayMapP(m, cx) != nil {
+    if (xaMtyMayMapP(m, cx)) != nil {
         return xaMtyErr(
             cx,
             "record pattern cannot read a field of " + xaMtyFmt(m, cx) + " (a newtype is erased to its base representation; unwrap it with its accessor first)"
@@ -2171,7 +2174,7 @@ func xaMtyFieldCands(_ atoms: Any?, _ ms: Any?, _ k: Any?, _ mode: Any?, _ cx: A
         return reverse(acc)
     } else {
         let i = atoms.0.0
-        if xaMpatMemberEqualP(i, seen) != nil {
+        if (xaMpatMemberEqualP(i, seen)) != nil {
             return xaMtyFieldCands(atoms.1, ms, k, mode, cx, seen, acc)
         } else {
             let ft = xaMtyMemberField(nth(i, ms), k, mode, cx)
@@ -2191,7 +2194,7 @@ func xaMtyFilterRec(_ atoms: Any?, _ ms: Any?, _ rsum: Any?, _ cx: Any?, _ acc: 
             ms,
             rsum,
             cx,
-            (xaMtySumMayP(rsum, nth(a.0, ms), a.1, cx) != nil ? (a, acc) : acc)
+            ((xaMtySumMayP(rsum, nth(a.0, ms), a.1, cx)) != nil ? (a, acc) : acc)
         )
     }
 }
@@ -2250,7 +2253,7 @@ func xaMtyEvalDflt(_ spec: Any?, _ e: Any?, _ env: Any?, _ state: Any?, _ dyn: A
     let _nt = (exp == nil ? true : xaNtGchkRefined(dr.0, exp, state, dr.1))
     if exp == nil {
         return dr
-    } else if (xaGtypUnifyOne(dr.0, exp, dr.1)).0 != nil {
+    } else if ((xaGtypUnifyOne(dr.0, exp, dr.1)).0) != nil {
         return (exp, dr.1)
     } else {
         return xaMtyErr(

@@ -3338,6 +3338,8 @@ func xacDoLean(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacErrOpts(opts, "lean", "--lean requires --file <path>", 1, t0)
 	} else if (!alTruthy(xacRegularFileP(fileP))) {
 		return xacErrOpts(opts, "lean", alCat("input file not found: ", fileP), 1, t0)
+	} else if (!(xacValidateExpandOut(opts, alGet(opts, "lean-out"), "") == nil)) {
+		return xacErrOpts(opts, "lean", xacValidateExpandOut(opts, alGet(opts, "lean-out"), ""), 1, t0)
 	} else {
 		return xacLetTagged(
 			e(xacErrOpts(opts, "lean", e, 1, t0)),
@@ -3455,6 +3457,8 @@ func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 		return xacErrOpts(opts, "render", "--render requires --file <path>", 1, t0)
 	} else if (!alTruthy(xacRegularFileP(fileP))) {
 		return xacErrOpts(opts, "render", alCat("input file not found: ", fileP), 1, t0)
+	} else if (!(xacValidateExpandOut(opts, alGet(opts, "lean-out"), "") == nil)) {
+		return xacErrOpts(opts, "render", xacValidateExpandOut(opts, alGet(opts, "lean-out"), ""), 1, t0)
 	} else {
 		return xacLetTagged(
 			e(xacErrOpts(opts, "render", e, 1, t0)),

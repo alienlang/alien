@@ -342,7 +342,7 @@ fn xal_st_t21_prep_neg(cases: Val, tmp_dir: Val, use_pre: Val, k: i64, acc: Val)
                 xal_st_t21_witness(al_at(r, 1), al_at(c, 2), concat(al_at(c, 0), "_witness"), al_at(c, 3))
             };
             let wf = concat(tmp_dir, "/", key, "_wit.lean");
-            if ((!(al_at(c, 3)).is_none()) && wtext.is_none()) {
+            if ((!((al_at(c, 3)).is_none())) && wtext.is_none()) {
                 cons(None, concat(al_at(c, 0), ": theorem ", al_at(c, 2), " not found in the extraction"))
             } else {
                 write_file(f, al_at(r, 1));

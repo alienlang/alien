@@ -17,7 +17,7 @@ fun xaFncapInitCands(names: Any?, fncaps: Any?, funs: Any?, info: Any?, globs: A
     } else {
         val fn = names.first
         val rec = xaSbGetVal(fn, info)
-        if (rec == null || (nth(1L, rec)) == null || xaFncapTargsHasDynP(nth(10L, rec)) != null) {
+        if (rec == null || (nth(1L, rec)) == null || (xaFncapTargsHasDynP(nth(10L, rec))) != null) {
             return xaFncapInitCands(names.second, fncaps, funs, info, globs, stypes, acc)
         } else {
             val chit = xaSbGet(fn, fncaps)
@@ -152,7 +152,7 @@ fun xaFncapPureHoArgP(arg: Any?, sh: Any?, allLex: Any?, curFn: Any?, curPmap: A
         }
         (symbolp(arg) && (xaSbHasP(arg.toString(), allLex)) == null) -> {
             val anm = arg.toString()
-            if (xaSbHasP(anm, funs) != null) {
+            if ((xaSbHasP(anm, funs)) != null) {
                 val arec = xaSbGetVal(anm, info)
                 return (xaFncapFnMask(anm, info, globs) == 0L &&
                     (xaFncapUnknownExtP(anm, funs, info, globs)) == null &&
@@ -180,7 +180,7 @@ fun xaFncapCandArgsOkP(pidxs: Any?, args: Any?, sh: Any?, allLex: Any?, curFn: A
         pidxs == null -> {
             return true
         }
-        xaFncapPureHoArgP(
+        (xaFncapPureHoArgP(
             nth(pidxs.first, args),
             sh,
             allLex,
@@ -193,7 +193,7 @@ fun xaFncapCandArgsOkP(pidxs: Any?, args: Any?, sh: Any?, allLex: Any?, curFn: A
             globs,
             fncaps,
             stypes
-        ) != null -> {
+        )) != null -> {
             return xaFncapCandArgsOkP(
                 pidxs.second, args, sh, allLex, curFn, curPmap, targetFn, funs, info, globs,
                 fncaps, stypes
@@ -402,10 +402,10 @@ fun xaFncapVerifySitesLoop(stk: Any?, curFn: Any?, curPmap: Any?, funs: Any?, in
                                     val frec = xaSbGetVal(hn, funs)
                                     val ok = (frec != null &&
                                         xaListLen(args) == nth(1L, frec) &&
-                                        xaFncapCandArgsOkP(
+                                        (xaFncapCandArgsOkP(
                                             ce.second, args, sh, allLex, curFn, curPmap, hn, funs, info, globs, fncaps,
                                             stypes
-                                        ) != null)
+                                        )) != null)
                                     val cands1 = if (ok != null) cands else xaSbPut(hn, null, cands)
                                     return xaFncapVerifySitesLoop(
                                         xaFncapSPush(args, sh, allLex, rem),
@@ -648,10 +648,10 @@ fun xaCheckFnCapsMod(mod: Any?, checkModP: Any?): Any? {
         ee3
     )
     val hasEe = (ee4 != null ||
-        xaFncapTargsDynEeP(nth(10L, trec), funs, fncaps, info1, globs0, stypes) != null ||
-        xaFncapDepsExtDyneffP(nth(2L, trec), info1, globs0) != null ||
-        xaFncapTargsContEeP(nth(10L, trec), null, funs, info1, globs0, stypes) != null ||
-        xaFncapAnyContEeP(names, funs, info1, globs0, stypes) != null)
+        (xaFncapTargsDynEeP(nth(10L, trec), funs, fncaps, info1, globs0, stypes)) != null ||
+        (xaFncapDepsExtDyneffP(nth(2L, trec), info1, globs0)) != null ||
+        (xaFncapTargsContEeP(nth(10L, trec), null, funs, info1, globs0, stypes)) != null ||
+        (xaFncapAnyContEeP(names, funs, info1, globs0, stypes)) != null)
     val pi0 = xaFncapCheckPmapInd("<top-level>", nth(6L, trec), nth(7L, trec), info1, stypes, hasEe, null)
     val _tind = run {
         if (nth(1L, trec) == true && hasEe != null) {
@@ -685,7 +685,7 @@ fun xaCheckFnCapsMod(mod: Any?, checkModP: Any?): Any? {
     val hasRealU = !((hasu and 1L) == 0L)
     val hasLetAnn = !((hasu and 2L) == 0L)
     val ut0 = xaCmodUtbl(mod1)
-    val ut1 = if (xaSbHasP(" ?saw_uq_scan", ut0) != null) ut0 else xaSbPut(" ?saw_uq_scan", true, ut0)
+    val ut1 = if ((xaSbHasP(" ?saw_uq_scan", ut0)) != null) ut0 else xaSbPut(" ?saw_uq_scan", true, ut0)
     val ut2 = if (hasRealU != null && (xaSbHasP(" ?has_uniq_use", ut1)) == null) xaSbPut(" ?has_uniq_use", true, ut1) else ut1
     val ut3 = if (globs0 == null && (xaSbHasP(" ?no_xu", ut2)) == null) xaSbPut(" ?no_xu", true, ut2) else ut2
     val ut4 = xaSbPut(
@@ -723,7 +723,7 @@ fun xaUqDeadHasP(uid: Any?, dead: Any?): Any? {
 
 // Marks unique variable id `uid` as consumed in `dead` (idempotently recording it in both map and branch log).
 fun xaUqDeadMark(uid: Any?, dead: Any?): Any? {
-    if (xaUqDeadHasP(uid, dead) != null) {
+    if ((xaUqDeadHasP(uid, dead)) != null) {
         return dead
     } else {
         return Pair(xaSbPut(uid, true, dead.first), Pair(uid, dead.second))
@@ -796,7 +796,7 @@ fun xaUqConsumeAny(`val`: Any?, env: Any?, dead: Any?, fn: Any?): Any? {
         val vnm = nth(3L, `val`)
         val vbld = nth(4L, `val`)
         when {
-            xaUqDeadHasP(vuid, dead) != null -> {
+            (xaUqDeadHasP(vuid, dead)) != null -> {
                 error("Uniqueness error: aliased/double use of unique variable " + vnm)
             }
             vbld < xaUqEnvLdepth(env) -> {
@@ -864,7 +864,7 @@ fun xaUqConsumeToUniq(`val`: Any?, want: Any?, msg: Any?, env: Any?, dead: Any?)
                 !(want == "!any" || ubase == want) -> {
                     error(msg + " (expected !" + want + ", got !" + ubase + ")")
                 }
-                xaUqDeadHasP(vuid, dead) != null -> {
+                (xaUqDeadHasP(vuid, dead)) != null -> {
                     error("Uniqueness error: aliased/double use of unique variable " + vnm)
                 }
                 vbld < xaUqEnvLdepth(env) -> {
@@ -967,7 +967,7 @@ fun xaUqFreshProdType(hn: Any?, argc: Any?): Any? {
         (argc == 1L && hn == "strbuf-new") -> {
             return "strbuf"
         }
-        xaStrIn(hn, "vec", "__xa_par_vec") != null -> {
+        (xaStrIn(hn, "vec", "__xa_par_vec")) != null -> {
             return "vec"
         }
         (hn == "make-map" && argc == 0L) -> {
@@ -976,28 +976,28 @@ fun xaUqFreshProdType(hn: Any?, argc: Any?): Any? {
         (hn == "map" && (argc % 2L) == 0L) -> {
             return "map"
         }
-        ((argc == 2L && xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec") != null) ||
+        ((argc == 2L && (xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec")) != null) ||
             (argc == 1L && hn == "i64-vec-from-list")) -> {
             return "i64-vec"
         }
         ((argc == 1L && hn == "f64-vec-from-list") ||
             (argc == 2L &&
-                xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec") != null)) -> {
+                (xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")) != null)) -> {
             return "f64-vec"
         }
         ((argc == 1L && hn == "f32-vec-from-list") ||
-            (argc == 2L && xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale") != null)) -> {
+            (argc == 2L && (xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")) != null)) -> {
             return "f32-vec"
         }
         ((argc == 1L && hn == "i32-vec-from-list") ||
-            (argc == 2L && xaStrIn(hn, "i32-vec-make", "i32-vec-add") != null)) -> {
+            (argc == 2L && (xaStrIn(hn, "i32-vec-make", "i32-vec-add")) != null)) -> {
             return "i32-vec"
         }
         ((argc == 1L && hn == "u8-vec-from-list") ||
-            (argc == 2L && xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes") != null)) -> {
+            (argc == 2L && (xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")) != null)) -> {
             return "u8-vec"
         }
-        ((argc == 2L && xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop") != null) ||
+        ((argc == 2L && (xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop")) != null) ||
             (argc == 3L && hn == "vec-sub") ||
             (argc == 1L && hn == "vec-tail")) -> {
             return "!vecx"
@@ -1011,10 +1011,10 @@ fun xaUqFreshProdType(hn: Any?, argc: Any?): Any? {
 // Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 fun xaUqFreshRoP(hn: Any?, argc: Any?): Any? {
     return ((argc == 2L &&
-            xaStrIn(
+            (xaStrIn(
                 hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f32-vec-add",
                 "f32-vec-scale", "i32-vec-add", "vec-append", "vec-take", "vec-drop"
-            ) != null) ||
+            )) != null) ||
         (argc == 3L && hn == "vec-sub") ||
         (argc == 1L && hn == "vec-tail"))
 }
@@ -1037,13 +1037,13 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
             return 2L
         }
         ((argc == 8L && hn == "u8-vec-byte-op") ||
-            (argc == 6L && xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf") != null)) -> {
+            (argc == 6L && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != null)) -> {
             return 1L
         }
         ((argc == 8L &&
-                xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16") != null) ||
+                (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16")) != null) ||
             (argc == 7L &&
-                xaStrIn(
+                (xaStrIn(
                     hn,
                     "u8-vec-deinterleave",
                     "u8-vec-interleave",
@@ -1051,15 +1051,15 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
                     "secret-slot-aead-open-into",
                     "i32-vec-argon2-fill-block",
                     "i64-vec-jpeg-fdct8x8"
-                ) != null) ||
-            (argc == 6L && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
-            (argc == 5L && xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8") != null)) -> {
+                )) != null) ||
+            (argc == 6L && (xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4")) != null) ||
+            (argc == 5L && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")) != null)) -> {
             return 0L
         }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
             return 6L
         }
-        (argc == 6L && xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows") != null) -> {
+        (argc == 6L && (xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")) != null) -> {
             return 5L
         }
         ((argc == 4L && hn == "f64-beam-reset") ||
@@ -1069,7 +1069,7 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
             (argc == 10L && hn == "f32-vec-rng-select") ||
             (argc == 10L && hn == "f32-beam-step") ||
             (argc == 10L && hn == "f32-beam-search") ||
-            (argc == 4L && xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != null)) -> {
+            (argc == 4L && (xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != null)) -> {
             return 0L
         }
         else -> {
@@ -1113,7 +1113,7 @@ fun xaUqDropBorrowNm(bs: Any?, nm: Any?, acc: Any?): Any? {
 // reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
     val bs = xaUqCollectRoBorrows(ro, env, null)
-    if (xaStrIn(
+    if ((xaStrIn(
             hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
@@ -1129,7 +1129,7 @@ fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
             "i32-vec-argon2-fill-block"
-        ) != null &&
+        )) != null &&
         symbolp(targ) &&
         targ != null) {
         return xaUqDropBorrowNm(bs, targ.toString(), null)
@@ -1165,10 +1165,10 @@ fun xaUqUpdResultBase(hn: Any?, vbase: Any?): Any? {
         hn == "i32-vec-set" -> {
             return "i32-vec"
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
             "u8-vec-copy-str", "u8-vec-copy-str-2d", "u8-vec-fill"
-        ) != null -> {
+        )) != null -> {
             return "u8-vec"
         }
         hn == "vec-set" -> {
@@ -1187,7 +1187,7 @@ fun xaUqUpdResultBase(hn: Any?, vbase: Any?): Any? {
 // `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 fun xaUqUpdTargetIdx(hn: Any?, argc: Any?): Any? {
     when {
-        (xaStrbufUpdateP(hn, argc) != null || (argc == 1L && hn == "strbuf-clear!")) -> {
+        ((xaStrbufUpdateP(hn, argc)) != null || (argc == 1L && hn == "strbuf-clear!")) -> {
             return 0L
         }
         (argc == 3L && hn == "f64-vec-axpy") -> {
@@ -1238,7 +1238,7 @@ fun xaUqSymReadableEnt(nm: Any?, borrowP: Any?, env: Any?, dead: Any?): Any? {
             val vbad = nth(2L, ent)
             val vuid = nth(3L, ent)
             when {
-                xaUqDeadHasP(vuid, dead) != null -> {
+                (xaUqDeadHasP(vuid, dead)) != null -> {
                     error((if (borrowP != null) "Uniqueness error: use after consume of " else "Uniqueness error: aliased/double use of unique variable ") + nm)
                 }
                 vuid < xaUqEnvLamfloor(env) -> {
@@ -1291,7 +1291,7 @@ fun xaUqHasUniqParamP(fname: Any?, state: Any?): Any? {
 // across `funcall`/`apply`).
 fun xaUqChkFnVal(sym: Any?, env: Any?, state: Any?): Any? {
     val nm = sym.toString()
-    if ((xaSbHasP(nm, xaUqEnvVars(env))) == null && xaUqHasUniqParamP(nm, state) != null) {
+    if ((xaSbHasP(nm, xaUqEnvVars(env))) == null && (xaUqHasUniqParamP(nm, state)) != null) {
         error("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + nm)
     } else {
         return true
@@ -1306,7 +1306,7 @@ fun xaUqChkQuoteFn(arg: Any?, env: Any?, state: Any?): Any? {
         pairp(arg.second) &&
         symbolp(nth(1L, arg))) {
         val qnm = (nth(1L, arg)).toString()
-        if (xaUqHasUniqParamP(qnm, state) != null) {
+        if ((xaUqHasUniqParamP(qnm, state)) != null) {
             error("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + qnm)
         } else {
             return true
@@ -1383,7 +1383,7 @@ fun xaUqEvalForm(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
             val ubase = if (pairp(args)) args.first else null
             val rhs = if (pairp(args.second)) nth(1L, args) else null
             when {
-                xaCcCopyTagP(xaNthSafe(2L, args)) != null -> {
+                (xaCcCopyTagP(xaNthSafe(2L, args))) != null -> {
                     return xaUqEval(rhs, null, env, dead, uid, Pair(listOf("ret-fresh", ubase), kstk), state)
                 }
                 (ubase == null && xaNthSafe(2L, args) == "cc-borrow") -> {
@@ -1446,7 +1446,7 @@ fun xaUqEvalForm(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
             } else {
                 val lh = xaParseLambdaHdr(args)
                 val ps = nth(0L, lh)
-                val _lchk = if ((xaParseParamUniques(ps, null, null)).second != null) error("Uniqueness error: lambda cannot have !unique parameters") else true
+                val _lchk = if (((xaParseParamUniques(ps, null, null)).second) != null) error("Uniqueness error: lambda cannot have !unique parameters") else true
                 val pnames = nth(1L, lh)
                 val pr = xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
                 val lenv = listOf(pr.first, xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
@@ -1610,7 +1610,7 @@ fun xaUqEvalCond(cls: Any?, env: Any?, tdead: Any?, rootuids: Any?, accdead: Any
             val hasb = pairp(cl.second)
             val isdef = (hasb != null &&
                 cls.second == null &&
-                xaTypCondCatchAllP(tst, xaUqEnvVars(env), nth(0L, state)) != null)
+                (xaTypCondCatchAllP(tst, xaUqEnvVars(env), nth(0L, state))) != null)
             return xaUqEval(
                 tst,
                 if (hasb != null) symbolp(tst) else null,
@@ -1730,7 +1730,7 @@ fun xaUqEvalSetq(args: Any?, env: Any?, dead: Any?, uid: Any?, kstk: Any?, state
                     (xaUqEnvAdepth(env) > 0L && (hit == null || nth(2L, hit.second) < xaUqEnvAdepth(env))) -> {
                         error("with-arena forbids mutating outer/global state")
                     }
-                    (hit != null && xaBorSlotP(nth(0L, hit.second)) != null) -> {
+                    (hit != null && (xaBorSlotP(nth(0L, hit.second))) != null) -> {
                         return xaBorErrSlot(vn, nth(0L, hit.second), "be assigned")
                     }
                     (hit != null && (nth(0L, hit.second)) != null) -> {
@@ -1817,7 +1817,7 @@ fun xaUqCheckBorrows(borrows: Any?, dead: Any?): Any? {
         return true
     } else {
         val b = borrows.first
-        if (xaUqDeadHasP(b.first, dead) != null) {
+        if ((xaUqDeadHasP(b.first, dead)) != null) {
             error("Uniqueness error: cannot consume borrowed unique variable " + b.second + " in sibling argument")
         } else {
             return xaUqCheckBorrows(borrows.second, dead)
@@ -1979,7 +1979,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                             (argc == 2L && bhn == "vec-push") -> {
                                 return xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state)
                             }
-                            xaUqApplyVecP(bhn, args, env, state) != null -> {
+                            (xaUqApplyVecP(bhn, args, env, state)) != null -> {
                                 return xaUqEvalFnArgs(
                                     args,
                                     0L,
@@ -1995,14 +1995,14 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                             ((argc == 1L && xaUqRo1argP(bhn) != null) ||
                                 (argc == 2L && xaUqRo2argP(bhn) != null) ||
                                 (argc == 3L &&
-                                    xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != null) ||
+                                    (xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != null) ||
                                 (argc == 4L &&
-                                    xaStrIn(
+                                    (xaStrIn(
                                         bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update",
                                         "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"
-                                    ) != null) ||
+                                    )) != null) ||
                                 (argc == 5L &&
-                                    xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range") != null)) -> {
+                                    (xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")) != null)) -> {
                                 return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
                             }
                             xaUqRoUpdIdx(bhn, argc) >= 0L -> {
@@ -2016,7 +2016,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                                     val fprod = xaUqFreshProdType(bhn, argc)
                                     if (fprod != null) {
                                         val rbase = if (fprod == "!vecx") xaUqVecxResBase(args, env) else fprod
-                                        if (xaUqFreshRoP(bhn, argc) != null) {
+                                        if ((xaUqFreshRoP(bhn, argc)) != null) {
                                             return xaUqEvalRoArgs(args, env, dead, uid, Pair(listOf("ret-fresh", rbase), kstk), state)
                                         } else {
                                             return xaUqEvalFnArgs(
@@ -2070,7 +2070,7 @@ fun xaUqPlainFreshCallP(e: Any?, env: Any?, state: Any?): Any? {
     return (pairp(e) &&
         symbolp(e.first) &&
         e.first != null &&
-        run {
+        (run {
             val hn = e.first.toString()
             val bhn = xaBiName(hn)
             val args = e.second
@@ -2079,8 +2079,8 @@ fun xaUqPlainFreshCallP(e: Any?, env: Any?, state: Any?): Any? {
                     ((xaSbHasP(hn, xaUqEnvVars(env))) == null && (xaSbGetVal(hn, nth(0L, state))) == null)) &&
                 ((xaUqFreshProdType(bhn, argc)) != null ||
                     (argc == 2L && bhn == "vec-make") ||
-                    xaUqApplyVecP(bhn, args, env, state) != null))
-        } != null)
+                    (xaUqApplyVecP(bhn, args, env, state)) != null))
+        }) != null)
 }
 
 // `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
@@ -2303,7 +2303,7 @@ fun xaUqCont2(kind: Any?, fr: Any?, `val`: Any?, dead: Any?, uid: Any?, rem: Any
             val env = nth(4L, fr)
             val c = xaUqConsumeAny(`val`, env, dead, nth(3L, state))
             val predead = nth(3L, fr)
-            if (nth(2L, fr) != null) {
+            if ((nth(2L, fr)) != null) {
                 return xaUqEval(
                     nth(1L, fr),
                     null,
@@ -2622,7 +2622,7 @@ fun xaUqUpsetFromList(fns: Any?, utbl: Any?, sm: Any?, lm: Any?): Any? {
         }
     } else {
         val fn = fns.first
-        if (xaUqFnHasUparamP(fn, utbl) != null) {
+        if ((xaUqFnHasUparamP(fn, utbl)) != null) {
             val pr = xaUqUpsetAdd(fn, sm, lm)
             return xaUqUpsetFromList(fns.second, utbl, pr.first, pr.second)
         } else {
@@ -2642,8 +2642,8 @@ fun xaUqUpsetFromKeys(ks: Any?, utbl: Any?, sm: Any?, lm: Any?): Any? {
     } else {
         val k = ks.first
         if (stringp(k) &&
-            !(k.size >= 2L && stringEqAt(k, 0L, " ?") != null) &&
-            xaUqFnHasUparamP(k, utbl) != null) {
+            !(k.size >= 2L && (stringEqAt(k, 0L, " ?")) != null) &&
+            (xaUqFnHasUparamP(k, utbl)) != null) {
             val pr = xaUqUpsetAdd(k, sm, lm)
             return xaUqUpsetFromKeys(ks.second, utbl, pr.first, pr.second)
         } else {
@@ -2658,7 +2658,7 @@ fun xaUqBuildUpset(utbl: Any?): Any? {
         utbl == null -> {
             return null
         }
-        xaSbHasP(" ?saw_fnmeta", utbl) != null -> {
+        (xaSbHasP(" ?saw_fnmeta", utbl)) != null -> {
             return xaUqUpsetFromList(xaSbGetVal(" ?uq_pfns", utbl), utbl, emptyMap(), emptyMap())
         }
         else -> {
@@ -2674,7 +2674,7 @@ fun xaUqSymInUpsetP(a: Any?, sm: Any?, lm: Any?): Any? {
     } else {
         val s = a.toString()
         val n = s.length
-        return (xaStrHasUpperP(s, 0L, n) != null && lm.containsKey(stringDowncase(s)))
+        return ((xaStrHasUpperP(s, 0L, n)) != null && lm.containsKey(stringDowncase(s)))
     }
 }
 
@@ -2688,7 +2688,7 @@ fun xaUqMentionsSpine(e: Any?, stk: Any?, sm: Any?, lm: Any?): Any? {
                     return xaUqMentionsSpine(e.second, Pair(a, stk), sm, lm)
                 }
                 symbolp(a) -> {
-                    if (xaUqSymInUpsetP(a, sm, lm) != null) {
+                    if ((xaUqSymInUpsetP(a, sm, lm)) != null) {
                         return true
                     } else {
                         return xaUqMentionsSpine(e.second, stk, sm, lm)
@@ -2699,7 +2699,7 @@ fun xaUqMentionsSpine(e: Any?, stk: Any?, sm: Any?, lm: Any?): Any? {
                 }
             }
         }
-        (symbolp(e) && xaUqSymInUpsetP(e, sm, lm) != null) -> {
+        (symbolp(e) && (xaUqSymInUpsetP(e, sm, lm)) != null) -> {
             return true
         }
         else -> {
@@ -2716,14 +2716,16 @@ fun xaUqMentionsLoop(stk: Any?, sm: Any?, lm: Any?): Any? {
         val e = stk.first
         when {
             pairp(e) == null -> {
-                if (symbolp(e) && xaUqSymInUpsetP(e, sm, lm) != null) {
+                if (symbolp(e) && (xaUqSymInUpsetP(e, sm, lm)) != null) {
                     return true
                 } else {
                     return xaUqMentionsLoop(stk.second, sm, lm)
                 }
             }
             e.first == "quote" -> {
-                if (pairp(e.second) && symbolp(e.second.first) && xaUqSymInUpsetP(e.second.first, sm, lm) != null) {
+                if (pairp(e.second) &&
+                    symbolp(e.second.first) &&
+                    (xaUqSymInUpsetP(e.second.first, sm, lm)) != null) {
                     return true
                 } else {
                     return xaUqMentionsLoop(stk.second, sm, lm)
@@ -2757,8 +2759,8 @@ fun xaUqCheckFunsFast(names: Any?, funs: Any?, utbl: Any?, globs: Any?, stypes: 
             val ru = if (uhit == null || uhit.second == null) null else uhit.second.second
             val need = (pu != null ||
                 ru != null ||
-                if (sawHasu != null) (hasuMap != null && hasuMap.containsKey(fn)) else xaUqScanExprsP(body) != null ||
-                (upset != null && xaUqMentionsLoop(body, upset.first, upset.second) != null))
+                (if (sawHasu != null) (hasuMap != null && hasuMap.containsKey(fn)) else xaUqScanExprsP(body)) != null ||
+                (upset != null && (xaUqMentionsLoop(body, upset.first, upset.second)) != null))
             if (need == null) {
                 return xaUqCheckFunsFast(names.second, funs, utbl, globs, stypes, sawHasu, hasuMap, upset)
             } else {
@@ -2772,7 +2774,7 @@ fun xaUqCheckFunsFast(names: Any?, funs: Any?, utbl: Any?, globs: Any?, stypes: 
                     null,
                     listOf(funs, utbl, globs, fn, stypes)
                 )
-                val _bret = if (xaBorValP(nth(0L, res)) != null) xaBorErr(nth(0L, res), "be returned") else true
+                val _bret = if ((xaBorValP(nth(0L, res))) != null) xaBorErr(nth(0L, res), "be returned") else true
                 val _rchk = run {
                     if (ru == null) {
                         true
@@ -2878,7 +2880,7 @@ fun xaUqBuildTblLoop(ks: Any?, globs: Any?, funs: Any?, utbl: Any?): Any? {
         return utbl
     } else {
         val k = ks.first
-        if (k.size >= 6L && stringEqAt(k, 0L, " ?xu ") != null) {
+        if (k.size >= 6L && (stringEqAt(k, 0L, " ?xu ")) != null) {
             val nm = sub(k, 5L, k.size)
             val vhit = xaSbGet(k, globs)
             val umask = if (vhit == null) 0L else vhit.second
@@ -2889,7 +2891,7 @@ fun xaUqBuildTblLoop(ks: Any?, globs: Any?, funs: Any?, utbl: Any?): Any? {
                     if (ar > 0L) {
                         val pu = xaUqMaskToPu(umask, 0L, ar, null)
                         val ut1 = xaSbPut(" ?has_uniq", true, xaSbPut(nm, Pair(pu, null), utbl))
-                        val ut2 = if (xaSbHasP(" ?saw_fnmeta", ut1) != null) xaSbPut(" ?uq_pfns", Pair(nm, xaSbGetVal(" ?uq_pfns", ut1)), ut1) else ut1
+                        val ut2 = if ((xaSbHasP(" ?saw_fnmeta", ut1)) != null) xaSbPut(" ?uq_pfns", Pair(nm, xaSbGetVal(" ?uq_pfns", ut1)), ut1) else ut1
                         return xaUqBuildTblLoop(ks.second, globs, funs, ut2)
                     } else {
                         return xaUqBuildTblLoop(ks.second, globs, funs, utbl)
@@ -2908,7 +2910,7 @@ fun xaUqBuildTblLoop(ks: Any?, globs: Any?, funs: Any?, utbl: Any?): Any? {
 
 // Augments the module's uniqueness table with external `.xao2` uniqueness metadata from `globs`.
 fun xaUqBuildTbl(funs: Any?, utbl: Any?, globs: Any?): Any? {
-    if (globs == null || xaSbHasP(" ?no_xu", utbl) != null) {
+    if (globs == null || (xaSbHasP(" ?no_xu", utbl)) != null) {
         return utbl
     } else {
         val ks = mapKeys(globs)
@@ -2937,7 +2939,7 @@ fun xaUqUtblNonemptyP(utbl: Any?): Any? {
         utbl == null -> {
             return null
         }
-        (xaSbHasP(" ?saw_fnmeta", utbl) != null || xaSbHasP(" ?saw_uq_scan", utbl) != null) -> {
+        ((xaSbHasP(" ?saw_fnmeta", utbl)) != null || (xaSbHasP(" ?saw_uq_scan", utbl)) != null) -> {
             return xaSbHasP(" ?has_uniq", utbl)
         }
         else -> {
@@ -2953,7 +2955,7 @@ fun xaUqPsHasUniqP(ps: Any?): Any? {
         return null
     } else {
         val p = ps.first
-        if (pairp(p) && pairp(p.second) && xaTypeIsUniqueP(nth(1L, p)) != null) {
+        if (pairp(p) && pairp(p.second) && (xaTypeIsUniqueP(nth(1L, p))) != null) {
             return true
         } else {
             return xaUqPsHasUniqP(ps.second)
@@ -3016,7 +3018,7 @@ fun xaUqScanFunsUsesP(names: Any?, funs: Any?): Any? {
         return null
     } else {
         val frec = xaSbGetVal(names.first, funs)
-        if (frec != null && (nth(3L, frec)) != null && xaUqScanExprsP(nth(3L, frec)) != null) {
+        if (frec != null && (nth(3L, frec)) != null && (xaUqScanExprsP(nth(3L, frec))) != null) {
             return true
         } else {
             return xaUqScanFunsUsesP(names.second, funs)
@@ -3034,7 +3036,7 @@ fun xaCheckUniqueMod(mod: Any?): Any? {
     val utbl = xaUqBuildTbl(funs, xaCmodUtbl(mod), globs)
     val tops = xaCmodXcmtops(mod)
     if (xaUqUtblNonemptyP(utbl) == null &&
-        if (xaSbHasP(" ?saw_uq_scan", utbl) != null) (xaSbHasP(" ?has_uniq_use", utbl)) == null else ((xaUqScanFunsUsesP(names, funs)) == null && xaUqScanExprsP(tops) == null)) {
+        if ((xaSbHasP(" ?saw_uq_scan", utbl)) != null) (xaSbHasP(" ?has_uniq_use", utbl)) == null else ((xaUqScanFunsUsesP(names, funs)) == null && xaUqScanExprsP(tops) == null)) {
         return mod
     } else {
         val tt = xaCmodTyptbl(mod)
@@ -3119,7 +3121,7 @@ fun xaRstlLamRidx(e: Any?): Any? {
         symbolp(e.first) &&
         stringDowncase(e.first.toString()) == "lambda" &&
         pairp(e.second) &&
-        xaProperListP(nth(1L, e)) != null) {
+        (xaProperListP(nth(1L, e))) != null) {
         return xaRestMarkerIdx(nth(1L, e), 0L)
     } else {
         return -1L
@@ -3197,7 +3199,7 @@ fun xaRstlTailProperP(e: Any?, rmap: Any?): Any? {
                     return true
                 }
                 hn == "quote" -> {
-                    return (pairp(e.second) && xaProperListP(nth(1L, e)) != null)
+                    return (pairp(e.second) && (xaProperListP(nth(1L, e))) != null)
                 }
                 hn == "list" -> {
                     return (xaRstlGet("list", rmap)) == null
@@ -3397,7 +3399,7 @@ fun xaRstlLambda(e: Any?, rmap: Any?, kstk: Any?): Any? {
     val sig = xaSplitDefunSig(e.second.second)
     val pre0 = listOf(e.first, xaRstlStripParams(ps))
     val pre1 = if (sig.first != null) xaAppendFast(pre0, listOf("->", nth(1L, sig))) else pre0
-    val pre = if (nth(2L, sig) != null) xaAppendFast(pre1, listOf(nth(3L, sig))) else pre1
+    val pre = if ((nth(2L, sig)) != null) xaAppendFast(pre1, listOf(nth(3L, sig))) else pre1
     return xaRstlList(nth(4L, sig), xaRstlMaskBinders(ps, rmap), Pair(listOf(1L, pre), kstk))
 }
 
@@ -3974,7 +3976,7 @@ fun xaRstlAnyLamRestP(names: Any?, funs: Any?, tops: Any?): Any? {
         }
         else -> {
             val frec = xaSbGetVal(names.first, funs)
-            if (frec != null && xaRstlHasRestLoop(nth(3L, frec)) != null) {
+            if (frec != null && (xaRstlHasRestLoop(nth(3L, frec))) != null) {
                 return true
             } else {
                 return xaRstlAnyLamRestP(names.second, funs, tops)
@@ -4005,7 +4007,8 @@ fun xaRstlFnLoop(names: Any?, funs: Any?, rmap: Any?): Any? {
 // Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
 // own rest-map entry).
 fun xaRstlMaskUserName(nm: Any?, funs: Any?, globs: Any?, rmap: Any?): Any? {
-    if ((xaSbHasP(nm, funs) != null || xaSbHasP(nm, globs) != null) && (xaRstlGet(nm, rmap)) == null) {
+    if (((xaSbHasP(nm, funs)) != null || (xaSbHasP(nm, globs)) != null) &&
+        (xaRstlGet(nm, rmap)) == null) {
         return xaRstlMask(nm, rmap)
     } else {
         return rmap
@@ -4036,7 +4039,7 @@ fun xaRstlLowerCmod(cmod: Any?): Any? {
     val tt = xaCmodTyptbl(cmod)
     val ft = if (tt == null) null else tt.first
     val st0 = if (tt == null) null else tt.second.first
-    if (xaSbHasP(" ?rest_lowered", st0) != null || xaSbHasP(" ?rest_none", st0) != null) {
+    if ((xaSbHasP(" ?rest_lowered", st0)) != null || (xaSbHasP(" ?rest_none", st0)) != null) {
         return cmod
     } else {
         val names = xaCmodXcmfunord(cmod)
@@ -4044,7 +4047,7 @@ fun xaRstlLowerCmod(cmod: Any?): Any? {
         val tops = xaCmodXcmtops(cmod)
         val rmap = if (xaRestAnyP(st0) != null) xaRstlCollect(names, st0, xaRstlCollect(xaSbGetVal(" ?rest_ext", st0), st0, null)) else null
         when {
-            (rmap != null || xaRstlAnyLamRestP(names, funs, tops) != null) -> {
+            (rmap != null || (xaRstlAnyLamRestP(names, funs, tops)) != null) -> {
                 val rmap1 = xaRstlMaskUserBuiltins(funs, xaCmodXcmglobs(cmod), rmap)
                 return xaCmodUpd(
                     xaCmodSetTyptbl(cmod, listOf(ft, xaSbPut(" ?rest_lowered", true, st0))),
@@ -4191,7 +4194,7 @@ fun xaTypNumFold(args: Any?, env: Any?, state: Any?, acc: Any?): Any? {
 fun xaTypBiArgk(hn: Any?, argc: Any?, args: Any?, idx: Any?, env: Any?, state: Any?): Any? {
     val _x = run {
         if (idx == 0L &&
-            xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=") != null &&
+            (xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=")) != null &&
             xaTypNumFold(args, env, state, null) == "bad") {
             xaNumExactErr(state.first, hn)
         } else {

@@ -1712,7 +1712,7 @@ pub fn xa_be_x64_emit_store(args: Val, sc_p: Val, loc_map: Val, vmap: Val, fr: V
         (!(mty == "b1")) &&
         ((vg >= 0) ||
             (al_truthy(&(xa_be_x64_w64_p(mty))) &&
-                (!(xa_be_x64_const_i32_if_ok(op_val, None, data_map)).is_none())))) {
+                (!((xa_be_x64_const_i32_if_ok(op_val, None, data_map)).is_none()))))) {
         let disp = (if al_truthy(&(off_imm_p)) { xa_air_v_op_arg1(op_off) } else { 0 });
         let st1 = if al_truthy(&(off_imm_p)) {
             xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st)

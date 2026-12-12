@@ -274,13 +274,13 @@ fun xaAirOptLEvalCmp(opstr: Any?, a: Any?, b: Any?): Any? {
             return Pair(true, xaAirOptU64Lt(a, b))
         }
         opstr == "l.ule" -> {
-            return Pair(true, (a == b || xaAirOptU64Lt(a, b) != null))
+            return Pair(true, (a == b || (xaAirOptU64Lt(a, b)) != null))
         }
         opstr == "l.ugt" -> {
             return Pair(true, xaAirOptU64Lt(b, a))
         }
         opstr == "l.uge" -> {
-            return Pair(true, (a == b || xaAirOptU64Lt(b, a) != null))
+            return Pair(true, (a == b || (xaAirOptU64Lt(b, a)) != null))
         }
         else -> {
             return null
@@ -320,7 +320,7 @@ fun xaAirOptLValHasFixP(opnd: Any?, valtbl: Any?, blocks: Any?): Any? {
             ent == null -> {
                 return null
             }
-            xaAirVHasFactP(nth(2L, ent), "fix") != null -> {
+            (xaAirVHasFactP(nth(2L, ent), "fix")) != null -> {
                 return true
             }
             else -> {
@@ -328,7 +328,7 @@ fun xaAirOptLValHasFixP(opnd: Any?, valtbl: Any?, blocks: Any?): Any? {
                 val op = if (stringp(op0)) op0 else op0.toString()
                 return (op == "l.fix.word" ||
                     ((op == "h.refine" || op == "h.check") &&
-                        xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, emptyMap(), 0L) != null))
+                        (xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, emptyMap(), 0L)) != null))
             }
         }
     }
@@ -395,10 +395,10 @@ fun xaAirOptLCmpOpP(opstr: Any?): Any? {
 // Identify comparison results that the native backends already materialize as full-width 0 or 1.
 fun xaAirOptLCmpResultP(op: Any?, valtbl: Any?): Any? {
     return (xaAirVOpTag(op) == "var" &&
-        run {
+        (run {
             val defOp = (nth(5L, xaAirVValEntry(xaAirVOpArg1(op), valtbl))).toString()
             (xaAirOptLCmpOpP(defOp) != null || defOp == "l.fcmp")
-        } != null)
+        }) != null)
 }
 
 // Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
@@ -461,9 +461,9 @@ fun xaAirOptLoopLayoutBody(head: Any?, ord: Any?, blks: Any?, bmap: Any?): Any? 
             val attrs = xaAirBlkAttrs(body)
             val back = xaAirBlkTerm(body)
             if (xaAirBlkParams(body) == null &&
-                !(xaAirVHasAttrP(attrs, "cold") != null) &&
-                !(xaAirVHasAttrP(attrs, "handler") != null) &&
-                !(xaAirVHasAttrP(attrs, "loop-header") != null) &&
+                !((xaAirVHasAttrP(attrs, "cold")) != null) &&
+                !((xaAirVHasAttrP(attrs, "handler")) != null) &&
+                !((xaAirVHasAttrP(attrs, "loop-header")) != null) &&
                 xaAirTermOp(back).toString() == "jump" &&
                 xaAirVOpArg1(xaAirTermArgs(back).first) == xaAirBlkName(head)) {
                 return Pair(bodyId, rest.second)
@@ -490,9 +490,9 @@ fun xaAirOptLoopLayout(ord: Any?, blks: Any?, bmap: Any?, acc: Any?, alignM: Any
         val rot = run {
             if (bid > 0L &&
                 pairp(attrs) &&
-                xaAirVHasAttrP(attrs, "loop-header") != null &&
-                !(xaAirVHasAttrP(attrs, "cold") != null) &&
-                !(xaAirVHasAttrP(attrs, "handler") != null)) {
+                (xaAirVHasAttrP(attrs, "loop-header")) != null &&
+                !((xaAirVHasAttrP(attrs, "cold")) != null) &&
+                !((xaAirVHasAttrP(attrs, "handler")) != null)) {
                 xaAirOptLoopLayoutBody(blk, ord.second, blks, bmap)
             } else {
                 null
@@ -520,7 +520,7 @@ fun xaAirOptLFactFit61P(f: Any?): Any? {
             return true
         }
         (pairp(f) && f.first == "range" && pairp(f.second) && pairp(f.second.second)) -> {
-            return (xaAirLFixnumFits(nth(1L, f)) != null && xaAirLFixnumFits(nth(2L, f)) != null)
+            return ((xaAirLFixnumFits(nth(1L, f))) != null && (xaAirLFixnumFits(nth(2L, f))) != null)
         }
         else -> {
             return null
@@ -555,7 +555,7 @@ fun xaAirOptLOpFit61P(opnd: Any?, fit61M: Any?, valtbl: Any?): Any? {
             }
             tag == "var" -> {
                 val vn = nth(1L, opnd)
-                return (fit61M.containsKey(vn) || xaAirOptLFactsFit61P(xaAirVValFacts(vn, valtbl)) != null)
+                return (fit61M.containsKey(vn) || (xaAirOptLFactsFit61P(xaAirVValFacts(vn, valtbl))) != null)
             }
             else -> {
                 return null
@@ -724,7 +724,7 @@ fun xaAirOptLCopyToOp(d0: Any?, repOp: Any?, d0ty: Any?, valtbl: Any?, tag0M: An
     val isF64Imm = (d0ty == "f64" && xaAirVOpTag(repOp) == "imm-f")
     val canSubst = (sameTy != null || isI64Imm != null || isF64Imm != null)
     val nsubst = if (canSubst != null) (subst + (d0 to repOp)) else subst
-    val ntag0 = if (d0ty == "i64" && xaAirOptLOpTag0P(repOp, tag0M) != null) (tag0M + (d0 to true)) else tag0M
+    val ntag0 = if (d0ty == "i64" && (xaAirOptLOpTag0P(repOp, tag0M)) != null) (tag0M + (d0 to true)) else tag0M
     val rc = xaAirOptLOpConstI64(repOp, ci64M)
     val nci64 = if (d0ty == "i64" && rc != null) (ci64M + (d0 to rc.second)) else ci64M
     val ndef = run {
@@ -739,7 +739,7 @@ fun xaAirOptLCopyToOp(d0: Any?, repOp: Any?, d0ty: Any?, valtbl: Any?, tag0M: An
             defM
         }
     }
-    val nfit = if (d0ty == "i64" && xaAirOptLOpFit61P(repOp, fit61M, valtbl) != null) (fit61M + (d0 to true)) else fit61M
+    val nfit = if (d0ty == "i64" && (xaAirOptLOpFit61P(repOp, fit61M, valtbl)) != null) (fit61M + (d0 to true)) else fit61M
     return listOf(nsubst, ntag0, nci64, ndef, nfit)
 }
 
@@ -1235,9 +1235,9 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                 }
                 (c2 == 108L &&
                     opstr == "l.load" &&
-                    xaAirVTypeIsP(xaAirVDstType(dsts.first), "i64") != null &&
+                    (xaAirVTypeIsP(xaAirVDstType(dsts.first), "i64")) != null &&
                     pairp(cddr(args)) &&
-                    xaAirOptLSrLenLoadFit61P(args, valtbl) != null) -> {
+                    (xaAirOptLSrLenLoadFit61P(args, valtbl)) != null) -> {
                     return xaAirOptLSrInsts(
                         insts,
                         i + 1L,
@@ -1548,7 +1548,7 @@ private fun xaAirOptLSrValBits(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
     when {
         (d != null && d.first == "fix-word") -> {
             val wOp = nth(1L, d)
-            if (xaAirOptLOpTag0P(wOp, tag0M) != null) {
+            if ((xaAirOptLOpTag0P(wOp, tag0M)) != null) {
                 val cr = xaAirOptLCopyToOp(d0, wOp, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
                 val next = listOf(nth(4L, cr), allocM, fstore1)
                 return xaAirOptLSrInsts(
@@ -1619,8 +1619,8 @@ private fun xaAirOptLSrValBits(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
         (d != null &&
             d.first == "select-val" &&
             attrs == null &&
-            xaAirOptLDiffBlkP(nth(2L, d), d0, valtbl) != null &&
-            xaAirOptLDiffBlkP(nth(3L, d), d0, valtbl) != null) -> {
+            (xaAirOptLDiffBlkP(nth(2L, d), d0, valtbl)) != null &&
+            (xaAirOptLDiffBlkP(nth(3L, d), d0, valtbl)) != null) -> {
             val cOp = nth(1L, d)
             val sa = nth(2L, d)
             val sb = nth(3L, d)
@@ -1640,9 +1640,9 @@ private fun xaAirOptLSrValBits(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
             )
             val acc0 = if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null)
             val nacc = Pair(i3, Pair(i2, Pair(i1, acc0)))
-            val isFix = (xaAirOptLValHasFixP(a0, valtbl, blocks) != null ||
-                (xaAirOptLValHasFixP(sa, valtbl, blocks) != null &&
-                    xaAirOptLValHasFixP(sb, valtbl, blocks) != null))
+            val isFix = ((xaAirOptLValHasFixP(a0, valtbl, blocks)) != null ||
+                ((xaAirOptLValHasFixP(sa, valtbl, blocks)) != null &&
+                    (xaAirOptLValHasFixP(sb, valtbl, blocks)) != null))
             val ntag0 = if (isFix != null) (tag0M + (d0 to true)) else tag0M
             val ndef = (((defM + (t1 to listOf("val-bits", sa))) + (t2 to listOf("val-bits", sb))) + (d0 to listOf("select-i64", cOp, listOf("var", t1), listOf("var", t2))))
             return xaAirOptLSrInsts(
@@ -1712,7 +1712,7 @@ private fun xaAirOptLSrValBits(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
                 true
             )
         }
-        xaAirOptLValHasFixP(a0, valtbl, blocks) != null -> {
+        (xaAirOptLValHasFixP(a0, valtbl, blocks)) != null -> {
             val rk = if (a0IsVar != null) xaAirOptLRangeSingleton(xaAirVValFacts(xaAirVOpArg1(a0), valtbl)) else null
             if (rk != null) {
                 val w = rk * 8L
@@ -1789,7 +1789,9 @@ private fun xaAirOptLSrFixWord(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
     val a0IsVar = xaAirVOpTag(a0) == "var"
     val d = if (a0IsVar != null) defM[xaAirVOpArg1(a0)] else null
     when {
-        (d != null && d.first == "val-bits" && xaAirOptLValHasFixP(nth(1L, d), valtbl, blocks) != null) -> {
+        (d != null &&
+            d.first == "val-bits" &&
+            (xaAirOptLValHasFixP(nth(1L, d), valtbl, blocks)) != null) -> {
             val xOp = nth(1L, d)
             val cr = xaAirOptLCopyToOp(d0, xOp, "val", valtbl, tag0M, ci64M, defM, fit61M, subst)
             return xaAirOptLSrInsts(
@@ -1810,7 +1812,7 @@ private fun xaAirOptLSrFixWord(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
                 true
             )
         }
-        xaAirOptLOpTag0P(a0, tag0M) != null -> {
+        (xaAirOptLOpTag0P(a0, tag0M)) != null -> {
             val hasT0 = xaAirOptTagsHasP(attrs, "tag0")
             val nattrs = if (hasT0 != null) attrs else xaAirOptAttrsSet(attrs, "tag0", true)
             val nins = if (hasT0 != null) ins else xaAirMkInst(dsts, op, args, facts, isrc, nattrs)
@@ -2175,16 +2177,16 @@ private fun xaAirOptLSrBinopFacts(insts: List<Any?>, i: Long, n: Long, valtbl: A
         when {
             opstr == "l.shl" -> {
                 ((cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 3L) ||
-                    xaAirOptLOpTag0P(a0, tag0M) != null)
+                    (xaAirOptLOpTag0P(a0, tag0M)) != null)
             }
             (opstr == "l.mul" || opstr == "l.and") -> {
-                (xaAirOptLOpTag0P(a0, tag0M) != null ||
-                    xaAirOptLOpTag0P(a1, tag0M) != null ||
+                ((xaAirOptLOpTag0P(a0, tag0M)) != null ||
+                    (xaAirOptLOpTag0P(a1, tag0M)) != null ||
                     (ca != null && (ca.second % 8L) == 0L) ||
                     (cb != null && (cb.second % 8L) == 0L))
             }
             (opstr == "l.add" || opstr == "l.sub" || opstr == "l.or" || opstr == "l.xor") -> {
-                (xaAirOptLOpTag0P(a0, tag0M) != null && xaAirOptLOpTag0P(a1, tag0M) != null)
+                ((xaAirOptLOpTag0P(a0, tag0M)) != null && (xaAirOptLOpTag0P(a1, tag0M)) != null)
             }
             else -> {
                 null
@@ -2243,7 +2245,7 @@ private fun xaAirOptLSrBinopFacts(insts: List<Any?>, i: Long, n: Long, valtbl: A
         when {
             opstr == "l.sar" -> {
                 ((cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 3L) ||
-                    xaAirOptLOpFit61P(a0, fit61M, valtbl) != null)
+                    (xaAirOptLOpFit61P(a0, fit61M, valtbl)) != null)
             }
             opstr == "l.shr" -> {
                 (cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 4L)
@@ -2251,10 +2253,12 @@ private fun xaAirOptLSrBinopFacts(insts: List<Any?>, i: Long, n: Long, valtbl: A
             opstr == "l.and" -> {
                 ((ca != null && ca.second >= 0L && ca.second <= 1152921504606846975L) ||
                     (cb != null && cb.second >= 0L && cb.second <= 1152921504606846975L) ||
-                    (xaAirOptLOpFit61P(a0, fit61M, valtbl) != null && xaAirOptLOpFit61P(a1, fit61M, valtbl) != null))
+                    ((xaAirOptLOpFit61P(a0, fit61M, valtbl)) != null &&
+                        (xaAirOptLOpFit61P(a1, fit61M, valtbl)) != null))
             }
             (opstr == "l.or" || opstr == "l.xor") -> {
-                (xaAirOptLOpFit61P(a0, fit61M, valtbl) != null && xaAirOptLOpFit61P(a1, fit61M, valtbl) != null)
+                ((xaAirOptLOpFit61P(a0, fit61M, valtbl)) != null &&
+                    (xaAirOptLOpFit61P(a1, fit61M, valtbl)) != null)
             }
             else -> {
                 null
@@ -2313,8 +2317,8 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             )
         }
         (opstr == "l.and" &&
-            ((cb != null && cb.second >= 0L && cb.second <= 7L && xaAirOptLOpTag0P(a0, tag0M) != null) ||
-                (ca != null && ca.second >= 0L && ca.second <= 7L && xaAirOptLOpTag0P(a1, tag0M) != null))) -> {
+            ((cb != null && cb.second >= 0L && cb.second <= 7L && (xaAirOptLOpTag0P(a0, tag0M)) != null) ||
+                (ca != null && ca.second >= 0L && ca.second <= 7L && (xaAirOptLOpTag0P(a1, tag0M)) != null))) -> {
             val nins = xaAirMkInst(dsts, "l.add", listOf(listOf("imm-i", 0L), listOf("imm-i", 0L)), facts, isrc, attrs)
             val nsubst = (subst + (d0 to listOf("imm-i", 0L)))
             val nci64 = (ci64M + (d0 to 0L))
@@ -2342,13 +2346,13 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             cb != null &&
             cb.second == 3L &&
             xaAirVOpTag(a0) == "var" &&
-            run {
+            (run {
                 val da0 = defM[xaAirVOpArg1(a0)]
                 (da0 != null &&
                     da0.first == "shl" &&
                     nth(2L, da0) == 3L &&
-                    xaAirOptLOpFit61P(nth(1L, da0), fit61M, valtbl) != null)
-            } != null) -> {
+                    (xaAirOptLOpFit61P(nth(1L, da0), fit61M, valtbl)) != null)
+            }) != null) -> {
             val xOp = nth(1L, defM[xaAirVOpArg1(a0)])
             val cr = xaAirOptLCopyToOp(d0, xOp, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
             return xaAirOptLSrInsts(
@@ -2399,13 +2403,13 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             cb.second <= 63L &&
             attrs == null &&
             xaAirVOpTag(a0) == "var" &&
-            run {
+            (run {
                 val da0 = defM[xaAirVOpArg1(a0)]
                 (pairp(da0) &&
                     da0.first == "select-i64" &&
-                    xaAirOptLSarSelArmP(nth(2L, da0), d0, defM, valtbl) != null &&
-                    xaAirOptLSarSelArmP(nth(3L, da0), d0, defM, valtbl) != null)
-            } != null) -> {
+                    (xaAirOptLSarSelArmP(nth(2L, da0), d0, defM, valtbl)) != null &&
+                    (xaAirOptLSarSelArmP(nth(3L, da0), d0, defM, valtbl)) != null)
+            }) != null) -> {
             val da0 = defM[xaAirVOpArg1(a0)]
             val k = cb.second
             val cOp = nth(1L, da0)
@@ -2468,7 +2472,7 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             val xOp = if (rightP != null) a0 else a1
             val k = xaAirOptPow2Exp(if (rightP != null) cb.second else ca.second)
             val nins = xaAirMkInst(dsts, "l.shl", listOf(xOp, listOf("imm-i", k)), facts, isrc, attrs)
-            val isT0 = (k >= 3L || xaAirOptLOpTag0P(xOp, tag0M) != null)
+            val isT0 = (k >= 3L || (xaAirOptLOpTag0P(xOp, tag0M)) != null)
             val ntag0 = if (isT0 != null) (tag0M + (d0 to true)) else tag0M
             val ndef = (defM + (d0 to listOf("shl", xOp, k)))
             return xaAirOptLSrInsts(
@@ -2768,7 +2772,7 @@ private fun xaAirOptLSrBinop(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, 
             } else {
                 val useSub = (comb < 0L && comb >= -2147483647L)
                 val nins = if (useSub != null) xaAirMkInst(dsts, "l.sub", listOf(xOp, listOf("imm-i", 0L - comb)), facts, isrc, attrs) else xaAirMkInst(dsts, "l.add", listOf(xOp, listOf("imm-i", comb)), facts, isrc, attrs)
-                val isT0 = (xaAirOptLOpTag0P(xOp, tag0M) != null && (comb % 8L) == 0L)
+                val isT0 = ((xaAirOptLOpTag0P(xOp, tag0M)) != null && (comb % 8L) == 0L)
                 val ntag0 = if (isT0 != null) (tag0M + (d0 to true)) else tag0M
                 val ndef = (defM + (d0 to listOf("add-imm", xOp, comb)))
                 return xaAirOptLSrInsts(
@@ -3111,8 +3115,8 @@ private fun xaAirOptLSrSelect(insts: List<Any?>, i: Long, n: Long, valtbl: Any?,
         }
         val nfit = run {
             if (dty == "i64" &&
-                xaAirOptLOpFit61P(nth(1L, args), fit61M, valtbl) != null &&
-                xaAirOptLOpFit61P(nth(2L, args), fit61M, valtbl) != null) {
+                (xaAirOptLOpFit61P(nth(1L, args), fit61M, valtbl)) != null &&
+                (xaAirOptLOpFit61P(nth(2L, args), fit61M, valtbl)) != null) {
                 (fit61M + (d0 to true))
             } else {
                 fit61M
@@ -3408,13 +3412,13 @@ private fun xaAirPwfPtwEligP(fn: Any?): Any? {
     val bs = xaAirFnBlocks(fn)
     return (vecp(bs) &&
         bs.size >= 1L &&
-        xaAirVHasAttrP(at, "loop-opt") != null &&
-        !(xaAirVHasAttrP(at, "entry") != null) &&
-        !(xaAirVHasAttrP(at, "acr-preempt") != null) &&
-        !(xaAirVHasAttrP(at, "wproof-calls") != null) &&
-        !(xaAirVHasAttrP(at, "ffi-export") != null) &&
+        (xaAirVHasAttrP(at, "loop-opt")) != null &&
+        !((xaAirVHasAttrP(at, "entry")) != null) &&
+        !((xaAirVHasAttrP(at, "acr-preempt")) != null) &&
+        !((xaAirVHasAttrP(at, "wproof-calls")) != null) &&
+        !((xaAirVHasAttrP(at, "ffi-export")) != null) &&
         !(xaAirPtwForbidAttrP(fn) != null) &&
-        !(nl >= 5L && stringEqAt(nm, nl - 5L, "__pwf") != null) &&
+        !(nl >= 5L && (stringEqAt(nm, nl - 5L, "__pwf")) != null) &&
         xaAirPwfPtwValParamP(xaAirBlkParams(bs[0])) != null)
 }
 
@@ -3569,7 +3573,7 @@ fun xaAirPwfUtblPvecP(utbl: Any?): Any? {
         return null
     } else {
         return xaAirPwfUtblKsP(
-            if (xaSbHasP(" ?saw_fnmeta", utbl) != null) xaSbGetVal(" ?uq_pfns", utbl) else mapKeys(utbl),
+            if ((xaSbHasP(" ?saw_fnmeta", utbl)) != null) xaSbGetVal(" ?uq_pfns", utbl) else mapKeys(utbl),
             utbl
         )
     }
@@ -3644,7 +3648,7 @@ private fun xaAirPwfPtwFilterMark(fns: Any?, allM: Any?, keep: Any?, prem: Any?,
                 val fn1 = run {
                     if ((xaAirVGetAttr(at, "ipa-owner")) == null &&
                         nl > 5L &&
-                        stringEqAt(nm, nl - 5L, "__pwf") != null) {
+                        (stringEqAt(nm, nl - 5L, "__pwf")) != null) {
                         xaAirMkFn(
                             nm,
                             xaAirFnParams(fn),
@@ -3704,7 +3708,7 @@ fun xaAirM4bWproofRoute(cmod: Any?, topFn: Any?, prof: Any?, chk: Any?): Any? {
     val hd = xaAirM4bLowerDefsPar(nth(1L, sr.second), sigs, topFn, xaAirLCmodPureCloP(cmod, true))
     val hf0 = run {
         if (xaCmodO2P(cmod) != null &&
-            !(xaAirM4bNoInlineP(cmod, prof) != null) &&
+            !((xaAirM4bNoInlineP(cmod, prof)) != null) &&
             !(xaAirWproofModuleProposalsP(cmod) != null)) {
             xaAirOptHKnownCloLocal(hd.first)
         } else {
@@ -3892,7 +3896,7 @@ private fun xaAirDbpPlan(blks: Any?, b: Long, nb: Long, usedM: Any?, instTgts: A
         val bn = xaAirBlkName(blk).toString()
         val bps = xaAirBlkParams(blk)
         if (bps == null ||
-            xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null ||
+            (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null ||
             instTgts.containsKey(bn)) {
             return xaAirDbpPlan(blks, b + 1L, nb, usedM, instTgts, dropM)
         } else {
@@ -4060,14 +4064,14 @@ private fun xaAirUivFixBitsP(opnd: Any?, valtbl: Any?, blks: Any?): Any? {
             val site = xaAirOptLicmSite(vn, valtbl, blks)
             return (site != null &&
                 (nth(1L, site)) != null &&
-                run {
+                (run {
                     val ins = nth(1L, site)
                     val args = xaAirInstArgs(ins)
                     (xaAirInstOp(ins).toString() == "l.val.bits" &&
                         pairp(args) &&
                         xaAirVOpTag(args.first) == "var" &&
-                        xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.first), valtbl), "fix") != null)
-                } != null)
+                        (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(args.first), valtbl), "fix")) != null)
+                }) != null)
         }
         else -> {
             return null
@@ -4101,7 +4105,7 @@ private fun xaAirUivChkBlks(blks: Any?, b: Long, nb: Long, iv: Any?, ivBits: Any
         } else {
             val tm = xaAirBlkTerm(blk)
             val targs = if (tm == null) null else xaAirTermArgs(tm)
-            if (xaAirUivOpsMentionP(targs, iv, ivBits) != null) {
+            if ((xaAirUivOpsMentionP(targs, iv, ivBits)) != null) {
                 return null
             } else {
                 return xaAirUivChkBlks(
@@ -4173,7 +4177,7 @@ private fun xaAirUivChkInsts(insts: Any?, i: Long, n: Long, iv: Any?, ivBits: An
                 pairp(args.second) &&
                 xaAirVOpTag(nth(0L, args)) == "var" &&
                 xaAirVOpArg1(nth(0L, args)) == ivBits &&
-                xaAirUivFixBitsP(nth(1L, args), valtbl, blks) != null) -> {
+                (xaAirUivFixBitsP(nth(1L, args), valtbl, blks)) != null) -> {
                 return xaAirUivChkInsts(
                     insts,
                     i + 1L,
@@ -4242,7 +4246,7 @@ private fun xaAirUivChkInsts(insts: Any?, i: Long, n: Long, iv: Any?, ivBits: An
                 pairp(args.second) &&
                 xaAirVOpTag(nth(0L, args)) == "var" &&
                 xaAirVOpArg1(nth(0L, args)) == ivBits &&
-                xaAirUivFixBitsP(nth(1L, args), valtbl, blks) != null &&
+                (xaAirUivFixBitsP(nth(1L, args), valtbl, blks)) != null &&
                 run {
                     val bsite = xaAirOptLicmSite(backVar, valtbl, blks)
                     (bsite != null &&
@@ -4287,7 +4291,7 @@ private fun xaAirUivCheckSub8s(blks: Any?, b: Long, nb: Long, sub8M: Any?, sarM:
         } else {
             val tm = xaAirBlkTerm(blk)
             val targs = if (tm == null) null else xaAirTermArgs(tm)
-            if (xaAirUivAnyInOpsP(targs, sub8M) != null) {
+            if ((xaAirUivAnyInOpsP(targs, sub8M)) != null) {
                 return null
             } else {
                 return xaAirUivCheckSub8s(blks, b + 1L, nb, sub8M, r)
@@ -4302,7 +4306,7 @@ private fun xaAirUivAnyInOpsP(ops: Any?, vs: Any?): Any? {
         vs == null -> {
             return null
         }
-        xaAirUivOpsMentionP(ops, vs.first, "__none__") != null -> {
+        (xaAirUivOpsMentionP(ops, vs.first, "__none__")) != null -> {
             return true
         }
         else -> {
@@ -4321,7 +4325,7 @@ private fun xaAirUivChkSub8Insts(insts: Any?, i: Long, n: Long, sub8M: Any?, sar
         val args = xaAirInstArgs(ins)
         val dsts = xaAirInstDsts(ins)
         when {
-            !(xaAirUivAnyInOpsP(args, sub8M) != null) -> {
+            !((xaAirUivAnyInOpsP(args, sub8M)) != null) -> {
                 return xaAirUivChkSub8Insts(insts, i + 1L, n, sub8M, sarM)
             }
             (pairp(dsts) &&
@@ -4330,7 +4334,7 @@ private fun xaAirUivChkSub8Insts(insts: Any?, i: Long, n: Long, sub8M: Any?, sar
                 pairp(args) &&
                 pairp(args.second) &&
                 xaAirVOpTag(nth(0L, args)) == "var" &&
-                xaAirH2lBceMemP(xaAirVOpArg1(nth(0L, args)), sub8M) != null &&
+                (xaAirH2lBceMemP(xaAirVOpArg1(nth(0L, args)), sub8M)) != null &&
                 xaAirVOpTag(nth(1L, args)) == "imm-i" &&
                 xaAirVOpArg1(nth(1L, args)) == 3L) -> {
                 return xaAirUivChkSub8Insts(insts, i + 1L, n, sub8M, (sarM + (xaAirVDstName(dsts.first) to true)))
@@ -4373,7 +4377,7 @@ private fun xaAirUivSingleUseP(blks: Any?, b: Long, nb: Long, vn: Any?, allowDst
     } else {
         val blk = blks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
-        if (!(xaAirUivSuInsts(insts, 0L, insts.size, vn, allowDst) != null)) {
+        if (!((xaAirUivSuInsts(insts, 0L, insts.size, vn, allowDst)) != null)) {
             return null
         } else {
             val tm = xaAirBlkTerm(blk)
@@ -4395,7 +4399,7 @@ private fun xaAirUivSuInsts(insts: Any?, i: Long, n: Long, vn: Any?, allowDst: A
         val ins = insts[i.toInt()]
         val dsts = xaAirInstDsts(ins)
         val d0 = if (pairp(dsts) && dsts.second == null) xaAirVDstName(dsts.first) else null
-        if (xaAirUivOpsMentionP(xaAirInstArgs(ins), vn, "__none__") != null &&
+        if ((xaAirUivOpsMentionP(xaAirInstArgs(ins), vn, "__none__")) != null &&
             (allowDst == null || !(d0 == allowDst))) {
             return null
         } else {
@@ -4542,7 +4546,7 @@ private fun xaAirUivRwInsts(insts: Any?, i: Long, n: Long, ivBits: Any?, ivU: An
         val one = (pairp(dsts) && dsts.second == null)
         val d0 = if (one != null) xaAirVDstName(dsts.first) else null
         when {
-            (one != null && (d0 == ivBits || d0 == backVar || xaAirH2lBceMemP(d0, sub8M) != null)) -> {
+            (one != null && (d0 == ivBits || d0 == backVar || (xaAirH2lBceMemP(d0, sub8M)) != null)) -> {
                 return xaAirUivRwInsts(insts, i + 1L, n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, acc)
             }
             (one != null && d0 == addVar) -> {
@@ -4748,7 +4752,7 @@ private fun xaAirUivTryParam(fn: Any?, blks: Any?, hbid: Any?, preBid: Any?, pos
     val ivFs = xaAirVParamFacts(p)
     val eds = xaAirUivInEdges(blks, 0L, blks.size, hname, pos, null)
     if (!(xaAirVParamType(p).toString() == "val" &&
-        xaAirVHasFactP(ivFs, "fix") != null &&
+        (xaAirVHasFactP(ivFs, "fix")) != null &&
         !(valtbl.containsKey("uiv_" + iv)) &&
         xaListLen(eds) == 2L &&
         (nth(0L, eds)).first == preBid &&
@@ -4760,7 +4764,7 @@ private fun xaAirUivTryParam(fn: Any?, blks: Any?, hbid: Any?, preBid: Any?, pos
         val backVar = xaAirVOpArg1((nth(1L, eds)).second)
         val hinsts = xaAirBlkInsts(hblk)
         val ivBits = xaAirUivFindVbits(hinsts, 0L, hinsts.size, iv)
-        if (ivBits == null || !(xaAirUivSingleUseP(blks, 0L, blks.size, backVar, null, 1L, 0L) != null)) {
+        if (ivBits == null || !((xaAirUivSingleUseP(blks, 0L, blks.size, backVar, null, 1L, 0L)) != null)) {
             return null
         } else {
             val ur = xaAirUivCheckUses(blks, blks.size, iv, ivBits, backVar, valtbl)
@@ -4780,10 +4784,10 @@ private fun xaAirUivTryParam(fn: Any?, blks: Any?, hbid: Any?, preBid: Any?, pos
                     sars != null ||
                     stepSrc == null ||
                     limR == null ||
-                    !(xaAirUivNowrapP(ivFs, stepSrc, valtbl) != null) ||
-                    !(xaAirUivNoFactRefsP(Pair(iv, Pair(ivBits, Pair(addVar, Pair(backVar, sub8M)))), frefs) != null) ||
-                    !(xaAirUivFreshNamesP(iv, limR.second, valtbl) != null) ||
-                    !(xaAirUivSingleUseP(blks, 0L, blks.size, addVar, backVar, 0L, 0L) != null)) {
+                    !((xaAirUivNowrapP(ivFs, stepSrc, valtbl)) != null) ||
+                    !((xaAirUivNoFactRefsP(Pair(iv, Pair(ivBits, Pair(addVar, Pair(backVar, sub8M)))), frefs)) != null) ||
+                    !((xaAirUivFreshNamesP(iv, limR.second, valtbl)) != null) ||
+                    !((xaAirUivSingleUseP(blks, 0L, blks.size, addVar, backVar, 0L, 0L)) != null)) {
                     return null
                 } else {
                     return xaAirUivApply(
@@ -4802,7 +4806,7 @@ private fun xaAirUivFreshNamesP(iv: Any?, lims: Any?, valtbl: Any?): Any? {
         !(valtbl.containsKey("uivi_" + iv + "_u")) &&
         !(valtbl.containsKey("uivs_" + iv + "_b")) &&
         !(valtbl.containsKey("uivs_" + iv + "_u")) &&
-        xaAirUivFreshLimsP(iv, lims, 0L, valtbl) != null)
+        (xaAirUivFreshLimsP(iv, lims, 0L, valtbl)) != null)
 }
 
 // Verify synthesized limit temp names `uivl_<iv>_<k>_{b,u}` are absent from `valtbl`.
@@ -4989,8 +4993,8 @@ private fun xaAirUivScanBlks(fn: Any?, blks: Any?, b: Long, nb: Long, valtbl: An
         val bn = xaAirBlkName(blk).toString()
         val pblk = blks[(b - 1L).toInt()]
         val ptm = xaAirBlkTerm(pblk)
-        val preOk = (xaAirVHasAttrP(xaAirBlkAttrs(blk), "loop-header") != null &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
+        val preOk = ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "loop-header")) != null &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
             !instTgts.containsKey(bn) &&
             ptm != null &&
             xaAirTermOp(ptm).toString() == "jump" &&
@@ -5153,7 +5157,7 @@ private fun xaAirIpaLrLpresPass(rpo: Any?, idom: Any?, blks: Any?, blkidx: Any?,
     } else {
         val b = rpo.first
         val blk = blks[b.toInt()]
-        if (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) {
+        if ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) {
             return listOf(null, bmap, null)
         } else {
             val domSt = run {
@@ -5237,7 +5241,7 @@ private fun xaAirIpaLrLpresFp(rpo: Any?, idom: Any?, blks: Any?, blkidx: Any?, f
     } else {
         val r = xaAirIpaLrLpresPass(rpo, idom, blks, blkidx, fname, p0nm, bmap, emptyMap(), true, null)
         when {
-            !(nth(0L, r) != null) -> {
+            !((nth(0L, r)) != null) -> {
                 return null
             }
             nth(1L, r) == bmap -> {
@@ -5265,7 +5269,7 @@ fun xaAirIpaLrLpres(fns: Any?, pris: Any?, acc: Any?): Any? {
             (nth(3L, pi)).size == 0L &&
             p0 != null &&
             xaAirDpVecKindP(xaAirVParamFacts(p0)) != null &&
-            xaAirIpaLrLpresFp(
+            (xaAirIpaLrLpresFp(
                 nth(0L, pi),
                 nth(1L, pi),
                 blks,
@@ -5274,7 +5278,7 @@ fun xaAirIpaLrLpres(fns: Any?, pris: Any?, acc: Any?): Any? {
                 xaAirVParamName(p0),
                 emptyMap(),
                 8L
-            ) != null)
+            )) != null)
         return xaAirIpaLrLpres(fns.second, pris, if (ok != null) (acc + (nm to 0L)) else acc)
     }
 }
@@ -5298,7 +5302,7 @@ fun xaAirIpaLrStampInsts(insts: Any?, i: Long, n: Long, rlen: Any?, rrng: Any?, 
         val lv = if (isDc != null && xaAirDpVecKindP(fs0) != null && xaAirDpLenIsFact(fs0) == null) rlen[tgt] else null
         val addL = (pairp(lv) && lv.first == "len")
         val fs1 = if (addL != null) Pair(listOf("len-is", lv.second), fs0) else fs0
-        val rv = if (isDc != null && xaAirVHasFactP(fs1, "fix") != null) rrng[tgt] else null
+        val rv = if (isDc != null && (xaAirVHasFactP(fs1, "fix")) != null) rrng[tgt] else null
         val rr = run {
             if (pairp(rv)) {
                 val rlo = if (rv.first == null) -1152921504606846976L else rv.first
@@ -5385,7 +5389,7 @@ fun xaAirIpaLrNarrowInter(ks: Any?, mOld: Any?, mNew: Any?, out: Any?): Any? {
                         }
                     }
                 }
-                if (xaAirIpaLrRngOkP(lo, hi) != null) {
+                if ((xaAirIpaLrRngOkP(lo, hi)) != null) {
                     return xaAirIpaLrNarrowInter(ks.second, mOld, mNew, (out + (k to Pair(lo, hi))))
                 } else {
                     return null
@@ -5446,7 +5450,7 @@ fun xaAirSroaStBxSrcC(): Any? {
 fun xaAirSroaStReadsP(m: Any?, fname: Any?, op: Any?, vn: Any?): Any? {
     val fn = xaAirOptLicmStFindFn(m, fname)
     return (fn != null &&
-        xaAirSroaStReadsBlks(xaAirFnBlocks(fn), 0L, xaAirFnBlocks(fn).size, op, vn) != null)
+        (xaAirSroaStReadsBlks(xaAirFnBlocks(fn), 0L, xaAirFnBlocks(fn).size, op, vn)) != null)
 }
 
 // Block walk of `xa-air-sroa-st-reads-p`.
@@ -5455,7 +5459,7 @@ fun xaAirSroaStReadsBlks(blocks: Any?, b: Any?, nb: Any?, op: Any?, vn: Any?): A
         b >= nb -> {
             return null
         }
-        xaAirSroaStReadsInsts(xaAirBlkInsts(blocks[b.toInt()]), 0L, op, vn) != null -> {
+        (xaAirSroaStReadsInsts(xaAirBlkInsts(blocks[b.toInt()]), 0L, op, vn)) != null -> {
             return true
         }
         else -> {
@@ -5471,7 +5475,7 @@ fun xaAirSroaStReadsInsts(insts: Any?, i: Any?, op: Any?, vn: Any?): Any? {
             return null
         }
         (xaAirInstOp(insts[i.toInt()]).toString() == op &&
-            xaAirVInListP(listOf("var", vn), xaAirInstArgs(insts[i.toInt()])) != null) -> {
+            (xaAirVInListP(listOf("var", vn), xaAirInstArgs(insts[i.toInt()]))) != null) -> {
             return true
         }
         else -> {
@@ -5523,14 +5527,14 @@ fun xaAirSroaBxSelftest(): Any? {
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_rebox", "h.f64.box") == 0L &&
                         xaAirSroaStN(m, "bx_rebox", "h.f64.unbox") == 0L &&
-                        xaAirSroaStReadsP(m, "bx_rebox", "call.rt", "v") != null),
+                        (xaAirSroaStReadsP(m, "bx_rebox", "call.rt", "v")) != null),
                     "bx-rebox-replaced"
                 ),
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "bx_ret", "h.f64.box") == 1L, "bx-returned-kept"),
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "bx_cons", "h.f64.box") == 1L, "bx-consed-kept"),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_eq", "h.f64.box") == 1L &&
-                        xaAirSroaStReadsP(m, "bx_eq", "h.eq", "b") != null),
+                        (xaAirSroaStReadsP(m, "bx_eq", "h.eq", "b")) != null),
                     "bx-identity-kept"
                 ),
                 xaAirOptLicmStCheck(
@@ -5549,18 +5553,18 @@ fun xaAirSroaBxSelftest(): Any? {
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_retarget", "h.f64.box") == 0L &&
                         xaAirSroaStN(m, "bx_retarget", "h.f64.unbox") == 2L &&
-                        !(xaAirSroaStReadsP(m, "bx_retarget", "h.f64.unbox", "b") != null)),
+                        !((xaAirSroaStReadsP(m, "bx_retarget", "h.f64.unbox", "b")) != null)),
                     "bx-unbox-retargeted"
                 ),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_loaded", "h.f64.box") == 1L &&
-                        xaAirSroaStReadsP(m, "bx_loaded", "h.f64.unbox", "b") != null &&
-                        xaAirSroaStReadsP(m, "bx_loaded", "call.rt", "b") != null),
+                        (xaAirSroaStReadsP(m, "bx_loaded", "h.f64.unbox", "b")) != null &&
+                        (xaAirSroaStReadsP(m, "bx_loaded", "call.rt", "b")) != null),
                     "bx-loaded-rebox-kept"
                 ),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_deep", "h.f64.box") == 0L &&
-                        xaAirSroaStReadsP(m, "bx_deep", "call.rt", "b0") != null),
+                        (xaAirSroaStReadsP(m, "bx_deep", "call.rt", "b0")) != null),
                     "bx-deep-chain-resolved"
                 ),
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "bx_unique", "h.f64.box") == 2L, "bx-unique-param-kept"),
@@ -5577,7 +5581,7 @@ fun xaAirSroaBxSelftest(): Any? {
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "bx_param_win", "h.f64.box") == 1L, "bx-param-win-kept"),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_efp_fset", "h.f64.box") == 0L &&
-                        xaAirSroaStReadsP(m, "bx_efp_fset", "call.rt", "p") != null),
+                        (xaAirSroaStReadsP(m, "bx_efp_fset", "call.rt", "p")) != null),
                     "bx-efp-fset-forwarded"
                 ),
                 xaAirOptLicmStCheck(
@@ -5594,7 +5598,7 @@ fun xaAirSroaBxSelftest(): Any? {
                 ),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "bx_f4_trans", "h.f64.box") == 1L &&
-                        xaAirSroaStReadsP(m, "bx_f4_trans", "l.load", "w") != null),
+                        (xaAirSroaStReadsP(m, "bx_f4_trans", "l.load", "w")) != null),
                     "bx-f4-trans-inner-kept"
                 ),
                 xaAirOptLicmStCheck(

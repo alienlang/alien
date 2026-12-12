@@ -22,14 +22,17 @@ xae_t18_ty_pat_p(Pat) ->
         (not al_null(al_car(Pat))) andalso
         (string:lowercase(al_str(al_car(Pat))) =:= ":")).
 
-%% True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+%% True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 % -spec xae_t18_valid_var_sym_p(any()) -> boolean().
 xae_t18_valid_var_sym_p(X) ->
     case ((X =:= nil orelse X =:= []) orelse (X =:= true) orelse (not is_atom(X))) of
         true -> nil;
         false ->
             S = string:lowercase(al_str(X)),
-            ((not (S =:= "nil")) andalso (not (S =:= "t")) andalso (not al_truthy(xae_t15_kw_sym_p(S))))
+            ((not (S =:= "nil")) andalso
+                (not (S =:= "t")) andalso
+                (not (S =:= "_")) andalso
+                (not al_truthy(xae_t15_kw_sym_p(S))))
     end.
 
 %% True when `x` is the symbol `t` or `nil` (returns "t", "nil", or nil).
@@ -1486,6 +1489,7 @@ xae_t18_eval_some_loop(Bnds, CurLenv, BaseLenv, Genv, IsIf, Body, HasElse, ElseE
         false ->
             B = al_car(Bnds),
             Var = al_at(B, 0),
+            Rawt = al_at(B, 1),
             Init = al_at(B, 2),
             {values, V, Ng} = xae_eval_nt_d(Init, CurLenv, Genv, D),
             case (V =:= nil orelse V =:= []) of
@@ -1500,7 +1504,20 @@ xae_t18_eval_some_loop(Bnds, CurLenv, BaseLenv, Genv, IsIf, Body, HasElse, ElseE
                         true -> al_put(Ng, 16, 1);
                         false -> Ng
                     end,
-                    xae_t18_eval_some_loop(al_cdr(Bnds), Nl, BaseLenv, Ng2, IsIf, Body, HasElse, ElseE, D)
+                    case (Rawt =:= nil orelse Rawt =:= []) of
+                        true -> xae_t18_eval_some_loop(al_cdr(Bnds), Nl, BaseLenv, Ng2, IsIf, Body, HasElse, ElseE, D);
+                        false ->
+                            {values, _Ok, Ng3} = xae_t12_check_typed_binder(
+                                [Var, Rawt],
+                                Nl,
+                                Ng2,
+                                case al_truthy(IsIf) of
+                                    true -> "if-some";
+                                    false -> "when-some"
+                                end
+                            ),
+                            xae_t18_eval_some_loop(al_cdr(Bnds), Nl, BaseLenv, Ng3, IsIf, Body, HasElse, ElseE, D)
+                    end
             end
     end.
 

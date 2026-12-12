@@ -16,13 +16,13 @@ func xaeT18TyPatP(_ pat: Any?) -> Bool {
     return (pairp(pat) && symbolp(pat.0) && pat.0 != nil && stringDowncase(String(pat.0)) == ":")
 }
 
-/// True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+/// True when `x` is a valid non-nil, non-t, non-`_`, non-keyword variable symbol for binding forms.
 func xaeT18ValidVarSymP(_ x: Any?) -> Bool {
     if (x == nil || x == true || !symbolp(x)) {
         return nil
     } else {
         let s = stringDowncase(String(x))
-        return (!(s == "nil") && !(s == "t") && !(xaeT15KwSymP(s) != nil))
+        return (!(s == "nil") && !(s == "t") && !(s == "_") && !(xaeT15KwSymP(s) != nil))
     }
 }
 
@@ -244,7 +244,7 @@ private func xaeT18NominalTest(_ nm: Any?, _ val: Any?, _ smap: Any?) -> Any? {
     } else {
         let low = stringDowncase(String(nm))
         let dt = smap[sym("__dtype:" + low)]
-        if xaeT21aIsNewtypeP(low, smap) != nil {
+        if (xaeT21aIsNewtypeP(low, smap)) != nil {
             return ("ok", xaeT21aTypePatTest(low, val, smap))
         } else if dt == nil {
             return "unknown"
@@ -352,8 +352,8 @@ private func xaeT18CompoundTypeTest(_ ty: Any?, _ rawTy: Any?, _ val: Any?, _ sm
         return u8Vecp(val)
     } else if (hs == "dyn" && n == 1) {
         let sp = xaeT18bTryParseDynSpec(args.0)
-        return xaeRaise("Match error: type pattern cannot test (dyn " + (sp == nil ? xaeFormatSexp(args.0) : sp[0]) + "); call a trait method instead")
-    } else if xaeT12RefineP(ty, smap, tpset) != nil {
+        return xaeRaise("Match error: type pattern cannot test (dyn " + ((sp == nil ? xaeFormatSexp(args.0) : sp[0])) + "); call a trait method instead")
+    } else if (xaeT12RefineP(ty, smap, tpset)) != nil {
         return xaeT18TypeTestP(ty.0, val, smap, tpset)
     } else {
         let nr = xaeT18NominalTest(hd, val, smap)
@@ -451,7 +451,7 @@ private func xaeT18ChkCompoundTy(_ ty: Any?, _ rawTy: Any?, _ nomP: Any?, _ refi
         return true
     } else if (hs == "dyn" && n == 1) {
         let sp = xaeT18bTryParseDynSpec(args.0)
-        return xaeRaise("Match error: type pattern cannot test (dyn " + (sp == nil ? xaeFormatSexp(args.0) : sp[0]) + "); call a trait method instead")
+        return xaeRaise("Match error: type pattern cannot test (dyn " + ((sp == nil ? xaeFormatSexp(args.0) : sp[0])) + "); call a trait method instead")
     } else if refineP(ty) != nil {
         return recChk(ty.0)
     } else if nomP(hs) != nil {
@@ -473,7 +473,7 @@ func xaeT18RtTypeValidP(_ rawTy: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
         } else if xaeT18BuiltinLeafP(low) {
             return true
         } else if ((xaeStructLookup(ty, smap)) != nil ||
-            xaeT21aIsNewtypeP(low, smap) != nil ||
+            (xaeT21aIsNewtypeP(low, smap)) != nil ||
             (smap[sym("__dtype:" + low)]) != nil) {
             return true
         } else {
@@ -485,7 +485,7 @@ func xaeT18RtTypeValidP(_ rawTy: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
             rawTy,
             { (hs) in
                 return ((xaeStructLookup(sym(hs), smap)) != nil ||
-                    xaeT21aIsNewtypeP(hs, smap) != nil ||
+                    (xaeT21aIsNewtypeP(hs, smap)) != nil ||
                     (smap[sym("__dtype:" + hs)]) != nil)
             },
             { (x) in xaeT12RefineP(x, smap, tpset) },
@@ -513,7 +513,7 @@ func xaeT18SmvTypeValidP(_ rawTy: Any?, _ tbl: Any?, _ fntps: Any?) -> Bool {
         } else if ((tbl["s:" + low]) != nil ||
             (tbl["d:" + low]) != nil ||
             (xaeStructLookup(ty, smap)) != nil ||
-            xaeT21aIsNewtypeP(low, smap) != nil ||
+            (xaeT21aIsNewtypeP(low, smap)) != nil ||
             (smap[sym("__dtype:" + low)]) != nil) {
             return true
         } else {
@@ -527,10 +527,10 @@ func xaeT18SmvTypeValidP(_ rawTy: Any?, _ tbl: Any?, _ fntps: Any?) -> Bool {
                 return ((tbl["s:" + hs]) != nil ||
                     (tbl["d:" + hs]) != nil ||
                     (xaeStructLookup(sym(hs), smap)) != nil ||
-                    xaeT21aIsNewtypeP(hs, smap) != nil ||
+                    (xaeT21aIsNewtypeP(hs, smap)) != nil ||
                     (smap[sym("__dtype:" + hs)]) != nil)
             },
-            { (x) in (Int64(smap.count) > 0 && xaeT12RefineP(x, smap, fntps) != nil) },
+            { (x) in (Int64(smap.count) > 0 && (xaeT12RefineP(x, smap, fntps)) != nil) },
             { (subt) in xaeT18SmvTypeValidP(subt, tbl, fntps) }
         )
     } else {
@@ -1226,7 +1226,7 @@ func xaeT18ParseIfmatch(_ hn: String, _ args: Any?) -> Any? {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 private func xaeT18EvalSomeLoop(_ bnds: Any?, _ curLenv: Any?, _ baseLenv: Any?, _ genv: Any?, _ isIf: Bool, _ body: Any?, _ hasElse: Bool, _ elseE: Any?, _ d: Int64) -> Any? {
     if bnds == nil {
-        let mg = ((xaeGenvHotRedef(genv) == 0 && xaeLenvHasHotBiP(curLenv, baseLenv) != nil) ? genv.merging([16: 1]) { _, new in new } : genv)
+        let mg = ((xaeGenvHotRedef(genv) == 0 && (xaeLenvHasHotBiP(curLenv, baseLenv)) != nil) ? genv.merging([16: 1]) { _, new in new } : genv)
         if isIf {
             return xaeEvalRawD(body, curLenv, mg, d)
         } else {
@@ -1235,6 +1235,7 @@ private func xaeT18EvalSomeLoop(_ bnds: Any?, _ curLenv: Any?, _ baseLenv: Any?,
     } else {
         let b = bnds.0
         let `var` = b[0]
+        let rawt = b[1]
         let `init` = b[2]
         let (v, ng) = xaeEvalNtD(`init`, curLenv, genv, d)
         if v == nil {
@@ -1246,7 +1247,12 @@ private func xaeT18EvalSomeLoop(_ bnds: Any?, _ curLenv: Any?, _ baseLenv: Any?,
         } else {
             let nl = ((`var`, v), curLenv)
             let ng2 = ((xaeGenvHotRedef(ng) == 0 && xaeHotBiP(`var`) != nil) ? ng.merging([16: 1]) { _, new in new } : ng)
-            return xaeT18EvalSomeLoop(bnds.1, nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+            if rawt == nil {
+                return xaeT18EvalSomeLoop(bnds.1, nl, baseLenv, ng2, isIf, body, hasElse, elseE, d)
+            } else {
+                let (_ok, ng3) = xaeT12CheckTypedBinder([`var`, rawt], nl, ng2, (isIf ? "if-some" : "when-some"))
+                return xaeT18EvalSomeLoop(bnds.1, nl, baseLenv, ng3, isIf, body, hasElse, elseE, d)
+            }
         }
     }
 }
@@ -1279,7 +1285,7 @@ func xaeT18EvalIfmatchD(_ hn: String, _ args: Any?, _ lenv: Any?, _ genv: Any?, 
         }
     } else {
         let (alenv, ng2) = xaeT18FinishArmD(res.1, lenv, ng1, d)
-        let mg = ((xaeGenvHotRedef(ng2) == 0 && xaeLenvHasHotBiP(alenv, lenv) != nil) ? ng2.merging([16: 1]) { _, new in new } : ng2)
+        let mg = ((xaeGenvHotRedef(ng2) == 0 && (xaeLenvHasHotBiP(alenv, lenv)) != nil) ? ng2.merging([16: 1]) { _, new in new } : ng2)
         if isIf != nil {
             return xaeEvalRawD(sp[2], alenv, mg, d)
         } else {
@@ -1374,7 +1380,7 @@ private func xaeT18PvSomeBnds(_ bnds: Any?) -> Bool {
     } else {
         let b = bnds.0
         let v = b[0]
-        if xaePvBadBindP(String(v), true) != nil {
+        if (xaePvBadBindP(String(v), true)) != nil {
             xaePvForbid(String(v))
         } else {
             true
@@ -1934,7 +1940,7 @@ private func xaeT18bPureDynTrait(_ rawTy: Any?, _ smap: Any?, _ tpset: Any?, _ d
 /// Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`.
 private func xaeT18bOpaqueErr(_ tn: String, _ ctx: Any?) -> Any? {
     let fnm = vecGetOr(ctx, 4, nil)
-    return xaeRaise("Type error" + (fnm == nil ? "" : " in " + fnm) + ": dyn values are opaque; call a trait method of " + tn)
+    return xaeRaise("Type error" + ((fnm == nil ? "" : " in " + fnm)) + ": dyn values are opaque; call a trait method of " + tn)
 }
 
 /// Checks that no argument at index `i < lim` has a statically dyn type.
@@ -2141,13 +2147,13 @@ func xaeT18bChkPatOpaque(_ pat: Any?, _ sty: Any?, _ armIdx: Int64, _ smap: Any?
             if (dynTn != nil && xaeT18bTyVecLikeP(rty, smap, tpset, 0)) {
                 return xaeT18bOpaqueErr(dynTn, ctx)
             } else if (pureTn != nil && xaeT18bTyRecOrMapP(rty, smap, tpset)) {
-                return xaeRaise("Type error" + (fnm == nil ? "" : " in " + fnm) + ": match arm " + String(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn))
+                return xaeRaise("Type error" + ((fnm == nil ? "" : " in " + fnm)) + ": match arm " + String(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn))
             } else {
                 return xaeT18bChkPatOpaque(sub, sty, armIdx, smap, tpset, ctx)
             }
         } else if hn == "record" {
             if pureTn != nil {
-                return xaeRaise("Type error" + (fnm == nil ? "" : " in " + fnm) + ": match arm " + String(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn))
+                return xaeRaise("Type error" + ((fnm == nil ? "" : " in " + fnm)) + ": match arm " + String(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + xaeT18bDynNom(pureTn))
             } else {
                 return xaeT18bChkRecSubpats(pat.1, sty, armIdx, smap, tpset, ctx)
             }
@@ -2263,7 +2269,7 @@ private func xaeT18bChkNestedPat(_ hn: String, _ args: Any?, _ sty: Any?, _ armI
     } else {
         let sctors = ctx[2]
         let mp = xaeSplitModPrefix(hn)
-        let crec = (sctors[mp.0 + "make-" + mp.1] != nil || sctors[hn] != nil)
+        let crec = ((sctors[mp.0 + "make-" + mp.1]) != nil || sctors[hn] != nil)
         let ftys = ({
             if crec == nil {
                 return nil

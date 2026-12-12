@@ -268,7 +268,7 @@ func xaeCloFlags(_ reqs: Any?, _ ens: Any?, _ decs: Any?, _ ptypes: Any?, _ rt: 
     let f2 = (hasRt != nil ? f1 | 4 : f1)
     let f3 = (restIdx >= 0 ? f2 | 16 : f2)
     if ((ptypes != nil || hasRt != nil) &&
-        (xaeT21SigHasLinP(ptypes, rt) != nil ||
+        ((xaeT21SigHasLinP(ptypes, rt)) != nil ||
             xaeT12AnyLenvarP(ptypes) != nil ||
             xaeT12LenvarPtP(rt) != nil)) {
         return f3 | 64
@@ -782,12 +782,12 @@ func xaeArityDisplayName(_ fnName: Any?) -> String {
 
 /// Raises an exact-arity mismatch error matching the compiled runtime's diagnostic format.
 func xaeRaiseArity(_ fnName: Any?, _ expected: Int64, _ got: Int64) -> Any {
-    return xaeRaise("Arity mismatch: " + xaeArityDisplayName(fnName) + " expects " + String(expected) + (expected == 1 ? " argument, got " : " arguments, got ") + String(got))
+    return xaeRaise("Arity mismatch: " + xaeArityDisplayName(fnName) + " expects " + String(expected) + ((expected == 1 ? " argument, got " : " arguments, got ")) + String(got))
 }
 
 /// Raises a minimum-arity mismatch error for variadic callables like funcall and apply.
 func xaeRaiseArityMin(_ fnName: Any?, _ minN: Int64, _ got: Int64) -> Any {
-    return xaeRaise("Arity mismatch: " + xaeArityDisplayName(fnName) + " expects at least " + String(minN) + (minN == 1 ? " argument, got " : " arguments, got ") + String(got))
+    return xaeRaise("Arity mismatch: " + xaeArityDisplayName(fnName) + " expects at least " + String(minN) + ((minN == 1 ? " argument, got " : " arguments, got ")) + String(got))
 }
 
 /// Tests whether a list has strictly more than a threshold number of pairs without scanning the full tail.
@@ -1830,7 +1830,7 @@ func xaeEqtNew() -> [AnyHashable: Any] {
 /// Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
 func xaeEqtHas(_ tab: [AnyHashable: Any], _ x: Any?) -> Bool {
     let b = tab[xaeNodeHash(x), default: nil]
-    return (b != nil && xaeMemq(x, b.1) != nil)
+    return (b != nil && (xaeMemq(x, b.1)) != nil)
 }
 
 /// Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64

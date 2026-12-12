@@ -1672,7 +1672,7 @@ def xav_a64_csp_air_ins(af: list[Any], bid: int, idx: int) -> Any:
 # True for the AIR call opcodes with a machine call per lowering path.
 # local
 def xav_a64_csp_call_op_p(op: Any) -> bool:
-    return member(op, ["call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"])
+    return member(op, ["call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw"])
 
 # Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
 # for a nogc routine or a pure `(nogc ...)` attribute without `safepoint`; `call` / `call.u` none for a no-heap-regs
@@ -2470,8 +2470,10 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             (not al_truthy(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6)))) and
             al_truthy(fixnump(xav_i3(ins))) and
             al_truthy(fixnump(xav_i4(ins))) and
-            al_num_eq(xav_i3(ins), al_wrap((xav_i4(ins) + 1))) and
-            (xav_i4(ins) <= 60)):
+            (xav_i3(ins) >= 1) and
+            (xav_i3(ins) <= 61) and
+            (xav_i4(ins) >= 0) and
+            (xav_i4(ins) < xav_i3(ins))):
             return xav_a64_csp_gset(st, d, sym("tag0"))
         else:
             return xav_a64_csp_step_mem(st, ins, j, cx)

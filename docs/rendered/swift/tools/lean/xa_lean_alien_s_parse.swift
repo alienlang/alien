@@ -189,7 +189,7 @@ func xalAsValidName(_ x: Any) -> XalRespair {
         let s = symbolToString(x)
         if Int64(s.count) == 0 {
             return (nil, "Alien-S: empty identifier")
-        } else if !(xalUtf8ValidP(s, 0, Int64(s.count)) != nil) {
+        } else if !((xalUtf8ValidP(s, 0, Int64(s.count))) != nil) {
             return (nil, "Alien-S: non-UTF-8 identifier " + s)
         } else if xalAsPfxP(s, "xa-s-") {
             return (nil, "Alien-S: names beginning with xa-s- are reserved")
@@ -391,7 +391,7 @@ private func xalAsExpandOneQdef(_ qname: String, _ dmap: [String: Any], _ dups: 
                 xalProperListP(body) != nil &&
                 xalProperListLen(body) == 2 &&
                 body.0 == "quote" &&
-                xalProperListP(nth(1, body)) != nil) {
+                (xalProperListP(nth(1, body))) != nil) {
                 let xs = nth(1, body)
                 let cnt = xalProperListLen(xs)
                 if cnt > rem {
@@ -410,11 +410,11 @@ private func xalAsExpandOneQdef(_ qname: String, _ dmap: [String: Any], _ dups: 
                 xalProperListLen(body) == 2 &&
                 body.0 == "xa-air-rt-s-expand" &&
                 pairp(nth(1, body)) &&
-                xalProperListP(nth(1, body)) != nil &&
+                (xalProperListP(nth(1, body))) != nil &&
                 xalProperListLen(nth(1, body)) == 2 &&
                 (nth(1, body)).0 == "quote" &&
                 pairp(nth(1, nth(1, body))) &&
-                xalProperListP(nth(1, nth(1, body))) != nil &&
+                (xalProperListP(nth(1, nth(1, body)))) != nil &&
                 (nth(1, nth(1, body))).0 == "def") {
                 if rem < 1 {
                     return (nil, "quoted-def: total expanded forms exceed 4096 limit")
@@ -685,7 +685,7 @@ private func xalAsScanForms(_ forms: [Any], _ standaloneP: Bool, _ slist: [[Any]
             }
         } else if (f.0 == "def" &&
             xalProperListLen(f) >= 6 &&
-            xalProperListP(nth(2, f)) != nil &&
+            (xalProperListP(nth(2, f))) != nil &&
             nth(3, f) == "->" &&
             nth(4, f) == "i64") {
             return xalLetOk(
@@ -934,7 +934,7 @@ private func xalAsCheckIsaOp(_ op: String, _ wantKind: String, _ isaOracle: Stri
         return (nil, "Alien-S: wrong context for ISA intrinsic " + symbolToString(op))
     } else if isaOracle == nil {
         return (nil, "Alien-S: privileged ISA intrinsic " + symbolToString(op) + " requires --isa-oracle <x86-64|aarch64>")
-    } else if nth(4, info) != nil {
+    } else if (nth(4, info)) != nil {
         return (nil, "Alien-S: ISA intrinsic " + symbolToString(op) + " is excluded in v1 --isa-oracle")
     } else if !(nth(0, info) == isaOracle) {
         return (nil, "Alien-S: ISA intrinsic " + symbolToString(op) + " does not match --isa-oracle " + isaOracle)
@@ -1011,7 +1011,7 @@ private func xalAsCheckCallArgs(_ args: [Any], _ cparams: [[Any]], _ cskinds: [S
                         return (nil, "Alien-S: call-leaf passes same slice twice with mutable access: " + snm)
                     } else {
                         let ckind = cskinds[pnm, default: 0]
-                        let seen1 = seen.merging([snm: (isMut != nil || seen[snm, default: nil] != nil)]) { _, new in new }
+                        let seen1 = seen.merging([snm: (isMut != nil || (seen[snm, default: nil]) != nil)]) { _, new in new }
                         return xalLetOk(
                             (st1(xalAsMarkSlice(st, snm, ckind)))(),
                             xalAsCheckCallArgs(args.1, cparams.1, cskinds, env, ctx, seen1, st1)
@@ -1488,17 +1488,17 @@ private func xalAsCheckStmt(_ x: Any, _ env: [String: String], _ ctx: [Any], _ i
             } else {
                 return (nil, "Alien-S: break outside while")
             }
-        } else if (op == "let" && n >= 3 && xalProperListP(nth(1, x)) != nil) {
+        } else if (op == "let" && n >= 3 && (xalProperListP(nth(1, x))) != nil) {
             return xalLetOk(
                 (br(xalAsCheckLetBinds(nth(1, x), env, env, [:], ctx, st)))(),
                 xalAsCheckStmts(x.1.1, br.0, ctx, inLoop, nil, br.1)
             )
-        } else if (op == "let*" && n >= 3 && xalProperListP(nth(1, x)) != nil) {
+        } else if (op == "let*" && n >= 3 && (xalProperListP(nth(1, x))) != nil) {
             return xalLetOk(
                 (br(xalAsCheckLetstarBinds(nth(1, x), env, ctx, st)))(),
                 xalAsCheckStmts(x.1.1, br.0, ctx, inLoop, nil, br.1)
             )
-        } else if (op == "let-mv" && n >= 4 && xalProperListP(nth(1, x)) != nil) {
+        } else if (op == "let-mv" && n >= 4 && (xalProperListP(nth(1, x))) != nil) {
             let mve = nth(2, x)
             if !(pairp(mve) && xalProperListP(mve) != nil && symbolp(mve.0)) {
                 return (nil, "Alien-S: let-mv expects a multi-value ISA intrinsic")
@@ -1506,7 +1506,7 @@ private func xalAsCheckStmt(_ x: Any, _ env: [String: String], _ ctx: [Any], _ i
                 return xalLetOk(
                     (info(xalAsCheckIsaOp(mve.0, "mv", ctx[3])))(),
                     ({
-                        if !(xalProperListLen(mve) - 1) == nth(2, info) {
+                        if !((xalProperListLen(mve) - 1) == nth(2, info)) {
                             return (nil, "Alien-S: wrong operand count for " + symbolToString(mve.0))
                         } else if !(xalProperListLen(nth(1, x)) == nth(3, info)) {
                             return (nil, "Alien-S: wrong let-mv binding count for " + symbolToString(mve.0))

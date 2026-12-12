@@ -394,7 +394,7 @@ fun xavElfBindForm(elf: String, form0: Any?, comp: String, td: String): String {
         }
         !(pairp(form0) &&
             pairp(ri) &&
-            xavMirDumpLenOkP(ri, form0) != null &&
+            (xavMirDumpLenOkP(ri, form0)) != null &&
             nth(0L, ri) == "x64" &&
             pairp(nth(4L, form0))) -> {
             return "ELF binding requires a nonempty x86-64 MIR dump"

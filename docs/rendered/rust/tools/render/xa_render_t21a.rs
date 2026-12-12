@@ -35,7 +35,7 @@ pub fn xar_t21a_newtype_form_p(f: Val) -> bool {
 
 /// Extract the lowercased field name of a `(newtype Hdr Base [field])` form (default `"val"`).
 pub fn xar_t21a_field_name(f: Val) -> String {
-    if ((xar_proper_list_len(f) >= 4) && symbolp(nth(3, f)) && (!(nth(3, f)).is_none())) {
+    if ((xar_proper_list_len(f) >= 4) && symbolp(nth(3, f)) && (!((nth(3, f)).is_none()))) {
         string_downcase((nth(3, f)).to_string())
     } else {
         "val"
@@ -170,7 +170,7 @@ pub fn xar_t21a_call_p(hn: String, env: Val, stbl: Val) -> bool {
         (!stbl.is_none()) &&
         (
             stbl.contains_key("__has_newtype") &&
-            (xar_env_rmap(env).get(hn).is_none() && (!(xar_t21a_resolve_call(hn, env, stbl)).is_none()))
+            (xar_env_rmap(env).get(hn).is_none() && (!((xar_t21a_resolve_call(hn, env, stbl)).is_none())))
         )
     )
 }
@@ -183,7 +183,7 @@ pub fn xar_t21a_erl_call_p(hn: String, env: Val, stbl: Val) -> bool {
             stbl.contains_key("__has_newtype") &&
             (
                 xar_erl_env_rmap(env).get(hn).is_none() &&
-                (!(xar_t21a_resolve_erl_call(hn, env, stbl)).is_none())
+                (!((xar_t21a_resolve_erl_call(hn, env, stbl)).is_none()))
             )
         )
     )
@@ -341,7 +341,7 @@ fn xar_t21a_has_phantom_p(nt_rec: Val, stbl: Val, mod_ctx: Val) -> bool {
         None
     } else {
         let (bclean, _aff) = xar_t21a_unwrap_base(al_at(nt_rec, 2), stbl, mod_ctx);
-        (!(xar_t21a_phantom_tvars(vtps, vtps, bclean, None)).is_none())
+        (!((xar_t21a_phantom_tvars(vtps, vtps, bclean, None)).is_none()))
     }
 }
 

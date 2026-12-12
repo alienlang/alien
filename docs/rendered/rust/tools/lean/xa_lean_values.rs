@@ -706,7 +706,7 @@ pub fn xal_aval_union_member_pred(m: Val, tenv: Val) -> Val {
     if m.is_none() {
         "(fun __xal_v => match __xal_v with | AVal.nil => true | _ => false)"
     } else if symbolp(m) {
-        if ((!tps.is_none()) && (!(member(m, tps)).is_none())) {
+        if ((!tps.is_none()) && (!((member(m, tps)).is_none()))) {
             "(fun _ => true)"
         } else {
             let s = xal_unbang_type_str(m);
@@ -778,7 +778,7 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
     } else if (!xal_t12_symlit_name(ty).is_none()) {
         concat("(fun __xal_v => decide (__xal_v = AVal.sym ", xal_lean_str(xal_t12_symlit_name(ty)), "))")
     } else if symbolp(ty) {
-        if ((!tps.is_none()) && (!(member(ty, tps)).is_none())) {
+        if ((!tps.is_none()) && (!((member(ty, tps)).is_none()))) {
             None
         } else {
             let s = xal_unbang_type_str(ty);
@@ -952,7 +952,7 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
     if inner.is_none() {
         body_expr
     } else if symbolp(inner) {
-        if ((!tps.is_none()) && (!(member(inner, tps)).is_none())) {
+        if ((!tps.is_none()) && (!((member(inner, tps)).is_none()))) {
             body_expr
         } else {
             let s = xal_unbang_type_str(inner);
@@ -2176,7 +2176,7 @@ pub fn xal_aval_field_guarded_p(ty: Val, tps: Val, tp_env: Val, smap: Val, dmap:
     } else if (!xal_vec_type_len(ty).is_none()) {
         true
     } else if symbolp(ty) {
-        if ((!tps.is_none()) && (!(member(ty, tps)).is_none())) {
+        if ((!tps.is_none()) && (!((member(ty, tps)).is_none()))) {
             None
         } else {
             let s = xal_unbang_type_str(ty);
@@ -2313,7 +2313,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
     } else if ty.is_none() {
         "AVal"
     } else if symbolp(ty) {
-        if ((!tpset.is_none()) && (!(member(ty, tpset)).is_none())) {
+        if ((!tpset.is_none()) && (!((member(ty, tpset)).is_none()))) {
             xal_lean_ident(ty)
         } else {
             let s = xal_unbang_type_str(ty);
@@ -2447,7 +2447,7 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
     } else if ty.is_none() {
         (true, memo)
     } else if symbolp(ty) {
-        if ((!tpset.is_none()) && (!(member(ty, tpset)).is_none())) {
+        if ((!tpset.is_none()) && (!((member(ty, tpset)).is_none()))) {
             (true, memo)
         } else {
             let s = xal_unbang_type_str(ty);

@@ -1,7 +1,17 @@
-# [Alien pure view (python) | 4 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 5 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -233,6 +243,16 @@ def xan_parse_args(args: XanStrlist, opts: dict[str, Any]) -> XanRespair:
         else:
             return xan_err_cat("unknown argument: ", a)
 
+# Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+# local
+# !caps: (!fs-ro !try)
+def xan_safe_read_file(fp: str) -> XanRespair:
+    rd = xa_try((lambda : read_file(fp)))
+    if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok"))):
+        return cons(True, al_at(rd, 1))
+    else:
+        return cons(None, ("cannot read input file: " + fp))
+
 # Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 # !caps: (!io !fs-ro !try)
 def xa_cli_main():
@@ -261,9 +281,9 @@ def xa_cli_main():
                 elif ((not (orig_fp is None)) and (not al_truthy(xan_regular_file_p(orig_fp)))):
                     return xan_err(("original file not found: " + orig_fp))
                 elif (not (orig_fp is None)):
-                    orig_src = read_file(orig_fp)
-                    opt_src = read_file(fp)
-                    er = xan_verify_opt_equiv(orig_src, opt_src)
+                    rd_orig = xan_safe_read_file(orig_fp)
+                    rd_opt = (xan_safe_read_file(fp) if al_truthy(head(rd_orig)) else rd_orig)
+                    er = (xan_verify_opt_equiv(tail(rd_orig), tail(rd_opt)) if al_truthy(head(rd_opt)) else rd_opt)
                     ms = xan_format_ms((sys_time_ns() - t0))
                     if (head(er) is None):
                         if al_truthy(opts.get("json")):
@@ -283,8 +303,8 @@ def xa_cli_main():
                             print(("VERIFY-NATIVE-EQUIV OK defuns=" + str(dcnt) + " rewritten=" + str(rwcnt) + " vcs=" + str(vcnt) + " kernel_certs=" + str(ccnt) + " ms=" + ms))
                         return 0
                 else:
-                    src = read_file(fp)
-                    vr = xan_verify_source(src)
+                    rd = xan_safe_read_file(fp)
+                    vr = (xan_verify_source(tail(rd)) if al_truthy(head(rd)) else rd)
                     ms = xan_format_ms((sys_time_ns() - t0))
                     if (head(vr) is None):
                         if al_truthy(opts.get("json")):

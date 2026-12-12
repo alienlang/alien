@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 4 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 5 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17,6 +17,14 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -63,6 +71,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -159,6 +168,7 @@ struct AlPair {
 
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename T> inline bool al_is_null(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
@@ -185,6 +195,25 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   } else {
     return c ? AlVal(a()) : AlVal(b());
   }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
 }
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -234,6 +263,12 @@ template <typename C> inline auto al_tail(const C& xs) {
     auto it = xs.begin(); ++it;
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
+}
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
@@ -319,6 +354,7 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
 inline AlVal al_print(const AlVal&) { return nullptr; }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
@@ -571,6 +607,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] XanRespair xan_safe_read_file(std::string fp) {
+  const auto rd = al_try([=]() -> AlVal {
+    return al_read_file(fp);
+  });
+  if (al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok"))) {
+    return al_cons(true, al_at_c<1>(rd));
+  } else {
+    return al_cons(nullptr, al_cat("cannot read input file: ", fp));
+  }
+}
+
 /// Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 // effects: (!io !fs-ro !try)
 [[nodiscard]] AlVal xa_cli_main() {
@@ -599,9 +649,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         } else if ((!al_is_null(orig_fp)) && (!al_truthy(xan_regular_file_p(orig_fp)))) {
           return xan_err(al_cat("original file not found: ", orig_fp));
         } else if (!al_is_null(orig_fp)) {
-          const auto orig_src = al_read_file(orig_fp);
-          const auto opt_src = al_read_file(fp);
-          const auto er = xan_verify_opt_equiv(orig_src, opt_src);
+          const auto rd_orig = xan_safe_read_file(orig_fp);
+          const auto rd_opt = al_if(al_truthy(al_head(rd_orig)), [&]() { return xan_safe_read_file(fp); }, [&]() { return rd_orig; });
+          const auto er = al_if(al_truthy(al_head(rd_opt)), [&]() { return xan_verify_opt_equiv(al_tail(rd_orig), al_tail(rd_opt)); }, [&]() { return rd_opt; });
           const auto ms = xan_format_ms((al_sys_time_ns() - t0));
           if (al_is_null(al_head(er))) {
             if (al_truthy(al_get(opts, "json"))) {
@@ -624,8 +674,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             return int64_t{0};
           }
         } else {
-          const auto src = al_read_file(fp);
-          const auto vr = xan_verify_source(src);
+          const auto rd = xan_safe_read_file(fp);
+          const auto vr = al_if(al_truthy(al_head(rd)), [&]() { return xan_verify_source(al_tail(rd)); }, [&]() { return rd; });
           const auto ms = xan_format_ms((al_sys_time_ns() - t0));
           if (al_is_null(al_head(vr))) {
             if (al_truthy(al_get(opts, "json"))) {
