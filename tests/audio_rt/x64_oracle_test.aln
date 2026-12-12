@@ -555,19 +555,26 @@
                     (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
     (ir/make-step "r1c_ktok" (ir/SKFrame) 0 1 (append pre body))))
 
-;; Build `r1c` Step 8: `SFor` counter named `"__sum_1:i+1:k"` (`n=1` and `n=2`) MUST NOT poison `ib` or elide `IClamp 0 3`.
+;; Build `r1c` Step 8: `SFor` counter named `"__sum_1:i+1:k"` (`n=1` nested in `SIf` using `IVar` directly, and `n=2`)
+;; MUST NOT poison `ib`, elide `IClamp 0 3`, or crash with unbound IExpr var in `emit-sfor`.
 (def- r1c-sfor-ns-step () -> ir/Step
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
          (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
          (ld (ir/XLoad f32 "r1c_big" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "k")))))
-         (upd (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") ld))))
+         (ld-iv (ir/XLoad f32 "r1c_big" (ir/IVar "__sum_1:i+1:k")))
+         (upd1 (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
+                                      (ir/XFBin (ir/FAdd) f32 ld ld-iv)))))
+         (upd2 (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") ld))))
          (body
            (list
              (ir/SLet "i" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "p_r"))))
              (ir/SLet "k" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "q_r"))))
              (ir/SLet "acc" f32 (funcall kf 0.0))
-             (ir/SFor "__sum_1:i+1:k" 1 upd)
-             (ir/SFor "__sum_1:i+1:k" 2 upd)
+             ;; Nested inside SIf so LICM top-level unroller does NOT remove the n=1 SFor before emit-sfor!
+             (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 0) (ir/XVar "i"))
+                     (list (ir/SFor "__sum_1:i+1:k" 1 upd1)
+                           (ir/SFor "__sum_1:i+1:k" 2 upd2))
+                     nil)
              (ir/SOut 0 (ir/XVar "acc"))))
          (pre (list (ir/SLet "p_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 2)))
                     (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
