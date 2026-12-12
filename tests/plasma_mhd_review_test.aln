@@ -1,6 +1,7 @@
 ;;; Follow-up numerical witnesses. Each expected value comes from an independent limit or dielectric.
 (import result :as r)
 (import plasma_orbit :as o)
+(import plasma_mhd :as h)
 (import plasma_disp :as d)
 
 ;; Build a packed state or field without repeating the construction syntax.
@@ -105,6 +106,37 @@
              (near? (f64/ (lane v 5) uz) 1.0 1.0e-14)
              (f64= (lane v 3) (lane tr 9)) (f64= (lane v 4) (lane tr 10)) (f64= (lane v 5) (lane tr 11))))))))
 
+;; Builds an n-cell alternating 2-cell uniform-run grid (A, A, B, B, ...) to exercise face-loop-k/copy-uniform-run O(1) stack.
+(def- alt-mhd-prims ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((k (fx* i 7)) (hi (fx= (fxand (fxshr i 1) 1) 0))
+           (d (if hi 1.0 0.5)) (p (if hi 1.0 0.4)))
+      (alt-mhd-prims (f64-vec-set (f64-vec-set v k d) (fx+ k 6) p) (fx+ i 1) n))))
+
+;; Subnormal positive density (1e-310) must not overflow 1/d to +Inf and turn 0*Inf into NaN in with-recover/fast-speed.
+(def- subnormal-mhd? () -> bool
+  (let* ((lim (o/plasma-default-limits))
+         (prims (fv 1.0e-310 0.0 0.0 0.0 0.0 0.0 1.0e-310
+                    1.0e-310 0.0 0.0 0.0 0.0 0.0 1.0e-310
+                    1.0e-310 0.0 0.0 0.0 0.0 0.0 1.0e-310
+                    1.0e-310 0.0 0.0 0.0 0.0 0.0 1.0e-310)))
+    (match (h/plasma-mhd-init-1d prims 4 0.0 1.4 lim)
+      ((r/Err _) nil)
+      ((r/Ok g)
+       (match (h/plasma-mhd-step-1d g 4 0.0 1.4 1.0 0.1 'outflow lim)
+         ((r/Err _) nil)
+         ((r/Ok res) (f64= (lane (car res) 0) 1.0e-310)))))))
+
+;; Alternating 4,000-cell grid (2,000 uniform-run transitions) must complete in O(1) Wasm32 --wasm-no-tail-call stack.
+(def- alternating-mhd-stack? () -> bool
+  (match (o/plasma-limits 40000 100 1000000)
+    ((r/Err _) nil)
+    ((r/Ok lim)
+     (let ((prims (alt-mhd-prims (f64-vec-make 28000 0.0) 0 4000)))
+       (match (h/plasma-mhd-init-1d prims 4000 0.0 1.4 lim)
+         ((r/Err _) nil)
+         ((r/Ok g) (r/ok-p (h/plasma-mhd-step-1d g 4000 0.0 1.4 0.1 0.001 'outflow lim))))))))
+
 ;; Show every individual witness on red and green; no early exit can conceal a failure behind another.
 (def main () -> str
   (match (o/plasma-particle 1.0 1.0 1.0)
@@ -132,9 +164,12 @@
                       -610375510157689.38 -69374120315365.67 519514088302169.5)
                     (oblique-vay? p (fv 0.0 0.0 0.0 1.8e15 2.4e15 0.0) (fv 0.0 0.0 1.0 0.0 0.0 1.0e60)
                       -2545584412271571.0 -3394112549695428.0 1.0)))
+            (o (subnormal-mhd?))
+            (q (alternating-mhd-stack?))
             (result (cat "tail=" (str a) " ion=" (str b) " neutral=" (str c) " electric=" (str e)
                       " scaled-u=" (str f) " scaled-B=" (str g) " cayley=" (str h) " subluminal=" (str i)
                       " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l)
-                      " hi-gamma-vay=" (str m) " oblique-vay=" (str n))))
-       (if (and a b c e f g h i j k l m n) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
+                      " hi-gamma-vay=" (str m) " oblique-vay=" (str n) " mhd-subnormal=" (str o)
+                      " mhd-alt-stack=" (str q))))
+       (if (and a b c e f g h i j k l m n o q) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
          (cat "PLASMA_REVIEW_FAIL " result))))))
