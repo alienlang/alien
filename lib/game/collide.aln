@@ -90,22 +90,25 @@
                  (gcore/ag-clean-f64 (gcore/ag-safe-div dx d))
                  (gcore/ag-clean-f64 (gcore/ag-safe-div dy d))
                  (gcore/ag-clean-f64 (f64- r d)))
-               ;; Center inside box: resolve along shallowest penetration axis.
+               ;; Center inside box: resolve along shallowest penetration axis (use scaled path if edges overflow f64).
                (let* ((dl (f64- cx rx))
                       (dr (f64- (f64+ rx rw) cx))
                       (dt (f64- cy ry))
-                      (db (f64- (f64+ ry rh) cy))
-                      (mx (if (f64< dl dr) dl dr))
-                      (my (if (f64< dt db) dt db)))
-                 (cond
-                   ((f64< mx my)
-                    (if (f64< dl dr)
-                      (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
-                      (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr)))))
-                   ((f64< dt db)
-                    (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt))))
-                   (t
-                    (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))))))
+                      (db (f64- (f64+ ry rh) cy)))
+                 (if (or (not (f64= (f64- dl dl) 0.0)) (not (f64= (f64- dr dr) 0.0))
+                         (not (f64= (f64- dt dt) 0.0)) (not (f64= (f64- db db) 0.0)))
+                   (circle-aabb-scaled cx cy r rx ry rw rh qx qy)
+                   (let ((mx (if (f64< dl dr) dl dr))
+                         (my (if (f64< dt db) dt db)))
+                     (cond
+                       ((f64< mx my)
+                        (if (f64< dl dr)
+                          (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
+                          (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr)))))
+                       ((f64< dt db)
+                        (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt))))
+                       (t
+                        (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))))))))
 
   ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
   (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool

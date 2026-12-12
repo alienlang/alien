@@ -64,7 +64,7 @@
       ((or (<= max-chunk-payload 0) (< total-payload-bytes 0)) 0)
       ((= total-payload-bytes 0) 1)
       (t
-       (let ((q (fx/ (fx+ total-payload-bytes (fx- max-chunk-payload 1)) max-chunk-payload)))
+       (let ((q (fx+ (fx/ (fx- total-payload-bytes 1) max-chunk-payload) 1)))
          (if (or (<= q 0) (> q (AM-AMBS-MAX-CHUNKS))) 0 q)))))
 
   (def ambs-flags-for ((chunk-idx i64) (total-chunks i64) (full-reset bool)) -> i64
