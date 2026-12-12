@@ -616,8 +616,9 @@
            (ck (fx>= nvec 7) "x86-64 heavy nv=1 + pure nv=1 pins vectorized (vinserti128 in all 7 loops)" (str nvec))
            (progn (print "[SKIP] nv1 pin disassembly: objdump not found") 0)))))
 
-;; Pin corpus for the software-pipelined paths: Mode 4 64 B hybrid (`mm-c776`, jl-i), Mode 5H ns=2 ping-pong
-;; (`st-pipe`) and the raw-spill dead-slot proof (`xr-stripes`, bench-shaped xxHash64 stripes with a heavy exit).
+;; Pin corpus for the software-pipelined paths: Mode 4 pure-AVX2 64 B ping-pong (`mm-fold` jl-r, `mm-mul-jli` jl-i),
+;; Mode 4 64 B hybrid (`mm-c776`, jl-i), Mode 1 dynamic jl-r (`pair-dyn`), Mode 5H ns=2 ping-pong (`st-pipe`), and
+;; the raw-spill dead-slot proof (`xr-stripes`, bench-shaped xxHash64 stripes with a heavy exit).
 (def- pipe-pin-corpus () -> str
   (cat
     "(def- mk-buf ((i i64) (n i64) (acc (list str))) -> str\n"
@@ -626,10 +627,18 @@
     "  (if (fx>= i lim) h\n"
     "    (let* ((m 14313749767032793493) (k0 (u64* (bytes-u64-at s i) m)) (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m)))\n"
     "      (mm-fold s (fx+ i 8) lim (u64* (u64-xor h k1) m)))))\n"
+    "(def- mm-mul-jli ((s str) (i i64) (h int)) -> int\n"
+    "  (if (fx>= i 776) h\n"
+    "    (let* ((m 14313749767032793493) (k0 (u64* (bytes-u64-at s i) m)) (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m)))\n"
+    "      (mm-mul-jli s (fx+ i 8) (u64* (u64-xor h k1) m)))))\n"
     "(def- mm-c776 ((s str) (i i64) (lim i64) (seed int) (h int)) -> int\n"
     "  (if (fx>= i 776) h\n"
     "    (let* ((m 14313749767032793493) (k0 (u64* (bytes-u64-at s i) m)) (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m)))\n"
     "      (mm-c776 s (fx+ i 8) lim seed (u64-xor h k1)))))\n"
+    "(def- pair-dyn ((i i64) (n i64) (lo int) (hi int))\n"
+    "  (if (fx>= i n) (list lo hi)\n"
+    "    (let* ((nlo (u64+ lo 11400714819323198485)) (nhi (u64-xor hi (u64-rotl nlo 31))))\n"
+    "      (pair-dyn (fx+ i 1) n nlo nhi))))\n"
     "(def- st-pipe ((s str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> (list int)\n"
     "  (if (fx>= i lim) (list v1 v2 v3 v4)\n"
     "    (let ((p1 11400714785074694791) (p2 14029467366897019727))\n"
@@ -656,16 +665,20 @@
     "      (u64* (u64-rotl (u64+ v4 (u64* (bytes-u64-at s (fx+ i 24)) 14029467366897019727)) 31) 11400714785074694791))))\n"
     "(def- pin-sweep ((big str) (n i64) (nmax i64) (acc int)) -> int\n"
     "  (if (fx> n nmax) acc\n"
-    "    (let* ((b (sub big 0 n)) (p1 11400714785074694791) (p2 14029467366897019727)\n"
+    "    (let* ((b (sub big 0 n)) (off (fx* 8 (fxand (fxshr n 3) 5)))\n"
     "           (a1 (mm-fold b (fxand n 7) n (u64 16909060)))\n"
-    "           (a2 (car (st-pipe b (fxand n 31) n (u64 1) (u64 2) (u64 3) (u64 4))))\n"
-    "           (a3 (u64 0)))\n"
-    "      (pin-sweep big (fx+ n 8) nmax (u64-xor (u64-rotl acc 7) (u64-xor a1 (u64-xor a2 a3)))))))\n"
+    "           (a1b (if (fx<= off n) (mm-fold b off n (u64 16909060)) (u64 0)))\n"
+    "           (a2 (car (st-pipe b (fxand n 31) n (u64 1) (u64 2) (u64 3) (u64 4)))))\n"
+    "      (pin-sweep big (fx+ n 8) nmax (u64-xor (u64-rotl acc 7) (u64-xor a1 (u64-xor a1b a2)))))))\n"
     "(def xr-run ((n i64)) -> int (let* ((buf (mk-buf 0 n nil)) (p1 11400714785074694791) (p2 14029467366897019727)) (xr-stripes buf 0 (len buf) (u64+ p1 p2) (u64 p2) (u64 0) (u64- 0 p1))))\n"
     "(def- main () -> any\n"
     "  (let ((big (mk-buf 0 1100 nil)))\n"
     "    (list (pin-sweep big 0 1088 (u64 0)) (xr-run 1088) (xr-run 1024) (xr-run 352)\n"
-    "          (mm-c776 big 0 0 (u64 1) (u64 2)) (mm-c776 big 8 0 (u64 3) (u64 4)) (mm-c776 big 40 0 (u64 5) (u64 6)))))\n"
+    "          (mm-c776 big 0 0 (u64 1) (u64 2)) (mm-c776 big 8 0 (u64 3) (u64 4)) (mm-c776 big 40 0 (u64 5) (u64 6))\n"
+    "          (mm-mul-jli big 0 (u64 16909060)) (mm-mul-jli big 16 (u64 16909060))\n"
+    "          (mm-mul-jli big 664 (u64 16909060)) (mm-mul-jli big 672 (u64 16909060))\n"
+    "          (mm-mul-jli big 680 (u64 16909060)) (mm-mul-jli big 704 (u64 16909060))\n"
+    "          (pair-dyn 0 1000 (u64 1) (u64 0)))))\n"
     "(def xa-cli-main () -> i64 !io (print (main)) 0)\n"))
 
 ;; Returns the `objdump -d` chunk of function `fname` in `fns` ("" when absent).
@@ -674,11 +687,47 @@
         ((s/contains (car fns) (cat "<" (cat fname ">:"))) (car fns))
         (t (fn-chunk (cdr fns) fname))))
 
-;; Pins the pipelined Mode 4/5H emitters and the raw-spill dead-slot proof: golden parity at -O1/-O2 plus per-function
-;; proof that each feature fired (a disabled feature keeps parity, so only the disassembly can catch it).
+;; Pins the pipelined Mode 4/5H emitters, Mode 1 dynamic jl-r, and the raw-spill dead-slot proof: golden parity at
+;; -O1/-O2 plus non-vacuous per-function disassembly proof that each feature fired.
+
+;; Standalone corpus proving generic Mode-1 jl-r (`pair-dyn.lambda0`) executes live on runtime n and near-2^60 bounds.
+(def- pair-dyn-live-corpus () -> str
+  (cat
+    "(def- pair-dyn ((i i64) (n i64) (lo int) (hi int))\n"
+    "  (if (fx>= i n) (list lo hi)\n"
+    "    (let* ((nlo (u64+ lo 11400714819323198485)) (nhi (u64-xor hi (u64-rotl nlo 31))))\n"
+    "      (pair-dyn (fx+ i 1) n nlo nhi))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((a (len (sys-argv))) (n1 (fx+ 1000 (fxand a 1)))\n"
+    "         (n2 (fx+ 1152921504606846974 (fxand a 1))))\n"
+    "    (print (list (pair-dyn 0 n1 (u64 1) (u64 0)) (pair-dyn (fx- n2 1000) n2 (u64 1) (u64 0)))) 0))\n"))
+
+;; Pins live execution & disassembly of Mode-1 jl-r (`jo` overflow guard + pairwise tree-fold) on runtime n & near-2^60.
+(def- check-pair-dyn-live ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir "pd_live.aln")) (b1 (join-path dir "pdl_o1")) (b2 (join-path dir "pdl_o2"))
+         (gold "((12027696590018784798 14516671767922259837) (626981770695586313 10694363564695080020))")
+         (w (write-file src (pair-dyn-live-corpus)))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1)) (cons nil "no b1")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2)) (cons nil "no b2")))
+         (r2n (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2)) (cons nil "no b2")))
+         (od (sh/which "objdump"))
+         (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
+         (pdl (fn-chunk fns "pair-dyn.lambda0")) (xm (fn-chunk fns "xa-cli-main"))
+         (ok-pdl (and (s/contains xm "<pair-dyn.lambda0>") (s/contains pdl "add    $0xc0,") (s/contains pdl "sub    $0xc0,")
+                      (s/contains pdl "jo     ") (s/contains pdl "vpsrlq") (s/contains pdl "vpor")
+                      (s/contains pdl "vzeroupper") (not (s/contains pdl "vmovdqu")))))
+    (fx+ (ck (and (car r1) (equal (cdr r1) gold) (car r2) (equal (cdr r2) gold) (car r2n) (equal (cdr r2n) gold))
+             "x86-64 live Mode 1 jl-r (runtime n & near-2^60 jo guard): -O2 AVX2 == -O2 NO_AVX2 == -O1 == golden"
+             (cat (cdr r1) (cat " / " (cdr r2))))
+         (if (null fns) (progn (print "[SKIP] live Mode 1 jl-r disassembly: objdump not found") 0)
+           (ck ok-pdl "x86-64 live Mode 1 jl-r called by xa-cli-main with add/sub $0xc0, jo, vpsrlq, vpor, vzeroupper"
+               (if ok-pdl "ok" "MISS"))))))
+
 (def- check-pipe-pins ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path dir "pipe_pins.aln")) (b1 (join-path dir "pp_o1")) (b2 (join-path dir "pp_o2"))
-         (gold "(9259909347428382623 13227372568589850785 9620647384737404324 10628006002747737101 12640434816871535923 12434364805132394142 11419710459709405005)")
+         (gold "(12596388621870421687 13227372568589850785 9620647384737404324 10628006002747737101 12640434816871535923 12434364805132394142 11419710459709405005 3773352088243920801 14864842154478272777 2131286460280683324 9038732654562333206 9553230145763724696 2667940149774552537 (626981770695586313 10694363564695080020))")
          (w (write-file src (pipe-pin-corpus)))
          (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
          (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
@@ -687,7 +736,14 @@
          (r2n (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2)) (cons nil "no b2")))
          (od (sh/which "objdump"))
          (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
+         (m4p (fn-chunk fns "mm-fold")) (m4j (fn-chunk fns "mm-mul-jli")) (pd (fn-chunk fns "pair-dyn"))
          (h64 (fn-chunk fns "mm-c776")) (p2 (fn-chunk fns "st-pipe")) (xr (fn-chunk fns "xr-stripes"))
+         (ok-m4p (and (s/contains m4p "vmovdqu 0xe(") (s/contains m4p "vmovdqu 0x2e(") (s/contains m4p "vmovdqu 0x4e(")
+                      (s/contains m4p "add    $0x200,") (s/contains m4p "sub    $0x100,") (s/contains m4p "vzeroupper")))
+         (ok-m4j (and (s/contains m4j "vmovdqu 0xe(") (s/contains m4j "vmovdqu 0x2e(") (s/contains m4j "vmovdqu 0x4e(")
+                      (s/contains m4j "sub    $0x100,") (s/contains m4j "vzeroupper")))
+         (ok-pd (and (s/contains pd "add    $0xc0,") (s/contains pd "sub    $0xc0,") (s/contains pd "jo     ")
+                     (s/contains pd "vpsrlq") (s/contains pd "vpor") (s/contains pd "vzeroupper") (not (s/contains pd "vmovdqu")) t))
          (ok-h64 (and (s/contains h64 "vmovdqu 0xe(") (s/contains h64 "vmovdqu 0x4e(")))
          (ok-p2 (and (s/contains p2 "vmovdqu 0xe(") (s/contains p2 "vmovdqu 0x2e(") (s/contains p2 "vmovdqu 0x4e(")))
          (ok-xr (s/contains xr "vmovdqu 0x4e("))
@@ -695,12 +751,15 @@
          (esc-st (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" "(((3 5 -24 5)) -80 -1000000000 t)") ""))
          (esc-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" "(((2 0 5 -88) (3 5 -96 1)) -80 -1000000000 t)") "")))
     (fx+ (ck (and (car r1) (equal (cdr r1) gold) (car r2) (equal (cdr r2) gold) (car r2n) (equal (cdr r2n) gold))
-             "x86-64 pipelined Mode 4/5H + raw-spill pins: -O2 AVX2 == -O2 ALIEN_NO_AVX2=1 == -O1 == pinned golden"
+             "x86-64 pipelined Mode 4/5H + Mode 1 jl-r + raw-spill pins: -O2 AVX2 == -O2 ALIEN_NO_AVX2=1 == -O1 == pinned golden"
              (cat (cdr r1) (cat " / " (cdr r2))))
          (fx+ (if (null fns) (progn (print "[SKIP] pipelined pin disassembly: objdump not found") 0)
-                (ck (and ok-h64 ok-p2 ok-xr)
-                    "x86-64 pipelined pins fired: Mode 4 64 B hybrid (jl-i), Mode 5H ns=2 ping-pong, raw-spill dead-slot proof"
-                    (cat (if ok-h64 "h64=OK " "h64=MISS ") (cat (if ok-p2 "p2=OK " "p2=MISS ") (if ok-xr "raw=OK" "raw=MISS")))))
+                (fx+ (ck (and ok-h64 ok-p2 ok-xr)
+                         "x86-64 pipelined pins fired: Mode 4 64 B hybrid (jl-i), Mode 5H ns=2 ping-pong, raw-spill dead-slot proof"
+                         (cat (if ok-h64 "h64=OK " "h64=MISS ") (cat (if ok-p2 "p2=OK " "p2=MISS ") (if ok-xr "raw=OK" "raw=MISS"))))
+                     (ck (and ok-m4p ok-m4j ok-pd)
+                         "x86-64 pure-AVX2 Mode 4 pipe64 (jl-r + jl-i) and Mode 1 dynamic jl-r (8s+16v) disassembly pins fired"
+                         (cat (if ok-m4p "m4p=OK " "m4p=MISS ") (cat (if ok-m4j "m4j=OK " "m4j=MISS ") (if ok-pd "pd=OK" "pd=MISS"))))))
               (ck (and (fx= (at esc-mov 0) 0) (equal (s/trim (at esc-mov 1)) "(t)")
                        (fx= (at esc-st 0) 0) (equal (s/trim (at esc-st 1)) "(t)")
                        (fx= (at esc-ok 0) 0) (equal (s/trim (at esc-ok 1)) "(t . t)"))
@@ -797,7 +856,7 @@
            (f3 (fx+ f2 (fx+ (check-ir-units comp) (check-ir-units-ext comp))))
            (f4 (fx+ f3 (check-multi-target alien comp irv src-p dir out1)))
            (f5 (fx+ f4 (check-nv1-pins alien comp dir)))
-           (f6 (fx+ f5 (fx+ (check-pipe-pins alien comp dir) (check-lr-escapes comp)))))
+           (f6 (fx+ f5 (fx+ (fx+ (check-pipe-pins alien comp dir) (check-pair-dyn-live alien comp dir)) (check-lr-escapes comp)))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)
