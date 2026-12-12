@@ -553,13 +553,17 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
-;; Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-(def xac-parse-uint-loop ((s str) (i i64) (n i64) acc) -> any
+;; Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+(def xac-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> any
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 57))
-        (xac-parse-uint-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 115292150460684697)
+                  (and (fx= acc 115292150460684697) (fx> d 5)))
+            nil
+            (xac-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         nil))))
 
 ;; Parse a non-empty unsigned decimal integer string for numeric CLI flags and PIDs.
@@ -1333,7 +1337,9 @@
     (let* ((raw (car rest))
            (val (xac-parse-uint raw)))
       (if (null val)
-        (cons nil (cat "invalid non-negative integer for " flag ": " raw))
+        (if (or (equal key "max-bytes") (equal key "max-steps") (equal key "timeout-ms"))
+          (cons nil (cat flag " must be a positive decimal integer (in 61-bit range): " raw))
+          (cons nil (cat "invalid non-negative integer for " flag ": " raw)))
         (xac-parse-args-loop (cdr rest) (put opts key raw))))))
 
 ;; Consume a positive byte count up to 4294967296 into option `key` (shared by `--gc-size` and `--gc-max-heap`).

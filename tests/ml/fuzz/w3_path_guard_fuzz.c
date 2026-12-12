@@ -150,11 +150,12 @@ static void build_path(Rd *r, char *buf, size_t cap) {
         case 7: snprintf(tmp, sizeof(tmp), "%s//./sess", g_sb); app(buf, cap, &len, tmp, strlen(tmp)); break;
     }
     static const char *const comps[] = {
-        "sub", "deep", "file", "fifo", "link", "dirlink", "flink", "dangle", "rt.sock", "b_1.bin", "b_.bin",
-        "b_77.bin", ".lock", ".hidden", "..", ".", "", "a", "b", "plain", "up", "dir", "sess", "mycache",
-        "alien-ml-cache-4242", "alien-ml-cache-", "inner", ".alien-ml-init-zz", "roots", "r1", "r2", "rootlink",
-        "x.json", "x.safetensors", "...", ". ", "a\001b", "\x7f", "\xff\xfe", "%2e%2e", "a b", "\\..",
-        "tmp", "etc", "passwd",
+        "sub", "deep", "file", "fifo", "link", "dirlink", "flink", "dangle", "rt.sock", "rpc.shm",
+        "bulk-in.bin", "bulk-out.bin", "bulk-arena-in.bin", "bulk-arena-out.bin", "bulk-ulbuf-1.bin",
+        "b_1.bin", "b_.bin", "b_77.bin", ".lock", ".hidden", "..", ".", "", "a", "b", "plain", "up", "dir",
+        "sess", "mycache", "alien-ml-cache-4242", "alien-ml-cache-", "inner", ".alien-ml-init-zz",
+        "roots", "r1", "r2", "rootlink", "x.json", "x.safetensors", "...", ". ", "a\001b", "\x7f",
+        "\xff\xfe", "%2e%2e", "a b", "\\..", "tmp", "etc", "passwd",
     };
     int ncomp = 1 + (int)(rd_u8(r) % 10);
     for (int c = 0; c < ncomp && rd_more(r); ++c) {
@@ -367,8 +368,11 @@ static void check_success(const char *path, bool for_write, const RtPathRef *ref
         if (realpath(g_cache, rc) && strcmp(actual, rc) == 0) die("write resolved into the kernel cache dir", path);
         if (ref->leaf[0] == '.') die("write resolved onto a dot-file", path);
         if (strcmp(actual, g_sess) == 0 &&
-            (strcmp(ref->leaf, "rt.sock") == 0 || (strncmp(ref->leaf, "b_", 2) == 0 && ll > 6 &&
-                                                   strcmp(ref->leaf + ll - 4, ".bin") == 0)))
+            (strcmp(ref->leaf, "rt.sock") == 0 || strcmp(ref->leaf, "rpc.shm") == 0 ||
+             strcmp(ref->leaf, "bulk-in.bin") == 0 || strcmp(ref->leaf, "bulk-out.bin") == 0 ||
+             strcmp(ref->leaf, "bulk-arena-in.bin") == 0 || strcmp(ref->leaf, "bulk-arena-out.bin") == 0 ||
+             (strncmp(ref->leaf, "b_", 2) == 0 && ll > 6 && strcmp(ref->leaf + ll - 4, ".bin") == 0) ||
+             (strncmp(ref->leaf, "bulk-ulbuf-", 11) == 0 && ll > 15 && strcmp(ref->leaf + ll - 4, ".bin") == 0)))
             die("write resolved onto a reserved session name", path);
     }
     if (ref->in_session != (strcmp(actual, g_sess) == 0)) die("in_session flag disagrees with the parent", path);
