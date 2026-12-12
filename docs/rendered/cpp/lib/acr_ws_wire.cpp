@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 50 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 52 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,13 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
+}
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -241,6 +248,23 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;
     } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
   } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+}
+template <typename C> inline auto al_head(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.first;
+  else if constexpr (requires { xs.head; }) return xs.head;
+  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());
+  else { (void)xs; return AlVal{}; }
+}
+template <typename C> inline auto al_tail(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.second;
+  else if constexpr (requires { xs.tail; }) return xs.tail;
+  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {
+    if (xs.empty()) return D{};
+    auto it = xs.begin(); ++it;
+    return D(it, xs.end());
+  } else { (void)xs; return AlVal{}; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
@@ -354,10 +378,25 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; bool first = true;
+    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }
+    return out;
+  } else { (void)xs; (void)sep; return {}; }
 }
 inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
   if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
@@ -747,16 +786,31 @@ namespace acr_ws_wire {
   }
 }
 
-/// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-/// Reject obs-fold, invalid field names, and control bytes in values.
-[[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> parse_headers_loop(std::string raw, int64_t pos, int64_t n, std::unordered_map<std::string, std::string> acc) {
-  if (pos >= n) {
+/// Join collected per-header value fragments in wire order into acc in O(N) total time.
+// local
+[[nodiscard]] std::unordered_map<std::string, std::string> join_header_frags(std::unordered_map<std::string, std::vector<std::string>> frags, std::vector<std::string> ks, std::unordered_map<std::string, std::string> acc) {
+  if (al_list_empty(ks)) {
     return acc;
   } else {
-    const auto crlf = al_string_find(raw, "\r\n", pos);
-    const auto eol = al_if((crlf >= int64_t{0}), [&]() { return crlf; }, [&]() { return n; });
-    const auto next_pos = al_if((crlf >= int64_t{0}), [&]() { return al_fx_add(crlf, int64_t{2}); }, [&]() { return n; });
-    const auto colon = al_bytes_find_byte(raw, pos, int64_t{58});
+    const auto k = al_head(ks);
+    const auto vals = al_get(frags, k);
+    const auto joined = al_if(al_is_null(al_tail(vals)), [&]() { return al_head(vals); }, [&]() { return al_string_join(al_reverse(vals), ", "); });
+    const auto v1 = al_if(al_has(acc, k), [&]() { return al_cat(al_get(acc, k), ", ", joined); }, [&]() { return joined; });
+    return join_header_frags(frags, al_tail(ks), al_put(acc, k, v1));
+  }
+}
+
+/// Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+// local
+[[nodiscard]] std::optional<std::unordered_map<std::string, std::vector<std::string>>> parse_headers_frags(std::string raw, int64_t pos, int64_t n, std::unordered_map<std::string, std::vector<std::string>> frags) {
+  if (pos >= n) {
+    return frags;
+  } else {
+    const auto crlf0 = al_string_find(raw, "\r\n", pos);
+    const auto has_crlf = ((crlf0 >= int64_t{0}) && (crlf0 < n));
+    const auto eol = al_if(al_truthy(has_crlf), [&]() { return crlf0; }, [&]() { return n; });
+    const auto next_pos = al_if(al_truthy(has_crlf), [&]() { return al_fx_add(crlf0, int64_t{2}); }, [&]() { return n; });
+    const auto colon = bytes_find_byte_in(raw, pos, eol, int64_t{58});
     if ((colon <= pos) ||
       (colon >= eol) ||
       (!(header_name_loop(raw, pos, colon))) ||
@@ -765,9 +819,28 @@ namespace acr_ws_wire {
     } else {
       const auto k = ascii_lower(al_sub(raw, pos, colon));
       const auto v = trim_ows(al_sub(raw, al_fx_add(colon, int64_t{1}), eol));
-      const auto v1 = al_if(al_has(acc, k), [&]() { return al_cat(al_get(acc, k), ", ", v); }, [&]() { return v; });
-      return parse_headers_loop(raw, next_pos, n, al_put(acc, k, v1));
+      const auto prev = al_if(al_has(frags, k), [&]() { return al_get(frags, k); }, [&]() { return nullptr; });
+      return parse_headers_frags(raw, next_pos, n, al_put(frags, k, al_cons(v, prev)));
     }
+  }
+}
+
+/// Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+/// Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+[[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> parse_headers_loop(std::string raw, int64_t pos, int64_t n, std::unordered_map<std::string, std::string> acc) {
+  const auto lim = [&]() -> AlVal {
+    const auto rlen = al_len(raw);
+    if (n < rlen) {
+      return n;
+    } else {
+      return rlen;
+    }
+  }();
+  const auto frags = parse_headers_frags(raw, pos, lim, {});
+  if (al_is_null(frags)) {
+    return std::nullopt;
+  } else {
+    return join_header_frags((*frags), al_map_keys(frags), acc);
   }
 }
 

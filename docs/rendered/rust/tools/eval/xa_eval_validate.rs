@@ -1672,8 +1672,8 @@ pub fn xae_mac_reserved_p(hn: Val) -> Val {
     )
 }
 
-/// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-pub fn xae_mac_mgid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+/// Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+pub fn xae_mac_mgid_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
     if (i >= n) {
         -1
     } else {
@@ -1685,7 +1685,12 @@ pub fn xae_mac_mgid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
                 -1
             }
         } else if ((c >= 48) && (c <= 57)) {
-            xae_mac_mgid_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                -1
+            } else {
+                xae_mac_mgid_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
         } else {
             -1
         }
@@ -2147,24 +2152,9 @@ pub fn xae_mac_rw_gs(form: Val, in_qq: Val, depth: Val) -> Val {
     }
 }
 
-/// Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-pub fn xae_mac_parse_mg_id(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        -1
-    } else {
-        let c = al_at(s, i);
-        if (c == 95) {
-            if (i > 5) {
-                acc
-            } else {
-                -1
-            }
-        } else if ((c >= 48) && (c <= 57)) {
-            xae_mac_parse_mg_id(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
-        } else {
-            -1
-        }
-    }
+/// Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+pub fn xae_mac_parse_mg_id(s: String, i: i64, n: i64, acc: i64) -> i64 {
+    xae_mac_mgid_loop(s, i, n, acc)
 }
 
 /// Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7,7 +7,22 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if (a is b or a == b) else None
 
 # Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 def xa_air_rt_w2p_rev_prepend(rxs, acc):
@@ -207,20 +222,24 @@ def xa_air_rt_w2p_cls_binds(fold, str_safe, k):
         return [[sym("lw"), sym("i64"), raw_expr]]
 
 # Alien-S statements probing the symbol table with hash h bound by the enclosing let*: load the bucket head (plain
-# indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain checking the
-# exact name predicate `match` directly (no redundant [cur+16]==h compare for <=16B classes). Probe the head
-# before entering the chain loop, so a first-hit lookup falls through instead of jumping into a loop header.
-def xa_air_rt_w2p_sym_probe(match_, miss):
+# indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), filter each node by its
+# inline 64-bit hash [cur+16] == h before chasing nvp = [cur+8] (eliminating name-string cache misses on collisions).
+# When `peel` is non-nil (hot raw paths), peel the head node so first-hit lookups fall straight through.
+def xa_air_rt_w2p_sym_probe_opt(peel, match_, miss):
     probe = [
-        sym("let"),
+        sym("if"),
+        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16], sym("h")],
         [
+            sym("let"),
             [
-                sym("nvp"),
-                sym("ptr"),
-                [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
-            ]
-        ],
-        [sym("if"), match_, [sym("ret"), [sym("i64->val"), [sym("+"), sym("cur"), 3]]]]
+                [
+                    sym("nvp"),
+                    sym("ptr"),
+                    [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
+                ]
+            ],
+            [sym("if"), match_, [sym("ret"), [sym("i64->val"), [sym("+"), sym("cur"), 3]]]]
+        ]
     ]
     next = [sym("set!"), sym("cur"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("cur")], 24]]
     return [
@@ -265,33 +284,73 @@ def xa_air_rt_w2p_sym_probe(match_, miss):
                 ]
             ]
         ],
-        [
-            sym("if"),
-            [sym("!="), sym("cur"), 0],
-            [sym("progn"), probe, next, [sym("while"), [sym("!="), sym("cur"), 0], probe, next]]
-        ],
+        (
+            [
+                sym("if"),
+                [sym("!="), sym("cur"), 0],
+                [sym("progn"), probe, next, [sym("while"), [sym("!="), sym("cur"), 0], probe, next]]
+            ]
+            if al_truthy(peel)
+            else [sym("while"), [sym("!="), sym("cur"), 0], probe, next]
+        ),
         miss
     ]
 
-# Miss statement of a class lookup: the case-folding lookups (fold) insert through rt_intern_buf_miss with length nlen;
-# the raw lookups retry the name in their folding twin `twin` (rt_w2p_intern_fold or rt_w2p_intern_long_fold).
-def xa_air_rt_w2p_cls_miss(fold, nlen, twin):
+# Default hot symbol-table probe with peeled head node.
+def xa_air_rt_w2p_sym_probe(match_, miss):
+    return xa_air_rt_w2p_sym_probe_opt(True, match_, miss)
+
+# Alien-S let* bindings computing `out` = non-zero iff any byte lane of qword `w` is an ASCII uppercase letter A-Z.
+def xa_air_rt_w2p_up_binds(w, tv, out):
+    return [
+        [tv, sym("i64"), [sym("and"), w, 9187201950435737471]],
+        [
+            out,
+            sym("i64"),
+            [
+                sym("and"),
+                [sym("xor"), [sym("+"), tv, 4557430888798830399], [sym("+"), tv, 2676586395008836901]],
+                [sym("xor"), [sym("or"), w, 9187201950435737471], -1]
+            ]
+        ]
+    ]
+
+# Miss statement of a class lookup: case-folding lookups insert directly through rt_intern_buf_miss; raw lookups
+# tailcall compact cold helpers (rt_w2p_short_miss / rt_w2p_long_miss) that check ASCII A-Z once instead of
+# duplicating SWAR uppercase checks into every length arm, keeping hot lookup routines compact for I-cache and ELF diet.
+def xa_air_rt_w2p_cls_miss(fold, nlen, twin, up_kind):
+    ins = [
+        sym("tailcall"),
+        "rt_intern_buf_miss",
+        [sym("ptr->i64"), sym("bp")],
+        nlen,
+        [sym("and"), sym("h"), 16383],
+        sym("h")
+    ]
+    retry = [sym("tailcall"), twin, [sym("ptr->i64"), sym("bp")], sym("n")]
     if al_truthy(fold):
+        return ins
+    elif al_equal(up_kind, sym("byte")):
+        return [sym("if"), [sym("u<"), [sym("-"), sym("lw"), 65], 26], retry, ins]
+    elif al_equal(up_kind, sym("w1")):
+        return [sym("tailcall"), "rt_w2p_short_miss", [sym("ptr->i64"), sym("bp")], nlen, sym("lw"), sym("h")]
+    elif al_equal(up_kind, sym("w2")):
         return [
             sym("tailcall"),
-            "rt_intern_buf_miss",
+            "rt_w2p_long_miss",
             [sym("ptr->i64"), sym("bp")],
-            nlen,
-            [sym("and"), sym("h"), 16383],
+            sym("n"),
+            sym("lw"),
+            sym("b"),
             sym("h")
         ]
     else:
-        return [sym("tailcall"), twin, [sym("ptr->i64"), sym("bp")], sym("n")]
+        return retry
 
 # One 1-imul keyed bijective lookup for 0..4B classes (where input fits in 32 bits and multiplier y is independent
 # of input bytes, so m = (x_expr ^ seed) * (y_expr | 1), h = m ^ (m >> 32) achieves full SAC avalanche across all
 # bucket/HAMT bits without 128-bit mul/umulh), then probes the bucket for `match` or runs `miss`.
-def xa_air_rt_w2p_sym_lookup_short(binds, x_expr, y_expr, match_, miss):
+def xa_air_rt_w2p_sym_lookup_short(peel, binds, x_expr, y_expr, match_, miss):
     return cons(
         sym("let*"),
         cons(
@@ -305,13 +364,13 @@ def xa_air_rt_w2p_sym_lookup_short(binds, x_expr, y_expr, match_, miss):
                 [sym("h"), sym("i64"), [sym("xor"), sym("hm"), [sym("shr"), sym("hm"), 32]]],
                 [sym("cur"), sym("i64"), 0]
             ]),
-            xa_air_rt_w2p_sym_probe(match_, miss)
+            xa_air_rt_w2p_sym_probe_opt(peel, match_, miss)
         )
     )
 
 # One 128-bit wymix lookup for 5..16B names (64-bit packed inputs needing full 128-bit product mixing):
 # m = wymix(lw ^ seed, y), h = m ^ (m >> 32), then probes the bucket for `match` or runs `miss`.
-def xa_air_rt_w2p_sym_lookup(binds, y, match_, miss):
+def xa_air_rt_w2p_sym_lookup(peel, binds, y, match_, miss):
     return cons(
         sym("let*"),
         cons(
@@ -331,7 +390,7 @@ def xa_air_rt_w2p_sym_lookup(binds, y, match_, miss):
                 [sym("h"), sym("i64"), [sym("xor"), sym("hm"), [sym("shr"), sym("hm"), 32]]],
                 [sym("cur"), sym("i64"), 0]
             ]),
-            xa_air_rt_w2p_sym_probe(match_, miss)
+            xa_air_rt_w2p_sym_probe_opt(peel, match_, miss)
         )
     )
 
@@ -347,11 +406,12 @@ def xa_air_rt_w2p_sym_match(nlen, sword):
 # 0..4B hashes lw with 1-imul keyed mix; 5..7B packs the overlapping u32 halves into 64-bit lw and hashes with
 # 128-bit wymix(lw ^ seed, seed + K + n) for unbiased SAC across all bits; fold=t SWAR-lowercases first.
 def xa_air_rt_w2p_intern_short_classes(fold, str_safe, long_opt):
+    peel = (str_safe if (not al_truthy(fold)) else None)
     cls4_7 = [
         sym("if"),
         [sym("=="), sym("n"), 4],
-        xa_air_rt_w2p_sym_lookup_short(xa_air_rt_w2p_cls_binds(fold, str_safe, 4), sym("lw"), [sym("+"), sym("seed"), 2135587865], xa_air_rt_w2p_sym_match(4, [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 4, "rt_w2p_intern_fold")),
-        xa_air_rt_w2p_sym_lookup((
+        xa_air_rt_w2p_sym_lookup_short(peel, xa_air_rt_w2p_cls_binds(fold, str_safe, 4), sym("lw"), [sym("+"), sym("seed"), 2135587865], xa_air_rt_w2p_sym_match(4, [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 4, "rt_w2p_intern_fold", sym("w1"))),
+        xa_air_rt_w2p_sym_lookup(peel, (
             cons(
                 [
                     sym("w0"),
@@ -400,7 +460,7 @@ def xa_air_rt_w2p_intern_short_classes(fold, str_safe, long_opt):
                 ],
                 sym("lw")
             ]
-        ], xa_air_rt_w2p_cls_miss(fold, sym("n"), "rt_w2p_intern_fold"))
+        ], xa_air_rt_w2p_cls_miss(fold, sym("n"), "rt_w2p_intern_fold", sym("w1")))
     ]
     return [
         sym("if"),
@@ -408,11 +468,11 @@ def xa_air_rt_w2p_intern_short_classes(fold, str_safe, long_opt):
         [
             sym("if"),
             [sym("=="), sym("n"), 3],
-            xa_air_rt_w2p_sym_lookup_short(xa_air_rt_w2p_cls_binds(fold, str_safe, 3), sym("lw"), [sym("+"), sym("seed"), 2135587864], xa_air_rt_w2p_sym_match(3, [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 3, "rt_w2p_intern_fold")),
+            xa_air_rt_w2p_sym_lookup_short(peel, xa_air_rt_w2p_cls_binds(fold, str_safe, 3), sym("lw"), [sym("+"), sym("seed"), 2135587864], xa_air_rt_w2p_sym_match(3, [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 3, "rt_w2p_intern_fold", sym("w1"))),
             [
                 sym("if"),
                 [sym("=="), sym("n"), 2],
-                xa_air_rt_w2p_sym_lookup_short(xa_air_rt_w2p_cls_binds(fold, str_safe, 2), sym("lw"), [sym("+"), sym("seed"), 2135587863], xa_air_rt_w2p_sym_match(2, [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]], 65535]), xa_air_rt_w2p_cls_miss(fold, 2, "rt_w2p_intern_fold")),
+                xa_air_rt_w2p_sym_lookup_short(peel, xa_air_rt_w2p_cls_binds(fold, str_safe, 2), sym("lw"), [sym("+"), sym("seed"), 2135587863], xa_air_rt_w2p_sym_match(2, [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("nvp"), 14]], 65535]), xa_air_rt_w2p_cls_miss(fold, 2, "rt_w2p_intern_fold", sym("w1"))),
                 [
                     sym("if"),
                     [sym("=="), sym("n"), 0],
@@ -454,7 +514,7 @@ def xa_air_rt_w2p_intern_short_classes(fold, str_safe, long_opt):
                                 ]
                             ]
                         ],
-                        xa_air_rt_w2p_sym_lookup_short(None, sym("lw"), [sym("+"), sym("seed"), 2135587862], xa_air_rt_w2p_sym_match(1, [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 1, "rt_w2p_intern_fold"))
+                        xa_air_rt_w2p_sym_lookup_short(peel, None, sym("lw"), [sym("+"), sym("seed"), 2135587862], xa_air_rt_w2p_sym_match(1, [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 1, "rt_w2p_intern_fold", sym("byte")))
                     ]
                 ]
             ]
@@ -484,8 +544,8 @@ def xa_air_rt_w2p_intern_ptr_routine(fold):
         ]
     ]
 
-# rt_w2p_intern_str_short: frameless n < 8 bucket-table lookup for known Alien string buffers (miss path of
-# rt_str_range_to_sym); omits n >= 8 and uses a masked 32-bit load for n == 3 (in-bounds via NUL terminator).
+# rt_w2p_intern_str_short: compact frameless 2-arg n < 8 bucket-table lookup for known Alien string buffers
+# (miss path of rt_str_range_to_sym); omits n >= 8 and uses a masked 32-bit load for n == 3.
 def xa_air_rt_w2p_intern_str_short_routine():
     return [
         sym("routine"),
@@ -501,9 +561,9 @@ def xa_air_rt_w2p_intern_str_short_routine():
         ]
     ]
 
-# rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks, then
-# epoch-guarded 1..7B cache probe (TC+81920, 1024x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
-# That path probes the 8..16B cache (TC+98304, 512x32B); both 16 KiB tables are touched only on cache use.
+# rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks and
+# zero-taken-jump fall-through direct-mapped 1..7B cache hit (TC+81920, 1024x16B); 8..512B tailcalls
+# rt_intern_buf_long (probing C2 8..16B at TC+98304 and C3 17..32B at TC+106496).
 def xa_air_rt_w2p_srsym_routine():
     return [
         sym("routine"),
@@ -531,11 +591,15 @@ def xa_air_rt_w2p_srsym_routine():
                 ]
             ],
             [
-                sym("let"),
-                [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], -8]]],
+                sym("let*"),
+                [
+                    [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], -8]],
+                    [sym("si"), sym("i64"), [sym("sar"), sym("wi"), 3]],
+                    [sym("sj"), sym("i64"), [sym("sar"), sym("wj"), 3]]
+                ],
                 [
                     sym("if"),
-                    [sym("or"), [sym("u>"), sym("wi"), sym("wj")], [sym("u>"), sym("wj"), [sym("shl"), sym("slen"), 3]]],
+                    [sym("or"), [sym("u>"), sym("si"), sym("sj")], [sym("u>"), sym("sj"), sym("slen")]],
                     [
                         sym("tailcall"),
                         "rt_w2p_srsym_slow",
@@ -545,86 +609,22 @@ def xa_air_rt_w2p_srsym_routine():
                     ]
                 ],
                 [
-                    sym("let"),
+                    sym("let*"),
                     [
-                        [sym("si"), sym("i64"), [sym("sar"), sym("wi"), 3]],
-                        [sym("n"), sym("i64"), [sym("sar"), [sym("-"), sym("wj"), sym("wi")], 3]]
+                        [sym("n"), sym("i64"), [sym("-"), sym("sj"), sym("si")]],
+                        [sym("buf"), sym("i64"), [sym("+"), sym("p"), sym("si")]]
                     ],
                     [
-                        sym("let"),
-                        [[sym("buf"), sym("i64"), [sym("+"), sym("p"), sym("si")]]],
+                        sym("if"),
+                        [sym("u>="), [sym("-"), sym("n"), 1], 7],
                         [
-                            sym("if"),
+                            sym("progn"),
                             [
-                                sym("and"),
-                                [sym("u<"), [sym("-"), sym("n"), 1], 7],
-                                [sym("u<="), [sym("+"), sym("si"), 8], sym("slen")]
+                                sym("if"),
+                                [sym("u<="), [sym("-"), sym("n"), 8], 504],
+                                [sym("tailcall"), "rt_intern_buf_long", sym("buf"), sym("n")]
                             ],
-                            [
-                                sym("let*"),
-                                [
-                                    [sym("raw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("buf")], 0]],
-                                    [
-                                        sym("mask"),
-                                        sym("i64"),
-                                        [
-                                            sym("loadx"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_w2p_mask8"]]],
-                                            sym("n"),
-                                            8,
-                                            0
-                                        ]
-                                    ],
-                                    [
-                                        sym("key"),
-                                        sym("i64"),
-                                        [sym("or"), [sym("and"), sym("raw"), sym("mask")], [sym("shl"), sym("n"), 56]]
-                                    ],
-                                    [
-                                        sym("off"),
-                                        sym("i64"),
-                                        [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131], 50], 16368]
-                                    ],
-                                    [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
-                                    [
-                                        sym("ep"),
-                                        sym("i64"),
-                                        [
-                                            sym("+"),
-                                            [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]],
-                                            1
-                                        ]
-                                    ]
-                                ],
-                                [
-                                    sym("if"),
-                                    [
-                                        sym("=="),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73712]], 0],
-                                        sym("ep")
-                                    ],
-                                    [
-                                        sym("let"),
-                                        [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920], sym("off")]]]],
-                                        [
-                                            sym("if"),
-                                            [sym("=="), [sym("load"), sym("i64"), sym("ent"), 0], sym("key")],
-                                            [sym("ret"), [sym("load"), sym("val"), sym("ent"), 8]]
-                                        ]
-                                    ]
-                                ],
-                                [sym("tailcall"), "rt_w2p_sym_c1_miss", sym("buf"), sym("n"), sym("key"), sym("off")]
-                            ]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("u<"), sym("n"), 8],
-                            [sym("tailcall"), "rt_w2p_intern_str_short", sym("buf"), sym("n")]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("u>"), sym("n"), 512],
+                            [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_w2p_intern_empty", sym("buf")]],
                             [
                                 sym("tailcall"),
                                 "rt_w2p_srsym_slow",
@@ -632,17 +632,77 @@ def xa_air_rt_w2p_srsym_routine():
                                 [sym("i64->val"), sym("wi")],
                                 [sym("i64->val"), sym("wj")]
                             ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), [sym("+"), sym("si"), 8], sym("slen")],
+                        [sym("tailcall"), "rt_w2p_intern_str_short", sym("buf"), sym("n")]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("raw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("buf")], 0]],
+                            [
+                                sym("mask"),
+                                sym("i64"),
+                                [
+                                    sym("loadx"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_w2p_mask8"]]],
+                                    sym("n"),
+                                    8,
+                                    0
+                                ]
+                            ],
+                            [
+                                sym("key"),
+                                sym("i64"),
+                                [sym("or"), [sym("and"), sym("raw"), sym("mask")], [sym("shl"), sym("n"), 56]]
+                            ],
+                            [
+                                sym("off"),
+                                sym("i64"),
+                                [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131], 50], 16368]
+                            ],
+                            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                            [
+                                sym("ep"),
+                                sym("i64"),
+                                [
+                                    sym("+"),
+                                    [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]],
+                                    1
+                                ]
+                            ]
                         ],
-                        [sym("tailcall"), "rt_intern_buf_long", sym("buf"), sym("n")]
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73712]], 0],
+                                sym("ep")
+                            ],
+                            [sym("tailcall"), "rt_w2p_sym_c1_miss", sym("buf"), sym("n"), sym("key"), sym("off")]
+                        ],
+                        [
+                            sym("let"),
+                            [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920], sym("off")]]]],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("load"), sym("i64"), sym("ent"), 0], sym("key")],
+                                [sym("tailcall"), "rt_w2p_sym_c1_miss", sym("buf"), sym("n"), sym("key"), sym("off")]
+                            ],
+                            [sym("ret"), [sym("load"), sym("val"), sym("ent"), 8]]
+                        ]
                     ]
                 ]
             ]
         ]
     ]
 
-# rt_w2p_intern_long_core (fold nil) and its case-folding twin rt_w2p_intern_long_fold (fold t), the 8..16-byte
-# bucket-table lookups (n >= 17: rt_w2p_intern_xlong, resp. its twin): qwords lw = q[0], b = q[n-8] hash as m =
-# wymix(lw ^ seed, b ^ (seed + K + n)), h = m ^ (m >> 32); the twin inserts on a miss, the raw lookup retries folded.
+# rt_w2p_intern_long_core (fold nil) and its case-folding twin rt_w2p_intern_long_fold (fold t), frameless 2-arg
+# 8..16-byte bucket-table lookups hashing lw = q[0], b = q[n-8] with [cur+16]==h filter and lowercase skip-fold.
 def xa_air_rt_w2p_intern_long_routine(fold):
     return [
         sym("routine"),
@@ -664,7 +724,7 @@ def xa_air_rt_w2p_intern_long_routine(fold):
                     sym("n")
                 ]
             ],
-            xa_air_rt_w2p_sym_lookup((
+            xa_air_rt_w2p_sym_lookup(al_bool((not al_truthy(fold))), (
                 cons(
                     [sym("wa"), sym("i64"), [sym("load"), sym("i64"), sym("bp"), 0]],
                     xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(sym("wa"), sym("ta"), sym("lw")), cons(
@@ -682,7 +742,7 @@ def xa_air_rt_w2p_intern_long_routine(fold):
                 [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
                 [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 14], sym("lw")],
                 [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6], sym("b")]
-            ], xa_air_rt_w2p_cls_miss(fold, sym("n"), "rt_w2p_intern_long_fold"))
+            ], xa_air_rt_w2p_cls_miss(fold, sym("n"), "rt_w2p_intern_long_fold", sym("w2")))
         ]
     ]
 
@@ -779,25 +839,16 @@ def xa_air_rt_w2p_sym_hash_routine():
         xa_air_rt_w2p_sym_hash_let(True, [[sym("ret"), sym("h")]])
     ]
 
-# rt_w2p_intern_xlong, the frameless n >= 17 lookup: zero-loop 3-qword fast path for 17..24B (q0, q[n-16], q[n-8]
-# loaded once and compared directly in registers), and general loop for n >= 25B; misses retry folded.
-def xa_air_rt_w2p_intern_xlong_routine():
+# rt_w2p_intern_xlong_core: compact frameless 2-arg bucket lookup for 17..32B names (miss path of C3 cache).
+# Handles 17..24B (3 qwords, 0 loops) and 25..32B (4 qwords, 0 loops) with [cur+16]==h filtering and zero spills.
+def xa_air_rt_w2p_intern_xlong_core_routine():
     return [
         sym("routine"),
-        "rt_w2p_intern_xlong",
+        "rt_w2p_intern_xlong_core",
         [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
         sym("->"),
         [sym("val")],
         [sym("attrs"), sym("noguard")],
-        [
-            sym("if"),
-            [sym("u>"), sym("n"), 1024],
-            [
-                sym("if"),
-                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                [sym("tailcall"), "rt_w2p_sb_sym_cap"]
-            ]
-        ],
         [
             sym("if"),
             [sym("u<="), sym("n"), 24],
@@ -810,19 +861,16 @@ def xa_air_rt_w2p_intern_xlong_routine():
                         sym("i64"),
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0]
                     ],
-                    [sym("q0"), sym("i64"), [sym("load"), sym("i64"), sym("bp"), 0]],
-                    [sym("e"), sym("ptr"), [sym("ptr+"), sym("bp"), [sym("-"), sym("n"), 16]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("e"), 0]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("e"), 8]],
                     [sym("acc0"), sym("i64"), [sym("+"), [sym("+"), sym("seed"), sym("n")], 2135587861]],
-                    [sym("x0"), sym("i64"), [sym("xor"), sym("q0"), sym("seed")]],
+                    [sym("x0"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("bp"), 0], sym("seed")]],
                     [
-                        sym("acc"),
+                        sym("acc1"),
                         sym("i64"),
                         [sym("xor"), [sym("*"), sym("acc0"), sym("x0")], [sym("umulh"), sym("acc0"), sym("x0")]]
                     ],
-                    [sym("xa"), sym("i64"), [sym("xor"), sym("la"), sym("seed")]],
-                    [sym("yb"), sym("i64"), [sym("xor"), sym("lb"), sym("acc")]],
+                    [sym("e"), sym("ptr"), [sym("ptr+"), sym("bp"), [sym("-"), sym("n"), 16]]],
+                    [sym("xa"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("e"), 0], sym("seed")]],
+                    [sym("yb"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("e"), 8], sym("acc1")]],
                     [
                         sym("hm"),
                         sym("i64"),
@@ -831,6 +879,222 @@ def xa_air_rt_w2p_intern_xlong_routine():
                     [sym("h"), sym("i64"), [sym("xor"), sym("hm"), [sym("shr"), sym("hm"), 32]]],
                     [sym("cur"), sym("i64"), 0]
                 ],
+                cons(
+                    sym("progn"),
+                    xa_air_rt_w2p_sym_probe_opt(None, [
+                        sym("and"),
+                        [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
+                        [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 14], [sym("load"), sym("i64"), sym("bp"), 0]],
+                        [
+                            sym("=="),
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], -2],
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("bp"), sym("n")], -16]
+                        ],
+                        [
+                            sym("=="),
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6],
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("bp"), sym("n")], -8]
+                        ]
+                    ], [sym("tailcall"), "rt_w2p_xlong_miss", [sym("ptr->i64"), sym("bp")], sym("n"), sym("h")])
+                )
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("buf")]],
+                    [
+                        sym("seed"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0]
+                    ],
+                    [sym("acc0"), sym("i64"), [sym("+"), [sym("+"), sym("seed"), sym("n")], 2135587861]],
+                    [sym("x0"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("bp"), 0], sym("seed")]],
+                    [
+                        sym("acc1"),
+                        sym("i64"),
+                        [sym("xor"), [sym("*"), sym("acc0"), sym("x0")], [sym("umulh"), sym("acc0"), sym("x0")]]
+                    ],
+                    [sym("x1"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("bp"), 8], sym("seed")]],
+                    [
+                        sym("acc2"),
+                        sym("i64"),
+                        [sym("xor"), [sym("*"), sym("acc1"), sym("x1")], [sym("umulh"), sym("acc1"), sym("x1")]]
+                    ],
+                    [sym("e"), sym("ptr"), [sym("ptr+"), sym("bp"), [sym("-"), sym("n"), 16]]],
+                    [sym("xa"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("e"), 0], sym("seed")]],
+                    [sym("yb"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("e"), 8], sym("acc2")]],
+                    [
+                        sym("hm"),
+                        sym("i64"),
+                        [sym("xor"), [sym("*"), sym("xa"), sym("yb")], [sym("umulh"), sym("xa"), sym("yb")]]
+                    ],
+                    [sym("h"), sym("i64"), [sym("xor"), sym("hm"), [sym("shr"), sym("hm"), 32]]],
+                    [sym("cur"), sym("i64"), 0]
+                ],
+                cons(
+                    sym("progn"),
+                    xa_air_rt_w2p_sym_probe_opt(None, [
+                        sym("and"),
+                        [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
+                        [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 14], [sym("load"), sym("i64"), sym("bp"), 0]],
+                        [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 22], [sym("load"), sym("i64"), sym("bp"), 8]],
+                        [
+                            sym("=="),
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], -2],
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("bp"), sym("n")], -16]
+                        ],
+                        [
+                            sym("=="),
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6],
+                            [sym("load"), sym("i64"), [sym("ptr+"), sym("bp"), sym("n")], -8]
+                        ]
+                    ], [sym("tailcall"), "rt_w2p_xlong_miss", [sym("ptr->i64"), sym("bp")], sym("n"), sym("h")])
+                )
+            ]
+        ]
+    ]
+
+# Compact cold raw-miss helpers shared across 2..7B, 8..16B, and 17..32B symbol lookups: skip the redundant
+# case-folding bucket walk whenever the input bytes contain zero ASCII A-Z characters.
+def xa_air_rt_w2p_raw_miss_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_w2p_short_miss",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")], [sym("lw"), sym("i64")], [sym("h"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                xa_air_rt_w2p_up_binds(sym("lw"), sym("tu1"), sym("up1")),
+                [
+                    sym("if"),
+                    [sym("=="), sym("up1"), 0],
+                    [
+                        sym("tailcall"),
+                        "rt_intern_buf_miss",
+                        sym("buf"),
+                        sym("n"),
+                        [sym("and"), sym("h"), 16383],
+                        sym("h")
+                    ],
+                    [sym("tailcall"), "rt_w2p_intern_fold", sym("buf"), sym("n")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_long_miss",
+            [
+                [sym("buf"), sym("i64")],
+                [sym("n"), sym("i64")],
+                [sym("lw"), sym("i64")],
+                [sym("b"), sym("i64")],
+                [sym("h"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                xa_air_rt_w2p_append(xa_air_rt_w2p_up_binds(sym("lw"), sym("tu1"), sym("up1")), xa_air_rt_w2p_up_binds(sym("b"), sym("tu2"), sym("up2"))),
+                [
+                    sym("if"),
+                    [sym("=="), [sym("or"), sym("up1"), sym("up2")], 0],
+                    [
+                        sym("tailcall"),
+                        "rt_intern_buf_miss",
+                        sym("buf"),
+                        sym("n"),
+                        [sym("and"), sym("h"), 16383],
+                        sym("h")
+                    ],
+                    [sym("tailcall"), "rt_w2p_intern_long_fold", sym("buf"), sym("n")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_xlong_miss",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")], [sym("h"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("p"), sym("i64"), sym("buf")],
+                    [sym("e"), sym("i64"), [sym("+"), sym("buf"), [sym("-"), sym("n"), 8]]]
+                ],
+                [
+                    sym("while"),
+                    [sym("u<"), sym("p"), sym("e")],
+                    [
+                        sym("let*"),
+                        cons(
+                            [sym("w"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]],
+                            xa_air_rt_w2p_up_binds(sym("w"), sym("tu"), sym("u"))
+                        ),
+                        [
+                            sym("if"),
+                            [sym("!="), sym("u"), 0],
+                            [sym("tailcall"), "rt_w2p_intern_xlong_fold", sym("buf"), sym("n")]
+                        ]
+                    ],
+                    [sym("set!"), sym("p"), [sym("+"), sym("p"), 8]]
+                ],
+                [
+                    sym("let*"),
+                    cons(
+                        [sym("w"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("e")], 0]],
+                        xa_air_rt_w2p_up_binds(sym("w"), sym("tu"), sym("u"))
+                    ),
+                    [
+                        sym("if"),
+                        [sym("=="), sym("u"), 0],
+                        [
+                            sym("tailcall"),
+                            "rt_intern_buf_miss",
+                            sym("buf"),
+                            sym("n"),
+                            [sym("and"), sym("h"), 16383],
+                            sym("h")
+                        ],
+                        [sym("tailcall"), "rt_w2p_intern_xlong_fold", sym("buf"), sym("n")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# rt_w2p_intern_xlong, the frameless n >= 17 lookup: 17..32B tailcalls loop-free hash-filtered rt_w2p_intern_xlong_core.
+def xa_air_rt_w2p_intern_xlong_routine():
+    return [
+        sym("routine"),
+        "rt_w2p_intern_xlong",
+        [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [
+            sym("if"),
+            [sym("u<="), sym("n"), 32],
+            [sym("tailcall"), "rt_w2p_intern_xlong_core", sym("buf"), sym("n")]
+        ],
+        [
+            sym("if"),
+            [sym("u>"), sym("n"), 1024],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_w2p_sb_sym_cap"]
+            ]
+        ],
+        xa_air_rt_w2p_sym_hash_let(None, [
+            [
+                sym("let"),
+                [[sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("buf")]], [sym("cur"), sym("i64"), 0]],
                 [
                     sym("impl"),
                     [
@@ -876,130 +1140,56 @@ def xa_air_rt_w2p_intern_xlong_routine():
                     sym("while"),
                     [sym("!="), sym("cur"), 0],
                     [
-                        sym("let"),
+                        sym("if"),
+                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16], sym("h")],
                         [
+                            sym("let"),
                             [
-                                sym("nvp"),
-                                sym("ptr"),
-                                [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
-                            ]
-                        ],
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
-                                [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 14], sym("q0")],
-                                [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], -2], sym("la")],
-                                [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6], sym("lb")]
+                                [
+                                    sym("nvp"),
+                                    sym("ptr"),
+                                    [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
+                                ]
                             ],
-                            [sym("ret"), [sym("i64->val"), [sym("+"), sym("cur"), 3]]]
+                            [
+                                sym("if"),
+                                [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], -2], sym("la")],
+                                        [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6], sym("lb")]
+                                    ],
+                                    [
+                                        sym("let"),
+                                        [[sym("j"), sym("i64"), 0], [sym("jn"), sym("i64"), [sym("shr"), [sym("-"), sym("n"), 9], 3]]],
+                                        [
+                                            sym("while"),
+                                            [sym("<"), sym("j"), sym("jn")],
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("!="),
+                                                    [sym("loadx"), sym("i64"), sym("bp"), sym("j"), 8, 0],
+                                                    [sym("loadx"), sym("i64"), sym("nvp"), sym("j"), 8, 14]
+                                                ],
+                                                [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
+                                            ],
+                                            [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
+                                        ],
+                                        [sym("ret"), [sym("i64->val"), [sym("+"), sym("cur"), 3]]]
+                                    ],
+                                    [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("set!"), sym("cur"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("cur")], 24]]
                 ],
                 [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
-            ],
-            xa_air_rt_w2p_sym_hash_let(None, [
-                [
-                    sym("let"),
-                    [[sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("buf")]], [sym("cur"), sym("i64"), 0]],
-                    [
-                        sym("impl"),
-                        [
-                            sym("x86-64"),
-                            [
-                                sym("set!"),
-                                sym("cur"),
-                                [
-                                    sym("loadx"),
-                                    sym("i64"),
-                                    [
-                                        sym("i64->ptr"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0]
-                                    ],
-                                    [sym("and"), sym("h"), 16383],
-                                    8,
-                                    0
-                                ]
-                            ]
-                        ],
-                        [
-                            sym("portable"),
-                            [
-                                sym("set!"),
-                                sym("cur"),
-                                [
-                                    sym("load-acq"),
-                                    sym("i64"),
-                                    [
-                                        sym("i64->ptr"),
-                                        [
-                                            sym("+"),
-                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0],
-                                            [sym("shl"), [sym("and"), sym("h"), 16383], 3]
-                                        ]
-                                    ],
-                                    0
-                                ]
-                            ]
-                        ]
-                    ],
-                    [
-                        sym("while"),
-                        [sym("!="), sym("cur"), 0],
-                        [
-                            sym("if"),
-                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16], sym("h")],
-                            [
-                                sym("let"),
-                                [
-                                    [
-                                        sym("nvp"),
-                                        sym("ptr"),
-                                        [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
-                                    ]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], sym("n")],
-                                    [
-                                        sym("if"),
-                                        [
-                                            sym("and"),
-                                            [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], -2], sym("la")],
-                                            [sym("=="), [sym("load"), sym("i64"), [sym("ptr+"), sym("nvp"), sym("n")], 6], sym("lb")]
-                                        ],
-                                        [
-                                            sym("let"),
-                                            [[sym("j"), sym("i64"), 0], [sym("jn"), sym("i64"), [sym("shr"), [sym("-"), sym("n"), 9], 3]]],
-                                            [
-                                                sym("while"),
-                                                [sym("<"), sym("j"), sym("jn")],
-                                                [
-                                                    sym("if"),
-                                                    [
-                                                        sym("!="),
-                                                        [sym("loadx"), sym("i64"), sym("bp"), sym("j"), 8, 0],
-                                                        [sym("loadx"), sym("i64"), sym("nvp"), sym("j"), 8, 14]
-                                                    ],
-                                                    [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
-                                                ],
-                                                [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
-                                            ],
-                                            [sym("ret"), [sym("i64->val"), [sym("+"), sym("cur"), 3]]]
-                                        ],
-                                        [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
-                                    ]
-                                ]
-                            ]
-                        ],
-                        [sym("set!"), sym("cur"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("cur")], 24]]
-                    ],
-                    [sym("tailcall"), "rt_w2p_intern_xlong_fold", [sym("ptr->i64"), sym("bp")], sym("n")]
-                ]
-            ])
-        ]
+            ]
+        ])
     ]
 
 # Case-folding n >= 17 lookup (rt_w2p_intern_xlong's retry): hashes via rt_w2p_sym_hash, then compares each
@@ -1128,7 +1318,7 @@ def xa_air_rt_w2p_intern_xlong_fold_routine():
         ]
     ]
 
-# Part 1 of the symbol interning tail bundle assembled by xa-air-rt-w2p-sym-tail-routines: rt_w2p_sym_c1_miss .. rt_intern_buf (6 routines).
+# Part 1 of the symbol interning tail bundle assembled by xa-air-rt-w2p-sym-tail-routines: rt_w2p_sym_c1_miss .. rt_w2p_sym_c2_miss (3 routines).
 # local
 def xa_air_rt_w2p_sym_tail_part_01():
     return [
@@ -1349,17 +1539,23 @@ def xa_air_rt_w2p_sym_tail_part_01():
                         ],
                         [
                             sym("let"),
-                            [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 98304], sym("off")]]],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 0, sym("q0")],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 8, sym("q1")],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16, sym("n")],
-                            [sym("store"), sym("val"), [sym("i64->ptr"), sym("ent")], 24, sym("res")]
+                            [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 98304], sym("off")]]]],
+                            [sym("store"), sym("i64"), sym("ent"), 0, sym("q0")],
+                            [sym("store"), sym("i64"), sym("ent"), 8, sym("q1")],
+                            [sym("store"), sym("i64"), sym("ent"), 16, sym("n")],
+                            [sym("store"), sym("val"), sym("ent"), 24, sym("res")]
                         ]
                     ]
                 ],
                 [sym("ret"), sym("res")]
             ]
-        ],
+        ]
+    ]
+
+# Part 1b of the symbol interning tail bundle: rt_intern_buf_long, rt_intern_buf_ptr, and rt_intern_buf (3 routines).
+# local
+def xa_air_rt_w2p_sym_tail_part_01b():
+    return [
         [
             sym("routine"),
             "rt_intern_buf_long",
@@ -1409,26 +1605,27 @@ def xa_air_rt_w2p_sym_tail_part_01():
                 [
                     sym("if"),
                     [
-                        sym("=="),
+                        sym("!="),
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73720]], 0],
                         sym("ep")
                     ],
-                    [
-                        sym("let"),
-                        [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 98304], sym("off")]]],
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16], sym("n")],
-                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 0], sym("q0")],
-                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 8], sym("q1")]
-                            ],
-                            [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ent")], 24]]
-                        ]
-                    ]
+                    [sym("tailcall"), "rt_w2p_sym_c2_miss", sym("buf"), sym("n"), sym("q0"), sym("q1"), sym("off")]
                 ],
-                [sym("tailcall"), "rt_w2p_sym_c2_miss", sym("buf"), sym("n"), sym("q0"), sym("q1"), sym("off")]
+                [
+                    sym("let"),
+                    [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 98304], sym("off")]]]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("=="), [sym("load"), sym("i64"), sym("ent"), 16], sym("n")],
+                            [sym("=="), [sym("load"), sym("i64"), sym("ent"), 0], sym("q0")],
+                            [sym("=="), [sym("load"), sym("i64"), sym("ent"), 8], sym("q1")]
+                        ],
+                        [sym("ret"), [sym("load"), sym("val"), sym("ent"), 24]]
+                    ],
+                    [sym("tailcall"), "rt_w2p_sym_c2_miss", sym("buf"), sym("n"), sym("q0"), sym("q1"), sym("off")]
+                ]
             ]
         ],
         [
@@ -1785,11 +1982,15 @@ def xa_air_rt_w2p_sym_tail_part_02():
 
 # Assembles the trailing symbol cache miss, intern-buf, and string->symbol routines.
 def xa_air_rt_w2p_sym_tail_routines():
-    return xa_air_rt_w2p_concat([xa_air_rt_w2p_sym_tail_part_01(), xa_air_rt_w2p_sym_tail_part_02()])
+    return xa_air_rt_w2p_concat([
+        xa_air_rt_w2p_sym_tail_part_01(),
+        xa_air_rt_w2p_sym_tail_part_01b(),
+        xa_air_rt_w2p_sym_tail_part_02()
+    ])
 
 # Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_w2p_intern_str_short, rt_intern_buf_long,
-# rt_w2p_intern_xlong with case-folding twins, rt_w2p_intern_empty, rt_intern_buf, string->symbol, and
-# the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
+# rt_w2p_intern_xlong with its 17..32B core and case-folding twins, rt_w2p_intern_empty, rt_intern_buf,
+# string->symbol, and the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
 def xa_air_rt_w2p_sym_routines():
     return cons(
         xa_air_rt_w2p_sym_hash_routine(),
@@ -1840,28 +2041,31 @@ def xa_air_rt_w2p_sym_routines():
                 [
                     sym("let"),
                     [[sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("buf")]], [sym("lw"), sym("i64"), 0]],
-                    xa_air_rt_w2p_sym_lookup_short(None, sym("lw"), [sym("+"), sym("seed"), 2135587861], [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], 0], xa_air_rt_w2p_cls_miss(True, 0, None))
+                    xa_air_rt_w2p_sym_lookup_short(None, None, sym("lw"), [sym("+"), sym("seed"), 2135587861], [sym("=="), [sym("load"), sym("i64"), sym("nvp"), 6], 0], xa_air_rt_w2p_cls_miss(True, 0, None, None))
                 ]
             ],
-            cons(
-                xa_air_rt_w2p_intern_xlong_routine(),
+            xa_air_rt_w2p_append(xa_air_rt_w2p_raw_miss_routines(), cons(
+                xa_air_rt_w2p_intern_xlong_core_routine(),
                 cons(
-                    xa_air_rt_w2p_intern_long_routine(True),
+                    xa_air_rt_w2p_intern_xlong_routine(),
                     cons(
-                        xa_air_rt_w2p_intern_long_routine(None),
+                        xa_air_rt_w2p_intern_long_routine(True),
                         cons(
-                            xa_air_rt_w2p_intern_str_short_routine(),
+                            xa_air_rt_w2p_intern_long_routine(None),
                             cons(
-                                xa_air_rt_w2p_intern_ptr_routine(True),
+                                xa_air_rt_w2p_intern_str_short_routine(),
                                 cons(
-                                    xa_air_rt_w2p_intern_ptr_routine(None),
-                                    cons(xa_air_rt_w2p_srsym_routine(), xa_air_rt_w2p_sym_tail_routines())
+                                    xa_air_rt_w2p_intern_ptr_routine(True),
+                                    cons(
+                                        xa_air_rt_w2p_intern_ptr_routine(None),
+                                        cons(xa_air_rt_w2p_srsym_routine(), xa_air_rt_w2p_sym_tail_routines())
+                                    )
                                 )
                             )
                         )
                     )
                 )
-            )
+            ))
         ))
     )
 

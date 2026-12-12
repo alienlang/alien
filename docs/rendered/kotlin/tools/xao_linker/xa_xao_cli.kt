@@ -3733,7 +3733,8 @@ fun xalRunSelfTestAll(comp: String): Any? {
         xalStNameEscape() != null ||
         xalStCacheChecks() != null ||
         xalStA64Tests() != null ||
-        xalStDbgParity() != null)
+        xalStDbgParity() != null ||
+        xalStCgroupWorkers() != null)
     if (xalRcCorpusPath() == null) {
         println("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     }

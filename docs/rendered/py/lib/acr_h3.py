@@ -924,7 +924,7 @@ def acr_h3__length_ok(fields: list[tuple[str, str]], n: int, check: bool) -> boo
         v = acr_h3__parse_dec(acr_h3__h3_header_get(fields, "content-length"), 0, 0)
         return (al_bool((v >= 0)) and (al_bool((not al_truthy(check))) or al_bool(al_num_eq(v, n))))
 
-# Parse a three-digit :status value, or -1.
+# Parse a three-digit :status value in 100..599, or -1.
 # local
 def acr_h3__parse_status(s: str) -> int:
     if (not al_num_eq(al_len(s), 3)):
@@ -933,7 +933,7 @@ def acr_h3__parse_status(s: str) -> int:
         a = al_wrap((al_at(s, 0) - 48))
         b = al_wrap((al_at(s, 1) - 48))
         c = al_wrap((al_at(s, 2) - 48))
-        if ((a < 1) or (a > 9) or (b < 0) or (b > 9) or (c < 0) or (c > 9)):
+        if ((a < 1) or (a > 5) or (b < 0) or (b > 9) or (c < 0) or (c > 9)):
             return -1
         else:
             return al_wrap((al_wrap((a * 100)) + al_wrap((al_wrap((b * 10)) + c))))

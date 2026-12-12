@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 36 fns, 0 structs | 19 effectful]
+% [Alien pure view (erlang) | 37 fns, 0 structs | 19 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
 -export([xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_as_verify_lean/5, xal_run_extract_file/1, xa_cli_main/0]).
@@ -161,18 +161,32 @@ xal_take_list(Flag, Rest, Opts, Key) ->
             xal_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, xal_append_fast(Cur, [al_car(Rest)])))
     end.
 
-%% Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-% -spec xal_parse_jobs_str(string()) -> any().
-xal_parse_jobs_str(S) ->
-    N = al_len(S),
-    case ((N =:= 0) orelse (not al_truthy(xal_all_digits(S, 0, N)))) of
+%% Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+% local
+% -spec xal_parse_jobs_loop(string(), integer(), integer(), integer()) -> integer() | nil.
+xal_parse_jobs_loop(S, I, N, Acc) ->
+    case (Acc > 16) of
         true -> nil;
-        false ->
-            V = al_int(S),
-            case ((V >= 1) andalso (V =< 16)) of
-                true -> al_wrap((0 + V));
+        false -> case (I >= N) of
+            true -> case (Acc >= 1) of
+                true -> Acc;
+                false -> nil
+            end;
+            false -> C = al_at(S, I),
+            case ((C >= 48) andalso (C =< 57)) of
+                true -> xal_parse_jobs_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
                 false -> nil
             end
+        end
+    end.
+
+%% Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
+% -spec xal_parse_jobs_str(string()) -> integer() | nil.
+xal_parse_jobs_str(S) ->
+    N = al_len(S),
+    case (N =:= 0) of
+        true -> nil;
+        false -> xal_parse_jobs_loop(S, 0, N, 0)
     end.
 
 %% Consumes and validates the `--jobs` flag value, returning exit code 2 on missing or out-of-range values.
@@ -328,19 +342,22 @@ xal_as_rfind_byte(S, I, B) ->
     end.
 
 %% Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+%% Colons inside directory components (before the last `/`) are preserved as part of the path.
 % local
 % -spec xal_as_parse_source_spec(string()) -> xal_respair().
 xal_as_parse_source_spec(Spec) ->
-    Col = xal_as_rfind_byte(Spec, al_wrap((al_len(Spec) - 1)), 58),
-    case (Col < 0) of
+    N = al_len(Spec),
+    Col = xal_as_rfind_byte(Spec, al_wrap((N - 1)), 58),
+    Sl = xal_as_rfind_byte(Spec, al_wrap((N - 1)), 47),
+    case ((Col < 0) orelse (Col < Sl)) of
         true ->
-            case (al_len(Spec) =:= 0) of
+            case (N =:= 0) of
                 true -> al_cons(nil, "empty --source path");
                 false -> [true | [Spec]]
             end;
         false ->
             P = al_sub(Spec, 0, Col),
-            Ds = xal_split_commas(al_sub(Spec, al_wrap((Col + 1)), al_len(Spec)), 0, 0, nil),
+            Ds = xal_split_commas(al_sub(Spec, al_wrap((Col + 1)), N), 0, 0, nil),
             case (al_len(P) =:= 0) of
                 true -> al_cons(nil, ("empty path in --source " ++ Spec));
                 false -> case (Ds =:= nil orelse Ds =:= []) of
@@ -365,39 +382,51 @@ xal_as_dirname(Path) ->
 
 %% Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
 % local
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xal_as_load_one_source(string(), list(string()), boolean()) -> xal_respair().
 xal_as_load_one_source(Path, Qdefs, StandaloneP) ->
     case (not al_truthy(xal_regular_file_p(Path))) of
         true -> al_cons(nil, ("input file not found: " ++ Path));
         false ->
-            Pr = al_try_parse_lisp(read_file(Path)),
-            case (not (al_at(Pr, 0) =:= ok)) of
-                true -> al_cons(nil, ("parse error in " ++ Path ++ ": " ++ al_str(al_at(Pr, 1))));
-                false -> case (Qdefs =:= nil orelse Qdefs =:= []) of
-                    true -> al_cons(true, al_at(Pr, 1));
-                    false -> xal_as_extract_quoted_defs(al_at(Pr, 1), Qdefs, StandaloneP)
-                end
+            Rd = xal_safe_read_file(Path),
+            case al_null(al_car(Rd)) of
+                true -> Rd;
+                false ->
+                    Pr = al_try_parse_lisp(al_cdr(Rd)),
+                    case (not (al_at(Pr, 0) =:= ok)) of
+                        true -> al_cons(nil, ("parse error in " ++ Path ++ ": " ++ al_str(al_at(Pr, 1))));
+                        false -> case (Qdefs =:= nil orelse Qdefs =:= []) of
+                            true -> al_cons(true, al_at(Pr, 1));
+                            false -> xal_as_extract_quoted_defs(al_at(Pr, 1), Qdefs, StandaloneP)
+                        end
+                    end
             end
     end.
 
 %% Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+%% When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
 % local
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xal_as_load_sources(list(string()), boolean(), list(any())) -> xal_respair().
 xal_as_load_sources(Specs, StandaloneP, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> al_cons(true, Acc);
         false ->
+            Raw = al_car(Specs),
             xal_let_ok(
-                (sp(xal_as_parse_source_spec(al_car(Specs))))(fs(xal_as_load_one_source(al_car(sp), al_cdr(sp), StandaloneP))),
+                (sp(
+                    case ((al_len(Raw) > 0) andalso al_truthy(xal_regular_file_p(Raw))) of
+                        true -> [true | [Raw]];
+                        false -> xal_as_parse_source_spec(Raw)
+                    end
+                ))(fs(xal_as_load_one_source(al_car(sp), al_cdr(sp), StandaloneP))),
                 xal_as_load_sources(al_cdr(Specs), StandaloneP, xal_append_fast(Acc, fs))
             )
     end.
 
 %% Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 % local
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xal_as_verify_in_tmp(string(), string(), string(), string(), boolean(), string(), string() | nil) -> xal_respair().
 xal_as_verify_in_tmp(LeanBin, TmpDir, ModName, Src, ImportPre, PreMod, OutPath) ->
     PreOk = case (not al_truthy(ImportPre)) of
@@ -414,7 +443,7 @@ xal_as_verify_in_tmp(LeanBin, TmpDir, ModName, Src, ImportPre, PreMod, OutPath) 
                     end,
                     Cand = (Dir ++ "/" ++ PreMod ++ ".lean"),
                     case al_truthy(xal_regular_file_p(Cand)) of
-                        true -> al_cons(true, read_file(Cand));
+                        true -> xal_safe_read_file(Cand);
                         false -> al_cons(nil, ("--verify-lean: custom prelude not found at " ++ Cand))
                     end
             end,
@@ -832,15 +861,17 @@ xal_validate_out_path(OutPath, Inputs) ->
         end
     end.
 
-%% Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+%% Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 % local
 xal_source_paths(Srcs, Acc) ->
     case (Srcs =:= nil orelse Srcs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             S = al_car(Srcs),
-            C = xal_as_rfind_byte(S, al_wrap((al_len(S) - 1)), 58),
-            P = case (C > 0) of
+            N = al_len(S),
+            C = xal_as_rfind_byte(S, al_wrap((N - 1)), 58),
+            Sl = xal_as_rfind_byte(S, al_wrap((N - 1)), 47),
+            P = case ((C > 0) andalso (C > Sl)) of
                 true -> al_sub(S, 0, C);
                 false -> S
             end,

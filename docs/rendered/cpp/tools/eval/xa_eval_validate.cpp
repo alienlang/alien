@@ -250,6 +250,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -2187,8 +2193,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     ((al_len(hn) >= int64_t{8}) && al_equal(al_sub(hn, int64_t{0}, int64_t{8}), "xa-pvec-")));
 }
 
-/// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-[[nodiscard]] AlVal xae_mac_mgid_loop(auto s, auto i, auto n, auto acc) {
+/// Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+[[nodiscard]] int64_t xae_mac_mgid_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return int64_t{-1};
   } else {
@@ -2200,12 +2206,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return int64_t{-1};
       }
     } else if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xae_mac_mgid_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        ((acc * int64_t{10}) + al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return int64_t{-1};
+      } else {
+        return xae_mac_mgid_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
       return int64_t{-1};
     }
@@ -2690,29 +2702,9 @@ template <typename K = AlVal>
   }
 }
 
-/// Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-[[nodiscard]] AlVal xae_mac_parse_mg_id(auto s, auto i, auto n, auto acc) {
-  if (i >= n) {
-    return int64_t{-1};
-  } else {
-    const auto c = al_at(s, i);
-    if (c == int64_t{95}) {
-      if (i > int64_t{5}) {
-        return acc;
-      } else {
-        return int64_t{-1};
-      }
-    } else if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xae_mac_parse_mg_id(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        ((acc * int64_t{10}) + al_fx_sub(c, int64_t{48}))
-      );
-    } else {
-      return int64_t{-1};
-    }
-  }
+/// Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+[[nodiscard]] int64_t xae_mac_parse_mg_id(std::string s, int64_t i, int64_t n, int64_t acc) {
+  return xae_mac_mgid_loop(s, i, n, acc);
 }
 
 /// Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.

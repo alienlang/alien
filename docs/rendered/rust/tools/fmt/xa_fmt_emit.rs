@@ -34,7 +34,8 @@ pub fn xaf_count_lead_spaces(s: Val, i: Val, n: Val) -> Val {
     xaf_count_lead_spaces_loop(s, i, n, 0)
 }
 
-/// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+/// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+/// and blank/whitespace-only (including CRLF) lines untouched.
 pub fn xaf_reindent_lines(s: Val, i: Val, n: Val, delta: Val, instr: Val, acc: Val) -> Val {
     if (i >= n) {
         bytes_concat(reverse(acc))
@@ -45,7 +46,8 @@ pub fn xaf_reindent_lines(s: Val, i: Val, n: Val, delta: Val, instr: Val, acc: V
         let line = (&s[i..lend] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let nl_s = (if (nl < 0) { "" } else { "\n" });
         let instr2 = xaf_scan_mode(s, i, lend, instr, None);
-        if (al_truthy(&(xaf_lit_p(instr))) || (line.len() == 0)) {
+        let hws_end = xaf_skip_horiz_ws(s, i, lend);
+        if (al_truthy(&(xaf_lit_p(instr))) || (hws_end >= lend)) {
             xaf_reindent_lines(s, nxt, n, delta, instr2, cons(concat(line, nl_s), acc))
         } else {
             let lsp = xaf_count_lead_spaces(s, i, lend);

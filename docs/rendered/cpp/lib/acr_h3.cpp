@@ -1665,7 +1665,7 @@ struct H3Budget;
   }
 }
 
-/// Parse a three-digit :status value, or -1.
+/// Parse a three-digit :status value in 100..599, or -1.
 // local
 [[nodiscard]] int64_t parse_status(std::string s) {
   if (!(al_len(s) == int64_t{3})) {
@@ -1675,7 +1675,7 @@ struct H3Budget;
     const auto b = al_fx_sub(al_at_c<1>(s), int64_t{48});
     const auto c = al_fx_sub(al_at_c<2>(s), int64_t{48});
     if ((a < int64_t{1}) ||
-      (a > int64_t{9}) ||
+      (a > int64_t{5}) ||
       (b < int64_t{0}) ||
       (b > int64_t{9}) ||
       (c < int64_t{0}) ||

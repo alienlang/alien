@@ -4769,7 +4769,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
           return al_or(
             xal_st_cache_checks(),
             [&]() -> AlVal {
-              return al_or(xal_st_a64_tests(), [&]() -> AlVal { return xal_st_dbg_parity(); });
+              return al_or(
+                xal_st_a64_tests(),
+                [&]() -> AlVal {
+                  return al_or(xal_st_dbg_parity(), [&]() -> AlVal { return xal_st_cgroup_workers(); });
+                }
+              );
             }
           );
         }

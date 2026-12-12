@@ -2,13 +2,60 @@
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
+	default:
+		return alEq(a, b)
+	}
+}
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -101,6 +148,15 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 
 // Unsigned bit field w[lo, lo + n).
 func xclAb(w int64, lo int64, n int64) int64 {
@@ -1121,8 +1177,16 @@ func xclSelftestLoop(cases any, n int64) any {
 	}
 }
 
-// Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
+// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 func xclSelftest() any {
-	return xclSelftestLoop(xclUnitCases(), 0)
+	jtblOk := (alEqual(xcbDigits("1152921504606846975", 0, 0), 1152921504606846975) &&
+		(xcbDigits("1152921504606846976", 0, 0) == nil) &&
+		(xcbDigits("2305843009213693953", 0, 0) == nil) &&
+		alEq(xcbJtblIdxs(alPut(alPut(map[any]any{}, "lmap", alPut(map[any]any{}, 1, 10)), "jtbls", []any{alCons("t", []any{"2305843009213693953"})})), alSym("bad")))
+	if (!alTruthy(jtblOk)) {
+		return alCons(nil, "xcb-digits 61-bit overflow wraparound regression")
+	} else {
+		return xclSelftestLoop(xclUnitCases(), 0)
+	}
 }
 

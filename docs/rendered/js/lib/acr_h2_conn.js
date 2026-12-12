@@ -783,6 +783,8 @@ function acr_h2_conn__finishParsedHeaders(ph, mode, seen) {
     const st = acr_h2_conn__h2parsedheadersStatus(ph);
     if ((st < 100n)) {
       return acr_h2_conn__phFail(ph, "missing or invalid :status");
+    } else if ((st === 101n)) {
+      return acr_h2_conn__phFail(ph, ":status 101 is not allowed in HTTP/2");
     } else if (((acr_h2_conn__h2parsedheadersClen(ph) >= 0n) && ((st < 200n) || (st === 204n)))) {
       return acr_h2_conn__phFail(ph, "content-length forbidden on 1xx/204 response");
     } else {

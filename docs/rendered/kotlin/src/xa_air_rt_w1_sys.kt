@@ -1162,86 +1162,112 @@ private fun xaAirRtW1sHofRoutinesPart04(): Any? {
                             listOf("ns", "i64", listOf("tc-load", "nursery-start")),
                             listOf("ne", "i64", listOf("tc-load", "nursery-end")),
                             listOf("ab", "i64", listOf("tc-load", "arena-base")),
-                            listOf("lo", "i64", listOf("select", listOf("u<=", "ab", "ns"), "ns", "ab")),
-                            listOf("lo1", "i64", listOf("+", "lo", 1L)),
-                            listOf("span", "i64", listOf("select", listOf("u>=", "lo", "ne"), 0L, listOf("-", "ne", "lo")))
+                            listOf("lo", "i64", listOf("select", listOf("u<=", "ab", "ns"), "ns", "ab"))
                         ),
                         listOf(
                             "if",
-                            listOf("u>=", listOf("-", "c0", "lo1"), "span"),
+                            listOf("u>=", "lo", "ne"),
                             listOf("tailcall", "rt_w1s_rev_copy", "lst", listOf(null))
                         ),
-                        listOf("store", "ptr", listOf("i64->ptr", "c0"), 15L, listOf("i64->ptr", 7L)),
                         listOf(
                             "let",
-                            listOf(listOf("d1", "i64", listOf("-", "c1", "lo1"))),
-                            listOf("if", listOf("!=", listOf("and", "d1", 7L), 0L), listOf("ret", "lst")),
                             listOf(
-                                "if",
-                                listOf("u>=", "d1", "span"),
-                                listOf("tailcall", "rt_w1s_rev_copy", listOf("i64->val", "c1"), "lst")
+                                listOf("lo1", "i64", listOf("+", "lo", 1L)),
+                                listOf("span", "i64", listOf("-", "ne", "lo"))
                             ),
                             listOf(
+                                "if",
+                                listOf("u>=", listOf("-", "c0", "lo1"), "span"),
+                                listOf("tailcall", "rt_w1s_rev_copy", "lst", listOf(null))
+                            ),
+                            listOf("store", "ptr", listOf("i64->ptr", "c0"), 15L, listOf("i64->ptr", 7L)),
+                            listOf(
                                 "let",
-                                listOf(listOf("c2", "ptr", listOf("load", "ptr", listOf("i64->ptr", "c1"), 15L))),
-                                listOf("store", "ptr", listOf("i64->ptr", "c1"), 15L, listOf("i64->ptr", "c0")),
+                                listOf(listOf("d1", "i64", listOf("-", "c1", "lo1"))),
+                                listOf("if", listOf("!=", listOf("and", "d1", 7L), 0L), listOf("ret", "lst")),
                                 listOf(
                                     "if",
-                                    listOf("==", listOf("ptr->i64", "c2"), 7L),
-                                    listOf("ret", listOf("i64->val", "c1"))
+                                    listOf("u>=", "d1", "span"),
+                                    listOf("tailcall", "rt_w1s_rev_copy", listOf("i64->val", "c1"), "lst")
                                 ),
                                 listOf(
                                     "let",
-                                    listOf(listOf("cur", "ptr", "c2"), listOf("acc", "ptr", listOf("i64->ptr", "c1"))),
+                                    listOf(listOf("c2", "i64", listOf("val->i64", listOf("load", "val", listOf("i64->ptr", "c1"), 15L)))),
+                                    listOf("store", "ptr", listOf("i64->ptr", "c1"), 15L, listOf("i64->ptr", "c0")),
+                                    listOf("if", listOf("==", "c2", 7L), listOf("ret", listOf("i64->val", "c1"))),
                                     listOf(
-                                        "while",
-                                        listOf("==", 1L, 1L),
+                                        "let",
+                                        listOf(listOf("d2", "i64", listOf("-", "c2", "lo1"))),
+                                        listOf("if", listOf("!=", listOf("and", "d2", 7L), 0L), listOf("ret", listOf("i64->val", "c1"))),
+                                        listOf(
+                                            "if",
+                                            listOf("u>=", "d2", "span"),
+                                            listOf("tailcall", "rt_w1s_rev_copy", listOf("i64->val", "c2"), listOf("i64->val", "c1"))
+                                        ),
                                         listOf(
                                             "let",
-                                            listOf(listOf("da", "i64", listOf("-", listOf("ptr->i64", "cur"), "lo1"))),
+                                            listOf(listOf("c3", "ptr", listOf("load", "ptr", listOf("i64->ptr", "c2"), 15L))),
+                                            listOf("store", "ptr", listOf("i64->ptr", "c2"), 15L, listOf("i64->ptr", "c1")),
                                             listOf(
                                                 "if",
-                                                listOf("!=", listOf("and", "da", 7L), 0L),
-                                                listOf("ret", listOf("i64->val", listOf("ptr->i64", "acc")))
-                                            ),
-                                            listOf(
-                                                "if",
-                                                listOf("u>=", "da", "span"),
-                                                listOf(
-                                                    "tailcall",
-                                                    "rt_w1s_rev_copy",
-                                                    listOf("i64->val", listOf("ptr->i64", "cur")),
-                                                    listOf("i64->val", listOf("ptr->i64", "acc"))
-                                                )
+                                                listOf("==", listOf("ptr->i64", "c3"), 7L),
+                                                listOf("ret", listOf("i64->val", "c2"))
                                             ),
                                             listOf(
                                                 "let",
-                                                listOf(listOf("ca", "ptr", listOf("load", "ptr", "cur", 15L))),
-                                                listOf("store", "ptr", "cur", 15L, "acc"),
+                                                listOf(listOf("cur", "ptr", "c3"), listOf("acc", "ptr", listOf("i64->ptr", "c2"))),
                                                 listOf(
-                                                    "let",
-                                                    listOf(listOf("db", "i64", listOf("-", listOf("ptr->i64", "ca"), "lo1"))),
-                                                    listOf(
-                                                        "if",
-                                                        listOf("!=", listOf("and", "db", 7L), 0L),
-                                                        listOf("ret", listOf("i64->val", listOf("ptr->i64", "cur")))
-                                                    ),
-                                                    listOf(
-                                                        "if",
-                                                        listOf("u>=", "db", "span"),
-                                                        listOf(
-                                                            "tailcall",
-                                                            "rt_w1s_rev_copy",
-                                                            listOf("i64->val", listOf("ptr->i64", "ca")),
-                                                            listOf("i64->val", listOf("ptr->i64", "cur"))
-                                                        )
-                                                    ),
+                                                    "while",
+                                                    listOf("==", 1L, 1L),
                                                     listOf(
                                                         "let",
-                                                        listOf(listOf("cb", "ptr", listOf("load", "ptr", "ca", 15L))),
-                                                        listOf("store", "ptr", "ca", 15L, "cur"),
-                                                        listOf("set!", "acc", "ca"),
-                                                        listOf("set!", "cur", "cb")
+                                                        listOf(listOf("da", "i64", listOf("-", listOf("ptr->i64", "cur"), "lo1"))),
+                                                        listOf(
+                                                            "if",
+                                                            listOf("!=", listOf("and", "da", 7L), 0L),
+                                                            listOf("ret", listOf("i64->val", listOf("ptr->i64", "acc")))
+                                                        ),
+                                                        listOf(
+                                                            "if",
+                                                            listOf("u>=", "da", "span"),
+                                                            listOf(
+                                                                "tailcall",
+                                                                "rt_w1s_rev_copy",
+                                                                listOf("i64->val", listOf("ptr->i64", "cur")),
+                                                                listOf("i64->val", listOf("ptr->i64", "acc"))
+                                                            )
+                                                        ),
+                                                        listOf(
+                                                            "let",
+                                                            listOf(listOf("ca", "ptr", listOf("load", "ptr", "cur", 15L))),
+                                                            listOf("store", "ptr", "cur", 15L, "acc"),
+                                                            listOf(
+                                                                "let",
+                                                                listOf(listOf("db", "i64", listOf("-", listOf("ptr->i64", "ca"), "lo1"))),
+                                                                listOf(
+                                                                    "if",
+                                                                    listOf("!=", listOf("and", "db", 7L), 0L),
+                                                                    listOf("ret", listOf("i64->val", listOf("ptr->i64", "cur")))
+                                                                ),
+                                                                listOf(
+                                                                    "if",
+                                                                    listOf("u>=", "db", "span"),
+                                                                    listOf(
+                                                                        "tailcall",
+                                                                        "rt_w1s_rev_copy",
+                                                                        listOf("i64->val", listOf("ptr->i64", "ca")),
+                                                                        listOf("i64->val", listOf("ptr->i64", "cur"))
+                                                                    )
+                                                                ),
+                                                                listOf(
+                                                                    "let",
+                                                                    listOf(listOf("cb", "ptr", listOf("load", "ptr", "ca", 15L))),
+                                                                    listOf("store", "ptr", "ca", 15L, "cur"),
+                                                                    listOf("set!", "acc", "ca"),
+                                                                    listOf("set!", "cur", "cb")
+                                                                )
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )

@@ -669,6 +669,8 @@ pub mod acr_h2_conn {
             let st = h2parsedheaders_status(ph);
             if (st < 100) {
                 ph_fail(ph, "missing or invalid :status")
+            } else if (st == 101) {
+                ph_fail(ph, ":status 101 is not allowed in HTTP/2")
             } else if ((h2parsedheaders_clen(ph) >= 0) && ((st < 200) || (st == 204))) {
                 ph_fail(ph, "content-length forbidden on 1xx/204 response")
             } else {

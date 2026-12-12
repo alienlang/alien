@@ -1435,8 +1435,8 @@ def xae_mac_reserved_p(hn):
         )
     )
 
-# Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
-def xae_mac_mgid_loop(s, i, n, acc):
+# Parses the numeric expansion id out of a __mg_<id>_... gensym name (bounded 61-bit fixnum), returning -1 if malformed or overflow.
+def xae_mac_mgid_loop(s: str, i: int, n: int, acc: int) -> int:
     if (i >= n):
         return -1
     else:
@@ -1447,7 +1447,11 @@ def xae_mac_mgid_loop(s, i, n, acc):
             else:
                 return -1
         elif ((c >= 48) and (c <= 57)):
-            return xae_mac_mgid_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return -1
+            else:
+                return xae_mac_mgid_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return -1
 
@@ -1829,21 +1833,9 @@ def xae_mac_rw_gs(form, in_qq, depth):
         else:
             return cons(xae_mac_rw_gs(hd, True, depth), xae_mac_rw_gs(tl, True, depth))
 
-# Parses the numeric expansion id from a __mg_<id>_... symbol while scanning macro definitions and inputs.
-def xae_mac_parse_mg_id(s, i, n, acc):
-    if (i >= n):
-        return -1
-    else:
-        c = al_at(s, i)
-        if al_num_eq(c, 95):
-            if (i > 5):
-                return acc
-            else:
-                return -1
-        elif ((c >= 48) and (c <= 57)):
-            return xae_mac_parse_mg_id(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
-        else:
-            return -1
+# Parses the numeric expansion id from a __mg_<id>_... symbol (bounded 61-bit fixnum), returning -1 on overflow.
+def xae_mac_parse_mg_id(s: str, i: int, n: int, acc: int) -> int:
+    return xae_mac_mgid_loop(s, i, n, acc)
 
 # Collects all pre-existing __mg_<id>_... symbol names embedded in a defmacro's own definition body.
 def xae_mac_mg_ids(stk, acc):
