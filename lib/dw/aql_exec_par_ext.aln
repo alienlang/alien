@@ -668,11 +668,55 @@
                         -> (list (pair bool (pair f64 i64)))
     (if (null gs) acc (flatten-q6-grps (cdr gs) (append acc (car gs)))))
 
-  ;; Filtered global scalar aggregation on a base table: runs zero-SelVec Q6 over fixed data blocks (<= 64)
-  ;; at BOTH w<=1 and w>1 for exact T=1 == T=W parity and O(1) RAM!
-  (def dw-par-glob-filt-agg ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (inp p/DwPlan)
+  ;; Run m1m fixed-block partials for one worker batch in order -> list of `Result (sum . cnt)`.
+  (def- run-m1m-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64)))
+                          (ac i64) (bc i64) (acc (list (res/Result (pair f64 i64) s/DwErr))))
+                         -> (list (res/Result (pair f64 i64) s/DwErr))
+    (if (null rgs) (reverse acc)
+      (let ((rg (car rgs)))
+        (run-m1m-blks-seq sc work (cdr rgs) ac bc
+                          (cons (sf/dw-fast-f64-range-m1m-slice sc work (car rg) (cdr rg) ac bc) acc)))))
+
+  ;; Flatten worker m1m partial lists left-to-right.
+  (def- flatten-m1m-grps ((gs (list (list (res/Result (pair f64 i64) s/DwErr))))
+                          (acc (list (res/Result (pair f64 i64) s/DwErr))))
+                         -> (list (res/Result (pair f64 i64) s/DwErr))
+    (if (null gs) acc (flatten-m1m-grps (cdr gs) (append acc (car gs)))))
+
+  ;; Evaluate one fixed data block `rg` for generic filtered global agg -> `Result DwGlobalAcc`.
+  (def- eval-glob-blk ((sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                       (pred p/DwPred) (aggs (pvec p/DwAggSpec)) (rg (pair i64 i64)))
+                      -> (res/Result av/DwGlobalAcc s/DwErr)
+    (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+      ((res/Err e) (res/Err e))
+      ((res/Ok items) (res/Ok (av/dw-vec-global-slice sc tbl items 0 (pvec-len items) aggs)))))
+
+  ;; Streaming serial fold of fixed data blocks for generic filtered global agg at w <= 1 (O(1) live states!).
+  (def- fold-glob-blks-seq ((sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                            (pred p/DwPred) (aggs (pvec p/DwAggSpec)) (rgs (list (pair i64 i64)))
+                            (acc (? av/DwGlobalAcc))) -> (res/Result (? av/DwGlobalAcc) s/DwErr)
+    (if (null rgs) (res/Ok acc)
+      (match (eval-glob-blk sc tbl work pred aggs (car rgs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok g) (fold-glob-blks-seq sc tbl work pred aggs (cdr rgs)
+                                        (if (null acc) g (av/dw-vec-global-merge acc g)))))))
+
+  ;; Bounded-wave parallel fold of fixed data blocks for generic filtered global agg (at most `w` tasks/wave, exact T=1==T=W!).
+  (def- fold-glob-blk-waves ((w i64) (sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                             (pred p/DwPred) (aggs (pvec p/DwAggSpec)) (rgs (list (pair i64 i64)))
+                             (acc (? av/DwGlobalAcc))) -> (res/Result (? av/DwGlobalAcc) s/DwErr) !actors
+    (if (null rgs) (res/Ok acc)
+      (let* ((pr (take-rgs rgs (if (fx<= w 0) 1 w) nil))
+             (wres (pmap (lambda ((rg (pair i64 i64))) (eval-glob-blk sc tbl work pred aggs rg)) (car pr))))
+        (match (fj/dw-fj-fold-glob wres acc)
+          ((res/Err e) (res/Err e))
+          ((res/Ok acc2) (fold-glob-blk-waves w sc tbl work pred aggs (cdr pr) acc2))))))
+
+  ;; Filtered global scalar aggregation on a base table: runs Q6, m1m, and generic global aggs over fixed data blocks (<= 64)
+  ;; at BOTH w<=1 and w>1 for exact T=1 == T=W parity and O(1)/O(w) RAM!
+  (def dw-par-glob-filt-agg ((nw i64) (_cfg s/DwExecConfig) (_tables (map str c/DwTable)) (_inp p/DwPlan)
                              (tbl c/DwTable) (sc s/DwSchema) (sts (pvec c/DwStripe)) (pred p/DwPred)
-                             (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+                             (_gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
            (nw0 (pvec-len work))
            (w (au/dw-clamp-workers nw nw0))
@@ -695,16 +739,16 @@
                                 (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) bc)) (s/DwF64 t) (_ nil)))
                          (sf/dw-fast-match-q6-mul2 sc sts pred ac bc) nil))
                       (_ nil)))
+               (rgs (data-blk-ranges nw0 64))
                (q6-res (if (null q6p) nil
-                         (let* ((rgs (data-blk-ranges nw0 64))
-                                (wres (if (fx<= w 1)
-                                        (run-q6-blks-seq work rgs q6p nil)
-                                        (flatten-q6-grps
-                                          (pmap (lambda ((gr (list (pair i64 i64)))) (run-q6-blks-seq work gr q6p nil))
-                                                (group-rgs-w rgs w (length rgs) nil))
-                                          nil))))
+                         (let ((wres (if (fx<= w 1)
+                                       (run-q6-blks-seq work rgs q6p nil)
+                                       (flatten-q6-grps
+                                         (pmap (lambda ((gr (list (pair i64 i64)))) (run-q6-blks-seq work gr q6p nil))
+                                               (group-rgs-w rgs w (length rgs) nil))
+                                         nil))))
                            (sf/dw-fast-fold-q6-partials wres 0.0 0))))
-               (m1m (if (or (not (null q6-res)) (fx<= w 1)) nil
+               (m1m (if (not (null q6-res)) nil
                       (match fk0
                         ((av/F64MulOneMinus ac bc)
                          (if (and (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ac)) (s/DwF64 t) (_ nil))
@@ -717,27 +761,24 @@
             ((not (null q6-res))
              (res/Ok (list (pvec-push (pvec-empty)
                                       (if (fx= (cdr q6-res) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car q6-res))))))))
-            ((fx<= w 1) (sv/dw-vec-eval-plan cfg tables (p/PlanHashAgg inp gcs aggs)))
             ((not (null m1m))
-             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                    (wres (pmap (lambda ((rg (pair i64 i64)))
-                                  (sf/dw-fast-f64-range-m1m-slice sc work (car rg) (cdr rg) (car m1m) (cdr m1m)))
-                                ranges)))
+             (let ((wres (if (fx<= w 1)
+                           (run-m1m-blks-seq sc work rgs (car m1m) (cdr m1m) nil)
+                           (flatten-m1m-grps
+                             (pmap (lambda ((gr (list (pair i64 i64)))) (run-m1m-blks-seq sc work gr (car m1m) (cdr m1m) nil))
+                                   (group-rgs-w rgs w (length rgs) nil))
+                             nil))))
                (match (au/dw-fold-m1m-results wres 0.0 0)
                  ((res/Err e) (res/Err e))
                  ((res/Ok pr)
                   (res/Ok (list (pvec-push (pvec-empty)
                                            (if (fx= (cdr pr) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car pr)))))))))))
             (t
-             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                    (wres (pmap (lambda ((rg (pair i64 i64)))
-                                  (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok items) (res/Ok (av/dw-vec-global-slice sc tbl items 0 (pvec-len items) aggs)))))
-                                ranges)))
-               (match (fj/dw-fj-fold-glob wres nil)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok mg)
-                  (if (null mg)
-                    (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs))
-                    (av/dw-vec-global-finalize sc mg))))))))))))
+             (match (if (fx<= w 1)
+                      (fold-glob-blks-seq sc tbl work pred aggs rgs nil)
+                      (fold-glob-blk-waves w sc tbl work pred aggs rgs nil))
+               ((res/Err e) (res/Err e))
+               ((res/Ok mg)
+                (if (null mg)
+                  (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs))
+                  (av/dw-vec-global-finalize sc mg)))))))))))
