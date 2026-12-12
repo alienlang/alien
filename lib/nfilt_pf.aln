@@ -5,7 +5,8 @@
   (import kalman_num :as k)
   (import ml.math_pure :as math)
   (export NfiltPfState NfiltPfOptions NfiltPfFrame NfiltPfRun NfiltTransition NfiltLogLike
-    nfilt-pf-options nfilt-pf-init nfilt-pf-gaussian nfilt-pf-step nfilt-pf-run nfilt-pf-quantile)
+    NfiltBatchTransition NfiltBatchLogLike
+    nfilt-pf-options nfilt-pf-init nfilt-pf-gaussian nfilt-pf-step nfilt-pf-run nfilt-pf-run-batch nfilt-pf-quantile)
 
   ;; Local SplitMix64 state kept as two 32-bit fixnum limbs (identical bit sequence to prop/PropRng).
   (struct PfRng (hi i64) (lo i64))
@@ -16,6 +17,10 @@
   (struct NfiltPfOptions (scheme int) (ess-ratio f64) (bandwidth f64))
   (type NfiltTransition (fn (int f64-vec f64-vec) f64-vec))
   (type NfiltLogLike (fn (int f64-vec f64-vec) f64))
+  ;; Chunked flat-bank transition (tick, count, x-flat [count*d], z-flat [count*d]) -> next-flat [count*d].
+  (type NfiltBatchTransition (fn (int i64 f64-vec f64-vec) f64-vec))
+  ;; Chunked flat-bank log-likelihood (tick, count, x-flat [count*d], y) -> log-likes [count].
+  (type NfiltBatchLogLike (fn (int i64 f64-vec f64-vec) f64-vec))
   (type NfiltPfFrame (tuple NfiltPfState NfiltPfState f64-vec f64-vec f64 f64 bool))
   (type NfiltPfRun (tuple NfiltPfState (list f64-vec) f64))
   (type Moments (pair f64-vec f64-vec))
@@ -31,6 +36,7 @@
   (defmacro fix-slot (x) `(let ((v# ,x)) (if (fixnump v#) (narrow v#) 0)))
   ;; Inline zero-call integer range and multiplication-overflow guards.
   (defmacro in-range? (x lo hi) `(let ((v# ,x)) (and (fixnump v#) (fx>= v# ,lo) (fx<= v# ,hi))))
+  ;; Inline zero-call integer multiplication-overflow guard checking a * b <= cap.
   (defmacro fits? (a b cap)
     `(let ((a# ,a) (b# ,b) (c# ,cap))
        (and (fixnump a#) (fixnump b#) (fixnump c#)
@@ -279,8 +285,8 @@
   ;; Extracts the rounded fixnum integer from a 1.5*2^52-shifted double for Cody-Waite range reduction.
   (defmacro shifted-int (s) `(let ((k# (f64->int ,s))) (if (fixnump k#) (fx- k# 6755399441055744) 0)))
 
-  ;; Fused Stage 1+2 of Box-Muller: keeps SplitMix64 state in two unboxed i64 limbs (zero heap boxing) and writes
-  ;; inb[0]=u1, inb[256]=u2, inb[512]=z, inb[768]=invc, inb[1024]=t1, inb[1280]=lo1; final (h, l) at inb[2304..2305].
+  ;; Fused Stage 1+2 of Box-Muller: keeps SplitMix64 state in two unboxed i64 limbs (zero heap boxing), skips
+  ;; writing u1 on the 99.999% fast path, and writes x = 2*pi*u2 directly into inb[256+j] (eliminating simd-cos-x!).
   (def- bm-rng-prep! ((h i64) (l i64) (j i64) (m i64) (inb !f64-vec)) -> !f64-vec
     (if (fx>= j m)
       (f64-vec-set (f64-vec-set inb 2304 (f64 h)) 2305 (f64 l))
@@ -289,39 +295,34 @@
              (z2 (u64+ z1 11400714819323198485))
              (h2 (fix-slot (u64-shr z2 32))) (l2 (fix-slot (u64-and z2 4294967295)))
              (u1 (bits-unif-m (sm-mix60-u64 z1)))
-             (u2 (bits-unif-m (sm-mix60-u64 z2)))
+             (x2 (f64* 6.283185307179586 (bits-unif-m (sm-mix60-u64 z2))))
              (b1 (f64->bits (f64* u1 3.785766995733679e-270))) (b1f (if (fixnump b1) b1 0))
              (tmp (fx- b1f 573646002536316928)) (k (fxshr tmp 52)) (o (fxshl (fxand (fxshr tmp 45) 127) 5))
              (zf (bits->f64 (fx- b1f (fxshl k 52)))) (kd (f64 k))
-             (invc (bytes-f64-at ltab o))
              (t1 (f64+ (f64* kd 0.6931471805598903) (bytes-f64-at ltab (fx+ o 8))))
              (l1v (f64+ (f64* kd 5.497923018708371e-14) (bytes-f64-at ltab (fx+ o 16))))
-             ((i0 !f64-vec) (f64-vec-set (f64-vec-set inb j u1) (fx+ j 256) u2))
-             ((i1 !f64-vec) (f64-vec-set (f64-vec-set i0 (fx+ j 512) zf) (fx+ j 768) invc)))
-        (bm-rng-prep! h2 l2 (fx+ j 1) m (f64-vec-set (f64-vec-set i1 (fx+ j 1024) t1) (fx+ j 1280) l1v)))))
-  ;; Stage 3a: SIMD scale x = 2*pi*u2 into midb[512+j] and kd = round(x*2/pi) into outb[512+j] (#641 2-vec SIMD).
-  (def- simd-cos-x! ((inb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m) midb
-      (simd-cos-x! inb (f64-vec-set midb (fx+ j 512) (f64* 6.283185307179586 (f64-vec-ref inb (fx+ j 256)))) (fx+ j 1) m)))
-  ;; Stage 3b: SIMD kd = round(x * 2/pi) from midb[512+j]=x into outb[512+j] (#641 SIMD, outb != midb).
-  (def- simd-cos-kd! ((midb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
+             ((i0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set inb (fx+ j 256) x2) (fx+ j 512) zf)
+                                         (fx+ j 768) (bytes-f64-at ltab o))))
+        (bm-rng-prep! h2 l2 (fx+ j 1) m (f64-vec-set (f64-vec-set i0 (fx+ j 1024) t1) (fx+ j 1280) l1v)))))
+  ;; Stage 3b: SIMD kd = round(x * 2/pi) from inb[256+j]=x into outb[512+j] (#641 SIMD, outb != inb).
+  (def- simd-cos-kd! ((inb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) outb
-      (let* ((x (f64-vec-ref midb (fx+ j 512)))
+      (let* ((x (f64-vec-ref inb (fx+ j 256)))
              (ks (f64+ (f64* x 0.6366197723675814) 6755399441055744.0)))
-        (simd-cos-kd! midb (f64-vec-set outb (fx+ j 512) (f64- ks 6755399441055744.0)) (fx+ j 1) m))))
+        (simd-cos-kd! inb (f64-vec-set outb (fx+ j 512) (f64- ks 6755399441055744.0)) (fx+ j 1) m))))
   ;; Stage 3c: SIMD Cody-Waite reduced y = (x - kd*pi2_hi) - kd*pi2_lo into midb[j] (#641 SIMD).
-  (def- simd-cos-y! ((outb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
+  (def- simd-cos-y! ((inb &f64-vec) (outb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) midb
-      (let* ((x (f64-vec-ref midb (fx+ j 512))) (kd (f64-vec-ref outb (fx+ j 512)))
+      (let* ((x (f64-vec-ref inb (fx+ j 256))) (kd (f64-vec-ref outb (fx+ j 512)))
              (y (f64- (f64- x (f64* kd 1.5707963267341256)) (f64* kd 6.077100506506192e-11))))
-        (simd-cos-y! outb (f64-vec-set midb j y) (fx+ j 1) m))))
+        (simd-cos-y! inb outb (f64-vec-set midb j y) (fx+ j 1) m))))
   ;; Stage 3d: SIMD Cody-Waite tail dr = (t0 - y) - w0 into midb[256+j] (#641 SIMD).
-  (def- simd-cos-dr! ((outb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
+  (def- simd-cos-dr! ((inb &f64-vec) (outb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) midb
-      (let* ((x (f64-vec-ref midb (fx+ j 512))) (kd (f64-vec-ref outb (fx+ j 512)))
+      (let* ((x (f64-vec-ref inb (fx+ j 256))) (kd (f64-vec-ref outb (fx+ j 512)))
              (t0 (f64- x (f64* kd 1.5707963267341256))) (w0 (f64* kd 6.077100506506192e-11))
              (y (f64-vec-ref midb j)))
-        (simd-cos-dr! outb (f64-vec-set midb (fx+ j 256) (f64- (f64- t0 y) w0)) (fx+ j 1) m))))
+        (simd-cos-dr! inb outb (f64-vec-set midb (fx+ j 256) (f64- (f64- t0 y) w0)) (fx+ j 1) m))))
   ;; Stage 3e: exact branchless quadrant sine weight ws = u*(u^2 - 4)*(-1/3) in inb[1536+j] (#641 mulpd, exact on u in {-2..2}).
   (def- simd-cos-ws! ((outb &f64-vec) (inb !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) inb
@@ -333,24 +334,50 @@
       (let* ((u (f64- (f64-vec-ref outb (fx+ j 512)) 2.0)) (u2 (f64* u u))
              (wc (f64* (f64* (f64- u2 1.0) (f64- 6.0 u2)) 0.16666666666666666)))
         (simd-cos-wc! outb (f64-vec-set inb (fx+ j 1792) wc) (fx+ j 1) m))))
-  ;; Pure read-only 4-way scan checking all m lanes avoid cos edge cases (|y| <= 1e-7*kd or x^2 < 2^-54).
-  ;; Returns m on the 99.999% fast path (zero calls, zero writes), or the first bad lane index.
-  (def- cos-ok-scan ((midb &f64-vec) (outb &f64-vec) (j i64) (m i64)) -> i64
-    (if (fx>= j m) m
-      (let* ((y (f64-vec-ref midb j)) (x (f64-vec-ref midb (fx+ j 512)))
-             (tt (f64* (f64-vec-ref outb (fx+ j 512)) 1.0e-7)))
-        (if (and (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0) (not (f64< (f64* x x) 5.551115123125783e-17)))
-          (cos-ok-scan midb outb (fx+ j 1) m)
-          j))))
-  ;; Cold fallback patching only the rare lane(s) flagged by cos-ok-scan with exact scalar math/log + math/cos.
-  (def- bm-edge-patch! ((inb &f64-vec) (midb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m) outb
-      (let* ((x (f64-vec-ref midb (fx+ j 512))) (y (f64-vec-ref midb j))
-             (tt (f64* (f64-vec-ref outb (fx+ j 512)) 1.0e-7)))
-        (if (and (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0) (not (f64< (f64* x x) 5.551115123125783e-17)))
-          (bm-edge-patch! inb midb outb (fx+ j 1) m)
-          (let ((z (f64* (f64sqrt (f64* -2.0 (math/log (f64-vec-ref inb j)))) (math/cos x))))
-            (bm-edge-patch! inb midb (f64-vec-set outb j z) (fx+ j 1) m))))))
+  ;; Exact single-lane cos edge-case predicate for rare candidates where |y| <= 4e-7 or x <= 1e-8.
+  (def- cos-lane-ok? ((inb &f64-vec) (midb &f64-vec) (outb &f64-vec) (j i64)) -> bool
+    (let* ((y (f64-vec-ref midb j)) (x (f64-vec-ref inb (fx+ j 256)))
+           (tt (f64* (f64-vec-ref outb (fx+ j 512)) 1.0e-7)))
+      (and (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0) (not (f64< (f64* x x) 5.551115123125783e-17)))))
+  ;; 4x-unrolled read-only scan checking all m lanes avoid cos edge cases; since x in (0, 2*pi] implies kd <= 4
+  ;; and tt <= 4e-7, y^2 > 1.6e-13 and x > 1e-8 certifies safety without loading kd from outb[j+512].
+  (def- cos-ok-scan ((inb &f64-vec) (midb &f64-vec) (outb &f64-vec) (j i64) (m i64)) -> i64
+    (cond
+      ((fx>= j m) m)
+      ((fx<= (fx+ j 4) m)
+       (let ((y0 (f64-vec-ref midb j))
+             (y1 (f64-vec-ref midb (fx+ j 1)))
+             (y2 (f64-vec-ref midb (fx+ j 2)))
+             (y3 (f64-vec-ref midb (fx+ j 3)))
+             (x0 (f64-vec-ref inb (fx+ j 256)))
+             (x1 (f64-vec-ref inb (fx+ j 257)))
+             (x2 (f64-vec-ref inb (fx+ j 258)))
+             (x3 (f64-vec-ref inb (fx+ j 259))))
+         (cond
+           ((and (f64> (f64* y0 y0) 1.6e-13) (f64> x0 1.0e-8)
+                 (f64> (f64* y1 y1) 1.6e-13) (f64> x1 1.0e-8)
+                 (f64> (f64* y2 y2) 1.6e-13) (f64> x2 1.0e-8)
+                 (f64> (f64* y3 y3) 1.6e-13) (f64> x3 1.0e-8))
+            (cos-ok-scan inb midb outb (fx+ j 4) m))
+           ((not (cos-lane-ok? inb midb outb j)) j)
+           ((not (cos-lane-ok? inb midb outb (fx+ j 1))) (fx+ j 1))
+           ((not (cos-lane-ok? inb midb outb (fx+ j 2))) (fx+ j 2))
+           ((not (cos-lane-ok? inb midb outb (fx+ j 3))) (fx+ j 3))
+           (t (cos-ok-scan inb midb outb (fx+ j 4) m)))))
+      ((cos-lane-ok? inb midb outb j) (cos-ok-scan inb midb outb (fx+ j 1) m))
+      (t j)))
+  ;; Cold fallback patching only the rare lane(s) flagged by cos-ok-scan, recomputing exact u1 from chunk start (h0, l0).
+  (def- bm-edge-patch! ((h0 i64) (l0 i64) (inb &f64-vec) (midb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (cond
+      ((fx>= j m) outb)
+      ((cos-lane-ok? inb midb outb j)
+       (bm-edge-patch! h0 l0 inb midb outb (fx+ j 1) m))
+      (t
+       (let* ((z1 (u64+ (hl-u64 h0 l0) (u64* (u64 (fx+ (fxshl j 1) 1)) 11400714819323198485)))
+              (u1 (bits-unif-m (sm-mix60-u64 z1)))
+              (x (f64-vec-ref inb (fx+ j 256)))
+              (z (f64* (f64sqrt (f64* -2.0 (math/log u1))) (math/cos x))))
+         (bm-edge-patch! h0 l0 inb midb (f64-vec-set outb j z) (fx+ j 1) m)))))
 
   ;; SIMD log stage 1a: midb[j] = rhi from inb[512+j]=z, inb[768+j]=invc (#641 1-store SIMD, midb != inb).
   (def- simd-log-rhi! ((inb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
@@ -908,15 +935,14 @@
                       ((mid1 !f64-vec) (simd-log-rlo! inb1 (simd-log-rhi! inb1 midb 0 nd) 0 nd))
                       ((out1 !f64-vec) (simd-log-lo! inb1 mid1 (simd-log-hi0! inb1 mid1 (simd-log-p! mid1 outb 0 nd) 0 nd) 0 nd))
                       ((inb2 !f64-vec) (simd-bm-rad! out1 inb1 0 nd))
-                      ((mid2 !f64-vec) (simd-cos-x! inb2 mid1 0 nd))
-                      ((out2 !f64-vec) (simd-cos-kd! mid2 out1 0 nd))
-                      ((mid3 !f64-vec) (simd-cos-dr! out2 (simd-cos-y! out2 mid2 0 nd) 0 nd))
+                      ((out2 !f64-vec) (simd-cos-kd! inb2 out1 0 nd))
+                      ((mid3 !f64-vec) (simd-cos-dr! inb2 out2 (simd-cos-y! inb2 out2 mid1 0 nd) 0 nd))
                       ((inb3 !f64-vec) (simd-cos-wc! out2 (simd-cos-ws! out2 inb2 0 nd) 0 nd))
                       ((out3 !f64-vec) (simd-sin-p! mid3 out2 0 nd))
                       ((inb4 !f64-vec) (simd-sin-f! mid3 out3 inb3 0 nd))
                       ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 (simd-cos-q! mid3 out3 0 nd) 0 nd))
-                      (bad0 (cos-ok-scan mid3 out5 0 nd))
-                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! inb4 mid3 out5 bad0 nd) out5))
+                      (bad0 (cos-ok-scan inb4 mid3 out5 0 nd))
+                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! h l inb4 mid3 out5 bad0 nd) out5))
                       (end-i (fx+ i0 nc)) (n2 (fxshl n 1))
                       ((xs2b (!vec f64-vec)) (evolve-chunk-x! f d xs xs2 out6 tick i0 end-i 0))
                       ((lanesb !f64-vec) (evolve-chunk-obs! observe xs2b lws lanes y tick i0 end-i n2 f0))
@@ -937,7 +963,6 @@
            (let* ((s (sums-rev ws (fx- n 1) 0.0 0.0 0.0 0.0)) (z (car s)) (raw-ess (f64/ (f64* z z) (cdr s)))
                   (ess (cond ((f64> raw-ess (f64 n)) (f64 n)) ((f64< raw-ess 1.0) 1.0) (t raw-ess)))
                   (c (math/log z)) (incr (f64+ f0 (f64+ f1 c)))
-                  ((lws2b !f64-vec) (norm-lws! lanes f0 f1 c 0 n lws2))
                   ((wsn !f64-vec) (if (and (fin? z) (f64> z 0.0)) (div-ws! ws z 0 n) ws))
                   (mo (moments-flat xs2 wsn n d)) (next-sum (f64+ sum incr)))
              (cond
@@ -950,13 +975,14 @@
                                 (f64-vec-make (fx+ (fx+ 3 d) (fx* d d)) 0.0)))
                          (ntrace (cons row trace)) (nyi (fx+ yi m)))
                     (if (not do-res)
-                      (flat-run-step rc 0 xs2 lws2b xs lws lanes wsn pidx pw inb midb outb
-                        nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace nil)
+                      (let (((lws2b !f64-vec) (norm-lws! lanes f0 f1 c 0 n lws2)))
+                        (flat-run-step rc 0 xs2 lws2b xs lws lanes wsn pidx pw inb midb outb
+                          nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace nil))
                       (let ((chol-l (if (f64= bw 0.0) (f64-vec-make 0 0.0) (k/chol (cdr mo) d nil))))
                         (if (and (f64> bw 0.0) (not (k/chol-ok? chol-l)))
                           (r/Err "nfilt-pf: invalid regularization covariance")
                           (let (((cfg ResampleData) (vec method (f64sqrt (f64- 1.0 (f64* bw bw))) bw (car mo) chol-l (cdr mo))))
-                            (flat-run-step rc 4 xs lws xs2 lws2b lanes wsn pidx pw inb midb outb
+                            (flat-run-step rc 4 xs lws xs2 lws2 lanes wsn pidx pw inb midb outb
                               nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace cfg)))))))))))
         ((4)
          (let* (((pidx1 !i64-vec) (compact-idx! ws 0 n 0 pidx))
@@ -1011,6 +1037,255 @@
                        ys order cnt d (fix-slot (nfiltpfstate-tick p)) (fix-slot (nfiltpfstate-hi p))
                        (fix-slot (nfiltpfstate-lo p)) f ll options)
                      (run-core p ys 0 order f ll options 0.0 nil))
+                   (r/Err "nfilt-pf: invalid or excessive observation series")))
+               (r/Err "nfilt-pf: invalid observation shape")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Contiguous Flat-Bank Batch Particle Filter Engine (nfilt-pf-run-batch)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable run-wide configuration for the contiguous flat-bank batch particle filter loop.
+  (struct BatchCfg (ys f64-vec) (m i64) (n i64) (d i64) (lw-u f64)
+                   (f NfiltBatchTransition) (observe NfiltBatchLogLike) (o NfiltPfOptions))
+  ;; Copies m consecutive lanes from src[src-off..src-off+m-1] into dst[dst-off..dst-off+m-1].
+  (def- copy-span! ((src &f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) dst
+      (copy-span! src src-off (f64-vec-set dst (fx+ dst-off j) (f64-vec-ref src (fx+ src-off j))) dst-off (fx+ j 1) m)))
+  ;; Unpacks (list Particle) into contiguous flat coordinates xf[0..n*d-1] and lws[0..n-1].
+  (def- unpack-flat! ((bank (list Particle)) (i i64) (d i64) (xf !f64-vec) (lws !f64-vec)
+                      (rc BatchCfg) (tick i64) (h i64) (l i64)) -> (r/Result NfiltPfRun str)
+    (if (null bank)
+      (let ((n (batchcfg-n rc)))
+        (batch-run-step rc 0 xf lws (f64-vec-make (fx* n d) 0.0) (f64-vec-make n 0.0)
+          (f64-vec-make (fx+ (fx* 2 n) 2) 0.0) (f64-vec-make n 0.0) (i64-vec-make (fx+ n 1) 0)
+          (f64-vec-make (fx+ n 2) 0.0) (f64-vec-make 2308 0.0) (f64-vec-make 768 0.0) (f64-vec-make 768 0.0)
+          0 tick h l 0 0 0 0.0 0.0 0.0 0.0 (f64-vec-make 0 0.0) 0.0 nil nil))
+      (unpack-flat! (cdr bank) (fx+ i 1) d (copy-span! (car (car bank)) 0 xf (fx* i d) 0 d)
+        (f64-vec-set lws i (cdr (car bank))) rc tick h l)))
+  ;; Packs contiguous flat coordinates xf[0..n*d-1] and lws[0..n-1] back into (list Particle).
+  (def- pack-flat ((xf &f64-vec) (lws &f64-vec) (i i64) (d i64) (out (list Particle))) -> (list Particle)
+    (if (fx< i 0) out
+      (pack-flat xf lws (fx- i 1) d (cons (cons (sub! xf (fx* i d) 0 (f64-vec-make d 0.0)) (f64-vec-ref lws i)) out))))
+  ;; Records chunk log-likelihoods ells[0..nc-1] into lanes[2*(i0+k)..2*(i0+k)+1], returning metadata in lanes[2n..2n+1].
+  (def- record-ells! ((ells &f64-vec) (lws &f64-vec) (lanes !f64-vec) (i0 i64) (k i64) (nc i64) (n2 i64) (peak f64)) -> !f64-vec
+    (if (fx>= k nc) (f64-vec-set (f64-vec-set lanes n2 peak) (fx+ n2 1) 0.0)
+      (let* ((idx (fx+ i0 k)) (ell (f64-vec-ref ells k)) (lw (f64-vec-ref lws idx)))
+        (if (logmass? ell)
+          (let ((li (fxshl idx 1)))
+            (record-ells! ells lws (f64-vec-set (f64-vec-set lanes li lw) (fx+ li 1) ell)
+              i0 (fx+ k 1) nc n2 (if (and (fin? lw) (f64> ell peak)) ell peak)))
+          (f64-vec-set lanes (fx+ n2 1) 2.0)))))
+  ;; Unboxed 4-register weighted mean over contiguous flat bank xf[0..4n-1] (zero pointer chasing).
+  (def- means-d4-contig ((xf &f64-vec) (ws &f64-vec) (i i64) (n i64)
+                         (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> f64-vec
+    (if (fx>= i n)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 m0) 1 m1) 2 m2) 3 m3)
+      (let ((w (f64-vec-ref ws i)) (b (fxshl i 2)))
+        (means-d4-contig xf ws (fx+ i 1) n
+          (f64+ m0 (f64* w (f64-vec-ref xf b))) (f64+ m1 (f64* w (f64-vec-ref xf (fx+ b 1))))
+          (f64+ m2 (f64* w (f64-vec-ref xf (fx+ b 2)))) (f64+ m3 (f64* w (f64-vec-ref xf (fx+ b 3))))))))
+  ;; 10-register zero-write 4x4 weighted covariance over contiguous flat bank xf[0..4n-1].
+  (def- cov-d4-contig ((xf &f64-vec) (ws &f64-vec) (m &f64-vec) (i i64) (n i64)
+                       (p00 f64) (p10 f64) (p11 f64) (p20 f64) (p21 f64)
+                       (p22 f64) (p30 f64) (p31 f64) (p32 f64) (p33 f64)) -> f64-vec
+    (if (fx>= i n)
+      (let* (((p0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0)
+                               0 p00) 1 p10) 2 p20) 3 p30))
+             ((p1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p0
+                               4 p10) 5 p11) 6 p21) 7 p31))
+             ((p2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p1
+                               8 p20) 9 p21) 10 p22) 11 p32)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p2 12 p30) 13 p31) 14 p32) 15 p33))
+      (let ((w (f64-vec-ref ws i)))
+        (if (f64= w 0.0)
+          (cov-d4-contig xf ws m (fx+ i 1) n p00 p10 p11 p20 p21 p22 p30 p31 p32 p33)
+          (let* ((b (fxshl i 2))
+                 (c0 (f64- (f64-vec-ref xf b) (f64-vec-ref m 0)))
+                 (c1 (f64- (f64-vec-ref xf (fx+ b 1)) (f64-vec-ref m 1)))
+                 (c2 (f64- (f64-vec-ref xf (fx+ b 2)) (f64-vec-ref m 2)))
+                 (c3 (f64- (f64-vec-ref xf (fx+ b 3)) (f64-vec-ref m 3)))
+                 (w0 (f64* w c0)) (w1 (f64* w c1)) (w2 (f64* w c2)) (w3 (f64* w c3)))
+            (cov-d4-contig xf ws m (fx+ i 1) n
+              (f64+ p00 (f64* w0 c0))
+              (f64+ p10 (f64* w1 c0)) (f64+ p11 (f64* w1 c1))
+              (f64+ p20 (f64* w2 c0)) (f64+ p21 (f64* w2 c1)) (f64+ p22 (f64* w2 c2))
+              (f64+ p30 (f64* w3 c0)) (f64+ p31 (f64* w3 c1)) (f64+ p32 (f64* w3 c2)) (f64+ p33 (f64* w3 c3))))))))
+  ;; General weighted mean over contiguous flat bank xf[0..n*d-1] for arbitrary d.
+  (def- means-contig! ((xf &f64-vec) (ws &f64-vec) (i i64) (n i64) (d i64) (m !f64-vec)) -> f64-vec
+    (if (fx>= i n) m
+      (means-contig! xf ws (fx+ i 1) n d (mean-add! m (sub! xf (fx* i d) 0 (f64-vec-make d 0.0)) (f64-vec-ref ws i) 0))))
+  ;; General weighted covariance over contiguous flat bank xf[0..n*d-1] for arbitrary d.
+  (def- cov-contig! ((xf &f64-vec) (ws &f64-vec) (i i64) (n i64) (d i64) (m f64-vec) (p !f64-vec)) -> f64-vec
+    (if (fx>= i n) p
+      (let ((w (f64-vec-ref ws i)))
+        (if (f64= w 0.0) (cov-contig! xf ws (fx+ i 1) n d m p)
+          (cov-contig! xf ws (fx+ i 1) n d m (cov-add! p (sub! xf (fx* i d) 0 (f64-vec-make d 0.0)) m w 0 0 d))))))
+  ;; Computes normalized posterior moments over contiguous flat bank xf[0..n*d-1], specializing d == 4.
+  (def- moments-contig ((xf &f64-vec) (ws &f64-vec) (n i64) (d i64)) -> Moments
+    (if (fx= d 4)
+      (let ((m (means-d4-contig xf ws 0 n 0.0 0.0 0.0 0.0)))
+        (cons m (cov-d4-contig xf ws m 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+      (let ((m (means-contig! xf ws 0 n d (f64-vec-make d 0.0))))
+        (cons m (cov-contig! xf ws 0 n d m (f64-vec-make (fx* d d) 0.0))))))
+  ;; Systematic zero-bandwidth resampling over contiguous flat bank xf2[0..n*d-1] -> xf[0..n*d-1].
+  (def- resample-sys0-contig! ((xf2 &f64-vec) (pidx &i64-vec) (pw &f64-vec) (xf !f64-vec) (d i64)
+                               (i i64) (n i64) (k i64) (cnt i64) (mass f64) (off f64) (edge f64) (corr f64)) -> !f64-vec
+    (if (fx>= i n) xf
+      (let ((u (f64* mass (f64/ (f64+ (f64 i) off) (f64 n)))))
+        (if (or (fx>= (fx+ k 1) cnt) (f64< u edge))
+          (let* ((src (fx* (i64-vec-ref pidx k) d)) (dst (fx* i d))
+                 ((xf1 !f64-vec)
+                  (if (fx= d 4)
+                    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set xf dst (f64-vec-ref xf2 src))
+                                   (fx+ dst 1) (f64-vec-ref xf2 (fx+ src 1)))
+                                   (fx+ dst 2) (f64-vec-ref xf2 (fx+ src 2)))
+                                   (fx+ dst 3) (f64-vec-ref xf2 (fx+ src 3)))
+                    (copy-span! xf2 src xf dst 0 d))))
+            (resample-sys0-contig! xf2 pidx pw xf1 d (fx+ i 1) n k cnt mass off edge corr))
+          (let* ((k1 (fx+ k 1)) (inc (f64- (f64-vec-ref pw k1) corr)) (next (f64+ edge inc)))
+            (resample-sys0-contig! xf2 pidx pw xf d i n k1 cnt mass off next (f64- (f64- next edge) inc)))))))
+  ;; Strictly self-tail-recursive flat-bank batch particle filter loop (O(1) Wasm32 stack, zero per-particle alloc).
+  ;; Phases: 0=step-init, 1=evolve-chunk, 3=exp+summarize, 4=compact-pos+resample, 6=resample-gen.
+  (def- batch-run-step ((rc BatchCfg) (phase i64) (xf !f64-vec) (lws !f64-vec) (xf2 !f64-vec) (lws2 !f64-vec)
+                        (lanes !f64-vec) (ws !f64-vec) (pidx !i64-vec) (pw !f64-vec)
+                        (inb !f64-vec) (midb !f64-vec) (outb !f64-vec)
+                        (yi i64) (tick i64) (h i64) (l i64) (i0 i64) (k0 i64) (cnt i64)
+                        (f0 f64) (f1 f64) (f2 f64) (f3 f64) (y f64-vec) (sum f64) (trace (list f64-vec))
+                        (aux (? ResampleData))) -> (r/Result NfiltPfRun str)
+    (let ((ys (batchcfg-ys rc)) (m (batchcfg-m rc)) (n (batchcfg-n rc)) (d (batchcfg-d rc))
+          (f (batchcfg-f rc)) (observe (batchcfg-observe rc)) (o (batchcfg-o rc)))
+      (case phase
+        ((0)
+         (if (fx= yi (len ys))
+           (let* ((st (make-NfiltPfState d n tick h l (pack-flat xf lws (fx- n 1) d nil)))
+                  ((v NfiltPfRun) (vec st (reverse trace) sum)))
+             (r/Ok v))
+           (batch-run-step rc 1 xf lws xf2 lws2 lanes ws pidx pw inb midb outb
+             yi (fx+ tick 1) h l 0 0 0 (neg-inf) 0.0 0.0 0.0 (sub! ys yi 0 (f64-vec-make m 0.0)) sum trace nil)))
+        ((1)
+         (if (fx>= i0 n)
+           (if (fin? f0)
+             (let ((rp (proposal-peak lanes (fx- n 1) f0 (neg-inf))))
+               (batch-run-step rc 3 xf lws xf2 lws2 lanes ws pidx pw inb midb outb
+                 yi tick h l 0 0 0 f0 rp 0.0 0.0 y sum trace nil))
+             (r/Err "nfilt-pf: all particles have zero mass"))
+           (let* ((maxp (fx/ 256 d)) (left (fx- n i0)) (nc (if (fx<= left maxp) left maxp)) (nd (fx* nc d))
+                  ((inb1 !f64-vec) (bm-rng-prep! h l 0 nd inb))
+                  (h2 (fix-slot (f64->int (f64-vec-ref inb1 2304)))) (l2 (fix-slot (f64->int (f64-vec-ref inb1 2305))))
+                  ((mid1 !f64-vec) (simd-log-rlo! inb1 (simd-log-rhi! inb1 midb 0 nd) 0 nd))
+                  ((out1 !f64-vec) (simd-log-lo! inb1 mid1 (simd-log-hi0! inb1 mid1 (simd-log-p! mid1 outb 0 nd) 0 nd) 0 nd))
+                  ((inb2 !f64-vec) (simd-bm-rad! out1 inb1 0 nd))
+                  ((out2 !f64-vec) (simd-cos-kd! inb2 out1 0 nd))
+                  ((mid3 !f64-vec) (simd-cos-dr! inb2 out2 (simd-cos-y! inb2 out2 mid1 0 nd) 0 nd))
+                  ((inb3 !f64-vec) (simd-cos-wc! out2 (simd-cos-ws! out2 inb2 0 nd) 0 nd))
+                  ((out3 !f64-vec) (simd-sin-p! mid3 out2 0 nd))
+                  ((inb4 !f64-vec) (simd-sin-f! mid3 out3 inb3 0 nd))
+                  ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 (simd-cos-q! mid3 out3 0 nd) 0 nd))
+                  (bad0 (cos-ok-scan inb4 mid3 out5 0 nd))
+                  ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! h l inb4 mid3 out5 bad0 nd) out5))
+                  (xch (sub! xf (fx* i0 d) 0 (f64-vec-make nd 0.0)))
+                  (zch (sub! out6 0 0 (f64-vec-make nd 0.0)))
+                  (nx (funcall f tick nc xch zch)))
+             (if (not (and (fx= (len nx) nd) (fin-vec? nx)))
+               (r/Err "nfilt-pf: invalid transition output")
+               (let ((ells (funcall observe tick nc nx y)))
+                 (if (not (fx= (len ells) nc))
+                   (r/Err "nfilt-pf: invalid observation log likelihood")
+                   (let* (((xf2b !f64-vec) (copy-span! nx 0 xf2 (fx* i0 d) 0 nd))
+                          (n2 (fxshl n 1))
+                          ((lanesb !f64-vec) (record-ells! ells lws lanes i0 0 nc n2 f0))
+                          (peak2 (f64-vec-ref lanesb n2))
+                          (errc (f64-vec-ref lanesb (fx+ n2 1))))
+                     (if (f64= errc 2.0)
+                       (r/Err "nfilt-pf: invalid observation log likelihood")
+                       (batch-run-step rc 1 xf lws xf2b lws2 lanesb ws pidx pw inb4 mid3 out6
+                         yi tick h2 l2 (fx+ i0 nc) 0 0 peak2 0.0 0.0 0.0 y sum trace nil)))))))))
+        ((3)
+         (if (fx< i0 n)
+           (let* ((left (fx- n i0)) (ch (if (fx>= left 256) 256 left))
+                  ((inb1 !f64-vec) (exp-prep-lanes! lanes i0 f0 f1 0 ch inb))
+                  ((ws1 !f64-vec) (simd-exp-poly! inb1 ws i0 0 ch)))
+             (batch-run-step rc 3 xf lws xf2 lws2 lanes ws1 pidx pw inb1 midb outb
+               yi tick h l (fx+ i0 ch) 0 0 f0 f1 0.0 0.0 y sum trace nil))
+           (let* ((s (sums-rev ws (fx- n 1) 0.0 0.0 0.0 0.0)) (z (car s)) (raw-ess (f64/ (f64* z z) (cdr s)))
+                  (ess (cond ((f64> raw-ess (f64 n)) (f64 n)) ((f64< raw-ess 1.0) 1.0) (t raw-ess)))
+                  (c (math/log z)) (incr (f64+ f0 (f64+ f1 c)))
+                  ((wsn !f64-vec) (if (and (fin? z) (f64> z 0.0)) (div-ws! ws z 0 n) ws))
+                  (mo (moments-contig xf2 wsn n d)) (next-sum (f64+ sum incr)))
+             (cond
+               ((not (and (fin? incr) (fin? ess) (fin-vec? (car mo)) (fin-vec? (cdr mo))))
+                (r/Err "nfilt-pf: nonfinite evidence or posterior moments"))
+               ((not (fin? next-sum)) (r/Err "nfilt-pf: accumulated log evidence overflow"))
+               (t (let* ((bw (nfiltpfoptions-bandwidth o)) (method (fix-slot (nfiltpfoptions-scheme o)))
+                         (do-res (f64< ess (f64* (nfiltpfoptions-ess-ratio o) (f64 n))))
+                         (row (diag-row-flat! ess incr do-res (car mo) (cdr mo) d 0 (fx+ (fx+ 3 d) (fx* d d))
+                                (f64-vec-make (fx+ (fx+ 3 d) (fx* d d)) 0.0)))
+                         (ntrace (cons row trace)) (nyi (fx+ yi m)))
+                    (if (not do-res)
+                      (let (((lws2b !f64-vec) (norm-lws! lanes f0 f1 c 0 n lws2)))
+                        (batch-run-step rc 0 xf2 lws2b xf lws lanes wsn pidx pw inb midb outb
+                          nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace nil))
+                      (let ((chol-l (if (f64= bw 0.0) (f64-vec-make 0 0.0) (k/chol (cdr mo) d nil))))
+                        (if (and (f64> bw 0.0) (not (k/chol-ok? chol-l)))
+                          (r/Err "nfilt-pf: invalid regularization covariance")
+                          (let (((cfg ResampleData) (vec method (f64sqrt (f64- 1.0 (f64* bw bw))) bw (car mo) chol-l (cdr mo))))
+                            (batch-run-step rc 4 xf lws xf2 lws2 lanes wsn pidx pw inb midb outb
+                              nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace cfg)))))))))))
+        ((4)
+         (let* (((pidx1 !i64-vec) (compact-idx! ws 0 n 0 pidx))
+                (cnt1 (i64-vec-ref pidx1 n)))
+           (if (fx= cnt1 0) (r/Err "nfilt-pf: no positive-weight ancestors")
+             (let* (((pw1 !f64-vec) (compact-pw! ws pidx1 0 cnt1 n pw 0.0 0.0))
+                    (mass1 (f64-vec-ref pw1 n))
+                    (cfg (if (null aux) (error "nfilt-pf: missing resample cfg") aux))
+                    (method (at cfg 0)) (bw (at cfg 2)) (edge0 (f64-vec-ref pw1 0))
+                    (s0 (make-pfrng h l)) (s1 (if (fx= method 0) (rng-next s0) s0)))
+               (if (and (fx= method 0) (f64= bw 0.0))
+                 (let* (((xf1 !f64-vec) (resample-sys0-contig! xf2 pidx1 pw1 xf d 0 n 0 cnt1 mass1 (unit s0) edge0 0.0))
+                        ((lws1 !f64-vec) (fill-lws! lws 0 n (batchcfg-lw-u rc))))
+                   (batch-run-step rc 0 xf1 lws1 xf2 lws2 lanes ws pidx1 pw1 inb midb outb
+                     yi tick (pfrng-hi s1) (pfrng-lo s1) 0 0 0 0.0 0.0 0.0 0.0 y sum trace nil))
+                 (batch-run-step rc 6 xf lws xf2 lws2 lanes ws pidx1 pw1 inb midb outb
+                   yi tick (pfrng-hi s1) (pfrng-lo s1) 0 0 cnt1 mass1 (unit s0) edge0 0.0 y sum trace cfg))))))
+        (else
+         (if (fx>= i0 n)
+           (batch-run-step rc 0 xf lws xf2 lws2 lanes ws pidx pw inb midb outb
+             yi tick h l 0 0 0 0.0 0.0 0.0 0.0 y sum trace nil)
+           (let* ((cfg (if (null aux) (error "nfilt-pf: missing resample cfg") aux))
+                  (s (make-pfrng h l)) (systematic (fx= (at cfg 0) 0)) (s1 (if systematic s (rng-next s)))
+                  (u (f64* f0 (f64/ (f64+ (f64 i0) (if systematic f1 (unit s))) (f64 n))))
+                  (cur (advance-cdf pw k0 cnt f2 f3 u)) (k1 (at cur 0))
+                  (v (perturb (sub! xf2 (fx* (i64-vec-ref pidx k1) d) 0 (f64-vec-make d 0.0)) cfg s1)) (s2 (cdr v)))
+             (if (fin-vec? (car v))
+               (batch-run-step rc 6 (copy-span! (car v) 0 xf (fx* i0 d) 0 d)
+                 (f64-vec-set lws i0 (batchcfg-lw-u rc)) xf2 lws2 lanes ws pidx pw inb midb outb
+                 yi tick (pfrng-hi s2) (pfrng-lo s2) (fx+ i0 1) k1 cnt f0 f1 (at cur 1) (at cur 2) y sum trace cfg)
+               (r/Err "nfilt-pf: nonfinite regularized draw"))))))))
+
+  ;; Contiguous flat-bank batch particle filter (bit-identical to nfilt-pf-run, zero per-particle heap allocation).
+  ;; Invokes transition f(tick, count, x-flat, z-flat) -> next-flat and likelihood ll(tick, count, next-flat, y) -> ells
+  ;; on chunks of up to floor(256 / d) particles.
+  (def (nfilt-pf-run-batch a z o) ((raw a) (ys f64-vec) (order int) (f NfiltBatchTransition) (ll NfiltBatchLogLike)
+                                   (opts o) (limits z)) -> (r/Result NfiltPfRun str)
+    (match (g/nfilt-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b0)
+       (match (particle-view raw b0)
+         ((r/Err e) (r/Err e))
+         ((r/Ok p)
+          (match (options-view opts)
+            ((r/Err e) (r/Err e))
+            ((r/Ok options)
+             (if (and (fixnump order) (in-range? order 1 (at b0 1)) (fx<= (len ys) (at b0 0))
+                   (fx= (fxmod (len ys) order) 0))
+               (let* ((steps (fx/ (len ys) order)) (d (fix-slot (nfiltpfstate-dim p)))
+                      (cnt (fix-slot (nfiltpfstate-count p))) (width (fx+ (fx+ 3 d) (fx* d d))))
+                 (if (and (fx<= steps (fx- (at b0 2) (fix-slot (nfiltpfstate-tick p))))
+                       (fx<= width (at b0 0)) (fits? steps width (at b0 0)) (fin-vec? ys)
+                       (fx<= d 64) (fits? cnt 8 (at b0 0)) (fx<= 4096 (at b0 0)))
+                   (let ((rc (make-BatchCfg ys order cnt d (uniform-log cnt) f ll options)))
+                     (unpack-flat! (nfiltpfstate-bank p) 0 d (f64-vec-make (fx* cnt d) 0.0) (f64-vec-make cnt 0.0)
+                       rc (fix-slot (nfiltpfstate-tick p)) (fix-slot (nfiltpfstate-hi p)) (fix-slot (nfiltpfstate-lo p))))
                    (r/Err "nfilt-pf: invalid or excessive observation series")))
                (r/Err "nfilt-pf: invalid observation shape")))))))))
 
