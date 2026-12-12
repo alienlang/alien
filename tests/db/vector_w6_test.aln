@@ -339,6 +339,27 @@
          (chk "shard pool ties == sequential" (equal (i64-vec->list ra) (i64-vec->list r3)))
          (chk "shard pool ties stable across runs" (and (equal (i64-vec->list rb) (i64-vec->list ra)) (equal (i64-vec->list rc) (i64-vec->list ra)))))))
 
+;; Large-batch BQ1/PQ8 search regression: verifies O(1) self-tail-recursive batch loops (safe on Wasm32 without tail calls).
+(def- test-large-batch-o1-stack () -> bool
+  (let* ((q0 (f32-vec-from-list (list 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (data (vec q0
+                    (f32-vec-from-list (list 2.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                    (f32-vec-from-list (list 3.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                    (f32-vec-from-list (list 4.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+         (ids (i64-vec-from-list (list 10 20 30 40)))
+         (bq (vq/bq1-build (vec/VecDistL2) 8 ids data 1 1 2))
+         (pq0 (vq/pq8-build (vec/VecDistL2) 8 4 ids data 1 0))
+         (pq2 (vq/pq8-build (vec/VecDistL2) 8 4 ids data 1 2))
+         (qs (copies q0 2000 nil))
+         (br (vq/bq1-search-batch bq qs 1))
+         (bw (vq/bq1-search-raw-batch bq qs 1))
+         (p0 (vq/pq8-search-batch pq0 qs 1))
+         (p2 (vq/pq8-search-batch pq2 qs 1)))
+    (and (chk "bq1 large batch len & top-1" (and (= (i64-vec-len br) 2000) (= (i64-vec-ref br 0) 10) (= (i64-vec-ref br 1999) 10)))
+         (chk "bq1 raw large batch len" (= (i64-vec-len bw) 2000))
+         (chk "pq8 rerank=0 large batch len & top-1" (and (= (i64-vec-len p0) 2000) (= (i64-vec-ref p0 1999) 10)))
+         (chk "pq8 rerank=2 large batch len & top-1" (and (= (i64-vec-len p2) 2000) (= (i64-vec-ref p2 1999) 10))))))
+
 ;; Index (1-based) of the first failing group, or 0.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -346,7 +367,8 @@
 ;; Runs every group; prints and returns 0 when all pass, else the first failing group's index.
 (def main () -> i64 (!io !actors !try)
   (let* ((r (first-fail (list (test-bq1) (test-bq1-codec) (test-pq8) (test-builtins)
-                              (test-acr) (test-traps) (test-codec-adv) (test-acr-ties))
+                              (test-acr) (test-traps) (test-codec-adv) (test-acr-ties)
+                              (test-large-batch-o1-stack))
               1)))
     (print (if (= r 0) "All vector W6 tests PASSED\n" (cat "vector W6 test group failed: " (str r) "\n")))
     r))
