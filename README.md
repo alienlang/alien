@@ -99,7 +99,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a> · <a href="docs/assets/alien-os-bpk-showcase.gif">Boot/Pkg GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,235</strong> public Lean proofs.
     </td>
@@ -1036,6 +1036,10 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 ![AlienOS Wireless v3+v4 Lab: Zero-Import Wasm32 Showcase](docs/assets/alien-os-wireless-showcase.gif)
 
 *Pure-Alien Wasm32 capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/wireless_lab/render_showcase_gif.aln)) exercising Wi-Fi WPA3/OWE, BLE 5.x, 6LoWPAN, WWAN MBIM failover, and sticky one-way RFKILL.*
+
+![AlienOS Verified Boot, Packages & Keystore: Live Showcase](docs/assets/alien-os-bpk-showcase.gif)
+
+*Pure-Alien capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/bpk_lab/render_showcase_gif.aln)) exercising hybrid Ed25519 + ML-DSA-65 Stage-1 boot, zero-copy `BlobRef` Merkle verification, `os_init` 64-service Kahn DAG planning, `KeystoreCap` `AOSUF1`/`AOSKW1`, `/dev/kvm` + `libtpms` CRB MMIO, and the zero-import Wasm32 inspector ([`examples/alien_os/bpk_lab/`](examples/alien_os/bpk_lab/README.md)).*
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
