@@ -3209,7 +3209,7 @@
   },
   "wave_16_mature": {
     "summary": "Restored worst-case O(N log N) in-place heapsort + O(N) bottom-up OrdTree construction in load-unsorted (via st/db-ordered-index-from-ints), consolidated unrolled leaf OrdTree builders into db.btree (ord-from-sorted-rows, ord-from-permuted-rows), specialized packed/staged collectors without double-unboxing, and restored with-arena on alndb_put_batch and put-staged-batch. embed_lite_wasm.wasm.gz is 33,342 B (32.6 KiB, 10.09x smaller than sql.js) and embed_wasm.wasm.gz is 84,291 B (82.3 KiB).",
-    "single_row_immutability_ceiling": "build_10k_single_row_ms commits 10,000 persistent immutable MVCC snapshots (~410,000 heap allocations preserving all 10,000 historical roots across HAMT + 2 AVL trees) vs sql.js mutating 1 B-tree in-place inside 1 BEGIN...COMMIT transaction.",
+    "single_row_immutability_note": "build_10k_single_row_ms runs 10,000 separate persistent immutable MVCC transactions (passing only the latest root forward, incurring per-commit persistent HAMT + AVL path-copy allocations) vs sql.js mutating 1 B-tree in-place inside 1 single BEGIN...COMMIT transaction (mismatched transaction granularity, not an unavoidable MVCC ceiling).",
     "stock_4m": {
       "node": {
         "runtime": "node v24.19.0",

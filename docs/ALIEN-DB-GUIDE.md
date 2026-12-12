@@ -21,7 +21,7 @@
 - **Planning and versioning** (`db.aql_opt`: a pure cost-based AQL optimizer; `db.branch`: O(1) copy-on-write database branches with time travel, diff and 3-way merge).
 - **Browser, edge and mobile embedding**:
   - `db.embed_wasm`: a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25, and reactive views.
-  - `db.embed_lite_wasm`: `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,341 B`, `10.09x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
+  - `db.embed_lite_wasm`: `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,387 B`, `10.08x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
   - `db.embed_wasm_wal`: opt-in pure WAL codec with `ADBW` v3 binary checkpoints and torn-tail replay for Wasm hosts.
 - **SQL rendering for external databases and exports** (`db.sql_render` emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
 - **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 36 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
@@ -45,7 +45,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 - **Storage:** `wal`, `wal_fast`, `storage`, `pitr`, `pager*`
 - **Embedded:** `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `embed_c`, `embed_reactive*`, `embed_wasm_accounts`
 - **Network:** `acr_alnr_srv`
-- **Footprints & gate:** `32.6 KiB` gz `wasm32` (`33,341 B`, `10.09x` smaller than `sql.js`) via `--wasm-strip`, `177.4 KiB` gz arm64 Darwin (`181.5 KiB` AArch64 Linux) C-ABI, enforced by `w12_lite_import_gate` (`0` disallowed imports)
+- **Footprints & gate:** `32.6 KiB` gz `wasm32` (`33,387 B`, `10.08x` smaller than `sql.js`) via `--wasm-strip`, `177.5 KiB` gz arm64 Darwin (`181.5 KiB` AArch64 Linux) C-ABI, enforced by `w12_lite_import_gate` (`0` disallowed imports)
 
 </blockquote>
 
@@ -210,9 +210,9 @@ AlienDB splits its 63 modules into two strict profiles so nothing outside the co
   - **Use it for:** Multimodal search, JSONB, graph, branching, SQL export, online vacuum, encrypted backups, agent memory, single/multi-shard HTAP, full-featured Wasm, and multi-process `ALNR` clusters with distributed AQL, joins, and change streams
 - **Import-graph gate:** `tests/db/w12_lite_import_gate_test.aln` computes each core module's transitive closure and fails on any disallowed import (currently **27/27** core modules with `0` violations, modeled in Lean section 33), and builds/runs both lite profiles on Node, Bun, and C11 (`[SKIP]` when absent).
 - **Measured profile footprints** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), via `bench/db/bench_lite_sizes_w12.aln`):
-  - **`wasm32` (`--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,341 B` gzip / `84,504 B` raw, `16`-page `1.0 MiB` startup), **60.47%** smaller than `embed_wasm` (`82.4 KiB` gz / `219,465 B` raw) and **10.09x** smaller than `sql.js` (`328.5 KiB`).
+  - **`wasm32` (`--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,387 B` gzip / `84,732 B` raw, `16`-page `1.0 MiB` startup), **60.38%** smaller than `embed_wasm` (`82.3 KiB` gz / `219,118 B` raw) and **10.08x** smaller than `sql.js` (`328.5 KiB`).
   - **Standalone ELF:** `aql` core **319.2 KiB** vs `aql_multi` `588.3 KiB` on x86-64 (**45.74%** smaller) and **253.1 KiB** vs `459.4 KiB` on AArch64 Linux (**44.90%** smaller).
-  - **C-ABI objects:** `embed_lite_c` **177.4 KiB** on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64 (comparable to `embed_wasm` on native targets where the shared store and runtime dominate).
+  - **C-ABI objects:** `embed_lite_c` **177.5 KiB** on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64 (comparable to `embed_wasm` on native targets where the shared store and runtime dominate).
 - **Opt-in API modules:** import `db.jsonb_gin` for GIN containment, `db.aql_multi` for multimodal AQL helpers, `db.pager_schema_jsonb` for AJNB-validated `pager_schema` `jsonb` columns, `db.pitr_multi` for HNSW/BM25 tombstone vacuum, and `db.graph_sql` for AlienGraph SQL rendering.
 
 - **`lib/db/types.aln`** (`Pure (--caps none)`)
@@ -262,7 +262,7 @@ AlienDB splits its 63 modules into two strict profiles so nothing outside the co
 - **`lib/db/embed_lite_c.aln`** (`Pure (--caps none, --lib)`)
   - Featherweight core-only C-ABI `(export-c ...)` profile (PK, B+Tree, `ColSegment`, WAL roundtrip, reactive deltas) with zero multimodal dependencies.
 - **`lib/db/embed_lite_wasm.aln`** (`Pure (--caps none, --lib)`)
-  - Featherweight core-only `wasm32` AQL library (`DbSnap`, B+Tree, `ColSegment`, packed `alndb_put_batch`, reactive views) with zero vector/FTS bloat (`32.6 KiB` gzip native `--wasm-strip` release, `16`-page `1.0 MiB` startup, `10.09x` smaller than `sql.js`).
+  - Featherweight core-only `wasm32` AQL library (`DbSnap`, B+Tree, `ColSegment`, packed `alndb_put_batch`, reactive views) with zero vector/FTS bloat (`32.6 KiB` gzip native `--wasm-strip` release, `16`-page `1.0 MiB` startup, `10.08x` smaller than `sql.js`).
 - **`lib/db/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
   - Full multimodal AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): `db.store` (`DbSnap`), ordered B+Tree secondary index, `ColSegment`, HNSW / flat recall, BM25, and incremental reactive views.
 - **[`db.embed_lite_core`](../lib/db/embed_lite_core.aln)** (core, `Pure (--caps none)`, no `export-c`)
@@ -881,8 +881,8 @@ The same module builds as AOT `--lib` objects for 6 targets (`gzip`; recorded si
 ### Featherweight Lite Profiles (`db.embed_lite_wasm`, `db.embed_lite_c`)
 
 Both lite profiles import only core modules (`db.types`, `db.store`, `db.embed_wasm_accounts`, and `db.embed_lite_core`, plus `db.wal` for C-ABI), shipping zero vector, FTS, JSONB, graph, or SQL-render code:
-- **`embed_lite_wasm`**: pure `--caps none --strict-types` `wasm32` library with `DbSnap`, ordered B+Tree secondary index, `ColSegment` sums, packed `alndb_put_batch`, in-Wasm staged builds, and reactive views (10 exports). Size: **32.6 KiB** gzip (`33,341 B` gz / `84,504 B` raw with `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`, `16`-page `1.0 MiB` startup) vs `82.4 KiB` full `embed_wasm` (`219,465 B` raw), **10.09x** smaller than `sql.js`.
-- **`embed_lite_c`**: C-ABI profile (PK lookups, B+Tree, `ColSegment`, pure WAL/checkpoint round trip, reactive aggregates) at **177.4 KiB** gzip on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64.
+- **`embed_lite_wasm`**: pure `--caps none --strict-types` `wasm32` library with `DbSnap`, ordered B+Tree secondary index, `ColSegment` sums, packed `alndb_put_batch`, in-Wasm staged builds, and reactive views (10 exports). Size: **32.6 KiB** gzip (`33,387 B` gz / `84,732 B` raw with `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`, `16`-page `1.0 MiB` startup) vs `82.3 KiB` full `embed_wasm` (`219,118 B` raw), **10.08x** smaller than `sql.js`.
+- **`embed_lite_c`**: C-ABI profile (PK lookups, B+Tree, `ColSegment`, pure WAL/checkpoint round trip, reactive aggregates) at **177.5 KiB** gzip on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64.
 
 ```bash
 build/alien --target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-min-pages 16 --lib-dir lib \
@@ -913,8 +913,8 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
 
 - **Native release stripping (`--wasm-strip`)**: the compiler omits debug custom sections (`name`) directly during `--wasm-strip --wasm-min-pages 16` builds (modeled in Lean section 40 and differential-checked against plain builds minus debug sections).
 - **Sizes** ([`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json)):
-  - `embed_lite_wasm`: **32.6 KiB** gzip (`33,341 B` gz / `84,504 B` raw, `16`-page `1.0 MiB` startup, **10.09x** smaller than `sql.js`).
-  - `embed_lite_c`: **177.4 KiB** (`181,697 B`) arm64 Darwin, **181.5 KiB** (`185,833 B`) AArch64 Linux, **193.1 KiB** (`197,690 B`) x86-64.
+  - `embed_lite_wasm`: **32.6 KiB** gzip (`33,387 B` gz / `84,732 B` raw, `16`-page `1.0 MiB` startup, **10.08x** smaller than `sql.js`).
+  - `embed_lite_c`: **177.5 KiB** (`181,807 B`) arm64 Darwin, **181.5 KiB** (`185,875 B`) AArch64 Linux, **193.1 KiB** (`197,712 B`) x86-64.
   - Peak solo linear memory on `sum_ge(50000)` dropped to **193 pages (`12.1 MiB`)** from `2,395 pages` (`149.7 MiB`, **-137.6 MiB**), staying within `<= 1,010 / 1,024` pages across 20x repeated `build_10k_single` + 20x `sum_ge(50000)` (`results_edge_w10.json`).
 - **Zero-allocation ingestion fast path**: `embed_wasm_accounts` loads ordered lanes into an empty snapshot when PKs are strictly ascending (falling back to general puts otherwise) and fills `ColSegment` PKs directly (Lean section 40).
 - **Persistence vs `sql.js`** ([`results_wasm_wal_w14.json`](../bench/db/results_wasm_wal_w14.json)): persisting a 100-row commit appends and `fdatasync`s a `6,228 B` `embed_wasm_wal` delta vs `sql.js`'s `278,528 B` full export (**44.7x** fewer bytes; full timings in [section 11](#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
@@ -1038,7 +1038,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`EMBEDDED, EDGE WASM & SIZE`**
 
 - **Embedded reads & analytics:** `2.9x-9.1x` faster `500k` PK lookups (`55.01 ms`) and `5.8x-57.8x` faster `1M` columnar aggs (`1.38 ms`)
-- **Compact footprints:** `32.6 KiB` gz `embed_lite_wasm` (`10.09x` smaller than `sql.js`; `82.4 KiB` full multimodal) and `177.4 KiB` gz arm64 Darwin C-ABI
+- **Compact footprints:** `32.6 KiB` gz `embed_lite_wasm` (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) and `177.5 KiB` gz arm64 Darwin C-ABI
 - **Edge Wasm queries & WAL:** Bun `5/5` `#1` (`16m` `1.31x` full / `1.61x` lite, `2.04x` staged); `ADBW` v3 single-buffer checkpoint codec `4.89 ms` (`4x` faster) and `3.38x-3.56x` faster 100-row commit persist (`4.24` / `1.84 ms`)
 
 </blockquote>
@@ -1664,8 +1664,8 @@ The AArch64 column runs under user-mode emulation (showing portability rather th
 
 Measured with `bench/db/bench_lite_sizes_w12.aln` ([`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), deterministic `gzip -9 -n`):
 
-- **`wasm32` (`--caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,341 B` gzip / `84,504 B` raw, `16`-page `1.0 MiB` startup), **60.47%** smaller than `embed_wasm` (`82.4 KiB` gz / `219,465 B` raw) and **10.09x** smaller than `sql.js` (`328.5 KiB`).
-- **C-ABI objects (`--strict-types -O2 --lib`):** `embed_lite_c` **177.4 KiB** arm64 Darwin, **181.5 KiB** AArch64 Linux, and **193.1 KiB** x86-64 Linux (comparable to `embed_wasm` on native targets where the store and runtime dominate).
+- **`wasm32` (`--caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,387 B` gzip / `84,732 B` raw, `16`-page `1.0 MiB` startup), **60.38%** smaller than `embed_wasm` (`82.3 KiB` gz / `219,118 B` raw) and **10.08x** smaller than `sql.js` (`328.5 KiB`).
+- **C-ABI objects (`--strict-types -O2 --lib`):** `embed_lite_c` **177.5 KiB** arm64 Darwin, **181.5 KiB** AArch64 Linux, and **193.1 KiB** x86-64 Linux (comparable to `embed_wasm` on native targets where the store and runtime dominate).
 - **Standalone ELF (`--caps none --strict-types -O2`):** `aql` core **319.2 KiB** vs `aql_multi` `588.3 KiB` on x86-64 (**45.74%** smaller) and **253.1 KiB** vs `459.4 KiB` on AArch64 Linux (**44.90%** smaller).
 
 ### Fast KV WAL, Relational WAL & Opt-In JSONB Containment
@@ -1682,9 +1682,9 @@ Creation stages the synced header under `fast.adbw.tmp` before atomic rename, ch
 - **`wal_fast` `FastSync` (power-loss durable):** **5,242.6 ms** vs LevelDB 1.23 `sync=true` `5,729.8 ms` (**1.09x**).
 - **`wal_fast` `FastBuffered` (32 KiB userspace buffer):** **0.295 ms** (**8.85x** faster than LevelDB `sync=false`; weaker crash guarantee than `sync=false`).
 - **Relational `WalWriter`:** **5,401.6 ms** `fdatasync` (beats LevelDB `5,729.8 ms`); `4.771 ms` unbuffered; `2.641 ms` buffered.
-- **`jsonb_gin` nested `@>`:** **537 ns** vs SQLite 3.54.1 `604 ns` (covering expression index, **1.12x**) and `2,004 ns` (`json_tree`, **3.73x**).
-- **`jsonb_gin` array `@>`:** **1,009 ns** vs SQLite 3.54.1 `3,850 ns` (**3.82x**).
-- **`jsonb_gin` covering tuple `(city, role, active)`:** **473 ns** (`61 ns` with prepared key) vs SQLite 3.54.1 `604 ns` (**1.28x**).
+- **`jsonb_gin` nested `@>`:** **595 ns** vs SQLite 3.54.1 `616 ns` (covering expression index, **1.04x**) and `2,106 ns` (`json_tree`, **3.54x**).
+- **`jsonb_gin` array `@>`:** **1,172 ns** vs SQLite 3.54.1 `4,150 ns` (**3.54x**).
+- **`jsonb_gin` covering tuple `(city, role, active)`:** **465 ns** (`48 ns` with prepared key) vs SQLite 3.54.1 `616 ns` (**1.32x**).
 
 <details>
 <summary>Full WAL and JSONB GIN benchmark breakdown (median of 5)</summary>
@@ -1716,14 +1716,14 @@ Creation stages the synced header under `fast.adbw.tmp` before atomic rename, ch
 **10,000 probes over 10,000 documents, ns per probe ([`results_jsonb_w12.json`](../bench/db/results_jsonb_w12.json)):**
 
 - **Nested `@>`**
-  - **AlienDB `jsonb_gin`:** **734**
-  - **SQLite 3.54.1:** 1,636 (index + `json_tree`) / **508** (covering index for this exact predicate)
+  - **AlienDB `jsonb_gin`:** **595**
+  - **SQLite 3.54.1:** 2,106 (index + `json_tree`) / 616 (covering index for this exact predicate)
 - **Array `@>`**
-  - **AlienDB `jsonb_gin`:** **1,349**
-  - **SQLite 3.54.1:** 3,150 (index + `json_tree`)
+  - **AlienDB `jsonb_gin`:** **1,172**
+  - **SQLite 3.54.1:** 4,150 (index + `json_tree`)
 - **Covering tuple `(city, role, active)`**
-  - **AlienDB `jsonb_gin`:** **341** (`44` prepared key)
-  - **SQLite 3.54.1:** 508 (covering expression index)
+  - **AlienDB `jsonb_gin`:** **465** (`48` prepared key)
+  - **SQLite 3.54.1:** 616 (covering expression index)
 
 </details>
 
@@ -1981,7 +1981,7 @@ Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w1
 - **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`):**
   - 50k-row zero-copy `ColSegment` handoff: **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest).
   - Live concurrent ACR HTAP: **178,312 tx/s** OLTP + **1,099 rollups/s** OLAP with bit-exact checksum parity (`dw=243513136 == db=243513136`).
-- **8-Shard ACR Cluster (160k parallel reads):** AlienDB ACR (8 workers) **0.36 ms** vs 8-file SQLite3 pthreads `65 ms` (**~180x**).
+- **8-Shard ACR Cluster (160k parallel reads):** AlienDB ACR (8 workers) **1.03 ms** (`155.3M ops/s`) vs 8-file SQLite3 pthreads `65.0 ms` (**~63x**).
 - **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, `214 KiB` reactive / `263 KiB` full `--lib` Mach-O `.o`, vs system `-lsqlite3`, 3-run median):**
   - 500k PK (including table build): **12.28 ms** vs SQLite3 `161.63 ms` (**13.2x**).
   - 50k secondary index (including index build): **11.37 ms** vs SQLite3 `30.80 ms` (**2.7x**).
@@ -1999,13 +1999,14 @@ Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w1
 
 - **No-WAL durability:** 10M no-WAL `mmap` bulk ingest sweeps LMDB 7/7 (`2,792` vs `4,526 ms`, `574` vs `646 MiB` VmHWM) but is durable only at checkpoints (matching LMDB `MDB_NOSYNC`); acknowledged transactions require WAL-logged modes.
 - **Pager reads, unbuffered load & copying-GC memory:**
-  - Unbuffered `single_load1M` (`1,712.4` vs RocksDB `1,334.8 ms`) pays single-key B+Tree splits plus H1 WAL-before-page `fdatasync`s on dirty evictions (`167` `fdatasync` calls = `146.3 ms` measured via `strace -c` across 6 arms, down from `202` before `dflsn`-aware CLOCK, vs `0` commit `fdatasync`s in RocksDB `wo.sync=false`); within the same 16 MiB pool budget, `pager-open-wb` beats RocksDB (`1,062.4` vs `1,334.8 ms` load, `308.0` vs `309.3 ms` `update200k`).
+  - Unbuffered `single_load1M` (`1,712.4` vs RocksDB `1,334.8 ms`) is a documented loss (not a verified ceiling): process-wide `strace -c` totals on the isolated `single_load1M` run measure `17` `fdatasync` (`17.8 ms`), `4,632` `pwrite64` (`30.95 ms`), `108` `io_uring_enter` (`33.1 ms`), and `5` `fsync` (`231.3 ms`, of which `4` `fsync` calls occur outside the timed load; total syscalls `336.6 ms`), leaving the residual gap unattributed. Within the same 16 MiB pool budget, `wb_single` (`1,062.4 ms`), `batch` (`1,223.7 ms`), `wb_batch`, and `mmap` all win `#1` over RocksDB (`1,052-1,307 ms` load, `308.0` vs `309.3 ms` `update200k`).
   - 10M pool VmHWM (`158 MiB` vs RocksDB `47 MiB`) reflects Alien's 2-space copying GC reserving `2 x 64 MiB` (`128 MiB` `RssAnon`) once `27.9 MB` of live state crosses 50% of the 32 MiB semispace (`--gc-stats`).
-- **Relational `SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` (`2.612 ms`) leads relational `WalSyncUnbuffered` (`4.771 ms`); `wal_fast` sweeps LevelDB 3/3 (`1.847 ms` unbuffered, `0.295 ms` buffered, `5,242.6 ms` `fdatasync`) for dense fixed-width integer KV tables.
+- **Relational `SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` (`2.612 ms`) leads relational `WalSyncUnbuffered` (`4.771 ms`); for dense fixed-width integer KV tables, `wal_fast` achieves **2/2 matched-durability `#1` wins** (`FastUnbuffered` `1.847` vs `2.612 ms` = `1.41x` `SIGKILL`-safe; `FastSync` `5,242.6` vs `5,729.8 ms` = `1.09x` power-loss durable), while opt-in `FastBuffered` (`0.295 ms` = `8.85x`, 32 KiB userspace buffer, NOT `SIGKILL`-safe) is reported separately.
 - **Edge WebAssembly (`wasm32`):**
-  - `build_10k_single_row_ms` commits 10,000 persistent immutable MVCC snapshots (~410k heap allocations preserving all 10k historical roots across HAMT + 2 AVL trees) vs `sql.js` mutating 1 B-tree in place inside 1 `BEGIN...COMMIT` transaction.
+  - `build_10k_single_row_ms` runs 10,000 separate persistent immutable MVCC transactions (passing only the latest root forward, incurring per-commit persistent HAMT + AVL path-copy allocations) vs `sql.js` mutating 1 B-tree in place inside 1 single `BEGIN...COMMIT` transaction (mismatched transaction granularity, not an unavoidable MVCC ceiling).
   - Opening a pre-paged `sql.js` image remains faster than `ADBW` v3 reload (`0.344` vs `8.33 ms` cold, `2.14` vs `24.48 ms` full reload + query on Node) and `checkpoint_codec` (`0.78` vs `4.89 ms`) because AlienDB eagerly validates full CRC32C and rehydrates all rows/trees while `sql.js` defers page parsing until query time; nonempty v3 checkpoints require upgraded readers.
-- **Native C-ABI binary size:** `embed_lite_c` is within a few percent of `embed_wasm` on native targets (compared to `60.47%` savings on Wasm) because the shared store and runtime dominate native objects.
+- **Native C-ABI binary size:** `embed_lite_c` is within a few percent of `embed_wasm` on native targets (compared to `60.38%` savings on Wasm) because the shared store and runtime dominate native objects.
+- **Benchmark provenance:** All 13 runnable benchmark suites are freshly measured on this host against live SQLite 3.54.1, LMDB 0.9.33, LevelDB 1.23, RocksDB 9.7.3, and `sql.js`; unavailable host engines (DuckDB 1.1.3, Valkey 8.0.1, PostgreSQL 17.2) are carried forward explicitly untouched.
 - **Distributed cluster scaling:** `SIDX` equality loses throughput as shards increase (`0.34x` at 8 shards due to all-shard fan-out), hybrid search peaks at 4 shards, `438-578` contended multi-shard 2PC transfers per run abort cleanly, scaling stays sublinear on a single host, and there is no external distributed DB baseline yet.
 - **Same-engine baselines:** `dw_htap_delta`, `dw_dist_htap`, `pager_vacuum`, `ai_memory`, `dw_live_bridge`, `aql_opt`, and `branch` compare against other AlienDB/AlienDW paths, and `backup_enc` throughput comes from a 1 MiB local probe without an external baseline.
 - **Shared-host variance:** benchmarks run on a shared 192-vCPU Linux VM (load averages `30` to `71`) using multi-run medians; compare rows within each matched sweep rather than across unrelated runs.
