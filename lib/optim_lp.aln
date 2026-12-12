@@ -61,84 +61,46 @@
                (eliminate! (f64-vec-set t1 is (f64- 0.0 factor))
                  piv width nrows row s (fx+ i 1) (fx+ ibase width) divisor)))))))
 
-  ;; Applies one zero-allocation in-place pivot and continues the simplex loop.
-  (def- pivot-go ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
-                  (r i64) (s i64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
-    (let* ((w (fx+ p 2)) (rbase (fx* r w)) (div (f64-vec-ref tab (fx+ rbase s)))
-           (u (i32-vec-ref free s)) (v (i32-vec-ref basis r))
-           ((piv1 !f64-vec) (copy-piv! tab rbase 0 w piv))
-           ((tab1 !f64-vec) (eliminate! tab piv1 w (fx+ m 2) r s 0 0 div))
-           ((b1 !i32-vec) (i32-vec-set basis r u))
-           ((f1 !i32-vec) (i32-vec-set free s v)))
-      (simplex tab1 piv1 b1 f1 m p phase1 eps left)))
-
-  ;; Picks the smallest eligible nonbasic identity by Bland's rule, ignoring the artificial variable.
-  (def- find-entering ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (obase i64)
-                       (j i64) (best i64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+  ;; Picks the smallest eligible nonbasic identity by Bland's rule, ignoring the artificial variable (-1 if optimal).
+  (def- find-entering ((tab &f64-vec) (free &i32-vec) (p i64) (obase i64) (j i64) (best i64) (eps f64)) -> i64
     (if (fx> j p)
-      (cond
-        ((fx< best 0)
-         (if phase1 (leave-phase1 tab piv basis free m p eps left)
-           (check-feasible tab basis m p (fx+ p 2) 0 (fx+ p 1) eps)))
-        ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
-        (t (find-leaving tab piv basis free m p (fx+ p 2) best 0 0 -1 0.0 phase1 eps left)))
+      best
       (let* ((k (i32-vec-ref free j))
              (valid (and (fx>= k 0) (f64< (f64-vec-ref tab (fx+ obase j)) (f64- 0.0 eps))))
              (choose (and valid (or (fx< best 0) (fx< k (i32-vec-ref free best))))))
-        (find-entering tab piv basis free m p obase (fx+ j 1) (if choose j best) phase1 eps left))))
+        (find-entering tab free p obase (fx+ j 1) (if choose j best) eps))))
 
-  ;; Applies the minimum ratio test with Bland's label order for equal ratios.
-  (def- find-leaving ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (w i64)
-                      (s i64) (i i64) (ibase i64) (best i64) (ratio f64) (phase1 bool) (eps f64) (left i64))
-                      -> (res/Result f64-vec str)
+  ;; Applies the minimum ratio test with Bland's label order for equal ratios (-1 if unbounded).
+  (def- find-leaving ((tab &f64-vec) (basis &i32-vec) (m i64) (p i64) (w i64)
+                      (s i64) (i i64) (ibase i64) (best i64) (ratio f64) (eps f64)) -> i64
     (if (fx= i m)
-      (if (fx< best 0) (res/Err (if phase1 "lp-simplex: invalid auxiliary ray" "lp-simplex: unbounded"))
-        (pivot-go tab piv basis free m p best s phase1 eps (fx- left 1)))
+      best
       (let ((dv (f64-vec-ref tab (fx+ ibase s))))
         (if (not (f64> dv eps))
-          (find-leaving tab piv basis free m p w s (fx+ i 1) (fx+ ibase w) best ratio phase1 eps left)
+          (find-leaving tab basis m p w s (fx+ i 1) (fx+ ibase w) best ratio eps)
           (let* ((rhs (f64-vec-ref tab (fx+ ibase (fx+ p 1))))
                  (q (f64/ (if (f64> rhs 0.0) rhs 0.0) dv))
                  (use (or (fx< best 0) (f64< q ratio)
                         (and (f64= q ratio) (fx< (i32-vec-ref basis i) (i32-vec-ref basis best))))))
-            (find-leaving tab piv basis free m p w s (fx+ i 1) (fx+ ibase w)
-              (if use i best) (if use q ratio) phase1 eps left))))))
+            (find-leaving tab basis m p w s (fx+ i 1) (fx+ ibase w)
+              (if use i best) (if use q ratio) eps))))))
 
-  ;; Finds the artificial basic row if still present after phase I, then expels or transitions to phase II.
-  (def- find-art-row ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (w i64)
-                      (i i64) (eps f64) (left i64)) -> (res/Result f64-vec str)
+  ;; Finds the artificial basic row if still present after phase I (-1 if already nonbasic).
+  (def- find-art-row ((basis &i32-vec) (m i64) (i i64)) -> i64
     (cond
-      ((fx= i m) (simplex tab piv basis free m p nil eps left))
-      ((fx< (i32-vec-ref basis i) 0)
-       (let* ((rbase (fx* i w)) (rj (fx+ rbase (fx+ p 1))) (res0 (f64-vec-ref tab rj))
-              (ares (if (f64< res0 0.0) (f64- 0.0 res0) res0)))
-         (if (f64> ares eps) (res/Err "lp-simplex: invalid artificial residual")
-           (let (((t1 !f64-vec) (if (f64= res0 0.0) tab (f64-vec-set tab rj 0.0))))
-             (find-remove-col t1 piv basis free m p i rbase 0 -1 0.0 eps left)))))
-      (t (find-art-row tab piv basis free m p w (fx+ i 1) eps left))))
+      ((fx= i m) -1)
+      ((fx< (i32-vec-ref basis i) 0) i)
+      (t (find-art-row basis m (fx+ i 1)))))
 
-  ;; Expels a zero artificial variable using the largest pivot magnitude, with a stable label tie break.
-  (def- find-remove-col ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
-                         (r i64) (rbase i64) (j i64) (best i64) (old f64) (eps f64) (left i64))
-                         -> (res/Result f64-vec str)
+  ;; Picks the largest-magnitude eligible column to expel a zero artificial basic variable (-1 if none).
+  (def- find-remove-col ((tab &f64-vec) (free &i32-vec) (p i64) (rbase i64)
+                         (j i64) (best i64) (old f64) (eps f64)) -> i64
     (if (fx> j p)
-      (cond
-        ((fx< best 0) (simplex tab piv basis free m p nil eps left))
-        ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
-        (t (pivot-go tab piv basis free m p r best nil eps (fx- left 1))))
+      best
       (let* ((id (i32-vec-ref free j)) (v (f64-vec-ref tab (fx+ rbase j))) (z (if (f64< v 0.0) (f64- 0.0 v) v))
              (use (and (fx>= id 0) (f64> z eps)
                        (or (f64> z old) (and (f64= z old) (fx< id (i32-vec-ref free best)))))))
-        (find-remove-col tab piv basis free m p r rbase (fx+ j 1) (if use j best) (if use z old) eps left))))
-
-  ;; Transitions from a feasible phase I basis to the original objective.
-  (def- leave-phase1 ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
-                      (eps f64) (left i64)) -> (res/Result f64-vec str)
-    (let* ((w (fx+ p 2)) (q (f64-vec-ref tab (fx+ (fx* (fx+ m 1) w) (fx+ p 1)))))
-      (cond
-        ((f64< q (f64- 0.0 eps)) (res/Err "lp-simplex: infeasible"))
-        ((f64> q eps) (res/Err "lp-simplex: invalid auxiliary optimum"))
-        (t (find-art-row tab piv basis free m p w 0 eps left)))))
+        (find-remove-col tab free p rbase (fx+ j 1) (if use j best) (if use z old) eps))))
 
   ;; Rejects any basic variable that drifted below the allowed feasibility tolerance, then extracts primal x.
   (def- check-feasible ((tab &f64-vec) (basis &i32-vec) (m i64) (p i64) (w i64) (i i64) (rhs-off i64) (eps f64))
@@ -171,13 +133,50 @@
         (let ((s (f64-vec-sum tab))) (or (f64= (f64- s s) 0.0) (tab-finite-scan? tab 0 sz)))
         (tab-finite-scan? tab 0 sz))))
 
-  ;; Runs simplex in the active phase with zero per-pivot heap allocations.
+  ;; Runs simplex in a single self-tail-recursive loop (O(1) Wasm32 stack) with zero per-pivot heap allocations.
   (def- simplex ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
                  (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
-    (if (tab-finite? tab)
-      (let ((obase (fx* (if phase1 (fx+ m 1) m) (fx+ p 2))))
-        (find-entering tab piv basis free m p obase 0 -1 phase1 eps left))
-      (res/Err "lp-simplex: non-finite pivot")))
+    (if (not (tab-finite? tab))
+      (res/Err "lp-simplex: non-finite pivot")
+      (let* ((w (fx+ p 2))
+             (obase (fx* (if phase1 (fx+ m 1) m) w))
+             (s (find-entering tab free p obase 0 -1 eps)))
+        (cond
+          ((fx< s 0)
+           (if (not phase1)
+             (check-feasible tab basis m p w 0 (fx+ p 1) eps)
+             (let ((q (f64-vec-ref tab (fx+ (fx* (fx+ m 1) w) (fx+ p 1)))))
+               (cond
+                 ((f64< q (f64- 0.0 eps)) (res/Err "lp-simplex: infeasible"))
+                 ((f64> q eps) (res/Err "lp-simplex: invalid auxiliary optimum"))
+                 (t (let ((ar (find-art-row basis m 0)))
+                      (if (fx< ar 0)
+                        (simplex tab piv basis free m p nil eps left)
+                        (let* ((rbase (fx* ar w)) (rj (fx+ rbase (fx+ p 1))) (res0 (f64-vec-ref tab rj))
+                               (ares (if (f64< res0 0.0) (f64- 0.0 res0) res0)))
+                          (if (f64> ares eps)
+                            (res/Err "lp-simplex: invalid artificial residual")
+                            (let* (((t1 !f64-vec) (if (f64= res0 0.0) tab (f64-vec-set tab rj 0.0)))
+                                   (col (find-remove-col t1 free p rbase 0 -1 0.0 eps)))
+                              (cond
+                                ((fx< col 0) (simplex t1 piv basis free m p nil eps left))
+                                ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
+                                (t (let* ((div (f64-vec-ref t1 (fx+ rbase col)))
+                                          (u (i32-vec-ref free col)) (v (i32-vec-ref basis ar))
+                                          ((piv1 !f64-vec) (copy-piv! t1 rbase 0 w piv))
+                                          ((tab1 !f64-vec) (eliminate! t1 piv1 w (fx+ m 2) ar col 0 0 div)))
+                                     (simplex tab1 piv1 (i32-vec-set basis ar u) (i32-vec-set free col v)
+                                              m p nil eps (fx- left 1)))))))))))))))
+          ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
+          (t (let ((r (find-leaving tab basis m p w s 0 0 -1 0.0 eps)))
+               (if (fx< r 0)
+                 (res/Err (if phase1 "lp-simplex: invalid auxiliary ray" "lp-simplex: unbounded"))
+                 (let* ((rbase (fx* r w)) (div (f64-vec-ref tab (fx+ rbase s)))
+                        (u (i32-vec-ref free s)) (v (i32-vec-ref basis r))
+                        ((piv1 !f64-vec) (copy-piv! tab rbase 0 w piv))
+                        ((tab1 !f64-vec) (eliminate! tab piv1 w (fx+ m 2) r s 0 0 div)))
+                   (simplex tab1 piv1 (i32-vec-set basis r u) (i32-vec-set free s v)
+                            m p phase1 eps (fx- left 1))))))))))
 
   ;; Finds the most negative RHS before installing the artificial variable.
   (def- min-rhs ((b f64-vec) (i i64) (best i64) (size i64)) -> i64
@@ -217,7 +216,11 @@
                   ((fs !i32-vec) (i32-vec-set (labels (i32-vec-make (fx+ p 1) 0) 0 p 0) p -1))
                   (r (min-rhs b 1 0 m)))
              (match (if (f64< (f64-vec-ref b r) (f64- 0.0 eps))
-                      (pivot-go tab0 piv0 bs fs m p r p t eps (fx- limit 1))
+                      (let* ((rbase (fx* r w)) (div (f64-vec-ref tab0 (fx+ rbase p)))
+                             (u (i32-vec-ref fs p)) (v (i32-vec-ref bs r))
+                             ((piv1 !f64-vec) (copy-piv! tab0 rbase 0 w piv0))
+                             ((tab1 !f64-vec) (eliminate! tab0 piv1 w nrows r p 0 0 div)))
+                        (simplex tab1 piv1 (i32-vec-set bs r u) (i32-vec-set fs p v) m p t eps (fx- limit 1)))
                       (simplex tab0 piv0 bs fs m p nil eps limit))
                ((res/Err e) (res/Err e))
                ((res/Ok x) (certificate a b c x eps)))))))))

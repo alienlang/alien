@@ -353,7 +353,7 @@
   (struct BicgCtx (op sc/SpOp) (b f64-vec) (kind i64) (diag f64-vec) (dinv f64-vec)
                   (rt f64-vec) (rtn f64) (thresh f64) (maxit i64) (n i64))
 
-  ;; One BiCGSTAB iteration per call over affine reusable buffers x, r, p, ph, v, sh, tv (zero inner-loop alloc).
+  ;; One BiCGSTAB iteration per call over affine reusable buffers x, r, p, ph, v, sh, tv (pure self-tail, O(1) stack).
   (def- bicg-loop ((cx BicgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (ph !f64-vec) (v !f64-vec)
                    (sh !f64-vec) (tv !f64-vec) (rho0 f64) (alpha f64) (omega f64) (it i64)) -> (res/Result SolveResult str)
     (let ((op (bicgctx-op cx)) (b (bicgctx-b cx)) (n (bicgctx-n cx)))
@@ -383,29 +383,24 @@
                      ((not (sc/finite-p sn)) (finish-op op b x (fx+ it 1) 3))
                      ((not (f64> sn (bicgctx-thresh cx)))
                       (finish-op op b (f64-vec-axpy alpha1 ph1 x) (fx+ it 1) 0))
-                     (t (bicg-tail cx x s p1 ph1 v1 sh tv rho alpha1 sn it))))))))))))
-
-  ;; Second half of a BiCGSTAB iteration: omega stabilization and residual test over affine work vectors.
-  (def- bicg-tail ((cx BicgCtx) (x !f64-vec) (s !f64-vec) (p !f64-vec) (ph !f64-vec) (v !f64-vec)
-                   (sh !f64-vec) (tv !f64-vec) (rho f64) (alpha f64) (sn f64) (it i64)) -> (res/Result SolveResult str)
-    (let* ((op (bicgctx-op cx)) (b (bicgctx-b cx)) (n (bicgctx-n cx))
-           ((sh1 !f64-vec) (precond-into! (bicgctx-kind cx) (sc/spop-a op) (bicgctx-diag cx) (bicgctx-dinv cx) s sh n))
-           ((tv1 !f64-vec) (sc/spop-apply-into op sh1 tv))
-           (tt (f64-vec-dot tv1 tv1))
-           (tvs (f64-vec-dot tv1 s))
-           (omega (if (f64> tt 0.0) (f64/ tvs tt) 0.0)))
-      (cond
-        ((not (sc/finite-p omega)) (finish-op op b x (fx+ it 1) 3))
-        ((or (not (f64> tt 0.0)) (tiny-p tvs (f64* (norm-of tv1) sn)))
-         (finish-op op b (f64-vec-axpy alpha ph x) (fx+ it 1) 2))
-        (t
-         (let* (((x1 !f64-vec) (f64-vec-axpy omega sh1 (f64-vec-axpy alpha ph x)))
-                ((r1 !f64-vec) (f64-vec-axpy (f64- 0.0 omega) tv1 s))
-                (rn (norm-of r1)))
-           (cond
-             ((not (sc/finite-p rn)) (finish-op op b x1 (fx+ it 1) 3))
-             ((not (f64> rn (bicgctx-thresh cx))) (finish-op op b x1 (fx+ it 1) 0))
-             (t (bicg-loop cx x1 r1 p ph v sh1 tv1 rho alpha omega (fx+ it 1)))))))))
+                     (t
+                      (let* (((sh1 !f64-vec) (precond-into! (bicgctx-kind cx) (sc/spop-a op) (bicgctx-diag cx) (bicgctx-dinv cx) s sh n))
+                             ((tv1 !f64-vec) (sc/spop-apply-into op sh1 tv))
+                             (tt (f64-vec-dot tv1 tv1))
+                             (tvs (f64-vec-dot tv1 s))
+                             (omega1 (if (f64> tt 0.0) (f64/ tvs tt) 0.0)))
+                        (cond
+                          ((not (sc/finite-p omega1)) (finish-op op b x (fx+ it 1) 3))
+                          ((or (not (f64> tt 0.0)) (tiny-p tvs (f64* (norm-of tv1) sn)))
+                           (finish-op op b (f64-vec-axpy alpha1 ph1 x) (fx+ it 1) 2))
+                          (t
+                           (let* (((x1 !f64-vec) (f64-vec-axpy omega1 sh1 (f64-vec-axpy alpha1 ph1 x)))
+                                  ((r1 !f64-vec) (f64-vec-axpy (f64- 0.0 omega1) tv1 s))
+                                  (rn1 (norm-of r1)))
+                             (cond
+                               ((not (sc/finite-p rn1)) (finish-op op b x1 (fx+ it 1) 3))
+                               ((not (f64> rn1 (bicgctx-thresh cx))) (finish-op op b x1 (fx+ it 1) 0))
+                               (t (bicg-loop cx x1 r1 p1 ph1 v1 sh1 tv1 rho alpha1 omega1 (fx+ it 1)))))))))))))))))))
 
   ;; Solves a general (non-symmetric) system A x = b by right-preconditioned BiCGSTAB ('none, 'jacobi or 'sgs).
   (def sparse-bicgstab ((a sc/CsrMatrix) (b f64-vec) (x0 f64-vec) (precond sym) (opts SolveOpts))
@@ -439,17 +434,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Restarted GMRES(m): Modified Gram-Schmidt Arnoldi + Givens rotations, right-preconditioned
   ;; ---------------------------------------------------------------------------
-
-  ;; Modified Gram-Schmidt: orthogonalizes unique w against basis vectors vs (oldest first), recording H[i, j] in place.
-  (def- mgs-step ((vs (list f64-vec)) (w !f64-vec) (h !f64-vec) (g !f64-vec) (cs !f64-vec) (sn !f64-vec)
-                  (op sc/SpOp) (kind i64) (diag f64-vec) (dinv f64-vec) (rev (list f64-vec)) (fwd (list f64-vec))
-                  (i i64) (j i64) (m i64) (thresh f64) (tot i64) (maxit i64))
-      -> (tuple (list f64-vec) f64-vec f64-vec i64 i64 i64)
-    (if (null vs)
-      (arnoldi-rot op kind diag dinv rev fwd w h g cs sn j m thresh tot maxit)
-      (let ((hij (f64-vec-dot (car vs) w)))
-        (mgs-step (cdr vs) (f64-vec-axpy (f64- 0.0 hij) (car vs) w) (f64-vec-set h (fx+ (fx* i m) j) hij)
-                  g cs sn op kind diag dinv rev fwd (fx+ i 1) j m thresh tot maxit))))
 
   ;; Applies the previous Givens rotations 0..j-1 to column j of unique H in place.
   (def- apply-rots ((h !f64-vec) (cs &f64-vec) (sn &f64-vec) (i i64) (j i64) (m i64)) -> !f64-vec
@@ -509,40 +493,49 @@
     (let ((inv (f64/ 1.0 nrm)))
       (if (sc/finite-p inv) (f64-vec-scale w inv) (div-lanes w nrm (f64-vec-make (f64-vec-len w) 0.0) 0))))
 
-  ;; Second half of Arnoldi step j: applies Givens rotations in place on affine h/g/cs/sn and advances cycle.
-  (def- arnoldi-rot ((op sc/SpOp) (kind i64) (diag f64-vec) (dinv f64-vec) (rev (list f64-vec)) (fwd (list f64-vec))
-                     (wv !f64-vec) (h !f64-vec) (g !f64-vec) (cs !f64-vec) (sn !f64-vec)
-                     (j i64) (m i64) (thresh f64) (tot i64) (maxit i64))
+  ;; Arnoldi step j + inline MGS orthogonalization over affine h/g/cs/sn buffers (pure self-tail, O(1) Wasm32 stack).
+  ;; When mgs-i < 0, begins step j by computing w = A M^-1 v_j; otherwise processes MGS against mgs-vs, then rotates.
+  (def- arnoldi-go ((op sc/SpOp) (kind i64) (diag f64-vec) (dinv f64-vec) (rev (list f64-vec))
+                    (fwd (list f64-vec)) (mgs-vs (list f64-vec)) (w !f64-vec) (h !f64-vec) (g !f64-vec)
+                    (cs !f64-vec) (sn !f64-vec) (mgs-i i64) (j i64) (m i64) (thresh f64) (tot i64) (maxit i64))
       -> (tuple (list f64-vec) f64-vec f64-vec i64 i64 i64)
-    (let* ((hn (norm-of wv))
-           (pj1 (fx+ (fx* (fx+ j 1) m) j))
-           (pjj (fx+ (fx* j m) j))
-           ((h1 !f64-vec) (apply-rots (f64-vec-set h pj1 hn) cs sn 0 j m))
-           (hjj (f64-vec-ref h1 pjj))
-           (den (hypot2 hjj hn))
-           (c (if (f64> den 0.0) (f64/ hjj den) 1.0))
-           (s (if (f64> den 0.0) (f64/ hn den) 0.0))
-           ((h2 !f64-vec) (f64-vec-set (f64-vec-set h1 pjj (f64+ (f64* c hjj) (f64* s hn))) pj1 0.0))
-           (gj (f64-vec-ref g j))
-           ((g1 !f64-vec) (f64-vec-set (f64-vec-set g j (f64* c gj)) (fx+ j 1) (f64- 0.0 (f64* s gj))))
-           (est (sc/f64-absv (f64-vec-ref g1 (fx+ j 1))))
-           (tot1 (fx+ tot 1)))
-      (cond
-        ((not (and (sc/finite-p hn) (sc/finite-p est) (sc/finite-p den))) (vec fwd h2 g1 j 3 tot1))
-        ((f64= den 0.0) (vec fwd h2 g1 j 2 tot1))
-        ((not (f64> est thresh)) (vec fwd h2 g1 (fx+ j 1) 0 tot1))
-        ((or (f64= hn 0.0) (fx>= (fx+ j 1) m) (fx>= tot1 maxit)) (vec fwd h2 g1 (fx+ j 1) -1 tot1))
-        (t (arnoldi op kind diag dinv (cons (unit-vec-inplace wv hn) rev) h2 g1
-                    (f64-vec-set cs j c) (f64-vec-set sn j s) (fx+ j 1) m thresh tot1 maxit)))))
+    (cond
+      ((fx< mgs-i 0)
+       (let* ((vj (car rev))
+              ((w0 !f64-vec) (sc/spop-apply-fresh op (precond-fresh kind (sc/spop-a op) diag dinv vj)))
+              (f0 (reverse rev)))
+         (arnoldi-go op kind diag dinv rev f0 f0 w0 h g cs sn 0 j m thresh tot maxit)))
+      ((not (null mgs-vs))
+       (let ((hij (f64-vec-dot (car mgs-vs) w)))
+         (arnoldi-go op kind diag dinv rev fwd (cdr mgs-vs) (f64-vec-axpy (f64- 0.0 hij) (car mgs-vs) w)
+                     (f64-vec-set h (fx+ (fx* mgs-i m) j) hij) g cs sn (fx+ mgs-i 1) j m thresh tot maxit)))
+      (t
+       (let* ((hn (norm-of w))
+              (pj1 (fx+ (fx* (fx+ j 1) m) j))
+              (pjj (fx+ (fx* j m) j))
+              ((h1 !f64-vec) (apply-rots (f64-vec-set h pj1 hn) cs sn 0 j m))
+              (hjj (f64-vec-ref h1 pjj))
+              (den (hypot2 hjj hn))
+              (c (if (f64> den 0.0) (f64/ hjj den) 1.0))
+              (s (if (f64> den 0.0) (f64/ hn den) 0.0))
+              ((h2 !f64-vec) (f64-vec-set (f64-vec-set h1 pjj (f64+ (f64* c hjj) (f64* s hn))) pj1 0.0))
+              (gj (f64-vec-ref g j))
+              ((g1 !f64-vec) (f64-vec-set (f64-vec-set g j (f64* c gj)) (fx+ j 1) (f64- 0.0 (f64* s gj))))
+              (est (sc/f64-absv (f64-vec-ref g1 (fx+ j 1))))
+              (tot1 (fx+ tot 1)))
+         (cond
+           ((not (and (sc/finite-p hn) (sc/finite-p est) (sc/finite-p den))) (vec fwd h2 g1 j 3 tot1))
+           ((f64= den 0.0) (vec fwd h2 g1 j 2 tot1))
+           ((not (f64> est thresh)) (vec fwd h2 g1 (fx+ j 1) 0 tot1))
+           ((or (f64= hn 0.0) (fx>= (fx+ j 1) m) (fx>= tot1 maxit)) (vec fwd h2 g1 (fx+ j 1) -1 tot1))
+           (t (arnoldi-go op kind diag dinv (cons (unit-vec-inplace w hn) rev) nil nil (f64-vec-make 0 0.0)
+                          h2 g1 (f64-vec-set cs j c) (f64-vec-set sn j s) -1 (fx+ j 1) m thresh tot1 maxit)))))))
 
-  ;; Arnoldi step j of one cycle over validated SpOp and affine h/g/cs/sn buffers.
+  ;; Launches one Arnoldi cycle starting at step j over validated SpOp and affine h/g/cs/sn buffers.
   (def- arnoldi ((op sc/SpOp) (kind i64) (diag f64-vec) (dinv f64-vec) (rev (list f64-vec)) (h !f64-vec) (g !f64-vec)
                  (cs !f64-vec) (sn !f64-vec) (j i64) (m i64) (thresh f64) (tot i64) (maxit i64))
       -> (tuple (list f64-vec) f64-vec f64-vec i64 i64 i64)
-    (let* ((vj (car rev))
-           ((w !f64-vec) (sc/spop-apply-fresh op (precond-fresh kind (sc/spop-a op) diag dinv vj)))
-           (fwd (reverse rev)))
-      (mgs-step fwd w h g cs sn op kind diag dinv rev fwd 0 j m thresh tot maxit)))
+    (arnoldi-go op kind diag dinv rev nil nil (f64-vec-make 0 0.0) h g cs sn -1 j m thresh tot maxit))
 
   ;; Restart cycles: computes the true residual, runs one Arnoldi cycle, then updates x by the least-squares step.
   (def- gmres-cycles ((op sc/SpOp) (b f64-vec) (kind i64) (diag f64-vec) (dinv f64-vec) (x f64-vec)
