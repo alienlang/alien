@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4020,6 +4020,7 @@ function xaAirR2tInsts(insts: readonly unknown[], i: bigint, n: bigint, blocks: 
           (al_equal(op, "l.trunc") &&
             (xaListLen(args) === 2n) &&
             al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+            al_equal(al_str(xaAirVOpType(nth(1n, args), valtbl)), "i64") &&
             (xaAirOptKbWidth(dty) > 0n))
             ? mapPut(trM, d0, cons(xaAirOptKbWidth(dty), xaAirVOpArg1(nth(1n, args))))
             : trM
@@ -4267,6 +4268,25 @@ export function xaAirOptR2Selftest(): unknown {
       xaAirOptLicmStCheck(sdPinOk, "r3-sink-dom-after-pinned-refine")
     ],
     null
+  );
+}
+
+/** Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes. */
+export function xaAirOptR2StGuardsP(): unknown {
+  const s1 = "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))";
+  const p1 = xaAirParseStr(s1);
+  const f1 = (al_truthy(xaAirErrP(p1)) ? null : xaAirOptR2TvecCleanFn(head(xaAirModFuncs(tail(p1)))));
+  const v1 = ((f1 === null) ? null : xaAirVerifyMod(xaAirMkMod("r2_trm", null, [f1], null)));
+  const s2 = ("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) " + "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) " + "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) " + "(block f_blk () (ret (i 0)))))");
+  const p2 = xaAirParseStr(s2);
+  const f2 = (al_truthy(xaAirErrP(p2)) ? null : xaAirOptR3SinkDomFn(head(xaAirModFuncs(tail(p2)))));
+  const v2 = ((f2 === null) ? null : xaAirVerifyMod(xaAirMkMod("r3_ref", null, [f2], null)));
+  return (
+    al_bool((!(v1 === null))) &&
+    (
+      al_bool((!(head(v1) === null))) &&
+      (al_bool((!(v2 === null))) && al_bool((!(head(v2) === null))))
+    )
   );
 }
 

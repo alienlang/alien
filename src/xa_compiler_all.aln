@@ -200064,7 +200064,8 @@ RH U2 ^ !RH0 xA8w
         (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
               (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst")
               (xa-air-opt-licm-st-check ptw-prov-ok "ptw-provenance-alias-guard")
-              (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept"))
+              (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept")
+              (xa-air-opt-licm-st-check (xa-air-opt-r2-st-guards-p) "r2-trm-width-and-r3-sink-refine"))
         nil)
       (xa-air-opt-l-c3-selftest))))
 
@@ -383953,6 +383954,7 @@ RH U2 ^ !RH0 xA8w
                                     (xa-air-opt-kb-word-p (xa-air-v-op-arg1 (nth 1 args))))
                              (put and-m d0 (cons (xa-air-v-op-arg1 (nth 0 args)) (xa-air-v-op-arg1 (nth 1 args)))) and-m))
                      (tr1 (if (and (equal op "l.trunc") (fx= (xa-list-len args) 2) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                                   (equal (str (xa-air-v-op-type (nth 1 args) valtbl)) "i64")
                                    (fx> (xa-air-opt-kb-width dty) 0))
                             (put tr-m d0 (cons (xa-air-opt-kb-width dty) (xa-air-v-op-arg1 (nth 1 args)))) tr-m)))
                 (xa-air-r2t-insts insts (fx+ i 1) n blocks nb cur-b blkidx preds-m def-m ng1 valtbl bnd-m sar3-av addk-m and1 tr1 subst tmp keep-acc (or chg sub-chg)))))))
@@ -384124,6 +384126,21 @@ RH U2 ^ !RH0 xA8w
             (xa-air-opt-licm-st-check l2-be-ok "r1-l2-reject-unmarked-backedge-b3")
             (xa-air-opt-licm-st-check sd-pin-ok "r3-sink-dom-after-pinned-refine"))
       nil)))
+
+;; Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+(def xa-air-opt-r2-st-guards-p ()
+  (let* ((s1 "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))")
+         (p1 (xa-air-parse-str s1))
+         (f1 (if (xa-air-err-p p1) nil (xa-air-opt-r2-tvec-clean-fn (car (xa-air-mod-funcs (cdr p1))))))
+         (v1 (if (null f1) nil (xa-air-verify-mod (xa-air-mk-mod "r2_trm" nil (list f1) nil))))
+         (s2 (cat "(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) "
+                  "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) "
+                  "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) "
+                  "(block f_blk () (ret (i 0)))))"))
+         (p2 (xa-air-parse-str s2))
+         (f2 (if (xa-air-err-p p2) nil (xa-air-opt-r3-sink-dom-fn (car (xa-air-mod-funcs (cdr p2))))))
+         (v2 (if (null f2) nil (xa-air-verify-mod (xa-air-mk-mod "r3_ref" nil (list f2) nil)))))
+    (and (not (null v1)) (not (null (car v1))) (not (null v2)) (not (null (car v2))))))
 
 ;;; ============================================================================
 ;;; Post-MATURE R3 General-Purpose AIR-L Optimization Passes

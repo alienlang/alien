@@ -2777,7 +2777,8 @@ fun xaAirOptR496Selftest(): Any? {
                 xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
                 xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
                 xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
-                xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept")
+                xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept"),
+                xaAirOptLicmStCheck(xaAirOptR2StGuardsP(), "r2-trm-width-and-r3-sink-refine")
             ),
             null
         ),
