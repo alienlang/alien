@@ -1968,7 +1968,7 @@
 ;; Scan 2-block header params for 1..4 element-first `f64`/`f32` `min`/`max` accumulators (and proven caches): spec or nil.
 (def- xa-air-opt-lv-find-fmm2-all (hps (k i64) step2-p cmap lp iv fx ety items cidxs)
   (if (null hps)
-    (if (and (pairp items) (fx<= (xa-list-len items) 4))
+    (if (and (pairp items) (fx<= (xa-list-len items) 4) (xa-air-opt-lv-fmm-cidxs-ok-p cidxs items))
       (vec ety
         (reverse items)
         (reverse cidxs)
@@ -1981,7 +1981,7 @@
       (cond
         ((or (fx= k (vec-ref iv 0)) (equal la (list 'var pn)))
          (xa-air-opt-lv-find-fmm2-all (cdr hps) (fx+ k 1) step2-p cmap lp iv fx ety items cidxs))
-        ((and (has cmap k) (xa-air-opt-lv-fr-cache-la-ok-p la pn fx))
+        ((and (has cmap k) (xa-air-opt-lv-fmm-cache-la-ok-p la pn (get cmap k) lp fx))
          (xa-air-opt-lv-find-fmm2-all (cdr hps) (fx+ k 1) step2-p cmap lp iv fx ety items (cons (cons k (get cmap k)) cidxs)))
         ((not (equal (nth 1 p) "f64")) nil)
         (step2-p
@@ -2909,16 +2909,12 @@
          (xa-air-opt-lv-fr-scan (cons (nth 1 nd) (cons (nth 2 nd) (cons (nth 3 nd) (cdr wl)))) lds scs has-ld (fx+ nops 1)))
         (t (xa-air-opt-lv-fr-scan (cdr wl) lds scs has-ld nops))))))
 
-;; True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+;; True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 (def xa-air-opt-lv-fr-cache-la-ok-p (la cnm fx)
-  (let* ((op (xa-air-opt-loop-def-op la fx)) (as (xa-air-opt-loop-def-args la fx)) (cv (list 'var cnm)))
-    (or (equal la cv)
-        (and (equal op "h.const") (equal as (list (list 'imm-nil))))
-        (and (equal op "l.select") (fx= (xa-list-len as) 3)
-             (or (and (equal (nth 2 as) cv) (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const")
-                      (equal (xa-air-opt-loop-def-args (nth 1 as) fx) (list (list 'imm-nil))))
-                 (and (equal (nth 1 as) cv) (equal (xa-air-opt-loop-def-op (nth 2 as) fx) "h.const")
-                      (equal (xa-air-opt-loop-def-args (nth 2 as) fx) (list (list 'imm-nil)))))))))
+  (let ((blocks (vec-ref fx 0)))
+    (and (equal (xa-air-opt-loop-def-op la fx) "h.const")
+         (equal (xa-air-opt-loop-def-args la fx) (list (list 'imm-nil)))
+         (fx= (xa-air-opt-lv-var-uses blocks 0 (vec-len blocks) (list 'var cnm) 0) 2))))
 
 ;; Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
 (def xa-air-opt-lv-fr-params (hps (k i64) iv lp cmap fx accs cidxs)
