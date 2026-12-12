@@ -682,17 +682,16 @@
                      (i32-vec-make 0 0) (u8-vec-make 0 0))))
           (emit-one-pos s1 bo 0 rr (i32-vec-make r0 -1))))))
 
-  ;; Emit top-k external ids from sorted coarse beam at bo into out[i*k..], then continue batch search.
-  (def- emit-ids-next ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (bo i64) (pb i64) (i i64) (j i64)
-                       (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+  ;; Copy top-k external ids from sorted coarse beam at bo (borrowing s) into out[i*k..].
+  (def- emit-ids-row ((ids i64-vec) (k i64) (kk i64) (bo i64) (i i64) (j i64) (s &f64-vec) (out !i64-vec)) -> !i64-vec
     (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j kk) (not (f64< (f64-vec-ref s o) 1.0e299)))
-        (batch-search-loop ix qs k kk bo pb (fx+ i 1) s ei eu out)
+        out
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
-               (ext (i64-vec-ref (compactvecindex-ids ix) p)))
-          (emit-ids-next ix qs k kk bo pb i (fx+ j 1) s ei eu (i64-vec-set out (fx+ (fx* i k) j) ext))))))
+               (ext (i64-vec-ref ids p)))
+          (emit-ids-row ids k kk bo i (fx+ j 1) s (i64-vec-set out (fx+ (fx* i k) j) ext))))))
 
-  ;; Pure batch quantized search loop reusing one scratch across queries.
+  ;; Strictly self-tail-recursive batch quantized search loop reusing one scratch across queries (O(1) Wasm32 stack).
   (def- batch-search-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64) (kk i64) (bo i64) (pb i64) (i i64)
                            (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
     (cond
@@ -702,8 +701,9 @@
       (t
        (let* ((q (compact-prep (compactvecindex-mc ix) (vec-ref qs i)))
               (lut (build-lut ix q))
-              ((s1 !f64-vec) (coarse-run s ix q lut kk bo pb ei eu)))
-         (emit-ids-next ix qs k kk bo pb i 0 s1 ei eu out)))))
+              ((s1 !f64-vec) (coarse-run s ix q lut kk bo pb ei eu))
+              ((out1 !i64-vec) (emit-ids-row (compactvecindex-ids ix) k kk bo i 0 s1 out)))
+         (batch-search-loop ix qs k kk bo pb (fx+ i 1) s1 ei eu out1)))))
 
   ;; Overflow-safe lane count for an nq x k batch result (clamps above 33,554,432 to 33,554,433 so allocation fails cleanly).
   (def- compact-batch-lanes ((nq i64) (k i64)) -> i64
@@ -724,16 +724,15 @@
             (compact-f64-zeros (scratch-len-for nl kk np))
             (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make lanes -1))))))
 
-  ;; Emit top-r candidate positions from sorted coarse beam at bo into out[i*r..], then continue coarse batch loop.
-  (def- emit-pos-next ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (bo i64) (pb i64) (i i64) (j i64)
-                       (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
+  ;; Copy top-r candidate positions from sorted coarse beam at bo (borrowing s) into out[i*r..].
+  (def- emit-pos-row ((r i64) (rr i64) (bo i64) (i i64) (j i64) (s &f64-vec) (out !i32-vec)) -> !i32-vec
     (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j rr) (not (f64< (f64-vec-ref s o) 1.0e299)))
-        (coarse-batch-loop ix qs r rr bo pb (fx+ i 1) s ei eu out)
+        out
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (emit-pos-next ix qs r rr bo pb i (fx+ j 1) s ei eu (i32-vec-set out (fx+ (fx* i r) j) p))))))
+          (emit-pos-row r rr bo i (fx+ j 1) s (i32-vec-set out (fx+ (fx* i r) j) p))))))
 
-  ;; Pure coarse candidate batch loop (returns list positions for external or parallel reranking).
+  ;; Strictly self-tail-recursive coarse candidate batch loop (O(1) Wasm32 stack).
   (def- coarse-batch-loop ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (bo i64) (pb i64) (i i64)
                           (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
     (cond
@@ -743,8 +742,9 @@
       (t
        (let* ((q (compact-prep (compactvecindex-mc ix) (vec-ref qs i)))
               (lut (build-lut ix q))
-              ((s1 !f64-vec) (coarse-run s ix q lut rr bo pb ei eu)))
-         (emit-pos-next ix qs r rr bo pb i 0 s1 ei eu out)))))
+              ((s1 !f64-vec) (coarse-run s ix q lut rr bo pb ei eu))
+              ((out1 !i32-vec) (emit-pos-row r rr bo i 0 s1 out)))
+         (coarse-batch-loop ix qs r rr bo pb (fx+ i 1) s1 ei eu out1)))))
 
   ;; Pure batch coarse candidate scan (--caps none, pmap-safe): nq*r list positions, row-major and -1 padded.
   (def compact-coarse-batch ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64)) -> i32-vec
