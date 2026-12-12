@@ -825,13 +825,32 @@ private fun xaAcrRtSchedDeliveryWakeLoop(): Any? {
                                             listOf("call-void", "rt_acr_runq_push_locked", "w", "act")
                                         ),
                                         listOf(
-                                            "if",
+                                            "let",
+                                            listOf(listOf("w_cl1", "i64", 0L)),
+                                            listOf("if", listOf("==", "w", "cur_w"), xaAcrClLenSetForm("w", "w_cl1")),
                                             listOf(
-                                                "!=",
-                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
-                                                0L
-                                            ),
-                                            listOf("set!", "wake_peer", 1L)
+                                                "let",
+                                                listOf(listOf("ql", "i64", listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 152L), "w_cl1"))),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "or",
+                                                        listOf("<=", "ql", 2L),
+                                                        listOf("==", listOf("and", "ql", 255L), 0L),
+                                                        listOf(
+                                                            "!=",
+                                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                                            0L
+                                                        ),
+                                                        listOf(
+                                                            "<=",
+                                                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L),
+                                                            256L
+                                                        )
+                                                    ),
+                                                    listOf("set!", "wake_peer", 1L)
+                                                )
+                                            )
                                         ),
                                         listOf(
                                             "if",

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 0 structs | 14 effectful]
+// [Alien pure view (ts) | 81 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3139,12 +3139,58 @@ export function xaAcrSelftestX64Android(): unknown {
   }
 }
 
+/** True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe). */
+// local
+function xaAcrCFormHasSubP(wl: unknown, needle: unknown): unknown {
+  if ((wl === null)) {
+    return null;
+  } else if (al_equal(head(wl), needle)) {
+    return true;
+  } else if (pairp(head(wl))) {
+    return xaAcrCFormHasSubP(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), needle);
+  } else {
+    return xaAcrCFormHasSubP(tail(wl), needle);
+  }
+}
+
+/** Find named `(routine name ...)` form in `forms`, or nil. */
+// local
+function xaAcrCFindRoutine(forms: unknown, name: unknown): unknown {
+  if ((forms === null)) {
+    return null;
+  } else if ((pairp(head(forms)) &&
+    al_equal(al_str(head(head(forms))), "routine") &&
+    al_equal(nth(1n, head(forms)), name))) {
+    return head(forms);
+  } else {
+    return xaAcrCFindRoutine(tail(forms), name);
+  }
+}
+
+/** Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger. */
+// local
+function xaAcrCCheckDekkerPeerWake(): unknown {
+  const rforms = xaAcrManRtForms(xaAcrRtManifest());
+  const sp = xaAcrCFindRoutine(rforms, "rt_acr_spawn");
+  const dl = xaAcrCFindRoutine(rforms, "rt_acr_deliver_msg");
+  const qlPat = [sym("<="), sym("ql"), 2n];
+  if ((!((!(sp === null)) &&
+    (!(dl === null)) &&
+    al_truthy(xaAcrCFormHasSubP([sp], qlPat)) &&
+    al_truthy(xaAcrCFormHasSubP([dl], qlPat))))) {
+    throw new Error("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate");
+  } else {
+    return true;
+  }
+}
+
 /**
  * Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
  * par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
  */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestAll(): unknown {
+  const _dk = xaAcrCCheckDekkerPeerWake();
   const r1 = xaAcrSelftestManifest();
   const _1 = xaAcrCShowSelftest(r1);
   const r2 = xaAcrSelftestAsmSignature();
