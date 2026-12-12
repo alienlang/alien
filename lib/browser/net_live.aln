@@ -270,14 +270,15 @@
   (def- strip-hdr-map ((hm (map str str))) -> (map str str)
     (pairs-to-hdr-map (anet5-strip-hdr-pairs (hdr-map-to-pairs (map-keys hm) hm nil) nil) (map)))
 
-  ;; Flatten acr_http response header map (values may be str or list of str) into lowercase (map str str).
-  (def- flatten-hdr-val ((v any)) -> str
+  ;; Flatten acr_http response header value (str or list of str) into a single string.
+  (def- flatten-hdr-val ((v (or str (list str)))) -> str
     (cond
       ((stringp v) v)
       ((and (pairp v) (stringp (car v))) (car v))
       (t "")))
 
-  (def- normalize-resp-hdrs ((hm any) (ks (list str)) (acc (map str str))) -> (map str str)
+  ;; Normalize acr_http response header map into lowercase (map str str).
+  (def- normalize-resp-hdrs ((hm (map str (or str (list str)))) (ks (list str)) (acc (map str str))) -> (map str str)
     (if (null ks)
       acc
       (let* ((k (car ks)) (v (flatten-hdr-val (get hm k))))
@@ -553,13 +554,19 @@
       ((hp/DlTls c) (let ((_ (xa-try (lambda () -> bool (tls/acr-tls-close c))))) t))
       (_ t)))
 
+  ;; Convert header pairs into an HttpClientResp-compatible header map (lowercase keys).
+  (def- norm-hdr-pairs-client-loop ((ps (list (pair str str)))
+                                    (acc (map str (or str (list str))))) -> (map str (or str (list str)))
+    (if (null ps) acc
+      (norm-hdr-pairs-client-loop (cdr ps) (put acc (bytes-ascii-downcase (car (car ps))) (cdr (car ps))))))
+
   ;; Perform one deadline-bounded DNS-rebind-safe HTTPS exchange using tls/acr-tls-write-deadline
   ;; and hc/tls-read-http-response-ex so slowloris or half-open peers cannot hang writes or reads.
   (def- https-fetch-dial-deadline ((dial-ip str) (port i64) (sni str) (method str) (req-path str)
                                    (headers (map str str)) (body str) (tls-opts (map sym str))
                                    (timeout-ms i64) (max-resp-bytes i64))
-      -> (? (map sym any)) (!io !fs-ro !try)
-    (let* ((tmo (if (fx> timeout-ms 0) timeout-ms 10000))
+      -> (? hc/HttpClientResp) (!io !fs-ro !try)
+    (let* ((tmo (cond ((fx<= timeout-ms 0) 10000) ((fx> timeout-ms 86400000) 86400000) (t timeout-ms)))
            (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
            (conn (hc/tls-connect-safe dial-ip port sni (put tls-opts 'timeout-ms (str tmo)))))
       (if (null conn)
@@ -575,7 +582,9 @@
               (if (null rp)
                 nil
                 (map (quote :status) (hc/httprespex-status rp)
-                     (quote :headers) (norm-hdr-pairs-loop (hc/httprespex-header-list rp) (map))
+                     (quote :reason) ""
+                     (quote :version) "HTTP/1.1"
+                     (quote :headers) (norm-hdr-pairs-client-loop (hc/httprespex-header-list rp) (map))
                      (quote :body) (hc/httprespex-body rp)))))))))
 
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).

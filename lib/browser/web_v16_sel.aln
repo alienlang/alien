@@ -717,17 +717,20 @@
     (let ((tab ";display;position;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;padding;border;border-radius;color;background;background-color;background-image;box-shadow;opacity;transform;filter;overflow;overflow-x;overflow-y;z-index;flex;flex-direction;flex-wrap;justify-content;align-items;gap;row-gap;column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;aspect-ratio;object-fit;font-size;font-weight;font-family;line-height;text-align;content;"))
       (str-contains-at? tab (cat ";" p ";") 0 (len tab) (fx+ (len p) 2))))
 
-  ;; Evaluate CSS @supports condition (`(prop: val)`, `not (...)`, `and`, `or`; depth <= 4, clauses <= 8).
+  ;; Evaluate CSS @supports condition (`(prop: val)`, `not (...)`, `and`, `or`; depth <= 4).
   (def v16-supports-matches? ((cond-str str)) -> bool
-    (supports-go (bytes-ascii-downcase (trim cond-str)) 0))
+    (fx= (supports-go (bytes-ascii-downcase (trim cond-str)) 0) 1))
 
-  (def- supports-go ((s str) (d i64)) -> bool
+  ;; Tri-state @supports evaluator (1 = supported, 0 = unsupported, -1 = invalid or depth overflow).
+  ;; Returning -1 on overflow prevents an outer `not (...)` from inverting depth exhaustion into true.
+  (def- supports-go ((s str) (d i64)) -> i64
     (if (or (fx= (len s) 0) (fx> d 4))
-      nil
+      -1
       (let ((n (len s)))
         (cond
           ((and (fx>= n 4) (equal (sub s 0 4) "not "))
-           (not (supports-go (trim (sub s 4 n)) (fx+ d 1))))
+           (let ((r (supports-go (trim (sub s 4 n)) (fx+ d 1))))
+             (cond ((fx= r 1) 0) ((fx= r 0) 1) (t -1))))
           ((and (fx>= n 2) (fx= (byte s 0) 40) (fx= (find-close-paren s 1 n 1) (fx- n 1)))
            (let* ((inner (trim (sub s 1 (fx- n 1))))
                   (in-n (len inner))
@@ -740,17 +743,23 @@
                (let ((cp (find-b inner 0 in-n 58)))
                  (if (fx>= cp 0)
                    (let ((p (trim (sub inner 0 cp))) (v (trim (sub inner (fx+ cp 1) in-n))))
-                     (and (fx> (len v) 0) (supported-css-prop? p)))
+                     (if (and (fx> (len v) 0) (supported-css-prop? p)) 1 0))
                    (supports-go inner (fx+ d 1)))))))
           (t
            (let ((op-and (find-kw-top s 0 n " and " 0))
                  (op-or (find-kw-top s 0 n " or " 0)))
              (cond
-               ((fx>= op-or 0) (or (supports-go (trim (sub s 0 op-or)) (fx+ d 1))
-                                   (supports-go (trim (sub s (fx+ op-or 4) n)) (fx+ d 1))))
-               ((fx>= op-and 0) (and (supports-go (trim (sub s 0 op-and)) (fx+ d 1))
-                                     (supports-go (trim (sub s (fx+ op-and 5) n)) (fx+ d 1))))
-               (t nil))))))))
+               ((fx>= op-or 0)
+                (let ((a (supports-go (trim (sub s 0 op-or)) (fx+ d 1))))
+                  (if (fx= a 1) 1
+                    (let ((b (supports-go (trim (sub s (fx+ op-or 4) n)) (fx+ d 1))))
+                      (cond ((fx= b 1) 1) ((and (fx= a 0) (fx= b 0)) 0) (t -1))))))
+               ((fx>= op-and 0)
+                (let ((a (supports-go (trim (sub s 0 op-and)) (fx+ d 1))))
+                  (if (fx= a 0) 0
+                    (let ((b (supports-go (trim (sub s (fx+ op-and 5) n)) (fx+ d 1))))
+                      (cond ((fx= b 0) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1))))))
+               (t -1))))))))
 
   (def- find-kw-top ((s str) (i i64) (n i64) (kw str) (d i64)) -> i64
     (let ((kn (len kw)))
@@ -770,38 +779,58 @@
   (def- sel-strip-inert ((tg str)) -> str
     (if (and (fx> (len tg) 7) (equal (sub tg 0 7) "#inert:")) (sub tg 7 (len tg)) tg))
 
-  (struct SelAcc (id i64) (nxt i64) (nodes (map i64 SelNode)) (d2u (map i64 i64)) (cids (list i64)))
+  ;; Explicit heap frame for O(1)-stack pre-order SelDoc construction on Wasm32.
+  (struct SelFrame
+    (did i64)
+    (uid i64)
+    (tg str)
+    (attrs (map str str))
+    (par-id i64)
+    (inert bool)
+    (rem (list lp/LegacyNode))
+    (rev-cids (list i64)))
 
-  (def- sel-build-kids ((cs (list lp/LegacyNode)) (par-id i64) (nxt i64)
-                        (nodes (map i64 SelNode)) (d2u (map i64 i64)) (cids (list i64)))
-      -> SelAcc
-    (if (null cs)
-      (make-selacc par-id nxt nodes d2u (reverse cids))
-      (let* ((c (car cs))
-             (tg (lp/legacynode-tag c)))
-        (if (equal tg "#text")
-          ;; Advance nxt by 1 to stay 1:1 with legacy_parse/assign-uniq-node pre-order numbering!
-          (sel-build-kids (cdr cs) par-id (fx+ nxt 1) nodes d2u cids)
-          (let ((r (sel-build-node c par-id nxt nodes d2u)))
-            (sel-build-kids (cdr cs) par-id (selacc-nxt r) (selacc-nodes r) (selacc-d2u r) (cons (selacc-id r) cids)))))))
-
-  (def- sel-build-node ((nd lp/LegacyNode) (par-id i64) (nxt i64)
-                        (nodes (map i64 SelNode)) (d2u (map i64 i64)))
-      -> SelAcc
-    (let* ((did nxt)
-           (raw-uid (lp/legacynode-dom-id nd))
+  ;; Build a SelFrame for element node `nd` at pre-order id `did` under `par-id`.
+  (def- sel-make-frame ((nd lp/LegacyNode) (did i64) (par-id i64)) -> SelFrame
+    (let* ((raw-uid (lp/legacynode-dom-id nd))
            (uid (if (fx> raw-uid 0) raw-uid did))
            (tg0 (lp/legacynode-tag nd))
            (inert (sel-is-inert-tag? tg0))
-           (tg (fast-lo (sel-strip-inert tg0)))
-           (kr (sel-build-kids (lp/legacynode-children nd) did (fx+ nxt 1) nodes d2u nil))
-           (sn (make-selnode did uid tg (lp/legacynode-attrs nd) par-id (selacc-cids kr) inert)))
-      (make-selacc did (selacc-nxt kr) (put (selacc-nodes kr) did sn) (put (selacc-d2u kr) did uid) nil)))
+           (tg (fast-lo (sel-strip-inert tg0))))
+      (make-selframe did uid tg (lp/legacynode-attrs nd) par-id inert (lp/legacynode-children nd) nil)))
+
+  ;; O(1)-stack iterative pre-order builder staying 1:1 with legacy_parse pre-order dom-id numbering.
+  (def- sel-build-loop ((stk (list SelFrame)) (nxt i64) (nodes (map i64 SelNode)) (d2u (map i64 i64))) -> SelDoc
+    (let* ((fr (car stk))
+           (rst (cdr stk))
+           (rem (selframe-rem fr)))
+      (if (null rem)
+        (let* ((did (selframe-did fr))
+               (uid (selframe-uid fr))
+               (sn (make-selnode did uid (selframe-tg fr) (selframe-attrs fr)
+                     (selframe-par-id fr) (reverse (selframe-rev-cids fr)) (selframe-inert fr)))
+               (nodes1 (put nodes did sn))
+               (d2u1 (put d2u did uid)))
+          (if (null rst)
+            (make-seldoc nodes1 d2u1 did nil)
+            (let* ((pfr (car rst))
+                   (pfr1 (make-selframe (selframe-did pfr) (selframe-uid pfr) (selframe-tg pfr)
+                           (selframe-attrs pfr) (selframe-par-id pfr) (selframe-inert pfr)
+                           (selframe-rem pfr) (cons did (selframe-rev-cids pfr)))))
+              (sel-build-loop (cons pfr1 (cdr rst)) nxt nodes1 d2u1))))
+        (let* ((c (car rem))
+               (fr1 (make-selframe (selframe-did fr) (selframe-uid fr) (selframe-tg fr)
+                      (selframe-attrs fr) (selframe-par-id fr) (selframe-inert fr)
+                      (cdr rem) (selframe-rev-cids fr))))
+          (if (equal (lp/legacynode-tag c) "#text")
+            ;; Advance nxt by 1 to stay 1:1 with legacy_parse/assign-uniq-node pre-order numbering!
+            (sel-build-loop (cons fr1 rst) (fx+ nxt 1) nodes d2u)
+            (sel-build-loop (cons (sel-make-frame c nxt (selframe-did fr)) (cons fr1 rst))
+              (fx+ nxt 1) nodes d2u))))))
 
   ;; Build a normalized SelDoc (unique positive pre-order dom-id >= 1, never -1) from any LegacyDoc.
   (def seldoc-from-legacy ((doc lp/LegacyDoc)) -> SelDoc
-    (let ((r (sel-build-node (lp/legacydoc-root doc) 0 1 (map) (map))))
-      (make-seldoc (selacc-nodes r) (selacc-d2u r) (selacc-id r) nil)))
+    (sel-build-loop (list (sel-make-frame (lp/legacydoc-root doc) 1 0)) 2 (map) (map)))
 
   ;; Look up stable UID for normalized dom-id (returns 0 if absent).
   (def seldoc-uid-of ((sd SelDoc) (dom-id i64)) -> i64
@@ -835,11 +864,13 @@
                 (vn (unquote-css (trim (sub tr (fx+ eq 1) n)))))
            (match-attr-op? (has attrs kn) (get-or attrs kn "") op has-op vn))))))
 
-  (def- sel-match-pseudo ((sd SelDoc) (sn SelNode) (pnm str) (arg str) (st0 i64)) -> (pair bool i64)
+  ;; Match one pseudo-class on SelNode with depth <= 4; budget/depth exhaustion fails closed even inside `:not()`.
+  (def- sel-match-pseudo ((sd SelDoc) (sn SelNode) (pnm str) (arg str) (dep i64) (st0 i64)) -> (pair bool i64)
     (let* ((nid (selnode-dom-id sn)) (par (selnode-parent sn))
            (psn (get-or (seldoc-nodes sd) par nil))
            (sibs (if (null psn) nil (selnode-children psn))))
       (cond
+        ((fx> st0 256) (cons nil st0))
         ((equal pnm "first-child")
          (let ((pr (sel-sib-pos sibs nid 0 0))) (cons (fx= (car pr) 1) (fx+ st0 1))))
         ((equal pnm "last-child")
@@ -856,39 +887,39 @@
         ((equal pnm "hover") (cons (has (selnode-attrs sn) "__hover") (fx+ st0 1)))
         ((equal pnm "focus") (cons (has (selnode-attrs sn) "__focus") (fx+ st0 1)))
         ((equal pnm "not")
-         (if (fx= (len arg) 0) (cons nil (fx+ st0 1))
-           (let ((r (sel-match-list sd nid arg 0 (len arg) (fx+ st0 1))))
-             (cons (not (car r)) (cdr r)))))
+         (if (or (fx= (len arg) 0) (fx>= dep 4)) (cons nil 257)
+           (let ((r (sel-match-list sd nid arg 0 (len arg) (fx+ dep 1) (fx+ st0 1))))
+             (if (fx> (cdr r) 256) (cons nil (cdr r)) (cons (not (car r)) (cdr r))))))
         ((or (equal pnm "is") (equal pnm "where"))
-         (if (fx= (len arg) 0) (cons nil (fx+ st0 1))
-           (sel-match-list sd nid arg 0 (len arg) (fx+ st0 1))))
+         (if (or (fx= (len arg) 0) (fx>= dep 4)) (cons nil 257)
+           (sel-match-list sd nid arg 0 (len arg) (fx+ dep 1) (fx+ st0 1))))
         (t (cons nil (fx+ st0 1))))))
 
-  (def- sel-match-comp-go ((sd SelDoc) (sn SelNode) (s str) (i i64) (end i64) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-comp-go ((sd SelDoc) (sn SelNode) (s str) (i i64) (end i64) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((fx> st0 256) (cons nil st0))
       ((fx>= i end) (cons t st0))
       (t
        (let ((b (byte s i)))
          (cond
-           ((fx= b 42) (sel-match-comp-go sd sn s (fx+ i 1) end (fx+ st0 1)))
+           ((fx= b 42) (sel-match-comp-go sd sn s (fx+ i 1) end dep (fx+ st0 1)))
            ((fx= b 35)
             (let* ((e (simple-tok-end s (fx+ i 1) end)) (want (unesc-ident (sub s (fx+ i 1) e))))
               (if (and (fx> (len want) 0) (equal (sel-attr-ci (selnode-attrs sn) "id") want))
-                (sel-match-comp-go sd sn s e end (fx+ st0 1))
+                (sel-match-comp-go sd sn s e end dep (fx+ st0 1))
                 (cons nil (fx+ st0 1)))))
            ((fx= b 46)
             (let* ((e (simple-tok-end s (fx+ i 1) end)) (want (unesc-ident (sub s (fx+ i 1) e)))
                    (cv (sel-attr-ci (selnode-attrs sn) "class")))
               (if (and (fx> (len want) 0) (has-word-tok? cv want 0 (len cv) (len want)))
-                (sel-match-comp-go sd sn s e end (fx+ st0 1))
+                (sel-match-comp-go sd sn s e end dep (fx+ st0 1))
                 (cons nil (fx+ st0 1)))))
            ((fx= b 91)
             (let ((rb (find-close-brack s (fx+ i 1) end 0)))
               (cond
                 ((fx< rb 0) (cons nil (fx+ st0 1)))
                 ((sel-attr-cond-match? (selnode-attrs sn) (sub s (fx+ i 1) rb))
-                 (sel-match-comp-go sd sn s (fx+ rb 1) end (fx+ st0 1)))
+                 (sel-match-comp-go sd sn s (fx+ rb 1) end dep (fx+ st0 1)))
                 (t (cons nil (fx+ st0 1))))))
            ((fx= b 58)
             (let* ((j (if (and (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 58)) (fx+ i 2) (fx+ i 1)))
@@ -897,39 +928,39 @@
               (if (and (fx< e end) (fx= (byte s e) 40))
                 (let ((rp (find-close-paren s (fx+ e 1) end 1)))
                   (if (fx< rp 0) (cons nil (fx+ st0 1))
-                    (let ((pr (sel-match-pseudo sd sn pnm (trim (sub s (fx+ e 1) rp)) (fx+ st0 1))))
-                      (if (car pr) (sel-match-comp-go sd sn s (fx+ rp 1) end (cdr pr)) pr))))
-                (let ((pr (sel-match-pseudo sd sn pnm "" (fx+ st0 1))))
-                  (if (car pr) (sel-match-comp-go sd sn s e end (cdr pr)) pr)))))
+                    (let ((pr (sel-match-pseudo sd sn pnm (trim (sub s (fx+ e 1) rp)) dep (fx+ st0 1))))
+                      (if (car pr) (sel-match-comp-go sd sn s (fx+ rp 1) end dep (cdr pr)) pr))))
+                (let ((pr (sel-match-pseudo sd sn pnm "" dep (fx+ st0 1))))
+                  (if (car pr) (sel-match-comp-go sd sn s e end dep (cdr pr)) pr)))))
            (t
             (let* ((e (simple-tok-end s i end)) (want (fast-lo (unesc-ident (sub s i e)))))
               (if (and (fx> e i) (equal (selnode-tag sn) want))
-                (sel-match-comp-go sd sn s e end (fx+ st0 1))
+                (sel-match-comp-go sd sn s e end dep (fx+ st0 1))
                 (cons nil (fx+ st0 1))))))))))
 
-  (def- sel-match-comp ((sd SelDoc) (nid i64) (comp str) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-comp ((sd SelDoc) (nid i64) (comp str) (dep i64) (st0 i64)) -> (pair bool i64)
     (let ((sn (get-or (seldoc-nodes sd) nid nil)))
       (if (or (null sn) (selnode-inert sn) (fx= (len comp) 0))
         (cons nil (fx+ st0 1))
-        (sel-match-comp-go sd sn comp 0 (len comp) st0))))
+        (sel-match-comp-go sd sn comp 0 (len comp) dep st0))))
 
-  (def- sel-match-anc ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-anc ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((or (fx<= nid 0) (fx> st0 256)) (cons nil st0))
       (t
-       (let ((r (sel-match-chain sd nid toks (fx+ st0 1))))
-         (if (car r) r
+       (let ((r (sel-match-chain sd nid toks dep (fx+ st0 1))))
+         (if (or (car r) (fx> (cdr r) 256)) r
            (let ((sn (get-or (seldoc-nodes sd) nid nil)))
-             (if (null sn) (cons nil (cdr r)) (sel-match-anc sd (selnode-parent sn) toks (cdr r)))))))))
+             (if (null sn) (cons nil (cdr r)) (sel-match-anc sd (selnode-parent sn) toks dep (cdr r)))))))))
 
-  (def- sel-match-prevs ((sd SelDoc) (sibs (list i64)) (cur i64) (toks (list (pair i64 str))) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-prevs ((sd SelDoc) (sibs (list i64)) (cur i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((or (fx<= cur 0) (fx> st0 256)) (cons nil st0))
       (t
-       (let ((r (sel-match-chain sd cur toks (fx+ st0 1))))
-         (if (car r) r (sel-match-prevs sd sibs (sel-prev-sib sibs cur 0) toks (cdr r)))))))
+       (let ((r (sel-match-chain sd cur toks dep (fx+ st0 1))))
+         (if (or (car r) (fx> (cdr r) 256)) r (sel-match-prevs sd sibs (sel-prev-sib sibs cur 0) toks dep (cdr r)))))))
 
-  (def- sel-match-chain ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-chain ((sd SelDoc) (nid i64) (toks (list (pair i64 str))) (dep i64) (st0 i64)) -> (pair bool i64)
     (cond
       ((null toks) (cons t st0))
       ((or (fx<= nid 0) (fx> st0 256)) (cons nil st0))
@@ -938,7 +969,7 @@
               (comb (car tk))
               (comp (cdr tk))
               (rest (cdr toks))
-              (r0 (sel-match-comp sd nid comp st0)))
+              (r0 (sel-match-comp sd nid comp dep st0)))
          (cond
            ((not (car r0)) r0)
            ((null rest) r0)
@@ -947,50 +978,61 @@
                    (par (if (null sn) 0 (selnode-parent sn)))
                    (psn (get-or (seldoc-nodes sd) par nil))
                    (sibs (if (null psn) nil (selnode-children psn))))
+              ;; Combinator codes from parse-complex-go: 1=' ' (descendant), 2='>' (child), 3='+' (adj sib), 4='~' (gen sib).
               (cond
-                ((fx= comb 1) (sel-match-chain sd par rest (fx+ (cdr r0) 1)))
-                ((fx= comb 0) (sel-match-anc sd par rest (fx+ (cdr r0) 1)))
-                ((fx= comb 2) (sel-match-chain sd (sel-prev-sib sibs nid 0) rest (fx+ (cdr r0) 1)))
-                ((fx= comb 3) (sel-match-prevs sd sibs (sel-prev-sib sibs nid 0) rest (fx+ (cdr r0) 1)))
+                ((fx= comb 1) (sel-match-anc sd par rest dep (fx+ (cdr r0) 1)))
+                ((fx= comb 2) (sel-match-chain sd par rest dep (fx+ (cdr r0) 1)))
+                ((fx= comb 3) (sel-match-chain sd (sel-prev-sib sibs nid 0) rest dep (fx+ (cdr r0) 1)))
+                ((fx= comb 4) (sel-match-prevs sd sibs (sel-prev-sib sibs nid 0) rest dep (fx+ (cdr r0) 1)))
                 (t (cons nil (cdr r0)))))))))))
 
-  (def- sel-match-list ((sd SelDoc) (nid i64) (s str) (i i64) (end i64) (st0 i64)) -> (pair bool i64)
+  (def- sel-match-list ((sd SelDoc) (nid i64) (s str) (i i64) (end i64) (dep i64) (st0 i64)) -> (pair bool i64)
     (if (or (fx>= i end) (fx> st0 256))
       (cons nil st0)
       (let* ((cm (find-top-comma s i end 0))
              (seg-end (if (fx< cm 0) end cm))
              (seg (trim (sub s i seg-end)))
              (toks (parse-complex-go seg 0 (len seg) 0 nil))
-             (r (if (null toks) (cons nil (fx+ st0 1)) (sel-match-chain sd nid toks (fx+ st0 1)))))
+             (r (if (null toks) (cons nil (fx+ st0 1)) (sel-match-chain sd nid toks dep (fx+ st0 1)))))
         (cond
-          ((car r) r)
+          ((or (car r) (fx> (cdr r) 256)) r)
           ((fx< cm 0) r)
-          (t (sel-match-list sd nid s (fx+ cm 1) end (cdr r)))))))
+          (t (sel-match-list sd nid s (fx+ cm 1) end dep (cdr r)))))))
 
   ;; Match a CSS selector list against normalized dom-id in browser-local SelDoc (256-step budget, zero css_selector).
   (def sel-matches-selector? ((sd SelDoc) (dom-id i64) (sel str)) -> bool
     (let ((tr (trim sel)))
       (if (or (fx= (len tr) 0) (fx> (len tr) 512) (not (v16-selector-valid? tr)))
         nil
-        (car (sel-match-list sd dom-id tr 0 (len tr) 0)))))
-  ;; Lightweight compound selector matcher for standalone element metadata (reuses simple-tok-end/find-close-brack/nth-matches?).
-  (def- mc-go ((s str) (i i64) (end i64) (tg str) (id-v str) (cls str) (attrs (map str str)) (cidx i64) (ccnt i64) (st i64)) -> bool
+        (let ((r (sel-match-list sd dom-id tr 0 (len tr) 0 0)))
+          (and (car r) (fx<= (cdr r) 256))))))
+
+  ;; Lightweight compound selector matcher threading a global step budget (<= 64) and nesting depth (<= 4)
+  ;; so `:not(...)` never inverts budget or depth exhaustion into a false-positive match.
+  (def- mc-go ((s str) (i i64) (end i64) (tg str) (id-v str) (cls str) (attrs (map str str))
+               (cidx i64) (ccnt i64) (dep i64) (st i64)) -> (pair bool i64)
     (cond
-      ((fx> st 64) nil) ((fx>= i end) t)
+      ((fx> st 64) (cons nil st))
+      ((fx>= i end) (cons t st))
       (t
        (let ((b (byte s i)))
          (cond
-           ((fx= b 42) (mc-go s (fx+ i 1) end tg id-v cls attrs cidx ccnt (fx+ st 1)))
+           ((fx= b 42) (mc-go s (fx+ i 1) end tg id-v cls attrs cidx ccnt dep (fx+ st 1)))
            ((fx= b 35)
             (let ((e (simple-tok-end s (fx+ i 1) end)))
-              (and (equal id-v (unesc-ident (sub s (fx+ i 1) e))) (mc-go s e end tg id-v cls attrs cidx ccnt (fx+ st 1)))))
+              (if (equal id-v (unesc-ident (sub s (fx+ i 1) e)))
+                (mc-go s e end tg id-v cls attrs cidx ccnt dep (fx+ st 1))
+                (cons nil (fx+ st 1)))))
            ((fx= b 46)
             (let* ((e (simple-tok-end s (fx+ i 1) end)) (w (unesc-ident (sub s (fx+ i 1) e))))
-              (and (has-word-tok? cls w 0 (len cls) (len w)) (mc-go s e end tg id-v cls attrs cidx ccnt (fx+ st 1)))))
+              (if (has-word-tok? cls w 0 (len cls) (len w))
+                (mc-go s e end tg id-v cls attrs cidx ccnt dep (fx+ st 1))
+                (cons nil (fx+ st 1)))))
            ((fx= b 91)
             (let ((rb (find-close-brack s (fx+ i 1) end 0)))
-              (and (fx>= rb 0) (sel-attr-cond-match? attrs (sub s (fx+ i 1) rb))
-                   (mc-go s (fx+ rb 1) end tg id-v cls attrs cidx ccnt (fx+ st 1)))))
+              (if (and (fx>= rb 0) (sel-attr-cond-match? attrs (sub s (fx+ i 1) rb)))
+                (mc-go s (fx+ rb 1) end tg id-v cls attrs cidx ccnt dep (fx+ st 1))
+                (cons nil (fx+ st 1)))))
            ((fx= b 58)
             (let* ((j (if (and (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 58)) (fx+ i 2) (fx+ i 1)))
                    (e0 (simple-tok-end s j end))
@@ -1001,24 +1043,32 @@
                    (rp (if has-p (find-close-paren s (fx+ e 1) end 1) e))
                    (arg (if (and has-p (fx> rp e)) (trim (sub s (fx+ e 1) rp)) ""))
                    (nxt (if has-p (fx+ rp 1) e))
-                   (ok (cond
-                         ((and has-p (fx< rp 0)) nil)
-                         ((equal pnm "first-child") (fx= cidx 1))
-                         ((equal pnm "last-child") (and (fx> cidx 0) (fx= cidx ccnt)))
-                         ((equal pnm "only-child") (and (fx= cidx 1) (fx= ccnt 1)))
-                         ((equal pnm "nth-child") (and (fx> cidx 0) (nth-matches? arg cidx)))
-                         ((equal pnm "hover") (has attrs "__hover"))
-                         ((equal pnm "focus") (has attrs "__focus"))
-                         ((equal pnm "disabled") (has attrs "disabled"))
-                         ((equal pnm "checked") (has attrs "checked"))
-                         ((equal pnm "not") (and (fx> (len arg) 0) (not (mc-go arg 0 (len arg) tg id-v cls attrs cidx ccnt (fx+ st 1)))))
-                         (t nil))))
-              (and ok (mc-go s nxt end tg id-v cls attrs cidx ccnt (fx+ st 1)))))
+                   (pr (cond
+                         ((and has-p (fx< rp 0)) (cons nil (fx+ st 1)))
+                         ((equal pnm "first-child") (cons (fx= cidx 1) (fx+ st 1)))
+                         ((equal pnm "last-child") (cons (and (fx> cidx 0) (fx= cidx ccnt)) (fx+ st 1)))
+                         ((equal pnm "only-child") (cons (and (fx= cidx 1) (fx= ccnt 1)) (fx+ st 1)))
+                         ((equal pnm "nth-child") (cons (and (fx> cidx 0) (nth-matches? arg cidx)) (fx+ st 1)))
+                         ((equal pnm "hover") (cons (has attrs "__hover") (fx+ st 1)))
+                         ((equal pnm "focus") (cons (has attrs "__focus") (fx+ st 1)))
+                         ((equal pnm "disabled") (cons (has attrs "disabled") (fx+ st 1)))
+                         ((equal pnm "checked") (cons (has attrs "checked") (fx+ st 1)))
+                         ((equal pnm "not")
+                          (if (or (fx= (len arg) 0) (fx>= dep 4))
+                            (cons nil 65)
+                            (let ((r (mc-go arg 0 (len arg) tg id-v cls attrs cidx ccnt (fx+ dep 1) (fx+ st 1))))
+                              (if (fx> (cdr r) 64) (cons nil (cdr r)) (cons (not (car r)) (cdr r))))))
+                         (t (cons nil (fx+ st 1))))))
+              (if (car pr) (mc-go s nxt end tg id-v cls attrs cidx ccnt dep (cdr pr)) pr)))
            (t
             (let ((e (simple-tok-end s i end)))
-              (and (fx> e i) (equal tg (fast-lo (unesc-ident (sub s i e))))
-                   (mc-go s e end tg id-v cls attrs cidx ccnt (fx+ st 1))))))))))
+              (if (and (fx> e i) (equal tg (fast-lo (unesc-ident (sub s i e)))))
+                (mc-go s e end tg id-v cls attrs cidx ccnt dep (fx+ st 1))
+                (cons nil (fx+ st 1))))))))))
 
   (def v16-match-compound-elem? ((sel str) (tg str) (id-v str) (cls str) (attrs (map str str)) (cidx i64) (ccnt i64)) -> bool
     (let ((tr (trim sel)))
-      (and (fx> (len tr) 0) (fx<= (len tr) 512) (mc-go tr 0 (len tr) (fast-lo tg) id-v cls attrs cidx ccnt 0)))))
+      (if (or (fx= (len tr) 0) (fx> (len tr) 512))
+        nil
+        (let ((r (mc-go tr 0 (len tr) (fast-lo tg) id-v cls attrs cidx ccnt 0 0)))
+          (and (car r) (fx<= (cdr r) 64)))))))

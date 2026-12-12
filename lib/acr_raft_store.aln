@@ -80,20 +80,32 @@
   (def voters-has ((vs (list i64)) (id i64)) -> bool
     (cond ((null vs) nil) ((fx= (car vs) id) t) (t (voters-has (cdr vs) id))))
 
+  ;; Reverse-prepend an i64 prefix onto tail in O(1) stack.
+  (def- rev-i64-onto ((pre (list i64)) (tail (list i64))) -> (list i64)
+    (if (null pre) tail (rev-i64-onto (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+  (def- voters-add-go ((vs (list i64)) (id i64) (pre (list i64))) -> (list i64)
+    (cond
+      ((null vs) (rev-i64-onto pre (list id)))
+      ((fx= (car vs) id) (rev-i64-onto pre vs))
+      ((fx< id (car vs)) (rev-i64-onto pre (cons id vs)))
+      (t (voters-add-go (cdr vs) id (cons (car vs) pre)))))
+
   ;; Insert id into sorted voter list vs without duplicates.
   (def voters-add ((vs (list i64)) (id i64)) -> (list i64)
+    (voters-add-go vs id nil))
+
+  ;; Tail-recursive removal of id from voter list vs (O(1) stack).
+  (def- voters-rem-go ((vs (list i64)) (id i64) (pre (list i64))) -> (list i64)
     (cond
-      ((null vs) (list id))
-      ((fx= (car vs) id) vs)
-      ((fx< id (car vs)) (cons id vs))
-      (t (cons (car vs) (voters-add (cdr vs) id)))))
+      ((null vs) (reverse pre))
+      ((fx= (car vs) id) (rev-i64-onto pre (cdr vs)))
+      (t (voters-rem-go (cdr vs) id (cons (car vs) pre)))))
 
   ;; Remove id from voter list vs.
   (def voters-rem ((vs (list i64)) (id i64)) -> (list i64)
-    (cond
-      ((null vs) nil)
-      ((fx= (car vs) id) (cdr vs))
-      (t (cons (car vs) (voters-rem (cdr vs) id)))))
+    (voters-rem-go vs id nil))
 
   ;; Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
   (def- parse-node-id-loop ((s str) (i i64) (n i64) (acc i64)) -> i64

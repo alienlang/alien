@@ -630,34 +630,42 @@
 
   (def- join-strs ((xs (list str)) (sep str)) -> str (join-strs-go xs sep t (strbuf-new 64)))
 
-  ;; Shared pre-order positive dom-id >= 1 normalizer (never -1, including fallback-text-doc and JS-built trees).
-  (def- norm-kids-go ((cs (list LegacyNode)) (nid i64) (acc (list LegacyNode))) -> (pair (list LegacyNode) i64)
-    (if (null cs)
-      (cons (reverse acc) nid)
-      (let* ((pr (norm-node-go (car cs) nid)))
-        (norm-kids-go (cdr cs) (cdr pr) (cons (car pr) acc)))))
+  ;; Explicit heap frame for O(1)-stack pre-order unique dom-id assignment on Wasm32.
+  (struct UniqFrame
+    (tag str)
+    (attrs (map str str))
+    (text str)
+    (did i64)
+    (rem (list LegacyNode))
+    (rev-kids (list LegacyNode)))
 
-  (def- norm-node-go ((nd LegacyNode) (nid i64)) -> (pair LegacyNode i64)
-    (let* ((my-id (if (fx> (legacynode-dom-id nd) 0) (legacynode-dom-id nd) nid))
-           (nxt (if (fx> my-id nid) (fx+ my-id 1) (fx+ nid 1)))
-           (kr (norm-kids-go (legacynode-children nd) nxt nil)))
-      (cons (make-legacynode (legacynode-tag nd) (legacynode-attrs nd) (legacynode-text nd) (car kr) my-id)
-            (cdr kr))))
+  ;; Build a UniqFrame for node `nd` at pre-order id `did`.
+  (def- make-uniq-frame ((nd LegacyNode) (did i64)) -> UniqFrame
+    (make-uniqframe (legacynode-tag nd) (legacynode-attrs nd) (legacynode-text nd)
+      did (legacynode-children nd) nil))
 
-  ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (strictly distinct, never -1).
-  (def- assign-uniq-kids ((cs (list LegacyNode)) (nid i64) (acc (list LegacyNode))) -> (pair (list LegacyNode) i64)
-    (if (null cs)
-      (cons (reverse acc) nid)
-      (let ((pr (assign-uniq-node (car cs) nid)))
-        (assign-uniq-kids (cdr cs) (cdr pr) (cons (car pr) acc)))))
+  ;; O(1)-stack iterative pre-order dom-id >= 1 normalizer (exact 1:1 numbering with recursive pre-order).
+  (def- assign-uniq-loop ((stk (list UniqFrame)) (nxt i64)) -> LegacyNode
+    (let* ((fr (car stk))
+           (rst (cdr stk))
+           (rem (uniqframe-rem fr)))
+      (if (null rem)
+        (let ((built (make-legacynode (uniqframe-tag fr) (uniqframe-attrs fr) (uniqframe-text fr)
+                       (reverse (uniqframe-rev-kids fr)) (uniqframe-did fr))))
+          (if (null rst)
+            built
+            (let* ((pfr (car rst))
+                   (pfr1 (make-uniqframe (uniqframe-tag pfr) (uniqframe-attrs pfr) (uniqframe-text pfr)
+                           (uniqframe-did pfr) (uniqframe-rem pfr) (cons built (uniqframe-rev-kids pfr)))))
+              (assign-uniq-loop (cons pfr1 (cdr rst)) nxt))))
+        (let* ((c (car rem))
+               (fr1 (make-uniqframe (uniqframe-tag fr) (uniqframe-attrs fr) (uniqframe-text fr)
+                      (uniqframe-did fr) (cdr rem) (uniqframe-rev-kids fr))))
+          (assign-uniq-loop (cons (make-uniq-frame c nxt) (cons fr1 rst)) (fx+ nxt 1))))))
 
-  (def- assign-uniq-node ((nd LegacyNode) (nid i64)) -> (pair LegacyNode i64)
-    (let ((kr (assign-uniq-kids (legacynode-children nd) (fx+ nid 1) nil)))
-      (cons (make-legacynode (legacynode-tag nd) (legacynode-attrs nd) (legacynode-text nd) (car kr) nid)
-            (cdr kr))))
-
+  ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (O(1) call stack).
   (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode
-    (car (assign-uniq-node root 1)))
+    (assign-uniq-loop (list (make-uniq-frame root 1)) 2))
 
   ;; Return a copy of doc whose root LegacyNode tree carries strictly unique positive pre-order dom-id >= 1.
   (def legacydoc-with-normalized-ids ((doc LegacyDoc)) -> LegacyDoc

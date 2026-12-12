@@ -191,7 +191,10 @@
       acc
       (emit-text-lines (cdr lines) x (fx+ y lh) lh fs fg (cons (DDrawText x y fs fg (car lines)) acc))))
 
-  (def- emit-box-cmds ((bx lay/LayoutBox) (owned-bm (map i64 bool)) (acc (list DisplayCmd))) -> (list DisplayCmd)
+  ;; Emit a single LayoutBox's own paint/clip/text/hit commands (without descending into children).
+  ;; Returns (values next-acc pushed-clip?).
+  (def- emit-one-box-self ((bx lay/LayoutBox) (owned-bm (map i64 bool))
+                           (acc (list DisplayCmd))) -> (values (list DisplayCmd) bool)
     (let* ((rect (lay/layoutbox-rect bx))
            (st (lay/layoutbox-style bx))
            (k (lay/layoutbox-kind bx))
@@ -201,11 +204,10 @@
            (bw (ast/computedstyle-border-w-q4 st))
            (rad (ast/computedstyle-radius-q4 st))
            (clip? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
-           (a1
-             (cond
-               ((fx= (fxand bg 255) 0) acc)
-               ((fx> rad 0) (cons (DFillRoundedRect rect rad bg) acc))
-               (t (cons (DFillRect rect bg) acc))))
+           (a1 (cond
+                 ((fx= (fxand bg 255) 0) acc)
+                 ((fx> rad 0) (cons (DFillRoundedRect rect rad bg) acc))
+                 (t (cons (DFillRect rect bg) acc))))
            (a1b (if (and (or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG))) (has owned-bm nid))
                   (cons (DDrawBitmap rect nid) a1)
                   a1))
@@ -226,109 +228,95 @@
                   (cons (DHitRegion rect nid (HIT-ACTION) (lay/layoutbox-action-id bx)) a4))
                  ((and (fx= k (ast/NK-LINK)) (fx> (len (lay/layoutbox-link-url bx)) 0))
                   (cons (DHitRegion rect nid (HIT-LINK) nid) a4))
-                 (t a4)))
-           (a6 (emit-children-cmds (lay/layoutbox-children bx) owned-bm a5)))
-      (if clip? (cons (DPopClip) a6) a6)))
+                 (t a4))))
+      (values a5 clip?)))
 
-  (def- emit-children-cmds ((cs (list lay/LayoutBox)) (owned-bm (map i64 bool)) (acc (list DisplayCmd))) -> (list DisplayCmd)
-    (if (null cs) acc (emit-children-cmds (cdr cs) owned-bm (emit-box-cmds (car cs) owned-bm acc))))
+  ;; Prepend a child list in order onto an optional-box worklist (nil entries mark DPopClip).
+  (def- prepend-box-rev ((rev-cs (list lay/LayoutBox)) (tail (list (? lay/LayoutBox)))) -> (list (? lay/LayoutBox))
+    (if (null rev-cs) tail (prepend-box-rev (cdr rev-cs) (cons (car rev-cs) tail))))
 
-  ;; Build a flat DisplayCmd list from a LayoutBox tree (without bitmap bindings).
+  (def- prepend-boxes ((cs (list lay/LayoutBox)) (tail (list (? lay/LayoutBox)))) -> (list (? lay/LayoutBox))
+    (if (null cs) tail (prepend-box-rev (reverse cs) tail)))
+
+  ;; O(1)-stack iterative DisplayCmd emitter over an explicit worklist (nil = DPopClip sentinel).
+  (def- emit-work-cmds ((work (list (? lay/LayoutBox))) (owned-bm (map i64 bool))
+                        (acc (list DisplayCmd))) -> (list DisplayCmd)
+    (if (null work)
+      acc
+      (let ((item (car work)) (rest (cdr work)))
+        (if (null item)
+          (emit-work-cmds rest owned-bm (cons (DPopClip) acc))
+          (bind ((a5 (list DisplayCmd)) (clip? bool)) (emit-one-box-self item owned-bm acc)
+            (let* ((rest1 (if clip? (cons nil rest) rest))
+                   (work1 (prepend-boxes (lay/layoutbox-children item) rest1)))
+              (emit-work-cmds work1 owned-bm a5)))))))
+
+  ;; Build a flat DisplayCmd list from a LayoutBox tree (without bitmap bindings, O(1) Wasm32 stack).
   (def build-display-list ((root lay/LayoutBox)) -> (list DisplayCmd)
-    (reverse (emit-box-cmds root (map) nil)))
+    (reverse (emit-work-cmds (list root) (map) nil)))
 
   ;; Build a flat DisplayCmd list emitting DDrawBitmap for every NK-IMG/NK-SVG node present in owned-bm.
   (def build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
-    (reverse (emit-box-cmds root owned-bm nil)))
+    (reverse (emit-work-cmds (list root) owned-bm nil)))
 
-  ;; Visibility flags of a LayoutBox subtree's vertical ink hull against rows `[vy0, vy1)`, counting stroke overhang,
-  ;; wrapped text lines and all unclipped descendants (stops at overflow-clipped / NK-SCROLL containers).
-  ;; Bit 0: some ink starts above vy1; bit 1: some ink ends below vy0. The hull meets the rows iff both bits are set,
-  ;; so the walk stops as soon as the mask reaches 3 and allocates nothing.
-  ;; A bit already set in `acc` is never recomputed (the bottom-edge text-line math runs only while bit 1 is clear).
-  (def- box-ink-flags ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
-    (let* ((r (lay/layoutbox-rect bx))
-           (st (lay/layoutbox-style bx))
-           (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r))
-           (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (q4c (fx- ry bw)) vy1)) 1 0))
-           (b1 (if (not (fx= (fxand acc 2) 0))
-                 2
-                 (let* ((y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
-                        (lines (lay/layoutbox-lines bx))
-                        (y1 (if (null lines)
-                              y1-box
-                              (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
-                                     (lh (fx+ fs (fx/ fs 3)))
-                                     (y1-txt (q4-end ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
-                                (if (fx> y1-txt y1-box) y1-txt y1-box)))))
-                   (if (fx> y1 vy0) 2 0))))
-           (acc1 (fxor b0 b1))
-           (k (lay/layoutbox-kind bx)))
-      (if (or (fx= acc1 3) (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-        acc1
-        (children-ink-flags (lay/layoutbox-children bx) vy0 vy1 acc1))))
-
-  ;; Fold box-ink-flags over a child list, stopping early once both visibility bits are set.
-  (def- children-ink-flags ((cs (list lay/LayoutBox)) (vy0 i64) (vy1 i64) (acc i64)) -> i64
-    (if (or (null cs) (fx= acc 3))
+  ;; O(1)-stack iterative vertical ink-hull visibility fold over a LayoutBox worklist against rows `[vy0, vy1)`.
+  ;; Bit 0: some ink starts above vy1; bit 1: some ink ends below vy0. Stops as soon as mask reaches 3.
+  (def- box-ink-work ((work (list lay/LayoutBox)) (vy0 i64) (vy1 i64) (acc i64)) -> i64
+    (if (or (null work) (fx= acc 3))
       acc
-      (children-ink-flags (cdr cs) vy0 vy1 (box-ink-flags (car cs) vy0 vy1 acc))))
+      (let* ((bx (car work))
+             (r (lay/layoutbox-rect bx))
+             (st (lay/layoutbox-style bx))
+             (bw (ast/computedstyle-border-w-q4 st))
+             (ry (lay/rectq4-y r))
+             (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (q4c (fx- ry bw)) vy1)) 1 0))
+             (b1 (if (not (fx= (fxand acc 2) 0))
+                   2
+                   (let* ((y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
+                          (lines (lay/layoutbox-lines bx))
+                          (y1 (if (null lines)
+                                y1-box
+                                (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
+                                       (lh (fx+ fs (fx/ fs 3)))
+                                       (y1-txt (q4-end ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
+                                  (if (fx> y1-txt y1-box) y1-txt y1-box)))))
+                     (if (fx> y1 vy0) 2 0))))
+             (acc1 (fxor b0 b1))
+             (k (lay/layoutbox-kind bx))
+             (clipped? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))))
+        (cond
+          ((fx= acc1 3) 3)
+          (clipped? (box-ink-work (cdr work) vy0 vy1 acc1))
+          (t (box-ink-work (append (lay/layoutbox-children bx) (cdr work)) vy0 vy1 acc1))))))
 
-  ;; Emit one box + its visible children recursively (100% pixel & hit-test identical to emit-box-cmds inside [vy0, vy1)).
-  (def- emit-box-cmds-visible ((bx lay/LayoutBox) (owned-bm (map i64 bool))
-                               (vy0 i64) (vy1 i64) (acc (list DisplayCmd))) -> (list DisplayCmd)
-    (let* ((rect (lay/layoutbox-rect bx))
-           (st (lay/layoutbox-style bx))
-           (k (lay/layoutbox-kind bx))
-           (nid (lay/layoutbox-node-id bx))
-           (bg (ast/computedstyle-bg-rgba st))
-           (fg (ast/computedstyle-fg-rgba st))
-           (bc (ast/computedstyle-border-rgba st))
-           (bw (ast/computedstyle-border-w-q4 st))
-           (rad (ast/computedstyle-radius-q4 st))
-           (clip? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
-           (a1 (cond ((fx= (fxand bg 255) 0) acc)
-                     ((fx> rad 0) (cons (DFillRoundedRect rect rad bg) acc))
-                     (t (cons (DFillRect rect bg) acc))))
-           (a1b (if (and (or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG))) (has owned-bm nid))
-                  (cons (DDrawBitmap rect nid) a1) a1))
-           (a2 (if (and (fx> bw 0) (fx> (fxand bc 255) 0)) (cons (DStrokeRect rect bw bc) a1b) a1b))
-           (a3 (if clip? (cons (DPushClip rect) a2) a2))
-           (lines (lay/layoutbox-lines bx))
-           (a4 (if (null lines)
-                 a3
-                 (let* ((fs0 (ast/computedstyle-font-size-q4 st))
-                        (fs (if (fx> fs0 0) fs0 256))
-                        (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
-                        (tx (fx+ (lay/rectq4-x rect) (ast/computedstyle-pad-l-q4 st)))
-                        (ty (fx+ (fx+ (lay/rectq4-y rect) (ast/computedstyle-pad-t-q4 st)) fs)))
-                   (emit-text-lines lines tx ty lh fs fg a3))))
-           (a5 (cond
-                 ((and (ast/node-kind-is-interactive? k)
-                       (not (fx= (lay/layoutbox-action-id bx) (ast/SENTINEL-ACTION-NONE))))
-                  (cons (DHitRegion rect nid (HIT-ACTION) (lay/layoutbox-action-id bx)) a4))
-                 ((and (fx= k (ast/NK-LINK)) (fx> (len (lay/layoutbox-link-url bx)) 0))
-                  (cons (DHitRegion rect nid (HIT-LINK) nid) a4))
-                 (t a4)))
-           (a6 (emit-children-visible (lay/layoutbox-children bx) owned-bm vy0 vy1 a5)))
-      (if clip? (cons (DPopClip) a6) a6)))
-
-  ;; Emit children skipping subtrees ONLY when their exact unclipped ink bounds `[ink-y0, ink-y1)` miss `[vy0, vy1)`.
-  (def- emit-children-visible ((cs (list lay/LayoutBox)) (owned-bm (map i64 bool))
-                               (vy0 i64) (vy1 i64) (acc (list DisplayCmd))) -> (list DisplayCmd)
+  ;; Collect visible children in reverse order, skipping subtrees whose exact unclipped ink bounds miss `[vy0, vy1)`.
+  (def- collect-visible-rev ((cs (list lay/LayoutBox)) (vy0 i64) (vy1 i64)
+                             (rev (list lay/LayoutBox))) -> (list lay/LayoutBox)
     (if (null cs)
-      acc
-      (let* ((cb (car cs))
-             (offscreen (not (fx= (box-ink-flags cb vy0 vy1 0) 3))))
-        (emit-children-visible (cdr cs) owned-bm vy0 vy1
-          (if offscreen acc (emit-box-cmds-visible cb owned-bm vy0 vy1 acc))))))
+      rev
+      (let ((cb (car cs)))
+        (collect-visible-rev (cdr cs) vy0 vy1
+          (if (fx= (box-ink-work (list cb) vy0 vy1 0) 3) (cons cb rev) rev)))))
 
-  ;; Viewport-culled DisplayList builder: sound against unclipped overflowing text & descendants!
+  ;; O(1)-stack iterative visible DisplayCmd emitter (100% pixel & hit-test identical to emit-work-cmds inside [vy0, vy1)).
+  (def- emit-work-visible ((work (list (? lay/LayoutBox))) (owned-bm (map i64 bool))
+                           (vy0 i64) (vy1 i64) (acc (list DisplayCmd))) -> (list DisplayCmd)
+    (if (null work)
+      acc
+      (let ((item (car work)) (rest (cdr work)))
+        (if (null item)
+          (emit-work-visible rest owned-bm vy0 vy1 (cons (DPopClip) acc))
+          (bind ((a5 (list DisplayCmd)) (clip? bool)) (emit-one-box-self item owned-bm acc)
+            (let* ((rest1 (if clip? (cons nil rest) rest))
+                   (vis-rev (collect-visible-rev (lay/layoutbox-children item) vy0 vy1 nil))
+                   (work1 (prepend-box-rev vis-rev rest1)))
+              (emit-work-visible work1 owned-bm vy0 vy1 a5)))))))
+
+  ;; Viewport-culled DisplayList builder: sound against unclipped overflowing text & descendants (O(1) Wasm32 stack).
   (def build-display-list-visible ((root lay/LayoutBox) (owned-bm (map i64 bool)) (vp lay/RectQ4)) -> (list DisplayCmd)
     (let ((vy0 (lay/rectq4-y vp))
           (vy1 (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp))))
-      (reverse (emit-box-cmds-visible root owned-bm vy0 vy1 nil))))
+      (reverse (emit-work-visible (list root) owned-bm vy0 vy1 nil))))
 
   ;; Validate submitted DisplayList inside compositor: unpoppable root viewport clip via verify_sec/sec-clip-depth-step,
   ;; balanced PushClip/PopClip, owned bitmap check, max_display_cmds cap, and clipped HitIndex construction.
