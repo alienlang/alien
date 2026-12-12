@@ -506,7 +506,7 @@ func xaBeWasmSlotFidxMap(_ pfx: Any?, _ k: Any?, _ lim: Any?, _ mc: Any?, _ m: A
 
 /// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 private func xaBeWasmProNatBody(_ ng: Any?, _ mc: Any?) -> Any? {
-    let lim = (ng != nil ? xaBeWasmShadowLo() : xaBeWasmShadowSoft())
+    let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
     let err = ((ng != nil || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == nil) ? "rt_wasm_stack_trap" : "rt_sb_stack_err")
     return [
         [126],
@@ -528,7 +528,7 @@ private func xaBeWasmProNatBody(_ ng: Any?, _ mc: Any?) -> Any? {
 
 /// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
 private func xaBeWasmProSsp384Body(_ ng: Any?, _ mc: Any?) -> Any? {
-    let lim = (ng != nil ? xaBeWasmShadowLo() : xaBeWasmShadowSoft())
+    let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
     let err = ((ng != nil || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == nil) ? "rt_wasm_stack_trap" : "rt_sb_stack_err")
     return [
         [126],
@@ -4892,14 +4892,14 @@ private func xaBeWasmVShadowFns(_ fns: Any?, _ maxSlots: Any?) -> Any? {
     return xaBeWasmVShadowFnsMc(fns, maxSlots, 0, nil)
 }
 
-/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 func xaBeWasmVMaxSlots(_ mc: Any?) -> Any? {
-    return ((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) >> 4) - 2
+    return ((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) >> 4) - 2
 }
 
 /// Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 func xaBeWasmVAvailBytes(_ mc: Any?) -> Any? {
-    return (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384
+    return (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384
 }
 
 /// Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +

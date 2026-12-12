@@ -60,8 +60,8 @@ private fun xacMcHashedOptKeys(): XacStrlist {
     return listOf(
         "target", "o2", "o1-set", "shake", "no-shake", "caps", "pure",
         "strict-types", "no-typecheck", "strict-c-abi", "check-contracts", "lib",
-        "lib-prefix", "minos", "sdk-version", "android-api", "a64-lse",
-        "a64-dotprod", "gc-size", "gc-max-heap", "fp-contract", "acr",
+        "lib-prefix", "freestanding", "minos", "sdk-version", "android-api",
+        "a64-lse", "a64-dotprod", "gc-size", "gc-max-heap", "fp-contract", "acr",
         "runtime-set", "acr-coop", "acr-rt-qos", "acr-workers", "no-actor-fastpath",
         "acr-fastpath", "opt", "opt-laws", "opt-bin", "trace", "wasm-no-eh",
         "wasm-no-simd", "wasm-no-tail-call", "wasm-compact", "wasm-strip",

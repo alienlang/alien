@@ -507,7 +507,7 @@ def xa_be_wasm_slot_fidx_map(pfx, k, lim, mc, m):
 # Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 # local
 def xa_be_wasm_pro_nat_body(ng, mc):
-    lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
+    lim = (xa_be_wasm_shadow_lo_mc(mc) if al_truthy(ng) else xa_be_wasm_shadow_soft_mc(mc))
     err = (
         "rt_wasm_stack_trap"
         if (al_truthy(ng) or (xa_be_wasm_fn_info("rt_sb_stack_err", mc) is None))
@@ -533,7 +533,7 @@ def xa_be_wasm_pro_nat_body(ng, mc):
 # Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
 # local
 def xa_be_wasm_pro_ssp384_body(ng, mc):
-    lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
+    lim = (xa_be_wasm_shadow_lo_mc(mc) if al_truthy(ng) else xa_be_wasm_shadow_soft_mc(mc))
     err = (
         "rt_wasm_stack_trap"
         if (al_truthy(ng) or (xa_be_wasm_fn_info("rt_sb_stack_err", mc) is None))
@@ -4776,13 +4776,13 @@ def xa_be_wasm_v_shadow_fns_mc(fns, max_slots, avail_bytes, mc):
 def xa_be_wasm_v_shadow_fns(fns, max_slots):
     return xa_be_wasm_v_shadow_fns_mc(fns, max_slots, 0, None)
 
-# Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+# Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 def xa_be_wasm_v_max_slots(mc):
-    return al_wrap(((al_wrap((xa_be_wasm_shadow_hi(mc) - xa_be_wasm_shadow_soft())) >> 4) - 2))
+    return al_wrap(((al_wrap((xa_be_wasm_shadow_hi(mc) - xa_be_wasm_shadow_soft_mc(mc))) >> 4) - 2))
 
 # Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 def xa_be_wasm_v_avail_bytes(mc):
-    return al_wrap((al_wrap((xa_be_wasm_shadow_hi(mc) - xa_be_wasm_shadow_soft())) - 16384))
+    return al_wrap((al_wrap((xa_be_wasm_shadow_hi(mc) - xa_be_wasm_shadow_soft_mc(mc))) - 16384))
 
 # Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +
 # alloca + native reserve) against the target's actual shadow stack and independently verifies emitted `.wasm` binary

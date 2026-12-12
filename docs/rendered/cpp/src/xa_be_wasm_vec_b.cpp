@@ -1192,7 +1192,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 /// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pro_nat_body(auto ng, auto mc) {
-  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
+  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
     al_list(int64_t{126}),
@@ -1215,7 +1215,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 /// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pro_ssp384_body(auto ng, auto mc) {
-  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
+  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
     al_list(int64_t{126}),
@@ -6527,14 +6527,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return xa_be_wasm_v_shadow_fns_mc(fns, max_slots, int64_t{0}, nullptr);
 }
 
-/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+/// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 [[nodiscard]] AlVal xa_be_wasm_v_max_slots(auto mc) {
-  return al_fx_sub(al_shr(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{4}), int64_t{2});
+  return al_fx_sub(al_shr(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft_mc(mc)), int64_t{4}), int64_t{2});
 }
 
 /// Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 [[nodiscard]] AlVal xa_be_wasm_v_avail_bytes(auto mc) {
-  return al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{16384});
+  return al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft_mc(mc)), int64_t{16384});
 }
 
 /// Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +

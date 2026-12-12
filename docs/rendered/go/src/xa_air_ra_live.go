@@ -5948,7 +5948,7 @@ func xaAirRaLxRelocFixed(fi int64, rs any, s int64, cx any, active any, pm any, 
 		return nil
 	} else {
 		v := alTail(alTail(ent))
-		if ((alVecRef(v, 2) < 0) ||
+		if ((alVecRef(v, 2) <= 0) ||
 			(!(alVecRef(v, 6) == nil)) ||
 			(!(xaAirRaIvEin(v) == nil)) ||
 			(!(xaAirRaIvEout(v) == nil)) ||

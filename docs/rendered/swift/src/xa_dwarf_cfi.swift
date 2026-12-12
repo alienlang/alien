@@ -885,7 +885,7 @@ func xaDwcStepFrame(_ st: Any?, _ pk: Any?, _ a64: Any?) -> Any? {
     case 3:
         return xaDwcSt((sp < 0 ? -1 : sp + a), fp, sv)
     case 4:
-        return xaDwcSt((sp < a ? -1 : sp - a), fp, sv)
+        return xaDwcSt(((sp < 0 || sp < a) ? -1 : sp - a), fp, sv)
     case 5:
         return xaDwcSt(sp, sp, lost)
     case 6:
