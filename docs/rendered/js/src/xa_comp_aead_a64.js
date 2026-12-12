@@ -934,20 +934,20 @@ function xaA64ccSigma(acc, ws, i) {
   }
 }
 
-/** Emit the initial state splats, with payload counters 1..4 (x15 = ctx). */
+/** Emit the initial state splats, with block counters 0..3 (x15 = ctx). */
 // local
 function xaA64ccSetup(acc) {
   const a0 = xaA64ccSigma(acc, [1634760805n, 857760878n, 2036477234n, 1797285236n], 0n);
   const a1 = xaA64ccSplatWords(cons([sym("ldr-x"), 10n, 15n, 0n], a0), 10n, 0n, 8n, 64n);
   const a2 = (() => {
     const __th_1 = a1;
-    const __th_2 = cons([sym("movz"), 9n, 1n, 0n], __th_1);
+    const __th_2 = cons([sym("movz"), 9n, 0n, 0n], __th_1);
     const __th_3 = cons([sym("v-dup-gpr"), sym("s4"), 16n, 9n], __th_2);
-    const __th_4 = cons([sym("movz"), 10n, 2n, 0n], __th_3);
+    const __th_4 = cons([sym("movz"), 10n, 1n, 0n], __th_3);
     const __th_5 = cons([sym("v-ins-s"), 16n, 10n, 1n], __th_4);
-    const __th_6 = cons([sym("movz"), 10n, 3n, 0n], __th_5);
+    const __th_6 = cons([sym("movz"), 10n, 2n, 0n], __th_5);
     const __th_7 = cons([sym("v-ins-s"), 16n, 10n, 2n], __th_6);
-    const __th_8 = cons([sym("movz"), 10n, 4n, 0n], __th_7);
+    const __th_8 = cons([sym("movz"), 10n, 3n, 0n], __th_7);
     const __th_9 = cons([sym("v-ins-s"), 16n, 10n, 3n], __th_8);
     return cons([sym("str-q"), 16n, 31n, 192n], __th_9);
   })();
@@ -993,45 +993,61 @@ function xaA64ccOutGroup(acc, g) {
   return cons([sym("str-q"), 23n, 31n, (off + 192n)], __th_12);
 }
 
-/** Generate one four-block keystream batch and continue with the pending payload chunk. */
+/**
+ * Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+ * returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
+ */
 // local
-function xaA64ccBatch(acc) {
-  const a0 = xaA64ccWords(cons([sym("lbl"), ".La_cc_batch"], acc), 0n, null);
+function xaA64ccBatch(acc, p) {
+  const a0 = xaA64ccWords(cons([sym("lbl"), (p + "_batch")], acc), 0n, null);
   const a1 = xaA64ccDround((() => {
     const __th_1 = a0;
     const __th_2 = cons([sym("movz"), 14n, 10n, 0n], __th_1);
-    return cons([sym("lbl"), ".La_cc_round"], __th_2);
+    return cons([sym("lbl"), (p + "_round")], __th_2);
   })());
   const a2 = xaA64ccWords((() => {
     const __th_1 = a1;
     const __th_2 = cons([sym("sub-i"), 14n, 14n, 1n], __th_1);
-    return cons([sym("cbnz"), 14n, ".La_cc_round"], __th_2);
+    return cons([sym("cbnz"), 14n, (p + "_round")], __th_2);
   })(), 0n, true);
-  const __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0n), 1n), 2n), 3n);
-  const __th_2 = cons([sym("movz"), 14n, 4n, 0n], __th_1);
-  const __th_3 = cons([sym("v-dup-gpr"), sym("s4"), 16n, 14n], __th_2);
-  const __th_4 = cons([sym("ldr-q"), 17n, 31n, 192n], __th_3);
-  const __th_5 = cons([sym("v-add"), sym("s4"), 17n, 17n, 16n], __th_4);
-  const __th_6 = cons([sym("str-q"), 17n, 31n, 192n], __th_5);
-  const __th_7 = cons([sym("movz"), 3n, 256n, 0n], __th_6);
-  return cons([sym("b"), ".La_cc_chunk"], __th_7);
+  const a3 = (() => {
+    const __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0n), 1n), 2n), 3n);
+    const __th_2 = cons([sym("movz"), 14n, 4n, 0n], __th_1);
+    const __th_3 = cons([sym("v-dup-gpr"), sym("s4"), 16n, 14n], __th_2);
+    const __th_4 = cons([sym("ldr-q"), 17n, 31n, 192n], __th_3);
+    const __th_5 = cons([sym("v-add"), sym("s4"), 17n, 17n, 16n], __th_4);
+    const __th_6 = cons([sym("str-q"), 17n, 31n, 192n], __th_5);
+    return cons([sym("movz"), 3n, 256n, 0n], __th_6);
+  })();
+  if (al_equal(p, ".La_cd")) {
+    return cons([sym("b"), ".La_cd_chunk"], a3);
+  } else {
+    const __th_1 = a3;
+    const __th_2 = cons([sym("cmp-i"), 4n, 3n], __th_1);
+    const __th_3 = cons([sym("bcond"), "eq", ".La_cc_otk"], __th_2);
+    return cons([sym("b"), ".La_cc_chunk"], __th_3);
+  }
 }
 
-/** Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer). */
+/** Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator. */
 // local
 function xaA64ccPolyKey(acc) {
   const __th_1 = acc;
-  const __th_2 = cons([sym("ldr-x"), 14n, 15n, 72n], __th_1);
-  const __th_3 = xaBeA64EmitImm64Onto(16n, 1152921487695413247n, __th_2);
-  const __th_4 = cons([sym("ldr-x"), 11n, 14n, 0n], __th_3);
-  const __th_5 = cons([sym("ldr-x"), 12n, 14n, 8n], __th_4);
-  const __th_6 = cons([sym("and-r"), 11n, 11n, 16n], __th_5);
-  const __th_7 = cons([sym("and-r"), 12n, 12n, 16n], __th_6);
-  const __th_8 = cons([sym("and-bm"), 12n, 12n, 62n, 61n], __th_7);
-  const __th_9 = cons([sym("add-r-lsr"), 13n, 12n, 12n, 2n], __th_8);
-  const __th_10 = cons([sym("movz"), 8n, 0n, 0n], __th_9);
-  const __th_11 = cons([sym("movz"), 9n, 0n, 0n], __th_10);
-  return cons([sym("movz"), 10n, 0n, 0n], __th_11);
+  const __th_2 = cons([sym("lbl"), ".La_cc_otk"], __th_1);
+  const __th_3 = cons([sym("ldr-x"), 6n, 31n, 272n], __th_2);
+  const __th_4 = cons([sym("ldr-x"), 7n, 31n, 280n], __th_3);
+  const __th_5 = cons([sym("str-x"), 6n, 31n, 528n], __th_4);
+  const __th_6 = cons([sym("str-x"), 7n, 31n, 536n], __th_5);
+  const __th_7 = xaBeA64EmitImm64Onto(16n, 1152921487695413247n, __th_6);
+  const __th_8 = cons([sym("ldr-x"), 11n, 31n, 256n], __th_7);
+  const __th_9 = cons([sym("ldr-x"), 12n, 31n, 264n], __th_8);
+  const __th_10 = cons([sym("and-r"), 11n, 11n, 16n], __th_9);
+  const __th_11 = cons([sym("and-r"), 12n, 12n, 16n], __th_10);
+  const __th_12 = cons([sym("and-bm"), 12n, 12n, 62n, 61n], __th_11);
+  const __th_13 = cons([sym("add-r-lsr"), 13n, 12n, 12n, 2n], __th_12);
+  const __th_14 = cons([sym("movz"), 8n, 0n, 0n], __th_13);
+  const __th_15 = cons([sym("movz"), 9n, 0n, 0n], __th_14);
+  return cons([sym("movz"), 10n, 0n, 0n], __th_15);
 }
 
 /**
@@ -1075,7 +1091,10 @@ function xaA64ccPolyBlock(acc) {
   return cons([sym("bcond"), "ne", ".La_cc_next"], __th_31);
 }
 
-/** Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction. */
+/**
+ * Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+ * payload (phase 1) is transformed and the output authenticated.
+ */
 // local
 function xaA64ccChunks(acc) {
   const __th_1 = acc;
@@ -1097,12 +1116,11 @@ function xaA64ccChunks(acc) {
   const __th_17 = cons([sym("str-q"), 25n, 1n, 0n], __th_16);
   const __th_18 = cons([sym("add-i"), 1n, 1n, 16n], __th_17);
   const __th_19 = cons([sym("add-i"), 3n, 3n, 16n], __th_18);
-  const __th_20 = cons([sym("cbnz"), 5n, ".La_cc_auth"], __th_19);
-  const __th_21 = cons([sym("v-mov"), 24n, 25n], __th_20);
-  const __th_22 = cons([sym("lbl"), ".La_cc_auth"], __th_21);
-  const __th_23 = cons([sym("v-umov-d"), 6n, 24n, 0n], __th_22);
-  const __th_24 = cons([sym("v-umov-d"), 7n, 24n, 1n], __th_23);
-  return cons([sym("b"), ".La_cc_poly"], __th_24);
+  const __th_20 = cons([sym("v-mov"), 24n, 25n], __th_19);
+  const __th_21 = cons([sym("lbl"), ".La_cc_auth"], __th_20);
+  const __th_22 = cons([sym("v-umov-d"), 6n, 24n, 0n], __th_21);
+  const __th_23 = cons([sym("v-umov-d"), 7n, 24n, 1n], __th_22);
+  return cons([sym("b"), ".La_cc_poly"], __th_23);
 }
 
 /** Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block. */
@@ -1138,22 +1156,29 @@ function xaA64ccTail(acc) {
   return cons([sym("b"), ".La_cc_poly"], __th_27);
 }
 
-/** End the padded AAD or payload phase, then authenticate the original lengths as a final full block. */
+/**
+ * End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+ * then authenticate the original lengths as a final full block.
+ */
 // local
 function xaA64ccPhase(acc) {
   const __th_1 = acc;
   const __th_2 = cons([sym("lbl"), ".La_cc_phase"], __th_1);
   const __th_3 = cons([sym("cbnz"), 4n, ".La_cc_lengths"], __th_2);
-  const __th_4 = cons([sym("movz"), 4n, 1n, 0n], __th_3);
-  const __th_5 = cons([sym("ldr-x"), 0n, 15n, 32n], __th_4);
-  const __th_6 = cons([sym("ldr-x"), 2n, 15n, 40n], __th_5);
-  const __th_7 = cons([sym("ldr-x"), 1n, 15n, 48n], __th_6);
-  const __th_8 = cons([sym("movz"), 3n, 512n, 0n], __th_7);
-  const __th_9 = cons([sym("b"), ".La_cc_next"], __th_8);
-  const __th_10 = cons([sym("lbl"), ".La_cc_lengths"], __th_9);
-  const __th_11 = cons([sym("movz"), 4n, 2n, 0n], __th_10);
-  const __th_12 = cons([sym("ldr-x"), 6n, 15n, 24n], __th_11);
-  return cons([sym("ldr-x"), 7n, 15n, 40n], __th_12);
+  const __th_4 = cons([sym("cmp-i"), 3n, 1n], __th_3);
+  const __th_5 = cons([sym("bcond"), "eq", ".La_cc_lengths"], __th_4);
+  const __th_6 = cons([sym("ldr-x"), 0n, 15n, 32n], __th_5);
+  const __th_7 = cons([sym("ldr-x"), 2n, 15n, 40n], __th_6);
+  const __th_8 = cons([sym("movz"), 3n, 1n, 0n], __th_7);
+  const __th_9 = cons([sym("cbnz"), 5n, ".La_cc_next"], __th_8);
+  const __th_10 = cons([sym("movz"), 4n, 1n, 0n], __th_9);
+  const __th_11 = cons([sym("ldr-x"), 1n, 15n, 48n], __th_10);
+  const __th_12 = cons([sym("movz"), 3n, 320n, 0n], __th_11);
+  const __th_13 = cons([sym("b"), ".La_cc_next"], __th_12);
+  const __th_14 = cons([sym("lbl"), ".La_cc_lengths"], __th_13);
+  const __th_15 = cons([sym("movz"), 4n, 2n, 0n], __th_14);
+  const __th_16 = cons([sym("ldr-x"), 6n, 15n, 24n], __th_15);
+  return cons([sym("ldr-x"), 7n, 15n, 40n], __th_16);
 }
 
 /** Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons. */
@@ -1167,56 +1192,79 @@ function xaA64ccTag(acc) {
   const __th_6 = cons([sym("cmp-i"), 10n, 4n], __th_5);
   const __th_7 = cons([sym("csel"), 8n, 6n, 8n, "hs"], __th_6);
   const __th_8 = cons([sym("csel"), 9n, 7n, 9n, "hs"], __th_7);
-  const __th_9 = cons([sym("ldr-x"), 14n, 15n, 72n], __th_8);
-  const __th_10 = cons([sym("ldr-x"), 6n, 14n, 16n], __th_9);
-  const __th_11 = cons([sym("ldr-x"), 7n, 14n, 24n], __th_10);
-  const __th_12 = cons([sym("adds-r"), 8n, 8n, 6n], __th_11);
-  const __th_13 = cons([sym("adc"), 9n, 9n, 7n], __th_12);
-  const __th_14 = cons([sym("movz"), 0n, 1n, 0n], __th_13);
-  const __th_15 = cons([sym("cbnz"), 5n, ".La_cc_verify"], __th_14);
-  const __th_16 = cons([sym("ldr-x"), 14n, 15n, 56n], __th_15);
-  const __th_17 = cons([sym("str-x"), 8n, 14n, 0n], __th_16);
-  const __th_18 = cons([sym("str-x"), 9n, 14n, 8n], __th_17);
-  const __th_19 = cons([sym("b"), ".La_cc_exit"], __th_18);
-  const __th_20 = cons([sym("lbl"), ".La_cc_verify"], __th_19);
-  const __th_21 = cons([sym("ldr-x"), 14n, 15n, 56n], __th_20);
-  const __th_22 = cons([sym("ldr-x"), 6n, 14n, 0n], __th_21);
-  const __th_23 = cons([sym("ldr-x"), 7n, 14n, 8n], __th_22);
-  const __th_24 = cons([sym("eor-r"), 8n, 8n, 6n], __th_23);
-  const __th_25 = cons([sym("eor-r"), 9n, 9n, 7n], __th_24);
-  const __th_26 = cons([sym("orr-r"), 8n, 8n, 9n], __th_25);
-  return cons([sym("cbz"), 8n, ".La_cc_exit"], __th_26);
+  const __th_9 = cons([sym("ldr-x"), 6n, 31n, 528n], __th_8);
+  const __th_10 = cons([sym("ldr-x"), 7n, 31n, 536n], __th_9);
+  const __th_11 = cons([sym("adds-r"), 8n, 8n, 6n], __th_10);
+  const __th_12 = cons([sym("adc"), 9n, 9n, 7n], __th_11);
+  const __th_13 = cons([sym("movz"), 0n, 1n, 0n], __th_12);
+  const __th_14 = cons([sym("cbnz"), 5n, ".La_cc_verify"], __th_13);
+  const __th_15 = cons([sym("ldr-x"), 14n, 15n, 56n], __th_14);
+  const __th_16 = cons([sym("str-x"), 8n, 14n, 0n], __th_15);
+  const __th_17 = cons([sym("str-x"), 9n, 14n, 8n], __th_16);
+  const __th_18 = cons([sym("b"), ".La_cc_exit"], __th_17);
+  const __th_19 = cons([sym("lbl"), ".La_cc_verify"], __th_18);
+  const __th_20 = cons([sym("ldr-x"), 14n, 15n, 56n], __th_19);
+  const __th_21 = cons([sym("ldr-x"), 6n, 14n, 0n], __th_20);
+  const __th_22 = cons([sym("ldr-x"), 7n, 14n, 8n], __th_21);
+  const __th_23 = cons([sym("eor-r"), 8n, 8n, 6n], __th_22);
+  const __th_24 = cons([sym("eor-r"), 9n, 9n, 7n], __th_23);
+  const __th_25 = cons([sym("orr-r"), 8n, 8n, 9n], __th_24);
+  return cons([sym("cbz"), 8n, ".La_cc_decrypt"], __th_25);
 }
 
-/** On mismatch, zero the private output (including a byte tail) before exposing the failure result. */
+/**
+ * A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+ * output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+ * never reaches the hashing or verdict code again, and returns 1.
+ */
 // local
-function xaA64ccWipeOutput(acc) {
+function xaA64ccOpenEnd(acc) {
   const __th_1 = acc;
-  const __th_2 = cons([sym("ldr-x"), 1n, 15n, 48n], __th_1);
-  const __th_3 = cons([sym("ldr-x"), 2n, 15n, 40n], __th_2);
-  const __th_4 = cons([sym("v-movi0"), 0n], __th_3);
-  const __th_5 = cons([sym("lbl"), ".La_cc_wipe16"], __th_4);
-  const __th_6 = cons([sym("cmp-i"), 2n, 16n], __th_5);
-  const __th_7 = cons([sym("bcond"), "lo", ".La_cc_wipe1"], __th_6);
-  const __th_8 = cons([sym("str-q"), 0n, 1n, 0n], __th_7);
-  const __th_9 = cons([sym("add-i"), 1n, 1n, 16n], __th_8);
-  const __th_10 = cons([sym("sub-i"), 2n, 2n, 16n], __th_9);
-  const __th_11 = cons([sym("b"), ".La_cc_wipe16"], __th_10);
-  const __th_12 = cons([sym("lbl"), ".La_cc_wipe1"], __th_11);
-  const __th_13 = cons([sym("cbz"), 2n, ".La_cc_fail"], __th_12);
-  const __th_14 = cons([sym("str-b"), 31n, 1n, 0n], __th_13);
-  const __th_15 = cons([sym("add-i"), 1n, 1n, 1n], __th_14);
-  const __th_16 = cons([sym("sub-i"), 2n, 2n, 1n], __th_15);
-  const __th_17 = cons([sym("b"), ".La_cc_wipe1"], __th_16);
-  const __th_18 = cons([sym("lbl"), ".La_cc_fail"], __th_17);
-  return cons([sym("movz"), 0n, 0n, 0n], __th_18);
+  const __th_2 = cons([sym("movz"), 0n, 0n, 0n], __th_1);
+  const __th_3 = cons([sym("b"), ".La_cc_exit"], __th_2);
+  const __th_4 = cons([sym("lbl"), ".La_cc_decrypt"], __th_3);
+  const __th_5 = cons([sym("ldr-x"), 0n, 15n, 32n], __th_4);
+  const __th_6 = cons([sym("ldr-x"), 2n, 15n, 40n], __th_5);
+  const __th_7 = cons([sym("ldr-x"), 1n, 15n, 48n], __th_6);
+  const __th_8 = cons([sym("movz"), 3n, 320n, 0n], __th_7);
+  const __th_9 = cons([sym("lbl"), ".La_cd_next"], __th_8);
+  const __th_10 = cons([sym("cbz"), 2n, ".La_cd_done"], __th_9);
+  const __th_11 = cons([sym("cmp-i"), 3n, 512n], __th_10);
+  const __th_12 = cons([sym("bcond"), "hs", ".La_cd_batch"], __th_11);
+  const __th_13 = cons([sym("lbl"), ".La_cd_chunk"], __th_12);
+  const __th_14 = cons([sym("cmp-i"), 2n, 16n], __th_13);
+  const __th_15 = cons([sym("bcond"), "lo", ".La_cd_tail"], __th_14);
+  const __th_16 = cons([sym("ldr-q"), 24n, 0n, 0n], __th_15);
+  const __th_17 = cons([sym("add-i"), 0n, 0n, 16n], __th_16);
+  const __th_18 = cons([sym("sub-i"), 2n, 2n, 16n], __th_17);
+  const __th_19 = cons([sym("ubfm"), 17n, 3n, 0n, 8n], __th_18);
+  const __th_20 = cons([sym("ldr-rq"), 25n, 31n, 17n, 0n], __th_19);
+  const __th_21 = cons([sym("v-eor"), 25n, 25n, 24n], __th_20);
+  const __th_22 = cons([sym("str-q"), 25n, 1n, 0n], __th_21);
+  const __th_23 = cons([sym("add-i"), 1n, 1n, 16n], __th_22);
+  const __th_24 = cons([sym("add-i"), 3n, 3n, 16n], __th_23);
+  const __th_25 = cons([sym("b"), ".La_cd_next"], __th_24);
+  const __th_26 = cons([sym("lbl"), ".La_cd_tail"], __th_25);
+  const __th_27 = cons([sym("movz"), 16n, 0n, 0n], __th_26);
+  const __th_28 = cons([sym("lbl"), ".La_cd_byte"], __th_27);
+  const __th_29 = cons([sym("ldr-rb"), 6n, 0n, 16n, 0n], __th_28);
+  const __th_30 = cons([sym("add-r"), 17n, 3n, 16n], __th_29);
+  const __th_31 = cons([sym("ubfm"), 17n, 17n, 0n, 8n], __th_30);
+  const __th_32 = cons([sym("ldr-rb"), 7n, 31n, 17n, 0n], __th_31);
+  const __th_33 = cons([sym("eor-r"), 7n, 7n, 6n], __th_32);
+  const __th_34 = cons([sym("str-rb"), 7n, 1n, 16n, 0n], __th_33);
+  const __th_35 = cons([sym("add-i"), 16n, 16n, 1n], __th_34);
+  const __th_36 = cons([sym("cmp-r"), 16n, 2n], __th_35);
+  const __th_37 = cons([sym("bcond"), "lo", ".La_cd_byte"], __th_36);
+  const __th_38 = cons([sym("lbl"), ".La_cd_done"], __th_37);
+  return cons([sym("movz"), 0n, 1n, 0n], __th_38);
 }
 
 /** Wipe starting words and keystream two vectors at a time with zero in v0. */
 // local
 function xaA64ccWipePairs(acc, i) {
   if ((i >= 32n)) {
-    return cons([sym("str-q"), 0n, 31n, 512n], acc);
+    return cons([sym("str-q"), 0n, 31n, 528n], cons([sym("str-q"), 0n, 31n, 512n], acc));
   } else {
     return xaA64ccWipePairs(cons([sym("stp-q-off"), 0n, 0n, 31n, i], acc), (i + 2n));
   }
@@ -1232,22 +1280,26 @@ function xaA64ccIr(lbl) {
     const __th_4 = cons([sym("stp-d-off"), 10n, 11n, 31n, 2n], __th_3);
     const __th_5 = cons([sym("stp-d-off"), 12n, 13n, 31n, 4n], __th_4);
     const __th_6 = cons([sym("stp-d-off"), 14n, 15n, 31n, 6n], __th_5);
-    const __th_7 = cons([sym("sub-i"), 31n, 31n, 528n], __th_6);
+    const __th_7 = cons([sym("sub-i"), 31n, 31n, 544n], __th_6);
     return cons([sym("mov-rr"), 15n, 0n], __th_7);
   })();
   const a1 = (() => {
-    const __th_1 = xaA64ccPolyKey(xaA64ccSetup(a0));
+    const __th_1 = xaA64ccPolyKey((() => {
+      const __th_1 = xaA64ccSetup(a0);
+      const __th_2 = cons([sym("movz"), 4n, 3n, 0n], __th_1);
+      return cons([sym("b"), ".La_cc_batch"], __th_2);
+    })());
     const __th_2 = cons([sym("ldr-x"), 0n, 15n, 16n], __th_1);
     const __th_3 = cons([sym("ldr-x"), 2n, 15n, 24n], __th_2);
     const __th_4 = cons([sym("ldr-x"), 5n, 15n, 64n], __th_3);
     return cons([sym("movz"), 4n, 0n, 0n], __th_4);
   })();
   const a2 = xaA64ccPhase(xaA64ccTail(xaA64ccChunks(a1)));
-  const a3 = xaA64ccWipeOutput(xaA64ccTag(xaA64ccPolyBlock(a2)));
+  const a3 = xaA64ccOpenEnd(xaA64ccTag(xaA64ccPolyBlock(a2)));
   const wiped = xaA64ccWipePairs(xaA64aeWipeAllVregs(cons([sym("lbl"), ".La_cc_exit"], a3)), 0n);
   const a4 = (() => {
     const __th_1 = wiped;
-    const __th_2 = cons([sym("add-i"), 31n, 31n, 528n], __th_1);
+    const __th_2 = cons([sym("add-i"), 31n, 31n, 544n], __th_1);
     const __th_3 = cons([sym("ldp-d-off"), 8n, 9n, 31n, 0n], __th_2);
     const __th_4 = cons([sym("ldp-d-off"), 10n, 11n, 31n, 2n], __th_3);
     const __th_5 = cons([sym("ldp-d-off"), 12n, 13n, 31n, 4n], __th_4);
@@ -1257,13 +1309,13 @@ function xaA64ccIr(lbl) {
   })();
   const a5 = xaA64aeZeroGprs([6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n, 16n, 17n], a4);
   return reverse(
-    xaA64ccBatch((() => {
+    xaA64ccBatch(xaA64ccBatch((() => {
       const __th_1 = a5;
       const __th_2 = cons([sym("cmp-i"), 0n, 0n], __th_1);
       const __th_3 = cons([sym("add-i"), 31n, 31n, 64n], __th_2);
       const __th_4 = cons([sym("str-x"), 31n, 28n, 224n], __th_3);
       return cons([sym("ret")], __th_4);
-    })())
+    })(), ".La_cc"), ".La_cd")
   );
 }
 

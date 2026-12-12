@@ -1,0 +1,127 @@
+;;; Guest transcript for tests/crypto/chacha_otk_paths_test.aln: RFC 8439 section 2.8.2 on the raw and SecretSlot
+;;; APIs, then a SHA-256 transcript over every length 0..1100 and the batch-boundary lengths up to 64 KiB (AAD empty, 13
+;;; and 300 B), with raw / SecretSlot / FBIP seal-into parity, open round trips (also in place, src == dst), tag,
+;;; ciphertext and AAD tamper rejection (a shared 0xA5 destination stays 0xA5), so every in-leaf block-0 (Poly1305
+;;; one-time key) path of every ChaCha20-Poly1305 leaf is pinned.
+
+(import crypto :as c)
+
+;; Deterministic pattern byte[i] = (i * mul + add) & 255.
+(def- gen-loop ((i i64) (n i64) (mul i64) (add i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (gen-loop (fx+ i 1) n mul add (strbuf-push-byte! sb (fxand (fx+ (fx* i mul) add) 255)))))
+
+;; Return the n-byte deterministic pattern for (mul, add).
+(def- gen ((n i64) (mul i64) (add i64)) -> str
+  (gen-loop 0 n mul add (strbuf-new n)))
+
+;; Value of one lowercase hex digit.
+(def- nib ((c i64)) -> i64
+  (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decode lowercase hex from position i onward.
+(def- unhex-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (unhex-loop s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (nib (char-code-at s i))) (nib (char-code-at s (fx+ i 1))))))))
+
+;; Decode a lowercase hex fixture.
+(def- unhex ((s str)) -> str
+  (unhex-loop s 0 (strbuf-new (fx/ (len s) 2))))
+
+;; Abort unless a check held, so a broken path can never pass silently.
+(def- must ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "chacha_otk_paths: FAIL " what))))
+
+;; RFC 8439 section 2.8.2 vector on the raw and SecretSlot APIs.
+(def- rfc () -> bool
+  (let* ((key (unhex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"))
+         (nonce (unhex "070000004041424344454647"))
+         (aad (unhex "50515253c0c1c2c3c4c5c6c7"))
+         (pt "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+         (ct (bytes-chacha20-poly1305-seal key nonce aad pt))
+         (want-tag (unhex "1ae10b594f09e26a7e902ecbd0600691"))
+         (want-ct0 (unhex "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"))
+         (h (secret-slot-from-bytes key))
+         (ct2 (secret-slot-aead-seal 3 h nonce aad pt)))
+    (must (equal (substring ct 0 (len pt)) want-ct0) "rfc ct")
+    (must (equal (substring ct (len pt) (fx+ (len pt) 16)) want-tag) "rfc tag")
+    (must (equal ct ct2) "rfc slot")
+    (must (equal (bytes-chacha20-poly1305-open key nonce aad ct) pt) "rfc open")
+    (must (equal (secret-slot-aead-open 3 h nonce aad ct) pt) "rfc slot open")
+    (secret-slot-wipe! h)
+    t))
+
+;; Flip the low bit of the byte at position p.
+(def- flip ((s str) (p i64)) -> str
+  (cat (substring s 0 p) (bytes-byte (fxxor (char-code-at s p) 1)) (substring s (fx+ p 1) (len s))))
+
+;; Fold one length into the transcript after checking SecretSlot / seal-into parity, opens and tamper rejection.
+(def- diff-one ((n i64) (alen i64) (h i64) (key str) (acc str)) -> str
+  (let* ((nonce (gen 12 29 n))
+         (aad (gen alen 41 n))
+         (pt (gen n 131 (fx+ n 7)))
+         (ct (bytes-chacha20-poly1305-seal key nonce aad pt))
+         (ct2 (secret-slot-aead-seal 3 h nonce aad pt))
+         ((d !u8-vec) (u8-vec-make (fx+ n 16) 0))
+         ((s !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ n 16) 0) 0 pt))
+         ((d1 !u8-vec) (secret-slot-aead-seal-into d 3 h nonce aad s n))
+         (ct3 (bytes-from-tvec d1 0 (fx+ n 16)))
+         ((b !u8-vec) (u8-vec-make (fx+ n 16) 0))
+         ((sv !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ n 16) 0) 0 ct))
+         ((r (? !u8-vec)) (secret-slot-aead-open-into b 3 h nonce aad sv (fx+ n 16)))
+         ;; Exact alias (src == dst, decrypted in place by the leaf), valid and with a tampered tag.
+         ((ab !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ n 16) 0) 0 ct))
+         ((ar (? !u8-vec)) (secret-slot-aead-open-into ab 3 h nonce aad ab (fx+ n 16)))
+         ((tb !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ n 16) 0) 0 (flip ct (fx+ n 15))))
+         ((tr (? !u8-vec)) (secret-slot-aead-open-into tb 3 h nonce aad tb (fx+ n 16)))
+         ;; A shared 0xA5 destination stays 0xA5 after a tampered open.
+         (sd (u8-vec-make (fx+ n 1) 165))
+         (sr (secret-slot-aead-open-into sd 3 h nonce aad (u8-vec-copy-str (u8-vec-make (fx+ n 16) 0) 0 (flip ct n)) (fx+ n 16))))
+    (must (equal ct ct2) (cat "slot parity " (str n)))
+    (must (equal ct ct3) (cat "into parity " (str n)))
+    (must (u8-vecp r) (cat "into open " (str n)))
+    (must (equal (bytes-from-tvec r 0 n) pt) (cat "into open pt " (str n)))
+    (must (and (u8-vecp ar) (equal (bytes-from-tvec ar 0 n) pt)) (cat "in-place open " (str n)))
+    (must (null tr) (cat "in-place tamper tag " (str n)))
+    (must (and (null sr) (equal (bytes-from-tvec sd 0 (fx+ n 1)) (gen (fx+ n 1) 0 165))) (cat "shared dst " (str n)))
+    (must (equal (bytes-chacha20-poly1305-open key nonce aad ct) pt) (cat "open " (str n)))
+    (must (equal (secret-slot-aead-open 3 h nonce aad ct) pt) (cat "slot open " (str n)))
+    (must (null (bytes-chacha20-poly1305-open key nonce aad (flip ct (fx+ n 15)))) (cat "tamper tag " (str n)))
+    (must (null (secret-slot-aead-open 3 h nonce aad (flip ct (fx+ n 15)))) (cat "slot tamper tag " (str n)))
+    (if (fx> n 0)
+      (progn
+        (must (null (bytes-chacha20-poly1305-open key nonce aad (flip ct (fx/ n 2)))) (cat "tamper ct " (str n)))
+        (must (null (secret-slot-aead-open 3 h nonce aad (flip ct 0))) (cat "slot tamper ct " (str n)))))
+    (if (fx> alen 0)
+      (must (null (bytes-chacha20-poly1305-open key nonce (flip aad 0) ct)) (cat "tamper aad " (str n))))
+    (sha256 (cat acc ct))))
+
+;; Batch-boundary lengths (AVX2 448/512, AVX-512 960/1024, IFMA 1024-B batches, multi-batch tails).
+(def- sizes () -> (list i64)
+  (list 0 1 15 16 17 31 32 63 64 65 127 128 129 255 256 448 449 511 512 513 959 960 961 1000 1023 1024 1025
+        1088 1984 1985 2047 2048 2049 4096 8191 16384 16385 65536))
+
+;; Fold every boundary length with empty, 13-byte and 300-byte AAD.
+(def- diff-loop ((xs (list i64)) (h i64) (key str) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((n (car xs)))
+      (->> acc
+        (diff-one n 0 h key)
+        (diff-one n 13 h key)
+        (diff-one n 300 h key)
+        (diff-loop (cdr xs) h key)))))
+
+;; Fold every length n..lim with an (n mod 32)-byte AAD.
+(def- diff-all ((n i64) (lim i64) (h i64) (key str) (acc str)) -> str
+  (if (fx> n lim) acc (diff-all (fx+ n 1) lim h key (diff-one n (fxand n 31) h key acc))))
+
+;; Run the RFC vector and the transcript, returning `CHACHA_OTK <sha256 hex>`.
+(def transcript () -> str
+  (let* ((key (gen 32 37 4)) (h (secret-slot-from-bytes key)))
+    (rfc)
+    (let ((d (diff-all 0 1100 h key (diff-loop (sizes) h key ""))))
+      (secret-slot-wipe! h)
+      (cat "CHACHA_OTK " (c/hex-encode d)))))

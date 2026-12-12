@@ -1067,20 +1067,20 @@ func xaA64ccSigma(acc any, ws any, i any) any {
 	}
 }
 
-// Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+// Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 // local
 func xaA64ccSetup(acc any) any {
 	a0 := xaA64ccSigma(acc, []any{1634760805, 857760878, 2036477234, 1797285236}, 0)
 	a1 := xaA64ccSplatWords(alCons([]any{alSym("ldr-x"), 10, 15, 0}, a0), 10, 0, 8, 64)
 	a2 := func() any {
 		__th_1 := a1
-		__th_2 := alCons([]any{alSym("movz"), 9, 1, 0}, __th_1)
+		__th_2 := alCons([]any{alSym("movz"), 9, 0, 0}, __th_1)
 		__th_3 := alCons([]any{alSym("v-dup-gpr"), alSym("s4"), 16, 9}, __th_2)
-		__th_4 := alCons([]any{alSym("movz"), 10, 2, 0}, __th_3)
+		__th_4 := alCons([]any{alSym("movz"), 10, 1, 0}, __th_3)
 		__th_5 := alCons([]any{alSym("v-ins-s"), 16, 10, 1}, __th_4)
-		__th_6 := alCons([]any{alSym("movz"), 10, 3, 0}, __th_5)
+		__th_6 := alCons([]any{alSym("movz"), 10, 2, 0}, __th_5)
 		__th_7 := alCons([]any{alSym("v-ins-s"), 16, 10, 2}, __th_6)
-		__th_8 := alCons([]any{alSym("movz"), 10, 4, 0}, __th_7)
+		__th_8 := alCons([]any{alSym("movz"), 10, 3, 0}, __th_7)
 		__th_9 := alCons([]any{alSym("v-ins-s"), 16, 10, 3}, __th_8)
 		return alCons([]any{alSym("str-q"), 16, 31, 192}, __th_9)
 	}()
@@ -1130,51 +1130,65 @@ func xaA64ccOutGroup(acc any, g any) any {
 	return alCons([]any{alSym("str-q"), 23, 31, (off + 192)}, __th_12)
 }
 
-// Generate one four-block keystream batch and continue with the pending payload chunk.
+// Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+// returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
 // local
-func xaA64ccBatch(acc any) any {
-	a0 := xaA64ccWords(alCons([]any{alSym("lbl"), ".La_cc_batch"}, acc), 0, nil)
+func xaA64ccBatch(acc any, p any) any {
+	a0 := xaA64ccWords(alCons([]any{alSym("lbl"), alCat(p, "_batch")}, acc), 0, nil)
 	a1 := xaA64ccDround(
 		func() any {
 			__th_1 := a0
 			__th_2 := alCons([]any{alSym("movz"), 14, 10, 0}, __th_1)
-			return alCons([]any{alSym("lbl"), ".La_cc_round"}, __th_2)
+			return alCons([]any{alSym("lbl"), alCat(p, "_round")}, __th_2)
 		}(),
 	)
 	a2 := xaA64ccWords(
 		func() any {
 			__th_1 := a1
 			__th_2 := alCons([]any{alSym("sub-i"), 14, 14, 1}, __th_1)
-			return alCons([]any{alSym("cbnz"), 14, ".La_cc_round"}, __th_2)
+			return alCons([]any{alSym("cbnz"), 14, alCat(p, "_round")}, __th_2)
 		}(),
 		0,
 		true,
 	)
-	__th_1 := xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0), 1), 2), 3)
-	__th_2 := alCons([]any{alSym("movz"), 14, 4, 0}, __th_1)
-	__th_3 := alCons([]any{alSym("v-dup-gpr"), alSym("s4"), 16, 14}, __th_2)
-	__th_4 := alCons([]any{alSym("ldr-q"), 17, 31, 192}, __th_3)
-	__th_5 := alCons([]any{alSym("v-add"), alSym("s4"), 17, 17, 16}, __th_4)
-	__th_6 := alCons([]any{alSym("str-q"), 17, 31, 192}, __th_5)
-	__th_7 := alCons([]any{alSym("movz"), 3, 256, 0}, __th_6)
-	return alCons([]any{alSym("b"), ".La_cc_chunk"}, __th_7)
+	a3 := func() any {
+		__th_1 := xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0), 1), 2), 3)
+		__th_2 := alCons([]any{alSym("movz"), 14, 4, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("v-dup-gpr"), alSym("s4"), 16, 14}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-q"), 17, 31, 192}, __th_3)
+		__th_5 := alCons([]any{alSym("v-add"), alSym("s4"), 17, 17, 16}, __th_4)
+		__th_6 := alCons([]any{alSym("str-q"), 17, 31, 192}, __th_5)
+		return alCons([]any{alSym("movz"), 3, 256, 0}, __th_6)
+	}()
+	if alEqual(p, ".La_cd") {
+		return alCons([]any{alSym("b"), ".La_cd_chunk"}, a3)
+	} else {
+		__th_1 := a3
+		__th_2 := alCons([]any{alSym("cmp-i"), 4, 3}, __th_1)
+		__th_3 := alCons([]any{alSym("bcond"), "eq", ".La_cc_otk"}, __th_2)
+		return alCons([]any{alSym("b"), ".La_cc_chunk"}, __th_3)
+	}
 }
 
-// Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+// Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 // local
 func xaA64ccPolyKey(acc any) any {
 	__th_1 := acc
-	__th_2 := alCons([]any{alSym("ldr-x"), 14, 15, 72}, __th_1)
-	__th_3 := xaBeA64EmitImm64Onto(16, 1152921487695413247, __th_2)
-	__th_4 := alCons([]any{alSym("ldr-x"), 11, 14, 0}, __th_3)
-	__th_5 := alCons([]any{alSym("ldr-x"), 12, 14, 8}, __th_4)
-	__th_6 := alCons([]any{alSym("and-r"), 11, 11, 16}, __th_5)
-	__th_7 := alCons([]any{alSym("and-r"), 12, 12, 16}, __th_6)
-	__th_8 := alCons([]any{alSym("and-bm"), 12, 12, 62, 61}, __th_7)
-	__th_9 := alCons([]any{alSym("add-r-lsr"), 13, 12, 12, 2}, __th_8)
-	__th_10 := alCons([]any{alSym("movz"), 8, 0, 0}, __th_9)
-	__th_11 := alCons([]any{alSym("movz"), 9, 0, 0}, __th_10)
-	return alCons([]any{alSym("movz"), 10, 0, 0}, __th_11)
+	__th_2 := alCons([]any{alSym("lbl"), ".La_cc_otk"}, __th_1)
+	__th_3 := alCons([]any{alSym("ldr-x"), 6, 31, 272}, __th_2)
+	__th_4 := alCons([]any{alSym("ldr-x"), 7, 31, 280}, __th_3)
+	__th_5 := alCons([]any{alSym("str-x"), 6, 31, 528}, __th_4)
+	__th_6 := alCons([]any{alSym("str-x"), 7, 31, 536}, __th_5)
+	__th_7 := xaBeA64EmitImm64Onto(16, 1152921487695413247, __th_6)
+	__th_8 := alCons([]any{alSym("ldr-x"), 11, 31, 256}, __th_7)
+	__th_9 := alCons([]any{alSym("ldr-x"), 12, 31, 264}, __th_8)
+	__th_10 := alCons([]any{alSym("and-r"), 11, 11, 16}, __th_9)
+	__th_11 := alCons([]any{alSym("and-r"), 12, 12, 16}, __th_10)
+	__th_12 := alCons([]any{alSym("and-bm"), 12, 12, 62, 61}, __th_11)
+	__th_13 := alCons([]any{alSym("add-r-lsr"), 13, 12, 12, 2}, __th_12)
+	__th_14 := alCons([]any{alSym("movz"), 8, 0, 0}, __th_13)
+	__th_15 := alCons([]any{alSym("movz"), 9, 0, 0}, __th_14)
+	return alCons([]any{alSym("movz"), 10, 0, 0}, __th_15)
 }
 
 // Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
@@ -1216,7 +1230,8 @@ func xaA64ccPolyBlock(acc any) any {
 	return alCons([]any{alSym("bcond"), "ne", ".La_cc_next"}, __th_31)
 }
 
-// Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+// Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+// payload (phase 1) is transformed and the output authenticated.
 // local
 func xaA64ccChunks(acc any) any {
 	__th_1 := acc
@@ -1238,12 +1253,11 @@ func xaA64ccChunks(acc any) any {
 	__th_17 := alCons([]any{alSym("str-q"), 25, 1, 0}, __th_16)
 	__th_18 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_17)
 	__th_19 := alCons([]any{alSym("add-i"), 3, 3, 16}, __th_18)
-	__th_20 := alCons([]any{alSym("cbnz"), 5, ".La_cc_auth"}, __th_19)
-	__th_21 := alCons([]any{alSym("v-mov"), 24, 25}, __th_20)
-	__th_22 := alCons([]any{alSym("lbl"), ".La_cc_auth"}, __th_21)
-	__th_23 := alCons([]any{alSym("v-umov-d"), 6, 24, 0}, __th_22)
-	__th_24 := alCons([]any{alSym("v-umov-d"), 7, 24, 1}, __th_23)
-	return alCons([]any{alSym("b"), ".La_cc_poly"}, __th_24)
+	__th_20 := alCons([]any{alSym("v-mov"), 24, 25}, __th_19)
+	__th_21 := alCons([]any{alSym("lbl"), ".La_cc_auth"}, __th_20)
+	__th_22 := alCons([]any{alSym("v-umov-d"), 6, 24, 0}, __th_21)
+	__th_23 := alCons([]any{alSym("v-umov-d"), 7, 24, 1}, __th_22)
+	return alCons([]any{alSym("b"), ".La_cc_poly"}, __th_23)
 }
 
 // Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
@@ -1279,22 +1293,27 @@ func xaA64ccTail(acc any) any {
 	return alCons([]any{alSym("b"), ".La_cc_poly"}, __th_27)
 }
 
-// End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+// End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+// then authenticate the original lengths as a final full block.
 // local
 func xaA64ccPhase(acc any) any {
 	__th_1 := acc
 	__th_2 := alCons([]any{alSym("lbl"), ".La_cc_phase"}, __th_1)
 	__th_3 := alCons([]any{alSym("cbnz"), 4, ".La_cc_lengths"}, __th_2)
-	__th_4 := alCons([]any{alSym("movz"), 4, 1, 0}, __th_3)
-	__th_5 := alCons([]any{alSym("ldr-x"), 0, 15, 32}, __th_4)
-	__th_6 := alCons([]any{alSym("ldr-x"), 2, 15, 40}, __th_5)
-	__th_7 := alCons([]any{alSym("ldr-x"), 1, 15, 48}, __th_6)
-	__th_8 := alCons([]any{alSym("movz"), 3, 512, 0}, __th_7)
-	__th_9 := alCons([]any{alSym("b"), ".La_cc_next"}, __th_8)
-	__th_10 := alCons([]any{alSym("lbl"), ".La_cc_lengths"}, __th_9)
-	__th_11 := alCons([]any{alSym("movz"), 4, 2, 0}, __th_10)
-	__th_12 := alCons([]any{alSym("ldr-x"), 6, 15, 24}, __th_11)
-	return alCons([]any{alSym("ldr-x"), 7, 15, 40}, __th_12)
+	__th_4 := alCons([]any{alSym("cmp-i"), 3, 1}, __th_3)
+	__th_5 := alCons([]any{alSym("bcond"), "eq", ".La_cc_lengths"}, __th_4)
+	__th_6 := alCons([]any{alSym("ldr-x"), 0, 15, 32}, __th_5)
+	__th_7 := alCons([]any{alSym("ldr-x"), 2, 15, 40}, __th_6)
+	__th_8 := alCons([]any{alSym("movz"), 3, 1, 0}, __th_7)
+	__th_9 := alCons([]any{alSym("cbnz"), 5, ".La_cc_next"}, __th_8)
+	__th_10 := alCons([]any{alSym("movz"), 4, 1, 0}, __th_9)
+	__th_11 := alCons([]any{alSym("ldr-x"), 1, 15, 48}, __th_10)
+	__th_12 := alCons([]any{alSym("movz"), 3, 320, 0}, __th_11)
+	__th_13 := alCons([]any{alSym("b"), ".La_cc_next"}, __th_12)
+	__th_14 := alCons([]any{alSym("lbl"), ".La_cc_lengths"}, __th_13)
+	__th_15 := alCons([]any{alSym("movz"), 4, 2, 0}, __th_14)
+	__th_16 := alCons([]any{alSym("ldr-x"), 6, 15, 24}, __th_15)
+	return alCons([]any{alSym("ldr-x"), 7, 15, 40}, __th_16)
 }
 
 // Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
@@ -1308,56 +1327,77 @@ func xaA64ccTag(acc any) any {
 	__th_6 := alCons([]any{alSym("cmp-i"), 10, 4}, __th_5)
 	__th_7 := alCons([]any{alSym("csel"), 8, 6, 8, "hs"}, __th_6)
 	__th_8 := alCons([]any{alSym("csel"), 9, 7, 9, "hs"}, __th_7)
-	__th_9 := alCons([]any{alSym("ldr-x"), 14, 15, 72}, __th_8)
-	__th_10 := alCons([]any{alSym("ldr-x"), 6, 14, 16}, __th_9)
-	__th_11 := alCons([]any{alSym("ldr-x"), 7, 14, 24}, __th_10)
-	__th_12 := alCons([]any{alSym("adds-r"), 8, 8, 6}, __th_11)
-	__th_13 := alCons([]any{alSym("adc"), 9, 9, 7}, __th_12)
-	__th_14 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_13)
-	__th_15 := alCons([]any{alSym("cbnz"), 5, ".La_cc_verify"}, __th_14)
-	__th_16 := alCons([]any{alSym("ldr-x"), 14, 15, 56}, __th_15)
-	__th_17 := alCons([]any{alSym("str-x"), 8, 14, 0}, __th_16)
-	__th_18 := alCons([]any{alSym("str-x"), 9, 14, 8}, __th_17)
-	__th_19 := alCons([]any{alSym("b"), ".La_cc_exit"}, __th_18)
-	__th_20 := alCons([]any{alSym("lbl"), ".La_cc_verify"}, __th_19)
-	__th_21 := alCons([]any{alSym("ldr-x"), 14, 15, 56}, __th_20)
-	__th_22 := alCons([]any{alSym("ldr-x"), 6, 14, 0}, __th_21)
-	__th_23 := alCons([]any{alSym("ldr-x"), 7, 14, 8}, __th_22)
-	__th_24 := alCons([]any{alSym("eor-r"), 8, 8, 6}, __th_23)
-	__th_25 := alCons([]any{alSym("eor-r"), 9, 9, 7}, __th_24)
-	__th_26 := alCons([]any{alSym("orr-r"), 8, 8, 9}, __th_25)
-	return alCons([]any{alSym("cbz"), 8, ".La_cc_exit"}, __th_26)
+	__th_9 := alCons([]any{alSym("ldr-x"), 6, 31, 528}, __th_8)
+	__th_10 := alCons([]any{alSym("ldr-x"), 7, 31, 536}, __th_9)
+	__th_11 := alCons([]any{alSym("adds-r"), 8, 8, 6}, __th_10)
+	__th_12 := alCons([]any{alSym("adc"), 9, 9, 7}, __th_11)
+	__th_13 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_12)
+	__th_14 := alCons([]any{alSym("cbnz"), 5, ".La_cc_verify"}, __th_13)
+	__th_15 := alCons([]any{alSym("ldr-x"), 14, 15, 56}, __th_14)
+	__th_16 := alCons([]any{alSym("str-x"), 8, 14, 0}, __th_15)
+	__th_17 := alCons([]any{alSym("str-x"), 9, 14, 8}, __th_16)
+	__th_18 := alCons([]any{alSym("b"), ".La_cc_exit"}, __th_17)
+	__th_19 := alCons([]any{alSym("lbl"), ".La_cc_verify"}, __th_18)
+	__th_20 := alCons([]any{alSym("ldr-x"), 14, 15, 56}, __th_19)
+	__th_21 := alCons([]any{alSym("ldr-x"), 6, 14, 0}, __th_20)
+	__th_22 := alCons([]any{alSym("ldr-x"), 7, 14, 8}, __th_21)
+	__th_23 := alCons([]any{alSym("eor-r"), 8, 8, 6}, __th_22)
+	__th_24 := alCons([]any{alSym("eor-r"), 9, 9, 7}, __th_23)
+	__th_25 := alCons([]any{alSym("orr-r"), 8, 8, 9}, __th_24)
+	return alCons([]any{alSym("cbz"), 8, ".La_cc_decrypt"}, __th_25)
 }
 
-// On mismatch, zero the private output (including a byte tail) before exposing the failure result.
+// A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+// output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+// never reaches the hashing or verdict code again, and returns 1.
 // local
-func xaA64ccWipeOutput(acc any) any {
+func xaA64ccOpenEnd(acc any) any {
 	__th_1 := acc
-	__th_2 := alCons([]any{alSym("ldr-x"), 1, 15, 48}, __th_1)
-	__th_3 := alCons([]any{alSym("ldr-x"), 2, 15, 40}, __th_2)
-	__th_4 := alCons([]any{alSym("v-movi0"), 0}, __th_3)
-	__th_5 := alCons([]any{alSym("lbl"), ".La_cc_wipe16"}, __th_4)
-	__th_6 := alCons([]any{alSym("cmp-i"), 2, 16}, __th_5)
-	__th_7 := alCons([]any{alSym("bcond"), "lo", ".La_cc_wipe1"}, __th_6)
-	__th_8 := alCons([]any{alSym("str-q"), 0, 1, 0}, __th_7)
-	__th_9 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_8)
-	__th_10 := alCons([]any{alSym("sub-i"), 2, 2, 16}, __th_9)
-	__th_11 := alCons([]any{alSym("b"), ".La_cc_wipe16"}, __th_10)
-	__th_12 := alCons([]any{alSym("lbl"), ".La_cc_wipe1"}, __th_11)
-	__th_13 := alCons([]any{alSym("cbz"), 2, ".La_cc_fail"}, __th_12)
-	__th_14 := alCons([]any{alSym("str-b"), 31, 1, 0}, __th_13)
-	__th_15 := alCons([]any{alSym("add-i"), 1, 1, 1}, __th_14)
-	__th_16 := alCons([]any{alSym("sub-i"), 2, 2, 1}, __th_15)
-	__th_17 := alCons([]any{alSym("b"), ".La_cc_wipe1"}, __th_16)
-	__th_18 := alCons([]any{alSym("lbl"), ".La_cc_fail"}, __th_17)
-	return alCons([]any{alSym("movz"), 0, 0, 0}, __th_18)
+	__th_2 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_1)
+	__th_3 := alCons([]any{alSym("b"), ".La_cc_exit"}, __th_2)
+	__th_4 := alCons([]any{alSym("lbl"), ".La_cc_decrypt"}, __th_3)
+	__th_5 := alCons([]any{alSym("ldr-x"), 0, 15, 32}, __th_4)
+	__th_6 := alCons([]any{alSym("ldr-x"), 2, 15, 40}, __th_5)
+	__th_7 := alCons([]any{alSym("ldr-x"), 1, 15, 48}, __th_6)
+	__th_8 := alCons([]any{alSym("movz"), 3, 320, 0}, __th_7)
+	__th_9 := alCons([]any{alSym("lbl"), ".La_cd_next"}, __th_8)
+	__th_10 := alCons([]any{alSym("cbz"), 2, ".La_cd_done"}, __th_9)
+	__th_11 := alCons([]any{alSym("cmp-i"), 3, 512}, __th_10)
+	__th_12 := alCons([]any{alSym("bcond"), "hs", ".La_cd_batch"}, __th_11)
+	__th_13 := alCons([]any{alSym("lbl"), ".La_cd_chunk"}, __th_12)
+	__th_14 := alCons([]any{alSym("cmp-i"), 2, 16}, __th_13)
+	__th_15 := alCons([]any{alSym("bcond"), "lo", ".La_cd_tail"}, __th_14)
+	__th_16 := alCons([]any{alSym("ldr-q"), 24, 0, 0}, __th_15)
+	__th_17 := alCons([]any{alSym("add-i"), 0, 0, 16}, __th_16)
+	__th_18 := alCons([]any{alSym("sub-i"), 2, 2, 16}, __th_17)
+	__th_19 := alCons([]any{alSym("ubfm"), 17, 3, 0, 8}, __th_18)
+	__th_20 := alCons([]any{alSym("ldr-rq"), 25, 31, 17, 0}, __th_19)
+	__th_21 := alCons([]any{alSym("v-eor"), 25, 25, 24}, __th_20)
+	__th_22 := alCons([]any{alSym("str-q"), 25, 1, 0}, __th_21)
+	__th_23 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_22)
+	__th_24 := alCons([]any{alSym("add-i"), 3, 3, 16}, __th_23)
+	__th_25 := alCons([]any{alSym("b"), ".La_cd_next"}, __th_24)
+	__th_26 := alCons([]any{alSym("lbl"), ".La_cd_tail"}, __th_25)
+	__th_27 := alCons([]any{alSym("movz"), 16, 0, 0}, __th_26)
+	__th_28 := alCons([]any{alSym("lbl"), ".La_cd_byte"}, __th_27)
+	__th_29 := alCons([]any{alSym("ldr-rb"), 6, 0, 16, 0}, __th_28)
+	__th_30 := alCons([]any{alSym("add-r"), 17, 3, 16}, __th_29)
+	__th_31 := alCons([]any{alSym("ubfm"), 17, 17, 0, 8}, __th_30)
+	__th_32 := alCons([]any{alSym("ldr-rb"), 7, 31, 17, 0}, __th_31)
+	__th_33 := alCons([]any{alSym("eor-r"), 7, 7, 6}, __th_32)
+	__th_34 := alCons([]any{alSym("str-rb"), 7, 1, 16, 0}, __th_33)
+	__th_35 := alCons([]any{alSym("add-i"), 16, 16, 1}, __th_34)
+	__th_36 := alCons([]any{alSym("cmp-r"), 16, 2}, __th_35)
+	__th_37 := alCons([]any{alSym("bcond"), "lo", ".La_cd_byte"}, __th_36)
+	__th_38 := alCons([]any{alSym("lbl"), ".La_cd_done"}, __th_37)
+	return alCons([]any{alSym("movz"), 0, 1, 0}, __th_38)
 }
 
 // Wipe starting words and keystream two vectors at a time with zero in v0.
 // local
 func xaA64ccWipePairs(acc any, i any) any {
 	if (i >= 32) {
-		return alCons([]any{alSym("str-q"), 0, 31, 512}, acc)
+		return alCons([]any{alSym("str-q"), 0, 31, 528}, alCons([]any{alSym("str-q"), 0, 31, 512}, acc))
 	} else {
 		return xaA64ccWipePairs(alCons([]any{alSym("stp-q-off"), 0, 0, 31, i}, acc), (i + 2))
 	}
@@ -1373,22 +1413,28 @@ func xaA64ccIr(lbl any) any {
 		__th_4 := alCons([]any{alSym("stp-d-off"), 10, 11, 31, 2}, __th_3)
 		__th_5 := alCons([]any{alSym("stp-d-off"), 12, 13, 31, 4}, __th_4)
 		__th_6 := alCons([]any{alSym("stp-d-off"), 14, 15, 31, 6}, __th_5)
-		__th_7 := alCons([]any{alSym("sub-i"), 31, 31, 528}, __th_6)
+		__th_7 := alCons([]any{alSym("sub-i"), 31, 31, 544}, __th_6)
 		return alCons([]any{alSym("mov-rr"), 15, 0}, __th_7)
 	}()
 	a1 := func() any {
-		__th_1 := xaA64ccPolyKey(xaA64ccSetup(a0))
+		__th_1 := xaA64ccPolyKey(
+			func() any {
+				__th_1 := xaA64ccSetup(a0)
+				__th_2 := alCons([]any{alSym("movz"), 4, 3, 0}, __th_1)
+				return alCons([]any{alSym("b"), ".La_cc_batch"}, __th_2)
+			}(),
+		)
 		__th_2 := alCons([]any{alSym("ldr-x"), 0, 15, 16}, __th_1)
 		__th_3 := alCons([]any{alSym("ldr-x"), 2, 15, 24}, __th_2)
 		__th_4 := alCons([]any{alSym("ldr-x"), 5, 15, 64}, __th_3)
 		return alCons([]any{alSym("movz"), 4, 0, 0}, __th_4)
 	}()
 	a2 := xaA64ccPhase(xaA64ccTail(xaA64ccChunks(a1)))
-	a3 := xaA64ccWipeOutput(xaA64ccTag(xaA64ccPolyBlock(a2)))
+	a3 := xaA64ccOpenEnd(xaA64ccTag(xaA64ccPolyBlock(a2)))
 	wiped := xaA64ccWipePairs(xaA64aeWipeAllVregs(alCons([]any{alSym("lbl"), ".La_cc_exit"}, a3)), 0)
 	a4 := func() any {
 		__th_1 := wiped
-		__th_2 := alCons([]any{alSym("add-i"), 31, 31, 528}, __th_1)
+		__th_2 := alCons([]any{alSym("add-i"), 31, 31, 544}, __th_1)
 		__th_3 := alCons([]any{alSym("ldp-d-off"), 8, 9, 31, 0}, __th_2)
 		__th_4 := alCons([]any{alSym("ldp-d-off"), 10, 11, 31, 2}, __th_3)
 		__th_5 := alCons([]any{alSym("ldp-d-off"), 12, 13, 31, 4}, __th_4)
@@ -1399,13 +1445,17 @@ func xaA64ccIr(lbl any) any {
 	a5 := xaA64aeZeroGprs([]any{6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17}, a4)
 	return reverse(
 		xaA64ccBatch(
-			func() any {
-				__th_1 := a5
-				__th_2 := alCons([]any{alSym("cmp-i"), 0, 0}, __th_1)
-				__th_3 := alCons([]any{alSym("add-i"), 31, 31, 64}, __th_2)
-				__th_4 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_3)
-				return alCons([]any{alSym("ret")}, __th_4)
-			}(),
+			xaA64ccBatch(
+				func() any {
+					__th_1 := a5
+					__th_2 := alCons([]any{alSym("cmp-i"), 0, 0}, __th_1)
+					__th_3 := alCons([]any{alSym("add-i"), 31, 31, 64}, __th_2)
+					__th_4 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_3)
+					return alCons([]any{alSym("ret")}, __th_4)
+				}(),
+				".La_cc",
+			),
+			".La_cd",
 		),
 	)
 }

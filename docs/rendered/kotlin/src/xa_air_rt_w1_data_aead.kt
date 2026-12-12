@@ -2073,8 +2073,7 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                 listOf("inp", "i64"),
                 listOf("ilen", "i64"),
                 listOf("outp", "i64"),
-                listOf("isdec", "i64"),
-                listOf("otk", "ptr")
+                listOf("isdec", "i64")
             ),
             "->",
             listOf("i64"),
@@ -2090,14 +2089,14 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                 listOf("if", listOf("==", "isdec", 0L), listOf("+", "outp", "ilen"), listOf("+", "inp", "ilen"))
             ),
             listOf("store", "i64", "ctx", 64L, "isdec"),
-            listOf("store", "i64", "ctx", 72L, listOf("ptr->i64", "otk")),
+            listOf("store", "i64", "ctx", 72L, 0L),
             listOf(
                 "let",
                 listOf(listOf("fl", "i64", listOf("call", "rt_w1d_aead_hw_flags")), listOf("rc", "i64", -1L)),
                 listOf("store", "i64", "ctx", 80L, "fl"),
                 listOf(
                     "if",
-                    listOf("!=", listOf("and", "fl", 16L), 0L),
+                    listOf("and", listOf("!=", listOf("and", "fl", 16L), 0L), listOf(">", "ilen", 512L)),
                     listOf("set!", "rc", listOf("call", "rt_aead_chacha20_avx512", listOf("ptr->i64", "ctx")))
                 ),
                 listOf(
@@ -2105,14 +2104,6 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                     listOf("<", "rc", 0L),
                     listOf("set!", "rc", listOf("call", "rt_aead_chacha20_avx2", listOf("ptr->i64", "ctx")))
                 ),
-                listOf("store", "i64", "otk", 0L, 0L),
-                listOf("store", "i64", "otk", 8L, 0L),
-                listOf("store", "i64", "otk", 16L, 0L),
-                listOf("store", "i64", "otk", 24L, 0L),
-                listOf("store", "i64", "otk", 32L, 0L),
-                listOf("store", "i64", "otk", 40L, 0L),
-                listOf("store", "i64", "otk", 48L, 0L),
-                listOf("store", "i64", "otk", 56L, 0L),
                 listOf("ret", "rc")
             )
         ),
@@ -2218,7 +2209,6 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                             listOf("op", "i64", listOf("+", listOf("-", listOf("val->i64", "out"), 2L), 16L)),
                             listOf("otk", "ptr", listOf("alloca", 64L))
                         ),
-                        listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                         listOf(
                             "if",
                             listOf("!=", listOf("and", listOf("call", "rt_w1d_aead_hw_flags"), 68L), 0L),
@@ -2228,12 +2218,13 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                                 listOf("call-void", "rt_w1d_cc_ctx_init", "ctx", "kp", "np", "ap", "alen"),
                                 listOf(
                                     "if",
-                                    listOf("==", listOf("call", "rt_w1d_cc_aead_hw", "ctx", "pp", "plen", "op", 0L, "otk"), 1L),
+                                    listOf("==", listOf("call", "rt_w1d_cc_aead_hw", "ctx", "pp", "plen", "op", 0L), 1L),
                                     listOf("ret", "out"),
                                     listOf("ret", listOf(null))
                                 )
                             )
                         ),
+                        listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                         listOf(
                             "if",
                             listOf(">", "plen", 0L),
@@ -2336,7 +2327,6 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                                 listOf("otk", "ptr", listOf("alloca", 64L)),
                                 listOf("tag", "ptr", listOf("alloca", 16L))
                             ),
-                            listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                             listOf(
                                 "if",
                                 listOf("!=", listOf("and", listOf("call", "rt_w1d_aead_hw_flags"), 68L), 0L),
@@ -2346,12 +2336,13 @@ private fun xaAirRtW1dAeadCcBuiltins(): Any? {
                                     listOf("call-void", "rt_w1d_cc_ctx_init", "ctx", "kp", "np", "ap", "alen"),
                                     listOf(
                                         "if",
-                                        listOf("==", listOf("call", "rt_w1d_cc_aead_hw", "ctx", "cp", "clen", "op", 1L, "otk"), 1L),
+                                        listOf("==", listOf("call", "rt_w1d_cc_aead_hw", "ctx", "cp", "clen", "op", 1L), 1L),
                                         listOf("ret", "out"),
                                         listOf("ret", listOf(null))
                                     )
                                 )
                             ),
+                            listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                             listOf(
                                 "call-void",
                                 "rt_w1d_poly1305_aead",

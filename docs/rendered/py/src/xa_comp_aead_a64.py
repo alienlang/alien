@@ -1063,7 +1063,7 @@ def xa_a64cc_sigma(acc, ws, i):
     else:
         return xa_a64cc_sigma(xa_a64cc_splat(xa_be_a64_emit_imm64_onto(9, head(ws), acc), (16 * i)), tail(ws), (i + 1))
 
-# Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+# Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 # local
 def xa_a64cc_setup(acc):
     a0 = xa_a64cc_sigma(acc, [1634760805, 857760878, 2036477234, 1797285236], 0)
@@ -1088,13 +1088,13 @@ def xa_a64cc_setup(acc):
                                                                         lambda __th_9:
                                                                             cons([sym("str-q"), 16, 31, 192], __th_9)
                                                                     )(cons([sym("v-ins-s"), 16, 10, 3], __th_8))
-                                                            )(cons([sym("movz"), 10, 4, 0], __th_7))
+                                                            )(cons([sym("movz"), 10, 3, 0], __th_7))
                                                     )(cons([sym("v-ins-s"), 16, 10, 2], __th_6))
-                                            )(cons([sym("movz"), 10, 3, 0], __th_5))
+                                            )(cons([sym("movz"), 10, 2, 0], __th_5))
                                     )(cons([sym("v-ins-s"), 16, 10, 1], __th_4))
-                            )(cons([sym("movz"), 10, 2, 0], __th_3))
+                            )(cons([sym("movz"), 10, 1, 0], __th_3))
                     )(cons([sym("v-dup-gpr"), sym("s4"), 16, 9], __th_2))
-            )(cons([sym("movz"), 9, 1, 0], __th_1))
+            )(cons([sym("movz"), 9, 0, 0], __th_1))
     )(a1)
     return xa_a64cc_splat_words(cons([sym("ldr-x"), 10, 15, 8], a2), 10, 0, 3, 208)
 
@@ -1138,48 +1138,71 @@ def xa_a64cc_out_group(acc, g):
     __th_12 = cons([sym("str-q"), 22, 31, (off + 128)], __th_11)
     return cons([sym("str-q"), 23, 31, (off + 192)], __th_12)
 
-# Generate one four-block keystream batch and continue with the pending payload chunk.
+# Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+# returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
 # local
-def xa_a64cc_batch(acc):
-    a0 = xa_a64cc_words(cons([sym("lbl"), ".La_cc_batch"], acc), 0, None)
+def xa_a64cc_batch(acc, p):
+    a0 = xa_a64cc_words(cons([sym("lbl"), (p + "_batch")], acc), 0, None)
     a1 = xa_a64cc_dround((
         lambda __th_1:
             (
                 lambda __th_2:
-                    cons([sym("lbl"), ".La_cc_round"], __th_2)
+                    cons([sym("lbl"), (p + "_round")], __th_2)
             )(cons([sym("movz"), 14, 10, 0], __th_1))
     )(a0))
     a2 = xa_a64cc_words((
         lambda __th_1:
             (
                 lambda __th_2:
-                    cons([sym("cbnz"), 14, ".La_cc_round"], __th_2)
+                    cons([sym("cbnz"), 14, (p + "_round")], __th_2)
             )(cons([sym("sub-i"), 14, 14, 1], __th_1))
     )(a1), 0, True)
-    __th_1 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(a2, 0), 1), 2), 3)
-    __th_2 = cons([sym("movz"), 14, 4, 0], __th_1)
-    __th_3 = cons([sym("v-dup-gpr"), sym("s4"), 16, 14], __th_2)
-    __th_4 = cons([sym("ldr-q"), 17, 31, 192], __th_3)
-    __th_5 = cons([sym("v-add"), sym("s4"), 17, 17, 16], __th_4)
-    __th_6 = cons([sym("str-q"), 17, 31, 192], __th_5)
-    __th_7 = cons([sym("movz"), 3, 256, 0], __th_6)
-    return cons([sym("b"), ".La_cc_chunk"], __th_7)
+    a3 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    cons([sym("movz"), 3, 256, 0], __th_6)
+                                            )(cons([sym("str-q"), 17, 31, 192], __th_5))
+                                    )(cons([sym("v-add"), sym("s4"), 17, 17, 16], __th_4))
+                            )(cons([sym("ldr-q"), 17, 31, 192], __th_3))
+                    )(cons([sym("v-dup-gpr"), sym("s4"), 16, 14], __th_2))
+            )(cons([sym("movz"), 14, 4, 0], __th_1))
+    )(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(a2, 0), 1), 2), 3))
+    if al_equal(p, ".La_cd"):
+        return cons([sym("b"), ".La_cd_chunk"], a3)
+    else:
+        __th_1 = a3
+        __th_2 = cons([sym("cmp-i"), 4, 3], __th_1)
+        __th_3 = cons([sym("bcond"), "eq", ".La_cc_otk"], __th_2)
+        return cons([sym("b"), ".La_cc_chunk"], __th_3)
 
-# Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+# Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 # local
 def xa_a64cc_poly_key(acc):
     __th_1 = acc
-    __th_2 = cons([sym("ldr-x"), 14, 15, 72], __th_1)
-    __th_3 = xa_be_a64_emit_imm64_onto(16, 1152921487695413247, __th_2)
-    __th_4 = cons([sym("ldr-x"), 11, 14, 0], __th_3)
-    __th_5 = cons([sym("ldr-x"), 12, 14, 8], __th_4)
-    __th_6 = cons([sym("and-r"), 11, 11, 16], __th_5)
-    __th_7 = cons([sym("and-r"), 12, 12, 16], __th_6)
-    __th_8 = cons([sym("and-bm"), 12, 12, 62, 61], __th_7)
-    __th_9 = cons([sym("add-r-lsr"), 13, 12, 12, 2], __th_8)
-    __th_10 = cons([sym("movz"), 8, 0, 0], __th_9)
-    __th_11 = cons([sym("movz"), 9, 0, 0], __th_10)
-    return cons([sym("movz"), 10, 0, 0], __th_11)
+    __th_2 = cons([sym("lbl"), ".La_cc_otk"], __th_1)
+    __th_3 = cons([sym("ldr-x"), 6, 31, 272], __th_2)
+    __th_4 = cons([sym("ldr-x"), 7, 31, 280], __th_3)
+    __th_5 = cons([sym("str-x"), 6, 31, 528], __th_4)
+    __th_6 = cons([sym("str-x"), 7, 31, 536], __th_5)
+    __th_7 = xa_be_a64_emit_imm64_onto(16, 1152921487695413247, __th_6)
+    __th_8 = cons([sym("ldr-x"), 11, 31, 256], __th_7)
+    __th_9 = cons([sym("ldr-x"), 12, 31, 264], __th_8)
+    __th_10 = cons([sym("and-r"), 11, 11, 16], __th_9)
+    __th_11 = cons([sym("and-r"), 12, 12, 16], __th_10)
+    __th_12 = cons([sym("and-bm"), 12, 12, 62, 61], __th_11)
+    __th_13 = cons([sym("add-r-lsr"), 13, 12, 12, 2], __th_12)
+    __th_14 = cons([sym("movz"), 8, 0, 0], __th_13)
+    __th_15 = cons([sym("movz"), 9, 0, 0], __th_14)
+    return cons([sym("movz"), 10, 0, 0], __th_15)
 
 # Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
 # r1 is a multiple of four, hence terms crossing bit 128 use s1 = 5*r1/4. As on x86-64, the reduced high limb
@@ -1219,7 +1242,8 @@ def xa_a64cc_poly_block(acc):
     __th_31 = cons([sym("cmp-i"), 4, 2], __th_30)
     return cons([sym("bcond"), "ne", ".La_cc_next"], __th_31)
 
-# Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+# Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+# payload (phase 1) is transformed and the output authenticated.
 # local
 def xa_a64cc_chunks(acc):
     __th_1 = acc
@@ -1241,12 +1265,11 @@ def xa_a64cc_chunks(acc):
     __th_17 = cons([sym("str-q"), 25, 1, 0], __th_16)
     __th_18 = cons([sym("add-i"), 1, 1, 16], __th_17)
     __th_19 = cons([sym("add-i"), 3, 3, 16], __th_18)
-    __th_20 = cons([sym("cbnz"), 5, ".La_cc_auth"], __th_19)
-    __th_21 = cons([sym("v-mov"), 24, 25], __th_20)
-    __th_22 = cons([sym("lbl"), ".La_cc_auth"], __th_21)
-    __th_23 = cons([sym("v-umov-d"), 6, 24, 0], __th_22)
-    __th_24 = cons([sym("v-umov-d"), 7, 24, 1], __th_23)
-    return cons([sym("b"), ".La_cc_poly"], __th_24)
+    __th_20 = cons([sym("v-mov"), 24, 25], __th_19)
+    __th_21 = cons([sym("lbl"), ".La_cc_auth"], __th_20)
+    __th_22 = cons([sym("v-umov-d"), 6, 24, 0], __th_21)
+    __th_23 = cons([sym("v-umov-d"), 7, 24, 1], __th_22)
+    return cons([sym("b"), ".La_cc_poly"], __th_23)
 
 # Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
 # local
@@ -1280,22 +1303,27 @@ def xa_a64cc_tail(acc):
     __th_27 = cons([sym("ldr-x"), 7, 31, 520], __th_26)
     return cons([sym("b"), ".La_cc_poly"], __th_27)
 
-# End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+# End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+# then authenticate the original lengths as a final full block.
 # local
 def xa_a64cc_phase(acc):
     __th_1 = acc
     __th_2 = cons([sym("lbl"), ".La_cc_phase"], __th_1)
     __th_3 = cons([sym("cbnz"), 4, ".La_cc_lengths"], __th_2)
-    __th_4 = cons([sym("movz"), 4, 1, 0], __th_3)
-    __th_5 = cons([sym("ldr-x"), 0, 15, 32], __th_4)
-    __th_6 = cons([sym("ldr-x"), 2, 15, 40], __th_5)
-    __th_7 = cons([sym("ldr-x"), 1, 15, 48], __th_6)
-    __th_8 = cons([sym("movz"), 3, 512, 0], __th_7)
-    __th_9 = cons([sym("b"), ".La_cc_next"], __th_8)
-    __th_10 = cons([sym("lbl"), ".La_cc_lengths"], __th_9)
-    __th_11 = cons([sym("movz"), 4, 2, 0], __th_10)
-    __th_12 = cons([sym("ldr-x"), 6, 15, 24], __th_11)
-    return cons([sym("ldr-x"), 7, 15, 40], __th_12)
+    __th_4 = cons([sym("cmp-i"), 3, 1], __th_3)
+    __th_5 = cons([sym("bcond"), "eq", ".La_cc_lengths"], __th_4)
+    __th_6 = cons([sym("ldr-x"), 0, 15, 32], __th_5)
+    __th_7 = cons([sym("ldr-x"), 2, 15, 40], __th_6)
+    __th_8 = cons([sym("movz"), 3, 1, 0], __th_7)
+    __th_9 = cons([sym("cbnz"), 5, ".La_cc_next"], __th_8)
+    __th_10 = cons([sym("movz"), 4, 1, 0], __th_9)
+    __th_11 = cons([sym("ldr-x"), 1, 15, 48], __th_10)
+    __th_12 = cons([sym("movz"), 3, 320, 0], __th_11)
+    __th_13 = cons([sym("b"), ".La_cc_next"], __th_12)
+    __th_14 = cons([sym("lbl"), ".La_cc_lengths"], __th_13)
+    __th_15 = cons([sym("movz"), 4, 2, 0], __th_14)
+    __th_16 = cons([sym("ldr-x"), 6, 15, 24], __th_15)
+    return cons([sym("ldr-x"), 7, 15, 40], __th_16)
 
 # Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
 # local
@@ -1308,54 +1336,75 @@ def xa_a64cc_tag(acc):
     __th_6 = cons([sym("cmp-i"), 10, 4], __th_5)
     __th_7 = cons([sym("csel"), 8, 6, 8, "hs"], __th_6)
     __th_8 = cons([sym("csel"), 9, 7, 9, "hs"], __th_7)
-    __th_9 = cons([sym("ldr-x"), 14, 15, 72], __th_8)
-    __th_10 = cons([sym("ldr-x"), 6, 14, 16], __th_9)
-    __th_11 = cons([sym("ldr-x"), 7, 14, 24], __th_10)
-    __th_12 = cons([sym("adds-r"), 8, 8, 6], __th_11)
-    __th_13 = cons([sym("adc"), 9, 9, 7], __th_12)
-    __th_14 = cons([sym("movz"), 0, 1, 0], __th_13)
-    __th_15 = cons([sym("cbnz"), 5, ".La_cc_verify"], __th_14)
-    __th_16 = cons([sym("ldr-x"), 14, 15, 56], __th_15)
-    __th_17 = cons([sym("str-x"), 8, 14, 0], __th_16)
-    __th_18 = cons([sym("str-x"), 9, 14, 8], __th_17)
-    __th_19 = cons([sym("b"), ".La_cc_exit"], __th_18)
-    __th_20 = cons([sym("lbl"), ".La_cc_verify"], __th_19)
-    __th_21 = cons([sym("ldr-x"), 14, 15, 56], __th_20)
-    __th_22 = cons([sym("ldr-x"), 6, 14, 0], __th_21)
-    __th_23 = cons([sym("ldr-x"), 7, 14, 8], __th_22)
-    __th_24 = cons([sym("eor-r"), 8, 8, 6], __th_23)
-    __th_25 = cons([sym("eor-r"), 9, 9, 7], __th_24)
-    __th_26 = cons([sym("orr-r"), 8, 8, 9], __th_25)
-    return cons([sym("cbz"), 8, ".La_cc_exit"], __th_26)
+    __th_9 = cons([sym("ldr-x"), 6, 31, 528], __th_8)
+    __th_10 = cons([sym("ldr-x"), 7, 31, 536], __th_9)
+    __th_11 = cons([sym("adds-r"), 8, 8, 6], __th_10)
+    __th_12 = cons([sym("adc"), 9, 9, 7], __th_11)
+    __th_13 = cons([sym("movz"), 0, 1, 0], __th_12)
+    __th_14 = cons([sym("cbnz"), 5, ".La_cc_verify"], __th_13)
+    __th_15 = cons([sym("ldr-x"), 14, 15, 56], __th_14)
+    __th_16 = cons([sym("str-x"), 8, 14, 0], __th_15)
+    __th_17 = cons([sym("str-x"), 9, 14, 8], __th_16)
+    __th_18 = cons([sym("b"), ".La_cc_exit"], __th_17)
+    __th_19 = cons([sym("lbl"), ".La_cc_verify"], __th_18)
+    __th_20 = cons([sym("ldr-x"), 14, 15, 56], __th_19)
+    __th_21 = cons([sym("ldr-x"), 6, 14, 0], __th_20)
+    __th_22 = cons([sym("ldr-x"), 7, 14, 8], __th_21)
+    __th_23 = cons([sym("eor-r"), 8, 8, 6], __th_22)
+    __th_24 = cons([sym("eor-r"), 9, 9, 7], __th_23)
+    __th_25 = cons([sym("orr-r"), 8, 8, 9], __th_24)
+    return cons([sym("cbz"), 8, ".La_cc_decrypt"], __th_25)
 
-# On mismatch, zero the private output (including a byte tail) before exposing the failure result.
+# A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+# output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+# never reaches the hashing or verdict code again, and returns 1.
 # local
-def xa_a64cc_wipe_output(acc):
+def xa_a64cc_open_end(acc):
     __th_1 = acc
-    __th_2 = cons([sym("ldr-x"), 1, 15, 48], __th_1)
-    __th_3 = cons([sym("ldr-x"), 2, 15, 40], __th_2)
-    __th_4 = cons([sym("v-movi0"), 0], __th_3)
-    __th_5 = cons([sym("lbl"), ".La_cc_wipe16"], __th_4)
-    __th_6 = cons([sym("cmp-i"), 2, 16], __th_5)
-    __th_7 = cons([sym("bcond"), "lo", ".La_cc_wipe1"], __th_6)
-    __th_8 = cons([sym("str-q"), 0, 1, 0], __th_7)
-    __th_9 = cons([sym("add-i"), 1, 1, 16], __th_8)
-    __th_10 = cons([sym("sub-i"), 2, 2, 16], __th_9)
-    __th_11 = cons([sym("b"), ".La_cc_wipe16"], __th_10)
-    __th_12 = cons([sym("lbl"), ".La_cc_wipe1"], __th_11)
-    __th_13 = cons([sym("cbz"), 2, ".La_cc_fail"], __th_12)
-    __th_14 = cons([sym("str-b"), 31, 1, 0], __th_13)
-    __th_15 = cons([sym("add-i"), 1, 1, 1], __th_14)
-    __th_16 = cons([sym("sub-i"), 2, 2, 1], __th_15)
-    __th_17 = cons([sym("b"), ".La_cc_wipe1"], __th_16)
-    __th_18 = cons([sym("lbl"), ".La_cc_fail"], __th_17)
-    return cons([sym("movz"), 0, 0, 0], __th_18)
+    __th_2 = cons([sym("movz"), 0, 0, 0], __th_1)
+    __th_3 = cons([sym("b"), ".La_cc_exit"], __th_2)
+    __th_4 = cons([sym("lbl"), ".La_cc_decrypt"], __th_3)
+    __th_5 = cons([sym("ldr-x"), 0, 15, 32], __th_4)
+    __th_6 = cons([sym("ldr-x"), 2, 15, 40], __th_5)
+    __th_7 = cons([sym("ldr-x"), 1, 15, 48], __th_6)
+    __th_8 = cons([sym("movz"), 3, 320, 0], __th_7)
+    __th_9 = cons([sym("lbl"), ".La_cd_next"], __th_8)
+    __th_10 = cons([sym("cbz"), 2, ".La_cd_done"], __th_9)
+    __th_11 = cons([sym("cmp-i"), 3, 512], __th_10)
+    __th_12 = cons([sym("bcond"), "hs", ".La_cd_batch"], __th_11)
+    __th_13 = cons([sym("lbl"), ".La_cd_chunk"], __th_12)
+    __th_14 = cons([sym("cmp-i"), 2, 16], __th_13)
+    __th_15 = cons([sym("bcond"), "lo", ".La_cd_tail"], __th_14)
+    __th_16 = cons([sym("ldr-q"), 24, 0, 0], __th_15)
+    __th_17 = cons([sym("add-i"), 0, 0, 16], __th_16)
+    __th_18 = cons([sym("sub-i"), 2, 2, 16], __th_17)
+    __th_19 = cons([sym("ubfm"), 17, 3, 0, 8], __th_18)
+    __th_20 = cons([sym("ldr-rq"), 25, 31, 17, 0], __th_19)
+    __th_21 = cons([sym("v-eor"), 25, 25, 24], __th_20)
+    __th_22 = cons([sym("str-q"), 25, 1, 0], __th_21)
+    __th_23 = cons([sym("add-i"), 1, 1, 16], __th_22)
+    __th_24 = cons([sym("add-i"), 3, 3, 16], __th_23)
+    __th_25 = cons([sym("b"), ".La_cd_next"], __th_24)
+    __th_26 = cons([sym("lbl"), ".La_cd_tail"], __th_25)
+    __th_27 = cons([sym("movz"), 16, 0, 0], __th_26)
+    __th_28 = cons([sym("lbl"), ".La_cd_byte"], __th_27)
+    __th_29 = cons([sym("ldr-rb"), 6, 0, 16, 0], __th_28)
+    __th_30 = cons([sym("add-r"), 17, 3, 16], __th_29)
+    __th_31 = cons([sym("ubfm"), 17, 17, 0, 8], __th_30)
+    __th_32 = cons([sym("ldr-rb"), 7, 31, 17, 0], __th_31)
+    __th_33 = cons([sym("eor-r"), 7, 7, 6], __th_32)
+    __th_34 = cons([sym("str-rb"), 7, 1, 16, 0], __th_33)
+    __th_35 = cons([sym("add-i"), 16, 16, 1], __th_34)
+    __th_36 = cons([sym("cmp-r"), 16, 2], __th_35)
+    __th_37 = cons([sym("bcond"), "lo", ".La_cd_byte"], __th_36)
+    __th_38 = cons([sym("lbl"), ".La_cd_done"], __th_37)
+    return cons([sym("movz"), 0, 1, 0], __th_38)
 
 # Wipe starting words and keystream two vectors at a time with zero in v0.
 # local
 def xa_a64cc_wipe_pairs(acc, i):
     if (i >= 32):
-        return cons([sym("str-q"), 0, 31, 512], acc)
+        return cons([sym("str-q"), 0, 31, 528], cons([sym("str-q"), 0, 31, 512], acc))
     else:
         return xa_a64cc_wipe_pairs(cons([sym("stp-q-off"), 0, 0, 31, i], acc), (i + 2))
 
@@ -1374,7 +1423,7 @@ def xa_a64cc_ir(lbl):
                                         lambda __th_5:
                                             (
                                                 lambda __th_6:
-                                                    (lambda __th_7: cons([sym("mov-rr"), 15, 0], __th_7))(cons([sym("sub-i"), 31, 31, 528], __th_6))
+                                                    (lambda __th_7: cons([sym("mov-rr"), 15, 0], __th_7))(cons([sym("sub-i"), 31, 31, 544], __th_6))
                                             )(cons([sym("stp-d-off"), 14, 15, 31, 6], __th_5))
                                     )(cons([sym("stp-d-off"), 12, 13, 31, 4], __th_4))
                             )(cons([sym("stp-d-off"), 10, 11, 31, 2], __th_3))
@@ -1390,9 +1439,12 @@ def xa_a64cc_ir(lbl):
                             (lambda __th_4: cons([sym("movz"), 4, 0, 0], __th_4))(cons([sym("ldr-x"), 5, 15, 64], __th_3))
                     )(cons([sym("ldr-x"), 2, 15, 24], __th_2))
             )(cons([sym("ldr-x"), 0, 15, 16], __th_1))
-    )(xa_a64cc_poly_key(xa_a64cc_setup(a0)))
+    )(xa_a64cc_poly_key((
+            lambda __th_1:
+                (lambda __th_2: cons([sym("b"), ".La_cc_batch"], __th_2))(cons([sym("movz"), 4, 3, 0], __th_1))
+        )(xa_a64cc_setup(a0))))
     a2 = xa_a64cc_phase(xa_a64cc_tail(xa_a64cc_chunks(a1)))
-    a3 = xa_a64cc_wipe_output(xa_a64cc_tag(xa_a64cc_poly_block(a2)))
+    a3 = xa_a64cc_open_end(xa_a64cc_tag(xa_a64cc_poly_block(a2)))
     wiped = xa_a64cc_wipe_pairs(xa_a64ae_wipe_all_vregs(cons([sym("lbl"), ".La_cc_exit"], a3)), 0)
     a4 = (
         lambda __th_1:
@@ -1414,11 +1466,11 @@ def xa_a64cc_ir(lbl):
                                     )(cons([sym("ldp-d-off"), 12, 13, 31, 4], __th_4))
                             )(cons([sym("ldp-d-off"), 10, 11, 31, 2], __th_3))
                     )(cons([sym("ldp-d-off"), 8, 9, 31, 0], __th_2))
-            )(cons([sym("add-i"), 31, 31, 528], __th_1))
+            )(cons([sym("add-i"), 31, 31, 544], __th_1))
     )(wiped)
     a5 = xa_a64ae_zero_gprs([6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17], a4)
     return reverse(
-        xa_a64cc_batch((
+        xa_a64cc_batch(xa_a64cc_batch((
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -1427,7 +1479,7 @@ def xa_a64cc_ir(lbl):
                                 (lambda __th_4: cons([sym("ret")], __th_4))(cons([sym("str-x"), 31, 28, 224], __th_3))
                         )(cons([sym("add-i"), 31, 31, 64], __th_2))
                 )(cons([sym("cmp-i"), 0, 0], __th_1))
-        )(a5))
+        )(a5), ".La_cc"), ".La_cd")
     )
 
 # Rotating working-state register roles (i0 i1 i2 i3 i4) of double round `d` (period 5).
