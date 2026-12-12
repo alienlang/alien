@@ -319,13 +319,21 @@
       dst
       (copy-loop src so dst d0 i count)))
 
-  ;; A fresh vector holding the part of src[off .. off+count) inside src (empty when none).
+  ;; A fresh vector holding the part of src[off .. off+count) inside src (empty when none); overflow-safe for all 61-bit i64.
   (def dsp-copy-range ((src f64-vec) (off i64) (count i64)) -> !f64-vec
-    (let* ((n (f64-vec-len src)) (lo (if (fx< off 0) 0 off))
-           (hi (if (fx> count (fx- n off)) n (fx+ off count))))
-      (if (fx<= hi lo)
-        (f64-vec-make 0 0.0)
-        (copy-loop src lo (f64-vec-make (fx- hi lo) 0.0) 0 0 (fx- hi lo)))))
+    (let ((n (f64-vec-len src)))
+      (cond
+        ((or (fx<= count 0) (fx>= off n)) (f64-vec-make 0 0.0))
+        ((fx< off 0)
+         (let ((end (fx+ off count)))
+           (if (fx<= end 0)
+             (f64-vec-make 0 0.0)
+             (let ((hi (if (fx> end n) n end)))
+               (copy-loop src 0 (f64-vec-make hi 0.0) 0 0 hi)))))
+        (t
+         (let* ((rem (fx- n off))
+                (cnt (if (fx> count rem) rem count)))
+           (copy-loop src off (f64-vec-make cnt 0.0) 0 0 cnt))))))
 
   ;; Writes src reversed into dst.
   (def- reverse-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -346,9 +354,28 @@
   (def- gcd-loop ((a i64) (b i64)) -> i64
     (if (fx= b 0) a (gcd-loop b (fxmod a b))))
 
-  ;; Greatest common divisor, always non-negative (gcd(0, 0) = 0; signs are ignored).
+  ;; Non-negative magnitude of a 61-bit fixnum except MIN_FIXNUM (-2^60), which is handled separately by dsp-gcd.
+  (def- min-fx () -> i64 -1152921504606846976)
+
+  ;; Greatest common divisor, always non-negative (gcd(0, 0) = 0; signs are ignored; MIN_FIXNUM handled without overflow).
   (def dsp-gcd ((a i64) (b i64)) -> i64
-    (gcd-loop (if (fx< a 0) (fx- 0 a) a) (if (fx< b 0) (fx- 0 b) b)))
+    (let ((mn (min-fx)))
+      (cond
+        ((fx= a mn)
+         (cond
+           ((or (fx= b 0) (fx= b mn)) 1152921504606846975)
+           ((or (fx= b 1) (fx= b -1)) 1)
+           (t (let* ((nb (if (fx< b 0) (fx- 0 b) b))
+                     (r (fxmod a nb)))
+                (gcd-loop nb (if (fx< r 0) (fx- 0 r) r))))))
+        ((fx= b mn)
+         (cond
+           ((fx= a 0) 1152921504606846975)
+           ((or (fx= a 1) (fx= a -1)) 1)
+           (t (let* ((na (if (fx< a 0) (fx- 0 a) a))
+                     (r (fxmod b na)))
+                (gcd-loop na (if (fx< r 0) (fx- 0 r) r))))))
+        (t (gcd-loop (if (fx< a 0) (fx- 0 a) a) (if (fx< b 0) (fx- 0 b) b))))))
 
   ;; Scale search: halves or doubles s until pk * s lies in [0.5, 2), staying within [2^-1000, 2^1000].
   (def- pow2-loop ((pk f64) (s f64) (it i64)) -> f64

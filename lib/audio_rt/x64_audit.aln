@@ -145,13 +145,23 @@
                                (cons (cat "x64_audit: missing exported ABI symbol: " want) errs)
                                errs)))))
 
+  ;; Tail-recursively prepend reversed span prefix `pre` onto `tail`.
+  (def- rev-app-spans ((pre (list (pair i64 (pair i64 str)))) (tail (list (pair i64 (pair i64 str)))))
+      -> (list (pair i64 (pair i64 str)))
+    (if (null pre) tail (rev-app-spans (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of `(start . (end . name))` sorted by `start`.
+  (def- insert-span-loop ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str))))
+                          (pre (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
+    (cond
+      ((null xs) (rev-app-spans pre (list sp)))
+      ((fx<= (car sp) (car (car xs))) (rev-app-spans pre (cons sp xs)))
+      (t (insert-span-loop sp (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert `(start . (end . name))` sorted by `start`.
   (def- insert-span ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))))
       -> (list (pair i64 (pair i64 str)))
-    (cond
-      ((null xs) (list sp))
-      ((fx<= (car sp) (car (car xs))) (cons sp xs))
-      (t (cons (car xs) (insert-span sp (cdr xs))))))
+    (insert-span-loop sp xs nil))
 
   ;; Collect sorted `.text` `STT_FUNC` spans for the 18 ABI symbols.
   (def- collect-direct-spans ((syms (list od/DecSym)) (text-idx i64)
