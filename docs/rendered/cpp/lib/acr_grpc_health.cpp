@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 25 fns, 7 structs | 11 effectful]
+// [Alien pure view (cpp) | 30 fns, 7 structs | 16 effectful]
 // effects: spawn=2
 
 #include <any>
@@ -171,6 +171,13 @@ template <> struct std::hash<AlVal> {
   }
 };
 
+struct AlPair {
+  AlVal head;
+  AlVal tail;
+  template <typename A, typename B>
+  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
+};
+
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
@@ -253,6 +260,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -293,6 +306,17 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
   else { (void)a; (void)b; return false; }
 }
+template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
+  using DT = std::decay_t<T>;
+  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
+    using E = typename DT::value_type;
+    if constexpr (std::is_constructible_v<E, H>) {
+      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {
+      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+}
 template <typename C> inline auto al_head(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.first; xs.second; }) return xs.first;
@@ -317,6 +341,14 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -810,6 +842,19 @@ struct GrpcHealthCheckRes {
   }
 }
 
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
 /// Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
 // local
 // effects: !actors
@@ -836,22 +881,166 @@ struct GrpcHealthCheckRes {
   return {};
 }
 
-/// Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+/// Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+// local
+// effects: !actors
+[[nodiscard]] int64_t await_htok(AlPid<HTokCmd> tg, int64_t slice, int64_t rem) {
+  const auto w = ((rem < slice) ? rem : slice);
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{-1};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HTokVal>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        return t0;
+      }
+      return nullptr;
+    }
+  }();
+  if (got >= int64_t{0}) {
+    return got;
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return int64_t{-1};
+  } else if (_x_acr_rt_pid_alive(tg)) {
+    return await_htok(
+      tg,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{-1};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HTokVal>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        return t0;
+      }
+      return {};
+    }
+  }
+}
+
+/// Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
 // local
 // effects: !actors
 [[nodiscard]] int64_t next_health_tok(GrpcHealth h) {
-  const AlPid<HTokReply> me = al_self();
-  (void)(al_send(h.tok_gen, HTokNext{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto tg = h.tok_gen;
+  if (!_x_acr_rt_pid_alive(tg)) {
     return int64_t{-1};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<HTokVal>(xar_m)) {
-      const auto t0 = xar_v->tok;
-      return t0;
+    const AlPid<HTokReply> me = al_self();
+    (void)(al_send(tg, HTokNext{me}));
+    return await_htok(tg, int64_t{25}, int64_t{2000});
+  }
+}
+
+/// Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+// local
+// effects: !actors
+[[nodiscard]] bool await_health_ack(AlPid<HealthCmd> hp, int64_t tok, int64_t slice, int64_t rem) {
+  const auto w = ((rem < slice) ? rem : slice);
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return al_cons(nullptr, nullptr);
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HealthAck>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        const auto ok = xar_v->ok;
+        if (t0 == tok) {
+          return al_cons(true, ok);
+        }
+      }
+      return nullptr;
     }
-    return {};
+  }();
+  if (al_truthy(al_head(got))) {
+    return al_truthy(al_tail(got));
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return false;
+  } else if (_x_acr_rt_pid_alive(hp)) {
+    return await_health_ack(
+      hp,
+      tok,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HealthAck>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        const auto ok = xar_v->ok;
+        if (t0 == tok) {
+          return al_truthy(ok);
+        }
+      }
+      return false;
+    }
+  }
+}
+
+/// Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+// local
+// effects: !actors
+[[nodiscard]] HealthLookupRes await_health_val(AlPid<HealthCmd> hp, int64_t tok, int64_t slice, int64_t rem) {
+  const auto w = ((rem < slice) ? rem : slice);
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return al_cons(nullptr, HealthUnavailable{});
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HealthVal>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        const auto found = xar_v->found;
+        const auto st = xar_v->status;
+        if (t0 == tok) {
+          return al_cons(true, al_if(al_truthy(found), [&]() { return HealthFound{st}; }, [&]() { return HealthNotFound{}; }));
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (al_truthy(al_head(got))) {
+    return al_tail(got);
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return HealthUnavailable{};
+  } else if (_x_acr_rt_pid_alive(hp)) {
+    return await_health_val(
+      hp,
+      tok,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return HealthUnavailable{};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<HealthVal>(xar_m)) {
+        const auto t0 = xar_v->tok;
+        const auto found = xar_v->found;
+        const auto st = xar_v->status;
+        if (t0 == tok) {
+          if (al_truthy(found)) {
+            return HealthFound{st};
+          } else {
+            return HealthNotFound{};
+          }
+        }
+      }
+      return {};
+    }
   }
 }
 
@@ -909,25 +1098,17 @@ struct GrpcHealthCheckRes {
 /// Set the serving status for service ("" for overall server health); returns t on acknowledgement.
 // effects: !actors
 [[nodiscard]] bool grpc_health_set(GrpcHealth h, std::string service, int64_t status) {
-  const AlPid<HealthReply> me = al_self();
-  const auto tok = next_health_tok(h);
-  if (tok < int64_t{0}) {
+  const auto hp = h.pid;
+  if (!_x_acr_rt_pid_alive(hp)) {
     return false;
   } else {
-    (void)(al_send(h.pid, HealthSet{tok, service, status, me}));
-    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-    if (al_is_null(xar_msg)) {
+    const AlPid<HealthReply> me = al_self();
+    const auto tok = next_health_tok(h);
+    if (tok < int64_t{0}) {
       return false;
     } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (const auto* xar_v = al_get_if<HealthAck>(xar_m)) {
-        const auto t0 = xar_v->tok;
-        const auto ok = xar_v->ok;
-        if (t0 == tok) {
-          return al_truthy(ok);
-        }
-      }
-      return false;
+      (void)(al_send(hp, HealthSet{tok, service, status, me}));
+      return await_health_ack(hp, tok, int64_t{25}, int64_t{5000});
     }
   }
 }
@@ -935,25 +1116,17 @@ struct GrpcHealthCheckRes {
 /// Remove service from the health registry (subsequent checks report unknown service).
 // effects: !actors
 [[nodiscard]] bool grpc_health_del(GrpcHealth h, std::string service) {
-  const AlPid<HealthReply> me = al_self();
-  const auto tok = next_health_tok(h);
-  if (tok < int64_t{0}) {
+  const auto hp = h.pid;
+  if (!_x_acr_rt_pid_alive(hp)) {
     return false;
   } else {
-    (void)(al_send(h.pid, HealthDel{tok, service, me}));
-    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-    if (al_is_null(xar_msg)) {
+    const AlPid<HealthReply> me = al_self();
+    const auto tok = next_health_tok(h);
+    if (tok < int64_t{0}) {
       return false;
     } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (const auto* xar_v = al_get_if<HealthAck>(xar_m)) {
-        const auto t0 = xar_v->tok;
-        const auto ok = xar_v->ok;
-        if (t0 == tok) {
-          return al_truthy(ok);
-        }
-      }
-      return false;
+      (void)(al_send(hp, HealthDel{tok, service, me}));
+      return await_health_ack(hp, tok, int64_t{25}, int64_t{5000});
     }
   }
 }
@@ -962,30 +1135,17 @@ struct GrpcHealthCheckRes {
 // local
 // effects: !actors
 [[nodiscard]] HealthLookupRes health_lookup(GrpcHealth h, std::string service) {
-  const AlPid<HealthReply> me = al_self();
-  const auto tok = next_health_tok(h);
-  if (tok < int64_t{0}) {
+  const auto hp = h.pid;
+  if (!_x_acr_rt_pid_alive(hp)) {
     return HealthUnavailable{};
   } else {
-    (void)(al_send(h.pid, HealthLookup{tok, service, me}));
-    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-    if (al_is_null(xar_msg)) {
+    const AlPid<HealthReply> me = al_self();
+    const auto tok = next_health_tok(h);
+    if (tok < int64_t{0}) {
       return HealthUnavailable{};
     } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (const auto* xar_v = al_get_if<HealthVal>(xar_m)) {
-        const auto t0 = xar_v->tok;
-        const auto found = xar_v->found;
-        const auto st = xar_v->status;
-        if (t0 == tok) {
-          if (al_truthy(found)) {
-            return HealthFound{st};
-          } else {
-            return HealthNotFound{};
-          }
-        }
-      }
-      return {};
+      (void)(al_send(hp, HealthLookup{tok, service, me}));
+      return await_health_val(hp, tok, int64_t{25}, int64_t{5000});
     }
   }
 }
@@ -1009,16 +1169,47 @@ struct GrpcHealthCheckRes {
   return {};
 }
 
-/// Stop the health registry actor cleanly.
+/// Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+// local
+// effects: !actors
+[[nodiscard]] bool stop_htok(AlPid<HTokCmd> tg) {
+  if (!_x_acr_rt_pid_alive(tg)) {
+    return true;
+  } else {
+    (void)(al_monitor(tg));
+    (void)(al_send(tg, HTokStop{}));
+    const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, tg)) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+}
+
+/// Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
 // effects: !actors
 [[nodiscard]] bool grpc_health_stop(GrpcHealth h) {
   const AlPid<HealthReply> me = al_self();
   const auto hp = h.pid;
-  const auto tok = next_health_tok(h);
-  (void)(al_monitor(hp));
-  if (tok < int64_t{0}) {
+  const auto tg = h.tok_gen;
+  if (!_x_acr_rt_pid_alive(hp)) {
+    (void)(stop_htok(tg));
     return true;
   } else {
+    const auto tok0 = next_health_tok(h);
+    const auto tok = al_if((tok0 < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return tok0; });
+    (void)(al_monitor(hp));
     (void)(al_send(hp, HealthStop{tok, me}));
     const auto ok = [&]() -> AlVal {
       const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
@@ -1064,7 +1255,7 @@ struct GrpcHealthCheckRes {
         return nullptr;
       }
     }();
-    (void)(al_send(h.tok_gen, HTokStop{}));
+    (void)(stop_htok(tg));
     return al_truthy(ok);
   }
 }

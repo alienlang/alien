@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 254 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 255 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_read_p/2, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_reader/2, xa_air_ra_parcopy_cycle_m2m_p/4, xa_air_ra_parcopy_pick_rtmp/4, xa_air_ra_parcopy_touches_p/2, xa_air_ra_parcopy_loop/8, xa_air_ra_parcopy_run_part/5, xa_air_ra_resolve_parcopy/2, xa_air_ra_resolve_parcopy_fp/3, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_pack_spill_slots/12, xa_air_ra_lx_spill_homes/2, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/4, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights/3, xa_air_ra_iv_weight/2, xa_air_ra_occ_dropped_max/3, xa_air_ra_lx_fits_all_p/2, xa_air_ra_lx_reloc_pick/9, xa_air_ra_lx_find_evict/13, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/7, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_context/7, xa_air_ra_lx_raw_copied/2, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_ls_step/3, xa_air_ra_rp_scratch_iv_p/1, xa_air_ra_rp_max_end/2, xa_air_ra_raw_pressure/5, xa_air_ra_raw_hot_p/2, xa_air_ra_lx_raw_pressure/6, xa_air_ra_ls_loop/3, xa_air_ra_lx_init_st/2, xa_air_ra_lx_nils/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_push_succs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_live_vids/3, xa_air_ra_ae_add_ec_pairs/2, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_live_locs/3, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_build_scrub_plan_fast/10, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/7, xa_air_ra_save_plan_loop/8, xa_air_ra_build_save_plan/7, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_insts/6, xa_air_ra_remat_fact_vars/2, xa_air_ra_remat_arg_vars/2, xa_air_ra_remat_mark_bad/3, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_subst_vars/3, xa_air_ra_remat_subst_blkref/2, xa_air_ra_remat_subst_args/3, xa_air_ra_remat_clones/7, xa_air_ra_remat_fresh/4, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_blk_insts/9, xa_air_ra_remat_blks/8, xa_air_ra_remat_fn/4, xa_air_ra_remat_vregs_per_slot/0, xa_air_ra_remat_any_val_slot_p/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_sp_op_p/1, xa_air_ra_remat_presplit/2]).
 
@@ -1129,13 +1129,14 @@ xa_air_ra_alloc_slot(ActHeap, FreeHeap, NextIdx, S, E) ->
     end.
 
 %% Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-%% (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+%% (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+%% in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 % local
 xa_air_ra_spill_cc_key(Iv, AllowGcP) ->
     Rk = xa_air_ra_rep_kind(al_at(Iv, 1)),
     case ((Rk =:= simd) orelse (al_len(Iv) < 6)) of
         true -> nil;
-        false -> case (al_truthy(al_at(Iv, 4)) orelse (xa_air_ra_iv_xp(Iv) =:= csp)) of
+        false -> case (al_truthy(AllowGcP) andalso (al_truthy(al_at(Iv, 4)) orelse (xa_air_ra_iv_xp(Iv) =:= csp))) of
             true -> nil;
             false -> al_cons(xa_air_ra_iv_class(Iv), case (al_truthy(AllowGcP) andalso (Rk =:= val)) of
     true -> gc;
@@ -1359,7 +1360,14 @@ xa_air_ra_w_blks(Ord, Blks, Dv, Wm) ->
             Bw = xa_air_ra_w_blk_bw(Blk, Bid, Dv),
             Minsts = al_at(Blk, 4),
             _Th1 = Wm,
-            _Th2 = xa_air_ra_w_vids(al_at(Blk, 3), Bw, _Th1),
+            _Th2 = xa_air_ra_w_vids(
+                al_at(Blk, 3),
+                case (Bw >= 100) of
+                    true -> al_wrap((Bw * 4));
+                    false -> Bw
+                end,
+                _Th1
+            ),
             _Th3 = xa_air_ra_w_insts(Minsts, 0, al_len(Minsts), Bw, _Th2),
             _Th4 = xa_air_ra_w_ecs(al_at(Blk, 6), Bw, _Th3),
             xa_air_ra_w_blks(al_cdr(Ord), Blks, Dv, _Th4)
@@ -1467,7 +1475,20 @@ xa_air_ra_wv_blks(Ord, Blks, Dv, Wm) ->
                 xa_air_ra_wv_ecs(
                     al_at(Blk, 6),
                     Bw,
-                    xa_air_ra_wv_insts(Minsts, 0, al_len(Minsts), Bw, xa_air_ra_wv_vids(al_at(Blk, 3), Bw, Wm))
+                    xa_air_ra_wv_insts(
+                        Minsts,
+                        0,
+                        al_len(Minsts),
+                        Bw,
+                        xa_air_ra_wv_vids(
+                            al_at(Blk, 3),
+                            case (Bw >= 100) of
+                                true -> al_wrap((Bw * 4));
+                                false -> Bw
+                            end,
+                            Wm
+                        )
+                    )
                 )
             )
     end.
@@ -1498,8 +1519,47 @@ xa_air_ra_w_dense_len(Vregs, I, N, Hi) ->
             end
     end.
 
-%% Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-%% xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+%% Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+% local
+% !unique: Wm: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_wv_depri_pwf(any(), integer(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_wv_depri_pwf(Vregs, I, N, Wm) ->
+    case (I >= N) of
+        true -> Wm;
+        false ->
+            Vr = al_at(Vregs, I),
+            Vid = al_at(Vr, 0),
+            Nm = al_at(Vr, 1),
+            xa_air_ra_wv_depri_pwf(
+                Vregs,
+                al_wrap((I + 1)),
+                N,
+                case (is_list(Nm) andalso
+                    (al_len(Nm) >= 4) andalso
+                    al_truthy(string_eq_at(Nm, 0, "pwf_")) andalso
+                    is_number(Vid) andalso
+                    (Vid >= 0) andalso
+                    (Vid < al_len(Wm))) of
+                    true ->
+                        Cur = al_at(Wm, Vid),
+                        i64_vec_set(
+                            Wm,
+                            Vid,
+                            case (Cur > 8) of
+                                true -> (Cur bsr 3);
+                                false ->
+                                    case (Cur > 0) of
+                                        true -> 1;
+                                        false -> 0
+                                    end
+                            end
+                        );
+                    false -> Wm
+                end
+            )
+    end.
+
+%% Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 xa_air_ra_compute_weights(Order, Blks, Vregs) ->
     Dv = xa_air_ra_loop_depths(Order, Blks),
     N = case (is_tuple(Vregs) andalso element(1, Vregs) =:= al_vec) of
@@ -1508,7 +1568,13 @@ xa_air_ra_compute_weights(Order, Blks, Vregs) ->
     end,
     case (N < 0) of
         true -> xa_air_ra_w_blks(Order, Blks, Dv, #{});
-        false -> xa_air_ra_wv_blks(Order, Blks, Dv, al_vec(lists:duplicate(N, 0)))
+        false ->
+            xa_air_ra_wv_depri_pwf(
+                Vregs,
+                0,
+                al_len(Vregs),
+                xa_air_ra_wv_blks(Order, Blks, Dv, al_vec(lists:duplicate(N, 0)))
+            )
     end.
 
 %% Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight

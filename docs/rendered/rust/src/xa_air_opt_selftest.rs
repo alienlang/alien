@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2847,64 +2847,6 @@ fn xa_air_sbb_chain_sets(ch: Val, blocks: Val, blkidx: Val, bset: Val, dset: Val
             let d2 = xa_air_sbb_add_defs(nth(2, jn), (if peq.is_none() { d1c } else { map_put(d1c, peq, true) }));
             xa_air_sbb_chain_sets(tail(ch), blocks, blkidx, b4, d2, None)
         }
-    }
-}
-
-/// True when no block outside `bset` uses any variable in `dset`.
-// local
-fn xa_air_sbb_no_escape_p(blocks: Vec<Val>, b: i64, nb: i64, bset: Val, dset: Val) -> Val {
-    if (b >= nb) {
-        true
-    } else if bset.contains_key(b) {
-        xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let insts = xa_air_blk_insts(blk);
-        let tm = xa_air_blk_term(blk);
-        if (al_truthy(&(xa_air_sbb_insts_uses_any_p(insts, 0, insts.len(), dset))) ||
-            ((!tm.is_none()) && al_truthy(&(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset))))) {
-            None
-        } else {
-            xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-        }
-    }
-}
-
-// local
-fn xa_air_sbb_bref_uses_any_p(as_: Val, dset: Val) -> Val {
-    if as_.is_none() {
-        None
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
-        dset.contains_key(xa_air_v_op_arg1(head(as_)))) {
-        true
-    } else {
-        xa_air_sbb_bref_uses_any_p(tail(as_), dset)
-    }
-}
-
-// local
-fn xa_air_sbb_ops_uses_any_p(as_: Val, dset: Val) -> Val {
-    if as_.is_none() {
-        None
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
-        dset.contains_key(xa_air_v_op_arg1(head(as_)))) {
-        true
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("blk-ref")) &&
-        al_truthy(&(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(head(as_)), dset)))) {
-        true
-    } else {
-        xa_air_sbb_ops_uses_any_p(tail(as_), dset)
-    }
-}
-
-// local
-fn xa_air_sbb_insts_uses_any_p(insts: Vec<Val>, i: i64, n: i64, dset: Val) -> Val {
-    if (i >= n) {
-        None
-    } else if al_truthy(&(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset))) {
-        true
-    } else {
-        xa_air_sbb_insts_uses_any_p(insts, al_wrap((i + 1)), n, dset)
     }
 }
 

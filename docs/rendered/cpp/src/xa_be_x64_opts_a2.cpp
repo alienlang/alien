@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -491,6 +491,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 [[nodiscard]] AlVal xa_be_x64_ddb_bfs(auto blks, auto nb, auto l2b, auto work, AlMap reach);
 [[nodiscard]] AlVal xa_be_x64_ddb_bfs_ins(auto rev_ins, auto ft_p, auto ft_id, auto blks, auto nb, auto l2b, auto work, AlMap reach);
+[[nodiscard]] AlVal xa_be_x64_dss_map_succs(auto lbls, auto lbl_m, auto acc);
 [[nodiscard]] AlVal xa_be_x64_dss_any_dead_p(auto xs, auto gc_floor, auto safe_slot_min, auto used_m);
 [[nodiscard]] AlVal xa_be_x64_list_longer_p(auto xs, auto n);
 [[nodiscard]] AlVal xa_be_x64_ret_body(auto xs, auto k, auto acc);
@@ -1612,7 +1613,672 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads.
+/// Collect `nhr` `r12`/`r13` pinned save slots from op `20` (`push-i 0x5A5A5A..`) so intra-block DSE never drops them.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_pin_scan(auto xs, auto pin_m) {
+  if (al_is_null(xs)) {
+    return pin_m;
+  } else {
+    const auto ins = al_head(xs);
+    return xa_be_x64_dss_pin_scan(
+      al_tail(xs),
+      al_if((al_head(ins) == int64_t{20}), [&]() { return xa_be_x64_dss_nhr_mark(al_nth(int64_t{1}, ins), pin_m); }, [&]() { return pin_m; })
+    );
+  }
+}
+
+/// Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_del_span(auto off, auto n, auto dead_m) {
+  if (n <= int64_t{0}) {
+    return dead_m;
+  } else {
+    return xa_be_x64_dss_del_span(
+      al_fx_add(off, int64_t{8}),
+      al_fx_sub(n, int64_t{8}),
+      al_if(al_has(dead_m, off), [&]() { return al_del(dead_m, off); }, [&]() { return dead_m; })
+    );
+  }
+}
+
+/// Backward straight-line intra-block DSE over safe non-GC spill slots `[safe-slot-min, gc-floor)` (caller already
+/// verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
+/// Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_intra_rev(auto rxs, auto gc_floor, auto safe_slot_min, auto pin_m, auto dead_m, auto acc, auto chg) {
+  if (al_is_null(rxs)) {
+    return al_cons(acc, chg);
+  } else {
+    const auto ins = al_head(rxs);
+    const auto op = al_head(ins);
+    const auto rest = al_tail(rxs);
+    const auto xar_case_k = op;
+    if (al_is_int(xar_case_k)) {
+      switch (al_int(xar_case_k)) {
+        case int64_t{3}:
+        case int64_t{142}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{2}, ins);
+            if ((off < gc_floor) && (off >= safe_slot_min) && (!(al_has(pin_m, off)))) {
+              if (al_has(dead_m, off)) {
+                return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, acc, true);
+              } else {
+                return xa_be_x64_dss_intra_rev(
+                  rest,
+                  gc_floor,
+                  safe_slot_min,
+                  pin_m,
+                  al_put(dead_m, off, true),
+                  al_cons(ins, acc),
+                  chg
+                );
+              }
+            } else {
+              return xa_be_x64_dss_intra_rev(
+                rest,
+                gc_floor,
+                safe_slot_min,
+                pin_m,
+                dead_m,
+                al_cons(ins, acc),
+                chg
+              );
+            }
+          } else {
+            return xa_be_x64_dss_intra_rev(
+              rest,
+              gc_floor,
+              safe_slot_min,
+              pin_m,
+              dead_m,
+              al_cons(ins, acc),
+              chg
+            );
+          }
+        }
+        case int64_t{2}:
+        case int64_t{38}:
+        case int64_t{135}:
+        case int64_t{143}:
+        case int64_t{245}:
+        case int64_t{95}:
+        case int64_t{114}:
+        {
+          const auto d1 = al_if(((al_nth(int64_t{2}, ins) == int64_t{5}) && al_has(dead_m, al_nth(int64_t{3}, ins))), [&]() { return al_del(dead_m, al_nth(int64_t{3}, ins)); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{81}:
+        case int64_t{97}:
+        case int64_t{111}:
+        case int64_t{126}:
+        case int64_t{134}:
+        case int64_t{171}:
+        {
+          const auto d1 = al_if((al_nth(int64_t{2}, ins) == int64_t{5}), [&]() { return xa_be_x64_dss_del_span(al_nth(int64_t{3}, ins), int64_t{16}, dead_m); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{106}:
+        case int64_t{121}:
+        case int64_t{127}:
+        {
+          const auto d1 = al_if((al_nth(int64_t{2}, ins) == int64_t{5}), [&]() { return xa_be_x64_dss_del_span(al_nth(int64_t{3}, ins), int64_t{32}, dead_m); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{98}:
+        case int64_t{151}:
+        {
+          const auto d1 = al_if((al_nth(int64_t{1}, ins) == int64_t{5}), [&]() { return xa_be_x64_dss_del_span(al_nth(int64_t{2}, ins), int64_t{16}, dead_m); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{107}:
+        case int64_t{122}:
+        case int64_t{128}:
+        {
+          const auto d1 = al_if((al_nth(int64_t{1}, ins) == int64_t{5}), [&]() { return xa_be_x64_dss_del_span(al_nth(int64_t{2}, ins), int64_t{32}, dead_m); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{39}:
+        case int64_t{136}:
+        case int64_t{144}:
+        case int64_t{96}:
+        case int64_t{115}:
+        {
+          const auto d1 = al_if(((al_nth(int64_t{1}, ins) == int64_t{5}) && al_has(dead_m, al_nth(int64_t{2}, ins))), [&]() { return al_del(dead_m, al_nth(int64_t{2}, ins)); }, [&]() { return dead_m; });
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            d1,
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        case int64_t{0}:
+        case int64_t{5}:
+        case int64_t{6}:
+        case int64_t{7}:
+        case int64_t{8}:
+        case int64_t{9}:
+        case int64_t{20}:
+        case int64_t{21}:
+        case int64_t{51}:
+        case int64_t{59}:
+        case int64_t{60}:
+        case int64_t{63}:
+        case int64_t{64}:
+        case int64_t{65}:
+        case int64_t{66}:
+        case int64_t{67}:
+        case int64_t{68}:
+        case int64_t{72}:
+        case int64_t{73}:
+        case int64_t{74}:
+        case int64_t{75}:
+        case int64_t{186}:
+        case int64_t{191}:
+        case int64_t{238}:
+        {
+          return xa_be_x64_dss_intra_rev(
+            rest,
+            gc_floor,
+            safe_slot_min,
+            pin_m,
+            al_if((al_len(dead_m) == int64_t{0}), [&]() { return dead_m; }, [&]() { return AlMap{}; }),
+            al_cons(ins, acc),
+            chg
+          );
+        }
+        default: break;
+      }
+    }
+    return xa_be_x64_dss_intra_rev(
+      rest,
+      gc_floor,
+      safe_slot_min,
+      pin_m,
+      dead_m,
+      al_cons(ins, acc),
+      chg
+    );
+  }
+}
+
+/// Assigns bit indices `0..k-1` (`k <= 58`, strictly within signed 61-bit fixnum) to all safe, non-pinned, read spill slots.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_slot_bits(auto ks, auto gc_floor, auto safe_slot_min, auto pin_m, auto idx, auto m) {
+  if (al_is_null(ks)) {
+    return al_cons(idx, m);
+  } else if (idx >= int64_t{58}) {
+    return al_cons(int64_t{-1}, m);
+  } else {
+    const auto off = al_head(ks);
+    if ((off < gc_floor) && (off >= safe_slot_min) && (!(al_has(pin_m, off)))) {
+      return xa_be_x64_dss_slot_bits(
+        al_tail(ks),
+        gc_floor,
+        safe_slot_min,
+        pin_m,
+        al_fx_add(idx, int64_t{1}),
+        al_put(m, off, idx)
+      );
+    } else {
+      return xa_be_x64_dss_slot_bits(al_tail(ks), gc_floor, safe_slot_min, pin_m, idx, m);
+    }
+  }
+}
+
+/// Bitmask of tracked slots in `sm` overlapping `[off .. off + n - 8]`.
+// local
+[[nodiscard]] int64_t xa_be_x64_dss_span_mask(auto off, auto n, auto sm, int64_t acc) {
+  if (n <= int64_t{0}) {
+    return acc;
+  } else {
+    const auto b = al_get(sm, off);
+    return xa_be_x64_dss_span_mask(
+      al_fx_add(off, int64_t{8}),
+      al_fx_sub(n, int64_t{8}),
+      sm,
+      al_if(al_is_null(b), [&]() { return acc; }, [&]() { return (acc | al_shl(int64_t{1}, b)); })
+    );
+  }
+}
+
+/// Bitmask of tracked spill slots READ by instruction `ins` (0 for non-rbp/non-read ops, -1 for `op 60` indirect jmp).
+// local
+[[nodiscard]] int64_t xa_be_x64_dss_ins_read_mask(auto ins, auto sm) {
+  const auto op = al_head(ins);
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{2}:
+      case int64_t{38}:
+      case int64_t{135}:
+      case int64_t{143}:
+      case int64_t{245}:
+      case int64_t{95}:
+      case int64_t{114}:
+      {
+        if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+          const auto b = al_get(sm, al_nth(int64_t{3}, ins));
+          if (al_is_null(b)) {
+            return int64_t{0};
+          } else {
+            return al_shl(int64_t{1}, b);
+          }
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{81}:
+      case int64_t{97}:
+      case int64_t{111}:
+      case int64_t{126}:
+      case int64_t{134}:
+      case int64_t{171}:
+      {
+        if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+          return xa_be_x64_dss_span_mask(al_nth(int64_t{3}, ins), int64_t{16}, sm, int64_t{0});
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{106}:
+      case int64_t{121}:
+      case int64_t{127}:
+      {
+        if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+          return xa_be_x64_dss_span_mask(al_nth(int64_t{3}, ins), int64_t{32}, sm, int64_t{0});
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{98}:
+      case int64_t{151}:
+      {
+        if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+          return xa_be_x64_dss_span_mask(al_nth(int64_t{2}, ins), int64_t{16}, sm, int64_t{0});
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{107}:
+      case int64_t{122}:
+      case int64_t{128}:
+      {
+        if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+          return xa_be_x64_dss_span_mask(al_nth(int64_t{2}, ins), int64_t{32}, sm, int64_t{0});
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{39}:
+      case int64_t{136}:
+      case int64_t{144}:
+      case int64_t{96}:
+      case int64_t{115}:
+      {
+        if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+          const auto b = al_get(sm, al_nth(int64_t{2}, ins));
+          if (al_is_null(b)) {
+            return int64_t{0};
+          } else {
+            return al_shl(int64_t{1}, b);
+          }
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{60}:
+      {
+        return int64_t{-1};
+      }
+      default: break;
+    }
+  }
+  return int64_t{0};
+}
+
+/// Tracked spill-slot bit WRITTEN (killed) by `(3|142 5 off ...)`, or -1.
+// local
+[[nodiscard]] int64_t xa_be_x64_dss_ins_kill_bit(auto ins, auto sm) {
+  const auto op = al_head(ins);
+  if (((op == int64_t{3}) || (op == int64_t{142})) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
+    const auto b = al_get(sm, al_nth(int64_t{2}, ins));
+    if (al_is_null(b)) {
+      return int64_t{-1};
+    } else {
+      return b;
+    }
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Split flat MIR `xs` into basic blocks `(vec rev-insts succ-lbls fall-p)` and map `lbl -> bid`.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_split(auto xs, int64_t bid, auto cur_rev, auto lbl_m, auto blks) {
+  if (al_is_null(xs)) {
+    const auto blks1 = al_if(al_is_null(cur_rev), [&]() { return blks; }, [&]() { return al_cons(std::vector<AlVal>{cur_rev, nullptr, nullptr}, blks); });
+    return al_cons(xa_air_list_to_vec(al_reverse(blks1)), lbl_m);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    if (op == int64_t{0}) {
+      const auto blks1 = al_if(al_is_null(cur_rev), [&]() { return blks; }, [&]() { return al_cons(std::vector<AlVal>{cur_rev, nullptr, true}, blks); });
+      const auto nbid = al_if(al_is_null(cur_rev), [&]() { return bid; }, [&]() { return al_fx_add(bid, int64_t{1}); });
+      return xa_be_x64_dss_split(
+        r1,
+        nbid,
+        al_list(ins),
+        al_put(lbl_m, al_nth(int64_t{1}, ins), nbid),
+        blks1
+      );
+    } else if ((op == int64_t{5}) || (op == int64_t{6})) {
+      return xa_be_x64_dss_split(
+        r1,
+        al_fx_add(bid, int64_t{1}),
+        nullptr,
+        lbl_m,
+        al_cons(std::vector<AlVal>{al_cons(ins, cur_rev), al_list(al_nth(int64_t{2}, ins)), true}, blks)
+      );
+    } else if ((op == int64_t{7}) || (op == int64_t{8})) {
+      return xa_be_x64_dss_split(
+        r1,
+        al_fx_add(bid, int64_t{1}),
+        nullptr,
+        lbl_m,
+        al_cons(std::vector<AlVal>{al_cons(ins, cur_rev), al_list(al_nth(int64_t{1}, ins)), nullptr}, blks)
+      );
+    } else if ((op == int64_t{21}) || (op == int64_t{60})) {
+      return xa_be_x64_dss_split(
+        r1,
+        al_fx_add(bid, int64_t{1}),
+        nullptr,
+        lbl_m,
+        al_cons(std::vector<AlVal>{al_cons(ins, cur_rev), nullptr, nullptr}, blks)
+      );
+    } else {
+      return xa_be_x64_dss_split(r1, bid, al_cons(ins, cur_rev), lbl_m, blks);
+    }
+  }
+}
+
+/// Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`).
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_blk_uk(auto rins, auto sm, int64_t all_m, int64_t u, int64_t k) {
+  if (al_is_null(rins)) {
+    return al_cons(u, k);
+  } else {
+    const auto ins = al_head(rins);
+    const auto rm = xa_be_x64_dss_ins_read_mask(ins, sm);
+    const auto kb = xa_be_x64_dss_ins_kill_bit(ins, sm);
+    if (rm < int64_t{0}) {
+      return xa_be_x64_dss_blk_uk(al_tail(rins), sm, all_m, all_m, int64_t{0});
+    } else if (kb >= int64_t{0}) {
+      const auto bm = al_shl(int64_t{1}, kb);
+      return xa_be_x64_dss_blk_uk(al_tail(rins), sm, all_m, (u & (all_m ^ bm)), (k | bm));
+    } else if (!(rm == int64_t{0})) {
+      return xa_be_x64_dss_blk_uk(al_tail(rins), sm, all_m, (u | rm), (k & (all_m ^ rm)));
+    } else {
+      return xa_be_x64_dss_blk_uk(al_tail(rins), sm, all_m, u, k);
+    }
+  }
+}
+
+/// Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_prep(std::vector<AlVal> blks, int64_t b, int64_t nb, auto lbl_m, auto sm, int64_t all_m, auto acc) {
+  if (b >= nb) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    const auto bk = al_vec_ref(blks, b);
+    const auto uk = xa_be_x64_dss_blk_uk(al_at_c<0>(bk), sm, all_m, int64_t{0}, int64_t{0});
+    const auto sb0 = al_if((al_truthy(al_at_c<2>(bk)) && (al_fx_add(b, int64_t{1}) < nb)), [&]() { return al_list(al_fx_add(b, int64_t{1})); }, [&]() { return nullptr; });
+    const auto sbs = xa_be_x64_dss_map_succs(al_at_c<1>(bk), lbl_m, sb0);
+    return xa_be_x64_dss_prep(
+      blks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      lbl_m,
+      sm,
+      all_m,
+      al_cons(std::vector<AlVal>{al_head(uk), al_tail(uk), sbs}, acc)
+    );
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_map_succs(auto lbls, auto lbl_m, auto acc) {
+  if (al_is_null(lbls)) {
+    return acc;
+  } else {
+    const auto id = al_get(lbl_m, al_head(lbls));
+    return xa_be_x64_dss_map_succs(
+      al_tail(lbls),
+      lbl_m,
+      al_if(al_is_null(id), [&]() { return acc; }, [&]() { return al_cons(id, acc); })
+    );
+  }
+}
+
+/// Union live-in masks of successor block ids `sbs`.
+// local
+[[nodiscard]] int64_t xa_be_x64_dss_succ_live(auto sbs, auto lin, int64_t acc) {
+  if (al_is_null(sbs)) {
+    return acc;
+  } else {
+    return xa_be_x64_dss_succ_live(al_tail(sbs), lin, (acc | al_vec_ref(lin, al_head(sbs))));
+  }
+}
+
+/// One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_fp_sweep(std::vector<AlVal> sum, int64_t b, int64_t all_m, auto lin, auto chg) {
+  if (b < int64_t{0}) {
+    return al_cons(lin, chg);
+  } else {
+    const auto sb = al_vec_ref(sum, b);
+    const auto lo = xa_be_x64_dss_succ_live(al_at_c<2>(sb), lin, int64_t{0});
+    const auto nv = (al_at_c<0>(sb) | (lo & (all_m ^ al_at_c<1>(sb))));
+    const auto ov = al_vec_ref(lin, b);
+    if (nv == ov) {
+      return xa_be_x64_dss_fp_sweep(sum, al_fx_sub(b, int64_t{1}), all_m, lin, chg);
+    } else {
+      return xa_be_x64_dss_fp_sweep(
+        sum,
+        al_fx_sub(b, int64_t{1}),
+        all_m,
+        al_vec_set(lin, b, nv),
+        true
+      );
+    }
+  }
+}
+
+/// Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_fp(std::vector<AlVal> sum, int64_t nb, int64_t all_m, int64_t rounds, auto lin) {
+  if (rounds <= int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto r = xa_be_x64_dss_fp_sweep(sum, al_fx_sub(nb, int64_t{1}), all_m, lin, nullptr);
+    if (al_truthy(al_tail(r))) {
+      return xa_be_x64_dss_fp(sum, nb, all_m, al_fx_sub(rounds, int64_t{1}), al_head(r));
+    } else {
+      return al_head(r);
+    }
+  }
+}
+
+/// Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_filt_blk(auto rins, auto sm, int64_t all_m, int64_t live, auto acc, auto chg) {
+  if (al_is_null(rins)) {
+    return al_cons(acc, chg);
+  } else {
+    const auto ins = al_head(rins);
+    const auto rm = xa_be_x64_dss_ins_read_mask(ins, sm);
+    const auto kb = xa_be_x64_dss_ins_kill_bit(ins, sm);
+    if (rm < int64_t{0}) {
+      return xa_be_x64_dss_filt_blk(al_tail(rins), sm, all_m, all_m, al_cons(ins, acc), chg);
+    } else if (kb >= int64_t{0}) {
+      const auto bm = al_shl(int64_t{1}, kb);
+      if ((live & bm) == int64_t{0}) {
+        return xa_be_x64_dss_filt_blk(al_tail(rins), sm, all_m, live, acc, true);
+      } else {
+        return xa_be_x64_dss_filt_blk(
+          al_tail(rins),
+          sm,
+          all_m,
+          (live & (all_m ^ bm)),
+          al_cons(ins, acc),
+          chg
+        );
+      }
+    } else if (!(rm == int64_t{0})) {
+      return xa_be_x64_dss_filt_blk(al_tail(rins), sm, all_m, (live | rm), al_cons(ins, acc), chg);
+    } else {
+      return xa_be_x64_dss_filt_blk(al_tail(rins), sm, all_m, live, al_cons(ins, acc), chg);
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_rebuild(std::vector<AlVal> blks, std::vector<AlVal> sum, int64_t b, auto sm, int64_t all_m, auto lin, auto acc, auto chg) {
+  if (b < int64_t{0}) {
+    return al_cons(acc, chg);
+  } else {
+    const auto lo = xa_be_x64_dss_succ_live(al_at_c<2>(al_vec_ref(sum, b)), lin, int64_t{0});
+    const auto r = xa_be_x64_dss_filt_blk(al_at_c<0>(al_vec_ref(blks, b)), sm, all_m, lo, acc, chg);
+    return xa_be_x64_dss_rebuild(
+      blks,
+      sum,
+      al_fx_sub(b, int64_t{1}),
+      sm,
+      all_m,
+      lin,
+      al_head(r),
+      al_tail(r)
+    );
+  }
+}
+
+/// Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+// local
+[[nodiscard]] AlVal xa_be_x64_dss_cfg(auto ir, auto gc_floor, auto safe_slot_min, auto used_m, auto pin_m) {
+  const auto sb = xa_be_x64_dss_slot_bits(
+    al_map_keys(used_m),
+    gc_floor,
+    safe_slot_min,
+    pin_m,
+    int64_t{0},
+    AlMap{}
+  );
+  const auto k = al_head(sb);
+  const auto sm = al_tail(sb);
+  if (k <= int64_t{0}) {
+    const auto r = xa_be_x64_dss_intra_rev(
+      al_reverse(ir),
+      gc_floor,
+      safe_slot_min,
+      pin_m,
+      AlMap{},
+      nullptr,
+      nullptr
+    );
+    if (al_truthy(al_tail(r))) {
+      return al_head(r);
+    } else {
+      return ir;
+    }
+  } else {
+    const auto all_m = al_fx_sub(al_shl(int64_t{1}, k), int64_t{1});
+    const auto sp = xa_be_x64_dss_split(ir, int64_t{0}, nullptr, AlMap{}, nullptr);
+    const auto blks = al_head(sp);
+    const auto lbl_m = al_tail(sp);
+    const auto nb = al_len(blks);
+    const auto sum = xa_be_x64_dss_prep(blks, int64_t{0}, nb, lbl_m, sm, all_m, nullptr);
+    const auto lin = xa_be_x64_dss_fp(sum, nb, all_m, int64_t{32}, al_i64_vec_make(nb, int64_t{0}));
+    if (al_is_null(lin)) {
+      const auto r = xa_be_x64_dss_intra_rev(
+        al_reverse(ir),
+        gc_floor,
+        safe_slot_min,
+        pin_m,
+        AlMap{},
+        nullptr,
+        nullptr
+      );
+      if (al_truthy(al_tail(r))) {
+        return al_head(r);
+      } else {
+        return ir;
+      }
+    } else {
+      const auto res = xa_be_x64_dss_rebuild(
+        blks,
+        sum,
+        al_fx_sub(nb, int64_t{1}),
+        sm,
+        all_m,
+        lin,
+        nullptr,
+        nullptr
+      );
+      if (al_truthy(al_tail(res))) {
+        return al_head(res);
+      } else {
+        return ir;
+      }
+    }
+  }
+}
+
+/// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
+/// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
 [[nodiscard]] AlVal xa_be_x64_dead_slot_stores(auto ir, auto fr, auto safe_slot_min, auto has_fp_get_p) {
   const auto gc_floor = al_if(al_truthy(xa_be_x64_fr_counted_p(fr)), [&]() { return al_fx_sub(int64_t{-8}, al_fx_mul(int64_t{8}, xa_be_x64_fr_n_tot(fr))); }, [&]() { return int64_t{-8}; });
   if (al_truthy(has_fp_get_p) ||
@@ -1622,11 +2288,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return ir;
   } else {
     const auto used_m = xa_be_x64_dss_scan_ex(ir, gc_floor, safe_slot_min, AlMap{});
-    if (al_eq(used_m, al_sym("bail")) ||
-      (!(al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m))))) {
+    if (al_eq(used_m, al_sym("bail"))) {
       return ir;
     } else {
-      return xa_be_x64_dss_filter(ir, gc_floor, safe_slot_min, used_m, nullptr);
+      const auto ir1 = al_if(al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m)), [&]() { return xa_be_x64_dss_filter(ir, gc_floor, safe_slot_min, used_m, nullptr); }, [&]() { return ir; });
+      const auto pin_m = xa_be_x64_dss_pin_scan(ir1, AlMap{});
+      return xa_be_x64_dss_cfg(ir1, gc_floor, safe_slot_min, used_m, pin_m);
     }
   }
 }

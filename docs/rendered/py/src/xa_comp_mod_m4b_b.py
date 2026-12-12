@@ -3030,13 +3030,18 @@ def xa_air_pwf_ptw_tag_cparams(ps, idx, orig, cam, acc, chg):
 # Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 # BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 # When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, acc):
+def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, wtbl, acc):
     if (fns is None):
         return reverse(acc)
     else:
         fn = head(fns)
         nm = xa_air_fn_name(fn)
-        blks = (xa_air_fn_blocks(fn) if (not (nm in esc)) else None)
+        wp_pin = (
+            (lambda we: (al_bool((not (we is None))) and stringp(we[1])))(xa_sb_get_val(nm, wtbl))
+            if (not (wtbl is None))
+            else None
+        )
+        blks = (None if ((nm in esc) or al_truthy(wp_pin)) else xa_air_fn_blocks(fn))
         nb = (al_len(blks) if vecp(blks) else 0)
         ok = (
             (
@@ -3055,14 +3060,14 @@ def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, acc):
             else None
         )
         if (not al_truthy(ok)):
-            return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn, acc))
+            return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn, acc))
         else:
             b0 = blks[0]
             b0n = xa_air_blk_name(b0)
             if (not al_truthy(xa_air_pwf_ptw_b0_reentered_p(blks, 0, nb, b0n))):
                 pr = xa_air_pwf_ptw_tag_cparams(xa_air_blk_params(b0), 0, nm, cam, None, None)
                 if (not al_truthy(tail(pr))):
-                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn, acc))
+                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn, acc))
                 else:
                     nb0 = xa_air_mk_blk(
                         xa_air_blk_id(b0),
@@ -3085,11 +3090,11 @@ def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, acc):
                         {},
                         xa_air_fn_attrs(fn)
                     )
-                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
+                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
             else:
                 cp = xa_air_pwf_ptw_cpre_build(xa_air_blk_params(b0), 0, nm, cam, None, None, None, None)
                 if (not al_truthy(nth(3, cp))):
-                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn, acc))
+                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn, acc))
                 else:
                     pre = xa_air_mk_blk(
                         0,
@@ -3112,7 +3117,7 @@ def xa_air_pwf_ptw_apply_cargs(fns, esc, cam, acc):
                         {},
                         xa_air_fn_attrs(fn)
                     )
-                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
+                    return xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
 
 # Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
 # local
@@ -3258,7 +3263,7 @@ def xa_air_pwf_ptw_par_prep(hfuncs, data_kinds, mod_data, flm0):
         else:
             pt = xa_air_pwf_ptw_part(hfuncs, sel, None, None)
             ca = xa_air_pwf_ptw_scan_cargs(hfuncs, {}, {})
-            pfns = xa_air_pwf_ptw_apply_cargs(head(pt), head(ca), tail(ca), None)
+            pfns = xa_air_pwf_ptw_apply_cargs(head(pt), head(ca), tail(ca), xa_air_wproof_tbl(data_kinds), None)
             tg = xa_air_opt_par_tag_all(pfns, 0, None, 0)
             pre = (
                 xa_air_opt_hl_fns_loop(pfns, data_kinds, None, None)

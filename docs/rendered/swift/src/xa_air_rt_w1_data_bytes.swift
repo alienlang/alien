@@ -2266,7 +2266,13 @@ private func xaAirRtW1dBytesPart07b() -> Any? {
                 ],
                 [
                     "if",
-                    ["and", ["!=", ["tc-load", "sandbox"], 2], ["u>=", "nxt", "cur"], ["u<=", "nxt", ["hl-get"]]],
+                    [
+                        "and",
+                        ["!=", ["tc-load", "sandbox"], 2],
+                        ["u<", "size", 262144],
+                        ["u>=", "nxt", "cur"],
+                        ["u<=", "nxt", ["hl-get"]]
+                    ],
                     [
                         "let",
                         [["pp", "ptr", ["i64->ptr", "cur"]]],
@@ -5968,56 +5974,44 @@ private func xaAirRtW1dBytesWord2() -> Any? {
                     ],
                     ["if", ["==", "hit", 0], ["ret", "s"]],
                     [
-                        "let*",
-                        [
-                            ["out", "val", ["call", "rt_str_alloc_any", "slen"]],
-                            ["op", "ptr", ["i64->ptr", ["+", ["val->i64", "out"], 14]]],
-                            ["sp2", "ptr", ["i64->ptr", ["+", ["val->i64", "s"], 14]]],
-                            ["j", "i64", "i"]
-                        ],
-                        ["if", [">", "i", 0], ["memcpy", "op", "sp2", "i"]],
-                        [
-                            "while",
-                            ["<=", ["+", "j", 8], "slen"],
-                            [
-                                "let*",
-                                [["w", "i64", ["load", "i64", "sp2", "j"]], ["lo", "i64", ["and", "w", "m7"]]],
-                                [
-                                    "store",
-                                    "i64",
-                                    "op",
-                                    "j",
-                                    [
-                                        "xor",
-                                        "w",
-                                        [
-                                            "shr",
-                                            ["and", ["and", ["xor", ["+", "lo", "ca"], ["+", "lo", "cz"]], ["xor", "w", -1]], "m80"],
-                                            2
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            ["set!", "j", ["+", "j", 8]]
-                        ],
+                        "let",
+                        [["out", "val", [nil]]],
                         [
                             "if",
-                            ["<", "j", "slen"],
+                            ["u>=", "slen", 262144],
                             [
-                                "if",
-                                [">=", "slen", 8],
+                                "let*",
+                                [
+                                    ["tb", "i64", ["and", ["+", "slen", 24], -8]],
+                                    ["p", "i64", ["call", "rt_w1s_pfree_large_alloc", "tb"]],
+                                    ["pp", "ptr", ["i64->ptr", "p"]]
+                                ],
+                                ["store", "i64", "pp", 0, ["or", ["shl", "tb", 8], 16]],
+                                ["store", "i64", "pp", 8, "slen"],
+                                ["store", "i64", ["i64->ptr", ["+", "p", "tb"]], -8, 0],
+                                ["set!", "out", ["i64->val", ["or", "p", 2]]]
+                            ],
+                            ["set!", "out", ["call", "rt_str_alloc_any", "slen"]]
+                        ],
+                        [
+                            "let",
+                            [
+                                ["op", "ptr", ["i64->ptr", ["+", ["val->i64", "out"], 14]]],
+                                ["sp2", "ptr", ["i64->ptr", ["+", ["val->i64", "s"], 14]]],
+                                ["j", "i64", "i"]
+                            ],
+                            ["if", [">", "i", 0], ["memcpy", "op", "sp2", "i"]],
+                            [
+                                "while",
+                                ["<=", ["+", "j", 8], "slen"],
                                 [
                                     "let*",
-                                    [
-                                        ["k", "i64", ["-", "slen", 8]],
-                                        ["w", "i64", ["load", "i64", "sp2", "k"]],
-                                        ["lo", "i64", ["and", "w", "m7"]]
-                                    ],
+                                    [["w", "i64", ["load", "i64", "sp2", "j"]], ["lo", "i64", ["and", "w", "m7"]]],
                                     [
                                         "store",
                                         "i64",
                                         "op",
-                                        "k",
+                                        "j",
                                         [
                                             "xor",
                                             "w",
@@ -6029,25 +6023,57 @@ private func xaAirRtW1dBytesWord2() -> Any? {
                                         ]
                                     ]
                                 ],
+                                ["set!", "j", ["+", "j", 8]]
+                            ],
+                            [
+                                "if",
+                                ["<", "j", "slen"],
                                 [
-                                    "while",
-                                    ["<", "j", "slen"],
+                                    "if",
+                                    [">=", "slen", 8],
                                     [
-                                        "let",
-                                        [["c", "i64", ["zext", "i64", ["load", "i8", "sp2", "j"]]]],
+                                        "let*",
+                                        [
+                                            ["k", "i64", ["-", "slen", 8]],
+                                            ["w", "i64", ["load", "i64", "sp2", "k"]],
+                                            ["lo", "i64", ["and", "w", "m7"]]
+                                        ],
                                         [
                                             "store",
-                                            "i8",
+                                            "i64",
                                             "op",
-                                            "j",
-                                            ["trunc", "i8", ["if", ["u<", ["-", "c", "first"], 26], ["xor", "c", 32], "c"]]
+                                            "k",
+                                            [
+                                                "xor",
+                                                "w",
+                                                [
+                                                    "shr",
+                                                    ["and", ["and", ["xor", ["+", "lo", "ca"], ["+", "lo", "cz"]], ["xor", "w", -1]], "m80"],
+                                                    2
+                                                ]
+                                            ]
                                         ]
                                     ],
-                                    ["set!", "j", ["+", "j", 1]]
+                                    [
+                                        "while",
+                                        ["<", "j", "slen"],
+                                        [
+                                            "let",
+                                            [["c", "i64", ["zext", "i64", ["load", "i8", "sp2", "j"]]]],
+                                            [
+                                                "store",
+                                                "i8",
+                                                "op",
+                                                "j",
+                                                ["trunc", "i8", ["if", ["u<", ["-", "c", "first"], 26], ["xor", "c", 32], "c"]]
+                                            ]
+                                        ],
+                                        ["set!", "j", ["+", "j", 1]]
+                                    ]
                                 ]
-                            ]
-                        ],
-                        ["ret", "out"]
+                            ],
+                            ["ret", "out"]
+                        ]
                     ]
                 ]
             ]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 8 structs | 29 effectful]
+// [Alien pure view (go) | 89 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 package acr_swim
 
@@ -125,6 +125,7 @@ func alLen(v any) int64 {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
@@ -1750,6 +1751,165 @@ func swimLoop(st SwimState) AlSym {
 	}
 }
 
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
+// Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+// local
+// !caps: !actors
+func swimAwaitReply(node SwimPid, slice int64, rem int64) *SwimReply {
+	w := func() any { if (rem < slice) { return rem }; return slice }()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(SwimOk); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					return SwimOk{From: from}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimRejected); ok {
+				from := __xar_v.From
+				_ = from
+				why := __xar_v.Reason
+				_ = why
+				if alEqual(from, node) {
+					return SwimRejected{From: from, Reason: why}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimMembersAns); ok {
+				from := __xar_v.From
+				_ = from
+				ms := __xar_v.Members
+				_ = ms
+				if alEqual(from, node) {
+					return SwimMembersAns{From: from, Members: ms}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimAliveAns); ok {
+				from := __xar_v.From
+				_ = from
+				ids := __xar_v.Alive
+				_ = ids
+				if alEqual(from, node) {
+					return SwimAliveAns{From: from, Alive: ids}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimStateAns); ok {
+				from := __xar_v.From
+				_ = from
+				v := __xar_v.Val
+				_ = v
+				if alEqual(from, node) {
+					return SwimStateAns{From: from, Val: v}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimStopped); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					return SwimStopped{From: from}
+				}
+			}
+			return nil
+		}
+	}()
+	if (!(got == nil)) {
+		return got
+	} else if (alWrap((rem - w)) <= 0) {
+		return nil
+	} else if alTruthy(__acr_rt_pid_alive(node)) {
+		return swimAwaitReply(
+			node,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(SwimOk); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					return SwimOk{From: from}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimRejected); ok {
+				from := __xar_v.From
+				_ = from
+				why := __xar_v.Reason
+				_ = why
+				if alEqual(from, node) {
+					return SwimRejected{From: from, Reason: why}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimMembersAns); ok {
+				from := __xar_v.From
+				_ = from
+				ms := __xar_v.Members
+				_ = ms
+				if alEqual(from, node) {
+					return SwimMembersAns{From: from, Members: ms}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimAliveAns); ok {
+				from := __xar_v.From
+				_ = from
+				ids := __xar_v.Alive
+				_ = ids
+				if alEqual(from, node) {
+					return SwimAliveAns{From: from, Alive: ids}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimStateAns); ok {
+				from := __xar_v.From
+				_ = from
+				v := __xar_v.Val
+				_ = v
+				if alEqual(from, node) {
+					return SwimStateAns{From: from, Val: v}
+				}
+			}
+			if __xar_v, ok := __xar_m.(SwimStopped); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					return SwimStopped{From: from}
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+// local
+// !caps: !actors
+func swimRpc(node SwimPid, msg SwimMsg) *SwimReply {
+	if (!alTruthy(__acr_rt_pid_alive(node))) {
+		return nil
+	} else {
+		send(node, msg)
+		return swimAwaitReply(node, 25, 5000)
+	}
+}
+
 // Start a new SWIM node actor with custom SwimConfig timings.
 // !caps: (!io !actors)
 func swimStartOpts(id string, cfg SwimConfig) SwimPid {
@@ -1770,67 +1930,49 @@ func swimStart(id string) SwimPid {
 // Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement).
 // !caps: !actors
 func swimJoin(node SwimPid, seed SwimPid) bool {
-	me := self()
-	send(node, SwimJoinReq{Seed: seed, ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimJoinReq{Seed: seed, ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(SwimOk); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, node) {
-				return true
-			}
+		__xar_m := rep
+		if _, ok := __xar_m.(SwimOk); ok {
+			return true
 		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
 // Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
 // !caps: !actors
 func swimMembers(node SwimPid) []SwimMember {
-	me := self()
-	send(node, SwimMembersReq{ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimMembersReq{ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
+		__xar_m := rep
 		if __xar_v, ok := __xar_m.(SwimMembersAns); ok {
-			from := __xar_v.From
-			_ = from
 			ms := __xar_v.Members
 			_ = ms
-			if alEqual(from, node) {
-				return ms
-			}
+			return ms
 		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
 // Query the ids of all members currently considered ALIVE by node.
 // !caps: !actors
 func swimAliveMembers(node SwimPid) []string {
-	me := self()
-	send(node, SwimAliveReq{ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimAliveReq{ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
+		__xar_m := rep
 		if __xar_v, ok := __xar_m.(SwimAliveAns); ok {
-			from := __xar_v.From
-			_ = from
 			ids := __xar_v.Alive
 			_ = ids
-			if alEqual(from, node) {
-				return ids
-			}
+			return ids
 		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
@@ -1838,116 +1980,153 @@ func swimAliveMembers(node SwimPid) []string {
 // different CRDT variant (the update is rejected) or the node does not answer.
 // !caps: !actors
 func swimGossipState(node SwimPid, key string, val crdt.Crdtval) bool {
-	me := self()
-	send(node, SwimUpdateCrdt{Key: key, Val: val, ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimUpdateCrdt{Key: key, Val: val, ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(SwimOk); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, node) {
-				return true
-			}
+		__xar_m := rep
+		if _, ok := __xar_m.(SwimOk); ok {
+			return true
 		}
-		if __xar_v, ok := __xar_m.(SwimRejected); ok {
-			from := __xar_v.From
-			_ = from
-			why := __xar_v.Reason
-			_ = why
-			if alEqual(from, node) {
-				return nil
-			}
-		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
 // Retrieve the current merged CRDT value for key on node, or nil if absent.
 // !caps: !actors
 func swimGetState(node SwimPid, key string) *crdt.Crdtval {
-	me := self()
-	send(node, SwimGetCrdt{Key: key, ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimGetCrdt{Key: key, ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
+		__xar_m := rep
 		if __xar_v, ok := __xar_m.(SwimStateAns); ok {
-			from := __xar_v.From
-			_ = from
 			v := __xar_v.Val
 			_ = v
-			if alEqual(from, node) {
-				return v
-			}
+			return v
 		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
 // Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
 // !caps: !actors
 func swimInjectSuspect(node SwimPid, targetId string, incarnation int64) bool {
-	me := self()
-	send(node, SwimInjectSuspect{TargetId: targetId, Incarnation: incarnation, ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	rep := swimRpc(node, SwimInjectSuspect{TargetId: targetId, Incarnation: incarnation, ReplyTo: self()})
+	if (rep == nil) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(SwimOk); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, node) {
-				return true
-			}
+		__xar_m := rep
+		if _, ok := __xar_m.(SwimOk); ok {
+			return true
 		}
-		panic("non-exhaustive")
+		return nil
 	}
 }
 
-// Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+// Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
 // !caps: !actors
 func swimCrashNode(node SwimPid) bool {
-	me := self()
-	send(node, SwimCrash{ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	if (!alTruthy(__acr_rt_pid_alive(node))) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(SwimOk); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, node) {
-				return true
+		me := self()
+		monitor(node)
+		send(node, SwimCrash{ReplyTo: me})
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(SwimOk); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					{
+						__xar_msg_2 := alRecvTimeout(2000) // recv-match
+						if __xar_msg_2 == nil {
+							_ = nil
+						} else {
+							__xar_m_2 := alAt(__xar_msg_2, 1)
+							if ((alIsPair(__xar_m_2) &&
+									(alHead(__xar_m_2) == alSym("down")) &&
+									(alIsPair(alTail(__xar_m_2)) &&
+										(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+								func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, node) }()) {
+								p := alHead(alTail(__xar_m_2))
+								_ = p
+								_ = true
+							}
+						}
+					}
+					return true
+				}
 			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, node) {
+					return nil
+				}
+			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 
-// Gracefully shut down a SWIM node actor and wait for confirmation.
+// Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
 // !caps: !actors
 func swimStop(node SwimPid) bool {
-	me := self()
-	send(node, SwimStop{ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	if (!alTruthy(__acr_rt_pid_alive(node))) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(SwimStopped); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, node) {
-				return true
+		me := self()
+		monitor(node)
+		send(node, SwimStop{ReplyTo: me})
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(SwimStopped); ok {
+				from := __xar_v.From
+				_ = from
+				if alEqual(from, node) {
+					{
+						__xar_msg_2 := alRecvTimeout(2000) // recv-match
+						if __xar_msg_2 == nil {
+							_ = nil
+						} else {
+							__xar_m_2 := alAt(__xar_msg_2, 1)
+							if ((alIsPair(__xar_m_2) &&
+									(alHead(__xar_m_2) == alSym("down")) &&
+									(alIsPair(alTail(__xar_m_2)) &&
+										(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+								func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, node) }()) {
+								p := alHead(alTail(__xar_m_2))
+								_ = p
+								_ = true
+							}
+						}
+					}
+					return true
+				}
 			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, node) {
+					return nil
+				}
+			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 

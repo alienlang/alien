@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2791,62 +2791,6 @@ function xaAirSbbChainSets(ch: unknown, blocks: unknown, blkidx: unknown, bset: 
       const d2 = xaAirSbbAddDefs(nth(2n, jn), ((peq === null) ? d1c : mapPut(d1c, peq, true)));
       return xaAirSbbChainSets(tail(ch), blocks, blkidx, b4, d2, null);
     }
-  }
-}
-
-/** True when no block outside `bset` uses any variable in `dset`. */
-// local
-function xaAirSbbNoEscapeP(blocks: readonly unknown[], b: bigint, nb: bigint, bset: unknown, dset: unknown): unknown {
-  if ((b >= nb)) {
-    return true;
-  } else if (bset.has(b)) {
-    return xaAirSbbNoEscapeP(blocks, al_wrap((b + 1n)), nb, bset, dset);
-  } else {
-    const blk = al_vec_ref(blocks, b);
-    const insts = xaAirBlkInsts(blk);
-    const tm = xaAirBlkTerm(blk);
-    if ((al_truthy(xaAirSbbInstsUsesAnyP(insts, 0n, al_len(insts), dset)) ||
-      ((!(tm === null)) && al_truthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), dset))))) {
-      return null;
-    } else {
-      return xaAirSbbNoEscapeP(blocks, al_wrap((b + 1n)), nb, bset, dset);
-    }
-  }
-}
-
-// local
-function xaAirSbbBrefUsesAnyP(as: unknown, dset: unknown): unknown {
-  if ((as === null)) {
-    return null;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("var")) && dset.has(xaAirVOpArg1(head(as))))) {
-    return true;
-  } else {
-    return xaAirSbbBrefUsesAnyP(tail(as), dset);
-  }
-}
-
-// local
-function xaAirSbbOpsUsesAnyP(as: unknown, dset: unknown): unknown {
-  if ((as === null)) {
-    return null;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("var")) && dset.has(xaAirVOpArg1(head(as))))) {
-    return true;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("blk-ref")) &&
-    al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(head(as)), dset)))) {
-    return true;
-  } else {
-    return xaAirSbbOpsUsesAnyP(tail(as), dset);
-  }
-}
-
-// local
-function xaAirSbbInstsUsesAnyP(insts: readonly unknown[], i: bigint, n: bigint, dset: unknown): unknown {
-  if ((i >= n)) {
-    return null;
-  } else if (al_truthy(xaAirSbbOpsUsesAnyP(xaAirInstArgs(al_vec_ref(insts, i)), dset))) {
-    return true;
-  } else {
-    return xaAirSbbInstsUsesAnyP(insts, al_wrap((i + 1n)), n, dset);
   }
 }
 

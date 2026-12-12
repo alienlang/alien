@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 7 structs | 11 effectful]
+// [Alien pure view (go) | 30 fns, 7 structs | 16 effectful]
 // effects: spawn=2
 package acr_grpc_health
 
@@ -156,6 +156,7 @@ func alStr(x any) string {
 	}
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
@@ -549,6 +550,18 @@ func makeGrpchealthcheckres(grpcStatus int64, servingStatus int64, message strin
 	return GrpcHealthCheckRes{GrpcStatus: grpcStatus, ServingStatus: servingStatus, Message: message}
 }
 
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
 // Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
 // local
 // !caps: !actors
@@ -576,23 +589,178 @@ func htokLoop(seq int64, hp AlPid[HealthCmd]) AlSym {
 	panic("non-exhaustive")
 }
 
-// Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+// Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+// local
+// !caps: !actors
+func awaitHtok(tg AlPid[HTokCmd], slice int64, rem int64) int64 {
+	w := func() any { if (rem < slice) { return rem }; return slice }()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return -1
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HTokVal); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				return t0
+			}
+			return nil
+		}
+	}()
+	if (got >= 0) {
+		return got
+	} else if (alWrap((rem - w)) <= 0) {
+		return -1
+	} else if alTruthy(__acr_rt_pid_alive(tg)) {
+		return awaitHtok(
+			tg,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return -1
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HTokVal); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				return t0
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
 // local
 // !caps: !actors
 func nextHealthTok(h GrpcHealth) int64 {
-	var me AlPid[HTokReply] = self()
-	send(grpchealthTokGen(h), HTokNext{ReplyTo: me})
-	__xar_msg := alRecvTimeout(2000) // recv-match
-	if __xar_msg == nil {
+	tg := grpchealthTokGen(h)
+	if (!alTruthy(__acr_rt_pid_alive(tg))) {
 		return -1
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(HTokVal); ok {
-			t0 := __xar_v.Tok
-			_ = t0
-			return t0
+		var me AlPid[HTokReply] = self()
+		send(tg, HTokNext{ReplyTo: me})
+		return awaitHtok(tg, 25, 2000)
+	}
+}
+
+// Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+// local
+// !caps: !actors
+func awaitHealthAck(hp AlPid[HealthCmd], tok int64, slice int64, rem int64) bool {
+	w := func() any { if (rem < slice) { return rem }; return slice }()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return alCons(nil, nil)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HealthAck); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				ok := __xar_v.Ok
+				_ = ok
+				if (t0 == tok) {
+					return alCons(true, ok)
+				}
+			}
+			return nil
 		}
-		panic("non-exhaustive")
+	}()
+	if alTruthy(alHead(got)) {
+		return alTail(got)
+	} else if (alWrap((rem - w)) <= 0) {
+		return nil
+	} else if alTruthy(__acr_rt_pid_alive(hp)) {
+		return awaitHealthAck(
+			hp,
+			tok,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HealthAck); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				ok := __xar_v.Ok
+				_ = ok
+				if (t0 == tok) {
+					return ok
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+// local
+// !caps: !actors
+func awaitHealthVal(hp AlPid[HealthCmd], tok int64, slice int64, rem int64) HealthLookupRes {
+	w := func() any { if (rem < slice) { return rem }; return slice }()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return alCons(nil, HealthUnavailable{})
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HealthVal); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				found := __xar_v.Found
+				_ = found
+				st := __xar_v.Status
+				_ = st
+				if (t0 == tok) {
+					return alCons(true, func() any { if alTruthy(found) { return HealthFound{Status: st} }; return HealthNotFound{} }())
+				}
+			}
+			return nil
+		}
+	}()
+	if alTruthy(alHead(got)) {
+		return alTail(got)
+	} else if (alWrap((rem - w)) <= 0) {
+		return HealthUnavailable{}
+	} else if alTruthy(__acr_rt_pid_alive(hp)) {
+		return awaitHealthVal(
+			hp,
+			tok,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return HealthUnavailable{}
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(HealthVal); ok {
+				t0 := __xar_v.Tok
+				_ = t0
+				found := __xar_v.Found
+				_ = found
+				st := __xar_v.Status
+				_ = st
+				if (t0 == tok) {
+					if alTruthy(found) {
+						return HealthFound{Status: st}
+					} else {
+						return HealthNotFound{}
+					}
+				}
+			}
+			panic("non-exhaustive")
+		}
 	}
 }
 
@@ -665,27 +833,17 @@ func grpcHealthNew() GrpcHealth {
 // Set the serving status for service ("" for overall server health); returns t on acknowledgement.
 // !caps: !actors
 func grpcHealthSet(h GrpcHealth, service string, status int64) bool {
-	var me AlPid[HealthReply] = self()
-	tok := nextHealthTok(h)
-	if (tok < 0) {
+	hp := grpchealthPid(h)
+	if (!alTruthy(__acr_rt_pid_alive(hp))) {
 		return nil
 	} else {
-		send(grpchealthPid(h), HealthSet{Tok: tok, Service: service, Status: status, ReplyTo: me})
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
+		var me AlPid[HealthReply] = self()
+		tok := nextHealthTok(h)
+		if (tok < 0) {
 			return nil
 		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(HealthAck); ok {
-				t0 := __xar_v.Tok
-				_ = t0
-				ok := __xar_v.Ok
-				_ = ok
-				if (t0 == tok) {
-					return ok
-				}
-			}
-			panic("non-exhaustive")
+			send(hp, HealthSet{Tok: tok, Service: service, Status: status, ReplyTo: me})
+			return awaitHealthAck(hp, tok, 25, 5000)
 		}
 	}
 }
@@ -693,27 +851,17 @@ func grpcHealthSet(h GrpcHealth, service string, status int64) bool {
 // Remove service from the health registry (subsequent checks report unknown service).
 // !caps: !actors
 func grpcHealthDel(h GrpcHealth, service string) bool {
-	var me AlPid[HealthReply] = self()
-	tok := nextHealthTok(h)
-	if (tok < 0) {
+	hp := grpchealthPid(h)
+	if (!alTruthy(__acr_rt_pid_alive(hp))) {
 		return nil
 	} else {
-		send(grpchealthPid(h), HealthDel{Tok: tok, Service: service, ReplyTo: me})
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
+		var me AlPid[HealthReply] = self()
+		tok := nextHealthTok(h)
+		if (tok < 0) {
 			return nil
 		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(HealthAck); ok {
-				t0 := __xar_v.Tok
-				_ = t0
-				ok := __xar_v.Ok
-				_ = ok
-				if (t0 == tok) {
-					return ok
-				}
-			}
-			panic("non-exhaustive")
+			send(hp, HealthDel{Tok: tok, Service: service, ReplyTo: me})
+			return awaitHealthAck(hp, tok, 25, 5000)
 		}
 	}
 }
@@ -722,33 +870,17 @@ func grpcHealthDel(h GrpcHealth, service string) bool {
 // local
 // !caps: !actors
 func healthLookup(h GrpcHealth, service string) HealthLookupRes {
-	var me AlPid[HealthReply] = self()
-	tok := nextHealthTok(h)
-	if (tok < 0) {
+	hp := grpchealthPid(h)
+	if (!alTruthy(__acr_rt_pid_alive(hp))) {
 		return HealthUnavailable{}
 	} else {
-		send(grpchealthPid(h), HealthLookup{Tok: tok, Service: service, ReplyTo: me})
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
+		var me AlPid[HealthReply] = self()
+		tok := nextHealthTok(h)
+		if (tok < 0) {
 			return HealthUnavailable{}
 		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(HealthVal); ok {
-				t0 := __xar_v.Tok
-				_ = t0
-				found := __xar_v.Found
-				_ = found
-				st := __xar_v.Status
-				_ = st
-				if (t0 == tok) {
-					if alTruthy(found) {
-						return HealthFound{Status: st}
-					} else {
-						return HealthNotFound{}
-					}
-				}
-			}
-			panic("non-exhaustive")
+			send(hp, HealthLookup{Tok: tok, Service: service, ReplyTo: me})
+			return awaitHealthVal(hp, tok, 25, 5000)
 		}
 	}
 }
@@ -771,16 +903,48 @@ func grpcHealthGet(h GrpcHealth, service string) int64 {
 	panic("non-exhaustive")
 }
 
-// Stop the health registry actor cleanly.
+// Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+// local
+// !caps: !actors
+func stopHtok(tg AlPid[HTokCmd]) bool {
+	if (!alTruthy(__acr_rt_pid_alive(tg))) {
+		return true
+	} else {
+		monitor(tg)
+		send(tg, HTokStop{})
+		__xar_msg := alRecvTimeout(2000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, tg) {
+					return true
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
 // !caps: !actors
 func grpcHealthStop(h GrpcHealth) bool {
 	var me AlPid[HealthReply] = self()
 	hp := grpchealthPid(h)
-	tok := nextHealthTok(h)
-	monitor(hp)
-	if (tok < 0) {
+	tg := grpchealthTokGen(h)
+	if (!alTruthy(__acr_rt_pid_alive(hp))) {
+		stopHtok(tg)
 		return true
 	} else {
+		tok0 := nextHealthTok(h)
+		tok := func() any { if (tok0 < 0) { return 0 }; return tok0 }()
+		monitor(hp)
 		send(hp, HealthStop{Tok: tok, ReplyTo: me})
 		ok := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
@@ -827,7 +991,7 @@ func grpcHealthStop(h GrpcHealth) bool {
 				return nil
 			}
 		}()
-		send(grpchealthTokGen(h), HTokStop{})
+		stopHtok(tg)
 		return ok
 	}
 }

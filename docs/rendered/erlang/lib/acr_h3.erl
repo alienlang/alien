@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 162 fns, 16 structs | 59 effectful]
+% [Alien pure view (erlang) | 167 fns, 16 structs | 62 effectful]
 % effects: spawn=9
 -module(acr_h3).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, h3_qpack_enc_check/2, h3_qpack_parse_probe/3, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
@@ -2488,6 +2488,38 @@ probe_owner_loop(DelayMs, N) ->
         true
     end.
 
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
+%% Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums.
+% local
+% -spec h3_clamp_ms(integer()) -> integer().
+h3_clamp_ms(Ms) ->
+    case (Ms =< 0) of
+        true -> 0;
+        false -> case (Ms > 86400000) of
+            true -> 86400000;
+            false -> Ms
+        end
+    end.
+
+%% Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums.
+% local
+% -spec h3_clamp_us(integer()) -> integer().
+h3_clamp_us(Us) ->
+    case (Us > 86400000000) of
+        true -> 86400000000;
+        false -> Us
+    end.
+
 %% Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
 %% every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
 %% (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
@@ -2497,7 +2529,7 @@ h3_qpack_parse_probe(Wire, DelayMs, DlUs) ->
     Owner = spawn(fun() -> al_apply(fun() -> probe_owner_loop(DelayMs, 0) end, nil) end),
     Dl = case (DlUs =< 0) of
         true -> 0;
-        false -> al_wrap((sys_time_ns() + al_wrap((DlUs * 1000))))
+        false -> al_wrap((sys_time_ns() + al_wrap((h3_clamp_us(DlUs) * 1000))))
     end,
     Parsed = parse_message_opt(Wire, 0, Owner, true, true, Dl),
     Code = h3parsed_code(Parsed),
@@ -3451,41 +3483,124 @@ acr_h3_connect(Host, Port, Cfg, Tmo) ->
 acr_h3_client_with_authority(Cl, Authority) ->
     h3client_with_host(Cl, Authority).
 
-%% Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
+%% Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+% local
+% !caps: !actors
+% -spec h3_await_pair(pid(), integer(), integer(), integer()) -> {integer(), integer()}.
+h3_await_pair(Ctl, Tag, Slice, Rem) ->
+    W = case (Rem =< 0) of
+        true -> 0;
+        false -> case (Rem < Slice) of
+            true -> Rem;
+            false -> Slice
+        end
+    end,
+    Got = receive
+        {h3pair, Tg, A, B} when (Tg =:= Tag) -> [true | al_cons(A, B)]
+    after W ->
+        [nil | al_cons(0, 0)]
+    end,
+    case al_truthy(al_car(Got)) of
+        true -> al_cdr(Got);
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> al_cons(0, 0);
+            false -> case al_truthy(a___acr_rt_pid_alive(Ctl)) of
+                true -> h3_await_pair(
+                    Ctl,
+                    Tag,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {h3pair, Tg_1, A_1, B_1} when (Tg_1 =:= Tag) -> al_cons(A_1, B_1)
+                after 0 ->
+                    al_cons(0, 0)
+                end
+            end
+        end
+    end.
+
+%% Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+% local
+% !caps: !actors
+% -spec h3_await_ok(pid(), integer(), integer(), integer()) -> integer().
+h3_await_ok(Ctl, Tag, Slice, Rem) ->
+    W = case (Rem =< 0) of
+        true -> 0;
+        false -> case (Rem < Slice) of
+            true -> Rem;
+            false -> Slice
+        end
+    end,
+    Got = receive
+        {h3ok, Tg, V} when (Tg =:= Tag) -> al_cons(true, V)
+    after W ->
+        al_cons(nil, -1)
+    end,
+    case al_truthy(al_car(Got)) of
+        true -> al_cdr(Got);
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> -1;
+            false -> case al_truthy(a___acr_rt_pid_alive(Ctl)) of
+                true -> h3_await_ok(
+                    Ctl,
+                    Tag,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {h3ok, Tg_1, V_1} when (Tg_1 =:= Tag) -> V_1
+                after 0 ->
+                    -1
+                end
+            end
+        end
+    end.
+
+%% Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed).
 % !caps: (!io !actors)
 % -spec acr_h3_qpack_stats(h3client()) -> {integer(), integer()}.
 acr_h3_qpack_stats(Cl) ->
-    Tag = sys_time_ns(),
-    (h3client_ctl(Cl) ! {h3qpackstats, self(), Tag}),
-    receive
-        {h3pair, Tg, A, B} when (Tg =:= Tag) -> al_cons(A, B)
-    after 5000 ->
-        al_cons(0, 0)
+    Ctl = h3client_ctl(Cl),
+    case (not al_truthy(a___acr_rt_pid_alive(Ctl))) of
+        true -> al_cons(0, 0);
+        false ->
+            Tag = sys_time_ns(),
+            (Ctl ! {h3qpackstats, self(), Tag}),
+            h3_await_pair(Ctl, Tag, 25, 5000)
     end.
 
-%% GOAWAY stream id received from the server, or -1 when none arrived yet.
+%% GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed.
 % !caps: (!io !actors)
 % -spec acr_h3_goaway(h3client()) -> integer().
 acr_h3_goaway(Cl) ->
-    Tag = sys_time_ns(),
-    (h3client_ctl(Cl) ! {h3query, self(), Tag}),
-    receive
-        {h3ok, Tg, V} when (Tg =:= Tag) -> V
-    after 5000 ->
-        -1
+    Ctl = h3client_ctl(Cl),
+    case (not al_truthy(a___acr_rt_pid_alive(Ctl))) of
+        true -> -1;
+        false ->
+            Tag = sys_time_ns(),
+            (Ctl ! {h3query, self(), Tag}),
+            h3_await_ok(Ctl, Tag, 25, 5000)
     end.
 
 %% Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
-%% once it noticed the connection is gone, -1 when the helper does not answer.
+%% once it noticed the connection is gone, -1 when the helper does not answer or is closed.
 % !caps: (!io !actors)
 % -spec acr_h3_client_polling(h3client()) -> integer().
 acr_h3_client_polling(Cl) ->
-    Tag = sys_time_ns(),
-    (h3client_ctl(Cl) ! {h3polling, self(), Tag}),
-    receive
-        {h3ok, Tg, V} when (Tg =:= Tag) -> V
-    after 5000 ->
-        -1
+    Ctl = h3client_ctl(Cl),
+    case (not al_truthy(a___acr_rt_pid_alive(Ctl))) of
+        true -> -1;
+        false ->
+            Tag = sys_time_ns(),
+            (Ctl ! {h3polling, self(), Tag}),
+            h3_await_ok(Ctl, Tag, 25, 5000)
     end.
 
 %% Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
@@ -3532,11 +3647,12 @@ acr_h3_request_cap_result(Cl, Method, Path, Headers, Body, Tmo, MaxBytes) ->
             end;
         false -> append(Base, user_headers(lower_headers(Headers, nil), nil), Tail)
     end,
-    Deadline = al_wrap((sys_time_ns() + al_wrap((Tmo * 1000000)))),
+    TmoC = h3_clamp_ms(Tmo),
+    Deadline = al_wrap((sys_time_ns() + al_wrap((TmoC * 1000000)))),
     Sc0 = make_h3scan(-1, 0, 0, "", ignorable_frame_limit(), 0, 0),
     case (not al_truthy(Qon)) of
         true -> Wire = h3_encode_frames(al_cons({h3headers, qpack_encode_field_section(Fields)}, data_frames(Body, 0, nil))),
-        R0 = acr_quic:quic_stream_rpc(C, Wire, Tmo),
+        R0 = acr_quic:quic_stream_rpc(C, Wire, TmoC),
         case (R0 =:= nil orelse R0 =:= []) of
             true -> result:err(transport);
             false ->
@@ -3622,18 +3738,30 @@ finish_response(Cl, Sid, Rr, Head, Deadline) ->
         end
     end.
 
-%% Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
+%% Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC.
 % !caps: (!io !actors)
 % -spec acr_h3_close(h3client()) -> boolean().
 acr_h3_close(Cl) ->
     C = h3client_conn(Cl),
-    Tag = sys_time_ns(),
-    acr_quic:quic_stream_send(C, h3client_ctl_sid(Cl), h3_encode_frame({h3goaway, 0}), nil),
-    (h3client_ctl(Cl) ! {h3stop, self(), Tag}),
-    receive
-        {h3ok, Tg, _} when (Tg =:= Tag) -> true
-    after 2000 ->
-        nil
+    Ctl = h3client_ctl(Cl),
+    case al_truthy(a___acr_rt_pid_alive(Ctl)) of
+        true ->
+            Tag = sys_time_ns(),
+            acr_quic:quic_stream_send(C, h3client_ctl_sid(Cl), h3_encode_frame({h3goaway, 0}), nil),
+            erlang:monitor(process, Ctl),
+            (Ctl ! {h3stop, self(), Tag}),
+            receive
+                {h3ok, Tg, _} when (Tg =:= Tag) -> receive
+                    [down, P, _] when (P =:= Ctl) -> true
+                after 2000 ->
+                    nil
+                end,
+                true;
+                [down, P_1, _] when (P_1 =:= Ctl) -> true
+            after 2000 ->
+                nil
+            end;
+        false -> nil
     end,
     acr_quic:quic_close(C, 256, "client done").
 

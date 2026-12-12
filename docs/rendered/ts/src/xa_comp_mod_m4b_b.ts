@@ -3133,13 +3133,21 @@ function xaAirPwfPtwTagCparams(ps: unknown, idx: unknown, orig: unknown, cam: un
  * BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
  * When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
  */
-export function xaAirPwfPtwApplyCargs(fns: unknown, esc: unknown, cam: unknown, acc: unknown): unknown {
+export function xaAirPwfPtwApplyCargs(fns: unknown, esc: unknown, cam: unknown, wtbl: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
     const fn = head(fns);
     const nm = xaAirFnName(fn);
-    const blks = ((!esc.has(nm)) ? xaAirFnBlocks(fn) : null);
+    const wpPin = (
+      (!(wtbl === null))
+        ? (() => {
+          const we = xaSbGetVal(nm, wtbl);
+          return (al_bool((!(we === null))) && stringp(al_vec_ref(we, 1n)));
+        })()
+        : null
+    );
+    const blks = ((esc.has(nm) || al_truthy(wpPin)) ? null : xaAirFnBlocks(fn));
     const nb = (vecp(blks) ? al_len(blks) : 0n);
     const ok = (
       (nb >= 1n)
@@ -3158,14 +3166,14 @@ export function xaAirPwfPtwApplyCargs(fns: unknown, esc: unknown, cam: unknown, 
         : null
     );
     if ((!al_truthy(ok))) {
-      return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, cons(fn, acc));
+      return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, wtbl, cons(fn, acc));
     } else {
       const b0 = al_vec_ref(blks, 0n);
       const b0n = xaAirBlkName(b0);
       if ((!(al_truthy(xaAirPwfPtwB0ReenteredP(blks, 0n, nb, b0n))))) {
         const pr = xaAirPwfPtwTagCparams(xaAirBlkParams(b0), 0n, nm, cam, null, null);
         if ((!al_truthy(tail(pr)))) {
-          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, cons(fn, acc));
+          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, wtbl, cons(fn, acc));
         } else {
           const nb0 = xaAirMkBlk(xaAirBlkId(b0), b0n, head(pr), xaAirBlkInsts(b0), xaAirBlkTerm(b0), xaAirBlkAttrs(b0));
           const nblks = vecSet(blks, 0n, nb0);
@@ -3181,12 +3189,12 @@ export function xaAirPwfPtwApplyCargs(fns: unknown, esc: unknown, cam: unknown, 
             new Map(),
             xaAirFnAttrs(fn)
           );
-          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, cons(xaAirOptRebuildFn(fn1, nblks), acc));
+          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, wtbl, cons(xaAirOptRebuildFn(fn1, nblks), acc));
         }
       } else {
         const cp = xaAirPwfPtwCpreBuild(xaAirBlkParams(b0), 0n, nm, cam, null, null, null, null);
         if ((!(al_truthy(nth(3n, cp))))) {
-          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, cons(fn, acc));
+          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, wtbl, cons(fn, acc));
         } else {
           const pre = xaAirMkBlk(
             0n,
@@ -3209,7 +3217,7 @@ export function xaAirPwfPtwApplyCargs(fns: unknown, esc: unknown, cam: unknown, 
             new Map(),
             xaAirFnAttrs(fn)
           );
-          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, cons(xaAirOptRebuildFn(fn1, nblks), acc));
+          return xaAirPwfPtwApplyCargs(tail(fns), esc, cam, wtbl, cons(xaAirOptRebuildFn(fn1, nblks), acc));
         }
       }
     }
@@ -3374,7 +3382,7 @@ export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData:
     } else {
       const pt = xaAirPwfPtwPart(hfuncs, sel, null, null);
       const ca = xaAirPwfPtwScanCargs(hfuncs, new Map(), new Map());
-      const pfns = xaAirPwfPtwApplyCargs(head(pt), head(ca), tail(ca), null);
+      const pfns = xaAirPwfPtwApplyCargs(head(pt), head(ca), tail(ca), xaAirWproofTbl(dataKinds), null);
       const tg = xaAirOptParTagAll(pfns, 0n, null, 0n);
       const pre = (
         ((nth(1n, tg) < 16n) || (nth(2n, tg) < 200n))

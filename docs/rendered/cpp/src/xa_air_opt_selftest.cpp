@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -449,8 +449,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_sbb_has_kind_p(auto fs, auto k);
 [[nodiscard]] AlVal xa_air_sbb_pure_slice_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto forbid, auto valtbl);
 [[nodiscard]] AlVal xa_air_sbb_add_cold_refs(auto tas, auto blkidx, auto bset, int64_t depth);
-[[nodiscard]] AlVal xa_air_sbb_ops_uses_any_p(auto as, auto dset);
-[[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset);
 [[nodiscard]] AlVal xa_air_sbb_mark_chain(auto ch, auto m);
 [[nodiscard]] AlVal xa_air_opt_r496_insts_lenof_ok_p(auto insts, auto i, auto n, auto vt, auto bad);
 [[nodiscard]] AlVal xa_air_opt_r496_facts_ok_p(auto fs, auto vt, auto bad);
@@ -3717,64 +3715,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
       return xa_air_sbb_chain_sets(al_tail(ch), blocks, blkidx, b4, d2, nullptr);
     }
-  }
-}
-
-/// True when no block outside `bset` uses any variable in `dset`.
-// local
-[[nodiscard]] AlVal xa_air_sbb_no_escape_p(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto bset, auto dset) {
-  if (b >= nb) {
-    return true;
-  } else if (al_has(bset, b)) {
-    return xa_air_sbb_no_escape_p(blocks, al_fx_add(b, int64_t{1}), nb, bset, dset);
-  } else {
-    const auto blk = al_vec_ref(blocks, b);
-    const auto insts = xa_air_blk_insts(blk);
-    const auto tm = xa_air_blk_term(blk);
-    if (al_truthy(xa_air_sbb_insts_uses_any_p(insts, int64_t{0}, al_len(insts), dset)) ||
-      ((!al_is_null(tm)) && al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset)))) {
-      return nullptr;
-    } else {
-      return xa_air_sbb_no_escape_p(blocks, al_fx_add(b, int64_t{1}), nb, bset, dset);
-    }
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_bref_uses_any_p(auto as, auto dset) {
-  if (al_is_null(as)) {
-    return nullptr;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
-    al_has(dset, xa_air_v_op_arg1(al_head(as)))) {
-    return true;
-  } else {
-    return xa_air_sbb_bref_uses_any_p(al_tail(as), dset);
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_ops_uses_any_p(auto as, auto dset) {
-  if (al_is_null(as)) {
-    return nullptr;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
-    al_has(dset, xa_air_v_op_arg1(al_head(as)))) {
-    return true;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("blk-ref")) &&
-    al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_head(as)), dset))) {
-    return true;
-  } else {
-    return xa_air_sbb_ops_uses_any_p(al_tail(as), dset);
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset) {
-  if (i >= n) {
-    return nullptr;
-  } else if (al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset))) {
-    return true;
-  } else {
-    return xa_air_sbb_insts_uses_any_p(insts, al_fx_add(i, int64_t{1}), n, dset);
   }
 }
 
