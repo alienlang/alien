@@ -36,6 +36,10 @@ static uint32_t fen_prefix(const uint32_t *fen, int64_t pos) {
 uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
                       uint32_t *out_ti, uint32_t *scratch) {
     if (m <= 1U) return 0;
+    if (old_pos == NULL || out_k == NULL || out_ti == NULL || scratch == NULL ||
+        m > (UINT32_MAX - 8U) / 10U) {
+        return 0;
+    }
     bool strictly_inc = true;
     for (uint32_t k = 1U; k < m; ++k) {
         if (old_pos[k] <= old_pos[k - 1U]) {
@@ -53,6 +57,13 @@ uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
     uint32_t *slot_a = base + m + 1U;  /* m */
     uint32_t *slot_b = slot_a + m;     /* m */
     uint32_t *fen = slot_b + m;        /* 2m + 1 */
+    /* Validate old_pos[0..m-1] is a permutation of [0..m-1] before indexing cnt[]/slot_a[]. */
+    for (uint32_t k = 0; k < m; ++k) in_lis[k] = 0;
+    for (uint32_t k = 0; k < m; ++k) {
+        uint32_t x = old_pos[k];
+        if (x >= m || in_lis[x] != 0U) return 0;
+        in_lis[x] = 1U;
+    }
     uint32_t len = 0;
     for (uint32_t k = 0; k < m; ++k) {
         uint32_t x = old_pos[k];

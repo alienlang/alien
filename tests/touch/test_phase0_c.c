@@ -10,6 +10,7 @@
 #include <string.h>
 #include <assert.h>
 #include "../../ext/touch/core/am_aot_rt.h"
+#include "../../ext/touch/core/am_arena.h"
 
 static void test_i_mob_math(void) {
     int64_t r = 0;
@@ -153,6 +154,26 @@ static void test_lazy_and_wire(void) {
     assert(am_bc_call_dst(w) == 63);
     assert(am_bc_call_base(w) == 12);
     assert(am_bc_call_fn(w) == 4095);
+
+    /* Arena allocators fail closed on NULL, bad watermark, and UINT32_MAX payload sizes. */
+    uint8_t abuf[64];
+    AmArena bad_base = { NULL, sizeof(abuf), 0, AM_ARENA_FRAME };
+    AmArena bad_used = { abuf, sizeof(abuf), sizeof(abuf) + 8U, AM_ARENA_FRAME };
+    AmArena ok_arena = { abuf, sizeof(abuf), 0, AM_ARENA_FRAME };
+    assert(am_arena_alloc_raw(NULL, 8) == NULL);
+    assert(am_arena_alloc_raw(&bad_base, 8) == NULL);
+    assert(am_arena_alloc_raw(&bad_used, 8) == NULL);
+    assert(am_arena_alloc_obj(NULL, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj(&bad_base, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj(&bad_used, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj(&ok_arena, AM_TAG_STR, UINT32_MAX) == NULL);
+    assert(am_arena_alloc_obj(&ok_arena, AM_TAG_STR, 0xFFFFFFF9U) == NULL);
+    assert(am_arena_alloc_obj_uninit(NULL, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj_uninit(&bad_base, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj_uninit(&bad_used, AM_TAG_STR, 8) == NULL);
+    assert(am_arena_alloc_obj_uninit(&ok_arena, AM_TAG_STR, UINT32_MAX) == NULL);
+    assert(am_arena_alloc_obj_uninit(&ok_arena, AM_TAG_STR, 0xFFFFFFF9U) == NULL);
+    assert(ok_arena.used == 0U);
 }
 
 static void test_profiles_and_ui_v1(void) {
