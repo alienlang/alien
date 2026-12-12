@@ -1262,9 +1262,11 @@
       (xa-be-wasm-asm base (ltee lt) (mem 54 2 0) (i32 buf) (lget lt) (op 106) (i32 0) (mem 58 0 0))
       (xa-obj-wasm-mem 54 2 0 base))))
 
-;; Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+;; Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+;; and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 (def xa-be-wasm-lasterr-append (lsrc ln lt mc acc)
-  (xa-be-wasm-buf-append (xa-be-wasm-lasterr mc) 4095 (+ (xa-be-wasm-scratch mc) 24) lsrc ln lt t acc))
+  (xa-be-wasm-asm (xa-be-wasm-buf-append (xa-be-wasm-lasterr mc) 4095 (+ (xa-be-wasm-scratch mc) 24) lsrc ln lt t acc)
+    (gget (xa-be-wasm-g-inited)) (i32 2) (op 70) (if 64) (i32 3) (gset (xa-be-wasm-g-inited)) (end)))
 
 ;; Load the table index only after checking the untagged closure address.
 (def xa-be-wasm-load-clo-index (clo fx mc acc)
@@ -1932,7 +1934,7 @@
 (def xa-be-wasm-gen-rt-init (mc)
   (let* ((tc (xa-be-wasm-tc-base))
          (a (xa-be-wasm-asm nil
-              (gget (xa-be-wasm-g-inited)) (i32 2) (op 70) (if 64) (ret) (end)
+              (gget (xa-be-wasm-g-inited)) (i32 2) (op 78) (if 64) (ret) (end)
               ;; A reentrant or previously failed initialization must never enter user code.
               (gget (xa-be-wasm-g-inited)) (if 64) (xa-be-wasm-exit-throw mc) (end)
               (i32 1) (gset (xa-be-wasm-g-inited))
@@ -2099,7 +2101,7 @@
              (body (xa-be-wasm-asm nil
                      (call-fn "__wasm_rt_init" mc)
                      (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
-                     (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0)
+                     (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0) (i32 2) (gset (xa-be-wasm-g-inited))
                      (xa-be-wasm-pro fx mc)
                      (xa-be-wasm-exp-params ps 0 fx mc)
                      (xa-be-wasm-acc-append call)
@@ -2546,7 +2548,8 @@
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
          (lmod1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod))
-         (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod lmod1 data-map) cmod td))
+         (wl-pr (xa-be-wasm-prep-leaf-mod lmod1 exps td))
+         (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod (car wl-pr) data-map) cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod2 cmod))
          (bclo-flbls0 (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
@@ -2573,7 +2576,7 @@
                                (format-sexp (cons nil nil)) 1))
                 (xa-be-wasm-mput "ntypes" 2)
                 (xa-be-wasm-mput "typelist" (list (list nil nil) (list (list 126 127 127) (list 126))))
-                (xa-be-wasm-mput "flm-any" fn-lbl-map) (xa-be-wasm-mput "wo" (nth 8 td)) (xa-be-wasm-mput "mcu-nogc" mcu-ok)
+                (xa-be-wasm-mput "flm-any" fn-lbl-map) (xa-be-wasm-mput "wo" (nth 8 td)) (xa-be-wasm-mput "mcu-nogc" mcu-ok) (xa-be-wasm-mput "wleaf-map" (cdr wl-pr))
                 (xa-be-wasm-mput "par-workers" (xa-be-wasm-read-par-workers))
                 (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
          (mc0b (if wasi
@@ -2617,7 +2620,7 @@
          (gi (xa-be-wasm-gen-init-program-diet top-fn (xa-append-fast (car cu) (xa-append-fast (car cr) (car co))) mc2))
          (mc3 (cdr gi))
          (rti (xa-be-wasm-gen-rt-init mc3))
-         (exp-recs (xa-be-wasm-gen-exports exps mc3 nil))
+         (exp-recs (xa-be-wasm-gen-exports exps (xa-be-wasm-mput "wleaf-recs" (xa-be-wasm-index-wleaf-recs (car cu) (map)) mc3) nil))
          (gens (if lib-p
                  exp-recs
                  (cons (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3) exp-recs)))

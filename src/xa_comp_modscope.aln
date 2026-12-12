@@ -1314,7 +1314,9 @@
          (params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (on-err (xa-ffi-exp-on-error d))
-         (clone0 (xa-be-x64-leaf-clone-try d flbl idx td))
+         (untag0 (xa-be-x64-leaf-untag-clone-try d flbl idx td))
+         (clone0 (if (null untag0) (xa-be-x64-leaf-clone-try d flbl idx td) untag0))
+         (untag-p (not (null untag0)))
          (cl-res
            (cond
              ((not (null clone0)) (cons clone0 need))
@@ -1341,7 +1343,7 @@
              (g0a (cons (list 16 11 "rt_lib_fs_guard") (list (list 0 c-sym))))
              (g0 (if has64 g0a (cons (list 10 11 0) g0a)))
              (g1 (cons (list 5 "ne" l-slow) (xa-be-x64-leaf-chk-args-td params nil g0)))
-             (g2 (xa-be-x64-leaf-tag-args-td params 0 0 0 nil (cons (list 0 l-tag) g1)))
+             (g2 (if untag-p (cons (list 0 l-tag) g1) (xa-be-x64-leaf-tag-args-td params 0 0 0 nil (cons (list 0 l-tag) g1))))
              ;; Slow path validates args FIRST (zero transient 2->0->2 clear when an overflowing call enters at state 2!)
              (s0 (cons (list 27 11 11) (list (list 0 l-slow))))
              (s1 (if has64
@@ -1699,7 +1701,9 @@
          (params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (on-err (xa-ffi-exp-on-error d))
-         (clone0 (xa-be-a64-leaf-clone-try d flbl idx))
+         (untag0 (xa-be-a64-leaf-untag-clone-try d flbl idx))
+         (clone0 (if (null untag0) (xa-be-a64-leaf-clone-try d flbl idx) untag0))
+         (untag-p (not (null untag0)))
          (cl-res
            (cond
              ((not (null clone0)) (cons clone0 need))
@@ -1733,7 +1737,7 @@
                    (cons '(ldar-x 9 9))
                    (cons (list 'cbnz 9 l-slow))))
              (g1 (xa-be-a64-leaf-check-args params 0 l-slow g0))
-             (g2 (xa-be-a64-leaf-tag-args params 0 (cons (list 'lbl l-tag) g1)))
+             (g2 (if untag-p (cons (list 'lbl l-tag) g1) (xa-be-a64-leaf-tag-args params 0 (cons (list 'lbl l-tag) g1))))
              ;; Slow path validates args FIRST (zero transient 2->0->2 clear + reload x11 inside EVERY retry loop!)
              (s0 (xa-be-a64-leaf-check-args params 0 l-ovf (list (list 'lbl l-slow))))
              (s1 (->> s0
