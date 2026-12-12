@@ -232,12 +232,23 @@
       (let ((x (if (fx< (fx+ i j) n) (i64-vec-ref v (fx+ i j)) 0)))
         (pack-group v i n wd (fx+ j 1) (+ acc (* x (expt2 (fx* j wd)))) b))))
 
+  ;; Exact power of two for the packer, tail-recursive and guarded against negative shifts.
+  (def- expt2-loop ((k i64) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx< k 60) (* acc (fxshl 1 k)))
+      (t (expt2-loop (fx- k 59) (* acc (fxshl 1 59))))))
+
   ;; Exact power of two for the packer, which may exceed the fixnum range for wide groups.
-  (def- expt2 ((k i64)) -> int (if (fx< k 60) (fxshl 1 k) (* (fxshl 1 59) (expt2 (fx- k 59)))))
+  (def- expt2 ((k i64)) -> int (expt2-loop k 1))
 
   ;; Emits the low k bytes of a nonnegative exact integer, least significant first.
   (def- emit-bytes ((x int) (k i64) (b !strbuf)) -> !strbuf
-    (if (fx= k 0) b (emit-bytes (/ x 256) (fx- k 1) (strbuf-push-byte! b (mod x 256)))))
+    (cond
+      ((fx= k 0) b)
+      ((fixnump x) (emit-bytes (fxshr x 8) (fx- k 1) (strbuf-push-byte! b (fxand x 255))))
+      (t (let ((lo (mod x 256)))
+           (emit-bytes (/ x 256) (fx- k 1) (strbuf-push-byte! b (if (fixnump lo) lo 0)))))))
 
   ;; Emits literal groups for values [i, stop) as one bit-packed run (stop - i is a multiple of 8 or reaches n).
   (def- literal-run ((v i64-vec) (i i64) (stop i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
