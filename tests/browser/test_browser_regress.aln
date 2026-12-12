@@ -67,6 +67,7 @@
 (import browser.cors :as cors)
 (import raster :as r)
 (import unicode :as uc)
+(import browser.text_engine :as te)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -2531,6 +2532,21 @@
                         (fx= (len (map-keys (jd18/storagemanagerv18-parts sm2))) 0)) "r504-storage-mgr-evict-empty-parts" p)))
     p))
 
+;; Builds n wrapped lines spanning offsets [0, 2*n) for O(1)-stack selection command verification.
+(def- mk-wrapped-lines ((i i64) (n i64) (acc (list te/WrappedLine))) -> (list te/WrappedLine)
+  (if (fx>= i n) (reverse acc)
+    (let ((off (fxshl i 1)))
+      (mk-wrapped-lines (fx+ i 1) n (cons (te/make-wrappedline off (fx+ off 2) "ab" 256 nil) acc)))))
+
+;; R536 Wasm32 --wasm-no-tail-call O(1)-stack regression: text-selection-cmds over 4,000 wrapped lines.
+(def test-r536-wasm-stack-seals ((p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (txt (rep-str "ab" 4000 (strbuf-new 8000)))
+         (lines (mk-wrapped-lines 0 4000 nil))
+         (cmds (te/text-selection-cmds txt lines 0 0 320 0 8000 256 nil 4278190335))
+         (p (check (fx= (len cmds) 4000) "r536-text-selection-cmds-4000-lines-o1-stack" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2553,7 +2569,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))
+         (p23 (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))
