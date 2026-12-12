@@ -41,6 +41,46 @@
 (def- all-fails ((bads (list i64)) (acc (list str))) -> (list str) (!fs !fs-ro !try)
   (if (null bads) (reverse acc) (all-fails (cdr bads) (bad-fd-fails (car bads) acc))))
 
+;; Churn short-lived allocations so minor/major GC walks every live object.
+(def- churn-gc ((n i64) (acc (list any))) -> i64
+  (if (fx<= n 0)
+    (length acc)
+    (churn-gc (fx- n 1) (cons (list n (cat "s" (str n)) (vec n (fx+ n 1))) (if (fx= (fxmod n 32) 0) nil acc)))))
+
+;; Short reads from fd-pread, fd-pread-u8 and uring-batch-pread-u8 must preserve exact header sizes on clones under GC.
+(def- short-read-hdr-ok ((fd i64)) -> bool (!fs !fs-ro !try)
+  (let* ((s1 (fd-pread fd 2000000 0))
+         (s0 (fd-pread fd 2000000 100))
+         (u1 (fd-pread-u8 fd 2000000 0))
+         (u0 (fd-pread-u8 fd 2000000 100))
+         (u2 (u8-vec-fill u1 0 5 65))
+         (u3 (u8-vec-copy u1 2 u2 0 4))
+         (u4 (u8-vec-set-u16 u1 0 12345))
+         (u5 (u8-vec-set-u32 u1 0 305419896))
+         (u6 (u8-vec-set-u56 u1 0 112233445566))
+         (ub (uring-batch-pread-u8 fd (vec 2000000 2000000) (vec 0 100)))
+         (ur1 (vec-ref ub 0))
+         (ur0 (vec-ref ub 1))
+         (ur2 (u8-vec-fill ur1 0 4 66))
+         (ur3 (u8-vec-copy ur1 1 ur2 0 3))
+         (ur4 (u8-vec-set-u16 ur1 0 23456))
+         (c (churn-gc 3000 nil)))
+    (and (equal s1 "SECRET-012345678tail")
+         (equal s0 "")
+         (fx= (u8-vec-len u1) 20)
+         (fx= (u8-vec-len u0) 0)
+         (fx= (u8-vec-ref u2 0) 65)
+         (fx= (u8-vec-ref u3 2) 65)
+         (fx= (u8-vec-u16-at u4 0) 12345)
+         (fx= (u8-vec-u32-at u5 0) 305419896)
+         (fx= (u8-vec-u56-at u6 0) 112233445566)
+         (fx= (u8-vec-len ur1) 20)
+         (fx= (u8-vec-len ur0) 0)
+         (fx= (u8-vec-ref ur2 0) 66)
+         (fx= (u8-vec-ref ur3 1) 66)
+         (fx= (u8-vec-u16-at ur4 0) 23456)
+         (fx= c 32))))
+
 ;; Positive control: the real descriptor still maps, writes and reads through all three builtins.
 (def- good-fd-ok ((fd i64)) -> bool (!fs !fs-ro !try)
   (let* ((h (fd-mmap-ro fd 16 0))
@@ -49,7 +89,8 @@
          (w (uring-batch-pwrite-sync fd (vec "tail") (vec 16) 1))
          (r (uring-batch-pread-u8 fd (vec 4 4) (vec 0 16))))
     (and (fx> h 0) (fx= (u8-vec-len m) 4) (fx= (u8-vec-ref m 0) 83) (fx= w 4)
-         (fx= (u8-vec-ref (vec-ref r 0) 0) 83) (fx= (u8-vec-ref (vec-ref r 1) 0) 116))))
+         (fx= (u8-vec-ref (vec-ref r 0) 0) 83) (fx= (u8-vec-ref (vec-ref r 1) 0) 116)
+         (short-read-hdr-ok fd))))
 
 ;; Write a 16-byte file, probe every bad descriptor, then check the file is unchanged and the real fd still works.
 (def main () -> str (!io !fs !fs-ro !try)
