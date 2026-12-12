@@ -1757,7 +1757,8 @@ func xaBeX64TrampRestTcOpt(tcOffs any, baseOff any, outP any, acc any) any {
 	}
 }
 
-// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+// Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+// callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 func xaBeX64TrampSysvEntryOntoOpt(cSym any, tcOffs any, baseOff any, tcR15P any, outP any, acc any) any {
 	lCatchR := alCat(".Ltramp_catr_", cSym)
 	if alTruthy(tcR15P) {
@@ -1772,7 +1773,7 @@ func xaBeX64TrampSysvEntryOntoOpt(cSym any, tcOffs any, baseOff any, tcR15P any,
 		__th_4 := alCons([]any{150, 320, 3}, __th_3)
 		__th_5 := alCons([]any{150, 200, 0}, __th_4)
 		__th_6 := alCons([]any{150, 224, 0}, __th_5)
-		__th_7 := alCons([]any{150, 70048, 0}, __th_6)
+		__th_7 := xaBeX64TrampClearErrOnto(alCat(".Ltramp_clr15i_", cSym), __th_6)
 		__th_8 := alCons([]any{71, 344, 5}, __th_7)
 		__th_9 := alCons([]any{71, 352, 4}, __th_8)
 		__th_10 := alCons([]any{15, 11, lCatchR}, __th_9)
@@ -1846,7 +1847,8 @@ func xaBeX64TrampSysvEntryOnto(cSym any, tcOffs any, baseOff any, tcR15P any, ac
 	return xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, nil, acc)
 }
 
-// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+// Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+// `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 func xaBeX64TrampSysvExitOntoOpt(cSym any, tcOffs any, baseOff any, outerOff any, nparams any, tcR15P any, outP any, acc any) any {
 	lClnR := alCat(".Ltramp_clnr_", cSym)
 	if alTruthy(tcR15P) {
@@ -1860,7 +1862,7 @@ func xaBeX64TrampSysvExitOntoOpt(cSym any, tcOffs any, baseOff any, outerOff any
 			return alCons([]any{0, lClnR}, __th_6)
 		}()
 		__th_2 := xaBeX64TrampRestTcOpt(tcOffs, baseOff, outP, __th_1)
-		__th_3 := alCons([]any{150, 70048, 0}, __th_2)
+		__th_3 := xaBeX64TrampClearErrOnto(alCat(".Ltramp_clr15x_", cSym), __th_2)
 		__th_4 := alCons([]any{71, 70016, 12}, __th_3)
 		__th_5 := alCons([]any{71, 70024, 13}, __th_4)
 		__th_6 := alCons([]any{70, 11, 70040}, __th_5)
@@ -2241,6 +2243,7 @@ func xaBeX64TrampCatchBarrierOnto(cSym any, acc any) any {
 // Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 // inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 // count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+// Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 func xaBeX64TrampClearErrOnto(lSkip any, acc any) any {
 	__th_1 := acc
 	__th_2 := alCons([]any{70, 11, 70048}, __th_1)
@@ -2886,6 +2889,85 @@ func xaBeX64DssNhrSelftest() any {
 		-1000000000,
 		map[any]any{},
 	)
+	dssFr := []any{
+		alSym("x64-frame"),
+		true,
+		nil,
+		4,
+		0,
+		5,
+		0,
+		nil,
+		nil,
+		map[any]any{},
+		-80,
+		-96,
+		-112,
+		-128,
+		144,
+		144,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		0,
+		0,
+		map[any]any{},
+		0,
+		0,
+		map[any]any{},
+		nil,
+		0,
+		true,
+	}
+	dssCatchStr := xaBeX64DeadSlotStores(
+		[]any{
+			[]any{0, "f_dss_catch_s"},
+			[]any{3, 5, -56, 3},
+			[]any{15, 0, ".Lh"},
+			[]any{9, "xfn_risky"},
+			[]any{7, ".Lok"},
+			[]any{0, ".Lok"},
+			[]any{21},
+			[]any{0, ".Lh"},
+			[]any{2, 0, 5, -56},
+			[]any{21},
+		},
+		dssFr,
+		-1000000000,
+		nil,
+	)
+	dssCatchInt := xaBeX64DeadSlotStores(
+		[]any{
+			[]any{0, "f_dss_catch_i"},
+			[]any{3, 5, -56, 3},
+			[]any{15, 0, 7},
+			[]any{9, "xfn_risky"},
+			[]any{7, 8},
+			[]any{0, 8},
+			[]any{21},
+			[]any{0, 7},
+			[]any{2, 0, 5, -56},
+			[]any{21},
+		},
+		dssFr,
+		-1000000000,
+		nil,
+	)
+	dssCfgDead := xaBeX64DeadSlotStores(
+		[]any{
+			[]any{0, "f_dss_cfg_dead"},
+			[]any{3, 5, -56, 3},
+			[]any{7, ".Lb1"},
+			[]any{0, ".Lb1"},
+			[]any{3, 5, -56, 1},
+			[]any{2, 0, 5, -56},
+			[]any{21},
+		},
+		dssFr,
+		-1000000000,
+		nil,
+	)
 	if (alEqual(xaBeX64StDssNhrKept(1515870806), []any{true, true, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870800), []any{true, nil, nil}) &&
 		alEqual(xaBeX64StDssNhrKept(1515870726), []any{nil, true, nil}) &&
@@ -2893,7 +2975,11 @@ func xaBeX64DssNhrSelftest() any {
 		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{3, 5, -48, 1})))) &&
 		(!(alTruthy(xaBeX64IrHasExactOpP(emgOut, []any{2, 1, 5, -48})))) &&
 		(!(alEq(dssGcLea, alSym("bail")))) &&
-		alEq(dssRawLea, alSym("bail"))) {
+		alEq(dssRawLea, alSym("bail")) &&
+		alTruthy(xaBeX64IrHasExactOpP(dssCatchStr, []any{3, 5, -56, 3})) &&
+		alTruthy(xaBeX64IrHasExactOpP(dssCatchInt, []any{3, 5, -56, 3})) &&
+		(!(alTruthy(xaBeX64IrHasExactOpP(dssCfgDead, []any{3, 5, -56, 3})))) &&
+		alTruthy(xaBeX64IrHasExactOpP(dssCfgDead, []any{3, 5, -56, 1}))) {
 		return true
 	} else {
 		panic("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")

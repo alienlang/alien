@@ -1356,26 +1356,8 @@ xa_be_x64_emit_export_c_tramps_loop_opt(Exps, LibPfx, Td, FnLblMap, Idx, OutP, A
                 true -> nil;
                 false -> xa_ffi_cstr_leaf_or_scalar(D, Flbl, FnLblMap, Idx, Td)
             end,
-            R15Gen = case (Lir =:= nil orelse Lir =:= []) of
-                true ->
-                    case (not (Td =:= nil orelse Td =:= [])) of
-                        true ->
-                            case al_truthy(xa_tgt_tc_r15_p(Td)) of
-                                true ->
-                                    (not al_truthy(xa_tgt_win64_abi_p(Td)));
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end,
             Tir = case (Lir =:= nil orelse Lir =:= []) of
-                true ->
-                    G = xa_be_x64_emit_export_c_tramp_lbl_td_opt(D, LibPfx, Flbl, Td, OutP),
-                    case al_truthy(R15Gen) of
-                        true -> xa_be_x64_leaf_patch_r15_err(G, xa_ffi_exp_c_sym(D), 0, nil);
-                        false -> G
-                    end;
+                true -> xa_be_x64_emit_export_c_tramp_lbl_td_opt(D, LibPfx, Flbl, Td, OutP);
                 false -> Lir
             end,
             xa_be_x64_emit_export_c_tramps_loop_opt(

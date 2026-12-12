@@ -1318,27 +1318,7 @@ function xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, 
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
     const lir = ((idx === null) ? null : xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td));
-    const r15Gen = (
-      (lir === null)
-        ? (
-          (!(td === null))
-            ? (al_truthy(xaTgtTcR15P(td)) ? al_bool((!al_truthy(xaTgtWin64AbiP(td)))) : null)
-            : null
-        )
-        : null
-    );
-    const tir = (
-      (lir === null)
-        ? (() => {
-          const g = xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP);
-          if (al_truthy(r15Gen)) {
-            return xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0n, null);
-          } else {
-            return g;
-          }
-        })()
-        : lir
-    );
+    const tir = ((lir === null) ? xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP) : lir);
     return xaBeX64EmitExportCTrampsLoopOpt(tail(exps), libPfx, td, fnLblMap, idx, outP, cons(tir, acc));
   }
 }
