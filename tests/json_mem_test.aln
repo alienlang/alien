@@ -149,6 +149,30 @@
 (def json-stringify-skewed () -> str
   (verdict (fx= (enc-total (skewed) 96 0 nil) 6259479) "json skewed presize"))
 
+;; A 1000-element array whose sampled indices (0, 500, 999) share a 4-level nested array whose true element-0
+;; shape-of product is 2^61 + 40014 bytes (wrapping an unsaturated 61-bit fixnum estimate into <= 65536 and
+;; inflating each top-level presize to 32 MiB even though the serialized array is only 383,128 bytes).
+(def- dag-wrap () -> any
+  (let* ((leaf (rep "a" 7294))
+         ((v0 (!vec any)) (vec-make 294 0))
+         (v0b (put v0 0 leaf))
+         ((v1 (!vec any)) (vec-make 1395 0))
+         (v1b (put v1 0 v0b))
+         ((v2 (!vec any)) (vec-make 20381 0))
+         (v2b (put v2 0 v1b))
+         ((v3 (!vec any)) (vec-make 37804 0))
+         (v3b (put v3 0 v2b))
+         ((outer (!vec any)) (vec-make 1000 1)))
+    (put (put (put outer 0 v3b) 500 v3b) 999 v3b)))
+
+;; sjson/encode 32 times on dag-wrap (must not wrap 61-bit shape-of estimate into a 32 MiB strbuf presize).
+(def sjson-encode-dag-wrap () -> str
+  (verdict (fx= (enc-total (dag-wrap) 32 0 t) 12260183) "sjson dag-wrap presize"))
+
+;; json/stringify 32 times on dag-wrap (must not wrap 61-bit shape-of estimate into a 32 MiB strbuf presize).
+(def json-stringify-dag-wrap () -> str
+  (verdict (fx= (enc-total (dag-wrap) 32 0 nil) 12260183) "json dag-wrap presize"))
+
 ;; The first failing case's message, or JSON_MEM_OK when every case passes.
 (def- run-all ((cases (list (fn () str)))) -> str
   (if (null cases)
@@ -161,4 +185,4 @@
   (run-all (list sjson-escapes sjson-unicode json-escapes json-unique-unicode jsonl-escapes jsonrpc-escapes
                  lsp-escapes lsp-unicode lsp-reader-escapes sjson-encode sjson-encode-pretty sjson-json-escape
                  json-quote-str json-stringify json-invalid-key lsp-json-quote lsp-json-encode jsonrpc-encode-result
-                 sjson-encode-skewed json-stringify-skewed)))
+                 sjson-encode-skewed json-stringify-skewed sjson-encode-dag-wrap json-stringify-dag-wrap)))

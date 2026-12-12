@@ -2621,11 +2621,11 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
   - **Signature:** `(parse-unique-array-item s)`
   - **Cap:** `pure`
   - **Description:** Enforces unique object member names while reserving one nesting level for an enclosing array.
-- **[`parse-capped`](../lib/json.aln#L1189):**
+- **[`parse-capped`](../lib/json.aln#L1196):**
   - **Signature:** `(parse-capped s cap)`
   - **Cap:** `pure`
   - **Description:** Like `parse`, bounding container nesting to `cap` (clamped to `0..128`) without a pre-scan for small-stack callers such as compact Wasm32.
-- **[`parse-unique-capped`](../lib/json.aln#L1193):**
+- **[`parse-unique-capped`](../lib/json.aln#L1200):**
   - **Signature:** `(parse-unique-capped s cap)`
   - **Cap:** `pure`
   - **Description:** Like `parse-unique`, rejecting duplicate decoded object member names while bounding container nesting to `cap` (clamped to `0..128`).
@@ -2633,23 +2633,23 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
   - **Signature:** `(parse-range s start end)`
   - **Cap:** `pure`
   - **Description:** Exactly `(parse (sub s start end))`, error offsets included, without copying the range (one line of a larger text); a bad range raises as `sub` does.
-- **[`stringify`](../lib/json.aln#L1091):**
+- **[`stringify`](../lib/json.aln#L1098):**
   - **Signature:** `(stringify val)`
   - **Cap:** `pure`
   - **Description:** Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). One affine string builder holds the whole result; the rows of an array share their first row's sorted key order when their key sets match.
-- **[`stringify-lines`](../lib/json.aln#L1119):**
+- **[`stringify-lines`](../lib/json.aln#L1126):**
   - **Signature:** `(stringify-lines vals)`
   - **Cap:** `pure`
   - **Description:** JSON Lines text: each value as `stringify` writes it plus LF (`""` for no values), with the errors of stringifying each value in order, written into one builder.
-- **[`get-str`](../lib/json.aln#L1132):**
+- **[`get-str`](../lib/json.aln#L1139):**
   - **Signature:** `(get-str m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string.
-- **[`get-int`](../lib/json.aln#L1143):**
+- **[`get-int`](../lib/json.aln#L1150):**
   - **Signature:** `(get-int m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow.
-- **[`get-bool`](../lib/json.aln#L1158):**
+- **[`get-bool`](../lib/json.aln#L1165):**
   - **Signature:** `(get-bool m key fallback)`
   - **Cap:** `pure`
   - **Description:** Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`).
@@ -2657,36 +2657,36 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
   - **Signature:** `(quote-str s)`
   - **Cap:** `pure`
   - **Description:** Escape and quote raw string `s` as a JSON string literal.
-- **[`json-null`](../lib/json.aln#L1172):**
+- **[`json-null`](../lib/json.aln#L1179):**
   - **Signature:** `(json-null)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON null sentinel `'json-null`.
-- **[`json-true`](../lib/json.aln#L1174):**
+- **[`json-true`](../lib/json.aln#L1181):**
   - **Signature:** `(json-true)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON true sentinel `'json-true`.
-- **[`json-false`](../lib/json.aln#L1176):**
+- **[`json-false`](../lib/json.aln#L1183):**
   - **Signature:** `(json-false)`
   - **Cap:** `pure`
   - **Description:** Returns canonical JSON false sentinel `'json-false`.
-- **[`json-null-p`](../lib/json.aln#L1179):**
+- **[`json-null-p`](../lib/json.aln#L1186):**
   - **Signature:** `(json-null-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-null`.
-- **[`json-true-p`](../lib/json.aln#L1181):**
+- **[`json-true-p`](../lib/json.aln#L1188):**
   - **Signature:** `(json-true-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-true`.
-- **[`json-false-p`](../lib/json.aln#L1183):**
+- **[`json-false-p`](../lib/json.aln#L1190):**
   - **Signature:** `(json-false-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` equals `'json-false`.
-- **[`json-bool-p`](../lib/json.aln#L1185):**
+- **[`json-bool-p`](../lib/json.aln#L1192):**
   - **Signature:** `(json-bool-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate testing if `v` is `'json-true` or `'json-false`.
 
-*Aliases*: [`json-parse`](../lib/json.aln#L500), [`json-stringify`](../lib/json.aln#L1098), [`json-get-str`](../lib/json.aln#L1139), [`json-get-int`](../lib/json.aln#L1154), [`json-get-bool`](../lib/json.aln#L1169), and [`json-quote-str`](../lib/json.aln#L571) are exported aliases.
+*Aliases*: [`json-parse`](../lib/json.aln#L500), [`json-stringify`](../lib/json.aln#L1105), [`json-get-str`](../lib/json.aln#L1146), [`json-get-int`](../lib/json.aln#L1161), [`json-get-bool`](../lib/json.aln#L1176), and [`json-quote-str`](../lib/json.aln#L571) are exported aliases.
 
 ### `path` ([`lib/path.aln`](../lib/path.aln))
 
