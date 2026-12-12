@@ -23,7 +23,19 @@ def WH_MAX_WINS       : Nat := 8
 def WH_MAX_WIN_ROWS   : Nat := 2048
 def WH_MAX_CTES       : Nat := 4
 def WH_MAX_MEM_BUDGET : Nat := 16777216
-def WH_MAX_DIM_ROWS   : Nat := 200
+def WH_MAX_DIM_ROWS   : Nat := 4096
+def WH_MAX_AQL_NODES  : Nat := 512
+
+/-- Iterative worklist AST node counter model matching wh_guard/count-sexp-nodes-wl. -/
+def guardAqlNodes (nodes : Nat) : Option Nat :=
+  if nodes ≤ WH_MAX_AQL_NODES then some nodes else none
+
+theorem wh_guard_ast_nodes_bounded (nodes res : Nat) (h : guardAqlNodes nodes = some res) :
+    res ≤ WH_MAX_AQL_NODES := by
+  simp only [guardAqlNodes] at h
+  split at h
+  · injection h with hr; subst hr; assumption
+  · cases h
 
 structure PlanSummary where
   rows     : Nat
@@ -39,7 +51,7 @@ inductive PlanOp where
   | project (child : PlanOp) (outCols : Nat)
   | hashAgg (child : PlanOp) (keyCols aggCount workBytes : Nat)
   | window (child : PlanOp) (winCount outCols workBytes : Nat)
-  | hashJoin (left right : PlanOp) (rightIsDim : Bool) (outCols : Nat)
+  | hashJoin (left right : PlanOp) (rightIsDim : Bool) (outCols rightRowBytes : Nat)
   | sort (child : PlanOp) (workBytes : Nat)
   | limit (child : PlanOp) (lim : Nat)
   | cteBind (binding body : PlanOp) (matBytes : Nat)
@@ -72,10 +84,11 @@ def guardPlan : PlanOp → Option PlanSummary
          outCols ≤ WH_MAX_PROJ_COLS ∧ workBytes ≤ WH_MAX_MEM_BUDGET then
         some { s with cols := outCols }
       else none
-  | .hashJoin left right rightIsDim outCols =>
+  | .hashJoin left right rightIsDim outCols rightRowBytes =>
     match guardPlan left, guardPlan right with
     | some sl, some sr =>
       if rightIsDim ∧ sr.rows ≤ WH_MAX_DIM_ROWS ∧
+         sr.rows * rightRowBytes ≤ WH_MAX_MEM_BUDGET ∧
          sl.joins + sr.joins + 1 ≤ 1 ∧
          sl.ctes + sr.ctes ≤ WH_MAX_CTES ∧
          sl.cteBytes + sr.cteBytes ≤ WH_MAX_MEM_BUDGET ∧
@@ -189,7 +202,7 @@ private theorem guardPlan_bounded_aux :
       · injection h with hs; subst hs
         simp only [summaryBounded] at hsc ⊢; omega
       · cases h
-  | hashJoin left right rightIsDim outCols ihl ihr =>
+  | hashJoin left right rightIsDim outCols rightRowBytes ihl ihr =>
     intro s h
     simp only [guardPlan] at h
     cases hl : guardPlan left with
@@ -283,7 +296,7 @@ def allWindowsBounded : PlanOp → Prop
     winCount ≤ WH_MAX_WINS ∧
     workBytes ≤ WH_MAX_MEM_BUDGET ∧
     ∃ sc, guardPlan c = some sc ∧ sc.rows ≤ WH_MAX_WIN_ROWS ∧ sc.rows * sc.rows ≤ 4194304
-  | .hashJoin l r _ _ => allWindowsBounded l ∧ allWindowsBounded r
+  | .hashJoin l r _ _ _ => allWindowsBounded l ∧ allWindowsBounded r
   | .sort c _ => allWindowsBounded c
   | .limit c _ => allWindowsBounded c
   | .cteBind b y _ => allWindowsBounded b ∧ allWindowsBounded y
@@ -317,7 +330,7 @@ theorem wh_guard_all_windows_bounded :
         have hr : sc.rows ≤ 2048 := hcond.2.1
         exact Nat.mul_le_mul hr hr
       · cases h
-  | hashJoin l r _ _ ihl ihr =>
+  | hashJoin l r _ _ _ ihl ihr =>
     intro s h; simp only [guardPlan] at h
     cases hl : guardPlan l with
     | none => rw [hl] at h; cases h
@@ -353,11 +366,11 @@ theorem wh_guard_all_windows_bounded :
       | some sr => exact ⟨ihl sl hl, ihr sr hr⟩
 
 theorem wh_guard_join_no_cartesian
-    (l r : PlanOp) (rightIsDim : Bool) (outCols : Nat) (s : PlanSummary)
-    (h : guardPlan (.hashJoin l r rightIsDim outCols) = some s) :
+    (l r : PlanOp) (rightIsDim : Bool) (outCols rightRowBytes : Nat) (s : PlanSummary)
+    (h : guardPlan (.hashJoin l r rightIsDim outCols rightRowBytes) = some s) :
     rightIsDim = true ∧
     ∃ sl sr, guardPlan l = some sl ∧ guardPlan r = some sr ∧
-      sr.rows ≤ WH_MAX_DIM_ROWS ∧ s.rows = sl.rows := by
+      sr.rows ≤ WH_MAX_DIM_ROWS ∧ sr.rows * rightRowBytes ≤ WH_MAX_MEM_BUDGET ∧ s.rows = sl.rows := by
   simp only [guardPlan] at h
   cases hl : guardPlan l with
   | none => rw [hl] at h; cases h
@@ -369,37 +382,41 @@ theorem wh_guard_join_no_cartesian
       split at h
       · rename_i hcond
         injection h with hs; subst hs
-        exact ⟨hcond.1, sl, sr, rfl, rfl, hcond.2.1, rfl⟩
+        exact ⟨hcond.1, sl, sr, rfl, rfl, hcond.2.1, hcond.2.2.1, rfl⟩
       · cases h
 
 -- ===========================================================================
--- Part 2: AlienOS Host Trap-Recovery & Fail-Closed State Machine
+-- Part 2: AlienOS Host Trap-Recovery, Explicit Reboot & Fail-Closed State Machine
 -- ===========================================================================
 
 structure OsHostState where
-  bootId         : Nat
-  framedRo       : Bool
-  kernelFramedRo : Bool
-  opRevoked      : List Nat
-  kernelRevoked  : List Nat
-  faulted        : Bool
+  bootId             : Nat
+  framedRo           : Bool
+  kernelFramedRo     : Bool
+  opRevoked          : List Nat
+  kernelRevoked      : List Nat
+  opRevokedSlots     : List Nat
+  kernelRevokedSlots : List Nat
+  faulted            : Bool
   deriving DecidableEq, Repr
 
 inductive OsEvent where
   | execOk
   | opRevoke (obj : Nat) (ok : Bool)
+  | opRevokeSlot (slotKey : Nat) (ok : Bool)
   | latchRo (ok : Bool)
   | trapRecover (bootOk snapOk reRevokeOk latchOk : Bool)
-  | operatorReboot (bootOk snapOk reRevokeOk latchOk : Bool)
+  | operatorReboot (rebootOk snapOk : Bool)
 
 def initOsHost (framedRo : Bool) : OsHostState :=
   { bootId := 1, framedRo := framedRo, kernelFramedRo := framedRo,
-    opRevoked := [], kernelRevoked := [], faulted := false }
+    opRevoked := [], kernelRevoked := [],
+    opRevokedSlots := [], kernelRevokedSlots := [], faulted := false }
 
 def rehydrateKernel (s : OsHostState) (bootOk snapOk reRevokeOk latchOk : Bool) : OsHostState :=
-  -- Matches playground_os_host.mjs (including neon-r413 491f0ca6e):
+  -- Matches playground_os_host.mjs recoverFromTrap:
   -- 1. Instantiate & boot fresh kernel (bootId + 1)
-  -- 2. Re-revoke every operator-revoked object BEFORE re-latching framed_ro
+  -- 2. Re-revoke every operator-revoked object AND durable revoked slot BEFORE re-latching framed_ro
   -- 3. Re-latch framed_ro if s.framedRo = true
   -- 4. On ANY failure, fail closed (faulted := true, clear kernel handles)
   if bootOk && snapOk && reRevokeOk && (!s.framedRo || latchOk) then
@@ -408,6 +425,8 @@ def rehydrateKernel (s : OsHostState) (bootOk snapOk reRevokeOk latchOk : Bool) 
       kernelFramedRo := s.framedRo,
       opRevoked := s.opRevoked,
       kernelRevoked := s.opRevoked,
+      opRevokedSlots := s.opRevokedSlots,
+      kernelRevokedSlots := s.opRevokedSlots,
       faulted := false }
   else
     { bootId := s.bootId + 1,
@@ -415,6 +434,34 @@ def rehydrateKernel (s : OsHostState) (bootOk snapOk reRevokeOk latchOk : Bool) 
       kernelFramedRo := false,
       opRevoked := s.opRevoked,
       kernelRevoked := [],
+      opRevokedSlots := s.opRevokedSlots,
+      kernelRevokedSlots := [],
+      faulted := true }
+
+def explicitReboot (s : OsHostState) (rebootOk snapOk : Bool) : OsHostState :=
+  -- Matches playground_os_host.mjs rebootOs:
+  -- Pre-reboot failure or faulted kernel leaves state unchanged;
+  -- successful reboot with complete snapshot clears revocations while keeping sticky framedRo;
+  -- post-reboot snapshot failure halts fail-closed (faulted := true) with bootId + 1 and sticky framedRo.
+  if s.faulted then s
+  else if !rebootOk then s
+  else if snapOk then
+    { bootId := s.bootId + 1,
+      framedRo := s.framedRo,
+      kernelFramedRo := s.framedRo,
+      opRevoked := [],
+      kernelRevoked := [],
+      opRevokedSlots := [],
+      kernelRevokedSlots := [],
+      faulted := false }
+  else
+    { bootId := s.bootId + 1,
+      framedRo := s.framedRo,
+      kernelFramedRo := false,
+      opRevoked := [],
+      kernelRevoked := [],
+      opRevokedSlots := [],
+      kernelRevokedSlots := [],
       faulted := true }
 
 def stepOs (s : OsHostState) (e : OsEvent) : OsHostState :=
@@ -425,14 +472,19 @@ def stepOs (s : OsHostState) (e : OsEvent) : OsHostState :=
     else if ok then
       { s with opRevoked := obj :: s.opRevoked, kernelRevoked := obj :: s.kernelRevoked }
     else s
+  | .opRevokeSlot sk ok =>
+    if s.faulted then s
+    else if ok then
+      { s with opRevokedSlots := sk :: s.opRevokedSlots, kernelRevokedSlots := sk :: s.kernelRevokedSlots }
+    else s
   | .latchRo ok =>
     if s.faulted then { s with framedRo := true }
     else if ok then { s with framedRo := true, kernelFramedRo := true }
-    else { s with framedRo := true, kernelFramedRo := false, kernelRevoked := [], faulted := true }
+    else { s with framedRo := true, kernelFramedRo := false, kernelRevoked := [], kernelRevokedSlots := [], faulted := true }
   | .trapRecover bootOk snapOk reRevokeOk latchOk =>
     rehydrateKernel s bootOk snapOk reRevokeOk latchOk
-  | .operatorReboot bootOk snapOk reRevokeOk latchOk =>
-    rehydrateKernel s bootOk snapOk reRevokeOk latchOk
+  | .operatorReboot rebootOk snapOk =>
+    explicitReboot s rebootOk snapOk
 
 def runOsTrace (s : OsHostState) : List OsEvent → OsHostState
   | [] => s
@@ -441,13 +493,19 @@ def runOsTrace (s : OsHostState) : List OsEvent → OsHostState
 def osSafeInv (s : OsHostState) : Prop :=
   s.faulted = false →
     (s.framedRo = true → s.kernelFramedRo = true) ∧
-    (∀ obj, obj ∈ s.opRevoked → obj ∈ s.kernelRevoked)
+    (∀ obj, obj ∈ s.opRevoked → obj ∈ s.kernelRevoked) ∧
+    (∀ sk, sk ∈ s.opRevokedSlots → sk ∈ s.kernelRevokedSlots)
 
 theorem os_framed_ro_sticky_step (s : OsHostState) (e : OsEvent)
     (h : s.framedRo = true) : (stepOs s e).framedRo = true := by
   cases e with
   | execOk => exact h
   | opRevoke obj ok =>
+    simp only [stepOs]
+    split
+    · exact h
+    · split <;> exact h
+  | opRevokeSlot sk ok =>
     simp only [stepOs]
     split
     · exact h
@@ -460,9 +518,13 @@ theorem os_framed_ro_sticky_step (s : OsHostState) (e : OsEvent)
   | trapRecover b sn rr lt =>
     simp only [stepOs, rehydrateKernel]
     split <;> exact h
-  | operatorReboot b sn rr lt =>
-    simp only [stepOs, rehydrateKernel]
-    split <;> exact h
+  | operatorReboot ok snapOk =>
+    simp only [stepOs, explicitReboot]
+    split
+    · exact h
+    · split
+      · exact h
+      · split <;> exact h
 
 theorem os_framed_ro_sticky_trace (es : List OsEvent) :
     ∀ (s : OsHostState), s.framedRo = true → (runOsTrace s es).framedRo = true := by
@@ -481,6 +543,11 @@ theorem os_boot_id_monotone_step (s : OsHostState) (e : OsEvent) :
     split
     · exact Nat.le_refl _
     · split <;> exact Nat.le_refl _
+  | opRevokeSlot _ _ =>
+    simp only [stepOs]
+    split
+    · exact Nat.le_refl _
+    · split <;> exact Nat.le_refl _
   | latchRo _ =>
     simp only [stepOs]
     split
@@ -489,9 +556,13 @@ theorem os_boot_id_monotone_step (s : OsHostState) (e : OsEvent) :
   | trapRecover _ _ _ _ =>
     simp only [stepOs, rehydrateKernel]
     split <;> exact Nat.le_succ _
-  | operatorReboot _ _ _ _ =>
-    simp only [stepOs, rehydrateKernel]
-    split <;> exact Nat.le_succ _
+  | operatorReboot _ _ =>
+    simp only [stepOs, explicitReboot]
+    split
+    · exact Nat.le_refl _
+    · split
+      · exact Nat.le_refl _
+      · split <;> exact Nat.le_succ _
 
 theorem os_boot_id_monotone_trace (es : List OsEvent) :
     ∀ (s : OsHostState), s.bootId ≤ (runOsTrace s es).bootId := by
@@ -512,11 +583,24 @@ theorem os_safe_inv_step (s : OsHostState) (e : OsEvent) (h : osSafeInv s) :
     · split
       · intro hnf
         have hs := h hnf
-        refine ⟨hs.1, ?_⟩
+        refine ⟨hs.1, ?_, hs.2.2⟩
         intro x hx
         cases hx with
         | head => exact List.Mem.head _
-        | tail _ hmem => exact List.Mem.tail _ (hs.2 x hmem)
+        | tail _ hmem => exact List.Mem.tail _ (hs.2.1 x hmem)
+      · exact h
+  | opRevokeSlot sk ok =>
+    simp only [stepOs, osSafeInv] at h ⊢
+    split
+    · exact h
+    · split
+      · intro hnf
+        have hs := h hnf
+        refine ⟨hs.1, hs.2.1, ?_⟩
+        intro x hx
+        cases hx with
+        | head => exact List.Mem.head _
+        | tail _ hmem => exact List.Mem.tail _ (hs.2.2 x hmem)
       · exact h
   | latchRo ok =>
     simp only [stepOs, osSafeInv] at h ⊢
@@ -525,25 +609,29 @@ theorem os_safe_inv_step (s : OsHostState) (e : OsEvent) (h : osSafeInv s) :
     · split
       · intro hnf
         have hs := h hnf
-        exact ⟨fun _ => rfl, hs.2⟩
+        exact ⟨fun _ => rfl, hs.2.1, hs.2.2⟩
       · intro hnf; cases hnf
   | trapRecover b sn rr lt =>
     simp only [stepOs, rehydrateKernel, osSafeInv]
     split
-    · intro _; exact ⟨fun hr => hr, fun _ hx => hx⟩
+    · intro _; exact ⟨fun hr => hr, fun _ hx => hx, fun _ hx => hx⟩
     · intro hnf; cases hnf
-  | operatorReboot b sn rr lt =>
-    simp only [stepOs, rehydrateKernel, osSafeInv]
+  | operatorReboot ok snapOk =>
+    simp only [stepOs, explicitReboot, osSafeInv] at h ⊢
     split
-    · intro _; exact ⟨fun hr => hr, fun _ hx => hx⟩
-    · intro hnf; cases hnf
+    · exact h
+    · split
+      · exact h
+      · split
+        · intro _; exact ⟨fun hr => hr, fun _ hx => hx, fun _ hx => hx⟩
+        · intro hnf; cases hnf
 
 theorem os_nonfaulted_enforces_revocations (framedRo : Bool) (es : List OsEvent) :
     osSafeInv (runOsTrace (initOsHost framedRo) es) := by
   have hinit : osSafeInv (initOsHost framedRo) := by
     simp only [osSafeInv, initOsHost]
     intro _
-    exact ⟨fun hr => hr, fun _ hx => hx⟩
+    exact ⟨fun hr => hr, fun _ hx => hx, fun _ hx => hx⟩
   suffices ∀ (xs : List OsEvent) (s : OsHostState), osSafeInv s → osSafeInv (runOsTrace s xs) from
     this es (initOsHost framedRo) hinit
   intro xs
@@ -552,6 +640,37 @@ theorem os_nonfaulted_enforces_revocations (framedRo : Bool) (es : List OsEvent)
   | cons e rest ih =>
     intro s hs
     exact ih (stepOs s e) (os_safe_inv_step s e hs)
+
+/-- Explicit operator reboot on a non-faulted host with complete snapshot increments bootId, preserves framedRo, and clears revocations. -/
+theorem os_explicit_reboot_clears_revocations_preserves_ro (s : OsHostState)
+    (hnf : s.faulted = false) :
+    let s' := stepOs s (.operatorReboot true true)
+    s'.bootId = s.bootId + 1 ∧
+    s'.framedRo = s.framedRo ∧
+    s'.kernelFramedRo = s.framedRo ∧
+    s'.opRevoked = [] ∧
+    s'.opRevokedSlots = [] ∧
+    s'.faulted = false := by
+  simp [stepOs, explicitReboot, hnf]
+
+/-- Non-trapping post-reboot snapshot failure on a non-faulted host halts fail-closed while preserving sticky framedRo and monotonic bootId (a trapping post-reboot snapshot composes `.operatorReboot true true` followed by `.trapRecover`, reaching `bootId + 2` with cleared revocations). -/
+theorem os_explicit_reboot_snap_fail_halts_fail_closed (s : OsHostState)
+    (hnf : s.faulted = false) :
+    let s' := stepOs s (.operatorReboot true false)
+    s'.bootId = s.bootId + 1 ∧
+    s'.framedRo = s.framedRo ∧
+    s'.faulted = true := by
+  simp [stepOs, explicitReboot, hnf]
+
+/-- Trap recovery preserves both operator object revocations and durable slot revocations (or fails closed). -/
+theorem os_trap_recovery_preserves_slot_revocations (s : OsHostState)
+    (bootOk snapOk reRevokeOk latchOk : Bool) :
+    let s' := stepOs s (.trapRecover bootOk snapOk reRevokeOk latchOk)
+    s'.faulted = true ∨ (s'.kernelRevoked = s.opRevoked ∧ s'.kernelRevokedSlots = s.opRevokedSlots) := by
+  simp only [stepOs, rehydrateKernel]
+  split
+  · right; exact ⟨rfl, rfl⟩
+  · left; rfl
 
 theorem os_failed_recovery_halts_fail_closed (s : OsHostState)
     (bootOk snapOk reRevokeOk latchOk : Bool)
@@ -808,6 +927,7 @@ end PlaygroundGuardProofs
 -- ===========================================================================
 -- Axiom Audit: every public theorem must depend ONLY on standard Lean Init
 -- ===========================================================================
+#print axioms PlaygroundGuardProofs.wh_guard_ast_nodes_bounded
 #print axioms PlaygroundGuardProofs.wh_guard_sound_rows
 #print axioms PlaygroundGuardProofs.wh_guard_sound_cols
 #print axioms PlaygroundGuardProofs.wh_guard_sound_joins
@@ -820,6 +940,9 @@ end PlaygroundGuardProofs
 #print axioms PlaygroundGuardProofs.os_boot_id_monotone_trace
 #print axioms PlaygroundGuardProofs.os_safe_inv_step
 #print axioms PlaygroundGuardProofs.os_nonfaulted_enforces_revocations
+#print axioms PlaygroundGuardProofs.os_explicit_reboot_clears_revocations_preserves_ro
+#print axioms PlaygroundGuardProofs.os_explicit_reboot_snap_fail_halts_fail_closed
+#print axioms PlaygroundGuardProofs.os_trap_recovery_preserves_slot_revocations
 #print axioms PlaygroundGuardProofs.os_failed_recovery_halts_fail_closed
 #print axioms PlaygroundGuardProofs.os_faulted_blocks_exec
 #print axioms PlaygroundGuardProofs.wasm_region_no_wrap32

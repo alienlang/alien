@@ -476,12 +476,29 @@ export function createWarehouseClient({
     return summary;
   }
 
-  async function enforceOsCheck(op, meta = {}) {
-    if (!osCheckOp) return;
-    const res = await osCheckOp(op, meta);
-    if (res && res.ok === false) {
-      throw new Error(res.error || `ERR_CAP_DENIED: ${op}`);
+  function enforceOsCheckSync(op, meta = {}) {
+    if (!osCheckOp) return null;
+    const res = osCheckOp(op, meta);
+    if (res && typeof res.then === "function") {
+      return res.then((r) => {
+        if (r && r.ok === false) {
+          const e = new Error(r.error || `ERR_CAP_DENIED: ${op}`);
+          e.noRetry = true;
+          throw e;
+        }
+      });
     }
+    if (res && res.ok === false) {
+      const e = new Error(res.error || `ERR_CAP_DENIED: ${op}`);
+      e.noRetry = true;
+      throw e;
+    }
+    return null;
+  }
+
+  async function enforceOsCheck(op, meta = {}) {
+    const p = enforceOsCheckSync(op, meta);
+    if (p) await p;
   }
 
   async function init({ usersBytes, accountBytes, engagementBytes }) {
@@ -620,11 +637,14 @@ export function createWarehouseClient({
     });
   }
 
-  async function queryAql(aql) {
+  async function queryAql(aql, { callerDomain = "workbench" } = {}) {
     return enqueue(async (deadlineAt) => {
-      await enforceOsCheck("wh_query", { framedReadOnly });
+      await enforceOsCheck("wh_query", { framedReadOnly, callerDomain });
       await reconcileFromStore(deadlineAt);
       return runWithRecovery(deadlineAt, async (dl) => {
+        // Re-authorize synchronously right before postAttempt (no microtask yield when osCheckOp is synchronous!)
+        const maybeP = enforceOsCheckSync("wh_query", { framedReadOnly, callerDomain });
+        if (maybeP) await maybeP;
         const r = await postAttempt(
           { type: "QUERY_AQL", aql },
           { deadlineAt: dl, checkEpoch: true, checkRev: true, expectEpoch: resetEpoch, expectCatalogRev: catalogRev },
