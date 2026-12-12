@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5333,6 +5333,68 @@ pub fn xa_air_opt_sar3_cancel_fn(fn0: Val) -> Val {
             let blks2 = (if (sm.len() == 0) { blks1 } else { xa_air_opt_apply_subst_blks(blks1, 0, nb, sm, None) });
             xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(fn_, blks2, xa_air_fn_blkidx(fn_)))
         }
+    }
+}
+
+/// Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+pub fn xa_air_opt_lv_mmt_i32_sel(b: Val, d: i64, lp: Val, iv: Val, fx: Val) -> Val {
+    let sa = if ((d > 0) && (xa_air_opt_loop_def_op(b, fx) == "l.select")) {
+        xa_air_opt_loop_def_args(b, fx)
+    } else {
+        None
+    };
+    let cm = (if (xa_list_len(sa) == 3) { xa_air_opt_lv_mmt_cmp(nth(0, sa), fx) } else { None });
+    let c0 = (if cm.is_none() { None } else { nth(1, cm) });
+    let c1 = (if cm.is_none() { None } else { nth(2, cm) });
+    let ta = (if cm.is_none() { None } else { nth(1, sa) });
+    let fa = (if cm.is_none() { None } else { nth(2, sa) });
+    let ct = (if cm.is_none() { None } else { (if al_truthy(&(xa_air_opt_lv_mmt_sel_same_p(ta, c0, lp, fx))) { c0 } else { (if al_truthy(&(xa_air_opt_lv_mmt_sel_same_p(ta, c1, lp, fx))) { c1 } else { None }) }) });
+    let cf = (if ct.is_none() { None } else { (if al_truthy(&(xa_air_opt_lv_mmt_sel_same_p(fa, c0, lp, fx))) { c0 } else { (if al_truthy(&(xa_air_opt_lv_mmt_sel_same_p(fa, c1, lp, fx))) { c1 } else { None }) }) });
+    let dir = if (cf.is_none() || (ct == cf)) {
+        None
+    } else {
+        xa_air_opt_lv_mm_dir(nth(0, cm), c0, c1, ct, cf, true)
+    };
+    let na = if dir.is_none() {
+        None
+    } else {
+        xa_air_opt_lv_mmt_i32(ta, al_wrap((d - 1)), None, lp, iv, fx)
+    };
+    let nb = if na.is_none() {
+        None
+    } else {
+        xa_air_opt_lv_mmt_i32(fa, al_wrap((d - 1)), None, lp, iv, fx)
+    };
+    if nb.is_none() {
+        None
+    } else {
+        vec![sym("mm"), head(dir), na, nb]
+    }
+}
+
+/// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+pub fn xa_air_opt_lv_mmt_i32_dm(dm: Val, d: i64, lp: Val, iv: Val, fx: Val) -> Val {
+    let ct = xa_air_opt_lv_mmt_corr(nth(3, dm), nth(1, dm), nth(2, dm), fx);
+    let cf = xa_air_opt_lv_mmt_corr(nth(4, dm), nth(1, dm), nth(2, dm), fx);
+    let dir = if (ct.is_none() || cf.is_none() || (ct == cf)) {
+        None
+    } else {
+        xa_air_opt_lv_mm_dir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, true)
+    };
+    let na = if dir.is_none() {
+        None
+    } else {
+        xa_air_opt_lv_mmt_i32(ct, al_wrap((d - 1)), true, lp, iv, fx)
+    };
+    let nb = if na.is_none() {
+        None
+    } else {
+        xa_air_opt_lv_mmt_i32(cf, al_wrap((d - 1)), true, lp, iv, fx)
+    };
+    if nb.is_none() {
+        None
+    } else {
+        vec![sym("mm"), head(dir), na, nb]
     }
 }
 
