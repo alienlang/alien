@@ -280,14 +280,21 @@
       (let ((dn (f64-vec-ref dnorms (i32-vec-ref pdocs p))))
         (scan-min-dnorm pdocs dnorms (fx+ p 1) pe (if (f64< dn best) dn best)))))
 
-  ;; Inner loop computing exact maximum BM25 score over a general block [p..pe) (unboxed f64 CC, bit-exact with scorer).
-  (def- scan-exact-max ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64) (ik1 f64) (best f64)) -> f64
+  ;; Inner loop computing exact maximum BM25 score over a general block [p..pe): defers tf==1 postings via min-dn1
+  ;; (zero f64/ on 90%+ of postings) and evaluates exact bit-identical formula only for tf>=2 postings.
+  (def- scan-exact-max ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64)
+                        (ik1 f64) (best f64) (min-dn1 f64)) -> f64
     (if (fx>= p pe)
-      best
-      (let* ((ftf (f64 (i32-vec-ref ptfs p)))
-             (dn (f64-vec-ref dnorms (i32-vec-ref pdocs p)))
-             (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
-        (scan-exact-max pdocs ptfs dnorms (fx+ p 1) pe ik1 (if (f64> sc best) sc best)))))
+      (if (f64< min-dn1 1e300)
+        (let ((sc1 (f64/ ik1 (f64+ 1.0 min-dn1)))) (if (f64> sc1 best) sc1 best))
+        best)
+      (let* ((tf (i32-vec-ref ptfs p))
+             (dn (f64-vec-ref dnorms (i32-vec-ref pdocs p))))
+        (if (fx= tf 1)
+          (scan-exact-max pdocs ptfs dnorms (fx+ p 1) pe ik1 best (if (f64< dn min-dn1) dn min-dn1))
+          (let* ((ftf (f64 tf))
+                 (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
+            (scan-exact-max pdocs ptfs dnorms (fx+ p 1) pe ik1 (if (f64> sc best) sc best) min-dn1))))))
 
   ;; Computes exact block max score over [p..pe) using zero-division unit-tf fast path when max-tf == 1.
   (def- block-max-score ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1 f64) (p i64) (pe i64) (mtf i64)) -> f64
@@ -295,7 +302,7 @@
       ((not (f64> ik1 0.0)) 0.0)
       ((fx= mtf 1)
        (f64/ ik1 (f64+ 1.0 (scan-min-dnorm pdocs dnorms (fx+ p 1) pe (f64-vec-ref dnorms (i32-vec-ref pdocs p))))))
-      (t (scan-exact-max pdocs ptfs dnorms p pe ik1 0.0))))
+      (t (scan-exact-max pdocs ptfs dnorms p pe ik1 0.0 1e308))))
 
   ;; Inner loop writing blk-max-score for one term's blocks.
   (def- fill-blk-max-sc-term ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (btf i32-vec) (ik1 f64)

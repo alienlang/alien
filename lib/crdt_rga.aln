@@ -42,8 +42,8 @@
   ;; i32-vec code points, and a 36-bit tombstone bitmask (zero GC pointers inside block data).
   (struct Blk (serial i64) (meta i64-vec) (cps i32-vec) (dead i64) (vis i64))
 
-  ;; A delete record: target element and the delete's Lamport stamp.
-  (struct DelRec (target i64) (lamport i64))
+  ;; A delete record: delete op id (replica, seq), target element, and the delete's Lamport stamp.
+  (struct DelRec (id i64) (target i64) (lamport i64))
 
   ;; A run of at most cmax consecutive blocks with its visible element count.
   (struct Chunk (blks (vec Blk)) (vis i64))
@@ -52,18 +52,19 @@
   (struct CrdtLimits (max-elements i64) (max-pending i64) (max-ops i64) (max-op-bytes i64) (max-frame-bytes i64))
 
   ;; Replica state: local replica id, Lamport clock, per-replica integrated seqs and last Lamport stamps, chunks of
-  ;; flat SoA blocks in document order, block serial -> (chunk << 6 | block) in i32-vec, paged 16-slot element-id ->
-  ;; block-serial map, delete records, pending ops keyed by (replica, seq), pending counts per replica, pending counts,
-  ;; visible and total element counts, and limits.
-  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (rlam (map i64 i64)) (chunks (vec Chunk)) (bpos i32-vec)
-          (where (map i64 i32-vec)) (dels (map i64 DelRec)) (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64)
-          (npins i64) (nvis i64) (nall i64) (lim CrdtLimits))
+  ;; flat SoA blocks in document order, paged 64-slot block serial -> (chunk << 6 | block) table + serial count,
+  ;; paged 32-slot element-id -> block-serial map, O(1)-cons delete log + count, pending ops keyed by (replica, seq),
+  ;; pending counts per replica, pending counts, visible and total element counts, and limits.
+  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (rlam (map i64 i64)) (chunks (vec Chunk))
+          (bpos (vec i32-vec)) (nbpos i64) (where (map i64 i32-vec)) (dels (list DelRec)) (ndels i64)
+          (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64) (npins i64) (nvis i64) (nall i64)
+          (lim CrdtLimits))
 
   ;; Default limits: 1M elements, 256K pending ops, 1M ops per frame, 1 MiB per insert op, 64 MiB per frame.
   (def crdt-default-limits () -> CrdtLimits
     (make-crdtlimits 1048576 262144 1048576 1048576 67108864))
 
-  ;; Largest block (fits cleanly inside a fixnum tombstone mask while keeping splice copies tiny).
+  ;; Largest block (36 elements keeps persistent splice-blk meta copies small while fitting in a fixnum bitmask).
   (def- bmax () -> i64 36)
 
   ;; Size of the pieces an overfull block is cut into.
@@ -78,7 +79,7 @@
   ;; Empty document for replica r under lim (Err when r is out of range).
   (def rga-new-with ((lim CrdtLimits) (r i64)) -> (res/Result RgaText str)
     (if (cr/crdt-valid-replica-p r)
-      (res/Ok (make-rgatext r 0 (map) (map) (vec) (i32-vec-make 0 0) (map) (map) (map) (map) 0 0 0 0 lim))
+      (res/Ok (make-rgatext r 0 (map) (map) (vec) (vec) 0 (map) nil 0 (map) (map) 0 0 0 0 lim))
       (res/Err "crdt: replica id out of range")))
 
   ;; Empty document for replica r under the default limits.
@@ -216,34 +217,34 @@
     (op-check-span lim op (rga-op-span op)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Paged 16-slot element location index (zero pvec guard, zero GC pointers)
+  ;; Paged 32-slot element location index (zero pvec guard, zero GC pointers)
   ;; ---------------------------------------------------------------------------
 
-  ;; Page key for element id: (replica << 32) | ((seq - 1) >> 4).
+  ;; Page key for element id: (replica << 31) | ((seq - 1) >> 5).
   (def- page-key ((id i64)) -> i64
-    (fxor (fxshl (pid-r id) 32) (fxshr (fx- (pid-s id) 1) 4)))
+    (fxor (fxshl (pid-r id) 31) (fxshr (fx- (pid-s id) 1) 5)))
 
-  ;; Slot inside a 16-entry page for element id.
+  ;; Slot inside a 32-entry page for element id.
   (def- page-slot ((id i64)) -> i64
-    (fxand (fx- (pid-s id) 1) 15))
+    (fxand (fx- (pid-s id) 1) 31))
 
   ;; Block serial of element id from the paged i32-vec index, or -1 when absent.
   (def- where-get ((w (map i64 i32-vec)) (id i64)) -> i64
     (let ((pg (get w (page-key id))))
       (if (null pg) -1 (at pg (page-slot id)))))
 
-  ;; Maps consecutive seqs s..end-1 of replica r to serial ser, coalescing writes per 16-slot page.
+  ;; Maps consecutive seqs s..end-1 of replica r to serial ser, coalescing writes per 32-slot page.
   (def- where-put-run ((w (map i64 i32-vec)) (r i64) (s i64) (end i64) (ser i64)) -> (map i64 i32-vec)
     (if (fx>= s end)
       w
-      (let* ((pidx (fxshr (fx- s 1) 4)) (pk (fxor (fxshl r 32) pidx))
-             (lo (fxand (fx- s 1) 15)) (rem (fx- end s))
-             (take (if (fx< (fx- 16 lo) rem) (fx- 16 lo) rem))
+      (let* ((pidx (fxshr (fx- s 1) 5)) (pk (fxor (fxshl r 31) pidx))
+             (lo (fxand (fx- s 1) 31)) (rem (fx- end s))
+             (take (if (fx< (fx- 32 lo) rem) (fx- 32 lo) rem))
              (pg0 (get w pk))
-             (pg1 (fill-page (if (null pg0) (i32-vec-make 16 -1) (copy-i32 pg0 (i32-vec-make 16 -1) 0)) lo (fx+ lo take) ser)))
+             (pg1 (fill-page (if (null pg0) (i32-vec-make 32 -1) (copy-i32 pg0 (i32-vec-make 32 -1) 0)) lo (fx+ lo take) ser)))
         (where-put-run (put w pk pg1) r (fx+ s take) end ser))))
 
-  ;; Copies a 16-lane i32-vec into a fresh unique buffer.
+  ;; Copies a 32-lane i32-vec into a fresh unique buffer.
   (def- copy-i32 ((src i32-vec) (dst !i32-vec) (i i64)) -> !i32-vec
     (if (fx>= i (len src)) dst (copy-i32 src (put dst i (at src i)) (fx+ i 1))))
 
@@ -277,12 +278,16 @@
   (def- offset-of ((meta i64-vec) (id i64) (j i64) (lim i64)) -> i64
     (cond ((fx>= j lim) 0) ((fx= (at meta j) id) (fx/ j 3)) (t (offset-of meta id (fx+ j 3) lim))))
 
+  ;; Looks up packed (chunk << 6 | block) for block serial ser in paged 64-slot bpos.
+  (def- bpos-get ((bp (vec i32-vec)) (ser i64)) -> i64
+    (at (vec-ref bp (fxshr ser 6)) (fxand ser 63)))
+
   ;; Unboxed lookup of element id: returns (values ci bi off) with ci = -1 when absent.
   (def- find-elem ((d RgaText) (id i64)) -> (values i64 i64 i64)
     (let ((ser (where-get (rgatext-where d) id)))
       (if (fx< ser 0)
         (values -1 0 0)
-        (let* ((cb (at (rgatext-bpos d) ser)) (ci (fxshr cb 6)) (bi (fxand cb 63))
+        (let* ((cb (bpos-get (rgatext-bpos d) ser)) (ci (fxshr cb 6)) (bi (fxand cb 63))
                (meta (blk-meta (blk-at (rgatext-chunks d) ci bi))))
           (values ci bi (offset-of meta id 0 (len meta)))))))
 
@@ -314,17 +319,11 @@
   (def- nth-set-bit ((m i64) (i i64)) -> i64
     (if (fx<= i 0) (i64-ctz m) (nth-set-bit (fxand m (fx- m 1)) (fx- i 1))))
 
-  ;; Offset of the i-th live element of block b using hardware popcnt/ctz over the 36-bit mask.
+  ;; Offset of the i-th live element of block b using hardware ctz over the 56-bit positive fixnum mask.
   (def- vis-off ((b Blk) (i i64)) -> i64
-    (let ((dm (blk-dead b)) (n (len (blk-cps b))))
-      (if (fx= dm 0)
-        i
-        (let* ((live (fxxor (fx- (fxshl 1 n) 1) dm))
-               (lo (fxand live 4294967295))
-               (clo (i64-popcnt lo)))
-          (if (fx< i clo)
-            (nth-set-bit lo i)
-            (fx+ 32 (nth-set-bit (fxshr live 32) (fx- i clo))))))))
+    (let ((dm (blk-dead b)))
+      (if (fx= dm 0) i
+        (nth-set-bit (fxxor (fx- (fxshl 1 (len (blk-cps b))) 1) dm) i))))
 
   ;; Unboxed position (values ci bi off) of the i-th visible element.
   (def- vis-pos ((cs (vec Chunk)) (ci i64) (i i64)) -> (values i64 i64 i64)
@@ -437,7 +436,7 @@
   (def- index-meta-start ((meta i64-vec) (j3 i64) (lim i64) (ser i64) (w (map i64 i32-vec))) -> (map i64 i32-vec)
     (if (fx>= j3 lim) w
       (let* ((id (at meta j3)) (pk (page-key id)) (pg0 (get w pk))
-             ((pg !i32-vec) (if (null pg0) (i32-vec-make 16 -1) (copy-i32 pg0 (i32-vec-make 16 -1) 0))))
+             ((pg !i32-vec) (if (null pg0) (i32-vec-make 32 -1) (copy-i32 pg0 (i32-vec-make 32 -1) 0))))
         (index-meta-run meta (fx+ j3 3) lim ser w pk (put pg (page-slot id) ser)))))
 
   ;; Coalesces consecutive elements belonging to open page pk before committing one HAMT put.
@@ -450,9 +449,29 @@
           (index-meta-run meta (fx+ j3 3) lim ser w pk (put pg (page-slot id) ser))
           (index-meta-start meta j3 lim ser (put w pk pg))))))
 
-  ;; Builds full bpos serial -> (chunk << 6 | block) table of cs (n serials).
-  (def- build-bpos ((cs (vec Chunk)) (n i64)) -> i32-vec
-    (fill-bpos (i32-vec-make n 0) cs 0))
+  ;; Ensures paged bpos has at least need pages of 64-entry i32-vecs.
+  (def- bpos-ensure ((old (vec i32-vec)) (need i64)) -> (!vec i32-vec)
+    (let ((cur (len old)))
+      (bpos-copy-pages old (vec-make (if (fx> need cur) need cur) (i32-vec-make 0 0)) 0 cur need)))
+
+  ;; Copies existing bpos pages [0..cur) and allocates fresh 64-entry pages for [cur..need).
+  (def- bpos-copy-pages ((old (vec i32-vec)) (dst (!vec i32-vec)) (i i64) (cur i64) (need i64)) -> (!vec i32-vec)
+    (cond
+      ((fx< i cur) (bpos-copy-pages old (vec-set dst i (vec-ref old i)) (fx+ i 1) cur need))
+      ((fx< i need) (bpos-copy-pages old (vec-set dst i (i32-vec-make 64 0)) (fx+ i 1) cur need))
+      (t dst)))
+
+  ;; Splits flat i32-vec into 64-entry pages for full bpos rebuilds (chunk regrouping / init).
+  (def- bpos-from-flat ((flat i32-vec) (i i64) (np i64) (dst (!vec i32-vec))) -> (vec i32-vec)
+    (if (fx>= i np) dst
+      (let* ((lo (fxshl i 6)) (hi0 (fx+ lo 64)) (hi (if (fx> hi0 (len flat)) (len flat) hi0)))
+        (bpos-from-flat flat (fx+ i 1) np (vec-set dst i (copy-i32-slice (i32-vec-make 64 0) flat lo hi 0))))))
+
+  ;; Builds full paged bpos serial -> (chunk << 6 | block) table of cs (n serials).
+  (def- build-bpos ((cs (vec Chunk)) (n i64)) -> (vec i32-vec)
+    (let* ((flat (fill-bpos (i32-vec-make n 0) cs 0))
+           (np (fxshr (fx+ n 63) 6)))
+      (bpos-from-flat flat 0 np (vec-make np (i32-vec-make 0 0)))))
 
   ;; Writes packed positions of every block of chunks cs[ci..].
   (def- fill-bpos ((v !i32-vec) (cs (vec Chunk)) (ci i64)) -> !i32-vec
@@ -463,9 +482,17 @@
     (if (fx>= bi (len bs)) v
       (fill-chunk (put v (blk-serial (vec-ref bs bi)) (fxor (fxshl ci 6) bi)) bs ci (fx+ bi 1))))
 
-  ;; Updates bpos incrementally when only chunk ci's blocks changed (avoids scanning all chunks).
-  (def- patch-bpos ((old i32-vec) (bs (vec Blk)) (ci i64) (bi i64) (n i64)) -> i32-vec
-    (fill-chunk (copy-i32-slice (i32-vec-make n 0) old 0 (len old) 0) bs ci bi))
+  ;; Updates only the touched 64-entry pages of bpos for blocks bs[bi..] of chunk ci (O(chunk_blks) instead of O(total_blks)).
+  (def- patch-bpos-loop ((bp (!vec i32-vec)) (bs (vec Blk)) (ci i64) (bi i64)) -> (vec i32-vec)
+    (if (fx>= bi (len bs)) bp
+      (let* ((ser (blk-serial (vec-ref bs bi))) (pi (fxshr ser 6)) (sl (fxand ser 63))
+             (pg (vec-ref bp pi))
+             (npg (put (copy-i32-slice (i32-vec-make 64 0) pg 0 64 0) sl (fxor (fxshl ci 6) bi))))
+        (patch-bpos-loop (vec-set bp pi npg) bs ci (fx+ bi 1)))))
+
+  ;; Updates paged bpos incrementally when only chunk ci's blocks changed.
+  (def- patch-bpos ((old (vec i32-vec)) (bs (vec Blk)) (ci i64) (bi i64) (n i64)) -> (vec i32-vec)
+    (patch-bpos-loop (bpos-ensure old (fxshr (fx+ n 63) 6)) bs ci bi))
 
   ;; Replaces block bi of chunk ci with b and adjusts that chunk's visible count by dv.
   (def- put-blk ((cs (vec Chunk)) (ci i64) (bi i64) (b Blk) (dv i64)) -> (vec Chunk)
@@ -484,7 +511,7 @@
            (dm (blk-dead b))
            (dead (unpack-dead (unpack-dead (u8-vec-make nn 0) dm 0 off 0) (fxshr dm off) 0 (fx- n off) e2))
            (ser0 (blk-serial b))
-           (cut (cut-flat meta cps dead nn ser0 (len (rgatext-bpos d))))
+           (cut (cut-flat meta cps dead nn ser0 (rgatext-nbpos d)))
            (pieces (car cut)) (p0 (car pieces)) (sz0 (len (blk-cps p0)))
            (nbl (blks-range bs 0 bi (append pieces (blks-range bs (fx+ bi 1) (len bs) nil))))
            (w0 (if (fx< off sz0)
@@ -499,13 +526,13 @@
         (let* ((nv (apply vec nbl)) (nc (make-chunk nv (fx+ (chunk-vis c) k)))
                (ncs (vec-set cs ci nc))
                (nbp (patch-bpos (rgatext-bpos d) nv ci bi nser)))
-          (make-rgatext (rgatext-replica d) clk vc rl ncs nbp nw (rgatext-dels d) (rgatext-pending d)
-            (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d)))
+          (make-rgatext (rgatext-replica d) clk vc rl ncs nbp nser nw (rgatext-dels d) (rgatext-ndels d)
+            (rgatext-pending d) (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d)))
         (let* ((mid (regroup nbl nil 0 nil))
                (ncs (apply vec (chunks-range cs 0 ci (append mid (chunks-range cs (fx+ ci 1) (len cs) nil)))))
                (nbp (build-bpos ncs nser)))
-          (make-rgatext (rgatext-replica d) clk vc rl ncs nbp nw (rgatext-dels d) (rgatext-pending d)
-            (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d))))))
+          (make-rgatext (rgatext-replica d) clk vc rl ncs nbp nser nw (rgatext-dels d) (rgatext-ndels d)
+            (rgatext-pending d) (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d))))))
 
   ;; Inserts k new elements into an empty document and updates replica state in one struct allocation.
   (def- insert-empty ((d RgaText) (r i64) (s i64) (l i64) (o i64) (t0 str) (k i64)) -> RgaText
@@ -513,12 +540,13 @@
            (cps (fill-cps-run (i32-vec-make k 0) t0 0 0 k))
            (cut (cut-flat meta cps (u8-vec-make k 0) k 0 1))
            (ncs (apply vec (regroup (car cut) nil 0 nil)))
-           (nbp (build-bpos ncs (cdr cut)))
+           (nser (cdr cut))
+           (nbp (build-bpos ncs nser))
            (nw (index-blocks (car cut) (rgatext-where d)))
            (last-s (fx+ s (fx- k 1))) (last-l (fx+ l (fx- k 1)))
            (clk (let ((c0 (rgatext-clock d))) (if (fx> last-l c0) last-l c0))))
       (make-rgatext (rgatext-replica d) clk (put (rgatext-vc d) r last-s) (put (rgatext-rlam d) r last-l)
-        ncs nbp nw (rgatext-dels d) (rgatext-pending d) (rgatext-prep d)
+        ncs nbp nser nw (rgatext-dels d) (rgatext-ndels d) (rgatext-pending d) (rgatext-prep d)
         (rgatext-npend d) (rgatext-npins d) (fx+ (rgatext-nvis d) k) (fx+ (rgatext-nall d) k) (rgatext-lim d))))
 
   ;; Integrates a ready, validated insert at (ci, bi, off) or document start (ci < 0).
@@ -537,11 +565,11 @@
                        (nw (where-put-run (rgatext-where d) r s (fx+ s k) (blk-serial b)))
                        (clk (let ((c0 (rgatext-clock d))) (if (fx> last-l c0) last-l c0))))
                   (make-rgatext (rgatext-replica d) clk (put (rgatext-vc d) r last-s) (put (rgatext-rlam d) r last-l)
-                    ncs (rgatext-bpos d) nw (rgatext-dels d) (rgatext-pending d) (rgatext-prep d)
-                    (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d)))
+                    ncs (rgatext-bpos d) (rgatext-nbpos d) nw (rgatext-dels d) (rgatext-ndels d)
+                    (rgatext-pending d) (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis nall (rgatext-lim d)))
                 (split-insert d ci bi off r s l o t0 k nvis nall last-s last-l))))))))
 
-  ;; Integrates a ready, validated delete at target position (qci, qbi, qoff) with O(1) bitmask flip.
+  ;; Integrates a ready, validated delete at target position (qci, qbi, qoff) with O(1) bitmask flip and O(1) cons log.
   (def- integrate-del ((d RgaText) (r i64) (s i64) (l i64) (x i64) (qci i64) (qbi i64) (qoff i64)) -> RgaText
     (let* ((cs (rgatext-chunks d))
            (b (blk-at cs qci qbi))
@@ -554,7 +582,8 @@
            (nvis (if already (rgatext-nvis d) (fx- (rgatext-nvis d) 1)))
            (clk (let ((c0 (rgatext-clock d))) (if (fx> l c0) l c0))))
       (make-rgatext (rgatext-replica d) clk (put (rgatext-vc d) r s) (put (rgatext-rlam d) r l)
-        ncs (rgatext-bpos d) (rgatext-where d) (put (rgatext-dels d) (pid r s) (make-delrec x l))
+        ncs (rgatext-bpos d) (rgatext-nbpos d) (rgatext-where d)
+        (cons (make-delrec (pid r s) x l) (rgatext-dels d)) (fx+ (rgatext-ndels d) 1)
         (rgatext-pending d) (rgatext-prep d) (rgatext-npend d) (rgatext-npins d) nvis (rgatext-nall d) (rgatext-lim d))))
 
   ;; ---------------------------------------------------------------------------
@@ -627,8 +656,8 @@
          (res/Err "crdt: too many replicas with pending ops"))
         (t (let ((pr (rgatext-prep d)))
              (res/Ok (make-rgatext (rgatext-replica d) (rgatext-clock d) (rgatext-vc d) (rgatext-rlam d)
-                       (rgatext-chunks d) (rgatext-bpos d) (rgatext-where d) (rgatext-dels d)
-                       (put pend k op) (put pr r (fx+ (get-or pr r 0) 1))
+                       (rgatext-chunks d) (rgatext-bpos d) (rgatext-nbpos d) (rgatext-where d)
+                       (rgatext-dels d) (rgatext-ndels d) (put pend k op) (put pr r (fx+ (get-or pr r 0) 1))
                        (fx+ (rgatext-npend d) 1) (fx+ (rgatext-npins d) (if is-ins 1 0))
                        (rgatext-nvis d) (rgatext-nall d) (rgatext-lim d))))))))
 
@@ -655,8 +684,8 @@
         d
         (let* ((pr (rgatext-prep d)) (c (fx- (get-or pr r 0) 1)))
           (make-rgatext (rgatext-replica d) (rgatext-clock d) (rgatext-vc d) (rgatext-rlam d)
-            (rgatext-chunks d) (rgatext-bpos d) (rgatext-where d) (rgatext-dels d)
-            (del pend k) (if (fx<= c 0) (del pr r) (put pr r c))
+            (rgatext-chunks d) (rgatext-bpos d) (rgatext-nbpos d) (rgatext-where d)
+            (rgatext-dels d) (rgatext-ndels d) (del pend k) (if (fx<= c 0) (del pr r) (put pr r c))
             (fx- (rgatext-npend d) 1) (fx- (rgatext-npins d) (if (ins-p op) 1 0))
             (rgatext-nvis d) (rgatext-nall d) (rgatext-lim d))))))
 
@@ -668,7 +697,20 @@
         ((res/Err e) (res/Err e))
         ((res/Ok m) (if (car m) (drain (cdr m)) (res/Ok (cdr m)))))))
 
-  ;; One pass over the listed replicas: integrates each one's next pending op while ready.
+  ;; Coalesces consecutive ready pending single-char inserts of replica r starting at s+1 (same chain: origin = prev id,
+  ;; lamport = prev + 1) into one splice so out-of-order multi-char inserts pay 1 block/chunk/where copy instead of k.
+  (def- drain-ins-chain ((d RgaText) (r i64) (s i64) (l i64) (k i64) (sb !strbuf)) -> (values RgaText i64 str)
+    (let* ((nx (fx+ s 1)) (op (get (rgatext-pending d) (pid r nx))))
+      (if (null op)
+        (values d k (strbuf-to-str sb))
+        (match op
+          ((RgaIns _r _s l2 o2 t2)
+           (if (and (fx= o2 (pid r s)) (fx= l2 (fx+ l 1)))
+             (drain-ins-chain (unqueue d r nx) r nx l2 (fx+ k 1) (strbuf-push-str! sb t2))
+             (values d k (strbuf-to-str sb))))
+          ((RgaDel _r _s _l _x) (values d k (strbuf-to-str sb)))))))
+
+  ;; One pass over the listed replicas: integrates each one's next pending op while ready, coalescing insert chains.
   (def- drain-reps ((d RgaText) (rs (list i64)) (moved bool)) -> (res/Result (pair bool RgaText) str)
     (if (null rs)
       (res/Ok (cons moved d))
@@ -680,7 +722,13 @@
               ((fx= st 2) (drain-reps d (cdr rs) moved))
               ((fx= st 1) (res/Err (causality-err)))
               ((fx= st 0) (drain-reps (unqueue d r s) (cdr rs) moved))
-              (t (drain-reps (integrate (unqueue d r s) op 1 qci qbi qoff) rs t))))))))
+              (t (match op
+                   ((RgaIns _r _s l o t0)
+                    (bind ((d1 RgaText) (k i64) (txt str))
+                          (drain-ins-chain (unqueue d r s) r s l 1 (strbuf-push-str! (strbuf-new 16) t0))
+                      (drain-reps (integrate-ins d1 r s l o txt k qci qbi qoff) rs t)))
+                   ((RgaDel _r _s l x)
+                    (drain-reps (integrate-del (unqueue d r s) r s l x qci qbi qoff) rs t))))))))))
 
   ;; Error for an op whose stamp is not above its origin's or target's.
   (def- causality-err () -> str
@@ -770,13 +818,38 @@
           ((res/Err e) (res/Err e))
           ((res/Ok d2) (del-loop d2 (cdr xs) (cons op acc)))))))
 
+  ;; Deletes n visible code points starting at (ci, bi, off) directly without re-scanning where/bpos.
+  (def- del-direct ((d RgaText) (ci i64) (bi i64) (off i64) (n i64) (acc (list RgaOp))) -> (res/Result (pair RgaText (list RgaOp)) str)
+    (if (fx<= n 0)
+      (res/Ok (cons d (reverse acc)))
+      (let* ((cs (rgatext-chunks d))
+             (b (blk-at cs ci bi))
+             (cnt (len (blk-cps b))))
+        (cond
+          ((fx>= off cnt)
+           (bind ((nci i64) (nbi i64)) (next-blk cs ci bi)
+             (if (fx< nci 0) (res/Ok (cons d (reverse acc))) (del-direct d nci nbi 0 n acc))))
+          ((not (fx= (fxand (blk-dead b) (fxshl 1 off)) 0))
+           (del-direct d ci bi (fx+ off 1) n acc))
+          (t
+           (let* ((r (rgatext-replica d)) (s (fx+ (get-or (rgatext-vc d) r 0) 1))
+                  (l (fx+ (rgatext-clock d) 1)) (x (at (blk-meta b) (fx* off 3)))
+                  (op (RgaDel r s l x)) (e (op-check-span (rgatext-lim d) op 1)))
+             (if (not (null e))
+               (res/Err e)
+               (match (drain (integrate d op 1 ci bi off))
+                 ((res/Err e2) (res/Err e2))
+                 ((res/Ok d2) (del-direct d2 ci bi (fx+ off 1) (fx- n 1) (cons op acc)))))))))))
+
   ;; Deletes n visible code points from position pos as the local replica: (doc' . ops), one op per code point.
   (def rga-delete ((d RgaText) (pos i64) (n i64)) -> (res/Result (pair RgaText (list RgaOp)) str)
     (cond
       ((or (fx< pos 0) (fx< n 0) (fx> n (fx- (rgatext-nvis d) pos))) (res/Err "crdt: delete range out of range"))
       ((fx= n 0) (res/Ok (cons d nil)))
       (t (bind ((ci i64) (bi i64) (off i64)) (vis-pos (rgatext-chunks d) 0 pos)
-           (del-loop d (vis-ids (rgatext-chunks d) ci bi off n nil) nil)))))
+           (if (fx= (rgatext-npend d) 0)
+             (del-direct d ci bi off n nil)
+             (del-loop d (vis-ids (rgatext-chunks d) ci bi off n nil) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Queries, delta sync, and merge
@@ -879,12 +952,12 @@
       (let ((st (ins-blks (chunk-blks (vec-ref cs ci)) 0 vc mx run acc)))
         (ins-chunks cs (fx+ ci 1) vc mx (car st) (cdr st)))))
 
-  ;; Delete ops not covered by vc for the listed delete ids.
-  (def- del-ops ((ks (list i64)) (m (map i64 DelRec)) (vc cr/VClock) (acc (list RgaOp))) -> (list RgaOp)
-    (if (null ks)
+  ;; Delete ops not covered by vc from the delete log list.
+  (def- del-ops ((ds (list DelRec)) (vc cr/VClock) (acc (list RgaOp))) -> (list RgaOp)
+    (if (null ds)
       acc
-      (let* ((k (car ks)) (r (pid-r k)) (s (pid-s k)) (x (get m k)))
-        (del-ops (cdr ks) m vc (if (or (null x) (fx<= s (cr/vc-get vc r))) acc (cons (RgaDel r s (delrec-lamport x) (delrec-target x)) acc))))))
+      (let* ((x (car ds)) (k (delrec-id x)) (r (pid-r k)) (s (pid-s k)))
+        (del-ops (cdr ds) vc (if (fx<= s (cr/vc-get vc r)) acc (cons (RgaDel r s (delrec-lamport x) (delrec-target x)) acc))))))
 
   ;; Causal sort key of an op: (Lamport, replica, seq).
   (def- op-before ((a RgaOp) (b RgaOp)) -> bool
@@ -915,7 +988,7 @@
   ;; Every integrated op the clock vc does not cover, in causal (Lamport) order, with insert runs of at most
   ;; max-op-bytes text bytes.
   (def rga-diff-since-with ((d RgaText) (vc cr/VClock) (max-op-bytes i64)) -> (list RgaOp)
-    (sort-ops (del-ops (map-keys (rgatext-dels d)) (rgatext-dels d) vc
+    (sort-ops (del-ops (rgatext-dels d) vc
                        (ins-chunks (rgatext-chunks d) 0 vc max-op-bytes nil nil))))
 
   ;; rga-diff-since-with under d's own max-op-bytes.
@@ -943,6 +1016,10 @@
   ;; Invariant checking
   ;; ---------------------------------------------------------------------------
 
+  ;; Indexes the delete log list into a map for rga-check validation (cold diagnostic path).
+  (def- dels-to-map ((ds (list DelRec)) (m (map i64 DelRec))) -> (map i64 DelRec)
+    (if (null ds) m (let ((dr (car ds))) (dels-to-map (cdr ds) (put m (delrec-id dr) dr)))))
+
   ;; Checks block sizes and counts, serial/element indexes, totals, rlam consistency, tombstone/delete agreement,
   ;; key replica fields, RGA sibling/subtree order, pending op validity, and per-replica seq/stamp order.
   (def rga-check ((d RgaText)) -> (? str)
@@ -953,19 +1030,21 @@
         ((not (fx= nvis (rgatext-nvis d))) "visible total")
         ((not (fx= (where-count (rgatext-where d)) (rgatext-nall d))) "element index size")
         ((not (fx= (len (rgatext-rlam d)) (len (rgatext-vc d)))) "rlam size")
-        (t (let ((re (check-rlam d (map-keys (rgatext-vc d)))))
+        ((not (fx= (length (rgatext-dels d)) (rgatext-ndels d))) "delete count")
+        (t (let* ((dm (dels-to-map (rgatext-dels d) (map)))
+                  (re (check-rlam d dm (map-keys (rgatext-vc d)))))
              (if (not (null re)) re
-               (match (check-del-rlam d (map-keys (rgatext-dels d)) (map))
+               (match (check-del-rlam d dm (map-keys dm) (map))
                  ((res/Err de) de)
                  ((res/Ok targets)
                   (let ((ve (check-vc-total d (map-keys (rgatext-vc d)) 0
-                              (fx+ (rgatext-nall d) (len (rgatext-dels d))))))
+                              (fx+ (rgatext-nall d) (len dm)))))
                     (if (not (null ve)) ve
                       (let ((pe (check-pending d (map-keys (rgatext-pending d)) 0 0 (map))))
                         (if (not (null pe)) pe
                           (match (check-origin-chunks d (rgatext-chunks d) 0 targets (map) (list (cons 0 0)))
                             ((res/Err e) e)
-                            ((res/Ok seen) (check-replica-order d seen (map-keys (rgatext-vc d)))))))))))))))))
+                            ((res/Ok seen) (check-replica-order d dm seen (map-keys (rgatext-vc d)))))))))))))))))
 
   ;; Violation when sum_r vc[r] does not equal nall + len(dels) or any entry is non-positive, or nil.
   (def- check-vc-total ((d RgaText) (rs (list i64)) (acc i64) (want i64)) -> (? str)
@@ -978,33 +1057,33 @@
           (t (check-vc-total d (cdr rs) (fx+ acc s) want))))))
 
   ;; Violation when rlam[r] does not match the integrated Lamport stamp of seq vc[r] or exceeds clock, or nil.
-  (def- check-rlam ((d RgaText) (rs (list i64))) -> (? str)
+  (def- check-rlam ((d RgaText) (dm (map i64 DelRec)) (rs (list i64))) -> (? str)
     (if (null rs)
       nil
       (let* ((r (car rs)) (s (get-or (rgatext-vc d) r 0)) (rl (get (rgatext-rlam d) r)) (id (pid r s)))
         (cond
           ((or (fx<= s 0) (null rl)) "rlam missing")
           ((fx> rl (rgatext-clock d)) "rlam exceeds clock")
-          (t (let ((dr (get (rgatext-dels d) id)))
+          (t (let ((dr (get dm id)))
                (if (not (null dr))
-                 (if (fx= rl (delrec-lamport dr)) (check-rlam d (cdr rs)) "rlam mismatch")
+                 (if (fx= rl (delrec-lamport dr)) (check-rlam d dm (cdr rs)) "rlam mismatch")
                  (bind ((ci i64) (bi i64) (off i64)) (find-elem d id)
                    (cond
                      ((fx< ci 0) "vc tail missing")
                      ((not (fx= rl (key-l (at (blk-meta (blk-at (rgatext-chunks d) ci bi)) (fx+ (fx* off 3) 1))))) "rlam mismatch")
-                     (t (check-rlam d (cdr rs))))))))))))
+                     (t (check-rlam d dm (cdr rs))))))))))))
 
   ;; Validates integrated delete records (vc range, element collision, rlam bound) and collects targeted element ids.
-  (def- check-del-rlam ((d RgaText) (ks (list i64)) (targets (map i64 bool))) -> (res/Result (map i64 bool) str)
+  (def- check-del-rlam ((d RgaText) (dm (map i64 DelRec)) (ks (list i64)) (targets (map i64 bool))) -> (res/Result (map i64 bool) str)
     (if (null ks)
       (res/Ok targets)
-      (let* ((id (car ks)) (r (pid-r id)) (s (pid-s id)) (dr (get (rgatext-dels d) id)))
+      (let* ((id (car ks)) (r (pid-r id)) (s (pid-s id)) (dr (get dm id)))
         (cond
           ((null dr) (res/Err "delete index"))
           ((or (fx< s 1) (fx> s (get-or (rgatext-vc d) r 0))) (res/Err "delete seq exceeds vc"))
           ((fx>= (where-get (rgatext-where d) id) 0) (res/Err "delete id collides with element"))
           ((fx> (delrec-lamport dr) (get-or (rgatext-rlam d) r 0)) (res/Err "delete stamp exceeds rlam"))
-          (t (check-del-rlam d (cdr ks) (put targets (delrec-target dr) t)))))))
+          (t (check-del-rlam d dm (cdr ks) (put targets (delrec-target dr) t)))))))
 
   ;; True when every replica in ks has the same pending count in got and want.
   (def- prep-match? ((ks (list i64)) (got (map i64 i64)) (want (map i64 i64))) -> bool
@@ -1058,7 +1137,7 @@
           ((not (fx= (len meta) (fx* n 3))) (values "block id table size" 0 0))
           ((or (fx< dm 0) (not (fx= (fxshr dm n) 0))) (values "block dead mask" 0 0))
           ((not (fx= (blk-vis b) (fx- n (i64-popcnt dm)))) (values "block visible count" 0 0))
-          ((not (fx= (at (rgatext-bpos d) (blk-serial b)) (fxor (fxshl ci 6) i))) (values "block serial table" 0 0))
+          ((not (fx= (bpos-get (rgatext-bpos d) (blk-serial b)) (fxor (fxshl ci 6) i))) (values "block serial table" 0 0))
           (t (let ((ee (check-blk-elems meta cps 0 n (blk-serial b) (rgatext-where d))))
                (if (not (null ee)) (values ee 0 0) (check-blocks d bs ci (fx+ i 1) (fx+ na n) (fx+ nv (blk-vis b))))))))))
 
@@ -1123,30 +1202,30 @@
                       (cons (cons id 0) (cons (cons o k) (cdr st))))))))))))
 
   ;; Verifies that each replica's integrated ops cover seqs 1..vc[r] without overlap and with strictly increasing stamps.
-  (def- check-replica-order ((d RgaText) (seen (map i64 i64)) (rs (list i64))) -> (? str)
+  (def- check-replica-order ((d RgaText) (dm (map i64 DelRec)) (seen (map i64 i64)) (rs (list i64))) -> (? str)
     (if (null rs)
       nil
       (let* ((r (car rs)) (last (get-or (rgatext-vc d) r 0))
-             (e (check-replica-seqs d seen r 1 last 0)))
-        (if (not (null e)) e (check-replica-order d seen (cdr rs))))))
+             (e (check-replica-seqs d dm seen r 1 last 0)))
+        (if (not (null e)) e (check-replica-order d dm seen (cdr rs))))))
 
   ;; Walks seqs s..last of replica r checking disjoint element/delete coverage, delete causality and strict stamp growth.
-  (def- check-replica-seqs ((d RgaText) (seen (map i64 i64)) (r i64) (s i64) (last i64) (prev i64)) -> (? str)
+  (def- check-replica-seqs ((d RgaText) (dm (map i64 DelRec)) (seen (map i64 i64)) (r i64) (s i64) (last i64) (prev i64)) -> (? str)
     (if (fx> s last)
       (if (fx= prev (get-or (rgatext-rlam d) r 0)) nil "rlam mismatch")
-      (let* ((id (pid r s)) (el (get seen id)) (dr (get (rgatext-dels d) id)))
+      (let* ((id (pid r s)) (el (get seen id)) (dr (get dm id)))
         (cond
           ((and (not (null el)) (not (null dr))) "delete id collides with element")
           ((and (null el) (null dr)) "vc seq missing")
           ((not (null el))
            (if (fx<= el prev) "replica stamp not strictly increasing"
-             (check-replica-seqs d seen r (fx+ s 1) last el)))
+             (check-replica-seqs d dm seen r (fx+ s 1) last el)))
           (t (let ((dl (delrec-lamport dr)) (tl (get seen (delrec-target dr))))
                (cond
                  ((null tl) "delete target missing")
                  ((fx<= dl tl) "delete stamp not above target")
                  ((fx<= dl prev) "replica stamp not strictly increasing")
-                 (t (check-replica-seqs d seen r (fx+ s 1) last dl)))))))))
+                 (t (check-replica-seqs d dm seen r (fx+ s 1) last dl)))))))))
 
   ;; Replaces block 0 of chunk 0 and shifts block, chunk and document visible counts by dvis (selftest helper).
   (def- st-with-blk0 ((d RgaText) (b Blk) (dvis i64)) -> RgaText
@@ -1209,8 +1288,8 @@
   ;; Injects one forged pending op with consistent prep, npend and npins counts (selftest helper).
   (def- st-with-pend ((d RgaText) (r i64) (s i64) (op RgaOp)) -> RgaText
     (make-rgatext (rgatext-replica d) (rgatext-clock d) (rgatext-vc d) (rgatext-rlam d)
-      (rgatext-chunks d) (rgatext-bpos d) (rgatext-where d) (rgatext-dels d)
-      (put (rgatext-pending d) (pid r s) op) (put (rgatext-prep d) r 1) 1 1
+      (rgatext-chunks d) (rgatext-bpos d) (rgatext-nbpos d) (rgatext-where d)
+      (rgatext-dels d) (rgatext-ndels d) (put (rgatext-pending d) (pid r s) op) (put (rgatext-prep d) r 1) 1 1
       (rgatext-nvis d) (rgatext-nall d) (rgatext-lim d)))
 
   ;; Runs internal rga-check forged-state checks without exposing struct constructors; returns nil on pass or the first error.

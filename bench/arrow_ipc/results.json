@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "suite": "arrow_ipc",
+  "timing_method": "interleaved rounds (3 rounds x 5 iterations, pinned)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "80-87",
+  "rounds": 3,
+  "iterations": 5,
+  "rows": 3000000,
+  "baselines": {
+    "alien": "-O2",
+    "pyarrow": "21.0.0"
+  },
+  "cases": [
+    {
+      "case": "read file (plain)",
+      "alien_ms": 21.6,
+      "pyarrow_ms": 0.33,
+      "alien_over_pyarrow": "65.45x",
+      "alien_cpu_ms": 26.0,
+      "pyarrow_cpu_ms": 3.0,
+      "alien_rss_mib": 100.2,
+      "pyarrow_rss_mib": 57.8
+    },
+    {
+      "case": "read file via OSFile (plain)",
+      "alien_ms": 21.1,
+      "pyarrow_ms": 21.06,
+      "alien_over_pyarrow": "1.00x",
+      "alien_cpu_ms": 26.0,
+      "pyarrow_cpu_ms": 177.0,
+      "alien_rss_mib": 100.2,
+      "pyarrow_rss_mib": 287.4
+    },
+    {
+      "case": "read in-memory bytes (plain)",
+      "alien_ms": 2.4,
+      "pyarrow_ms": 0.06,
+      "alien_over_pyarrow": "40.00x",
+      "alien_cpu_ms": 2.0,
+      "pyarrow_cpu_ms": 1.0,
+      "alien_rss_mib": 100.5,
+      "pyarrow_rss_mib": 156.3
+    },
+    {
+      "case": "read in-memory bytes + full validation (plain)",
+      "alien_ms": 2.4,
+      "pyarrow_ms": 20.08,
+      "alien_over_pyarrow": "0.12x",
+      "alien_cpu_ms": 2.0,
+      "pyarrow_cpu_ms": 68.0,
+      "alien_rss_mib": 100.5,
+      "pyarrow_rss_mib": 157.7
+    },
+    {
+      "case": "read file (LZ4_FRAME)",
+      "alien_ms": 94.4,
+      "pyarrow_ms": 42.55,
+      "alien_over_pyarrow": "2.22x",
+      "alien_cpu_ms": 264.0,
+      "pyarrow_cpu_ms": 287.0,
+      "alien_rss_mib": 536.5,
+      "pyarrow_rss_mib": 637.8
+    },
+    {
+      "case": "read in-memory bytes (LZ4_FRAME)",
+      "alien_ms": 34.0,
+      "pyarrow_ms": 37.22,
+      "alien_over_pyarrow": "0.91x",
+      "alien_cpu_ms": 184.0,
+      "pyarrow_cpu_ms": 218.0,
+      "alien_rss_mib": 447.4,
+      "pyarrow_rss_mib": 638.8
+    },
+    {
+      "case": "read file (ZSTD)",
+      "alien_ms": 114.2,
+      "pyarrow_ms": 53.66,
+      "alien_over_pyarrow": "2.13x",
+      "alien_cpu_ms": 478.0,
+      "pyarrow_cpu_ms": 344.0,
+      "alien_rss_mib": 496.7,
+      "pyarrow_rss_mib": 624.2
+    },
+    {
+      "case": "read in-memory bytes (ZSTD)",
+      "alien_ms": 68.7,
+      "pyarrow_ms": 47.72,
+      "alien_over_pyarrow": "1.44x",
+      "alien_cpu_ms": 432.0,
+      "pyarrow_cpu_ms": 257.0,
+      "alien_rss_mib": 419.7,
+      "pyarrow_rss_mib": 627.1
+    },
+    {
+      "case": "write in-memory (plain)",
+      "alien_ms": 9.4,
+      "pyarrow_ms": 71.87,
+      "alien_over_pyarrow": "0.13x",
+      "alien_cpu_ms": 16.0,
+      "pyarrow_cpu_ms": 238.0,
+      "alien_rss_mib": 199.6,
+      "pyarrow_rss_mib": 408.1
+    },
+    {
+      "case": "write in-memory (LZ4_FRAME)",
+      "alien_ms": 58.8,
+      "pyarrow_ms": 168.05,
+      "alien_over_pyarrow": "0.35x",
+      "alien_cpu_ms": 314.0,
+      "pyarrow_cpu_ms": 386.0,
+      "alien_rss_mib": 427.5,
+      "pyarrow_rss_mib": 866.0
+    }
+  ]
+}
