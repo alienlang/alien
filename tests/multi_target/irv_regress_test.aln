@@ -75,6 +75,11 @@
 ;;;      3-arg boxed FMA (`rt_b_f64_fma`, `rt_b_f32_fma`), and returning pseudo-trap `rt_err_i64_msg` under --strict-unpriv:
 ;;;      arbitrary integer/TC/retaddr/uninit pointers, OOB `rt_f16_widen_v` half selectors, and `rt_err_i64_msg` fail closed,
 ;;;      while valid stack-scratch calls and compiled -O1/-O2 vectorized FMA programs pass with zero false rejects.
+;;;  14. Catch-return + multi-value + closure + with-arena lowering & verification (x86-64 and AArch64):
+;;;      x86-64 `h.catch.enter` uses `r10`/`r11` (never polluting MV `rcx`/`rdx`) and scrubs TC/dead regs on catch enter,
+;;;      exit and handler entry while preserving `%r10` liveness at `rt_call_clo`; `xav-amir-cfi-slot-elig-p` accepts
+;;;      `'nfx-nil` spilled closures (5th+ MV return slots); AArch64 `csp-v1` binds `h.mv.call` defs and recognizes the
+;;;      exact 13-instruction `h.catch-ret` `rt_arena_unwind_to` save/restore bracket in `[A-CSP]`.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -777,7 +782,36 @@
                "(def- sf32 ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n"
                "(def main () -> i64\n"
                "  (fx+ (int (sf64 2.0 3.0 4.0)) (fx+ (int (sf32 2.0 3.0 4.0))\n"
-               "       (fx+ (int (via3 f64-fma 2.0 3.0 4.0)) (int (via3 f32-fma 2.0 3.0 4.0))))))\n"))))
+               "       (fx+ (int (via3 f64-fma 2.0 3.0 4.0)) (int (via3 f32-fma 2.0 3.0 4.0))))))\n"))
+    (cons "catch-return (0..4 values) into tailcall.clo (x64 TC scrub + r10 liveness)"
+          (cat "(def- opq1 (x) (if (fx= x -999999) nil x))\n"
+               "(def- opq2 (x) (if (fx= x -999999) (return-val (values 1 2)) (values x (fx+ x 1))))\n"
+               "(def- opq3 (x) (if (fx= x -999999) (return-val (values 1 2 3)) (values x (fx+ x 1) (fx+ x 2))))\n"
+               "(def- opq4 (x) (if (fx= x -999999) (return-val (values 1 2 3 4)) (values x (fx+ x 1) (fx+ x 2) (fx+ x 3))))\n"
+               "(def- ctc0 (f x) (let ((_y (catch-return (opq1 x)))) (f)))\n"
+               "(def- ctc1 (f x) (let ((y (catch-return (opq1 x)))) (f y)))\n"
+               "(def- ctc2 (f x) (mv-let (a b) (catch-return (opq2 x)) (f (fx+ a b))))\n"
+               "(def- ctc3 (f x) (mv-let (a b c) (catch-return (opq3 x)) (f (fx+ a (fx+ b c)))))\n"
+               "(def- ctc4 (f x) (mv-let (a b c d) (catch-return (opq4 x)) (f (fx+ a (fx+ b (fx+ c d))))))\n"
+               "(def main () (list (ctc0 (lambda () 9) 1) (ctc1 (lambda (z) (fx+ z 1)) 41)\n"
+               "  (ctc2 (lambda (z) (fx+ z 1)) 10) (ctc3 (lambda (z) (fx+ z 1)) 10) (ctc4 (lambda (z) (fx+ z 1)) 10)))\n"))
+    (cons "mv catch-return (5 & 8 values) with-arena + spilled closure (x64 nfx-nil + a64 arena-uw CSP)"
+          (cat "(def- mkg ((n i64) acc) (if (fx<= n 0) acc (mkg (fx- n 1) (cons n acc))))\n"
+               "(def- dra5 (x) (with-arena (with-arena (let ((a (cons x 1)) (b (vec x 2)) (c (cat \"s\" (str x)))\n"
+               "  (d (cons (vec x 4) nil)) (e (lambda (k) (fx+ k x)))) (return-val (values a b c d e))))))\n"
+               "(def- dra8 (x) (with-arena (let ((a (cons x 1)) (b (cons x 2)) (c (cons x 3)) (d (cons x 4))\n"
+               "  (e (cons x 5)) (f (cons x 6)) (g (cons x 7)) (h (lambda (k) (fx+ k x))))\n"
+               "  (return-val (values a b c d e f g h)))))\n"
+               "(def- cmv5 ((n i64)) (mv-let (a b c d e) (catch-return (dra5 n))\n"
+               "  (let ((_g (mkg 40 nil))) (list (car a) (vec-ref b 0) c (vec-ref (car d) 0) (e 100)))))\n"
+               "(def- cmv8 ((n i64)) (mv-let (a b c d e f g h) (catch-return (dra8 n))\n"
+               "  (let ((_g (mkg 40 nil))) (list (car a) (cdr d) (cdr g) (h 50)))))\n"
+               "(def main () (list (cmv5 7) (cmv8 10)))\n"))
+    (cons "non-symbol h.mv.call inside catch-return with GC-spilled lanes (a64 csp-v1 h.mv.call)"
+          (cat "(def- mkg ((n i64) acc) (if (fx<= n 0) acc (mkg (fx- n 1) (cons n acc))))\n"
+               "(def- gmc (k) (lambda (x) (values (fx+ x k) (fx* x k) (fx- x k) (fx+ x 10) (fx+ x 20) (fx+ x 30))))\n"
+               "(def- cmvc (k x) (catch-return ((gmc k) x)))\n"
+               "(def main () (mv-let (a b c d e f) (cmvc 3 10) (let ((_g (mkg 20 nil))) (list a b c d e f))))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
