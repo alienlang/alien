@@ -3166,7 +3166,9 @@ pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, 
     } else {
         xa_air_opt_loop_mark_fh(xa_air_opt_loop_wf_force(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh)
     };
-    let cb3 = xa_air_opt_loop_tag_bce_fh(xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn_, fx, rids, bmap, cl[3]), fh, None);
+    let cb3b = xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn_, fx, rids, bmap, cl[3]);
+    let cb3c = xa_air_opt_loop_fold_cks_sar(cb3b, fh, bmap.get(nth(1, iv[6])), cks, cl[2], fx);
+    let cb3 = xa_air_opt_loop_tag_bce_fh(cb3c, fh, None);
     let dps = xa_air_opt_loop_param_vars(dk[1], None);
     let sp = xa_air_opt_loop_split(reverse(ms[0]), cr[2], None);
     let tn = xa_air_opt_loop_fresh_blk(dk[0], "_t", 0, fx[1], cl[3]);
