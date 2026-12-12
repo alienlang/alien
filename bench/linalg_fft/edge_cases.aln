@@ -34,13 +34,18 @@
     (and (same-bits (fft/complexmatrix-re a) (fft/complexmatrix-re b))
          (same-bits (fft/complexmatrix-im a) (fft/complexmatrix-im b)))))
 
-;; Tests nonuniform widths in worker-local GEMM column bands against the sequential reduction.
-(def- gemm-parity () -> bool
-  (let* ((a (unwrap (la/mat-new 385 387 (fixture 385 387 35 0.0))))
-         (b (unwrap (la/mat-new 387 389 (fixture 387 389 36 0.0))))
+;; Tests nonuniform widths in both fast-path and L2-blocked worker-local GEMM strips against sequential reduction.
+(def- gemm-parity-shape ((m i64) (k i64) (n i64) (seed i64)) -> bool
+  (let* ((a (unwrap (la/mat-new m k (fixture m k seed 0.0))))
+         (b (unwrap (la/mat-new k n (fixture k n (fx+ seed 1) 0.0))))
          (s (unwrap (la/mat-mul a b)))
          (p (unwrap (la/mat-mul-par a b))))
     (same-bits (la/matrix-data s) (la/matrix-data p))))
+
+;; Verifies IEEE bit-exact sequential vs parallel GEMM across unblocked and L2-blocked odd shapes.
+(def- gemm-parity () -> bool
+  (and (gemm-parity-shape 129 131 133 35)
+       (gemm-parity-shape 385 387 389 39)))
 
 ;; Tests that QR's power-of-two scaling survives a panel boundary for both extreme scales.
 (def- qr-reconstruction ((a la/Matrix) (scale f64)) -> bool
