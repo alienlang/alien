@@ -3015,7 +3015,7 @@ function xaFsX64PeepMul10(xs: unknown, acc: unknown): unknown {
                                                               ? (
                                                                 pairp(i7)
                                                                   ? (
-                                                                    ((head(i7) === 5n) || (head(i7) === 6n) || (head(i7) === 76n))
+                                                                    (head(i7) === 76n)
                                                                       ? (
                                                                         (al_equal(nth(1n, i7), "e") ||
                                                                           al_equal(nth(1n, i7), "ne") ||
@@ -5549,6 +5549,7 @@ function xaFsHlPreDefs(iv: unknown, i: unknown, n: unknown, m: unknown): unknown
     const k = (
       (al_equal(op, "l.add") &&
         pairp(dsts) &&
+        al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
         pairp(args) &&
         pairp(tail(args)) &&
         al_equal(nth(1n, args), [sym("imm-i"), 0n]) &&
@@ -5581,22 +5582,25 @@ function xaFsHlPickBest(ks: unknown, cntM: unknown, taken: unknown, bestK: unkno
   }
 }
 
-/** Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present. */
+/**
+ * Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+ * Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+ */
 // local
-function xaFsHlPickN(ks: unknown, cntM: unknown, preM: unknown, valtbl: unknown, rem: unknown, id: unknown, km: unknown, insAcc: unknown): unknown {
+function xaFsHlPickN(ks: unknown, cntM: unknown, preM: unknown, valtbl: unknown, rem: unknown, id: unknown, km: unknown, pkm: unknown, insAcc: unknown): unknown {
   if ((rem <= 0n)) {
-    return [km, reverse(insAcc), id];
+    return [km, pkm, reverse(insAcc), id];
   } else {
     const bk = xaFsHlPickBest(ks, cntM, km, null, 0n);
     if ((bk === null)) {
-      return [km, reverse(insAcc), id];
+      return [km, pkm, reverse(insAcc), id];
     } else if (preM.has(bk)) {
-      return xaFsHlPickN(ks, cntM, preM, valtbl, al_wrap((rem - 1n)), id, mapPut(km, bk, (preM.get(bk) ?? null)), insAcc);
+      return xaFsHlPickN(ks, cntM, preM, valtbl, al_wrap((rem - 1n)), id, mapPut(km, bk, (preM.get(bk) ?? null)), pkm, insAcc);
     } else {
       const fr = xaAirOptFreshVar("_fshk_", id, valtbl);
       const vn = head(fr);
       const mi = xaAirMkInst([[vn, "i64"]], "l.add", [[sym("imm-i"), bk], [sym("imm-i"), 0n]], null, null, null);
-      return xaFsHlPickN(ks, cntM, preM, valtbl, al_wrap((rem - 1n)), tail(fr), mapPut(km, bk, vn), cons(mi, insAcc));
+      return xaFsHlPickN(ks, cntM, preM, valtbl, al_wrap((rem - 1n)), tail(fr), mapPut(km, bk, vn), mapPut(pkm, bk, vn), cons(mi, insAcc));
     }
   }
 }
@@ -5683,33 +5687,39 @@ function xaFsHlLoops(hdrs: unknown, hm: unknown, predsM: unknown, rn: unknown, r
       return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, isX64, chg);
     } else {
       const cr = xaFsHlCountBlks(bids, bm, isX64, new Map(), null);
-      const e0 = (bm.get(0n) ?? null);
-      const pm0 = xaFsHlPreDefs(e0, 0n, al_len(e0), new Map());
       const preM = (
-        (numberp(pre) && (!(pre === 0n)))
-          ? (() => {
-            const pv0 = (bm.get(pre) ?? null);
-            return xaFsHlPreDefs(pv0, 0n, al_len(pv0), pm0);
+        al_eq(pre, sym("entry"))
+          ? new Map()
+          : (() => {
+            const e0 = (bm.get(0n) ?? null);
+            const pm0 = xaFsHlPreDefs(e0, 0n, al_len(e0), new Map());
+            if ((numberp(pre) && (!(pre === 0n)))) {
+              const pv0 = (bm.get(pre) ?? null);
+              return xaFsHlPreDefs(pv0, 0n, al_len(pv0), pm0);
+            } else {
+              return pm0;
+            }
           })()
-          : pm0
       );
-      const pr = xaFsHlPickN(tail(cr), head(cr), preM, valtbl, 4n, id, new Map(), null);
+      const pr = xaFsHlPickN(tail(cr), head(cr), preM, valtbl, 4n, id, new Map(), new Map(), null);
       const km = nth(0n, pr);
-      const pins = nth(1n, pr);
+      const pkm = nth(1n, pr);
+      const pins = nth(2n, pr);
+      const nid = nth(3n, pr);
       if ((al_len(km) === 0n)) {
-        return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, nth(2n, pr), isX64, chg);
+        return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, nid, isX64, chg);
       } else {
         const bm1 = xaFsHlRwBlks(bids, bm, isX64, km);
         if ((pins === null)) {
-          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm1, entryIns, nth(2n, pr), isX64, true);
+          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm1, entryIns, nid, isX64, true);
         } else if (al_eq(pre, sym("entry"))) {
-          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm1, xaAppendFast(entryIns, pins), nth(2n, pr), isX64, true);
+          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm1, xaAppendFast(entryIns, pins), nid, isX64, true);
         } else {
           const pv = (bm1.get(pre) ?? null);
-          const pvRw = xaFsHlRwInsts(pv, 0n, al_len(pv), isX64, km, null, null);
+          const pvRw = xaFsHlRwInsts(pv, 0n, al_len(pv), isX64, pkm, null, null);
           const pv2 = ((pvRw === null) ? pv : pvRw);
           const npv = xaFsHlVecPrepend(pins, pv2, 0n, al_len(pv2), null);
-          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, mapPut(bm1, pre, npv), entryIns, nth(2n, pr), isX64, true);
+          return xaFsHlLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, mapPut(bm1, pre, npv), entryIns, nid, isX64, true);
         }
       }
     }
@@ -5738,11 +5748,13 @@ function xaFsHlLca(a: unknown, b: unknown, idom: unknown, rn: unknown): unknown 
   }
 }
 
-/** Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`. */
+/** Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`. */
 // local
 function xaFsHlScanConstBlks(bm: unknown, b: unknown, nb: unknown, isX64: unknown, idom: unknown, rn: unknown, lcaM: unknown, cntM: unknown, ks: unknown): unknown {
   if ((b >= nb)) {
     return [lcaM, cntM, ks];
+  } else if ((!rn.has(b))) {
+    return xaFsHlScanConstBlks(bm, al_wrap((b + 1n)), nb, isX64, idom, rn, lcaM, cntM, ks);
   } else {
     const iv = (bm.get(b) ?? null);
     const cm = head(xaFsHlCountInsts(iv, 0n, al_len(iv), isX64, new Map(), null));
@@ -5800,6 +5812,7 @@ function xaFsHlDropDups(iv: unknown, i: unknown, n: unknown, km: unknown, acc: u
     const k = (
       (al_equal(op, "l.add") &&
         pairp(dsts) &&
+        al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
         pairp(args) &&
         pairp(tail(args)) &&
         al_equal(nth(1n, args), [sym("imm-i"), 0n]) &&
