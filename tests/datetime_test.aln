@@ -268,8 +268,27 @@
                 ((not (equal s-oob "KEEP")) "epoch-secs-append-rfc3339! mutated out on invalid offset")
                 (t "")))))))))
 
+;; Exercises 61-bit wraparound bounds guards on span parsers and nanos helper.
+(def- span-wrap-cases () -> str
+  (let* ((mx 1152921504606846975)
+         (end-wrap (fx- 20 (fx+ mx 1)))
+         (nan-wrap (fx- 3 (fx+ mx 1)))
+         (s "2024-02-29T23:59:59Z")
+         (r1 (dt/datetime-parse-span s mx end-wrap))
+         (p1 (bind (_e _d pd) (dt/datetime-parse-span-packed s mx end-wrap) pd))
+         (p2 (bind (_e _d pd) (dt/datetime-parse-span-packed-m s mx end-wrap) pd))
+         (n1 (dt/datetime-read-nanos-span "123" mx nan-wrap))
+         (n2 (dt/datetime-read-nanos-span "123" -1 2))
+         (n3 (dt/datetime-read-nanos-span "123" 2 1)))
+    (cond
+      ((not (err? r1)) "datetime-parse-span accepted 61-bit wrapped bounds")
+      ((not (fx= p1 -1)) "datetime-parse-span-packed accepted 61-bit wrapped bounds")
+      ((not (fx= p2 -1)) "datetime-parse-span-packed-m accepted 61-bit wrapped bounds")
+      ((not (and (fx= n1 -1) (fx= n2 -1) (fx= n3 -1))) "datetime-read-nanos-span accepted invalid/wrapped bounds")
+      (t ""))))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
-                  (span-append-cases) (packed-api-cases))))
+                  (span-append-cases) (packed-api-cases) (span-wrap-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))
