@@ -618,6 +618,14 @@
           (check-err (md/md-parse-opts "> <https://a.com>\n" o1) "max depth exceeded" "md-parse autolink depth cap")
           (check-err (md/md-to-html-opts "> <https://a.com>\n" o1) "max depth exceeded" "md-to-html autolink depth cap")
           (check-err (md/md-parse-opts "> [r]\n\n[r]: https://a.com\n" o1) "max depth exceeded" "md-parse reflink depth cap")
+          (check-html "snake_case !io **bold `c`** [`f`](docs/f.md) **[G](https://a.com)** [x](javascript:y)\n"
+            "<p>snake_case !io <strong>bold <code>c</code></strong> <a href=\"docs/f.md\"><code>f</code></a> <strong><a href=\"https://a.com\">G</a></strong> <a href=\"\">x</a></p>\n"
+            "flat inline fast path links/code/snake_case/XSS parity")
+          (check-html "<http://a.com[x>y](https://b.com)\n"
+            "<p><a href=\"http://a.com[x\">http://a.com[x</a>y](https://b.com)</p>\n"
+            "autolink before bracket takes precedence over flat link")
+          (check-err (md/md-to-html-opts "**[G](https://a.com)**\n" o1) "max depth exceeded"
+            "nested strong+link enforces max-depth")
           (check-err (md/md-parse-opts "> *x* <https://a.com>\n" o1) "max depth exceeded" "md-parse delim+autolink depth cap")
           (check (r/ok-p (md/md-parse-opts "<https://a.com>\n" o1)) "md-parse top-level autolink within depth 1"))))))
 

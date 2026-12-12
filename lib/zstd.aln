@@ -31,7 +31,7 @@
     (let ((end (len s)))
       (bind ((tree h/Huff) (p i64)) (h/read-huff s 8 end)
         (if (fx< p 0) (res/Err "zstd: invalid dictionary Huffman tree")
-          (bind ((of f/Fse) (q i64)) (f/read-fse s p end 32 8)
+          (bind ((of f/Fse) (q i64)) (f/read-coded-fse s p end 32 8 1)
             (if (fx< q 0) (res/Err "zstd: invalid dictionary offset table")
               (bind ((ml f/Fse) (r i64)) (f/read-coded-fse s q end 53 9 2)
                 (if (fx< r 0) (res/Err "zstd: invalid dictionary match-length table")
