@@ -2087,7 +2087,20 @@ inline std::string al_string_downcase(std::string s) {
     } else if (!(al_equal(fam, al_nth(int64_t{0}, mi)))) {
       return al_sym("bad");
     } else {
-      const auto e1 = al_if(al_equal(elem, al_nth(int64_t{1}, mi)), [&]() { return elem; }, [&]() { return nullptr; });
+      const auto e1 = [&]() -> AlVal {
+        if (al_equal(elem, al_nth(int64_t{1}, mi))) {
+          return elem;
+        } else if ((!al_is_null(elem)) &&
+          (!(al_is_null(al_nth(int64_t{1}, mi)))) &&
+          (al_truthy(xa_gtyp_subst_strict_p(subst)) ||
+            al_truthy(xa_gtyp_any_typed_pid_p(al_list(elem, al_nth(int64_t{1}, mi)), subst)) ||
+            al_truthy(xa_gtyp_type_has_eff_p(al_list(elem, al_nth(int64_t{1}, mi)))) ||
+            al_truthy(xa_gtyp_any_neg_p(al_list(elem, al_nth(int64_t{1}, mi)), subst)))) {
+          return xa_gtyp_mk_or(xa_gtyp_resolve_list(al_list(elem, al_nth(int64_t{1}, mi)), subst, nullptr));
+        } else {
+          return nullptr;
+        }
+      }();
       return xa_vlu_or_vec_info(al_tail(ms), subst, fam, e1);
     }
   }
@@ -2131,7 +2144,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto ls = xa_nth_safe(int64_t{2}, t0);
     return al_list(
       "vec",
-      nullptr,
+      al_if(al_is_pair(ls), [&]() { return xa_vlu_tuple_elem(ls, subst); }, [&]() { return nullptr; }),
       al_if(al_is_pair(ls), [&]() { return xa_list_len(ls); }, [&]() { return nullptr; }),
       nullptr
     );
@@ -2147,12 +2160,23 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Common element type of a tuple when all slots agree nominally, else `nil`.
+/// Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+/// under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 [[nodiscard]] AlVal xa_vlu_tuple_elem(auto es, auto subst) {
   if (al_is_null(es)) {
     return nullptr;
   } else {
-    return xa_vlu_tuple_elem_loop(al_tail(es), xa_gtyp_deref(al_head(es), subst), subst);
+    const auto same = xa_vlu_tuple_elem_loop(al_tail(es), xa_gtyp_deref(al_head(es), subst), subst);
+    if (!al_is_null(same)) {
+      return same;
+    } else if (al_truthy(xa_gtyp_subst_strict_p(subst)) ||
+      al_truthy(xa_gtyp_any_typed_pid_p(es, subst)) ||
+      al_truthy(xa_gtyp_type_has_eff_p(es)) ||
+      al_truthy(xa_gtyp_any_neg_p(es, subst))) {
+      return xa_gtyp_mk_or(xa_gtyp_resolve_list(es, subst, nullptr));
+    } else {
+      return nullptr;
+    }
   }
 }
 

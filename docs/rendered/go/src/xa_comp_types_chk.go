@@ -667,13 +667,7 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 		case 11:
 			return xaGtypContAt11(val, fr, rem, state, dyn)
 		case 12:
-			return xaGtypCont(
-				alVecRef(fr, 1),
-				alVecRef(fr, 2),
-				rem,
-				state,
-				xaGtypChkAnyArgs(alVecRef(fr, 3), []any{val}, state, dyn),
-			)
+			return xaGtypContAt12(val, fr, rem, state, dyn)
 		case 13:
 			ndone := alCons(xaGtypPrimaryType(val, alHead(dyn)), alVecRef(fr, 1))
 			todo := alVecRef(fr, 2)

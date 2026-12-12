@@ -386,7 +386,7 @@ func xaGtypContAt(_ val: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: 
         case 11:
             return xaGtypContAt11(val, fr, rem, state, dyn)
         case 12:
-            return xaGtypCont(fr[1], fr[2], rem, state, xaGtypChkAnyArgs(fr[3], [val], state, dyn))
+            return xaGtypContAt12(val, fr, rem, state, dyn)
         case 13:
             let ndone = (xaGtypPrimaryType(val, dyn.0), fr[1])
             let todo = fr[2]

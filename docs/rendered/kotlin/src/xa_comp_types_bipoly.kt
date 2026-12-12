@@ -289,6 +289,9 @@ private fun xaGtypEvalBiPolyCxr(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                 (pairp(base) && base.first == "g" && nth(1L, base) == "list" && xaListLen(nth(2L, base)) == 1L) -> {
                     return Pair(xaGtypOptRes(nth(0L, nth(2L, base)), optp, subst), dyn)
                 }
+                (pairp(base) && base.first == "h" && nth(1L, base) == "list") -> {
+                    return xaGtypHlistCarRes(base, optp, state, dyn)
+                }
                 (xaGtypNonPairP(base) != null &&
                     ((xaSbHasP(" ?has_gen", state[3])) != null ||
                         (xaSbGetVal(state[0], state[2])) != null ||
@@ -319,6 +322,9 @@ private fun xaGtypEvalBiPolyCxr(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                 (pairp(base) && base.first == "g" && nth(1L, base) == "list" && xaListLen(nth(2L, base)) == 1L) -> {
                     return Pair(xaGtypOptRes(base, optp, subst), dyn)
                 }
+                (xaGtypHlistCdrKeepP(base, state, subst)) != null -> {
+                    return Pair(xaGtypOptRes(base, optp, subst), dyn)
+                }
                 (xaGtypNonPairP(base) != null &&
                     ((xaSbHasP(" ?has_gen", state[3])) != null ||
                         (xaSbGetVal(state[0], state[2])) != null ||
@@ -345,6 +351,9 @@ private fun xaGtypEvalBiPolyCxr(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                 }
                 (pairp(base) && base.first == "g" && nth(1L, base) == "list" && xaListLen(nth(2L, base)) == 1L) -> {
                     return Pair(xaGtypOptRes(nth(0L, nth(2L, base)), optp, subst), dyn)
+                }
+                (pairp(base) && base.first == "h" && nth(1L, base) == "list") -> {
+                    return xaGtypHlistCarRes(base, optp, state, dyn)
                 }
                 (pairp(base) && base.first == "g" && nth(1L, base) == "pair" && xaListLen(nth(2L, base)) == 2L) -> {
                     val bw = xaGtypUnwrapOptLoop(nth(1L, nth(2L, base)), subst, optp)
@@ -399,6 +408,9 @@ private fun xaGtypEvalBiPolyCxr(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                     return Pair(if (state[10] != null) xaGtypOptRes(xaGtypTpElem(base, "#1#1"), optp, subst) else null, dyn)
                 }
                 (pairp(base) && base.first == "g" && nth(1L, base) == "list" && xaListLen(nth(2L, base)) == 1L) -> {
+                    return Pair(xaGtypOptRes(base, optp, subst), dyn)
+                }
+                (xaGtypHlistCdrKeepP(base, state, subst)) != null -> {
                     return Pair(xaGtypOptRes(base, optp, subst), dyn)
                 }
                 (pairp(base) && base.first == "g" && nth(1L, base) == "pair" && xaListLen(nth(2L, base)) == 2L) -> {
@@ -506,49 +518,8 @@ private fun xaGtypEvalBiPolyCaar(hn: Any?, argc: Any?, arg_vals: Any?, state: An
                 }
             }
         }
-        (hn == "assoc" &&
-            argc == 2L &&
-            run {
-                val t1 = xaGtypDeref(nth(1L, arg_vals), dyn.first)
-                (pairp(t1) && t1.first == "tp")
-            }) -> {
-            val t1 = xaGtypDeref(nth(1L, arg_vals), dyn.first)
-            when {
-                xaGtypTpRefKind(t1) == "nil" -> {
-                    return Pair("nil", dyn)
-                }
-                else -> {
-                    return xaGtypVecrefNegChk(
-                        hn,
-                        t1,
-                        null,
-                        state,
-                        Pair(if (state[10] != null) xaGtypMkOpt(xaGtypTpElem(t1, "#0")) else null, dyn)
-                    )
-                }
-            }
-        }
-        (hn == "member" &&
-            argc == 2L &&
-            run {
-                val t1 = xaGtypDeref(nth(1L, arg_vals), dyn.first)
-                (pairp(t1) && t1.first == "tp")
-            }) -> {
-            val t1 = xaGtypDeref(nth(1L, arg_vals), dyn.first)
-            when {
-                xaGtypTpRefKind(t1) == "nil" -> {
-                    return Pair("nil", dyn)
-                }
-                else -> {
-                    return xaGtypVecrefNegChk(
-                        hn,
-                        t1,
-                        null,
-                        state,
-                        Pair(if (state[10] != null) xaGtypMkOpt(xaGtypTpDerived(t1, "#m", "pair")) else null, dyn)
-                    )
-                }
-            }
+        ((hn == "assoc" || hn == "member") && argc == 2L) -> {
+            return xaGtypEvalAssocMember(hn, xaGtypDeref(nth(1L, arg_vals), dyn.first), state, dyn)
         }
         else -> {
             return null
@@ -569,37 +540,7 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                 }
                 (pairp(t1) && t1.first == "g" && nth(1L, t1) == "pair" && xaListLen(nth(2L, t1)) == 2L) -> {
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(0L, arg_vals)), listOf("i64"), state, dyn)
-                    val idx = args_orig.first
-                    val ta = nth(0L, nth(2L, t1))
-                    val tb = xaGtypDeref(nth(1L, nth(2L, t1)), dyn1.first)
-                    when {
-                        idx == 0L -> {
-                            return Pair(xaGtypResolveEval(ta, dyn1.first, null), dyn1)
-                        }
-                        (numberp(idx) && !f64p(idx) && idx > 0L) -> {
-                            when {
-                                (pairp(tb) && tb.first == "g" && nth(1L, tb) == "list" && xaListLen(nth(2L, tb)) == 1L) -> {
-                                    return Pair(xaGtypResolveEval((nth(2L, tb)).first, dyn1.first, null), dyn1)
-                                }
-                                (idx == 1L &&
-                                    pairp(tb) &&
-                                    tb.first == "g" &&
-                                    nth(1L, tb) == "pair" &&
-                                    xaListLen(nth(2L, tb)) == 2L) -> {
-                                    return Pair(xaGtypResolveEval(nth(0L, nth(2L, tb)), dyn1.first, null), dyn1)
-                                }
-                                xaGtypTpRefKind(tb) == "pair" -> {
-                                    return Pair(if (state[10] != null) xaGtypTpElem(tb, "#e") else null, dyn1)
-                                }
-                                else -> {
-                                    return Pair(null, dyn1)
-                                }
-                            }
-                        }
-                        else -> {
-                            return Pair(null, dyn1)
-                        }
-                    }
+                    return xaGtypPairNth(args_orig.first, t1, state, dyn1)
                 }
                 (t1 == "nil" || xaGtypTpRefKind(t1) == "nil") -> {
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(0L, arg_vals)), listOf("i64"), state, dyn)
@@ -607,7 +548,7 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                 }
                 (pairp(t1) && t1.first == "h" && nth(1L, t1) == "list") -> {
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(0L, arg_vals)), listOf("i64"), state, dyn)
-                    return Pair(null, dyn1)
+                    return xaGtypHlistElem(xaNthSafe(2L, t1), state, dyn1)
                 }
                 else -> {
                     val gid = dyn.second
@@ -629,20 +570,30 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
                     return Pair(xaGtypResolveEval((nth(2L, t0)).first, dyn1.first, null), dyn1)
                 }
+                (pairp(t0) && t0.first == "g" && nth(1L, t0) == "pair" && xaListLen(nth(2L, t0)) == 2L) -> {
+                    val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
+                    return xaGtypPairNth(nth(1L, args_orig), t0, state, dyn1)
+                }
                 (pairp(t0) && t0.first == "h" && (nth(1L, t0) == "list" || nth(1L, t0) == "vec")) -> {
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
                     val idx = nth(1L, args_orig)
                     val lits = xaNthSafe(2L, t0)
-                    if (nth(1L, t0) == "vec" && pairp(lits) && numberp(idx) && !f64p(idx)) {
-                        val n = xaListLen(lits)
-                        val ridx = if (idx < 0L) n + idx else idx
-                        if (ridx >= 0L && ridx < n) {
-                            return Pair(xaGtypResolveEval(nth(ridx, lits), dyn1.first, null), dyn1)
-                        } else {
-                            return Pair(null, dyn1)
+                    when {
+                        (nth(1L, t0) == "vec" && pairp(lits) && numberp(idx) && !f64p(idx)) -> {
+                            val n = xaListLen(lits)
+                            val ridx = if (idx < 0L) n + idx else idx
+                            if (ridx >= 0L && ridx < n) {
+                                return Pair(xaGtypResolveEval(nth(ridx, lits), dyn1.first, null), dyn1)
+                            } else {
+                                return xaGtypVecrefHetDyn(lits, state, dyn1)
+                            }
                         }
-                    } else {
-                        return Pair(null, dyn1)
+                        nth(1L, t0) == "list" -> {
+                            return xaGtypHlistElem(lits, state, dyn1)
+                        }
+                        else -> {
+                            return xaGtypVecrefHetDyn(lits, state, dyn1)
+                        }
                     }
                 }
                 (t0 == "str" || xaGtypTpRefKind(t0) == "str") -> {
@@ -657,7 +608,7 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
                     return Pair(if (state[10] != null) xaGtypTpElem(t0, "#e") else null, dyn1)
                 }
-                (pairp(t0) && t0.first == "g" && nth(1L, t0) == "tuple") -> {
+                ((pairp(t0) && t0.first == "g" && nth(1L, t0) == "tuple") || xaGtypNomStructOrAdtP(t0) != null) -> {
                     return xaGtypEvalVecref("at", args_orig, arg_vals, Pair(null, null), state, dyn)
                 }
                 (pairp(t0) && t0.first == "?") -> {
@@ -693,6 +644,9 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                 }
                 (pairp(t0) && t0.first == "g" && nth(1L, t0) == "list" && xaListLen(nth(2L, t0)) == 1L) -> {
                     return Pair(t0, dyn)
+                }
+                (pairp(t0) && t0.first == "g" && nth(1L, t0) == "pair" && xaListLen(nth(2L, t0)) == 2L) -> {
+                    return xaGtypReversePair(t0, state, dyn)
                 }
                 (pairp(t0) && t0.first == "h" && nth(1L, t0) == "list") -> {
                     return Pair(t0, dyn)

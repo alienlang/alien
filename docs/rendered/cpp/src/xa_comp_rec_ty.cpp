@@ -1071,21 +1071,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-/// binds an open `(map K V)` value variable to.
+/// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+/// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 [[nodiscard]] AlVal xa_gtrec_common_type(auto fields, auto subst, auto acc) {
   if (al_is_null(fields)) {
     return acc;
   } else if (al_eq(acc, al_sym("none"))) {
-    return xa_gtrec_common_type(
-      al_tail(fields),
-      subst,
-      xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr)
-    );
-  } else if (al_equal(xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr), acc)) {
-    return xa_gtrec_common_type(al_tail(fields), subst, acc);
+    return xa_gtrec_common_type_close(fields, subst);
   } else {
-    return nullptr;
+    return xa_gtrec_common_type_loop(fields, subst, acc);
   }
 }
 

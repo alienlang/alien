@@ -403,7 +403,7 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
         elif al_equal(__xar_case_k, 11):
             return xa_gtyp_cont_at_11(val, fr, rem, state, dyn)
         elif al_equal(__xar_case_k, 12):
-            return xa_gtyp_cont(fr[1], fr[2], rem, state, xa_gtyp_chk_any_args(fr[3], [val], state, dyn))
+            return xa_gtyp_cont_at_12(val, fr, rem, state, dyn)
         elif al_equal(__xar_case_k, 13):
             ndone = cons(xa_gtyp_primary_type(val, head(dyn)), fr[1])
             todo = fr[2]

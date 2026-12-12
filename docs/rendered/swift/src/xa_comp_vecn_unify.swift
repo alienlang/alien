@@ -1326,7 +1326,20 @@ func xaVluOrVecInfo(_ ms: Any?, _ subst: Any?, _ fam: Any?, _ elem: Any?) -> Any
         } else if !(fam == nth(0, mi)) {
             return "bad"
         } else {
-            let e1 = (elem == nth(1, mi) ? elem : nil)
+            let e1 = ({
+                if elem == nth(1, mi) {
+                    return elem
+                } else if (elem != nil &&
+                    (nth(1, mi)) != nil &&
+                    (xaGtypSubstStrictP(subst) != nil ||
+                        (xaGtypAnyTypedPidP([elem, nth(1, mi)], subst)) != nil ||
+                        (xaGtypTypeHasEffP([elem, nth(1, mi)])) != nil ||
+                        (xaGtypAnyNegP([elem, nth(1, mi)], subst)) != nil)) {
+                    return xaGtypMkOr(xaGtypResolveList([elem, nth(1, mi)], subst, nil))
+                } else {
+                    return nil
+                }
+            }())
             return xaVluOrVecInfo(ms.1, subst, fam, e1)
         }
     }
@@ -1353,7 +1366,7 @@ func xaVluVecInfo(_ t0: Any?, _ subst: Any?) -> Any? {
         return ["vec", (nth(2, t0)).0, ll, xaNthSafe(3, t0) == "empty"]
     } else if (pairp(t0) && t0.0 == "h" && nth(1, t0) == "vec") {
         let ls = xaNthSafe(2, t0)
-        return ["vec", nil, (pairp(ls) ? xaListLen(ls) : nil), nil]
+        return ["vec", (pairp(ls) ? xaVluTupleElem(ls, subst) : nil), (pairp(ls) ? xaListLen(ls) : nil), nil]
     } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "tuple") {
         let es = nth(2, t0)
         return ["vec", xaVluTupleElem(es, subst), xaListLen(es), es == nil]
@@ -1366,12 +1379,23 @@ func xaVluVecInfo(_ t0: Any?, _ subst: Any?) -> Any? {
     }
 }
 
-/// Common element type of a tuple when all slots agree nominally, else `nil`.
+/// Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+/// under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 func xaVluTupleElem(_ es: Any?, _ subst: Any?) -> Any? {
     if es == nil {
         return nil
     } else {
-        return xaVluTupleElemLoop(es.1, xaGtypDeref(es.0, subst), subst)
+        let same = xaVluTupleElemLoop(es.1, xaGtypDeref(es.0, subst), subst)
+        if same != nil {
+            return same
+        } else if (xaGtypSubstStrictP(subst) != nil ||
+            (xaGtypAnyTypedPidP(es, subst)) != nil ||
+            xaGtypTypeHasEffP(es) != nil ||
+            (xaGtypAnyNegP(es, subst)) != nil) {
+            return xaGtypMkOr(xaGtypResolveList(es, subst, nil))
+        } else {
+            return nil
+        }
     }
 }
 
