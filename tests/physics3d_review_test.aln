@@ -121,6 +121,24 @@
     (check (null pairs) "separated broadphase spheres unexpectedly collided")
     "broadphase 3500 stack OK"))
 
+;; Builds n dynamic spheres sharing x=0 (overlapping X intervals in SAP and n dynamic drift iterations).
+(def- fill-y-spheres ((i i64) (n i64) (out (!vec p/Body))) -> (vec p/Body)
+  (if (fx>= i n) out
+    (fill-y-spheres (fx+ i 1) n
+      (put out i (ok (p/p3d-dynamic (c/Sphere 0.5) (q/make-v3 0.0 (f64 (fx* i 3)) 0.0)
+                       (q/identity) (q/zero) (q/zero) 1.0 0.0 0.0))))))
+
+;; Stepping 2,500 overlapping-X dynamic bodies must run in O(1) stack on Wasm32 --wasm-no-tail-call
+;; across both sap-outer-flat/sap-retry-fin and drift-bstate/drift-body-finish.
+(def- wasm-step-stack () -> str
+  (let* ((dummy (ok (p/p3d-dynamic (c/Sphere 0.5) (q/zero) (q/identity) (q/zero) (q/zero) 1.0 0.0 0.0)))
+         (bs (fill-y-spheres 0 2500 (vec-make 2500 dummy)))
+         (lim (ok (c/p3d-limits 4096 16 65536 4194304 4)))
+         (w0 (ok (p/p3d-new bs (vec) (q/make-v3 0.0 -9.8 0.0) lim)))
+         (w1 (ok (p/p3d-step w0 0.01 4))))
+    (check (f64< (q/v3-y (c/collider-center (p/body-collider (body w1 2499)))) 7497.0) "2500-body drift did not integrate")
+    "step 2500 stack OK"))
+
 ;; Give each independent repro its own callable entrypoint and include it in one exact transcript.
 (def main () -> str
-  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\n" (wasm-broadphase-stack) "\nALL_TESTS_PASSED"))
+  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\n" (wasm-broadphase-stack) "\n" (wasm-step-stack) "\nALL_TESTS_PASSED"))
