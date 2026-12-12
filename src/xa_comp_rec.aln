@@ -1828,13 +1828,21 @@
         (xa-air-ptw-prune-callees (cdr ks) (del cands nm) ro-fns ext-tc t)))))
 
 ;; True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
-(def- xa-air-ptw-call-args-ok-p (plist cargs st sk)
+;; For multi-param twins (`multi-p`), requires every writable arg to carry a non-nil, pairwise-distinct object provenance
+;; root (so `v` and `v2 = l.copy v`, or unknown-origin call returns, cannot bypass disjointness on twin-to-twin calls).
+(def- xa-air-ptw-call-args-ok-loop (plist cargs st sk multi-p seen)
   (if (null plist) t
     (let* ((ca (nth (car (car plist)) cargs))
-           (cv (if (null ca) nil (xa-air-pwf-var ca))))
-      (if (and (not (null cv)) (eq (get st cv) sk))
-        (xa-air-ptw-call-args-ok-p (cdr plist) cargs st sk)
+           (cv (if (null ca) nil (xa-air-pwf-var ca)))
+           (ve (if (null cv) nil (get st cv)))
+           (vr (xa-air-ptw-vroot ve)))
+      (if (and (not (null cv)) (eq (xa-air-ptw-vk ve) sk)
+               (or (not multi-p) (and (not (null vr)) (not (has seen vr)))))
+        (xa-air-ptw-call-args-ok-loop (cdr plist) cargs st sk multi-p (if multi-p (put seen vr t) seen))
         nil))))
+
+(def xa-air-ptw-call-args-ok-p (plist cargs st sk)
+  (xa-air-ptw-call-args-ok-loop plist cargs st sk (and (pairp plist) (pairp (cdr plist))) (map)))
 
 (def- xa-air-ptw-xfer-insts (insts i n st cands ro-fns retp)
   (if (fx>= i n)
@@ -1861,7 +1869,7 @@
               (if (not (xa-air-ptw-call-args-ok-p (vec-ref cr 1) (cdr args) st (vec-ref cr 3)))
                 (cons nil st)
                 (let* ((rk (get retp cn))
-                       (st1 (cond ((null dst) st) ((null rk) (xa-air-pwf-kill st dst)) (t (put st dst rk)))))
+                       (st1 (cond ((null dst) st) ((null rk) (xa-air-pwf-kill st dst)) (t (put st dst (cons rk nil))))))
                   (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp))))
              ((has ro-fns cn)
               (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))
@@ -1869,9 +1877,10 @@
         ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
-                (ok (and (not (null v)) (eq (get st v) fk))))
+                (ve (if (null v) nil (get st v)))
+                (ok (and (not (null v)) (eq (xa-air-ptw-vk ve) fk))))
            (if (not ok) (cons nil st)
-             (let ((st1 (if (null dst) st (put st dst fk))))
+             (let ((st1 (if (null dst) st (put st dst ve))))
                (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp)))))
         (t (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))))))
 
@@ -1881,8 +1890,8 @@
 (def- xa-air-ptw-meet-two (ks m1 m2 acc)
   (if (null ks) acc
     (let* ((k (car ks))
-           (v1 (get m1 k)))
-      (xa-air-ptw-meet-two (cdr ks) m1 m2 (if (eq v1 (get m2 k)) (put acc k v1) acc)))))
+           (mv (xa-air-ptw-meet-val (get m1 k) (get m2 k))))
+      (xa-air-ptw-meet-two (cdr ks) m1 m2 (if (null mv) acc (put acc k mv))))))
 
 (def- xa-air-ptw-join-edges (es exits params pacc st-acc first-p strict-p deadf)
   (if (null es) (cons st-acc pacc)
@@ -1904,10 +1913,8 @@
     (let* ((pn (xa-air-v-param-name (car params)))
            (av (xa-air-pwf-var (car eargs)))
            (ak (if (null av) nil (get pst av)))
-           (np (cond
-                 (first-p (if (null ak) pacc (put pacc pn ak)))
-                 ((eq (get pacc pn) ak) pacc)
-                 (t (xa-air-pwf-kill pacc pn)))))
+           (mv (if first-p ak (xa-air-ptw-meet-val (get pacc pn) ak)))
+           (np (if (null mv) (xa-air-pwf-kill pacc pn) (put pacc pn mv))))
       (xa-air-ptw-join-pargs (cdr params) (cdr eargs) pst np first-p (fx+ idx 1)))))
 
 ;; Remove every block parameter name from `st` before merging incoming edge-argument provenance.
@@ -1959,7 +1966,7 @@
                    (xa-air-ptw-walk-pass (cdr rpo) blocks preds deadf cands ro-fns retp (put exits b st1) entry-st strict-p tok nrk t)))
                 ((equal top "ret")
                  (let* ((rv (if (and (pairp targs) (null (cdr targs))) (xa-air-pwf-var (car targs)) nil))
-                        (rk (if (null rv) nil (get st1 rv)))
+                        (rk (if (null rv) nil (xa-air-ptw-vk (get st1 rv))))
                         (nrk
                           (cond
                             ((not ret-seen) rk)
@@ -1972,7 +1979,7 @@
   (if (null sites) t
     (let* ((s (car sites))
            (st (get exits (nth 0 s))))
-      (if (and (not (null st)) (eq (get st (nth 4 s)) (nth 5 s)))
+      (if (and (not (null st)) (eq (xa-air-ptw-vk (get st (nth 4 s))) (nth 5 s)))
         (xa-air-ptw-sites-ok-p (cdr sites) exits)
         nil))))
 
@@ -2082,7 +2089,7 @@
              (is-u8 (and (eq sk 'u8) (equal rtn "rt_fbip_u8_vec_set")))
              (vnm (if (or is-i32 is-u8) (xa-air-pwf-var (nth 1 args)) nil))
              (jops (xa-air-v-op-arg2 (car targs))))
-        (if (not (and (or is-i32 is-u8) (not (null vnm)) (not (null b-st)) (eq (get b-st vnm) sk)
+        (if (not (and (or is-i32 is-u8) (not (null vnm)) (not (null b-st)) (eq (xa-air-ptw-vk (get b-st vnm)) sk)
                       (fx= (xa-air-ptw-use-cnt uses dst) (xa-air-ptw-count-var-ops jops dst 0))))
           nil
           (let* ((v-op (nth 1 args)) (idx-op (nth 2 args)) (val-op (nth 3 args))
@@ -2169,7 +2176,7 @@
 (def- xa-air-ptw-expand-cold-fbox (blk b sk b-st uses)
   (let* ((m (xa-air-ptw-match-fbox-cold blk))
          (vnm (if (null m) nil (xa-air-pwf-var (nth 1 m)))))
-    (if (or (null m) (not (eq (nth 0 m) sk)) (null vnm) (null b-st) (not (eq (get b-st vnm) sk))
+    (if (or (null m) (not (eq (nth 0 m) sk)) (null vnm) (null b-st) (not (eq (xa-air-ptw-vk (get b-st vnm)) sk))
             (not (fx= (xa-air-ptw-use-cnt uses (nth 7 m)) 2))
             (not (fx= (xa-air-ptw-use-cnt uses (nth 8 m)) 1))
             (not (fx= (xa-air-ptw-use-cnt uses (nth 4 m)) (xa-air-ptw-count-var-ops (nth 6 m) (nth 4 m) 0))))
@@ -2270,7 +2277,7 @@
                       (t 0)))
              (vnm (if (fx> w 0) (xa-air-pwf-var (nth 1 args)) nil))
              (jops (xa-air-v-op-arg2 (car targs))))
-        (if (not (and (fx> w 0) (not (null vnm)) (not (null b-st)) (eq (get b-st vnm) 'u8)
+        (if (not (and (fx> w 0) (not (null vnm)) (not (null b-st)) (eq (xa-air-ptw-vk (get b-st vnm)) 'u8)
                       (fx= (xa-air-ptw-use-cnt uses dst) (xa-air-ptw-count-var-ops jops dst 0))))
           nil
           (let* ((v-op (nth 1 args)) (idx-op (nth 2 args)) (val-op (nth 3 args))
@@ -2423,7 +2430,7 @@
       (let* ((b0 (vec-ref (xa-air-fn-blocks (vec-ref rec 0)) 0))
              (est (xa-air-ptw-seed-est (vec-ref rec 1) sk (map)))
              (pm (cdr (xa-air-ptw-join-edges es exits (xa-air-blk-params b0) est (map) nil t (vec-ref rec 9)))))
-        (eq (get pm pname) sk)))))
+        (eq (xa-air-ptw-vk (get pm pname)) sk)))))
 
 ;; Inside a `<fn>__pwf` twin's `lv-wdisp` loop-versioning dispatch block, fold `l.tc.load sandbox` to `0` and
 ;; `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits V) 5))` to `1` when `V` is proven writable at block entry (`b-st`).

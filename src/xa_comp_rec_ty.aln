@@ -986,8 +986,19 @@
         (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) (fx- limit 1) (cons (cons idx (xa-air-v-param-name p)) acc))
         (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) limit acc)))))
 
+;; Extract kind symbol and object-provenance root from a PTW state entry `(kind . root)` (or nil).
+(def xa-air-ptw-vk (v) (if (pairp v) (car v) v))
+(def xa-air-ptw-vroot (v) (if (pairp v) (cdr v) nil))
+
+;; Lattice meet of two PTW entries `(kind . root)`: keeps kind when equal, and keeps root only when equal & non-nil.
+(def xa-air-ptw-meet-val (v1 v2)
+  (let ((k1 (xa-air-ptw-vk v1)) (k2 (xa-air-ptw-vk v2)))
+    (if (or (null k1) (not (eq k1 k2))) nil
+      (let ((r1 (xa-air-ptw-vroot v1)) (r2 (xa-air-ptw-vroot v2)))
+        (cons k1 (if (and (not (null r1)) (equal r1 r2)) r1 nil))))))
+
 (def xa-air-ptw-seed-est (plist sk acc)
-  (if (null plist) acc (xa-air-ptw-seed-est (cdr plist) sk (put acc (cdr (car plist)) sk))))
+  (if (null plist) acc (xa-air-ptw-seed-est (cdr plist) sk (put acc (cdr (car plist)) (cons sk (cdr (car plist)))))))
 
 (def- xa-air-ptw-local-xfer (insts i n st)
   (if (fx>= i n) st
@@ -1004,7 +1015,8 @@
         ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
-                (st1 (if (and (not (null v)) (eq (get st v) fk) (not (null dst))) (put st dst fk)
+                (ve (if (null v) nil (get st v)))
+                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put st dst ve)
                        (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st))))
            (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
         (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
@@ -1046,14 +1058,23 @@
            (ks (if (fx= k 0) "" (cat "_" (str k))))
            (nxt (if (null (cdr plist)) "ptw_go" (cat "ptw_tg_" (str (fx+ k 1)))))
            (v-vb (cat "ptw_vb" ks)) (v-t (cat "ptw_t" ks)) (v-tc (cat "ptw_tc" ks))
+           (v-dx (cat "ptw_dx" ks)) (v-ds (cat "ptw_ds" ks)) (v-td (cat "ptw_td" ks))
            (v-h (cat "ptw_h" ks)) (v-st (cat "ptw_st" ks)) (v-hc (cat "ptw_hc" ks))
            (v-ob (cat "ptw_ob" ks)) (v-ow (cat "ptw_ow" ks)) (v-oc (cat "ptw_oc" ks))
+           (tg-base (list
+                      (xa-air-mk-inst (list (list v-vb "i64")) "l.val.bits" (list vp) nil nil nil)
+                      (xa-air-mk-inst (list (list v-t "i64")) "l.and" (list (list 'var v-vb) (list 'imm-i 7)) nil nil nil)
+                      (xa-air-mk-inst (list (list v-tc "b1")) "l.eq" (list (list 'var v-t) (list 'imm-i 5)) nil nil nil)))
+           ;; For 2nd+ writable param (`k > 0`), also reject identical pointer aliasing (`ptw_vb_k == ptw_vb`) -> fallback.
+           (tg-ins (if (fx= k 0) tg-base
+                     (append tg-base (list
+                       (xa-air-mk-inst (list (list v-dx "i64")) "l.xor" (list (list 'var v-vb) (list 'var "ptw_vb")) nil nil nil)
+                       (xa-air-mk-inst (list (list v-ds "i64")) "l.select" (list (list 'var v-tc) (list 'var v-dx) (list 'imm-i 0)) nil nil nil)
+                       (xa-air-mk-inst (list (list v-td "b1")) "l.ne" (list (list 'var v-ds) (list 'imm-i 0)) nil nil nil)))))
+           (tg-c (if (fx= k 0) v-tc v-td))
            (b-tg (xa-air-mk-blk bid (cat "ptw_tg" ks) nil
-                   (xa-air-list-to-vec (list
-                     (xa-air-mk-inst (list (list v-vb "i64")) "l.val.bits" (list vp) nil nil nil)
-                     (xa-air-mk-inst (list (list v-t "i64")) "l.and" (list (list 'var v-vb) (list 'imm-i 7)) nil nil nil)
-                     (xa-air-mk-inst (list (list v-tc "b1")) "l.eq" (list (list 'var v-t) (list 'imm-i 5)) nil nil nil)))
-                   (xa-air-mk-term "br" (list (list 'var v-tc) (list 'blk-ref (cat "ptw_hd" ks) nil) fbref) nil nil) nil))
+                   (xa-air-list-to-vec tg-ins)
+                   (xa-air-mk-term "br" (list (list 'var tg-c) (list 'blk-ref (cat "ptw_hd" ks) nil) fbref) nil nil) nil))
            (b-hd (xa-air-mk-blk (fx+ bid 1) (cat "ptw_hd" ks) nil
                    (xa-air-list-to-vec (list
                      (xa-air-mk-inst (list (list v-h "i64")) "l.load" (list (list 'imm-type "i64") vp (list 'imm-i -5)) nil nil nil)

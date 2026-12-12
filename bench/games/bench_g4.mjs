@@ -1,9 +1,9 @@
 // bench/games/bench_g4.mjs -- G4 Compile & Live Hot-Reload Benchmarks (Section 9.1, L-r15a).
 // Measures:
 //   G4A: Cold/warm Wasm32 compile latency of Saucer Breaker (-O1 dev tier, -O2 release tier)
-//   G4B: In-browser AGMP v1 live-edit compile -> audit -> instantiate -> execute -> visible AGDL frame
-//        across 100 submitted edits with OBS_WINDOW_MS = 250 ms, reporting both cutoff-cohort
-//        and all-submitted-edits denominators (L-r15a) with zero synthetic durations.
+//   G4B: Headless Node AGMP v1 live-edit compile -> audit -> instantiate -> execute -> AGDL frame generation
+//        across 100 submitted edits with OBS_WINDOW_MS = 250 ms (excludes browser Worker IPC & display RAF,
+//        reporting all-submitted fractions and cutoff_cohort=null) with zero synthetic durations.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -96,6 +96,7 @@ async function benchG4B(submitted = 100) {
     const t0 = performance.now();
     const c = await livec.compileSource(src);
     if (!c.ok) { neverApplied++; continue; }
+    compileOnly.push(c.compileMs);
     const tel = host.readTelemetry();
     const r = livec.runActive(tel, host.params, 100 + i);
     if (!r.ok || !r.agov) { neverApplied++; continue; }
@@ -105,7 +106,6 @@ async function benchG4B(submitted = 100) {
       neverApplied++;
       continue;
     }
-    compileOnly.push(c.compileMs);
     appliedDurations.push(totalMs);
     appliedWithin250++;
     if (totalMs <= 16.67) appliedWithin16++;
@@ -122,14 +122,15 @@ async function benchG4B(submitted = 100) {
     applied_within_250ms: appliedWithin250,
     never_applied_count: neverApplied,
     applied_fraction_16_67ms_all_submitted: Number((appliedWithin16 / submitted).toFixed(4)),
-    applied_fraction_16_67ms_cutoff_cohort: appliedWithin250 > 0 ? Number((appliedWithin16 / appliedWithin250).toFixed(4)) : 0,
+    // Browser RAF + Worker cutoff cohort is unavailable in headless Node; report null explicitly.
+    applied_fraction_16_67ms_cutoff_cohort: null,
     applied_fraction_25ms_all_submitted: Number((appliedWithin25 / submitted).toFixed(4)),
     applied_fraction_250ms_all_submitted: Number((appliedWithin250 / submitted).toFixed(4)),
     p50_ms: percentile(appliedDurations, 50, submitted),
     p95_ms: percentile(appliedDurations, 95, submitted),
     p99_ms: percentile(appliedDurations, 99, submitted),
     max_applied_ms: appliedDurations.length ? Number(appliedDurations[appliedDurations.length - 1].toFixed(3)) : 'not-reached (> 250 ms)',
-    livec_compile_p50_ms: compileOnly.length ? Number(compileOnly[Math.floor(compileOnly.length / 2)].toFixed(3)) : null,
+    livec_compile_p50_ms: compileOnly.length ? percentile(compileOnly, 50, compileOnly.length) : null,
     livec_wasm_bytes: livecBytes.byteLength,
     livec_wasm_gzip9_bytes: zlib.gzipSync(livecBytes, { level: 9 }).byteLength,
   };
@@ -147,7 +148,9 @@ async function main() {
     g4a_saucer_breaker_o2: g4a_o2,
     g4b_agmp_live_mutation: g4b,
   };
-  fs.writeFileSync(OUT_JSON, JSON.stringify(out, null, 2) + '\n');
+  if (!process.argv.includes('--no-write')) {
+    fs.writeFileSync(OUT_JSON, JSON.stringify(out, null, 2) + '\n');
+  }
   console.log(JSON.stringify(out, null, 2));
 }
 
