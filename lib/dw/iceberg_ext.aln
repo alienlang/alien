@@ -248,23 +248,20 @@
              (res/Err (s/DwErrOverflow "iceberg: truncate[W] result is below DW-I61-MIN"))
              (res/Ok (fx- v rem))))))))
 
+  ;; Advance past trailing UTF-8 continuation bytes after the lead byte of a code point (self-tail leaf).
+  (def- utf8-skip-cont ((st str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (fxand (byte st i) 192) 128))
+      (utf8-skip-cont st (fx+ i 1) n)
+      i))
+
   ;; Advance `w` Unicode UTF-8 code points in `st` starting at byte `i`, returning exact byte cut offset
-  ;; (skips UTF-8 continuation bytes `(b & 0xC0) == 0x80` so multi-byte sequences are never split).
+  ;; (skips UTF-8 continuation bytes `(b & 0xC0) == 0x80` so multi-byte sequences are never split; O(1) stack).
   (def- utf8-cut-lp ((st str) (i i64) (n i64) (rem-cp i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((fx<= rem-cp 0) i)
-      (t
-       (let ((b (byte st i)))
-         (if (fx= (fxand b 192) 128)
-           (utf8-cut-lp st (fx+ i 1) n rem-cp)
-           (utf8-skip-cont st (fx+ i 1) n (fx- rem-cp 1)))))))
-
-  ;; Advance past trailing UTF-8 continuation bytes after the lead byte of a code point.
-  (def- utf8-skip-cont ((st str) (i i64) (n i64) (rem-cp i64)) -> i64
-    (if (and (fx< i n) (fx= (fxand (byte st i) 192) 128))
-      (utf8-skip-cont st (fx+ i 1) n rem-cp)
-      (utf8-cut-lp st i n rem-cp)))
+      ((fx= (fxand (byte st i) 192) 128) (utf8-cut-lp st (fx+ i 1) n rem-cp))
+      (t (utf8-cut-lp st (utf8-skip-cont st (fx+ i 1) n) n (fx- rem-cp 1)))))
 
   ;; Apply an Iceberg v2 hidden partition transform (`identity`, `bucket[N]`, `truncate[W]` by UTF-8 code points).
   (def dw-iceberg-apply-transform-str ((tf IcePartTransform) (st str)) -> (res/Result str s/DwErr)
@@ -625,46 +622,41 @@
         ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57))) (jnum-end js p n))
         (t -1))))
 
-  ;; Strict RFC 8259 check of the outer JSON object from js[i..n): st says what may come next (0 a value, 1 a value or
-  ;; "]", 2 a key or "}", 3 a key, 4 ":", 5 "," or the innermost close) and stk lists the open containers (123 "{",
-  ;; 91 "["), innermost first; only whitespace may follow the outer object. Brackets must match, commas separate
-  ;; exactly (no trailing comma) and every byte belongs to a token, so the shape find-top-json-key assumes holds.
+  ;; Single-step transition for rest-shape-lp: returns (next-i, next-st, next-stk), with next-i < 0 on syntax error.
+  (def- rest-shape-step ((js str) (p i64) (n i64) (st i64) (stk (list i64))) -> (values i64 i64 (list i64))
+    (let ((b (byte js p)))
+      (cond
+        ((fx= st 4) (if (fx= b 58) (values (fx+ p 1) 0 stk) (values -1 0 nil)))
+        ((fx= st 5)
+         (let ((obj (fx= (car stk) 123)))
+           (cond
+             ((fx= b 44) (values (fx+ p 1) (if obj 3 0) stk))
+             ((fx= b (if obj 125 93)) (values (fx+ p 1) 5 (cdr stk)))
+             (t (values -1 0 nil)))))
+        ((or (fx= st 2) (fx= st 3))
+         (cond
+           ((and (fx= st 2) (fx= b 125)) (values (fx+ p 1) 5 (cdr stk)))
+           ((not (fx= b 34)) (values -1 0 nil))
+           (t (let ((pr (jstr-scan js (fx+ p 1) n nil)))
+                (if (and (fx> (car pr) 0) (not (and (cdr pr) (null (cdr stk)))))
+                  (values (car pr) 4 stk)
+                  (values -1 0 nil))))))
+        (t
+         (cond
+           ((and (fx= st 1) (fx= b 93)) (values (fx+ p 1) 5 (cdr stk)))
+           ((fx= b 123) (values (fx+ p 1) 2 (cons 123 stk)))
+           ((fx= b 91) (values (fx+ p 1) 1 (cons 91 stk)))
+           (t (let ((e (jscalar-end js p n)))
+                (if (fx> e p) (values e 5 stk) (values -1 0 nil)))))))))
+
+  ;; Strict RFC 8259 check of the outer JSON object from js[i..n): strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- rest-shape-lp ((js str) (i i64) (n i64) (st i64) (stk (list i64))) -> bool
     (let ((p (skip-jws js i n)))
       (cond
         ((null stk) (fx>= p n))
         ((fx>= p n) nil)
-        ((fx= st 4) (and (fx= (byte js p) 58) (rest-shape-lp js (fx+ p 1) n 0 stk)))
-        ((fx= st 5) (rest-after-val js p n stk))
-        ((or (fx= st 2) (fx= st 3)) (rest-key js p n st stk))
-        (t (rest-value js p n st stk)))))
-
-  ;; rest-shape-lp at the "," or close bracket after a value.
-  (def- rest-after-val ((js str) (p i64) (n i64) (stk (list i64))) -> bool
-    (let ((b (byte js p)) (obj (fx= (car stk) 123)))
-      (cond
-        ((fx= b 44) (rest-shape-lp js (fx+ p 1) n (if obj 3 0) stk))
-        ((fx= b (if obj 125 93)) (rest-shape-lp js (fx+ p 1) n 5 (cdr stk)))
-        (t nil))))
-
-  ;; rest-shape-lp at an object key (or "}" when st is 2). A top-level key may hold no escape: find-top-json-key
-  ;; compares raw bytes, so `snapshot\u002did` would otherwise smuggle a duplicate CAS key past it.
-  (def- rest-key ((js str) (p i64) (n i64) (st i64) (stk (list i64))) -> bool
-    (let ((b (byte js p)))
-      (cond
-        ((and (fx= st 2) (fx= b 125)) (rest-shape-lp js (fx+ p 1) n 5 (cdr stk)))
-        ((not (fx= b 34)) nil)
-        (t (let ((pr (jstr-scan js (fx+ p 1) n nil)))
-             (and (fx> (car pr) 0) (not (and (cdr pr) (null (cdr stk)))) (rest-shape-lp js (car pr) n 4 stk)))))))
-
-  ;; rest-shape-lp at a value (or "]" when st is 1).
-  (def- rest-value ((js str) (p i64) (n i64) (st i64) (stk (list i64))) -> bool
-    (let ((b (byte js p)))
-      (cond
-        ((and (fx= st 1) (fx= b 93)) (rest-shape-lp js (fx+ p 1) n 5 (cdr stk)))
-        ((fx= b 123) (rest-shape-lp js (fx+ p 1) n 2 (cons 123 stk)))
-        ((fx= b 91) (rest-shape-lp js (fx+ p 1) n 1 (cons 91 stk)))
-        (t (let ((e (jscalar-end js p n))) (and (fx> e p) (rest-shape-lp js e n 5 stk)))))))
+        (t (bind ((ni i64) (nst i64) (nstk (list i64))) (rest-shape-step js p n st stk)
+             (if (fx< ni 0) nil (rest-shape-lp js ni n nst nstk)))))))
 
   ;; True iff raw is exactly one strictly valid JSON object (optional surrounding whitespace) whose top-level keys
   ;; are unescaped.
