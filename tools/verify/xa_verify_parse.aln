@@ -173,11 +173,15 @@
         (r (mod a d)))
     (if (= r 0) q (+ q 1))))
 
-;; Return true if a filesystem path exists and is not a directory according to sys-stat.
-(def xan-regular-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st))
-         (not (nth 3 st)))))
+;; Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+(def xan-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat path)))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok)))
+      nil
+      (let ((st (at r 1)))
+        (and (not (null st))
+             (not (nth 3 st))
+             (fx= (fxand (nth 2 st) 61440) 32768))))))
 
 ;; Format a nanosecond duration as milliseconds with one decimal place.
 (def xan-format-ms (dt-ns) -> str

@@ -762,7 +762,8 @@
          (man (get opts "manifest"))
          (entry (xac-caller-path cwd (or (xac-orig-label opts "file") man "")))
          (prog (if man
-                 (xac-abs-paths cwd (xac-manifest-dup-paths (read-file man) 0 (xac-dirname man) nil) nil)
+                 (let ((mr (xac-try-read-file man)))
+                   (if (car mr) (xac-abs-paths cwd (xac-manifest-dup-paths (cdr mr) 0 (xac-dirname man) nil) nil) nil))
                  (cons entry (xac-debug-import-paths opts cwd entry))))
          (rt (xac-debug-rt-sources cwd compiler (not (null (get opts "acr"))))))
     (list cwd prog (cdr rt) (xac-debug-maps (get opts "debug-prefix-map-rev") nil) (car rt))))
