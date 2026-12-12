@@ -629,6 +629,12 @@
     (check "h3 DATA after trailers" (null (h3/h3-parse-request (msg-wire base (list (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x" "y")))) (h3/H3Data "z"))))))
     (check "h3 SETTINGS on request stream" (null (h3/h3-parse-request (msg-wire base (list (h3/H3Settings nil))))))
     (check "h3 bad status" (null (h3/h3-parse-response (msg-wire (list (cons ":status" "2x0")) nil) nil)))
+    (check "h3 out-of-range status 600/999 rejected"
+      (and (null (h3/h3-parse-response (msg-wire (list (cons ":status" "600")) nil) nil))
+           (null (h3/h3-parse-response (msg-wire (list (cons ":status" "999")) nil) nil))))
+    (check "h3 non-IP bracketed :authority rejected"
+      (null (h3/h3-parse-request (msg-wire (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                 (cons ":authority" "[not-an-ip]") (cons ":path" "/")) nil))))
     (check "h3 smuggling request rejected"
       (null (h3/h3-parse-request (msg-wire (list (cons ":method" "GET") (cons ":path" "/a") (cons ":path" "/admin")
                                                  (cons "transfer-encoding" "chunked") (cons "content-length" "0")
