@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit 644fd2341a)",
+    "source": "bench/dw/ (commit 367c6a70b0)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, 8 pinned quiet cores, interleaved trials)",
     "rows": 1000000,
     "metric": "p50_ms",
@@ -22,14 +22,14 @@
       "parquet_6m": "5/5"
     },
     "checksum_parity_verified": true,
-    "parity_policy": "exact discrete values; finite float sums within 1e-9 rel across engines; T=1 == T=8 bit-exact internal parity",
+    "parity_policy": "suite-specific: Core 1M & ClickBench exact discrete and <1e-9 rel float checksums; Parquet 6M live-verified T=1==T=8 bit-exact + exact discrete/<1e-12 rel cross-engine; TPC-H 22Q deterministic T=8 SHA-256 + DuckDB 2.0.1 row-count and 2-decimal first-row checksum",
     "lean4_optimizer_proofs": 150,
     "lean4_proofs_commit": "3d8fc0b80"
   },
   "parquet_lake": {
     "source": "bench/dw/bench_w8b_parquet_lake.aln",
     "platform": "Linux x86-64 (AMD EPYC Genoa)",
-    "affinity": "taskset -c 128-135 (87.4% idle)",
+    "affinity": "taskset -c 56-63 (91.8% idle)",
     "build": "stock -O2",
     "rows": 6000000,
     "row_groups": 60,
@@ -44,8 +44,8 @@
       "chdb": "4.5.1"
     },
     "wins": "5/5",
-    "scan_stats_exact_match": true,
-    "t1_t8_result_bits_exact_match": true,
+    "internal_t1_t8_exact_match": true,
+    "internal_scan_stats_exact_match": true,
     "cross_engine_parity": "exact discrete values; finite float sums within 1e-12 relative tolerance",
     "before_ms": {
       "PQ1_FOOTER_META": 0.375,
@@ -55,53 +55,53 @@
       "PQ5_ZSTD_PRUNED": 1.143
     },
     "after_ms": {
-      "PQ1_FOOTER_META": 0.309,
-      "PQ2_PRUNED_5PCT": 2.726,
-      "PQ3_TPCH_Q6_DISK": 4.071,
-      "PQ4_TPCH_Q1_DISK": 29.512,
-      "PQ5_ZSTD_PRUNED": 1.589
+      "PQ1_FOOTER_META": 0.279,
+      "PQ2_PRUNED_5PCT": 2.055,
+      "PQ3_TPCH_Q6_DISK": 3.578,
+      "PQ4_TPCH_Q1_DISK": 25.809,
+      "PQ5_ZSTD_PRUNED": 1.452
     },
     "rivals_ms": {
       "PQ1_FOOTER_META": {
-        "aliendw": 0.309,
-        "duckdb": 2.072,
-        "polars": 6.92,
-        "datafusion": 1.125,
-        "chdb": 89.271
+        "aliendw": 0.279,
+        "duckdb": 1.863,
+        "polars": 4.507,
+        "datafusion": 0.74,
+        "chdb": 62.485
       },
       "PQ2_PRUNED_5PCT": {
-        "aliendw": 2.726,
-        "duckdb": 5.041,
-        "polars": 2.916,
-        "datafusion": 6.397,
-        "chdb": 62.653
+        "aliendw": 2.055,
+        "duckdb": 4.114,
+        "polars": 2.625,
+        "datafusion": 4.765,
+        "chdb": 57.741
       },
       "PQ3_TPCH_Q6_DISK": {
-        "aliendw": 4.071,
-        "duckdb": 8.198,
-        "polars": 4.86,
-        "datafusion": 11.61,
-        "chdb": 70.67
+        "aliendw": 3.578,
+        "duckdb": 7.07,
+        "polars": 4.189,
+        "datafusion": 9.792,
+        "chdb": 67.095
       },
       "PQ4_TPCH_Q1_DISK": {
-        "aliendw": 29.512,
-        "duckdb": 31.364,
-        "polars": 42.144,
-        "datafusion": 57.015,
-        "chdb": 135.45
+        "aliendw": 25.809,
+        "duckdb": 28.796,
+        "polars": 38.581,
+        "datafusion": 52.276,
+        "chdb": 121.988
       },
       "PQ5_ZSTD_PRUNED": {
-        "aliendw": 1.589,
-        "duckdb": 4.808,
-        "polars": 2.633,
-        "datafusion": 6.305,
-        "chdb": 119.258
+        "aliendw": 1.452,
+        "duckdb": 3.985,
+        "polars": 2.246,
+        "datafusion": 4.612,
+        "chdb": 105.082
       }
     }
   },
   "tpch22_dynamic_aql": {
     "source": "bench/dw/bench_w8a_tpch22_aql.aln",
-    "affinity": "taskset -c 128-135 (92.8% idle)",
+    "affinity": "taskset -c 48-55 (93.2% idle)",
     "scale_factor": 1,
     "threads": 8,
     "interleaved_trials": 3,
@@ -110,153 +110,153 @@
       "datafusion": "55.0.0"
     },
     "wins": "22/22",
-    "internal_t1_t8_sha256_parity_22_of_22": true,
-    "cross_engine_parity": "row-count and checksum parity against DuckDB 2.0.1 (exact discrete; 2-decimal rounded float checksum)",
-    "total_ms": 312.04,
+    "t8_sha256_deterministic_22_of_22": true,
+    "cross_engine_parity": "DuckDB 2.0.1 row-count and first-row 2-decimal rounded checksum parity",
+    "total_ms": 331.08,
     "rivals_total_ms": {
-      "duckdb_2_0_1": 785.58,
-      "datafusion_55_0": 1166.18
+      "duckdb_2_0_1": 815.67,
+      "datafusion_55_0": 1201.8
     },
     "queries_ms": {
-      "Q1": 15.408,
-      "Q2": 3.764,
-      "Q3": 11.944,
-      "Q4": 8.236,
-      "Q5": 11.146,
-      "Q6": 4.807,
-      "Q7": 20.03,
-      "Q8": 17.26,
-      "Q9": 35.338,
-      "Q10": 16.487,
-      "Q11": 3.814,
-      "Q12": 11.799,
-      "Q13": 12.951,
-      "Q14": 5.423,
-      "Q15": 5.76,
-      "Q16": 5.336,
-      "Q17": 10.602,
-      "Q18": 23.159,
-      "Q19": 10.142,
-      "Q20": 15.678,
-      "Q21": 56.044,
-      "Q22": 6.908
+      "Q1": 15.191,
+      "Q2": 3.616,
+      "Q3": 14.14,
+      "Q4": 8.154,
+      "Q5": 10.365,
+      "Q6": 3.863,
+      "Q7": 19.099,
+      "Q8": 15.199,
+      "Q9": 36.443,
+      "Q10": 19.716,
+      "Q11": 5.411,
+      "Q12": 12.556,
+      "Q13": 13.873,
+      "Q14": 5.844,
+      "Q15": 6.174,
+      "Q16": 5.649,
+      "Q17": 10.886,
+      "Q18": 24.254,
+      "Q19": 9.657,
+      "Q20": 16.067,
+      "Q21": 67.388,
+      "Q22": 7.531
     },
     "queries_rivals_ms": {
       "Q1": {
-        "aliendw": 15.408,
-        "duckdb": 24.076,
-        "datafusion": 29.191
+        "aliendw": 15.191,
+        "duckdb": 24.539,
+        "datafusion": 28.898
       },
       "Q2": {
-        "aliendw": 3.764,
-        "duckdb": 11.013,
-        "datafusion": 28.456
+        "aliendw": 3.616,
+        "duckdb": 11.404,
+        "datafusion": 29.614
       },
       "Q3": {
-        "aliendw": 11.944,
-        "duckdb": 18.823,
-        "datafusion": 29.761
+        "aliendw": 14.14,
+        "duckdb": 18.206,
+        "datafusion": 28.525
       },
       "Q4": {
-        "aliendw": 8.236,
-        "duckdb": 15.625,
-        "datafusion": 18.719
+        "aliendw": 8.154,
+        "duckdb": 15.739,
+        "datafusion": 18.728
       },
       "Q5": {
-        "aliendw": 11.146,
-        "duckdb": 19.711,
-        "datafusion": 104.206
+        "aliendw": 10.365,
+        "duckdb": 20.229,
+        "datafusion": 104.435
       },
       "Q6": {
-        "aliendw": 4.807,
-        "duckdb": 7.648,
-        "datafusion": 13.131
+        "aliendw": 3.863,
+        "duckdb": 7.702,
+        "datafusion": 13.683
       },
       "Q7": {
-        "aliendw": 20.03,
-        "duckdb": 25.022,
-        "datafusion": 33.011
+        "aliendw": 19.099,
+        "duckdb": 23.307,
+        "datafusion": 30.366
       },
       "Q8": {
-        "aliendw": 17.26,
-        "duckdb": 25.158,
-        "datafusion": 97.262
+        "aliendw": 15.199,
+        "duckdb": 25.231,
+        "datafusion": 98.971
       },
       "Q9": {
-        "aliendw": 35.338,
-        "duckdb": 47.118,
-        "datafusion": 147.462
+        "aliendw": 36.443,
+        "duckdb": 48.944,
+        "datafusion": 142.475
       },
       "Q10": {
-        "aliendw": 16.487,
-        "duckdb": 20.92,
-        "datafusion": 27.85
+        "aliendw": 19.716,
+        "duckdb": 21.943,
+        "datafusion": 27.538
       },
       "Q11": {
-        "aliendw": 3.814,
-        "duckdb": 6.412,
-        "datafusion": 9.154
+        "aliendw": 5.411,
+        "duckdb": 6.58,
+        "datafusion": 8.933
       },
       "Q12": {
-        "aliendw": 11.799,
-        "duckdb": 18.335,
-        "datafusion": 26.788
+        "aliendw": 12.556,
+        "duckdb": 17.534,
+        "datafusion": 26.646
       },
       "Q13": {
-        "aliendw": 12.951,
-        "duckdb": 55.947,
-        "datafusion": 22.248
+        "aliendw": 13.873,
+        "duckdb": 56.377,
+        "datafusion": 22.591
       },
       "Q14": {
-        "aliendw": 5.423,
-        "duckdb": 11.877,
-        "datafusion": 11.189
+        "aliendw": 5.844,
+        "duckdb": 12.203,
+        "datafusion": 11.284
       },
       "Q15": {
-        "aliendw": 5.76,
-        "duckdb": 9.077,
-        "datafusion": 15.177
+        "aliendw": 6.174,
+        "duckdb": 8.693,
+        "datafusion": 15.239
       },
       "Q16": {
-        "aliendw": 5.336,
-        "duckdb": 11.361,
-        "datafusion": 18.749
+        "aliendw": 5.649,
+        "duckdb": 11.578,
+        "datafusion": 18.671
       },
       "Q17": {
-        "aliendw": 10.602,
-        "duckdb": 80.078,
-        "datafusion": 113.264
+        "aliendw": 10.886,
+        "duckdb": 85.417,
+        "datafusion": 113.397
       },
       "Q18": {
-        "aliendw": 23.159,
-        "duckdb": 46.923,
-        "datafusion": 80.261
+        "aliendw": 24.254,
+        "duckdb": 48.6,
+        "datafusion": 82.583
       },
       "Q19": {
-        "aliendw": 10.142,
-        "duckdb": 19.585,
-        "datafusion": 21.048
+        "aliendw": 9.657,
+        "duckdb": 19.449,
+        "datafusion": 20.926
       },
       "Q20": {
-        "aliendw": 15.678,
-        "duckdb": 25.272,
-        "datafusion": 29.443
+        "aliendw": 16.067,
+        "duckdb": 26.717,
+        "datafusion": 31.567
       },
       "Q21": {
-        "aliendw": 56.044,
-        "duckdb": 264.833,
-        "datafusion": 273.403
+        "aliendw": 67.388,
+        "duckdb": 285.326,
+        "datafusion": 310.03
       },
       "Q22": {
-        "aliendw": 6.908,
-        "duckdb": 20.764,
-        "datafusion": 16.408
+        "aliendw": 7.531,
+        "duckdb": 19.955,
+        "datafusion": 16.698
       }
     }
   },
   "clickbench_1m_dynamic_aql": {
     "source": "bench/dw/bench_w7b_clickbench.aln",
-    "affinity": "taskset -c 104-111 (67.6% idle)",
+    "affinity": "taskset -c 56-63 (92.2% idle)",
     "threads": 8,
     "interleaved_trials": 5,
     "rivals": {
@@ -266,131 +266,131 @@
       "chdb": "4.5.1"
     },
     "wins": "13/13",
-    "total_ms": 7.87,
+    "total_ms": 4.66,
     "rivals_total_ms": {
-      "duckdb": 63.48,
-      "polars": 68.54,
-      "datafusion": 75.64,
-      "chdb": 75.83
+      "duckdb": 54.26,
+      "polars": 60.88,
+      "datafusion": 62.01,
+      "chdb": 59.2
     },
     "queries_ms": {
       "CB_Q0_COUNT": 0.003,
-      "CB_Q1_ADV_NE0": 0.574,
-      "CB_Q2_SUM_AVG": 0.272,
-      "CB_Q3_AVG_UID": 0.259,
-      "CB_Q4_DIST_UID": 0.933,
-      "CB_Q5_DIST_SP": 0.751,
-      "CB_Q6_MINMAX_D": 0.006,
-      "CB_Q7_GRP_ADV": 0.733,
-      "CB_Q8_GRP_REG": 0.835,
-      "CB_Q11_GRP_SP": 0.697,
-      "CB_Q16_GRP_UID": 1.59,
-      "CB_Q20_LIKE_G": 0.532,
-      "CB_Q21_GRP_URL": 0.685
+      "CB_Q1_ADV_NE0": 0.389,
+      "CB_Q2_SUM_AVG": 0.177,
+      "CB_Q3_AVG_UID": 0.174,
+      "CB_Q4_DIST_UID": 0.518,
+      "CB_Q5_DIST_SP": 0.35,
+      "CB_Q6_MINMAX_D": 0.008,
+      "CB_Q7_GRP_ADV": 0.424,
+      "CB_Q8_GRP_REG": 0.481,
+      "CB_Q11_GRP_SP": 0.403,
+      "CB_Q16_GRP_UID": 1.087,
+      "CB_Q20_LIKE_G": 0.287,
+      "CB_Q21_GRP_URL": 0.358
     },
     "queries_rivals_ms": {
       "CB_Q0_COUNT": {
         "aliendw": 0.003,
-        "duckdb": 0.461,
-        "chdb": 1.597,
-        "polars": 0.023,
-        "datafusion": 0.703
+        "duckdb": 0.397,
+        "chdb": 0.972,
+        "polars": 0.021,
+        "datafusion": 0.524
       },
       "CB_Q1_ADV_NE0": {
-        "aliendw": 0.574,
-        "duckdb": 1.208,
-        "chdb": 3.257,
-        "polars": 3.024,
-        "datafusion": 2.061
+        "aliendw": 0.389,
+        "duckdb": 0.836,
+        "chdb": 2.069,
+        "polars": 2.348,
+        "datafusion": 1.371
       },
       "CB_Q2_SUM_AVG": {
-        "aliendw": 0.272,
-        "duckdb": 1.273,
-        "chdb": 4.139,
-        "polars": 0.308,
-        "datafusion": 2.536
+        "aliendw": 0.177,
+        "duckdb": 0.994,
+        "chdb": 2.29,
+        "polars": 0.231,
+        "datafusion": 1.804
       },
       "CB_Q3_AVG_UID": {
-        "aliendw": 0.259,
-        "duckdb": 1.192,
-        "chdb": 3.028,
-        "polars": 0.394,
-        "datafusion": 1.69
+        "aliendw": 0.174,
+        "duckdb": 0.784,
+        "chdb": 1.9,
+        "polars": 0.371,
+        "datafusion": 1.265
       },
       "CB_Q4_DIST_UID": {
-        "aliendw": 0.933,
-        "duckdb": 9.332,
-        "chdb": 7.973,
-        "polars": 6.892,
-        "datafusion": 10.341
+        "aliendw": 0.518,
+        "duckdb": 8.099,
+        "chdb": 7.194,
+        "polars": 6.346,
+        "datafusion": 8.515
       },
       "CB_Q5_DIST_SP": {
-        "aliendw": 0.751,
-        "duckdb": 7.317,
-        "chdb": 6.279,
-        "polars": 4.064,
-        "datafusion": 8.158
+        "aliendw": 0.35,
+        "duckdb": 6.599,
+        "chdb": 5.362,
+        "polars": 3.854,
+        "datafusion": 5.328
       },
       "CB_Q6_MINMAX_D": {
-        "aliendw": 0.006,
-        "duckdb": 0.949,
-        "chdb": 2.748,
-        "polars": 0.247,
-        "datafusion": 1.182
+        "aliendw": 0.008,
+        "duckdb": 0.698,
+        "chdb": 1.983,
+        "polars": 0.181,
+        "datafusion": 1.139
       },
       "CB_Q7_GRP_ADV": {
-        "aliendw": 0.733,
-        "duckdb": 1.752,
-        "chdb": 4.267,
-        "polars": 4.043,
-        "datafusion": 3.458
+        "aliendw": 0.424,
+        "duckdb": 1.346,
+        "chdb": 3.02,
+        "polars": 3.115,
+        "datafusion": 2.227
       },
       "CB_Q8_GRP_REG": {
-        "aliendw": 0.835,
-        "duckdb": 3.356,
-        "chdb": 4.079,
-        "polars": 5.605,
-        "datafusion": 3.809
+        "aliendw": 0.481,
+        "duckdb": 1.965,
+        "chdb": 3.012,
+        "polars": 5.142,
+        "datafusion": 3.115
       },
       "CB_Q11_GRP_SP": {
-        "aliendw": 0.697,
-        "duckdb": 7.102,
-        "chdb": 6.67,
-        "polars": 10.551,
-        "datafusion": 14.506
+        "aliendw": 0.403,
+        "duckdb": 6.244,
+        "chdb": 5.744,
+        "polars": 9.137,
+        "datafusion": 13.414
       },
       "CB_Q16_GRP_UID": {
-        "aliendw": 1.59,
-        "duckdb": 12.463,
-        "chdb": 15.157,
-        "polars": 9.235,
-        "datafusion": 11.797
+        "aliendw": 1.087,
+        "duckdb": 10.895,
+        "chdb": 12.466,
+        "polars": 8.635,
+        "datafusion": 10.107
       },
       "CB_Q20_LIKE_G": {
-        "aliendw": 0.532,
-        "duckdb": 7.613,
-        "chdb": 7.323,
-        "polars": 10.905,
-        "datafusion": 5.848
+        "aliendw": 0.287,
+        "duckdb": 6.825,
+        "chdb": 5.961,
+        "polars": 10.266,
+        "datafusion": 5.231
       },
       "CB_Q21_GRP_URL": {
-        "aliendw": 0.685,
-        "duckdb": 9.459,
-        "chdb": 9.311,
-        "polars": 13.25,
-        "datafusion": 9.549
+        "aliendw": 0.358,
+        "duckdb": 8.574,
+        "chdb": 7.224,
+        "polars": 11.232,
+        "datafusion": 7.966
       }
     }
   },
   "binary_sizes": {
-    "wasm_lite_stripped_raw_bytes": 43243,
-    "wasm_lite_stripped_gzip_bytes": 16630,
+    "wasm_lite_stripped_raw_bytes": 43116,
+    "wasm_lite_stripped_gzip_bytes": 16633,
     "wasm_full_stripped_raw_bytes": 1944299,
     "wasm_full_stripped_gzip_bytes": 579045,
-    "aarch64_lite_obj_bytes": 106264,
-    "aarch64_lite_obj_gzip_bytes": 39526,
-    "cli_x86_64_raw_bytes": 9651520,
-    "cli_x86_64_gzip_bytes": 2840360
+    "aarch64_lite_obj_bytes": 106248,
+    "aarch64_lite_obj_gzip_bytes": 39860,
+    "cli_x86_64_raw_bytes": 9787280,
+    "cli_x86_64_gzip_bytes": 2876081
   },
   "workloads": {
     "q1_scan_agg_t1": {
@@ -398,11 +398,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 0.6,
-        "duckdb": 1.69,
-        "polars": 3.14,
-        "datafusion": 4.59,
-        "sqlite": 51.15
+        "aliendw": 0.67,
+        "duckdb": 1.64,
+        "polars": 2.85,
+        "datafusion": 4.73,
+        "sqlite": 51.71
       }
     },
     "q1_scan_agg_t8": {
@@ -410,10 +410,10 @@
       "threads": 8,
       "unit": "ms",
       "results": {
-        "aliendw": 0.25,
-        "duckdb": 1.61,
-        "polars": 1.84,
-        "datafusion": 3.41
+        "aliendw": 0.35,
+        "duckdb": 1.39,
+        "polars": 2.05,
+        "datafusion": 3.17
       }
     },
     "q2_lowcard_group_t1": {
@@ -421,11 +421,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.5,
-        "datafusion": 7.27,
-        "duckdb": 8.09,
-        "polars": 9.81,
-        "sqlite": 297.44
+        "aliendw": 2.4,
+        "datafusion": 6.83,
+        "duckdb": 7.8,
+        "polars": 9.69,
+        "sqlite": 285.15
       }
     },
     "q2_lowcard_group_t8": {
@@ -433,10 +433,10 @@
       "threads": 8,
       "unit": "ms",
       "results": {
-        "aliendw": 0.66,
-        "polars": 2.83,
-        "duckdb": 3.87,
-        "datafusion": 5.07
+        "aliendw": 0.94,
+        "polars": 3.39,
+        "duckdb": 2.93,
+        "datafusion": 4.26
       }
     },
     "q3_highcard_topn_t1": {
@@ -444,11 +444,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.56,
-        "datafusion": 13.72,
-        "duckdb": 16.84,
-        "polars": 30.13,
-        "sqlite": 436.91
+        "aliendw": 2.17,
+        "datafusion": 14.16,
+        "duckdb": 15.33,
+        "polars": 32.02,
+        "sqlite": 452.02
       }
     },
     "q3_highcard_topn_t8": {
@@ -457,9 +457,9 @@
       "unit": "ms",
       "results": {
         "aliendw": 1.85,
-        "polars": 10.92,
-        "duckdb": 11.6,
-        "datafusion": 12.98
+        "polars": 15.16,
+        "duckdb": 8.91,
+        "datafusion": 11.34
       }
     },
     "q4_hash_join_t1": {
@@ -467,11 +467,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 3.12,
-        "datafusion": 7.14,
-        "duckdb": 7.15,
-        "polars": 16.26,
-        "sqlite": 390.42
+        "aliendw": 1.93,
+        "datafusion": 6.61,
+        "duckdb": 6.6,
+        "polars": 16.24,
+        "sqlite": 388.03
       }
     },
     "q4_hash_join_t8": {
@@ -479,10 +479,10 @@
       "threads": 8,
       "unit": "ms",
       "results": {
-        "aliendw": 0.54,
-        "duckdb": 4.83,
-        "datafusion": 6.37,
-        "polars": 6.56
+        "aliendw": 0.65,
+        "duckdb": 4.34,
+        "datafusion": 5.85,
+        "polars": 8.04
       }
     },
     "q5_str_filter_group_t1": {
@@ -490,11 +490,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 3.92,
-        "datafusion": 13.1,
-        "duckdb": 18.73,
-        "polars": 26.34,
-        "sqlite": 141.96
+        "aliendw": 3.45,
+        "datafusion": 12.86,
+        "duckdb": 17.87,
+        "polars": 25.81,
+        "sqlite": 141.01
       }
     },
     "q6_asof_join_t1": {
@@ -502,9 +502,9 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 12.06,
-        "polars": 92.11,
-        "duckdb": 241.42
+        "aliendw": 11.31,
+        "polars": 106.88,
+        "duckdb": 243.09
       }
     },
     "q7_alndw1_mmap_q1": {
@@ -512,11 +512,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw_mmap": 2.36,
-        "polars_parquet": 3.06,
-        "duckdb_parquet": 7.87,
-        "datafusion_parquet": 10.23,
-        "duckdb_file": 48.26
+        "aliendw_mmap": 2.48,
+        "polars_parquet": 3.19,
+        "duckdb_parquet": 8.43,
+        "datafusion_parquet": 10.08,
+        "duckdb_file": 51.91
       }
     },
     "q9_nullable_group_t1": {
@@ -524,11 +524,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 5.79,
-        "duckdb": 11.23,
-        "datafusion": 13.06,
-        "polars": 15.51,
-        "sqlite": 335.73
+        "aliendw": 5.64,
+        "duckdb": 10.96,
+        "datafusion": 12.94,
+        "polars": 16.63,
+        "sqlite": 334.84
       }
     },
     "q10_raw_prefix_t1": {
@@ -536,11 +536,11 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.5,
-        "datafusion": 3.74,
-        "polars": 9.18,
-        "duckdb": 13.52,
-        "sqlite": 73.2
+        "aliendw": 2.28,
+        "datafusion": 3.61,
+        "polars": 9.03,
+        "duckdb": 13.22,
+        "sqlite": 68.74
       }
     }
   }
