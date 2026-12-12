@@ -1258,29 +1258,14 @@
                 (amp (fxand tok 4095)))
            (emit-bits! out (fxor (fxshl hc cat) amp) (fx+ hl cat))))))
 
-  ;; Cold tail-called RST handler for emit-tok-chunk! (keeps emit-tok-chunk! 100% call-free!).
-  (def- emit-tok-chunk-rst! ((toks i32-vec) (i i64) (end i64) (htab i32-vec)
-                             (out !u8-vec) (pos i64) (bb i64) (bc i64) (tok i64)) -> !u8-vec
-    (let* (((o1 !u8-vec) (finish-ac-fast! out pos bb bc))
-           ((o2 !u8-vec) (emit-tok-safe! o1 htab tok))
-           (p2 (u8-vec-u32-at o2 0)))
-      (emit-tok-chunk! toks (fx+ i 1) end htab o2 p2 0 0)))
-
-  ;; Cold tail-called 0xFF byte-stuffing handler for emit-tok-chunk! (keeps emit-tok-chunk! 100% call-free!).
-  (def- emit-tok-chunk-ff! ((toks i32-vec) (i i64) (end i64) (htab i32-vec)
-                            (out !u8-vec) (pos i64) (w i64) (bm i64) (rc i64)) -> !u8-vec
-    (let* (((o1 !u8-vec) (emit-u32-slow! out pos w 24))
-           (p1 (u8-vec-u32-at o1 0)))
-      (emit-tok-chunk! toks (fx+ i 1) end htab o1 p1 bm rc)))
-
-  ;; Zero-call branchless SWAR 32-bit token chunk emitter with 4 KiB i32-vec htab (requires >= 2048 B headroom).
-  (def- emit-tok-chunk! ((toks i32-vec) (i i64) (end i64) (htab i32-vec)
-                         (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+  ;; Zero-call branchless SWAR 32-bit token chunk leaf (pauses with next index in out[56] on RST or 0xFF word).
+  (def- emit-tok-chunk-fast! ((toks i32-vec) (i i64) (end i64) (htab i32-vec)
+                              (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
     (if (fx>= i end)
-      (finish-ac-fast! out pos bb bc)
+      (u8-vec-set-u32 (finish-ac-fast! out pos bb bc) 56 i)
       (let ((tok (i32-vec-ref toks i)))
         (if (fx>= tok 67108864)
-          (emit-tok-chunk-rst! toks i end htab out pos bb bc tok)
+          (u8-vec-set-u32 (finish-ac-fast! out pos bb bc) 56 i)
           (let* ((e (i32-vec-ref htab (fxand (fxshr tok 16) 1023)))
                  (hl (fxshr e 16))
                  (hc (fxand e 65535))
@@ -1297,9 +1282,22 @@
                 (if (fx= (fxand (fxand (fx- inv 16843009) w) 2155905152) 0)
                   (let ((wle (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand w 65280) 8))
                                    (fxor (fxand (fxshr w 8) 65280) (fxshr w 24)))))
-                    (emit-tok-chunk! toks (fx+ i 1) end htab (u8-vec-set-u32 out pos wle) (fx+ pos 4) bm rc))
-                  (emit-tok-chunk-ff! toks i end htab out pos w bm rc)))
-              (emit-tok-chunk! toks (fx+ i 1) end htab out pos nbb nbc)))))))
+                    (emit-tok-chunk-fast! toks (fx+ i 1) end htab (u8-vec-set-u32 out pos wle) (fx+ pos 4) bm rc))
+                  (u8-vec-set-u32 (finish-ac-fast! out pos bb bc) 56 i)))
+              (emit-tok-chunk-fast! toks (fx+ i 1) end htab out pos nbb nbc)))))))
+
+  ;; Strictly self-tail-recursive SWAR token chunk driver (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- emit-tok-chunk! ((toks i32-vec) (i i64) (end i64) (htab i32-vec)
+                         (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (let* (((o1 !u8-vec) (emit-tok-chunk-fast! toks i end htab out pos bb bc))
+           (ni (u8-vec-u32-at o1 56)))
+      (if (fx>= ni end)
+        o1
+        (let* (((o2 !u8-vec) (emit-tok-safe! o1 htab (i32-vec-ref toks ni)))
+               (p2 (u8-vec-u32-at o2 0))
+               (b2 (fxor (u8-vec-u32-at o2 12) (fxshl (u8-vec-u32-at o2 16) 32)))
+               (c2 (u8-vec-u32-at o2 20)))
+          (emit-tok-chunk! toks (fx+ ni 1) end htab o2 p2 b2 c2)))))
 
   ;; Packs 1024-entry i32-vec htab into a 4096-byte u8-vec via AVX2 flt=12 bpp=0 for R5 flt=14/15 emission.
   (def- pack-htab-u8 ((htab i32-vec)) -> u8-vec
@@ -1630,15 +1628,18 @@
       h
       (read-r5-hist! tb (fx+ i 1) (i64-vec-set h i (u8-vec-u32-at tb (fx+ 64 (fxshl i 2)))))))
 
-  ;; Ensures tok_out !u8-vec has at least need bytes of free space (grows by doubling, preserving header+hist+tokens).
+  ;; Ensures tok_out !u8-vec has at least need bytes of free space (bounded by 64 MiB; sets err=3 for banded fallback).
   (def- grow-tok-u8! ((tb !u8-vec) (need i64)) -> !u8-vec
     (let ((pos (u8-vec-u32-at tb 0)) (cap (u8-vec-u32-at tb 4)))
-      (if (fx<= (fx+ pos need) cap)
-        tb
-        (let* ((ncap0 (fxshl cap 1))
-               (ncap (if (fx< ncap0 (fx+ pos need)) (fx+ pos need) ncap0))
-               ((nt !u8-vec) (u8-vec-copy (u8-vec-make ncap 0) 0 tb 0 pos)))
-          (u8-vec-set-u32 nt 4 ncap)))))
+      (cond
+        ((fx<= (fx+ pos need) cap) tb)
+        ((or (fx< need 0) (fx> (fx+ pos need) 67108864)) (u8-vec-set-u32 tb 24 3))
+        (t
+         (let* ((ncap0 (fxshl cap 1))
+                (ncap1 (if (fx< ncap0 (fx+ pos need)) (fx+ pos need) ncap0))
+                (ncap (if (fx> ncap1 67108864) 67108864 ncap1))
+                ((nt !u8-vec) (u8-vec-copy (u8-vec-make ncap 0) 0 tb 0 pos)))
+           (u8-vec-set-u32 nt 4 ncap))))))
 
   ;; Appends tokens ft[i..ntoks) and increments hist at tb[64..4160) for a partial bottom row in encode-opt-direct.
   (def- append-tok-hist! ((ft i32-vec) (i i64) (ntoks i64) (pos i64) (tb !u8-vec)) -> !u8-vec
@@ -1664,11 +1665,13 @@
       (if (not (fx= err 0))
         (u8-vec-set-u32 tb 24 err)
         (let* ((ntoks (i32-vec-ref ft 0))
-               ((tb1 !u8-vec) (grow-tok-u8! tb (fxshl (fx- ntoks 16) 2)))
-               ((tb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb1 28 (fx+ (i32-vec-ref ft 3) 2048))
-                                                              32 (fx+ (i32-vec-ref ft 4) 2048))
-                                              36 (fx+ (i32-vec-ref ft 5) 2048))))
-          (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))
+               ((tb1 !u8-vec) (grow-tok-u8! tb (fxshl (fx- ntoks 16) 2))))
+          (if (not (fx= (u8-vec-u32-at tb1 24) 0))
+            tb1
+            (let (((tb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb1 28 (fx+ (i32-vec-ref ft 3) 2048))
+                                                                 32 (fx+ (i32-vec-ref ft 4) 2048))
+                                                 36 (fx+ (i32-vec-ref ft 5) 2048))))
+              (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))))
 
   ;; Pass-1 opt MCU-row loop using R5 flt=15 mode 4/5 (FDCT+vpmulhuw quant -> u32 tokens + u32[1024] hist, reusing 1 strip).
   (def- encode-opt-rows-r5! ((cfg EncCfg) (my i64) (mrows i64) (mode i64) (etab u8-vec)
@@ -1684,14 +1687,16 @@
           (let (((tb1 !u8-vec) (encode-opt-row-fallback! cfg s1 my tb)))
             (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb1))
           (let* ((need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280))))
-                 ((tb1 !u8-vec) (grow-tok-u8! tb need))
-                 ((tb2 !u8-vec) (call-r5-enc-row mode tb1 pw s1 etab mc))
-                 (done (u8-vec-u32-at tb2 56))
-                 (e2 (u8-vec-u32-at tb2 24)))
-            (cond
-              ((not (fx= e2 0)) tb2)
-              ((fx= done mc) (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb2))
-              (t (u8-vec-set-u32 tb2 24 3))))))))
+                 ((tb1 !u8-vec) (grow-tok-u8! tb need)))
+            (if (not (fx= (u8-vec-u32-at tb1 24) 0))
+              tb1
+              (let* (((tb2 !u8-vec) (call-r5-enc-row mode tb1 pw s1 etab mc))
+                     (done (u8-vec-u32-at tb2 56))
+                     (e2 (u8-vec-u32-at tb2 24)))
+                (cond
+                  ((not (fx= e2 0)) tb2)
+                  ((fx= done mc) (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab s1 tb2))
+                  (t (u8-vec-set-u32 tb2 24 3))))))))))
 
   ;; Emits ntok u32 tokens from u8-vec tb[4160..] directly via R5 flt=14 SWAR emitter in bounded chunks.
   (def- emit-tok-u8-r5! ((tb u8-vec) (tidx i64) (tend i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
@@ -1719,30 +1724,32 @@
     (let* ((mode (if (eq (enccfg-sub cfg) 'gray) 4 5))
            (mrows (enccfg-mcu-rows cfg)) (mc (enccfg-mcu-cols cfg))
            (etab (build-r5-enc-tab cfg (u8-vec-make 0 0)))
-           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 256 64))))
-           (ic (if (fx< est-tok 262144) 262144 est-tok))
-           ((tb0 !u8-vec) (u8-vec-make ic 0))
-           ((tb1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 tb0 0 4160) 4 ic))
-           ((tb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb1 28 2048) 32 2048) 36 2048))
-           ((strip0 !u8-vec) (make-strip-buf (enccfg-sub cfg) (enccfg-pad-w cfg)))
-           ((tbf !u8-vec) (encode-opt-rows-r5! cfg 0 mrows mode etab strip0 tb2))
-           (err (u8-vec-u32-at tbf 24)))
-      (cond
-        ((fx= err 3) (res/Err ""))
-        ((not (fx= err 0)) (res/Err "jpeg: internal coefficient range invariant violated"))
-        (t
-         (let* ((mhist (read-r5-hist! tbf 0 (i64-vec-make 1025 0)))
-                (end-tok (fxshr (u8-vec-u32-at tbf 0) 2))
-                (tbu (freeze-u8-enc tbf)))
-           (match (build-opt-huff-from-toks cfg mhist)
-             ((res/Err e) (res/Err e))
-             ((res/Ok hts)
-              (let* ((dc0 (huffset-dc0 hts)) (ac0 (huffset-ac0 hts))
-                     (dc1 (huffset-dc1 hts)) (ac1 (huffset-ac1 hts))
-                     (htab (build-packed-htab dc0 ac0 dc1 ac1))
-                     (hu8 (pack-htab-u8 htab))
-                     (max-out (enccfg-max-out cfg))
-                     (est (fxshr (fx* (enccfg-h cfg) (enccfg-row-b cfg)) 2))
+           (est-tok (fx+ 4160 (fx* (fx* mc mrows) (if (fx= mode 5) 256 64)))))
+      (if (fx> est-tok 67108864)
+        (res/Err "")
+        (let* ((ic (if (fx< est-tok 262144) 262144 est-tok))
+               ((tb0 !u8-vec) (u8-vec-make ic 0))
+               ((tb1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 tb0 0 4160) 4 ic))
+               ((tb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb1 28 2048) 32 2048) 36 2048))
+               ((strip0 !u8-vec) (make-strip-buf (enccfg-sub cfg) (enccfg-pad-w cfg)))
+               ((tbf !u8-vec) (encode-opt-rows-r5! cfg 0 mrows mode etab strip0 tb2))
+               (err (u8-vec-u32-at tbf 24)))
+          (cond
+            ((fx= err 3) (res/Err ""))
+            ((not (fx= err 0)) (res/Err "jpeg: internal coefficient range invariant violated"))
+            (t
+             (let* ((mhist (read-r5-hist! tbf 0 (i64-vec-make 1025 0)))
+                    (end-tok (fxshr (u8-vec-u32-at tbf 0) 2))
+                    (tbu (freeze-u8-enc tbf)))
+               (match (build-opt-huff-from-toks cfg mhist)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok hts)
+                  (let* ((dc0 (huffset-dc0 hts)) (ac0 (huffset-ac0 hts))
+                         (dc1 (huffset-dc1 hts)) (ac1 (huffset-ac1 hts))
+                         (htab (build-packed-htab dc0 ac0 dc1 ac1))
+                         (hu8 (pack-htab-u8 htab))
+                         (max-out (enccfg-max-out cfg))
+                         (est (fxshr (fx* (enccfg-h cfg) (enccfg-row-b cfg)) 2))
                      (cap1 (if (fx< est 8192) 8192 est))
                      (cap2 (if (fx> cap1 1048576) 1048576 cap1))
                      (init-cap (if (fx> cap2 max-out) max-out cap2))
@@ -1760,7 +1767,7 @@
                 (cond
                   ((fx= oerr 1) (res/Err "jpeg: encoded output exceeds max-output-bytes"))
                   ((not (fx= oerr 0)) (res/Err "jpeg: internal coefficient range invariant violated"))
-                  (t (res/Ok (bytes-from-tvec o8 64 nbytes))))))))))))
+                  (t (res/Ok (bytes-from-tvec o8 64 nbytes))))))))))))))
 
   ;; Band-tokenized JPEG encoder (routes Gray8/Y420 dri==0 through R5 flt=15 fast or 2-pass opt; portable fallback).
   (def- encode-parallel-bands ((cfg EncCfg) (opt bool)) -> (res/Result str str)
