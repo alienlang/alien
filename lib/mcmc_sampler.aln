@@ -274,43 +274,49 @@
   (struct HmcChunk (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64)
                    (i i64) (eps f64) (state Adapt) (yes i64) (bad i64))
 
-  ;; Runs up to `stop` HMC transitions inside one thread-local arena, reusing momentum buffer v.
+  ;; Executes one HMC leapfrog transition and Metropolis decision, returning (nq, nlp, ng, la, acc, div).
+  (def- hmc-step ((cfg HmcCfg) (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64) (nh i64) (nl i64)
+                  (eps f64)) -> (values f64-vec f64 f64-vec f64 bool bool)
+    (let* ((n (hmccfg-n cfg))
+           ((v0 !f64-vec) (refresh-kick! h l cg (f64* 0.5 eps) 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
+           (ke0 (f64-vec-ref v0 n)))
+      (if (not (fin-p ke0))
+        (values cq clp cg (p/log-zero) nil t)
+        (bind (ok q nlp ng ke1) (leap-inner! (hmccfg-target cfg) cq n (hmccfg-leaps cfg) eps v0)
+          (if (not ok)
+            (values cq clp cg (p/log-zero) nil t)
+            (let ((ratio (f64+ (f64- nlp clp) (f64- ke0 ke1))))
+              (if (not (fin-p ratio))
+                (values cq clp cg (p/log-zero) nil t)
+                (let* ((good (not (f64< ratio 0.0)))
+                       (yes1 (or good (f64< (m/log (sm-unit nh nl)) ratio))))
+                  (values (if yes1 q cq) (if yes1 nlp clp) (if yes1 ng cg)
+                          (if good 0.0 ratio) yes1 nil)))))))))
+
+  ;; Packs chunk exit state into a 5-tuple so h.arena.exit promotes all surviving buffers cleanly without IPA-ret splitting.
+  (def- save-hmc-chunk ((cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64) (i i64) (eps f64)
+                        (state Adapt) (yes i64) (bad i64) (out f64-vec))
+      -> (tuple HmcChunk f64-vec i64 i64 i64)
+    (vec (make-HmcChunk cq clp cg h l i eps state yes bad) out i yes bad))
+
+  ;; Runs up to `stop` HMC transitions inside one thread-local arena (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- hmc-chunk! ((cfg HmcCfg) (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64)
                     (i i64) (stop i64) (base-d i64) (eps f64) (state Adapt)
-                    (yes i64) (bad i64) (out !f64-vec)) -> (pair HmcChunk f64-vec)
+                    (yes i64) (bad i64) (out !f64-vec)) -> (tuple HmcChunk f64-vec i64 i64 i64)
     (if (fx>= i stop)
-      (cons (make-HmcChunk cq clp cg h l i eps state yes bad) out)
-      (let* ((n (hmccfg-n cfg)) (warm (hmccfg-warm cfg)) (j (fx+ i 1))
-             ((v0 !f64-vec) (refresh-kick! h l cg (f64* 0.5 eps) 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
-             (ke0 (f64-vec-ref v0 n)))
+      (save-hmc-chunk cq clp cg h l i eps state yes bad out)
+      (let ((n (hmccfg-n cfg)) (warm (hmccfg-warm cfg)) (j (fx+ i 1)))
         (sm-skip h l (fx* 2 n) h1 l1
           (sm-next h1 l1 nh nl
-            (if (not (fin-p ke0))
-              (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
-              (bind (ok q nlp ng ke1) (leap-inner! (hmccfg-target cfg) cq n (hmccfg-leaps cfg) eps v0)
-                (if (not ok)
-                  (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
-                  (let ((ratio (f64+ (f64- nlp clp) (f64- ke0 ke1))))
-                    (if (not (fin-p ratio))
-                      (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
-                      (let* ((good (not (f64< ratio 0.0)))
-                             (yes1 (or good (f64< (m/log (sm-unit nh nl)) ratio))))
-                        (hmc-advance! cfg (if yes1 q cq) (if yes1 nlp clp) (if yes1 ng cg)
-                          (if good 0.0 ratio) yes1 nil nh nl i j stop base-d eps state yes bad out))))))))))))
-
-  ;; Records warmup adaptation or post-warmup draw inside the chunk arena, then loops to the next transition.
-  (def- hmc-advance! ((cfg HmcCfg) (nq f64-vec) (nlp f64) (ng f64-vec) (la f64) (acc bool) (div bool)
-                      (nh i64) (nl i64) (i i64) (j i64) (stop i64) (base-d i64)
-                      (eps f64) (state Adapt) (yes i64) (bad i64) (out !f64-vec)) -> (pair HmcChunk f64-vec)
-    (let ((warm (hmccfg-warm cfg)) (n (hmccfg-n cfg)))
-      (if (fx< i warm)
-        (if (hmccfg-adapt cfg)
-          (let ((up (adapt-step state (m/exp la) j (fx= j warm))))
-            (hmc-chunk! cfg nq nlp ng nh nl j stop base-d (cdr up) (car up) yes bad out))
-          (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state yes bad out))
-        (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state
-          (fx+ yes (if acc 1 0)) (fx+ bad (if div 1 0))
-          (store! nq (fx* (fx- i base-d) n) 0 n out)))))
+            (bind (nq nlp ng la acc div) (hmc-step cfg cq clp cg h l nh nl eps)
+              (if (fx< i warm)
+                (if (hmccfg-adapt cfg)
+                  (let ((up (adapt-step state (m/exp la) j (fx= j warm))))
+                    (hmc-chunk! cfg nq nlp ng nh nl j stop base-d (cdr up) (car up) yes bad out))
+                  (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state yes bad out))
+                (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state
+                  (fx+ yes (if acc 1 0)) (fx+ bad (if div 1 0))
+                  (store! nq (fx* (fx- i base-d) n) 0 n out)))))))))
 
   ;; Outer arena-chunked HMC chain driver: 256 draws per thread-local arena (zero GC pauses on pmap-vec!).
   (def- hmc-chain! ((cfg HmcCfg) (st HmcChunk) (out !f64-vec)) -> McmcChain
@@ -321,11 +327,12 @@
                (warm (hmccfg-warm cfg)) (n (hmccfg-n cfg))
                (base-d (if (fx> i warm) i warm))
                (nd (if (fx> stop base-d) (fx- stop base-d) 0))
+               (cq (hmcchunk-cq st)) (clp (hmcchunk-clp st)) (cg (hmcchunk-cg st))
+               (h (hmcchunk-h st)) (l (hmcchunk-l st)) (eps (hmcchunk-eps st))
+               (ast (hmcchunk-state st)) (yes (hmcchunk-yes st)) (bad (hmcchunk-bad st))
                (res (with-arena
-                      (hmc-chunk! cfg (hmcchunk-cq st) (hmcchunk-clp st) (hmcchunk-cg st)
-                        (hmcchunk-h st) (hmcchunk-l st) i stop base-d (hmcchunk-eps st) (hmcchunk-state st)
-                        (hmcchunk-yes st) (hmcchunk-bad st) (f64-vec-make (fx* n nd) 0.0))))
-               (st1 (car res)) (draws (cdr res))
+                      (hmc-chunk! cfg cq clp cg h l i stop base-d eps ast yes bad (f64-vec-make (fx* n nd) 0.0))))
+               (st1 (at res 0)) (draws (at res 1))
                ((out1 !f64-vec) (if (fx= nd 0) out (store! draws (fx* (fx- base-d warm) n) 0 (fx* n nd) out))))
           (hmc-chain! cfg st1 out1)))))
 
