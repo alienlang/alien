@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5647,6 +5647,16 @@ func xaBeX64FpxPreconds(rtMod any) any {
 	return p
 }
 
+// Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+// local
+func xaBeX64FpxFixBatches(cur any, prev any, acc any) any {
+	if alEq(cur, prev) {
+		return xaRevPrepend(acc, prev)
+	} else {
+		return xaBeX64FpxFixBatches(alTail(cur), prev, alCons(alHead(xaAirOptLCoalesceBlk(alHead(cur))), acc))
+	}
+}
+
 // Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 // local
 func xaBeX64FpxRewriteBlocks(bs any, b any, fn any, flags any, n any, rev any) any {
@@ -5656,7 +5666,17 @@ func xaBeX64FpxRewriteBlocks(bs any, b any, fn any, flags any, n any, rev any) a
 		blk := xaAirVBlkAt(bs, b)
 		is := xaAirBlkInsts(blk)
 		r := xaBeX64FpxRewrite(xaBeX64VecToList(is), fn, blk, flags, n, nil, rev)
-		return xaBeX64FpxRewriteBlocks(bs, alWrap((b + 1)), fn, flags, alAt(r, 0), alAt(r, 1))
+		rev1 := alAt(r, 1)
+		rev2 := func() any {
+			if (pairp(rev1) &&
+				(!(alEq(alTail(rev1), rev))) &&
+				alTruthy(xaAirOptLHasBatchAttrP(is, 0, alLen(is)))) {
+				return xaBeX64FpxFixBatches(rev1, rev, nil)
+			} else {
+				return rev1
+			}
+		}()
+		return xaBeX64FpxRewriteBlocks(bs, alWrap((b + 1)), fn, flags, alAt(r, 0), rev2)
 	}
 }
 

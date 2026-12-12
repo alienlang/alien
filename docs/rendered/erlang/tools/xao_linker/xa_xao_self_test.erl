@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 12 effectful]
+% [Alien pure view (erlang) | 49 fns, 0 structs | 13 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2, xal_st_dbg_parity/0, xal_st_cgroup_workers/0]).
+-export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2, xal_st_dbg_parity/0, xal_st_cgroup_workers/0, xal_st_comp_err_order/0]).
 
 %% Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
 % -spec xal_emit_rip(xal_strlist(), list(xal_intstrpair()), integer(), string(), string()) -> any().
@@ -2434,6 +2434,40 @@ xal_st_cgroup_workers() ->
                         false -> nil
                     end
                 end
+            end
+        end
+    end.
+
+%% Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_st_comp_err_order() -> string() | nil.
+xal_st_comp_err_order() ->
+    MkJob = fun(Idx, Nm, Sz) -> al_vec([
+            user,
+            "",
+            ("/nonexistent/xal_st_" ++ Nm),
+            ("o" ++ al_str(Idx) ++ "_"),
+            al_vec([Nm, "", "/tmp", Idx, "0000000000000000", Nm, "x86_64-linux", ""]),
+            "/tmp/xal_st_unused.xao2",
+            Sz,
+            ""
+        ]) end,
+    Jobs = [MkJob(0, "u0.aln", 10), MkJob(1, "u1.aln", 50), MkJob(2, "u2.aln", 200), MkJob(3, "u3.aln", 500)],
+    Tagged = xal_tag_comp_jobs(Jobs, 0, nil),
+    Pick = xal_comp_take_earliest(lists:reverse(Tagged), 3, nil, nil),
+    P0 = al_car(Pick),
+    Err2 = xal_run_compile_jobs(Jobs, 2),
+    Err4 = xal_run_compile_jobs(Jobs, 4),
+    Want = "Source changed during XAO build: u0.aln",
+    case ((P0 =:= nil orelse P0 =:= []) orelse
+        (not (al_at(P0, 0) =:= 0)) orelse
+        (not (xal_list_len(al_cdr(Pick)) =:= 2))) of
+        true -> "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit";
+        false -> case (not (Err2 =:= Want)) of
+            true -> ("comp-err-order self-test (--workers 2): expected " ++ Want ++ ", got " ++ case Err2 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> "nil" end);
+            false -> case (not (Err4 =:= Want)) of
+                true -> ("comp-err-order self-test (--workers 4): expected " ++ Want ++ ", got " ++ case Err4 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> "nil" end);
+                false -> nil
             end
         end
     end.

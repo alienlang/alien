@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -137,7 +137,7 @@ def xa_air_opt_l_mark_batch_insts(insts, i, n, batch_map, acc):
         return xa_air_list_to_vec(reverse(acc))
     else:
         ins = xa_air_opt_l_clear_batch_inst(al_vec_ref(insts, i))
-        bval = batch_map.get(i)
+        bval = (None if (batch_map is None) else batch_map.get(i))
         nins = (
             ins
             if (bval is None)
@@ -192,29 +192,48 @@ def xa_air_opt_l_scan_coalesce(insts, i, n, leader_idx, members, total, batch_ma
         else:
             return xa_air_opt_l_scan_coalesce(insts, al_wrap((i + 1)), n, leader_idx, members, total, batch_map)
 
-# Annotates coalesced allocation batches within a single basic block.
+# True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+def xa_air_opt_l_has_batch_attr_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        if (al_equal(str(xa_air_inst_op(ins)), "l.alloc") and
+            al_truthy((
+                lambda at:
+                    (
+                        al_or(
+                            xa_air_v_has_attr_p(at, "alloc-batch-total"),
+                            lambda: xa_air_v_has_attr_p(at, "alloc-batch-member")
+                        )
+                        if pairp(at)
+                        else None
+                    )
+            )(xa_air_inst_attrs(ins)))):
+            return True
+        else:
+            return xa_air_opt_l_has_batch_attr_p(insts, al_wrap((i + 1)), n)
+
+# Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 def xa_air_opt_l_coalesce_blk(blk):
     insts = xa_air_blk_insts(blk)
     n = al_len(insts)
-    if (n < 2):
+    bm = (None if (n < 2) else xa_air_opt_l_scan_coalesce(insts, 0, n, -1, None, 0, None))
+    if ((bm is None) and (not al_truthy(xa_air_opt_l_has_batch_attr_p(insts, 0, n)))):
         return cons(blk, None)
     else:
-        bm = xa_air_opt_l_scan_coalesce(insts, 0, n, -1, None, 0, None)
-        if (bm is None):
-            return cons(blk, None)
-        else:
-            ninsts = xa_air_opt_l_mark_batch_insts(insts, 0, n, bm, None)
-            return cons(
-                xa_air_mk_blk(
-                    xa_air_blk_id(blk),
-                    xa_air_blk_name(blk),
-                    xa_air_blk_params(blk),
-                    ninsts,
-                    xa_air_blk_term(blk),
-                    xa_air_blk_attrs(blk)
-                ),
-                True
-            )
+        ninsts = xa_air_opt_l_mark_batch_insts(insts, 0, n, bm, None)
+        return cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            ),
+            True
+        )
 
 # Runs allocation-coalescing batch annotation across every block in a block vector.
 def xa_air_opt_l_coalesce_blks(blocks, b, nb, acc, changed):

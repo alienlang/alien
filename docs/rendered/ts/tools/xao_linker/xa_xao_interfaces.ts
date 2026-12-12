@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 41 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -119,13 +119,13 @@ export function xalHashBatchLoop(items: readonly XalIntstrpair[], acc: XalVeclis
     const p = tail(it);
     const st = xalStatQuiet(p);
     if ((!al_truthy(xalRegStatP(st)))) {
-      return [sym("err"), ("Source file not found or not a regular file: " + p)];
+      return [sym("err"), idx, ("Source file not found or not a regular file: " + p)];
     } else {
       const sz = head(st);
       const mt = head(tail(st));
       const src = xalReadInput(p);
       if ((src === null)) {
-        return [sym("err"), ("Cannot read source file: " + p)];
+        return [sym("err"), idx, ("Cannot read source file: " + p)];
       } else {
         return xalHashBatchLoop(tail(items), cons([idx, p, sz, mt, xalHash16(src)], acc));
       }
@@ -186,28 +186,34 @@ export function xalInsertHashBatch(ents: XalVeclist, hmap: XalIdxvecmap): XalIdx
   }
 }
 
-/** Collect results from all spawned hashing workers, preserving the first I/O error if any. */
+/** Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any. */
 /** @caps !actors */
-export function xalRecvHashBatches(rem: bigint, hmap: XalIdxvecmap, firstErr: unknown): unknown {
+export function xalRecvHashBatches(rem: bigint, hmap: XalIdxvecmap, bestIdx: bigint, firstErr: unknown): unknown {
   if ((rem <= 0n)) {
     return [hmap, firstErr];
   } else {
     const res = (() => {
       const __xar_msg = recv(); // recv-match
-      if ((Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("err")) && true)) {
-        const msg = __xar_msg[1];
-        return cons(null, msg);
+      if ((Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("err")) && true && true)) {
+        const idx = __xar_msg[1];
+        const msg = __xar_msg[2];
+        return [null, idx, msg];
       }
       if ((Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("ok")) && true)) {
         const items = __xar_msg[1];
-        return cons(true, items);
+        return [true, -1n, items];
       }
       return null;
     })();
-    if (al_truthy(head(res))) {
-      return xalRecvHashBatches(al_wrap((rem - 1n)), xalInsertHashBatch(tail(res), hmap), firstErr);
+    if (al_truthy(al_at(res, 0n))) {
+      return xalRecvHashBatches(al_wrap((rem - 1n)), xalInsertHashBatch(al_at(res, 2n), hmap), bestIdx, firstErr);
     } else {
-      return xalRecvHashBatches(al_wrap((rem - 1n)), hmap, (al_truthy(firstErr) ? firstErr : tail(res)));
+      const eidx = al_at(res, 1n);
+      if (((bestIdx < 0n) || (eidx < bestIdx))) {
+        return xalRecvHashBatches(al_wrap((rem - 1n)), hmap, eidx, al_at(res, 2n));
+      } else {
+        return xalRecvHashBatches(al_wrap((rem - 1n)), hmap, bestIdx, firstErr);
+      }
     }
   }
 }
@@ -305,7 +311,7 @@ export function xalHashAllSourcesWithSrcs(paths: XalStrlist, workers: bigint): u
       const nw = xalMin2(workers, n);
       const bvec = xalSplitBatchesLoop(paths, 0n, nw, xalMakeNilVecLoop(nw, null));
       xalSpawnHashBatches(bvec, 0n, nw, self());
-      const [hmap, err] = xalRecvHashBatches(nw, new Map(), null);
+      const [hmap, err] = xalRecvHashBatches(nw, new Map(), -1n, null);
       if (al_truthy(err)) {
         return [null, null, err];
       } else {
@@ -316,7 +322,7 @@ export function xalHashAllSourcesWithSrcs(paths: XalStrlist, workers: bigint): u
     const nw = xalMin2(workers, n);
     const bvec = xalSplitBatchesLoop(paths, 0n, nw, xalMakeNilVecLoop(nw, null));
     xalSpawnHashBatches(bvec, 0n, nw, self());
-    const [hmap, err] = xalRecvHashBatches(nw, new Map(), null);
+    const [hmap, err] = xalRecvHashBatches(nw, new Map(), -1n, null);
     if (al_truthy(err)) {
       return [null, null, err];
     } else {
@@ -1076,7 +1082,34 @@ export function xalExecCompileJob(job: readonly unknown[]): unknown {
   }
 }
 
-/** Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown. */
+/** Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting. */
+export function xalTagCompJobs(jobs: XalVeclist, idx: bigint, acc: XalVeclist): XalVeclist {
+  if ((jobs === null)) {
+    return reverse(acc);
+  } else {
+    const j = head(jobs);
+    return xalTagCompJobs(tail(jobs), al_wrap((idx + 1n)), cons([idx, j, al_at(j, 6n)], acc));
+  }
+}
+
+/** Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`. */
+export function xalCompTakeEarliest(xs: XalVeclist, limit: bigint, best: unknown, restRev: XalVeclist): [readonly unknown[] | null, XalVeclist] {
+  if ((xs === null)) {
+    return cons(best, reverse(restRev));
+  } else {
+    const it = head(xs);
+    const idx = al_at(it, 0n);
+    if ((idx >= limit)) {
+      return xalCompTakeEarliest(tail(xs), limit, best, restRev);
+    } else if (((best === null) || (idx < al_at(best, 0n)))) {
+      return xalCompTakeEarliest(tail(xs), limit, it, ((best === null) ? restRev : cons(best, restRev)));
+    } else {
+      return xalCompTakeEarliest(tail(xs), limit, best, cons(it, restRev));
+    }
+  }
+}
+
+/** Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalCompWorkerLoop(parent: Pid): unknown {
   const cont = (() => {
@@ -1084,7 +1117,9 @@ export function xalCompWorkerLoop(parent: Pid): unknown {
     if ((__xar_msg === null)) {
       return null;
     }
-    const job = __xar_msg;
+    const item = __xar_msg;
+    const idx = al_at(item, 0n);
+    const job = al_at(item, 1n);
     const ts = al_str(sysTimeNs());
     const tr = xaTry(
       (() => {
@@ -1100,9 +1135,9 @@ export function xalCompWorkerLoop(parent: Pid): unknown {
         })()
     );
     if (al_truthy(err)) {
-      send(parent, [sym("err"), self(), err]);
+      send(parent, [sym("err"), self(), idx, err]);
     } else {
-      send(parent, [sym("ok"), self(), null]);
+      send(parent, [sym("ok"), self(), idx]);
     }
     return true;
   })();
@@ -1113,34 +1148,50 @@ export function xalCompWorkerLoop(parent: Pid): unknown {
   }
 }
 
-/** Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs. */
+/** Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically. */
 /** @caps !actors */
-export function xalCompPoolLoop(remJobs: XalVeclist, pending: bigint, firstErr: unknown): unknown {
+export function xalCompPoolLoop(remJobs: XalVeclist, pending: bigint, bestIdx: bigint, bestErr: unknown): unknown {
   if ((pending <= 0n)) {
-    return firstErr;
+    return bestErr;
   } else {
     const msg = (() => {
       const __xar_msg = recv(); // recv-match
-      if ((Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("err")) && true && true)) {
+      if ((Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("err")) && true && true && true)) {
         const wpid = __xar_msg[1];
-        const err = __xar_msg[2];
-        return cons(wpid, err);
+        const idx = __xar_msg[2];
+        const err = __xar_msg[3];
+        return [wpid, idx, err];
       }
       if ((Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("ok")) && true && true)) {
         const wpid = __xar_msg[1];
-        const _ok = __xar_msg[2];
-        return cons(wpid, null);
+        const idx = __xar_msg[2];
+        return [wpid, idx, null];
       }
       return null;
     })();
-    const wpid = head(msg);
-    const nerr = ((al_truthy(tail(msg)) && (firstErr === null)) ? tail(msg) : firstErr);
-    if (((remJobs === null) || al_truthy(nerr))) {
+    const wpid = al_at(msg, 0n);
+    const idx = al_at(msg, 1n);
+    const err = al_at(msg, 2n);
+    const better = (al_bool((!(err === null))) && (al_bool((bestIdx < 0n)) || al_bool((idx < bestIdx))));
+    const nbestIdx = (al_truthy(better) ? idx : bestIdx);
+    const nbestErr = (al_truthy(better) ? err : bestErr);
+    if (((remJobs === null) || (nbestIdx === 0n))) {
       send(wpid, null);
-      return xalCompPoolLoop(remJobs, al_wrap((pending - 1n)), nerr);
-    } else {
+      return xalCompPoolLoop(null, al_wrap((pending - 1n)), nbestIdx, nbestErr);
+    } else if ((nbestIdx < 0n)) {
       send(wpid, head(remJobs));
-      return xalCompPoolLoop(tail(remJobs), pending, nerr);
+      return xalCompPoolLoop(tail(remJobs), pending, nbestIdx, nbestErr);
+    } else {
+      const pick = xalCompTakeEarliest(remJobs, nbestIdx, null, null);
+      const nxt = pick[0];
+      const nrem = pick[1];
+      if ((nxt === null)) {
+        send(wpid, null);
+        return xalCompPoolLoop(null, al_wrap((pending - 1n)), nbestIdx, nbestErr);
+      } else {
+        send(wpid, nxt);
+        return xalCompPoolLoop(nrem, pending, nbestIdx, nbestErr);
+      }
     }
   }
 }
@@ -1170,7 +1221,7 @@ export function xalSpawnCompWorkers(parent: Pid, n: bigint, acc: readonly Pid[])
   }
 }
 
-/** Run compile jobs sequentially or across an LPT-sorted multicore actor pool. */
+/** Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunCompileJobs(jobs: XalVeclist, workers: bigint): unknown {
   if ((jobs === null)) {
@@ -1178,11 +1229,11 @@ export function xalRunCompileJobs(jobs: XalVeclist, workers: bigint): unknown {
   } else if (((workers <= 1n) || (tail(jobs) === null))) {
     return xalRunCompileSeq(jobs);
   } else {
-    const sorted = xalSortVdesc(jobs, 6n);
+    const sorted = xalSortVdesc(xalTagCompJobs(jobs, 0n, null), 2n);
     const nw = xalMin2(workers, xalListLen(sorted));
     const pids = xalSpawnCompWorkers(self(), nw, null);
     const [rem, pend] = xalDispatchInit(pids, sorted, 0n);
-    return xalCompPoolLoop(rem, pend, null);
+    return xalCompPoolLoop(rem, pend, -1n, null);
   }
 }
 

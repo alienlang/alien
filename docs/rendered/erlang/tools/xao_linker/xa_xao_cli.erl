@@ -3903,7 +3903,11 @@ xal_run_self_test_all(Comp) ->
                                     case xal_st_dbg_parity() of
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
-                                            xal_st_cgroup_workers()
+                                            case xal_st_cgroup_workers() of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    xal_st_comp_err_order()
+                                            end
                                     end
                             end
                     end
@@ -3932,10 +3936,10 @@ xal_run_self_test_all(Comp) ->
                     false -> Comp
                 end,
                 Err = case xal_st_verify_ir(C) of
-                    AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                    AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                     _ ->
                         case xal_st_xif_resolution(C) of
-                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                            AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                             _ ->
                                 xal_st_xif_t9c_cross_unit(C)
                         end
@@ -3956,10 +3960,10 @@ xal_run_self_test_all(Comp) ->
                                     false -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                                 end,
                                 R16err = case xal_st_r16_xao_checks(C, Qemu) of
-                                    AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                    AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                     _ ->
                                         case xal_st_xif_t14_cross_unit(C, Qemu) of
-                                            AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                            AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                             _ ->
                                                 xal_st_t18c_xif(C)
                                         end

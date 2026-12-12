@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 41 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -71,13 +71,13 @@ pub fn xal_hash_batch_loop(items: Vec<XalIntstrpair>, acc: XalVeclist) -> Vec<Va
         let p = tail(it);
         let st = xal_stat_quiet(p);
         if (!al_truthy(&(xal_reg_stat_p(st)))) {
-            vec![sym("err"), concat("Source file not found or not a regular file: ", p)]
+            vec![sym("err"), idx, concat("Source file not found or not a regular file: ", p)]
         } else {
             let sz = head(st);
             let mt = head(tail(st));
             let src = xal_read_input(p);
             if src.is_none() {
-                vec![sym("err"), concat("Cannot read source file: ", p)]
+                vec![sym("err"), idx, concat("Cannot read source file: ", p)]
             } else {
                 xal_hash_batch_loop(tail(items), cons(vec![idx, p, sz, mt, xal_hash16(src)], acc))
             }
@@ -142,28 +142,34 @@ pub fn xal_insert_hash_batch(ents: XalVeclist, hmap: XalIdxvecmap) -> XalIdxvecm
     }
 }
 
-/// Collect results from all spawned hashing workers, preserving the first I/O error if any.
+/// Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
 // !caps: !actors
-pub fn xal_recv_hash_batches(rem: i64, hmap: XalIdxvecmap, first_err: Val) -> Val {
+pub fn xal_recv_hash_batches(rem: i64, hmap: XalIdxvecmap, best_idx: i64, first_err: Val) -> Val {
     if (rem <= 0) {
         (hmap, first_err)
     } else {
         let res = {
             let __xar_msg = recv(); // recv-match
-            if (is_vec(__xar_msg) && __xar_msg.len() == 2 && (__xar_msg[0] == sym("err"))) {
-                let msg = __xar_msg[1];
-                cons(None, msg)
+            if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("err"))) {
+                let idx = __xar_msg[1];
+                let msg = __xar_msg[2];
+                vec![None, idx, msg]
             } else if (is_vec(__xar_msg) && __xar_msg.len() == 2 && (__xar_msg[0] == sym("ok"))) {
                 let items = __xar_msg[1];
-                cons(true, items)
+                vec![true, -1, items]
             } else {
                 None
             }
         };
-        if al_truthy(&(head(res))) {
-            xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(tail(res), hmap), first_err)
+        if al_truthy(&(al_at(res, 0))) {
+            xal_recv_hash_batches(al_wrap((rem - 1)), xal_insert_hash_batch(al_at(res, 2), hmap), best_idx, first_err)
         } else {
-            xal_recv_hash_batches(al_wrap((rem - 1)), hmap, (if al_truthy(&(first_err)) { first_err } else { tail(res) }))
+            let eidx = al_at(res, 1);
+            if ((best_idx < 0) || (eidx < best_idx)) {
+                xal_recv_hash_batches(al_wrap((rem - 1)), hmap, eidx, al_at(res, 2))
+            } else {
+                xal_recv_hash_batches(al_wrap((rem - 1)), hmap, best_idx, first_err)
+            }
         }
     }
 }
@@ -261,7 +267,7 @@ pub fn xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: i64) -> Val {
             let nw = xal_min2(workers, n);
             let bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None));
             xal_spawn_hash_batches(bvec, 0, nw, self_());
-            let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), None);
+            let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), -1, None);
             if al_truthy(&(err)) {
                 (None, None, err)
             } else {
@@ -272,7 +278,7 @@ pub fn xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: i64) -> Val {
         let nw = xal_min2(workers, n);
         let bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None));
         xal_spawn_hash_batches(bvec, 0, nw, self_());
-        let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), None);
+        let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), -1, None);
         if al_truthy(&(err)) {
             (None, None, err)
         } else {
@@ -1027,7 +1033,34 @@ pub fn xal_exec_compile_job(job: Vec<Val>) -> Val {
     }
 }
 
-/// Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+/// Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+pub fn xal_tag_comp_jobs(jobs: XalVeclist, idx: i64, acc: XalVeclist) -> XalVeclist {
+    if jobs.is_none() {
+        reverse(acc)
+    } else {
+        let j = head(jobs);
+        xal_tag_comp_jobs(tail(jobs), al_wrap((idx + 1)), cons(vec![idx, j, al_at(j, 6)], acc))
+    }
+}
+
+/// Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+pub fn xal_comp_take_earliest(xs: XalVeclist, limit: i64, best: Val, rest_rev: XalVeclist) -> (Option<Vec<Val>>, XalVeclist) {
+    if xs.is_none() {
+        cons(best, reverse(rest_rev))
+    } else {
+        let it = head(xs);
+        let idx = al_at(it, 0);
+        if (idx >= limit) {
+            xal_comp_take_earliest(tail(xs), limit, best, rest_rev)
+        } else if (best.is_none() || (idx < al_at(best, 0))) {
+            xal_comp_take_earliest(tail(xs), limit, it, (if best.is_none() { rest_rev } else { cons(best, rest_rev) }))
+        } else {
+            xal_comp_take_earliest(tail(xs), limit, best, cons(it, rest_rev))
+        }
+    }
+}
+
+/// Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_comp_worker_loop(parent: Pid) -> Val {
     let cont = {
@@ -1036,7 +1069,9 @@ pub fn xal_comp_worker_loop(parent: Pid) -> Val {
             None => {
                 None
             }
-            job => {
+            item => {
+                let idx = al_at(item, 0);
+                let job = al_at(item, 1);
                 let ts = sys_time_ns().to_string();
                 let tr = xa_try(
                     (|| {
@@ -1052,9 +1087,9 @@ pub fn xal_comp_worker_loop(parent: Pid) -> Val {
                     }
                 };
                 if al_truthy(&(err)) {
-                    send(parent, vec![sym("err"), self_(), err]);
+                    send(parent, vec![sym("err"), self_(), idx, err]);
                 } else {
-                    send(parent, vec![sym("ok"), self_(), None]);
+                    send(parent, vec![sym("ok"), self_(), idx]);
                 }
                 true
             }
@@ -1067,34 +1102,50 @@ pub fn xal_comp_worker_loop(parent: Pid) -> Val {
     }
 }
 
-/// Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+/// Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
 // !caps: !actors
-pub fn xal_comp_pool_loop(rem_jobs: XalVeclist, pending: i64, first_err: Val) -> Val {
+pub fn xal_comp_pool_loop(rem_jobs: XalVeclist, pending: i64, best_idx: i64, best_err: Val) -> Val {
     if (pending <= 0) {
-        first_err
+        best_err
     } else {
         let msg = {
             let __xar_msg = recv(); // recv-match
-            if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("err"))) {
+            if (is_vec(__xar_msg) && __xar_msg.len() == 4 && (__xar_msg[0] == sym("err"))) {
                 let wpid = __xar_msg[1];
-                let err = __xar_msg[2];
-                cons(wpid, err)
+                let idx = __xar_msg[2];
+                let err = __xar_msg[3];
+                vec![wpid, idx, err]
             } else if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("ok"))) {
                 let wpid = __xar_msg[1];
-                let _ok = __xar_msg[2];
-                cons(wpid, None)
+                let idx = __xar_msg[2];
+                vec![wpid, idx, None]
             } else {
                 None
             }
         };
-        let wpid = head(msg);
-        let nerr = (if (al_truthy(&(tail(msg))) && first_err.is_none()) { tail(msg) } else { first_err });
-        if (rem_jobs.is_none() || al_truthy(&(nerr))) {
+        let wpid = al_at(msg, 0);
+        let idx = al_at(msg, 1);
+        let err = al_at(msg, 2);
+        let better = ((!err.is_none()) && ((best_idx < 0) || (idx < best_idx)));
+        let nbest_idx = (if al_truthy(&(better)) { idx } else { best_idx });
+        let nbest_err = (if al_truthy(&(better)) { err } else { best_err });
+        if (rem_jobs.is_none() || (nbest_idx == 0)) {
             send(wpid, None);
-            xal_comp_pool_loop(rem_jobs, al_wrap((pending - 1)), nerr)
-        } else {
+            xal_comp_pool_loop(None, al_wrap((pending - 1)), nbest_idx, nbest_err)
+        } else if (nbest_idx < 0) {
             send(wpid, head(rem_jobs));
-            xal_comp_pool_loop(tail(rem_jobs), pending, nerr)
+            xal_comp_pool_loop(tail(rem_jobs), pending, nbest_idx, nbest_err)
+        } else {
+            let pick = xal_comp_take_earliest(rem_jobs, nbest_idx, None, None);
+            let nxt = head(pick);
+            let nrem = tail(pick);
+            if nxt.is_none() {
+                send(wpid, None);
+                xal_comp_pool_loop(None, al_wrap((pending - 1)), nbest_idx, nbest_err)
+            } else {
+                send(wpid, nxt);
+                xal_comp_pool_loop(nrem, pending, nbest_idx, nbest_err)
+            }
         }
     }
 }
@@ -1124,7 +1175,7 @@ pub fn xal_spawn_comp_workers(parent: Pid, n: i64, acc: Vec<Pid>) -> Vec<Pid> {
     }
 }
 
-/// Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+/// Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_compile_jobs(jobs: XalVeclist, workers: i64) -> Val {
     if jobs.is_none() {
@@ -1132,11 +1183,11 @@ pub fn xal_run_compile_jobs(jobs: XalVeclist, workers: i64) -> Val {
     } else if ((workers <= 1) || tail(jobs).is_none()) {
         xal_run_compile_seq(jobs)
     } else {
-        let sorted = xal_sort_vdesc(jobs, 6);
+        let sorted = xal_sort_vdesc(xal_tag_comp_jobs(jobs, 0, None), 2);
         let nw = xal_min2(workers, xal_list_len(sorted));
         let pids = xal_spawn_comp_workers(self_(), nw, None);
         let (rem, pend) = xal_dispatch_init(pids, sorted, 0);
-        xal_comp_pool_loop(rem, pend, None)
+        xal_comp_pool_loop(rem, pend, -1, None)
     }
 }
 
