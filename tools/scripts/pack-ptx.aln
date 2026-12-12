@@ -37,11 +37,18 @@
   (cat "usage: pack-ptx.aln --src DIR --out DIR --pre FILE.i [--pre FILE.i] [--min-bytes N] [--dict-prop P]\n"
        "                    [--emit-corpus DIR] [--quiet]\n"))
 
-;; Parses argv into a symbol-keyed option map ('pre holds a list): (ok . map) or (err . message).
+;; True when flag takes one following value argument.
+(def- value-flag-p ((a str)) -> bool
+  (or (equal a "--src") (equal a "--out") (equal a "--pre") (equal a "--emit-corpus")
+      (equal a "--min-bytes") (equal a "--dict-prop")))
+
+;; Parses argv into a symbol-keyed option map ('pre holds a list): (ok . map), (help . nil), or (err . message).
 (def- parse-args ((args (list str)) (m any)) -> (pair sym any)
   (cond
     ((null args) (cons 'ok m))
+    ((or (equal (car args) "--help") (equal (car args) "-h")) (cons 'help nil))
     ((equal (car args) "--quiet") (parse-args (cdr args) (put m 'quiet t)))
+    ((not (value-flag-p (car args))) (cons 'err (cat "unknown argument '" (car args) "'")))
     ((null (cdr args)) (cons 'err (cat "missing value for " (car args))))
     (t (let ((v (car (cdr args))) (rest (cdr (cdr args))))
          (cond
@@ -50,8 +57,7 @@
            ((equal (car args) "--pre") (parse-args rest (put m 'pre (append (map-get-or m 'pre nil) (list v)))))
            ((equal (car args) "--emit-corpus") (parse-args rest (put m 'corpus v)))
            ((equal (car args) "--min-bytes") (parse-args rest (put m 'min (int-or-neg v))))
-           ((equal (car args) "--dict-prop") (parse-args rest (put m 'prop (int-or-neg v))))
-           (t (cons 'err (cat "unknown argument '" (car args) "'"))))))))
+           (t (parse-args rest (put m 'prop (int-or-neg v)))))))))
 
 ;; Non-negative integer value of v, or -1.
 (def- int-or-neg ((v str)) -> i64
@@ -142,7 +148,8 @@
   (let ((k (s/last-index-of (sub w lo hi) "\n# ")))
     (cond
       ((fx< k 0) cur)
-      ((let ((c (byte w (fx+ lo (fx+ k 3))))) (and (fx>= c 48) (fx<= c 57)))
+      ((and (fx< (fx+ lo (fx+ k 3)) hi)
+            (let ((c (byte w (fx+ lo (fx+ k 3))))) (and (fx>= c 48) (fx<= c 57))))
        (let* ((a (fx+ lo k)) (q1 (bytes-find-byte-in w a hi 34)) (q2 (if (fx< q1 0) -1 (bytes-find-byte-in w (fx+ q1 1) hi 34))))
          (if (fx< q2 0) cur (base-name (sub w (fx+ q1 1) q2)))))
       (t (marker-file w lo (fx+ lo k) cur)))))
@@ -162,21 +169,32 @@
 (def- ident-char-p ((c i64)) -> bool
   (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
 
+;; True when path exists and is a regular file (S_IFREG), failing closed on stat errors so FIFOs/dirs are never opened.
+(def- reg-file-p ((path str)) -> bool (!fs-ro !try)
+  (let ((sr (xa-try (lambda () (sys-stat path)))))
+    (and (vecp sr) (eq (at sr 0) 'ok)
+         (let ((st (at sr 1)))
+           (and (not (null st)) (not (nth 3 st)) (fx= (fxand (nth 2 st) 61440) 32768))))))
+
 ;; Scans one preprocessed file: returns a map name -> (file . bytes) of every plain-literal char-array
 ;; declaration, with name -> nil for names declared more than once.
-(def- scan-pre ((path str)) -> any (!fs !fs-ro)
-  (let ((fd (fd-open path 64 0)))
-    (if (fx< fd 0)
-      (error (cat "pack-ptx: cannot open " path))
-      (let ((r (scan-go fd (fd-size fd) 0 (fd-pread fd (win-bytes) 0) 0 "" (map))))
-        (fd-close fd)
-        r))))
+(def- scan-pre ((path str)) -> any (!fs !fs-ro !try)
+  (if (not (reg-file-p path))
+    (error (cat "pack-ptx: not a regular file: " path))
+    (let ((fd (fd-open path 64 0)))
+      (if (fx< fd 0)
+        (error (cat "pack-ptx: cannot open " path))
+        (let ((r (xa-try (lambda () (scan-go fd (fd-size fd) 0 (fd-pread fd (win-bytes) 0) 0 "" (map))))))
+          (fd-close fd)
+          (if (and (vecp r) (eq (at r 0) 'ok))
+            (at r 1)
+            (error (cat "pack-ptx: failed scanning " path ": " (str (if (vecp r) (at r 1) r))))))))))
 
 ;; Tail loop of scan-pre over absolute position pos with window w starting at ws.
 (def- scan-go ((fd i64) (size i64) (ws i64) (w str) (pos i64) (cur str) (acc any)) -> any (!fs-ro)
   (let* ((wend (fx+ ws (len w))) (k (string-find w "\nstatic const char " (fx- pos ws))))
     (cond
-      ((and (fx< k 0) (fx>= wend size)) acc)
+      ((or (fx= (len w) 0) (and (fx< k 0) (fx>= wend size))) acc)
       ((fx< k 0)
        (let ((np (imax (fx+ pos 1) (fx- wend 64))))
          (scan-go fd size np (fd-pread fd (win-bytes) np) np (marker-file w (fx- pos ws) (len w) cur) acc)))
@@ -646,30 +664,68 @@
 (def- ratio ((a i64) (b i64)) -> str
   (if (fx<= b 0) "n/a" (s/fmt-f64-2 (f64/ (f64 a) (f64 b)))))
 
+;; Strip trailing slashes from p while keeping "/" intact.
+(def- strip-slashes ((p str) (n i64)) -> str
+  (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+    (strip-slashes p (fx- n 1))
+    (sub p 0 n)))
+
+;; Walk every prefix of p via sys-lstat under xa-try; return true (fail closed) on any symlink or stat error.
+(def- symlink-prefix-p ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
+  (cond
+    ((fx> i n) nil)
+    ((and (fx< i n) (not (fx= (byte p i) 47))) (symlink-prefix-p p (fx+ i 1) n))
+    (t (let ((pfx (sub p 0 i)))
+         (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+           (symlink-prefix-p p (fx+ i 1) n)
+           (let ((lr (xa-try (lambda () (sys-lstat pfx)))))
+             (cond
+               ((not (and (vecp lr) (eq (at lr 0) 'ok))) t)
+               ((let ((st (at lr 1))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))) t)
+               (t (symlink-prefix-p p (fx+ i 1) n)))))))))
+
+;; True when an output directory path is non-empty, NUL-free, not "/" or ".", and has no symlinked prefix.
+(def- safe-out-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((q (if (fx> (len p) 0) (strip-slashes p (len p)) "")))
+    (and (fx> (len q) 0)
+         (fx< (bytes-find-byte q 0 0) 0)
+         (not (equal q "/"))
+         (not (equal q "."))
+         (not (symlink-prefix-p q (if (fx= (byte q 0) 47) 1 0) (len q))))))
+
 ;; Runs the packer with validated options; returns the exit code.
-(def- run ((m any)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (get m 'src)) (out (get m 'out)) (min (map-get-or m 'min 1024)) (prop (map-get-or m 'prop 22))
-         (scans (scan-pres (get m 'pre) nil))
-         (all (merge-scans scans (map)))
-         (cand (ptx-cands all (map-keys all) min (map)))
-         (names (s/sort-strings (sys-readdir src)))
-         (bad (scan-all-uses src names cand (map)))
-         (pl (plan src cand (s/sort-strings (map-keys cand)) bad prop (map) nil nil))
-         (pk (nth 0 pl)) (sk (nth 1 pl)) (offs (offsets pk 0 nil)))
-    (sh/mkdir-p out)
-    (prune-overlay out (sys-readdir out) (name-set names (map)) 0)
-    (write-if-changed (sh/path-join out "rt_ptxz_pool.h") (pool-header pk offs))
-    (write-overlay src out names (edits-by-file pk offs (map)) 0)
-    (write-if-changed (sh/path-join out "MANIFEST.txt") (manifest pk sk))
-    (if (has m 'corpus) (progn (sh/mkdir-p (get m 'corpus)) (write-corpus (get m 'corpus) pk nil)) nil)
-    (let ((orig (sum-len pk 2 0)) (comp (sum-len pk 3 0)))
-      (print (cat "PACK_PTX packed=" (str (length pk)) " skipped=" (str (length sk)) " ptx_bytes=" (str orig)
-                  " packed_bytes=" (str comp) " ratio=" (ratio orig comp)))
-      (if (has m 'quiet) nil (print-skips sk))
-      0)))
+(def- run ((m any)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((src (get m 'src)) (out (get m 'out)) (min (map-get-or m 'min 1024)) (prop (map-get-or m 'prop 22)))
+    (cond
+      ((not (sh/dir-p src)) (error (cat "--src is not a directory: " src)))
+      ((not (safe-out-dir-p out)) (error (cat "unsafe or symlinked --out path: " out)))
+      ((and (has m 'corpus) (not (safe-out-dir-p (get m 'corpus))))
+       (error (cat "unsafe or symlinked --emit-corpus path: " (get m 'corpus))))
+      ((let ((rs (sh/realpath src)) (ro (sh/realpath out)))
+         (and (stringp rs) (stringp ro) (equal rs ro)))
+       (error (cat "--out must not alias --src: " out)))
+      (t
+       (let* ((scans (scan-pres (get m 'pre) nil))
+              (all (merge-scans scans (map)))
+              (cand (ptx-cands all (map-keys all) min (map)))
+              (names (s/sort-strings (sys-readdir src)))
+              (bad (scan-all-uses src names cand (map)))
+              (pl (plan src cand (s/sort-strings (map-keys cand)) bad prop (map) nil nil))
+              (pk (nth 0 pl)) (sk (nth 1 pl)) (offs (offsets pk 0 nil)))
+         (sh/mkdir-p out)
+         (prune-overlay out (sys-readdir out) (name-set names (map)) 0)
+         (write-if-changed (sh/path-join out "rt_ptxz_pool.h") (pool-header pk offs))
+         (write-overlay src out names (edits-by-file pk offs (map)) 0)
+         (write-if-changed (sh/path-join out "MANIFEST.txt") (manifest pk sk))
+         (if (has m 'corpus) (progn (sh/mkdir-p (get m 'corpus)) (write-corpus (get m 'corpus) pk nil)) nil)
+         (let ((orig (sum-len pk 2 0)) (comp (sum-len pk 3 0)))
+           (print (cat "PACK_PTX packed=" (str (length pk)) " skipped=" (str (length sk)) " ptx_bytes=" (str orig)
+                       " packed_bytes=" (str comp) " ratio=" (ratio orig comp)))
+           (if (has m 'quiet) nil (print-skips sk))
+           0))))))
 
 ;; Scans every preprocessed file.
-(def- scan-pres ((ps (list str)) (acc (list any))) -> (list any) (!fs !fs-ro)
+(def- scan-pres ((ps (list str)) (acc (list any))) -> (list any) (!fs !fs-ro !try)
   (if (null ps) (reverse acc) (scan-pres (cdr ps) (cons (scan-pre (car ps)) acc))))
 
 ;; Prints one line per skipped image.
@@ -680,6 +736,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((pr (parse-args (cdr (sys-argv)) (map))))
     (cond
+      ((eq (car pr) 'help) (progn (print (usage)) 0))
       ((eq (car pr) 'err) (progn (print-err (cat "pack-ptx: " (cdr pr) "\n" (usage))) 1))
       ((or (not (has (cdr pr) 'src)) (not (has (cdr pr) 'out)) (null (map-get-or (cdr pr) 'pre nil)))
        (progn (print-err (cat "pack-ptx: --src, --out and at least one --pre are required\n" (usage))) 1))
