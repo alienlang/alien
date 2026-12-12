@@ -2142,9 +2142,8 @@
           (if (or (== ql 2) (and (>= ql 256) (== (and ql 255) 0)))
             (tailcall "rt_acr_signal_sleeping_peer" w)))))
 
-    ;; Before giving up the probing role, acquire-read peers' runnext, FIFO and published Chase-Lev work.
-    ;; Pairs with publication then the StoreLoad barrier in local delivery: either the departing prober sees
-    ;; the work or the producer sees the counter change and wakes a sleeper. Call without locks.
+    ;; Before giving up the probing role, acquire-read peers' runnext, FIFO, Chase-Lev, and MPSC inbox work;
+    ;; pairs with publication + StoreLoad barrier so either this prober sees work or the producer wakes a sleeper.
     (routine "rt_acr_peer_runnext_locked" ((w i64)) -> (i64)
       (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
@@ -2156,8 +2155,10 @@
           (let* ((peer i64 (+ warr (* k 192))) (stc i64 (load-acq i64 (i64->ptr peer) 48)))
             (if (and (!= peer w)
                      (or (!= (load-acq i64 (i64->ptr peer) 80) 0) (!= (load-acq i64 (i64->ptr peer) 152) 0)
-                         (and (!= stc 0) (< (load-acq i64 (i64->ptr (+ stc 127936)) 0)
-                                            (load-acq i64 (i64->ptr (+ stc 128000)) 0))))) (ret 1)))
+                         (and (!= stc 0)
+                              (or (< (load-acq i64 (i64->ptr (+ stc 127936)) 0)
+                                     (load-acq i64 (i64->ptr (+ stc 128000)) 0))
+                                  (!= (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0))))) (ret 1)))
           (set! k (+ k 1)))
         (ret 0)))
 
