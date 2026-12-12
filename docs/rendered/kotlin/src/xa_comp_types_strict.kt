@@ -1768,6 +1768,9 @@ fun xaGtypApplyArgs(ft: Any?, remVals: Any?, remOrig: Any?, env: Any?, state: An
             (npre > 0L && npre <= want) -> {
                 return listOf(xaAppendFast(pvals, xaGtypDropN(npre, fps)), null, dyn, null)
             }
+            (sp != null && npre > want) -> {
+                return listOf(pvals, porig, dyn, true)
+            }
             else -> {
                 return listOf(fps, null, dyn, null)
             }
@@ -1799,7 +1802,8 @@ fun xaGtypApplyKnownEmptyP(remVals: Any?, remOrig: Any?, env: Any?, state: Any?,
 // Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 // `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 // obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+// `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+// callee parameters are concrete), and checks claims/effects.
 fun xaGtypEvalApplyLike(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
     val ft0 = xaGtypDeref(arg_vals.first, dyn.first)
     when {
@@ -1841,10 +1845,20 @@ fun xaGtypEvalApplyLike(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any?, st
             error("Type error in " + state[0] + ": cannot " + hn + " untyped callable to typed (pid ...) argument under --strict-types")
         }
         (pairp(ft0) && ft0.first == "fn") -> {
-            val strictPidArgs = (state[10] != null && xaGtypAnyTypedPidP(arg_vals.second, dyn.first) != null)
+            val sp = state[10]
+            val strictPidArgs = (sp != null && xaGtypAnyTypedPidP(arg_vals.second, dyn.first) != null)
             val strictPid = (strictPidArgs != null ||
-                (state[10] != null && xaGtypAnyTypedPidP(nth(1L, ft0), dyn.first) != null) ||
-                (state[10] != null && xaGtypTypeHasTpP(listOf("values", nth(1L, ft0)), dyn.first) != null))
+                (sp != null && xaGtypAnyTypedPidP(nth(1L, ft0), dyn.first) != null) ||
+                (sp != null && xaGtypTypeHasTpP(listOf("values", nth(1L, ft0)), dyn.first) != null))
+            val hasVn = xaVluTypeHasVnP(ft0, dyn.first)
+            val isRest = (pairp(args_orig) &&
+                symbolp(args_orig.first) &&
+                args_orig.first != null &&
+                (xaSbGet(" ?rest:" + args_orig.first.toString(), state[3])) != null)
+            val strictMono = (sp != null &&
+                hasVn == null &&
+                isRest == null &&
+                (xaGtypHasUvGeP(nth(1L, ft0), 0L, dyn.first)) == null)
             val _pe = run {
                 if (strictPidArgs != null &&
                     xaGtypTypeHasBarePidP(listOf("values", nth(1L, ft0)), dyn.first) != null) {
@@ -1863,13 +1877,22 @@ fun xaGtypEvalApplyLike(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any?, st
                             xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
                         } else {
                             val tl = xaGtypDeref((xaGtypSplitLast(arg_vals.second, null)).second, dyn.first)
-                            val _rt = if (state[10] != null && pairp(tl) && tl.first == "tp") error("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.first, null)) else true
+                            val _rt = if (sp != null && pairp(tl) && tl.first == "tp") error("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.first, null)) else true
                             val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, nth(2L, ap))
                             xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, dyn1)
                         }
                     }
-                    xaVluTypeHasVnP(ft0, dyn.first) != null -> {
+                    hasVn != null -> {
                         xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn)
+                    }
+                    strictMono != null -> {
+                        val ap = xaGtypApplyArgs(ft0, arg_vals.second, remOrig, env, state, dyn)
+                        if (nth(3L, ap) != null) {
+                            xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
+                        } else {
+                            val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, nth(2L, ap))
+                            xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, dyn1)
+                        }
                     }
                     else -> {
                         val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, dyn)
