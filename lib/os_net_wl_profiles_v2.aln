@@ -21,7 +21,9 @@
     os-wl-v4-net-summary-from-v7 os-wl-v4-joint-boot-validate
     os-wl-demo-policy-v2-failover
     os-wl-policy-v2-encode-buf! os-wl-policy-v2-validate-wire-buf
-    WL-CANON-V2-REC-BYTES os-wl-policy-v2-pack-canon os-wl-policy-v2-encode-canon-buf!)
+    WL-CANON-V2-REC-BYTES WlPolicyV2Canon wlpolicyv2canon-p
+    os-wl-policy-v2-pack-canon os-wl-policy-v2-pack-canon-sealed
+    os-wl-policy-v2-encode-canon-buf! os-wl-policy-v2-encode-sealed-buf!)
 
   (import os_net_wl_abi_v4 :as v4abi)
   (import os_net_wl_v4_access :as v4acc)
@@ -47,6 +49,10 @@
     (primary-priority i64) (backup-priority i64)
     (radio-exts (list WlRadioExt)) (ble-exts (list BleGrantExt))
     (wlan-exts (list WlanProfExt)))
+
+  ;; Opaque sealed canonical AOSWL1 v2 host record (constructor and inner buffer accessor are private).
+  ;; Guaranteed valid and immutable once constructed by os-wl-policy-v2-pack-canon-sealed.
+  (struct WlPolicyV2Canon (buf u8-vec))
 
   ;; Push big-endian unsigned 16-bit integer.
   (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
@@ -895,14 +901,16 @@
     (let ((wlen (u8-vec-len w)))
       (cond
         ((or (fx< n 13) (fx> n (wlp/AOSWL1-MAX-WIRE-BYTES)) (fx> n wlen)
-             (not (fx= (u8-vec-u32-at w 0) 1465077569))
-             (not (fx= (u8-vec-u32-at w 4) 33567052)))
+             (not (fx= (fxor (fxxor (u8-vec-u32-at w 0) 1465077569)
+                             (fxxor (u8-vec-u32-at w 4) 33567052)) 0)))
          0)
-        ((and (fx>= n 164) (fx>= wlen 164)
+        ((and (fx>= n 164) (fx>= wlen 312)
               (fx= (fxor (fxor (fxxor (u8-vec-u16-at w 11) 2) (fxxor (u8-vec-u16-at w 79) 1))
                          (fxor (fxxor (u8-vec-ref w 126) 2) (fxxor (u8-vec-u16-at w 137) 1)))
                    0))
-         (let ((w8 (u8-vec-u32-at w 8)) (r0-id (u8-vec-u32-at w 13)) (r1-id (u8-vec-u32-at w 46)))
+         (let ((w8 (u8-vec-u32-at w 8))
+               (r0-id (u8-vec-u32-at w 13))
+               (r1-id (u8-vec-u32-at w 46)))
            (if (or (fx= (fxand w8 65535) 0) (not (fx= (fxand w8 16646144) 0))
                    (fx= r0-id 0) (fx= r1-id 0) (fx= r0-id r1-id)
                    (not (fx= (fxand (fxor (fx- (u8-vec-u16-at w 17) 21) (fx- (u8-vec-u16-at w 50) 21)) -4) 0))
@@ -914,41 +922,49 @@
                    (fx= (u8-vec-u32-at w 81) 0) (fx= (u8-vec-u32-at w 85) 0)
                    (fx= (u8-vec-u32-at w 90) 0))
              0
-             (let* ((slen (u8-vec-ref w 150)) (o3 (fx+ 151 slen)))
-               (if (or (fx<= slen 0) (fx> slen 32) (fx> (fx+ o3 23) n) (fx> (fx+ o3 23) wlen))
+             (let ((slen (u8-vec-ref w 150)))
+               (if (or (fx<= slen 0) (fx> slen 32))
                  0
-                 (let ((bp (u8-vec-u32-at w o3)) (nww (u8-vec-u16-at w (fx+ o3 4))))
-                   (if (or (not (fx= bp 0)) (not (fx= nww 1)))
-                     (vbuf-validate-general w n)
-                     (let* ((alen (u8-vec-ref w (fx+ o3 22))) (qoff (fx+ (fx+ o3 23) alen)) (o4 (fx+ qoff 8)))
-                       (if (or (fx<= alen 0) (fx> alen 63) (not (fx= (fx+ o4 34) n)) (fx> (fx+ o4 34) wlen)
-                               (fx> (u8-vec-u32-at w (fx+ qoff 4)) 1048575))
-                         0
-                         (let* ((t0 (u8-vec-u32-at w o4)) (t4 (u8-vec-u32-at w (fx+ o4 4)))
-                                (vf (fxand t0 255)) (mbc (fxand (fxshr t0 8) 255)))
-                           (if (or (not (fx= (fxand vf 240) 0)) (fx< mbc 1) (fx> mbc 4)
-                                   (not (fx= (u8-vec-u32-at w (fx+ o4 8)) 512))
-                                   (if (not (fx= (fxand vf 4) 0))
-                                     (let ((pifc (fxshr t0 16)) (bifc (fxand t4 65535))
-                                           (ppr (fxand (fxshr t4 16) 255)))
-                                       (or (fx= pifc 0) (fx= bifc 0) (fx= pifc bifc)
-                                           (fx< ppr 1) (fx>= ppr (fxshr t4 24))))
-                                     (or (not (fx= (fxand vf 8) 0))
-                                         (not (fx= (fxshr t0 16) 0)) (not (fx= t4 0)))))
-                             0
-                             (let* ((nd0 (fxor (fxxor t0 256) t4))
-                                    (rq0 (u8-vec-u32-at w (fx+ o4 12))) (re1 (u8-vec-u32-at w (fx+ o4 16)))
-                                    (we (u8-vec-u32-at w (fx+ o4 28)))
-                                    (am (fxand we 255)) (md (fxshr we 16)))
-                               (if (or (not (fx= (fxor (fxor (fxand rq0 4294963455) (fxxor (fxand re1 4043243519) 256))
-                                                       (fxor (fxor (u8-vec-u32-at w (fx+ o4 20))
-                                                                   (fxxor (u8-vec-u32-at w (fx+ o4 24)) 256))
-                                                             (u8-vec-u16-at w (fx+ o4 32)))) 0))
-                                       (not (or (fx= am 0) (fx= am 3) (fx= am 4)))
-                                       (if (fx= am 4) (fx= md 0) (not (fx= md 0)))
-                                       (fx> (fxand (fxshr we 8) 255) 1)
-                                       (fx= (fxor nd0 (fxor rq0 (fxor (fxxor re1 256) we))) 0))
-                                 0 n)))))))))))))
+                 (let ((o3 (fx+ 151 slen)))
+                   (cond
+                     ((fx> (fx+ o3 23) n) 0)
+                     ((not (fx= (fxand (u8-vec-u56-at w o3) 281474976710655) 4294967296))
+                      (vbuf-validate-general w n))
+                     (t
+                      (let ((alen (u8-vec-ref w (fx+ o3 22))))
+                        (if (or (fx<= alen 0) (fx> alen 63))
+                          0
+                          (let* ((qoff (fx+ (fx+ o3 23) alen)) (o4 (fx+ qoff 8)))
+                            (if (not (fx= (fx+ o4 34) n))
+                              0
+                              (let* ((t0 (u8-vec-u32-at w o4)) (t4 (u8-vec-u32-at w (fx+ o4 4)))
+                                     (vf (fxand t0 255)) (mbc (fxand (fxshr t0 8) 255)))
+                                (if (or (not (fx= (fxor (fxand vf 240)
+                                                        (fxor (fxand (fx- mbc 1) -4)
+                                                              (fxor (fxxor (u8-vec-u32-at w (fx+ o4 8)) 512)
+                                                                    (fxshr (u8-vec-u32-at w (fx+ qoff 4)) 20)))) 0))
+                                        (if (not (fx= (fxand vf 4) 0))
+                                          (let ((pifc (fxshr t0 16)) (bifc (fxand t4 65535))
+                                                (ppr (fxand (fxshr t4 16) 255)))
+                                            (or (fx= pifc 0) (fx= bifc 0) (fx= pifc bifc)
+                                                (fx< ppr 1) (fx>= ppr (fxshr t4 24))))
+                                          (or (not (fx= (fxand vf 8) 0))
+                                              (not (fx= (fxshr t0 16) 0)) (not (fx= t4 0)))))
+                                  0
+                                  (let* ((nd0 (fxor (fxxor t0 256) t4))
+                                         (rq0 (u8-vec-u32-at w (fx+ o4 12))) (re1 (u8-vec-u32-at w (fx+ o4 16)))
+                                         (we (u8-vec-u32-at w (fx+ o4 28)))
+                                         (am (fxand we 255)) (md (fxshr we 16)))
+                                    (if (or (not (fx= (fxor (fxor (fxand rq0 4294963455) (fxxor (fxand re1 4043309055) 256))
+                                                            (fxor (fxor (u8-vec-u32-at w (fx+ o4 20))
+                                                                        (fxxor (u8-vec-u32-at w (fx+ o4 24)) 256))
+                                                                  (fxor (u8-vec-u16-at w (fx+ o4 32))
+                                                                        (fxand (fxshr we 8) 254)))) 0))
+                                            (if (fx= am 4)
+                                              (fx= md 0)
+                                              (or (not (fx= md 0)) (and (not (fx= am 0)) (not (fx= am 3)))))
+                                            (fx= (fxor nd0 (fxor rq0 (fxor (fxxor re1 256) we))) 0))
+                                      0 n))))))))))))))))
         (t (vbuf-validate-general w n)))))
 
   ;; Single-pass check+encode for WlRadioRow list (33 B each, max 4 rows, wire <= 508).
@@ -1353,7 +1369,7 @@
       out
       (enc-canon-copy-loop! rec (fx+ src 1) (u8-vec-set out dst (u8-vec-ref rec src)) (fx+ dst 1) (fx- rem 1))))
 
-  ;; Cold fallback for canonical records with slen > 16 or alen > 16 (pure nogc byte loop + BE v2 tail).
+  ;; Zero-alloc byte-loop encoder for validated canonical records (used by encode-canon-buf! and sealed long SSID/APN).
   (def- enc-canon-long! ((rec &u8-vec) (out !u8-vec) (slen i64) (alen i64)) -> !u8-vec
     (let* (((out !u8-vec) (enc-canon-copy-loop! rec 20 out 13 (fx+ 138 slen)))
            (o-bp (fx+ 151 slen))
@@ -1387,56 +1403,93 @@
            ((out !u8-vec) (u8-vec-set-u16 out (fx+ sa 214) 0)))
       (u8-vec-set-u16 out 510 (fx+ sa 216))))
 
-  ;; Return true iff canonical flat record rec carries invalid structural row counts or out-of-range v4 extension fields.
-  (def- canon-rec-struct-bad-p ((rec &u8-vec) (h0 i64) (h4 i64)) -> bool
-    (let* ((v4f (fxshr h0 24))
-           (r12 (u8-vec-u32-at rec 12))
-           (r16 (u8-vec-u32-at rec 16))
-           (am (fxand r16 255))
-           (o4 (fxand (fxshr r16 8) 255))
-           (md (fxshr r16 16))
-           (cnt-bad (not (fx= (fxor (fxor (fxxor (u8-vec-u16-at rec 86) 1) (fxxor (u8-vec-ref rec 133) 2))
-                                    (fxor (fxxor (u8-vec-u16-at rec 144) 1) (fxxor (u8-vec-u16-at rec 196) 1)))
-                              0))))
-      (or cnt-bad
-          (not (fx= (fxand r12 4293984240) 0))
-          (not (or (fx= am 0) (fx= am 3) (fx= am 4)))
-          (if (fx= am 4) (fx= md 0) (not (fx= md 0)))
-          (fx> o4 1)
-          (if (not (fx= (fxand v4f 4) 0))
-            (let ((pifc (u8-vec-u16-at rec 8)) (bifc (u8-vec-u16-at rec 10))
-                  (ppr (fxand (fxshr h4 8) 255)) (bpr (fxand (fxshr h4 16) 255)))
-              (or (fx= pifc 0) (fx= bifc 0) (fx= pifc bifc) (fx< ppr 1) (fx>= ppr bpr)))
-            (or (not (fx= (fxand v4f 8) 0))
-                (not (fx= (u8-vec-u32-at rec 8) 0))
-                (not (fx= (fxand (fxshr h4 8) 65535) 0)))))))
+  ;; Validate header/extension words rec[0..20) (wl_flags, rfkill, v4_flags, mbc, nr==2, WV14, WV15, WV16, non-default).
+  (def- canon-rec-hdr-ok-p ((rec &u8-vec)) -> bool
+    (let* ((h0 (u8-vec-u32-at rec 0))
+           (h4 (u8-vec-u32-at rec 4))
+           (vf (fxshr h0 24))
+           (w8 (u8-vec-u32-at rec 8))
+           (w12 (u8-vec-u32-at rec 12))
+           (w16 (u8-vec-u32-at rec 16))
+           (ppr (fxand (fxshr h4 8) 255))
+           (bpr (fxand (fxshr h4 16) 255))
+           (am (fxand w16 255))
+           (md (fxshr w16 16))
+           (nd (fxor (fxor vf (fxxor (fxand h4 16777215) 1)) (fxor w8 (fxor w12 w16))))
+           (bad (fxor (fxor (fxand h0 4043177984)
+                            (fxor (fxand (fx- (fxand h4 255) 1) -4) (fxxor (fxshr h4 24) 2)))
+                      (fxor (fxand w12 4293984240) (fxand (fxshr w16 8) 254)))))
+      (and (fx= bad 0)
+           (fx>= (fxor (fx- (fxand h0 65535) 1) (fx- nd 1)) 0)
+           (if (fx= am 4)
+             (not (fx= md 0))
+             (and (fx= md 0) (or (fx= am 0) (fx= am 3))))
+           (if (not (fx= (fxand vf 4) 0))
+             (let ((pifc (fxand w8 65535)) (bifc (fxshr w8 16)))
+               (fx>= (fxor (fx- pifc 1)
+                           (fxor (fx- bifc 1)
+                                 (fxor (fx- (fxxor pifc bifc) 1)
+                                       (fxor (fx- ppr 1) (fx- (fx- bpr ppr) 1))))) 0))
+             (fx= (fxor (fxand vf 8) (fxor w8 (fxor ppr bpr))) 0)))))
 
-  ;; Zero-alloc canonical AOSWL1 v2 encoder from a packed WlPolicyV2Canon record into !u8-vec out (>= 520 B).
-  ;; Validates record/output capacity, scalar bounds, structural counts, v4 extensions, and SSID/APN lengths;
-  ;; encodes LE v1 + BE v2 wire bytes in a single fused store chain (writes wire length at out[510..512), 0 on error).
+  ;; Validate body counts, radio IDs/dev_cls/grants/dom_ids, FW IDs/max, and WWAN quota in rec[20..288) with zero spills.
+  (def- canon-rec-body-ok-p ((rec &u8-vec)) -> bool
+    (let* ((r0-id (u8-vec-u32-at rec 20))
+           (r1-id (u8-vec-u32-at rec 53))
+           (doms (fxor (fxor (u8-vec-u32-at rec 38) (u8-vec-u32-at rec 46))
+                       (fxor (fxor (u8-vec-u32-at rec 71) (u8-vec-u32-at rec 79))
+                             (u8-vec-u32-at rec 284))))
+           (bad (fxor (fxor (u8-vec-u32-at rec 192)
+                            (fxor (fxor (fxxor (u8-vec-u16-at rec 86) 1) (fxxor (u8-vec-ref rec 133) 2))
+                                  (fxor (fxxor (u8-vec-u16-at rec 144) 1) (fxxor (u8-vec-u16-at rec 196) 1))))
+                      (fxor (fxshr doms 20)
+                            (fxand (fxor (fx- (u8-vec-u16-at rec 24) 21)
+                                         (fx- (u8-vec-u16-at rec 57) 21)) -4))))
+           (neg (fxor (fxor (fx- r0-id 1) (fxor (fx- r1-id 1) (fx- (fxxor r0-id r1-id) 1)))
+                      (fxor (fxor (fx- (u8-vec-u32-at rec 26) 1) (fx- (u8-vec-u32-at rec 30) 1))
+                            (fxor (fxor (fx- (u8-vec-u32-at rec 59) 1) (fx- (u8-vec-u32-at rec 63) 1))
+                                  (fxor (fx- (u8-vec-u32-at rec 88) 1)
+                                        (fxor (fx- (u8-vec-u32-at rec 92) 1)
+                                              (fx- (u8-vec-u32-at rec 97) 1))))))))
+      (and (fx= bad 0) (fx>= neg 0))))
+
+  ;; Pack and seal a canonical failover WlPolicyV2 into an immutable opaque WlPolicyV2Canon record.
+  ;; Runs all precheck, width, and structural/WV14..WV16 checks once at construction time.
+  (def os-wl-policy-v2-pack-canon-sealed ((p WlPolicyV2)) -> (res/Result WlPolicyV2Canon str)
+    (let ((r (os-wl-policy-v2-pack-canon p)))
+      (if (res/err-p r)
+        (res/Err (res/err-err r))
+        (let ((buf (res/ok-val r)))
+          (if (and (fx>= (u8-vec-len buf) 320) (canon-rec-hdr-ok-p buf) (canon-rec-body-ok-p buf))
+            (res/Ok (make-wlpolicyv2canon buf))
+            (res/Err "os_wl_v2: canonical policy failed structural seal check"))))))
+
+  ;; Zero-alloc canonical AOSWL1 v2 encoder from an untrusted raw 320 B record into !u8-vec out (>= 520 B).
+  ;; Validates record/output capacity, row counts, IDs/grants/domains, WV14..WV16 invariants, and SSID/APN lengths;
+  ;; writes wire length at out[510..512) (0 on any invalid input).
   (def os-wl-policy-v2-encode-canon-buf! ((rec &u8-vec) (out !u8-vec)) -> !u8-vec
     (cond
       ((or (fx< (u8-vec-len out) 520) (fx< (u8-vec-len rec) 320))
        (if (fx>= (u8-vec-len out) 512) (u8-vec-set-u16 out 510 0) out))
-      ((let ((h0 (u8-vec-u32-at rec 0))
-             (h4 (u8-vec-u32-at rec 4)))
-         (or (fx= (fxand h0 65535) 0)
-             (not (fx= (fxand h0 4043177984) 0))
-             (not (fx= (fxor (fxand (fx- (fxand h4 255) 1) -4)
-                             (fxor (fxxor (fxshr h4 24) 2) (u8-vec-u32-at rec 192))) 0))
-             (fx= (fxor (fxor (fxshr h0 24) (fxxor (fxand h4 16777215) 1))
-                        (fxor (u8-vec-u32-at rec 8) (fxor (u8-vec-u32-at rec 12) (u8-vec-u32-at rec 16)))) 0)
-             (canon-rec-struct-bad-p rec h0 h4)))
+      ((or (not (canon-rec-hdr-ok-p rec)) (not (canon-rec-body-ok-p rec)))
        (u8-vec-set-u16 out 510 0))
       (t
        (let ((slen (u8-vec-ref rec 157))
              (alen (u8-vec-ref rec 214)))
-         (cond
-           ((or (fx<= slen 0) (fx> slen 32) (fx<= alen 0) (fx> alen 63))
-            (u8-vec-set-u16 out 510 0))
-           ((or (fx> slen 16) (fx> alen 16))
-            (enc-canon-long! rec out slen alen))
-           (t
+         (if (or (fx<= slen 0) (fx> slen 32) (fx<= alen 0) (fx> alen 63))
+           (u8-vec-set-u16 out 510 0)
+           (enc-canon-long! rec out slen alen))))))
+
+  ;; Zero-alloc canonical AOSWL1 v2 encoder from a sealed immutable WlPolicyV2Canon into !u8-vec out (>= 520 B).
+  ;; Skips redundant per-call record re-validation (already enforced at seal time); writes wire length at out[510..512).
+  (def os-wl-policy-v2-encode-sealed-buf! ((c WlPolicyV2Canon) (out !u8-vec)) -> !u8-vec
+    (let ((rec (wlpolicyv2canon-buf c)))
+      (if (or (fx< (u8-vec-len out) 520) (fx< (u8-vec-len rec) 320))
+        (if (fx>= (u8-vec-len out) 512) (u8-vec-set-u16 out 510 0) out)
+        (let ((slen (u8-vec-ref rec 157))
+              (alen (u8-vec-ref rec 214)))
+          (if (or (fx> slen 16) (fx> alen 16))
+            (enc-canon-long! rec out slen alen)
             (let* (((out !u8-vec) (u8-vec-set-u32 out 0 1465077569))
                    ((out !u8-vec) (u8-vec-set-u32 out 4 33567052))
                    ((out !u8-vec) (u8-vec-set-u32 out 8 (fxor (fxand (u8-vec-u32-at rec 0) 16777215) 33554432)))
@@ -1491,30 +1544,30 @@
                    ((out !u8-vec) (u8-vec-set-u32 out (fx+ o-bp 27) (u8-vec-u32-at rec 219)))
                    ((out !u8-vec) (u8-vec-set-u32 out (fx+ o-bp 31) (u8-vec-u32-at rec 223)))
                    ((out !u8-vec) (u8-vec-set-u32 out (fx+ o-bp 35) (u8-vec-u32-at rec 227)))
-                   (sa (fx+ slen alen))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 174) (u8-vec-u32-at rec 280)))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 178) (u8-vec-u32-at rec 284)))
-                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ sa 182) (u8-vec-u16-at rec 3)))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 184)
+                   (t0 (fx+ (fx+ o-bp 23) alen))
+                   ((out !u8-vec) (u8-vec-set-u32 out t0 (u8-vec-u32-at rec 280)))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 4) (u8-vec-u32-at rec 284)))
+                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ t0 8) (u8-vec-u16-at rec 3)))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 10)
                                     (let ((w8 (u8-vec-u32-at rec 8)))
                                       (fxor (fxand (fxshr w8 8) 255)
                                             (fxor (fxshl (fxand w8 255) 8)
                                                   (fxor (fxshl (fxshr w8 24) 16)
                                                         (fxshl (fxand (fxshr w8 16) 255) 24)))))))
-                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ sa 188) (u8-vec-u16-at rec 5)))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 190) 512))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 194)
+                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ t0 14) (u8-vec-u16-at rec 5)))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 16) 512))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 20)
                                     (let ((rq0 (u8-vec-u16-at rec 12)))
                                       (fxor (fxshr rq0 8) (fxshl (fxand rq0 255) 8)))))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 198)
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 24)
                                     (let ((rq1 (u8-vec-u16-at rec 14)))
                                       (fxor 256 (fxor (fxshl (fxshr rq1 8) 16) (fxshl (fxand rq1 255) 24))))))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 202) 0))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 206) 256))
-                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ sa 210)
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 28) 0))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 32) 256))
+                   ((out !u8-vec) (u8-vec-set-u32 out (fx+ t0 36)
                                     (let ((w16 (u8-vec-u32-at rec 16)))
                                       (fxor (fxand w16 65535)
                                             (fxor (fxshl (fxshr w16 24) 16)
                                                   (fxshl (fxand (fxshr w16 16) 255) 24))))))
-                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ sa 214) 0)))
-              (u8-vec-set-u16 out 510 (fx+ sa 216))))))))))
+                   ((out !u8-vec) (u8-vec-set-u16 out (fx+ t0 40) 0)))
+              (u8-vec-set-u16 out 510 (fx+ t0 42)))))))))
