@@ -32,6 +32,7 @@
 (import audio_rt.nodes_spatial :as nsp)
 (import audio_rt.nodes_studio :as nst)
 (import audio_rt.x64_enc :as enc)
+(import audio_rt.emit_x64_vec :as vec)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_a64 :as ea64)
 (import audio_rt.emit_c11 :as c11)
@@ -308,6 +309,113 @@
                       (list (sc/WireOut 0 0) (sc/WireOut 0 1))
                       (list (sc/make-resetinit "r1b_st" st-vals))
                       (list (sc/make-constinit "r1b_lut" lut-vals))
+                      nil)))
+
+;; Build C1 negative (`ILtS` with `kv=40`) + positive (`IGeS` with `kv=10`) `SLoopExit` regression step.
+(def- r1b-sec-c1-step () -> ir/Step
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
+         (body
+           (list
+             (ir/SLet "kv_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 0)))
+             (ir/SLet "kv" i32 (ir/XIdx (ir/IClamp 0 40 (ir/IVar "kv_r"))))
+             (ir/SLet "kv2_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 1)))
+             (ir/SLet "kv2" i32 (ir/XIdx (ir/IClamp 0 32 (ir/IVar "kv2_r"))))
+             (ir/SLet "s0" f32 (funcall kf 0.0))
+             ;; C1 negative control: exit when `j < 32 - kv` (`kv=40` -> never exits, `j+kv = 40..103`, MUST stay clamped!).
+             (ir/SLoopExit "j" 64
+               (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "j")) (ir/XIBin (ir/ISubW) i32 (i32c 32) (ir/XVar "kv")))
+               (list (ir/SSet "s0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "s0")
+                                     (ir/XLoad f32 "sec_lut" (ir/IClamp 0 31 (ir/IAdd (ir/IVar "j") (ir/IVar "kv"))))))))
+             ;; C1 positive control: exit when `32 - kv2 <= j2` (`kv2=10` -> `j2=0..21`, `j2+kv2=10..31` in-bounds).
+             (ir/SLoopExit "j2" 64
+               (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (i32c 32) (ir/XVar "kv2")) (ir/XIdx (ir/IVar "j2")))
+               (list (ir/SSet "s0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "s0")
+                                     (ir/XLoad f32 "sec_lut" (ir/IClamp 0 31 (ir/IAdd (ir/IVar "j2") (ir/IVar "kv2"))))))))
+             (ir/SOut 0 (ir/XVar "s0")))))
+    (ir/make-step "c1" (ir/SKFrame) 0 1 body)))
+
+;; Build C2 trigger step: `SFor` scalar body reads outer `osc` accumulator `ph` updated by `SSet ph (ph + 1)`.
+(def- r1b-sec-c2-step () -> ir/Step
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
+         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
+         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
+                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
+         (body
+           (list
+             (ir/SLet "ph" f32 (funcall kf 0.0))
+             (ir/SLet "acc" f32 (funcall kf 0.0))
+             (ir/SFor "vg" 2
+               (list
+                 (ir/SLet "pi" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "ph")))
+                 (ir/SLet "l0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "pi"))))
+                 (ir/SLet "pk" v4 (funcall pack4 (ir/XVar "l0") (ir/XVar "l0") (ir/XVar "l0") (ir/XVar "l0")))
+                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "pk"))))
+                 (ir/SSet "ph" (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph") (funcall kf 1.0)))))
+             (ir/SOut 0 (ir/XVar "acc")))))
+    (ir/make-step "c2" (ir/SKFrame) 0 1 body)))
+
+;; Build C3(a)+(b) multi-flush scalar chain + acc-reads-scalar step, and C3(c) `XSplat` scalar-capture step.
+(def- r1b-sec-c3-steps () -> (list ir/Step)
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
+         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
+         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
+                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
+         (vg4 (ir/IMulc 4 (ir/IVar "vg")))
+         (b-multi
+           (list
+             (ir/SLet "acc" f32 (funcall kf 0.0))
+             (ir/SFor "vg" 2
+               (list
+                 (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" vg4))
+                 (ir/SLet "i0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 0 (ir/XVar "vin"))))
+                 (ir/SLet "i1" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 1 (ir/XVar "vin"))))
+                 (ir/SLet "i2" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 2 (ir/XVar "vin"))))
+                 (ir/SLet "i3" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 3 (ir/XVar "vin"))))
+                 (ir/SLet "t0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i0"))))
+                 (ir/SLet "t1" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i1"))))
+                 (ir/SLet "t2" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i2"))))
+                 (ir/SLet "t3" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i3"))))
+                 (ir/SLet "pk0" v4 (funcall pack4 (ir/XVar "t0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
+                 (ir/SLet "u0" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "t0") (ir/XVar "t0")))
+                 (ir/SLet "pk1" v4 (funcall pack4 (ir/XVar "u0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
+                 (ir/SLet "fm" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "pk0") (ir/XVar "pk1")))
+                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
+                                  (ir/XFBin (ir/FAdd) f32 (ir/XHadd v4 (ir/XVar "fm")) (ir/XVar "t0"))))))
+             (ir/SOut 0 (ir/XVar "acc"))))
+         (b-splat
+           (list
+             (ir/SLet "acc" f32 (funcall kf 0.0))
+             (ir/SFor "vg" 2
+               (list
+                 (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" vg4))
+                 (ir/SLet "i0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 0 (ir/XVar "vin"))))
+                 (ir/SLet "t0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i0"))))
+                 (ir/SLet "vs" v4 (ir/XSplat v4 (ir/XVar "t0")))
+                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "vs"))))))
+             (ir/SOut 0 (ir/XVar "acc")))))
+    (list (ir/make-step "c3a" (ir/SKFrame) 0 1 b-multi)
+          (ir/make-step "c3c" (ir/SKFrame) 0 1 b-splat))))
+
+;; Build 32-entry non-zero `KConst` LUT `(0.125, 0.25, ..., 4.0)` for `adsp_x64_r1b_sec`.
+(def- r1b-sec-mk-lut ((i i64) (acc (list ev/Val))) -> (list ev/Val)
+  (if (fx>= i 32) (reverse acc)
+    (r1b-sec-mk-lut (fx+ i 1) (cons (ev/VF (f64* (f64 (fx+ i 1)) 0.125)) acc))))
+
+;; Build `adsp_x64_r1b_sec`: 0-ULP oracle regressions for C1 (neg+pos `SLoopExit`), C2 (`osc` read), and C3 (multi-flush + `XSplat`).
+(def- x64-r1b-sec-program () -> sc/Program
+  (let* ((regs (list (ir/make-region "sec_lut" (ir/EF32) 32 16 (ir/KConst) "")
+                     (ir/make-region "sec_st" (ir/EF32) 8 16 (ir/KConst) "")
+                     (ir/make-region "sec_kv" (ir/EI32) 4 16 (ir/KState) "c1")))
+         (lut-vals (r1b-sec-mk-lut 0 nil))
+         (st-vals (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0)
+                        (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0) (ev/VF 8.0)))
+         (kv-vals (list (ev/VI 40) (ev/VI 10) (ev/VI 0) (ev/VI 0)))
+         (steps (cons (r1b-sec-c1-step) (cons (r1b-sec-c2-step) (r1b-sec-c3-steps))))
+         (k (ir/make-kernel "adsp_x64_r1b_sec" 16 0 4 (list 48000) 4 4 4 t 32768 regs steps)))
+    (sc/program-build k 0 nil nil nil nil (list nil nil nil nil)
+                      (list (sc/WireOut 0 0) (sc/WireOut 1 0) (sc/WireOut 2 0) (sc/WireOut 3 0))
+                      (list (sc/make-resetinit "sec_kv" kv-vals))
+                      (list (sc/make-constinit "sec_lut" lut-vals) (sc/make-constinit "sec_st" st-vals))
                       nil)))
 
 ;; Build `adsp_x64_ops`: exercises every corner case in section 2.4 (`FPmin`/`FPmax` NaN/`±0`, `CvtFI32`,
@@ -588,6 +696,7 @@
       "ADSP_DECLARE_KERNEL(adsp_x64_bif);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_m1);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_r1b);\n"
+      "ADSP_DECLARE_KERNEL(adsp_x64_r1b_sec);\n"
       "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
       "ADSP_DECLARE_KERNEL(adsp_disp_gm);\n"
       "ADSP_DECLARE_KERNEL(adsp_c11_biquad8);\n"
@@ -770,6 +879,12 @@
       "    if(adsp_x64_r1b_process(sr1b, pri, pout2, 2u) != 0) return 33;\n"
       "    dump_f32(\"OPS_R1BA\", o0+1, 2); dump_f32(\"OPS_R1BB\", o1+1, 2);\n"
       "    free(sr1b); }\n"
+      "  { void *ssec = mk_slab(adsp_x64_r1b_sec_slab_align(), adsp_x64_r1b_sec_slab_bytes());\n"
+      "    adsp_x64_r1b_sec_init(ssec, 48000u);\n"
+      "    float so[4][4]; float *pso[4]={so[0],so[1],so[2],so[3]};\n"
+      "    if(adsp_x64_r1b_sec_process(ssec, NULL, pso, 1u) != 0) return 37;\n"
+      "    printf(\"OPS_R1B_SEC\"); for(int c=0;c<4;c++) printf(\" %08x\", f32u(so[c][0])); printf(\"\\n\");\n"
+      "    free(ssec); }\n"
       "  const uint8_t *opb = (const uint8_t*)sops;\n"
       "  printf(\"REG_o32\"); for(int i=0;i<26;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
       "  printf(\"REG_o64\"); for(int i=0;i<4;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
@@ -883,6 +998,7 @@
          (r-bif (run-ref p-bif 48000 nil 1))
          (r-m1 (run-ref (x64-m1-program) 48000 nil 2))
          (r-r1b (run-ref (x64-r1b-program) 48000 (list (list (fe/nan-c) 1.25)) 2))
+         (r-sec (run-ref (x64-r1b-sec-program) 48000 nil 1))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
     (append
       (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
@@ -907,6 +1023,8 @@
               (fmt-line "OPS_M1B" (nth 1 (cdr r-m1)))
               (fmt-line "OPS_R1BA" (nth 0 (cdr r-r1b)))
               (fmt-line "OPS_R1BB" (nth 1 (cdr r-r1b)))
+              (fmt-line "OPS_R1B_SEC" (list (car (nth 0 (cdr r-sec))) (car (nth 1 (cdr r-sec)))
+                                            (car (nth 2 (cdr r-sec))) (car (nth 3 (cdr r-sec)))))
               (fmt-region-hex p-ops (car r-ops) "o32" 26)
               (fmt-region-hex p-ops (car r-ops) "o64" 4)
               (cat "REG_d "
@@ -1088,6 +1206,12 @@
               (p-bif (x64-bif-program))
               (p-m1 (x64-m1-program))
               (p-r1b (x64-r1b-program))
+              (p-sec (x64-r1b-sec-program))
+              (sec-steps (ir/kernel-steps (sc/program-kernel p-sec)))
+              (widen-ok (and (not (null (vec/step-try-widen-vec8 (car (ir/kernel-steps (sc/program-kernel p-r1b))))))
+                             (null (vec/step-try-widen-vec8 (nth 1 sec-steps)))
+                             (not (null (vec/step-try-widen-vec8 (nth 2 sec-steps))))
+                             (null (vec/step-try-widen-vec8 (nth 3 sec-steps)))))
               (p-gm (kw1/w1-gain-mix t))
               (o-bq (write-x64-obj p-bq dir))
               (o-sv (write-x64-obj p-sv dir))
@@ -1105,10 +1229,12 @@
               (o-bif (write-x64-obj p-bif dir))
               (o-m1 (write-x64-obj p-m1 dir))
               (o-r1b (write-x64-obj p-r1b dir))
+              (o-sec (write-x64-obj p-sec dir))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
               (o-race (build-disp-race-objs p-gm dir cc root))
               (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
          (cond
+           ((not widen-ok) (progn (print "R1B_WIDEN_ASSERT_FAIL") 9))
            ((or (null o-wrap) (null o-race) (null o-rnn)) 2)
            ((not (check-emit-a64-parity (list p-bq p-sv p-sy p-cl p-ops p-bif))) 8)
            (t
@@ -1124,7 +1250,7 @@
                    (_ (write-file drv-c (build-c-driver p-bq p-ops dir)))
                    (r-lnk (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                                      (cat "-I" root "/ext/audio_rt")
-                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b
+                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec
                                                      o-wrap (cat dir "/gm_c11.o") cbq-o)
                                                (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin))))) "")))
               (cond
