@@ -1462,7 +1462,7 @@ func xaBeX64LvTgtIn(_ lbl: Any?, _ lblToBid: Any?, _ liveInM: Any?) -> Any? {
 }
 
 /// True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-private func xaBeX64LvTgtFlDeadP(_ lbl: Any?, _ lblToBid: Any?, _ liveInM: Any?) -> Any? {
+func xaBeX64LvTgtFlDeadP(_ lbl: Any?, _ lblToBid: Any?, _ liveInM: Any?) -> Any? {
     let tin = xaBeX64LvTgtIn(lbl, lblToBid, liveInM)
     if tin >= 0 {
         return (tin & 65536) == 0
@@ -2093,7 +2093,7 @@ func xaBeX64LvRwSetcc(_ ins: Any?, _ rem: Any?, _ o0: Any?, _ out: Any?, _ outLi
                 return ex
             } else {
                 let m = xaBeX64LvFindCmovPre(r, out.1, outLives.1, 2, nil)
-                if m == nil {
+                if (m == nil || (nth(1, nth(2, m)) == "e" && !((xaBeX64InvertibleCcP(nth(1, ins))) != nil))) {
                     return nil
                 } else {
                     let preTs = nth(0, m)

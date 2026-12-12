@@ -734,7 +734,16 @@ fun xaBeWasmEmitTailcall(tm: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val tg = xaBeWasmRetguard(xaAirTermAttrs(tm))
     if (same != null && tg == null && !((xaBeWasmVariadicP(nm, mc)) != null)) {
         val r = xaBeWasmOps(args.second, xaBeWasmInfoPvts(info), fx, mc, acc)
-        return Pair(xaBeWasmRcall(nth(0L, info), r.second, xaBeWasmEpi(fx, r.second, r.first)), r.second)
+        if ((xaBeWasmO(r.second, "no-tail-call")) != null) {
+            return Pair(run {
+                val __th_1 = r.first
+                val __th_2 = xaObjWasmCall(nth(0L, info), __th_1)
+                val __th_3 = xaBeWasmEpi(fx, r.second, __th_2)
+                xaObjWasmReturn(__th_3)
+            }, r.second)
+        } else {
+            return Pair(xaObjWasmReturnCall(nth(0L, info), xaBeWasmEpi(fx, r.second, r.first)), r.second)
+        }
     } else {
         val cr = xaBeWasmEmitCallCore(nm, args.second, fx, mc, acc)
         return Pair(xaBeWasmGuardRet(tg, nth(2L, cr), fx, nth(1L, cr), xaBeWasmCallLegacy(info, nth(0L, cr))), nth(1L, cr))
@@ -780,7 +789,10 @@ fun xaBeWasmEmitTailcallClo(tm: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val cargs = args.second
     val tg = xaBeWasmRetguard(xaAirTermAttrs(tm))
     val argc = xaListLen(cargs)
-    val tailP = (tg == null && argc <= 1024L && fx["res"] == listOf(126L))
+    val tailP = (!((xaBeWasmO(mc, "no-tail-call")) != null) &&
+        tg == null &&
+        argc <= 1024L &&
+        fx["res"] == listOf(126L))
     val r1 = if (tailP != null) xaBeWasmStageTail(cargs, 0L, fx, mc, acc) else xaBeWasmStage(cargs, 0L, fx, mc, acc)
     val r2 = xaBeWasmCloCallee(args.first, argc, tailP, fx, r1.second, r1.first)
     if (tailP != null) {

@@ -5587,7 +5587,7 @@ private fun xaBeX64LvZtestOkP(x: Any?, rBit: Any?): Any? {
         })
 }
 
-private fun xaBeX64LvZtestScan(r: Any?, rBit: Any?, xs: Any?, ls: Any?, steps: Long, midRev: Any?): Any? {
+private fun xaBeX64LvZtestScan(r: Any?, rBit: Any?, xs: Any?, ls: Any?, steps: Long, midRev: Any?, lblToBid: Any?, liveInM: Any?): Any? {
     if (xs == null || xs.second == null) {
         return null
     } else {
@@ -5599,7 +5599,8 @@ private fun xaBeX64LvZtestScan(r: Any?, rBit: Any?, xs: Any?, ls: Any?, steps: L
                 nth(1L, x) == r &&
                 nth(2L, x) == r &&
                 (x1.first == 5L || x1.first == 6L) &&
-                (nth(1L, x1) == "ne" || nth(1L, x1) == "e") &&
+                (nth(1L, x1) == "ne" ||
+                    (nth(1L, x1) == "e" && (xaBeX64LvTgtFlDeadP(nth(2L, x1), lblToBid, liveInM)) != null)) &&
                 (l1 and 65536L) == 0L) -> {
                 val rep = if (nth(1L, x1) == "ne") midRev else Pair(listOf(7L, nth(2L, x1)), midRev)
                 return listOf(rep, l1, xs.second.second, ls.second.second)
@@ -5608,7 +5609,16 @@ private fun xaBeX64LvZtestScan(r: Any?, rBit: Any?, xs: Any?, ls: Any?, steps: L
                 return null
             }
             (xaBeX64LvZtestOkP(x, rBit)) != null -> {
-                return xaBeX64LvZtestScan(r, rBit, xs.second, ls.second, steps - 1L, Pair(x, midRev))
+                return xaBeX64LvZtestScan(
+                    r,
+                    rBit,
+                    xs.second,
+                    ls.second,
+                    steps - 1L,
+                    Pair(x, midRev),
+                    lblToBid,
+                    liveInM
+                )
             }
             else -> {
                 return null
@@ -5622,7 +5632,7 @@ private fun xaBeX64LvFoldZeroTest(ins: Any?, rem: Any?, out: Any?, outLives: Any
     if (r == 4L || r == 5L) {
         return null
     } else {
-        val hit = xaBeX64LvZtestScan(r, 1L shl r, out, outLives, 6L, null)
+        val hit = xaBeX64LvZtestScan(r, 1L shl r, out, outLives, 6L, null, lblToBid, liveInM)
         if (hit == null) {
             return null
         } else {

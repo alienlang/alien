@@ -6486,7 +6486,7 @@ function xaBeX64LvZtestOkP(x, rBit) {
 
 // local
 /** @param {bigint} steps */
-function xaBeX64LvZtestScan(r, rBit, xs, ls, steps, midRev) {
+function xaBeX64LvZtestScan(r, rBit, xs, ls, steps, midRev, lblToBid, liveInM) {
   if (((xs === null) || (tail(xs) === null))) {
     return null;
   } else {
@@ -6497,14 +6497,15 @@ function xaBeX64LvZtestScan(r, rBit, xs, ls, steps, midRev) {
       (nth(1n, x) === r) &&
       (nth(2n, x) === r) &&
       ((head(x1) === 5n) || (head(x1) === 6n)) &&
-      (al_equal(nth(1n, x1), "ne") || al_equal(nth(1n, x1), "e")) &&
+      (al_equal(nth(1n, x1), "ne") ||
+        (al_equal(nth(1n, x1), "e") && al_truthy(xaBeX64LvTgtFlDeadP(nth(2n, x1), lblToBid, liveInM)))) &&
       ((l1 & 65536n) === 0n))) {
       const rep = (al_equal(nth(1n, x1), "ne") ? midRev : cons([7n, nth(2n, x1)], midRev));
       return [rep, l1, tail(tail(xs)), tail(tail(ls))];
     } else if ((steps <= 0n)) {
       return null;
     } else if (al_truthy(xaBeX64LvZtestOkP(x, rBit))) {
-      return xaBeX64LvZtestScan(r, rBit, tail(xs), tail(ls), al_wrap((steps - 1n)), cons(x, midRev));
+      return xaBeX64LvZtestScan(r, rBit, tail(xs), tail(ls), al_wrap((steps - 1n)), cons(x, midRev), lblToBid, liveInM);
     } else {
       return null;
     }
@@ -6517,7 +6518,7 @@ function xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callA
   if (((r === 4n) || (r === 5n))) {
     return null;
   } else {
-    const hit = xaBeX64LvZtestScan(r, al_wrap((1n << (r & 63n))), out, outLives, 6n, null);
+    const hit = xaBeX64LvZtestScan(r, al_wrap((1n << (r & 63n))), out, outLives, 6n, null, lblToBid, liveInM);
     if ((hit === null)) {
       return null;
     } else {

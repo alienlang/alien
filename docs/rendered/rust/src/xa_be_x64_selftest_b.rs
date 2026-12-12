@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3375,10 +3375,60 @@ pub fn xa_be_x64_noop_tmpsave_selftest() -> Val {
     } else {
         None
     };
-    if al_truthy(&(ok)) {
+    if (al_truthy(&(ok)) && al_truthy(&(xa_be_x64_lv_setcc_ztest_selftest()))) {
         true
     } else {
         panic!("{}", "x64 noop-tmpsave selftest failed");
+    }
+}
+
+/// Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+/// `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+pub fn xa_be_x64_lv_setcc_ztest_selftest() -> Val {
+    let ir_setp = vec![
+        vec![0, "xfn_setp_cmove"],
+        vec![140, "p", 8],
+        vec![141, 8],
+        vec![28, 8, 8],
+        vec![76, "e", 0, 1],
+        vec![21]
+    ];
+    let out_setp = xa_be_x64_liveness_opt(ir_setp);
+    let ir_zfl = vec![
+        vec![0, "xfn_ztest_fl"],
+        vec![4, 8, 0],
+        vec![11, 0, 1],
+        vec![28, 8, 8],
+        vec![5, "e", 10],
+        vec![4, 0, 99],
+        vec![21],
+        vec![0, 10],
+        vec![76, "e", 0, 1],
+        vec![21]
+    ];
+    let out_zfl = xa_be_x64_liveness_opt(ir_zfl);
+    let ir_zok = vec![
+        vec![0, "xfn_ztest_ok"],
+        vec![4, 8, 0],
+        vec![11, 0, 1],
+        vec![28, 8, 8],
+        vec![5, "e", 10],
+        vec![4, 0, 99],
+        vec![21],
+        vec![0, 10],
+        vec![4, 0, 7],
+        vec![21]
+    ];
+    let out_zok = xa_be_x64_liveness_opt(ir_zok);
+    if (al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_setp, vec![140, "p", 8]))) &&
+        al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_setp, vec![76, "e", 0, 1]))) &&
+        al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_zfl, vec![28, 8, 8]))) &&
+        al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_zfl, vec![5, "e", 10]))) &&
+        (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_zok, vec![28, 8, 8]))))) &&
+        al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_zok, vec![7, 10])))) {
+        true
+    } else {
+        panic!("{}", "x64 lv setcc-parity / ztest live-flags selftest failed");
     }
 }
 

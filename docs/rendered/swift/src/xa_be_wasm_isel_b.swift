@@ -674,7 +674,16 @@ func xaBeWasmEmitTailcall(_ tm: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> An
     let tg = xaBeWasmRetguard(xaAirTermAttrs(tm))
     if (same != nil && tg == nil && !((xaBeWasmVariadicP(nm, mc)) != nil)) {
         let r = xaBeWasmOps(args.1, xaBeWasmInfoPvts(info), fx, mc, acc)
-        return (xaBeWasmRcall(nth(0, info), r.1, xaBeWasmEpi(fx, r.1, r.0)), r.1)
+        if (xaBeWasmO(r.1, "no-tail-call")) != nil {
+            return (({
+                let __th_1 = r.0
+                let __th_2 = xaObjWasmCall(nth(0, info), __th_1)
+                let __th_3 = xaBeWasmEpi(fx, r.1, __th_2)
+                return xaObjWasmReturn(__th_3)
+            }()), r.1)
+        } else {
+            return (xaObjWasmReturnCall(nth(0, info), xaBeWasmEpi(fx, r.1, r.0)), r.1)
+        }
     } else {
         let cr = xaBeWasmEmitCallCore(nm, args.1, fx, mc, acc)
         return (xaBeWasmGuardRet(tg, nth(2, cr), fx, nth(1, cr), xaBeWasmCallLegacy(info, nth(0, cr))), nth(1, cr))
@@ -720,7 +729,7 @@ func xaBeWasmEmitTailcallClo(_ tm: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) ->
     let cargs = args.1
     let tg = xaBeWasmRetguard(xaAirTermAttrs(tm))
     let argc = xaListLen(cargs)
-    let tailP = (tg == nil && argc <= 1024 && fx["res"] == [126])
+    let tailP = (!((xaBeWasmO(mc, "no-tail-call")) != nil) && tg == nil && argc <= 1024 && fx["res"] == [126])
     let r1 = (tailP != nil ? xaBeWasmStageTail(cargs, 0, fx, mc, acc) : xaBeWasmStage(cargs, 0, fx, mc, acc))
     let r2 = xaBeWasmCloCallee(args.0, argc, tailP, fx, r1.1, r1.0)
     if tailP != nil {
