@@ -113,6 +113,7 @@ fn xac_mc_hashed_opt_keys() -> XacStrlist {
         "check-contracts",
         "lib",
         "lib-prefix",
+        "freestanding",
         "minos",
         "sdk-version",
         "android-api",

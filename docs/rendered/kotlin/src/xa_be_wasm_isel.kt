@@ -2835,7 +2835,7 @@ fun xaBeWasmHostEnter(fx: Any?, mc: Any?, acc: Any?): Any? {
         i64(xaBeWasmHostRecSize()),
         op(125L),
         ltee(ta),
-        i64(xaBeWasmShadowSoft()),
+        i64(xaBeWasmShadowSoftMc(mc)),
         op(83L),
         trapIf("rt_sb_stack_err", mc),
         lget(ta),

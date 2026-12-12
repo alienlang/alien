@@ -3330,7 +3330,7 @@ func xaAirOptLO2Post(fn any) any {
 	if (!alTruthy(xaAirOptLoopEnabledP(fn))) {
 		return fn
 	} else {
-		return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn))))
+		return xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(xaAirOptLNormIdxFn(fn)))))
 	}
 }
 

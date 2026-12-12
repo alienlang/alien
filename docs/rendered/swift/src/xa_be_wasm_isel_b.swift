@@ -345,7 +345,7 @@ func xaBeWasmPro(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
             }
         } else {
             let ta = fx["ta"]
-            let lim = (ng != nil ? xaBeWasmShadowLo() : xaBeWasmShadowSoft())
+            let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
             let err = xaBeWasmFidx((ng != nil ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc)
             let a0 = xaBeWasmAsm(
                 acc,

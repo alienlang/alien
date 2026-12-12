@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 111 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2779,11 +2779,58 @@ func xaBeX64LeafChkLoopTd(params any, pos any, gi any, win64P any, useBias any, 
 	}
 }
 
+// Count total non-f64 (GPR) parameters in `params`.
+// local
+func xaBeX64LeafCntGpr(params any, n any) any {
+	if (params == nil) {
+		return n
+	} else {
+		return xaBeX64LeafCntGpr(
+			alTail(params),
+			func() any { if alEqual(xaBeX64ParamFty(alHead(params)), "f64") { return n }; return alWrap((n + 1)) }(),
+		)
+	}
+}
+
+// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+// local
+func xaBeX64LeafChkI64OrLoop(params any, gi any, seenI64 any, acc any) any {
+	if (params == nil) {
+		if alTruthy(seenI64) {
+			return alCons([]any{25, 11, 0}, alCons([]any{35, 0, 61}, acc))
+		} else {
+			return acc
+		}
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeX64LeafChkI64OrLoop(alTail(params), gi, seenI64, acc)
+		} else {
+			reg := nth(gi, []any{7, 6, 2, 1, 8, 9})
+			if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+				a1 := func() any { if alTruthy(seenI64) { return alCons([]any{25, 0, 9}, alCons([]any{148, 9, reg, 10, 0, 0}, acc)) }; return alCons([]any{148, 0, reg, 10, 0, 0}, acc) }()
+				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), true, a1)
+			} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+				a1 := alCons([]any{25, 11, 9}, alCons([]any{35, 9, 60}, alCons([]any{1, 9, reg}, acc)))
+				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, a1)
+			} else {
+				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, acc)
+			}
+		}
+	}
+}
+
 // Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 func xaBeX64LeafChkArgsTd(params any, win64P any, acc any) any {
-	useBias := (xaBeX64LeafCntI64(params, 0) >= 2)
+	ni64 := xaBeX64LeafCntI64(params, 0)
+	useBias := (ni64 >= 2)
 	a0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, acc) }; return acc }()
-	return xaBeX64LeafChkLoopTd(params, 0, 0, win64P, useBias, a0)
+	if (alTruthy(useBias) && (!alTruthy(win64P)) && (xaBeX64LeafCntGpr(params, 0) <= 5)) {
+		return xaBeX64LeafChkI64OrLoop(params, 0, nil, a0)
+	} else {
+		return xaBeX64LeafChkLoopTd(params, 0, 0, win64P, useBias, a0)
+	}
 }
 
 // Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
