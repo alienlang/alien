@@ -6294,6 +6294,7 @@ xa_air_r2tc_match(Fn) ->
             Tm0 = xa_air_blk_term(B0),
             case ((Tm0 =:= nil orelse Tm0 =:= []) orelse
                 (not (al_str(xa_air_term_op(Tm0)) =:= "br")) orelse
+                (not al_null(xa_air_term_attrs(Tm0))) orelse
                 (N0 < 2) orelse
                 (N0 > 4) orelse
                 (not al_truthy(xa_air_r2tc_pure_prefix_p(Iv0, 0, al_wrap((N0 - 1)))))) of
@@ -6349,15 +6350,23 @@ xa_air_r2tc_match(Fn) ->
                         true ->
                             case (al_len(xa_air_blk_insts(Bb)) =:= 0) of
                                 true ->
-                                    case ((Tcop =:= "tailcall") orelse (Tcop =:= "tailcall.u")) of
+                                    case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Bb), "handler"))) of
                                         true ->
-                                            case al_pairp(xa_air_term_args(Tmb)) of
+                                            case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Bb), "loop-header"))) of
                                                 true ->
-                                                    case (xa_air_v_op_tag(al_car(xa_air_term_args(Tmb))) =:= 'imm-sym') of
+                                                    case ((Tcop =:= "tailcall") orelse (Tcop =:= "tailcall.u")) of
                                                         true ->
-                                                            case (not (al_str(xa_air_v_op_arg1(al_car(xa_air_term_args(Tmb)))) =:= al_str(xa_air_fn_name(Fn)))) of
+                                                            case al_pairp(xa_air_term_args(Tmb)) of
                                                                 true ->
-                                                                    xa_air_r2tc_args_in_params_p(al_cdr(xa_air_term_args(Tmb)), Pset);
+                                                                    case (xa_air_v_op_tag(al_car(xa_air_term_args(Tmb))) =:= 'imm-sym') of
+                                                                        true ->
+                                                                            case (not (al_str(xa_air_v_op_arg1(al_car(xa_air_term_args(Tmb)))) =:= al_str(xa_air_fn_name(Fn)))) of
+                                                                                true ->
+                                                                                    xa_air_r2tc_args_in_params_p(al_cdr(xa_air_term_args(Tmb)), Pset);
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -6393,20 +6402,25 @@ xa_air_r2tc_match(Fn) ->
     end.
 
 % local
-% -spec xa_air_r2tc_find_call(list(), integer(), integer(), any(), integer(), integer(), integer()) -> any().
-xa_air_r2tc_find_call(Blocks, B, Nb, Fname, Np, Nret, SkipB) ->
+% -spec xa_air_r2tc_find_call(list(), integer(), integer(), any(), integer(), integer(), integer(), any()) -> any().
+xa_air_r2tc_find_call(Blocks, B, Nb, Fname, Np, Nret, SkipB, InstTgts) ->
     case (B >= Nb) of
         true -> nil;
-        false -> case ((B =:= SkipB) orelse
-            al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler"))) of
-            true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB);
-            false -> Iv = xa_air_blk_insts(al_at(Blocks, B)),
-            Hit = xa_air_r2tc_find_inst(Iv, 0, al_len(Iv), Fname, Np, Nret),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB);
-                false -> al_cons(B, Hit)
+        false ->
+            Blk = al_at(Blocks, B),
+            case ((B =:= SkipB) orelse
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")) orelse
+                maps:is_key(al_str(xa_air_blk_name(Blk)), InstTgts) orelse
+                (not al_truthy(xa_air_r2rl_no_reg_p(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)))))) of
+                true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB, InstTgts);
+                false ->
+                    Iv = xa_air_blk_insts(Blk),
+                    Hit = xa_air_r2tc_find_inst(Iv, 0, al_len(Iv), Fname, Np, Nret),
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB, InstTgts);
+                        false -> al_cons(B, Hit)
+                    end
             end
-        end
     end.
 
 % local
@@ -6421,6 +6435,7 @@ xa_air_r2tc_find_inst(Insts, I, N, Fname, Np, Nret) ->
             As = xa_air_inst_args(Ins),
             case (((Op =:= "call") orelse (Op =:= "call.u")) andalso
                 (xa_list_len(Ds) =:= Nret) andalso
+                al_null(xa_air_inst_facts(Ins)) andalso
                 (is_list(As) andalso As =/= []) andalso
                 (xa_air_v_op_tag(al_car(As)) =:= 'imm-sym') andalso
                 (al_str(xa_air_v_op_arg1(al_car(As))) =:= Fname) andalso
@@ -6458,6 +6473,7 @@ xa_air_opt_r2_rec_tc_peel_fn(Fn) ->
             Nb = al_len(Blocks),
             Vt = xa_air_fn_valtbl(Fn),
             Bi = xa_air_fn_blkidx(Fn),
+            InstTgts = xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
             Site = xa_air_r2tc_find_call(
                 Blocks,
                 1,
@@ -6465,9 +6481,11 @@ xa_air_opt_r2_rec_tc_peel_fn(Fn) ->
                 al_str(xa_air_fn_name(Fn)),
                 xa_list_len(xa_air_fn_params(Fn)),
                 xa_list_len(xa_air_fn_rets(Fn)),
-                al_nth(4, Sp)
+                al_nth(4, Sp),
+                InstTgts
             ),
-            case (Site =:= nil orelse Site =:= []) of
+            case ((Site =:= nil orelse Site =:= []) orelse
+                maps:is_key(al_str(xa_air_blk_name(al_at(Blocks, al_nth(4, Sp)))), InstTgts)) of
                 true -> Fn;
                 false ->
                     Pidx = al_nth(0, Sp),
@@ -6484,78 +6502,82 @@ xa_air_opt_r2_rec_tc_peel_fn(Fn) ->
                     Ni = al_len(Iv),
                     Ps0 = xa_air_blk_params(al_at(Blocks, 0)),
                     Pmap = xa_air_r2j_bind_params(Ps0, Cargs, #{}),
-                    Argk = al_nth(Pidx, Cargs),
-                    IsVal = (al_str(xa_air_v_param_type(al_nth(Pidx, Ps0))) =:= "val"),
-                    Vb = xa_air_opt_loop_fresh_blk("_tcb_", "", 0, Vt, #{}),
-                    Cm = xa_air_opt_loop_fresh_blk("_tcc_", "", 0, Vt, al_put(#{}, Vb, true)),
-                    Tk0 = al_put(al_put(#{}, Vb, true), Cm, true),
-                    Df = xa_air_r2tc_fresh_dsts(Cds, "_tcf_", 0, Vt, Tk0, nil, nil),
-                    Ds = xa_air_r2tc_fresh_dsts(Cds, "_tcs_", 0, Vt, al_nth(2, Df), nil, nil),
-                    Fnm = xa_air_opt_loop_fresh_blk("tc_fast_", "", 0, Bi, #{}),
-                    Snm = xa_air_opt_loop_fresh_blk("tc_slow_", "", 0, Bi, al_put(#{}, Fnm, true)),
-                    Cnm = xa_air_opt_loop_fresh_blk("tc_cont_", "", 0, Bi, al_put(al_put(#{}, Fnm, true), Snm, true)),
-                    PreIs = lists:reverse(xa_air_opt_gvn_prefix(Iv, 0, Idx, nil)),
-                    ChkIs = case al_truthy(IsVal) of
-                        true ->
-                            [
-                                xa_air_mk_inst([[Vb, "i64"]], "l.val.bits", [Argk], nil, nil, nil),
-                                xa_air_mk_inst([[Cm, "b1"]], "l.eq", [[var, Vb], ['imm-i', Kval]], nil, nil, nil)
-                            ];
-                        false -> [xa_air_mk_inst([[Cm, "b1"]], "l.eq", [Argk, ['imm-i', Kval]], nil, nil, nil)]
-                    end,
-                    NbHd = xa_air_mk_blk(
-                        Bid,
-                        xa_air_blk_name(Blk),
-                        xa_air_blk_params(Blk),
-                        xa_air_list_to_vec(xa_append_fast(PreIs, ChkIs)),
-                        xa_air_mk_term("br", [[var, Cm], ['blk-ref', Fnm, nil], ['blk-ref', Snm, nil]], nil, nil),
-                        xa_air_blk_attrs(Blk)
-                    ),
-                    FArgs = al_cons(al_car(TcArgs), xa_air_opt_subst_ops(al_cdr(TcArgs), Pmap, nil)),
-                    FAttrs = begin
-                        Mva = xa_air_v_get_attr(xa_air_inst_attrs(Cins), "mv-exact"),
-                        case (Mva =:= nil orelse Mva =:= []) of
-                            true -> TcAttrs;
-                            false -> al_cons(["mv-exact", Mva], TcAttrs)
-                        end
-                    end,
-                    NbF = xa_air_mk_blk(
-                        -1,
-                        Fnm,
-                        nil,
-                        xa_air_list_to_vec([xa_air_mk_inst(al_nth(0, Df), al_nth(5, Sp), FArgs, nil, xa_air_inst_src(Cins), FAttrs)]),
-                        xa_air_mk_term("jump", [['blk-ref', Cnm, al_nth(1, Df)]], nil, nil),
-                        nil
-                    ),
-                    NbS = xa_air_mk_blk(
-                        -1,
-                        Snm,
-                        nil,
-                        xa_air_list_to_vec(
-                            [
-                                xa_air_mk_inst(
-                                    al_nth(0, Ds),
-                                    xa_air_inst_op(Cins),
-                                    xa_air_inst_args(Cins),
-                                    xa_air_inst_facts(Cins),
-                                    xa_air_inst_src(Cins),
-                                    xa_air_inst_attrs(Cins)
-                                )
-                            ]
-                        ),
-                        xa_air_mk_term("jump", [['blk-ref', Cnm, al_nth(1, Ds)]], nil, nil),
-                        nil
-                    ),
-                    NbC = xa_air_mk_blk(
-                        -1,
-                        Cnm,
-                        Cds,
-                        xa_air_r1_vec_slice(Iv, al_wrap((Idx + 1)), Ni, nil),
-                        xa_air_blk_term(Blk),
-                        xa_air_r2u_strip_lh(xa_air_blk_attrs(Blk), nil)
-                    ),
-                    Blks1 = xa_air_r2_apply_edits(Blocks, 0, Nb, al_put(#{}, Bid, NbHd), nil),
-                    xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, xa_air_opt_l_append_blks(Blks1, 0, Nb, [NbF, NbS, NbC], nil)))
+                    case (not al_truthy(xa_air_r2u_facts_clean_p(Fn, Blocks, Pmap))) of
+                        true -> Fn;
+                        false ->
+                            Argk = al_nth(Pidx, Cargs),
+                            IsVal = (al_str(xa_air_v_param_type(al_nth(Pidx, Ps0))) =:= "val"),
+                            Vb = xa_air_opt_loop_fresh_blk("_tcb_", "", 0, Vt, #{}),
+                            Cm = xa_air_opt_loop_fresh_blk("_tcc_", "", 0, Vt, al_put(#{}, Vb, true)),
+                            Tk0 = al_put(al_put(#{}, Vb, true), Cm, true),
+                            Df = xa_air_r2tc_fresh_dsts(Cds, "_tcf_", 0, Vt, Tk0, nil, nil),
+                            Ds = xa_air_r2tc_fresh_dsts(Cds, "_tcs_", 0, Vt, al_nth(2, Df), nil, nil),
+                            Fnm = xa_air_opt_loop_fresh_blk("tc_fast_", "", 0, Bi, #{}),
+                            Snm = xa_air_opt_loop_fresh_blk("tc_slow_", "", 0, Bi, al_put(#{}, Fnm, true)),
+                            Cnm = xa_air_opt_loop_fresh_blk("tc_cont_", "", 0, Bi, al_put(al_put(#{}, Fnm, true), Snm, true)),
+                            PreIs = lists:reverse(xa_air_opt_gvn_prefix(Iv, 0, Idx, nil)),
+                            ChkIs = case al_truthy(IsVal) of
+                                true ->
+                                    [
+                                        xa_air_mk_inst([[Vb, "i64"]], "l.val.bits", [Argk], nil, nil, nil),
+                                        xa_air_mk_inst([[Cm, "b1"]], "l.eq", [[var, Vb], ['imm-i', Kval]], nil, nil, nil)
+                                    ];
+                                false -> [xa_air_mk_inst([[Cm, "b1"]], "l.eq", [Argk, ['imm-i', Kval]], nil, nil, nil)]
+                            end,
+                            NbHd = xa_air_mk_blk(
+                                Bid,
+                                xa_air_blk_name(Blk),
+                                xa_air_blk_params(Blk),
+                                xa_air_list_to_vec(xa_append_fast(PreIs, ChkIs)),
+                                xa_air_mk_term("br", [[var, Cm], ['blk-ref', Fnm, nil], ['blk-ref', Snm, nil]], nil, nil),
+                                xa_air_blk_attrs(Blk)
+                            ),
+                            FArgs = al_cons(al_car(TcArgs), xa_air_opt_subst_ops(al_cdr(TcArgs), Pmap, nil)),
+                            FAttrs = begin
+                                Mva = xa_air_v_get_attr(xa_air_inst_attrs(Cins), "mv-exact"),
+                                case ((Mva =:= nil orelse Mva =:= []) orelse (not al_null(xa_air_v_get_attr(TcAttrs, "mv-exact")))) of
+                                    true -> TcAttrs;
+                                    false -> al_cons(["mv-exact", Mva], TcAttrs)
+                                end
+                            end,
+                            NbF = xa_air_mk_blk(
+                                -1,
+                                Fnm,
+                                nil,
+                                xa_air_list_to_vec([xa_air_mk_inst(al_nth(0, Df), al_nth(5, Sp), FArgs, nil, xa_air_inst_src(Cins), FAttrs)]),
+                                xa_air_mk_term("jump", [['blk-ref', Cnm, al_nth(1, Df)]], nil, nil),
+                                nil
+                            ),
+                            NbS = xa_air_mk_blk(
+                                -1,
+                                Snm,
+                                nil,
+                                xa_air_list_to_vec(
+                                    [
+                                        xa_air_mk_inst(
+                                            al_nth(0, Ds),
+                                            xa_air_inst_op(Cins),
+                                            xa_air_inst_args(Cins),
+                                            xa_air_inst_facts(Cins),
+                                            xa_air_inst_src(Cins),
+                                            xa_air_inst_attrs(Cins)
+                                        )
+                                    ]
+                                ),
+                                xa_air_mk_term("jump", [['blk-ref', Cnm, al_nth(1, Ds)]], nil, nil),
+                                nil
+                            ),
+                            NbC = xa_air_mk_blk(
+                                -1,
+                                Cnm,
+                                Cds,
+                                xa_air_r1_vec_slice(Iv, al_wrap((Idx + 1)), Ni, nil),
+                                xa_air_blk_term(Blk),
+                                xa_air_r2u_strip_lh(xa_air_blk_attrs(Blk), nil)
+                            ),
+                            Blks1 = xa_air_r2_apply_edits(Blocks, 0, Nb, al_put(#{}, Bid, NbHd), nil),
+                            xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, xa_air_opt_l_append_blks(Blks1, 0, Nb, [NbF, NbS, NbC], nil)))
+                    end
             end
     end.
 

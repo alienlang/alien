@@ -1279,15 +1279,15 @@ fun xaAirRaAllocSlot(actHeap: Any?, freeHeap: Any?, nextIdx: Any?, s: Any?, e: A
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
-// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 private fun xaAirRaSpillCcKey(iv: Any?, allowGcP: Any?): Any? {
     val rk = xaAirRaRepKind(iv[1])
     when {
         (rk == "simd" || iv.size < 6L) -> {
             return null
         }
-        (allowGcP != null && (iv[4] != null || xaAirRaIvXp(iv) == "csp")) -> {
+        (iv[4] != null || xaAirRaIvXp(iv) == "csp") -> {
             return null
         }
         else -> {

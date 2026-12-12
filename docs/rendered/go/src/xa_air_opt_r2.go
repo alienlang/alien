@@ -703,19 +703,26 @@ func xaAirR2usDset(blocks []any, b int64, nb int64, dset any, bsetN any) any {
 	}
 }
 
-// Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+// Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 // proving `pvar == pval` identically on the true arm!
 // local
 func xaAirR2usExactConstP(pop any, pvar any, pval int64, b0 any, vt any) any {
-	if alEqual(pop, "l.eq") {
-		return true
-	} else if alEqual(pop, "l.ge") {
-		iv := xaAirBlkInsts(b0)
-		n := alLen(iv)
-		return xaAirR2usHiMatchP(iv, 0, n, pvar, pval, vt)
-	} else {
-		return nil
-	}
+	return alAnd(
+		alEqual(alStr(xaAirVValType(pvar, vt)), "i64"),
+		func() any {
+			return func() any {
+				if alEqual(pop, "l.eq") {
+					return true
+				} else if alEqual(pop, "l.ge") {
+					iv := xaAirBlkInsts(b0)
+					n := alLen(iv)
+					return xaAirR2usHiMatchP(iv, 0, n, pvar, pval, vt)
+				} else {
+					return nil
+				}
+			}()
+		},
+	)
 }
 
 // local

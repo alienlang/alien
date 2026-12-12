@@ -1780,15 +1780,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
-/// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 // local
 [[nodiscard]] AlVal xa_air_ra_spill_cc_key(auto iv, auto allow_gc_p) {
   const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
   if (al_eq(rk, al_sym("simd")) || (al_len(iv) < int64_t{6})) {
     return nullptr;
-  } else if (al_truthy(allow_gc_p) &&
-    (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))) {
+  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
     return nullptr;
   } else {
     return al_cons(xa_air_ra_iv_class(iv), ((al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) ? al_sym("gc") : al_sym("raw")));

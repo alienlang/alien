@@ -5499,7 +5499,9 @@ func xaAirR2uNoEsc(blocks []any, b int64, nb int64, lset any, defset any) any {
 func xaAirR2uInitConst(opnd any, isVal any, defM any, vt any) any {
 	if ((!alTruthy(isVal)) &&
 		alEq(xaAirVOpTag(opnd), alSym("imm-i")) &&
-		alTruthy(xaAirS3FixnumP(xaAirVOpArg1(opnd)))) {
+		alTruthy(xaAirS3FixnumP(xaAirVOpArg1(opnd))) &&
+		(xaAirVOpArg1(opnd) >= -1000000000000) &&
+		(xaAirVOpArg1(opnd) <= 1000000000000)) {
 		return alCons(nil, xaAirVOpArg1(opnd))
 	} else if ((!alTruthy(isVal)) && alEq(xaAirVOpTag(opnd), alSym("var"))) {
 		ins := alGet(defM, xaAirVOpArg1(opnd))
@@ -5509,6 +5511,8 @@ func xaAirR2uInitConst(opnd any, isVal any, defM any, vt any) any {
 			alEq(xaAirVOpTag(nth(0, xaAirInstArgs(ins))), alSym("imm-i")) &&
 			alEq(xaAirVOpTag(nth(1, xaAirInstArgs(ins))), alSym("imm-i")) &&
 			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(0, xaAirInstArgs(ins))))) &&
+			(xaAirVOpArg1(nth(0, xaAirInstArgs(ins))) >= -1000000000000) &&
+			(xaAirVOpArg1(nth(0, xaAirInstArgs(ins))) <= 1000000000000) &&
 			alEqual(xaAirVOpArg1(nth(1, xaAirInstArgs(ins))), 3)) {
 			return alCons(nil, alShr(xaAirVOpArg1(nth(0, xaAirInstArgs(ins))), 3))
 		} else {
@@ -5523,13 +5527,17 @@ func xaAirR2uInitConst(opnd any, isVal any, defM any, vt any) any {
 			alEqual(alStr(xaAirInstOp(ins)), "h.const") &&
 			pairp(xaAirInstArgs(ins)) &&
 			alEq(xaAirVOpTag(alHead(xaAirInstArgs(ins))), alSym("imm-i")) &&
-			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(xaAirInstArgs(ins)))))) {
+			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(xaAirInstArgs(ins))))) &&
+			(xaAirVOpArg1(alHead(xaAirInstArgs(ins))) >= -100000000000) &&
+			(xaAirVOpArg1(alHead(xaAirInstArgs(ins))) <= 100000000000)) {
 			return alCons(true, (xaAirVOpArg1(alHead(xaAirInstArgs(ins))) * 8))
 		} else if ((!(ins == nil)) &&
 			alEqual(alStr(xaAirInstOp(ins)), "l.fix.word") &&
 			pairp(xaAirInstArgs(ins)) &&
 			alEq(xaAirVOpTag(alHead(xaAirInstArgs(ins))), alSym("imm-i")) &&
-			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(xaAirInstArgs(ins)))))) {
+			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(xaAirInstArgs(ins))))) &&
+			(xaAirVOpArg1(alHead(xaAirInstArgs(ins))) >= -1000000000000) &&
+			(xaAirVOpArg1(alHead(xaAirInstArgs(ins))) <= 1000000000000)) {
 			return alCons(true, xaAirVOpArg1(alHead(xaAirInstArgs(ins))))
 		} else if ((!(rg == nil)) &&
 			alEqual(alHead(rg), alTail(rg)) &&
@@ -5676,7 +5684,10 @@ func xaAirR2uSimTrip(cur int64, step int64, op any, lim int64, exitOnTrue any, k
 		}
 	} else if (k >= maxT) {
 		return -1
-	} else if ((cur < -1000000000000) || (cur > 1000000000000)) {
+	} else if ((cur < -1000000000000) ||
+		(cur > 1000000000000) ||
+		(step < -1000000000000) ||
+		(step > 1000000000000)) {
 		return -1
 	} else {
 		return xaAirR2uSimTrip((cur + step), step, op, lim, exitOnTrue, alWrap((k + 1)), maxT)

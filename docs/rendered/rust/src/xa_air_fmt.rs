@@ -4021,21 +4021,24 @@ pub fn xa_air_r2u_emit(fn_: Val, blocks: Val, hbid: i64, pre_bid: i64, lbids: Va
         None
     };
     let pinsts = if al_truthy(&(need_hc)) {
-        xa_air_list_to_vec(
-            xa_append_fast(
-                reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(pblk), 0, xa_air_blk_insts(pblk).len(), None)),
-                vec![
-                    xa_air_mk_inst(
-                        vec![vec![hc_nm, "val"]],
-                        "h.const",
-                        vec![vec![sym("imm-i"), (tail(ic) >> 3)]],
-                        vec!["fix"],
-                        None,
-                        None
-                    )
-                ]
+        {
+            let kv = (tail(ic) >> 3);
+            xa_air_list_to_vec(
+                xa_append_fast(
+                    reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(pblk), 0, xa_air_blk_insts(pblk).len(), None)),
+                    vec![
+                        xa_air_mk_inst(
+                            vec![vec![hc_nm, "val"]],
+                            "h.const",
+                            vec![vec![sym("imm-i"), kv]],
+                            vec!["fix", vec!["range", kv, kv]],
+                            None,
+                            None
+                        )
+                    ]
+                )
             )
-        )
+        }
     } else {
         xa_air_blk_insts(pblk)
     };
@@ -4691,8 +4694,7 @@ pub fn xa_air_r2rl_param_of(vnm: Val, ps: Val, i0: Val, ichk: Val, i: i64) -> i6
     }
 }
 
-// local
-fn xa_air_r2rl_no_reg_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
+pub fn xa_air_r2rl_no_reg_p(iv: Vec<Val>, i: i64, n: i64) -> Val {
     if (i >= n) {
         true
     } else {
@@ -4718,6 +4720,7 @@ fn xa_air_r2rl_find_inst(insts: Vec<Val>, i: i64, n: i64, fname: Val, np: i64) -
         if (((op == "call") || (op == "call.u")) &&
             pairp(ds) &&
             tail(ds).is_none() &&
+            xa_air_inst_facts(ins).is_none() &&
             pairp(as_) &&
             al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
             (xa_air_v_op_arg1(head(as_)).to_string() == fname) &&
@@ -5311,7 +5314,7 @@ pub fn xa_air_opt_r2_split_dom_eq_fn(fn_: Val) -> Val {
             let db = xa_air_r2eq_dset(rbids, blocks, HashMap::new(), HashMap::new());
             if ((!((xa_air_v_val_type(v, vt)).to_string() == "i64")) ||
                 (!(al_truthy(&(xa_air_r2eq_no_tgts_p(map_keys(tail(db)), inst_tgts))))) ||
-                (!(al_truthy(&(xa_air_r2u_facts_clean_p(fn_, blocks, head(db))))))) {
+                (!(al_truthy(&(xa_air_r2u_facts_clean_p(fn_, blocks, map_put(head(db), v, true))))))) {
                 fn_
             } else {
                 let sfx = xa_air_r2_pick_sfx("_eq", map_keys(head(db)), map_keys(tail(db)), vt, bi, 1);
