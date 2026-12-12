@@ -66,213 +66,213 @@
   <rect x="20" y="166" width="600" height="192" rx="10" class="card"/>
   <text x="36" y="192" class="endpoint">/json</text>
   <rect x="414" y="177" width="84" height="20" rx="10" class="win-bg"/>
-  <text x="456" y="191" class="win" text-anchor="middle">#1 · 1.60x</text>
+  <text x="456" y="191" class="win" text-anchor="middle">#1 · 1.55x</text>
   <rect x="506" y="177" width="98" height="20" rx="10" class="pill-bg"/>
-  <text x="555" y="191" class="pill" text-anchor="middle">0-450k req/s</text>
+  <text x="555" y="191" class="pill" text-anchor="middle">0-500k req/s</text>
   <text x="36" y="212" class="sub">Serialize {&quot;message&quot;:&quot;Hello, World!&quot;}</text>
   <text x="36" y="240" class="label">AlienWeb</text>
   <rect x="124" y="231" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="231" width="221.12" height="10" rx="3" class="alien"/>
-  <line x1="337.43" y1="236" x2="376.15" y2="236" class="whisker"/>
-  <line x1="337.43" y1="232" x2="337.43" y2="240" class="whisker"/>
-  <line x1="376.15" y1="232" x2="376.15" y2="240" class="whisker"/>
-  <text x="604" y="240" class="num lead" text-anchor="end">357,927 [345k-408k]</text>
+  <rect x="124" y="231" width="252.41" height="10" rx="3" class="alien"/>
+  <line x1="336.41" y1="236" x2="396.87" y2="236" class="whisker"/>
+  <line x1="336.41" y1="232" x2="336.41" y2="240" class="whisker"/>
+  <line x1="396.87" y1="232" x2="396.87" y2="240" class="whisker"/>
+  <text x="604" y="240" class="num lead" text-anchor="end">453,973 [382k-491k]</text>
   <text x="36" y="264" class="label">Go 1.27</text>
   <rect x="124" y="255" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="255" width="89.37" height="10" rx="3" class="go"/>
-  <line x1="196.84" y1="260" x2="266.57" y2="260" class="whisker"/>
-  <line x1="196.84" y1="256" x2="196.84" y2="264" class="whisker"/>
-  <line x1="266.57" y1="256" x2="266.57" y2="264" class="whisker"/>
-  <text x="604" y="264" class="num" text-anchor="end">144,662 [118k-231k]</text>
+  <rect x="124" y="255" width="101.57" height="10" rx="3" class="go"/>
+  <line x1="222.00" y1="260" x2="228.68" y2="260" class="whisker"/>
+  <line x1="222.00" y1="256" x2="222.00" y2="264" class="whisker"/>
+  <line x1="228.68" y1="256" x2="228.68" y2="264" class="whisker"/>
+  <text x="604" y="264" class="num" text-anchor="end">182,683 [176k-188k]</text>
   <text x="36" y="288" class="label">Bun 1.3</text>
   <rect x="124" y="279" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="279" width="138.44" height="10" rx="3" class="bun"/>
-  <line x1="217.30" y1="284" x2="282.03" y2="284" class="whisker"/>
-  <line x1="217.30" y1="280" x2="217.30" y2="288" class="whisker"/>
-  <line x1="282.03" y1="280" x2="282.03" y2="288" class="whisker"/>
-  <text x="604" y="288" class="num" text-anchor="end">224,092 [151k-256k]</text>
+  <rect x="124" y="279" width="163.35" height="10" rx="3" class="bun"/>
+  <line x1="242.57" y1="284" x2="298.04" y2="284" class="whisker"/>
+  <line x1="242.57" y1="280" x2="242.57" y2="288" class="whisker"/>
+  <line x1="298.04" y1="280" x2="298.04" y2="288" class="whisker"/>
+  <text x="604" y="288" class="num" text-anchor="end">293,798 [213k-313k]</text>
   <text x="36" y="312" class="label">Node.js v24</text>
   <rect x="124" y="303" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="303" width="65.07" height="10" rx="3" class="node"/>
-  <line x1="184.41" y1="308" x2="193.03" y2="308" class="whisker"/>
-  <line x1="184.41" y1="304" x2="184.41" y2="312" class="whisker"/>
-  <line x1="193.03" y1="304" x2="193.03" y2="312" class="whisker"/>
-  <text x="604" y="312" class="num" text-anchor="end">105,324 [97.8k-112k]</text>
+  <rect x="124" y="303" width="73.49" height="10" rx="3" class="node"/>
+  <line x1="186.81" y1="308" x2="206.96" y2="308" class="whisker"/>
+  <line x1="186.81" y1="304" x2="186.81" y2="312" class="whisker"/>
+  <line x1="206.96" y1="304" x2="206.96" y2="312" class="whisker"/>
+  <text x="604" y="312" class="num" text-anchor="end">132,177 [113k-149k]</text>
   <text x="36" y="336" class="label">Python 3.9</text>
   <rect x="124" y="327" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="327" width="27.06" height="10" rx="3" class="python"/>
-  <line x1="142.78" y1="332" x2="157.34" y2="332" class="whisker"/>
-  <line x1="142.78" y1="328" x2="142.78" y2="336" class="whisker"/>
-  <line x1="157.34" y1="328" x2="157.34" y2="336" class="whisker"/>
-  <text x="604" y="336" class="num" text-anchor="end">43,805 [30.4k-54.0k]</text>
+  <rect x="124" y="327" width="34.62" height="10" rx="3" class="python"/>
+  <line x1="144.43" y1="332" x2="165.10" y2="332" class="whisker"/>
+  <line x1="144.43" y1="328" x2="144.43" y2="336" class="whisker"/>
+  <line x1="165.10" y1="328" x2="165.10" y2="336" class="whisker"/>
+  <text x="604" y="336" class="num" text-anchor="end">62,275 [36.8k-73.9k]</text>
   <rect x="20" y="372" width="600" height="192" rx="10" class="card"/>
   <text x="36" y="398" class="endpoint">/db</text>
   <rect x="414" y="383" width="84" height="20" rx="10" class="win-bg"/>
-  <text x="456" y="397" class="win" text-anchor="middle">#1 · 1.45x</text>
+  <text x="456" y="397" class="win" text-anchor="middle">#1 · 1.44x</text>
   <rect x="506" y="383" width="98" height="20" rx="10" class="pill-bg"/>
-  <text x="555" y="397" class="pill" text-anchor="middle">0-350k req/s</text>
+  <text x="555" y="397" class="pill" text-anchor="middle">0-400k req/s</text>
   <text x="36" y="418" class="sub">Read 1 random World row (10,000 rows)</text>
   <text x="36" y="446" class="label">AlienWeb</text>
   <rect x="124" y="437" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="437" width="219.79" height="10" rx="3" class="alien"/>
-  <line x1="295.77" y1="442" x2="368.07" y2="442" class="whisker"/>
-  <line x1="295.77" y1="438" x2="295.77" y2="446" class="whisker"/>
-  <line x1="368.07" y1="438" x2="368.07" y2="446" class="whisker"/>
-  <text x="604" y="446" class="num lead" text-anchor="end">276,719 [216k-307k]</text>
+  <rect x="124" y="437" width="237.94" height="10" rx="3" class="alien"/>
+  <line x1="322.01" y1="442" x2="373.89" y2="442" class="whisker"/>
+  <line x1="322.01" y1="438" x2="322.01" y2="446" class="whisker"/>
+  <line x1="373.89" y1="438" x2="373.89" y2="446" class="whisker"/>
+  <text x="604" y="446" class="num lead" text-anchor="end">342,358 [285k-360k]</text>
   <text x="36" y="470" class="label">Go 1.27</text>
   <rect x="124" y="461" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="461" width="122.84" height="10" rx="3" class="go"/>
-  <line x1="242.73" y1="466" x2="269.42" y2="466" class="whisker"/>
-  <line x1="242.73" y1="462" x2="242.73" y2="470" class="whisker"/>
-  <line x1="269.42" y1="462" x2="269.42" y2="470" class="whisker"/>
-  <text x="604" y="470" class="num" text-anchor="end">154,649 [149k-183k]</text>
+  <rect x="124" y="461" width="129.86" height="10" rx="3" class="go"/>
+  <line x1="228.89" y1="466" x2="257.72" y2="466" class="whisker"/>
+  <line x1="228.89" y1="462" x2="228.89" y2="470" class="whisker"/>
+  <line x1="257.72" y1="462" x2="257.72" y2="470" class="whisker"/>
+  <text x="604" y="470" class="num" text-anchor="end">186,856 [151k-192k]</text>
   <text x="36" y="494" class="label">Bun 1.3</text>
   <rect x="124" y="485" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="485" width="151.20" height="10" rx="3" class="bun"/>
-  <line x1="243.90" y1="490" x2="293.76" y2="490" class="whisker"/>
-  <line x1="243.90" y1="486" x2="243.90" y2="494" class="whisker"/>
-  <line x1="293.76" y1="486" x2="293.76" y2="494" class="whisker"/>
-  <text x="604" y="494" class="num" text-anchor="end">190,362 [151k-214k]</text>
+  <rect x="124" y="485" width="165.42" height="10" rx="3" class="bun"/>
+  <line x1="273.68" y1="490" x2="299.05" y2="490" class="whisker"/>
+  <line x1="273.68" y1="486" x2="273.68" y2="494" class="whisker"/>
+  <line x1="299.05" y1="486" x2="299.05" y2="494" class="whisker"/>
+  <text x="604" y="494" class="num" text-anchor="end">238,010 [215k-252k]</text>
   <text x="36" y="518" class="label">Node.js v24</text>
   <rect x="124" y="509" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="509" width="83.19" height="10" rx="3" class="node"/>
-  <line x1="195.31" y1="514" x2="212.43" y2="514" class="whisker"/>
-  <line x1="195.31" y1="510" x2="195.31" y2="518" class="whisker"/>
-  <line x1="212.43" y1="510" x2="212.43" y2="518" class="whisker"/>
-  <text x="604" y="518" class="num" text-anchor="end">104,739 [89.8k-111k]</text>
+  <rect x="124" y="509" width="90.79" height="10" rx="3" class="node"/>
+  <line x1="199.13" y1="514" x2="222.73" y2="514" class="whisker"/>
+  <line x1="199.13" y1="510" x2="199.13" y2="518" class="whisker"/>
+  <line x1="222.73" y1="510" x2="222.73" y2="518" class="whisker"/>
+  <text x="604" y="518" class="num" text-anchor="end">130,627 [108k-142k]</text>
   <text x="36" y="542" class="label">Python 3.9</text>
   <rect x="124" y="533" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="533" width="35.99" height="10" rx="3" class="python"/>
-  <line x1="144.98" y1="538" x2="169.55" y2="538" class="whisker"/>
-  <line x1="144.98" y1="534" x2="144.98" y2="542" class="whisker"/>
-  <line x1="169.55" y1="534" x2="169.55" y2="542" class="whisker"/>
-  <text x="604" y="542" class="num" text-anchor="end">45,307 [26.4k-57.4k]</text>
+  <rect x="124" y="533" width="24.53" height="10" rx="3" class="python"/>
+  <line x1="147.70" y1="538" x2="150.34" y2="538" class="whisker"/>
+  <line x1="147.70" y1="534" x2="147.70" y2="542" class="whisker"/>
+  <line x1="150.34" y1="534" x2="150.34" y2="542" class="whisker"/>
+  <text x="604" y="542" class="num" text-anchor="end">35,294 [34.1k-37.9k]</text>
   <rect x="20" y="578" width="600" height="192" rx="10" class="card"/>
   <text x="36" y="604" class="endpoint">/queries?queries=20</text>
   <rect x="414" y="589" width="84" height="20" rx="10" class="win-bg"/>
-  <text x="456" y="603" class="win" text-anchor="middle">#1 · 1.43x</text>
+  <text x="456" y="603" class="win" text-anchor="middle">#1 · 1.55x</text>
   <rect x="506" y="589" width="98" height="20" rx="10" class="pill-bg"/>
-  <text x="555" y="603" class="pill" text-anchor="middle">0-250k req/s</text>
+  <text x="555" y="603" class="pill" text-anchor="middle">0-350k req/s</text>
   <text x="36" y="624" class="sub">Read 20 sampled World rows from one consistent snapshot</text>
   <text x="36" y="652" class="label">AlienWeb</text>
   <rect x="124" y="643" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="643" width="194.37" height="10" rx="3" class="alien"/>
-  <line x1="308.59" y1="648" x2="371.32" y2="648" class="whisker"/>
-  <line x1="308.59" y1="644" x2="308.59" y2="652" class="whisker"/>
-  <line x1="371.32" y1="644" x2="371.32" y2="652" class="whisker"/>
-  <text x="604" y="652" class="num lead" text-anchor="end">174,792 [166k-222k]</text>
+  <rect x="124" y="643" width="238.08" height="10" rx="3" class="alien"/>
+  <line x1="332.59" y1="648" x2="374.16" y2="648" class="whisker"/>
+  <line x1="332.59" y1="644" x2="332.59" y2="652" class="whisker"/>
+  <line x1="374.16" y1="644" x2="374.16" y2="652" class="whisker"/>
+  <text x="604" y="652" class="num lead" text-anchor="end">299,736 [263k-315k]</text>
   <text x="36" y="676" class="label">Go 1.27</text>
   <rect x="124" y="667" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="667" width="122.82" height="10" rx="3" class="go"/>
-  <line x1="215.74" y1="672" x2="251.08" y2="672" class="whisker"/>
-  <line x1="215.74" y1="668" x2="215.74" y2="676" class="whisker"/>
-  <line x1="251.08" y1="668" x2="251.08" y2="676" class="whisker"/>
-  <text x="604" y="676" class="num" text-anchor="end">110,447 [82.5k-114k]</text>
+  <rect x="124" y="667" width="114.05" height="10" rx="3" class="go"/>
+  <line x1="227.32" y1="672" x2="240.56" y2="672" class="whisker"/>
+  <line x1="227.32" y1="668" x2="227.32" y2="676" class="whisker"/>
+  <line x1="240.56" y1="668" x2="240.56" y2="676" class="whisker"/>
+  <text x="604" y="676" class="num" text-anchor="end">143,592 [130k-147k]</text>
   <text x="36" y="700" class="label">Bun 1.3</text>
   <rect x="124" y="691" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="691" width="135.68" height="10" rx="3" class="bun"/>
-  <line x1="244.97" y1="696" x2="278.46" y2="696" class="whisker"/>
-  <line x1="244.97" y1="692" x2="244.97" y2="700" class="whisker"/>
-  <line x1="278.46" y1="692" x2="278.46" y2="700" class="whisker"/>
-  <text x="604" y="700" class="num" text-anchor="end">122,014 [109k-139k]</text>
+  <rect x="124" y="691" width="153.83" height="10" rx="3" class="bun"/>
+  <line x1="246.98" y1="696" x2="295.47" y2="696" class="whisker"/>
+  <line x1="246.98" y1="692" x2="246.98" y2="700" class="whisker"/>
+  <line x1="295.47" y1="692" x2="295.47" y2="700" class="whisker"/>
+  <text x="604" y="700" class="num" text-anchor="end">193,665 [155k-216k]</text>
   <text x="36" y="724" class="label">Node.js v24</text>
   <rect x="124" y="715" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="715" width="91.06" height="10" rx="3" class="node"/>
-  <line x1="201.78" y1="720" x2="224.44" y2="720" class="whisker"/>
-  <line x1="201.78" y1="716" x2="201.78" y2="724" class="whisker"/>
-  <line x1="224.44" y1="716" x2="224.44" y2="724" class="whisker"/>
-  <text x="604" y="724" class="num" text-anchor="end">81,886 [69.9k-90.3k]</text>
+  <rect x="124" y="715" width="88.94" height="10" rx="3" class="node"/>
+  <line x1="178.91" y1="720" x2="216.84" y2="720" class="whisker"/>
+  <line x1="178.91" y1="716" x2="178.91" y2="724" class="whisker"/>
+  <line x1="216.84" y1="716" x2="216.84" y2="724" class="whisker"/>
+  <text x="604" y="724" class="num" text-anchor="end">111,972 [69.1k-117k]</text>
   <text x="36" y="748" class="label">Python 3.9</text>
   <rect x="124" y="739" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="739" width="15.69" height="10" rx="3" class="python"/>
-  <line x1="135.34" y1="744" x2="141.88" y2="744" class="whisker"/>
-  <line x1="135.34" y1="740" x2="135.34" y2="748" class="whisker"/>
-  <line x1="141.88" y1="740" x2="141.88" y2="748" class="whisker"/>
-  <text x="604" y="748" class="num" text-anchor="end">14,111 [10.2k-16.1k]</text>
+  <rect x="124" y="739" width="11.68" height="10" rx="3" class="python"/>
+  <line x1="134.38" y1="744" x2="138.63" y2="744" class="whisker"/>
+  <line x1="134.38" y1="740" x2="134.38" y2="748" class="whisker"/>
+  <line x1="138.63" y1="740" x2="138.63" y2="748" class="whisker"/>
+  <text x="604" y="748" class="num" text-anchor="end">14,708 [13.1k-18.4k]</text>
   <rect x="20" y="784" width="600" height="192" rx="10" class="card"/>
   <text x="36" y="810" class="endpoint">/fortunes</text>
   <rect x="414" y="795" width="84" height="20" rx="10" class="win-bg"/>
-  <text x="456" y="809" class="win" text-anchor="middle">#1 · 1.90x</text>
+  <text x="456" y="809" class="win" text-anchor="middle">#1 · 2.50x</text>
   <rect x="506" y="795" width="98" height="20" rx="10" class="pill-bg"/>
-  <text x="555" y="809" class="pill" text-anchor="middle">0-250k req/s</text>
+  <text x="555" y="809" class="pill" text-anchor="middle">0-400k req/s</text>
   <text x="36" y="830" class="sub">Fetch 12 rows + append, UTF-8 sort, and escape HTML5 table</text>
   <text x="36" y="858" class="label">AlienWeb</text>
   <rect x="124" y="849" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="849" width="239.50" height="10" rx="3" class="alien"/>
-  <line x1="275.38" y1="854" x2="398.75" y2="854" class="whisker"/>
-  <line x1="275.38" y1="850" x2="275.38" y2="858" class="whisker"/>
-  <line x1="398.75" y1="850" x2="398.75" y2="858" class="whisker"/>
-  <text x="604" y="858" class="num lead" text-anchor="end">215,377 [136k-247k]</text>
+  <rect x="124" y="849" width="240.72" height="10" rx="3" class="alien"/>
+  <line x1="308.68" y1="854" x2="372.75" y2="854" class="whisker"/>
+  <line x1="308.68" y1="850" x2="308.68" y2="858" class="whisker"/>
+  <line x1="372.75" y1="850" x2="372.75" y2="858" class="whisker"/>
+  <text x="604" y="858" class="num lead" text-anchor="end">346,358 [266k-358k]</text>
   <text x="36" y="882" class="label">Go 1.27</text>
   <rect x="124" y="873" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="873" width="56.94" height="10" rx="3" class="go"/>
-  <line x1="165.46" y1="878" x2="187.89" y2="878" class="whisker"/>
-  <line x1="165.46" y1="874" x2="165.46" y2="882" class="whisker"/>
-  <line x1="187.89" y1="874" x2="187.89" y2="882" class="whisker"/>
-  <text x="604" y="882" class="num" text-anchor="end">51,202 [37.3k-57.5k]</text>
+  <rect x="124" y="873" width="38.48" height="10" rx="3" class="go"/>
+  <line x1="160.80" y1="878" x2="164.16" y2="878" class="whisker"/>
+  <line x1="160.80" y1="874" x2="160.80" y2="882" class="whisker"/>
+  <line x1="164.16" y1="874" x2="164.16" y2="882" class="whisker"/>
+  <text x="604" y="882" class="num" text-anchor="end">55,362 [53.0k-57.8k]</text>
   <text x="36" y="906" class="label">Bun 1.3</text>
   <rect x="124" y="897" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="897" width="126.04" height="10" rx="3" class="bun"/>
-  <line x1="232.24" y1="902" x2="267.52" y2="902" class="whisker"/>
-  <line x1="232.24" y1="898" x2="232.24" y2="906" class="whisker"/>
-  <line x1="267.52" y1="898" x2="267.52" y2="906" class="whisker"/>
-  <text x="604" y="906" class="num" text-anchor="end">113,349 [97.3k-129k]</text>
+  <rect x="124" y="897" width="96.11" height="10" rx="3" class="bun"/>
+  <line x1="206.25" y1="902" x2="242.93" y2="902" class="whisker"/>
+  <line x1="206.25" y1="898" x2="206.25" y2="906" class="whisker"/>
+  <line x1="242.93" y1="898" x2="242.93" y2="906" class="whisker"/>
+  <text x="604" y="906" class="num" text-anchor="end">138,283 [118k-171k]</text>
   <text x="36" y="930" class="label">Node.js v24</text>
   <rect x="124" y="921" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="921" width="87.05" height="10" rx="3" class="node"/>
-  <line x1="174.97" y1="926" x2="217.05" y2="926" class="whisker"/>
-  <line x1="174.97" y1="922" x2="174.97" y2="930" class="whisker"/>
-  <line x1="217.05" y1="922" x2="217.05" y2="930" class="whisker"/>
-  <text x="604" y="930" class="num" text-anchor="end">78,280 [45.8k-83.7k]</text>
+  <rect x="124" y="921" width="51.95" height="10" rx="3" class="node"/>
+  <line x1="171.01" y1="926" x2="195.35" y2="926" class="whisker"/>
+  <line x1="171.01" y1="922" x2="171.01" y2="930" class="whisker"/>
+  <line x1="195.35" y1="922" x2="195.35" y2="930" class="whisker"/>
+  <text x="604" y="930" class="num" text-anchor="end">74,750 [67.6k-103k]</text>
   <text x="36" y="954" class="label">Python 3.9</text>
   <rect x="124" y="945" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="945" width="35.90" height="10" rx="3" class="python"/>
-  <line x1="142.58" y1="950" x2="166.13" y2="950" class="whisker"/>
-  <line x1="142.58" y1="946" x2="142.58" y2="954" class="whisker"/>
-  <line x1="166.13" y1="946" x2="166.13" y2="954" class="whisker"/>
-  <text x="604" y="954" class="num" text-anchor="end">32,286 [16.7k-37.9k]</text>
+  <rect x="124" y="945" width="21.09" height="10" rx="3" class="python"/>
+  <line x1="141.95" y1="950" x2="164.98" y2="950" class="whisker"/>
+  <line x1="141.95" y1="946" x2="141.95" y2="954" class="whisker"/>
+  <line x1="164.98" y1="946" x2="164.98" y2="954" class="whisker"/>
+  <text x="604" y="954" class="num" text-anchor="end">30,346 [25.8k-59.0k]</text>
   <rect x="20" y="990" width="600" height="192" rx="10" class="card"/>
   <text x="36" y="1016" class="endpoint">/updates?queries=20</text>
   <rect x="414" y="1001" width="84" height="20" rx="10" class="win-bg"/>
-  <text x="456" y="1015" class="win" text-anchor="middle">#1 · 1.33x</text>
+  <text x="456" y="1015" class="win" text-anchor="middle">#1 · 1.92x</text>
   <rect x="506" y="1001" width="98" height="20" rx="10" class="pill-bg"/>
-  <text x="555" y="1015" class="pill" text-anchor="middle">0-250k req/s</text>
+  <text x="555" y="1015" class="pill" text-anchor="middle">0-300k req/s</text>
   <text x="36" y="1036" class="sub">Read &amp; overwrite 20 sampled World rows in one atomic tx</text>
   <text x="36" y="1064" class="label">AlienWeb</text>
   <rect x="124" y="1055" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="1055" width="168.95" height="10" rx="3" class="alien"/>
-  <line x1="227.93" y1="1060" x2="353.41" y2="1060" class="whisker"/>
-  <line x1="227.93" y1="1056" x2="227.93" y2="1064" class="whisker"/>
-  <line x1="353.41" y1="1056" x2="353.41" y2="1064" class="whisker"/>
-  <text x="604" y="1064" class="num lead" text-anchor="end">151,935 [93.5k-206k]</text>
+  <rect x="124" y="1055" width="259.13" height="10" rx="3" class="alien"/>
+  <line x1="324.44" y1="1060" x2="397.23" y2="1060" class="whisker"/>
+  <line x1="324.44" y1="1056" x2="324.44" y2="1064" class="whisker"/>
+  <line x1="397.23" y1="1056" x2="397.23" y2="1064" class="whisker"/>
+  <text x="604" y="1064" class="num lead" text-anchor="end">279,640 [216k-295k]</text>
   <text x="36" y="1088" class="label">Go 1.27</text>
   <rect x="124" y="1079" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="1079" width="126.79" height="10" rx="3" class="go"/>
-  <line x1="218.24" y1="1084" x2="257.46" y2="1084" class="whisker"/>
-  <line x1="218.24" y1="1080" x2="218.24" y2="1088" class="whisker"/>
-  <line x1="257.46" y1="1080" x2="257.46" y2="1088" class="whisker"/>
-  <text x="604" y="1088" class="num" text-anchor="end">114,022 [84.7k-120k]</text>
+  <rect x="124" y="1079" width="116.11" height="10" rx="3" class="go"/>
+  <line x1="207.67" y1="1084" x2="243.80" y2="1084" class="whisker"/>
+  <line x1="207.67" y1="1080" x2="207.67" y2="1088" class="whisker"/>
+  <line x1="243.80" y1="1080" x2="243.80" y2="1088" class="whisker"/>
+  <text x="604" y="1088" class="num" text-anchor="end">125,301 [90.3k-129k]</text>
   <text x="36" y="1112" class="label">Bun 1.3</text>
   <rect x="124" y="1103" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="1103" width="126.81" height="10" rx="3" class="bun"/>
-  <line x1="232.40" y1="1108" x2="271.14" y2="1108" class="whisker"/>
-  <line x1="232.40" y1="1104" x2="232.40" y2="1112" class="whisker"/>
-  <line x1="271.14" y1="1104" x2="271.14" y2="1112" class="whisker"/>
-  <text x="604" y="1112" class="num" text-anchor="end">114,036 [97.5k-132k]</text>
+  <rect x="124" y="1103" width="134.67" height="10" rx="3" class="bun"/>
+  <line x1="228.15" y1="1108" x2="278.33" y2="1108" class="whisker"/>
+  <line x1="228.15" y1="1104" x2="228.15" y2="1112" class="whisker"/>
+  <line x1="278.33" y1="1104" x2="278.33" y2="1112" class="whisker"/>
+  <text x="604" y="1112" class="num" text-anchor="end">145,327 [112k-167k]</text>
   <text x="36" y="1136" class="label">Node.js v24</text>
   <rect x="124" y="1127" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="1127" width="81.61" height="10" rx="3" class="node"/>
-  <line x1="188.10" y1="1132" x2="220.01" y2="1132" class="whisker"/>
-  <line x1="188.10" y1="1128" x2="188.10" y2="1136" class="whisker"/>
-  <line x1="220.01" y1="1128" x2="220.01" y2="1136" class="whisker"/>
-  <text x="604" y="1136" class="num" text-anchor="end">73,393 [57.6k-86.3k]</text>
+  <rect x="124" y="1127" width="79.85" height="10" rx="3" class="node"/>
+  <line x1="183.38" y1="1132" x2="207.89" y2="1132" class="whisker"/>
+  <line x1="183.38" y1="1128" x2="183.38" y2="1136" class="whisker"/>
+  <line x1="207.89" y1="1128" x2="207.89" y2="1136" class="whisker"/>
+  <text x="604" y="1136" class="num" text-anchor="end">86,168 [64.1k-90.5k]</text>
   <text x="36" y="1160" class="label">Python 3.9</text>
   <rect x="124" y="1151" width="278" height="10" rx="3" class="track"/>
-  <rect x="124" y="1151" width="4.32" height="10" rx="3" class="python"/>
-  <line x1="128.03" y1="1156" x2="128.50" y2="1156" class="whisker"/>
-  <line x1="128.03" y1="1152" x2="128.03" y2="1160" class="whisker"/>
-  <line x1="128.50" y1="1152" x2="128.50" y2="1160" class="whisker"/>
-  <text x="604" y="1160" class="num" text-anchor="end">3,881 [3.6k-4.0k]</text>
+  <rect x="124" y="1151" width="3.95" height="10" rx="3" class="python"/>
+  <line x1="127.43" y1="1156" x2="128.11" y2="1156" class="whisker"/>
+  <line x1="127.43" y1="1152" x2="127.43" y2="1160" class="whisker"/>
+  <line x1="128.11" y1="1152" x2="128.11" y2="1160" class="whisker"/>
+  <text x="604" y="1160" class="num" text-anchor="end">4,263 [3.7k-4.4k]</text>
   <line x1="20" y1="1198" x2="620" y2="1198" class="rule"/>
   <text x="20" y="1222" class="section">Median p50 Latency Across All 5 Endpoints (lower is better)</text>
   <rect x="20" y="1236" width="600" height="204" rx="10" class="card"/>
@@ -284,39 +284,39 @@
   <text x="604" y="1262" class="th" text-anchor="end">Python</text>
   <line x1="36" y1="1272" x2="604" y2="1272" class="rule"/>
   <text x="36" y="1294" class="label">/json</text>
-  <text x="244" y="1294" class="num lead" text-anchor="end">113 us</text>
-  <text x="334" y="1294" class="num" text-anchor="end">266 us</text>
-  <text x="424" y="1294" class="num" text-anchor="end">158 us</text>
-  <text x="514" y="1294" class="num" text-anchor="end">328 us</text>
-  <text x="604" y="1294" class="num" text-anchor="end">1,205 us</text>
+  <text x="244" y="1294" class="num lead" text-anchor="end">116 us</text>
+  <text x="334" y="1294" class="num" text-anchor="end">265 us</text>
+  <text x="424" y="1294" class="num" text-anchor="end">169 us</text>
+  <text x="514" y="1294" class="num" text-anchor="end">349 us</text>
+  <text x="604" y="1294" class="num" text-anchor="end">953 us</text>
   <text x="36" y="1320" class="label">/db</text>
-  <text x="244" y="1320" class="num lead" text-anchor="end">158 us</text>
-  <text x="334" y="1320" class="num" text-anchor="end">283 us</text>
-  <text x="424" y="1320" class="num" text-anchor="end">187 us</text>
-  <text x="514" y="1320" class="num" text-anchor="end">336 us</text>
-  <text x="604" y="1320" class="num" text-anchor="end">1,105 us</text>
+  <text x="244" y="1320" class="num lead" text-anchor="end">169 us</text>
+  <text x="334" y="1320" class="num" text-anchor="end">267 us</text>
+  <text x="424" y="1320" class="num" text-anchor="end">183 us</text>
+  <text x="514" y="1320" class="num" text-anchor="end">368 us</text>
+  <text x="604" y="1320" class="num" text-anchor="end">1,665 us</text>
   <text x="36" y="1346" class="label">/queries (20)</text>
-  <text x="244" y="1346" class="num lead" text-anchor="end">235 us</text>
-  <text x="334" y="1346" class="num" text-anchor="end">371 us</text>
-  <text x="424" y="1346" class="num" text-anchor="end">249 us</text>
-  <text x="514" y="1346" class="num" text-anchor="end">429 us</text>
-  <text x="604" y="1346" class="num" text-anchor="end">4,142 us</text>
+  <text x="244" y="1346" class="num lead" text-anchor="end">191 us</text>
+  <text x="334" y="1346" class="num" text-anchor="end">328 us</text>
+  <text x="424" y="1346" class="num" text-anchor="end">229 us</text>
+  <text x="514" y="1346" class="num" text-anchor="end">464 us</text>
+  <text x="604" y="1346" class="num" text-anchor="end">3,985 us</text>
   <text x="36" y="1372" class="label">/fortunes</text>
-  <text x="244" y="1372" class="num lead" text-anchor="end">190 us</text>
-  <text x="334" y="1372" class="num" text-anchor="end">821 us</text>
-  <text x="424" y="1372" class="num" text-anchor="end">296 us</text>
-  <text x="514" y="1372" class="num" text-anchor="end">484 us</text>
-  <text x="604" y="1372" class="num" text-anchor="end">1,721 us</text>
+  <text x="244" y="1372" class="num lead" text-anchor="end">163 us</text>
+  <text x="334" y="1372" class="num" text-anchor="end">890 us</text>
+  <text x="424" y="1372" class="num" text-anchor="end">294 us</text>
+  <text x="514" y="1372" class="num" text-anchor="end">605 us</text>
+  <text x="604" y="1372" class="num" text-anchor="end">1,992 us</text>
   <text x="36" y="1398" class="label">/updates (20)</text>
-  <text x="244" y="1398" class="num lead" text-anchor="end">236 us</text>
-  <text x="334" y="1398" class="num" text-anchor="end">377 us</text>
-  <text x="424" y="1398" class="num" text-anchor="end">306 us</text>
-  <text x="514" y="1398" class="num" text-anchor="end">521 us</text>
-  <text x="604" y="1398" class="num" text-anchor="end">6,856 us</text>
+  <text x="244" y="1398" class="num lead" text-anchor="end">197 us</text>
+  <text x="334" y="1398" class="num" text-anchor="end">357 us</text>
+  <text x="424" y="1398" class="num" text-anchor="end">309 us</text>
+  <text x="514" y="1398" class="num" text-anchor="end">596 us</text>
+  <text x="604" y="1398" class="num" text-anchor="end">8,437 us</text>
   <text x="36" y="1426" class="sub">Median of per-run p50 latencies (us, bold = lowest median per endpoint)</text>
   <line x1="20" y1="1456" x2="620" y2="1456" class="rule"/>
-  <text x="20" y="1478" class="foot">Host: linux/amd64 (192 logical CPUs) · 1m load 121.02 -&gt; 116.90</text>
-  <text x="20" y="1496" class="foot">Pinned CPUs: server=16,53,125,143 · client=60,63,72,82,112,181,186,191</text>
+  <text x="20" y="1478" class="foot">Host: linux/amd64 (166 logical CPUs) · 1m load 55.18 -&gt; 35.23</text>
+  <text x="20" y="1496" class="foot">Pinned CPUs: server=127,90,99,53,7,139,11,33 · client=111,165,37,39,93,117,137,109</text>
   <text x="20" y="1514" class="foot">Conformance: verify=ok endpoints=5 db_distinct_ids=64 · 10,000 World / 12 Fortune rows</text>
   <text x="20" y="1532" class="foot">Not an official TechEmpower submission · Non-durable embedded stores (Python: SQLite WAL tmpfs)</text>
   <text x="20" y="1550" class="foot">Auto-generated from bench/web/techempower/results.json via render_svg.aln</text>
