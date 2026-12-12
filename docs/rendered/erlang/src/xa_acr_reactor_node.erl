@@ -414,9 +414,9 @@ xa_acr_reactor_node_dial_routines() ->
             '->',
             nil,
             [attrs, noguard],
-            ['store-rel', i64, ['i64->ptr', peer], 8, -1],
             ['call-void', "rt_acr_reactor_del_fd", fd, 0],
-            ['sys-void', shutdown, fd, 2]
+            ['sys-void', shutdown, fd, 2],
+            ['store-rel', i64, ['i64->ptr', peer], 8, -1]
         ]
     ].
 
@@ -1417,8 +1417,8 @@ xa_acr_reactor_node_watch_routines() ->
                                     ],
                                     [
                                         progn,
-                                        ['store-rel', i64, ['i64->ptr', peer], 8, -1],
-                                        ['call-void', "rt_acr_reactor_del_fd", my_fd, 0]
+                                        ['call-void', "rt_acr_reactor_del_fd", my_fd, 0],
+                                        ['store-rel', i64, ['i64->ptr', peer], 8, -1]
                                     ]
                                 ],
                                 ['call-void', "rt_spin_unlock", ['+', peer, 16]]
@@ -1861,6 +1861,11 @@ xa_acr_reactor_node_connect_pthread_forms() ->
                             [old_gen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]],
                             [new_gen, i64, ['+', old_gen, 1]]
                         ],
+                        [
+                            'if',
+                            ['>=', old_fd, 0],
+                            [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]
+                        ],
                         [store, i64, ['i64->ptr', ctx], 0, fd],
                         [store, i64, ['i64->ptr', ctx], 8, peer],
                         [store, i64, ['i64->ptr', ctx], 24, ni],
@@ -1868,49 +1873,31 @@ xa_acr_reactor_node_connect_pthread_forms() ->
                         ['store-rel', i64, ['i64->ptr', peer], 32, new_gen],
                         ['store-rel', i64, ['i64->ptr', peer], 8, fd],
                         [
-                            'if',
-                            ['>=', old_fd, 0],
-                            [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]
-                        ],
-                        ['call-void', "rt_spin_unlock", ['+', peer, 16]],
-                        ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]],
-                        [
-                            'if',
-                            ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, tc, tid_out], 0],
+                            'let',
                             [
-                                progn,
                                 [
-                                    'let',
-                                    [[now2, i64, [call, "rt_acr_now_ns"]]],
-                                    [
-                                        'if',
-                                        ['and', ['>=', now2, 0], ['==', [call, "rt_acr_node_lock_peer", peer, ['+', now2, 2000000000]], 0]],
-                                        [
-                                            progn,
-                                            [
-                                                'if',
-                                                [
-                                                    'and',
-                                                    ['==', ['load-acq', i64, ['i64->ptr', peer], 8], fd],
-                                                    ['==', ['load-acq', i64, ['i64->ptr', peer], 32], new_gen]
-                                                ],
-                                                [
-                                                    progn,
-                                                    ['store-rel', i64, ['i64->ptr', peer], 8, -1],
-                                                    ['call-void', "rt_acr_reactor_del_fd", fd, 0]
-                                                ]
-                                            ],
-                                            ['call-void', "rt_spin_unlock", ['+', peer, 16]]
-                                        ]
-                                    ]
-                                ],
-                                ['call-void', "rt_acr_conn_release", ctx],
-                                ['sys-void', munmap, tc, 131072],
-                                ['sys-void', close, fd],
-                                ['call-void', "rt_acr_rmon_flush_node_gen", ni, new_gen],
-                                ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
-                                [ret, [nil]]
-                            ]
+                                    sres,
+                                    i64,
+                                    [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, tc, tid_out]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['<', sres, 0],
+                                [
+                                    progn,
+                                    ['store-rel', i64, ['i64->ptr', peer], 8, -1],
+                                    ['call-void', "rt_spin_unlock", ['+', peer, 16]],
+                                    ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]],
+                                    ['call-void', "rt_acr_conn_release", ctx],
+                                    ['sys-void', munmap, tc, 131072],
+                                    ['sys-void', close, fd],
+                                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                    [ret, [nil]]
+                                ]
+                            ],
+                            ['call-void', "rt_spin_unlock", ['+', peer, 16]],
+                            ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]]
                         ]
                     ],
                     [ret, ['$alien:sym:true']]
@@ -1974,6 +1961,11 @@ xa_acr_reactor_node_connect_pthread_forms() ->
                             [old_gen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]],
                             [new_gen, i64, ['+', old_gen, 1]]
                         ],
+                        [
+                            'if',
+                            ['>=', old_fd, 0],
+                            [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]
+                        ],
                         [store, i64, ['i64->ptr', ctx], 0, fd],
                         [store, i64, ['i64->ptr', ctx], 8, peer],
                         [store, i64, ['i64->ptr', ctx], 24, ni],
@@ -1981,49 +1973,31 @@ xa_acr_reactor_node_connect_pthread_forms() ->
                         ['store-rel', i64, ['i64->ptr', peer], 32, new_gen],
                         ['store-rel', i64, ['i64->ptr', peer], 8, fd],
                         [
-                            'if',
-                            ['>=', old_fd, 0],
-                            [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]
-                        ],
-                        ['call-void', "rt_spin_unlock", ['+', peer, 16]],
-                        ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]],
-                        [
-                            'if',
-                            ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, tc, tid_out], 0],
+                            'let',
                             [
-                                progn,
                                 [
-                                    'let',
-                                    [[now2, i64, [call, "rt_acr_now_ns"]]],
-                                    [
-                                        'if',
-                                        ['and', ['>=', now2, 0], ['==', [call, "rt_acr_node_lock_peer", peer, ['+', now2, 2000000000]], 0]],
-                                        [
-                                            progn,
-                                            [
-                                                'if',
-                                                [
-                                                    'and',
-                                                    ['==', ['load-acq', i64, ['i64->ptr', peer], 8], fd],
-                                                    ['==', ['load-acq', i64, ['i64->ptr', peer], 32], new_gen]
-                                                ],
-                                                [
-                                                    progn,
-                                                    ['store-rel', i64, ['i64->ptr', peer], 8, -1],
-                                                    ['call-void', "rt_acr_reactor_del_fd", fd, 0]
-                                                ]
-                                            ],
-                                            ['call-void', "rt_spin_unlock", ['+', peer, 16]]
-                                        ]
-                                    ]
-                                ],
-                                ['call-void', "rt_acr_conn_release", ctx],
-                                ['sys-void', munmap, tc, 131072],
-                                ['sys-void', close, fd],
-                                ['call-void', "rt_acr_rmon_flush_node_gen", ni, new_gen],
-                                ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
-                                [ret, [nil]]
-                            ]
+                                    sres,
+                                    i64,
+                                    [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, tc, tid_out]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['<', sres, 0],
+                                [
+                                    progn,
+                                    ['store-rel', i64, ['i64->ptr', peer], 8, -1],
+                                    ['call-void', "rt_spin_unlock", ['+', peer, 16]],
+                                    ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]],
+                                    ['call-void', "rt_acr_conn_release", ctx],
+                                    ['sys-void', munmap, tc, 131072],
+                                    ['sys-void', close, fd],
+                                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]],
+                                    [ret, [nil]]
+                                ]
+                            ],
+                            ['call-void', "rt_spin_unlock", ['+', peer, 16]],
+                            ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]]
                         ]
                     ],
                     [ret, ['$alien:sym:true']]
@@ -2035,7 +2009,7 @@ xa_acr_reactor_node_connect_pthread_forms() ->
 %% Emit node-connect.
 % local
 xa_acr_reactor_node_connect_routines() ->
-    [[routine, "rt_acr_node_connect", [[node_id, val], [host, val], [port, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 8], ['let', [[wn, i64, ['val->i64', node_id]], [wh, i64, ['val->i64', host]], [wp, i64, ['val->i64', port]]], ['if', ['or', ['!=', ['and', wn, 7], 0], ['!=', ['and', wp, 7], 0]], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]], ['if', ['!=', ['and', wh, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], ['let', [[ni, i64, [sar, wn, 3]], [pi, i64, [sar, wp, 3]]], ['if', ['or', ['==', ni, 0], ['==', ni, 4294967295]], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_id0"]], [ret, [nil]]]], ['if', ['or', ['<', ni, 0], ['u>', ni, 4294967295], ['<', pi, 1], ['>', pi, 65535]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]], ['let-mv', [[ck_p, i64], [ck_l, i64]], [call, "rt_w2p_cookie_get"], ['if', ['==', ck_p, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_cookie"]], [ret, [nil]]]]], ['call-void', "rt_w2p_enter_multicore"], ['call-void', "rt_acr_ensure_sched"], ['call-void', "rt_acr_reactor_ensure"], ['let*', [[ho, i64, ['-', ['val->i64', host], 2]], [hlen, i64, [load, i64, ['i64->ptr', ho], 8]], [ip, i64, [call, "rt_w2p_parse_ipv4", ['+', ho, 16], hlen]]], ['if', ['<', ip, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_host"]], [ret, [nil]]]], ['let', [[fd, i64, [sys, socket, 2, 526337, 0]]], ['if', ['<', fd, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_net_err"]], [ret, [nil]]]], ['let', [[hrc, i64, [call, "rt_acr_node_dial", fd, ip, pi]]], ['if', ['!=', hrc, 1], [progn, ['sys-void', close, fd], ['let', [[emsg, val, [data, "acr_d_node_msg_auth"]]], ['if', ['==', hrc, 2], ['set!', emsg, [data, "acr_d_node_msg_nc_cap"]]], ['if', ['==', hrc, 3], ['set!', emsg, [data, "acr_d_node_msg_nc_to"]]], ['if', ['==', hrc, 4], ['set!', emsg, [data, "acr_d_node_msg_nc_sh"]]], ['if', ['==', hrc, 5], ['set!', emsg, [data, "acr_d_node_msg_nc_rst"]]], ['if', ['==', hrc, 6], ['set!', emsg, [data, "acr_d_node_msg_nc_conn"]]], ['call-void', "rt_fatal_str", emsg]], [ret, [nil]]]]], ['let', [[peer, i64, [call, "rt_acr_node_peer_get", ni]]], ['if', ['==', peer, 0], [progn, ['sys-void', close, fd], ['call-void', "rt_gc_oom"], [ret, [nil]]]], ['call-void', "rt_w2p_reap_dead_threads"], ([impl] ++ xa_acr_reactor_node_connect_pthread_forms() ++ [[portable, ['let', [[ctx, i64, [call, "rt_acr_conn_alloc"]], [stk, i64, [sys, mmap, 0, 524288, 3, 34, -1, 0]]], ['if', ['or', ['==', ctx, 0], ['<=', stk, 0], ['u>', stk, -4096]], [progn, ['if', ['!=', ctx, 0], ['call-void', "rt_acr_conn_release", ctx]], ['if', ['and', ['>', stk, 0], ['u<=', stk, -4096]], ['sys-void', munmap, stk, 524288]], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]], ['sys-void', mprotect, stk, 4096, 0], ['let', [[tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, ['+', stk, 65536], 0, 0, 0]]], ['if', ['==', tc, 0], [progn, ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]], [store, i64, ['i64->ptr', tc], 584, stk], [store, i64, ['i64->ptr', tc], 592, 524288], ['let', [[now, i64, [call, "rt_acr_now_ns"]]], ['if', ['or', ['<', now, 0], ['!=', [call, "rt_acr_node_lock_peer", peer, ['+', now, 10000000000]], 0]], [progn, ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, tc, 131072], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_net_err"]], [ret, [nil]]]]], ['let*', [[old_fd, i64, ['load-acq', i64, ['i64->ptr', peer], 8]], [old_gen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]], [new_gen, i64, ['+', old_gen, 1]]], [store, i64, ['i64->ptr', ctx], 0, fd], [store, i64, ['i64->ptr', ctx], 8, peer], [store, i64, ['i64->ptr', ctx], 24, ni], [store, i64, ['i64->ptr', ctx], 32, new_gen], ['store-rel', i64, ['i64->ptr', peer], 32, new_gen], ['store-rel', i64, ['i64->ptr', peer], 8, fd], ['if', ['>=', old_fd, 0], [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]], ['call-void', "rt_spin_unlock", ['+', peer, 16]], ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]], ['let', [[tid, i64, [call, "rt_clone_thread", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, ['+', stk, 524272], tc]]], ['if', ['<', tid, 0], [progn, ['let', [[now2, i64, [call, "rt_acr_now_ns"]]], ['if', ['and', ['>=', now2, 0], ['==', [call, "rt_acr_node_lock_peer", peer, ['+', now2, 2000000000]], 0]], [progn, ['if', ['and', ['==', ['load-acq', i64, ['i64->ptr', peer], 8], fd], ['==', ['load-acq', i64, ['i64->ptr', peer], 32], new_gen]], [progn, ['store-rel', i64, ['i64->ptr', peer], 8, -1], ['call-void', "rt_acr_reactor_del_fd", fd, 0]]], ['call-void', "rt_spin_unlock", ['+', peer, 16]]]]], ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, tc, 131072], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_acr_rmon_flush_node_gen", ni, new_gen], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]]]], [ret, ['$alien:sym:true']]]]]])]]]]]]].
+    [[routine, "rt_acr_node_connect", [[node_id, val], [host, val], [port, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 8], ['let', [[wn, i64, ['val->i64', node_id]], [wh, i64, ['val->i64', host]], [wp, i64, ['val->i64', port]]], ['if', ['or', ['!=', ['and', wn, 7], 0], ['!=', ['and', wp, 7], 0]], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]], ['if', ['!=', ['and', wh, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], ['let', [[ni, i64, [sar, wn, 3]], [pi, i64, [sar, wp, 3]]], ['if', ['or', ['==', ni, 0], ['==', ni, 4294967295]], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_id0"]], [ret, [nil]]]], ['if', ['or', ['<', ni, 0], ['u>', ni, 4294967295], ['<', pi, 1], ['>', pi, 65535]], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]], ['let-mv', [[ck_p, i64], [ck_l, i64]], [call, "rt_w2p_cookie_get"], ['if', ['==', ck_p, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_cookie"]], [ret, [nil]]]]], ['call-void', "rt_w2p_enter_multicore"], ['call-void', "rt_acr_ensure_sched"], ['call-void', "rt_acr_reactor_ensure"], ['let*', [[ho, i64, ['-', ['val->i64', host], 2]], [hlen, i64, [load, i64, ['i64->ptr', ho], 8]], [ip, i64, [call, "rt_w2p_parse_ipv4", ['+', ho, 16], hlen]]], ['if', ['<', ip, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_host"]], [ret, [nil]]]], ['let', [[fd, i64, [sys, socket, 2, 526337, 0]]], ['if', ['<', fd, 0], [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_net_err"]], [ret, [nil]]]], ['let', [[hrc, i64, [call, "rt_acr_node_dial", fd, ip, pi]]], ['call-void', "rt_acr_reactor_del_fd", fd, 0], ['if', ['!=', hrc, 1], [progn, ['sys-void', close, fd], ['let', [[emsg, val, [data, "acr_d_node_msg_auth"]]], ['if', ['==', hrc, 2], ['set!', emsg, [data, "acr_d_node_msg_nc_cap"]]], ['if', ['==', hrc, 3], ['set!', emsg, [data, "acr_d_node_msg_nc_to"]]], ['if', ['==', hrc, 4], ['set!', emsg, [data, "acr_d_node_msg_nc_sh"]]], ['if', ['==', hrc, 5], ['set!', emsg, [data, "acr_d_node_msg_nc_rst"]]], ['if', ['==', hrc, 6], ['set!', emsg, [data, "acr_d_node_msg_nc_conn"]]], ['call-void', "rt_fatal_str", emsg]], [ret, [nil]]]]], ['let', [[peer, i64, [call, "rt_acr_node_peer_get", ni]]], ['if', ['==', peer, 0], [progn, ['sys-void', close, fd], ['call-void', "rt_gc_oom"], [ret, [nil]]]], ['call-void', "rt_w2p_reap_dead_threads"], ([impl] ++ xa_acr_reactor_node_connect_pthread_forms() ++ [[portable, ['let', [[ctx, i64, [call, "rt_acr_conn_alloc"]], [stk, i64, [sys, mmap, 0, 524288, 3, 34, -1, 0]]], ['if', ['or', ['==', ctx, 0], ['<=', stk, 0], ['u>', stk, -4096]], [progn, ['if', ['!=', ctx, 0], ['call-void', "rt_acr_conn_release", ctx]], ['if', ['and', ['>', stk, 0], ['u<=', stk, -4096]], ['sys-void', munmap, stk, 524288]], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]], ['sys-void', mprotect, stk, 4096, 0], ['let', [[tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, ['+', stk, 65536], 0, 0, 0]]], ['if', ['==', tc, 0], [progn, ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]], [store, i64, ['i64->ptr', tc], 584, stk], [store, i64, ['i64->ptr', tc], 592, 524288], ['let', [[now, i64, [call, "rt_acr_now_ns"]]], ['if', ['or', ['<', now, 0], ['!=', [call, "rt_acr_node_lock_peer", peer, ['+', now, 10000000000]], 0]], [progn, ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, tc, 131072], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_net_err"]], [ret, [nil]]]]], ['let*', [[old_fd, i64, ['load-acq', i64, ['i64->ptr', peer], 8]], [old_gen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]], [new_gen, i64, ['+', old_gen, 1]]], ['if', ['>=', old_fd, 0], [progn, ['call-void', "rt_acr_reactor_del_fd", old_fd, 0], ['sys-void', shutdown, old_fd, 2]]], [store, i64, ['i64->ptr', ctx], 0, fd], [store, i64, ['i64->ptr', ctx], 8, peer], [store, i64, ['i64->ptr', ctx], 24, ni], [store, i64, ['i64->ptr', ctx], 32, new_gen], ['store-rel', i64, ['i64->ptr', peer], 32, new_gen], ['store-rel', i64, ['i64->ptr', peer], 8, fd], ['let', [[tid, i64, [call, "rt_clone_thread", ['sym-addr', "rt_acr_peer_watch_loop"], ctx, ['+', stk, 524272], tc]]], ['if', ['<', tid, 0], [progn, ['store-rel', i64, ['i64->ptr', peer], 8, -1], ['call-void', "rt_spin_unlock", ['+', peer, 16]], ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]], ['call-void', "rt_acr_conn_release", ctx], ['sys-void', munmap, tc, 131072], ['sys-void', munmap, stk, 524288], ['sys-void', close, fd], ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_clone_err"]], [ret, [nil]]]], ['call-void', "rt_spin_unlock", ['+', peer, 16]], ['if', ['>=', old_fd, 0], ['call-void', "rt_acr_rmon_flush_node_gen", ni, old_gen]]]], [ret, ['$alien:sym:true']]]]]])]]]]]]].
 
 %% Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
 xa_acr_reactor_node_routines() ->
