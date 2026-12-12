@@ -6856,7 +6856,7 @@ function xaBeX64StBuildPipe(lh, st, exitLive, origRev, cmod, gTmp, uIdx, kTmp, l
     const e1_2 = cons([105n], cons([11n, cnt, step], ep0));
     const e1b = (
       (al_eq(kind, sym("jl-m")) && (!((exitLive & al_wrap((1n << (limR & 63n)))) === 0n)))
-        ? cons([11n, limR, step], e1_2)
+        ? cons([2n, limR, 5n, head(lim)], e1_2)
         : e1_2
     );
     const e2_2 = (

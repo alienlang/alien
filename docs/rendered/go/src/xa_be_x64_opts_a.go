@@ -6348,7 +6348,7 @@ func xaBeX64StBuildPipe(lh any, st any, exitLive any, origRev any, cmod any, gTm
 			}
 		}()
 		e1_2 := alCons([]any{105}, alCons([]any{11, cnt, step}, ep0))
-		e1b := func() any { if (alEq(kind, alSym("jl-m")) && (!((exitLive & alWrap(alShl(1, limR))) == 0))) { return alCons([]any{11, limR, step}, e1_2) }; return e1_2 }()
+		e1b := func() any { if (alEq(kind, alSym("jl-m")) && (!((exitLive & alWrap(alShl(1, limR))) == 0))) { return alCons([]any{2, limR, 5, alHead(lim)}, e1_2) }; return e1_2 }()
 		e2_2 := func() any { if ((copyR >= 0) && (!((exitLive & alWrap(alShl(1, copyR))) == 0))) { return alCons([]any{1, copyR, cnt}, e1b) }; return e1b }()
 		e3_2 := func() any { if ((idxR >= 0) && (!((exitLive & alWrap(alShl(1, idxR))) == 0))) { return alCons([]any{36, idxR, 3}, alCons([]any{1, idxR, cnt}, e2_2)) }; return e2_2 }()
 		sc := alCons([]any{0, lSc}, xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), []any{[]any{0, lDone}}))

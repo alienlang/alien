@@ -4844,7 +4844,7 @@ def xa_be_x64_st_build_pipe(lh, st, exit_live, orig_rev, cmod, g_tmp, u_idx, k_t
         )
         e1 = cons([105], cons([11, cnt, step], ep0))
         e1b = (
-            cons([11, lim_r, step], e1)
+            cons([2, lim_r, 5, head(lim)], e1)
             if (al_eq(kind, sym("jl-m")) and (not al_num_eq((exit_live & al_wrap((1 << (lim_r & 63)))), 0)))
             else e1
         )

@@ -5312,7 +5312,7 @@ private func xaBeX64StBuildPipe(_ lh: Any?, _ st: Any?, _ exitLive: Any?, _ orig
             }
         }())
         let e1_2 = ([105], ([11, cnt, step], ep0))
-        let e1b = ((kind == "jl-m" && !((exitLive & (1 << limR)) == 0)) ? ([11, limR, step], e1_2) : e1_2)
+        let e1b = ((kind == "jl-m" && !((exitLive & (1 << limR)) == 0)) ? ([2, limR, 5, lim.0], e1_2) : e1_2)
         let e2_2 = ((copyR >= 0 && !((exitLive & (1 << copyR)) == 0)) ? ([1, copyR, cnt], e1b) : e1b)
         let e3_2 = ((idxR >= 0 && !((exitLive & (1 << idxR)) == 0)) ? ([36, idxR, 3], ([1, idxR, cnt], e2_2)) : e2_2)
         let sc = ([0, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0, lDone]]))
