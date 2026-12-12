@@ -69,9 +69,9 @@
     (if (and (not is-elf) (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)) s))
 
   ;; Verify every relocation inside the function pairs adjacent `(AIAdrp rd 0)` + `(AIAddSubImm 1 0 0 rd rd 0 0)`
-  ;; targeting a certified `.rodata` symbol, and that every `AIAdrp` carries a relocation.
+  ;; targeting the exact same verified `.rodata` symbol index in `ro-idx`, and that every `AIAdrp` carries a relocation.
   (def- check-reloc-pairs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (is-elf bool)
-                           (rm (map i64 od/DecReloc)) (ro-syms (map str i64))
+                           (rm (map i64 od/DecReloc)) (ro-idx (map i64 str))
                            (out (map i64 str)) (errs (list str))) -> (pair (map i64 str) (list str))
     (if (fx>= i n) (cons out (reverse errs))
       (let ((r (map-get rm i))
@@ -82,11 +82,13 @@
           ((null r)
            (match ins
              ((dec/AIAdrp _ _)
-              (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
+              (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-idx out
                                  (cons (cat nm ": unrelocated adrp at #" (str i)) errs)))
-             (_ (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out errs))))
+             (_ (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-idx out errs))))
           ((fx= (od/decreloc-rtype r) p21)
-           (let* ((sn (norm-sym (od/decreloc-sym-name r) is-elf))
+           (let* ((si (od/decreloc-sym-idx r))
+                  (rnm (map-get ro-idx si))
+                  (sn (norm-sym (od/decreloc-sym-name r) is-elf))
                   (r2 (map-get rm (fx+ i 1)))
                   (ok-adrp (match ins ((dec/AIAdrp rd pd) (if (fx= pd 0) rd -1)) (_ -1)))
                   (ok-add (if (fx< (fx+ i 1) n)
@@ -97,14 +99,15 @@
                               (_ nil))
                             nil))
                   (ok-r2 (and (not (null r2)) (fx= (od/decreloc-rtype r2) p12)
+                              (fx= (od/decreloc-sym-idx r2) si)
                               (equal (norm-sym (od/decreloc-sym-name r2) is-elf) sn)))
-                  (ok-sym (not (null (map-get ro-syms sn)))))
+                  (ok-sym (and (not (null rnm)) (equal rnm sn))))
              (if (and (fx>= ok-adrp 0) ok-add ok-r2 ok-sym)
-               (check-reloc-pairs nm v (fx+ i 2) n is-elf rm ro-syms (map-put out (fx+ i 1) sn) errs)
-               (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
-                                  (cons (cat nm ": invalid adrp/add relocation pair for '" sn "' at #" (str i)) errs)))))
+               (check-reloc-pairs nm v (fx+ i 2) n is-elf rm ro-idx (map-put out (fx+ i 1) sn) errs)
+               (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-idx out
+                                  (cons (cat nm ": invalid adrp/add relocation pair for '" sn "' (sym #" (str si) ") at #" (str i)) errs)))))
           (t
-           (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
+           (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-idx out
                               (cons (cat nm ": orphan or non-adrp relocation at #" (str i)) errs)))))))
 
   ;; ---- Intra-Function Branches & Basic Block Construction ----
@@ -752,12 +755,12 @@
   ;; Run complete Pass A (decode + reloc pairs + CFG + dominators + natural loops) and Pass B (AAPCS64 frame)
   ;; on one decoded ABI function body.
   (def audit-fn-cfg ((nm str) (role str) (fn-bytes str) (fn-off i64) (is-elf bool)
-                     (all-rels (list od/DecReloc)) (ro-syms (map str i64)) (p sc/Program)) -> CfgInfo
+                     (all-rels (list od/DecReloc)) (ro-idx (map i64 str)) (p sc/Program)) -> CfgInfo
     (let* ((v (dec/decode-a64-text fn-bytes))
            (n (len v))
            (e-ins (check-insns nm v 0 n nil))
            (cr (collect-fn-rels nm all-rels fn-off (fx+ fn-off (len fn-bytes)) is-elf (map) nil))
-           (rp (check-reloc-pairs nm v 0 n is-elf (car cr) ro-syms (map) nil))
+           (rp (check-reloc-pairs nm v 0 n is-elf (car cr) ro-idx (map) nil))
            (e-sr (check-split-relocs nm v 0 n (car rp) nil))
            (ldr0 (if (fx> n 0) (vec-set (vec-make n nil) 0 t) (vec-make 0 nil)))
            (ml (mark-leaders nm v 0 n ldr0 nil))
