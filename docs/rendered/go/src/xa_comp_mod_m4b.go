@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -181,27 +181,56 @@ func xaQsPrefaultP(ncells any) any {
 	return (ncells >= 65536)
 }
 
+// Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+// cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+// local
+func xaQsCellsWalk(x any, stk any, n int64) int64 {
+	if pairp(x) {
+		hd := alHead(x)
+		tl := alTail(x)
+		if alTruthy(xaQsMarkerP(hd)) {
+			return -1
+		} else if pairp(hd) {
+			if pairp(tl) {
+				return xaQsCellsWalk(hd, alCons(tl, stk), alWrap((n + 1)))
+			} else if ((tl == nil) || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl)) {
+				return xaQsCellsWalk(hd, stk, alWrap((n + 1)))
+			} else {
+				return -1
+			}
+		} else if ((hd == nil) || numberp(hd) || f64p(hd) || stringp(hd) || symbolp(hd)) {
+			if pairp(tl) {
+				return xaQsCellsWalk(tl, stk, alWrap((n + 1)))
+			} else if ((tl == nil) || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl)) {
+				if (stk == nil) {
+					return alWrap((n + 1))
+				} else {
+					return xaQsCellsWalk(alHead(stk), alTail(stk), alWrap((n + 1)))
+				}
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+	} else if ((x == nil) || numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
+		if (stk == nil) {
+			return n
+		} else {
+			return xaQsCellsWalk(alHead(stk), alTail(stk), n)
+		}
+	} else {
+		return -1
+	}
+}
+
 // Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 // numbers, strings, symbols); -1 at the first vector or map literal or other value.
 func xaQsCellsLoop(stk any, n any) any {
 	if (stk == nil) {
 		return n
 	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		if (x == nil) {
-			return xaQsCellsLoop(rem, n)
-		} else if pairp(x) {
-			if alTruthy(xaQsMarkerP(alHead(x))) {
-				return -1
-			} else {
-				return xaQsCellsLoop(alCons(alHead(x), alCons(alTail(x), rem)), alWrap((n + 1)))
-			}
-		} else if (numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
-			return xaQsCellsLoop(rem, n)
-		} else {
-			return -1
-		}
+		return xaQsCellsWalk(alHead(stk), alTail(stk), n)
 	}
 }
 
@@ -1429,7 +1458,8 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt0 := xaPeepholeO2(irList)
-			qsl := xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, nil)
+			nq := xaCmodXcmquos(newMod)
+			qsl := func() any { if alEq(nq, xaCmodXcmquos(mod)) { return nil }; return xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, nil) }()
 			opt := func() any { if (qsl == nil) { return opt0 }; return xaQsRewriteIr(opt0, qsl, nil) }()
 			streamed := xaParStreamFn(opt, sst, sdefs)
 			nsst := alHead(streamed)
@@ -1449,34 +1479,108 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 	}
 }
 
+// Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+// runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+// local
+func xaAirM4bParFusedStreamJitLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, bcloSeen any, bcloAcc any, rtAcc any, pctx any, kdCtx any) any {
+	if (hfuncs == nil) {
+		return []any{mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc}
+	} else {
+		it := alHead(hfuncs)
+		afn3 := func() any {
+			if alEq(alHead(it), alSym("ptw-l")) {
+				return xaAirOptLFnPost(func() any { if (kdCtx == nil) { return alTail(it) }; return xaAirOptKdApplyOne(alTail(it), kdCtx) }())
+			} else {
+				l0 := xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds)
+				return xaAirOptLFn(func() any { if (kdCtx == nil) { return l0 }; return xaAirOptKdApplyOne(l0, kdCtx) }())
+			}
+		}()
+		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
+		res := xaBeX64CompileFnWithFactsNhr(
+			afn4,
+			fnLblMap,
+			dataMap,
+			mod,
+			nil,
+			nil,
+			target,
+			nil,
+			ptwNogc,
+			nhrCtx,
+		)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newMod := nth(1, payload)
+			opt0 := xaPeepholeO2(irList)
+			nq := xaCmodXcmquos(newMod)
+			qsl := func() any { if alEq(nq, xaCmodXcmquos(mod)) { return nil }; return xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, nil) }()
+			opt := func() any { if (qsl == nil) { return opt0 }; return xaQsRewriteIr(opt0, qsl, nil) }()
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			return xaAirM4bParFusedStreamJitLoop(
+				alTail(hfuncs),
+				dataKinds,
+				fnLblMap,
+				dataMap,
+				xaParResetCode(newMod),
+				alHead(streamed),
+				alTail(streamed),
+				target,
+				ptwNogc,
+				nhrCtx,
+				bcloSeen,
+				bcloAcc,
+				rtAcc,
+				pctx,
+				kdCtx,
+			)
+		}
+	}
+}
+
 // Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 // codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
 func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
+	} else if alTruthy(jitP) {
+		return xaAirM4bParFusedStreamJitLoop(
+			hfuncs,
+			dataKinds,
+			fnLblMap,
+			dataMap,
+			mod,
+			sst,
+			sdefs,
+			target,
+			ptwNogc,
+			nhrCtx,
+			bcloSeen,
+			bcloAcc,
+			rtAcc,
+			pctx,
+			kdCtx,
+		)
 	} else {
 		it := alHead(hfuncs)
 		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptLFnPost(xaAirOptKdApplyOne(alTail(it), kdCtx)) }; return xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
-		fnRefs := func() any { if alTruthy(jitP) { return nil }; return xaAirRtShakeScanBlks(blks, 0, nb, nil) }()
-		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc) }()
+		fnRefs := xaAirRtShakeScanBlks(blks, 0, nb, nil)
+		br := xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc)
 		nbSeen := alHead(br)
 		nbAcc := alTail(br)
 		jit1 := alOr(
-			jitP,
+			xaAirRtJitFnNameP(xaAirFnName(afn3)),
 			func() any {
 				return alOr(
-					xaAirRtJitFnNameP(xaAirFnName(afn3)),
+					xaAirM4bAnyFullRuntimeRefP(fnRefs),
 					func() any {
-						return alOr(
-							xaAirM4bAnyFullRuntimeRefP(fnRefs),
-							func() any {
-								return xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)
-							},
-						)
+						return xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)
 					},
 				)
 			},
@@ -1501,11 +1605,10 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 			irList := nth(0, payload)
 			newMod := nth(1, payload)
 			opt0 := xaPeepholeO2(irList)
-			qsl := xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, nil)
+			nq := xaCmodXcmquos(newMod)
+			qsl := func() any { if alEq(nq, xaCmodXcmquos(mod)) { return nil }; return xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, nil) }()
 			opt := func() any { if (qsl == nil) { return opt0 }; return xaQsRewriteIr(opt0, qsl, nil) }()
 			streamed := xaParStreamFn(opt, sst, sdefs)
-			nsst := alHead(streamed)
-			nsdefs := alTail(streamed)
 			return xaAirM4bParFusedStreamLoop(
 				alTail(hfuncs),
 				dataKinds,
@@ -1513,8 +1616,8 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 				dataMap,
 				bcloTbl,
 				xaParResetCode(newMod),
-				nsst,
-				nsdefs,
+				alHead(streamed),
+				alTail(streamed),
 				target,
 				ptwNogc,
 				nhrCtx,
@@ -2906,6 +3009,42 @@ func xaAirLptStripLoads(wbuckets any, acc any) any {
 	}
 }
 
+// Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`.
+// local
+// !unique: loads: !i64-vec, bmap: !map
+func xaAirLptScanU(witems any, loads []int64, bmap map[any]any, i int64, k int64, bi int64, bv int64) any {
+	if (i >= k) {
+		wi := alHead(witems)
+		nw := alWrap((bv + alHead(wi)))
+		cur := alGet(bmap, bi)
+		return xaAirLptAssignU(
+			alTail(witems),
+			i64VecSet(loads, bi, nw),
+			alPut(bmap, bi, alCons(alTail(wi), cur)),
+			k,
+		)
+	} else {
+		v := alVecRef(loads, i)
+		if (v < bv) {
+			return xaAirLptScanU(witems, loads, bmap, alWrap((i + 1)), k, i, v)
+		} else {
+			return xaAirLptScanU(witems, loads, bmap, alWrap((i + 1)), k, bi, bv)
+		}
+	}
+}
+
+// Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates.
+// local
+// !unique: loads: !i64-vec, bmap: !map
+func xaAirLptAssignU(witems any, loads []int64, bmap map[any]any, k int64) any {
+	if (witems == nil) {
+		return alCons(loads, bmap)
+	} else {
+		v0 := alVecRef(loads, 0)
+		return xaAirLptScanU(witems, loads, bmap, 1, k, 0, v0)
+	}
+}
+
 // Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 func xaAirLptPartition(witems any, nchunks any) any {
 	if (witems == nil) {
@@ -2914,15 +3053,20 @@ func xaAirLptPartition(witems any, nchunks any) any {
 		n := xaListLen(witems)
 		k := func() any { if (n < nchunks) { return n }; return nchunks }()
 		sorted := xaAirWsortDesc(witems)
-		res := xaAirLptAssign(sorted, i64VecMake(k, 0), map[any]any{}, k)
+		var loads []int64 = i64VecMake(k, 0) // !unique
+		var bmap map[any]any = map[any]any{} // !unique
+		res := xaAirLptAssignU(sorted, loads, bmap, k)
 		rawB := xaAirLptCollect(alHead(res), alTail(res), 0, k, nil)
 		return xaAirLptStripLoads(xaAirWsortDesc(rawB), nil)
 	}
 }
 
-// Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+// Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+// L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
 func xaAirChooseNchunks(n any, unifiedJitP any) any {
-	if (n >= 256) {
+	if (alTruthy(unifiedJitP) && (n >= 4096)) {
+		return 64
+	} else if (n >= 256) {
 		return 16
 	} else if (n >= 48) {
 		if alTruthy(unifiedJitP) {

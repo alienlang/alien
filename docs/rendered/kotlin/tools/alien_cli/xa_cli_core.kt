@@ -1632,18 +1632,20 @@ fun xacExecOkP(path: String): Boolean {
 fun xacResolveTool(opts: XacOpts, key: String, selfDir: String, names: XacStrList, label: String, flag: String): XacResult<String> {
     val explicit = xacExplicitPath(opts[key])
     if (explicit != null) {
-        when {
-            explicit.size == 0L -> {
-                return Pair(null, label + " binary path cannot be empty")
-            }
-            !xacRegularFileP(explicit) -> {
-                return Pair(null, label + " binary not found: " + explicit)
-            }
-            !(xacExecutableP(explicit) && xacExecOkP(explicit)) -> {
-                return Pair(null, label + " binary is not executable: " + explicit)
-            }
-            else -> {
-                return Pair(true, explicit)
+        if (explicit.size == 0L) {
+            return Pair(null, label + " binary path cannot be empty")
+        } else {
+            val st = xacTryStat(explicit)
+            when {
+                !xacStatRegularP(st) -> {
+                    return Pair(null, label + " binary not found: " + explicit)
+                }
+                !(xacStatRegularExecP(st) && xacExecOkP(explicit)) -> {
+                    return Pair(null, label + " binary is not executable: " + explicit)
+                }
+                else -> {
+                    return Pair(true, explicit)
+                }
             }
         }
     } else {

@@ -3653,7 +3653,7 @@ def xal_darwin_link_plain(out_path: str, obj_path: str, stage_info: Any) -> Any:
 # Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 # !caps: (!io !fs !exec !actors !try)
 def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[Any], cache_dir: str, wb_pair: XalIntPair, t_tot0: int):
-    nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
+    nw = (xal_default_workers() if (head(wb_pair) <= 0) else head(wb_pair))
     comp_key = al_at(compiler, 1)
     compiler_label = al_at(compiler, 2)
     key_path = al_vec_get_or(compiler, 5, None)

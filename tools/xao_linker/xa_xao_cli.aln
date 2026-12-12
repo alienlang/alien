@@ -32,9 +32,9 @@
 (def- xal-tc-get-prefix ((cur str)) -> str
   (let ((p (string-find cur "+" 0)))
     (if (fx< p 0) cur (sub cur 0 p))))
-;; Construct the default CLI options vector expected by xal-parse-cli.
+;; Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" "" ""))
+  (vec "" "" "" "" 0 180224 nil nil "x86_64-linux" "" nil "" nil "" "" ""))
 
 ;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))

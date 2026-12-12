@@ -56,9 +56,9 @@ private fun xalTcGetPrefix(cur: String): String {
     }
 }
 
-// Construct the default CLI options vector expected by xal-parse-cli.
+// Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 private fun xalDefaultCliOpts(): List<Any?> {
-    return listOf("", "", "", "", 4L, 180224L, null, null, "x86_64-linux", "", null, "", null, "", "", "")
+    return listOf("", "", "", "", 0L, 180224L, null, null, "x86_64-linux", "", null, "", null, "", "", "")
 }
 
 // Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.

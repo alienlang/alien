@@ -518,7 +518,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   }
 }
 
-/// Construct the default CLI options vector expected by xal-parse-cli.
+/// Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 // local
 [[nodiscard]] std::vector<AlVal> xal_default_cli_opts() {
   return std::vector<AlVal>{
@@ -526,7 +526,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     "",
     "",
     "",
-    int64_t{4},
+    int64_t{0},
     int64_t{180224},
     nullptr,
     nullptr,
