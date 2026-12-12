@@ -1960,6 +1960,7 @@ pub fn xaire_simd_reduce_op_ok_p(rop: String, is_fl: bool) -> bool {
 }
 
 /// Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+/// Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 pub fn xaire_simd_reduce_loop(rop: String, ety: String, elems: XaaeAnyList, acc: Val) -> Val {
     if elems.is_none() {
         acc
@@ -1967,29 +1968,7 @@ pub fn xaire_simd_reduce_loop(rop: String, ety: String, elems: XaaeAnyList, acc:
         let raw = head(elems);
         let is_fl = ((ety == "f64") || (ety == "f32"));
         let x = (if al_truthy(&(is_fl)) { xaire_simd_lane_to_f64(ety, raw) } else { raw });
-        let nxt = (if (rop == "mul") { if al_truthy(&(is_fl)) {
-            {
-                let r = (acc * x);
-                if (ety == "f32") {
-                    xaire_round_f32(r)
-                } else {
-                    r
-                }
-            }
-        } else {
-            xaire_int_wrap((acc * x), xaire_type_bits(ety))
-        } } else { (if (rop == "min") { (if al_truthy(&(is_fl)) { (if (x < acc) { x } else { acc }) } else { (if (x < acc) { x } else { acc }) }) } else { (if (rop == "max") { (if al_truthy(&(is_fl)) { (if (x > acc) { x } else { acc }) } else { (if (x > acc) { x } else { acc }) }) } else { (if (rop == "and") { xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) } else { (if (rop == "or") { xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) } else { (if (rop == "xor") { xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) } else { if al_truthy(&(is_fl)) {
-            {
-                let r = (acc + x);
-                if (ety == "f32") {
-                    xaire_round_f32(r)
-                } else {
-                    r
-                }
-            }
-        } else {
-            xaire_int_wrap((acc + x), xaire_type_bits(ety))
-        } }) }) }) }) }) });
+        let nxt = (if (rop == "mul") { (if al_truthy(&(is_fl)) { (acc * x) } else { xaire_int_wrap((acc * x), xaire_type_bits(ety)) }) } else { (if (rop == "min") { (if al_truthy(&(is_fl)) { (if (!(acc == acc)) { acc } else { (if (!(x == x)) { x } else { (if (x < acc) { x } else { acc }) }) }) } else { (if (x < acc) { x } else { acc }) }) } else { (if (rop == "max") { (if al_truthy(&(is_fl)) { (if (!(acc == acc)) { acc } else { (if (!(x == x)) { x } else { (if (x > acc) { x } else { acc }) }) }) } else { (if (x > acc) { x } else { acc }) }) } else { (if (rop == "and") { xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) } else { (if (rop == "or") { xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) } else { (if (rop == "xor") { xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) } else { (if al_truthy(&(is_fl)) { (acc + x) } else { xaire_int_wrap((acc + x), xaire_type_bits(ety)) }) }) }) }) }) }) });
         xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
     }
 }
@@ -2816,7 +2795,8 @@ fn xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState) -> Val {
                                     xaire_trap("type", concat("v.reduce invalid reduction op ", rop))
                                 } else {
                                     let init = (if al_truthy(&(is_fl)) { xaire_simd_lane_to_f64(ety, head(es)) } else { head(es) });
-                                    let red = xaire_simd_reduce_loop(rop, ety, tail(es), init);
+                                    let red0 = xaire_simd_reduce_loop(rop, ety, tail(es), init);
+                                    let red = (if (ety == "f32") { xaire_round_f32(red0) } else { red0 });
                                     let res = (if al_truthy(&(is_fl)) { xaire_mk_f64(red) } else { xaire_mk_int_typed(red, ety) });
                                     xaire_finish1(st, dsts, res, facts)
                                 }

@@ -3033,6 +3033,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "rt-gc-hamt-pvec-speed",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_gc_hamt_pvec_speed_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "r2-ext-bytes",
             "",
             xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null),

@@ -5436,7 +5436,7 @@ fun xaAirOptBwUleDomP(vr: Any?, k: Long, b: Long, cx: Any?, n: Long): Any? {
 }
 
 fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
-    return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))
+    return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))))))))))))))
 }
 
 fun xaAirOptLFnPost(fn: Any?): Any? {

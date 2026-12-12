@@ -2224,6 +2224,7 @@ func xaireSimdReduceOpOkP(rop string, isFl bool) bool {
 }
 
 // Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+// Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any {
 	if (elems == nil) {
 		return acc
@@ -2234,18 +2235,17 @@ func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any
 		nxt := func() any {
 			if alEqual(rop, "mul") {
 				if alTruthy(isFl) {
-					r := (acc * x)
-					if alEqual(ety, "f32") {
-						return xaireRoundF32(r)
-					} else {
-						return r
-					}
+					return (acc * x)
 				} else {
 					return xaireIntWrap((acc * x), xaireTypeBits(ety))
 				}
 			} else if alEqual(rop, "min") {
 				if alTruthy(isFl) {
-					if (x < acc) {
+					if (!(acc == acc)) {
+						return acc
+					} else if (!(x == x)) {
+						return x
+					} else if (x < acc) {
 						return x
 					} else {
 						return acc
@@ -2257,7 +2257,11 @@ func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any
 				}
 			} else if alEqual(rop, "max") {
 				if alTruthy(isFl) {
-					if (x > acc) {
+					if (!(acc == acc)) {
+						return acc
+					} else if (!(x == x)) {
+						return x
+					} else if (x > acc) {
 						return x
 					} else {
 						return acc
@@ -2275,12 +2279,7 @@ func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any
 				return xaireIntWrap(xaireU64Xor(acc, x), xaireTypeBits(ety))
 			} else {
 				if alTruthy(isFl) {
-					r := (acc + x)
-					if alEqual(ety, "f32") {
-						return xaireRoundF32(r)
-					} else {
-						return r
-					}
+					return (acc + x)
 				} else {
 					return xaireIntWrap((acc + x), xaireTypeBits(ety))
 				}
@@ -3148,7 +3147,8 @@ func xaireEvalSimdLanes(inst XaaeAnyList, st XaaeState) any {
 									return xaireTrap("type", alCat("v.reduce invalid reduction op ", rop))
 								} else {
 									init := func() any { if alTruthy(isFl) { return xaireSimdLaneToF64(ety, alHead(es)) }; return alHead(es) }()
-									red := xaireSimdReduceLoop(rop, ety, alTail(es), init)
+									red0 := xaireSimdReduceLoop(rop, ety, alTail(es), init)
+									red := func() any { if alEqual(ety, "f32") { return xaireRoundF32(red0) }; return red0 }()
 									res := func() any { if alTruthy(isFl) { return xaireMkF64(red) }; return xaireMkIntTyped(red, ety) }()
 									return xaireFinish1(st, dsts, res, facts)
 								}

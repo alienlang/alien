@@ -584,10 +584,10 @@ fn xa_be_x64_ext_u16_lea_loop(xs: Val, lt_m: Val, lrc_m: Val, acc: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 143) && (!(xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m)).is_none())) {
+        if ((op == 143) && (!((xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m)).is_none()))) {
             let m = xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m);
             xa_be_x64_ext_u16_lea_loop(tail(m), lt_m, lrc_m, append(head(m), acc))
-        } else if ((op == 148) && (!(xa_be_x64_ext_try_lea_mem(ins, r1, lt_m)).is_none())) {
+        } else if ((op == 148) && (!((xa_be_x64_ext_try_lea_mem(ins, r1, lt_m)).is_none()))) {
             let m = xa_be_x64_ext_try_lea_mem(ins, r1, lt_m);
             xa_be_x64_ext_u16_lea_loop(tail(m), lt_m, lrc_m, append(head(m), acc))
         } else {
@@ -605,7 +605,7 @@ fn xa_be_x64_ext_u16_pair_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 143) && (!(xa_be_x64_ext_try_u16_pair(ins, r1, lt_m)).is_none())) {
+        if ((op == 143) && (!((xa_be_x64_ext_try_u16_pair(ins, r1, lt_m)).is_none()))) {
             let m = xa_be_x64_ext_try_u16_pair(ins, r1, lt_m);
             xa_be_x64_ext_u16_pair_loop(tail(m), lt_m, append(head(m), acc))
         } else {
@@ -748,7 +748,7 @@ fn xa_be_x64_ext_bs16_loop(xs: Val, lt_m: Val, lrc: Val, u8: Val, u16: Val, lo: 
             xa_be_x64_ext_bs16_loop(tail(r1), lt_m, lrc, u8, u16, lo, acc)
         } else if ((op == 56) &&
             (!(head(tail(ins)) == nth(2, ins))) &&
-            (!(xa_be_x64_ext_match_csum_fold(ins, r1, lrc)).is_none())) {
+            (!((xa_be_x64_ext_match_csum_fold(ins, r1, lrc)).is_none()))) {
             let mf = xa_be_x64_ext_match_csum_fold(ins, r1, lrc);
             let res = nth(0, mf);
             let oth = nth(1, mf);
@@ -1019,7 +1019,7 @@ fn xa_be_x64_ext_zext_dup_loop(xs: Val, lt_m: Val, p_a: Val, p_b: Val, p_cc: Val
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 4) && (!(xa_be_x64_ext_try_zext32(ins, r1, lt_m)).is_none())) {
+        if ((op == 4) && (!((xa_be_x64_ext_try_zext32(ins, r1, lt_m)).is_none()))) {
             let m = xa_be_x64_ext_try_zext32(ins, r1, lt_m);
             xa_be_x64_ext_zext_dup_loop(tail(m), lt_m, -1, -1, "", append(head(m), acc))
         } else if ((op == 22) &&
@@ -2533,7 +2533,7 @@ fn xa_be_x64_sp_post_polish(v: Val, i: Val, n: Val, lbl_m: Val, lt_m: Val, bad_m
         } else if ((op == 11) &&
             (!(head(tail(ins)) == 4)) &&
             (!(head(tail(ins)) == 5)) &&
-            (!(xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m)).is_none())) {
+            (!((xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m)).is_none()))) {
             let m = xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m);
             xa_be_x64_sp_post_polish(v, tail(m), n, lbl_m, lt_m, bad_m, append(head(m), acc))
         } else {
@@ -3222,7 +3222,7 @@ fn xa_be_x64_avx_half_rs(rs: Val, acc: Val) -> Val {
 
 /// Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
 pub fn xa_be_x64_avx_aff_half(d: Val) -> Val {
-    if (d.is_none() || (!(nth(0, d)).is_none()) || (!((nth(3, d) & 1) == 0))) {
+    if (d.is_none() || (!((nth(0, d)).is_none())) || (!((nth(3, d) & 1) == 0))) {
         None
     } else {
         let hp = xa_be_x64_avx_half_rs(xa_be_x64_avx_sort_ints(nth(1, d), None), None);
@@ -4674,7 +4674,7 @@ fn xa_be_x64_lf_take_lane(xs: Val, j: i64, step: i64, cnt: Val, idx_r: Val, acc:
         } else {
             None
         }
-    } else if ((j < 3) && (!(xa_be_x64_lf_lane_hdr(xs, al_wrap((j + 1)), step, cnt, idx_r)).is_none())) {
+    } else if ((j < 3) && (!((xa_be_x64_lf_lane_hdr(xs, al_wrap((j + 1)), step, cnt, idx_r)).is_none()))) {
         cons(reverse(acc), xs)
     } else if xa_be_x64_lf_alu_rw(head(xs)).is_none() {
         None

@@ -2771,7 +2771,15 @@ fun xaAirOptDpKeepVl(ks: Any?, addM: Any?, out: Any?): Any? {
         return xaAirOptDpKeepVl(
             ks.second,
             addM,
-            if (stringp(k) && k.size >= 3L && (stringEqAt(k, 0L, "vl:")) != null) (out + (k to addM[k])) else out
+            run {
+                if (stringp(k) &&
+                    k.size >= 3L &&
+                    ((stringEqAt(k, 0L, "vl:")) != null || (stringEqAt(k, 0L, "vb:")) != null)) {
+                    (out + (k to addM[k]))
+                } else {
+                    out
+                }
+            }
         )
     }
 }

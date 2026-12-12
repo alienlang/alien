@@ -4823,7 +4823,7 @@ function xaAirOptBwUleDomP(vr, k, b, cx, n) {
 }
 
 function xaAirOptLFnPostRo(fn, roFns) {
-  return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))));
+  return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))))))))))))));
 }
 
 function xaAirOptLFnPost(fn) {

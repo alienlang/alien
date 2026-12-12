@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 29 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 30 fns, 0 structs | 26 effectful]
 -module(alien_mod).
 -export([xaire_res_ok_str/1, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3]).
 
@@ -1204,6 +1204,27 @@ xaire_tests_22_audit(Acc) ->
         _Th4
     ).
 
+%% Self-test group 23: v.reduce NaN propagation for min/max and single-rounding f64 accumulation for f32 add.
+% local
+% !caps: (!io !try)
+% -spec xaire_tests_23_vred(xaae_st_list()) -> xaae_st_list().
+xaire_tests_23_vred(Acc) ->
+    M68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))",
+    M68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))",
+    _Th1 = Acc,
+    _Th2 = xaire_st_check("68a.vreduce_nan_minmax", M68a, "xa_main", nil, 10000, nil, done, "2", _Th1),
+    xaire_st_check(
+        "68b.vreduce_f32_single_round",
+        M68b,
+        "xa_main",
+        nil,
+        10000,
+        nil,
+        done,
+        "16777218",
+        _Th2
+    ).
+
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.
 % !caps: (!io !try)
@@ -1232,7 +1253,8 @@ xaire_run_all_self_tests() ->
     _Th21 = xaire_tests_20_t21(_Th20),
     _Th22 = xaire_tests_21_html(_Th21),
     _Th23 = xaire_tests_22_audit(_Th22),
-    lists:reverse(_Th23).
+    _Th24 = xaire_tests_23_vred(_Th23),
+    lists:reverse(_Th24).
 
 %% Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 % -spec xaire_repeat_wrap(integer(), string()) -> string().

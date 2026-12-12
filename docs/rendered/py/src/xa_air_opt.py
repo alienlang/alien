@@ -1998,7 +1998,9 @@ def xa_air_opt_dp_keep_vl(ks, add_m, out):
         k = head(ks)
         return xa_air_opt_dp_keep_vl(tail(ks), add_m, (
             map_put(out, k, add_m.get(k))
-            if (stringp(k) and (al_len(k) >= 3) and al_truthy(string_eq_at(k, 0, "vl:")))
+            if (stringp(k) and
+                (al_len(k) >= 3) and
+                (al_truthy(string_eq_at(k, 0, "vl:")) or al_truthy(string_eq_at(k, 0, "vb:"))))
             else out
         ))
 

@@ -170,7 +170,7 @@ func xaObjCoffPickFpregLoop(_ ops: Any?) -> Any? {
 
 /// Determine (frame-reg . frame-off) for a function's UNWIND_INFO header.
 func xaObjCoffPickFpreg(_ opsAsc: Any?) -> Any? {
-    if xaObjCoffHasPostFpRspP(opsAsc, nil) != nil {
+    if (xaObjCoffHasPostFpRspP(opsAsc, nil)) != nil {
         return (0, 0)
     } else {
         return xaObjCoffPickFpregLoop(opsAsc)
@@ -280,7 +280,7 @@ func xaObjCoffCheckUnwind(_ entries: Any?, _ prevEnd: Any?, _ textSz: Any?) -> A
             pro >= 0 &&
             pro <= 255 &&
             pro <= (en - st) &&
-            xaObjCoffUopOffsOkP(ops, pro) != nil) {
+            (xaObjCoffUopOffsOkP(ops, pro)) != nil) {
             fatalError("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " + nm)
         } else if xaListLen(xaObjCoffEncodeUopsLoop(reverse(ops), true, nil)) > 255 {
             fatalError("xa-obj-coff-emit: Win64 unwind code count exceeds 255: " + nm)
@@ -1042,7 +1042,7 @@ func xaBeLeafUbResolve(_ nm: Any?, _ subst: Any?, _ fuel: Any?) -> Any? {
 /// Pure scalar AIR-L opcode allowlist for unboxed `f64` and integer/bool leaf clones.
 func xaBeLeafUbOpOkP(_ op: Any?) -> Any? {
     return (xaBeX64LeafAirOpOkP(op) != nil ||
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             [
                 "l.fadd",
@@ -1056,7 +1056,7 @@ func xaBeLeafUbOpOkP(_ op: Any?) -> Any? {
                 "l.cvt.f64.i64",
                 "l.bitcast"
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Check all blocks for unique block names and unique SSA definitions, building `name -> blk-index` or `'fail`.
@@ -1198,10 +1198,10 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
     } else if op == "l.load" {
         let a2 = (xaListLen(args) >= 3 ? nth(2, args) : nil)
         if (d0 != nil &&
-            xaBeLeafOpTyP(a0, "i64") != nil &&
+            (xaBeLeafOpTyP(a0, "i64")) != nil &&
             xaBeLeafOpVarP(a1) != nil &&
             (fv.index(forKey: nth(1, a1)) != nil) &&
-            xaBeLeafOpImmiP(a2, -5) != nil) {
+            (xaBeLeafOpImmiP(a2, -5)) != nil) {
             return [
                 fv,
                 fxv,
@@ -1216,10 +1216,10 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
                 sf
             ]
         } else if (d0 != nil &&
-            xaBeLeafOpTyP(a0, "f64") != nil &&
+            (xaBeLeafOpTyP(a0, "f64")) != nil &&
             xaBeLeafOpVarP(a1) != nil &&
             (fv.index(forKey: nth(1, a1)) != nil) &&
-            xaBeLeafOpImmiP(a2, 3) != nil) {
+            (xaBeLeafOpImmiP(a2, 3)) != nil) {
             return [
                 fv,
                 fxv,
@@ -1301,8 +1301,8 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
         }
     } else if (op == "l.alloc" &&
         d0 != nil &&
-        xaBeLeafOpImmiP(a0, 16) != nil &&
-        xaBeLeafOpImmiP(a1, 4312) != nil) {
+        (xaBeLeafOpImmiP(a0, 16)) != nil &&
+        (xaBeLeafOpImmiP(a1, 4312)) != nil) {
         return [
             fv,
             fxv,
@@ -1322,11 +1322,11 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
         let p = (xaBeLeafOpVarP(a1) != nil ? nth(1, a1) : nil)
         let ae = ((p != nil && (al.index(forKey: p) != nil)) ? al[p] : nil)
         if (dsts == nil &&
-            xaBeLeafOpTyP(a0, "f64") != nil &&
+            (xaBeLeafOpTyP(a0, "f64")) != nil &&
             ae != nil &&
             nth(0, ae) == "alloc" &&
             nth(1, ae) == bid &&
-            xaBeLeafOpImmiP(a2, 8) != nil &&
+            (xaBeLeafOpImmiP(a2, 8)) != nil &&
             xaBeLeafOpVarP(a3) != nil) {
             return [
                 fv,
@@ -1351,7 +1351,7 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
             ae != nil &&
             nth(0, ae) == "stored" &&
             nth(1, ae) == bid &&
-            xaBeLeafOpImmiP(a1, 5) != nil) {
+            (xaBeLeafOpImmiP(a1, 5)) != nil) {
             return [
                 fv.merging([d0: nth(2, ae)]) { _, new in new },
                 fxv,
@@ -1395,7 +1395,7 @@ func xaBeLeafUbScanInst(_ ins: Any?, _ bid: Any?, _ st: Any?) -> Any? {
         d0 != nil &&
         xaListLen(args) == 3 &&
         xaBeLeafOpVarP(a1) != nil &&
-        xaBeLeafOpVarP(nth(2, args)) != nil &&
+        (xaBeLeafOpVarP(nth(2, args))) != nil &&
         (fv.index(forKey: nth(1, a1)) != nil) &&
         (fv.index(forKey: nth(1, nth(2, args))) != nil)) {
         let fa = xaBeLeafUbResolve(fv[nth(1, a1)], fs, 32)
@@ -1460,8 +1460,8 @@ func xaBeLeafUbScanBlks(_ blks: Any?, _ bidx: Any?, _ entry: Any?, _ wl: Any?, _
                 } else if (top == "br" &&
                     xaListLen(targs) == 3 &&
                     xaBeLeafOpVarP(targs.0) != nil &&
-                    xaBeX64LeafBrefP(nth(1, targs)) != nil &&
-                    xaBeX64LeafBrefP(nth(2, targs)) != nil) {
+                    (xaBeX64LeafBrefP(nth(1, targs))) != nil &&
+                    (xaBeX64LeafBrefP(nth(2, targs))) != nil) {
                     let cv = st1[5][nth(1, targs.0)]
                     let rt = nth(1, targs)
                     let rf = nth(2, targs)
@@ -1699,7 +1699,7 @@ func xaBeLeafUbRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ dd: Any?, _ sf: An
             return xaBeLeafUbRwInsts(insts, i + 1, n, dd, sf, fv, fs, al, acc)
         } else if (op == "l.store" &&
             xaListLen(args) >= 4 &&
-            xaBeLeafOpVarP(nth(1, args)) != nil &&
+            (xaBeLeafOpVarP(nth(1, args))) != nil &&
             (al.index(forKey: nth(1, nth(1, args))) != nil)) {
             return xaBeLeafUbRwInsts(insts, i + 1, n, dd, sf, fv, fs, al, acc)
         } else if (d0 != nil && (sf.index(forKey: d0) != nil)) {
@@ -1966,7 +1966,7 @@ func xaBeLeafUbEdgeOkP(_ br: Any?, _ entry: Any?, _ bpt: Any?, _ bpty: Any?, _ v
             let tgt = nth(1, br)
             return (!(tgt == entry) &&
                 (bpt.index(forKey: tgt) != nil) &&
-                xaBeLeafUbEargsOkP(nth(2, br), bpt[tgt], bpty[tgt], vt, valtbl) != nil)
+                (xaBeLeafUbEargsOkP(nth(2, br), bpt[tgt], bpty[tgt], vt, valtbl)) != nil)
         }()) != nil)
 }
 
@@ -2017,7 +2017,7 @@ func xaBeLeafUbVInstP(_ ins: Any?, _ vt: Any?, _ valtbl: Any?) -> Any? {
                             xaBeLeafUbOpTyStr(a1, valtbl) == dty &&
                             xaBeLeafUbOpTyStr(a2, valtbl) == dty)
                     }()))
-            } else if xaBeX64LeafInP(op, ["l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fmin", "l.fmax"]) != nil {
+            } else if (xaBeX64LeafInP(op, ["l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fmin", "l.fmax"])) != nil {
                 return (dty == "f64" &&
                     nargs == 2 &&
                     xaBeLeafUbOpKind(a0, vt) == "f64" &&
@@ -2045,29 +2045,29 @@ func xaBeLeafUbVInstP(_ ins: Any?, _ vt: Any?, _ valtbl: Any?) -> Any? {
             } else if op == "l.bitcast" {
                 return ((dty == "f64" || dty == "i64") &&
                     nargs == 2 &&
-                    xaBeLeafOpTyP(a0, dty) != nil &&
+                    (xaBeLeafOpTyP(a0, dty)) != nil &&
                     ({
                         let k1 = xaBeLeafUbOpKind(a1, vt)
                         let t1 = xaBeLeafUbOpTyStr(a1, valtbl)
                         return ((k1 == "f64" || k1 == "non-f64") && (t1 == "f64" || t1 == "i64"))
                     }()))
-            } else if xaBeX64LeafInP(op, ["l.zext", "l.sext", "l.trunc"]) != nil {
+            } else if (xaBeX64LeafInP(op, ["l.zext", "l.sext", "l.trunc"])) != nil {
                 let hasTy = (pairp(args) && xaAirVOpTag(a0) == "imm-type")
                 let src = (hasTy != nil ? a1 : a0)
                 let st = xaBeLeafUbOpTyStr(src, valtbl)
                 return (xaAirVRawIntTypeP(dty) != nil &&
-                    (hasTy != nil ? (nargs == 2 && xaBeLeafOpTyP(a0, dty) != nil) : nargs == 1) != nil &&
+                    (hasTy != nil ? (nargs == 2 && (xaBeLeafOpTyP(a0, dty)) != nil) : nargs == 1) != nil &&
                     xaBeLeafUbOpKind(src, vt) == "non-f64" &&
                     (xaAirVRawIntTypeP(st) != nil || (op == "l.zext" && st == "b1")))
-            } else if xaBeX64LeafInP(
+            } else if (xaBeX64LeafInP(
                 op,
                 ["l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"]
-            ) != nil {
-                return (dty == "b1" && nargs == 2 && xaBeLeafUbAllRawIntP(args, vt, valtbl, true) != nil)
+            )) != nil {
+                return (dty == "b1" && nargs == 2 && (xaBeLeafUbAllRawIntP(args, vt, valtbl, true)) != nil)
             } else {
                 return (xaAirVRawIntTypeP(dty) != nil &&
                     nargs >= 1 &&
-                    xaBeLeafUbAllRawIntP(args, vt, valtbl, nil) != nil)
+                    (xaBeLeafUbAllRawIntP(args, vt, valtbl, nil)) != nil)
             }
         }()) != nil)
 }
@@ -2080,7 +2080,7 @@ func xaBeLeafUbVInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ vt: Any?, _ valtbl:
         let ins = xaAirVInstAt(insts, i)
         let dsts = xaAirInstDsts(ins)
         let d0 = ((pairp(dsts) && dsts.1 == nil) ? xaAirVDstName(dsts.0) : nil)
-        if !(xaBeLeafUbVInstP(ins, vt, valtbl) != nil) {
+        if !((xaBeLeafUbVInstP(ins, vt, valtbl)) != nil) {
             return "fail"
         } else {
             return xaBeLeafUbVInsts(
@@ -2136,7 +2136,7 @@ func xaBeLeafUbVerifyBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ entry: Any?, _ 
             )
         } else if (top == "jump" &&
             xaListLen(ta) == 1 &&
-            xaBeLeafUbEdgeOkP(ta.0, entry, bpt, bpty, vt, valtbl) != nil) {
+            (xaBeLeafUbEdgeOkP(ta.0, entry, bpt, bpty, vt, valtbl)) != nil) {
             return xaBeLeafUbVerifyBlks(
                 blks,
                 b + 1,
@@ -2157,8 +2157,8 @@ func xaBeLeafUbVerifyBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ entry: Any?, _ 
             xaListLen(ta) == 3 &&
             xaBeLeafUbOpKind(ta.0, vt) == "non-f64" &&
             xaBeLeafUbOpTyStr(ta.0, valtbl) == "b1" &&
-            xaBeLeafUbEdgeOkP(nth(1, ta), entry, bpt, bpty, vt, valtbl) != nil &&
-            xaBeLeafUbEdgeOkP(nth(2, ta), entry, bpt, bpty, vt, valtbl) != nil) {
+            (xaBeLeafUbEdgeOkP(nth(1, ta), entry, bpt, bpty, vt, valtbl)) != nil &&
+            (xaBeLeafUbEdgeOkP(nth(2, ta), entry, bpt, bpty, vt, valtbl)) != nil) {
             return xaBeLeafUbVerifyBlks(
                 blks,
                 b + 1,
@@ -2190,8 +2190,8 @@ func xaBeLeafUbVerifyFn(_ lfn: Any?, _ params: Any?, _ retTy: Any?, _ retAirTy: 
     let b0 = (nb > 0 ? xaAirVBlkAt(blks, 0) : nil)
     let vtr = ({
         if (b0 == nil ||
-            !(xaBeLeafUbParamsMatchP(fps, xaAirBlkParams(b0)) != nil) ||
-            !(xaBeLeafUbParamsFfiOkP(fps, params) != nil)) {
+            !((xaBeLeafUbParamsMatchP(fps, xaAirBlkParams(b0))) != nil) ||
+            !((xaBeLeafUbParamsFfiOkP(fps, params)) != nil)) {
             return "fail"
         } else {
             return xaBeLeafUbBuildVt(blks, 0, nb, xaAirBlkName(b0), [:], [:], [:])
@@ -2228,7 +2228,7 @@ func xaBeLeafUbVerifyFn(_ lfn: Any?, _ params: Any?, _ retTy: Any?, _ retAirTy: 
         } else if (retTy == "i64" || retTy == "int") {
             let rules = xaBeX64LeafBparamRules(nth(4, vr), srcs, nth(0, vr))
             let fm = xaBeX64LeafFmFix(rules, xaBeX64LeafFmInit(rules, [:]), xaListLen(rules) + 1)
-            return (!(fm == "fail") && xaBeX64LeafAllFixP(nth(2, vr), fm) != nil)
+            return (!(fm == "fail") && (xaBeX64LeafAllFixP(nth(2, vr), fm)) != nil)
         } else {
             return true
         }
@@ -2247,7 +2247,7 @@ func xaBeLeafUbRetsF64P(_ blks: Any?, _ b: Any?, _ nb: Any?, _ vis: Any?, _ fv: 
             let a0 = xaAirTermArgs(tm).0
             return (xaBeLeafOpVarP(a0) != nil &&
                 (fv.index(forKey: nth(1, a0)) != nil) &&
-                xaBeLeafUbRetsF64P(blks, b + 1, nb, vis, fv) != nil)
+                (xaBeLeafUbRetsF64P(blks, b + 1, nb, vis, fv)) != nil)
         } else {
             return xaBeLeafUbRetsF64P(blks, b + 1, nb, vis, fv)
         }
@@ -2268,7 +2268,7 @@ func xaBeLeafUnboxAir(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
         if (b0 == nil ||
             defs0 == "fail" ||
             !(xaBeX64LeafAllValP(fps) != nil) ||
-            !(pairp(rets) && rets.1 == nil && xaAirVTypeIsP(rets.0, "val") != nil) ||
+            !(pairp(rets) && rets.1 == nil && (xaAirVTypeIsP(rets.0, "val")) != nil) ||
             !(xaListLen(fps) == xaListLen(params)) ||
             !(xaBeX64LeafNames(xaAirBlkParams(b0), nil) == xaBeX64LeafNames(fps, nil))) {
             return "fail"
@@ -2289,14 +2289,14 @@ func xaBeLeafUnboxAir(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
             let folded = nth(1, sc)
             let st1 = nth(2, sc)
             let al = st1[9]
-            let bp = (xaBeLeafUbAllocsOkP(mapKeys(al), al) != nil ? xaBeLeafUbBparams(blks, nb, vis, folded, st1[0]) : "fail")
+            let bp = ((xaBeLeafUbAllocsOkP(mapKeys(al), al)) != nil ? xaBeLeafUbBparams(blks, nb, vis, folded, st1[0]) : "fail")
             if bp == "fail" {
                 return nil
             } else {
                 let fv = bp.0
                 let fbp = bp.1
                 let er = xaBeLeafUbEdges(blks, 0, nb, vis, folded, nil, [:], nil)
-                let retF64P = (retTy == "f64" || (retTy == "void" && xaBeLeafUbRetsF64P(blks, 0, nb, vis, fv) != nil))
+                let retF64P = (retTy == "f64" || (retTy == "void" && (xaBeLeafUbRetsF64P(blks, 0, nb, vis, fv)) != nil))
                 let retAirTy = (retF64P != nil ? "f64" : "val")
                 let nfps = xaBeLeafUbRwParams(fps, nth(2, sd), nil)
                 let nblks = xaBeLeafUbRwBlks(
@@ -2318,7 +2318,7 @@ func xaBeLeafUnboxAir(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
                 )
                 let fn0 = xaAirMkFn(xaAirFnName(fn), nfps, [retAirTy], 0, 0, nblks, nil, nil, nil, ["noguard"])
                 let lfn = xaAirOptRebuildFn(fn0, nblks)
-                if xaBeLeafUbVerifyFn(lfn, params, retTy, retAirTy) != nil {
+                if (xaBeLeafUbVerifyFn(lfn, params, retTy, retAirTy)) != nil {
                     return lfn
                 } else {
                     return nil
@@ -2560,7 +2560,7 @@ func xaBeX64LeafTagArgsTd(_ params: Any?, _ pos: Any?, _ gi: Any?, _ fi: Any?, _
 func xaBeX64LeafEmitTrampTd(_ cSym: Any?, _ alienFn: Any?, _ params: Any?, _ retTy: Any?, _ onErr: Any?, _ clone: Any?, _ td: Any?) -> Any? {
     let win64P = (td != nil && xaTgtWin64AbiP(td) != nil)
     let tcR15P = (td != nil && xaTgtTcR15P(td) != nil)
-    let lSlow = (win64P != nil ? "xa_lf_slow_" : ".Ltramp_slow_") + cSym
+    let lSlow = ((win64P != nil ? "xa_lf_slow_" : ".Ltramp_slow_")) + cSym
     let slow0 = (win64P != nil ? xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr) : xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, onErr))
     let g0 = ({
         let __th_1 = [[0, cSym]]
@@ -2588,13 +2588,13 @@ func xaBeX64LeafPureDefP(_ ins: Any?, _ r: Any?) -> Any? {
         return (nth(2, ins) == r && !(nth(3, ins) == r))
     } else if !(nth(1, ins) == r) {
         return nil
-    } else if xaBeX64LeafInP(op, [4, 16, 80]) != nil {
+    } else if (xaBeX64LeafInP(op, [4, 16, 80])) != nil {
         return true
-    } else if xaBeX64LeafInP(op, [1, 14, 56, 77]) != nil {
+    } else if (xaBeX64LeafInP(op, [1, 14, 56, 77])) != nil {
         return !(nth(2, ins) == r)
     } else if op == 148 {
         return (!(nth(2, ins) == r) && !(nth(3, ins) == r))
-    } else if xaBeX64LeafInP(op, [27, 163]) != nil {
+    } else if (xaBeX64LeafInP(op, [27, 163])) != nil {
         return nth(2, ins) == r
     } else {
         return nil
@@ -2644,9 +2644,9 @@ func xaBeX64LeafR11DeadWl(_ wl: Any?, _ r: Any?, _ tails: Any?, _ seen: Any?) ->
             } else {
                 return nil
             }
-        } else if xaBeX64LeafPureDefP(xs.0, r) != nil {
+        } else if (xaBeX64LeafPureDefP(xs.0, r)) != nil {
             return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
-        } else if xaBeX64LeafReadsRegP(xs.0, r) != nil {
+        } else if (xaBeX64LeafReadsRegP(xs.0, r)) != nil {
             return nil
         } else {
             return xaBeX64LeafR11DeadWl((xs.1, rest), r, tails, seen)
@@ -2941,7 +2941,7 @@ func xaBeLeafUtCfgOkP(_ ord: Any?, _ bodyBid: Any?, _ blks: Any?) -> Any? {
         if ((!(b == 0) && xaAirBlkParams(blk) != nil) ||
             top == "trap" ||
             top == "switch" ||
-            (tm != nil && !(xaBeLeafUtOpsNoTgtP(xaAirTermArgs(tm), bodyNm) != nil))) {
+            (tm != nil && !((xaBeLeafUtOpsNoTgtP(xaAirTermArgs(tm), bodyNm)) != nil))) {
             return nil
         } else {
             return xaBeLeafUtCfgOkP(ord.1, bodyBid, blks)
@@ -3228,7 +3228,7 @@ private func xaBeLeafUtDagEval(_ insts: Any?, _ i: Any?, _ n: Any?, _ seen: Any?
                     return nil
                 }
             }())
-            if (iv != nil && xaBeLeafUtIvOk(iv.0, iv.1) != nil) {
+            if (iv != nil && (xaBeLeafUtIvOk(iv.0, iv.1)) != nil) {
                 return xaBeLeafUtDagEval(
                     insts,
                     i + 1,
@@ -3300,8 +3300,8 @@ private func xaBeLeafUtTryClampEv(_ b2: Any?, _ c1: Any?, _ wt1: Any?, _ evOp: A
                     let seen = dc.0
                     let ord = dc.1
                     let iuc = xaBeLeafUtDagIuc(ord, bdef, seen, [:].merging([ev: 1]) { _, new in new })
-                    if (xaBeLeafUtDagClosedP(ord, uc, iuc) != nil &&
-                        xaBeLeafUtDagEval(insts, 0, n, seen, rx, lo, hi, fdef, pAl, [:]) != nil) {
+                    if ((xaBeLeafUtDagClosedP(ord, uc, iuc)) != nil &&
+                        (xaBeLeafUtDagEval(insts, 0, n, seen, rx, lo, hi, fdef, pAl, [:])) != nil) {
                         return xaBeLeafUtMarkSet(ord, aok)
                     } else {
                         return aok
@@ -3510,7 +3510,7 @@ private func xaBeLeafUtScanConjSubs(_ insts: Any?, _ i: Any?, _ n: Any?, _ bdef:
             if ((nn.index(forKey: ra) != nil) &&
                 (nn.index(forKey: rb) != nil) &&
                 (leM.index(forKey: rb + "|" + ra) != nil) &&
-                xaBeLeafUtSubOnlyInCsP(dn, insts, i + 1, n, uc, cs) != nil) {
+                (xaBeLeafUtSubOnlyInCsP(dn, insts, i + 1, n, uc, cs)) != nil) {
                 return xaBeLeafUtScanConjSubs(
                     insts,
                     i + 1,
@@ -3750,7 +3750,7 @@ private func xaBeLeafUtRwInst(_ ins: Any?, _ scM: Any?, _ b01M: Any?, _ sarM: An
                     sarM,
                     ub1
                 ]
-            } else if (xaBeLeafUtRawOpP(nth(0, `as`), scM) != nil && xaBeLeafUtRawOpP(nth(1, `as`), scM) != nil) {
+            } else if ((xaBeLeafUtRawOpP(nth(0, `as`), scM)) != nil && (xaBeLeafUtRawOpP(nth(1, `as`), scM)) != nil) {
                 let b01 = (op == "l.and" &&
                     xaAirVOpTag(nth(0, `as`)) == "var" &&
                     xaAirVOpTag(nth(1, `as`)) == "var" &&
@@ -3778,7 +3778,7 @@ private func xaBeLeafUtRwInst(_ ins: Any?, _ scM: Any?, _ b01M: Any?, _ sarM: An
                     sarM,
                     ubM
                 ]
-            } else if (xaBeLeafUtRawOpP(nth(0, `as`), scM) != nil && xaBeLeafUtRawOpP(nth(1, `as`), scM) != nil) {
+            } else if ((xaBeLeafUtRawOpP(nth(0, `as`), scM)) != nil && (xaBeLeafUtRawOpP(nth(1, `as`), scM)) != nil) {
                 return [ins, scM.merging([dn: "b1"]) { _, new in new }, b01M, sarM, ubM]
             } else {
                 return nil
@@ -3800,7 +3800,7 @@ private func xaBeLeafUtRwInst(_ ins: Any?, _ scM: Any?, _ b01M: Any?, _ sarM: An
                     sarM,
                     ub1
                 ]
-            } else if (xaBeLeafUtRawOpP(nth(1, `as`), scM) != nil && xaBeLeafUtRawOpP(nth(2, `as`), scM) != nil) {
+            } else if ((xaBeLeafUtRawOpP(nth(1, `as`), scM)) != nil && (xaBeLeafUtRawOpP(nth(2, `as`), scM)) != nil) {
                 return [ins, scM.merging([dn: "raw"]) { _, new in new }, b01M, sarM, ubM]
             } else {
                 return nil
@@ -3966,7 +3966,7 @@ private func xaBeLeafUtAlMap(_ aliases: Any?, _ m: Any?) -> Any? {
 func xaBeLeafUntagAir(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
     if !((retTy == "i64" || retTy == "int") &&
         xaBeLeafUtParamsI64P(params) != nil &&
-        xaBeX64LeafAirOkP(fn, params, retTy) != nil) {
+        (xaBeX64LeafAirOkP(fn, params, retTy)) != nil) {
         return nil
     } else {
         let blks = xaAirFnBlocks(fn)
@@ -3978,7 +3978,7 @@ func xaBeLeafUntagAir(_ fn: Any?, _ params: Any?, _ retTy: Any?) -> Any? {
         let aliases = reverse(nth(1, pl))
         let rc = xaBeLeafUtReach([bodyBid], blks, bi, [:], nil)
         let ord = rc.1
-        if !(xaBeLeafUtCfgOkP(ord, bodyBid, blks) != nil) {
+        if !((xaBeLeafUtCfgOkP(ord, bodyBid, blks)) != nil) {
             return nil
         } else {
             let pAl = xaBeLeafUtAlMap(aliases, [:])
@@ -4012,7 +4012,7 @@ func xaBeX64LeafUntagCloneTry(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?) 
     let hit = idx[flbl]
     if (pairp(hit) &&
         !(win64P != nil) &&
-        xaBeX64LeafSigOkTdP(params, retTy, nil, 0, 0) != nil &&
+        (xaBeX64LeafSigOkTdP(params, retTy, nil, 0, 0)) != nil &&
         stringDowncase(String(xaAirFnName(hit.0))) == stringDowncase(String(xaFfiExpAlienFn(d)))) {
         let lfn = xaBeLeafUntagAir(hit.0, params, retTy)
         if lfn == nil {
@@ -4032,7 +4032,7 @@ func xaBeA64LeafUntagCloneTry(_ d: Any?, _ flbl: Any?, _ idx: Any?) -> Any? {
     let cSym = xaFfiExpCSym(d)
     let hit = (idx == nil ? nil : idx[flbl])
     if (pairp(hit) &&
-        xaBeA64LeafSigOkP(params, retTy, 0) != nil &&
+        (xaBeA64LeafSigOkP(params, retTy, 0)) != nil &&
         stringDowncase(String(xaAirFnName(hit.0))) == stringDowncase(String(xaFfiExpAlienFn(d)))) {
         let lfn = xaBeLeafUntagAir(hit.0, params, retTy)
         if lfn == nil {

@@ -3,7 +3,7 @@
 -export([xa_air_rt_w1s_gc_copy_slot/6, xa_air_rt_w1s_gc_major_sbin_pair/0, xa_air_rt_w1s_gc_major_sbin_generic/0, xa_air_rt_w1s_gc_wrap_major_fast/3, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
 %% Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
-%% into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB objects return `(to_p, scan)` for LOS promotion.
+%% into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
 xa_air_rt_w1s_gc_copy_slot(Op, Chdr, Tg, DstBase, DstOff, MajP) ->
     [
         'if',
@@ -12,58 +12,58 @@ xa_air_rt_w1s_gc_copy_slot(Op, Chdr, Tg, DstBase, DstOff, MajP) ->
             'if',
             ['!=', ['and', Chdr, 1], 0],
             [store, i64, ['i64->ptr', DstBase], DstOff, ['or', ['-', Chdr, 1], Tg]],
-            ['let' | al_cons([[ctot, i64, [shr, Chdr, 8]]], (case al_truthy(MajP) of
-                true -> [['if', ['u>=', ctot, 262144], [ret, ['ptr->i64', to_p], scan]]];
-                false -> nil
-            end ++ [
-                [store, i64, to_p, 0, Chdr],
+            [
+                'let',
+                [[ctot, i64, [shr, Chdr, 8]]],
                 [
                     'if',
-                    ['u>=', ctot, 56],
-                    [
-                        'let',
-                        [[off, i64, ['-', ctot, 32]]],
-                        [
-                            while,
-                            ['>', off, 8],
-                            [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], Op, off]],
-                            [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], Op, ['+', off, 16]]],
-                            ['set!', off, ['-', off, 32]]
-                        ],
-                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
-                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], Op, 24]]
-                    ],
-                    [
-                        'if',
-                        ['==', ctot, 24],
-                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
-                        [
-                            'if',
-                            ['==', ctot, 32],
+                    ['u>=', ctot, 40],
+                    al_cons(progn, (case al_truthy(MajP) of
+                        true ->
                             [
-                                progn,
-                                [store, i64, to_p, 8, [load, i64, Op, 8]],
-                                [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], Op, 16]]
-                            ],
-                            [
-                                'if',
-                                ['==', ctot, 40],
-                                [
-                                    progn,
-                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
-                                    [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], Op, 24]]
-                                ],
                                 [
                                     'if',
-                                    ['==', ctot, 48],
+                                    ['u>=', ctot, 262144],
                                     [
-                                        progn,
-                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
-                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], Op, 24]],
-                                        [store, i64, to_p, 40, [load, i64, Op, 40]]
-                                    ],
-                                    ['if', ['==', ctot, 16], [store, i64, to_p, 8, [load, i64, Op, 8]]]
+                                        'if',
+                                        ['!=', ['and', [shr, 2156005508, [shr, ['and', Chdr, 248], 3]], 1], 0],
+                                        [ret, ['ptr->i64', to_p], scan]
+                                    ]
                                 ]
+                            ];
+                        false -> nil
+                    end ++ [
+                        [store, i64, to_p, 0, Chdr],
+                        [
+                            'let',
+                            [[off, i64, ['-', ctot, 32]]],
+                            [
+                                while,
+                                ['>', off, 8],
+                                [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], Op, off]],
+                                [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], Op, ['+', off, 16]]],
+                                ['set!', off, ['-', off, 32]]
+                            ],
+                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
+                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], Op, 24]]
+                        ]
+                    ])),
+                    [
+                        progn,
+                        [store, i64, to_p, 0, Chdr],
+                        [
+                            'if',
+                            ['==', ctot, 24],
+                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], Op, 8]],
+                            [
+                                'if',
+                                ['==', ctot, 32],
+                                [
+                                    progn,
+                                    [store, i64, to_p, 8, [load, i64, Op, 8]],
+                                    [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], Op, 16]]
+                                ],
+                                ['if', ['==', ctot, 16], [store, i64, to_p, 8, [load, i64, Op, 8]]]
                             ]
                         ]
                     ]
@@ -71,7 +71,7 @@ xa_air_rt_w1s_gc_copy_slot(Op, Chdr, Tg, DstBase, DstOff, MajP) ->
                 [store, i64, Op, 0, ['or', ['ptr->i64', to_p], 1]],
                 [store, i64, ['i64->ptr', DstBase], DstOff, ['or', ['ptr->i64', to_p], Tg]],
                 ['set!', to_p, ['ptr+', to_p, ctot]]
-            ]))]
+            ]
         ],
         [
             'let',
@@ -109,18 +109,67 @@ xa_air_rt_w1s_gc_major_fast_slot(OvExpr, DstBase, DstOff) ->
         ]
     ].
 
-%% Pair (hdr == 6152) branch of the call-free major Cheney scanner (no sbin): zero stack spills.
+%% Pair (hdr == 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 2x-MLP across car/cdr (3 copy-slot bodies),
+%% reloading cdr from L1 after copying car, checking car/cdr aliasing, and keeping `scan` unchanged for LOS pause.
 % local
 xa_air_rt_w1s_gc_major_fast_pair() ->
     [
         progn,
-        xa_air_rt_w1s_gc_major_fast_slot([load, i64, ['i64->ptr', scan], 8], scan, 8),
-        xa_air_rt_w1s_gc_major_fast_slot([load, i64, ['i64->ptr', scan], 16], scan, 16),
+        [
+            'let',
+            [[ov0, i64, [load, i64, ['i64->ptr', scan], 8]]],
+            [
+                'if',
+                [
+                    'and',
+                    ['or', ['u<', ['-', ov0, os], tosz], ['u<', ['-', ov0, ns], tnsz]],
+                    ['u<', ['-', ['and', ov0, 7], 1], 6]
+                ],
+                [
+                    'let*',
+                    [
+                        [tg0, i64, ['and', ov0, 7]],
+                        [op0, ptr, ['i64->ptr', ['and', ov0, -8]]],
+                        [chdr0, i64, [load, i64, op0, 0]],
+                        [chdr1, i64, 0]
+                    ],
+                    [
+                        'let',
+                        [[ov1p, i64, [load, i64, ['i64->ptr', scan], 16]]],
+                        [
+                            'if',
+                            ['or', ['u<', ['-', ov1p, os], tosz], ['u<', ['-', ov1p, ns], tnsz]],
+                            [
+                                'if',
+                                ['u<', ['-', ['and', ov1p, 7], 1], 6],
+                                ['set!', chdr1, [load, i64, ['i64->ptr', ['and', ov1p, -8]], 0]]
+                            ]
+                        ]
+                    ],
+                    xa_air_rt_w1s_gc_copy_slot(op0, chdr0, tg0, scan, 8, true),
+                    [
+                        'if',
+                        ['!=', chdr1, 0],
+                        [
+                            'let*',
+                            [
+                                [ov1, i64, [load, i64, ['i64->ptr', scan], 16]],
+                                [tg1, i64, ['and', ov1, 7]],
+                                [op1, ptr, ['i64->ptr', ['and', ov1, -8]]]
+                            ],
+                            ['if', ['==', ['ptr->i64', op1], ['ptr->i64', op0]], ['set!', chdr1, [load, i64, op1, 0]]],
+                            xa_air_rt_w1s_gc_copy_slot(op1, chdr1, tg1, scan, 16, true)
+                        ]
+                    ]
+                ],
+                xa_air_rt_w1s_gc_major_fast_slot([load, i64, ['i64->ptr', scan], 16], scan, 16)
+            ]
+        ],
         ['set!', scan, ['+', scan, 24]]
     ].
 
-%% Generic (hdr != 6152) branch of the call-free major Cheney scanner (no sbin): fast-checks strings (16) and HAMT (232)
-%% and reloads totb after the inner loop so zero registers spill across the scan.
+%% Generic (hdr != 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 1-slot loop with fast paths for strings (16),
+%% HAMT nodes (232), maps (168, root at +16), vectors (104), and closures (32).
 % local
 xa_air_rt_w1s_gc_major_fast_generic() ->
     [
@@ -132,25 +181,25 @@ xa_air_rt_w1s_gc_major_fast_generic() ->
             ['==', sub, 232],
             [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, [shr, hdr, 8]]]],
             [
-                progn,
+                'if',
+                ['==', sub, 168],
+                [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, 24]]],
                 [
-                    'if',
-                    ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
-                    [progn, ['set!', scan, ['+', scan, [shr, hdr, 8]]], [continue]]
-                ],
-                [
-                    'if',
-                    ['==', sub, 104],
+                    progn,
                     [
-                        'let',
-                        [[n, i64, [load, i64, ['i64->ptr', scan], 8]]],
-                        ['set!', sb, ['+', scan, 16]],
-                        ['set!', se, ['+', ['+', scan, 16], [shl, n, 3]]]
+                        'if',
+                        ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
+                        [progn, ['set!', scan, ['+', scan, [shr, hdr, 8]]], [continue]]
                     ],
                     [
                         'if',
-                        ['==', sub, 168],
-                        [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, 24]]],
+                        ['==', sub, 104],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, ['i64->ptr', scan], 8]]],
+                            ['set!', sb, ['+', scan, 16]],
+                            ['set!', se, ['+', ['+', scan, 16], [shl, n, 3]]]
+                        ],
                         [
                             'if',
                             ['==', sub, 32],
@@ -298,7 +347,7 @@ xa_air_rt_w1s_gc_wrap_major_fast(Name, GenBr, PairBr) ->
         ]
     ].
 
-%% Builds `rt_w1s_gc_scan_major_fast` and its `rt_w1s_gc_scan_major_loop` driver (no sbin checks).
+%% Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner) and its `rt_w1s_gc_scan_major_loop` driver.
 % local
 xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_forms() ->
     [
@@ -432,18 +481,21 @@ xa_air_rt_w1s_gc_arena_routines_part_01() ->
                     'let*',
                     [
                         [ns, i64, ['tc-load', 'nursery-start']],
-                        [ne, i64, ['tc-load', 'nursery-end']],
-                        [nsz, i64, ['-', ne, ns]],
+                        [nsz, i64, ['-', ['tc-load', 'nursery-end'], ns]],
                         [adepth, i64, ['tc-load', 'arena-depth']]
                     ],
-                    ['if', ['and', ['==', adepth, 0], ['u<', ['-', slot_addr, ns], nsz]], [ret]],
                     [
-                        'let',
-                        [[obj, i64, ['-', vw, tg]]],
-                        ['if', ['u>=', ['-', obj, ns], nsz], [ret]],
+                        'if',
+                        ['==', adepth, 0],
                         [
-                            'if',
-                            ['>', adepth, 0],
+                            progn,
+                            ['if', ['u<', ['-', slot_addr, ns], nsz], [ret]],
+                            ['if', ['u>=', ['-', ['-', vw, tg], ns], nsz], [ret]]
+                        ],
+                        [
+                            'let',
+                            [[obj, i64, ['-', vw, tg]]],
+                            ['if', ['u>=', ['-', obj, ns], nsz], [ret]],
                             [
                                 'let*',
                                 [
@@ -471,30 +523,30 @@ xa_air_rt_w1s_gc_arena_routines_part_01() ->
                                         ]
                                     ]
                                 ]
-                            ]
-                        ],
-                        ['if', ['u<', ['-', slot_addr, ns], nsz], [ret]],
-                        [
-                            'let',
-                            [
-                                [cnt, i64, ['tc-load', 'remset-count']],
-                                [cap, i64, ['tc-load', 'remset-cap']],
-                                [buf, i64, ['tc-load', 'remset-buf']]
                             ],
-                            [
-                                'if',
-                                [
-                                    'and',
-                                    ['!=', buf, 0],
-                                    ['>', cnt, 0],
-                                    ['==', [loadx, i64, ['i64->ptr', buf], ['-', cnt, 1], 8, 0], slot_addr]
-                                ],
-                                [ret]
-                            ],
-                            ['if', ['or', ['==', buf, 0], ['>=', cnt, cap]], [tailcall, "rt_w1s_rem_grow_and_push", slot_addr]],
-                            [storex, i64, ['i64->ptr', buf], cnt, 8, 0, slot_addr],
-                            ['tc-store', 'remset-count', ['+', cnt, 1]]
+                            ['if', ['u<', ['-', slot_addr, ns], nsz], [ret]]
                         ]
+                    ],
+                    [
+                        'let',
+                        [
+                            [cnt, i64, ['tc-load', 'remset-count']],
+                            [cap, i64, ['tc-load', 'remset-cap']],
+                            [buf, i64, ['tc-load', 'remset-buf']]
+                        ],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', buf, 0],
+                                ['>', cnt, 0],
+                                ['==', [loadx, i64, ['i64->ptr', buf], ['-', cnt, 1], 8, 0], slot_addr]
+                            ],
+                            [ret]
+                        ],
+                        ['if', ['or', ['==', buf, 0], ['>=', cnt, cap]], [tailcall, "rt_w1s_rem_grow_and_push", slot_addr]],
+                        [storex, i64, ['i64->ptr', buf], cnt, 8, 0, slot_addr],
+                        ['tc-store', 'remset-count', ['+', cnt, 1]]
                     ]
                 ]
             ]

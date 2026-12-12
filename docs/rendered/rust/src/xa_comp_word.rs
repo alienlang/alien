@@ -3372,7 +3372,7 @@ pub fn xa_word_u64_peel_clean_insts(insts: Val, i: Val, n: Val) -> Val {
             (op == "h.catch.enter") ||
             (op == "h.catch.exit") ||
             (op == "h.case") ||
-            (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "wproof")).is_none()) ||
+            (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "wproof")).is_none())) ||
             ((xa_air_h2l_mark_inst_blkrefs(args, HashMap::new())).len() > 0)) {
             None
         } else {
@@ -3454,7 +3454,7 @@ pub fn xa_word_u64_peel_param_ok(edges: Val, j: Val, pnm: Val, valtbl: Val, bloc
         let tg = xa_air_v_op_tag(a);
         if a.is_none() {
             None
-        } else if (!(xa_word_u64_const_canon(a, valtbl, blocks, dkmap)).is_none()) {
+        } else if (!((xa_word_u64_const_canon(a, valtbl, blocks, dkmap)).is_none())) {
             xa_word_u64_peel_param_ok(tail(edges), j, pnm, valtbl, blocks, dkmap, saw_prod)
         } else if (al_eq(tg, sym("var")) && (xa_air_v_op_arg1(a) == pnm)) {
             xa_word_u64_peel_param_ok(tail(edges), j, pnm, valtbl, blocks, dkmap, saw_prod)
@@ -3898,7 +3898,7 @@ pub fn xa_word_u64_cons_kind(op: Val, args: Val, dsts: Val, attrs: Val, valtbl: 
     } else {
         let cn = xa_air_v_op_arg1(head(args)).to_string();
         let n = xa_list_len(args);
-        let has_d = (pairp(dsts) && (tail(dsts).is_none() && (!(nth(0, head(dsts))).is_none())));
+        let has_d = (pairp(dsts) && (tail(dsts).is_none() && (!((nth(0, head(dsts))).is_none()))));
         if (al_truthy(&(has_d)) &&
             al_truthy(&(xa_word_u64_rt1_p(cn))) &&
             (n == 2) &&

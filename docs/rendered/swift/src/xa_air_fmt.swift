@@ -189,7 +189,7 @@ func xaAirCheckDupParamsLoop(_ ps: Any?, _ seen: Any?) -> Any? {
         return xaAirOk(true)
     } else {
         let nm = nth(0, ps.0)
-        if xaSbHasP(nm, seen) != nil {
+        if (xaSbHasP(nm, seen)) != nil {
             return xaAirErr("air-parse: duplicate SSA value " + nm)
         } else {
             return xaAirCheckDupParamsLoop(ps.1, xaSbPut(nm, true, seen))
@@ -565,7 +565,7 @@ func xaAirParseClausesLoop(_ xs: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?
                 let o = xaAirIdentStr(nth(1, cl))
                 if (!stringp(o) || !(xaAirOrdValidP(o) != nil)) {
                     return xaAirErr("air-parse: invalid (ord ...) clause")
-                } else if xaAirAttrHasKeyP(attrs, "ord") != nil {
+                } else if (xaAirAttrHasKeyP(attrs, "ord")) != nil {
                     return xaAirErr("air-parse: duplicate (ord ...) clause")
                 } else {
                     return xaAirParseClausesLoop(xs.1, facts, src, (["ord", o], attrs))
@@ -574,7 +574,7 @@ func xaAirParseClausesLoop(_ xs: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?
                 let rv = (n == 2 ? nth(1, cl) : true)
                 if (rv != nil && !(rv == true)) {
                     return xaAirErr("air-parse: (reuse ...) expects boolean or no args")
-                } else if xaAirAttrHasKeyP(attrs, "reuse") != nil {
+                } else if (xaAirAttrHasKeyP(attrs, "reuse")) != nil {
                     return xaAirErr("air-parse: duplicate (reuse ...) clause")
                 } else {
                     return xaAirParseClausesLoop(xs.1, facts, src, (["reuse", (rv == nil ? nil : true)], attrs))
@@ -582,14 +582,14 @@ func xaAirParseClausesLoop(_ xs: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?
             } else if (hd == "cap" && n == 2) {
                 let cp = xaAirIdentStr(nth(1, cl))
                 if (!stringp(cp) || xaAirCapBit(cp) == 0) {
-                    return xaAirErr("air-parse: invalid (cap ...) clause " + (stringp(cp) ? cp : ""))
-                } else if xaAirAttrHasKeyP(attrs, "cap") != nil {
+                    return xaAirErr("air-parse: invalid (cap ...) clause " + ((stringp(cp) ? cp : "")))
+                } else if (xaAirAttrHasKeyP(attrs, "cap")) != nil {
                     return xaAirErr("air-parse: duplicate (cap ...) clause")
                 } else {
                     return xaAirParseClausesLoop(xs.1, facts, src, (["cap", cp], attrs))
                 }
             } else if (hd == "eff" && n >= 2) {
-                if xaAirAttrHasKeyP(attrs, "eff") != nil {
+                if (xaAirAttrHasKeyP(attrs, "eff")) != nil {
                     return xaAirErr("air-parse: duplicate (eff ...) clause")
                 } else {
                     let er = xaAirParseEffsLoop(cl.1, 0)
@@ -609,7 +609,7 @@ func xaAirParseClausesLoop(_ xs: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?
                     return xaAirParseClausesLoop(xs.1, facts, src, ([ak, nth(2, cl)], attrs))
                 }
             } else {
-                return xaAirErr("air-parse: invalid or unknown clause " + (stringp(hd) ? hd : ""))
+                return xaAirErr("air-parse: invalid or unknown clause " + ((stringp(hd) ? hd : "")))
             }
         }
     }
@@ -727,7 +727,7 @@ func xaAirParseKindArg0(_ a0: Any?) -> Any? {
         if xaAirGuardKindP(k) != nil {
             return xaAirOk(["imm-kind", k])
         } else {
-            return xaAirErr("air-parse: unknown kind " + (stringp(k) ? k : ""))
+            return xaAirErr("air-parse: unknown kind " + ((stringp(k) ? k : "")))
         }
     }
 }
@@ -1317,7 +1317,7 @@ func xaAirParseSwitchTerm(_ rawArgs: Any?) -> Any? {
             let r1 = rest.0
             if (xaAirGroupedSwArmsP(r1) != nil &&
                 xaListLen(rest) >= 2 &&
-                xaAirDefaultClauseP(nth(1, rest)) != nil) {
+                (xaAirDefaultClauseP(nth(1, rest))) != nil) {
                 let ar = xaAirParseSwArmsLoop(r1, nil)
                 let dr = xaAirParseBlkRef(nth(1, nth(1, rest)))
                 let cr = xaAirParseClausesLoop(rest.1.1, nil, nil, nil)
@@ -1538,7 +1538,7 @@ func xaAirRegParamsValtbl(_ params: Any?, _ blkId: Any?, _ valtbl: Any?, _ valor
         let pname = nth(0, p)
         let pty = nth(1, p)
         let pfacts = nth(2, p)
-        if xaSbHasP(pname, valtbl) != nil {
+        if (xaSbHasP(pname, valtbl)) != nil {
             return xaAirErr("air-parse: duplicate SSA value " + pname)
         } else {
             return xaAirRegParamsValtbl(
@@ -1560,7 +1560,7 @@ func xaAirRegDstsValtbl(_ dsts: Any?, _ op: Any?, _ facts: Any?, _ blkId: Any?, 
         let d = dsts.0
         let dname = nth(0, d)
         let dty = nth(1, d)
-        if xaSbHasP(dname, valtbl) != nil {
+        if (xaSbHasP(dname, valtbl)) != nil {
             return xaAirErr("air-parse: duplicate SSA value " + dname)
         } else {
             return xaAirRegDstsValtbl(
@@ -1607,7 +1607,7 @@ func xaAirParseBlocksLoop(_ bforms: Any?, _ blkId: Any?, _ blkAcc: Any?, _ valtb
         } else {
             let blk = br1.1
             let bname = xaAirBlkName(blk)
-            let nblkidx = (!(xaSbHasP(bname, blkidx) != nil) ? xaSbPut(bname, blkId, blkidx) : blkidx)
+            let nblkidx = (!((xaSbHasP(bname, blkidx)) != nil) ? xaSbPut(bname, blkId, blkidx) : blkidx)
             let stpr = xaAirRegParamsValtbl(xaAirBlkParams(blk), blkId, valtbl, valordRev, vid)
             if xaAirErrP(stpr) != nil {
                 return stpr
@@ -1722,7 +1722,7 @@ func xaAirParseFunc(_ form: Any?) -> Any? {
                     return dpr
                 } else {
                     let hasArrow = (pairp(afterP) && xaAirIdentStr(afterP.0) == "->")
-                    let rr = (hasArrow != nil ? ((pairp(afterP.1) && xaAirProperListP(nth(1, afterP)) != nil) ? xaAirParseRetsLoop(nth(1, afterP), nil) : xaAirErr("air-parse: -> must be followed by proper return type list")) : xaAirOk(nil))
+                    let rr = (hasArrow != nil ? ((pairp(afterP.1) && (xaAirProperListP(nth(1, afterP))) != nil) ? xaAirParseRetsLoop(nth(1, afterP), nil) : xaAirErr("air-parse: -> must be followed by proper return type list")) : xaAirOk(nil))
                     let body0 = (hasArrow != nil ? afterP.1.1 : afterP)
                     if xaAirErrP(rr) != nil {
                         return rr
@@ -1800,7 +1800,7 @@ func xaAirVByteVecOkLoop(_ v: Any?, _ i: Any?, _ n: Any?) -> Any? {
 
 /// Tests whether a value is a vector of valid unsigned bytes (0..255).
 func xaAirVByteVecOkP(_ v: Any?) -> Any? {
-    return (vecp(v) && xaAirVByteVecOkLoop(v, 0, Int64(v.count)) != nil)
+    return (vecp(v) && (xaAirVByteVecOkLoop(v, 0, Int64(v.count))) != nil)
 }
 
 /// Validates static (data ...) payload shapes for bytes (string/byte-list/byte-vec) and raw (plus integers).
@@ -1834,7 +1834,7 @@ func xaAirParseData(_ form: Any?) -> Any? {
             return xaAirErr("air-parse: data label and kind must be non-empty symbols or strings")
         } else if !(xaAirDataKindValidP(kind) != nil) {
             return xaAirErr("air-parse: invalid data kind " + kind)
-        } else if !(xaAirVDataPayloadOkP(kind, payload) != nil) {
+        } else if !((xaAirVDataPayloadOkP(kind, payload)) != nil) {
             return xaAirErr(xaCat4("air-parse: invalid ", kind, " data payload on ", lbl))
         } else {
             return xaAirOk([lbl, kind, payload])
@@ -1874,7 +1874,7 @@ func xaAirParseModItems(_ items: Any?, _ dataAcc: Any?, _ fnAcc: Any?, _ attrAcc
                     return xaAirParseModItems(items.1, dataAcc, (fr.1, fnAcc), attrAcc)
                 }
             } else {
-                return xaAirErr("air-parse: unknown module item " + (stringp(hd) ? hd : ""))
+                return xaAirErr("air-parse: unknown module item " + ((stringp(hd) ? hd : "")))
             }
         }
     }
@@ -2461,9 +2461,9 @@ func xaAirPrintMod(_ mod: Any?) -> Any? {
 /// `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
 func xaAirWproofFactErrs(_ fn: Any?, _ fname: Any?, _ acc: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
-    let lP = !(xaAirWproofHOpsP(blocks, 0) != nil)
+    let lP = !((xaAirWproofHOpsP(blocks, 0)) != nil)
     let e0 = xaAirWproofPsErrs(xaAirFnParams(fn), xaAirFnParams(fn), true, lP, fname, acc)
-    let e1 = (xaAirWproofNtP(xaAirFnAttrs(fn), 4096) != nil ? ("[AIR verify] " + fname + ": nt: string survives (C-N1)", e0) : e0)
+    let e1 = ((xaAirWproofNtP(xaAirFnAttrs(fn), 4096)) != nil ? ("[AIR verify] " + fname + ": nt: string survives (C-N1)", e0) : e0)
     return xaAirWproofBlkErrs(blocks, 0, lP, fname, e1)
 }
 
@@ -2471,7 +2471,7 @@ func xaAirWproofFactErrs(_ fn: Any?, _ fname: Any?, _ acc: Any?) -> Any? {
 func xaAirWproofHOpsP(_ blocks: Any?, _ b: Any?) -> Any? {
     if b >= Int64(blocks.count) {
         return nil
-    } else if xaAirWproofHInstsP(xaAirBlkInsts(blocks[b]), 0) != nil {
+    } else if (xaAirWproofHInstsP(xaAirBlkInsts(blocks[b]), 0)) != nil {
         return true
     } else {
         return xaAirWproofHOpsP(blocks, b + 1)
@@ -2484,7 +2484,7 @@ func xaAirWproofHInstsP(_ insts: Any?, _ i: Any?) -> Any? {
         return nil
     } else if ({
         let o = String(xaAirInstOp(insts[i]))
-        return (stringEqAt(o, 0, "h.") != nil && !(o == "h.const") && !(o == "h.refine"))
+        return ((stringEqAt(o, 0, "h.")) != nil && !(o == "h.const") && !(o == "h.refine"))
     }()) != nil {
         return true
     } else {
@@ -2534,7 +2534,7 @@ func xaAirWproofFsErrs(_ fs: Any?, _ all: Any?, _ okPlace: Any?, _ lP: Any?, _ f
         let f = fs.0
         let h = (pairp(f) ? String(f.0) : "")
         let e = ({
-            if xaAirWproofNtP(f, 256) != nil {
+            if (xaAirWproofNtP(f, 256)) != nil {
                 return "nt: string survives (C-N1)"
             } else if h == "cert" {
                 return "internal (cert ...) fact (C-F2)"
@@ -2544,9 +2544,9 @@ func xaAirWproofFsErrs(_ fs: Any?, _ all: Any?, _ okPlace: Any?, _ lP: Any?, _ f
                 return "len-lin / shape claim survives into AIR-L (C-F2)"
             } else if !(okPlace != nil) {
                 return "len-lin / shape claim off an entry or body_0 parameter (C-F1)"
-            } else if (h == "shape" && !(stringEqAt(String(nth(1, f)), 0, "__struct_") != nil)) {
+            } else if (h == "shape" && !((stringEqAt(String(nth(1, f)), 0, "__struct_")) != nil)) {
                 return "shape names no struct symbol (C-F3)"
-            } else if (h == "len-lin" && !(xaAirWproofPeersInP(f.1.1, all) != nil)) {
+            } else if (h == "len-lin" && !((xaAirWproofPeersInP(f.1.1, all)) != nil)) {
                 return "len-lin peer is no parameter of the same list (C-F1)"
             } else {
                 return nil
@@ -2567,7 +2567,7 @@ func xaAirWproofFsErrs(_ fs: Any?, _ all: Any?, _ okPlace: Any?, _ lP: Any?, _ f
 func xaAirWproofPeersInP(_ ts: Any?, _ ps: Any?) -> Any? {
     if ts == nil {
         return true
-    } else if (pairp(ts.0) && xaAirWproofParamNamedP(ps, String(nth(1, ts.0))) != nil) {
+    } else if (pairp(ts.0) && (xaAirWproofParamNamedP(ps, String(nth(1, ts.0)))) != nil) {
         return xaAirWproofPeersInP(ts.1, ps)
     } else {
         return nil
@@ -2594,11 +2594,11 @@ func xaAirWproofInstErrs(_ insts: Any?, _ i: Any?, _ fname: Any?, _ acc: Any?) -
         let e = ({
             if xaAirWproofFactsClaimP(xaAirInstFacts(x)) != nil {
                 return "claim or (cert ...) fact on an instruction (C-F1/C-F2)"
-            } else if (xaAirWproofNtP(xaAirInstFacts(x), 256) != nil ||
-                xaAirWproofNtP(xaAirInstAttrs(x), 256) != nil ||
+            } else if ((xaAirWproofNtP(xaAirInstFacts(x), 256)) != nil ||
+                (xaAirWproofNtP(xaAirInstAttrs(x), 256)) != nil ||
                 (String(xaAirInstOp(x)) == "h.const" &&
                     xaAirVOpTag(xaAirInstArgs(x).0) == "imm-type" &&
-                    xaAirWproofNtP(xaAirInstArgs(x), 64) != nil)) {
+                    (xaAirWproofNtP(xaAirInstArgs(x), 64)) != nil)) {
                 return "nt: string survives (C-N1)"
             } else {
                 return nil
@@ -2625,7 +2625,7 @@ func xaAirWproofNtLoop(_ stk: Any?, _ k: Any?) -> Any? {
     } else if pairp(stk.0) {
         return xaAirWproofNtLoop((stk.0.0, (stk.0.1, stk.1)), k - 1)
     } else if ((stringp(stk.0) || (symbolp(stk.0) && stk.0 != nil)) &&
-        stringEqAt(String(stk.0), 0, "nt:") != nil) {
+        (stringEqAt(String(stk.0), 0, "nt:")) != nil) {
         return true
     } else {
         return xaAirWproofNtLoop(stk.1, k - 1)
@@ -2637,8 +2637,8 @@ func xaAirWproofNtLoop(_ stk: Any?, _ k: Any?) -> Any? {
 func xaAirWproofPeerDrop(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     if !(vecp(blocks) &&
-        (xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn)) != nil ||
-            xaAirWproofPdBlksP(blocks, 0, xaAirFnValtbl(fn)) != nil)) {
+        ((xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn))) != nil ||
+            (xaAirWproofPdBlksP(blocks, 0, xaAirFnValtbl(fn))) != nil)) {
         return fn
     } else {
         return xaAirMkFn(
@@ -2669,7 +2669,7 @@ func xaAirWproofPdFactP(_ f: Any?, _ vt: Any?) -> Any? {
 func xaAirWproofPdPsP(_ ps: Any?, _ vt: Any?) -> Any? {
     if ps == nil {
         return nil
-    } else if xaAirWproofPdFsP(xaAirVParamFacts(ps.0), vt) != nil {
+    } else if (xaAirWproofPdFsP(xaAirVParamFacts(ps.0), vt)) != nil {
         return true
     } else {
         return xaAirWproofPdPsP(ps.1, vt)
@@ -2680,7 +2680,7 @@ func xaAirWproofPdPsP(_ ps: Any?, _ vt: Any?) -> Any? {
 func xaAirWproofPdFsP(_ fs: Any?, _ vt: Any?) -> Any? {
     if fs == nil {
         return nil
-    } else if xaAirWproofPdFactP(fs.0, vt) != nil {
+    } else if (xaAirWproofPdFactP(fs.0, vt)) != nil {
         return true
     } else {
         return xaAirWproofPdFsP(fs.1, vt)
@@ -2691,7 +2691,7 @@ func xaAirWproofPdFsP(_ fs: Any?, _ vt: Any?) -> Any? {
 func xaAirWproofPdBlksP(_ blocks: Any?, _ b: Any?, _ vt: Any?) -> Any? {
     if b >= Int64(blocks.count) {
         return nil
-    } else if xaAirWproofPdPsP(xaAirBlkParams(blocks[b]), vt) != nil {
+    } else if (xaAirWproofPdPsP(xaAirBlkParams(blocks[b]), vt)) != nil {
         return true
     } else {
         return xaAirWproofPdBlksP(blocks, b + 1, vt)
@@ -2717,7 +2717,7 @@ func xaAirWproofPdPs(_ ps: Any?, _ vt: Any?, _ acc: Any?) -> Any? {
 func xaAirWproofPdFs(_ fs: Any?, _ vt: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
-    } else if xaAirWproofPdFactP(fs.0, vt) != nil {
+    } else if (xaAirWproofPdFactP(fs.0, vt)) != nil {
         return xaAirWproofPdFs(fs.1, vt, acc)
     } else {
         return xaAirWproofPdFs(fs.1, vt, (fs.0, acc))
@@ -2735,7 +2735,7 @@ func xaAirWproofPdBlks(_ blocks: Any?, _ b: Any?, _ vt: Any?, _ acc: Any?) -> An
             b + 1,
             vt,
             (({
-                if xaAirWproofPdPsP(xaAirBlkParams(blk), vt) != nil {
+                if (xaAirWproofPdPsP(xaAirBlkParams(blk), vt)) != nil {
                     return xaAirMkBlk(
                         xaAirBlkId(blk),
                         xaAirBlkName(blk),
@@ -2858,7 +2858,7 @@ func xaAirWproofFmtOps(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return xaJoinRev(acc)
     } else {
-        return xaAirWproofFmtOps(xs.1, (" " + (stringp(xs.0) ? xaAirSymRepr(xs.0) : "_"), acc))
+        return xaAirWproofFmtOps(xs.1, (" " + ((stringp(xs.0) ? xaAirSymRepr(xs.0) : "_")), acc))
     }
 }
 
@@ -2929,7 +2929,7 @@ func xaAirWproofStSites(_ blocks: Any?, _ b: Any?, _ wits: Any?, _ acc: Any?) ->
     } else {
         let blk = blocks[b]
         let term = xaAirBlkTerm(blk)
-        let a1 = ((term != nil && xaAirWproofStCallP(String(xaAirTermOp(term)), xaAirTermArgs(term)) != nil) ? acc.merging([xaAirWproofSiteKey(b, -1): [xaAirVCalleeName(xaAirTermArgs(term)), wits]]) { _, new in new } : acc)
+        let a1 = ((term != nil && (xaAirWproofStCallP(String(xaAirTermOp(term)), xaAirTermArgs(term))) != nil) ? acc.merging([xaAirWproofSiteKey(b, -1): [xaAirVCalleeName(xaAirTermArgs(term)), wits]]) { _, new in new } : acc)
         return xaAirWproofStSites(blocks, b + 1, wits, xaAirWproofStIsites(xaAirBlkInsts(blk), 0, b, wits, a1))
     }
 }
@@ -2945,7 +2945,7 @@ func xaAirWproofStIsites(_ insts: Any?, _ i: Any?, _ b: Any?, _ wits: Any?, _ ac
             i + 1,
             b,
             wits,
-            (xaAirWproofStCallP(String(xaAirInstOp(x)), xaAirInstArgs(x)) != nil ? acc.merging([xaAirWproofSiteKey(b, i): [xaAirVCalleeName(xaAirInstArgs(x)), wits]]) { _, new in new } : acc)
+            ((xaAirWproofStCallP(String(xaAirInstOp(x)), xaAirInstArgs(x))) != nil ? acc.merging([xaAirWproofSiteKey(b, i): [xaAirVCalleeName(xaAirInstArgs(x)), wits]]) { _, new in new } : acc)
         )
     }
 }
@@ -3216,7 +3216,7 @@ func xaAirWproofIpaStP() -> Any? {
     let plFs = (pairp(plFns) ? xaAirVParamFacts(xaAirFnParams(plFns.0).0) : nil)
     let svOk = (pairp(svFns) &&
         pairp(cddr(svFns)) &&
-        !(xaAirVHasAttrP(xaAirFnAttrs(nth(2, svFns)), "sv-nomv") != nil))
+        !((xaAirVHasAttrP(xaAirFnAttrs(nth(2, svFns)), "sv-nomv")) != nil))
     let kdTup = (pairp(kdSr) ? kdSr.1["f"] : nil)
     let kdOk = (pairp(kdTup) && pairp(kdTup.0) && kdTup.0.0 <= -40)
     return (pairp(lrR) &&
@@ -3268,8 +3268,8 @@ func xaAirVCheckIdxTail(_ rem: Any?, _ hasValP: Any?, _ valtbl: Any?, _ fnName: 
     let hasOff = nrem >= ((hasValP != nil ? 5 : 4))
     let sty = (hasSc != nil ? xaAirVOpType(nth(2, rem), valtbl) : nil)
     let oty = (hasOff != nil ? xaAirVOpType(nth(3, rem), valtbl) : nil)
-    let e1 = ((!(hasSc != nil) || (sty != nil && xaAirVTypeIsP(sty, "i64") != nil)) ? errs : xaAirVPushErr(errs, fnName, blkName, src, opstr + " scale must be i64"))
-    if (!(hasOff != nil) || (oty != nil && xaAirVTypeIsP(oty, "i64") != nil)) {
+    let e1 = ((!(hasSc != nil) || (sty != nil && (xaAirVTypeIsP(sty, "i64")) != nil)) ? errs : xaAirVPushErr(errs, fnName, blkName, src, opstr + " scale must be i64"))
+    if (!(hasOff != nil) || (oty != nil && (xaAirVTypeIsP(oty, "i64")) != nil)) {
         return e1
     } else {
         return xaAirVPushErr(e1, fnName, blkName, src, opstr + " offset must be i64")
@@ -3292,10 +3292,10 @@ func xaAirVCheckFcmp(_ args: Any?, _ ndsts: Any?, _ d0ty: Any?, _ valtbl: Any?, 
     let a0ty = (pairp(rem) ? xaAirVOpType(nth(0, rem), valtbl) : nil)
     let a1ty = ((pairp(rem) && pairp(rem.1)) ? xaAirVOpType(nth(1, rem), valtbl) : nil)
     let e0 = ((!(hasP != nil) || xaAirVFcmpPredOkP(xaAirVOpArg1(args.0))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp unknown predicate"))
-    let e1 = ((ndsts == 1 && xaAirVTypeIsP(d0ty, "b1") != nil) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "l.fcmp must produce 1 b1 dst"))
+    let e1 = ((ndsts == 1 && (xaAirVTypeIsP(d0ty, "b1")) != nil) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "l.fcmp must produce 1 b1 dst"))
     if (xaAirVFloatTypeP(a0ty) != nil &&
         xaAirVFloatTypeP(a1ty) != nil &&
-        xaAirTypeEqP(a0ty, a1ty) != nil) {
+        (xaAirTypeEqP(a0ty, a1ty)) != nil) {
         return e1
     } else {
         return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands")
