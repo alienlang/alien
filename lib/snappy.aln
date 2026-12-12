@@ -30,21 +30,31 @@
             (values (fx+ p 1) (fx+ 4 (fxand (fxshr tag 2) 7)) (fx+ d (fxshl (fxand tag 224) 3)))
             (values (fx+ p width) (fx+ 1 (fxshr tag 2)) d))))))
 
+  ;; Purely parses a 1-4 byte literal extension or 5-byte copy tag, returning (values kind next-p arg1 arg2):
+  ;; kind -1 = invalid, 0 = literal s[arg1..arg1+arg2), 1 = backref (dist=arg1, len=arg2).
+  (def- parse-slow-tag ((s str) (p i64) (end i64) (o i64) (n i64) (tag i64)) -> (values i64 i64 i64 i64)
+    (if (fx= (fxand tag 3) 0)
+      (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+        (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) (values -1 0 0 0)
+          (values 0 (fx+ at k) at k)))
+      (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
+        (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) (values -1 0 0 0)
+          (values 1 next d k)))))
+
   ;; Compact interior decoder: one u32 load fetches tag plus offset or 1..2 inline literal bytes while keeping
-  ;; the loop frame small and spill-free; longer literals use bulk strbuf-push-slice!.
+  ;; the loop frame small and spill-free; strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call.
   (def- replay ((s str) (p i64) (end i64) (lim4 i64) (out !strbuf) (o i64) (n i64)) -> !strbuf
     (if (fx> p lim4) (replay-tail s p end out o n)
       (let* ((w (bytes-u32-at s p)) (tag (fxand w 255)) (kind (fxand tag 3)))
         (cond
-          ((fx= kind 0)
-           (if (fx>= tag 240) (slow-tag s p end lim4 out o n tag)
-             (let ((at (fx+ p 1)) (k (fx+ (fxshr tag 2) 1)))
-               (if (or (fx> k (fx- end at)) (fx> k (fx- n o))) (strbuf-new 0)
-                 (let (((o2 !strbuf)
-                        (cond ((fx= k 1) (strbuf-push-byte! out (fxand (fxshr w 8) 255)))
-                              ((fx= k 2) (strbuf-push-u16! out (fxand (fxshr w 8) 65535)))
-                              (t (strbuf-push-slice! out s at (fx+ at k))))))
-                   (replay s (fx+ at k) end lim4 o2 (fx+ o k) n))))))
+          ((and (fx= kind 0) (fx< tag 240))
+           (let ((at (fx+ p 1)) (k (fx+ (fxshr tag 2) 1)))
+             (if (or (fx> k (fx- end at)) (fx> k (fx- n o))) (strbuf-new 0)
+               (let (((o2 !strbuf)
+                      (cond ((fx= k 1) (strbuf-push-byte! out (fxand (fxshr w 8) 255)))
+                            ((fx= k 2) (strbuf-push-u16! out (fxand (fxshr w 8) 65535)))
+                            (t (strbuf-push-slice! out s at (fx+ at k))))))
+                 (replay s (fx+ at k) end lim4 o2 (fx+ o k) n)))))
           ((fx= kind 1)
            (let ((k (fx+ 4 (fxand (fxshr tag 2) 7)))
                  (d (fxor (fxshl (fxand tag 224) 3) (fxand (fxshr w 8) 255))))
@@ -54,9 +64,14 @@
            (let ((k (fx+ 1 (fxshr tag 2))) (d (fxand (fxshr w 8) 65535)))
              (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
                (replay s (fx+ p 3) end lim4 (strbuf-push-backref! out d k) (fx+ o k) n))))
-          (t (slow-tag s p end lim4 out o n tag))))))
+          (t
+           (bind ((sk i64) (np i64) (a1 i64) (a2 i64)) (parse-slow-tag s p end o n tag)
+             (cond
+               ((fx< sk 0) (strbuf-new 0))
+               ((fx= sk 0) (replay s np end lim4 (strbuf-push-slice! out s a1 np) (fx+ o a2) n))
+               (t (replay s np end lim4 (strbuf-push-backref! out a1 a2) (fx+ o a2) n)))))))))
 
-  ;; Tail decoder for the final 0..3 input bytes, preserving exact bounds checks.
+  ;; Tail decoder for the final 0..3 input bytes, preserving exact bounds checks and O(1) Wasm32 stack.
   (def- replay-tail ((s str) (p i64) (end i64) (out !strbuf) (o i64) (n i64)) -> !strbuf
     (if (fx= p end) (if (fx= o n) out (strbuf-new 0))
       (let* ((tag (byte s p)) (kind (fxand tag 3)))
@@ -75,17 +90,12 @@
              (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u16-at s (fx+ p 1))))
                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
                  (replay-tail s (fx+ p 3) end (strbuf-push-backref! out d k) (fx+ o k) n)))))
-          (t (slow-tag s p end (fx- end 4) out o n tag))))))
-
-  ;; Literals with a 1-4 byte length extension and 5-byte copies, with the same checks as replay, which it resumes.
-  (def- slow-tag ((s str) (p i64) (end i64) (lim4 i64) (out !strbuf) (o i64) (n i64) (tag i64)) -> !strbuf
-    (if (fx= (fxand tag 3) 0)
-      (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
-        (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) (strbuf-new 0)
-          (replay s (fx+ at k) end lim4 (strbuf-push-slice! out s at (fx+ at k)) (fx+ o k) n)))
-      (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
-        (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
-          (replay s next end lim4 (strbuf-push-backref! out d k) (fx+ o k) n)))))
+          (t
+           (bind ((sk i64) (np i64) (a1 i64) (a2 i64)) (parse-slow-tag s p end o n tag)
+             (cond
+               ((fx< sk 0) (strbuf-new 0))
+               ((fx= sk 0) (replay-tail s np end (strbuf-push-slice! out s a1 np) (fx+ o a2) n))
+               (t (replay-tail s np end (strbuf-push-backref! out a1 a2) (fx+ o a2) n)))))))))
 
   ;; Re-walks a block that replay rejected to name the first violation. Returns the tag count, or a negative code:
   ;; -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
@@ -172,14 +182,16 @@
   (defmacro hash4-word (word)
     `(fxand (fxshr (fx* ,word 506832829) 19) 8191))
 
-  ;; Emits pending literals [lit, p) and the confirmed match at (cand, p), then resumes scan.
-  ;; Keeping this out of the 4-way probe loop prevents code bloat and stack spills in scan.
-  (def- emit-match ((s str) (lit i64) (p i64) (cand i64) (end i64) (table !i32-vec) (b !strbuf)) -> !strbuf
-    (let* ((p4 (fx+ p 4)) (c4 (fx+ cand 4))
-           (next (if (and (fx< p4 end) (fx= (byte s c4) (byte s p4)))
-                   (match-end s (fx+ c4 1) (fx+ p4 1) end)
-                   p4))
-           (k (fx- next p)) (off (fx- p cand)) (ln (fx- p lit))
+  ;; Computes match end position for a confirmed 4-byte match at (cand, p).
+  (def- match-next ((s str) (p i64) (cand i64) (end i64)) -> i64
+    (let ((p4 (fx+ p 4)) (c4 (fx+ cand 4)))
+      (if (and (fx< p4 end) (fx= (byte s c4) (byte s p4)))
+        (match-end s (fx+ c4 1) (fx+ p4 1) end)
+        p4)))
+
+  ;; Writes pending literals [lit, p) and the confirmed match (off, next - p) into b without tail-calling scan.
+  (def- write-match ((s str) (lit i64) (p i64) (next i64) (off i64) (b !strbuf)) -> !strbuf
+    (let* ((k (fx- next p)) (ln (fx- p lit))
            ((b1 !strbuf)
             (cond ((fx= ln 0) b)
                   ((fx= ln 1) (strbuf-push-u16! b (fxshl (byte s lit) 8)))
@@ -187,18 +199,22 @@
                   ((fx= ln 3) (strbuf-push-u32! b (fxor 8 (fxor (fxshl (bytes-u16-at s lit) 8)
                                                                 (fxshl (byte s (fx+ lit 2)) 24)))))
                   ((fx= ln 4) (strbuf-push-u32! (strbuf-push-byte! b 12) (bytes-u32-at s lit)))
-                  (t (emit-literal s lit p b))))
-           ((b2 !strbuf)
-            (cond ((and (fx<= k 11) (fx< off 2048))
-                   (strbuf-push-u16! b1 (fxor (fxor 1 (fxor (fxshl (fx- k 4) 2) (fxshl (fxshr off 8) 5)))
-                                              (fxshl (fxand off 255) 8))))
-                  ((fx<= k 64)
-                   (strbuf-push-u16! (strbuf-push-byte! b1 (fxor 2 (fxshl (fx- k 1) 2))) off))
-                  (t (emit-copy-long off k b1)))))
-      (scan s next next end table b2)))
+                  (t (emit-literal s lit p b)))))
+      (cond ((and (fx<= k 11) (fx< off 2048))
+             (strbuf-push-u16! b1 (fxor (fxor 1 (fxor (fxshl (fx- k 4) 2) (fxshl (fxshr off 8) 5)))
+                                        (fxshl (fxand off 255) 8))))
+            ((fx<= k 64)
+             (strbuf-push-u16! (strbuf-push-byte! b1 (fxor 2 (fxshl (fx- k 1) 2))) off))
+            (t (emit-copy-long off k b1)))))
+
+  ;; Emits a confirmed match out-of-line and loops back into scan via direct self-tail-recursion (O(1) Wasm32 stack).
+  (defmacro scan-emit (s lit p cand end table b)
+    `(let* ((nx# (match-next ,s ,p ,cand ,end))
+            ((b2# !strbuf) (write-match ,s ,lit ,p nx# (fx- ,p ,cand) ,b)))
+       (scan ,s nx# nx# ,end ,table b2#)))
 
   ;; Greedy matcher with 4-way unrolled miss probing: empty table slots hold -65536 so (p - c < 65536) checks both
-  ;; validity and window range in one branch; caps skip stride at 32 bytes so compressible runs recover immediately.
+  ;; validity and window range in one branch; strictly self-tail-recursive for O(1) stack on Wasm32 --wasm-no-tail-call.
   (def- scan ((s str) (p i64) (lit i64) (end i64) (table !i32-vec) (b !strbuf)) -> !strbuf
     (let* ((s0 (fx+ 1 (fxshr (fx- p lit) 5)))
            (step (if (fx> s0 32) 32 s0)))
@@ -208,37 +224,37 @@
                 (w0 (fxand w56 4294967295)) (h0 (hash4-word w0)) (c0 (i32-vec-ref table h0))
                 ((t1 !i32-vec) (i32-vec-set table h0 p)))
            (if (and (fx< (fx- p c0) 65536) (fx= (bytes-u32-at s c0) w0))
-             (emit-match s lit p c0 end t1 b)
+             (scan-emit s lit p c0 end t1 b)
              (let* ((p1 (fx+ p 1)) (w1 (fxand (fxshr w56 8) 4294967295)) (h1 (hash4-word w1)) (c1 (i32-vec-ref t1 h1))
                     ((t2 !i32-vec) (i32-vec-set t1 h1 p1)))
                (if (and (fx< (fx- p1 c1) 65536) (fx= (bytes-u32-at s c1) w1))
-                 (emit-match s lit p1 c1 end t2 b)
+                 (scan-emit s lit p1 c1 end t2 b)
                  (let* ((p2 (fx+ p 2)) (w2 (fxand (fxshr w56 16) 4294967295)) (h2 (hash4-word w2)) (c2 (i32-vec-ref t2 h2))
                         ((t3 !i32-vec) (i32-vec-set t2 h2 p2)))
                    (if (and (fx< (fx- p2 c2) 65536) (fx= (bytes-u32-at s c2) w2))
-                     (emit-match s lit p2 c2 end t3 b)
+                     (scan-emit s lit p2 c2 end t3 b)
                      (let* ((p3 (fx+ p 3)) (w3 (fxshr w56 24)) (h3 (hash4-word w3)) (c3 (i32-vec-ref t3 h3))
                             ((t4 !i32-vec) (i32-vec-set t3 h3 p3)))
                        (if (and (fx< (fx- p3 c3) 65536) (fx= (bytes-u32-at s c3) w3))
-                         (emit-match s lit p3 c3 end t4 b)
+                         (scan-emit s lit p3 c3 end t4 b)
                          (scan s (fx+ p 4) lit end t4 b))))))))))
         ((fx<= (fx+ p (fx+ (fx* step 3) 4)) end)
          (let* ((w0 (bytes-u32-at s p)) (h0 (hash4-word w0)) (c0 (i32-vec-ref table h0))
                 ((t1 !i32-vec) (i32-vec-set table h0 p)))
            (if (and (fx< (fx- p c0) 65536) (fx= (bytes-u32-at s c0) w0))
-             (emit-match s lit p c0 end t1 b)
+             (scan-emit s lit p c0 end t1 b)
              (let* ((p1 (fx+ p step)) (w1 (bytes-u32-at s p1)) (h1 (hash4-word w1)) (c1 (i32-vec-ref t1 h1))
                     ((t2 !i32-vec) (i32-vec-set t1 h1 p1)))
                (if (and (fx< (fx- p1 c1) 65536) (fx= (bytes-u32-at s c1) w1))
-                 (emit-match s lit p1 c1 end t2 b)
+                 (scan-emit s lit p1 c1 end t2 b)
                  (let* ((p2 (fx+ p1 step)) (w2 (bytes-u32-at s p2)) (h2 (hash4-word w2)) (c2 (i32-vec-ref t2 h2))
                         ((t3 !i32-vec) (i32-vec-set t2 h2 p2)))
                    (if (and (fx< (fx- p2 c2) 65536) (fx= (bytes-u32-at s c2) w2))
-                     (emit-match s lit p2 c2 end t3 b)
+                     (scan-emit s lit p2 c2 end t3 b)
                      (let* ((p3 (fx+ p2 step)) (w3 (bytes-u32-at s p3)) (h3 (hash4-word w3)) (c3 (i32-vec-ref t3 h3))
                             ((t4 !i32-vec) (i32-vec-set t3 h3 p3)))
                        (if (and (fx< (fx- p3 c3) 65536) (fx= (bytes-u32-at s c3) w3))
-                         (emit-match s lit p3 c3 end t4 b)
+                         (scan-emit s lit p3 c3 end t4 b)
                          (scan s (fx+ p3 step) lit end t4 b))))))))))
         (t (scan-tail s p lit end table b)))))
 
