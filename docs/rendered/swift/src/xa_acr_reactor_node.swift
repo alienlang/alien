@@ -439,9 +439,9 @@ private func xaAcrReactorNodeDialRoutines() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
             ["call-void", "rt_acr_reactor_del_fd", "fd", 0],
-            ["sys-void", "shutdown", "fd", 2]
+            ["sys-void", "shutdown", "fd", 2],
+            ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1]
         ]
     ]
 }
@@ -1532,8 +1532,8 @@ private func xaAcrReactorNodeWatchRoutines() -> Any? {
                                     ],
                                     [
                                         "progn",
-                                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
-                                        ["call-void", "rt_acr_reactor_del_fd", "my_fd", 0]
+                                        ["call-void", "rt_acr_reactor_del_fd", "my_fd", 0],
+                                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1]
                                     ]
                                 ],
                                 ["call-void", "rt_spin_unlock", ["+", "peer", 16]]
@@ -2588,12 +2588,6 @@ private func xaAcrReactorNodeConnectPthreadForms() -> Any? {
                             ["old_gen", "i64", ["load-acq", "i64", ["i64->ptr", "peer"], 32]],
                             ["new_gen", "i64", ["+", "old_gen", 1]]
                         ],
-                        ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
-                        ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
-                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                         [
                             "if",
                             [">=", "old_fd", 0],
@@ -2603,60 +2597,45 @@ private func xaAcrReactorNodeConnectPthreadForms() -> Any? {
                                 ["sys-void", "shutdown", "old_fd", 2]
                             ]
                         ],
-                        ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
-                        ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
+                        ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
+                        ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
+                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                         [
-                            "if",
+                            "let",
                             [
-                                "<",
                                 [
-                                    "call",
-                                    "rt_pal_thread_spawn_tc",
-                                    ["sym-addr", "rt_acr_peer_watch_loop"],
-                                    "ctx",
-                                    "tc",
-                                    "tid_out"
-                                ],
-                                0
+                                    "sres",
+                                    "i64",
+                                    [
+                                        "call",
+                                        "rt_pal_thread_spawn_tc",
+                                        ["sym-addr", "rt_acr_peer_watch_loop"],
+                                        "ctx",
+                                        "tc",
+                                        "tid_out"
+                                    ]
+                                ]
                             ],
                             [
-                                "progn",
+                                "if",
+                                ["<", "sres", 0],
                                 [
-                                    "let",
-                                    [["now2", "i64", ["call", "rt_acr_now_ns"]]],
-                                    [
-                                        "if",
-                                        [
-                                            "and",
-                                            [">=", "now2", 0],
-                                            ["==", ["call", "rt_acr_node_lock_peer", "peer", ["+", "now2", 2000000000]], 0]
-                                        ],
-                                        [
-                                            "progn",
-                                            [
-                                                "if",
-                                                [
-                                                    "and",
-                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 8], "fd"],
-                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 32], "new_gen"]
-                                                ],
-                                                [
-                                                    "progn",
-                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
-                                                    ["call-void", "rt_acr_reactor_del_fd", "fd", 0]
-                                                ]
-                                            ],
-                                            ["call-void", "rt_spin_unlock", ["+", "peer", 16]]
-                                        ]
-                                    ]
-                                ],
-                                ["call-void", "rt_acr_conn_release", "ctx"],
-                                ["sys-void", "munmap", "tc", 131072],
-                                ["sys-void", "close", "fd"],
-                                ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "new_gen"],
-                                ["call-void", "rt_fatal_str", ["data", "acr_d_node_msg_clone_err"]],
-                                ["ret", [nil]]
-                            ]
+                                    "progn",
+                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
+                                    ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                                    ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
+                                    ["call-void", "rt_acr_conn_release", "ctx"],
+                                    ["sys-void", "munmap", "tc", 131072],
+                                    ["sys-void", "close", "fd"],
+                                    ["call-void", "rt_fatal_str", ["data", "acr_d_node_msg_clone_err"]],
+                                    ["ret", [nil]]
+                                ]
+                            ],
+                            ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                            ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]]
                         ]
                     ],
                     ["ret", ["true"]]
@@ -2724,12 +2703,6 @@ private func xaAcrReactorNodeConnectPthreadForms() -> Any? {
                             ["old_gen", "i64", ["load-acq", "i64", ["i64->ptr", "peer"], 32]],
                             ["new_gen", "i64", ["+", "old_gen", 1]]
                         ],
-                        ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
-                        ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
-                        ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
-                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                         [
                             "if",
                             [">=", "old_fd", 0],
@@ -2739,60 +2712,45 @@ private func xaAcrReactorNodeConnectPthreadForms() -> Any? {
                                 ["sys-void", "shutdown", "old_fd", 2]
                             ]
                         ],
-                        ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
-                        ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
+                        ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
+                        ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
+                        ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
+                        ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                         [
-                            "if",
+                            "let",
                             [
-                                "<",
                                 [
-                                    "call",
-                                    "rt_pal_thread_spawn_tc",
-                                    ["sym-addr", "rt_acr_peer_watch_loop"],
-                                    "ctx",
-                                    "tc",
-                                    "tid_out"
-                                ],
-                                0
+                                    "sres",
+                                    "i64",
+                                    [
+                                        "call",
+                                        "rt_pal_thread_spawn_tc",
+                                        ["sym-addr", "rt_acr_peer_watch_loop"],
+                                        "ctx",
+                                        "tc",
+                                        "tid_out"
+                                    ]
+                                ]
                             ],
                             [
-                                "progn",
+                                "if",
+                                ["<", "sres", 0],
                                 [
-                                    "let",
-                                    [["now2", "i64", ["call", "rt_acr_now_ns"]]],
-                                    [
-                                        "if",
-                                        [
-                                            "and",
-                                            [">=", "now2", 0],
-                                            ["==", ["call", "rt_acr_node_lock_peer", "peer", ["+", "now2", 2000000000]], 0]
-                                        ],
-                                        [
-                                            "progn",
-                                            [
-                                                "if",
-                                                [
-                                                    "and",
-                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 8], "fd"],
-                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 32], "new_gen"]
-                                                ],
-                                                [
-                                                    "progn",
-                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
-                                                    ["call-void", "rt_acr_reactor_del_fd", "fd", 0]
-                                                ]
-                                            ],
-                                            ["call-void", "rt_spin_unlock", ["+", "peer", 16]]
-                                        ]
-                                    ]
-                                ],
-                                ["call-void", "rt_acr_conn_release", "ctx"],
-                                ["sys-void", "munmap", "tc", 131072],
-                                ["sys-void", "close", "fd"],
-                                ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "new_gen"],
-                                ["call-void", "rt_fatal_str", ["data", "acr_d_node_msg_clone_err"]],
-                                ["ret", [nil]]
-                            ]
+                                    "progn",
+                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
+                                    ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                                    ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
+                                    ["call-void", "rt_acr_conn_release", "ctx"],
+                                    ["sys-void", "munmap", "tc", 131072],
+                                    ["sys-void", "close", "fd"],
+                                    ["call-void", "rt_fatal_str", ["data", "acr_d_node_msg_clone_err"]],
+                                    ["ret", [nil]]
+                                ]
+                            ],
+                            ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                            ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]]
                         ]
                     ],
                     ["ret", ["true"]]
@@ -2874,6 +2832,7 @@ private func xaAcrReactorNodeConnectRoutines() -> Any? {
                             [
                                 "let",
                                 [["hrc", "i64", ["call", "rt_acr_node_dial", "fd", "ip", "pi"]]],
+                                ["call-void", "rt_acr_reactor_del_fd", "fd", 0],
                                 [
                                     "if",
                                     ["!=", "hrc", 1],
@@ -2972,12 +2931,6 @@ private func xaAcrReactorNodeConnectRoutines() -> Any? {
                                                         ["old_gen", "i64", ["load-acq", "i64", ["i64->ptr", "peer"], 32]],
                                                         ["new_gen", "i64", ["+", "old_gen", 1]]
                                                     ],
-                                                    ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
-                                                    ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
-                                                    ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
-                                                    ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
-                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
-                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                                                     [
                                                         "if",
                                                         [">=", "old_fd", 0],
@@ -2987,8 +2940,12 @@ private func xaAcrReactorNodeConnectRoutines() -> Any? {
                                                             ["sys-void", "shutdown", "old_fd", 2]
                                                         ]
                                                     ],
-                                                    ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
-                                                    ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
+                                                    ["store", "i64", ["i64->ptr", "ctx"], 0, "fd"],
+                                                    ["store", "i64", ["i64->ptr", "ctx"], 8, "peer"],
+                                                    ["store", "i64", ["i64->ptr", "ctx"], 24, "ni"],
+                                                    ["store", "i64", ["i64->ptr", "ctx"], 32, "new_gen"],
+                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 32, "new_gen"],
+                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, "fd"],
                                                     [
                                                         "let",
                                                         [
@@ -3010,44 +2967,19 @@ private func xaAcrReactorNodeConnectRoutines() -> Any? {
                                                             ["<", "tid", 0],
                                                             [
                                                                 "progn",
-                                                                [
-                                                                    "let",
-                                                                    [["now2", "i64", ["call", "rt_acr_now_ns"]]],
-                                                                    [
-                                                                        "if",
-                                                                        [
-                                                                            "and",
-                                                                            [">=", "now2", 0],
-                                                                            ["==", ["call", "rt_acr_node_lock_peer", "peer", ["+", "now2", 2000000000]], 0]
-                                                                        ],
-                                                                        [
-                                                                            "progn",
-                                                                            [
-                                                                                "if",
-                                                                                [
-                                                                                    "and",
-                                                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 8], "fd"],
-                                                                                    ["==", ["load-acq", "i64", ["i64->ptr", "peer"], 32], "new_gen"]
-                                                                                ],
-                                                                                [
-                                                                                    "progn",
-                                                                                    ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
-                                                                                    ["call-void", "rt_acr_reactor_del_fd", "fd", 0]
-                                                                                ]
-                                                                            ],
-                                                                            ["call-void", "rt_spin_unlock", ["+", "peer", 16]]
-                                                                        ]
-                                                                    ]
-                                                                ],
+                                                                ["store-rel", "i64", ["i64->ptr", "peer"], 8, -1],
+                                                                ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                                                                ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]],
                                                                 ["call-void", "rt_acr_conn_release", "ctx"],
                                                                 ["sys-void", "munmap", "tc", 131072],
                                                                 ["sys-void", "munmap", "stk", 524288],
                                                                 ["sys-void", "close", "fd"],
-                                                                ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "new_gen"],
                                                                 ["call-void", "rt_fatal_str", ["data", "acr_d_node_msg_clone_err"]],
                                                                 ["ret", [nil]]
                                                             ]
-                                                        ]
+                                                        ],
+                                                        ["call-void", "rt_spin_unlock", ["+", "peer", 16]],
+                                                        ["if", [">=", "old_fd", 0], ["call-void", "rt_acr_rmon_flush_node_gen", "ni", "old_gen"]]
                                                     ]
                                                 ],
                                                 ["ret", ["true"]]

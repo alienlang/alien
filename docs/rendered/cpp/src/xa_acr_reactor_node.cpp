@@ -1094,15 +1094,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0}),
+      sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("fd"), int64_t{2}),
       sexp(
         al_sym("store-rel"),
         al_sym("i64"),
         sexp(al_sym("i64->ptr"), al_sym("peer")),
         int64_t{8},
         int64_t{-1}
-      ),
-      sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0}),
-      sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("fd"), int64_t{2})
+      )
     )
   );
 }
@@ -3663,14 +3663,14 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   ),
                   sexp(
                     al_sym("progn"),
+                    sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("my_fd"), int64_t{0}),
                     sexp(
                       al_sym("store-rel"),
                       al_sym("i64"),
                       sexp(al_sym("i64->ptr"), al_sym("peer")),
                       int64_t{8},
                       int64_t{-1}
-                    ),
-                    sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("my_fd"), int64_t{0})
+                    )
                   )
                 ),
                 sexp(
@@ -6146,6 +6146,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(al_sym("new_gen"), al_sym("i64"), sexp(al_sym("+"), al_sym("old_gen"), int64_t{1}))
             ),
             sexp(
+              al_sym("if"),
+              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+              sexp(
+                al_sym("progn"),
+                sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
+                sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
+              )
+            ),
+            sexp(
               al_sym("store"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), al_sym("ctx")),
@@ -6188,116 +6197,63 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("fd")
             ),
             sexp(
-              al_sym("if"),
-              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+              al_sym("let"),
               sexp(
-                al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
-                sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
-              )
-            ),
-            sexp(
-              al_sym("call-void"),
-              "rt_spin_unlock",
-              sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
-              sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(
-                al_sym("<"),
                 sexp(
-                  al_sym("call"),
-                  "rt_pal_thread_spawn_tc",
-                  sexp(al_sym("sym-addr"), "rt_acr_peer_watch_loop"),
-                  al_sym("ctx"),
-                  al_sym("tc"),
-                  al_sym("tid_out")
-                ),
-                int64_t{0}
+                  al_sym("sres"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("call"),
+                    "rt_pal_thread_spawn_tc",
+                    sexp(al_sym("sym-addr"), "rt_acr_peer_watch_loop"),
+                    al_sym("ctx"),
+                    al_sym("tc"),
+                    al_sym("tid_out")
+                  )
+                )
               ),
               sexp(
-                al_sym("progn"),
+                al_sym("if"),
+                sexp(al_sym("<"), al_sym("sres"), int64_t{0}),
                 sexp(
-                  al_sym("let"),
-                  sexp(sexp(al_sym("now2"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_now_ns"))),
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("store-rel"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("peer")),
+                    int64_t{8},
+                    int64_t{-1}
+                  ),
+                  sexp(
+                    al_sym("call-void"),
+                    "rt_spin_unlock",
+                    sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+                  ),
                   sexp(
                     al_sym("if"),
-                    sexp(
-                      al_sym("and"),
-                      sexp(al_sym(">="), al_sym("now2"), int64_t{0}),
-                      sexp(
-                        al_sym("=="),
-                        sexp(
-                          al_sym("call"),
-                          "rt_acr_node_lock_peer",
-                          al_sym("peer"),
-                          sexp(al_sym("+"), al_sym("now2"), int64_t{2000000000})
-                        ),
-                        int64_t{0}
-                      )
-                    ),
-                    sexp(
-                      al_sym("progn"),
-                      sexp(
-                        al_sym("if"),
-                        sexp(
-                          al_sym("and"),
-                          sexp(
-                            al_sym("=="),
-                            sexp(
-                              al_sym("load-acq"),
-                              al_sym("i64"),
-                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                              int64_t{8}
-                            ),
-                            al_sym("fd")
-                          ),
-                          sexp(
-                            al_sym("=="),
-                            sexp(
-                              al_sym("load-acq"),
-                              al_sym("i64"),
-                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                              int64_t{32}
-                            ),
-                            al_sym("new_gen")
-                          )
-                        ),
-                        sexp(
-                          al_sym("progn"),
-                          sexp(
-                            al_sym("store-rel"),
-                            al_sym("i64"),
-                            sexp(al_sym("i64->ptr"), al_sym("peer")),
-                            int64_t{8},
-                            int64_t{-1}
-                          ),
-                          sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0})
-                        )
-                      ),
-                      sexp(
-                        al_sym("call-void"),
-                        "rt_spin_unlock",
-                        sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-                      )
-                    )
-                  )
-                ),
-                sexp(al_sym("call-void"), "rt_acr_conn_release", al_sym("ctx")),
-                sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("tc"), int64_t{131072}),
-                sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
-                sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("new_gen")),
-                sexp(
-                  al_sym("call-void"),
-                  "rt_fatal_str",
-                  sexp(al_sym("data"), "acr_d_node_msg_clone_err")
-                ),
-                sexp(al_sym("ret"), sexp(nullptr))
+                    sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                    sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
+                  ),
+                  sexp(al_sym("call-void"), "rt_acr_conn_release", al_sym("ctx")),
+                  sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("tc"), int64_t{131072}),
+                  sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
+                  sexp(
+                    al_sym("call-void"),
+                    "rt_fatal_str",
+                    sexp(al_sym("data"), "acr_d_node_msg_clone_err")
+                  ),
+                  sexp(al_sym("ret"), sexp(nullptr))
+                )
+              ),
+              sexp(
+                al_sym("call-void"),
+                "rt_spin_unlock",
+                sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
               )
             )
           ),
@@ -6436,6 +6392,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(al_sym("new_gen"), al_sym("i64"), sexp(al_sym("+"), al_sym("old_gen"), int64_t{1}))
             ),
             sexp(
+              al_sym("if"),
+              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+              sexp(
+                al_sym("progn"),
+                sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
+                sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
+              )
+            ),
+            sexp(
               al_sym("store"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), al_sym("ctx")),
@@ -6478,116 +6443,63 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("fd")
             ),
             sexp(
-              al_sym("if"),
-              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+              al_sym("let"),
               sexp(
-                al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
-                sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
-              )
-            ),
-            sexp(
-              al_sym("call-void"),
-              "rt_spin_unlock",
-              sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
-              sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(
-                al_sym("<"),
                 sexp(
-                  al_sym("call"),
-                  "rt_pal_thread_spawn_tc",
-                  sexp(al_sym("sym-addr"), "rt_acr_peer_watch_loop"),
-                  al_sym("ctx"),
-                  al_sym("tc"),
-                  al_sym("tid_out")
-                ),
-                int64_t{0}
+                  al_sym("sres"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("call"),
+                    "rt_pal_thread_spawn_tc",
+                    sexp(al_sym("sym-addr"), "rt_acr_peer_watch_loop"),
+                    al_sym("ctx"),
+                    al_sym("tc"),
+                    al_sym("tid_out")
+                  )
+                )
               ),
               sexp(
-                al_sym("progn"),
+                al_sym("if"),
+                sexp(al_sym("<"), al_sym("sres"), int64_t{0}),
                 sexp(
-                  al_sym("let"),
-                  sexp(sexp(al_sym("now2"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_now_ns"))),
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("store-rel"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("peer")),
+                    int64_t{8},
+                    int64_t{-1}
+                  ),
+                  sexp(
+                    al_sym("call-void"),
+                    "rt_spin_unlock",
+                    sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+                  ),
                   sexp(
                     al_sym("if"),
-                    sexp(
-                      al_sym("and"),
-                      sexp(al_sym(">="), al_sym("now2"), int64_t{0}),
-                      sexp(
-                        al_sym("=="),
-                        sexp(
-                          al_sym("call"),
-                          "rt_acr_node_lock_peer",
-                          al_sym("peer"),
-                          sexp(al_sym("+"), al_sym("now2"), int64_t{2000000000})
-                        ),
-                        int64_t{0}
-                      )
-                    ),
-                    sexp(
-                      al_sym("progn"),
-                      sexp(
-                        al_sym("if"),
-                        sexp(
-                          al_sym("and"),
-                          sexp(
-                            al_sym("=="),
-                            sexp(
-                              al_sym("load-acq"),
-                              al_sym("i64"),
-                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                              int64_t{8}
-                            ),
-                            al_sym("fd")
-                          ),
-                          sexp(
-                            al_sym("=="),
-                            sexp(
-                              al_sym("load-acq"),
-                              al_sym("i64"),
-                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                              int64_t{32}
-                            ),
-                            al_sym("new_gen")
-                          )
-                        ),
-                        sexp(
-                          al_sym("progn"),
-                          sexp(
-                            al_sym("store-rel"),
-                            al_sym("i64"),
-                            sexp(al_sym("i64->ptr"), al_sym("peer")),
-                            int64_t{8},
-                            int64_t{-1}
-                          ),
-                          sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0})
-                        )
-                      ),
-                      sexp(
-                        al_sym("call-void"),
-                        "rt_spin_unlock",
-                        sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-                      )
-                    )
-                  )
-                ),
-                sexp(al_sym("call-void"), "rt_acr_conn_release", al_sym("ctx")),
-                sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("tc"), int64_t{131072}),
-                sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
-                sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("new_gen")),
-                sexp(
-                  al_sym("call-void"),
-                  "rt_fatal_str",
-                  sexp(al_sym("data"), "acr_d_node_msg_clone_err")
-                ),
-                sexp(al_sym("ret"), sexp(nullptr))
+                    sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                    sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
+                  ),
+                  sexp(al_sym("call-void"), "rt_acr_conn_release", al_sym("ctx")),
+                  sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("tc"), int64_t{131072}),
+                  sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
+                  sexp(
+                    al_sym("call-void"),
+                    "rt_fatal_str",
+                    sexp(al_sym("data"), "acr_d_node_msg_clone_err")
+                  ),
+                  sexp(al_sym("ret"), sexp(nullptr))
+                )
+              ),
+              sexp(
+                al_sym("call-void"),
+                "rt_spin_unlock",
+                sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
               )
             )
           ),
@@ -6757,6 +6669,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     sexp(al_sym("call"), "rt_acr_node_dial", al_sym("fd"), al_sym("ip"), al_sym("pi"))
                   )
                 ),
+                sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0}),
                 sexp(
                   al_sym("if"),
                   sexp(al_sym("!="), al_sym("hrc"), int64_t{1}),
@@ -6984,6 +6897,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                             sexp(al_sym("new_gen"), al_sym("i64"), sexp(al_sym("+"), al_sym("old_gen"), int64_t{1}))
                           ),
                           sexp(
+                            al_sym("if"),
+                            sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                            sexp(
+                              al_sym("progn"),
+                              sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
+                              sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
+                            )
+                          ),
+                          sexp(
                             al_sym("store"),
                             al_sym("i64"),
                             sexp(al_sym("i64->ptr"), al_sym("ctx")),
@@ -7026,25 +6948,6 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                             al_sym("fd")
                           ),
                           sexp(
-                            al_sym("if"),
-                            sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
-                            sexp(
-                              al_sym("progn"),
-                              sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("old_fd"), int64_t{0}),
-                              sexp(al_sym("sys-void"), al_sym("shutdown"), al_sym("old_fd"), int64_t{2})
-                            )
-                          ),
-                          sexp(
-                            al_sym("call-void"),
-                            "rt_spin_unlock",
-                            sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-                          ),
-                          sexp(
-                            al_sym("if"),
-                            sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
-                            sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
-                          ),
-                          sexp(
                             al_sym("let"),
                             sexp(
                               sexp(
@@ -7066,76 +6969,26 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                               sexp(
                                 al_sym("progn"),
                                 sexp(
-                                  al_sym("let"),
-                                  sexp(sexp(al_sym("now2"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_now_ns"))),
-                                  sexp(
-                                    al_sym("if"),
-                                    sexp(
-                                      al_sym("and"),
-                                      sexp(al_sym(">="), al_sym("now2"), int64_t{0}),
-                                      sexp(
-                                        al_sym("=="),
-                                        sexp(
-                                          al_sym("call"),
-                                          "rt_acr_node_lock_peer",
-                                          al_sym("peer"),
-                                          sexp(al_sym("+"), al_sym("now2"), int64_t{2000000000})
-                                        ),
-                                        int64_t{0}
-                                      )
-                                    ),
-                                    sexp(
-                                      al_sym("progn"),
-                                      sexp(
-                                        al_sym("if"),
-                                        sexp(
-                                          al_sym("and"),
-                                          sexp(
-                                            al_sym("=="),
-                                            sexp(
-                                              al_sym("load-acq"),
-                                              al_sym("i64"),
-                                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                                              int64_t{8}
-                                            ),
-                                            al_sym("fd")
-                                          ),
-                                          sexp(
-                                            al_sym("=="),
-                                            sexp(
-                                              al_sym("load-acq"),
-                                              al_sym("i64"),
-                                              sexp(al_sym("i64->ptr"), al_sym("peer")),
-                                              int64_t{32}
-                                            ),
-                                            al_sym("new_gen")
-                                          )
-                                        ),
-                                        sexp(
-                                          al_sym("progn"),
-                                          sexp(
-                                            al_sym("store-rel"),
-                                            al_sym("i64"),
-                                            sexp(al_sym("i64->ptr"), al_sym("peer")),
-                                            int64_t{8},
-                                            int64_t{-1}
-                                          ),
-                                          sexp(al_sym("call-void"), "rt_acr_reactor_del_fd", al_sym("fd"), int64_t{0})
-                                        )
-                                      ),
-                                      sexp(
-                                        al_sym("call-void"),
-                                        "rt_spin_unlock",
-                                        sexp(al_sym("+"), al_sym("peer"), int64_t{16})
-                                      )
-                                    )
-                                  )
+                                  al_sym("store-rel"),
+                                  al_sym("i64"),
+                                  sexp(al_sym("i64->ptr"), al_sym("peer")),
+                                  int64_t{8},
+                                  int64_t{-1}
+                                ),
+                                sexp(
+                                  al_sym("call-void"),
+                                  "rt_spin_unlock",
+                                  sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+                                ),
+                                sexp(
+                                  al_sym("if"),
+                                  sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                                  sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
                                 ),
                                 sexp(al_sym("call-void"), "rt_acr_conn_release", al_sym("ctx")),
                                 sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("tc"), int64_t{131072}),
                                 sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("stk"), int64_t{524288}),
                                 sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
-                                sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("new_gen")),
                                 sexp(
                                   al_sym("call-void"),
                                   "rt_fatal_str",
@@ -7143,6 +6996,16 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                                 ),
                                 sexp(al_sym("ret"), sexp(nullptr))
                               )
+                            ),
+                            sexp(
+                              al_sym("call-void"),
+                              "rt_spin_unlock",
+                              sexp(al_sym("+"), al_sym("peer"), int64_t{16})
+                            ),
+                            sexp(
+                              al_sym("if"),
+                              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+                              sexp(al_sym("call-void"), "rt_acr_rmon_flush_node_gen", al_sym("ni"), al_sym("old_gen"))
                             )
                           )
                         ),
