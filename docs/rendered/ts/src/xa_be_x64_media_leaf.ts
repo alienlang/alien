@@ -3699,21 +3699,6 @@ function xaR5vIdctOneOnto(acc: unknown): unknown {
     movRm32(0n, 6n, 0n),
     movqXr(0n, 0n)
   );
-  const a2 = xaAsm(
-    xaR4xRaw(a1, [102n, 15n, 96n, 194n, 102n, 15n, 237n, 193n, 102n, 15n, 103n, 192n]),
-    movqRx(0n, 0n),
-    movMr32(6n, 0n, 0n),
-    addRr(6n, 15n),
-    subRi(9n, 1n),
-    jcc("ne", "Lr5vi_dclp"),
-    addRi(4n, 64n),
-    ret(),
-    label("Lr5vi_full"),
-    movdquXm(0n, 10n, 0n),
-    movdquXm(2n, 10n, 16n),
-    movdqaXx(4n, 0n),
-    movdqaXx(5n, 0n)
-  );
   const a2s = xaAsm(
     xaR4xRaw(a1, [102n, 15n, 96n, 194n, 102n, 15n, 237n, 193n, 102n, 15n, 103n, 192n]),
     movqRx(0n, 0n),
@@ -3731,7 +3716,7 @@ function xaR5vIdctOneOnto(acc: unknown): unknown {
     movRi(0n, 134154239n),
     movqXr(6n, 0n),
     pshufdXxi(6n, 6n, 0n),
-    movRi(0n, -134154239n),
+    movRi(0n, -134088703n),
     movqXr(7n, 0n),
     pshufdXxi(7n, 7n, 0n)
   );
@@ -4048,7 +4033,7 @@ function xaR5vIdctOneOnto(acc: unknown): unknown {
     movRm32(0n, 3n, 0n),
     movqXr(6n, 0n)
   );
-  const a2_2 = xaAsm(
+  const a2 = xaAsm(
     xaR4xRaw(a2z4, [102n, 15n, 96n, 242n, 102n, 15n, 237n, 245n, 102n, 15n, 103n, 246n]),
     movqRx(0n, 6n),
     movMr32(3n, 0n, 0n),
@@ -4063,7 +4048,7 @@ function xaR5vIdctOneOnto(acc: unknown): unknown {
     shlRi(11n, 1n),
     addRr(11n, 10n)
   );
-  const a3 = xaAsm(xaR4xRaw(a2_2, [73n, 15n, 191n, 3n]), addRi(11n, 8n));
+  const a3 = xaAsm(xaR4xRaw(a2, [73n, 15n, 191n, 3n]), addRi(11n, 8n));
   const a4 = xaAsm(xaR4xRaw(a3, [73n, 15n, 191n, 11n]), addRi(11n, 8n));
   const a5 = xaAsm(xaR4xRaw(a4, [73n, 15n, 191n, 19n]), addRi(11n, 8n));
   const a6 = xaAsm(
@@ -4153,31 +4138,25 @@ function xaR5vIdctOneOnto(acc: unknown): unknown {
     movRr(1n, 12n),
     addRr(1n, 0n),
     sarRi(1n, 3n),
-    andRi(1n, 65535n),
-    movRr(2n, 13n),
-    addRr(2n, 14n),
-    sarRi(2n, 3n),
-    andRi(2n, 65535n),
-    shlRi(2n, 16n),
-    orRr(1n, 2n),
-    movRr(2n, 13n),
-    subRr(2n, 14n),
-    sarRi(2n, 3n),
-    andRi(2n, 65535n),
-    shlRi(2n, 32n),
-    orRr(1n, 2n),
-    movRr(2n, 12n),
-    subRr(2n, 0n),
-    sarRi(2n, 3n),
-    andRi(2n, 65535n),
-    shlRi(2n, 48n),
-    orRr(1n, 2n),
-    movqXr(1n, 1n),
+    movMr32(4n, 0n, 1n),
+    movRr(1n, 13n),
+    addRr(1n, 14n),
+    sarRi(1n, 3n),
+    movMr32(4n, 4n, 1n),
+    movRr(1n, 13n),
+    subRr(1n, 14n),
+    sarRi(1n, 3n),
+    movMr32(4n, 8n, 1n),
+    movRr(1n, 12n),
+    subRr(1n, 0n),
+    sarRi(1n, 3n),
+    movMr32(4n, 12n, 1n),
+    movdquXm(1n, 4n, 0n),
     movRm32(0n, 3n, 0n),
     movqXr(0n, 0n)
   );
   const a7 = xaAsm(
-    xaR4xRaw(a6, [102n, 15n, 96n, 194n, 102n, 15n, 237n, 193n, 102n, 15n, 103n, 192n]),
+    xaR4xRaw(a6, [102n, 15n, 107n, 201n, 102n, 15n, 96n, 194n, 102n, 15n, 237n, 193n, 102n, 15n, 103n, 192n]),
     movqRx(0n, 0n),
     movMr32(3n, 0n, 0n),
     addRr(3n, 15n),
@@ -4903,22 +4882,24 @@ export function xaR5xJpegProgDcOnto(acc: unknown): unknown {
     andRr(0n, 11n),
     movRr(11n, 8n),
     subRi(11n, 1n),
-    shlRi(11n, 5n),
+    shlRi(11n, 2n),
     addRr(11n, 9n),
     addRr(11n, 15n),
-    movRm(6n, 11n, 0n),
+    movRm32(6n, 11n, 0n),
+    movsxRr(32n, 6n, 6n),
     cmpRr(0n, 6n),
-    jcc("g", "Lr5jpd_slnx"),
-    movRm(2n, 11n, 8n),
-    subRr(0n, 2n),
-    movRm(2n, 11n, 16n),
+    jcc("ge", "Lr5jpd_slnx"),
+    movRm32(2n, 11n, 64n),
+    movsxRr(32n, 2n, 2n),
     addRr(0n, 2n),
+    cmpRi(0n, 0n),
+    jcc("l", "Lr5jpd_rb"),
     cmpRi(0n, 255n),
     jcc("a", "Lr5jpd_rb"),
     subRr(13n, 8n),
     addRr(0n, 15n),
     addRr(0n, 9n),
-    movzxRm8(0n, 0n, 256n),
+    movzxRm8(0n, 0n, 128n),
     jmp("Lr5jpd_sym"),
     label("Lr5jpd_slnx"),
     addRi(8n, 1n),
