@@ -2424,7 +2424,8 @@
                                            (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wfh) 2))
               "lv-mw2-slp")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-cache-ok) "lv-cache-cond-soundness"))
           (xa-air-opt-bw-selftest))))))
 
 ;;; ============================================================================
@@ -2939,3 +2940,55 @@
              (if (and (pairp sc) (fx> (fx+ nlds (nth 3 sc)) (fx+ noffs nacc))
                       (fx>= nlds 1) (fx<= nlds 5) (fx<= (xa-list-len (nth 1 sc)) 4))
                (xa-air-opt-lv-fr-emit fn fx lp iv 'b bs (cdr pr) (nth 0 sc) (nth 1 sc) nacc) nil))))))))
+
+;; True when a cache `l.select` with condition `cond-op` and new/nil on true arm iff `arm-t` matches `ula` of `unm`.
+(def xa-air-opt-lv-cache-sel-match-p (cond-op arm-t fv-or-nil unm ula fx)
+  (let* ((uop (xa-air-opt-loop-def-op ula fx)) (uas (xa-air-opt-loop-def-args ula fx)) (uv (list 'var unm)))
+    (cond
+      ((and (equal uop "l.select") (fx= (xa-list-len uas) 3) (equal (nth 0 uas) cond-op))
+       (if arm-t
+         (and (equal (nth 2 uas) uv) (or (null fv-or-nil) (equal (nth 1 uas) fv-or-nil)))
+         (and (equal (nth 1 uas) uv) (or (null fv-or-nil) (equal (nth 2 uas) fv-or-nil)))))
+      ((and (or (equal uop "l.fmin") (equal uop "l.fmax")) (fx= (xa-list-len uas) 2) (equal (nth 1 uas) uv)
+            (or (null fv-or-nil) (equal (nth 0 uas) fv-or-nil))
+            (equal (xa-air-opt-loop-def-op cond-op fx) "l.fcmp"))
+       (let* ((fa (xa-air-opt-loop-def-args cond-op fx))
+              (cc (if (and (fx= (xa-list-len fa) 3) (pairp (nth 0 fa)) (eq (car (nth 0 fa)) 'imm-sym)) (str (nth 1 (nth 0 fa))) nil))
+              (vop (if (equal uop "l.fmin") "v.min" "v.max")))
+         (and (or (equal cc "olt") (equal cc "ogt"))
+              (equal (xa-air-opt-lv-mm-dir cc (nth 1 fa) (nth 2 fa) (nth 0 uas) uv arm-t) (cons vop nil)))))
+      (t nil))))
+
+;; True when `la` resets cache `cnm` (3 total uses) to `nil` on the exact min/max update condition of `uidx`.
+(def xa-air-opt-lv-fmm-cache-la-ok-p (la cnm (uidx i64) lp fx)
+  (let* ((blocks (vec-ref fx 0)) (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))))
+         (as (if (equal (xa-air-opt-loop-def-op la fx) "l.select") (xa-air-opt-loop-def-args la fx) nil))
+         (cv (list 'var cnm)) (nl-t (and (fx= (xa-list-len as) 3) (equal (nth 2 as) cv)
+                                         (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const")
+                                         (equal (xa-air-opt-loop-def-args (nth 1 as) fx) (list (list 'imm-nil)))))
+         (nl-f (and (fx= (xa-list-len as) 3) (equal (nth 1 as) cv)
+                    (equal (xa-air-opt-loop-def-op (nth 2 as) fx) "h.const")
+                    (equal (xa-air-opt-loop-def-args (nth 2 as) fx) (list (list 'imm-nil))))))
+    (and (or nl-t nl-f) (fx= (xa-air-opt-lv-var-uses blocks 0 (vec-len blocks) cv 0) 3)
+         (xa-air-opt-lv-cache-sel-match-p (nth 0 as) nl-t nil (nth 0 (nth uidx hps)) (nth uidx (vec-ref lp 6)) fx))))
+
+;; True when every `(cidx . uidx)` pair in `cidxs` targets a matched accumulator `uidx` in `items`.
+(def xa-air-opt-lv-fmm-cidxs-ok-p (cidxs items)
+  (or (null cidxs)
+      (and (xa-air-opt-lv-fmm-has-uidx-p (cdr (car cidxs)) items) (xa-air-opt-lv-fmm-cidxs-ok-p (cdr cidxs) items))))
+
+;; True when accumulator index `uidx` appears in Family 5 `items`.
+(def- xa-air-opt-lv-fmm-has-uidx-p ((uidx i64) items)
+  (and (pairp items) (or (fx= (nth 2 (car items)) uidx) (xa-air-opt-lv-fmm-has-uidx-p uidx (cdr items)))))
+
+;; Regression pin: mismatched nullable-val `l.select` updates must not be dropped by Pattern 1B or vectorized by Mode B / Family 5.
+(def- xa-air-opt-lv-st-cache-ok ()
+  (let* ((ex "(block ex () (= (cb i64) (l.val.bits c)) (= (zn b1) (l.eq cb (i 7))) (br zn bx rt))(block bx () (= (bp ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) bp (i 8) u) (= (bt val) (l.tag bp (i 5))) (ret bt))(block rt () (ret c)))\n")
+         (src (cat "(air-module lv_cc (attrs privileged)\n"
+                "  (func c1a ((v val ((kind f64-vec))) (n i64)) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64)) (= (u0 f64) (l.bitcast (type f64) (i 0))) (= (c0 val) (h.const nil)) (jump h (i 0) u0 c0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (k1 f64) (l.bitcast (type f64) (i 4636737291354636288))) (= (xp f64) (l.fadd x k1)) (= (p ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) p (i 8) xp) (= (bx val) (l.tag p (i 5))) (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (ng b1) (l.fcmp (sym olt) x z0)) (= (c1 val) (l.select ng bx c)) (= (u1 f64) (l.fadd u x)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) " ex
+                "  (func c1b ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (= (w0 f64) (l.bitcast (type f64) (i 0))) (jump h (i 0) u0 w0 a0)) (block h ((i i64) (u f64) (w f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) a i (i 8) (i 11))) (= (y f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (xy f64) (l.fmul x y)) (= (xx f64) (l.fmul x x)) (= (yy f64) (l.fmul y y)) (= (df f64) (l.fsub xx yy)) (= (u1 f64) (l.fadd u xy)) (= (w1 f64) (l.fadd w df)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 w1 c1)) " ex
+                "  (func c1c ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (jump h (i 0) u0 a0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (u1 f64) (l.fmin x u)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) " ex ")\n"))
+         (pr (xa-air-parse-str src)) (m (if (xa-air-err-p pr) nil (xa-air-opt-loop-mod (cdr pr)))))
+    (and (not (null m)) (not (null (car (xa-air-verify-mod-opts m t))))
+         (fx>= (xa-air-opt-loop-st-n m "c1a" "l.alloc") 2)
+         (fx= (xa-air-opt-loop-st-n m "c1b" "v.load") 0) (fx= (xa-air-opt-loop-st-n m "c1c" "v.min") 0))))
