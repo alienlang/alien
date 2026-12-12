@@ -19,8 +19,12 @@ if command -v taskset >/dev/null 2>&1; then
 fi
 
 "$ROOT/build/alien" --file "$DIR/u64_bench.aln" -O2 --verify-ir --bin "$TMP/alien_bench" >/dev/null
-g++ -std=c++20 -O3 "$DIR/u64_bench.cpp" -o "$TMP/gcc_bench"
-clang++ -std=c++20 -O3 "$DIR/u64_bench.cpp" -o "$TMP/clang_bench"
+CPP_ARCH_FLAGS=()
+if [ "$(uname -m)" = "x86_64" ]; then
+  CPP_ARCH_FLAGS=(-march=x86-64-v3)
+fi
+g++ -std=c++20 -O3 "${CPP_ARCH_FLAGS[@]}" "$DIR/u64_bench.cpp" -o "$TMP/gcc_bench"
+clang++ -std=c++20 -O3 "${CPP_ARCH_FLAGS[@]}" "$DIR/u64_bench.cpp" -o "$TMP/clang_bench"
 
 python3 - "$TMP" "$DIR/results.json" "$TRIALS" "$BEFORE_TRIALS" "$CORE" <<'PY'
 import json, os, platform, re, statistics, subprocess, sys
@@ -85,7 +89,7 @@ results = {
         "loadavg_start": [round(load1, 2), round(load5, 2), round(load15, 2)],
         "gcc": sys_line(["g++", "--version"]),
         "clang": sys_line(["clang++", "--version"]),
-        "cpp_flags": "-std=c++20 -O3",
+        "cpp_flags": "-std=c++20 -O3 -march=x86-64-v3" if platform.machine() == "x86_64" else "-std=c++20 -O3",
         "alien_flags": "-O2 --verify-ir",
         "trials": trials,
         "before_trials": btrials,
