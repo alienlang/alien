@@ -1,8 +1,7 @@
 ;;; Gaussian automatic differentiation variational inference with pathwise gradients.
 (module bayes_advi
-  (import bayes_core :as b)
+  (import bayes_limits :as b)
   (import ml.math_pure :as m)
-  (import prop :as rng)
   (import result :as r)
   (export AdviOptions AdviFit bayes-advi-options bayes-advi-meanfield bayes-advi-fullrank)
 
@@ -12,31 +11,19 @@
   ;; Inline finite test; calling the exported b/finite? would box its f64 argument on every lane.
   (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Low 32 bits of x*y for 32-bit unsigned halves.
-  (defmacro mul32-lo (x y) `(fxand (fx* ,x ,y) 4294967295))
+  ;; Narrow an already-bounded u64 shift result (< 2^60) to i64 without boxing.
+  (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; High 32 bits of x*y < 2^64 for 32-bit unsigned halves.
-  (defmacro mul32-hi (x y)
-    `(let ((x# ,x) (y# ,y))
-       (fx+ (fxshl (fxmulhi x# y#) 28) (fxshr (fxand (fx* x# y#) 1152921504606846975) 32))))
-
-  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l).
+  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l) via native u64 ALU.
   (defmacro sm-mix60-m (h l)
-    `(let* ((h# ,h) (l# ,l)
-            (ah# (fxxor h# (fxshr h# 30)))
-            (al# (fxxor l# (fxor (fxshr l# 30) (fxshl (fxand h# 1073741823) 2))))
-            (bh# (fxand (fx+ (fx+ (mul32-hi al# 484763065) (mul32-lo ah# 484763065)) (mul32-lo al# 3210233709)) 4294967295))
-            (bl# (mul32-lo al# 484763065))
-            (ch# (fxxor bh# (fxshr bh# 27)))
-            (cl# (fxxor bl# (fxor (fxshr bl# 27) (fxshl (fxand bh# 134217727) 5))))
-            (dh# (fxand (fx+ (fx+ (mul32-hi cl# 321982955) (mul32-lo ch# 321982955)) (mul32-lo cl# 2496678331)) 4294967295))
-            (dl# (mul32-lo cl# 321982955))
-            (eh# (fxxor dh# (fxshr dh# 31)))
-            (el# (fxxor dl# (fxor (fxshr dl# 31) (fxshl (fxand dh# 2147483647) 1)))))
-       (fxor (fxshl eh# 28) (fxshr el# 4))))
+    `(let* ((z0# (u64-or (u64-shl ,h 32) ,l))
+            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931))
+            (z3# (u64-xor z2# (u64-shr z2# 31))))
+       (u64-fix (u64-shr z3# 4))))
 
-  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits.
-  (defmacro bits-unif-m (b) `(f64- 1.0 (f64/ (f64 (fxshr ,b 7)) 9007199254740992.0)))
+  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
+  (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
   ;; True when every lane of v[i..n) is finite; uses a BCE-friendly exit.
   (def- fin-vec? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -323,10 +310,10 @@
                  (tot (fx+ scr-off 1))
                  (l (make-Layout n p full (advioptions-rate o) (eq (advioptions-optimizer o) 'adam)
                       m1-off m2-off g-off sd-off eps-off hist-off scr-off))
-                 (s0 (rng/rng-from-seed (b/as-fix seed)))
+                 (s0 (b/rng-from-seed (b/as-fix seed)))
                  ((ws0 !f64-vec) (start! mu (m/log (advioptions-initial-scale o)) l 0 n (f64-vec-make tot 0.0)))
                  ((ws1 !f64-vec) (scales-ws! ws0 full 0 n n sd-off)))
-            (optimize-loop! target l ws1 (f64-vec-make (if full n 0) 0.0) (rng/proprng-hi s0) (rng/proprng-lo s0)
+            (optimize-loop! target l ws1 (f64-vec-make (if full n 0) 0.0) (b/bayesrng-hi s0) (b/bayesrng-lo s0)
               0 steps 0 samples (f64/ 1.0 (f64 samples)) 0.0 1.0 1.0))))))
 
   ;; Fits independent Gaussian marginals; supplies their variances through the returned stddevs.

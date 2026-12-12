@@ -774,7 +774,10 @@
           (exp-scores-cps! lanes peak rp 0 n inb ws
             xs lws xs2 lws2 pidx pw midb outb ys yi m d tick h l f observe o sum trace))
         (r/Err "nfilt-pf: all particles have zero mass"))
-      (let* ((maxp (fx/ 256 d)) (left (fx- n p0)) (cnt (if (fx<= left maxp) left maxp)) (nd (fx* cnt d)))
+      (let* ((maxp (fx/ 256 d))
+             (left (fx- n p0))
+             (cnt (if (fx<= left maxp) left maxp))
+             (nd (fx* cnt d)))
         (if (fx< nd 8)
           ;; Rare tiny tail (< 8 draws): fall back directly to scalar gaussian without SIMD dispatch overhead.
           (let* ((s0 (make-pfrng h l)) (z0 (gaussian s0 d)) (s1 (cdr z0))
@@ -804,10 +807,10 @@
                  ((out4 !f64-vec) (simd-cos-q! mid3 out3 0 nd))
                  ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 out4 0 nd))
                  (bad0 (cos-ok-scan mid3 out5 0 nd))
-                 ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! inb4 mid3 out5 bad0 nd) out5)))
-            (let (((ctx StepCtx) (vec ys yi m n h2 l2 o sum trace)))
-              (evolve-chunk! xs lws xs2 lanes y tick d p0 0 cnt f observe peak
-                inb4 mid3 out6 lws2 ws pidx pw ctx)))))))
+                 ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! inb4 mid3 out5 bad0 nd) out5))
+                 ((ctx StepCtx) (vec ys yi m n h2 l2 o sum trace)))
+            (evolve-chunk! xs lws xs2 lanes y tick d p0 0 cnt f observe peak
+              inb4 mid3 out6 lws2 ws pidx pw ctx))))))
 
   ;; Scales already-exponentiated relative weights ws[0..n-1] in place by inv-z = 1/z (eliminates 2nd exp pass!).
   (def- scale-ws! ((ws !f64-vec) (inv-z f64) (i i64) (n i64)) -> !f64-vec
