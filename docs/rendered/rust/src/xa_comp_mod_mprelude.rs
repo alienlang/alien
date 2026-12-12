@@ -4189,36 +4189,47 @@ pub fn xa_w13_st_hook_checks(bad: Val) -> Val {
 }
 
 /// Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-/// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+/// strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 pub fn xa_w13_st_cflags_checks(bad: Val) -> Val {
     let fk = "fp-contract=fast";
     let cf = xa_xao_cflags_put11(None, 0, fk, None);
     let mf = xa_cmod_set_cflags(xa_cmod_new(), cf);
-    let ok = (
-        (xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, sym("f64"), mf)) == fk) &&
-        (
-            (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", vec![None, None], mf)) == fk) &&
-            (
-                (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, true, None))) == fk) &&
-                (
-                    (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, true))) == fk) &&
+    let ma = xa_cmod_with_acr_preempt(xa_cmod_new());
+    let ok = if (xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, sym("f64"), mf)) == fk) {
+        if (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", vec![None, None], mf)) == fk) {
+            if al_truthy(&(xa_cmod_acr_preempt_p(xa_scan_record_declared_retcnt("f", true, sym("f64"), ma)))) {
+                if al_truthy(&(xa_cmod_acr_preempt_p(xa_scan_record_pending_contract("f", vec![None, None], ma)))) {
                     (
-                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, vec![None]))) == fk) &&
+                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, true, None))) == fk) &&
                         (
-                            (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))) == fk) &&
+                            (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, true))) == fk) &&
                             (
-                                (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)) == fk) &&
+                                (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, vec![None]))) == fk) &&
                                 (
-                                    (xa_list_len(xa_cflags_with_tc(None, true, None)) == 7) &&
-                                    (xa_list_len(xa_cflags_drop_strict(vec![1, 2])) == 8)
+                                    (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))) == fk) &&
+                                    (
+                                        (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)) == fk) &&
+                                        (
+                                            (xa_list_len(xa_cflags_with_tc(None, true, None)) == 7) &&
+                                            (xa_list_len(xa_cflags_drop_strict(vec![1, 2])) == 8)
+                                        )
+                                    )
                                 )
                             )
                         )
                     )
-                )
-            )
-        )
-    );
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if al_truthy(&(ok)) {
         bad
     } else {

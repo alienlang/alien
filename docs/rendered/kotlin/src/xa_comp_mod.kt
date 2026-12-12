@@ -278,14 +278,33 @@ fun xaCflagsTcCore(cflags: Any?, noTc: Any?, strictTc: Any?, pend: Any?, mt: Any
     }
 }
 
-// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+// Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 fun xaCflagsKeep11(ncf: Any?, cf: Any?): Any? {
+    val a10 = xaNthSafe(10L, cf)
+    val ncf1 = run {
+        if (a10 != null && (xaNthSafe(10L, ncf)) == null) {
+            listOf(
+                xaNthSafe(0L, ncf),
+                xaNthSafe(1L, ncf),
+                xaNthSafe(2L, ncf),
+                xaNthSafe(3L, ncf),
+                xaNthSafe(4L, ncf),
+                xaNthSafe(5L, ncf),
+                xaNthSafe(6L, ncf),
+                xaNthSafe(7L, ncf),
+                xaNthSafe(8L, ncf),
+                xaNthSafe(9L, ncf),
+                a10
+            )
+        } else {
+            ncf
+        }
+    }
     val k = xaNthSafe(11L, cf)
     if (k == null) {
-        return ncf
+        return ncf1
     } else {
-        return xaXaoCflagsPut11(ncf, 0L, k, null)
+        return xaXaoCflagsPut11(ncf1, 0L, k, null)
     }
 }
 

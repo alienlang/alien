@@ -3306,7 +3306,7 @@ def xa_air_uiv_apply(fn, blks, hbid, pre_bid, back_bid, pos, iv, iv_bits, init_o
     pblk = al_vec_ref(blks, pre_bid)
     pinsts = xa_air_blk_insts(pblk)
     iv_u = ("uiv_" + iv)
-    r0 = xa_air_uiv_emit_pre(cons(sym("pre-val"), init_op), ("uivi_" + iv), reverse(xa_air_opt_gvn_prefix(pinsts, 0, al_len(pinsts), None)))
+    r0 = xa_air_uiv_emit_pre(cons(sym("pre-val"), init_op), ("uivi_" + iv), xa_air_opt_gvn_prefix(pinsts, 0, al_len(pinsts), None))
     init_u = head(r0)
     r1 = xa_air_uiv_emit_pre(step_src, ("uivs_" + iv), tail(r0))
     step_u = head(r1)

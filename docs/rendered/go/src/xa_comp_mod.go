@@ -463,14 +463,33 @@ func xaCflagsTcCore(cflags any, noTc any, strictTc any, pend any, mt any, acr an
 	}
 }
 
-// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+// Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 func xaCflagsKeep11(ncf any, cf any) any {
+	a10 := xaNthSafe(10, cf)
+	ncf1 := func() any {
+		if ((!(a10 == nil)) && (xaNthSafe(10, ncf) == nil)) {
+			return []any{
+				xaNthSafe(0, ncf),
+				xaNthSafe(1, ncf),
+				xaNthSafe(2, ncf),
+				xaNthSafe(3, ncf),
+				xaNthSafe(4, ncf),
+				xaNthSafe(5, ncf),
+				xaNthSafe(6, ncf),
+				xaNthSafe(7, ncf),
+				xaNthSafe(8, ncf),
+				xaNthSafe(9, ncf),
+				a10,
+			}
+		} else {
+			return ncf
+		}
+	}()
 	k := xaNthSafe(11, cf)
 	if (k == nil) {
-		return ncf
+		return ncf1
 	} else {
-		return xaXaoCflagsPut11(ncf, 0, k, nil)
+		return xaXaoCflagsPut11(ncf1, 0, k, nil)
 	}
 }
 

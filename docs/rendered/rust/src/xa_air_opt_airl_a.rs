@@ -3736,7 +3736,7 @@ fn xa_air_uiv_apply(fn_: Val, blks: Val, hbid: Val, pre_bid: Val, back_bid: Val,
     let pblk = al_vec_ref(blks, pre_bid);
     let pinsts = xa_air_blk_insts(pblk);
     let iv_u = concat("uiv_", iv);
-    let r0 = xa_air_uiv_emit_pre(cons(sym("pre-val"), init_op), concat("uivi_", iv), reverse(xa_air_opt_gvn_prefix(pinsts, 0, pinsts.len(), None)));
+    let r0 = xa_air_uiv_emit_pre(cons(sym("pre-val"), init_op), concat("uivi_", iv), xa_air_opt_gvn_prefix(pinsts, 0, pinsts.len(), None));
     let init_u = head(r0);
     let r1 = xa_air_uiv_emit_pre(step_src, concat("uivs_", iv), tail(r0));
     let step_u = head(r1);

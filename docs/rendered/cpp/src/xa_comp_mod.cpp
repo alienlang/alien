@@ -806,14 +806,33 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-/// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+/// Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 [[nodiscard]] AlVal xa_cflags_keep11(auto ncf, auto cf) {
+  const auto a10 = xa_nth_safe(int64_t{10}, cf);
+  const auto ncf1 = [&]() -> AlVal {
+    if ((!al_is_null(a10)) && al_is_null(xa_nth_safe(int64_t{10}, ncf))) {
+      return al_list(
+        xa_nth_safe(int64_t{0}, ncf),
+        xa_nth_safe(int64_t{1}, ncf),
+        xa_nth_safe(int64_t{2}, ncf),
+        xa_nth_safe(int64_t{3}, ncf),
+        xa_nth_safe(int64_t{4}, ncf),
+        xa_nth_safe(int64_t{5}, ncf),
+        xa_nth_safe(int64_t{6}, ncf),
+        xa_nth_safe(int64_t{7}, ncf),
+        xa_nth_safe(int64_t{8}, ncf),
+        xa_nth_safe(int64_t{9}, ncf),
+        a10
+      );
+    } else {
+      return ncf;
+    }
+  }();
   const auto k = xa_nth_safe(int64_t{11}, cf);
   if (al_is_null(k)) {
-    return ncf;
+    return ncf1;
   } else {
-    return xa_xao_cflags_put11(ncf, int64_t{0}, k, nullptr);
+    return xa_xao_cflags_put11(ncf1, int64_t{0}, k, nullptr);
   }
 }
 
