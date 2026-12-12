@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 135 fns, 0 structs | 49 effectful]
+// [Alien pure view (ts) | 136 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1108,9 +1108,21 @@ function xalPrePushList(xs: unknown, stk: readonly unknown[]): readonly unknown[
   }
 }
 
+/** True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time. */
+// local
+function xalPreDynSymFnP(hn: string): boolean {
+  return (
+    al_equal(hn, "sym") ||
+    (
+      al_equal(hn, "string-to-symbol") ||
+      (al_equal(hn, "parse-lisp") || al_equal(hn, "try-parse-lisp"))
+    )
+  );
+}
+
 /**
- * Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
- * ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+ * Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+ * (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
  */
 // local
 function xalPreAstCallsSymP(stk: readonly unknown[]): boolean {
@@ -1123,16 +1135,13 @@ function xalPreAstCallsSymP(stk: readonly unknown[]): boolean {
       const hd = head(x);
       if ((symbolp(hd) && (!(hd === null)))) {
         const hn = stringDowncase(al_str(hd));
-        if ((al_equal(hn, "sym") || al_equal(hn, "string-to-symbol"))) {
+        if (al_truthy(xalPreDynSymFnP(hn))) {
           return true;
         } else if ((al_equal(hn, "funcall") || al_equal(hn, "apply"))) {
           if ((pairp(tail(x)) &&
             symbolp(head(tail(x))) &&
             (!(head(tail(x)) === null)) &&
-            al_truthy((() => {
-              const fn = stringDowncase(al_str(head(tail(x))));
-              return (al_equal(fn, "sym") || al_equal(fn, "string-to-symbol"));
-            })()))) {
+            al_truthy(xalPreDynSymFnP(stringDowncase(al_str(head(tail(x)))))))) {
             return true;
           } else {
             return xalPreAstCallsSymP(xalPrePushList(tail(x), rem));
@@ -1151,7 +1160,7 @@ function xalPreAstCallsSymP(stk: readonly unknown[]): boolean {
   }
 }
 
-/** Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`. */
+/** Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms. */
 // local
 function xalPreFormsSafeP(forms: unknown, expSet: unknown, inMod: boolean, hasPriv: boolean, hasSym: boolean): [boolean, [boolean, boolean]] {
   if ((!pairp(forms))) {
@@ -1165,10 +1174,12 @@ function xalPreFormsSafeP(forms: unknown, expSet: unknown, inMod: boolean, hasPr
       if ((al_equal(hn, "module") && pairp(tail(f)))) {
         const es = xalPreModExpSet(tail(tail(f)), new Map());
         const sub = xalPreFormsSafeP(tail(tail(f)), es, true, null, null);
-        if ((!al_truthy(sub[0]))) {
+        const hp2 = (al_truthy(hasPriv) ? hasPriv : sub[1][0]);
+        const hs2 = (al_truthy(hasSym) ? hasSym : sub[1][1]);
+        if (((!al_truthy(sub[0])) || (al_truthy(hp2) && al_truthy(hs2)))) {
           return cons(null, cons(true, true));
         } else {
-          return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, hasSym);
+          return xalPreFormsSafeP(tail(forms), expSet, inMod, hp2, hs2);
         }
       } else if (al_equal(hn, "defmacro")) {
         const body = ((pairp(tail(f)) && pairp(tail(tail(f)))) ? tail(tail(tail(f))) : null);
@@ -1182,30 +1193,47 @@ function xalPreFormsSafeP(forms: unknown, expSet: unknown, inMod: boolean, hasPr
             ? (al_bool((!(al_eq(expSet, sym("star"))))) && al_bool((!expSet.has(mn))))
             : null
         );
-        if (al_truthy(xalPreAstHasSymP([body], "defmacro"))) {
+        const hp2 = (al_truthy(hasPriv) ? hasPriv : isPriv);
+        const hs2 = (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([body]));
+        if ((al_truthy(xalPreAstHasSymP([body], "defmacro")) || (al_truthy(hp2) && al_truthy(hs2)))) {
           return cons(null, cons(true, true));
         } else {
-          return xalPreFormsSafeP(tail(forms), expSet, inMod, (al_truthy(hasPriv) ? hasPriv : isPriv), (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([body])));
+          return xalPreFormsSafeP(tail(forms), expSet, inMod, hp2, hs2);
         }
       } else {
-        return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([f])));
+        const hs2 = (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([f]));
+        if ((al_truthy(hasPriv) && al_truthy(hs2))) {
+          return cons(null, cons(true, true));
+        } else {
+          return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, hs2);
+        }
       }
     }
   }
 }
 
-/** True when unit source `src` is safe for filtered macro-prelude extraction. */
+/** Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`. */
 // local
-function xalUnitSafeForFilteredPreP(src: string): boolean {
-  if ((!al_truthy(xalMayHaveDefmacroP(src)))) {
-    return true;
-  } else {
+function xalUnitPreSafety(src: string): [boolean, [boolean, boolean]] {
+  if (al_truthy(xalMayHaveDefmacroP(src))) {
     const pr = tryParseLisp(src);
-    return (
-      al_eq(al_at(pr, 0n), sym("ok"))
-        ? head(xalPreFormsSafeP(al_at(pr, 1n), sym("star"), null, null, null))
-        : null
-    );
+    if (al_eq(al_at(pr, 0n), sym("ok"))) {
+      return xalPreFormsSafeP(al_at(pr, 1n), sym("star"), null, null, null);
+    } else {
+      return cons(null, cons(true, true));
+    }
+  } else {
+    const low = stringDowncase(src);
+    if (((stringFind(low, "sym", 0n) < 0n) && (stringFind(low, "parse-lisp", 0n) < 0n))) {
+      return cons(true, cons(null, null));
+    } else {
+      const pr = tryParseLisp(src);
+      if (al_eq(al_at(pr, 0n), sym("ok"))) {
+        return cons(true, cons(null, xalPreAstCallsSymP(al_at(pr, 1n))));
+      } else {
+        return cons(null, cons(true, true));
+      }
+    }
   }
 }
 
@@ -1368,27 +1396,30 @@ function xalPreAddSrcImps(s: string, tokSet: XalStrset): XalStrset {
 }
 
 /**
- * Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+ * Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
  * Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
  * plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
  */
 // local
-function xalPreScanWl(wl: XalIntlist, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, seedP: boolean): [boolean, XalStrset] {
+function xalPreScanWl(wl: XalIntlist, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, seedP: boolean, hasPriv: boolean, hasSym: boolean): readonly unknown[] {
   if ((wl === null)) {
-    return cons(true, tokSet);
+    return [true, tokSet, hasPriv, hasSym];
   } else {
     const ent = (umap.get(head(wl)) ?? null);
     const s = head(ent);
     const u = tail(ent);
-    if ((!al_truthy(xalUnitSafeForFilteredPreP(s)))) {
-      return cons(null, tokSet);
+    const sf = xalUnitPreSafety(s);
+    const hp2 = (al_truthy(hasPriv) ? hasPriv : sf[1][0]);
+    const hs2 = (al_truthy(hasSym) ? hasSym : sf[1][1]);
+    if (((!al_truthy(sf[0])) || (al_truthy(hp2) && al_truthy(hs2)))) {
+      return [null, tokSet, true, true];
     } else {
       const ts1 = (
         (al_truthy(seedP) && (nth(5n, u) === null))
           ? xalPreAddSrcImps(s, xalPreAddExtRefs(nth(7n, u), tokSet))
           : xalPreScanToks(s, xalSkipShebang(s, al_len(s)), al_len(s), tokSet)
       );
-      return xalPreScanWl(tail(wl), umap, ts1, seedP);
+      return xalPreScanWl(tail(wl), umap, ts1, seedP, hp2, hs2);
     }
   }
 }
@@ -1410,9 +1441,9 @@ function xalPrePullDeps(i: bigint, n: bigint, umap: ReadonlyMap<bigint, unknown>
   }
 }
 
-/** Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present. */
+/** Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present. */
 // local
-function xalPreClosureLoop(wl: XalIntlist, n: bigint, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, rset: ReadonlyMap<bigint, boolean>, seedP: boolean): unknown {
+function xalPreClosureLoop(wl: XalIntlist, n: bigint, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, rset: ReadonlyMap<bigint, boolean>, seedP: boolean, hasPriv: boolean, hasSym: boolean): unknown {
   if ((wl === null)) {
     if ((al_len(rset) < n)) {
       return rset;
@@ -1420,12 +1451,12 @@ function xalPreClosureLoop(wl: XalIntlist, n: bigint, umap: ReadonlyMap<bigint, 
       return null;
     }
   } else {
-    const sc = xalPreScanWl(wl, umap, tokSet, seedP);
-    if ((!al_truthy(sc[0]))) {
+    const sc = xalPreScanWl(wl, umap, tokSet, seedP, hasPriv, hasSym);
+    if ((!(al_truthy(al_at(sc, 0n))))) {
       return null;
     } else {
-      const pr = xalPrePullDeps(0n, n, umap, sc[1], rset, null);
-      return xalPreClosureLoop(pr[1], n, umap, sc[1], pr[0], null);
+      const pr = xalPrePullDeps(0n, n, umap, al_at(sc, 1n), rset, null);
+      return xalPreClosureLoop(pr[1], n, umap, al_at(sc, 1n), pr[0], null, al_at(sc, 2n), al_at(sc, 3n));
     }
   }
 }
@@ -1458,8 +1489,13 @@ function xalPreSkipBalanced(s: string, i: bigint, n: bigint, depth: bigint): big
       } else {
         return xalPreSkipBalanced(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)));
       }
-    } else {
+    } else if (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n))) {
+      return xalPreSkipBalanced(s, al_wrap((i + 2n)), n, depth);
+    } else if (al_truthy(xalIsLispDelim(c))) {
       return xalPreSkipBalanced(s, al_wrap((i + 1n)), n, depth);
+    } else {
+      const [e, _up] = xalScanLispAtom(s, i, n, null);
+      return xalPreSkipBalanced(s, ((e > i) ? e : al_wrap((i + 1n))), n, depth);
     }
   }
 }
@@ -1589,7 +1625,7 @@ export function xalPrepareMacroFstatsWith(userPaths: unknown, fstats: unknown, s
           );
           const rset = (
             al_truthy(seed)
-              ? xalPreClosureLoop(al_at(seed, 2n), al_at(seed, 3n), al_at(seed, 0n), new Map(), al_at(seed, 1n), true)
+              ? xalPreClosureLoop(al_at(seed, 2n), al_at(seed, 3n), al_at(seed, 0n), new Map(), al_at(seed, 1n), true, null, null)
               : null
           );
           const [effP, effF, pt, xmeM, xmeI, err] = (

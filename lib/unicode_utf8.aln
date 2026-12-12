@@ -5,7 +5,7 @@
 ;;; of an ill-formed sequence with U+FFFD (Unicode 16.0 section 3.9, the WHATWG Encoding Standard practice).
 
 (module unicode_utf8
-  (export max-bytes limit-error dec bad-len cp-len push-cp valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
+  (export max-bytes limit-error dec bad-len cp-len push-cp push-cp3 flush-prefix valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
           prev-start ascii-step w2? w3? w4?)
   (import result :as res)
 
@@ -134,19 +134,29 @@
   (def cp-len ((cp i64)) -> i64
     (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
 
-  ;; Appends the UTF-8 encoding of scalar cp.
+  ;; Appends the UTF-8 encoding of a 3-byte BMP scalar (2048..65535) directly without range branches.
+  (def push-cp3 ((out !strbuf) (cp i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)))
+      (fxor 128 (fxand cp 63))))
+
+  ;; Initializes out (capacity n + (n >> sh)) on first write (copied == 0) and appends unchanged slice s[copied..pos).
+  (def flush-prefix ((s str) (n i64) (pos i64) (copied i64) (sh i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx= copied 0) (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n sh))) s 0 pos))
+      ((fx> pos copied) (strbuf-push-slice! out s copied pos))
+      (t out)))
+
+  ;; Appends the UTF-8 encoding of scalar cp using multi-byte word writes when possible.
   (def push-cp ((out !strbuf) (cp i64)) -> !strbuf
     (cond
       ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                                             (fxor 128 (fxand (fxshr cp 6) 63)))
-                          (fxor 128 (fxand cp 63))))
-      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
-                                               (fxor 128 (fxand (fxshr cp 6) 63)))
-                            (fxor 128 (fxand cp 63))))))
+      ((fx< cp 2048)
+       (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8))))
+      ((fx< cp 65536) (push-cp3 out cp))
+      (t (strbuf-push-u32! out
+           (fxor (fxor (fxor 240 (fxshr cp 18)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
+                 (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
 
   ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence.
   ;; Uses 7-byte SWAR ASCII + hardware i64-ctz + AVX2 bytes-find-non-ascii, and word-at-a-time 2/3-byte validation.
