@@ -3,6 +3,7 @@
 ;;; dump recorded from the reference reader, through both the sequential and the pmap-vec parallel path; then the
 ;;; schema, logical types, statistics, projection, selection, limits, row iterator and LIST/MAP flattening APIs.
 (import parquet :as pq)
+(import parquet_bits :as pb)
 (import parquet_meta :as m)
 (import parquet_delta :as pdel)
 (import parquet_pages :as pp)
@@ -218,8 +219,14 @@
          (ch (m/make-chunk lf 0 np 0 (len p-raw) 0 -1 (len p-raw) (m/make-stats nil nil nil nil nil) (list 0) 0))
          (p-ok (match (pp/scan-chunk p-raw ch (pp/make-budget 10485760 10000 100000))
                  ((r/Ok sc) (fx= (len (pp/scan-pages sc)) np))
+                 (_ nil)))
+         ;; Wide 20-bit literal group (160-bit BigInt accumulator in pack-group/emit-bytes/expt2).
+         (wvec (i64-vec-set (i64-vec-set (i64-vec-make 16 12345) 0 1048575) 7 524288))
+         (wenc (pb/hybrid-encode wvec 20))
+         (w-ok (match (pb/hybrid wenc 0 (len wenc) 20 1048575 16)
+                 ((r/Ok dv) (and (fx= (len dv) 16) (fx= (i64-vec-ref dv 0) 1048575) (fx= (i64-vec-ref dv 7) 524288)))
                  (_ nil))))
-    (and d-ok p-ok)))
+    (and d-ok p-ok w-ok)))
 
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro

@@ -29,8 +29,10 @@
     (cond ((fx<= digits 0) b)
           ((and (fixnump x) (fx>= x 0)) (hex-fx! x digits b))
           (t (let* ((p (expt16 (fx- digits 1) 1))
-                    (top (/ x p)))
-               (hex-int! (- x (* top p)) (fx- digits 1) (strbuf-push-byte! b (byte "0123456789abcdef" (mod top 16))))))))
+                    (top (/ x p))
+                    (d (mod top 16)))
+               (hex-int! (- x (* top p)) (fx- digits 1)
+                         (strbuf-push-byte! b (byte "0123456789abcdef" (if (fixnump d) d 0))))))))
 
   ;; 16^k as an exact integer.
   (def- expt16 ((k i64) (acc int)) -> int (if (fx<= k 0) acc (expt16 (fx- k 1) (* acc 16))))
