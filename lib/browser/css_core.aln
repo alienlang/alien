@@ -443,29 +443,31 @@
                (extract-all-urls-loop s (skip-css-string s (fx+ j 1) n (byte s j)) n depth ctx
                                       (cons-url (string-body s j n) acc))
                (extract-all-urls-loop s e n depth ctx acc))))
-          ((ident-start? s i n) (extract-ident-urls s i (ident-end s i n) n depth ctx acc))
+          ((ident-start? s i n)
+           (bind (ni nd nctx nacc) (extract-ident-urls s i (ident-end s i n) n depth ctx acc)
+             (extract-all-urls-loop s ni n nd nctx nacc)))
           (t (extract-all-urls-loop s (atom-end s i n) n depth ctx acc))))))
 
   ;; `extract-all-urls-loop` step for the identifier s[i, e): url(...) records its URL; image-set(),
   ;; -webkit-image-set() and src() make their string arguments URLs (CSS Images 4, CSS Values 4) and type() (a MIME
   ;; type) does not; any other function keeps its parent's context, so a var() fallback inside image-set() counts.
+  ;; Returns `(values next-i next-depth next-ctx next-acc)` so `extract-all-urls-loop` stays O(1)-stack in Wasm32.
   (def- extract-ident-urls ((s str) (i i64) (e i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str)))
-      -> (list str)
+      -> (values i64 i64 (list i64) (list str))
     (cond
-      ((not (and (fx< e n) (fx= (byte s e) 40))) (extract-all-urls-loop s e n depth ctx acc))
+      ((not (and (fx< e n) (fx= (byte s e) 40))) (values e depth ctx acc))
       ((ident-is? s i e "url")
        ;; A quoted argument is recorded once here and skipped (the function stays open); an unquoted one runs to its
        ;; first unescaped `)` (or the end).
        (let ((j (trim-l s (fx+ e 1) n)))
          (if (and (fx< j n) (or (fx= (byte s j) 34) (fx= (byte s j) 39)))
-           (extract-all-urls-loop s (skip-css-string s (fx+ j 1) n (byte s j)) n (fx+ depth 1) ctx
-                                  (cons-url (string-body s j n) acc))
+           (values (skip-css-string s (fx+ j 1) n (byte s j)) (fx+ depth 1) ctx (cons-url (string-body s j n) acc))
            (let ((rp (url-rp s j n)))
-             (extract-all-urls-loop s (if (fx< rp n) (fx+ rp 1) n) n depth ctx (cons-url (trim (sub s j rp)) acc))))))
+             (values (if (fx< rp n) (fx+ rp 1) n) depth ctx (cons-url (trim (sub s j rp)) acc))))))
       ((or (ident-is? s i e "image-set") (ident-is? s i e "-webkit-image-set") (ident-is? s i e "src"))
-       (extract-all-urls-loop s (fx+ e 1) n (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) t) acc))
-      ((ident-is? s i e "type") (extract-all-urls-loop s (fx+ e 1) n (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) nil) acc))
-      (t (extract-all-urls-loop s e n depth ctx acc))))
+       (values (fx+ e 1) (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) t) acc))
+      ((ident-is? s i e "type") (values (fx+ e 1) (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) nil) acc))
+      (t (values e depth ctx acc))))
 
   ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`).
   (def- extract-all-urls ((s str)) -> (list str)
