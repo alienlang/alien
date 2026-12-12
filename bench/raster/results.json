@@ -1,40 +1,152 @@
 {
-  "suite": "raster",
+  "c_sanitizers": true,
+  "cpu": 24,
   "rounds": 5,
-  "cpu": "24",
-  "load_before": "14.54 15.30 19.05",
-  "load_after": "15.46 15.48 19.09",
-  "toolchains": {
-    "c": "gcc 15.2.1 -O3 -march=native",
-    "go": "go 1.27.3",
-    "node": "node v24.19.0",
-    "python": "python 3.14.10 + numpy 2.5.5"
+  "schema": 1,
+  "suite": "raster",
+  "timing_mode": "in_process_kernel_and_wall_ms",
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3",
+    "node": "Node v24.19.0",
+    "python": "Python 3.14.10 / NumPy 2.5.5",
+    "sanitizer": "clang version 21.1.0"
   },
-  "checksums": {
-    "bezier_1024_500": "66d5606a2463",
-    "svg_shapes_only": "3d9b2e4ea3c4fd277a4409ac92ec0ce8898bf35fdc9d16c6ed4c539174792359",
-    "svg_with_ttf": "aa106ecaa10fed100979f93fa29325ee44687a1598528b198b965f9fde2f925c"
-  },
-  "median_ms": {
+  "uptime_after": "01:08:32 up 2 days, 14:01,  0 users,  load average: 12.67, 12.57, 13.60",
+  "uptime_before": "01:08:26 up 2 days, 14:01,  0 users,  load average: 12.82, 12.60, 13.62",
+  "workloads": {
     "bezier_1024_500_kernel": {
-      "alien": 88.8,
-      "c": 89.4,
-      "go": 133.1,
-      "node": 344.2,
-      "python_numpy_fills": 381.1
+      "arms": {
+        "Alien -O2": {
+          "median_ms": 89.312022,
+          "samples_ms": [
+            91.016249,
+            89.312022,
+            87.659553,
+            90.12725,
+            88.984168
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 85.822,
+          "samples_ms": [
+            103.062,
+            85.538,
+            85.822,
+            87.746,
+            85.686
+          ]
+        },
+        "Go": {
+          "median_ms": 135.474,
+          "samples_ms": [
+            154.796,
+            132.823,
+            135.474,
+            135.597,
+            133.185
+          ]
+        },
+        "Node.js": {
+          "median_ms": 342.239,
+          "samples_ms": [
+            361.257,
+            325.674,
+            337.06,
+            342.894,
+            342.239
+          ]
+        },
+        "Python NumPy (fills)": {
+          "median_ms": 382.587,
+          "samples_ms": [
+            382.587,
+            378.967,
+            380.906,
+            390.468,
+            388.281
+          ]
+        }
+      },
+      "checksum": "66d5606a246350acdae8dacffa216833b2324a8d1ed94a4e576ffed96ff425e3"
     },
     "bezier_1024_500_wall": {
-      "alien": 94.9,
-      "c": 109.7,
-      "go": 140.4,
-      "node": 386.7,
-      "python_numpy_fills": 470.5
+      "arms": {
+        "Alien -O2": {
+          "median_ms": 95.980928,
+          "samples_ms": [
+            97.790853,
+            95.980928,
+            94.361177,
+            96.425917,
+            95.249606
+          ]
+        },
+        "C -O3 -march=native": {
+          "median_ms": 106.488095,
+          "samples_ms": [
+            132.626447,
+            106.068623,
+            106.488095,
+            108.459965,
+            106.191588
+          ]
+        },
+        "Go": {
+          "median_ms": 143.05053,
+          "samples_ms": [
+            162.928572,
+            139.809266,
+            143.05053,
+            143.119433,
+            140.592317
+          ]
+        },
+        "Node.js": {
+          "median_ms": 384.797356,
+          "samples_ms": [
+            403.985039,
+            368.712226,
+            379.740048,
+            385.425091,
+            384.797356
+          ]
+        },
+        "Python NumPy (fills)": {
+          "median_ms": 473.269344,
+          "samples_ms": [
+            473.269344,
+            466.952969,
+            468.413149,
+            479.475211,
+            479.525647
+          ]
+        }
+      },
+      "checksum": "66d5606a246350acdae8dacffa216833b2324a8d1ed94a4e576ffed96ff425e3"
     },
     "svg_shapes_only_kernel": {
-      "alien": 10.9
+      "arms": {
+        "Alien -O2": {
+          "median_ms": 11.248223,
+          "samples_ms": [
+            11.248223
+          ]
+        }
+      },
+      "checksum": "3d9b2e4ea3c4fd277a4409ac92ec0ce8898bf35fdc9d16c6ed4c539174792359"
     },
     "svg_with_ttf_kernel": {
-      "alien": 19.7
+      "arms": {
+        "Alien -O2": {
+          "median_ms": 18.693239,
+          "samples_ms": [
+            18.693239
+          ]
+        }
+      },
+      "checksum": "aa106ecaa10fed100979f93fa29325ee44687a1598528b198b965f9fde2f925c"
     }
   }
 }
