@@ -628,16 +628,40 @@
     ((fx= (byte a i) (byte b i)) (str-lt-lp a b (fx+ i 1) na nb))
     (t (fx< (byte a i) (byte b i)))))
 
-;; Canonical lexicographical insertion sort of tensor key names (deterministic ALNO1 optimizer state layout).
-(def- ins-str-sorted ((s str) (xs (list str))) -> (list str)
-  (cond
-    ((null xs) (list s))
-    ((str-lt-lp s (car xs) 0 (len s) (len (car xs))) (cons s xs))
-    (t (cons (car xs) (ins-str-sorted s (cdr xs))))))
+;; Tail-recursive reverse-append of ys onto acc (O(1) Wasm32 stack).
+(def- rev-append-strs ((ys (list str)) (acc (list str))) -> (list str)
+  (if (null ys) acc (rev-append-strs (cdr ys) (cons (car ys) acc))))
 
-;; Sort a list of strings in ascending lexicographical order.
-(def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) acc (sort-str-list (cdr xs) (ins-str-sorted (car xs) acc))))
+;; Tail-recursive merge of two ascending string lists into ascending order (O(1) Wasm32 stack).
+(def- merge-str-lists ((a (list str)) (b (list str)) (rev (list str))) -> (list str)
+  (cond
+    ((null a) (rev-append-strs rev b))
+    ((null b) (rev-append-strs rev a))
+    ((str-lt-lp (car b) (car a) 0 (len (car b)) (len (car a)))
+     (merge-str-lists a (cdr b) (cons (car b) rev)))
+    (t (merge-str-lists (cdr a) b (cons (car a) rev)))))
+
+;; One pairwise bottom-up merge pass over a list of sorted string runs (O(1) Wasm32 stack).
+(def- merge-str-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (car runs) acc))
+    (t (merge-str-pass (cdr (cdr runs)) (cons (merge-str-lists (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Repeatedly merge runs until a single sorted list remains (O(N log N) time, O(1) Wasm32 stack).
+(def- merge-str-runs ((runs (list (list str)))) -> (list str)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (merge-str-runs (merge-str-pass runs nil)))))
+
+;; Wrap each string in xs into a singleton run for bottom-up merge sort.
+(def- wrap-str-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null xs) acc (wrap-str-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Sort a list of strings in ascending lexicographical order in O(N log N) time and O(1) Wasm32 stack.
+(def- sort-str-list ((xs (list str)) (_acc (list str))) -> (list str)
+  (merge-str-runs (wrap-str-runs xs nil)))
 
 ;; Sum total parameter count across ordered keys ks.
 (def- sum-param-numel ((ks (list str)) (ps (map str alnm/AlnmTensor)) (acc i64)) -> i64
@@ -1363,10 +1387,13 @@
                      (match (decode-alno1 opt-b64 total-params)
                        ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
                        ((res/Ok ost)
-                        (let* ((prev-step
-                                 (if (equal opt-name "sgd")
-                                   (let ((st0 (json/json-get-int obj "step" 0))) (if (fx>= st0 0) st0 0))
-                                   (at ost 0)))
+                        (let* ((has-st (has obj "step"))
+                               (st-raw (if has-st (get obj "step") 0))
+                               (sgd-st-ok (or (not (equal opt-name "sgd")) (not has-st)
+                                              (and (fixnump st-raw) (fx>= st-raw 0) (fx< st-raw 1000000000)))))
+                          (if (not sgd-st-ok)
+                            (write-out (err-json "ml_train_step: step must be an integer in 0..999999999") out-buf out-cap)
+                            (let* ((prev-step (if (equal opt-name "sgd") (if has-st st-raw 0) (at ost 0)))
                                (step1 (fx+ prev-step 1))
                                (bc1 (f64- 1.0 (mp/pow 0.9 (f64 step1))))
                                (sv-bc2 (f64sqrt (f64- 1.0 (mp/pow 0.999 (f64 step1)))))
@@ -1409,7 +1436,7 @@
                                      ",\"vir_loss\":" (str (car vvg))
                                      ",\"opt_state_b64\":" (json/quote-str ost-b64)
                                      ",\"pack_b64\":" (json/quote-str (crypto/base64-encode out-raw)) "}")
-                                out-buf out-cap)))))))))))))))))))
+                                out-buf out-cap)))))))))))))))))))))
 
 ;; Evaluate ALNM1 kind=1 models on a validation/test split vs explicit heuristic baselines.
 ;; Ranks raw logits directly for ROC-AUC and computes exact BCE-with-logits loss (zero sigmoid saturation!).

@@ -590,16 +590,8 @@
   (def- g-rh-min-v ((rh &i32-vec) (bn-off i64) (v i64) (best i64)) -> i64
     (if (fx< v 0) best (g-rh-min-v rh bn-off (i32-vec-ref rh (fx+ bn-off v)) (if (fx< v best) v best))))
 
-  ;; Redistribute linked list starting at v into buckets 0..b-1 relative to new last, then resume g-dijk-loop.
-  (def- g-rh-redist ((m !i64-vec) (rh !i32-vec) (n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec)
-                     (last i64) (mask i64) (v i64)) -> !i64-vec
-    (if (fx< v 0) (g-dijk-loop m rh n off to ws last mask 0 0 0 0)
-      (let* ((nx (i32-vec-ref rh (fx+ (fx+ 60 n) v)))
-             (d (i64-vec-ref m v))
-             (nb (g-rh-bucket d last)))
-        (g-rh-redist m (g-rh-link rh n nb v) n off to ws last (fxor mask (fxshl 1 nb)) nx))))
-
-  ;; Single-function Radix-Heap Dijkstra keeping m (dist/parent) and rh (radix buckets) 100% unique.
+  ;; Single-function Radix-Heap Dijkstra keeping m (dist/parent) and rh (radix buckets) 100% unique (O(1) Wasm32 stack).
+  ;; State: i < end relaxes arcs [i, end); end == -1 redistributes bucket list starting at vertex i; else pops next vertex.
   (def- g-dijk-loop ((m !i64-vec) (rh !i32-vec) (n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec)
                      (last i64) (mask i64) (u i64) (du i64) (i i64) (end i64)) -> !i64-vec
     (cond
@@ -621,6 +613,13 @@
                          (m1 (if (and (fx< pr 0) (fx< nx 0)) (fxand mask (fxxor -1 (fxshl 1 old-b))) mask))
                          ((rh !i32-vec) (if (fx>= pr 0) (i32-vec-set rh (fx+ bn-off pr) nx) (i32-vec-set rh old-b nx))))
                     (g-dijk-loop m (g-rh-link rh n new-b v) n off to ws last (fxor m1 (fxshl 1 new-b)) u du (fx+ i 1) end))))))))
+      ((fx= end -1)
+       (if (fx< i 0)
+         (g-dijk-loop m rh n off to ws last mask 0 0 0 0)
+         (let* ((nx (i32-vec-ref rh (fx+ (fx+ 60 n) i)))
+                (d (i64-vec-ref m i))
+                (nb (g-rh-bucket d last)))
+           (g-dijk-loop m (g-rh-link rh n nb i) n off to ws last (fxor mask (fxshl 1 nb)) 0 0 nx -1))))
       ((fx= mask 0) m)
       ((fx= (fxand mask 1) 1)
        (let* ((hd (i32-vec-ref rh 0)) (bn-off (fx+ 60 n)) (hnx (i32-vec-ref rh (fx+ bn-off hd))))
@@ -635,13 +634,14 @@
       (t (let* ((b (i64-ctz mask)) (hd (i32-vec-ref rh b)) (bn-off (fx+ 60 n))
                 (nlast (g-rh-bmin m rh bn-off hd (graph-infinity)))
                 (m-clr (fxand mask (fxxor -1 (fxshl 1 b)))))
-           (g-rh-redist m (i32-vec-set rh b -1) n off to ws nlast m-clr hd)))))
+           (g-dijk-loop m (i32-vec-set rh b -1) n off to ws nlast m-clr 0 0 hd -1)))))
 
-  ;; Rejects even a negative edge outside the source component, then runs indexed Radix-Heap Dijkstra.
+  ;; Rejects unweighted or negative-edge graphs, then runs indexed Radix-Heap Dijkstra.
   (def (graph-dijkstra a) ((g Graph) (source a)) -> (res/Result Paths str)
     (let ((n (graph-n g)))
       (cond
         ((not (valid-vertex source n)) (res/Err "graph: source vertex out of range"))
+        ((fx< (len (graph-weights g)) (len (graph-to g))) (res/Err "graph: Dijkstra requires an edge-weighted graph"))
         ((graph-negative-p g) (res/Err "graph: Dijkstra requires nonnegative weights"))
         (t (let* ((src (int source))
                   ((m !i64-vec) (i64-vec-set (init-dist (i64-vec-make (fxshl n 1) -1) 0 n) src 0))
@@ -687,10 +687,12 @@
   ;; Frontier Bellman-Ford handles signed weights and ignores cycles unreachable from the source.
   (def (graph-bellman-ford a) ((g Graph) (source a)) -> (res/Result Paths str)
     (let ((n (graph-n g)))
-      (if (not (valid-vertex source n)) (res/Err "graph: source vertex out of range")
-        (let* ((src (int source)) (base (fx* 2 n))
-               ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 6 n) 1) -1) 0 n)))
-          (bf-rounds g (put (put m src 0) base src) src base (fx* 3 n) 1 1)))))
+      (cond
+        ((not (valid-vertex source n)) (res/Err "graph: source vertex out of range"))
+        ((fx< (len (graph-weights g)) (len (graph-to g))) (res/Err "graph: Bellman-Ford requires an edge-weighted graph"))
+        (t (let* ((src (int source)) (base (fx* 2 n))
+                  ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 6 n) 1) -1) 0 n)))
+             (bf-rounds g (put (put m src 0) base src) src base (fx* 3 n) 1 1))))))
 
   ;; Walks backward and prepends to produce source-to-target order without a stack or reversal.
   (def- path-walk ((parents &i64-vec) (src i64) (v i64) (acc (list i64))) -> (list i64)
