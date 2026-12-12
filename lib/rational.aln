@@ -218,19 +218,28 @@
   (def- digits-over-loop ((n int) (mx i64)) -> bool
     (cond ((< n (dc/pow10 330)) (fx> (dc/ndigits n) mx)) ((fx< mx 330) t) (t (digits-over-loop (/ n (dc/pow10 330)) (fx- mx 330)))))
 
-  ;; a^k for an integer k; Err for 0^negative or when the result would exceed the digit limit (estimated
-  ;; from the operand sizes before any multiplication).
+  ;; a^k for an integer k; Err for 0^negative or when the result would exceed the digit limit (pre-checked
+  ;; from operand bit lengths before exponentiation and verified against max-digits).
   (def rat-pow ((lim RatLimits) (a Rat) (k int)) -> (r/Result Rat str)
-    (let* ((n (rat-num a)) (d (rat-den a)) (ak (iabs k))
+    (let* ((n (rat-num a))
+           (d (rat-den a))
+           (ak (iabs k))
+           (mx (ratlimits-max-digits lim))
            (bits (fx- (nbits (if (> (iabs n) d) (iabs n) d)) 1)))
       (cond
         ((= k 0) (r/Ok (make-rat 1 1)))
         ((= n 0) (if (< k 0) (r/Err "rational: ZeroDivisionError: zero to a negative power") (r/Ok (make-rat 0 1))))
         ((and (= d 1) (or (= n 1) (= n -1))) (r/Ok (make-rat (if (and (= n -1) (= (mod ak 2) 1)) -1 1) 1)))
-        ((> (* (* ak bits) 3) (* 10 (ratlimits-max-digits lim))) (r/Err "rational: limit: power too large"))
-        (t (let ((pn (ipow n ak)) (pd (ipow d ak)))
-             (if (> k 0) (r/Ok (make-rat pn pd))
-               (r/Ok (if (< pn 0) (make-rat (- 0 pd) (- 0 pn)) (make-rat pd pn)))))))))
+        ((> (* (* ak bits) 301029) (* 1000000 mx)) (r/Err "rational: limit: power too large"))
+        (t
+         (let ((pn (ipow n ak))
+               (pd (ipow d ak)))
+           (cond
+             ((or (idigits-over pn mx) (idigits-over pd mx))
+              (r/Err "rational: limit: power too large"))
+             ((> k 0) (r/Ok (make-rat pn pd)))
+             (t
+              (r/Ok (if (< pn 0) (make-rat (- 0 pd) (- 0 pn)) (make-rat pd pn))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Comparison and rounding
