@@ -112,6 +112,23 @@
              (max-prog-eval-depth p (cdr sts) rem1 db)))
           (_ (max-prog-eval-depth p (cdr sts) rem-b d1))))))
 
+  ;; Compute exact maximum GPR eval-stack slot depth needed across all steps of `p` (including LICM-unrolled bodies).
+  (def- max-prog-gpr-eval-depth ((p sc/Program) (sts (list ir/Step)) (rem-b i64) (acc i64)) -> i64
+    (if (null sts) acc
+      (let* ((st (car sts))
+             (d-raw (vec/stmts-gpr-eval-depth (ir/step-body st) 0))
+             (d1 (if (fx> d-raw acc) d-raw acc)))
+        (match (ir/step-kind st)
+          ((ir/SKFrame)
+           (let* ((cap (if (fx< rem-b 512) rem-b 512))
+                  (spr (opt/step-split-licm-budget (sc/program-kernel p) st cap))
+                  (sp (car spr))
+                  (rem1 (fx- rem-b (fx- cap (cdr spr))))
+                  (dh (vec/stmts-gpr-eval-depth (car sp) d1))
+                  (db (vec/stmts-gpr-eval-depth (cdr sp) dh)))
+             (max-prog-gpr-eval-depth p (cdr sts) rem1 db)))
+          (_ (max-prog-gpr-eval-depth p (cdr sts) rem-b d1))))))
+
   ;; Lookup `assoc` list `(list (pair i64 (list str)))` for block buffer region names of step `si`.
   (def- find-blk-rns ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
     (cond
@@ -781,8 +798,10 @@
            (fpsr-off 216)
            (out-base 224)
            (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
-           (max-dep (max-prog-eval-depth p sts 2048 1))
-           (eval-bytes (fx* (fx+ max-dep 2) 16))
+           (max-v-dep (max-prog-eval-depth p sts 2048 1))
+           (max-gpr-dep (max-prog-gpr-eval-depth p sts 2048 1))
+           (max-dep (if (fx> max-v-dep max-gpr-dep) max-v-dep max-gpr-dep))
+           (eval-bytes (fx* (fx+ max-dep 4) 16))
            (loc-base (fx+ eval-base eval-bytes))
            (ctx-io (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap))
            (lp0 (ex/lp-new))

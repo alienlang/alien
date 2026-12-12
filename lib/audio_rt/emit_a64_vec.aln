@@ -209,11 +209,13 @@
          nil))
       ((ir/IMask k _) (if (and (fx>= k 0) (fx<= k 30)) (cons 0 (fx- (fxshl 1 k) 1)) nil))
       ((ir/IClamp lo hi a)
-       (if-some (pa (iexpr-bounds ib a))
-         (let ((l1 (if (fx> (car pa) lo) (car pa) lo))
-               (h1 (if (fx< (cdr pa) hi) (cdr pa) hi)))
-           (if (fx<= l1 h1) (cons l1 h1) (cons lo hi)))
-         (cons lo hi)))))
+       (if (fx> lo hi)
+         nil
+         (if-some (pa (iexpr-bounds ib a))
+           (let ((l1 (if (fx> (car pa) lo) (car pa) lo))
+                 (h1 (if (fx< (cdr pa) hi) (cdr pa) hi)))
+             (if (fx<= l1 h1) (cons l1 h1) (cons lo hi)))
+           (cons lo hi))))))
 
   ;; True when `ix` is provably non-negative in signed 32-bit arithmetic (allows zero-ext indexing without `sxtw`).
   (def ix-nonneg-p ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> bool
@@ -692,10 +694,13 @@
            (ib1 (if-some (b0 bd) (map-put ib nm b0) (map-del ib nm))))
       (make-CseState ib1 (CseState-kregs cs) ixc1 (CseState-kvecs cs) kr)))
 
-  ;; Build `CseState` for entering `SFor vn n` with new `kregs`, `ixc`, `kvecs`.
-  (def cse-for-enter ((cs CseState) (vn str) (n i64) (kregs (map str i64))
+  ;; Build `CseState` for entering `SFor`/`SLoopExit` `vn n` with new `kregs`, `ixc`, `kvecs`.
+  ;; Only records `vn -> [0, n-1]` when `n >= 1` and `vn` is not mutated by `SSet` in the loop body.
+  (def cse-for-enter ((cs CseState) (vn str) (n i64) (muts (list str)) (kregs (map str i64))
                       (ixc (map str i64)) (kvecs (map str i64))) -> CseState
-    (let ((ib1 (if (fx>= n 1) (map-put (CseState-ib cs) vn (cons 0 (fx- n 1))) (map-del (CseState-ib cs) vn))))
+    (let ((ib1 (if (and (fx>= n 1) (null (member vn muts)))
+                 (map-put (CseState-ib cs) vn (cons 0 (fx- n 1)))
+                 (map-del (CseState-ib cs) vn))))
       (make-CseState ib1 kregs ixc kvecs (CseState-kranges cs))))
 
   ;; Hoist `KConst` region base addresses `ks` via `adrp+add` into free GPRs from `lp`.
@@ -922,6 +927,11 @@
          (_ nil)))
       (t nil)))
 
+  ;; True when `cs` contains at least one `RCRing` channel (required for cursor mode so `w4` is initialized).
+  (def- ro-has-ring-p ((cs (list ReadoutChan))) -> bool
+    (if (null cs) nil
+      (match (car cs) ((RCRing _ _) t) (_ (ro-has-ring-p (cdr cs))))))
+
   ;; Analyze `p` for the bulk NEON ring-readout / constant-broadcast fast path (`nil` if ineligible).
   (def try-bulk-readout ((p sc/Program)) -> (? BulkReadoutPlan)
     (let* ((k (sc/program-kernel p))
@@ -949,13 +959,17 @@
                    nil
                    (let ((sp (ro-split-souts (cdr body) nil)))
                      (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
-                       ;; Clamp mode requires cursor provably in `[0, bsz)` (zero-init, no resets, in-range stores).
+                       ;; Clamp mode requires node-owned cursor (`KState`/`KScratch`) provably in `[0, bsz)`.
                        (if (and (not (cdr tm))
-                                (or (ro-other-step-bad-cursor-p sts fsi 0 idx-rn idx-off (car tm))
+                                (or (not (ir/rkind-node-owned-p (ir/region-kind irg)))
+                                    (ro-other-step-bad-cursor-p sts fsi 0 idx-rn idx-off (car tm))
                                     (ro-has-reset-p (sc/program-resets p) idx-rn)))
                          nil
                          (if-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
-                           (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs) nil))
+                           (if (ro-has-ring-p cs)
+                             (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs)
+                             nil)
+                           nil))
                        nil)))
                  nil))
               (_ nil)))))))
