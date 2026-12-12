@@ -865,6 +865,21 @@
       (ck "nested filter depth 500 succeeds under max-depth 512 (O(1) stack)"
           (match (jp/jpath-query-opts q500 d502 o512) ((res/Ok xs) (fx= (len xs) 1)) (_ nil))))))
 
+;; Direct codec fast-path checks: Clinger decimal floats (-0.0, 15/16-digit, malformed) and 0..6-element arrays.
+(def- t-codec-fast ((tl Tally)) -> Tally
+  (let ((neg0 (pj "-0.0"))
+        (pos0 (pj "0.0")))
+    (->> tl
+      (ck "codec -0.0 differs from 0.0" (not (jp/jval-identical? neg0 pos0)))
+      (ck "codec 19.99 exact" (jp/jval-identical? (pj "19.99") (jp/JFloat 19.99)))
+      (ck "codec -123.456789012 exact" (jp/jval-identical? (pj "-123.456789012") (jp/JFloat -123.456789012)))
+      (ck "codec 16-digit decimal fallback" (jp/jval-identical? (pj "1234567890123.456") (jp/JFloat 1234567890123.456)))
+      (ck "codec malformed trailing dot" (res/err-p (jp/jval-parse "1.")))
+      (ck "codec leading zero float" (res/err-p (jp/jval-parse "01.5")))
+      (ck "codec arrays 0..6 roundtrip"
+          (equal (jp/jval-stringify (pj "[[],[1],[1,2],[1,2,3],[1,2,3,4],[1,2,3,4,5],[1,2,3,4,5,6]]"))
+                 (res/Ok "[[],[1],[1,2],[1,2,3],[1,2,3,4],[1,2,3,4,5],[1,2,3,4,5,6]]"))))))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -880,7 +895,8 @@
               (t-invalid)
               (t-caps)
               (t-review)
-              (t-nested-filter-o1-stack))))
+              (t-nested-filter-o1-stack)
+              (t-codec-fast))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
