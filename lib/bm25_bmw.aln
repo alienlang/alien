@@ -103,13 +103,21 @@
   ;; Query term extraction & canonicalization (sorted unique (tid . qtf) pairs)
   ;; ---------------------------------------------------------------------------
 
+  ;; Prepends reversed prefix acc onto sorted tail xs in O(1) stack.
+  (def- rev-onto-qterms ((acc (list (pair i64 i64))) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null acc) xs (rev-onto-qterms (cdr acc) (cons (car acc) xs))))
+
+  ;; Tail-recursive insertion of tid into ascending-sorted (tid . qtf) list xs (O(1) Wasm32 stack).
+  (def- insert-qterm-acc ((tid i64) (xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null xs) (rev-onto-qterms acc (list (cons tid 1))))
+      ((fx= tid (car (car xs))) (rev-onto-qterms acc (cons (cons tid (fx+ (cdr (car xs)) 1)) (cdr xs))))
+      ((fx< tid (car (car xs))) (rev-onto-qterms acc (cons (cons tid 1) xs)))
+      (t (insert-qterm-acc tid (cdr xs) (cons (car xs) acc)))))
+
   ;; Inserts tid into an ascending-sorted (tid . qtf) list, incrementing qtf on duplicates.
   (def- insert-qterm ((tid i64) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (cond
-      ((null xs) (list (cons tid 1)))
-      ((fx= tid (car (car xs))) (cons (cons tid (fx+ (cdr (car xs)) 1)) (cdr xs)))
-      ((fx< tid (car (car xs))) (cons (cons tid 1) xs))
-      (t (cons (car xs) (insert-qterm tid (cdr xs))))))
+    (insert-qterm-acc tid xs nil))
 
   ;; Local ASCII alphanumeric predicate for fast query scanning (bytes guaranteed in [0..127]).
   (def- qalnum? ((b i64)) -> bool
