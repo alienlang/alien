@@ -589,9 +589,9 @@
   (def- line-set () -> Ranges
     (list (cons 10 10) (cons 13 13) (cons 8232 8233)))
 
-  ;; Every code point.
+  ;; Every Unicode scalar value (excluding UTF-16 surrogates U+D800..U+DFFF).
   (def- all-set () -> Ranges
-    (list (cons 0 1114111)))
+    (list (cons 0 55295) (cons 57344 1114111)))
 
   ;; Translates the class whose body starts at p[i] into (end . translated-fragment).
   (def- ecma-class ((p str) (i i64) (n i64)) -> (res/Result (pair i64 str) str)
@@ -731,11 +731,13 @@
       ((fx< (cdr (car rs)) 128) (wide-part (cdr rs) acc))
       (t (wide-part (cdr rs) (utf8-split (if (fx< (car (car rs)) 128) 128 (car (car rs))) (cdr (car rs)) acc)))))
 
-  ;; Adds the UTF-8 byte-range sequences matching code points lo..hi (at least 0x80) to acc: split at the encoded
-  ;; length boundaries, then wherever a continuation position would not span a whole byte range.
+  ;; Adds the UTF-8 byte-range sequences matching scalar values lo..hi (at least 0x80, excluding UTF-16 surrogates)
+  ;; to acc: split at surrogate and encoded length boundaries, then wherever a continuation position would not span
+  ;; a whole byte range.
   (def- utf8-split ((lo i64) (hi i64) (acc (list str))) -> (list str)
     (cond
       ((fx> lo hi) acc)
+      ((and (fx<= lo 57343) (fx>= hi 55296)) (utf8-split 57344 hi (utf8-split lo 55295 acc)))
       ((and (fx< lo 2048) (fx>= hi 2048)) (utf8-split 2048 hi (utf8-split lo 2047 acc)))
       ((and (fx< lo 65536) (fx>= hi 65536)) (utf8-split 65536 hi (utf8-split lo 65535 acc)))
       (t (utf8-cont lo hi (utf8-len lo) 1 acc))))

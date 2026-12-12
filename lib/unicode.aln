@@ -426,14 +426,14 @@
     `(let ((w# ,w))
        (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
 
-  ;; Tight 7-byte SWAR printable-ASCII run scanner for display-width, preserving the last open byte for VS16 keycaps.
-  (def- width-ascii7 ((s str) (n i64) (i i64) (amb i64) (first i64) (acc i64)) -> i64
+  ;; Tight 7-byte SWAR printable-ASCII run scanner for display-width, returning (values next-i last-first next-acc).
+  (def- width-ascii7 ((s str) (n i64) (i i64) (first i64) (acc i64)) -> (values i64 i64 i64)
     (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
-      (width-ascii7 s n (fx+ i 7) amb (byte s (fx+ i 6)) (fx+ acc 7))
-      (width-scan s n i amb 0 first 1 nil nil acc)))
+      (width-ascii7 s n (fx+ i 7) (byte s (fx+ i 6)) (fx+ acc 7))
+      (values i first acc)))
 
   ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy).
-  ;; Enters 7-byte SWAR only on printable ASCII runs so non-ASCII text never pays extra loads.
+  ;; Enters 7-byte SWAR only on printable ASCII runs and stays self-tail-recursive for O(1) Wasm32 stack.
   (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64))
                     -> i64
     (if (fx>= i n)
@@ -444,7 +444,8 @@
             (width-scan s n (fx+ i 1) amb 0 first (fx+ pos 1) ri vs acc)
             (let ((acc1 (fx+ acc (cluster-cols first ri vs amb))))
               (if (and (fx<= (fx+ i 8) n) (printable7? (bytes-u56-at s (fx+ i 1))))
-                (width-ascii7 s n (fx+ i 8) amb (byte s (fx+ i 7)) (fx+ acc1 7))
+                (bind ((i2 i64) (f2 i64) (a2 i64)) (width-ascii7 s n (fx+ i 8) (byte s (fx+ i 7)) (fx+ acc1 7))
+                  (width-scan s n i2 amb 0 f2 1 nil nil a2))
                 (width-scan s n (fx+ i 1) amb 0 b 1 nil nil acc1))))
           (let ((d (u/dec s i n)))
             (if (fx< d 0)
@@ -452,15 +453,10 @@
                 (if (fx= (fxand st 15) 7)
                   (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc)
                   (width-scan s n j amb 0 65533 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))))
-              (width-step s n (fx+ i (fxand d 7)) amb st first pos ri vs acc (fxshr d 3))))))))
-
-  ;; width-scan over the scalar cp, which ends at byte j: a grapheme state step that opens a cluster or extends one.
-  (def- width-step ((s str) (n i64) (j i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64)
-                    (cp i64)) -> i64
-    (let ((r (sg/grapheme-step st cp)))
-      (if (fx>= r 512)
-        (width-scan s n j amb (fxand r 511) cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))
-        (width-scan s n j amb r first (fx+ pos 1) (or ri (and (fx= pos 1) (ri? cp))) (or vs (fx= cp 65039)) acc))))
+              (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (r (sg/grapheme-step st cp)))
+                (if (fx>= r 512)
+                  (width-scan s n j amb (fxand r 511) cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))
+                  (width-scan s n j amb r first (fx+ pos 1) (or ri (and (fx= pos 1) (ri? cp))) (or vs (fx= cp 65039)) acc)))))))))
 
   ;; Columns of x on a terminal: the sum over its grapheme clusters, each as wide as its first character, or 2 for
   ;; an emoji with U+FE0F or a regional-indicator flag pair; each maximal ill-formed subpart counts as U+FFFD (an
