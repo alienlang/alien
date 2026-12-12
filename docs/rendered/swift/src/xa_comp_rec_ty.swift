@@ -430,17 +430,15 @@ func xaGtrecNegClaimP(_ fields: Any?, _ subst: Any?) -> Any? {
     }
 }
 
-/// Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-/// binds an open `(map K V)` value variable to.
+/// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+/// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 func xaGtrecCommonType(_ fields: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
     if fields == nil {
         return acc
     } else if acc == "none" {
-        return xaGtrecCommonType(fields.1, subst, xaGtypResolveEval(nth(2, fields.0), subst, nil))
-    } else if xaGtypResolveEval(nth(2, fields.0), subst, nil) == acc {
-        return xaGtrecCommonType(fields.1, subst, acc)
+        return xaGtrecCommonTypeClose(fields, subst)
     } else {
-        return nil
+        return xaGtrecCommonTypeLoop(fields, subst, acc)
     }
 }
 

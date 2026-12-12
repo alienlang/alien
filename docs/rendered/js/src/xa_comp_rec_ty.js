@@ -483,18 +483,16 @@ function xaGtrecNegClaimP(fields, subst) {
 }
 
 /**
- * Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
- * binds an open `(map K V)` value variable to.
+ * Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+ * protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
  */
 function xaGtrecCommonType(fields, subst, acc) {
   if ((fields === null)) {
     return acc;
   } else if (al_eq(acc, sym("none"))) {
-    return xaGtrecCommonType(tail(fields), subst, xaGtypResolveEval(nth(2n, head(fields)), subst, null));
-  } else if (al_equal(xaGtypResolveEval(nth(2n, head(fields)), subst, null), acc)) {
-    return xaGtrecCommonType(tail(fields), subst, acc);
+    return xaGtrecCommonTypeClose(fields, subst);
   } else {
-    return null;
+    return xaGtrecCommonTypeLoop(fields, subst, acc);
   }
 }
 

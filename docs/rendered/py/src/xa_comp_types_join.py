@@ -2986,8 +2986,7 @@ def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
         mr = xa_gtyp_strict_pid_merge2(tval, el0, el0, dyn2, state[10])
         return cons(["g", "vec", [head(mr)]], tail(mr))
     elif (al_equal(t0, "vec") or (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "vec"))):
-        dyn2 = xa_gtyp_chk_arg_pairs(hn, [t1], ["i64"], state, dyn)
-        return cons(xa_gtyp_vecset_widen(t0, tval, "vec", head(dyn2)), dyn2)
+        return xa_gtyp_vecset_het_arm(hn, t0, t1, tval, state, dyn)
     elif (al_truthy(xa_gtyp_vec_tp_p(t0)) or
         (stringp(xa_gtyp_tp_ref_kind(t0)) and al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(t0))))):
         dyn2 = xa_gtyp_chk_arg_pairs(hn, [t1], ["i64"], state, dyn)
@@ -3807,8 +3806,7 @@ def xa_gtyp_eval_std_poly(hn, argc, args_orig, arg_vals, state, dyn):
                 else:
                     return xa_gtyp_tuple_getor_slot(hn, tdef, nth(ridx, ts), state, dyn1)
             else:
-                _k = xa_gtyp_neg_kept_chk(hn, [t0, tdef], None, state, head(dyn1))
-                return cons(None, dyn1)
+                return xa_gtyp_tuple_getor_dyn(hn, t0, ts, tdef, state, dyn1)
         else:
             gid = tail(dyn)
             uv = ["uv", gid]

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1358,16 +1358,20 @@ function xaGtypEvalVecrefSlot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn)
         const tmap = xaGtypBindTmap(nth(1n, tm), nth(2n, t0), null);
         return cons(xaGtypRawEval(nth((idx - 1n), rawfields), tmap, st0, null), dyn1);
       } else {
-        return cons(null, dyn1);
+        return cons((al_truthy(al_vec_ref(state, 10n)) ? "__unk__" : null), dyn1);
       }
     } else {
       const tmap = xaGtypBindTmap(nth(1n, tm), nth(2n, t0), null);
-      return cons(xaGtypAdtSlotType(nth(2n, tm), idx, tmap, st0), dyn1);
+      return xaGtypAdtConstSlot(nth(2n, tm), idx, tmap, st0, state, dyn1);
     }
   } else if ((stringp(t0) && al_truthy(xaTypIsStructP(t0)))) {
     const tm = xaSbGetVal((" ?typmeta:" + al_sub(t0, 7n, al_len(t0))), st0);
     if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
       return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), xaGtypTmOwnTmap(tm), st0, null), dyn1);
+    } else if (((!(tm === null)) && al_truthy(nth(3n, tm)))) {
+      return xaGtypAdtConstSlot(nth(2n, tm), idx, xaGtypTmOwnTmap(tm), st0, state, dyn1);
+    } else if (((!(tm === null)) && al_truthy(al_vec_ref(state, 10n)))) {
+      return cons("__unk__", dyn1);
     } else {
       return xaGtypNomAtType(t0, idx, tm, st0, dyn1);
     }
@@ -1394,9 +1398,9 @@ function xaGtypAppendJoinStrict(xs, acc, dyn) {
 }
 
 /**
- * Collects element types from `append` operands that are typed lists `("g" "list" (E))`, single-element pairs
- * `("g" "pair" (A "nil"))`, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when
- * any element carries a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
+ * Collects element types from `append` operands that are typed lists `("g" "list" (E))`, proper `("g" "pair" ...)`
+ * spines, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when any element carries
+ * a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
  */
 function xaGtypAppendStrictElems(xs, subst, acc, hasStrict) {
   if ((xs === null)) {
@@ -1424,14 +1428,23 @@ function xaGtypAppendStrictElems(xs, subst, acc, hasStrict) {
     } else if ((pairp(d) &&
       al_equal(head(d), "g") &&
       al_equal(nth(1n, d), "pair") &&
-      al_equal(xaListLen(nth(2n, d)), 2n) &&
-      al_equal(xaGtypDeref(nth(1n, nth(2n, d)), subst), "nil"))) {
-      const el = head(nth(2n, d));
-      return xaGtypAppendStrictElems(tail(xs), subst, cons(el, acc), (
-        al_truthy(hasStrict)
-          ? hasStrict
-          : al_or(xaGtypTypeHasTypedPidP(el, subst), () => xaGtypTypeHasTpP(el, subst))
-      ));
+      al_equal(xaListLen(nth(2n, d)), 2n))) {
+      const sp = xaGtypPairSpine(d, subst, null);
+      const es = head(sp);
+      const tl = tail(sp);
+      const all = (al_equal(tl, "nil") ? es : ((pairp(tl) &&
+        al_equal(head(tl), "g") &&
+        al_equal(nth(1n, tl), "list") &&
+        al_equal(xaListLen(nth(2n, tl)), 1n)) ? cons(head(nth(2n, tl)), es) : (al_equal(xaGtypTpRefKind(tl), "pair") ? cons(xaGtypTpElem(tl, "#e"), es) : null)));
+      if ((all === null)) {
+        return null;
+      } else {
+        return xaGtypAppendStrictElems(tail(xs), subst, xaRevPrepend(all, acc), (
+          al_truthy(hasStrict)
+            ? hasStrict
+            : al_or(xaGtypAnyTypedPidP(all, subst), () => xaGtypAnyTpP(all, subst))
+        ));
+      }
     } else {
       return null;
     }
@@ -1938,6 +1951,406 @@ function xaGtypVecrefNomDyn(hn, t0, idx, state, dyn1) {
         return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
       }
     }
+  }
+}
+
+/** True when any type term in `ts` contains a rigid type parameter `("tp" ...)`. */
+function xaGtypAnyTpP(ts, subst) {
+  if ((ts === null)) {
+    return null;
+  } else if (al_truthy(xaGtypTypeHasTpP(head(ts), subst))) {
+    return true;
+  } else {
+    return xaGtypAnyTpP(tail(ts), subst);
+  }
+}
+
+/** True when dereferenced `t0` names a user struct or ADT (monomorphic `"struct:..."` or generic `("g" Name ...)`). */
+function xaGtypNomStructOrAdtP(t0) {
+  return al_or(
+    (stringp(t0) ? xaTypIsStructP(t0) : null),
+    () => (
+      pairp(t0) &&
+      (
+        al_equal(head(t0), "g") &&
+        (
+          al_bool((!(al_truthy(xaStrIn(nth(1n, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future"))))) &&
+          al_bool((xaGtrecNameP(nth(1n, t0)) === null))
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Joins a non-empty list of types `ts`, closing heterogeneous results to `(or ...)` so neither `--strict-types` nor
+ * typed-pid/effect slots decay to `any`.
+ */
+function xaGtypCloseOrJoin(ts, state, dyn) {
+  const jr = xaGtypJoinList(ts, dyn, al_vec_ref(state, 10n));
+  const jt = head(jr);
+  const dyn2 = tail(jr);
+  const el = (
+    ((jt === null) || al_equal(jt, "__het__") || al_truthy(xaGtypJaP(jt)))
+      ? xaGtypMkOr(xaGtypResolveList(ts, head(dyn2), null))
+      : jt
+  );
+  return cons(el, dyn2);
+}
+
+/**
+ * Types a constant-index `(vec-ref|at adt idx)` (`idx >= 1`) on an ADT: collects slot `idx` across every variant
+ * holding it and returns their union under `--strict-types` or when carrying typed pids/effects/negative obligations.
+ */
+function xaGtypAdtConstSlot(vars, idx, tmap, st0, state, dyn1) {
+  const nt = xaGtypAdtHeldSlots(vars, idx, tmap, st0, null);
+  if ((nt === null)) {
+    return cons((al_truthy(al_vec_ref(state, 10n)) ? "__unk__" : null), dyn1);
+  } else if ((al_truthy(al_vec_ref(state, 10n)) ||
+    al_truthy(xaGtypTypeHasEffP(nt)) ||
+    al_truthy(xaGtypAnyTypedPidP(nt, head(dyn1))) ||
+    al_truthy(xaGtypAnyNegP(nt, head(dyn1))))) {
+    return cons(((tail(nt) === null) ? head(nt) : xaGtypMkOr(nt)), dyn1);
+  } else {
+    return cons(xaGtypAdtSlotType(vars, idx, tmap, st0), dyn1);
+  }
+}
+
+/**
+ * Types a read from a heterogeneous list `("h" "list" lits)`: closes `lits` to a union under `--strict-types` or when
+ * any element carries typed pids or positive effects (without negative obligations), else returns gradual `any`.
+ */
+function xaGtypHlistElem(lits, state, dyn) {
+  const sub = head(dyn);
+  if ((pairp(lits) &&
+    (al_truthy(al_vec_ref(state, 10n)) ||
+      al_truthy(xaGtypAnyTypedPidP(lits, sub)) ||
+      ((!(al_truthy(xaGtypAnyNegP(lits, sub)))) && al_truthy(xaGtypTypeHasEffP(lits)))))) {
+    return xaGtypCloseOrJoin(lits, state, dyn);
+  } else {
+    return cons(null, dyn);
+  }
+}
+
+/** Walks a `("g" "pair" (A B))` chain tail-recursively, returning `(elems-in-order . terminal-tail)`. */
+function xaGtypPairSpine(t0, subst, acc) {
+  const d = xaGtypDeref(t0, subst);
+  if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    al_equal(nth(1n, d), "pair") &&
+    al_equal(xaListLen(nth(2n, d)), 2n))) {
+    return xaGtypPairSpine(nth(1n, nth(2n, d)), subst, cons(nth(0n, nth(2n, d)), acc));
+  } else {
+    return cons(reverse(acc), d);
+  }
+}
+
+/** Walks `idx` steps down a `("g" "pair" ...)` chain for constant-index `nth`/`elt`. */
+function xaGtypPairNthStep(cur, idx, state, dyn) {
+  const d = xaGtypDeref(cur, head(dyn));
+  if (al_equal(d, "nil")) {
+    return cons("nil", dyn);
+  } else if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    al_equal(nth(1n, d), "pair") &&
+    al_equal(xaListLen(nth(2n, d)), 2n))) {
+    if ((idx === 0n)) {
+      return cons(xaGtypResolveEval(nth(0n, nth(2n, d)), head(dyn), null), dyn);
+    } else {
+      return xaGtypPairNthStep(nth(1n, nth(2n, d)), (idx - 1n), state, dyn);
+    }
+  } else if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    al_equal(nth(1n, d), "list") &&
+    al_equal(xaListLen(nth(2n, d)), 1n))) {
+    return cons(xaGtypResolveEval(head(nth(2n, d)), head(dyn), null), dyn);
+  } else if ((pairp(d) && al_equal(head(d), "h") && al_equal(nth(1n, d), "list"))) {
+    return xaGtypHlistElem(xaNthSafe(2n, d), state, dyn);
+  } else if (al_equal(xaGtypTpRefKind(d), "pair")) {
+    return cons((al_truthy(al_vec_ref(state, 10n)) ? xaGtypTpElem(d, "#e") : null), dyn);
+  } else {
+    return cons(null, dyn);
+  }
+}
+
+/** Collects all element types of a proper `("g" "pair" ...)` spine (`nil` when improper/unknown). */
+function xaGtypPairElems(t0, state, subst) {
+  const sp = xaGtypPairSpine(t0, subst, null);
+  const es = head(sp);
+  const tl = tail(sp);
+  if (al_equal(tl, "nil")) {
+    return es;
+  } else if ((pairp(tl) &&
+    al_equal(head(tl), "g") &&
+    al_equal(nth(1n, tl), "list") &&
+    al_equal(xaListLen(nth(2n, tl)), 1n))) {
+    return xaAppendFast(es, [head(nth(2n, tl))]);
+  } else if ((pairp(tl) &&
+    al_equal(head(tl), "h") &&
+    al_equal(nth(1n, tl), "list") &&
+    pairp(xaNthSafe(2n, tl)))) {
+    return xaAppendFast(es, xaNthSafe(2n, tl));
+  } else if (al_equal(xaGtypTpRefKind(tl), "pair")) {
+    if (al_truthy(al_vec_ref(state, 10n))) {
+      return xaAppendFast(es, [xaGtypTpElem(tl, "#e")]);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Types `(nth idx pair)` and `(elt pair idx)` on a `("g" "pair" ...)` chain: steps exact literal indices and closes
+ * dynamic indices to a union under `--strict-types` or when elements carry typed pids/positive effects.
+ */
+function xaGtypPairNth(idx, t0, state, dyn) {
+  if ((numberp(idx) && (!f64p(idx)) && (idx >= 0n))) {
+    return xaGtypPairNthStep(t0, idx, state, dyn);
+  } else {
+    const all = xaGtypPairElems(t0, state, head(dyn));
+    if ((pairp(all) &&
+      (al_truthy(al_vec_ref(state, 10n)) ||
+        al_truthy(xaGtypAnyTypedPidP(all, head(dyn))) ||
+        ((!(al_truthy(xaGtypAnyNegP(all, head(dyn))))) && al_truthy(xaGtypTypeHasEffP(all)))))) {
+      return xaGtypCloseOrJoin(all, state, dyn);
+    } else {
+      return cons(null, dyn);
+    }
+  }
+}
+
+/**
+ * Types `(reverse p)` on a `("g" "pair" ...)` chain: preserves single-element `(pair A nil)` and joins multi-element
+ * proper spines into `(list E)` (closing heterogeneous spines under `--strict-types` or typed-pid/effect elements).
+ */
+function xaGtypReversePair(t0, state, dyn) {
+  const sub = head(dyn);
+  const sp = xaGtypPairSpine(t0, sub, null);
+  const es = head(sp);
+  const tl = tail(sp);
+  if ((al_equal(tl, "nil") && pairp(es) && (tail(es) === null))) {
+    return cons(t0, dyn);
+  } else {
+    const all = xaGtypPairElems(t0, state, sub);
+    if ((all === null)) {
+      return cons(null, dyn);
+    } else {
+      const jr = xaGtypJoinList(all, dyn, al_vec_ref(state, 10n));
+      const jt = head(jr);
+      const dyn1 = tail(jr);
+      if (al_equal(jt, "__het__")) {
+        if ((al_truthy(al_vec_ref(state, 10n)) ||
+          al_truthy(xaGtypAnyTypedPidP(all, head(dyn1))) ||
+          ((!(al_truthy(xaGtypAnyNegP(all, head(dyn1))))) && al_truthy(xaGtypTypeHasEffP(all))))) {
+          return cons(["g", "list", [xaGtypMkOr(xaGtypResolveList(all, head(dyn1), null))]], dyn1);
+        } else {
+          return cons(xaGtypMkHetList(all, head(dyn1)), dyn1);
+        }
+      } else if ((jt === null)) {
+        return cons("list", dyn1);
+      } else {
+        return cons(["g", "list", [jt]], dyn1);
+      }
+    }
+  }
+}
+
+/** Extracts the element type of a typed list, proper pair spine, or heterogeneous list for `assoc`/`member`, or `nil`. */
+function xaGtypSeqListElem(t1, state, dyn) {
+  const uw = xaGtypUnwrapOptLoop(t1, head(dyn), null);
+  const d = head(uw);
+  if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    al_equal(nth(1n, d), "list") &&
+    al_equal(xaListLen(nth(2n, d)), 1n))) {
+    return cons(xaGtypResolveEval(head(nth(2n, d)), head(dyn), null), dyn);
+  } else if ((pairp(d) &&
+    al_equal(head(d), "g") &&
+    al_equal(nth(1n, d), "pair") &&
+    al_equal(xaListLen(nth(2n, d)), 2n))) {
+    const all = xaGtypPairElems(d, state, head(dyn));
+    if (pairp(all)) {
+      return xaGtypCloseOrJoin(all, state, dyn);
+    } else {
+      return cons(null, dyn);
+    }
+  } else if ((pairp(d) && al_equal(head(d), "h") && al_equal(nth(1n, d), "list"))) {
+    return xaGtypHlistElem(xaNthSafe(2n, d), state, dyn);
+  } else {
+    return cons(null, dyn);
+  }
+}
+
+/**
+ * Types `(assoc k xs)` and `(member x xs)` on typed lists/pairs/heterogeneous lists: `assoc` returns `(? E)` under
+ * `--strict-types` (or when elements carry typed pids); `member` returns `(list E)` when elements carry typed pids or
+ * rigid type parameters (preserving `-> bool` predicate uses of `(member s strs)`), else falls back to gradual `any`.
+ */
+function xaGtypEvalAssocMember(hn, t1, state, dyn) {
+  if (al_equal(t1, "nil")) {
+    return cons("nil", dyn);
+  } else if ((pairp(t1) && al_equal(head(t1), "tp"))) {
+    if (al_equal(xaGtypTpRefKind(t1), "nil")) {
+      return cons("nil", dyn);
+    } else if (al_equal(hn, "assoc")) {
+      return xaGtypVecrefNegChk(
+        hn,
+        t1,
+        null,
+        state,
+        cons((al_truthy(al_vec_ref(state, 10n)) ? xaGtypMkOpt(xaGtypTpElem(t1, "#0")) : null), dyn)
+      );
+    } else {
+      return xaGtypVecrefNegChk(
+        hn,
+        t1,
+        null,
+        state,
+        cons(
+          (al_truthy(al_vec_ref(state, 10n)) ? xaGtypMkOpt(xaGtypTpDerived(t1, "#m", "pair")) : null),
+          dyn
+        )
+      );
+    }
+  } else {
+    const er = xaGtypSeqListElem(t1, state, dyn);
+    const el = head(er);
+    const dyn1 = tail(er);
+    const sub = head(dyn1);
+    if ((el === null)) {
+      return null;
+    } else if (al_equal(hn, "assoc")) {
+      if ((al_truthy(al_vec_ref(state, 10n)) || al_truthy(xaGtypTypeHasTypedPidP(el, sub)))) {
+        return cons(xaGtypMkOpt(el), dyn1);
+      } else {
+        return null;
+      }
+    } else if ((al_truthy(xaGtypTypeHasTypedPidP(el, sub)) ||
+      (al_truthy(al_vec_ref(state, 10n)) && al_truthy(xaGtypTypeHasTpP(el, sub))))) {
+      return cons(["g", "list", [el]], dyn1);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Types a dynamic-index `(vec-get-or tup idx def)` on a tuple: closes all slot types plus `def` to a union under
+ * `--strict-types` or when any member carries typed pids/positive effects, preserving gradual fallback otherwise.
+ */
+function xaGtypTupleGetorDyn(hn, t0, ts, tdef, state, dyn1) {
+  const all = cons(tdef, ts);
+  const sub = head(dyn1);
+  if ((al_truthy(al_vec_ref(state, 10n)) ||
+    al_truthy(xaGtypAnyTypedPidP(all, sub)) ||
+    ((!(al_truthy(xaGtypAnyNegP(all, sub)))) && al_truthy(xaGtypTypeHasEffP(all))))) {
+    return xaGtypCloseOrJoin(all, state, dyn1);
+  } else {
+    const _k = xaGtypNegKeptChk(hn, [t0, tdef], null, state, sub);
+    return cons(null, dyn1);
+  }
+}
+
+/**
+ * Result type of `(xa-try thunk)` for evaluated thunk type `ft`: under `--strict-types`, when the thunk returns a
+ * typed `(pid M)` (directly or nested), returns `(tuple sym (or R str))` so `(at r 1)` cannot erase the protocol.
+ */
+function xaGtypXatryRet(ft, state, subst) {
+  const d = xaGtypDeref(ft, subst);
+  if ((al_truthy(al_vec_ref(state, 10n)) &&
+    pairp(d) &&
+    al_equal(head(d), "fn") &&
+    al_truthy(xaGtypTypeHasTypedPidP(nth(2n, d), subst)))) {
+    return ["g", "tuple", ["sym", xaGtypMkOr([xaGtypResolveEval(nth(2n, d), subst, null), "str"])]];
+  } else {
+    return "vec";
+  }
+}
+
+/**
+ * Continuation handler for `xa-gtyp-cont-at` kind-12 frames (`xa-try`, `catch-return`, `return-val`): runs
+ * `xa-gtyp-chk-any-args` and preserves typed-pid results of `xa-try` under `--strict-types`.
+ */
+function xaGtypContAt12(val, fr, rem, state, dyn) {
+  const dyn1 = xaGtypChkAnyArgs(al_vec_ref(fr, 3n), [val], state, dyn);
+  const rt = (
+    al_equal(al_vec_ref(fr, 3n), "xa-try")
+      ? xaGtypXatryRet(val, state, head(dyn1))
+      : al_vec_ref(fr, 1n)
+  );
+  return xaGtypCont(rt, al_vec_ref(fr, 2n), rem, state, dyn1);
+}
+
+/** Types `car`/`cadr` on a heterogeneous list `base` (`("h" "list" lits)`), preserving optional wrapping `optp`. */
+function xaGtypHlistCarRes(base, optp, state, dyn) {
+  const r = xaGtypHlistElem(xaNthSafe(2n, base), state, dyn);
+  return cons(((head(r) === null) ? null : xaGtypOptRes(head(r), optp, head(tail(r)))), tail(r));
+}
+
+/**
+ * True when `cdr`/`cddr` on heterogeneous list `base` should preserve its element list under `--strict-types`
+ * (leaving negative-obligation lists to fail at `cdr` via `xa-gtyp-read-neg-chk`).
+ */
+function xaGtypHlistCdrKeepP(base, state, subst) {
+  return (
+    pairp(base)
+      ? (
+        al_equal(head(base), "h")
+          ? (
+            al_equal(nth(1n, base), "list")
+              ? (al_truthy(al_vec_ref(state, 10n)) ? al_bool((xaGtypEffClaimNegP(base, subst) === null)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+ * protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
+ */
+function xaGtrecCommonTypeClose(fields, subst) {
+  const ct = xaGtrecCommonTypeLoop(tail(fields), subst, xaGtypResolveEval(nth(2n, head(fields)), subst, null));
+  if ((!(ct === null))) {
+    return ct;
+  } else {
+    const ftys = xaGtrecFieldTypes(fields, null);
+    if (al_truthy(xaGtypAnyTypedPidP(ftys, subst))) {
+      return xaGtypMkOr(xaGtypResolveList(ftys, subst, null));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Worker of `xa-gtrec-common-type-close` checking whether every remaining field resolves to `acc`. */
+function xaGtrecCommonTypeLoop(fields, subst, acc) {
+  if ((fields === null)) {
+    return acc;
+  } else if (al_equal(xaGtypResolveEval(nth(2n, head(fields)), subst, null), acc)) {
+    return xaGtrecCommonTypeLoop(tail(fields), subst, acc);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Types `(vec-set|put v idx val)` on bare `"vec"` or heterogeneous `("h" "vec" lits)`: preserves closed element unions
+ * for literal heterogeneous vectors under `--strict-types` or when slots/value carry typed pids.
+ */
+function xaGtypVecsetHetArm(hn, t0, t1, tval, state, dyn) {
+  const dyn2 = xaGtypChkArgPairs(hn, [t1], ["i64"], state, dyn);
+  const lits = ((pairp(t0) && al_equal(head(t0), "h")) ? xaNthSafe(2n, t0) : null);
+  const sub = head(dyn2);
+  if ((pairp(lits) &&
+    (al_truthy(al_vec_ref(state, 10n)) || al_truthy(xaGtypAnyTypedPidP(cons(tval, lits), sub))))) {
+    return xaGtypVecsetTupleDyn(t0, lits, tval, state, dyn2);
+  } else {
+    return cons(xaGtypVecsetWiden(t0, tval, "vec", sub), dyn2);
   }
 }
 

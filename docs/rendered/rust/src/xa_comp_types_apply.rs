@@ -132,10 +132,8 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
     } else if ((hn == "spawn") && (argc == 2) && pairp(arg_vals)) {
         xa_gtyp_eval_apply_like("spawn", args_orig, arg_vals, env, state, dyn_)
     } else if ((hn == "xa-try") && (argc == 1)) {
-        cons(
-            xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)),
-            xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_)
-        )
+        let dyn1 = xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_);
+        cons(xa_gtyp_xatry_ret(head(arg_vals), state, head(dyn1)), dyn1)
     } else if (((hn == "pmap-vec") || (hn == "pmap")) && (argc == 2)) {
         let ctor = (if (hn == "pmap-vec") { "vec" } else { "list" });
         let gid = tail(dyn_);

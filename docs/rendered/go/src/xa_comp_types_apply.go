@@ -274,7 +274,8 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 	} else if (alEqual(hn, "spawn") && alEqual(argc, 2) && pairp(arg_vals)) {
 		return xaGtypEvalApplyLike("spawn", args_orig, arg_vals, env, state, dyn)
 	} else if (alEqual(hn, "xa-try") && alEqual(argc, 1)) {
-		return alCons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), xaGtypChkAnyArgs(hn, arg_vals, state, dyn))
+		dyn1 := xaGtypChkAnyArgs(hn, arg_vals, state, dyn)
+		return alCons(xaGtypXatryRet(alHead(arg_vals), state, alHead(dyn1)), dyn1)
 	} else if ((alEqual(hn, "pmap-vec") || alEqual(hn, "pmap")) && alEqual(argc, 2)) {
 		ctor := func() any { if alEqual(hn, "pmap-vec") { return "vec" }; return "list" }()
 		gid := alTail(dyn)

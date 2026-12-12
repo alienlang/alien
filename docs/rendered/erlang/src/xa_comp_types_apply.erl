@@ -134,7 +134,8 @@ xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                     false -> case ((Hn =:= "spawn") andalso (Argc =:= 2) andalso (is_list(ArgVals) andalso ArgVals =/= [])) of
                         true -> xa_gtyp_eval_apply_like("spawn", ArgsOrig, ArgVals, Env, State, Dyn);
                         false -> case ((Hn =:= "xa-try") andalso (Argc =:= 1)) of
-                            true -> al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn));
+                            true -> Dyn1 = xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn),
+                            al_cons(xa_gtyp_xatry_ret(al_car(ArgVals), State, al_car(Dyn1)), Dyn1);
                             false -> case (((Hn =:= "pmap-vec") orelse (Hn =:= "pmap")) andalso (Argc =:= 2)) of
                                 true -> Ctor = case (Hn =:= "pmap-vec") of
                                     true -> "vec";
@@ -145,8 +146,8 @@ xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                                 Ub = ["uv", (Gid + 1)],
                                 Fexp = ["fn", [Ua], Ub],
                                 Cexp = ["g", Ctor, [Ua]],
-                                Dyn1 = xa_gtyp_ho_het_chk(Hn, al_nth(1, ArgVals), State, al_cons(al_car(Dyn), (Gid + 2))),
-                                Dyn2 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Fexp, Cexp], State, Dyn1),
+                                Dyn1_1 = xa_gtyp_ho_het_chk(Hn, al_nth(1, ArgVals), State, al_cons(al_car(Dyn), (Gid + 2))),
+                                Dyn2 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Fexp, Cexp], State, Dyn1_1),
                                 _Pe = xa_gtyp_strict_pid_chk_erasure(Hn, ArgVals, [Fexp, Cexp], State, Dyn2),
                                 _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, [Fexp, Cexp], State, Dyn2),
                                 Dyn3 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, [Fexp, Cexp], Env, State, Dyn2),
@@ -166,7 +167,7 @@ xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                                     Cexp_1 = ["fn", [Uacc, Ub_1], Uret],
                                     Dyn0 = xa_gtyp_ho_het_chk(Hn, al_nth(3, ArgVals), State, al_cons(al_car(Dyn), (Gid_1 + 4))),
                                     Txs = xa_gtyp_vn_unindex(xa_gtyp_deref(al_nth(3, ArgVals), al_car(Dyn0))),
-                                    Dyn1_1 = case ((Txs =:= "i64-vec") orelse (Txs =:= "i32-vec") orelse (Txs =:= "u8-vec")) of
+                                    Dyn1_2 = case ((Txs =:= "i64-vec") orelse (Txs =:= "i32-vec") orelse (Txs =:= "u8-vec")) of
                                         true -> xa_gtyp_chk_arg_pairs(Hn, ["i64"], [Ua_1], State, Dyn0);
                                         false -> case ((Txs =:= "f64-vec") orelse (Txs =:= "f32-vec")) of
                                             true -> xa_gtyp_chk_arg_pairs(Hn, ["f64"], [Ua_1], State, Dyn0);
@@ -200,12 +201,12 @@ xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                                                 (Txs =:= "__err__") orelse
                                                 ((is_list(Txs) andalso Txs =/= []) andalso (al_car(Txs) =:= "uv"))) of
                                                 true -> nil;
-                                                false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to pfold expected vec/list/packed-vec, got " ++ xa_gtyp_fmt_eval(Txs, al_car(Dyn1_1), nil)))))
+                                                false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to pfold expected vec/list/packed-vec, got " ++ xa_gtyp_fmt_eval(Txs, al_car(Dyn1_2), nil)))))
                                             end
                                         end
                                     end,
                                     Exps = [Fexp_1, Cexp_1, Uacc, Xexp],
-                                    Dyn2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, Exps, State, Dyn1_1),
+                                    Dyn2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, Exps, State, Dyn1_2),
                                     _Pe_1 = xa_gtyp_strict_pid_chk_erasure(Hn, ArgVals, Exps, State, Dyn2_1),
                                     _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, Exps, State, Dyn2_1),
                                     Dyn3_1 = xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Exps, Env, State, Dyn2_1),

@@ -433,7 +433,7 @@ pub fn xa_gtyp_cont_at(val: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> 
                 xa_gtyp_cont_at_11(val, fr, rem, state, dyn_)
             }
             12 => {
-                xa_gtyp_cont(fr[1], fr[2], rem, state, xa_gtyp_chk_any_args(fr[3], vec![val], state, dyn_))
+                xa_gtyp_cont_at_12(val, fr, rem, state, dyn_)
             }
             13 => {
                 let ndone = cons(xa_gtyp_primary_type(val, head(dyn_)), fr[1]);
