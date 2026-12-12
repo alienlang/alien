@@ -1894,6 +1894,7 @@ fun xacFastEligibleP(opts: XacOpts): Boolean {
         opts["gc-size"] == null &&
         opts["gc-max-heap"] == null &&
         opts["verify-ir"] == null &&
+        opts["opt-size"] == null &&
         !(opts["fp-contract"] == "fast") &&
         opts["profile"] == null &&
         opts["debug-info"] == null)

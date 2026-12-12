@@ -8285,6 +8285,9 @@ fn xa_be_wasm_refine_caps_raw(caps0: Val, visited: Val, body_m: Val, td: Val, bc
         "rt_i64_to_val",
         "rt_u64_to_val",
         "rt_w1d_i64_to_val",
+        "rt_w1d_u64_to_val",
+        "rt_w1d_alloc_big2",
+        "rt_w1d_i128_to_val",
         "rt_big_norm",
         "rt_cstr_to_num"
     ], visited);
@@ -8295,6 +8298,7 @@ fn xa_be_wasm_refine_caps_raw(caps0: Val, visited: Val, body_m: Val, td: Val, bc
         "rt_b_f64_vec_mask_filter",
         "rt_b_i32_vec_mask_range",
         "rt_b_sys_fd_read_bytes",
+        "rt_b_fd_pread_u8",
         "rt_ffi_read_bytes"
     ], visited);
     let c3 = xa_be_wasm_cap_or_rt(c2, "has-i32v", vec![
@@ -8326,6 +8330,8 @@ fn xa_be_wasm_refine_caps_raw(caps0: Val, visited: Val, body_m: Val, td: Val, bc
         "rt_b_f64_vec_make",
         "rt_b_f64_vec_from_list",
         "rt_w1d_f64_vec_make_slow",
+        "rt_b_f32_vec_dot_batch",
+        "rt_b_f32_vec_dot_rows",
         "rt_b_i64_vec_hash_sum",
         "rt_b_i64_vec_radix_part8",
         "rt_ffi_read_f64_vec",
@@ -8333,7 +8339,8 @@ fn xa_be_wasm_refine_caps_raw(caps0: Val, visited: Val, body_m: Val, td: Val, bc
     ], visited);
     let c7 = xa_be_wasm_cap_or_rt(c6, "has-slice", vec!["rt_b_slice", "rt_w1d_slice_alloc_slow"], visited);
     let c7b = xa_be_wasm_cap_or_rt(c7, "has-pid", vec!["rt_b_spawn", "rt_b_self", "rt_b_make_pid"], visited);
-    let c8 = xa_be_wasm_cap_or_rt(c7b, "uses-syms", vec![
+    let c7c = xa_be_wasm_cap_or_rt(c7b, "has-ext-bytes", vec!["rt_ext_bytes_from_str", "rt_ext_bytes_slice", "rt_ffi_ext_bytes_wrap"], visited);
+    let c8 = xa_be_wasm_cap_or_rt(c7c, "uses-syms", vec![
         "rt_intern_buf",
         "rt_intern_buf_ptr",
         "rt_b_string_to_symbol",
