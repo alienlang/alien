@@ -2434,15 +2434,17 @@
           (xa-be-x64-lf-sink1 ins (cdr xs) cnt t (cons nxt acc))
           (cons moved (xa-rev-prepend (cons ins acc) xs)))))))
 
-;; Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+;; Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 (def- xa-be-x64-lf-norm-leas (xs cnt acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (r1 (cdr xs))
-           (hoist-p (and (fx= (car ins) 14) (fx= (nth 2 ins) cnt)
-                         (let ((d (nth 1 ins)) (k (nth 3 ins)))
-                           (or (and (fx= d cnt) (fx= k 256))
-                               (and (not (fx= d cnt)) (or (fx= k 64) (fx= k 128) (fx= k 192))))))))
+           (hoist-p (or (and (fx= (car ins) 14) (fx= (nth 2 ins) cnt)
+                             (let ((d (nth 1 ins)) (k (nth 3 ins)))
+                               (or (and (fx= d cnt) (fx= k 256))
+                                   (and (not (fx= d cnt)) (or (fx= k 64) (fx= k 128) (fx= k 192))))))
+                        (and (fx= (car ins) 11) (fx= (nth 1 ins) cnt)
+                             (or (fx= (nth 2 ins) 256) (fx= (nth 2 ins) 32))))))
       (if hoist-p
         (let ((sr (xa-be-x64-lf-sink1 ins r1 cnt nil nil)))
           (if (car sr)
