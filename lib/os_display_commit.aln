@@ -142,20 +142,56 @@
                    (put (ds/uidisplay-frames d) sid f) (ds/uidisplay-pending-cfg d) (ds/uidisplay-acked d)
                    (put (ds/uidisplay-rates d) sid rate-hist))))
 
+  ;; Typed result of decoding a validated CompactDisplayFrame before surface binding.
+  (struct CompactFrame (seq i64) (w i64) (h i64) (bg i64) (cmds (list ds/UiDrawCmd)))
+
+  ;; Extract strict string from untrusted JSON value v, or nil.
+  (def- (jv-str v) ((x v)) -> (? str)
+    (if (stringp x) x nil))
+
   ;; Extract strict fixnum in [lo, hi] from untrusted JSON value v, or nil.
-  (def- jv-i64 ((v any) (lo i64) (hi i64)) -> (? i64)
-    (if (and (fixnump v) (fx>= v lo) (fx<= v hi)) v nil))
+  (def- (jv-i64 v) ((x v) (lo i64) (hi i64)) -> (? i64)
+    (if (and (fixnump x) (fx>= x lo) (fx<= x hi)) x nil))
 
   ;; Extract strict fixnum in [lo, hi] at key k of JSON map m, or nil.
-  (def- jm-i64 ((m (map str any)) (k str) (lo i64) (hi i64)) -> (? i64)
+  (def- (jm-i64 v) ((m (map str v)) (k str) (lo i64) (hi i64)) -> (? i64)
     (if (has m k) (jv-i64 (get m k) lo hi) nil))
 
   ;; Extract strict fixnum in [lo, hi] at index i of JSON vec xs, or nil.
-  (def- jx-i64 ((xs (vec any)) (i i64) (lo i64) (hi i64)) -> (? i64)
+  (def- (jx-i64 v) ((xs (vec v)) (i i64) (lo i64) (hi i64)) -> (? i64)
     (if (and (fx>= i 0) (fx< i (vec-len xs))) (jv-i64 (vec-ref xs i) lo hi) nil))
 
-  ;; Validate and convert compact command vector cs into a list of UiDrawCmd without per-command tuple/rect allocs.
-  (def- decode-cmds-loop ((cs (vec any)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd)))
+  ;; Validate one non-FillRect/Text/PopClip compact command ("pc", "h", "rr", "s"), returning (next-depth . next-acc).
+  (def- (decode-cmds-other v) ((el (vec v)) (n i64) (tag v) (mh i64) (depth i64) (acc (list ds/UiDrawCmd)))
+    -> (res/Result (pair i64 (list ds/UiDrawCmd)) str)
+    (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
+          (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911)))
+      (cond
+        ((or (fx< n 5) (null x) (null y) (null w) (null h)) (res/Err "ERR_COMPOSITOR: invalid"))
+        ((equal tag "pc")
+         (if (or (not (fx= n 5)) (fx>= depth 128))
+           (res/Err "ERR_COMPOSITOR: invalid")
+           (res/Ok (cons (fx+ depth 1)
+                         (cons (ds/make-uidrawcmd (CMD-PUSH-CLIP) (fxshr x 4) (fxshr y 4)
+                                                  (fxshr w 4) (fxshr h 4) 0 0 "") acc)))))
+        ((equal tag "h")
+         (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
+           (if (or (not (fx= n 7)) (null nid) (null tid))
+             (res/Err "ERR_COMPOSITOR: invalid")
+             (res/Ok (cons depth acc)))))
+        ((or (equal tag "rr") (equal tag "s"))
+         (let* ((is-rr (equal tag "rr"))
+                (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
+           (if (or (not (fx= n 7)) (null a) (null c))
+             (res/Err "ERR_COMPOSITOR: invalid")
+             (res/Ok (cons depth
+                           (cons (ds/make-uidrawcmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT))
+                                                    (fxshr x 4) (fxshr y 4) (fxshr w 4) (fxshr h 4)
+                                                    (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c "") acc))))))
+        (t (res/Err "ERR_COMPOSITOR: invalid")))))
+
+  ;; Validate and convert compact command vector cs into a list of UiDrawCmd (self-tail-recursive, O(1) Wasm32 stack).
+  (def- (decode-cmds-loop v) ((cs (vec v)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd)))
     -> (res/Result (list ds/UiDrawCmd) str)
     (if (fx>= i (vec-len cs))
       (if (fx= depth 1) (res/Ok (reverse acc)) (res/Err "ERR_COMPOSITOR: unbalanced clip"))
@@ -184,7 +220,7 @@
                   ((equal tag "t")
                    (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
                          (fs (jx-i64 el 3 16 4096)) (c (jx-i64 el 4 0 4294967295))
-                         (tv (if (and (fx= n 6) (stringp (vec-ref el 5))) (vec-ref el 5) nil)))
+                         (tv (if (fx= n 6) (jv-str (vec-ref el 5)) nil)))
                      (cond
                        ((or (null x) (null y) (null fs) (null c) (null tv)) (res/Err "ERR_COMPOSITOR: invalid"))
                        ((or (fx> (len tv) 128) (fx> (fx+ tu (len tv)) 1024) (fx>= (bytes-find-byte tv 0 0) 0))
@@ -192,39 +228,12 @@
                        (t (decode-cmds-loop cs (fx+ i 1) mh depth (fx+ tu (len tv))
                                             (cons (ds/make-uidrawcmd (CMD-DRAW-TEXT) (fxshr x 4) (fxshr y 4)
                                                                      0 0 (fxshr fs 4) c tv) acc))))))
-                  (t (decode-cmds-other cs i mh depth tu acc el n tag))))))))))
-
-  ;; Validate non-FillRect/Text/PopClip compact commands ("pc", "h", "rr", "s") and continue decode-cmds-loop.
-  (def- decode-cmds-other ((cs (vec any)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd))
-                           (el (vec any)) (n i64) (tag str)) -> (res/Result (list ds/UiDrawCmd) str)
-    (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
-          (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911)))
-      (cond
-        ((or (fx< n 5) (null x) (null y) (null w) (null h)) (res/Err "ERR_COMPOSITOR: invalid"))
-        ((equal tag "pc")
-         (if (or (not (fx= n 5)) (fx>= depth 128))
-           (res/Err "ERR_COMPOSITOR: invalid")
-           (decode-cmds-loop cs (fx+ i 1) mh (fx+ depth 1) tu
-                             (cons (ds/make-uidrawcmd (CMD-PUSH-CLIP) (fxshr x 4) (fxshr y 4)
-                                                      (fxshr w 4) (fxshr h 4) 0 0 "") acc))))
-        ((equal tag "h")
-         (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
-           (if (or (not (fx= n 7)) (null nid) (null tid))
-             (res/Err "ERR_COMPOSITOR: invalid")
-             (decode-cmds-loop cs (fx+ i 1) mh depth tu acc))))
-        ((or (equal tag "rr") (equal tag "s"))
-         (let* ((is-rr (equal tag "rr"))
-                (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
-           (if (or (not (fx= n 7)) (null a) (null c))
-             (res/Err "ERR_COMPOSITOR: invalid")
-             (decode-cmds-loop cs (fx+ i 1) mh depth tu
-                               (cons (ds/make-uidrawcmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT))
-                                                        (fxshr x 4) (fxshr y 4) (fxshr w 4) (fxshr h 4)
-                                                        (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c "") acc)))))
-        (t (res/Err "ERR_COMPOSITOR: invalid")))))
+                  (t (match (decode-cmds-other el n tag mh depth acc)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok st) (decode-cmds-loop cs (fx+ i 1) mh (car st) tu (cdr st)))))))))))))
 
   ;; Strict CompactDisplayFrame decoder + validator over shared pure os_ui_json_lite.
-  (def- decode-compact-frame ((raw str) (max-w i64) (max-h i64)) -> (res/Result (vec any) str)
+  (def- decode-compact-frame ((raw str) (max-w i64) (max-h i64)) -> (res/Result CompactFrame str)
     (let ((n (len raw)))
       (if (or (fx< n 2) (fx> n (ds/UI-COMPACT-MAX-BYTES)) (fx>= (bytes-find-byte raw 0 0) 0))
         (res/Err "ERR_FRAME_TOO_LARGE: compact frame")
@@ -243,7 +252,7 @@
                 ((fx> (fx* w h) (ds/UI-MAX-VIEWPORT-PX)) (res/Err "ERR_LIMIT: viewport"))
                 (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
                      (if (res/err-p cr) (res/Err (res/err-err cr))
-                       (res/Ok (vec seq w h bg (res/ok-val cr)))))))))))))
+                       (res/Ok (make-compactframe seq w h bg (res/ok-val cr)))))))))))))
 
   ;; Commit an inline compact frame raw (FMT-COMPACT) to surface sid for owner (dom, gen): enforces Section 5.3
   ;; pipeline precedence (binding, pre-decode byte bound, rate, single-pass strict decode/validate,
@@ -269,12 +278,12 @@
                           (if (res/err-p fr)
                             (res/Err (os-display-map-decoder-error (res/err-err fr)))
                             (let ((f (res/ok-val fr)))
-                              (if (and (fx= (vec-ref f 0) frame-seq)
-                                       (fx= (vec-ref f 1) (vec-ref b 1))
-                                       (fx= (vec-ref f 2) (vec-ref b 2)))
+                              (if (and (fx= (compactframe-seq f) frame-seq)
+                                       (fx= (compactframe-w f) (vec-ref b 1))
+                                       (fx= (compactframe-h f) (vec-ref b 2)))
                                 (res/Ok (publish d sid
                                                  (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
-                                                               (vec-ref b 0) (vec-ref f 3) nil (vec-ref f 4) "" (vec))
+                                                               (vec-ref b 0) (compactframe-bg f) nil (compactframe-cmds f) "" (vec))
                                                  (res/ok-val rr)))
                                 (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure")))))))))))))))))
 
