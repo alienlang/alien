@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (go) | 73 fns, 8 structs | 0 effectful]
 package acr_h2_hpack
 
 // Alien semantics helpers used below
@@ -1070,7 +1070,7 @@ func huffFinish(word int64, n int64, out []string) string {
 	}
 }
 
-// Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+// Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
 // local
 func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc int64, nbits int64, out []string) string {
 	if (i >= n) {
@@ -1087,9 +1087,7 @@ func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc
 		bl := alAt(lens, b)
 		acc1 := (alWrap(alShl(acc, bl)) | alVecRef(codes, b))
 		nb1 := alWrap((nbits + bl))
-		if (nb1 < 32) {
-			return huffEncodeLoop(s, alWrap((i + 1)), n, codes, lens, acc1, nb1, out)
-		} else {
+		if (nb1 >= 32) {
 			rem := alWrap((nb1 - 32))
 			word := (alShr(acc1, rem) & 4294967295)
 			return huffEncodeLoop(
@@ -1098,10 +1096,25 @@ func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc
 				n,
 				codes,
 				lens,
-				(acc1 & alWrap((alWrap(alShl(1, rem)) - 1))),
+				func() any { if (rem == 0) { return 0 }; return (acc1 & alWrap((alWrap(alShl(1, rem)) - 1))) }(),
 				rem,
 				alCons(u32Be(word), out),
 			)
+		} else if (nb1 >= 24) {
+			rem := alWrap((nb1 - 16))
+			w16 := (alShr(acc1, rem) & 65535)
+			return huffEncodeLoop(
+				s,
+				alWrap((i + 1)),
+				n,
+				codes,
+				lens,
+				(acc1 & alWrap((alWrap(alShl(1, rem)) - 1))),
+				rem,
+				alCons(alCat(bytesByte(alShr(w16, 8)), bytesByte((w16 & 255))), out),
+			)
+		} else {
+			return huffEncodeLoop(s, alWrap((i + 1)), n, codes, lens, acc1, nb1, out)
 		}
 	}
 }
@@ -1634,15 +1647,16 @@ func hpackFieldBudget(used int64) int64 {
 	return alWrap((alWrap((acrH2MaxHeaderList() - used)) - 32))
 }
 
-// Decode literal header field name+value (incremental, without-indexing, or never-indexed).
+// Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+// Returns (values err-or-nil name val next-pos).
 // local
-func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64, doIndex bool, acc []struct{ Head string; Tail string }, used int64) HpDecRes {
+func hpackDecodeLiteralStep(ctx HpackCtx, block string, pos int64, prefixBits int64, used int64) (*string, string, string, int64) {
 	ht := hpackctxHuff(ctx)
 	__xar_m := hpackIntDecode(block, pos, prefixBits)
 	if __xar_v, ok := __xar_m.(HpIntErr); ok {
 		detail := __xar_v.Detail
 		_ = detail
-		return HpDecErr{Detail: detail}
+		return detail, "", "", pos
 	}
 	if __xar_v, ok := __xar_m.(HpIntOk); ok {
 		nameIdx := __xar_v.Val
@@ -1652,20 +1666,20 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 		if (nameIdx > 0) {
 			entry := hpackTableGet(ctx, nameIdx)
 			if (entry == nil) {
-				return HpDecErr{Detail: "HPACK literal name index out of bounds"}
+				return "HPACK literal name index out of bounds", "", "", p1
 			} else {
 				__xar_m_2 := hpackDecodeStr(ht, block, p1, alWrap((hpackFieldBudget(used) - alLen(alHead(entry)))))
 				if __xar_v_2, ok := __xar_m_2.(HpackStrErr); ok {
 					detail := __xar_v_2.Detail
 					_ = detail
-					return HpDecErr{Detail: detail}
+					return detail, "", "", p1
 				}
 				if __xar_v_2, ok := __xar_m_2.(HpackStrOk); ok {
 					val := __xar_v_2.Val
 					_ = val
 					p2 := __xar_v_2.NextPos
 					_ = p2
-					return hpackDecodeInsertEmit(ctx, block, p2, alHead(entry), val, doIndex, acc, used)
+					return nil, alHead(entry), val, p2
 				}
 				panic("non-exhaustive")
 			}
@@ -1674,7 +1688,7 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 			if __xar_v_2, ok := __xar_m_2.(HpackStrErr); ok {
 				detail := __xar_v_2.Detail
 				_ = detail
-				return HpDecErr{Detail: detail}
+				return detail, "", "", p1
 			}
 			if __xar_v_2, ok := __xar_m_2.(HpackStrOk); ok {
 				name := __xar_v_2.Val
@@ -1685,14 +1699,14 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 				if __xar_v_3, ok := __xar_m_3.(HpackStrErr); ok {
 					detail := __xar_v_3.Detail
 					_ = detail
-					return HpDecErr{Detail: detail}
+					return detail, "", "", p2
 				}
 				if __xar_v_3, ok := __xar_m_3.(HpackStrOk); ok {
 					val := __xar_v_3.Val
 					_ = val
 					p3 := __xar_v_3.NextPos
 					_ = p3
-					return hpackDecodeInsertEmit(ctx, block, p3, name, val, doIndex, acc, used)
+					return nil, name, val, p3
 				}
 				panic("non-exhaustive")
 			}
@@ -1702,26 +1716,6 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 	panic("non-exhaustive")
 }
 
-// Check one decoded literal against the header list bound before any dynamic table insertion,
-// then index it (when do-index) and append it.
-// local
-func hpackDecodeInsertEmit(ctx HpackCtx, block string, pos int64, name string, val string, doIndex bool, acc []struct{ Head string; Tail string }, used int64) HpDecRes {
-	if (alWrap((used + hpackEntrySize(name, val))) > acrH2MaxHeaderList()) {
-		return HpDecErr{Detail: hpackListErr()}
-	} else {
-		return hpackDecodeEmit(
-			func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }(),
-			block,
-			pos,
-			alLen(block),
-			name,
-			val,
-			acc,
-			used,
-		)
-	}
-}
-
 // Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
 // references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
 // repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
@@ -1729,20 +1723,9 @@ func acrH2MaxHeaderList() int64 {
 	return 65536
 }
 
-// Append one decoded field, failing closed once the decoded header list exceeds its bound.
-// local
-func hpackDecodeEmit(ctx HpackCtx, block string, pos int64, blen int64, name string, val string, acc []struct{ Head string; Tail string }, used int64) HpDecRes {
-	used1 := alWrap((used + hpackEntrySize(name, val)))
-	if (used1 > acrH2MaxHeaderList()) {
-		return HpDecErr{Detail: hpackListErr()}
-	} else {
-		return hpackDecodeLoop(ctx, block, pos, blen, -1, alCons(alCons(name, val), acc), used1)
-	}
-}
-
-// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-// on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-// acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+// Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+// RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+// after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 // local
 func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, updsLeft int64, acc []struct{ Head string; Tail string }, used int64) HpDecRes {
 	if (pos >= blen) {
@@ -1765,13 +1748,16 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, updsLeft
 				if (entry == nil) {
 					return HpDecErr{Detail: "HPACK indexed field out of bounds"}
 				} else {
-					return hpackDecodeEmit(ctx, block, p1, blen, alHead(entry), alTail(entry), acc, used)
+					used1 := alWrap((used + hpackEntrySize(alHead(entry), alTail(entry))))
+					if (used1 > acrH2MaxHeaderList()) {
+						return HpDecErr{Detail: hpackListErr()}
+					} else {
+						return hpackDecodeLoop(ctx, block, p1, blen, -1, alCons(entry, acc), used1)
+					}
 				}
 			}
 			panic("non-exhaustive")
-		} else if (!((b & 64) == 0)) {
-			return hpackDecodeLiteral(ctx, block, pos, 6, true, acc, used)
-		} else if (!((b & 32) == 0)) {
+		} else if (((b & 64) == 0) && (!((b & 32) == 0))) {
 			if (updsLeft < 0) {
 				return HpDecErr{Detail: "HPACK dynamic table size update after header field"}
 			} else if (updsLeft == 0) {
@@ -1805,7 +1791,27 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, updsLeft
 				panic("non-exhaustive")
 			}
 		} else {
-			return hpackDecodeLiteral(ctx, block, pos, 4, nil, acc, used)
+			doIndex := (!((b & 64) == 0))
+			pbits := func() any { if (!((b & 64) == 0)) { return 6 }; return 4 }()
+			err, name, val, p2 := hpackDecodeLiteralStep(ctx, block, pos, pbits, used)
+			if (!(err == nil)) {
+				return HpDecErr{Detail: err}
+			} else {
+				used1 := alWrap((used + hpackEntrySize(name, val)))
+				if (used1 > acrH2MaxHeaderList()) {
+					return HpDecErr{Detail: hpackListErr()}
+				} else {
+					return hpackDecodeLoop(
+						func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }(),
+						block,
+						p2,
+						blen,
+						-1,
+						alCons(alCons(name, val), acc),
+						used1,
+					)
+				}
+			}
 		}
 	}
 }

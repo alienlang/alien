@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2844,22 +2844,83 @@ pub fn xav_air_mem_value_err(dsts: XaiStrPairList, op: String, mty: String, rem:
     }
 }
 
+/// True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base.
+// local
+fn xav_air_mem_write_op_p(op: String) -> bool {
+    (
+        (op == "l.store") ||
+        (
+            (op == "l.store.vol") ||
+            (
+                (op == "l.store.rel") ||
+                (
+                    (op == "l.store.sc") ||
+                    (
+                        (op == "l.storex") ||
+                        (
+                            (op == "l.store.wb") ||
+                            ((op == "v.store") || ((op == "l.cas") || ((op == "l.xchg") || (op == "l.xadd"))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when `x` is a static `(data ...)` operand.
+// local
+fn xav_air_data_opnd_p(x: Val) -> bool {
+    (pairp(x) && (xav_air_id(head(x)) == "data"))
+}
+
+/// Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64.
+// local
+fn xav_air_idx_tail_err(op: String, rem: Val, val_ty: XaiStrStrMap) -> Option<String> {
+    let st_p = (op == "l.storex");
+    let nrem = xav_list_len(rem);
+    let sc_err = if (nrem >= (if al_truthy(&(st_p)) { 4 } else { 3 })) {
+        xav_air_opnd_in_err(xav_air_nth_opnd(rem, 2), "i64", val_ty, concat(op, " scale"))
+    } else {
+        None
+    };
+    if al_truthy(&(sc_err)) {
+        sc_err
+    } else {
+        if (nrem >= (if al_truthy(&(st_p)) { 5 } else { 4 })) {
+            xav_air_opnd_in_err(xav_air_nth_opnd(rem, 3), "i64", val_ty, concat(op, " offset"))
+        } else {
+            None
+        }
+    }
+}
+
 /// Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
-/// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
-/// and an i64 offset or index.
+/// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+/// (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
 pub fn xav_air_mem_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty: XaiStrStrMap) -> Option<String> {
     let mty = xav_air_lead_ty(args);
     let rem = xav_air_after_ty(args);
+    let base_op = xav_air_nth_opnd(rem, 0);
     if (al_truthy(&(xav_air_type0_op_p(op))) && mty.is_none()) {
         concat(op, " requires a leading (type T) operand")
     } else if ((!mty.is_none()) && (!al_truthy(&(xav_air_valid_ty_p(mty))))) {
         concat(op, " has an invalid (type ", mty, ")")
+    } else if (al_truthy(&(xav_air_mem_write_op_p(op))) && al_truthy(&(xav_air_data_opnd_p(base_op)))) {
+        concat(op, " illegal on immutable static data base")
     } else {
         al_or(
-            xav_air_opnd_in_err(xav_air_nth_opnd(rem, 0), "mem-base", val_ty, concat(op, " memory base")),
+            xav_air_opnd_in_err(base_op, "mem-base", val_ty, concat(op, " memory base")),
             || al_or(
                 xav_air_opnd_in_err(xav_air_nth_opnd(rem, 1), "i64", val_ty, concat(op, (if ((op == "l.loadx") || (op == "l.storex")) { " index" } else { " offset" }))),
-                || xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty)
+                || al_or(
+                    if ((op == "l.loadx") || (op == "l.storex")) {
+                        xav_air_idx_tail_err(op, rem, val_ty)
+                    } else {
+                        None
+                    },
+                    || xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty)
+                )
             )
         )
     }
@@ -3014,16 +3075,85 @@ pub fn xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: String, args: Val, va
             "l.select arm types must match its destination type"
         }
     } else if (op == "l.fcmp") {
-        let rem = (if al_truthy(&(xav_air_sym_opnd_p(a0))) { tail(args) } else { args });
+        let has_p = xav_air_sym_opnd_p(a0);
+        let rem = (if al_truthy(&(has_p)) { tail(args) } else { args });
+        let p0 = (if al_truthy(&(has_p)) { string_downcase((nth(1, a0)).to_string()) } else { "eq" });
+        let pok = (
+            (p0 == "eq") ||
+            (
+                (p0 == "ne") ||
+                (
+                    (p0 == "lt") ||
+                    (
+                        (p0 == "le") ||
+                        (
+                            (p0 == "gt") ||
+                            (
+                                (p0 == "ge") ||
+                                (
+                                    (p0 == "oeq") ||
+                                    (
+                                        (p0 == "one") ||
+                                        (
+                                            (p0 == "olt") ||
+                                            (
+                                                (p0 == "ole") ||
+                                                (
+                                                    (p0 == "ogt") ||
+                                                    (
+                                                        (p0 == "oge") ||
+                                                        (
+                                                            (p0 == "ueq") ||
+                                                            (
+                                                                (p0 == "une") ||
+                                                                (
+                                                                    (p0 == "ult") ||
+                                                                    (
+                                                                        (p0 == "ule") ||
+                                                                        (
+                                                                            (p0 == "ugt") ||
+                                                                            (
+                                                                                (p0 == "uge") ||
+                                                                                (
+                                                                                    (p0 == "ord") ||
+                                                                                    (
+                                                                                        (p0 == "uno") ||
+                                                                                        (
+                                                                                            (p0 == "==") ||
+                                                                                            ((p0 == "!=") || ((p0 == "<") || ((p0 == "<=") || ((p0 == ">") || (p0 == ">=")))))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        );
         let t0 = xav_air_opnd_ty(xav_air_nth_opnd(rem, 0), val_ty);
         let t1 = xav_air_opnd_ty(xav_air_nth_opnd(rem, 1), val_ty);
         al_or(
-            xav_air_dst1_err(dsts, "b1", op),
-            || if (al_truthy(&(xav_air_ty_in_p(t0, "float"))) && (t0 == t1)) {
-                None
-            } else {
-                "l.fcmp expects matching float operands"
-            }
+            (if al_truthy(&(pok)) { None } else { concat("l.fcmp unknown predicate: ", p0) }),
+            || al_or(
+                xav_air_dst1_err(dsts, "b1", op),
+                || if (al_truthy(&(xav_air_ty_in_p(t0, "float"))) && (t0 == t1)) {
+                    None
+                } else {
+                    "l.fcmp expects matching float operands"
+                }
+            )
         )
     } else if ((op == "l.fadd") ||
         (op == "l.fsub") ||

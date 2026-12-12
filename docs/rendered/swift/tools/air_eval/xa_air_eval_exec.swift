@@ -1896,6 +1896,7 @@ func xaireSimdReduceOpOkP(_ rop: String, _ isFl: Bool) -> Bool {
 }
 
 /// Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+/// Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 func xaireSimdReduceLoop(_ rop: String, _ ety: String, _ elems: XaaeAnyList, _ acc: Any) -> Any? {
     if elems == nil {
         return acc
@@ -1906,18 +1907,17 @@ func xaireSimdReduceLoop(_ rop: String, _ ety: String, _ elems: XaaeAnyList, _ a
         let nxt = ({
             if rop == "mul" {
                 if isFl != nil {
-                    let r = acc * x
-                    if ety == "f32" {
-                        return xaireRoundF32(r)
-                    } else {
-                        return r
-                    }
+                    return acc * x
                 } else {
                     return xaireIntWrap(acc * x, xaireTypeBits(ety))
                 }
             } else if rop == "min" {
                 if isFl != nil {
-                    if x < acc {
+                    if !(acc == acc) {
+                        return acc
+                    } else if !(x == x) {
+                        return x
+                    } else if x < acc {
                         return x
                     } else {
                         return acc
@@ -1929,7 +1929,11 @@ func xaireSimdReduceLoop(_ rop: String, _ ety: String, _ elems: XaaeAnyList, _ a
                 }
             } else if rop == "max" {
                 if isFl != nil {
-                    if x > acc {
+                    if !(acc == acc) {
+                        return acc
+                    } else if !(x == x) {
+                        return x
+                    } else if x > acc {
                         return x
                     } else {
                         return acc
@@ -1947,12 +1951,7 @@ func xaireSimdReduceLoop(_ rop: String, _ ety: String, _ elems: XaaeAnyList, _ a
                 return xaireIntWrap(xaireU64Xor(acc, x), xaireTypeBits(ety))
             } else {
                 if isFl != nil {
-                    let r = acc + x
-                    if ety == "f32" {
-                        return xaireRoundF32(r)
-                    } else {
-                        return r
-                    }
+                    return acc + x
                 } else {
                     return xaireIntWrap(acc + x, xaireTypeBits(ety))
                 }
@@ -2822,7 +2821,8 @@ private func xaireEvalSimdLanes(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return xaireTrap("type", "v.reduce invalid reduction op " + rop)
                                 } else {
                                     let `init` = (isFl != nil ? xaireSimdLaneToF64(ety, es.0) : es.0)
-                                    let red = xaireSimdReduceLoop(rop, ety, es.1, `init`)
+                                    let red0 = xaireSimdReduceLoop(rop, ety, es.1, `init`)
+                                    let red = (ety == "f32" ? xaireRoundF32(red0) : red0)
                                     let res = (isFl != nil ? xaireMkF64(red) : xaireMkIntTyped(red, ety))
                                     return xaireFinish1(st, dsts, res, facts)
                                 }

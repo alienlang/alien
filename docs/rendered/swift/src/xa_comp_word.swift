@@ -374,7 +374,7 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
             return 1
         }
     } else if (argc == 4 &&
-        xaStrIn(
+        (xaStrIn(
             hn,
             "bytes-aes128-gcm-seal",
             "bytes-aes256-gcm-seal",
@@ -382,16 +382,16 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
             "bytes-aes256-gcm-seal-iv",
             "bytes-chacha20-poly1305-seal",
             "bytes-aes256-gcm-siv-seal"
-        ) != nil) {
+        )) != nil) {
         return "str"
     } else if (argc == 1 &&
-        xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len") != nil) {
+        (xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")) != nil) {
         return 1
-    } else if (argc == 2 && xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi") != nil) {
+    } else if (argc == 2 && (xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi")) != nil) {
         return 1
     } else if (argc == 3 && hn == "secret-slot-slice") {
         return 1
-    } else if (argc == 5 && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-tls13-seal") != nil) {
+    } else if (argc == 5 && (xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-tls13-seal")) != nil) {
         return "str"
     } else if (argc == 7 && hn == "secret-slot-aead-seal-into") {
         return "u8-vec"
@@ -415,33 +415,33 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
         return "str"
     } else if (argc == 1 && hn == "f64->bits") {
         return "int"
-    } else if (argc == 1 && xaStrIn(hn, "bits->f64", "f16-bits->f32") != nil) {
+    } else if (argc == 1 && (xaStrIn(hn, "bits->f64", "f16-bits->f32")) != nil) {
         return "f64"
     } else if (argc == 1 && hn == "f32->f16-bits") {
         return 1
-    } else if (argc == 3 && xaStrIn(hn, "f64-fma", "f32-fma") != nil) {
+    } else if (argc == 3 && (xaStrIn(hn, "f64-fma", "f32-fma")) != nil) {
         return "f64"
-    } else if xaWordKeccakP(hn, argc) != nil {
+    } else if (xaWordKeccakP(hn, argc)) != nil {
         return "str"
     } else if (argc == 1 && xaWordSha512P(hn) != nil) {
         return "str"
-    } else if xaWordBlake2bP(hn, argc) != nil {
+    } else if (xaWordBlake2bP(hn, argc)) != nil {
         return "str"
-    } else if xaWordSha1P(hn, argc) != nil {
+    } else if (xaWordSha1P(hn, argc)) != nil {
         return "str"
-    } else if xaWordHmacKeyedP(hn, argc) != nil {
+    } else if (xaWordHmacKeyedP(hn, argc)) != nil {
         return "str"
-    } else if xaWordModexpP(hn, argc) != nil {
+    } else if (xaWordModexpP(hn, argc)) != nil {
         return "str"
-    } else if (argc == 4 && xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != nil) {
+    } else if (argc == 4 && (xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != nil) {
         return "i64-vec"
-    } else if ((argc == 4 && xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update") != nil) ||
+    } else if ((argc == 4 && (xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update")) != nil) ||
         (argc == 3 && hn == "adler32-combine")) {
         return 1
-    } else if (argc == 1 && xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap") != nil) {
+    } else if (argc == 1 && (xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap")) != nil) {
         return "int"
     } else if (argc == 2 &&
-        xaStrIn(
+        (xaStrIn(
             hn,
             "u64+",
             "u64-",
@@ -457,11 +457,11 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
             "u64-sar",
             "u64-rotl",
             "u64-rotr"
-        ) != nil) {
+        )) != nil) {
         return "int"
-    } else if (argc == 2 && xaStrIn(hn, "u64-add-carry", "u64-sub-borrow") != nil) {
+    } else if (argc == 2 && (xaStrIn(hn, "u64-add-carry", "u64-sub-borrow")) != nil) {
         return 1
-    } else if (argc == 2 && xaStrIn(hn, "u64=", "u64<", "u64<=", "u64>", "u64>=") != nil) {
+    } else if (argc == 2 && (xaStrIn(hn, "u64=", "u64<", "u64<=", "u64>", "u64>=")) != nil) {
         return "bool"
     } else {
         return 0
@@ -479,7 +479,7 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 1
         }
-    } else if (argc == 2 && xaStrIn(hn, "f64-vec-make", "vec-make") != nil) {
+    } else if (argc == 2 && (xaStrIn(hn, "f64-vec-make", "vec-make")) != nil) {
         if idx == 0 {
             return 1
         } else {
@@ -504,13 +504,13 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
     } else if (argc == 2 && hn == "secret-slot-from-ffi") {
         return "int"
     } else if (argc == 1 &&
-        xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!") != nil) {
+        (xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")) != nil) {
         return 1
     } else if (argc == 2 && hn == "secret-slot-concat") {
         return 1
     } else if (argc == 3 && hn == "secret-slot-slice") {
         return 1
-    } else if (argc == 5 && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open") != nil) {
+    } else if (argc == 5 && (xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open")) != nil) {
         if idx < 2 {
             return 1
         } else {
@@ -528,7 +528,7 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return "str"
         }
-    } else if (argc == 7 && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != nil) {
+    } else if (argc == 7 && (xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")) != nil) {
         if (idx == 0 || idx == 5) {
             return "u8-vec"
         } else if (idx == 3 || idx == 4) {
@@ -566,7 +566,7 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 1
         }
-    } else if (argc == 3 && xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12") != nil) {
+    } else if (argc == 3 && (xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")) != nil) {
         if idx < 2 {
             return 1
         } else {
@@ -586,9 +586,9 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         }
     } else if (argc == 2 && hn == "secret-slot-ct-eq") {
         return 1
-    } else if (argc == 1 && xaStrIn(hn, "bits->f64", "f16-bits->f32") != nil) {
+    } else if (argc == 1 && (xaStrIn(hn, "bits->f64", "f16-bits->f32")) != nil) {
         return "int"
-    } else if xaWordKeccakP(hn, argc) != nil {
+    } else if (xaWordKeccakP(hn, argc)) != nil {
         if idx == 0 {
             return "str"
         } else {
@@ -596,21 +596,21 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         }
     } else if (argc == 1 && xaWordSha512P(hn) != nil) {
         return "str"
-    } else if xaWordBlake2bP(hn, argc) != nil {
+    } else if (xaWordBlake2bP(hn, argc)) != nil {
         if idx == 1 {
             return 1
         } else {
             return "str"
         }
-    } else if xaWordSha1P(hn, argc) != nil {
+    } else if (xaWordSha1P(hn, argc)) != nil {
         return "str"
-    } else if xaWordHmacKeyedP(hn, argc) != nil {
+    } else if (xaWordHmacKeyedP(hn, argc)) != nil {
         if ((hn == "bytes-sha256-from-midstate" && idx >= 3) || (hn == "bytes-sha256-slice" && idx >= 2)) {
             return 1
         } else {
             return "str"
         }
-    } else if xaWordModexpP(hn, argc) != nil {
+    } else if (xaWordModexpP(hn, argc)) != nil {
         return "str"
     } else if (argc == 4 && hn == "i64-vec-ntt") {
         if idx == 0 {
@@ -652,10 +652,10 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         }
     } else if (argc == 3 && hn == "adler32-combine") {
         return 1
-    } else if (argc == 1 && xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap") != nil) {
+    } else if (argc == 1 && (xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap")) != nil) {
         return "int"
     } else if (argc == 2 &&
-        xaStrIn(
+        (xaStrIn(
             hn,
             "u64+",
             "u64-",
@@ -678,7 +678,7 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             "u64<=",
             "u64>",
             "u64>="
-        ) != nil) {
+        )) != nil) {
         return "int"
     } else {
         return 0
@@ -723,7 +723,7 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         return "f64-vec"
     } else if (rtn == "rt_b_vec_make" || rtn == "rt_b_list_to_vec") {
         return "vec"
-    } else if xaStrIn(
+    } else if (xaStrIn(
         rtn,
         "rt_b_bytes_ascii_upcase",
         "rt_b_bytes_ascii_downcase",
@@ -757,10 +757,10 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         "rt_b_bytes_modexp_ct",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
-    ) != nil {
+    )) != nil {
         return "string"
     } else if (xaWordRtBitopP(rtn) != nil ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_bytes_xxh32",
             "rt_b_bytes_xxh64_low",
@@ -778,9 +778,9 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
             "rt_b_secret_slot_hkdf_expand",
             "rt_b_u64_add_carry",
             "rt_b_u64_sub_borrow"
-        ) != nil) {
+        )) != nil) {
         return "fix"
-    } else if xaStrIn(
+    } else if (xaStrIn(
         rtn,
         "rt_b_u8_vec_set_u16",
         "rt_fbip_u8_vec_set_u16",
@@ -812,9 +812,9 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         "rt_fbip_u8_vec_png_unfilter_row",
         "rt_b_u8_vec_vp8_lpf",
         "rt_fbip_u8_vec_vp8_lpf"
-    ) != nil {
+    )) != nil {
         return "u8-vec"
-    } else if xaStrIn(
+    } else if (xaStrIn(
         rtn,
         "rt_b_u8_vec_resample_h",
         "rt_fbip_u8_vec_resample_h",
@@ -824,9 +824,9 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         "rt_fbip_i32_vec_vp8l_xform",
         "rt_b_i32_vec_jpeg_idct8x8",
         "rt_fbip_i32_vec_jpeg_idct8x8"
-    ) != nil {
+    )) != nil {
         return "i32-vec"
-    } else if xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8") != nil {
+    } else if (xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8")) != nil {
         return "i64-vec"
     } else if xaWordStrbufRtP(rtn) != nil {
         return "strbuf"
@@ -839,9 +839,9 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
 /// clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
 func xaWordStrbufRtP(_ rtn: Any?) -> Any? {
     return (stringp(rtn) &&
-        (stringEqAt(rtn, 0, "rt_b_strbuf_push_") != nil ||
-            stringEqAt(rtn, 0, "rt_fbip_strbuf_push_") != nil ||
-            xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear") != nil))
+        ((stringEqAt(rtn, 0, "rt_b_strbuf_push_")) != nil ||
+            (stringEqAt(rtn, 0, "rt_fbip_strbuf_push_")) != nil ||
+            (xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear")) != nil))
 }
 
 /// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
@@ -883,7 +883,7 @@ func xaWordRtNogcP(_ rtn: Any?) -> Any? {
     return (xaWordRtFixP(rtn) != nil ||
         xaWordRtBitopP(rtn) != nil ||
         rtn == "rt_b_i64_bit_raw" ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_w1d_strbuf_writable",
             "rt_aead_hw_probe",
@@ -932,7 +932,7 @@ func xaWordRtNogcP(_ rtn: Any?) -> Any? {
             "rt_b_u64_le",
             "rt_b_u64_gt",
             "rt_b_u64_ge"
-        ) != nil)
+        )) != nil)
 }
 
 /// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
@@ -942,7 +942,7 @@ func xaWordRtArity2P(_ rtn: Any?) -> Any? {
         xaWordPushRtWidth(rtn) > 0 ||
         xaWordPushfRtWidth(rtn) > 0 ||
         xaWordRtF64P(rtn) != nil ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_f64_vec_make",
             "rt_b_vec_make",
@@ -959,7 +959,7 @@ func xaWordRtArity2P(_ rtn: Any?) -> Any? {
             "rt_ext_bytes_i64_at",
             "rt_ext_bytes_u64_at",
             "rt_ext_bytes_eq"
-        ) != nil ||
+        )) != nil ||
         rtn == "rt_keccak4x_hw" ||
         rtn == "rt_keccak1x_hw" ||
         rtn == "rt_keccak1x_avx512" ||
@@ -973,7 +973,7 @@ func xaWordRtArity1P(_ rtn: Any?) -> Any? {
     return (xaWordRtBitsP(rtn) != nil ||
         xaWordRtBitopP(rtn) != nil ||
         rtn == "rt_b_i64_bit_raw" ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_bytes_ascii_upcase",
             "rt_b_bytes_ascii_downcase",
@@ -1009,7 +1009,7 @@ func xaWordRtArity1P(_ rtn: Any?) -> Any? {
             "rt_w1d_val_to_low_u64",
             "rt_w1d_u64_to_val",
             "rt_w1d_i64_to_val"
-        ) != nil ||
+        )) != nil ||
         xaWordU64Rt1P(rtn) != nil)
 }
 
@@ -1187,45 +1187,45 @@ func xaWordAbiArityOkP(_ rtn: Any?, _ n: Any?) -> Any? {
 /// Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
 /// appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 func xaWordAbiSelftest() -> Any? {
-    if (xaWordAbiArityOkP("rt_b_bytes_xxh32", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_xxh64", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2) != nil &&
-        xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_f64_to_bits", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_bits_to_f64", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_i64_popcnt", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_i64_ctz", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_i64_clz", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_i64_bit_raw", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_blake2b", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_sha1", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_adler32_update", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_adler32_combine", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_copy", 5) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_fill", 4) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4) != nil &&
-        xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5) != nil) {
+    if ((xaWordAbiArityOkP("rt_b_bytes_xxh32", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_xxh64", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_f64_to_bits", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bits_to_f64", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_i64_popcnt", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_i64_ctz", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_i64_clz", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_i64_bit_raw", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_blake2b", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha1", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_adler32_update", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_adler32_combine", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_copy", 5)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_fill", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4)) != nil &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5)) != nil) {
         return true
     } else {
         fatalError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
@@ -1234,13 +1234,13 @@ func xaWordAbiSelftest() -> Any? {
 
 /// Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 func xaWordPushRtWidth(_ rtn: Any?) -> Any? {
-    if xaStrIn(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16") != nil {
+    if (xaStrIn(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16")) != nil {
         return 2
-    } else if xaStrIn(rtn, "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32") != nil {
+    } else if (xaStrIn(rtn, "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32")) != nil {
         return 4
-    } else if xaStrIn(rtn, "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56") != nil {
+    } else if (xaStrIn(rtn, "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56")) != nil {
         return 7
-    } else if xaStrIn(rtn, "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64") != nil {
+    } else if (xaStrIn(rtn, "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64")) != nil {
         return 8
     } else {
         return 0
@@ -1249,9 +1249,9 @@ func xaWordPushRtWidth(_ rtn: Any?) -> Any? {
 
 /// Byte width of a float append routine (`rt_b_` or `rt_fbip_strbuf_push_f64` / `_f32`), or 0 for any other label.
 func xaWordPushfRtWidth(_ rtn: Any?) -> Any? {
-    if xaStrIn(rtn, "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64") != nil {
+    if (xaStrIn(rtn, "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64")) != nil {
         return 8
-    } else if xaStrIn(rtn, "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32") != nil {
+    } else if (xaStrIn(rtn, "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32")) != nil {
         return 4
     } else {
         return 0
@@ -1321,7 +1321,7 @@ func xaAirH2lWordP(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ ak1: Any?, _
             } else if cname == "rt_b_fxmulhi" {
                 return dst != nil
             } else if xaWordPushRtWidth(cname) > 0 {
-                return (stringEqAt(cname, 0, "rt_fbip_") != nil && dst != nil && xaAirVOpTag(nth(1, args)) == "var")
+                return ((stringEqAt(cname, 0, "rt_fbip_")) != nil && dst != nil && xaAirVOpTag(nth(1, args)) == "var")
             } else if xaWordPushfRtWidth(cname) > 0 {
                 return xaAirH2lWordPushfP(cname, args, valtbl, dst)
             } else {
@@ -1334,7 +1334,7 @@ func xaAirH2lWordP(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ ak1: Any?, _
 /// tagged arguments and a destination). The H-to-L box-elision scan applies the same test, since such a site reads
 /// its value from `f64-unbox-map` when the producer's box was elided.
 func xaAirH2lWordPushfP(_ cname: Any?, _ args: Any?, _ valtbl: Any?, _ dst: Any?) -> Any? {
-    return (stringEqAt(cname, 0, "rt_fbip_") != nil &&
+    return ((stringEqAt(cname, 0, "rt_fbip_")) != nil &&
         xaWordPushfRtWidth(cname) > 0 &&
         xaListLen(args) == 3 &&
         dst != nil &&
@@ -1349,8 +1349,8 @@ func xaAirH2lWordEmit(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ ak1: Any?
     let a2 = nth(2, args)
     let c2 = xaAirH2lConstFixnum(a2, valtbl, blocks)
     let kf2 = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(a2, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(a2, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(a2, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(a2, valtbl, blocks)) != nil)
     let lk = xaWordLoadRtKind(cname)
     let u8w = xaWordU8loadWidth(cname)
     if lk != nil {
@@ -1365,7 +1365,7 @@ func xaAirH2lWordEmit(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ ak1: Any?
         return xaAirH2lWordEmitMulhi(
             a1,
             a2,
-            (c1 != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil),
+            (c1 != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil),
             (c2 != nil || kf2 != nil),
             c1,
             c2,
@@ -1550,11 +1550,11 @@ func xaAirH2lWordPushCold(_ args: Any?, _ uv: Any?, _ u64v: Any?, _ st: Any?) ->
 func xaAirH2lWordSpan(_ ty: Any?) -> Any? {
     if ty == "i8" {
         return 1
-    } else if xaStrIn(ty, "i16", "be16") != nil {
+    } else if (xaStrIn(ty, "i16", "be16")) != nil {
         return 2
     } else if ty == "u56" {
         return 7
-    } else if xaStrIn(ty, "i64s", "u64") != nil {
+    } else if (xaStrIn(ty, "i64s", "u64")) != nil {
         return 8
     } else {
         return 4
@@ -1571,7 +1571,7 @@ func xaAirH2lWordMem(_ ty: Any?) -> Any? {
         return ("i32", 12)
     } else if ty == "be32" {
         return ("i32", 14)
-    } else if xaStrIn(ty, "i64s", "u64") != nil {
+    } else if (xaStrIn(ty, "i64s", "u64")) != nil {
         return ("i64", 14)
     } else {
         return (ty, 14)
@@ -1581,11 +1581,11 @@ func xaAirH2lWordMem(_ ty: Any?) -> Any? {
 /// Turn the loaded `mty` word `wv` into the zero-extended unsigned value of load kind `ty` (the 64-bit kinds keep
 /// the whole word): `(var . state)`.
 func xaAirH2lWordValue(_ ty: Any?, _ mty: Any?, _ wv: Any?, _ st: Any?) -> Any? {
-    if xaStrIn(ty, "i64s", "u64") != nil {
+    if (xaStrIn(ty, "i64s", "u64")) != nil {
         return (wv, st)
     } else if ty == "u56" {
         return xaAirH2lEmitFresh("i64", "l.shr", [["var", wv], ["imm-i", 8]], st)
-    } else if xaStrIn(ty, "be16", "be32") != nil {
+    } else if (xaStrIn(ty, "be16", "be32")) != nil {
         let sw = xaAirH2lEmitFresh(mty, "l.bswap", [["var", wv]], st)
         let zr = xaAirH2lEmitFresh("i64", "l.zext", [["imm-type", "i64"], ["var", sw.0]], sw.1)
         if ty == "be32" {
@@ -1662,7 +1662,7 @@ func xaAirH2lEmitStrWord(_ sOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownSt
         knownStr != nil &&
         idxKnown != nil &&
         !(isI64Idx != nil) &&
-        xaAirH2lVsInbP(dst, st) != nil) {
+        (xaAirH2lVsInbP(dst, st)) != nil) {
         let uir = xaAirH2lWordRawIdx(idxOp, nil, constK, st)
         let b8r = ({
             if hasConstK != nil {
@@ -1716,11 +1716,11 @@ func xaAirH2lEmitStrWord(_ sOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownSt
             }
         }())
         let zr = xaAirH2lWordValue(ty, mem.0, b8r.0, b8r.1)
-        if (xaStrIn(ty, "i64s", "u64") != nil && xaSbHasP(dst, xaAirH2lStElideu64(zr.1)) != nil) {
+        if ((xaStrIn(ty, "i64s", "u64")) != nil && (xaSbHasP(dst, xaAirH2lStElideu64(zr.1))) != nil) {
             return xaWordU64PutMap(dst, zr.0, ty == "i64s", zr.1)
         } else {
             let shr = xaAirH2lEmitFresh("i64", "l.shl", [["var", zr.0], ["imm-i", 3]], zr.1)
-            if xaStrIn(ty, "i64s", "u64") != nil {
+            if (xaStrIn(ty, "i64s", "u64")) != nil {
                 return xaAirH2lWordEmitWide(ty, zr.0, shr.0, sOp, idxOp, isI64Idx, rtn, dst, src, shr.1)
             } else {
                 return xaAirH2lEmitDst(dst, "val", "l.fix.word", [["var", shr.0]], [["tag0", true]], shr.1)
@@ -1892,8 +1892,8 @@ func xaAirH2lWordEmitF64(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ ak1: A
     let ck = xaAirH2lConstNonnegIdx(idxOp, nil, xaAirH2lConstFixnum(idxOp, valtbl, blocks), 268435450)
     let kf = (ck != nil ||
         ak2 == "fix" ||
-        xaAirH2lOpIsKindP(idxOp, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(idxOp, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(idxOp, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(idxOp, valtbl, blocks)) != nil)
     let src = xaAirH2lStSrc(st)
     let brf = xaAirH2lFreshBlk(st)
     let brs = xaAirH2lFreshBlk(brf.1)
@@ -1937,7 +1937,7 @@ func xaAirH2lWordF2bP(_ cname: Any?, _ args: Any?, _ valtbl: Any?, _ dst: Any?) 
 /// raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
 /// call, which re-boxes an elided operand.
 func xaAirH2lWordEmitF2b(_ xOp: Any?, _ kf: Any?, _ dst: Any?, _ st: Any?) -> Any? {
-    if (kf != nil && xaSbHasP(dst, xaAirH2lStElideu64(st)) != nil) {
+    if (kf != nil && (xaSbHasP(dst, xaAirH2lStElideu64(st))) != nil) {
         let fr = xaAirH2lUnboxF64Chk(xOp, true, nil, xaAirH2lStSrc(st), st)
         let br = xaAirH2lEmitFresh("i64", "l.bitcast", [["imm-type", "i64"], ["var", fr.0]], fr.1)
         return xaWordU64PutMap(dst, br.0, nil, br.1)
@@ -2361,7 +2361,7 @@ func xaWordU64CwRtKind(_ rtn: Any?) -> Any? {
     if !(fk == "none") {
         return fk
     } else if (xaWordU64CanonRtP(rtn) != nil ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_u64_to_i64",
             "rt_b_bytes_u64_at",
@@ -2369,7 +2369,7 @@ func xaWordU64CwRtKind(_ rtn: Any?) -> Any? {
             "rt_b_f64_to_bits",
             "rt_b_bytes_xxh64",
             "rt_b_i64_vec_ref"
-        ) != nil) {
+        )) != nil) {
         return "int"
     } else {
         return "none"
@@ -2606,7 +2606,7 @@ func xaWordU64ConstCanon(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ dkmap: 
                     return nil
                 }
             } else if atg == "imm-data" {
-                if xaSbHasP("$u:" + String(xaAirVOpArg1(a0)), dkmap) != nil {
+                if (xaSbHasP("$u:" + String(xaAirVOpArg1(a0)), dkmap)) != nil {
                     return "big"
                 } else {
                     return nil
@@ -2678,7 +2678,7 @@ func xaWordU64LookupSigned(_ xOp: Any?, _ st: Any?) -> Any? {
 func xaWordU64HasCallBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     if b >= nb {
         return nil
-    } else if xaWordU64HasCallInsts(xaAirBlkInsts(blocks[b]), 0, Int64(xaAirBlkInsts(blocks[b]).count)) != nil {
+    } else if (xaWordU64HasCallInsts(xaAirBlkInsts(blocks[b]), 0, Int64(xaAirBlkInsts(blocks[b]).count))) != nil {
         return true
     } else {
         return xaWordU64HasCallBlks(blocks, b + 1, nb)
@@ -2711,8 +2711,8 @@ func xaWordU64PeelCleanBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        if (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil ||
-            !(xaWordU64PeelCleanInsts(insts, 0, Int64(insts.count)) != nil)) {
+        if ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil ||
+            !((xaWordU64PeelCleanInsts(insts, 0, Int64(insts.count))) != nil)) {
             return nil
         } else {
             return xaWordU64PeelCleanBlks(blocks, b + 1, nb)
@@ -2810,7 +2810,7 @@ func xaWordU64PeelParamOk(_ edges: Any?, _ j: Any?, _ pnm: Any?, _ valtbl: Any?,
             return xaWordU64PeelParamOk(edges.1, j, pnm, valtbl, blocks, dkmap, sawProd)
         } else if (tg == "var" && xaAirVOpArg1(a) == pnm) {
             return xaWordU64PeelParamOk(edges.1, j, pnm, valtbl, blocks, dkmap, sawProd)
-        } else if (tg == "var" && xaWordU64PeelProdP(xaAirVOpArg1(a), valtbl, blocks) != nil) {
+        } else if (tg == "var" && (xaWordU64PeelProdP(xaAirVOpArg1(a), valtbl, blocks)) != nil) {
             return xaWordU64PeelParamOk(edges.1, j, pnm, valtbl, blocks, dkmap, true)
         } else {
             return nil
@@ -2825,7 +2825,7 @@ func xaWordU64PeelAnyParam(_ ps: Any?, _ j: Any?, _ edges: Any?, _ valtbl: Any?,
     } else {
         let p = ps.0
         if (String(nth(1, p)) == "val" &&
-            xaWordU64PeelParamOk(edges, j, nth(0, p), valtbl, blocks, dkmap, nil) != nil) {
+            (xaWordU64PeelParamOk(edges, j, nth(0, p), valtbl, blocks, dkmap, nil)) != nil) {
             return true
         } else {
             return xaWordU64PeelAnyParam(ps.1, j + 1, edges, valtbl, blocks, dkmap)
@@ -2836,8 +2836,8 @@ func xaWordU64PeelAnyParam(_ ps: Any?, _ j: Any?, _ edges: Any?, _ valtbl: Any?,
 /// Pick a collision-free clone suffix `_u<k>` disjoint from all names in `valtbl` and `blkidx`.
 func xaWordU64PeelSfx(_ k: Any?, _ valtbl: Any?, _ blkidx: Any?) -> Any? {
     let s = "_u" + String(k)
-    if (xaWordU64PeelSfxFreeP(mapKeys(valtbl), s) != nil &&
-        xaWordU64PeelSfxFreeP(mapKeys(blkidx), s) != nil) {
+    if ((xaWordU64PeelSfxFreeP(mapKeys(valtbl), s)) != nil &&
+        (xaWordU64PeelSfxFreeP(mapKeys(blkidx), s)) != nil) {
         return s
     } else {
         return xaWordU64PeelSfx(k + 1, valtbl, blkidx)
@@ -2851,7 +2851,7 @@ func xaWordU64PeelSfxFreeP(_ ks: Any?, _ s: Any?) -> Any? {
     } else if ({
         let k = ks.0
         let ls = Int64(s.count)
-        return (stringp(k) && Int64(k.count) >= ls && stringEqAt(k, Int64(k.count) - ls, s) != nil)
+        return (stringp(k) && Int64(k.count) >= ls && (stringEqAt(k, Int64(k.count) - ls, s)) != nil)
     }()) != nil {
         return nil
     } else {
@@ -3128,8 +3128,8 @@ func xaWordU64PeelEntry(_ fn: Any?, _ dkmap: Any?) -> Any? {
     let nb = (vecp(blocks) ? Int64(blocks.count) : 0)
     if (nb < 1 ||
         nb > 16 ||
-        !(xaWordU64HasCallBlks(blocks, 0, nb) != nil) ||
-        !(xaWordU64PeelCleanBlks(blocks, 0, nb) != nil)) {
+        !((xaWordU64HasCallBlks(blocks, 0, nb)) != nil) ||
+        !((xaWordU64PeelCleanBlks(blocks, 0, nb)) != nil)) {
         return fn
     } else {
         let b0 = blocks[0]
@@ -3138,7 +3138,7 @@ func xaWordU64PeelEntry(_ fn: Any?, _ dkmap: Any?) -> Any? {
         let edges = xaWordU64PeelEdges(blocks, 0, nb, eName, nil)
         if (ps0 == nil ||
             edges == nil ||
-            !(xaWordU64PeelAnyParam(ps0, 0, edges, xaAirFnValtbl(fn), blocks, dkmap) != nil)) {
+            !((xaWordU64PeelAnyParam(ps0, 0, edges, xaAirFnValtbl(fn), blocks, dkmap)) != nil)) {
             return fn
         } else {
             let sfx = xaWordU64PeelSfx(0, xaAirFnValtbl(fn), xaAirFnBlkidx(fn))
@@ -3197,21 +3197,21 @@ func xaWordU64ProdKind(_ ins: Any?, _ subst: Any?, _ kmap: Any?, _ valtbl: Any?)
             n == 3 &&
             xaAirVOpType(nth(1, args), valtbl) == "val" &&
             xaAirVOpType(nth(2, args), valtbl) == "val" &&
-            xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "string") != nil) {
+            (xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "string")) != nil) {
             return "canon"
         } else if (cname == "rt_b_bytes_i64_at" &&
             n == 3 &&
             xaAirVOpType(nth(1, args), valtbl) == "val" &&
             xaAirVOpType(nth(2, args), valtbl) == "val" &&
-            xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "string") != nil) {
+            (xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "string")) != nil) {
             return "signed"
         } else if (cname == "rt_b_f64_to_bits" &&
             n == 2 &&
             xaAirVOpType(nth(1, args), valtbl) == "val" &&
-            xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "f64") != nil) {
+            (xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "f64")) != nil) {
             return "canon"
         } else if (xaAirH2lTvecRefKind(cname, args, origArgs, dsts, xaAirInstAttrs(ins), kmap, valtbl) == "i64" &&
-            (!(cname == "rt_b_at") || xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "i64-vec") != nil)) {
+            (!(cname == "rt_b_at") || (xaAirH2lArgKindP(1, nil, origArgs, args, kmap, "i64-vec")) != nil)) {
             return "signed"
         } else {
             return nil
@@ -3360,9 +3360,9 @@ func xaWordU64ParamCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?, _ 
         let edges = xaSbGetVal(bn, emap)
         let ok = (pairp(ps) &&
             pairp(edges) &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil) &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil) &&
             (xaSbGetVal(bn, irefs)) == nil &&
-            xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) != nil)
+            (xaAirH2lMpEdgesArityP(edges, xaListLen(ps))) != nil)
         return xaWordU64ParamCands(
             blocks,
             b + 1,
@@ -3385,7 +3385,7 @@ func xaWordU64AddBcands(_ ps: Any?, _ b: Any?, _ fpConv: Any?, _ cands: Any?) ->
             ps.1,
             b,
             fpConv,
-            ((String(nth(1, p)) == "val" && !(xaSbHasP(nth(0, p), fpConv) != nil)) ? xaSbPut(nth(0, p), b, cands) : cands)
+            ((String(nth(1, p)) == "val" && !((xaSbHasP(nth(0, p), fpConv)) != nil)) ? xaSbPut(nth(0, p), b, cands) : cands)
         )
     }
 }
@@ -3401,9 +3401,9 @@ func xaWordU64EdgeOkP(_ a: Any?, _ sb: Any?, _ subst: Any?, _ defBlk: Any?, _ ca
         return nil
     } else {
         let rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0)
-        if xaSbHasP(rv, ucands) != nil {
+        if (xaSbHasP(rv, ucands)) != nil {
             return true
-        } else if xaSbHasP(rv, canonSet) != nil {
+        } else if (xaSbHasP(rv, canonSet)) != nil {
             let db = xaSbGetVal(rv, defBlk)
             return (db != nil && db <= sb)
         } else {
@@ -3432,7 +3432,7 @@ func xaWordU64EdgePrunePs(_ ps: Any?, _ j: Any?, _ edges: Any?, _ subst: Any?, _
         return (ucands, chg)
     } else {
         let pnm = nth(0, ps.0)
-        if !(xaSbHasP(pnm, ucands) != nil) {
+        if !((xaSbHasP(pnm, ucands)) != nil) {
             return xaWordU64EdgePrunePs(
                 ps.1,
                 j + 1,
@@ -3446,7 +3446,7 @@ func xaWordU64EdgePrunePs(_ ps: Any?, _ j: Any?, _ edges: Any?, _ subst: Any?, _
                 dkmap,
                 chg
             )
-        } else if xaWordU64EdgesAllOk(edges, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap) != nil {
+        } else if (xaWordU64EdgesAllOk(edges, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap)) != nil {
             return xaWordU64EdgePrunePs(
                 ps.1,
                 j + 1,
@@ -3482,7 +3482,7 @@ func xaWordU64EdgePrunePs(_ ps: Any?, _ j: Any?, _ edges: Any?, _ subst: Any?, _
 func xaWordU64EdgesAllOk(_ edges: Any?, _ j: Any?, _ subst: Any?, _ defBlk: Any?, _ canonSet: Any?, _ ucands: Any?, _ valtbl: Any?, _ blocks: Any?, _ dkmap: Any?) -> Any? {
     if edges == nil {
         return true
-    } else if xaWordU64EdgeOkP(
+    } else if (xaWordU64EdgeOkP(
         nth(j, edges.0.1),
         edges.0.0,
         subst,
@@ -3492,7 +3492,7 @@ func xaWordU64EdgesAllOk(_ edges: Any?, _ j: Any?, _ subst: Any?, _ defBlk: Any?
         valtbl,
         blocks,
         dkmap
-    ) != nil {
+    )) != nil {
         return xaWordU64EdgesAllOk(edges.1, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap)
     } else {
         return nil
@@ -3524,7 +3524,7 @@ func xaWordU64MarkBox(_ stk: Any?, _ subst: Any?, _ ucands: Any?, _ acc: Any?) -
                 rem,
                 subst,
                 ucands,
-                (xaSbHasP(rv, ucands) != nil ? xaSbPut(rv, true, acc) : acc)
+                ((xaSbHasP(rv, ucands)) != nil ? xaSbPut(rv, true, acc) : acc)
             )
         } else if o.0 == "blk-ref" {
             return xaWordU64MarkBox(xaAppendFast(nth(2, o), rem), subst, ucands, acc)
@@ -3565,7 +3565,7 @@ func xaWordU64ScanPuses(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ subst: Any?, _ 
         let r = ({
             if tm == nil {
                 return (bad1, deps)
-            } else if (ret1 != nil && xaSbHasP(rv, ucands) != nil) {
+            } else if (ret1 != nil && (xaSbHasP(rv, ucands)) != nil) {
                 return (bad1, deps)
             } else if (top == "jump" || top == "br" || top == "switch") {
                 return xaWordU64ScanTmOps(targs, subst, ucands, bpm, bad1, deps)
@@ -3586,9 +3586,9 @@ func xaWordU64ScanPuses(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ subst: Any?, _ 
             er,
             (exitP != nil ? bad : r.0),
             r.1,
-            ((ret1 != nil && xaSbHasP(rv, ucands) != nil) ? xaSbPut(rv, true, rets) : rets),
+            ((ret1 != nil && (xaSbHasP(rv, ucands)) != nil) ? xaSbPut(rv, true, rets) : rets),
             ((bm == nil || Int64(bm.count) == 0) ? mat : xaSbPut(bn, mapKeys(bm), mat)),
-            ((ret1 != nil && xaSbHasP(rv, ucands) != nil) ? xaSbPut(bn, rv, r1) : r1)
+            ((ret1 != nil && (xaSbHasP(rv, ucands)) != nil) ? xaSbPut(bn, rv, r1) : r1)
         )
     }
 }
@@ -3605,7 +3605,8 @@ func xaWordU64ScanPusesIs(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ 
         let oargs = xaAirInstArgs(ins)
         let args = xaAirH2lSubstOps(oargs, subst)
         let ck = ({
-            if (op == "h.check" && xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap) != nil) {
+            if (op == "h.check" &&
+                (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap)) != nil) {
                 return "skip"
             } else {
                 return xaWordU64ConsKind(op, args, dsts, xaAirInstAttrs(ins), valtbl)
@@ -3650,9 +3651,9 @@ func xaWordU64ScanEdgeDeps(_ args: Any?, _ qs: Any?, _ subst: Any?, _ ucands: An
         let a = args.0
         let q = (pairp(qs) ? qs.0 : nil)
         let qnm = (pairp(q) ? nth(0, q) : nil)
-        if (qnm != nil && xaSbHasP(qnm, ucands) != nil) {
+        if (qnm != nil && (xaSbHasP(qnm, ucands)) != nil) {
             let rv = (xaAirVOpTag(a) == "var" ? xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0) : nil)
-            let nd = ((rv != nil && xaSbHasP(rv, ucands) != nil) ? xaSbPut(rv, (qnm, xaSbGetVal(rv, deps)), deps) : deps)
+            let nd = ((rv != nil && (xaSbHasP(rv, ucands)) != nil) ? xaSbPut(rv, (qnm, xaSbGetVal(rv, deps)), deps) : deps)
             return xaWordU64ScanEdgeDeps(args.1, qs.1, subst, ucands, bad, nd)
         } else {
             return xaWordU64ScanEdgeDeps(
@@ -3683,7 +3684,7 @@ func xaWordU64FilterNames(_ ps: Any?, _ kset: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
-        return xaWordU64FilterNames(ps.1, kset, (xaSbHasP(ps.0, kset) != nil ? (ps.0, acc) : acc))
+        return xaWordU64FilterNames(ps.1, kset, ((xaSbHasP(ps.0, kset)) != nil ? (ps.0, acc) : acc))
     }
 }
 
@@ -3700,7 +3701,8 @@ func xaWordU64EqEdgeOkP(_ a: Any?, _ subst: Any?, _ canonSet: Any?, _ kset: Any?
         return nil
     } else {
         let rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0)
-        return (xaSbHasP(rv, kset) != nil || (xaSbHasP(rv, canonSet) != nil && !(xaSbHasP(rv, mb) != nil)))
+        return ((xaSbHasP(rv, kset)) != nil ||
+            ((xaSbHasP(rv, canonSet)) != nil && !((xaSbHasP(rv, mb)) != nil)))
     }
 }
 
@@ -3708,7 +3710,7 @@ func xaWordU64EqEdgeOkP(_ a: Any?, _ subst: Any?, _ canonSet: Any?, _ kset: Any?
 func xaWordU64EqEdgesOk(_ edges: Any?, _ j: Any?, _ subst: Any?, _ canonSet: Any?, _ kset: Any?, _ mb: Any?, _ valtbl: Any?, _ blocks: Any?, _ dkmap: Any?) -> Any? {
     if edges == nil {
         return true
-    } else if xaWordU64EqEdgeOkP(nth(j, edges.0.1), subst, canonSet, kset, mb, valtbl, blocks, dkmap) != nil {
+    } else if (xaWordU64EqEdgeOkP(nth(j, edges.0.1), subst, canonSet, kset, mb, valtbl, blocks, dkmap)) != nil {
         return xaWordU64EqEdgesOk(edges.1, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)
     } else {
         return nil
@@ -3747,9 +3749,9 @@ func xaWordU64EqPrunePs(_ ps: Any?, _ j: Any?, _ edges: Any?, _ subst: Any?, _ c
         return (kset, chg)
     } else {
         let pnm = nth(0, ps.0)
-        if (!(xaSbHasP(pnm, need) != nil) ||
-            !(xaSbHasP(pnm, kset) != nil) ||
-            xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap) != nil) {
+        if (!((xaSbHasP(pnm, need)) != nil) ||
+            !((xaSbHasP(pnm, kset)) != nil) ||
+            (xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)) != nil) {
             return xaWordU64EqPrunePs(
                 ps.1,
                 j + 1,
@@ -3852,7 +3854,7 @@ func xaWordU64MarkArg(_ opnd: Any?, _ origOp: Any?, _ b: Any?, _ defBlk: Any?, _
     } else {
         let vn = xaAirVOpArg1(opnd)
         let db = xaSbGetVal(vn, defBlk)
-        if (db == nil || db > b || (reqSet != nil && !(xaSbHasP(vn, reqSet) != nil))) {
+        if (db == nil || db > b || (reqSet != nil && !((xaSbHasP(vn, reqSet)) != nil))) {
             return xaSbPut(vn, true, mb0)
         } else {
             return mb0
@@ -3918,7 +3920,8 @@ func xaWordU64ScanElideIs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ valt
         let oargs = xaAirInstArgs(ins)
         let args = xaAirH2lSubstOps(oargs, subst)
         let ck = ({
-            if (op == "h.check" && xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap) != nil) {
+            if (op == "h.check" &&
+                (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap)) != nil) {
                 return "skip"
             } else {
                 return xaWordU64ConsKind(op, args, dsts, xaAirInstAttrs(ins), valtbl)
@@ -3995,7 +3998,7 @@ func xaWordU64EvBad(_ us: Any?, _ mat: Any?, _ r1: Any?, _ blocks: Any?, _ nb: A
 /// Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 /// and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 func xaWordU64Init(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ escan: Any?, _ kmap: Any?, _ subst: Any?, _ valtbl: Any?, _ dkmap: Any?, _ hasReg: Any?, _ fpConv: Any?, _ st: Any?) -> Any? {
-    if !(xaWordU64HasCallBlks(blocks, 0, nb) != nil) {
+    if !((xaWordU64HasCallBlks(blocks, 0, nb)) != nil) {
         return (nil, st)
     } else {
         let pi = xaWordU64ScanProds(blocks, 0, nb, subst, kmap, valtbl, [:], [:], nil, [:])
@@ -4139,7 +4142,7 @@ func xaWordU64EdgeArgs(_ args: Any?, _ qs: Any?, _ uconv: Any?, _ valtbl: Any?, 
     } else {
         let a = args.0
         let q = (pairp(qs) ? qs.0 : nil)
-        if (pairp(q) && xaSbHasP(nth(0, q), uconv) != nil) {
+        if (pairp(q) && (xaSbHasP(nth(0, q), uconv)) != nil) {
             let r = xaWordU64EdgeArg(a, uconv, valtbl, blocks, st)
             return xaWordU64EdgeArgs(args.1, qs.1, uconv, valtbl, blocks, (r.0, acc), r.1)
         } else {
@@ -4225,9 +4228,9 @@ func xaWordU64UnboxOp(_ xOp: Any?, _ origOp: Any?, _ kmap: Any?, _ valtbl: Any?,
         let ci = xaWordU64ConstI64(xOp, valtbl, blocks, xaAirH2lStDkmap(st))
         if pairp(ci) {
             return (["imm-i", ci.1], st)
-        } else if (xaAirH2lOpIsKindP(origOp, kmap, "fix") != nil ||
-            xaAirH2lOpIsKindP(xOp, kmap, "fix") != nil ||
-            xaAirH2lOpKnownFixP(xOp, valtbl, blocks) != nil) {
+        } else if ((xaAirH2lOpIsKindP(origOp, kmap, "fix")) != nil ||
+            (xaAirH2lOpIsKindP(xOp, kmap, "fix")) != nil ||
+            (xaAirH2lOpKnownFixP(xOp, valtbl, blocks)) != nil) {
             let wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st)
             let sr = xaAirH2lEmitFresh("i64", "l.sar", [["var", wr.0], ["imm-i", 3]], wr.1)
             return (["var", sr.0], sr.1)
@@ -4273,7 +4276,7 @@ func xaWordU64AsVar(_ opnd: Any?, _ st: Any?) -> Any? {
 /// fixnum (when `fix-safe-p` guarantees `< 2^60`), signed `rt_w1d_i64_to_val`, or unsigned `rt_w1d_u64_to_val`.
 func xaWordU64BoxTo(_ rvar: Any?, _ dst: Any?, _ fixSafeP: Any?, _ signedP: Any?, _ st: Any?) -> Any? {
     let st1 = xaWordU64PutMap(dst, rvar, signedP, st)
-    if xaSbHasP(dst, xaAirH2lStElideu64(st1)) != nil {
+    if (xaSbHasP(dst, xaAirH2lStElideu64(st1))) != nil {
         return st1
     } else if fixSafeP != nil {
         let sh = xaAirH2lEmitFresh("i64", "l.shl", [["var", rvar], ["imm-i", 3]], st1)
@@ -4369,7 +4372,7 @@ func xaWordU64Emit(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ kmap: Any?, 
             if (xaAirVOpTag(oa) == "imm-i" &&
                 xaAirVOpArg1(oa) >= 0 &&
                 xaAirVOpArg1(oa) <= 1152921504606846975 &&
-                !(xaSbHasP(dst, xaAirH2lStElideu64(st1)) != nil)) {
+                !((xaSbHasP(dst, xaAirH2lStElideu64(st1))) != nil)) {
                 return xaAirH2lEmitDst(dst, "val", "h.const", [oa], nil, st1)
             } else {
                 let vr = xaWordU64AsVar(oa, st1)
@@ -4378,7 +4381,7 @@ func xaWordU64Emit(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ kmap: Any?, 
         } else if cname == "rt_b_u64_to_i64" {
             if (xaAirVOpTag(oa) == "imm-i" &&
                 xaAirLFixnumFits(xaAirVOpArg1(oa)) != nil &&
-                !(xaSbHasP(dst, xaAirH2lStElideu64(st1)) != nil)) {
+                !((xaSbHasP(dst, xaAirH2lStElideu64(st1))) != nil)) {
                 return xaAirH2lEmitDst(dst, "val", "h.const", [oa], nil, st1)
             } else {
                 let vr = xaWordU64AsVar(oa, st1)
@@ -4470,10 +4473,10 @@ private func xaWordLAddcKey(_ addP: Any?, _ a0: Any?, _ a1: Any?) -> Any? {
     let k1 = xaWordLOpKey(a1)
     if (k0 == nil || k1 == nil) {
         return nil
-    } else if (addP != nil && xaWordLStrLt(k1, k0, 0, Int64(k1.count), Int64(k0.count)) != nil) {
+    } else if (addP != nil && (xaWordLStrLt(k1, k0, 0, Int64(k1.count), Int64(k0.count))) != nil) {
         return "a|" + k1 + "|" + k0
     } else {
-        return (addP != nil ? "a|" : "s|") + k0 + "|" + k1
+        return ((addP != nil ? "a|" : "s|")) + k0 + "|" + k1
     }
 }
 
@@ -4481,7 +4484,7 @@ private func xaWordLAddcKey(_ addP: Any?, _ a0: Any?, _ a1: Any?) -> Any? {
 private func xaWordLVarUsedInP(_ insts: [Any], _ i: Int64, _ hi: Int64, _ vn: Any?) -> Any? {
     if i >= hi {
         return nil
-    } else if xaWordLOpsHasVarP(xaAirInstArgs(insts[i]), vn) != nil {
+    } else if (xaWordLOpsHasVarP(xaAirInstArgs(insts[i]), vn)) != nil {
         return true
     } else {
         return xaWordLVarUsedInP(insts, i + 1, hi, vn)
@@ -4598,7 +4601,7 @@ private func xaWordLCseAddcScan(_ insts: [Any], _ i: Int64, _ n: Int64, _ addM: 
                 let j = prev.0
                 let s1 = prev.1
                 let add1 = addM.filter { $0.key != k }
-                if !(xaWordLVarUsedInP(insts, j + 1, i, s1) != nil) {
+                if !((xaWordLVarUsedInP(insts, j + 1, i, s1)) != nil) {
                     return xaWordLCseAddcScan(
                         insts,
                         i + 1,
@@ -4659,8 +4662,8 @@ private func xaWordLCseAddcBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ subs
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
         let ni = Int64(insts.count)
-        let sr = (xaWordLHasAddcInstsP(insts, 0, ni) != nil ? xaWordLCseAddcScan(insts, 0, ni, [:], [:], [:], [:], subst, nil) : [[:], [:], subst, nil])
-        if nth(3, sr) != nil {
+        let sr = ((xaWordLHasAddcInstsP(insts, 0, ni)) != nil ? xaWordLCseAddcScan(insts, 0, ni, [:], [:], [:], [:], subst, nil) : [[:], [:], subst, nil])
+        if (nth(3, sr)) != nil {
             let nblk = xaAirMkBlk(
                 xaAirBlkId(blk),
                 xaAirBlkName(blk),
@@ -4680,11 +4683,11 @@ private func xaWordLCseAddcBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ subs
 func xaWordLCseAddcFn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = (vecp(blocks) ? Int64(blocks.count) : 0)
-    if !(xaWordLHasAddcBlksP(blocks, 0, nb) != nil) {
+    if !((xaWordLHasAddcBlksP(blocks, 0, nb)) != nil) {
         return fn
     } else {
         let r = xaWordLCseAddcBlks(blocks, 0, nb, [:], nil, nil)
-        if !(nth(2, r) != nil) {
+        if !((nth(2, r)) != nil) {
             return fn
         } else {
             let bs0 = nth(0, r)
@@ -4866,10 +4869,10 @@ private func xaWordLScHcheckLossP(_ pfacts: Any?, _ vfacts: Any?, _ ve: Any?) ->
             let op = String(nth(5, ve))
             return (op == "h.check" || op == "h.refine")
         }()) &&
-        (xaAirOptTagsHasP(pfacts, "kind") != nil ||
-            xaAirOptTagsHasP(pfacts, "tag") != nil ||
-            xaAirOptTagsHasP(vfacts, "kind") != nil ||
-            xaAirOptTagsHasP(vfacts, "tag") != nil))
+        ((xaAirOptTagsHasP(pfacts, "kind")) != nil ||
+            (xaAirOptTagsHasP(pfacts, "tag")) != nil ||
+            (xaAirOptTagsHasP(vfacts, "kind")) != nil ||
+            (xaAirOptTagsHasP(vfacts, "tag")) != nil))
 }
 
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
@@ -4887,13 +4890,13 @@ func xaWordLScResolveParam(_ pname: Any?, _ pty: Any?, _ pfacts: Any?, _ vfacts:
             if (ve != nil &&
                 defRpo != nil &&
                 defRpo < bRpo &&
-                xaAirTypeEqP(pty, nth(1, ve)) != nil &&
-                xaAirOptLScFactsCompatP(pfacts, nth(2, ve)) != nil &&
-                xaAirOptLScFactsCompatP(vfacts, nth(2, ve)) != nil &&
-                !(xaAirOptTagsHasP(nth(2, ve), "unique") != nil) &&
-                !(xaAirOptTagsHasP(nth(2, ve), "young") != nil) &&
-                !(xaWordLScHcheckLossP(pfacts, vfacts, ve) != nil) &&
-                xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM) != nil) {
+                (xaAirTypeEqP(pty, nth(1, ve))) != nil &&
+                (xaAirOptLScFactsCompatP(pfacts, nth(2, ve))) != nil &&
+                (xaAirOptLScFactsCompatP(vfacts, nth(2, ve))) != nil &&
+                !((xaAirOptTagsHasP(nth(2, ve), "unique")) != nil) &&
+                !((xaAirOptTagsHasP(nth(2, ve), "young")) != nil) &&
+                !((xaWordLScHcheckLossP(pfacts, vfacts, ve)) != nil) &&
+                (xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM)) != nil) {
                 return rootOp
             } else if (pairp(rootOp) && rootOp.0 == "imm-i" && String(pty) == "i64" && pfacts == nil && vfacts == nil) {
                 return rootOp

@@ -2311,72 +2311,79 @@ struct QpackDecRes {
   return al_cat(al_bytes_byte(int64_t{0}), al_bytes_byte(int64_t{0}), enc_fields_static(fields, {}));
 }
 
-/// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
+/// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
 // local
-[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, int64_t>> dec_field_static(std::string s, int64_t off) {
-  const auto b = al_at(s, off);
-  if ((b & int64_t{192}) == int64_t{192}) {
-    const auto r = qpack_decode_int(s, off, int64_t{6});
-    if (al_is_null(r) || (al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
-      return std::nullopt;
-    } else {
-      return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_tail(r));
-    }
-  } else if ((b & int64_t{208}) == int64_t{80}) {
-    const auto r = qpack_decode_int(s, off, int64_t{4});
-    if (al_is_null(r) || (al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
-      return std::nullopt;
-    } else {
-      const auto v = qpack_decode_str(
-        s,
-        al_tail(r),
-        int64_t{7},
-        false,
-        std::nullopt,
-        max_field_section_size()
-      );
-      if (al_is_null(v)) {
-        return std::nullopt;
-      } else {
-        return al_cons(al_cons(qpack_static_name(al_head(r)), al_head(v)), al_tail(v));
-      }
-    }
-  } else if ((b & int64_t{224}) == int64_t{32}) {
-    const auto nm = qpack_decode_str(s, off, int64_t{3}, false, std::nullopt, max_field_section_size());
-    if (al_is_null(nm)) {
-      return std::nullopt;
-    } else {
-      const auto v = qpack_decode_str(
-        s,
-        al_tail(nm),
-        int64_t{7},
-        false,
-        std::nullopt,
-        max_field_section_size()
-      );
-      if (al_is_null(v)) {
-        return std::nullopt;
-      } else {
-        return al_cons(al_cons(al_head(nm), al_head(v)), al_tail(v));
-      }
-    }
-  } else {
+[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, int64_t>> dec_field_static(std::string s, int64_t off, int64_t rem) {
+  if (rem < int64_t{0}) {
     return std::nullopt;
+  } else {
+    const auto b = al_at(s, off);
+    if ((b & int64_t{192}) == int64_t{192}) {
+      const auto r = qpack_decode_int(s, off, int64_t{6});
+      if (al_is_null(r) || (al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
+        return std::nullopt;
+      } else {
+        return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_tail(r));
+      }
+    } else if ((b & int64_t{208}) == int64_t{80}) {
+      const auto r = qpack_decode_int(s, off, int64_t{4});
+      if (al_is_null(r) || (al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
+        return std::nullopt;
+      } else {
+        const auto nm = qpack_static_name(al_head(r));
+        const auto vbud = al_fx_sub(rem, al_len(nm));
+        if (vbud < int64_t{0}) {
+          return std::nullopt;
+        } else {
+          const auto v = qpack_decode_str(s, al_tail(r), int64_t{7}, false, std::nullopt, vbud);
+          if (al_is_null(v)) {
+            return std::nullopt;
+          } else {
+            return al_cons(al_cons(nm, al_head(v)), al_tail(v));
+          }
+        }
+      }
+    } else if ((b & int64_t{224}) == int64_t{32}) {
+      const auto nm = qpack_decode_str(s, off, int64_t{3}, false, std::nullopt, rem);
+      if (al_is_null(nm)) {
+        return std::nullopt;
+      } else {
+        const auto vbud = al_fx_sub(rem, al_len(al_head(nm)));
+        if (vbud < int64_t{0}) {
+          return std::nullopt;
+        } else {
+          const auto v = qpack_decode_str(s, al_tail(nm), int64_t{7}, false, std::nullopt, vbud);
+          if (al_is_null(v)) {
+            return std::nullopt;
+          } else {
+            return al_cons(al_cons(al_head(nm), al_head(v)), al_tail(v));
+          }
+        }
+      }
+    } else {
+      return std::nullopt;
+    }
   }
 }
 
-/// Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+/// Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
 // local
 [[nodiscard]] std::optional<std::vector<std::pair<std::string, std::string>>> dec_fields_static(std::string s, int64_t off, int64_t size, int64_t n, std::vector<std::pair<std::string, std::string>> acc) {
   if (off >= al_len(s)) {
     return al_reverse(acc);
+  } else if (n >= max_field_lines()) {
+    return std::nullopt;
   } else {
-    const auto r = dec_field_static(s, off);
+    const auto r = dec_field_static(
+      s,
+      off,
+      al_fx_sub(al_fx_sub(max_field_section_size(), size), int64_t{32})
+    );
     if (al_is_null(r)) {
       return std::nullopt;
     } else {
       const auto sz = al_fx_add(size, al_fx_add(int64_t{32}, al_fx_add(al_len(al_head(al_head(r))), al_len(al_tail(al_head(r))))));
-      if ((sz > max_field_section_size()) || (n >= max_field_lines())) {
+      if (sz > max_field_section_size()) {
         return std::nullopt;
       } else {
         return dec_fields_static(s, al_tail(r), sz, al_fx_add(n, int64_t{1}), al_cons(al_head(r), acc));
@@ -2704,113 +2711,149 @@ struct QpackDecRes {
   }
 }
 
-/// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
+/// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
 // local
-[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, int64_t>> dec_field_dyn(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off) {
-  const auto b = al_at(s, off);
-  const auto ht = tbl.huff;
-  const auto lim = max_field_section_size();
-  if ((b & int64_t{128}) == int64_t{128}) {
-    const auto is_st = ((b & int64_t{64}) == int64_t{64});
-    const auto r = qpack_decode_int(s, off, int64_t{6});
-    if (al_is_null(r)) {
-      return std::nullopt;
-    } else if (al_truthy(is_st)) {
-      if ((al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
-        return std::nullopt;
-      } else {
-        return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_tail(r));
-      }
-    } else {
-      const auto e = dyn_checked(tbl, al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)), ric);
-      if (al_is_null(e)) {
-        return std::nullopt;
-      } else {
-        return al_cons(al_cons(e.name, e.value), al_tail(r));
-      }
-    }
-  } else if ((b & int64_t{240}) == int64_t{16}) {
-    const auto r = qpack_decode_int(s, off, int64_t{4});
-    if (al_is_null(r)) {
-      return std::nullopt;
-    } else {
-      const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
-      if (al_is_null(e)) {
-        return std::nullopt;
-      } else {
-        return al_cons(al_cons(e.name, e.value), al_tail(r));
-      }
-    }
-  } else if ((b & int64_t{192}) == int64_t{64}) {
-    const auto is_st = ((b & int64_t{16}) == int64_t{16});
-    const auto r = qpack_decode_int(s, off, int64_t{4});
-    if (al_is_null(r)) {
-      return std::nullopt;
-    } else {
-      const auto v = qpack_decode_str(s, al_tail(r), int64_t{7}, true, ht, lim);
-      if (al_is_null(v)) {
+[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, int64_t>> dec_field_dyn(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t rem) {
+  if (rem < int64_t{0}) {
+    return std::nullopt;
+  } else {
+    const auto b = al_at(s, off);
+    const auto ht = tbl.huff;
+    if ((b & int64_t{128}) == int64_t{128}) {
+      const auto is_st = ((b & int64_t{64}) == int64_t{64});
+      const auto r = qpack_decode_int(s, off, int64_t{6});
+      if (al_is_null(r)) {
         return std::nullopt;
       } else if (al_truthy(is_st)) {
         if ((al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(qpack_static_name(al_head(r)), al_head(v)), al_tail(v));
+          return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_tail(r));
         }
       } else {
         const auto e = dyn_checked(tbl, al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)), ric);
         if (al_is_null(e)) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(e.name, al_head(v)), al_tail(v));
+          return al_cons(al_cons(e.name, e.value), al_tail(r));
         }
       }
-    }
-  } else if ((b & int64_t{224}) == int64_t{32}) {
-    const auto nm = qpack_decode_str(s, off, int64_t{3}, true, ht, lim);
-    if (al_is_null(nm)) {
-      return std::nullopt;
-    } else {
-      const auto v = qpack_decode_str(s, al_tail(nm), int64_t{7}, true, ht, lim);
-      if (al_is_null(v)) {
+    } else if ((b & int64_t{240}) == int64_t{16}) {
+      const auto r = qpack_decode_int(s, off, int64_t{4});
+      if (al_is_null(r)) {
         return std::nullopt;
       } else {
-        return al_cons(al_cons(al_head(nm), al_head(v)), al_tail(v));
-      }
-    }
-  } else if ((b & int64_t{240}) == int64_t{0}) {
-    const auto r = qpack_decode_int(s, off, int64_t{3});
-    if (al_is_null(r)) {
-      return std::nullopt;
-    } else {
-      const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
-      if (al_is_null(e)) {
-        return std::nullopt;
-      } else {
-        const auto v = qpack_decode_str(s, al_tail(r), int64_t{7}, true, ht, lim);
-        if (al_is_null(v)) {
+        const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
+        if (al_is_null(e)) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(e.name, al_head(v)), al_tail(v));
+          return al_cons(al_cons(e.name, e.value), al_tail(r));
         }
       }
+    } else if ((b & int64_t{192}) == int64_t{64}) {
+      const auto is_st = ((b & int64_t{16}) == int64_t{16});
+      const auto r = qpack_decode_int(s, off, int64_t{4});
+      if (al_is_null(r)) {
+        return std::nullopt;
+      } else {
+        const auto nm = [&]() -> AlVal {
+          if (al_truthy(is_st)) {
+            if ((al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
+              return nullptr;
+            } else {
+              return qpack_static_name(al_head(r));
+            }
+          } else {
+            const auto e = dyn_checked(tbl, al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)), ric);
+            if (al_is_null(e)) {
+              return nullptr;
+            } else {
+              return e.name;
+            }
+          }
+        }();
+        if (al_is_null(nm)) {
+          return std::nullopt;
+        } else {
+          const auto vbud = al_fx_sub(rem, al_len(nm));
+          if (vbud < int64_t{0}) {
+            return std::nullopt;
+          } else {
+            const auto v = qpack_decode_str(s, al_tail(r), int64_t{7}, true, ht, vbud);
+            if (al_is_null(v)) {
+              return std::nullopt;
+            } else {
+              return al_cons(al_cons(nm, al_head(v)), al_tail(v));
+            }
+          }
+        }
+      }
+    } else if ((b & int64_t{224}) == int64_t{32}) {
+      const auto nm = qpack_decode_str(s, off, int64_t{3}, true, ht, rem);
+      if (al_is_null(nm)) {
+        return std::nullopt;
+      } else {
+        const auto vbud = al_fx_sub(rem, al_len(al_head(nm)));
+        if (vbud < int64_t{0}) {
+          return std::nullopt;
+        } else {
+          const auto v = qpack_decode_str(s, al_tail(nm), int64_t{7}, true, ht, vbud);
+          if (al_is_null(v)) {
+            return std::nullopt;
+          } else {
+            return al_cons(al_cons(al_head(nm), al_head(v)), al_tail(v));
+          }
+        }
+      }
+    } else if ((b & int64_t{240}) == int64_t{0}) {
+      const auto r = qpack_decode_int(s, off, int64_t{3});
+      if (al_is_null(r)) {
+        return std::nullopt;
+      } else {
+        const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
+        if (al_is_null(e)) {
+          return std::nullopt;
+        } else {
+          const auto vbud = al_fx_sub(rem, al_len(e.name));
+          if (vbud < int64_t{0}) {
+            return std::nullopt;
+          } else {
+            const auto v = qpack_decode_str(s, al_tail(r), int64_t{7}, true, ht, vbud);
+            if (al_is_null(v)) {
+              return std::nullopt;
+            } else {
+              return al_cons(al_cons(e.name, al_head(v)), al_tail(v));
+            }
+          }
+        }
+      }
+    } else {
+      return std::nullopt;
     }
-  } else {
-    return std::nullopt;
   }
 }
 
-/// Decode dynamic field lines until end of section, enforcing size and line-count limits.
+/// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
 // local
 [[nodiscard]] QpackDecRes dec_fields_dyn_loop(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t size, int64_t n, std::vector<std::pair<std::string, std::string>> acc) {
   if (off >= al_len(s)) {
     return make_qpackdecres(int64_t{0}, al_reverse(acc), ric, int64_t{0});
+  } else if (n >= max_field_lines()) {
+    return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
   } else {
-    const auto r = dec_field_dyn(tbl, base, ric, s, off);
+    const auto r = dec_field_dyn(
+      tbl,
+      base,
+      ric,
+      s,
+      off,
+      al_fx_sub(al_fx_sub(max_field_section_size(), size), int64_t{32})
+    );
     if (al_is_null(r)) {
       return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
     } else {
       const auto sz = al_fx_add(size, al_fx_add(int64_t{32}, al_fx_add(al_len(al_head(al_head(r))), al_len(al_tail(al_head(r))))));
-      if ((sz > max_field_section_size()) || (n >= max_field_lines())) {
+      if (sz > max_field_section_size()) {
         return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
       } else {
         return dec_fields_dyn_loop(

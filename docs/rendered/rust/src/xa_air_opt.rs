@@ -2338,7 +2338,9 @@ pub fn xa_air_opt_dp_keep_vl(ks: Val, add_m: Val, out: Val) -> Val {
         out
     } else {
         let k = head(ks);
-        xa_air_opt_dp_keep_vl(tail(ks), add_m, if (stringp(k) && (k.len() >= 3) && al_truthy(&(string_eq_at(k, 0, "vl:")))) {
+        xa_air_opt_dp_keep_vl(tail(ks), add_m, if (stringp(k) &&
+                (k.len() >= 3) &&
+                (al_truthy(&(string_eq_at(k, 0, "vl:"))) || al_truthy(&(string_eq_at(k, 0, "vb:"))))) {
             map_put(out, k, add_m.get(k))
         } else {
             out

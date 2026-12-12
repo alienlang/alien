@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 18 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 17 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -391,24 +391,17 @@ def acr_huff__huff_flush_tail(word: int, n: int, sb: Strbuf) -> str:
     else:
         return acr_huff__huff_flush_tail((word >> 8), al_wrap((n - 1)), strbuf_push_byte_bang(sb, (word & 255)))
 
-# Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-# Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-# local
-# !unique: sb: !strbuf
-def acr_huff__huff_drain_and_cont(s: str, i: int, n: int, codes: list[int], lens: list[int], acc: int, nbits: int, sb: Strbuf) -> str:
-    if (nbits < 8):
-        return acr_huff__huff_encode_loop(s, i, n, codes, lens, acc, nbits, sb)
-    else:
-        rem = al_wrap((nbits - 8))
-        oct = ((acc >> (rem & 63)) & 255)
-        acc1 = (0 if al_num_eq(rem, 0) else (acc & al_wrap((al_wrap((1 << (rem & 63))) - 1))))
-        return acr_huff__huff_drain_and_cont(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct))
-
-# Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+# Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+# Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
 # local
 # !unique: sb: !strbuf
 def acr_huff__huff_encode_loop(s: str, i: int, n: int, codes: list[int], lens: list[int], acc: int, nbits: int, sb: Strbuf) -> str:
-    if (i >= n):
+    if (nbits >= 8):
+        rem = al_wrap((nbits - 8))
+        oct = ((acc >> (rem & 63)) & 255)
+        acc1 = (0 if al_num_eq(rem, 0) else (acc & al_wrap((al_wrap((1 << (rem & 63))) - 1))))
+        return acr_huff__huff_encode_loop(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct))
+    elif (i >= n):
         if al_num_eq(nbits, 0):
             return strbuf_to_str(sb)
         else:
@@ -420,7 +413,7 @@ def acr_huff__huff_encode_loop(s: str, i: int, n: int, codes: list[int], lens: l
         bl = al_at(lens, b)
         acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b))
         nb1 = al_wrap((nbits + bl))
-        return acr_huff__huff_drain_and_cont(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, sb)
+        return acr_huff__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, sb)
 
 # Encode s using a caller-supplied prebuilt Huffman table.
 def acr_huff__acr_huff_encode_with(ht: AcrHuff__HuffTable, s: str) -> str:

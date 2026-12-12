@@ -3456,7 +3456,15 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     return xa_air_opt_dp_keep_vl(
       al_tail(ks),
       add_m,
-      al_if((al_is_str(k) && (al_len(k) >= int64_t{3}) && al_string_eq_at(k, int64_t{0}, "vl:")), [&]() { return al_put(out, k, al_get(add_m, k)); }, [&]() { return out; })
+      [&]() -> AlVal {
+        if (al_is_str(k) &&
+          (al_len(k) >= int64_t{3}) &&
+          (al_string_eq_at(k, int64_t{0}, "vl:") || al_string_eq_at(k, int64_t{0}, "vb:"))) {
+          return al_put(out, k, al_get(add_m, k));
+        } else {
+          return out;
+        }
+      }()
     );
   }
 }

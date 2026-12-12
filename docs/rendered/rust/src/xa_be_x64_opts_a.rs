@@ -2068,7 +2068,7 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                     (nth(2, o0) < 0) &&
                     (nth(2, o0) >= safe_slot_min) &&
                     ((l0 & 2048) == 0) &&
-                    (!(xa_be_x64_lv_retarget_prod(ins, 11, 10, true)).is_none())) {
+                    (!((xa_be_x64_lv_retarget_prod(ins, 11, 10, true)).is_none()))) {
                 xa_be_x64_lv_sc_find(tail(out), tail(out_lives), nth(2, o0), 6, l0, None)
             } else {
                 None

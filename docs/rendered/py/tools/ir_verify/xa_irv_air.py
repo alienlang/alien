@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -2620,22 +2620,83 @@ def xav_air_mem_value_err(dsts: XaiStrPairList, op: str, mty: str, rem, val_ty: 
     else:
         return None
 
+# True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base.
+# local
+def xav_air_mem_write_op_p(op: str) -> bool:
+    return (
+        al_equal(op, "l.store") or
+        (
+            al_equal(op, "l.store.vol") or
+            (
+                al_equal(op, "l.store.rel") or
+                (
+                    al_equal(op, "l.store.sc") or
+                    (
+                        al_equal(op, "l.storex") or
+                        (
+                            al_equal(op, "l.store.wb") or
+                            (
+                                al_equal(op, "v.store") or
+                                (al_equal(op, "l.cas") or (al_equal(op, "l.xchg") or al_equal(op, "l.xadd")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `x` is a static `(data ...)` operand.
+# local
+def xav_air_data_opnd_p(x) -> bool:
+    return (pairp(x) and al_equal(xav_air_id(head(x)), "data"))
+
+# Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64.
+# local
+def xav_air_idx_tail_err(op: str, rem, val_ty: XaiStrStrMap) -> str | None:
+    st_p = al_equal(op, "l.storex")
+    nrem = xav_list_len(rem)
+    sc_err = (
+        xav_air_opnd_in_err(xav_air_nth_opnd(rem, 2), "i64", val_ty, (op + " scale"))
+        if (nrem >= (4 if al_truthy(st_p) else 3))
+        else None
+    )
+    return (
+        sc_err
+        if al_truthy(sc_err)
+        else (
+            xav_air_opnd_in_err(xav_air_nth_opnd(rem, 3), "i64", val_ty, (op + " offset"))
+            if (nrem >= (5 if al_truthy(st_p) else 4))
+            else None
+        )
+    )
+
 # Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
-# ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
-# and an i64 offset or index.
+# ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+# (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
 def xav_air_mem_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrMap) -> str | None:
     mty = xav_air_lead_ty(args)
     rem = xav_air_after_ty(args)
+    base_op = xav_air_nth_opnd(rem, 0)
     if (al_truthy(xav_air_type0_op_p(op)) and (mty is None)):
         return (op + " requires a leading (type T) operand")
     elif ((not (mty is None)) and (not al_truthy(xav_air_valid_ty_p(mty)))):
         return (op + " has an invalid (type " + mty + ")")
+    elif (al_truthy(xav_air_mem_write_op_p(op)) and al_truthy(xav_air_data_opnd_p(base_op))):
+        return (op + " illegal on immutable static data base")
     else:
         return al_or(
-            xav_air_opnd_in_err(xav_air_nth_opnd(rem, 0), "mem-base", val_ty, (op + " memory base")),
+            xav_air_opnd_in_err(base_op, "mem-base", val_ty, (op + " memory base")),
             lambda: al_or(
                 xav_air_opnd_in_err(xav_air_nth_opnd(rem, 1), "i64", val_ty, (op + (" index" if (al_equal(op, "l.loadx") or al_equal(op, "l.storex")) else " offset"))),
-                lambda: xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty)
+                lambda: al_or(
+                    (
+                        xav_air_idx_tail_err(op, rem, val_ty)
+                        if (al_equal(op, "l.loadx") or al_equal(op, "l.storex"))
+                        else None
+                    ),
+                    lambda: xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty)
+                )
             )
         )
 
@@ -2775,15 +2836,87 @@ def xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiSt
         else:
             return "l.select arm types must match its destination type"
     elif al_equal(op, "l.fcmp"):
-        rem = (tail(args) if al_truthy(xav_air_sym_opnd_p(a0)) else args)
+        has_p = xav_air_sym_opnd_p(a0)
+        rem = (tail(args) if al_truthy(has_p) else args)
+        p0 = (string_downcase(str(nth(1, a0))) if al_truthy(has_p) else "eq")
+        pok = (
+            al_equal(p0, "eq") or
+            (
+                al_equal(p0, "ne") or
+                (
+                    al_equal(p0, "lt") or
+                    (
+                        al_equal(p0, "le") or
+                        (
+                            al_equal(p0, "gt") or
+                            (
+                                al_equal(p0, "ge") or
+                                (
+                                    al_equal(p0, "oeq") or
+                                    (
+                                        al_equal(p0, "one") or
+                                        (
+                                            al_equal(p0, "olt") or
+                                            (
+                                                al_equal(p0, "ole") or
+                                                (
+                                                    al_equal(p0, "ogt") or
+                                                    (
+                                                        al_equal(p0, "oge") or
+                                                        (
+                                                            al_equal(p0, "ueq") or
+                                                            (
+                                                                al_equal(p0, "une") or
+                                                                (
+                                                                    al_equal(p0, "ult") or
+                                                                    (
+                                                                        al_equal(p0, "ule") or
+                                                                        (
+                                                                            al_equal(p0, "ugt") or
+                                                                            (
+                                                                                al_equal(p0, "uge") or
+                                                                                (
+                                                                                    al_equal(p0, "ord") or
+                                                                                    (
+                                                                                        al_equal(p0, "uno") or
+                                                                                        (
+                                                                                            al_equal(p0, "==") or
+                                                                                            (
+                                                                                                al_equal(p0, "!=") or
+                                                                                                (al_equal(p0, "<") or (al_equal(p0, "<=") or (al_equal(p0, ">") or al_equal(p0, ">="))))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
         t0 = xav_air_opnd_ty(xav_air_nth_opnd(rem, 0), val_ty)
         t1 = xav_air_opnd_ty(xav_air_nth_opnd(rem, 1), val_ty)
         return al_or(
-            xav_air_dst1_err(dsts, "b1", op),
-            lambda: (
-                None
-                if (al_truthy(xav_air_ty_in_p(t0, "float")) and al_equal(t0, t1))
-                else "l.fcmp expects matching float operands"
+            (None if al_truthy(pok) else ("l.fcmp unknown predicate: " + p0)),
+            lambda: al_or(
+                xav_air_dst1_err(dsts, "b1", op),
+                lambda: (
+                    None
+                    if (al_truthy(xav_air_ty_in_p(t0, "float")) and al_equal(t0, t1))
+                    else "l.fcmp expects matching float operands"
+                )
             )
         )
     elif (al_equal(op, "l.fadd") or

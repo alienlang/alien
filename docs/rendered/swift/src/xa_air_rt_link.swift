@@ -847,8 +847,8 @@ func xaAirRtSimdFact(_ rtn: Any?) -> Any? {
         rtn == "rt_fbip_ext_bytes_f32_beam_search" ||
         rtn == "rt_b_f32_vec_dot_rows" ||
         rtn == "rt_fbip_f32_vec_dot_rows" ||
-        stringEqAt(rtn, 0, "rt_b_f64_beam_") != nil ||
-        stringEqAt(rtn, 0, "rt_fbip_f64_beam_") != nil ||
+        (stringEqAt(rtn, 0, "rt_b_f64_beam_")) != nil ||
+        (stringEqAt(rtn, 0, "rt_fbip_f64_beam_")) != nil ||
         rtn == "rt_b_f32_beam_step" ||
         rtn == "rt_fbip_f32_beam_step" ||
         rtn == "rt_b_f32_beam_search" ||
@@ -867,15 +867,15 @@ func xaAirRtSimdFact(_ rtn: Any?) -> Any? {
 func xaAirRtNewBcloP(_ lbl: Any?, _ tbl: Any?, _ seen: Any?) -> Any? {
     return (Int64(lbl.count) >= 7 &&
         charCodeAt(lbl, 0) == 114 &&
-        stringEqAt(lbl, 0, "rt_clo_") != nil &&
-        xaSbHasP(lbl, tbl) != nil &&
-        !(xaSbHasP(lbl, seen) != nil))
+        (stringEqAt(lbl, 0, "rt_clo_")) != nil &&
+        (xaSbHasP(lbl, tbl)) != nil &&
+        !((xaSbHasP(lbl, seen)) != nil))
 }
 
 /// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 /// starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 func xaAirRtAddBclo(_ lbl: Any?, _ tbl: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
-    if (stringp(lbl) && xaAirRtNewBcloP(lbl, tbl, seen) != nil) {
+    if (stringp(lbl) && (xaAirRtNewBcloP(lbl, tbl, seen)) != nil) {
         return (xaSbPut(lbl, true, seen), (lbl, acc))
     } else {
         return (seen, acc)
@@ -931,7 +931,7 @@ func xaAirRtScanListBclos(_ xs: Any?, _ stk: Any?, _ tbl: Any?, _ seen: Any?, _ 
             if (pairp(h2) && h2.1 == nil && symbolp(h1) && xaAirRtAirTagSymP(h1) != nil) {
                 let v = h2.0
                 if stringp(v) {
-                    if xaAirRtNewBcloP(v, tbl, seen) != nil {
+                    if (xaAirRtNewBcloP(v, tbl, seen)) != nil {
                         return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(v, true, seen), (v, acc))
                     } else {
                         return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -945,7 +945,7 @@ func xaAirRtScanListBclos(_ xs: Any?, _ stk: Any?, _ tbl: Any?, _ seen: Any?, _ 
                 return xaAirRtScanListBclos(hd, (tl == nil ? stk : (tl, stk)), tbl, seen, acc)
             }
         } else if stringp(hd) {
-            if xaAirRtNewBcloP(hd, tbl, seen) != nil {
+            if (xaAirRtNewBcloP(hd, tbl, seen)) != nil {
                 return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(hd, true, seen), (hd, acc))
             } else {
                 return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -955,7 +955,7 @@ func xaAirRtScanListBclos(_ xs: Any?, _ stk: Any?, _ tbl: Any?, _ seen: Any?, _ 
                 return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
             } else {
                 let s = symbolToString(hd)
-                if xaAirRtNewBcloP(s, tbl, seen) != nil {
+                if (xaAirRtNewBcloP(s, tbl, seen)) != nil {
                     return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(s, true, seen), (s, acc))
                 } else {
                     return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -995,7 +995,7 @@ func xaAirRtCollectInstsBclos(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, 
         let args = xaAirInstArgs(ins)
         if (Int64(op.count) == 9 && op == "h.clo.new") {
             let lbl = xaAirRtResolveCloLbl(xaAirVCalleeName(args))
-            let res1 = ((stringp(lbl) && xaAirRtNewBcloP(lbl, tbl, seen) != nil) ? xaAirRtScanListBclos(args, nil, tbl, xaSbPut(lbl, true, seen), (lbl, acc)) : xaAirRtScanListBclos(args, nil, tbl, seen, acc))
+            let res1 = ((stringp(lbl) && (xaAirRtNewBcloP(lbl, tbl, seen)) != nil) ? xaAirRtScanListBclos(args, nil, tbl, xaSbPut(lbl, true, seen), (lbl, acc)) : xaAirRtScanListBclos(args, nil, tbl, seen, acc))
             return xaAirRtCollectInstsBclos(insts, i + 1, n, tbl, res1.0, res1.1)
         } else {
             let res1 = xaAirRtScanListBclos(args, nil, tbl, seen, acc)
@@ -1189,7 +1189,7 @@ func xaAirRtShakeFnRefsInst(_ ins: Any?, _ acc: Any?) -> Any? {
             let v = xaAirVOpArg1(args.0)
             if tg == "imm-sym" {
                 let s = (stringp(v) ? v : String(v))
-                if (s == "t" || s == "nil" || stringEqAt(s, 0, "rt_") != nil) {
+                if (s == "t" || s == "nil" || (stringEqAt(s, 0, "rt_")) != nil) {
                     return (s, acc)
                 } else {
                     return ("rt_intern_buf", (s, acc))
@@ -1422,7 +1422,7 @@ private func xaAirRtScanQvalLoop(_ stk: Any?, _ flags: Any?) -> Any? {
             return xaAirRtScanQvalLoop(xaAirRtQvalPushMap(mapKeys(x), x, slot, rem), flags | 4)
         } else if vecp(x) {
             let n = Int64(x.count)
-            let staged = (n == 0 || xaInitQvecStagedP(slot, n) != nil)
+            let staged = (n == 0 || (xaInitQvecStagedP(slot, n)) != nil)
             let slot1 = ({
                 if n == 0 {
                     return slot
@@ -1444,7 +1444,7 @@ private func xaAirRtScanQvalLoop(_ stk: Any?, _ flags: Any?) -> Any? {
                     fatalError("Malformed vector literal: improper argument list")
                 } else {
                     let n = xaListLen(elems)
-                    let staged = (n == 0 || xaInitQvecStagedP(slot, n) != nil)
+                    let staged = (n == 0 || (xaInitQvecStagedP(slot, n)) != nil)
                     let slot1 = ({
                         if n == 0 {
                             return slot
@@ -1557,7 +1557,7 @@ private func xaAirRtOpsHasImmfP(_ ops: Any?) -> Any? {
 private func xaAirRtInstsHasImmfP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i))) != nil {
+    } else if (xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i)))) != nil {
         return true
     } else {
         return xaAirRtInstsHasImmfP(insts, i + 1, n)
@@ -1572,7 +1572,7 @@ private func xaAirRtBlksHasImmfP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
         let blk = xaAirVBlkAt(blks, i)
         let insts = xaAirBlkInsts(blk)
         let tm = xaAirBlkTerm(blk)
-        return (xaAirRtInstsHasImmfP(insts, 0, xaAirVNinsts(insts)) != nil ||
+        return ((xaAirRtInstsHasImmfP(insts, 0, xaAirVNinsts(insts))) != nil ||
             (tm != nil && xaAirRtOpsHasImmfP(xaAirTermArgs(tm)) != nil))
     }()) != nil {
         return true
@@ -1731,7 +1731,7 @@ private func xaAirRtRawFpxRefs(_ hd: Any?, _ target: Any?, _ acc: Any?) -> Any? 
         }
     }())
     let chain = (refs != nil ? xaAirRtTargetChain(target) : nil)
-    if (xaAirRtInListP("x86-64", chain) != nil || xaAirRtInListP("wasm32", chain) != nil) {
+    if ((xaAirRtInListP("x86-64", chain)) != nil || (xaAirRtInListP("wasm32", chain)) != nil) {
         return xaRevPrepend(refs, acc)
     } else {
         return acc
@@ -1965,8 +1965,8 @@ func xaAirRtDropPalData(_ forms: Any?, _ palM: Any?, _ keepFfi: Any?, _ acc: Any
                     xaAirRtKwStr(f.0) == "data" &&
                     pairp(f.1) &&
                     stringp(nth(1, f)) &&
-                    xaSbHasP(nth(1, f), palM) != nil &&
-                    !(keepFfi != nil && xaAirRtPalFfiStrP(nth(1, f)) != nil)) {
+                    (xaSbHasP(nth(1, f), palM)) != nil &&
+                    !(keepFfi != nil && (xaAirRtPalFfiStrP(nth(1, f))) != nil)) {
                     return acc
                 } else {
                     return (f, acc)
@@ -2237,18 +2237,18 @@ private func xaAirRtDietHasSubP(_ s: Any?, _ pat: Any?) -> Any? {
 /// Accumulate lower 8 capability bits (flt, fut, f64v, f32v, i64v, i32v, u8v, slice) for symbol `nm`.
 private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
     let b0 = ({
-        if (xaAirRtDietHasSubP(nm, "f64") != nil ||
-            xaAirRtDietHasSubP(nm, "f32") != nil ||
-            xaAirRtDietHasSubP(nm, "f16") != nil ||
-            xaAirRtDietHasSubP(nm, "ryu") != nil ||
-            xaAirRtDietHasSubP(nm, "parse_lisp") != nil ||
-            xaAirRtDietHasSubP(nm, "ffi_") != nil ||
-            xaAirRtDietHasSubP(nm, "json") != nil ||
-            xaAirRtDietHasSubP(nm, "raws") != nil ||
-            xaAirRtDietHasSubP(nm, "adc_") != nil ||
-            xaAirRtDietHasSubP(nm, "beam_") != nil ||
-            xaAirRtDietHasSubP(nm, "rng_") != nil ||
-            xaAirRtDietHasSubP(nm, "code_rows") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "f64")) != nil ||
+            (xaAirRtDietHasSubP(nm, "f32")) != nil ||
+            (xaAirRtDietHasSubP(nm, "f16")) != nil ||
+            (xaAirRtDietHasSubP(nm, "ryu")) != nil ||
+            (xaAirRtDietHasSubP(nm, "parse_lisp")) != nil ||
+            (xaAirRtDietHasSubP(nm, "ffi_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "json")) != nil ||
+            (xaAirRtDietHasSubP(nm, "raws")) != nil ||
+            (xaAirRtDietHasSubP(nm, "adc_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "rng_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != nil ||
             nm == "rt_b_i64_vec_hash_sum" ||
             nm == "rt_b_i64_vec_radix_part8") {
             return bits | 1
@@ -2257,10 +2257,10 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b1 = ({
-        if (stringEqAt(nm, 0, "rt_b_future") != nil ||
-            stringEqAt(nm, 0, "rt_b_force") != nil ||
-            stringEqAt(nm, 0, "rt_clo_future") != nil ||
-            stringEqAt(nm, 0, "rt_clo_force") != nil ||
+        if ((stringEqAt(nm, 0, "rt_b_future")) != nil ||
+            (stringEqAt(nm, 0, "rt_b_force")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_future")) != nil ||
+            (stringEqAt(nm, 0, "rt_clo_force")) != nil ||
             nm == "rt_acr_future" ||
             nm == "rt_acr_force" ||
             nm == "rt_pool_exec_future") {
@@ -2270,11 +2270,11 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b2 = ({
-        if (xaAirRtDietHasSubP(nm, "f64_vec") != nil ||
-            xaAirRtDietHasSubP(nm, "f64v") != nil ||
-            xaAirRtDietHasSubP(nm, "adc_") != nil ||
-            xaAirRtDietHasSubP(nm, "beam_") != nil ||
-            xaAirRtDietHasSubP(nm, "code_rows") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "f64_vec")) != nil ||
+            (xaAirRtDietHasSubP(nm, "f64v")) != nil ||
+            (xaAirRtDietHasSubP(nm, "adc_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != nil ||
             nm == "rt_b_i64_vec_hash_sum" ||
             nm == "rt_b_i64_vec_radix_part8") {
             return b1 | 4
@@ -2283,21 +2283,21 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b3 = ({
-        if (xaAirRtDietHasSubP(nm, "f32_vec") != nil ||
-            xaAirRtDietHasSubP(nm, "f32v") != nil ||
-            xaAirRtDietHasSubP(nm, "beam_") != nil ||
-            xaAirRtDietHasSubP(nm, "rng_") != nil) {
+        if ((xaAirRtDietHasSubP(nm, "f32_vec")) != nil ||
+            (xaAirRtDietHasSubP(nm, "f32v")) != nil ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "rng_")) != nil) {
             return b2 | 8
         } else {
             return b2
         }
     }())
     let b4 = ({
-        if (xaAirRtDietHasSubP(nm, "i64_vec") != nil ||
-            xaAirRtDietHasSubP(nm, "i64v") != nil ||
-            xaAirRtDietHasSubP(nm, "ecc_") != nil ||
-            xaAirRtDietHasSubP(nm, "pq_") != nil ||
-            xaAirRtDietHasSubP(nm, "pqmul") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "i64_vec")) != nil ||
+            (xaAirRtDietHasSubP(nm, "i64v")) != nil ||
+            (xaAirRtDietHasSubP(nm, "ecc_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "pq_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "pqmul")) != nil ||
             nm == "rt_b_i32_vec_hist") {
             return b3 | 16
         } else {
@@ -2305,9 +2305,9 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b5 = ({
-        if (xaAirRtDietHasSubP(nm, "i32_vec") != nil ||
-            xaAirRtDietHasSubP(nm, "i32v") != nil ||
-            xaAirRtDietHasSubP(nm, "beam_") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "i32_vec")) != nil ||
+            (xaAirRtDietHasSubP(nm, "i32v")) != nil ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != nil ||
             nm == "rt_b_f64_vec_filter_sel") {
             return b4 | 32
         } else {
@@ -2315,15 +2315,15 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
         }
     }())
     let b6 = ({
-        if (xaAirRtDietHasSubP(nm, "u8_vec") != nil ||
-            xaAirRtDietHasSubP(nm, "u8v") != nil ||
-            xaAirRtDietHasSubP(nm, "u8_copy") != nil ||
-            xaAirRtDietHasSubP(nm, "u8_fill") != nil ||
-            xaAirRtDietHasSubP(nm, "u8_set") != nil ||
-            xaAirRtDietHasSubP(nm, "beam_") != nil ||
-            xaAirRtDietHasSubP(nm, "code_rows") != nil ||
-            xaAirRtDietHasSubP(nm, "pread_u8") != nil ||
-            xaAirRtDietHasSubP(nm, "mmap_read_u8") != nil ||
+        if ((xaAirRtDietHasSubP(nm, "u8_vec")) != nil ||
+            (xaAirRtDietHasSubP(nm, "u8v")) != nil ||
+            (xaAirRtDietHasSubP(nm, "u8_copy")) != nil ||
+            (xaAirRtDietHasSubP(nm, "u8_fill")) != nil ||
+            (xaAirRtDietHasSubP(nm, "u8_set")) != nil ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != nil ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != nil ||
+            (xaAirRtDietHasSubP(nm, "pread_u8")) != nil ||
+            (xaAirRtDietHasSubP(nm, "mmap_read_u8")) != nil ||
             nm == "rt_b_f64_vec_mask_filter" ||
             nm == "rt_b_i32_vec_mask_range" ||
             nm == "rt_b_i64_vec_count_distinct_sel" ||
@@ -2335,7 +2335,7 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
             return b5
         }
     }())
-    if xaAirRtDietHasSubP(nm, "slice") != nil {
+    if (xaAirRtDietHasSubP(nm, "slice")) != nil {
         return b6 | 128
     } else {
         return b6

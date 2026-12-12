@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_opt_drop_dead_bp_fn/1, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0, xa_air_opt_st_scan_iv_selftest/0, xa_air_wproof_selftest/0, xa_air_wproof_st_fails/2]).
 
@@ -5031,7 +5031,7 @@ xa_air_uiv_chk_insts(Insts, I, N, Iv, IvBits, BackVar, Valtbl, Blks, StepOp, Sub
                                         al_cons(D0, Sars)
                                     );
                                     false -> case (al_truthy(One) andalso
-                                        (Op =:= "l.add") andalso
+                                        ((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso
                                         (StepOp =:= nil orelse StepOp =:= []) andalso
                                         (is_list(Args) andalso Args =/= []) andalso
                                         al_pairp(al_cdr(Args)) andalso
@@ -5217,7 +5217,7 @@ xa_air_uiv_src_rng(Src, Valtbl) ->
         end
     end.
 
-%% Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range.
+%% Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
 % local
 xa_air_uiv_nowrap_p(IvFs, StepSrc, Valtbl) ->
     Ir = xa_air_opt_kb_param_rng(IvFs),
@@ -5226,7 +5226,9 @@ xa_air_uiv_nowrap_p(IvFs, StepSrc, Valtbl) ->
         (is_list(Sr) andalso Sr =/= []) andalso
         ((al_car(Ir) - 1) >= -576460752303423488) andalso
         ((al_car(Ir) + al_car(Sr)) >= -576460752303423488) andalso
-        ((al_cdr(Ir) + al_cdr(Sr)) =< 576460752303423487)).
+        ((al_cdr(Ir) + al_cdr(Sr)) =< 576460752303423487) andalso
+        ((al_car(Ir) - al_cdr(Sr)) >= -576460752303423488) andalso
+        ((al_cdr(Ir) - al_car(Sr)) =< 576460752303423487)).
 
 %% True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
 %% loop-invariant block param passed unchanged on the back-edge!).
@@ -5331,7 +5333,7 @@ xa_air_uiv_rw_insts(Insts, I, N, IvBits, IvU, AddVar, StepU, BackVar, Sub8M, Sar
                     Acc
                 );
                 false -> case (al_truthy(One) andalso (D0 =:= AddVar)) of
-                    true -> Nins = xa_air_mk_inst(Dsts, "l.add", [[var, IvU], StepU], nil, xa_air_inst_src(Ins), nil),
+                    true -> Nins = xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), [[var, IvU], StepU], nil, xa_air_inst_src(Ins), nil),
                     xa_air_uiv_rw_insts(
                         Insts,
                         al_wrap((I + 1)),
@@ -5347,7 +5349,10 @@ xa_air_uiv_rw_insts(Insts, I, N, IvBits, IvU, AddVar, StepU, BackVar, Sub8M, Sar
                         al_cons(Nins, Acc)
                     );
                     false -> case (al_truthy(One) andalso (not al_null(maps:get(D0, SarM, nil)))) of
-                        true -> Nins_1 = xa_air_mk_inst(Dsts, "l.sub", [[var, IvU], ['imm-i', 1]], nil, xa_air_inst_src(Ins), nil),
+                        true -> Nins_1 = case (maps:get(D0, SarM, nil) =:= id) of
+                            true -> xa_air_mk_inst(Dsts, "l.or", [[var, IvU], ['imm-i', 0]], nil, xa_air_inst_src(Ins), nil);
+                            false -> xa_air_mk_inst(Dsts, "l.sub", [[var, IvU], ['imm-i', 1]], nil, xa_air_inst_src(Ins), nil)
+                        end,
                         xa_air_uiv_rw_insts(
                             Insts,
                             al_wrap((I + 1)),
@@ -5512,6 +5517,14 @@ xa_air_uiv_no_fact_refs_p(Vs, Fm) ->
         end
     end.
 
+%% Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
+% local
+xa_air_uiv_add_id_sars(Sars, M) ->
+    case (Sars =:= nil orelse Sars =:= []) of
+        true -> M;
+        false -> xa_air_uiv_add_id_sars(al_cdr(Sars), al_put(M, al_car(Sars), id))
+    end.
+
 %% Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
 % local
 % -spec xa_air_uiv_try_param(any(), any(), any(), any(), integer(), any()) -> any().
@@ -5548,12 +5561,15 @@ xa_air_uiv_try_param(Fn, Blks, Hbid, PreBid, Pos, Valtbl) ->
                             Sub8M = al_nth(1, Ur),
                             Cmps = al_nth(2, Ur),
                             Sars = al_nth(3, Ur),
-                            SarM = xa_air_uiv_check_sub8s(Blks, 0, al_len(Blks), Sub8M, #{}),
+                            SarM0 = xa_air_uiv_check_sub8s(Blks, 0, al_len(Blks), Sub8M, #{}),
+                            SarM = case (SarM0 =:= nil orelse SarM0 =:= []) of
+                                true -> nil;
+                                false -> xa_air_uiv_add_id_sars(Sars, SarM0)
+                            end,
                             StepSrc = xa_air_uiv_inv_src(StepOp, PreBid, Hbid, Blks, Valtbl),
                             LimR = xa_air_uiv_build_cmps(Cmps, PreBid, Hbid, Blks, Valtbl, nil),
                             Frefs = xa_air_uiv_fact_refs(Fn, Blks, 0, al_len(Blks), xa_air_dbp_mark_pfacts(xa_air_fn_params(Fn), #{})),
                             case ((SarM =:= nil orelse SarM =:= []) orelse
-                                (not (Sars =:= nil orelse Sars =:= [])) orelse
                                 (StepSrc =:= nil orelse StepSrc =:= []) orelse
                                 (LimR =:= nil orelse LimR =:= []) orelse
                                 (not al_truthy(xa_air_uiv_nowrap_p(IvFs, StepSrc, Valtbl))) orelse

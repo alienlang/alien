@@ -1770,58 +1770,75 @@ export namespace acr_h3_qpack {
     return (bytesByte(0n) + bytesByte(0n) + encFieldsStatic(fields, null));
   }
 
-  /** Decode one static-only field line at off (rejecting dynamic refs and Huffman literals). */
+  /** Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes. */
   // local
-  function decFieldStatic(s: string, off: bigint): [[string, string], bigint] | null {
-    const b = al_at(s, off);
-    if (((b & 192n) === 192n)) {
-      const r = qpackDecodeInt(s, off, 6n);
-      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-        return null;
-      } else {
-        return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), tail(r));
-      }
-    } else if (((b & 208n) === 80n)) {
-      const r = qpackDecodeInt(s, off, 4n);
-      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-        return null;
-      } else {
-        const v = qpackDecodeStr(s, tail(r), 7n, null, null, maxFieldSectionSize());
-        if ((v === null)) {
-          return null;
-        } else {
-          return cons(cons(qpackStaticName(head(r)), head(v)), tail(v));
-        }
-      }
-    } else if (((b & 224n) === 32n)) {
-      const nm = qpackDecodeStr(s, off, 3n, null, null, maxFieldSectionSize());
-      if ((nm === null)) {
-        return null;
-      } else {
-        const v = qpackDecodeStr(s, tail(nm), 7n, null, null, maxFieldSectionSize());
-        if ((v === null)) {
-          return null;
-        } else {
-          return cons(cons(head(nm), head(v)), tail(v));
-        }
-      }
-    } else {
+  function decFieldStatic(s: string, off: bigint, rem: bigint): [[string, string], bigint] | null {
+    if ((rem < 0n)) {
       return null;
+    } else {
+      const b = al_at(s, off);
+      if (((b & 192n) === 192n)) {
+        const r = qpackDecodeInt(s, off, 6n);
+        if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
+          return null;
+        } else {
+          return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), tail(r));
+        }
+      } else if (((b & 208n) === 80n)) {
+        const r = qpackDecodeInt(s, off, 4n);
+        if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
+          return null;
+        } else {
+          const nm = qpackStaticName(head(r));
+          const vbud = al_wrap((rem - al_len(nm)));
+          if ((vbud < 0n)) {
+            return null;
+          } else {
+            const v = qpackDecodeStr(s, tail(r), 7n, null, null, vbud);
+            if ((v === null)) {
+              return null;
+            } else {
+              return cons(cons(nm, head(v)), tail(v));
+            }
+          }
+        }
+      } else if (((b & 224n) === 32n)) {
+        const nm = qpackDecodeStr(s, off, 3n, null, null, rem);
+        if ((nm === null)) {
+          return null;
+        } else {
+          const vbud = al_wrap((rem - al_len(head(nm))));
+          if ((vbud < 0n)) {
+            return null;
+          } else {
+            const v = qpackDecodeStr(s, tail(nm), 7n, null, null, vbud);
+            if ((v === null)) {
+              return null;
+            } else {
+              return cons(cons(head(nm), head(v)), tail(v));
+            }
+          }
+        }
+      } else {
+        return null;
+      }
     }
   }
 
-  /** Decode static-only field lines enforcing RFC 9114 field section size and line limits. */
+  /** Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals. */
   // local
   function decFieldsStatic(s: string, off: bigint, size: bigint, n: bigint, acc: readonly [string, string][]): readonly [string, string][] | null {
     if ((off >= al_len(s))) {
       return reverse(acc);
+    } else if ((n >= maxFieldLines())) {
+      return null;
     } else {
-      const r = decFieldStatic(s, off);
+      const r = decFieldStatic(s, off, al_wrap((al_wrap((maxFieldSectionSize() - size)) - 32n)));
       if ((r === null)) {
         return null;
       } else {
         const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-        if (((sz > maxFieldSectionSize()) || (n >= maxFieldLines()))) {
+        if ((sz > maxFieldSectionSize())) {
           return null;
         } else {
           return decFieldsStatic(s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
@@ -2086,113 +2103,138 @@ export namespace acr_h3_qpack {
     }
   }
 
-  /** Decode one dynamic-capable RFC 9204 Section 4.5 field line at off. */
+  /** Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first. */
   // local
-  function decFieldDyn(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint): [[string, string], bigint] | null {
-    const b = al_at(s, off);
-    const ht = qpacktableHuff(tbl);
-    const lim = maxFieldSectionSize();
-    if (((b & 128n) === 128n)) {
-      const isSt = al_bool(((b & 64n) === 64n));
-      const r = qpackDecodeInt(s, off, 6n);
-      if ((r === null)) {
-        return null;
-      } else if (al_truthy(isSt)) {
-        if (((head(r) < 0n) || (head(r) >= 99n))) {
-          return null;
-        } else {
-          return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), tail(r));
-        }
-      } else {
-        const e = dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
-        if ((e === null)) {
-          return null;
-        } else {
-          return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
-        }
-      }
-    } else if (((b & 240n) === 16n)) {
-      const r = qpackDecodeInt(s, off, 4n);
-      if ((r === null)) {
-        return null;
-      } else {
-        const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
-        if ((e === null)) {
-          return null;
-        } else {
-          return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
-        }
-      }
-    } else if (((b & 192n) === 64n)) {
-      const isSt = al_bool(((b & 16n) === 16n));
-      const r = qpackDecodeInt(s, off, 4n);
-      if ((r === null)) {
-        return null;
-      } else {
-        const v = qpackDecodeStr(s, tail(r), 7n, true, ht, lim);
-        if ((v === null)) {
+  function decFieldDyn(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, rem: bigint): [[string, string], bigint] | null {
+    if ((rem < 0n)) {
+      return null;
+    } else {
+      const b = al_at(s, off);
+      const ht = qpacktableHuff(tbl);
+      if (((b & 128n) === 128n)) {
+        const isSt = al_bool(((b & 64n) === 64n));
+        const r = qpackDecodeInt(s, off, 6n);
+        if ((r === null)) {
           return null;
         } else if (al_truthy(isSt)) {
           if (((head(r) < 0n) || (head(r) >= 99n))) {
             return null;
           } else {
-            return cons(cons(qpackStaticName(head(r)), head(v)), tail(v));
+            return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), tail(r));
           }
         } else {
           const e = dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
           if ((e === null)) {
             return null;
           } else {
-            return cons(cons(qpackentryName(e), head(v)), tail(v));
+            return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
           }
         }
-      }
-    } else if (((b & 224n) === 32n)) {
-      const nm = qpackDecodeStr(s, off, 3n, true, ht, lim);
-      if ((nm === null)) {
-        return null;
-      } else {
-        const v = qpackDecodeStr(s, tail(nm), 7n, true, ht, lim);
-        if ((v === null)) {
+      } else if (((b & 240n) === 16n)) {
+        const r = qpackDecodeInt(s, off, 4n);
+        if ((r === null)) {
           return null;
         } else {
-          return cons(cons(head(nm), head(v)), tail(v));
-        }
-      }
-    } else if (((b & 240n) === 0n)) {
-      const r = qpackDecodeInt(s, off, 3n);
-      if ((r === null)) {
-        return null;
-      } else {
-        const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
-        if ((e === null)) {
-          return null;
-        } else {
-          const v = qpackDecodeStr(s, tail(r), 7n, true, ht, lim);
-          if ((v === null)) {
+          const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
+          if ((e === null)) {
             return null;
           } else {
-            return cons(cons(qpackentryName(e), head(v)), tail(v));
+            return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
           }
         }
+      } else if (((b & 192n) === 64n)) {
+        const isSt = al_bool(((b & 16n) === 16n));
+        const r = qpackDecodeInt(s, off, 4n);
+        if ((r === null)) {
+          return null;
+        } else {
+          const nm = (
+            al_truthy(isSt)
+              ? (((head(r) < 0n) || (head(r) >= 99n)) ? null : qpackStaticName(head(r)))
+              : (() => {
+                const e = dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
+                if ((e === null)) {
+                  return null;
+                } else {
+                  return qpackentryName(e);
+                }
+              })()
+          );
+          if ((nm === null)) {
+            return null;
+          } else {
+            const vbud = al_wrap((rem - al_len(nm)));
+            if ((vbud < 0n)) {
+              return null;
+            } else {
+              const v = qpackDecodeStr(s, tail(r), 7n, true, ht, vbud);
+              if ((v === null)) {
+                return null;
+              } else {
+                return cons(cons(nm, head(v)), tail(v));
+              }
+            }
+          }
+        }
+      } else if (((b & 224n) === 32n)) {
+        const nm = qpackDecodeStr(s, off, 3n, true, ht, rem);
+        if ((nm === null)) {
+          return null;
+        } else {
+          const vbud = al_wrap((rem - al_len(head(nm))));
+          if ((vbud < 0n)) {
+            return null;
+          } else {
+            const v = qpackDecodeStr(s, tail(nm), 7n, true, ht, vbud);
+            if ((v === null)) {
+              return null;
+            } else {
+              return cons(cons(head(nm), head(v)), tail(v));
+            }
+          }
+        }
+      } else if (((b & 240n) === 0n)) {
+        const r = qpackDecodeInt(s, off, 3n);
+        if ((r === null)) {
+          return null;
+        } else {
+          const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
+          if ((e === null)) {
+            return null;
+          } else {
+            const vbud = al_wrap((rem - al_len(qpackentryName(e))));
+            if ((vbud < 0n)) {
+              return null;
+            } else {
+              const v = qpackDecodeStr(s, tail(r), 7n, true, ht, vbud);
+              if ((v === null)) {
+                return null;
+              } else {
+                return cons(cons(qpackentryName(e), head(v)), tail(v));
+              }
+            }
+          }
+        }
+      } else {
+        return null;
       }
-    } else {
-      return null;
     }
   }
 
-  /** Decode dynamic field lines until end of section, enforcing size and line-count limits. */
+  /** Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals. */
   // local
   function decFieldsDynLoop(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, size: bigint, n: bigint, acc: readonly [string, string][]): QpackDecRes {
     if ((off >= al_len(s))) {
       return makeQpackdecres(0n, reverse(acc), ric, 0n);
+    } else if ((n >= maxFieldLines())) {
+      return makeQpackdecres(2n, null, 0n, 512n);
     } else {
-      const r = decFieldDyn(tbl, base, ric, s, off);
+      const r = decFieldDyn(tbl, base, ric, s, off, al_wrap((al_wrap((maxFieldSectionSize() - size)) - 32n)));
       if ((r === null)) {
         return makeQpackdecres(2n, null, 0n, 512n);
       } else {
         const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-        if (((sz > maxFieldSectionSize()) || (n >= maxFieldLines()))) {
+        if ((sz > maxFieldSectionSize())) {
           return makeQpackdecres(2n, null, 0n, 512n);
         } else {
           return decFieldsDynLoop(tbl, base, ric, s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
