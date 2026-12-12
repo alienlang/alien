@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 181 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_lowtag_test/2, xa_air_opt_h_facts_inst_class/4, xa_air_opt_h_facts_test_spec/4, xa_air_opt_h_facts_test_truth/3, xa_air_opt_h_facts_test_source/5, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_after_prune/2, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_l_fmm_pred/1, xa_air_opt_l_fmm_def/3, xa_air_opt_l_fmm_diff/4, xa_air_opt_l_fmm_sel/5, xa_air_opt_l_fmm_put/5, xa_air_opt_l_fmm_path/2, xa_air_opt_l_fmm_at/2, xa_air_opt_l_fmm_set/3, xa_air_opt_l_fmm_arm/3, xa_air_opt_l_fmm_shape/5, xa_air_opt_l_fmm_dest/4, xa_air_opt_l_fmm_flow_args/4, xa_air_opt_l_fmm_flow_refs/5, xa_air_opt_l_fmm_flows/6, xa_air_opt_l_fmm_carried_p/7, xa_air_opt_l_fmm_reach/5, xa_air_opt_l_fmm_def_inst/3, xa_air_opt_l_fmm_base/4, xa_air_opt_l_fmm_imm/1, xa_air_opt_l_fmm_lin/5, xa_air_opt_l_fmm_lin_m/6, xa_air_opt_l_fmm_lin_memo/6, xa_air_opt_l_fmm_lin_name/6, xa_air_opt_l_fmm_lin_bin/7, xa_air_opt_l_fmm_lin_ok/1, xa_air_opt_l_fmm_lin_arith/3, xa_air_opt_l_fmm_lin_sum/3, xa_air_opt_l_fmm_lin_param/6, xa_air_opt_l_fmm_lin_in/9, xa_air_opt_l_fmm_lin_join/6, xa_air_opt_l_fmm_param_pos/3, xa_air_opt_l_fmm_edge_args/4, xa_air_opt_l_fmm_iv_step/5, xa_air_opt_l_fmm_all_in/6, xa_air_opt_l_fmm_steps/7, xa_air_opt_l_fmm_addr/4, xa_air_opt_l_fmm_blk_stores/7, xa_air_opt_l_fmm_mem_scan/7, xa_air_opt_l_fmm_loads/7, xa_air_opt_l_fmm_var_names/2, xa_air_opt_l_fmm_lag_p/5, xa_air_opt_l_fmm_any_lag_p/6, xa_air_opt_l_fmm_mem_carried_p/6, xa_air_opt_l_fmm_match/4, xa_air_opt_l_fmm_rewrite/3, xa_air_opt_l_fmm_fresh/3, xa_air_opt_l_fmm_scan/8, xa_air_opt_l_fminmax_fn/1, xa_air_opt_l_dp_count_ops/3, xa_air_opt_l_dp_count_insts/5, xa_air_opt_l_dp_pred_counts/5, xa_air_opt_l_dp_after_p/4, xa_air_opt_l_dp_plain_i64_p/2, xa_air_opt_l_dp_eq_pair/4, xa_air_opt_l_dp_noncall_nogc_p/2, xa_air_opt_l_dp_nogc_call_p/2, xa_air_opt_l_dp_ptr_key/1, xa_air_opt_l_dp_add_key/1, xa_air_opt_l_dp_subst_inst/3, xa_air_opt_l_dp_subst_term/3, xa_air_opt_l_dp_add_meta/5, xa_air_opt_l_dp_u32_op_p/3, xa_air_opt_l_dp_i64_op_p/2, xa_air_opt_l_dp_op_srng/2, xa_air_opt_l_dp_srng_tighten/4, xa_air_opt_l_dp_srng_inst/5, xa_air_opt_l_dp_eval_srng_cmp/4, xa_air_opt_l_dp_srng_edge/4, xa_air_opt_l_dp_loop_entry_p/4, xa_air_opt_l_dp_insts/10, xa_air_opt_l_dp_subst_bref/3, xa_air_opt_l_dp_push_edge/5, xa_air_opt_l_dp_term/6, xa_air_opt_l_dp_rpo/7, xa_air_opt_l_dom_prop_core/1, xa_air_opt_l_dom_prop_fn/1, xa_air_opt_tag0_i64_p/2, xa_air_opt_low20/1, xa_air_opt_or_disjoint_p/3, xa_air_ipa_fix_term_site_p/3, xa_air_ipa_fix_rw_term/7, xa_air_opt_h_fuse_mutual_tc_fns/2, xa_air_opt_lv_f64_search_fn/1, xa_air_opt_loop_vec_phase_all/4, xa_air_l_fn_ro_leaf_p/1, xa_air_opt_l_inline_ro_loop_fns/1, xa_air_opt_l_fwd_id_names/3, xa_air_opt_l_fwd_id_cand/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_licm_dconst_p/1, xa_air_opt_licm_want_p/3, xa_air_opt_licm_small_hot_p/5, xa_air_opt_licm_alias_map/5, xa_air_opt_licm_trim_opt/7, xa_air_opt_l_match_sar3_add_ext/4, xa_air_opt_l_shl_factor_fn/1, xa_air_opt_l_lut_pick_groups/5, xa_air_opt_l_lut_all_bids/2, xa_air_opt_l_lut_emit_conds/5, xa_air_opt_gvn_lb1_next/3, xa_air_opt_gvn_branch_ex/4, xa_air_opt_gvn_branch_lb1/4, xa_air_ipa_fresh_cls/2, xa_air_opt_h_refine_prefix_ok_p/4]).
 
@@ -5373,11 +5373,26 @@ xa_air_opt_l_cbr_single_uses_p(Names, UsesM) ->
             end
     end.
 
-%% True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+%% True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+% local
+xa_air_opt_licm_vec_kind_p(Facts) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "kind") andalso
+            al_pairp(al_cdr(al_car(Facts))) andalso
+            (al_nth(1, al_car(Facts)) =:= "vec")) of
+            true -> true;
+            false -> xa_air_opt_licm_vec_kind_p(al_cdr(Facts))
+        end
+    end.
+
+%% True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 %% never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 xa_air_opt_licm_dconst_p(Ins) ->
     Dsts = xa_air_inst_dsts(Ins),
     Args = xa_air_inst_args(Ins),
+    Facts = xa_air_inst_facts(Ins),
     case (is_list(Dsts) andalso Dsts =/= []) of
         true ->
             case (al_nth(1, al_car(Dsts)) =:= "val") of
@@ -5390,7 +5405,15 @@ xa_air_opt_licm_dconst_p(Ins) ->
                                         true ->
                                             case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') of
                                                 true ->
-                                                    xa_air_opt_licm_str_kind_p(xa_air_inst_facts(Ins));
+                                                    case xa_air_opt_licm_str_kind_p(Facts) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            case xa_air_opt_licm_vec_kind_p(Facts) of
+                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                _ ->
+                                                                    xa_air_opt_licm_pvec_kind_p(Facts)
+                                                            end
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil

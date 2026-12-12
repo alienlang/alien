@@ -3395,8 +3395,15 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, re
 					return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 				}
 			} else if alHas(roFns, cn) {
-				st1 := func() any { if (dst == nil) { return st }; return xaAirPwfKill(st, dst) }()
-				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
+				return xaAirPtwXferInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					xaAirPtwKillDsts(xaAirInstDsts(ins), st),
+					cands,
+					roFns,
+					retp,
+				)
 			} else {
 				return alCons(nil, st)
 			}
@@ -5770,8 +5777,12 @@ func xaAirOptLPwfReopt(fn any) any {
 		alTruthy(xaAirOptLoopEnabledP(fn))) {
 		f0 := xaAirOptLFnCore(xaAirOptBrSelectFn(fn))
 		f1 := xaAirOptLicmFn(f0)
-		f2 := xaAirOptBwFn(xaAirOptLoopFn(f1))
-		return xaAirOptLO2Post(xaAirOptBrSelectFn(f2))
+		f1b := func() any { if alEq(f1, f0) { return f1 }; return xaAirOptLicmFn(xaAirOptLFnCore(f1)) }()
+		f2 := xaAirOptBwFn(xaAirOptLoopFn(f1b))
+		f3 := xaAirOptBrSelectFn(f2)
+		f4a := func() any { if (alEq(f2, f1b) && alEq(f3, f2)) { return f3 }; return xaAirOptLFnCore(f3) }()
+		f4 := func() any { if alEq(f4a, f3) { return f3 }; return xaAirOptLicmFn(xaAirOptLFnCore(f4a)) }()
+		return xaAirOptLO2Post(f4)
 	} else {
 		return fn
 	}
@@ -5922,7 +5933,7 @@ func xaAirOptLoopShortTripP(lim any, iv any, fx_2 any, c int64, mt int64) any {
 // Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 func xaAirPtwModPass(fns any, modData any) any {
 	allNames := xaAirPtwAllNames(fns, map[any]any{})
-	roFns := xaAirPwfRoFns(fns, map[any]any{})
+	roFns := xaAirPtwCollectLeafs(fns, xaAirPwfRoFns(fns, map[any]any{}))
 	c0 := xaAirPtwCollect(fns, allNames, map[any]any{})
 	if (alLen(c0) == 0) {
 		return fns

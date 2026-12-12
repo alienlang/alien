@@ -2193,7 +2193,7 @@ pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Va
     let am = dk[2];
     let pval = iv[2];
     let c = iv[5];
-    let b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
+    let b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
     let ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0);
     let mt = (if (xa_list_len(cks) >= 4) { 3 } else { (if al_truthy(&(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx))) { 2 } else { 8 }) });
     let le = if ml.is_none() {
@@ -2220,10 +2220,23 @@ pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Va
         } else {
             xa_air_opt_loop_good("l.eq", head(dv), vec![sym("imm-i"), 0], tail(dv), fx)
         };
-        let lm1 = xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", vec![lim, vec![sym("imm-i"), 1]], fx);
-        let p2 = ((c > 1) && ((c & al_wrap((c - 1))) == 0));
-        let np2 = if al_truthy(&(div_ok)) {
-            ((!al_truthy(&(p2))) && (c > (if al_truthy(&(pval)) { 8 } else { 1 })))
+        let t0_s8 = if al_truthy(&(pval)) {
+            ((c == 8) && ((iv[4] == "lt") && (head(b0) == vec![sym("imm-i"), 0])))
+        } else {
+            None
+        };
+        let lm1 = if al_truthy(&(t0_s8)) {
+            None
+        } else {
+            xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", vec![lim, vec![sym("imm-i"), 1]], fx)
+        };
+        let p2 = ((!al_truthy(&(t0_s8))) && ((c > 1) && ((c & al_wrap((c - 1))) == 0)));
+        let np2 = if (!al_truthy(&(t0_s8))) {
+            if al_truthy(&(div_ok)) {
+                ((!al_truthy(&(p2))) && (c > (if al_truthy(&(pval)) { 8 } else { 1 })))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2233,7 +2246,7 @@ pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Va
             lm1
         };
         let rm = (if al_truthy(&(p2)) { xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", vec![head(rd), vec![sym("imm-i"), al_wrap((c - 1))]], fx) } else { (if al_truthy(&(np2)) { xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.urem", vec![head(rd), vec![sym("imm-i"), c]], fx) } else { rd }) });
-        let xhi = (if (al_truthy(&(p2)) || al_truthy(&(np2))) { xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", vec![head(lm1), head(rm)], fx) } else { (if al_truthy(&(pval)) { xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", vec![head(lm1), vec![sym("imm-i"), -8]], fx) } else { lm1 }) });
+        let xhi = (if al_truthy(&(t0_s8)) { xa_air_opt_loop_semit(s3, "lv_xh", "i64", "l.sub", vec![lim, vec![sym("imm-i"), 8]], fx) } else { (if (al_truthy(&(p2)) || al_truthy(&(np2))) { xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", vec![head(lm1), head(rm)], fx) } else { (if al_truthy(&(pval)) { xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", vec![head(lm1), vec![sym("imm-i"), -8]], fx) } else { lm1 }) }) });
         let ulo = if al_truthy(&(pval)) {
             xa_air_opt_loop_semit(tail(xhi), "lv_ul", "i64", "l.sar", vec![head(b0), vec![sym("imm-i"), 3]], fx)
         } else {
@@ -3902,7 +3915,7 @@ pub fn xa_air_opt_loop_lsr(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
         None
     } else {
         let dk = xa_air_opt_loop_disp(lp, fx, HashMap::new());
-        let b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
+        let b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
         let ir = xa_air_opt_loop_sr_inits(cands, head(b0), lp, iv, fx, dk[2], tail(b0), None);
         xa_air_opt_loop_lsr_apply(fn_, fx, lp, cands, dk, ir)
     }

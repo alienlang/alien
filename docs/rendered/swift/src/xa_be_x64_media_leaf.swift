@@ -1365,23 +1365,50 @@ private func xaR4xVptestYy(_ acc: Any?, _ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
-/// Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
-/// final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+/// Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
+/// aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
 private func xaR4xEqBytesAvxValIr() -> Any? {
     let a0 = xaAsm(
         nil,
         align16(),
         label("rt_w1x_eq_bytes_avx_val"),
-        movRr(8, 7),
-        addRr(8, 2),
-        subRi(8, 32),
-        movRr(9, 6),
-        addRr(9, 2),
-        subRi(9, 32),
+        testRi(7, 31),
+        jcc("ne", 9),
+        cmpRi(2, 256),
+        jcc("b", 9),
+        addRi(7, 128),
+        addRi(6, 128)
+    )
+    let a1 = xaAsm(([191], a0), label(1), vmovdquYm(1, 7, -128))
+    let a2 = xaAsm(xaCrcxVpxorYm(a1, 1, 1, 6, -128), vmovdquYm(2, 7, -96))
+    let a3 = xaAsm(xaCrcxVpxorYm(a2, 2, 2, 6, -96), vporYyy(1, 1, 2), vmovdquYm(2, 7, -64))
+    let a4 = xaAsm(xaCrcxVpxorYm(a3, 2, 2, 6, -64), vmovdquYm(3, 7, -32))
+    let a5 = xaAsm(xaCrcxVpxorYm(a4, 3, 3, 6, -32), vporYyy(2, 2, 3), vporYyy(1, 1, 2), vmovdquYm(2, 7, 0))
+    let a6 = xaAsm(xaCrcxVpxorYm(a5, 2, 2, 6, 0), vmovdquYm(3, 7, 32))
+    let a7 = xaAsm(xaCrcxVpxorYm(a6, 3, 3, 6, 32), vporYyy(2, 2, 3), vmovdquYm(3, 7, 64))
+    let a8 = xaAsm(xaCrcxVpxorYm(a7, 3, 3, 6, 64), vmovdquYm(4, 7, 96))
+    let a9a = xaAsm(
+        xaR4xVptestYy(
+            xaAsm(xaCrcxVpxorYm(a8, 4, 4, 6, 96), vporYyy(3, 3, 4), vporYyy(2, 2, 3), vporYyy(1, 1, 2)),
+            1,
+            1
+        ),
+        jcc("ne", 5),
+        addRi(7, 256),
+        addRi(6, 256),
+        subRi(2, 256),
+        cmpRi(2, 256),
+        jcc("ae", 1),
+        testRr(2, 2),
+        jcc("e", 6),
+        subRi(7, 128),
+        subRi(6, 128),
+        jmp(3),
+        label(9),
         vmovdquYm(1, 7, 0)
     )
-    let a1 = xaAsm(
-        xaR4xVptestYy(xaCrcxVpxorYm(a0, 1, 1, 6, 0), 1, 1),
+    let a9 = xaAsm(
+        xaR4xVptestYy(xaCrcxVpxorYm(a9a, 1, 1, 6, 0), 1, 1),
         jcc("ne", 5),
         movRr(1, 7),
         andRi(1, 31),
@@ -1394,43 +1421,48 @@ private func xaR4xEqBytesAvxValIr() -> Any? {
         jcc("b", 3),
         addRi(7, 128),
         addRi(6, 128),
-        align16(),
-        label(1),
-        vmovdquYm(1, 7, -128)
-    )
-    let a2 = xaAsm(xaCrcxVpxorYm(a1, 1, 1, 6, -128), vmovdquYm(2, 7, -96))
-    let a3 = xaAsm(xaCrcxVpxorYm(a2, 2, 2, 6, -96), vporYyy(1, 1, 2), vmovdquYm(2, 7, -64))
-    let a4 = xaAsm(xaCrcxVpxorYm(a3, 2, 2, 6, -64), vmovdquYm(3, 7, -32))
-    let a5 = xaAsm(xaCrcxVpxorYm(a4, 3, 3, 6, -32), vporYyy(2, 2, 3), vporYyy(1, 1, 2), vmovdquYm(2, 7, 0))
-    let a6 = xaAsm(xaCrcxVpxorYm(a5, 2, 2, 6, 0), vmovdquYm(3, 7, 32))
-    let a7 = xaAsm(xaCrcxVpxorYm(a6, 3, 3, 6, 32), vporYyy(2, 2, 3), vmovdquYm(3, 7, 64))
-    let a8 = xaAsm(xaCrcxVpxorYm(a7, 3, 3, 6, 64), vmovdquYm(4, 7, 96))
-    let a9 = xaAsm(
-        xaR4xVptestYy(
-            xaAsm(xaCrcxVpxorYm(a8, 4, 4, 6, 96), vporYyy(3, 3, 4), vporYyy(2, 2, 3), vporYyy(1, 1, 2)),
-            1,
-            1
-        ),
-        jcc("ne", 5),
-        addRi(7, 256),
-        addRi(6, 256),
-        subRi(2, 256),
-        cmpRi(2, 256),
-        jcc("ae", 1),
-        subRi(7, 128),
-        subRi(6, 128),
+        jmp(1),
         label(3),
+        movRr(8, 7),
+        addRr(8, 2),
+        subRi(8, 32),
+        movRr(9, 6),
+        addRr(9, 2),
+        subRi(9, 32),
+        cmpRi(2, 128),
+        jcc("b", 7),
+        vmovdquYm(1, 7, 0)
+    )
+    let a10 = xaAsm(xaCrcxVpxorYm(a9, 1, 1, 6, 0), vmovdquYm(2, 7, 32))
+    let a11 = xaAsm(xaCrcxVpxorYm(a10, 2, 2, 6, 32), vporYyy(1, 1, 2), vmovdquYm(2, 7, 64))
+    let a12 = xaAsm(xaCrcxVpxorYm(a11, 2, 2, 6, 64), vmovdquYm(3, 7, 96))
+    let a13 = xaAsm(
+        xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a12, 3, 3, 6, 96), vporYyy(2, 2, 3), vporYyy(1, 1, 2)), 1, 1),
+        jcc("ne", 5),
+        addRi(7, 128),
+        addRi(6, 128),
+        subRi(2, 128),
+        label(7),
+        cmpRi(2, 64),
+        jcc("b", 8),
+        vmovdquYm(1, 7, 0)
+    )
+    let a14 = xaAsm(xaCrcxVpxorYm(a13, 1, 1, 6, 0), vmovdquYm(2, 7, 32))
+    let a15 = xaAsm(
+        xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a14, 2, 2, 6, 32), vporYyy(1, 1, 2)), 1, 1),
+        jcc("ne", 5),
+        addRi(7, 64),
+        addRi(6, 64),
+        subRi(2, 64),
+        label(8),
         cmpRi(2, 32),
         jcc("b", 4),
         vmovdquYm(1, 7, 0)
     )
     let aa = xaAsm(
-        xaR4xVptestYy(xaCrcxVpxorYm(a9, 1, 1, 6, 0), 1, 1),
+        xaR4xVptestYy(xaCrcxVpxorYm(a15, 1, 1, 6, 0), 1, 1),
         jcc("ne", 5),
-        addRi(7, 32),
-        addRi(6, 32),
         subRi(2, 32),
-        jmp(3),
         label(4),
         testRr(2, 2),
         jcc("e", 6),

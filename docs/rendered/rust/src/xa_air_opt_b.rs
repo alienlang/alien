@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4468,18 +4468,37 @@ pub fn xa_air_opt_l_cbr_single_uses_p(names: Val, uses_m: Val) -> Val {
     }
 }
 
-/// True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+/// True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+// local
+fn xa_air_opt_licm_vec_kind_p(facts: Val) -> Val {
+    if facts.is_none() {
+        None
+    } else if (pairp(head(facts)) &&
+        (head(head(facts)) == "kind") &&
+        pairp(tail(head(facts))) &&
+        (nth(1, head(facts)) == "vec")) {
+        true
+    } else {
+        xa_air_opt_licm_vec_kind_p(tail(facts))
+    }
+}
+
+/// True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 /// never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 pub fn xa_air_opt_licm_dconst_p(ins: Val) -> Val {
     let dsts = xa_air_inst_dsts(ins);
     let args = xa_air_inst_args(ins);
+    let facts = xa_air_inst_facts(ins);
     if pairp(dsts) {
         if (nth(1, head(dsts)) == "val") {
             if (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "h.const") {
                 if pairp(args) {
                     if tail(args).is_none() {
                         if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) {
-                            xa_air_opt_licm_str_kind_p(xa_air_inst_facts(ins))
+                            al_or(
+                                xa_air_opt_licm_str_kind_p(facts),
+                                || al_or(xa_air_opt_licm_vec_kind_p(facts), || xa_air_opt_licm_pvec_kind_p(facts))
+                            )
                         } else {
                             None
                         }

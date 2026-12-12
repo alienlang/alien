@@ -4511,7 +4511,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
             })) &&
             pairp(r1) &&
             (head(head(r1)) == 0) &&
-            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 18)))) {
+            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 42)))) {
             xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(vec![191], acc))
         } else if ((op == 3) &&
             (nth(1, ins) == 5) &&

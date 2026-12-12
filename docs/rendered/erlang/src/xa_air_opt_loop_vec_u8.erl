@@ -793,8 +793,8 @@ xa_air_opt_l_idx_fold_storex(Ins, Args, AddM) ->
 
 %% Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 % local
-% -spec xa_air_opt_l_idx_insts(list(), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_air_opt_l_idx_insts(Insts, I, N, Valtbl, AddM, Acc, Chg) ->
+% -spec xa_air_opt_l_idx_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_l_idx_insts(Insts, I, N, Valtbl, AddM, Sar3M, BsarM, Acc, Chg) ->
     case (I >= N) of
         true ->
             al_cons(case al_truthy(Chg) of
@@ -807,7 +807,7 @@ end, Chg);
             Args = xa_air_inst_args(Ins),
             Attrs = xa_air_inst_attrs(Ins),
             Dsts = xa_air_inst_dsts(Ins),
-            Rw = case (al_len(AddM) =:= 0) of
+            Rw0 = case (al_len(AddM) =:= 0) of
                 true -> nil;
                 false -> case (Op =:= "l.loadx") of
                     true -> xa_air_opt_l_idx_fold_loadx(Ins, Args, AddM);
@@ -817,6 +817,17 @@ end, Chg);
                     end
                 end
             end,
+            Sr = case ((Rw0 =:= nil orelse Rw0 =:= []) andalso
+                (al_len(Sar3M) > 0) andalso
+                ((Op =:= "l.loadx") orelse (Op =:= "l.storex"))) of
+                true -> xa_air_opt_l_idx_fold_sar3(Ins, Op, Args, Sar3M, BsarM);
+                false -> al_cons(nil, BsarM)
+            end,
+            Rw = case (Rw0 =:= nil orelse Rw0 =:= []) of
+                true -> al_car(Sr);
+                false -> Rw0
+            end,
+            Bsar1 = al_cdr(Sr),
             Ins1 = case (Rw =:= nil orelse Rw =:= []) of
                 true -> Ins;
                 false -> Rw
@@ -833,9 +844,16 @@ end, Chg);
                     false -> nil
                 end
             end,
-            Nadd = case ((Op =:= "h.arena.exit") orelse
-                (al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs)) andalso
-                    (not al_truthy(xa_air_opt_gvn_store_only_p(Op, Attrs))))) of
+            IsBar = case (Op =:= "h.arena.exit") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs)) of
+                        true ->
+                            (not al_truthy(xa_air_opt_gvn_store_only_p(Op, Attrs)));
+                        false -> nil
+                    end
+            end,
+            Nadd = case al_truthy(IsBar) of
                 true -> #{};
                 false -> case (((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso
                     (is_list(Dsts) andalso Dsts =/= []) andalso
@@ -865,10 +883,28 @@ end, Chg);
                     end
                 end
             end,
-            xa_air_opt_l_idx_insts(Insts, al_wrap((I + 1)), N, Valtbl, Nadd, Nacc, Chg1)
+            Nsar3 = case al_truthy(IsBar) of
+                true -> #{};
+                false -> case ((Op =:= "l.sar") andalso
+                    (is_list(Dsts) andalso Dsts =/= []) andalso
+                    al_null(al_cdr(Dsts)) andalso
+                    (xa_air_v_dst_type(al_car(Dsts)) =:= "i64")) of
+                    true -> Se = xa_air_opt_l_idx_sar3_entry(Args, AddM, Valtbl),
+                    case (Se =:= nil orelse Se =:= []) of
+                        true -> Sar3M;
+                        false -> al_put(Sar3M, xa_air_v_dst_name(al_car(Dsts)), Se)
+                    end;
+                    false -> Sar3M
+                end
+            end,
+            Nbsar = case al_truthy(IsBar) of
+                true -> #{};
+                false -> Bsar1
+            end,
+            xa_air_opt_l_idx_insts(Insts, al_wrap((I + 1)), N, Valtbl, Nadd, Nsar3, Nbsar, Nacc, Chg1)
     end.
 
-%% Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`.
+%% Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 % local
 % -spec xa_air_opt_l_idx_blks(list(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_l_idx_blks(Blocks, B, Nb, Valtbl, Acc, Chg) ->
@@ -881,14 +917,16 @@ end, Chg);
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
-            R = xa_air_opt_l_idx_insts(Insts, 0, al_len(Insts), Valtbl, #{}, nil, nil),
-            Nblk = case al_truthy(al_cdr(R)) of
+            R0 = xa_air_opt_l_idx_insts(Insts, 0, al_len(Insts), Valtbl, #{}, #{}, #{}, nil, nil),
+            R1 = xa_air_opt_l_sink_cmp_sel(al_car(R0), 0, al_len(al_car(R0)), nil, nil),
+            Bchg = case al_cdr(R0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R1) end,
+            Nblk = case al_truthy(Bchg) of
                 true ->
                     xa_air_mk_blk(
                         xa_air_blk_id(Blk),
                         xa_air_blk_name(Blk),
                         xa_air_blk_params(Blk),
-                        al_car(R),
+                        al_car(R1),
                         xa_air_blk_term(Blk),
                         xa_air_blk_attrs(Blk)
                     );
@@ -900,7 +938,7 @@ end, Chg);
                 Nb,
                 Valtbl,
                 al_cons(Nblk, Acc),
-                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R) end
+                case Chg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Bchg end
             )
     end.
 
