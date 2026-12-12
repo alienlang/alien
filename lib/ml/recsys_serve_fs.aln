@@ -5,7 +5,10 @@
 
 (module ml.recsys_serve_fs
   (export path-join dirname basename getenv exists-p file-p dir-p symlink-p exec-p
-          sys-which abs-path rand-hex read-regular-file! write-atomic mkdir-p mktemp-dir rm-rf exec-cmd)
+          sys-which abs-path rand-hex canonical-path path-within-root-p
+          resolve-no-symlink-child read-regular-file-fd! read-confined-file!
+          read-confined-file-under!
+          read-regular-file! write-atomic mkdir-p mktemp-dir rm-rf exec-cmd)
 
   ;; Scans s[i..n) for byte target.
   (def- has-byte-p ((s str) (i i64) (n i64) (target i64)) -> bool
@@ -186,7 +189,229 @@
       ((fx> n-bytes 1048576) (error "rand-hex: n-bytes exceeds maximum"))
       (t (rand-hex-loop n-bytes nil))))
 
-  ;; Reads a bounded regular file via sys-stat + read-file (ACR-safe, blocks FIFOs/devices and /proc size bypasses).
+  ;; Splits a path string on '/' into a list of raw segments.
+  (def- split-slash-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s start n) acc)))
+      ((fx= (byte s i) 47)
+       (split-slash-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+      (t (split-slash-loop s (fx+ i 1) start n acc))))
+
+  ;; Returns t iff s[i..n) contains any ASCII control/NUL/DEL byte.
+  (def- has-ctl-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) t)
+      (t (has-ctl-p s (fx+ i 1) n))))
+
+  ;; Resolves path segments left-to-right from cur, following symlinks with a 40-hop cap.
+  (def- canon-walk ((cur str) (segs (list str)) (hops i64)) -> (pair sym any) (!fs-ro !try)
+    (if (null segs)
+      (cons 'ok cur)
+      (let ((seg (car segs))
+            (rest (cdr segs)))
+        (cond
+          ((or (fx= (len seg) 0) (equal seg ".")) (canon-walk cur rest hops))
+          ((equal seg "..") (canon-walk (dirname cur) rest hops))
+          (t
+           (let* ((cand (path-join cur seg))
+                  (sr (xa-try (lambda () (sys-lstat cand)))))
+             (cond
+               ((not (eq (at sr 0) 'ok)) (cons 'err (cat "lstat failed: " (str (at sr 1)))))
+               ((null (at sr 1)) (cons 'err "path not found"))
+               (t
+                (let ((ft (fxand (nth 2 (at sr 1)) 61440)))
+                  (cond
+                    ((fx= ft 40960)
+                     (if (fx<= hops 0)
+                       (cons 'err "too many symlink levels")
+                       (let ((lr (xa-try (lambda () (sys-readlink cand)))))
+                         (if (or (not (eq (at lr 0) 'ok)) (null (at lr 1)) (fx= (len (at lr 1)) 0))
+                           (cons 'err "readlink failed")
+                           (let* ((tgt (at lr 1))
+                                  (t-segs (split-slash-loop tgt 0 0 (len tgt) nil))
+                                  (base (if (fx= (byte tgt 0) 47) "/" cur)))
+                             (canon-walk base (append t-segs rest) (fx- hops 1)))))))
+                    ((and (not (null rest)) (not (fx= ft 16384)))
+                     (cons 'err "path component is not a directory"))
+                    (t (canon-walk cand rest hops))))))))))))
+
+  ;; Canonicalizes p to an absolute symlink-free path via sys-lstat + sys-readlink (max 40 hops).
+  (def canonical-path ((p str)) -> (pair sym any) (!fs-ro !try)
+    (if (or (fx= (len p) 0) (has-nul-p p 0 (len p)))
+      (cons 'err "invalid path")
+      (let ((ap (abs-path p)))
+        (if (null ap)
+          (cons 'err "failed to resolve working directory")
+          (canon-walk "/" (split-slash-loop ap 0 0 (len ap) nil) 40)))))
+
+  ;; Returns t iff canonical target path equals or lies strictly beneath canonical root directory.
+  (def path-within-root-p ((root-canon str) (target-canon str)) -> bool
+    (let ((r (strip-trail-slash root-canon))
+          (tg (strip-trail-slash target-canon)))
+      (cond
+        ((or (fx= (len r) 0) (fx= (len tg) 0) (not (fx= (byte r 0) 47)) (not (fx= (byte tg 0) 47))) nil)
+        ((equal r "/") t)
+        ((equal tg r) t)
+        ((and (fx> (len tg) (len r))
+              (string-eq-at tg 0 r)
+              (fx= (byte tg (len r)) 47))
+         t)
+        (t nil))))
+
+  ;; Walks relative segments beneath canonical root, rejecting any symlink, traversal, or non-regular leaf.
+  (def- walk-no-symlink-leaf ((cur str) (segs (list str))) -> (pair sym any) (!fs-ro !try)
+    (if (null segs)
+      (cons 'err "empty relative path")
+      (let ((seg (car segs))
+            (rest (cdr segs)))
+        (if (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
+          (cons 'err "invalid relative path segment")
+          (let* ((cand (path-join cur seg))
+                 (sr (xa-try (lambda () (sys-lstat cand)))))
+            (cond
+              ((not (eq (at sr 0) 'ok)) (cons 'err (cat "lstat failed: " (str (at sr 1)))))
+              ((null (at sr 1)) (cons 'err "file not found"))
+              (t
+               (let ((ft (fxand (nth 2 (at sr 1)) 61440)))
+                 (cond
+                   ((fx= ft 40960) (cons 'err "symlinks are not permitted in bundle"))
+                   ((null rest)
+                    (if (fx= ft 32768) (cons 'ok cand) (cons 'err "not a regular file")))
+                   ((fx= ft 16384) (walk-no-symlink-leaf cand rest))
+                   (t (cons 'err "path component is not a directory")))))))))))
+
+  ;; Resolves a relative child path strictly under root-dir, rejecting symlinks, '..' escapes, and non-regular files.
+  (def resolve-no-symlink-child ((root-dir str) (rel-path str)) -> (pair sym any) (!fs-ro !try)
+    (cond
+      ((or (fx= (len rel-path) 0) (has-ctl-p rel-path 0 (len rel-path))
+           (fx= (byte rel-path 0) 47) (has-byte-p rel-path 0 (len rel-path) 92))
+       (cons 'err "invalid relative bundle path"))
+      (t
+       (let ((rc (canonical-path root-dir)))
+         (if (eq (car rc) 'err)
+           rc
+           (let ((root-c (cdr rc)))
+             (if (not (dir-p root-c))
+               (cons 'err "bundle root is not a directory")
+               (let ((wr (walk-no-symlink-leaf root-c (split-slash-loop rel-path 0 0 (len rel-path) nil))))
+                 (cond
+                   ((eq (car wr) 'err) wr)
+                   ((path-within-root-p root-c (cdr wr)) wr)
+                   (t (cons 'err "path escapes bundle root")))))))))))
+
+  ;; Reads at most max-bytes + 1 bytes from an already-open fd via positional fd-pread, failing if > max-bytes.
+  (def- pread-bounded-loop! ((fd i64) (off i64) (max-bytes i64) (acc (list str))) -> (pair sym any) !fs-ro
+    (let* ((lim (fx+ max-bytes 1))
+           (rem (fx- lim off)))
+      (if (fx<= rem 0)
+        (cons 'err "file exceeds maximum size limit")
+        (let* ((step (if (fx> rem 65536) 65536 rem))
+               (chunk (fd-pread fd step off)))
+          (cond
+            ((not (stringp chunk)) (cons 'err "fd-pread failed"))
+            ((fx= (len chunk) 0) (cons 'ok (bytes-concat (reverse acc))))
+            (t
+             (let ((nxt (fx+ off (len chunk))))
+               (if (fx> nxt max-bytes)
+                 (cons 'err "file exceeds maximum size limit")
+                 (pread-bounded-loop! fd nxt max-bytes (cons chunk acc))))))))))
+
+  ;; Returns t iff segs contains no "." or ".." traversal segment.
+  (def- no-dot-segs-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) t)
+      ((or (equal (car segs) ".") (equal (car segs) "..")) nil)
+      (t (no-dot-segs-p (cdr segs)))))
+
+  ;; Returns t iff p is a non-empty canonical absolute path string (starts with '/', no CTL/NUL/dot segments).
+  (def- canonical-abs-p ((p str)) -> bool
+    (and (fx> (len p) 0)
+         (fx= (byte p 0) 47)
+         (not (has-ctl-p p 0 (len p)))
+         (no-dot-segs-p (split-slash-loop p 0 0 (len p) nil))))
+
+  ;; Verifies an already-open fd via /proc/self/fd/<fd> (failing closed if unavailable): asserts S_IFREG
+  ;; and, when root-canon or auth-root-canon is non-empty, asserts the kernel-resolved path stays confined.
+  (def- verify-open-fd! ((fd i64) (root-canon str) (auth-root-canon str)) -> (pair sym any) (!fs-ro !try)
+    (let* ((fd-path (cat "/proc/self/fd/" (str fd)))
+           (sr (xa-try (lambda () (sys-stat fd-path)))))
+      (cond
+        ((or (not (eq (at sr 0) 'ok)) (null (at sr 1)))
+         (cons 'err "open fd stat failed"))
+        ((not (fx= (fxand (nth 2 (at sr 1)) 61440) 32768))
+         (cons 'err "open fd is not a regular file"))
+        ((and (fx= (len root-canon) 0) (fx= (len auth-root-canon) 0))
+         (cons 'ok t))
+        (t
+         (let ((lr (xa-try (lambda () (sys-readlink fd-path)))))
+           (cond
+             ((or (not (eq (at lr 0) 'ok)) (null (at lr 1)) (fx= (len (at lr 1)) 0))
+              (cons 'err "open fd readlink failed"))
+             ((and (fx> (len root-canon) 0) (not (path-within-root-p root-canon (at lr 1))))
+              (cons 'err "open fd escapes bundle root"))
+             ((and (fx> (len auth-root-canon) 0) (not (path-within-root-p auth-root-canon (at lr 1))))
+              (cons 'err "open fd escapes authorized bundle-root"))
+             (t (cons 'ok t))))))))
+
+  ;; Opens path with O_RDONLY|O_NOFOLLOW, verifies the opened fd type/confinement and size, then preads <= max-bytes.
+  (def- read-regular-file-fd-impl! ((path str) (root-canon str) (auth-root-canon str) (max-bytes i64))
+    -> (pair sym any) (!fs !fs-ro !try)
+    (if (or (fx= (len path) 0) (has-nul-p path 0 (len path)) (fx< max-bytes 0))
+      (cons 'err "invalid path or size limit")
+      (let ((sr (xa-try (lambda () (sys-lstat path)))))
+        (cond
+          ((not (eq (at sr 0) 'ok)) (cons 'err (cat "lstat failed: " (str (at sr 1)))))
+          ((null (at sr 1)) (cons 'err "file not found"))
+          (t
+           (let ((ft (fxand (nth 2 (at sr 1)) 61440)))
+             (cond
+               ((fx= ft 40960) (cons 'err "symlinks are not permitted"))
+               ((not (fx= ft 32768)) (cons 'err "not a regular file"))
+               (t
+                (let ((fd (fd-open path 64 0)))
+                  (if (fx< fd 0)
+                    (cons 'err (cat "open failed (errno=" (str (fx- 0 fd)) ")"))
+                    (let ((rr (xa-try
+                                (lambda ()
+                                  (let ((vr (verify-open-fd! fd root-canon auth-root-canon)))
+                                    (if (eq (car vr) 'err)
+                                      vr
+                                      (let ((sz (fd-size fd)))
+                                        (cond
+                                          ((< sz 0) (cons 'err "fstat failed"))
+                                          ((> sz max-bytes) (cons 'err "file exceeds maximum size limit"))
+                                          (t (pread-bounded-loop! fd 0 max-bytes nil))))))))))
+                      (fd-close fd)
+                      (if (eq (at rr 0) 'ok)
+                        (at rr 1)
+                        (cons 'err (cat "read failed: " (str (at rr 1))))))))))))))))
+
+  ;; Opens path with O_RDONLY|O_NOFOLLOW, checks open fd type and size, and reads <= max-bytes from that same fd.
+  (def read-regular-file-fd! ((path str) (max-bytes i64)) -> (pair sym any) (!fs !fs-ro !try)
+    (read-regular-file-fd-impl! path "" "" max-bytes))
+
+  ;; Resolves rel-path strictly under root-dir (and canonical auth-root when non-empty) without symlinks,
+  ;; verifying the open O_NOFOLLOW fd stays confined to both root-dir and auth-root.
+  (def read-confined-file-under! ((auth-root str) (root-dir str) (rel-path str) (max-bytes i64)) -> (pair sym any) (!fs !fs-ro !try)
+    (if (and (fx> (len auth-root) 0) (not (canonical-abs-p auth-root)))
+      (cons 'err "authorized bundle-root must be canonical absolute path")
+      (let ((rc (canonical-path root-dir)))
+        (cond
+          ((eq (car rc) 'err) rc)
+          ((and (fx> (len auth-root) 0) (not (path-within-root-p auth-root (cdr rc))))
+           (cons 'err "bundle directory escapes authorized bundle-root"))
+          (t
+           (let ((rp (resolve-no-symlink-child (cdr rc) rel-path)))
+             (if (eq (car rp) 'err)
+               rp
+               (read-regular-file-fd-impl! (cdr rp) (cdr rc) auth-root max-bytes))))))))
+
+  ;; Resolves rel-path strictly under root-dir without symlinks and verifies the open O_NOFOLLOW fd stays confined.
+  (def read-confined-file! ((root-dir str) (rel-path str) (max-bytes i64)) -> (pair sym any) (!fs !fs-ro !try)
+    (read-confined-file-under! "" root-dir rel-path max-bytes))
+
+  ;; Reads a bounded regular file via sys-stat + read-file (follows symlinks to regular files; blocks dirs/FIFOs/devices).
   (def read-regular-file! ((path str) (max-bytes i64)) -> (pair sym any) (!fs-ro !try)
     (if (or (fx= (len path) 0) (has-nul-p path 0 (len path)) (fx< max-bytes 0))
       (cons 'err "invalid path or size limit")

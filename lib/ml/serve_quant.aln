@@ -20,7 +20,8 @@
           servemodel-dense-hs servemodel-plan-cache
           link-fatal-err-p engine-from-string engine-to-string
           read-regular-file-checked! bundle-dir-p!
-          load-model-bundle-with! eval-batch-with! free-model-with! servemodel-num-tasks
+          load-model-bundle-with! load-model-bundle-confined!
+          eval-batch-with! free-model-with! servemodel-num-tasks
           link-info-active-bytes!)
 
   ;; Transport adapter for one live daemon session: rpc sends "VERB args" (V1 framing and reply-ID matching
@@ -122,11 +123,11 @@
       ((fx= (byte s i) 0) t)
       (t (path-has-nul-p s (fx+ i 1) n))))
 
-  ;; Verifies path via sys-stat is a regular file within max-bytes before and after reading (blocks FIFOs/pseudo-files).
+  ;; Verifies path via sys-lstat is a regular non-symlink file within max-bytes before and after reading.
   (def read-regular-file-checked! ((path str) (label str) (max-bytes i64)) -> (pair sym any) (!fs-ro !try)
     (if (or (fx= (len path) 0) (path-has-nul-p path 0 (len path)))
       (cons 'err (cat "load-infer-bundle: invalid path for " label))
-      (let ((sr (xa-try (lambda () (sys-stat path)))))
+      (let ((sr (xa-try (lambda () (sys-lstat path)))))
         (cond
           ((not (eq (at sr 0) 'ok))
            (cons 'err (cat "load-infer-bundle: failed to stat " label ": " (str (at sr 1)))))
@@ -137,6 +138,8 @@
                   (fsize (nth 0 st))
                   (mode (nth 2 st)))
              (cond
+               ((fx= (fxand mode 61440) 40960)
+                (cons 'err (cat "load-infer-bundle: " label " must not be a symlink")))
                ((not (stat-regular-file-p mode))
                 (cons 'err (cat "load-infer-bundle: " label " must be a regular file")))
                ((or (< fsize 0) (> fsize max-bytes))
@@ -149,6 +152,15 @@
                     ((fx> (len (at rr 1)) max-bytes)
                      (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
                     (t (cons 'ok (at rr 1)))))))))))))
+
+  ;; Reads a bundle-confined regular file via single-fd O_NOFOLLOW bounded fd-pread (<= max-bytes + 1),
+  ;; anchored to both bundle-dir and auth-root (when non-empty) through open time.
+  (def- read-bundle-file-confined! ((auth-root str) (bundle-dir str) (rel str) (label str) (max-bytes i64))
+    -> (pair sym any) (!fs !fs-ro !try)
+    (let ((r (sh/read-confined-file-under! auth-root bundle-dir rel max-bytes)))
+      (if (eq (car r) 'ok)
+        r
+        (cons 'err (cat "load-infer-bundle: " label ": " (str (cdr r)))))))
 
   ;; Returns t iff path names an existing directory.
   (def bundle-dir-p! ((path str)) -> bool (!fs-ro !try)
@@ -293,20 +305,29 @@
               r
               (drain-tables! link legacy-p (cdr rem-names) rest-p (cdr r) table-hs)))))))
 
-  ;; Sorts one verified shard's tensors: dense raw bytes are kept, sparse tables must be expected with shape (V, D).
+  ;; Sorts one verified shard's tensors: validates both dense and sparse keys/shapes and dense byte budget
+  ;; immediately before retaining any tensor or reading subsequent shards.
   (def- classify-shard-keys ((ks (list str)) (s-map (map str (list i64))) (r-map (map str str))
-                             (want (map str (list i64))) (shapes (map str (list i64)))
-                             (dense (map str str)) (pending (map str str))) -> (pair sym any)
+                             (want-sp (map str (list i64))) (want-dn (map str (list i64)))
+                             (shapes (map str (list i64))) (dense (map str str)) (dense-bytes i64)
+                             (pending (map str str))) -> (pair sym any)
     (if (null ks)
-      (cons 'ok (list shapes dense pending))
+      (cons 'ok (list shapes dense pending dense-bytes))
       (let* ((k (car ks)) (sh (get s-map k)) (raw (get r-map k)))
         (cond
           ((has shapes k) (cons 'err (cat "load-infer-bundle: duplicate tensor across shards: " k)))
-          ((strx/starts-with k "dense.")
-           (classify-shard-keys (cdr ks) s-map r-map want (put shapes k sh) (put dense k raw) pending))
-          ((and (strx/starts-with k "sparse.") (has want k))
-           (if (equal sh (get want k))
-             (classify-shard-keys (cdr ks) s-map r-map want (put shapes k sh) dense
+          ((and (strx/starts-with k "dense.") (has want-dn k))
+           (cond
+             ((not (equal sh (get want-dn k)))
+              (cons 'err (cat "bundle dense weight shape mismatch for " k)))
+             ((fx> (len raw) (fx- 1073741824 dense-bytes))
+              (cons 'err "load-infer-bundle: aggregate dense weights exceed 1 GiB budget"))
+             (t
+              (classify-shard-keys (cdr ks) s-map r-map want-sp want-dn
+                                   (put shapes k sh) (put dense k raw) (fx+ dense-bytes (len raw)) pending))))
+          ((and (strx/starts-with k "sparse.") (has want-sp k))
+           (if (equal sh (get want-sp k))
+             (classify-shard-keys (cdr ks) s-map r-map want-sp want-dn (put shapes k sh) dense dense-bytes
                                   (put pending (sub k 7 (len k)) raw))
              (cons 'err (cat "bundle sparse weight shape mismatch for " k))))
           (t (cons 'err (cat "bundle contains unexpected weight key: " k)))))))
@@ -318,31 +339,41 @@
       acc
       (want-sparse-loop (cdr names) (cdr sizes) d (put acc (cat "sparse." (car names)) (list (car sizes) d)))))
 
-  ;; Streams shards one at a time: SHA-256 verify, keep dense bytes, upload sparse tables as their turn comes.
-  ;; Returns (ok . (list shapes dense-raw stack table-hs)).
-  (def- (stream-shards! !e) ((link (RtLink !e)) (bundle-dir str) (shards (list (pair str str))) (legacy-p bool)
-                             (want (map str (list i64))) (rem-names (list str)) (pending (map str str))
+  ;; Streams shards one at a time via confined O_NOFOLLOW bounded reads, validating expected dense/sparse keys
+  ;; and aggregate byte budget per shard before opening subsequent shards.
+  (def- (stream-shards! !e) ((link (RtLink !e)) (auth-root str) (bundle-dir str) (shards (list (pair str str)))
+                             (legacy-p bool) (want-sp (map str (list i64))) (want-dn (map str (list i64)))
+                             (rem-names (list str)) (pending (map str str))
                              (stack (list any)) (table-hs (list i64)) (shapes (map str (list i64)))
-                             (dense (map str str))) -> (pair sym any) (!fs-ro !try !e)
+                             (dense (map str str)) (dense-bytes i64) (agg-bytes i64))
+    -> (pair sym any) (!fs !fs-ro !try !e)
     (if (null shards)
       (if (not (null rem-names))
         (progn (lfree-all link (append table-hs (piece-handles stack nil)))
                (cons 'err (cat "bundle missing sparse weight: sparse." (car rem-names))))
         (cons 'ok (list shapes dense stack table-hs)))
       (let* ((entry (car shards))
-             (rf (read-regular-file-checked! (sh/path-join bundle-dir (car entry)) (car entry) 4294967296))
-             (rd (if (eq (car rf) 'err) rf (rs/decode-safetensors-raw-shard (cdr rf) (cdr entry))))
+             (rem-cap (fx- 4294967296 agg-bytes))
+             (rf (if (fx<= rem-cap 0)
+                   (cons 'err "load-infer-bundle: aggregate shard bytes exceed 4 GiB budget")
+                   (read-bundle-file-confined! auth-root bundle-dir (car entry) (car entry) rem-cap)))
+             (rd (if (eq (car rf) 'err) rf
+                   (rs/decode-safetensors-raw-shard-checked
+                     (cdr rf) (cdr entry)
+                     (list want-sp want-dn shapes dense-bytes 1073741824))))
              (rc (if (eq (car rd) 'err) rd
-                   (classify-shard-keys (map-keys (car (cdr rd))) (car (cdr rd)) (cdr (cdr rd)) want
-                                        shapes dense pending))))
+                   (classify-shard-keys (map-keys (car (cdr rd))) (car (cdr rd)) (cdr (cdr rd))
+                                        want-sp want-dn shapes dense dense-bytes pending))))
         (if (eq (car rc) 'err)
           (progn (lfree-all link (append table-hs (piece-handles stack nil))) rc)
           (let ((dr (drain-tables! link legacy-p rem-names (nth 2 (cdr rc)) stack table-hs)))
             (if (eq (car dr) 'err)
               dr
               (let ((st (cdr dr)))
-                (stream-shards! link bundle-dir (cdr shards) legacy-p want (nth 0 st) (nth 1 st) (nth 2 st)
-                                (nth 3 st) (nth 0 (cdr rc)) (nth 1 (cdr rc))))))))))
+                (stream-shards! link auth-root bundle-dir (cdr shards) legacy-p want-sp want-dn
+                                (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)
+                                (nth 0 (cdr rc)) (nth 1 (cdr rc)) (nth 3 (cdr rc))
+                                (fx+ agg-bytes (len (cdr rf)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Engine-specific dense uploads
@@ -467,13 +498,13 @@
                                     (append (cdr rt-hs) (cdr rd)))))))))))))
 
   ;; Loads, regular-file checks, SHA-256 verifies (per shard, zero-unpack), validates and uploads a bundle
-  ;; for engine ('legacy, 'fused, 'bf16, 'int8, 'int4) without touching any active model, then precompiles
-  ;; the bucket-1 plan so unsupported ops fail at load time. Returns (ok . ServeModel) or (err . msg).
-  (def (load-model-bundle-with! !e) ((link (RtLink !e)) (bundle-dir str) (engine sym)) -> (pair sym any)
-                                   (!fs-ro !try !e)
+  ;; confined within canonical auth-root (when non-empty) for engine ('legacy, 'fused, 'bf16, 'int8, 'int4)
+  ;; without touching any active model, then precompiles the bucket-1 plan so unsupported ops fail at load time.
+  (def (load-model-bundle-confined! !e) ((link (RtLink !e)) (bundle-dir str) (engine sym) (auth-root str))
+    -> (pair sym any) (!fs !fs-ro !try !e)
     (if (not (bundle-dir-p! bundle-dir))
       (cons 'err (cat "load-infer-bundle: bundle path is not a readable directory: " bundle-dir))
-      (let* ((mr (read-regular-file-checked! (sh/path-join bundle-dir "manifest.json") "manifest.json" 16777216))
+      (let* ((mr (read-bundle-file-confined! auth-root bundle-dir "manifest.json" "manifest.json" 16777216))
              (rm (if (eq (car mr) 'err) mr (rs/parse-model-manifest-meta (cdr mr)))))
         (if (eq (car rm) 'err)
           rm
@@ -495,12 +526,13 @@
                (let* ((names (rs/model-table-names mtype cfg))
                       (sizes (rs/model-table-sizes mtype cfg))
                       (d (rs/model-emb-dim mtype cfg))
+                      (want-dn (rs/model-expected-dense-shapes mtype cfg))
                       (info (link-info-active-bytes! link)))
                  (if (eq (car info) 'err)
                    info
-                   (let ((rs0 (stream-shards! link bundle-dir shards (eq eng 'legacy)
-                                              (want-sparse-loop names sizes d (map)) names (map) nil nil
-                                              (map) (map))))
+                   (let ((rs0 (stream-shards! link auth-root bundle-dir shards (eq eng 'legacy)
+                                              (want-sparse-loop names sizes d (map)) want-dn names (map) nil nil
+                                              (map) (map) 0 0)))
                      (if (eq (car rs0) 'err)
                        rs0
                        (let* ((parts (cdr rs0))
@@ -526,6 +558,11 @@
                                          (make-servemodel ver digest mtype cfg schema eng (car mem) (cdr mm)
                                                           (car (cdr rf)) (cdr (cdr rf)) nil 0 dense-ks nil
                                                           (map))))))))))))))))))))))
+
+  ;; Convenience wrapper for load-model-bundle-confined! without an outer authorized bundle-root.
+  (def (load-model-bundle-with! !e) ((link (RtLink !e)) (bundle-dir str) (engine sym)) -> (pair sym any)
+                                   (!fs !fs-ro !try !e)
+    (load-model-bundle-confined! link bundle-dir engine ""))
 
   ;; Finishes a legacy per-table FP32 load: triu indices, dense uploads and the bucket-1 plan.
   (def- (finish-legacy-load! !e) ((link (RtLink !e)) (ver i64) (digest str) (cfg rec/DlrmCfg)
