@@ -243,6 +243,8 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"}
 	} else if alEqual(name, "secret-slot-from-bytes") {
 		return []any{1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"}
+	} else if alEqual(name, "secret-slot-from-ffi") {
+		return []any{2, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi"}
 	} else if alEqual(name, "secret-slot-random") {
 		return []any{1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"}
 	} else if alEqual(name, "secret-slot-len") {
@@ -554,7 +556,7 @@ func xaWordRetType(hn any, argc any) any {
 	} else if (alEqual(argc, 1) &&
 		alTruthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))) {
 		return 1
-	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-concat")) {
+	} else if (alEqual(argc, 2) && alTruthy(xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi"))) {
 		return 1
 	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-slice")) {
 		return 1
@@ -669,6 +671,8 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		return "str"
 	} else if (alEqual(argc, 1) && alEqual(hn, "secret-slot-from-bytes")) {
 		return "str"
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-from-ffi")) {
+		return "int"
 	} else if (alEqual(argc, 1) &&
 		alTruthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!"))) {
 		return 1
@@ -937,6 +941,7 @@ func xaWordRtKind(rtn any) any {
 			"rt_b_adler32_update",
 			"rt_b_adler32_combine",
 			"rt_b_secret_slot_from_bytes",
+			"rt_b_secret_slot_from_ffi",
 			"rt_b_secret_slot_random",
 			"rt_b_secret_slot_len",
 			"rt_b_secret_slot_slice",
@@ -1156,6 +1161,7 @@ func xaWordRtArity2P(rtn any) any {
 											"rt_b_secret_slot_aes128_ecb",
 											"rt_b_secret_slot_ct_eq",
 											"rt_b_secret_slot_concat",
+											"rt_b_secret_slot_from_ffi",
 											"rt_ext_bytes_u8_at",
 											"rt_ext_bytes_u16_at",
 											"rt_ext_bytes_u32_at",
