@@ -216,11 +216,19 @@
 
   ;; ---- `.text` Span Discovery, Coverage & Decoding ----
 
+  ;; Tail-recursively prepend reversed `(off . name)` prefix `pre` onto `tail`.
+  (def- rev-app-offs ((pre (list (pair i64 str))) (tail (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null pre) tail (rev-app-offs (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of `(off . name)` sorted ascending by `off`.
+  (def- insert-off-loop ((it (pair i64 str)) (xs (list (pair i64 str))) (pre (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond ((null xs) (rev-app-offs pre (list it)))
+          ((fx<= (car it) (car (car xs))) (rev-app-offs pre (cons it xs)))
+          (t (insert-off-loop it (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert `(off . name)` sorted ascending by `off`.
   (def- insert-off ((it (pair i64 str)) (xs (list (pair i64 str)))) -> (list (pair i64 str))
-    (cond ((null xs) (list it))
-          ((fx<= (car it) (car (car xs))) (cons it xs))
-          (t (cons (car xs) (insert-off it (cdr xs))))))
+    (insert-off-loop it xs nil))
 
   ;; Collect sorted `(val . name)` pairs for all external `.text` symbols.
   (def- collect-ext-text-syms ((syms (list cd/CoffDecSym)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
