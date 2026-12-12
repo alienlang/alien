@@ -70,29 +70,18 @@
              (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
         (merge-run dst src size run i mid mid end i))))
 
-  ;; Self-tail-recursive two-way Hoare partition: splits <=pivot in [lo, split) and >=pivot in [split, hi).
-  ;; Holds the mismatched left value when has-held is true so every swap writes both lanes with zero redundant loads.
-  (def- hoare ((v !f64-vec) (lo i64) (hi i64) (pivot f64) (i i64) (j i64) (held f64) (has-held bool)
-               (qlo i64) (qhi i64) (rows i64) (budget i64)) -> !f64-vec
-    (cond
-      ((fx>= i j)
-       (let* ((s (cond ((fx> i j) i)
-                   ((fx= i lo) (fx+ lo 1))
-                   ((and (not has-held) (not (f64> (f64-vec-ref v i) pivot)) (fx< (fx+ i 1) hi)) (fx+ i 1))
-                   (t i)))
-              (ql0 (fx/ (fx* s 256) rows)) (ql (if (fx< ql0 qhi) ql0 qhi))
-              (qr0 (fx+ ql0 1)) (qr (if (fx> qr0 qlo) qr0 qlo))
-              ((w !f64-vec) (if (fx<= qlo ql) (part-quantiles v lo s qlo ql rows budget) v)))
-         (if (fx<= qr qhi) (part-quantiles w s hi qr qhi rows budget) w)))
-      ((not has-held)
-       (let ((x (f64-vec-ref v i)))
-         (if (f64< x pivot) (hoare v lo hi pivot (fx+ i 1) j 0.0 nil qlo qhi rows budget)
-           (hoare v lo hi pivot i j x t qlo qhi rows budget))))
-      (t
-       (let ((y (f64-vec-ref v j)))
-         (if (f64> y pivot) (hoare v lo hi pivot i (fx- j 1) held t qlo qhi rows budget)
-           (let (((w !f64-vec) (f64-vec-set (f64-vec-set v i y) j held)))
-             (hoare w lo hi pivot (fx+ i 1) (fx- j 1) 0.0 nil qlo qhi rows budget)))))))
+  ;; Zero-TLS-spill 3-GPR inner two-way Hoare scan (v, i, j + pivot XMM): partitions <=pivot left and >=pivot right
+  ;; without carrying lo/hi/qlo/qhi/rows/budget across the hot loop; writes split cursor i into tail slot v[len(v)-1].
+  (def- hoare-scan ((v !f64-vec) (i i64) (j i64) (pivot f64)) -> !f64-vec
+    (if (fx>= i j)
+      (f64-vec-set v (fx- (f64-vec-len v) 1) (f64 i))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64< x pivot)
+          (hoare-scan v (fx+ i 1) j pivot)
+          (let ((y (f64-vec-ref v j)))
+            (if (f64> y pivot)
+              (hoare-scan v i (fx- j 1) pivot)
+              (hoare-scan (f64-vec-set (f64-vec-set v i y) j x) (fx+ i 1) (fx- j 1) pivot)))))))
 
   ;; Copies [lo, lo+sz) from v into tmp, merge-sorts tmp in O(sz log sz), and writes the result back to v.
   (def- sort-slice ((tmp !f64-vec) (v !f64-vec) (lo i64) (i i64) (sz i64)) -> !f64-vec
@@ -114,8 +103,18 @@
         ((or (fx> qlo qhi) (fx<= sz 1)) v)
         ((fx<= sz 16) (sort-small v lo hi (fx+ lo 1)))
         ((fx> budget sz)
-         (let ((p (med3-val (f64-vec-ref v lo) (f64-vec-ref v (fx+ lo (fx/ sz 2))) (f64-vec-ref v (fx- hi 1)))))
-           (hoare v lo hi p lo (fx- hi 1) 0.0 nil qlo qhi rows (fx- budget sz))))
+         (let* ((pivot (med3-val (f64-vec-ref v lo) (f64-vec-ref v (fx+ lo (fx/ sz 2))) (f64-vec-ref v (fx- hi 1))))
+                ((v1 !f64-vec) (hoare-scan v lo (fx- hi 1) pivot))
+                (i (f64->int (f64-vec-ref v1 (fx- (f64-vec-len v1) 1))))
+                (s (cond ((fx>= i hi) (fx- hi 1))
+                     ((fx= i lo) (fx+ lo 1))
+                     ((and (not (f64> (f64-vec-ref v1 i) pivot)) (fx< (fx+ i 1) hi)) (fx+ i 1))
+                     (t i)))
+                (ql0 (fx/ (fx* s 256) rows)) (ql (if (fx< ql0 qhi) ql0 qhi))
+                (qr0 (fx+ ql0 1)) (qr (if (fx> qr0 qlo) qr0 qlo))
+                (nbud (fx- budget sz))
+                ((w !f64-vec) (if (fx<= qlo ql) (part-quantiles v1 lo s qlo ql rows nbud) v1)))
+           (if (fx<= qr qhi) (part-quantiles w s hi qr qhi rows nbud) w)))
         (t (sort-slice (f64-vec-make sz 0.0) v lo 0 sz)))))
 
   ;; Extracts the 255 exact quantile cuts into a compact L1-hot local vector (param 0 enables __pwf).
@@ -140,10 +139,30 @@
             (_b6 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b5 1))) (fx+ _b5 2) _b5)))
        (if (f64> _xv (f64-vec-ref ,cs _b6)) (fx+ _b6 1) _b6)))
 
-  ;; Encodes one contiguous feature column into feature-major bin IDs (param 0 enables __pwf).
+  ;; Encodes one contiguous feature column 2-wide (interleaves two independent 8-step binary searches for 2x ILP).
   (def- encode-col ((v !u8-vec) (col f64-vec) (cs f64-vec) (c127 f64) (i i64) (rows i64) (off i64)) -> !u8-vec
-    (if (fx= i rows) v
-      (encode-col (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref col i))) col cs c127 (fx+ i 1) rows off)))
+    (cond
+      ((fx<= (fx+ i 2) rows)
+       (let* ((x0 (f64-vec-ref col i)) (x1 (f64-vec-ref col (fx+ i 1)))
+              (a0 (if (f64> x0 c127) 128 0)) (b0 (if (f64> x1 c127) 128 0))
+              (a1 (if (f64> x0 (f64-vec-ref cs (fx+ a0 63))) (fx+ a0 64) a0))
+              (b1 (if (f64> x1 (f64-vec-ref cs (fx+ b0 63))) (fx+ b0 64) b0))
+              (a2 (if (f64> x0 (f64-vec-ref cs (fx+ a1 31))) (fx+ a1 32) a1))
+              (b2 (if (f64> x1 (f64-vec-ref cs (fx+ b1 31))) (fx+ b1 32) b1))
+              (a3 (if (f64> x0 (f64-vec-ref cs (fx+ a2 15))) (fx+ a2 16) a2))
+              (b3 (if (f64> x1 (f64-vec-ref cs (fx+ b2 15))) (fx+ b2 16) b2))
+              (a4 (if (f64> x0 (f64-vec-ref cs (fx+ a3 7))) (fx+ a3 8) a3))
+              (b4 (if (f64> x1 (f64-vec-ref cs (fx+ b3 7))) (fx+ b3 8) b3))
+              (a5 (if (f64> x0 (f64-vec-ref cs (fx+ a4 3))) (fx+ a4 4) a4))
+              (b5 (if (f64> x1 (f64-vec-ref cs (fx+ b4 3))) (fx+ b4 4) b4))
+              (a6 (if (f64> x0 (f64-vec-ref cs (fx+ a5 1))) (fx+ a5 2) a5))
+              (b6 (if (f64> x1 (f64-vec-ref cs (fx+ b5 1))) (fx+ b5 2) b5))
+              (r0 (if (f64> x0 (f64-vec-ref cs a6)) (fx+ a6 1) a6))
+              (r1 (if (f64> x1 (f64-vec-ref cs b6)) (fx+ b6 1) b6))
+              ((w0 !u8-vec) (u8-vec-set v (fx+ off i) r0)))
+         (encode-col (u8-vec-set w0 (fx+ off (fx+ i 1)) r1) col cs c127 (fx+ i 2) rows off)))
+      ((fx= i rows) v)
+      (t (encode-col (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref col i))) col cs c127 (fx+ i 1) rows off))))
 
   ;; Copies 4 features of one row from feature-major cols into contiguous row-major bytes.
   (defmacro tr-four (cols i rows j dst v)
@@ -177,11 +196,11 @@
                    (transpose-gen (u8-vec-make sz 0) cols rows dim 0 0 0))))
       (make-bins cuts cols rids)))
 
-  ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs.
+  ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs (reserves +1 tail slot for hoare-scan).
   (def- bin-columns ((x f64-vec) (rows i64) (dim i64) (j i64) (cuts !f64-vec) (ids !u8-vec)) -> Bins
     (if (fx= j dim) (finish-bins cuts ids rows dim)
       (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
-             (qs (part-quantiles (copy-f64 (f64-vec-make rows 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows)))
+             (qs (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows)))
              (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* j 255)))
              ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* j rows))))

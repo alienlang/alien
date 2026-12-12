@@ -72,10 +72,10 @@
   (def- lean-of ((sv l/SvdResult)) -> LeanSvd
     (lean (m/matrix-data (l/svdresult-u sv)) (l/svdresult-s sv) (m/matrix-data (l/svdresult-vt sv))))
 
-  ;; sqrt(1 + x*x) without overflow, skipping /1.0 and *1.0 when |x| <= 1.0.
+  ;; sqrt(1 + x*x) without overflow, avoiding 1/x division whenever |x| <= 1e150 (exact IEEE-754).
   (defmacro hypot1 (x)
     `(let ((b# (let ((t# ,x)) (if (f64< t# 0.0) (f64- 0.0 t#) t#))))
-       (if (f64> b# 1.0)
+       (if (f64> b# 1.0e150)
          (let ((r# (f64/ 1.0 b#))) (f64* b# (f64sqrt (f64+ 1.0 (f64* r# r#)))))
          (f64sqrt (f64+ 1.0 (f64* b# b#))))))
 
@@ -83,14 +83,16 @@
   (def- seed-eye-flat! ((vm !f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) vm (seed-eye-flat! (f64-vec-set vm (fx+ (fx* j n) j) 1.0) (fx+ j 1) n)))
 
-  ;; Computes initial column squared norms and roots of column-major wm (rows x n).
-  (def- seed-norms-flat! ((wm &f64-vec) (rows i64) (n i64) (j i64) (norms !f64-vec) (rn !f64-vec))
-      -> (pair f64-vec f64-vec)
-    (if (fx>= j n) (cons norms rn)
-      (let ((dj (col-norm2 wm (fx* j rows) rows)))
-        (seed-norms-flat! wm rows n (fx+ j 1) (f64-vec-set norms j dj) (f64-vec-set rn j (f64sqrt dj))))))
+  ;; Seeds squared column norms of flat column-major wm (rows x n).
+  (def- seed-norms-only! ((wm &f64-vec) (rows i64) (n i64) (j i64) (norms !f64-vec)) -> !f64-vec
+    (if (fx>= j n) norms
+      (seed-norms-only! wm rows n (fx+ j 1) (f64-vec-set norms j (col-norm2 wm (fx* j rows) rows)))))
 
-  ;; 2-way unrolled in-place Givens rotation on flat column-major wm with fused squared-norm accumulation.
+  ;; Converts converged squared norms into singular values s[j] = sqrt(norms[j]) once after Jacobi finishes.
+  (def- sqrt-norms! ((norms &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (sqrt-norms! norms (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64-vec-ref norms i))))))
+
+  ;; 2-way unrolled in-place Givens rotation on flat column-major wm with fused squared-norm accumulation (#505 BCE).
   (def- rot-pair-wm! ((wm !f64-vec) (op i64) (oq i64) (i i64) (len0 i64) (c f64) (s f64)
                       (np f64) (nq f64)) -> !f64-vec
     (cond
@@ -112,7 +114,7 @@
            (f64+ np (f64* na na)) (f64+ nq (f64* nb nb)))))
       (t (let ((tail (fx- (len wm) 2))) (f64-vec-set (f64-vec-set wm tail np) (fx+ tail 1) nq)))))
 
-  ;; 2-way unrolled small-angle (c == 1.0) shear rotation on wm with fused squared-norm accumulation.
+  ;; 2-way unrolled small-angle (c == 1.0) shear rotation on wm with fused squared-norm accumulation (#505 BCE).
   (def- rot-pair-wm-c1! ((wm !f64-vec) (op i64) (oq i64) (i i64) (len0 i64) (tv f64)
                          (np f64) (nq f64)) -> !f64-vec
     (cond
@@ -134,7 +136,7 @@
            (f64+ np (f64* na na)) (f64+ nq (f64* nb nb)))))
       (t (let ((tail (fx- (len wm) 2))) (f64-vec-set (f64-vec-set wm tail np) (fx+ tail 1) nq)))))
 
-  ;; 2-way unrolled in-place Givens column-pair rotation on flat column-major vm (0 allocs).
+  ;; 2-way unrolled in-place Givens column-pair rotation on flat column-major vm (0 allocs, #505 BCE).
   (def- rot-pair! ((m !f64-vec) (op i64) (oq i64) (i i64) (len0 i64) (c f64) (s f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 2) len0)
@@ -152,59 +154,270 @@
                       qq (f64+ (f64* a s) (f64* b c))) op oq (fx+ i 1) len0 c s)))
       (t m)))
 
-  ;; In-place small-angle (c == 1.0) shear rotation on flat column-major vm (0 allocs).
-  (def- rot-pair-c1! ((m !f64-vec) (op i64) (oq i64) (i i64) (len0 i64) (tv f64)) -> !f64-vec
-    (if (fx>= i len0) m
-      (let* ((pp (fx+ op i)) (qq (fx+ oq i))
-             (a (f64-vec-ref m pp)) (b (f64-vec-ref m qq)))
-        (rot-pair-c1! (f64-vec-set (f64-vec-set m pp (f64- a (f64* b tv))) qq (f64+ b (f64* a tv)))
-          op oq (fx+ i 1) len0 tv))))
+  ;; Scalar tail of same-vector column dot product wm[op+i..op+n) . wm[oq+i..oq+n).
+  (def- self-dot1 ((wm &f64-vec) (op i64) (oq i64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (self-dot1 wm op oq (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref wm (fx+ op i)) (f64-vec-ref wm (fx+ oq i)))))))
 
-  ;; Zero-allocation 6-int-arg cyclic one-sided Jacobi SVD (0 TLS spills, 0 heap allocs per rotation).
-  ;; Packs dims = rows | (n << 28) (supports rows up to 2^28-1); state = q | (p << 12) | (sw << 24) | (rot << 36).
-  (def- jacobi-flat ((wm !f64-vec) (vm !f64-vec) (norms !f64-vec) (rn !f64-vec)
-                     (dims i64) (st i64)) -> (tuple f64-vec f64-vec f64-vec)
-    (let* ((rows (fxand dims 268435455)) (n (fxshr dims 28))
-           (q (fxand st 4095)) (p (fxand (fxshr st 12) 4095))
-           (sw (fxand (fxshr st 24) 4095)) (rot (fxshr st 36)))
+  ;; 8-way unrolled 4-accumulator same-vector column dot product (6 int args -> 0 spills, #505 BCE on both op+i & oq+i).
+  (def- self-dot8 ((wm &f64-vec) (op i64) (oq i64) (i i64) (lim8 i64) (n i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= i lim8)
+      (let ((sum (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+        (if (fx>= i n) sum (self-dot1 wm op oq i n sum)))
+      (let* ((p0 (fx+ op i)) (q0 (fx+ oq i))
+             (a0 (f64+ s0 (f64* (f64-vec-ref wm p0) (f64-vec-ref wm q0))))
+             (a1 (f64+ s1 (f64* (f64-vec-ref wm (fx+ p0 1)) (f64-vec-ref wm (fx+ q0 1)))))
+             (a2 (f64+ s2 (f64* (f64-vec-ref wm (fx+ p0 2)) (f64-vec-ref wm (fx+ q0 2)))))
+             (a3 (f64+ s3 (f64* (f64-vec-ref wm (fx+ p0 3)) (f64-vec-ref wm (fx+ q0 3))))))
+        (self-dot8 wm op oq (fx+ i 8) lim8 n
+          (f64+ a0 (f64* (f64-vec-ref wm (fx+ p0 4)) (f64-vec-ref wm (fx+ q0 4))))
+          (f64+ a1 (f64* (f64-vec-ref wm (fx+ p0 5)) (f64-vec-ref wm (fx+ q0 5))))
+          (f64+ a2 (f64* (f64-vec-ref wm (fx+ p0 6)) (f64-vec-ref wm (fx+ q0 6))))
+          (f64+ a3 (f64* (f64-vec-ref wm (fx+ p0 7)) (f64-vec-ref wm (fx+ q0 7))))))))
+
+  ;; 2-way unrolled small-angle (c == 1.0) shear rotation on flat column-major vm (0 allocs, #505 BCE).
+  (def- rot-pair-c1! ((m !f64-vec) (op i64) (oq i64) (i i64) (len0 i64) (tv f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) len0)
+       (let* ((pp0 (fx+ op i)) (qq0 (fx+ oq i)) (pp1 (fx+ pp0 1)) (qq1 (fx+ qq0 1))
+              (a0 (f64-vec-ref m pp0)) (b0 (f64-vec-ref m qq0))
+              (a1 (f64-vec-ref m pp1)) (b1 (f64-vec-ref m qq1))
+              ((m1 !f64-vec) (f64-vec-set (f64-vec-set m pp0 (f64- a0 (f64* b0 tv))) qq0 (f64+ b0 (f64* a0 tv)))))
+         (rot-pair-c1! (f64-vec-set (f64-vec-set m1 pp1 (f64- a1 (f64* b1 tv))) qq1 (f64+ b1 (f64* a1 tv)))
+           op oq (fx+ i 2) len0 tv)))
+      ((fx< i len0)
+       (let* ((pp (fx+ op i)) (qq (fx+ oq i))
+              (a (f64-vec-ref m pp)) (b (f64-vec-ref m qq)))
+         (rot-pair-c1! (f64-vec-set (f64-vec-set m pp (f64- a (f64* b tv))) qq (f64+ b (f64* a tv)))
+           op oq (fx+ i 1) len0 tv)))
+      (t m)))
+
+  ;; Packs row-major square a (n x n) + identity V (n x n) into interleaved column-major wv (col j at 2*n*j: W then V).
+  (def- pack-sq-row! ((a f64-vec) (r i64) (n i64) (c i64) (roff i64) (wv !f64-vec)) -> !f64-vec
+    (if (fx>= c n) wv
+      (pack-sq-row! a r n (fx+ c 1) roff (f64-vec-set wv (fx+ (fx* c (fxshl n 1)) r) (f64-vec-ref a (fx+ roff c))))))
+
+  ;; Seeds interleaved wv: W columns from row-major a and identity V columns in the second half of each 2n-slot column.
+  (def- pack-sq! ((a f64-vec) (r i64) (n i64) (wv !f64-vec)) -> !f64-vec
+    (if (fx>= r n) wv
+      (let* (((w1 !f64-vec) (pack-sq-row! a r n 0 (fx* r n) wv))
+             (vdiag (fx+ (fx+ (fx* r (fxshl n 1)) n) r)))
+        (pack-sq! a (fx+ r 1) n (f64-vec-set w1 vdiag 1.0)))))
+
+  ;; Seeds initial squared norms for interleaved square wv (stride 2*n between columns).
+  (def- seed-norms-sq! ((wv &f64-vec) (n i64) (j i64) (norms !f64-vec)) -> !f64-vec
+    (if (fx>= j n) norms
+      (seed-norms-sq! wv n (fx+ j 1) (f64-vec-set norms j (col-norm2 wv (fx* j (fxshl n 1)) n)))))
+
+  ;; Fused 2-way Givens rotation updating BOTH W (at op+i/oq+i) and V (at op+n+i/oq+n+i) in one !f64-vec wv
+  ;; (5 GPR args, 0 allocs, 1 BCE preheader, 1 loop instead of 2).
+  (def- rot-pair-wv! ((wv !f64-vec) (op i64) (oq i64) (i i64) (n i64)
+                      (c f64) (s f64) (np f64) (nq f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((pp0 (fx+ op i)) (qq0 (fx+ oq i)) (pp1 (fx+ pp0 1)) (qq1 (fx+ qq0 1))
+              (a0 (f64-vec-ref wv pp0)) (b0 (f64-vec-ref wv qq0))
+              (a1 (f64-vec-ref wv pp1)) (b1 (f64-vec-ref wv qq1))
+              (na0 (f64- (f64* a0 c) (f64* b0 s))) (nb0 (f64+ (f64* a0 s) (f64* b0 c)))
+              (na1 (f64- (f64* a1 c) (f64* b1 s))) (nb1 (f64+ (f64* a1 s) (f64* b1 c)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set wv pp0 na0) qq0 nb0))
+              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 pp1 na1) qq1 nb1))
+              (vp0 (fx+ pp0 n)) (vq0 (fx+ qq0 n)) (vp1 (fx+ vp0 1)) (vq1 (fx+ vq0 1))
+              (va0 (f64-vec-ref w2 vp0)) (vb0 (f64-vec-ref w2 vq0))
+              (va1 (f64-vec-ref w2 vp1)) (vb1 (f64-vec-ref w2 vq1))
+              ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 vp0 (f64- (f64* va0 c) (f64* vb0 s)))
+                               vq0 (f64+ (f64* va0 s) (f64* vb0 c)))))
+         (rot-pair-wv! (f64-vec-set (f64-vec-set w3 vp1 (f64- (f64* va1 c) (f64* vb1 s)))
+                         vq1 (f64+ (f64* va1 s) (f64* vb1 c))) op oq (fx+ i 2) n c s
+           (f64+ np (f64+ (f64* na0 na0) (f64* na1 na1)))
+           (f64+ nq (f64+ (f64* nb0 nb0) (f64* nb1 nb1))))))
+      ((fx< i n)
+       (let* ((pp (fx+ op i)) (qq (fx+ oq i))
+              (a (f64-vec-ref wv pp)) (b (f64-vec-ref wv qq))
+              (na (f64- (f64* a c) (f64* b s))) (nb (f64+ (f64* a s) (f64* b c)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set wv pp na) qq nb))
+              (vp (fx+ pp n)) (vq (fx+ qq n))
+              (va (f64-vec-ref w1 vp)) (vb (f64-vec-ref w1 vq)))
+         (rot-pair-wv! (f64-vec-set (f64-vec-set w1 vp (f64- (f64* va c) (f64* vb s)))
+                         vq (f64+ (f64* va s) (f64* vb c))) op oq (fx+ i 1) n c s
+           (f64+ np (f64* na na)) (f64+ nq (f64* nb nb)))))
+      (t (let ((tail (fx- (len wv) 2))) (f64-vec-set (f64-vec-set wv tail np) (fx+ tail 1) nq)))))
+
+  ;; Fused 2-way small-angle (c == 1.0) shear rotation updating BOTH W and V in one !f64-vec wv (0 allocs).
+  (def- rot-pair-wv-c1! ((wv !f64-vec) (op i64) (oq i64) (i i64) (n i64)
+                         (tv f64) (np f64) (nq f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((pp0 (fx+ op i)) (qq0 (fx+ oq i)) (pp1 (fx+ pp0 1)) (qq1 (fx+ qq0 1))
+              (a0 (f64-vec-ref wv pp0)) (b0 (f64-vec-ref wv qq0))
+              (a1 (f64-vec-ref wv pp1)) (b1 (f64-vec-ref wv qq1))
+              (na0 (f64- a0 (f64* b0 tv))) (nb0 (f64+ b0 (f64* a0 tv)))
+              (na1 (f64- a1 (f64* b1 tv))) (nb1 (f64+ b1 (f64* a1 tv)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set wv pp0 na0) qq0 nb0))
+              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 pp1 na1) qq1 nb1))
+              (vp0 (fx+ pp0 n)) (vq0 (fx+ qq0 n)) (vp1 (fx+ vp0 1)) (vq1 (fx+ vq0 1))
+              (va0 (f64-vec-ref w2 vp0)) (vb0 (f64-vec-ref w2 vq0))
+              (va1 (f64-vec-ref w2 vp1)) (vb1 (f64-vec-ref w2 vq1))
+              ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 vp0 (f64- va0 (f64* vb0 tv)))
+                               vq0 (f64+ vb0 (f64* va0 tv)))))
+         (rot-pair-wv-c1! (f64-vec-set (f64-vec-set w3 vp1 (f64- va1 (f64* vb1 tv)))
+                            vq1 (f64+ vb1 (f64* va1 tv))) op oq (fx+ i 2) n tv
+           (f64+ np (f64+ (f64* na0 na0) (f64* na1 na1)))
+           (f64+ nq (f64+ (f64* nb0 nb0) (f64* nb1 nb1))))))
+      ((fx< i n)
+       (let* ((pp (fx+ op i)) (qq (fx+ oq i))
+              (a (f64-vec-ref wv pp)) (b (f64-vec-ref wv qq))
+              (na (f64- a (f64* b tv))) (nb (f64+ b (f64* a tv)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set wv pp na) qq nb))
+              (vp (fx+ pp n)) (vq (fx+ qq n))
+              (va (f64-vec-ref w1 vp)) (vb (f64-vec-ref w1 vq)))
+         (rot-pair-wv-c1! (f64-vec-set (f64-vec-set w1 vp (f64- va (f64* vb tv)))
+                            vq (f64+ vb (f64* va tv))) op oq (fx+ i 1) n tv
+           (f64+ np (f64* na na)) (f64+ nq (f64* nb nb)))))
+      (t (let ((tail (fx- (len wv) 2))) (f64-vec-set (f64-vec-set wv tail np) (fx+ tail 1) nq)))))
+
+  ;; Specialized zero-allocation square (n x n) Jacobi SVD over single interleaved wv (5 int args, 1 loop/rotation).
+  ;; Packs dims = n | (p << 16) | (sw << 28) | (rot << 40).
+  (def- jacobi-sq ((wv !f64-vec) (norms !f64-vec) (dims i64) (q i64) (oq i64)
+                   (app f64)) -> (pair f64-vec f64-vec)
+    (let* ((n (fxand dims 65535)) (n2 (fxshl n 1)) (p (fxand (fxshr dims 16) 4095)))
       (if (fx>= q n)
-        (let ((p1 (fx+ p 1)))
+        (let* ((p1 (fx+ p 1)) (sw (fxand (fxshr dims 28) 4095)) (rot (fxshr dims 40))
+               ((nm1 !f64-vec) (f64-vec-set norms p app)))
           (cond
             ((fx< p1 (fx- n 1))
-             (jacobi-flat wm vm norms rn dims
-               (fx+ (fx+ p1 1) (fx+ (fxshl p1 12) (fx+ (fxshl sw 24) (fxshl rot 36))))))
-            ((or (fx= rot 0) (fx>= (fx+ sw 1) 60)) (vec wm vm rn))
-            (t (jacobi-flat wm vm norms rn dims (fx+ 1 (fxshl (fx+ sw 1) 24))))))
-        (let ((rpp (f64-vec-ref rn p)) (rqq (f64-vec-ref rn q)))
-          (if (or (f64= rpp 0.0) (f64= rqq 0.0))
-            (jacobi-flat wm vm norms rn dims (fx+ st 1))
-            (let* ((op (fx* p rows)) (oq (fx* q rows))
-                   (apq (ext-dot wm wm op oq rows)) (thresh (f64* 1.0e-15 (f64* rpp rqq))))
-              (if (or (f64= apq 0.0) (not (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq) thresh)))
-                (jacobi-flat wm vm norms rn dims (fx+ st 1))
-                (let* ((app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
-                       (tau (f64/ (f64- aqq app) (f64* 2.0 apq))) (r (hypot1 tau))
-                       (tv (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-                       (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tv tv)))))
+             (let ((app1 (f64-vec-ref nm1 p1)) (q1 (fx+ p1 1)))
+               (jacobi-sq wv nm1
+                 (fx+ n (fx+ (fxshl p1 16) (fx+ (fxshl sw 28) (fxshl rot 40))))
+                 q1 (fx* q1 n2) app1)))
+            ((or (fx= rot 0) (fx>= (fx+ sw 1) 60)) (cons wv nm1))
+            (t (let ((app0 (f64-vec-ref nm1 0)))
+                 (jacobi-sq wv nm1 (fx+ n (fxshl (fx+ sw 1) 28)) 1 n2 app0)))))
+        (let ((aqq (f64-vec-ref norms q)))
+          (if (or (f64= app 0.0) (f64= aqq 0.0))
+            (jacobi-sq wv norms dims (fx+ q 1) (fx+ oq n2) app)
+            (let* ((op (fx* p n2))
+                   (apq (self-dot8 wv op oq 0 (fxand n -8) n 0.0 0.0 0.0 0.0))
+                   (sig (if (and (f64> app 1.0e-150) (f64< app 1.0e150) (f64> aqq 1.0e-150) (f64< aqq 1.0e150))
+                          (f64> (f64* apq apq) (f64* 1.0e-30 (f64* app aqq)))
+                          (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq)
+                                (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))
+              (if (or (f64= apq 0.0) (not sig))
+                (jacobi-sq wv norms dims (fx+ q 1) (fx+ oq n2) app)
+                (let* ((diff (f64- aqq app))
+                       (adiff (if (f64< diff 0.0) (f64- 0.0 diff) diff))
+                       (aapq (if (f64< apq 0.0) (f64- 0.0 apq) apq))
+                       (tail (fx- (len wv) 2))
+                       (ndims (fxor dims (fxshl 1 40))))
+                  (if (f64> adiff (f64* 3.0e8 aapq))
+                    (let* ((tv (f64/ apq diff))
+                           ((wv1 !f64-vec) (rot-pair-wv-c1! wv op oq 0 n tv 0.0 0.0))
+                           (napp (f64-vec-ref wv1 tail)) (naqq (f64-vec-ref wv1 (fx+ tail 1))))
+                      (jacobi-sq wv1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq n2) napp))
+                    (let* ((tau (f64/ diff (f64* 2.0 apq)))
+                           (r (f64sqrt (f64+ 1.0 (f64* tau tau))))
+                           (tv (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                           (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tv tv))))))
+                      (if (f64= c 1.0)
+                        (let* (((wv1 !f64-vec) (rot-pair-wv-c1! wv op oq 0 n tv 0.0 0.0))
+                               (napp (f64-vec-ref wv1 tail)) (naqq (f64-vec-ref wv1 (fx+ tail 1))))
+                          (jacobi-sq wv1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq n2) napp))
+                        (let* ((s (f64* c tv))
+                               ((wv1 !f64-vec) (rot-pair-wv! wv op oq 0 n c s 0.0 0.0))
+                               (napp (f64-vec-ref wv1 tail)) (naqq (f64-vec-ref wv1 (fx+ tail 1))))
+                          (jacobi-sq wv1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq n2) napp)))))))))))))
+
+  ;; Assembles row-major U (n x n) from converged interleaved square wv using sorted permutation perm.
+  (def- build-cols-u-sq! ((wv f64-vec) (s f64-vec) (perm i64-vec) (n i64) (stol f64) (j i64) (u !f64-vec)) -> f64-vec
+    (if (fx>= j n) u
+      (let ((sj (f64-vec-ref s j)))
+        (if (f64> sj stol)
+          (build-cols-u-sq! wv s perm n stol (fx+ j 1)
+                            (emit-u-col! wv (fx* (i64-vec-ref perm j) (fxshl n 1)) (f64/ 1.0 sj) j n 0 n u))
+          (build-cols-u-sq! wv s perm n stol (fx+ j 1) u)))))
+
+  ;; Assembles row-major V^T (n x n) from converged interleaved square wv (V columns at 2*n*col + n).
+  (def- build-cols-vt-sq! ((wv f64-vec) (perm i64-vec) (n i64) (j i64) (vt !f64-vec)) -> f64-vec
+    (if (fx>= j n) vt
+      (build-cols-vt-sq! wv perm n (fx+ j 1)
+                         (copy-row-into! wv (fx+ (fx* (i64-vec-ref perm j) (fxshl n 1)) n) (fx* j n) 0 n vt))))
+
+  ;; Zero-allocation interleaved square (n x n) one-sided Jacobi SVD.
+  (def- lean-sq-flat ((a f64-vec) (n i64)) -> LeanSvd
+    (let* (((wv0 !f64-vec) (pack-sq! a 0 n (f64-vec-make (fx+ (fx* (fxshl n 1) n) 2) 0.0)))
+           ((nm0 !f64-vec) (seed-norms-sq! wv0 n 0 (f64-vec-make n 0.0)))
+           (app0 (f64-vec-ref nm0 0))
+           (conv (if (fx<= n 1) (cons wv0 nm0) (jacobi-sq wv0 nm0 n 1 (fxshl n 1) app0)))
+           (wv (car conv))
+           ((s0 !f64-vec) (sqrt-norms! (cdr conv) 0 n (f64-vec-make n 0.0)))
+           (sp (sort-perm! s0 (init-perm! (i64-vec-make n 0) 0 n) 0 n))
+           (s (car sp)) (perm (cdr sp))
+           (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
+           (u (build-cols-u-sq! wv s perm n stol 0 (f64-vec-make (fx* n n) 0.0)))
+           (vt (build-cols-vt-sq! wv perm n 0 (f64-vec-make (fx* n n) 0.0))))
+      (lean u s vt)))
+
+  ;; Inner q-loop for fixed column p: keeps op, app (XMM), and additive oq in registers, skips rn/sqrt on every rotation.
+  ;; Packs dims = rows | (n << 28) | (p << 40) | (sw << 52) | (rot << 59) (supports rows up to 2^28-1).
+  (def- jacobi-q ((wm !f64-vec) (vm !f64-vec) (norms !f64-vec) (dims i64) (q i64) (oq i64)
+                  (app f64)) -> (tuple f64-vec f64-vec f64-vec)
+    (let* ((rows (fxand dims 268435455)) (n (fxand (fxshr dims 28) 4095))
+           (p (fxand (fxshr dims 40) 4095)))
+      (if (fx>= q n)
+        (let* ((p1 (fx+ p 1))
+               (sw (fxand (fxshr dims 52) 127))
+               (rot (fxshr dims 59))
+               ((nm1 !f64-vec) (f64-vec-set norms p app)))
+          (cond
+            ((fx< p1 (fx- n 1))
+             (let ((app1 (f64-vec-ref nm1 p1)) (q1 (fx+ p1 1)))
+               (jacobi-q wm vm nm1
+                 (fxor rows (fxor (fxshl n 28) (fxor (fxshl p1 40) (fxor (fxshl sw 52) (fxshl rot 59)))))
+                 q1 (fx* q1 rows) app1)))
+            ((or (fx= rot 0) (fx>= (fx+ sw 1) 60)) (vec wm vm nm1))
+            (t (let ((app0 (f64-vec-ref nm1 0)))
+                 (jacobi-q wm vm nm1
+                   (fxor rows (fxor (fxshl n 28) (fxshl (fx+ sw 1) 52)))
+                   1 rows app0)))))
+        (let ((aqq (f64-vec-ref norms q)))
+          (if (or (f64= app 0.0) (f64= aqq 0.0))
+            (jacobi-q wm vm norms dims (fx+ q 1) (fx+ oq rows) app)
+            (let* ((op (fx* p rows))
+                   (apq (self-dot8 wm op oq 0 (fxand rows -8) rows 0.0 0.0 0.0 0.0))
+                   (sig (if (and (f64> app 1.0e-150) (f64< app 1.0e150) (f64> aqq 1.0e-150) (f64< aqq 1.0e150))
+                          (f64> (f64* apq apq) (f64* 1.0e-30 (f64* app aqq)))
+                          (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq)
+                                (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))
+              (if (or (f64= apq 0.0) (not sig))
+                (jacobi-q wm vm norms dims (fx+ q 1) (fx+ oq rows) app)
+                (let* ((diff (f64- aqq app))
+                       (adiff (if (f64< diff 0.0) (f64- 0.0 diff) diff))
+                       (aapq (if (f64< apq 0.0) (f64- 0.0 apq) apq))
                        (vp (fx* p n)) (vq (fx* q n))
                        (tail (fx- (len wm) 2))
-                       (nst (fx+ (fx+ (fx+ q 1) (fx+ (fxshl p 12) (fxshl sw 24))) (fxshl 1 36))))
-                  (if (f64= c 1.0)
-                    (let* (((wm1 !f64-vec) (rot-pair-wm-c1! wm op oq 0 rows tv 0.0 0.0))
+                       (ndims (fxor dims (fxshl 1 59))))
+                  (if (f64> adiff (f64* 3.0e8 aapq))
+                    ;; Exact 0-ULP small-angle regime: |tau| > 1.5e8 -> 1 + tau^2 == tau^2 -> tv = apq / diff, c == 1.0 (1 divsd!).
+                    (let* ((tv (f64/ apq diff))
+                           ((wm1 !f64-vec) (rot-pair-wm-c1! wm op oq 0 rows tv 0.0 0.0))
                            ((vm1 !f64-vec) (rot-pair-c1! vm vp vq 0 n tv))
                            (napp (f64-vec-ref wm1 tail)) (naqq (f64-vec-ref wm1 (fx+ tail 1))))
-                      (jacobi-flat wm1 vm1
-                        (f64-vec-set (f64-vec-set norms p napp) q naqq)
-                        (f64-vec-set (f64-vec-set rn p (f64sqrt napp)) q (f64sqrt naqq))
-                        dims nst))
-                    (let* ((s (f64* c tv))
-                           ((wm1 !f64-vec) (rot-pair-wm! wm op oq 0 rows c s 0.0 0.0))
-                           ((vm1 !f64-vec) (rot-pair! vm vp vq 0 n c s))
-                           (napp (f64-vec-ref wm1 tail)) (naqq (f64-vec-ref wm1 (fx+ tail 1))))
-                      (jacobi-flat wm1 vm1
-                        (f64-vec-set (f64-vec-set norms p napp) q naqq)
-                        (f64-vec-set (f64-vec-set rn p (f64sqrt napp)) q (f64sqrt naqq))
-                        dims nst)))))))))))
+                      (jacobi-q wm1 vm1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq rows) napp))
+                    (let* ((tau (f64/ diff (f64* 2.0 apq)))
+                           (r (f64sqrt (f64+ 1.0 (f64* tau tau))))
+                           (tv (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                           (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tv tv))))))
+                      (if (f64= c 1.0)
+                        (let* (((wm1 !f64-vec) (rot-pair-wm-c1! wm op oq 0 rows tv 0.0 0.0))
+                               ((vm1 !f64-vec) (rot-pair-c1! vm vp vq 0 n tv))
+                               (napp (f64-vec-ref wm1 tail)) (naqq (f64-vec-ref wm1 (fx+ tail 1))))
+                          (jacobi-q wm1 vm1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq rows) napp))
+                        (let* ((s (f64* c tv))
+                               ((wm1 !f64-vec) (rot-pair-wm! wm op oq 0 rows c s 0.0 0.0))
+                               ((vm1 !f64-vec) (rot-pair! vm vp vq 0 n c s))
+                               (napp (f64-vec-ref wm1 tail)) (naqq (f64-vec-ref wm1 (fx+ tail 1))))
+                          (jacobi-q wm1 vm1 (f64-vec-set norms q naqq) ndims (fx+ q 1) (fx+ oq rows) napp)))))))))))))
 
   ;; Seeds identity permutation [0, 1, ..., n-1] for zero-copy descending singular value selection sort.
   (def- init-perm! ((perm !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -300,20 +513,21 @@
     (if (fx>= i n) acc
       (ext-dot1 a b oa ob (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ oa i)) (f64-vec-ref b (fx+ ob i)))))))
 
-  ;; 4-way unrolled cross-vector dot loop (6 int + 1 f64 -> 0 TLS spills, tree reduction).
-  (def- ext-dot4 ((a &f64-vec) (b &f64-vec) (oa i64) (ob i64) (i i64) (lim i64) (s f64)) -> f64
-    (if (fx>= i lim) s
-      (let* ((ia (fx+ oa i)) (ib (fx+ ob i))
-             (t0 (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))
-             (t1 (f64* (f64-vec-ref a (fx+ ia 1)) (f64-vec-ref b (fx+ ib 1))))
-             (t2 (f64* (f64-vec-ref a (fx+ ia 2)) (f64-vec-ref b (fx+ ib 2))))
-             (t3 (f64* (f64-vec-ref a (fx+ ia 3)) (f64-vec-ref b (fx+ ib 3)))))
-        (ext-dot4 a b oa ob (fx+ i 4) lim (f64+ s (f64+ (f64+ t0 t1) (f64+ t2 t3)))))))
+  ;; 4-way unrolled 4-accumulator cross-vector dot loop (6 int + 4 f64 -> 0 TLS spills, breaks addsd chain).
+  (def- ext-dot4 ((a &f64-vec) (b &f64-vec) (oa i64) (ob i64) (i i64) (lim i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= i lim) (f64+ (f64+ s0 s1) (f64+ s2 s3))
+      (let ((ia (fx+ oa i)) (ib (fx+ ob i)))
+        (ext-dot4 a b oa ob (fx+ i 4) lim
+          (f64+ s0 (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))
+          (f64+ s1 (f64* (f64-vec-ref a (fx+ ia 1)) (f64-vec-ref b (fx+ ib 1))))
+          (f64+ s2 (f64* (f64-vec-ref a (fx+ ia 2)) (f64-vec-ref b (fx+ ib 2))))
+          (f64+ s3 (f64* (f64-vec-ref a (fx+ ia 3)) (f64-vec-ref b (fx+ ib 3))))))))
 
   ;; Contiguous cross-vector dot product a[oa..oa+n) . b[ob..ob+n).
   (def- ext-dot ((a &f64-vec) (b &f64-vec) (oa i64) (ob i64) (n i64)) -> f64
     (let ((lim (fxand n -4)))
-      (ext-dot1 a b oa ob lim n (ext-dot4 a b oa ob 0 lim 0.0))))
+      (ext-dot1 a b oa ob lim n (ext-dot4 a b oa ob 0 lim 0.0 0.0 0.0 0.0))))
 
   ;; Unpacks column-major uc (rows x cols, column j at j*rows) into row-major u (rows x stride, leading cols filled).
   (def- unpack-col-row! ((uc f64-vec) (rows i64) (cols i64) (stride i64) (r i64) (c i64) (roff i64) (u !f64-vec)) -> !f64-vec
@@ -326,22 +540,24 @@
     (if (fx>= r rows) u (unpack-cols! uc rows cols stride (fx+ r 1) (unpack-col-row! uc rows cols stride r 0 (fx* r stride) u))))
 
   ;; Zero-allocation scale-invariant one-sided Jacobi SVD of a validated m x n matrix (m >= n >= 1).
-  ;; Reserves 2 trailing scratch lanes in wm for fused post-rotation norm return.
+  ;; Dispatches square matrices to lean-sq-flat (interleaved single-buffer W+V, 1 fused loop per rotation).
   (def- lean-tall-flat ((a f64-vec) (rows i64) (n i64)) -> LeanSvd
-    (let* (((wm0 !f64-vec) (pack-cols! a 0 rows n (f64-vec-make (fx+ (fx* rows n) 2) 0.0)))
+    (if (and (fx= rows n) (fx> n 1))
+      (lean-sq-flat a n)
+      (let* (((wm0 !f64-vec) (pack-cols! a 0 rows n (f64-vec-make (fx+ (fx* rows n) 2) 0.0)))
            ((vm0 !f64-vec) (seed-eye-flat! (f64-vec-make (fx* n n) 0.0) 0 n))
-           (nr0 (seed-norms-flat! wm0 rows n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
-           ((nm0 !f64-vec) (f64-vec-scale (car nr0) 1.0))
-           ((rn0 !f64-vec) (f64-vec-scale (cdr nr0) 1.0))
-           (conv (if (fx<= n 1) (vec wm0 vm0 rn0)
-                   (jacobi-flat wm0 vm0 nm0 rn0 (fxor rows (fxshl n 28)) 1)))
+           ((nm0 !f64-vec) (seed-norms-only! wm0 rows n 0 (f64-vec-make n 0.0)))
+           (app0 (f64-vec-ref nm0 0))
+           (conv (if (fx<= n 1) (vec wm0 vm0 nm0)
+                   (jacobi-q wm0 vm0 nm0 (fxor rows (fxshl n 28)) 1 rows app0)))
            (wm (at conv 0)) (vm (at conv 1))
-           (sp (sort-perm! (f64-vec-scale (at conv 2) 1.0) (init-perm! (i64-vec-make n 0) 0 n) 0 n))
+           ((s0 !f64-vec) (sqrt-norms! (at conv 2) 0 n (f64-vec-make n 0.0)))
+           (sp (sort-perm! s0 (init-perm! (i64-vec-make n 0) 0 n) 0 n))
            (s (car sp)) (perm (cdr sp))
            (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
-           (u (build-cols-u! wm s perm rows n stol 0 (f64-vec-make (fx* rows n) 0.0)))
-           (vt (build-cols-vt! vm perm n 0 (f64-vec-make (fx* n n) 0.0))))
-      (lean u s vt)))
+             (u (build-cols-u! wm s perm rows n stol 0 (f64-vec-make (fx* rows n) 0.0)))
+             (vt (build-cols-vt! vm perm n 0 (f64-vec-make (fx* n n) 0.0))))
+        (lean u s vt))))
 
   ;; Copies src[0..n) into dst[doff..doff+n) in a step-1 unit-stride loop (#505 BCE).
   (def- copy-from0! ((src &f64-vec) (doff i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
