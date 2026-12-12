@@ -685,7 +685,8 @@
     (cond
       ((and (fixnump u) (fx< u 128)) (strbuf-push-byte! sb u))
       ((fixnump u) (varint-push (strbuf-push-byte! sb (fxor 128 (fxand u 127))) (fxshr u 7)))
-      (t (varint-push (strbuf-push-byte! sb (+ 128 (mod u 128))) (/ u 128)))))
+      (t (let ((lo (+ 128 (mod u 128))))
+           (varint-push (strbuf-push-byte! sb (if (fixnump lo) lo 128)) (/ u 128))))))
 
   ;; The varint at byte p of s as (values u next-p); next-p is -1 when it is truncated, longer than 10 bytes,
   ;; not minimal or at least 2^64.
