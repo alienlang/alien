@@ -1170,7 +1170,7 @@
                  (or (and (fx= (car i5) 28) (fx= (nth 1 i5) r) (fx= (nth 2 i5) r))
                      (and (fx= (car i5) 10) (fx= (nth 1 i5) r) (fx= (nth 2 i5) 0)))
                  (fx= (car i6) 1) (fx= (nth 1 i6) r) (not (fx= (nth 2 i6) r))
-                 (pairp i7) (or (fx= (car i7) 5) (fx= (car i7) 6) (fx= (car i7) 76))
+                 (pairp i7) (fx= (car i7) 76)
                  (or (equal (nth 1 i7) "e") (equal (nth 1 i7) "ne") (equal (nth 1 i7) "z") (equal (nth 1 i7) "nz"))
                  (xa-fs-x64-flags-dead-p (xa-fs-x64-next-real (cdr tail7))))))
      (xa-fs-x64-peep-mul10 (cdr (cdr (cdr xs))) acc))
@@ -2394,7 +2394,8 @@
            (op (str (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
            (args (xa-air-inst-args ins))
-           (k (if (and (equal op "l.add") (pairp dsts) (pairp args) (pairp (cdr args))
+           (k (if (and (equal op "l.add") (pairp dsts) (equal (str (xa-air-v-dst-type (car dsts))) "i64")
+                       (pairp args) (pairp (cdr args))
                        (equal (nth 1 args) '(imm-i 0)) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i))
                 (xa-air-v-op-arg1 (nth 0 args)) nil))
            (m1 (if (and (not (null k)) (numberp k) (not (f64p k)) (not (xa-air-opt-kb-imm32-p k)))
@@ -2412,19 +2413,21 @@
         (xa-fs-hl-pick-best (cdr ks) cnt-m taken best-k best-w)))))
 
 ;; Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
-(def- xa-fs-hl-pick-n (ks cnt-m pre-m valtbl rem id km ins-acc)
+;; Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+(def- xa-fs-hl-pick-n (ks cnt-m pre-m valtbl rem id km pkm ins-acc)
   (if (fx<= rem 0)
-    (list km (reverse ins-acc) id)
+    (list km pkm (reverse ins-acc) id)
     (let ((bk (xa-fs-hl-pick-best ks cnt-m km nil 0)))
       (cond
-        ((null bk) (list km (reverse ins-acc) id))
+        ((null bk) (list km pkm (reverse ins-acc) id))
         ((has pre-m bk)
-         (xa-fs-hl-pick-n ks cnt-m pre-m valtbl (fx- rem 1) id (put km bk (get pre-m bk)) ins-acc))
+         (xa-fs-hl-pick-n ks cnt-m pre-m valtbl (fx- rem 1) id (put km bk (get pre-m bk)) pkm ins-acc))
         (t
          (let* ((fr (xa-air-opt-fresh-var "_fshk_" id valtbl))
                 (vn (car fr))
                 (mi (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (list 'imm-i bk) (list 'imm-i 0)) nil nil nil)))
-           (xa-fs-hl-pick-n ks cnt-m pre-m valtbl (fx- rem 1) (cdr fr) (put km bk vn) (cons mi ins-acc))))))))
+           (xa-fs-hl-pick-n ks cnt-m pre-m valtbl (fx- rem 1) (cdr fr)
+             (put km bk vn) (put pkm bk vn) (cons mi ins-acc))))))))
 
 ;; Rewrite hoisted immediate operands in `insts[i..n)` to `(var vn)` according to `km`; returns new vec or `nil`.
 (def- xa-fs-hl-rw-insts (insts i n is-x64 km acc chg)
@@ -2475,30 +2478,34 @@
       (if (or (null pre) (and (numberp pre) (has hm pre)) (not (xa-air-opt-lh-loop-safe-p bids bm)))
         (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm entry-ins id is-x64 chg)
         (let* ((cr (xa-fs-hl-count-blks bids bm is-x64 (map) nil))
-               (e0 (get bm 0))
-               (pm0 (xa-fs-hl-pre-defs e0 0 (vec-len e0) (map)))
-               (pre-m (if (and (numberp pre) (not (fx= pre 0)))
-                        (let ((pv0 (get bm pre))) (xa-fs-hl-pre-defs pv0 0 (vec-len pv0) pm0))
-                        pm0))
-               (pr (xa-fs-hl-pick-n (cdr cr) (car cr) pre-m valtbl 4 id (map) nil))
+               (pre-m (if (eq pre 'entry)
+                        (map)
+                        (let* ((e0 (get bm 0))
+                               (pm0 (xa-fs-hl-pre-defs e0 0 (vec-len e0) (map))))
+                          (if (and (numberp pre) (not (fx= pre 0)))
+                            (let ((pv0 (get bm pre))) (xa-fs-hl-pre-defs pv0 0 (vec-len pv0) pm0))
+                            pm0))))
+               (pr (xa-fs-hl-pick-n (cdr cr) (car cr) pre-m valtbl 4 id (map) (map) nil))
                (km (nth 0 pr))
-               (pins (nth 1 pr)))
+               (pkm (nth 1 pr))
+               (pins (nth 2 pr))
+               (nid (nth 3 pr)))
           (if (fx= (map-len km) 0)
-            (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm entry-ins (nth 2 pr) is-x64 chg)
+            (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm entry-ins nid is-x64 chg)
             (let ((bm1 (xa-fs-hl-rw-blks bids bm is-x64 km)))
               (cond
                 ((null pins)
-                 (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm1 entry-ins (nth 2 pr) is-x64 t))
+                 (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm1 entry-ins nid is-x64 t))
                 ((eq pre 'entry)
                  (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm1
-                   (xa-append-fast entry-ins pins) (nth 2 pr) is-x64 t))
+                   (xa-append-fast entry-ins pins) nid is-x64 t))
                 (t
                  (let* ((pv (get bm1 pre))
-                        (pv-rw (xa-fs-hl-rw-insts pv 0 (vec-len pv) is-x64 km nil nil))
+                        (pv-rw (xa-fs-hl-rw-insts pv 0 (vec-len pv) is-x64 pkm nil nil))
                         (pv2 (if (null pv-rw) pv pv-rw))
                         (npv (xa-fs-hl-vec-prepend pins pv2 0 (vec-len pv2) nil)))
                    (xa-fs-hl-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl
-                     (put bm1 pre npv) entry-ins (nth 2 pr) is-x64 t)))))))))))
+                     (put bm1 pre npv) entry-ins nid is-x64 t)))))))))))
 
 ;; Compute nearest common dominator of block ids `a` and `b` using immediate-dominator map `idom` and RPO numbering `rn`.
 (def- xa-fs-hl-lca (a b idom rn)
@@ -2509,15 +2516,17 @@
     (t
      (let ((pb (get idom b))) (if (or (null pb) (fx= pb b)) 0 (xa-fs-hl-lca a pb idom rn))))))
 
-;; Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+;; Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 (def- xa-fs-hl-scan-const-blks (bm b nb is-x64 idom rn lca-m cnt-m ks)
-  (if (fx>= b nb)
-    (list lca-m cnt-m ks)
-    (let* ((iv (get bm b))
-           (cm (car (xa-fs-hl-count-insts iv 0 (vec-len iv) is-x64 (map) nil)))
-           (pm (xa-fs-hl-pre-defs iv 0 (vec-len iv) (map)))
-           (r (xa-fs-hl-upd-blks (xa-append-fast (map-keys cm) (map-keys pm)) b idom rn lca-m cnt-m ks)))
-      (xa-fs-hl-scan-const-blks bm (fx+ b 1) nb is-x64 idom rn (nth 0 r) (nth 1 r) (nth 2 r)))))
+  (cond
+    ((fx>= b nb) (list lca-m cnt-m ks))
+    ((not (has rn b)) (xa-fs-hl-scan-const-blks bm (fx+ b 1) nb is-x64 idom rn lca-m cnt-m ks))
+    (t
+     (let* ((iv (get bm b))
+            (cm (car (xa-fs-hl-count-insts iv 0 (vec-len iv) is-x64 (map) nil)))
+            (pm (xa-fs-hl-pre-defs iv 0 (vec-len iv) (map)))
+            (r (xa-fs-hl-upd-blks (xa-append-fast (map-keys cm) (map-keys pm)) b idom rn lca-m cnt-m ks)))
+       (xa-fs-hl-scan-const-blks bm (fx+ b 1) nb is-x64 idom rn (nth 0 r) (nth 1 r) (nth 2 r))))))
 
 ;; Update `(lca-m cnt-m ks)` with every constant in `ck` seen in block `b`.
 (def- xa-fs-hl-upd-blks (ck b idom rn lca-m cnt-m ks)
@@ -2552,7 +2561,8 @@
            (op (str (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
            (args (xa-air-inst-args ins))
-           (k (if (and (equal op "l.add") (pairp dsts) (pairp args) (pairp (cdr args))
+           (k (if (and (equal op "l.add") (pairp dsts) (equal (str (xa-air-v-dst-type (car dsts))) "i64")
+                       (pairp args) (pairp (cdr args))
                        (equal (nth 1 args) '(imm-i 0)) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i))
                 (xa-air-v-op-arg1 (nth 0 args)) nil)))
       (if (and (not (null k)) (has km k))
