@@ -2291,7 +2291,7 @@ private func xaBeA64AcseSplit(_ xs: Any?, _ bid: Int64, _ curRev: Any?, _ lblM: 
         } else if (op == "ret" || op == "brk") {
             return xaBeA64AcseSplit(r1, bid + 1, nil, lblM, ([reverse((ins, curRev)), nil, nil], blksRev))
         } else if ({
-            let tgt = xaBeA64PeepBrTgt(ins)
+            let tgt = xaBeA64LhJmpTgt(ins)
             return tgt != nil
         }()) {
             return xaBeA64AcseSplit(
@@ -2299,7 +2299,7 @@ private func xaBeA64AcseSplit(_ xs: Any?, _ bid: Int64, _ curRev: Any?, _ lblM: 
                 bid + 1,
                 nil,
                 lblM,
-                ([reverse((ins, curRev)), [xaBeA64PeepBrTgt(ins)], true], blksRev)
+                ([reverse((ins, curRev)), [xaBeA64LhJmpTgt(ins)], true], blksRev)
             )
         } else {
             return xaBeA64AcseSplit(r1, bid, (ins, curRev), lblM, blksRev)
@@ -2332,9 +2332,18 @@ private func xaBeA64AcseXfer(_ insns: Any?, _ vm: Any?) -> Any? {
                 )
             }
         } else {
-            let dm0 = xaBeA64PeepLiveUd(ins, 0, 0, nil) >> 29
+            let ud = xaBeA64PeepLiveUd(ins, 0, 0, nil)
+            let dm0 = ud >> 29
             let dm = ((op == "movk" && nth(1, ins) < 29) ? dm0 | (1 << nth(1, ins)) : dm0)
-            let vm1 = (dm == 0 ? vm : xaBeA64VcseKill(mapKeys(vm), dm, vm))
+            let vm1 = ({
+                if ud == 536870911 {
+                    return [:]
+                } else if dm == 0 {
+                    return vm
+                } else {
+                    return xaBeA64VcseKill(mapKeys(vm), dm, vm)
+                }
+            }())
             return xaBeA64AcseXfer(r1, vm1)
         }
     }
@@ -2424,9 +2433,18 @@ private func xaBeA64AcseRwBlk(_ insns: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
             let vm1 = (dm == 0 ? vm : xaBeA64VcseKill(mapKeys(vm), dm, vm))
             return xaBeA64AcseRwBlk(r1, vm1, (bf, acc))
         } else {
-            let dm0 = xaBeA64PeepLiveUd(ins, 0, 0, nil) >> 29
+            let ud = xaBeA64PeepLiveUd(ins, 0, 0, nil)
+            let dm0 = ud >> 29
             let dm = ((op == "movk" && nth(1, ins) < 29) ? dm0 | (1 << nth(1, ins)) : dm0)
-            let vm1 = (dm == 0 ? vm : xaBeA64VcseKill(mapKeys(vm), dm, vm))
+            let vm1 = ({
+                if ud == 536870911 {
+                    return [:]
+                } else if dm == 0 {
+                    return vm
+                } else {
+                    return xaBeA64VcseKill(mapKeys(vm), dm, vm)
+                }
+            }())
             return xaBeA64AcseRwBlk(r1, vm1, (ins, acc))
         }
     }
@@ -2486,7 +2504,7 @@ private func xaBeA64PpRefLbls(_ xs: Any?, _ m: Any?) -> Any? {
                 case "adr-str-x":
                     return nth(3, ins)
                 default:
-                    return xaBeA64PeepBrTgt(ins)
+                    return xaBeA64LhJmpTgt(ins)
                 }
             }())
             return xaBeA64PpRefLbls(xs.1, (tgt == nil ? m : m.merging([tgt: true]) { _, new in new }))
@@ -2584,7 +2602,7 @@ private func xaBeA64PpFwdFpLoop(_ xs: Any?, _ refl: Any?, _ safeMin: Any?, _ fm:
             return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, (ins, acc))
         } else if ((({
                     switch op {
-                    case "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q":
+                    case "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stlr-x", "stlr-w", "stlr-h", "stlr-b":
                         return true
                     default:
                         return nil
@@ -2599,13 +2617,24 @@ private func xaBeA64PpFwdFpLoop(_ xs: Any?, _ refl: Any?, _ safeMin: Any?, _ fm:
                         return nil
                     }
                 }()) != nil &&
-                nth(3, ins) == 29)) {
+                nth(3, ins) == 29) ||
+            ({
+                switch op {
+                case "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w", "adr-str-x":
+                    return true
+                default:
+                    return nil
+                }
+            }()) != nil) {
             return xaBeA64PpFwdFpLoop(r1, refl, safeMin, [:], (ins, acc))
         } else {
             let ud = xaBeA64PeepLiveUd(ins, 0, 0, nil)
-            let dm = ud >> 29
+            let dm0 = ud >> 29
+            let dm = ((op == "movk" && nth(1, ins) < 29) ? dm0 | (1 << nth(1, ins)) : dm0)
             let fm1 = ({
-                if (xaBeA64PeepSingleGprDefP(op) != nil && nth(1, ins) == 29) {
+                if ud == 536870911 {
+                    return [:]
+                } else if ((op == "movk" || xaBeA64PeepSingleGprDefP(op) != nil) && nth(1, ins) == 29) {
                     return [:]
                 } else if dm == 0 {
                     return fm
@@ -2693,7 +2722,7 @@ private func xaBeA64LhLastBe(_ v: Any?, _ i: Int64, _ n: Int64, _ lbl: Any?, _ b
     if i >= n {
         return best
     } else {
-        let tgt = xaBeA64PeepBrTgt(v[i])
+        let tgt = xaBeA64LhJmpTgt(v[i])
         return xaBeA64LhLastBe(v, i + 1, n, lbl, (tgt == lbl ? i : best))
     }
 }
@@ -2741,60 +2770,65 @@ private func xaBeA64LhScanLoop(_ v: Any?, _ i: Int64, _ h: Int64, _ be: Int64, _
         } else {
             let ud = xaBeA64PeepLiveUd(ins, 0, 0, nil)
             let u = ud & 536870911
-            let d = ud >> 29
-            let dm1 = defM | d
-            let tm1 = tchM | (u | d)
-            let ll1 = (op == "lbl" ? (cadr(ins), llist) : llist)
-            let tgt = xaBeA64LhJmpTgt(ins)
-            let tpos = ((tgt != nil && (lpos.index(forKey: tgt) != nil)) ? lpos[tgt] : -1)
-            let inTgt = (tpos >= h && tpos <= be)
-            let ij1 = (inTgt != nil ? inJcnt.merging([tgt: (((inJcnt.index(forKey: tgt) != nil) ? inJcnt[tgt] : 0)) + 1]) { _, new in new } : inJcnt)
-            let ex1 = ((tgt != nil && !(inTgt != nil)) ? exM | xaBeA64LhLiveAt(tgt, lblM, linM) : exM)
-            let c1 = ({
-                if ((op == "add-i" || op == "sub-i") &&
-                    nth(1, ins) == 16 &&
-                    nth(2, ins) < 29 &&
-                    !(nth(2, ins) == 16) &&
-                    !(nth(2, ins) == 17) &&
-                    i < be &&
-                    ({
-                        let nx = v[i + 1]
-                        return (xaBeA64LhRegoffOpP(nx.0) != nil &&
-                            nth(2, nx) == 16 &&
-                            !(nth(3, nx) == 16) &&
-                            (!(xaBeA64LhRegoffStP(nx.0) != nil) || !(nth(1, nx) == 16)))
-                    }()) != nil &&
-                    ({
-                        let p2 = i + 2
-                        let e2 = ((p2 + 130) < n ? p2 + 130 : n)
-                        let t16 = xaBeA64LhVecTail(v, p2, e2, nil)
-                        return xaBeA64PpDeadAfterP(16, t16, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 128)
-                    }()) != nil) {
-                    return ([i, op, nth(2, ins), nth(3, ins)], cands)
-                } else {
-                    return cands
-                }
-            }())
-            return xaBeA64LhScanLoop(
-                v,
-                i + 1,
-                h,
-                be,
-                n,
-                lpos,
-                jcnt,
-                lblM,
-                linM,
-                callUseM,
-                singleRetP,
-                rawMvP,
-                dm1,
-                tm1,
-                ex1,
-                ij1,
-                ll1,
-                c1
-            )
+            let d0 = ud >> 29
+            let d = ((op == "movk" && nth(1, ins) < 29) ? d0 | (1 << nth(1, ins)) : d0)
+            if ud == 536870911 {
+                return nil
+            } else {
+                let dm1 = defM | d
+                let tm1 = tchM | (u | d)
+                let ll1 = (op == "lbl" ? (cadr(ins), llist) : llist)
+                let tgt = xaBeA64LhJmpTgt(ins)
+                let tpos = ((tgt != nil && (lpos.index(forKey: tgt) != nil)) ? lpos[tgt] : -1)
+                let inTgt = (tpos >= h && tpos <= be)
+                let ij1 = (inTgt != nil ? inJcnt.merging([tgt: (((inJcnt.index(forKey: tgt) != nil) ? inJcnt[tgt] : 0)) + 1]) { _, new in new } : inJcnt)
+                let ex1 = ((tgt != nil && !(inTgt != nil)) ? exM | xaBeA64LhLiveAt(tgt, lblM, linM) : exM)
+                let c1 = ({
+                    if ((op == "add-i" || op == "sub-i") &&
+                        nth(1, ins) == 16 &&
+                        nth(2, ins) < 29 &&
+                        !(nth(2, ins) == 16) &&
+                        !(nth(2, ins) == 17) &&
+                        i < be &&
+                        ({
+                            let nx = v[i + 1]
+                            return (xaBeA64LhRegoffOpP(nx.0) != nil &&
+                                nth(2, nx) == 16 &&
+                                !(nth(3, nx) == 16) &&
+                                (!(xaBeA64LhRegoffStP(nx.0) != nil) || !(nth(1, nx) == 16)))
+                        }()) != nil &&
+                        ({
+                            let p2 = i + 2
+                            let e2 = ((p2 + 130) < n ? p2 + 130 : n)
+                            let t16 = xaBeA64LhVecTail(v, p2, e2, nil)
+                            return xaBeA64PpDeadAfterP(16, t16, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 128)
+                        }()) != nil) {
+                        return ([i, op, nth(2, ins), nth(3, ins)], cands)
+                    } else {
+                        return cands
+                    }
+                }())
+                return xaBeA64LhScanLoop(
+                    v,
+                    i + 1,
+                    h,
+                    be,
+                    n,
+                    lpos,
+                    jcnt,
+                    lblM,
+                    linM,
+                    callUseM,
+                    singleRetP,
+                    rawMvP,
+                    dm1,
+                    tm1,
+                    ex1,
+                    ij1,
+                    ll1,
+                    c1
+                )
+            }
         }
     }
 }
@@ -3115,47 +3149,51 @@ private func xaBeA64AbScan(_ v: Any?, _ i: Int64, _ n: Int64, _ lblM: Any?, _ li
             let u = ud & 536870911
             let d0 = ud >> 29
             let d = ((op == "movk" && nth(1, ins) < 29) ? d0 | (1 << nth(1, ins)) : d0)
-            let tm1 = tchM | (u | d)
-            let fd1 = xaBeA64AbRecFdef(0, d, i, fdef)
-            let hit = ((op == "add-i" || op == "sub-i") &&
-                nth(1, ins) == 16 &&
-                nth(2, ins) >= 0 &&
-                nth(2, ins) < 8 &&
-                (i + 1) < n &&
-                ({
-                    let nx = v[i + 1]
-                    return (xaBeA64LhRegoffOpP(nx.0) != nil &&
-                        nth(2, nx) == 16 &&
-                        !(nth(3, nx) == 16) &&
-                        (!(xaBeA64LhRegoffStP(nx.0) != nil) || !(nth(1, nx) == 16)))
-                }()) != nil &&
-                ({
-                    let p2 = i + 2
-                    let e2 = ((p2 + 130) < n ? p2 + 130 : n)
-                    let t16 = xaBeA64LhVecTail(v, p2, e2, nil)
-                    return xaBeA64PpDeadAfterP(16, t16, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 128)
-                }()) != nil)
-            let k = (hit != nil ? ((op == "add-i" ? "+" : "-")) + String(nth(2, ins)) + ":" + String(nth(3, ins)) : nil)
-            let lu1 = (hit != nil ? luse.merging([nth(2, ins): i]) { _, new in new } : luse)
-            let cm1 = (hit != nil ? cntM.merging([k: (((cntM.index(forKey: k) != nil) ? cntM[k] : 0)) + 1]) { _, new in new } : cntM)
-            let pm1 = (hit != nil ? posM.merging([i: k]) { _, new in new } : posM)
-            let c1 = ((hit != nil && cm1[k] == 2) ? ([k, op, nth(2, ins), nth(3, ins)], cands) : cands)
-            return xaBeA64AbScan(
-                v,
-                i + 1,
-                n,
-                lblM,
-                linM,
-                callUseM,
-                singleRetP,
-                rawMvP,
-                tm1,
-                fd1,
-                lu1,
-                cm1,
-                pm1,
-                c1
-            )
+            if ud == 536870911 {
+                return nil
+            } else {
+                let tm1 = tchM | (u | d)
+                let fd1 = xaBeA64AbRecFdef(0, d, i, fdef)
+                let hit = ((op == "add-i" || op == "sub-i") &&
+                    nth(1, ins) == 16 &&
+                    nth(2, ins) >= 0 &&
+                    nth(2, ins) < 8 &&
+                    (i + 1) < n &&
+                    ({
+                        let nx = v[i + 1]
+                        return (xaBeA64LhRegoffOpP(nx.0) != nil &&
+                            nth(2, nx) == 16 &&
+                            !(nth(3, nx) == 16) &&
+                            (!(xaBeA64LhRegoffStP(nx.0) != nil) || !(nth(1, nx) == 16)))
+                    }()) != nil &&
+                    ({
+                        let p2 = i + 2
+                        let e2 = ((p2 + 130) < n ? p2 + 130 : n)
+                        let t16 = xaBeA64LhVecTail(v, p2, e2, nil)
+                        return xaBeA64PpDeadAfterP(16, t16, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 128)
+                    }()) != nil)
+                let k = (hit != nil ? ((op == "add-i" ? "+" : "-")) + String(nth(2, ins)) + ":" + String(nth(3, ins)) : nil)
+                let lu1 = (hit != nil ? luse.merging([nth(2, ins): i]) { _, new in new } : luse)
+                let cm1 = (hit != nil ? cntM.merging([k: (((cntM.index(forKey: k) != nil) ? cntM[k] : 0)) + 1]) { _, new in new } : cntM)
+                let pm1 = (hit != nil ? posM.merging([i: k]) { _, new in new } : posM)
+                let c1 = ((hit != nil && cm1[k] == 2) ? ([k, op, nth(2, ins), nth(3, ins)], cands) : cands)
+                return xaBeA64AbScan(
+                    v,
+                    i + 1,
+                    n,
+                    lblM,
+                    linM,
+                    callUseM,
+                    singleRetP,
+                    rawMvP,
+                    tm1,
+                    fd1,
+                    lu1,
+                    cm1,
+                    pm1,
+                    c1
+                )
+            }
         }
     }
 }
@@ -3176,9 +3214,7 @@ private func xaBeA64AbNoBackedgeP(_ v: Any?, _ i: Int64, _ n: Int64, _ cut: Int6
     if i >= n {
         return true
     } else {
-        let ins = v[i]
-        let op = ins.0
-        let tgt = ((op == "b" || op == "b-far") ? cadr(ins) : xaBeA64PeepBrTgt(ins))
+        let tgt = xaBeA64LhJmpTgt(v[i])
         if (tgt != nil && (lpos.index(forKey: tgt) != nil) && lpos[tgt] < cut) {
             return nil
         } else {
@@ -3420,6 +3456,15 @@ func xaBeA64OptTrackbSelftest() -> Any? {
         [["lbl", "f"], ["stur-x", 1, 29, -24], ["bl", "rt_gc_run"], ["ldur-x", 1, 29, -24], ["ret"]],
         -64
     )
+    let fpMovk = xaBeA64PpFwdFpReloads(
+        [["lbl", "f"], ["stur-x", 1, 29, -24], ["movk", 1, 4660, 16], ["ldur-x", 1, 29, -24], ["ret"]],
+        -64
+    )
+    let fpStrrx = xaBeA64PpFwdFpReloads(
+        [["lbl", "f"], ["stur-x", 1, 29, -24], ["str-rx", 2, 29, 3, 0], ["ldur-x", 1, 29, -24], ["ret"]],
+        -64
+    )
+    let cseUnk = xaBeA64PpValCse([["lbl", "f"], ["movz", 4, 7, 0], ["unknown-a64-op", 4, 5], ["movz", 4, 7, 0], ["ret"]])
     let cgOk = xaBeA64PpTryCsetGap(
         ["cset", 2, "lt"],
         [["movz", 3, 5, 0], ["cmp-i", 2, 0], ["csel", 0, 4, 3, "ne"], ["ret"]],
@@ -3482,6 +3527,25 @@ func xaBeA64OptTrackbSelftest() -> Any? {
             ["b", 97]
         ]
     )
+    let hbMovk = xaBeA64LhSelftestRun(
+        [
+            ["lbl", "f"],
+            ["cmp-r", 2, 3],
+            ["bcond", "ge", 92],
+            ["lbl", 91],
+            ["add-i", 16, 1, 11],
+            ["ldr-rx", 6, 16, 2, 0],
+            ["add-r", 4, 4, 6],
+            ["movk", 1, 4660, 16],
+            ["add-i", 2, 2, 8],
+            ["cmp-r", 2, 3],
+            ["bcond", "lt", 91],
+            ["b", 92],
+            ["lbl", 92],
+            ["mov-rr", 0, 4],
+            ["ret"]
+        ]
+    )
     let hbTrap = xaBeA64LhSelftestRun(
         [
             ["lbl", "f"],
@@ -3536,10 +3600,14 @@ func xaBeA64OptTrackbSelftest() -> Any? {
         ] &&
         xaListLen(fpAlloca) == 5 &&
         xaListLen(fpCall) == 5 &&
+        xaListLen(fpMovk) == 5 &&
+        xaListLen(fpStrrx) == 5 &&
+        xaListLen(cseUnk) == 5 &&
         cgOk != nil &&
         cgReadsR == nil &&
         deadBr == nil &&
         hbReent == nil &&
+        hbMovk == nil &&
         hbTrap != nil)
 }
 
