@@ -91,18 +91,24 @@
 
 ;; Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 (def xac-may-have-defmacro-p ((s any)) -> bool
-  (if (null s)
-    nil
-    (let ((n (len s)))
-      (xac-may-have-defmacro-loop s (xac-skip-shebang s n) n t))))
+  (cond
+    ((null s) nil)
+    ((and (fx< (bytes-find-byte s 0 124) 0)
+          (fx< (string-find (string-downcase s) "defmacro" 0) 0))
+     nil)
+    (t
+     (let ((n (len s)))
+       (xac-may-have-defmacro-loop s (xac-skip-shebang s n) n t)))))
 
-;; Check the CLI and environment bypasses before looking at the cache filesystem.
+;; Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
 (def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
-  (and (not (get opts "no-macro-cache"))
-       (not (equal (xac-getenv "NO_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_NO_MACRO_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_NO_DERIVED_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_SCRIPT_NO_CACHE") "1"))))
+  (if (get opts "no-macro-cache")
+    nil
+    (let ((eb (xac-read-proc-env)))
+      (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
+           (not (equal (xac-env-in-buf eb "ALIEN_NO_MACRO_CACHE") "1"))
+           (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
+           (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))))
 
 ;; Treat an empty override as unset so cache directory precedence is unambiguous.
 (def- xac-macro-cache-env ((name str)) -> any (!fs-ro !exec !try)
@@ -683,22 +689,37 @@
          ((compiler (xac-bundle-compiler opts self-dir bundle)))
          (xac-expand-macro-input opts (cons nil compiler) src-path (at r 1) bundle t))))))
 
+;; Skip expansion when the source has no macro token, reusing pre-read text `pre-src` when non-nil.
+(def- xac-macro-source-input-src ((opts xac-Opts) (runner any) (src-path str) (bundle any) (required bool) (pre-src any)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((src (if (stringp pre-src) pre-src nil)))
+    (if (stringp src)
+      (if (xac-may-have-defmacro-p src)
+        (xac-expand-macro-input opts runner src-path src bundle required)
+        (cons 'direct src-path))
+      (let ((r (xa-try (lambda () (read-file src-path)))))
+        (cond
+          ((not (eq (at r 0) 'ok))
+           (if required (cons 'err (format-sexp (at r 1))) (cons 'direct src-path)))
+          ((xac-may-have-defmacro-p (at r 1))
+           (xac-expand-macro-input opts runner src-path (at r 1) bundle required))
+          (t (cons 'direct src-path)))))))
+
 ;; Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
 (def- xac-macro-source-input ((opts xac-Opts) (runner any) (src-path str) (bundle any) (required bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((r (xa-try (lambda () (read-file src-path)))))
-    (cond
-      ((not (eq (at r 0) 'ok))
-       (if required (cons 'err (format-sexp (at r 1))) (cons 'direct src-path)))
-      ((xac-may-have-defmacro-p (at r 1))
-       (xac-expand-macro-input opts runner src-path (at r 1) bundle required))
-      (t (cons 'direct src-path)))))
+  (xac-macro-source-input-src opts runner src-path bundle required nil))
+
+;; Opportunistically expand for compile/JIT using pre-read `pre-src` when available, avoiding env/file I/O on macro-free files.
+(def- xac-macro-compile-input-src ((opts xac-Opts) (runner any) (src-path str) (bundle any) (pre-src any)) -> (xac-Tagged any) (!fs !exec !try)
+  (cond
+    ((and (stringp pre-src) (not (xac-may-have-defmacro-p pre-src))) (cons 'direct src-path))
+    ((xac-macro-cache-enabled-p opts)
+     (let ((r (xa-try (lambda () (xac-macro-source-input-src opts runner src-path bundle nil pre-src)))))
+       (if (eq (at r 0) 'ok) (at r 1) (cons 'direct src-path))))
+    (t (cons 'direct src-path))))
 
 ;; Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
 (def- xac-macro-compile-input ((opts xac-Opts) (runner any) (src-path str) (bundle any)) -> (xac-Tagged any) (!fs !exec !try)
-  (if (xac-macro-cache-enabled-p opts)
-    (let ((r (xa-try (lambda () (xac-macro-source-input opts runner src-path bundle nil)))))
-      (if (eq (at r 0) 'ok) (at r 1) (cons 'direct src-path)))
-    (cons 'direct src-path)))
+  (xac-macro-compile-input-src opts runner src-path bundle nil))
 
 ;; Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
 (def xac-find-bad-opt-key ((ks xac-StrList) (opts xac-Opts) (allowed-p (fn (str) bool))) -> any
@@ -1107,6 +1128,18 @@
         (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
         (xac-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
 
+;; Read /proc/self/environ once into a reusable buffer (or nil when procfs is absent).
+(def- xac-read-proc-env () -> any (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (eq (at pr 0) 'ok) (at pr 1) nil)))
+
+;; Look up an environment variable in a pre-read /proc/self/environ buffer, falling back to xac-getenv when nil.
+(def- xac-env-in-buf ((buf any) (name str)) -> any (!fs-ro !exec !try)
+  (if (stringp buf)
+    (let ((hit (xac-proc-env-find-loop buf 0 (len buf) name (len name))))
+      (if (null hit) nil (cdr hit)))
+    (xac-getenv name)))
+
 ;; Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
 (def xac-getenv ((name str)) -> any (!fs-ro !exec !try)
   (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
@@ -1382,12 +1415,16 @@
     stack
     (xac-push-visit-frames (cdr imps) depth (cons (list 'visit (car imps) depth) stack))))
 
+;; Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`.
+(def- xac-mc-enabled-buf-p ((eb any)) -> bool (!fs-ro !exec !try)
+  (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
+       (not (equal (xac-env-in-buf eb "ALIEN_NO_MOD_CACHE") "1"))
+       (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
+       (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))
+
 ;; Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
 (def- xac-mc-enabled-p () -> bool (!fs-ro !exec !try)
-  (and (not (equal (xac-getenv "NO_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_NO_MOD_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_NO_DERIVED_CACHE") "1"))
-       (not (equal (xac-getenv "ALIEN_SCRIPT_NO_CACHE") "1"))))
+  (xac-mc-enabled-buf-p (xac-read-proc-env)))
 
 ;; Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
 (def- xac-mc-default-roots () -> (list any) (!fs-ro !exec !try)
@@ -1432,31 +1469,32 @@
         (cons (cat "/" (string-join (cdr cln) "/")) (cdr cln))
         nil))))
 
-;; Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+;; Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
 ;; Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
 (def xac-mc-resolve-dir-checked ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
-  (if (not (xac-mc-enabled-p))
-    (cons 'off nil)
-    (let ((opt-v (get opts "mod-cache")))
-      (cond
-        ((and (stringp opt-v) (fx> (len opt-v) 0))
-         (if (not (car (xac-mc-clean-segs (xac-split-path-segs opt-v) nil)))
-           (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (--mod-cache path must not contain '..')"))
-           (let ((norm (if (xac-macro-cache-dac-p) (xac-mc-norm-abs opt-v) nil)))
-             (if (null norm)
-               (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))
-               (let ((ready (xac-macro-ensure-dir (car norm) (cdr norm) nil)))
-                 (if (stringp ready)
-                   (cons 'ok ready)
-                   (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))))))))
-        ((stringp opt-v)
-         (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots)) nil)))
-           (if (stringp ready) (cons 'ok ready) (cons 'off nil))))
-        (t
-         (let* ((env-v (xac-macro-cache-env "ALIEN_MOD_CACHE"))
-                (roots (if (and env-v (xac-abs-path-p env-v)) (list (cons env-v nil)) nil))
-                (ready (if (and roots (xac-macro-cache-dac-p)) (xac-macro-try-roots roots) nil)))
-           (if (stringp ready) (cons 'ok ready) (cons 'off nil))))))))
+  (let* ((opt-v (get opts "mod-cache"))
+         (eb (xac-read-proc-env)))
+    (cond
+      ((not (stringp opt-v))
+       (let ((env-v (xac-env-in-buf eb "ALIEN_MOD_CACHE")))
+         (if (or (null env-v) (fx= (len env-v) 0) (not (xac-abs-path-p env-v)) (not (xac-mc-enabled-buf-p eb)))
+           (cons 'off nil)
+           (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (list (cons env-v nil))) nil)))
+             (if (stringp ready) (cons 'ok ready) (cons 'off nil))))))
+      ((not (xac-mc-enabled-buf-p eb)) (cons 'off nil))
+      ((fx> (len opt-v) 0)
+       (if (not (car (xac-mc-clean-segs (xac-split-path-segs opt-v) nil)))
+         (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (--mod-cache path must not contain '..')"))
+         (let ((norm (if (xac-macro-cache-dac-p) (xac-mc-norm-abs opt-v) nil)))
+           (if (null norm)
+             (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))
+             (let ((ready (xac-macro-ensure-dir (car norm) (cdr norm) nil)))
+               (if (stringp ready)
+                 (cons 'ok ready)
+                 (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))))))))
+      (t
+       (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots)) nil)))
+         (if (stringp ready) (cons 'ok ready) (cons 'off nil)))))))
 
 ;; Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
 ;; Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
@@ -2808,15 +2846,17 @@
     (vec ctx mac-runner entry-txt src)))
 
 ;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-;; and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
-(def- xac-prepare-bundle-src-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool)) -> (xac-Tagged any) (!fs !exec !try)
+;; `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+;; (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
+(def- xac-prepare-bundle-src-opt ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool) (keep-direct-src bool)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((dres (xac-resolve-entry-deps-info-mc opts entry-path lib-ok pre-mc)))
     (cond
       ((eq (car dres) 'err) dres)
       ((eq (car dres) 'direct)
-       (if stage-p
-         (cons 'direct entry-path)
-         (cons 'direct-src (cdr dres))))
+       (cond
+         ((not stage-p) (cons 'direct-src (cdr dres)))
+         (keep-direct-src (cons 'direct-fast (cdr dres)))
+         (t (cons 'direct entry-path))))
       (t
        (let* ((resolved (cdr dres))
               (pairs (xac-dep-source-pairs resolved nil)))
@@ -2826,6 +2866,11 @@
              (xac-let-ok-with (e (cons 'err e))
                ((stage (xac-stage-source (at mv 3))))
                (cons 'bundled (cons (vec stage (at mv 0) (at mv 1) (at mv 2)) (cdr stage)))))))))))
+
+;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+;; and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+(def- xac-prepare-bundle-src-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool)) -> (xac-Tagged any) (!fs !exec !try)
+  (xac-prepare-bundle-src-opt opts entry-path lib-ok self-dir runner pre-mc pre-comp stage-p nil))
 
 ;; Materialize imports and carry one cache context through both expansion tiers. The bundle record is
 ;; (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
