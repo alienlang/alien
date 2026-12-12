@@ -1241,13 +1241,21 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         }()) ||
         xac_output_alias_st_p(output, out_st, manifest) ||
         (al_truthy(manifest) &&
-          xac_manifest_output_alias_loop(
-            al_read_file(manifest),
-            int64_t{0},
-            output,
-            out_st,
-            al_if(al_truthy(al_get(opts, "xao-cache")), [&]() { return xac_dirname(manifest); }, [&]() { return nullptr; })
-          )));
+          al_truthy([&]() -> AlVal {
+            const auto mr = xac_try_read_file(manifest);
+            return al_and(
+              al_head(mr),
+              [&]() -> AlVal {
+                return xac_manifest_output_alias_loop(
+                  al_tail(mr),
+                  int64_t{0},
+                  output,
+                  out_st,
+                  al_if(al_truthy(al_get(opts, "xao-cache")), [&]() { return xac_dirname(manifest); }, [&]() { return nullptr; })
+                );
+              }
+            );
+          }())));
     }
   }
 }
@@ -1330,17 +1338,22 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Parse and check a list of manifest files for duplicate top-level definitions across files.
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xac_dup_scan_files(XacStrlist paths, XacDupseenmap seen, bool strict) {
   if (al_is_null(paths)) {
     return nullptr;
   } else {
-    const auto pr = xac_parse_lisp(al_read_file(al_head(paths)));
-    const auto r = al_if(al_truthy(al_head(pr)), [&]() { return xac_dup_scan_forms(al_tail(pr), al_head(paths), seen, strict); }, [&]() { return seen; });
-    if (al_is_str(r)) {
-      return r;
+    const auto rd = xac_try_read_file(al_head(paths));
+    if (al_is_null(al_head(rd))) {
+      return al_tail(rd);
     } else {
-      return xac_dup_scan_files(al_tail(paths), r, strict);
+      const auto pr = xac_parse_lisp(al_tail(rd));
+      const auto r = al_if(al_truthy(al_head(pr)), [&]() { return xac_dup_scan_forms(al_tail(pr), al_head(paths), seen, strict); }, [&]() { return seen; });
+      if (al_is_str(r)) {
+        return r;
+      } else {
+        return xac_dup_scan_files(al_tail(paths), r, strict);
+      }
     }
   }
 }
@@ -1375,16 +1388,16 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 /// Run cross-file duplicate definition validation over all files referenced by a manifest.
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xac_manifest_dup_err(std::string manifest, bool strict) {
-  return xac_dup_scan_files(
-    xac_manifest_dup_paths(
-      al_read_file(manifest),
-      int64_t{0},
-      xac_dirname(manifest),
-      nullptr
-    ),
-    AlMap{},
-    strict
-  );
+  const auto rd = xac_try_read_file(manifest);
+  if (al_is_null(al_head(rd))) {
+    return al_tail(rd);
+  } else {
+    return xac_dup_scan_files(
+      xac_manifest_dup_paths(al_tail(rd), int64_t{0}, xac_dirname(manifest), nullptr),
+      AlMap{},
+      strict
+    );
+  }
 }
 
 /// Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.

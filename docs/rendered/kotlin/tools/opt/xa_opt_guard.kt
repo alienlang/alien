@@ -145,7 +145,11 @@ fun xaoParseArgsLoop(args: XaoStrList, opts: XaoOptsMap): Pair<Boolean, Any?> {
                 return xaoParseArgsLoop(rest, (opts + ("self-test" to true)))
             }
             a == "--" -> {
-                return Pair(true, opts)
+                if (rest == null) {
+                    return Pair(true, opts)
+                } else {
+                    return Pair(null, "unexpected argument after --: " + rest.first)
+                }
             }
             else -> {
                 return Pair(null, "unknown argument: " + a)

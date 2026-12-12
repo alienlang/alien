@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (js) | 75 fns, 0 structs | 58 effectful]
 // effects: sys-exec=28
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1218,6 +1218,35 @@ function xarTakeCaps(rest, opts) {
   }
 }
 
+/** Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {boolean} */
+function xarGcSizeLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      const d = al_wrap((c - 48n));
+      if (((acc > 429496729n) || ((acc === 429496729n) && (d > 6n)))) {
+        return null;
+      } else {
+        return xarGcSizeLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien). */
+// local
+/** @param {string} s @returns {boolean} */
+function xarGcSizeOkP(s) {
+  const n = al_len(s);
+  return ((n > 0n) ? xarGcSizeLoop(s, 0n, n, 0n) : null);
+}
+
 /** Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim. */
 /** @param {XarStrlist} args @param {XarOpts} opts @returns {XarResult} */
 function xarParseArgsLoop(args, opts) {
@@ -1265,8 +1294,8 @@ function xarParseArgsLoop(args, opts) {
     } else if ((al_equal(a, "--gc-size") || al_equal(a, "--gc-thresh"))) {
       if ((rest === null)) {
         return cons(null, ("missing value for " + a));
-      } else if ((!al_truthy(xarUintStrP(head(rest))))) {
-        return cons(null, ("invalid integer for " + a + ": " + head(rest)));
+      } else if ((!al_truthy(xarGcSizeOkP(head(rest))))) {
+        return cons(null, ("invalid integer for " + a + " (expected 0..4294967296): " + head(rest)));
       } else {
         return xarParseArgsLoop(tail(rest), mapPut(opts, "gc-size", head(rest)));
       }
@@ -2081,16 +2110,31 @@ function xarStRunCoreChecks(base, rawBase, work, libDir, cacheDir, tmpRoot, modL
       : [1n, "", "", 0n]
   );
   const bad7 = xarMStRun(base, "--build-only", "--no-cache", argsScript);
-  const ok7 = (
-    al_truthy(xarMRc0(b7))
+  const gcOk = (
+    al_truthy(head(xarParseArgsLoop(["--gc-size", "4294967296", argsScript], xarDefaultOpts())))
       ? (
-        al_truthy(xarMOkOut(d7, "(\"direct\" \"--ok\")\n"))
-          ? al_bool((al_vec_get_or(bad7, 0n, 0n) === 2n))
+        al_truthy(head(xarParseArgsLoop(["--gc-size", "0", argsScript], xarDefaultOpts())))
+          ? (
+            al_bool((head(xarParseArgsLoop(["--gc-size", "4294967297", argsScript], xarDefaultOpts())) === null)) &&
+            (
+              al_bool((head(xarParseArgsLoop(["--gc-size", "2305843009213693953", argsScript], xarDefaultOpts())) === null)) &&
+              al_bool((head(xarParseArgsLoop(["--gc-thresh", "999999999999999999999999", argsScript], xarDefaultOpts())) === null))
+            )
+          )
           : null
       )
       : null
   );
-  const st7 = xarStRecord(ok7, "--build-only direct exec + --no-cache conflict (rc=2)", (
+  const ok7 = (
+    al_truthy(xarMRc0(b7))
+      ? (
+        al_truthy(xarMOkOut(d7, "(\"direct\" \"--ok\")\n"))
+          ? ((al_vec_get_or(bad7, 0n, 0n) === 2n) ? gcOk : null)
+          : null
+      )
+      : null
+  );
+  const st7 = xarStRecord(ok7, "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound", (
     al_truthy(ok7)
       ? "verified"
       : ("rc=" + xarMRcStr(b7) + "/" + xarMRcStr(d7) + "/" + xarMRcStr(bad7))

@@ -1160,7 +1160,14 @@ def xac_debug_parts(opts: XacOpts, compiler: str) -> list[Any]:
     man = opts.get("manifest")
     entry = xac_caller_path(cwd, al_or(xac_orig_label(opts, "file"), lambda: (man if al_truthy(man) else "")))
     prog = (
-        xac_abs_paths(cwd, xac_manifest_dup_paths(read_file(man), 0, xac_dirname(man), None), None)
+        (
+            lambda mr:
+                (
+                    xac_abs_paths(cwd, xac_manifest_dup_paths(tail(mr), 0, xac_dirname(man), None), None)
+                    if al_truthy(head(mr))
+                    else None
+                )
+        )(xac_try_read_file(man))
         if al_truthy(man)
         else cons(entry, xac_debug_import_paths(opts, cwd, entry))
     )

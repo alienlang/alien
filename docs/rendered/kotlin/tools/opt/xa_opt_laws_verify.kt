@@ -657,7 +657,7 @@ fun xaoParseLawForms(forms: List<Any?>): Pair<Boolean, Any?> {
 // Read, parse, and sanity-check a custom --laws file.
 // !caps: (!fs-ro !try)
 fun xaoLoadLawsFile(path: String): Pair<Boolean, Any?> {
-    if (!(xaoRegularFileP(path) != null)) {
+    if (!(xaoModFileP(path) != null)) {
         return Pair(null, "laws file not found: " + path)
     } else {
         val rd = xaTry({ readFile(path) })

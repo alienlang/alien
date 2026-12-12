@@ -154,7 +154,11 @@ pub fn xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> (bool, Val) {
         } else if (a == "--self-test") {
             xao_parse_args_loop(rest, map_put(opts, "self-test", true))
         } else if (a == "--") {
-            cons(true, opts)
+            if rest.is_none() {
+                cons(true, opts)
+            } else {
+                cons(None, concat("unexpected argument after --: ", head(rest)))
+            }
         } else {
             cons(None, concat("unknown argument: ", a))
         }

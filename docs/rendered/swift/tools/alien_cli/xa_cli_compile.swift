@@ -1085,7 +1085,18 @@ func xacDebugParts(_ opts: XacOpts, _ compiler: String) -> [Any] {
     let cwd = (xacCurrentDir() != nil || "/" != nil)
     let man = opts["manifest"]
     let entry = xacCallerPath(cwd, ((xacOrigLabel(opts, "file")) != nil || man != nil || "" != nil))
-    let prog = (man != nil ? xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) : (entry, xacDebugImportPaths(opts, cwd, entry)))
+    let prog = ({
+        if man != nil {
+            let mr = xacTryReadFile(man)
+            if mr.0 != nil {
+                return xacAbsPaths(cwd, xacManifestDupPaths(mr.1, 0, xacDirname(man), nil), nil)
+            } else {
+                return nil
+            }
+        } else {
+            return (entry, xacDebugImportPaths(opts, cwd, entry))
+        }
+    }())
     let rt = xacDebugRtSources(cwd, compiler, opts["acr"] != nil)
     return [cwd, prog, rt.1, xacDebugMaps(opts["debug-prefix-map-rev"], nil), rt.0]
 }

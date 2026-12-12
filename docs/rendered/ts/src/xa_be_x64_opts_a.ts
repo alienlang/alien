@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4902,12 +4902,14 @@ function xaBeX64AvxDagSumIvs(tdag: unknown, i: unknown, n: unknown, uses: unknow
     return ivUses;
   } else {
     const nd = al_vec_ref(tdag, i);
-    if (al_eq(head(nd), sym("iv"))) {
-      const idx = nth(1n, nd);
-      return xaBeX64AvxDagSumIvs(tdag, al_wrap((i + 1n)), n, uses, i64VecSet(ivUses, idx, al_wrap((al_vec_ref(ivUses, idx) + al_vec_ref(uses, i)))));
-    } else {
-      return xaBeX64AvxDagSumIvs(tdag, al_wrap((i + 1n)), n, uses, ivUses);
-    }
+    return xaBeX64AvxDagSumIvs(tdag, al_wrap((i + 1n)), n, uses, (
+      al_eq(head(nd), sym("iv"))
+        ? (() => {
+          const idx = nth(1n, nd);
+          return i64VecSet(ivUses, idx, al_wrap((al_vec_ref(ivUses, idx) + al_vec_ref(uses, i))));
+        })()
+        : ivUses
+    ));
   }
 }
 
@@ -4971,8 +4973,7 @@ function xaBeX64AvxAllocPins(plan: unknown, info: unknown, nv: bigint): unknown 
   const n1 = (al_truthy(onesP) ? al_wrap((n0 + 1n)) : n0);
   const zeroY = (al_truthy(zeroP) ? n1 : -1n);
   const n2 = (al_truthy(zeroP) ? al_wrap((n1 + 1n)) : n1);
-  const ivRs = xaBeX64AvxIvRegs(ivs, null);
-  const rd = xaBeX64AvxAllocMap(ivRs, n2, new Map());
+  const rd = xaBeX64AvxAllocMap(xaBeX64AvxIvRegs(ivs, null), n2, new Map());
   const ri0 = xaBeX64AvxAllocSeq(ivVecs, nth(1n, rd), null);
   const ri1 = ((nv === 2n) ? xaBeX64AvxAllocSeq(ivVecs, nth(1n, ri0), null) : [null, nth(1n, ri0)]);
   const ra0 = xaBeX64AvxAllocSeq(accRoots, nth(1n, ri1), null);
@@ -5000,8 +5001,7 @@ function xaBeX64AvxAllocPins(plan: unknown, info: unknown, nv: bigint): unknown 
 // local
 function xaBeX64AvxEmitAff(tmp: unknown, base: unknown, pos: unknown, neg: unknown, imm: unknown, acc: unknown): unknown {
   const initSt = ((!(base === null)) ? [cons([1n, tmp, base], acc), pos, imm] : ((!(imm === 0n)) ? [cons([4n, tmp, imm], acc), pos, 0n] : (pairp(pos) ? [cons([1n, tmp, head(pos)], acc), tail(pos), imm] : [cons([163n, tmp, tmp], acc), null, 0n])));
-  const a1 = xaBeX64AvxEmitAffOps(tmp, 23n, nth(1n, initSt), nth(0n, initSt));
-  const a2 = xaBeX64AvxEmitAffOps(tmp, 24n, neg, a1);
+  const a2 = xaBeX64AvxEmitAffOps(tmp, 24n, neg, xaBeX64AvxEmitAffOps(tmp, 23n, nth(1n, initSt), nth(0n, initSt)));
   const remI = nth(2n, initSt);
   if ((remI === 0n)) {
     return a2;
@@ -5034,8 +5034,7 @@ function xaBeX64AvxEmitConsts(ics: unknown, i: unknown, invYs: unknown, mhiM: un
         : xaBeX64AvxV256BcastImm(y, tail(ck), tmp, acc)
     );
     const mh = (mhiM.get(i) ?? null);
-    const a2 = ((mh === null) ? a1 : cons([255n, mh, y, 177n], a1));
-    return xaBeX64AvxEmitConsts(tail(ics), al_wrap((i + 1n)), invYs, mhiM, tmp, a2);
+    return xaBeX64AvxEmitConsts(tail(ics), al_wrap((i + 1n)), invYs, mhiM, tmp, ((mh === null) ? a1 : cons([255n, mh, y, 177n], a1)));
   }
 }
 
@@ -5059,13 +5058,12 @@ function xaBeX64AvxEmitDeltas1(ivs: unknown, deltaM: unknown, tmp: unknown, acc:
     return acc;
   } else {
     const ent = head(ivs);
-    const r = head(ent);
     const d = tail(ent);
-    const yd = (deltaM.get(r) ?? null);
-    const __th_1 = acc;
-    const __th_2 = xaBeX64AvxEmitAff(tmp, null, nth(1n, d), nth(2n, d), nth(3n, d), __th_1);
-    const __th_3 = xaBeX64AvxV256Bcast(yd, tmp, __th_2);
-    return xaBeX64AvxEmitDeltas1(tail(ivs), deltaM, tmp, __th_3);
+    return xaBeX64AvxEmitDeltas1(tail(ivs), deltaM, tmp, xaBeX64AvxV256Bcast(
+      (deltaM.get(head(ent)) ?? null),
+      tmp,
+      xaBeX64AvxEmitAff(tmp, null, nth(1n, d), nth(2n, d), nth(3n, d), acc)
+    ));
   }
 }
 
@@ -5115,8 +5113,7 @@ function xaBeX64AvxPackIvs(ivVecs: unknown, i: unknown, iv0Ys: unknown, iv1Ys: u
 /** Add invariant affine delta `d = (nil pos neg imm)` into GPR `tmp`. */
 // local
 function xaBeX64AvxEmitAffAdd(tmp: unknown, d: unknown, acc: unknown): unknown {
-  const a1 = xaBeX64AvxEmitAffOps(tmp, 23n, nth(1n, d), acc);
-  const a2 = xaBeX64AvxEmitAffOps(tmp, 24n, nth(2n, d), a1);
+  const a2 = xaBeX64AvxEmitAffOps(tmp, 24n, nth(2n, d), xaBeX64AvxEmitAffOps(tmp, 23n, nth(1n, d), acc));
   const im = nth(3n, d);
   if ((im === 0n)) {
     return a2;
@@ -5133,8 +5130,7 @@ function xaBeX64AvxEmitAccInits(accRoots: unknown, i: unknown, accYs: unknown, a
   } else {
     const rop = nth(1n, head(accRoots));
     const ya = al_vec_ref(accYs, i);
-    const ins = (al_eq(rop, sym("and")) ? [131n, ya, ya, ya] : [113n, ya, ya, ya]);
-    return xaBeX64AvxEmitAccInits(tail(accRoots), al_wrap((i + 1n)), accYs, cons(ins, acc));
+    return xaBeX64AvxEmitAccInits(tail(accRoots), al_wrap((i + 1n)), accYs, cons((al_eq(rop, sym("and")) ? [131n, ya, ya, ya] : [113n, ya, ya, ya]), acc));
   }
 }
 
@@ -5269,8 +5265,7 @@ function xaBeX64AvxEmitV256Mul(a: unknown, b: unknown, tdag: unknown, ivVecs: un
           )
         )
       );
-      const f2 = cons(t1, cons(t2, f1));
-      const d1 = xaBeX64AvxV256Dec(xid, t0, tdag, ivVecs, rem, ivRem, loc, ivYs, deltaM, f2, a1);
+      const d1 = xaBeX64AvxV256Dec(xid, t0, tdag, ivVecs, rem, ivRem, loc, ivYs, deltaM, cons(t1, cons(t2, f1)), a1);
       const d2 = xaBeX64AvxV256Dec(mid, t0, tdag, ivVecs, nth(0n, d1), nth(1n, d1), loc, ivYs, deltaM, nth(2n, d1), nth(3n, d1));
       return cons(t0, d2);
     }
@@ -5299,8 +5294,7 @@ function xaBeX64AvxEmitV256Mul(a: unknown, b: unknown, tdag: unknown, ivVecs: un
         )
       )
     );
-    const f2 = cons(t1, cons(t2, f1));
-    const d1 = xaBeX64AvxV256Dec(a, t0, tdag, ivVecs, rem, ivRem, loc, ivYs, deltaM, f2, a1);
+    const d1 = xaBeX64AvxV256Dec(a, t0, tdag, ivVecs, rem, ivRem, loc, ivYs, deltaM, cons(t1, cons(t2, f1)), a1);
     const d2 = xaBeX64AvxV256Dec(b, t0, tdag, ivVecs, nth(0n, d1), nth(1n, d1), loc, ivYs, deltaM, nth(2n, d1), nth(3n, d1));
     return cons(t0, d2);
   }
@@ -5565,7 +5559,7 @@ function xaBeX64AvxTakeRev(xs: unknown, k: bigint, acc: unknown): unknown {
   }
 }
 
-/** Interleave forward SSE2 instruction list `vxs` evenly across a list of forward scalar lane lists `slanes` onto reversed `acc`. */
+/** Interleave forward AVX2 instruction list `vxs` evenly across a list of forward scalar lane lists `slanes` onto reversed `acc`. */
 // local
 function xaBeX64AvxInterleave(slanes: unknown, vxs: unknown, nRem: bigint, acc: unknown): unknown {
   if ((slanes === null)) {
@@ -5600,10 +5594,7 @@ function xaBeX64AvxFreeGprs(mask: unknown, cands: unknown, acc: unknown): unknow
   }
 }
 
-/**
- * Pair up to `need` stashable GPRs from `cands` (absent from `forbid`) with spare XMMs (keeping `>= 3` XMMs free).
- * Returns `(list stashed-pairs rem-free-xmms)`.
- */
+/** Pair up to `need` stashable GPRs from `cands` (absent from `forbid`) with spare XMMs (keeping `>= 3` XMMs free). */
 // local
 function xaBeX64AvxStashGprs(cands: unknown, forbid: unknown, freeXs: unknown, need: bigint, acc: unknown): unknown {
   if (((cands === null) || (need <= 0n) || (xaListLen(freeXs) <= 3n))) {
@@ -5702,12 +5693,10 @@ function xaBeX64AvxRecoverIvs(ivs: unknown, ivVecs: unknown, iv0Ys: unknown, tmp
   } else {
     const r = head(head(ivs));
     const ivInfo = xaBeX64AvxFindIvVec(r, ivVecs, 0n);
-    const idx = head(ivInfo);
     const o0 = tail(ivInfo);
-    const a1 = cons([260n, r, al_vec_ref(iv0Ys, idx)], acc);
-    const hasOff = (pairp(nth(1n, o0)) || (pairp(nth(2n, o0)) || al_bool((!(nth(3n, o0) === 0n)))));
+    const a1 = cons([260n, r, al_vec_ref(iv0Ys, head(ivInfo))], acc);
     const a2 = (
-      al_truthy(hasOff)
+      (pairp(nth(1n, o0)) || pairp(nth(2n, o0)) || (!(nth(3n, o0) === 0n)))
         ? cons([24n, r, tmp], xaBeX64AvxEmitAff(tmp, null, nth(1n, o0), nth(2n, o0), nth(3n, o0), a1))
         : a1
     );
@@ -5718,18 +5707,14 @@ function xaBeX64AvxRecoverIvs(ivs: unknown, ivVecs: unknown, iv0Ys: unknown, tmp
 /** Recover scalar IV `r` directly from live scalar `r = s_final + o0` as `r - o0` via `tmp`. */
 // local
 function xaBeX64AvxRecoverScIv(r: unknown, o0: unknown, tmp: unknown, acc: unknown): unknown {
-  const hasOff = (pairp(nth(1n, o0)) || (pairp(nth(2n, o0)) || al_bool((!(nth(3n, o0) === 0n)))));
-  if (al_truthy(hasOff)) {
+  if ((pairp(nth(1n, o0)) || pairp(nth(2n, o0)) || (!(nth(3n, o0) === 0n)))) {
     return cons([24n, r, tmp], xaBeX64AvxEmitAff(tmp, null, nth(1n, o0), nth(2n, o0), nth(3n, o0), acc));
   } else {
     return acc;
   }
 }
 
-/**
- * Emit trip-count guard jumping to `skip-lbl` unless strictly more than `4 * vstep` counter units remain (`vstep` when
- * a `jl-i` limit would leave i32): the fixed preheader/epilogue cost loses below about 5 vector steps.
- */
+/** Emit trip-count guard jumping to `skip-lbl` unless strictly more than `4 * vstep` counter units remain. */
 // local
 function xaBeX64AvxEmitGuard(kind: unknown, cnt: unknown, vstep0: unknown, lim: unknown, tmp: unknown, skipLbl: unknown, acc: unknown): unknown {
   return xaBeX64AvxEmitGuardK(kind, cnt, (
@@ -5836,16 +5821,9 @@ function xaBeX64AvxEmitLatch(kind: unknown, cnt: unknown, vstep: unknown, lim: u
       return cons([5n, "l", lbl], cons([10n, cnt, al_wrap((lim - vstep))], cons([11n, cnt, vstep], acc)));
     }
     case sym("jl-r"):
-    {
-      return cons([5n, "l", lbl], cons([22n, cnt, tmp], cons([11n, cnt, vstep], acc)));
-    }
     case sym("jl-m"):
     {
       return cons([5n, "l", lbl], cons([22n, cnt, tmp], cons([11n, cnt, vstep], acc)));
-    }
-    case sym("jg"):
-    {
-      return cons([5n, "g", lbl], cons([12n, cnt, vstep], acc));
     }
     default:
     {
@@ -5858,8 +5836,7 @@ function xaBeX64AvxEmitLatch(kind: unknown, cnt: unknown, vstep: unknown, lim: u
 // local
 function xaBeX64AvxRetargetSc(origRev: unknown, lSc: unknown): unknown {
   const jcc = head(origRev);
-  const nj = [head(jcc), nth(1n, jcc), lSc];
-  return reverse(cons(nj, tail(origRev)));
+  return reverse(cons([head(jcc), nth(1n, jcc), lSc], tail(origRev)));
 }
 
 /** Allocate `k` module-unique numeric local labels from `cmod`, returning `(cons lbls new-cmod)`. */
@@ -6364,7 +6341,155 @@ function xaBeX64AvxCollectLoop(xs: unknown, lHdr: unknown, n: unknown, acc: unkn
   }
 }
 
-/** Build guarded 4-lane 256-bit AVX2 u64 load-prep + serial scalar fold loop IR (reusing 8f AVX2 DAG codegen). */
+/** Retarget final write-only VEX destination in reversed `prep-rev` from `res-y` to `dst-y`, or prepend `vpor`. */
+// local
+function xaBeX64AvxRetargetY(prepRev: unknown, resY: unknown, dstY: unknown): unknown {
+  if ((resY === dstY)) {
+    return prepRev;
+  } else if ((pairp(prepRev) &&
+    (nth(1n, head(prepRev)) === resY) &&
+    al_truthy((() => {
+      switch (head(head(prepRev))) {
+        case 113n:
+        case 172n:
+        case 174n:
+        case 249n:
+        case 250n:
+        case 251n:
+        case 252n:
+        case 253n:
+        case 254n:
+        case 255n:
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()))) {
+    return cons(cons(head(head(prepRev)), cons(dstY, tail(tail(head(prepRev))))), tail(prepRev));
+  } else {
+    return cons([174n, dstY, resY, resY], prepRev);
+  }
+}
+
+/** Emit 4-lane scalar fold of already-prepped 256-bit `pipe-y` via `hi-y`/`t-y`/`k-out`, prepended onto reversed `acc`. */
+// local
+function xaBeX64LfEmitFold4(pipeY: unknown, hiY: unknown, tY: unknown, kOut: unknown, fold: unknown, acc: unknown): unknown {
+  const a1 = xaRevPrepend(fold, cons([260n, kOut, pipeY], cons([258n, hiY, pipeY, 1n], acc)));
+  const a2 = xaRevPrepend(fold, cons([260n, kOut, tY], cons([255n, tY, pipeY, 238n], a1)));
+  const a3 = xaRevPrepend(fold, cons([260n, kOut, hiY], a2));
+  return xaRevPrepend(fold, cons([260n, kOut, tY], cons([255n, tY, hiY, 238n], a3)));
+}
+
+/** Build 4 forward scalar lane lists loading `[base + u-idx + disp + 32 + 8*j]` followed by `lane0`. */
+// local
+function xaBeX64LfScLanes(dst: unknown, base: unknown, uIdx: unknown, disp: unknown, lane0: unknown, j: bigint, acc: unknown): unknown {
+  if ((j < 0n)) {
+    return acc;
+  } else {
+    return xaBeX64LfScLanes(dst, base, uIdx, disp, lane0, al_wrap((j - 1n)), cons(cons([187n, dst, base, uIdx, (disp + al_wrap((32n + al_wrap((8n * j)))))], lane0), acc));
+  }
+}
+
+/** True when scalar fold instruction list `xs` contains an integer multiply (`op 37` or `op 77`). */
+// local
+function xaBeX64LfHasMulP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (((head(head(xs)) === 37n) || (head(head(xs)) === 77n))) {
+    return true;
+  } else {
+    return xaBeX64LfHasMulP(tail(xs));
+  }
+}
+
+/** Build Hybrid Mode 4 (64 B/iter: 1-stage software-pipelined 4-lane AVX2 + 4 interleaved scalar lanes), or nil. */
+// local
+function xaBeX64LfBuildHyb64(lh: unknown, lf: unknown, uIdx: unknown, lim2: unknown, pins: unknown, n2: unknown, tdag: unknown, u1: unknown, origRev: unknown, cmod: unknown): unknown {
+  const kind = nth(0n, lf);
+  const cnt = nth(1n, lf);
+  const lim = nth(2n, lf);
+  const idxR = nth(3n, lf);
+  const step = nth(4n, lf);
+  const base = nth(5n, lf);
+  const disp = nth(6n, lf);
+  const invConsts = nth(8n, lf);
+  const kOut = nth(9n, lf);
+  const kTid = nth(10n, lf);
+  const fold = nth(11n, lf);
+  const dst = nth(15n, lf);
+  const lane0 = nth(16n, lf);
+  const pipeY = n2;
+  const hiY = al_wrap((n2 + 1n));
+  const tY = al_wrap((n2 + 2n));
+  const fys = tail(xaBeX64AvxFreeList(al_wrap((n2 + 3n)), null));
+  const loc0 = i64VecSet(new Array(al_idx(al_len(tdag))).fill(-1n), 0n, 0n);
+  const dr = xaBeX64AvxEmitV256Loop(1n, al_len(tdag), tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
+  if ((dr === null)) {
+    return null;
+  } else {
+    const prepRev = xaBeX64AvxRetargetY(nth(4n, dr), al_vec_ref(nth(0n, dr), kTid), pipeY);
+    const al = xaBeX64AvxAllocLbls(3n, cmod, null);
+    const ls = head(al);
+    const cm1 = tail(al);
+    const lVec = nth(0n, ls);
+    const lSc = nth(1n, ls);
+    const lDone = nth(2n, ls);
+    const p0 = cons(
+      [5n, "ge", lSc],
+      cons((al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]), [[0n, lh]])
+    );
+    const p1 = (
+      al_eq(kind, sym("jl-r"))
+        ? cons([5n, "o", lSc], cons([11n, uIdx, step], cons([1n, uIdx, lim], p0)))
+        : p0
+    );
+    const p2_2 = cons(
+      [5n, "l", lSc],
+      cons(
+        [10n, uIdx, al_wrap((4n * step))],
+        cons(
+          [5n, "o", lSc],
+          cons([24n, uIdx, cnt], cons((al_eq(kind, sym("jl-r")) ? [1n, uIdx, lim] : [4n, uIdx, lim]), p1))
+        )
+      )
+    );
+    const p2b = (
+      al_eq(kind, sym("jl-r"))
+        ? cons([5n, "o", lSc], cons([12n, lim2, al_wrap((2n * step))], cons([1n, lim2, lim], p2_2)))
+        : p2_2
+    );
+    const p3_2 = cons([5n, "e", lSc], cons([28n, uIdx, uIdx], cons([16n, uIdx, "rt_has_avx2_fma"], p2b)));
+    const p4_2 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invConsts, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p3_2));
+    const p5_2 = (
+      (step === 256n)
+        ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p4_2))
+        : cons([1n, uIdx, cnt], p4_2)
+    );
+    const p6_2 = xaAppendFast(prepRev, cons([210n, 0n, base, uIdx, disp, 0n, 3n], p5_2));
+    const b0 = cons([210n, 0n, base, uIdx, (disp + 64n), 0n, 3n], cons([0n, lVec], cons([191n], p6_2)));
+    const b1_2 = xaBeX64LfEmitFold4(pipeY, hiY, tY, kOut, fold, b0);
+    const b2_2 = xaBeX64AvxInterleave(xaBeX64LfScLanes(dst, base, uIdx, disp, lane0, 3n, null), reverse(prepRev), 4n, b1_2);
+    const b3_2 = cons(
+      [5n, "l", lVec],
+      cons(
+        (al_eq(kind, sym("jl-r")) ? [22n, cnt, lim2] : [10n, cnt, (lim - al_wrap((2n * step)))]),
+        cons([11n, cnt, al_wrap((2n * step))], cons([11n, uIdx, 64n], b2_2))
+      )
+    );
+    const e0_2 = xaBeX64LfEmitFold4(pipeY, hiY, tY, kOut, fold, b3_2);
+    const e1_2 = cons([11n, cnt, step], cons([105n], e0_2));
+    const e2_2 = ((idxR >= 0n) ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e1_2)) : e1_2);
+    const e3_2 = cons([5n, "ge", lDone], cons((al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]), e2_2));
+    const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
+    return cons(xaRevPrepend(e3_2, sc), cm1);
+  }
+}
+
+/** Build guarded 4-lane 256-bit AVX2 u64 load-prep + serial scalar fold loop IR (64 B pipelined hybrid when eligible). */
 // local
 function xaBeX64LfBuild(lh: unknown, lf: unknown, entryLive: unknown, exitLive: unknown, origRev: unknown, cmod: unknown): unknown {
   const kind = nth(0n, lf);
@@ -6382,6 +6507,7 @@ function xaBeX64LfBuild(lh: unknown, lf: unknown, entryLive: unknown, exitLive: 
   const laneWm = nth(12n, lf);
   const laneRm = nth(13n, lf);
   const invRm = nth(14n, lf);
+  const lane0 = nth(16n, lf);
   const busy = (48n | (entryLive | (exitLive | (laneWm | (laneRm | (invRm | (al_wrap((1n << (base & 63n))) | (al_wrap((1n << (cnt & 63n))) | (al_eq(kind, sym("jl-r")) ? al_wrap((1n << (lim & 63n))) : 0n)))))))));
   const uCands = xaBeX64AvxFreeGprs(busy, [9n, 10n, 11n, 2n, 8n, 6n, 7n, 0n, 1n], null);
   const limOk = (
@@ -6407,69 +6533,103 @@ function xaBeX64LfBuild(lh: unknown, lf: unknown, entryLive: unknown, exitLive: 
       return null;
     } else {
       const pins = [nth(0n, r0), nth(0n, r1), oy, zy, null, null, null, null, null, null];
-      const fys = tail(xaBeX64AvxFreeList(n2, null));
-      const loc0 = i64VecSet(new Array(al_idx(nt)).fill(-1n), 0n, 0n);
-      const dr = xaBeX64AvxEmitV256Loop(1n, nt, tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
-      if (((dr === null) || (nth(3n, dr) === null) || (tail(nth(3n, dr)) === null))) {
-        return null;
+      const hybOk = (
+        (n2 <= 12n)
+          ? (
+            pairp(lane0)
+              ? (
+                al_truthy(xaBeX64I32Fits((disp + 64n)))
+                  ? (
+                    (!(al_truthy(xaBeX64LfHasMulP(nth(11n, lf)))))
+                      ? (
+                        ((laneRm & al_wrap((1n << (cnt & 63n)))) === 0n)
+                          ? (
+                            ((idxR < 0n) ||
+                              (((idxR === nth(15n, lf)) || ((laneRm & al_wrap((1n << (idxR & 63n)))) === 0n)) &&
+                                ((!(al_eq(kind, sym("jl-r")))) || (!(idxR === lim)))))
+                              ? (al_eq(kind, sym("jl-r")) ? pairp(tail(uCands)) : xaBeX64I32Fits((lim - al_wrap((2n * step)))))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const h64 = (
+        al_truthy(hybOk)
+          ? xaBeX64LfBuildHyb64(lh, lf, uIdx, (al_eq(kind, sym("jl-r")) ? head(tail(uCands)) : -1n), pins, n2, tdag, u1, origRev, cmod)
+          : null
+      );
+      if ((!(h64 === null))) {
+        return h64;
       } else {
-        const resY = al_vec_ref(nth(0n, dr), kTid);
-        const tY = head(nth(3n, dr));
-        const hiY = head(tail(nth(3n, dr)));
-        const al = xaBeX64AvxAllocLbls(3n, cmod, null);
-        const ls = head(al);
-        const cm1 = tail(al);
-        const lVec = nth(0n, ls);
-        const lSc = nth(1n, ls);
-        const lDone = nth(2n, ls);
-        const p0 = cons(
-          [5n, "ge", lSc],
-          cons((al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]), [[0n, lh]])
-        );
-        const p1 = (
-          al_eq(kind, sym("jl-r"))
-            ? cons([5n, "o", lSc], cons([11n, uIdx, step], cons([1n, uIdx, lim], p0)))
-            : p0
-        );
-        const p2_2 = cons(
-          [5n, "l", lSc],
-          cons(
-            [10n, uIdx, al_wrap((4n * step))],
+        const fys = tail(xaBeX64AvxFreeList(n2, null));
+        const loc0 = i64VecSet(new Array(al_idx(nt)).fill(-1n), 0n, 0n);
+        const dr = xaBeX64AvxEmitV256Loop(1n, nt, tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
+        if (((dr === null) || (nth(3n, dr) === null) || (tail(nth(3n, dr)) === null))) {
+          return null;
+        } else {
+          const resY = al_vec_ref(nth(0n, dr), kTid);
+          const tY = head(nth(3n, dr));
+          const hiY = head(tail(nth(3n, dr)));
+          const al = xaBeX64AvxAllocLbls(3n, cmod, null);
+          const ls = head(al);
+          const cm1 = tail(al);
+          const lVec = nth(0n, ls);
+          const lSc = nth(1n, ls);
+          const lDone = nth(2n, ls);
+          const p0 = cons(
+            [5n, "ge", lSc],
+            cons((al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]), [[0n, lh]])
+          );
+          const p1 = (
+            al_eq(kind, sym("jl-r"))
+              ? cons([5n, "o", lSc], cons([11n, uIdx, step], cons([1n, uIdx, lim], p0)))
+              : p0
+          );
+          const p2_2 = cons(
+            [5n, "l", lSc],
             cons(
-              [5n, "o", lSc],
-              cons([24n, uIdx, cnt], cons((al_eq(kind, sym("jl-r")) ? [1n, uIdx, lim] : [4n, uIdx, lim]), p1))
+              [10n, uIdx, al_wrap((4n * step))],
+              cons(
+                [5n, "o", lSc],
+                cons([24n, uIdx, cnt], cons((al_eq(kind, sym("jl-r")) ? [1n, uIdx, lim] : [4n, uIdx, lim]), p1))
+              )
             )
-          )
-        );
-        const p3_2 = cons([5n, "e", lSc], cons([28n, uIdx, uIdx], cons([16n, uIdx, "rt_has_avx2_fma"], p2_2)));
-        const p4_2 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invConsts, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p3_2));
-        const p5_2 = (
-          (step === 256n)
-            ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p4_2))
-            : cons([1n, uIdx, cnt], p4_2)
-        );
-        const b0 = cons([210n, 0n, base, uIdx, disp, 0n, 3n], cons([0n, lVec], cons([191n], p5_2)));
-        const b1_2 = xaAppendFast(nth(4n, dr), b0);
-        const b2_2 = xaRevPrepend(fold, cons([260n, kOut, resY], cons([258n, hiY, resY, 1n], b1_2)));
-        const b3_2 = xaRevPrepend(fold, cons([260n, kOut, tY], cons([255n, tY, resY, 238n], b2_2)));
-        const b4_2 = xaRevPrepend(fold, cons([260n, kOut, hiY], b3_2));
-        const b5 = xaRevPrepend(fold, cons([260n, kOut, tY], cons([255n, tY, hiY, 238n], b4_2)));
-        const b6 = cons(
-          [5n, "l", lVec],
-          cons(
-            (al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]),
-            cons([11n, cnt, step], cons([11n, uIdx, 32n], b5))
-          )
-        );
-        const e0_2 = cons([105n], b6);
-        const e1_2 = (
-          ((idxR >= 0n) && (!((exitLive & al_wrap((1n << (idxR & 63n)))) === 0n)))
-            ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e0_2))
-            : e0_2
-        );
-        const e2_2 = cons([7n, lDone], e1_2);
-        const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
-        return cons(xaRevPrepend(e2_2, sc), cm1);
+          );
+          const p3_2 = cons([5n, "e", lSc], cons([28n, uIdx, uIdx], cons([16n, uIdx, "rt_has_avx2_fma"], p2_2)));
+          const p4_2 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invConsts, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p3_2));
+          const p5_2 = (
+            (step === 256n)
+              ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p4_2))
+              : cons([1n, uIdx, cnt], p4_2)
+          );
+          const b1_2 = xaAppendFast(
+            nth(4n, dr),
+            cons([210n, 0n, base, uIdx, disp, 0n, 3n], cons([0n, lVec], cons([191n], p5_2)))
+          );
+          const b5 = xaBeX64LfEmitFold4(resY, hiY, tY, kOut, fold, b1_2);
+          const b6 = cons(
+            [5n, "l", lVec],
+            cons(
+              (al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]),
+              cons([11n, cnt, step], cons([11n, uIdx, 32n], b5))
+            )
+          );
+          const e0_2 = cons([105n], b6);
+          const e1_2 = (
+            ((idxR >= 0n) && (!((exitLive & al_wrap((1n << (idxR & 63n)))) === 0n)))
+              ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e0_2))
+              : e0_2
+          );
+          const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
+          return cons(xaRevPrepend(cons([7n, lDone], e1_2), sc), cm1);
+        }
       }
     }
   }
@@ -6553,14 +6713,52 @@ function xaBeX64StEmitGuards(lh: unknown, kind: unknown, cnt: unknown, lim: unkn
   return cons([5n, "e", lSc], cons([28n, gTmp, gTmp], cons([16n, gTmp, "rt_has_avx2_fma"], a2)));
 }
 
-/** Emit 1 or 2 stripes of Mode 5H (hybrid AVX2 load-prep + 4-GPR scalar fold) onto reversed `acc`. */
+/** Build 4 forward lane extract+fold lists for prepped Mode 5H vector `py`. */
+// local
+function xaBeX64StFoldLanes(py: unknown, hi: unknown, ty: unknown, k: unknown, vs: unknown, fops: unknown): unknown {
+  return [
+    cons(
+      [258n, hi, py, 1n],
+      cons([260n, k, py], reverse(xaBeX64StEmitFold(nth(0n, vs), k, fops, null)))
+    ),
+    cons(
+      [255n, ty, py, 238n],
+      cons([260n, k, ty], reverse(xaBeX64StEmitFold(nth(1n, vs), k, fops, null)))
+    ),
+    cons([260n, k, hi], reverse(xaBeX64StEmitFold(nth(2n, vs), k, fops, null))),
+    cons(
+      [255n, ty, hi, 238n],
+      cons([260n, k, ty], reverse(xaBeX64StEmitFold(nth(3n, vs), k, fops, null)))
+    )
+  ];
+}
+
+/** Emit one software-pipelined Mode 5H step: load `[base+u-idx+ndisp]` and interleave next prep with folding `psrc`. */
+// local
+function xaBeX64StPipeStep(base: unknown, uIdx: unknown, ndisp: unknown, prepFwd: unknown, psrc: unknown, pdst: unknown, hi: unknown, ty: unknown, k: unknown, vs: unknown, fops: unknown, acc: unknown): unknown {
+  const fs = xaBeX64StFoldLanes(psrc, hi, ty, k, vs, fops);
+  const a0 = cons([210n, 0n, base, uIdx, ndisp, 0n, 3n], acc);
+  if ((psrc === pdst)) {
+    return xaBeX64AvxInterleave([xaAppendFast(nth(0n, fs), nth(1n, fs)), nth(2n, fs), nth(3n, fs)], prepFwd, 3n, a0);
+  } else {
+    return xaBeX64AvxInterleave(fs, prepFwd, 4n, a0);
+  }
+}
+
+/** Emit epilogue-only 4-lane scalar fold of Mode 5H prepped vector `py` onto reversed `acc`. */
+// local
+function xaBeX64StFoldOnly(py: unknown, hi: unknown, ty: unknown, k: unknown, vs: unknown, fops: unknown, acc: unknown): unknown {
+  const fs = xaBeX64StFoldLanes(py, hi, ty, k, vs, fops);
+  return xaRevPrepend(
+    nth(3n, fs),
+    xaRevPrepend(nth(2n, fs), xaRevPrepend(nth(1n, fs), xaRevPrepend(nth(0n, fs), acc)))
+  );
+}
+
+/** Emit 1 or 2 unpipelined stripes of Mode 5H onto reversed `acc`. */
 // local
 function xaBeX64StEmitHyb(base: unknown, uIdx: unknown, disp: unknown, ns: bigint, prepRev: unknown, resY: unknown, tY: unknown, hiY: unknown, kTmp: unknown, vs: unknown, fops: unknown, acc: unknown): unknown {
-  const b0 = xaAppendFast(prepRev, cons([210n, 0n, base, uIdx, disp, 0n, 3n], acc));
-  const b1_2 = xaBeX64StEmitFold(nth(0n, vs), kTmp, fops, cons([260n, kTmp, resY], cons([258n, hiY, resY, 1n], b0)));
-  const b2_2 = xaBeX64StEmitFold(nth(1n, vs), kTmp, fops, cons([260n, kTmp, tY], cons([255n, tY, resY, 238n], b1_2)));
-  const b3_2 = xaBeX64StEmitFold(nth(2n, vs), kTmp, fops, cons([260n, kTmp, hiY], b2_2));
-  const b4_2 = xaBeX64StEmitFold(nth(3n, vs), kTmp, fops, cons([260n, kTmp, tY], cons([255n, tY, hiY, 238n], b3_2)));
+  const b4_2 = xaBeX64StFoldOnly(resY, hiY, tY, kTmp, vs, fops, xaAppendFast(prepRev, cons([210n, 0n, base, uIdx, disp, 0n, 3n], acc)));
   if ((ns <= 1n)) {
     return b4_2;
   } else {
@@ -6580,7 +6778,91 @@ function xaBeX64StEmitPure(base: unknown, uIdx: unknown, disp: unknown, ns: bigi
   }
 }
 
-/** Build guarded Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H) loop IR. */
+/** Build software-pipelined Mode 5H loop IR (`ns=2` 64 B/iter ping-pong or `ns=1` 32 B/iter), or nil on YMM exhaustion. */
+// local
+function xaBeX64StBuildPipe(lh: unknown, st: unknown, exitLive: unknown, origRev: unknown, cmod: unknown, gTmp: unknown, uIdx: unknown, kTmp: unknown, lim2: unknown, pins: unknown, n2: unknown, tdag: unknown, invs: unknown, rtid: unknown, u1: unknown, fops: unknown): unknown {
+  const kind = nth(0n, st);
+  const cnt = nth(1n, st);
+  const lim = nth(2n, st);
+  const idxR = nth(3n, st);
+  const copyR = nth(4n, st);
+  const step = nth(5n, st);
+  const tgd = nth(6n, st);
+  const ns = nth(7n, st);
+  const base = nth(8n, st);
+  const disp = nth(9n, st);
+  const vs = nth(10n, st);
+  const limR = (al_eq(kind, sym("jl-m")) ? tail(lim) : lim2);
+  const pa = n2;
+  const pb = ((ns === 2n) ? al_wrap((n2 + 1n)) : n2);
+  const hi = ((ns === 2n) ? al_wrap((n2 + 2n)) : al_wrap((n2 + 1n)));
+  const ty = al_wrap((hi + 1n));
+  const fys = tail(xaBeX64AvxFreeList(al_wrap((ty + 1n)), null));
+  const loc0 = i64VecSet(new Array(al_idx(al_len(tdag))).fill(-1n), 0n, 0n);
+  const dr = xaBeX64AvxEmitV256Loop(1n, al_len(tdag), tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
+  if ((dr === null)) {
+    return null;
+  } else {
+    const resY = al_vec_ref(nth(0n, dr), rtid);
+    const paRev = xaBeX64AvxRetargetY(nth(4n, dr), resY, pa);
+    const pbRev = ((ns === 2n) ? xaBeX64AvxRetargetY(nth(4n, dr), resY, pb) : paRev);
+    const paFwd = reverse(paRev);
+    const pbFwd = reverse(pbRev);
+    const al = xaBeX64AvxAllocLbls(3n, cmod, null);
+    const ls = head(al);
+    const cm1 = tail(al);
+    const lVec = nth(0n, ls);
+    const lSc = nth(1n, ls);
+    const lDone = nth(2n, ls);
+    const p0 = xaBeX64StEmitGuards(lh, kind, cnt, lim, step, gTmp, lSc);
+    const p1 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invs, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p0));
+    const p3_2 = (al_eq(kind, sym("jl-m")) ? cons([12n, limR, step], cons([2n, limR, 5n, head(lim)], p1)) : (al_eq(kind, sym("jl-r")) ? cons([12n, lim2, step], cons([1n, lim2, lim], p1)) : p1));
+    const p4_2 = (
+      al_truthy(tgd)
+        ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p3_2))
+        : cons([1n, uIdx, cnt], p3_2)
+    );
+    const p5_2 = xaAppendFast(paRev, cons([210n, 0n, base, uIdx, disp, 0n, 3n], p4_2));
+    const b0 = cons([0n, lVec], cons([191n], p5_2));
+    const b1_2 = (
+      (ns === 2n)
+        ? xaBeX64StPipeStep(base, uIdx, (disp + 64n), paFwd, pb, pa, hi, ty, kTmp, vs, fops, xaBeX64StPipeStep(base, uIdx, (disp + 32n), pbFwd, pa, pb, hi, ty, kTmp, vs, fops, b0))
+        : xaBeX64StPipeStep(base, uIdx, (disp + 32n), paFwd, pa, pa, hi, ty, kTmp, vs, fops, b0)
+    );
+    const b2_2 = cons(
+      [5n, "l", lVec],
+      cons(
+        (al_eq(kind, sym("jl-i")) ? [10n, cnt, (lim - step)] : [22n, cnt, limR]),
+        cons([11n, cnt, step], cons([11n, uIdx, al_wrap((32n * ns))], b1_2))
+      )
+    );
+    const ep0 = (
+      (ns === 2n)
+        ? xaBeX64StFoldOnly(pb, hi, ty, kTmp, vs, fops, xaBeX64StPipeStep(base, uIdx, (disp + 32n), pbFwd, pa, pb, hi, ty, kTmp, vs, fops, b2_2))
+        : xaBeX64StFoldOnly(pa, hi, ty, kTmp, vs, fops, b2_2)
+    );
+    const e1_2 = cons([105n], cons([11n, cnt, step], ep0));
+    const e1b = (
+      (al_eq(kind, sym("jl-m")) && (!((exitLive & al_wrap((1n << (limR & 63n)))) === 0n)))
+        ? cons([11n, limR, step], e1_2)
+        : e1_2
+    );
+    const e2_2 = (
+      ((copyR >= 0n) && (!((exitLive & al_wrap((1n << (copyR & 63n)))) === 0n)))
+        ? cons([1n, copyR, cnt], e1b)
+        : e1b
+    );
+    const e3_2 = (
+      ((idxR >= 0n) && (!((exitLive & al_wrap((1n << (idxR & 63n)))) === 0n)))
+        ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e2_2))
+        : e2_2
+    );
+    const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
+    return cons(xaRevPrepend(cons([7n, lDone], e3_2), sc), cm1);
+  }
+}
+
+/** Build guarded Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or software-pipelined Hybrid 5H) loop IR. */
 // local
 function xaBeX64StBuild(lh: unknown, st: unknown, entryLive: unknown, exitLive: unknown, origRev: unknown, cmod: unknown): unknown {
   const kind = nth(0n, st);
@@ -6601,10 +6883,8 @@ function xaBeX64StBuild(lh: unknown, st: unknown, entryLive: unknown, exitLive: 
   const limR = (al_eq(kind, sym("jl-r")) ? lim : (al_eq(kind, sym("jl-m")) ? tail(lim) : -1n));
   const ciM = (((copyR >= 0n) ? al_wrap((1n << (copyR & 63n))) : 0n) | ((idxR >= 0n) ? al_wrap((1n << (idxR & 63n))) : 0n));
   const coreM = (48n | (al_wrap((1n << (base & 63n))) | (al_wrap((1n << (cnt & 63n))) | (vM | (invRm | (al_eq(kind, sym("jl-r")) ? al_wrap((1n << (lim & 63n))) : 0n))))));
-  const gBusy = (coreM | (entryLive | (exitLive | ciM)));
-  const gCs = xaBeX64AvxFreeGprs(gBusy, [11n, 10n, 9n, 2n, 8n, 6n, 7n, 0n, 1n], null);
-  const vBusy = (coreM | ((exitLive & (65535n ^ ciM)) | ((limR >= 0n) ? al_wrap((1n << (limR & 63n))) : 0n)));
-  const vCs = xaBeX64AvxFreeGprs(vBusy, [0n, 2n, 9n, 10n, 11n, 8n, 6n, 7n, 1n], null);
+  const gCs = xaBeX64AvxFreeGprs((coreM | (entryLive | (exitLive | ciM))), [11n, 10n, 9n, 2n, 8n, 6n, 7n, 0n, 1n], null);
+  const vCs = xaBeX64AvxFreeGprs((coreM | ((exitLive & (65535n ^ ciM)) | ((limR >= 0n) ? al_wrap((1n << (limR & 63n))) : 0n))), [0n, 2n, 9n, 10n, 11n, 8n, 6n, 7n, 1n], null);
   const limOk = (
     al_truthy(xaBeX64I32Fits((4n * step)))
       ? ((!(al_eq(kind, sym("jl-i")))) ? true : xaBeX64I32Fits((lim + step)))
@@ -6636,96 +6916,118 @@ function xaBeX64StBuild(lh: unknown, st: unknown, entryLive: unknown, exitLive: 
       return null;
     } else {
       const pins = [nth(0n, r0), nth(0n, r1), oy, zy, null, null, null, null, null, null];
-      const ymmV = (al_truthy(pureP) ? n2 : -1n);
-      const fys = tail(xaBeX64AvxFreeList((al_truthy(pureP) ? al_wrap((n2 + 1n)) : n2), null));
-      const loc0 = (() => {
-        const l = i64VecSet(new Array(al_idx(nt)).fill(-1n), 0n, 0n);
-        if (al_truthy(pureP)) {
-          return i64VecSet(l, 1n, ymmV);
-        } else {
-          return l;
-        }
-      })();
-      const dr = xaBeX64AvxEmitV256Loop((al_truthy(pureP) ? 2n : 1n), nt, tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
-      if (((dr === null) ||
-        ((!al_truthy(pureP)) && ((nth(3n, dr) === null) || (tail(nth(3n, dr)) === null))))) {
-        return null;
-      } else {
-        const resY = al_vec_ref(nth(0n, dr), rtid);
-        const al = xaBeX64AvxAllocLbls(3n, cmod, null);
-        const ls = head(al);
-        const cm1 = tail(al);
-        const lVec = nth(0n, ls);
-        const lSc = nth(1n, ls);
-        const lDone = nth(2n, ls);
-        const p0 = xaBeX64StEmitGuards(lh, kind, cnt, lim, step, gTmp, lSc);
-        const p1 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invs, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p0));
-        const p2_2 = (
-          (!al_truthy(pureP))
-            ? p1
-            : cons(
-              [257n, ymmV, ymmV, 0n, 1n],
-              cons(
-                [252n, 0n, 0n, 1n],
-                cons(
-                  [259n, 1n, nth(3n, vs)],
-                  cons(
-                    [259n, 0n, nth(2n, vs)],
-                    cons([252n, ymmV, ymmV, 0n], cons([259n, 0n, nth(1n, vs)], cons([259n, ymmV, nth(0n, vs)], p1)))
-                  )
-                )
+      const pipeOk = (
+        (!al_truthy(pureP))
+          ? (
+            (al_wrap((n2 + ((ns === 2n) ? 4n : 3n))) <= 14n)
+              ? (
+                al_truthy(xaBeX64I32Fits((disp + al_wrap((32n * ns)))))
+                  ? (al_eq(kind, sym("jl-m")) ? true : (al_eq(kind, sym("jl-i")) ? xaBeX64I32Fits((lim - step)) : pairp(tail(tail(vCs)))))
+                  : null
               )
-            )
-        );
-        const p3_2 = (al_eq(kind, sym("jl-m")) ? cons([2n, limR, 5n, head(lim)], p2_2) : p2_2);
-        const p4_2 = (
-          al_truthy(tgd)
-            ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p3_2))
-            : cons([1n, uIdx, cnt], p3_2)
-        );
-        const b0 = cons([0n, lVec], cons([191n], p4_2));
-        const b1_2 = (
-          al_truthy(pureP)
-            ? xaBeX64StEmitPure(base, uIdx, disp, ns, nth(4n, dr), resY, ymmV, b0)
-            : xaBeX64StEmitHyb(base, uIdx, disp, ns, nth(4n, dr), resY, head(nth(3n, dr)), head(tail(nth(3n, dr))), kTmp, vs, nth(4n, mode), b0)
-        );
-        const b2_2 = cons(
-          [5n, "l", lVec],
-          cons(
-            (al_eq(kind, sym("jl-i")) ? [10n, cnt, lim] : [22n, cnt, limR]),
-            cons([11n, cnt, step], cons([11n, uIdx, al_wrap((32n * ns))], b1_2))
+              : null
           )
-        );
-        const e0_2 = (
-          (!al_truthy(pureP))
-            ? b2_2
-            : cons(
-              [260n, nth(3n, vs), 1n],
-              cons(
-                [255n, 1n, 0n, 238n],
+          : null
+      );
+      const pp = (
+        al_truthy(pipeOk)
+          ? xaBeX64StBuildPipe(lh, st, exitLive, origRev, cmod, gTmp, uIdx, kTmp, (al_eq(kind, sym("jl-r")) ? nth(2n, vCs) : -1n), pins, n2, tdag, invs, rtid, u1, nth(4n, mode))
+          : null
+      );
+      if ((!(pp === null))) {
+        return pp;
+      } else {
+        const ymmV = (al_truthy(pureP) ? n2 : -1n);
+        const fys = tail(xaBeX64AvxFreeList((al_truthy(pureP) ? al_wrap((n2 + 1n)) : n2), null));
+        const loc0 = (() => {
+          const l = i64VecSet(new Array(al_idx(nt)).fill(-1n), 0n, 0n);
+          if (al_truthy(pureP)) {
+            return i64VecSet(l, 1n, ymmV);
+          } else {
+            return l;
+          }
+        })();
+        const dr = xaBeX64AvxEmitV256Loop((al_truthy(pureP) ? 2n : 1n), nt, tdag, null, u1, new Array(al_idx(1n)).fill(0n), loc0, pins, null, null, fys, null);
+        if (((dr === null) ||
+          ((!al_truthy(pureP)) && ((nth(3n, dr) === null) || (tail(nth(3n, dr)) === null))))) {
+          return null;
+        } else {
+          const resY = al_vec_ref(nth(0n, dr), rtid);
+          const al = xaBeX64AvxAllocLbls(3n, cmod, null);
+          const ls = head(al);
+          const cm1 = tail(al);
+          const lVec = nth(0n, ls);
+          const lSc = nth(1n, ls);
+          const lDone = nth(2n, ls);
+          const p0 = xaBeX64StEmitGuards(lh, kind, cnt, lim, step, gTmp, lSc);
+          const p1 = xaBeX64AvxEmitV256Masks(pins, xaBeX64AvxEmitConsts(invs, 0n, al_vec_ref(pins, 0n), al_vec_ref(pins, 1n), uIdx, p0));
+          const p2_2 = (
+            (!al_truthy(pureP))
+              ? p1
+              : cons(
+                [257n, ymmV, ymmV, 0n, 1n],
                 cons(
-                  [260n, nth(2n, vs), 0n],
+                  [252n, 0n, 0n, 1n],
                   cons(
-                    [260n, nth(1n, vs), 1n],
-                    cons([255n, 1n, ymmV, 238n], cons([260n, nth(0n, vs), ymmV], cons([258n, 0n, ymmV, 1n], b2_2)))
+                    [259n, 1n, nth(3n, vs)],
+                    cons(
+                      [259n, 0n, nth(2n, vs)],
+                      cons([252n, ymmV, ymmV, 0n], cons([259n, 0n, nth(1n, vs)], cons([259n, ymmV, nth(0n, vs)], p1)))
+                    )
                   )
                 )
               )
+          );
+          const p3_2 = (al_eq(kind, sym("jl-m")) ? cons([2n, limR, 5n, head(lim)], p2_2) : p2_2);
+          const p4_2 = (
+            al_truthy(tgd)
+              ? cons([36n, uIdx, 3n], cons([1n, uIdx, cnt], p3_2))
+              : cons([1n, uIdx, cnt], p3_2)
+          );
+          const b0 = cons([0n, lVec], cons([191n], p4_2));
+          const b1_2 = (
+            al_truthy(pureP)
+              ? xaBeX64StEmitPure(base, uIdx, disp, ns, nth(4n, dr), resY, ymmV, b0)
+              : xaBeX64StEmitHyb(base, uIdx, disp, ns, nth(4n, dr), resY, head(nth(3n, dr)), head(tail(nth(3n, dr))), kTmp, vs, nth(4n, mode), b0)
+          );
+          const b2_2 = cons(
+            [5n, "l", lVec],
+            cons(
+              (al_eq(kind, sym("jl-i")) ? [10n, cnt, lim] : [22n, cnt, limR]),
+              cons([11n, cnt, step], cons([11n, uIdx, al_wrap((32n * ns))], b1_2))
             )
-        );
-        const e1_2 = cons([105n], e0_2);
-        const e2_2 = (
-          ((copyR >= 0n) && (!((exitLive & al_wrap((1n << (copyR & 63n)))) === 0n)))
-            ? cons([1n, copyR, cnt], e1_2)
-            : e1_2
-        );
-        const e3_2 = (
-          ((idxR >= 0n) && (!((exitLive & al_wrap((1n << (idxR & 63n)))) === 0n)))
-            ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e2_2))
-            : e2_2
-        );
-        const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
-        return cons(xaRevPrepend(cons([7n, lDone], e3_2), sc), cm1);
+          );
+          const e0_2 = (
+            (!al_truthy(pureP))
+              ? b2_2
+              : cons(
+                [260n, nth(3n, vs), 1n],
+                cons(
+                  [255n, 1n, 0n, 238n],
+                  cons(
+                    [260n, nth(2n, vs), 0n],
+                    cons(
+                      [260n, nth(1n, vs), 1n],
+                      cons([255n, 1n, ymmV, 238n], cons([260n, nth(0n, vs), ymmV], cons([258n, 0n, ymmV, 1n], b2_2)))
+                    )
+                  )
+                )
+              )
+          );
+          const e1_2 = cons([105n], e0_2);
+          const e2_2 = (
+            ((copyR >= 0n) && (!((exitLive & al_wrap((1n << (copyR & 63n)))) === 0n)))
+              ? cons([1n, copyR, cnt], e1_2)
+              : e1_2
+          );
+          const e3_2 = (
+            ((idxR >= 0n) && (!((exitLive & al_wrap((1n << (idxR & 63n)))) === 0n)))
+              ? cons([36n, idxR, 3n], cons([1n, idxR, cnt], e2_2))
+              : e2_2
+          );
+          const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
+          return cons(xaRevPrepend(cons([7n, lDone], e3_2), sc), cm1);
+        }
       }
     }
   }
@@ -6733,7 +7035,7 @@ function xaBeX64StBuild(lh: unknown, st: unknown, entryLive: unknown, exitLive: 
 
 /** Walk IR `xs`, rewriting eligible single-block counted loops (up to `budget` loops per function). */
 // local
-function xaBeX64AvxRewriteIr(xs: unknown, irAll: unknown, prevLblP: unknown, blks: unknown, nb: unknown, lblToBid: unknown, liveInM: unknown, retMask: unknown, cmod: unknown, budget: bigint, chg: unknown, acc: unknown): unknown {
+function xaBeX64AvxRewriteIr(xs: unknown, irAll: unknown, prevLblP: unknown, blks: unknown, nb: unknown, lblToBid: unknown, liveInM: unknown, retMask: unknown, rawHi: bigint, cmod: unknown, budget: bigint, chg: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return [reverse(acc), cmod, chg];
   } else {
@@ -6749,7 +7051,7 @@ function xaBeX64AvxRewriteIr(xs: unknown, irAll: unknown, prevLblP: unknown, blk
       const col = xaBeX64AvxCollectLoop(r1, lh, 0n, null);
       const bid = ((col === null) ? null : (lblToBid.get(lh) ?? null));
       if (((col === null) || (bid === null))) {
-        return xaBeX64AvxRewriteIr(r1, irAll, true, blks, nb, lblToBid, liveInM, retMask, cmod, budget, chg, cons(ins, acc));
+        return xaBeX64AvxRewriteIr(r1, irAll, true, blks, nb, lblToBid, liveInM, retMask, rawHi, cmod, budget, chg, cons(ins, acc));
       } else {
         const origRev = head(col);
         const afterJcc = tail(col);
@@ -6768,7 +7070,7 @@ function xaBeX64AvxRewriteIr(xs: unknown, irAll: unknown, prevLblP: unknown, blk
           if ((!(lf === null))) {
             return xaBeX64LfBuild(lh, lf, entryLive, exitLive, origRev, cmod);
           } else {
-            const st = xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, rc);
+            const st = xaBeX64StAnalyzeX(origRev, afterJcc, acc, entryLive, exitLive, rc, irAll, lh, rawHi);
             if ((st === null)) {
               return null;
             } else {
@@ -6777,20 +7079,20 @@ function xaBeX64AvxRewriteIr(xs: unknown, irAll: unknown, prevLblP: unknown, blk
           }
         })()));
         if ((built === null)) {
-          return xaBeX64AvxRewriteIr(r1, irAll, true, blks, nb, lblToBid, liveInM, retMask, cmod, budget, chg, cons(ins, acc));
+          return xaBeX64AvxRewriteIr(r1, irAll, true, blks, nb, lblToBid, liveInM, retMask, rawHi, cmod, budget, chg, cons(ins, acc));
         } else {
-          return xaBeX64AvxRewriteIr(afterJcc, irAll, null, blks, nb, lblToBid, liveInM, retMask, tail(built), al_wrap((budget - 1n)), true, xaRevPrepend(head(built), acc));
+          return xaBeX64AvxRewriteIr(afterJcc, irAll, null, blks, nb, lblToBid, liveInM, retMask, rawHi, tail(built), al_wrap((budget - 1n)), true, xaRevPrepend(head(built), acc));
         }
       }
     } else {
-      return xaBeX64AvxRewriteIr(r1, irAll, al_bool((op === 0n)), blks, nb, lblToBid, liveInM, retMask, cmod, budget, chg, cons(ins, acc));
+      return xaBeX64AvxRewriteIr(r1, irAll, al_bool((op === 0n)), blks, nb, lblToBid, liveInM, retMask, rawHi, cmod, budget, chg, cons(ins, acc));
     }
   }
 }
 
 /**
  * General-purpose x86-64 Hybrid Scalar + 256-bit AVX2 counted-loop auto-vectorizer over `(cons ir cmod)`.
- * Vectorizes pure 64-bit integer affine-IV + associative-reduction loops behind `rt_has_avx2_fma` using first-class MIR opcodes.
+ * Vectorizes pure 64-bit integer affine-IV, load-prep+fold, and 4-lane stripe loops behind `rt_has_avx2_fma`.
  */
 export function xaBeX64Avx2VecWrap(pair: unknown, airFn: unknown, fr: unknown): unknown {
   const ir = head(pair);
@@ -6810,10 +7112,27 @@ export function xaBeX64Avx2VecWrap(pair: unknown, airFn: unknown, fr: unknown): 
       const blks = xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null);
       const nb = al_len(blks);
       const liveInM = xaBeX64LvSolve(blks, nb);
+      const rhi0 = (
+        ((fr === null) ||
+          al_truthy(xaBeX64FrFramelessP(fr)) ||
+          (!(xaBeX64FrProfFid(fr) === null)) ||
+          (xaBeX64FrAllocaBase(fr) < 0n))
+          ? 0n
+          : al_wrap((0n - al_wrap((xaBeX64FrTopUsed(fr) + al_wrap((8n * xaListLen(xaBeX64FrSavedRawOffs(fr))))))))
+      );
+      const rhi = (
+        ((rhi0 < 0n) &&
+          al_truthy((() => {
+            const ok = xaBeX64LrFnOk(ir, rhi0, -1000000000n, true);
+            return ((!(ok === null)) ? tail(ok) : null);
+          })()))
+          ? rhi0
+          : 0n
+      );
       if ((liveInM === null)) {
         return pair;
       } else {
-        const rw = xaBeX64AvxRewriteIr(ir, ir, null, blks, nb, lblToBid, liveInM, retMask, cmod, 4n, null, null);
+        const rw = xaBeX64AvxRewriteIr(ir, ir, null, blks, nb, lblToBid, liveInM, retMask, rhi, cmod, 4n, null, null);
         if (al_truthy(nth(2n, rw))) {
           return cons(nth(0n, rw), nth(1n, rw));
         } else {

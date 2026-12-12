@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 169 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -280,6 +280,25 @@ export function xarFormatMs(dtNs: unknown): unknown {
 export function xarRegularFileP(path: unknown): unknown {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
+}
+
+/** Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES). */
+/** @caps (!fs-ro !try) */
+export function xarTryRegularFileP(path: string): boolean {
+  const r = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const st = al_at(r, 1n);
+    return (
+      al_bool((!(st === null))) &&
+      (al_bool((!(al_truthy(nth(3n, st))))) && al_bool(((nth(2n, st) & 61440n) === 32768n)))
+    );
+  }
 }
 
 /** Unlink a temporary file only if the path is non-nil and refers to an existing regular file. */

@@ -1167,13 +1167,13 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     } else if (al_eq(item, true)) {
       return xar_fmt_compact_flat_loop(rem, al_cons("t", out));
     } else if (al_is_sym(item)) {
-      return xar_fmt_compact_flat_loop(rem, al_cons(al_str(item), out));
+      return xar_fmt_compact_flat_loop(rem, al_cons(al_format_sexp(item), out));
     } else if (al_is_int(item)) {
       return xar_fmt_compact_flat_loop(rem, al_cons(al_str(item), out));
     } else if (al_is_f64(item)) {
       return xar_fmt_compact_flat_loop(rem, al_cons(al_str(item), out));
     } else if (al_is_str(item)) {
-      return xar_fmt_compact_flat_loop(rem, al_cons(xar_escape_str(item), out));
+      return xar_fmt_compact_flat_loop(rem, al_cons(al_format_sexp(item), out));
     } else if (al_is_vec(item)) {
       const auto relems = al_reverse(xar_vec_to_list(item));
       const auto s1 = al_cons(al_cons(int64_t{0}, ")"), rem);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 248 fns, 0 structs | 54 effectful]
+// [Alien pure view (ts) | 249 fns, 0 structs | 55 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -929,6 +929,21 @@ export function xacTryLstat(path: string): unknown {
     return al_at(r, 1n);
   } else {
     return null;
+  }
+}
+
+/** Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES. */
+/** @caps (!fs-ro !try) */
+export function xacTryReadFile(path: string): XacResult<unknown> {
+  const r = xaTry(
+    (() => {
+      return readFile(path);
+    })
+  );
+  if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")))) {
+    return cons(true, al_at(r, 1n));
+  } else {
+    return cons(null, ("cannot read file: " + path));
   }
 }
 

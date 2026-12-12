@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -224,6 +224,19 @@ def xar_format_ms(dt_ns):
 def xar_regular_file_p(path):
     st = sys_stat(path)
     return (al_bool((not (st is None))) and al_bool((not al_truthy(nth(3, st)))))
+
+# Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+# !caps: (!fs-ro !try)
+def xar_try_regular_file_p(path: str) -> bool:
+    r = xa_try((lambda : sys_stat(path)))
+    if (not (vecp(r) and al_eq(al_at(r, 0), sym("ok")))):
+        return None
+    else:
+        st = al_at(r, 1)
+        return (
+            al_bool((not (st is None))) and
+            (al_bool((not al_truthy(nth(3, st)))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
+        )
 
 # Unlink a temporary file only if the path is non-nil and refers to an existing regular file.
 # !caps: !fs

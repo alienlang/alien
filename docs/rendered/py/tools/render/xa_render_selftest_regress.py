@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 67 fns, 0 structs | 29 effectful]
-# effects: sys-exec=10
+# effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3688,11 +3688,32 @@ def xar_st_render_esc_inject(td):
             if ((nodeb is None) or al_num_eq(al_len(nodeb), 0))
             else al_bool(al_num_eq(head(sys_exec([nodeb, "--check", jsf], "")), 0))
         )
+        el_a = xar_path_join(td, "esc_eloop_a.aln")
+        el_b = xar_path_join(td, "esc_eloop_b.aln")
+        ff = xar_path_join(td, "esc_fifo.aln")
+        _la = sys_exec(["/bin/ln", "-s", el_b, el_a], "")
+        _lb = sys_exec(["/bin/ln", "-s", el_a, el_b], "")
+        mkf = sys_exec(["/usr/bin/mkfifo", ff], "")
+        fs_ok = (
+            (
+                al_bool((not al_truthy(xar_try_regular_file_p(el_a)))) and
+                (
+                    al_bool((not al_truthy(xar_try_regular_file_p("/dev/null")))) and
+                    (al_bool((not al_num_eq(head(mkf), 0))) or al_bool((not al_truthy(xar_try_regular_file_p(ff)))))
+                )
+            )
+            if al_truthy(xar_try_regular_file_p(pyf))
+            else None
+        )
         ok = (
             (
                 (
                     (
-                        ((js_syn if al_truthy(py_syn) else None) if al_truthy(other_ok) else None)
+                        (
+                            ((fs_ok if al_truthy(js_syn) else None) if al_truthy(py_syn) else None)
+                            if al_truthy(other_ok)
+                            else None
+                        )
                         if al_truthy(cpp_ok)
                         else None
                     )
@@ -3705,15 +3726,16 @@ def xar_st_render_esc_inject(td):
             if al_truthy(rs_ok)
             else None
         )
+        sys_exec(["/bin/rm", "-f", "--", el_a, el_b, ff], "")
         xar_safe_unlink(pyf)
         xar_safe_unlink(jsf)
         return xar_st_report(
             "render-esc-inject",
             ok,
             (
-                "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
+                "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok"
                 if al_truthy(ok)
-                else ("rs=" + xar_st_m_tf(rs_ok) + " py=" + xar_st_m_tf(py_ok) + " js=" + xar_st_m_tf(js_ok) + " cpp=" + xar_st_m_tf(cpp_ok) + " other=" + xar_st_m_tf(other_ok) + " pysyn=" + xar_st_m_tf(py_syn) + " jssyn=" + xar_st_m_tf(js_syn))
+                else ("rs=" + xar_st_m_tf(rs_ok) + " py=" + xar_st_m_tf(py_ok) + " js=" + xar_st_m_tf(js_ok) + " cpp=" + xar_st_m_tf(cpp_ok) + " other=" + xar_st_m_tf(other_ok) + " pysyn=" + xar_st_m_tf(py_syn) + " jssyn=" + xar_st_m_tf(js_syn) + " fs=" + xar_st_m_tf(fs_ok))
             )
         )
 
@@ -3783,11 +3805,22 @@ def xar_st_render_malformed():
         cons("dot-progn", "(def f () (progn 1 . 2))\n")
     ]
     fail = xar_st_malformed_loop(cases, langs)
-    ok = al_bool(al_num_eq(al_len(fail), 0))
+    cf1 = [sym("def"), string_to_symbol("a b"), None, (bytes_byte(1) + "hi")]
+    cf2 = [sym("def"), string_to_symbol("x)y;1"), None, string_to_symbol("123")]
+    cr1 = try_parse_lisp(xar_fmt_compact_flat(cf1))
+    cr2 = try_parse_lisp(xar_fmt_compact_flat(cf2))
+    cmp_ok = (
+        al_eq(al_at(cr1, 0), sym("ok")) and
+        (
+            al_equal(head(al_at(cr1, 1)), cf1) and
+            (al_eq(al_at(cr2, 0), sym("ok")) and al_equal(head(al_at(cr2, 1)), cf2))
+        )
+    )
+    ok = (cmp_ok if al_num_eq(al_len(fail), 0) else None)
     return xar_st_report(
         "render-malformed",
         ok,
-        ("malformed & dotted AST forms render cleanly across all 10 targets" if al_truthy(ok) else fail)
+        ("malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets" if al_truthy(ok) else (fail if (al_len(fail) > 0) else "compact flat bar-symbol or ctrl-char string round-trip mismatch"))
     )
 
 # Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`

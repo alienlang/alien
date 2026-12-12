@@ -605,13 +605,13 @@ xar_fmt_compact_flat_loop(Stk, Out) ->
                     false -> case (Item =:= true) of
                         true -> xar_fmt_compact_flat_loop(Rem, al_cons("t", Out));
                         false -> case is_atom(Item) of
-                            true -> xar_fmt_compact_flat_loop(Rem, al_cons(al_str(Item), Out));
+                            true -> xar_fmt_compact_flat_loop(Rem, al_cons(format_sexp(Item), Out));
                             false -> case is_number(Item) of
                                 true -> xar_fmt_compact_flat_loop(Rem, al_cons(al_str(Item), Out));
                                 false -> case is_float(Item) of
                                     true -> xar_fmt_compact_flat_loop(Rem, al_cons(al_str(Item), Out));
                                     false -> case is_list(Item) of
-                                        true -> xar_fmt_compact_flat_loop(Rem, al_cons(xar_escape_str(Item), Out));
+                                        true -> xar_fmt_compact_flat_loop(Rem, al_cons(format_sexp(Item), Out));
                                         false -> case (is_tuple(Item) andalso element(1, Item) =:= al_vec) of
                                             true -> Relems = lists:reverse(xar_vec_to_list(Item)),
                                             S1 = al_cons(al_cons(0, ")"), Rem),

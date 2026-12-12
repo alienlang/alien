@@ -1409,7 +1409,12 @@ xac_debug_parts(Opts, Compiler) ->
         end
     ),
     Prog = case al_truthy(Man) of
-        true -> xac_abs_paths(Cwd, xac_manifest_dup_paths(read_file(Man), 0, xac_dirname(Man), nil), nil);
+        true ->
+            Mr = xac_try_read_file(Man),
+            case al_truthy(al_car(Mr)) of
+                true -> xac_abs_paths(Cwd, xac_manifest_dup_paths(al_cdr(Mr), 0, xac_dirname(Man), nil), nil);
+                false -> nil
+            end;
         false -> al_cons(Entry, xac_debug_import_paths(Opts, Cwd, Entry))
     end,
     Rt = xac_debug_rt_sources(Cwd, Compiler, (not al_null(maps:get("acr", Opts, nil)))),
