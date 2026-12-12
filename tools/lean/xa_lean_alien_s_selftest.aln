@@ -404,8 +404,16 @@
          (ex-bad (if gen-ok (xal-as-exec-self (append base (list "--check"))) (list 0 "" "")))
          (ex-m (xal-as-exec-self (list "--alien-s" "--file" src-path "--module" "Foo.end")))
          (ex-p (xal-as-exec-self (list "--alien-s" "--file" src-path "--import-prelude" "--prelude-module" "Foo.Bar")))
+         (pure-p (cat as-dir "/pure_mod.aln"))
+         (_wp (write-file pure-p "(def f ((x i64)) -> i64 (+ x 1))\n"))
+         (ex-pm (xal-as-exec-self (list "--file" pure-p "--module" "Bad\naxiom evil : False")))
+         (badlet-p (cat as-dir "/bad_let.aln"))
+         (_wb (write-file badlet-p "(def f () (let (x) x))\n"))
+         (ex-bl (xal-as-exec-self (list "--file" badlet-p)))
+         (bl-ok (and (not (fx= (nth 0 ex-bl) 0)) (not (xal-str-contains-p (nth 2 ex-bl) "Backtrace"))))
          (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
-                  (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0)))))
+                  (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0))
+                  (not (fx= (nth 0 ex-pm) 0)) bl-ok)))
     (xal-st-report "alien-s-cli-check-and-flags" ok
       (if ok
         "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"

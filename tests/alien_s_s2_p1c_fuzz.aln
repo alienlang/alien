@@ -433,9 +433,9 @@
            (fr (lambda (r) (or (equal r 4) (equal r 5)))))
       (cond
         ((or (= op 2) (= op 44) (= op 187)) (if (funcall fr (nth 2 ins)) nil 'ld64))
-        ((or (= op 135) (= op 42)) (if (funcall fr (nth 2 ins)) nil 'ld32))
+        ((or (= op 135) (= op 42) (= op 247)) (if (funcall fr (nth 2 ins)) nil 'ld32))
         ((or (= op 3) (= op 45) (= op 142) (= op 188)) (if (funcall fr (nth 1 ins)) nil 'st64))
-        ((or (= op 136) (= op 43)) (if (funcall fr (nth 1 ins)) nil 'st32))
+        ((or (= op 136) (= op 43) (= op 248)) (if (funcall fr (nth 1 ins)) nil 'st32))
         (t nil)))))
 
 ;; Classifies an AArch64 IR instruction like xa-s2p-x64-kind (frame bases x29/sp excluded; any pair access is 'pair).

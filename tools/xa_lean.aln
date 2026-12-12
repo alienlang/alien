@@ -421,24 +421,26 @@
            (let ((mod-name (get-or opts "module" "AlienExtracted"))
                  (out-path (get-or opts "out" nil))
                  (want-stats (get-or opts "stats" nil)))
-             (bind (ok res dcnt lcnt)
-               (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
-                 (if (get opts "import-prelude") 'open nil) roots)
-               (if (null ok)
-                 (xal-err res)
-                 (let* ((ms (xal-ms-since t0))
-                        (st-line (xal-format-stats dcnt t lcnt ms)))
-                   (progn
-                     (if (not (null out-path))
-                       (progn
-                         (write-file out-path res)
-                         (if want-stats (print st-line) nil))
-                       (progn
-                         (xal-write-stdout res)
-                         (if want-stats
-                           (xal-write-stderr (cat st-line "\n"))
-                           nil)))
-                     0)))))))))))
+             (if (not (xal-as-valid-lean-mod-p mod-name))
+               (xal-err (cat "invalid Lean --module name: " mod-name))
+               (bind (ok res dcnt lcnt)
+                 (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                   (if (get opts "import-prelude") 'open nil) roots)
+                 (if (null ok)
+                   (xal-err res)
+                   (let* ((ms (xal-ms-since t0))
+                          (st-line (xal-format-stats dcnt t lcnt ms)))
+                     (progn
+                       (if (not (null out-path))
+                         (progn
+                           (write-file out-path res)
+                           (if want-stats (print st-line) nil))
+                         (progn
+                           (xal-write-stdout res)
+                           (if want-stats
+                             (xal-write-stderr (cat st-line "\n"))
+                             nil)))
+                       0))))))))))))
 
 ;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
 (def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs)

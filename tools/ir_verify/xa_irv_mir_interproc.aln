@@ -1705,18 +1705,40 @@
          254)))
     (t 0)))
 
+;; Return the bitmask of `x1..x7` saved by an ISR prologue store `ins = imap[i]` whose private frame slot is only
+;; restored verbatim in pure epilogue tails (never read/aliased in the body, no `[x28 + 216]` MV count store).
+(def- xav-a64-arg-pro-skip ((imap vec) (i i64) (ins list) (bmap vec) (l2b xai-str-int-map)) -> i64
+  (let ((op (car ins))
+        (n (vec-len imap)))
+    (cond
+      ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (xav-i2 ins) 29) (fixnump (xav-i1 ins)) (fixnump (xav-i3 ins)))
+       (let ((r (xav-i1 ins)) (sl (xav-i3 ins)))
+         (if (and (fx>= r 1) (fx<= r 7) (fx>= sl -4096) (fx<= sl -8)
+                  (xav-a64-reg-slot-ok-p imap 0 n i sl r nil 0 bmap l2b))
+           (xav-bit r) 0)))
+      ((and (eq op 'stp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+            (fixnump (xav-i4 ins)) (not (equal (xav-i1 ins) (xav-i2 ins))))
+       (let* ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)) (sl (fx* 8 (xav-i4 ins)))
+              (m1 (if (and (fx>= r1 1) (fx<= r1 7) (fx>= sl -4096) (fx<= sl -8)
+                           (xav-a64-reg-slot-ok-p imap 0 n i sl r1 nil 0 bmap l2b)) (xav-bit r1) 0))
+              (m2 (if (and (fx>= r2 1) (fx<= r2 7) (fx>= (fx+ sl 8) -4096) (fx<= (fx+ sl 8) -8)
+                           (xav-a64-reg-slot-ok-p imap 0 n i (fx+ sl 8) r2 nil 0 bmap l2b)) (xav-bit r2) 0)))
+         (fxor m1 m2)))
+      (t 0))))
+
 ;; Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 ;; writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
 ;; tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
-;; `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
-(def- xav-a64-arg-blk ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (use i64) (def i64) (cs list))
+;; `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`; pure ISR prologue saves of `x1..x7`
+;; in block 0 restored only in epilogue tails do not count as argument reads).
+(def- xav-a64-arg-blk ((imap vec) (s i64) (i i64) (e i64) (bmap vec) (l2b xai-str-int-map) (entry-p bool) (use i64) (def i64) (cs list))
   -> (values i64 i64 list)
   (if (fx>= i e)
     (values use def cs)
     (let* ((ins (at imap i))
            (op (car ins)))
       (if (and (eq op 'stp-pre) (xav-a64-arena-uw-bracket-p imap i e))
-        (xav-a64-arg-blk imap s (fx+ i 13) e l2b use def cs)
+        (xav-a64-arg-blk imap s (fx+ i 13) e bmap l2b entry-p use def cs)
         (let* ((avail (fxand 255 (fxxor def -1)))
                (tgt (case op ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
                (far (and (stringp tgt) (not (has l2b (xav-lbl-key tgt)))))
@@ -1724,8 +1746,10 @@
                (tg (if (and rt (equal tgt "rt_tail_guard")) (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
                (tgu (and (stringp tg) (not (string-eq-at tg 0 "rt_"))))
                (xu (if tgu 0 (xav-a64-arg-xfer-use imap s i ins op tgt rt)))
-               (u1 (fxor use (fxand (fxor (fxand (xav-a64-arg-read-mask ins) 255) xu) avail))))
-          (xav-a64-arg-blk imap s (fx+ i 1) e l2b u1
+               (pskip (if entry-p (xav-a64-arg-pro-skip imap i ins bmap l2b) 0))
+               (rm (fxand (fxand (xav-a64-arg-read-mask ins) 255) (fxxor pskip -1)))
+               (u1 (fxor use (fxand (fxor rm xu) avail))))
+          (xav-a64-arg-blk imap s (fx+ i 1) e bmap l2b entry-p u1
             (if (or (eq op 'bl) (eq op 'blr)) (fxor def 255) (fxor def (fxand (xav-a64-gpr-write-mask ins) 255)))
             (cond (tgu (cons (cons tg avail) cs)) ((and far (not rt)) (cons (cons tgt avail) cs)) (t cs))))))))
 
@@ -1735,10 +1759,11 @@
   (if (fx>= b (nth 2 cfg))
     acc
     (let* ((imap (nth 0 cfg))
-           (br (at (nth 1 cfg) b)))
-      (bind (u d cs) (xav-a64-arg-blk imap (car br) (car br) (cdr br) (nth 3 cfg) 0 0 nil)
+           (bmap (nth 1 cfg))
+           (br (at bmap b)))
+      (bind (u d cs) (xav-a64-arg-blk imap (car br) (car br) (cdr br) bmap (nth 3 cfg) (fx= b 0) 0 0 nil)
         (xav-a64-arg-sums cfg (fx+ b 1)
-          (cons (vec u d (xav-a64-x9-succs imap (nth 1 cfg) b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)) cs) acc))))))
+          (cons (vec u d (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)) cs) acc))))))
 
 ;; Union of the argument masks of successors `succs` in `lin` (catch handlers of `addr` excluded: the unwinder enters
 ;; them with its own x0..x7) and of the `(callee . available)` contributions `cs` under the callee masks `masks`.
@@ -2128,15 +2153,15 @@
          (xav-a64-x9-epi-tail-p imap (fx+ i 1) n bmap l2b hops))
         (t nil)))))
 
-;; True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
-(def- xav-a64-x9-slot-reload-p ((ins list) (slot i64)) -> bool
+;; True when `ins` is a load from x29-relative `slot` exclusively into `reg` (and not aliasing `reg` with another reg).
+(def- xav-a64-reg-slot-reload-p ((ins list) (slot i64) (reg i64)) -> bool
   (let ((op (car ins)))
     (cond
-      ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (xav-i1 ins) 9) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) slot))
+      ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (xav-i1 ins) reg) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) slot))
        t)
       ((and (eq op 'ldp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)) (not (equal (xav-i1 ins) (xav-i2 ins))))
-       (or (and (equal (xav-i1 ins) 9) (fx= (fx* 8 (xav-i4 ins)) slot))
-           (and (equal (xav-i2 ins) 9) (fx= (fx+ (fx* 8 (xav-i4 ins)) 8) slot))))
+       (or (and (equal (xav-i1 ins) reg) (fx= (fx* 8 (xav-i4 ins)) slot))
+           (and (equal (xav-i2 ins) reg) (fx= (fx+ (fx* 8 (xav-i4 ins)) 8) slot))))
       (t nil))))
 
 ;; Base GPR index for any instruction matched by `xav-a64-any-mem-p`, or -1 for non-memory ops.
@@ -2160,51 +2185,52 @@
       (else -1))))
 
 ;; True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
-;; via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
-;; `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
-;; Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
-(def- xav-a64-x9-slot-ok-p ((imap vec) (i i64) (n i64) (save-idx i64) (slot i64) (seen-reload bool) (depth i64)
-                            (bmap vec) (l2b xai-str-int-map)) -> bool
+;; via epilogue reloads into `reg`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+;; `sp` (`depth` tracks push depth and must return to 0), sees at least one such epilogue reload (`seen-reload`), and
+;; for `reg != 9` (ISR callee-saves of `x1..x7`) never stores a multi-value count `[x28 + 216]`.
+(def- xav-a64-reg-slot-ok-p ((imap vec) (i i64) (n i64) (save-idx i64) (slot i64) (reg i64) (seen-reload bool) (depth i64)
+                             (bmap vec) (l2b xai-str-int-map)) -> bool
   (cond
     ((fx>= i n) (and seen-reload (fx= depth 0)))
-    ((fx= i save-idx) (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))
+    ((fx= i save-idx) (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))
     (t
      (let* ((ins (at imap i))
             (op (car ins))
             (rng (xav-a64-x29-slot-range ins)))
        (cond
+         ((and (not (fx= reg 9)) (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 216)) nil)
          ((not (null rng))
           (if (and (fx< (car rng) (fx+ slot 8)) (fx> (cdr rng) slot))
-            (and (xav-a64-x9-slot-reload-p ins slot)
+            (and (xav-a64-reg-slot-reload-p ins slot reg)
                  (xav-a64-x9-epi-tail-p imap (fx+ i 1) n bmap l2b 4)
-                 (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot t depth bmap l2b))
-            (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b)))
+                 (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg t depth bmap l2b))
+            (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b)))
          ((eq op 'lbl)
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))
          ;; Allow only exact frame setup before save-idx and exact frame teardown before ret.
          ((and (fx< i save-idx)
                (or (equal ins '(stp-pre 29 30 31 -2))
                    (equal ins '(mov-rr 29 31))
                    (and (or (eq op 'sub-i) (eq op 'sub-i12) (eq op 'sub-ext))
                         (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31))))
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))
          ((and (fx> i save-idx) (equal ins '(mov-rr 31 29))
                (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(ldp-post 29 30 31 2))
                (equal (at imap (fx+ i 2)) '(ret)))
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))
          ((and (fx> i save-idx) (equal ins '(ldp-post 29 30 31 2))
                (fx> i 0) (equal (at imap (fx- i 1)) '(mov-rr 31 29))
                (fx< (fx+ i 1) n) (equal (at imap (fx+ i 1)) '(ret)))
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))
          ;; Allow balanced scratch spills below sp (e.g. atomic CAS x13/x14 pair): never reads above initial sp.
          ((and (fx> i save-idx) (eq op 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
                (not (equal (xav-i1 ins) 29)) (not (equal (xav-i2 ins) 29))
                (not (equal (xav-i1 ins) 31)) (not (equal (xav-i2 ins) 31)))
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload (fx+ depth 1) bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload (fx+ depth 1) bmap l2b))
          ((and (fx> i save-idx) (fx> depth 0) (eq op 'ldp-post) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) 2)
                (not (equal (xav-i1 ins) 29)) (not (equal (xav-i2 ins) 29))
                (not (equal (xav-i1 ins) 31)) (not (equal (xav-i2 ins) 31)))
-          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload (fx- depth 1) bmap l2b))
+          (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload (fx- depth 1) bmap l2b))
          ;; Reject any other stp-pre/ldp-post, any memory op whose base is x29 or sp, or any x29/sp read/write.
          ((or (eq op 'stp-pre) (eq op 'ldp-post)) nil)
          ((xav-a64-any-mem-p ins)
@@ -2214,13 +2240,13 @@
                     (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) (fxor (xav-bit 29) (xav-bit 31))) 0))
                     (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0)))
               nil
-              (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b))))
+              (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b))))
          ((or (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) (fxor (xav-bit 29) (xav-bit 31))) 0))
               (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))
               (and (case op ((mov-rr add-i add-i12 sub-i sub-i12 add-ext sub-ext) t) (else nil))
                    (equal (xav-i1 ins) 31)))
           nil)
-         (t (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth bmap l2b)))))))
+         (t (xav-a64-reg-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload depth bmap l2b)))))))
 
 ;; Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
 (def- xav-a64-any-mem-idx-reg ((ins list)) -> i64
@@ -2247,7 +2273,7 @@
            (ri (if (fx>= sl -4096) (xav-a64-x9-restore-idx imap (fx+ i 1) e sl env) -1)))
       (cond
         ((fx>= ri 0) (xav-a64-x9-blk-eff imap (fx+ ri 1) e env x10e entry-p bmap l2b))
-        ((and entry-p (fx>= sl -4096) (fx<= sl -8) (xav-a64-x9-slot-ok-p imap 0 (vec-len imap) i sl nil 0 bmap l2b))
+        ((and entry-p (fx>= sl -4096) (fx<= sl -8) (xav-a64-reg-slot-ok-p imap 0 (vec-len imap) i sl 9 nil 0 bmap l2b))
          (xav-a64-x9-blk-eff imap (fx+ i 1) e env x10e nil bmap l2b))
         ((or (xav-a64-x9-read-p ins env)
              (and x10e (or (eq op 'b) (eq op 'bl)) (equal (xav-i1 ins) "rt_tail_guard")))
