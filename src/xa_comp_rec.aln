@@ -2603,7 +2603,23 @@
       (t (xa-air-opt-bw-ule-dom-p vr k p cx (fx- n 1))))))
 
 (def xa-air-opt-l-fn-post-ro (fn ro-fns)
-  (xa-air-wproof-l-check (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns)))))))
+  (xa-air-wproof-l-check
+    (xa-air-opt-r1-sink-cold-fn
+      (xa-air-opt-r1-sink-br-fn
+        (xa-air-opt-r1-load2-win-fn
+          (xa-air-opt-r1-sink-br-fn
+            (xa-air-opt-r1-sar3-fn
+              (xa-air-opt-r1-untag-use-fn
+                (xa-air-opt-r1-bce-win-fn
+                  (xa-air-opt-r1-sar3-fn
+                    (xa-air-opt-r1-ult-add-fn
+                      (xa-air-opt-r1-unbox-lh-fn
+                        (xa-air-opt-r1-sar3-fn
+                          (xa-air-opt-r1-dedup-phi-fn
+                            (xa-air-opt-br-select-fn
+                              (xa-air-opt-sb-batch-fn
+                                (xa-air-opt-lv-id-tramp-fn
+                                  (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns)))))))))))))))))))
 
 (def xa-air-opt-l-fn-post (fn)
   (xa-air-opt-l-fn-post-ro fn nil))
