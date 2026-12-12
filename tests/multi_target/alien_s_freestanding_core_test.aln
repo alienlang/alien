@@ -509,7 +509,16 @@
         "        (if (or (< d 0) (> d 9)) (break))\n"
         "        (set! val (+ (* val 10) d)))\n"
         "      (set! i (+ i 1)))\n"
-        "    (return val)))\n"))
+        "    (return val)))\n"
+        "(def progn_store_step ((d (slice u8 mut))) -> i64\n"
+        "  (let* ((n i64 (len d)) (i i64 0))\n"
+        "    (while (<= (+ i 1) n)\n"
+        "      (if (= (at d i) 9) (break))\n"
+        "      (progn (put! d i 1) (set! i (+ i 1))))\n"
+        "    (return i)))\n"
+        "(def cmov_sf_neg ((s (slice u8)) (y i64)) -> i64\n"
+        "  (let* ((w i64 (load-u64 s 0)) (f i64 (if (!= w 0) 1 0)) (m i64 (- 0 y)))\n"
+        "    (return (if (> f 0) m y))))\n"))
     (write-file isa-f
       (cat
         "(def isa_scan ((s (slice u8)) (port i64)) -> i64\n"
@@ -518,13 +527,22 @@
         "      (while (<= (+ i 1) n)\n"
         "        (if (= (at s i) (x64-in8 port)) (break))\n"
         "        (set! i (+ i 1))))\n"
+        "    (return i)))\n"
+        "(def isa_drop_step ((s (slice u8)) (port i64)) -> i64\n"
+        "  (let* ((n i64 (len s)) (i i64 0))\n"
+        "    (while (<= (+ i 1) n)\n"
+        "      (if (= (at s i) 9) (break))\n"
+        "      (progn (x64-out8! port (at s i)) (set! i (+ i 1))))\n"
         "    (return i)))\n"))
-    ;; H2: x64-in8 loop must NOT be 2x-unrolled (exactly one opcode 227 `in-al-dx` in MIR).
-    (fs-expect-ok comp "R1 H2: isa_scan x86-64-none -O2 --allow-priv-isa"
+    ;; H2 + C1 Trigger 2: x64-in8 not 2x-unrolled, and x64-out8! in final progn is never dropped.
+    (fs-expect-ok comp "R1 H2/C1: isa_scan + isa_drop_step x86-64-none -O2 --allow-priv-isa"
       (list "--target" "x86-64-none" "-O2" "--allow-priv-isa" "--file" isa-f
             "--out-obj" isa-o "--emit-mir" isa-m))
-    (fs-check "R1 H2: isa_scan emits exactly 1 x64-in8 (not 2x unrolled)"
-      (fx= (fs-count-substr (read-file isa-m) "(227)" 0 0) 1))
+    (let ((im (read-file isa-m)))
+      (fs-check "R1 H2: isa_scan emits exactly 1 x64-in8 (not 2x unrolled)"
+        (fx= (fs-count-substr im "(227)" 0 0) 1))
+      (fs-check "R1 C1: isa_drop_step preserves x64-out8! (opcode 230) in loop"
+        (fx>= (fs-count-substr im "(230)" 0 0) 1)))
     ;; M2: two scan leaves in one module must have distinct synthetic labels under -O2 --strict-unpriv.
     (fs-expect-ok comp "R1 H1/M1/M2: adv module x86-64-none -O1"
       (list "--target" "x86-64-none" "-O1" "--file" m1-f "--out-obj" o1-o "--trap-mode" "sym:adv_oob"))
@@ -553,6 +571,13 @@
                "  if (inv_m(s, 16, 0) != 0 || inv_m(s, 16, 7) != 0 || inv_m(s, 16, 8) != -1) return 20;\n"
                "  const uint8_t d[6] = \"1234!\";\n"
                "  if (scan_a(d, 5, 0) != 1234 || scan_b(d, 5, 0) != 1234) return 21;\n"
+               "  uint8_t ps[32] = {0};\n"
+               "  if (progn_store_step(ps, 32) != 32) return 22;\n"
+               "  for (int i = 0; i < 32; i++) { if (ps[i] != 1) return 23; }\n"
+               "  uint8_t negw[8] = {0,0,0,0,0,0,0,0x80};\n"
+               "  uint8_t posw[8] = {1,0,0,0,0,0,0,0};\n"
+               "  uint8_t zrw[8]  = {0,0,0,0,0,0,0,0};\n"
+               "  if (cmov_sf_neg(negw, 8, 5) != -5 || cmov_sf_neg(posw, 8, 5) != -5 || cmov_sf_neg(zrw, 8, 5) != 5) return 24;\n"
                "  return 0;\n}\n"))
         (fs-check "R1 H1/M1 C99 -O1 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
         (fs-check "R1 H1/M1 C99 -O2 link" (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))

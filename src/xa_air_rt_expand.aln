@@ -2140,13 +2140,13 @@
          (xa-air-rt-s-ro-small-p (xa-append-fast (cdr (car wl)) (cdr wl)) (fx- lim 1))
          nil)))))
 
-;; True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes.
-(def- xa-air-rt-s-ro-binds-p (bs (lim i64))
+;; True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
+(def- xa-air-rt-s-ro-binds-p (bs iv (lim i64))
   (cond
     ((null bs) t)
     ((and (pairp bs) (xa-air-rt-s-form-p (car bs) 3) (symbolp (car (car bs)))
-          (xa-air-rt-s-ro-small-p (list (nth 2 (car bs))) lim))
-     (xa-air-rt-s-ro-binds-p (cdr bs) lim))
+          (not (eq (car (car bs)) iv)) (xa-air-rt-s-ro-small-p (list (nth 2 (car bs))) lim))
+     (xa-air-rt-s-ro-binds-p (cdr bs) iv lim))
     (t nil)))
 
 ;; Checks `let`/`let*` binding initializers strictly for a checked access at `iv` (`span >= min-w`), stopping
@@ -2225,47 +2225,48 @@
      (xa-air-rt-s-exit-stmt-p (cdr (xa-air-rt-s-split-last (cdr s) nil))))
     (t nil)))
 
-;; Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
-;; into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
-(def- xa-air-rt-s-scan-to-break (prefix)
-  (if (or (null prefix) (not (null (cdr prefix))))
-    nil
-    (let ((s (car prefix)))
-      (cond
-        ((and (xa-air-rt-s-form-p s 3) (eq (car s) 'if) (xa-air-rt-s-exit-stmt-p (nth 2 s))
-              (xa-air-rt-s-ro-small-p (list (nth 1 s)) 30))
-         (let ((lit-ret (and (xa-air-rt-s-form-p (nth 2 s) 2) (eq (car (nth 2 s)) 'return)
-                             (xa-air-rt-s-i64-lit-p (nth 1 (nth 2 s))))))
-           (cons lit-ret (list (list 'if (nth 1 s) (if lit-ret (nth 2 s) '(break)))))))
-        ((and (pairp s) (or (eq (car s) 'let*) (eq (car s) 'let)) (fx= (xa-list-len s) 3)
-              (xa-air-rt-s-form-p (nth 2 s) 3) (eq (car (nth 2 s)) 'if) (xa-air-rt-s-exit-stmt-p (nth 2 (nth 2 s)))
-              (xa-air-rt-s-ro-binds-p (nth 1 s) 30) (xa-air-rt-s-ro-small-p (list (nth 1 (nth 2 s))) 25))
-         (cons nil (list (list (car s) (nth 1 s) (list 'if (nth 1 (nth 2 s)) '(break))))))
-        (t nil)))))
+;; Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+;; into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
+(def- xa-air-rt-s-scan-to-break (body i-sym k)
+  (let* ((sp (xa-air-rt-s-split-last body nil)) (prefix (car sp)) (last (cdr sp))
+         (step-ok (and (xa-air-rt-s-form-p last 3) (eq (car last) 'set!) (eq (nth 1 last) i-sym)
+                       (xa-air-rt-s-form-p (nth 2 last) 3) (eq (car (nth 2 last)) '+)
+                       (or (and (eq (nth 1 (nth 2 last)) i-sym) (equal (nth 2 (nth 2 last)) k))
+                           (and (equal (nth 1 (nth 2 last)) k) (eq (nth 2 (nth 2 last)) i-sym))))))
+    (if (or (not step-ok) (null prefix) (not (null (cdr prefix)))) nil
+      (let ((s (car prefix)))
+        (cond
+          ((and (xa-air-rt-s-form-p s 3) (eq (car s) 'if) (xa-air-rt-s-exit-stmt-p (nth 2 s))
+                (xa-air-rt-s-ro-small-p (list (nth 1 s)) 30))
+           (let ((lit-ret (and (xa-air-rt-s-form-p (nth 2 s) 2) (eq (car (nth 2 s)) 'return)
+                               (xa-air-rt-s-i64-lit-p (nth 1 (nth 2 s))))))
+             (cons lit-ret (list (list 'if (nth 1 s) (if lit-ret (nth 2 s) '(break)))))))
+          ((and (pairp s) (or (eq (car s) 'let*) (eq (car s) 'let)) (fx= (xa-list-len s) 3)
+                (xa-air-rt-s-form-p (nth 2 s) 3) (eq (car (nth 2 s)) 'if) (xa-air-rt-s-exit-stmt-p (nth 2 (nth 2 s)))
+                (xa-air-rt-s-ro-binds-p (nth 1 s) i-sym 30) (xa-air-rt-s-ro-small-p (list (nth 1 (nth 2 s))) 25))
+           (cons nil (list (list (car s) (nth 1 s) (list 'if (nth 1 (nth 2 s)) '(break))))))
+          (t nil))))))
 
-;; Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
-;; and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+;; Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+;; ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 (def- xa-air-rt-s-try-unroll-2x (i-sym k b-form b-exp b-atom body env env2 fs assigned depth r1)
-  (if (not (and (not (null (xa-sb-get "xa-s-fns" env))) (equal assigned (list (symbol-to-string i-sym)))
-                (pairp body) (pairp (cdr body))))
-    nil
-    (let ((sb (xa-air-rt-s-scan-to-break (car (xa-air-rt-s-split-last body nil)))))
-      (if (null sb)
-        nil
-        (let ((ub (xa-air-rt-s-u2-build i-sym k b-form b-atom (cdr sb) env2 fs assigned depth)))
-          (if (null ub)
-            nil
-            (let* ((inv2 (car ub)) (bot2 (cdr ub)) (k2 (fx* k 2))
-                   (inv1 (string-to-symbol (cat "xa-s-inv-" (str depth) "-0")))
-                   (wrap-e (if (fx= (fxand k (fx- k 1)) 0) (list '+ b-exp k) (list '+ i-sym k)))
-                   (r1-body (cdr (cdr (car r1))))
-                   (tail1 (if (car sb)
-                            (list 'if (list '<= i-sym inv1) (cons 'progn r1-body))
-                            (cons 'while (cons (list '<= i-sym inv1) r1-body))))
-                   (u2-if (list 'if (list '>= b-exp k2) (list 'let (list (list inv2 'i64 (list '- inv1 k))) bot2))))
-              (list 'if (list '>= b-exp k)
-                    (list 'let (list (list inv1 'i64 (list '- b-exp k))) u2-if tail1
-                          (list 'if (list 'and (list '> i-sym inv1) (list '< wrap-e 0)) '(trap bounds)))))))))))
+  (let ((sb (if (and (not (null (xa-sb-get "xa-s-fns" env))) (equal assigned (list (symbol-to-string i-sym)))
+                     (pairp body) (pairp (cdr body)))
+              (xa-air-rt-s-scan-to-break body i-sym k) nil)))
+    (if (null sb) nil
+      (let ((ub (xa-air-rt-s-u2-build i-sym k b-form b-atom (cdr sb) env2 fs assigned depth)))
+        (if (null ub) nil
+          (let* ((inv2 (car ub)) (bot2 (cdr ub)) (k2 (fx* k 2))
+                 (inv1 (string-to-symbol (cat "xa-s-inv-" (str depth) "-0")))
+                 (wrap-e (if (fx= (fxand k (fx- k 1)) 0) (list '+ b-exp k) (list '+ i-sym k)))
+                 (r1-body (cdr (cdr (car r1))))
+                 (tail1 (if (car sb)
+                          (list 'if (list '<= i-sym inv1) (cons 'progn r1-body))
+                          (cons 'while (cons (list '<= i-sym inv1) r1-body))))
+                 (u2-if (list 'if (list '>= b-exp k2) (list 'let (list (list inv2 'i64 (list '- inv1 k))) bot2))))
+            (list 'if (list '>= b-exp k)
+                  (list 'let (list (list inv1 'i64 (list '- b-exp k))) u2-if tail1
+                        (list 'if (list 'and (list '> i-sym inv1) (list '< wrap-e 0)) '(trap bounds))))))))))
 
 ;; Theorem 1: zero-slow-loop lowering for `(while (<= (+ i K) bound) body...)` when `i == 0` on entry, exact step `K`,
 ;; no `continue`, strict checked slice access of span >= `K` at `i`, and `fs + (K <= bound)` elides every guard.
@@ -2370,29 +2371,25 @@
 ;; 2x-unrolls an already-proven zero-guard counted stride-8 scan `(while (<|<= i bound) ... (set! i (+ i 8)))`
 ;; on module leaves using `inv2 = bound - 16` (`bound >= 16`, so `i + 16 <= bound` never wraps even at `INT64_MAX`).
 (def- xa-air-rt-s-try-unroll-2x-g0 (x env env2 fs assigned depth r1)
-  (let ((c (nth 1 x)) (body (cdr (cdr x))))
-    (if (not (and (not (null (xa-sb-get "xa-s-fns" env))) (null (xa-sb-get "xa-s-nover" env))
-                  (xa-air-rt-s-form-p c 3) (or (eq (car c) '<) (eq (car c) '<=))
-                  (symbolp (nth 1 c)) (symbolp (nth 2 c))
-                  (equal assigned (list (symbol-to-string (nth 1 c))))
-                  (not (xa-air-rt-in-list-p (symbol-to-string (nth 2 c)) assigned))
-                  (eq (xa-air-rt-s-binding (nth 1 c) env) 'i64) (eq (xa-air-rt-s-binding (nth 2 c) env) 'i64)
-                  (xa-air-rt-s-prove fs (xa-air-rt-s-zero) (symbol-to-string (nth 1 c)) 0)
-                  (not (xa-air-rt-s-has-continue-p body)) (pairp body) (pairp (cdr body))
-                  (xa-air-rt-s-step-walk body (nth 1 c) 8 nil)))
-      nil
-      (let ((sb (xa-air-rt-s-scan-to-break (car (xa-air-rt-s-split-last body nil)))))
-        (if (null sb)
-          nil
-          (let* ((i-sym (nth 1 c)) (b-sym (nth 2 c))
-                 (ub (xa-air-rt-s-u2-build i-sym 8 b-sym (symbol-to-string b-sym) (cdr sb) env2 fs assigned depth)))
-            (if (null ub)
-              nil
-              (list 'progn
-                    (list 'if (list '>= b-sym 16)
-                          (list 'let (list (list (car ub) 'i64 (list '- b-sym 16)))
-                                (list 'if (list '<= i-sym (car ub)) (cdr ub))))
-                    (xa-air-rt-s-hoist-while (car r1) assigned depth)))))))))
+  (let* ((c (nth 1 x)) (body (cdr (cdr x)))
+         (sb (if (and (not (null (xa-sb-get "xa-s-fns" env))) (null (xa-sb-get "xa-s-nover" env))
+                      (xa-air-rt-s-form-p c 3) (or (eq (car c) '<) (eq (car c) '<=))
+                      (symbolp (nth 1 c)) (symbolp (nth 2 c)) (equal assigned (list (symbol-to-string (nth 1 c))))
+                      (not (xa-air-rt-in-list-p (symbol-to-string (nth 2 c)) assigned))
+                      (eq (xa-air-rt-s-binding (nth 1 c) env) 'i64) (eq (xa-air-rt-s-binding (nth 2 c) env) 'i64)
+                      (xa-air-rt-s-prove fs (xa-air-rt-s-zero) (symbol-to-string (nth 1 c)) 0)
+                      (not (xa-air-rt-s-has-continue-p body)) (pairp body) (pairp (cdr body))
+                      (xa-air-rt-s-step-walk body (nth 1 c) 8 nil))
+               (xa-air-rt-s-scan-to-break body (nth 1 c) 8) nil)))
+    (if (null sb) nil
+      (let* ((i-sym (nth 1 c)) (b-sym (nth 2 c))
+             (ub (xa-air-rt-s-u2-build i-sym 8 b-sym (symbol-to-string b-sym) (cdr sb) env2 fs assigned depth)))
+        (if (null ub) nil
+          (list 'progn
+                (list 'if (list '>= b-sym 16)
+                      (list 'let (list (list (car ub) 'i64 (list '- b-sym 16)))
+                            (list 'if (list '<= i-sym (car ub)) (cdr ub))))
+                (xa-air-rt-s-hoist-while (car r1) assigned depth)))))))
 
 ;; Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
 (def xa-air-rt-s-while (x env fs brk)
