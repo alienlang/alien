@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -5129,6 +5129,7 @@ func xaAirR2tInsts(insts []any, i int64, n int64, blocks []any, nb int64, curB i
 					if (alEqual(op, "l.trunc") &&
 						(xaListLen(args) == 2) &&
 						alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+						alEqual(alStr(xaAirVOpType(nth(1, args), valtbl)), "i64") &&
 						(xaAirOptKbWidth(dty) > 0)) {
 						return alPut(trM, d0, alCons(xaAirOptKbWidth(dty), xaAirVOpArg1(nth(1, args))))
 					} else {
@@ -5466,5 +5467,18 @@ func xaAirOptR2Selftest() any {
 		},
 		nil,
 	)
+}
+
+// Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+func xaAirOptR2StGuardsP() any {
+	s1 := "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))"
+	p1 := xaAirParseStr(s1)
+	f1 := func() any { if alTruthy(xaAirErrP(p1)) { return nil }; return xaAirOptR2TvecCleanFn(alHead(xaAirModFuncs(alTail(p1)))) }()
+	v1 := func() any { if (f1 == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("r2_trm", nil, []any{f1}, nil)) }()
+	s2 := alCat("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) ", "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) ", "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) ", "(block f_blk () (ret (i 0)))))")
+	p2 := xaAirParseStr(s2)
+	f2 := func() any { if alTruthy(xaAirErrP(p2)) { return nil }; return xaAirOptR3SinkDomFn(alHead(xaAirModFuncs(alTail(p2)))) }()
+	v2 := func() any { if (f2 == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("r3_ref", nil, []any{f2}, nil)) }()
+	return ((!(v1 == nil)) && (!(alHead(v1) == nil)) && (!(v2 == nil)) && (!(alHead(v2) == nil)))
 }
 

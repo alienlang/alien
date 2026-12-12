@@ -3278,7 +3278,8 @@ pub fn xa_air_opt_r496_selftest() -> Val {
                 xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
                 xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
                 xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard"),
-                xa_air_opt_licm_st_check(rg_ok, "c3-sl-loop-retguard-fix-kept")
+                xa_air_opt_licm_st_check(rg_ok, "c3-sl-loop-retguard-fix-kept"),
+                xa_air_opt_licm_st_check(xa_air_opt_r2_st_guards_p(), "r2-trm-width-and-r3-sink-refine")
             ],
             None
         ),
