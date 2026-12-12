@@ -2179,7 +2179,9 @@ func xaAirM4bInlineThinPhase(fns any, tc any, thin any, rtEst any) any {
 		return nil
 	} else {
 		room := alWrap(alDiv(alWrap((6 * alWrap((xaAirM4bFnsInsts(fns, 0) + rtEst)))), 100))
-		if (xaListLen(fns) < 64) {
+		if (room <= 0) {
+			return nil
+		} else if (xaListLen(fns) < 64) {
 			p1 := xaAirM4bThinPass(fns, tc, thin, true, room, nil, nil)
 			p2 := xaAirM4bThinPass(nth(0, p1), tc, thin, nil, nth(1, p1), nth(2, p1), nil)
 			if alTruthy(nth(2, p2)) {

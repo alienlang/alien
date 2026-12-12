@@ -2893,7 +2893,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return nullptr;
   } else {
     const auto room = al_fx_div(al_fx_mul(int64_t{6}, al_fx_add(xa_air_m4b_fns_insts(fns, int64_t{0}), rt_est)), int64_t{100});
-    if (xa_list_len(fns) < int64_t{64}) {
+    if (room <= int64_t{0}) {
+      return nullptr;
+    } else if (xa_list_len(fns) < int64_t{64}) {
       const auto p1 = xa_air_m4b_thin_pass(fns, tc, thin, true, room, nullptr, nullptr);
       const auto p2 = xa_air_m4b_thin_pass(
         al_nth(int64_t{0}, p1),
