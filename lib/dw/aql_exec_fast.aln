@@ -882,22 +882,22 @@
            nil))
         (_ nil))))
 
-  ;; Check that every chunk in `chs[j..nc)` has a non-null i32/f64 column `col`, then resume stripe scan.
-  (def- q6-chk-nn ((chs (pvec c/DwChunk)) (col i64) (j i64) (nc i64) (sts (pvec c/DwStripe)) (i i64) (ns i64)) -> bool
+  ;; Check that every chunk in `chs[j..nc)` has a non-null i32/f64 column `col`.
+  (def- q6-chk-nn ((chs (pvec c/DwChunk)) (col i64) (j i64) (nc i64)) -> bool
     (cond
-      ((fx>= j nc) (q6-col-nn-p sts col (fx+ i 1) ns))
+      ((fx>= j nc) t)
       ((match (pvec-ref (c/dwchunk-cols (pvec-ref chs j)) col)
          ((c/ChunkI32 _ bm) (null bm))
          ((c/ChunkF64 _ bm) (null bm))
          (_ nil))
-       (q6-chk-nn chs col (fx+ j 1) nc sts i ns))
+       (q6-chk-nn chs col (fx+ j 1) nc))
       (t nil)))
 
   ;; True iff column `col` is non-null i32/f64 across every chunk of every stripe in `sts[i..ns)`.
   (def- q6-col-nn-p ((sts (pvec c/DwStripe)) (col i64) (i i64) (ns i64)) -> bool
     (if (fx>= i ns) t
       (let* ((chs (c/dwstripe-chunks (pvec-ref sts i))) (nc (pvec-len chs)))
-        (q6-chk-nn chs col 0 nc sts i ns))))
+        (if (q6-chk-nn chs col 0 nc) (q6-col-nn-p sts col (fx+ i 1) ns) nil))))
 
   ;; Match Q6-shaped SUM(a*b) over non-null i32/f64 range conjuncts; returns Q6Mul2Plan or nil.
   (def dw-fast-match-q6-mul2 ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pr p/DwPred) (ac i64) (bc i64)) -> (? Q6Mul2Plan)
@@ -1358,11 +1358,14 @@
       (match pr
         ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) hi))
         ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) hi))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
-        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi)))
+         (if (fx<= hi (s/DW-I61-MIN)) nil (vec c (s/DW-I61-MIN) (fx- hi 1))))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi)))
+         (if (fx<= hi (s/DW-I61-MIN)) nil (vec c (s/DW-I61-MIN) (fx- hi 1))))
         ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c lo (s/DW-I61-MAX)))
         ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI64 lo))) (vec c lo (s/DW-I61-MAX)))
-        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c (fx+ lo 1) (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)))
+         (if (fx>= lo (s/DW-I61-MAX)) nil (vec c (fx+ lo 1) (s/DW-I61-MAX))))
         ((p/PredCmp p/CmpEq (p/ExprCol c) (p/ExprLit (s/DwValI32 v))) (vec c v v))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)) (p/ExprLit (s/DwValI32 hi))) (vec c lo hi))
         ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi))) (vec c lo hi))
