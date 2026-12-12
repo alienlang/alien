@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 
 #include <any>
@@ -6112,6 +6112,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if (al_equal(op, "l.trunc") &&
             (xa_list_len(args) == int64_t{2}) &&
             al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+            al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl)), "i64") &&
             (xa_air_opt_kb_width(dty) > int64_t{0})) {
             return al_put(tr_m, d0, al_cons(xa_air_opt_kb_width(dty), xa_air_v_op_arg1(al_nth(int64_t{1}, args))));
           } else {
@@ -6494,5 +6495,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     nullptr
   );
+}
+
+/// Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+[[nodiscard]] AlVal xa_air_opt_r2_st_guards_p() {
+  const auto s1 = "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))";
+  const auto p1 = xa_air_parse_str(s1);
+  const auto f1 = al_if(al_truthy(xa_air_err_p(p1)), [&]() { return nullptr; }, [&]() { return xa_air_opt_r2_tvec_clean_fn(al_head(xa_air_mod_funcs(al_tail(p1)))); });
+  const auto v1 = al_if(al_is_null(f1), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod(xa_air_mk_mod("r2_trm", nullptr, al_list(f1), nullptr)); });
+  const auto s2 = al_cat("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) ", "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) ", "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) ", "(block f_blk () (ret (i 0)))))");
+  const auto p2 = xa_air_parse_str(s2);
+  const auto f2 = al_if(al_truthy(xa_air_err_p(p2)), [&]() { return nullptr; }, [&]() { return xa_air_opt_r3_sink_dom_fn(al_head(xa_air_mod_funcs(al_tail(p2)))); });
+  const auto v2 = al_if(al_is_null(f2), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod(xa_air_mk_mod("r3_ref", nullptr, al_list(f2), nullptr)); });
+  return ((!al_is_null(v1)) &&
+    (!al_is_null(al_head(v1))) &&
+    (!al_is_null(v2)) &&
+    (!al_is_null(al_head(v2))));
 }
 

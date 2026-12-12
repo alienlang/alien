@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3768,6 +3768,7 @@ def xa_air_r2t_insts(insts: list[Any], i: int, n: int, blocks: list[Any], nb: in
                     if (al_equal(op, "l.trunc") and
                         al_num_eq(xa_list_len(args), 2) and
                         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                        al_equal(str(xa_air_v_op_type(nth(1, args), valtbl)), "i64") and
                         (xa_air_opt_kb_width(dty) > 0))
                     else tr_m
                 )
@@ -4000,5 +4001,31 @@ def xa_air_opt_r2_selftest():
             xa_air_opt_licm_st_check(sd_pin_ok, "r3-sink-dom-after-pinned-refine")
         ],
         None
+    )
+
+# Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+def xa_air_opt_r2_st_guards_p():
+    s1 = "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))"
+    p1 = xa_air_parse_str(s1)
+    f1 = (
+        None
+        if al_truthy(xa_air_err_p(p1))
+        else xa_air_opt_r2_tvec_clean_fn(head(xa_air_mod_funcs(tail(p1))))
+    )
+    v1 = (None if (f1 is None) else xa_air_verify_mod(xa_air_mk_mod("r2_trm", None, [f1], None)))
+    s2 = ("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) " + "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) " + "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) " + "(block f_blk () (ret (i 0)))))")
+    p2 = xa_air_parse_str(s2)
+    f2 = (
+        None
+        if al_truthy(xa_air_err_p(p2))
+        else xa_air_opt_r3_sink_dom_fn(head(xa_air_mod_funcs(tail(p2))))
+    )
+    v2 = (None if (f2 is None) else xa_air_verify_mod(xa_air_mk_mod("r3_ref", None, [f2], None)))
+    return (
+        al_bool((not (v1 is None))) and
+        (
+            al_bool((not (head(v1) is None))) and
+            (al_bool((not (v2 is None))) and al_bool((not (head(v2) is None))))
+        )
     )
 
