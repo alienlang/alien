@@ -3060,6 +3060,10 @@ func xaBeA64OwnSource(ins any, iv any, dv any, nth any) any {
 	k := func() any { if (k0 >= 0) { return k0 }; return xaBeA64OwnLastOp(alHead(ins), iv, dv, alLen(dv)) }()
 	if (alTruthy(member(alHead(ins), []any{alSym("mov-rr"), alSym("fmov-dd")})) && (kw >= 0)) {
 		return kw
+	} else if ((kw >= 0) && alEqual(alAt(iv, kw), ins)) {
+		return kw
+	} else if (km0 >= 0) {
+		return km0
 	} else if ((kw >= 0) && alEq(alHead(alAt(iv, kw)), alHead(ins))) {
 		return kw
 	} else if (km >= 0) {

@@ -227994,8 +227994,10 @@ RH U2 ^ !RH0 xA8w
       (cond
         ((or (fx= op 0) (fx= op 51) (fx= op 191)) (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
         ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) off)) t)
-        ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)) nil)
-        ((case op ((1 2 3 4 11 12 14 23 24 25 26 27 31 32 33 34 35 36 37 61 62 77 142 148 163 183) t) (else nil))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (or (fx>= (nth 3 ins) (fx+ off 8)) (fx<= (fx+ (nth 3 ins) 8) off)))
+         (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
+        ((and (case op ((1 3 4 11 12 14 23 24 25 26 27 31 32 33 34 35 36 37 61 62 77 142 148 163 183) t) (else nil))
+              (not (and (or (fx= op 1) (fx= op 14)) (fx= (nth 2 ins) 5))) (not (and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))))
          (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
         (t nil)))))
 
@@ -234004,25 +234006,27 @@ RH U2 ^ !RH0 xA8w
 ;;; ============================================================================
 
 ;; Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-;; proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+;; proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 (def xa-be-x64-lr-fn-ok (xs gc-lo safe-min slot-ok)
   (if (null xs) (cons t slot-ok)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 60) nil)
         ((not slot-ok) (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
+        ((or (case op ((0 5 6 7 8 9 21 59) t) (else nil))
+             (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5))
+             (and (equal ins '(14 11 5 16)) (pairp (cdr xs)) (equal (cadr xs) '(71 224 11)))
+             (and (fx= op 14) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) gc-lo) (pairp (cdr xs))
+                  (or (fx= (car (cadr xs)) 9) (and (equal (cadr xs) '(163 11 11)) (pairp (cddr xs)) (equal (nth 2 xs) '(71 224 11)) (pairp (cdr (cddr xs))) (fx= (car (nth 3 xs)) 9)))))
+         (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min slot-ok))
         ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 5)
-              (not (and (fx= op 3) (fx= (nth 3 ins) 5))))
+              (not (and (fx= op 3) (fx= (nth 3 ins) 5))) (not (and (fx= op 2) (fx= (nth 1 ins) 5))))
          (let ((off (if (fx= op 2) (nth 3 ins) (nth 2 ins))))
-           (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min (or (fx>= off gc-lo) (and (fx>= off safe-min) (fx= (fxand off 7) 0))))))
+           (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min (and (fx= (fxand off 7) 0) (or (fx>= off gc-lo) (fx>= off safe-min))))))
         ((or (case op ((54 55 243 244) t) (else nil))
-             (and (fx= op 1) (not (fx= (nth 1 ins) 4)) (fx= (nth 2 ins) 5))
-             (and (fx= op 3) (fx= (nth 3 ins) 5))
-             (and (fx= op 14) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) gc-lo))
-             (and (case op ((40 42 44 120 148 187 196 197 210 246 247) t) (else nil)) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
-             (and (case op ((41 43 45 188 190 211 248) t) (else nil)) (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
-             (and (case op ((38 81 95 97 106 111 114 121 126 127 134 135 143 171 245) t) (else nil)) (fx= (nth 2 ins) 5))
-             (and (case op ((39 72 73 74 96 98 107 115 122 128 136 144 151) t) (else nil)) (fx= (nth 1 ins) 5)))
+             (and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 4))
+             (not (fx= (fxand (xa-be-x64-lv-step ins 0 nil nil nil 0) 32) 0))
+             (fx= (fxand (xa-be-x64-lv-step ins 131071 nil nil nil 65535) 32) 0))
          (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
         (t (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min slot-ok))))))
 
@@ -234160,15 +234164,13 @@ RH U2 ^ !RH0 xA8w
 ;; Verify every GPR bit set in `mask` agrees between symbolic register maps `m1` and `m2`.
 (def- xa-be-x64-lr-regs-eq-p (r mask m1 m2)
   (cond ((fx>= r 16) t)
-        ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r)))
-         (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
+        ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r))) (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
         (t nil)))
 
 ;; Verify every frame offset in `offs` agrees between symbolic slot maps `s1` and `s2`.
 (def- xa-be-x64-lr-slots-eq-p (offs s1 s2)
   (cond ((null offs) t)
-        ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs)))
-         (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
+        ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs))) (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
         (t nil)))
 
 ;; Translation-validate both body path (`P == P_loop`) and exit path (`P == P_loop ++ P_exit`).
@@ -235732,14 +235734,18 @@ RH U2 ^ !RH0 xA8w
           r2
           (xa-be-x64-sw-readloop-ret ir pre-pro pro rest fr spill-m cmod))))))
 
-;; Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+;; Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 (def xa-be-x64-lr-selftest ()
   (let* ((a '((18 5) (1 5 4) (20 0) (12 4 32) (3 5 -24 7) (4 6 10) (4 0 0) (0 1) (2 2 5 -24) (11 2 1) (3 5 -24 2) (22 2 6) (5 "ge" 2) (11 0 1) (7 1) (0 2) (1 4 5) (19 5) (21)))
          (b '((18 5) (1 5 4) (20 0) (12 4 32) (4 6 10) (4 0 0) (0 1) (1 2 7) (11 2 1) (3 5 -24 2) (22 2 6) (5 "ge" 2) (11 0 1) (11 7 1) (7 1) (0 2) (2 0 5 -24) (1 4 5) (19 5) (21)))
+         (c '((18 5) (1 5 4) (20 0) (12 4 32) (1 10 5) (4 6 10) (4 0 0) (0 1) (3 5 -24 7) (22 7 6) (5 "ge" 2) (2 8 10 -24) (23 0 8) (11 7 1) (7 1) (0 2) (1 4 5) (19 5) (21)))
+         (d '((18 5) (1 5 4) (20 0) (12 4 32) (14 10 5 -8) (4 6 10) (4 0 0) (0 1) (3 5 -24 7) (22 7 6) (5 "ge" 2) (2 8 10 -16) (23 0 8) (11 7 1) (7 1) (0 2) (1 4 5) (19 5) (21)))
          (ra (xa-be-x64-liveness-opt-r3 a (xa-be-x64-collect-ref-lbls a (map)) nil nil -1000000000 nil))
-         (rb (xa-be-x64-liveness-opt-r3 b (xa-be-x64-collect-ref-lbls b (map)) nil nil -1000000000 nil)))
+         (rb (xa-be-x64-liveness-opt-r3 b (xa-be-x64-collect-ref-lbls b (map)) nil nil -1000000000 nil))
+         (rc (xa-be-x64-liveness-opt-r3 c (xa-be-x64-collect-ref-lbls c (map)) nil nil -1000000000 nil))
+         (rd (xa-be-x64-liveness-opt-r3 d (xa-be-x64-collect-ref-lbls d (map)) nil nil -1000000000 nil)))
     (list (null (member '(0 ".Llrx_1") ra)) (not (null (member '(5 "l" ".Llrb_1") (member '(3 5 -24 2) (cdr (member '(3 5 -24 2) ra))))))
-          (equal (car (cdr (member '(0 ".Llrx_1") rb))) '(3 5 -24 2)))))
+          (equal (car (cdr (member '(0 ".Llrx_1") rb))) '(3 5 -24 2)) (null (member '(0 ".Llrx_1") rc)) (null (member '(0 ".Llrx_1") rd)))))
 
 ;; Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 ;; straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
@@ -282083,9 +282089,13 @@ RH U2 ^ !RH0 xA8w
          (k (if (fx>= k0 0) k0 (xa-be-a64-own-last-op (car ins) iv dv (vec-len dv)))))
     (cond
       ((and (member (car ins) '(mov-rr fmov-dd)) (fx>= kw 0)) kw)
+      ;; exact identical instruction in dv (same opcode, dst, and source/offset tail)
+      ((and (fx>= kw 0) (equal (at iv kw) ins)) kw)
+      ;; exact same opcode and source/offset tail (dst-retargeted load/ALU beats an unrelated op that wrote the new dst)
+      ((fx>= km0 0) km0)
       ;; the same opcode writing the same register (a forwarded reload keeps both)
       ((and (fx>= kw 0) (eq (car (at iv kw)) (car ins))) kw)
-      ;; the same opcode with identical source/immediate tail (copy-propagated / dst-retargeted op)
+      ;; the same opcode with identical immediate tail (copy-propagated / dst-retargeted op)
       ((fx>= km 0) km)
       ((fx>= k 0) k)
       ((fx>= kw 0) kw)
@@ -293655,7 +293665,10 @@ RH U2 ^ !RH0 xA8w
          (own-in (list i-st (list 'add-i 1 0 5) (list 'ldur-x 19 1 19) (list 'mov-rr 2 20) (list 'add-i 2 2 8) (list 'mov-rr 20 2) i-b))
          (own-oin (list o4 o5 o6 (vec 6 7 nil) o8 o10 o10))
          (own-out (list i-st (list 'ldr-x 19 0 24) (list 'add-i 20 20 8) i-b))
-         (own-res (xa-be-a64-own-step own-in own-oin own-out)))
+         (own-res (xa-be-a64-own-step own-in own-oin own-out))
+         (o56 (vec 56 0 nil)) (o57 (vec 57 0 nil)) (o59 (vec 59 0 nil))
+         (ld-in (list i-st (list 'ldur-x 0 21 35) (list 'ldur-x 1 21 43) (list 'mov-rr 2 1) (list 'mov-rr 1 0) i-b))
+         (ld-res (xa-be-a64-own-step ld-in (list o4 o56 o57 o59 o59 o10) (list i-st (list 'ldur-x 1 21 35) (list 'ldur-x 2 21 43) i-b))))
     (and (null (xa-be-a64-peep-fold-tail-diamond br td-x16 10 ref bm))
          (null (xa-be-a64-peep-fold-tail-diamond br td-x17 10 ref bm))
          (null (xa-be-a64-peep-fold-tail-diamond br td-movk 10 ref bm))
@@ -293663,7 +293676,9 @@ RH U2 ^ !RH0 xA8w
          (pairp (xa-be-a64-peep-fold-tail-diamond br td-def16k 10 ref bm))
          (pairp (xa-be-a64-peep-fold-tail-diamond br td-ok 10 ref bm))
          (equal (nth 1 own-res) o6)
-         (equal (nth 2 own-res) o8))))
+         (equal (nth 2 own-res) o8)
+         (equal (nth 1 ld-res) o56)
+         (equal (nth 2 ld-res) o57))))
 
 ;; Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 ;; initially holds the location itself as a unique token.

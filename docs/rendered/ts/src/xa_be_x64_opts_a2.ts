@@ -6606,7 +6606,7 @@ export function xaBeX64LvRwExtra(ins: unknown, op: unknown, rem: unknown, o0: un
 
 /**
  * Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
- * proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+ * proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
  */
 export function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unknown): unknown {
   if ((xs === null)) {
@@ -6618,11 +6618,49 @@ export function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slot
       return null;
     } else if ((!al_truthy(slotOk))) {
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
+    } else if ((al_truthy((() => {
+        switch (op) {
+          case 0n:
+          case 5n:
+          case 6n:
+          case 7n:
+          case 8n:
+          case 9n:
+          case 21n:
+          case 59n:
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()) ||
+      al_equal(ins, [18n, 5n]) ||
+      al_equal(ins, [19n, 5n]) ||
+      al_equal(ins, [1n, 5n, 4n]) ||
+      al_equal(ins, [1n, 4n, 5n]) ||
+      (al_equal(ins, [14n, 11n, 5n, 16n]) &&
+        pairp(tail(xs)) &&
+        al_equal(head(tail(xs)), [71n, 224n, 11n])) ||
+      ((op === 14n) &&
+        (nth(2n, ins) === 5n) &&
+        (nth(3n, ins) >= gcLo) &&
+        pairp(tail(xs)) &&
+        ((head(head(tail(xs))) === 9n) ||
+          (al_equal(head(tail(xs)), [163n, 11n, 11n]) &&
+            pairp(tail(tail(xs))) &&
+            al_equal(nth(2n, xs), [71n, 224n, 11n]) &&
+            pairp(tail(tail(tail(xs)))) &&
+            (head(nth(3n, xs)) === 9n)))))) {
+      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, slotOk);
     } else if ((((op === 2n) || (op === 3n) || (op === 142n)) &&
       (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 5n) &&
-      (!((op === 3n) && (nth(3n, ins) === 5n))))) {
+      (!((op === 3n) && (nth(3n, ins) === 5n))) &&
+      (!((op === 2n) && (nth(1n, ins) === 5n))))) {
       const off = ((op === 2n) ? nth(3n, ins) : nth(2n, ins));
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, (al_bool((off >= gcLo)) || (al_bool((off >= safeMin)) && al_bool(((off & 7n) === 0n)))));
+      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, (al_bool(((off & 7n) === 0n)) && (al_bool((off >= gcLo)) || al_bool((off >= safeMin)))));
     } else if ((al_truthy((() => {
         switch (op) {
           case 54n:
@@ -6638,103 +6676,10 @@ export function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slot
           }
         }
       })()) ||
-      ((op === 1n) && (!(nth(1n, ins) === 4n)) && (nth(2n, ins) === 5n)) ||
-      ((op === 3n) && (nth(3n, ins) === 5n)) ||
-      ((op === 14n) && (nth(2n, ins) === 5n) && (nth(3n, ins) < gcLo)) ||
-      (al_truthy((() => {
-          switch (op) {
-            case 40n:
-            case 42n:
-            case 44n:
-            case 120n:
-            case 148n:
-            case 187n:
-            case 196n:
-            case 197n:
-            case 210n:
-            case 246n:
-            case 247n:
-            {
-              return true;
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })()) &&
-        ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) ||
-      (al_truthy((() => {
-          switch (op) {
-            case 41n:
-            case 43n:
-            case 45n:
-            case 188n:
-            case 190n:
-            case 211n:
-            case 248n:
-            {
-              return true;
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })()) &&
-        ((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) ||
-      (al_truthy((() => {
-          switch (op) {
-            case 38n:
-            case 81n:
-            case 95n:
-            case 97n:
-            case 106n:
-            case 111n:
-            case 114n:
-            case 121n:
-            case 126n:
-            case 127n:
-            case 134n:
-            case 135n:
-            case 143n:
-            case 171n:
-            case 245n:
-            {
-              return true;
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })()) &&
-        (nth(2n, ins) === 5n)) ||
-      (al_truthy((() => {
-          switch (op) {
-            case 39n:
-            case 72n:
-            case 73n:
-            case 74n:
-            case 96n:
-            case 98n:
-            case 107n:
-            case 115n:
-            case 122n:
-            case 128n:
-            case 136n:
-            case 144n:
-            case 151n:
-            {
-              return true;
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })()) &&
-        (nth(1n, ins) === 5n)))) {
+      (((op === 2n) || (op === 3n) || (op === 142n)) &&
+        (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 4n)) ||
+      (!((xaBeX64LvStep(ins, 0n, null, null, null, 0n) & 32n) === 0n)) ||
+      ((xaBeX64LvStep(ins, 131071n, null, null, null, 65535n) & 32n) === 0n))) {
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
     } else {
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, slotOk);

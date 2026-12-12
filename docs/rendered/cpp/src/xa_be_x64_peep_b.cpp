@@ -7623,46 +7623,49 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return true;
     } else if ((op == int64_t{2}) &&
       (al_nth(int64_t{2}, ins) == int64_t{5}) &&
-      (al_nth(int64_t{3}, ins) == off)) {
-      return nullptr;
+      ((al_nth(int64_t{3}, ins) >= al_fx_add(off, int64_t{8})) ||
+        (al_fx_add(al_nth(int64_t{3}, ins), int64_t{8}) <= off))) {
+      return xa_be_x64_st_slot_dead_p(al_tail(xs), off, al_fx_sub(fuel, int64_t{1}));
     } else if (al_truthy([&]() -> AlVal {
-      const auto xar_case_k = op;
-      if (al_is_int(xar_case_k)) {
-        switch (al_int(xar_case_k)) {
-          case int64_t{1}:
-          case int64_t{2}:
-          case int64_t{3}:
-          case int64_t{4}:
-          case int64_t{11}:
-          case int64_t{12}:
-          case int64_t{14}:
-          case int64_t{23}:
-          case int64_t{24}:
-          case int64_t{25}:
-          case int64_t{26}:
-          case int64_t{27}:
-          case int64_t{31}:
-          case int64_t{32}:
-          case int64_t{33}:
-          case int64_t{34}:
-          case int64_t{35}:
-          case int64_t{36}:
-          case int64_t{37}:
-          case int64_t{61}:
-          case int64_t{62}:
-          case int64_t{77}:
-          case int64_t{142}:
-          case int64_t{148}:
-          case int64_t{163}:
-          case int64_t{183}:
-          {
-            return true;
+        const auto xar_case_k = op;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{1}:
+            case int64_t{3}:
+            case int64_t{4}:
+            case int64_t{11}:
+            case int64_t{12}:
+            case int64_t{14}:
+            case int64_t{23}:
+            case int64_t{24}:
+            case int64_t{25}:
+            case int64_t{26}:
+            case int64_t{27}:
+            case int64_t{31}:
+            case int64_t{32}:
+            case int64_t{33}:
+            case int64_t{34}:
+            case int64_t{35}:
+            case int64_t{36}:
+            case int64_t{37}:
+            case int64_t{61}:
+            case int64_t{62}:
+            case int64_t{77}:
+            case int64_t{142}:
+            case int64_t{148}:
+            case int64_t{163}:
+            case int64_t{183}:
+            {
+              return true;
+            }
+            default: break;
           }
-          default: break;
         }
-      }
-      return nullptr;
-    }())) {
+        return nullptr;
+      }()) &&
+      (!(((op == int64_t{1}) || (op == int64_t{14})) && (al_nth(int64_t{2}, ins) == int64_t{5}))) &&
+      (!((op == int64_t{148}) &&
+        ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5}))))) {
       return xa_be_x64_st_slot_dead_p(al_tail(xs), off, al_fx_sub(fuel, int64_t{1}));
     } else {
       return nullptr;

@@ -5716,19 +5716,21 @@ private fun xaBeX64StSlotDeadP(xs: Any?, off: Any?, fuel: Long): Any? {
             ((op == 3L || op == 142L) && nth(1L, ins) == 5L && nth(2L, ins) == off) -> {
                 return true
             }
-            (op == 2L && nth(2L, ins) == 5L && nth(3L, ins) == off) -> {
-                return null
+            (op == 2L && nth(2L, ins) == 5L && (nth(3L, ins) >= (off + 8L) || (nth(3L, ins) + 8L) <= off)) -> {
+                return xaBeX64StSlotDeadP(xs.second, off, fuel - 1L)
             }
-            (run {
-                when (op) {
-                    1L, 2L, 3L, 4L, 11L, 12L, 14L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 77L, 142L, 148L, 163L, 183L -> {
-                        true
+            ((run {
+                    when (op) {
+                        1L, 3L, 4L, 11L, 12L, 14L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 77L, 142L, 148L, 163L, 183L -> {
+                            true
+                        }
+                        else -> {
+                            null
+                        }
                     }
-                    else -> {
-                        null
-                    }
-                }
-            }) != null -> {
+                }) != null &&
+                !((op == 1L || op == 14L) && nth(2L, ins) == 5L) &&
+                !(op == 148L && (nth(2L, ins) == 5L || nth(3L, ins) == 5L))) -> {
                 return xaBeX64StSlotDeadP(xs.second, off, fuel - 1L)
             }
             else -> {

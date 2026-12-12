@@ -5227,18 +5227,22 @@ fn xa_be_x64_st_slot_dead_p(xs: Val, off: Val, fuel: i64) -> Val {
             xa_be_x64_st_slot_dead_p(tail(xs), off, al_wrap((fuel - 1)))
         } else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5) && (nth(2, ins) == off)) {
             true
-        } else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
-            None
-        } else if al_truthy(&({
-            match op {
-                1 | 2 | 3 | 4 | 11 | 12 | 14 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 77 | 142 | 148 | 163 | 183 => {
-                    true
+        } else if ((op == 2) &&
+            (nth(2, ins) == 5) &&
+            ((nth(3, ins) >= al_wrap((off + 8))) || (al_wrap((nth(3, ins) + 8)) <= off))) {
+            xa_be_x64_st_slot_dead_p(tail(xs), off, al_wrap((fuel - 1)))
+        } else if (al_truthy(&({
+                match op {
+                    1 | 3 | 4 | 11 | 12 | 14 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 77 | 142 | 148 | 163 | 183 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
                 }
-                _ => {
-                    None
-                }
-            }
-        })) {
+            })) &&
+            (!(((op == 1) || (op == 14)) && (nth(2, ins) == 5))) &&
+            (!((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))))) {
             xa_be_x64_st_slot_dead_p(tail(xs), off, al_wrap((fuel - 1)))
         } else {
             None

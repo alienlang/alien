@@ -5587,45 +5587,48 @@ function xaBeX64StSlotDeadP(xs: unknown, off: unknown, fuel: bigint): unknown {
       return xaBeX64StSlotDeadP(tail(xs), off, al_wrap((fuel - 1n)));
     } else if ((((op === 3n) || (op === 142n)) && (nth(1n, ins) === 5n) && (nth(2n, ins) === off))) {
       return true;
-    } else if (((op === 2n) && (nth(2n, ins) === 5n) && (nth(3n, ins) === off))) {
-      return null;
-    } else if (al_truthy((() => {
-      switch (op) {
-        case 1n:
-        case 2n:
-        case 3n:
-        case 4n:
-        case 11n:
-        case 12n:
-        case 14n:
-        case 23n:
-        case 24n:
-        case 25n:
-        case 26n:
-        case 27n:
-        case 31n:
-        case 32n:
-        case 33n:
-        case 34n:
-        case 35n:
-        case 36n:
-        case 37n:
-        case 61n:
-        case 62n:
-        case 77n:
-        case 142n:
-        case 148n:
-        case 163n:
-        case 183n:
-        {
-          return true;
+    } else if (((op === 2n) &&
+      (nth(2n, ins) === 5n) &&
+      ((nth(3n, ins) >= al_wrap((off + 8n))) || (al_wrap((nth(3n, ins) + 8n)) <= off)))) {
+      return xaBeX64StSlotDeadP(tail(xs), off, al_wrap((fuel - 1n)));
+    } else if ((al_truthy((() => {
+        switch (op) {
+          case 1n:
+          case 3n:
+          case 4n:
+          case 11n:
+          case 12n:
+          case 14n:
+          case 23n:
+          case 24n:
+          case 25n:
+          case 26n:
+          case 27n:
+          case 31n:
+          case 32n:
+          case 33n:
+          case 34n:
+          case 35n:
+          case 36n:
+          case 37n:
+          case 61n:
+          case 62n:
+          case 77n:
+          case 142n:
+          case 148n:
+          case 163n:
+          case 183n:
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
         }
-        default:
-        {
-          return null;
-        }
-      }
-    })())) {
+      })()) &&
+      (!(((op === 1n) || (op === 14n)) && (nth(2n, ins) === 5n))) &&
+      (!((op === 148n) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))))) {
       return xaBeX64StSlotDeadP(tail(xs), off, al_wrap((fuel - 1n)));
     } else {
       return null;

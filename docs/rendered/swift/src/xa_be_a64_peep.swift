@@ -2274,6 +2274,10 @@ func xaBeA64OwnSource(_ ins: Any?, _ iv: Any?, _ dv: Any?, _ nth: Any?) -> Any? 
     let k = (k0 >= 0 ? k0 : xaBeA64OwnLastOp(ins.0, iv, dv, Int64(dv.count)))
     if ((member(ins.0, ["mov-rr", "fmov-dd"])) != nil && kw >= 0) {
         return kw
+    } else if (kw >= 0 && iv[kw] == ins) {
+        return kw
+    } else if km0 >= 0 {
+        return km0
     } else if (kw >= 0 && iv[kw].0 == ins.0) {
         return kw
     } else if km >= 0 {

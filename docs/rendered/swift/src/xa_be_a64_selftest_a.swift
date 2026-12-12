@@ -1946,6 +1946,15 @@ func xaBeA64TdX1617Selftest() -> Any? {
     let ownOin = [o4, o5, o6, [6, 7, nil], o8, o10, o10]
     let ownOut = [iSt, ["ldr-x", 19, 0, 24], ["add-i", 20, 20, 8], iB]
     let ownRes = xaBeA64OwnStep(ownIn, ownOin, ownOut)
+    let o56 = [56, 0, nil]
+    let o57 = [57, 0, nil]
+    let o59 = [59, 0, nil]
+    let ldIn = [iSt, ["ldur-x", 0, 21, 35], ["ldur-x", 1, 21, 43], ["mov-rr", 2, 1], ["mov-rr", 1, 0], iB]
+    let ldRes = xaBeA64OwnStep(
+        ldIn,
+        [o4, o56, o57, o59, o59, o10],
+        [iSt, ["ldur-x", 1, 21, 35], ["ldur-x", 2, 21, 43], iB]
+    )
     return ((xaBeA64PeepFoldTailDiamond(br, tdX16, 10, ref, bm)) == nil &&
         (xaBeA64PeepFoldTailDiamond(br, tdX17, 10, ref, bm)) == nil &&
         (xaBeA64PeepFoldTailDiamond(br, tdMovk, 10, ref, bm)) == nil &&
@@ -1953,7 +1962,9 @@ func xaBeA64TdX1617Selftest() -> Any? {
         pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10, ref, bm)) &&
         pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10, ref, bm)) &&
         nth(1, ownRes) == o6 &&
-        nth(2, ownRes) == o8)
+        nth(2, ownRes) == o8 &&
+        nth(1, ldRes) == o56 &&
+        nth(2, ldRes) == o57)
 }
 
 /// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

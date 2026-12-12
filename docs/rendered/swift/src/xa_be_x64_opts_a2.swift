@@ -5005,7 +5005,7 @@ func xaBeX64LvRwExtra(_ ins: Any?, _ op: Any?, _ rem: Any?, _ o0: Any?, _ o0Op: 
 }
 
 /// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-/// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+/// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 func xaBeX64LrFnOk(_ xs: Any?, _ gcLo: Any?, _ safeMin: Any?, _ slotOk: Any?) -> Any? {
     if xs == nil {
         return (true, slotOk)
@@ -5016,11 +5016,36 @@ func xaBeX64LrFnOk(_ xs: Any?, _ gcLo: Any?, _ safeMin: Any?, _ slotOk: Any?) ->
             return nil
         } else if !(slotOk != nil) {
             return xaBeX64LrFnOk(xs.1, gcLo, safeMin, nil)
+        } else if (({
+                switch op {
+                case 0, 5, 6, 7, 8, 9, 21, 59:
+                    return true
+                default:
+                    return nil
+                }
+            }()) != nil ||
+            ins == [18, 5] ||
+            ins == [19, 5] ||
+            ins == [1, 5, 4] ||
+            ins == [1, 4, 5] ||
+            (ins == [14, 11, 5, 16] && pairp(xs.1) && cadr(xs) == [71, 224, 11]) ||
+            (op == 14 &&
+                nth(2, ins) == 5 &&
+                nth(3, ins) >= gcLo &&
+                pairp(xs.1) &&
+                (cadr(xs).0 == 9 ||
+                    (cadr(xs) == [163, 11, 11] &&
+                        pairp(cddr(xs)) &&
+                        nth(2, xs) == [71, 224, 11] &&
+                        pairp(cddr(xs).1) &&
+                        (nth(3, xs)).0 == 9)))) {
+            return xaBeX64LrFnOk(xs.1, gcLo, safeMin, slotOk)
         } else if ((op == 2 || op == 3 || op == 142) &&
             ((op == 2 ? nth(2, ins) : nth(1, ins))) == 5 &&
-            !(op == 3 && nth(3, ins) == 5)) {
+            !(op == 3 && nth(3, ins) == 5) &&
+            !(op == 2 && nth(1, ins) == 5)) {
             let off = (op == 2 ? nth(3, ins) : nth(2, ins))
-            return xaBeX64LrFnOk(xs.1, gcLo, safeMin, (off >= gcLo || (off >= safeMin && (off & 7) == 0)))
+            return xaBeX64LrFnOk(xs.1, gcLo, safeMin, ((off & 7) == 0 && (off >= gcLo || off >= safeMin)))
         } else if (({
                 switch op {
                 case 54, 55, 243, 244:
@@ -5029,45 +5054,9 @@ func xaBeX64LrFnOk(_ xs: Any?, _ gcLo: Any?, _ safeMin: Any?, _ slotOk: Any?) ->
                     return nil
                 }
             }()) != nil ||
-            (op == 1 && !(nth(1, ins) == 4) && nth(2, ins) == 5) ||
-            (op == 3 && nth(3, ins) == 5) ||
-            (op == 14 && nth(2, ins) == 5 && nth(3, ins) < gcLo) ||
-            (({
-                    switch op {
-                    case 40, 42, 44, 120, 148, 187, 196, 197, 210, 246, 247:
-                        return true
-                    default:
-                        return nil
-                    }
-                }()) != nil &&
-                (nth(2, ins) == 5 || nth(3, ins) == 5)) ||
-            (({
-                    switch op {
-                    case 41, 43, 45, 188, 190, 211, 248:
-                        return true
-                    default:
-                        return nil
-                    }
-                }()) != nil &&
-                (nth(1, ins) == 5 || nth(2, ins) == 5)) ||
-            (({
-                    switch op {
-                    case 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143, 171, 245:
-                        return true
-                    default:
-                        return nil
-                    }
-                }()) != nil &&
-                nth(2, ins) == 5) ||
-            (({
-                    switch op {
-                    case 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136, 144, 151:
-                        return true
-                    default:
-                        return nil
-                    }
-                }()) != nil &&
-                nth(1, ins) == 5)) {
+            ((op == 2 || op == 3 || op == 142) && ((op == 2 ? nth(2, ins) : nth(1, ins))) == 4) ||
+            !((xaBeX64LvStep(ins, 0, nil, nil, nil, 0) & 32) == 0) ||
+            (xaBeX64LvStep(ins, 131071, nil, nil, nil, 65535) & 32) == 0) {
             return xaBeX64LrFnOk(xs.1, gcLo, safeMin, nil)
         } else {
             return xaBeX64LrFnOk(xs.1, gcLo, safeMin, slotOk)
