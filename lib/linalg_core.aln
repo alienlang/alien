@@ -626,6 +626,137 @@
        (gemm-1x3-k a br (gemm-1x1-j c0 (vec-ref br k) (f64-vec-ref a (fx+ ao k)) 0 n) ao (fx+ k 1) kk n))
       (t c0)))
 
+  ;; Copies w contiguous f64 lanes from borrowed src[off..off+w) into dst[0..w) via 256-bit AVX2 stores.
+  (def- gemm-copy-row-in ((src &f64-vec) (off i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w)
+      dst
+      (gemm-copy-row-in src off (f64-vec-set dst j (f64-vec-ref src (fx+ off j))) (fx+ j 1) w)))
+
+  ;; Zero-fills w contiguous f64 lanes of dst[0..w) via 256-bit AVX2 stores.
+  (def- gemm-zero-row ((dst !f64-vec) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w)
+      dst
+      (gemm-zero-row (f64-vec-set dst j 0.0) (fx+ j 1) w)))
+
+  ;; Context for L2-blocked 2x3 AVX2+FMA3 GEMM over B panel [k0..k0+kw, j0..j0+jw) and row strip [r0..r1).
+  (struct GemmBlkCtx
+    (a f64-vec)
+    (bpanel (vec f64-vec))
+    (kk i64)
+    (n i64)
+    (r0 i64)
+    (r1 i64)
+    (j0 i64)
+    (jw i64)
+    (k0 i64)
+    (kw i64))
+
+  ;; Packs kw rows of B[k0..k0+kw, j0..j0+jw) from flat bd into L2-resident row vectors.
+  (def- gemm-pack-bpanel ((bd f64-vec) (n i64) (j0 i64) (jw i64) (k0 i64)
+                          (r i64) (kw i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= r kw)
+      out
+      (let* ((off (fx+ (fx* (fx+ k0 r) n) j0))
+             (row (gemm-copy-row-in bd off (f64-vec-make jw 0.0) 0 jw)))
+        (gemm-pack-bpanel bd n j0 jw k0 (fx+ r 1) kw (vec-set out r row)))))
+
+  ;; L2-blocked 2x3 AVX2+FMA3 inner loop over j in [0..jw), keeping c0/c1/b0..b2 in L1d with zero spills.
+  (def- gemm-blk-2x3-j ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64) (c0 !f64-vec) (c1 !f64-vec)
+                        (b0 f64-vec) (b1 f64-vec) (b2 f64-vec)
+                        (a00 f64) (a01 f64) (a02 f64)
+                        (a10 f64) (a11 f64) (a12 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw)
+      (gemm-blk-2x3-k bc c i (fx+ k 3) c0 c1)
+      (let* ((v0 (f64-vec-ref b0 j))
+             (v1 (f64-vec-ref b1 j))
+             (v2 (f64-vec-ref b2 j))
+             (r0 (f64-fma a02 v2 (f64-fma a01 v1 (f64-fma a00 v0 (f64-vec-ref c0 j)))))
+             (r1 (f64-fma a12 v2 (f64-fma a11 v1 (f64-fma a10 v0 (f64-vec-ref c1 j))))))
+        (gemm-blk-2x3-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1)
+          b0 b1 b2 a00 a01 a02 a10 a11 a12 (fx+ j 1) jw))))
+
+  ;; L2-blocked 2x1 AVX2+FMA3 tail loop for remainder k steps inside a B panel.
+  (def- gemm-blk-2x1-j ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64) (c0 !f64-vec) (c1 !f64-vec)
+                        (b0 f64-vec) (a00 f64) (a10 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw)
+      (gemm-blk-2x3-k bc c i (fx+ k 1) c0 c1)
+      (let* ((v0 (f64-vec-ref b0 j))
+             (r0 (f64-fma a00 v0 (f64-vec-ref c0 j)))
+             (r1 (f64-fma a10 v0 (f64-vec-ref c1 j))))
+        (gemm-blk-2x1-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) jw))))
+
+  ;; L2-blocked k-driver stepping by 3 across kw panel rows, flushing c0/c1 to flat c and advancing i by 2.
+  (def- gemm-blk-2x3-k ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64)
+                        (c0 !f64-vec) (c1 !f64-vec)) -> !f64-vec
+    (let ((kw (gemmblkctx-kw bc))
+          (a (gemmblkctx-a bc))
+          (bp (gemmblkctx-bpanel bc))
+          (kk (gemmblkctx-kk bc))
+          (k0 (gemmblkctx-k0 bc))
+          (jw (gemmblkctx-jw bc)))
+      (cond
+        ((fx<= (fx+ k 3) kw)
+         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k))
+               (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
+           (gemm-blk-2x3-j bc c i k c0 c1 (vec-ref bp k) (vec-ref bp (fx+ k 1)) (vec-ref bp (fx+ k 2))
+             (f64-vec-ref a ao0) (f64-vec-ref a (fx+ ao0 1)) (f64-vec-ref a (fx+ ao0 2))
+             (f64-vec-ref a ao1) (f64-vec-ref a (fx+ ao1 1)) (f64-vec-ref a (fx+ ao1 2)) 0 jw)))
+        ((fx< k kw)
+         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k))
+               (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
+           (gemm-blk-2x1-j bc c i k c0 c1 (vec-ref bp k) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 jw)))
+        (t
+         (let* ((n (gemmblkctx-n bc))
+                (j0 (gemmblkctx-j0 bc))
+                (off0 (fx+ (fx* (fx- i (gemmblkctx-r0 bc)) n) j0))
+                ((c1f !f64-vec) (gemm-copy-row-out c0 c off0 0 jw))
+                ((c2f !f64-vec) (gemm-copy-row-out c1 c1f (fx+ off0 n) 0 jw)))
+           (gemm-blk-i bc c2f (fx+ i 2) c0 c1))))))
+
+  ;; Zero-alloc row-strip loop accumulating one L2-resident B panel into all rows [r0..r1) of flat strip c.
+  (def- gemm-blk-i ((bc GemmBlkCtx) (c !f64-vec) (i i64) (s0 !f64-vec) (s1 !f64-vec)) -> !f64-vec
+    (let ((r1 (gemmblkctx-r1 bc))
+          (n (gemmblkctx-n bc))
+          (j0 (gemmblkctx-j0 bc))
+          (jw (gemmblkctx-jw bc))
+          (k0 (gemmblkctx-k0 bc))
+          (r0 (gemmblkctx-r0 bc)))
+      (cond
+        ((fx<= (fx+ i 2) r1)
+         (let* ((off0 (fx+ (fx* (fx- i r0) n) j0))
+                ((c0 !f64-vec) (if (fx= k0 0) (gemm-zero-row s0 0 jw) (gemm-copy-row-in c off0 s0 0 jw)))
+                ((c1 !f64-vec) (if (fx= k0 0) (gemm-zero-row s1 0 jw) (gemm-copy-row-in c (fx+ off0 n) s1 0 jw))))
+           (gemm-blk-2x3-k bc c i 0 c0 c1)))
+        ((fx< i r1)
+         (let* ((off0 (fx+ (fx* (fx- i r0) n) j0))
+                ((c0 !f64-vec) (if (fx= k0 0) (gemm-zero-row s0 0 jw) (gemm-copy-row-in c off0 s0 0 jw)))
+                (row (gemm-1x3-k (gemmblkctx-a bc) (gemmblkctx-bpanel bc) c0
+                       (fx+ (fx* i (gemmblkctx-kk bc)) k0) 0 (gemmblkctx-kw bc) jw)))
+           (gemm-copy-row-out row c off0 0 jw)))
+        (t c))))
+
+  ;; K-block loop stepping kb=192 (multiple of 3 so FMA grouping matches unblocked GEMM bit-for-bit).
+  (def- gemm-blk-k ((ad f64-vec) (bd f64-vec) (c !f64-vec) (r0 i64) (r1 i64)
+                    (kk i64) (n i64) (j0 i64) (jw i64) (k0 i64)) -> !f64-vec
+    (if (fx>= k0 kk)
+      c
+      (let* ((rem (fx- kk k0))
+             (kw (if (fx< rem 192) rem 192))
+             (bp (gemm-pack-bpanel bd n j0 jw k0 0 kw (vec-make kw (f64-vec-make 0 0.0))))
+             (bc (make-gemmblkctx ad bp kk n r0 r1 j0 jw k0 kw))
+             ((c1 !f64-vec) (gemm-blk-i bc c r0 (f64-vec-make jw 0.0) (f64-vec-make jw 0.0))))
+        (gemm-blk-k ad bd c1 r0 r1 kk n j0 jw (fx+ k0 kw)))))
+
+  ;; J-block loop stepping jb=256 so each packed B panel (192x256 = 393 KiB) stays L2-resident across all M rows.
+  (def- gemm-blk-j ((ad f64-vec) (bd f64-vec) (c !f64-vec) (r0 i64) (r1 i64)
+                    (kk i64) (n i64) (j0 i64)) -> f64-vec
+    (if (fx>= j0 n)
+      c
+      (let* ((rem (fx- n j0))
+             (jw (if (fx< rem 256) rem 256))
+             ((c1 !f64-vec) (gemm-blk-k ad bd c r0 r1 kk n j0 jw 0)))
+        (gemm-blk-j ad bd c1 r0 r1 kk n (fx+ j0 jw)))))
+
   ;; Computes rows [r0..r1) of C = A * B into flat strip buffer c (base row r0) using 2x3 + 1x3 AVX2 FMA.
   ;; Requires r0 even so parallel strip results match sequential mat-mul bit-for-bit on every element.
   (def- gemm-2x3-strip ((ad f64-vec) (brows (vec f64-vec)) (c !f64-vec)
@@ -683,7 +814,9 @@
               ((or (fx= m 0) (fx= n 0) (fx= k 0))
                (res/Ok (make-matrix m n (f64-vec-make out-tot 0.0))))
               ((and par-p (fx>= m 16) (fx>= (fx* (fx* m n) k) 262144))
-               (let* ((brows (mat-to-rows b))
+               (let* ((bd (matrix-data b))
+                      (blk-p (or (fx> n 256) (fx> k 256)))
+                      (brows (if blk-p (vec-make 0 (f64-vec-make 0 0.0)) (mat-to-rows b)))
                       (ranges (gemm-even-ranges 0 8 m (vec-make 8 (cons 0 0))))
                       (strips (pmap-vec
                                 (lambda ((rg (pair i64 i64))) -> f64-vec
@@ -692,15 +825,20 @@
                                          (h (fx- r1 r0)))
                                     (if (fx<= h 0)
                                       (f64-vec-make 0 0.0)
-                                      (gemm-2x3-strip ad brows (f64-vec-make (fx* h n) 0.0) r0 r0 r1 k n))))
+                                      (if blk-p
+                                        (gemm-blk-j ad bd (f64-vec-make (fx* h n) 0.0) r0 r1 k n 0)
+                                        (gemm-2x3-strip ad brows (f64-vec-make (fx* h n) 0.0) r0 r0 r1 k n)))))
                                 ranges))
                       (out (merge-flat-strips strips ranges 0 8 n (f64-vec-make out-tot 0.0))))
                  (if (f64-vec-all-finite-p out)
                    (res/Ok (make-matrix m n out))
                    (res/Err "linalg: overflow in mat-mul-par"))))
               (t
-               (let* ((brows (mat-to-rows b))
-                      (out (gemm-2x3-strip ad brows (f64-vec-make out-tot 0.0) 0 0 m k n)))
+               (let* ((bd (matrix-data b))
+                      (blk-p (or (fx> n 256) (fx> k 256)))
+                      (out (if blk-p
+                             (gemm-blk-j ad bd (f64-vec-make out-tot 0.0) 0 m k n 0)
+                             (gemm-2x3-strip ad (mat-to-rows b) (f64-vec-make out-tot 0.0) 0 0 m k n))))
                  (if (f64-vec-all-finite-p out)
                    (res/Ok (make-matrix m n out))
                    (res/Err "linalg: overflow in mat-mul")))))))))))
