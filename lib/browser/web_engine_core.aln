@@ -694,9 +694,12 @@
         (if (not (w14/v14-transform-active? tr)) acc
           (make-acc (w14/v14-transform-boxes-p (acc-boxes acc) (fx- (acc-n acc) n0) box-w box-h tr webbox-x webbox-y webbox-w webbox-h box-with-rect nil)
                     (acc-n acc) (acc-maxy acc) (acc-ignored acc) (acc-imgs acc) (acc-ctls acc) (acc-stickies acc) (acc-fixeds acc) (acc-clips acc) (acc-abs-layers acc))))))
-  ;; Lay out one block element at (x, y) within avail: applies V11 var()/calc()/z-index/grid extras, then lays out
-  ;; box model, flex/grid/table/flow children, decorations, paint-only V14 transform, and sticky/fixed overlay tracking.
-  (def- lay-block ((env Env) (nd lh/LegacyNode) (st0 ws/Sty) (x i64) (y i64) (avail i64) (acc Acc)) -> (pair Acc i64)
+  ;; Precomputed block geometry for `lay-block` so the recursive layout frame stays compact under `--wasm-no-tail-call`.
+  (struct BlockGeom (st ws/Sty) (ex wgt/V11Extra) (env1 Env) (tg str) (hb bool) (disp i64) (pos i64)
+                    (cw i64) (boxw i64) (x0 i64) (y0 i64) (ix i64) (iy i64) (pb i64) (bw i64))
+
+  ;; Compute block box-model geometry and form context before recursing into children.
+  (def- lay-block-prep ((env Env) (nd lh/LegacyNode) (st0 ws/Sty) (x i64) (y i64) (avail i64)) -> BlockGeom
     (let* ((vx (wgt/v11-apply-extra-style st0 nd (env-vw env))) (st (car vx)) (ex (cdr vx))
            (tg (lh/legacynode-tag nd)) (hb (ws/sty-has-box st)) (disp (ws/sty-disp st)) (pos (ws/sg st "pos" 0))
            (avail1 (if (and (fx= pos 2) (not (fx= (ws/sg st "left" -9999) -9999)) (not (fx= (ws/sg st "right" -9999) -9999)))
@@ -721,22 +724,21 @@
                      ((fx= ml (ws/AUTO)) (fx+ x (ws/imax 0 (fx- (fx- avail boxw) (if (fx= mr (ws/AUTO)) 0 mr)))))
                      (t (fx+ x ml))))
            (y0 (if (fx= pos 3) (at arect 1) y))
-           (ix (fx+ (fx+ x0 bw) pl)) (iy (fx+ (fx+ y0 bw) pt)) (n0 (acc-n acc))
+           (ix (fx+ (fx+ x0 bw) pl)) (iy (fx+ (fx+ y0 bw) pt))
            (env1 (if (equal tg "form")
                    (let* ((fattrs (lh/legacynode-attrs nd)) (meth (bytes-ascii-downcase (ws/trim (get-or fattrs "method" "get"))))
                           (a0 (ws/trim (get-or fattrs "action" "")))
                           (act (cond ((and (fx> (len meth) 0) (not (equal meth "get"))) "")
                                      ((fx= (len a0) 0) (env-base-nofrag env)) (t (resolve-href env a0)))))
-                     (env-with-form env act (lh/legacynode-dom-id nd))) env))
-           (cr (cond ((equal tg "hr") (cons acc iy))
-                     ((equal tg "details") (lay-details env1 nd st ix iy cw acc))
-                     ((ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
-                      (let ((wa (widget-atom env1 nd st cw)))
-                        (if (null wa) (cons acc iy) (cons (emit-widget wa ix iy (ws/sty-op st) acc) (fx+ iy (atom-h wa))))))
-                     ((and (fx= disp 3) (fx= (ws/sg st "fdir" 0) 0)) (lay-flex env1 nd st ix iy cw acc))
-                     ((fx= disp 4) (lay-grid env1 nd st (wgt/v11extra-grid-tpl ex) ix iy cw acc))
-                     ((fx= disp 7) (lay-table env1 nd st ix iy cw acc))
-                     (t (lay-flow env1 (child-items env1 (wrap-pseudo-kids env1 nd) st nil 0) st ix iy cw acc nil 0))))
+                     (env-with-form env act (lh/legacynode-dom-id nd))) env)))
+      (make-blockgeom st ex env1 tg hb disp pos cw boxw x0 y0 ix iy pb bw)))
+
+  ;; Finalize block decorations, overflow clipping, paint-only transforms, and sticky/fixed overlay tracking.
+  (def- lay-block-finish ((env Env) (g BlockGeom) (cr (pair Acc i64)) (n0 i64) (acc Acc) (y i64)) -> (pair Acc i64)
+    (let* ((st (blockgeom-st g)) (ex (blockgeom-ex g)) (tg (blockgeom-tg g)) (hb (blockgeom-hb g))
+           (disp (blockgeom-disp g)) (pos (blockgeom-pos g)) (boxw (blockgeom-boxw g))
+           (x0 (blockgeom-x0 g)) (y0 (blockgeom-y0 g)) (ix (blockgeom-ix g)) (iy (blockgeom-iy g))
+           (pb (blockgeom-pb g)) (bw (blockgeom-bw g))
            (h0 (fx+ (fx+ (fx- (cdr cr) y0) pb) bw)) (hexp (if hb (ws/sg st "h" -1) -1)) (ovfy (if hb (ws/sg st "ovfy" 0) 0))
            (h (cond ((and (fx> ovfy 0) (fx>= hexp 0)) (ws/imax hexp (ws/sg st "minh" -1))) (hb (ws/imax h0 (ws/imax hexp (ws/sg st "minh" -1)))) (t h0)))
            (deco (if (and (not hb) (not (equal tg "hr")) (not (fx= disp 6)) (fx= (fxand (ws/sty-flags st) 64) 0))
@@ -748,6 +750,24 @@
                    acc0))
            (acc2 (apply-block-transform acc1 n0 boxw h st)))
       (cons (maybe-sticky-or-fixed acc2 st ex n0 x0 y0 boxw h h0 (acc-n deco)) (if (or (fx= pos 2) (fx= pos 3)) y (fx+ y (if (equal tg "hr") 1 h))))))
+
+  ;; Lay out one block element at (x, y) within avail: applies V11 var()/calc()/z-index/grid extras, then lays out
+  ;; box model, flex/grid/table/flow children, decorations, paint-only V14 transform, and sticky/fixed overlay tracking.
+  (def- lay-block ((env Env) (nd lh/LegacyNode) (st0 ws/Sty) (x i64) (y i64) (avail i64) (acc Acc)) -> (pair Acc i64)
+    (let* ((g (lay-block-prep env nd st0 x y avail))
+           (st (blockgeom-st g)) (env1 (blockgeom-env1 g)) (tg (blockgeom-tg g))
+           (disp (blockgeom-disp g)) (cw (blockgeom-cw g)) (ix (blockgeom-ix g)) (iy (blockgeom-iy g))
+           (n0 (acc-n acc))
+           (cr (cond ((equal tg "hr") (cons acc iy))
+                     ((equal tg "details") (lay-details env1 nd st ix iy cw acc))
+                     ((ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
+                      (let ((wa (widget-atom env1 nd st cw)))
+                        (if (null wa) (cons acc iy) (cons (emit-widget wa ix iy (ws/sty-op st) acc) (fx+ iy (atom-h wa))))))
+                     ((and (fx= disp 3) (fx= (ws/sg st "fdir" 0) 0)) (lay-flex env1 nd st ix iy cw acc))
+                     ((fx= disp 4) (lay-grid env1 nd st (wgt/v11extra-grid-tpl (blockgeom-ex g)) ix iy cw acc))
+                     ((fx= disp 7) (lay-table env1 nd st ix iy cw acc))
+                     (t (lay-flow env1 (child-items env1 (wrap-pseudo-kids env1 nd) st nil 0) st ix iy cw acc nil 0)))))
+      (lay-block-finish env g cr n0 acc y)))
   ;; Decoration boxes of a block painted under its content: shadowed/rounded background card or border, left
   ;; accent bar, bottom/top rules, horizontal rule and list marker.
   (def- block-deco ((env Env) (tg str) (st ws/Sty) (x0 i64) (y i64) (w i64) (h i64) (ix i64) (iy i64)) -> Acc
