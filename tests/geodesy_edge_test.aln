@@ -108,8 +108,22 @@
         (loop-cases w lim ring (fx+ j 1) u (fx+ ok (if good 1 0)))
         (error (cat "geodesy validation case " (str i) ", trial " (str j) ", seed " (str u)))))))
 
+;; IEEE-754/C99 hypot infinity and NaN contracts: any +-Inf operand yields +Inf, even paired with +-Inf or NaN.
+(def- hypot-inf-ok () -> bool
+  (let* ((inf (bits->f64 9218868437227405312))
+         (ninf (f64- 0.0 inf))
+         (nan (bits->f64 9221120237041090561))
+         (h1 (e/geo-hypot inf inf))
+         (h2 (e/geo-hypot ninf inf))
+         (h3 (e/geo-hypot inf nan))
+         (h4 (e/geo-hypot nan ninf))
+         (h5 (e/geo-hypot nan 1.0)))
+    (and (f64= h1 inf) (f64= h2 inf) (f64= h3 inf) (f64= h4 inf) (not (f64= h5 h5)))))
+
 ;; A successful run accounts for all valid and rejected requests.
 (def main () -> str
   (let* ((ring (f64-vec-from-list (list 0.0 0.0 0.0 90.0 90.0 0.0)))
          (ok (loop-cases (e/geo-wgs84) (e/geo-default-limits) ring 0 85176 0)))
-    (if (fx= ok 10240) "GEODESY_EDGE_OK trials=51200 ok=10240 err=40960 raises=0 ALL_TESTS_PASSED" (error "edge accounting failed"))))
+    (if (and (fx= ok 10240) (hypot-inf-ok))
+      "GEODESY_EDGE_OK trials=51200 ok=10240 err=40960 raises=0 ALL_TESTS_PASSED"
+      (error "edge accounting failed"))))
