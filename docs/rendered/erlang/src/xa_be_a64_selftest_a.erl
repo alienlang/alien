@@ -2380,6 +2380,15 @@ xa_be_a64_td_x1617_selftest() ->
     OwnOin = [O4, O5, O6, al_vec([6, 7, nil]), O8, O10, O10],
     OwnOut = [ISt, ['ldr-x', 19, 0, 24], ['add-i', 20, 20, 8], IB],
     OwnRes = xa_be_a64_own_step(OwnIn, OwnOin, OwnOut),
+    O56 = al_vec([56, 0, nil]),
+    O57 = al_vec([57, 0, nil]),
+    O59 = al_vec([59, 0, nil]),
+    LdIn = [ISt, ['ldur-x', 0, 21, 35], ['ldur-x', 1, 21, 43], ['mov-rr', 2, 1], ['mov-rr', 1, 0], IB],
+    LdRes = xa_be_a64_own_step(
+        LdIn,
+        [O4, O56, O57, O59, O59, O10],
+        [ISt, ['ldur-x', 1, 21, 35], ['ldur-x', 2, 21, 43], IB]
+    ),
     (al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX16, 10, Ref, Bm)) andalso
         al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdX17, 10, Ref, Bm)) andalso
         al_null(xa_be_a64_peep_fold_tail_diamond(Br, TdMovk, 10, Ref, Bm)) andalso
@@ -2387,7 +2396,9 @@ xa_be_a64_td_x1617_selftest() ->
         al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdDef16k, 10, Ref, Bm)) andalso
         al_pairp(xa_be_a64_peep_fold_tail_diamond(Br, TdOk, 10, Ref, Bm)) andalso
         (al_nth(1, OwnRes) =:= O6) andalso
-        (al_nth(2, OwnRes) =:= O8)).
+        (al_nth(2, OwnRes) =:= O8) andalso
+        (al_nth(1, LdRes) =:= O56) andalso
+        (al_nth(2, LdRes) =:= O57)).
 
 %% Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 %% initially holds the location itself as a unique token.

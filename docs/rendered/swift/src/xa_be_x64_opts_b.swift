@@ -2652,7 +2652,7 @@ private func xaBeX64SwFallback(_ ir: Any?, _ prePro: Any?, _ pro: Any?, _ rest: 
     }
 }
 
-/// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+/// Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 func xaBeX64LrSelftest() -> Any? {
     let a = [
         [18, 5],
@@ -2697,12 +2697,58 @@ func xaBeX64LrSelftest() -> Any? {
         [19, 5],
         [21]
     ]
+    let c = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [1, 10, 5],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -24],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    let d = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [14, 10, 5, -8],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -16],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
     let ra = xaBeX64LivenessOptR3(a, xaBeX64CollectRefLbls(a, [:]), nil, nil, -1000000000, nil)
     let rb = xaBeX64LivenessOptR3(b, xaBeX64CollectRefLbls(b, [:]), nil, nil, -1000000000, nil)
+    let rc = xaBeX64LivenessOptR3(c, xaBeX64CollectRefLbls(c, [:]), nil, nil, -1000000000, nil)
+    let rd = xaBeX64LivenessOptR3(d, xaBeX64CollectRefLbls(d, [:]), nil, nil, -1000000000, nil)
     return [
         (member([0, ".Llrx_1"], ra)) == nil,
         (member([5, "l", ".Llrb_1"], member([3, 5, -24, 2], (member([3, 5, -24, 2], ra)).1))) != nil,
-        ((member([0, ".Llrx_1"], rb)).1).0 == [3, 5, -24, 2]
+        ((member([0, ".Llrx_1"], rb)).1).0 == [3, 5, -24, 2],
+        (member([0, ".Llrx_1"], rc)) == nil,
+        (member([0, ".Llrx_1"], rd)) == nil
     ]
 }
 

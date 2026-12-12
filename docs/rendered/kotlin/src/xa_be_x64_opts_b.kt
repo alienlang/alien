@@ -3003,7 +3003,7 @@ private fun xaBeX64SwFallback(ir: Any?, prePro: Any?, pro: Any?, rest: Any?, fr:
     }
 }
 
-// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+// Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 fun xaBeX64LrSelftest(): Any? {
     val a = listOf(
         listOf(18L, 5L),
@@ -3048,15 +3048,61 @@ fun xaBeX64LrSelftest(): Any? {
         listOf(19L, 5L),
         listOf(21L)
     )
+    val c = listOf(
+        listOf(18L, 5L),
+        listOf(1L, 5L, 4L),
+        listOf(20L, 0L),
+        listOf(12L, 4L, 32L),
+        listOf(1L, 10L, 5L),
+        listOf(4L, 6L, 10L),
+        listOf(4L, 0L, 0L),
+        listOf(0L, 1L),
+        listOf(3L, 5L, -24L, 7L),
+        listOf(22L, 7L, 6L),
+        listOf(5L, "ge", 2L),
+        listOf(2L, 8L, 10L, -24L),
+        listOf(23L, 0L, 8L),
+        listOf(11L, 7L, 1L),
+        listOf(7L, 1L),
+        listOf(0L, 2L),
+        listOf(1L, 4L, 5L),
+        listOf(19L, 5L),
+        listOf(21L)
+    )
+    val d = listOf(
+        listOf(18L, 5L),
+        listOf(1L, 5L, 4L),
+        listOf(20L, 0L),
+        listOf(12L, 4L, 32L),
+        listOf(14L, 10L, 5L, -8L),
+        listOf(4L, 6L, 10L),
+        listOf(4L, 0L, 0L),
+        listOf(0L, 1L),
+        listOf(3L, 5L, -24L, 7L),
+        listOf(22L, 7L, 6L),
+        listOf(5L, "ge", 2L),
+        listOf(2L, 8L, 10L, -16L),
+        listOf(23L, 0L, 8L),
+        listOf(11L, 7L, 1L),
+        listOf(7L, 1L),
+        listOf(0L, 2L),
+        listOf(1L, 4L, 5L),
+        listOf(19L, 5L),
+        listOf(21L)
+    )
     val ra = xaBeX64LivenessOptR3(a, xaBeX64CollectRefLbls(a, emptyMap()), null, null, -1000000000L, null)
     val rb = xaBeX64LivenessOptR3(b, xaBeX64CollectRefLbls(b, emptyMap()), null, null, -1000000000L, null)
+    val rc = xaBeX64LivenessOptR3(c, xaBeX64CollectRefLbls(c, emptyMap()), null, null, -1000000000L, null)
+    val rd = xaBeX64LivenessOptR3(d, xaBeX64CollectRefLbls(d, emptyMap()), null, null, -1000000000L, null)
     return listOf(
         (member(listOf(0L, ".Llrx_1"), ra)) == null,
         (member(
             listOf(5L, "l", ".Llrb_1"),
             member(listOf(3L, 5L, -24L, 2L), (member(listOf(3L, 5L, -24L, 2L), ra)).second)
         )) != null,
-        ((member(listOf(0L, ".Llrx_1"), rb)).second).first == listOf(3L, 5L, -24L, 2L)
+        ((member(listOf(0L, ".Llrx_1"), rb)).second).first == listOf(3L, 5L, -24L, 2L),
+        (member(listOf(0L, ".Llrx_1"), rc)) == null,
+        (member(listOf(0L, ".Llrx_1"), rd)) == null
     )
 }
 
