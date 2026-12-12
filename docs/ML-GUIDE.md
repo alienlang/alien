@@ -1620,13 +1620,13 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`391` theorems, `0 sorry`, `0 sorryAx`)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`416` theorems, `0 sorry`, `0 sorryAx`)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
   - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`139`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, LIFO KV-pressure victim preemption leak-freedom/retry-termination/token-conservation proofs, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`109`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, atomic two-phase hot-reload FSM and handle uniqueness, round-to-even `q8_0`/`q4_g32` and affine unsigned TBE quantization bounds, and Fisher-Yates shuffle plus mid-epoch checkpoint resume conservation.
-- **Grand Total**: **`600` Lean 4 proofs (`0 sorry`)** = **`209` mechanically extracted + `391` hand-modeled**.
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, two-phase hot-reload FSM with step-by-step multi-worker commit-barrier fencing (including worker exclusion) and retired-victim LRU pool tracking, ideal and parameterized rounded-arithmetic (`O(ulp)` f32 slack) quantization bounds, and Fisher-Yates shuffle plus `floor(N/B)` dropped-tail checkpoint resume conservation.
+- **Grand Total**: **`625` Lean 4 proofs (`0 sorry`)** = **`209` mechanically extracted + `416` hand-modeled**.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
