@@ -217,13 +217,21 @@
   (def- mem-i ((d i64) (ds (list i64))) -> bool
     (and (not (null ds)) (or (fx= d (car ds)) (mem-i d (cdr ds)))))
 
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion of d into strictly ascending unique list xs (O(1) stack).
+  (def- ins-asc-loop ((d i64) (xs (list i64)) (pre (list i64))) -> (list i64)
+    (cond
+      ((null xs) (rev-app-i64 pre (list d)))
+      ((fx= d (car xs)) (rev-app-i64 pre xs))
+      ((fx< d (car xs)) (rev-app-i64 pre (cons d xs)))
+      (t (ins-asc-loop d (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert d into strictly ascending unique list xs.
   (def- ins-asc ((d i64) (xs (list i64))) -> (list i64)
-    (cond
-      ((null xs) (list d))
-      ((fx= d (car xs)) xs)
-      ((fx< d (car xs)) (cons d xs))
-      (t (cons (car xs) (ins-asc d (cdr xs))))))
+    (ins-asc-loop d xs nil))
 
   ;; Find InitSvc by dom_id, or nil.
   (def init-svc-of ((svcs (list InitSvc)) (d i64)) -> (? InitSvc)
@@ -237,12 +245,20 @@
   (def- rt-find ((rts (list SvcRt)) (d i64)) -> (? SvcRt)
     (cond ((null rts) nil) ((fx= (svcrt-dom-id (car rts)) d) (car rts)) (t (rt-find (cdr rts) d))))
 
+  ;; Reverse-prepend SvcRt list rev onto tail in O(1) stack.
+  (def- rev-app-rts ((rev (list SvcRt)) (tail (list SvcRt))) -> (list SvcRt)
+    (if (null rev) tail (rev-app-rts (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive replacement of SvcRt for dom_id in rts (O(1) stack).
+  (def- rt-put-loop ((rts (list SvcRt)) (rt SvcRt) (pre (list SvcRt))) -> (list SvcRt)
+    (cond
+      ((null rts) (rev-app-rts pre (list rt)))
+      ((fx= (svcrt-dom-id (car rts)) (svcrt-dom-id rt)) (rev-app-rts pre (cons rt (cdr rts))))
+      (t (rt-put-loop (cdr rts) rt (cons (car rts) pre)))))
+
   ;; Replace SvcRt for dom_id d in rts.
   (def- rt-put ((rts (list SvcRt)) (rt SvcRt)) -> (list SvcRt)
-    (cond
-      ((null rts) (list rt))
-      ((fx= (svcrt-dom-id (car rts)) (svcrt-dom-id rt)) (cons rt (cdr rts)))
-      (t (cons (car rts) (rt-put (cdr rts) rt)))))
+    (rt-put-loop rts rt nil))
 
   ;; Update InitSup with new rts, ready-since, exits-since, meas, stopping, failed-system, notices, next-conf-id.
   (def- sup-with ((sup InitSup) (rts (list SvcRt)) (rs i64) (es i64) (ms MeasLog) (stp bool) (fs bool)

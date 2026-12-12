@@ -791,29 +791,47 @@
           s
           (find-slot (cdr slots) ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)))))
 
+  ;; Reverse-prepend reassembly slots rev onto tail in O(1) stack.
+  (def- rev-app-slots ((rev (list SixLoFragSlot)) (tail (list SixLoFragSlot))) -> (list SixLoFragSlot)
+    (if (null rev) tail (rev-app-slots (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop replacing the matching reassembly slot in slots with new-slot (O(1) stack).
+  (def- replace-slot-loop ((slots (list SixLoFragSlot)) (new-slot SixLoFragSlot)
+                           (ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
+                           (key-epoch i64) (dgram-tag i64) (dgram-size i64)
+                           (pre (list SixLoFragSlot))) -> (list SixLoFragSlot)
+    (if (null slots)
+      (rev-app-slots pre (list new-slot))
+      (let ((s (car slots)))
+        (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
+          (rev-app-slots pre (cons new-slot (cdr slots)))
+          (replace-slot-loop (cdr slots) new-slot ifc-id rf-ep ifc-ep peer-ext dst-ext
+                             key-epoch dgram-tag dgram-size (cons s pre))))))
+
   ;; Replace the matching reassembly slot in slots with new-slot.
   (def- replace-slot ((slots (list SixLoFragSlot)) (new-slot SixLoFragSlot)
                       (ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
                       (key-epoch i64) (dgram-tag i64) (dgram-size i64)) -> (list SixLoFragSlot)
+    (replace-slot-loop slots new-slot ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size nil))
+
+  ;; Tail-recursive loop removing the matching reassembly slot from slots (O(1) stack).
+  (def- remove-slot-loop ((slots (list SixLoFragSlot)) (ifc-id i64) (rf-ep i64) (ifc-ep i64)
+                          (peer-ext str) (dst-ext str) (key-epoch i64)
+                          (dgram-tag i64) (dgram-size i64)
+                          (pre (list SixLoFragSlot))) -> (list SixLoFragSlot)
     (if (null slots)
-      (list new-slot)
+      (reverse pre)
       (let ((s (car slots)))
         (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
-          (cons new-slot (cdr slots))
-          (cons s (replace-slot (cdr slots) new-slot ifc-id rf-ep ifc-ep peer-ext dst-ext
-                                key-epoch dgram-tag dgram-size))))))
+          (rev-app-slots pre (cdr slots))
+          (remove-slot-loop (cdr slots) ifc-id rf-ep ifc-ep peer-ext dst-ext
+                            key-epoch dgram-tag dgram-size (cons s pre))))))
 
   ;; Remove the matching reassembly slot from slots.
   (def- remove-slot ((slots (list SixLoFragSlot)) (ifc-id i64) (rf-ep i64) (ifc-ep i64)
                      (peer-ext str) (dst-ext str) (key-epoch i64)
                      (dgram-tag i64) (dgram-size i64)) -> (list SixLoFragSlot)
-    (if (null slots)
-      nil
-      (let ((s (car slots)))
-        (if (slot-matches-p s ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size)
-          (cdr slots)
-          (cons s (remove-slot (cdr slots) ifc-id rf-ep ifc-ep peer-ext dst-ext
-                               key-epoch dgram-tag dgram-size))))))
+    (remove-slot-loop slots ifc-id rf-ep ifc-ep peer-ext dst-ext key-epoch dgram-tag dgram-size nil))
 
   ;; Return true iff [start, end) overlaps any entry in a descending-start-sorted chunk list.
   (def- chunks-overlap-p ((chunks (list (pair (pair i64 i64) str))) (start i64) (end i64)) -> bool
@@ -827,12 +845,23 @@
           ((fx< rs end) t)
           (t (chunks-overlap-p (cdr chunks) start end))))))
 
+  ;; Reverse-prepend 6LoWPAN chunk entries rev onto tail in O(1) stack.
+  (def- rev-app-chunks ((rev (list (pair (pair i64 i64) str)))
+                        (tail (list (pair (pair i64 i64) str)))) -> (list (pair (pair i64 i64) str))
+    (if (null rev) tail (rev-app-chunks (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion into a descending-start-sorted non-overlapping chunk list (O(1) stack).
+  (def- insert-chunk-desc-loop ((chunks (list (pair (pair i64 i64) str))) (start i64) (end i64)
+                                (payload str) (pre (list (pair (pair i64 i64) str))))
+      -> (list (pair (pair i64 i64) str))
+    (if (or (null chunks) (fx> start (car (car (car chunks)))))
+      (rev-app-chunks pre (cons (cons (cons start end) payload) chunks))
+      (insert-chunk-desc-loop (cdr chunks) start end payload (cons (car chunks) pre))))
+
   ;; Insert ((start . end) . payload) into a descending-start-sorted non-overlapping chunk list.
   (def- insert-chunk-desc ((chunks (list (pair (pair i64 i64) str))) (start i64) (end i64)
                            (payload str)) -> (list (pair (pair i64 i64) str))
-    (if (or (null chunks) (fx> start (car (car (car chunks)))))
-      (cons (cons (cons start end) payload) chunks)
-      (cons (car chunks) (insert-chunk-desc (cdr chunks) start end payload))))
+    (insert-chunk-desc-loop chunks start end payload nil))
 
   ;; Verify exact contiguous [0, dgram-size) coverage and assemble ascending chunks in one pass.
   (def- assemble-chunks ((chunks (list (pair (pair i64 i64) str)))
