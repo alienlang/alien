@@ -4443,34 +4443,67 @@ function xaAirRtW1r5JpegEncRowExtRoutine() {
             sym("if"),
             [sym("=="), sym("is_opt"), 0n],
             [
-              sym("progn"),
-              [sym("set!"), sym("k"), 0n],
+              sym("if"),
+              [sym("<"), sym("plen"), 14336n],
+              [sym("set!"), sym("ok"), 0n],
               [
-                sym("while"),
-                [sym("<"), sym("k"), 1024n],
+                sym("progn"),
+                [sym("set!"), sym("k"), 0n],
                 [
-                  sym("if"),
+                  sym("while"),
+                  [sym("<"), sym("k"), 1024n],
                   [
-                    sym("u>"),
+                    sym("if"),
                     [
-                      sym("shr"),
+                      sym("u>"),
                       [
-                        sym("zext"),
-                        sym("i64"),
+                        sym("shr"),
                         [
-                          sym("load"),
-                          sym("i32"),
-                          [sym("i64->ptr"), sym("pp")],
-                          [sym("+"), 2048n, [sym("shl"), sym("k"), 2n]]
-                        ]
+                          sym("zext"),
+                          sym("i64"),
+                          [
+                            sym("load"),
+                            sym("i32"),
+                            [sym("i64->ptr"), sym("pp")],
+                            [sym("+"), 2048n, [sym("shl"), sym("k"), 2n]]
+                          ]
+                        ],
+                        16n
                       ],
                       16n
                     ],
-                    16n
+                    [sym("set!"), sym("ok"), 0n]
                   ],
-                  [sym("set!"), sym("ok"), 0n]
+                  [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
                 ],
-                [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                [sym("set!"), sym("k"), 0n],
+                [
+                  sym("while"),
+                  [sym("<"), sym("k"), 2048n],
+                  [
+                    sym("if"),
+                    [
+                      sym("u>"),
+                      [
+                        sym("shr"),
+                        [
+                          sym("zext"),
+                          sym("i64"),
+                          [
+                            sym("load"),
+                            sym("i32"),
+                            [sym("i64->ptr"), sym("pp")],
+                            [sym("+"), 6144n, [sym("shl"), sym("k"), 2n]]
+                          ]
+                        ],
+                        16n
+                      ],
+                      10n
+                    ],
+                    [sym("set!"), sym("ok"), 0n]
+                  ],
+                  [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                ]
               ]
             ]
           ],
@@ -4666,7 +4699,7 @@ function xaAirRtW1r5JpegDecExtRoutine() {
               [sym("u>"), sym("st_off"), sym("dlen")],
               [sym("u<"), [sym("-"), sym("dlen"), sym("st_off")], 64n],
               [sym("<"), sym("st_off"), [sym("*"), sym("pw"), 24n]],
-              [sym("<"), sym("plen"), 18944n]
+              [sym("<"), sym("plen"), 19456n]
             ],
             [sym("tailcall"), "rt_prim_oob_val"]
           ],
@@ -4725,19 +4758,34 @@ function xaAirRtW1r5JpegDecExtRoutine() {
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dp")], [sym("+"), sym("st_off"), 56n], 0n],
             [
               sym("while"),
-              [sym("<"), sym("k"), 64n],
+              [sym("<"), sym("k"), 128n],
               [
-                sym("if"),
+                sym("let"),
                 [
-                  sym(">"),
                   [
-                    sym("zext"),
+                    sym("bo"),
                     sym("i64"),
-                    [sym("load"), sym("i8"), [sym("i64->ptr"), sym("pp")], [sym("+"), 16640n, sym("k")]]
-                  ],
-                  63n
+                    [
+                      sym("and"),
+                      [
+                        sym("zext"),
+                        sym("i64"),
+                        [
+                          sym("load"),
+                          sym("i32"),
+                          [sym("i64->ptr"), sym("pp")],
+                          [sym("+"), 16384n, [sym("shl"), sym("k"), 2n]]
+                        ]
+                      ],
+                      65535n
+                    ]
+                  ]
                 ],
-                [sym("set!"), sym("ok"), 0n]
+                [
+                  sym("if"),
+                  [sym("or"), [sym(">"), sym("bo"), 126n], [sym("!="), [sym("and"), sym("bo"), 1n], 0n]],
+                  [sym("set!"), sym("ok"), 0n]
+                ]
               ],
               [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
             ],
@@ -6387,7 +6435,7 @@ function xaAirRtW1r5JpegProgExtRoutine() {
   ];
 }
 
-/** Whole-plane normal VP8 loop filter helper (flt=20 mode=7): 1 call for Y, 1 for U, 1 for V (replaces 130,560 Alien calls!). */
+/** Whole-plane (rb==0) or single-row sliding-window (rb==1 no-top, rb==2 has-top at slot 1) normal VP8 loop filter (flt=20 mode=7). */
 // local
 function xaAirRtW1r5Vp8LpfPlaneRoutine() {
   return [
@@ -6399,6 +6447,7 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
       [sym("raw"), sym("val")],
       [sym("mbw"), sym("i64")],
       [sym("mbh"), sym("i64")],
+      [sym("rb"), sym("i64")],
       [sym("affine"), sym("i64")]
     ],
     sym("->"),
@@ -6426,25 +6475,29 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
           [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
           [sym("sz"), sym("i64"), [sym("if"), [sym("!="), sym("is_y"), 0n], 16n, 8n]],
           [sym("st"), sym("i64"), [sym("*"), sym("mbw"), sym("sz")]],
-          [sym("s4"), sym("i64"), [sym("shl"), sym("st"), 2n]]
+          [sym("s4"), sym("i64"), [sym("shl"), sym("st"), 2n]],
+          [sym("sl_mode"), sym("i64"), [sym("if"), [sym("!="), sym("rb"), 0n], 1n, 0n]],
+          [sym("rows"), sym("i64"), [sym("if"), [sym("!="), sym("sl_mode"), 0n], 1n, sym("mbh")]],
+          [sym("need_rows"), sym("i64"), [sym("if"), [sym("!="), sym("sl_mode"), 0n], 2n, sym("mbh")]]
         ],
         [
           sym("if"),
           [
             sym("or"),
+            [sym("u>"), sym("rb"), 2n],
             [sym("<"), sym("mbw"), 1n],
             [sym("u>"), sym("mbw"), 1024n],
-            [sym("<"), sym("mbh"), 1n],
-            [sym("u>"), sym("mbh"), 1024n],
-            [sym("u>"), [sym("shl"), [sym("*"), sym("mbw"), sym("mbh")], 2n], sym("rlen")],
-            [sym("u>"), [sym("*"), [sym("*"), sym("mbh"), sym("sz")], sym("st")], sym("dlen")]
+            [sym("<"), sym("rows"), 1n],
+            [sym("u>"), sym("rows"), 1024n],
+            [sym("u>"), [sym("shl"), [sym("*"), sym("mbw"), sym("rows")], 2n], sym("rlen")],
+            [sym("u>"), [sym("*"), [sym("*"), sym("need_rows"), sym("sz")], sym("st")], sym("dlen")]
           ],
           [sym("tailcall"), "rt_prim_oob_val"]
         ],
         [
           sym("if"),
           [sym("=="), sym("sb"), 2n],
-          [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("*"), sym("mbw"), sym("mbh")]]]
+          [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("*"), sym("mbw"), sym("rows")]]]
         ],
         [
           sym("let*"),
@@ -6514,8 +6567,41 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
             ]
           ],
           [
+            sym("if"),
+            [sym("and"), [sym("=="), sym("sl_mode"), 0n], [sym("!="), sym("use_hw"), 0n]],
+            [
+              sym("impl"),
+              [sym("wasm32"), [sym("progn")]],
+              [sym("windows"), [sym("progn")]],
+              [sym("aarch64"), [sym("progn")]],
+              [
+                sym("portable"),
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("cmd"),
+                      sym("i64"),
+                      [
+                        sym("or"),
+                        720896n,
+                        [
+                          sym("or"),
+                          [sym("shl"), [sym("if"), [sym("!="), sym("is_y"), 0n], 1n, 0n], 20n],
+                          [sym("or"), [sym("shl"), sym("mbw"), 21n], [sym("shl"), sym("mbh"), 32n]]
+                        ]
+                      ]
+                    ]
+                  ],
+                  [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("dp_b"), sym("st"), sym("mp_b")],
+                  [sym("ret"), sym("out")]
+                ]
+              ]
+            ]
+          ],
+          [
             sym("while"),
-            [sym("<"), sym("mby"), sym("mbh")],
+            [sym("<"), sym("mby"), sym("rows")],
             [
               sym("let"),
               [
@@ -6523,7 +6609,25 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
                 [
                   sym("row_p"),
                   sym("i64"),
-                  [sym("+"), sym("dp_b"), [sym("*"), [sym("*"), sym("mby"), sym("sz")], sym("st")]]
+                  [
+                    sym("+"),
+                    sym("dp_b"),
+                    [
+                      sym("*"),
+                      [sym("*"), [sym("if"), [sym("!="), sym("sl_mode"), 0n], 1n, sym("mby")], sym("sz")],
+                      sym("st")
+                    ]
+                  ]
+                ],
+                [
+                  sym("do_top"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("!="), sym("sl_mode"), 0n],
+                    [sym("if"), [sym("=="), sym("rb"), 2n], 1n, 0n],
+                    [sym("if"), [sym(">"), sym("mby"), 0n], 1n, 0n]
+                  ]
                 ],
                 [sym("hm"), sym("i64"), [sym("shl"), sym("use_hw"), 12n]],
                 [sym("sc"), sym("i64"), [sym("shl"), sym("sz"), 4n]]
@@ -6652,7 +6756,7 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
                           ],
                           [
                             sym("if"),
-                            [sym(">"), sym("mby"), 0n],
+                            [sym("!="), sym("do_top"), 0n],
                             [
                               sym("call-void"),
                               "rt_r5_vp8_lpf_hw",
@@ -6751,7 +6855,7 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine() {
                           ],
                           [
                             sym("if"),
-                            [sym(">"), sym("mby"), 0n],
+                            [sym("!="), sym("do_top"), 0n],
                             [sym("call-void"), "rt_w1r5_vp8_lpf_sw", 0n, sym("p"), sym("st"), sym("sz"), sym("mb_blh")]
                           ],
                           [
@@ -7126,6 +7230,7 @@ function xaAirRtW1r5Vp8ExtRoutine() {
             sym("raw"),
             sym("roff"),
             sym("poff"),
+            sym("rb"),
             sym("affine")
           ]
         ],
