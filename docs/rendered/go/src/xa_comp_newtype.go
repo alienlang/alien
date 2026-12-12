@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -575,19 +575,35 @@ func xaNtChkField(rest any) any {
 	}
 }
 
-// Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+// Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 func xaNtLenSlot(t0 any) any {
 	hn0 := xaNtHeadName(t0)
 	hn := func() any { if (stringp(hn0) && (alLen(hn0) > 1) && alEqual(alAt(hn0, 0), 33)) { return alSub(hn0, 1, alLen(hn0)) }; return hn0 }()
 	if (hn == nil) {
 		return nil
-	} else if (alEqual(hn, "vec") && alEqual(xaListLen(t0), 3)) {
+	} else if (alTruthy(xaStrIn(hn, "vec", "vector")) && alEqual(xaListLen(t0), 3)) {
 		return nth(2, t0)
 	} else if (alTruthy(xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
 		alEqual(xaListLen(t0), 2)) {
 		return nth(1, t0)
 	} else {
 		return nil
+	}
+}
+
+// Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+func xaNtChkLenExpr(stk any, tps any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		e := alHead(stk)
+		if (symbolp(e) && (!(e == nil)) && alTruthy(member(stringDowncase(alStr(e)), tps))) {
+			return xaNtErr(alCat("length parameter ", alCat(formatSexp(e), " is not supported in a newtype header")))
+		} else if pairp(e) {
+			return xaNtChkLenExpr(alCons(alHead(e), alCons(alTail(e), alTail(stk))), tps)
+		} else {
+			return xaNtChkLenExpr(alTail(stk), tps)
+		}
 	}
 }
 
@@ -598,9 +614,8 @@ func xaNtChkNoLenParam(stk any, tps any) any {
 	} else {
 		t0 := alHead(stk)
 		ls := xaNtLenSlot(t0)
-		if (symbolp(ls) && (!(ls == nil)) && alTruthy(member(stringDowncase(alStr(ls)), tps))) {
-			return xaNtErr(alCat("length parameter ", alCat(formatSexp(ls), " is not supported in a newtype header")))
-		} else if (pairp(t0) && alTruthy(xaProperListP(t0))) {
+		_l := func() any { if (ls == nil) { return true }; return xaNtChkLenExpr([]any{ls}, tps) }()
+		if (pairp(t0) && alTruthy(xaProperListP(t0))) {
 			return xaNtChkNoLenParam(xaRevPrepend(t0, alTail(stk)), tps)
 		} else {
 			return xaNtChkNoLenParam(alTail(stk), tps)
