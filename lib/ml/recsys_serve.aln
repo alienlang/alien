@@ -27,7 +27,7 @@
           logits-to-probs format-predict-response format-error-response parse-reload-request
           dlrm-cfg-to-config-map parse-dlrm-config-map validate-dlrm-bundle-weights
           decode-infer-bundle-bytes decode-infer-bundle-raw parse-bundle-manifest-meta
-          decode-safetensors-raw-shard validate-dlrm-raw-shapes dlrm-param-memory-bytes
+          decode-safetensors-raw-shard decode-safetensors-raw-shard-checked validate-dlrm-raw-shapes dlrm-param-memory-bytes
           compile-dlrm-plan-spec compile-dlrm-tbe-plan-spec compile-dlrm-quant-plan-spec
           compile-dlrm-engine-plan-spec dlrm-resident-names model-resident-names
           table-row-offsets coalesce-batch-to-tbe-csr
@@ -351,6 +351,8 @@
   (def validate-dlrm-raw-shapes ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any) (core/validate-dlrm-raw-shapes cfg shapes))
   ;; Forwards decode-safetensors-raw-shard to ml.recsys_serve_core.
   (def decode-safetensors-raw-shard ((shard-bytes str) (exp-sha str)) -> (pair sym any) (core/decode-safetensors-raw-shard shard-bytes exp-sha))
+  ;; Forwards decode-safetensors-raw-shard-checked to ml.recsys_serve_core.
+  (def decode-safetensors-raw-shard-checked ((shard-bytes str) (exp-sha str) (allowlist (? (list any)))) -> (pair sym any) (core/decode-safetensors-raw-shard-checked shard-bytes exp-sha allowlist))
   ;; Forwards parse-bundle-manifest-meta to ml.recsys_serve_core.
   (def parse-bundle-manifest-meta ((manifest-str str)) -> (pair sym any) (core/parse-bundle-manifest-meta manifest-str))
   ;; Forwards decode-infer-bundle-raw to ml.recsys_serve_core.

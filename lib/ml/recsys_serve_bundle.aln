@@ -12,7 +12,8 @@
   (export parse-dlrm-config-map-impl check-key-prefixes-loop check-no-extra-keys-loop
           validate-dlrm-bundle-weights-impl decode-infer-bundle-bytes-impl
           check-sparse-shapes-loop validate-dlrm-raw-shapes-impl
-          decode-safetensors-raw-shard-impl parse-bundle-manifest-meta-impl decode-infer-bundle-raw-impl
+          decode-safetensors-raw-shard-impl decode-safetensors-raw-shard-checked-impl
+          parse-bundle-manifest-meta-impl decode-infer-bundle-raw-impl
           dlrm-param-memory-bytes-impl cfg-pos-int cfg-layer-list parse-emb-fields resolve-model-type
           placeholder-dlrm-config-map check-linear-shape check-exact-shape check-mlp-req-loop finish-shape-check
           emb-ranker-in-dim check-dcn-cross)
@@ -34,6 +35,10 @@
   ;; Forwards decode-safetensors-raw-shard-impl to ml.recsys_serve_bundle_raw.
   (def decode-safetensors-raw-shard-impl ((shard-bytes str) (exp-sha str)) -> (pair sym any)
     (raw/decode-safetensors-raw-shard-impl shard-bytes exp-sha))
+  ;; Forwards decode-safetensors-raw-shard-checked-impl to ml.recsys_serve_bundle_raw.
+  (def decode-safetensors-raw-shard-checked-impl ((shard-bytes str) (exp-sha str)
+                                                  (allowlist (? (list any)))) -> (pair sym any)
+    (raw/decode-safetensors-raw-shard-checked-impl shard-bytes exp-sha allowlist))
   ;; Forwards parse-bundle-manifest-meta-impl to ml.recsys_serve_bundle_raw.
   (def parse-bundle-manifest-meta-impl ((manifest-str str)) -> (pair sym any)
     (raw/parse-bundle-manifest-meta-impl manifest-str))
