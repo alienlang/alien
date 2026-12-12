@@ -11192,7 +11192,16 @@ fn xa_air_rt_w1d_pvec_hash() -> Val {
                     vec![sym("mask"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 16]],
                     vec![sym("salt"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 24]],
                     vec![sym("used"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 32]],
-                    vec![sym("lim"), sym("i64"), vec![sym("+"), vec![sym("shr"), sym("mask"), 1], 1]]
+                    vec![
+                        sym("lim"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("mask"), 33554431],
+                            vec![sym("+"), sym("mask"), 2],
+                            vec![sym("+"), vec![sym("shr"), sym("mask"), 1], 1]
+                        ]
+                    ]
                 ],
                 vec![
                     sym("while"),
@@ -11386,6 +11395,7 @@ fn xa_air_rt_w1d_pvec_hash() -> Val {
                                     vec![
                                         sym("and"),
                                         vec![sym("<"), sym("j"), sym("ns")],
+                                        vec![sym("<"), sym("cap"), 33554432],
                                         vec![sym(">="), vec![sym("shl"), sym("used"), 1], sym("cap")]
                                     ],
                                     vec![
@@ -11396,7 +11406,11 @@ fn xa_air_rt_w1d_pvec_hash() -> Val {
                                                 sym("i64"),
                                                 vec![
                                                     sym("if"),
-                                                    vec![sym(">"), vec![sym("udiv"), vec![sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")],
+                                                    vec![
+                                                        sym("and"),
+                                                        vec![sym("<"), sym("cap"), 16777216],
+                                                        vec![sym(">"), vec![sym("udiv"), vec![sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")]
+                                                    ],
                                                     vec![sym("shl"), sym("cap"), 2],
                                                     vec![sym("shl"), sym("cap"), 1]
                                                 ]
@@ -11515,7 +11529,16 @@ fn xa_air_rt_w1d_pvec_hash_sum() -> Val {
                     vec![sym("mask"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 8]],
                     vec![sym("salt"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 16]],
                     vec![sym("used"), sym("i64"), vec![sym("load"), sym("i64"), sym("ctx"), 24]],
-                    vec![sym("lim"), sym("i64"), vec![sym("+"), vec![sym("shr"), sym("mask"), 1], 1]]
+                    vec![
+                        sym("lim"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("mask"), 33554431],
+                            vec![sym("+"), sym("mask"), 2],
+                            vec![sym("+"), vec![sym("shr"), sym("mask"), 1], 1]
+                        ]
+                    ]
                 ],
                 vec![
                     sym("while"),
@@ -11775,6 +11798,7 @@ fn xa_air_rt_w1d_pvec_hash_sum() -> Val {
                                             vec![
                                                 sym("and"),
                                                 vec![sym("<"), sym("i"), sym("hi")],
+                                                vec![sym("<"), sym("cap"), 33554432],
                                                 vec![sym(">="), vec![sym("shl"), sym("used"), 1], sym("cap")]
                                             ],
                                             vec![
@@ -11786,9 +11810,13 @@ fn xa_air_rt_w1d_pvec_hash_sum() -> Val {
                                                         vec![
                                                             sym("if"),
                                                             vec![
-                                                                sym(">"),
-                                                                vec![sym("udiv"), vec![sym("*"), sym("used"), sym("n")], vec![sym("-"), sym("i"), sym("lo")]],
-                                                                sym("cap")
+                                                                sym("and"),
+                                                                vec![sym("<"), sym("cap"), 16777216],
+                                                                vec![
+                                                                    sym(">"),
+                                                                    vec![sym("udiv"), vec![sym("*"), sym("used"), sym("n")], vec![sym("-"), sym("i"), sym("lo")]],
+                                                                    sym("cap")
+                                                                ]
                                                             ],
                                                             vec![sym("shl"), sym("cap"), 2],
                                                             vec![sym("shl"), sym("cap"), 1]

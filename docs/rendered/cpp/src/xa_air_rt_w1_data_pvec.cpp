@@ -15657,7 +15657,12 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           sexp(
             al_sym("lim"),
             al_sym("i64"),
-            sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("mask"), int64_t{1}), int64_t{1})
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("mask"), int64_t{33554431}),
+              sexp(al_sym("+"), al_sym("mask"), int64_t{2}),
+              sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("mask"), int64_t{1}), int64_t{1})
+            )
           )
         ),
         sexp(
@@ -15977,6 +15982,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   sexp(
                     al_sym("and"),
                     sexp(al_sym("<"), al_sym("j"), al_sym("ns")),
+                    sexp(al_sym("<"), al_sym("cap"), int64_t{33554432}),
                     sexp(al_sym(">="), sexp(al_sym("shl"), al_sym("used"), int64_t{1}), al_sym("cap"))
                   ),
                   sexp(
@@ -15988,9 +15994,13 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                         sexp(
                           al_sym("if"),
                           sexp(
-                            al_sym(">"),
-                            sexp(al_sym("udiv"), sexp(al_sym("*"), al_sym("used"), al_sym("ns")), al_sym("j")),
-                            al_sym("cap")
+                            al_sym("and"),
+                            sexp(al_sym("<"), al_sym("cap"), int64_t{16777216}),
+                            sexp(
+                              al_sym(">"),
+                              sexp(al_sym("udiv"), sexp(al_sym("*"), al_sym("used"), al_sym("ns")), al_sym("j")),
+                              al_sym("cap")
+                            )
                           ),
                           sexp(al_sym("shl"), al_sym("cap"), int64_t{2}),
                           sexp(al_sym("shl"), al_sym("cap"), int64_t{1})
@@ -16192,7 +16202,12 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           sexp(
             al_sym("lim"),
             al_sym("i64"),
-            sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("mask"), int64_t{1}), int64_t{1})
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("mask"), int64_t{33554431}),
+              sexp(al_sym("+"), al_sym("mask"), int64_t{2}),
+              sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("mask"), int64_t{1}), int64_t{1})
+            )
           )
         ),
         sexp(
@@ -16605,6 +16620,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                       sexp(
                         al_sym("and"),
                         sexp(al_sym("<"), al_sym("i"), al_sym("hi")),
+                        sexp(al_sym("<"), al_sym("cap"), int64_t{33554432}),
                         sexp(al_sym(">="), sexp(al_sym("shl"), al_sym("used"), int64_t{1}), al_sym("cap"))
                       ),
                       sexp(
@@ -16616,13 +16632,17 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                             sexp(
                               al_sym("if"),
                               sexp(
-                                al_sym(">"),
+                                al_sym("and"),
+                                sexp(al_sym("<"), al_sym("cap"), int64_t{16777216}),
                                 sexp(
-                                  al_sym("udiv"),
-                                  sexp(al_sym("*"), al_sym("used"), al_sym("n")),
-                                  sexp(al_sym("-"), al_sym("i"), al_sym("lo"))
-                                ),
-                                al_sym("cap")
+                                  al_sym(">"),
+                                  sexp(
+                                    al_sym("udiv"),
+                                    sexp(al_sym("*"), al_sym("used"), al_sym("n")),
+                                    sexp(al_sym("-"), al_sym("i"), al_sym("lo"))
+                                  ),
+                                  al_sym("cap")
+                                )
                               ),
                               sexp(al_sym("shl"), al_sym("cap"), int64_t{2}),
                               sexp(al_sym("shl"), al_sym("cap"), int64_t{1})

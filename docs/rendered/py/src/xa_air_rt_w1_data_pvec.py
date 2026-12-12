@@ -9848,7 +9848,16 @@ def xa_air_rt_w1d_pvec_hash():
                     [sym("mask"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 16]],
                     [sym("salt"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 24]],
                     [sym("used"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 32]],
-                    [sym("lim"), sym("i64"), [sym("+"), [sym("shr"), sym("mask"), 1], 1]]
+                    [
+                        sym("lim"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("mask"), 33554431],
+                            [sym("+"), sym("mask"), 2],
+                            [sym("+"), [sym("shr"), sym("mask"), 1], 1]
+                        ]
+                    ]
                 ],
                 [
                     sym("while"),
@@ -10021,7 +10030,12 @@ def xa_air_rt_w1d_pvec_hash():
                                 [sym("set!"), sym("used"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ctx_i")], 32]],
                                 [
                                     sym("if"),
-                                    [sym("and"), [sym("<"), sym("j"), sym("ns")], [sym(">="), [sym("shl"), sym("used"), 1], sym("cap")]],
+                                    [
+                                        sym("and"),
+                                        [sym("<"), sym("j"), sym("ns")],
+                                        [sym("<"), sym("cap"), 33554432],
+                                        [sym(">="), [sym("shl"), sym("used"), 1], sym("cap")]
+                                    ],
                                     [
                                         sym("let"),
                                         [
@@ -10030,7 +10044,11 @@ def xa_air_rt_w1d_pvec_hash():
                                                 sym("i64"),
                                                 [
                                                     sym("if"),
-                                                    [sym(">"), [sym("udiv"), [sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")],
+                                                    [
+                                                        sym("and"),
+                                                        [sym("<"), sym("cap"), 16777216],
+                                                        [sym(">"), [sym("udiv"), [sym("*"), sym("used"), sym("ns")], sym("j")], sym("cap")]
+                                                    ],
                                                     [sym("shl"), sym("cap"), 2],
                                                     [sym("shl"), sym("cap"), 1]
                                                 ]
@@ -10140,7 +10158,16 @@ def xa_air_rt_w1d_pvec_hash_sum():
                     [sym("mask"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 8]],
                     [sym("salt"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 16]],
                     [sym("used"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 24]],
-                    [sym("lim"), sym("i64"), [sym("+"), [sym("shr"), sym("mask"), 1], 1]]
+                    [
+                        sym("lim"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("mask"), 33554431],
+                            [sym("+"), sym("mask"), 2],
+                            [sym("+"), [sym("shr"), sym("mask"), 1], 1]
+                        ]
+                    ]
                 ],
                 [
                     sym("while"),
@@ -10379,7 +10406,12 @@ def xa_air_rt_w1d_pvec_hash_sum():
                                         [sym("set!"), sym("used"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ctx_i")], 24]],
                                         [
                                             sym("if"),
-                                            [sym("and"), [sym("<"), sym("i"), sym("hi")], [sym(">="), [sym("shl"), sym("used"), 1], sym("cap")]],
+                                            [
+                                                sym("and"),
+                                                [sym("<"), sym("i"), sym("hi")],
+                                                [sym("<"), sym("cap"), 33554432],
+                                                [sym(">="), [sym("shl"), sym("used"), 1], sym("cap")]
+                                            ],
                                             [
                                                 sym("let"),
                                                 [
@@ -10389,9 +10421,13 @@ def xa_air_rt_w1d_pvec_hash_sum():
                                                         [
                                                             sym("if"),
                                                             [
-                                                                sym(">"),
-                                                                [sym("udiv"), [sym("*"), sym("used"), sym("n")], [sym("-"), sym("i"), sym("lo")]],
-                                                                sym("cap")
+                                                                sym("and"),
+                                                                [sym("<"), sym("cap"), 16777216],
+                                                                [
+                                                                    sym(">"),
+                                                                    [sym("udiv"), [sym("*"), sym("used"), sym("n")], [sym("-"), sym("i"), sym("lo")]],
+                                                                    sym("cap")
+                                                                ]
                                                             ],
                                                             [sym("shl"), sym("cap"), 2],
                                                             [sym("shl"), sym("cap"), 1]
