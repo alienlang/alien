@@ -390,7 +390,7 @@
   (sys-exec (append (list "/bin/sh" "-c" "exec -- \"$@\"" "_" (car (sys-argv))) args) ""))
 
 ;; Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
-(def- xal-as-st-cli-check ((as-dir str) (src str)) -> bool (!io !fs !exec)
+(def- xal-as-st-cli-check ((as-dir str) (src str)) -> bool (!io !fs !exec !try)
   (let* ((src-path (cat as-dir "/cli_check.aln"))
          (out-path (cat as-dir "/cli_check.lean"))
          (_ws (write-file src-path src))
@@ -440,9 +440,19 @@
          (dir-ok (and (not (fx= (nth 0 ex-dir) 0)) (not (xal-str-contains-p (nth 2 ex-dir) "Backtrace"))))
          (ex-dd (xal-as-exec-self (list "--file" pure-p "--" "--bogus")))
          (dd-ok (not (fx= (nth 0 ex-dd) 0)))
+         (fifo-p (cat as-dir "/in.fifo"))
+         (loop-a (cat as-dir "/eloop_a"))
+         (loop-b (cat as-dir "/eloop_b"))
+         (_mkfe (sys-exec (list "/bin/sh" "-c" "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"" "_" fifo-p loop-a loop-b) ""))
+         (ex-fifo (xal-as-exec-self (list "--file" fifo-p)))
+         (ex-loop (xal-as-exec-self (list "--file" loop-a)))
+         (fe-ok (and (not (fx= (nth 0 ex-fifo) 0)) (not (xal-str-contains-p (nth 2 ex-fifo) "Backtrace"))
+                     (not (fx= (nth 0 ex-loop) 0)) (not (xal-str-contains-p (nth 2 ex-loop) "Backtrace"))
+                     (not (xal-regular-file-p fifo-p)) (not (xal-regular-file-p loop-a))
+                     (not (xal-executable-p fifo-p)) (not (xal-executable-p loop-a))))
          (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
                   (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0))
-                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok cali-ok cplain-ok nr-ok jb-ok dir-ok dd-ok)))
+                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok cali-ok cplain-ok nr-ok jb-ok dir-ok dd-ok fe-ok)))
     (xal-st-report "alien-s-cli-check-and-flags" ok
       (if ok
         "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"

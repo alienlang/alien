@@ -2316,12 +2316,22 @@
     (scan-code-lines-home rel (cdr lines) (fx+ ln 1)
       (sde/sde-check-code-home-line rel ln (car lines) errs-rev))))
 
+;; Probes sys-lstat under xa-try so EACCES/ELOOP return nil instead of trapping.
+(def- try-lstat ((p str)) -> (? (list any)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> (? (list any)) (sys-lstat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Tests whether path is a regular directory via guarded sys-stat (failing closed on EACCES/ELOOP).
+(def- try-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/dir-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
 ;; Reads a regular non-symlink .aln file and checks lines only when /home/ or /users/ appears (case-insensitive).
 (def- scan-code-file-home ((root str) (rel str) (errs-rev StrList)) -> StrList (!fs-ro !try)
   (if (code-home-skip-file-p rel)
     errs-rev
     (let* ((raw-p (path/normalize-lexical (sh/path-join root rel)))
-           (st (sys-lstat raw-p)))
+           (st (try-lstat raw-p)))
       (cond
         ((null st) errs-rev)
         ((fs/symlink-p raw-p) (cons (cat "[SYMLINK] " rel ": refusing symlinked source file") errs-rev))
@@ -2388,7 +2398,7 @@
 ;; Reads rel safely only when it is a non-symlink regular file with no symlinked parent traversal.
 (def- read-non-symlink-under ((root str) (rel str) (kind str)) -> (pair sym any) (!fs-ro !try)
   (let* ((raw-p (path/normalize-lexical (sh/path-join root rel)))
-         (st (sys-lstat raw-p)))
+         (st (try-lstat raw-p)))
     (cond
       ((null st) (cons 'absent ""))
       ((fs/symlink-p raw-p) (cons 'err (cat "[SYMLINK] " rel ": refusing symlinked " kind " file")))
@@ -2738,7 +2748,7 @@
                  (print-err (cat "ERROR: failed to resolve --root '" raw-root "': " (cdr rp)))
                  1)
                (let ((root (path/strip-trailing-slash (cdr rp))))
-                 (if (not (sh/dir-p root))
+                 (if (not (try-dir-p root))
                    (progn
                      (print-err (cat "ERROR: --root is not a directory: " root))
                      1)

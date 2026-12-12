@@ -41,6 +41,41 @@
   (print-err (cat "alien-mvc: " text))
   1)
 
+;; Probe sys-stat under xa-try so EACCES/ELOOP/ENOTDIR return nil instead of trapping.
+(def- mvc-cli-stat ((p str)) -> (? (list any)) (!fs-ro !try)
+  (if (equal p "") nil
+    (let ((r (xa-try (lambda () -> (? (list any)) (sys-stat p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil))))
+
+;; Probe sys-lstat under xa-try; returns 'err on stat failure (EACCES/ELOOP) so callers fail closed.
+(def- mvc-cli-lstat-raw ((p str)) -> any (!fs-ro !try)
+  (if (equal p "") nil
+    (let ((r (xa-try (lambda () -> (? (list any)) (sys-lstat p)))))
+      (if (eq (at r 0) 'ok) (at r 1) 'err))))
+
+;; True iff path is an existing regular file (S_IFREG) via guarded sys-stat.
+(def- mvc-cli-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (mvc-cli-stat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; True iff path is an existing directory (S_IFDIR) via guarded sys-stat.
+(def- mvc-cli-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (mvc-cli-stat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))))
+
+;; True iff path is a symbolic link (S_IFLNK) via guarded sys-lstat.
+(def- mvc-cli-symlink-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (mvc-cli-lstat-raw p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; True iff path exists (following symlinks) via guarded sys-stat.
+(def- mvc-cli-exists-p ((p str)) -> bool (!fs-ro !try)
+  (not (null (mvc-cli-stat p))))
+
+;; Read a regular file safely under xa-try, failing closed on missing, non-regular, EACCES, or ELOOP paths.
+(def- mvc-cli-read-file ((p str)) -> (res/Result str str) (!fs-ro !try)
+  (if (not (mvc-cli-file-p p))
+    (res/Err (cat "not a regular file: " p))
+    (let ((r (xa-try (lambda () -> str (read-file p)))))
+      (if (eq (at r 0) 'ok) (res/Ok (at r 1)) (res/Err (cat "cannot read " p ": " (str (at r 1))))))))
+
 (def- mvc-cli-parse ((xs args) (allowed args) (flags args) (pos args) (opts options)) -> (res/Result CliInput str)
   (cond
     ((null xs) (res/Ok (make-cliinput (reverse pos) opts)))
@@ -618,8 +653,8 @@
       ((or (not (fx= (len xs) 1)) (not (mvc-cli-name-p name "app")))
        (mvc-cli-error "expected one app name matching [a-z][a-z0-9_-]{0,40}"))
       ((not (or (equal template "mvc") (equal template "web-api"))) (mvc-cli-error "--template must be mvc or web-api"))
-      ((not (sh/dir-p parent)) (mvc-cli-error (cat "project parent is not a directory: " parent)))
-      ((or (not (null (sys-lstat dir))) (not (sys-mkdir dir))) (mvc-cli-error (cat "cannot create new project: " dir)))
+      ((not (mvc-cli-dir-p parent)) (mvc-cli-error (cat "project parent is not a directory: " parent)))
+      ((or (not (null (mvc-cli-lstat-raw dir))) (not (sys-mkdir dir))) (mvc-cli-error (cat "cannot create new project: " dir)))
       (t (let* ((test-dir (sh/path-join dir "tests")) (api (equal template "web-api"))
                 (tool (mvc-cli-toolchain))
                 (self-path (mvc-cli-local-tool (mvc-cli-bin-dir) "alien-mvc")))
@@ -928,18 +963,21 @@
   (if (not (equal (at r 2) "")) (print-err (at r 2)) nil)
   (at r 0))
 
-(def- mvc-cli-routes-temp ((tool Toolchain) (path str) (decls forms) (dir str)) -> i64 (!io !fs-ro !exec)
+(def- mvc-cli-routes-temp ((tool Toolchain) (path str) (decls forms) (dir str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((out (sh/path-join dir "expanded.aln"))
          (expanded (mvc-cli-compiler tool (list "--expand-macros" "--file" path "--out" out))))
     (if (not (fx= (at expanded 0) 0)) (mvc-cli-output expanded)
-      (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file out))))
-        (match parsed
-          ((res/Err e) (mvc-cli-error (cat "cannot parse expanded routes: " e)))
-          ((res/Ok xs)
-           (match (mvc-cli-route-tables xs (mvc-cli-table-names decls nil) (mvc-cli-targets decls (map)) nil)
-             ((res/Err e) (mvc-cli-error e))
-             ((res/Ok rows)
-              (print (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n" (s/join-nonempty rows "\n"))) 0))))))))
+      (match (mvc-cli-read-file out)
+        ((res/Err e) (mvc-cli-error e))
+        ((res/Ok raw)
+         (let (((parsed (res/Result forms str)) (res/parse-lisp-result raw)))
+           (match parsed
+             ((res/Err e) (mvc-cli-error (cat "cannot parse expanded routes: " e)))
+             ((res/Ok xs)
+              (match (mvc-cli-route-tables xs (mvc-cli-table-names decls nil) (mvc-cli-targets decls (map)) nil)
+                ((res/Err e) (mvc-cli-error e))
+                ((res/Ok rows)
+                 (print (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n" (s/join-nonempty rows "\n"))) 0))))))))))
 
 (def- mvc-cli-routes ((tool Toolchain) (path str) (xs forms)) -> i64 (!io !fs-ro !exec !try)
   (let ((decls (mvc-cli-decl-forms xs mvc-cli-route-form-p nil)))
@@ -974,11 +1012,11 @@
 (def- mvc-cli-probe-module ((root str) (parts args)) -> (res/Result (? str) str) (!fs-ro !try)
   (let* ((leaf (null (cdr parts))) (path (sh/path-join root (cat (car parts) (if leaf ".aln" "")))))
     (cond
-      ((sh/symlink-p path) (res/Err (cat "refusing symlinked module path: " path)))
-      (leaf (cond ((sh/file-p path) (res/Ok path))
-              ((sh/exists-p path) (res/Err (cat "module path is not a regular file: " path)))
+      ((mvc-cli-symlink-p path) (res/Err (cat "refusing symlinked module path: " path)))
+      (leaf (cond ((mvc-cli-file-p path) (res/Ok path))
+              ((mvc-cli-exists-p path) (res/Err (cat "module path is not a regular file: " path)))
               (t (res/Ok nil))))
-      ((sh/dir-p path) (mvc-cli-probe-module path (cdr parts)))
+      ((mvc-cli-dir-p path) (mvc-cli-probe-module path (cdr parts)))
       (t (res/Ok nil)))))
 
 ;; Resolve each import from the entry directory first, then the configured library root.
@@ -995,18 +1033,21 @@
              ((res/Ok p) (if (null p) (res/Err (cat "module not found: " name)) (res/Ok p))))))))))
 
 ;; Read one dependency and refuse every ambient top-level form, even if the compiler accepts it.
-(def- mvc-cli-read-module ((path str) (name str)) -> (res/Result forms str) !fs-ro
-  (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file path))))
-    (match parsed
-      ((res/Err e) (res/Err (cat "cannot parse " path ": " e)))
-      ((res/Ok xs)
-       (let* ((x (if (null xs) nil (mvc-cli-items (car xs))))
-              (right (and (equal (mvc-cli-head x) "module") (pairp (cdr x)) (equal (mvc-cli-symbol (cadr x)) name))))
-         (cond
-           ((and right (null (cdr xs))) (res/Ok (cddr x)))
-           (t (res/Err (cat "imported file " path " must contain exactly one (module " name " ...) form; found "
-                         (cond ((and right (pairp (cdr xs))) (mvc-cli-head (mvc-cli-items (cadr xs))))
-                               ((null xs) "end of file") (t (mvc-cli-head x))))))))))))
+(def- mvc-cli-read-module ((path str) (name str)) -> (res/Result forms str) (!fs-ro !try)
+  (match (mvc-cli-read-file path)
+    ((res/Err e) (res/Err e))
+    ((res/Ok raw)
+     (let (((parsed (res/Result forms str)) (res/parse-lisp-result raw)))
+       (match parsed
+         ((res/Err e) (res/Err (cat "cannot parse " path ": " e)))
+         ((res/Ok xs)
+          (let* ((x (if (null xs) nil (mvc-cli-items (car xs))))
+                 (right (and (equal (mvc-cli-head x) "module") (pairp (cdr x)) (equal (mvc-cli-symbol (cadr x)) name))))
+            (cond
+              ((and right (null (cdr xs))) (res/Ok (cddr x)))
+              (t (res/Err (cat "imported file " path " must contain exactly one (module " name " ...) form; found "
+                            (cond ((and right (pairp (cdr xs))) (mvc-cli-head (mvc-cli-items (cadr xs))))
+                                  ((null xs) "end of file") (t (mvc-cli-head x))))))))))))))
 
 ;; Check the entire source import closure before expansion, tracking visited module names across cycles.
 (def- mvc-cli-audit-imports ((work forms) (dir str) (lib str) (seen (map str bool))) -> (res/Result bool str) (!fs-ro !try)
@@ -1026,9 +1067,13 @@
                     ((res/Ok body) (mvc-cli-audit-imports (append body tail) dir lib (put seen n t)))))))))))))
 
 ;; Invoke the normal macro expander, capturing only the AST output, not compiler chatter.
-(def- mvc-cli-expand-to ((tool Toolchain) (path str) (out str)) -> (res/Result forms str) (!exec !fs-ro)
+(def- mvc-cli-expand-to ((tool Toolchain) (path str) (out str)) -> (res/Result forms str) (!exec !fs-ro !try)
   (let ((r (mvc-cli-compiler tool (list "--expand-macros" "--file" path "--out" out))))
-    (if (fx= (at r 0) 0) (res/parse-lisp-result (read-file out)) (res/Err (at r 2)))))
+    (if (fx= (at r 0) 0)
+      (match (mvc-cli-read-file out)
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw) (res/parse-lisp-result raw)))
+      (res/Err (at r 2)))))
 
 ;; Generic declarations put their name first in a list header.
 (def- mvc-cli-declared-name ((x forms)) -> str
@@ -1122,13 +1167,15 @@
     (mvc-cli-drift-line expected actual (fx+ i 1) (if (fx= (byte expected i) 10) (fx+ line 1) line))))
 
 ;; Avoid print's additional newline; compare only raw bytes on the check path.
-(def- mvc-cli-artifact-output ((payload str) (check (? str))) -> i64 (!io !fs-ro)
+(def- mvc-cli-artifact-output ((payload str) (check (? str))) -> i64 (!io !fs-ro !try)
   (let ((artifact (mvc-cli-artifact-bytes payload)))
-    (cond ((null check) (write-stdout artifact) 0)
-          ((not (sh/file-p check)) (mvc-cli-error (cat "not a regular file: " check)))
-          (t (let ((actual (read-file check)))
-               (if (equal artifact actual) 0
-                 (mvc-cli-error (cat "drift in " check " at line " (str (mvc-cli-drift-line artifact actual 0 1))))))))))
+    (if (null check)
+      (progn (write-stdout artifact) 0)
+      (match (mvc-cli-read-file check)
+        ((res/Err e) (mvc-cli-error e))
+        ((res/Ok actual)
+         (if (equal artifact actual) 0
+           (mvc-cli-error (cat "drift in " check " at line " (str (mvc-cli-drift-line artifact actual 0 1))))))))))
 
 ;; Decode a single tagged return string from the compiler's last stdout line.
 (def- mvc-cli-decode-artifact ((out str)) -> (res/Result str str)
@@ -1161,7 +1208,7 @@
     (mvc-cli-print-forms (cdr xs) (cons (format-sexp (car xs)) acc))))
 
 ;; Compile and run the staged file without capabilities, reporting compiler diagnostics on failure.
-(def- mvc-cli-run-artifact ((tool Toolchain) (path str) (check (? str))) -> i64 (!io !fs-ro !exec)
+(def- mvc-cli-run-artifact ((tool Toolchain) (path str) (check (? str))) -> i64 (!io !fs-ro !exec !try)
   (let ((r (mvc-cli-compiler tool (list "--caps" "none" "--strict-types" "-O2" "--file" path "--run" "mvc__cli-out"))))
     (if (not (fx= (at r 0) 0)) (mvc-cli-error (at r 2))
       (match (mvc-cli-decode-artifact (at r 1))
@@ -1181,20 +1228,21 @@
         (match result ((res/Ok code) code) ((res/Err e) (mvc-cli-error e)))))))
 
 ;; Read the app's real macro expansion only when requested; never compile or run the effectful app.
-(def- mvc-cli-artifact-extract ((tool Toolchain) (app (? str)) (meta str) (names (map str bool)) (tmp str)) -> (res/Result forms str) (!fs-ro !exec)
-  (cond
-    ((null app) (res/Ok nil))
-    ((not (sh/file-p app)) (res/Err (cat "not a regular file: " app)))
-    (t
-     (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file app))))
-       (match parsed
-         ((res/Err e) (res/Err (cat "cannot parse " app ": " e)))
-         ((res/Ok src)
-          (let ((tables (mvc-cli-table-names (mvc-cli-decl-forms src mvc-cli-route-form-p nil) nil))
-                (api-kinds (mvc-cli-api-kinds (mvc-cli-decl-forms src mvc-cli-schema-form-p nil) (map))))
-            (match (mvc-cli-expand-to tool app (sh/path-join tmp "app.aln"))
-              ((res/Err e) (res/Err e))
-              ((res/Ok xs) (mvc-cli-extract xs app meta names tables api-kinds (map) nil))))))))))
+(def- mvc-cli-artifact-extract ((tool Toolchain) (app (? str)) (meta str) (names (map str bool)) (tmp str)) -> (res/Result forms str) (!fs-ro !exec !try)
+  (if (null app)
+    (res/Ok nil)
+    (match (mvc-cli-read-file app)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+       (let (((parsed (res/Result forms str)) (res/parse-lisp-result raw)))
+         (match parsed
+           ((res/Err e) (res/Err (cat "cannot parse " app ": " e)))
+           ((res/Ok src)
+            (let ((tables (mvc-cli-table-names (mvc-cli-decl-forms src mvc-cli-route-form-p nil) nil))
+                  (api-kinds (mvc-cli-api-kinds (mvc-cli-decl-forms src mvc-cli-schema-form-p nil) (map))))
+              (match (mvc-cli-expand-to tool app (sh/path-join tmp "app.aln"))
+                ((res/Err e) (res/Err e))
+                ((res/Ok xs) (mvc-cli-extract xs app meta names tables api-kinds (map) nil)))))))))))
 
 ;; Inventory metadata first, then stage it only after collision-free extraction.
 (def- mvc-cli-artifact-work ((tool Toolchain) (meta str) (src str) (kind str) (fn-name str) (opts options) (tmp str))
@@ -1240,9 +1288,10 @@
        (mvc-cli-error "gen client requires --lang ts|aln"))
       ((or (not (null (cliinput-positionals in))) (not (s/ends-with file ".aln")))
        (mvc-cli-error (cat "expected gen " kind " --file <api_meta.aln>")))
-      ((not (sh/file-p file)) (mvc-cli-error (cat "not a regular file: " file)))
       (t (let ((path (sh/abs-path file)))
-           (mvc-cli-artifact-meta (mvc-cli-toolchain) path (read-file path) lang fn-name opts))))))
+           (match (mvc-cli-read-file path)
+             ((res/Err e) (mvc-cli-error e))
+             ((res/Ok raw) (mvc-cli-artifact-meta (mvc-cli-toolchain) path raw lang fn-name opts))))))))
 
 ;; Serve read-only starter previews. Apps that need session or DB wiring supply their own entrypoint.
 (def- mvc-cli-preview ((port str)) -> str
@@ -1304,12 +1353,14 @@
       ((or (not (null (cliinput-positionals in))) (equal file "") (not (s/ends-with file ".aln")))
        (mvc-cli-error (cat "expected " command " --file <app.aln>")))
       ((fx< port 1) (mvc-cli-error "--port must be an integer in 1..65535"))
-      ((not (sh/file-p path)) (mvc-cli-error (cat "not a regular file: " file)))
       (t
-       (let* ((src (read-file path)) ((parsed (res/Result forms str)) (res/parse-lisp-result src)))
-         (match parsed
-           ((res/Err e) (mvc-cli-error (cat "cannot parse " file ": " e)))
-           ((res/Ok xs) (mvc-cli-app-action (mvc-cli-toolchain) command path src xs (str port)))))))))
+       (match (mvc-cli-read-file path)
+         ((res/Err e) (mvc-cli-error e))
+         ((res/Ok src)
+          (let (((parsed (res/Result forms str)) (res/parse-lisp-result src)))
+            (match parsed
+              ((res/Err e) (mvc-cli-error (cat "cannot parse " file ": " e)))
+              ((res/Ok xs) (mvc-cli-app-action (mvc-cli-toolchain) command path src xs (str port)))))))))))
 
 (def- mvc-cli-accept ((command str) (kind str) (xs args) (allowed args) (flags args)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (mvc-cli-parse xs allowed flags nil (map))

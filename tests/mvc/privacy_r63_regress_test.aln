@@ -138,7 +138,22 @@
       (check "pending DW worklist keeps every target"
              (and (fx= (len pend) 1) (fx= (len (era/cleanupintent-targets (car pend))) 3)))
       (check "erasure binding accepts negative key" (not (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -5))))
-      (check "erasure binding rejects key outside intent" (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -1))))))
+      (check "erasure binding rejects key outside intent" (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap2 iid 20 -1)))
+      (let* ((short-tbl (dbt/make-tableschema 65511 "_privacy_cleanup_journal" 1 "id"
+                          (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "sid" 'i64 nil ""))
+                          nil 'local))
+             (short-e (match (st/db-exec-txn (st/db-empty-engine "r63-short-journal" 100)
+                               (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                 (match (st/db-txn-create-table tx short-tbl)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok tx1)
+                                    (match (st/db-txn-put tx1 65511 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 7))))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+                        ((res/Ok v) (at v 0))
+                        ((res/Err e) (error (dbt/db-err-msg e))))))
+        (check "erasure binding fails closed on short journal row (no OOB trap)"
+               (err? (mp/mvc-privacy-load-subject-meta-for-erasure (st/dbengine-snap short-e) 1 20 1)))))))
 
 ;; The privacy-projected warehouse shadow snapshot keeps rows at every row key.
 (def- projection-tests () -> bool
