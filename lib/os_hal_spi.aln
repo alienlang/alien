@@ -120,12 +120,18 @@
       (vec 0 0)
       (pl022-div-loop dv 2)))
 
-  ;; Compute wire time in microseconds for an n-byte SPI frame at clk-hz / clk-div (minimum 1 us).
+  ;; Compute overflow-safe wire time in microseconds for an n-byte SPI frame at clk-hz / clk-div (minimum 1 us).
   (def spi-wire-us ((clk-hz i64) (clk-div i64) (n i64)) -> i64
     (let ((sclk (if (fx> clk-div 0) (fx/ clk-hz clk-div) 0)))
-      (if (or (fx<= sclk 0) (fx<= n 0))
-        1
-        (let ((u (fx/ (fx+ (fx* n 8000000) (fx- sclk 1)) sclk))) (if (fx< u 1) 1 u)))))
+      (cond
+        ((or (fx<= sclk 0) (fx<= n 0)) 1)
+        ((fx<= n 144115188075) (let ((u (fx+ (fx/ (fx- (fx* n 8000000) 1) sclk) 1))) (if (fx< u 1) 1 u)))
+        (t (let ((q (fx/ n sclk)) (r (fxmod n sclk)))
+             (if (fx>= q 144115188075) 1152921504606846975
+               (fx+ (fx* q 8000000)
+                    (cond ((fx= r 0) 0)
+                          ((fx<= r 144115188075) (fx+ (fx/ (fx- (fx* r 8000000) 1) sclk) 1))
+                          (t (fx* 8000000 (fx+ (fx/ (fx- r 1) sclk) 1)))))))))))
 
   ;; True iff GPIO CS descriptor binds a serialized PL061 or BCM2835 pin on a distinct MMIO window.
   (def spi-gpio-cs-ok-p ((spi-win i64) (gcs SpiGpioCs)) -> bool

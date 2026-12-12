@@ -2544,16 +2544,35 @@
       ((res/Ok r2) (push-ring-snaps r2 sc st (fx+ i 1) n))
       ((res/Err _) r))))
 
-;; Verify deep presented-scene ring trims cleanly in O(1) stack (Wasm32 --wasm-no-tail-call safe).
+;; Verify deep presented-scene ring trims cleanly in O(1) stack and 2^30x2^30 compact viewport wrap is refused.
 (def- test-display-ring-o1-stack-regress () -> bool !io
   (let* ((sc-ok (disp/make-uiscene 128 128 20 nil (map) (map)))
          (st-ok (disp/make-uistrip nil "a" "b" nil 0 0 (vec 0 0 0 0)))
          (r-deep (push-ring-snaps (disp/os-display-ring-new 512) sc-ok st-ok 0 520))
-         (latest (disp/os-display-ring-latest r-deep)))
+         (latest (disp/os-display-ring-latest r-deep))
+         ;; 2^30 x 2^30 viewport must NOT wrap 61-bit w*h negative and bypass UI-MAX-VIEWPORT-PX.
+         (w 1073741824)
+         (h 1073741824)
+         (p-big (prof/make-uiprofparams w (fx+ h 100) 28 400 1000 1000 1000 1000 1000 1000 1000 1000 1000 1 1 1 1))
+         (d0 (disp/os-display-new p-big))
+         (mk (disp/os-display-create-window d0 5 1 4 0 56 w h))
+         (d1 (disp/uisurfacemade-display (res/ok-val mk)))
+         (sid (disp/uisurfacemade-surface-id (res/ok-val mk)))
+         (d1c (res/ok-val (disp/os-display-configure d1 sid)))
+         (d2 (res/ok-val (disp/os-display-ack-configure d1c sid 1)))
+         (raw "{\"v\":1,\"seq\":1,\"w\":1073741824,\"h\":1073741824,\"bg\":0,\"mh\":0,\"c\":[]}")
+         (rc (disp/os-display-commit-compact d2 sid 5 1 1 raw 1000))
+         ;; Pixel commit with huge width exceeding max-frame-bytes/4 must fail closed without stride wrap.
+         (rp (disp/os-display-commit-pixel d2 sid 1 sid 1 w h (fx* 4 w) 1 (vec) "" 4096 1000))
+         ;; O(1)-stack destroy-work & epoch-bump smoke check.
+         (d3 (disp/os-display-epoch-bump d2)))
     (chk (and (fx= (len (disp/uiscenering-snaps r-deep)) 512)
               (not (null latest))
-              (fx= (disp/uisnapshot-evidence-id latest) 520))
-         "disp: deep presented-scene ring trims cleanly to exact depth in O(1) stack" t)))
+              (fx= (disp/uisnapshot-evidence-id latest) 520)
+              (res/err-p rc)
+              (res/err-p rp)
+              (fx= (map-len (disp/uidisplay-surfaces d3)) 0))
+         "disp: deep ring O(1)-stack, 2^30x2^30 viewport-wrap & stride refusal, and worklist destroy" t)))
 
 ;; Hardware EV-L sequencer/watermark/resync/loss and Section 4.2 hardware lock-order/CAS cases
 ;; now run live in tests/run_os_desktop_hw_test.aln (Track osh-6-hw-wiring, wired into make test-os-desktop).
