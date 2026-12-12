@@ -6,9 +6,9 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Source Size (LOC &amp; Est. Tokens)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">1-token defaults + gradual types</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1,318 LOC · 12,968 tok</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1,334 LOC · 13,184 tok</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="146.6" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="148.4" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Erlang</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1,642 LOC · 16,336 tok</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
@@ -35,5 +35,5 @@
   <rect x="16.0" y="307.0" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
   <rect x="16.0" y="400.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="419.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien source: 46% smaller vs Rust</text>
-  <text x="193.0" y="437.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">54% vs C · 59% vs Go</text>
+  <text x="193.0" y="437.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">53% vs C · 58% vs Go</text>
 </svg>
