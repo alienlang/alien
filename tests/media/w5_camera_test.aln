@@ -1135,6 +1135,28 @@
                 (chk (fx= (u8-vec-ref (mf/frame-buffer ov 0) 0) 128) "resize-100k-v-fallback" e1)))))))
     e2))
 
+;; Builds n identity FilterSaturation/FilterBrightness/FilterGrain stages for Wasm32 --wasm-no-tail-call O(1)-stack testing.
+(def- mk-many-stages ((n i64) (acc (list mfilt/FilterStage))) -> (list mfilt/FilterStage)
+  (if (fx<= n 0)
+    acc
+    (let ((st (case (fxmod n 3)
+                ((0) (mfilt/FilterSaturation 256))
+                ((1) (mfilt/FilterBrightness 0))
+                (else (mfilt/FilterGrain 0 1)))))
+      (mk-many-stages (fx- n 1) (cons st acc)))))
+
+;; Verifies a 4,000-stage filter-frame pipeline runs in O(1) stack on Wasm32 --wasm-no-tail-call with identity output.
+(def- test-wasm-filter-stack ((errs (list str))) -> (list str)
+  (let ((fl (mf/frame-default-limits))
+        (pl (mf/pipeline-default-limits)))
+    (match (mf/frame-make-packed 2 2 'rgb8 (u8-vec-make 12 128) fl)
+      ((res/Err _) (chk nil "wasm-filter-stack-src" errs))
+      ((res/Ok fr)
+       (let ((ok (match (mfilt/filter-frame fr (mk-many-stages 4000 nil) fl pl)
+                   ((res/Err _) nil)
+                   ((res/Ok fo) (fx= (u8-vec-ref (mf/frame-buffer fo 0) 0) 128)))))
+         (chk ok "wasm-filter-4000-stage-o1-stack" errs))))))
+
 ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
 (def main () -> str (!io !fs-ro)
   (let* ((e0 (test-frame-and-premul nil))
@@ -1174,7 +1196,8 @@
                          ((res/Err _) nil)))))))
          (e6 (chk rs-ok "resize-rgba-alpha-and-rgb8-tail-oracle" e5))
          (e7 (test-w6-lut-and-resize e6))
-         (errs (test-wide-par e7)))
+         (e8 (test-wasm-filter-stack e7))
+         (errs (test-wide-par e8)))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))

@@ -3,18 +3,24 @@
 
 (import sh :as sh)
 
-;; Verifies sh compiles and runs cleanly under --strict-types across path, exec, and parallel actor helpers.
+;; Verifies sh compiles and runs cleanly under --strict-types across path, exec, env, dir, timeout, and parallel actor helpers.
 (def main () -> str (!io !fs-ro !exec !actors !try)
   (let* (((p str) (sh/path-join "/tmp" "demo.txt"))
          ((r (tuple i64 str str)) (sh/exec-cmd (list "true") ""))
+         ((re (tuple i64 str str)) (sh/exec-env (list (cons "ALIEN_SH_STRICT_PROBE" "1")) (list "true") ""))
+         ((rd (tuple i64 str str)) (sh/exec-in-dir "/tmp" (list (cons "ALIEN_SH_STRICT_PROBE" "1")) (list "true") ""))
+         ((rt (tuple i64 str str)) (sh/exec-timeout 5 (list (cons "ALIEN_SH_STRICT_PROBE" "1")) (list "true") ""))
          ((jobs (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) (? i64))))
           (list (vec "j1" (list "true") nil nil nil)
-                (vec "j2" (list "true") nil nil nil)))
+                (vec "j2" (list "true") (list (cons "ALIEN_SH_STRICT_PROBE" "1")) nil nil)))
          ((res (list (tuple str i64 str str i64))) (sh/run-parallel 2 jobs)))
     (if (and (equal p "/tmp/demo.txt")
              (equal (sh/dirname p) "/tmp")
              (equal (sh/basename p) "demo.txt")
              (fx= (at r 0) 0)
+             (fx= (at re 0) 0)
+             (fx= (at rd 0) 0)
+             (or (fx= (at rt 0) 0) (null (sh/sys-which "timeout")))
              (fx= (length res) 2)
              (equal (at (car res) 0) "j1")
              (fx= (at (car res) 1) 0)
