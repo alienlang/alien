@@ -12,7 +12,7 @@
   (export Spline1D spline1d-p spline1d-x spline1d-c spline1d-extrapolate
           interp-max-knots node-slopes interp-cubic-slopes
           cubic-spline cubic-spline-bc hermite-spline pchip akima makima
-          spline-eval spline-eval-vec spline-deriv spline-deriv-vec spline-integrate spline-find
+          spline-eval spline-eval-vec spline-eval-vec-into spline-deriv spline-deriv-vec spline-integrate spline-find
           InterpLimits interp-limits interp-default-limits interp-lane-cap interp-axis-valid?
           interp-cubic-spline interp-pchip interp-akima interp-spline-at interp-spline-batch
           interp-spline-antiderivative interp-spline-integral
@@ -42,6 +42,20 @@
   ;; The default permits a 128^2 bicubic grid or a dense 400-center RBF fit.
   (def interp-default-limits () -> InterpLimits (make-interplimits 1048576))
 
+  ;; Private unforgeable seal token for validated Spline1D instances (impossible to fabricate via parse-lisp).
+  (def- spline-seal-token () -> i64 0)
+
+  ;; Bound seal tying a validated Spline1D to its exact immutable fields, giving O(1) validation on every query.
+  (struct SplineSeal
+    (token (fn () i64))
+    (knots f64-vec)
+    (coefs f64-vec)
+    (mode sym)
+    (limits InterpLimits)
+    (samples f64-vec)
+    (xexp int)
+    (yexp int))
+
   ;; Knots, PPoly coefficients (descending powers) and samples; mode controls behavior off the knot domain. All three
   ;; live in the exact power-of-two frame x 2^-xexp, y 2^-yexp, which is the identity for data of ordinary magnitude.
   (struct Spline1D
@@ -51,7 +65,13 @@
     (limits InterpLimits)
     (samples f64-vec)
     (xexp int)
-    (yexp int))
+    (yexp int)
+    (seal SplineSeal))
+
+  ;; Builds a sealed Spline1D whose immutable fields are bound to our private seal token.
+  (def- build-sealed-spline ((x f64-vec) (c f64-vec) (mode sym) (limits InterpLimits)
+                             (y f64-vec) (ex int) (ey int)) -> Spline1D
+    (make-spline1d x c mode limits y ex ey (make-splineseal spline-seal-token x c mode limits y ex ey)))
 
   ;; Backward-compatible test for ordinary end-polynomial extrapolation.
   (def (spline1d-extrapolate a) ((sp a)) -> bool
@@ -204,18 +224,19 @@
   (def interp-scaled ((v f64-vec) (e int)) -> f64-vec
     (if (and (fixnump e) (fx>= e -1152) (fx<= e 1152)) (scaled v (fx+ e 0)) (f64-vec-make 0 0.0)))
 
-  ;; Revalidate records before use; parse-lisp can synthesize their tagged vectors.
+  ;; Verifies a Spline1D in O(1) via its unforgeable bound seal; forged parse-lisp vectors fail immediately.
   (def- (spline-valid? a) ((sp a)) -> bool
-    (and (vecp sp) (fx= (len sp) 8) (eq (slot sp 0) '__struct_interp_spline/spline1d)
-         (let* ((x (slot sp 1)) (c (slot sp 2)) (mode (slot sp 3)) (cap (interp-lane-cap (slot sp 4))) (y (slot sp 5)))
-           (and (frame-exp? (slot sp 6)) (frame-exp? (slot sp 7)) (or (extrapolates? mode) (eq mode 'error) (eq mode 'periodic))
-                (f64-vecp x) (f64-vecp c) (f64-vecp y) (interp-axis-valid? x 2 cap)
-                (fx= (f64-vec-len y) (f64-vec-len x))
-                (or (not (eq mode 'periodic)) (and (fx>= (f64-vec-len x) 4)
-                  (finite-p (f64- (f64-vec-ref x (fx- (f64-vec-len x) 1)) (f64-vec-ref x 0)))
-                  (f64= (f64-vec-ref y 0) (f64-vec-ref y (fx- (f64-vec-len y) 1)))))
-                (fx= (f64-vec-len c) (fx* 4 (fx- (f64-vec-len x) 1)))
-                (fx<= (f64-vec-len c) cap) (vec-finite? c) (vec-finite? y)))))
+    (and (vecp sp) (fx= (len sp) 9) (eq (slot sp 0) '__struct_interp_spline/spline1d)
+         (let ((sl (slot sp 8)))
+           (and (splineseal-p sl)
+                (eq (splineseal-token sl) spline-seal-token)
+                (eq (splineseal-knots sl) (slot sp 1))
+                (eq (splineseal-coefs sl) (slot sp 2))
+                (eq (splineseal-mode sl) (slot sp 3))
+                (eq (splineseal-limits sl) (slot sp 4))
+                (eq (splineseal-samples sl) (slot sp 5))
+                (eq (splineseal-xexp sl) (slot sp 6))
+                (eq (splineseal-yexp sl) (slot sp 7))))))
 
   ;; Legacy inspection returns the physical knots, or an empty vector for a malformed record, not a raise.
   (def (spline1d-x a) ((sp a)) -> f64-vec
@@ -263,19 +284,39 @@
   ;; Hermite coefficients, interval search, evaluation, derivatives, integrals
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) from node derivatives d.
+  ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) without dx/sl temp buffers,
+  ;; carrying x[i], y[i], d[i] in registers and using one reciprocal per interval.
+  (def- hermite-coefs-direct ((x &f64-vec) (y &f64-vec) (d &f64-vec) (c !f64-vec)
+                              (i i64) (m i64) (xi f64) (yi f64) (di f64)) -> f64-vec
+    (if (fx>= i m)
+      c
+      (let* ((i1 (fx+ i 1))
+             (xn (f64-vec-ref x i1)) (yn (f64-vec-ref y i1)) (dn (f64-vec-ref d i1))
+             (ih (f64/ 1.0 (f64- xn xi)))
+             (s (f64* (f64- yn yi) ih))
+             (tt (f64* (f64- (f64+ di dn) (f64* 2.0 s)) ih))
+             (k (fxshl i 2)))
+        (hermite-coefs-direct x y d
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
+            k (f64* tt ih))
+            (fx+ k 1) (f64- (f64* (f64- s di) ih) tt))
+            (fx+ k 2) di)
+            (fx+ k 3) yi)
+          i1 m xn yn dn))))
+
+  ;; Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) using one reciprocal per interval.
   (def- hermite-coefs ((y f64-vec) (d f64-vec) (dx f64-vec) (sl f64-vec) (c !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m)
       c
-      (let* ((h (f64-vec-ref dx i))
+      (let* ((ih (f64/ 1.0 (f64-vec-ref dx i)))
              (s (f64-vec-ref sl i))
              (di (f64-vec-ref d i))
-             (tt (f64/ (f64- (f64+ di (f64-vec-ref d (fx+ i 1))) (f64* 2.0 s)) h))
-             (k (fx* 4 i)))
+             (tt (f64* (f64- (f64+ di (f64-vec-ref d (fx+ i 1))) (f64* 2.0 s)) ih))
+             (k (fxshl i 2)))
         (hermite-coefs y d dx sl
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
-            k (f64/ tt h))
-            (fx+ k 1) (f64- (f64/ (f64- s di) h) tt))
+            k (f64* tt ih))
+            (fx+ k 1) (f64- (f64* (f64- s di) ih) tt))
             (fx+ k 2) di)
             (fx+ k 3) (f64-vec-ref y i))
           (fx+ i 1) m))))
@@ -285,7 +326,7 @@
     (let* ((x (at fr 0)) (y (at fr 1)) (m (fx- (f64-vec-len x) 1))
            (c (hermite-coefs y d dx sl (f64-vec-make (fx* 4 m) 0.0) 0 m)))
       (if (vec-finite? c)
-        (res/Ok (make-spline1d x c mode (make-interplimits 33554432) y (at fr 2) (at fr 3)))
+        (res/Ok (build-sealed-spline x c mode (make-interplimits 33554432) y (at fr 2) (at fr 3)))
         (res/Err "interp: spline coefficients overflow"))))
 
   ;; Builds a Spline1D from node derivatives d expressed in the frame fr (Err on coefficient overflow).
@@ -415,7 +456,7 @@
 
   ;; Carries the previous interval as a hint, avoiding search for adjacent sorted points.
   (def- eval-loop ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec)
-                   (i i64) (order i64) (hint i64)) -> f64-vec
+                   (i i64) (order i64) (hint i64)) -> !f64-vec
     (if (fx>= i (f64-vec-len xs)) out
       (let* ((q (eval-coordinate x mode (f64-vec-ref xs i)))
              (j (spline-find x q hint (extrapolates? mode))))
@@ -428,33 +469,44 @@
   (defmacro horner3 (a0 a1 a2 a3 s)
     `(let ((s# ,s)) (f64+ (f64* (f64+ (f64* (f64+ (f64* ,a0 s#) ,a1) s#) ,a2) s#) ,a3)))
 
-  ;; Pure self-tail-recursive value-only batch loop for aperiodic cubic splines (O(1) Wasm32 stack).
-  (def- eval-cubic-values ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
-                           (has-seg bool) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
-    (if (fx= i (f64-vec-len xs)) out
-      (let ((v (f64-vec-ref xs i)))
+  ;; Pure self-tail-recursive value-only batch loop for aperiodic cubic splines with 4-way same-interval unroll.
+  (def- eval-cubic-values ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (nxs i64)
+                           (nx i64) (j i64) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+    (if (fx>= i nxs) out
+      (let ((v0 (f64-vec-ref xs i)))
         (cond
-          ((and has-seg (not (f64< v lo)) (f64< v hi))
-           (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v lo))) (fx+ i 1) j t lo hi a0 a1 a2 a3))
-          ((and has-seg (not (f64< v hi)) (fx< (fx+ j 2) (f64-vec-len x)) (f64< v (f64-vec-ref x (fx+ j 2))))
+          ((and (not (f64< v0 lo)) (f64< v0 hi))
+           (if (fx<= (fx+ i 4) nxs)
+             (let ((v1 (f64-vec-ref xs (fx+ i 1))) (v2 (f64-vec-ref xs (fx+ i 2))) (v3 (f64-vec-ref xs (fx+ i 3))))
+               (if (and (not (f64< v1 lo)) (f64< v1 hi) (not (f64< v2 lo)) (f64< v2 hi) (not (f64< v3 lo)) (f64< v3 hi))
+                 (let ((r0 (horner3 a0 a1 a2 a3 (f64- v0 lo))) (r1 (horner3 a0 a1 a2 a3 (f64- v1 lo)))
+                       (r2 (horner3 a0 a1 a2 a3 (f64- v2 lo))) (r3 (horner3 a0 a1 a2 a3 (f64- v3 lo))))
+                   (eval-cubic-values x c ext xs
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i r0) (fx+ i 1) r1) (fx+ i 2) r2) (fx+ i 3) r3)
+                     (fx+ i 4) nxs nx j lo hi a0 a1 a2 a3))
+                 (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
+                                    (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)))
+             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
+                                (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)))
+          ((and (not (f64< v0 hi)) (fx< (fx+ j 2) nx) (f64< v0 (f64-vec-ref x (fx+ j 2))))
            (let* ((j1 (fx+ j 1)) (k (fxshl j1 2))
                   (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
                   (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v hi))) (fx+ i 1) j1
-                                t hi (f64-vec-ref x (fx+ j 2)) b0 b1 b2 b3)))
+             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 hi)))
+                                (fx+ i 1) nxs nx j1 hi (f64-vec-ref x (fx+ j 2)) b0 b1 b2 b3)))
           (t
-           (let ((nj (spline-find x v j ext)))
+           (let ((nj (spline-find x v0 j ext)))
              (if (fx< nj 0)
-               (eval-cubic-values x c ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) j nil 0.0 0.0 0.0 0.0 0.0 0.0)
+               (eval-cubic-values x c ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)
                (let* ((k (fxshl nj 2)) (nlo (f64-vec-ref x nj)) (nhi (f64-vec-ref x (fx+ nj 1)))
                       (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
                       (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-                 (eval-cubic-values x c ext xs (f64-vec-set out i (cubic-at c nj (f64- v nlo))) (fx+ i 1) nj
-                                    t nlo nhi b0 b1 b2 b3)))))))))
+                 (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 nlo)))
+                                    (fx+ i 1) nxs nx nj nlo nhi b0 b1 b2 b3)))))))))
 
   ;; Pure self-tail-recursive value-only batch loop for aperiodic PCHIP splines (O(1) Wasm32 stack).
   (def- eval-pchip-values ((x f64-vec) (c f64-vec) (y f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
-                           (has-seg bool) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
+                           (has-seg bool) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
     (if (fx= i (f64-vec-len xs)) out
       (let ((v (f64-vec-ref xs i)))
         (cond
@@ -480,11 +532,13 @@
                                     (f64-vec-ref c k) (f64-vec-ref c (fx+ k 1)) (f64-vec-ref c (fx+ k 2)) (f64-vec-ref c (fx+ k 3)))))))))))
 
   ;; Chooses the value-only loop for aperiodic splines; derivatives and periodic wrapping use eval-loop.
-  (def- eval-batch ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec) (order i64)) -> f64-vec
+  (def- eval-batch ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec) (order i64)) -> !f64-vec
     (if (and (fx= order 0) (not (eq mode 'periodic)))
       (if (eq mode 'pchip)
         (eval-pchip-values x c y (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0)
-        (eval-cubic-values x c (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0))
+        (eval-cubic-values x c (extrapolates? mode) xs out 0 (f64-vec-len xs) (f64-vec-len x) 0
+                           (f64-vec-ref x 0) (f64-vec-ref x 1)
+                           (f64-vec-ref c 0) (f64-vec-ref c 1) (f64-vec-ref c 2) (f64-vec-ref c 3)))
       (eval-loop x c y mode xs out 0 order 0)))
 
   ;; Validates the spline once for a contiguous batch and rejects a nonfinite result atomically.
@@ -531,6 +585,15 @@
 
   ;; Legacy value batch with one NaN per invalid coordinate.
   (def (spline-eval-vec a) ((sp a) (xs f64-vec)) -> f64-vec (spline-deriv-vec sp xs 0))
+
+  ;; Evaluates a spline at every lane of xs into reusable unique buffer out (length must match xs); returns empty on error.
+  (def (spline-eval-vec-into a) ((sp a) (xs f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((n (f64-vec-len xs)))
+      (if (and (spline-valid? sp) (fx= (f64-vec-len out) n) (fx<= n (interp-lane-cap (slot sp 4))))
+        (if (and (fx= (fx+ (slot sp 6) 0) 0) (fx= (fx+ (slot sp 7) 0) 0))
+          (eval-batch (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) xs out 0)
+          (let ((fb (frame-batch sp xs 0))) (scale-into fb 0 out 0)))
+        (f64-vec-make 0 0.0))))
 
   ;; Antiderivative of interval i's cubic from offset 0 to s.
   (def- poly-int ((c f64-vec) (i i64) (s f64)) -> f64
@@ -665,19 +728,27 @@
          (vec hp d (f64+ (f64* (f64* (f64/ hl d) hl) (f64-vec-ref sl (fx- n 3)))
                          (f64* (f64* (f64/ (f64+ (f64* 2.0 d) hl) d) hp) (f64-vec-ref sl (fx- n 2)))))))))
 
-  ;; Fused interior-row build + Thomas forward sweep directly from dx and sl, transitioning straight into in-place
-  ;; back substitution on `rhs` at i == nm1 (zero extra copies, zero (values ...) boxing, exact operation order).
-  (def- cubic-solve! ((dx &f64-vec) (sl &f64-vec) (dg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
-                      (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64) (dp f64) (rp f64)) -> f64-vec
+  ;; Fused interior-row build + Thomas forward sweep storing inverse diagonals in idg and carrying h0 and sl[i-1]
+  ;; in registers so the serial recurrence performs only 2 vector loads per row and zero divisions in back substitution.
+  (def- cubic-solve! ((dx &f64-vec) (sl &f64-vec) (idg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
+                      (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64) (h0 f64) (s0 f64) (idp f64) (rp f64)) -> f64-vec
     (if (fx>= i nm1)
-      (let* ((w (f64/ rr1 dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
-        (cubic-bwd! dx dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 vn))
-      (let* ((h0 (f64-vec-ref dx (fx- i 1))) (h1 (f64-vec-ref dx i))
-             (w (f64/ h1 dp))
+      (let* ((w (f64* rr1 idp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+        (cubic-bwd-inv! dx idg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 vn))
+      (let* ((h1 (f64-vec-ref dx i)) (s1 (f64-vec-ref sl i))
+             (w (f64* h1 idp))
              (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
-             (ri (f64* 3.0 (f64+ (f64* h1 (f64-vec-ref sl (fx- i 1))) (f64* h0 (f64-vec-ref sl i)))))
+             (id1 (f64/ 1.0 d1))
+             (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
              (r1 (f64- ri (f64* w rp))))
-        (cubic-solve! dx sl (f64-vec-set dg i d1) (f64-vec-set rhs i r1) (fx+ i 1) nm1 sup0 rr0 rr1 rr2 h0 d1 r1))))
+        (cubic-solve! dx sl (f64-vec-set idg i id1) (f64-vec-set rhs i r1) (fx+ i 1) nm1 sup0 rr0 rr1 rr2 h0 h1 s1 id1 r1))))
+
+  ;; In-place division-free Thomas back substitution on rhs using pre-inverted diagonals idg (i == 0 hoisted out).
+  (def- cubic-bwd-inv! ((dx &f64-vec) (idg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (nx f64)) -> !f64-vec
+    (if (fx<= i 0)
+      (if (fx= i 0) (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref idg 0))) rhs)
+      (let ((v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64-vec-ref dx (fx- i 1)) nx)) (f64-vec-ref idg i))))
+        (cubic-bwd-inv! dx idg (f64-vec-set rhs i v) (fx- i 1) sup0 v))))
 
   ;; In-place Thomas back substitution directly on `rhs` using implicit `sup[i] = (if i==0 sup0 dx[i-1])`,
   ;; eliminating the separate output vector allocation `s`.
@@ -701,10 +772,12 @@
                   (f64-vec-from-list (list (f64* 2.0 s0) (f64* 3.0 (f64+ (f64* h0 s1) (f64* h1 s0))) (f64* 2.0 s1)))))
         (let* ((lr (left-row lk2 lv2 x y dx sl))
                (rr (right-row rk2 rv2 x y dx sl n))
-               (d0 (at lr 0)) (sup0 (at lr 1)) (r0 (at lr 2))
-               ((dg0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 d0))
+               (d0 (f64+ (at lr 0) 0.0)) (sup0 (f64+ (at lr 1) 0.0)) (r0 (f64+ (at lr 2) 0.0))
+               (rr0 (f64+ (at rr 0) 0.0)) (rr1 (f64+ (at rr 1) 0.0)) (rr2 (f64+ (at rr 2) 0.0))
+               (id0 (f64/ 1.0 d0))
+               ((dg0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 id0))
                ((rhs0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 r0)))
-          (cubic-solve! dx sl dg0 rhs0 1 nm1 sup0 (at rr 0) (at rr 1) (at rr 2) sup0 d0 r0)))))
+          (cubic-solve! dx sl dg0 rhs0 1 nm1 sup0 rr0 rr1 rr2 sup0 (f64-vec-ref dx 0) (f64-vec-ref sl 0) id0 r0)))))
 
   ;; Node slopes of the scipy CubicSpline with boundary kinds lk/rk (0 not-a-knot, 1 first, 2 second derivative)
   ;; and values lv/rv on validated knots.
@@ -714,25 +787,122 @@
            (sl (slopes y dx (f64-vec-make m 0.0) 0 m)))
       (node-slopes-with x y dx sl lk lv rk rv)))
 
+  ;; Direct dx/sl-free Thomas forward sweep over (x, y): verifies strict knot monotonicity inline while eliminating
+  ;; the tridiagonal system into idg (reciprocals) and rhs, then transitions straight to division-free back-sub.
+  (def- cubic-solve-direct! ((x &f64-vec) (y &f64-vec) (idg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
+                             (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64)
+                             (xi f64) (yi f64) (h0 f64) (s0 f64) (idp f64) (rp f64)) -> f64-vec
+    (if (fx>= i nm1)
+      (let* ((w (f64* rr1 idp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+        (cubic-bwd-direct! x idg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 (f64-vec-ref x (fx- nm1 1)) vn))
+      (let* ((i1 (fx+ i 1)) (xn (f64-vec-ref x i1)) (h1 (f64- xn xi)))
+        (if (not (and (finite-p h1) (f64> h1 0.0)))
+          (f64-vec-make 0 0.0)
+          (let* ((yn (f64-vec-ref y i1))
+                 (s1 (f64/ (f64- yn yi) h1))
+                 (w (f64* h1 idp))
+                 (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
+                 (id1 (f64/ 1.0 d1))
+                 (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
+                 (r1 (f64- ri (f64* w rp))))
+            (cubic-solve-direct! x y (f64-vec-set idg i id1) (f64-vec-set rhs i r1) i1 nm1
+                                 sup0 rr0 rr1 rr2 h0 xn yn h1 s1 id1 r1))))))
+
+  ;; Division-free Thomas back substitution reading x[i-1] directly (no dx temp array, i == 0 hoisted out).
+  (def- cubic-bwd-direct! ((x &f64-vec) (idg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (xi f64) (nx f64)) -> !f64-vec
+    (if (fx<= i 0)
+      (if (fx= i 0) (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref idg 0))) rhs)
+      (let* ((xp (f64-vec-ref x (fx- i 1)))
+             (v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref idg i))))
+        (cubic-bwd-direct! x idg (f64-vec-set rhs i v) (fx- i 1) sup0 xp v))))
+
+  ;; Direct boundary row coefficients (diag sup/sub rhs) for left end without dx/sl temp vectors (n >= 4).
+  (def- left-row-direct ((kind i64) (v f64) (x &f64-vec) (y &f64-vec) (h0 f64) (h1 f64) (s0 f64) (s1 f64))
+      -> (values f64 f64 f64)
+    (cond
+      ((fx= kind 1) (values 1.0 0.0 v))
+      ((fx= kind 2) (values (f64* 2.0 h0) h0 (f64+ (curv-term -0.5 v h0) (f64* 3.0 (f64- (f64-vec-ref y 1) (f64-vec-ref y 0))))))
+      (t (let ((d (f64- (f64-vec-ref x 2) (f64-vec-ref x 0))))
+           (values h1 d (f64+ (f64* (f64* (f64/ (f64+ h0 (f64* 2.0 d)) d) h1) s0)
+                              (f64* (f64* (f64/ h0 d) h0) s1)))))))
+
+  ;; Direct boundary row coefficients (diag sub rhs) for right end without dx/sl temp vectors (n >= 4).
+  (def- right-row-direct ((kind i64) (v f64) (x &f64-vec) (y &f64-vec) (n i64) (hp f64) (hl f64))
+      -> (values f64 f64 f64)
+    (cond
+      ((fx= kind 1) (values 1.0 0.0 v))
+      ((fx= kind 2)
+       (values (f64* 2.0 hl) hl (f64+ (curv-term 0.5 v hl) (f64* 3.0 (f64- (f64-vec-ref y (fx- n 1)) (f64-vec-ref y (fx- n 2)))))))
+      (t (let* ((d (f64- (f64-vec-ref x (fx- n 1)) (f64-vec-ref x (fx- n 3))))
+                (sp (f64/ (f64- (f64-vec-ref y (fx- n 2)) (f64-vec-ref y (fx- n 3))) hp))
+                (sl (f64/ (f64- (f64-vec-ref y (fx- n 1)) (f64-vec-ref y (fx- n 2))) hl)))
+           (values hp d (f64+ (f64* (f64* (f64/ hl d) hl) sp)
+                              (f64* (f64* (f64/ (f64+ (f64* 2.0 d) hl) d) hp) sl)))))))
+
+  ;; Fast direct cubic spline build for ordinary-scale splines with n >= 4 (allocates only idg, rhs and c).
+  (def- cubic-spline-direct ((x f64-vec) (y f64-vec) (n i64) (lk i64) (lv f64) (rk i64) (rv f64) (ey i64))
+      -> (res/Result Spline1D str)
+    (let* ((yn (scaled y ey))
+           (x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1)) (x2 (f64-vec-ref x 2))
+           (h0 (f64- x1 x0)) (h1 (f64- x2 x1))
+           (hp (f64- (f64-vec-ref x (fx- n 2)) (f64-vec-ref x (fx- n 3))))
+           (hl (f64- (f64-vec-ref x (fx- n 1)) (f64-vec-ref x (fx- n 2)))))
+      (if (not (and (finite-p h0) (f64> h0 0.0) (finite-p h1) (f64> h1 0.0)
+                    (finite-p hp) (f64> hp 0.0) (finite-p hl) (f64> hl 0.0)))
+        (if (vec-finite? x)
+          (res/Err "interp: knots must be strictly increasing")
+          (res/Err "interp: knots and values must be finite"))
+        (let* ((y0 (f64-vec-ref yn 0)) (y1 (f64-vec-ref yn 1)) (y2 (f64-vec-ref yn 2))
+               (s0 (f64/ (f64- y1 y0) h0)) (s1 (f64/ (f64- y2 y1) h1)))
+          (mv-let (d0 sup0 r0) (left-row-direct lk (bc-frame lk lv 0 ey) x yn h0 h1 s0 s1)
+            (mv-let (rr0 rr1 rr2) (right-row-direct rk (bc-frame rk rv 0 ey) x yn n hp hl)
+              (let* ((id0 (f64/ 1.0 d0))
+                     (d (cubic-solve-direct! x yn (f64-vec-set (f64-vec-make n 0.0) 0 id0)
+                                             (f64-vec-set (f64-vec-make n 0.0) 0 r0)
+                                             1 (fx- n 1) sup0 rr0 rr1 rr2 sup0 x1 y1 h0 s0 id0 r0)))
+                (cond
+                  ((not (fx= (f64-vec-len d) n))
+                   (if (vec-finite? x)
+                     (res/Err "interp: knots must be strictly increasing")
+                     (res/Err "interp: knots and values must be finite")))
+                  ((not (vec-finite? d)) (res/Err "interp: spline slope system overflow or singular"))
+                  (t (let* ((m (fx- n 1))
+                            (c (hermite-coefs-direct x yn d (f64-vec-make (fxshl m 2) 0.0) 0 m x0 y0 (f64-vec-ref d 0))))
+                       (if (vec-finite? c)
+                         (res/Ok (build-sealed-spline x c 'extrapolate (make-interplimits 33554432) yn 0 ey))
+                         (res/Err "interp: spline coefficients overflow"))))))))))))
+
   ;; Builds a cubic spline with boundary kinds lk/rk (0 not-a-knot, 1 first derivative, 2 second derivative)
-  ;; and boundary values lv/rv (computes widths and slopes once, reusing them for both solve and Hermite coefs).
+  ;; and boundary values lv/rv; uses the 3-pass direct builder for n >= 4 ordinary-scale knots.
   (def cubic-spline-bc ((x f64-vec) (y f64-vec) (lk int) (lv f64) (rk int) (rv f64)) -> (res/Result Spline1D str)
-    (match (check-xy x y 2)
-      ((res/Err e) (res/Err e))
-      ((res/Ok fr)
-       (cond
-         ((not (and (fixnump lk) (fixnump rk) (fx>= lk 0) (fx<= lk 2) (fx>= rk 0) (fx<= rk 2))) (res/Err "interp: boundary kind must be 0, 1 or 2"))
-         ((not (and (finite-p lv) (finite-p rv))) (res/Err "interp: boundary values must be finite"))
-         (t
-          (let* ((xn (at fr 0)) (yn (at fr 1)) (m (fx- (f64-vec-len xn) 1))
-                 (ex (at fr 2)) (ey (at fr 3))
-                 (dx (widths xn yn (f64-vec-make m 0.0) 0 m))
-                 (sl (slopes yn dx (f64-vec-make m 0.0) 0 m))
-                 (d (node-slopes-with xn yn dx sl (fx+ lk 0) (bc-frame (fx+ lk 0) lv ex ey)
-                      (fx+ rk 0) (bc-frame (fx+ rk 0) rv ex ey))))
-            (if (vec-finite? d)
-              (from-derivs-with fr d dx sl 'extrapolate)
-              (res/Err "interp: spline slope system overflow or singular"))))))))
+    (let ((n (f64-vec-len x)))
+      (cond
+        ((fx< n 2) (res/Err "interp: at least 2 knots are required"))
+        ((fx> n (interp-max-knots)) (res/Err "interp: knot count exceeds limit"))
+        ((not (fx= (f64-vec-len y) n)) (res/Err "interp: x and y lengths differ"))
+        ((not (and (fixnump lk) (fixnump rk) (fx>= lk 0) (fx<= lk 2) (fx>= rk 0) (fx<= rk 2)))
+         (res/Err "interp: boundary kind must be 0, 1 or 2"))
+        ((not (and (finite-p lv) (finite-p rv))) (res/Err "interp: boundary values must be finite"))
+        (t
+         (let* ((ey (value-frame y)) (x0 (f64-vec-ref x 0)) (xn1 (f64-vec-ref x (fx- n 1))))
+           (cond
+             ((or (fx= ey 1) (not (and (finite-p x0) (finite-p xn1))))
+              (res/Err "interp: knots and values must be finite"))
+             ((and (fx>= n 4) (fx= (norm-exp (maxf-abs x0 xn1) 0) 0))
+              (cubic-spline-direct x y n (fx+ lk 0) lv (fx+ rk 0) rv ey))
+             (t
+              (match (check-xy x y 2)
+                ((res/Err e) (res/Err e))
+                ((res/Ok fr)
+                 (let* ((xn (at fr 0)) (yn (at fr 1)) (m (fx- n 1))
+                        (ex (at fr 2))
+                        (dx (widths xn yn (f64-vec-make m 0.0) 0 m))
+                        (sl (slopes yn dx (f64-vec-make m 0.0) 0 m))
+                        (d (node-slopes-with xn yn dx sl (fx+ lk 0) (bc-frame (fx+ lk 0) lv ex ey)
+                             (fx+ rk 0) (bc-frame (fx+ rk 0) rv ex ey))))
+                   (if (vec-finite? d)
+                     (from-derivs-with fr d dx sl 'extrapolate)
+                     (res/Err "interp: spline slope system overflow or singular"))))))))))))
 
   ;; A boundary derivative of order k (1 or 2) expressed in the frame, v 2^(k ex - ey); not-a-knot ignores v.
   (def- bc-frame ((k i64) (v f64) (ex i64) (ey i64)) -> f64
@@ -874,7 +1044,7 @@
   (def- (with-policy a) ((r (res/Result Spline1D str)) (limits a)) -> (res/Result Spline1D str)
     (match r
       ((res/Err e) (res/Err e))
-      ((res/Ok sp) (res/Ok (make-spline1d (spline1d-knots sp) (spline1d-coefs sp) (spline1d-mode sp)
+      ((res/Ok sp) (res/Ok (build-sealed-spline (spline1d-knots sp) (spline1d-coefs sp) (spline1d-mode sp)
                              (make-interplimits (interp-lane-cap limits)) (spline1d-samples sp)
                              (spline1d-xexp sp) (spline1d-yexp sp))))))
 
@@ -915,7 +1085,7 @@
                   (sl (slopes yn dx (f64-vec-make m 0.0) 0 m)) (d (periodic-slopes dx sl m))
                   (c (hermite-coefs yn d dx sl (f64-vec-make (fx* 4 m) 0.0) 0 m)))
              (if (vec-finite? c)
-               (res/Ok (make-spline1d xn c 'periodic (make-interplimits 33554432) yn (at fr 2) (at fr 3)))
+               (res/Ok (build-sealed-spline xn c 'periodic (make-interplimits 33554432) yn (at fr 2) (at fr 3)))
                (res/Err "interp: periodic coefficient overflow"))))))))
 
   ;; Node slopes let tensor builders reuse the same validated one-dimensional boundary system; one certificate rejects
