@@ -187,45 +187,64 @@
   (def- build-static-b0 ((sl (list (pair str TrieNode)))) -> (? (vec (? (pair str TrieNode))))
     (if (or (null sl) (null (cdr sl))) nil (fill-static-b0 sl (vec-make 128 nil))))
 
-  ;; Insert a parsed segment list into TrieNode, failing closed on duplicate or ambiguous sibling params.
-  (def- trie-insert ((node TrieNode) (segs (list PatSeg)) (rid i64)) -> (res/Result TrieNode wt/WebErr)
+  ;; Zipper frame for O(1)-stack iterative TrieNode insertion.
+  (data InsertStep
+    (InsLit (parent TrieNode) (lit str))
+    (InsParam (parent TrieNode) (nm str) (pk ParamKind)))
+
+  ;; Rebuild updated TrieNode chain from leaf back to root in O(1) stack.
+  (def- trie-insert-up ((child TrieNode) (frames (list InsertStep))) -> TrieNode
+    (if (null frames)
+      child
+      (match (car frames)
+        ((InsLit node lit)
+         (let* ((st1 (put (trienode-statics node) lit child))
+                (sl1 (statics-to-list st1 (map-keys st1) nil))
+                (up (make-trienode (trienode-handler-id node) st1 sl1 (build-static-b0 sl1)
+                      (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
+                      (trienode-wild-name node) (trienode-wild-id node))))
+           (trie-insert-up up (cdr frames))))
+        ((InsParam node nm pk)
+         (let ((up (make-trienode (trienode-handler-id node) (trienode-statics node)
+                     (trienode-static-list node) (trienode-static-b0 node)
+                     nm pk child (trienode-wild-name node) (trienode-wild-id node))))
+           (trie-insert-up up (cdr frames)))))))
+
+  ;; Descend TrieNode along segs recording zipper frames, then rebuild bottom-up in O(1) stack.
+  (def- trie-insert-down ((node TrieNode) (segs (list PatSeg)) (rid i64) (frames (list InsertStep)))
+      -> (res/Result TrieNode wt/WebErr)
     (if (null segs)
       (if (not (null (trienode-handler-id node)))
         (res/Err (wt/WebErrRouteConflict "duplicate route registered"))
-        (res/Ok (make-trienode rid (trienode-statics node) (trienode-static-list node) (trienode-static-b0 node)
-                  (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
-                  (trienode-wild-name node) (trienode-wild-id node))))
+        (res/Ok (trie-insert-up
+                  (make-trienode rid (trienode-statics node) (trienode-static-list node) (trienode-static-b0 node)
+                    (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
+                    (trienode-wild-name node) (trienode-wild-id node))
+                  frames)))
       (match (car segs)
         ((SegLit lit)
-         (let* ((st (trienode-statics node))
-                (sub0 (get-or st lit (empty-node))))
-           (match (trie-insert sub0 (cdr segs) rid)
-             ((res/Err e) (res/Err e))
-             ((res/Ok sub1)
-              (let* ((st1 (put st lit sub1))
-                     (sl1 (statics-to-list st1 (map-keys st1) nil)))
-                (res/Ok (make-trienode (trienode-handler-id node) st1 sl1 (build-static-b0 sl1)
-                          (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
-                          (trienode-wild-name node) (trienode-wild-id node))))))))
+         (let ((sub0 (get-or (trienode-statics node) lit (empty-node))))
+           (trie-insert-down sub0 (cdr segs) rid (cons (InsLit node lit) frames))))
         ((SegParam nm pk)
          (let ((pc (trienode-param-child node)))
            (if (and (not (null pc))
                     (or (not (equal (trienode-param-name node) nm))
                         (not (param-kind-eq (trienode-param-kind node) pk))))
              (res/Err (wt/WebErrRouteConflict (cat "ambiguous sibling param: :" nm " vs :" (trienode-param-name node))))
-             (match (trie-insert (if (null pc) (empty-node) pc) (cdr segs) rid)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pc1)
-                (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node)
-                          (trienode-static-list node) (trienode-static-b0 node)
-                          nm pk pc1 (trienode-wild-name node) (trienode-wild-id node))))))))
+             (trie-insert-down (if (null pc) (empty-node) pc) (cdr segs) rid (cons (InsParam node nm pk) frames)))))
         ((SegWild nm)
          (if (not (null (trienode-wild-id node)))
            (res/Err (wt/WebErrRouteConflict (cat "duplicate wildcard route: *" nm)))
-           (res/Ok (make-trienode (trienode-handler-id node) (trienode-statics node)
-                     (trienode-static-list node) (trienode-static-b0 node)
-                     (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
-                     nm rid)))))))
+           (res/Ok (trie-insert-up
+                     (make-trienode (trienode-handler-id node) (trienode-statics node)
+                       (trienode-static-list node) (trienode-static-b0 node)
+                       (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
+                       nm rid)
+                     frames)))))))
+
+  ;; Insert a parsed segment list into TrieNode, failing closed on duplicate or ambiguous sibling params (O(1) stack).
+  (def- trie-insert ((node TrieNode) (segs (list PatSeg)) (rid i64)) -> (res/Result TrieNode wt/WebErr)
+    (trie-insert-down node segs rid nil))
 
   ;; True iff method m is already in ms.
   (def- str-in-list-p ((m str) (ms (list str))) -> bool
@@ -424,66 +443,77 @@
         ((fx= (fx+ sl 1) n) nil)
         (t (canonical-segs-p p (fx+ sl 1) n)))))
 
-  ;; Continue matching inside a matched static child when more segments remain at path[next..n).
-  ;; Fast-paths the 1-hop static-then-leaf-param shape (/prefix/:param) without a second recursive trie-match call,
-  ;; falling back to trie-match on sibling statics, wildcards, multi-segment tails, or non-leaf params.
-  (def- trie-match-static-child ((st-child TrieNode) (path str) (next i64) (n i64) (caps (list (pair str str))))
-    -> (? RouteMatch)
+  ;; Deferred lower-precedence branch (param or wildcard) for O(1)-stack backtracking in trie-match.
+  (data MatchAlt
+    (AltParam (pc TrieNode) (pos i64) (caps (list (pair str str))))
+    (AltWild (wid i64) (wname str) (pos i64) (caps (list (pair str str)))))
+
+  ;; Fast-path 1-hop /prefix/:param shape on a matched static child; returns (pair handled? hit-or-nil).
+  (def- try-static-leaf-param ((st-child TrieNode) (path str) (next i64) (n i64)
+                                (caps (list (pair str str)))) -> (pair bool (? RouteMatch))
     (match st-child
       ((TrieNode _ _ csl _ cpname cpkind cpc _ cwid)
        (if (and (null csl) (not (null cpc)) (null cwid) (fx< (bytes-find-byte path next 47) 0))
-         (let ((rlen (fx- n next))
-               (rb0 (byte path next))
-               (chid (trienode-handler-id cpc)))
-           (if (or (null chid)
-                   (fx= rlen 0)
+         (let ((rlen (fx- n next)) (rb0 (byte path next)) (chid (trienode-handler-id cpc)))
+           (if (or (null chid) (fx= rlen 0)
                    (and (fx= rb0 46) (fx<= rlen 2) (or (fx= rlen 1) (fx= (byte path (fx+ next 1)) 46)))
                    (not (param-slice-ok-p cpkind path next n)))
-             nil
-             (make-routematch chid (rev-params-vec-push caps (cons cpname (sub path next n))))))
-         (trie-match st-child path next n caps)))))
+             (cons t nil)
+             (cons t (make-routematch chid (rev-params-vec-push caps (cons cpname (sub path next n)))))))
+         (cons nil nil)))))
 
-  ;; Walk TrieNode over path[pos..n) with O(1) first-byte static lookup and exact static > param > wildcard precedence.
-  ;; The node is destructured once per segment. Every segment is checked for canonical spelling on the way down (empty,
-  ;; "." / "..", trailing '/') and a wildcard remainder via canonical-segs-p, so a hit implies a canonical path and the
-  ;; GET fast path needs no separate canonical scan; for canonical paths the result is unchanged.
+  ;; O(1)-stack iterative TrieNode matcher with exact static > param > wildcard precedence and canonical checking.
+  (def- trie-match-loop ((node (? TrieNode)) (path str) (pos i64) (n i64)
+                         (caps (list (pair str str))) (alts (list MatchAlt))) -> (? RouteMatch)
+    (if (null node)
+      (if (null alts)
+        nil
+        (match (car alts)
+          ((AltParam pc p2 c2) (trie-match-loop pc path p2 n c2 (cdr alts)))
+          ((AltWild wid wname p2 c2)
+           (if (canonical-segs-p path p2 n)
+             (make-routematch wid (rev-params-vec-push c2 (cons wname (sub path p2 n))))
+             (trie-match-loop nil path p2 n c2 (cdr alts))))))
+      (match node
+        ((TrieNode hid _ sl sb0 pname pkind pc wname wid)
+         (if (fx>= pos n)
+           (if (null hid) (trie-match-loop nil path pos n caps alts) (make-routematch hid (rev-params-vec caps)))
+           (let* ((sep (bytes-find-byte path pos 47))
+                  (end (if (fx< sep 0) n sep))
+                  (slen (fx- end pos))
+                  (next (if (fx< sep 0) n (fx+ sep 1)))
+                  (b0 (byte path pos)))
+             (if (or (fx= slen 0)
+                     (and (fx= b0 46) (fx<= slen 2) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
+                     (and (fx>= sep 0) (fx= next n)))
+               (trie-match-loop nil path pos n caps alts)
+               (let* ((st-child (find-static-child sl sb0 path pos slen b0))
+                      (shid (if (and (not (null st-child)) (fx< sep 0)) (trienode-handler-id st-child) nil))
+                      (st-fast (if (and (not (null st-child)) (fx>= sep 0))
+                                 (try-static-leaf-param st-child path next n caps)
+                                 (cons nil nil)))
+                      (alts1 (if (null wid) alts (cons (AltWild wid wname pos caps) alts))))
+                 (cond
+                   ((and (car st-fast) (not (null (cdr st-fast)))) (cdr st-fast))
+                   ((not (null shid))
+                    (make-routematch shid (rev-params-vec caps)))
+                   ((and (not (null st-child)) (fx>= sep 0) (not (car st-fast)))
+                    (let ((alts2 (if (and (not (null pc)) (param-slice-ok-p pkind path pos end))
+                                   (cons (AltParam pc next (cons (cons pname (sub path pos end)) caps)) alts1)
+                                   alts1)))
+                      (trie-match-loop st-child path next n caps alts2)))
+                   ((and (not (null pc)) (param-slice-ok-p pkind path pos end))
+                    (if (fx< sep 0)
+                      (let ((pc-hid (trienode-handler-id pc)))
+                        (if (not (null pc-hid))
+                          (make-routematch pc-hid (rev-params-vec-push caps (cons pname (sub path pos end))))
+                          (trie-match-loop nil path pos n caps alts1)))
+                      (trie-match-loop pc path next n (cons (cons pname (sub path pos end)) caps) alts1)))
+                   (t (trie-match-loop nil path pos n caps alts1)))))))))))
+
+  ;; Walk TrieNode over path[pos..n) with O(1) stack and exact static > param > wildcard precedence.
   (def- trie-match ((node TrieNode) (path str) (pos i64) (n i64) (caps (list (pair str str)))) -> (? RouteMatch)
-    (match node
-      ((TrieNode hid _ sl sb0 pname pkind pc wname wid)
-       (if (fx>= pos n)
-         (if (null hid) nil (make-routematch hid (rev-params-vec caps)))
-         (let* ((sep (bytes-find-byte path pos 47))
-                (end (if (fx< sep 0) n sep))
-                (slen (fx- end pos))
-                (next (if (fx< sep 0) n (fx+ sep 1)))
-                (b0 (byte path pos)))
-           (if (or (fx= slen 0)
-                   (and (fx= b0 46) (fx<= slen 2) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
-                   (and (fx>= sep 0) (fx= next n)))
-             nil
-             (let* ((st-child (find-static-child sl sb0 path pos slen b0))
-                    (st-hit (cond
-                              ((null st-child) nil)
-                              ((fx< sep 0)
-                               (let ((shid (trienode-handler-id st-child)))
-                                 (if (null shid) nil (make-routematch shid (rev-params-vec caps)))))
-                              (t (trie-match-static-child st-child path next n caps)))))
-               (if (not (null st-hit))
-                 st-hit
-                 (let ((p-hit (cond
-                                ((null pc) nil)
-                                ((fx< sep 0)
-                                 (let ((pc-hid (trienode-handler-id pc)))
-                                   (if (and (not (null pc-hid)) (param-slice-ok-p pkind path pos end))
-                                     (make-routematch pc-hid (rev-params-vec-push caps (cons pname (sub path pos end))))
-                                     nil)))
-                                ((param-slice-ok-p pkind path pos end)
-                                 (trie-match pc path next n (cons (cons pname (sub path pos end)) caps)))
-                                (t nil))))
-                   (cond
-                     ((not (null p-hit)) p-hit)
-                     ((or (null wid) (not (canonical-segs-p path pos n))) nil)
-                     (t (make-routematch wid (rev-params-vec-push caps (cons wname (sub path pos n)))))))))))))))
+    (trie-match-loop node path pos n caps nil))
 
   ;; Reject non-canonical request paths (empty, missing leading '/', "//", trailing '/' when len > 1, or "."/".." segments)
   ;; so exact static lookups and dynamic trie lookups NEVER disagree on path spelling.

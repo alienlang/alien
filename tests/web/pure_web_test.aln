@@ -21,6 +21,7 @@
 (import web.aln_rpc :as alnr)
 (import web.rpc_dsl :as rpc)
 (import web.live :as live)
+(import web.http_cond :as hc)
 
 (rpc/defmsg DemoReq (id i64) (name str) (flag bool))
 
@@ -634,6 +635,40 @@
          (chk "acr-h2-hpack-1500-indexed" idx-ok)
          (chk "acr-proto-8000-fields" pb-ok))))
 
+;; Repeat string s k times into sb.
+(def- rep-seg ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-seg s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verify O(1)-stack deep dynamic router insert/match/backtrack and http_cond/range-resolve negative/reversed guards.
+(def- test-router-o1-stack-and-range-bounds () -> bool
+  (let* ((pfx (rep-seg "/a" 2500 (strbuf-new 5100)))
+         (r-ok (match (wr/router-build
+                        (list (wr/make-routespec "GET" (cat pfx "/:id<i64>") 71)
+                              (wr/make-routespec "GET" "/x/y/:z<i64>" 10)
+                              (wr/make-routespec "GET" "/x/:p/w" 11)
+                              (wr/make-routespec "GET" "/x/*rest" 12)))
+                 ((res/Err _) nil)
+                 ((res/Ok router)
+                  (and (match (wr/router-match router "GET" (cat pfx "/42"))
+                         ((wr/RouteHit rm) (and (fx= (wr/routematch-id rm) 71)
+                                                (equal (cdr (at (wr/routematch-params rm) 0)) "42")))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/99")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 10))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/w")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 11))
+                         (_ nil))
+                       (match (wr/router-match router "GET" "/x/y/other")
+                         ((wr/RouteHit rm) (fx= (wr/routematch-id rm) 12))
+                         (_ nil))))))
+         (rng-ok (and (match (hc/range-resolve (hc/RangeFrom -5) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo -5 10) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo 10 5) 100) ((hc/RangeNone) t) (_ nil))
+                      (match (hc/range-resolve (hc/RangeFromTo 5 10) 100) ((hc/RangeOk s e) (and (fx= s 5) (fx= e 10))) (_ nil)))))
+    (and (chk "router-2500-seg-o1-stack-and-backtrack" r-ok)
+         (chk "http-cond-range-resolve-neg-and-rev-rejected" rng-ok))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
@@ -642,6 +677,7 @@
            (test-huffman)
            (test-acr-codec-wasm-stack)
            (test-router)
+           (test-router-o1-stack-and-range-bounds)
            (test-html-xss)
            (test-html-fast-escape-urls)
            (test-html-dx-embed-stack)

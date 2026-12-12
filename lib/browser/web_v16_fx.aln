@@ -694,7 +694,8 @@
              (x0 (imax 0 lx0)) (y0 (imax 0 ly0))
              (x1 (imin dev-w (fx+ lx0 (filterlayerv16-lw ly))))
              (y1 (imin dev-h (fx+ ly0 (filterlayerv16-lh ly)))))
-        (if (or (fx>= x0 x1) (fx>= y0 y1) (fx< (u8-vec-len fb) (fxshl (fx* dev-w dev-h) 2)))
+        (if (or (fx<= dev-w 0) (fx<= dev-h 0) (fx> dev-w 16384) (fx> dev-h 16384)
+                (fx>= x0 x1) (fx>= y0 y1) (fx< (u8-vec-len fb) (fxshl (fx* dev-w dev-h) 2)))
           fb
           (fl-blit-fb-go! fb dev-w (filterlayerv16-rgba ly) (filterlayerv16-lw ly) lx0 ly0 y0 y1 x0 x0 x1)))))
 
@@ -725,7 +726,9 @@
            (x0 (imax 0 (aabbv16-x0 ab))) (y0 (imax 0 (aabbv16-y0 ab)))
            (x1 (imin dev-w (aabbv16-x1 ab))) (y1 (imin dev-h (aabbv16-y1 ab)))
            (sa (fxand rgba-col 255)))
-      (if (or (not (presentedboxv16-admitted box)) (fx<= sa 0) (fx>= x0 x1) (fx>= y0 y1)
+      (if (or (not (presentedboxv16-admitted box)) (fx<= sa 0)
+              (fx<= dev-w 0) (fx<= dev-h 0) (fx> dev-w 16384) (fx> dev-h 16384)
+              (fx>= x0 x1) (fx>= y0 y1)
               (fx< (u8-vec-len fb) (fxshl (fx* dev-w dev-h) 2)))
         fb
         (paint-xform-go! fb dev-w dpr-q4 box y0 y1 x0 x0 x1

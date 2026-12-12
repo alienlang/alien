@@ -15,11 +15,17 @@
   (def etag-strong ((body str)) -> str
     (cat "\"" (sub (crypto/sha256-hex body) 0 32) "\""))
 
+  ;; Single lowercase hex digit for nibble 0..15 (exact on generic int under --strict-types).
+  (def- hex-nib ((d int)) -> str
+    (cond ((= d 0) "0") ((= d 1) "1") ((= d 2) "2") ((= d 3) "3")
+          ((= d 4) "4") ((= d 5) "5") ((= d 6) "6") ((= d 7) "7")
+          ((= d 8) "8") ((= d 9) "9") ((= d 10) "a") ((= d 11) "b")
+          ((= d 12) "c") ((= d 13) "d") ((= d 14) "e") (t "f")))
+
   ;; Format the unsigned hash with exact arithmetic even above the fixnum range.
   (def- hex16 ((n int) (left i64) (acc str)) -> str
     (if (fx= left 0) acc
-      (let ((i (mod n 16)))
-        (hex16 (/ n 16) (fx- left 1) (cat (sub "0123456789abcdef" i (fx+ i 1)) acc)))))
+      (hex16 (/ n 16) (fx- left 1) (cat (hex-nib (mod n 16)) acc))))
 
   ;; Fast weak validator for content no adversary controls; never use as a write pin.
   (def etag-weak-fast ((body str)) -> str
