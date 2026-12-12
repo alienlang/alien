@@ -149,11 +149,41 @@
       (if ok (trials (fx+ i 1) (fxand (fx+ (fx* 1664525 seed) 1013904223) 4294967295) lim tight model)
         (cat "SYSID_EDGE_FAIL trial=" (str i) " case=" (str k) " seed=" (str seed))))))
 
+;; Fills a tall matrix (rows >= 65536) for testing 28-bit row packing in sysid-svd-lean.
+(def- fill-tall-svd ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-tall-svd (f64-vec-set v i (f64 (fx+ 1 (fxmod i 11)))) (fx+ i 1) n)))
+
+;; Fills a 10x6 matrix with column 1 at 1e-200 scale to verify dynamic-range fallback in sysid-svd-lean.
+(def- fill-dyn-svd ((v !f64-vec) (row i64)) -> f64-vec
+  (if (fx>= row 10) v
+    (let* ((base (fx* row 6))
+           ((v1 !f64-vec) (f64-vec-set v base (f64 (fx+ row 1))))
+           ((v2 !f64-vec) (f64-vec-set v1 (fx+ base 1) (f64* 1.0e-200 (f64 (fx+ (fxmod row 3) 1)))))
+           ((v3 !f64-vec) (f64-vec-set v2 (fx+ base 2) (f64 (fx+ (fxmod row 5) 1))))
+           ((v4 !f64-vec) (f64-vec-set v3 (fx+ base 3) (f64 (fx+ (fxmod row 7) 1))))
+           ((v5 !f64-vec) (f64-vec-set v4 (fx+ base 4) (f64 (fx+ (fxmod (fx* row 3) 7) 1)))))
+      (fill-dyn-svd (f64-vec-set v5 (fx+ base 5) (f64 (fx+ (fxmod (fx* row 5) 11) 1))) (fx+ row 1)))))
+
+;; Verifies sysid-svd-lean handles rows >= 65536 without dims carry OOB and preserves 1e-200 singular values.
+(def- svd-lean-regress? () -> bool
+  (let* ((tall (fill-tall-svd (f64-vec-make 140000 0.0) 0 140000))
+         (dyn (fill-dyn-svd (f64-vec-make 60 0.0) 0))
+         (ok-tall (match (d/sysid-svd-lean tall 70000 2 4194304)
+                    ((r/Ok sv) (f64> (f64-vec-ref (at sv 1) 0) 2000.0))
+                    ((r/Err _) nil)))
+         (ok-dyn (match (d/sysid-svd-lean dyn 10 6 4194304)
+                   ((r/Ok sv) (f64> (f64-vec-ref (at sv 1) 5) 1.0e-200))
+                   ((r/Err _) nil))))
+    (and ok-tall ok-dyn)))
+
 ;; A successful transcript proves all hostile calls returned without a runtime raise.
 (def main () -> str
-  (let ((lim (d/sysid-default-limits)))
-    (match (d/sysid-limits 3 1 8 8)
-      ((r/Err e) e)
-      ((r/Ok tight)
-       (match (l/sysid-lti 1 1 1 (fv 0.5) (fv 1.0) (fv 1.0) (fv 0.0) lim)
-         ((r/Err e) e) ((r/Ok model) (trials 0 4711 lim tight model)))))))
+  (if (not (svd-lean-regress?))
+    "SYSID_EDGE_FAIL svd-lean-regress"
+    (let ((lim (d/sysid-default-limits)))
+      (match (d/sysid-limits 3 1 8 8)
+        ((r/Err e) e)
+        ((r/Ok tight)
+         (match (l/sysid-lti 1 1 1 (fv 0.5) (fv 1.0) (fv 1.0) (fv 0.0) lim)
+           ((r/Err e) e) ((r/Ok model) (trials 0 4711 lim tight model))))))))
