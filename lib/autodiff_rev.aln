@@ -6,7 +6,13 @@
           ad-tape-exp ad-tape-log ad-tape-sqrt ad-tape-sin ad-tape-cos ad-tape-tan ad-tape-tanh
           ad-tape-sigmoid ad-tape-softplus ad-tape-atan ad-tape-atan2 ad-tape-abs ad-tape-min
           ad-tape-max ad-tape-hypot ad-tape-sum ad-tape-dot ad-tape-linear ad-tape-backward
-          ad-rev-eval ad-rev-grad ad-rev-vjp ad-rev-jacobian ad-hvp)
+          ad-rev-eval ad-rev-grad ad-rev-vjp ad-rev-jacobian ad-hvp
+          ad-tbuf-new-meta ad-tbuf-new-buf ad-tbuf-seed-meta ad-tbuf-seed-buf
+          ad-tbuf-meta-put ad-tbuf-val-const ad-tbuf-val-add ad-tbuf-val-sub ad-tbuf-val-mul
+          ad-tbuf-val-sq ad-tbuf-val-scale ad-tbuf-val-scale-sq ad-tbuf-val-rsub-const ad-tbuf-val-rsub-sq
+          ad-tbuf-val-div ad-tbuf-val-neg ad-tbuf-val-sin ad-tbuf-val-cos ad-tbuf-val-exp
+          ad-tbuf-val-log ad-tbuf-val-sqrt ad-tbuf-seed-adj ad-tbuf-sweep ad-tbuf-sweep-seeded
+          ad-tbuf-adj ad-tbuf-ok? ad-tbuf-value)
   (import result :as res)
   (import autodiff_rules :as r)
   (import autodiff :as fwd)
@@ -799,4 +805,262 @@
 
   ;; Reuses hyper-dual mixed differentiation for an exact H*v without allocating the Hessian.
   (def ad-hvp ((f fwd/HyperFn) (x f64-vec) (v f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
-    (fwd/ad-hvp f x v limits)))
+    (fwd/ad-hvp f x v limits))
+
+  ;; === Flat Preallocated Reusable Branchless SoA Wengert Tape (zero per-op allocation) ===
+  ;; Uniform 2-operand branchless layout:
+  ;;   meta (!i64-vec, len = cap): meta[id] = a | (b << 25), where unused operands point to sink slot cap.
+  ;;   buf  (!f64-vec, len = 4*cap + 2):
+  ;;     [0..cap)=v, [cap..2*cap)=dx, [2*cap..3*cap)=dy, [3*cap..4*cap)=adj, [4*cap]=sink_adj, [4*cap+1]=err.
+
+  ;; Allocates the reusable integer metadata array of a flat SoA Wengert tape bounded by limits.
+  (def ad-tbuf-new-meta ((cap i64) (limits r/AdLimits)) -> !i64-vec
+    (let* ((lim (if (r/ad-limits-valid? limits) (r/adlimits-max-nodes limits) 0))
+           (c (cond ((fx<= lim 0) 0) ((fx<= cap 0) 0) ((fx> cap lim) lim) (t cap))))
+      (i64-vec-make c 0)))
+
+  ;; Allocates the reusable float SoA buffer (v, dx, dy, adj, sink, err) bounded by limits.
+  (def ad-tbuf-new-buf ((cap i64) (limits r/AdLimits)) -> !f64-vec
+    (let* ((lim (if (r/ad-limits-valid? limits) (r/adlimits-max-nodes limits) 0))
+           (c (cond ((fx<= lim 0) 0) ((fx<= cap 0) 0) ((fx> cap lim) lim) (t cap))))
+      (f64-vec-make (fx+ (fx* 4 c) 2) 0.0)))
+
+  ;; Marks input slots [i..n) as sink leaves in meta.
+  (def- tbuf-seed-meta-loop ((meta !i64-vec) (i i64) (n i64) (sink i64)) -> !i64-vec
+    (if (fx>= i n) meta (tbuf-seed-meta-loop (i64-vec-set meta i sink) (fx+ i 1) n sink)))
+
+  ;; Resets input metadata slots [0..n) for a new pass.
+  (def ad-tbuf-seed-meta ((meta !i64-vec) (n i64) (cap i64)) -> !i64-vec
+    (tbuf-seed-meta-loop meta 0 n (fxor cap (fxshl cap 25))))
+
+  ;; Copies x[0..n) into buf[0..n), clears input adjoints [aoff..aoff+n), and flags nonfinite inputs.
+  (def- tbuf-seed-buf-loop ((buf !f64-vec) (x &f64-vec) (i i64) (n i64) (aoff i64) (eidx i64)) -> !f64-vec
+    (if (fx>= i n) buf
+      (let ((v (f64-vec-ref x i)))
+        (if (fin-p v)
+          (let* (((b1 !f64-vec) (f64-vec-set buf i v))
+                 ((b2 !f64-vec) (f64-vec-set b1 (fx+ aoff i) 0.0)))
+            (tbuf-seed-buf-loop b2 x (fx+ i 1) n aoff eidx))
+          (f64-vec-set buf eidx 1.0)))))
+
+  ;; Resets float SoA buffer for a new input vector x without reallocating.
+  (def ad-tbuf-seed-buf ((buf !f64-vec) (x &f64-vec) (cap i64)) -> !f64-vec
+    (let* ((n (f64-vec-len x)) (aoff (fx* 3 cap)) (eidx (fx+ (fx* 4 cap) 1)))
+      (if (and (fx> n 0) (fx<= n cap))
+        (tbuf-seed-buf-loop (f64-vec-set (f64-vec-set buf (fx* 4 cap) 0.0) eidx 0.0) x 0 n aoff eidx)
+        (f64-vec-set buf eidx 1.0))))
+
+  ;; Zeroes adjoint lanes [i..end) after an aborted nonfinite sweep.
+  (def- tbuf-clear-adj ((buf !f64-vec) (i i64) (end i64) (aoff i64)) -> !f64-vec
+    (if (fx>= i end) buf (tbuf-clear-adj (f64-vec-set buf (fx+ aoff i) 0.0) (fx+ i 1) end aoff)))
+
+  ;; Records packed operand indices (a | (b << 25)) at slot n in meta (pass cap for unused operand).
+  (defmacro ad-tbuf-meta-put (meta n a b)
+    `(i64-vec-set ,meta ,n (fxor ,a (fxshl ,b 25))))
+
+  ;; Records a constant leaf primal v at slot n of buf (zero partials).
+  (defmacro ad-tbuf-val-const (buf n cap v)
+    `(let ((_v ,v))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) 0.0)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) 0.0))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records addition primal v = buf[a] + buf[b] and partials (1.0, 1.0).
+  (defmacro ad-tbuf-val-add (buf n cap a b)
+    `(let ((_v (f64+ (f64-vec-ref ,buf ,a) (f64-vec-ref ,buf ,b))))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) 1.0)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) 1.0))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records subtraction primal v = buf[a] - buf[b] and partials (1.0, -1.0).
+  (defmacro ad-tbuf-val-sub (buf n cap a b)
+    `(let ((_v (f64- (f64-vec-ref ,buf ,a) (f64-vec-ref ,buf ,b))))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) 1.0)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) -1.0))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records multiplication primal and partials (v, vb, va).
+  (defmacro ad-tbuf-val-mul (buf n cap a b)
+    `(let* ((_a ,a) (_b ,b) (_va (f64-vec-ref ,buf _a))
+            (_vb (if (fx= _a _b) _va (f64-vec-ref ,buf _b)))
+            (_v (f64* _va _vb)))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) _vb)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) _va))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records unary square v = a^2 with partial dx = 2*a (unary: ri == cap so dy is never read).
+  (defmacro ad-tbuf-val-sq (buf n cap a)
+    `(let* ((_va (f64-vec-ref ,buf ,a)) (_v (f64* _va _va)))
+       (if (f64= (f64- _v _v) 0.0)
+         (f64-vec-set (f64-vec-set ,buf ,n _v) (fx+ ,cap ,n) (f64+ _va _va))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records unary scalar scaling v = s * a with partial dx = s.
+  (defmacro ad-tbuf-val-scale (buf n cap s a)
+    `(let* ((_s ,s) (_v (f64* _s (f64-vec-ref ,buf ,a))))
+       (if (f64= (f64- _v _v) 0.0)
+         (f64-vec-set (f64-vec-set ,buf ,n _v) (fx+ ,cap ,n) _s)
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records unary scaled square v = s * a^2 with partial dx = 2*s*a.
+  (defmacro ad-tbuf-val-scale-sq (buf n cap s a)
+    `(let* ((_s ,s) (_va (f64-vec-ref ,buf ,a)) (_v (f64* _s (f64* _va _va))))
+       (if (f64= (f64- _v _v) 0.0)
+         (f64-vec-set (f64-vec-set ,buf ,n _v) (fx+ ,cap ,n) (f64* (f64+ _s _s) _va))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records unary (c - a)^2 with partial dx = -2*(c - a).
+  (defmacro ad-tbuf-val-rsub-sq (buf n cap c a)
+    `(let* ((_d (f64- ,c (f64-vec-ref ,buf ,a))) (_v (f64* _d _d)))
+       (if (f64= (f64- _v _v) 0.0)
+         (f64-vec-set (f64-vec-set ,buf ,n _v) (fx+ ,cap ,n) (f64- 0.0 (f64+ _d _d)))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Sets weight w into the adjoint lane of node id (for seeding fresh output summands).
+  (defmacro ad-tbuf-seed-adj (buf cap id w)
+    `(f64-vec-set ,buf (fx+ (fx* 3 ,cap) ,id) ,w))
+
+  ;; Records division primal and partials with zero-denominator guard.
+  (defmacro ad-tbuf-val-div (buf n cap a b)
+    `(let* ((_va (f64-vec-ref ,buf ,a)) (_vb (f64-vec-ref ,buf ,b)))
+       (if (f64= _vb 0.0) (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0)
+         (let ((_q (f64/ _va _vb)))
+           (if (f64= (f64- _q _q) 0.0)
+             (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _q))
+                    ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) (f64/ 1.0 _vb))))
+               (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) (f64/ (f64- 0.0 _q) _vb)))
+             (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))))
+
+  ;; Records negation primal and partial (-1.0, 0.0).
+  (defmacro ad-tbuf-val-neg (buf n cap a)
+    `(let ((_v (f64- 0.0 (f64-vec-ref ,buf ,a))))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) -1.0)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) 0.0))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; Records sine primal and cosine partial inline using <=0.51 ULP minimax polynomial (zero boxing).
+  (defmacro ad-tbuf-val-sin (buf n cap a)
+    `(let* ((_x (f64-vec-ref ,buf ,a))
+            (_ax (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
+       (cond
+         ((f64< _ax 7.450580596923828e-9)
+          (f64-vec-set (f64-vec-set ,buf ,n _x) (fx+ ,cap ,n) 1.0))
+         ((not (f64> _ax 0.7853981633974483))
+          (let* ((_z (f64* _x _x)) (_v (f64* _z _x)) (_z2 (f64* _z _z))
+                 (_p (f64+ (f64+ 0.008333333333333331 (f64* _z -0.00019841269841265063))
+                       (f64* _z2 (f64+ (f64+ 2.755731921933705e-06 (f64* _z -2.505210623165715e-08))
+                                   (f64* _z2 (f64+ 1.6058531486513813e-10 (f64* _z -7.586688955864934e-13)))))))
+                 (_s (f64+ _x (f64+ (f64* _v -0.16666666666666666) (f64* (f64* _v _z) _p))))
+                 (_q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 _z))
+                       (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 _z))
+                               (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 _z)) _z2))
+                         _z2)))
+                 (_hz (f64* 0.5 _z)) (_w (f64- 1.0 _hz))
+                 (_c (f64+ _w (f64+ (f64- (f64- 1.0 _w) _hz) (f64* _q _z2)))))
+            (f64-vec-set (f64-vec-set ,buf ,n _s) (fx+ ,cap ,n) _c)))
+         (t (let ((_s (math/sin _x)) (_c (math/cos _x)))
+              (if (f64= (f64- _s _s) 0.0)
+                (f64-vec-set (f64-vec-set ,buf ,n _s) (fx+ ,cap ,n) _c)
+                (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0)))))))
+
+  ;; Records cosine primal and -sin partial at slot n of buf.
+  (def ad-tbuf-val-cos ((buf !f64-vec) (n i64) (cap i64) (a i64)) -> !f64-vec
+    (bind ((s f64) (c f64)) (sincos-u (f64-vec-ref buf a))
+      (if (fin-p c) (f64-vec-set (f64-vec-set (f64-vec-set buf n c) (fx+ cap n) (f64- 0.0 s)) (fx+ (fx* 2 cap) n) 0.0)
+        (f64-vec-set buf (fx+ (fx* 4 cap) 1) 1.0))))
+
+  ;; Records exponential primal and partial at slot n of buf.
+  (def ad-tbuf-val-exp ((buf !f64-vec) (n i64) (cap i64) (a i64)) -> !f64-vec
+    (let ((v (math/exp (f64-vec-ref buf a))))
+      (if (fin-p v) (f64-vec-set (f64-vec-set (f64-vec-set buf n v) (fx+ cap n) v) (fx+ (fx* 2 cap) n) 0.0)
+        (f64-vec-set buf (fx+ (fx* 4 cap) 1) 1.0))))
+
+  ;; Records logarithm primal and 1/x partial at slot n of buf.
+  (def ad-tbuf-val-log ((buf !f64-vec) (n i64) (cap i64) (a i64)) -> !f64-vec
+    (let ((x (f64-vec-ref buf a)))
+      (if (f64> x 0.0) (f64-vec-set (f64-vec-set (f64-vec-set buf n (math/log x)) (fx+ cap n) (f64/ 1.0 x)) (fx+ (fx* 2 cap) n) 0.0)
+        (f64-vec-set buf (fx+ (fx* 4 cap) 1) 1.0))))
+
+  ;; Records square root primal and 0.5/sqrt(x) partial at slot n of buf.
+  (def ad-tbuf-val-sqrt ((buf !f64-vec) (n i64) (cap i64) (a i64)) -> !f64-vec
+    (let ((x (f64-vec-ref buf a)))
+      (cond
+        ((f64< x 0.0) (f64-vec-set buf (fx+ (fx* 4 cap) 1) 1.0))
+        ((f64= x 0.0) (f64-vec-set (f64-vec-set (f64-vec-set buf n 0.0) (fx+ cap n) 0.0) (fx+ (fx* 2 cap) n) 0.0))
+        (t (let ((v (f64sqrt x)))
+             (f64-vec-set (f64-vec-set (f64-vec-set buf n v) (fx+ cap n) (f64/ 0.5 v)) (fx+ (fx* 2 cap) n) 0.0))))))
+
+  ;; Reads primal value at id from buf.
+  (def ad-tbuf-value ((buf &f64-vec) (id i64)) -> f64 (f64-vec-ref buf id))
+
+  ;; Reads swept adjoint of node id from buf after ad-tbuf-sweep.
+  (def ad-tbuf-adj ((buf &f64-vec) (cap i64) (id i64)) -> f64 (f64-vec-ref buf (fx+ (fx* 3 cap) id)))
+
+  ;; True when buf has no recorded fault or nonfinite adjoint.
+  (def ad-tbuf-ok? ((buf &f64-vec) (cap i64)) -> bool (f64= (f64-vec-ref buf (fx+ (fx* 4 cap) 1)) 0.0))
+
+  ;; Records unary c - a with partial (-1.0, 0.0).
+  (defmacro ad-tbuf-val-rsub-const (buf n cap c a)
+    `(let ((_v (f64- ,c (f64-vec-ref ,buf ,a))))
+       (if (f64= (f64- _v _v) 0.0)
+         (let* (((_b1 !f64-vec) (f64-vec-set ,buf ,n _v))
+                ((_b2 !f64-vec) (f64-vec-set _b1 (fx+ ,cap ,n) -1.0)))
+           (f64-vec-set _b2 (fx+ (fx* 2 ,cap) ,n) 0.0))
+         (f64-vec-set ,buf (fx+ (fx* 4 ,cap) 1) 1.0))))
+
+  ;; 6-GPR reverse sweep over [i, inputs) avoiding sink store-to-load stalls when b == cap (unary ops).
+  (def- tbuf-sweep-loop ((buf !f64-vec) (meta &i64-vec) (i i64) (cap i64) (inputs i64) (aoff i64)) -> !f64-vec
+    (if (fx< i inputs) buf
+      (let* ((ai (fx+ aoff i)) (d (f64-vec-ref buf ai))
+             ((b0 !f64-vec) (f64-vec-set buf ai 0.0)))
+        (if (not (fin-p d)) (f64-vec-set b0 (fx+ (fx* 4 cap) 1) 1.0)
+          (let* ((m (i64-vec-ref meta i))
+                 (li (fxand m 33554431)) (ri (fxshr m 25))
+                 (wx (f64-vec-ref b0 (fx+ cap i)))
+                 ((b1 !f64-vec) (if (fx< li cap)
+                                  (let ((l (fx+ aoff li)))
+                                    (f64-vec-set b0 l (f64+ (f64-vec-ref b0 l) (f64* wx d))))
+                                  b0)))
+            (if (fx< ri cap)
+              (let* ((rr (fx+ aoff ri)) (wy (f64-vec-ref b1 (fx+ (fx* 2 cap) i))))
+                (tbuf-sweep-loop (f64-vec-set b1 rr (f64+ (f64-vec-ref b1 rr) (f64* wy d)))
+                  meta (fx- i 1) cap inputs aoff))
+              (tbuf-sweep-loop b1 meta (fx- i 1) cap inputs aoff)))))))
+
+  ;; Verifies finiteness of all swept input adjoints [0..inputs).
+  (def- tbuf-check-inputs ((buf &f64-vec) (i i64) (inputs i64) (aoff i64)) -> bool
+    (if (fx>= i inputs) t
+      (let ((d (f64-vec-ref buf (fx+ aoff i))))
+        (if (fin-p d) (tbuf-check-inputs buf (fx+ i 1) inputs aoff) nil))))
+
+  ;; Sweeps an already-seeded flat SoA tape from top-id down to inputs (for sums/VJPs seeded via ad-tbuf-seed-adj).
+  (def ad-tbuf-sweep-seeded ((buf !f64-vec) (meta &i64-vec) (top-id i64) (cap i64) (inputs i64)) -> !f64-vec
+    (let ((aoff (fx* 3 cap)) (eidx (fx+ (fx* 4 cap) 1)))
+      (cond
+        ((not (f64= (f64-vec-ref buf eidx) 0.0)) (tbuf-clear-adj buf 0 (fx+ top-id 1) aoff))
+        ((not (and (fx>= top-id 0) (fx< top-id cap) (fx> inputs 0) (fx<= inputs cap)))
+         (f64-vec-set buf eidx 1.0))
+        (t
+         (let (((b1 !f64-vec) (tbuf-sweep-loop buf meta top-id cap inputs aoff)))
+           (if (or (not (f64= (f64-vec-ref b1 eidx) 0.0)) (not (tbuf-check-inputs b1 0 inputs aoff)))
+             (f64-vec-set (tbuf-clear-adj b1 0 (fx+ top-id 1) aoff) eidx 1.0)
+             b1))))))
+
+  ;; Sweeps the flat SoA tape from a single scalar output out-id (seeding adj[out-id] = 1.0).
+  (def ad-tbuf-sweep ((buf !f64-vec) (meta &i64-vec) (out-id i64) (cap i64) (inputs i64)) -> !f64-vec
+    (let ((aoff (fx* 3 cap)) (eidx (fx+ (fx* 4 cap) 1)))
+      (cond
+        ((not (f64= (f64-vec-ref buf eidx) 0.0)) (tbuf-clear-adj buf 0 (fx+ out-id 1) aoff))
+        ((not (and (fx>= out-id 0) (fx< out-id cap) (fx> inputs 0) (fx<= inputs cap)))
+         (f64-vec-set buf eidx 1.0))
+        (t (ad-tbuf-sweep-seeded (f64-vec-set buf (fx+ aoff out-id) 1.0) meta out-id cap inputs))))))
