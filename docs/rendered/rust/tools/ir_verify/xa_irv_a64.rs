@@ -3209,8 +3209,8 @@ fn xav_a64_step_sa(ins: Vec<Val>, st: Vec<Val>, wmask: i64, csa: i64, xstr_b: bo
             };
             ((if al_truthy(&(l_sa)) { (sa0 | w30) } else { sa0 }) | al_wrap(((if al_truthy(&(l_hi)) { (hi0 | w30) } else { hi0 }) << 30)))
         } else if (al_eq(op, sym("and-bm")) &&
-            (xav_i4(ins) <= 7) &&
-            (al_wrap((xav_i4(ins) + (al_wrap((64 - xav_i3(ins))) & 63))) < 12)) {
+            (xav_i4(ins) <= 15) &&
+            ((al_wrap((xav_i4(ins) + (al_wrap((64 - xav_i3(ins))) & 63))) < 16) || (xav_i3(ins) == 61))) {
             (sa0 | al_wrap((hi0 << 30)))
         } else {
             let rm = xav_a64_gpr_val_read_mask(ins);

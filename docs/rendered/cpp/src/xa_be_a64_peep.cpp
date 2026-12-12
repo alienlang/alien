@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5540,6 +5540,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// End of a cold sub-run in `ov` starting at `j` with owner `o`, splitting at any `(lbl _)` after `ret`/`brk`/`b`.
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_cold_run_end(auto v, auto ov, auto k, auto lim, auto o) {
+  if ((k >= lim) || (!(al_equal(al_at(ov, k), o)))) {
+    return k;
+  } else if (al_eq(al_head(al_at(v, k)), al_sym("lbl")) &&
+    al_truthy(al_member(al_head(al_at(v, al_fx_sub(k, int64_t{1}))), sexp(al_sym("ret"), al_sym("brk"), al_sym("b"), al_sym("b-far"))))) {
+    return k;
+  } else {
+    return xa_be_a64_ev_cold_run_end(v, ov, al_fx_add(k, int64_t{1}), lim, o);
+  }
+}
+
 /// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 /// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 /// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
@@ -5559,7 +5572,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons(o, acc)
       );
     } else {
-      const auto e = xa_be_a64_ev_same_run(ov, j, n, o);
+      const auto e = xa_be_a64_ev_cold_run_end(v, ov, al_fx_add(j, int64_t{1}), n, o);
       const auto l0 = al_at(v, j);
       const auto lbl = al_if(al_eq(al_head(l0), al_sym("lbl")), [&]() { return al_nth(int64_t{1}, l0); }, [&]() { return nullptr; });
       const auto hos = al_if(al_is_null(lbl), [&]() { return nullptr; }, [&]() { return al_get(bmap, lbl); });
@@ -7290,25 +7303,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 al_is_null(xa_be_a64_ev_copy_src(nx)),
                 [&]() -> AlVal {
                   return al_and(
-                    (!al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx))))),
+                    (!(al_equal(al_str(xa_air_v_dst_type(al_head(ds))), "b1"))),
                     [&]() -> AlVal {
-                      return al_or(
-                        ((!(al_equal(rn, ""))) && al_equal(rn, rloc)),
+                      return al_and(
+                        (!al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx))))),
                         [&]() -> AlVal {
                           return al_or(
-                            ((!(al_equal(rn, ""))) &&
-                              (xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rn) > al_if(al_equal(rloc, ""), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rloc); }))),
+                            ((!(al_equal(rn, ""))) && al_equal(rn, rloc)),
                             [&]() -> AlVal {
-                              return [&]() -> AlVal {
-                                const auto jw = xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), "");
-                                return ((!(al_equal(rloc, ""))) &&
-                                  (xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rloc) < int64_t{0}) &&
-                                  (jw >= int64_t{0}) &&
-                                  (jw == al_fx_sub(al_nth(int64_t{2}, h), int64_t{1})) &&
-                                  (!(al_truthy(al_member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), sexp("x16", "x17"))))) &&
-                                  (!(al_truthy(xa_be_a64_ev_has_call_p(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h))))) &&
-                                  (!(al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(xa_be_a64_ev_air_ins(afn, al_at_c<0>(o), al_at_c<1>(o)))))))));
-                              }();
+                              return al_or(
+                                ((!(al_equal(rn, ""))) &&
+                                  (xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rn) > al_if(al_equal(rloc, ""), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rloc); }))),
+                                [&]() -> AlVal {
+                                  return [&]() -> AlVal {
+                                    const auto jw = xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), "");
+                                    return ((!(al_equal(rloc, ""))) &&
+                                      (xa_be_a64_ev_last_def(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h), rloc) < int64_t{0}) &&
+                                      (jw >= int64_t{0}) &&
+                                      (jw == al_fx_sub(al_nth(int64_t{2}, h), int64_t{1})) &&
+                                      (!(al_truthy(al_member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), sexp("x16", "x17"))))) &&
+                                      (!(al_truthy(xa_be_a64_ev_has_call_p(v, al_nth(int64_t{1}, h), al_nth(int64_t{2}, h))))) &&
+                                      (!(al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(xa_be_a64_ev_air_ins(afn, al_at_c<0>(o), al_at_c<1>(o)))))))));
+                                  }();
+                                }
+                              );
                             }
                           );
                         }

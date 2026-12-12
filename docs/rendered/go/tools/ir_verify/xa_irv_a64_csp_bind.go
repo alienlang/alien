@@ -1407,7 +1407,7 @@ func xavA64CspEdgeMovSync(st []any, v []any, cfg []any, p int64) []any {
 }
 
 // Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 // local
 func xavA64CspRefineTag0(st []any, r int64, gcs map[any]any) []any {
 	if ((r < 0) || (r >= 31)) {
@@ -1418,7 +1418,7 @@ func xavA64CspRefineTag0(st []any, r int64, gcs map[any]any) []any {
 			return st
 		} else if pairp(xavA64CspTnames(cur)) {
 			nw := alCons(alSym("f0"), alTail(cur))
-			return xavA64CspStMapRegs(
+			s1 := xavA64CspStMapRegs(
 				st,
 				0,
 				func(x any) any {
@@ -1429,6 +1429,15 @@ func xavA64CspRefineTag0(st []any, r int64, gcs map[any]any) []any {
 					}
 				},
 			)
+			sm := alAt(s1, 64)
+			sm1 := alMapFold(func(m map[any]any, k int64, v any) map[any]any {
+				if alEqual(v, cur) {
+					return alNarrow[map[any]any](alPut(m, k, nw))
+				} else {
+					return m
+				}
+			}, sm, sm)
+			return alNarrow[[]any](alPut(s1, 64, sm1))
 		} else if alTruthy(xavA64CspTag0P(cur, gcs)) {
 			return st
 		} else {
@@ -5496,7 +5505,7 @@ func xavA64SaCallEffect(sv any, rtPm int64, p0 int64, p1 int64, fp0 int64, fp1 i
 	} else {
 		afp := xavA64FpCallerUnion(fp0, fp1, fph)
 		trRaw := func() any { if (alLen(sv) >= 8) { return alAt(sv, 7) }; return 8589934591 }()
-		tcrd := (trRaw & 8589934591)
+		tcrd := ((trRaw & 8589934591) | alWrap(alShl((alShr(trRaw, 51) & 255), 51)))
 		tsink := xavA64SaTsinkMask(trRaw)
 		atc, ptcr := xavA64SaTcArgFor(tc, tcrd, 0, 0, tcProbe)
 		atcSt, _ := func() any { if (tsink == tcrd) { return alValues(atc, ptcr) }; return xavA64SaTcArgFor(tc, tsink, 0, 0, tcProbe) }()
@@ -5674,12 +5683,13 @@ func xavA64SpoffJoin(a any, b any) any {
 	}
 }
 
-// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 func xavA64SaTsinkMask(tr int64) int64 {
 	lo := func() any { if (!((tr & 2199023255552) == 0)) { return (alShr(tr, 33) & 255) }; return (tr & 255) }()
 	hi := func() any { if (!((tr & 1125899906842624) == 0)) { return alWrap(alShl((alShr(tr, 42) & 255), 8)) }; return (tr & 65280) }()
-	return (lo | (hi | (tr & 8589869056)))
+	hn := alWrap(alShl((alShr(tr, 51) & 255), 51))
+	return (lo | (hi | (hn | (tr & 8589869056))))
 }
 
 // Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when

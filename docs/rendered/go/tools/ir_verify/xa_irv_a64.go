@@ -3088,8 +3088,8 @@ func xavA64StepSa(ins []any, st []any, wmask int64, csa int64, xstrB bool) int64
 			)
 			return (func() any { if alTruthy(lSa) { return (sa0 | w30) }; return sa0 }() | alWrap(alShl(func() any { if alTruthy(lHi) { return (hi0 | w30) }; return hi0 }(), 30)))
 		} else if (alEq(op, alSym("and-bm")) &&
-			(xavI4(ins) <= 7) &&
-			(alWrap((xavI4(ins) + (alWrap((64 - xavI3(ins))) & 63))) < 12)) {
+			(xavI4(ins) <= 15) &&
+			((alWrap((xavI4(ins) + (alWrap((64 - xavI3(ins))) & 63))) < 16) || (xavI3(ins) == 61))) {
 			return (sa0 | alWrap(alShl(hi0, 30)))
 		} else {
 			rm := xavA64GprValReadMask(ins)

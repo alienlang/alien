@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4907,30 +4907,30 @@ function xavA64ScanXstrFn(insts, idx, entries, bvecs, dmap, xlens) {
   }
 }
 
-/** True when MIR instruction list `insts` contains both `(adr-lbl-add _ "xstr_*" 2)` and a potential offset/payload access. */
+/** True when MIR instruction list `insts` contains any `(adr-lbl-add _ "xstr_*" 2)`. */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} fl @returns {boolean} */
 function xavA64InstsHasXstrP(insts, fl) {
-  if ((fl === 3n)) {
+  if ((!(fl === 0n))) {
     return true;
   } else if ((insts === null)) {
     return null;
   } else {
     const ins = head(insts);
     const op = (pairp(ins) ? head(ins) : null);
-    const f1 = ((al_eq(op, sym("adr-lbl-add")) &&
-      al_equal(xavI3(ins), 2n) &&
-      stringp(xavI2(ins)) &&
-      al_truthy(xavAmirUserNsP(xavI2(ins), "xstr_"))) ? (fl | 1n) : (((al_eq(op, sym("add-i")) && al_truthy(fixnump(xavI3(ins))) && (xavI3(ins) >= 14n)) ||
-      al_eq(op, sym("add-i12")) ||
-      ((al_eq(op, sym("ldur-d")) || al_eq(op, sym("ldr-d"))) &&
-        al_truthy(fixnump(xavI3(ins))) &&
-        (xavI3(ins) >= 14n))) ? (fl | 2n) : fl));
+    const f1 = (
+      (al_eq(op, sym("adr-lbl-add")) &&
+        al_equal(xavI3(ins), 2n) &&
+        stringp(xavI2(ins)) &&
+        al_truthy(xavAmirUserNsP(xavI2(ins), "xstr_")))
+        ? 1n
+        : fl
+    );
     return xavA64InstsHasXstrP(tail(insts), f1);
   }
 }
 
-/** Walk `mir-fns` for `ro-set` functions, populating `xstr_* -> byte_len` from `-v2` `imap` + `lmod` `(data ...)`. */
+/** Walk `mir-fns`, populating `xstr_* -> byte_len` from `-v2` `imap` + `lmod` `(data ...)`. */
 // local
 /** @param {readonly unknown[]} fents @param {XaiStrSet} roSet @param {XaiStrIntMap} dmap @param {ReadonlyMap<unknown, unknown>} fmap @param {XaiStrIntMap} xlens @returns {XaiStrIntMap} */
 function xavA64XstrLensLoop(fents, roSet, dmap, fmap, xlens) {
@@ -4940,7 +4940,6 @@ function xavA64XstrLensLoop(fents, roSet, dmap, fmap, xlens) {
     const fe = head(fents);
     const nm = ((pairp(fe) && stringp(nth(0n, fe))) ? nth(0n, fe) : "");
     if ((al_equal(nm, "") ||
-      (!roSet.has(nm)) ||
       (!(xavListLen(fe) === 7n)) ||
       (!(pairp(nth(4n, fe)))) ||
       (!(al_truthy(xavA64InstsHasXstrP(nth(4n, fe), 0n)))))) {
@@ -4984,7 +4983,7 @@ function xavA64XstrLensLoop(fents, roSet, dmap, fmap, xlens) {
  */
 /** @param {readonly unknown[]} mirFns @param {XaiStrSet} roSet @returns {XaiStrIntMap} */
 function xavA64BuildXstrLens(mirFns, lmod, roSet) {
-  if (((lmod === null) || (!pairp(lmod)) || (!pairp(tail(lmod))) || (al_len(roSet) === 0n))) {
+  if (((lmod === null) || (!pairp(lmod)) || (!pairp(tail(lmod))))) {
     return new Map();
   } else {
     const [dmap, fmap] = xavA64LmodDataFns(tail(tail(lmod)), new Map(), new Map());
@@ -4992,6 +4991,190 @@ function xavA64BuildXstrLens(mirFns, lmod, roSet) {
       return new Map();
     } else {
       return xavA64XstrLensLoop(mirFns, roSet, dmap, fmap, new Map());
+    }
+  }
+}
+
+/** True when every element of vector `v[i..n)` is a fixnum (`fixnump`). */
+// local
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @returns {boolean} */
+function xavA64FixvecElemsOkP(v, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if ((!(al_truthy(fixnump(al_at(v, i)))))) {
+    return null;
+  } else {
+    return xavA64FixvecElemsOkP(v, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`. */
+// local
+/** @param {XaiStrSet} fv @param {ReadonlyMap<unknown, unknown>} fmap @returns {[XaiStrSet, ReadonlyMap<unknown, unknown>]} */
+function xavA64LmodFixvecs(xs, fv, fmap) {
+  if ((!pairp(xs))) {
+    return [fv, fmap];
+  } else {
+    const it = head(xs);
+    if (pairp(it)) {
+      const tag = xavAirId(head(it));
+      if ((al_equal(tag, "data") &&
+        (xavListLen(it) >= 4n) &&
+        al_equal(xavAirId(nth(2n, it)), "vec") &&
+        vecp(nth(3n, it)) &&
+        al_truthy(xavA64FixvecElemsOkP(nth(3n, it), 0n, al_len(nth(3n, it)))))) {
+        return xavA64LmodFixvecs(tail(xs), mapPut(fv, xavAirId(nth(1n, it)), true), fmap);
+      } else if ((al_equal(tag, "func") && (xavListLen(it) >= 5n))) {
+        return xavA64LmodFixvecs(tail(xs), fv, mapPut(fmap, xavAirId(nth(1n, it)), it));
+      } else {
+        return xavA64LmodFixvecs(tail(xs), fv, fmap);
+      }
+    } else {
+      return xavA64LmodFixvecs(tail(xs), fv, fmap);
+    }
+  }
+}
+
+/** True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load. */
+// local
+/** @param {readonly unknown[]} insts @returns {boolean} */
+function xavA64InstsHasXqP(insts) {
+  if ((insts === null)) {
+    return null;
+  } else if ((pairp(head(insts)) &&
+    al_eq(head(head(insts)), sym("adr-ldr-x")) &&
+    stringp(xavI2(head(insts))) &&
+    al_truthy(xavAmirUserNsP(xavI2(head(insts)), "xq_")))) {
+    return true;
+  } else {
+    return xavA64InstsHasXqP(tail(insts));
+  }
+}
+
+/**
+ * Scan `insts` of one MIR function, recording `256` for `"xq_*"` labels proven all-fixnum constant vectors via `imap`
+ * (`-1` on any missing/non-fixvec use to fail closed).
+ */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {readonly unknown[]} entries @param {readonly unknown[]} bvecs @param {XaiStrSet} fv @param {XaiStrIntMap} acc @returns {XaiStrIntMap} */
+function xavA64ScanFxvFn(insts, idx, entries, bvecs, fv, acc) {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) &&
+      al_eq(head(ins), sym("adr-ldr-x")) &&
+      stringp(xavI2(ins)) &&
+      al_truthy(xavAmirUserNsP(xavI2(ins), "xq_")))) {
+      const lbl = xavI2(ins);
+      const loc = xavA64ImapFind(entries, idx);
+      const ok = (
+        pairp(loc)
+          ? (
+            al_truthy(fixnump(head(loc)))
+              ? (
+                al_truthy(fixnump(tail(loc)))
+                  ? (
+                    (head(loc) >= 0n)
+                      ? (
+                        (head(loc) < al_len(bvecs))
+                          ? (() => {
+                            const iv = al_at(bvecs, head(loc));
+                            return (
+                              (tail(loc) >= 0n)
+                                ? (
+                                  (tail(loc) < al_len(iv))
+                                    ? (() => {
+                                      const dn = xavA64AirConstDataNm(al_at(iv, tail(loc)));
+                                      return (al_bool((!(al_equal(dn, "")))) && al_bool(fv.has(dn)));
+                                    })()
+                                    : null
+                                )
+                                : null
+                            );
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const nv = ((!al_truthy(ok)) ? -1n : (acc.has(lbl) ? (((acc.get(lbl) ?? null) === 256n) ? 256n : -1n) : 256n));
+      return xavA64ScanFxvFn(tail(insts), al_wrap((idx + 1n)), entries, bvecs, fv, mapPut(acc, lbl, nv));
+    } else {
+      return xavA64ScanFxvFn(tail(insts), al_wrap((idx + 1n)), entries, bvecs, fv, acc);
+    }
+  }
+}
+
+/** Walk `fents` collecting all-fixnum `"xq_*"` quote labels from `-v2` `imap` + `lmod` `(data ... vec #(...))`. */
+// local
+/** @param {readonly unknown[]} fents @param {XaiStrSet} fv @param {ReadonlyMap<unknown, unknown>} fmap @param {XaiStrIntMap} acc @returns {XaiStrIntMap} */
+function xavA64FxvLoop(fents, fv, fmap, acc) {
+  if ((fents === null)) {
+    return acc;
+  } else {
+    const fe = head(fents);
+    if (((!pairp(fe)) ||
+      (!(xavListLen(fe) === 7n)) ||
+      (!(pairp(nth(4n, fe)))) ||
+      (!(al_truthy(xavA64InstsHasXqP(nth(4n, fe))))))) {
+      return xavA64FxvLoop(tail(fents), fv, fmap, acc);
+    } else {
+      const ev = nth(6n, fe);
+      const sec = (
+        (pairp(ev) && pairp(tail(ev)) && pairp(tail(tail(ev))))
+          ? xavListFold(
+            ((a, x) => {
+              if (((a === null) && pairp(x) && al_equal(xavAirId(head(x)), "csp-v1"))) {
+                return x;
+              } else {
+                return a;
+              }
+            }),
+            null,
+            tail(tail(ev))
+          )
+          : null
+      );
+      const im = ((pairp(sec) && (xavListLen(sec) >= 4n)) ? nth(3n, sec) : null);
+      const fnf = ((pairp(im) && pairp(tail(im))) ? nth(1n, im) : null);
+      const afn = (
+        (pairp(fnf) && al_equal(xavAirId(head(fnf)), "fn") && pairp(tail(fnf)))
+          ? al_map_get_or(fmap, xavAirId(nth(1n, fnf)), null)
+          : null
+      );
+      if ((afn === null)) {
+        return xavA64FxvLoop(tail(fents), fv, fmap, acc);
+      } else {
+        return xavA64FxvLoop(tail(fents), fv, fmap, xavA64ScanFxvFn(nth(4n, fe), 0n, tail(tail(im)), xavA64AirFnBvecs(afn), fv, acc));
+      }
+    }
+  }
+}
+
+/** Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`). */
+/** @param {readonly unknown[]} mirFns @param {XaiStrIntMap} lf @returns {XaiStrIntMap} */
+function xavA64GcAddFixvecs(mirFns, lmod, lf) {
+  if (((lmod === null) || (!pairp(lmod)) || (!pairp(tail(lmod))))) {
+    return lf;
+  } else {
+    const [fv, fmap] = xavA64LmodFixvecs(tail(tail(lmod)), new Map(), new Map());
+    if ((al_len(fv) === 0n)) {
+      return lf;
+    } else {
+      const found = xavA64FxvLoop(mirFns, fv, fmap, new Map());
+      return al_map_fold(((m, k, v) => {
+        if ((v === 256n)) {
+          return mapPut(m, k, (al_map_get_or(m, k, 0n) | 256n));
+        } else {
+          return m;
+        }
+      }), lf, found);
     }
   }
 }

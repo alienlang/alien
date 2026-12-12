@@ -2667,7 +2667,9 @@ private func xavA64StepSa(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ csa: Int6
             let lHi = (!((lm1 & hi) == 0) ||
                 (!xstrB && Int64(st[23].count) > 0 && (xavA64LoadReadsHiP(ins, st)) != nil))
             return ((lSa != nil ? sa0 | w30 : sa0)) | (((lHi != nil ? hi0 | w30 : hi0)) << 30)
-        } else if (op == "and-bm" && xavI4(ins) <= 7 && (xavI4(ins) + ((64 - xavI3(ins)) & 63)) < 12) {
+        } else if (op == "and-bm" &&
+            xavI4(ins) <= 15 &&
+            ((xavI4(ins) + ((64 - xavI3(ins)) & 63)) < 16 || xavI3(ins) == 61)) {
             return sa0 | (hi0 << 30)
         } else {
             let rm = xavA64GprValReadMask(ins)

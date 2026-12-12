@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4535,21 +4535,53 @@ pub fn xav_a64_tcf_clr_ovr(tcf: XaiIntIntMap) -> XaiIntIntMap {
     }
 }
 
-/// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-/// respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
-pub fn xav_a64_tcf_hits_rd_p(tcf: XaiIntIntMap, tcrd: i64) -> bool {
-    if ((tcrd == 0) || (tcf.len() == 0)) {
+/// Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+pub fn xav_a64_sa_tr_or(a: i64, b: i64) -> i64 {
+    let ha = ((a >> 51) & 255);
+    let hb = ((b >> 51) & 255);
+    let hm = (if (ha > hb) { ha } else { hb });
+    (((a & 2251799813685247) | (b & 2251799813685247)) | al_wrap((hm << 51)))
+}
+
+/// True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+// local
+fn xav_a64_tcf_hits_hi_p(tcf: XaiIntIntMap, k: i64, end: i64) -> bool {
+    if (k >= end) {
         None
-    } else if (!((tcrd & 4294967296) == 0)) {
-        xav_a64_tcf_has_sa_p(tcf)
     } else {
-        let k = xav_a64_first_bit(tcrd, 0);
         let lo = al_wrap((512 + al_wrap((k * 8))));
         let v = al_map_get_or(tcf, lo, 0);
         if ((!((v & 2) == 0)) || (tcf.contains_key(-16) && ((v & 16) == 0))) {
             true
         } else {
-            xav_a64_tcf_hits_rd_p(tcf, (tcrd & al_wrap((tcrd - 1))))
+            xav_a64_tcf_hits_hi_p(tcf, al_wrap((k + 1)), end)
+        }
+    }
+}
+
+/// True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+/// bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+pub fn xav_a64_tcf_hits_rd_p(tcf: XaiIntIntMap, tcrd: i64) -> bool {
+    let hn = ((tcrd >> 51) & 255);
+    if ((tcrd == 0) || (tcf.len() == 0)) {
+        None
+    } else if (!((tcrd & 4294967296) == 0)) {
+        xav_a64_tcf_has_sa_p(tcf)
+    } else if ((hn > 0) && al_truthy(&(xav_a64_tcf_hits_hi_p(tcf, 32, al_wrap((32 + hn)))))) {
+        true
+    } else {
+        let lo32 = (tcrd & 4294967295);
+        if (lo32 == 0) {
+            None
+        } else {
+            let k = xav_a64_first_bit(lo32, 0);
+            let lo = al_wrap((512 + al_wrap((k * 8))));
+            let v = al_map_get_or(tcf, lo, 0);
+            if ((!((v & 2) == 0)) || (tcf.contains_key(-16) && ((v & 16) == 0))) {
+                true
+            } else {
+                xav_a64_tcf_hits_rd_p(tcf, (lo32 & al_wrap((lo32 - 1))))
+            }
         }
     }
 }
@@ -4852,8 +4884,25 @@ pub fn xav_a64_sa_tc_rd_bit(lo: i64, w: i64) -> i64 {
         0
     } else if ((w == 8) && (lo >= 512) && (lo < 768) && ((lo & 7) == 0)) {
         xav_bit((al_wrap((lo - 512)) >> 3))
+    } else if ((w == 8) && (lo >= 768) && (lo < 2808) && ((lo & 7) == 0)) {
+        al_wrap((al_wrap(((al_wrap((lo - 512)) >> 3) - 31)) << 51))
     } else {
         4294967296
+    }
+}
+
+/// Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+// local
+fn xav_a64_sa_tc_arg_hi(tc: Val, k: i64, end: i64, acc_v: i64, acc_r: i64) -> (i64, i64) {
+    if (k >= end) {
+        (acc_v, acc_r)
+    } else {
+        let lo = al_wrap((512 + al_wrap((k * 8))));
+        if ((!tc.is_none()) && head(tc).contains_key(lo)) {
+            xav_a64_sa_tc_arg_hi(tc, al_wrap((k + 1)), end, (acc_v | (head(tc).get(lo) | tail(tc))), acc_r)
+        } else {
+            xav_a64_sa_tc_arg_hi(tc, al_wrap((k + 1)), end, (acc_v | (512 | (if tc.is_none() { 0 } else { tail(tc) }))), xav_a64_sa_tr_or(acc_r, al_wrap((al_wrap((k - 31)) << 51))))
+        }
     }
 }
 
@@ -4861,10 +4910,14 @@ pub fn xav_a64_sa_tc_rd_bit(lo: i64, w: i64) -> i64 {
 /// overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
 /// `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 pub fn xav_a64_sa_tc_arg_for(tc: Val, tcrd: i64, acc_v: i64, acc_r: i64, tc_probe: i64) -> (i64, i64) {
+    let hn = ((tcrd >> 51) & 255);
     if (tcrd == 0) {
         (acc_v, acc_r)
     } else if (!((tcrd & 4294967296) == 0)) {
-        ((acc_v | (512 | xav_a64_sa_tc_out(tc))), (acc_r | 4294967296))
+        ((acc_v | (512 | xav_a64_sa_tc_out(tc))), xav_a64_sa_tr_or(acc_r, 4294967296))
+    } else if (hn > 0) {
+        let (av1, ar1) = xav_a64_sa_tc_arg_hi(tc, 32, al_wrap((32 + hn)), acc_v, acc_r);
+        xav_a64_sa_tc_arg_for(tc, (tcrd & 4294967295), av1, ar1, tc_probe)
     } else {
         let k = xav_a64_first_bit(tcrd, 0);
         let lo = al_wrap((512 + al_wrap((k * 8))));
@@ -4873,7 +4926,7 @@ pub fn xav_a64_sa_tc_arg_for(tc: Val, tcrd: i64, acc_v: i64, acc_r: i64, tc_prob
         if ((!tc.is_none()) && head(tc).contains_key(lo)) {
             xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (head(tc).get(lo) | tail(tc))), acc_r, tc_probe)
         } else {
-            xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (ib | (if tc.is_none() { 0 } else { tail(tc) }))), (acc_r | xav_bit(k)), tc_probe)
+            xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (ib | (if tc.is_none() { 0 } else { tail(tc) }))), xav_a64_sa_tr_or(acc_r, xav_bit(k)), tc_probe)
         }
     }
 }

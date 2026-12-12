@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 53 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -650,6 +650,89 @@ func xavA64CspPosCases() []any {
 					[]any{alSym("lbl"), ".Lskip"},
 					[]any{alSym("ldur-x"), 19, 29, -16},
 					[]any{alSym("ldur-x"), 25, 29, -32},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-r672-pos-tcb-store-keeps-slot-alias",
+			nil,
+			xavA64CspTDump(
+				"xfn_r672p1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672p1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("ldur-x"), 1, 29, -24},
+					[]any{alSym("str-x"), 31, 28, 200},
+					[]any{alSym("tst-bm"), 1, 0, 2},
+					[]any{alSym("bcond"), "ne", ".Lskip"},
+					[]any{alSym("ldur-x"), 2, 29, -24},
+					[]any{alSym("add-i"), 19, 2, 8},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("lbl"), ".Lskip"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-r672-pos-movz-csel-pfix",
+			nil,
+			xavA64CspTDump(
+				"xfn_r672p2",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672p2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("tst-bm"), 0, 0, 2},
+					[]any{alSym("movz"), 2, 0, 0},
+					[]any{alSym("csel"), 0, 0, 2, "eq"},
+					[]any{alSym("add-i"), 19, 0, 8},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-r672-pos-orrbm-tag0-gcslot",
+			nil,
+			xavA64CspTDump(
+				"xfn_r672p3",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672p3"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("orr-bm"), 16, 31, 61, 51},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
 					[]any{alSym("ret")},
@@ -3461,6 +3544,98 @@ func xavA64NegGcCsopCases() []any {
 	}
 }
 
+// R672 negative soundness pins for stack-alias kill, wrong `csel` cc after `tst-bm`, and non-tag0 `orr-bm` in GC slot.
+// local
+func xavA64NegR672Cases() []any {
+	return []any{
+		[]any{
+			"a64-r672-neg-stk-store-kills-slot-alias",
+			nil,
+			xavA64R14V1(
+				"xfn_r672n1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672n1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("ldur-x"), 1, 29, -24},
+					[]any{alSym("movz"), 5, 5, 0},
+					[]any{alSym("stur-x"), 5, 29, -24},
+					[]any{alSym("tst-bm"), 1, 0, 2},
+					[]any{alSym("bcond"), "ne", ".Lskip"},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("lbl"), ".Lskip"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw/uninit value live in GC-root slot",
+		},
+		[]any{
+			"a64-r672-neg-csel-wrong-cc-raw",
+			nil,
+			xavA64R14V1(
+				"xfn_r672n2",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672n2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("tst-bm"), 0, 0, 2},
+					[]any{alSym("movz"), 2, 0, 0},
+					[]any{alSym("csel"), 0, 0, 2, "ne"},
+					[]any{alSym("add-i"), 19, 0, 8},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw unboxed value in callee-saved GC root reg x19",
+		},
+		[]any{
+			"a64-r672-neg-orrbm-tag7-gcslot",
+			nil,
+			xavA64CspTDump(
+				"xfn_r672n3",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_r672n3"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("orr-bm"), 16, 31, 0, 51},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"stur-x stores the raw constant 4503599627370495 into a GC slot",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -3474,7 +3649,10 @@ func xavA64NegCspCases() []any {
 					xavA64NegGcR14Cases(),
 					append(
 						xavA64NegGcR14CasesB(),
-						append(xavA64NegGcCsopCases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases())),
+						append(
+							xavA64NegGcCsopCases(),
+							append(xavA64NegR672Cases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases())),
+						),
 					),
 				),
 			),
