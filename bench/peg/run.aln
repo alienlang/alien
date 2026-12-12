@@ -89,8 +89,9 @@
      (parse-args (cddr xs) rounds reps (cadr xs) work out))
     ((and (equal (car xs) "--work") (pairp (cdr xs)))
      (parse-args (cddr xs) rounds reps cpu (cadr xs) out))
-    ((and (equal (car xs) "--out-json") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds reps cpu work (cadr xs)))
+    ((equal (car xs) "--out-json")
+     (if (null (cdr xs)) (error "--out-json requires a path")
+       (parse-args (cddr xs) rounds reps cpu work (cadr xs))))
     (t (parse-args (cdr xs) rounds reps cpu work out))))
 
 ;; Returns CLI args after "--" if present, else nil.

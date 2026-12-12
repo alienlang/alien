@@ -1388,8 +1388,9 @@
         ((res/Ok repo)
          (let* ((j (mvcappcfg-jobs cfg))
                 (pool (if (null j) nil
-                        (match (guarded (? (pid sup/SupCtl)) (funcall jobs j repo))
-                          ((res/Ok pid) pid) (_ nil)))))
+                        (let* ((tr (xa-try (lambda () -> (? (pid sup/SupCtl)) (funcall jobs j repo))))
+                               (v (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+                          (if (pidp v) v nil)))))
            (if (and (not (null j)) (null pool))
              (progn (mdl/mvc-repo-stop repo) (stop-stream-services b revoke) (res/Err "mvc: job supervisor did not start"))
              (res/Ok (make-bootedsvc (make-mvcservices repo b (preflight-scripts p) bind) revoke pool))))))))

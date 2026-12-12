@@ -280,7 +280,7 @@
       ((eq x t) (EBool t))
       (t (ENil))))
 
-  ;; Fold arithmetic over an evaluated list of integer arguments.
+  ;; Fold arithmetic over an evaluated list of integer arguments, rejecting 61-bit i64 overflow cleanly.
   (def- eval-arith-fold ((op str) (xs (list EVal)) (acc i64)) -> (res/Result EVal str)
     (if (null xs)
       (res/Ok (EInt acc))
@@ -288,12 +288,20 @@
         ((res/Err e) (res/Err e))
         ((res/Ok n)
          (cond
-           ((equal op "+") (eval-arith-fold op (cdr xs) (+ acc n)))
-           ((equal op "-") (eval-arith-fold op (cdr xs) (- acc n)))
-           ((equal op "*") (eval-arith-fold op (cdr xs) (* acc n)))
-           ((equal op "/") (if (fx= n 0) (res/Err "division by zero") (eval-arith-fold op (cdr xs) (/ acc n))))
-           ((equal op "mod") (if (fx= n 0) (res/Err "modulo by zero") (eval-arith-fold op (cdr xs) (mod acc n))))
-           (t (res/Err (cat "unknown arithmetic op: " op))))))))
+           ((and (or (equal op "/") (equal op "mod")) (fx= n 0))
+            (res/Err (if (equal op "/") "division by zero" "modulo by zero")))
+           (t
+            (let ((r (cond
+                       ((equal op "+") (+ acc n))
+                       ((equal op "-") (- acc n))
+                       ((equal op "*") (* acc n))
+                       ((equal op "/") (/ acc n))
+                       ((equal op "mod") (mod acc n))
+                       (t nil))))
+              (cond
+                ((null r) (res/Err (cat "unknown arithmetic op: " op)))
+                ((not (fixnump r)) (res/Err "integer overflow in backend.aln"))
+                (t (eval-arith-fold op (cdr xs) r))))))))))
 
   ;; Concatenate evaluated values into one string for (cat ...), capped at 64 KiB against OOM blowup.
   (def- eval-cat-loop ((xs (list EVal)) (acc str)) -> (res/Result str str)
@@ -385,7 +393,8 @@
            ((res/Err e) (res/Err e))
            ((res/Ok first)
             (if (and (equal op "-") (null (cdr vals)))
-              (res/Ok (EInt (- 0 first)))
+              (let ((neg (- 0 first)))
+                (if (fixnump neg) (res/Ok (EInt neg)) (res/Err "integer overflow in backend.aln")))
               (eval-arith-fold op (cdr vals) first))))))
       ((or (equal op "=") (equal op "equal"))
        (if (not (fx= (len vals) 2))
@@ -547,11 +556,11 @@
                      ((res/Ok pr)
                       (eval-expr (if (eval-truthy-p (car pr)) (car (cdr args)) (car (cdr (cdr args))))
                         env fns ctx (cdr pr) depth)))))
-                ((equal hd "cond") (eval-cond-clauses args env fns ctx f1 depth))
+                ((equal hd "cond") (eval-cond-clauses args env fns ctx f1 (fx+ depth 1)))
                 ((or (equal hd "let") (equal hd "let*"))
                  (if (not (and (pairp args) (pairp (cdr args))))
                    (res/Err "let expects bindings and body")
-                   (eval-let-binds (car args) (car (cdr args)) env fns ctx f1 depth)))
+                   (eval-let-binds (car args) (car (cdr args)) env fns ctx f1 (fx+ depth 1))))
                 ((equal hd "and")
                  (cond
                    ((null args) (res/Ok (cons (EBool t) f1)))
