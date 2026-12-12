@@ -593,7 +593,16 @@
          (_4 (assert-true (and (pf/roadpath-found pc) (pf/roadpath-found pdp)
                                (fx= (pf/roadpath-cost-i64 pc) (pf/roadpath-cost-i64 pdp))
                                (fx= (pf/roadpath-cost-i64 (at cb 0)) (pf/roadpath-cost-i64 pdp)))
-               "deep 20x20 planar CH build+query+batch")))
+               "deep 20x20 planar CH build+query+batch"))
+         (gw (ok (pf/grid-make 3010 3) "wide-grid-3010x3"))
+         (ba (ok (pf/grid-astar-batch gw (i32-vec-make 1 0) (i32-vec-make 1 1)
+                   (i32-vec-make 1 3005) (i32-vec-make 1 1) (pf/default-grid-opts)) "wide-astar-batch"))
+         (bj (ok (pf/grid-jps-batch gw (i32-vec-make 1 0) (i32-vec-make 1 1)
+                   (i32-vec-make 1 3005) (i32-vec-make 1 1) (pf/default-grid-opts)) "wide-jps-batch"))
+         (_5 (assert-true (and (pf/gridpath-found (at ba 0)) (pf/gridpath-found (at bj 0))
+                               (f64-close? (pf/gridpath-cost (at ba 0)) 3005.0 1e-4)
+                               (f64-close? (pf/gridpath-cost (at bj 0)) 3005.0 1e-4))
+               "wide 3010x3 grid batch f0>=2^38 safe fallback")))
     t))
 
 ;; Entrypoint executing all optimality oracles, review regressions, and pinning the deterministic SHA-256 digest.
