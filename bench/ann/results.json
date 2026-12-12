@@ -1,85 +1,283 @@
 {
-  "suite": "ann",
+  "c_sanitizers": true,
   "cpu_1c": "40",
   "cpu_8c": "40-47",
   "rounds": 3,
-  "sanitizers": true,
-  "versions": {
-    "Alien": "native -O2 --strict-types",
-    "C": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-    "Rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "Go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-    "Node": "v24.19.0",
-    "Python": "3.14.10"
+  "suite": "ann",
+  "tool_versions": {
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "Node v24.19.0",
+    "python": "Python 3.14.10 / NumPy 2.5.5",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   },
-  "flags": {
-    "Alien": "-O2 --strict-types --lib-dir lib",
-    "C": "-std=c11 -O3 -march=native -Wall -Wextra -pthread -lm",
-    "Rust": "--edition=2021 -O -C target-cpu=native",
-    "Go": "CGO_ENABLED=0",
-    "Node": "V8 typed arrays",
-    "Python/NumPy": "NumPy OpenBLAS"
-  },
+  "uptime_after": "00:04:35 up 2 days, 12:57,  0 users,  load average: 23.42, 19.38, 19.85",
+  "uptime_before": "00:02:56 up 2 days, 12:56,  0 users,  load average: 23.64, 18.38, 19.64",
   "workloads": {
-    "hnsw_build": {
-      "label": "HNSW build (10k x 128d, M=16, efC=128)",
-      "check": "recall>=0.96",
-      "median_ms": {
-        "Alien": 499.62,
-        "C": 633.51,
-        "Rust": 564.64,
-        "Go": 1192.22,
-        "Node": 2075.92,
-        "Python/NumPy": 23107.13
-      }
-    },
-    "hnsw_query": {
-      "label": "HNSW query (1,000 top-10, efS=64)",
-      "check": "recall=0.9938",
-      "median_ms": {
-        "Alien": 31.10,
-        "C": 44.27,
-        "Rust": 40.55,
-        "Go": 85.41,
-        "Node": 158.87,
-        "Python/NumPy": 877.44
-      }
-    },
-    "pq16_adc": {
-      "label": "PQ-16 ADC scan (50k x 128d, 200 queries)",
-      "checksum": "3718295226",
-      "median_ms": {
-        "Alien": 45.93,
-        "C": 50.53,
-        "Rust": 64.04,
-        "Go": 66.92,
-        "Node": 249.08,
-        "Python/NumPy": 1339.67
-      }
-    },
     "exact_1c": {
-      "label": "Exact L2 top-10 (10k x 128d, 200q, 1c)",
-      "checksum": "1702593292",
-      "median_ms": {
-        "Alien": 28.32,
-        "C": 22.91,
-        "Rust": 22.88,
-        "Go": 117.40,
-        "Node": 316.57,
-        "Python/NumPy": 46.85
-      }
+      "arms": {
+        "Alien": {
+          "median_ms": 26.794244,
+          "samples_ms": [
+            26.794244,
+            27.041737,
+            26.76497
+          ]
+        },
+        "C": {
+          "median_ms": 22.055587,
+          "samples_ms": [
+            27.635231,
+            22.055587,
+            21.902447
+          ]
+        },
+        "Go": {
+          "median_ms": 116.675762,
+          "samples_ms": [
+            121.47563,
+            116.675762,
+            116.188789
+          ]
+        },
+        "Node": {
+          "median_ms": 364.413334,
+          "samples_ms": [
+            380.767844,
+            364.413334,
+            308.378
+          ]
+        },
+        "NumPy": {
+          "median_ms": 47.199957,
+          "samples_ms": [
+            48.488297,
+            47.199957,
+            45.829903
+          ]
+        },
+        "Rust": {
+          "median_ms": 22.241868,
+          "samples_ms": [
+            22.883184,
+            22.241868,
+            22.232173
+          ]
+        }
+      },
+      "checksum": "1702593292"
     },
     "exact_8c": {
-      "label": "Exact L2 top-10 (10k x 128d, 200q, 8c)",
-      "checksum": "1702593292",
-      "median_ms": {
-        "Alien": 7.16,
-        "C": 5.44,
-        "Rust": 5.70,
-        "Go": 29.85,
-        "Node": 171.18,
-        "Python/NumPy": 49.58
-      }
+      "arms": {
+        "Alien": {
+          "median_ms": 7.155377,
+          "samples_ms": [
+            7.181125,
+            7.155377,
+            6.954243
+          ]
+        },
+        "C": {
+          "median_ms": 5.521246,
+          "samples_ms": [
+            5.389767,
+            5.574907,
+            5.521246
+          ]
+        },
+        "Go": {
+          "median_ms": 29.776547,
+          "samples_ms": [
+            29.776547,
+            29.582764,
+            36.622607
+          ]
+        },
+        "Node": {
+          "median_ms": 174.713731,
+          "samples_ms": [
+            169.31421,
+            174.713731,
+            184.241722
+          ]
+        },
+        "NumPy": {
+          "median_ms": 49.579631,
+          "samples_ms": [
+            49.310896,
+            50.782241,
+            49.579631
+          ]
+        },
+        "Rust": {
+          "median_ms": 5.670821,
+          "samples_ms": [
+            5.670821,
+            5.725143,
+            5.658563
+          ]
+        }
+      },
+      "checksum": "1702593292"
+    },
+    "hnsw_build": {
+      "arms": {
+        "Alien": {
+          "median_ms": 516.27164,
+          "samples_ms": [
+            516.27164,
+            516.308244,
+            512.009343
+          ]
+        },
+        "C": {
+          "median_ms": 639.717462,
+          "samples_ms": [
+            736.492959,
+            630.922069,
+            639.717462
+          ]
+        },
+        "Go": {
+          "median_ms": 1202.893289,
+          "samples_ms": [
+            1240.090463,
+            1157.378523,
+            1202.893289
+          ]
+        },
+        "Node": {
+          "median_ms": 2014.543746,
+          "samples_ms": [
+            1934.471133,
+            2081.972909,
+            2014.543746
+          ]
+        },
+        "NumPy": {
+          "median_ms": 22935.913359,
+          "samples_ms": [
+            22701.909313,
+            22935.913359,
+            23202.378563
+          ]
+        },
+        "Rust": {
+          "median_ms": 575.492276,
+          "samples_ms": [
+            676.726612,
+            553.515113,
+            575.492276
+          ]
+        }
+      },
+      "check": "recall>=0.96"
+    },
+    "hnsw_query": {
+      "arms": {
+        "Alien": {
+          "median_ms": 32.958337,
+          "samples_ms": [
+            32.958337,
+            34.390726,
+            32.042579
+          ]
+        },
+        "C": {
+          "median_ms": 44.403605,
+          "samples_ms": [
+            48.509758,
+            43.181781,
+            44.403605
+          ]
+        },
+        "Go": {
+          "median_ms": 83.954782,
+          "samples_ms": [
+            82.175291,
+            83.954782,
+            84.252732
+          ]
+        },
+        "Node": {
+          "median_ms": 146.07106,
+          "samples_ms": [
+            144.116475,
+            163.707202,
+            146.07106
+          ]
+        },
+        "NumPy": {
+          "median_ms": 880.916775,
+          "samples_ms": [
+            831.927938,
+            892.356744,
+            880.916775
+          ]
+        },
+        "Rust": {
+          "median_ms": 41.666508,
+          "samples_ms": [
+            51.437589,
+            41.666508,
+            41.592566
+          ]
+        }
+      },
+      "check": "0.9938/0.9938/0.9938/0.9938/0.9938/0.9938"
+    },
+    "pq16_adc": {
+      "arms": {
+        "Alien": {
+          "median_ms": 45.985218,
+          "samples_ms": [
+            46.766465,
+            45.868842,
+            45.985218
+          ]
+        },
+        "C": {
+          "median_ms": 49.765329,
+          "samples_ms": [
+            49.755465,
+            49.765329,
+            49.845902
+          ]
+        },
+        "Go": {
+          "median_ms": 67.281581,
+          "samples_ms": [
+            67.281581,
+            66.745564,
+            96.830514
+          ]
+        },
+        "Node": {
+          "median_ms": 229.63007,
+          "samples_ms": [
+            216.677872,
+            229.63007,
+            392.202836
+          ]
+        },
+        "NumPy": {
+          "median_ms": 1330.311546,
+          "samples_ms": [
+            1330.311546,
+            1321.411251,
+            1802.518435
+          ]
+        },
+        "Rust": {
+          "median_ms": 63.802982,
+          "samples_ms": [
+            63.801649,
+            67.585579,
+            63.802982
+          ]
+        }
+      },
+      "checksum": "3718295226"
     }
   }
 }
