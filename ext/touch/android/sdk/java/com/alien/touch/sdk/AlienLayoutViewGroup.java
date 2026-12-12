@@ -98,11 +98,20 @@ public final class AlienLayoutViewGroup extends ViewGroup {
                 }
                 return;
             }
+            boolean sizeChanged = (lp.width != clampedW || lp.height != clampedH);
             lp.xPx = xPx;
             lp.yPx = yPx;
             lp.width = clampedW;
             lp.height = clampedH;
-            child.setLayoutParams(lp);
+            android.view.ViewParent parent = child.getParent();
+            if (sizeChanged) {
+                if (!child.isLayoutRequested()
+                        || (parent instanceof View && !((View) parent).isLayoutRequested())) {
+                    child.requestLayout();
+                }
+            } else if (parent instanceof View && !((View) parent).isLayoutRequested()) {
+                ((View) parent).requestLayout();
+            }
         } else {
             child.setLayoutParams(new AlienLayoutParams(xPx, yPx, clampedW, clampedH));
         }

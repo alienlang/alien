@@ -170,6 +170,12 @@ static double mach_ms(uint64_t dt) {
 
 static CGColorSpaceRef gColorSpace = NULL;
 
+static void release_rgba_cb(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    free((void *)data);
+}
+
 /* Real POSIX TCP HTTP/1.1 GET over 127.0.0.1 (honoring Cache-Control: no-store without CFNetwork daemon IPC jitter). */
 static int http_get_local(const char *urlStr, uint8_t *buf, size_t cap, const uint8_t **body_out, size_t *body_len) {
     const char *p = strstr(urlStr, "127.0.0.1:");
@@ -199,6 +205,8 @@ static int http_get_local(const char *urlStr, uint8_t *buf, size_t cap, const ui
                         path, port);
     if (rlen <= 0 || rlen >= (int)sizeof(req) || send(fd, req, (size_t)rlen, 0) != rlen) { close(fd); return -4; }
     size_t got = 0;
+    size_t hdr_end = 0;
+    long long clen = -1;
     uint64_t tStart = mach_absolute_time();
     while (got < cap) {
         if (mach_ms(mach_absolute_time() - tStart) > 5000.0) { close(fd); return -9; }
@@ -206,43 +214,49 @@ static int http_get_local(const char *urlStr, uint8_t *buf, size_t cap, const ui
         if (n < 0) { close(fd); return -8; }
         if (n == 0) break;
         got += (size_t)n;
+        if (hdr_end == 0 && got >= 16) {
+            for (size_t i = 0; i + 4 <= got; i++) {
+                if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') {
+                    hdr_end = i + 4;
+                    uint8_t saved = buf[i];
+                    buf[i] = '\0';
+                    if (strcasestr((const char *)buf, "\r\nTransfer-Encoding:")) { close(fd); return -10; }
+                    const char *cl = strcasestr((const char *)buf, "\r\nContent-Length:");
+                    if (cl) {
+                        char *ep = NULL;
+                        clen = strtoll(cl + 17, &ep, 10);
+                        if (!ep || ep == cl + 17 || clen < 0) { close(fd); return -12; }
+                    }
+                    buf[i] = saved;
+                    break;
+                }
+            }
+        }
+        if (hdr_end > 0 && clen >= 0 && got >= hdr_end + (size_t)clen) break;
     }
     close(fd);
-    if (got >= cap || got < 16) return -5;
+    if (got >= cap || got < 16 || hdr_end == 0) return -5;
     if (!(memcmp(buf, "HTTP/1.1 200 ", 13) == 0 || memcmp(buf, "HTTP/1.0 200 ", 13) == 0)) return -6;
-    for (size_t i = 0; i + 4 <= got; i++) {
-        if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') {
-            buf[i] = '\0';
-            long long clen = -1;
-            const char *cl = strcasestr((const char *)buf, "\r\nContent-Length:");
-            if (cl) {
-                char *ep = NULL;
-                clen = strtoll(cl + 17, &ep, 10);
-                if (!ep || ep == cl + 17 || clen < 0) return -12;
-            }
-            if (strcasestr((const char *)buf, "\r\nTransfer-Encoding:")) return -10;
-            size_t blen = got - (i + 4);
-            if (clen >= 0 && (size_t)clen != blen) return -11;
-            *body_out = buf + i + 4;
-            *body_len = blen;
-            return 0;
-        }
-    }
-    return -7;
+    size_t blen = got - hdr_end;
+    if (clen >= 0 && (size_t)clen != blen) return -11;
+    *body_out = buf + hdr_end;
+    *body_len = blen;
+    return 0;
 }
 
-static int fetch_and_present(NSWindow *win, const char *urlStr, uint8_t *httpBuf, size_t httpCap, uint8_t *rgba, size_t cap) {
+static int fetch_and_present(NSWindow *win, const char *urlStr, uint8_t *httpBuf, size_t httpCap, size_t cap) {
     const uint8_t *body = NULL;
     size_t blen = 0;
     if (http_get_local(urlStr, httpBuf, httpCap, &body, &blen) != 0 || blen == 0) return -1;
+    /* Exclusive per-frame allocation handed directly to CGDataProvider (zero aliasing/UAF AND zero 3.69 MiB CFData copy). */
+    uint8_t *frameBuf = (uint8_t *)malloc(cap);
+    if (!frameBuf) return -3;
     int64_t n = ab_v18_render_html_rgba(urlStr, (int64_t)strlen(urlStr), (const char *)body, (int64_t)blen,
-                                        1280, 720, 0, rgba, (int64_t)cap);
-    if (n != (int64_t)cap) return -2;
+                                        1280, 720, 0, frameBuf, (int64_t)cap);
+    if (n != (int64_t)cap) { free(frameBuf); return -2; }
     if (!gColorSpace) gColorSpace = CGColorSpaceCreateDeviceRGB();
-    /* Immutable owned CFData copy prevents in-place pixel aliasing or UAF across CoreAnimation frames. */
-    CFDataRef cfd = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)cap);
-    if (!cfd) return -3;
-    CGDataProviderRef prov = CGDataProviderCreateWithCFData(cfd);
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, frameBuf, cap, release_rgba_cb);
+    if (!prov) { free(frameBuf); return -3; }
     CGImageRef img = CGImageCreate(1280, 720, 8, 32, 1280 * 4, gColorSpace,
                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
                                    prov, NULL, false, kCGRenderingIntentDefault);
@@ -251,7 +265,6 @@ static int fetch_and_present(NSWindow *win, const char *urlStr, uint8_t *httpBuf
     [CATransaction flush];
     CGImageRelease(img);
     CGDataProviderRelease(prov);
-    CFRelease(cfd);
     return 0;
 }
 
@@ -270,17 +283,16 @@ int main(int argc, const char *argv[]) {
         int warmRuns = atoi(argv[2]);
         size_t cap = 1280 * 720 * 4;
         size_t httpCap = 512 * 1024;
-        uint8_t *rgba = (uint8_t *)calloc(1, cap);
         uint8_t *httpBuf = (uint8_t *)malloc(httpCap);
 
         uint64_t t0 = mach_absolute_time();
-        if (fetch_and_present(win, urlStr, httpBuf, httpCap, rgba, cap) != 0) return 3;
+        if (fetch_and_present(win, urlStr, httpBuf, httpCap, cap) != 0) return 3;
         double coldMs = mach_ms(mach_absolute_time() - t0);
 
         NSMutableArray<NSNumber *> *warms = [NSMutableArray array];
         for (int i = 0; i < warmRuns; i++) {
             uint64_t w0 = mach_absolute_time();
-            if (fetch_and_present(win, urlStr, httpBuf, httpCap, rgba, cap) != 0) return 4;
+            if (fetch_and_present(win, urlStr, httpBuf, httpCap, cap) != 0) return 4;
             [warms addObject:@(mach_ms(mach_absolute_time() - w0))];
         }
         printf("{\"cold_ms\":%.3f,\"warm_ms\":[", coldMs);
@@ -292,7 +304,6 @@ int main(int argc, const char *argv[]) {
         [CATransaction flush];
         if (gColorSpace) CGColorSpaceRelease(gColorSpace);
         free(httpBuf);
-        free(rgba);
     }
     return 0;
 }

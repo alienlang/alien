@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -259,6 +259,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -381,6 +387,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -419,6 +432,18 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -516,6 +541,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 [[nodiscard]] AlVal xa_air_ra_fast_mark_ec_pairs(auto pairs, auto cross_m);
 [[nodiscard]] AlVal xa_air_ra_chk_adj_ecs(auto ecs, auto m);
+[[nodiscard]] AlVal xa_air_ra_chk_cls(auto v, auto ccm);
 [[nodiscard]] AlVal xa_air_ra_chk_save_slots(auto pairs, auto gc_floor, auto n_gc_slots, auto gc_cap_p, auto owned_m, auto target, auto seen, auto pos, auto errs);
 [[nodiscard]] AlVal xa_air_ra_chk_pairs_raw_sizes(auto pairs, auto m);
 [[nodiscard]] AlVal xa_air_ra_check_result_core(auto mfn, auto target, auto res, auto pr);
@@ -1459,9 +1485,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-/// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-/// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-[[nodiscard]] AlVal xa_air_ra_chk_bucket_sorted(auto sorted_ivs, auto prev_iv, auto loc, auto adj_m, auto errs) {
+/// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+[[nodiscard]] AlVal xa_air_ra_chk_bucket_sorted(auto sorted_ivs, auto prev_iv, auto loc, auto adj_m, auto ccm, auto errs) {
   if (al_is_null(sorted_ivs)) {
     return errs;
   } else {
@@ -1469,12 +1494,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if ((!al_is_null(prev_iv)) &&
       (al_at_c<2>(cur) <= al_at_c<3>(prev_iv)) &&
       (!((al_at_c<2>(cur) == al_at_c<3>(prev_iv)) &&
-        al_has(adj_m, al_cons(al_at_c<0>(cur), al_at_c<0>(prev_iv)))))) {
+        al_has(adj_m, al_cons(al_at_c<0>(cur), al_at_c<0>(prev_iv))))) &&
+      (!((!al_is_null(ccm)) &&
+        (xa_air_ra_chk_cls(al_at_c<0>(cur), ccm) == xa_air_ra_chk_cls(al_at_c<0>(prev_iv), ccm))))) {
       return xa_air_ra_chk_bucket_sorted(
         al_tail(sorted_ivs),
         al_if((al_at_c<3>(cur) >= al_at_c<3>(prev_iv)), [&]() { return cur; }, [&]() { return prev_iv; }),
         loc,
         adj_m,
+        ccm,
         al_cons(al_cat("overlap at loc ", al_cat(al_format_sexp(loc), al_cat(" between vregs ", al_cat(al_str(al_at_c<0>(prev_iv)), al_cat(" and ", al_str(al_at_c<0>(cur))))))), errs)
       );
     } else {
@@ -1483,6 +1511,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_if((al_is_null(prev_iv) || (al_at_c<3>(cur) >= al_at_c<3>(prev_iv))), [&]() { return cur; }, [&]() { return prev_iv; }),
         loc,
         adj_m,
+        ccm,
         errs
       );
     }
@@ -1530,15 +1559,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runs non-overlap verification across every physical register and stack slot bucket.
-[[nodiscard]] AlVal xa_air_ra_chk_all_buckets(auto keys, auto buckets, auto adj_m, auto errs) {
+[[nodiscard]] AlVal xa_air_ra_chk_all_buckets(auto keys, auto buckets, auto adj_m, auto ccm, auto errs) {
   if (al_is_null(keys)) {
     return errs;
   } else {
     const auto loc = al_head(keys);
     const auto ivs = al_get(buckets, loc);
     const auto sorted = xa_air_ra_sort(ivs, al_sym("iv-start"));
-    const auto errs1 = xa_air_ra_chk_bucket_sorted(sorted, nullptr, loc, adj_m, errs);
-    return xa_air_ra_chk_all_buckets(al_tail(keys), buckets, adj_m, errs1);
+    const auto errs1 = xa_air_ra_chk_bucket_sorted(sorted, nullptr, loc, adj_m, ccm, errs);
+    return xa_air_ra_chk_all_buckets(al_tail(keys), buckets, adj_m, ccm, errs1);
   }
 }
 
@@ -2591,12 +2620,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     );
-    const auto errs1 = [&]() -> AlVal {
+    const auto coloc_p = al_or(
+      sp_p,
+      [&]() -> AlVal {
+        return al_or(csp_p, [&]() -> AlVal { return (!((fl & int64_t{32}) == int64_t{0})); });
+      }
+    );
+    const auto errs1a = [&]() -> AlVal {
       if (!al_truthy(special_p)) {
         return errs;
       } else {
-        [[maybe_unused]] const auto _x_th_1 = errs;
-        [[maybe_unused]] const auto _x_th_2 = xa_air_ra_chk_precise_vids(
+        return xa_air_ra_chk_precise_vids(
           al_map_keys(live),
           dset,
           sp_p,
@@ -2609,15 +2643,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           target,
           counted_p,
           ipos,
-          _x_th_1
+          errs
         );
+      }
+    }();
+    const auto errs1 = [&]() -> AlVal {
+      if (!al_truthy(coloc_p)) {
+        return errs1a;
+      } else {
         return xa_air_ra_chk_coloc(
           al_map_keys(live),
           xa_air_ra_chk_live_kill(defs, live),
           occ,
           loc_map,
           ipos,
-          _x_th_2
+          errs1a
         );
       }
     }();
@@ -3127,6 +3167,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_map_keys(buckets),
     buckets,
     xa_air_ra_chk_adj_blks(al_at_c<3>(mfn), int64_t{0}, al_len(al_at_c<3>(mfn)), AlMap{}),
+    xa_air_ra_chk_cc_roots(mfn, order),
     errs10
   );
   const auto errs12 = xa_air_ra_chk_moves_flags(
@@ -6966,5 +7007,118 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_list(al_sym("stress-x64"), b_stress_x64),
     al_list(al_sym("stress-a64"), b_stress_a64)
   );
+}
+
+/// Removes the occupancy entry for `vid` from `occ`.
+// local
+[[nodiscard]] AlVal xa_air_ra_occ_drop_vid(auto occ, int64_t vid, auto acc) {
+  if (al_is_null(occ)) {
+    return al_reverse(acc);
+  } else if (al_at_c<0>(al_tail(al_tail(al_head(occ)))) == vid) {
+    return xa_rev_prepend(acc, al_tail(occ));
+  } else {
+    return xa_air_ra_occ_drop_vid(al_tail(occ), vid, al_cons(al_head(occ), acc));
+  }
+}
+
+/// True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
+// local
+[[nodiscard]] AlVal xa_air_ra_recoal_has_reg_p(auto ps, auto reg_s, auto loc_map) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else if (al_equal(al_get(loc_map, al_head(ps)), reg_s)) {
+    return true;
+  } else {
+    return xa_air_ra_recoal_has_reg_p(al_tail(ps), reg_s, loc_map);
+  }
+}
+
+/// First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+// local
+[[nodiscard]] AlVal xa_air_ra_recoal_pick(auto ps, int64_t cur, auto elig, auto occ, auto rs, auto softv, int64_t vid, auto loc_map, auto idx_m) {
+  if (al_is_null(ps)) {
+    return int64_t{-1};
+  } else {
+    const auto l = al_get(loc_map, al_head(ps));
+    const auto r = al_if(al_is_str(l), [&]() { return al_get(idx_m, l); }, [&]() { return nullptr; });
+    if ((!al_is_null(r)) &&
+      (!(r == cur)) &&
+      (!((elig & al_shl(int64_t{1}, r)) == int64_t{0})) &&
+      al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs)) &&
+      (al_is_null(softv) ||
+        al_is_null(al_vec_ref(softv, r)) ||
+        (!(al_truthy(xa_air_ra_soft_hit_p(al_vec_ref(softv, r), vid, rs)))))) {
+      return r;
+    } else {
+      return xa_air_ra_recoal_pick(al_tail(ps), cur, elig, occ, rs, softv, vid, loc_map, idx_m);
+    }
+  }
+}
+
+/// Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+/// freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+[[nodiscard]] AlVal xa_air_ra_lx_recoal_loop(auto ivs, auto cx, auto loc_map, auto occ, int64_t used) {
+  if (al_is_null(ivs)) {
+    return loc_map;
+  } else {
+    const auto iv = al_head(ivs);
+    const auto vid = al_at_c<0>(iv);
+    const auto eout = xa_air_ra_iv_eout(iv);
+    const auto cur_s = [&]() -> AlVal {
+      if ((!al_is_null(eout)) &&
+        (al_at_c<2>(iv) >= int64_t{0}) &&
+        al_is_null(al_at_c<6>(iv)) &&
+        al_is_null(al_at_c<7>(iv)) &&
+        al_is_null(xa_air_ra_iv_tied2(iv)) &&
+        al_is_null(xa_air_ra_iv_croot(iv)) &&
+        (!(al_has(al_at_c<13>(cx), vid)))) {
+        return al_get(loc_map, vid);
+      } else {
+        return nullptr;
+      }
+    }();
+    if ((!al_is_str(cur_s)) ||
+      al_truthy(xa_air_ra_recoal_has_reg_p(xa_air_ra_iv_ein(iv), cur_s, loc_map)) ||
+      al_truthy(xa_air_ra_recoal_has_reg_p(eout, cur_s, loc_map)) ||
+      ((al_len(cx) > int64_t{16}) &&
+        al_truthy(xa_air_ra_recoal_has_reg_p(al_get(al_at_c<16>(cx), vid), cur_s, loc_map)))) {
+      return xa_air_ra_lx_recoal_loop(al_tail(ivs), cx, loc_map, occ, used);
+    } else {
+      const auto code = xa_air_ra_lx_cand_code(iv, al_at_c<3>(cx));
+      const auto cur = al_get(al_at_c<5>(cx), cur_s);
+      const auto rs = xa_air_ra_iv_ranges(iv);
+      const auto elig = al_if((al_is_null(code) || al_is_null(cur)), [&]() { return int64_t{0}; }, [&]() { return (xa_air_ra_bm_andnot(al_vec_ref(al_at_c<7>(cx), code), xa_air_ra_lx_clob_mask(iv, cx)) & used); });
+      const auto r = [&]() -> AlVal {
+        if (elig == int64_t{0}) {
+          return int64_t{-1};
+        } else {
+          return xa_air_ra_recoal_pick(
+            eout,
+            cur,
+            elig,
+            occ,
+            rs,
+            al_at_c<11>(cx),
+            vid,
+            loc_map,
+            al_at_c<5>(cx)
+          );
+        }
+      }();
+      if (r < int64_t{0}) {
+        return xa_air_ra_lx_recoal_loop(al_tail(ivs), cx, loc_map, occ, used);
+      } else {
+        const auto occ1 = al_vec_set(occ, cur, xa_air_ra_occ_drop_vid(al_vec_ref(occ, cur), vid, nullptr));
+        const auto occ2 = al_vec_set(occ1, r, al_cons(al_cons(al_at_c<3>(iv), al_cons(rs, iv)), al_vec_ref(occ1, r)));
+        return xa_air_ra_lx_recoal_loop(
+          al_tail(ivs),
+          cx,
+          al_put(loc_map, vid, al_vec_ref(al_at_c<4>(cx), r)),
+          occ2,
+          used
+        );
+      }
+    }
+  }
 }
 

@@ -182,7 +182,7 @@
              (has-t 0) (has-r 90) (has-b 180) (has-l 270) (t -1))))
         ((and (fx> n 3) (equal (sub t0 (fx- n 3) n) "deg"))
          (let ((ir (parse-int-strict (sub t0 0 (fx- n 3)))))
-           (if (not (car ir)) -2 (let ((r (mod (cdr ir) 360))) (if (fx< r 0) (fx+ r 360) r)))))
+           (if (not (car ir)) -2 (let ((r (fxmod (cdr ir) 360))) (if (fx< r 0) (fx+ r 360) r)))))
         ((or (and (fx> n 3) (equal (sub t0 (fx- n 3) n) "rad"))
              (and (fx> n 4) (or (equal (sub t0 (fx- n 4) n) "grad") (equal (sub t0 (fx- n 4) n) "turn")))) -2)
         (t -1))))
@@ -400,19 +400,21 @@
   ;; ---------------------------------------------------------------------------
   ;; Strip UTF-8 bidi overrides (U+202A..202E, U+2066..2069) & zero-width format chars (U+200B..200F).
   (def- strip-bidi-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
+    (if (fx>= i n)
+      (strbuf-to-str sb)
       (let ((b0 (byte s i)))
-        (if (and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128))
-          (let ((b2 (byte s (fx+ i 2))))
-            (if (or (and (fx>= b2 139) (fx<= b2 143)) (and (fx>= b2 170) (fx<= b2 174)))
-              (strip-bidi-go s (fx+ i 3) n sb)
-              (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0))))
-          (if (and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 129))
-            (let ((b2 (byte s (fx+ i 2))))
-              (if (and (fx>= b2 166) (fx<= b2 169))
-                (strip-bidi-go s (fx+ i 3) n sb)
-                (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0))))
-            (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))))
+        (cond
+          ((and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128))
+           (let ((b2 (byte s (fx+ i 2))))
+             (if (or (and (fx>= b2 139) (fx<= b2 143)) (and (fx>= b2 170) (fx<= b2 174)))
+               (strip-bidi-go s (fx+ i 3) n sb)
+               (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))
+          ((and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 129))
+           (let ((b2 (byte s (fx+ i 2))))
+             (if (and (fx>= b2 166) (fx<= b2 169))
+               (strip-bidi-go s (fx+ i 3) n sb)
+               (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))
+          (t (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))))
 
   ;; Unquote literal quoted string "..." or '...' (max 256 bytes); fails closed on url()/attr()/counter().
   (def- unquote-go ((s str) (i i64) (end i64) (sb !strbuf) (cnt i64)) -> (pair bool str)
@@ -487,8 +489,8 @@
           (let ((a (car (cdr pr))) (b (cdr (cdr pr))))
             (cond
               ((fx= a 0) (fx= idx b))
-              ((fx> a 0) (and (fx>= idx b) (fx= (mod (fx- idx b) a) 0)))
-              (t (and (fx<= idx b) (fx= (mod (fx- b idx) (fx- 0 a)) 0)))))))))
+              ((fx> a 0) (and (fx>= idx b) (fx= (fxmod (fx- idx b) a) 0)))
+              (t (and (fx<= idx b) (fx= (fxmod (fx- b idx) (fx- 0 a)) 0)))))))))
 
   ;; True if space-separated class list `cls` contains token `want`.
   (def- has-class-tok? ((cls str) (want str) (i i64) (n i64)) -> bool
@@ -821,16 +823,27 @@
   (def v15-paint-gradient-clip! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                                  (g CssGradient) (eff-op i64) (use-fx? bool)
                                  (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (let* ((cx0 (clampi rx0 0 bw)) (cy0 (clampi ry0 0 bh))
-           (cx1 (clampi rx1 cx0 bw)) (cy1 (clampi ry1 cy0 bh))
-           (x0 (clampi x cx0 cx1)) (y0 (clampi y cy0 cy1))
-           (x1 (clampi (fx+ x w) cx0 cx1)) (y1 (clampi (fx+ y h) cy0 cy1))
-           (op (clampi eff-op 0 255)))
-      (if (or (fx<= x1 x0) (fx<= y1 y0)) buf
-        (if use-fx?
-          (grad-rows! buf bw x0 y0 x1 y1 x y (imax 1 w) (imax 1 h) g op)
-          (let ((c0 (cssgradstop-rgba (at (cssgradient-stops g) 0))))
-            (blend-rect! buf bw x0 y0 x1 y1 c0 op))))))
+    (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
+            (fx<= w 0) (fx> w 1048576) (fx<= h 0) (fx> h 1048576)
+            (fx< x -1048576) (fx> x 1048576) (fx< y -1048576) (fx> y 1048576)
+            (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
+      buf
+      (let* ((cx0 (clampi rx0 0 bw))
+             (cy0 (clampi ry0 0 bh))
+             (cx1 (clampi rx1 cx0 bw))
+             (cy1 (clampi ry1 cy0 bh))
+             (x0 (clampi x cx0 cx1))
+             (y0 (clampi y cy0 cy1))
+             (x1 (clampi (fx+ x w) cx0 cx1))
+             (y1 (clampi (fx+ y h) cy0 cy1))
+             (op (clampi eff-op 0 255)))
+        (cond
+          ((or (fx<= x1 x0) (fx<= y1 y0)) buf)
+          (use-fx?
+           (grad-rows! buf bw x0 y0 x1 y1 x y (imax 1 w) (imax 1 h) g op))
+          (t
+           (let ((c0 (cssgradstop-rgba (at (cssgradient-stops g) 0))))
+             (blend-rect! buf bw x0 y0 x1 y1 c0 op)))))))
 
   ;; Paint clipped CSS gradient (when `use-fx?` is true) or stop-0 solid fallback into RGBA buf (caller charges budgets).
   (def v15-paint-gradient! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
@@ -885,33 +898,43 @@
                             (sh CssShadow) (eff-op i64)
                             (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)
                             (hx0 i64) (hy0 i64) (hx1 i64) (hy1 i64)) -> !u8-vec
-    (let* ((cx0 (clampi rx0 0 bw)) (cy0 (clampi ry0 0 bh))
-           (cx1 (clampi rx1 cx0 bw)) (cy1 (clampi ry1 cy0 bh))
+    (let* ((cx0 (clampi rx0 0 bw))
+           (cy0 (clampi ry0 0 bh))
+           (cx1 (clampi rx1 cx0 bw))
+           (cy1 (clampi ry1 cy0 bh))
            (sp (cssshadow-spread sh))
-           (ox (cssshadow-ox sh)) (oy (cssshadow-oy sh))
-           (sx (fx- (fx+ x ox) sp)) (sy (fx- (fx+ y oy) sp))
-           (sw (fx+ w (fxshl sp 1))) (shh (fx+ h (fxshl sp 1)))
+           (ox (cssshadow-ox sh))
+           (oy (cssshadow-oy sh))
+           (sx (fx- (fx+ x ox) sp))
+           (sy (fx- (fx+ y oy) sp))
+           (sw (fx+ w (fxshl sp 1)))
+           (shh (fx+ h (fxshl sp 1)))
            (op (clampi eff-op 0 255)))
-      (if (or (fx<= sw 0) (fx<= shh 0) (fx<= cx1 cx0) (fx<= cy1 cy0)) buf
+      (if (or (fx<= sw 0) (fx<= shh 0) (fx<= cx1 cx0) (fx<= cy1 cy0))
+        buf
         (let* ((bl (cssshadow-blur sh))
                (nr (if (fx= bl 0) 1 (imin 8 (imax 2 (fxshr bl 1)))))
                (col (cssshadow-rgba sh)))
           (if (cssshadow-inset sh)
-            (let ((x0 (clampi x cx0 cx1)) (y0 (clampi y cy0 cy1))
-                  (x1 (clampi (fx+ x w) cx0 cx1)) (y1 (clampi (fx+ y h) cy0 cy1)))
-              (if (or (fx<= x1 x0) (fx<= y1 y0)) buf
-                (if (and (fx= ox 0) (fx= oy 0) (fx= bl 0) (fx= sp 0))
-                  (blend-rect! buf bw x0 y0 x1 y1 col op)
-                  (let* ((t-w (imax 0 (fx+ (fx+ (imax 0 oy) bl) sp)))
-                         (b-w (imax 0 (fx+ (fx+ (imax 0 (fx- 0 oy)) bl) sp)))
-                         (l-w (imax 0 (fx+ (fx+ (imax 0 ox) bl) sp)))
-                         (r-w (imax 0 (fx+ (fx+ (imax 0 (fx- 0 ox)) bl) sp)))
-                         (ix0 (clampi (fx+ x l-w) x0 x1)) (iy0 (clampi (fx+ y t-w) y0 y1))
-                         (ix1 (clampi (fx- (fx+ x w) r-w) ix0 x1)) (iy1 (clampi (fx- (fx+ y h) b-w) iy0 y1))
-                         (sa (v15-div255-exact (fx* (fxand col 255) op)))
-                         (rcol (fxor (fxand col -256) sa)))
-                    (if (fx<= sa 0) buf
-                      (blend-frame-strips! buf bw x0 y0 x1 y1 ix0 iy0 ix1 iy1 rcol))))))
+            (let ((x0 (clampi x cx0 cx1))
+                  (y0 (clampi y cy0 cy1))
+                  (x1 (clampi (fx+ x w) cx0 cx1))
+                  (y1 (clampi (fx+ y h) cy0 cy1)))
+              (cond
+                ((or (fx<= x1 x0) (fx<= y1 y0)) buf)
+                ((and (fx= ox 0) (fx= oy 0) (fx= bl 0) (fx= sp 0))
+                 (blend-rect! buf bw x0 y0 x1 y1 col op))
+                (t
+                 (let* ((t-w (imax 0 (fx+ (fx+ (imax 0 oy) bl) sp)))
+                        (b-w (imax 0 (fx+ (fx+ (imax 0 (fx- 0 oy)) bl) sp)))
+                        (l-w (imax 0 (fx+ (fx+ (imax 0 ox) bl) sp)))
+                        (r-w (imax 0 (fx+ (fx+ (imax 0 (fx- 0 ox)) bl) sp)))
+                        (ix0 (clampi (fx+ x l-w) x0 x1)) (iy0 (clampi (fx+ y t-w) y0 y1))
+                        (ix1 (clampi (fx- (fx+ x w) r-w) ix0 x1)) (iy1 (clampi (fx- (fx+ y h) b-w) iy0 y1))
+                        (sa (v15-div255-exact (fx* (fxand col 255) op)))
+                        (rcol (fxor (fxand col -256) sa)))
+                   (if (fx<= sa 0) buf
+                     (blend-frame-strips! buf bw x0 y0 x1 y1 ix0 iy0 ix1 iy1 rcol))))))
             (shadow-bands-go! buf bw cx0 cy0 cx1 cy1 sx sy sw shh hx0 hy0 hx1 hy1
               (fx- nr 1) nr bl (fxand col -256) (fxand col 255) op 255))))))
 

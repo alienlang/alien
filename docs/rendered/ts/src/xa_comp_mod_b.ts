@@ -3020,13 +3020,13 @@ function xaUmacDeclCandP(s: unknown, n: bigint): boolean {
   }
 }
 
-/** Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`). */
+/** Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`). */
 // local
-function xaUmacPsSym(x: unknown, inQ: unknown, fl: bigint): bigint {
+function xaUmacPsSym(x: unknown, fl: bigint): bigint {
   const s = al_str(x);
   const n = al_len(s);
   if (((n >= 2n) && (al_at(s, 0n) === 95n) && (al_at(s, 1n) === 95n))) {
-    const fl1 = (al_truthy(inQ) ? fl : (fl | 2n));
+    const fl1 = (fl | 2n);
     if (((n >= 7n) &&
       (al_at(s, 4n) === 95n) &&
       al_truthy((() => {
@@ -3048,26 +3048,22 @@ function xaUmacPsSym(x: unknown, inQ: unknown, fl: bigint): bigint {
 
 /**
  * Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
- * (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
- * `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
- * atoms from masking subsequent elements.
+ * (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
+ * heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
  */
 // local
-function xaUmacPsWalk(x: unknown, inQ: unknown, isHd: unknown, stk: unknown, fl: bigint): bigint {
+function xaUmacPsWalk(x: unknown, isHd: unknown, stk: unknown, fl: bigint): bigint {
   if (pairp(x)) {
     const hd = head(x);
     const tl = tail(x);
-    if ((al_truthy(isHd) && (!al_truthy(inQ)) && al_eq(hd, sym("quote")))) {
-      return xaUmacPsWalk(tl, true, null, stk, fl);
-    } else if (pairp(hd)) {
+    if (pairp(hd)) {
       const hd0 = head(hd);
-      const isQ = (al_bool((!al_truthy(inQ))) && al_eq(hd0, sym("quote")));
       const fl1 = (
-        ((!al_truthy(inQ)) && (!al_truthy(isQ)) && symbolp(hd0) && (!(hd0 === null)))
+        (symbolp(hd0) && (!(hd0 === null)))
           ? (() => {
             const s = al_str(hd0);
             const n = al_len(s);
-            const fl0 = xaUmacPsSym(hd0, null, fl);
+            const fl0 = xaUmacPsSym(hd0, fl);
             if (al_truthy(xaUmacDeclCandP(s, n))) {
               return (fl0 | 4n);
             } else {
@@ -3076,44 +3072,38 @@ function xaUmacPsWalk(x: unknown, inQ: unknown, isHd: unknown, stk: unknown, fl:
           })()
           : fl
       );
-      if (al_truthy(isQ)) {
-        return xaUmacPsWalk(tail(hd), true, null, ((tl === null) ? stk : cons([tl, null, null], stk)), fl1);
-      } else {
-        return xaUmacPsWalk((((!al_truthy(inQ)) && symbolp(hd0)) ? tail(hd) : hd), inQ, al_bool((!((!al_truthy(inQ)) && symbolp(hd0)))), ((tl === null) ? stk : cons([tl, inQ, null], stk)), fl1);
-      }
+      return xaUmacPsWalk((symbolp(hd0) ? tail(hd) : hd), al_bool((!symbolp(hd0))), ((tl === null) ? stk : cons(cons(tl, null), stk)), fl1);
     } else if ((symbolp(hd) && (!(hd === null)))) {
-      const fl0 = xaUmacPsSym(hd, inQ, fl);
+      const fl0 = xaUmacPsSym(hd, fl);
       const fl1 = (
-        (al_truthy(isHd) &&
-          (!al_truthy(inQ)) &&
-          al_truthy(xaUmacDeclCandP(al_str(hd), al_len(al_str(hd)))))
+        (al_truthy(isHd) && al_truthy(xaUmacDeclCandP(al_str(hd), al_len(al_str(hd)))))
           ? (fl0 | 4n)
           : fl0
       );
-      return xaUmacPsWalk(tl, inQ, null, stk, fl1);
+      return xaUmacPsWalk(tl, null, stk, fl1);
     } else if (vecp(hd)) {
-      return xaUmacPsWalk(tl, inQ, null, xaUmacPushVecQ(hd, 0n, al_len(hd), inQ, stk), (fl | 1n));
+      return xaUmacPsWalk(tl, null, xaUmacPushVecQ(hd, 0n, al_len(hd), stk), (fl | 1n));
     } else if (f64p(hd)) {
-      return xaUmacPsWalk(tl, inQ, null, stk, (fl | 1n));
+      return xaUmacPsWalk(tl, null, stk, (fl | 1n));
     } else {
-      return xaUmacPsWalk(tl, inQ, null, stk, fl);
+      return xaUmacPsWalk(tl, null, stk, fl);
     }
   } else if ((symbolp(x) && (!(x === null)))) {
-    const fl1 = xaUmacPsSym(x, inQ, fl);
+    const fl1 = xaUmacPsSym(x, fl);
     if ((stk === null)) {
       return fl1;
     } else {
       const it = head(stk);
-      return xaUmacPsWalk(nth(0n, it), nth(1n, it), nth(2n, it), tail(stk), fl1);
+      return xaUmacPsWalk(head(it), tail(it), tail(stk), fl1);
     }
   } else if (vecp(x)) {
-    const s1 = xaUmacPushVecQ(x, 0n, al_len(x), inQ, stk);
+    const s1 = xaUmacPushVecQ(x, 0n, al_len(x), stk);
     const fl1 = (fl | 1n);
     if ((s1 === null)) {
       return fl1;
     } else {
       const it = head(s1);
-      return xaUmacPsWalk(nth(0n, it), nth(1n, it), nth(2n, it), tail(s1), fl1);
+      return xaUmacPsWalk(head(it), tail(it), tail(s1), fl1);
     }
   } else if (f64p(x)) {
     const fl1 = (fl | 1n);
@@ -3121,23 +3111,23 @@ function xaUmacPsWalk(x: unknown, inQ: unknown, isHd: unknown, stk: unknown, fl:
       return fl1;
     } else {
       const it = head(stk);
-      return xaUmacPsWalk(nth(0n, it), nth(1n, it), nth(2n, it), tail(stk), fl1);
+      return xaUmacPsWalk(head(it), tail(it), tail(stk), fl1);
     }
   } else if ((stk === null)) {
     return fl;
   } else {
     const it = head(stk);
-    return xaUmacPsWalk(nth(0n, it), nth(1n, it), nth(2n, it), tail(stk), fl);
+    return xaUmacPsWalk(head(it), tail(it), tail(stk), fl);
   }
 }
 
-/** Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`. */
+/** Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`. */
 // local
-function xaUmacPushVecQ(v: unknown, i: bigint, n: bigint, inQ: unknown, stk: unknown): unknown {
+function xaUmacPushVecQ(v: unknown, i: bigint, n: bigint, stk: unknown): unknown {
   if ((i >= n)) {
     return stk;
   } else {
-    return xaUmacPushVecQ(v, al_wrap((i + 1n)), n, inQ, cons([al_at(v, i), inQ, true], stk));
+    return xaUmacPushVecQ(v, al_wrap((i + 1n)), n, cons(cons(al_at(v, i), true), stk));
   }
 }
 
@@ -3145,7 +3135,7 @@ function xaUmacPushVecQ(v: unknown, i: bigint, n: bigint, inQ: unknown, stk: unk
 // local
 function xaUmacPrescanTopStk(forms: unknown, inMod: unknown, stk: unknown, fl: bigint): bigint {
   if ((!pairp(forms))) {
-    const fl1 = ((forms === null) ? fl : xaUmacPsWalk(forms, null, true, null, fl));
+    const fl1 = ((forms === null) ? fl : xaUmacPsWalk(forms, true, null, fl));
     if ((stk === null)) {
       return fl1;
     } else {
@@ -3158,10 +3148,8 @@ function xaUmacPrescanTopStk(forms: unknown, inMod: unknown, stk: unknown, fl: b
       const hd = head(f);
       const s = al_str(hd);
       const n = al_len(s);
-      const fl0 = xaUmacPsSym(hd, null, fl);
-      if (al_eq(hd, sym("quote"))) {
-        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), true, null, null, fl0));
-      } else if (((n === 6n) &&
+      const fl0 = xaUmacPsSym(hd, fl);
+      if (((n === 6n) &&
         al_truthy((() => {
           const c0 = al_at(s, 0n);
           return (al_bool((c0 === 109n)) || al_bool((c0 === 77n)));
@@ -3169,9 +3157,9 @@ function xaUmacPrescanTopStk(forms: unknown, inMod: unknown, stk: unknown, fl: b
         al_equal(stringDowncase(s), "module"))) {
         const fl1 = (al_truthy(inMod) ? (fl0 | 12n) : (fl0 | 8n));
         if (((!al_truthy(inMod)) && pairp(tail(f)))) {
-          return xaUmacPrescanTopStk(tail(tail(f)), true, cons(cons(rem, null), stk), xaUmacPsWalk(head(tail(f)), null, true, null, fl1));
+          return xaUmacPrescanTopStk(tail(tail(f)), true, cons(cons(rem, null), stk), xaUmacPsWalk(head(tail(f)), true, null, fl1));
         } else {
-          return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, null, fl1));
+          return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, fl1));
         }
       } else if (((n === 6n) &&
         al_truthy((() => {
@@ -3179,16 +3167,16 @@ function xaUmacPrescanTopStk(forms: unknown, inMod: unknown, stk: unknown, fl: b
           return (al_bool((c0 === 105n)) || al_bool((c0 === 73n)));
         })()) &&
         al_equal(stringDowncase(s), "import"))) {
-        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, null, (fl0 | 8n)));
+        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, (fl0 | 8n)));
       } else if (al_truthy(xaUmacDeclCandP(s, n))) {
         const low = stringDowncase(s);
         const fl1 = (al_truthy(xaNtHeadAnyP(low)) ? (fl0 | 16n) : fl0);
-        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, null, fl1));
+        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, fl1));
       } else {
-        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, null, fl0));
+        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(tail(f), null, null, fl0));
       }
     } else {
-      return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, null, true, null, fl));
+      return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, true, null, fl));
     }
   }
 }

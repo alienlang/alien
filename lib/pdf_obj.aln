@@ -183,28 +183,27 @@
       (octal-esc s (fx+ i 1) n (fx+ k 1) (fx+ (fx* acc 8) (fx- (byte s i) 48)))
       (values (fxand acc 255) i)))
 
-  ;; Handles the byte after a backslash at i, then continues the slow literal-string scan.
-  (def- lit-esc ((s str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> (values Obj i64)
-    (if (fx>= i n) (values (PErr "pdf: unterminated literal string") n)
-      (let ((c (byte s i)))
-        (case c
-          ((110) (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb 10)))
-          ((114) (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb 13)))
-          ((116) (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb 9)))
-          ((98) (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb 8)))
-          ((102) (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb 12)))
-          ((13) (lit-slow s (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) n depth sb))
-          ((10) (lit-slow s (fx+ i 1) n depth sb))
-          ((48 49 50 51 52 53 54 55)
-           (bind ((v i64) (j i64)) (octal-esc s i n 0 0) (lit-slow s j n depth (strbuf-push-byte! sb v))))
-          (else (lit-slow s (fx+ i 1) n depth (strbuf-push-byte! sb c)))))))
-
   ;; Slow literal-string path: balanced parentheses, escapes, and CR / CRLF end-of-line normalized to LF.
+  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
   (def- lit-slow ((s str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> (values Obj i64)
     (if (fx>= i n) (values (PErr "pdf: unterminated literal string") n)
       (let ((c (byte s i)))
         (case c
-          ((92) (lit-esc s (fx+ i 1) n depth sb))
+          ((92)
+           (let ((j (fx+ i 1)))
+             (if (fx>= j n) (values (PErr "pdf: unterminated literal string") n)
+               (let ((e (byte s j)))
+                 (case e
+                   ((110) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 10)))
+                   ((114) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 13)))
+                   ((116) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 9)))
+                   ((98) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 8)))
+                   ((102) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 12)))
+                   ((13) (lit-slow s (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)) n depth sb))
+                   ((10) (lit-slow s (fx+ j 1) n depth sb))
+                   ((48 49 50 51 52 53 54 55)
+                    (bind ((v i64) (k i64)) (octal-esc s j n 0 0) (lit-slow s k n depth (strbuf-push-byte! sb v))))
+                   (else (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb e))))))))
           ((40) (lit-slow s (fx+ i 1) n (fx+ depth 1) (strbuf-push-byte! sb 40)))
           ((41) (if (fx= depth 0) (values (PStr (strbuf-to-str sb)) (fx+ i 1))
                   (lit-slow s (fx+ i 1) n (fx- depth 1) (strbuf-push-byte! sb 41))))

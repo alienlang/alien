@@ -393,6 +393,29 @@
     (print (cat (if fast "PASS" "FAIL") " h3-ply-ascii-fan-time " (str ms) " ms (bound 1000 ms)"))
     (fx+ (if ok 0 1) (if fast 0 1))))
 
+;; Builds n disjoint triangles along X into pre-allocated position and index vectors.
+(def- fill-wasm-tris ((i i64) (n i64) (p !f64-vec) (t !i32-vec)) -> (values f64-vec i32-vec)
+  (if (fx>= i n) (values p t)
+    (let* ((x (f64 i)) (vo (fx* i 9)) (to (fx* i 3)) (v0 (fx* i 3))
+           ((p1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set p vo x) (fx+ vo 1) 0.0) (fx+ vo 2) 0.0))
+           ((p2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set p1 (fx+ vo 3) (f64+ x 0.5)) (fx+ vo 4) 1.0) (fx+ vo 5) 0.0))
+           ((p3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set p2 (fx+ vo 6) (f64+ x 0.5)) (fx+ vo 7) 0.0) (fx+ vo 8) 1.0))
+           ((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set t to v0) (fx+ to 1) (fx+ v0 1)) (fx+ to 2) (fx+ v0 2))))
+      (fill-wasm-tris (fx+ i 1) n p3 t1))))
+
+;; Regression: raytrace band-loop and bvh_build build-loop must stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- m15-wasm-stack-safety? () -> bool
+  (let ((rt-ok (match (rs/cornell-scene 64 64 1 2 7)
+                 ((res/Err _) nil)
+                 ((res/Ok sc) (fx= (len (rt/render-rgba sc)) (fx* 64 (fx* 64 4))))))
+        (bvh-ok (bind (p t) (fill-wasm-tris 0 4096 (f64-vec-make (fx* 4096 9) 0.0) (i32-vec-make (fx* 4096 3) 0))
+                  (match (mc/mesh-make p t)
+                    ((res/Err _) nil)
+                    ((res/Ok m) (match (bvh/bvh-build m)
+                                  ((res/Err _) nil)
+                                  ((res/Ok tree) (fx> (bvh/bvh-node-count tree) 1000))))))))
+    (and rt-ok bvh-ok)))
+
 ;; Light regression checks (every compile mode and qemu-aarch64).
 (def main () -> str (!io !fs-ro !try)
   (let ((fails (run-all (list (cons "c1-ply-duplicate-elements" c1-duplicate-elements?)
@@ -406,7 +429,8 @@
                               (cons "m11-transforms-and-format" m11-transforms-and-format?)
                               (cons "m12-subnormal-and-bounds" m12-subnormal-and-bounds?)
                               (cons "m13-tiny-unit-and-aniso" m13-tiny-unit-and-aniso?)
-                              (cons "m14-forged-bvh-config" m14-forged-bvh-config?))
+                              (cons "m14-forged-bvh-config" m14-forged-bvh-config?)
+                              (cons "m15-wasm-stack-safety" m15-wasm-stack-safety?))
                         (run-h3))))
     (if (fx= fails 0) "ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression checks"))))
 

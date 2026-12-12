@@ -143,19 +143,26 @@
       (pred-m0! buf i0 i1)
       (i32-vec-vp8l-xform mode buf i0 buf (fx- (fx- i0 w) 1) (fx- i1 i0))))
 
-  ;; Walks tile columns tx = 0..tw-1 on row y >= 1 (pixel x=0 already reconstructed).
+  ;; Scans consecutive tiles with identical predictor mode starting at tx+1.
+  (def- pred-coalesce-end ((tab i32-vec) (trow i64) (mode i64) (tx i64) (tw i64)) -> i64
+    (if (and (fx< tx tw) (fx= (fxand (fxshr (i32-vec-ref tab (fx+ trow tx)) 8) 255) mode))
+      (pred-coalesce-end tab trow mode (fx+ tx 1) tw)
+      tx))
+
+  ;; Walks tile columns tx = 0..tw-1 on row y >= 1, coalescing adjacent same-mode tiles into one R5 SIMD call.
   (def- pred-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
                          (shift i64) (tx i64) (tw i64)) -> !i32-vec
     (if (fx>= tx tw)
       buf
-      (let* ((x0 (if (fx= tx 0) 1 (fxshl tx shift)))
-             (xe (fxshl (fx+ tx 1) shift))
+      (let* ((mode (fxand (fxshr (i32-vec-ref tab (fx+ trow tx)) 8) 255))
+             (tx1 (pred-coalesce-end tab trow mode (fx+ tx 1) tw))
+             (x0 (if (fx= tx 0) 1 (fxshl tx shift)))
+             (xe (fxshl tx1 shift))
              (x1 (if (fx< xe w) xe w)))
         (if (fx>= x0 x1)
-          (pred-row-tiles! buf tab trow rbase w shift (fx+ tx 1) tw)
-          (let* ((mode (fxand (fxshr (i32-vec-ref tab (fx+ trow tx)) 8) 255))
-                 ((b1 !i32-vec) (pred-tile-run! buf mode (fx+ rbase x0) (fx+ rbase x1) w)))
-            (pred-row-tiles! b1 tab trow rbase w shift (fx+ tx 1) tw))))))
+          (pred-row-tiles! buf tab trow rbase w shift tx1 tw)
+          (pred-row-tiles! (pred-tile-run! buf mode (fx+ rbase x0) (fx+ rbase x1) w)
+                           tab trow rbase w shift tx1 tw)))))
 
   ;; Reconstructs rows y = 1..height-1 in place using tile-hoisted predictor loops.
   (def- pred-rows! ((buf !i32-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64) (y i64)) -> !i32-vec
@@ -181,17 +188,25 @@
   ;; In-place tile-hoisted, division-free inverse cross-color transform (RFC 9649 Section 3.5.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Walks horizontal tiles on one row in place, calling R5 SIMD cross-color (op 14) on non-identity tiles.
+  ;; Scans consecutive cross-color tiles with identical low-24-bit transform key, returning the first differing tidx.
+  (def- color-coalesce-end ((tab i32-vec) (k24 i64) (tidx i64) (i i64) (rend i64) (tw-px i64)) -> i64
+    (if (and (fx< i rend) (fx= (fxand (i32-vec-ref tab tidx) 16777215) k24))
+      (color-coalesce-end tab k24 (fx+ tidx 1) (fx+ i tw-px) rend tw-px)
+      tidx))
+
+  ;; Walks horizontal tiles on one row in place, coalescing identical-key runs into one R5 SIMD cross-color call.
   (def- color-row-tiles! ((buf !i32-vec) (tab i32-vec) (tidx i64) (i i64) (rend i64) (tw-px i64)) -> !i32-vec
     (if (fx>= i rend)
       buf
       (let* ((nt0 (fx+ i tw-px))
-             (nt (if (fx< nt0 rend) nt0 rend))
-             (k (i32-vec-ref tab tidx))
-             ((b1 !i32-vec) (if (fx= (fxand k 16777215) 0)
+             (k24 (fxand (i32-vec-ref tab tidx) 16777215))
+             (tidx2 (color-coalesce-end tab k24 (fx+ tidx 1) nt0 rend tw-px))
+             (nt1 (fx+ i (fx* (fx- tidx2 tidx) tw-px)))
+             (nt (if (fx< nt1 rend) nt1 rend))
+             ((b1 !i32-vec) (if (fx= k24 0)
                               buf
                               (i32-vec-vp8l-xform 14 buf i tab tidx (fx- nt i)))))
-        (color-row-tiles! b1 tab (fx+ tidx 1) nt rend tw-px))))
+        (color-row-tiles! b1 tab tidx2 nt rend tw-px))))
 
   ;; Applies tile-hoisted cross-color inverse across rows y = 0..height-1 in place.
   (def- undo-color! ((buf !i32-vec) (tab i32-vec) (w i64) (height i64) (shift i64) (tw i64) (y i64)) -> !i32-vec

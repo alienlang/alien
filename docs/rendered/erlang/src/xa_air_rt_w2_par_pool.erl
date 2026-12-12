@@ -1644,6 +1644,52 @@ xa_air_rt_w2p_pool_part_10() ->
         ],
         [
             routine,
+            "rt_w2p_pfold_take_err",
+            [[res_arr, i64], [errj, i64], [nchunks, i64], [mbytes, i64], [job, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[err_enc, i64, [loadx, i64, ['i64->ptr', res_arr], errj, 8, 0]], [j, i64, ['+', errj, 1]]],
+                [storex, i64, ['i64->ptr', res_arr], errj, 8, 0, 0],
+                [
+                    while,
+                    ['<', j, nchunks],
+                    [
+                        'let',
+                        [[e, i64, [loadx, i64, ['i64->ptr', res_arr], j, 8, 0]]],
+                        [
+                            'if',
+                            ['or', ['==', ['and', e, 7], 1], ['==', ['and', e, 7], 3]],
+                            ['call-void', "rt_w2p_msg_free", ['and', e, -8]]
+                        ],
+                        [storex, i64, ['i64->ptr', res_arr], j, 8, 0, 0]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ],
+                ['if', ['!=', mbytes, 0], ['sys-void', munmap, job, mbytes]],
+                [
+                    'let',
+                    [[one, i64, ['ptr->i64', [alloca, 8]]], [tcr, i64, ['tc-load', base]]],
+                    [store, i64, ['i64->ptr', one], 0, err_enc],
+                    [store, i64, ['i64->ptr', ['+', tcr, 69656]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tcr, 69664]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tcr, 69672]], 0, one],
+                    [store, i64, ['i64->ptr', ['+', tcr, 69680]], 0, 1],
+                    [store, i64, ['i64->ptr', ['+', tcr, 69688]], 0, 0]
+                ],
+                [
+                    'let*',
+                    [
+                        [err_msg, val, [call, "rt_w2p_pool_dec_out", err_enc, 0]],
+                        ['_clr', i64, [call, "rt_w2p_pool_rec_clear"]]
+                    ],
+                    [ret, err_msg]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w2p_pool_rec_clear",
             nil,
             '->',
@@ -3913,7 +3959,12 @@ xa_air_rt_w2p_pfold_piece_1() ->
                         ],
                         [
                             'let',
-                            [[cvec, val, [call, "rt_w2p_alloc_vec_nil", nchunks]], [ci, i64, 0], [errj, i64, -1]],
+                            [
+                                [cvec, val, [call, "rt_w2p_alloc_vec_nil", nchunks]],
+                                [ci, i64, 0],
+                                [errj, i64, -1],
+                                [err_msg, val, [nil]]
+                            ],
                             [
                                 while,
                                 ['<', ci, nchunks],
@@ -3942,16 +3993,9 @@ xa_air_rt_w2p_pfold_piece_1() ->
                                 [
                                     progn,
                                     ['if', ['!=', mbytes, 0], ['sys-void', munmap, job, mbytes]],
-                                    [
-                                        'let',
-                                        [[tc1, i64, ['tc-load', base]]],
-                                        [store, i64, ['i64->ptr', ['+', tc1, 69656]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc1, 69664]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc1, 69672]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc1, 69680]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc1, 69688]], 0, 0]
-                                    ]
-                                ]
+                                    ['let', [['_clr', i64, [call, "rt_w2p_pool_rec_clear"]]], ['set!', '_clr', 0]]
+                                ],
+                                ['set!', err_msg, [call, "rt_w2p_pfold_take_err", res_arr, errj, nchunks, mbytes, job]]
                             ],
                             [
                                 'let',
@@ -3979,13 +4023,16 @@ xa_air_rt_w2p_pfold_piece_1() ->
                                     ['>=', errj, 0],
                                     [
                                         'let',
-                                        [[tc2, i64, ['tc-load', base]]],
-                                        [store, i64, ['i64->ptr', ['+', tc2, 69656]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc2, 69664]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc2, 69672]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc2, 69680]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc2, 69688]], 0, 0],
-                                        ['call-void', "rt_w2p_pool_check_traps", res_arr, nchunks, ['if', ['!=', mbytes, 0], 1, 0], job, 0]
+                                        [
+                                            [
+                                                emsg,
+                                                val,
+                                                ['if', ['==', ['and', ['val->i64', err_msg], 7], 2], err_msg, [call, "rt_b_format_sexp", err_msg]]
+                                            ],
+                                            [av, ptr, [alloca, 8]]
+                                        ],
+                                        [store, val, av, 0, emsg],
+                                        ['call-void', "rt_b_error", 1, av]
                                     ]
                                 ],
                                 [ret, acc]

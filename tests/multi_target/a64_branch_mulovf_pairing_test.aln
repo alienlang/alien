@@ -1,0 +1,235 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/a64_branch_mulovf_pairing_test.aln -- End-to-end multi-target regression gate for AArch64
+;;; mul.ovf power-of-2/-1/0 strength reduction, bottom-tested tbz/cbz loop rotation, chunk-local external branch
+;;; veneer reuse, high-arity overflow-arg parity, ubfiz/cset-csel/tail-merge peepholes, and NEON
+;;; i64x2/f64x2 vector reductions.
+;;; Verifies x86-64 -O1 == x86-64 -O2 == AArch64 -O1 == AArch64 -O2 == AArch64 GC64K parity, disassembly
+;;; signatures, 4-target .o builds (linux/android/darwin/ios), and standalone alien-ir-verify --arch aarch64.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/a64_branch_mulovf_pairing_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Directory and file name joined.
+(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Prints one PASS/FAIL line and returns its failure count.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+  (if ok 0 1))
+
+;; Output of `/bin/sh -c cmd` (stdout, trimmed).
+(def- sh-out ((cmd str)) -> str !exec
+  (s/trim (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" cmd) "") 1)))
+
+;; An objdump binary that disassembles AArch64 ELF, or "".
+(def- find-a64-objdump () -> str !exec
+  (sh-out (cat "for b in objdump aarch64-linux-gnu-objdump llvm-objdump; do if command -v \"$b\" >/dev/null 2>&1; then "
+               "if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")))
+
+;; Compile src with extra flags, run it (optionally under runner), and return `(ok . trimmed-output)`.
+(def- build-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (if (null runner) (list bin) (append runner (list bin))))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Part 1 of corpus: checked arithmetic pow2/-1/0/general boundaries, fixnum-to-BigInt promotion, and ubfiz bitfields.
+(def- corpus-mul-ubfiz () -> str
+  (cat "(def mul-ovf-edges ((x int)) -> list\n"
+       "  (list (* x 0) (* 0 x) (* x 1) (* 1 x) (* x -1) (* -1 x)\n"
+       "        (* x 2) (* x 4) (* x 8) (* x 16) (* x 64) (* x 256)\n"
+       "        (* x 4294967296) (* x 576460752303423488)\n"
+       "        (* x 3) (* x -3) (* x 7)))\n"
+       "(def mul-edge-loop ((xs list) (acc list)) -> list\n"
+       "  (if (null xs) (reverse acc)\n"
+       "    (mul-edge-loop (cdr xs) (cons (mul-ovf-edges (car xs)) acc))))\n"
+       "(def mul-edge-suite () -> list\n"
+       "  (mul-edge-loop (list 0 1 -1 2 -2 7 -7 123456789 -123456789\n"
+       "                       1152921504606846975 -1152921504606846976\n"
+       "                       576460752303423487 -576460752303423488\n"
+       "                       288230376151711743 -288230376151711744) nil))\n"
+       "(def- ubfiz-leaf ((x i64) (y i64)) -> i64\n"
+       "  (fx+ (fxand (fxshl x 3) 255) (fxand (fxshl y 5) 1023)))\n"
+       "(def ubfiz-mix ((x i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i 128) acc\n"
+       "    (let* ((u (ubfiz-leaf x i))\n"
+       "           (a (fxand (fxshl x 3) 248))\n"
+       "           (b (fxand (fxshl x 2) 124))\n"
+       "           (c (fxand (fxshl x 5) 992))\n"
+       "           (d (fxand (fxshl x 4) 7))\n"
+       "           (nx (fx+ (fxxor x (fxshl i 1)) (fx- a b))))\n"
+       "      (ubfiz-mix nx (fx+ i 1) (fx+ acc (fx+ u (fx+ a (fx+ b (fx+ c d)))))))))\n"
+       "(def abs-cneg-loop ((x i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let* ((ax (if (fx< x 0) (fx- 0 x) x))\n"
+       "           (nx (fx- (fxxor x 131071) (fx* n 97))))\n"
+       "      (abs-cneg-loop nx (fx- n 1) (fx+ acc ax)))))\n"
+       "(def cset-chain-fn ((x i64) (a i64) (b i64) (c i64) (d i64)) -> list\n"
+       "  (let* ((cond-p (fx= x 7))\n"
+       "         (r1 (if cond-p a b))\n"
+       "         (r2 (if cond-p c d))\n"
+       "         (r3 (if cond-p (fx+ a c) (fx- b d))))\n"
+       "    (list r1 r2 r3)))\n"
+       "(def mv-ret-pair ((x i64) (y i64)) -> (values i64 i64 i64)\n"
+       "  (values (fx+ x y) (fx- x y) (fx* x 3)))\n"))
+
+;; Part 2 of corpus: bottom-tested tbz/cbz loops, >16-arg GPR/f64 overflow pairing, const-tail merge, and NEON reductions.
+(def- corpus-loops-args-neon () -> str
+  (cat "(def tbz-rot-loop ((i i64) (s i64)) -> i64\n"
+       "  (if (fx>= i 0) s\n"
+       "    (tbz-rot-loop (fx+ i 1) (fxxor (fx* s 33) (fx+ i 997)))))\n"
+       "(def cbz-rot-loop ((n i64) (s i64)) -> i64\n"
+       "  (if (fx= n 0) s\n"
+       "    (cbz-rot-loop (fx- n 1) (fx+ (fxxor s n) (fxshl n 2)))))\n"
+       "(def many-gpr-args ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+       "                    (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)\n"
+       "                    (a16 i64) (a17 i64)) -> i64\n"
+       "  (if (fx<= a0 0)\n"
+       "    (fx+ a1 (fx+ (fx* a2 2) (fx+ (fx* a3 3) (fx+ (fx* a4 4) (fx+ (fx* a5 5)\n"
+       "      (fx+ (fx* a6 6) (fx+ (fx* a7 7) (fx+ (fx* a8 8) (fx+ (fx* a9 9)\n"
+       "      (fx+ (fx* a10 10) (fx+ (fx* a11 11) (fx+ (fx* a12 12) (fx+ (fx* a13 13)\n"
+       "      (fx+ (fx* a14 14) (fx+ (fx* a15 15) (fx+ (fx* a16 16) (fx* a17 17)))))))))))))))))\n"
+       "    (let ((xs (list a8 a9 a10 a11)))\n"
+       "      (fx+ (len xs)\n"
+       "        (many-gpr-args (fx- a0 1) a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 (fx+ a1 1))))))\n"
+       "(def- many-f64-inner ((n i64) (acc f64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)\n"
+       "                      (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64) (f14 f64) (f15 f64)\n"
+       "                      (f16 f64) (f17 f64) (f18 f64) (f19 f64) (f20 f64) (f21 f64) (f22 f64) (f23 f64)) -> f64\n"
+       "  (if (fx<= n 0)\n"
+       "    (f64+ acc\n"
+       "      (f64+ (f64+ (f64+ (f64+ f0 f1) (f64+ f2 f3)) (f64+ (f64+ f4 f5) (f64+ f6 f7)))\n"
+       "            (f64+ (f64+ (f64+ f8 f9) (f64+ f10 f11)) (f64+ (f64+ (f64+ f12 f13) (f64+ f14 f15))\n"
+       "                  (f64+ (f64+ (f64+ f16 f17) (f64+ f18 f19)) (f64+ (f64+ f20 f21) (f64+ f22 f23)))))))\n"
+       "    (many-f64-inner (fx- n 1) (f64+ acc 0.25) f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15\n"
+       "      f16 f17 f18 f19 f20 f21 f22 f23 (f64+ f0 0.5))))\n"
+       "(def many-f64-args ((x f64)) -> f64\n"
+       "  (many-f64-inner 4 0.0 x (f64+ x 1.0) (f64+ x 2.0) (f64+ x 3.0) (f64+ x 4.0) (f64+ x 5.0)\n"
+       "    (f64+ x 6.0) (f64+ x 7.0) (f64+ x 8.0) (f64+ x 9.0) (f64+ x 10.0) (f64+ x 11.0)\n"
+       "    (f64+ x 12.0) (f64+ x 13.0) (f64+ x 14.0) (f64+ x 15.0) (f64+ x 16.0) (f64+ x 17.0)\n"
+       "    (f64+ x 18.0) (f64+ x 19.0) (f64+ x 20.0) (f64+ x 21.0) (f64+ x 22.0) (f64+ x 23.0)))\n"
+       "(def const-tail-sym ((k i64)) -> sym\n"
+       "  (cond\n"
+       "    ((fx= k 0) 'alpha)\n"
+       "    ((fx= k 1) 'beta)\n"
+       "    ((fx= k 2) 'alpha)\n"
+       "    ((fx= k 3) 'beta)\n"
+       "    ((fx= k 4) 'alpha)\n"
+       "    (t 'gamma)))\n"
+       "(def const-tail-loop ((ks list) (acc list)) -> list\n"
+       "  (if (null ks) (reverse acc)\n"
+       "    (const-tail-loop (cdr ks) (cons (const-tail-sym (car ks)) acc))))\n"
+       "(def vec-prod-i64 ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (vec-prod-i64 v (fx+ i 1) n (fx* acc (i64-vec-ref v i)))))\n"
+       "(def vec-prod-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i n) acc (vec-prod-f64 v (fx+ i 1) n (f64* acc (f64-vec-ref v i)))))\n"
+       "(def run-all () -> i64 !io\n"
+       "  (bind (p q r) (mv-ret-pair 41 19)\n"
+       "    (let* ((iv (i64-vec-from-list (list 2 -3 5 7 -11 13 17 19)))\n"
+       "           (fv (f64-vec-from-list (list 1.5 -2.25 4.0 0.5 1.25 -0.5 2.0 3.0)))\n"
+       "           (res (list\n"
+       "                  (mul-edge-suite)\n"
+       "                  (ubfiz-mix 19 0 0)\n"
+       "                  (abs-cneg-loop -17 120 0)\n"
+       "                  (cset-chain-fn 7 10 20 30 40)\n"
+       "                  (cset-chain-fn 8 10 20 30 40)\n"
+       "                  (list p q r)\n"
+       "                  (tbz-rot-loop -500 1)\n"
+       "                  (tbz-rot-loop 0 9)\n"
+       "                  (cbz-rot-loop 500 3)\n"
+       "                  (cbz-rot-loop 0 11)\n"
+       "                  (many-gpr-args 25 1 2 3 4 5 6 7 0 0 0 0 12 13 14 15 16 17)\n"
+       "                  (f64->bits (many-f64-args 1.0))\n"
+       "                  (const-tail-loop (list 0 1 2 3 4 5) nil)\n"
+       "                  (vec-prod-i64 iv 0 8 1)\n"
+       "                  (f64->bits (vec-prod-f64 fv 0 8 1.0)))))\n"
+       "      (print (format-sexp res)) 0)))\n"
+       "(run-all)\n"))
+
+;; Verify object builds for all 4 AArch64 targets.
+(def- check-targets ((alien str) (src str) (work str) (tgts (list str)) (fails i64)) -> i64 (!io !exec)
+  (if (null tgts)
+    fails
+    (let* ((t0 (car tgts))
+           (out (join-path work (cat t0 "_opt_o2.o")))
+           (r (sh/exec-cmd (list alien "--file" src "--target" t0 "-O2" "--out-obj" out) ""))
+           (f (ck (fx= (vec-ref r 0) 0) (cat "target .o build: " t0) (cat (vec-ref r 1) (vec-ref r 2)))))
+      (check-targets alien src work (cdr tgts) (fx+ fails f)))))
+
+;; Disassembly regexes verifying the new AArch64 codegen patterns actually emit in real compiled code.
+(def- check-disasm ((od str) (bin str)) -> i64 (!io !exec)
+  (let* ((d (sh-out (cat od " -d " bin)))
+         (pats (list
+                 (cons "mul.ovf pow2 -> cmp ... asr #3" "cmp\tx[0-9]+, x[0-9]+, asr #3")
+                 (cons "lsl+and -> ubfiz" "ubfiz\tx[0-9]+, x[0-9]+, #[0-9]+, #[0-9]+")
+                 (cons "bottom-tested tbz/tbnz loop rotation" "tbnz\tx[0-9]+, #63,")
+                 (cons "neg+cset+cmp+csel -> cneg" "cneg\tx[0-9]+, x[0-9]+,")
+                 (cons "chunk-local short b.ls stack-check veneer reuse" "b\\.ls\t[0-9a-f]+ <[^>]+\\+0x[0-9a-f]+>"))))
+    (check-disasm-loop d pats 0)))
+
+;; Loop checking each `(label . grep-ere)` against disassembly text `d`.
+(def- check-disasm-loop ((d str) (pats (list (pair str str))) (fails i64)) -> i64 (!io !exec)
+  (if (null pats)
+    fails
+    (let* ((p (car pats))
+           (r (sh/exec-cmd (list "/bin/sh" "-c" (cat "grep -qE '" (cdr p) "'")) d))
+           (f (ck (fx= (vec-ref r 0) 0) (cat "disasm: " (car p)) (cdr p))))
+      (check-disasm-loop d (cdr pats) (fx+ fails f)))))
+
+;; Main test suite driver.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (od (find-a64-objdump))
+         (src (join-path work "a64_opt_corpus.aln"))
+         (_w (write-file src (cat (corpus-mul-ubfiz) (corpus-loops-args-neon))))
+         (rx1 (build-run alien src (join-path work "x64_o1") (list "-O1") nil))
+         (base (cdr rx1))
+         (f0 (ck (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
+         (rx2 (build-run alien src (join-path work "x64_o2") (list "-O2") nil))
+         (f1 (ck (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
+         (a2-bin (join-path work "a64_o2"))
+         (f2 (if (null qemu)
+               (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") 0)
+               (let* ((a1 (build-run alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu)))
+                      (a2 (build-run alien src a2-bin (list "--target" "aarch64-linux" "-O2" "-g") (list qemu)))
+                      (ag (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "")))
+                 (fx+ (ck (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
+                   (fx+ (ck (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 -g == x86-64 -O1" (cdr a2))
+                        (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
+                          "aarch64 -O2 --gc-size 65536 == x86-64 -O1" (vec-ref ag 1)))))))
+         (tgts (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios"))
+         (f3 (check-targets alien src work tgts 0))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f4 (ck (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (f5 (if (or (fx= (len od) 0) (null qemu))
+               (progn (print "[SKIP] AArch64 disasm check: objdump or qemu binary missing") 0)
+               (check-disasm od a2-bin)))
+         (st (sh/exec-cmd (list comp "--call" "xa-be-a64-opt-codegen-selftest") ""))
+         (f6 (ck (and (fx= (vec-ref st 0) 0) (equal (s/trim (vec-ref st 1)) "t"))
+               "xa-be-a64-opt-codegen-selftest" (cat (vec-ref st 1) (vec-ref st 2))))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 (fx+ f5 f6)))))
+    (print (if (fx= tot 0) "a64_branch_mulovf_pairing_test: PASS"
+             (cat "a64_branch_mulovf_pairing_test: FAIL (" (str tot) " check(s))")))
+    (if (fx= tot 0) 0 1)))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (pairp args)
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-bmp-cg" (lambda ((wd str)) (run-suite wd))))))

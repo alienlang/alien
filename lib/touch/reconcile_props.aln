@@ -7,8 +7,10 @@
 (module touch.reconcile_props
   (import touch.proto_ids :as p)
   (import touch.ui :as ui)
+  (import touch.codec :as cod)
   (export sort-props-i32 keep-props-i32 sort-props-str keep-props-str
-          field-text-default sort-binds)
+          field-text-default sort-binds
+          diff-props-i32 diff-props-str diff-binds)
 
   ;; Sort PropI32 list by ascending prop-id using insertion sort.
   (def- insert-prop-i32-sorted ((x ui/PropI32) (xs (list ui/PropI32))) -> (list ui/PropI32)
@@ -94,4 +96,122 @@
       ((null xs) nil)
       ((= (ui/eventbind-handler-id (car xs)) 0) (sort-binds (cdr xs)))
       ((null (cdr xs)) xs)
-      (t (insert-bind-sorted (car xs) (sort-binds (cdr xs)))))))
+      (t (insert-bind-sorted (car xs) (sort-binds (cdr xs))))))
+
+  ;; Comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits so respelling never emits SET_PROP_I32.
+  (def- prop-i32-bits ((pid i64) (v i64)) -> i64
+    (if (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA)) (= pid (p/AM-PROP-BORDER-RGBA))
+            (= pid (p/AM-PROP-FIELD-ID)))
+      (cod/u32-bits v)
+      v))
+
+  ;; Diff two sorted PropI32 lists in ascending prop-id order (never unsetting TEXT_REV/FIELD_ID on TEXT_FIELD).
+  (def diff-props-i32 ((nid i64) (is-tf bool) (old (list ui/PropI32)) (cur (list ui/PropI32))
+                       (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let ((c (car cur)))
+         (diff-props-i32 nid is-tf nil (cdr cur)
+                         (cons (cod/BpSetPropI32 nid (ui/propi32-prop-id c) (ui/propi32-val c)) acc))))
+      ((null cur)
+       (let* ((o (car old))
+              (pid (ui/propi32-prop-id o))
+              (skip (and is-tf (or (= pid (p/AM-PROP-TEXT-REV)) (= pid (p/AM-PROP-FIELD-ID))))))
+         (diff-props-i32 nid is-tf (cdr old) nil
+                         (if skip acc (cons (cod/BpUnsetProp nid pid) acc)))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (opid (ui/propi32-prop-id o))
+              (cpid (ui/propi32-prop-id c)))
+         (cond
+           ((= opid cpid)
+            (let ((nacc (if (= (prop-i32-bits cpid (ui/propi32-val o)) (prop-i32-bits cpid (ui/propi32-val c)))
+                          acc
+                          (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))
+              (diff-props-i32 nid is-tf (cdr old) (cdr cur) nacc)))
+           ((< opid cpid)
+            (let ((skip (and is-tf (or (= opid (p/AM-PROP-TEXT-REV)) (= opid (p/AM-PROP-FIELD-ID))))))
+              (diff-props-i32 nid is-tf (cdr old) cur
+                              (if skip acc (cons (cod/BpUnsetProp nid opid) acc)))))
+           (t
+            (diff-props-i32 nid is-tf old (cdr cur)
+                            (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))))))
+
+  ;; Diff two sorted PropStr lists in ascending prop-id order (never unsetting TEXT on TEXT_FIELD).
+  (def diff-props-str ((nid i64) (is-tf bool) (force-text bool)
+                       (old (list ui/PropStr)) (cur (list ui/PropStr))
+                       (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let* ((c (car cur))
+              (hold (and is-tf (= (ui/propstr-prop-id c) (p/AM-PROP-TEXT)) (not force-text))))
+         (diff-props-str nid is-tf force-text nil (cdr cur)
+                         (if hold
+                           acc
+                           (cons (cod/BpSetPropStr nid (ui/propstr-prop-id c) (ui/propstr-val c)) acc)))))
+      ((null cur)
+       (let* ((o (car old))
+              (pid (ui/propstr-prop-id o))
+              (skip (and is-tf (= pid (p/AM-PROP-TEXT)))))
+         (diff-props-str nid is-tf force-text (cdr old) nil
+                         (if skip acc (cons (cod/BpUnsetProp nid pid) acc)))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (opid (ui/propstr-prop-id o))
+              (cpid (ui/propstr-prop-id c)))
+         (cond
+           ((= opid cpid)
+            (let* ((same (equal (ui/propstr-val o) (ui/propstr-val c)))
+                   (emit (if (and is-tf (= cpid (p/AM-PROP-TEXT)))
+                           force-text
+                           (not same)))
+                   (nacc (if emit
+                           (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc)
+                           acc)))
+              (diff-props-str nid is-tf force-text (cdr old) (cdr cur) nacc)))
+           ((< opid cpid)
+            (let ((skip (and is-tf (= opid (p/AM-PROP-TEXT)))))
+              (diff-props-str nid is-tf force-text (cdr old) cur
+                              (if skip acc (cons (cod/BpUnsetProp nid opid) acc)))))
+           (t
+            (let ((hold (and is-tf (= cpid (p/AM-PROP-TEXT)) (not force-text))))
+              (diff-props-str nid is-tf force-text old (cdr cur)
+                              (if hold
+                                acc
+                                (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc))))))))))
+
+  ;; Diff two sorted EventBind lists in strictly ascending ev-kind order.
+  (def diff-binds ((nid i64) (old (list ui/EventBind)) (cur (list ui/EventBind))
+                   (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let ((c (car cur)))
+         (diff-binds nid nil (cdr cur)
+                     (cons (cod/BpBindEvent nid (ui/eventbind-ev-kind c)
+                                            (ui/eventbind-handler-id c)) acc))))
+      ((null cur)
+       (let ((o (car old)))
+         (diff-binds nid (cdr old) nil
+                     (cons (cod/BpBindEvent nid (ui/eventbind-ev-kind o) 0) acc))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (ok (ui/eventbind-ev-kind o))
+              (ck (ui/eventbind-ev-kind c)))
+         (cond
+           ((= ok ck)
+            (let ((nacc (if (= (ui/eventbind-handler-id o) (ui/eventbind-handler-id c))
+                          acc
+                          (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc))))
+              (diff-binds nid (cdr old) (cdr cur) nacc)))
+           ((< ok ck)
+            (diff-binds nid (cdr old) cur
+                        (cons (cod/BpBindEvent nid ok 0) acc)))
+           (t
+            (diff-binds nid old (cdr cur)
+                        (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc)))))))))

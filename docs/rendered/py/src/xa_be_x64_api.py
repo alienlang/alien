@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -953,7 +953,7 @@ def xa_be_x64_steady_prescan(xs, prev, stubs, jccs, flags):
             f2 = (
                 (f1 | 2)
                 if (al_num_eq((f1 & 2), 0) and
-                    al_truthy(xa_be_x64_peep_rt_sv_p(tgt)) and
+                    al_truthy(xa_be_x64_tco_rt_ok_p(tgt)) and
                     (not (xa_be_x64_rtc_epi((
                         tail(tail(xs))
                         if (pairp(tail(xs)) and al_truthy(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))
@@ -1010,6 +1010,15 @@ def xa_be_x64_steady_peep(ir, fr, has_fp_get_p, call_arity_m, safe_min, cmod_out
         else:
             return ir1
 
+# Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
+# memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
+# stay calls so runtime backtraces preserve the calling frame.
+def xa_be_x64_tco_rt_ok_p(lbl):
+    return (
+        stringp(lbl) and
+        (al_equal(lbl, "rt_alloc") or (al_equal(lbl, "rt_alloc_slow") or al_equal(lbl, "rt_b_cons")))
+    )
+
 # True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 # passing the same test), so a list without one is kept as is.
 def xa_be_x64_rt_tailcall_any_p(xs):
@@ -1027,7 +1036,7 @@ def xa_be_x64_rt_tailcall_any_p(xs):
                             if (pairp(tail(xs)) and al_truthy(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))
                             else tail(xs)
                         ))
-                    if al_truthy(xa_be_x64_peep_rt_sv_p(nth(1, ins)))
+                    if al_truthy(xa_be_x64_tco_rt_ok_p(nth(1, ins)))
                     else None
                 )
                 if al_num_eq(head(ins), 9)
@@ -1044,7 +1053,7 @@ def xa_be_x64_rt_tailcall(xs, acc):
         return reverse(acc)
     else:
         ins = head(xs)
-        if (al_num_eq(head(ins), 9) and al_truthy(xa_be_x64_peep_rt_sv_p(nth(1, ins)))):
+        if (al_num_eq(head(ins), 9) and al_truthy(xa_be_x64_tco_rt_ok_p(nth(1, ins)))):
             r1 = (
                 tail(tail(xs))
                 if (pairp(tail(xs)) and al_truthy(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))

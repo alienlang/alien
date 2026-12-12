@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -375,7 +375,7 @@ def xa_nt_chk_field(rest):
     else:
         return xa_nt_err("expected (newtype Name BaseType [field-name])")
 
-# Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+# Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 def xa_nt_len_slot(t0):
     hn0 = xa_nt_head_name(t0)
     hn = (
@@ -385,13 +385,26 @@ def xa_nt_len_slot(t0):
     )
     if (hn is None):
         return None
-    elif (al_equal(hn, "vec") and al_equal(xa_list_len(t0), 3)):
+    elif (al_truthy(xa_str_in(hn, "vec", "vector")) and al_equal(xa_list_len(t0), 3)):
         return nth(2, t0)
     elif (al_truthy(xa_str_in(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) and
         al_equal(xa_list_len(t0), 2)):
         return nth(1, t0)
     else:
         return None
+
+# Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+def xa_nt_chk_len_expr(stk, tps):
+    if (stk is None):
+        return True
+    else:
+        e = head(stk)
+        if (symbolp(e) and (not (e is None)) and al_truthy(member(string_downcase(str(e)), tps))):
+            return xa_nt_err(("length parameter " + (format_sexp(e) + " is not supported in a newtype header")))
+        elif pairp(e):
+            return xa_nt_chk_len_expr(cons(head(e), cons(tail(e), tail(stk))), tps)
+        else:
+            return xa_nt_chk_len_expr(tail(stk), tps)
 
 # Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17).
 def xa_nt_chk_no_len_param(stk, tps):
@@ -400,9 +413,8 @@ def xa_nt_chk_no_len_param(stk, tps):
     else:
         t0 = head(stk)
         ls = xa_nt_len_slot(t0)
-        if (symbolp(ls) and (not (ls is None)) and al_truthy(member(string_downcase(str(ls)), tps))):
-            return xa_nt_err(("length parameter " + (format_sexp(ls) + " is not supported in a newtype header")))
-        elif (pairp(t0) and al_truthy(xa_proper_list_p(t0))):
+        _l = (True if (ls is None) else xa_nt_chk_len_expr([ls], tps))
+        if (pairp(t0) and al_truthy(xa_proper_list_p(t0))):
             return xa_nt_chk_no_len_param(xa_rev_prepend(t0, tail(stk)), tps)
         else:
             return xa_nt_chk_no_len_param(tail(stk), tps)
@@ -2028,8 +2040,12 @@ def xa_nt_rw_binds(bs, stbl, acc):
         return xa_rev_prepend(acc, bs)
     elif al_truthy(xa_nt_typed_bind_p(head(bs))):
         b = head(bs)
+        lhs = head(b)
         return xa_nt_rw_binds(tail(bs), stbl, cons(
-            cons([head(head(b)), xa_nt_rw_type(nth(1, head(b)), stbl)], xa_nt_rw_list(tail(b), stbl, None)),
+            cons(
+                cons(head(lhs), cons(xa_nt_rw_type(nth(1, lhs), stbl), xa_nt_rw_list(tail(tail(lhs)), stbl, None))),
+                xa_nt_rw_list(tail(b), stbl, None)
+            ),
             acc
         ))
     elif (pairp(head(bs)) and
@@ -2042,7 +2058,7 @@ def xa_nt_rw_binds(bs, stbl, acc):
     else:
         return xa_nt_rw_binds(tail(bs), stbl, cons(head(bs), acc))
 
-# True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+# True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 def xa_nt_typed_bind_p(b):
     return (
         (
@@ -2050,7 +2066,7 @@ def xa_nt_typed_bind_p(b):
                 (
                     (
                         (
-                            al_equal(xa_list_len(head(b)), 2) and
+                            al_bool((xa_list_len(head(b)) >= 2)) and
                             (symbolp(head(head(b))) and al_bool((not (head(head(b)) is None))))
                         )
                         if al_truthy(xa_proper_list_p(head(b)))
@@ -2069,7 +2085,7 @@ def xa_nt_typed_bind_p(b):
         else None
     )
 
-# Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+# Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 def xa_nt_rw_expr(e, stbl):
     hn = xa_nt_head_name(e)
     if (pairp(e) is None):
@@ -2088,8 +2104,13 @@ def xa_nt_rw_expr(e, stbl):
         )
     elif (al_equal(hn, "lambda") and pairp(tail(e)) and al_truthy(xa_proper_list_p(nth(1, e)))):
         return cons(head(e), cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_tail(tail(tail(e)), stbl)))
-    elif (al_truthy(xa_str_in(hn, "let", "let*")) and pairp(tail(e))):
+    elif (al_truthy(xa_str_in(hn, "let", "let*", "par-let")) and pairp(tail(e))):
         return cons(head(e), cons(xa_nt_rw_binds(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None)))
+    elif (al_truthy(xa_str_in(hn, "bind", "mv-let")) and pairp(tail(e))):
+        return cons(
+            head(e),
+            cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None))
+        )
     elif (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
         pairp(tail(e)) and
         (xa_nt_carrier_p(e) is None)):
@@ -2131,12 +2152,51 @@ def xa_nt_rw_list(xs, stbl, acc):
     else:
         return xa_nt_rw_list(tail(xs), stbl, cons(xa_nt_rw_expr(head(xs), stbl), acc))
 
+# Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
+# fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
+def xa_nt_rw_top_list(forms, stbl, acc):
+    if (forms is None):
+        return reverse(acc)
+    elif (pairp(forms) is None):
+        return xa_rev_prepend(acc, forms)
+    else:
+        e = head(forms)
+        hn = xa_nt_head_name(e)
+        ne = ((
+            lambda tpset:
+                (
+                    lambda fs:
+                        cons(head(e), cons(nth(1, e), xa_nt_rw_params(fs, stbl, None)))
+                )(xa_mac_rewrite_fields_type_promote(xa_mac_struct_fields_in_with(e, stbl, tpset), stbl, tpset, None))
+        )(xa_str_list_to_avl(nth(2, xa_parse_type_hdr(nth(1, e), "Struct error")), None)) if (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
+            pairp(tail(e)) and
+            al_truthy(xa_proper_list_p(e)) and
+            (xa_nt_carrier_p(e) is None)) else ((
+            lambda tpset:
+                cons(head(e), cons(nth(1, e), xa_nt_rw_top_variants(tail(tail(e)), stbl, tpset, None)))
+        )(xa_str_list_to_avl(nth(2, xa_parse_type_hdr(nth(1, e), "Data error")), None)) if (al_truthy(xa_str_in(hn, "data", "defdata")) and
+            pairp(tail(e)) and
+            al_truthy(xa_proper_list_p(e))) else xa_nt_rw_expr(e, stbl)))
+        return xa_nt_rw_top_list(tail(forms), stbl, cons(ne, acc))
+
+# Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
+def xa_nt_rw_top_variants(vs, stbl, tpset, acc):
+    if (vs is None):
+        return reverse(acc)
+    elif (pairp(vs) is None):
+        return xa_rev_prepend(acc, vs)
+    elif (pairp(head(vs)) and al_truthy(xa_proper_list_p(head(vs)))):
+        fs = xa_mac_rewrite_fields_type_promote(tail(head(vs)), stbl, tpset, None)
+        return xa_nt_rw_top_variants(tail(vs), stbl, tpset, cons(cons(head(head(vs)), xa_nt_rw_vfields(fs, stbl, None)), acc))
+    else:
+        return xa_nt_rw_top_variants(tail(vs), stbl, tpset, cons(head(vs), acc))
+
 # Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 def xa_nt_rw_forms(forms, stbl):
     if (xa_sb_has_p(" ?nt", stbl) is None):
         return forms
     else:
-        return xa_nt_rw_list(forms, stbl, None)
+        return xa_nt_rw_top_list(forms, stbl, None)
 
 # Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
 # borrowed form) in stypes `st`, else nil.

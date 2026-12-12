@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.36x</strong> JS / <strong>1.65x</strong> Go on 6.5k-entity; <strong>1.09x</strong> Bun &amp; <strong>1.37x</strong> Node on 200-circle), <strong>26.6x</strong> smaller Wasm than Go, <strong>1.76 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
+      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.38x</strong> JS / <strong>1.68x</strong> Go on 6.5k-entity; <strong>1.06x</strong> Bun &amp; <strong>1.35x</strong> Node on 200-circle), <strong>26.9x</strong> smaller Wasm than Go, <strong>1.72 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -99,7 +99,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a> · <a href="docs/assets/alien-os-bpk-showcase.gif">Boot/Pkg GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,235</strong> public Lean proofs.
     </td>
@@ -111,7 +111,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a> · <a href="docs/assets/alien-browser-showcase.gif">Live GIF</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
-      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>19.1x-22.2x</strong> faster cold load vs Apple WebKit, <strong>395.8 KiB</strong> cold Wasm32 (72.8% smaller than Full), <strong>850</strong> public Lean proofs.
+      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>72/72</strong> cold &amp; <strong>72/72</strong> warm wins vs Apple WebKit on M4 Pro (<strong>0.37-0.93 ms</strong> 720p on Galaxy S23), <strong>308.7 KiB</strong> cold Wasm32 (73.7% smaller than Full), <strong>850</strong> public Lean proofs.
     </td>
   </tr>
 </table>
@@ -149,7 +149,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **219-module** compiler (**199** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
+  - **220-module** compiler (**200** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (NIST FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, and non-moving `SecretSlot` key slabs) verified across **27** machine-checked Lean 4 proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - Faster than or at parity with OpenSSL 3.5.9 (up to **3.46x**) and Go 1.27.3 (up to **4.73x**) across PQC, ECC, AEAD, and hashes ([benchmarks](bench/crypto/README.md)).
@@ -284,12 +284,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **665 TFLOP/s** BF16 FlashAttention-3 (**1.06x-1.07x** PyTorch SDPA at `S=16384`; PyTorch leads `S=2048` at `0.96x-0.97x`)
     - **751 TFLOP/s** FP8 FlashAttention-3 (**1.19x-1.26x** PyTorch SDPA at `S=16384`)
   - **4xB300 Blackwell (`sm_103` + Grace, vs PyTorch `2.9` Inductor + cuDNN `9.12` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
-    - **1.96x-2.02x** faster TP4 70B `BF16` decode (**3,135 tok/s** `B=32`)
-    - **1.35x-1.37x** faster TP4 405B `BF16` decode
-    - **1.46x** faster 8B DP4 training (**187.4** vs `274.1 ms`, `111` vs `175 GiB` VRAM)
-    - **1.73x-2.79x** faster 70B single-GPU NVFP4 serving
-    - **1.28x-2.16x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; up to **7,908 TFLOP/s** MXFP4 GEMM, **1.03x-1.08x** PyTorch cuBLASLt)
-    - *Honest tradeoffs:* closed-source cuDNN `9.12` still leads standalone BF16 FA4 (`0.81x-0.85x`), ring-CP4 training (`0.77x-0.98x`), and some standalone GEMM/all-reduce shapes (details in [benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
+    - **1.97x-2.01x** faster TP4 70B `BF16` decode (**3,114 tok/s** `B=32`) and **1.36x-1.37x** faster TP4 405B `BF16` decode
+    - **1.20x-1.42x** faster NVLink-5 `16-512 KiB` `multimem` all-reduce vs fast `22-24 us` NCCL (**15.1-18.4 us**; **1.34x-2.10x** in the committed snapshot where NCCL measured `24.6-32.9 us`, **4/4** wins in both regimes)
+    - **1.36x** faster 8B DP4 training (**204.1** vs `276.7 ms`, `111` vs `175 GiB` VRAM)
+    - **1.69x-2.79x** faster 70B and **1.27x-2.17x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; parity to **1.05x** across all 5 NVFP4/MXFP4 GEMMs up to **7,993 TFLOP/s** NVFP4 and **7,778 TFLOP/s** MXFP4; **1.28x** raw geomean across 38 scored cells or **~1.24x** normalized to `22-24 us` NCCL, **29/38** wins incl. `1.00x` parity cells, **15/15** serving wins)
+    - *Honest tradeoffs:* PyTorch `CUDNN_ATTENTION` still leads standalone BF16 FA4 (`0.83x-0.85x`) and ring-CP4 training (`0.77x-0.98x`), plus 3 standalone GEMM shapes (`0.96x-0.99x`, 2 of 3 within `0.7%` of parity; details in [benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
   - **4xA100 live HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**
     - **4.52x-6.03x** faster 70B cold start (**20.6 s**, `49.3 GiB/GPU` vs `70.3-71.4 GiB`)
     - **3.95x-4.62x** faster 235B MoE cold start (**41.2 s**, `38.1 GiB/GPU` vs `71.0-71.3 GiB`)
@@ -411,13 +410,13 @@ def loss_and_grads(params, x, target):
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
-  - **64.54 KiB** (`66,090 B` gz9) cold Web/PWA UI shell (`30.03 KiB` AOT-only core, zero JS framework or bridge)
+  - **64.82 KiB** (`66,378 B` gz9) cold Web/PWA UI shell (`30.24 KiB` AOT-only core, zero JS framework or bridge)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
   - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), and real-time audio DSP (`audio_rt`) with **0 B** core UI bloat
   - Pure zero-dependency Mobile Media codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)) backed by **82** public (**169** total) machine-checked Lean 4 proofs
-  - **475** public (**504** total) machine-checked Lean 4 UI proofs with zero unproven gaps ([Quickstart & Shipping Guide](docs/TOUCH-QUICKSTART.md), [Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **475** public (**504** total) core/host Lean 4 UI proofs (`lib/touch/verify_touch_theorems.lean`) plus **35** compiler-extracted kernel proofs (`bench/verify/touch/TouchExtractedProof.lean`, **510** public verified via `make verify-touch`) with zero unproven gaps ([Quickstart & Shipping Guide](docs/TOUCH-QUICKSTART.md), [Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
@@ -544,14 +543,14 @@ fun view(s: State): Any? {
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **8.27 ms** Node V8 (`27.56 us/tick`, **1.36x** faster than JS `11.21 ms`, **1.65x** faster than Go Wasm `13.60 ms`) across 6,512 entities x 300 ticks
-  - **9.30 ms** Bun JSC (`31.00 us/tick`, **1.20x** faster than JS `11.18 ms`, **1.46x** faster than Go Wasm) on the same 6,512-entity simulation
-  - **9.85 ms** Bun JSC (`32.84 us/tick`, **1.09x** faster than JS `10.70 ms`, **1.78x** faster than Go Wasm `17.53 ms`) on 200-circle pairwise collision (`508x` under 60 Hz budget)
-  - **10.17 ms** Node V8 (`33.91 us/tick`, **1.37x** faster than JS `13.93 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel
-  - **21.9 KiB** gz9 benchmark kernel (**26.59x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
-  - **35.5-43.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
+  - **8.07 ms** Node V8 (`26.90 us/tick`, **1.38x** faster than JS `11.17 ms`, **1.68x** faster than Go Wasm `13.57 ms`) across 6,512 entities x 300 ticks
+  - **8.69 ms** Bun JSC (`28.95 us/tick`, **1.29x** faster than JS `11.24 ms`, **1.56x** faster than Go Wasm) on the same 6,512-entity simulation
+  - **10.16 ms** Node V8 (`33.87 us/tick`, **1.35x** faster than JS `13.68 ms`, **1.73x** faster than Go Wasm `17.59 ms`) on 200-circle pairwise collision (`492x` under 60 Hz budget)
+  - **10.22 ms** Bun JSC (`34.08 us/tick`, **1.06x** faster than JS `10.85 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel (`489x` under 60 Hz budget)
+  - **21.7 KiB** gz9 benchmark kernel (**26.86x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
+  - **36.3-44.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (**13x-16x** smaller than Go Wasm's `583.2 KiB` benchmark kernel alone)
 - **Live coding, 3D graphics, rollback netcode & verification:**
-  - **1.76 ms** p50 (`6.08 ms` max, **9.5x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **30.0 KiB** gz9 zero-import compiler
+  - **1.72 ms** p50 (`3.07 ms` max, **9.7x** under one **16.67 ms** 60 Hz frame) live `.aln` mid-gameplay hot-reload via a **33.0 KiB** gz9 zero-import compiler
   - Unified WebGL2 16-bit Z-buffer + dynamic point-light + HDR-bloom renderer (`11.3 KiB` gz9) and off-thread 64-voice `AudioWorklet` synth (`3.7 KiB` gz9)
   - Native `arm64` Apple Metal Z32 HDR iOS `.app` and Android `GLES3`/`AudioTrack` JNI hosts, Gamepad API, offline PWA, and bit-exact cross-ISA rollback P2P netcode
   - **140** public (**148** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
@@ -1013,11 +1012,12 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
-    - **0.67 / 1.00 ns** v4 failover decision roots (vs GCC `-O3` `5.44 / 4.92 ns`, Rust `-O3` `1.77 / 1.77 ns`)
-    - **31.45 ns** BLE 10-frag (**1.38x** faster than C11 `43.27 ns`, **2.75x** Rust `86.43 ns`) and **187.38 ns** v4 4-slot 40-frag BLE (**1.96x** C11, **1.37x** Rust)
-    - **123.30 / 129.89 ns** 6LoWPAN 12-frag reassembly (beating C11 `123.68 / 139.81 ns` and Rust `172.26 / 205.91 ns`)
-    - **1.26x** faster constant-time `HMAC-SHA-384` (**2.67 us** vs OpenSSL `3.5.9` `3.36 us`)
-    - **61.0 KiB** gz9 zero-import lazy Wasm32 wireless lab
+    - **#1** across every v3+v4 decision kernel (**0.68-1.65 ns** vs GCC `-O3` `1.77-4.16 ns`, Rust `-O3` `1.70-2.09 ns`)
+    - **11.22 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.02 ns` and Rust `12.92 ns`) and **38.13 ns** canonical `AOSWL1 v2` encode+validate (C11 `38.55 ns`, Rust `53.99 ns`)
+    - **33.45 ns** BLE 10-frag (**1.83x** faster than C11 `61.09 ns`, **2.65x** Rust `88.63 ns`) and **209.62 ns** v4 4-slot 40-frag BLE (C11 `294.85 ns`, Rust `238.48 ns`)
+    - **133.20 / 135.90 ns** 6LoWPAN 12-frag reassembly (C11 `186.58 / 185.98 ns`, Rust `162.06 / 200.80 ns`) and **85.13 / 86.53 ns** 4x1500 B WWAN NTB16/32 (C11 `107.26 / 103.76 ns`, Rust `99.85 / 101.76 ns`)
+    - **1.52x** faster constant-time `HMAC-SHA-384` (**1.29 us** vs OpenSSL `3.5.9` `1.96 us`, **40/40** x86-64 + AArch64 `--ct-check-all` PASS)
+    - **47.6 KiB** gz9 (`127.5 KiB` raw) zero-import lazy Wasm32 wireless lab
     - **203** public (**294** total) machine-checked Lean 4 wireless proofs
 - **Formally verified & hardened:**
   - **3,235 public (4,002 total)** machine-checked Lean 4.36.0 AlienOS proofs with zero unproven gaps (plus **201** public / **387** total composed Whole-OS proofs)
@@ -1036,6 +1036,10 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 ![AlienOS Wireless v3+v4 Lab: Zero-Import Wasm32 Showcase](docs/assets/alien-os-wireless-showcase.gif)
 
 *Pure-Alien Wasm32 capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/wireless_lab/render_showcase_gif.aln)) exercising Wi-Fi WPA3/OWE, BLE 5.x, 6LoWPAN, WWAN MBIM failover, and sticky one-way RFKILL.*
+
+![AlienOS Verified Boot, Packages & Keystore: Live Showcase](docs/assets/alien-os-bpk-showcase.gif)
+
+*Pure-Alien capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/bpk_lab/render_showcase_gif.aln)) exercising hybrid Ed25519 + ML-DSA-65 Stage-1 boot, zero-copy `BlobRef` Merkle verification, `os_init` 64-service Kahn DAG planning, `KeystoreCap` `AOSUF1`/`AOSKW1`, `/dev/kvm` + `libtpms` CRB MMIO, and the zero-import Wasm32 inspector ([`examples/alien_os/bpk_lab/`](examples/alien_os/bpk_lab/README.md)).*
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
@@ -1122,8 +1126,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **9 us** dirty-tile repaint (**1.22x** faster than flat C11/Rust, **3.33x-23.7x** full-fidelity rivals)
   - **191 us** cold `.amlb` first frame (**1.69x** faster than HTML5+CSS4)
   - **1 us** incremental relayout (**19x** faster than `19 us` full Legacy HTML5+CSS4 relayout)
-  - **19.1x-22.2x** faster cold TTFR than Apple `WKWebView` across all 6 test pages on Apple M4 Pro
-  - **1.51x-1.97x** faster warm load than Apple `WKWebView` across all 6 test pages on Apple M4 Pro
+  - **21.1x-23.2x** faster cold TTFR (**72/72** cold wins) and **1.80x-2.24x** faster warm load (**72/72** warm wins) than Apple `WKWebView` across all 6 test pages on Apple M4 Pro, plus **0.37-0.93 ms** 720p native rendering on physical Galaxy S23 (Android 17 `arm64-v8a`)
   - **3.27 ms** live QUIC HTTP/3 fetch-to-pixel (**5.1x** under one **16.67 ms** 60 Hz frame)
   - **7 us** idle tab recycle (**91 us** loaded, vs `124-509 us` OS process/VM teardown)
   - **57 ns** sandboxed `AMLV1` execution (**5.21x** V8, **8.42x** JSC)
@@ -1135,17 +1138,16 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 sandbox (`CAP_WASM`) and native zero-WebView iOS/Android app (`14.1 KiB` gz9 ARM64 Mach-O, **20%** smaller than Clang `-O2`)
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **850** public (**871** total) machine-checked Lean 4.36.0 security proofs with zero unproven gaps ([security proofs](lib/browser/verify_sec_theorems.lean))
-  - **25.0M** differential fuzz trials across a **180-page** corpus
-  - **1,629** adversarial security assertions
-  - **395.8 KiB** gz9 cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**72.8%** smaller than Full)
-  - **311.3 KiB** gz9 dedicated 64 MiB image-decode sandbox
-  - **159.2 KiB** gz9 Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
+  - **25.0M** differential fuzz trials across a **180-page** corpus (**24/24** unified gates)
+  - **1,669** adversarial security assertions
+  - **308.7 KiB** gz9 (`851.9 KiB` raw, **0** polymorphic runtime fns) cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**73.7%** smaller than Full)
+  - **268.9 KiB** gz9 dedicated 64 MiB image-decode sandbox
+  - **100.9 KiB** gz9 Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
 
 <p align="center">
   <img src="docs/assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
   <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via <code>examples/alien_browser/render_showcase_gif.aln</code>).</em>
 </p>
-
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-2-light.svg"><img src="docs/assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
@@ -1206,9 +1208,9 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Zero-dependency PNG, WebP, JPEG, GIF, BMP, EXIF auto-orient & 3D LUT SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Live Media Studio](https://alienlang.github.io/alien/media/), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
-- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`, AVX2/NEON/Wasm32 SIMD128), **7.05x** WebRTC AEC3 voice stack, pure-Alien Opus, `237` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `30.0 KiB` gz9 live compiler (`1.76 ms` p50 hot-reload), `26.6x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `395.8 KiB` cold Wasm32 + `311.3 KiB` image sandbox, and 850 public Lean proofs.
+- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`, AVX2/NEON/Wasm32 SIMD128), **8.58x** WebRTC AEC3 voice stack, **6/6** Direct x64 Opus DSP vs `libopus`, `248` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.0 KiB` gz9 live compiler (`1.72 ms` p50 hot-reload), `26.9x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `308.7 KiB` cold Wasm32 (`0` poly rt fns) + `268.9 KiB` 64 MiB image sandbox, `72/72` cold & `72/72` warm M4 Pro wins vs WebKit, and 850 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 600 proofs ([RecSys Guide](docs/RECSYS.md)).
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Layer-0 microkernel Lean proofs](docs/ALIEN-OS-FORMAL.md) (3,235 public OS total), [Design](docs/ALIEN-OS-DESIGN.md).
@@ -1221,13 +1223,13 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 219-module compiler (`199` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 220-module compiler (`200` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 219 Stage-0 compiler sources (`199` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 220 Stage-0 compiler sources (`200` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 16 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.

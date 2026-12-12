@@ -1330,9 +1330,61 @@ private fun xaAirRtCoreIoErrPart3(): Any? {
     )
 }
 
-// Core I/O and error-trap routines rt_err_arity_clo through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
+// Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 private fun xaAirRtCoreIoErrPart4(): Any? {
     return listOf(
+        listOf(
+            "routine",
+            "rt_core_fmt_u64",
+            listOf(listOf("u", "i64")),
+            "->",
+            listOf("val"),
+            listOf(
+                "let",
+                listOf(
+                    listOf("buf", "ptr", listOf("alloca", 24L)),
+                    listOf("i", "i64", 24L),
+                    listOf("v", "i64", "u")
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "v", 0L),
+                    listOf(
+                        "progn",
+                        listOf("set!", "i", 23L),
+                        listOf("store", "i8", "buf", 23L, listOf("trunc", "i8", 48L))
+                    ),
+                    listOf(
+                        "while",
+                        listOf("!=", "v", 0L),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf("q", "i64", listOf("udiv", "v", 10L)),
+                                listOf("r", "i64", listOf("urem", "v", 10L))
+                            ),
+                            listOf("set!", "i", listOf("-", "i", 1L)),
+                            listOf("store", "i8", "buf", "i", listOf("trunc", "i8", listOf("+", 48L, "r"))),
+                            listOf("set!", "v", "q")
+                        )
+                    )
+                ),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("n", "i64", listOf("-", 24L, "i")),
+                        listOf("s", "val", listOf("call", "rt_str_alloc", "n"))
+                    ),
+                    listOf(
+                        "memcpy",
+                        listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "s"), 2L), 16L)),
+                        listOf("ptr+", "buf", "i"),
+                        "n"
+                    ),
+                    listOf("ret", "s")
+                )
+            )
+        ),
         listOf(
             "routine",
             "rt_err_arity_clo",
@@ -1396,12 +1448,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                                 listOf(
                                     "m3",
                                     "val",
-                                    listOf(
-                                        "call",
-                                        "rt_str_append2",
-                                        "m2",
-                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "ar", 3L)))
-                                    )
+                                    listOf("call", "rt_str_append2", "m2", listOf("call", "rt_core_fmt_u64", "ar"))
                                 ),
                                 listOf("m4", "val", listOf("call", "rt_str_append2", "m3", listOf("data", "rt_d_ar_arg"))),
                                 listOf(
@@ -1418,12 +1465,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                                 listOf(
                                     "m7",
                                     "val",
-                                    listOf(
-                                        "call",
-                                        "rt_str_append2",
-                                        "m6",
-                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "got", 3L)))
-                                    )
+                                    listOf("call", "rt_str_append2", "m6", listOf("call", "rt_core_fmt_u64", "got"))
                                 ),
                                 listOf("m8", "val", listOf("call", "rt_str_append2", "m7", listOf("data", "rt_d_nl")))
                             ),

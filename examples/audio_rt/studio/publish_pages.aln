@@ -467,6 +467,13 @@
       (verify-text-offline raw k)
       (verify-assets out-dir (cdr ks) assets (cons k acc)))))
 
+;; Maximum raw byte size ratchet for each pure-Alien Web Worker utility Wasm module.
+(def- worker-wasm-max-bytes ((name str)) -> i64
+  (cond
+    ((equal name "opus_audition.wasm") 266240)
+    ((equal name "audio_export.wasm") 76800)
+    (t 266240)))
+
 ;; Verify the 2 pure-Alien Web Worker utility Wasm modules, returning `(list expected-filename)`.
 (def- verify-worker-modules ((out-dir str) (ks (list str)) (wmods any) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null ks)
@@ -475,8 +482,11 @@
            (ent (get wmods k))
            (exp-b (json/get-int ent "bytes" -1))
            (exp-s (json/get-str ent "sha256" ""))
-           (ev (json/get-str ent "evidence_class" "")))
+           (ev (json/get-str ent "evidence_class" ""))
+           (cap (worker-wasm-max-bytes k)))
       (need (equal ev "pure_alien_wasm32_worker") (cat "unexpected worker evidence_class for " k))
+      (need (and (fx> exp-b 0) (fx<= exp-b cap))
+            (cat "worker wasm size ratchet exceeded for " k ": " (str exp-b) " B > " (str cap) " B"))
       (verify-wasm-file out-dir k exp-b exp-s)
       (verify-worker-modules out-dir (cdr ks) wmods (cons k acc)))))
 

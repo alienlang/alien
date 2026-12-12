@@ -521,7 +521,6 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
-inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
@@ -1437,17 +1436,23 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           return xac_err_opts(opts, "compile", "output aliases the XAO linker", int64_t{1}, t0);
         } else {
           const auto man_opt = al_get(opts, "manifest");
+          const auto mtxt = [&]() -> AlVal {
+            if (al_is_null(man_opt)) {
+              const auto xfiles = al_get(opts, "xao-files");
+              if (al_is_null(xfiles)) {
+                return al_cat(al_get(opts, "file"), "\n");
+              } else {
+                return al_cat(al_string_join(xfiles, "\n"), "\n");
+              }
+            } else {
+              return nullptr;
+            }
+          }();
           return xac_let_ok_with(
             e(xac_err_opts(opts, "compile", e, int64_t{1}, t0)),
-            (tmp_dir(al_if(al_is_null(man_opt), [&]() { return xac_mktemp_dir("xa_cli_man"); }, [&]() { return al_cons(true, nullptr); })))(),
+            (man_stage(al_if(al_is_null(man_opt), [&]() { return xac_stage_source(mtxt); }, [&]() { return al_cons(true, nullptr); })))(),
             [&]() -> AlVal {
-              const auto tmp_man = al_if(al_is_null(man_opt), [&]() { return xac_path_join(tmp_dir, "tmp.manifest"); }, [&]() { return nullptr; });
-              const auto man_path = al_if(al_is_null(man_opt), [&]() { return tmp_man; }, [&]() { return man_opt; });
-              if (!al_is_null(tmp_man)) {
-                const auto xfiles = al_get(opts, "xao-files");
-                const auto mtxt = al_if(al_is_null(xfiles), [&]() { return al_cat(al_get(opts, "file"), "\n"); }, [&]() { return al_cat(al_string_join(xfiles, "\n"), "\n"); });
-                (void)(al_write_file(tmp_man, mtxt));
-              }
+              const auto man_path = al_if(al_is_null(man_opt), [&]() { return al_tail(man_stage); }, [&]() { return man_opt; });
               const auto workers_s = al_get(opts, "workers");
               const auto r0 = al_reverse(al_list(
                 linker,
@@ -1489,7 +1494,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               const auto rc = al_nth(int64_t{0}, ex);
               const auto out = al_nth(int64_t{1}, ex);
               const auto err = al_nth(int64_t{2}, ex);
-              (void)(xac_rm_temp_dir(tmp_dir));
+              (void)(xac_cleanup_source_stage(man_stage));
               if ((!(rc == int64_t{0})) &&
                 al_truthy(xac_elf_exe_target_p(opts)) &&
                 al_truthy(al_get(opts, "xao-nan-fallback")) &&
@@ -2808,7 +2813,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r_tc = xac_push_opt_flag(r_base, "--strict-types", al_get(opts, "strict-types"));
   const auto r0 = al_append(al_list(obj_path, "--out-obj", xac_target_name(opts), "--target", "--"), r_tc);
   const auto r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-  const auto r2 = xac_push_opt_kv(r1, "--lib-prefix", al_get(opts, "lib-prefix"));
+  const auto r1f = xac_push_opt_flag(r1, "--freestanding", al_get(opts, "freestanding"));
+  const auto r2 = xac_push_opt_kv(r1f, "--lib-prefix", al_get(opts, "lib-prefix"));
   const auto r2a = xac_push_opt_kv(r2, "--gc-size", al_get(opts, "gc-size"));
   const auto r2b = xac_push_opt_kv(r2a, "--emit-header", al_get(opts, "emit-header"));
   const auto r2c = xac_push_opt_kv(r2b, "--emit-modulemap", al_get(opts, "emit-modulemap"));
@@ -2846,7 +2852,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     obj_path
   ));
   const auto r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-  const auto r2 = xac_push_opt_kv(r1, "--lib-prefix", al_get(opts, "lib-prefix"));
+  const auto r1f = xac_push_opt_flag(r1, "--freestanding", al_get(opts, "freestanding"));
+  const auto r2 = xac_push_opt_kv(r1f, "--lib-prefix", al_get(opts, "lib-prefix"));
   const auto r3a = xac_push_opt_kv(r2, "--emit-header", al_get(opts, "emit-header"));
   const auto r3 = xac_push_opt_kv(r3a, "--emit-modulemap", al_get(opts, "emit-modulemap"));
   const auto r4 = xac_push_opt_kv(r3, "--minos", al_get(opts, "minos"));

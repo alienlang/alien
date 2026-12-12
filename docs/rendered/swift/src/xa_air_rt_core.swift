@@ -1164,9 +1164,42 @@ private func xaAirRtCoreIoErrPart3() -> Any? {
     ]
 }
 
-/// Core I/O and error-trap routines rt_err_arity_clo through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
+/// Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 private func xaAirRtCoreIoErrPart4() -> Any? {
     return [
+        [
+            "routine",
+            "rt_core_fmt_u64",
+            [["u", "i64"]],
+            "->",
+            ["val"],
+            [
+                "let",
+                [["buf", "ptr", ["alloca", 24]], ["i", "i64", 24], ["v", "i64", "u"]],
+                [
+                    "if",
+                    ["==", "v", 0],
+                    ["progn", ["set!", "i", 23], ["store", "i8", "buf", 23, ["trunc", "i8", 48]]],
+                    [
+                        "while",
+                        ["!=", "v", 0],
+                        [
+                            "let",
+                            [["q", "i64", ["udiv", "v", 10]], ["r", "i64", ["urem", "v", 10]]],
+                            ["set!", "i", ["-", "i", 1]],
+                            ["store", "i8", "buf", "i", ["trunc", "i8", ["+", 48, "r"]]],
+                            ["set!", "v", "q"]
+                        ]
+                    ]
+                ],
+                [
+                    "let*",
+                    [["n", "i64", ["-", 24, "i"]], ["s", "val", ["call", "rt_str_alloc", "n"]]],
+                    ["memcpy", ["i64->ptr", ["+", ["-", ["val->i64", "s"], 2], 16]], ["ptr+", "buf", "i"], "n"],
+                    ["ret", "s"]
+                ]
+            ]
+        ],
         [
             "routine",
             "rt_err_arity_clo",
@@ -1222,16 +1255,7 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                             [
                                 ["m1", "val", ["call", "rt_str_append2", ["data", "rt_d_ar_pfx"], "nm"]],
                                 ["m2", "val", ["call", "rt_str_append2", "m1", ["data", "rt_d_ar_expects"]]],
-                                [
-                                    "m3",
-                                    "val",
-                                    [
-                                        "call",
-                                        "rt_str_append2",
-                                        "m2",
-                                        ["call", "rt_b_number_to_string", ["fix-word", ["shl", "ar", 3]]]
-                                    ]
-                                ],
+                                ["m3", "val", ["call", "rt_str_append2", "m2", ["call", "rt_core_fmt_u64", "ar"]]],
                                 ["m4", "val", ["call", "rt_str_append2", "m3", ["data", "rt_d_ar_arg"]]],
                                 [
                                     "m5",
@@ -1239,16 +1263,7 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                                     ["if", ["==", "ar", 1], "m4", ["call", "rt_str_append2", "m4", ["data", "rt_d_ar_s"]]]
                                 ],
                                 ["m6", "val", ["call", "rt_str_append2", "m5", ["data", "rt_d_ar_got"]]],
-                                [
-                                    "m7",
-                                    "val",
-                                    [
-                                        "call",
-                                        "rt_str_append2",
-                                        "m6",
-                                        ["call", "rt_b_number_to_string", ["fix-word", ["shl", "got", 3]]]
-                                    ]
-                                ],
+                                ["m7", "val", ["call", "rt_str_append2", "m6", ["call", "rt_core_fmt_u64", "got"]]],
                                 ["m8", "val", ["call", "rt_str_append2", "m7", ["data", "rt_d_nl"]]]
                             ],
                             ["tailcall", "rt_fatal_str", "m8"]

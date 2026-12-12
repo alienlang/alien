@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -353,8 +353,13 @@ def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
         else True
     )
     init_pages = (image_pages if (image_pages > min_pages) else min_pages)
-    need_pages = al_wrap((image_pages + xa_be_wasm_init_heap_pages(mc)))
-    if (image_pages >= max_pages):
+    heap_pages = xa_be_wasm_init_heap_pages(mc)
+    need_pages = al_wrap((image_pages + heap_pages))
+    if al_truthy((
+        al_bool((image_pages > max_pages))
+        if al_num_eq(heap_pages, 0)
+        else al_bool((image_pages >= max_pages))
+    )):
         raise RuntimeError(("xa-be-wasm: static image (" + str(image_pages) + " pages) meets or exceeds wasm32 memory maximum (" + str(max_pages) + " pages)"))
     elif (need_pages > max_pages):
         raise RuntimeError(("xa-be-wasm: wasm32 memory maximum (" + str(max_pages) + " pages) cannot hold the static image (" + str(image_pages) + " pages) plus the runtime startup heap; it needs at least " + str(need_pages) + " pages"))
@@ -362,10 +367,14 @@ def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
         return [init_pages, max_pages, imp_mem]
 
 # Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-# nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+# nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
 def xa_be_wasm_init_heap_pages(mc):
-    nb = xa_be_wasm_mg(mc, "nursery")
-    return al_div(al_wrap((al_wrap(((nb if numberp(nb) else 4194304) + 135168)) + 65535)), 65536)
+    caps = mc.get("caps")
+    if ((not (caps is None)) and (caps.get("uses-heap") is None) and (caps.get("uses-syms") is None)):
+        return 0
+    else:
+        nb = xa_be_wasm_mg(mc, "nursery")
+        return al_div(al_wrap((al_wrap(((nb if numberp(nb) else 4194304) + 135168)) + 65535)), 65536)
 
 # True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 def xa_be_wasm_env_import_p(imps, field):
@@ -823,6 +832,11 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     tail_rev = xa_be_wasm_build_tail_rev(mod, ref_final)
     rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, None)
     raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None)
+    own_kept = (
+        xa_be_wasm_shake_own_data(owndata, ref_final, pairp(mc3b.get("thunk-ord")), None)
+        if al_truthy(mc3b.get("mcu-nogc"))
+        else owndata
+    )
     udata = (
         lambda __th_1:
             (
@@ -839,13 +853,16 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
                     )(xa_rev_prepend(raw_kept, __th_2))
             )(xa_emit_data_strs(nth(2, jf), mod, __th_1))
     )(d7)
-    data_raw = xa_append_fast(rtdata, xa_append_fast(udata, owndata))
+    data_raw = xa_append_fast(rtdata, xa_append_fast(udata, own_kept))
     dd = xa_be_wasm_dedup_loop(data_raw, 0, {}, {}, None)
     data_all = head(dd)
     daliases = tail(dd)
     base = xa_be_wasm_data_base(mc3b)
     p1 = xa_be_wasm_data_pass1(data_all, base, {})
-    ffi_base = xa_be_wasm_align(head(p1), 65536)
+    ffi_base = xa_be_wasm_align(
+        (al_wrap((head(p1) + 4096)) if al_truthy(mc3b.get("mcu-nogc")) else head(p1)),
+        65536
+    )
     ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b))
     mmap_base = ffi_limit
     amap0 = xa_be_wasm_apply_aliases(map_keys(daliases), daliases, tail(p1))
@@ -2508,4 +2525,523 @@ def xa_be_wasm_lh_match_v128(ins, ii, bi, is_body, iv_nm, defs, hpm, inv_map, va
                 return map_put(cands, ck, ent)
             else:
                 return None
+
+# True when scalar-only FFI type `ty` is an unboxed integer/bool (never calls `rt_ffi_box_f64` heap allocator).
+# local
+def xa_be_wasm_mcu_int_ty_p(ty):
+    s = str(ty)
+    return (
+        al_equal(s, "i64") or
+        (
+            al_equal(s, "int") or
+            (al_equal(s, "u64") or (al_equal(s, "i32") or (al_equal(s, "u32") or al_equal(s, "bool"))))
+        )
+    )
+
+# True when every runtime FFI marshaler possibly called by `xa-be-wasm-gen-export-mcu` is itself proven `nogc` (zero heap allocation).
+def xa_be_wasm_mcu_marshals_nogc_p(nogc, mc):
+    return (
+        (
+            al_bool((xa_be_wasm_fn_info("rt_ffi_i64_to_val", mc) is None)) or
+            al_bool((not (nogc.get("rt_ffi_i64_to_val") is None)))
+        ) and
+        (
+            (
+                al_bool((xa_be_wasm_fn_info("rt_ffi_u64_to_val", mc) is None)) or
+                al_bool((not (nogc.get("rt_ffi_u64_to_val") is None)))
+            ) and
+            (
+                (
+                    al_bool((xa_be_wasm_fn_info("rt_ffi_bool_to_val", mc) is None)) or
+                    al_bool((not (nogc.get("rt_ffi_bool_to_val") is None)))
+                ) and
+                (
+                    al_bool((xa_be_wasm_fn_info("rt_ffi_val_to_i64", mc) is None)) or
+                    al_bool((not (nogc.get("rt_ffi_val_to_i64") is None)))
+                )
+            )
+        )
+    )
+
+# True when export `d` has only non-allocating integer/bool params and scalar/void return.
+def xa_be_wasm_exp_nogc_int_p(d):
+    rt = str(xa_ffi_exp_ret(d))
+    return (
+        (True if al_equal(rt, "void") else xa_be_wasm_mcu_scalar_ty_p(rt))
+        if al_truthy(xa_be_wasm_mcu_int_params_ok_p(xa_ffi_exp_params(d)))
+        else None
+    )
+
+# local
+def xa_be_wasm_mcu_int_params_ok_p(ps):
+    if (ps is None):
+        return True
+    elif al_truthy(xa_be_wasm_mcu_int_ty_p(tail(head(ps)))):
+        return xa_be_wasm_mcu_int_params_ok_p(tail(ps))
+    else:
+        return None
+
+# True when scalar-only FFI type `ty` needs no host-memory exchange pointer (`alien_wasm_alloc`).
+# local
+def xa_be_wasm_mcu_scalar_ty_p(ty):
+    s = str(ty)
+    return al_or(xa_be_wasm_mcu_int_ty_p(s), lambda: (al_equal(s, "f64") or al_equal(s, "f32")))
+
+# True when every export parameter in `ps` is pure scalar (no `c-ptr`, `c-str`, `c-bytes`).
+# local
+def xa_be_wasm_mcu_params_ok_p(ps):
+    if (ps is None):
+        return True
+    elif al_truthy(xa_be_wasm_mcu_scalar_ty_p(tail(head(ps)))):
+        return xa_be_wasm_mcu_params_ok_p(tail(ps))
+    else:
+        return None
+
+# True when every export in `exps` uses only scalar params and scalar/void return.
+def xa_be_wasm_exps_scalar_only_p(exps):
+    if (exps is None):
+        return True
+    else:
+        d = head(exps)
+        rt = str(xa_ffi_exp_ret(d))
+        if (al_truthy(xa_be_wasm_mcu_params_ok_p(xa_ffi_exp_params(d))) and
+            (al_equal(rt, "void") or al_truthy(xa_be_wasm_mcu_scalar_ty_p(rt)))):
+            return xa_be_wasm_exps_scalar_only_p(tail(exps))
+        else:
+            return None
+
+# Verify all instructions `i..n-1` of a block never touch a TC slot >= 4096 nor `rt_wasm_ffi_*`.
+# local
+def xa_be_wasm_mcu_insts_ok_p(insts, i, n):
+    if (i >= n):
+        return True
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if al_equal(op, "l.tc.addr"):
+            return None
+        elif (al_equal(op, "l.tc.load") or al_equal(op, "l.tc.store")):
+            a0 = (head(args) if pairp(args) else None)
+            sinfo = (
+                xa_air_tc_slot_info(str(xa_air_v_op_arg1(a0)))
+                if ((not (a0 is None)) and al_eq(xa_air_v_op_tag(a0), sym("imm-sym")))
+                else None
+            )
+            if (pairp(sinfo) and
+                numberp(nth(0, sinfo)) and
+                (nth(0, sinfo) >= 0) and
+                (al_wrap((nth(0, sinfo) + 8)) <= 4096)):
+                return xa_be_wasm_mcu_insts_ok_p(insts, al_wrap((i + 1)), n)
+            else:
+                return None
+        elif ((al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) and
+            al_truthy((
+                lambda cn:
+                    (
+                        stringp(cn) and
+                        (
+                            al_equal(cn, "rt_wasm_ffi_alloc") or
+                            (
+                                al_equal(cn, "rt_wasm_ffi_free") or
+                                (al_equal(cn, "rt_wasm_ffi_grow") or al_equal(cn, "rt_wasm_ffi_take"))
+                            )
+                        )
+                    )
+            )(xa_air_v_callee_name(args)))):
+            return None
+        else:
+            return xa_be_wasm_mcu_insts_ok_p(insts, al_wrap((i + 1)), n)
+
+# Verify all blocks `bi..nb-1` of a function obey the compact 4 KiB TC & zero-FFI-alloc invariant.
+# local
+def xa_be_wasm_mcu_blks_ok_p(blks, bi, nb):
+    if (bi >= nb):
+        return True
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        if al_truthy(xa_be_wasm_mcu_insts_ok_p(insts, 0, xa_air_v_ninsts(insts))):
+            return xa_be_wasm_mcu_blks_ok_p(blks, al_wrap((bi + 1)), nb)
+        else:
+            return None
+
+# Verify every AIR-L function in `fns` never touches TC offset >= 4096 nor `rt_wasm_ffi_*`.
+def xa_be_wasm_fns_no_high_tc_p(fns):
+    if (fns is None):
+        return True
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        if al_truthy(xa_be_wasm_mcu_blks_ok_p(blks, 0, xa_air_v_nblks(blks))):
+            return xa_be_wasm_fns_no_high_tc_p(tail(fns))
+        else:
+            return None
+
+# Pre-RT MCU candidate gate: explicit `--wasm-embedded` `--lib` module (keeps ordinary `--wasm-compact` FFI arena intact)
+# with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
+def xa_be_wasm_mcu_cand_p(td, lib_p, caps, exps, exts, bclo_flbls, ufns):
+    wo = nth(8, td)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (xa_be_wasm_fns_no_high_tc_p(ufns) if al_truthy(xa_be_wasm_exps_scalar_only_p(exps)) else None)
+                                                                    if (bclo_flbls is None)
+                                                                    else None
+                                                                )
+                                                                if (exts is None)
+                                                                else None
+                                                            )
+                                                            if (caps.get("uses-ffi-cleanup") is None)
+                                                            else None
+                                                        )
+                                                        if (caps.get("uses-arena") is None)
+                                                        else None
+                                                    )
+                                                    if (caps.get("uses-syms") is None)
+                                                    else None
+                                                )
+                                                if (caps.get("uses-heap") is None)
+                                                else None
+                                            )
+                                            if (wo.get("stack-kib") is None)
+                                            else None
+                                        )
+                                        if al_equal(wo.get("min-pages"), 1)
+                                        else None
+                                    )
+                                    if (not (wo.get("strip") is None))
+                                    else None
+                                )
+                                if (not (wo.get("no-tail-call") is None))
+                                else None
+                            )
+                            if (not (wo.get("no-simd") is None))
+                            else None
+                        )
+                        if (not (wo.get("no-eh") is None))
+                        else None
+                    )
+                    if (not (wo.get("compact") is None))
+                    else None
+                )
+                if (not (wo is None))
+                else None
+            )
+            if pairp(exps)
+            else None
+        )
+        if al_truthy(lib_p)
+        else None
+    )
+
+# Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+def xa_be_wasm_shadow_lo_mc(mc):
+    if al_truthy(mc.get("mcu-nogc")):
+        return 8192
+    else:
+        return xa_be_wasm_shadow_lo()
+
+# Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+def xa_be_wasm_shadow_soft_mc(mc):
+    if al_truthy(mc.get("mcu-nogc")):
+        return 12288
+    else:
+        return xa_be_wasm_shadow_soft()
+
+# Inline 61-bit fixnum tagging for scalar MCU export-c params (zero call on the hot path; exact `rt_ffi_*` slow path on overflow).
+# local
+def xa_be_wasm_mcu_ffi_in_fast(i, ty, mc, acc):
+    s = str(ty)
+    if (al_equal(s, "i64") or al_equal(s, "int")):
+        return xa_be_wasm_asm(
+            acc,
+            lget(i),
+            i64(1152921504606846976),
+            op(124),
+            i64(61),
+            op(136),
+            op(80),
+            if_(126),
+            lget(i),
+            i64(3),
+            op(134),
+            else_(),
+            lget(i),
+            call_fn("rt_ffi_i64_to_val", mc),
+            end()
+        )
+    elif al_equal(s, "u64"):
+        return xa_be_wasm_asm(
+            acc,
+            lget(i),
+            i64(60),
+            op(136),
+            op(80),
+            if_(126),
+            lget(i),
+            i64(3),
+            op(134),
+            else_(),
+            lget(i),
+            call_fn("rt_ffi_u64_to_val", mc),
+            end()
+        )
+    elif al_equal(s, "i32"):
+        return xa_be_wasm_asm(acc, lget(i), op(172), i64(3), op(134))
+    elif al_equal(s, "u32"):
+        return xa_be_wasm_asm(acc, lget(i), op(173), i64(3), op(134))
+    else:
+        return xa_be_wasm_ffi_in(ty, mc, xa_obj_wasm_local_get(i, acc))
+
+# Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
+def xa_be_wasm_mcu_exp_params(ps, i, mc, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_be_wasm_mcu_exp_params(tail(ps), al_wrap((i + 1)), mc, xa_be_wasm_mcu_ffi_in_fast(i, tail(head(ps)), mc, acc))
+
+# Inline fixnum return unboxing for `i64`/`int` MCU exports using scratch i64 local `rloc` (falls back to `rt_ffi_val_to_i64`).
+# local
+def xa_be_wasm_mcu_ffi_out_fast(ret, rloc, mc, acc):
+    s = str(ret)
+    if (al_equal(s, "i64") or al_equal(s, "int")):
+        return xa_be_wasm_asm(
+            acc,
+            ltee(rloc),
+            i64(7),
+            op(131),
+            op(80),
+            if_(126),
+            lget(rloc),
+            i64(3),
+            op(135),
+            else_(),
+            lget(rloc),
+            call_fn("rt_ffi_val_to_i64", mc),
+            end()
+        )
+    else:
+        return xa_be_wasm_ffi_out(ret, mc, acc)
+
+# Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
+def xa_be_wasm_init_sync_memlim(mc, acc):
+    if al_truthy(mc.get("mcu-nogc")):
+        return xa_be_wasm_asm(acc, call_fn("rt_wasm_sync_memlim", mc))
+    else:
+        return acc
+
+# Emit a compact zero-frame export-c wrapper for `mcu-nogc` + `--wasm-no-eh` when `afn` is `nogc`.
+# Uses a single cold-path branch for init/reset/lasterr-clear and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
+def xa_be_wasm_gen_export_mcu(csym, pvts, rvt, ps, info, ret, mc):
+    rloc = xa_list_len(pvts)
+    need_rloc = (lambda s: (al_equal(s, "i64") or al_equal(s, "int")))(str(ret))
+    call0 = xa_obj_wasm_call(nth(0, info), xa_be_wasm_mcu_exp_params(ps, 0, mc, None))
+    call = (
+        xa_obj_wasm_i64_const(7, call0)
+        if (xa_be_wasm_info_rvt(info) is None)
+        else xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, xa_be_wasm_call_legacy(info, call0))
+    )
+    wo = mc.get("wo")
+    fixed1_p = (al_bool((not (wo is None))) and al_equal(wo.get("max-pages"), 1))
+    le = xa_be_wasm_lasterr(mc)
+    scr24 = (xa_be_wasm_scratch(mc) + 24)
+    a0 = xa_be_wasm_asm(
+        None,
+        gget(xa_be_wasm_g_inited()),
+        i32(2),
+        op(115),
+        gget(xa_be_wasm_g_act()),
+        op(114),
+        i32(le),
+        mem(45, 0, 0),
+        op(114),
+        i32(scr24),
+        mem(40, 2, 0),
+        op(114),
+        if_(64),
+        gget(xa_be_wasm_g_act()),
+        if_(64),
+        call_fn("rt_wasm_reset_state", mc),
+        end(),
+        i32(1),
+        gset(xa_be_wasm_g_act()),
+        gget(xa_be_wasm_g_inited()),
+        i32(2),
+        op(71),
+        if_(64),
+        call_fn("__wasm_rt_init", mc),
+        end(),
+        i32(le),
+        i32(0),
+        mem(58, 0, 0),
+        i32(scr24),
+        i32(0),
+        mem(54, 2, 0),
+        end(),
+        i32(1),
+        gset(xa_be_wasm_g_act())
+    )
+    a1 = (a0 if al_truthy(fixed1_p) else xa_be_wasm_asm(a0, call_fn("rt_wasm_sync_memlim", mc)))
+    a2 = xa_be_wasm_asm(
+        a1,
+        xa_be_wasm_acc_append(call),
+        xa_be_wasm_mcu_ffi_out_fast(ret, rloc, mc),
+        xa_be_wasm_leave()
+    )
+    return [csym, pvts, (None if (rvt is None) else [rvt]), ([126] if al_truthy(need_rloc) else None), a2]
+
+# Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB) from `owndata`.
+# local
+def xa_be_wasm_shake_own_data(xs, ref_final, has_thunks, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        x = head(xs)
+        if (pairp(x) and
+            al_num_eq(head(x), 0) and
+            al_equal(nth(1, x), "rt_wasm_crc32c_tab") and
+            (not ("rt_wasm_crc32c_tab" in ref_final)) and
+            pairp(tail(xs))):
+            return xa_be_wasm_shake_own_data(tail(tail(xs)), ref_final, has_thunks, acc)
+        elif (pairp(x) and
+            al_num_eq(head(x), 0) and
+            al_equal(nth(1, x), "rt_wasm_tail_argv") and
+            (not al_truthy(has_thunks)) and
+            (not ("rt_wasm_tail_argv" in ref_final)) and
+            pairp(tail(xs))):
+            return xa_be_wasm_shake_own_data(tail(tail(xs)), ref_final, has_thunks, acc)
+        else:
+            return xa_be_wasm_shake_own_data(tail(xs), ref_final, has_thunks, cons(x, acc))
+
+# Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+def xa_be_wasm_init_ffi_arena(mc, acc):
+    if al_truthy(mc.get("mcu-nogc")):
+        return acc
+    else:
+        return xa_be_wasm_asm(
+            acc,
+            xa_be_wasm_addr32("rt_wasm_ffi_extent", 0),
+            xa_be_wasm_addr64("rt_wasm_ffi_base", 0),
+            mem(55, 3, 0),
+            xa_be_wasm_addr32("rt_wasm_ffi_base", 0),
+            xa_be_wasm_addr64("rt_wasm_ffi_limit", 0),
+            mem(55, 3, 8),
+            xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0),
+            xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
+            mem(55, 3, 0),
+            xa_be_wasm_addr32("rt_wasm_ffi_base", 16),
+            i64((xa_be_wasm_ffi_size(mc) - 16)),
+            mem(55, 3, 8)
+        )
+
+# Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+def xa_be_wasm_save_state(sv, mc, acc):
+    if al_truthy(mc.get("mcu-nogc")):
+        return xa_be_wasm_asm(
+            acc,
+            gget(xa_be_wasm_g_ssp()),
+            lset(sv),
+            gget(xa_be_wasm_g_fp()),
+            lset(al_wrap((sv + 1))),
+            i64(0),
+            lset(al_wrap((sv + 2))),
+            i64(0),
+            lset(al_wrap((sv + 3))),
+            i64(0),
+            lset(al_wrap((sv + 4))),
+            gget(xa_be_wasm_g_imp_rec()),
+            lset(al_wrap((sv + 5)))
+        )
+    else:
+        return xa_be_wasm_asm(
+            acc,
+            gget(xa_be_wasm_g_ssp()),
+            lset(sv),
+            gget(xa_be_wasm_g_fp()),
+            lset(al_wrap((sv + 1))),
+            i32(xa_be_wasm_tc_arena_depth()),
+            mem(41, 3, 0),
+            lset(al_wrap((sv + 2))),
+            i32(xa_be_wasm_tc_ffi_top()),
+            mem(41, 3, 0),
+            lset(al_wrap((sv + 3))),
+            i32(xa_be_wasm_tc_cstr_top()),
+            mem(41, 3, 0),
+            lset(al_wrap((sv + 4))),
+            gget(xa_be_wasm_g_imp_rec()),
+            lset(al_wrap((sv + 5)))
+        )
+
+# True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
+# local
+def xa_be_wasm_mcu_ok_p(rt_built, caps, rfns, own_fns):
+    return (
+        (
+            (
+                (
+                    (
+                        xa_be_wasm_fns_no_high_tc_p(xa_append_fast(rfns, own_fns))
+                        if (caps.get("uses-ffi-cleanup") is None)
+                        else None
+                    )
+                    if (caps.get("uses-arena") is None)
+                    else None
+                )
+                if (caps.get("uses-syms") is None)
+                else None
+            )
+            if (caps.get("uses-heap") is None)
+            else None
+        )
+        if al_truthy(nth(7, rt_built))
+        else None
+    )
+
+# Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+def xa_be_wasm_build_rt_checked(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs0, exps, exts, caps0, lib_p):
+    r0 = xa_be_wasm_build_rt_mode(
+        td,
+        lmod2,
+        cmod,
+        data_map,
+        bclo_flbls,
+        bclo_refs0,
+        exps,
+        exts,
+        caps0,
+        lib_p,
+        True
+    )
+    ok0 = xa_be_wasm_mcu_ok_p(r0, nth(5, r0), nth(0, r0), nth(1, r0))
+    if (al_truthy(nth(7, r0)) and (not al_truthy(ok0))):
+        return cons(
+            xa_be_wasm_build_rt_mode(
+                td,
+                lmod2,
+                cmod,
+                data_map,
+                bclo_flbls,
+                bclo_refs0,
+                exps,
+                exts,
+                caps0,
+                lib_p,
+                None
+            ),
+            None
+        )
+    else:
+        return cons(r0, ok0)
 
