@@ -550,13 +550,49 @@
          (_18 (check (equal (gin/jsonb-gin-has-key aidx "kIKFaa49") (list 1)) "collision arr has-key 1 mismatch")))
     0))
 
+;; Repeat string s n times using a single pre-sized strbuf.
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Build a JSON object body with 4096 distinct child fields "f0":0,...,"f4095":4095.
+(def- wide-children-json ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 "\"f"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (str i)))
+           ((s4 !strbuf) (strbuf-push-str! s3 "\":"))
+           ((s5 !strbuf) (strbuf-push-str! s4 (str i))))
+      (wide-children-json (fx+ i 1) n s5))))
+
+;; Regression test for shared-prefix wide documents (128 KiB parent key x 4096 distinct child fields):
+;; verifies jsonb-gin-build falls back to hash-only mode (empty key-off, zero OOM) with exact query results.
+(def- gin-wide-prefix-fallback-test () -> i64
+  (let* ((big-key (repeat-str "a" 131072 (strbuf-new 131072)))
+         (children (wide-children-json 0 4096 (strbuf-new 65536)))
+         (doc0 (json (cat "{\"" big-key "\":{" children "}}")))
+         (doc1 (json "{\"other\":{\"f42\":42}}"))
+         (idx (gin/jsonb-gin-build (vec doc0 doc1)))
+         (_fb (check (not (gin/jsonb-gin-exact-p idx))
+                "wide-prefix doc did not fall back to empty key-off"))
+         (q-hit (json (cat "{\"" big-key "\":{\"f2048\":2048}}")))
+         (q-miss (json (cat "{\"" big-key "\":{\"f2048\":9999}}")))
+         (q-other (json "{\"other\":{\"f42\":42}}"))
+         (_1 (expect-gin idx q-hit (list 0)))
+         (_2 (expect-gin idx q-miss nil))
+         (_3 (expect-gin idx q-other (list 1)))
+         (_4 (check (equal (gin/jsonb-gin-has-key idx big-key) (list 0)) "wide-prefix has-key hit mismatch"))
+         (_5 (check (null (gin/jsonb-gin-has-key idx "missing-key")) "wide-prefix has-key miss mismatch")))
+    0))
+
 ;; Regression entrypoint that checks the opt-in index without performing disk I/O.
 (def gin-only () -> i64
   (let* ((a (doc 3)) (b (doc 7)) (c (doc 10)) (idx (gin/jsonb-gin-build (vec a b c)))
          (docs (put (put (put (map) 0 a) 1 b) 2 c))
          (_e (gin-edge-tests)) (_d (gin-deep-tests)) (_c (gin-composite-tests))
          (_k (gin-composite-key-tests)) (_n (gin-composite-number-tests)) (_dr (gin-driver-tests))
-         (_adv (gin-exact-adversarial-tests)) (_col (gin-hash-collision-tests)))
+         (_adv (gin-exact-adversarial-tests)) (_col (gin-hash-collision-tests))
+         (_wide (gin-wide-prefix-fallback-test)))
     (mutate idx docs 0)))
 
 ;; Use a private directory and clean it even when the disk suite fails an assertion.

@@ -23,6 +23,22 @@
   "bench": "bench/db/bench_pager_alndb.aln vs bench/db/bench_pager_oss.cpp (1M scattered keys, 16 MiB pool)",
   "methodology": "median of 5 interleaved rounds alternating AlienDB and OSS on taskset -c 0-3 (Wave 16)",
   "strace_fdatasync_measured": {
+   "isolated_single_load1M_arm": {
+    "scope": "process-wide strace -c totals (4 of 5 fsync calls occur outside the timed load)",
+    "elapsed_ms_under_strace": 1481.19,
+    "fsync_calls": 5,
+    "fsync_ms": 231.26,
+    "io_uring_enter_calls": 108,
+    "io_uring_enter_ms": 33.1,
+    "pwrite64_calls": 4632,
+    "pwrite64_ms": 30.95,
+    "fdatasync_calls": 17,
+    "fdatasync_ms": 17.8,
+    "pread64_calls": 4006,
+    "pread64_ms": 8.94,
+    "total_syscall_calls": 9040,
+    "total_syscall_ms": 336.57
+   },
    "alien_all_6_arms_total_fdatasync": 167,
    "alien_all_6_arms_before_dflsn_clock": 202,
    "alien_all_6_arms_pwrite64": 79792,
@@ -8059,7 +8075,7 @@
   }
  },
  "wave_16_mature": {
-  "git_sha": "35c47703",
+  "git_sha": "b2eb3a29",
   "alien_build": "build/alien -O2 --strict-types --lib-dir lib",
   "oss_build": "g++ -O3 -std=c++17 (LMDB 0.9.33, RocksDB 9.7.3, SQLite3 3.54.1)",
   "rounds": 5,
@@ -8077,17 +8093,27 @@
     "rocksdb_mib": 47.0,
     "peak_live_bytes": 27899744,
     "reason": "Alien 2-space copying GC reserves 2 x 64 MiB (128 MiB RssAnon) once live state (18 MiB pool + 10 MiB 10k-row batch) crosses 50% of 32 MiB semispace, whereas RocksDB C++ uses manual malloc/free (16 MiB LRU cache + 16 MiB memtable)."
-   },
+   }
+  },
+  "documented_losses": {
    "pager_1m_single_unbuffered_load_vs_rocksdb": {
     "alien_single_unbuffered_ms": 1712.39,
     "rocksdb_ms": 1334.84,
     "alien_wb_single_ms": 1062.35,
     "alien_wb_single_update200k_ms": 308.02,
     "rocksdb_update200k_ms": 309.25,
-    "strace_fdatasync_all_6_arms": 167,
-    "strace_fdatasync_ms_total": 146.3,
-    "verdict": "loss (unbuffered single_load1M); win (wb_single_load1M, batch_load1M, mmap_load1M, wb_single_update200k)",
-    "reason": "Unbuffered single_load1M (1712.39 vs RocksDB 1334.84 ms) is an honest loss due to single-key random B+Tree leaf splits plus H1 WAL-before-page fdatasyncs on dirty evictions (167 fdatasyncs = 146.3 ms across all 6 arms, down from 202 before dflsn-aware CLOCK, vs 0 commit fdatasyncs in RocksDB wo.sync=false). Within the same 16 MiB pool budget and single pager-put API, AlienDB pager-open-wb beats RocksDB on both load1M (1062.35 vs 1334.84 ms) and update200k (308.02 vs 309.25 ms)."
+    "strace_process_wide_fdatasync_calls": 17,
+    "strace_process_wide_fdatasync_ms": 17.8,
+    "strace_process_wide_pwrite64_calls": 4632,
+    "strace_process_wide_pwrite64_ms": 30.95,
+    "strace_process_wide_io_uring_enter_calls": 108,
+    "strace_process_wide_io_uring_enter_ms": 33.1,
+    "strace_process_wide_fsync_calls": 5,
+    "strace_process_wide_fsync_calls_outside_timed_load": 4,
+    "strace_process_wide_fsync_ms": 231.26,
+    "strace_process_wide_total_syscall_ms": 336.57,
+    "verdict": "documented_loss (unbuffered single_load1M); win (wb_single_load1M, batch_load1M, wb_batch_load1M, mmap_load1M, wb_single_update200k)",
+    "reason": "Unbuffered single_load1M (1712.39 vs RocksDB 1334.84 ms) is a documented loss (not a verified ceiling): process-wide strace -c on the isolated single_load1M run measures 17 fdatasync (17.80 ms), 4,632 pwrite64 (30.95 ms), 108 io_uring_enter (33.10 ms), and 5 fsync (231.26 ms, of which 4 fsync calls occur outside the timed load); the residual gap is unattributed. Within the same 16 MiB pool budget, wb_single (1062.35 ms), batch (1223.68 ms), wb_batch, and mmap all beat RocksDB on load1M, and wb_single beats RocksDB on update200k (308.02 vs 309.25 ms)."
    }
   },
   "verdicts": {
