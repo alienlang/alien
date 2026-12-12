@@ -2013,6 +2013,7 @@ xav_air_builtin_clo_names() ->
         "recv",
         "recv-timeout",
         "reverse",
+        "secret-slot-from-ffi",
         "self",
         "send",
         "sha256",
