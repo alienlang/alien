@@ -179,14 +179,23 @@
       (if (null xs) (js-wl-arms out w (cdr arms) acc)
         (js-wl-arms out w (cdr arms) (put acc ak (map "median_ms" (stat/median-f64 xs) "samples_ms" (apply vec xs))))))))
 
+;; Detects portable sanitizer compiler family ("clang", "gcc", or "cc") from --version line 1 + -dumpversion.
+(def- san-compiler-ver ((cc str)) -> str !exec
+  (let* ((v1 (car (s/split-lines (step (list cc "--version")))))
+         (dv (step (list cc "-dumpversion")))
+         (fam (cond
+                ((or (s/contains v1 "clang") (s/contains v1 "Clang")) "clang")
+                ((or (s/contains v1 "gcc") (s/contains v1 "GCC")) "gcc")
+                (t "cc"))))
+    (cat fam " " dv)))
+
 ;; Builds the C arm with ASan+UBSan (LeakSanitizer is on with ASan) and returns (values status portable-cc-version).
 (def- check-c-san ((dir str) (fixtures str) (cpu str) (taskset str)) -> (values str str) (!io !fs-ro !exec)
   (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "baseline.c ASan+UBSan+LSan")))
     (if (null cc)
       (values "skip" "unavailable")
       (let* ((bin (sh/path-join dir "c-san"))
-             (dv (step (list cc "-dumpversion")))
-             (sver (cat (if (s/contains cc "clang") "clang " "gcc ") dv)))
+             (sver (san-compiler-ver cc)))
         (step (append (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror")
                       (append (sp/sanitizer-flags 'asan-ubsan) (list "bench/jsonschema/baseline.c" "-o" bin "-lm"))))
         (step (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
@@ -241,13 +250,14 @@
             (print-rows out all-arms)
             (if lib t (progn (print "[SKIP] Python jsonschema/jsonpatch rows: packages not importable") t))
             (if (fx> (len out-json) 0)
-              (let ((doc (map "suite" "jsonschema" "cpu" (int cpu) "rounds" n-rounds
-                              "orders" 20000 "pairs" 10000 "queries" 20000 "c_sanitizers" san-st
-                              "clang_sanitizer_version" san-ver
-                              "tool_versions" vers "uptime_before" u0 "uptime_after" u1
-                              "workloads" (map "validate" (map "sha256" (digest-of vlines "validate") "arms" (js-wl-arms out "validate" all-arms (map)))
-                                               "patch" (map "sha256" (digest-of vlines "patch") "arms" (js-wl-arms out "patch" all-arms (map)))
-                                               "query" (map "sha256" (digest-of vlines "query") "arms" (js-wl-arms out "query" all-arms (map)))))))
+              (let* ((doc0 (map "suite" "jsonschema" "cpu" (int cpu) "rounds" n-rounds
+                                "orders" 20000 "pairs" 10000 "queries" 20000 "c_sanitizers" san-st
+                                "sanitizer_compiler_version" san-ver
+                                "tool_versions" vers "uptime_before" u0 "uptime_after" u1
+                                "workloads" (map "validate" (map "sha256" (digest-of vlines "validate") "arms" (js-wl-arms out "validate" all-arms (map)))
+                                                 "patch" (map "sha256" (digest-of vlines "patch") "arms" (js-wl-arms out "patch" all-arms (map)))
+                                                 "query" (map "sha256" (digest-of vlines "query") "arms" (js-wl-arms out "query" all-arms (map))))))
+                     (doc (if (s/starts-with san-ver "clang ") (put doc0 "clang_sanitizer_version" san-ver) doc0)))
                 (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
                   (error (cat "failed to write " out-json))
                   (print (cat "[OK] Wrote " out-json))))

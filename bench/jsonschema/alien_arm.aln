@@ -25,15 +25,13 @@
     ((res/Ok v) v)
     ((res/Err e) (error (cat "alien_arm: " e)))))
 
-;; Parses up to lim non-empty lines of text (lim < 0 means all lines).
-(def- parse-lines ((text str) (i i64) (lim i64) (acc (list jp/JVal))) -> (vec jp/JVal)
-  (if (or (fx>= i (len text)) (fx= lim 0))
+;; Parses every non-empty line of text as one JSON value.
+(def- parse-lines ((text str) (i i64) (acc (list jp/JVal))) -> (vec jp/JVal)
+  (if (fx>= i (len text))
     (apply vec (reverse acc))
     (let* ((e (bytes-find-byte text i 10))
            (j (if (fx< e 0) (len text) e)))
-      (if (fx> j i)
-        (parse-lines text (fx+ j 1) (if (fx> lim 0) (fx- lim 1) lim) (cons (ok! (jp/jval-parse (sub text i j))) acc))
-        (parse-lines text (fx+ j 1) lim acc)))))
+      (parse-lines text (fx+ j 1) (if (fx> j i) (cons (ok! (jp/jval-parse (sub text i j))) acc) acc)))))
 
 ;; Canonical JSON: sorted keys, integral doubles below 2^53 as integers, shortest round-trip doubles otherwise.
 (def- canon ((v jp/JVal) (out !strbuf)) -> !strbuf
@@ -132,11 +130,8 @@
 ;; Runs one action on the fixtures in dir.
 (def main ((action str) (dir str)) -> str (!io !fs-ro)
   (let* ((schema (ok! (jp/jval-parse (read-file (cat dir "/" "schema.json")))))
-         (orders (cond
-                   ((equal action "patch") (vec))
-                   ((equal action "query") (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 2000 nil))
-                   (t (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 -1 nil))))
-         (pairs (if (or (equal action "patch") (equal action "verify")) (parse-lines (read-file (cat dir "/" "pairs.jsonl")) 0 -1 nil) (vec)))
+         (orders (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 nil))
+         (pairs (if (or (equal action "patch") (equal action "verify")) (parse-lines (read-file (cat dir "/" "pairs.jsonl")) 0 nil) (vec)))
          (t0 (sys-time-ns)))
     (cond
       ((equal action "validate") (bind ((_n i64) (_v str)) (run-validate schema orders) (ms-since t0)))
