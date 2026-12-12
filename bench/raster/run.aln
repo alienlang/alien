@@ -9,6 +9,45 @@
 
 (import sh :as sh)
 (import str :as s)
+(import san_probe :as sp)
+(import sjson :as sjson)
+
+;; Strip any local build suffix (+...) from a version string.
+(def- strip-plus ((v str)) -> str
+  (let ((p (string-find v "+" 0))) (if (fx< p 0) v (sub v 0 p))))
+
+;; Extract first 3 whitespace-separated tokens of a Go version line.
+(def- clean-go-ver ((line str)) -> str
+  (let ((xs (s/split-ws line)))
+    (if (fx>= (len xs) 3) (cat (nth 0 xs) " " (nth 1 xs) " " (nth 2 xs)) line)))
+
+;; Return portable compiler version line before any trailing parenthetical.
+(def- clean-san-ver ((cc str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list cc "--version") ""))
+         (line (if (fx= (at r 0) 0) (car (s/split-lines (s/trim (at r 1)))) ""))
+         (p (string-find line " (" 0)))
+    (if (fx< p 0) (s/trim line) (s/trim (sub line 0 p)))))
+
+;; Run C baseline under ASan + UBSan + LSan when a sanitizing compiler is available, returning (ok . version).
+(def- run-c-sanitizer ((td str)) -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((env-cc (sh/getenv "ALIEN_SANITIZER_CC"))
+         (pr (if (and (stringp env-cc) (fx> (len env-cc) 0) (sh/exec-p env-cc))
+               (cons 'ok env-cc)
+               (sp/probe-sanitizer-cc 'asan-ubsan nil))))
+    (if (not (eq (car pr) 'ok))
+      (progn (print (cat "[SKIP] bench/raster C ASan+UBSan+LSan check: " (cdr pr))) (cons nil ""))
+      (let* ((cc (cdr pr)) (sver (clean-san-ver cc)) (sbin (sh/path-join td "scene_c_san"))
+             (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-no-pie" "-fno-omit-frame-pointer"
+                                   "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                   "-o" sbin "bench/raster/scene.c" "-lm") "")))
+        (if (not (fx= (at b 0) 0))
+          (progn (print (cat "[FAIL] bench/raster C ASan+UBSan+LSan build failed: " (at b 2))) (cons nil ""))
+          (let ((r (sh/exec-in-dir "." (list (cons "ASAN_OPTIONS" "detect_leaks=1")
+                                             (cons "UBSAN_OPTIONS" "halt_on_error=1"))
+                                   (list sbin) "")))
+            (if (fx= (at r 0) 0)
+              (progn (print (cat "[PASS] bench/raster C baseline ASan+UBSan+LSan clean (" sver ")")) (cons t sver))
+              (progn (print (cat "[FAIL] bench/raster C ASan+UBSan+LSan error: " (at r 2))) (cons nil "")))))))))
 
 ;; One timed sample: wall ms, inner kernel ms, CPU ms (user+sys), peak RSS KiB, exit code, and SHA-256.
 (struct Sample
@@ -158,13 +197,62 @@
     (let ((ok (print-arm-row (car arms) res alien-inner ref-sha)))
       (print-all-rows (cdr arms) res alien-inner ref-sha (and all-ok ok)))))
 
-;; Finds Python interpreter preferring ALIEN_PYTHON_BIN, else python3 on PATH.
+;; Finds Python interpreter preferring ALIEN_PYTHON_BIN, else /usr/bin/python3, else PATH.
 (def- find-python () -> (? str) (!fs-ro !exec)
   (let ((e (sh/getenv "ALIEN_PYTHON_BIN")))
-    (if (and (stringp e) (fx> (len e) 0) (sh/exec-p e)) e (sh/which "python3"))))
+    (cond ((and (stringp e) (fx> (len e) 0) (sh/exec-p e)) e)
+          ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+          (t (sh/which "python3")))))
 
-;; Compiles Alien/C/Go arms, runs Workload 1 (scene-1024) and Workload 2 (svg-to-png), and prints results.
-(def- run-all ((alien str) (reps i64) (cpu i64) (gc-sz str)) -> i64 (!io !fs !exec)
+;; Build JSON arms map from collected Sample lists (kernel inner ms + wall ms).
+(def- json-arms ((arms (list Arm)) (res (map str (list Sample))) (use-wall bool) (acc (map str any))) -> (map str any)
+  (if (null arms) acc
+    (let* ((nm (arm-label (car arms))) (xs (get-or res nm nil))
+           (vals (if use-wall (collect-wall xs nil) (collect-inner xs nil)))
+           (med (median-f64 vals)))
+      (json-arms (cdr arms) res use-wall (put acc nm (put (put (map) "median_ms" med) "samples_ms" (apply vec vals)))))))
+
+;; Collect portable tool_versions map for raster arms.
+(def- raster-versions ((gcc (? str)) (gobin (? str)) (node str) (py str) (has-np bool) (san-ver str))
+  -> (map str any) !exec
+  (let* ((tv0 (put (map) "alien" "-O2 --strict-types"))
+         (tv1 (if (null gcc) tv0 (put tv0 "c" (car (s/split-lines (s/trim (at (sh/exec-cmd (list gcc "--version") "") 1)))))))
+         (tv2 (if (null gobin) tv1 (put tv1 "go" (clean-go-ver (s/trim (at (sh/exec-cmd (list gobin "version") "") 1))))))
+         (tv3 (if (fx= (len node) 0) tv2 (put tv2 "node" (cat "Node " (s/trim (at (sh/exec-cmd (list node "--version") "") 1))))))
+         (tv4 (if (not has-np) tv3
+                (let* ((pr (sh/exec-cmd (list py "-c" "import sys,numpy;print(sys.version.split()[0],numpy.__version__)") ""))
+                       (ps (if (fx= (at pr 0) 0) (s/split-ws (s/trim (at pr 1))) nil)))
+                  (if (fx>= (len ps) 2) (put tv3 "python" (cat "Python " (strip-plus (nth 0 ps)) " / NumPy " (nth 1 ps))) tv3)))))
+    (if (fx= (len san-ver) 0) tv4 (put tv4 "sanitizer" san-ver))))
+
+;; Write structured results.json when --out-json or ALIEN_OUT_JSON is set.
+(def- maybe-write-json ((out-arg str) (cpu i64) (reps i64) (san-ok bool) (tv (map str any))
+                         (up-b str) (up-a str) (arms (list Arm)) (res (map str (list Sample)))
+                         (ref-sha str) (s-nofont Sample) (s-font (? Sample))) -> i64 (!fs !exec)
+  (let* ((env-p (sh/getenv "ALIEN_OUT_JSON"))
+         (path (cond ((fx> (len out-arg) 0) out-arg) ((and (stringp env-p) (fx> (len env-p) 0)) env-p) (t ""))))
+    (if (fx= (len path) 0) 0
+      (let* ((w-kern (put (put (map) "checksum" ref-sha) "arms" (json-arms arms res nil (map))))
+             (w-wall (put (put (map) "checksum" ref-sha) "arms" (json-arms arms res t (map))))
+             (w-svg0 (put (put (map) "checksum" (sample-sha s-nofont))
+                          "arms" (put (map) "Alien -O2" (put (put (map) "median_ms" (sample-inner s-nofont))
+                                                             "samples_ms" (vec (sample-inner s-nofont))))))
+             (ws0 (put (put (put (map) "bezier_1024_500_kernel" w-kern) "bezier_1024_500_wall" w-wall)
+                       "svg_shapes_only_kernel" w-svg0))
+             (ws (if (null s-font) ws0
+                   (put ws0 "svg_with_ttf_kernel"
+                        (put (put (map) "checksum" (sample-sha s-font))
+                             "arms" (put (map) "Alien -O2" (put (put (map) "median_ms" (sample-inner s-font))
+                                                                "samples_ms" (vec (sample-inner s-font))))))))
+             (doc (put (put (put (put (put (put (put (put (put (put (map) "schema" 1) "suite" "raster")
+                                                         "cpu" cpu) "rounds" reps)
+                                                    "timing_mode" "in_process_kernel_and_wall_ms")
+                                               "c_sanitizers" (sjson/json-bool san-ok))
+                                          "tool_versions" tv) "uptime_before" up-b) "uptime_after" up-a) "workloads" ws)))
+        (write-file path (cat (sjson/encode-pretty doc) "\n")) 0))))
+
+;; Compiles Alien/C/Go arms, runs C sanitizers + Workload 1 + Workload 2, and prints/writes results.
+(def- run-all ((alien str) (reps i64) (cpu i64) (gc-sz str) (out-arg str)) -> i64 (!io !fs !exec)
   (let ((td (sh/mktemp-dir "raster_bench")))
     (if (null td)
       (progn (print "Error: failed to create temp dir") 1)
@@ -173,13 +261,17 @@
              (go-bin (sh/path-join td "scene_go"))
              (_b1 (sh/exec-cmd (list alien "-O2" "--strict-types" "--lib-dir" "lib"
                                      "--file" "bench/raster/scene.aln" "--bin" aln-bin) ""))
-             (gcc (sh/which "gcc"))
+             (gcc-env (sh/getenv "ALIEN_CC"))
+             (gcc (if (and (stringp gcc-env) (fx> (len gcc-env) 0) (sh/exec-p gcc-env)) gcc-env (sh/which "gcc")))
              (_b2 (if (null gcc) (vec 1 "" "")
                     (sh/exec-cmd (list gcc "-O3" "-march=native" "-o" c-bin "bench/raster/scene.c" "-lm") "")))
              (gobin (sh/which "go"))
              (_b3 (if (null gobin) (vec 1 "" "")
                     (sh/exec-cmd (list gobin "build" "-o" go-bin "bench/raster/scene.go") "")))
-             (node0 (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (sh/which "node")))
+             (node-env (sh/getenv "ALIEN_NODE_BIN"))
+             (node0 (cond ((and (stringp node-env) (fx> (len node-env) 0) (sh/exec-p node-env)) node-env)
+                          ((sh/exec-p "/usr/bin/node") "/usr/bin/node")
+                          (t (sh/which "node"))))
              (node (if (null node0) "" node0))
              (py0 (find-python))
              (py (if (null py0) "" py0))
@@ -187,6 +279,7 @@
                           (fx= (at (sh/exec-cmd (list py "-c" "import numpy") "") 0) 0)))
              (has-pil (and (fx> (len py) 0)
                            (fx= (at (sh/exec-cmd (list py "-c" "import PIL; from PIL import ImageDraw") "") 0) 0)))
+             (san (run-c-sanitizer td))
              (arms0 (list (make-arm "Alien -O2" (list aln-bin "--gc-size" gc-sz "--call" "main") t)))
              (arms1 (if (sh/file-p c-bin)
                       (append arms0 (list (make-arm "C -O3 -march=native" (list c-bin) t)))
@@ -203,11 +296,13 @@
              (arms5 (if has-pil
                       (append arms4 (list (make-arm "Python Pillow" (list py "bench/raster/scene.py" "pillow") nil)))
                       (progn (print "[SKIP] Python Pillow arm: PIL not importable") arms4)))
+             (up-b (s/trim (at (sh/exec-cmd (list "uptime") "") 1)))
              (load-before (first-line "/proc/loadavg"))
              (_u1 (print (cat "=== Workload 1: 1024x1024 500-Cubic-Bezier Scene (reps=" (cat (str reps)
                          (cat ", cpu=" (cat (str cpu) (cat ", loadavg=" (cat load-before ") ==="))))))))
              (res (run-rounds arms5 cpu 0 reps (make-map)))
              (load-after (first-line "/proc/loadavg"))
+             (up-a (s/trim (at (sh/exec-cmd (list "uptime") "") 1)))
              (aln-xs (get-or res "Alien -O2" nil))
              (aln-in (median-f64 (collect-inner aln-xs nil)))
              (ref-sha (if (null aln-xs) "" (sample-sha (car aln-xs))))
@@ -225,15 +320,18 @@
                          (cat " ms, wall=" (cat (fmt1 (sample-wall s-nofont))
                          (cat " ms, rss=" (cat (fmt1 (f64/ (f64 (sample-rss s-nofont)) 1024.0))
                          (cat " MiB, sha256=" (sample-sha s-nofont))))))))))
-             (_p2 (if has-ttf
-                    (let ((s-font (run-sample (list aln-bin "--gc-size" gc-sz "--call" "svg-png"
-                                                    "--args" (cat "(\"docs/assets/bench-steady-state.svg\" \"" (cat ttf-path "\")")))
-                                              cpu)))
-                      (print (cat "  Alien -O2 (+DejaVu TTF):  kernel=" (cat (fmt1 (sample-inner s-font))
-                             (cat " ms, wall=" (cat (fmt1 (sample-wall s-font))
-                             (cat " ms, rss=" (cat (fmt1 (f64/ (f64 (sample-rss s-font)) 1024.0))
-                             (cat " MiB, sha256=" (sample-sha s-font))))))))))
-                    (print "[SKIP] SVG+TTF arm: DejaVuSans.ttf not found")))
+             (s-font (if has-ttf
+                       (let ((sf (run-sample (list aln-bin "--gc-size" gc-sz "--call" "svg-png"
+                                                   "--args" (cat "(\"docs/assets/bench-steady-state.svg\" \"" (cat ttf-path "\")")))
+                                             cpu)))
+                         (print (cat "  Alien -O2 (+DejaVu TTF):  kernel=" (cat (fmt1 (sample-inner sf))
+                                (cat " ms, wall=" (cat (fmt1 (sample-wall sf))
+                                (cat " ms, rss=" (cat (fmt1 (f64/ (f64 (sample-rss sf)) 1024.0))
+                                (cat " MiB, sha256=" (sample-sha sf)))))))))
+                         sf)
+                       (progn (print "[SKIP] SVG+TTF arm: DejaVuSans.ttf not found") nil)))
+             (tv (raster-versions gcc gobin node py has-np (cdr san)))
+             (_wj (if sha-ok (maybe-write-json out-arg cpu reps (car san) tv up-b up-a arms5 res ref-sha s-nofont s-font) 0))
              (_rm (sh/rm-rf td)))
         (if sha-ok 0 (progn (print "ERROR: SHA-256 parity mismatch!") 1))))))
 
@@ -243,9 +341,10 @@
          (reps (int (cli-opt args "--reps" "5")))
          (cpu (int (cli-opt args "--cpu" "7")))
          (gc-sz (cli-opt args "--gc-size" "4194304"))
+         (out-arg (cli-opt args "--out-json" ""))
          (alien (if (sh/file-p "build/alien") "build/alien" (sh/which "alien")))
          (pin (if (sh/file-p "/usr/bin/taskset") cpu -1)))
     (cond
       ((null alien) (progn (print "[SKIP] raster bench: alien binary not found") 0))
       ((not (sh/file-p "/usr/bin/time")) (progn (print "[SKIP] raster bench: /usr/bin/time not found") 0))
-      (t (run-all alien reps pin gc-sz)))))
+      (t (run-all alien reps pin gc-sz out-arg)))))
