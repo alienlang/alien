@@ -67,10 +67,10 @@
   (let* ((start (sys-time-ns)) (a (ok (sa/sa-build s))) (b (sa/sa-lcp a)) (dt (fx- (sys-time-ns) start)))
     (report dt (suffix-hash (sa/sa-order a) b 0 0))))
 
-;; Measures 50,000 backward searches against a previously built index.
+;; Measures 50,000 backward searches against a previously built index using zero-alloc slice queries.
 (def- exact ((idx fm/FmIndex) (q str) (i i64) (h i64)) -> i64
   (if (fx= i (len q)) h
-    (exact idx q (fx+ i 8) (mix h (fm/fm-count idx (sub q i (fx+ i 8)))))))
+    (exact idx q (fx+ i 8) (mix h (fm/fm-count-slice idx q i (fx+ i 8))))))
 
 ;; Index construction and query-file reading are outside the timed loop.
 (def- run-fm ((s str) (queries str)) -> i64 !io

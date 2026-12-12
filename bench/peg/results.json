@@ -1,0 +1,81 @@
+{
+  "c_sanitizers": "pass",
+  "cpu": 48,
+  "reps": 3,
+  "rounds": 3,
+  "suite": "peg",
+  "tools": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc 15.2.1 -O3",
+    "go": "go1.27.3",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10",
+    "rust": "rustc 1.100.1 -O"
+  },
+  "uptime_after": "23:37:47 up 2 days, 12:30,  0 users,  load average: 28.20, 27.10, 23.77",
+  "uptime_before": "23:36:57 up 2 days, 12:30,  0 users,  load average: 24.74, 26.35, 23.35",
+  "workloads": {
+    "arith_500k": {
+      "arms": {
+        "alien": {
+          "median_ms": 57.1,
+          "mib_s": 8.6
+        },
+        "c": {
+          "median_ms": 20.0,
+          "mib_s": 24.4
+        },
+        "go": {
+          "median_ms": 80.5,
+          "mib_s": 6.1
+        },
+        "node": {
+          "median_ms": 123.5,
+          "mib_s": 4.0
+        },
+        "python": {
+          "median_ms": 2096.2,
+          "mib_s": 0.2
+        },
+        "rust": {
+          "median_ms": 42.1,
+          "mib_s": 11.6
+        }
+      },
+      "bytes": 512063,
+      "nodes": 171241,
+      "sha256": "12ea3948323765d2916863fb210eb8d9ad31728b61eeb95a6c00da0340b21e68"
+    },
+    "json_2m": {
+      "arms": {
+        "alien": {
+          "median_ms": 100.8,
+          "mib_s": 19.8
+        },
+        "c": {
+          "median_ms": 28.2,
+          "mib_s": 71.0
+        },
+        "go": {
+          "median_ms": 111.3,
+          "mib_s": 18.0
+        },
+        "node": {
+          "median_ms": 217.1,
+          "mib_s": 9.2
+        },
+        "python": {
+          "median_ms": 2970.7,
+          "mib_s": 0.7
+        },
+        "rust": {
+          "median_ms": 70.1,
+          "mib_s": 28.5
+        }
+      },
+      "bytes": 2097243,
+      "nodes": 399055,
+      "sha256": "ce39a76f70bf88e2b5fa075c1b6a5656c9fb4c969ea4bcb9fca9fb62027ac02b"
+    }
+  }
+}

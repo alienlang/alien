@@ -596,15 +596,6 @@
       (let* ((cur (vec-ref arr j)) (c (cbor-cmp k (car cur) sem)))
         (cond ((fx= c 0) (vec-make 0 e)) ((fx> c 0) (put arr (fx+ j 1) e))
               (t (vec-shift (put arr (fx+ j 1) cur) (fx- j 1) e k sem))))))
-  ;; Shifts sorted text-keyed entries right in arr[0..j] using direct string comparison; returns empty vec on dup.
-  (def- vec-shift-txt ((arr (!vec (pair CborVal CborVal))) (j i64) (e (pair CborVal CborVal)) (ks str))
-                       -> (!vec (pair CborVal CborVal))
-    (if (fx< j 0) (put arr 0 e)
-      (let* ((cur (vec-ref arr j))
-             ((cs str) (match (car cur) ((CText _ u) u) (_ "")))
-             (c (cmp-strs ks cs)))
-        (cond ((fx= c 0) (vec-make 0 e)) ((fx> c 0) (put arr (fx+ j 1) e))
-              (t (vec-shift-txt (put arr (fx+ j 1) cur) (fx- j 1) e ks))))))
   ;; Insertion-sorts remaining list entries into arr[0..i-1], returning empty vec on duplicate key.
   (def- vec-ins-loop ((es (list (pair CborVal CborVal))) (arr (!vec (pair CborVal CborVal))) (i i64) (sem bool))
                       -> (!vec (pair CborVal CborVal))
@@ -903,47 +894,20 @@
     (if (not (ctext-p raw)) nil
       (let (((v (vec a)) (narrow raw)))
         (and (fx= (vec-len v) 3) (eq (vec-ref v 1) 'cbor-record) (stringp (vec-ref v 2))))))
-  ;; Collects n CText-keyed entries into a sorted !vec; returns empty vec on bad spine, non-text key, or dup.
-  (def- (fast-txt-collect a) ((cur a) (rem i64) (arr (!vec (pair CborVal CborVal))) (i i64)) -> (!vec (pair CborVal CborVal))
+  ;; Single-pass ascending CText-keyed map emitter: checks shape, strict key order, and UTF-8 inline (clears sb to bail).
+  (def- (fast-txt-emit-asc a) ((cur a) (rem i64) (prev (? str)) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (cond
-      ((and (fx= rem 0) (null cur)) arr)
-      ((or (fx<= rem 0) (not (pairp cur)) (not (pairp (pfirst cur)))) (vec-make 0 (vec-ref arr 0)))
+      ((and (fx= rem 0) (null cur)) sb)
+      ((or (fx<= rem 0) (not (pairp cur)) (not (pairp (pfirst cur)))) (strbuf-clear! sb))
       (t (let* ((e (pfirst cur)) (kr (pfirst e)))
-           (if (not (text-key-shape? kr)) (vec-make 0 (vec-ref arr 0))
-             (let* (((kv (vec a)) (narrow kr)) ((ks str) (narrow (vec-ref kv 2)))
-                    ((ep (pair CborVal CborVal)) (narrow e))
-                    ((a1 (!vec (pair CborVal CborVal))) (vec-shift-txt arr (fx- i 1) ep ks)))
-               (if (fx= (vec-len a1) 0) a1 (fast-txt-collect (prest cur) (fx- rem 1) a1 (fx+ i 1)))))))))
-  ;; Emits text-keyed entries from a sorted !vec directly into sb, validating UTF-8 once per key.
-  (def- fast-txt-emit-vec ((arr (vec (pair CborVal CborVal))) (i i64) (n i64) (depth i64) (maxd i64)
-                           (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n) sb
-      (let* ((e (vec-ref arr i))
-             ((ks str) (match (car e) ((CText _ s) s) (_ ""))))
-        (cond
-          ((fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len ks)) (len ks))) lim) (strbuf-clear! sb))
-          ((not (scan/valid-utf8-p ks)) (strbuf-clear! sb))
-          (t (let (((s2 !strbuf) (fast-emit (cdr e) depth maxd lim ic (emit-str 3 ks sb))))
-               (if (fx= (strbuf-len s2) 0) s2 (fast-txt-emit-vec arr (fx+ i 1) n depth maxd lim ic s2))))))))
-  ;; Verifies in zero allocations that es has rem strictly ascending CText keys.
-  (def- (fast-txt-asc? a) ((cur a) (rem i64) (prev (? str))) -> bool
-    (cond
-      ((and (fx= rem 0) (null cur)) t)
-      ((or (fx<= rem 0) (not (pairp cur)) (not (pairp (pfirst cur)))) nil)
-      (t (let ((kr (pfirst (pfirst cur))))
-           (if (not (text-key-shape? kr)) nil
-             (let* (((kv (vec a)) (narrow kr)) ((s str) (narrow (vec-ref kv 2))))
-               (if (and (not (null prev)) (fx>= (cmp-strs prev s) 0)) nil
-                 (fast-txt-asc? (prest cur) (fx- rem 1) s))))))))
-  ;; Emits an ascending CText-keyed map directly into sb, validating UTF-8 once per key.
-  (def- (fast-txt-emit-asc a) ((cur a) (rem i64) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
-    (if (fx= rem 0) sb
-      (let* ((e (pfirst cur)) ((kv (vec a)) (narrow (pfirst e))) ((ks str) (narrow (vec-ref kv 2))))
-        (cond
-          ((fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len ks)) (len ks))) lim) (strbuf-clear! sb))
-          ((not (scan/valid-utf8-p ks)) (strbuf-clear! sb))
-          (t (let (((s2 !strbuf) (fast-emit (prest e) depth maxd lim ic (emit-str 3 ks sb))))
-               (if (fx= (strbuf-len s2) 0) s2 (fast-txt-emit-asc (prest cur) (fx- rem 1) depth maxd lim ic s2))))))))
+           (if (not (text-key-shape? kr)) (strbuf-clear! sb)
+             (let* (((kv (vec a)) (narrow kr)) ((ks str) (narrow (vec-ref kv 2))))
+               (cond
+                 ((and (not (null prev)) (fx>= (cmp-strs prev ks) 0)) (strbuf-clear! sb))
+                 ((fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len ks)) (len ks))) lim) (strbuf-clear! sb))
+                 ((not (scan/valid-utf8-p ks)) (strbuf-clear! sb))
+                 (t (let (((s2 !strbuf) (fast-emit (prest e) depth maxd lim ic (emit-str 3 ks sb))))
+                      (if (fx= (strbuf-len s2) 0) s2 (fast-txt-emit-asc (prest cur) (fx- rem 1) ks depth maxd lim ic s2)))))))))))
   ;; Emits array elements directly into sb while verifying exact spine count; clears sb to bail.
   (def- (fast-arr-loop a) ((cur a) (rem i64) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (cond
@@ -951,7 +915,7 @@
       ((or (fx<= rem 0) (not (pairp cur))) (strbuf-clear! sb))
       (t (let (((s1 !strbuf) (fast-emit (pfirst cur) depth maxd lim ic sb)))
            (if (fx= (strbuf-len s1) 0) s1 (fast-arr-loop (prest cur) (fx- rem 1) depth maxd lim ic s1))))))
-  ;; Dispatches a map in single-pass fast-emit: ascending CText keys stream inline, unsorted <= 16 sort in !vec.
+  ;; Dispatches a map in single-pass fast-emit: ascending CText keys stream in one pass; bails to prepare+emit if unsorted.
   (def- (fast-map-node a) ((es a) (n i64) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (let (((s0 !strbuf) (wire-head 5 0 n sb)))
       (cond
@@ -961,13 +925,7 @@
          (if (or (not (pairp es)) (not (null (prest es))) (not (pairp (pfirst es)))) (strbuf-clear! s0)
            (let* ((e (pfirst es)) ((s1 !strbuf) (fast-emit (pfirst e) depth maxd lim ic s0)))
              (if (fx= (strbuf-len s1) 0) s1 (fast-emit (prest e) depth maxd lim ic s1)))))
-        ((fast-txt-asc? es n nil) (fast-txt-emit-asc es n depth maxd lim ic s0))
-        ((and (fx<= n 16) (pairp es) (pairp (pfirst es)) (text-key-shape? (pfirst (pfirst es))))
-         (let (((sorted (!vec (pair CborVal CborVal)))
-                (fast-txt-collect (prest es) (fx- n 1) (vec-make n (narrow (pfirst es))) 1)))
-           (if (fx= (vec-len sorted) 0) (strbuf-clear! s0)
-             (fast-txt-emit-vec (let ((done sorted)) done) 0 n depth maxd lim ic s0))))
-        (t (strbuf-clear! s0)))))
+        (t (fast-txt-emit-asc es n nil depth maxd lim ic s0)))))
   ;; Single-pass validate+emit directly into sb (zero tree cloning, one float-canon per float).
   ;; Clears sb to length 0 to bail out to the general prepare+emit fallback on any error or non-text map key.
   (def- (fast-emit a) ((raw a) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
@@ -1426,6 +1384,74 @@
     (let ((det (or force-det (fx= (rawcboropts-det o) 1))))
       (make-dctx s (len s) det (fx= (rawcboropts-unique-keys o) 1)
                  (and (not det) (fx= (rawcboropts-indef o) 1)) (rawcboropts-depth-cap o) (rawcboropts-item-cap o))))
+  ;; Direct-style array loop for non-deterministic standard decode (depth <= 48, zero StdK/StdWork allocations).
+  (def- std-fast-arr ((cx Dctx) (p i64) (left i64) (depth i64) (k i64) (cnt i64) (b i64) (nodes i64)
+                      (acc (list CborVal))) -> (values CborVal i64 i64)
+    (cond
+      ((or (fx= left 0) (and (fx< left 0) (fx< p (dctx-n cx)) (fx= (byte (dctx-s cx) p) 255)))
+       (values (CArray 'cbor-record (rev-onto acc nil) cnt (cap-at (fx+ b (head-size 0 cnt)) 67108865) nodes)
+               (if (fx< left 0) (fx+ p 1) p) k))
+      ((and (fx< left 0) (fx>= p (dctx-n cx))) (values (CNull 'cbor-record) -9 0))
+      (t (bind ((v CborVal) (p2 i64) (k2 i64)) (std-fast-item cx p depth k)
+           (if (fx< p2 0) (values (CNull 'cbor-record) p2 0)
+             (bind ((vb i64) (vk i64)) (summary v)
+               (std-fast-arr cx p2 (if (fx< left 0) left (fx- left 1)) depth k2 (fx+ cnt 1)
+                             (cap-at (fx+ b vb) 67108865) (cap-at (fx+ nodes vk) 67108865) (cons v acc))))))))
+  ;; Direct-style map loop for non-deterministic standard decode (bails with -37 on non-ascending/non-text keys if unique-keys).
+  (def- std-fast-map ((cx Dctx) (p i64) (left i64) (depth i64) (k i64) (cnt i64) (prev (? str)) (b i64) (nodes i64)
+                      (acc (list (pair CborVal CborVal)))) -> (values CborVal i64 i64)
+    (cond
+      ((or (fx= left 0) (and (fx< left 0) (fx< p (dctx-n cx)) (fx= (byte (dctx-s cx) p) 255)))
+       (values (CMap 'cbor-record (rev-onto acc nil) cnt (cap-at (fx+ b (head-size 0 cnt)) 67108865) nodes)
+               (if (fx< left 0) (fx+ p 1) p) k))
+      ((and (fx< left 0) (fx>= p (dctx-n cx))) (values (CNull 'cbor-record) -9 0))
+      (t (bind ((key CborVal) (p1 i64) (k1 i64)) (std-fast-item cx p depth k)
+           (if (fx< p1 0) (values (CNull 'cbor-record) p1 0)
+             (let ((next-prev (if (not (dctx-dups cx)) nil
+                                (match key
+                                  ((CText _ ks) (if (or (null prev) (fx< (cmp-strs prev ks) 0)) ks ""))
+                                  (_ "")))))
+               (if (and (dctx-dups cx) (equal next-prev "") (not (match key ((CText _ ks) (and (fx= (len ks) 0) (null prev))) (_ nil))))
+                 (values (CNull 'cbor-record) -37 0)
+                 (bind ((val CborVal) (p2 i64) (k2 i64)) (std-fast-item cx p1 depth k1)
+                   (if (fx< p2 0) (values (CNull 'cbor-record) p2 0)
+                     (bind ((kb i64) (kk i64)) (summary key)
+                       (bind ((vb i64) (vk i64)) (summary val)
+                         (std-fast-map cx p2 (if (fx< left 0) left (fx- left 1)) depth k2 (fx+ cnt 1) next-prev
+                                       (cap-at (fx+ b (fx+ kb vb)) 67108865) (cap-at (fx+ nodes (fx+ kk vk)) 67108865)
+                                       (cons (cons key val) acc)))))))))))))
+  ;; Direct-style non-deterministic standard item decoder for depth <= 48 (zero StdK/StdWork allocations; bails with -37).
+  (def- std-fast-item ((cx Dctx) (i i64) (depth i64) (k i64)) -> (values CborVal i64 i64)
+    (let ((n (dctx-n cx)) (k1 (fx+ k 1)) (d (CNull 'cbor-record)))
+      (cond
+        ((fx> depth 48) (values d -37 0))
+        ((fx>= i n) (values d -9 0))
+        ((fx> k1 (dctx-max-items cx)) (values d -2 0))
+        (t (let* ((s (dctx-s cx)) (b (byte s i)) (mt (fxshr b 5)) (ai (fxand b 31)))
+             (cond
+               ((fx= ai 31)
+                (cond ((or (not (dctx-indef cx)) (fx<= mt 3) (fx>= mt 6)) (values d -37 0))
+                      ((fx>= depth (dctx-max-depth cx)) (values d -3 0))
+                      ((fx= mt 4) (std-fast-arr cx (fx+ i 1) -1 (fx+ depth 1) k1 0 0 1 nil))
+                      (t (std-fast-map cx (fx+ i 1) -1 (fx+ depth 1) k1 0 nil 0 1 nil))))
+               ((fx> ai 27) (values d -17 0))
+               ((fx= mt 7) (bind ((v CborVal) (_nv CborVal) (p i64) (k2 i64)) (std-simple cx i ai k1) (values v p k2)))
+               (t (bind ((hi i64) (lo i64) (p i64)) (if (fx< ai 24) (values 0 ai (fx+ i 1)) (read-arg cx i ai nil))
+                    (if (fx< p 0) (values d p 0)
+                      (case mt
+                        (0 (values (CUInt 'cbor-record hi lo) p k1))
+                        (1 (values (CNegInt 'cbor-record hi lo) p k1))
+                        (2 (cond ((or (fx> hi 0) (fx> lo (fx- n p))) (values d -11 0)) ((fx= lo 0) (values (CBytes 'cbor-record "") p k1)) (t (values (CBytes 'cbor-record (sub s p (fx+ p lo))) (fx+ p lo) k1))))
+                        (3 (cond ((or (fx> hi 0) (fx> lo (fx- n p))) (values d -11 0)) ((fx= lo 0) (values (CText 'cbor-record "") p k1)) ((not (scan/valid-utf8-range-p s p (fx+ p lo))) (values d -5 0)) (t (values (CText 'cbor-record (sub s p (fx+ p lo))) (fx+ p lo) k1))))
+                        (4 (if (fx>= depth (dctx-max-depth cx)) (values d -3 0)
+                             (let ((cc (check-count cx p hi lo 1 k1)))
+                               (cond ((fx< cc 0) (values d cc 0)) ((fx= lo 0) (values (CArray 'cbor-record nil 0 1 1) p k1)) (t (std-fast-arr cx p lo (fx+ depth 1) k1 0 0 1 nil))))))
+                        (5 (if (fx>= depth (dctx-max-depth cx)) (values d -3 0)
+                             (let ((cc (check-count cx p hi lo 2 k1)))
+                               (cond ((fx< cc 0) (values d cc 0)) ((fx= lo 0) (values (CMap 'cbor-record nil 0 1 1) p k1)) (t (std-fast-map cx p lo (fx+ depth 1) k1 0 nil 0 1 nil))))))
+                        (else (if (fx>= depth (dctx-max-depth cx)) (values d -3 0)
+                                (bind ((v CborVal) (p2 i64) (k2 i64)) (std-fast-item cx p (fx+ depth 1) k1)
+                                  (if (fx< p2 0) (values d p2 0) (values (tag-of hi lo v) p2 k2)))))))))))))))
   ;; Decodes one item at off and returns it with its end offset, requiring end of input when whole? is set.
   (def- decode-at ((s str) (off i64) (o CborOpts) (det bool) (whole? bool)) -> (res/Result (pair CborVal i64) str)
     (cond
@@ -1441,8 +1467,14 @@
                  ((fx< p 0) (res/Err (err-msg p)))
                  ((and whole? (fx< p (len s))) (res/Err (err-msg -25)))
                  (t (res/Ok (cons v p)))))
-             (bind ((v CborVal) (_nv CborVal) (p i64) (_k i64)) (decode-std-item cx off 0 0 nil)
-               (cond ((fx< p 0) (res/Err (err-msg p))) ((and whole? (fx< p (len s))) (res/Err (err-msg -25))) (t (res/Ok (cons v p))))))))))
+             (bind ((v CborVal) (p i64) (_k i64)) (std-fast-item cx off 0 0)
+               (cond
+                 ((fx= p -37)
+                  (bind ((v2 CborVal) (_nv CborVal) (p2 i64) (_k2 i64)) (decode-std-item cx off 0 0 nil)
+                    (cond ((fx< p2 0) (res/Err (err-msg p2))) ((and whole? (fx< p2 (len s))) (res/Err (err-msg -25))) (t (res/Ok (cons v2 p2))))))
+                 ((fx< p 0) (res/Err (err-msg p)))
+                 ((and whole? (fx< p (len s))) (res/Err (err-msg -25)))
+                 (t (res/Ok (cons v p))))))))))
   ;; Parses exactly one item; options govern strictness and trailing bytes are always rejected.
   (def (cbor-decode-opts a b) ((s a) (o b)) -> (res/Result CborVal str)
     (if (and (stringp s) (cboropts-p o))

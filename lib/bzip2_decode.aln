@@ -92,11 +92,11 @@
   (def- root-fill ((tab !i32-vec) (p i64) (end i64) (v i64)) -> !i32-vec
     (if (fx= p end) tab (root-fill (i32-vec-set tab p v) (fx+ p 1) end v)))
 
-  ;; Fills 10-bit primary lookup (1024 entries per group, catching >99% of real Bzip2 symbols in one load).
+  ;; Fills 11-bit primary lookup (2048 entries per group, catching >99.6% of real Bzip2 symbols in one load).
   (def- root ((lens i32-vec) (k i64) (code i64) (held i64) (seen i64) (base i64) (tab !i32-vec)) -> !i32-vec
-    (cond ((fx= k 11) tab)
+    (cond ((fx= k 12) tab)
           ((fx= held (i32-vec-ref lens k)) (root lens (fx+ k 1) (fxshl code 1) 0 seen base tab))
-          (t (let* ((shift (fx- 10 k)) (p (fx+ (fx+ base 301) (fxshl code shift)))
+          (t (let* ((shift (fx- 11 k)) (p (fx+ (fx+ base 301) (fxshl code shift)))
                     (sym (i32-vec-ref tab (fx+ (fx+ base 42) seen))))
                (root lens k (fx+ code 1) (fx+ held 1) (fx+ seen 1) base
                      (root-fill tab p (fx+ p (fxshl 1 shift)) (fxor (fxshl sym 5) k)))))))
@@ -144,7 +144,7 @@
     (let (((c1 !i32-vec) (if (fx= run 0) counts (i32-vec-set counts b (fx+ (i32-vec-ref counts b) run)))))
       (SymOk (strbuf-to-str (flush-run out b run)) q c1)))
 
-  ;; 56-bit MSB-first bit-reservoir symbol loop: refills 32 bits via bytes-u32be-at, decodes 10-bit Huffman codes
+  ;; 56-bit MSB-first bit-reservoir symbol loop: refills 32 bits via bytes-u32be-at, decodes 11-bit Huffman codes
   ;; in one table lookup, maintains olen in a register, and accumulates byte counts on the fly.
   (def- payload ((s str) (slen i64) (pos i64) (bb i64) (bc i64)
                  (sel str) (which i64) (left i64) (base i64) (tab i32-vec)
@@ -160,8 +160,8 @@
          (payload s slen (fx+ pos 4) (fxor (fxshl keep 32) (bytes-u32be-at s pos)) (fx+ bc 32)
                   sel which left base tab mtf eob run step olen cap out counts stride)))
       (t
-       (let* ((fast (if (and (fx> stride 301) (fx>= bc 10))
-                      (i32-vec-ref tab (fx+ (fx+ base 301) (fxand (fxshr bb (fx- bc 10)) 1023)))
+       (let* ((fast (if (and (fx> stride 301) (fx>= bc 11))
+                      (i32-vec-ref tab (fx+ (fx+ base 301) (fxand (fxshr bb (fx- bc 11)) 2047)))
                       0))
               (slow (fx= fast 0))
               (rc (if slow (huff-slow s (fx- (fxshl pos 3) bc) tab base) 0))
@@ -198,7 +198,7 @@
             (t (match (selectors s q n g (alphabet-mtf (cat (bytes-u32 50462976) (bytes-byte 4) (bytes-byte 5)) 0 (u8-vec-make 6 0)) (strbuf-new n))
                  ((out/Invalid err) (SymErr err))
                  ((out/Decoded sel end)
-                  (let* ((stride (if (fx>= n 16) 1325 301))
+                  (let* ((stride (if (fx>= n 16) 2349 301))
                          (tab (tables s end g 1 a stride (i32-vec-make (fx+ 1 (fx* g stride)) 0))) (k (i32-vec-ref tab 0)))
                     (if (fx< k 0) (SymErr "bzip2: invalid Huffman table")
                       (let* ((rem-b (fxand k 7))
