@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -609,7 +609,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_air_list_to_vec(al_reverse(acc));
   } else {
     const auto ins = xa_air_opt_l_clear_batch_inst(al_vec_ref(insts, i));
-    const auto bval = al_get(batch_map, i);
+    const auto bval = al_if(al_is_null(batch_map), [&]() { return nullptr; }, [&]() { return al_get(batch_map, i); });
     const auto nins = [&]() -> AlVal {
       if (al_is_null(bval)) {
         return ins;
@@ -706,35 +706,65 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Annotates coalesced allocation batches within a single basic block.
+/// True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+[[nodiscard]] AlVal xa_air_opt_l_has_batch_attr_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    if (al_equal(al_str(xa_air_inst_op(ins)), "l.alloc") &&
+      al_truthy([&]() -> AlVal {
+        const auto at = xa_air_inst_attrs(ins);
+        return al_and(
+          al_is_pair(at),
+          [&]() -> AlVal {
+            return al_or(
+              xa_air_v_has_attr_p(at, "alloc-batch-total"),
+              [&]() -> AlVal {
+                return xa_air_v_has_attr_p(at, "alloc-batch-member");
+              }
+            );
+          }
+        );
+      }())) {
+      return true;
+    } else {
+      return xa_air_opt_l_has_batch_attr_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 [[nodiscard]] AlVal xa_air_opt_l_coalesce_blk(auto blk) {
   const auto insts = xa_air_blk_insts(blk);
   const auto n = al_len(insts);
-  if (n < int64_t{2}) {
+  const auto bm = [&]() -> AlVal {
+    if (n < int64_t{2}) {
+      return nullptr;
+    } else {
+      return xa_air_opt_l_scan_coalesce(
+        insts,
+        int64_t{0},
+        n,
+        int64_t{-1},
+        nullptr,
+        int64_t{0},
+        nullptr
+      );
+    }
+  }();
+  if (al_is_null(bm) && (!(al_truthy(xa_air_opt_l_has_batch_attr_p(insts, int64_t{0}, n))))) {
     return al_cons(blk, nullptr);
   } else {
-    const auto bm = xa_air_opt_l_scan_coalesce(
-      insts,
-      int64_t{0},
-      n,
-      int64_t{-1},
-      nullptr,
-      int64_t{0},
-      nullptr
-    );
-    if (al_is_null(bm)) {
-      return al_cons(blk, nullptr);
-    } else {
-      const auto ninsts = xa_air_opt_l_mark_batch_insts(insts, int64_t{0}, n, bm, nullptr);
-      return al_cons(xa_air_mk_blk(
-        xa_air_blk_id(blk),
-        xa_air_blk_name(blk),
-        xa_air_blk_params(blk),
-        ninsts,
-        xa_air_blk_term(blk),
-        xa_air_blk_attrs(blk)
-      ), true);
-    }
+    const auto ninsts = xa_air_opt_l_mark_batch_insts(insts, int64_t{0}, n, bm, nullptr);
+    return al_cons(xa_air_mk_blk(
+      xa_air_blk_id(blk),
+      xa_air_blk_name(blk),
+      xa_air_blk_params(blk),
+      ninsts,
+      xa_air_blk_term(blk),
+      xa_air_blk_attrs(blk)
+    ), true);
   }
 }
 
