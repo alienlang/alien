@@ -1302,9 +1302,12 @@
       (cat "</" tag)
       ""))
 
-  ;; Handle one candidate special start tag s[t0, te) for inline-media collection and tail-call `scan-inline-media`.
-  (def- handle-inline-special ((s str) (lt i64) (t0 i64) (te i64) (n i64) (max-items i64) (cnt i64)
-                               (svg-idx i64) (data-idx i64) (sqh i64) (eqh i64) (seen (map str bool)) (sb !strbuf)) -> !strbuf
+  ;; Classify one candidate special start tag s[t0, te) for inline-media collection, returning
+  ;; `(values next-i next-svg-idx next-data-idx next-seen kind key payload)` with `kind = ""` when skipped
+  ;; so `scan-inline-media` stays strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
+  (def- handle-inline-special ((s str) (lt i64) (t0 i64) (te i64) (n i64) (svg-idx i64) (data-idx i64)
+                               (sqh i64) (eqh i64) (seen (map str bool)))
+      -> (values i64 i64 i64 (map str bool) str str str)
     (let ((tag (bytes-ascii-downcase (sub s t0 te))))
       (cond
         ((equal tag "img")
@@ -1315,27 +1318,23 @@
            (if (and (fx>= sl 11) (fx<= sl 524288)
                     (ci-bytes-eq? src 0 "data:image/" 0 11)
                     (not (has seen src)))
-             (let* ((dk (cat "idata:" (str data-idx)))
-                    ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) dk "data" src)))
-               (scan-inline-media s nxt n max-items (fx+ cnt 1) svg-idx (fx+ data-idx 1) sqh eqh (put seen src t) sb1))
-             (scan-inline-media s nxt n max-items cnt svg-idx data-idx sqh eqh seen sb))))
+             (values nxt svg-idx (fx+ data-idx 1) (put seen src t) "data" (cat "idata:" (str data-idx)) src)
+             (values nxt svg-idx data-idx seen "" "" ""))))
         ((equal tag "svg")
          (let* ((r (scan-foreign-open-sq s te n sqh eqh))
                 (end-idx (if (fx= (fxand r 1) 1) (fxshr r 1) (find-svg-end s (fxshr r 1) n 1)))
                 (pay-len (fx- end-idx lt)))
            (if (and (fx> pay-len 0) (fx<= pay-len 65536))
-             (let* ((k (cat "iseq:" (str svg-idx)))
-                    ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k "svg" (sub s lt end-idx))))
-               (scan-inline-media s end-idx n max-items (fx+ cnt 1) (fx+ svg-idx 1) data-idx sqh eqh seen sb1))
-             (scan-inline-media s end-idx n max-items cnt (fx+ svg-idx 1) data-idx sqh eqh seen sb))))
-        ((equal tag "plaintext") sb)
+             (values end-idx (fx+ svg-idx 1) data-idx seen "svg" (cat "iseq:" (str svg-idx)) (sub s lt end-idx))
+             (values end-idx (fx+ svg-idx 1) data-idx seen "" "" ""))))
+        ((equal tag "plaintext") (values n svg-idx data-idx seen "" "" ""))
         (t
          (let* ((gt (skip-tag-end-sq s te n sqh eqh))
                 (nxt (if (equal tag "script")
                        (skip-script-end s gt n nil nil -1)
                        (let ((rc (inline-raw-close tag)))
                          (if (fx> (len rc) 0) (skip-raw-end s gt n rc (len rc)) gt)))))
-           (scan-inline-media s nxt n max-items cnt svg-idx data-idx sqh eqh seen sb))))))
+           (values nxt svg-idx data-idx seen "" "" ""))))))
 
   ;; Scan raw HTML for inline `data:image/*` img srcs (keyed `"idata:<idx>"`) and inline `<svg>...</svg>` elements (keyed `"iseq:<idx>"`).
   (def- scan-inline-media ((s str) (i i64) (n i64) (max-items i64) (cnt i64) (svg-idx i64) (data-idx i64)
@@ -1355,7 +1354,12 @@
                     ((fx>= te n) sb)
                     ((maybe-inline-special? s t0 te c0)
                      (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
-                       (handle-inline-special s lt t0 te n max-items cnt svg-idx data-idx sq1 eqh seen sb)))
+                       (bind (nxt nsvg ndata nseen kind k pay)
+                             (handle-inline-special s lt t0 te n svg-idx data-idx sq1 eqh seen)
+                         (if (fx> (len kind) 0)
+                           (let (((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k kind pay)))
+                             (scan-inline-media s nxt n max-items (fx+ cnt 1) nsvg ndata sq1 eqh nseen sb1))
+                           (scan-inline-media s nxt n max-items cnt nsvg ndata sq1 eqh nseen sb)))))
                     ((fx= (byte s te) 62)
                      (scan-inline-media s (fx+ te 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
                     (t
