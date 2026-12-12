@@ -707,6 +707,44 @@
                   "IR-unit: lr-fn-ok fails closed on rbp copy (l.fp.get) and rbp store, accepts aligned raw slots"
                   (cat (at esc-mov 1) (cat "/" (cat (at esc-st 1) (cat "/" (at esc-ok 1))))))))))
 
+;; Regression pins for `xa-be-x64-lr-fn-ok` (`rbp`/`rsp` escapes), loop-rotation slot-alias rejection, and `lf-count-refs`.
+(def- check-lr-escapes ((comp str)) -> i64 (!io !exec)
+  (let* ((call-ok (lambda ((ir str)) -> bool
+                    (let ((r (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" (cat "(" (cat ir " -80 -1000000000 t)"))) "")))
+                      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "(t)")))))
+         (bad-lea (call-ok "((14 0 5 -16))"))
+         (bad-cmov (call-ok "((76 \"e\" 0 5))"))
+         (bad-alu (call-ok "((23 0 5))"))
+         (bad-mul (call-ok "((77 0 5 1))"))
+         (bad-xmm (and (call-ok "((79 0 5))") (call-ok "((259 0 5))")))
+         (bad-gs (and (call-ok "((71 240 5))") (call-ok "((17 \"xpc_foo\" 5))")))
+         (bad-idx (and (call-ok "((45 6 7 5))") (call-ok "((188 6 7 5))")))
+         (bad-push (call-ok "((18 5) (4 0 1))"))
+         (bad-rsp (and (call-ok "((2 0 4 16))") (call-ok "((1 0 4))") (call-ok "((14 0 4 16))")))
+         (bad-aln (and (call-ok "((2 0 5 -12))") (call-ok "((999))")))
+         (good-pro (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args"
+                     "(((70 11 504) (22 4 11) (18 5) (1 5 4) (12 4 64) (2 0 5 -88) (3 5 -96 1) (14 6 5 -16) (9 \"rt_foo\") (14 6 5 -16) (163 11 11) (71 224 11) (9 \"rt_foo\") (14 11 4 8) (71 224 11) (14 11 5 16) (71 224 11) (1 4 5) (19 5)) -80 -1000000000 t)") ""))
+         (rot-lea (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                    "(((18 5) (1 5 4) (20 1) (12 4 32) (14 8 5 -16) (3 5 -24 7) (4 6 10) (4 0 0) (0 1) (1 2 7) (11 2 1) (3 5 -24 2) (22 2 6) (5 \"ge\" 2) (2 9 8 -8) (23 0 9) (11 7 1) (7 1) (0 2) (1 4 5) (19 5) (21)) nil nil nil -1000000000 nil)") ""))
+         (rot-rsp (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                    "(((18 5) (1 5 4) (20 1) (12 4 32) (3 5 -24 7) (4 6 10) (4 0 0) (0 1) (1 2 7) (11 2 1) (3 5 -24 2) (22 2 6) (5 \"ge\" 2) (2 9 4 24) (23 0 9) (11 7 1) (7 1) (0 2) (1 4 5) (19 5) (21)) nil nil nil -1000000000 nil)") ""))
+         (ref-rip (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-count-refs" "--args"
+                    "(((15 11 9) (0 9) (5 \"l\" 9)) 9 0)") ""))
+         (ref-q (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-count-refs" "--args"
+                  "(((16 11 9) (47 9) (0 9) (5 \"l\" 9)) 9 0)") "")))
+    (fx+ (ck (and bad-lea bad-cmov bad-alu bad-mul bad-xmm bad-gs bad-idx bad-push bad-rsp bad-aln
+                  (fx= (at good-pro 0) 0) (equal (s/trim (at good-pro 1)) "(t . t)"))
+             "IR-unit: lr-fn-ok fails closed on all rbp/rsp escapes, unaligned slots & unknown ops; accepts prologue/mv/gc-stage"
+             (at good-pro 1))
+         (fx+ (ck (and (fx= (at rot-lea 0) 0) (not (s/contains (at rot-lea 1) ".Llrx_1"))
+                       (fx= (at rot-rsp 0) 0) (not (s/contains (at rot-rsp 1) ".Llrx_1")))
+                  "IR-unit: loop rotation refuses to sink frame slot store when rbp escapes via lea [rbp-16] or rsp load"
+                  (cat (at rot-lea 1) (cat " / " (at rot-rsp 1))))
+              (ck (and (fx= (at ref-rip 0) 0) (equal (s/trim (at ref-rip 1)) "2")
+                       (fx= (at ref-q 0) 0) (equal (s/trim (at ref-q 1)) "3"))
+                  "IR-unit: lf-count-refs counts lea-rip (15), mov-rrip (16), and quad-label (47) targets"
+                  (cat (at ref-rip 1) (cat "/" (at ref-q 1))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -759,7 +797,7 @@
            (f3 (fx+ f2 (fx+ (check-ir-units comp) (check-ir-units-ext comp))))
            (f4 (fx+ f3 (check-multi-target alien comp irv src-p dir out1)))
            (f5 (fx+ f4 (check-nv1-pins alien comp dir)))
-           (f6 (fx+ f5 (check-pipe-pins alien comp dir))))
+           (f6 (fx+ f5 (fx+ (check-pipe-pins alien comp dir) (check-lr-escapes comp)))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)
