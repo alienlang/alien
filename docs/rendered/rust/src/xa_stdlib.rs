@@ -993,13 +993,13 @@ pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> (Symbol, Val) {
     }
 }
 
-/// Wraps pending prefixes and adds a non-dot value to the current frame.
+/// Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 pub fn xa_std_attach(val: Val, s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(val, pfx) });
     xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
 }
 
-/// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+/// Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     if parents.is_none() {
         xa_std_tok_loop(s, idx, n, "Unexpected ')'")
@@ -1015,7 +1015,7 @@ pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, ki
     }
 }
 
-/// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+/// Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 pub fn xa_std_parse_delimited(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val, cc: i64) -> (Symbol, Val) {
     let (nidx, sv): (Option<i64>, String) = xa_std_read_delimited(s, idx, n, cc);
     if nidx.is_none() {
@@ -1026,6 +1026,7 @@ pub fn xa_std_parse_delimited(s: String, idx: i64, n: i64, items: Val, pfx: Val,
 }
 
 /// Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+/// Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     let idx_2 = xa_std_skip_ws(s, idx, n);
     if (idx_2 >= n) {
@@ -1040,7 +1041,20 @@ pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind
         if (cc == 40) {
             xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
         } else if (cc == 41) {
-            xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
+            if parents.is_none() {
+                xa_std_tok_loop(s, next, n, "Unexpected ')'")
+            } else if (!pfx.is_none()) {
+                xa_std_tok_loop(s, next, n, "Dangling quote before ')'")
+            } else if ((kind == 6) && al_truthy(&(xa_std_dot_penult_p(items)))) {
+                xa_std_tok_loop(s, next, n, "Dotted pair syntax not allowed inside vector literal")
+            } else {
+                let val = xa_std_close_frame(kind, items);
+                let parent = head(parents);
+                let head_2 = head(parent);
+                let ppfx = tail(parent);
+                let v = (if ppfx.is_none() { val } else { xa_std_wrap_quotes(val, ppfx) });
+                xa_std_parse_loop(s, next, n, cons(v, tail(head_2)), None, head(head_2), tail(parents))
+            }
         } else if (cc == 59) {
             xa_std_parse_loop(s, xa_std_skip_comment(s, next, n), n, items, pfx, kind, parents)
         } else if ((cc == 35) && (next < n) && (al_at(s, next) == 40)) {
@@ -1056,7 +1070,14 @@ pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind
                 xa_std_parse_loop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents)
             }
         } else if ((cc == 34) || (cc == 124)) {
-            xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
+            let (nidx, sv): (Option<i64>, String) = xa_std_read_delimited(s, next, n, cc);
+            if nidx.is_none() {
+                vec![sym("err"), sv]
+            } else {
+                let val = (if (cc == 124) { string_to_symbol(sv) } else { sv });
+                let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(val, pfx) });
+                xa_std_parse_loop(s, nidx, n, cons(v, items), None, kind, parents)
+            }
         } else {
             let end = xa_std_scan_atom(s, next, n);
             if ((end == next) && (cc == 46)) {
