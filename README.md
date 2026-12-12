@@ -136,6 +136,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Fast Compilation & Native Speed:**
   - Compiles **9.2x-58.1x faster** than C `-O2` / Rust `-O` (**~40 ms** cold)
   - Beats C `-O2` (**1.3x-2.8x**), Rust `-O` (**2.0x-5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
+  - Beats Bun (**1.96x**), Node.js (**1.72x**), and Go (**1.26x**) geomean across all 11 [Are We Fast Yet](bench/awfy/README.md) benchmarks (**0.97x** Rust `-O`, **0.83x** C++ `-O3`, full safety)
+  - Wins **#1 overall** on AWFY `Storage` (**4.88x** C++, **9.02x** Rust, **16.40x** Go) and `List` (**1.06x** C++, **1.67x** Rust)
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C

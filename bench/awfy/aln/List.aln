@@ -1,0 +1,60 @@
+(def- make-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (make-list (fx- n 1) (cons n acc))))
+
+(def- shorter-than ((x (list i64)) (y (list i64))) -> bool
+  (cond
+    ((null y) nil)
+    ((null x) t)
+    (t (shorter-than (cdr x) (cdr y)))))
+
+(def- list-len ((x (list i64)) (acc i64)) -> i64
+  (if (null x) acc (list-len (cdr x) (fx+ acc 1))))
+
+(def- tail-tak ((x (list i64)) (y (list i64)) (z (list i64))) -> (list i64)
+  (if (shorter-than y x)
+    (tail-tak (tail-tak (cdr x) y z)
+              (tail-tak (cdr y) z x)
+              (tail-tak (cdr z) x y))
+    z))
+
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (let* ((r (tail-tak (make-list 15 (list)) (make-list 10 (list)) (make-list 6 (list))))
+           (l (list-len r 0)))
+      (run-inner (fx+ i 1) n (and ok (fx= l 10))))))
+
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-warmup ((w i64) (inner i64)) -> bool
+  (if (fx>= w 3) t (do-warmup (fx+ w 1) inner)))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1500)))
+    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT List median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))

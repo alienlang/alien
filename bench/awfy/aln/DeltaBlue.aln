@@ -1,0 +1,546 @@
+;; Are We Fast Yet: DeltaBlue (faithful port of smarr/are-we-fast-yet)
+;; Single linear FBIP !i32-vec arena (zero COW copies, full bounds safety):
+;; Header slots 0..15:
+;;   0: mark, 1: ne, 2: qt, 3: pn, 4: un, 5: ok, 6: vb(=16), 7: cb, 8: eb, 9: qb, 10: pb, 11: ub
+
+(def- voff ((vid i64)) -> i64 (fx+ 16 (fxshl vid 3)))
+(def- coff ((cb i64) (cid i64)) -> i64 (fx+ cb (fxshl cid 3)))
+(def- eoff ((eb i64) (eid i64)) -> i64 (fx+ eb (fxshl eid 1)))
+
+(def- v-init ((a !i32-vec) (vid i64) (val i64)) -> !i32-vec
+  (let* ((b (voff vid))
+         ((a1 !i32-vec) (i32-vec-set a b val))
+         ((a2 !i32-vec) (i32-vec-set a1 (fx+ b 1) -1))
+         ((a3 !i32-vec) (i32-vec-set a2 (fx+ b 2) 10000))
+         ((a4 !i32-vec) (i32-vec-set a3 (fx+ b 3) 1))
+         ((a5 !i32-vec) (i32-vec-set a4 (fx+ b 4) 0)))
+    (i32-vec-set a5 (fx+ b 5) -1)))
+
+(def- var-add-c ((a !i32-vec) (vid i64) (cid i64)) -> !i32-vec
+  (let* ((hb (fx+ (voff vid) 5))
+         (oldh (i32-vec-ref a hb))
+         (ne (i32-vec-ref a 1))
+         (eb (i32-vec-ref a 8))
+         (eo (eoff eb ne))
+         ((a1 !i32-vec) (i32-vec-set a eo cid))
+         ((a2 !i32-vec) (i32-vec-set a1 (fx+ eo 1) oldh))
+         ((a3 !i32-vec) (i32-vec-set a2 hb ne)))
+    (i32-vec-set a3 1 (fx+ ne 1))))
+
+(def- edge-rm-walk ((a !i32-vec) (eb i64) (prev i64) (cur i64) (cid i64)) -> !i32-vec
+  (if (fx= cur -1)
+    a
+    (let* ((eo (eoff eb cur))
+           (nxt (i32-vec-ref a (fx+ eo 1))))
+      (if (fx= (i32-vec-ref a eo) cid)
+        (i32-vec-set a (fx+ (eoff eb prev) 1) nxt)
+        (edge-rm-walk a eb cur nxt cid)))))
+
+(def- var-rm-c ((a !i32-vec) (vid i64) (cid i64)) -> !i32-vec
+  (let* ((b (voff vid))
+         (eb (i32-vec-ref a 8))
+         (det (i32-vec-ref a (fx+ b 1)))
+         ((a1 !i32-vec) (if (fx= det cid) (i32-vec-set a (fx+ b 1) -1) a))
+         (hd (i32-vec-ref a1 (fx+ b 5))))
+    (if (fx= hd -1)
+      a1
+      (let* ((eo (eoff eb hd))
+             (nxt (i32-vec-ref a1 (fx+ eo 1))))
+        (if (fx= (i32-vec-ref a1 eo) cid)
+          (i32-vec-set a1 (fx+ b 5) nxt)
+          (edge-rm-walk a1 eb hd nxt cid))))))
+
+(def- c-out-raw ((a i32-vec) (cb i64) (cid i64)) -> i64
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b)))
+    (if (fx<= k 1)
+      (i32-vec-ref a (fx+ b 3))
+      (if (fx= (i32-vec-ref a (fx+ b 2)) 1)
+        (i32-vec-ref a (fx+ b 4))
+        (i32-vec-ref a (fx+ b 3))))))
+
+(def- c-exec ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b)))
+    (cond
+      ((fx= k 2)
+       (let ((v1 (voff (i32-vec-ref a (fx+ b 3))))
+             (v2 (voff (i32-vec-ref a (fx+ b 4))))
+             (d (i32-vec-ref a (fx+ b 2))))
+         (if (fx= d 1)
+           (let ((val (i32-vec-ref a v1))) (i32-vec-set a v2 val))
+           (let ((val (i32-vec-ref a v2))) (i32-vec-set a v1 val)))))
+      ((fx= k 3)
+       (let ((v1 (voff (i32-vec-ref a (fx+ b 3))))
+             (v2 (voff (i32-vec-ref a (fx+ b 4))))
+             (sv (i32-vec-ref a (voff (i32-vec-ref a (fx+ b 5)))))
+             (ov (i32-vec-ref a (voff (i32-vec-ref a (fx+ b 6)))))
+             (d (i32-vec-ref a (fx+ b 2))))
+         (if (fx= d 1)
+           (let ((nv (fx+ (fx* (i32-vec-ref a v1) sv) ov))) (i32-vec-set a v2 nv))
+           (let ((nv (fx/ (fx- (i32-vec-ref a v2) ov) sv))) (i32-vec-set a v1 nv)))))
+      (t a))))
+
+(def- c-recalc ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b))
+         (str-v (i32-vec-ref a (fx+ b 1))))
+    (if (fx<= k 1)
+      (let* ((ob (voff (i32-vec-ref a (fx+ b 3))))
+             (stay (if (fx= k 1) 0 1))
+             ((a1 !i32-vec) (i32-vec-set a (fx+ ob 2) str-v))
+             ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 3) stay)))
+        (if (fx= stay 1) (c-exec a2 cb cid) a2))
+      (let* ((fwd (fx= (i32-vec-ref a (fx+ b 2)) 1))
+             (ib (voff (if fwd (i32-vec-ref a (fx+ b 3)) (i32-vec-ref a (fx+ b 4)))))
+             (ob (voff (if fwd (i32-vec-ref a (fx+ b 4)) (i32-vec-ref a (fx+ b 3)))))
+             (iws (i32-vec-ref a (fx+ ib 2)))
+             (ws (if (fx> str-v iws) str-v iws))
+             (st0 (i32-vec-ref a (fx+ ib 3)))
+             (stay (if (and (fx= k 3) (fx= st0 1))
+                     (if (and (fx= (i32-vec-ref a (fx+ (voff (i32-vec-ref a (fx+ b 5))) 3)) 1)
+                              (fx= (i32-vec-ref a (fx+ (voff (i32-vec-ref a (fx+ b 6))) 3)) 1))
+                       1 0)
+                     st0))
+             ((a1 !i32-vec) (i32-vec-set a (fx+ ob 2) ws))
+             ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 3) stay)))
+        (if (fx= stay 1) (c-exec a2 cb cid) a2)))))
+
+(def- c-choose ((a !i32-vec) (cb i64) (cid i64) (mark i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b))
+         (st (i32-vec-ref a (fx+ b 1))))
+    (if (fx<= k 1)
+      (let* ((ob (voff (i32-vec-ref a (fx+ b 3))))
+             (ok (and (not (fx= (i32-vec-ref a (fx+ ob 4)) mark)) (fx< st (i32-vec-ref a (fx+ ob 2))))))
+        (i32-vec-set a (fx+ b 2) (if ok 1 0)))
+      (let* ((v1b (voff (i32-vec-ref a (fx+ b 3))))
+             (v2b (voff (i32-vec-ref a (fx+ b 4))))
+             (m1 (i32-vec-ref a (fx+ v1b 4)))
+             (m2 (i32-vec-ref a (fx+ v2b 4)))
+             (w1 (i32-vec-ref a (fx+ v1b 2)))
+             (w2 (i32-vec-ref a (fx+ v2b 2)))
+             (dir (cond
+                    ((fx= m1 mark) (if (and (not (fx= m2 mark)) (fx< st w2)) 1 0))
+                    ((fx= m2 mark) (if (and (not (fx= m1 mark)) (fx< st w1)) 2 0))
+                    ((fx> w1 w2) (if (fx< st w1) 2 0))
+                    (t (if (fx< st w2) 1 0)))))
+        (i32-vec-set a (fx+ b 2) dir)))))
+
+(def- c-mark-inputs ((a !i32-vec) (cb i64) (cid i64) (mark i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b)))
+    (if (fx<= k 1)
+      a
+      (let* ((in-v (if (fx= (i32-vec-ref a (fx+ b 2)) 1)
+                     (i32-vec-ref a (fx+ b 3))
+                     (i32-vec-ref a (fx+ b 4))))
+             (sc-v (i32-vec-ref a (fx+ b 5)))
+             (of-v (i32-vec-ref a (fx+ b 6)))
+             ((a1 !i32-vec) (i32-vec-set a (fx+ (voff in-v) 4) mark)))
+        (if (fx= k 3)
+          (let* (((a2 !i32-vec) (i32-vec-set a1 (fx+ (voff sc-v) 4) mark)))
+            (i32-vec-set a2 (fx+ (voff of-v) 4) mark))
+          a1)))))
+
+(def- v-known-p ((a i32-vec) (vid i64) (mark i64)) -> bool
+  (let ((b (voff vid)))
+    (or (fx= (i32-vec-ref a (fx+ b 4)) mark)
+        (fx= (i32-vec-ref a (fx+ b 3)) 1)
+        (fx= (i32-vec-ref a (fx+ b 1)) -1))))
+
+(def- c-inputs-known-p ((a i32-vec) (cb i64) (cid i64) (mark i64)) -> bool
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b)))
+    (if (fx<= k 1)
+      t
+      (let ((in-v (if (fx= (i32-vec-ref a (fx+ b 2)) 1)
+                    (i32-vec-ref a (fx+ b 3))
+                    (i32-vec-ref a (fx+ b 4)))))
+        (if (not (v-known-p a in-v mark))
+          nil
+          (if (fx= k 3)
+            (and (v-known-p a (i32-vec-ref a (fx+ b 5)) mark)
+                 (v-known-p a (i32-vec-ref a (fx+ b 6)) mark))
+            t))))))
+
+(def- push-consuming-walk ((a !i32-vec) (cb i64) (eb i64) (qb i64) (e i64) (det i64) (qt i64)) -> !i32-vec
+  (if (fx= e -1)
+    (i32-vec-set a 2 qt)
+    (let* ((eo (eoff eb e))
+           (cid (i32-vec-ref a eo))
+           (nxt (i32-vec-ref a (fx+ eo 1)))
+           (sat (not (fx= (i32-vec-ref a (fx+ (coff cb cid) 2)) 0))))
+      (if (and (not (fx= cid det)) sat)
+        (push-consuming-walk (i32-vec-set a (fx+ qb qt) cid) cb eb qb nxt det (fx+ qt 1))
+        (push-consuming-walk a cb eb qb nxt det qt)))))
+
+(def- push-consuming ((a !i32-vec) (cb i64) (eb i64) (qb i64) (vid i64)) -> !i32-vec
+  (let* ((b (voff vid))
+         (hd (i32-vec-ref a (fx+ b 5)))
+         (det (i32-vec-ref a (fx+ b 1)))
+         (qt (i32-vec-ref a 2)))
+    (push-consuming-walk a cb eb qb hd det qt)))
+
+(def- add-prop-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (qh i64) (mark i64)) -> !i32-vec
+  (if (fx>= qh (i32-vec-ref a 2))
+    (i32-vec-set a 5 1)
+    (let* ((d (i32-vec-ref a (fx+ qb qh)))
+           (db (coff cb d))
+           (dk (i32-vec-ref a db))
+           (outv (if (fx<= dk 1) (i32-vec-ref a (fx+ db 3))
+                   (if (fx= (i32-vec-ref a (fx+ db 2)) 1) (i32-vec-ref a (fx+ db 4)) (i32-vec-ref a (fx+ db 3))))))
+      (if (fx= (i32-vec-ref a (fx+ (voff outv) 4)) mark)
+        (i32-vec-set a 5 0)
+        (let* (((a1 !i32-vec) (c-recalc a cb d))
+               ((a2 !i32-vec) (push-consuming a1 cb eb qb outv)))
+          (add-prop-loop a2 cb eb qb (fx+ qh 1) mark))))))
+
+(def- satisfy-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (cid i64) (mark i64)) -> !i32-vec
+  (if (fx= cid -1)
+    (i32-vec-set a 5 1)
+    (let* (((a1 !i32-vec) (c-choose a cb cid mark))
+           (b (coff cb cid))
+           (sat (not (fx= (i32-vec-ref a1 (fx+ b 2)) 0))))
+      (if sat
+        (let* (((a2 !i32-vec) (c-mark-inputs a1 cb cid mark))
+               (dk (i32-vec-ref a2 b))
+               (outv (if (fx<= dk 1) (i32-vec-ref a2 (fx+ b 3))
+                       (if (fx= (i32-vec-ref a2 (fx+ b 2)) 1) (i32-vec-ref a2 (fx+ b 4)) (i32-vec-ref a2 (fx+ b 3)))))
+               (ob (voff outv))
+               (ovr (i32-vec-ref a2 (fx+ ob 1)))
+               ((a3 !i32-vec) (if (not (fx= ovr -1)) (i32-vec-set a2 (fx+ (coff cb ovr) 2) 0) a2))
+               ((a4 !i32-vec) (i32-vec-set a3 (fx+ ob 1) cid))
+               ((a5 !i32-vec) (i32-vec-set a4 qb cid))
+               ((a6 !i32-vec) (i32-vec-set a5 2 1))
+               ((a7 !i32-vec) (add-prop-loop a6 cb eb qb 0 mark)))
+          (if (fx= (i32-vec-ref a7 5) 0)
+            a7
+            (satisfy-loop (i32-vec-set a7 (fx+ ob 4) mark) cb eb qb ovr mark)))
+        (let ((okv (if (not (fx= (i32-vec-ref a1 (fx+ b 1)) -800)) 1 0)))
+          (i32-vec-set a1 5 okv))))))
+
+(def- c-add-to-graph ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b))
+         (v1 (i32-vec-ref a (fx+ b 3)))
+         (v2 (i32-vec-ref a (fx+ b 4)))
+         (sc (i32-vec-ref a (fx+ b 5)))
+         (of (i32-vec-ref a (fx+ b 6)))
+         ((a1 !i32-vec) (i32-vec-set a (fx+ b 2) 0)))
+    (if (fx<= k 1)
+      (var-add-c a1 v1 cid)
+      (let* (((a2 !i32-vec) (var-add-c a1 v1 cid))
+             ((a3 !i32-vec) (var-add-c a2 v2 cid)))
+        (if (fx= k 3)
+          (let* (((a4 !i32-vec) (var-add-c a3 sc cid)))
+            (var-add-c a4 of cid))
+          a3)))))
+
+(def- c-rm-from-graph ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
+  (let* ((b (coff cb cid))
+         (k (i32-vec-ref a b))
+         (v1 (i32-vec-ref a (fx+ b 3)))
+         (v2 (i32-vec-ref a (fx+ b 4)))
+         (sc (i32-vec-ref a (fx+ b 5)))
+         (of (i32-vec-ref a (fx+ b 6)))
+         ((a1 !i32-vec) (i32-vec-set a (fx+ b 2) 0)))
+    (if (fx<= k 1)
+      (var-rm-c a1 v1 cid)
+      (let* (((a2 !i32-vec) (var-rm-c a1 v1 cid))
+             ((a3 !i32-vec) (var-rm-c a2 v2 cid)))
+        (if (fx= k 3)
+          (let* (((a4 !i32-vec) (var-rm-c a3 sc cid)))
+            (var-rm-c a4 of cid))
+          a3)))))
+
+(def- rem-prop-edges ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (e i64) (det i64)) -> !i32-vec
+  (if (fx= e -1)
+    a
+    (let* ((eo (eoff eb e))
+           (cid (i32-vec-ref a eo))
+           (nxt (i32-vec-ref a (fx+ eo 1)))
+           (b (coff cb cid))
+           (sat (not (fx= (i32-vec-ref a (fx+ b 2)) 0))))
+      (if (not sat)
+        (let* ((un (i32-vec-ref a 4))
+               ((a1 !i32-vec) (i32-vec-set a (fx+ ub un) cid))
+               ((a2 !i32-vec) (i32-vec-set a1 4 (fx+ un 1))))
+          (rem-prop-edges a2 cb eb qb ub nxt det))
+        (if (not (fx= cid det))
+          (let* (((a1 !i32-vec) (c-recalc a cb cid))
+                 (qt (i32-vec-ref a1 2))
+                 (dk (i32-vec-ref a1 b))
+                 (ov (if (fx<= dk 1) (i32-vec-ref a1 (fx+ b 3))
+                       (if (fx= (i32-vec-ref a1 (fx+ b 2)) 1) (i32-vec-ref a1 (fx+ b 4)) (i32-vec-ref a1 (fx+ b 3)))))
+                 ((a2 !i32-vec) (i32-vec-set a1 (fx+ qb qt) ov))
+                 ((a3 !i32-vec) (i32-vec-set a2 2 (fx+ qt 1))))
+            (rem-prop-edges a3 cb eb qb ub nxt det))
+          (rem-prop-edges a cb eb qb ub nxt det))))))
+
+(def- rem-prop-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (qh i64)) -> !i32-vec
+  (if (fx>= qh (i32-vec-ref a 2))
+    a
+    (let* ((v (i32-vec-ref a (fx+ qb qh)))
+           (b (voff v))
+           (hd (i32-vec-ref a (fx+ b 5)))
+           (det (i32-vec-ref a (fx+ b 1)))
+           ((a1 !i32-vec) (rem-prop-edges a cb eb qb ub hd det)))
+      (rem-prop-loop a1 cb eb qb ub (fx+ qh 1)))))
+
+(def- unsat-sort-shift ((a !i32-vec) (cb i64) (ub i64) (j i64) (key i64) (ks i64)) -> !i32-vec
+  (if (and (fx>= j 0) (fx> (i32-vec-ref a (fx+ (coff cb (i32-vec-ref a (fx+ ub j))) 1)) ks))
+    (let ((uj (i32-vec-ref a (fx+ ub j))))
+      (unsat-sort-shift (i32-vec-set a (fx+ ub (fx+ j 1)) uj) cb ub (fx- j 1) key ks))
+    (i32-vec-set a (fx+ ub (fx+ j 1)) key)))
+
+(def- unsat-sort ((a !i32-vec) (cb i64) (ub i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((key (i32-vec-ref a (fx+ ub i)))
+           (ks (i32-vec-ref a (fx+ (coff cb key) 1)))
+           ((a1 !i32-vec) (unsat-sort-shift a cb ub (fx- i 1) key ks)))
+      (unsat-sort a1 cb ub (fx+ i 1) n))))
+
+(def- readd-unsat ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((nm (fx+ (i32-vec-ref a 0) 1))
+           ((a1 !i32-vec) (i32-vec-set a 0 nm))
+           (uc (i32-vec-ref a1 (fx+ ub i)))
+           ((a2 !i32-vec) (satisfy-loop a1 cb eb qb uc nm)))
+      (readd-unsat a2 cb eb qb ub (fx+ i 1) n))))
+
+(def- destroy-c ((a !i32-vec) (cid i64)) -> !i32-vec
+  (let* ((cb (i32-vec-ref a 7))
+         (eb (i32-vec-ref a 8))
+         (qb (i32-vec-ref a 9))
+         (ub (i32-vec-ref a 11))
+         (b (coff cb cid)))
+    (if (fx= (i32-vec-ref a (fx+ b 2)) 0)
+      (c-rm-from-graph a cb cid)
+      (let* ((dk (i32-vec-ref a b))
+             (outv (if (fx<= dk 1) (i32-vec-ref a (fx+ b 3))
+                     (if (fx= (i32-vec-ref a (fx+ b 2)) 1) (i32-vec-ref a (fx+ b 4)) (i32-vec-ref a (fx+ b 3)))))
+             ((a1 !i32-vec) (c-rm-from-graph a cb cid))
+             (ob (voff outv))
+             ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 1) -1))
+             ((a3 !i32-vec) (i32-vec-set a2 (fx+ ob 2) 10000))
+             ((a4 !i32-vec) (i32-vec-set a3 (fx+ ob 3) 1))
+             ((a5 !i32-vec) (i32-vec-set a4 qb outv))
+             ((a6 !i32-vec) (i32-vec-set a5 2 1))
+             ((a7 !i32-vec) (i32-vec-set a6 4 0))
+             ((a8 !i32-vec) (rem-prop-loop a7 cb eb qb ub 0))
+             (un (i32-vec-ref a8 4))
+             ((a9 !i32-vec) (unsat-sort a8 cb ub 1 un)))
+        (readd-unsat a9 cb eb qb ub 0 un)))))
+
+(def- make-plan-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (pb i64) (qh i64) (mark i64)) -> !i32-vec
+  (if (fx>= qh (i32-vec-ref a 2))
+    a
+    (let* ((cid (i32-vec-ref a (fx+ qb qh)))
+           (b (coff cb cid))
+           (dk (i32-vec-ref a b))
+           (outv (if (fx<= dk 1) (i32-vec-ref a (fx+ b 3))
+                   (if (fx= (i32-vec-ref a (fx+ b 2)) 1) (i32-vec-ref a (fx+ b 4)) (i32-vec-ref a (fx+ b 3)))))
+           (ob (voff outv))
+           (ok-m (not (fx= (i32-vec-ref a (fx+ ob 4)) mark)))
+           (ok-in (if (not ok-m) nil
+                    (if (fx<= dk 1) t
+                      (let* ((in-v (if (fx= (i32-vec-ref a (fx+ b 2)) 1) (i32-vec-ref a (fx+ b 3)) (i32-vec-ref a (fx+ b 4))))
+                             (ib (voff in-v))
+                             (in-ok (or (fx= (i32-vec-ref a (fx+ ib 4)) mark) (fx= (i32-vec-ref a (fx+ ib 3)) 1) (fx= (i32-vec-ref a (fx+ ib 1)) -1))))
+                        (if (not in-ok) nil
+                          (if (fx= dk 3)
+                            (let ((sb (voff (i32-vec-ref a (fx+ b 5))))
+                                  (fb (voff (i32-vec-ref a (fx+ b 6)))))
+                              (and (or (fx= (i32-vec-ref a (fx+ sb 4)) mark) (fx= (i32-vec-ref a (fx+ sb 3)) 1) (fx= (i32-vec-ref a (fx+ sb 1)) -1))
+                                   (or (fx= (i32-vec-ref a (fx+ fb 4)) mark) (fx= (i32-vec-ref a (fx+ fb 3)) 1) (fx= (i32-vec-ref a (fx+ fb 1)) -1))))
+                            t)))))))
+      (if ok-in
+        (let* ((pn (i32-vec-ref a 3))
+               ((a1 !i32-vec) (i32-vec-set a (fx+ pb pn) cid))
+               ((a2 !i32-vec) (i32-vec-set a1 3 (fx+ pn 1)))
+               ((a3 !i32-vec) (i32-vec-set a2 (fx+ ob 4) mark))
+               ((a4 !i32-vec) (push-consuming a3 cb eb qb outv)))
+          (make-plan-loop a4 cb eb qb pb (fx+ qh 1) mark))
+        (make-plan-loop a cb eb qb pb (fx+ qh 1) mark)))))
+
+(def- exec-plan ((a !i32-vec) (cb i64) (pb i64) (i i64) (pn i64)) -> !i32-vec
+  (if (fx>= i pn) a
+    (let ((cid (i32-vec-ref a (fx+ pb i))))
+      (exec-plan (c-exec a cb cid) cb pb (fx+ i 1) pn))))
+
+(def- add-constraint ((a !i32-vec) (cid i64) (kind i64) (st i64) (v1 i64) (v2 i64) (sc i64) (of i64)) -> !i32-vec
+  (let* ((cb (i32-vec-ref a 7))
+         (eb (i32-vec-ref a 8))
+         (qb (i32-vec-ref a 9))
+         (b (coff cb cid))
+         ((a1 !i32-vec) (i32-vec-set a b kind))
+         ((a2 !i32-vec) (i32-vec-set a1 (fx+ b 1) st))
+         ((a3 !i32-vec) (i32-vec-set a2 (fx+ b 3) v1))
+         ((a4 !i32-vec) (i32-vec-set a3 (fx+ b 4) v2))
+         ((a5 !i32-vec) (i32-vec-set a4 (fx+ b 5) sc))
+         ((a6 !i32-vec) (i32-vec-set a5 (fx+ b 6) of))
+         ((a7 !i32-vec) (c-add-to-graph a6 cb cid))
+         (nm (fx+ (i32-vec-ref a7 0) 1))
+         ((a8 !i32-vec) (i32-vec-set a7 0 nm)))
+    (satisfy-loop a8 cb eb qb cid nm)))
+
+(def- make-arena ((nv i64) (nc i64) (ne i64) (nq i64)) -> !i32-vec
+  (let* ((vb 16)
+         (cb (fx+ vb (fxshl nv 3)))
+         (eb (fx+ cb (fxshl nc 3)))
+         (qb (fx+ eb (fxshl ne 1)))
+         (pb (fx+ qb nq))
+         (ub (fx+ pb nq))
+         (tot (fx+ ub nq))
+         ((a0 !i32-vec) (i32-vec-make tot 0))
+         ((a1 !i32-vec) (i32-vec-set a0 0 1))
+         ((a2 !i32-vec) (i32-vec-set a1 6 vb))
+         ((a3 !i32-vec) (i32-vec-set a2 7 cb))
+         ((a4 !i32-vec) (i32-vec-set a3 8 eb))
+         ((a5 !i32-vec) (i32-vec-set a4 9 qb))
+         ((a6 !i32-vec) (i32-vec-set a5 10 pb)))
+    (i32-vec-set a6 11 ub)))
+
+(def- init-vars-loop ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (init-vars-loop (v-init a i 0) (fx+ i 1) n)))
+
+(def- build-chain-eq ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (build-chain-eq (add-constraint a i 2 -800 i (fx+ i 1) 0 0) (fx+ i 1) n)))
+
+(def- run-chain-100 ((a !i32-vec) (cb i64) (pb i64) (pn i64) (n i64) (i i64)) -> !i32-vec
+  (if (fx>= i 100) a
+    (let* (((a1 !i32-vec) (i32-vec-set a 16 i))
+           ((a2 !i32-vec) (exec-plan a1 cb pb 0 pn))
+           (got (i32-vec-ref a2 (voff n))))
+      (if (not (fx= got i))
+        (i32-vec-set a2 5 0)
+        (run-chain-100 a2 cb pb pn n (fx+ i 1))))))
+
+(def- chain-test ((n i64)) -> bool
+  (let* (((a0 !i32-vec) (make-arena (fx+ n 2) (fx+ n 4) (fx+ (fx* n 2) 8) (fx+ n 8)))
+         ((a1 !i32-vec) (init-vars-loop a0 0 (fx+ n 1)))
+         ((a2 !i32-vec) (build-chain-eq a1 0 n))
+         ((a3 !i32-vec) (add-constraint a2 n 0 -200 n 0 0 0))
+         (ecid (fx+ n 1))
+         ((a4 !i32-vec) (add-constraint a3 ecid 1 -400 0 0 0 0))
+         (cb (i32-vec-ref a4 7))
+         (eb (i32-vec-ref a4 8))
+         (qb (i32-vec-ref a4 9))
+         (pb (i32-vec-ref a4 10))
+         (nm (fx+ (i32-vec-ref a4 0) 1))
+         ((a5 !i32-vec) (i32-vec-set a4 0 nm))
+         ((a6 !i32-vec) (i32-vec-set a5 3 0))
+         (sat (not (fx= (i32-vec-ref a6 (fx+ (coff cb ecid) 2)) 0)))
+         ((a7 !i32-vec)
+          (if sat
+            (let* (((t1 !i32-vec) (i32-vec-set a6 qb ecid))
+                   ((t2 !i32-vec) (i32-vec-set t1 2 1)))
+              (make-plan-loop t2 cb eb qb pb 0 nm))
+            a6))
+         (pn (i32-vec-ref a7 3))
+         ((a8 !i32-vec) (i32-vec-set a7 5 1))
+         ((a9 !i32-vec) (run-chain-100 a8 cb pb pn n 0))
+         (ok (fx= (i32-vec-ref a9 5) 1))
+         ((a10 !i32-vec) (destroy-c a9 ecid)))
+    (and ok (fx>= (i32-vec-ref a10 0) 0))))
+
+(def- change-10 ((a !i32-vec) (cb i64) (pb i64) (pn i64) (vid i64) (nval i64) (i i64)) -> !i32-vec
+  (if (fx>= i 10) a
+    (let* (((a1 !i32-vec) (i32-vec-set a (voff vid) nval))
+           ((a2 !i32-vec) (exec-plan a1 cb pb 0 pn)))
+      (change-10 a2 cb pb pn vid nval (fx+ i 1)))))
+
+(def- planner-change ((a !i32-vec) (cid i64) (vid i64) (nval i64)) -> !i32-vec
+  (let* (((a1 !i32-vec) (add-constraint a cid 1 -400 vid 0 0 0))
+         (cb (i32-vec-ref a1 7))
+         (eb (i32-vec-ref a1 8))
+         (qb (i32-vec-ref a1 9))
+         (pb (i32-vec-ref a1 10))
+         (nm (fx+ (i32-vec-ref a1 0) 1))
+         ((a2 !i32-vec) (i32-vec-set a1 0 nm))
+         ((a3 !i32-vec) (i32-vec-set a2 3 0))
+         (sat (not (fx= (i32-vec-ref a3 (fx+ (coff cb cid) 2)) 0)))
+         ((a4 !i32-vec)
+          (if sat
+            (let* (((t1 !i32-vec) (i32-vec-set a3 qb cid))
+                   ((t2 !i32-vec) (i32-vec-set t1 2 1)))
+              (make-plan-loop t2 cb eb qb pb 0 nm))
+            a3))
+         (pn (i32-vec-ref a4 3))
+         ((a5 !i32-vec) (change-10 a4 cb pb pn vid nval 0)))
+    (destroy-c a5 cid)))
+
+(def- build-proj-loop ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx> i n) a
+    (let* ((src (fx* i 2))
+           (dst (fx+ src 1))
+           ((a1 !i32-vec) (v-init a src i))
+           ((a2 !i32-vec) (v-init a1 dst i))
+           (c-stay (fx* (fx- i 1) 2))
+           (c-scale (fx+ c-stay 1))
+           ((a3 !i32-vec) (add-constraint a2 c-stay 0 0 src 0 0 0))
+           ((a4 !i32-vec) (add-constraint a3 c-scale 3 -800 src dst 0 1)))
+      (build-proj-loop a4 (fx+ i 1) n))))
+
+(def- check-dests ((a !i32-vec) (i i64) (lim i64) (mul i64) (off i64)) -> !i32-vec
+  (if (fx>= i lim) (i32-vec-set a 5 1)
+    (let ((dst (fx+ (fx* (fx+ i 1) 2) 1)))
+      (if (not (fx= (i32-vec-ref a (voff dst)) (fx+ (fx* (fx+ i 1) mul) off)))
+        (i32-vec-set a 5 0)
+        (check-dests a (fx+ i 1) lim mul off)))))
+
+(def- projection-test ((n i64)) -> bool
+  (let* (((a0 !i32-vec) (make-arena (fx+ (fx* n 2) 4) (fx+ (fx* n 2) 8) (fx+ (fx* n 6) 16) (fx+ (fx* n 2) 16)))
+         ((a1 !i32-vec) (v-init a0 0 10))
+         ((a2 !i32-vec) (v-init a1 1 1000))
+         ((a3 !i32-vec) (build-proj-loop a2 1 n))
+         (ecid (fx* n 2))
+         (last-src (fx* n 2))
+         (last-dst (fx+ last-src 1))
+         ((a4 !i32-vec) (planner-change a3 ecid last-src 17)))
+    (if (not (fx= (i32-vec-ref a4 (voff last-dst)) 1170)) nil
+      (let (((a5 !i32-vec) (planner-change a4 (fx+ ecid 1) last-dst 1050)))
+        (if (not (fx= (i32-vec-ref a5 (voff last-src)) 5)) nil
+          (let* (((a6 !i32-vec) (planner-change a5 (fx+ ecid 2) 0 5))
+                 ((a6c !i32-vec) (check-dests a6 0 (fx- n 1) 5 1000)))
+            (if (fx= (i32-vec-ref a6c 5) 0) nil
+              (let* (((a7 !i32-vec) (planner-change a6c (fx+ ecid 3) 1 2000))
+                     ((a7c !i32-vec) (check-dests a7 0 (fx- n 1) 5 2000)))
+                (fx= (i32-vec-ref a7c 5) 1)))))))))
+
+(def- run-inner ((n i64)) -> bool
+  (and (chain-test n) (projection-test n)))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner inner))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 12000)))
+    (let* ((_w1 (run-inner inner)) (_w2 (run-inner inner)) (_w3 (run-inner inner)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT DeltaBlue median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))

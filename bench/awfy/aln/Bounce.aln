@@ -1,0 +1,87 @@
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1309) 13849) 65535))
+
+(def- init-balls ((b !i32-vec) (i i64) (seed i64)) -> !i32-vec
+  (if (fx>= i 400)
+    b
+    (let* ((s1 (rng-next seed)) (x (fxmod s1 500))
+           (s2 (rng-next s1))   (y (fxmod s2 500))
+           (s3 (rng-next s2))   (xv (fx- (fxmod s3 300) 150))
+           (s4 (rng-next s3))   (yv (fx- (fxmod s4 300) 150))
+           ((b1 !i32-vec) (i32-vec-set b i x))
+           ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) y))
+           ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) xv))
+           ((b4 !i32-vec) (i32-vec-set b3 (fx+ i 3) yv)))
+      (init-balls b4 (fx+ i 4) s4))))
+
+;; Store bounce counter in slot 400 so step-balls returns !i32-vec directly (zero boxing, pure FBIP).
+(def- step-balls ((b !i32-vec) (idx i64)) -> !i32-vec
+  (if (fx>= idx 400)
+    b
+    (let* ((xv (i32-vec-ref b (fx+ idx 2)))
+           (yv (i32-vec-ref b (fx+ idx 3)))
+           (x (fx+ (i32-vec-ref b idx) xv))
+           (y (fx+ (i32-vec-ref b (fx+ idx 1)) yv)))
+      (if (and (fx>= x 0) (fx<= x 500) (fx>= y 0) (fx<= y 500))
+        (let* (((b1 !i32-vec) (i32-vec-set b idx x))
+               ((b2 !i32-vec) (i32-vec-set b1 (fx+ idx 1) y)))
+          (step-balls b2 (fx+ idx 4)))
+        (let* ((bx (cond ((fx> x 500) 500) ((fx< x 0) 0) (t x)))
+               (nxv (cond ((fx> x 500) (fx- 0 (if (fx< xv 0) (fx- 0 xv) xv)))
+                          ((fx< x 0)   (if (fx< xv 0) (fx- 0 xv) xv))
+                          (t xv)))
+               (by (cond ((fx> y 500) 500) ((fx< y 0) 0) (t y)))
+               (nyv (cond ((fx> y 500) (fx- 0 (if (fx< yv 0) (fx- 0 yv) yv)))
+                          ((fx< y 0)   (if (fx< yv 0) (fx- 0 yv) yv))
+                          (t yv)))
+               ((b1 !i32-vec) (i32-vec-set b idx bx))
+               ((b2 !i32-vec) (i32-vec-set b1 (fx+ idx 1) by))
+               ((b3 !i32-vec) (i32-vec-set b2 (fx+ idx 2) nxv))
+               ((b4 !i32-vec) (i32-vec-set b3 (fx+ idx 3) nyv))
+               ((b5 !i32-vec) (i32-vec-set b4 400 (fx+ (i32-vec-ref b4 400) 1))))
+          (step-balls b5 (fx+ idx 4)))))))
+
+(def- sim-steps ((b !i32-vec) (s i64)) -> i64
+  (if (fx>= s 50)
+    (i32-vec-ref b 400)
+    (let (((b1 !i32-vec) (step-balls b 0)))
+      (sim-steps b1 (fx+ s 1)))))
+
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (let* (((b0 !i32-vec) (i32-vec-make 401 0))
+           ((b !i32-vec) (init-balls b0 0 74755))
+           (c (sim-steps b 0)))
+      (run-inner (fx+ i 1) n (and ok (fx= c 1331))))))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1500)))
+    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT Bounce median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))
