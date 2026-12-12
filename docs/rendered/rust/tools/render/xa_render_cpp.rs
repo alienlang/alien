@@ -1994,13 +1994,12 @@ pub fn xar_cpp_wrap_recv(s: Val) -> Val {
         "nullptr"
     } else {
         let c0 = al_at(s, 0);
-        let c1 = al_at(s, -1);
         if ((c0 == 45) ||
             (c0 == 33) ||
             (c0 == 126) ||
             (al_truthy(&(xar_str_contains_p(s, " "))) &&
-                (!((c0 == 40) && (c1 == 41))) &&
-                (!((c0 == 91) && (c1 == 93))))) {
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 40, 41))))) &&
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 91, 93))))))) {
             concat("(", s, ")")
         } else {
             s
@@ -2081,7 +2080,7 @@ pub fn xar_cpp_expr_is_list_p(expr: Val, env: Val, stbl: Val) -> Val {
         None
     } else if symbolp(expr) {
         let nm = xar_cpp_env_lookup(expr.to_string(), env, stbl);
-        (!(stbl.get(concat("__cpp_is_list_", nm))).is_none())
+        (!((stbl.get(concat("__cpp_is_list_", nm))).is_none()))
     } else if (pairp(expr) && symbolp(head(expr))) {
         let hn = head(expr).to_string();
         let args = tail(expr);
@@ -3013,7 +3012,7 @@ pub fn xar_cpp_render_typed_expr(expr: Val, rty: Val, env: Val, stbl: Val) -> Va
         (rty_res.len() > 0) &&
         pairp(expr) &&
         symbolp(head(expr)) &&
-        (!(xar_t15_cpp_generic_targs(head(expr).to_string(), rty_res, env, stbl)).is_none())) {
+        (!((xar_t15_cpp_generic_targs(head(expr).to_string(), rty_res, env, stbl)).is_none()))) {
         let hn = head(expr).to_string();
         let targs = xar_t15_cpp_generic_targs(hn, rty_res, env, stbl);
         let fn_ = xar_cpp_env_lookup(hn, env, stbl);

@@ -1957,7 +1957,7 @@ xav_a64_csp_air_ins(Af, Bid, Idx) ->
 % local
 % -spec xav_a64_csp_call_op_p(any()) -> boolean().
 xav_a64_csp_call_op_p(Op) ->
-    member(Op, ["call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"]).
+    member(Op, ["call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw"]).
 
 %% Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
 %% for a nogc routine or a pure `(nogc ...)` attribute without `safepoint`; `call` / `call.u` none for a no-heap-regs
@@ -3062,8 +3062,10 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             (not al_truthy(xav_a64_csp_ptr_src_p(C, al_at(Cx, 2), al_at(Cx, 6)))) andalso
             al_truthy(fixnump(xav_i3(Ins))) andalso
             al_truthy(fixnump(xav_i4(Ins))) andalso
-            (xav_i3(Ins) =:= al_wrap((xav_i4(Ins) + 1))) andalso
-            (xav_i4(Ins) =< 60)) of
+            (xav_i3(Ins) >= 1) andalso
+            (xav_i3(Ins) =< 61) andalso
+            (xav_i4(Ins) >= 0) andalso
+            (xav_i4(Ins) < xav_i3(Ins))) of
             true -> xav_a64_csp_gset(St, D, tag0);
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;

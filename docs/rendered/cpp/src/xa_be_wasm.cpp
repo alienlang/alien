@@ -3977,17 +3977,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+/// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+/// and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 [[nodiscard]] AlVal xa_be_wasm_lasterr_append(auto lsrc, auto ln, auto lt, auto mc, auto acc) {
-  return xa_be_wasm_buf_append(
-    xa_be_wasm_lasterr(mc),
-    int64_t{4095},
-    (xa_be_wasm_scratch(mc) + int64_t{24}),
-    lsrc,
-    ln,
-    lt,
-    true,
-    acc
+  return xa_be_wasm_asm(
+    xa_be_wasm_buf_append(
+      xa_be_wasm_lasterr(mc),
+      int64_t{4095},
+      (xa_be_wasm_scratch(mc) + int64_t{24}),
+      lsrc,
+      ln,
+      lt,
+      true,
+      acc
+    ),
+    gget(xa_be_wasm_g_inited()),
+    i32(int64_t{2}),
+    op(int64_t{70}),
+    if_(int64_t{64}),
+    i32(int64_t{3}),
+    gset(xa_be_wasm_g_inited()),
+    end()
   );
 }
 
@@ -5738,7 +5748,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     nullptr,
     gget(xa_be_wasm_g_inited()),
     i32(int64_t{2}),
-    op(int64_t{70}),
+    op(int64_t{78}),
     if_(int64_t{64}),
     ret(),
     end(),
@@ -6111,6 +6121,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       i32(xa_be_wasm_lasterr(mc)),
       i32(int64_t{0}),
       mem(int64_t{58}, int64_t{0}, int64_t{0}),
+      i32(int64_t{2}),
+      gset(xa_be_wasm_g_inited()),
       xa_be_wasm_pro(fx, mc),
       xa_be_wasm_exp_params(ps, int64_t{0}, fx, mc),
       xa_be_wasm_acc_append(call),
@@ -7183,7 +7195,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto wasi = xa_tgt_wasi_p(td);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)));
   const auto lmod1 = al_if(al_truthy(shake_p), [&]() { return xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps); }, [&]() { return lmod; });
-  const auto lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(lmod1, data_map), cmod, td);
+  const auto wl_pr = xa_be_wasm_prep_leaf_mod(lmod1, exps, td);
+  const auto lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(al_head(wl_pr), data_map), cmod, td);
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
   const auto bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
@@ -7247,11 +7260,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     [[maybe_unused]] const auto _x_th_16 = xa_be_wasm_mput("flm-any", fn_lbl_map, _x_th_15);
     [[maybe_unused]] const auto _x_th_17 = xa_be_wasm_mput("wo", al_nth(int64_t{8}, td), _x_th_16);
     [[maybe_unused]] const auto _x_th_18 = xa_be_wasm_mput("mcu-nogc", mcu_ok, _x_th_17);
-    [[maybe_unused]] const auto _x_th_19 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _x_th_18);
+    [[maybe_unused]] const auto _x_th_19 = xa_be_wasm_mput("wleaf-map", al_tail(wl_pr), _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _x_th_19);
     return xa_be_wasm_mput(
       "nursery",
       al_if(al_is_int(nursery_bytes), [&]() { return nursery_bytes; }, [&]() { return int64_t{4194304}; }),
-      _x_th_19
+      _x_th_20
     );
   }();
   const auto mc0b = [&]() -> AlVal {
@@ -7326,7 +7340,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
   const auto mc3 = al_tail(gi);
   const auto rti = xa_be_wasm_gen_rt_init(mc3);
-  const auto exp_recs = xa_be_wasm_gen_exports(exps, mc3, nullptr);
+  const auto exp_recs = xa_be_wasm_gen_exports(
+    exps,
+    xa_be_wasm_mput("wleaf-recs", xa_be_wasm_index_wleaf_recs(al_head(cu), AlMap{}), mc3),
+    nullptr
+  );
   const auto gens = al_if(al_truthy(lib_p), [&]() { return exp_recs; }, [&]() { return al_cons(xa_be_wasm_gen_main(xa_be_wasm_entry_name(mc3), mc3), exp_recs); });
   const auto helpers = xa_be_wasm_gen_helpers(mc3, lib_pfx);
   [[maybe_unused]] const auto _hn = [&]() -> AlVal {

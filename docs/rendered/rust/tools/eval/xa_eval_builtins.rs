@@ -2580,16 +2580,16 @@ pub fn xae_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
                         let mrec = modmap.get(pfx);
                         if mrec.is_none() {
                             xae_raise(concat("Module error: undefined alias ", pfx, " in ", nm))
-                        } else if (!(al_at(mrec, 0)).contains_key(mem)) {
+                        } else if (!((al_at(mrec, 0)).contains_key(mem))) {
                             xae_raise(concat("Module error: symbol ", mem, " is not exported by module ", pfx))
                         } else {
                             xae_raise(concat("Module error: module ", pfx, " is not imported for ", nm))
                         }
                     } else {
                         let tm = al_at(ahit, 0);
-                        if (!(al_at(ahit, 2)).contains_key(mem)) {
+                        if (!((al_at(ahit, 2)).contains_key(mem))) {
                             xae_raise(concat("Module error: symbol ", mem, " is not exported by module ", tm))
-                        } else if (!(al_at(ahit, 1)).contains_key(mem)) {
+                        } else if (!((al_at(ahit, 1)).contains_key(mem))) {
                             xae_raise(concat("Module error: symbol ", mem, " is not imported from module ", tm))
                         } else {
                             string_to_symbol(concat(tm, "/", mem))

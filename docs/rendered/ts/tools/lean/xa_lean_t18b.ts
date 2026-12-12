@@ -3835,7 +3835,7 @@ function xalT18bUnusedDefault(ms: unknown, is: unknown): unknown {
 function xalT18bInheritsP(m: string, is: unknown): boolean {
   if ((is === null)) {
     return null;
-  } else if ((!(al_at(head(is), 3n)).has(m))) {
+  } else if ((!((al_at(head(is), 3n)).has(m)))) {
     return true;
   } else {
     return xalT18bInheritsP(m, tail(is));

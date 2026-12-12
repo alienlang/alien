@@ -1140,11 +1140,10 @@ pub fn xar_go_wrap_recv(s: Val) -> Val {
         "nil"
     } else {
         let c0 = al_at(s, 0);
-        let c1 = al_at(s, -1);
         if ((c0 == 45) ||
             (al_truthy(&(xar_str_contains_p(s, " "))) &&
-                (!((c0 == 40) && (c1 == 41))) &&
-                (!((c0 == 91) && (c1 == 93))))) {
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 40, 41))))) &&
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 91, 93))))))) {
             concat("(", s, ")")
         } else {
             s

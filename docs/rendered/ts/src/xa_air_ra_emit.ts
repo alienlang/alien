@@ -4573,7 +4573,7 @@ export function xaAirRaLxRecoalLoop(ivs: unknown, cx: unknown, locMap: unknown, 
         (al_vec_ref(iv, 7n) === null) &&
         (xaAirRaIvTied2(iv) === null) &&
         (xaAirRaIvCroot(iv) === null) &&
-        (!(al_vec_ref(cx, 13n)).has(vid)))
+        (!((al_vec_ref(cx, 13n)).has(vid))))
         ? (locMap.get(vid) ?? null)
         : null
     );

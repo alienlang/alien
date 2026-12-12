@@ -9,13 +9,13 @@ private fun xafT18bEffectTokenP(nd: List<Any?>): Boolean {
         byte(name, 0L) == 33L &&
         run {
             val base = sub(name, 1L, name.size)
-            (!(member(
+            (!((member(
                     base,
                     listOf(
                         "vec", "map", "record", "strbuf", "i64-vec", "f64-vec", "f32-vec",
                         "i32-vec", "u8-vec", "unique"
                     )
-                ) != null) &&
+                )) != null) &&
                 bytesFindByte(name, 0L, 47L) < 0L)
         })
 }
@@ -25,7 +25,7 @@ private fun xafT18bEffectArgP(nd: List<Any?>): Boolean {
     return (xafT18bEffectTokenP(nd) ||
         (nd[0] == "list" &&
             pairp(nd[1]) &&
-            xafAllP(nd[1], { it -> xafT18bEffectTokenP(xafItemNode(it)) }) != null))
+            (xafAllP(nd[1], { it -> xafT18bEffectTokenP(xafItemNode(it)) })) != null))
 }
 
 // Recognize the effect-parameter spelling, distinct from a concrete impl's !cap argument.
@@ -37,13 +37,13 @@ private fun xafT18bEffectParamP(nd: List<Any?>): Boolean {
 fun xafT18bImplPrefixP(nd: List<Any?>): Boolean {
     return (nd[0] == "list" &&
         pairp(nd[1]) &&
-        run {
+        (run {
             val (pre, whereIt, constraints) = xafT15SplitWhere(nd[1], null)
             (pairp(pre) &&
-                xafAllP(pre, xafImplConsElemP) != null &&
+                (xafAllP(pre, xafImplConsElemP)) != null &&
                 ((whereIt != null && pairp(constraints)) ||
-                    xafAnyP(pre, { it -> xafT18bEffectParamP(xafItemNode(it)) }) != null))
-        } != null)
+                    (xafAnyP(pre, { it -> xafT18bEffectParamP(xafItemNode(it)) })) != null))
+        }) != null)
 }
 
 // Render one header item inline only when doing so preserves every comment and quoted atom.
@@ -95,7 +95,7 @@ private fun xafT18bHeaderNode(src: String, nd: List<Any?>, col: Long): Any? {
 // Find a direct effect argument or one within a supertrait / :where application.
 private fun xafT18bHeaderEffectP(nd: List<Any?>): Boolean {
     return (xafT18bEffectArgP(nd) ||
-        (nd[0] == "list" && xafAnyP(nd[1], { it -> xafT18bHeaderEffectP(xafItemNode(it)) }) != null))
+        (nd[0] == "list" && (xafAnyP(nd[1], { it -> xafT18bHeaderEffectP(xafItemNode(it)) })) != null))
 }
 
 // Flatten an effectful generic header only when width and trivia permit its normal inline layout.
@@ -122,7 +122,7 @@ fun xafT18bEmitTraitHdrItem(src: String, it: List<Any?>, col: Long): String {
 fun xafT18bTraitHdrChangeP(hdr: List<List<Any?>>, bound: Any?): Boolean {
     val src = bound.getOrDefault("__xaf_src__", "")
     return (src.size > 0L &&
-        xafAnyP(
+        (xafAnyP(
             hdr,
             { it ->
                 val nd = xafItemNode(it)
@@ -131,7 +131,7 @@ fun xafT18bTraitHdrChangeP(hdr: List<List<Any?>>, bound: Any?): Boolean {
                 val flat = if (start >= 0L && xafT18bHeaderEffectP(nd)) xafT18bHeaderItem(src, it, xafNodeCol(nd)) else null
                 (flat != null && !(flat == sub(src, start, stop)))
             }
-        ) != null)
+        )) != null)
 }
 
 // Rebuild only the receiver expression of a pack, leaving the effect-bearing trait spec as type syntax.

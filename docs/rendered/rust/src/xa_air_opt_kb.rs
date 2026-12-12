@@ -476,7 +476,7 @@ pub fn xa_air_opt_kb_shr_c(f: Val, k: i64) -> Val {
 
 /// Shift of f by an unknown count: a right shift keeps a non-negative word within [0, f's bound]; else unknown.
 pub fn xa_air_opt_kb_shift_var(opstr: Val, f: Val) -> Val {
-    if ((!(opstr == "l.shl")) && (!(nth(3, f)).is_none()) && (nth(3, f) >= 0)) {
+    if ((!(opstr == "l.shl")) && (!((nth(3, f)).is_none())) && (nth(3, f) >= 0)) {
         xa_air_opt_kb_mk(None, 0, -1, 0, xa_air_opt_kb_hi(f))
     } else {
         None
@@ -922,15 +922,15 @@ pub fn xa_air_opt_kb_link_src(ins: Val, av_m: Val) -> Val {
     } else if b.is_none() {
         None
     } else if (opstr == "l.and") {
-        if ((!va.is_none()) && (!(xa_air_opt_kb_const(xa_air_opt_kb_opnd(b, av_m))).is_none())) {
+        if ((!va.is_none()) && (!((xa_air_opt_kb_const(xa_air_opt_kb_opnd(b, av_m))).is_none()))) {
             va
-        } else if ((!vb.is_none()) && (!(xa_air_opt_kb_const(xa_air_opt_kb_opnd(a, av_m))).is_none())) {
+        } else if ((!vb.is_none()) && (!((xa_air_opt_kb_const(xa_air_opt_kb_opnd(a, av_m))).is_none()))) {
             vb
         } else {
             None
         }
     } else if ((opstr == "l.shl") || (opstr == "l.sar") || (opstr == "l.shr")) {
-        if ((!va.is_none()) && (!(xa_air_opt_kb_const(xa_air_opt_kb_opnd(b, av_m))).is_none())) {
+        if ((!va.is_none()) && (!((xa_air_opt_kb_const(xa_air_opt_kb_opnd(b, av_m))).is_none()))) {
             va
         } else {
             None
@@ -1512,7 +1512,7 @@ pub fn xa_air_opt_kb_rw_int(ins: Val, dn: Val, av: Val, ctx: Val, tmp: Val, acc:
     let av_m = head(ctx);
     let c = xa_air_opt_kb_const(av);
     let src = xa_air_opt_kb_src(av);
-    if (!(nth(2, ctx)).contains_key(dn)) {
+    if (!((nth(2, ctx)).contains_key(dn))) {
         None
     } else if (!c.is_none()) {
         if ((!al_truthy(&(xa_air_l_fixnum_fits(c)))) || al_truthy(&(xa_air_opt_kb_const_form_p(ins, c)))) {
@@ -1717,7 +1717,7 @@ pub fn xa_air_opt_kb_const_len_load_p(args: Val, valtbl: Val, blocks: Val) -> Va
                             pairp(d) &&
                             (
                                 (head(d) == "h.const") &&
-                                (!(xa_air_opt_kb_attr_int(xa_air_inst_attrs(tail(d)), "slen")).is_none())
+                                (!((xa_air_opt_kb_attr_int(xa_air_inst_attrs(tail(d)), "slen")).is_none()))
                             )
                         )
                     }
@@ -1877,11 +1877,11 @@ pub fn xa_air_opt_kb_cmp_decided_p(opstr: Val, insts: Vec<Val>, i: i64, valtbl: 
                 };
                 (
                     (!av.is_none()) &&
-                    (!(if al_truthy(&(imm_b)) {
+                    (!((if al_truthy(&(imm_b)) {
                         xa_air_opt_kb_cmp(opstr, av, k)
                     } else {
                         xa_air_opt_kb_cmp(opstr, k, av)
-                    }).is_none())
+                    }).is_none()))
                 )
             }
         } else {
@@ -3871,8 +3871,8 @@ pub fn xa_air_opt_kb_f64_rw(ins: Val, cm: Val, valtbl: Val, tmp: Val, acc: Val, 
         let tv = if ((dty == "b1") &&
                 (na == 3) &&
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
-                (!(xa_air_opt_kb_f64_opnd(nth(1, args), cm)).is_none()) &&
-                (!(xa_air_opt_kb_f64_opnd(nth(2, args), cm)).is_none())) {
+                (!((xa_air_opt_kb_f64_opnd(nth(1, args), cm)).is_none())) &&
+                (!((xa_air_opt_kb_f64_opnd(nth(2, args), cm)).is_none()))) {
             xa_air_opt_kb_f64_cmp(xa_air_v_op_arg1(head(args)).to_string(), xa_air_opt_kb_f64_opnd(nth(1, args), cm), xa_air_opt_kb_f64_opnd(nth(2, args), cm))
         } else {
             None
@@ -3938,8 +3938,8 @@ pub fn xa_air_opt_kb_f64_cc_p(insts: Vec<Val>, i: i64, n: i64, cm: Val) -> Val {
         if (al_truthy(&(xa_air_opt_kb_f64_op_p(opstr))) &&
             (!(opstr == "l.fcmp")) &&
             pairp(args) &&
-            (!(xa_air_opt_kb_f64_opnd(head(args), cm)).is_none()) &&
-            (tail(args).is_none() || (!(xa_air_opt_kb_f64_opnd(nth(1, args), cm)).is_none()))) {
+            (!((xa_air_opt_kb_f64_opnd(head(args), cm)).is_none())) &&
+            (tail(args).is_none() || (!((xa_air_opt_kb_f64_opnd(nth(1, args), cm)).is_none())))) {
             true
         } else {
             xa_air_opt_kb_f64_cc_p(insts, al_wrap((i + 1)), n, cm)
@@ -4627,7 +4627,7 @@ pub fn xa_air_opt_kb_sp_shape(e: Val, p: Val) -> Val {
             (xa_list_len(nth(2, c)) == 2) &&
             al_eq(head(nth(2, c)), sym("quote")) &&
             symbolp(nth(1, nth(2, c))) &&
-            (!(nth(1, nth(2, c))).is_none())) {
+            (!((nth(1, nth(2, c))).is_none()))) {
             cons(al_wrap((nth(2, b) - 1)), symbol_to_string(nth(1, nth(2, c))))
         } else {
             None

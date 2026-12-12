@@ -3682,7 +3682,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xar_erl_m_call(args, env, stbl),
     "self"(int64_t{0}, "self"),
     (al_equal(hn, "spawn"))(xar_erl_render_spawn(args, env, stbl)),
-    ("erlang:monitor(process, ")(")")(int64_t{1}, "monitor"),
+    (("erlang:monitor(process, ")(")"))(int64_t{1}, "monitor"),
     "erlang:demonitor"(int64_t{1}, "demonitor"),
     (al_equal(hn, "send") && (n == int64_t{2}))([&]() -> AlVal {
       const auto [p, u1] = xar_erl_expr(al_head(args), env, stbl, nullptr, int64_t{0});

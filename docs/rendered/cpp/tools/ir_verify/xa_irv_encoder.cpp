@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 62 fns, 0 structs | 11 effectful]
+// [Alien pure view (cpp) | 63 fns, 0 structs | 12 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1426,6 +1426,64 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     },
     _x_th_15
   );
+  [[maybe_unused]] const auto _x_th_17 = xav_gen_cross(int64_t{249}, rrr, _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = xav_gen_cross(int64_t{250}, rrr, _x_th_17);
+  [[maybe_unused]] const auto _x_th_19 = xav_gen_cross(int64_t{251}, rrr, _x_th_18);
+  [[maybe_unused]] const auto _x_th_20 = xav_gen_cross(int64_t{252}, rrr, _x_th_19);
+  [[maybe_unused]] const auto _x_th_21 = xav_gen_cross(
+    int64_t{253},
+    std::vector<AlVal>{
+      r,
+      r,
+      sexp(
+        int64_t{0},
+        int64_t{1},
+        int64_t{27},
+        int64_t{30},
+        int64_t{31},
+        int64_t{32},
+        int64_t{63},
+        int64_t{255}
+      ),
+    },
+    _x_th_20
+  );
+  [[maybe_unused]] const auto _x_th_22 = xav_gen_cross(
+    int64_t{254},
+    std::vector<AlVal>{
+      r,
+      r,
+      sexp(
+        int64_t{0},
+        int64_t{1},
+        int64_t{27},
+        int64_t{30},
+        int64_t{31},
+        int64_t{32},
+        int64_t{63},
+        int64_t{255}
+      ),
+    },
+    _x_th_21
+  );
+  [[maybe_unused]] const auto _x_th_23 = xav_gen_cross(
+    int64_t{255},
+    std::vector<AlVal>{r, r, sexp(int64_t{0}, int64_t{177}, int64_t{238}, int64_t{255})},
+    _x_th_22
+  );
+  [[maybe_unused]] const auto _x_th_24 = xav_gen_cross(int64_t{256}, rr, _x_th_23);
+  [[maybe_unused]] const auto _x_th_25 = xav_gen_cross(
+    int64_t{257},
+    std::vector<AlVal>{r, r, r, sexp(int64_t{0}, int64_t{1})},
+    _x_th_24
+  );
+  [[maybe_unused]] const auto _x_th_26 = xav_gen_cross(
+    int64_t{258},
+    std::vector<AlVal>{r, r, sexp(int64_t{0}, int64_t{1})},
+    _x_th_25
+  );
+  [[maybe_unused]] const auto _x_th_27 = xav_gen_cross(int64_t{259}, rr, _x_th_26);
+  [[maybe_unused]] const auto _x_th_28 = xav_gen_cross(int64_t{260}, rr, _x_th_27);
   return al_append(sexp(
     sexp(int64_t{227}),
     sexp(int64_t{228}),
@@ -1438,7 +1496,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     sexp(int64_t{237}),
     sexp(int64_t{243}),
     sexp(int64_t{244})
-  ), _x_th_16);
+  ), _x_th_28);
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -2517,6 +2575,29 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes.
+// local
+// effects: (!fs !exec)
+[[nodiscard]] std::tuple<bool, std::string> xav_check_avx2_int_encoding(std::string comp, std::string td) {
+  const auto path = xav_path_join(td, "enc_avx2_int.elf");
+  const auto args = al_cat("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) ", "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) ", "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)");
+  const auto hex = al_cat("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720", "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3");
+  const auto [ok, msg] = xav_run_cmd(
+    al_list(comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path),
+    "AVX2 integer x86 encoder fixture"
+  );
+  if (al_is_null(ok)) {
+    return std::make_tuple(false, msg);
+  } else {
+    const auto raw = al_read_file(path);
+    if ((al_len(raw) >= int64_t{258}) && xav_enc_hex_at_p(raw, int64_t{192}, hex, int64_t{0})) {
+      return std::make_tuple(true, "avx2_int_bytes=OK");
+    } else {
+      return std::make_tuple(false, "AVX2 integer x86 fixture: text bytes differ");
+    }
+  }
+}
+
 /// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 // effects: (!fs !exec)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_run_check_encoder_quiet(std::string comp, std::string td) {
@@ -2528,11 +2609,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     if (al_is_null(ok_f)) {
       return std::make_tuple(nullptr, fpx_msg, nullptr);
     } else {
-      const auto [ok_g, gas_msg, skip_msg] = xav_run_check_enc_vs_gas_quiet(comp, td);
-      if (al_truthy(ok_g)) {
-        return std::make_tuple(true, al_cat(msg, " ", fpx_msg, " ", gas_msg), skip_msg);
+      const auto [ok_a, avx_msg] = xav_check_avx2_int_encoding(comp, td);
+      if (al_is_null(ok_a)) {
+        return std::make_tuple(nullptr, avx_msg, nullptr);
       } else {
-        return std::make_tuple(nullptr, gas_msg, skip_msg);
+        const auto [ok_g, gas_msg, skip_msg] = xav_run_check_enc_vs_gas_quiet(comp, td);
+        if (al_truthy(ok_g)) {
+          return std::make_tuple(true, al_cat(msg, " ", fpx_msg, " ", avx_msg, " ", gas_msg), skip_msg);
+        } else {
+          return std::make_tuple(nullptr, gas_msg, skip_msg);
+        }
       }
     }
   }

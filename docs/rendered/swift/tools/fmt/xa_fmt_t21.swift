@@ -57,13 +57,13 @@ func xafT21LenExprNodeP(_ nd: [Any]) -> Bool {
                     let hn = xafSymLow(xafItemNode(items.0))
                     return (hn != nil &&
                         xafT21LenOpP(hn) &&
-                        xafAllP(
+                        (xafAllP(
                             items.1,
                             { (it) in
                                 let cnd = xafItemNode(it)
                                 return (cnd[0] == "atom" || xafT21LenExprNodeP(cnd))
                             }
-                        ) != nil)
+                        )) != nil)
                 }()) != nil)
         }()) != nil)
 }
@@ -74,10 +74,10 @@ private func xafT21LenCmtFreeP(_ nd: [Any]) -> Bool {
         return true
     } else if nd[0] == "list" {
         return ((xafStripBlankTriv(nd[2], nil)) == nil &&
-            xafAllP(
+            (xafAllP(
                 nd[1],
                 { (it) in (!(xafItemHasCmtsP(it) != nil) && xafT21LenCmtFreeP(xafItemNode(it))) }
-            ) != nil)
+            )) != nil)
     } else {
         return nil
     }
@@ -171,7 +171,7 @@ private func xafT21RetVecnIf(_ chg: Bool, _ items: [[Any]], _ trail: Any?, _ ori
     if !chg {
         return (nil, orig)
     } else if ((xafStripBlankTriv(trail, nil)) == nil &&
-        xafAllP(items, { (it) in !(xafItemHasCmtsP(it) != nil) }) != nil) {
+        (xafAllP(items, { (it) in !(xafItemHasCmtsP(it) != nil) })) != nil) {
         return (true, ["list", items, nil, -1, -1, -1, "t21-len"])
     } else {
         return (true, xafMkListNode(items, trail))

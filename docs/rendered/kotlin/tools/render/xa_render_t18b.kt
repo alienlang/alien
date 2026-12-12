@@ -3,11 +3,11 @@
 
 // Return true when a lowercased name (without leading `!`) is an FBIP unique container base type.
 fun xarT18bFbipBaseP(nm: String): Boolean {
-    return (xarStrEq2(nm, "vec", "map") != null ||
-        xarStrEq2(nm, "record", "strbuf") != null ||
-        xarStrEq2(nm, "i64-vec", "f64-vec") != null ||
-        xarStrEq2(nm, "f32-vec", "i32-vec") != null ||
-        xarStrEq2(nm, "u8-vec", "pvec") != null)
+    return ((xarStrEq2(nm, "vec", "map")) != null ||
+        (xarStrEq2(nm, "record", "strbuf")) != null ||
+        (xarStrEq2(nm, "i64-vec", "f64-vec")) != null ||
+        (xarStrEq2(nm, "f32-vec", "i32-vec")) != null ||
+        (xarStrEq2(nm, "u8-vec", "pvec")) != null)
 }
 
 // Return true when `x` is an effect symbol (`!pure`, `!cap`, or `!e`), excluding `!`-prefixed FBIP types.
@@ -23,7 +23,7 @@ fun xarT18bEffSymP(x: Any?): Boolean {
 // Return true when `x` is a trait/impl/constraint effect argument: `!e`, `!pure`, `!cap`, or `(!cap ...)`.
 fun xarT18bEffArgP(x: Any?): Boolean {
     return (xarT18bEffSymP(x) ||
-        (pairp(x) && xarProperListP(x) != null && xarAllP(x, xarT18bEffSymP) != null))
+        (pairp(x) && xarProperListP(x) != null && (xarAllP(x, xarT18bEffSymP)) != null))
 }
 
 // Remove all effect arguments from a trait target, supertrait, or constraint argument list.
@@ -47,10 +47,10 @@ private fun xarT18bImplConsTailP(xs: Any?): Boolean {
         }
         xs.first == ":where" -> {
             return (pairp(xs.second) &&
-                xarAllP(
+                (xarAllP(
                     xs.second,
                     { c -> (pairp(c) && xarProperListP(c) != null && symbolp(c.first) && pairp(c.second)) }
-                ) != null)
+                )) != null)
         }
         (symbolp(xs.first) && !(xarT15KeywordP(xs.first) != null)) -> {
             return xarT18bImplConsTailP(xs.second)
@@ -350,7 +350,7 @@ fun xarT18bActiveP(todo: Any?): Boolean {
             !pairp(x) -> {
                 return xarT18bActiveP(rest)
             }
-            (symbolp(x.first) && xarStrEq2(x.first.toString(), "quote", "quasiquote") != null) -> {
+            (symbolp(x.first) && (xarStrEq2(x.first.toString(), "quote", "quasiquote")) != null) -> {
                 return xarT18bActiveP(rest)
             }
             (xarT18bDynTypeP(x) || xarT18bPackDynP(x)) -> {
@@ -698,7 +698,7 @@ private fun xarT18bCollectDynTraits(forms: Any?, scope: String, lang: String, tm
             !pairp(x) -> {
                 return xarT18bCollectDynTraits(rest, scope, lang, tmap, dset)
             }
-            (symbolp(x.first) && xarStrEq2(x.first.toString(), "quote", "quasiquote") != null) -> {
+            (symbolp(x.first) && (xarStrEq2(x.first.toString(), "quote", "quasiquote")) != null) -> {
                 return xarT18bCollectDynTraits(rest, scope, lang, tmap, dset)
             }
             (symbolp(x.first) && x.first.toString() == "module" && pairp(x.second) && symbolp(cadr(x))) -> {
@@ -768,10 +768,10 @@ private fun xarT18bEraseDefEffvars(d: Any?, evset: Any?): Any? {
         val rest = cddr(d).second
         val hasRet = (pairp(rest) &&
             symbolp(rest.first) &&
-            xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+            (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
             pairp(rest.second))
         val after = if (hasRet != null) cddr(rest) else rest
-        if (pairp(after) && xarCapSpecValidEvP(after.first, evset) != null) {
+        if (pairp(after) && (xarCapSpecValidEvP(after.first, evset)) != null) {
             val (keep, nc) = xarT18bStripEvsetFromCap(after.first, evset)
             val tail = if (keep != null) Pair(nc, after.second) else after.second
             val nrest = if (hasRet != null) Pair(rest.first, Pair(cadr(rest), tail)) else tail
@@ -1023,7 +1023,7 @@ private fun xarT18bHasDynP(todo: Any?): Boolean {
             !pairp(x) -> {
                 return xarT18bHasDynP(rest)
             }
-            (symbolp(x.first) && xarStrEq2(x.first.toString(), "quote", "quasiquote") != null) -> {
+            (symbolp(x.first) && (xarStrEq2(x.first.toString(), "quote", "quasiquote")) != null) -> {
                 return xarT18bHasDynP(rest)
             }
             (xarT18bDynTypeP(x) || xarT18bPackDynP(x)) -> {
@@ -1051,10 +1051,10 @@ private fun xarT18bDynIndex(forms: Any?, scope: String, idx: Any?): Any? {
                 xarTraitFormP(f) != null -> {
                     xarT18bDynIdxTrait(f, scope, idx)
                 }
-                (xarStrEq2(hn, "struct", "defstruct") != null && pairp(f.second)) -> {
+                ((xarStrEq2(hn, "struct", "defstruct")) != null && pairp(f.second)) -> {
                     xarT18bDynIdxStruct(cadr(f), cddr(f), scope, idx)
                 }
-                (xarStrEq2(hn, "data", "deftype") != null && pairp(f.second)) -> {
+                ((xarStrEq2(hn, "data", "deftype")) != null && pairp(f.second)) -> {
                     xarT18bDynIdxData(cadr(f), cddr(f), scope, idx)
                 }
                 (hn == "type" && pairp(f.second) && symbolp(cadr(f)) && pairp(cddr(f))) -> {
@@ -1488,7 +1488,7 @@ private fun xarT18bDynWalkExpr(x: Any?, vmap: Any?, idx: Any?, scope: String, la
         }
         (symbolp(x) && x != null) -> {
             return Pair(x, (vmap[stringDowncase(x.toString())] != null ||
-                xarT18bIdxGet(idx, "ret/", x.toString(), scope) != null))
+                (xarT18bIdxGet(idx, "ret/", x.toString(), scope)) != null))
         }
         !(pairp(x) && xarProperListP(x) != null) -> {
             return Pair(x, null)
@@ -1500,7 +1500,7 @@ private fun xarT18bDynWalkExpr(x: Any?, vmap: Any?, idx: Any?, scope: String, la
         else -> {
             val h = stringDowncase(x.first.toString())
             when {
-                xarStrEq2(h, "quote", "quasiquote") != null -> {
+                (xarStrEq2(h, "quote", "quasiquote")) != null -> {
                     return Pair(x, null)
                 }
                 xarT18bPackDynP(x) -> {
@@ -1513,7 +1513,7 @@ private fun xarT18bDynWalkExpr(x: Any?, vmap: Any?, idx: Any?, scope: String, la
                     val (es, ts) = xarT18bWalkExprs(cddr(x), inner, idx, scope, lang, null, null)
                     return Pair(Pair(x.first, Pair(bs, es)), if (ts == null) null else xarListLast(ts))
                 }
-                (xarStrEq2(h, "bind", "mv-let") != null && pairp(x.second) && pairp(cddr(x))) -> {
+                ((xarStrEq2(h, "bind", "mv-let")) != null && pairp(x.second) && pairp(cddr(x))) -> {
                     val (prod, _pt) = xarT18bDynWalkExpr(nth(2L, x), vmap, idx, scope, lang)
                     val inner = xarT18bBindParams(cadr(x), vmap)
                     val (es, ts) = xarT18bWalkExprs(cddr(x).second, inner, idx, scope, lang, null, null)
@@ -1548,7 +1548,7 @@ private fun xarT18bDynWalkExpr(x: Any?, vmap: Any?, idx: Any?, scope: String, la
                 h == "cond" -> {
                     return Pair(Pair(x.first, xarT18bWalkClauses(x.second, "cond", vmap, idx, scope, lang, null)), null)
                 }
-                (xarStrEq2(h, "case", "match") != null && pairp(x.second)) -> {
+                ((xarStrEq2(h, "case", "match")) != null && pairp(x.second)) -> {
                     val (sc, _st) = xarT18bDynWalkExpr(cadr(x), vmap, idx, scope, lang)
                     return Pair(Pair(x.first, Pair(sc, xarT18bWalkClauses(cddr(x), h, vmap, idx, scope, lang, null))), null)
                 }
@@ -1566,7 +1566,7 @@ private fun xarT18bDynWalkDef(f: Any?, idx: Any?, scope: String, lang: String): 
     val rest = cddr(f).second
     val hasRet = (pairp(rest) &&
         symbolp(rest.first) &&
-        xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+        (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
         pairp(rest.second))
     val afterRet = if (hasRet != null) cddr(rest) else rest
     val vmap = xarT18bBindParams(ps, emptyMap())
@@ -1627,9 +1627,9 @@ private fun xarT18bDynWalkForms(forms: Any?, idx: Any?, scope: String, lang: Str
                     }
                 }
                 (xarTraitFormP(f) != null ||
-                    xarStrEq2(f.first.toString(), "struct", "defstruct") != null ||
-                    xarStrEq2(f.first.toString(), "data", "type") != null ||
-                    xarStrEq2(f.first.toString(), "export", "import") != null ||
+                    (xarStrEq2(f.first.toString(), "struct", "defstruct")) != null ||
+                    (xarStrEq2(f.first.toString(), "data", "type")) != null ||
+                    (xarStrEq2(f.first.toString(), "export", "import")) != null ||
                     f.first.toString() == "defmacro") -> {
                     f
                 }
@@ -1841,7 +1841,7 @@ fun xarT18bRustDynTrait(f: Any?, env: Any?, stbl: Any?): String {
     )
     val body = xarT18bRustDynTraitMethods(xarTraitMethods(f), f, env, stblTp, kw, null)
     val recs = xarTraitImplRecs(tkey, stbl)
-    val fwd = if (!(xarT15TraitP(f) != null) && recs != null && !(xarTraitHasImplInModP(cm, recs) != null)) xarRustTraitForwarders(tkey, env, stbl) else ""
+    val fwd = if (!(xarT15TraitP(f) != null) && recs != null && !((xarTraitHasImplInModP(cm, recs)) != null)) xarRustTraitForwarders(tkey, env, stbl) else ""
     return "// " + xarSanitizeComment(xarTraitNote(tname), true) + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + (if (sups == null) "" else ": " + stringJoin(sups, " + ")) + " {\n" + adcls + body + "}\n\n" + fwd
 }
 
@@ -1936,7 +1936,7 @@ fun xarT18bRustDynImpl(f: Any?, env: Any?, stbl: Any?): String {
     val tname = xarTraitPascalIn(traw, env, stbl, kw, "rust")
     val note = xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", true)
     val recs = xarTraitImplRecs(tkey, stbl)
-    val rsEmitFwd = (!(xarT15TraitP(tf) != null) && cm == tmod && xarImplIsLastInModP(f, cm, tmod, recs) != null)
+    val rsEmitFwd = (!(xarT15TraitP(tf) != null) && cm == tmod && (xarImplIsLastInModP(f, cm, tmod, recs)) != null)
     val fwd = if (rsEmitFwd != null) xarRustTraitForwarders(tkey, env, stbl) else ""
     val (tvars, bounds, stblIp) = xarImplTparams(f, stbl, "rust", kw)
     val tystr = xarRenderTypeIn(ty, "rust", kw, env, xarStblRustDyn(stblIp, "rust"))
@@ -1948,7 +1948,7 @@ fun xarT18bRustDynImpl(f: Any?, env: Any?, stbl: Any?): String {
             }
         )
     )
-    val ds = xarFilter(xarImplMembers(f), { d -> !(xarImplMemberStubP(f, d) != null) })
+    val ds = xarFilter(xarImplMembers(f), { d -> !((xarImplMemberStubP(f, d)) != null) })
     val stM = if (xarImplCons(f) == null) stbl else ((if (stbl == null) emptyMap() else stbl) + ("__outer_tparams" to xarImplCons(f)))
     val items = xarT18bRustDynImplItems(ds, tf, env, stM, kw, null)
     return "// " + note + "\nimpl" + xarBrTgen(tvars, bounds, env, stbl, kw, "rust", null) + " " + tname + " for " + tystr + " {\n" + asLines + items + "}\n\n" + fwd
@@ -2002,10 +2002,10 @@ private fun xarT18bStblHasDynP(stbl: Any?): Boolean {
     return xarT18bAnyP(
         mapKeys(stbl),
         { k ->
-            (stringEqAt(k, 0L, "__trait_") != null &&
-                !(stringEqAt(k, 0L, "__trait_of_") != null) &&
-                !(stringEqAt(k, 0L, "__trait_pascal_") != null) &&
-                !(stringEqAt(k, 0L, "__trait_methods_") != null) &&
+            ((stringEqAt(k, 0L, "__trait_")) != null &&
+                !((stringEqAt(k, 0L, "__trait_of_")) != null) &&
+                !((stringEqAt(k, 0L, "__trait_pascal_")) != null) &&
+                !((stringEqAt(k, 0L, "__trait_methods_")) != null) &&
                 xarT18bTraitIsDynP(stbl[k]))
         }
     )
@@ -2227,11 +2227,13 @@ private fun xarT18bRustDynCallArgs(rawArgs: Any?, vals: Any?, params: Any?, stbl
         val r = if (pairp(rawArgs)) rawArgs.first else null
         val p = if (pairp(params)) params.first else null
         val isStr = (p != null &&
-            run {
+            (run {
                 val (_ps, ht, ty) = xarSplitTypedItem(p)
-                (ht != null && symbolp(ty) && xarStrEq2(stringDowncase(ty.toString()), "str", "string") != null)
-            } != null)
-        val out = if (isStr != null && (stringp(r) || xarInferArgTy(r, stbl) == "str")) if (xarStrContainsP(v, ".to_string()") != null) v else xarWrapRecv(v) + ".to_string()" else v
+                (ht != null &&
+                    symbolp(ty) &&
+                    (xarStrEq2(stringDowncase(ty.toString()), "str", "string")) != null)
+            }) != null)
+        val out = if (isStr != null && (stringp(r) || xarInferArgTy(r, stbl) == "str")) if ((xarStrContainsP(v, ".to_string()")) != null) v else xarWrapRecv(v) + ".to_string()" else v
         return xarT18bRustDynCallArgs(
             if (pairp(rawArgs)) rawArgs.second else null,
             vals.second,
@@ -2488,7 +2490,7 @@ fun xarT18bGoDynCall(args: Any?, env: Any?, stbl: Any?): String {
     val recvAst = cadr(args)
     val isIdx = (pairp(recvAst) &&
         symbolp(recvAst.first) &&
-        xarStrEq2(stringDowncase(recvAst.first.toString()), "vec-ref", "at") != null &&
+        (xarStrEq2(stringDowncase(recvAst.first.toString()), "vec-ref", "at")) != null &&
         pairp(recvAst.second) &&
         pairp(cddr(recvAst)))
     val iface = xarT18bRenderDynType(listOf("dyn", spec), "go", kw, env, stbl, null)
@@ -2515,7 +2517,7 @@ fun xarT18bGoDynListElem(args: Any?, env: Any?, stbl: Any?): Any? {
         return null
     } else {
         val t0 = xarT18bPackRetTy(args.first)
-        if (t0 != null && xarAllP(args.second, { a -> xarT18bPackRetTy(a) == t0 }) != null) {
+        if (t0 != null && (xarAllP(args.second, { a -> xarT18bPackRetTy(a) == t0 })) != null) {
             return xarT18bRenderDynType(t0, "go", xarEnvKw(env), env, stbl, null)
         } else {
             return null
@@ -2555,10 +2557,10 @@ private fun xarT18bTyMentionsAnyP(ty: Any?, cs: Any?): Boolean {
 private fun xarT18bGoPstructMethodOkP(d: Any?, ty: Any?, cs: Any?): Boolean {
     val (params, hasRet, ret) = xarDefSigParts(d)
     return (pairp(params) &&
-        run {
+        (run {
             val (_p0, ht0, ty0) = xarSplitTypedItem(params.first)
             (ht0 != null && ty0 == ty)
-        } != null &&
+        }) != null &&
         !(xarT18bAnyP(
             params.second,
             { p ->
@@ -2979,7 +2981,7 @@ fun xarT18bCppDynListElem(args: Any?, env: Any?, stbl: Any?): Any? {
         return null
     } else {
         val t0 = xarT18bPackRetTy(args.first)
-        if (t0 != null && xarAllP(args.second, { a -> xarT18bPackRetTy(a) == t0 }) != null) {
+        if (t0 != null && (xarAllP(args.second, { a -> xarT18bPackRetTy(a) == t0 })) != null) {
             return xarT18bRenderDynType(t0, "cpp", xarEnvKw(env), env, stbl, null)
         } else {
             return null

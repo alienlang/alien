@@ -351,7 +351,7 @@ func xaFfiParseParamsLoopOpts(_ ps: Any?, _ seen: Any?, _ acc: Any?, _ ctx: Any?
         } else {
             let pnm = String(p.0)
             let rawTy = nth(1, p)
-            if xaFfiStrInP(pnm, seen) != nil {
+            if (xaFfiStrInP(pnm, seen)) != nil {
                 fatalError("FFI error in " + ctx + ": duplicate parameter name " + pnm)
             } else if xaFfiRawCFnFormP(rawTy) != nil {
                 if inCfn != nil {
@@ -707,7 +707,7 @@ func xaFfiParamTypesEqP(_ p1: Any?, _ p2: Any?) -> Any? {
         return true
     } else if (p1 == nil || p2 == nil) {
         return nil
-    } else if xaFfiTypeEqP(p1.0.1, p2.0.1) != nil {
+    } else if (xaFfiTypeEqP(p1.0.1, p2.0.1)) != nil {
         return xaFfiParamTypesEqP(p1.1, p2.1)
     } else {
         return nil
@@ -716,7 +716,7 @@ func xaFfiParamTypesEqP(_ p1: Any?, _ p2: Any?) -> Any? {
 
 /// Return true when two FFI declarations have structurally identical C parameter types and return type.
 func xaFfiSigsEqualP(_ p1: Any?, _ r1: Any?, _ p2: Any?, _ r2: Any?) -> Any? {
-    return (xaFfiTypeEqP(r1, r2) != nil && xaFfiParamTypesEqP(p1, p2) != nil)
+    return ((xaFfiTypeEqP(r1, r2)) != nil && (xaFfiParamTypesEqP(p1, p2)) != nil)
 }
 
 /// Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
@@ -829,7 +829,7 @@ func xaFfiExportReservedWhy(_ s: Any?, _ palImports: Any?) -> Any? {
         return "a reserved C identifier (leading _ and an uppercase letter)"
     } else if (Int64(s.count) >= 8 && sub(s, 0, 8) == "pthread_") {
         return "the pthread namespace the runtime imports"
-    } else if xaFfiStrInP(s, palImports) != nil {
+    } else if (xaFfiStrInP(s, palImports)) != nil {
         return "a libc/libSystem symbol the Alien runtime imports"
     } else if xaFfiLibcReservedP(s) != nil {
         return "a core libc/loader symbol (a global definition would interpose it)"
@@ -906,7 +906,7 @@ func xaFfiValidateExternsLoop(_ exts: Any?, _ isa: Any?, _ symPfx: Any?, _ funs:
         if ip != nil {
             fatalError("FFI error: extern-c symbol " + csym + " uses the internal runtime namespace " + ip)
         } else if (ahit != nil &&
-            !(ahit.0 == csym && xaFfiSigsEqualP(ps, rty, nth(1, ahit), nth(2, ahit)) != nil)) {
+            !(ahit.0 == csym && (xaFfiSigsEqualP(ps, rty, nth(1, ahit), nth(2, ahit))) != nil)) {
             fatalError("FFI error: duplicate extern-c binding " + anm + " with a different C symbol or signature")
         } else if (funs != nil && (xaSbGetVal(stringDowncase(anm), funs)) != nil) {
             fatalError("FFI error: extern-c binding " + anm + " collides with a defined function")
@@ -919,7 +919,7 @@ func xaFfiValidateExternsLoop(_ exts: Any?, _ isa: Any?, _ symPfx: Any?, _ funs:
                 xaSbPut(akey, [csym, ps, rty], xaSbPut(nsym, ["extern-c", ps, rty, anm], tbl))
             )
         } else if hit.0 == "extern-c" {
-            if xaFfiSigsEqualP(ps, rty, nth(1, hit), nth(2, hit)) != nil {
+            if (xaFfiSigsEqualP(ps, rty, nth(1, hit), nth(2, hit))) != nil {
                 return xaFfiValidateExternsLoop(exts.1, isa, symPfx, funs, xaSbPut(akey, [csym, ps, rty], tbl))
             } else {
                 fatalError("FFI error: conflicting extern-c signatures for C symbol " + csym)
@@ -1017,9 +1017,9 @@ func xaFfiCheckExpParamsLoopOpts(_ ffiPs: Any?, _ normPs: Any?, _ rawPs: Any?, _
         let fty = ffiPs.0.1
         let nty = (pairp(normPs) ? normPs.0 : 0)
         let rty = (pairp(rawPs) ? rawPs.0 : nil)
-        if (strictP != nil && xaFfiStrictI64NarrowP(fty, nty, rty) != nil) {
+        if (strictP != nil && (xaFfiStrictI64NarrowP(fty, nty, rty)) != nil) {
             return xaFfiStrictI64Err("export-c " + csym, idx, afn, rty)
-        } else if xaFfiAlienTypeCompatP(fty, nty, rty, nil) != nil {
+        } else if (xaFfiAlienTypeCompatP(fty, nty, rty, nil)) != nil {
             return xaFfiCheckExpParamsLoopOpts(
                 ffiPs.1,
                 (pairp(normPs) ? normPs.1 : nil),
@@ -1047,7 +1047,7 @@ func xaFfiOptionalParamP(_ ps: Any?) -> Any? {
 
 /// Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
 func xaFfiFixedTargetP(_ afn: Any?, _ frec: Any?, _ stypes: Any?) -> Any? {
-    return ((xaSbGet(" ?rest:" + afn, stypes)) == nil && !(xaFfiOptionalParamP(nth(2, frec)) != nil))
+    return ((xaSbGet(" ?rest:" + afn, stypes)) == nil && !((xaFfiOptionalParamP(nth(2, frec))) != nil))
 }
 
 /// Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
@@ -1076,7 +1076,7 @@ func xaFfiValidateExportsLoop(_ exps: Any?, _ mod: Any?, _ isa: Any?, _ symPfx: 
             let frec = xaSbGetVal(afn, funs)
             if frec == nil {
                 fatalError("FFI error in export-c " + csym + ": undefined target function " + afn)
-            } else if !(xaFfiFixedTargetP(afn, frec, stypes) != nil) {
+            } else if !((xaFfiFixedTargetP(afn, frec, stypes)) != nil) {
                 fatalError("FFI error in export-c " + csym + ": target must have fixed arity (no &rest or &optional): " + afn)
             } else if ((xaSbGetVal(" ?gfntp:" + afn, stypes)) != nil ||
                 (xaSbGetVal(" ?gfneff:" + afn, stypes)) != nil) {
@@ -1197,7 +1197,7 @@ func xaFfiCbEncode(_ cb: Any?) -> Any? {
 
 /// Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
 func xaFfiCbCanonP(_ e: Any?) -> Any? {
-    return (xaFfiHeadIsP(e, "__xa_ffi_cb") != nil &&
+    return ((xaFfiHeadIsP(e, "__xa_ffi_cb")) != nil &&
         xaFfiListLen(e) == 4 &&
         stringp(nth(1, e)) &&
         stringp(nth(2, e)) &&
@@ -1285,9 +1285,9 @@ func xaFfiCbHasP(_ stk: Any?) -> Any? {
         let rem = stk.1
         if pairp(e) == nil {
             return xaFfiCbHasP(rem)
-        } else if (xaFfiHeadIsP(e, "quote") != nil || xaFfiHeadIsP(e, "__xa_vec_lit") != nil) {
+        } else if ((xaFfiHeadIsP(e, "quote")) != nil || (xaFfiHeadIsP(e, "__xa_vec_lit")) != nil) {
             return xaFfiCbHasP(rem)
-        } else if xaFfiHeadIsP(e, "ffi-callback") != nil {
+        } else if (xaFfiHeadIsP(e, "ffi-callback")) != nil {
             return true
         } else {
             return xaFfiCbHasP(xaFfiPushAny(e, rem))
@@ -1300,26 +1300,26 @@ func xaFfiCbHasP(_ stk: Any?) -> Any? {
 func xaFfiCbRwExpr(_ e: Any?, _ afns: Any?) -> Any? {
     if pairp(e) == nil {
         return (e, afns)
-    } else if (xaFfiHeadIsP(e, "quote") != nil || xaFfiHeadIsP(e, "__xa_vec_lit") != nil) {
+    } else if ((xaFfiHeadIsP(e, "quote")) != nil || (xaFfiHeadIsP(e, "__xa_vec_lit")) != nil) {
         return (e, afns)
-    } else if xaFfiHeadIsP(e, "ffi-callback") != nil {
+    } else if (xaFfiHeadIsP(e, "ffi-callback")) != nil {
         let cb = xaFfiParseCallback(e)
         return (xaFfiCbEncode(cb), (nth(1, cb), afns))
-    } else if ((xaFfiHeadIsP(e, "let") != nil || xaFfiHeadIsP(e, "let*") != nil) && pairp(e.1)) {
+    } else if (((xaFfiHeadIsP(e, "let")) != nil || (xaFfiHeadIsP(e, "let*")) != nil) && pairp(e.1)) {
         let rb = xaFfiCbRwBnds(nth(1, e), nil, afns)
         let rr = xaFfiCbRwList(e.1.1, nil, rb.1)
         return ((e.0, (rb.0, rr.0)), rr.1)
-    } else if ((xaFfiHeadIsP(e, "lambda") != nil ||
-            xaFfiHeadIsP(e, "mv-let") != nil ||
-            xaFfiHeadIsP(e, "__xa_setq") != nil) &&
+    } else if (((xaFfiHeadIsP(e, "lambda")) != nil ||
+            (xaFfiHeadIsP(e, "mv-let")) != nil ||
+            (xaFfiHeadIsP(e, "__xa_setq")) != nil) &&
         pairp(e.1)) {
         let rr = xaFfiCbRwList(e.1.1, nil, afns)
         return ((e.0, (nth(1, e), rr.0)), rr.1)
-    } else if (xaFfiHeadIsP(e, "case") != nil && pairp(e.1)) {
+    } else if ((xaFfiHeadIsP(e, "case")) != nil && pairp(e.1)) {
         let rk = xaFfiCbRwList([nth(1, e)], nil, afns)
         let rc = xaFfiCbRwClauses(e.1.1, true, nil, rk.1)
         return ((e.0, (rk.0.0, rc.0)), rc.1)
-    } else if xaFfiHeadIsP(e, "cond") != nil {
+    } else if (xaFfiHeadIsP(e, "cond")) != nil {
         let rc = xaFfiCbRwClauses(e.1, nil, nil, afns)
         return ((e.0, rc.0), rc.1)
     } else {
@@ -1414,7 +1414,7 @@ func xaFfiCollectCbsLoop(_ stk: Any?, _ seen: Any?, _ idx: Any?, _ acc: Any?) ->
         let rem = stk.1
         if pairp(e) == nil {
             return xaFfiCollectCbsLoop(rem, seen, idx, acc)
-        } else if (xaFfiHeadIsP(e, "quote") != nil || xaFfiHeadIsP(e, "__xa_vec_lit") != nil) {
+        } else if ((xaFfiHeadIsP(e, "quote")) != nil || (xaFfiHeadIsP(e, "__xa_vec_lit")) != nil) {
             return xaFfiCollectCbsLoop(rem, seen, idx, acc)
         } else if xaFfiCbCanonP(e) != nil {
             let cb = xaFfiCbDecode(e)
@@ -1522,9 +1522,9 @@ func xaFfiCheckCbParamsLoopOpts(_ ffiPs: Any?, _ normPs: Any?, _ rawPs: Any?, _ 
         let fty = ffiPs.0.1
         let nty = (pairp(normPs) ? normPs.0 : 0)
         let rty = (pairp(rawPs) ? rawPs.0 : nil)
-        if (strictP != nil && xaFfiStrictI64NarrowP(fty, nty, rty) != nil) {
+        if (strictP != nil && (xaFfiStrictI64NarrowP(fty, nty, rty)) != nil) {
             return xaFfiStrictI64Err("ffi-callback " + afn, idx, afn, rty)
-        } else if xaFfiAlienTypeCompatP(fty, nty, rty, nil) != nil {
+        } else if (xaFfiAlienTypeCompatP(fty, nty, rty, nil)) != nil {
             return xaFfiCheckCbParamsLoopOpts(
                 ffiPs.1,
                 (pairp(normPs) ? normPs.1 : nil),
@@ -1557,7 +1557,7 @@ func xaFfiValidateCallbacksLoop(_ cbs: Any?, _ mod: Any?, _ isa: Any?, _ funs: A
         let frec = xaSbGetVal(afn, funs)
         if frec == nil {
             fatalError("FFI error in ffi-callback: target must be a defined top-level def function: " + afn)
-        } else if !(xaFfiFixedTargetP(afn, frec, stypes) != nil) {
+        } else if !((xaFfiFixedTargetP(afn, frec, stypes)) != nil) {
             fatalError("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " + afn)
         } else if ((xaSbGetVal(" ?gfntp:" + afn, stypes)) != nil ||
             (xaSbGetVal(" ?gfneff:" + afn, stypes)) != nil) {
@@ -1660,7 +1660,7 @@ func xaFfiCbProveLoop(_ stk: Any?, _ env: Any?, _ proven: Any?) -> Any? {
         }())
         if pairp(cb) {
             if (proven == nil ||
-                xaFfiSigsEqualP(nth(2, cb), nth(3, cb), nth(2, proven), nth(3, proven)) != nil) {
+                (xaFfiSigsEqualP(nth(2, cb), nth(3, cb), nth(2, proven), nth(3, proven))) != nil) {
                 return xaFfiCbProveLoop(rem, env, cb)
             } else {
                 return nil
@@ -1691,11 +1691,11 @@ func xaFfiCheckExtCallArgs(_ extName: Any?, _ args: Any?, _ params: Any?, _ idx:
             let expPs = xaFfiCFnParams(fty)
             let expRty = xaFfiCFnRet(fty)
             let cb = xaFfiCbProveLoop([arg], cbEnv, nil)
-            if (xaFfiHeadIsP(arg, "lambda") != nil || xaFfiHeadIsP(arg, "fn") != nil) {
+            if ((xaFfiHeadIsP(arg, "lambda")) != nil || (xaFfiHeadIsP(arg, "fn")) != nil) {
                 fatalError("FFI error in call to extern-c " + extName + " parameter " + String(idx) + ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")
             } else if cb == nil {
                 fatalError("FFI error in call to extern-c " + extName + " parameter " + String(idx) + ": ffi-callback passed to c-fn parameter must be statically known on every path")
-            } else if !(xaFfiSigsEqualP(nth(2, cb), nth(3, cb), expPs, expRty) != nil) {
+            } else if !((xaFfiSigsEqualP(nth(2, cb), nth(3, cb), expPs, expRty)) != nil) {
                 return xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty)
             } else {
                 return xaFfiCheckExtCallArgs(extName, args.1, params.1, idx + 1, cbEnv)
@@ -1717,7 +1717,7 @@ func xaFfiCbEnvBindLoop(_ bnds: Any?, _ curEnv: Any?, _ origEnv: Any?, _ seqP: A
             let rhs = xaFfiLastElem(b)
             let lookupEnv = (seqP != nil ? curEnv : origEnv)
             let mutated = curEnv["ffi-mutated"]
-            let cb = (xaAvlGet(vn, mutated) != nil ? nil : xaFfiCbProveLoop([rhs], lookupEnv, nil))
+            let cb = ((xaAvlGet(vn, mutated)) != nil ? nil : xaFfiCbProveLoop([rhs], lookupEnv, nil))
             let nenv = curEnv.merging([vn: (cb != nil ? cb : true)]) { _, new in new }
             return xaFfiCbEnvBindLoop(bnds.1, nenv, origEnv, seqP, ((rhs, lookupEnv), stk))
         } else if (symbolp(b) && b != nil) {
@@ -2172,7 +2172,7 @@ func xaFfiCKeywordP(_ s: Any?) -> Any? {
 func xaFfiCStdintNameP(_ s: Any?) -> Any? {
     let p = xaFfiInternalSymPrefix(s, ["uint_fast", "int_fast", "uint_least", "int_least", "uint", "int"])
     return (p != nil &&
-        xaFfiStrInP(sub(s, Int64(p.count), Int64(s.count)), ["8_t", "16_t", "32_t", "64_t"]) != nil)
+        (xaFfiStrInP(sub(s, Int64(p.count), Int64(s.count)), ["8_t", "16_t", "32_t", "64_t"])) != nil)
 }
 
 /// Reject implementation-reserved names and standard header macros that could change a declaration.
@@ -2180,7 +2180,7 @@ func xaFfiCHeaderReservedP(_ s: Any?) -> Any? {
     return (s[0] == 95 ||
         xaFfiCKeywordP(s) != nil ||
         xaFfiCStdintNameP(s) != nil ||
-        xaFfiInternalSymPrefix(
+        (xaFfiInternalSymPrefix(
             s,
             [
                 "ALIEN_FFI_",
@@ -2207,7 +2207,7 @@ func xaFfiCHeaderReservedP(_ s: Any?) -> Any? {
                 "WCHAR_",
                 "WINT_"
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
@@ -2857,14 +2857,14 @@ func xaFfiModulemapPathSafeP(_ path: Any?, _ i: Any?, _ n: Any?) -> Any? {
             !(c == 127) &&
             !(c == 34) &&
             !(c == 92) &&
-            xaFfiModulemapPathSafeP(path, i + 1, n) != nil)
+            (xaFfiModulemapPathSafeP(path, i + 1, n)) != nil)
     }
 }
 
 /// Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
 func xaFfiEmitModulemap(_ modName: Any?, _ hdrFile: Any?) -> Any? {
     if (!(xaFfiCIdentP(modName) != nil) ||
-        xaFfiStrInP(
+        (xaFfiStrInP(
             modName,
             [
                 "module",
@@ -2884,11 +2884,11 @@ func xaFfiEmitModulemap(_ modName: Any?, _ hdrFile: Any?) -> Any? {
                 "config_macros",
                 "conflict"
             ]
-        ) != nil) {
+        )) != nil) {
         fatalError("FFI error: invalid modulemap module name: " + String(modName))
     } else if (stringp(hdrFile) == nil || Int64(hdrFile.count) == 0) {
         fatalError("FFI error: modulemap header path must be a non-empty string")
-    } else if !(xaFfiModulemapPathSafeP(hdrFile, 0, Int64(hdrFile.count)) != nil) {
+    } else if !((xaFfiModulemapPathSafeP(hdrFile, 0, Int64(hdrFile.count))) != nil) {
         fatalError("FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes")
     } else {
         return "module " + modName + " {\n  header \"" + hdrFile + "\"\n  export *\n}\n"
@@ -2939,9 +2939,9 @@ func xaFfiCstrRtFixP(_ nm: Any?) -> Any? {
 /// Report whether runtime routine `nm` is a cold trap or arithmetic overflow fallback safe to convert into leaf bailout.
 func xaFfiCstrRtBailP(_ nm: Any?) -> Any? {
     return (stringp(nm) &&
-        ((Int64(nm.count) >= 7 && stringEqAt(nm, 0, "rt_err_") != nil) ||
-            (Int64(nm.count) >= 11 && stringEqAt(nm, 0, "rt_w1d_err_") != nil) ||
-            xaBeX64LeafInP(
+        ((Int64(nm.count) >= 7 && (stringEqAt(nm, 0, "rt_err_")) != nil) ||
+            (Int64(nm.count) >= 11 && (stringEqAt(nm, 0, "rt_w1d_err_")) != nil) ||
+            (xaBeX64LeafInP(
                 nm,
                 [
                     "rt_prim_oob",
@@ -2962,7 +2962,7 @@ func xaFfiCstrRtBailP(_ nm: Any?) -> Any? {
                     "rt_b_ge",
                     "rt_b_num_eq"
                 ]
-            ) != nil))
+            )) != nil))
 }
 
 /// Report whether an AIR-L fact list carries `(kind string)`.
@@ -3009,7 +3009,7 @@ private func xaFfiCstrOpSym(_ o: Any?) -> Any? {
 /// Report whether an AIR-L opcode is an allowed pure scalar instruction for `c-str` leaf closures.
 private func xaFfiCstrAirOpOkP(_ op: Any?) -> Any? {
     return (xaBeX64LeafAirOpOkP(op) != nil ||
-        xaBeX64LeafInP(op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"]) != nil)
+        (xaBeX64LeafInP(op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])) != nil)
 }
 
 /// Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
@@ -3268,8 +3268,8 @@ private func xaFfiCstrScanBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ entry: Any
                 )
             } else if (top == "br" &&
                 xaListLen(targs) == 3 &&
-                xaBeX64LeafBrefP(nth(1, targs)) != nil &&
-                xaBeX64LeafBrefP(nth(2, targs)) != nil &&
+                (xaBeX64LeafBrefP(nth(1, targs))) != nil &&
+                (xaBeX64LeafBrefP(nth(2, targs))) != nil &&
                 !(nth(1, nth(1, targs)) == entry) &&
                 !(nth(1, nth(2, targs)) == entry)) {
                 return xaFfiCstrScanBlks(
@@ -3423,7 +3423,7 @@ private func xaFfiCstrBsSweep(_ rules: Any?, _ bsm: Any?, _ changed: Any?) -> An
         return (bsm, changed)
     } else {
         let r = rules.0
-        if (!(bsm[r.0] != nil) && (r.1 == nil || xaFfiCstrAnyInP(r.1, bsm) != nil)) {
+        if (!(bsm[r.0] != nil) && (r.1 == nil || (xaFfiCstrAnyInP(r.1, bsm)) != nil)) {
             return xaFfiCstrBsSweep(rules.1, bsm.merging([r.0: true]) { _, new in new }, true)
         } else {
             return xaFfiCstrBsSweep(rules.1, bsm, changed)
@@ -3527,8 +3527,8 @@ private func xaFfiCstrCheckInstUses(_ insts: Any?, _ i: Any?, _ n: Any?, _ bsm: 
             }()) != nil) {
             return nil
         } else if (usesBb != nil &&
-            !((op == "l.and" && xaFfiCstrBinImmP(args, bb, 7) != nil) ||
-                ((op == "l.eq" || op == "l.ne") && xaFfiCstrBinImmP(args, bb, 7) != nil) ||
+            !((op == "l.and" && (xaFfiCstrBinImmP(args, bb, 7)) != nil) ||
+                ((op == "l.eq" || op == "l.ne") && (xaFfiCstrBinImmP(args, bb, 7)) != nil) ||
                 (op == "l.sub" &&
                     xaListLen(args) == 2 &&
                     ({
@@ -3537,7 +3537,7 @@ private func xaFfiCstrCheckInstUses(_ insts: Any?, _ i: Any?, _ n: Any?, _ bsm: 
                     }()) != nil &&
                     xaFfiCstrOpImmi(nth(1, args)) == 2))) {
             return nil
-        } else if (usesBs != nil && !(op == "l.and" && xaFfiCstrBinImmP(args, bs, 7) != nil)) {
+        } else if (usesBs != nil && !(op == "l.and" && (xaFfiCstrBinImmP(args, bs, 7)) != nil)) {
             return nil
         } else {
             return xaFfiCstrCheckInstUses(insts, i + 1, n, bsm, bb, bs)
@@ -3559,12 +3559,12 @@ private func xaFfiCstrCheckBlksUses(_ blks: Any?, _ b: Any?, _ nb: Any?, _ bblks
         let targs = xaAirTermArgs(tm)
         if bblks[bname] != nil {
             return xaFfiCstrCheckBlksUses(blks, b + 1, nb, bblks, bsm, bb, bs)
-        } else if !(xaFfiCstrCheckInstUses(insts, 0, ni, bsm, bb, bs) != nil) {
+        } else if !((xaFfiCstrCheckInstUses(insts, 0, ni, bsm, bb, bs)) != nil) {
             return nil
         } else if (top == "ret" &&
-            (xaFfiCstrAnyInP(targs, bsm) != nil ||
-                xaFfiCstrAnyInP(targs, bb) != nil ||
-                xaFfiCstrAnyInP(targs, bs) != nil)) {
+            ((xaFfiCstrAnyInP(targs, bsm)) != nil ||
+                (xaFfiCstrAnyInP(targs, bb)) != nil ||
+                (xaFfiCstrAnyInP(targs, bs)) != nil)) {
             return nil
         } else if (top == "br" &&
             ({
@@ -3575,11 +3575,11 @@ private func xaFfiCstrCheckBlksUses(_ blks: Any?, _ b: Any?, _ nb: Any?, _ bblks
         } else if ((top == "jump" || top == "br") &&
             ({
                 let ea = (top == "jump" ? nth(2, targs.0) : xaAppendFast(nth(2, nth(1, targs)), nth(2, nth(2, targs))))
-                return (xaFfiCstrAnyInP(ea, bb) != nil || xaFfiCstrAnyInP(ea, bs) != nil)
+                return ((xaFfiCstrAnyInP(ea, bb)) != nil || (xaFfiCstrAnyInP(ea, bs)) != nil)
             }()) != nil) {
             return nil
         } else if ((top == "tailcall" || top == "tailcall.rt") &&
-            (xaFfiCstrAnyInP(targs.1, bb) != nil || xaFfiCstrAnyInP(targs.1, bs) != nil)) {
+            ((xaFfiCstrAnyInP(targs.1, bb)) != nil || (xaFfiCstrAnyInP(targs.1, bs)) != nil)) {
             return nil
         } else {
             return xaFfiCstrCheckBlksUses(blks, b + 1, nb, bblks, bsm, bb, bs)
@@ -3646,7 +3646,7 @@ private func xaFfiCstrVerifyOne(_ fn: Any?, _ bsMask: Any?, _ strMask: Any?, _ f
         if (b0 == nil ||
             defs0 == "fail" ||
             !(xaBeX64LeafAllValP(fps) != nil) ||
-            !(pairp(rets) && rets.1 == nil && xaAirVTypeIsP(rets.0, "val") != nil) ||
+            !(pairp(rets) && rets.1 == nil && (xaAirVTypeIsP(rets.0, "val")) != nil) ||
             !(xaListLen(fps) == xaListLen(bsMask)) ||
             !(xaBeX64LeafNames(xaAirBlkParams(b0), nil) == xaBeX64LeafNames(fps, nil))) {
             return "fail"
@@ -3685,13 +3685,13 @@ private func xaFfiCstrVerifyOne(_ fn: Any?, _ bsMask: Any?, _ strMask: Any?, _ f
     if (sm == "fail" ||
         bsm == "fail" ||
         fmLocal == "fail" ||
-        !(xaBeX64LeafAllFixP(nth(5, st), sm) != nil)) {
+        !((xaBeX64LeafAllFixP(nth(5, st), sm)) != nil)) {
         return "fail"
     } else {
         let bblks = nth(11, st)
         let p1 = xaFfiCstrBlksBsBits(blks, 0, nb, bblks, bsm, [:], [:])
         let p2 = xaFfiCstrBlksBsBits(blks, 0, nb, bblks, bsm, p1.0, p1.1)
-        if !(xaFfiCstrCheckBlksUses(blks, 0, nb, bblks, bsm, p2.0, p2.1) != nil) {
+        if !((xaFfiCstrCheckBlksUses(blks, 0, nb, bblks, bsm, p2.0, p2.1)) != nil) {
             return "fail"
         } else {
             return [fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fmLocal]
@@ -3744,7 +3744,7 @@ private func xaFfiCstrEnqCalls(_ ucalls: Any?, _ bsm: Any?, _ sm: Any?, _ fmLoc:
 
 /// Check operand `o` under fixnum map `fm` and closure return-fixnum map `fn-fm`.
 private func xaFfiCstrOpFixP(_ o: Any?, _ fm: Any?, _ fnFm: Any?) -> Any? {
-    if xaBeX64LeafFixOpndP(o, fm) != nil {
+    if (xaBeX64LeafFixOpndP(o, fm)) != nil {
         return true
     } else if (pairp(o) && o.0 == "fn-ret") {
         return (fnFm[nth(1, o)]) != nil
@@ -3757,7 +3757,7 @@ private func xaFfiCstrOpFixP(_ o: Any?, _ fm: Any?, _ fnFm: Any?) -> Any? {
 private func xaFfiCstrAllOpFixP(_ os: Any?, _ fm: Any?, _ fnFm: Any?) -> Any? {
     if os == nil {
         return true
-    } else if xaFfiCstrOpFixP(os.0, fm, fnFm) != nil {
+    } else if (xaFfiCstrOpFixP(os.0, fm, fnFm)) != nil {
         return xaFfiCstrAllOpFixP(os.1, fm, fnFm)
     } else {
         return nil
@@ -3770,7 +3770,7 @@ private func xaFfiCstrFmSweep(_ rules: Any?, _ fm: Any?, _ fnFm: Any?, _ changed
         return (fm, changed)
     } else {
         let r = rules.0
-        if (fm[r.0] != nil && !(xaFfiCstrAllOpFixP(r.1, fm, fnFm) != nil)) {
+        if (fm[r.0] != nil && !((xaFfiCstrAllOpFixP(r.1, fm, fnFm)) != nil)) {
             return xaFfiCstrFmSweep(
                 rules.1,
                 fm.merging([r.0: Optional<Any>.none as Any]) { _, new in new },
@@ -3808,7 +3808,7 @@ private func xaFfiCstrFnFixSweep(_ order: Any?, _ summaries: Any?, _ fnFm: Any?,
             let fr = nth(0, sum)
             let rets = nth(1, sum)
             let fm = xaFfiCstrFmFix(fr, xaBeX64LeafFmInit(fr, [:]), fnFm, xaListLen(fr) + 1)
-            if (!(fm == "fail") && xaFfiCstrAllOpFixP(rets, fm, fnFm) != nil) {
+            if (!(fm == "fail") && (xaFfiCstrAllOpFixP(rets, fm, fnFm)) != nil) {
                 return xaFfiCstrFnFixSweep(order.1, summaries, fnFm, changed)
             } else {
                 return xaFfiCstrFnFixSweep(
@@ -3874,9 +3874,9 @@ private func xaFfiCstrCgReachesP(_ wl: Any?, _ target: Any?, _ cg: Any?, _ seen:
 private func xaFfiCstrUAcyclicP(_ u: Any?, _ ucalls: Any?, _ cg: Any?) -> Any? {
     if ucalls == nil {
         return true
-    } else if nth(3, ucalls.0) != nil {
+    } else if (nth(3, ucalls.0)) != nil {
         return xaFfiCstrUAcyclicP(u, ucalls.1, cg)
-    } else if xaFfiCstrCgReachesP([nth(0, ucalls.0)], u, cg, [:]) != nil {
+    } else if (xaFfiCstrCgReachesP([nth(0, ucalls.0)], u, cg, [:])) != nil {
         return nil
     } else {
         return xaFfiCstrUAcyclicP(u, ucalls.1, cg)
@@ -3887,7 +3887,7 @@ private func xaFfiCstrUAcyclicP(_ u: Any?, _ ucalls: Any?, _ cg: Any?) -> Any? {
 private func xaFfiCstrCgAcyclicP(_ order: Any?, _ cg: Any?) -> Any? {
     if order == nil {
         return true
-    } else if xaFfiCstrUAcyclicP(order.0, cg[order.0], cg) != nil {
+    } else if (xaFfiCstrUAcyclicP(order.0, cg[order.0], cg)) != nil {
         return xaFfiCstrCgAcyclicP(order.1, cg)
     } else {
         return nil
@@ -3909,7 +3909,7 @@ private func xaFfiCstrVerifyClosureWl(_ wl: Any?, _ fnLblMap: Any?, _ idx: Any?,
             return nil
         } else {
             let enq = xaFfiCstrEnqCalls(nth(3, res), nth(4, res), nth(5, res), nth(6, res), masks, wl.1, order)
-            let lit1 = (hasLit != nil || nth(2, res) != nil)
+            let lit1 = (hasLit != nil || (nth(2, res)) != nil)
             return xaFfiCstrVerifyClosureWl(
                 nth(1, enq),
                 fnLblMap,
@@ -3947,7 +3947,7 @@ func xaFfiCstrAirClosureOk(_ flbl: Any?, _ params: Any?, _ retTy: Any?, _ fnLblM
         let hasLit = nth(2, r)
         let cg = nth(3, r)
         let rcalled = xaFfiCstrCgReachesP(xaFfiCstrUcLbls(cg[flbl], nil), flbl, cg, [:])
-        if !(xaFfiCstrCgAcyclicP(order, cg) != nil) {
+        if !((xaFfiCstrCgAcyclicP(order, cg)) != nil) {
             return nil
         } else if !(xaFfiCstrRetFixP(retTy) != nil) {
             return [order, hasLit, rcalled]

@@ -793,17 +793,17 @@ fun xalStCacheChecks1(): Any? {
             xalHash8("abc") == "ba7816bf") -> {
             return "cache self-test: unexpected SHA-256 hex encoding"
         }
-        !(xalValidPlanPathP("/cache/object.xao2", "/cache") != null &&
-            xalValidPlanPathP("/cache/.object", "/cache/") != null &&
-            xalValidPlanPathP("nested/object.xao2", ".") != null &&
-            !(xalValidPlanPathP("/cache2/object.xao2", "/cache") != null) &&
-            !(xalValidPlanPathP("/cache/nested/object.xao2", "/cache") != null) &&
-            !(xalValidPlanPathP("/cache/..", "/cache/") != null) &&
-            !(xalValidPlanPathP("/cache/", "/cache") != null) &&
-            !(xalValidPlanPathP("/object.xao2", ".") != null) &&
-            !(xalValidPlanPathP("nested//object.xao2", ".") != null) &&
-            !(xalValidPlanPathP("nested/", ".") != null) &&
-            !(xalValidPlanPathP("object" + bytesByte(0L), ".") != null)) -> {
+        !((xalValidPlanPathP("/cache/object.xao2", "/cache")) != null &&
+            (xalValidPlanPathP("/cache/.object", "/cache/")) != null &&
+            (xalValidPlanPathP("nested/object.xao2", ".")) != null &&
+            !((xalValidPlanPathP("/cache2/object.xao2", "/cache")) != null) &&
+            !((xalValidPlanPathP("/cache/nested/object.xao2", "/cache")) != null) &&
+            !((xalValidPlanPathP("/cache/..", "/cache/")) != null) &&
+            !((xalValidPlanPathP("/cache/", "/cache")) != null) &&
+            !((xalValidPlanPathP("/object.xao2", ".")) != null) &&
+            !((xalValidPlanPathP("nested//object.xao2", ".")) != null) &&
+            !((xalValidPlanPathP("nested/", ".")) != null) &&
+            !((xalValidPlanPathP("object" + bytesByte(0L), ".")) != null)) -> {
             return "cache self-test: plan path validation mismatch"
         }
         !xalStHexOkP(k1) -> {
@@ -909,13 +909,13 @@ fun xalStCacheDirChecks(td: String): Any? {
         sysStat(oldo) != null -> {
             return "cache self-test: old-format 16-hex object was not removed"
         }
-        sysStat(oldp + ".mac") != null -> {
+        (sysStat(oldp + ".mac")) != null -> {
             return "cache self-test: old-format plan sidecar was left behind"
         }
-        sysStat(olds + ".mac") != null -> {
+        (sysStat(olds + ".mac")) != null -> {
             return "cache self-test: old-format sig sidecar was left behind"
         }
-        sysStat(oldo + ".mac") != null -> {
+        (sysStat(oldo + ".mac")) != null -> {
             return "cache self-test: old-format object sidecar was left behind"
         }
         sysStat(orph) != null -> {
@@ -1043,19 +1043,19 @@ fun xalStRefusedDirCheck(td: String): Any? {
         xalPrepareCacheDir(symc) != null -> {
             return "refused-dir self-test: direct symlink cache dir was accepted"
         }
-        xalPrepareCacheDir(xalPathJoin(symc, "sub")) != null -> {
+        (xalPrepareCacheDir(xalPathJoin(symc, "sub"))) != null -> {
             return "refused-dir self-test: child of symlink cache dir was accepted"
         }
-        xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub")) != null -> {
+        (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub"))) != null -> {
             return "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted"
         }
-        xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/..")) != null -> {
+        (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/.."))) != null -> {
             return "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted"
         }
-        xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/..")) != null -> {
+        (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/.."))) != null -> {
             return "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted"
         }
-        xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub")) != null -> {
+        (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub"))) != null -> {
             return "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted"
         }
         !(pfSym == "bad-cache") -> {
@@ -1070,10 +1070,10 @@ fun xalStRefusedDirCheck(td: String): Any? {
         rCwdEx.first == 0L -> {
             return "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted"
         }
-        sysStat(xalPathJoin(victim, "sub")) != null -> {
+        (sysStat(xalPathJoin(victim, "sub"))) != null -> {
             return "refused-dir self-test: sub dir created inside symlink target"
         }
-        sysStat(xalPathJoin(victim, "rel_sub")) != null -> {
+        (sysStat(xalPathJoin(victim, "rel_sub"))) != null -> {
             return "refused-dir self-test: rel_sub created inside symlink target via CWD"
         }
         else -> {
@@ -1212,9 +1212,9 @@ fun xalStCacheAliasChecks(td: String): Any? {
     if (!(setup.first == 0L && wc[0] == "ok" && ws[0] == "ok" && wm[0] == "ok")) {
         return "cache-alias self-test: cannot create fixtures"
     } else {
-        return (xalStAliasExpectHit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory") != null ||
-            xalStAliasExpectHit("cache-dir-slash", cdir + "/", cdir, kfile, plan, sdir, "cache directory") != null ||
-            xalStAliasExpectHit(
+        return ((xalStAliasExpectHit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory")) != null ||
+            (xalStAliasExpectHit("cache-dir-slash", cdir + "/", cdir, kfile, plan, sdir, "cache directory")) != null ||
+            (xalStAliasExpectHit(
                 "cache-dir-dot",
                 xalPathJoin(cdir, "."),
                 cdir,
@@ -1222,8 +1222,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "cache-dir-dotdot",
                 xalPathJoin(cdir, ".."),
                 cdir,
@@ -1231,8 +1231,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "cache-dir-sub-dotdot2",
                 xalPathJoin(cdir, "sub/../.."),
                 cdir,
@@ -1240,13 +1240,13 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit("cache-dir-sym", symCdir, cdir, kfile, plan, sdir, "cache directory") != null ||
-            xalStAliasExpectHit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file") != null ||
-            xalStAliasExpectHit("key-sym", symKey, cdir, kfile, plan, sdir, "cache key file") != null ||
-            xalStAliasExpectHit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file") != null ||
-            xalStAliasExpectHit("plan-dangling-sym", symPlan, cdir, kfile, plan, sdir, "plan file") != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit("cache-dir-sym", symCdir, cdir, kfile, plan, sdir, "cache directory")) != null ||
+            (xalStAliasExpectHit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file")) != null ||
+            (xalStAliasExpectHit("key-sym", symKey, cdir, kfile, plan, sdir, "cache key file")) != null ||
+            (xalStAliasExpectHit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file")) != null ||
+            (xalStAliasExpectHit("plan-dangling-sym", symPlan, cdir, kfile, plan, sdir, "plan file")) != null ||
+            (xalStAliasExpectHit(
                 "cache-new-file",
                 xalPathJoin(cdir, "new.elf"),
                 cdir,
@@ -1254,8 +1254,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "cache-new-sub",
                 xalPathJoin(cdir, "sub/new.elf"),
                 cdir,
@@ -1263,8 +1263,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "cache-sym-new",
                 xalPathJoin(symCdir, "new.elf"),
                 cdir,
@@ -1272,9 +1272,9 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit("cache-dangling-sym", symNew, cdir, kfile, plan, sdir, "cache directory") != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit("cache-dangling-sym", symNew, cdir, kfile, plan, sdir, "cache directory")) != null ||
+            (xalStAliasExpectHit(
                 "cache-sym-pointing-out",
                 outInCache,
                 cdirSym,
@@ -1282,8 +1282,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 "",
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "cache-sym-pointing-out-slash",
                 outInCache + "/",
                 cdirSym,
@@ -1291,9 +1291,9 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 "",
                 sdir,
                 "cache directory"
-            ) != null ||
-            xalStAliasExpectHit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory") != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory")) != null ||
+            (xalStAliasExpectHit(
                 "stage-file",
                 xalPathJoin(sdir, "compiler"),
                 cdir,
@@ -1301,8 +1301,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "staging directory"
-            ) != null ||
-            xalStAliasExpectHit(
+            )) != null ||
+            (xalStAliasExpectHit(
                 "stage-new",
                 xalPathJoin(sdir, "new.elf"),
                 cdir,
@@ -1310,18 +1310,18 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 plan,
                 sdir,
                 "staging directory"
-            ) != null ||
-            xalStAliasExpectOk("normal-new", xalPathJoin(td, "normal.elf"), cdir, kfile, plan, sdir) != null ||
-            xalStAliasExpectOk("sibling-prefix", xalPathJoin(cdir2, "sibling.elf"), cdir, kfile, plan, sdir) != null ||
-            xalStAliasExpectOk(
+            )) != null ||
+            (xalStAliasExpectOk("normal-new", xalPathJoin(td, "normal.elf"), cdir, kfile, plan, sdir)) != null ||
+            (xalStAliasExpectOk("sibling-prefix", xalPathJoin(cdir2, "sibling.elf"), cdir, kfile, plan, sdir)) != null ||
+            (xalStAliasExpectOk(
                 "new-parent-dir",
                 xalPathJoin(td, "fresh_out/normal.elf"),
                 cdir,
                 kfile,
                 plan,
                 sdir
-            ) != null ||
-            xalBinds(
+            )) != null ||
+            (xalBinds(
                 (a1(e1)(xalOutputInputAlias(symIn, listOf(comp, man, src))))(
                     a2(e2)(xalOutputInputAlias(symDangIn, listOf(xalPathJoin(td, "not_yet.aln")))),
                     a3(e3)(xalOutputInputAlias(xalPathJoin(symDir, "u.aln"), listOf(comp, man, src))),
@@ -1346,8 +1346,8 @@ fun xalStCacheAliasChecks(td: String): Any? {
                         }
                     }
                 }
-            ) != null ||
-            run {
+            )) != null ||
+            (run {
                 val lfPath = xalPathJoin(td, "line\nbreak.aln")
                 val (alias, err) = xalOutputInputAlias(lfPath, listOf(comp, lfPath, src))
                 if (err != null || !(alias == lfPath)) {
@@ -1355,46 +1355,46 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 } else {
                     null
                 }
-            } != null ||
-            run {
+            }) != null ||
+            (run {
                 val fakeComp = listOf(comp, "ck", comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", kfile, sdir)
                 when {
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalBuildManifestPrivate(man, plan, fakeComp, cdir, Pair(1L, 65536L))),
                         "plan file"
-                    ) != null -> {
+                    )) != null -> {
                         "cache-alias private: plan file not rejected"
                     }
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalBuildManifestPrivate(man, symPlan, fakeComp, cdir, Pair(1L, 65536L))),
                         "plan file"
-                    ) != null -> {
+                    )) != null -> {
                         "cache-alias private: dangling plan symlink not rejected"
                     }
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalBuildManifestPrivate(man, kfile, fakeComp, cdir, Pair(1L, 65536L))),
                         "key file"
-                    ) != null -> {
+                    )) != null -> {
                         "cache-alias private: key file not rejected"
                     }
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalBuildManifestPrivate(man, xalPathJoin(sdir, "new.elf"), fakeComp, cdir, Pair(1L, 65536L))),
                         "staging directory"
-                    ) != null -> {
+                    )) != null -> {
                         "cache-alias private: staging path not rejected"
                     }
                     else -> {
                         null
                     }
                 }
-            } != null ||
-            xalStCliAliasReject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases") != null ||
-            xalStCliAliasReject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file") != null ||
-            xalStCliAliasReject("cli-sym-key", exe, kfile, man, comp, cdir, symKey, "cache key file") != null ||
-            xalStCliAliasReject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file") != null ||
-            xalStCliAliasReject("cli-sym-plan", exe, kfile, man, comp, cdir, symPlan, "plan file") != null ||
-            xalStCliAliasReject("cli-sym-new", exe, kfile, man, comp, cdir, symNew, "cache directory") != null ||
-            xalStCliAliasReject(
+            }) != null ||
+            (xalStCliAliasReject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases")) != null ||
+            (xalStCliAliasReject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file")) != null ||
+            (xalStCliAliasReject("cli-sym-key", exe, kfile, man, comp, cdir, symKey, "cache key file")) != null ||
+            (xalStCliAliasReject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file")) != null ||
+            (xalStCliAliasReject("cli-sym-plan", exe, kfile, man, comp, cdir, symPlan, "plan file")) != null ||
+            (xalStCliAliasReject("cli-sym-new", exe, kfile, man, comp, cdir, symNew, "cache directory")) != null ||
+            (xalStCliAliasReject(
                 "cli-sub-in-cache",
                 exe,
                 kfile,
@@ -1403,9 +1403,9 @@ fun xalStCacheAliasChecks(td: String): Any? {
                 cdir,
                 xalPathJoin(cdir, "sub/evil"),
                 "cache directory"
-            ) != null ||
-            if (sysStat(xalPathJoin(cdir, "sub")) != null) "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" else null != null ||
-            run {
+            )) != null ||
+            (if ((sysStat(xalPathJoin(cdir, "sub"))) != null) "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" else null) != null ||
+            (run {
                 val rd = sysExec(
                     listOf(
                         "/usr/bin/env",
@@ -1441,7 +1441,7 @@ fun xalStCacheAliasChecks(td: String): Any? {
                         null
                     }
                 }
-            } != null)
+            }) != null)
     }
 }
 
@@ -1636,7 +1636,7 @@ fun xalStCompilerOutputCheck(td: String): Any? {
 // !caps: (!io !fs !exec !actors !try)
 fun xalStCacheChecks(): Any? {
     return (xalStCacheChecks1() != null ||
-        run {
+        (run {
             val (td, tdErr) = xalMktempDir("xa_xao_cachetest")
             if (tdErr != null) {
                 tdErr
@@ -1650,7 +1650,7 @@ fun xalStCacheChecks(): Any? {
                 xalRmTempDir(td)
                 e2
             }
-        } != null)
+        }) != null)
 }
 
 // Self-test verifying AArch64 XAO1/XAO7 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
@@ -1707,16 +1707,16 @@ fun xalStA64Xao6AndParse(): Any? {
                     (xalErrOf(xalParseXao1("XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 3\nTEXT_HEX 010203\nEND\n"))) == null -> {
                         return "non-4B-aligned AArch64 .text was not rejected"
                     }
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalParseXao1("XAO1 o_dup_\nARCH aarch64\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")),
                         "Duplicate ARCH directive in XAO1"
-                    ) != null -> {
+                    )) != null -> {
                         return "duplicate ARCH directive was not rejected"
                     }
-                    xalStLacksP(
+                    (xalStLacksP(
                         xalErrOf(xalParseXao1("XAO1 o_dup2_\nARCH aarch64\nARCH x86_64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")),
                         "Duplicate ARCH directive in XAO1"
-                    ) != null -> {
+                    )) != null -> {
                         return "conflicting ARCH directive was not rejected"
                     }
                     (xalErrOf(xalParseXao1("XAO1 o_bad_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3909090\nTEXT_DEF o_bad_fn 10000\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"))) == null -> {
@@ -2122,16 +2122,16 @@ fun xalStA64FwdVeneerAndGuards(): Any? {
                 !(v0 == expV0 && v1 == expV1 && v2 == expV2 && v3 == expV3) -> {
                     return "a64 forward veneer x16 words mismatch"
                 }
-                xalStLacksP(
+                (xalStLacksP(
                     xalErrOf(xalLinkXaoObjects(listOf(onop), "/dev/null", 65536L, 1L)),
                     "invalid AArch64 ADR21 template or rd=31"
-                ) != null -> {
+                )) != null -> {
                     return "a64 ADR21 NOP;NOP template was not rejected"
                 }
-                xalStLacksP(
+                (xalStLacksP(
                     xalErrOf(xalLinkXaoObjects(listOf(oxzr), "/dev/null", 65536L, 1L)),
                     "invalid AArch64 ADR21 template or rd=31"
-                ) != null -> {
+                )) != null -> {
                     return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
                 }
                 !(xalNormTarget("arm64-linux") == "aarch64-linux" &&
@@ -2519,10 +2519,10 @@ fun xalStBtblAndXao7(): Any? {
         (xalErrOf(xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n"))) == null -> {
             return "out-of-bounds BTBL @cdata offset was not rejected"
         }
-        xalStLacksP(
+        (xalStLacksP(
             xalErrOf(xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")),
             "EXPORT @cdata offset out of range"
-        ) != null -> {
+        )) != null -> {
             return "out-of-bounds EXPORT @cdata offset was not rejected"
         }
         else -> {
@@ -2548,7 +2548,7 @@ fun xalStBtblAndXao7(): Any? {
                                 (edx1 != null || eda1 != null) -> {
                                     "btbl XAO7 decode failed: " + ((edx1 != null || eda1 != null))
                                 }
-                                (!(stringEqAt(ex1, 0L, "XAO7") != null) || !(stringEqAt(ea1, 0L, "XAO7") != null)) -> {
+                                (!((stringEqAt(ex1, 0L, "XAO7")) != null) || !((stringEqAt(ea1, 0L, "XAO7")) != null)) -> {
                                     "XAO7 magic missing from encoded object"
                                 }
                                 (!(dx1.size == 27L) || !(dx1[24] == 12L) || dx1[23].size == 0L) -> {
@@ -2655,19 +2655,19 @@ fun xalStBtblFraming(): Any? {
     val extFirst = ext + name + local
     val extLast = local + clo + ext
     when {
-        !(xalValidateBtblBin(local, 0L, 8L, 16L) != null) -> {
+        !((xalValidateBtblBin(local, 0L, 8L, 16L)) != null) -> {
             return "Local BTBL boundary offsets were rejected"
         }
-        (xalValidateBtblBin(local, 0L, 8L, 15L) != null ||
-            xalValidateBtblBin(clo + bytesU32(16L), 0L, 8L, 16L) != null ||
-            xalValidateBtblBin(local, 0L, 7L, 16L) != null) -> {
+        ((xalValidateBtblBin(local, 0L, 8L, 15L)) != null ||
+            (xalValidateBtblBin(clo + bytesU32(16L), 0L, 8L, 16L)) != null ||
+            (xalValidateBtblBin(local, 0L, 7L, 16L)) != null) -> {
             return "Invalid local BTBL framing or offset was accepted"
         }
-        !(xalValidateBtblBin(extFirst, 0L, extFirst.length, 16L) != null &&
-            xalValidateBtblBin(extLast, 0L, extLast.length, 16L) != null) -> {
+        !((xalValidateBtblBin(extFirst, 0L, extFirst.length, 16L)) != null &&
+            (xalValidateBtblBin(extLast, 0L, extLast.length, 16L)) != null) -> {
             return "Mixed local/external BTBL framing was rejected"
         }
-        xalValidateBtblBin(extLast, 0L, extLast.length - 1L, 16L) != null -> {
+        (xalValidateBtblBin(extLast, 0L, extLast.length - 1L, 16L)) != null -> {
             return "Truncated external BTBL field was accepted"
         }
         else -> {
@@ -2930,7 +2930,7 @@ fun xalStWhichIn(nm: String, dirs: XalStrlist): String {
     } else {
         val p = dirs.first + "/" + nm
         val st = sysStat(p)
-        if (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L)) {
+        if (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L)) {
             return p
         } else {
             return xalStWhichIn(nm, dirs.second)
@@ -2976,7 +2976,7 @@ fun xalStFindQemu(): String {
 // Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
 // !caps: (!io !fs !exec !actors !try)
 fun xalStXifResolution(comp: String): Any? {
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit fields",
             listOf(
@@ -2986,22 +2986,22 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "((1.5 42) 24)",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "undefined generic field",
             listOf("(struct Hold (b (Missing i64)))", "(def main () 42)"),
             "unknown parameterized type missing",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "wrong sibling type arity",
             listOf("(struct (Box a) (val a))", "(struct Hold (b (Box i64 str))) (def main () 42)"),
             "Type box expects 1 type argument, got 2",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "caller-owned Wave-2 alias",
             listOf(
@@ -3010,15 +3010,15 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "7",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved parser twin",
             listOf("(def xa-std-parse-lisp-try (s) nil)", "(def main () 42)"),
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved parser twin via data",
             listOf(
@@ -3027,29 +3027,29 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved pvec len via data",
             listOf("(data Fake (xa-pvec-len (x any)))", "(def main () (xa-pvec-len (pvec-empty)))"),
             "Reserved internal name: xa-pvec-len",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved pvec pred via struct",
             listOf("(struct xa-pvec-ok (v i64))", "(def main () (xa-pvec-ok-p (pvec-empty)))"),
             "Reserved internal name: xa-pvec-ok-p",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved pvec acc via struct",
             listOf("(struct xa-pvec (len i64) (ref i64))", "(def main () (xa-pvec-len (pvec-empty)))"),
             "Reserved internal name: xa-pvec-len",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved parser acc via struct",
             listOf(
@@ -3058,29 +3058,29 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "reserved pvec len via defmacro",
             listOf("(defmacro xa-pvec-len (x) 999)", "(def main () (xa-pvec-len (pvec-empty)))"),
             "reserved name",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit macro with mixed-case head",
             listOf("(DeFmAcRo inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit macro with escaped head",
             listOf("(|def\\macro| inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "module field and macro prelude",
             listOf(
@@ -3090,8 +3090,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "3.5",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "module field with outer type and sibling import",
             listOf(
@@ -3101,8 +3101,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "(2.5 99)",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "genuine 2-field module import collision still rejected",
             listOf(
@@ -3111,8 +3111,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "conflicts with local definition in b",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-poly direct effectful fn arg",
             listOf(
@@ -3122,8 +3122,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-poly missing caller cap rejected",
             listOf(
@@ -3133,8 +3133,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "requires !io",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "untyped cross-unit multiple values",
             listOf(
@@ -3144,8 +3144,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "((1 2) (1 2) (5 6 7) done)",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit &rest packing (bare and typed, direct and apply)",
             listOf(
@@ -3155,8 +3155,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "private defmacro with cross-unit module import",
             listOf(
@@ -3166,8 +3166,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "private defmacro with unqualified cross-unit import",
             listOf(
@@ -3177,8 +3177,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "private defmacro calling imported sibling pure helper",
             listOf(
@@ -3188,8 +3188,8 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "42",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "chained private-macro helper called by needed sibling private macro",
             listOf(
@@ -3199,7 +3199,7 @@ fun xalStXifResolution(comp: String): Any? {
             ),
             "42",
             null
-        ) != null)
+        )) != null)
 }
 
 // Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
@@ -3212,7 +3212,7 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
     val implI64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
     val bimplL = "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n"
     val implStr = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit trait call and constrained generic",
             listOf(
@@ -3221,8 +3221,8 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
             ),
             "(7 8)",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-polymorphic constrained generic",
             listOf(
@@ -3231,8 +3231,8 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
             ),
             "7",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "one trait implemented for two types across units",
             listOf(
@@ -3243,8 +3243,8 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
             ),
             "(7 2)",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "duplicate cross-unit impl rejected",
             listOf(
@@ -3255,8 +3255,8 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
             ),
             "duplicate impl of trait",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "duplicate cross-unit blanket impl rejected",
             listOf(
@@ -3265,7 +3265,7 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
             ),
             "duplicate impl of trait",
             true
-        ) != null)
+        )) != null)
 }
 
 // Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
@@ -3274,7 +3274,7 @@ fun xalStXifT9cCrossUnit(comp: String): Any? {
 // !caps: (!io !fs !exec !actors !try)
 fun xalStXifAdtBases(comp: String, qemu: String): Any? {
     val tgts = listOf("x86_64-linux", "aarch64-linux")
-    return (xalStXifBuildOn(
+    return ((xalStXifBuildOn(
             comp,
             "whole-program ADT tag bases across colliding units",
             listOf(
@@ -3287,8 +3287,8 @@ fun xalStXifAdtBases(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT field naming a sibling isolated at its pinned base",
             listOf(
@@ -3301,8 +3301,8 @@ fun xalStXifAdtBases(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT field naming a generic sibling",
             listOf(
@@ -3315,8 +3315,8 @@ fun xalStXifAdtBases(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT fields naming two siblings isolated at one base",
             listOf(
@@ -3329,8 +3329,8 @@ fun xalStXifAdtBases(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "mutual and chained colliding ADTs across units",
             listOf(
@@ -3345,7 +3345,7 @@ fun xalStXifAdtBases(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null)
+        )) != null)
 }
 
 // Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
@@ -3480,7 +3480,7 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
     val nireU1 = "(data Nire Red Green)"
     val clsU2 = "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))"
     return (xalStR16Malformed() != null ||
-        xalStXifBuildOn(
+        (xalStXifBuildOn(
             comp,
             "r16 diamond cross-unit module import + raw-f64 struct",
             listOf(
@@ -3493,8 +3493,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 cyclic cross-unit module imports",
             listOf(
@@ -3506,8 +3506,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 3-hop module alias chain + 1-field raw-f64 struct",
             listOf(
@@ -3520,8 +3520,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain + 1-field raw-f64 struct",
             xalStR18AliasChain(
@@ -3532,8 +3532,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain rejects wrong 2-arg ctor call",
             xalStR18AliasChain(9L, "(import mw) (def main () (make-w 3.5 9.25))"),
@@ -3541,8 +3541,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             true,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain rejects wrong 2-field struct pattern",
             xalStR18AliasChain(
@@ -3553,8 +3553,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             true,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 12-hop module alias chain + 1-field raw-f64 struct",
             xalStR18AliasChain(
@@ -3565,8 +3565,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 cross-unit imported ADT + defmacro",
             listOf(
@@ -3577,8 +3577,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 duplicate module across units rejected",
             listOf(
@@ -3590,8 +3590,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             true,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private struct ctor/accessor blocked",
             listOf(
@@ -3602,8 +3602,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             true,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private opaque struct pass-through ok",
             listOf(
@@ -3614,8 +3614,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private opaque struct external match blocked",
             listOf(
@@ -3626,8 +3626,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             true,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (private first, hash 46197)",
             listOf(privU0, nireU1, clsU2),
@@ -3635,8 +3635,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (public first, private pinned)",
             listOf(nireU1, privU0, clsU2),
@@ -3644,8 +3644,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (differing variant arities)",
             listOf(privU0Ar, nireU1, clsU2),
@@ -3653,8 +3653,8 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null ||
-        xalStXifBuildOn(
+        )) != null ||
+        (xalStXifBuildOn(
             comp,
             "r16 concrete effect fn param + alias + funcall/apply",
             listOf(
@@ -3667,7 +3667,7 @@ fun xalStR16XaoChecks(comp: String, qemu: String): Any? {
             null,
             tgts,
             qemu
-        ) != null)
+        )) != null)
 }
 
 // Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
@@ -3719,8 +3719,8 @@ private fun xalStVerifyIr(comp: String): String? {
         )
         val modes = listOf(null, true, true, null)
         val misses = listOf(2L, 2L, 0L, 0L)
-        val problem = (xalStVerifyIrModes(argv, modes, misses) != null ||
-            xalStVerifyIrModes(append(argv, listOf("--target", "aarch64-linux")), modes, misses) != null)
+        val problem = ((xalStVerifyIrModes(argv, modes, misses)) != null ||
+            (xalStVerifyIrModes(append(argv, listOf("--target", "aarch64-linux")), modes, misses)) != null)
         xalRmTempDir(td)
         return problem
     }
@@ -3766,8 +3766,8 @@ fun xalRunSelfTestAll(comp: String): Any? {
                                 println("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                             }
                         }
-                        val r16err = (xalStR16XaoChecks(c, qemu) != null ||
-                            xalStXifT14CrossUnit(c, qemu) != null ||
+                        val r16err = ((xalStR16XaoChecks(c, qemu)) != null ||
+                            (xalStXifT14CrossUnit(c, qemu)) != null ||
                             xalStT18cXif(c) != null)
                         when {
                             r16err != null -> {

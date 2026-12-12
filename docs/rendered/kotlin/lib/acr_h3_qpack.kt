@@ -1399,7 +1399,7 @@ object AcrH3Qpack {
                                 }
                                 val kr = tbl.knownReceived
                                 val kr2 = if (ref.ric > kr) ref.ric else kr
-                                val tbl2 = (tbl.copy(unacked = ua2)).copy(knownReceived = kr2).copy(unackedCount = uc2)
+                                val tbl2 = ((tbl.copy(unacked = ua2)).copy(knownReceived = kr2)).copy(unackedCount = uc2)
                                 return decStreamLoop(tbl2, buf, r.second)
                             }
                         }

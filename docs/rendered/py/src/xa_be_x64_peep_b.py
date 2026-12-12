@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2956,19 +2956,19 @@ def xa_be_x64_peep_keep_call_trap(ir, keep_call_trap_p):
         else:
             raise RuntimeError("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")
 
-# Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`.
-def xa_be_x64_avx_s2_bin(op, d, s):
+# Emit a first-class 256-bit AVX2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s1, s2)`.
+def xa_be_x64_avx_v256_bin(op, d, s1, s2):
     __xar_case_k = op
     if al_equal(__xar_case_k, sym("xor")):
-        return [168, d, s]
+        return [113, d, s1, s2]
     elif al_equal(__xar_case_k, sym("add")):
-        return [192, d, s]
+        return [172, d, s1, s2]
     elif al_equal(__xar_case_k, sym("sub")):
-        return [193, d, s]
+        return [249, d, s1, s2]
     elif al_equal(__xar_case_k, sym("or")):
-        return [83, d, s]
+        return [174, d, s1, s2]
     else:
-        return [195, d, s]
+        return [250, d, s1, s2]
 
 # Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`.
 def xa_be_x64_avx_sc_bin(op, d, s):
@@ -2986,13 +2986,13 @@ def xa_be_x64_avx_sc_bin(op, d, s):
     else:
         return [37, d, s]
 
-# Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`).
-def xa_be_x64_avx_s2_bcast(x, r, acc):
-    return cons([85, x, x], cons([79, x, r], acc))
+# Broadcast 64-bit GPR `r` into all four 64-bit lanes of `ymm_y` (`vmovq xmm_y, r; vpbroadcastq ymm_y, xmm_y`).
+def xa_be_x64_avx_v256_bcast(y, r, acc):
+    return cons([256, y, y], cons([259, y, r], acc))
 
-# Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`.
-def xa_be_x64_avx_s2_bcast_imm(x, k, tmp, acc):
-    return xa_be_x64_avx_s2_bcast(x, tmp, cons([4, tmp, k], acc))
+# Broadcast 64-bit immediate `k` into all four 64-bit lanes of `ymm_y` via scratch GPR `tmp`.
+def xa_be_x64_avx_v256_bcast_imm(y, k, tmp, acc):
+    return xa_be_x64_avx_v256_bcast(y, tmp, cons([4, tmp, k], acc))
 
 # Insert integer `x` into ascending list `xs` (length <= 12).
 # local
@@ -3068,12 +3068,17 @@ def xa_be_x64_avx_step2(o0, o1, o2, o3, d):
         else:
             return None
 
-# Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`).
-def xa_be_x64_avx_pow2(e: int):
-    if al_num_eq(e, 31):
-        return 2147483648
+# Scale 4-lane `ymm_y` (`y >= 2`) by small positive factor `k` (`1`, `2`, `3`, or `4`) using `vpaddq` and scratch `ymm0`.
+def xa_be_x64_avx_scale_y(y, k: int, acc):
+    __xar_case_k = k
+    if al_equal(__xar_case_k, 2):
+        return cons([172, y, y, y], acc)
+    elif al_equal(__xar_case_k, 3):
+        return cons([172, y, y, 0], cons([172, 0, y, y], acc))
+    elif al_equal(__xar_case_k, 4):
+        return cons([172, y, y, y], cons([172, y, y, y], acc))
     else:
-        return al_wrap((1 << (e & 63)))
+        return acc
 
 # Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc.
 # local
@@ -3911,4 +3916,599 @@ def xa_be_x64_avx_analyze(latch, exit_live):
                         return None
                     else:
                         return [tdag, iv_vecs, inv_consts, acc_roots, ivs, u, def_m, use_m]
+
+# Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+def xa_be_x64_lf_count_refs(ir, lh, n: int) -> int:
+    if (ir is None):
+        return n
+    else:
+        ins = head(ir)
+        op = head(ins)
+        hit = (al_equal(nth(2, ins), lh) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else (al_equal(nth(1, ins), lh) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) else None))
+        return xa_be_x64_lf_count_refs(tail(ir), lh, (al_wrap((n + 1)) if al_truthy(hit) else n))
+
+# True when reversed prefix `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` via `(1 idx-r cnt) (36 idx-r 3)`.
+# local
+def xa_be_x64_lf_pre_idx_ok_p(acc, cnt, idx_r):
+    if (acc is None):
+        return None
+    else:
+        ins = head(acc)
+        op = head(ins)
+        if (al_num_eq(op, 51) or
+            al_num_eq(op, 191) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 10) or
+            al_num_eq(op, 22) or
+            al_num_eq(op, 28)):
+            return xa_be_x64_lf_pre_idx_ok_p(tail(acc), cnt, idx_r)
+        elif (al_num_eq(op, 36) and
+            al_num_eq(nth(1, ins), idx_r) and
+            al_num_eq(nth(2, ins), 3) and
+            pairp(tail(acc))):
+            p = head(tail(acc))
+            return (
+                al_bool(al_num_eq(head(p), 1)) and
+                (al_bool(al_num_eq(nth(1, p), idx_r)) and al_bool(al_num_eq(nth(2, p), cnt)))
+            )
+        else:
+            return None
+
+# Return `(cons read-mask write-mask)` for pure 64-bit register ALU instructions (forbidding rsp/rbp writes), else nil.
+# local
+def xa_be_x64_lf_alu_rw(ins):
+    op = head(ins)
+    if al_num_eq(op, 1):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5) or al_num_eq(s, 4) or al_num_eq(s, 5)):
+            return None
+        else:
+            return cons(al_wrap((1 << (s & 63))), al_wrap((1 << (d & 63))))
+    elif al_num_eq(op, 4):
+        d = nth(1, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5)):
+            return None
+        else:
+            return cons(0, al_wrap((1 << (d & 63))))
+    elif (al_num_eq(op, 11) or
+        al_num_eq(op, 12) or
+        al_num_eq(op, 34) or
+        al_num_eq(op, 35) or
+        al_num_eq(op, 36) or
+        al_num_eq(op, 183)):
+        d = nth(1, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5)):
+            return None
+        else:
+            return cons(al_wrap((1 << (d & 63))), al_wrap((1 << (d & 63))))
+    elif al_num_eq(op, 14):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5) or al_num_eq(s, 4) or al_num_eq(s, 5)):
+            return None
+        else:
+            return cons(al_wrap((1 << (s & 63))), al_wrap((1 << (d & 63))))
+    elif (al_num_eq(op, 23) or
+        al_num_eq(op, 24) or
+        al_num_eq(op, 25) or
+        al_num_eq(op, 26) or
+        al_num_eq(op, 27) or
+        al_num_eq(op, 37)):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5) or al_num_eq(s, 4) or al_num_eq(s, 5)):
+            return None
+        else:
+            return cons((al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63)))), al_wrap((1 << (d & 63))))
+    elif al_num_eq(op, 148):
+        d = nth(1, ins)
+        b = nth(2, ins)
+        x = nth(3, ins)
+        if (al_num_eq(d, 4) or
+            al_num_eq(d, 5) or
+            al_num_eq(b, 4) or
+            al_num_eq(b, 5) or
+            al_num_eq(x, 4) or
+            al_num_eq(x, 5)):
+            return None
+        else:
+            return cons((al_wrap((1 << (b & 63))) | al_wrap((1 << (x & 63)))), al_wrap((1 << (d & 63))))
+    elif al_num_eq(op, 163):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        if (al_num_eq(d, 4) or al_num_eq(d, 5) or al_num_eq(s, 4) or al_num_eq(s, 5)):
+            return None
+        else:
+            return cons(
+                (0 if al_num_eq(d, s) else (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))),
+                al_wrap((1 << (d & 63)))
+            )
+    else:
+        return None
+
+# Compute `(list live-in-mask read-mask write-mask)` for a pure-ALU sequence `xs`, or nil if any op is non-ALU.
+# local
+def xa_be_x64_lf_seq_rw(xs, lin, rm, wm):
+    if (xs is None):
+        return [lin, rm, wm]
+    else:
+        rw = xa_be_x64_lf_alu_rw(head(xs))
+        if (rw is None):
+            return None
+        else:
+            r = head(rw)
+            w = tail(rw)
+            return xa_be_x64_lf_seq_rw(tail(xs), (lin | (r & (wm ^ -1))), (rm | r), (wm | w))
+
+# Sink flag-free `lea d, [cnt + k]` past non-`lea` pure-ALU ops that neither read/write `d` nor write `cnt`.
+# local
+def xa_be_x64_lf_sink1(ins, xs, cnt, moved, acc):
+    d = nth(1, ins)
+    dm = al_wrap((1 << (d & 63)))
+    dwm = (dm | al_wrap((1 << (cnt & 63))))
+    if (xs is None):
+        return cons(moved, reverse(cons(ins, acc)))
+    else:
+        nxt = head(xs)
+        rw = (None if al_num_eq(head(nxt), 14) else xa_be_x64_lf_alu_rw(nxt))
+        if ((not (rw is None)) and al_num_eq((head(rw) & dm), 0) and al_num_eq((tail(rw) & dwm), 0)):
+            return xa_be_x64_lf_sink1(ins, tail(xs), cnt, True, cons(nxt, acc))
+        else:
+            return cons(moved, xa_rev_prepend(cons(ins, acc), xs))
+
+# Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+# local
+def xa_be_x64_lf_norm_leas(xs, cnt, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        hoist_p = (
+            (
+                (
+                    lambda d, k:
+                        (
+                            (al_bool(al_num_eq(d, cnt)) and al_bool(al_num_eq(k, 256))) or
+                            (
+                                al_bool((not al_num_eq(d, cnt))) and
+                                (al_bool(al_num_eq(k, 64)) or (al_bool(al_num_eq(k, 128)) or al_bool(al_num_eq(k, 192))))
+                            )
+                        )
+                )(nth(1, ins), nth(3, ins))
+                if al_num_eq(nth(2, ins), cnt)
+                else None
+            )
+            if al_num_eq(head(ins), 14)
+            else None
+        )
+        if al_truthy(hoist_p):
+            sr = xa_be_x64_lf_sink1(ins, r1, cnt, None, None)
+            if al_truthy(head(sr)):
+                return xa_be_x64_lf_norm_leas(tail(sr), cnt, acc)
+            else:
+                return xa_be_x64_lf_norm_leas(r1, cnt, cons(ins, acc))
+        else:
+            return xa_be_x64_lf_norm_leas(r1, cnt, cons(ins, acc))
+
+# Match a 4-lane load-fold latch at the tail of `orig-rev`: `(step) [untag] (cmp cnt lim) (5/6 "l" lh)`.
+# local
+def xa_be_x64_lf_match_latch(orig_rev, acc):
+    jcc = head(orig_rev)
+    r0 = tail(orig_rev)
+    if ((r0 is None) or
+        (not ((al_num_eq(head(jcc), 5) or al_num_eq(head(jcc), 6)) and al_equal(nth(1, jcc), "l")))):
+        return None
+    else:
+        cmp = head(r0)
+        cop = head(cmp)
+        r1_raw = tail(r0)
+        cm = ([sym("jl-r"), nth(1, cmp), nth(2, cmp)] if (al_num_eq(cop, 22) and
+            (not al_num_eq(nth(1, cmp), nth(2, cmp))) and
+            (not al_num_eq(nth(1, cmp), 4)) and
+            (not al_num_eq(nth(1, cmp), 5)) and
+            (not al_num_eq(nth(2, cmp), 4)) and
+            (not al_num_eq(nth(2, cmp), 5))) else ([sym("jl-i"), nth(1, cmp), nth(2, cmp)] if (al_num_eq(cop, 10) and (not al_num_eq(nth(1, cmp), 4)) and (not al_num_eq(nth(1, cmp), 5))) else None))
+        if ((cm is None) or (r1_raw is None)):
+            return None
+        else:
+            kind = nth(0, cm)
+            cnt = nth(1, cm)
+            lim = nth(2, cm)
+            r1 = reverse(xa_be_x64_lf_norm_leas(reverse(r1_raw), cnt, None))
+            i0 = head(r1)
+            has_u = (
+                (
+                    (
+                        (
+                            lambda p:
+                                (
+                                    al_bool(al_num_eq(head(p), 1)) and
+                                    (
+                                        al_bool(al_num_eq(nth(1, p), nth(1, i0))) and
+                                        (
+                                            al_bool(al_num_eq(nth(2, p), cnt)) and
+                                            (
+                                                al_bool((not al_num_eq(nth(1, i0), cnt))) and
+                                                (al_bool((not al_num_eq(nth(1, i0), 4))) and al_bool((not al_num_eq(nth(1, i0), 5))))
+                                            )
+                                        )
+                                    )
+                                )
+                        )(head(tail(r1)))
+                        if pairp(tail(r1))
+                        else None
+                    )
+                    if al_num_eq(nth(2, i0), 3)
+                    else None
+                )
+                if al_num_eq(head(i0), 36)
+                else None
+            )
+            idx_r = (nth(1, i0) if al_truthy(has_u) else -1)
+            r2 = (tail(tail(r1)) if al_truthy(has_u) else r1)
+            if ((r2 is None) or
+                (al_truthy(has_u) and (not al_truthy(xa_be_x64_lf_pre_idx_ok_p(acc, cnt, idx_r))))):
+                return None
+            else:
+                st = head(r2)
+                sop = head(st)
+                step = (nth(3, st) if (al_num_eq(sop, 14) and al_num_eq(nth(1, st), cnt) and al_num_eq(nth(2, st), cnt)) else (nth(2, st) if (al_num_eq(sop, 11) and al_num_eq(nth(1, st), cnt)) else 0))
+                if (al_num_eq(step, 256) or ((not al_truthy(has_u)) and al_num_eq(step, 32))):
+                    return [kind, cnt, lim, idx_r, step, reverse(tail(r2))]
+                else:
+                    return None
+
+# Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
+# local
+def xa_be_x64_lf_lane_hdr(xs, j: int, step: int, cnt, idx_r):
+    if al_num_eq(step, 32):
+        if (xs is None):
+            return None
+        else:
+            i0 = head(xs)
+            if (al_num_eq(head(i0), 187) and al_num_eq(nth(3, i0), cnt)):
+                return [nth(1, i0), nth(2, i0), al_wrap((xa_be_x64_avx_imm4(i0) - al_wrap((8 * j)))), -1, tail(xs)]
+            else:
+                return None
+    elif (al_num_eq(j, 0) and (idx_r >= 0)):
+        if (xs is None):
+            return None
+        else:
+            i0 = head(xs)
+            if (al_num_eq(head(i0), 187) and al_num_eq(nth(3, i0), idx_r)):
+                return [nth(1, i0), nth(2, i0), xa_be_x64_avx_imm4(i0), idx_r, tail(xs)]
+            else:
+                return None
+    elif ((xs is None) or (tail(xs) is None) or (tail(tail(xs)) is None)):
+        return None
+    else:
+        i0 = head(xs)
+        i1 = head(tail(xs))
+        i2 = nth(2, xs)
+        o0 = head(i0)
+        ix = ((nth(1, i0) if (al_num_eq(o0, 1) and al_num_eq(nth(2, i0), cnt)) else -1) if al_num_eq(j, 0) else (nth(1, i0) if (al_num_eq(o0, 14) and al_num_eq(nth(2, i0), cnt) and al_num_eq(nth(3, i0), al_wrap((64 * j)))) else -1))
+        if ((ix >= 0) and
+            (not al_num_eq(ix, 4)) and
+            (not al_num_eq(ix, 5)) and
+            (not al_num_eq(ix, cnt)) and
+            al_num_eq(head(i1), 36) and
+            al_num_eq(nth(1, i1), ix) and
+            al_num_eq(nth(2, i1), 3) and
+            al_num_eq(head(i2), 187) and
+            al_num_eq(nth(3, i2), ix)):
+            return [nth(1, i2), nth(2, i2), xa_be_x64_avx_imm4(i2), ix, tail(tail(tail(xs)))]
+        else:
+            return None
+
+# Return explicit 5th-operand displacement of `(187 dst base idx [disp])` (0 when omitted).
+# local
+def xa_be_x64_avx_imm4(ins):
+    if pairp(tail(tail(tail(tail(ins))))):
+        return nth(4, ins)
+    else:
+        return 0
+
+# Scan forward in `xs` collecting one lane's instructions until the next lane header `j+1` (or end when `j=3`).
+# local
+def xa_be_x64_lf_take_lane(xs, j: int, step: int, cnt, idx_r, acc):
+    if (xs is None):
+        if al_num_eq(j, 3):
+            return cons(reverse(acc), None)
+        else:
+            return None
+    elif ((j < 3) and (not (xa_be_x64_lf_lane_hdr(xs, al_wrap((j + 1)), step, cnt, idx_r) is None))):
+        return cons(reverse(acc), xs)
+    elif (xa_be_x64_lf_alu_rw(head(xs)) is None):
+        return None
+    else:
+        return xa_be_x64_lf_take_lane(tail(xs), j, step, cnt, idx_r, cons(head(xs), acc))
+
+# Split a 4-lane contiguous u64 load loop body into `(list dst base disp idx-mask lane0)` when all 4 lanes match.
+# local
+def xa_be_x64_lf_split_lanes(body, step: int, cnt, idx_r):
+    h0 = xa_be_x64_lf_lane_hdr(body, 0, step, cnt, idx_r)
+    if (h0 is None):
+        return None
+    else:
+        dst = nth(0, h0)
+        base = nth(1, h0)
+        disp = nth(2, h0)
+        ix0 = nth(3, h0)
+        t0 = xa_be_x64_lf_take_lane(nth(4, h0), 0, step, cnt, idx_r, None)
+        if ((t0 is None) or
+            al_num_eq(base, 4) or
+            al_num_eq(base, 5) or
+            al_num_eq(base, cnt) or
+            al_num_eq(dst, 4) or
+            al_num_eq(dst, 5) or
+            al_num_eq(dst, base) or
+            al_num_eq(dst, cnt) or
+            (not al_truthy(xa_be_x64_i32_fits(disp)))):
+            return None
+        else:
+            l0 = head(t0)
+            h1 = xa_be_x64_lf_lane_hdr(tail(t0), 1, step, cnt, idx_r)
+            t1 = (None if (h1 is None) else xa_be_x64_lf_take_lane(nth(4, h1), 1, step, cnt, idx_r, None))
+            h2 = (None if (t1 is None) else xa_be_x64_lf_lane_hdr(tail(t1), 2, step, cnt, idx_r))
+            t2 = (None if (h2 is None) else xa_be_x64_lf_take_lane(nth(4, h2), 2, step, cnt, idx_r, None))
+            h3 = (None if (t2 is None) else xa_be_x64_lf_lane_hdr(tail(t2), 3, step, cnt, idx_r))
+            t3 = (None if (h3 is None) else xa_be_x64_lf_take_lane(nth(4, h3), 3, step, cnt, idx_r, None))
+            if ((t3 is None) or
+                (not (tail(t3) is None)) or
+                (not (al_num_eq(nth(0, h1), dst) and al_num_eq(nth(1, h1), base) and al_num_eq(nth(2, h1), disp))) or
+                (not (al_num_eq(nth(0, h2), dst) and al_num_eq(nth(1, h2), base) and al_num_eq(nth(2, h2), disp))) or
+                (not (al_num_eq(nth(0, h3), dst) and al_num_eq(nth(1, h3), base) and al_num_eq(nth(2, h3), disp))) or
+                (not (al_equal(l0, head(t1)) and al_equal(l0, head(t2)) and al_equal(l0, head(t3))))):
+                return None
+            else:
+                ixm = ((al_wrap((1 << (ix0 & 63))) if (ix0 >= 0) else 0) | ((al_wrap((1 << (nth(3, h1) & 63))) if (nth(3, h1) >= 0) else 0) | ((al_wrap((1 << (nth(3, h2) & 63))) if (nth(3, h2) >= 0) else 0) | (al_wrap((1 << (nth(3, h3) & 63))) if (nth(3, h3) >= 0) else 0))))
+                return [dst, base, disp, ixm, l0]
+
+# Intern invariant `(tag . val)` into `inv-m`/`inv-rev` and append `('inv idx)` to reversed `nodes`.
+# local
+def xa_be_x64_lf_inv(ck, nodes, nn, inv_m, inv_rev):
+    hit = inv_m.get(ck)
+    if (not (hit is None)):
+        return [tail(hit), nodes, nn, inv_m, inv_rev]
+    else:
+        idx = al_len(inv_m)
+        return [
+            nn,
+            cons([sym("inv"), idx], nodes),
+            al_wrap((nn + 1)),
+            map_put(inv_m, ck, cons(idx, nn)),
+            cons(ck, inv_rev)
+        ]
+
+# Resolve source register `r` in `prep` DAG: either already computed in `env` or strictly loop-invariant (`not in lane-wmask`).
+# local
+def xa_be_x64_lf_src(r, env, lane_wmask, nodes, nn, inv_m, inv_rev):
+    if (r in env):
+        return [env.get(r), nodes, nn, inv_m, inv_rev]
+    elif ((not al_num_eq(r, 4)) and
+        (not al_num_eq(r, 5)) and
+        al_num_eq((lane_wmask & al_wrap((1 << (r & 63)))), 0)):
+        return xa_be_x64_lf_inv(cons(sym("reg"), r), nodes, nn, inv_m, inv_rev)
+    else:
+        return None
+
+# Build the longest pure-ALU `prep` DAG prefix of `lane`, stopping at the first loop-carried `fold` instruction.
+# local
+def xa_be_x64_lf_build_prep(xs, lane_wmask, env, nodes, nn, inv_m, inv_rev, pwm, has_mul):
+    if (xs is None):
+        return [None, env, nodes, inv_rev, pwm, has_mul]
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if al_num_eq(op, 1):
+            sr = xa_be_x64_lf_src(nth(2, ins), env, lane_wmask, nodes, nn, inv_m, inv_rev)
+            if (sr is None):
+                return [xs, env, nodes, inv_rev, pwm, has_mul]
+            else:
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, nth(1, ins), nth(0, sr)), nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), (pwm | al_wrap((1 << (nth(1, ins) & 63)))), has_mul)
+        elif al_num_eq(op, 4):
+            k = nth(2, ins)
+            if (not (numberp(k) and (not f64p(k)))):
+                return [xs, env, nodes, inv_rev, pwm, has_mul]
+            else:
+                ir = xa_be_x64_lf_inv(cons(sym("imm"), k), nodes, nn, inv_m, inv_rev)
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, nth(1, ins), nth(0, ir)), nth(1, ir), nth(2, ir), nth(3, ir), nth(4, ir), (pwm | al_wrap((1 << (nth(1, ins) & 63)))), has_mul)
+        elif (al_num_eq(op, 163) and al_num_eq(nth(1, ins), nth(2, ins))):
+            ir = xa_be_x64_lf_inv(cons(sym("imm"), 0), nodes, nn, inv_m, inv_rev)
+            return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, nth(1, ins), nth(0, ir)), nth(1, ir), nth(2, ir), nth(3, ir), nth(4, ir), (pwm | al_wrap((1 << (nth(1, ins) & 63)))), has_mul)
+        elif (al_num_eq(op, 11) or al_num_eq(op, 12) or al_num_eq(op, 14)):
+            d = nth(1, ins)
+            s = (nth(2, ins) if al_num_eq(op, 14) else d)
+            k = (nth(3, ins) if al_num_eq(op, 14) else nth(2, ins))
+            sr = (
+                xa_be_x64_lf_src(s, env, lane_wmask, nodes, nn, inv_m, inv_rev)
+                if (numberp(k) and (not f64p(k)))
+                else None
+            )
+            if (sr is None):
+                return [xs, env, nodes, inv_rev, pwm, has_mul]
+            elif al_num_eq(k, 0):
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, d, nth(0, sr)), nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), (pwm | al_wrap((1 << (d & 63)))), has_mul)
+            else:
+                ir = xa_be_x64_lf_inv(cons(sym("imm"), k), nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr))
+                bop = (sym("sub") if al_num_eq(op, 12) else sym("add"))
+                nd = [sym("bin"), bop, nth(0, sr), nth(0, ir)]
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, d, nth(2, ir)), cons(nd, nth(1, ir)), al_wrap((nth(2, ir) + 1)), nth(3, ir), nth(4, ir), (pwm | al_wrap((1 << (d & 63)))), has_mul)
+        elif (al_num_eq(op, 34) or al_num_eq(op, 35) or al_num_eq(op, 183)):
+            d = nth(1, ins)
+            k = nth(2, ins)
+            sr = (
+                xa_be_x64_lf_src(d, env, lane_wmask, nodes, nn, inv_m, inv_rev)
+                if ((k >= 1) and (k <= 63))
+                else None
+            )
+            if (sr is None):
+                return [xs, env, nodes, inv_rev, pwm, has_mul]
+            else:
+                nd = [
+                    sym("sh"),
+                    (lambda __xar_k: (sym("shl") if al_equal(__xar_k, 34) else (sym("shr") if al_equal(__xar_k, 35) else sym("ror"))))(op),
+                    nth(0, sr),
+                    k
+                ]
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, d, nth(2, sr)), cons(nd, nth(1, sr)), al_wrap((nth(2, sr) + 1)), nth(3, sr), nth(4, sr), (pwm | al_wrap((1 << (d & 63)))), has_mul)
+        elif (al_num_eq(op, 23) or
+            al_num_eq(op, 24) or
+            al_num_eq(op, 25) or
+            al_num_eq(op, 26) or
+            al_num_eq(op, 27) or
+            al_num_eq(op, 37)):
+            d = nth(1, ins)
+            s = nth(2, ins)
+            sa = xa_be_x64_lf_src(d, env, lane_wmask, nodes, nn, inv_m, inv_rev)
+            sb = (
+                None
+                if (sa is None)
+                else xa_be_x64_lf_src(s, env, lane_wmask, nth(1, sa), nth(2, sa), nth(3, sa), nth(4, sa))
+            )
+            if (sb is None):
+                return [xs, env, nodes, inv_rev, pwm, has_mul]
+            else:
+                nd = [
+                    sym("bin"),
+                    (lambda __xar_k: (sym("add") if al_equal(__xar_k, 23) else (sym("sub") if al_equal(__xar_k, 24) else (sym("or") if al_equal(__xar_k, 25) else (sym("and") if al_equal(__xar_k, 26) else (sym("xor") if al_equal(__xar_k, 27) else sym("mul")))))))(op),
+                    nth(0, sa),
+                    nth(0, sb)
+                ]
+                return xa_be_x64_lf_build_prep(r1, lane_wmask, map_put(env, d, nth(2, sb)), cons(nd, nth(1, sb)), al_wrap((nth(2, sb) + 1)), nth(3, sb), nth(4, sb), (pwm | al_wrap((1 << (d & 63)))), (has_mul if al_truthy(has_mul) else al_bool(al_num_eq(op, 37))))
+        else:
+            return [xs, env, nodes, inv_rev, pwm, has_mul]
+
+# Return the sole bit index (`0..15`) when 16-bit mask `m` is a power of two, else `-1`.
+# local
+def xa_be_x64_lf_single_bit(m: int, i: int) -> int:
+    if ((m <= 0) or (not al_num_eq((m & al_wrap((m - 1))), 0))):
+        return -1
+    elif (not al_num_eq((m & al_wrap((1 << (i & 63)))), 0)):
+        return i
+    else:
+        return xa_be_x64_lf_single_bit(m, al_wrap((i + 1)))
+
+# Analyze a single-block counted loop for 4-lane AVX2 u64 load-prep + serial scalar fold; returns plan list or nil.
+def xa_be_x64_lf_analyze(orig_rev, acc, entry_live, exit_live, ref_cnt: int):
+    if ((not al_num_eq(ref_cnt, 1)) or
+        (not al_num_eq((entry_live & 65536), 0)) or
+        (not al_num_eq((exit_live & 65536), 0))):
+        return None
+    else:
+        lm = xa_be_x64_lf_match_latch(orig_rev, acc)
+        if (lm is None):
+            return None
+        else:
+            kind = nth(0, lm)
+            cnt = nth(1, lm)
+            lim = nth(2, lm)
+            idx_r = nth(3, lm)
+            step = nth(4, lm)
+            sp = xa_be_x64_lf_split_lanes(nth(5, lm), step, cnt, idx_r)
+            if (sp is None):
+                return None
+            else:
+                dst = nth(0, sp)
+                base = nth(1, sp)
+                disp = nth(2, sp)
+                ixm = nth(3, sp)
+                lane0 = nth(4, sp)
+                lrw = xa_be_x64_lf_seq_rw(lane0, 0, 0, 0)
+                if (lrw is None):
+                    return None
+                else:
+                    lane_wm = (nth(2, lrw) | (ixm | al_wrap((1 << (dst & 63)))))
+                    lim_m = (al_wrap((1 << (lim & 63))) if al_eq(kind, sym("jl-r")) else 0)
+                    fix_m = (al_wrap((1 << (base & 63))) | (al_wrap((1 << (cnt & 63))) | lim_m))
+                    if (not al_num_eq((lane_wm & fix_m), 0)):
+                        return None
+                    else:
+                        non_inv_wm = (lane_wm | (al_wrap((1 << (cnt & 63))) | (al_wrap((1 << (idx_r & 63))) if (idx_r >= 0) else 0)))
+                        pr = xa_be_x64_lf_build_prep(lane0, non_inv_wm, map_put({}, dst, 0), [[sym("ld")]], 1, {}, None, (ixm | al_wrap((1 << (dst & 63)))), None)
+                        fold = nth(0, pr)
+                        env = nth(1, pr)
+                        nodes_rev = nth(2, pr)
+                        inv_rev = nth(3, pr)
+                        pwm = nth(4, pr)
+                        has_mul = nth(5, pr)
+                        frw = (None if ((not al_truthy(has_mul)) or (fold is None)) else xa_be_x64_lf_seq_rw(fold, 0, 0, 0))
+                        if (frw is None):
+                            return None
+                        else:
+                            flin = nth(0, frw)
+                            fwm = nth(2, frw)
+                            k_out = xa_be_x64_lf_single_bit((pwm & flin), 0)
+                            dead_pm = (pwm & (((al_wrap((1 << (k_out & 63))) if (k_out >= 0) else 0) | (al_wrap((1 << (idx_r & 63))) if (idx_r >= 0) else 0)) ^ -1))
+                            inv_consts = reverse(inv_rev)
+                            inv_rm = xa_be_x64_avx_inv_reg_mask(inv_consts, 0)
+                            if ((k_out < 0) or
+                                (not (k_out in env)) or
+                                (not al_num_eq((dead_pm & exit_live), 0)) or
+                                (not al_num_eq((fwm & inv_rm), 0))):
+                                return None
+                            else:
+                                return [
+                                    kind,
+                                    cnt,
+                                    lim,
+                                    idx_r,
+                                    step,
+                                    base,
+                                    disp,
+                                    xa_air_list_to_vec(reverse(nodes_rev)),
+                                    inv_consts,
+                                    k_out,
+                                    env.get(k_out),
+                                    fold,
+                                    lane_wm,
+                                    nth(1, lrw),
+                                    inv_rm
+                                ]
+
+# Validate arity, register bounds, and imm8/lane bounds for 256-bit AVX2 integer & VEX.128 vmovq MIR opcodes 249..260.
+def xa_be_x64_chk_avx2_int_ok(op, ins):
+    return (
+        (
+            (
+                (
+                    (lambda __xar_k: (xa_be_x64_chk_reg_p(nth(3, ins)) if al_equal(__xar_k, 249) or al_equal(__xar_k, 250) or al_equal(__xar_k, 251) or al_equal(__xar_k, 252) else ((
+                        numberp(nth(3, ins)) and
+                        (
+                            al_bool((not f64p(nth(3, ins)))) and
+                            (al_bool((nth(3, ins) >= 0)) and al_bool((nth(3, ins) <= 255)))
+                        )
+                    ) if al_equal(__xar_k, 253) or al_equal(__xar_k, 254) or al_equal(__xar_k, 255) else ((
+                        (
+                            numberp(nth(4, ins)) and
+                            (
+                                al_bool((not f64p(nth(4, ins)))) and
+                                (al_bool(al_num_eq(nth(4, ins), 0)) or al_bool(al_num_eq(nth(4, ins), 1)))
+                            )
+                        )
+                        if al_truthy(xa_be_x64_chk_reg_p(nth(3, ins)))
+                        else None
+                    ) if al_equal(__xar_k, 257) else ((
+                        numberp(nth(3, ins)) and
+                        (
+                            al_bool((not f64p(nth(3, ins)))) and
+                            (al_bool(al_num_eq(nth(3, ins), 0)) or al_bool(al_num_eq(nth(3, ins), 1)))
+                        )
+                    ) if al_equal(__xar_k, 258) else True)))))(op)
+                    if al_truthy(xa_be_x64_chk_reg_p(nth(2, ins)))
+                    else None
+                )
+                if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins)))
+                else None
+            )
+            if al_num_eq(xa_list_len(ins), (lambda __xar_k: (3 if al_equal(__xar_k, 256) or al_equal(__xar_k, 259) or al_equal(__xar_k, 260) else (5 if al_equal(__xar_k, 257) else 4)))(op))
+            else None
+        )
+        if al_truthy(xa_proper_list_p(ins))
+        else None
+    )
 

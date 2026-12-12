@@ -5,7 +5,7 @@
 fun xanValidBangTypeP(sym: Any?): Any? {
     val s = stringDowncase(sym.toString())
     if (s.length > 0L && s[0] == 33L) {
-        return (s.length > 1L && xanBangBaseP(sub(s, 1L, s.length)) != null)
+        return (s.length > 1L && (xanBangBaseP(sub(s, 1L, s.length))) != null)
     } else {
         return true
     }
@@ -163,7 +163,7 @@ fun xanFlattenOrTypes(xs: Any?, hasNil: Any?, acc: Any?): Any? {
             }
             else -> {
                 val cm = xanCanonPrimTypeExpr(m)
-                if (xanTypeMemberP(cm, acc) != null) {
+                if ((xanTypeMemberP(cm, acc)) != null) {
                     return xanFlattenOrTypes(xs.second, hasNil, acc)
                 } else {
                     return xanFlattenOrTypes(xs.second, hasNil, Pair(cm, acc))
@@ -216,7 +216,7 @@ fun xanOrTypeArgsP(xs: Any?, tmap: Any?, tparams: Any?, epSet: Any?, allowNom: A
                 a == null -> {
                     return xanOrTypeArgsP(xs.second, tmap, tparams, epSet, allowNom, seenNonnull)
                 }
-                xanTypeExprPIn(a, tmap, tparams, epSet, true, allowNom, null) != null -> {
+                (xanTypeExprPIn(a, tmap, tparams, epSet, true, allowNom, null)) != null -> {
                     return xanOrTypeArgsP(xs.second, tmap, tparams, epSet, allowNom, true)
                 }
                 else -> {
@@ -236,7 +236,7 @@ fun xanTypeListMentionsFutureP(xs: Any?, smap: Any?, dmap: Any?, visited: Any?):
         xs == null -> {
             return null
         }
-        xanTypeMentionsFutureP(xs.first, smap, dmap, visited) != null -> {
+        (xanTypeMentionsFutureP(xs.first, smap, dmap, visited)) != null -> {
             return true
         }
         else -> {
@@ -251,7 +251,7 @@ fun xanFieldsMentionFutureP(fspecs: Any?, smap: Any?, dmap: Any?, visited: Any?)
         fspecs == null -> {
             return null
         }
-        xanTypeMentionsFutureP(fspecs.first.second, smap, dmap, visited) != null -> {
+        (xanTypeMentionsFutureP(fspecs.first.second, smap, dmap, visited)) != null -> {
             return true
         }
         else -> {
@@ -266,7 +266,7 @@ fun xanVariantsMentionFutureP(vs: Any?, smap: Any?, dmap: Any?, visited: Any?): 
         vs == null -> {
             return null
         }
-        xanFieldsMentionFutureP(vs.first.second, smap, dmap, visited) != null -> {
+        (xanFieldsMentionFutureP(vs.first.second, smap, dmap, visited)) != null -> {
             return true
         }
         else -> {
@@ -310,18 +310,18 @@ fun xanTypeMentionsFutureP(ty: Any?, smap: Any?, dmap: Any?, visited: Any?): Any
                 (s == "fn" &&
                     (xanProperListLen(ty) == 3L || xanProperListLen(ty) == 4L) &&
                     xanProperListP(cadr(ty)) != null) -> {
-                    return (xanTypeListMentionsFutureP(cadr(ty), smap, dmap, visited) != null ||
-                        xanTypeMentionsFutureP(nth(2L, ty), smap, dmap, visited) != null)
+                    return ((xanTypeListMentionsFutureP(cadr(ty), smap, dmap, visited)) != null ||
+                        (xanTypeMentionsFutureP(nth(2L, ty), smap, dmap, visited)) != null)
                 }
                 (smap != null && smap.containsKey(hd)) -> {
-                    return (xanTypeListMentionsFutureP(ty.second, smap, dmap, visited) != null ||
+                    return ((xanTypeListMentionsFutureP(ty.second, smap, dmap, visited)) != null ||
                         (!visited.containsKey(hd) &&
-                            xanFieldsMentionFutureP(smap[hd][1], smap, dmap, (visited + (hd to true))) != null))
+                            (xanFieldsMentionFutureP(smap[hd][1], smap, dmap, (visited + (hd to true)))) != null))
                 }
                 (dmap != null && dmap.containsKey(hd)) -> {
-                    return (xanTypeListMentionsFutureP(ty.second, smap, dmap, visited) != null ||
+                    return ((xanTypeListMentionsFutureP(ty.second, smap, dmap, visited)) != null ||
                         (!visited.containsKey(hd) &&
-                            xanVariantsMentionFutureP(dmap[hd][1], smap, dmap, (visited + (hd to true))) != null))
+                            (xanVariantsMentionFutureP(dmap[hd][1], smap, dmap, (visited + (hd to true)))) != null))
                 }
                 else -> {
                     return xanTypeListMentionsFutureP(ty.second, smap, dmap, visited)
@@ -341,8 +341,8 @@ fun xanTypeExprListP(xs: Any?, tmap: Any?, tparams: Any?, epSet: Any?, intarg: A
             return true
         }
         pairp(xs) -> {
-            return (xanTypeExprPIn(xs.first, tmap, tparams, epSet, intarg, allowNom, allowVal) != null &&
-                xanTypeExprListP(xs.second, tmap, tparams, epSet, intarg, allowNom, allowVal) != null)
+            return ((xanTypeExprPIn(xs.first, tmap, tparams, epSet, intarg, allowNom, allowVal)) != null &&
+                (xanTypeExprListP(xs.second, tmap, tparams, epSet, intarg, allowNom, allowVal)) != null)
         }
         else -> {
             return null
@@ -385,7 +385,7 @@ fun xanTypeExprPIn(expr: Any?, tmap: Any?, tparams: Any?, epSet: Any?, intarg: A
                 hd == "__xan_ref" -> {
                     return (allowNom != null &&
                         n >= 3L &&
-                        xanTypeExprPIn(args.first, tmap, tparams, epSet, intarg, allowNom, null) != null)
+                        (xanTypeExprPIn(args.first, tmap, tparams, epSet, intarg, allowNom, null)) != null)
                 }
                 (allowNom != null && hd == "__xan_nom") -> {
                     return (n == 1L &&
@@ -400,14 +400,14 @@ fun xanTypeExprPIn(expr: Any?, tmap: Any?, tparams: Any?, epSet: Any?, intarg: A
                             return null
                         }
                         s == "!vec" -> {
-                            return ((n == 1L || (n == 2L && xanT12TylenSlotP(cadr(args), tparams) != null)) &&
-                                xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null) != null)
+                            return ((n == 1L || (n == 2L && (xanT12TylenSlotP(cadr(args), tparams)) != null)) &&
+                                (xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null)) != null)
                         }
                         s == "!map" -> {
-                            return (n == 2L && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null) != null)
+                            return (n == 2L && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null)) != null)
                         }
                         xanPackedVecBaseP(bs) != null -> {
-                            return (n == 1L && xanT12TylenSlotP(args.first, tparams) != null)
+                            return (n == 1L && (xanT12TylenSlotP(args.first, tparams)) != null)
                         }
                         else -> {
                             return null
@@ -415,37 +415,37 @@ fun xanTypeExprPIn(expr: Any?, tmap: Any?, tparams: Any?, epSet: Any?, intarg: A
                     }
                 }
                 xanPackedVecBaseP(s) != null -> {
-                    return (n == 1L && xanT12TylenSlotP(args.first, tparams) != null)
+                    return (n == 1L && (xanT12TylenSlotP(args.first, tparams)) != null)
                 }
                 s == "vec" -> {
-                    return ((n == 1L || (n == 2L && xanT12TylenSlotP(cadr(args), tparams) != null)) &&
-                        xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null) != null)
+                    return ((n == 1L || (n == 2L && (xanT12TylenSlotP(cadr(args), tparams)) != null)) &&
+                        (xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null)) != null)
                 }
                 (s == "list" || s == "pvec" || s == "?" || s == "future" || s == "pid") -> {
-                    return (n == 1L && xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null) != null)
+                    return (n == 1L && (xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null)) != null)
                 }
                 s == "or" -> {
                     return (n >= 2L &&
-                        xanT12OrSymlitsOkP(args, intarg == null) != null &&
-                        xanOrTypeArgsP(
+                        (xanT12OrSymlitsOkP(args, intarg == null)) != null &&
+                        (xanOrTypeArgsP(
                             xanT12DropQuoted(args, null),
                             tmap,
                             tparams,
                             epSet,
                             allowNom,
                             xanT12AnyQuotedP(args)
-                        ) != null)
+                        )) != null)
                 }
                 (s == "map" || s == "pair") -> {
-                    return (n == 2L && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null) != null)
+                    return (n == 2L && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null)) != null)
                 }
                 s == "tuple" -> {
-                    return (n >= 1L && xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null) != null)
+                    return (n >= 1L && (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null)) != null)
                 }
                 s == "values" -> {
                     return (allowVal != null &&
                         n >= 1L &&
-                        xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null) != null)
+                        (xanTypeExprListP(args, tmap, tparams, epSet, true, allowNom, null)) != null)
                 }
                 s == "struct" -> {
                     return (n == 1L &&
@@ -458,21 +458,21 @@ fun xanTypeExprPIn(expr: Any?, tmap: Any?, tparams: Any?, epSet: Any?, intarg: A
                 s == "fn" -> {
                     return ((n == 2L || n == 3L) &&
                         xanProperListP(args.first) != null &&
-                        xanTypeExprListP(args.first, tmap, tparams, epSet, true, allowNom, null) != null &&
-                        xanTypeExprPIn(cadr(args), tmap, tparams, epSet, true, allowNom, true) != null &&
-                        (n == 2L || xanValidFnEffP(nth(2L, args), epSet) != null))
+                        (xanTypeExprListP(args.first, tmap, tparams, epSet, true, allowNom, null)) != null &&
+                        (xanTypeExprPIn(cadr(args), tmap, tparams, epSet, true, allowNom, true)) != null &&
+                        (n == 2L || (xanValidFnEffP(nth(2L, args), epSet)) != null))
                 }
                 (tmap != null && tmap.containsKey(hd) && xanTmapArity(tmap, hd) > 0L) -> {
                     return (n == xanTmapArity(tmap, hd) &&
-                        xanTypeArgsP(
+                        (xanTypeArgsP(
                             args,
                             xanTmapEpflags(tmap, hd),
                             tmap,
                             tparams,
                             epSet,
                             allowNom,
-                            (intarg == null && xanTmapDataP(tmap, hd) != null)
-                        ) != null)
+                            (intarg == null && (xanTmapDataP(tmap, hd)) != null)
+                        )) != null)
                 }
                 else -> {
                     return null
@@ -497,13 +497,13 @@ fun xanTypeArgsP(args: Any?, flags: Any?, tmap: Any?, tparams: Any?, epSet: Any?
             return null
         }
         (pairp(flags) && flags.first != null) -> {
-            return (xanValidFnEffP(args.first, epSet) != null &&
-                xanTypeArgsP(args.second, flags.second, tmap, tparams, epSet, allowNom, allowDataArg) != null)
+            return ((xanValidFnEffP(args.first, epSet)) != null &&
+                (xanTypeArgsP(args.second, flags.second, tmap, tparams, epSet, allowNom, allowDataArg)) != null)
         }
         else -> {
             return (((allowDataArg != null && xanT12ClosedSymsetTypeP(args.first) != null) ||
-                    xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null) != null) &&
-                xanTypeArgsP(
+                    (xanTypeExprPIn(args.first, tmap, tparams, epSet, true, allowNom, null)) != null) &&
+                (xanTypeArgsP(
                     args.second,
                     if (pairp(flags)) flags.second else null,
                     tmap,
@@ -511,7 +511,7 @@ fun xanTypeArgsP(args: Any?, flags: Any?, tmap: Any?, tparams: Any?, epSet: Any?
                     epSet,
                     allowNom,
                     allowDataArg
-                ) != null)
+                )) != null)
         }
     }
 }
@@ -564,7 +564,7 @@ fun xanFlattenUnionKinds(ks: Any?, hasNil: Any?, acc: Any?): Any? {
             (pairp(k) && k.first == "union") -> {
                 return xanFlattenUnionKinds(append(k.second, ks.second), hasNil, acc)
             }
-            xanTypeMemberP(k, acc) != null -> {
+            (xanTypeMemberP(k, acc)) != null -> {
                 return xanFlattenUnionKinds(ks.second, hasNil, acc)
             }
             else -> {
@@ -1302,7 +1302,7 @@ fun xanKindListCompatP(`as`: Any?, es: Any?): Any? {
         (`as` == null || es == null) -> {
             return null
         }
-        xanKindCompatP(`as`.first, es.first) != null -> {
+        (xanKindCompatP(`as`.first, es.first)) != null -> {
             return xanKindListCompatP(`as`.second, es.second)
         }
         else -> {
@@ -1317,7 +1317,7 @@ fun xanKindAllCompatP(actualMembers: Any?, expected: Any?): Any? {
         actualMembers == null -> {
             return true
         }
-        xanKindCompatP(actualMembers.first, expected) != null -> {
+        (xanKindCompatP(actualMembers.first, expected)) != null -> {
             return xanKindAllCompatP(actualMembers.second, expected)
         }
         else -> {
@@ -1332,7 +1332,7 @@ fun xanKindAnyCompatP(actual: Any?, expectedMembers: Any?): Any? {
         expectedMembers == null -> {
             return null
         }
-        xanKindCompatP(actual, expectedMembers.first) != null -> {
+        (xanKindCompatP(actual, expectedMembers.first)) != null -> {
             return true
         }
         else -> {
@@ -1366,14 +1366,15 @@ fun xanKindCompatP(actual: Any?, expected: Any?): Any? {
             return xanKindAllCompatP(actual.second, expected)
         }
         (xanOptKindP(actual) != null && xanUnionKindP(expected) != null) -> {
-            return (xanKindCompatP(actual.second, expected) != null && xanKindCompatP("null", expected) != null)
+            return ((xanKindCompatP(actual.second, expected)) != null &&
+                (xanKindCompatP("null", expected)) != null)
         }
         xanUnionKindP(expected) != null -> {
             return xanKindAnyCompatP(actual, expected.second)
         }
         (pairp(actual) && actual.first == "pid" && pairp(expected) && expected.first == "pid") -> {
-            return (xanKindCompatP(actual.second, expected.second) != null &&
-                xanKindCompatP(expected.second, actual.second) != null)
+            return ((xanKindCompatP(actual.second, expected.second)) != null &&
+                (xanKindCompatP(expected.second, actual.second)) != null)
         }
         (actual == "empty-list" && xanListKindP(expected) != null) -> {
             return true
@@ -1403,7 +1404,7 @@ fun xanKindCompatP(actual: Any?, expected: Any?): Any? {
         (pairp(actual) && actual.first == "fn" && pairp(expected) && expected.first == "fn-eff") -> {
             return actual.second == cddr(expected)
         }
-        xanT18ContainerWidenCompatP(actual, expected) != null -> {
+        (xanT18ContainerWidenCompatP(actual, expected)) != null -> {
             return true
         }
         else -> {
@@ -1492,7 +1493,7 @@ fun xanKindGuardListCompatP(`as`: Any?, es: Any?, allowBool: Any?): Any? {
         (`as` == null || es == null) -> {
             return null
         }
-        xanKindGuardCompatP(`as`.first, es.first, allowBool) != null -> {
+        (xanKindGuardCompatP(`as`.first, es.first, allowBool)) != null -> {
             return xanKindGuardListCompatP(`as`.second, es.second, allowBool)
         }
         else -> {
@@ -1506,7 +1507,7 @@ fun xanKindGuardListCompatP(`as`: Any?, es: Any?, allowBool: Any?): Any? {
 // and unvalidated tuples or non-bool values into (? T) fail closed to prevent V-01/V-02/V-05 laundering.
 fun xanKindGuardCompatP(actual: Any?, expected: Any?, allowBool: Any?): Any? {
     when {
-        xanKindCompatP(actual, expected) != null -> {
+        (xanKindCompatP(actual, expected)) != null -> {
             return true
         }
         (xanValuesKindP(actual) != null && xanValuesKindP(expected) != null) -> {
@@ -1531,16 +1532,16 @@ fun xanKindGuardCompatP(actual: Any?, expected: Any?, allowBool: Any?): Any? {
                     return (allowBool != null &&
                         xanBoolOrOptBoolP(expected) != null &&
                         (inner == "bool" || xanBoolOrOptBoolP(inner) != null) &&
-                        xanKindCompatP(inner, expected) != null)
+                        (xanKindCompatP(inner, expected)) != null)
                 }
                 xanUnionKindP(expected) != null -> {
                     return (allowBool != null &&
                         xanBoolOrOptBoolP(expected) != null &&
                         (inner == "bool" || xanBoolOrOptBoolP(inner) != null) &&
-                        xanKindCompatP(inner, expected) != null)
+                        (xanKindCompatP(inner, expected)) != null)
                 }
                 else -> {
-                    return ((allowBool != null || !(inner == "bool")) && xanKindCompatP(inner, expected) != null)
+                    return ((allowBool != null || !(inner == "bool")) && (xanKindCompatP(inner, expected)) != null)
                 }
             }
         }
@@ -1914,7 +1915,7 @@ fun xanNormOneAlias(an: Any?, tmap: Any?, amap: Any?, visiting: Any?, normMap: A
                         !(xanTypeSizeOkP(ntgt) != null) -> {
                             Pair(null, "Type alias expansion size limit exceeded for '" + an.toString() + "'")
                         }
-                        !(xanTypeExprExpandedP(ntgt, tmap, tpSet, tpSet, true) != null) -> {
+                        !((xanTypeExprExpandedP(ntgt, tmap, tpSet, tpSet, true)) != null) -> {
                             Pair(null, "Invalid expanded target type in type alias '" + an.toString() + "': " + ntgt.toString())
                         }
                         else -> {
@@ -1937,7 +1938,7 @@ fun xanCheckAliasTargets(anames: Any?, tmap: Any?, amap: Any?): Any? {
         val tps = arec[0]
         val target = arec[1]
         val tpSet = xanModBindSyms(tps, emptyMap())
-        if (!(xanTypeExprP(target, tmap, tpSet, tpSet, true) != null)) {
+        if (!((xanTypeExprP(target, tmap, tpSet, tpSet, true)) != null)) {
             return Pair(null, "Invalid target type in type alias '" + an.toString() + "': " + target.toString())
         } else {
             return xanCheckAliasTargets(anames.second, tmap, amap)
@@ -2056,12 +2057,12 @@ fun xanTylenIndexedP(ty: Any?, tpSet: Any?): Any? {
     return (pairp(ty) &&
         xanProperListP(ty) != null &&
         symbolp(ty.first) &&
-        run {
+        (run {
             val bs = xanUnbangTypeStr(ty.first)
             val n = xanProperListLen(ty.second)
-            ((bs == "vec" && n == 2L && xanT12TylenSlotP(nth(2L, ty), tpSet) != null) ||
-                (xanPackedVecBaseP(bs) != null && n == 1L && xanT12TylenSlotP(cadr(ty), tpSet) != null))
-        } != null)
+            ((bs == "vec" && n == 2L && (xanT12TylenSlotP(nth(2L, ty), tpSet)) != null) ||
+                (xanPackedVecBaseP(bs) != null && n == 1L && (xanT12TylenSlotP(cadr(ty), tpSet)) != null))
+        }) != null)
 }
 
 // Walk every cons cell of a type expression looking for a length index the verifier would not discharge.
@@ -2078,7 +2079,7 @@ fun xanTylenFreeLoop(stk: Any?, tpSet: Any?): Any? {
             (e.first == "__xan_ref" && pairp(e.second)) -> {
                 return xanTylenFreeLoop(Pair(cadr(e), rem), tpSet)
             }
-            xanTylenIndexedP(e, tpSet) != null -> {
+            (xanTylenIndexedP(e, tpSet)) != null -> {
                 return null
             }
             else -> {
@@ -2094,7 +2095,7 @@ fun xanTylenFreeLoop(stk: Any?, tpSet: Any?): Any? {
 // A SYMBOLIC index on a float lane is a well-formed annotation that simply contributes nothing (Wave-T12 #5),
 // so only a LITERAL index on an unmodelled lane keeps today's hard rejection and its exact message.
 fun xanTylenUnmodelledP(ty: Any?, tpSet: Any?): Any? {
-    return (xanTylenIndexedP(ty, tpSet) != null &&
+    return ((xanTylenIndexedP(ty, tpSet)) != null &&
         xanT12TylenLiteralIndexP(ty) != null &&
         xanTylenLenOp(xanUnbangTypeStr(ty.first)) == null)
 }
@@ -2114,7 +2115,7 @@ fun xanTylenUnmodelledLoop(stk: Any?, tpSet: Any?): Any? {
             (e.first == "__xan_ref" && pairp(e.second)) -> {
                 return xanTylenUnmodelledLoop(Pair(cadr(e), rem), tpSet)
             }
-            xanTylenUnmodelledP(e, tpSet) != null -> {
+            (xanTylenUnmodelledP(e, tpSet)) != null -> {
                 return true
             }
             else -> {
@@ -2136,8 +2137,8 @@ fun xanTylenModelledOkP(ty: Any?, tpSet: Any?): Any? {
 // effectful bodies raise no VCs and pure code cannot call them, so nothing assumes it.
 fun xanTylenPosOkP(ty: Any?, allowTop: Any?, tpSet: Any?): Any? {
     if (allowTop != null &&
-        xanTylenIndexedP(ty, tpSet) != null &&
-        !(xanTylenUnmodelledP(ty, tpSet) != null)) {
+        (xanTylenIndexedP(ty, tpSet)) != null &&
+        !((xanTylenUnmodelledP(ty, tpSet)) != null)) {
         return xanTylenFreeLoop(listOf(ty.second), tpSet)
     } else {
         return xanTylenFreeLoop(listOf(ty), tpSet)
@@ -2147,10 +2148,10 @@ fun xanTylenPosOkP(ty: Any?, allowTop: Any?, tpSet: Any?): Any? {
 // Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
 private fun xanCheckTylenExp(exp: Any?, ctx: Any?, allowLen: Any?, tpSet: Any?): Any? {
     when {
-        !(xanTylenModelledOkP(exp, tpSet) != null) -> {
+        !((xanTylenModelledOkP(exp, tpSet)) != null) -> {
             return Pair(null, "Unmodelled float-lane length index in " + ctx + ": " + exp.toString())
         }
-        !(xanTylenPosOkP(exp, allowLen, tpSet) != null) -> {
+        !((xanTylenPosOkP(exp, allowLen, tpSet)) != null) -> {
             return Pair(null, "Unchecked vector length index in " + ctx + ": " + exp.toString())
         }
         else -> {
@@ -2162,13 +2163,13 @@ private fun xanCheckTylenExp(exp: Any?, ctx: Any?, allowLen: Any?, tpSet: Any?):
 // Validate a raw value-position type expression (forbidding top-level (values ...)), expand aliases, and re-validate,
 // admitting a top-level length index only where the caller discharges it.
 fun xanResolveTypeExprIn(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, epSet: Any?, ctx: Any?, allowLen: Any?): Any? {
-    if (!(xanTypeExprP(ty, tmap, tpSet, epSet, null) != null)) {
+    if (!((xanTypeExprP(ty, tmap, tpSet, epSet, null)) != null)) {
         val diag = xanT21cDiagnoseBadVecLen(ty, tpSet)
         return Pair(null, if (diag != null) diag else "Invalid type in " + ctx + ": " + ty.toString())
     } else {
         return xanLetOk(
             (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
-            if (!(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, null) != null)) Pair(null, "Invalid expanded type in " + ctx + ": " + exp.toString()) else xanCheckTylenExp(exp, ctx, allowLen, tpSet)
+            if (!((xanTypeExprExpandedP(exp, tmap, tpSet, epSet, null)) != null)) Pair(null, "Invalid expanded type in " + ctx + ": " + exp.toString()) else xanCheckTylenExp(exp, ctx, allowLen, tpSet)
         )
     }
 }
@@ -2186,13 +2187,13 @@ fun xanResolveParamTypeExpr(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, e
 // Validate a raw return-position type expression (permitting top-level (values ...)), expand aliases, and re-validate,
 // admitting a top-level length index only where the caller discharges it.
 fun xanResolveRetTypeExprIn(ty: Any?, tmap: Any?, normAmap: Any?, tpSet: Any?, epSet: Any?, ctx: Any?, allowLen: Any?): Any? {
-    if (!(xanTypeExprP(ty, tmap, tpSet, epSet, true) != null)) {
+    if (!((xanTypeExprP(ty, tmap, tpSet, epSet, true)) != null)) {
         val diag = xanT21cDiagnoseBadVecLen(ty, tpSet)
         return Pair(null, if (diag != null) diag else "Invalid return type in " + ctx + ": " + ty.toString())
     } else {
         return xanLetOk(
             (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
-            if (!(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true) != null)) Pair(null, "Invalid expanded return type in " + ctx + ": " + exp.toString()) else xanCheckTylenExp(exp, ctx, allowLen, tpSet)
+            if (!((xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)) != null)) Pair(null, "Invalid expanded return type in " + ctx + ": " + exp.toString()) else xanCheckTylenExp(exp, ctx, allowLen, tpSet)
         )
     }
 }
@@ -2856,7 +2857,7 @@ fun xanCcRetSplitP(rawret: Any?, tmap: Any?, tpSet: Any?, epSet: Any?): Any? {
                     if (!(ment != null) &&
                         symbolp(p0.first) &&
                         stringDowncase(p0.first.toString()) == "or" &&
-                        xanTypeExprP(p0, tmap, tpSet, epSet, null) != null) {
+                        (xanTypeExprP(p0, tmap, tpSet, epSet, null)) != null) {
                         return null
                     } else {
                         return (ment != null || xanCcRetPredHeadP(p0) != null)
@@ -2883,7 +2884,7 @@ fun xanTylenFact(ty: Any?, subj: Any?): Any? {
         val bs = xanUnbangTypeStr(hd)
         val n = xanProperListLen(ty.second)
         when {
-            (bs == "vec" && n == 2L && xanTylenLitP(nth(2L, ty)) != null) -> {
+            (bs == "vec" && n == 2L && (xanTylenLitP(nth(2L, ty))) != null) -> {
                 return listOf("=", listOf("vec-len", subj), nth(2L, ty))
             }
             (xanPackedVecBaseP(bs) != null && n == 1L && xanTylenLitP(cadr(ty)) != null) -> {
@@ -2973,11 +2974,11 @@ fun xanParseDefun(f: Any?, tmap: Any?, normAmap: Any?): Any? {
                                 val rest0 = cddr(f.second)
                                 val hasRet = (pairp(rest0) && xanArrowSymP(rest0.first) != null && pairp(rest0.second))
                                 val retSpec = if (hasRet != null) cadr(rest0) else null
-                                val retIsRef = (hasRet != null && xanCcRetSplitP(retSpec, tmap, tpSet, epSet) != null)
+                                val retIsRef = (hasRet != null && (xanCcRetSplitP(retSpec, tmap, tpSet, epSet)) != null)
                                 val rawRetTy = if (hasRet != null) if (retIsRef != null) retSpec.first else retSpec else null
                                 val iens = if (retIsRef != null) listOf(cadr(retSpec)) else null
                                 xanLetOk(
-                                    (_amb(if (retIsRef != null && xanTypeExprP(retSpec, tmap, tpSet, epSet, true) != null) Pair(null, "Ambiguous return spec in " + nm.toString() + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)") else Pair(true, null)))(
+                                    (_amb(if (retIsRef != null && (xanTypeExprP(retSpec, tmap, tpSet, epSet, true)) != null) Pair(null, "Ambiguous return spec in " + nm.toString() + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)") else Pair(true, null)))(
                                         retTy(
                                             run {
                                                 if (hasRet != null) {
@@ -3561,7 +3562,7 @@ fun xanPatTopCtorCovered(pat: Any?, vmap: Any?): Any? {
             return pat
         }
         (pairp(pat) && xanProperListP(pat) != null && symbolp(pat.first) && vmap.containsKey(pat.first)) -> {
-            if (xanAllIrrefPatsP(pat.second, vmap) != null) {
+            if ((xanAllIrrefPatsP(pat.second, vmap)) != null) {
                 return pat.first
             } else {
                 return null
@@ -3578,7 +3579,7 @@ fun xanAllIrrefPatsP(ps: Any?, vmap: Any?): Any? {
     if (ps == null) {
         return true
     } else {
-        return (xanPatIrrefutableP(ps.first, vmap) != null && xanAllIrrefPatsP(ps.second, vmap) != null)
+        return ((xanPatIrrefutableP(ps.first, vmap)) != null && (xanAllIrrefPatsP(ps.second, vmap)) != null)
     }
 }
 
@@ -3776,7 +3777,7 @@ fun xanPatListExhaustiveP(pats: Any?, dmap: Any?, vmap: Any?, depth: Any?): Any?
         (depth > 12L || pats == null) -> {
             return null
         }
-        xanAnyIrrefInPatsP(pats, vmap, depth == 0L) != null -> {
+        (xanAnyIrrefInPatsP(pats, vmap, depth == 0L)) != null -> {
             return true
         }
         else -> {
@@ -3796,7 +3797,7 @@ fun xanAnyIrrefInPatsP(pats: Any?, vmap: Any?, allowTWild: Any?): Any? {
         return null
     } else {
         val p = pats.first
-        if (xanPatIrrefutableP(p, vmap) != null || (allowTWild != null && p == true)) {
+        if ((xanPatIrrefutableP(p, vmap)) != null || (allowTWild != null && p == true)) {
             return true
         } else {
             return xanAnyIrrefInPatsP(pats.second, vmap, allowTWild)
@@ -3853,7 +3854,7 @@ fun xanSpecRowsCtor(vn: Any?, nf: Any?, rows: Any?, vmap: Any?, acc: Any?): Any?
             (pairp(p0) && p0.first == vn && xanProperListLen(p0.second) == nf) -> {
                 return xanSpecRowsCtor(vn, nf, rows.second, vmap, Pair(xanAppendFast(p0.second, rest), acc))
             }
-            xanPatIrrefutableP(p0, vmap) != null -> {
+            (xanPatIrrefutableP(p0, vmap)) != null -> {
                 return xanSpecRowsCtor(
                     vn,
                     nf,
@@ -3875,7 +3876,7 @@ fun xanFilterIrrefCol0(rows: Any?, vmap: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val row = rows.first
-        if (xanPatIrrefutableP(row.first, vmap) != null) {
+        if ((xanPatIrrefutableP(row.first, vmap)) != null) {
             return xanFilterIrrefCol0(rows.second, vmap, Pair(row.second, acc))
         } else {
             return xanFilterIrrefCol0(rows.second, vmap, acc)
@@ -3892,7 +3893,7 @@ fun xanAllVariantsRowsCovP(vlist: Any?, rows: Any?, dmap: Any?, vmap: Any?, dept
         val vn = v.first
         val nf = xanProperListLen(v.second)
         val srows = xanSpecRowsCtor(vn, nf, rows, vmap, null)
-        if (xanSubpatRowsExhaustiveP(srows, dmap, vmap, depth + 1L) != null) {
+        if ((xanSubpatRowsExhaustiveP(srows, dmap, vmap, depth + 1L)) != null) {
             return xanAllVariantsRowsCovP(vlist.second, rows, dmap, vmap, depth)
         } else {
             return null
@@ -3912,7 +3913,7 @@ fun xanSubpatRowsExhaustiveP(rows: Any?, dmap: Any?, vmap: Any?, depth: Any?): A
         rows.first.second == null -> {
             return xanPatListExhaustiveP(xanMapCar(rows, null), dmap, vmap, depth + 1L)
         }
-        xanAnyAllIrrefRowP(rows, vmap) != null -> {
+        (xanAnyAllIrrefRowP(rows, vmap)) != null -> {
             return true
         }
         else -> {
@@ -3942,7 +3943,7 @@ fun xanAnyAllIrrefRowP(rows: Any?, vmap: Any?): Any? {
         rows == null -> {
             return null
         }
-        xanAllIrrefPatsP(rows.first, vmap) != null -> {
+        (xanAllIrrefPatsP(rows.first, vmap)) != null -> {
             return true
         }
         else -> {
@@ -3960,7 +3961,7 @@ fun xanAllVariantsNestedCovP(vlist: Any?, pats: Any?, dmap: Any?, vmap: Any?, de
         val vn = v.first
         val nf = xanProperListLen(v.second)
         val rows = xanCollectCtorSubpats(vn, nf, pats, null)
-        if (xanSubpatRowsExhaustiveP(rows, dmap, vmap, depth) != null) {
+        if ((xanSubpatRowsExhaustiveP(rows, dmap, vmap, depth)) != null) {
             return xanAllVariantsNestedCovP(vlist.second, pats, dmap, vmap, depth)
         } else {
             return null
@@ -3982,8 +3983,8 @@ fun xanCheckMatchExhaustLoop(allItems: Any?, items: Any?, hasAdt: Any?, covWild:
         val adtCov = (adtTy != null &&
             !(mixedAdt != null) &&
             dmap.containsKey(adtTy) &&
-            (xanAllVariantsCovP(dmap[adtTy][1], ungAdts) != null ||
-                xanPatListExhaustiveP(xanUnguardedPats(allItems, null), dmap, vmap, 0L) != null))
+            ((xanAllVariantsCovP(dmap[adtTy][1], ungAdts)) != null ||
+                (xanPatListExhaustiveP(xanUnguardedPats(allItems, null), dmap, vmap, 0L)) != null))
         val boolCov = (onlyBool != null && ungBt != null && ungBf != null)
         when {
             (sawGuard != null && !(covWild != null) && !(adtCov != null) && !(boolCov != null)) -> {
@@ -4019,7 +4020,7 @@ fun xanCheckMatchExhaustLoop(allItems: Any?, items: Any?, hasAdt: Any?, covWild:
             val adtDone = (nadt != null &&
                 !(nmixed != null) &&
                 dmap.containsKey(nadt) &&
-                xanAllVariantsCovP(dmap[nadt][1], ungAdts) != null)
+                (xanAllVariantsCovP(dmap[nadt][1], ungAdts)) != null)
             val nowPrev = (prevCov != null ||
                 covWild != null ||
                 adtDone != null ||
@@ -4822,7 +4823,7 @@ fun xanCgClose(active: Any?, root: Any?, seen: Any?): Any? {
 // Skip Gabow DFS when a function's outgoing edges all point to leaf functions with no outgoing edges.
 fun xanCgNonterminalEdgeP(edges: Any?, cg: Any?): Any? {
     return (edges != null &&
-        (cg.containsKey(edges.first) || xanCgNonterminalEdgeP(edges.second, cg) != null))
+        (cg.containsKey(edges.first) || (xanCgNonterminalEdgeP(edges.second, cg)) != null))
 }
 
 // A positive preorder is live only within this scan. Finished vertices
@@ -4845,7 +4846,7 @@ fun xanCgScan(stack: Any?, cg: Any?, seen: Any?, active: Any?, candidates: Any?,
                     return xanCgScan(
                         stack.second,
                         cg,
-                        (seen + (fn to if (member(fn, cg[fn]) != null) "self" else "acyclic")),
+                        (seen + (fn to if ((member(fn, cg[fn])) != null) "self" else "acyclic")),
                         active.second,
                         candidates.second,
                         preorder
@@ -4892,7 +4893,7 @@ fun xanCgScan(stack: Any?, cg: Any?, seen: Any?, active: Any?, candidates: Any?,
 
 // Launch Gabow's path-based SCC scan from one unvisited call-graph root function.
 fun xanCgScanRoot(fn: Any?, outgoing: Any?, cg: Any?, seen: Any?): Any? {
-    if (!(xanCgNonterminalEdgeP(outgoing, cg) != null)) {
+    if (!((xanCgNonterminalEdgeP(outgoing, cg)) != null)) {
         return seen
     } else {
         val entry = Pair(fn, 1L)

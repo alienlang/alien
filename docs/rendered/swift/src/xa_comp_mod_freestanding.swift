@@ -204,7 +204,7 @@ private func xaFsParseCli(_ av: Any?, _ opts: Any?) -> Any? {
             return xaFsParseCli(rest, opts.merging(["o2": true]) { _, new in new })
         } else if a == "--caps" {
             if (rest == nil || !(rest.0 == "none")) {
-                fatalError("freestanding: only --caps none is permitted, got: " + (rest == nil ? "<missing>" : rest.0))
+                fatalError("freestanding: only --caps none is permitted, got: " + ((rest == nil ? "<missing>" : rest.0)))
             } else {
                 return xaFsParseCli(rest.1, opts.merging(["caps": "none"]) { _, new in new })
             }
@@ -252,7 +252,7 @@ private func xaFsValidateSection(_ sec: Any?) -> Any? {
         Int64(sec.count) < 2 ||
         Int64(sec.count) > 64 ||
         !(charCodeAt(sec, 0) == 46) ||
-        !(xaFsCharsOkLoop(sec, 0, Int64(sec.count), "sec") != nil)) {
+        !((xaFsCharsOkLoop(sec, 0, Int64(sec.count), "sec")) != nil)) {
         fatalError("freestanding: invalid --section name: " + String(sec))
     } else if (sec == ".data" ||
         sec == ".bss" ||
@@ -260,7 +260,7 @@ private func xaFsValidateSection(_ sec: Any?) -> Any? {
         sec == ".strtab" ||
         sec == ".shstrtab" ||
         sec == ".note.GNU-stack" ||
-        xaFsPfxP(sec, ".rela") != nil) {
+        (xaFsPfxP(sec, ".rela")) != nil) {
         fatalError("freestanding: --section collides with reserved ELF section: " + sec)
     } else {
         return sec
@@ -271,15 +271,15 @@ private func xaFsValidateSection(_ sec: Any?) -> Any? {
 private func xaFsValidateSymPfx(_ pfx: Any?) -> Any? {
     if (pfx == nil || Int64(pfx.count) == 0) {
         return ""
-    } else if (!(xaFsAlphaP(charCodeAt(pfx, 0)) != nil) ||
-        !(xaFsCharsOkLoop(pfx, 0, Int64(pfx.count), "cident") != nil)) {
+    } else if (!((xaFsAlphaP(charCodeAt(pfx, 0))) != nil) ||
+        !((xaFsCharsOkLoop(pfx, 0, Int64(pfx.count), "cident")) != nil)) {
         fatalError("freestanding: invalid --sym-prefix: " + pfx)
-    } else if (xaFsPfxP(pfx, "_") != nil ||
-        xaFsPfxP(pfx, "rt_") != nil ||
-        xaFsPfxP(pfx, "xa_") != nil ||
-        xaFsPfxP(pfx, "m4b_") != nil ||
-        xaFsPfxP(pfx, "acr_") != nil ||
-        xaFsPfxP(pfx, "alien_") != nil) {
+    } else if ((xaFsPfxP(pfx, "_")) != nil ||
+        (xaFsPfxP(pfx, "rt_")) != nil ||
+        (xaFsPfxP(pfx, "xa_")) != nil ||
+        (xaFsPfxP(pfx, "m4b_")) != nil ||
+        (xaFsPfxP(pfx, "acr_")) != nil ||
+        (xaFsPfxP(pfx, "alien_")) != nil) {
         fatalError("freestanding: --sym-prefix uses reserved prefix: " + pfx)
     } else {
         return pfx
@@ -297,22 +297,22 @@ private func xaFsValidateTrapMode(_ raw: Any?, _ hasObj: Any?, _ hasElf: Any?, _
         } else {
             return ("extern", "rt_prim_oob")
         }
-    } else if xaFsPfxP(tm, "sym:") != nil {
+    } else if (xaFsPfxP(tm, "sym:")) != nil {
         let nm = sub(tm, 4, Int64(tm.count))
         if (!(hasObj != nil) || hasElf != nil || hasBin != nil) {
             fatalError("freestanding: --trap-mode sym:NAME is valid only with --out-obj (not --out-elf or --out-bin)")
         } else if (Int64(nm.count) == 0 ||
-            !(xaFsAlphaP(charCodeAt(nm, 0)) != nil || charCodeAt(nm, 0) == 95) ||
-            !(xaFsCharsOkLoop(nm, 0, Int64(nm.count), "cident") != nil)) {
+            !((xaFsAlphaP(charCodeAt(nm, 0))) != nil || charCodeAt(nm, 0) == 95) ||
+            !((xaFsCharsOkLoop(nm, 0, Int64(nm.count), "cident")) != nil)) {
             fatalError("freestanding: invalid --trap-mode symbol name: " + nm)
-        } else if (xaFsPfxP(nm, "_") != nil ||
-            (xaFsPfxP(nm, "rt_") != nil && !(nm == "rt_prim_oob")) ||
-            xaFsPfxP(nm, "xa_") != nil ||
-            xaFsPfxP(nm, "xfn_") != nil ||
-            xaFsPfxP(nm, "xfn:") != nil ||
-            xaFsPfxP(nm, "m4b_") != nil ||
-            xaFsPfxP(nm, "acr_") != nil ||
-            xaFsPfxP(nm, "alien_") != nil) {
+        } else if ((xaFsPfxP(nm, "_")) != nil ||
+            ((xaFsPfxP(nm, "rt_")) != nil && !(nm == "rt_prim_oob")) ||
+            (xaFsPfxP(nm, "xa_")) != nil ||
+            (xaFsPfxP(nm, "xfn_")) != nil ||
+            (xaFsPfxP(nm, "xfn:")) != nil ||
+            (xaFsPfxP(nm, "m4b_")) != nil ||
+            (xaFsPfxP(nm, "acr_")) != nil ||
+            (xaFsPfxP(nm, "alien_")) != nil) {
             fatalError("freestanding: --trap-mode symbol uses reserved prefix: " + nm)
         } else {
             return ("sym", nm)
@@ -379,7 +379,7 @@ private func xaFsResolveLink(_ p: Any?, _ fuel: Any?) -> Any? {
                     return tgt
                 } else {
                     let sl = xaFsLastSlash(p, 0, -1)
-                    return (sl <= 0 ? "/" : sub(p, 0, sl)) + "/" + tgt
+                    return ((sl <= 0 ? "/" : sub(p, 0, sl))) + "/" + tgt
                 }
             }())
             let norm = xaFsNormSegs(xaFsSplitByte(abs, 47, true), nil)
@@ -505,7 +505,7 @@ private func xaFsExtractQdefsLoop(_ stk: Any?, _ dm: Any?, _ dups: Any?, _ cnt: 
                 body.0 == "quote" &&
                 pairp(body.1) &&
                 body.1.1 == nil &&
-                xaAirProperListP(nth(1, body)) != nil) {
+                (xaAirProperListP(nth(1, body))) != nil) {
                 let qs = nth(1, body)
                 let ncnt = cnt + xaListLen(qs)
                 if ncnt > 4096 {
@@ -634,7 +634,7 @@ private func xaFsScanSrcMeta(_ forms: Any?, _ symPfx: Any?, _ allowFpSimd: Any?,
 
 /// True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
 private func xaFsElfSymOkP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) > 0 && xaFsCharsOkLoop(s, 0, Int64(s.count), "sym") != nil)
+    return (stringp(s) && Int64(s.count) > 0 && (xaFsCharsOkLoop(s, 0, Int64(s.count), "sym")) != nil)
 }
 
 /// Unconditionally validate ELF symbol representability and pairwise uniqueness before label assignment.
@@ -772,7 +772,7 @@ private func xaFsAuditBlkInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fnNm: Any?
         let op = String(xaAirInstOp(ins))
         let attrs = xaAirInstAttrs(ins)
         let _ty = xaFsCheckAirTys(xaAirInstDsts(ins), fnNm, op)
-        let _sp = (xaAirVHasAttrP(attrs, "safepoint") != nil ? fatalError("freestanding AIR-L audit: safepoint instruction forbidden in " + fnNm) : true)
+        let _sp = ((xaAirVHasAttrP(attrs, "safepoint")) != nil ? fatalError("freestanding AIR-L audit: safepoint instruction forbidden in " + fnNm) : true)
         if xaFsAirOpBaseP(op) != nil {
             return xaFsAuditBlkInsts(insts, i + 1, n, fnNm, isa, isrP, leafSet, allowPrivP, allowFpSimd, hasPriv)
         } else if op == "l.popcnt" {
@@ -843,8 +843,8 @@ private func xaFsAuditLmodFns(_ funcs: Any?, _ isa: Any?, _ leafSet: Any?, _ all
         let fattrs = xaAirFnAttrs(fn)
         let isrP = xaAirVHasAttrP(fattrs, "isr")
         let _a = ({
-            if (xaAirVHasAttrP(fattrs, "noguard") != nil &&
-                xaAirVHasAttrP(fattrs, "no-tc") != nil &&
+            if ((xaAirVHasAttrP(fattrs, "noguard")) != nil &&
+                (xaAirVHasAttrP(fattrs, "no-tc")) != nil &&
                 xaAirFnCaps(fn) == 0) {
                 return true
             } else {
@@ -1215,7 +1215,7 @@ private func xaFsAuditX64FnLoop(_ xs: Any?, _ fnNm: Any?, _ locM: Any?, _ callM:
                 }
             }
         }())
-        let _isrw = ((isrP != nil && inBody != nil && xaFsX64ClobbersSlotP(ins, soffM) != nil) ? fatalError("freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " + fnNm) : true)
+        let _isrw = ((isrP != nil && inBody != nil && (xaFsX64ClobbersSlotP(ins, soffM)) != nil) ? fatalError("freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " + fnNm) : true)
         let clob1 = clob | xaFsX64DefMask(ins)
         return xaFsAuditX64FnLoop(
             r1,
@@ -1249,7 +1249,7 @@ private func xaFsAuditX64IsrRets(_ xs: Any?, _ fnNm: Any?, _ clob: Any?, _ saved
         let ins = xs.0
         if ins.0 == 21 {
             let rm = xaFsX64IsrEpiRestores(revPrev, nil, nil, [:])
-            if (rm != nil && xaFsX64IsrMaskOk(clob, 0, savedM, rm) != nil) {
+            if (rm != nil && (xaFsX64IsrMaskOk(clob, 0, savedM, rm)) != nil) {
                 return xaFsAuditX64IsrRets(xs.1, fnNm, clob, savedM, (ins, revPrev))
             } else {
                 fatalError("freestanding MIR audit: x86-64 ISR leaf fails to restore clobbered GPRs before ret in " + fnNm)
@@ -1354,9 +1354,9 @@ private func xaFsA64PrivOkP(_ ins: Any?) -> Any? {
     let op = ins.0
     switch op {
     case "mrs-sysreg":
-        return (xaListLen(ins) == 3 && xaFsA64SysregReadOkP(nth(2, ins)) != nil)
+        return (xaListLen(ins) == 3 && (xaFsA64SysregReadOkP(nth(2, ins))) != nil)
     case "msr-sysreg":
-        return (xaListLen(ins) == 3 && xaFsA64SysregWriteOkP(nth(2, ins)) != nil)
+        return (xaListLen(ins) == 3 && (xaFsA64SysregWriteOkP(nth(2, ins))) != nil)
     case "hvc", "smc":
         return (xaListLen(ins) == 2 && nth(1, ins) == 0)
     case "wfi", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "dsb-ish", "dsb-ishst", "isb":
@@ -1538,7 +1538,7 @@ private func xaFsAuditA64IsrRets(_ xs: Any?, _ fnNm: Any?, _ clob: Any?, _ saved
         let ins = xs.0
         if ins.0 == "ret" {
             let rm = xaFsA64IsrEpiRestores(revPrev, nil, nil, [:])
-            if (rm != nil && xaFsA64IsrMaskOk(clob, 0, savedM, rm) != nil) {
+            if (rm != nil && (xaFsA64IsrMaskOk(clob, 0, savedM, rm)) != nil) {
                 return xaFsAuditA64IsrRets(xs.1, fnNm, clob, savedM, (ins, revPrev))
             } else {
                 fatalError("freestanding MIR audit: AArch64 ISR leaf fails to restore clobbered GPRs before ret in " + fnNm)
@@ -1652,8 +1652,8 @@ private func xaFsAuditA64FnLoop(_ xs: Any?, _ fnNm: Any?, _ locM: Any?, _ callM:
             }
         }())
         let gops = xaFsA64GprOps(ins)
-        let _x28 = (xaFsIntInP(gops, 28) != nil ? fatalError("freestanding MIR audit: TC register x28 forbidden in " + fnNm) : true)
-        let _x18 = ((isrP != nil && xaFsIntInP(gops, 18) != nil) ? fatalError("freestanding MIR audit: x18 forbidden in (attrs isr) leaf " + fnNm) : true)
+        let _x28 = ((xaFsIntInP(gops, 28)) != nil ? fatalError("freestanding MIR audit: TC register x28 forbidden in " + fnNm) : true)
+        let _x18 = ((isrP != nil && (xaFsIntInP(gops, 18)) != nil) ? fatalError("freestanding MIR audit: x18 forbidden in (attrs isr) leaf " + fnNm) : true)
         let framed1 = (framed != nil || ins == ["mov-rr", 29, 31])
         let depth1 = ({
             if ins == ["mov-rr", 29, 31] {
@@ -1675,7 +1675,7 @@ private func xaFsAuditA64FnLoop(_ xs: Any?, _ fnNm: Any?, _ locM: Any?, _ callM:
         }())
         let md1 = (depth1 > maxDepth ? depth1 : maxDepth)
         let _rz = xaFsA64CheckRz(ins, framed1, md1, fnNm)
-        let _isrw = ((isrP != nil && inBody != nil && xaFsA64ClobbersSlotP(ins, soffM) != nil) ? fatalError("freestanding MIR audit: AArch64 ISR body overwrites saved GPR slot in " + fnNm) : true)
+        let _isrw = ((isrP != nil && inBody != nil && (xaFsA64ClobbersSlotP(ins, soffM)) != nil) ? fatalError("freestanding MIR audit: AArch64 ISR body overwrites saved GPR slot in " + fnNm) : true)
         let _tgt = ({
             switch op {
             case "b", "b-far":
@@ -1881,7 +1881,7 @@ private func xaFsX64PeepMul10(_ xs: Any?, _ acc: Any?) -> Any? {
                 !(nth(2, i0) == 4) &&
                 ({
                     let dp = nth(3, i0)
-                    return (xaAirOptKbImm32P(xaIdxDisp(i1) + dp) != nil && xaAirOptKbImm32P(xaIdxDisp(i2) + dp) != nil)
+                    return ((xaAirOptKbImm32P(xaIdxDisp(i1) + dp)) != nil && (xaAirOptKbImm32P(xaIdxDisp(i2) + dp)) != nil)
                 }()) != nil)
         }()) != nil) {
         let i0 = xs.0
@@ -2192,7 +2192,7 @@ private func xaFsX64TrampBody(_ xs: Any?, _ lbl: Any?, _ entry: Any?, _ n: Any?,
         let op = ins.0
         if (n > 0 &&
             (op == 7 || op == 8) &&
-            xaFsX64LocLblP(nth(1, ins), entry) != nil &&
+            (xaFsX64LocLblP(nth(1, ins), entry)) != nil &&
             !(nth(1, ins) == lbl)) {
             return (reverse(acc), nth(1, ins))
         } else if xaFsX64TrampOpP(op) != nil {
@@ -2210,7 +2210,7 @@ private func xaFsX64FindTramps(_ xs: Any?, _ entry: Any?, _ tm: Any?) -> Any? {
     } else {
         let ins = xs.0
         let r1 = xs.1
-        if (ins.0 == 0 && xaFsX64LocLblP(nth(1, ins), entry) != nil) {
+        if (ins.0 == 0 && (xaFsX64LocLblP(nth(1, ins), entry)) != nil) {
             let tb = xaFsX64TrampBody(r1, nth(1, ins), entry, 0, nil)
             return xaFsX64FindTramps(r1, entry, (tb == nil ? tm : tm.merging([nth(1, ins): tb]) { _, new in new }))
         } else {
@@ -2246,7 +2246,7 @@ private func xaFsX64FindLatches(_ xs: Any?, _ entry: Any?, _ lm: Any?) -> Any? {
         let ins = xs.0
         let r1 = xs.1
         if (ins.0 == 0 &&
-            xaFsX64LocLblP(nth(1, ins), entry) != nil &&
+            (xaFsX64LocLblP(nth(1, ins), entry)) != nil &&
             pairp(r1) &&
             pairp(r1.1) &&
             pairp(r1.1.1)) {
@@ -2257,10 +2257,10 @@ private func xaFsX64FindLatches(_ xs: Any?, _ entry: Any?, _ lm: Any?) -> Any? {
             let eins = r1.1.1.0
             if ((cop == 10 || cop == 22 || cop == 28) &&
                 (jop == 5 || jop == 6) &&
-                xaBeX64InvertibleCcP(nth(1, jins)) != nil &&
-                xaFsX64LocLblP(nth(2, jins), entry) != nil &&
+                (xaBeX64InvertibleCcP(nth(1, jins))) != nil &&
+                (xaFsX64LocLblP(nth(2, jins), entry)) != nil &&
                 eins.0 == 0 &&
-                xaFsX64LocLblP(nth(1, eins), entry) != nil) {
+                (xaFsX64LocLblP(nth(1, eins), entry)) != nil) {
                 return xaFsX64FindLatches(
                     r1,
                     entry,
@@ -2283,7 +2283,7 @@ private func xaFsX64NextLbl(_ xs: Any?, _ entry: Any?) -> Any? {
         let op = xs.0.0
         if (op == 50 || op == 51 || op == 191) {
             return xaFsX64NextLbl(xs.1, entry)
-        } else if (op == 0 && xaFsX64LocLblP(nth(1, xs.0), entry) != nil) {
+        } else if (op == 0 && (xaFsX64LocLblP(nth(1, xs.0), entry)) != nil) {
             return nth(1, xs.0)
         } else {
             return nil
@@ -2456,7 +2456,7 @@ private func xaFsIrUsesOobP(_ xs: Any?, _ isX64: Any?) -> Any? {
 private func xaFsAnyOobP(_ prepped: Any?, _ isX64: Any?) -> Any? {
     if prepped == nil {
         return nil
-    } else if xaFsIrUsesOobP(prepped.0.1, isX64) != nil {
+    } else if (xaFsIrUsesOobP(prepped.0.1, isX64)) != nil {
         return true
     } else {
         return xaFsAnyOobP(prepped.1, isX64)
@@ -3390,8 +3390,8 @@ private func xaFsUpcase(_ s: Any?) -> Any? {
 private func xaFsCheckCIdent(_ s: Any?, _ ctx: Any?) -> Any? {
     if (!stringp(s) ||
         Int64(s.count) == 0 ||
-        !(xaFsAlphaP(charCodeAt(s, 0)) != nil) ||
-        !(xaFsCharsOkLoop(s, 0, Int64(s.count), "cident") != nil)) {
+        !((xaFsAlphaP(charCodeAt(s, 0))) != nil) ||
+        !((xaFsCharsOkLoop(s, 0, Int64(s.count), "cident")) != nil)) {
         fatalError("freestanding --emit-header: invalid C/C++ identifier for " + ctx + ": " + String(s))
     } else if stringFind(s, "__", 0) >= 0 {
         fatalError("freestanding --emit-header: reserved '__' identifier forbidden for " + ctx + ": " + s)
@@ -3442,7 +3442,7 @@ private func xaFsHeaderGuard(_ hdrPath: Any?) -> Any? {
     let base = (sl < 0 ? hdrPath : sub(hdrPath, sl + 1, Int64(hdrPath.count)))
     let raw = xaFsGuardTokLoop(base, 0, Int64(base.count), nil, nil)
     let trim = ((Int64(raw.count) > 0 && charCodeAt(raw, Int64(raw.count) - 1) == 95) ? sub(raw, 0, Int64(raw.count) - 1) : raw)
-    return "ALIEN_S_" + (Int64(trim.count) == 0 ? "MOD" : trim) + "_H"
+    return "ALIEN_S_" + ((Int64(trim.count) == 0 ? "MOD" : trim)) + "_H"
 }
 
 /// Emit `#define <STRUCT>_OFF_<FIELD> <O>` lines for one struct's fields, registering every macro in `macro-m`.
@@ -3614,7 +3614,7 @@ private func xaFsSymmapLeavesSexp(_ lay: Any?, _ codeBytes: Any?, _ acc: Any?) -
         let isr = nth(6, e)
         let priv = nth(7, e)
         let h = xaXifSha256Hex(sub(codeBytes, off, off + sz))
-        let line = "    (leaf (name " + xaIrSexpEsc(raw) + ") (mir " + xaIrSexpEsc(mir) + ") (symbol " + xaIrSexpEsc(emit) + ") (offset " + String(off) + ") (size " + String(sz) + ") (abi-words " + String(aw) + ") (isr " + (isr != nil ? "t" : "nil") + ") (priv " + (priv != nil ? "t" : "nil") + ") (sha256 " + xaIrSexpEsc(h) + "))\n"
+        let line = "    (leaf (name " + xaIrSexpEsc(raw) + ") (mir " + xaIrSexpEsc(mir) + ") (symbol " + xaIrSexpEsc(emit) + ") (offset " + String(off) + ") (size " + String(sz) + ") (abi-words " + String(aw) + ") (isr " + ((isr != nil ? "t" : "nil")) + ") (priv " + ((priv != nil ? "t" : "nil")) + ") (sha256 " + xaIrSexpEsc(h) + "))\n"
         return xaFsSymmapLeavesSexp(lay.1, codeBytes, (line, acc))
     }
 }
@@ -3700,7 +3700,7 @@ private func xaFsBuildSymmap(_ path: Any?, _ tgtName: Any?, _ isa: Any?, _ secNa
         }
     }())
     let tsym = (hasOob != nil ? trapSym : nil)
-    if xaFsSfxP(path, ".json") != nil {
+    if (xaFsSfxP(path, ".json")) != nil {
         return bytesConcat(
             [
                 "{\n  \"target\": ",
@@ -4230,7 +4230,7 @@ private func xaFsHlCountInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ isX64: Any?
         let ins = insts[i]
         let op = String(xaAirInstOp(ins))
         let args = xaAirInstArgs(ins)
-        if (xaFsHlOpP(op, isX64) != nil && pairp(args) && pairp(args.1)) {
+        if ((xaFsHlOpP(op, isX64)) != nil && pairp(args) && pairp(args.1)) {
             let c0 = xaFsHlBigImm(op, nth(0, args))
             let c1 = xaFsHlBigImm(op, nth(1, args))
             let r0 = ({
@@ -4363,7 +4363,7 @@ private func xaFsHlRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ isX64: Any?, _
         let ins = insts[i]
         let op = String(xaAirInstOp(ins))
         let args = xaAirInstArgs(ins)
-        if (xaFsHlOpP(op, isX64) != nil && pairp(args) && pairp(args.1)) {
+        if ((xaFsHlOpP(op, isX64)) != nil && pairp(args) && pairp(args.1)) {
             let a0 = nth(0, args)
             let a1 = nth(1, args)
             let c0 = xaFsHlBigImm(op, a0)
@@ -4425,7 +4425,7 @@ private func xaFsHlLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?, _
         let pre = nth(2, li)
         if (pre == nil ||
             (numberp(pre) && (hm.index(forKey: pre) != nil)) ||
-            !(xaAirOptLhLoopSafeP(bids, bm) != nil)) {
+            !((xaAirOptLhLoopSafeP(bids, bm)) != nil)) {
             return xaFsHlLoops(hdrs.1, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, isX64, chg)
         } else {
             let cr = xaFsHlCountBlks(bids, bm, isX64, [:], nil)
@@ -4681,7 +4681,7 @@ private func xaFsHlSubstBlks(_ blks: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
 private func xaFsHlAllSafeP(_ bm: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     if b >= nb {
         return true
-    } else if !(xaAirOptLhLoopSafeP([b], bm) != nil) {
+    } else if !((xaAirOptLhLoopSafeP([b], bm)) != nil) {
         return nil
     } else {
         return xaFsHlAllSafeP(bm, b + 1, nb)
@@ -4695,9 +4695,9 @@ private func xaFsHoistImm64Fn(_ fn: Any?, _ isX64: Any?) -> Any? {
     let blkidx = xaAirFnBlkidx(fn)
     if (nb <= 1 ||
         blkidx == nil ||
-        !(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx) != nil) ||
-        xaAirOptHasHandlerP(blocks, 0, nb) != nil ||
-        xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks) != nil) {
+        !((xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)) != nil) ||
+        (xaAirOptHasHandlerP(blocks, 0, nb)) != nil ||
+        (xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks)) != nil) {
         return fn
     } else {
         let valtbl = xaAirFnValtbl(fn)
@@ -4714,14 +4714,14 @@ private func xaFsHoistImm64Fn(_ fn: Any?, _ isX64: Any?) -> Any? {
             let hdrs = xaAirOptLicmHeaders(rpo, hm, nil)
             let res = xaFsHlLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm0, nil, 0, isX64, nil)
             let bm1 = nth(0, res)
-            let doLca = ((nth(1, res)) == nil && xaFsHlAllSafeP(bm1, 0, nb) != nil)
+            let doLca = ((nth(1, res)) == nil && (xaFsHlAllSafeP(bm1, 0, nb)) != nil)
             let sc = (doLca != nil ? xaFsHlScanConstBlks(bm1, 0, nb, isX64, idom, rn, [:], [:], nil) : nil)
             let pm = (sc == nil ? nil : xaFsHlPickMulti(nth(2, sc), nth(0, sc), nth(1, sc), valtbl, 0, [:], [:], [:]))
             let hasLca = (pm != nil && Int64((nth(0, pm)).count) > 0)
             let lp = (hasLca != nil ? xaFsHlDedupLcaPass1(bm1, 0, nb, isX64, nth(0, pm), nth(1, pm), [:]) : nil)
             let bm2 = (hasLca != nil ? lp.0 : bm1)
             let subst = (hasLca != nil ? lp.1 : nil)
-            let chg = (nth(3, res) != nil || hasLca != nil)
+            let chg = ((nth(3, res)) != nil || hasLca != nil)
             if !(chg != nil) {
                 return fn
             } else {
@@ -4741,8 +4741,8 @@ private func xaFsTagO2Fns(_ fns: Any?, _ acc: Any?) -> Any? {
     } else {
         let fn = fns.0
         let as0 = xaAirFnAttrs(fn)
-        let as1 = (xaAirVHasAttrP(as0, "loop-opt") != nil ? as0 : ("loop-opt", as0))
-        let as2 = (xaAirVHasAttrP(as1, "no-loop-vec") != nil ? as1 : ("no-loop-vec", as1))
+        let as1 = ((xaAirVHasAttrP(as0, "loop-opt")) != nil ? as0 : ("loop-opt", as0))
+        let as2 = ((xaAirVHasAttrP(as1, "no-loop-vec")) != nil ? as1 : ("no-loop-vec", as1))
         let nfn = xaAirMkFn(
             xaAirFnName(fn),
             xaAirFnParams(fn),

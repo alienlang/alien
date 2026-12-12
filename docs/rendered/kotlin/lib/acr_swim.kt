@@ -1163,7 +1163,7 @@ object AcrSwim {
                     val `val` = __msg.`val`
                     val replyTo = __msg.replyTo
                     val cm = st0.crdts
-                    if (cm.containsKey(key) && !(Crdt.crdtSameVariant(cm[key], `val`) != null)) {
+                    if (cm.containsKey(key) && !((Crdt.crdtSameVariant(cm[key], `val`)) != null)) {
                         send(replyTo, SwimReply.Swimrejected(st0.me, "incompatible CRDT variant for key"))
                         return swimLoop(st0)
                     } else {

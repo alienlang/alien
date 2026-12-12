@@ -782,7 +782,7 @@ fn xav_a64_csp_air_tgt_err(prep: Vec<Val>, pi: Vec<Val>, m: Vec<Val>, path: Stri
                 (!(al_truthy(&(xav_str_starts_with_p(xav_i1(m), "rt_")))))
             )
         )
-    ) } else { (if (op == "call.rt") { (al_eq(head(m), sym("bl")) && (xav_i1(m) == c)) } else { (if (op == "call.clo") { if (path == "slow") {
+    ) } else { (if (op == "call.rt") { (al_eq(head(m), sym("bl")) && (xav_i1(m) == c)) } else { (if ((op == "call.clo") || (op == "h.mv.call")) { if (path == "slow") {
         (al_eq(head(m), sym("bl")) && (xav_i1(m) == "rt_call_clo"))
     } else {
         (al_eq(head(m), sym("blr")) || (al_eq(head(m), sym("bl")) && (xav_i1(m) == "rt_call_clo")))
@@ -828,7 +828,7 @@ fn xav_a64_csp_air_rec_err(prep: Vec<Val>, af: Val, v: Vec<Val>, j: i64, rec: Ve
             (al_at(ow, 1) == nth(2, o)) &&
             (al_at(ow, 2) == path)))) {
         concat("@", j.to_string(), ": call lies outside the ", path, " range of its AIR call")
-    } else if (!(xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), path, j)).is_none()) {
+    } else if (!((xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), path, j)).is_none())) {
         xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), path, j)
     } else if (!(nth(2, rec) == xav_a64_csp_air_sp(prep, pi))) {
         concat("@", j.to_string(), ": recorded safepoint bit ", (nth(2, rec)).to_string(), " differs from the recomputed ", (xav_a64_csp_air_sp(prep, pi)).to_string())
@@ -1165,7 +1165,11 @@ fn xav_a64_csp_tok_dead_at_p(cur: Val, ax: Vec<Val>, bid: i64) -> bool {
     } else {
         let lv = al_at(li, bid);
         (!(al_truthy(&(al_map_fold((|hit: bool, nm: String, _v| -> bool {
-            (if al_truthy(&(hit)) { hit } else { (!(member(xav_a64_csp_root(eqv, nm, 16), ns)).is_none()) })
+            if al_truthy(&(hit)) {
+                hit
+            } else {
+                (!((member(xav_a64_csp_root(eqv, nm, 16), ns)).is_none()))
+            }
         }), None, lv)))))
     }
 }
@@ -1260,7 +1264,7 @@ fn xav_a64_csp_clo_env_load_p(st: Vec<Val>, ins: Vec<Val>) -> bool {
 fn xav_a64_csp_rt_val_ret_p(sym_2: Val) -> bool {
     (
         stringp(sym_2) &&
-        (!(member(
+        (!((member(
             sym_2,
             vec![
                 "rt_add2",
@@ -1699,7 +1703,7 @@ fn xav_a64_csp_rt_val_ret_p(sym_2: Val) -> bool {
                 "rt_neg",
                 "rt_sub2"
             ]
-        )).is_none())
+        )).is_none()))
     )
 }
 

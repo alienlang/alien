@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -188,33 +188,11 @@ func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alValues(xs ...any) []any { return xs }
 
-// Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-// local
-func xarKtStripOuterParensLoop(s string, i int64, n int64, d int64) bool {
-	if (i >= alWrap((n - 1))) {
-		return (d == 1)
-	} else if (alAt(s, i) == 40) {
-		return xarKtStripOuterParensLoop(s, alWrap((i + 1)), n, alWrap((d + 1)))
-	} else if (alAt(s, i) == 41) {
-		if (d <= 1) {
-			return nil
-		} else {
-			return xarKtStripOuterParensLoop(s, alWrap((i + 1)), n, alWrap((d - 1)))
-		}
-	} else {
-		return xarKtStripOuterParensLoop(s, alWrap((i + 1)), n, d)
-	}
-}
-
-// Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+// Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 // local
 func xarKtStripOuterParens(s string) string {
-	n := alLen(s)
-	if ((n >= 2) &&
-		(alAt(s, 0) == 40) &&
-		(alAt(s, alWrap((n - 1))) == 41) &&
-		alTruthy(xarKtStripOuterParensLoop(s, 1, n, 1))) {
-		return alSub(s, 1, alWrap((n - 1)))
+	if alTruthy(xarBalancedWrapP(s, 40, 41)) {
+		return alSub(s, 1, alWrap((alLen(s) - 1)))
 	} else {
 		return s
 	}

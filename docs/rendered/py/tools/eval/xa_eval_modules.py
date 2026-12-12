@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 212 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1325,6 +1325,71 @@ def xae_mtp_call_head(s, sc, env):
     else:
         return r
 
+# Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only.
+def xae_mtp_some_form(f, is_if, sc, mlex, env):
+    if (pairp(tail(f)) is None):
+        return xae_mtp_opaque(f, mlex, env)
+    else:
+        spec = nth(1, f)
+        rest = tail(tail(f))
+        if al_truthy(xae_mtp_hole_p(spec)):
+            return cons(head(f), cons(xae_mtp_hole(spec, mlex, env), xae_mtp_list(rest, sc, mlex, env)))
+        elif (pairp(spec) and
+            (symbolp(head(spec)) or al_truthy(xae_mtp_hole_p(head(spec)))) and
+            al_truthy(xae_proper_list_p(spec)) and
+            al_num_eq(xae_proper_list_len_loop(spec, 0), 2)):
+            br = xae_mtp_bnds_loop([spec], sc, True, sc, mlex, env, None)
+            nspec = head(head(br))
+            bsc = tail(br)
+            if (al_truthy(is_if) and pairp(rest)):
+                return cons(
+                    head(f),
+                    cons(nspec, cons(xae_mtp_sub(head(rest), bsc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env)))
+                )
+            else:
+                return cons(head(f), cons(nspec, xae_mtp_list(rest, bsc, mlex, env)))
+        elif (pairp(spec) and al_truthy(xae_mtp_bnds_ok(spec))):
+            br = xae_mtp_bnds_loop(spec, sc, True, sc, mlex, env, None)
+            bsc = tail(br)
+            if (al_truthy(is_if) and pairp(rest)):
+                return cons(
+                    head(f),
+                    cons(
+                        head(br),
+                        cons(xae_mtp_sub(head(rest), bsc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env))
+                    )
+                )
+            else:
+                return cons(head(f), cons(head(br), xae_mtp_list(rest, bsc, mlex, env)))
+        else:
+            return xae_mtp_opaque(f, mlex, env)
+
+# Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only.
+def xae_mtp_ifmatch_form(f, is_if, sc, mlex, env):
+    if ((pairp(tail(f)) is None) or (pairp(tail(tail(f))) is None)):
+        return xae_mtp_opaque(f, mlex, env)
+    else:
+        pat = nth(1, f)
+        nscrut = xae_mtp_sub(nth(2, f), sc, mlex, env)
+        rest = tail(tail(tail(f)))
+        pr = (
+            cons(xae_mtp_opaque(pat, mlex, env), xae_mtp_pat_syms([pat], sc))
+            if al_truthy(xae_mtp_pat_has_hole([pat]))
+            else xae_mod_pat_eval(pat, None, env, sc)
+        )
+        npat = head(pr)
+        psc = tail(pr)
+        if (al_truthy(is_if) and pairp(rest)):
+            return cons(
+                head(f),
+                cons(
+                    npat,
+                    cons(nscrut, cons(xae_mtp_sub(head(rest), psc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env)))
+                )
+            )
+        else:
+            return cons(head(f), cons(npat, cons(nscrut, xae_mtp_list(rest, psc, mlex, env))))
+
 # Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 def xae_mtp_expr(f, sc, mlex, env):
     if vecp(f):
@@ -1361,6 +1426,10 @@ def xae_mtp_expr(f, sc, mlex, env):
             return xae_mtp_lambda(f, sc, mlex, env)
         elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
             return xae_mtp_bind_form(f, sc, mlex, env)
+        elif (al_equal(hn, "if-some") or al_equal(hn, "when-some")):
+            return xae_mtp_some_form(f, al_equal(hn, "if-some"), sc, mlex, env)
+        elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
+            return xae_mtp_ifmatch_form(f, al_equal(hn, "if-match"), sc, mlex, env)
         elif (al_equal(hn, "def") or
             al_equal(hn, "defun") or
             al_equal(hn, "def-") or

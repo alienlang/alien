@@ -285,7 +285,7 @@ func xaTrUnstruct(_ ty: Any?, _ tvs: Any?) -> Any? {
     if pairp(ty) == nil {
         return ty
     } else if xaTrStructRefP(ty) != nil {
-        if xaStrInListP(stringDowncase(String(ty.1.0)), tvs) != nil {
+        if (xaStrInListP(stringDowncase(String(ty.1.0)), tvs)) != nil {
             return ty
         } else {
             return ty.1.0
@@ -388,7 +388,7 @@ func xaTrTyCompJoin(_ acc: Any?, _ c: Any?) -> Any? {
 /// Arity of a built-in impl target constructor, or -1 when the head names no built-in container. These are the
 /// container types a parameterized or structured impl may target besides the program's own generic types.
 func xaTrCtorArity(_ h: Any?) -> Any? {
-    if xaStrIn(h, "list", "vec", "pvec", "?") != nil {
+    if (xaStrIn(h, "list", "vec", "pvec", "?")) != nil {
         return 1
     } else if h == "pair" {
         return 2
@@ -641,7 +641,7 @@ func xaTrEffMemberP(_ e: Any?, _ xs: Any?) -> Any? {
 func xaTrEffSubsetP(_ `as`: Any?, _ bs: Any?) -> Any? {
     if `as` == nil {
         return true
-    } else if xaTrEffMemberP(`as`.0, bs) != nil {
+    } else if (xaTrEffMemberP(`as`.0, bs)) != nil {
         return xaTrEffSubsetP(`as`.1, bs)
     } else {
         return nil
@@ -650,7 +650,7 @@ func xaTrEffSubsetP(_ `as`: Any?, _ bs: Any?) -> Any? {
 
 /// Compares two effect clauses as sets so declaration order never changes acceptance.
 func xaTrEffSameP(_ `as`: Any?, _ bs: Any?) -> Any? {
-    return (xaTrEffSubsetP(`as`, bs) != nil && xaTrEffSubsetP(bs, `as`) != nil)
+    return ((xaTrEffSubsetP(`as`, bs)) != nil && (xaTrEffSubsetP(bs, `as`)) != nil)
 }
 
 /// Validates one typed trait method parameter, returning `(name . type)`. A parameter may not be named `result`,
@@ -688,7 +688,7 @@ func xaTrParseParams(_ ps: Any?, _ mdisp: Any?, _ tdisp: Any?, _ seen: Any?, _ a
         fatalError("Trait error: method " + mdisp + " of trait " + tdisp + " has a malformed parameter list")
     } else {
         let pr = xaTrParseParam(ps.0, mdisp, tdisp)
-        let _dup = (xaSbHasP(pr.0, seen) != nil ? fatalError("Trait error: duplicate parameter " + pr.0 + " in method " + mdisp + " of trait " + tdisp) : true)
+        let _dup = ((xaSbHasP(pr.0, seen)) != nil ? fatalError("Trait error: duplicate parameter " + pr.0 + " in method " + mdisp + " of trait " + tdisp) : true)
         return xaTrParseParams(ps.1, mdisp, tdisp, xaAvlPut(pr.0, true, seen), (pr, acc))
     }
 }
@@ -714,7 +714,7 @@ func xaTrBuiltinNameP(_ nm: Any?) -> Any? {
         xaChkShapeSpecialP(nm) != nil ||
         xaBuiltinTypeNameP(nm) != nil ||
         xaPubStdNameP(nm) != nil ||
-        xaStrIn(
+        (xaStrIn(
             nm,
             "t",
             "nil",
@@ -731,7 +731,7 @@ func xaTrBuiltinNameP(_ nm: Any?) -> Any? {
             "bidi-law",
             "verify-theorem",
             "->"
-        ) != nil)
+        )) != nil)
 }
 
 /// Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
@@ -749,7 +749,7 @@ func xaTrChkContracts(_ cs: Any?, _ mdisp: Any?, _ tdisp: Any?) -> Any? {
         xaProperListP(cs.0) != nil &&
         symbolp(cs.0.0) &&
         pairp(cs.0.1) &&
-        xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures", "decreases") != nil) {
+        (xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures", "decreases")) != nil) {
         return xaTrChkContracts(cs.1, mdisp, tdisp)
     } else {
         fatalError("Trait error: method " + mdisp + " of trait " + tdisp + " has a malformed effect clause")
@@ -799,7 +799,7 @@ func xaTrDmethodP(_ m: Any?) -> Any? {
         xaProperListP(m) != nil &&
         symbolp(m.0) &&
         m.0 != nil &&
-        xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def", "defun") != nil &&
+        (xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def", "defun")) != nil &&
         pairp(m.1) &&
         symbolp(nth(1, m)) &&
         (nth(1, m)) != nil &&
@@ -813,7 +813,7 @@ func xaTrSplitCtrs(_ body: Any?, _ acc: Any?) -> Any? {
         pairp(body.0) &&
         symbolp(body.0.0) &&
         body.0.0 != nil &&
-        xaStrIn(stringDowncase(String(body.0.0)), "requires", "ensures", "decreases") != nil) {
+        (xaStrIn(stringDowncase(String(body.0.0)), "requires", "ensures", "decreases")) != nil) {
         return xaTrSplitCtrs(body.1, (body.0, acc))
     } else {
         return (reverse(acc), body)
@@ -828,13 +828,13 @@ func xaTrSplitCtrs(_ body: Any?, _ acc: Any?) -> Any? {
 func xaTrParseDmethod(_ m: Any?, _ tdisp: Any?, _ tp: Any?) -> Any? {
     let mdisp = String(nth(1, m))
     let sig = xaSplitDefunSig(m.1.1.1)
-    let _r = (nth(0, sig) != nil ? true : fatalError("Trait error: default method " + mdisp + " of trait " + tdisp + " must declare a return type"))
+    let _r = ((nth(0, sig)) != nil ? true : fatalError("Trait error: default method " + mdisp + " of trait " + tdisp + " must declare a return type"))
     let sp = xaTrSplitCtrs(nth(4, sig), nil)
     let body = sp.1
     let _b = (pairp(body) ? true : fatalError("Trait error: default method " + mdisp + " of trait " + tdisp + " has no body"))
     let hdr = xaAppendFast(
         [nth(1, m), nth(2, m), "->", nth(1, sig)],
-        xaAppendFast((nth(2, sig) != nil ? [nth(3, sig)] : nil), sp.0)
+        xaAppendFast(((nth(2, sig)) != nil ? [nth(3, sig)] : nil), sp.0)
     )
     return xaAppendFast(xaTrParseMethod(hdr, tdisp, tp), [body])
 }
@@ -855,7 +855,7 @@ func xaTrChkTraitEntry(_ m: Any?, _ tdisp: Any?) -> Any? {
     if (pairp(m) &&
         symbolp(m.0) &&
         m.0 != nil &&
-        xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def-", "defun-local") != nil) {
+        (xaStrIn(xaTrBaseName(stringDowncase(String(m.0))), "def-", "defun-local")) != nil) {
         fatalError("Trait error: trait " + tdisp + " may not declare a private " + String(m.0) + " method; every method of a trait is a member of it, so a default method is written (def ...)")
     } else {
         return true
@@ -873,8 +873,8 @@ func xaTrParseMethods(_ ms: Any?, _ tdisp: Any?, _ tp: Any?, _ ctx: Any?, _ seen
         let rec = (xaTrDmethodP(ms.0) != nil ? xaTrParseDmethod(ms.0, tdisp, tp) : xaTrParseMethod(ms.0, tdisp, tp))
         let mlow = nth(0, rec)
         let _bal = xaBorChkTraitRec(rec, tdisp, ctx)
-        let _dup = (xaSbHasP(mlow, seen) != nil ? fatalError("Trait error: duplicate method " + nth(1, rec) + " in trait " + tdisp) : true)
-        let hit = (xaSbHasP("at:" + mlow, ctx) != nil ? xaAvlGet("at:" + mlow, ctx) : xaAvlGet("m:" + mlow, ctx))
+        let _dup = ((xaSbHasP(mlow, seen)) != nil ? fatalError("Trait error: duplicate method " + nth(1, rec) + " in trait " + tdisp) : true)
+        let hit = ((xaSbHasP("at:" + mlow, ctx)) != nil ? xaAvlGet("at:" + mlow, ctx) : xaAvlGet("m:" + mlow, ctx))
         let _col = (hit == nil ? true : fatalError("Trait error: method " + nth(1, rec) + " of trait " + tdisp + " collides with trait " + hit.1))
         return xaTrParseMethods(ms.1, tdisp, tp, ctx, xaAvlPut(mlow, true, seen), (rec, acc))
     }
@@ -953,8 +953,8 @@ func xaTrSuperName(_ e: Any?, _ disp: Any?, _ tp: Any?, _ low: Any?, _ ctx: Any?
     let slow = stringDowncase(sdisp)
     let _tv = (stringDowncase(String(nth(1, e))) == tp ? true : fatalError("Trait error: supertrait " + sdisp + " of trait " + disp + " must be applied to the type parameter " + tp))
     let _self = (slow == low ? fatalError("Trait error: trait " + disp + " is its own supertrait") : true)
-    let _k = (xaSbHasP("t:" + slow, ctx) != nil ? true : fatalError("Trait error: unknown supertrait " + sdisp + " of trait " + disp))
-    let _cy = (xaTrEffMemberP(low, xaTrAllSupers(slow, ctx)) != nil ? fatalError("Trait error: supertrait cycle between " + disp + " and " + sdisp) : true)
+    let _k = ((xaSbHasP("t:" + slow, ctx)) != nil ? true : fatalError("Trait error: unknown supertrait " + sdisp + " of trait " + disp))
+    let _cy = ((xaTrEffMemberP(low, xaTrAllSupers(slow, ctx))) != nil ? fatalError("Trait error: supertrait cycle between " + disp + " and " + sdisp) : true)
     return slow
 }
 
@@ -964,7 +964,7 @@ func xaTrSuperNames(_ es: Any?, _ disp: Any?, _ tp: Any?, _ low: Any?, _ ctx: An
         return reverse(acc)
     } else {
         let s = xaTrSuperName(es.0, disp, tp, low, ctx)
-        return xaTrSuperNames(es.1, disp, tp, low, ctx, (xaTrEffMemberP(s, acc) != nil ? acc : (s, acc)))
+        return xaTrSuperNames(es.1, disp, tp, low, ctx, ((xaTrEffMemberP(s, acc)) != nil ? acc : (s, acc)))
     }
 }
 
@@ -983,7 +983,7 @@ func xaTrSupersOf(_ tlow: Any?, _ ctx: Any?) -> Any? {
 func xaTrSuperClose(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
     if (pairp(work) == nil || n > xaTrSuperCap()) {
         return reverse(acc)
-    } else if xaSbHasP(work.0, seen) != nil {
+    } else if (xaSbHasP(work.0, seen)) != nil {
         return xaTrSuperClose(work.1, ctx, seen, acc, n + 1)
     } else {
         return xaTrSuperClose(
@@ -1051,7 +1051,7 @@ func xaTrAddTrait1(_ f: Any?, _ ctx: Any?) -> Any? {
             return true
         }
     }())
-    let _dup = (xaSbHasP("t:" + low, ctx) != nil ? fatalError("Trait error: duplicate trait " + disp) : true)
+    let _dup = ((xaSbHasP("t:" + low, ctx)) != nil ? fatalError("Trait error: duplicate trait " + disp) : true)
     let sp = xaTrSplitSuper(f.1.1, disp)
     let supers = xaTrSuperNames(sp.0, disp, tp, low, ctx, nil)
     let ms = sp.1
@@ -1250,7 +1250,7 @@ func xaTrLowerMethod(_ d: Any?, _ trec: Any?, _ tlow: Any?, _ tdisp: Any?, _ tyc
         if (pairp(d) &&
             symbolp(d.0) &&
             xaProperListP(d) != nil &&
-            xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local") != nil &&
+            (xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local")) != nil &&
             pairp(d.1) &&
             symbolp(nth(1, d)) &&
             pairp(d.1.1)) {
@@ -1265,7 +1265,7 @@ func xaTrLowerMethod(_ d: Any?, _ trec: Any?, _ tlow: Any?, _ tdisp: Any?, _ tyc
     let mrec = xaTrFindMethod(nth(2, trec), mlow0)
     let mlow = (mrec == nil ? mlow0 : nth(0, mrec))
     let _known = (mrec == nil ? fatalError("Impl error: trait " + tdisp + " has no method " + mdisp) : true)
-    let _dup = (xaSbHasP(mlow, seen) != nil ? fatalError("Impl error: duplicate method " + mdisp + " in impl of trait " + tdisp + " for " + tydisp) : true)
+    let _dup = ((xaSbHasP(mlow, seen)) != nil ? fatalError("Impl error: duplicate method " + mdisp + " in impl of trait " + tdisp + " for " + tydisp) : true)
     let ips = nth(2, d)
     let sig = xaSplitDefunSig(d.1.1.1)
     let hasret = nth(0, sig)
@@ -1281,7 +1281,7 @@ func xaTrLowerMethod(_ d: Any?, _ trec: Any?, _ tlow: Any?, _ tdisp: Any?, _ tyc
     let _cc = xaTrChkCtrCapture(xaNthSafe(6, mrec), nth(2, mrec), ips, mdisp, tdisp, tydisp, xaTrRefTn(ctx))
     let want = xaTrSubstTp(nth(3, mrec), tp, tysym)
     let _rt = (xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)) == xaTrTyKey(want) ? true : fatalError("Impl error: method " + mdisp + " of trait " + tdisp + " for " + tydisp + " must return " + xaTrTyShow(want)))
-    let _ef = (xaTrefSetEqP(xaTrefNorm((hascap != nil ? rawcap : nil), nil), xaTrefNorm(nth(4, mrec), nil)) != nil ? true : fatalError("Impl error: method " + mdisp + " of trait " + tdisp + " for " + tydisp + " declares effects that differ from the trait"))
+    let _ef = ((xaTrefSetEqP(xaTrefNorm((hascap != nil ? rawcap : nil), nil), xaTrefNorm(nth(4, mrec), nil))) != nil ? true : fatalError("Impl error: method " + mdisp + " of trait " + tdisp + " for " + tydisp + " declares effects that differ from the trait"))
     let nm = xaTrMethodSym(tlow, tycomp, mlow, hps)
     let tctr = xaTrCarryCtrs(xaNthSafe(6, mrec), xaTrCtrBinds(nth(2, mrec), ips, nil), nil)
     let body2 = xaAppendFast(tctr, body)
@@ -1330,7 +1330,7 @@ func xaTrChkCtrCapture(_ cs: Any?, _ tps: Any?, _ ips: Any?, _ mdisp: Any?, _ td
     if (hit == nil && vhit == nil) {
         return true
     } else {
-        fatalError("Impl error: a contract of method " + mdisp + " of trait " + tdisp + " carried onto its impl for " + tydisp + (hit == nil ? " references " : " calls ") + (hit == nil ? vhit : hit) + ", which an impl parameter of the same name shadows there; rename that parameter")
+        fatalError("Impl error: a contract of method " + mdisp + " of trait " + tdisp + " carried onto its impl for " + tydisp + ((hit == nil ? " references " : " calls ")) + ((hit == nil ? vhit : hit)) + ", which an impl parameter of the same name shadows there; rename that parameter")
     }
 }
 
@@ -1350,7 +1350,7 @@ func xaTrCtrCaptureHit(_ cs: Any?, _ tset: Any?, _ iset: Any?, _ refs: Any?, _ t
         return nil
     } else if (pairp(cs.0) &&
         symbolp(cs.0.0) &&
-        xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures") != nil) {
+        (xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures")) != nil) {
         let hit = xaTrCapturePreds(cs.0.1, tset, iset, refs, tn)
         if hit == nil {
             return xaTrCtrCaptureHit(cs.1, tset, iset, refs, tn)
@@ -1417,7 +1417,7 @@ func xaTrWrapPreds(_ ps: Any?, _ binds: Any?, _ acc: Any?) -> Any? {
 func xaTrCarryCtrs(_ cs: Any?, _ binds: Any?, _ acc: Any?) -> Any? {
     if pairp(cs) == nil {
         return reverse(acc)
-    } else if xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures") != nil {
+    } else if (xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures")) != nil {
         return xaTrCarryCtrs(
             cs.1,
             binds,
@@ -1493,13 +1493,13 @@ func xaTrDmExpr(_ x: Any?, _ tp: Any?, _ tysym: Any?) -> Any? {
         let hn = (symbolp(x.0) ? stringDowncase(String(x.0)) : nil)
         if hn == nil {
             return xaTrDmList(x, tp, tysym, nil)
-        } else if xaStrIn(hn, "quote", "quasiquote", "__xa_vec_lit") != nil {
+        } else if (xaStrIn(hn, "quote", "quasiquote", "__xa_vec_lit")) != nil {
             return x
-        } else if (xaStrIn(hn, "let", "let*", "par-let") != nil && pairp(x.1) && pairp(nth(1, x))) {
+        } else if ((xaStrIn(hn, "let", "let*", "par-let")) != nil && pairp(x.1) && pairp(nth(1, x))) {
             return (x.0, (xaTrDmBnds(nth(1, x), tp, tysym, nil), xaTrDmList(x.1.1, tp, tysym, nil)))
         } else if (hn == "lambda" && pairp(x.1)) {
             return xaTrDmLambda(x, tp, tysym)
-        } else if (xaStrIn(hn, "bind", "mv-let") != nil && pairp(x.1) && pairp(x.1.1)) {
+        } else if ((xaStrIn(hn, "bind", "mv-let")) != nil && pairp(x.1) && pairp(x.1.1)) {
             return (x.0, (xaTrDmBinders(nth(1, x), tp, tysym, nil), xaTrDmList(x.1.1, tp, tysym, nil)))
         } else {
             return xaTrDmList(x, tp, tysym, nil)
@@ -1597,7 +1597,7 @@ func xaTrDefaultDef(_ mrec: Any?, _ tlow: Any?, _ tp: Any?, _ tycomp: Any?, _ ty
 func xaTrInheritMethods(_ recs: Any?, _ seen: Any?, _ tlow: Any?, _ tp: Any?, _ tdisp: Any?, _ tycomp: Any?, _ tydisp: Any?, _ tysym: Any?, _ hps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if recs == nil {
         return reverse(acc)
-    } else if xaSbHasP(nth(0, recs.0), seen) != nil {
+    } else if (xaSbHasP(nth(0, recs.0), seen)) != nil {
         return xaTrInheritMethods(recs.1, seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc)
     } else if (xaNthSafe(7, recs.0)) == nil {
         return xaTrInheritMethods(
@@ -1702,7 +1702,7 @@ func xaTrLowerImpl(_ f: Any?, _ ctx: Any?) -> Any? {
     let _tyk = (((tylow != nil && xaTrPrimTypeP(tylow) != nil) || tyhit != nil) ? true : fatalError("Impl error: invalid target type " + tydisp + " for trait " + tdisp + "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)"))
     let tycomp = xaTrZenc(tylow)
     let ikey = "i:" + xaTrK2(tlow, tylow)
-    let _dup = (xaSbHasP(ikey, ctx) != nil ? fatalError("Impl error: duplicate impl of trait " + tdisp + " for " + tydisp) : true)
+    let _dup = ((xaSbHasP(ikey, ctx)) != nil ? fatalError("Impl error: duplicate impl of trait " + tdisp + " for " + tydisp) : true)
     let ds = f.1.1
     let _d0 = (pairp(ds) ? true : fatalError("Impl error: impl of trait " + tdisp + " for " + tydisp + " has no methods"))
     let lr = xaTrLowerMethods(ds, trec, tlow, tdisp, tycomp, tydisp, tysym, nil, nil, nil, ctx)
@@ -1758,7 +1758,7 @@ func xaTrPimplTps(_ xs: Any?, _ disp: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
             if (xaPrimTypeNameP(nm) != nil ||
                 xaSymBangP(s) != nil ||
                 stringFind(String(s), "/", 0) >= 0 ||
-                xaSbHasP(nm, seen) != nil) {
+                (xaSbHasP(nm, seen)) != nil) {
                 fatalError("Impl error: invalid type parameter " + String(s) + " of impl of trait " + disp)
             } else {
                 return true
@@ -1790,7 +1790,7 @@ func xaTrTargNames(_ xs: Any?, _ tps: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
         return nil
     } else {
         let nm = stringDowncase(String(xs.0))
-        if ((xaTrCpMemberP(nm, tps)) == nil || xaSbHasP(nm, seen) != nil) {
+        if ((xaTrCpMemberP(nm, tps)) == nil || (xaSbHasP(nm, seen)) != nil) {
             return nil
         } else {
             return xaTrTargNames(xs.1, tps, xaAvlPut(nm, true, seen), (nm, acc))
@@ -1855,7 +1855,7 @@ func xaTrLowerPimpl(_ f: Any?, _ ctx: Any?) -> Any? {
     let _ta = ((targs != nil && xaListLen(targs) == xaListLen(tps)) ? true : fatalError("Impl error: target " + tydisp + " of trait " + tdisp + " must apply its constructor to each declared type parameter exactly once"))
     let _ca = xaTrChkCtor(chead, xaListLen(targs), tdisp, tydisp, ctx)
     let pkey = "p:" + xaTrK2(tlow, chead)
-    let _dup = (xaSbHasP(pkey, ctx) != nil ? fatalError("Impl error: overlapping impls of trait " + tdisp + " for " + tydisp + " and for an earlier target of the same constructor") : true)
+    let _dup = ((xaSbHasP(pkey, ctx)) != nil ? fatalError("Impl error: overlapping impls of trait " + tdisp + " for " + tydisp + " and for an earlier target of the same constructor") : true)
     let hps = xaTrefPimplHps(xaTrPimplHps(tps0, nil), nth(1, psplit), nth(2, psplit))
     let hcomp = xaTrZenc(chead)
     let ds = f.1.1.1
@@ -2000,14 +2000,14 @@ func xaTrBinderNames(_ f: Any?) -> Any? {
             } else {
                 return nil
             }
-        } else if xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil {
+        } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil {
             let nm = xaTrDefName(f)
             if nm == nil {
                 return nil
             } else {
                 return [nm]
             }
-        } else if xaStrIn(hn, "defmacro", "extern-c", "defvar") != nil {
+        } else if (xaStrIn(hn, "defmacro", "extern-c", "defvar")) != nil {
             if (symbolp(nth(1, f)) && (nth(1, f)) != nil) {
                 return [stringDowncase(String(nth(1, f)))]
             } else {
@@ -2015,7 +2015,7 @@ func xaTrBinderNames(_ f: Any?) -> Any? {
             }
         } else if disp == nil {
             return nil
-        } else if xaStrIn(hn, "struct", "defstruct") != nil {
+        } else if (xaStrIn(hn, "struct", "defstruct")) != nil {
             return xaTrFieldNames(f.1.1, [stringDowncase(disp)])
         } else if hn == "data" {
             return xaTrVariantNames(f.1.1, [stringDowncase(disp)])
@@ -2081,11 +2081,12 @@ func xaTrNeedsLoop(_ forms: Any?) -> Any? {
             let hn = stringDowncase(String(f.0))
             if (hn == "trait" || hn == "impl") {
                 return true
-            } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil && xaTrCparamHdrP(nth(1, f)) != nil) {
+            } else if ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil &&
+                (xaTrCparamHdrP(nth(1, f))) != nil) {
                 return true
             } else if xaTrFirstReserved(xaTrBinderNames(f)) != nil {
                 return true
-            } else if xaTrdynNeedsP([f], 0) != nil {
+            } else if (xaTrdynNeedsP([f], 0)) != nil {
                 return true
             } else {
                 return xaTrNeedsLoop(forms.1)
@@ -2117,13 +2118,13 @@ func xaTrIfmNeedsP(_ ifm: Any?) -> Any? {
         let f = ifm.0
         if (pairp(f) &&
             symbolp(f.0) &&
-            xaStrIn(
+            (xaStrIn(
                 stringDowncase(String(f.0)),
                 "__xa_trait_meta",
                 "__xa_impl_meta",
                 "__xa_trait_meta2",
                 "__xa_impl_meta2"
-            ) != nil) {
+            )) != nil) {
             return true
         } else {
             return xaTrIfmNeedsP(ifm.1)
@@ -2146,7 +2147,7 @@ func xaTrImplOwnerLoop(_ xs: Any?) -> Any? {
     } else if (pairp(xs.0) &&
         symbolp(xs.0.0) &&
         xs.0.0 != nil &&
-        xaStrIn(stringDowncase(String(xs.0.0)), "def", "defun", "def-", "defun-local") != nil &&
+        (xaStrIn(stringDowncase(String(xs.0.0)), "def", "defun", "def-", "defun-local")) != nil &&
         pairp(xs.0.1) &&
         symbolp(nth(1, xs.0)) &&
         (nth(1, xs.0)) != nil) {
@@ -2167,7 +2168,7 @@ func xaTrNoteOwners(_ ds: Any?, _ owner: Any?, _ ctx: Any?) -> Any? {
         return xaTrNoteOwners(
             ds.1,
             owner,
-            ((nm == nil || xaSbHasP("io:" + nm, ctx) != nil) ? ctx : xaAvlPut("io:" + nm, owner, ctx))
+            ((nm == nil || (xaSbHasP("io:" + nm, ctx)) != nil) ? ctx : xaAvlPut("io:" + nm, owner, ctx))
         )
     }
 }
@@ -2198,7 +2199,7 @@ func xaTrLowerLoop(_ forms: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
             } else if hn == "impl" {
                 let _rt = xaTrmpChkRecTargets(f, ctx)
                 let r = ({
-                    if xaTrmpImplFormP(f, ctx) != nil {
+                    if (xaTrmpImplFormP(f, ctx)) != nil {
                         return xaTrmpLowerImpl(f, ctx)
                     } else if xaTrPimplFormP(f) != nil {
                         return xaTrLowerPimpl(f, ctx)
@@ -2223,15 +2224,15 @@ func xaTrLowerLoop(_ forms: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
 func xaTrHasAnyImplP(_ tlow: Any?, _ ty: Any?, _ ctx: Any?) -> Any? {
     let ident = xaTrTyIdent(ty)
     let head = xaTrTyHead(ty)
-    return ((ident != nil && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != nil) ||
-        (pairp(ty) && head != nil && xaSbHasP("p:" + xaTrK2(tlow, head), ctx) != nil))
+    return ((ident != nil && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != nil) ||
+        (pairp(ty) && head != nil && (xaSbHasP("p:" + xaTrK2(tlow, head), ctx)) != nil))
 }
 
 /// Fails closed when one impl's target type implements the trait but not every supertrait the trait requires.
 func xaTrChkSuperList(_ ss: Any?, _ rec: Any?, _ ctx: Any?) -> Any? {
     if ss == nil {
         return true
-    } else if xaTrSuperOkP(ss.0, rec, ctx) != nil {
+    } else if (xaTrSuperOkP(ss.0, rec, ctx)) != nil {
         return xaTrChkSuperList(ss.1, rec, ctx)
     } else {
         fatalError("Impl error: type " + nth(3, rec) + " must implement supertrait " + xaTrTraitDisp(ss.0, ctx) + " required by " + nth(1, rec))
@@ -2259,7 +2260,7 @@ func xaTrPsuperOkP(_ slow: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
     let ident = xaTrTyIdent(ty)
     let head = ((pairp(ty) && xaProperListP(ty) != nil) ? xaTrTyHead(ty) : nil)
     let hit = (head == nil ? nil : xaAvlGet("p:" + xaTrK2(slow, head), ctx))
-    if (ident != nil && xaSbHasP("i:" + xaTrK2(slow, ident), ctx) != nil) {
+    if (ident != nil && (xaSbHasP("i:" + xaTrK2(slow, ident), ctx)) != nil) {
         return true
     } else if hit == nil {
         return nil
@@ -2275,7 +2276,7 @@ func xaTrEntailArgs(_ stps: Any?, _ targs: Any?, _ cps: Any?, _ ctx: Any?) -> An
         return true
     } else if pairp(targs) == nil {
         return nil
-    } else if xaTrEntailOne(stps.0.1, targs.0, cps, ctx) != nil {
+    } else if (xaTrEntailOne(stps.0.1, targs.0, cps, ctx)) != nil {
         return xaTrEntailArgs(stps.1, targs.1, cps, ctx)
     } else {
         return nil
@@ -2306,7 +2307,7 @@ func xaTrCpAssoc(_ nm: Any?, _ cps: Any?) -> Any? {
 func xaTrTraitsCoverP(_ need: Any?, _ have: Any?) -> Any? {
     if need == nil {
         return true
-    } else if xaTrEffMemberP(need.0, have) != nil {
+    } else if (xaTrEffMemberP(need.0, have)) != nil {
         return xaTrTraitsCoverP(need.1, have)
     } else {
         return nil
@@ -2418,7 +2419,7 @@ func xaTrImplMetaMethods(_ ds: Any?, _ tlow: Any?, _ tylow: Any?, _ bp: Any?, _ 
                 symbolp(d.0) &&
                 pairp(d.1) &&
                 symbolp(nth(1, d)) &&
-                xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local") != nil) {
+                (xaStrIn(stringDowncase(String(d.0)), "def", "defun", "def-", "defun-local")) != nil) {
                 return xaTrBaseName(stringDowncase(String(nth(1, d))))
             } else {
                 return nil
@@ -2494,7 +2495,7 @@ func xaTrDeclP(_ forms: Any?) -> Any? {
     } else if (pairp(forms.0) &&
         symbolp(forms.0.0) &&
         pairp(forms.0.1) &&
-        xaStrIn(stringDowncase(String(forms.0.0)), "trait", "impl") != nil) {
+        (xaStrIn(stringDowncase(String(forms.0.0)), "trait", "impl")) != nil) {
         return true
     } else {
         return xaTrDeclP(forms.1)
@@ -2614,7 +2615,7 @@ func xaTrValidCtrsP(_ cs: Any?) -> Any? {
         xaProperListP(cs.0) != nil &&
         symbolp(cs.0.0) &&
         pairp(cs.0.1) &&
-        xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures", "decreases") != nil) {
+        (xaStrIn(stringDowncase(String(cs.0.0)), "requires", "ensures", "decreases")) != nil) {
         return xaTrValidCtrsP(cs.1)
     } else {
         return nil
@@ -2645,11 +2646,11 @@ func xaTrValidMethodsP(_ ms: Any?) -> Any? {
     } else if (pairp(ms.0) &&
         xaProperListP(ms.0) != nil &&
         (xaListLen(ms.0) == 4 ||
-            (xaListLen(ms.0) == 5 && pairp(nth(4, ms.0)) && xaTrValidCtrsP(nth(4, ms.0)) != nil)) &&
-        xaTrMetaStrP(nth(0, ms.0)) != nil &&
-        xaTrValidParamsP(nth(1, ms.0)) != nil &&
+            (xaListLen(ms.0) == 5 && pairp(nth(4, ms.0)) && (xaTrValidCtrsP(nth(4, ms.0))) != nil)) &&
+        (xaTrMetaStrP(nth(0, ms.0))) != nil &&
+        (xaTrValidParamsP(nth(1, ms.0))) != nil &&
         (nth(2, ms.0)) != nil &&
-        xaTrValidEffsP(nth(3, ms.0)) != nil) {
+        (xaTrValidEffsP(nth(3, ms.0))) != nil) {
         return xaTrValidMethodsP(ms.1)
     } else {
         return nil
@@ -2665,8 +2666,8 @@ func xaTrValidImplMethodsP(_ ms: Any?) -> Any? {
     } else if (pairp(ms.0) &&
         xaProperListP(ms.0) != nil &&
         xaListLen(ms.0) == 2 &&
-        xaTrMetaStrP(nth(0, ms.0)) != nil &&
-        xaTrMetaStrP(nth(1, ms.0)) != nil) {
+        (xaTrMetaStrP(nth(0, ms.0))) != nil &&
+        (xaTrMetaStrP(nth(1, ms.0))) != nil) {
         return xaTrValidImplMethodsP(ms.1)
     } else {
         return nil
@@ -2678,29 +2679,30 @@ func xaTrValidImplMethodsP(_ ms: Any?) -> Any? {
 /// `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
 func xaTrValidMetaP(_ m: Any?) -> Any? {
     let h = stringDowncase(String(m.0))
-    if xaStrIn(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat") != nil {
+    if (xaStrIn(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat")) != nil {
         return xaTrmpValidMetaP(m)
     } else if h == "__xa_trait_meta" {
         return (xaProperListP(m) != nil &&
             xaListLen(m) >= 5 &&
             xaListLen(m) <= 6 &&
-            xaTrMetaStrP(nth(1, m)) != nil &&
-            xaTrMetaStrP(nth(2, m)) != nil &&
-            xaTrMetaStrP(nth(3, m)) != nil &&
+            (xaTrMetaStrP(nth(1, m))) != nil &&
+            (xaTrMetaStrP(nth(2, m))) != nil &&
+            (xaTrMetaStrP(nth(3, m))) != nil &&
             pairp(nth(4, m)) &&
-            xaProperListP(nth(4, m)) != nil &&
-            xaTrValidMethodsP(nth(4, m)) != nil &&
-            (xaListLen(m) == 5 || (xaProperListP(nth(5, m)) != nil && xaTrValidSupersP(nth(5, m)) != nil)))
+            (xaProperListP(nth(4, m))) != nil &&
+            (xaTrValidMethodsP(nth(4, m))) != nil &&
+            (xaListLen(m) == 5 ||
+                ((xaProperListP(nth(5, m))) != nil && (xaTrValidSupersP(nth(5, m))) != nil)))
     } else if h == "__xa_impl_meta" {
         return (xaProperListP(m) != nil &&
             xaListLen(m) >= 4 &&
             xaListLen(m) <= 5 &&
-            xaTrMetaStrP(nth(1, m)) != nil &&
-            xaTrMetaStrP(nth(2, m)) != nil &&
+            (xaTrMetaStrP(nth(1, m))) != nil &&
+            (xaTrMetaStrP(nth(2, m))) != nil &&
             pairp(nth(3, m)) &&
-            xaProperListP(nth(3, m)) != nil &&
-            xaTrValidImplMethodsP(nth(3, m)) != nil &&
-            (xaListLen(m) == 4 || xaTrValidImplConsP(nth(4, m)) != nil))
+            (xaProperListP(nth(3, m))) != nil &&
+            (xaTrValidImplMethodsP(nth(3, m))) != nil &&
+            (xaListLen(m) == 4 || (xaTrValidImplConsP(nth(4, m))) != nil))
     } else {
         return nil
     }
@@ -2784,7 +2786,7 @@ func xaTgxDefName(_ f: Any?) -> Any? {
         symbolp(f.0) &&
         pairp(f.1) &&
         pairp(f.1.1) &&
-        xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local") != nil) {
+        (xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local")) != nil) {
         return xaTrDefName(f)
     } else {
         return nil
@@ -2808,7 +2810,7 @@ func xaTgxDefTable(_ forms: Any?, _ acc: Any?) -> Any? {
 
 /// Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
 func xaTgxPubP(_ f: Any?, _ nm: Any?, _ privmap: Any?) -> Any? {
-    return (xaStrIn(stringDowncase(String(f.0)), "def", "defun") != nil &&
+    return ((xaStrIn(stringDowncase(String(f.0)), "def", "defun")) != nil &&
         (privmap == nil || (xaModPrivHit(nm, privmap)) == nil))
 }
 
@@ -2876,7 +2878,7 @@ func xaTgxClosure(_ work: Any?, _ dtab: Any?, _ ts: Any?, _ fs: Any?) -> Any? {
         return (ts, fs)
     } else {
         let nm = work.0
-        if xaSbHasP(nm, ts) != nil {
+        if (xaSbHasP(nm, ts)) != nil {
             return xaTgxClosure(work.1, dtab, ts, fs)
         } else {
             let r = xaTgxClassify(xaTgxDefSyms((xaAvlGet(nm, dtab)).1), nm, dtab, work.1, fs)
@@ -2894,14 +2896,14 @@ func xaTgxLinkableP(_ nm: Any?, _ f: Any?, _ privmap: Any?) -> Any? {
     return (xaProperListP(ps) != nil &&
         xaRestMarkerIdx(ps, 0) < 0 &&
         (pairp(hdr) == nil || xaXifHdrHasEffvarP(hdr.1) == nil) &&
-        (xaTgxPubP(f, nm, privmap) != nil || stringFind(nm, "/", 0) > 0))
+        ((xaTgxPubP(f, nm, privmap)) != nil || stringFind(nm, "/", 0) > 0))
 }
 
 /// Tests every function of a closure with `xa-tgx-linkable-p`.
 func xaTgxAllLinkableP(_ ks: Any?, _ dtab: Any?, _ privmap: Any?) -> Any? {
     if ks == nil {
         return true
-    } else if xaTgxLinkableP(ks.0, (xaAvlGet(ks.0, dtab)).1, privmap) != nil {
+    } else if (xaTgxLinkableP(ks.0, (xaAvlGet(ks.0, dtab)).1, privmap)) != nil {
         return xaTgxAllLinkableP(ks.1, dtab, privmap)
     } else {
         return nil
@@ -2927,7 +2929,7 @@ func xaTgxPubRoots(_ ks: Any?, _ dtab: Any?, _ privmap: Any?, _ acc: Any?) -> An
             ks.1,
             dtab,
             privmap,
-            ((xaTgxTmplP(f) != nil && xaTgxPubP(f, ks.0, privmap) != nil) ? (ks.0, acc) : acc)
+            ((xaTgxTmplP(f) != nil && (xaTgxPubP(f, ks.0, privmap)) != nil) ? (ks.0, acc) : acc)
         )
     }
 }
@@ -2956,7 +2958,7 @@ func xaTgxPlanRoots(_ roots: Any?, _ dtab: Any?, _ privmap: Any?, _ ts: Any?, _ 
 func xaTgxFirstUnlinkable(_ ks: Any?, _ dtab: Any?, _ privmap: Any?) -> Any? {
     if ks == nil {
         return nil
-    } else if xaTgxLinkableP(ks.0, (xaAvlGet(ks.0, dtab)).1, privmap) != nil {
+    } else if (xaTgxLinkableP(ks.0, (xaAvlGet(ks.0, dtab)).1, privmap)) != nil {
         return xaTgxFirstUnlinkable(ks.1, dtab, privmap)
     } else {
         return ks.0
@@ -2988,16 +2990,16 @@ func xaTgxNoneRecords(_ bad: Any?, _ acc: Any?) -> Any? {
 func xaTgxLinkEntry(_ nm: Any?, _ f: Any?, _ privmap: Any?) -> Any? {
     let ps = nth(2, f)
     let sig = xaSplitDefunSig(f.1.1.1)
-    let caps = (nth(2, sig) != nil ? ((xaParseFnCapSpecIn(nth(3, sig), nil)).0).0 : nil)
+    let caps = ((nth(2, sig)) != nil ? ((xaParseFnCapSpecIn(nth(3, sig), nil)).0).0 : nil)
     let sp = xaXifStripParams(ps, nil)
-    let ctail = (nth(2, sig) != nil ? [nth(3, sig), nil] : [nil])
-    let stub = ("defun", (nth(1, f), (sp, (nth(0, sig) != nil ? ("->", (nth(1, sig), ctail)) : ctail))))
+    let ctail = ((nth(2, sig)) != nil ? [nth(3, sig), nil] : [nil])
+    let stub = ("defun", (nth(1, f), (sp, ((nth(0, sig)) != nil ? ("->", (nth(1, sig), ctail)) : ctail))))
     return [
         nm,
         xaXifParamCount(ps, 0),
         xaXaoPuMask((xaParseParamUniques(ps, nil, nil)).0, 0, 0),
         xaCapsToMask(caps),
-        (xaTgxPubP(f, nm, privmap) != nil ? true : nil),
+        ((xaTgxPubP(f, nm, privmap)) != nil ? true : nil),
         stub
     ]
 }
@@ -3031,7 +3033,7 @@ func xaTgxRecords(_ ks: Any?, _ dtab: Any?, _ privmap: Any?, _ acc: Any?) -> Any
             ([
                 "__xa_tgen_meta",
                 ks.0,
-                (xaTgxPubP(f, ks.0, privmap) != nil ? true : nil),
+                ((xaTgxPubP(f, ks.0, privmap)) != nil ? true : nil),
                 f,
                 xaTgxLinks(xaTgxDefSyms(f), ks.0, dtab, privmap, nil),
                 xaTgxFrees(f, dtab)
@@ -3081,7 +3083,7 @@ func xaTgxPrivateFns(_ ks: Any?, _ dtab: Any?, _ privmap: Any?, _ acc: Any?) -> 
             ks.1,
             dtab,
             privmap,
-            (xaTgxPubP((xaAvlGet(ks.0, dtab)).1, ks.0, privmap) != nil ? acc : (ks.0, acc))
+            ((xaTgxPubP((xaAvlGet(ks.0, dtab)).1, ks.0, privmap)) != nil ? acc : (ks.0, acc))
         )
     }
 }
@@ -3117,9 +3119,9 @@ func xaTgxMaybeP(_ forms: Any?) -> Any? {
         return nil
     } else if (pairp(forms.0) && symbolp(forms.0.0) && pairp(forms.0.1)) {
         let hn = stringDowncase(String(forms.0.0))
-        if (xaStrIn(hn, "def", "defun") != nil && xaTrCparamHdrP(nth(1, forms.0)) != nil) {
+        if ((xaStrIn(hn, "def", "defun")) != nil && (xaTrCparamHdrP(nth(1, forms.0))) != nil) {
             return true
-        } else if xaTrxuMaybeFormP(hn, forms.0) != nil {
+        } else if (xaTrxuMaybeFormP(hn, forms.0)) != nil {
             return true
         } else if (hn == "module" && xaProperListP(forms.0) != nil) {
             return xaTgxMaybeP(xaAppendFast(forms.0.1.1, forms.1))
@@ -3206,7 +3208,7 @@ func xaTgxIfaceRecordsCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ privmap:
 func xaTgxTriggerNames(_ recs: Any?, _ acc: Any?) -> Any? {
     if recs == nil {
         return acc
-    } else if (xaStrIn(stringDowncase(String(recs.0.0)), "__xa_tgen_meta", "__xa_tgen_none") != nil &&
+    } else if ((xaStrIn(stringDowncase(String(recs.0.0)), "__xa_tgen_meta", "__xa_tgen_none")) != nil &&
         stringp(nth(1, recs.0))) {
         return xaTgxTriggerNames(recs.1, (nth(1, recs.0), acc))
     } else {
@@ -3220,7 +3222,7 @@ func xaTgxPickItems(_ items: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let it = items.0
-        let m = ((xaXifItemKindP(it, "xif-meta") != nil && pairp(it.1)) ? nth(1, it) : nil)
+        let m = (((xaXifItemKindP(it, "xif-meta")) != nil && pairp(it.1)) ? nth(1, it) : nil)
         return xaTgxPickItems(
             items.1,
             ((xaTgxMetaP(m) != nil || xaTrxuTdefHeadP(xaTrxuHead(m)) != nil) ? (m, acc) : acc)
@@ -3235,7 +3237,7 @@ func xaTgxMetaP(_ m: Any?) -> Any? {
     return (pairp(m) &&
         symbolp(m.0) &&
         m.0 != nil &&
-        (xaStrIn(stringDowncase(String(m.0)), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry") != nil ||
+        ((xaStrIn(stringDowncase(String(m.0)), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry")) != nil ||
             xaTrxuPimplHeadP(stringDowncase(String(m.0))) != nil))
 }
 
@@ -3259,7 +3261,7 @@ func xaTgxSplitNone(_ recs: Any?, _ ts: Any?, _ ns: Any?) -> Any? {
 func xaTgxChkNone(_ ns: Any?, _ used: Any?) -> Any? {
     if ns == nil {
         return true
-    } else if xaSbHasP(nth(1, ns.0), used) != nil {
+    } else if (xaSbHasP(nth(1, ns.0), used)) != nil {
         fatalError("Trait error: constrained generic " + nth(1, ns.0) + " of a separately compiled unit cannot be instantiated across units: " + nth(2, ns.0))
     } else {
         return xaTgxChkNone(ns.1, used)
@@ -3273,7 +3275,7 @@ func xaTgxValidNoneP(_ m: Any?) -> Any? {
         xaListLen(m) == 3 &&
         symbolp(m.0) &&
         xaTgxNoneP(m) != nil &&
-        xaTgxValidNameP(nth(1, m)) != nil &&
+        (xaTgxValidNameP(nth(1, m))) != nil &&
         stringp(nth(2, m)) &&
         Int64((nth(2, m)).count) > 0)
 }
@@ -3297,7 +3299,7 @@ func xaTgxPrivP(_ nm: Any?, _ pub: Any?, _ mods: Any?) -> Any? {
 /// Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
 /// in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
 func xaTgxChkCapture(_ nm: Any?, _ own: Any?) -> Any? {
-    if xaSbHasP(nm, own) != nil {
+    if (xaSbHasP(nm, own)) != nil {
         fatalError("Trait error: this unit defines " + nm + ", which a constrained generic of a separately compiled unit calls; rename the local definition")
     } else {
         return true
@@ -3331,7 +3333,7 @@ func xaTgxLinkPrivs(_ ls: Any?, _ own: Any?, _ mods: Any?, _ priv: Any?) -> Any?
             ls.1,
             own,
             mods,
-            (xaTgxPrivP(nth(0, e), nth(4, e), mods) != nil ? xaAvlPut(nth(0, e), true, priv) : priv)
+            ((xaTgxPrivP(nth(0, e), nth(4, e), mods)) != nil ? xaAvlPut(nth(0, e), true, priv) : priv)
         )
     }
 }
@@ -3355,7 +3357,7 @@ func xaTgxImports(_ recs: Any?, _ own: Any?, _ mods: Any?, _ defs: Any?, _ priv:
         let nm = nth(1, r)
         let _cap = xaTgxChkCapture(nm, own)
         let _fcap = xaTgxChkCaptureAll(nth(5, r), own)
-        let priv1 = (xaTgxPrivP(nm, nth(2, r), mods) != nil ? xaAvlPut(nm, true, priv) : priv)
+        let priv1 = ((xaTgxPrivP(nm, nth(2, r), mods)) != nil ? xaAvlPut(nm, true, priv) : priv)
         return xaTgxImports(
             recs.1,
             own,
@@ -3370,7 +3372,7 @@ func xaTgxImports(_ recs: Any?, _ own: Any?, _ mods: Any?, _ defs: Any?, _ priv:
 func xaTgxFirstPriv(_ ks: Any?, _ priv: Any?) -> Any? {
     if ks == nil {
         return nil
-    } else if xaSbHasP(ks.0, priv) != nil {
+    } else if (xaSbHasP(ks.0, priv)) != nil {
         return ks.0
     } else {
         return xaTgxFirstPriv(ks.1, priv)
@@ -3413,7 +3415,7 @@ func xaTgxGlobalize(_ forms: Any?, _ names: Any?, _ acc: Any?) -> Any? {
         return xaTgxGlobalize(
             forms.1,
             names,
-            (((nm != nil && xaSbHasP(nm, names) != nil) ? ("defun", f.1) : f), acc)
+            (((nm != nil && (xaSbHasP(nm, names)) != nil) ? ("defun", f.1) : f), acc)
         )
     }
 }
@@ -3502,15 +3504,15 @@ func xaTgxValidDefP(_ f: Any?, _ nm: Any?) -> Any? {
         xaListLen(f) >= 4 &&
         symbolp(f.0) &&
         f.0 != nil &&
-        xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local") != nil &&
+        (xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local")) != nil &&
         pairp(nth(1, f)) &&
-        xaProperListP(nth(1, f)) != nil &&
+        (xaProperListP(nth(1, f))) != nil &&
         symbolp((nth(1, f)).0) &&
         ((nth(1, f)).0) != nil &&
         stringDowncase(String((nth(1, f)).0)) == nm &&
-        xaTgxValidTpsP((nth(1, f)).1) != nil &&
-        xaTrCparamHdrP(nth(1, f)) != nil &&
-        xaProperListP(nth(2, f)) != nil &&
+        (xaTgxValidTpsP((nth(1, f)).1)) != nil &&
+        (xaTrCparamHdrP(nth(1, f))) != nil &&
+        (xaProperListP(nth(2, f))) != nil &&
         xaTgxHasBodyP(f.1.1.1) != nil)
 }
 
@@ -3536,18 +3538,18 @@ func xaTgxValidLinksP(_ ls: Any?, _ mod: Any?) -> Any? {
         return (pairp(e) &&
             xaProperListP(e) != nil &&
             xaListLen(e) == 6 &&
-            xaTgxValidNameP(nth(0, e)) != nil &&
+            (xaTgxValidNameP(nth(0, e))) != nil &&
             xaTrNameMod(nth(0, e)) == mod &&
-            xaTgxFxInP(nth(1, e), 0, 4096) != nil &&
+            (xaTgxFxInP(nth(1, e), 0, 4096)) != nil &&
             numberp(nth(2, e)) &&
             (f64p(nth(2, e))) == nil &&
-            xaFixnumFits(nth(2, e)) != nil &&
+            (xaFixnumFits(nth(2, e))) != nil &&
             nth(2, e) >= 0 &&
-            xaTgxFxInP(nth(3, e), 0, 1024) != nil &&
+            (xaTgxFxInP(nth(3, e), 0, 1024)) != nil &&
             ((nth(4, e)) == nil || nth(4, e) == true) &&
             (mod != nil || nth(4, e) == true) &&
-            xaTgxValidStubP(nth(5, e), nth(0, e), nth(1, e)) != nil &&
-            xaTgxValidLinksP(ls.1, mod) != nil)
+            (xaTgxValidStubP(nth(5, e), nth(0, e), nth(1, e))) != nil &&
+            (xaTgxValidLinksP(ls.1, mod)) != nil)
     }
 }
 
@@ -3594,7 +3596,7 @@ func xaTgxValidStubP(_ st: Any?, _ nm: Any?, _ ar: Any?) -> Any? {
                     stringDowncase(String(hdr.0)) == nm &&
                     xaTgxAllSymsP(hdr.1) != nil))
         }()) != nil &&
-        xaProperListP(nth(2, st)) != nil &&
+        (xaProperListP(nth(2, st))) != nil &&
         xaRestMarkerIdx(nth(2, st), 0) < 0 &&
         xaXifParamCount(nth(2, st), 0) == ar)
 }
@@ -3607,11 +3609,11 @@ func xaTgxValidMetaP(_ m: Any?) -> Any? {
         xaListLen(m) == 6 &&
         symbolp(m.0) &&
         stringDowncase(String(m.0)) == "__xa_tgen_meta" &&
-        xaTgxValidNameP(nth(1, m)) != nil &&
+        (xaTgxValidNameP(nth(1, m))) != nil &&
         ((nth(2, m)) == nil || nth(2, m) == true) &&
-        xaTgxValidDefP(nth(3, m), nth(1, m)) != nil &&
-        xaTgxValidLinksP(nth(4, m), xaTrNameMod(nth(1, m))) != nil &&
-        xaTgxValidFreesP(nth(5, m)) != nil)
+        (xaTgxValidDefP(nth(3, m), nth(1, m))) != nil &&
+        (xaTgxValidLinksP(nth(4, m), xaTrNameMod(nth(1, m)))) != nil &&
+        (xaTgxValidFreesP(nth(5, m))) != nil)
 }
 
 /// Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
@@ -3629,7 +3631,7 @@ func xaTgxValidFreesP(_ xs: Any?) -> Any? {
 func xaTgxDropNames(_ names: Any?, _ set: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
-    } else if xaSbHasP(names.0, set) != nil {
+    } else if (xaSbHasP(names.0, set)) != nil {
         return xaTgxDropNames(names.1, set, acc)
     } else {
         return xaTgxDropNames(names.1, set, (names.0, acc))
@@ -3657,7 +3659,7 @@ func xaTgxChkStubsLoop(_ defs: Any?, _ used: Any?, _ ctx: Any?, _ acc: Any?) -> 
             defs.1,
             used,
             ctx,
-            ((hit != nil && xaSbHasP(xaTrChkName(nm), used) != nil) ? (xaTgxChkStub(nm, hit.1, ctx), acc) : acc)
+            ((hit != nil && (xaSbHasP(xaTrChkName(nm), used)) != nil) ? (xaTgxChkStub(nm, hit.1, ctx), acc) : acc)
         )
     }
 }
@@ -3668,9 +3670,9 @@ func xaTgxChkStub(_ nm: Any?, _ g: Any?, _ ctx: Any?) -> Any? {
     let hps = xaAppendFast(xaTrSyms(nth(10, g), nil), xaAppendFast(ab.1, xaTrEffSyms(nth(11, g), nil)))
     let nhdr = (sym(xaTrChkName(nm)), hps)
     let body = [["error", "unreachable: cross-unit template check stub"]]
-    let tail = (nth(5, g) != nil ? (nth(6, g), body) : body)
+    let tail = ((nth(5, g)) != nil ? (nth(6, g), body) : body)
     let ret = xaTratFixTy(nth(4, g), ab.0, ctx)
-    let full = (nth(3, g) != nil ? ("->", (xaTrSplitRet(ret).0, tail)) : tail)
+    let full = ((nth(3, g)) != nil ? ("->", (xaTrSplitRet(ret).0, tail)) : tail)
     return ("defun-local", (nhdr, (xaTrmpFixParams(nth(2, g), ab.0, ctx, nil), full)))
 }
 
@@ -3690,7 +3692,7 @@ func xaTgxExtItems(_ items: Any?) -> Any? {
 func xaTgxSigNames(_ items: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return acc
-    } else if (xaXifItemKindP(items.0, "xif-sig") != nil && stringp(nth(1, items.0))) {
+    } else if ((xaXifItemKindP(items.0, "xif-sig")) != nil && stringp(nth(1, items.0))) {
         return xaTgxSigNames(items.1, xaAvlPut(stringDowncase(nth(1, items.0)), true, acc))
     } else {
         return xaTgxSigNames(items.1, acc)
@@ -3713,7 +3715,7 @@ func xaTgxLinkSigItems(_ recs: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
 func xaTgxLinkSigOne(_ ls: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if pairp(ls) == nil {
         return (seen, acc)
-    } else if xaSbHasP(nth(0, ls.0), seen) != nil {
+    } else if (xaSbHasP(nth(0, ls.0), seen)) != nil {
         return xaTgxLinkSigOne(ls.1, seen, acc)
     } else {
         return xaTgxLinkSigOne(

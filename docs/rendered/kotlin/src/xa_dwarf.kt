@@ -87,7 +87,7 @@ fun xaDwZerosLoop(n: Any?, z: Any?): Any? {
 
 // True when `s` starts with `p`.
 fun xaDwPrefixP(s: Any?, p: Any?): Any? {
-    return (s.length >= p.length && stringEqAt(s, 0L, p) != null)
+    return (s.length >= p.length && (stringEqAt(s, 0L, p)) != null)
 }
 
 // Parse the decimal digits of `s` from `i` to the end (nil when any byte is not a digit or there are none).
@@ -215,7 +215,7 @@ fun xaDwReadSym(s: Any?, i: Any?, n: Any?): Any? {
             val e = xaDwSkipDelim(s, j + 1L, n, 124L)
             return Pair(stringDowncase(xaDwUnbar(s, j + 1L, e - 1L, null)), e)
         }
-        xaStdIsDelim(charCodeAt(s, j)) != null -> {
+        (xaStdIsDelim(charCodeAt(s, j))) != null -> {
             return null
         }
         else -> {
@@ -530,7 +530,7 @@ fun xaDwLinesMap(names: Any?, lines: Any?, file: Any?, m: Any?): Any? {
 // top-level form as ascending `(line . declaration-p)` pairs.
 fun xaDwScanSource(s: Any?, file: Any?, m: Any?): Any? {
     val n = s.length
-    val start = if (n >= 2L && stringEqAt(s, 0L, "#!") != null) xaStdTokComment(s, 2L, n) else 0L
+    val start = if (n >= 2L && (stringEqAt(s, 0L, "#!")) != null) xaStdTokComment(s, 2L, n) else 0L
     val r = xaDwScanTop(s, start, n, null, -1L, null)
     val ents = reverse(r[0])
     val fofs = reverse(r[2])
@@ -603,10 +603,10 @@ fun xaDwFnLabelP(lbl: Any?): Any? {
     return (stringp(lbl) &&
         lbl.length > 0L &&
         !(charCodeAt(lbl, 0L) == 46L) &&
-        !(xaDwPrefixP(lbl, "xjta_") != null) &&
-        !(xaDwPrefixP(lbl, "xjtb_") != null) &&
-        !(xaDwPrefixP(lbl, "xjtd_") != null) &&
-        !(xaDwPrefixP(lbl, "xdbg_") != null))
+        !((xaDwPrefixP(lbl, "xjta_")) != null) &&
+        !((xaDwPrefixP(lbl, "xjtb_")) != null) &&
+        !((xaDwPrefixP(lbl, "xjtd_")) != null) &&
+        !((xaDwPrefixP(lbl, "xdbg_")) != null))
 }
 
 // Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64).
@@ -650,7 +650,7 @@ fun xaDwFidNames(names: Any?, funs: Any?, m: Any?): Any? {
 // `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 // definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
 fun xaDwChunkSplit(l: Any?): Any? {
-    if (xaDwPrefixP(l, "_c") != null && l.length > 3L) {
+    if ((xaDwPrefixP(l, "_c")) != null && l.length > 3L) {
         val us = stringFind(l, "_", 2L)
         if (us > 2L && (xaDwDigits(substring(l, 0L, us), 2L)) != null) {
             return Pair(substring(l, 0L, us + 1L), substring(l, us + 1L, l.length))
@@ -672,11 +672,11 @@ fun xaDwLamOwners(lbls: Any?, m: Any?): Any? {
         val cs = if (stringp(l)) xaDwChunkSplit(l) else Pair("", "")
         val r = cs.second
         when {
-            xaDwPrefixP(r, "xclo_lam_t_") != null -> {
+            (xaDwPrefixP(r, "xclo_lam_t_")) != null -> {
                 val idx = xaDwDigits(r, 11L)
                 return xaDwLamOwners(lbls.second, if (idx == null) m else (m + (xaDwLamKey(cs.first, idx) to -1L)))
             }
-            xaDwPrefixP(r, "xclo_lam_f") != null -> {
+            (xaDwPrefixP(r, "xclo_lam_f")) != null -> {
                 val us = stringFind(r, "_", 10L)
                 val fid = if (us < 0L) null else xaDwDigits(substring(r, 0L, us), 10L)
                 val idx = if (us < 0L) null else xaDwDigits(r, us + 1L)
@@ -704,7 +704,7 @@ fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
         lbl == "xfn___air_top_init" -> {
             return "__air_top_init"
         }
-        xaDwPrefixP(xaDwChunkSplit(lbl).second, "xfn_lam_") != null -> {
+        (xaDwPrefixP(xaDwChunkSplit(lbl).second, "xfn_lam_")) != null -> {
             val cs = xaDwChunkSplit(lbl)
             val idx = xaDwDigits(cs.second, 8L)
             val ofid = if (idx == null) null else lamo[xaDwLamKey(cs.first, idx)]
@@ -727,7 +727,7 @@ fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
                 return (if (owner == null) "lambda" else owner) + ".lambda" + idx.toString()
             }
         }
-        xaDwPrefixP(lbl, "xfn_") != null -> {
+        (xaDwPrefixP(lbl, "xfn_")) != null -> {
             val fid = xaDwDigits(lbl, 4L)
             if (fid == null) {
                 return null
@@ -735,7 +735,7 @@ fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
                 return fidn[fid]
             }
         }
-        xaDwPrefixP(lbl, "xfn:") != null -> {
+        (xaDwPrefixP(lbl, "xfn:")) != null -> {
             return substring(lbl, 4L, lbl.length)
         }
         else -> {
@@ -749,7 +749,7 @@ fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
 fun xaDwStripLam(name: Any?, i: Any?, best: Any?): Any? {
     val d = stringFind(name, ".lambda", i)
     if (d < 0L) {
-        if (best > 0L && xaDwDigits(name, best + 7L) != null) {
+        if (best > 0L && (xaDwDigits(name, best + 7L)) != null) {
             return substring(name, 0L, best)
         } else {
             return name
@@ -802,16 +802,16 @@ fun xaDwPrimaryLabel(lbls: Any?, best: Any?): Any? {
         best == null -> {
             return xaDwPrimaryLabel(lbls.second, lbls.first)
         }
-        (xaDwPrefixP(lbls.first, "xfn") != null && !(xaDwPrefixP(best, "xfn") != null)) -> {
+        ((xaDwPrefixP(lbls.first, "xfn")) != null && !((xaDwPrefixP(best, "xfn")) != null)) -> {
             return xaDwPrimaryLabel(lbls.second, lbls.first)
         }
-        (xaDwPrefixP(best, "xfn") != null && !(xaDwPrefixP(lbls.first, "xfn") != null)) -> {
+        ((xaDwPrefixP(best, "xfn")) != null && !((xaDwPrefixP(lbls.first, "xfn")) != null)) -> {
             return xaDwPrimaryLabel(lbls.second, best)
         }
         lbls.first.length < best.length -> {
             return xaDwPrimaryLabel(lbls.second, lbls.first)
         }
-        (lbls.first.length == best.length && xaDwStrLessP(lbls.first, best, 0L) != null) -> {
+        (lbls.first.length == best.length && (xaDwStrLessP(lbls.first, best, 0L)) != null) -> {
             return xaDwPrimaryLabel(lbls.second, lbls.first)
         }
         else -> {
@@ -929,7 +929,7 @@ fun xaDwRecFid(lbls: Any?): Any? {
         lbls == null -> {
             return -1L
         }
-        (xaDwPrefixP(lbls.first, "xfn_") != null && xaDwDigits(lbls.first, 4L) != null) -> {
+        ((xaDwPrefixP(lbls.first, "xfn_")) != null && (xaDwDigits(lbls.first, 4L)) != null) -> {
             return xaDwDigits(lbls.first, 4L)
         }
         else -> {
@@ -1195,7 +1195,7 @@ fun xaDwRtEntries(s: Any?, i: Any?, n: Any?, a64: Any?, acc: Any?): Any? {
                 e,
                 n,
                 a64,
-                if (b >= n || xaStdIsDelim(charCodeAt(s, b)) != null) acc else Pair(Pair(substring(s, b, e), j), acc)
+                if (b >= n || (xaStdIsDelim(charCodeAt(s, b))) != null) acc else Pair(Pair(substring(s, b, e), j), acc)
             )
         }
         else -> {
@@ -1320,7 +1320,7 @@ fun xaDwMapFind(maps: Any?, p: Any?): Any? {
         maps == null -> {
             return null
         }
-        xaDwDirPrefixP(p, maps.first.first) != null -> {
+        (xaDwDirPrefixP(p, maps.first.first)) != null -> {
             return maps.first
         }
         else -> {
@@ -1333,7 +1333,7 @@ fun xaDwMapFind(maps: Any?, p: Any?): Any? {
 fun xaDwDirPrefixP(p: Any?, old: Any?): Any? {
     val n = old.length
     return (n > 0L &&
-        xaDwPrefixP(p, old) != null &&
+        (xaDwPrefixP(p, old)) != null &&
         (n == p.length || charCodeAt(old, n - 1L) == 47L || charCodeAt(p, n) == 47L))
 }
 
@@ -1372,7 +1372,7 @@ fun xaDwRelAll(root: Any?, ps: Any?, acc: Any?): Any? {
         return xaDwRelAll(
             root,
             ps.second,
-            Pair(if (r != null && xaDwPrefixP(p, r) != null) substring(p, r.length, p.length) else p, acc)
+            Pair(if (r != null && (xaDwPrefixP(p, r)) != null) substring(p, r.length, p.length) else p, acc)
         )
     }
 }
@@ -1388,7 +1388,7 @@ fun xaDwDisplay(dbg: Any?): Any? {
     return listOf(
         xaDwMapPath(maps, cdir),
         xaDwMapAll(maps, xaDwNormAll(nth(1L, dbg), null), null),
-        if (stringp(root) && xaDwMapFind(maps, root) != null) xaDwMapPath(maps, root) else ".",
+        if (stringp(root) && (xaDwMapFind(maps, root)) != null) xaDwMapPath(maps, root) else ".",
         xaDwRelAll(nth(4L, dbg), nth(2L, dbg), null)
     )
 }
@@ -1591,11 +1591,11 @@ fun xaDwStructFieldSpecs(s: Any?, i: Any?, n: Any?, dataP: Any?, tnames: Any?, a
             val items = xaDwListItems(s, j + 1L, n, null)
             val nxs = items.size
             val tailOk = (nxs == 2L ||
-                (nxs == 3L && (nth(2L, items)).second != null) ||
+                (nxs == 3L && ((nth(2L, items)).second) != null) ||
                 (nxs >= 3L && (nth(2L, items)).first == ":where"))
             val texprOk = (nxs >= 2L &&
-                ((nth(1L, items)).second != null ||
-                    xaDwTexprSymP((nth(1L, items)).first, tnames, tpset, pfx) != null))
+                (((nth(1L, items)).second) != null ||
+                    (xaDwTexprSymP((nth(1L, items)).first, tnames, tpset, pfx)) != null))
             when {
                 items == null -> {
                     return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, acc)
@@ -1723,7 +1723,7 @@ fun xaDwFormStructs(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, tnames: Any
                 val isRaw = (!(isGen != null) &&
                     nf >= 1L &&
                     nf <= 6L &&
-                    (xaDwAllFieldTyP(fs, "i64") != null || xaDwAllFieldTyP(fs, "f64") != null))
+                    ((xaDwAllFieldTyP(fs, "i64")) != null || (xaDwAllFieldTyP(fs, "f64")) != null))
                 val frecs = if (isRaw != null) xaDwMakeFieldRecs(fs, 16L, null, null) else xaDwMakeFieldRecs(fs, 24L, true, null)
                 val bsz = (if (isRaw != null) 16L else 24L) + (8L * nf)
                 return Pair(listOf(qn, "struct:" + stringDowncase(qn), bsz, frecs), acc)
@@ -1908,7 +1908,7 @@ fun xaDwTdeclTexts(txts: Any?, st: Any?): Any? {
     } else {
         val txt = txts.first
         val n = txt.length
-        val s0 = if (n >= 2L && stringEqAt(txt, 0L, "#!") != null) xaStdTokComment(txt, 2L, n) else 0L
+        val s0 = if (n >= 2L && (stringEqAt(txt, 0L, "#!")) != null) xaStdTokComment(txt, 2L, n) else 0L
         return xaDwTdeclTexts(txts.second, xaDwTdeclTop(txt, s0, n, st))
     }
 }
@@ -1920,7 +1920,7 @@ fun xaDwScanStructsTexts(txts: Any?, tnames: Any?, aliases: Any?, acc: Any?): An
     } else {
         val txt = txts.first
         val n = txt.length
-        val s0 = if (n >= 2L && stringEqAt(txt, 0L, "#!") != null) xaStdTokComment(txt, 2L, n) else 0L
+        val s0 = if (n >= 2L && (stringEqAt(txt, 0L, "#!")) != null) xaStdTokComment(txt, 2L, n) else 0L
         return xaDwScanStructsTexts(
             txts.second,
             tnames,
@@ -2304,7 +2304,7 @@ fun xaDwFilterVarBlocks(vs: Any?, used: Any?, acc: Any?): Any? {
         if (v.size > 8L && v[6] != null) {
             val s = v[7]
             val e = v[8]
-            if (xaDwRangeOverlapsP(s, e, used) != null) {
+            if ((xaDwRangeOverlapsP(s, e, used)) != null) {
                 return xaDwFilterVarBlocks(
                     vs.second,
                     used,
@@ -2873,10 +2873,10 @@ fun xaDwX64FfiFindPro(s: Any?, off: Any?, fnlen: Any?, evs: Any?): Any? {
         evs == null -> {
             return -1L
         }
-        run {
+        (run {
             val p = evs.first.first
-            (xaDwcPkKind(evs.first.second) == 1L && xaDwX64FfiProP(s, off, fnlen, p) != null)
-        } != null -> {
+            (xaDwcPkKind(evs.first.second) == 1L && (xaDwX64FfiProP(s, off, fnlen, p)) != null)
+        }) != null -> {
             return evs.first.first
         }
         else -> {
@@ -3161,7 +3161,7 @@ fun xaDwX64FfiFnOps(s: Any?, off: Any?, fnlen: Any?): Any? {
         return null
     } else {
         val tgts = xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs, fnlen, null, null)), -1L, null)
-        if (!(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, null) != null)) {
+        if (!((xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, null)) != null)) {
             return null
         } else {
             val pts = xaDwcDedup(xaDwcMergeAsc(Pair(0L, xaDwcEvPoints(evs, fnlen, null)), tgts, null), -1L, null)

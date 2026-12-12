@@ -2541,7 +2541,9 @@ func xaObjFsX64Tramp(d any, flbl any, idx any, fnLblMap any, td any, need any) a
 	params := xaFfiExpParams(d)
 	retTy := alStr(xaFfiExpRet(d))
 	onErr := xaFfiExpOnError(d)
-	clone0 := xaBeX64LeafCloneTry(d, flbl, idx, td)
+	untag0 := xaBeX64LeafUntagCloneTry(d, flbl, idx, td)
+	clone0 := func() any { if (untag0 == nil) { return xaBeX64LeafCloneTry(d, flbl, idx, td) }; return untag0 }()
+	untagP := (!(untag0 == nil))
 	clRes := func() any {
 		if (!(clone0 == nil)) {
 			return alCons(clone0, need)
@@ -2575,7 +2577,7 @@ func xaObjFsX64Tramp(d any, flbl any, idx any, fnLblMap any, td any, need any) a
 		g0a := alCons([]any{16, 11, "rt_lib_fs_guard"}, []any{[]any{0, cSym}})
 		g0 := func() any { if alTruthy(has64) { return g0a }; return alCons([]any{10, 11, 0}, g0a) }()
 		g1 := alCons([]any{5, "ne", lSlow}, xaBeX64LeafChkArgsTd(params, nil, g0))
-		g2 := xaBeX64LeafTagArgsTd(params, 0, 0, 0, nil, alCons([]any{0, lTag}, g1))
+		g2 := func() any { if alTruthy(untagP) { return alCons([]any{0, lTag}, g1) }; return xaBeX64LeafTagArgsTd(params, 0, 0, 0, nil, alCons([]any{0, lTag}, g1)) }()
 		s0 := alCons([]any{27, 11, 11}, []any{[]any{0, lSlow}})
 		s1 := func() any { if alTruthy(has64) { return alCons([]any{5, "ne", lOvf}, xaBeX64LeafChkArgsTd(params, nil, s0)) }; return s0 }()
 		s2 := func() any {
@@ -3318,7 +3320,9 @@ func xaObjFsA64Tramp(d any, flbl any, idx any, fnLblMap any, need any) any {
 	params := xaFfiExpParams(d)
 	retTy := alStr(xaFfiExpRet(d))
 	onErr := xaFfiExpOnError(d)
-	clone0 := xaBeA64LeafCloneTry(d, flbl, idx)
+	untag0 := xaBeA64LeafUntagCloneTry(d, flbl, idx)
+	clone0 := func() any { if (untag0 == nil) { return xaBeA64LeafCloneTry(d, flbl, idx) }; return untag0 }()
+	untagP := (!(untag0 == nil))
 	clRes := func() any {
 		if (!(clone0 == nil)) {
 			return alCons(clone0, need)
@@ -3371,7 +3375,7 @@ func xaObjFsA64Tramp(d any, flbl any, idx any, fnLblMap any, need any) any {
 			return alCons([]any{alSym("cbnz"), 9, lSlow}, __th_3)
 		}()
 		g1 := xaBeA64LeafCheckArgs(params, 0, lSlow, g0)
-		g2 := xaBeA64LeafTagArgs(params, 0, alCons([]any{alSym("lbl"), lTag}, g1))
+		g2 := func() any { if alTruthy(untagP) { return alCons([]any{alSym("lbl"), lTag}, g1) }; return xaBeA64LeafTagArgs(params, 0, alCons([]any{alSym("lbl"), lTag}, g1)) }()
 		s0 := xaBeA64LeafCheckArgs(params, 0, lOvf, []any{[]any{alSym("lbl"), lSlow}})
 		s1 := func() any {
 			__th_1 := s0

@@ -23,7 +23,7 @@ private fun xaAcrCAsmArgsMatch(args: Any?, types: Any?, table: Any?): Any? {
 private fun xaAcrCAsmSigOk(args: Any?, rets: Any?, table: Any?, rootsM: Any?): Any? {
     val root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
     return (root == null ||
-        (nth(2L, root) == rets && xaAcrCAsmArgsMatch(args.second, nth(1L, root), table) != null))
+        (nth(2L, root) == rets && (xaAcrCAsmArgsMatch(args.second, nth(1L, root), table)) != null))
 }
 
 // Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -34,7 +34,7 @@ private fun xaAcrCCheckAsmInsts(`is`: Any?, i: Any?, n: Any?, table: Any?, roots
         val ins = xaAirVInstAt(`is`, i)
         val op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != null &&
-            !(xaAcrCAsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM) != null)) {
+            !((xaAcrCAsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM)) != null)) {
             error("acr-compile: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrCCheckAsmInsts(`is`, i + 1L, n, table, rootsM)
@@ -53,7 +53,7 @@ private fun xaAcrCCheckAsmBlocks(bs: Any?, i: Any?, n: Any?, table: Any?, rets: 
         val op = xaAirTermOp(term)
         xaAcrCCheckAsmInsts(`is`, 0L, xaAirVNinsts(`is`), table, rootsM)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrCAsmSigOk(xaAirTermArgs(term), rets, table, rootsM) != null)) {
+            !((xaAcrCAsmSigOk(xaAirTermArgs(term), rets, table, rootsM)) != null)) {
             error("acr-compile: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrCCheckAsmBlocks(bs, i + 1L, n, table, rets, rootsM)
@@ -4249,7 +4249,7 @@ fun xaAcrSelftestFrameGuard(): Any? {
         !(mf == 4344L) -> {
             error("acr-frame-guard-selftest: max frame " + mf.toString() + " != 4344")
         }
-        !(xaAcrCQuadAfterP(pd, "acr_max_frame", 12345L) != null) -> {
+        !((xaAcrCQuadAfterP(pd, "acr_max_frame", 12345L)) != null) -> {
             error("acr-frame-guard-selftest: acr_max_frame was not patched")
         }
         !(xaListLen(pd) == xaListLen(dn)) -> {
@@ -4309,10 +4309,10 @@ fun xaAcrSelftestX64Android(): Any? {
         !(xaAcrOkP(vr) != null) -> {
             error("acr-x64-android-selftest: manifest failed: " + vr.second)
         }
-        xaAcrX64IrBadAndroidP(asmR15, listOf(158L, 56L, 435L, 425L, 426L, 427L, 441L), null) != null -> {
+        (xaAcrX64IrBadAndroidP(asmR15, listOf(158L, 56L, 435L, 425L, 426L, 427L, 441L), null)) != null -> {
             error("acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall")
         }
-        !(xaAcrX64IrBadAndroidP(asmLnx, listOf(158L), null) != null) -> {
+        !((xaAcrX64IrBadAndroidP(asmLnx, listOf(158L), null)) != null) -> {
             error("acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)")
         }
         else -> {
@@ -4364,8 +4364,8 @@ private fun xaAcrCCheckDekkerPeerWake(): Any? {
     val qlPat = listOf("<=", "ql", 2L)
     if (!(sp != null &&
         dl != null &&
-        xaAcrCFormHasSubP(listOf(sp), qlPat) != null &&
-        xaAcrCFormHasSubP(listOf(dl), qlPat) != null)) {
+        (xaAcrCFormHasSubP(listOf(sp), qlPat)) != null &&
+        (xaAcrCFormHasSubP(listOf(dl), qlPat)) != null)) {
         error("acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
     } else {
         return true

@@ -100,7 +100,7 @@ pub fn xa_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
         let rlex = xa_avl_put("result", true, lex);
-        let res_is_tp = ((!fntps.is_none()) && (!(xa_sb_has_p("result", fntps)).is_none()));
+        let res_is_tp = ((!fntps.is_none()) && (!((xa_sb_has_p("result", fntps)).is_none())));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
         if (pairp(t0) && al_truthy(&(xa_ref_ret_pred_form_p(p0, xa_mod_result_tn(env), fntps)))) {
             vec![xa_mod_rw_type_lex(t0, fntps, env, rlex), xa_mod_rw_expr(p0, rlex, env)]
@@ -437,7 +437,7 @@ pub fn xa_mfl_copyset(forms: Val, fv: Val, acc: Val) -> Val {
                     let hn = string_downcase(head(f).to_string());
                     ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
                 })) &&
-                (!(xa_sb_has_p(string_downcase(fn0.to_string()), fv)).is_none())) {
+                (!((xa_sb_has_p(string_downcase(fn0.to_string()), fv)).is_none()))) {
             xa_avl_put(string_downcase(fn0.to_string()), true, acc)
         } else {
             acc
@@ -451,7 +451,7 @@ pub fn xa_mod_rw_def_copy(f: Val, env: Val) -> Val {
     let hdr = nth(1, f);
     let fn0 = xa_def_hdr_name(hdr);
     let lowfn = (if fn0.is_none() { "" } else { string_downcase(fn0.to_string()) });
-    if ((!curmod.is_none()) && (!fn0.is_none()) && (!(xa_sb_has_p(lowfn, nth(10, env))).is_none())) {
+    if ((!curmod.is_none()) && (!fn0.is_none()) && (!((xa_sb_has_p(lowfn, nth(10, env))).is_none()))) {
         let mhsym = string_to_symbol(concat("__xa_mh_", lowfn));
         let mhhdr = (if pairp(hdr) { cons(mhsym, tail(hdr)) } else { mhsym });
         let cf = xa_mod_rw_def_form(cons(head(f), cons(mhhdr, tail(tail(f)))), xa_mod_env_mt(env));
@@ -676,7 +676,7 @@ pub fn xa_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: Val) -> Val {
         if symbolp(head(d)) {
             if al_truthy(&(xa_proper_list_p(d))) {
                 if al_truthy(&(xa_str_in(string_downcase(head(d).to_string()), "def", "defun", "def-", "defun-local"))) {
-                    (pairp(tail(d)) && (symbolp(nth(1, d)) && ((!(nth(1, d)).is_none()) && pairp(tail(tail(d))))))
+                    (pairp(tail(d)) && (symbolp(nth(1, d)) && ((!((nth(1, d)).is_none())) && pairp(tail(tail(d))))))
                 } else {
                     None
                 }
@@ -727,7 +727,7 @@ pub fn xa_mod_rw_assoc_decl(e: Val, curmod: Val, env: Val, tdisp: Val) -> Val {
     if (al_truthy(&(xa_proper_list_p(e))) &&
         pairp(tail(e)) &&
         symbolp(nth(1, e)) &&
-        (!(nth(1, e)).is_none())) {
+        (!((nth(1, e)).is_none()))) {
         cons(
             head(e),
             cons(
@@ -746,7 +746,7 @@ pub fn xa_mod_rw_assoc_bind(e: Val, env: Val) -> Val {
     if (al_truthy(&(xa_proper_list_p(e))) &&
         (xa_list_len(e) == 3) &&
         symbolp(nth(1, e)) &&
-        (!(nth(1, e)).is_none())) {
+        (!((nth(1, e)).is_none()))) {
         vec![
             head(e),
             xa_mod_rw_sym(nth(1, e), xa_nth_safe(11, env), true, env),
@@ -1110,7 +1110,7 @@ pub fn xa_mod_build_authcounts(stbl: Val, forms: Val, acc: Val) -> Val {
         if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
             if (((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) &&
-                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                 let low = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                 if (string_find(low, "/", 0) >= 0) {
                     xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(concat("fn:", low), acc))
@@ -1217,8 +1217,8 @@ pub fn xa_mod_imp_add_types(ks: Val, expmap: Val, typmap: Val, hasonly: Val, onl
         stbl
     } else {
         let k = head(ks);
-        if ((!(xa_sb_has_p(k, expmap)).is_none()) &&
-            (hasonly.is_none() || (!(xa_sb_has_p(k, onlyset)).is_none()))) {
+        if ((!((xa_sb_has_p(k, expmap)).is_none())) &&
+            (hasonly.is_none() || (!((xa_sb_has_p(k, onlyset)).is_none())))) {
             let thit = xa_avl_get(k, typmap);
             let ar = (if thit.is_none() { 0 } else { tail(thit) });
             xa_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, xa_avl_put(concat("__typ_decl:", k), vec![true, ar, None], stbl))
@@ -1293,7 +1293,7 @@ pub fn xa_mod_top_decl_defs(forms: Val, modmap: Val, stbl: Val, defs: Val) -> Va
             } else if ((hn == "trait") &&
                 pairp(nth(1, f)) &&
                 symbolp(head(nth(1, f))) &&
-                (!(head(nth(1, f))).is_none())) {
+                (!((head(nth(1, f))).is_none()))) {
                 xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(string_downcase((head(nth(1, f))).to_string()), true, defs))
             } else {
                 xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
@@ -1446,7 +1446,7 @@ pub fn xa_mod_exported_typ_pairs(ks: Val, typmap: Val, expmap: Val, acc: Val) ->
         reverse(acc)
     } else {
         let k = head(ks);
-        if (!(xa_sb_has_p(k, expmap)).is_none()) {
+        if (!((xa_sb_has_p(k, expmap)).is_none())) {
             xa_mod_exported_typ_pairs(tail(ks), typmap, expmap, cons(cons(k, tail(xa_avl_get(k, typmap))), acc))
         } else {
             xa_mod_exported_typ_pairs(tail(ks), typmap, expmap, acc)
@@ -1460,7 +1460,7 @@ pub fn xa_mod_exported_nullaries(ks: Val, adtset: Val, expmap: Val, acc: Val) ->
         reverse(acc)
     } else {
         let k = head(ks);
-        if ((!(xa_sb_has_p(k, expmap)).is_none()) && al_truthy(&(xa_mod_is_nullary_adt_p(k, adtset)))) {
+        if ((!((xa_sb_has_p(k, expmap)).is_none())) && al_truthy(&(xa_mod_is_nullary_adt_p(k, adtset)))) {
             xa_mod_exported_nullaries(tail(ks), adtset, expmap, cons(k, acc))
         } else {
             xa_mod_exported_nullaries(tail(ks), adtset, expmap, acc)
@@ -1474,7 +1474,7 @@ pub fn xa_mod_exported_macs(ks: Val, expmap: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let k = head(ks);
-        if (!(xa_sb_has_p(k, expmap)).is_none()) {
+        if (!((xa_sb_has_p(k, expmap)).is_none())) {
             xa_mod_exported_macs(tail(ks), expmap, cons(k, acc))
         } else {
             xa_mod_exported_macs(tail(ks), expmap, acc)
@@ -1554,7 +1554,8 @@ pub fn xa_mod_localize_priv_defs(forms: Val, privmap: Val, acc: Val) -> Val {
                 }))) {
             {
                 let fn0 = xa_def_hdr_name(nth(1, f));
-                if ((!fn0.is_none()) && (!(xa_mod_priv_hit(string_downcase(fn0.to_string()), privmap)).is_none())) {
+                if ((!fn0.is_none()) &&
+                    (!((xa_mod_priv_hit(string_downcase(fn0.to_string()), privmap)).is_none()))) {
                     cons(sym("defun-local"), tail(f))
                 } else {
                     f
@@ -1577,7 +1578,7 @@ pub fn xa_mod_filter_pub_defs(defs: Val, privmap: Val, dacc: Val, nset: Val) -> 
         let f = head(defs);
         let fn0 = (if (pairp(f) && pairp(tail(f))) { xa_def_hdr_name(nth(1, f)) } else { None });
         let low = (if fn0.is_none() { "" } else { string_downcase(fn0.to_string()) });
-        if ((!privmap.is_none()) && (!fn0.is_none()) && (!(xa_mod_priv_hit(low, privmap)).is_none())) {
+        if ((!privmap.is_none()) && (!fn0.is_none()) && (!((xa_mod_priv_hit(low, privmap)).is_none()))) {
             xa_mod_filter_pub_defs(tail(defs), privmap, dacc, nset)
         } else {
             xa_mod_filter_pub_defs(tail(defs), privmap, cons(f, dacc), (if fn0.is_none() { nset } else { xa_avl_put(low, true, nset) }))
@@ -1604,8 +1605,8 @@ pub fn xa_mod_any_vmeta_pub_p(vmeta: Val, pub_set: Val, pub_keys: Val) -> Val {
     } else {
         let vname = string_downcase(head(head(vmeta)));
         let vpfx = concat(vname, "-");
-        if ((!(xa_sb_has_p(vname, pub_set)).is_none()) ||
-            (!(xa_sb_has_p(concat(vname, "-p"), pub_set)).is_none()) ||
+        if ((!((xa_sb_has_p(vname, pub_set)).is_none())) ||
+            (!((xa_sb_has_p(concat(vname, "-p"), pub_set)).is_none())) ||
             al_truthy(&(xa_mod_any_key_prefix_p(pub_keys, vpfx, vpfx.len())))) {
             true
         } else {
@@ -1629,7 +1630,7 @@ pub fn xa_mod_filter_pub_metas(metas: Val, privmap: Val, pub_set: Val, pub_keys:
         } else {
             ""
         };
-        let in_sig = ((!sig_types.is_none()) && (!(xa_sb_has_p(nm, sig_types)).is_none()));
+        let in_sig = ((!sig_types.is_none()) && (!((xa_sb_has_p(nm, sig_types)).is_none())));
         let keep = (if (mh == "__xa_type_meta") { (if (xa_sb_has_p(nm, privmap)).is_none() { true } else { in_sig }) } else { (if al_truthy(&(xa_str_in(mh, "__xa_struct_meta", "__xa_newtype_meta"))) { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(&(in_sig))) {
             true
         } else {
@@ -1637,10 +1638,10 @@ pub fn xa_mod_filter_pub_metas(metas: Val, privmap: Val, pub_set: Val, pub_keys:
                 let mp = xa_split_mod_prefix(nm);
                 let mk = concat(head(mp), concat("make-", tail(mp)));
                 let spfx = concat(nm, "-");
-                if (!(xa_sb_has_p(mk, pub_set)).is_none()) {
+                if (!((xa_sb_has_p(mk, pub_set)).is_none())) {
                     true
                 } else {
-                    if (!(xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none()) {
+                    if (!((xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none())) {
                         true
                     } else {
                         xa_mod_any_key_prefix_p(pub_keys, spfx, spfx.len())
@@ -1650,7 +1651,7 @@ pub fn xa_mod_filter_pub_metas(metas: Val, privmap: Val, pub_set: Val, pub_keys:
         } } else { (if (mh == "__xa_data_meta") { if ((xa_sb_has_p(nm, privmap)).is_none() || al_truthy(&(in_sig))) {
             true
         } else {
-            if (!(xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none()) {
+            if (!((xa_sb_has_p(concat(nm, "-p"), pub_set)).is_none())) {
                 true
             } else {
                 if pairp(tail(tail(tail(m)))) {
@@ -2127,7 +2128,7 @@ pub fn xa_mod_chk_export_priv(syms: Val, privmap: Val) -> Val {
         let _ok = if symbolp(s) {
             {
                 let low = string_downcase(s.to_string());
-                if (!(xa_mod_priv_hit(low, privmap)).is_none()) {
+                if (!((xa_mod_priv_hit(low, privmap)).is_none())) {
                     panic!("{}", concat("Module error: cannot export private module symbol ", s.to_string()));
                 } else {
                     true
@@ -2285,7 +2286,7 @@ pub fn xa_mod_impl_members(xs: Val, acc: Val) -> Val {
                 al_truthy(&(xa_str_in(string_downcase(head(x).to_string()), "def", "defun", "def-", "defun-local"))) &&
                 pairp(tail(x)) &&
                 symbolp(nth(1, x)) &&
-                (!(nth(1, x)).is_none())) {
+                (!((nth(1, x)).is_none()))) {
             cons(string_downcase((nth(1, x)).to_string()), acc)
         } else {
             acc
@@ -2403,7 +2404,7 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                     };
                     let ownmod = xa_mod_own_of_def(lowfn, hassl, privmap);
                     let _ok = xa_mod_chk_defun_priv_in_ex(f, privmap, ownmod, chk_types_p);
-                    let nf = if (((hn == "defun") || (hn == "def")) && (!(xa_mod_priv_hit(lowfn, privmap)).is_none())) {
+                    let nf = if (((hn == "defun") || (hn == "def")) && (!((xa_mod_priv_hit(lowfn, privmap)).is_none()))) {
                         cons(sym("defun-local"), tail(f))
                     } else {
                         f
@@ -2720,7 +2721,7 @@ pub fn xa_mod_gen_sure_type_p(x: Val, hdr: Val, decls: Val) -> Val {
             } else {
                 al_or(
                     xa_mod_gen_builtin_type_p(s),
-                    || if (!(xa_avl_get(s, decls)).is_none()) {
+                    || if (!((xa_avl_get(s, decls)).is_none())) {
                         true
                     } else {
                         (if pairp(hdr) { xa_mod_gen_sym_in_p(s, tail(hdr)) } else { None })
@@ -3147,14 +3148,14 @@ pub fn xa_ta_valid_tparams_p(tps: Val, seen: Val) -> Val {
                     (en == "pure") ||
                     al_truthy(&(xa_cap_name_valid_p(en))) ||
                     al_truthy(&(xa_type_fbip_base_p(en))) ||
-                    (!(xa_sb_has_p(low, seen)).is_none())) {
+                    (!((xa_sb_has_p(low, seen)).is_none()))) {
                     None
                 } else {
                     xa_ta_valid_tparams_p(tail(tps), xa_avl_put(low, true, seen))
                 }
             } else if al_truthy(&(xa_prim_type_name_p(low))) {
                 None
-            } else if (!(xa_sb_has_p(low, seen)).is_none()) {
+            } else if (!((xa_sb_has_p(low, seen)).is_none())) {
                 None
             } else {
                 xa_ta_valid_tparams_p(tail(tps), xa_avl_put(low, true, seen))
@@ -3249,7 +3250,7 @@ pub fn xa_ta_seed_metas(ifm: Val, sdmap: Val, tamap: Val) -> Val {
                     vec![nth(2, m), nth(3, m), nth(4, m)]
                 };
                 let prev = xa_avl_get(nm, tamap);
-                if (!(xa_sb_has_p(nm, sdmap)).is_none()) {
+                if (!((xa_sb_has_p(nm, sdmap)).is_none())) {
                     panic!("{}", concat("Type error: type alias ", concat(nm, " conflicts with struct/data definition")));
                 } else if ((!prev.is_none()) && (!(tail(prev) == ent))) {
                     panic!("{}", concat("Type error: duplicate type alias ", nm));
@@ -3285,9 +3286,9 @@ pub fn xa_ta_collect_aliases(forms: Val, sdmap: Val, tamap: Val, order: Val) -> 
                     xa_rec_chk_decl_name(tname)
                 } else if al_truthy(&(xa_builtin_type_name_p(tname))) {
                     panic!("{}", concat("Type error: cannot redefine builtin type ", tname));
-                } else if (!(xa_sb_has_p(tname, tamap)).is_none()) {
+                } else if (!((xa_sb_has_p(tname, tamap)).is_none())) {
                     panic!("{}", concat("Type error: duplicate type alias ", tname));
-                } else if (!(xa_sb_has_p(tname, sdmap)).is_none()) {
+                } else if (!((xa_sb_has_p(tname, sdmap)).is_none())) {
                     panic!("{}", concat("Type error: type alias ", concat(tname, " conflicts with struct/data definition")));
                 } else {
                     xa_ta_collect_aliases(tail(forms), sdmap, xa_avl_put(tname, vec![ar, tps, tgt], tamap), cons(tname, order))
@@ -3349,7 +3350,7 @@ pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: V
                 let tgt = nth(2, ent);
                 if (ar > 0) {
                     panic!("{}", concat("Type error: Type alias ", concat(low, concat(" expects ", concat(ar.to_string(), (if (ar == 1) { " type argument, got 0" } else { " type arguments, got 0" }))))));
-                } else if (!(xa_sb_has_p(low, vis)).is_none()) {
+                } else if (!((xa_sb_has_p(low, vis)).is_none())) {
                     panic!("{}", concat("Type error: cyclic type alias ", low));
                 } else {
                     xa_ta_exp_eval(tgt, None, xa_avl_put(low, true, vis), sdmap, tamap, kstk, (steps + 1))
@@ -3387,7 +3388,7 @@ pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: V
                 let got = xa_list_len(args);
                 if (!(ar == got)) {
                     panic!("{}", concat("Type error: Type alias ", concat(hs, concat(" expects ", concat(ar.to_string(), concat((if (ar == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
-                } else if (!(xa_sb_has_p(hs, vis)).is_none()) {
+                } else if (!((xa_sb_has_p(hs, vis)).is_none())) {
                     panic!("{}", concat("Type error: cyclic type alias ", hs));
                 } else if args.is_none() {
                     xa_ta_exp_eval(tgt, None, xa_avl_put(hs, true, vis), sdmap, tamap, kstk, (steps + 1))
@@ -3509,7 +3510,7 @@ pub fn xa_ta_unwrap_nt(ty: Val, submap: Val, nts: Val) -> Val {
         pairp(tail(ty)) &&
         tail(tail(ty)).is_none() &&
         symbolp(nth(1, ty)) &&
-        (!(nth(1, ty)).is_none())) {
+        (!((nth(1, ty)).is_none()))) {
         let low = string_downcase((nth(1, ty)).to_string());
         if (al_truthy(&(xa_sb_has_p(low, nts))) && (xa_avl_get(low, submap)).is_none()) {
             nth(1, ty)
@@ -3555,9 +3556,9 @@ pub fn xa_ta_check_target(etgt: Val, declstbl: Val, tpset: Val) -> Val {
             } else {
                 true
             }
-        } else if ((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) {
+        } else if ((!tpset.is_none()) && (!((xa_sb_has_p(s, tpset)).is_none()))) {
             true
-        } else if (!(xa_lookup_tdecl_info(s, declstbl, None)).is_none()) {
+        } else if (!((xa_lookup_tdecl_info(s, declstbl, None)).is_none())) {
             true
         } else {
             panic!("{}", concat("Type error: unknown type ", s));
@@ -3971,7 +3972,7 @@ pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val)
         (xa_sym_type_quote_p(nth(1, rawret))).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
-        let res_is_tp = ((!submap.is_none()) && (!(xa_sb_has_p("result", submap)).is_none()));
+        let res_is_tp = ((!submap.is_none()) && (!((xa_sb_has_p("result", submap)).is_none())));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
         if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
@@ -3982,7 +3983,7 @@ pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val)
                 (ts == "?") ||
                 (ts == "tuple")) {
                 xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
-            } else if (!(xa_avl_get(ts, tamap)).is_none()) {
+            } else if (!((xa_avl_get(ts, tamap)).is_none())) {
                 let ar = nth(0, tail(xa_avl_get(ts, tamap)));
                 if ((ar == 1) && ment_res.is_none()) {
                     xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
@@ -3992,7 +3993,7 @@ pub fn xa_ta_rw_ret(rawret: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val)
                         xa_ta_rw_expr_eval(p0, submap, sdmap, tamap, tlim, None)
                     ]
                 }
-            } else if (!(xa_avl_get(ts, sdmap)).is_none()) {
+            } else if (!((xa_avl_get(ts, sdmap)).is_none())) {
                 let ar = tail(xa_avl_get(ts, sdmap));
                 if ((ar == 1) && ment_res.is_none()) {
                     xa_ta_rw_type(rawret, submap, sdmap, tamap, tlim)
@@ -4201,7 +4202,7 @@ pub fn xa_ta_expand_lim_d(forms: Val, ifm: Val, nodelim: Val) -> Val {
 pub fn xa_ta_chk_foreign_refined(low: Val, ent: Val) -> Val {
     if (pairp(ent) &&
         (xa_list_len(ent) == 4) &&
-        (!(nth(3, ent)).is_none()) &&
+        (!((nth(3, ent)).is_none())) &&
         (xa_ref_mark_shape_p(nth(3, ent))).is_none()) {
         panic!("{}", concat("Type error: refined type alias ", concat(low, " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
     } else {
@@ -4221,7 +4222,7 @@ pub fn xa_ta_mark_refined_metas(metas: Val, names: Val, acc: Val) -> Val {
                     al_truthy(&(xa_proper_list_p(m))) &&
                     (xa_list_len(m) == 5) &&
                     stringp(nth(1, m)) &&
-                    (!(xa_sb_get_val(string_downcase(nth(1, m)), names)).is_none())) {
+                    (!((xa_sb_get_val(string_downcase(nth(1, m)), names)).is_none()))) {
                 xa_append_fast(m, vec![xa_sb_get_val(string_downcase(nth(1, m)), names)])
             } else {
                 m

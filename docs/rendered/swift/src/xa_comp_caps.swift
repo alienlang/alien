@@ -61,12 +61,12 @@ func xaFncapAddCap(_ c: Any?, _ acc: Any?) -> Any? {
     if c == nil {
         return acc
     } else if stringp(c) {
-        if xaStrInListP(c, acc) != nil {
+        if (xaStrInListP(c, acc)) != nil {
             return acc
         } else {
             return (c, acc)
         }
-    } else if xaFncapCapMemberP(c, acc) != nil {
+    } else if (xaFncapCapMemberP(c, acc)) != nil {
         return acc
     } else {
         return (c, acc)
@@ -634,7 +634,7 @@ func xaFncapPureErrLamP(_ val: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
         xaListLen(val) == 5 &&
         symbolp(val.0) &&
         stringDowncase(String(val.0)) == "lambda" &&
-        xaFncapStubParamsOkP(nth(1, val)) != nil &&
+        (xaFncapStubParamsOkP(nth(1, val))) != nil &&
         symbolp(nth(2, val)) &&
         String(nth(2, val)) == "->" &&
         (xaSbHasP("error", bnd)) == nil &&
@@ -672,7 +672,7 @@ func xaFncapLetBndPeff(_ b: Any?, _ notc: Any?, _ bnd: Any?, _ funs: Any?) -> An
             if (pairp(val) &&
                 symbolp(val.0) &&
                 stringDowncase(String(val.0)) == "lambda" &&
-                (notc == nil || (!(funs == "no-funs") && xaFncapPureErrLamP(val, bnd, funs) != nil))) {
+                (notc == nil || (!(funs == "no-funs") && (xaFncapPureErrLamP(val, bnd, funs)) != nil))) {
                 return pe
             } else {
                 return nil
@@ -771,7 +771,7 @@ func xaFncapParamEff(_ rawt: Any?, _ decl: Any?) -> Any? {
         return direct
     } else {
         let pe = xaFncapRawtArgEff(rawt)
-        if (pairp(pe) && xaFncapEvarsAllInP(nth(2, pe), decl) != nil) {
+        if (pairp(pe) && (xaFncapEvarsAllInP(nth(2, pe), decl)) != nil) {
             return pe
         } else {
             return nil
@@ -783,7 +783,7 @@ func xaFncapParamEff(_ rawt: Any?, _ decl: Any?) -> Any? {
 func xaFncapEvarsAllInP(_ evs: Any?, _ target: Any?) -> Any? {
     if evs == nil {
         return true
-    } else if (stringp(evs.0) && xaStrInListP(evs.0, target) != nil) {
+    } else if (stringp(evs.0) && (xaStrInListP(evs.0, target)) != nil) {
         return xaFncapEvarsAllInP(evs.1, target)
     } else {
         return nil
@@ -887,7 +887,7 @@ func xaFncapFnRetEvarsP(_ fn: Any?, _ stypes: Any?) -> Any? {
     } else {
         let revs = xaFncapRawtEvars([ghit.1], nil)
         return (revs != nil &&
-            xaFncapEvarsAllInP(revs, xaFncapRawtEvars(ghit.0, nil)) != nil &&
+            (xaFncapEvarsAllInP(revs, xaFncapRawtEvars(ghit.0, nil))) != nil &&
             xaFncapRawtCallsEffP([ghit.1]) != nil)
     }
 }
@@ -919,7 +919,7 @@ func xaFncapRawtCallsEffP(_ stk: Any?) -> Any? {
                 } else {
                     return xaFncapRawtCallsEffP(rem)
                 }
-            } else if xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future") != nil {
+            } else if (xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future")) != nil {
                 return xaFncapRawtCallsEffP(xaRevPrepend(x.1, rem))
             } else if xaFncapRawtScalarP(hs) != nil {
                 return xaFncapRawtCallsEffP(rem)
@@ -932,7 +932,7 @@ func xaFncapRawtCallsEffP(_ stk: Any?) -> Any? {
 
 /// Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 func xaFncapRawtScalarP(_ s: Any?) -> Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             s,
             "i64",
             "f64",
@@ -947,8 +947,8 @@ func xaFncapRawtScalarP(_ s: Any?) -> Any? {
             "strbuf",
             "ext-bytes",
             "pid"
-        ) != nil ||
-        xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") != nil)
+        )) != nil ||
+        (xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != nil)
 }
 
 /// Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
@@ -1010,11 +1010,11 @@ func xaFncapEffTrackedP(_ e: Any?, _ bnd: Any?, _ stypes: Any?, _ depth: Any?) -
         let spec = xaGtypMfldSpec(e.1)
         return ((spec != nil &&
                 (xaSbHasP(String(spec.0), bnd)) == nil &&
-                xaFncapFnRetEvarsP(String(spec.0), stypes) != nil) ||
-            xaFncapEffTrackedP(nth(2, e), bnd, stypes, depth + 1) != nil)
+                (xaFncapFnRetEvarsP(String(spec.0), stypes)) != nil) ||
+            (xaFncapEffTrackedP(nth(2, e), bnd, stypes, depth + 1)) != nil)
     } else {
         let hn = stringDowncase(String(e.0))
-        if xaFncapFnRetEvarsP(hn, stypes) != nil {
+        if (xaFncapFnRetEvarsP(hn, stypes)) != nil {
             return true
         } else if xaBiName(hn) == "nth" {
             return xaFncapEffTrackedP(xaNthSafe(2, e), bnd, stypes, depth + 1)
@@ -1044,7 +1044,7 @@ func xaFncapNoret(_ bnd: Any?, _ effctx: Any?) -> Any? {
 /// `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
 func xaFncapRetCtorP(_ hn: Any?, _ bnd: Any?) -> Any? {
     return ((xaSbHasP(hn, bnd)) == nil &&
-        xaStrIn(
+        (xaStrIn(
             xaBiName(hn),
             "list",
             "vec",
@@ -1057,7 +1057,7 @@ func xaFncapRetCtorP(_ hn: Any?, _ bnd: Any?) -> Any? {
             "map-put",
             "__xa_raw_i64_struct",
             "__xa_raw_f64_struct"
-        ) != nil)
+        )) != nil)
 }
 
 /// Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
@@ -1078,7 +1078,7 @@ func xaFncapLetBndVal(_ b: Any?, _ rhs: Any?, _ bnd: Any?, _ funs: Any?, _ effct
     let pe = xaFncapLetBndPeff(b, xaNthSafe(3, effctx), bnd, funs)
     if pe != nil {
         return pe
-    } else if xaFncapEffTrackedCtxP(rhs, bnd, effctx) != nil {
+    } else if (xaFncapEffTrackedCtxP(rhs, bnd, effctx)) != nil {
         return "tracked-val"
     } else {
         return true
@@ -1089,7 +1089,7 @@ func xaFncapLetBndVal(_ b: Any?, _ rhs: Any?, _ bnd: Any?, _ funs: Any?, _ effct
 func xaFncapChkEvarsDecl(_ evars: Any?, _ effdeclSet: Any?, _ curfn: Any?, _ what: Any?) -> Any? {
     if evars == nil {
         return true
-    } else if (effdeclSet != nil && xaSbHasP(evars.0, effdeclSet) != nil) {
+    } else if (effdeclSet != nil && (xaSbHasP(evars.0, effdeclSet)) != nil) {
         return xaFncapChkEvarsDecl(evars.1, effdeclSet, curfn, what)
     } else {
         fatalError("Capability error in " + curfn + ": " + what + " requires effect !" + evars.0 + " not declared on " + curfn)
@@ -1124,7 +1124,7 @@ func xaFncapFmtMask(_ mask: Any?) -> Any? {
 func xaFncapAnyInListP(_ evs: Any?, _ targetList: Any?) -> Any? {
     if (evs == nil || targetList == nil) {
         return nil
-    } else if xaStrInListP(evs.0, targetList) != nil {
+    } else if (xaStrInListP(evs.0, targetList)) != nil {
         return true
     } else {
         return xaFncapAnyInListP(evs.1, targetList)
@@ -1220,7 +1220,7 @@ func xaFncapPureWorkerKindP(_ kind: Any?) -> Any? {
 func xaFncapScanPureArg(_ targ: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ st: Any?, _ sr: Any?) -> Any? {
     if (symbolp(targ) && (xaSbHasP(String(targ), bnd)) == nil) {
         let tn = String(targ)
-        if xaSbHasP(tn, funs) != nil {
+        if (xaSbHasP(tn, funs)) != nil {
             return (xaFncapStPmapfn(st, tn), sr)
         } else {
             let extP = xaExternCP(tn, stypes)
@@ -1250,8 +1250,8 @@ func xaFncapScanPureArg(_ targ: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _
         let _lhok = xaChkLamHdrTypes(lh)
         let nbnd = xaSymSetAddList(nth(1, lh), bnd)
         let lbody = nth(4, lh)
-        let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st) : st)
-        let st2 = ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? xaFncapStUniqBit(st1, 2) : st1)
+        let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st) : st)
+        let st2 = (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? xaFncapStUniqBit(st1, 2) : st1)
         return (xaFncapStPmaplam(st2, nbnd, lbody), sr)
     } else {
         return (xaFncapStPmaplam(st, bnd, [["funcall", nil]]), ((targ, bnd), sr))
@@ -1316,11 +1316,11 @@ func xaFncapScanHo(_ kind: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
             return xaFncapScanLoop(sr, funs, xaFncapStEvars(xaFncapStMask(st0, nth(1, pe)), nth(2, pe)), effctx)
         } else if (symbolp(targ) && (xaSbHasP(String(targ), bnd)) == nil) {
             let tn = String(targ)
-            if xaSbHasP(tn, funs) != nil {
+            if (xaSbHasP(tn, funs)) != nil {
                 return xaFncapScanLoop(
                     sr,
                     funs,
-                    xaFncapStCallee((xaFncapFnNomEvarsP(tn, nth(0, effctx)) != nil ? xaFncapStInd(st0) : st0), tn),
+                    xaFncapStCallee(((xaFncapFnNomEvarsP(tn, nth(0, effctx))) != nil ? xaFncapStInd(st0) : st0), tn),
                     effctx
                 )
             } else {
@@ -1348,14 +1348,25 @@ func xaFncapScanHo(_ kind: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
             let _lhok = xaChkLamHdrTypes(lh)
             let nbnd = xaSymSetAddList(nth(1, lh), bnd)
             let lbody = nth(4, lh)
-            let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st0) : st0)
-            let st2 = xaFncapStUniqBit(st1, ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? 10 : 8))
+            let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st0) : st0)
+            let st2 = xaFncapStUniqBit(
+                st1,
+                (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? 10 : 8)
+            )
             return xaFncapScanLoop(xaPushExprsWith(nbnd, sr, lbody), funs, st2, effctx)
         } else {
             return xaFncapScanLoop(
                 ((targ, nbd), sr),
                 funs,
-                ((kind == 3 && (xaNthSafe(3, effctx)) == nil && xaFncapEffTrackedCtxP(targ, bnd, effctx) != nil) ? xaFncapStIndTracked(st0) : xaFncapStInd(st0)),
+                ({
+                    if (kind == 3 &&
+                        (xaNthSafe(3, effctx)) == nil &&
+                        (xaFncapEffTrackedCtxP(targ, bnd, effctx)) != nil) {
+                        return xaFncapStIndTracked(st0)
+                    } else {
+                        return xaFncapStInd(st0)
+                    }
+                }()),
                 effctx
             )
         }
@@ -1438,8 +1449,8 @@ func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: An
                 let lh = xaParseLambdaHdr(a.1)
                 let _lhok = xaChkLamHdrTypes(lh)
                 let nbnd = xaSymSetAddList(nth(1, lh), bnd)
-                let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st) : st)
-                let st2 = ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? xaFncapStUniqBit(st1, 2) : st1)
+                let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st) : st)
+                let st2 = (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? xaFncapStUniqBit(st1, 2) : st1)
                 let st3 = xaFncapStTarg(st2, [callee, emask, eevars, "lam", [nbnd, nth(4, lh)], ecnt])
                 return xaFncapScanEffArgsLoop(callee, args.1, idx + 1, eps, bnd, funs, stypes, notc, st3, sr)
             } else if (symbolp(a) && (xaFncapBndPeff(String(a), bnd)) != nil) {
@@ -1447,7 +1458,7 @@ func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: An
                 return xaFncapScanEffArgsLoop(callee, args.1, idx + 1, eps, bnd, funs, stypes, notc, st1, sr)
             } else if (symbolp(a) && (xaSbHasP(String(a), bnd)) == nil) {
                 let sn = String(a)
-                if xaSbHasP(sn, funs) != nil {
+                if (xaSbHasP(sn, funs)) != nil {
                     return xaFncapScanEffArgsLoop(
                         callee,
                         args.1,
@@ -1527,7 +1538,7 @@ func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: An
                     stypes,
                     notc,
                     xaFncapStTarg(
-                        ((notc == nil && xaFncapEffTrackedP(a, bnd, stypes, 0) != nil) ? xaFncapStIndTracked(st) : xaFncapStInd(st)),
+                        ((notc == nil && (xaFncapEffTrackedP(a, bnd, stypes, 0)) != nil) ? xaFncapStIndTracked(st) : xaFncapStInd(st)),
                         [callee, emask, eevars, "dyn", nil, ecnt]
                     ),
                     ((a, bnd), sr)
@@ -1549,9 +1560,9 @@ func xaFncapContKind(_ a: Any?, _ bnd: Any?) -> Any? {
         return 0
     } else {
         let bn = xaBiName(String(a.0))
-        if xaStrIn(bn, "list", "vec", "__xa_vec_lit") != nil {
+        if (xaStrIn(bn, "list", "vec", "__xa_vec_lit")) != nil {
             return 1
-        } else if (xaStrIn(bn, "put", "map-put") != nil && xaListLen(a.1) == 3) {
+        } else if ((xaStrIn(bn, "put", "map-put")) != nil && xaListLen(a.1) == 3) {
             return 2
         } else {
             return 0
@@ -1636,7 +1647,7 @@ func xaFncapAllEffEps(_ xs: Any?, _ idx: Any?, _ pe: Any?, _ acc: Any?) -> Any? 
 func xaFncapCbTarget(_ args: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?) -> Any? {
     if (pairp(args) && symbolp(args.0) && args.0 != nil && (xaSbHasP(String(args.0), bnd)) == nil) {
         let tn = String(args.0)
-        if xaSbHasP(tn, funs) != nil {
+        if (xaSbHasP(tn, funs)) != nil {
             let eps = xaFncapCalleeEffParams(tn, stypes)
             if eps == nil {
                 return nil
@@ -1700,7 +1711,7 @@ func xaFncapScanHoCb(_ bn: Any?, _ cbt: Any?, _ args: Any?, _ bnd: Any?, _ rem: 
         xaPushExprsWith(abnd, rem, td.1)
     )
     let st1 = (bn == "funcall" ? pr.0 : xaFncapDynEffParams(tn, eps, npos, pr.0))
-    let st2 = (xaFncapFnNomEvarsP(tn, nth(0, effctx)) != nil ? xaFncapStInd(st1) : st1)
+    let st2 = ((xaFncapFnNomEvarsP(tn, nth(0, effctx))) != nil ? xaFncapStInd(st1) : st1)
     return xaFncapScanLoop(pr.1, funs, st2, effctx)
 }
 
@@ -1726,7 +1737,7 @@ func xaFncapMarkUqName(_ st: Any?, _ nm: Any?, _ effctx: Any?) -> Any? {
             return st
         } else if (up.0.index(forKey: nm) != nil) {
             return xaFncapStUniqBit(st, 16)
-        } else if (xaStrHasUpperP(nm, 0, Int64(nm.count)) != nil &&
+        } else if ((xaStrHasUpperP(nm, 0, Int64(nm.count))) != nil &&
             (up.1.index(forKey: stringDowncase(nm)) != nil)) {
             return xaFncapStUniqBit(st, 16)
         } else {
@@ -1742,7 +1753,7 @@ func xaFncapNamesInUpP(_ nms: Any?, _ up: Any?) -> Any? {
     } else {
         let nm = nms.0
         if ((up.0.index(forKey: nm) != nil) ||
-            (xaStrHasUpperP(nm, 0, Int64(nm.count)) != nil &&
+            ((xaStrHasUpperP(nm, 0, Int64(nm.count))) != nil &&
                 (up.1.index(forKey: stringDowncase(nm)) != nil))) {
             return true
         } else {
@@ -1762,7 +1773,7 @@ func xaFncapTargsInUpP(_ stk: Any?, _ up: Any?) -> Any? {
         let aval = nth(4, ta)
         if kind == "fn" {
             if ((up.0.index(forKey: aval) != nil) ||
-                (xaStrHasUpperP(aval, 0, Int64(aval.count)) != nil &&
+                ((xaStrHasUpperP(aval, 0, Int64(aval.count))) != nil &&
                     (up.1.index(forKey: stringDowncase(aval)) != nil))) {
                 return true
             } else {
@@ -1824,16 +1835,16 @@ func xaFncapRecNeedsUqP(_ rec1: Any?, _ fidx: Any?) -> Any? {
         return nil
     } else {
         let up = fidx[4]
-        return (xaFncapNamesInUpP(nth(2, rec1), up) != nil ||
-            xaFncapNamesInUpP(nth(6, rec1), up) != nil ||
-            ((nth(10, rec1)) != nil && xaFncapTargsInUpP(nth(10, rec1), up) != nil))
+        return ((xaFncapNamesInUpP(nth(2, rec1), up)) != nil ||
+            (xaFncapNamesInUpP(nth(6, rec1), up)) != nil ||
+            ((nth(10, rec1)) != nil && (xaFncapTargsInUpP(nth(10, rec1), up)) != nil))
     }
 }
 
 /// Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 /// `extern-c` calls, local effect variables, and callee typed-effect arguments.
 func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
-    let abnd = (((xaNthSafe(4, effctx)) == nil || xaFncapRetCtorP(hn, bnd) != nil) ? bnd : xaFncapNoret(bnd, effctx))
+    let abnd = (((xaNthSafe(4, effctx)) == nil || (xaFncapRetCtorP(hn, bnd)) != nil) ? bnd : xaFncapNoret(bnd, effctx))
     let s1 = xaFncapPushExprs(abnd, rem, args)
     let st_2 = xaFncapMarkUqName(st, hn, effctx)
     if ((hn == "__xa_b_xa-try" ||
@@ -1863,7 +1874,7 @@ func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
             } else {
                 return xaFncapScanLoop(s1, funs, xaFncapStInd(st_2), effctx)
             }
-        } else if xaExternCP(hn, nth(0, effctx)) != nil {
+        } else if (xaExternCP(hn, nth(0, effctx))) != nil {
             return xaFncapScanLoop(s1, funs, xaFncapStCap(st_2, "ffi"), effctx)
         } else {
             let frec = xaSbGetVal(hn, funs)
@@ -1915,7 +1926,7 @@ func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
                             pairp(args) &&
                             args.1 == nil &&
                             symbolp(args.0) &&
-                            xaSbHasP(" ?has_eff_bnd", bnd) != nil &&
+                            (xaSbHasP(" ?has_eff_bnd", bnd)) != nil &&
                             (xaFncapBndPeff(String(args.0), bnd)) != nil) {
                             return rem
                         } else {
@@ -2104,7 +2115,7 @@ func xaFncapVarDirectLoop(_ stk: Any?, _ nm: Any?) -> Any? {
                         return nil
                     } else {
                         let lh = xaParseLambdaHdr(args)
-                        if xaFncapSymInListP(nm, nth(1, lh)) != nil {
+                        if (xaFncapSymInListP(nm, nth(1, lh))) != nil {
                             return xaFncapVarDirectLoop(rem, nm)
                         } else {
                             return xaFncapVarDirectLoop(xaPushExprsWith(true, rem, nth(4, lh)), nm)
@@ -2187,12 +2198,15 @@ func xaFncapScanLetBnds(_ bnds: Any?, _ allb: Any?, _ body: Any?, _ obnd: Any?, 
                 ({
                     let lh = xaParseLambdaHdr(rhs.1)
                     return ((xaFncapLamHasEffParamP(nth(0, lh))) == nil &&
-                        xaFncapVarDirectLoop(xaPushExprsWith(nil, nil, body), nm) != nil)
+                        (xaFncapVarDirectLoop(xaPushExprsWith(nil, nil, body), nm)) != nil)
                 }()) != nil) {
                 let lh = xaParseLambdaHdr(rhs.1)
                 let lbnd = xaFncapBindLamParams(nth(0, lh), xaFncapNoret(obnd, effctx))
-                let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st) : st)
-                let st2 = xaFncapStUniqBit(st1, ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? 10 : 8))
+                let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st) : st)
+                let st2 = xaFncapStUniqBit(
+                    st1,
+                    (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? 10 : 8)
+                )
                 let stk1 = xaPushExprsWith(lbnd, stk, nth(4, lh))
                 return xaFncapScanLetBnds(
                     bnds.1,
@@ -2245,13 +2259,16 @@ func xaFncapScanLetstarBnds(_ bnds: Any?, _ body: Any?, _ cbnd: Any?, _ funs: An
                     return ((xaFncapLamHasEffParamP(nth(0, lh))) == nil &&
                         ({
                             let s0 = xaFncapDirectPushLetstar(tail, body, nm, nil, nil)
-                            return (!(s0 == "bad") && xaFncapVarDirectLoop(s0, nm) != nil)
+                            return (!(s0 == "bad") && (xaFncapVarDirectLoop(s0, nm)) != nil)
                         }()) != nil)
                 }()) != nil) {
                 let lh = xaParseLambdaHdr(rhs.1)
                 let lbnd = xaFncapBindLamParams(nth(0, lh), xaFncapNoret(cbnd, effctx))
-                let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st) : st)
-                let st2 = xaFncapStUniqBit(st1, ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? 10 : 8))
+                let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st) : st)
+                let st2 = xaFncapStUniqBit(
+                    st1,
+                    (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? 10 : 8)
+                )
                 let stk1 = xaPushExprsWith(lbnd, stk, nth(4, lh))
                 return xaFncapScanLetstarBnds(tail, body, xaAvlPut(nm, "local-lam", cbnd), funs, st2, stk1, effctx)
             } else {
@@ -2271,7 +2288,7 @@ func xaFncapScanLetstarBnds(_ bnds: Any?, _ body: Any?, _ cbnd: Any?, _ funs: An
 
 /// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
 func xaFncapPushSeq(_ bnd: Any?, _ stk: Any?, _ exprs: Any?, _ effctx: Any?) -> Any? {
-    if ((xaNthSafe(4, effctx)) == nil || xaSbHasP(" ?noret", bnd) != nil) {
+    if ((xaNthSafe(4, effctx)) == nil || (xaSbHasP(" ?noret", bnd)) != nil) {
         return xaPushExprsWith(bnd, stk, exprs)
     } else {
         return xaFncapPushBodyLoop(bnd, xaFncapNoret(bnd, effctx), exprs, stk)
@@ -2307,7 +2324,7 @@ func xaFncapPushIfRet(_ args: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) ->
         return stk
     } else {
         let skipTest = (symbolp(args.0) &&
-            xaSbHasP(" ?has_eff_bnd", bnd) != nil &&
+            (xaSbHasP(" ?has_eff_bnd", bnd)) != nil &&
             (xaFncapBndPeff(String(args.0), bnd)) != nil)
         if skipTest != nil {
             return xaFncapPushExprs(bnd, stk, args.1)
@@ -2384,10 +2401,10 @@ func xaFncapScanLoop(_ stk: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> A
                     fatalError("Capability error: " + nm + " cannot be used as first-class value (worker purity requires direct call)")
                 } else {
                     let st0 = xaFncapMarkUqName(st, nm, effctx)
-                    let rc = (xaExternCP(nm, nth(0, effctx)) != nil ? "ffi" : xaOpRequiredCap(nm))
+                    let rc = ((xaExternCP(nm, nth(0, effctx))) != nil ? "ffi" : xaOpRequiredCap(nm))
                     if rc != nil {
                         return xaFncapScanLoop(rem, funs, xaFncapStEscbi(st0, nm, rc), effctx)
-                    } else if xaSbHasP(nm, funs) != nil {
+                    } else if (xaSbHasP(nm, funs)) != nil {
                         return xaFncapScanLoop(rem, funs, xaFncapStEscfn(st0, nm), effctx)
                     } else {
                         return xaFncapScanLoop(rem, funs, st0, effctx)
@@ -2403,7 +2420,7 @@ func xaFncapScanLoop(_ stk: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> A
                     (!(nth(1, bv) == 0) || (nth(2, bv)) != nil)) {
                     let _evok = xaFncapChkEvarsDecl(nth(2, bv), nth(2, effctx), nth(1, effctx), "escaping " + nm)
                     let retok = ((xaSbHasP(" ?noret", bnd)) == nil &&
-                        xaFncapEvarsAllInP(nth(2, bv), xaNthSafe(4, effctx)) != nil)
+                        (xaFncapEvarsAllInP(nth(2, bv), xaNthSafe(4, effctx))) != nil)
                     let st1 = xaFncapStEvars(xaFncapStMask(st, nth(1, bv)), nth(2, bv))
                     return xaFncapScanLoop(
                         rem,
@@ -2467,11 +2484,14 @@ func xaFncapScanLoop(_ stk: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> A
                         return xaFncapScanLoop(rem, funs, st, effctx)
                     } else {
                         let lh = xaParseLambdaHdr(args)
-                        let _rtok = ((nth(2, lh) != nil && xaLamRetHasUniqP(nth(3, lh)) != nil) ? fatalError("Type error: uniqueness annotation ! is not supported in lambda return type") : true)
+                        let _rtok = (((nth(2, lh)) != nil && (xaLamRetHasUniqP(nth(3, lh))) != nil) ? fatalError("Type error: uniqueness annotation ! is not supported in lambda return type") : true)
                         let _lhok = xaChkLamHdrTypes(lh)
                         let nbnd = xaSymSetAddList(nth(1, lh), bnd)
-                        let st1 = (xaUqPsHasUniqP(nth(0, lh)) != nil ? xaFncapStUniq(st) : st)
-                        let st2 = xaFncapStUniqBit(st1, ((xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) ? 10 : 8))
+                        let st1 = ((xaUqPsHasUniqP(nth(0, lh))) != nil ? xaFncapStUniq(st) : st)
+                        let st2 = xaFncapStUniqBit(
+                            st1,
+                            (((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) ? 10 : 8)
+                        )
                         return xaFncapScanLoop(rem, funs, xaFncapStEsclam(st2, nbnd, nth(4, lh)), effctx)
                     }
                 case "cond":
@@ -2542,7 +2562,7 @@ func xaFncapEscbisMask(_ escbis: Any?, _ stypes: Any?, _ mask: Any?) -> Any? {
     if escbis == nil {
         return mask
     } else {
-        let rc = (xaExternCP(escbis.0, stypes) != nil ? "ffi" : xaOpRequiredCap(escbis.0))
+        let rc = ((xaExternCP(escbis.0, stypes)) != nil ? "ffi" : xaOpRequiredCap(escbis.0))
         return xaFncapEscbisMask(escbis.1, stypes, (rc == nil ? mask : mask | xaCapOneMask(rc)))
     }
 }
@@ -2563,8 +2583,8 @@ func xaFncapAnalyzeLamWork(_ work: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?
             nwork,
             funs,
             nth(0, lst) | caps,
-            (ind != nil || nth(3, lst) != nil),
-            (effesc != nil || nth(4, lst) != nil),
+            (ind != nil || (nth(3, lst)) != nil),
+            (effesc != nil || (nth(4, lst)) != nil),
             xaFncapUnionCaps(nth(2, lst), callist),
             xaFncapUnionCaps(nth(5, lst), escfns),
             xaFncapUnionCaps(nth(7, lst), pmapfns),
@@ -2612,8 +2632,8 @@ func xaFncapAnalyzeTargsLoop(_ todo: Any?, _ funs: Any?, _ effctx: Any?, _ ind: 
                 ntodo,
                 funs,
                 effctx,
-                (ind != nil || nth(1, lr) != nil),
-                (effesc != nil || nth(2, lr) != nil),
+                (ind != nil || (nth(1, lr)) != nil),
+                (effesc != nil || (nth(2, lr)) != nil),
                 xaFncapUnionCaps(nth(4, lr), escfns),
                 xaFncapUnionCaps(nth(5, lr), pmapfns),
                 xaAppendFast(nth(6, lr), pmaplams),
@@ -2668,8 +2688,8 @@ func xaFncapAnalyzeLams(_ lams: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?, _
         let atargs = nth(4, tr)
         let r = [
             nth(0, r0),
-            (nth(1, r0) != nil || nth(0, tr) != nil),
-            (nth(2, r0) != nil || nth(5, tr) != nil),
+            ((nth(1, r0)) != nil || (nth(0, tr)) != nil),
+            ((nth(2, r0)) != nil || (nth(5, tr)) != nil),
             nth(3, r0),
             xaFncapUnionCaps(nth(6, tr), nth(4, r0)),
             xaFncapUnionCaps(nth(1, tr), nth(5, r0)),
@@ -2683,7 +2703,7 @@ func xaFncapAnalyzeLams(_ lams: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?, _
             lams.1,
             funs,
             nth(0, r) | caps,
-            (ind != nil || nth(1, r) != nil),
+            (ind != nil || (nth(1, r)) != nil),
             xaFncapUnionCaps(nth(3, r), callist),
             xaFncapUnionCaps(nth(4, r), escfns),
             xaFncapUnionCaps(nth(5, r), pmapfns),
@@ -2722,7 +2742,7 @@ func xaFncapCollectPlamsLoop(_ todo: Any?, _ funs: Any?, _ ind: Any?, _ pmapfns:
         return xaFncapCollectPlamsLoop(
             nth(5, pr),
             funs,
-            (ind != nil || nth(1, pr) != nil),
+            (ind != nil || (nth(1, pr)) != nil),
             xaFncapUnionCaps(nth(4, pr), pmapfns),
             xaAppendFast(nth(7, pr), pelams),
             hasu | nth(6, pr),
@@ -2760,7 +2780,7 @@ func xaFncapScanExprs(_ exprs: Any?, _ bnd0: Any?, _ funs: Any?, _ globs: Any?, 
     let st0 = xaFncapScanLoop(xaFncapPushBody(bnd0, exprs, effctx), funs, xaFncapStNew(0), effctx)
     if ((nth(6, st0)) == nil && (nth(8, st0)) == nil && (nth(11, st0)) == nil) {
         let prop0 = xaFncapUnionCaps(xaTrdynDropThunks(nth(5, st0), nil), nth(2, st0))
-        let ownInd = xaFncapIndJoin(nth(3, st0), (xaFncapHasUnknownExtP(prop0, funs, globs) != nil ? true : nil))
+        let ownInd = xaFncapIndJoin(nth(3, st0), ((xaFncapHasUnknownExtP(prop0, funs, globs)) != nil ? true : nil))
         return [
             nth(0, st0),
             ownInd,
@@ -2781,7 +2801,7 @@ func xaFncapScanExprs(_ exprs: Any?, _ bnd0: Any?, _ funs: Any?, _ globs: Any?, 
         let allPlams = xaAppendFast(nth(2, tr), xaAppendFast(nth(8, st0), nth(5, er)))
         let pr = xaFncapCollectPlamsLoop(allPlams, funs, nil, nil, nil, 0, nil, effctx)
         let allTargs = xaAppendFast(nth(4, tr), xaAppendFast(nth(8, er), nth(4, pr)))
-        let allEffesc = (nth(4, st0) != nil || nth(5, tr) != nil)
+        let allEffesc = ((nth(4, st0)) != nil || (nth(5, tr)) != nil)
         let allEscfns = xaFncapUnionCaps(nth(6, tr), nth(5, st0))
         let allEscbis = xaFncapUnionCaps(nth(7, tr), nth(9, st0))
         let prop0 = xaFncapUnionCaps(
@@ -2794,7 +2814,7 @@ func xaFncapScanExprs(_ exprs: Any?, _ bnd0: Any?, _ funs: Any?, _ globs: Any?, 
                 nth(1, er),
                 xaFncapIndJoin(
                     nth(0, tr),
-                    xaFncapIndJoin(nth(0, pr), (xaFncapHasUnknownExtP(prop0, funs, globs) != nil ? true : nil))
+                    xaFncapIndJoin(nth(0, pr), ((xaFncapHasUnknownExtP(prop0, funs, globs)) != nil ? true : nil))
                 )
             )
         )
@@ -2878,12 +2898,12 @@ func xaFncapIndexStypes(_ ks: Any?, _ stypes: Any?, _ gfn: Any?, _ fneff: Any?, 
     } else {
         let k = ks.0
         let n = Int64(k.count)
-        if (n >= 6 && stringEqAt(k, 0, " ?gfn:") != nil) {
+        if (n >= 6 && (stringEqAt(k, 0, " ?gfn:")) != nil) {
             let fn = sub(k, 6, n)
             let g = stypes[k]
             let nretp = ((retp != nil || g.1 == nil) ? retp : xaFncapRawtHasEvarP([g.1]))
             return xaFncapIndexStypes(ks.1, stypes, gfn.merging([fn: g]) { _, new in new }, fneff, nretp)
-        } else if (n >= 12 && stringEqAt(k, 0, " ?fneffdecl:") != nil) {
+        } else if (n >= 12 && (stringEqAt(k, 0, " ?fneffdecl:")) != nil) {
             return xaFncapIndexStypes(
                 ks.1,
                 stypes,
@@ -2977,7 +2997,7 @@ func xaFncapInitOne(_ fn: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ s
         let cspec = ((chit == nil || chit.1 == nil) ? nil : chit.1)
         let dcaps = (cspec == nil ? nil : cspec.0)
         let rec1 = ({
-            if xaStrInListP("dyn", dcaps) != nil {
+            if (xaStrInListP("dyn", dcaps)) != nil {
                 let c1 = 256 | nth(0, rec)
                 return [
                     c1,
@@ -3037,8 +3057,8 @@ func xaFncapInitInfoSeq(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: An
             let has5 = r.1
             let h = nth(9, rec1)
             let ndep = (((nth(2, rec1)) == nil && (nth(10, rec1)) == nil) ? depnames : (fn, depnames))
-            let nuq = (xaFncapRecNeedsUqP(rec1, fidx) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
-            let nla = (xaFncapRecNeedsLaP(rec1, has5) != nil ? (fn, lafns) : lafns)
+            let nuq = ((xaFncapRecNeedsUqP(rec1, fidx)) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
+            let nla = ((xaFncapRecNeedsLaP(rec1, has5)) != nil ? (fn, lafns) : lafns)
             let nsq = ((h & 4) == 0 ? sqfns : (fn, sqfns))
             return xaFncapInitInfoSeq(
                 names.1,
@@ -3079,7 +3099,7 @@ func xaFncapInitChunkLoop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: 
                 stypes,
                 notc,
                 fidx,
-                ((xaAstExceedsDepthP(rec1, 200) != nil ? ("deep", fn) : [fn, rec1, has5]), acc)
+                (((xaAstExceedsDepthP(rec1, 200)) != nil ? ("deep", fn) : [fn, rec1, has5]), acc)
             )
         }
     }
@@ -3121,8 +3141,8 @@ func xaFncapMergeInitItems(_ items: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu:
             let has5 = r.1
             let h = nth(9, rec1)
             let ndep = (((nth(2, rec1)) == nil && (nth(10, rec1)) == nil) ? depnames : (fn, depnames))
-            let nuq = (xaFncapRecNeedsUqP(rec1, fidx) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
-            let nla = (xaFncapRecNeedsLaP(rec1, has5) != nil ? (fn, lafns) : lafns)
+            let nuq = ((xaFncapRecNeedsUqP(rec1, fidx)) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
+            let nla = ((xaFncapRecNeedsLaP(rec1, has5)) != nil ? (fn, lafns) : lafns)
             let nsq = ((h & 4) == 0 ? sqfns : (fn, sqfns))
             return xaFncapMergeInitItems(
                 items.1,
@@ -3145,8 +3165,8 @@ func xaFncapMergeInitItems(_ items: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu:
             let has5 = nth(2, it)
             let h = nth(9, rec1)
             let ndep = (((nth(2, rec1)) == nil && (nth(10, rec1)) == nil) ? depnames : (fn, depnames))
-            let nuq = (xaFncapRecNeedsUqP(rec1, fidx) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
-            let nla = (xaFncapRecNeedsLaP(rec1, has5) != nil ? (fn, lafns) : lafns)
+            let nuq = ((xaFncapRecNeedsUqP(rec1, fidx)) != nil ? uqfns.merging([fn: true]) { _, new in new } : uqfns)
+            let nla = ((xaFncapRecNeedsLaP(rec1, has5)) != nil ? (fn, lafns) : lafns)
             let nsq = ((h & 4) == 0 ? sqfns : (fn, sqfns))
             return xaFncapMergeInitItems(
                 items.1,
@@ -3340,14 +3360,14 @@ func xaFncapTargsHasPolyOrIndP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs:
         } else if kind == "fn" {
             let irec = xaSbGetVal(aval, info)
             if ((stypes != nil && (xaSbGetVal(" ?fneffdecl:" + aval, stypes)) != nil) ||
-                xaFncapUnknownExtP(aval, funs, info, globs) != nil ||
-                (irec != nil && nth(1, irec) != nil)) {
+                (xaFncapUnknownExtP(aval, funs, info, globs)) != nil ||
+                (irec != nil && (nth(1, irec)) != nil)) {
                 return true
             } else {
                 return xaFncapTargsHasPolyOrIndP(rem, funs, info, globs, stypes)
             }
         } else if kind == "lamrec" {
-            if (nth(1, aval) != nil || (nth(10, aval)) != nil) {
+            if ((nth(1, aval)) != nil || (nth(10, aval)) != nil) {
                 return true
             } else {
                 return xaFncapTargsHasPolyOrIndP(xaAppendFast(nth(9, aval), rem), funs, info, globs, stypes)
@@ -3367,8 +3387,8 @@ func xaFncapMergeTargs(_ targs: Any?, _ fncaps: Any?, _ info: Any?, _ globs: Any
         let callee = nth(0, ta)
         let eevars = nth(2, ta)
         let cdecl = ((eevars == nil || stypes == nil) ? nil : xaSbGetVal(" ?fneffdecl:" + callee, stypes))
-        let prop = (xaFncapAnyInListP(eevars, cdecl) != nil ||
-            (eevars != nil && xaFncapFnHasdynP(callee, fncaps, info, globs) != nil))
+        let prop = ((xaFncapAnyInListP(eevars, cdecl)) != nil ||
+            (eevars != nil && (xaFncapFnHasdynP(callee, fncaps, info, globs)) != nil))
         if prop != nil {
             let am = xaFncapTargMaskWork([ta], info, globs, stypes, 0)
             return xaFncapMergeTargs(targs.1, fncaps, info, globs, stypes, mask | am)
@@ -3393,15 +3413,15 @@ func xaFncapCheckTargsLoop(_ fn: Any?, _ effdeclSet: Any?, _ targs: Any?, _ funs
         if eevars == nil {
             if !((amask & emask) == amask) {
                 fatalError("Capability error in " + fn + ": argument to " + callee + " has effect " + xaFncapFmtMask(amask) + " exceeding expected " + xaFncapFmtMask(emask))
-            } else if xaFncapTargsHasPolyOrIndP([ta], funs, info, globs, stypes) != nil {
+            } else if (xaFncapTargsHasPolyOrIndP([ta], funs, info, globs, stypes)) != nil {
                 fatalError("Capability error in " + fn + ": polymorphic or dynamic effect argument to " + callee + " exceeds expected " + xaFncapFmtMask(emask))
             } else {
                 return xaFncapCheckTargsLoop(fn, effdeclSet, targs.1, funs, fncaps, info, globs, stypes)
             }
         } else {
             let cdecl = (stypes == nil ? nil : xaSbGetVal(" ?fneffdecl:" + callee, stypes))
-            let prop = (xaFncapAnyInListP(eevars, cdecl) != nil ||
-                xaFncapFnHasdynP(callee, fncaps, info, globs) != nil)
+            let prop = ((xaFncapAnyInListP(eevars, cdecl)) != nil ||
+                (xaFncapFnHasdynP(callee, fncaps, info, globs)) != nil)
             let _evok = ({
                 if (kind == "peff" && prop != nil) {
                     return xaFncapChkEvarsDecl(nth(2, aval), effdeclSet, fn, "call to " + callee)
@@ -3425,9 +3445,9 @@ func xaFncapTargsDynEeP(_ targs: Any?, _ funs: Any?, _ fncaps: Any?, _ info: Any
         let callee = nth(0, ta)
         let eevars = nth(2, ta)
         if (eevars != nil &&
-            xaFncapFnHasdynP(callee, fncaps, info, globs) != nil &&
+            (xaFncapFnHasdynP(callee, fncaps, info, globs)) != nil &&
             (!(xaFncapTargMaskWork([ta], info, globs, stypes, 0) == 0) ||
-                xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs) != nil)) {
+                (xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs)) != nil)) {
             return true
         } else {
             return xaFncapTargsDynEeP(targs.1, funs, fncaps, info, globs, stypes)
@@ -3450,9 +3470,9 @@ func xaFncapTargsContEeP(_ targs: Any?, _ encl: Any?, _ funs: Any?, _ info: Any?
     } else {
         let ta = targs.0
         let cont = (xaNthSafe(5, ta)) != nil
-        if ((cont != nil || xaFncapRetPubsEvarsP(nth(0, ta), nth(2, ta), stypes) != nil) &&
+        if ((cont != nil || (xaFncapRetPubsEvarsP(nth(0, ta), nth(2, ta), stypes)) != nil) &&
             (!(xaFncapTargMaskWork([ta], info, globs, stypes, 0) == 0) ||
-                (xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs) != nil &&
+                ((xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs)) != nil &&
                     (cont != nil || (xaFncapTargRepubP(ta, encl, funs, info, globs, stypes)) == nil)))) {
             return true
         } else {
@@ -3491,7 +3511,7 @@ func xaFncapRetPubsEvarsP(_ callee: Any?, _ evs: Any?, _ stypes: Any?) -> Any? {
         return nil
     } else {
         let ghit = xaSbGetVal(" ?gfn:" + callee, stypes)
-        return (ghit != nil && xaFncapAnyInListP(evs, xaFncapRawtEvars([ghit.1], nil)) != nil)
+        return (ghit != nil && (xaFncapAnyInListP(evs, xaFncapRawtEvars([ghit.1], nil))) != nil)
     }
 }
 
@@ -3501,7 +3521,7 @@ func xaFncapAnyContEeP(_ names: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?,
         return nil
     } else {
         let rec = xaSbGetVal(names.0, info)
-        if (rec != nil && xaFncapTargsContEeP(nth(10, rec), names.0, funs, info, globs, stypes) != nil) {
+        if (rec != nil && (xaFncapTargsContEeP(nth(10, rec), names.0, funs, info, globs, stypes)) != nil) {
             return true
         } else {
             return xaFncapAnyContEeP(names.1, funs, info, globs, stypes)
@@ -3564,7 +3584,7 @@ func xaFncapChkDeclAllowed(_ fn: Any?, _ dcaps: Any?, _ allowed: Any?) -> Any? {
         return true
     } else {
         let dc = dcaps.0
-        if (dc == "dyn" || xaCapAllowedP(dc, allowed) != nil) {
+        if (dc == "dyn" || (xaCapAllowedP(dc, allowed)) != nil) {
             return xaFncapChkDeclAllowed(fn, dcaps.1, allowed)
         } else {
             fatalError("Capability error in " + fn + ": declared !" + dc + " not allowed by module --caps")
@@ -3578,7 +3598,7 @@ func xaFncapChkInfCaps(_ fn: Any?, _ icaps: Any?, _ deffcaps: Any?, _ hasdecl: A
         return true
     } else {
         let ic = icaps.0
-        if xaCapAllowedP(ic, deffcaps) != nil {
+        if (xaCapAllowedP(ic, deffcaps)) != nil {
             return xaFncapChkInfCaps(fn, icaps.1, deffcaps, hasdecl, rawstr)
         } else if hasdecl != nil {
             fatalError("Capability error in " + fn + ": requires !" + ic + " not in " + rawstr)
@@ -3645,7 +3665,7 @@ func xaFncapCheckPmapfns(_ fn: Any?, _ pmapfns: Any?, _ funs: Any?, _ info: Any?
         return true
     } else {
         let pfn = pmapfns.0
-        if (!(xaFncapFnMask(pfn, info, globs) == 0) || xaFncapUnknownExtP(pfn, funs, info, globs) != nil) {
+        if (!(xaFncapFnMask(pfn, info, globs) == 0) || (xaFncapUnknownExtP(pfn, funs, info, globs)) != nil) {
             fatalError("Capability error in " + fn + ": pmap target " + pfn + " must be pure")
         } else {
             return xaFncapCheckPmapfns(fn, pmapfns.1, funs, info, globs)
@@ -3660,8 +3680,8 @@ func xaFncapAnyDepEffP(_ deps: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, 
     } else {
         let d = deps.0
         if (!(xaFncapFnMask(d, info, globs) == 0) ||
-            xaFncapUnknownExtP(d, funs, info, globs) != nil ||
-            (chkDyn != nil && xaFncapFnHasdynP(d, fncaps, info, globs) != nil)) {
+            (xaFncapUnknownExtP(d, funs, info, globs)) != nil ||
+            (chkDyn != nil && (xaFncapFnHasdynP(d, fncaps, info, globs)) != nil)) {
             return true
         } else {
             return xaFncapAnyDepEffP(deps.1, funs, info, globs, chkDyn, fncaps)
@@ -3682,7 +3702,7 @@ func xaFncapTargsHasPolyOrUnkP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs:
         let aval = nth(4, ta)
         if (kind == "peff" && (nth(2, aval)) != nil) {
             return true
-        } else if (kind == "fn" && xaFncapUnknownExtP(aval, funs, info, globs) != nil) {
+        } else if (kind == "fn" && (xaFncapUnknownExtP(aval, funs, info, globs)) != nil) {
             return true
         } else if kind == "lamrec" {
             if (nth(10, aval)) != nil {
@@ -3702,21 +3722,21 @@ func xaFncapTargsHasPolyOrUnkP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs:
 /// in `xa-fncap-check-elams`.
 func xaFncapLamEffP(_ lam: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ fncaps: Any?, _ stypes: Any?) -> Any? {
     return (!(nth(0, lam) == 0) ||
-        nth(2, lam) != nil ||
+        (nth(2, lam)) != nil ||
         (nth(7, lam)) != nil ||
         (xaNthSafe(10, lam)) != nil ||
         !(xaFncapTargMaskWork(nth(9, lam), info, globs, stypes, 0) == 0) ||
-        xaFncapTargsHasPolyOrUnkP(nth(9, lam), funs, info, globs) != nil ||
-        xaFncapAnyDepEffP(nth(3, lam), funs, info, globs, true, fncaps) != nil ||
-        xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4, lam), nil), funs, info, globs, true, fncaps) != nil ||
-        xaFncapAnyDepEffP(nth(5, lam), funs, info, globs, true, fncaps) != nil)
+        (xaFncapTargsHasPolyOrUnkP(nth(9, lam), funs, info, globs)) != nil ||
+        (xaFncapAnyDepEffP(nth(3, lam), funs, info, globs, true, fncaps)) != nil ||
+        (xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4, lam), nil), funs, info, globs, true, fncaps)) != nil ||
+        (xaFncapAnyDepEffP(nth(5, lam), funs, info, globs, true, fncaps)) != nil)
 }
 
 /// Enforces that every inline parallel-worker lambda is strictly pure.
 func xaFncapCheckPelams(_ fn: Any?, _ pelams: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ fncaps: Any?, _ stypes: Any?) -> Any? {
     if pelams == nil {
         return true
-    } else if xaFncapLamEffP(pelams.0, funs, info, globs, fncaps, stypes) != nil {
+    } else if (xaFncapLamEffP(pelams.0, funs, info, globs, fncaps, stypes)) != nil {
         fatalError("Capability error in " + fn + ": pmap worker function must be pure")
     } else {
         return xaFncapCheckPelams(fn, pelams.1, funs, info, globs, fncaps, stypes)
@@ -3753,7 +3773,7 @@ func xaFncapCheckEscfns(_ fn: Any?, _ hasdyn: Any?, _ istop: Any?, _ escfns: Any
         return hasEe
     } else {
         let efn = escfns.0
-        if (!(xaFncapFnMask(efn, info, globs) == 0) || xaFncapUnknownExtP(efn, funs, info, globs) != nil) {
+        if (!(xaFncapFnMask(efn, info, globs) == 0) || (xaFncapUnknownExtP(efn, funs, info, globs)) != nil) {
             if (istop == nil && hasdyn == nil && xaTrdynThunkFnP(efn) == nil) {
                 fatalError("Capability error in " + fn + ": effectful function " + efn + " cannot escape as first-class value without !dyn")
             } else {
@@ -3769,7 +3789,7 @@ func xaFncapCheckEscfns(_ fn: Any?, _ hasdyn: Any?, _ istop: Any?, _ escfns: Any
 func xaFncapCheckElams(_ fn: Any?, _ hasdyn: Any?, _ istop: Any?, _ elams: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ fncaps: Any?, _ stypes: Any?, _ hasEe: Any?) -> Any? {
     if elams == nil {
         return hasEe
-    } else if xaFncapLamEffP(elams.0, funs, info, globs, fncaps, stypes) != nil {
+    } else if (xaFncapLamEffP(elams.0, funs, info, globs, fncaps, stypes)) != nil {
         if (istop == nil && hasdyn == nil) {
             fatalError("Capability error in " + fn + ": effectful closure cannot escape as first-class value without !dyn")
         } else {
@@ -3787,7 +3807,7 @@ func xaFncapCheckElams(_ fn: Any?, _ hasdyn: Any?, _ istop: Any?, _ elams: Any?,
             fncaps,
             stypes,
             (hasEe != nil ||
-                xaFncapAnyDepEffP(xaTrdynKeepThunks(nth(4, elams.0), nil), funs, info, globs, true, fncaps) != nil)
+                (xaFncapAnyDepEffP(xaTrdynKeepThunks(nth(4, elams.0), nil), funs, info, globs, true, fncaps)) != nil)
         )
     }
 }
@@ -3852,8 +3872,8 @@ func xaFncapPass1Loop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ info: Any?,
             let imask = nth(0, rec)
             let _cck = (imask == 0 ? true : xaFncapChkInfCaps(fn, xaMaskToCaps(imask), dcaps, hasdecl, rawstr))
             let ee4 = (ee3 != nil ||
-                xaFncapTargsDynEeP(nth(10, rec), funs, fncaps, info, globs, stypes) != nil ||
-                xaFncapDepsExtDyneffP(nth(2, rec), info, globs) != nil)
+                (xaFncapTargsDynEeP(nth(10, rec), funs, fncaps, info, globs, stypes)) != nil ||
+                (xaFncapDepsExtDyneffP(nth(2, rec), info, globs)) != nil)
             let dmask = xaCapsToMask(dcaps)
             let globs1 = xaSbPut(
                 " ?xd " + stringDowncase(fn),
@@ -3881,9 +3901,9 @@ func xaFncapPass1Loop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ info: Any?,
 func xaFncapPelamsIndP(_ pelams: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     if pelams == nil {
         return nil
-    } else if nth(1, pelams.0) != nil {
+    } else if (nth(1, pelams.0)) != nil {
         return true
-    } else if xaFncapDepsPolyOrIndP(nth(3, pelams.0), info, stypes) != nil {
+    } else if (xaFncapDepsPolyOrIndP(nth(3, pelams.0), info, stypes)) != nil {
         return true
     } else {
         return xaFncapPelamsIndP(pelams.1, info, stypes)
@@ -3898,7 +3918,7 @@ func xaFncapPelamsIndP(_ pelams: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
 func xaFncapDepsPolyOrIndP(_ deps: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     if deps == nil {
         return nil
-    } else if xaFncapDepPolyOrIndP(deps.0, info, stypes) != nil {
+    } else if (xaFncapDepPolyOrIndP(deps.0, info, stypes)) != nil {
         return true
     } else {
         return xaFncapDepsPolyOrIndP(deps.1, info, stypes)
@@ -3921,8 +3941,8 @@ func xaFncapPmapfnsIndP(_ pmapfns: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     } else {
         let pfn = pmapfns.0
         let irec = xaSbGetVal(pfn, info)
-        if ((irec != nil && nth(1, irec) != nil) ||
-            (irec != nil && xaFncapDepsPolyOrIndP(nth(2, irec), info, stypes) != nil) ||
+        if ((irec != nil && (nth(1, irec)) != nil) ||
+            (irec != nil && (xaFncapDepsPolyOrIndP(nth(2, irec), info, stypes)) != nil) ||
             (stypes != nil && (xaSbGetVal(" ?fneffdecl:" + pfn, stypes)) != nil) ||
             (xaFncapCalleeEffParams(pfn, stypes)) != nil) {
             return true
@@ -4055,7 +4075,7 @@ func xaFncapParamIndLoop(_ stk: Any?, _ pmap: Any?, _ pset: Any?, _ funs: Any?, 
                             nil,
                             [stypes, "", nil]
                         )
-                        if (nth(1, lr) != nil || xaFncapHasUnknownExtP(nth(3, lr), funs, globs) != nil) {
+                        if ((nth(1, lr)) != nil || (xaFncapHasUnknownExtP(nth(3, lr), funs, globs)) != nil) {
                             return "bad"
                         } else {
                             return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, stypes, pidxs)
@@ -4116,11 +4136,11 @@ func xaFncapParamIndLoop(_ stk: Any?, _ pmap: Any?, _ pset: Any?, _ funs: Any?, 
                             stypes,
                             pidxs
                         )
-                    } else if xaSbHasP(hn, sh) != nil {
+                    } else if (xaSbHasP(hn, sh)) != nil {
                         return "bad"
                     } else if (xaAvlGet(hn, pmap)) != nil {
                         let pidx = (xaAvlGet(hn, pmap)).1
-                        let np = (xaFncapIntInListP(pidx, pidxs) != nil ? pidxs : (pidx, pidxs))
+                        let np = ((xaFncapIntInListP(pidx, pidxs)) != nil ? pidxs : (pidx, pidxs))
                         return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, stypes, np)
                     } else if (xaSbGetVal(hn, funs)) != nil {
                         let frec = xaSbGetVal(hn, funs)
@@ -4165,9 +4185,9 @@ func xaFncapParamIndLoop(_ stk: Any?, _ pmap: Any?, _ pset: Any?, _ funs: Any?, 
                                     let ph = xaAvlGet(tn, pmap)
                                     if ph != nil {
                                         let pidx = ph.1
-                                        let np = (xaFncapIntInListP(pidx, pidxs) != nil ? pidxs : (pidx, pidxs))
+                                        let np = ((xaFncapIntInListP(pidx, pidxs)) != nil ? pidxs : (pidx, pidxs))
                                         return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, np)
-                                    } else if (xaSbHasP(tn, funs) != nil &&
+                                    } else if ((xaSbHasP(tn, funs)) != nil &&
                                         (xaFncapUnknownExtP(tn, funs, info, globs)) == nil &&
                                         (stypes == nil || (xaSbGetVal(" ?fneffdecl:" + tn, stypes)) == nil)) {
                                         return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
@@ -4216,7 +4236,7 @@ func xaFncapParamIndLoop(_ stk: Any?, _ pmap: Any?, _ pset: Any?, _ funs: Any?, 
                                     )
                                 } else if (symbolp(t0) &&
                                     (xaSbHasP(String(t0), sh)) == nil &&
-                                    xaSbHasP(String(t0), funs) != nil &&
+                                    (xaSbHasP(String(t0), funs)) != nil &&
                                     (xaFncapUnknownExtP(String(t0), funs, info, globs)) == nil &&
                                     (stypes == nil || (xaSbGetVal(" ?fneffdecl:" + String(t0), stypes)) == nil)) {
                                     return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)

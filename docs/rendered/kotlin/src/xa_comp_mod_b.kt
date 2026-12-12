@@ -674,10 +674,10 @@ fun xaJitAlnTvecLoop(v: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return true
         }
-        run {
+        (run {
             val x = v[i.toInt()]
             (numberp(x) && xaFixnumFits(x) != null)
-        } != null -> {
+        }) != null -> {
             return xaJitAlnTvecLoop(v, i + 1L, n)
         }
         else -> {
@@ -702,7 +702,7 @@ fun xaJitAlnDataOkP(items: Any?): Any? {
                     xaJitAlnQvOkP(listOf(xaBeX64NormQval(payload)))
                 }
                 (kind == "u8-vec" || kind == "i32-vec" || kind == "i64-vec") -> {
-                    (payload == null || (vecp(payload) && xaJitAlnTvecLoop(payload, 0L, payload.size) != null))
+                    (payload == null || (vecp(payload) && (xaJitAlnTvecLoop(payload, 0L, payload.size)) != null))
                 }
                 else -> {
                     true
@@ -851,10 +851,10 @@ fun xaSbxHeadIs(form: Any?, nm: Any?): Any? {
 // Check whether a form is an n-ary `+`, `-`, or `*` expression subject to the quadratic argument budget.
 fun xaSbxArithHeadP(form: Any?): Any? {
     when {
-        xaSbxHeadIs(form, "+") != null -> {
+        (xaSbxHeadIs(form, "+")) != null -> {
             return true
         }
-        xaSbxHeadIs(form, "-") != null -> {
+        (xaSbxHeadIs(form, "-")) != null -> {
             return true
         }
         else -> {
@@ -904,8 +904,8 @@ fun xaSbxDepthLoop(stk: Any?, maxd: Any?, tot: Any?, wtot: Any?, lw: Any?): Any?
         val top = stk.first
         val form = top.first
         val d = nth(1L, top)
-        val ld = nth(2L, top) + (if (xaSbxHeadIs(form, "lambda") != null) 1L else 0L)
-        val inq = (nth(3L, top) != null || xaSbxHeadIs(form, "quote") != null)
+        val ld = nth(2L, top) + (if ((xaSbxHeadIs(form, "lambda")) != null) 1L else 0L)
+        val inq = ((nth(3L, top)) != null || (xaSbxHeadIs(form, "quote")) != null)
         when {
             d > maxd -> {
                 return xaSbxMsgShape()
@@ -1178,7 +1178,7 @@ fun xaJitAlnCanon(full: Any?, uforms: Any?, symalist: Any?, jitvbase: Any?, entr
 fun xaJitAlnDiag(full: Any?, symalist: Any?): Any? {
     val lr = xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0L), listOf("jit", true, null))
     val hmod = if (xaAirErrP(lr) != null) error(lr.second) else lr.second
-    if (xaJitAlnWholeP(hmod, symalist) != null) {
+    if ((xaJitAlnWholeP(hmod, symalist)) != null) {
         return "whole"
     } else {
         return "kept"
@@ -1265,7 +1265,7 @@ fun xaJitAlnDiagPar(full: Any?, symalist: Any?): Any? {
             val r3 = xaJitAlnDiagChunk(nth(3L, ch), fnSigs, cbt, pureClo, topFn)
             listOf(r0, r1, r2, r3)
         }
-        if (xaJitAlnDiagWholeP(rs, symalist, emptyMap()) != null) {
+        if ((xaJitAlnDiagWholeP(rs, symalist, emptyMap())) != null) {
             return "whole"
         } else {
             return "kept"
@@ -1350,7 +1350,7 @@ fun xaJitAlnOverlap(uforms: Any?, embed: Any?, symalist: Any?, jitvbase: Any?, e
     val kept = xaJitAlnDemandShake(full, uforms, entry)
     val nk = xaListLen(xaCmodXcmfunord(kept))
     when {
-        !(xaJitAlnOverlapWorthP(full, gchk) != null) -> {
+        !((xaJitAlnOverlapWorthP(full, gchk)) != null) -> {
             val _r = xaJitAlnChkPrep(rchk)
             val _u = xaJitAlnChkUnique(mod1c)
             val _g = xaAirRunDeferredChk(gchk)
@@ -1718,12 +1718,12 @@ private fun xaUmacFmrIfm(x: Any?, isif: Any?, sc: Any?, wk: Any?): Any? {
 // Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 private fun xaUmacFmrForm(x: Any?, hn: Any?, sc: Any?, wk: Any?): Any? {
     when {
-        (xaStrIn(
+        ((xaStrIn(
                 hn, "quote", "__xa_vec_lit", "unquote", "unquote-splicing", "struct",
                 "defstruct", "data", "type", "trait", "impl", "defmacro", "module",
                 "import", "export", "export-c", "extern-c", "law", "bidi-law",
                 "verify-theorem"
-            ) != null ||
+            )) != null ||
             (stringFind(hn, "__xa_", 0L) == 0L && stringFind(hn, "meta", 0L) >= 0L)) -> {
             return Pair(listOf(1L, x), wk)
         }
@@ -1811,10 +1811,10 @@ private fun xaUmacFmrForm(x: Any?, hn: Any?, sc: Any?, wk: Any?): Any? {
                 return Pair(listOf(1L, x.first), w1)
             }
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "if", "and", "or", "progn", "values", "with-arena", "catch-return",
             "return-val", "future", "->>", "__xa_while", "__xa_setq"
-        ) != null -> {
+        )) != null -> {
             return Pair(listOf(6L, x, sc), wk)
         }
         else -> {
@@ -1944,7 +1944,7 @@ fun xaUmacFmrOut(ex: Any?, hn: Any?, lex: Any?, ctx: Any?): Any? {
     val m = lex[0L]
     if (m != null && m == ctx[3][hn]) {
         val mm = ctx[5][m]
-        if (mm != null && xaUmacFmrq(ex, null, mm) != null) {
+        if (mm != null && (xaUmacFmrq(ex, null, mm)) != null) {
             return xaUmacFmrRun(listOf(listOf(0L, ex, lex)), null, mm)
         } else {
             return Pair(true, ex)
@@ -2143,7 +2143,7 @@ fun xaFevSafeMember(x: Any?, xs: Any?, fuel: Any?): Any? {
                 eqr == null -> {
                     return null
                 }
-                nth(1L, eqr) != null -> {
+                (nth(1L, eqr)) != null -> {
                     return listOf(true, xs, nth(2L, eqr))
                 }
                 else -> {
@@ -2172,7 +2172,7 @@ private fun xaFevSafeAssoc(k: Any?, xs: Any?, fuel: Any?, mem: Any?): Any? {
                 eqr == null -> {
                     return null
                 }
-                nth(1L, eqr) != null -> {
+                (nth(1L, eqr)) != null -> {
                     return listOf(true, xs.first, nth(2L, eqr), mem)
                 }
                 else -> {
@@ -2514,8 +2514,8 @@ private fun xaFevBiStr(hn: Any?, args: Any?, n: Any?, fuel: Any?, mem: Any?): An
         (hn == "sub" || hn == "substring") -> {
             if (n == 3L &&
                 stringp(args.first) &&
-                xaFevFixp(nth(1L, args)) != null &&
-                xaFevFixp(nth(2L, args)) != null) {
+                (xaFevFixp(nth(1L, args))) != null &&
+                (xaFevFixp(nth(2L, args))) != null) {
                 val s = args.first
                 val i = nth(1L, args)
                 val j = nth(2L, args)
@@ -2534,7 +2534,7 @@ private fun xaFevBiStr(hn: Any?, args: Any?, n: Any?, fuel: Any?, mem: Any?): An
             }
         }
         hn == "string-find" -> {
-            if (n == 3L && stringp(args.first) && stringp(nth(1L, args)) && xaFevFixp(nth(2L, args)) != null) {
+            if (n == 3L && stringp(args.first) && stringp(nth(1L, args)) && (xaFevFixp(nth(2L, args))) != null) {
                 val s = args.first
                 val i = nth(2L, args)
                 if (i >= 0L && i <= s.size) {
@@ -2549,7 +2549,7 @@ private fun xaFevBiStr(hn: Any?, args: Any?, n: Any?, fuel: Any?, mem: Any?): An
         hn == "string-eq-at" -> {
             if (n == 3L &&
                 stringp(args.first) &&
-                xaFevFixp(nth(1L, args)) != null &&
+                (xaFevFixp(nth(1L, args))) != null &&
                 stringp(nth(2L, args)) &&
                 nth(1L, args) >= 0L) {
                 return listOf(true, stringEqAt(args.first, nth(1L, args), nth(2L, args)), fuel, mem)
@@ -2558,7 +2558,7 @@ private fun xaFevBiStr(hn: Any?, args: Any?, n: Any?, fuel: Any?, mem: Any?): An
             }
         }
         (hn == "char-code-at" || hn == "byte" || hn == "at") -> {
-            if (n == 2L && xaFevFixp(nth(1L, args)) != null) {
+            if (n == 2L && (xaFevFixp(nth(1L, args))) != null) {
                 val a = args.first
                 val i = nth(1L, args)
                 when {
@@ -2919,7 +2919,7 @@ fun xaFevApplyBi(hn: Any?, args: Any?, fuel: Any?, mem: Any?): Any? {
                 }
             }
             hn == "equal" -> {
-                if (n == 2L && !(xaFevCloP(args.first) != null) && !(xaFevCloP(nth(1L, args)) != null)) {
+                if (n == 2L && !(xaFevCloP(args.first) != null) && !((xaFevCloP(nth(1L, args))) != null)) {
                     val r = xaFevSafeEqual(listOf(Pair(args.first, nth(1L, args))), f1)
                     if (r == null) {
                         return null
@@ -2997,7 +2997,7 @@ fun xaFevApplyBi(hn: Any?, args: Any?, fuel: Any?, mem: Any?): Any? {
                 }
             }
             hn == "__xam_len" -> {
-                if (n == 2L && xaFevFixp(nth(1L, args)) != null) {
+                if (n == 2L && (xaFevFixp(nth(1L, args))) != null) {
                     val pl = xaFevPlenLim(args.first, 0L, f1)
                     when {
                         pl >= 0L -> {
@@ -3045,7 +3045,7 @@ private fun xaUmacFwMgAdd(x: Any?, am: Any?): Any? {
     if (symbolp(x)) {
         val s = stringDowncase(x.toString())
         if (s.length >= 7L &&
-            stringEqAt(s, 0L, "__mg_") != null &&
+            (stringEqAt(s, 0L, "__mg_")) != null &&
             xaUmacParseMgIdLoop(s, 5L, s.length, 0L) >= 0L) {
             return (am + (s to true))
         } else {
@@ -3120,7 +3120,7 @@ private fun xaUmacFwDerivedBud(s: Any?, am: Any?, i: Any?, n: Any?, bud: Any?): 
 // True when `sh` is one of the allowed `__xa_b_<builtin>` alias heads in macro output.
 private fun xaUmacFwOkBiP(sh: Any?): Any? {
     return (sh.size > 7L &&
-        stringEqAt(sh, 0L, "__xa_b_") != null &&
+        (stringEqAt(sh, 0L, "__xa_b_")) != null &&
         run {
             val bn = sub(sh, 7L, sh.size)
             (stringFind(bn, "|", 0L) < 0L &&
@@ -3227,7 +3227,7 @@ fun xaUmacFchkOutL(stk: Any?, args: Any?, mid: Any?, am: Any?, hn: Any?, ctx: An
                             return null
                         }
                         (sn >= 5L &&
-                            (stringEqAt(s, 0L, "__xa_") != null || (sn >= 6L && stringEqAt(s, 0L, "__xam_") != null))) -> {
+                            ((stringEqAt(s, 0L, "__xa_")) != null || (sn >= 6L && (stringEqAt(s, 0L, "__xam_")) != null))) -> {
                             return null
                         }
                         run {
@@ -3236,7 +3236,7 @@ fun xaUmacFchkOutL(stk: Any?, args: Any?, mid: Any?, am: Any?, hn: Any?, ctx: An
                         } -> {
                             return null
                         }
-                        (sn >= 7L && stringEqAt(s, 0L, "__mg_") != null) -> {
+                        (sn >= 7L && (stringEqAt(s, 0L, "__mg_")) != null) -> {
                             val id = xaUmacParseMgIdLoop(s, 5L, sn, 0L)
                             when {
                                 id < 0L -> {
@@ -3272,10 +3272,10 @@ fun xaUmacFchkOutL(stk: Any?, args: Any?, mid: Any?, am: Any?, hn: Any?, ctx: An
                 }
                 pairp(x) -> {
                     if (symbolp(x.first) &&
-                        run {
+                        (run {
                             val sh = stringDowncase(x.first.toString())
                             (sh == "__xa_vec_lit" || xaUmacFwOkBiP(sh) != null)
-                        } != null) {
+                        }) != null) {
                         return xaUmacFchkOutL(Pair(Pair(x.second, d + 1L), rem), args, mid, am, hn, ctx, gm, b1)
                     } else {
                         return xaUmacFchkOutL(
@@ -3332,7 +3332,7 @@ private fun xaUmacDeclCandP(s: Any?, n: Long): Boolean {
             val c2 = s[(n - 6L).toInt()]
             return ((c1 == 110L || c1 == 78L) &&
                 (c2 == 101L || c2 == 69L) &&
-                stringEqAt(stringDowncase(s), n - 8L, "/newtype") != null)
+                (stringEqAt(stringDowncase(s), n - 8L, "/newtype")) != null)
         }
         else -> {
             return null
@@ -3682,7 +3682,7 @@ fun xaUmacSymsInNext(forms: Any?, cmap: Any?, dups: Any?, csym: Map<Any?, Any?>,
         return out
     } else {
         val f = forms.first
-        if (xaUmacIsPrunableCandP(f, cmap, dups) != null) {
+        if ((xaUmacIsPrunableCandP(f, cmap, dups)) != null) {
             return xaUmacSymsInNext(forms.second, cmap, dups, csym, out)
         } else {
             return xaUmacSymsInWalk(forms.second, cmap, dups, f, null, csym, out)

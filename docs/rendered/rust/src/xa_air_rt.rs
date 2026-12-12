@@ -901,12 +901,12 @@ pub fn xa_air_rt_target_chain(target: Val) -> Val {
 
 /// Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family.
 pub fn xa_air_rt_target_apple_p(target: Val) -> Val {
-    (!(xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target))).is_none())
+    (!((xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target))).is_none()))
 }
 
 /// Reports whether a target string or descriptor belongs to the Windows target family.
 pub fn xa_air_rt_target_windows_p(target: Val) -> Val {
-    (!(xa_air_rt_in_list_p("windows", xa_air_rt_target_chain(target))).is_none())
+    (!((xa_air_rt_in_list_p("windows", xa_air_rt_target_chain(target))).is_none()))
 }
 
 /// Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
@@ -3463,7 +3463,7 @@ pub fn xa_air_rt_merge_ov_loop(ovs: Val, ov_map: Val, seen: Val, acc: Val) -> Va
         let nm = xa_air_rt_routine_name(f);
         if (!stringp(nm)) {
             xa_air_rt_merge_ov_loop(tail(ovs), ov_map, seen, cons(f, acc))
-        } else if (!(xa_sb_get(nm, seen)).is_none()) {
+        } else if (!((xa_sb_get(nm, seen)).is_none())) {
             xa_air_rt_merge_ov_loop(tail(ovs), ov_map, seen, acc)
         } else {
             let h = xa_sb_get(nm, ov_map);

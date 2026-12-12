@@ -29,7 +29,7 @@ private fun xarT21aHasAll(hay: String, needles: Any?): Boolean {
         needles == null -> {
             return true
         }
-        xarStrContainsP(hay, needles.first) != null -> {
+        (xarStrContainsP(hay, needles.first)) != null -> {
             return xarT21aHasAll(hay, needles.second)
         }
         else -> {
@@ -44,7 +44,7 @@ private fun xarT21aHasNone(hay: String, needles: Any?): Boolean {
         needles == null -> {
             return true
         }
-        xarStrContainsP(hay, needles.first) != null -> {
+        (xarStrContainsP(hay, needles.first)) != null -> {
             return null
         }
         else -> {

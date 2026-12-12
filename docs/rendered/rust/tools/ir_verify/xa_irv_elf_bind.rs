@@ -475,7 +475,7 @@ pub fn xav_elf_bind_form(elf: String, form0: Val, comp: String, td: String) -> S
         (nth(0, ri) == "x64") &&
         pairp(nth(4, form0)))) {
         "ELF binding requires a nonempty x86-64 MIR dump"
-    } else if (!(xav_mir_dump_ev_err(nth(1, ri), nth(4, form0))).is_none()) {
+    } else if (!((xav_mir_dump_ev_err(nth(1, ri), nth(4, form0))).is_none())) {
         (xav_mir_dump_ev_err(nth(1, ri), nth(4, form0))).to_string()
     } else {
         let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form, xav_make_rt_tables_opts(true));

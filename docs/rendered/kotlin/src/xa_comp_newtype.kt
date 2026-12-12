@@ -27,7 +27,7 @@ fun xaNtHeadP(hn: Any?, als: Any?): Any? {
         hn == "macros/newtype" -> {
             return true
         }
-        (hn.size > 8L && stringEqAt(hn, hn.size - 8L, "/newtype") != null) -> {
+        (hn.size > 8L && (stringEqAt(hn, hn.size - 8L, "/newtype")) != null) -> {
             return (member(sub(hn, 0L, hn.size - 8L), als)) != null
         }
         else -> {
@@ -39,7 +39,7 @@ fun xaNtHeadP(hn: Any?, als: Any?): Any? {
 // True when a head name could be a newtype declaration in any scope (the cheap fast-path test).
 fun xaNtHeadAnyP(hn: Any?): Any? {
     return (hn != null &&
-        (hn == "newtype" || (hn.size > 8L && stringEqAt(hn, hn.size - 8L, "/newtype") != null)))
+        (hn == "newtype" || (hn.size > 8L && (stringEqAt(hn, hn.size - 8L, "/newtype")) != null)))
 }
 
 // Aliases `m` that `(import macros :as m)` forms in one scope bind.
@@ -184,7 +184,7 @@ fun xaNtChkNested(cur: Any?, stk: Any?): Any? {
             val hn = xaNtHeadCand(e)
             val stk2 = if (cur.second == null) stk else Pair(cur.second, stk)
             when {
-                xaStrIn(hn, "quote", "quasiquote") != null -> {
+                (xaStrIn(hn, "quote", "quasiquote")) != null -> {
                     return xaNtChkNested(cur.second, stk)
                 }
                 (hn == "case" && pairp(e.second) && xaProperListP(e) != null) -> {
@@ -213,7 +213,7 @@ fun xaNtDsList(forms: Any?, als: Any?, acc: Any?): Any? {
         val hn = xaNtHeadName(f)
         val nf = run {
             when {
-                xaNtHeadP(hn, als) != null -> {
+                (xaNtHeadP(hn, als)) != null -> {
                     xaNtDesugarForm(f)
                 }
                 (hn == "module" && pairp(f.second) && xaNtAnyTopP(f.second.second) != null) -> {
@@ -237,7 +237,7 @@ fun xaNtDsBody(forms: Any?, als: Any?, acc: Any?): Any? {
         return xaNtDsBody(
             forms.second,
             als,
-            Pair(if (xaNtHeadP(xaNtHeadName(f), als) != null) xaNtDesugarForm(f) else f, acc)
+            Pair(if ((xaNtHeadP(xaNtHeadName(f), als)) != null) xaNtDesugarForm(f) else f, acc)
         )
     }
 }
@@ -253,7 +253,7 @@ fun xaNtValidSymP(s: Any?): Any? {
             n == 0L -> {
                 return null
             }
-            xaStrIn(low, "nil", "t", "&rest", "quote", "quasiquote", "unquote", "unquote-splicing") != null -> {
+            (xaStrIn(low, "nil", "t", "&rest", "quote", "quasiquote", "unquote", "unquote-splicing")) != null -> {
                 return null
             }
             low[0] == 58L -> {
@@ -262,13 +262,13 @@ fun xaNtValidSymP(s: Any?): Any? {
             low[0] == 33L -> {
                 return null
             }
-            stringEqAt(low, 0L, "__xa_") != null -> {
+            (stringEqAt(low, 0L, "__xa_")) != null -> {
                 return null
             }
-            stringEqAt(low, 0L, "__xam_") != null -> {
+            (stringEqAt(low, 0L, "__xam_")) != null -> {
                 return null
             }
-            stringEqAt(low, 0L, "xa-std-") != null -> {
+            (stringEqAt(low, 0L, "xa-std-")) != null -> {
                 return null
             }
             else -> {
@@ -320,14 +320,14 @@ fun xaNtNumericTextP(s: Any?): Any? {
 fun xaNtValidTypeSymP(s: Any?): Any? {
     return (symbolp(s) &&
         s != null &&
-        run {
+        (run {
             val low = stringDowncase(s.toString())
             val n = low.length
             (n > 0L &&
                 !(low == "_") &&
                 !(low[0] == 47L) &&
                 !(low[(n - 1L).toInt()] == 47L) &&
-                run {
+                (run {
                     if (low[0] == 33L) {
                         val base = sub(low, 1L, n)
                         (n > 1L &&
@@ -338,8 +338,8 @@ fun xaNtValidTypeSymP(s: Any?): Any? {
                     } else {
                         xaNtValidSymP(s)
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Validates header parameters: type identifiers or `!e` effect parameters, unique case-insensitively.
@@ -362,7 +362,7 @@ fun xaNtChkTparams(ps: Any?, seen: Any?): Any? {
                 }
             }
         }
-        if (member(low, seen) != null) {
+        if ((member(low, seen)) != null) {
             return xaNtErr("duplicate type parameter " + formatSexp(tp))
         } else {
             return xaNtChkTparams(ps.second, Pair(low, seen))
@@ -436,10 +436,10 @@ fun xaNtLenSlot(t0: Any?): Any? {
         hn == null -> {
             return null
         }
-        (xaStrIn(hn, "vec", "vector") != null && xaListLen(t0) == 3L) -> {
+        ((xaStrIn(hn, "vec", "vector")) != null && xaListLen(t0) == 3L) -> {
             return nth(2L, t0)
         }
-        (xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec") != null &&
+        ((xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) != null &&
             xaListLen(t0) == 2L) -> {
             return nth(1L, t0)
         }
@@ -456,7 +456,7 @@ fun xaNtChkLenExpr(stk: Any?, tps: Any?): Any? {
     } else {
         val e = stk.first
         when {
-            (symbolp(e) && e != null && member(stringDowncase(e.toString()), tps) != null) -> {
+            (symbolp(e) && e != null && (member(stringDowncase(e.toString()), tps)) != null) -> {
                 return xaNtErr("length parameter " + formatSexp(e) + " is not supported in a newtype header")
             }
             pairp(e) -> {
@@ -521,7 +521,7 @@ fun xaNtDesugarForm(f: Any?): Any? {
 // Declaration arguments the internal-symbol checks read: a carrier's marker is removed, since a carrier is exactly
 // the desugared `newtype` it came from (writing it by hand declares the same newtype).
 fun xaNtDeclArgs(hn: Any?, args: Any?): Any? {
-    if (xaStrIn(hn, "struct", "defstruct") != null && xaNtCarrierP(Pair("struct", args)) != null) {
+    if ((xaStrIn(hn, "struct", "defstruct")) != null && (xaNtCarrierP(Pair("struct", args))) != null) {
         val sp = nth(1L, args)
         return listOf(args.first, Pair(sp.first, Pair(nth(1L, nth(1L, sp)), sp.second.second)))
     } else {
@@ -562,12 +562,12 @@ fun xaNtStripMarker(t0: Any?): Any? {
 fun xaNtCarrierSpec(f: Any?): Any? {
     if (pairp(f) &&
         symbolp(f.first) &&
-        xaStrIn(f.first.toString(), "struct", "defstruct") != null &&
+        (xaStrIn(f.first.toString(), "struct", "defstruct")) != null &&
         pairp(f.second) &&
         pairp(f.second.second) &&
         f.second.second.second == null) {
         val sp = nth(2L, f)
-        if (pairp(sp) && symbolp(sp.first) && pairp(sp.second) && xaNtMarkerP(nth(1L, sp)) != null) {
+        if (pairp(sp) && symbolp(sp.first) && pairp(sp.second) && (xaNtMarkerP(nth(1L, sp))) != null) {
             return sp
         } else {
             return null
@@ -693,7 +693,7 @@ fun xaNtMentionsP(stk: Any?, tps: Any?): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            member(stringDowncase(stk.first.toString()), tps) != null) -> {
+            (member(stringDowncase(stk.first.toString()), tps)) != null) -> {
             return true
         }
         (pairp(stk.first) && xaProperListP(stk.first) != null) -> {
@@ -731,7 +731,7 @@ fun xaNtFmtPath(path: Any?, acc: Any?): Any? {
 
 // Follows a newtype chain from `n` to its erased raw base, rejecting cycles; a base naming a parameter is `any`.
 fun xaNtResolveChain(n: Any?, tbl: Any?, seen: Any?): Any? {
-    if (member(n, seen) != null) {
+    if ((member(n, seen)) != null) {
         return xaNtErr("cyclic newtype definition " + xaNtFmtPath(Pair(n, seen), ""))
     } else {
         val m = xaSbGetVal(" ?ntmeta:" + n, tbl)
@@ -745,7 +745,7 @@ fun xaNtResolveChain(n: Any?, tbl: Any?, seen: Any?): Any? {
             xaNtAffineRawP(base) != null -> {
                 return base
             }
-            (tps != null && xaNtMentionsP(listOf(base), xaNtPlainTps(tps, null)) != null) -> {
+            (tps != null && (xaNtMentionsP(listOf(base), xaNtPlainTps(tps, null))) != null) -> {
                 return "any"
             }
             else -> {
@@ -772,10 +772,10 @@ fun xaNtResolveChainNext(nx: Any?, base: Any?, tps: Any?, tbl: Any?, seen: Any?)
 fun xaNtCodeRk(raw: Any?): Any? {
     val s = if (symbolp(raw) && raw != null) stringDowncase(raw.toString()) else ""
     when {
-        xaStrIn(s, "f64", "float") != null -> {
+        (xaStrIn(s, "f64", "float")) != null -> {
             return "f"
         }
-        xaStrIn(s, "i64", "fixnum") != null -> {
+        (xaStrIn(s, "i64", "fixnum")) != null -> {
             return "i"
         }
         else -> {
@@ -944,7 +944,7 @@ fun xaNtDropNames(ns: Any?, local: Any?, acc: Any?): Any? {
         pairp(ns) == null -> {
             return reverse(acc)
         }
-        member(ns.first, local) != null -> {
+        (member(ns.first, local)) != null -> {
             return xaNtDropNames(ns.second, local, acc)
         }
         else -> {
@@ -980,7 +980,7 @@ fun xaNtHelperNames(n: Any?, st: Any?): Any? {
     val mp = xaSplitModPrefix(n)
     val tl = listOf(n + "-" + fld, n + "-with-" + fld)
     val mk = mp.first + "make-" + mp.second
-    if (pairp(rep) && nth(2L, rep) != null) {
+    if (pairp(rep) && (nth(2L, rep)) != null) {
         return Pair(mk, tl)
     } else {
         return Pair(mk, Pair(n + "-p", tl))
@@ -991,7 +991,7 @@ fun xaNtHelperNames(n: Any?, st: Any?): Any? {
 fun xaNtDefunName(f: Any?): Any? {
     if (pairp(f) &&
         symbolp(f.first) &&
-        xaStrIn(f.first.toString(), "defun", "defun-local") != null &&
+        (xaStrIn(f.first.toString(), "defun", "defun-local")) != null &&
         pairp(f.second)) {
         val h = xaDefHdrName(nth(1L, f))
         if (symbolp(h) && h != null) {
@@ -1042,7 +1042,7 @@ fun xaNtChkHelperRedefs(forms: Any?, st: Any?, pend: Any?, own: Any?, hm: Any?, 
                 )
             }
             (stringp(dn) && pairp(pend) && dn == pend.first) -> {
-                if (xaSbHasP(dn, hm) != null) {
+                if ((xaSbHasP(dn, hm)) != null) {
                     return xaNtHelperClash(dn, own)
                 } else {
                     return xaNtChkHelperRedefs(forms.second, st, pend.second, own, xaSbPut(dn, own, hm), defs, null)
@@ -1064,7 +1064,7 @@ fun xaNtChkHelperHits(ds: Any?, hm: Any?): Any? {
         ds == null -> {
             return true
         }
-        xaSbHasP(ds.first, hm) != null -> {
+        (xaSbHasP(ds.first, hm)) != null -> {
             return xaNtHelperClash(ds.first, xaSbGetVal(ds.first, hm))
         }
         else -> {
@@ -1082,7 +1082,7 @@ fun xaNtHelperClash(h: Any?, n: Any?): Any? {
 fun xaNtGenfnCount(f: Any?, mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val rep = xaNtRep(nth(1L, f), if (tt == null) null else tt.second.first)
-    if (pairp(rep) && nth(2L, rep) != null) {
+    if (pairp(rep) && (nth(2L, rep)) != null) {
         return 3L
     } else {
         return 4L
@@ -1134,7 +1134,7 @@ fun xaNtRawRead(refop: Any?, idx: Any?, sp: Any?, stbl: Any?): Any? {
     val rd = listOf(refop, "__xa_sv", idx)
     val ft = if (pairp(sp) && pairp(sp.second)) nth(1L, sp) else null
     if (symbolp(refop) &&
-        xaStrIn(refop.toString(), "__xa_raw_f64_ref", "__xa_raw_i64_ref") != null &&
+        (xaStrIn(refop.toString(), "__xa_raw_f64_ref", "__xa_raw_i64_ref")) != null &&
         ft != null &&
         (xaNtStepName(ft, stbl)) != null) {
         return listOf("__xa_ntwrap", listOf("quote", ft), rd)
@@ -1219,7 +1219,7 @@ fun xaNtExpandDecl(form: Any?, stbl: Any?, acc: Any?): Any? {
     val rep = xaNtRep(nstr, stbl)
     val raw = if (rep == null) "any" else rep.first
     val a1 = Pair(xaNtRwExpr(xaNtMkFn(nstr, hdr, sp), stbl), Pair(meta, acc))
-    val a2 = if (pairp(rep) && nth(2L, rep) != null) a1 else Pair(xaNtPredFn(nstr, raw, stbl), a1)
+    val a2 = if (pairp(rep) && (nth(2L, rep)) != null) a1 else Pair(xaNtPredFn(nstr, raw, stbl), a1)
     return Pair(xaNtRwExpr(xaNtWithFn(nstr, hdr, sp), stbl), Pair(xaNtRwExpr(xaNtAccFn(nstr, hdr, sp), stbl), a2))
 }
 
@@ -1256,7 +1256,7 @@ fun xaNtCodeOfRaw(typ: Any?, tbl: Any?): Any? {
 
 // Code a newtype-headed raw type normalizes to: the nominal code, or the erased base once the module is erased.
 fun xaNtNormCode(typ: Any?, tbl: Any?): Any? {
-    if (xaSbHasP(" ?nt_erased", tbl) != null) {
+    if ((xaSbHasP(" ?nt_erased", tbl)) != null) {
         return xaNteNameCode(stringDowncase((if (pairp(typ)) typ.first else typ).toString()), tbl)
     } else {
         return xaNtCodeOfRaw(typ, tbl)
@@ -1265,7 +1265,7 @@ fun xaNtNormCode(typ: Any?, tbl: Any?): Any? {
 
 // True for a nominal newtype code string.
 fun xaNtCodeP(c: Any?): Any? {
-    return (stringp(c) && c.size > 5L && stringEqAt(c, 0L, "nt:") != null)
+    return (stringp(c) && c.size > 5L && (stringEqAt(c, 0L, "nt:")) != null)
 }
 
 // Newtype name inside a nominal code.
@@ -1335,19 +1335,19 @@ fun xaNtCodeClsOf(c: Any?): Any? {
         c == "f64" -> {
             return "f"
         }
-        (xaStrIn(c, "int", "num", "number") != null || xaTypIsOptP(c) != null) -> {
+        ((xaStrIn(c, "int", "num", "number")) != null || xaTypIsOptP(c) != null) -> {
             return "*"
         }
-        xaStrIn(c, "sym", "bool") != null -> {
+        (xaStrIn(c, "sym", "bool")) != null -> {
             return "sym"
         }
-        xaStrIn(c, "list", "pair") != null -> {
+        (xaStrIn(c, "list", "pair")) != null -> {
             return "pair"
         }
-        (xaStrIn(c, "vec", "pvec", "tuple") != null ||
+        ((xaStrIn(c, "vec", "pvec", "tuple")) != null ||
             xaTypIsStructP(c) != null ||
-            stringEqAt(c, 0L, "tup:") != null ||
-            stringEqAt(c, 0L, "vecn:") != null) -> {
+            (stringEqAt(c, 0L, "tup:")) != null ||
+            (stringEqAt(c, 0L, "vecn:")) != null) -> {
             return "vec"
         }
         xaTypRecCodeP(c) != null -> {
@@ -1410,7 +1410,7 @@ fun xaNtOverlap(ms: Any?, self: Any?, cls: Any?, st: Any?): Any? {
             return xaNtOverlap(ms.second, self, cls, st)
         }
         ms.first == "nil" -> {
-            if (xaStrIn(cls, "sym", "pair", "*") != null) {
+            if ((xaStrIn(cls, "sym", "pair", "*")) != null) {
                 return "nil"
             } else {
                 return xaNtOverlap(ms.second, self, cls, st)
@@ -1418,7 +1418,7 @@ fun xaNtOverlap(ms: Any?, self: Any?, cls: Any?, st: Any?): Any? {
         }
         else -> {
             val mc = xaNtMemberCls(ms.first, st)
-            if (xaNtClsOverlapP(mc, cls) != null) {
+            if ((xaNtClsOverlapP(mc, cls)) != null) {
                 return ms.first
             } else {
                 return xaNtOverlap(ms.second, self, cls, st)
@@ -1441,7 +1441,7 @@ fun xaNtClsOverlapP(a: Any?, b: Any?): Any? {
 // tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
 fun xaNtChkPredCall(n: Any?, targ: Any?, st: Any?): Any? {
     val self = xaNtCode(n, st)
-    val cls = if (xaMtyNtTestAllP(xaNteNameCode(n, st)) != null) "*" else xaNtMemberCls(self, st)
+    val cls = if ((xaMtyNtTestAllP(xaNteNameCode(n, st))) != null) "*" else xaNtMemberCls(self, st)
     val bad = if (targ == 0L) 0L else xaNtOverlap(xaNtMembers(targ), self, cls, st)
     if (bad == null) {
         return true
@@ -1463,8 +1463,8 @@ fun xaNtDisp(c: Any?): Any? {
 fun xaNtPredName(hn: Any?, st: Any?): Any? {
     if (stringp(hn) &&
         hn.size > 2L &&
-        stringEqAt(hn, hn.size - 2L, "-p") != null &&
-        xaSbHasP(" ?nt", st) != null) {
+        (stringEqAt(hn, hn.size - 2L, "-p")) != null &&
+        (xaSbHasP(" ?nt", st)) != null) {
         val n = sub(hn, 0L, hn.size - 2L)
         val rep = xaNtRep(n, st)
         if (pairp(rep) && (nth(2L, rep)) == null) {
@@ -1541,7 +1541,7 @@ fun xaNtCommonP(m1: Any?, m2: Any?): Any? {
         m1 == null -> {
             return null
         }
-        member(m1.first, m2) != null -> {
+        (member(m1.first, m2)) != null -> {
             return true
         }
         else -> {
@@ -1595,7 +1595,7 @@ fun xaNtIdent(c: Any?): Any? {
 
 // True when `c` is a known nominal identity (a newtype, struct, ADT or concrete base) other than `any`.
 fun xaNtKnownP(c: Any?): Any? {
-    return (!(c == 0L) && (stringp(c) || c == 1L) && !(xaStrIn(c, "nil", "__err__") != null))
+    return (!(c == 0L) && (stringp(c) || c == 1L) && !((xaStrIn(c, "nil", "__err__")) != null))
 }
 
 // Message 13 for an equality builtin between two fully known static types with a newtype among them and no
@@ -1722,7 +1722,7 @@ fun xaNtEqOpP(hn: Any?): Any? {
 fun xaNtRefinedNameP(n: Any?, st: Any?, seen: Any?): Any? {
     val m = xaSbGetVal(" ?ntmeta:" + n, st)
     when {
-        (pairp(m) == null || member(n, seen) != null) -> {
+        (pairp(m) == null || (member(n, seen)) != null) -> {
             return null
         }
         (nth(5L, m)) != null -> {
@@ -1747,7 +1747,7 @@ fun xaNtRefinedClaims(keys: Any?, st0: Any?, acc: Any?): Any? {
         return acc
     } else {
         val k = keys.first
-        val m = if (stringp(k) && k.size > 9L && stringEqAt(k, 0L, " ?ntmeta:") != null) st0[k] else null
+        val m = if (stringp(k) && k.size > 9L && (stringEqAt(k, 0L, " ?ntmeta:")) != null) st0[k] else null
         return xaNtRefinedClaims(
             keys.second,
             st0,
@@ -1763,7 +1763,7 @@ fun xaNtRefinedClaims(keys: Any?, st0: Any?, acc: Any?): Any? {
 fun xaNtGrefVar(name: Any?, idx: Any?, st: Any?): Any? {
     when {
         (xaGtrecNameP(name) != null ||
-            xaStrIn(name, "list", "vec", "pvec", "pair", "tuple", "map", "future") != null) -> {
+            (xaStrIn(name, "list", "vec", "pvec", "pair", "tuple", "map", "future")) != null) -> {
             return "cov"
         }
         name == "pid" -> {
@@ -1848,19 +1848,19 @@ fun xaNtGrefPol(stk: Any?, subst: Any?, st: Any?, n: Any?): Any? {
         val pos = stk.first.second
         val rem = stk.second
         when {
-            (pos != null && xaNtCodeP(d) != null && xaNtRefinedNameP(xaNtCodeName(d), st, null) != null) -> {
+            (pos != null && xaNtCodeP(d) != null && (xaNtRefinedNameP(xaNtCodeName(d), st, null)) != null) -> {
                 return xaNtCodeName(d)
             }
             pairp(d) == null -> {
                 return xaNtGrefPol(rem, subst, st, n + 1L)
             }
             (pos != null &&
-                xaStrIn(d.first, "g", "m") != null &&
+                (xaStrIn(d.first, "g", "m")) != null &&
                 stringp(nth(1L, d)) &&
-                xaNtRefinedNameP(nth(1L, d), st, null) != null) -> {
+                (xaNtRefinedNameP(nth(1L, d), st, null)) != null) -> {
                 return nth(1L, d)
             }
-            xaStrIn(d.first, "g", "m") != null -> {
+            (xaStrIn(d.first, "g", "m")) != null -> {
                 return xaNtGrefPol(xaNtGrefPushG(nth(1L, d), xaNthSafe(2L, d), 0L, pos, st, rem), subst, st, n + 1L)
             }
             d.first == "fn" -> {
@@ -1871,13 +1871,13 @@ fun xaNtGrefPol(stk: Any?, subst: Any?, st: Any?, n: Any?): Any? {
                     n + 1L
                 )
             }
-            xaStrIn(d.first, "or", "values") != null -> {
+            (xaStrIn(d.first, "or", "values")) != null -> {
                 return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(1L, d), pos, rem), subst, st, n + 1L)
             }
             d.first == "h" -> {
                 return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(2L, d), pos, rem), subst, st, n + 1L)
             }
-            xaStrIn(d.first, "?", "u") != null -> {
+            (xaStrIn(d.first, "?", "u")) != null -> {
                 return xaNtGrefPol(xaNtGrefPushPol(d.second, pos, rem), subst, st, n + 1L)
             }
             d.first == "vn" -> {
@@ -1905,7 +1905,7 @@ fun xaNtGrefNeg(t0: Any?, subst: Any?, st: Any?): Any? {
 // True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
 fun xaNtGrefBareNameP(d: Any?): Any? {
     return (stringp(d) &&
-        xaStrIn(d, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future") != null)
+        (xaStrIn(d, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future")) != null)
 }
 
 // True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
@@ -1914,16 +1914,16 @@ fun xaNtGrefBareNameP(d: Any?): Any? {
 // `fn` against a function type.
 fun xaNtGrefBareP(da: Any?, dk: Any?): Any? {
     when {
-        (xaStrIn(dk.first, "g", "m") != null && xaStrIn(da, "pair", "list") != null) -> {
+        ((xaStrIn(dk.first, "g", "m")) != null && (xaStrIn(da, "pair", "list")) != null) -> {
             return xaStrIn(nth(1L, dk), "pair", "list")
         }
-        (xaStrIn(dk.first, "g", "m") != null && xaStrIn(da, "vec", "tuple") != null) -> {
+        ((xaStrIn(dk.first, "g", "m")) != null && (xaStrIn(da, "vec", "tuple")) != null) -> {
             return xaStrIn(nth(1L, dk), "vec", "tuple")
         }
-        (xaStrIn(dk.first, "g", "m") != null && da == "map") -> {
-            return (nth(1L, dk) == "map" || xaGtrecNameP(nth(1L, dk)) != null)
+        ((xaStrIn(dk.first, "g", "m")) != null && da == "map") -> {
+            return (nth(1L, dk) == "map" || (xaGtrecNameP(nth(1L, dk))) != null)
         }
-        xaStrIn(dk.first, "g", "m") != null -> {
+        (xaStrIn(dk.first, "g", "m")) != null -> {
             return da == nth(1L, dk)
         }
         dk.first == "fn" -> {
@@ -1963,7 +1963,7 @@ fun xaNtGrefLeaf(da: Any?, dk: Any?, subst: Any?, st: Any?): Any? {
         (pairp(da) && xaNtGrefBareNameP(dk) != null) -> {
             return xaNtGrefNeg(da, subst, st)
         }
-        (stringp(da) && pairp(dk) && xaNtGrefBareP(da, dk) != null) -> {
+        (stringp(da) && pairp(dk) && (xaNtGrefBareP(da, dk)) != null) -> {
             return xaNtGrefPos(dk, subst, st)
         }
         else -> {
@@ -2018,8 +2018,8 @@ fun xaNtGrefStep(da: Any?, dk: Any?, subst: Any?, st: Any?, rem: Any?): Any? {
         (xaGtrecTermP(da) != null && xaGtrecTermP(dk) != null) -> {
             return xaNtGrefRecPairs(da, dk, subst, rem)
         }
-        (xaStrIn(da.first, "g", "m") != null &&
-            xaStrIn(dk.first, "g", "m") != null &&
+        ((xaStrIn(da.first, "g", "m")) != null &&
+            (xaStrIn(dk.first, "g", "m")) != null &&
             nth(1L, da) == nth(1L, dk)) -> {
             return xaNtGrefZipG(nth(1L, dk), xaNthSafe(2L, da), xaNthSafe(2L, dk), 0L, st, rem)
         }
@@ -2076,7 +2076,7 @@ fun xaNtGrefRecPairs(da: Any?, dk: Any?, subst: Any?, rem: Any?): Any? {
     val c = xaGtrecCmp(xaGtrecFFields(fa), xaGtrecFFields(fk), true, null, null, null)
     return xaGtrecPushPairs(
         nth(1L, c),
-        if (nth(1L, fa) != null && (nth(2L, fa)) == null) xaNtGrefUnknownFields(nth(3L, c), rem) else rem
+        if ((nth(1L, fa)) != null && (nth(2L, fa)) == null) xaNtGrefUnknownFields(nth(3L, c), rem) else rem
     )
 }
 
@@ -2099,12 +2099,12 @@ fun xaNtGrefSeq(d: Any?): Any? {
         (d.first == "h" && pairp(xaNthSafe(2L, d))) -> {
             return Pair("pos", nth(2L, d))
         }
-        (xaStrIn(d.first, "g", "m") != null &&
-            xaStrIn(nth(1L, d), "vec", "list", "pvec") != null &&
+        ((xaStrIn(d.first, "g", "m")) != null &&
+            (xaStrIn(nth(1L, d), "vec", "list", "pvec")) != null &&
             pairp(xaNthSafe(2L, d))) -> {
             return listOf("hom", (nth(2L, d)).first)
         }
-        (xaStrIn(d.first, "g", "m") != null && nth(1L, d) == "tuple" && pairp(xaNthSafe(2L, d))) -> {
+        ((xaStrIn(d.first, "g", "m")) != null && nth(1L, d) == "tuple" && pairp(xaNthSafe(2L, d))) -> {
             return Pair("pos", nth(2L, d))
         }
         else -> {
@@ -2119,20 +2119,20 @@ fun xaNtGrefSeq(d: Any?): Any? {
 // the value type of a map, either way round.
 fun xaNtGrefElems(da: Any?, dk: Any?, subst: Any?, rem: Any?): Any? {
     when {
-        (xaNtGrefAppP(da, "pair") != null && xaNtGrefAppP(dk, "list") != null) -> {
+        ((xaNtGrefAppP(da, "pair")) != null && (xaNtGrefAppP(dk, "list")) != null) -> {
             return Pair(Pair((nth(2L, da)).first, (nth(2L, dk)).first), Pair(Pair(xaNthSafe(1L, nth(2L, da)), dk), rem))
         }
-        (xaNtGrefAppP(da, "list") != null && xaNtGrefAppP(dk, "pair") != null) -> {
+        ((xaNtGrefAppP(da, "list")) != null && (xaNtGrefAppP(dk, "pair")) != null) -> {
             return Pair(Pair((nth(2L, da)).first, (nth(2L, dk)).first), Pair(Pair(da, xaNthSafe(1L, nth(2L, dk))), rem))
         }
-        (xaGtrecTermP(da) != null && xaNtGrefAppP(dk, "map") != null) -> {
+        (xaGtrecTermP(da) != null && (xaNtGrefAppP(dk, "map")) != null) -> {
             return xaNtGrefEach(
                 xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(da, subst)), null),
                 xaNthSafe(1L, nth(2L, dk)),
                 rem
             )
         }
-        (xaNtGrefAppP(da, "map") != null && xaGtrecTermP(dk) != null) -> {
+        ((xaNtGrefAppP(da, "map")) != null && xaGtrecTermP(dk) != null) -> {
             return xaNtGrefToEach(
                 xaNthSafe(1L, nth(2L, da)),
                 xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(dk, subst)), null),
@@ -2147,7 +2147,7 @@ fun xaNtGrefElems(da: Any?, dk: Any?, subst: Any?, rem: Any?): Any? {
 
 // True for a `("g"/"m" name (args ...))` application of builtin container `name` with at least one argument.
 fun xaNtGrefAppP(d: Any?, name: Any?): Any? {
-    return (xaStrIn(d.first, "g", "m") != null && nth(1L, d) == name && pairp(xaNthSafe(2L, d)))
+    return ((xaStrIn(d.first, "g", "m")) != null && nth(1L, d) == name && pairp(xaNthSafe(2L, d)))
 }
 
 // Pairs the element views `sa` (actual) and `sk` (expected) of `xa-nt-gref-elems`.
@@ -2250,7 +2250,7 @@ fun xaNtGchkRefinedUnk(args: Any?, state: Any?, dyn: Any?): Any? {
 fun xaNtChkSymVal(expr: Any?, env: Any?, st: Any?): Any? {
     if (symbolp(expr) &&
         expr != null &&
-        xaSbHasP(" ?nt", st) != null &&
+        (xaSbHasP(" ?nt", st)) != null &&
         (xaSbHasP(expr.toString(), env)) == null) {
         return xaNtChkPredValue(stringDowncase(expr.toString()), st)
     } else {
@@ -2262,7 +2262,7 @@ fun xaNtChkSymVal(expr: Any?, env: Any?, st: Any?): Any? {
 // (arguments and the expected result); a module without newtypes returns t at once.
 fun xaNtChkMonoCall(hn: Any?, args: Any?, expr: Any?, env: Any?, exp: Any?, state: Any?): Any? {
     val st = nth(2L, state)
-    if (st == null || (xaSbHasP(" ?nt", st)) == null || xaSbHasP(hn, env) != null) {
+    if (st == null || (xaSbHasP(" ?nt", st)) == null || (xaSbHasP(hn, env)) != null) {
         return true
     } else {
         val pn = xaNtPredName(hn, st)
@@ -2309,10 +2309,10 @@ fun xaNtGmemberCode(t0: Any?, st: Any?): Any? {
                 c != null -> {
                     return c
                 }
-                xaStrIn(nth(1L, t0), "vec", "list", "pvec", "map", "pair", "tuple") != null -> {
+                (xaStrIn(nth(1L, t0), "vec", "list", "pvec", "map", "pair", "tuple")) != null -> {
                     return nth(1L, t0)
                 }
-                xaGtrecNameP(nth(1L, t0)) != null -> {
+                (xaGtrecNameP(nth(1L, t0))) != null -> {
                     return "map"
                 }
                 else -> {
@@ -2380,7 +2380,7 @@ fun xaNtGchkCall(hn: Any?, argc: Any?, arg_vals: Any?, state: Any?, dyn: Any?): 
             val c = xaNtGcode(arg_vals.first, dyn, st)
             return xaNtChkPredCall(
                 xaNtPredName(hn, st),
-                if (pairp(c) && member(0L, c.second) != null) 0L else c,
+                if (pairp(c) && (member(0L, c.second)) != null) 0L else c,
                 st
             )
         }
@@ -2522,7 +2522,7 @@ fun xaNtAmpOf(b: Any?): Any? {
 // (`""`, `"!"` or `"&"`), raising messages 14 and 15 for a newtype whose base has no unique form.
 fun xaNtRwRef(n: Any?, raw: Any?, pfx: Any?, stbl: Any?): Any? {
     val rep = xaNtRep(n, stbl)
-    val aff = (pairp(rep) && nth(2L, rep) != null)
+    val aff = (pairp(rep) && (nth(2L, rep)) != null)
     when {
         (pfx == "!" && aff == null) -> {
             error("Type error: !" + n + " is not a unique type: newtype " + n + " erases to " + formatSexp(rep.first) + ", which has no unique form")
@@ -2732,27 +2732,27 @@ fun xaNtRwExpr(e: Any?, stbl: Any?): Any? {
         pairp(e) == null -> {
             return e
         }
-        xaStrIn(hn, "quote", "quasiquote") != null -> {
+        (xaStrIn(hn, "quote", "quasiquote")) != null -> {
             return e
         }
-        (xaStrIn(hn, "def", "def-", "defun", "defun-local") != null &&
+        ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null &&
             pairp(e.second) &&
             pairp(e.second.second)) -> {
             return Pair(e.first, Pair(nth(1L, e), Pair(xaNtRwParams(nth(2L, e), stbl, null), xaNtRwTail(e.second.second.second, stbl))))
         }
-        (hn == "lambda" && pairp(e.second) && xaProperListP(nth(1L, e)) != null) -> {
+        (hn == "lambda" && pairp(e.second) && (xaProperListP(nth(1L, e))) != null) -> {
             return Pair(e.first, Pair(xaNtRwParams(nth(1L, e), stbl, null), xaNtRwTail(e.second.second, stbl)))
         }
-        (xaStrIn(hn, "let", "let*", "par-let") != null && pairp(e.second)) -> {
+        ((xaStrIn(hn, "let", "let*", "par-let")) != null && pairp(e.second)) -> {
             return Pair(e.first, Pair(xaNtRwBinds(nth(1L, e), stbl, null), xaNtRwList(e.second.second, stbl, null)))
         }
-        (xaStrIn(hn, "bind", "mv-let") != null && pairp(e.second)) -> {
+        ((xaStrIn(hn, "bind", "mv-let")) != null && pairp(e.second)) -> {
             return Pair(e.first, Pair(xaNtRwParams(nth(1L, e), stbl, null), xaNtRwList(e.second.second, stbl, null)))
         }
-        (xaStrIn(hn, "struct", "defstruct") != null && pairp(e.second) && xaNtCarrierP(e) == null) -> {
+        ((xaStrIn(hn, "struct", "defstruct")) != null && pairp(e.second) && xaNtCarrierP(e) == null) -> {
             return Pair(e.first, Pair(nth(1L, e), xaNtRwParams(e.second.second, stbl, null)))
         }
-        (xaStrIn(hn, "data", "defdata") != null && pairp(e.second) && xaProperListP(e) != null) -> {
+        ((xaStrIn(hn, "data", "defdata")) != null && pairp(e.second) && xaProperListP(e) != null) -> {
             return Pair(e.first, Pair(nth(1L, e), xaNtRwVariants(e.second.second, stbl, null)))
         }
         else -> {
@@ -2828,7 +2828,7 @@ fun xaNtRwTopList(forms: Any?, stbl: Any?, acc: Any?): Any? {
             val hn = xaNtHeadName(e)
             val ne = run {
                 when {
-                    (xaStrIn(hn, "struct", "defstruct") != null &&
+                    ((xaStrIn(hn, "struct", "defstruct")) != null &&
                         pairp(e.second) &&
                         xaProperListP(e) != null &&
                         xaNtCarrierP(e) == null) -> {
@@ -2836,7 +2836,7 @@ fun xaNtRwTopList(forms: Any?, stbl: Any?, acc: Any?): Any? {
                         val fs = xaMacRewriteFieldsTypePromote(xaMacStructFieldsInWith(e, stbl, tpset), stbl, tpset, null)
                         Pair(e.first, Pair(nth(1L, e), xaNtRwParams(fs, stbl, null)))
                     }
-                    (xaStrIn(hn, "data", "defdata") != null && pairp(e.second) && xaProperListP(e) != null) -> {
+                    ((xaStrIn(hn, "data", "defdata")) != null && pairp(e.second) && xaProperListP(e) != null) -> {
                         val tpset = xaStrListToAvl(nth(2L, xaParseTypeHdr(nth(1L, e), "Data error")), null)
                         Pair(e.first, Pair(nth(1L, e), xaNtRwTopVariants(e.second.second, stbl, tpset, null)))
                     }
@@ -2890,15 +2890,15 @@ fun xaNtAffineAccName(hn: Any?, ns: Any?, st: Any?): Any? {
         ns == null -> {
             return null
         }
-        run {
+        (run {
             val n = ns.first
             val m = xaSbGetVal(" ?ntmeta:" + n, st)
             val rep = xaNtRep(n, st)
             (pairp(rep) &&
                 pairp(m) &&
                 hn == n + "-" + nth(4L, m) &&
-                (nth(2L, rep) != null || xaNtAmpBase(rep.first) != null))
-        } != null -> {
+                ((nth(2L, rep)) != null || xaNtAmpBase(rep.first) != null))
+        }) != null -> {
             return ns.first
         }
         else -> {
@@ -2955,7 +2955,7 @@ fun xaNtUnprojArgs(args: Any?, st: Any?, vars: Any?, acc: Any?): Any? {
         pairp(args) == null -> {
             return xaRevPrepend(acc, args)
         }
-        xaNtProjCallP(args.first, st, vars) != null -> {
+        (xaNtProjCallP(args.first, st, vars)) != null -> {
             return xaNtUnprojArgs(args.second, st, vars, Pair(xaNtProjRoot(args.first, st, vars), acc))
         }
         else -> {

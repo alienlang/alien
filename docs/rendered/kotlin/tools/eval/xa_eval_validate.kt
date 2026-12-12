@@ -513,7 +513,7 @@ fun xaePvShapeFormC(hn: Any?, args: Any?): Any? {
 fun xaePvDecl(d: Any?): Any? {
     when {
         symbolp(d) -> {
-            if (xaePvBadBindP(d.toString(), null) != null) {
+            if ((xaePvBadBindP(d.toString(), null)) != null) {
                 return xaePvForbid(d.toString())
             } else {
                 return true
@@ -636,14 +636,14 @@ fun xaePvLetBnds(bnds: Any?): Any? {
                     val _n = run {
                         when {
                             symbolp(v) -> {
-                                if (xaePvBadBindP(v.toString(), true) != null) {
+                                if ((xaePvBadBindP(v.toString(), true)) != null) {
                                     xaePvForbid(v.toString())
                                 } else {
                                     true
                                 }
                             }
                             (pairp(v) && symbolp(v.first)) -> {
-                                val _h = if (xaePvBadBindP(v.first.toString(), true) != null) xaePvForbid(v.first.toString()) else true
+                                val _h = if ((xaePvBadBindP(v.first.toString(), true)) != null) xaePvForbid(v.first.toString()) else true
                                 xaePvDeclList(v.second)
                             }
                             pairp(v) -> {
@@ -656,7 +656,7 @@ fun xaePvLetBnds(bnds: Any?): Any? {
                     }
                     xaePvExprs(b.second, null)
                 }
-                (symbolp(b) && xaePvBadBindP(b.toString(), true) != null) -> {
+                (symbolp(b) && (xaePvBadBindP(b.toString(), true)) != null) -> {
                     xaePvForbid(b.toString())
                 }
                 else -> {
@@ -678,7 +678,7 @@ fun xaePvSymsOrExprs(xs: Any?, allowLicm: Any?): Any? {
         }
         pairp(xs) == null -> {
             if (symbolp(xs)) {
-                if (xaePvBadBindP(xs.toString(), allowLicm) != null) {
+                if ((xaePvBadBindP(xs.toString(), allowLicm)) != null) {
                     return xaePvForbid(xs.toString())
                 } else {
                     return true
@@ -689,7 +689,7 @@ fun xaePvSymsOrExprs(xs: Any?, allowLicm: Any?): Any? {
         }
         else -> {
             val x = xs.first
-            val _a = if (symbolp(x)) if (xaePvBadBindP(x.toString(), allowLicm) != null) xaePvForbid(x.toString()) else true else xaePvExpr(x, null)
+            val _a = if (symbolp(x)) if ((xaePvBadBindP(x.toString(), allowLicm)) != null) xaePvForbid(x.toString()) else true else xaePvExpr(x, null)
             return xaePvSymsOrExprs(xs.second, allowLicm)
         }
     }
@@ -702,7 +702,7 @@ fun xaePvTypedParams(ps: Any?): Any? {
             return true
         }
         pairp(ps) == null -> {
-            if (symbolp(ps) && xaePvBadBindP(ps.toString(), null) != null) {
+            if (symbolp(ps) && (xaePvBadBindP(ps.toString(), null)) != null) {
                 return xaePvForbid(ps.toString())
             } else {
                 return true
@@ -713,14 +713,14 @@ fun xaePvTypedParams(ps: Any?): Any? {
             val _a = run {
                 when {
                     symbolp(p) -> {
-                        if (xaePvBadBindP(p.toString(), null) != null) {
+                        if ((xaePvBadBindP(p.toString(), null)) != null) {
                             xaePvForbid(p.toString())
                         } else {
                             true
                         }
                     }
                     (pairp(p) && pairp(p.second) && pairp(cddr(p)) && cddr(p).second == null) -> {
-                        val _n = if (symbolp(p.first)) if (xaePvBadBindP(p.first.toString(), null) != null) xaePvForbid(p.first.toString()) else true else xaePvDecl(p.first)
+                        val _n = if (symbolp(p.first)) if ((xaePvBadBindP(p.first.toString(), null)) != null) xaePvForbid(p.first.toString()) else true else xaePvDecl(p.first)
                         val _t = xaePvDecl(cadr(p))
                         xaePvExpr(nth(2L, p), null)
                     }
@@ -775,8 +775,8 @@ fun xaePvChkXatName(s: String): Boolean {
 fun xaePvDefForm(args: Any?): Any? {
     val fn = if (pairp(args)) xaeDefHdrName(args.first) else null
     val _x = if (fn == null) true else xaePvChkXatName(fn.toString())
-    if (fn != null && pairp(args.second) && xaePvParamListP(nth(1L, args)) != null) {
-        val _f = if (xaePvBadBindP(fn.toString(), null) != null) xaePvForbid(fn.toString()) else true
+    if (fn != null && pairp(args.second) && (xaePvParamListP(nth(1L, args))) != null) {
+        val _f = if ((xaePvBadBindP(fn.toString(), null)) != null) xaePvForbid(fn.toString()) else true
         val _tp = if (pairp(args.first)) xaePvDeclList(args.first.second) else true
         val _p = xaePvTypedParams(nth(1L, args))
         val rest = args.second.second
@@ -897,7 +897,7 @@ fun xaePvFormB(hn: Any?, args: Any?, istop: Any?): Any? {
         }
         (hn == "setq" || hn == "defvar") -> {
             if (pairp(args) && symbolp(args.first)) {
-                if (xaePvBadBindP(args.first.toString(), hn == "setq") != null) {
+                if ((xaePvBadBindP(args.first.toString(), hn == "setq")) != null) {
                     return xaePvForbid(args.first.toString())
                 } else {
                     return xaePvExprs(args.second, null)
@@ -1344,14 +1344,14 @@ fun xaePviLetBnds(bnds: Any?): Any? {
                     val _n = run {
                         when {
                             symbolp(v) -> {
-                                if (xaePvBadBindP(v.toString(), true) != null) {
+                                if ((xaePvBadBindP(v.toString(), true)) != null) {
                                     xaePvForbid(v.toString())
                                 } else {
                                     true
                                 }
                             }
                             (pairp(v) && symbolp(v.first)) -> {
-                                val _h = if (xaePvBadBindP(v.first.toString(), true) != null) xaePvForbid(v.first.toString()) else true
+                                val _h = if ((xaePvBadBindP(v.first.toString(), true)) != null) xaePvForbid(v.first.toString()) else true
                                 xaePvDeclList(v.second)
                             }
                             pairp(v) -> {
@@ -1364,7 +1364,7 @@ fun xaePviLetBnds(bnds: Any?): Any? {
                     }
                     xaePviList(b.second)
                 }
-                (symbolp(b) && xaePvBadBindP(b.toString(), true) != null) -> {
+                (symbolp(b) && (xaePvBadBindP(b.toString(), true)) != null) -> {
                     xaePvForbid(b.toString())
                 }
                 else -> {
@@ -1425,7 +1425,7 @@ fun xaePviDefParams(ps: Any?): Any? {
             return true
         }
         symbolp(ps) -> {
-            if (xaePvBadBindP(ps.toString(), null) != null) {
+            if ((xaePvBadBindP(ps.toString(), null)) != null) {
                 return xaePvForbid(ps.toString())
             } else {
                 return true
@@ -1436,14 +1436,14 @@ fun xaePviDefParams(ps: Any?): Any? {
             val _a = run {
                 when {
                     symbolp(p) -> {
-                        if (xaePvBadBindP(p.toString(), null) != null) {
+                        if ((xaePvBadBindP(p.toString(), null)) != null) {
                             xaePvForbid(p.toString())
                         } else {
                             true
                         }
                     }
                     (pairp(p) && pairp(p.second) && pairp(cddr(p))) -> {
-                        val _n = if (symbolp(p.first)) if (xaePvBadBindP(p.first.toString(), null) != null) xaePvForbid(p.first.toString()) else true else xaePvDecl(p.first)
+                        val _n = if (symbolp(p.first)) if ((xaePvBadBindP(p.first.toString(), null)) != null) xaePvForbid(p.first.toString()) else true else xaePvDecl(p.first)
                         val _t = xaePvDecl(cadr(p))
                         xaePviList(cddr(p))
                     }
@@ -1514,7 +1514,7 @@ fun xaePviExpr(e: Any?): Any? {
                     }
                 }
                 hn == "defmacro" -> {
-                    val _n = if (pairp(tl) && symbolp(tl.first) && xaePvBadBindP(tl.first.toString(), null) != null) xaePvForbid(tl.first.toString()) else true
+                    val _n = if (pairp(tl) && symbolp(tl.first) && (xaePvBadBindP(tl.first.toString(), null)) != null) xaePvForbid(tl.first.toString()) else true
                     if (pairp(tl) && pairp(tl.second)) {
                         val _p = xaePviMacParams(cadr(tl))
                         return xaePviList(cddr(tl))
@@ -1524,7 +1524,7 @@ fun xaePviExpr(e: Any?): Any? {
                 }
                 (hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") -> {
                     val fn = if (pairp(tl)) xaeDefHdrName(tl.first) else null
-                    val _n = if (fn != null && xaePvBadBindP(fn.toString(), null) != null) xaePvForbid(fn.toString()) else true
+                    val _n = if (fn != null && (xaePvBadBindP(fn.toString(), null)) != null) xaePvForbid(fn.toString()) else true
                     val _tp = if (pairp(tl) && pairp(tl.first)) xaePvDeclList(tl.first.second) else true
                     if (pairp(tl) && pairp(tl.second)) {
                         val _p = xaePviDefParams(cadr(tl))
@@ -1983,7 +1983,7 @@ fun xaeTopDefNames(forms: Any?, acc: XaeStrSet): XaeStrSet {
         return acc
     } else {
         val f = xaeUnwrapModTop(forms.first)
-        val nm = if (xaeImplDefHeadP(if (pairp(f)) f.first else null) != null && pairp(f.second)) xaeDefHdrName(cadr(f)) else null
+        val nm = if ((xaeImplDefHeadP(if (pairp(f)) f.first else null)) != null && pairp(f.second)) xaeDefHdrName(cadr(f)) else null
         return xaeTopDefNames(
             forms.second,
             if (symbolp(nm) && nm != null) (acc + (stringDowncase(nm.toString()) to true)) else acc
@@ -2104,7 +2104,7 @@ fun xaeMacParseParams(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? {
                     pn == "t" ||
                     pn == "&rest" ||
                     xaeMacXamPfxP(pn) != null ||
-                    xaePvBadBindP(pn, null) != null) -> {
+                    (xaePvBadBindP(pn, null)) != null) -> {
                     return xaeRaise("Invalid defmacro rest parameter in " + mname)
                 }
                 seen.containsKey(pn) -> {
@@ -2129,7 +2129,7 @@ fun xaeMacParseParams(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? {
                         } else {
                             val rn = stringDowncase(tl.first.toString())
                             when {
-                                (rn == "&rest" || xaeMacXamPfxP(rn) != null || xaePvBadBindP(rn, null) != null) -> {
+                                (rn == "&rest" || xaeMacXamPfxP(rn) != null || (xaePvBadBindP(rn, null)) != null) -> {
                                     return xaeRaise("Invalid &rest parameter name in defmacro " + mname)
                                 }
                                 seen.containsKey(rn) -> {
@@ -2141,7 +2141,7 @@ fun xaeMacParseParams(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? {
                             }
                         }
                     }
-                    (xaeMacXamPfxP(pn) != null || xaePvBadBindP(pn, null) != null) -> {
+                    (xaeMacXamPfxP(pn) != null || (xaePvBadBindP(pn, null)) != null) -> {
                         return xaeRaise("Invalid defmacro parameter " + pn + " in " + mname)
                     }
                     seen.containsKey(pn) -> {
@@ -2330,7 +2330,7 @@ fun xaeMacUsesCodeQqVec(v: Any?, i: Any?, n: Any?, depth: Any?, mset: Any?, lex:
         i >= n -> {
             return null
         }
-        xaeMacUsesCodeQq(v[i.toInt()], depth, mset, lex) != null -> {
+        (xaeMacUsesCodeQq(v[i.toInt()], depth, mset, lex)) != null -> {
             return true
         }
         else -> {
@@ -2369,8 +2369,8 @@ fun xaeMacUsesCodeQq(form: Any?, depth: Any?, mset: Any?, lex: Any?): Any? {
                     return xaeMacUsesCodeQq(tl.first, depth + 1L, mset, lex)
                 }
                 else -> {
-                    return (xaeMacUsesCodeQq(hd, depth, mset, lex) != null ||
-                        xaeMacUsesCodeQq(tl, depth, mset, lex) != null)
+                    return ((xaeMacUsesCodeQq(hd, depth, mset, lex)) != null ||
+                        (xaeMacUsesCodeQq(tl, depth, mset, lex)) != null)
                 }
             }
         }
@@ -2487,7 +2487,7 @@ fun xaeMacUsesCode(stk: Any?, mset: Any?): Any? {
                         return xaeMacUsesCode(rem, mset)
                     }
                     (hn == "quasiquote" && pairp(tl) && tl.second == null) -> {
-                        if (xaeMacUsesCodeQq(tl.first, 0L, mset, lex) != null) {
+                        if ((xaeMacUsesCodeQq(tl.first, 0L, mset, lex)) != null) {
                             return true
                         } else {
                             return xaeMacUsesCode(rem, mset)
@@ -3405,7 +3405,7 @@ fun xaeMacBlockedPass(forms: Any?, blocked: Any?, changed: Any?): Any? {
                 val nm = stringDowncase(xaeDefHdrName(cadr(f)).toString())
                 val hlex = xaeMacBindPs(nth(2L, f), emptyMap())
                 if (!blocked.containsKey(nm) &&
-                    xaeMacUsesCode(xaeMacPushLex(cddr(f).second, hlex, null), blocked) != null) {
+                    (xaeMacUsesCode(xaeMacPushLex(cddr(f).second, hlex, null), blocked)) != null) {
                     return xaeMacBlockedPass(forms.second, (blocked + (nm to true)), true)
                 } else {
                     return xaeMacBlockedPass(forms.second, blocked, changed)
@@ -3458,7 +3458,7 @@ fun xaeMacPrepWave(forms: Any?, blocked: Any?, menv: Any?, mmap: Any?, privmap: 
                     val rawBody = cddr(f).second
                     val body0 = if (rawBody.second == null) rawBody.first else Pair("progn", rawBody)
                     val mlex = xaeMacBindPs(nth(2L, f), emptyMap())
-                    if (xaeMacUsesCode(listOf(Pair(body0, mlex)), blocked) != null) {
+                    if ((xaeMacUsesCode(listOf(Pair(body0, mlex)), blocked)) != null) {
                         return xaeMacPrepWave(forms.second, blocked, menv, mmap, privmap, hasauth, authcounts)
                     } else {
                         val _nx = xaeMacChkNoXam(listOf(f))
@@ -3489,10 +3489,10 @@ fun xaeMacPrepWave(forms: Any?, blocked: Any?, menv: Any?, mmap: Any?, privmap: 
                         xaeMacDefHasCapP(f) != null ||
                         (pairp(cddr(f)) &&
                             pairp(cddr(f).second) &&
-                            xaeMacUsesCode(
+                            (xaeMacUsesCode(
                                 xaeMacPushLex(cddr(f).second, xaeMacBindPs(nth(2L, f), emptyMap()), null),
                                 blocked
-                            ) != null)) {
+                            )) != null)) {
                         return xaeMacPrepWave(forms.second, blocked, menv, mmap, privmap, hasauth, authcounts)
                     } else {
                         return xaeMacPrepWave(
@@ -3507,7 +3507,7 @@ fun xaeMacPrepWave(forms: Any?, blocked: Any?, menv: Any?, mmap: Any?, privmap: 
                     }
                 }
                 (hn == "struct" || hn == "defstruct" || hn == "data" || hn == "type") -> {
-                    if (xaeMacUsesCode(listOf(Pair(f, emptyMap())), blocked) != null) {
+                    if ((xaeMacUsesCode(listOf(Pair(f, emptyMap())), blocked)) != null) {
                         return xaeMacPrepWave(forms.second, blocked, menv, mmap, privmap, hasauth, authcounts)
                     } else {
                         return xaeMacPrepWave(
@@ -3740,7 +3740,7 @@ fun xaeNflVecSameP(xs: Any?, v: Any?, i: Any?): Any? {
     if (xs == null) {
         return true
     } else {
-        return (xs.first == v[i.toInt()] && xaeNflVecSameP(xs.second, v, i + 1L) != null)
+        return (xs.first == v[i.toInt()] && (xaeNflVecSameP(xs.second, v, i + 1L)) != null)
     }
 }
 
@@ -3889,21 +3889,21 @@ fun xaeNflLoop(stk: Any?, vals: Any?): Any? {
                 val pr = xaeNflPopN(x.first, vals, nth(1L, x))
                 return xaeNflLoop(
                     stk.second,
-                    Pair(if (xaeNflSameP(pr.first, nth(2L, x)) != null) nth(2L, x) else pr.first, pr.second)
+                    Pair(if ((xaeNflSameP(pr.first, nth(2L, x))) != null) nth(2L, x) else pr.first, pr.second)
                 )
             }
             kind == 3L -> {
                 val pr = xaeNflPopN(x.first, vals, null)
                 return xaeNflLoop(
                     stk.second,
-                    Pair(if (xaeNflVecSameP(pr.first, x.second, 0L) != null) x.second else apply(vec, pr.first), pr.second)
+                    Pair(if ((xaeNflVecSameP(pr.first, x.second, 0L)) != null) x.second else apply(vec, pr.first), pr.second)
                 )
             }
             kind == 7L -> {
                 val pr = xaeNflPopN(x.first, vals.second, vals.first)
                 return xaeNflLoop(
                     stk.second,
-                    Pair(if (xaeNflSameP(pr.first, x.second) != null) x.second else pr.first, pr.second)
+                    Pair(if ((xaeNflSameP(pr.first, x.second)) != null) x.second else pr.first, pr.second)
                 )
             }
             kind == 8L -> {

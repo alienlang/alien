@@ -665,7 +665,7 @@ fun xarProcEnvFindLoop(buf: Any?, pos: Any?, n: Any?, name: Any?, nlen: Any?): A
         val nul = bytesFindByte(buf, pos, 0L)
         val end = if (nul < 0L) n else nul
         val elen = end - pos
-        if (elen > nlen && buf[(pos + nlen).toInt()] == 61L && stringEqAt(buf, pos, name) != null) {
+        if (elen > nlen && buf[(pos + nlen).toInt()] == 61L && (stringEqAt(buf, pos, name)) != null) {
             return Pair(true, sub(buf, pos + (nlen + 1L), end))
         } else {
             return xarProcEnvFindLoop(buf, end + 1L, n, name, nlen)
@@ -720,10 +720,10 @@ fun xarParseProcStatusLoop(buf: Any?, pos: Any?, n: Any?, uidLine: Any?, capLine
         val llen = end - pos
         val nxt = if (nl < 0L) n else nl + 1L
         when {
-            (uidLine == null && llen >= 4L && stringEqAt(buf, pos, "Uid:") != null) -> {
+            (uidLine == null && llen >= 4L && (stringEqAt(buf, pos, "Uid:")) != null) -> {
                 return xarParseProcStatusLoop(buf, nxt, n, sub(buf, pos + 4L, end), capLine)
             }
-            (capLine == null && llen >= 7L && stringEqAt(buf, pos, "CapEff:") != null) -> {
+            (capLine == null && llen >= 7L && (stringEqAt(buf, pos, "CapEff:")) != null) -> {
                 return xarParseProcStatusLoop(buf, nxt, n, uidLine, sub(buf, pos + 7L, end))
             }
             else -> {
@@ -875,7 +875,7 @@ fun xarMountCollectLoop(buf: Any?, pos: Any?, n: Any?, p: Any?, plen: Any?, acc:
                 (mpE < 0L || mpE >= end) -> {
                     return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
                 }
-                !(xarMountPrefixAtP(buf, mpS, mpE, p, plen) != null) -> {
+                !((xarMountPrefixAtP(buf, mpS, mpE, p, plen)) != null) -> {
                     return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
                 }
                 else -> {
@@ -931,7 +931,7 @@ fun xarMountFindRootLoop(xs: Any?, cands: Any?, root: Any?): Any? {
         val mid = m[0]
         val pid = m[1]
         val mlen = m[2]
-        if (mlen == 1L && (pid == mid || !(xarMountHasMidP(cands, pid) != null))) {
+        if (mlen == 1L && (pid == mid || !((xarMountHasMidP(cands, pid)) != null))) {
             if (root != null) {
                 return null
             } else {
@@ -1118,14 +1118,14 @@ fun xarMountExecOkP(mntBuf: Any?, canonPath: Any?): Any? {
     } else {
         val opts = hit[3]
         val sbOpts = hit[5]
-        return (!(xarMountHasOptLoop(opts, 0L, opts.size, "noexec", 6L) != null) &&
-            !(xarMountHasOptLoop(sbOpts, 0L, sbOpts.size, "noexec", 6L) != null))
+        return (!((xarMountHasOptLoop(opts, 0L, opts.size, "noexec", 6L)) != null) &&
+            !((xarMountHasOptLoop(sbOpts, 0L, sbOpts.size, "noexec", 6L)) != null))
     }
 }
 
 // Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
 fun xarRegStatP(st: Any?): Any? {
-    return (st != null && !(nth(3L, st) != null) && (nth(2L, st) and 61440L) == 32768L)
+    return (st != null && !((nth(3L, st)) != null) && (nth(2L, st) and 61440L) == 32768L)
 }
 
 // Check whether a sys-stat or sys-lstat tuple represents a directory (S_IFDIR).
@@ -1176,7 +1176,7 @@ fun xarDirP(path: String): Boolean {
 // !caps: (!fs-ro !try)
 fun xarExecutableP(path: String): Boolean {
     val st = xarTryStat(path)
-    return (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L))
+    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Verify via sanitized shell test -x that the current user actually has execute permission on path.
@@ -1207,7 +1207,7 @@ fun xarExecOkP(path: String, mnts: Any?): Boolean {
         }
         (nth(2L, st) and 73L) == 73L -> {
             val rp = xarRealpath(path)
-            if (rp != null && xarMountExecOkP(mnts, rp) != null) {
+            if (rp != null && (xarMountExecOkP(mnts, rp)) != null) {
                 return true
             } else {
                 return xarExecOkSlowP(path)
@@ -2021,10 +2021,10 @@ fun xarMayHaveImportP(s: Any?): Boolean {
     return (s != null &&
         (bytesFindByte(s, 0L, 124L) >= 0L ||
             bytesFindByte(s, 0L, 92L) >= 0L ||
-            run {
+            (run {
                 val n = s.size
                 (xarFindImportLoop(s, 0L, n, 105L) || xarFindImportLoop(s, 0L, n, 73L))
-            } != null))
+            }) != null))
 }
 
 // Check whether a byte is a valid leading character of a module segment (letter or underscore).
@@ -3201,10 +3201,10 @@ fun xarEntryDiagnostic(label: String, src: String, mods: List<XarVecRes>, modsKn
             cliKind == "priv" -> {
                 return pfx + "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would" + " exit 0 without running it; define it with def"
             }
-            vecGetOr(sc, 1L, null) != null -> {
+            (vecGetOr(sc, 1L, null)) != null -> {
                 return pfx + "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;" + " define it at top level"
             }
-            (vecGetOr(sc, 2L, null) != null && !(active != null)) -> {
+            ((vecGetOr(sc, 2L, null)) != null && !(active != null)) -> {
                 return pfx + "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;" + " rename main to xa-cli-main" + hint + ", or run: alien --file " + label + " --run main"
             }
             (!(active != null) && modsKnown && xarModsInertP(mods)) -> {
@@ -3259,13 +3259,13 @@ private fun xarBuildKeyBodySha(src: String, mods: List<XarVecRes>): String {
 // Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
 private fun xarComputeHintKeySha(opts: XarOpts, rp1: String, st1: Any?, rp2: String, st2: Any?, bodySha: String): String {
     val fastFp = rp1 + ":" + (nth(0L, st1)).toString() + ":" + (nth(1L, st1)).toString() + ":" + (nth(2L, st1)).toString() + "\n" + rp2 + ":" + (nth(0L, st2)).toString() + ":" + (nth(1L, st2)).toString() + ":" + (nth(2L, st2)).toString()
-    val tier = if (opts.getOrDefault("o2", null) != null) "O2" else "O1"
+    val tier = if ((opts.getOrDefault("o2", null)) != null) "O2" else "O1"
     val tc = run {
         when {
-            opts.getOrDefault("no-typecheck", null) != null -> {
+            (opts.getOrDefault("no-typecheck", null)) != null -> {
                 "no-tc"
             }
-            opts.getOrDefault("strict-types", null) != null -> {
+            (opts.getOrDefault("strict-types", null)) != null -> {
                 "strict"
             }
             else -> {
@@ -3275,9 +3275,9 @@ private fun xarComputeHintKeySha(opts: XarOpts, rp1: String, st1: Any?, rp2: Str
     }
     val caps = opts.getOrDefault("caps", null)
     val capsK = if (caps == null) "-" else "=" + caps
-    val ccK = if (opts.getOrDefault("check-contracts", null) != null) "1" else "0"
-    val fastK = if (opts.getOrDefault("fast", null) != null) "1" else "0"
-    val shakeK = if (opts.getOrDefault("shake", null) != null) "1" else "0"
+    val ccK = if ((opts.getOrDefault("check-contracts", null)) != null) "1" else "0"
+    val fastK = if ((opts.getOrDefault("fast", null)) != null) "1" else "0"
+    val shakeK = if ((opts.getOrDefault("shake", null)) != null) "1" else "0"
     val parts = listOf(
         "alien-run-hint-v2\n",
         "tier:",
@@ -3329,13 +3329,13 @@ fun xarComputeHintKey(opts: XarOpts, rp1: String, st1: Any?, rp2: String, st2: A
 
 // Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
 private fun xarComputeCacheKeySha(opts: XarOpts, toolFp: String, bodySha: String): String {
-    val tier = if (opts.getOrDefault("o2", null) != null) "O2" else "O1"
+    val tier = if ((opts.getOrDefault("o2", null)) != null) "O2" else "O1"
     val tc = run {
         when {
-            opts.getOrDefault("no-typecheck", null) != null -> {
+            (opts.getOrDefault("no-typecheck", null)) != null -> {
                 "no-tc"
             }
-            opts.getOrDefault("strict-types", null) != null -> {
+            (opts.getOrDefault("strict-types", null)) != null -> {
                 "strict"
             }
             else -> {
@@ -3345,9 +3345,9 @@ private fun xarComputeCacheKeySha(opts: XarOpts, toolFp: String, bodySha: String
     }
     val caps = opts.getOrDefault("caps", null)
     val capsK = if (caps == null) "-" else "=" + caps
-    val ccK = if (opts.getOrDefault("check-contracts", null) != null) "1" else "0"
-    val fastK = if (opts.getOrDefault("fast", null) != null) "1" else "0"
-    val shakeK = if (opts.getOrDefault("shake", null) != null) "1" else "0"
+    val ccK = if ((opts.getOrDefault("check-contracts", null)) != null) "1" else "0"
+    val fastK = if ((opts.getOrDefault("fast", null)) != null) "1" else "0"
+    val shakeK = if ((opts.getOrDefault("shake", null)) != null) "1" else "0"
     val parts = listOf(
         "alien-run-v4\n",
         "tier:",

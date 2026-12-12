@@ -322,13 +322,13 @@ fun xcaShiftAv(av: Any?, kind: String, k: Long): Any? {
 fun xcaShKind(op: Any?): Any? {
     val s = op.toString()
     when {
-        xavStrEndsWithP(s, "-lsl") != null -> {
+        (xavStrEndsWithP(s, "-lsl")) != null -> {
             return "lsl"
         }
-        xavStrEndsWithP(s, "-lsr") != null -> {
+        (xavStrEndsWithP(s, "-lsr")) != null -> {
             return "lsr"
         }
-        xavStrEndsWithP(s, "-asr") != null -> {
+        (xavStrEndsWithP(s, "-asr")) != null -> {
             return "asr"
         }
         else -> {
@@ -368,28 +368,28 @@ fun xcaAlu2(fam: String, a: Any?, b: Any?): Any? {
 fun xcaAluFam(op: Any?): String {
     val s = op.toString()
     when {
-        xavStrStartsWithP(s, "adds") != null -> {
+        (xavStrStartsWithP(s, "adds")) != null -> {
             return "add"
         }
-        xavStrStartsWithP(s, "add") != null -> {
+        (xavStrStartsWithP(s, "add")) != null -> {
             return "add"
         }
-        xavStrStartsWithP(s, "subs") != null -> {
+        (xavStrStartsWithP(s, "subs")) != null -> {
             return "sub"
         }
-        xavStrStartsWithP(s, "sub") != null -> {
+        (xavStrStartsWithP(s, "sub")) != null -> {
             return "sub"
         }
-        xavStrStartsWithP(s, "and") != null -> {
+        (xavStrStartsWithP(s, "and")) != null -> {
             return "and"
         }
-        xavStrStartsWithP(s, "bic") != null -> {
+        (xavStrStartsWithP(s, "bic")) != null -> {
             return "bic"
         }
-        xavStrStartsWithP(s, "orr") != null -> {
+        (xavStrStartsWithP(s, "orr")) != null -> {
             return "orr"
         }
-        xavStrStartsWithP(s, "orn") != null -> {
+        (xavStrStartsWithP(s, "orn")) != null -> {
             return "orn"
         }
         else -> {
@@ -465,7 +465,7 @@ fun xcaStepAddi(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val s = op.toString()
     val fl = (op == "adds-i" || op == "adds-i12" || op == "subs-i" || op == "subs-i12")
     val subP = xavStrStartsWithP(s, "sub")
-    val k0 = if (xavStrEndsWithP(s, "12") != null) nth(3L, ins) * 4096L else nth(3L, ins)
+    val k0 = if ((xavStrEndsWithP(s, "12")) != null) nth(3L, ins) * 4096L else nth(3L, ins)
     val k = if (subP != null) 0L - k0 else k0
     val d = nth(1L, ins)
     val a = xcbReg(st, nth(2L, ins))
@@ -517,15 +517,15 @@ fun xcaStepAddi(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 fun xcaStepBm(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val op = ins.first
     val s = op.toString()
-    val n = if (xavStrEndsWithP(s, "0") != null) 0L else 1L
+    val n = if ((xavStrEndsWithP(s, "0")) != null) 0L else 1L
     val mask = xcaBmAv(n, nth(3L, ins), nth(4L, ins))
     val a = xcaRz(st, nth(2L, ins))
     val r = run {
         when {
-            xavStrStartsWithP(s, "and") != null -> {
+            (xavStrStartsWithP(s, "and")) != null -> {
                 xctAnd(a, mask)
             }
-            xavStrStartsWithP(s, "orr") != null -> {
+            (xavStrStartsWithP(s, "orr")) != null -> {
                 xctOr(a, mask)
             }
             else -> {
@@ -638,10 +638,10 @@ fun xcaMulFixTag(st: Any?, rn: Long, a: Any?, rm: Long, b: Any?): Any? {
     val vn = if (rn == 31L) null else xcbVn(st, rn)
     val vm = if (rm == 31L) null else xcbVn(st, rm)
     when {
-        (vn != null && xctFixMulNoOvfP(a, b) != null) -> {
+        (vn != null && (xctFixMulNoOvfP(a, b)) != null) -> {
             return listOf(vn, xctKo(b))
         }
-        (vm != null && xctFixMulNoOvfP(b, a) != null) -> {
+        (vm != null && (xctFixMulNoOvfP(b, a)) != null) -> {
             return listOf(vm, xctKo(a))
         }
         else -> {
@@ -703,7 +703,7 @@ fun xcaStepMul(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             (op == "asrv" && xctFx(a) != null) -> {
                 ((xctData(listOf(a, b))) + (4L to true))
             }
-            (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(op.toString(), "crc32c") != null) -> {
+            (op == "udiv32" || op == "rorv32" || (xavStrStartsWithP(op.toString(), "crc32c")) != null) -> {
                 xctZext(xctData(listOf(a, b)), 32L)
             }
             else -> {
@@ -757,7 +757,7 @@ fun xcaStepMov(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         d == 31L -> {
             return listOf(c, xcbSet(st, 31L, xcbReg(st, s)), 0L, null)
         }
-        (s == 27L && xctHpRegP(xcbReg(st, 27L)) != null) -> {
+        (s == 27L && (xctHpRegP(xcbReg(st, 27L))) != null) -> {
             val (c2, st2) = xcbHpCopy(c, st, d, 27L, idx)
             return listOf(c2, st2, 0L, null)
         }
@@ -802,7 +802,7 @@ fun xcaStepCmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     }
     val b = run {
         when {
-            xavStrEndsWithP(s, "12") != null -> {
+            (xavStrEndsWithP(s, "12")) != null -> {
                 xctConst(nth(2L, ins) * 4096L)
             }
             immP != null -> {
@@ -834,7 +834,7 @@ fun xcaStepCmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         (op == "cmn-i" || op == "cmn-i12") -> {
             return listOf(c, xcbSetFlags(st, fs, xcbArithSrc(xctAddsub(a, b, null))), 0L, null)
         }
-        xavStrStartsWithP(s, "tst") != null -> {
+        (xavStrStartsWithP(s, "tst")) != null -> {
             return listOf(c, xcbSetFlags(st, fs, xcaLogicSrc(if (same != null) a else xctAnd(a, b))), 0L, null)
         }
         else -> {
@@ -997,34 +997,34 @@ fun xcaStepCsel(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 fun xcaMemShape(op: Any?): Any? {
     val s = op.toString()
     when {
-        (xavStrEndsWithP(s, "sw-x") != null || xavStrEndsWithP(s, "sw-rx") != null) -> {
+        ((xavStrEndsWithP(s, "sw-x")) != null || (xavStrEndsWithP(s, "sw-rx")) != null) -> {
             return listOf(4L, true, null)
         }
-        (xavStrEndsWithP(s, "sh-x") != null || xavStrEndsWithP(s, "sh-rx") != null) -> {
+        ((xavStrEndsWithP(s, "sh-x")) != null || (xavStrEndsWithP(s, "sh-rx")) != null) -> {
             return listOf(2L, true, null)
         }
-        (xavStrEndsWithP(s, "sb-x") != null || xavStrEndsWithP(s, "sb-rx") != null) -> {
+        ((xavStrEndsWithP(s, "sb-x")) != null || (xavStrEndsWithP(s, "sb-rx")) != null) -> {
             return listOf(1L, true, null)
         }
-        (xavStrEndsWithP(s, "-x") != null || xavStrEndsWithP(s, "-rx") != null) -> {
+        ((xavStrEndsWithP(s, "-x")) != null || (xavStrEndsWithP(s, "-rx")) != null) -> {
             return listOf(8L, null, null)
         }
-        (xavStrEndsWithP(s, "-w") != null || xavStrEndsWithP(s, "-rw") != null) -> {
+        ((xavStrEndsWithP(s, "-w")) != null || (xavStrEndsWithP(s, "-rw")) != null) -> {
             return listOf(4L, null, null)
         }
-        (xavStrEndsWithP(s, "-h") != null || xavStrEndsWithP(s, "-rh") != null) -> {
+        ((xavStrEndsWithP(s, "-h")) != null || (xavStrEndsWithP(s, "-rh")) != null) -> {
             return listOf(2L, null, null)
         }
-        (xavStrEndsWithP(s, "-b") != null || xavStrEndsWithP(s, "-rb") != null) -> {
+        ((xavStrEndsWithP(s, "-b")) != null || (xavStrEndsWithP(s, "-rb")) != null) -> {
             return listOf(1L, null, null)
         }
-        (xavStrEndsWithP(s, "-d") != null || xavStrEndsWithP(s, "-rd") != null) -> {
+        ((xavStrEndsWithP(s, "-d")) != null || (xavStrEndsWithP(s, "-rd")) != null) -> {
             return listOf(8L, null, true)
         }
-        (xavStrEndsWithP(s, "-s") != null || xavStrEndsWithP(s, "-rs") != null) -> {
+        ((xavStrEndsWithP(s, "-s")) != null || (xavStrEndsWithP(s, "-rs")) != null) -> {
             return listOf(4L, null, true)
         }
-        (xavStrEndsWithP(s, "-q") != null || xavStrEndsWithP(s, "-rq") != null) -> {
+        ((xavStrEndsWithP(s, "-q")) != null || (xavStrEndsWithP(s, "-rq")) != null) -> {
             return listOf(16L, null, true)
         }
         else -> {
@@ -1124,7 +1124,7 @@ fun xcaStepMem(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val rt = nth(1L, ins)
     val b = nth(2L, ins)
     val regP = xavListLen(ins) == 5L
-    val acq = (xavStrStartsWithP(s, "ldar") != null || xavStrStartsWithP(s, "stlr") != null)
+    val acq = ((xavStrStartsWithP(s, "ldar")) != null || (xavStrStartsWithP(s, "stlr")) != null)
     val ix = if (regP != null && !(nth(3L, ins) == 31L)) nth(3L, ins) else -1L
     val disp = run {
         when {
@@ -1153,10 +1153,10 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val s = op.toString()
     val w = run {
         when {
-            xavStrStartsWithP(s, "ldp-q") != null -> {
+            (xavStrStartsWithP(s, "ldp-q")) != null -> {
                 16L
             }
-            xavStrStartsWithP(s, "stp-q") != null -> {
+            (xavStrStartsWithP(s, "stp-q")) != null -> {
                 16L
             }
             else -> {
@@ -1164,7 +1164,7 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             }
         }
     }
-    val vecP = (xavStrEndsWithP(s, "-d-off") != null || xavStrEndsWithP(s, "-q-off") != null)
+    val vecP = ((xavStrEndsWithP(s, "-d-off")) != null || (xavStrEndsWithP(s, "-q-off")) != null)
     val r1 = nth(1L, ins)
     val r2 = nth(2L, ins)
     val b = nth(3L, ins)
@@ -1184,7 +1184,7 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 null
             )
         }
-        xavStrStartsWithP(s, "stp") != null -> {
+        (xavStrStartsWithP(s, "stp")) != null -> {
             val (c1, st1, k1, t1) = xcaSt(c, st, idx, b, -1L, off, w, xcaStVal(st, r1, vecP))
             return xcaSt(c1, st1, idx, b, -1L, off + w, w, xcaStVal(st, r2, vecP))
         }
@@ -1435,7 +1435,7 @@ fun xcaStepCall(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 return listOf(c2, xcbSet(st2, 30L, xctPub()), 0L, null)
             }
         }
-        (stringp(tgt) && xavStrStartsWithP(tgt, "rt_") != null) -> {
+        (stringp(tgt) && (xavStrStartsWithP(tgt, "rt_")) != null) -> {
             val (c2, st2) = xcaRtCall(c, st, tgt, idx)
             if (st2 == null) {
                 return listOf(c2, st, 3L, null)
@@ -1462,7 +1462,7 @@ fun xcaTail(c: XaiCfgMap, st: Any?, tgt: String, idx: Long): Any? {
             val (c2, ex) = xcbUserCall(c, st, tgt, sp, true, idx)
             return xcbAddExit(c2, ex)
         }
-        xavStrStartsWithP(tgt, "rt_") != null -> {
+        (xavStrStartsWithP(tgt, "rt_")) != null -> {
             val (c2, st2) = xcaRtCall(c, st, tgt, idx)
             return xcbAddExit(c2, st2)
         }
@@ -1485,7 +1485,7 @@ fun xcaPureTailP(c: XaiCfgMap, i: Long, n: Long): Boolean {
         op == "ret" -> {
             return true
         }
-        run {
+        (run {
             when (op) {
                 "lbl", "movz", "movn", "mov-rr", "ldp-post", "nop", "adr-ldr-x", "adr-lbl", "adr-lbl-add" -> {
                     true
@@ -1494,7 +1494,7 @@ fun xcaPureTailP(c: XaiCfgMap, i: Long, n: Long): Boolean {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaPureTailP(c, i + 1L, n + 1L)
         }
         ((op == "ldur-x" || op == "ldr-x" || op == "ldp-off") &&
@@ -1609,7 +1609,7 @@ fun xcaStepCond(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val secret = if (bc != null) fl[0] else xctS(v)
     val local = c["lmap"].containsKey(tgt)
     val sel = (local != null &&
-        xctDeclassP(c, c["fnname"]) != null &&
+        (xctDeclassP(c, c["fnname"])) != null &&
         xcaPureTailP(c, c["lmap"][tgt], 0L) &&
         xcaPureTailP(c, idx + 1L, 0L))
     val c1 = run {
@@ -1658,7 +1658,7 @@ fun xcaStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     when {
         op == "ret" -> {
             when {
-                xctS(xcaRz(st, 30L)) != null -> {
+                (xctS(xcaRz(st, 30L))) != null -> {
                     return listOf(xctViol(c, xcbWhere(c, idx) + ": ret on secret link register x30"), st, 3L, null)
                 }
                 (xcaSp(st) != null && xcaSp(st) == 0L) -> {
@@ -1683,7 +1683,7 @@ fun xcaStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         op == "brk" -> {
             return listOf(c, st, 3L, null)
         }
-        xctS(xcaRz(st, nth(1L, ins))) != null -> {
+        (xctS(xcaRz(st, nth(1L, ins)))) != null -> {
             return listOf(
                 xctViol(c, xcbWhere(c, idx) + ": indirect " + op.toString() + " on secret target register"),
                 st,
@@ -1728,7 +1728,7 @@ fun xcaStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 // writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 fun xcaStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val (c2, st2, ctl, tgt) = xcaStepOp(c, st, ins, idx)
-    if (st2 == null || xctSameP(xcbReg(st, 28L), xcbReg(st2, 28L)) != null) {
+    if (st2 == null || (xctSameP(xcbReg(st, 28L), xcbReg(st2, 28L))) != null) {
         return listOf(c2, st2, ctl, tgt)
     } else {
         return listOf(
@@ -1756,7 +1756,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         xcaAddiOpP(op) -> {
             return xcaStepAddi(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0" -> {
                     true
@@ -1765,10 +1765,10 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepBm(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "movz", "movn", "movk" -> {
                     true
@@ -1777,7 +1777,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepMovw(c, st, ins, idx)
         }
         op == "mov-rr" -> {
@@ -1786,7 +1786,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         (op == "ubfm" || op == "sbfm") -> {
             return xcaStepBfm(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "ror-i32", "ror-i64", "clz", "rbit", "rev", "rev32" -> {
                     true
@@ -1795,7 +1795,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepBits(c, st, ins, idx)
         }
         xcaMulOpP(op) -> {
@@ -1804,7 +1804,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         xcaCmpOpP(op) -> {
             return xcaStepCmp(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "csel", "csinc", "csinv", "csneg", "cset" -> {
                     true
@@ -1813,13 +1813,13 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepCsel(c, st, ins, idx)
         }
         xcaMemOpP(op) -> {
             return xcaStepMem(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "stp-pre", "ldp-post", "stp-off", "ldp-off", "stp-d-off", "ldp-d-off", "stp-q-off", "ldp-q-off" -> {
                     true
@@ -1828,10 +1828,10 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepPair(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "adr-lbl", "adr-lbl-add", "adr-ldr-x", "adr-str-x" -> {
                     true
@@ -1840,13 +1840,13 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepAdr(c, st, ins, idx)
         }
         op == "bl" -> {
             return xcaStepCall(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "bcond", "cbz", "cbnz", "tbz", "tbnz" -> {
                     true
@@ -1855,10 +1855,10 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepCond(c, st, ins, idx)
         }
-        run {
+        (run {
             when (op) {
                 "b", "ret", "br", "blr", "brk" -> {
                     true
@@ -1867,7 +1867,7 @@ fun xcaStepOp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return xcaStepJmp(c, st, ins, idx)
         }
         xcaSimdOpP(op) -> {
@@ -1962,7 +1962,7 @@ fun xcaMemOpP(op: Any?): Boolean {
 // FP/SIMD mnemonics handled by xca-step-simd.
 fun xcaSimdOpP(op: Any?): Boolean {
     return (xcaFloatOpP(op) ||
-        run {
+        (run {
             when (op) {
                 "fmov-dd", "fmov-dx", "fmov-xd", "fmov-ss", "fmov-sx", "fmov-xs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "v-rev32", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha1h", "v-sha1su1", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-sdot-s4" -> {
                     true
@@ -1971,7 +1971,7 @@ fun xcaSimdOpP(op: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L

@@ -793,8 +793,8 @@ fun xaoEmatchRuleDir(dr: List<Any?>, emptyEnv: XaoSymIntMap, eg: List<Any?>, sha
             if (nids == null ||
                 !(xaoAllMatchLiteralsP(dr[10], hc)) ||
                 !(xaoMatchHeadsPresentP(dr[11], xaoEgOpnids(eg))) ||
-                xaoPatUsesShadowP(pat, shadow) != null ||
-                xaoPatUsesShadowP(repl, shadow) != null) {
+                (xaoPatUsesShadowP(pat, shadow)) != null ||
+                (xaoPatUsesShadowP(repl, shadow)) != null) {
                 return null
             } else {
                 return xaoEmatchRootNids(
@@ -817,8 +817,8 @@ fun xaoEmatchRuleDir(dr: List<Any?>, emptyEnv: XaoSymIntMap, eg: List<Any?>, sha
         tag == "plit" -> {
             val hit = hc[Pair("leaf", pat.second)]
             if (hit == null ||
-                xaoPatUsesShadowP(pat, shadow) != null ||
-                xaoPatUsesShadowP(repl, shadow) != null) {
+                (xaoPatUsesShadowP(pat, shadow)) != null ||
+                (xaoPatUsesShadowP(repl, shadow)) != null) {
                 return null
             } else {
                 val cid = xaoFind(hit, xaoEgUf(eg))
@@ -1199,7 +1199,7 @@ fun xaoCheckCenvPureCtx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRawTab
                 (p == null && tctx == null) -> {
                     return null
                 }
-                xaoPureExprShCtxP(xaoNdExpr(nd), shadow, impureFns, tctx) != null -> {
+                (xaoPureExprShCtxP(xaoNdExpr(nd), shadow, impureFns, tctx)) != null -> {
                     return xaoCheckCenvPureCtx(pvars.second, cenv, rawtbl, shadow, impureFns, tctx)
                 }
                 else -> {
@@ -1232,7 +1232,7 @@ fun xaoCheckCenvReqsCtx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRawTabl
                 nd == null -> {
                     return null
                 }
-                xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx) != null -> {
+                (xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx)) != null -> {
                     return xaoCheckCenvReqsCtx(reqs.second, cenv, rawtbl, shadow, intVars, tctx)
                 }
                 else -> {
@@ -1269,7 +1269,7 @@ fun xaoCenvHasNonIntCtxP(ks: Any?, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shad
         return null
     } else {
         val nd = rawtbl[cenv[ks.first]]
-        if (nd != null && xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx) != null) {
+        if (nd != null && (xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx)) != null) {
             return true
         } else {
             return xaoCenvHasNonIntCtxP(ks.second, cenv, rawtbl, shadow, intVars, tctx)
@@ -1288,7 +1288,7 @@ fun xaoCenvHasNonfixTypedCtxP(ks: Any?, cenv: XaoSymIntMap, rawtbl: XaoRawTable,
         return null
     } else {
         val nd = rawtbl[cenv[ks.first]]
-        if (nd != null && xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx) != null) {
+        if (nd != null && (xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx)) != null) {
             return true
         } else {
             return xaoCenvHasNonfixTypedCtxP(ks.second, cenv, rawtbl, shadow, intVars, tctx)
@@ -1320,7 +1320,7 @@ fun xaoMatchTypeOkCtxP(rname: Any?, repl: Any?, cenv: XaoSymIntMap, rawtbl: XaoR
             val xenv = xaoCenvExprs(mapKeys(cenv), cenv, rawtbl, emptyMap())
             val res = xaoSubstSexp(repl, xenv)
             return (res.first != null &&
-                xaoLawTypeOkKCtxP(rname, xenv, res.second, shadow, intVars, k, tctx) != null)
+                (xaoLawTypeOkKCtxP(rname, xenv, res.second, shadow, intVars, k, tctx)) != null)
         }
         else -> {
             return true
@@ -1494,7 +1494,7 @@ fun xaoTryFoldNidG(op: String, nid: Long, nodeCap: Long, eg: List<Any?>, impureF
     } else {
         val enode = xaoNdEnode(xaoEgRaw(eg)[nid])
         val args = nth(2L, enode)
-        if (!(xaoListLenEq(args, 2L) != null)) {
+        if (!((xaoListLenEq(args, 2L)) != null)) {
             return Pair(null, eg)
         } else {
             val uf = xaoEgUf(eg)

@@ -1103,7 +1103,7 @@ fun xarCppScanAlLoop(body: Any?, pos: Any?, n: Any?, hset: Any?, acc: Any?): Any
     if (hit < 0L) {
         return acc
     } else {
-        val prevOk = (hit == 0L || !(xarCppIdentByteP(body[(hit - 1L).toInt()]) != null))
+        val prevOk = (hit == 0L || !((xarCppIdentByteP(body[(hit - 1L).toInt()])) != null))
         val end = xarCppScanIdentEnd(body, hit + 3L, n)
         val nextOk = (end < n &&
             run {
@@ -1132,7 +1132,7 @@ fun xarCppScanAltypesLoop(body: Any?, pos: Any?, n: Any?, tset: Any?, acc: Any?)
     if (hit < 0L) {
         return acc
     } else {
-        val prevOk = (hit == 0L || !(xarCppIdentByteP(body[(hit - 1L).toInt()]) != null))
+        val prevOk = (hit == 0L || !((xarCppIdentByteP(body[(hit - 1L).toInt()])) != null))
         val end = xarCppScanIdentEnd(body, hit + 2L, n)
         val acc2 = run {
             if (prevOk != null) {
@@ -1313,38 +1313,38 @@ fun xarCppRenderPrelude(body: Any?): Any? {
 
 // Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 fun xarCppHasInEither(prelude: Any?, body: Any?, needle: Any?): Any? {
-    return (xarStrContainsP(prelude, needle) != null || xarStrContainsP(body, needle) != null)
+    return ((xarStrContainsP(prelude, needle)) != null || (xarStrContainsP(body, needle)) != null)
 }
 
 // Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 fun xarCppRenderIncludes(prelude: Any?, body: Any?): Any? {
     val needAny = xarStrContainsP(prelude, "std::any")
     val needBit = xarStrContainsP(prelude, "std::bit_cast")
-    val needCmath = (xarStrContainsP(prelude, "std::fma") != null ||
-        xarStrContainsP(prelude, "std::isnan") != null ||
-        xarStrContainsP(prelude, "std::sqrt") != null ||
-        xarStrContainsP(prelude, "std::floor") != null ||
-        xarStrContainsP(prelude, "std::ceil") != null ||
-        xarStrContainsP(prelude, "std::round") != null ||
-        xarStrContainsP(prelude, "std::fabs") != null)
-    val needCstddef = (xarCppHasInEither(prelude, body, "std::size_t") != null ||
-        xarCppHasInEither(prelude, body, "std::nullptr_t") != null)
+    val needCmath = ((xarStrContainsP(prelude, "std::fma")) != null ||
+        (xarStrContainsP(prelude, "std::isnan")) != null ||
+        (xarStrContainsP(prelude, "std::sqrt")) != null ||
+        (xarStrContainsP(prelude, "std::floor")) != null ||
+        (xarStrContainsP(prelude, "std::ceil")) != null ||
+        (xarStrContainsP(prelude, "std::round")) != null ||
+        (xarStrContainsP(prelude, "std::fabs")) != null)
+    val needCstddef = ((xarCppHasInEither(prelude, body, "std::size_t")) != null ||
+        (xarCppHasInEither(prelude, body, "std::nullptr_t")) != null)
     val needLimits = xarCppHasInEither(prelude, body, "std::numeric_limits")
-    val needStdexcept = (xarCppHasInEither(prelude, body, "std::runtime_error") != null ||
-        xarStrContainsP(prelude, "std::out_of_range") != null ||
-        xarStrContainsP(prelude, "std::overflow_error") != null ||
-        xarStrContainsP(prelude, "std::domain_error") != null)
+    val needStdexcept = ((xarCppHasInEither(prelude, body, "std::runtime_error")) != null ||
+        (xarStrContainsP(prelude, "std::out_of_range")) != null ||
+        (xarStrContainsP(prelude, "std::overflow_error")) != null ||
+        (xarStrContainsP(prelude, "std::domain_error")) != null)
     val needSv = xarStrContainsP(prelude, "std::string_view")
-    val needTuple = (xarCppHasInEither(prelude, body, "std::tuple") != null ||
-        xarStrContainsP(body, "std::make_tuple") != null)
-    val needTt = (xarStrContainsP(prelude, "std::is_") != null ||
-        xarStrContainsP(prelude, "std::decay_t") != null ||
-        xarStrContainsP(prelude, "std::enable_if_t") != null ||
-        xarStrContainsP(prelude, "std::conditional_t") != null ||
-        xarStrContainsP(body, "std::type_identity_t") != null ||
-        xarStrContainsP(body, "std::decay_t") != null)
-    val needConcepts = (xarCppHasInEither(prelude, body, "std::convertible_to") != null ||
-        xarCppHasInEither(prelude, body, "std::same_as") != null)
+    val needTuple = ((xarCppHasInEither(prelude, body, "std::tuple")) != null ||
+        (xarStrContainsP(body, "std::make_tuple")) != null)
+    val needTt = ((xarStrContainsP(prelude, "std::is_")) != null ||
+        (xarStrContainsP(prelude, "std::decay_t")) != null ||
+        (xarStrContainsP(prelude, "std::enable_if_t")) != null ||
+        (xarStrContainsP(prelude, "std::conditional_t")) != null ||
+        (xarStrContainsP(body, "std::type_identity_t")) != null ||
+        (xarStrContainsP(body, "std::decay_t")) != null)
+    val needConcepts = ((xarCppHasInEither(prelude, body, "std::convertible_to")) != null ||
+        (xarCppHasInEither(prelude, body, "std::same_as")) != null)
     return (if (needAny != null) "#include <any>\n" else "") + (if (needBit != null) "#include <bit>\n" else "") + (if (needCmath != null) "#include <cmath>\n" else "") + (if (needConcepts != null) "#include <concepts>\n" else "") + (if (needCstddef != null) "#include <cstddef>\n" else "") + "#include <cstdint>\n" + "#include <functional>\n" + (if (needLimits != null) "#include <limits>\n" else "") + "#include <memory>\n" + "#include <optional>\n" + (if (needStdexcept != null) "#include <stdexcept>\n" else "") + "#include <string>\n" + (if (needSv != null) "#include <string_view>\n" else "") + (if (needTuple != null) "#include <tuple>\n" else "") + (if (needTt != null) "#include <type_traits>\n" else "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n"
 }
 
@@ -1425,8 +1425,8 @@ fun xarCppPrescanScopeTypes(forms: Any?, acc: Any?): Any? {
         val f = forms.first
         if (pairp(f) &&
             symbolp(f.first) &&
-            (xarStrEq2(f.first.toString(), "struct", "defstruct") != null ||
-                xarStrEq2(f.first.toString(), "data", "deftype") != null) &&
+            ((xarStrEq2(f.first.toString(), "struct", "defstruct")) != null ||
+                (xarStrEq2(f.first.toString(), "data", "deftype")) != null) &&
             xarProperListLen(f) >= 2L &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) {
             val (_ts, traw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -1497,7 +1497,7 @@ fun xarCppPrescanExtrasLoop(forms: Any?, modPfx: Any?, kw: Any?, stbl: Any?, cas
                     val s1 = xarCppPrescanExtrasLoop(cddr(f), mpfx, kw, stbl, cases, mtys, emptyMap())
                     return xarCppPrescanExtrasLoop(rem, modPfx, kw, s1, cases, scopeTys, definedTys)
                 }
-                (xarStrEq2(hn, "struct", "defstruct") != null &&
+                ((xarStrEq2(hn, "struct", "defstruct")) != null &&
                     flen >= 2L &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                     val (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -1512,7 +1512,7 @@ fun xarCppPrescanExtrasLoop(forms: Any?, modPfx: Any?, kw: Any?, stbl: Any?, cas
                     val s2 = xarCppPutPred(pkey, modPfx, sshort, s1)
                     return xarCppPrescanExtrasLoop(rem, modPfx, kw, s2, cases, scopeTys, (definedTys + (slow to true)))
                 }
-                (xarStrEq2(hn, "data", "deftype") != null &&
+                ((xarStrEq2(hn, "data", "deftype")) != null &&
                     flen >= 2L &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                     val (_tsym, traw, tps0) = xarSplitTypeHdr(cadr(f))
@@ -1575,13 +1575,13 @@ fun xarCppPrescanExtrasLoop(forms: Any?, modPfx: Any?, kw: Any?, stbl: Any?, cas
                     val (hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _body) = xarSplitDefunPartsEv(rest, evset)
                     val isBool = (hasRet != null &&
                         symbolp(rawRet) &&
-                        xarStrEq2(stringDowncase(rawRet.toString()), "bool", "boolean") != null)
+                        (xarStrEq2(stringDowncase(rawRet.toString()), "bool", "boolean")) != null)
                     val isOpt = (hasRet != null &&
                         pairp(rawRet) &&
                         symbolp(rawRet.first) &&
                         stringDowncase(rawRet.first.toString()) == "?")
                     val menv = if (modPfx == null) xarCppEnvEmpty(s1) else xarEnvWithMod(xarCppEnvEmpty(s1), modPfx, emptyMap(), emptyMap())
-                    val isLst = (hasRet != null && xarCppAlienTyIsListP(rawRet, menv, s1) != null)
+                    val isLst = (hasRet != null && (xarCppAlienTyIsListP(rawRet, menv, s1)) != null)
                     val s2 = if (isBool != null) xarCppPutIn(s1, "__cpp_fn_bool", fkey, true) else s1
                     val s3 = if (isOpt != null) xarCppPutIn(s2, "__cpp_fn_opt", fkey, true) else s2
                     val s4 = if (isLst != null) xarCppPutIn(s3, "__cpp_fn_list", fkey, true) else s3

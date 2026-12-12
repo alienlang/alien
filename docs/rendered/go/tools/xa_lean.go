@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 13 effectful]
-// effects: sys-exec=5
+// [Alien pure view (go) | 36 fns, 0 structs | 19 effectful]
+// effects: sys-exec=6
 package alien
 
 // Alien semantics helpers used below
@@ -461,7 +461,11 @@ func xalParseArgsLoop(args XalStrlist, opts map[string]any) XalRespair {
 		} else if alEqual(a, "--self-test") {
 			return xalParseArgsLoop(rest, alPut(opts, "self-test", true))
 		} else if alEqual(a, "--") {
-			return alCons(true, opts)
+			if (rest == nil) {
+				return alCons(true, opts)
+			} else {
+				return alCons(nil, alCat("unexpected argument after --: ", alHead(rest)))
+			}
 		} else {
 			return alCons(nil, alCat("unknown argument: ", a))
 		}
@@ -699,19 +703,37 @@ func xalAsFinishOutput(opts map[string]any, modName string, res string, importPr
 			return xalErr("--check requires --out <existing.lean>")
 		} else if (!alTruthy(xalRegularFileP(outPath))) {
 			return xalErr(alCat("--check target not found: ", outPath))
-		} else if (!(alEqual(readFile(outPath), res))) {
-			return xalErr(alCat("--check drift detected: ", outPath, " differs from freshly extracted Lean 4"))
 		} else {
-			return 0
+			rd := xalSafeReadFile(outPath)
+			if (alHead(rd) == nil) {
+				return xalErr(alTail(rd))
+			} else if (!(alEqual(alTail(rd), res))) {
+				return xalErr(alCat("--check drift detected: ", outPath, " differs from freshly extracted Lean 4"))
+			} else {
+				return 0
+			}
 		}
 	} else {
 		stLine := func() any { if (stats == nil) { return alCat("ALIEN-S prelude=1 lines=", alStr(xalCountLines(res)), " ms=", alStr(xalMsSince(t0))) }; return alCat("ALIEN-S structs=", alStr(alAt(stats, 0)), " leaves=", alStr(alAt(stats, 1)), " isr_leaves=", alStr(alAt(stats, 2)), " priv_leaves=", alStr(alAt(stats, 3)), " lines=", alStr(alAt(stats, 4)), " ms=", alStr(xalMsSince(t0))) }()
-		if (!(outPath == nil)) {
-			writeFile(outPath, res)
-			if alTruthy(wantStats) {
-				print(stLine)
+		inputs := func() any {
+			f := alMapGetOr(opts, "file", nil)
+			srcs := xalSourcePaths(alMapGetOr(opts, "sources", nil), nil)
+			if (f == nil) {
+				return srcs
+			} else {
+				return alCons(f, srcs)
 			}
-			return 0
+		}()
+		if (!(outPath == nil)) {
+			werr := xalSafeWriteOut(outPath, res, inputs)
+			if (!(werr == nil)) {
+				return xalErr(werr)
+			} else {
+				if alTruthy(wantStats) {
+					print(stLine)
+				}
+				return 0
+			}
 		} else {
 			xalWriteStdout(res)
 			if alTruthy(wantStats) {
@@ -846,57 +868,253 @@ func xalCheckNoAlienSFlags(opts map[string]any) *string {
 	}
 }
 
+// Return true when `p` contains ASCII control bytes unsafe in file paths.
+// local
+func xalPathBadCtrlP(p string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		c := alAt(p, i)
+		return ((c < 32) || (c == 127))
+	}()) {
+		return true
+	} else {
+		return xalPathBadCtrlP(p, alWrap((i + 1)), n)
+	}
+}
+
+// Strip trailing slashes from a path while preserving `"/"`.
+// local
+func xalStripSlashes(p string, n int64) string {
+	if ((n > 1) && (alAt(p, alWrap((n - 1))) == 47)) {
+		return xalStripSlashes(p, alWrap((n - 1)))
+	} else {
+		return alSub(p, 0, n)
+	}
+}
+
+// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// !caps: (!fs-ro !try)
+func xalOutSymlinkHitLoop(p string, i int64, n int64) any {
+	if (i > n) {
+		return nil
+	} else if ((i < n) && (!(alAt(p, i) == 47))) {
+		return xalOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+	} else {
+		pfx := alSub(p, 0, i)
+		if ((alLen(pfx) == 0) || alEqual(pfx, ".") || alEqual(pfx, "..")) {
+			return xalOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+		} else {
+			lr := xaTry(
+				func() any {
+					return sysLstat(pfx)
+				},
+			)
+			st := func() any { if (vecp(lr) && alEq(alAt(lr, 0), alSym("ok"))) { return alAt(lr, 1) }; return nil }()
+			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				return pfx
+			} else {
+				return xalOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+			}
+		}
+	}
+}
+
+// Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+// local
+// !caps: (!fs-ro !exec !try)
+func xalSameFileP(a string, b string) bool {
+	ra := xaTry(
+		func() any {
+			return sysStat(a)
+		},
+	)
+	rb := xaTry(
+		func() any {
+			return sysStat(b)
+		},
+	)
+	sa := func() any { if (vecp(ra) && alEq(alAt(ra, 0), alSym("ok"))) { return alAt(ra, 1) }; return nil }()
+	sb := func() any { if (vecp(rb) && alEq(alAt(rb, 0), alSym("ok"))) { return alAt(rb, 1) }; return nil }()
+	if ((sa == nil) || (sb == nil)) {
+		return nil
+	} else if ((!(alEqual(nth(0, sa), nth(0, sb)))) ||
+		(!(alEqual(nth(1, sa), nth(1, sb)))) ||
+		(!(nth(2, sa) == nth(2, sb)))) {
+		return nil
+	} else if alEqual(a, b) {
+		return true
+	} else {
+		return (alHead(sysExec([]any{"/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b}, "")) == 0)
+	}
+}
+
+// Check whether `out-path` aliases any input path in `inputs`.
+// local
+// !caps: (!fs-ro !exec !try)
+func xalAliasesAnyP(outPath string, inputs any) bool {
+	if (inputs == nil) {
+		return nil
+	} else if (stringp(alHead(inputs)) && alTruthy(xalSameFileP(outPath, alHead(inputs)))) {
+		return true
+	} else {
+		return xalAliasesAnyP(outPath, alTail(inputs))
+	}
+}
+
+// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// local
+// !caps: (!fs-ro !exec !try)
+func xalValidateOutPath(outPath any, inputs any) any {
+	if (outPath == nil) {
+		return nil
+	} else if ((alLen(outPath) == 0) || alTruthy(xalPathBadCtrlP(outPath, 0, alLen(outPath)))) {
+		return alCat("invalid --out path: ", outPath)
+	} else {
+		p := xalStripSlashes(outPath, alLen(outPath))
+		shit := xalOutSymlinkHitLoop(
+			p,
+			func() any { if ((alLen(p) > 0) && (alAt(p, 0) == 47)) { return 1 }; return 0 }(),
+			alLen(p),
+		)
+		if (!(shit == nil)) {
+			return alCat("Security error: refusing symlinked --out path: ", shit)
+		} else if alTruthy(xalAliasesAnyP(outPath, inputs)) {
+			return alCat("refusing to overwrite input file: ", outPath)
+		} else if alTruthy(func() any {
+			sr := xaTry(
+				func() any {
+					return sysStat(outPath)
+				},
+			)
+			st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+			return alAnd((!(st == nil)), func() any { return nth(3, st) })
+		}()) {
+			return alCat("--out path is a directory: ", outPath)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+// local
+func xalSourcePaths(srcs any, acc any) any {
+	if (srcs == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(srcs)
+		c := bytesFindByte(s, 0, 58)
+		p := func() any { if (c > 0) { return alSub(s, 0, c) }; return s }()
+		return xalSourcePaths(alTail(srcs), alCons(p, alCons(s, acc)))
+	}
+}
+
+// Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
+// local
+// !caps: (!fs !fs-ro !exec !try)
+func xalSafeWriteOut(outPath string, text string, inputs any) any {
+	oerr := xalValidateOutPath(outPath, inputs)
+	if (!(oerr == nil)) {
+		return oerr
+	} else {
+		wr := xaTry(
+			func() any {
+				return writeFile(outPath, text)
+			},
+		)
+		if (vecp(wr) && alEq(alAt(wr, 0), alSym("ok"))) {
+			return nil
+		} else {
+			return alCat("cannot write output file: ", outPath)
+		}
+	}
+}
+
+// Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+// local
+// !caps: (!fs-ro !try)
+func xalSafeReadFile(path string) any {
+	rd := xaTry(
+		func() any {
+			return readFile(path)
+		},
+	)
+	if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok"))) {
+		return alCons(true, alAt(rd, 1))
+	} else {
+		return alCons(nil, alCat("cannot read file: ", path))
+	}
+}
+
 // Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-// !caps: (!io !fs)
+// !caps: (!io !fs !exec !try)
 func xalRunExtractFile(opts map[string]any) int64 {
 	inPath := alMapGetOr(opts, "file", nil)
+	outPath := alMapGetOr(opts, "out", nil)
 	if (inPath == nil) {
 		return xalErr("missing --file <in.aln> (or pass --self-test / --help)")
 	} else if (!alTruthy(xalRegularFileP(inPath))) {
 		return xalErr(alCat("input file not found: ", inPath))
+	} else if (!(xalValidateOutPath(outPath, []any{inPath}) == nil)) {
+		return xalErr(xalValidateOutPath(outPath, []any{inPath}))
 	} else {
 		t0 := sysTimeNs()
 		rootsS := alMapGetOr(opts, "roots", nil)
 		roots := func() any { if (rootsS == nil) { return nil }; return xalSplitCommas(rootsS, 0, 0, nil) }()
-		src := readFile(inPath)
-		pres := func() any {
-			if ((!(rootsS == nil)) && (roots == nil)) {
-				return alCons(nil, "--roots needs at least one name")
-			} else if (roots == nil) {
-				return xalParseLispGuarded(src)
-			} else {
-				return xalParseLispForRoots(src)
-			}
-		}()
-		if (alHead(pres) == nil) {
-			return xalErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
+		rd := xalSafeReadFile(inPath)
+		if (alHead(rd) == nil) {
+			return xalErr(alTail(rd))
 		} else {
-			modName := alMapGetOr(opts, "module", "AlienExtracted")
-			outPath := alMapGetOr(opts, "out", nil)
-			wantStats := alMapGetOr(opts, "stats", nil)
-			ok, res, dcnt, lcnt := xalTranslateProgramRoots(
+			src := alTail(rd)
+			pres := func() any {
+				if ((!(rootsS == nil)) && (roots == nil)) {
+					return alCons(nil, "--roots needs at least one name")
+				} else if (roots == nil) {
+					return xalParseLispGuarded(src)
+				} else {
+					return xalParseLispForRoots(src)
+				}
+			}()
+			if (alHead(pres) == nil) {
+				return xalErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
+			} else {
+				modName := alMapGetOr(opts, "module", "AlienExtracted")
+				wantStats := alMapGetOr(opts, "stats", nil)
+				if (!alTruthy(xalAsValidLeanModP(modName))) {
+					return xalErr(alCat("invalid Lean --module name: ", modName))
+				} else {
+					ok, res, dcnt, lcnt := xalTranslateProgramRoots(
 	xalT18cLeanEraseForms(alTail(pres), nil),
 	modName,
 	func() any { if alTruthy(opts["import-prelude"]) { return alSym("open") }; return nil }(),
 	roots,
 )
-			if (ok == nil) {
-				return xalErr(res)
-			} else {
-				ms := xalMsSince(t0)
-				stLine := xalFormatStats(dcnt, true, lcnt, ms)
-				if (!(outPath == nil)) {
-					writeFile(outPath, res)
-					if alTruthy(wantStats) {
-						print(stLine)
-					}
-				} else {
-					xalWriteStdout(res)
-					if alTruthy(wantStats) {
-						xalWriteStderr(alCat(stLine, "\n"))
+					if (ok == nil) {
+						return xalErr(res)
+					} else {
+						ms := xalMsSince(t0)
+						stLine := xalFormatStats(dcnt, true, lcnt, ms)
+						if (!(outPath == nil)) {
+							werr := xalSafeWriteOut(outPath, res, []any{inPath})
+							if (!(werr == nil)) {
+								return xalErr(werr)
+							} else {
+								if alTruthy(wantStats) {
+									print(stLine)
+								}
+								return 0
+							}
+						} else {
+							xalWriteStdout(res)
+							if alTruthy(wantStats) {
+								xalWriteStderr(alCat(stLine, "\n"))
+							}
+							return 0
+						}
 					}
 				}
-				return 0
 			}
 		}
 	}
@@ -904,16 +1122,21 @@ func xalRunExtractFile(opts map[string]any) int64 {
 
 // Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
 // local
-// !caps: (!io !fs)
+// !caps: (!io !fs !exec !try)
 func xalRunEmitPrelude(opts map[string]any) int64 {
 	outPath := alMapGetOr(opts, "out", nil)
 	res := xalEmitPreludeStandalone()
 	if (!(outPath == nil)) {
-		writeFile(outPath, res)
+		werr := xalSafeWriteOut(outPath, res, nil)
+		if (!(werr == nil)) {
+			return xalErr(werr)
+		} else {
+			return 0
+		}
 	} else {
 		xalWriteStdout(res)
+		return 0
 	}
-	return 0
 }
 
 // Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.

@@ -187,8 +187,8 @@ fn xal_collect_defun_ret_vlens_pass(defuns: Val, smap: Val, dmap: Val, acc: Val,
         let vl = xal_packed_vec_type_len(al_at(d, 4));
         if (vl.is_none() ||
             acc.contains_key(nm) ||
-            (!(al_at(d, 6)).is_none()) ||
-            (!(al_at(d, 12)).is_none())) {
+            (!((al_at(d, 6)).is_none())) ||
+            (!((al_at(d, 12)).is_none()))) {
             xal_collect_defun_ret_vlens_pass(tail(defuns), smap, dmap, acc, changed)
         } else {
             let vt0a = xal_bind_i64_params_only(al_at(d, 1), al_at(d, 3), HashMap::new(), smap, dmap, None);
@@ -309,8 +309,8 @@ pub fn xal_check_i64vec_top_nondefuns(forms: Val, tmap: Val, vmap: Val) -> Val {
         cons(true, None)
     } else {
         let f = head(forms);
-        if ((!(xal_parse_defun_form_with(f, tmap)).is_none()) ||
-            (!(xal_parse_defstruct_form_with(f, tmap)).is_none()) ||
+        if ((!((xal_parse_defun_form_with(f, tmap)).is_none())) ||
+            (!((xal_parse_defstruct_form_with(f, tmap)).is_none())) ||
             (!xal_parse_data_form(f).is_none()) ||
             (pairp(f) &&
                 (al_truthy(&(xaln_tag_p(f, sym("export")))) ||
@@ -1013,7 +1013,7 @@ pub fn xal_in_fixnump_test_p(e: Val, env: Val) -> bool {
                 (
                     al_eq(head(e), sym("fixnump")) &&
                     (
-                        (!(al_at(env, 0)).contains_key(sym("fixnump"))) &&
+                        (!((al_at(env, 0)).contains_key(sym("fixnump")))) &&
                         (symbolp(head(tail(e))) && ((!head(tail(e)).is_none()) && (!(al_eq(head(tail(e)), true)))))
                     )
                 )
@@ -1638,7 +1638,7 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
                                 let tparams = al_at(hdr, 2);
                                 let fields = xal_defstruct_raw_fields_with(tail(tail(f)), body_tmap, tparams);
                                 let pres = xal_parse_param_list(fields);
-                                if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
+                                if (head(pres).is_none() || (!((al_at(tail(pres), 3)).is_none()))) {
                                     cons(None, concat("Module error: invalid struct fields in ", sname))
                                 } else {
                                     let d0 = map_put(map_put(map_put(defmap, concat(sname, "-p"), true), concat("make-", sname), true), sname, true);
@@ -2094,7 +2094,7 @@ pub fn xal_mod_type_arity_in_mod(tmod: Val, nm: Val, modmap: Val) -> Val {
 
 /// Tests whether a name is an exported `struct` or `data` type of a given module.
 pub fn xal_mod_is_exported_type_p(tmod: Val, nm: Val, modmap: Val) -> Val {
-    (!(xal_mod_type_arity_in_mod(tmod, nm, modmap)).is_none())
+    (!((xal_mod_type_arity_in_mod(tmod, nm, modmap)).is_none()))
 }
 
 /// Tests whether a symbol name is recorded as a nullary ADT constructor in an `adtset` map.
@@ -3804,7 +3804,10 @@ pub fn xal_mod_where_def_p(f: Val) -> Val {
                 if al_truthy(&(xal_proper_list_p(head(tail(f))))) {
                     (
                         symbolp(head(head(tail(f)))) &&
-                        ((!head(head(tail(f))).is_none()) && (!(member(sym(":where"), tail(head(tail(f))))).is_none()))
+                        (
+                            (!head(head(tail(f))).is_none()) &&
+                            (!((member(sym(":where"), tail(head(tail(f))))).is_none()))
+                        )
                     )
                 } else {
                     None

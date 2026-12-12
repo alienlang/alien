@@ -360,7 +360,7 @@ pub fn xal_st_prep_t15(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 xal_st_t15_write_negs(xal_st_t15_neg_thms(rec, ref_, opn), lean_code, tmp_dir, 0, None, None)
             };
             let mp = xal_st_t15_prep_mods(tmp_dir, use_pre);
-            if (!(al_at(mp, 0)).is_none()) {
+            if (!((al_at(mp, 0)).is_none())) {
                 vec![sym("done"), None, al_at(mp, 0)]
             } else {
                 vec![

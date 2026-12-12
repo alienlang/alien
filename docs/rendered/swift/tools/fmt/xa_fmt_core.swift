@@ -2042,7 +2042,7 @@ func xafHasUserMacCallLoop(_ stk: Any?, _ bound: Any?) -> Any? {
             let hn = (pairp(items) ? xafSymLow(xafItemNode(items.0)) : nil)
             if hn == "quote" {
                 return xafHasUserMacCallLoop(rem, bound)
-            } else if xafIsUserMacP(hn, bound) != nil {
+            } else if (xafIsUserMacP(hn, bound)) != nil {
                 return true
             } else {
                 return xafHasUserMacCallLoop(xafMentionsPushChildren(nd, qq, rem), bound)
@@ -2064,7 +2064,7 @@ func xafHasUserMacCallP(_ nd: Any?, _ bound: Any?) -> Any? {
 func xafItemsHaveUserMacCallP(_ items: Any?, _ bound: Any?) -> Any? {
     if items == nil {
         return nil
-    } else if xafHasUserMacCallP(xafItemNode(items.0), bound) != nil {
+    } else if (xafHasUserMacCallP(xafItemNode(items.0), bound)) != nil {
         return true
     } else {
         return xafItemsHaveUserMacCallP(items.1, bound)
@@ -2081,7 +2081,7 @@ func xafHasInternalSymLoop(_ stk: Any?) -> Any? {
         let k = nd[0]
         if k == "atom" {
             let low = nd[2]
-            if (xafIsSymNode(nd) != nil && Int64(low.count) >= 4 && stringEqAt(low, 0, "__xa") != nil) {
+            if (xafIsSymNode(nd) != nil && Int64(low.count) >= 4 && (stringEqAt(low, 0, "__xa")) != nil) {
                 return true
             } else {
                 return xafHasInternalSymLoop(rem)
@@ -2107,7 +2107,7 @@ func xafItemsHaveInternalSymP(_ items: Any?) -> Any? {
 func xafItemsMentionSym(_ items: Any?, _ target: Any?) -> Any? {
     if items == nil {
         return nil
-    } else if xafMentionsSym(xafItemNode(items.0), target) != nil {
+    } else if (xafMentionsSym(xafItemNode(items.0), target)) != nil {
         return true
     } else {
         return xafItemsMentionSym(items.1, target)
@@ -2155,7 +2155,7 @@ func xafNodeStructEqList(_ xs: Any?, _ ys: Any?) -> Any? {
         return true
     } else if (xs == nil || ys == nil) {
         return nil
-    } else if xafNodeStructEq(xafItemNode(xs.0), xafItemNode(ys.0)) != nil {
+    } else if (xafNodeStructEq(xafItemNode(xs.0), xafItemNode(ys.0))) != nil {
         return xafNodeStructEqList(xs.1, ys.1)
     } else {
         return nil
@@ -2171,12 +2171,12 @@ func xafNodeStructEq(_ a: Any?, _ b: Any?) -> Any? {
     } else if ka == "atom" {
         return (xafIsSymNode(a) == xafIsSymNode(b) && a[2] == b[2])
     } else if ka == "quote" {
-        return (a[1] == b[1] && xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2])) != nil)
+        return (a[1] == b[1] && (xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2]))) != nil)
     } else if (ka == "list" || ka == "vec") {
         return xafNodeStructEqList(a[1], b[1])
     } else if ka == "dot" {
-        return (xafNodeStructEqList(a[1], b[1]) != nil &&
-            xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2])) != nil)
+        return ((xafNodeStructEqList(a[1], b[1])) != nil &&
+            (xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2]))) != nil)
     } else {
         return nil
     }
@@ -2235,8 +2235,8 @@ func xafParLetSeqSafeLoop(_ bitems: Any?, _ seen: Any?, _ bound: Any?) -> Any? {
         let bnd = xafItemNode(bitems.0)
         let nm = xafBndLhsSym(bnd)
         let rhs = xafItemNode(xafBndRhsItem(bnd))
-        if (xafMentionsAny(rhs, seen) != nil ||
-            (Int64(seen.count) > 0 && xafHasUserMacCallP(rhs, bound) != nil)) {
+        if ((xafMentionsAny(rhs, seen)) != nil ||
+            (Int64(seen.count) > 0 && (xafHasUserMacCallP(rhs, bound)) != nil)) {
             return nil
         } else {
             return xafParLetSeqSafeLoop(
@@ -2469,7 +2469,7 @@ func xafIsRefinementTypeP(_ nd: Any?, _ tmap: Any?) -> Any? {
                     return (xafIsSymNode(base) != nil &&
                         ({
                             let bs = base[2]
-                            return (xafIsRefinementBaseSymP(bs, tmap) != nil &&
+                            return ((xafIsRefinementBaseSymP(bs, tmap)) != nil &&
                                 xafIsSymNode(binder) != nil &&
                                 ({
                                     let bnm = binder[2]
@@ -2484,7 +2484,7 @@ func xafIsRefinementTypeP(_ nd: Any?, _ tmap: Any?) -> Any? {
                                         ) &&
                                         (xafIsAtomicBaseTypeP(bs) != nil ||
                                             (tmap != nil && (tmap.index(forKey: bs) != nil)) ||
-                                            (xafItemsMentionSym(preds, bnm) != nil &&
+                                            ((xafItemsMentionSym(preds, bnm)) != nil &&
                                                 xafAllP(
                                                     preds,
                                                     { (it) in
@@ -2604,7 +2604,7 @@ func xafNodeHasBangTypeLoop(_ stk: Any?, _ allTmaps: Any?, _ hasExtImp: Any?, _ 
                         return true
                     } else if (hs == "struct" || hs == "fn" || hs == "function" || hs == "quote") {
                         return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
-                    } else if xafIsRefinementTypeP(nd, tmap) != nil {
+                    } else if (xafIsRefinementTypeP(nd, tmap)) != nil {
                         return xafNodeHasBangTypeLoop(([hdNd, tmap, tps, topP], rem), allTmaps, hasExtImp, evars, seen)
                     } else if (!(tps != nil && (tps.index(forKey: hs) != nil)) &&
                         tmap != nil &&
@@ -2623,7 +2623,7 @@ func xafNodeHasBangTypeLoop(_ stk: Any?, _ allTmaps: Any?, _ hasExtImp: Any?, _ 
                             let ebody = ent[1]
                             let eowner = ent[2]
                             let ntmap = (allTmaps == nil ? tmap : allTmaps[eowner, default: tmap])
-                            let argTop = (topP != nil && xafTypeAliasArgTopP(ebody, etps, ntmap) != nil)
+                            let argTop = (topP != nil && (xafTypeAliasArgTopP(ebody, etps, ntmap)) != nil)
                             let rem1 = xafPushTypeItems(args, tmap, tps, argTop, rem)
                             let ckey = String(Int64(eowner.count)) + ":" + eowner + ":" + ent[3]
                             if (seen.index(forKey: ckey) != nil) {
@@ -2726,7 +2726,7 @@ func xafBindParamsMap(_ pitems: Any?, _ bmap: Any?) -> Any? {
             if nm == "&rest" {
                 return xafBindParamsMap(pitems.1, bmap)
             } else {
-                let tag = ((xafLhsIsUniqP(pn, bmap) != nil || xafT18cBorParamP(pn)) ? "uniq" : true)
+                let tag = (((xafLhsIsUniqP(pn, bmap)) != nil || xafT18cBorParamP(pn)) ? "uniq" : true)
                 return xafBindParamsMap(pitems.1, bmap.merging([nm: tag]) { _, new in new })
             }
         } else {
@@ -2746,7 +2746,7 @@ func xafBindLetBndsMap(_ bitems: Any?, _ bmap: Any?) -> Any? {
             return xafBindLetBndsMap(bitems.1, bmap)
         } else {
             let lhsNd = xafItemNode(bnd[1].0)
-            let tag = (xafLhsIsUniqP(lhsNd, bmap) != nil ? "uniq" : true)
+            let tag = ((xafLhsIsUniqP(lhsNd, bmap)) != nil ? "uniq" : true)
             return xafBindLetBndsMap(bitems.1, bmap.merging([nm: tag]) { _, new in new })
         }
     }
@@ -2844,14 +2844,14 @@ func xafMatchThreadStep(_ nd: Any?, _ target: Any?, _ allowUnwrap: Any?, _ bound
             if (hn == nil ||
                 hn == target ||
                 xafThreadBadHeadP(hn) != nil ||
-                xafIsUserMacP(hn, bound) != nil ||
+                (xafIsUserMacP(hn, bound)) != nil ||
                 xafHasKwArgP(items.1) ||
                 xafItemHasCmtsP(hdIt)) {
                 return (nil, nil)
             } else {
                 let (mid, lastIt) = xafSplitLastLoop(items.1, nil)
                 let lastNd = xafItemNode(lastIt)
-                if (xafItemsMentionSym(mid, target) != nil || xafItemHasCmtsP(lastIt)) {
+                if ((xafItemsMentionSym(mid, target)) != nil || xafItemHasCmtsP(lastIt)) {
                     return (nil, nil)
                 } else if (xafIsSymNode(lastNd) != nil && lastNd[2] == target) {
                     let stepNd = (mid == nil ? hdNd : xafMkListNode((xafMkItem(nil, hdNd, ""), mid), nil))
@@ -2925,7 +2925,7 @@ func xafThreadSuffixLoop(_ rbitems: Any?, _ curVar: Any?, _ curStepItems: Any?, 
                     return (remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, absorbed + 1)
                 } else {
                     let (ok, stPairs) = xafMatchThreadStep(rhsNd, prevVar, allowUnwrap, bound)
-                    if (ok == nil || (!(prevVar == curVar) && xafItemsMentionSym(stepsPost, prevVar) != nil)) {
+                    if (ok == nil || (!(prevVar == curVar) && (xafItemsMentionSym(stepsPost, prevVar)) != nil)) {
                         return (remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, absorbed + 1)
                     } else {
                         let lead = xafAppend(bPre, xafStripBlankTriv(xafItemTriv(rhsIt), nil))
@@ -2962,7 +2962,7 @@ func xafPeelLeafSafeSym(_ nd: Any?, _ bound: Any?) -> Any? {
         if (hn == nil ||
             hn == "f64-vec-axpy" ||
             xafThreadBadHeadP(hn) != nil ||
-            xafIsUserMacP(hn, bound) != nil ||
+            (xafIsUserMacP(hn, bound)) != nil ||
             xafHasKwArgP(items.1) ||
             xafItemHasCmtsP(hdIt)) {
             return nil
@@ -2970,7 +2970,7 @@ func xafPeelLeafSafeSym(_ nd: Any?, _ bound: Any?) -> Any? {
             let (mid, lastIt) = xafSplitLastLoop(items.1, nil)
             if (xafAllPureAtomsP(mid) && !xafItemsHaveCmtsP(mid) && !xafItemHasCmtsP(lastIt)) {
                 let leaf = xafPeelLeafSafeSym(xafItemNode(lastIt), bound)
-                if (leaf != nil && !(xafItemsMentionSym(mid, leaf) != nil)) {
+                if (leaf != nil && !((xafItemsMentionSym(mid, leaf)) != nil)) {
                     return leaf
                 } else {
                     return nil
@@ -3001,7 +3001,7 @@ func xafMaybePeelInit(_ initIt: Any?, _ steps: Any?, _ bound: Any?, _ allowNeste
             if (hn == nil ||
                 hn == "f64-vec-axpy" ||
                 xafThreadBadHeadP(hn) != nil ||
-                xafIsUserMacP(hn, bound) != nil ||
+                (xafIsUserMacP(hn, bound)) != nil ||
                 xafHasKwArgP(items.1) ||
                 xafItemHasCmtsP(hdIt)) {
                 return (initIt, steps)
@@ -3010,10 +3010,10 @@ func xafMaybePeelInit(_ initIt: Any?, _ steps: Any?, _ bound: Any?, _ allowNeste
                 let lastNd = xafItemNode(lastIt)
                 let okSym = (xafIsSymNode(lastNd) != nil &&
                     !(bound[lastNd[2]] == "uniq") &&
-                    !(xafItemsMentionSym(mid, lastNd[2]) != nil) &&
-                    !(xafItemsHaveUserMacCallP(mid, bound) != nil))
+                    !((xafItemsMentionSym(mid, lastNd[2])) != nil) &&
+                    !((xafItemsHaveUserMacCallP(mid, bound)) != nil))
                 let nestLeaf = ((allowNested != nil && lastNd[0] == "list" && xafAllPureAtomsP(mid)) ? xafPeelLeafSafeSym(lastNd, bound) : nil)
-                let okNest = (nestLeaf != nil && !(xafItemsMentionSym(mid, nestLeaf) != nil))
+                let okNest = (nestLeaf != nil && !((xafItemsMentionSym(mid, nestLeaf)) != nil))
                 if ((okSym != nil || okNest != nil) && !xafItemHasCmtsP(lastIt) && !xafItemsHaveCmtsP(mid)) {
                     let initCmts = xafStripBlankTriv(xafItemTriv(initIt), nil)
                     let stNd = (mid == nil ? hdNd : xafMkListNode((xafMkItem(nil, hdNd, ""), mid), nil))
@@ -3040,7 +3040,7 @@ func xafMatchThreadBody(_ bodyIt: Any?, _ lastVar: Any?, _ allowUnwrap: Any?, _ 
         let blead = xafStripBlankTriv(xafItemTriv(bodyIt), nil)
         let beol = (Int64(xafItemEol(bodyIt).count) > 0 ? [("cmt", xafItemEol(bodyIt))] : nil)
         let btr = xafAppend(xafStripBlankTriv(bnd[2], nil), beol)
-        if xafItemsMentionSym(steps, lastVar) != nil {
+        if (xafItemsMentionSym(steps, lastVar)) != nil {
             return (nil, nil, nil)
         } else if (xafIsSymNode(initNd) != nil && initNd[2] == lastVar && pairp(steps)) {
             let icmts = xafAppend(blead, xafItemExtraCmts(initIt))
@@ -3171,7 +3171,7 @@ func xafFlattenLetLoop(_ curNd: Any?, _ accBnds: Any?, _ accTrail: Any?, _ anyMe
                             let ib = xafItemNode(cadr(b0Nd[1]))
                             return (ib[0] == "list" &&
                                 xafAllBndsValidP(ib[1]) &&
-                                (b0Hn == "let*" || xafParLetSeqSafeP(ib[1], bound) != nil))
+                                (b0Hn == "let*" || (xafParLetSeqSafeP(ib[1], bound)) != nil))
                         }()) != nil) {
                         let b0Lead = xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), nil))
                         let b0Eol = (Int64(xafItemEol(b0It).count) > 0 ? [("cmt", xafItemEol(b0It))] : nil)
@@ -3329,7 +3329,7 @@ func xafTryThenGuard(_ nd: Any?, _ bound: Any?) -> Any? {
             if (xafListHeadLow(thn1Nd) == "if" &&
                 xafListLen(thn1Nd[1]) == 4 &&
                 xafPureLiteralP(els1Nd) != nil &&
-                xafNodeStructEq(els1Nd, xafItemNode(nth(3, thn1Nd[1]))) != nil) {
+                (xafNodeStructEq(els1Nd, xafItemNode(nth(3, thn1Nd[1])))) != nil) {
                 let titems = thn1Nd[1]
                 let hd2It = titems.0
                 let tst2It = cadr(titems)

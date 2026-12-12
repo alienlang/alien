@@ -68,14 +68,14 @@ private func xatT21aChkOne(_ cli: String, _ comp: String, _ td: String, _ pr: [S
     let pb = xatPutFile(td, "t21a_air_" + nm + "_twin.aln", nth(2, pr))
     let a = xatT21aEmit(cli, comp, pa, o2)
     let b = xatT21aEmit(cli, comp, pb, o2)
-    let lbl = "Phase21 t21a_air_identity_" + nm + (o2 ? " -O2" : " -O1")
+    let lbl = "Phase21 t21a_air_identity_" + nm + ((o2 ? " -O2" : " -O1"))
     if pairp(a) {
         return lbl + ": newtype program failed: " + a.1
     } else if pairp(b) {
         return lbl + ": twin failed: " + b.1
     } else if !(a == b) {
         return lbl + ": AIR-L differs from the base-type twin"
-    } else if (nm == "f64" && !(xatContains(a, "(func step ((m f64) (d f64)) -> (f64)") != nil)) {
+    } else if (nm == "f64" && !((xatContains(a, "(func step ((m f64) (d f64)) -> (f64)")) != nil)) {
         return lbl + ": step lost the unboxed f64 calling convention"
     } else {
         return nil
@@ -445,15 +445,15 @@ private func xatT21aFlagsRun(_ cfg: Any?, _ td: Any?) -> Any? {
 /// flag-dependent checks.
 // !caps: (!fs !exec)
 func xatT21aRun(_ cfg: Any?, _ td: Any?) -> Any? {
-    return (xatT21aAirLoop(cfg["cli"], cfg["compiler"], td, xatT21aAirPairs(), nil) != nil ||
-        xatT21aXifRun(cfg, td) != nil ||
-        xatT21aFlagsRun(cfg, td) != nil ||
-        xatT21aHelperRun(cfg, td) != nil ||
-        xatT21aHelperXunitRun(cfg, td) != nil ||
-        xatT21aStdXunitRun(cfg, td) != nil ||
-        xatT21aHelperParityRun(cfg, td) != nil ||
-        xatT21aAliasRun(cfg, td) != nil ||
-        xatT21aExternRun(cfg, td) != nil)
+    return ((xatT21aAirLoop(cfg["cli"], cfg["compiler"], td, xatT21aAirPairs(), nil)) != nil ||
+        (xatT21aXifRun(cfg, td)) != nil ||
+        (xatT21aFlagsRun(cfg, td)) != nil ||
+        (xatT21aHelperRun(cfg, td)) != nil ||
+        (xatT21aHelperXunitRun(cfg, td)) != nil ||
+        (xatT21aStdXunitRun(cfg, td)) != nil ||
+        (xatT21aHelperParityRun(cfg, td)) != nil ||
+        (xatT21aAliasRun(cfg, td)) != nil ||
+        (xatT21aExternRun(cfg, td)) != nil)
 }
 
 /// Message of the generated-helper collision diagnostic for helper `h` of newtype `n`.
@@ -625,7 +625,7 @@ private func xatT21aLinkClash(_ cfg: Any?, _ p: [Any], _ h: String, _ lbl: Strin
     let out = cadr(res) + nth(2, res)
     if res.0 == 0 {
         return lbl + ": expected a build failure, got rc 0"
-    } else if !(xatContains(out, xatT21aClashMsg(h, "userid")) != nil) {
+    } else if !((xatContains(out, xatT21aClashMsg(h, "userid"))) != nil) {
         return lbl + ": missing the collision diagnostic in: " + xatTrunc(out, 200)
     } else {
         return nil
@@ -639,7 +639,7 @@ private func xatT21aLinkMsg(_ cfg: Any?, _ p: [Any], _ msg: String, _ lbl: Strin
     let out = cadr(res) + nth(2, res)
     if res.0 == 0 {
         return lbl + ": expected a build failure, got rc 0"
-    } else if !(xatContains(out, msg) != nil) {
+    } else if !((xatContains(out, msg)) != nil) {
         return lbl + ": missing " + msg + " in: " + xatTrunc(out, 200)
     } else {
         return nil

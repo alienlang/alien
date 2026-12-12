@@ -71,7 +71,7 @@ fun xalStPrepBytes(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 val hasBytes = xalStrContainsP(leanCode, "(AVal.str ([97] : List UInt8))")
                 val extra = "\n-- Exact fxmulhi and byte-string model kernel checks\n" + xalStBytesFxmulhiThms() + xalStBytesLoadThms() + xalStBytesBuilderThms() + xalStBytesAxiomLines(xalStBytesThmNames(), null)
                 val fullLean = leanCode + xalStLeanModelScope("BytesTest") + extra
-                val noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != null)
+                val noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != null)
                 writeFile(lpath, fullLean)
                 return listOf(
                     "run",

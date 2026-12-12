@@ -1407,7 +1407,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (!(al_truthy(xav_str_starts_with_p(xav_i1(m), "rt_")))));
     } else if (al_equal(op, "call.rt")) {
       return (al_eq(al_head(m), al_sym("bl")) && al_equal(xav_i1(m), c));
-    } else if (al_equal(op, "call.clo")) {
+    } else if (al_equal(op, "call.clo") || al_equal(op, "h.mv.call")) {
       if (al_equal(path, "slow")) {
         return (al_eq(al_head(m), al_sym("bl")) && al_equal(xav_i1(m), "rt_call_clo"));
       } else {

@@ -316,7 +316,89 @@ xav_a64_csp_pos_cases() ->
             )
         ],
         ["a64-csp-pos-lit-i64", nil, xav_a64_csp_lit_i64_dump("xfn_liti64_ok", 40, true)],
-        ["a64-r14-pos-air-phi-fixret", nil, xav_a64_r14_phi_dump("xfn_phip", ok)]
+        ["a64-r14-pos-air-phi-fixret", nil, xav_a64_r14_phi_dump("xfn_phip", ok)],
+        [
+            "a64-r14-pos-ubfiz-shift3",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r525p1",
+                6,
+                [
+                    [lbl, "xfn_r525p1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 64],
+                    [movz, 16, 6, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stp-off', 16, 16, 29, -4],
+                    ['stp-off', 16, 16, 29, -6],
+                    ['stur-x', 16, 29, -56],
+                    [movz, 1, 5, 0],
+                    [ubfm, 1, 1, 61, 0],
+                    ['stur-x', 1, 29, -56],
+                    [bl, "rt_fbip_i64_vec_ecc"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-r14-pos-sbfm-keeps-gpr-tag",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r525p2",
+                2,
+                [
+                    [lbl, "xfn_r525p2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['and-bm', 10, 2, 0, 2],
+                    [sbfm, 11, 3, 3, 63],
+                    [cbnz, 10, ".Lskip"],
+                    ['add-i', 19, 2, 8],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lskip"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-r14-pos-popcnt-fixret",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r525p3",
+                2,
+                [
+                    [lbl, "xfn_r525p3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [bl, "rt_b_i64_popcnt"],
+                    ['add-r', 19, 0, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ]
     ].
 
 %% Build an AIR-bound AArch64 MIR dump testing two-predecessor `(jump join b)` vs `(jump join (i 40))` with optional reload.
@@ -2431,6 +2513,117 @@ xav_a64_neg_gc_r14_cases_b() ->
             nil,
             xav_a64_r14_phi_dump("xfn_phin4", switch),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-ubfiz-shift2-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r525n1",
+                2,
+                [
+                    [lbl, "xfn_r525n1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 8, 1, 0],
+                    [ubfm, 8, 8, 62, 0],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-ubfx-61-61-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r525n2",
+                2,
+                [
+                    [lbl, "xfn_r525n2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 8, 1, 0],
+                    [ubfm, 8, 8, 61, 61],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-sbfm-clobbers-tag",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r525n3",
+                2,
+                [
+                    [lbl, "xfn_r525n3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['and-bm', 10, 2, 0, 2],
+                    [sbfm, 10, 3, 3, 63],
+                    [cbnz, 10, ".Lskip"],
+                    ['add-i', 19, 2, 8],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lskip"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-csel-unverified-mv",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r525n4",
+                2,
+                [
+                    [lbl, "xfn_r525n4"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 5, 8, 0],
+                    [movz, 16, 7, 0],
+                    [csel, 5, 5, 16, "gt"],
+                    ['add-i', 19, 5, 8],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
         ]
     ].
 

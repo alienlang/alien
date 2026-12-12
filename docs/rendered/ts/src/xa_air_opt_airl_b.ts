@@ -4383,7 +4383,7 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
  */
 export function xaAirOptLFnPre(fn0: unknown): unknown {
-  const f0 = xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))));
+  const f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))));
   const f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0));
   const caps1 = xaAirFnCaps(f1);
   const f2 = (

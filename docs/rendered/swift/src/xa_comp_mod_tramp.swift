@@ -3532,7 +3532,7 @@ func xaFfiCstrLeafTrampTry(_ d: Any?, _ flbl: Any?, _ fnLblMap: Any?, _ idx: Any
     let hit = idx[flbl]
     if !(xaFfiCstrLeafTargetP(td) != nil &&
         pairp(hit) &&
-        xaFfiCstrSigOkP(params, retTy, 0, nil) != nil &&
+        (xaFfiCstrSigOkP(params, retTy, 0, nil)) != nil &&
         stringDowncase(String(xaAirFnName(hit.0))) == stringDowncase(String(xaFfiExpAlienFn(d)))) {
         return nil
     } else {
@@ -3541,7 +3541,7 @@ func xaFfiCstrLeafTrampTry(_ d: Any?, _ flbl: Any?, _ fnLblMap: Any?, _ idx: Any
             return nil
         } else {
             let order = nth(0, ar)
-            let onlyBor = !(nth(1, ar) != nil)
+            let onlyBor = !((nth(1, ar)) != nil)
             let rcalled = nth(2, ar)
             let clMap = xaFfiCstrClMap(order, cSym, 0, [:])
             let cregs = (rcalled != nil ? nil : xaFfiCstrCstrRegs(params, 0, nil))

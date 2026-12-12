@@ -1,9 +1,11 @@
-// [Alien pure view (js) | 4 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 5 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -257,6 +259,22 @@ function xanParseArgs(args, opts) {
   }
 }
 
+/** Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`. */
+// local
+/** @param {string} fp @caps (!fs-ro !try) @returns {XanRespair} */
+function xanSafeReadFile(fp) {
+  const rd = xaTry(
+    (() => {
+      return readFile(fp);
+    })
+  );
+  if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")))) {
+    return cons(true, al_at(rd, 1n));
+  } else {
+    return cons(null, ("cannot read input file: " + fp));
+  }
+}
+
 /** Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes. */
 /** @caps (!io !fs-ro !try) */
 function xaCliMain() {
@@ -285,9 +303,9 @@ function xaCliMain() {
         } else if (((!(origFp === null)) && (!al_truthy(xanRegularFileP(origFp))))) {
           return xanErr(("original file not found: " + origFp));
         } else if ((!(origFp === null))) {
-          const origSrc = readFile(origFp);
-          const optSrc = readFile(fp);
-          const er = xanVerifyOptEquiv(origSrc, optSrc);
+          const rdOrig = xanSafeReadFile(origFp);
+          const rdOpt = (al_truthy(head(rdOrig)) ? xanSafeReadFile(fp) : rdOrig);
+          const er = (al_truthy(head(rdOpt)) ? xanVerifyOptEquiv(tail(rdOrig), tail(rdOpt)) : rdOpt);
           const ms = xanFormatMs((sysTimeNs() - t0));
           if ((head(er) === null)) {
             if (al_truthy((opts.get("json") ?? null))) {
@@ -310,8 +328,8 @@ function xaCliMain() {
             return 0n;
           }
         } else {
-          const src = readFile(fp);
-          const vr = xanVerifySource(src);
+          const rd = xanSafeReadFile(fp);
+          const vr = (al_truthy(head(rd)) ? xanVerifySource(tail(rd)) : rd);
           const ms = xanFormatMs((sysTimeNs() - t0));
           if ((head(vr) === null)) {
             if (al_truthy((opts.get("json") ?? null))) {

@@ -95,7 +95,7 @@ func xanStAddTeq(_ st: Any?, _ t1: Any?, _ t2: Any?) -> Any? {
             xanStMode(st)
         ]
         let terms = s1[1]
-        if (xanTermIsIntP(t1, terms) != nil && xanTermIsIntP(t2, terms) != nil) {
+        if ((xanTermIsIntP(t1, terms)) != nil && (xanTermIsIntP(t2, terms)) != nil) {
             return xanStAddEqInt(s1, xanLinDiff(t1, t2))
         } else {
             return s1
@@ -349,7 +349,7 @@ func xanEvTermsEqP(_ st: Any?, _ `as`: Any?, _ bs: Any?) -> Any? {
         return true
     } else if (`as` == nil || bs == nil) {
         return nil
-    } else if xanEvTermEqP(st, `as`.0, bs.0) != nil {
+    } else if (xanEvTermEqP(st, `as`.0, bs.0)) != nil {
         return xanEvTermsEqP(st, `as`.1, bs.1)
     } else {
         return nil
@@ -360,7 +360,7 @@ func xanEvTermsEqP(_ st: Any?, _ `as`: Any?, _ bs: Any?) -> Any? {
 func xanEvLoggedP(_ st: Any?, _ ks: Any?, _ tids: Any?, _ evs: Any?) -> Any? {
     if evs == nil {
         return nil
-    } else if (xanEvKindInP(evs.0[0], ks) != nil && xanEvTermsEqP(st, evs.0[1], tids) != nil) {
+    } else if ((xanEvKindInP(evs.0[0], ks)) != nil && (xanEvTermsEqP(st, evs.0[1], tids)) != nil) {
         return true
     } else {
         return xanEvLoggedP(st, ks, tids, evs.1)
@@ -400,7 +400,7 @@ func xanEvIdInP(_ x: Any?, _ xs: Any?) -> Any? {
 func xanEvIntSeed(_ evs: Any?, _ acc: Any?) -> Any? {
     if evs == nil {
         return acc
-    } else if xanEvKindInP(evs.0[0], ["int", "fix", "raw"]) != nil {
+    } else if (xanEvKindInP(evs.0[0], ["int", "fix", "raw"])) != nil {
         return xanEvIntSeed(evs.1, (evs.0[1].0, acc))
     } else {
         return xanEvIntSeed(evs.1, acc)
@@ -424,7 +424,7 @@ func xanEvIntOkIds(_ evs: Any?, _ acc: Any?) -> Any? {
 /// argument (through a requires equality that never ran, say) is not a read-back, so an unrelated constructor call on a
 /// validated x can never stand in for an integer check on an unvalidated element (rev-1 R34 HIGH-2).
 func xanEvIntOkRbP(_ st: Any?, _ tid: Any?, _ oks: Any?) -> Any? {
-    return (xanEvIdInP(tid, oks) != nil ||
+    return ((xanEvIdInP(tid, oks)) != nil ||
         ({
             let d = st[1][tid]
             return (d != nil &&
@@ -441,7 +441,7 @@ func xanEvIntOkRbP(_ st: Any?, _ tid: Any?, _ oks: Any?) -> Any? {
                         sd[1].1 == cadr(d[1]) &&
                         ({
                             let aid = nth(cddr(d[1]), sd[2])
-                            return (aid != nil && xanEvIdInP(aid, oks) != nil)
+                            return (aid != nil && (xanEvIdInP(aid, oks)) != nil)
                         }()) != nil)
                 }()) != nil)
         }()) != nil)
@@ -453,8 +453,8 @@ func xanEvIntRbSeed(_ st: Any?, _ evs: Any?, _ oks: Any?, _ acc: Any?) -> Any? {
         return acc
     } else if evs.0[0] == "deriv" {
         let ids = evs.0[1]
-        let a1 = ((!(xanEvIdInP(nth(1, ids), acc) != nil) && xanEvIntOkRbP(st, nth(1, ids), oks) != nil) ? (nth(1, ids), acc) : acc)
-        let a2 = ((!(xanEvIdInP(nth(2, ids), a1) != nil) && xanEvIntOkRbP(st, nth(2, ids), oks) != nil) ? (nth(2, ids), a1) : a1)
+        let a1 = ((!((xanEvIdInP(nth(1, ids), acc)) != nil) && (xanEvIntOkRbP(st, nth(1, ids), oks)) != nil) ? (nth(1, ids), acc) : acc)
+        let a2 = ((!((xanEvIdInP(nth(2, ids), a1)) != nil) && (xanEvIntOkRbP(st, nth(2, ids), oks)) != nil) ? (nth(2, ids), a1) : a1)
         return xanEvIntRbSeed(st, evs.1, oks, a2)
     } else {
         return xanEvIntRbSeed(st, evs.1, oks, acc)
@@ -475,14 +475,14 @@ func xanEvIntStep(_ k: Any?, _ evs: Any?) -> Any? {
             let a = nth(1, ids)
             let b = nth(2, ids)
             let k1 = ({
-                if xanEvIdInP(r, k) != nil {
-                    let ka = (xanEvIdInP(a, k) != nil ? k : (a, k))
-                    if xanEvIdInP(b, ka) != nil {
+                if (xanEvIdInP(r, k)) != nil {
+                    let ka = ((xanEvIdInP(a, k)) != nil ? k : (a, k))
+                    if (xanEvIdInP(b, ka)) != nil {
                         return ka
                     } else {
                         return (b, ka)
                     }
-                } else if (xanEvIdInP(a, k) != nil && xanEvIdInP(b, k) != nil) {
+                } else if ((xanEvIdInP(a, k)) != nil && (xanEvIdInP(b, k)) != nil) {
                     return (r, k)
                 } else {
                     return k
@@ -507,7 +507,7 @@ func xanEvIntClose(_ k: Any?, _ evs: Any?) -> Any? {
 func xanEvAnyEqP(_ st: Any?, _ tid: Any?, _ k: Any?) -> Any? {
     if k == nil {
         return nil
-    } else if xanEvTermEqP(st, tid, k.0) != nil {
+    } else if (xanEvTermEqP(st, tid, k.0)) != nil {
         return true
     } else {
         return xanEvAnyEqP(st, tid, k.1)
@@ -521,13 +521,13 @@ func xanEvAnyEqP(_ st: Any?, _ tid: Any?, _ k: Any?) -> Any? {
 func xanEvIntKnownP(_ st: Any?, _ tid: Any?) -> Any? {
     let evs = xanStEvs(st)
     let kc = xanEvIntClose(xanEvIntSeed(evs, nil), evs)
-    if xanEvIdInP(tid, kc) != nil {
+    if (xanEvIdInP(tid, kc)) != nil {
         return true
     } else {
         let oks = xanEvIntOkIds(evs, nil)
-        if (oks != nil && xanEvIntOkRbP(st, tid, oks) != nil) {
+        if (oks != nil && (xanEvIntOkRbP(st, tid, oks)) != nil) {
             return true
-        } else if (oks != nil && xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, evs, oks, kc), evs)) != nil) {
+        } else if (oks != nil && (xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, evs, oks, kc), evs))) != nil) {
             return true
         } else {
             return xanEvAnyEqP(st, tid, kc)
@@ -538,8 +538,8 @@ func xanEvIntKnownP(_ st: Any?, _ tid: Any?) -> Any? {
 /// Is term tid integer-known from exact read-backs alone (an int-ok read-back, or a derivation closed over such
 /// read-backs only), with no logged check and no provable equality involved?
 func xanEvIntRbKnownP(_ st: Any?, _ tid: Any?, _ oks: Any?) -> Any? {
-    return (xanEvIntOkRbP(st, tid, oks) != nil ||
-        xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, xanStEvs(st), oks, nil), xanStEvs(st))) != nil)
+    return ((xanEvIntOkRbP(st, tid, oks)) != nil ||
+        (xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, xanStEvs(st), oks, nil), xanStEvs(st)))) != nil)
 }
 
 /// Can this runtime check never trap? An integer check on an exact read-back of a validated constructor argument (or on a
@@ -554,10 +554,10 @@ func xanEvVacuousP(_ st: Any?, _ kind: Any?, _ tids: Any?) -> Any? {
     } else if kind == "int" {
         return xanEvIntRbKnownP(st, tids.0, oks)
     } else if (kind == "num2" || kind == "num2d" || kind == "num2i") {
-        return (xanEvIntRbKnownP(st, tids.0, oks) != nil && xanEvIntRbKnownP(st, cadr(tids), oks) != nil)
+        return ((xanEvIntRbKnownP(st, tids.0, oks)) != nil && (xanEvIntRbKnownP(st, cadr(tids), oks)) != nil)
     } else if (kind == "fix" || kind == "raw") {
-        return (xanEvIntRbKnownP(st, tids.0, oks) != nil &&
-            (kind == "fix" ? xanVcProveRange(st, tids.0, xanFxMin(), xanFxMax(), "vacuous fix61 check") : xanVcProveRange(st, tids.0, xanI64RawMin(), xanI64RawMax(), "vacuous raw64 check")).0 != nil)
+        return ((xanEvIntRbKnownP(st, tids.0, oks)) != nil &&
+            ((kind == "fix" ? xanVcProveRange(st, tids.0, xanFxMin(), xanFxMax(), "vacuous fix61 check") : xanVcProveRange(st, tids.0, xanI64RawMin(), xanI64RawMax(), "vacuous raw64 check")).0) != nil)
     } else {
         return nil
     }
@@ -573,15 +573,15 @@ func xanEvFail(_ kind: Any?) -> Any? {
 /// by a logged integer/range check (two known-integer operands never trap: a divisor was proved nonzero on this path),
 /// or a fix61/raw64 range provable from the path once integrality is known.
 func xanEvJustify(_ st: Any?, _ kind: Any?, _ tids: Any?) -> Any? {
-    if xanEvLoggedP(st, (kind == "raw" ? ["raw", "fix"] : [kind]), tids, xanStEvs(st)) != nil {
+    if (xanEvLoggedP(st, (kind == "raw" ? ["raw", "fix"] : [kind]), tids, xanStEvs(st))) != nil {
         return (true, st)
-    } else if (kind == "int" && xanEvIntKnownP(st, tids.0) != nil) {
+    } else if (kind == "int" && (xanEvIntKnownP(st, tids.0)) != nil) {
         return (true, st)
     } else if ((kind == "num2" || kind == "num2d" || kind == "num2i") &&
-        xanEvIntKnownP(st, tids.0) != nil &&
-        xanEvIntKnownP(st, cadr(tids)) != nil) {
+        (xanEvIntKnownP(st, tids.0)) != nil &&
+        (xanEvIntKnownP(st, cadr(tids))) != nil) {
         return (true, st)
-    } else if ((kind == "fix" || kind == "raw") && xanEvIntKnownP(st, tids.0) != nil) {
+    } else if ((kind == "fix" || kind == "raw") && (xanEvIntKnownP(st, tids.0)) != nil) {
         let r = (kind == "fix" ? xanVcProveRange(st, tids.0, xanFxMin(), xanFxMax(), "equivalence fix61 check") : xanVcProveRange(st, tids.0, xanI64RawMin(), xanI64RawMax(), "equivalence raw64 check"))
         if r.0 != nil {
             return r
@@ -598,7 +598,7 @@ func xanEvJustify(_ st: Any?, _ kind: Any?, _ tids: Any?) -> Any? {
 func xanStEvent(_ st: Any?, _ kind: Any?, _ tids: Any?) -> Any? {
     let m = xanStMode(st)
     if m == nil {
-        if xanEvVacuousP(st, kind, tids) != nil {
+        if (xanEvVacuousP(st, kind, tids)) != nil {
             return (true, st)
         } else {
             return (true, xanStWithEvs(st, ([kind, tids], xanStEvs(st)), nil))
@@ -754,7 +754,7 @@ func xanVcResolveLocalKind(_ rawTy: Any?, _ genv: Any?, _ allowVal: Any?, _ ctx:
     return xanLetOk(
         (exp((allowVal != nil ? xanResolveRetTypeExpr(rawTy, tmap, normAmap, tpSet, epSet, ctx) : xanResolveTypeExpr(rawTy, tmap, normAmap, tpSet, epSet, ctx))))(),
         ({
-            if xanTypeMentionsFutureP(exp, xanGeSmap(genv), xanGeDmap(genv), [:]) != nil {
+            if (xanTypeMentionsFutureP(exp, xanGeSmap(genv), xanGeDmap(genv), [:])) != nil {
                 return (nil, "Verification error in " + ctx + ": future / (future T) is impure concurrency and fails closed")
             } else {
                 let k = xanTypeKind(exp, xanGeSmap(genv), xanGeDmap(genv), tpBind)
@@ -785,9 +785,9 @@ func xanUnifyOne(_ fty0: Any?, _ ak0: Any?, _ tpSet: Any?, _ bind: Any?) -> Any?
     if (symbolp(fty) && (tpSet.index(forKey: fty) != nil)) {
         if (bind.index(forKey: fty) != nil) {
             let prev = bind[fty]
-            if xanKindCompatP(ak, prev) != nil {
+            if (xanKindCompatP(ak, prev)) != nil {
                 return (true, bind)
-            } else if (xanT12RefKP(prev) != nil && xanKindCompatP(ak, xanT12RefKBase(prev)) != nil) {
+            } else if (xanT12RefKP(prev) != nil && (xanKindCompatP(ak, xanT12RefKBase(prev))) != nil) {
                 return (true, bind)
             } else if (prev == "empty-list" && xanListKindP(ak) != nil) {
                 return (true, bind.merging([fty: ak]) { _, new in new })
@@ -839,7 +839,7 @@ func xanUnifyOne(_ fty0: Any?, _ ak0: Any?, _ tpSet: Any?, _ bind: Any?) -> Any?
             )
         } else if (hs == "fn" &&
             (n == 3 || n == 4) &&
-            xanProperListP(nth(1, fty)) != nil &&
+            (xanProperListP(nth(1, fty))) != nil &&
             pairp(ak) &&
             (ak.0 == "fn" || ak.0 == "fn-eff")) {
             let akBody = (ak.0 == "fn-eff" ? cddr(ak) : ak.1)
@@ -1353,7 +1353,7 @@ func xanExintIshP(_ k: Any?) -> Any? {
 /// exact `int` operand carries its exactness into the result, so the result never crosses an `i64` boundary free.
 func xanArithResultKind(_ ka: Any?, _ kb: Any?, _ isFx: Any?) -> Any? {
     let ex = (xanExintIshP(ka) != nil || xanExintIshP(kb) != nil)
-    if xanIntOperandsOkP(ka, kb, isFx) != nil {
+    if (xanIntOperandsOkP(ka, kb, isFx)) != nil {
         if ex != nil {
             return "exint"
         } else {
@@ -1381,7 +1381,7 @@ func xanVcCondCmpBrs(_ op: Any?, _ isFx: Any?, _ brs: Any?, _ tacc: Any?, _ facc
         let ka = nth(0, b[1])
         let kb = nth(1, b[1])
         let st0 = b[2]
-        if !(xanIntOperandsOkP(ka, kb, isFx) != nil) {
+        if !((xanIntOperandsOkP(ka, kb, isFx)) != nil) {
             return (nil, "Numeric comparison '" + String(op) + "' requires int operands, got " + String(ka) + " and " + String(kb))
         } else {
             return xanLetOk(
@@ -1435,7 +1435,7 @@ func xanVcCondCmpBrs(_ op: Any?, _ isFx: Any?, _ brs: Any?, _ tacc: Any?, _ facc
 func xanKindListDecidableEqP(_ ks: Any?, _ smap: Any?, _ dmap: Any?, _ seen: Any?) -> Any? {
     if ks == nil {
         return true
-    } else if xanKindDecidableEqP(ks.0, smap, dmap, seen) != nil {
+    } else if (xanKindDecidableEqP(ks.0, smap, dmap, seen)) != nil {
         return xanKindListDecidableEqP(ks.1, smap, dmap, seen)
     } else {
         return nil
@@ -1448,7 +1448,7 @@ func xanDataVariantsDecidableEqP(_ vs: Any?, _ tpBind: Any?, _ smap: Any?, _ dma
         return true
     } else {
         let fkr = xanVcFieldKinds(vs.0.1, smap, dmap, tpBind, nil)
-        if (fkr.0 != nil && xanKindListDecidableEqP(fkr.1, smap, dmap, seen) != nil) {
+        if (fkr.0 != nil && (xanKindListDecidableEqP(fkr.1, smap, dmap, seen)) != nil) {
             return xanDataVariantsDecidableEqP(vs.1, tpBind, smap, dmap, seen)
         } else {
             return nil
@@ -1485,8 +1485,8 @@ func xanKindDecidableEqP(_ k: Any?, _ smap: Any?, _ dmap: Any?, _ seen: Any?) ->
     } else if (pairp(k) && k.0 == "union") {
         return xanKindListDecidableEqP(k.1, smap, dmap, seen)
     } else if (pairp(k) && k.0 == "pair") {
-        return (xanKindDecidableEqP(cadr(k), smap, dmap, seen) != nil &&
-            xanKindDecidableEqP(cddr(k), smap, dmap, seen) != nil)
+        return ((xanKindDecidableEqP(cadr(k), smap, dmap, seen)) != nil &&
+            (xanKindDecidableEqP(cddr(k), smap, dmap, seen)) != nil)
     } else if (pairp(k) && (k.0 == "tuple" || k.0 == "values")) {
         return xanKindListDecidableEqP(k.1, smap, dmap, seen)
     } else if (pairp(k) && k.0 == "struct") {
@@ -1500,7 +1500,7 @@ func xanKindDecidableEqP(_ k: Any?, _ smap: Any?, _ dmap: Any?, _ seen: Any?) ->
             let tpBind = xanBindTparams(srec[0], cddr(k), [:])
             let fkr = xanVcFieldKinds(srec[1], smap, dmap, tpBind, nil)
             return (fkr.0 != nil &&
-                xanKindListDecidableEqP(fkr.1, smap, dmap, seen.merging([key: true]) { _, new in new }) != nil)
+                (xanKindListDecidableEqP(fkr.1, smap, dmap, seen.merging([key: true]) { _, new in new })) != nil)
         }
     } else if (pairp(k) && k.0 == "data") {
         let key = String(k)
@@ -1553,7 +1553,7 @@ func xanVcCondEqualBrs(_ brs: Any?, _ genv: Any?, _ tacc: Any?, _ facc: Any?) ->
             return (nil, "equal is unmodeled on an unvalidated value (container element, ADT payload, generic field or bool): " + String(ka) + " / " + String(kb))
         } else if ((ka == "bool" || ka == "null") && (kb == "bool" || kb == "null")) {
             return xanVcCondEqualBrs(brs.1, genv, (xanStAddTeq(st, a, v2), tacc), (xanStAddTne(st, a, v2), facc))
-        } else if !(xanKindCompatP(ka, kb) != nil || xanKindCompatP(kb, ka) != nil) {
+        } else if !((xanKindCompatP(ka, kb)) != nil || (xanKindCompatP(kb, ka)) != nil) {
             return (nil, "equal requires matching types, got " + String(ka) + " and " + String(kb))
         } else if !((ka == "empty-list" && xanListKindP(kb) != nil) ||
             (kb == "empty-list" && xanListKindP(ka) != nil) ||
@@ -2144,7 +2144,7 @@ func xanVcEvalLetBinds(_ binds: Any?, _ outerEnv: Any?, _ ests: Any?, _ seqP: An
         return xanLetOk(
             (_ty(
                 ({
-                    if (ty != nil && xanTypeMentionsFutureP(ty, xanGeSmap(genv), xanGeDmap(genv), [:]) != nil) {
+                    if (ty != nil && (xanTypeMentionsFutureP(ty, xanGeSmap(genv), xanGeDmap(genv), [:])) != nil) {
                         return (nil, "Verification error in let binding " + String(nm) + ": future / (future T) is impure concurrency and fails closed")
                     } else if (ty != nil && want == nil) {
                         return xanErrCat("Unsupported typed let binding: ", String(nm))
@@ -2183,7 +2183,7 @@ func xanVcCheckLetKinds(_ nm: Any?, _ want: Any?, _ brs: Any?) -> Any? {
         return (true, nil)
     } else {
         let got = xanStripUtd(brs.0[1])
-        if (xanKindCompatP(got, want) != nil || (pairp(got) && got.0 == want)) {
+        if ((xanKindCompatP(got, want)) != nil || (pairp(got) && got.0 == want)) {
             return xanVcCheckLetKinds(nm, want, brs.1)
         } else {
             return (nil, "Type mismatch in let binding " + String(nm) + ": expected " + String(want) + ", got " + String(got))
@@ -2584,7 +2584,7 @@ func xanAllKindsEqualLoop(_ k0: Any?, _ ks: Any?) -> Any? {
 
 /// Return true if a non-empty tuple element-kind list is homogeneous.
 func xanAllKindsEqualP(_ ks: Any?) -> Any? {
-    return (pairp(ks) && xanAllKindsEqualLoop(ks.0, ks.1) != nil)
+    return (pairp(ks) && (xanAllKindsEqualLoop(ks.0, ks.1)) != nil)
 }
 
 /// Length branch (vec len-id 'int st) of a vector/str/list operand, first pinning a tuple operand's fixed length.
@@ -3054,7 +3054,7 @@ func xanVcEvalSafeStdlib(_ op: Any?, _ brs: Any?, _ acc: Any?) -> Any? {
                 let dk = nth(2, ks)
                 if !(pairp(mk) && mk.0 == "map" && pairp(mk.1)) {
                     return xanErrCat(String(op), " requires parameterized (map K V) container")
-                } else if !(xanKindCompatP(kk, cadr(mk)) != nil && xanKindCompatP(dk, cddr(mk)) != nil) {
+                } else if !((xanKindCompatP(kk, cadr(mk))) != nil && (xanKindCompatP(dk, cddr(mk))) != nil) {
                     return xanErrCat(String(op), " key/default type mismatch")
                 } else {
                     return xanLetOk(
@@ -3073,7 +3073,7 @@ func xanVcEvalSafeStdlib(_ op: Any?, _ brs: Any?, _ acc: Any?) -> Any? {
                 let dk = nth(2, ks)
                 if !(pairp(vk) && vk.0 == tag && ik == "int") {
                     return (nil, String(op) + " requires parameterized (" + String(tag) + " T) and i64 index")
-                } else if !(xanKindCompatP(dk, vk.1) != nil) {
+                } else if !((xanKindCompatP(dk, vk.1)) != nil) {
                     return xanErrCat(String(op), " default type mismatch")
                 } else {
                     return xanLetOk(
@@ -3092,7 +3092,7 @@ func xanVcEvalSafeStdlib(_ op: Any?, _ brs: Any?, _ acc: Any?) -> Any? {
                     return xanVcEvalSafeStdlib(op, brs.1, ([nth(1, ids), dk, st], acc))
                 } else if (pairp(lk) && lk.0 == "list") {
                     let ek = lk.1
-                    if !(xanKindCompatP(dk, ek) != nil) {
+                    if !((xanKindCompatP(dk, ek)) != nil) {
                         return (nil, "list-head-or default type mismatch")
                     } else {
                         return xanLetOk(
@@ -3189,7 +3189,7 @@ func xanPatWildLikeP(_ pat: Any?, _ vmap: Any?) -> Any? {
 func xanPatsAnyWildLikeP(_ ps: Any?, _ vmap: Any?) -> Any? {
     if !pairp(ps) {
         return nil
-    } else if xanPatWildLikeP(ps.0, vmap) != nil {
+    } else if (xanPatWildLikeP(ps.0, vmap)) != nil {
         return true
     } else {
         return xanPatsAnyWildLikeP(ps.1, vmap)
@@ -3208,7 +3208,7 @@ func xanVcMatchPat(_ pat: Any?, _ sv: Any?, _ sk0: Any?, _ env: Any?, _ st: Any?
         isTop != nil &&
         pairp(sk) &&
         (sk.0 == "data" || sk.0 == "struct") &&
-        xanPatWildLikeP(pat, xanGeVmap(genv)) != nil) {
+        (xanPatWildLikeP(pat, xanGeVmap(genv))) != nil) {
         return (nil, "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + String(sk))
     } else if (u != nil && (pat == true || pat == nil)) {
         return (nil, "Pattern t/nil on an unvalidated value is unmodeled: " + String(sk))
@@ -3327,7 +3327,7 @@ func xanVcMatchAdtCtor(_ hd: Any?, _ pats: Any?, _ sv: Any?, _ sk: Any?, _ env: 
         } else {
             let fks = fksR.1
             let bc = xanVcFindBoundCtor(sv, st)
-            let effTrust = (trustInv != nil && !(xanT12EvUtdArgP(sv, st) != nil))
+            let effTrust = (trustInv != nil && !((xanT12EvUtdArgP(sv, st)) != nil))
             if bc != nil {
                 if bc.0 == hd {
                     return xanLetOk(
@@ -3437,9 +3437,9 @@ func xanVcMatchSubpatOne(_ pat: Any?, _ fid: Any?, _ fk: Any?, _ ests: Any?, _ g
         let es = ests.0
         let env1 = es.0
         let st1 = es.1
-        let childTrust = (trustInv != nil && !(xanT12EvUtdArgP(fid, st1) != nil))
+        let childTrust = (trustInv != nil && !((xanT12EvUtdArgP(fid, st1)) != nil))
         let st1_2 = (childTrust != nil ? xanStAddEvFact(st1, "inv-ok", [fid]) : st1)
-        let needExp = (pairp(fk) && fk.0 == "data" && !(xanPatIrrefutableP(pat, xanGeVmap(genv)) != nil))
+        let needExp = (pairp(fk) && fk.0 == "data" && !((xanPatIrrefutableP(pat, xanGeVmap(genv))) != nil))
         return xanLetOk(
             (er((needExp != nil ? xanVcExpandAdtSts(fid, fk, [st1_2], genv, nil) : (true, [st1_2]))))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, nil, childTrust, nil, nil))),
             xanVcMatchSubpatOne(
@@ -3558,7 +3558,7 @@ func xanPatIsCtorRefutP(_ p: Any?, _ vmap: Any?, _ smap: Any?) -> Any? {
 func xanPatsAnyCtorRefutP(_ ps: Any?, _ vmap: Any?, _ smap: Any?) -> Any? {
     if !pairp(ps) {
         return nil
-    } else if xanPatIsCtorRefutP(ps.0, vmap, smap) != nil {
+    } else if (xanPatIsCtorRefutP(ps.0, vmap, smap)) != nil {
         return true
     } else {
         return xanPatsAnyCtorRefutP(ps.1, vmap, smap)
@@ -3580,12 +3580,12 @@ func xanPrescanNestedPat(_ pat: Any?, _ vmap: Any?, _ smap: Any?, _ marks: Any?)
 func xanPrescanCtorArg(_ k: Any?, _ a: Any?, _ vmap: Any?, _ smap: Any?, _ marks: Any?) -> Any? {
     if (pairp(a) && a.0 == "or") {
         return xanPrescanArgOr(k, a.1, vmap, smap, marks)
-    } else if ((marks.index(forKey: k) != nil) && xanPatWildLikeP(a, vmap) != nil) {
+    } else if ((marks.index(forKey: k) != nil) && (xanPatWildLikeP(a, vmap)) != nil) {
         return (nil, "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly")
     } else {
         return xanLetOk(
             (m1(xanPrescanNestedPat(a, vmap, smap, marks)))(),
-            (true, (xanPatIsCtorRefutP(a, vmap, smap) != nil ? m1.merging([k: true]) { _, new in new } : m1))
+            (true, ((xanPatIsCtorRefutP(a, vmap, smap)) != nil ? m1.merging([k: true]) { _, new in new } : m1))
         )
     }
 }
@@ -3619,9 +3619,9 @@ func xanPrescanCtorArgs(_ cname: Any?, _ args: Any?, _ idx: Any?, _ vmap: Any?, 
 func xanPrescanTopPat(_ pat: Any?, _ sk: Any?, _ utdAdtP: Any?, _ vmap: Any?, _ smap: Any?, _ marks: Any?) -> Any? {
     if (pairp(pat) && pat.0 == "or") {
         return xanPrescanTopOr(pat.1, sk, utdAdtP, vmap, smap, marks)
-    } else if (utdAdtP != nil && xanPatWildLikeP(pat, vmap) != nil) {
+    } else if (utdAdtP != nil && (xanPatWildLikeP(pat, vmap)) != nil) {
         return (nil, "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + String(sk))
-    } else if (Int64(marks.count) > 0 && xanPatWildLikeP(pat, vmap) != nil) {
+    } else if (Int64(marks.count) > 0 && (xanPatWildLikeP(pat, vmap)) != nil) {
         return (nil, "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly")
     } else {
         return xanPrescanNestedPat(pat, vmap, smap, marks)
@@ -3669,7 +3669,7 @@ func xanVcEvalMatchClauses(_ cls: Any?, _ sv: Any?, _ sk: Any?, _ env: Any?, _ s
             ests(
                 ({
                     if (isAdt != nil &&
-                        !(xanEvCtorTermP(sv, sts.0) != nil && xanEvPatsFlatP(cls, xanGeVmap(genv)) != nil)) {
+                        !((xanEvCtorTermP(sv, sts.0)) != nil && (xanEvPatsFlatP(cls, xanGeVmap(genv))) != nil)) {
                         return xanStEventList(sts, xanEvMatchKind(cls, xanGeVmap(genv), sts.0), [sv], nil)
                     } else {
                         return (true, sts)
@@ -3744,7 +3744,7 @@ func xanEvPatsFlatP(_ cls: Any?, _ vmap: Any?) -> Any? {
 /// Trap-event kind of an ADT match: the clause pattern shapes; a `:when` guard decides which later arm runs its checks,
 /// so a guarded match gets a site-unique kind that no other evaluation can justify (fail closed).
 func xanEvMatchKind(_ cls: Any?, _ vmap: Any?, _ st: Any?) -> Any? {
-    if xanListAnyP({ (cl) in xanSplitMatchClause(cl)[2] }, cls) != nil {
+    if (xanListAnyP({ (cl) in xanSplitMatchClause(cl)[2] }, cls)) != nil {
         return ("match-guarded", st[0])
     } else {
         return ("match", formatSexp(xanListMap({ (cl) in xanEvPatShape(xanSplitMatchClause(cl)[1], vmap) }, cls)))

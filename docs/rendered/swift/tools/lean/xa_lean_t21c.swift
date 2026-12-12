@@ -588,7 +588,7 @@ private func xalT21cCheckLvClashes(_ lvs: Any, _ types: Any, _ rawret: Any) -> S
 private func xalT21cLvElemClashP(_ types: Any, _ lv: Any, _ rawret: Any) -> Bool {
     if !pairp(types) {
         return xalT12TyNonlenMentionsP(rawret, lv)
-    } else if xalT12TyNonlenMentionsP(types.0, lv) != nil {
+    } else if (xalT12TyNonlenMentionsP(types.0, lv)) != nil {
         return true
     } else {
         return xalT21cLvElemClashP(types.1, lv, rawret)
@@ -1008,13 +1008,13 @@ func xalEmitPreludeT21cExports() -> String {
 
 /// True when a typed function body contains a proof-carrying Pillar C checked vector call.
 func xalT21cCheckedBodyP(_ s: String) -> Bool {
-    return (xalStrContainsP(s, "aVecAppendChecked") != nil ||
-        xalStrContainsP(s, "aVecPushChecked") != nil ||
-        xalStrContainsP(s, "aVecPushIntChecked") != nil ||
-        xalStrContainsP(s, "aVecSubChecked") != nil ||
-        xalStrContainsP(s, "aVecTakeChecked") != nil ||
-        xalStrContainsP(s, "aVecDropChecked") != nil ||
-        xalStrContainsP(s, "aVecTailChecked") != nil)
+    return ((xalStrContainsP(s, "aVecAppendChecked")) != nil ||
+        (xalStrContainsP(s, "aVecPushChecked")) != nil ||
+        (xalStrContainsP(s, "aVecPushIntChecked")) != nil ||
+        (xalStrContainsP(s, "aVecSubChecked")) != nil ||
+        (xalStrContainsP(s, "aVecTakeChecked")) != nil ||
+        (xalStrContainsP(s, "aVecDropChecked")) != nil ||
+        (xalStrContainsP(s, "aVecTailChecked")) != nil)
 }
 
 /// True when op is one of the six Wave-T21 Pillar C vector builtins.
@@ -1060,23 +1060,23 @@ private func xalT21cLowerPush(_ vExpr: Any, _ xExpr: Any, _ rv: Any, _ vt: Any, 
     let vs = rv.1
     if vk == "i64vec" {
         let rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
-        if (rx == nil || !(xalnTagP(rx, "int") != nil)) {
+        if (rx == nil || !((xalnTagP(rx, "int")) != nil)) {
             return nil
-        } else if xalFix61ExprP(xExpr, vt) != nil {
+        } else if (xalFix61ExprP(xExpr, vt)) != nil {
             return ("i64vec", "(aVecPushChecked 33554432 " + vs + " " + rx.1 + ")")
         } else {
             return ("i64vec", "(aVecPushIntChecked 33554432 (-9223372036854775808) 9223372036854775807 " + vs + " " + rx.1 + ")")
         }
     } else if vk == "i32vec" {
         let rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
-        if (rx == nil || !(xalnTagP(rx, "int") != nil)) {
+        if (rx == nil || !((xalnTagP(rx, "int")) != nil)) {
             return nil
         } else {
             return ("i32vec", "(aVecPushIntChecked 134217724 (-2147483648) 2147483647 " + vs + " " + rx.1 + ")")
         }
     } else if vk == "u8vec" {
         let rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
-        if (rx == nil || !(xalnTagP(rx, "int") != nil)) {
+        if (rx == nil || !((xalnTagP(rx, "int")) != nil)) {
             return nil
         } else {
             return ("u8vec", "(aVecPushIntChecked 268435456 0 255 " + vs + " " + rx.1 + ")")
@@ -1129,9 +1129,9 @@ func xalT21cTypedExpr(_ hd: String, _ args: Any, _ alen: Int64, _ vt: Any, _ tsi
         if (rv != nil &&
             xalT21cModelledVecKindP(rv.0) &&
             rlo != nil &&
-            xalnTagP(rlo, "int") != nil &&
+            (xalnTagP(rlo, "int")) != nil &&
             rhi != nil &&
-            xalnTagP(rhi, "int") != nil) {
+            (xalnTagP(rhi, "int")) != nil) {
             return (rv.0, "(aVecSubChecked " + rv.1 + " " + rlo.1 + " " + rhi.1 + ")")
         } else {
             return nil
@@ -1139,8 +1139,8 @@ func xalT21cTypedExpr(_ hd: String, _ args: Any, _ alen: Int64, _ vt: Any, _ tsi
     } else if ((hd == "vec-take" || hd == "vec-drop") && alen == 2) {
         let rv = xalT21cSub(nth(0, args), vt, tsigs, tenv, nil, inC)
         let rk = xalT21cSub(nth(1, args), vt, tsigs, tenv, "int", inC)
-        if (rv != nil && xalT21cModelledVecKindP(rv.0) && rk != nil && xalnTagP(rk, "int") != nil) {
-            return (rv.0, "(" + (hd == "vec-take" ? "aVecTakeChecked" : "aVecDropChecked") + " " + rv.1 + " " + rk.1 + ")")
+        if (rv != nil && xalT21cModelledVecKindP(rv.0) && rk != nil && (xalnTagP(rk, "int")) != nil) {
+            return (rv.0, "(" + ((hd == "vec-take" ? "aVecTakeChecked" : "aVecDropChecked")) + " " + rv.1 + " " + rk.1 + ")")
         } else {
             return nil
         }

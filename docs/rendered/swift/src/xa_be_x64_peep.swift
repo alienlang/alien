@@ -48,7 +48,7 @@ func xaBeX64PeepAlDelCopyLoop(_ r: Any?, _ al: Any?, _ peer: Any?, _ acc: Any?) 
 
 /// Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 func xaBeX64PeepAlDelCopy(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
-    if (acc == nil && !(xaBeX64PeepAlHasCopyP(r, al) != nil)) {
+    if (acc == nil && !((xaBeX64PeepAlHasCopyP(r, al)) != nil)) {
         return al
     } else {
         return xaBeX64PeepAlDelCopyLoop(r, al, -1, acc)
@@ -78,7 +78,7 @@ func xaBeX64PeepAlDelAndLoop(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
 
 /// Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 func xaBeX64PeepAlDelAnd(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
-    if (acc == nil && !(xaBeX64PeepAlHasAndP(r, al) != nil)) {
+    if (acc == nil && !((xaBeX64PeepAlHasAndP(r, al)) != nil)) {
         return al
     } else {
         return xaBeX64PeepAlDelAndLoop(r, al, acc)
@@ -131,7 +131,7 @@ private func xaBeX64PeepAlXferSlotLoop(_ r: Any?, _ p: Any?, _ al: Any?, _ acc: 
 
 /// Transfer stack-slot entries cached in `r` to a live copy peer in `cm`, else drop them (zero-alloc when absent).
 private func xaBeX64PeepAlXferSlotReg(_ r: Any?, _ cm: Any?, _ sm: Any?) -> Any? {
-    if (sm == nil || !(xaBeX64PeepAlHasSlotRegP(r, sm) != nil)) {
+    if (sm == nil || !((xaBeX64PeepAlHasSlotRegP(r, sm)) != nil)) {
         return sm
     } else {
         let p = (cm == nil ? -1 : xaBeX64PeepCopyPeer(r, cm))
@@ -145,7 +145,7 @@ private func xaBeX64PeepAlXferSlotReg(_ r: Any?, _ cm: Any?, _ sm: Any?) -> Any?
 
 /// Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
 func xaBeX64PeepAlDelSlotReg(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
-    if (acc == nil && !(xaBeX64PeepAlHasSlotRegP(r, al) != nil)) {
+    if (acc == nil && !((xaBeX64PeepAlHasSlotRegP(r, al)) != nil)) {
         return al
     } else {
         return xaBeX64PeepAlDelSlotRegLoop(r, al, acc)
@@ -175,7 +175,7 @@ func xaBeX64PeepAlDelSlotOffLoop(_ off: Any?, _ al: Any?, _ acc: Any?) -> Any? {
 
 /// Invalidate the stack-slot cache entry for frame offset `off` (zero-alloc when absent).
 func xaBeX64PeepAlDelSlotOff(_ off: Any?, _ al: Any?, _ acc: Any?) -> Any? {
-    if (acc == nil && !(xaBeX64PeepAlHasSlotOffP(off, al) != nil)) {
+    if (acc == nil && !((xaBeX64PeepAlHasSlotOffP(off, al)) != nil)) {
         return al
     } else {
         return xaBeX64PeepAlDelSlotOffLoop(off, al, acc)
@@ -202,7 +202,7 @@ func xaBeX64PeepAlDelSlotOverlap(_ off: Any?, _ w: Any?, _ al: Any?, _ acc: Any?
 func xaBeX64PeepSkipUnrefLbls(_ xs: Any?, _ refM: Any?) -> Any? {
     if (pairp(xs) &&
         xs.0.0 == 0 &&
-        xaBeX64PeepLocalLblP(nth(1, xs.0)) != nil &&
+        (xaBeX64PeepLocalLblP(nth(1, xs.0))) != nil &&
         !(refM.0.index(forKey: nth(1, xs.0)) != nil)) {
         return xaBeX64PeepSkipUnrefLbls(xs.1, refM)
     } else {
@@ -315,7 +315,7 @@ private func xaBeX64PeepLabelInfoBs(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ s
             return xaBeX64PeepLabelInfoBs(
                 rest,
                 refM,
-                (xaBeX64PeepFlagsDeadNextP(rest, nil, 8) != nil ? flagM.merging([l: true]) { _, new in new } : flagM),
+                ((xaBeX64PeepFlagsDeadNextP(rest, nil, 8)) != nil ? flagM.merging([l: true]) { _, new in new } : flagM),
                 (inP != nil ? i64VecSet(sb, l - lo, 1) : sb),
                 lo,
                 hi,
@@ -378,7 +378,7 @@ private func xaBeX64PeepLabelInfoM(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ se
             return xaBeX64PeepLabelInfoM(
                 rest,
                 refM,
-                (xaBeX64PeepFlagsDeadNextP(rest, nil, 8) != nil ? flagM.merging([l: true]) { _, new in new } : flagM),
+                ((xaBeX64PeepFlagsDeadNextP(rest, nil, 8)) != nil ? flagM.merging([l: true]) { _, new in new } : flagM),
                 seen.merging([l: true]) { _, new in new },
                 backM,
                 predM,
@@ -833,7 +833,7 @@ func xaBeX64PeepTrimDeadCmp(_ acc: Any?, _ r1: Any?, _ flagM: Any?) -> Any? {
             let op0 = acc.0.0
             return (op0 == 10 || op0 == 13 || op0 == 22 || op0 == 28)
         }()) &&
-        xaBeX64PeepFlagsDeadNextP(r1, flagM, 12) != nil) {
+        (xaBeX64PeepFlagsDeadNextP(r1, flagM, 12)) != nil) {
         return acc.1
     } else {
         return acc
@@ -946,7 +946,7 @@ func xaBeX64PeepTrimAccLbl(_ acc: Any?, _ lbl: Any?) -> Any? {
             pairp(acc.1) &&
             acc.1.0.0 == 5 &&
             nth(2, acc.1.0) == lbl &&
-            xaBeX64PeepLocalLblP(nth(1, p0)) != nil) {
+            (xaBeX64PeepLocalLblP(nth(1, p0))) != nil) {
             return ([5, xaBeX64InvertCc(nth(1, acc.1.0)), nth(1, p0)], acc.1.1)
         } else {
             return acc
@@ -984,7 +984,7 @@ func xaBeX64PeepFoldLeaLoad(_ ins: Any?, _ ins1: Any?) -> Any? {
         nth(1, ins1) == r &&
         nth(2, ins1) == r &&
         !(nth(3, ins1) == r) &&
-        xaBeX64SibRegsOkP(base, nth(3, ins1)) != nil) {
+        (xaBeX64SibRegsOkP(base, nth(3, ins1))) != nil) {
         let t4 = ins1.1.1.1.1
         let disp2 = (pairp(t4) ? t4.0 : 0)
         let sum = disp + disp2
@@ -1127,7 +1127,7 @@ func xaBeX64PeepAlDelConstLoop(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
 
 /// Remove any constant-reg binding for `r` from `const-m` (zero-alloc when absent).
 func xaBeX64PeepAlDelConst(_ r: Any?, _ al: Any?, _ acc: Any?) -> Any? {
-    if (acc == nil && !(xaBeX64PeepAlHasConstP(r, al) != nil)) {
+    if (acc == nil && !((xaBeX64PeepAlHasConstP(r, al)) != nil)) {
         return al
     } else {
         return xaBeX64PeepAlDelConstLoop(r, al, acc)
@@ -1206,7 +1206,7 @@ func xaBeX64PeepFoldLeasibLoad(_ ins: Any?, _ ins1: Any?) -> Any? {
             return 0
         }
     }())
-    if (!(sop == 0) && nth(1, ins1) == r && nth(2, ins1) == r && xaBeX64SibRegsOkP(base, idx) != nil) {
+    if (!(sop == 0) && nth(1, ins1) == r && nth(2, ins1) == r && (xaBeX64SibRegsOkP(base, idx)) != nil) {
         let sum = nth(5, ins) + nth(3, ins1)
         if (xaBeX64I32Fits(sum) != nil && !((base == 5 || idx == 5) && sum < 0)) {
             if sum == 0 {
@@ -1275,7 +1275,7 @@ private func xaBeX64PeepFeedsFxGuardP(_ d: Int64, _ xs: Any?, _ fuel: Int64) -> 
             op == 75 ||
             op == 186) {
             return nil
-        } else if xaBeX64PeepOverwritesGprP(ins, d) != nil {
+        } else if (xaBeX64PeepOverwritesGprP(ins, d)) != nil {
             return nil
         } else {
             return xaBeX64PeepFeedsFxGuardP(d, xs.1, fuel - 1)
@@ -1496,7 +1496,7 @@ func xaBeX64PeepRunExTail(_ ins: Any?, _ op: Any?, _ r1: Any?, _ refM: Any?, _ s
             let sm1 = xaBeX64PeepAlXferSlotReg(r, copyM, slotM)
             let km0 = (constM == nil ? nil : xaBeX64PeepAlDelConst(r, constM, nil))
             let km1 = ((r == 4 || r == 5) ? km0 : ((r, imm), km0))
-            if (imm == 0 && xaBeX64PeepFlagsDeadNextP(r1, refM.1, 8) != nil) {
+            if (imm == 0 && (xaBeX64PeepFlagsDeadNextP(r1, refM.1, 8)) != nil) {
                 return xaBeX64PeepRunEx(
                     r1,
                     refM,
@@ -1561,7 +1561,7 @@ func xaBeX64PeepRunExTail(_ ins: Any?, _ op: Any?, _ r1: Any?, _ refM: Any?, _ s
             (ins, acc)
         )
     case 7:
-        if xaBeX64PeepLeadingLblP(r1, cadr(ins)) != nil {
+        if (xaBeX64PeepLeadingLblP(r1, cadr(ins))) != nil {
             return xaBeX64PeepRunEx(
                 r1,
                 refM,
@@ -1579,7 +1579,7 @@ func xaBeX64PeepRunExTail(_ ins: Any?, _ op: Any?, _ r1: Any?, _ refM: Any?, _ s
         } else if (pairp(acc) &&
             acc.0.0 == 5 &&
             xaBeX64PeepLocalLblP(cadr(ins)) != nil &&
-            xaBeX64PeepLeadingLblP(r1, nth(2, acc.0)) != nil) {
+            (xaBeX64PeepLeadingLblP(r1, nth(2, acc.0))) != nil) {
             let inv = [5, xaBeX64InvertCc(nth(1, acc.0)), cadr(ins)]
             let ecm1 = xaBeX64PeepRecordEdgeEx(cadr(ins), copyM, slotM, constM, backM, edgeCm)
             return xaBeX64PeepRunEx(
@@ -2115,12 +2115,12 @@ func xaBeX64PeepArm145(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any
     } else if (pairp(r1) &&
         !(s == 4) &&
         !(s == 5) &&
-        xaBeX64PeepNarrowStoreP(r1.0.0, w) != nil &&
+        (xaBeX64PeepNarrowStoreP(r1.0.0, w)) != nil &&
         nth(3, r1.0) == d &&
         !(nth(1, r1.0) == d)) {
         let stIns = r1.0
         let nst = [stIns.0, nth(1, stIns), nth(2, stIns), s]
-        if xaBeX64PeepDeadAfterP(d, r1.1, 4) != nil {
+        if (xaBeX64PeepDeadAfterP(d, r1.1, 4)) != nil {
             return xaBeX64PeepRunEx(
                 (nst, r1.1),
                 refM,
@@ -2268,8 +2268,8 @@ private func xaBeX64PeepFoldShlLeasib(_ ins: Any?, _ r1: Any?, _ refM: Any?) -> 
             let r2 = r1.1
             if (other >= 0 &&
                 !(other == 5 && disp < 0) &&
-                (dst == d || xaBeX64PeepDeadAfterP(d, r2, 8) != nil) &&
-                xaBeX64PeepFlagsDeadNextP(r2, refM.1, 16) != nil) {
+                (dst == d || (xaBeX64PeepDeadAfterP(d, r2, 8)) != nil) &&
+                (xaBeX64PeepFlagsDeadNextP(r2, refM.1, 16)) != nil) {
                 return ([[148, dst, other, d, k, disp]], r2)
             } else {
                 return nil
@@ -2308,9 +2308,9 @@ private func xaBeX64PeepFoldShlLeasib(_ ins: Any?, _ r1: Any?, _ refM: Any?) -> 
                     xaBeX64I32Fits(sum) != nil &&
                     !(other == 5 && sum < 0) &&
                     (!(skipLd != nil) || (!(cadr(m1) == other) && !(cadr(m1) == dst))) &&
-                    (dst == d || xaBeX64PeepDeadAfterP(d, r3, 8) != nil) &&
-                    (treg == d || dst == treg || xaBeX64PeepDeadAfterP(treg, r3, 8) != nil) &&
-                    xaBeX64PeepFlagsDeadNextP(r3, refM.1, 16) != nil) {
+                    (dst == d || (xaBeX64PeepDeadAfterP(d, r3, 8)) != nil) &&
+                    (treg == d || dst == treg || (xaBeX64PeepDeadAfterP(treg, r3, 8)) != nil) &&
+                    (xaBeX64PeepFlagsDeadNextP(r3, refM.1, 16)) != nil) {
                     return ((skipLd != nil ? [m1, [148, dst, other, d, k, sum]] : [[148, dst, other, d, k, sum]]), r3)
                 } else {
                     return nil
@@ -2331,8 +2331,8 @@ private func xaBeX64PeepU16StoreDeadMaskP(_ d: Any?, _ xs: Any?, _ refM: Any?, _
         let ins = xs.0
         let op = ins.0
         if ((op == 144 || op == 39) && nth(3, ins) == d && !(nth(1, ins) == d)) {
-            return (xaBeX64PeepDeadAfterP(d, xs.1, 10) != nil &&
-                xaBeX64PeepFlagsDeadNextP(xs.1, refM.1, 32) != nil)
+            return ((xaBeX64PeepDeadAfterP(d, xs.1, 10)) != nil &&
+                (xaBeX64PeepFlagsDeadNextP(xs.1, refM.1, 32)) != nil)
         } else if ((op == 14 || op == 148) &&
             !(nth(1, ins) == d) &&
             !(nth(2, ins) == d) &&
@@ -2353,7 +2353,7 @@ private func xaBeX64PeepArm143(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlot
         r1.0.0 == 31 &&
         cadr(r1.0) == d &&
         nth(2, r1.0) == 65535 &&
-        xaBeX64PeepU16StoreDeadMaskP(d, r1.1, refM, 3) != nil)
+        (xaBeX64PeepU16StoreDeadMaskP(d, r1.1, refM, 3)) != nil)
     let cm1 = (copyM == nil ? nil : xaBeX64PeepAlDelCopy(d, copyM, nil))
     let am1 = (andM == nil ? nil : xaBeX64PeepAlDelAnd(d, andM, nil))
     let sm1 = xaBeX64PeepAlXferSlotReg(d, copyM, slotM)
@@ -2834,7 +2834,7 @@ func xaBeX64PeepRunExTailB(_ ins: Any?, _ op: Any?, _ r1: Any?, _ refM: Any?, _ 
                 !(s == 4) &&
                 !(s == 5) &&
                 !((s & 7) == 4) &&
-                xaBeX64PeepFlagsDeadNextP(r1, refM.1, 8) != nil) {
+                (xaBeX64PeepFlagsDeadNextP(r1, refM.1, 8)) != nil) {
                 return xaBeX64MulLeaSc(imm)
             } else {
                 return 0
@@ -3169,7 +3169,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
             return ((i2.0 == 23 || i2.0 == 25 || i2.0 == 26 || i2.0 == 27 || i2.0 == 37) &&
                 cadr(i2) == d &&
                 nth(2, i2) == 11 &&
-                xaBeX64PeepDeadAfterP(11, r1.1.1, 10) != nil)
+                (xaBeX64PeepDeadAfterP(11, r1.1.1, 10)) != nil)
         }()) != nil) {
         let ld = r1.0
         let alu = cadr(r1)
@@ -3204,8 +3204,8 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
                 !(nth(2, rmw) == d) &&
                 !(nth(1, rmw) == 11) &&
                 !(nth(2, rmw) == 11) &&
-                xaBeX64PeepDeadAfterP(d, r1.1.1, 6) != nil &&
-                xaBeX64PeepDeadAfterP(11, r1.1.1, 6) != nil)
+                (xaBeX64PeepDeadAfterP(d, r1.1.1, 6)) != nil &&
+                (xaBeX64PeepDeadAfterP(11, r1.1.1, 6)) != nil)
         }()) != nil) {
         let xorI = r1.0
         let rmw = r1.1.0
@@ -3225,7 +3225,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
             edgeCm,
             acc
         )
-    } else if (!(d == 4) && !(d == 5) && pairp(r1) && xaBeX64PeepOverwritesGprP(r1.0, d) != nil) {
+    } else if (!(d == 4) && !(d == 5) && pairp(r1) && (xaBeX64PeepOverwritesGprP(r1.0, d)) != nil) {
         return xaBeX64PeepRunEx(
             r1,
             refM,
@@ -3312,8 +3312,8 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
         !(d == 5) &&
         numberp(sc) &&
         xaBeX64I32Fits(sc) != nil &&
-        !(xaBeX64PeepFeedsFxGuardP(d, r1, 4) != nil) &&
-        !(xaBeX64PeepPredCopyP(d, s, r1, copyM, backM) != nil)) {
+        !((xaBeX64PeepFeedsFxGuardP(d, r1, 4)) != nil) &&
+        !((xaBeX64PeepPredCopyP(d, s, r1, copyM, backM)) != nil)) {
         return xaBeX64PeepRunEx(
             ([4, d, sc], r1),
             refM,
@@ -3337,7 +3337,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
         nth(1, r1.0) == d &&
         ({
             let disp = (r1.0.0 == 11 ? nth(2, r1.0) : 0 - nth(2, r1.0))
-            return (xaBeX64I32Fits(disp) != nil && xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 16) != nil)
+            return (xaBeX64I32Fits(disp) != nil && (xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 16)) != nil)
         }()) != nil) {
         let disp = (r1.0.0 == 11 ? nth(2, r1.0) : 0 - nth(2, r1.0))
         if disp == 0 {
@@ -3388,7 +3388,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
                 !(r2 == 4) &&
                 !(r2 == 5) &&
                 (!((r2 & 7) == 4) || !((s & 7) == 4)) &&
-                xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8) != nil)
+                (xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8)) != nil)
         }()) != nil) {
         let cmD = (copyM == nil ? nil : xaBeX64PeepAlDelCopy(d, copyM, nil))
         let r2 = xaBeX64PeepCopyRoot(nth(2, r1.0), cmD, 4)
@@ -3418,7 +3418,7 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
         r1.0.0 == 34 &&
         nth(1, r1.0) == d &&
         nth(2, r1.0) == 1 &&
-        xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8) != nil) {
+        (xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8)) != nil) {
         return xaBeX64PeepRunEx(
             ([148, d, s, s, 0, 0], r1.1),
             refM,
@@ -3552,7 +3552,7 @@ func xaBeX64PeepArm5(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
             acc1
         )
     } else if stJcc == "taken" {
-        if xaBeX64PeepLeadingLblP(r1, tgt) != nil {
+        if (xaBeX64PeepLeadingLblP(r1, tgt)) != nil {
             return xaBeX64PeepRunEx(
                 r1,
                 refM,
@@ -3586,7 +3586,7 @@ func xaBeX64PeepArm5(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
         }
     } else {
         let r1s = (hasJtblP != nil ? r1 : xaBeX64PeepSkipUnrefLbls(r1, refM))
-        if xaBeX64PeepLeadingLblP(r1, tgt) != nil {
+        if (xaBeX64PeepLeadingLblP(r1, tgt)) != nil {
             return xaBeX64PeepRunEx(
                 r1,
                 refM,
@@ -3603,8 +3603,8 @@ func xaBeX64PeepArm5(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
             )
         } else if (pairp(r1s) &&
             r1s.0.0 == 7 &&
-            xaBeX64PeepLocalLblP(nth(1, r1s.0)) != nil &&
-            xaBeX64PeepLeadingLblP(r1s.1, tgt) != nil) {
+            (xaBeX64PeepLocalLblP(nth(1, r1s.0))) != nil &&
+            (xaBeX64PeepLeadingLblP(r1s.1, tgt)) != nil) {
             let bc = xaBeX64PeepBranchConsts(cc, lastFlags, constM)
             let tkKm = bc.0
             let flKm = bc.1
@@ -3651,7 +3651,7 @@ func xaBeX64PeepArm5(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
 
 /// `(14 d base disp)` lea-disp arm.
 func xaBeX64PeepArm14(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?, _ hasJtblP: Any?, _ copyM: Any?, _ andM: Any?, _ slotM: Any?, _ constM: Any?, _ lastFlags: Any?, _ backM: Any?, _ edgeCm: Any?, _ acc: Any?) -> Any? {
-    let folded = (pairp(r1) ? (xaBeX64PeepFoldLeaCopy(ins, r1) != nil || xaBeX64PeepFoldLeaLoad(ins, r1.0) != nil) : nil)
+    let folded = (pairp(r1) ? ((xaBeX64PeepFoldLeaCopy(ins, r1)) != nil || (xaBeX64PeepFoldLeaLoad(ins, r1.0)) != nil) : nil)
     if folded != nil {
         let r = nth(1, folded)
         let cm1 = (copyM == nil ? nil : xaBeX64PeepAlDelCopy(r, copyM, nil))
@@ -3687,7 +3687,7 @@ func xaBeX64PeepArm14(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?
                 nth(1, ins1) == d &&
                 ({
                     let sum = nth(3, ins) + ((ins1.0 == 11 ? nth(2, ins1) : 0 - nth(2, ins1)))
-                    return (xaBeX64I32Fits(sum) != nil && xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8) != nil)
+                    return (xaBeX64I32Fits(sum) != nil && (xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8)) != nil)
                 }()) != nil)
         }()) != nil) {
         let d = cadr(ins)
@@ -3760,7 +3760,7 @@ func xaBeX64PeepArm14(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?
                 !(r2 == 4) &&
                 !(r2 == 5) &&
                 (!((r2 & 7) == 4) || !((base & 7) == 4)) &&
-                xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8) != nil)
+                (xaBeX64PeepFlagsDeadNextP(r1.1, refM.1, 8)) != nil)
         }()) != nil) {
         let d = cadr(ins)
         let base = nth(2, ins)

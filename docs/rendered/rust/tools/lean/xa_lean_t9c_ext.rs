@@ -746,7 +746,7 @@ fn xal_t9c_mixed_match_p(cls: Val, stags: Vec<String>, tvenv: HashMap<String, Va
             let nloc = xal_t9c_raw_pat_locs(al_at(sp, 1), locs);
             let nam = xal_t9c_raw_pat_drop_b(al_at(sp, 1), amaps);
             let r = xal_t9c_raw_last(al_at(sp, 4));
-            let tagged = (!(xal_t9c_tvs_of(r, ntv, nloc, nam, ctx)).is_none());
+            let tagged = (!((xal_t9c_tvs_of(r, ntv, nloc, nam, ctx)).is_none()));
             al_or(
                 xal_t9c_mixed_join_p(r, ntv, nloc, nam, ctx),
                 || xal_t9c_mixed_match_p(tail(cls), stags, tvenv, locs, amaps, ctx, (if al_truthy(&(has_tv)) { has_tv } else { tagged }), (if al_truthy(&(has_conc)) { has_conc } else { (!al_truthy(&(tagged))) }))
@@ -839,7 +839,7 @@ fn xal_t9c_mixed_join_p(arg: Val, tvenv: HashMap<String, Val>, locs: HashMap<Str
             let a = nth(2, arg);
             let b = nth(3, arg);
             if (a.is_none() || b.is_none()) {
-                (!(xal_t9c_tvs_of((if al_truthy(&(a)) { a } else { b }), tvenv, locs, amaps, ctx)).is_none())
+                (!((xal_t9c_tvs_of((if al_truthy(&(a)) { a } else { b }), tvenv, locs, amaps, ctx)).is_none()))
             } else {
                 xal_t9c_mixed_arms_p(vec![a, b], tvenv, locs, amaps, ctx, None, None)
             }
@@ -883,7 +883,7 @@ fn xal_t9c_raw_check_pargs(hn: String, ps: Vec<Val>, args: Val, tvenv: HashMap<S
             cons(None, "Type alias expansion size limit exceeded")
         } else if ((!ann.is_none()) &&
             (!al_truthy(&(xal_t9c_dynamic_ann_p(ann)))) &&
-            (!(xal_t9c_tvs_of(head(args), tvenv, locs, amaps, ctx)).is_none()) &&
+            (!((xal_t9c_tvs_of(head(args), tvenv, locs, amaps, ctx)).is_none())) &&
             (!(al_truthy(&(xat9_slot_ok_p(ann, head(args), xenv, al_at(xctx, 0)))) &&
                 (!(al_truthy(&(xal_t9c_fn_slot_p(ann))) && al_truthy(&(xat9_tail_lambda_p(head(args)))))))) &&
             (!(al_truthy(&(xal_t9c_arg_mixed_ok_p(ann, head(args), tvenv, locs, amaps, ctx)))))) {
@@ -1008,7 +1008,7 @@ fn xal_t9c_raw_check_items(es: Val, tvenv: HashMap<String, Val>, locs: HashMap<S
 fn xal_t9c_raw_check_op_args(hn: String, args: Val, tvenv: HashMap<String, Val>, locs: HashMap<String, bool>, amaps: HashMap<String, bool>, xenv: HashMap<Symbol, Val>, xctx: Vec<Val>, ctx: Vec<Val>) -> (bool, Val) {
     if (!pairp(args)) {
         cons(true, true)
-    } else if ((!(xal_t9c_tvs_of(head(args), tvenv, locs, amaps, ctx)).is_none()) &&
+    } else if ((!((xal_t9c_tvs_of(head(args), tvenv, locs, amaps, ctx)).is_none())) &&
         (!(al_truthy(&(xal_t9c_gradual_p(head(args), xenv, xctx)))))) {
         cons(
             None,
@@ -1279,26 +1279,26 @@ fn xal_t9c_ret_tv_kind(raw_ret: Val, tvmap: HashMap<String, Val>) -> Val {
         let h = string_downcase(head(raw_ret).to_string());
         let n = xal_proper_list_len(raw_ret);
         if ((n == 2) && (h == "?")) {
-            if (!(xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none()) {
+            if (!((xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none())) {
                 sym("opt")
             } else {
                 None
             }
         } else if ((n == 2) && (h == "list")) {
-            if (!(xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none()) {
+            if (!((xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none())) {
                 sym("list")
             } else {
                 None
             }
         } else if (((n == 2) || (n == 3)) && ((h == "vec") || (h == "pvec"))) {
-            if (!(xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none()) {
+            if (!((xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none())) {
                 sym("vec")
             } else {
                 None
             }
         } else if ((n == 3) && (h == "pair")) {
-            if ((!(xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none()) ||
-                (!(xal_t9c_ret_tv_kind(nth(2, raw_ret), tvmap)).is_none())) {
+            if ((!((xal_t9c_ret_tv_kind(nth(1, raw_ret), tvmap)).is_none())) ||
+                (!((xal_t9c_ret_tv_kind(nth(2, raw_ret), tvmap)).is_none()))) {
                 sym("bare")
             } else {
                 None
@@ -1380,7 +1380,7 @@ fn xal_t9c_expr_concrete_p(e: Val, tvenv: HashMap<String, Val>, cenv: HashMap<St
                 )
             )
         } else if (al_at(ctx, 4)).contains_key(hn) {
-            (!(al_at(ctx, 4)).get(hn).is_none())
+            (!(((al_at(ctx, 4)).get(hn)).is_none()))
         } else {
             None
         }

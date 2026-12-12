@@ -1251,7 +1251,7 @@ fun xaeTyArgsFlowsP(xs: Any?, ys: Any?, vl: Any?): Boolean {
             return true
         }
         (pairp(xs) && pairp(ys)) -> {
-            return (if (xaeEffArgShapeP(xs.first) != null && xaeEffArgShapeP(ys.first) != null) if (pairp(vl) && vl.first == "co") xaeEffSubSpecP(xs.first, ys.first) else (xaeEffSubSpecP(xs.first, ys.first) && xaeEffSubSpecP(ys.first, xs.first)) else xaeTySameP(xs.first, ys.first) != null &&
+            return ((if (xaeEffArgShapeP(xs.first) != null && xaeEffArgShapeP(ys.first) != null) if (pairp(vl) && vl.first == "co") xaeEffSubSpecP(xs.first, ys.first) else (xaeEffSubSpecP(xs.first, ys.first) && xaeEffSubSpecP(ys.first, xs.first)) else xaeTySameP(xs.first, ys.first)) != null &&
                 xaeTyArgsFlowsP(xs.second, ys.second, if (pairp(vl)) vl.second else null))
         }
         else -> {
@@ -2691,16 +2691,16 @@ fun xaeImplChkComplete(ms: Any?, tbl: Any?, tname: String, ty: String): Any? {
 // record target is rejected first, with the compiler's wording, whichever shape the impl has.
 fun xaeEvalImpl(args: Any?, genv: Any?): Any? {
     when {
-        run {
+        (run {
             xaeT15rChkRecTargets(args, xaeGenvStructs(genv))
             null
-        } != null -> {
+        }) != null -> {
             return null
         }
-        xaeT18bImplNeedsP(args, xaeGenvStructs(genv)) != null -> {
+        (xaeT18bImplNeedsP(args, xaeGenvStructs(genv))) != null -> {
             return xaeT18bEvalImpl(args, genv)
         }
-        xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)) != null -> {
+        (xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) != null -> {
             return xaeT15EvalImpl(args, genv)
         }
         (xaeImplParFormP(args) && !(xaeImplPlainHdrP(args.first, xaeGenvStructs(genv)))) -> {
@@ -3858,7 +3858,7 @@ fun xaeXatChkCons(cns: Any?, ps: Any?, args: Any?, hn: String, smap: Any?): Any?
 // type parameters), or "" when the type is generic, container-shaped, unknown, or not well formed. The prescan and
 // the audits read unvalidated annotations, so a malformed one (dotted, bad arity) is left to the def's own check.
 fun xaeXatDeclTyname(texpr: Any?, tpset: Any?, smap: Any?): String {
-    if (texpr == null || !(xaeTypeExprP(texpr, smap, tpset) != null)) {
+    if (texpr == null || !((xaeTypeExprP(texpr, smap, tpset)) != null)) {
         return ""
     } else {
         val typ = xaeExpandType(texpr, smap, tpset, emptyMap(), emptyMap())

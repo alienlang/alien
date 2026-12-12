@@ -106,7 +106,7 @@ fun xanStAddTeq(st: Any?, t1: Any?, t2: Any?): Any? {
             xanStMode(st)
         )
         val terms = s1[1]
-        if (xanTermIsIntP(t1, terms) != null && xanTermIsIntP(t2, terms) != null) {
+        if ((xanTermIsIntP(t1, terms)) != null && (xanTermIsIntP(t2, terms)) != null) {
             return xanStAddEqInt(s1, xanLinDiff(t1, t2))
         } else {
             return s1
@@ -397,7 +397,7 @@ fun xanEvTermsEqP(st: Any?, `as`: Any?, bs: Any?): Any? {
         (`as` == null || bs == null) -> {
             return null
         }
-        xanEvTermEqP(st, `as`.first, bs.first) != null -> {
+        (xanEvTermEqP(st, `as`.first, bs.first)) != null -> {
             return xanEvTermsEqP(st, `as`.second, bs.second)
         }
         else -> {
@@ -412,7 +412,7 @@ fun xanEvLoggedP(st: Any?, ks: Any?, tids: Any?, evs: Any?): Any? {
         evs == null -> {
             return null
         }
-        (xanEvKindInP(evs.first[0], ks) != null && xanEvTermsEqP(st, evs.first[1], tids) != null) -> {
+        ((xanEvKindInP(evs.first[0], ks)) != null && (xanEvTermsEqP(st, evs.first[1], tids)) != null) -> {
             return true
         }
         else -> {
@@ -464,7 +464,7 @@ fun xanEvIntSeed(evs: Any?, acc: Any?): Any? {
         evs == null -> {
             return acc
         }
-        xanEvKindInP(evs.first[0], listOf("int", "fix", "raw")) != null -> {
+        (xanEvKindInP(evs.first[0], listOf("int", "fix", "raw"))) != null -> {
             return xanEvIntSeed(evs.second, Pair(evs.first[1].first, acc))
         }
         else -> {
@@ -494,27 +494,27 @@ fun xanEvIntOkIds(evs: Any?, acc: Any?): Any? {
 // argument (through a requires equality that never ran, say) is not a read-back, so an unrelated constructor call on a
 // validated x can never stand in for an integer check on an unvalidated element (rev-1 R34 HIGH-2).
 fun xanEvIntOkRbP(st: Any?, tid: Any?, oks: Any?): Any? {
-    return (xanEvIdInP(tid, oks) != null ||
-        run {
+    return ((xanEvIdInP(tid, oks)) != null ||
+        (run {
             val d = st[1][tid]
             (d != null &&
                 d[0] == "app" &&
                 pairp(d[1]) &&
                 d[1].first == "sget" &&
                 pairp(d[2]) &&
-                run {
+                (run {
                     val sd = st[1][d[2].first]
                     (sd != null &&
                         sd[0] == "app" &&
                         pairp(sd[1]) &&
                         sd[1].first == "smake" &&
                         sd[1].second == cadr(d[1]) &&
-                        run {
+                        (run {
                             val aid = nth(cddr(d[1]), sd[2])
-                            (aid != null && xanEvIdInP(aid, oks) != null)
-                        } != null)
-                } != null)
-        } != null)
+                            (aid != null && (xanEvIdInP(aid, oks)) != null)
+                        }) != null)
+                }) != null)
+        }) != null)
 }
 
 // Add every derivation operand that is an exact int-ok read-back to an integer-known id set.
@@ -525,8 +525,8 @@ fun xanEvIntRbSeed(st: Any?, evs: Any?, oks: Any?, acc: Any?): Any? {
         }
         evs.first[0] == "deriv" -> {
             val ids = evs.first[1]
-            val a1 = if (!(xanEvIdInP(nth(1L, ids), acc) != null) && xanEvIntOkRbP(st, nth(1L, ids), oks) != null) Pair(nth(1L, ids), acc) else acc
-            val a2 = if (!(xanEvIdInP(nth(2L, ids), a1) != null) && xanEvIntOkRbP(st, nth(2L, ids), oks) != null) Pair(nth(2L, ids), a1) else a1
+            val a1 = if (!((xanEvIdInP(nth(1L, ids), acc)) != null) && (xanEvIntOkRbP(st, nth(1L, ids), oks)) != null) Pair(nth(1L, ids), acc) else acc
+            val a2 = if (!((xanEvIdInP(nth(2L, ids), a1)) != null) && (xanEvIntOkRbP(st, nth(2L, ids), oks)) != null) Pair(nth(2L, ids), a1) else a1
             return xanEvIntRbSeed(st, evs.second, oks, a2)
         }
         else -> {
@@ -550,15 +550,15 @@ fun xanEvIntStep(k: Any?, evs: Any?): Any? {
             val b = nth(2L, ids)
             val k1 = run {
                 when {
-                    xanEvIdInP(r, k) != null -> {
-                        val ka = if (xanEvIdInP(a, k) != null) k else Pair(a, k)
-                        if (xanEvIdInP(b, ka) != null) {
+                    (xanEvIdInP(r, k)) != null -> {
+                        val ka = if ((xanEvIdInP(a, k)) != null) k else Pair(a, k)
+                        if ((xanEvIdInP(b, ka)) != null) {
                             ka
                         } else {
                             Pair(b, ka)
                         }
                     }
-                    (xanEvIdInP(a, k) != null && xanEvIdInP(b, k) != null) -> {
+                    ((xanEvIdInP(a, k)) != null && (xanEvIdInP(b, k)) != null) -> {
                         Pair(r, k)
                     }
                     else -> {
@@ -587,7 +587,7 @@ fun xanEvAnyEqP(st: Any?, tid: Any?, k: Any?): Any? {
         k == null -> {
             return null
         }
-        xanEvTermEqP(st, tid, k.first) != null -> {
+        (xanEvTermEqP(st, tid, k.first)) != null -> {
             return true
         }
         else -> {
@@ -604,16 +604,16 @@ fun xanEvIntKnownP(st: Any?, tid: Any?): Any? {
     val evs = xanStEvs(st)
     val kc = xanEvIntClose(xanEvIntSeed(evs, null), evs)
     when {
-        xanEvIdInP(tid, kc) != null -> {
+        (xanEvIdInP(tid, kc)) != null -> {
             return true
         }
         else -> {
             val oks = xanEvIntOkIds(evs, null)
             when {
-                (oks != null && xanEvIntOkRbP(st, tid, oks) != null) -> {
+                (oks != null && (xanEvIntOkRbP(st, tid, oks)) != null) -> {
                     return true
                 }
-                (oks != null && xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, evs, oks, kc), evs)) != null) -> {
+                (oks != null && (xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, evs, oks, kc), evs))) != null) -> {
                     return true
                 }
                 else -> {
@@ -627,8 +627,8 @@ fun xanEvIntKnownP(st: Any?, tid: Any?): Any? {
 // Is term tid integer-known from exact read-backs alone (an int-ok read-back, or a derivation closed over such
 // read-backs only), with no logged check and no provable equality involved?
 fun xanEvIntRbKnownP(st: Any?, tid: Any?, oks: Any?): Any? {
-    return (xanEvIntOkRbP(st, tid, oks) != null ||
-        xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, xanStEvs(st), oks, null), xanStEvs(st))) != null)
+    return ((xanEvIntOkRbP(st, tid, oks)) != null ||
+        (xanEvIdInP(tid, xanEvIntClose(xanEvIntRbSeed(st, xanStEvs(st), oks, null), xanStEvs(st)))) != null)
 }
 
 // Can this runtime check never trap? An integer check on an exact read-back of a validated constructor argument (or on a
@@ -646,11 +646,12 @@ fun xanEvVacuousP(st: Any?, kind: Any?, tids: Any?): Any? {
             return xanEvIntRbKnownP(st, tids.first, oks)
         }
         (kind == "num2" || kind == "num2d" || kind == "num2i") -> {
-            return (xanEvIntRbKnownP(st, tids.first, oks) != null && xanEvIntRbKnownP(st, cadr(tids), oks) != null)
+            return ((xanEvIntRbKnownP(st, tids.first, oks)) != null &&
+                (xanEvIntRbKnownP(st, cadr(tids), oks)) != null)
         }
         (kind == "fix" || kind == "raw") -> {
-            return (xanEvIntRbKnownP(st, tids.first, oks) != null &&
-                (if (kind == "fix") xanVcProveRange(st, tids.first, xanFxMin(), xanFxMax(), "vacuous fix61 check") else xanVcProveRange(st, tids.first, xanI64RawMin(), xanI64RawMax(), "vacuous raw64 check")).first != null)
+            return ((xanEvIntRbKnownP(st, tids.first, oks)) != null &&
+                ((if (kind == "fix") xanVcProveRange(st, tids.first, xanFxMin(), xanFxMax(), "vacuous fix61 check") else xanVcProveRange(st, tids.first, xanI64RawMin(), xanI64RawMax(), "vacuous raw64 check")).first) != null)
         }
         else -> {
             return null
@@ -669,18 +670,18 @@ fun xanEvFail(kind: Any?): Any? {
 // or a fix61/raw64 range provable from the path once integrality is known.
 fun xanEvJustify(st: Any?, kind: Any?, tids: Any?): Any? {
     when {
-        xanEvLoggedP(st, if (kind == "raw") listOf("raw", "fix") else listOf(kind), tids, xanStEvs(st)) != null -> {
+        (xanEvLoggedP(st, if (kind == "raw") listOf("raw", "fix") else listOf(kind), tids, xanStEvs(st))) != null -> {
             return Pair(true, st)
         }
-        (kind == "int" && xanEvIntKnownP(st, tids.first) != null) -> {
+        (kind == "int" && (xanEvIntKnownP(st, tids.first)) != null) -> {
             return Pair(true, st)
         }
         ((kind == "num2" || kind == "num2d" || kind == "num2i") &&
-            xanEvIntKnownP(st, tids.first) != null &&
-            xanEvIntKnownP(st, cadr(tids)) != null) -> {
+            (xanEvIntKnownP(st, tids.first)) != null &&
+            (xanEvIntKnownP(st, cadr(tids))) != null) -> {
             return Pair(true, st)
         }
-        ((kind == "fix" || kind == "raw") && xanEvIntKnownP(st, tids.first) != null) -> {
+        ((kind == "fix" || kind == "raw") && (xanEvIntKnownP(st, tids.first)) != null) -> {
             val r = if (kind == "fix") xanVcProveRange(st, tids.first, xanFxMin(), xanFxMax(), "equivalence fix61 check") else xanVcProveRange(st, tids.first, xanI64RawMin(), xanI64RawMax(), "equivalence raw64 check")
             if (r.first != null) {
                 return r
@@ -700,7 +701,7 @@ fun xanStEvent(st: Any?, kind: Any?, tids: Any?): Any? {
     val m = xanStMode(st)
     when {
         m == null -> {
-            if (xanEvVacuousP(st, kind, tids) != null) {
+            if ((xanEvVacuousP(st, kind, tids)) != null) {
                 return Pair(true, st)
             } else {
                 return Pair(true, xanStWithEvs(st, Pair(listOf(kind, tids), xanStEvs(st)), null))
@@ -863,7 +864,7 @@ fun xanVcResolveLocalKind(rawTy: Any?, genv: Any?, allowVal: Any?, ctx: Any?): A
         (exp(if (allowVal != null) xanResolveRetTypeExpr(rawTy, tmap, normAmap, tpSet, epSet, ctx) else xanResolveTypeExpr(rawTy, tmap, normAmap, tpSet, epSet, ctx)))(),
         run {
             when {
-                xanTypeMentionsFutureP(exp, xanGeSmap(genv), xanGeDmap(genv), emptyMap()) != null -> {
+                (xanTypeMentionsFutureP(exp, xanGeSmap(genv), xanGeDmap(genv), emptyMap())) != null -> {
                     Pair(null, "Verification error in " + ctx + ": future / (future T) is impure concurrency and fails closed")
                 }
                 else -> {
@@ -898,10 +899,10 @@ fun xanUnifyOne(fty0: Any?, ak0: Any?, tpSet: Any?, bind: Any?): Any? {
             if (bind.containsKey(fty)) {
                 val prev = bind[fty]
                 when {
-                    xanKindCompatP(ak, prev) != null -> {
+                    (xanKindCompatP(ak, prev)) != null -> {
                         return Pair(true, bind)
                     }
-                    (xanT12RefKP(prev) != null && xanKindCompatP(ak, xanT12RefKBase(prev)) != null) -> {
+                    (xanT12RefKP(prev) != null && (xanKindCompatP(ak, xanT12RefKBase(prev))) != null) -> {
                         return Pair(true, bind)
                     }
                     (prev == "empty-list" && xanListKindP(ak) != null) -> {
@@ -973,7 +974,7 @@ fun xanUnifyOne(fty0: Any?, ak0: Any?, tpSet: Any?, bind: Any?): Any? {
                 }
                 (hs == "fn" &&
                     (n == 3L || n == 4L) &&
-                    xanProperListP(nth(1L, fty)) != null &&
+                    (xanProperListP(nth(1L, fty))) != null &&
                     pairp(ak) &&
                     (ak.first == "fn" || ak.first == "fn-eff")) -> {
                     val akBody = if (ak.first == "fn-eff") cddr(ak) else ak.second
@@ -1566,7 +1567,7 @@ fun xanExintIshP(k: Any?): Any? {
 fun xanArithResultKind(ka: Any?, kb: Any?, isFx: Any?): Any? {
     val ex = (xanExintIshP(ka) != null || xanExintIshP(kb) != null)
     when {
-        xanIntOperandsOkP(ka, kb, isFx) != null -> {
+        (xanIntOperandsOkP(ka, kb, isFx)) != null -> {
             if (ex != null) {
                 return "exint"
             } else {
@@ -1597,7 +1598,7 @@ fun xanVcCondCmpBrs(op: Any?, isFx: Any?, brs: Any?, tacc: Any?, facc: Any?): An
         val ka = nth(0L, b[1])
         val kb = nth(1L, b[1])
         val st0 = b[2]
-        if (!(xanIntOperandsOkP(ka, kb, isFx) != null)) {
+        if (!((xanIntOperandsOkP(ka, kb, isFx)) != null)) {
             return Pair(null, "Numeric comparison '" + op.toString() + "' requires int operands, got " + ka.toString() + " and " + kb.toString())
         } else {
             return xanLetOk(
@@ -1658,7 +1659,7 @@ fun xanKindListDecidableEqP(ks: Any?, smap: Any?, dmap: Any?, seen: Any?): Any? 
         ks == null -> {
             return true
         }
-        xanKindDecidableEqP(ks.first, smap, dmap, seen) != null -> {
+        (xanKindDecidableEqP(ks.first, smap, dmap, seen)) != null -> {
             return xanKindListDecidableEqP(ks.second, smap, dmap, seen)
         }
         else -> {
@@ -1673,7 +1674,7 @@ fun xanDataVariantsDecidableEqP(vs: Any?, tpBind: Any?, smap: Any?, dmap: Any?, 
         return true
     } else {
         val fkr = xanVcFieldKinds(vs.first.second, smap, dmap, tpBind, null)
-        if (fkr.first != null && xanKindListDecidableEqP(fkr.second, smap, dmap, seen) != null) {
+        if (fkr.first != null && (xanKindListDecidableEqP(fkr.second, smap, dmap, seen)) != null) {
             return xanDataVariantsDecidableEqP(vs.second, tpBind, smap, dmap, seen)
         } else {
             return null
@@ -1717,8 +1718,8 @@ fun xanKindDecidableEqP(k: Any?, smap: Any?, dmap: Any?, seen: Any?): Any? {
             return xanKindListDecidableEqP(k.second, smap, dmap, seen)
         }
         (pairp(k) && k.first == "pair") -> {
-            return (xanKindDecidableEqP(cadr(k), smap, dmap, seen) != null &&
-                xanKindDecidableEqP(cddr(k), smap, dmap, seen) != null)
+            return ((xanKindDecidableEqP(cadr(k), smap, dmap, seen)) != null &&
+                (xanKindDecidableEqP(cddr(k), smap, dmap, seen)) != null)
         }
         (pairp(k) && (k.first == "tuple" || k.first == "values")) -> {
             return xanKindListDecidableEqP(k.second, smap, dmap, seen)
@@ -1737,7 +1738,7 @@ fun xanKindDecidableEqP(k: Any?, smap: Any?, dmap: Any?, seen: Any?): Any? {
                     val tpBind = xanBindTparams(srec[0], cddr(k), emptyMap())
                     val fkr = xanVcFieldKinds(srec[1], smap, dmap, tpBind, null)
                     return (fkr.first != null &&
-                        xanKindListDecidableEqP(fkr.second, smap, dmap, (seen + (key to true))) != null)
+                        (xanKindListDecidableEqP(fkr.second, smap, dmap, (seen + (key to true)))) != null)
                 }
             }
         }
@@ -1800,7 +1801,7 @@ fun xanVcCondEqualBrs(brs: Any?, genv: Any?, tacc: Any?, facc: Any?): Any? {
                     Pair(xanStAddTne(st, a, v2), facc)
                 )
             }
-            !(xanKindCompatP(ka, kb) != null || xanKindCompatP(kb, ka) != null) -> {
+            !((xanKindCompatP(ka, kb)) != null || (xanKindCompatP(kb, ka)) != null) -> {
                 return Pair(null, "equal requires matching types, got " + ka.toString() + " and " + kb.toString())
             }
             !((ka == "empty-list" && xanListKindP(kb) != null) ||
@@ -2548,7 +2549,8 @@ fun xanVcEvalLetBinds(binds: Any?, outerEnv: Any?, ests: Any?, seqP: Any?, genv:
             (_ty(
                 run {
                     when {
-                        (ty != null && xanTypeMentionsFutureP(ty, xanGeSmap(genv), xanGeDmap(genv), emptyMap()) != null) -> {
+                        (ty != null &&
+                            (xanTypeMentionsFutureP(ty, xanGeSmap(genv), xanGeDmap(genv), emptyMap())) != null) -> {
                             Pair(null, "Verification error in let binding " + nm.toString() + ": future / (future T) is impure concurrency and fails closed")
                         }
                         (ty != null && want == null) -> {
@@ -2590,7 +2592,7 @@ fun xanVcCheckLetKinds(nm: Any?, want: Any?, brs: Any?): Any? {
         return Pair(true, null)
     } else {
         val got = xanStripUtd(brs.first[1])
-        if (xanKindCompatP(got, want) != null || (pairp(got) && got.first == want)) {
+        if ((xanKindCompatP(got, want)) != null || (pairp(got) && got.first == want)) {
             return xanVcCheckLetKinds(nm, want, brs.second)
         } else {
             return Pair(null, "Type mismatch in let binding " + nm.toString() + ": expected " + want.toString() + ", got " + got.toString())
@@ -3056,7 +3058,7 @@ fun xanAllKindsEqualLoop(k0: Any?, ks: Any?): Any? {
 
 // Return true if a non-empty tuple element-kind list is homogeneous.
 fun xanAllKindsEqualP(ks: Any?): Any? {
-    return (pairp(ks) && xanAllKindsEqualLoop(ks.first, ks.second) != null)
+    return (pairp(ks) && (xanAllKindsEqualLoop(ks.first, ks.second)) != null)
 }
 
 // Length branch (vec len-id 'int st) of a vector/str/list operand, first pinning a tuple operand's fixed length.
@@ -3606,7 +3608,7 @@ fun xanVcEvalSafeStdlib(op: Any?, brs: Any?, acc: Any?): Any? {
                         !(pairp(mk) && mk.first == "map" && pairp(mk.second)) -> {
                             return xanErrCat(op.toString(), " requires parameterized (map K V) container")
                         }
-                        !(xanKindCompatP(kk, cadr(mk)) != null && xanKindCompatP(dk, cddr(mk)) != null) -> {
+                        !((xanKindCompatP(kk, cadr(mk))) != null && (xanKindCompatP(dk, cddr(mk))) != null) -> {
                             return xanErrCat(op.toString(), " key/default type mismatch")
                         }
                         else -> {
@@ -3630,7 +3632,7 @@ fun xanVcEvalSafeStdlib(op: Any?, brs: Any?, acc: Any?): Any? {
                         !(pairp(vk) && vk.first == tag && ik == "int") -> {
                             return Pair(null, op.toString() + " requires parameterized (" + tag.toString() + " T) and i64 index")
                         }
-                        !(xanKindCompatP(dk, vk.second) != null) -> {
+                        !((xanKindCompatP(dk, vk.second)) != null) -> {
                             return xanErrCat(op.toString(), " default type mismatch")
                         }
                         else -> {
@@ -3654,7 +3656,7 @@ fun xanVcEvalSafeStdlib(op: Any?, brs: Any?, acc: Any?): Any? {
                         }
                         (pairp(lk) && lk.first == "list") -> {
                             val ek = lk.second
-                            if (!(xanKindCompatP(dk, ek) != null)) {
+                            if (!((xanKindCompatP(dk, ek)) != null)) {
                                 return Pair(null, "list-head-or default type mismatch")
                             } else {
                                 return xanLetOk(
@@ -3768,7 +3770,7 @@ fun xanPatsAnyWildLikeP(ps: Any?, vmap: Any?): Any? {
         !pairp(ps) -> {
             return null
         }
-        xanPatWildLikeP(ps.first, vmap) != null -> {
+        (xanPatWildLikeP(ps.first, vmap)) != null -> {
             return true
         }
         else -> {
@@ -3791,7 +3793,7 @@ fun xanVcMatchPat(pat: Any?, sv: Any?, sk0: Any?, env: Any?, st: Any?, genv: Any
             isTop != null &&
             pairp(sk) &&
             (sk.first == "data" || sk.first == "struct") &&
-            xanPatWildLikeP(pat, xanGeVmap(genv)) != null) -> {
+            (xanPatWildLikeP(pat, xanGeVmap(genv))) != null) -> {
             return Pair(null, "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + sk.toString())
         }
         (u != null && (pat == true || pat == null)) -> {
@@ -3933,7 +3935,7 @@ fun xanVcMatchAdtCtor(hd: Any?, pats: Any?, sv: Any?, sk: Any?, env: Any?, st: A
         } else {
             val fks = fksR.second
             val bc = xanVcFindBoundCtor(sv, st)
-            val effTrust = (trustInv != null && !(xanT12EvUtdArgP(sv, st) != null))
+            val effTrust = (trustInv != null && !((xanT12EvUtdArgP(sv, st)) != null))
             if (bc != null) {
                 if (bc.first == hd) {
                     return xanLetOk(
@@ -4043,9 +4045,9 @@ fun xanVcMatchSubpatOne(pat: Any?, fid: Any?, fk: Any?, ests: Any?, genv: Any?, 
         val es = ests.first
         val env1 = es.first
         val st1 = es.second
-        val childTrust = (trustInv != null && !(xanT12EvUtdArgP(fid, st1) != null))
+        val childTrust = (trustInv != null && !((xanT12EvUtdArgP(fid, st1)) != null))
         val st1_2 = if (childTrust != null) xanStAddEvFact(st1, "inv-ok", listOf(fid)) else st1
-        val needExp = (pairp(fk) && fk.first == "data" && !(xanPatIrrefutableP(pat, xanGeVmap(genv)) != null))
+        val needExp = (pairp(fk) && fk.first == "data" && !((xanPatIrrefutableP(pat, xanGeVmap(genv))) != null))
         return xanLetOk(
             (er(if (needExp != null) xanVcExpandAdtSts(fid, fk, listOf(st1_2), genv, null) else Pair(true, listOf(st1_2))))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, null, childTrust, null, null))),
             xanVcMatchSubpatOne(
@@ -4169,7 +4171,7 @@ fun xanPatsAnyCtorRefutP(ps: Any?, vmap: Any?, smap: Any?): Any? {
         !pairp(ps) -> {
             return null
         }
-        xanPatIsCtorRefutP(ps.first, vmap, smap) != null -> {
+        (xanPatIsCtorRefutP(ps.first, vmap, smap)) != null -> {
             return true
         }
         else -> {
@@ -4195,13 +4197,13 @@ fun xanPrescanCtorArg(k: Any?, a: Any?, vmap: Any?, smap: Any?, marks: Any?): An
         (pairp(a) && a.first == "or") -> {
             return xanPrescanArgOr(k, a.second, vmap, smap, marks)
         }
-        (marks.containsKey(k) && xanPatWildLikeP(a, vmap) != null) -> {
+        (marks.containsKey(k) && (xanPatWildLikeP(a, vmap)) != null) -> {
             return Pair(null, "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly")
         }
         else -> {
             return xanLetOk(
                 (m1(xanPrescanNestedPat(a, vmap, smap, marks)))(),
-                Pair(true, if (xanPatIsCtorRefutP(a, vmap, smap) != null) (m1 + (k to true)) else m1)
+                Pair(true, if ((xanPatIsCtorRefutP(a, vmap, smap)) != null) (m1 + (k to true)) else m1)
             )
         }
     }
@@ -4238,10 +4240,10 @@ fun xanPrescanTopPat(pat: Any?, sk: Any?, utdAdtP: Any?, vmap: Any?, smap: Any?,
         (pairp(pat) && pat.first == "or") -> {
             return xanPrescanTopOr(pat.second, sk, utdAdtP, vmap, smap, marks)
         }
-        (utdAdtP != null && xanPatWildLikeP(pat, vmap) != null) -> {
+        (utdAdtP != null && (xanPatWildLikeP(pat, vmap)) != null) -> {
             return Pair(null, "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + sk.toString())
         }
-        (marks.size > 0L && xanPatWildLikeP(pat, vmap) != null) -> {
+        (marks.size > 0L && (xanPatWildLikeP(pat, vmap)) != null) -> {
             return Pair(null, "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly")
         }
         else -> {
@@ -4291,7 +4293,7 @@ fun xanVcEvalMatchClauses(cls: Any?, sv: Any?, sk: Any?, env: Any?, sts: Any?, c
             ests(
                 run {
                     if (isAdt != null &&
-                        !(xanEvCtorTermP(sv, sts.first) != null && xanEvPatsFlatP(cls, xanGeVmap(genv)) != null)) {
+                        !((xanEvCtorTermP(sv, sts.first)) != null && (xanEvPatsFlatP(cls, xanGeVmap(genv))) != null)) {
                         xanStEventList(sts, xanEvMatchKind(cls, xanGeVmap(genv), sts.first), listOf(sv), null)
                     } else {
                         Pair(true, sts)
@@ -4377,7 +4379,7 @@ fun xanEvPatsFlatP(cls: Any?, vmap: Any?): Any? {
 // Trap-event kind of an ADT match: the clause pattern shapes; a `:when` guard decides which later arm runs its checks,
 // so a guarded match gets a site-unique kind that no other evaluation can justify (fail closed).
 fun xanEvMatchKind(cls: Any?, vmap: Any?, st: Any?): Any? {
-    if (xanListAnyP({ cl -> xanSplitMatchClause(cl)[2] }, cls) != null) {
+    if ((xanListAnyP({ cl -> xanSplitMatchClause(cl)[2] }, cls)) != null) {
         return Pair("match-guarded", st[0])
     } else {
         return Pair("match", formatSexp(xanListMap({ cl -> xanEvPatShape(xanSplitMatchClause(cl)[1], vmap) }, cls)))

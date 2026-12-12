@@ -115,9 +115,9 @@ func xalT21Insert(_ v: String, _ c: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
         return (true, reverse(((v, c), acc)))
     } else {
         let e = ts.0
-        if xalT18StrLtP(v, e.0) != nil {
+        if (xalT18StrLtP(v, e.0)) != nil {
             return (true, append(reverse(((v, c), acc)), ts))
-        } else if xalT18StrLtP(e.0, v) != nil {
+        } else if (xalT18StrLtP(e.0, v)) != nil {
             return xalT21Insert(v, c, ts.1, (e, acc))
         } else {
             let n = c + e.1
@@ -438,7 +438,10 @@ func xalT21TypesNeedP(_ stk: Any?, _ n: Int64) -> Bool {
             return xalT21TypesNeedP(xalXifRecPushTypes(x.1, rem), n + 1)
         } else if (hs == "fn" && pairp(x.1) && pairp(x.1.1)) {
             let rem1 = (nth(2, x), rem)
-            return xalT21TypesNeedP((xalXifProperListP(nth(1, x)) != nil ? append(nth(1, x), rem1) : rem1), n + 1)
+            return xalT21TypesNeedP(
+                ((xalXifProperListP(nth(1, x))) != nil ? append(nth(1, x), rem1) : rem1),
+                n + 1
+            )
         } else if (hs == "dyn" && pairp(x.1) && pairp(nth(1, x))) {
             return xalT21TypesNeedP(xalT18DynPushTypes(x, rem), n + 1)
         } else {
@@ -661,7 +664,10 @@ func xalT21TypesValidP(_ stk: Any?, _ n: Int64) -> Bool {
             return (xalT21RecFieldsOkP(x.1) && xalT21TypesValidP(xalXifRecPushTypes(x.1, rem), n + 1))
         } else if (hs == "fn" && pairp(x.1) && pairp(x.1.1)) {
             let rem1 = (nth(2, x), rem)
-            return xalT21TypesValidP((xalXifProperListP(nth(1, x)) != nil ? append(nth(1, x), rem1) : rem1), n + 1)
+            return xalT21TypesValidP(
+                ((xalXifProperListP(nth(1, x))) != nil ? append(nth(1, x), rem1) : rem1),
+                n + 1
+            )
         } else if (hs == "dyn" && pairp(x.1) && pairp(nth(1, x))) {
             return xalT21TypesValidP(xalT18DynPushTypes(x, rem), n + 1)
         } else {
@@ -689,7 +695,7 @@ func xalT21MetasVlinOkP(_ ms: XalStrlist) -> Bool {
 /// Interface-level Wave-T21 gate: validates Pillar C metadata grammar and enforces `(__xa_xif_feat "t21")` when needed.
 func xalT21IfaceOkP(_ metas: XalStrlist, _ sigs: XalVeclist) -> Bool {
     return (xalT21MetasVlinOkP(metas) &&
-        (xalT15MemberP(xalT21MarkerStr(), metas) != nil ? true : !(xalT21MetasNeedMarkerP(metas) || xalT21SigsNeedMarkerP(sigs))))
+        ((xalT15MemberP(xalT21MarkerStr(), metas)) != nil ? true : !(xalT21MetasNeedMarkerP(metas) || xalT21SigsNeedMarkerP(sigs))))
 }
 
 /// Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
@@ -712,8 +718,8 @@ func xalT21StGrammar() -> String? {
         "(def (f n) ((v (vec i64 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 n))))))))))) -> i64 nil)",
         "(def (f n) ((r (record (:v (vec i64 (+ 1 n)))))) -> i64 nil)"
     ]
-    if !(xalXifValidMetaP("(__xa_xif_feat \"t21\")") != nil &&
-        !(xalXifValidMetaP("(__xa_xif_feat \"t99\")") != nil) &&
+    if !((xalXifValidMetaP("(__xa_xif_feat \"t21\")")) != nil &&
+        !((xalXifValidMetaP("(__xa_xif_feat \"t99\")")) != nil) &&
         (xalXifMetaDupKey("(__xa_xif_feat \"t21\")")) == nil) {
         return "Self-test failed: Wave-T21 feature marker validation or dup key"
     } else if !(xalT21StAllStubsP(okStubs, true)) {
@@ -721,7 +727,7 @@ func xalT21StGrammar() -> String? {
     } else if !(xalT21StAllStubsP(badStubs, nil)) {
         return "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub"
     } else if !((xalErrOf(xalXifParse(xalT21StNtXif("(+ 2 3)")))) == nil &&
-        xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))"))) != nil) {
+        (xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))")))) != nil) {
         return "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation"
     } else {
         return nil

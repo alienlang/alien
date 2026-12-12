@@ -2649,7 +2649,7 @@ fun xaAirVDedupIntsLoop(xs: XaAirIntList, seen: Any?, acc: XaAirIntList): XaAirI
         return reverse(acc)
     } else {
         val x = xs.first
-        if (!(xaSbHasP(x, seen) != null)) {
+        if (!((xaSbHasP(x, seen)) != null)) {
             return xaAirVDedupIntsLoop(xs.second, xaSbPut(x, true, seen), Pair(x, acc))
         } else {
             return xaAirVDedupIntsLoop(xs.second, seen, acc)
@@ -2669,14 +2669,15 @@ fun xaAirVHasTagP(items: List<Any?>, key: String): Boolean {
     } else {
         val it = items.first
         when {
-            run {
+            (run {
                 if (pairp(it)) {
                     (it.first.toString() == key ||
-                        ((stringEqAt(key, 0L, "(") != null || stringEqAt(key, 0L, "'") != null) && it.toString() == key))
+                        (((stringEqAt(key, 0L, "(")) != null || (stringEqAt(key, 0L, "'")) != null) &&
+                            it.toString() == key))
                 } else {
                     it.toString() == key
                 }
-            } != null -> {
+            }) != null -> {
                 return true
             }
             else -> {
@@ -2794,7 +2795,7 @@ fun xaAirVSetInterLoop(keys: Any?, m1: Any?, m2: Any?, acc: Any?): Any? {
     } else {
         val k = keys.first
         val h1 = xaSbGet(k, m1)
-        if (h1 != null && xaSbHasP(k, m2) != null) {
+        if (h1 != null && (xaSbHasP(k, m2)) != null) {
             return xaAirVSetInterLoop(keys.second, m1, m2, xaSbPut(k, h1.second, acc))
         } else {
             return xaAirVSetInterLoop(keys.second, m1, m2, acc)
@@ -2813,7 +2814,7 @@ fun xaAirVSetInter(m1: Any?, m2: Any?, orderedKeys: Any?): Any? {
             return emptyMap()
         }
         m1.size <= m2.size -> {
-            if (xaAirVSetKeysSubP(m1, m2) != null) {
+            if ((xaAirVSetKeysSubP(m1, m2)) != null) {
                 return m1
             } else {
                 return xaAirVSetInterLoop(mapKeys(m1), m1, m2, emptyMap())
@@ -2845,12 +2846,12 @@ fun xaAirVSetEqP(m1: Any?, m2: Any?, orderedKeys: Any?): Any? {
 // True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 // `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
 fun xaAirVSetGrewP(old: Any?, new: Any?): Any? {
-    return !(if (old == null) 0L else old.size) == (if (new == null) 0L else new.size)
+    return !((if (old == null) 0L else old.size) == (if (new == null) 0L else new.size))
 }
 
 // Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 fun xaAirVWlPush(b: Any?, wl: Any?, inWl: Any?): Any? {
-    if (!(xaSbHasP(b, inWl) != null)) {
+    if (!((xaSbHasP(b, inWl)) != null)) {
         return Pair(Pair(b, wl), xaSbPut(b, true, inWl))
     } else {
         return Pair(wl, inWl)
@@ -2873,7 +2874,7 @@ fun xaAirVWlInitLoop(bs: Any?, wl: Any?, inWl: Any?): Any? {
         return Pair(reverse(wl), inWl)
     } else {
         val b = bs.first
-        if (!(xaSbHasP(b, inWl) != null)) {
+        if (!((xaSbHasP(b, inWl)) != null)) {
             return xaAirVWlInitLoop(bs.second, Pair(b, wl), xaSbPut(b, true, inWl))
         } else {
             return xaAirVWlInitLoop(bs.second, wl, inWl)
@@ -2887,7 +2888,7 @@ fun xaAirVCollectAllVarsDsts(dsts: Any?, seen: Any?, acc: Any?): Any? {
         return Pair(seen, acc)
     } else {
         val nm = xaAirVDstName(dsts.first)
-        if (!(xaSbHasP(nm, seen) != null)) {
+        if (!((xaSbHasP(nm, seen)) != null)) {
             return xaAirVCollectAllVarsDsts(dsts.second, xaSbPut(nm, true, seen), Pair(nm, acc))
         } else {
             return xaAirVCollectAllVarsDsts(dsts.second, seen, acc)
@@ -2901,7 +2902,7 @@ fun xaAirVCollectAllVarsParams(params: Any?, seen: Any?, acc: Any?): Any? {
         return Pair(seen, acc)
     } else {
         val nm = xaAirVParamName(params.first)
-        if (!(xaSbHasP(nm, seen) != null)) {
+        if (!((xaSbHasP(nm, seen)) != null)) {
             return xaAirVCollectAllVarsParams(params.second, xaSbPut(nm, true, seen), Pair(nm, acc))
         } else {
             return xaAirVCollectAllVarsParams(params.second, seen, acc)
@@ -3117,10 +3118,10 @@ fun xaAirVCheckInstTypingW13(inst: Any?, valtbl: Any?, fnName: Any?, blkName: An
                     xaAirVVecShapeP(t1, "f32", 4L))
             }
             opstr == "l.f16.widen" -> {
-                (nargs == 1L && xaAirVTypeIsP(d0ty, "f32") != null && xaAirVTypeIsP(t0, "i64") != null)
+                (nargs == 1L && (xaAirVTypeIsP(d0ty, "f32")) != null && (xaAirVTypeIsP(t0, "i64")) != null)
             }
             else -> {
-                (nargs == 1L && xaAirVTypeIsP(d0ty, "i64") != null && xaAirVTypeIsP(t0, "f32") != null)
+                (nargs == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null && (xaAirVTypeIsP(t0, "f32")) != null)
             }
         }
     }
@@ -3436,7 +3437,7 @@ fun xaAirVEffDep(opstr: Any?, args: Any?, fnMap: Any?): Any? {
 // backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
 // map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
 fun xaAirVCloBuiltinNameP(name: Any?): Any? {
-    return (stringEqAt(name, 0L, "__xa_b_") != null || stringEqAt(name, 0L, "__acr_b_") != null)
+    return ((stringEqAt(name, 0L, "__xa_b_")) != null || (stringEqAt(name, 0L, "__acr_b_")) != null)
 }
 
 // Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
@@ -3761,12 +3762,12 @@ fun xaAirVConsumingOpP(opstr: Any?, flags: Any?, attrs: Any?): Any? {
         opstr == "h.map.put.reuse" ||
         opstr == "h.rev.reuse" ||
         (attrs != null &&
-            run {
+            (run {
                 val rattr = xaAirVGetAttr(attrs, "reuse")
                 ((rattr != null && rattr.second != null) ||
                     xaAirVInListP("reuse", attrs) ||
                     xaAirVInListP("reuse", attrs))
-            } != null))
+            }) != null))
 }
 
 // Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
@@ -3801,7 +3802,7 @@ fun xaAirVRefineInfo(vname: Any?, valtbl: Any?, blocks: Any?): Any? {
 
 // Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
 fun xaAirVChainGetFactLoop(vname: Any?, key: Any?, valtbl: Any?, blocks: Any?, visited: Any?, steps: Any?): Any? {
-    if (vname == null || steps >= 64L || xaSbHasP(vname, visited) != null) {
+    if (vname == null || steps >= 64L || (xaSbHasP(vname, visited)) != null) {
         return null
     } else {
         val vf = xaAirVValFacts(vname, valtbl)
@@ -3827,7 +3828,7 @@ fun xaAirVChainGetFactLoop(vname: Any?, key: Any?, valtbl: Any?, blocks: Any?, v
 
 // Walks an SSA value's h.refine chain to test whether a named refinement fact holds on it or an ancestor.
 fun xaAirVChainHasFactLoop(vname: Any?, key: Any?, valtbl: Any?, blocks: Any?, visited: Any?, steps: Any?): Any? {
-    if (vname == null || steps >= 64L || xaSbHasP(vname, visited) != null) {
+    if (vname == null || steps >= 64L || (xaSbHasP(vname, visited)) != null) {
         return null
     } else {
         val vf = xaAirVValFacts(vname, valtbl)
@@ -3851,7 +3852,7 @@ fun xaAirVChainHasFactLoop(vname: Any?, key: Any?, valtbl: Any?, blocks: Any?, v
 
 // Follows h.refine parents to test whether an SSA value originates from h.const or static imm-data.
 fun xaAirVValConstOriginLoop(vname: Any?, valtbl: Any?, blocks: Any?, visited: Any?, steps: Any?): Any? {
-    if (vname == null || steps >= 64L || xaSbHasP(vname, visited) != null) {
+    if (vname == null || steps >= 64L || (xaSbHasP(vname, visited)) != null) {
         return null
     } else {
         val ve = xaAirVValEntry(vname, valtbl)
@@ -3881,13 +3882,13 @@ fun xaAirVValConstOriginLoop(vname: Any?, valtbl: Any?, blocks: Any?, visited: A
 
 // Checks whether an SSA value is guaranteed immutable via an immutable fact or constant/static-data origin.
 fun xaAirVValImmutableP(vname: Any?, valtbl: Any?, blocks: Any?): Any? {
-    return (xaAirVChainHasFactLoop(vname, "immutable", valtbl, blocks, emptyMap(), 0L) != null ||
-        xaAirVValConstOriginLoop(vname, valtbl, blocks, emptyMap(), 0L) != null)
+    return ((xaAirVChainHasFactLoop(vname, "immutable", valtbl, blocks, emptyMap(), 0L)) != null ||
+        (xaAirVValConstOriginLoop(vname, valtbl, blocks, emptyMap(), 0L)) != null)
 }
 
 // Walks h.refine links back to the underlying root SSA value for aliasing and ownership tracking.
 fun xaAirVRefineRoot(vname: Any?, valtbl: Any?, blocks: Any?, visited: Any?, steps: Any?): Any? {
-    if (vname == null || steps >= 64L || xaSbHasP(vname, visited) != null) {
+    if (vname == null || steps >= 64L || (xaSbHasP(vname, visited)) != null) {
         return vname
     } else {
         val ri = xaAirVRefineInfo(vname, valtbl, blocks)
@@ -4249,7 +4250,7 @@ private fun xaAirVDfsRpoCursor(b: Any?, remS: Any?, parents: Any?, visited: Any?
     } else {
         val s = remS.first
         val rest = remS.second
-        if (xaSbHasP(s, visited) != null) {
+        if ((xaSbHasP(s, visited)) != null) {
             return xaAirVDfsRpoCursor(b, rest, parents, visited, post, succsM)
         } else {
             return xaAirVDfsRpoCursor(
@@ -4301,7 +4302,7 @@ fun xaAirVChkFirstPred(preds: Any?, idom: Any?): Any? {
         preds == null -> {
             return null
         }
-        !(xaSbHasP(preds.first, idom) != null) -> {
+        !((xaSbHasP(preds.first, idom)) != null) -> {
             return xaAirVChkFirstPred(preds.second, idom)
         }
         else -> {
@@ -4316,7 +4317,7 @@ fun xaAirVChkMergePreds(preds: Any?, curIdom: Any?, idom: Any?, rpoNum: Any?): A
         return curIdom
     } else {
         val p = preds.first
-        if (!(xaSbHasP(p, idom) != null)) {
+        if (!((xaSbHasP(p, idom)) != null)) {
             return xaAirVChkMergePreds(preds.second, curIdom, idom, rpoNum)
         } else {
             return xaAirVChkMergePreds(preds.second, xaAirVChkIntersect(p, curIdom, idom, rpoNum), idom, rpoNum)
@@ -4479,7 +4480,7 @@ fun xaAirVCheckDomBlks(blocks: Any?, b: Any?, nb: Any?, rpoNum: Any?, valtbl: An
         val reachableP = xaSbHasP(b, rpoNum)
         val isH = xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")
         val e0 = run {
-            if (isH != null && (reachableP == null || !(xaSbHasP(b, htargetsM) != null))) {
+            if (isH != null && (reachableP == null || !((xaSbHasP(b, htargetsM)) != null))) {
                 xaAirVPushErr(
                     errs,
                     fnName,
@@ -4540,11 +4541,11 @@ fun xaAirVCheckUniqueEdgeParams(argOps: Any?, bparams: Any?, idx: Any?, valtbl: 
                 )
             }
             (xaAirVOpTag(aop) == "var" &&
-                run {
+                (run {
                     val anm = xaAirVOpArg1(aop)
                     (xaAirVHasFactP(xaAirVValFacts(anm, valtbl), "unique") &&
                         (xaAirVValConstOriginLoop(anm, valtbl, blocks, emptyMap(), 0L)) == null)
-                } != null) -> {
+                }) != null) -> {
                 val anm = xaAirVOpArg1(aop)
                 val aroot = xaAirVRefineRoot(anm, valtbl, blocks, emptyMap(), 0L)
                 val uc = run {
@@ -4672,13 +4673,13 @@ fun xaAirLIdentFind(ents: Any?, src: Any?, lim: Any?): Any? {
 fun xaAirLIdentBkey(kind: Any?, payload: Any?): Any? {
     when {
         kind == "vec" -> {
-            if (xaAirLSmallSexpP(payload, null, 128L) != null) {
+            if ((xaAirLSmallSexpP(payload, null, 128L)) != null) {
                 return "QV:" + xaStdFormatSexp(payload)
             } else {
                 return "QVL:" + payload.size.toString()
             }
         }
-        xaAirLSmallSexpP(payload, null, 128L) != null -> {
+        (xaAirLSmallSexpP(payload, null, 128L)) != null -> {
             return "QP:" + xaStdFormatSexp(payload)
         }
         symbolp(payload.first) -> {
@@ -4817,91 +4818,91 @@ private fun xaAirAsciiEqCiLoop(a: Any?, b: Any?, i: Any?, n: Any?): Any? {
 
 // True when string `a` equals ASCII uppercase string `b` case-insensitively.
 private fun xaAirAsciiEqCi(a: Any?, b: Any?): Any? {
-    return (stringp(a) && a.size == b.size && xaAirAsciiEqCiLoop(a, b, 0L, b.size) != null)
+    return (stringp(a) && a.size == b.size && (xaAirAsciiEqCiLoop(a, b, 0L, b.size)) != null)
 }
 
 // Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
 fun xaAirA64SysregInfo(name: Any?): Any? {
     when {
-        xaAirAsciiEqCi(name, "CNTVCT_EL0") != null -> {
+        (xaAirAsciiEqCi(name, "CNTVCT_EL0")) != null -> {
             return listOf(24322L, "ro")
         }
-        xaAirAsciiEqCi(name, "CNTFRQ_EL0") != null -> {
+        (xaAirAsciiEqCi(name, "CNTFRQ_EL0")) != null -> {
             return listOf(24320L, "ro")
         }
-        xaAirAsciiEqCi(name, "CNTV_CTL_EL0") != null -> {
+        (xaAirAsciiEqCi(name, "CNTV_CTL_EL0")) != null -> {
             return listOf(24345L, "rw")
         }
-        xaAirAsciiEqCi(name, "CNTV_CVAL_EL0") != null -> {
+        (xaAirAsciiEqCi(name, "CNTV_CVAL_EL0")) != null -> {
             return listOf(24346L, "rw")
         }
-        xaAirAsciiEqCi(name, "CNTV_TVAL_EL0") != null -> {
+        (xaAirAsciiEqCi(name, "CNTV_TVAL_EL0")) != null -> {
             return listOf(24344L, "rw")
         }
-        xaAirAsciiEqCi(name, "MPIDR_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "MPIDR_EL1")) != null -> {
             return listOf(16389L, "ro")
         }
-        xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1")) != null -> {
             return listOf(16432L, "ro")
         }
-        xaAirAsciiEqCi(name, "RNDR") != null -> {
+        (xaAirAsciiEqCi(name, "RNDR")) != null -> {
             return listOf(22816L, "ro")
         }
-        xaAirAsciiEqCi(name, "RNDRRS") != null -> {
+        (xaAirAsciiEqCi(name, "RNDRRS")) != null -> {
             return listOf(22817L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_PMR_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_PMR_EL1")) != null -> {
             return listOf(16944L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_IAR0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_IAR0_EL1")) != null -> {
             return listOf(17984L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_EOIR0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_EOIR0_EL1")) != null -> {
             return listOf(17985L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1")) != null -> {
             return listOf(17986L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_BPR0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_BPR0_EL1")) != null -> {
             return listOf(17987L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_DIR_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_DIR_EL1")) != null -> {
             return listOf(18009L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_RPR_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_RPR_EL1")) != null -> {
             return listOf(18011L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_SGI1R_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_SGI1R_EL1")) != null -> {
             return listOf(18013L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1")) != null -> {
             return listOf(18014L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_SGI0R_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_SGI0R_EL1")) != null -> {
             return listOf(18015L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_IAR1_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_IAR1_EL1")) != null -> {
             return listOf(18016L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_EOIR1_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_EOIR1_EL1")) != null -> {
             return listOf(18017L, "wo")
         }
-        xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1")) != null -> {
             return listOf(18018L, "ro")
         }
-        xaAirAsciiEqCi(name, "ICC_BPR1_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_BPR1_EL1")) != null -> {
             return listOf(18019L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_CTLR_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_CTLR_EL1")) != null -> {
             return listOf(18020L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_SRE_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_SRE_EL1")) != null -> {
             return listOf(18021L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1")) != null -> {
             return listOf(18022L, "rw")
         }
-        xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1") != null -> {
+        (xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1")) != null -> {
             return listOf(18023L, "rw")
         }
         else -> {
@@ -4916,7 +4917,7 @@ private fun xaAirVCheckIsaArgs(args: Any?, valtbl: Any?, fnName: Any?, blkName: 
         return errs
     } else {
         val ty = xaAirVOpType(args.first, valtbl)
-        val e1 = if (ty != null && xaAirVTypeIsP(ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64")
+        val e1 = if (ty != null && (xaAirVTypeIsP(ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64")
         return xaAirVCheckIsaArgs(args.second, valtbl, fnName, blkName, src, e1)
     }
 }
@@ -4927,7 +4928,7 @@ private fun xaAirVCheckIsaDsts(dsts: Any?, fnName: Any?, blkName: Any?, src: Any
         return errs
     } else {
         val ty = xaAirVDstType(dsts.first)
-        val e1 = if (xaAirVTypeIsP(ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64")
+        val e1 = if ((xaAirVTypeIsP(ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64")
         return xaAirVCheckIsaDsts(dsts.second, fnName, blkName, src, e1)
     }
 }
@@ -5094,8 +5095,8 @@ private fun xaAirVP1ColAll(fparams: Any?, blocks: Any?, b: Long, nb: Long, bpara
         pairp(fparams) -> {
             val p = fparams.first
             val nm = xaAirVParamName(p)
-            val isP = (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != null ||
-                xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != null)
+            val isP = ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != null ||
+                (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != null)
             if (isP != null && !pmap.containsKey(nm)) {
                 return xaAirVP1ColAll(
                     fparams.second,
@@ -5136,8 +5137,8 @@ private fun xaAirVP1ColAll(fparams: Any?, blocks: Any?, b: Long, nb: Long, bpara
             val p = bparams.first
             val nm = xaAirVParamName(p)
             val isP = (b0P &&
-                (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != null ||
-                    xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != null))
+                ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != null ||
+                    (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != null))
             if (!pmap.containsKey(nm)) {
                 return xaAirVP1ColAll(
                     null,
@@ -5266,8 +5267,8 @@ private fun xaAirVP1BsSeed(params: Any?, valtbl: Any?, pmap: Any?, bs: Any?, nw:
     } else {
         val p = params.first
         val nm = xaAirVParamName(p)
-        val isP = (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != null ||
-            xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != null)
+        val isP = ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != null ||
+            (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != null)
         val bit = if (isP != null) pmap[nm] else null
         return xaAirVP1BsSeed(
             params.second,
@@ -5305,7 +5306,7 @@ private fun xaAirVP1BsAddPtrs(dsts: Any?, bs: Any?, pmap: Any?, nw: Long): Any? 
         return bs
     } else {
         val d = dsts.first
-        val bit = if (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != null) pmap[xaAirVDstName(d)] else null
+        val bit = if ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != null) pmap[xaAirVDstName(d)] else null
         return xaAirVP1BsAddPtrs(dsts.second, if (bit == null) bs else xaAirVBsSet(bs, bit, nw), pmap, nw)
     }
 }
@@ -5317,10 +5318,10 @@ private fun xaAirVP1BsArgsAnyP(args: Any?, bs: Any?, pmap: Any?, nw: Long): Any?
             return null
         }
         (xaAirVOpTag(args.first) == "var" &&
-            run {
+            (run {
                 val bit = pmap[xaAirVOpArg1(args.first)]
                 (bit != null && xaAirVBsHasP(bs, bit, nw))
-            } != null) -> {
+            }) != null) -> {
             return true
         }
         else -> {
@@ -5332,14 +5333,14 @@ private fun xaAirVP1BsArgsAnyP(args: Any?, bs: Any?, pmap: Any?, nw: Long): Any?
 // True when a store or atomic writes a live SSA `ptr` (set in `defd`) into memory.
 private fun xaAirVP1BsStoresPtrP(opstr: Any?, args: Any?, defd: Any?, pmap: Any?, nw: Long): Any? {
     return (xaAirVPtrMemStoreOpP(opstr) != null &&
-        run {
+        (run {
             val v = xaAirVLastArg(args)
             (xaAirVOpTag(v) == "var" &&
-                run {
+                (run {
                     val bit = pmap[xaAirVOpArg1(v)]
                     (bit != null && xaAirVBsHasP(defd, bit, nw))
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Emits Rule P1 errors for any variable in `vars` set in `poisoned`.
@@ -5457,19 +5458,19 @@ private fun xaAirVP1BsStep(insts: Any?, i: Long, n: Long, rstk: Any?, defd: Any?
         val calleeKnown = (spP != null &&
             isCall != null &&
             (opstr == "call" || opstr == "call.u") &&
-            run {
+            (run {
                 val cn = xaAirVCalleeName(args)
-                (cn != null && xaSbHasP(cn, fnMap) != null)
-            } != null)
+                (cn != null && (xaSbHasP(cn, fnMap)) != null)
+            }) != null)
         val e2 = if (emitP != null && spP != null && isCall != null && calleeKnown == null && !(dEmpty != null)) xaAirVP1BsChkCall(ivars, defd, pmap, nw, opstr, ctx[8], blkName, xaAirInstSrc(inst), e1) else e1
         val p1 = if (spP != null && !(dEmpty != null)) xaAirVBsOr(poisoned, defd, nw) else poisoned
         val p2 = if (dsts == null || xaAirVBsEmptyP(p1, nw)) p1 else xaAirVP1BsDelDsts(dsts, p1, pmap, nw)
         val d0 = if (dsts == null) if (spP != null) zbs else defd else xaAirVP1BsAddPtrs(dsts, if (spP != null) zbs else defd, pmap, nw)
-        val d1 = if (!(dEmpty != null) && xaAirVP1BsStoresPtrP(opstr, args, defd, pmap, nw) != null) xaAirVBsSet(d0, 0L, nw) else d0
+        val d1 = if (!(dEmpty != null) && (xaAirVP1BsStoresPtrP(opstr, args, defd, pmap, nw)) != null) xaAirVBsSet(d0, 0L, nw) else d0
         val p3 = run {
             if (dsts != null &&
                 !(pEmpty != null) &&
-                (xaAirVP1BsArgsAnyP(args, poisoned, pmap, nw) != null ||
+                ((xaAirVP1BsArgsAnyP(args, poisoned, pmap, nw)) != null ||
                     (xaAirVPtrMemLoadOpP(opstr) != null && xaAirVBsHasP(poisoned, 0L, nw)))) {
                 xaAirVP1BsAddPtrs(dsts, p2, pmap, nw)
             } else {
@@ -5649,7 +5650,7 @@ private fun xaAirVP1BsEmit(blocks: Any?, b: Long, nb: Long, rpoNum: Any?, din: A
         val rh = xaSbGet(b, ctx[7])
         val rstk = if (rh == null) null else rh.second
         val zbs = ctx[2]
-        val ok = (xaSbHasP(b, rpoNum) != null && !(seen[b.toInt()] == 0L))
+        val ok = ((xaSbHasP(b, rpoNum)) != null && !(seen[b.toInt()] == 0L))
         val sres = xaAirVP1BsStep(
             insts,
             0L,
@@ -5681,11 +5682,19 @@ private fun xaAirVP1BsEmit(blocks: Any?, b: Long, nb: Long, rpoNum: Any?, din: A
             val tcOp = if (stringp(to_2)) to_2 else to_2.toString()
             val tcKnown = (!(dEmpty != null) &&
                 (tcOp == "tailcall" || tcOp == "tailcall.u") &&
-                run {
+                (run {
                     val cn = xaAirVCalleeName(xaAirTermArgs(term))
-                    (cn != null && xaSbHasP(cn, fnMap) != null)
-                } != null)
-            val e3 = if (!(dEmpty != null) && tcKnown == null && xaAirVTailcallSafepointP(term, fnMap, ctx[6]) != null) xaAirVP1BsChkCall(tvars, dout, pmap, nw, tcOp, ctx[8], bname, xaAirTermSrc(term), e2) else e2
+                    (cn != null && (xaSbHasP(cn, fnMap)) != null)
+                }) != null)
+            val e3 = run {
+                if (!(dEmpty != null) &&
+                    tcKnown == null &&
+                    (xaAirVTailcallSafepointP(term, fnMap, ctx[6])) != null) {
+                    xaAirVP1BsChkCall(tvars, dout, pmap, nw, tcOp, ctx[8], bname, xaAirTermSrc(term), e2)
+                } else {
+                    e2
+                }
+            }
             return xaAirVP1BsEmit(blocks, b + 1L, nb, rpoNum, din, pin, seen, ctx, e3)
         }
     }

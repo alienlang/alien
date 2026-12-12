@@ -40,7 +40,7 @@ func xanT9cDynamicAnnP(_ ann: Any?) -> Any? {
         } else if (n == 3 && h == "vec" && numberp(nth(2, ann))) {
             return xanT9cDynamicAnnP(nth(1, ann))
         } else if (n == 3 && (h == "pair" || h == "map")) {
-            return (xanT9cDynamicAnnP(nth(1, ann)) != nil && xanT9cDynamicAnnP(nth(2, ann)) != nil)
+            return ((xanT9cDynamicAnnP(nth(1, ann))) != nil && (xanT9cDynamicAnnP(nth(2, ann))) != nil)
         } else if (n >= 3 && (h == "fn" || h == "function")) {
             return xanT9cDynamicAnnP(nth(2, ann))
         } else if h == "or" {
@@ -55,7 +55,7 @@ func xanT9cDynamicAnnP(_ ann: Any?) -> Any? {
 func xanT9cTvsSubsetP(_ tvs: Any?, _ allowed: Any?) -> Any? {
     if tvs == nil {
         return true
-    } else if !(xanT9cStrMemP(tvs.0, allowed) != nil) {
+    } else if !((xanT9cStrMemP(tvs.0, allowed)) != nil) {
         return nil
     } else {
         return xanT9cTvsSubsetP(tvs.1, allowed)
@@ -84,7 +84,7 @@ func xanT9cMixedArmsP(_ es: Any?, _ tvenv: Any?, _ gt: Any?, _ hasTv: Any?, _ ha
         return nil
     } else {
         let arm = es.0
-        if xanT9cMixedJoinP(arm, tvenv, gt) != nil {
+        if (xanT9cMixedJoinP(arm, tvenv, gt)) != nil {
             return true
         } else {
             let tvs = xanT9cTvsOf(arm, tvenv, gt)
@@ -131,15 +131,15 @@ func xanT9cMixedMatchP(_ cls: Any?, _ stags: Any?, _ tvenv: Any?, _ gt: Any?, _ 
             let ntv = xanT9cTagPat(c.0, stags, tvenv)
             let r = xanT9cLastExpr(c.1)
             let tagged = (xanT9cTvsOf(r, ntv, gt)) != nil
-            return (xanT9cMixedJoinP(r, ntv, gt) != nil ||
-                xanT9cMixedMatchP(
+            return ((xanT9cMixedJoinP(r, ntv, gt)) != nil ||
+                (xanT9cMixedMatchP(
                     cls.1,
                     stags,
                     tvenv,
                     gt,
                     (hasTv != nil || tagged != nil),
                     (hasConc != nil || !(tagged != nil))
-                ) != nil)
+                )) != nil)
         }
     }
 }
@@ -180,7 +180,7 @@ func xanT9cFnSlotP(_ epty: Any?) -> Any? {
 
 /// True when `arg` is a gradual join that the compiler accepts at `epty` (never a tail-lambda join at a fn slot).
 func xanT9cArgMixedOkP(_ epty: Any?, _ arg: Any?, _ tvenv: Any?, _ gt: Any?) -> Any? {
-    return (xanT9cMixedJoinP(arg, tvenv, gt) != nil &&
+    return ((xanT9cMixedJoinP(arg, tvenv, gt)) != nil &&
         !(xanT9cFnSlotP(epty) != nil && xat9TailLambdaP(arg) != nil))
 }
 
@@ -207,10 +207,10 @@ func xanT9cMixedJoinP(_ arg: Any?, _ tvenv: Any?, _ gt: Any?) -> Any? {
             }
         } else if hn == "cond" {
             return (!(xanT9cCondHasDefP(arg.1) != nil) ||
-                xanT9cMixedArmsP(xanT9cCondResults(arg.1, nil), tvenv, gt, nil, nil) != nil)
+                (xanT9cMixedArmsP(xanT9cCondResults(arg.1, nil), tvenv, gt, nil, nil)) != nil)
         } else if (hn == "case" && n >= 2) {
             return (!(xanT9cCaseHasDefP(cddr(arg)) != nil) ||
-                xanT9cMixedArmsP(xanT9cCaseResults(cddr(arg), nil), tvenv, gt, nil, nil) != nil)
+                (xanT9cMixedArmsP(xanT9cCaseResults(cddr(arg), nil), tvenv, gt, nil, nil)) != nil)
         } else if (hn == "match" && n >= 2) {
             return xanT9cMixedMatchP(cddr(arg), xanT9cTvsOf(cadr(arg), tvenv, gt), tvenv, gt, nil, nil)
         } else if hn == "or" {
@@ -342,7 +342,7 @@ func xanT9cPmap(_ forms: Any?, _ acc: Any?) -> Any? {
             hdr != nil &&
             !(hdr == true) &&
             xanProperListLen(f) >= 4 &&
-            xanProperListP(nth(2, f)) != nil) {
+            (xanProperListP(nth(2, f))) != nil) {
             return xanT9cPmap(
                 forms.1,
                 acc.merging([xanT9cLc(hdr): xanT9cPmapParams(nth(2, f), nil)]) { _, new in new }
@@ -414,9 +414,9 @@ func xanT9cRawCheckPargs(_ hn: Any?, _ ps: Any?, _ args: Any?, _ tvenv: Any?, _ 
         } else if (ps.0 != nil &&
             !(xanT9cDynamicAnnP(epty) != nil) &&
             (xanT9cTvsOf(args.0, tvenv, gt)) != nil &&
-            !(xat9SlotOkP(epty, args.0, xenv, xctx[0]) != nil &&
+            !((xat9SlotOkP(epty, args.0, xenv, xctx[0])) != nil &&
                 !(xanT9cFnSlotP(epty) != nil && xat9TailLambdaP(args.0) != nil)) &&
-            !(xanT9cArgMixedOkP(epty, args.0, tvenv, gt) != nil)) {
+            !((xanT9cArgMixedOkP(epty, args.0, tvenv, gt)) != nil)) {
             return (nil, "Unconstrained caller type variable passed to concrete parameter of " + hn + " in " + ctx)
         } else {
             return xanT9cRawCheckPargs(hn, ps.1, args.1, tvenv, xenv, xctx, gt, ctx)
@@ -428,7 +428,7 @@ func xanT9cRawCheckPargs(_ hn: Any?, _ ps: Any?, _ args: Any?, _ tvenv: Any?, _ 
 func xanT9cRawCheckOpArgs(_ hn: Any?, _ args: Any?, _ tvenv: Any?, _ xenv: Any?, _ xctx: Any?, _ gt: Any?, _ ctx: Any?) -> Any? {
     if args == nil {
         return (true, nil)
-    } else if ((xanT9cTvsOf(args.0, tvenv, gt)) != nil && !(xanT9cGradualP(args.0, xenv, xctx) != nil)) {
+    } else if ((xanT9cTvsOf(args.0, tvenv, gt)) != nil && !((xanT9cGradualP(args.0, xenv, xctx)) != nil)) {
         return (nil, "Unconstrained caller type variable passed to " + hn + " in " + ctx)
     } else {
         return xanT9cRawCheckOpArgs(hn, args.1, tvenv, xenv, xctx, gt, ctx)
@@ -457,8 +457,8 @@ func xanT9cRawCheckBindPs(_ ps: Any?, _ vs: Any?, _ prod: Any?, _ ptvs: Any?, _ 
             return (nil, "Type alias expansion size limit exceeded")
         } else if (typed != nil &&
             !(xanT9cDynamicAnnP(dty) != nil) &&
-            !(xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, nil)) != nil) &&
-            !(xat9SlotOkP(dty, vexpr, xenv, xctx[0]) != nil &&
+            !((xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, nil))) != nil) &&
+            !((xat9SlotOkP(dty, vexpr, xenv, xctx[0])) != nil &&
                 !(xanT9cFnSlotP(dty) != nil && xat9TailLambdaP(vexpr) != nil))) {
             return (nil, "Unconstrained typed bind relabels caller type variable in " + ctx)
         } else {
@@ -504,9 +504,9 @@ func xanT9cRawCheckBinds(_ bs: Any?, _ seq: Any?, _ itv: Any?, _ ctv: Any?, _ il
                     return (nil, "Type alias expansion size limit exceeded")
                 } else if (typed != nil &&
                     !(xanT9cDynamicAnnP(dty) != nil) &&
-                    !(xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, nil)) != nil) &&
-                    !(xat9SlotOkP(dty, nth(1, b), ux, xctx[0]) != nil &&
-                        !(xanT9cFnSlotP(dty) != nil && xat9TailLambdaP(nth(1, b)) != nil))) {
+                    !((xanT9cTvsSubsetP(itvs, xanT9cTyTvs(dty, gtvs, nil))) != nil) &&
+                    !((xat9SlotOkP(dty, nth(1, b), ux, xctx[0])) != nil &&
+                        !(xanT9cFnSlotP(dty) != nil && (xat9TailLambdaP(nth(1, b))) != nil))) {
                     return (nil, "Unconstrained typed let binding relabels caller type variable in " + ctx)
                 } else {
                     let rty = xat9Type(nth(1, b), ux, xctx[0])
@@ -859,7 +859,7 @@ func xanT9cParamCenv(_ ps: Any?, _ gtvs: Any?, _ acc: Any?) -> Any? {
 
 /// Classify a TV-mentioning return type as `'bare`, `'opt`, `'list`, `'vec`, or nil if concrete arms are permitted.
 func xanT9cRetTvKind(_ rawRet: Any?, _ gtvs: Any?) -> Any? {
-    if (symbolp(rawRet) && rawRet != nil && xanT9cSymMemLcP(rawRet, gtvs) != nil) {
+    if (symbolp(rawRet) && rawRet != nil && (xanT9cSymMemLcP(rawRet, gtvs)) != nil) {
         return "bare"
     } else if !(pairp(rawRet) && xanProperListP(rawRet) != nil && symbolp(rawRet.0) && rawRet.0 != nil) {
         return nil
@@ -973,7 +973,7 @@ func xanT9cRetBinds(_ bs: Any?, _ seq: Any?, _ itv: Any?, _ ctv: Any?, _ ic: Any
             let nm = (typed != nil ? bv.0 : bv)
             let dty = (typed != nil ? xat9ExpandAnn(nth(1, bv), gt[11], xat9Vars(gtvs, [:])) : nil)
             let itvs = xanT9cTvsOf(nth(1, b), ut, gt)
-            let iconc = ((typed != nil && dty != nil && !(dty == "any")) ? (!(xanT9cDynamicAnnP(dty) != nil) && (xanT9cTyTvs(dty, gtvs, nil)) == nil) : (itvs == nil && xanT9cExprConcreteP(nth(1, b), ut, uc, ul, gt) != nil))
+            let iconc = ((typed != nil && dty != nil && !(dty == "any")) ? (!(xanT9cDynamicAnnP(dty) != nil) && (xanT9cTyTvs(dty, gtvs, nil)) == nil) : (itvs == nil && (xanT9cExprConcreteP(nth(1, b), ut, uc, ul, gt)) != nil))
             let ntv = ({
                 if !symbolp(nm) {
                     return ctv
@@ -1052,7 +1052,7 @@ func xanT9cCheckRetTv(_ e: Any?, _ rkind: Any?, _ tvenv: Any?, _ cenv: Any?, _ l
         }
     } else if !(pairp(e) && xanProperListP(e) != nil && symbolp(e.0) && e.0 != nil) {
         let etvs = xanT9cTvsOf(e, tvenv, gt)
-        if (etvs == nil && xanT9cExprConcreteP(e, tvenv, cenv, locs, gt) != nil) {
+        if (etvs == nil && (xanT9cExprConcreteP(e, tvenv, cenv, locs, gt)) != nil) {
             return err
         } else {
             return (true, nil)
@@ -1103,7 +1103,7 @@ func xanT9cCheckRetTv(_ e: Any?, _ rkind: Any?, _ tvenv: Any?, _ cenv: Any?, _ l
                 return xanT9cCheckRetTv(cadr(e), rkind, tvenv, cenv, locs, gtvs, gt, ctx)
             } else {
                 let etvs = xanT9cTvsOf(e, tvenv, gt)
-                if (etvs == nil && xanT9cExprConcreteP(xanT9cLastExpr(e.1), tvenv, cenv, locs, gt) != nil) {
+                if (etvs == nil && (xanT9cExprConcreteP(xanT9cLastExpr(e.1), tvenv, cenv, locs, gt)) != nil) {
                     return err
                 } else {
                     return (true, nil)
@@ -1143,7 +1143,7 @@ func xanT9cCheckRetTv(_ e: Any?, _ rkind: Any?, _ tvenv: Any?, _ cenv: Any?, _ l
             )
         } else {
             let etvs = xanT9cTvsOf(e, tvenv, gt)
-            if (etvs == nil && xanT9cExprConcreteP(e, tvenv, cenv, locs, gt) != nil) {
+            if (etvs == nil && (xanT9cExprConcreteP(e, tvenv, cenv, locs, gt)) != nil) {
                 return err
             } else {
                 return (true, nil)
@@ -1204,8 +1204,8 @@ func xanT9cCheckGenericRaw(_ g: Any?, _ gt: Any?) -> Any? {
         } else if (hasRet != nil &&
             !(xanT9cDynamicAnnP(expRet) != nil) &&
             blast != nil &&
-            !(xanT9cTvsSubsetP(btvs, retTvs) != nil) &&
-            !(xat9SlotOkP(expRet, blast, xenv, xctx[0]) != nil &&
+            !((xanT9cTvsSubsetP(btvs, retTvs)) != nil) &&
+            !((xat9SlotOkP(expRet, blast, xenv, xctx[0])) != nil &&
                 !(xanT9cFnSlotP(expRet) != nil && xat9TailLambdaP(blast) != nil))) {
             return (nil, "Unconstrained return value of caller type variable in " + ctx)
         } else if (rkind != nil && pairp(bexprs)) {

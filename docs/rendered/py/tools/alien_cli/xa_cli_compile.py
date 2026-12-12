@@ -2896,6 +2896,8 @@ def xac_do_lean(opts: XacOpts, self_dir: str, t0: int) -> int:
         return xac_err_opts(opts, "lean", "--lean requires --file <path>", 1, t0)
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "lean", ("input file not found: " + file_p), 1, t0)
+    elif (not (xac_validate_expand_out(opts, opts.get("lean-out"), "") is None)):
+        return xac_err_opts(opts, "lean", xac_validate_expand_out(opts, opts.get("lean-out"), ""), 1, t0)
     else:
         return xac_let_tagged(
             e(xac_err_opts(opts, "lean", e, 1, t0)),
@@ -3012,6 +3014,8 @@ def xac_do_render(opts: XacOpts, self_dir: str, t0: int) -> int:
         return xac_err_opts(opts, "render", "--render requires --file <path>", 1, t0)
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "render", ("input file not found: " + file_p), 1, t0)
+    elif (not (xac_validate_expand_out(opts, opts.get("lean-out"), "") is None)):
+        return xac_err_opts(opts, "render", xac_validate_expand_out(opts, opts.get("lean-out"), ""), 1, t0)
     else:
         return xac_let_tagged(
             e(xac_err_opts(opts, "render", e, 1, t0)),

@@ -2222,7 +2222,7 @@ fun xafHasUserMacCallLoop(stk: Any?, bound: Any?): Any? {
                     hn == "quote" -> {
                         return xafHasUserMacCallLoop(rem, bound)
                     }
-                    xafIsUserMacP(hn, bound) != null -> {
+                    (xafIsUserMacP(hn, bound)) != null -> {
                         return true
                     }
                     else -> {
@@ -2251,7 +2251,7 @@ fun xafItemsHaveUserMacCallP(items: Any?, bound: Any?): Any? {
         items == null -> {
             return null
         }
-        xafHasUserMacCallP(xafItemNode(items.first), bound) != null -> {
+        (xafHasUserMacCallP(xafItemNode(items.first), bound)) != null -> {
             return true
         }
         else -> {
@@ -2271,7 +2271,7 @@ fun xafHasInternalSymLoop(stk: Any?): Any? {
         when {
             k == "atom" -> {
                 val low = nd[2]
-                if (xafIsSymNode(nd) != null && low.size >= 4L && stringEqAt(low, 0L, "__xa") != null) {
+                if (xafIsSymNode(nd) != null && low.size >= 4L && (stringEqAt(low, 0L, "__xa")) != null) {
                     return true
                 } else {
                     return xafHasInternalSymLoop(rem)
@@ -2304,7 +2304,7 @@ fun xafItemsMentionSym(items: Any?, target: Any?): Any? {
         items == null -> {
             return null
         }
-        xafMentionsSym(xafItemNode(items.first), target) != null -> {
+        (xafMentionsSym(xafItemNode(items.first), target)) != null -> {
             return true
         }
         else -> {
@@ -2367,7 +2367,7 @@ fun xafNodeStructEqList(xs: Any?, ys: Any?): Any? {
         (xs == null || ys == null) -> {
             return null
         }
-        xafNodeStructEq(xafItemNode(xs.first), xafItemNode(ys.first)) != null -> {
+        (xafNodeStructEq(xafItemNode(xs.first), xafItemNode(ys.first))) != null -> {
             return xafNodeStructEqList(xs.second, ys.second)
         }
         else -> {
@@ -2388,14 +2388,14 @@ fun xafNodeStructEq(a: Any?, b: Any?): Any? {
             return (xafIsSymNode(a) == xafIsSymNode(b) && a[2] == b[2])
         }
         ka == "quote" -> {
-            return (a[1] == b[1] && xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2])) != null)
+            return (a[1] == b[1] && (xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2]))) != null)
         }
         (ka == "list" || ka == "vec") -> {
             return xafNodeStructEqList(a[1], b[1])
         }
         ka == "dot" -> {
-            return (xafNodeStructEqList(a[1], b[1]) != null &&
-                xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2])) != null)
+            return ((xafNodeStructEqList(a[1], b[1])) != null &&
+                (xafNodeStructEq(xafItemNode(a[2]), xafItemNode(b[2]))) != null)
         }
         else -> {
             return null
@@ -2460,8 +2460,8 @@ fun xafParLetSeqSafeLoop(bitems: Any?, seen: Any?, bound: Any?): Any? {
         val bnd = xafItemNode(bitems.first)
         val nm = xafBndLhsSym(bnd)
         val rhs = xafItemNode(xafBndRhsItem(bnd))
-        if (xafMentionsAny(rhs, seen) != null ||
-            (seen.size > 0L && xafHasUserMacCallP(rhs, bound) != null)) {
+        if ((xafMentionsAny(rhs, seen)) != null ||
+            (seen.size > 0L && (xafHasUserMacCallP(rhs, bound)) != null)) {
             return null
         } else {
             return xafParLetSeqSafeLoop(bitems.second, if (nm == null) seen else (seen + (nm to true)), bound)
@@ -2667,7 +2667,7 @@ fun xafIsRefinementBaseSymP(s: Any?, tmap: Any?): Any? {
             s == "nil" ||
             s == "t" ||
             s == "_") &&
-        run {
+        (run {
             if (tmap != null && tmap.containsKey(s)) {
                 val ent = tmap[s]
                 when {
@@ -2684,7 +2684,7 @@ fun xafIsRefinementBaseSymP(s: Any?, tmap: Any?): Any? {
             } else {
                 true
             }
-        } != null)
+        }) != null)
 }
 
 // Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
@@ -2692,21 +2692,21 @@ fun xafIsRefinementBaseSymP(s: Any?, tmap: Any?): Any? {
 // heads additionally require the binder to occur in the predicates and reject type-constructor arms.
 fun xafIsRefinementTypeP(nd: Any?, tmap: Any?): Any? {
     return (nd[0] == "list" &&
-        run {
+        (run {
             val items = nd[1]
             (pairp(items) &&
                 pairp(items.second) &&
                 pairp(cddr(items)) &&
-                run {
+                (run {
                     val base = xafItemNode(items.first)
                     val binder = xafItemNode(cadr(items))
                     val preds = cddr(items)
                     (xafIsSymNode(base) != null &&
-                        run {
+                        (run {
                             val bs = base[2]
-                            (xafIsRefinementBaseSymP(bs, tmap) != null &&
+                            ((xafIsRefinementBaseSymP(bs, tmap)) != null &&
                                 xafIsSymNode(binder) != null &&
-                                run {
+                                (run {
                                     val bnm = binder[2]
                                     (!(bnm == "nil") &&
                                         !(xafIsKwSymP(binder) != null) &&
@@ -2719,7 +2719,7 @@ fun xafIsRefinementTypeP(nd: Any?, tmap: Any?): Any? {
                                         ) &&
                                         (xafIsAtomicBaseTypeP(bs) != null ||
                                             (tmap != null && tmap.containsKey(bs)) ||
-                                            (xafItemsMentionSym(preds, bnm) != null &&
+                                            ((xafItemsMentionSym(preds, bnm)) != null &&
                                                 xafAllP(
                                                     preds,
                                                     { it ->
@@ -2727,10 +2727,10 @@ fun xafIsRefinementTypeP(nd: Any?, tmap: Any?): Any? {
                                                         (ph == null || !(xafIsTypeCtorHeadP(ph) != null))
                                                     }
                                                 ))))
-                                } != null)
-                        } != null)
-                } != null)
-        } != null)
+                                }) != null)
+                        }) != null)
+                }) != null)
+        }) != null)
 }
 
 // Check whether an untouched single-line CST node extends past the given column budget.
@@ -2855,7 +2855,7 @@ fun xafNodeHasBangTypeLoop(stk: Any?, allTmaps: Any?, hasExtImp: Any?, evars: An
                             (hs == "struct" || hs == "fn" || hs == "function" || hs == "quote") -> {
                                 return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
                             }
-                            xafIsRefinementTypeP(nd, tmap) != null -> {
+                            (xafIsRefinementTypeP(nd, tmap)) != null -> {
                                 return xafNodeHasBangTypeLoop(
                                     Pair(listOf(hdNd, tmap, tps, topP), rem),
                                     allTmaps,
@@ -2879,7 +2879,7 @@ fun xafNodeHasBangTypeLoop(stk: Any?, allTmaps: Any?, hasExtImp: Any?, evars: An
                                     val ebody = ent[1]
                                     val eowner = ent[2]
                                     val ntmap = if (allTmaps == null) tmap else allTmaps.getOrDefault(eowner, tmap)
-                                    val argTop = (topP != null && xafTypeAliasArgTopP(ebody, etps, ntmap) != null)
+                                    val argTop = (topP != null && (xafTypeAliasArgTopP(ebody, etps, ntmap)) != null)
                                     val rem1 = xafPushTypeItems(args, tmap, tps, argTop, rem)
                                     val ckey = eowner.size.toString() + ":" + eowner + ":" + ent[3]
                                     if (seen.containsKey(ckey)) {
@@ -2964,7 +2964,7 @@ fun xafLhsIsUniqP(lhsNd: Any?, bmap: Any?): Any? {
     return (lhsNd[0] == "list" &&
         pairp(lhsNd[1]) &&
         pairp(lhsNd[1].second) &&
-        run {
+        (run {
             val tmap = if (bmap == null) null else bmap["__xaf_types__"]
             val allTmaps = if (bmap == null) null else bmap["__xaf_mtypes__"]
             val fnTps = if (bmap == null) null else bmap["__xaf_fn_tparams__"]
@@ -2977,7 +2977,7 @@ fun xafLhsIsUniqP(lhsNd: Any?, bmap: Any?): Any? {
                 evars,
                 emptyMap()
             )
-        } != null)
+        }) != null)
 }
 
 // Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
@@ -2997,7 +2997,7 @@ fun xafBindParamsMap(pitems: Any?, bmap: Any?): Any? {
                 if (nm == "&rest") {
                     return xafBindParamsMap(pitems.second, bmap)
                 } else {
-                    val tag = if (xafLhsIsUniqP(pn, bmap) != null || xafT18cBorParamP(pn)) "uniq" else true
+                    val tag = if ((xafLhsIsUniqP(pn, bmap)) != null || xafT18cBorParamP(pn)) "uniq" else true
                     return xafBindParamsMap(pitems.second, (bmap + (nm to tag)))
                 }
             }
@@ -3019,7 +3019,7 @@ fun xafBindLetBndsMap(bitems: Any?, bmap: Any?): Any? {
             return xafBindLetBndsMap(bitems.second, bmap)
         } else {
             val lhsNd = xafItemNode(bnd[1].first)
-            val tag = if (xafLhsIsUniqP(lhsNd, bmap) != null) "uniq" else true
+            val tag = if ((xafLhsIsUniqP(lhsNd, bmap)) != null) "uniq" else true
             return xafBindLetBndsMap(bitems.second, (bmap + (nm to tag)))
         }
     }
@@ -3121,7 +3121,7 @@ fun xafMatchThreadStep(nd: Any?, target: Any?, allowUnwrap: Any?, bound: Any?): 
             if (hn == null ||
                 hn == target ||
                 xafThreadBadHeadP(hn) != null ||
-                xafIsUserMacP(hn, bound) != null ||
+                (xafIsUserMacP(hn, bound)) != null ||
                 xafHasKwArgP(items.second) ||
                 xafItemHasCmtsP(hdIt)) {
                 return Pair(null, null)
@@ -3129,7 +3129,7 @@ fun xafMatchThreadStep(nd: Any?, target: Any?, allowUnwrap: Any?, bound: Any?): 
                 val (mid, lastIt) = xafSplitLastLoop(items.second, null)
                 val lastNd = xafItemNode(lastIt)
                 when {
-                    (xafItemsMentionSym(mid, target) != null || xafItemHasCmtsP(lastIt)) -> {
+                    ((xafItemsMentionSym(mid, target)) != null || xafItemHasCmtsP(lastIt)) -> {
                         return Pair(null, null)
                     }
                     (xafIsSymNode(lastNd) != null && lastNd[2] == target) -> {
@@ -3207,7 +3207,7 @@ fun xafThreadSuffixLoop(rbitems: Any?, curVar: Any?, curStepItems: Any?, absorbe
                     return listOf(remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, absorbed + 1L)
                 } else {
                     val (ok, stPairs) = xafMatchThreadStep(rhsNd, prevVar, allowUnwrap, bound)
-                    if (ok == null || (!(prevVar == curVar) && xafItemsMentionSym(stepsPost, prevVar) != null)) {
+                    if (ok == null || (!(prevVar == curVar) && (xafItemsMentionSym(stepsPost, prevVar)) != null)) {
                         return listOf(remRb, xafPrependTrivToItem(bPre, rhsIt), stepsPost, absorbed + 1L)
                     } else {
                         val lead = xafAppend(bPre, xafStripBlankTriv(xafItemTriv(rhsIt), null))
@@ -3249,7 +3249,7 @@ fun xafPeelLeafSafeSym(nd: Any?, bound: Any?): Any? {
             if (hn == null ||
                 hn == "f64-vec-axpy" ||
                 xafThreadBadHeadP(hn) != null ||
-                xafIsUserMacP(hn, bound) != null ||
+                (xafIsUserMacP(hn, bound)) != null ||
                 xafHasKwArgP(items.second) ||
                 xafItemHasCmtsP(hdIt)) {
                 return null
@@ -3257,7 +3257,7 @@ fun xafPeelLeafSafeSym(nd: Any?, bound: Any?): Any? {
                 val (mid, lastIt) = xafSplitLastLoop(items.second, null)
                 if (xafAllPureAtomsP(mid) && !xafItemsHaveCmtsP(mid) && !xafItemHasCmtsP(lastIt)) {
                     val leaf = xafPeelLeafSafeSym(xafItemNode(lastIt), bound)
-                    if (leaf != null && !(xafItemsMentionSym(mid, leaf) != null)) {
+                    if (leaf != null && !((xafItemsMentionSym(mid, leaf)) != null)) {
                         return leaf
                     } else {
                         return null
@@ -3290,7 +3290,7 @@ fun xafMaybePeelInit(initIt: Any?, steps: Any?, bound: Any?, allowNested: Any?):
             if (hn == null ||
                 hn == "f64-vec-axpy" ||
                 xafThreadBadHeadP(hn) != null ||
-                xafIsUserMacP(hn, bound) != null ||
+                (xafIsUserMacP(hn, bound)) != null ||
                 xafHasKwArgP(items.second) ||
                 xafItemHasCmtsP(hdIt)) {
                 return Pair(initIt, steps)
@@ -3299,10 +3299,10 @@ fun xafMaybePeelInit(initIt: Any?, steps: Any?, bound: Any?, allowNested: Any?):
                 val lastNd = xafItemNode(lastIt)
                 val okSym = (xafIsSymNode(lastNd) != null &&
                     !(bound[lastNd[2]] == "uniq") &&
-                    !(xafItemsMentionSym(mid, lastNd[2]) != null) &&
-                    !(xafItemsHaveUserMacCallP(mid, bound) != null))
+                    !((xafItemsMentionSym(mid, lastNd[2])) != null) &&
+                    !((xafItemsHaveUserMacCallP(mid, bound)) != null))
                 val nestLeaf = if (allowNested != null && lastNd[0] == "list" && xafAllPureAtomsP(mid)) xafPeelLeafSafeSym(lastNd, bound) else null
-                val okNest = (nestLeaf != null && !(xafItemsMentionSym(mid, nestLeaf) != null))
+                val okNest = (nestLeaf != null && !((xafItemsMentionSym(mid, nestLeaf)) != null))
                 if ((okSym != null || okNest != null) && !xafItemHasCmtsP(lastIt) && !xafItemsHaveCmtsP(mid)) {
                     val initCmts = xafStripBlankTriv(xafItemTriv(initIt), null)
                     val stNd = if (mid == null) hdNd else xafMkListNode(Pair(xafMkItem(null, hdNd, ""), mid), null)
@@ -3330,7 +3330,7 @@ fun xafMatchThreadBody(bodyIt: Any?, lastVar: Any?, allowUnwrap: Any?, bound: An
         val beol = if (xafItemEol(bodyIt).size > 0L) listOf(Pair("cmt", xafItemEol(bodyIt))) else null
         val btr = xafAppend(xafStripBlankTriv(bnd[2], null), beol)
         when {
-            xafItemsMentionSym(steps, lastVar) != null -> {
+            (xafItemsMentionSym(steps, lastVar)) != null -> {
                 return Triple(null, null, null)
             }
             (xafIsSymNode(initNd) != null && initNd[2] == lastVar && pairp(steps)) -> {
@@ -3466,12 +3466,12 @@ fun xafFlattenLetLoop(curNd: Any?, accBnds: Any?, accTrail: Any?, anyMerged: Any
                         when {
                             ((b0Hn == "let" || b0Hn == "let*") &&
                                 xafListLen(b0Nd[1]) >= 3L &&
-                                run {
+                                (run {
                                     val ib = xafItemNode(cadr(b0Nd[1]))
                                     (ib[0] == "list" &&
                                         xafAllBndsValidP(ib[1]) &&
-                                        (b0Hn == "let*" || xafParLetSeqSafeP(ib[1], bound) != null))
-                                } != null) -> {
+                                        (b0Hn == "let*" || (xafParLetSeqSafeP(ib[1], bound)) != null))
+                                }) != null) -> {
                                 val b0Lead = xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), null))
                                 val b0Eol = if (xafItemEol(b0It).size > 0L) listOf(Pair("cmt", xafItemEol(b0It))) else null
                                 val iitems = b0Nd[1]
@@ -3641,7 +3641,7 @@ fun xafTryThenGuard(nd: Any?, bound: Any?): Any? {
             if (xafListHeadLow(thn1Nd) == "if" &&
                 xafListLen(thn1Nd[1]) == 4L &&
                 xafPureLiteralP(els1Nd) != null &&
-                xafNodeStructEq(els1Nd, xafItemNode(nth(3L, thn1Nd[1]))) != null) {
+                (xafNodeStructEq(els1Nd, xafItemNode(nth(3L, thn1Nd[1])))) != null) {
                 val titems = thn1Nd[1]
                 val hd2It = titems.first
                 val tst2It = cadr(titems)
@@ -3699,7 +3699,7 @@ fun xafT18cBorParamP(pn: Any?): Boolean {
     return (pn[0] == "list" &&
         pairp(pn[1]) &&
         pairp(pn[1].second) &&
-        run {
+        (run {
             val tn = xafItemNode(cadr(pn[1]))
             when {
                 xafIsSymNode(tn) != null -> {
@@ -3712,6 +3712,6 @@ fun xafT18cBorParamP(pn: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 

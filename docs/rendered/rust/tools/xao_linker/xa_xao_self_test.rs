@@ -34,7 +34,7 @@ pub fn xal_emit_raw(code_rev: XalStrlist, cur_len: i64, b: String) -> Val {
 /// Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 pub fn xal_self_test_build_obj2() -> Vec<Val> {
     xal_binds(
-        (c1(r1, l1))(xal_emit_rip(None, None, 0, xal_bytes_of(vec![72, 141, 5]), "xg_const_val"))(
+        ((c1(r1, l1))(xal_emit_rip(None, None, 0, xal_bytes_of(vec![72, 141, 5]), "xg_const_val")))(
             c2(l2)(xal_emit_raw(c1, l1, xal_bytes_of(vec![72, 199, 0, 10, 0, 0, 0]))),
             (c3(r3, l3))(xal_emit_rip(c2, r1, l2, xal_bytes_of(vec![72, 141, 5]), "xm_mut_accum")),
             c4(l4)(xal_emit_raw(c3, l3, xal_bytes_of(vec![72, 199, 0, 2, 0, 0, 0, 195])))
@@ -44,7 +44,7 @@ pub fn xal_self_test_build_obj2() -> Vec<Val> {
             let c5 = (if (pad > 0) { cons(xal_nops(pad), c4) } else { c4 });
             let fn_off = al_wrap((l4 + pad));
             xal_binds(
-                (c6(r6, l6))(xal_emit_rip(c5, r3, fn_off, xal_bytes_of(vec![72, 141, 53]), "obj2_glob_bounds"))(
+                ((c6(r6, l6))(xal_emit_rip(c5, r3, fn_off, xal_bytes_of(vec![72, 141, 53]), "obj2_glob_bounds")))(
                     c7(l7)(xal_emit_raw(c6, l6, xal_bytes_of(vec![72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195]))),
                     (c8(r8, l8))(xal_emit_rip(c7, r6, l7, xal_bytes_of(vec![72, 141, 21]), "xg_const_val")),
                     c9(l9)(xal_emit_raw(c8, l8, xal_bytes_of(vec![72, 59, 86, 8, 115, 6, 184, 92, 0, 0, 0, 195, 72, 59, 86, 16, 114, 6, 184, 92, 0, 0, 0, 195]))),
@@ -150,7 +150,7 @@ fn xal_st_sigs_reader() -> Option<String> {
             (tail(head(head(parsed_e))) == 0)))
     })) {
         "Self-test failed: xal-format-externs did not neutralize symbol injection"
-    } else if (!(al_at(xal_scan_sigs("(def f (xs) `(1 ,@xs))\n"), 3)).contains_key("xa-std-proper-list-p")) {
+    } else if (!((al_at(xal_scan_sigs("(def f (xs) `(1 ,@xs))\n"), 3)).contains_key("xa-std-proper-list-p"))) {
         "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref"
     } else if (!(al_truthy(&(xal_is_int_slice("99999999999999999999", 0, 20))))) {
         "Self-test failed: BigInt token should scan as integer"
@@ -584,7 +584,7 @@ pub fn xal_run_self_test_t15_records() -> Val {
         "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker"
     } else if al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")"))) {
         "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
-    } else if (!(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")")).is_none()) {
+    } else if (!((xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")")).is_none())) {
         "Self-test failed: the t15 feature marker got a duplicate-detection key"
     } else {
         None
@@ -622,7 +622,7 @@ pub fn xal_run_self_test_t7_types() -> Val {
     } else if al_truthy(&(xal_xif_valid_stub_p("bad-dot", "(def (bad-dot a) (x) nil . tail)"))) {
         "Self-test failed: xal-xif-valid-stub-p accepted improper stub list"
     } else if (!(((al_at(sig_eff, 0)).get("option-map") == 2) &&
-        (!(al_at(sig_eff, 9)).contains_key("option-map")) &&
+        (!((al_at(sig_eff, 9)).contains_key("option-map"))) &&
         ((al_at(sig_ioe, 0)).get("option-map") == 2) &&
         ((al_at(sig_ioe, 9)).get("option-map") == 1) &&
         ((al_at(sig_rev, 0)).get("rev-cap") == 1) &&
@@ -757,7 +757,7 @@ pub fn xal_run_self_test_w8_fixes() -> Val {
         ),
         (if (!(cm_str.get("f") == 1)) { "Self-test failed: XSG8 missed !io after string literal return type" } else { (if (cm_sb1.contains_key("f") || cm_sb2.contains_key("f")) { "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause" } else { (if ((!al_truthy(&(xal_unit_may_have_iface_p(mv_src)))) ||
             (!al_truthy(&(mmv))) ||
-            (!(kmv == "mv1"))) { "Self-test failed: untyped (values ...) must trigger XIF1 extraction" } else { (if (!(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_ok, cexp_io, HashMap::new())).is_none()) { "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" } else { (if ((!(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi, cexp_io, HashMap::new()) == want_bad)) ||
+            (!(kmv == "mv1"))) { "Self-test failed: untyped (values ...) must trigger XIF1 extraction" } else { (if (!((xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_ok, cexp_io, HashMap::new())).is_none())) { "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" } else { (if ((!(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi, cexp_io, HashMap::new()) == want_bad)) ||
             (!(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_hi_clo, cexp_io, HashMap::new()) == want_bad)) ||
             (!(xal_check_one_cap(sym("fn"), "noisy", 0, None, cchk_mid, cexp_io, HashMap::new()) == want_bad)) ||
             (!(xal_check_one_cap(sym("clo"), "noisy", 0, None, cchk_bare, cexp_io, HashMap::new()) == want_bad)) ||
@@ -953,7 +953,7 @@ pub fn xal_run_self_test_t9c_types() -> Val {
         "Self-test failed: XIF1 accepted a T9C trait meta with a malformed contract slot"
     } else if (xal_xif_trait_collide_check(imap_hij, None, 2, paths, HashMap::new())).is_none() {
         "Self-test failed: linker accepted a trait method named like a sibling unit's struct accessor"
-    } else if (!(xal_xif_trait_collide_check(imap_nohij, None, 2, paths, HashMap::new())).is_none()) {
+    } else if (!((xal_xif_trait_collide_check(imap_nohij, None, 2, paths, HashMap::new())).is_none())) {
         "Self-test failed: linker rejected a trait method that collides with nothing"
     } else if (xal_xif_trait_collide_check(imap_nohij, None, 2, paths, map_put(HashMap::new(), "pt-x", 1))).is_none() {
         "Self-test failed: linker accepted a trait method named like a user macro"
@@ -973,9 +973,9 @@ pub fn xal_run_self_test_t9c_types() -> Val {
         "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro"
     } else if (!(xal_parse_xme_meta(";; xao-xme-meta: ((\"bar\" \"m1\") (\"baz\"))\n(def main () 1)\n") == cons(vec!["bar", "m1"], vec!["baz"]))) {
         "Self-test failed: linker misparsed a valid xao-xme-meta header"
-    } else if (!(xal_parse_xme_meta("(def main () 1)\n")).is_none()) {
+    } else if (!((xal_parse_xme_meta("(def main () 1)\n")).is_none())) {
         "Self-test failed: linker accepted an .xme payload missing xao-xme-meta"
-    } else if (!(xal_parse_xme_meta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n")).is_none()) {
+    } else if (!((xal_parse_xme_meta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n")).is_none())) {
         "Self-test failed: linker accepted a malformed xao-xme-meta header"
     } else if (xal_xif_trait_collide_check_with(
         imap_nohij,
@@ -1002,7 +1002,7 @@ pub fn xal_run_self_test_t9c_types() -> Val {
         )
     )).is_none() {
         "Self-test failed: linker accepted a trait method named like a module-scope import its module calls"
-    } else if (!(xal_xif_trait_collide_check_with(
+    } else if (!((xal_xif_trait_collide_check_with(
         imap_nohij,
         None,
         2,
@@ -1015,7 +1015,7 @@ pub fn xal_run_self_test_t9c_types() -> Val {
             1,
             HashMap::new()
         )
-    )).is_none()) {
+    )).is_none())) {
         "Self-test failed: linker rejected a qualified module import or an uncalled module definition"
     } else if (!(xal_src_unqual_import_names(
         "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
@@ -1032,7 +1032,7 @@ pub fn xal_run_self_test_t9c_types() -> Val {
         "Self-test failed: XSG8 sig scan exported an impl method clause as a top-level definition"
     } else if (xal_xif_dup_check(0, 2, imap_dup, paths, HashMap::new())).is_none() {
         "Self-test failed: linker accepted the same (trait, type) impl from two units"
-    } else if (!(xal_xif_dup_check(0, 2, imap_ok, paths, HashMap::new())).is_none()) {
+    } else if (!((xal_xif_dup_check(0, 2, imap_ok, paths, HashMap::new())).is_none())) {
         "Self-test failed: linker rejected one trait implemented for two different types"
     } else {
         let (k1, m1) = xal_iface_header_key(src_t9c, "c1");
@@ -1823,7 +1823,7 @@ pub fn xal_run_self_test_t14_tgen() -> Option<String> {
         "Self-test failed: XIF1 accepted a malformed or forged Wave-T14 record"
     } else if al_truthy(&(xal_xif_valid_meta_p("(__xa_tgen_retry 1)"))) {
         "Self-test failed: XIF1 accepted a malformed __xa_tgen_retry marker"
-    } else if (!(xal_check_dup_syms(vec![cons(0, o1), cons(1, o2)])).is_none()) {
+    } else if (!((xal_check_dup_syms(vec![cons(0, o1), cons(1, o2)])).is_none())) {
         "Self-test failed: equal template instances in two units were not folded"
     } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o1), cons(1, o3)]), "different capability"))))) {
         "Self-test failed: template instances with different exports were folded"
@@ -2149,9 +2149,9 @@ pub fn xal_st_dbg_parity() -> Option<String> {
         "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
     } else if (!(xal_elf_u64le(concat(bytes_u32(0), bytes_u32(268435456)), 0) == -1)) {
         "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value"
-    } else if (!(xa_xao_ae_evex(xal_bytes_of(vec![98, 13, 125, 72, 111, 192]), 0, 0, 6)).is_none()) {
+    } else if (!((xa_xao_ae_evex(xal_bytes_of(vec![98, 13, 125, 72, 111, 192]), 0, 0, 6)).is_none())) {
         "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits"
-    } else if (!(xa_xao_ae_evex(xal_bytes_of(vec![98, 1, 121, 72, 111, 192]), 0, 0, 6)).is_none()) {
+    } else if (!((xa_xao_ae_evex(xal_bytes_of(vec![98, 1, 121, 72, 111, 192]), 0, 0, 6)).is_none())) {
         "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit"
     } else if al_truthy(&(al_at(xa_xao_ae_def_offs(concat(bytes_u32(0), bytes_u32(99), "abc"), 0, None), 0))) {
         "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen"

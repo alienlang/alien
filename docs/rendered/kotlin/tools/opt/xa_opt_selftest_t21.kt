@@ -143,7 +143,7 @@ private fun xaoStT21BuiltinsAndGuards(laws: Any?): Boolean {
         (xaoTotalExprP(listOf("vec-tail", "v"), (emptyMap() + ("v" to true)), emptyMap())) == null &&
         (xaoIntResultP(listOf("vec-push", "v", 1L), emptyMap(), emptyMap())) == null &&
         (xaoFixResultP(listOf("vec-tail", "v"), emptyMap(), emptyMap())) == null)
-    val okShadow = (xaoPureExprP(listOf("vec-append", "a", "b")) != null &&
+    val okShadow = ((xaoPureExprP(listOf("vec-append", "a", "b"))) != null &&
         (xaoPureExprShP(listOf("vec-append", "a", "b"), (emptyMap() + ("vec-append" to true)), null)) == null &&
         (xaoPureExprShP(listOf("vec-push", "v", "x"), (emptyMap() + ("vec-push" to true)), null)) == null &&
         (xaoPureExprShP(listOf("vec-sub", "v", 0L, 1L), (emptyMap() + ("vec-sub" to true)), null)) == null &&

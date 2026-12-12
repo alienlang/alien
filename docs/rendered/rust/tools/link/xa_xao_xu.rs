@@ -959,7 +959,7 @@ pub fn xal_run_self_test_xu() -> Option<String> {
         "Self-test failed: Wave-T18E link and free lists do not reach the caller's externs and references"
     } else if (!(xal_xif_meta_dup_key(pm) == cons("pimpl", "m/ord at list"))) {
         "Self-test failed: Wave-T18E duplicate key"
-    } else if (!(xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, u0]), paths)).is_none()) {
+    } else if (!((xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, u0]), paths)).is_none())) {
         concat("Self-test failed: records owned by their unit were rejected: ", (xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, u0]), paths)).to_string())
     } else if (!(al_truthy(&(xal_st_has_p(
         xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, vec![tr, md, pm]]), paths),
@@ -1006,14 +1006,14 @@ pub fn xal_run_self_test_xu() -> Option<String> {
         "q/count is not a public function"
     ))))) {
         "Self-test failed: a transport link entry claiming another unit's function public was accepted"
-    } else if (!(xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, vec![tr, md, im, pubq], vec![vec!["q/count", 2, ""]]]), paths)).is_none()) {
+    } else if (!((xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, vec![tr, md, im, pubq], vec![vec!["q/count", 2, ""]]]), paths)).is_none())) {
         "Self-test failed: a transport link entry naming a public function of its unit was rejected"
     } else if (!(al_truthy(&(xal_st_has_p(
         xal_xu_coherence(1, map_put(HashMap::new(), 0, vec![None, vec![md, tg]]), paths),
         "its module is not defined by that unit"
     ))))) {
         "Self-test failed: a template record of a module its unit does not define was accepted"
-    } else if (!(xal_check_dup_syms(vec![cons(0, o1), cons(1, o2)])).is_none()) {
+    } else if (!((xal_check_dup_syms(vec![cons(0, o1), cons(1, o2)])).is_none())) {
         "Self-test failed: equal transported impl instances in two units were not folded"
     } else if (!(al_truthy(&(xal_st_has_p(xal_check_dup_syms(vec![cons(0, o1), cons(1, o3)]), "differs between"))))) {
         "Self-test failed: transported impl instances with different identities were folded"

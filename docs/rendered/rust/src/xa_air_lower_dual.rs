@@ -618,7 +618,7 @@ pub fn xa_air_l_dual_cand_p(d: Val, locals: Val, exports: Val, fn_sigs: Val, cmo
                                             (!al_truthy(&(xa_air_l_dual_shadow_p(d)))) &&
                                             (!(al_truthy(&(xa_cmod_o2_p(cmod))) &&
                                                 (!xa_cmod_typtbl(cmod).is_none()) &&
-                                                (!(xa_air_l_sacc_entry(d, fn_sigs, cmod)).is_none())))
+                                                (!((xa_air_l_sacc_entry(d, fn_sigs, cmod)).is_none()))))
                                         )
                                     )
                                 )
@@ -3460,7 +3460,7 @@ pub fn xa_air_w13b_rw_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val, pro
             };
             let args2 = (if ((!pm.is_none()) && (!(al_eq(pm, true)))) { cons(head(args1), nth(1, ur)) } else { args1 });
             let attrs0 = xa_air_inst_attrs(ins);
-            let attrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(attrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_call)) && (!(xa_air_v_get_attr(attrs0, "abi")).is_none())) { xa_air_w13b_drop_attr(attrs0, "abi", None) } else { attrs0 }) });
+            let attrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(attrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_call)) && (!((xa_air_v_get_attr(attrs0, "abi")).is_none()))) { xa_air_w13b_drop_attr(attrs0, "abi", None) } else { attrs0 }) });
             let nins = xa_air_mk_inst(
                 dsts,
                 xa_air_inst_op(ins),
@@ -3520,7 +3520,7 @@ pub fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_s
             targs1
         };
         let tattrs0 = xa_air_term_attrs(tm);
-        let tattrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(tattrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_tc)) && (!(xa_air_v_get_attr(tattrs0, "abi")).is_none())) { xa_air_w13b_drop_attr(tattrs0, "abi", None) } else { tattrs0 }) });
+        let tattrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(tattrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_tc)) && (!((xa_air_v_get_attr(tattrs0, "abi")).is_none()))) { xa_air_w13b_drop_attr(tattrs0, "abi", None) } else { tattrs0 }) });
         let ntm = xa_air_mk_term(xa_air_term_op(tm), targs2, xa_air_term_src(tm), tattrs1);
         let ninsts = if (nth(0, ur)).is_none() {
             head(ir)
@@ -3830,7 +3830,7 @@ fn xa_air_licm_guard_proves_p(c: Val, vn: Val, want_tag: Val, want_sub: Val, blo
     } else if ((sop == "l.load") &&
         (xa_list_len(sas) == 3) &&
         (xa_air_vsum_imm(nth(2, sas)) == -5) &&
-        (!(xa_air_vsum_var(nth(1, sas))).is_none())) {
+        (!((xa_air_vsum_var(nth(1, sas))).is_none()))) {
         let lv = xa_air_vsum_var(nth(1, sas));
         let rs = (if (lv == vn) { None } else { xa_air_opt_licm_site(lv, valtbl, blocks) });
         let ri = (if pairp(rs) { nth(1, rs) } else { None });

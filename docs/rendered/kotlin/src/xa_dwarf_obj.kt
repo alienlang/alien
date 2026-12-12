@@ -69,7 +69,7 @@ fun xaDwoSecNames(b: Any?, hs: Any?, stroff: Any?, acc: Any?): Any? {
 // AArch64 (EM_AARCH64).
 fun xaDwoLayoutOkP(b: Any?, names: Any?): Any? {
     return (b.length >= 64L &&
-        stringEqAt(b, 0L, bytesByte(127L) + "ELF") != null &&
+        (stringEqAt(b, 0L, bytesByte(127L) + "ELF")) != null &&
         xaDwoRd(b, 16L, 2L) == 1L &&
         (xaDwoRd(b, 18L, 2L) == 62L || xaDwoRd(b, 18L, 2L) == 183L) &&
         names == listOf(
@@ -118,7 +118,7 @@ fun xaDwoFidNames(syms: Any?, data: Any?, m: Any?): Any? {
         return m
     } else {
         val s = syms.first
-        val fid = if (s[3] == 2L && xaDwPrefixP(s[0], "xen_") != null) xaDwDigits(s[0], 4L) else null
+        val fid = if (s[3] == 2L && (xaDwPrefixP(s[0], "xen_")) != null) xaDwDigits(s[0], 4L) else null
         return xaDwoFidNames(
             syms.second,
             data,
@@ -144,7 +144,7 @@ fun xaDwoSplitXdbgLocals(locals: Any?, keep: Any?, tbl: Any?): Any? {
     } else {
         val s = locals.first
         val nm = xaObjSymName(s)
-        if (stringp(nm) && xaDwPrefixP(nm, "xdbg_") != null) {
+        if (stringp(nm) && (xaDwPrefixP(nm, "xdbg_")) != null) {
             return xaDwoSplitXdbgLocals(locals.second, keep, (tbl + (nm to xaObjSymOff(s))))
         } else {
             return xaDwoSplitXdbgLocals(locals.second, Pair(s, keep), tbl)
@@ -682,7 +682,7 @@ fun xaDwoShiftRela(r: Any?, off: Any?, acc: Any?): Any? {
 // Source name for a local `xfn_*` function symbol (nil to keep the name): the record at its address when that
 // record is user code.
 fun xaDwoNewName(s: Any?, recs: Any?): Any? {
-    if ((s[1] and 15L) == 2L && (s[1] shr 4L) == 0L && xaDwPrefixP(s[0], "xfn") != null) {
+    if ((s[1] and 15L) == 2L && (s[1] shr 4L) == 0L && (xaDwPrefixP(s[0], "xfn")) != null) {
         val f = recs[s[4]]
         if (f != null && f[3] != null) {
             return f[2]
@@ -916,7 +916,7 @@ fun xaDwarfObjAddExt(b: Any?, dbg: Any?, extra: Any?): Any? {
         val shoff = xaDwoRd(b, 40L, 8L)
         val hs = xaDwoShdrs(b, shoff, 0L, xaDwoRd(b, 60L, 2L), null)
         val names = xaDwoSecNames(b, hs, (nth(xaDwoRd(b, 62L, 2L), hs))[4], null)
-        if (!(xaDwoLayoutOkP(b, names) != null)) {
+        if (!((xaDwoLayoutOkP(b, names)) != null)) {
             error("-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
         } else {
             return xaDwoAddChecked(b, hs, dbg, xaDwoRd(b, 18L, 2L) == 183L, extra)
@@ -1051,7 +1051,7 @@ fun xaDwoMBundleSyms(defs: Any?, data: Any?, lmap: Any?, fidn: Any?, names: Any?
         val sec = xaObjSymSec(d)
         val off = xaObjSymOff(d)
         val lmap1 = if (sec == "text" && xaDwFnLabelP(nm) != null) (lmap + (off to Pair(nm, lmap[off]))) else lmap
-        val fid = if (sec == "data" && xaDwPrefixP(nm, "xen_") != null) xaDwDigits(nm, 4L) else null
+        val fid = if (sec == "data" && (xaDwPrefixP(nm, "xen_")) != null) xaDwDigits(nm, 4L) else null
         val fidn1 = if (fid != null && off < data.length) (fidn + (fid to xaDwoCstrAt(data, off))) else fidn
         return xaDwoMBundleSyms(defs.second, data, lmap1, fidn1, Pair(nm, names))
     }
@@ -1297,7 +1297,7 @@ fun xaDwoMRenameMap(locals: Any?, syms: Any?, nAnc: Any?, i: Any?, recs: Any?, u
         val s = syms.first
         val nm = xaObjSymName(d)
         val off = xaObjSymOff(d)
-        val f = if (xaObjSymSec(d) == "text" && s[2] == 1L && s[4] == off && xaDwPrefixP(nm, "xfn") != null) recs[off] else null
+        val f = if (xaObjSymSec(d) == "text" && s[2] == 1L && s[4] == off && (xaDwPrefixP(nm, "xfn")) != null) recs[off] else null
         val cand = if (f != null && f[3] == true) "_" + f[2] else null
         val ok = (cand != null && !used.containsKey(cand))
         return xaDwoMRenameMap(

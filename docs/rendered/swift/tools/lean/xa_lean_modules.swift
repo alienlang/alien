@@ -74,7 +74,7 @@ func xalCheckI64vecExpr(_ expr: Any?, _ vt: Any?, _ fnName: Any?, _ vmap: Any?) 
             let ra = (xalProperListP(args) != nil ? xalCheckI64vecList(args, vt, fnName, vmap) : (true, nil))
             if ra.0 == nil {
                 return ra
-            } else if (xalProperListP(args) != nil && xalVecSafeP(hd, args, vt) != nil) {
+            } else if (xalProperListP(args) != nil && (xalVecSafeP(hd, args, vt)) != nil) {
                 return (true, nil)
             } else {
                 return (nil, "Lean verify error: unsafe " + String(hd) + " in " + fnName + " (missing provable bounds, range, or matching length guard)")
@@ -190,7 +190,7 @@ private func xalCheckI64vecDefunsLoop(_ defuns: Any?, _ smap: Any?, _ dmap: Any?
             let smap1 = xalMapDelSyms(smap, fnTparams)
             let dmap1 = xalMapDelSyms(dmap, fnTparams)
             let retK = xalTypeKind(retTy, smap1, dmap1)
-            let allowBig = (pairp(retK) && xalnTagP(retK, "struct") != nil)
+            let allowBig = (pairp(retK) && (xalnTagP(retK, "struct")) != nil)
             let vt0a = xalBindI64ParamsOnly(params, ptypes, [:], smap1, dmap1, allowBig)
             let vt0 = (mapKeys(fnVlens) == nil ? vt0a : vt0a.merging([14: fnVlens]) { _, new in new })
             return xalLetOk(
@@ -262,15 +262,15 @@ func xalCheckI64vecTopNondefuns(_ forms: Any?, _ tmap: Any?, _ vmap: Any?) -> An
             (xalParseDefstructFormWith(f, tmap)) != nil ||
             xalParseDataForm(f) != nil ||
             (pairp(f) &&
-                (xalnTagP(f, "export") != nil ||
-                    xalnTagP(f, "type") != nil ||
-                    xalnTagP(f, "extern-c") != nil ||
-                    xalnTagP(f, "export-c") != nil))) {
+                ((xalnTagP(f, "export")) != nil ||
+                    (xalnTagP(f, "type")) != nil ||
+                    (xalnTagP(f, "extern-c")) != nil ||
+                    (xalnTagP(f, "export-c")) != nil))) {
             return xalCheckI64vecTopNondefuns(forms.1, tmap, vmap)
         } else if (pairp(f) &&
-            (xalnTagP(f, "law") != nil ||
-                xalnTagP(f, "bidi-law") != nil ||
-                xalnTagP(f, "verify-theorem") != nil) &&
+            ((xalnTagP(f, "law")) != nil ||
+                (xalnTagP(f, "bidi-law")) != nil ||
+                (xalnTagP(f, "verify-theorem")) != nil) &&
             xalProperListLen(f) >= 5 &&
             symbolp(cadr(f))) {
             return xalLetOk(
@@ -652,7 +652,7 @@ func xalInMatchTy(_ cls: Any?, _ sty: Any?, _ env: Any?, _ acc: Any?) -> Any? {
 /// Binds the targets of a `bind`/`mv-let` to the component types of a direct `(values ...)` producer.
 func xalInBindMv(_ vars: Any?, _ prod: Any?, _ env: Any?) -> Any? {
     let vs = xalMvBinderSyms(vars, nil)
-    if (pairp(prod) && xalnTagP(prod, "values") != nil && xalProperListP(prod) != nil) {
+    if (pairp(prod) && (xalnTagP(prod, "values")) != nil && xalProperListP(prod) != nil) {
         return xalInBindMvLoop(vs, prod.1, env)
     } else {
         return xalInEnvClear(env, vs)
@@ -805,7 +805,7 @@ func xalInCheckNarrow(_ ty: Any?, _ e: Any?, _ env: Any?, _ `where`: Any?, _ wha
     if (tg == nil || !(xalI64TypeP(ty) != nil || xalF64TypeP(ty) != nil)) {
         return (true, nil)
     } else {
-        return (nil, "Type error: " + (tg == "intx" ? "exact integer " : "num value ") + formatSexp(e) + " flows into the " + xalUnbangTypeStr(ty) + " " + what + " in " + `where` + ": narrowing needs a proved 61-bit fixnum range")
+        return (nil, "Type error: " + ((tg == "intx" ? "exact integer " : "num value ")) + formatSexp(e) + " flows into the " + xalUnbangTypeStr(ty) + " " + what + " in " + `where` + ": narrowing needs a proved 61-bit fixnum range")
     }
 }
 
@@ -830,7 +830,7 @@ func xalInCheckPacked(_ args: Any?, _ env: Any?, _ `where`: Any?, _ op: Any?) ->
         if tg == nil {
             return xalInCheckPacked(args.1, env, `where`, op)
         } else {
-            return (nil, "Type error: " + (tg == "intx" ? "exact integer " : "num value ") + formatSexp(args.0) + " passed to " + String(op) + " in " + `where` + ": a packed vector element needs a proved 61-bit fixnum range")
+            return (nil, "Type error: " + ((tg == "intx" ? "exact integer " : "num value ")) + formatSexp(args.0) + " passed to " + String(op) + " in " + `where` + ": a packed vector element needs a proved 61-bit fixnum range")
         }
     }
 }
@@ -1154,7 +1154,7 @@ func xalModValidSegP(_ s: Any?) -> Any? {
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
         xalModSegStartP(s[0]) != nil &&
-        xalModValidSegLoop(s, 1, Int64(s.count)) != nil)
+        (xalModValidSegLoop(s, 1, Int64(s.count))) != nil)
 }
 
 /// Validates a dot-separated module path, enforcing non-empty segments and at most 8 segments.
@@ -1188,7 +1188,7 @@ func xalModValidNameP(_ s: Any?) -> Any? {
     return (stringp(s) &&
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
-        xalModValidNameLoop(s, 0, Int64(s.count), 0, 1) != nil)
+        (xalModValidNameLoop(s, 0, Int64(s.count), 0, 1)) != nil)
 }
 
 /// Fast pre-check detecting whether a file contains any top-level `(module ...)` or `(import ...)` forms.
@@ -1197,7 +1197,7 @@ func xalModHasFormsP(_ forms: Any?) -> Any? {
         return nil
     } else {
         let f = forms.0
-        if (pairp(f) && symbolp(f.0) && f.0 != nil && !(xalnTagP(f, true) != nil)) {
+        if (pairp(f) && symbolp(f.0) && f.0 != nil && !((xalnTagP(f, true)) != nil)) {
             let hn = stringDowncase(String(f.0))
             if (hn == "module" || hn == "import") {
                 return true
@@ -2101,7 +2101,7 @@ func xalModIsAdtCtorP(_ nm: Any?, _ unqual: Any?, _ env: Any?) -> Any? {
     let curmod = env[0]
     let adtset = env[3]
     let modmap = env[6]
-    if (curmod != nil && xalModIsNullaryAdtP(nm, adtset) != nil) {
+    if (curmod != nil && (xalModIsNullaryAdtP(nm, adtset)) != nil) {
         return true
     } else if (unqual == nil || !(unqual.index(forKey: nm) != nil)) {
         return nil
@@ -2111,7 +2111,7 @@ func xalModIsAdtCtorP(_ nm: Any?, _ unqual: Any?, _ env: Any?) -> Any? {
             return nil
         } else {
             let mrec = modmap[tmod]
-            return ((mrec[0].index(forKey: nm) != nil) && xalModIsNullaryAdtP(nm, mrec[3]) != nil)
+            return ((mrec[0].index(forKey: nm) != nil) && (xalModIsNullaryAdtP(nm, mrec[3])) != nil)
         }
     }
 }
@@ -2168,7 +2168,7 @@ func xalModRwSym(_ s: Any?, _ lex: Any?, _ istype: Any?, _ env: Any?) -> Any? {
                     return (true, sym(curmod + "/" + nm))
                 } else if (unqual != nil && (unqual.index(forKey: nm) != nil)) {
                     let uhit = unqual[nm]
-                    if xalModIsExportedTypeP(uhit.0, nm, modmap) != nil {
+                    if (xalModIsExportedTypeP(uhit.0, nm, modmap)) != nil {
                         return (true, sym(uhit.1))
                     } else {
                         return (true, s)
@@ -2275,7 +2275,7 @@ func xalModTypeAritySym(_ t0: Any?, _ env: Any?) -> Any? {
 func xalModTypeExprListP(_ xs: Any?, _ env: Any?, _ allowBang: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if (pairp(xs) && xalModTypeExprPWith(xs.0, env, allowBang, true) != nil) {
+    } else if (pairp(xs) && (xalModTypeExprPWith(xs.0, env, allowBang, true)) != nil) {
         return xalModTypeExprListP(xs.1, env, allowBang)
     } else {
         return nil
@@ -2290,7 +2290,7 @@ func xalModOrMemberListP(_ xs: Any?, _ env: Any?, _ hasNonNil: Any?) -> Any? {
         return nil
     } else if xs.0 == nil {
         return xalModOrMemberListP(xs.1, env, hasNonNil)
-    } else if xalModTypeExprPWith(xs.0, env, nil, true) != nil {
+    } else if (xalModTypeExprPWith(xs.0, env, nil, true)) != nil {
         return xalModOrMemberListP(xs.1, env, true)
     } else {
         return nil
@@ -2309,7 +2309,7 @@ private func xalModCheckTypeAppArgsP(_ args: Any?, _ kinds: Any?, _ env: Any?) -
         } else {
             return nil
         }
-    } else if xalModTypeExprPWith(args.0, env, nil, true) != nil {
+    } else if (xalModTypeExprPWith(args.0, env, nil, true)) != nil {
         return xalModCheckTypeAppArgsP(args.1, kinds.1, env)
     } else {
         return nil
@@ -2333,7 +2333,7 @@ func xalModTypeExprPWith(_ expr: Any?, _ env: Any?, _ allowBang: Any?, _ inArg: 
         xalProperListP(expr) != nil &&
         symbolp(expr.0) &&
         expr.0 != nil &&
-        !(xalnTagP(expr, true) != nil)) {
+        !((xalnTagP(expr, true)) != nil)) {
         let hd = expr.0
         let args = expr.1
         let hasBang = xalSymBangP(hd)
@@ -2346,14 +2346,14 @@ func xalModTypeExprPWith(_ expr: Any?, _ env: Any?, _ allowBang: Any?, _ inArg: 
                         if n == 1 {
                             return xalModTypeExprPWith(args.0, env, nil, true)
                         } else if n == 2 {
-                            return (xalModTypeExprPWith(args.0, env, nil, true) != nil && xalT21cLenSlotKP(cadr(args)) != nil)
+                            return ((xalModTypeExprPWith(args.0, env, nil, true)) != nil && xalT21cLenSlotKP(cadr(args)) != nil)
                         } else {
                             return nil
                         }
                     } else if xalPackedVecBaseP(s) != nil {
                         return (n == 1 && xalT21cLenSlotKP(args.0) != nil)
                     } else if s == "map" {
-                        return (n == 2 && xalModTypeExprListP(args, env, nil) != nil)
+                        return (n == 2 && (xalModTypeExprListP(args, env, nil)) != nil)
                     } else {
                         return nil
                     }
@@ -2362,38 +2362,38 @@ func xalModTypeExprPWith(_ expr: Any?, _ env: Any?, _ allowBang: Any?, _ inArg: 
             if n == 1 {
                 return xalModTypeExprPWith(args.0, env, nil, true)
             } else if n == 2 {
-                return (xalModTypeExprPWith(args.0, env, nil, true) != nil && xalT21cLenSlotKP(cadr(args)) != nil)
+                return ((xalModTypeExprPWith(args.0, env, nil, true)) != nil && xalT21cLenSlotKP(cadr(args)) != nil)
             } else {
                 return nil
             }
         } else if xalPackedVecBaseP(s) != nil {
             return (n == 1 && xalT21cLenSlotKP(args.0) != nil)
         } else if (s == "list" || s == "pvec" || s == "?" || s == "future" || s == "pid") {
-            return (n == 1 && xalModTypeExprPWith(args.0, env, nil, true) != nil)
+            return (n == 1 && (xalModTypeExprPWith(args.0, env, nil, true)) != nil)
         } else if s == "or" {
-            return (n >= 2 && xalModOrMemberListP(args, env, nil) != nil)
+            return (n >= 2 && (xalModOrMemberListP(args, env, nil)) != nil)
         } else if (s == "map" || s == "pair") {
-            return (n == 2 && xalModTypeExprListP(args, env, nil) != nil)
+            return (n == 2 && (xalModTypeExprListP(args, env, nil)) != nil)
         } else if s == "tuple" {
-            return (n >= 1 && xalModTypeExprListP(args, env, nil) != nil)
+            return (n >= 1 && (xalModTypeExprListP(args, env, nil)) != nil)
         } else if s == "values" {
-            return (inArg == nil && n >= 1 && xalModTypeExprListP(args, env, nil) != nil)
+            return (inArg == nil && n >= 1 && (xalModTypeExprListP(args, env, nil)) != nil)
         } else if s == "struct" {
             return (n == 1 &&
                 symbolp(args.0) &&
                 args.0 != nil &&
                 !(args.0 == true) &&
                 !(xalKnownTypeSymP(args.0) != nil) &&
-                xalTmapEntryIsZeroP(xalModTypeAritySym(args.0, env)) != nil)
+                (xalTmapEntryIsZeroP(xalModTypeAritySym(args.0, env))) != nil)
         } else if (s == "fn" || s == "function") {
             return ((n == 2 || n == 3) &&
                 xalProperListP(args.0) != nil &&
-                xalModTypeExprListP(args.0, env, nil) != nil &&
-                xalModTypeExprPWith(cadr(args), env, nil, true) != nil &&
-                (n == 2 || xalFnEffSpecShapeP(nth(2, args)) != nil))
+                (xalModTypeExprListP(args.0, env, nil)) != nil &&
+                (xalModTypeExprPWith(cadr(args), env, nil, true)) != nil &&
+                (n == 2 || (xalFnEffSpecShapeP(nth(2, args))) != nil))
         } else {
             let ar = xalModTypeAritySym(hd, env)
-            return (pairp(ar) && n == xalProperListLen(ar) && xalModCheckTypeAppArgsP(args, ar, env) != nil)
+            return (pairp(ar) && n == xalProperListLen(ar) && (xalModCheckTypeAppArgsP(args, ar, env)) != nil)
         }
     } else {
         return nil
@@ -2477,7 +2477,7 @@ func xalModPatEval(_ pat: Any?, _ headp: Any?, _ env: Any?, _ pvars: Any?, _ kst
             return xalModPatCont((true, pat), pvars, env, kstk)
         } else if headp != nil {
             return xalModPatCont(xalModRwSym(pat, nil, nil, env), pvars, env, kstk)
-        } else if (xalLastSlashLoop(sn, 0, -1) >= 0 || xalModIsAdtCtorP(sn, env[4], env) != nil) {
+        } else if (xalLastSlashLoop(sn, 0, -1) >= 0 || (xalModIsAdtCtorP(sn, env[4], env)) != nil) {
             return xalModPatCont(xalModRwSym(pat, nil, nil, env), pvars, env, kstk)
         } else {
             return xalModPatCont((true, pat), pvars.merging([sn: true]) { _, new in new }, env, kstk)
@@ -2922,7 +2922,7 @@ func xalModRetIsRefinementP(_ rawret: Any?, _ env: Any?) -> Any? {
     let p0 = cadr(rawret)
     let tpset = env[7]
     let resIsTp = (tpset != nil && (tpset.index(forKey: "result") != nil))
-    if (p0 == "result" && !(resIsTp != nil) && !(xalModTypeExprPWith(p0, env, nil, true) != nil)) {
+    if (p0 == "result" && !(resIsTp != nil) && !((xalModTypeExprPWith(p0, env, nil, true)) != nil)) {
         return true
     } else if !pairp(p0) {
         return nil
@@ -2949,7 +2949,7 @@ func xalModRetIsRefinementP(_ rawret: Any?, _ env: Any?) -> Any? {
             if (!(mres != nil) &&
                 symbolp(p0.0) &&
                 stringDowncase(String(p0.0)) == "or" &&
-                xalModTypeExprPWith(p0, env, nil, true) != nil) {
+                (xalModTypeExprPWith(p0, env, nil, true)) != nil) {
                 return nil
             } else {
                 return (mres != nil || xalRetPredHeadP(p0) != nil)
@@ -2982,7 +2982,7 @@ func xalModRwRetSig(_ rawret: Any?, _ lex: Any?, _ env: Any?) -> Any? {
     if (pairp(rawret) &&
         xalProperListP(rawret) != nil &&
         xalProperListLen(rawret) == 2 &&
-        xalModRetIsRefinementP(rawret, env) != nil) {
+        (xalModRetIsRefinementP(rawret, env)) != nil) {
         let t0 = rawret.0
         let p0 = cadr(rawret)
         return xalLetOk(
@@ -3836,7 +3836,7 @@ func xalT18cLeanEraseForms(_ forms: Any?, _ acc: Any?) -> Any? {
 
 /// Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
 func xalT18cLeanStSrc(_ bor: Bool) -> String {
-    return "(def rd ((v " + (bor ? "(&vec i64)" : "(vec i64)") + ") (m " + (bor ? "(&map str i64)" : "(map str i64)") + ")) -> i64\n" + "  (+ (len v) (map-get-or m \"k\" 0)))\n" + "(def- tot ((v " + (bor ? "(&vec i64)" : "(vec i64)") + ") (i i64) (acc i64)) -> i64\n" + "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n"
+    return "(def rd ((v " + ((bor ? "(&vec i64)" : "(vec i64)")) + ") (m " + ((bor ? "(&map str i64)" : "(map str i64)")) + ")) -> i64\n" + "  (+ (len v) (map-get-or m \"k\" 0)))\n" + "(def- tot ((v " + ((bor ? "(&vec i64)" : "(vec i64)")) + ") (i i64) (acc i64)) -> i64\n" + "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n"
 }
 
 /// Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
@@ -3855,7 +3855,7 @@ func xalStT18cLeanErasure() -> Bool {
             let (ok3, _r3, _d3, _l3) = xalTranslateProgramRoots(xalT18cLeanEraseForms(pf.1, nil), "T18c", nil, nil)
             return (ok1 != nil && ok2 != nil && r1 == r2 && ok3 == nil)
         }()) != nil)
-    print((ok != nil ? "[PASS] " : "[FAIL] ") + "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed")
+    print(((ok != nil ? "[PASS] " : "[FAIL] ")) + "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed")
     return ok
 }
 

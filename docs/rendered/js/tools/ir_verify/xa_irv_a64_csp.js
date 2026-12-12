@@ -2335,7 +2335,7 @@ function xavA64CspAirIns(af, bid, idx) {
 // local
 /** @param {unknown} op @returns {boolean} */
 function xavA64CspCallOpP(op) {
-  return member(op, ["call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"]);
+  return member(op, ["call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw"]);
 }
 
 /**
@@ -3432,8 +3432,10 @@ function xavA64CspStepRaw(st, ins, j, cx) {
         (!(al_truthy(xavA64CspPtrSrcP(c, al_at(cx, 2n), al_at(cx, 6n))))) &&
         al_truthy(fixnump(xavI3(ins))) &&
         al_truthy(fixnump(xavI4(ins))) &&
-        (xavI3(ins) === al_wrap((xavI4(ins) + 1n))) &&
-        (xavI4(ins) <= 60n))) {
+        (xavI3(ins) >= 1n) &&
+        (xavI3(ins) <= 61n) &&
+        (xavI4(ins) >= 0n) &&
+        (xavI4(ins) < xavI3(ins)))) {
         return xavA64CspGset(st, d, sym("tag0"));
       } else {
         return xavA64CspStepMem(st, ins, j, cx);

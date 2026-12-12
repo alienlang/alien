@@ -63,7 +63,7 @@ func xaO2LinFindCdrAlias(_ bnds: Any?, _ active: Any?, _ shad: Any?, _ idx: Any?
         return nil
     } else {
         let b = bnds.0
-        if xaO2IsCdrOfP(nth(1, b), active) != nil {
+        if (xaO2IsCdrOfP(nth(1, b), active)) != nil {
             return (idx, String(xaMacBndVar(b)))
         } else {
             return xaO2LinFindCdrAlias(bnds.1, active, shad, idx + 1)
@@ -99,9 +99,9 @@ func xaO2LinLet(_ args: Any?, _ tail: Any?, _ active: Any?, _ shad: Any?, _ rem:
         } else {
             let aidx = ahit.0
             let aname = ahit.1
-            if xaO2LetOtherBindsP(bnds, aidx, 0, aname) != nil {
+            if (xaO2LetOtherBindsP(bnds, aidx, 0, aname)) != nil {
                 return nil
-            } else if (!(aname == active) && xaExprsUseVarP(lbody, active) != nil) {
+            } else if (!(aname == active) && (xaExprsUseVarP(lbody, active)) != nil) {
                 return nil
             } else {
                 let orhs = xaO2LinOtherRhss(bnds, aidx, 0, nil)
@@ -131,8 +131,8 @@ func xaO2LinLetstar(_ args: Any?, _ tail: Any?, _ active: Any?, _ shad: Any?, _ 
                 let rest = bnds.1
                 let rscope = (rest == nil ? lbody : [("let*", (rest, lbody))])
                 let nshad = xaAvlPut(v0, true, shad)
-                if (active != nil && (xaSbHasP("cdr", shad)) == nil && xaO2IsCdrOfP(rhs0, active) != nil) {
-                    if (!(v0 == active) && xaExprsUseVarP(rscope, active) != nil) {
+                if (active != nil && (xaSbHasP("cdr", shad)) == nil && (xaO2IsCdrOfP(rhs0, active)) != nil) {
+                    if (!(v0 == active) && (xaExprsUseVarP(rscope, active)) != nil) {
                         return nil
                     } else {
                         return (true, xaO2LinPushSeq(rscope, tail, v0, nshad, rem))
@@ -150,9 +150,9 @@ func xaO2LinLetstar(_ args: Any?, _ tail: Any?, _ active: Any?, _ shad: Any?, _ 
 /// Classifies parameter `k` in a self-TCO call as pass-through (`0`), `(cons e active)` (`1`), or reusable
 /// `(cons e (cdr active))` (`2`).
 func xaO2LinSelfArgK(_ ak: Any?, _ active: Any?, _ shad: Any?) -> Any? {
-    if xaO2IsVarP(ak, active) != nil {
+    if (xaO2IsVarP(ak, active)) != nil {
         return (0, nil)
-    } else if ((xaSbHasP("cdr", shad)) == nil && xaO2IsCdrOfP(ak, active) != nil) {
+    } else if ((xaSbHasP("cdr", shad)) == nil && (xaO2IsCdrOfP(ak, active)) != nil) {
         return (0, nil)
     } else if (pairp(ak) &&
         symbolp(ak.0) &&
@@ -161,9 +161,9 @@ func xaO2LinSelfArgK(_ ak: Any?, _ active: Any?, _ shad: Any?) -> Any? {
         xaListLen(ak.1) == 2) {
         let e = nth(1, ak)
         let tl = nth(2, ak)
-        if xaO2IsVarP(tl, active) != nil {
+        if (xaO2IsVarP(tl, active)) != nil {
             return (1, e)
-        } else if ((xaSbHasP("cdr", shad)) == nil && xaO2IsCdrOfP(tl, active) != nil) {
+        } else if ((xaSbHasP("cdr", shad)) == nil && (xaO2IsCdrOfP(tl, active)) != nil) {
             return (2, e)
         } else {
             return nil
@@ -216,7 +216,7 @@ func xaO2LinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasReus
                 } else if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaO2LinLoop(rem, fname, arity, k, hasReuse)
                 } else if hn == "with-arena" {
-                    if (active != nil && xaExprsUseVarP(args, active) != nil) {
+                    if (active != nil && (xaExprsUseVarP(args, active)) != nil) {
                         return nil
                     } else {
                         return xaO2LinLoop(xaO2LinPushAllNontail(args, nil, shad, rem), fname, arity, k, hasReuse)
@@ -273,7 +273,7 @@ func xaO2LinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasReus
                         return nil
                     } else {
                         let vars = args.0
-                        let nact = ((active != nil && xaEuvSymInListP(vars, active) != nil) ? nil : active)
+                        let nact = ((active != nil && (xaEuvSymInListP(vars, active)) != nil) ? nil : active)
                         let nshad = xaSymSetAddList(vars, shad)
                         let s1 = xaO2LinPushSeq(args.1.1, tail, nact, nshad, rem)
                         return xaO2LinLoop(([nth(1, args), nil, active, shad], s1), fname, arity, k, hasReuse)
@@ -282,8 +282,8 @@ func xaO2LinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasReus
                     if (pairp(args) == nil || xaO2ScAllSymsP(args.0) == nil) {
                         return nil
                     } else if (active != nil &&
-                        !(xaEuvSymInListP(args.0, active) != nil) &&
-                        xaExprsUseVarP(args.1, active) != nil) {
+                        !((xaEuvSymInListP(args.0, active)) != nil) &&
+                        (xaExprsUseVarP(args.1, active)) != nil) {
                         return nil
                     } else {
                         let nshad = xaSymSetAddList(args.0, shad)
@@ -297,7 +297,7 @@ func xaO2LinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasReus
                     } else {
                         return xaO2LinLoop(([nth(1, args), nil, active, shad], rem), fname, arity, k, hasReuse)
                     }
-                } else if (active != nil && xaO2LinSafeReadP(hn, args, active, shad) != nil) {
+                } else if (active != nil && (xaO2LinSafeReadP(hn, args, active, shad)) != nil) {
                     return xaO2LinLoop(rem, fname, arity, k, hasReuse)
                 } else if (hn == fname && (xaSbHasP(hn, shad)) == nil) {
                     if (tail == nil || active == nil || !(xaListLen(args) == arity)) {
@@ -346,8 +346,8 @@ func xaO2LinSafeReadP(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?) ->
         if hn == "car" {
             return xaO2IsVarP(a0, active)
         } else if (hn == "null" || hn == "pairp") {
-            return (xaO2IsVarP(a0, active) != nil ||
-                ((xaSbHasP("cdr", shad)) == nil && xaO2IsCdrOfP(a0, active) != nil))
+            return ((xaO2IsVarP(a0, active)) != nil ||
+                ((xaSbHasP("cdr", shad)) == nil && (xaO2IsCdrOfP(a0, active)) != nil))
         } else {
             return nil
         }
@@ -381,7 +381,7 @@ func xaO2LinInitFlags(_ fname: Any?, _ arity: Any?, _ params: Any?, _ idx: Any?,
         let ok = ((xaSbHasP(pn, mset)) == nil &&
             (xaSbHasP(pn, cset)) == nil &&
             xaO2LinReadsUnshadowedP(bs) != nil &&
-            xaO2CheckLinearBody(fname, arity, idx, pn, allparams, body) != nil)
+            (xaO2CheckLinearBody(fname, arity, idx, pn, allparams, body)) != nil)
         let flg = (ok != nil ? 1 : 0)
         let nh = (ok != nil ? true : has1)
         return xaO2LinInitFlags(
@@ -405,7 +405,7 @@ func xaO2BodyMentionsSpine(_ e: Any?, _ stk: Any?, _ tbl: Any?) -> Any? {
     if pairp(e) {
         let hd = e.0
         if symbolp(hd) {
-            if xaSbHasP(String(hd), tbl) != nil {
+            if (xaSbHasP(String(hd), tbl)) != nil {
                 return true
             } else {
                 return xaO2BodyMentionsSpine(e.1, stk, tbl)
@@ -415,7 +415,7 @@ func xaO2BodyMentionsSpine(_ e: Any?, _ stk: Any?, _ tbl: Any?) -> Any? {
         } else {
             return xaO2BodyMentionsSpine(e.1, stk, tbl)
         }
-    } else if (symbolp(e) && xaSbHasP(String(e), tbl) != nil) {
+    } else if (symbolp(e) && (xaSbHasP(String(e), tbl)) != nil) {
         return true
     } else {
         return xaO2BodyMentionsTblLoop(stk, tbl)
@@ -432,7 +432,7 @@ func xaO2BodyMentionsTblLoop(_ stk: Any?, _ tbl: Any?) -> Any? {
         if pairp(e) {
             return xaO2BodyMentionsSpine(e, rem, tbl)
         } else if symbolp(e) {
-            if xaSbHasP(String(e), tbl) != nil {
+            if (xaSbHasP(String(e), tbl)) != nil {
                 return true
             } else {
                 return xaO2BodyMentionsTblLoop(rem, tbl)
@@ -536,7 +536,7 @@ func xaO2LinMergeExt(_ args: Any?, _ flags: Any?, _ shad: Any?, _ mod: Any?, _ a
         let flg = flags.0
         if flg == 0 {
             return xaO2LinMergeExt(args.1, flags.1, shad, mod, (0, acc))
-        } else if xaO2FreshSpineP(args.0, shad, mod) != nil {
+        } else if (xaO2FreshSpineP(args.0, shad, mod)) != nil {
             return xaO2LinMergeExt(args.1, flags.1, shad, mod, (1, acc))
         } else {
             return xaO2LinMergeExt(args.1, flags.1, shad, mod, (0, acc))
@@ -856,7 +856,7 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
     } else {
         let argc = xaListLen(args)
         if argc == 1 {
-            if (xaStrIn(
+            if ((xaStrIn(
                     hn,
                     "i64-vec-len",
                     "i64-vec-sum",
@@ -876,14 +876,14 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
                     "len",
                     "vecp",
                     "i64-vecp"
-                ) != nil &&
-                xaO2IsVarP(args.0, active) != nil) {
+                )) != nil &&
+                (xaO2IsVarP(args.0, active)) != nil) {
                 return (true, rem)
             } else {
                 return nil
             }
         } else if argc == 2 {
-            if xaStrIn(
+            if (xaStrIn(
                 hn,
                 "i64-vec-ref",
                 "vec-ref",
@@ -895,22 +895,22 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
                 "u8-vec-u32-at",
                 "u8-vec-u56-at",
                 "at"
-            ) != nil {
-                if xaO2IsVarP(args.0, active) != nil {
+            )) != nil {
+                if (xaO2IsVarP(args.0, active)) != nil {
                     return (true, ([nth(1, args), nil, active, shad], rem))
                 } else {
                     return nil
                 }
-            } else if xaStrIn(hn, "f64-vec-dot", "f32-vec-dot", "i32-vec-dot") != nil {
+            } else if (xaStrIn(hn, "f64-vec-dot", "f32-vec-dot", "i32-vec-dot")) != nil {
                 let a0 = args.0
                 let a1 = nth(1, args)
-                if xaO2IsVarP(a0, active) != nil {
-                    if xaO2IsVarP(a1, active) != nil {
+                if (xaO2IsVarP(a0, active)) != nil {
+                    if (xaO2IsVarP(a1, active)) != nil {
                         return (true, rem)
                     } else {
                         return (true, ([a1, nil, active, shad], rem))
                     }
-                } else if xaO2IsVarP(a1, active) != nil {
+                } else if (xaO2IsVarP(a1, active)) != nil {
                     return (true, ([a0, nil, active, shad], rem))
                 } else {
                     return nil
@@ -918,7 +918,7 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
             } else {
                 return nil
             }
-        } else if (argc == 3 && hn == "u8-vec-find" && xaO2IsVarP(args.0, active) != nil) {
+        } else if (argc == 3 && hn == "u8-vec-find" && (xaO2IsVarP(args.0, active)) != nil) {
             return (true, ([nth(1, args), nil, active, shad], ([nth(2, args), nil, active, shad], rem)))
         } else if (argc == 5 && hn == "u8-vec-eq-range") {
             let a0 = args.0
@@ -927,13 +927,13 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
             let o3 = [nth(3, args), nil, active, shad]
             let o4 = [nth(4, args), nil, active, shad]
             let base = (o1, (o3, (o4, rem)))
-            if xaO2IsVarP(a0, active) != nil {
-                if xaO2IsVarP(a2, active) != nil {
+            if (xaO2IsVarP(a0, active)) != nil {
+                if (xaO2IsVarP(a2, active)) != nil {
                     return (true, base)
                 } else {
                     return (true, ([a2, nil, active, shad], base))
                 }
-            } else if xaO2IsVarP(a2, active) != nil {
+            } else if (xaO2IsVarP(a2, active)) != nil {
                 return (true, ([a0, nil, active, shad], base))
             } else {
                 return nil
@@ -947,7 +947,7 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
 /// Recognizes pass-through (`0`) or in-place updatable (`1`: `*-vec-set`, `put`, `f64-vec-axpy`) self-TCO
 /// arguments for flat-vector FBIP.
 func xaO2VlinSelfArgK(_ ak: Any?, _ active: Any?, _ shad: Any?, _ funs: Any?) -> Any? {
-    if xaO2IsVarP(ak, active) != nil {
+    if (xaO2IsVarP(ak, active)) != nil {
         return (0, nil)
     } else if (pairp(ak) == nil || symbolp(ak.0) == nil) {
         return nil
@@ -968,12 +968,12 @@ func xaO2VlinSelfArgK(_ ak: Any?, _ active: Any?, _ shad: Any?, _ funs: Any?) ->
             op == "u8-vec-set-u16" ||
             op == "u8-vec-set-u32" ||
             op == "u8-vec-set-u56") {
-            if xaO2IsVarP(args.0, active) != nil {
+            if (xaO2IsVarP(args.0, active)) != nil {
                 return (1, [nth(1, args), nth(2, args)])
             } else {
                 return nil
             }
-        } else if (op == "f64-vec-axpy" && xaO2IsVarP(nth(2, args), active) != nil) {
+        } else if (op == "f64-vec-axpy" && (xaO2IsVarP(nth(2, args), active)) != nil) {
             return (1, [args.0, nth(1, args)])
         } else {
             return nil
@@ -1017,7 +1017,7 @@ func xaO2VlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                 } else if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse)
                 } else if hn == "with-arena" {
-                    if (active != nil && xaExprsUseVarP(args, active) != nil) {
+                    if (active != nil && (xaExprsUseVarP(args, active)) != nil) {
                         return nil
                     } else {
                         return xaO2VlinLoop(xaO2VlinPushNontail(args, nil, shad, rem), fname, arity, k, funs, hasReuse)
@@ -1068,7 +1068,7 @@ func xaO2VlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                         return nil
                     } else {
                         let bnds = args.0
-                        let nact = ((active != nil && xaEuvBndsHasP(bnds, active) != nil) ? nil : active)
+                        let nact = ((active != nil && (xaEuvBndsHasP(bnds, active)) != nil) ? nil : active)
                         let nshad = xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
                         let s1 = xaO2VlinPushSeq(args.1, tail, nact, nshad, rem)
                         return xaO2VlinLoop(
@@ -1095,7 +1095,7 @@ func xaO2VlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                     if (pairp(args) == nil || pairp(args.1) == nil || pairp(args.1.1) == nil) {
                         return nil
                     } else {
-                        let nact = ((active != nil && xaEuvSymInListP(args.0, active) != nil) ? nil : active)
+                        let nact = ((active != nil && (xaEuvSymInListP(args.0, active)) != nil) ? nil : active)
                         let nshad = xaSymSetAddList(args.0, shad)
                         let s1 = xaO2VlinPushSeq(args.1.1, tail, nact, nshad, rem)
                         return xaO2VlinLoop(([nth(1, args), nil, active, shad], s1), fname, arity, k, funs, hasReuse)
@@ -1103,8 +1103,8 @@ func xaO2VlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                 } else if hn == "lambda" {
                     if (pairp(args) == nil ||
                         (active != nil &&
-                            !(xaEuvSymInListP(args.0, active) != nil) &&
-                            xaExprsUseVarP(args.1, active) != nil)) {
+                            !((xaEuvSymInListP(args.0, active)) != nil) &&
+                            (xaExprsUseVarP(args.1, active)) != nil)) {
                         return nil
                     } else {
                         let nshad = xaSymSetAddList(args.0, shad)
@@ -1164,7 +1164,7 @@ func xaO2VlinInitFlags(_ fname: Any?, _ arity: Any?, _ params: Any?, _ idx: Any?
         let pn = String(params.0)
         let ok = ((xaSbHasP(pn, mset)) == nil &&
             (xaSbHasP(pn, cset)) == nil &&
-            xaO2CheckVlinBody(fname, arity, idx, pn, allparams, body, funs) != nil)
+            (xaO2CheckVlinBody(fname, arity, idx, pn, allparams, body, funs)) != nil)
         let flg = (ok != nil ? 1 : 0)
         let nh = (ok != nil ? true : has1)
         return xaO2VlinInitFlags(
@@ -1191,7 +1191,7 @@ func xaO2VlinMergeExt(_ args: Any?, _ flags: Any?, _ shad: Any?, _ mod: Any?, _ 
         let flg = flags.0
         if flg == 0 {
             return xaO2VlinMergeExt(args.1, flags.1, shad, mod, (0, acc))
-        } else if xaO2FreshVecP(args.0, shad, mod) != nil {
+        } else if (xaO2FreshVecP(args.0, shad, mod)) != nil {
             return xaO2VlinMergeExt(args.1, flags.1, shad, mod, (1, acc))
         } else {
             return xaO2VlinMergeExt(args.1, flags.1, shad, mod, (0, acc))
@@ -1210,7 +1210,7 @@ func xaO2VlinMergeSelf(_ args: Any?, _ params: Any?, _ flags: Any?, _ shad: Any?
         let pn = String(params.0)
         if flg == 0 {
             return xaO2VlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (0, acc))
-        } else if (xaO2FreshVecP(a0, shad, mod) != nil ||
+        } else if ((xaO2FreshVecP(a0, shad, mod)) != nil ||
             ((xaSbHasP(pn, lshad)) == nil && (xaO2VlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod))) != nil)) {
             return xaO2VlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (1, acc))
         } else {
@@ -1465,7 +1465,7 @@ func xaO2MlinPushValues(_ args: Any?, _ active: Any?, _ shad: Any?, _ stk: Any?,
         return stk
     } else {
         let a = args.0
-        if (seen == nil && xaO2IsVarP(a, active) != nil) {
+        if (seen == nil && (xaO2IsVarP(a, active)) != nil) {
             return xaO2MlinPushValues(args.1, active, shad, ([a, true, active, shad, true], stk), true)
         } else {
             return xaO2MlinPushValues(args.1, active, shad, ([a, nil, active, shad, true], stk), seen)
@@ -1553,14 +1553,14 @@ func xaO2MlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
     } else {
         let argc = xaListLen(args)
         if argc == 1 {
-            if ((hn == "map-len" || hn == "len") && xaO2IsVarP(args.0, active) != nil) {
+            if ((hn == "map-len" || hn == "len") && (xaO2IsVarP(args.0, active)) != nil) {
                 return (true, rem)
             } else {
                 return nil
             }
         } else if (argc == 2 &&
             (hn == "map-get" || hn == "get" || hn == "map-has" || hn == "has") &&
-            xaO2IsVarP(args.0, active) != nil) {
+            (xaO2IsVarP(args.0, active)) != nil) {
             return (true, ([nth(1, args), nil, active, shad, nil], rem))
         } else {
             return nil
@@ -1581,7 +1581,7 @@ func xaO2JoinArgWalk(_ stk: Any?, _ mode: Any?, _ active: Any?, _ funs: Any?, _ 
         let e = stk.0.0
         let sh = stk.0.1
         if symbolp(e) {
-            if xaO2IsVarP(e, active) != nil {
+            if (xaO2IsVarP(e, active)) != nil {
                 return xaO2JoinArgWalk(stk.1, mode, active, funs, upd, checks)
             } else {
                 return nil
@@ -1598,7 +1598,7 @@ func xaO2JoinArgWalk(_ stk: Any?, _ mode: Any?, _ active: Any?, _ funs: Any?, _ 
                     mode,
                     active,
                     funs,
-                    (upd != nil || nth(1, r) != nil),
+                    (upd != nil || (nth(1, r)) != nil),
                     xaAppendFast(nth(2, r), checks)
                 )
             }
@@ -1635,7 +1635,7 @@ func xaO2JoinFormStep(_ hn: Any?, _ args: Any?, _ sh: Any?, _ mode: Any?, _ acti
         return xaO2JoinLet(args, sh, active)
     } else if (hn == "return-val" || hn == "__xa_b_error") {
         return [nil, nil, args]
-    } else if (xaSbHasP(hn, sh) != nil || funs == "none" || (xaSbGet(hn, funs)) != nil) {
+    } else if ((xaSbHasP(hn, sh)) != nil || funs == "none" || (xaSbGet(hn, funs)) != nil) {
         if (mode == "r" && hn == "cons" && argc == 2 && (xaSbHasP(hn, sh)) == nil) {
             return [[(nth(1, args), sh)], true, [args.0]]
         } else {
@@ -1665,7 +1665,7 @@ func xaO2JoinCond(_ cls: Any?, _ sh: Any?, _ funs: Any?, _ arms: Any?, _ checks:
             ((xaO2JoinLast(cls.0.1), sh), arms),
             (cls.0.0, xaO2JoinButlast(cls.0.1, checks))
         )
-    } else if xaTypCondCatchAllP(cls.0.0, sh, (funs == "none" ? nil : funs)) != nil {
+    } else if (xaTypCondCatchAllP(cls.0.0, sh, (funs == "none" ? nil : funs))) != nil {
         return [((xaO2JoinLast(cls.0.1), sh), arms), nil, xaO2JoinButlast(cls.0.1, checks)]
     } else {
         return nil
@@ -1692,7 +1692,7 @@ func xaO2JoinLet(_ args: Any?, _ sh: Any?, _ active: Any?) -> Any? {
     if (pairp(args) &&
         pairp(args.1) &&
         xaProperListP(args.0) != nil &&
-        xaO2JoinBndsOkP(args.0, active) != nil) {
+        (xaO2JoinBndsOkP(args.0, active)) != nil) {
         let nsh = xaSymSetAddList(xaO2LetBndNames(args.0, nil), sh)
         return [[(xaO2JoinLast(args.1), nsh)], nil, xaO2CollectRhss(args.0, xaO2JoinButlast(args.1, nil))]
     } else {
@@ -1709,7 +1709,7 @@ func xaO2JoinBndsOkP(_ bnds: Any?, _ active: Any?) -> Any? {
         bnds.0.0 != nil &&
         pairp(bnds.0.1) &&
         bnds.0.1.1 == nil &&
-        !(xaO2IsVarP(bnds.0.0, active) != nil)) {
+        !((xaO2IsVarP(bnds.0.0, active)) != nil)) {
         return xaO2JoinBndsOkP(bnds.1, active)
     } else {
         return nil
@@ -1785,7 +1785,7 @@ func xaO2MlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                 } else if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse)
                 } else if hn == "with-arena" {
-                    if (active != nil && xaExprsUseVarP(args, active) != nil) {
+                    if (active != nil && (xaExprsUseVarP(args, active)) != nil) {
                         return nil
                     } else {
                         return xaO2MlinLoop(
@@ -1877,7 +1877,7 @@ func xaO2MlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                         return nil
                     } else {
                         let bnds = args.0
-                        let nact = ((active != nil && xaEuvBndsHasP(bnds, active) != nil) ? nil : active)
+                        let nact = ((active != nil && (xaEuvBndsHasP(bnds, active)) != nil) ? nil : active)
                         let nshad = xaSymSetAddList(xaLetBindNames(bnds, nil), shad)
                         let s1 = xaO2MlinPushSeq(args.1, tail, nact, nshad, canread, rem)
                         return xaO2MlinLoop(
@@ -1904,7 +1904,7 @@ func xaO2MlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                     if (pairp(args) == nil || pairp(args.1) == nil || pairp(args.1.1) == nil) {
                         return nil
                     } else {
-                        let nact = ((active != nil && xaEuvSymInListP(args.0, active) != nil) ? nil : active)
+                        let nact = ((active != nil && (xaEuvSymInListP(args.0, active)) != nil) ? nil : active)
                         let nshad = xaSymSetAddList(args.0, shad)
                         let s1 = xaO2MlinPushSeq(args.1.1, tail, nact, nshad, canread, rem)
                         return xaO2MlinLoop(([nth(1, args), nil, active, shad, canread], s1), fname, arity, k, funs, hasReuse)
@@ -1912,8 +1912,8 @@ func xaO2MlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ funs: 
                 } else if hn == "lambda" {
                     if (pairp(args) == nil ||
                         (active != nil &&
-                            !(xaEuvSymInListP(args.0, active) != nil) &&
-                            xaExprsUseVarP(args.1, active) != nil)) {
+                            !((xaEuvSymInListP(args.0, active)) != nil) &&
+                            (xaExprsUseVarP(args.1, active)) != nil)) {
                         return nil
                     } else {
                         let nshad = xaSymSetAddList(args.0, shad)
@@ -1987,7 +1987,7 @@ func xaO2MlinInitFlags(_ fname: Any?, _ arity: Any?, _ params: Any?, _ idx: Any?
         let pn = String(params.0)
         let ok = ((xaSbHasP(pn, mset)) == nil &&
             (xaSbHasP(pn, cset)) == nil &&
-            xaO2CheckMlinBody(fname, arity, idx, pn, allparams, body, funs) != nil)
+            (xaO2CheckMlinBody(fname, arity, idx, pn, allparams, body, funs)) != nil)
         let flg = (ok != nil ? 1 : 0)
         let nh = (ok != nil ? true : has1)
         return xaO2MlinInitFlags(
@@ -2014,7 +2014,7 @@ func xaO2MlinMergeExt(_ args: Any?, _ flags: Any?, _ shad: Any?, _ mod: Any?, _ 
         let flg = flags.0
         if flg == 0 {
             return xaO2MlinMergeExt(args.1, flags.1, shad, mod, (0, acc))
-        } else if xaO2FreshMapP(args.0, shad, mod) != nil {
+        } else if (xaO2FreshMapP(args.0, shad, mod)) != nil {
             return xaO2MlinMergeExt(args.1, flags.1, shad, mod, (1, acc))
         } else {
             return xaO2MlinMergeExt(args.1, flags.1, shad, mod, (0, acc))
@@ -2033,7 +2033,7 @@ func xaO2MlinMergeSelf(_ args: Any?, _ params: Any?, _ flags: Any?, _ shad: Any?
         let pn = String(params.0)
         if flg == 0 {
             return xaO2MlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (0, acc))
-        } else if (xaO2FreshMapP(a0, shad, mod) != nil ||
+        } else if ((xaO2FreshMapP(a0, shad, mod)) != nil ||
             ((xaSbHasP(pn, lshad)) == nil && (xaO2MlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod))) != nil)) {
             return xaO2MlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (1, acc))
         } else {
@@ -2274,7 +2274,7 @@ func xaO2RlinRevOfP(_ expr: Any?, _ active: Any?, _ shad: Any?) -> Any? {
         String(expr.0) == "reverse" &&
         (xaSbHasP("reverse", shad)) == nil &&
         xaListLen(expr.1) == 1 &&
-        xaO2IsVarP(nth(1, expr), active) != nil)
+        (xaO2IsVarP(nth(1, expr), active)) != nil)
 }
 
 /// Splits a tail `(values ...)` arg list to verify `(reverse active)` occurs at most once alongside
@@ -2284,7 +2284,7 @@ func xaO2RlinValuesSplit(_ args: Any?, _ active: Any?, _ shad: Any?, _ revseen: 
         return (revseen, reverse(others))
     } else {
         let a = args.0
-        if (revseen == nil && xaO2RlinRevOfP(a, active, shad) != nil) {
+        if (revseen == nil && (xaO2RlinRevOfP(a, active, shad)) != nil) {
             return xaO2RlinValuesSplit(args.1, active, shad, true, others)
         } else {
             return xaO2RlinValuesSplit(args.1, active, shad, revseen, (a, others))
@@ -2297,7 +2297,7 @@ func xaO2RlinSafePredP(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?) -
     return ((xaSbHasP(hn, shad)) == nil &&
         xaListLen(args) == 1 &&
         (hn == "null" || hn == "pairp") &&
-        xaO2IsVarP(args.0, active) != nil)
+        (xaO2IsVarP(args.0, active)) != nil)
 }
 
 /// Explicit-stack FBIP `rlin` verifier proving an accumulator is only extended via `cons`, never escapes,
@@ -2334,7 +2334,7 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                 } else if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaO2RlinLoop(rem, fname, arity, k, hasRev)
                 } else if hn == "with-arena" {
-                    if xaExprsUseVarP(args, active) != nil {
+                    if (xaExprsUseVarP(args, active)) != nil {
                         return nil
                     } else {
                         return xaO2RlinLoop(rem, fname, arity, k, hasRev)
@@ -2385,7 +2385,7 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                     } else {
                         let bnds = args.0
                         let bnames = xaO2LetBndNames(bnds, nil)
-                        let nact = (xaEuvSymInListP(bnames, active) != nil ? nil : active)
+                        let nact = ((xaEuvSymInListP(bnames, active)) != nil ? nil : active)
                         let nshad = xaSymSetAddList(bnames, shad)
                         let s1 = xaO2RlinPushSeq(args.1, tail, nact, nshad, rem)
                         return xaO2RlinLoop(
@@ -2415,7 +2415,7 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                         return nil
                     } else {
                         let vars = args.0
-                        let nact = (xaEuvSymInListP(vars, active) != nil ? nil : active)
+                        let nact = ((xaEuvSymInListP(vars, active)) != nil ? nil : active)
                         let nshad = xaSymSetAddList(vars, shad)
                         let s1 = xaO2RlinPushSeq(args.1.1, tail, nact, nshad, rem)
                         return xaO2RlinLoop(([nth(1, args), nil, active, shad], s1), fname, arity, k, hasRev)
@@ -2423,7 +2423,7 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                 } else if hn == "lambda" {
                     if (pairp(args) == nil || xaO2ScAllSymsP(args.0) == nil) {
                         return nil
-                    } else if (!(xaEuvSymInListP(args.0, active) != nil) && xaExprsUseVarP(args.1, active) != nil) {
+                    } else if (!((xaEuvSymInListP(args.0, active)) != nil) && (xaExprsUseVarP(args.1, active)) != nil) {
                         return nil
                     } else {
                         return xaO2RlinLoop(rem, fname, arity, k, hasRev)
@@ -2437,14 +2437,14 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                         return xaO2RlinLoop(([nth(1, args), nil, active, shad], rem), fname, arity, k, hasRev)
                     }
                 } else if hn == "__xa_while" {
-                    if xaExprsUseVarP(args, active) != nil {
+                    if (xaExprsUseVarP(args, active)) != nil {
                         return nil
                     } else {
                         return xaO2RlinLoop(rem, fname, arity, k, hasRev)
                     }
-                } else if xaO2RlinSafePredP(hn, args, active, shad) != nil {
+                } else if (xaO2RlinSafePredP(hn, args, active, shad)) != nil {
                     return xaO2RlinLoop(rem, fname, arity, k, hasRev)
-                } else if xaO2RlinRevOfP(expr, active, shad) != nil {
+                } else if (xaO2RlinRevOfP(expr, active, shad)) != nil {
                     if tail == nil {
                         return nil
                     } else {
@@ -2453,7 +2453,7 @@ func xaO2RlinLoop(_ stk: Any?, _ fname: Any?, _ arity: Any?, _ k: Any?, _ hasRev
                 } else if (hn == "values" && tail != nil && (xaSbHasP("values", shad)) == nil) {
                     let vr = xaO2RlinValuesSplit(args, active, shad, nil, nil)
                     if vr.0 != nil {
-                        if xaExprsUseVarP(vr.1, active) != nil {
+                        if (xaExprsUseVarP(vr.1, active)) != nil {
                             return nil
                         } else {
                             return xaO2RlinLoop(xaO2RlinPushNontail(vr.1, active, shad, rem), fname, arity, k, true)
@@ -2512,7 +2512,7 @@ func xaO2RlinInitFlags(_ fname: Any?, _ arity: Any?, _ params: Any?, _ idx: Any?
             (xaSbHasP(pn, mset)) == nil &&
             (xaSbHasP(pn, cset)) == nil &&
             xaO2RlinCountSym(pn, allparams, 0) == 1 &&
-            xaO2CheckRlinBody(fname, arity, idx, pn, allparams, body) != nil)
+            (xaO2CheckRlinBody(fname, arity, idx, pn, allparams, body)) != nil)
         let flg = (ok != nil ? 1 : 0)
         let nh = (ok != nil ? true : has1)
         return xaO2RlinInitFlags(fname, arity, params.1, idx + 1, allparams, body, mset, cset, nh, (flg, acc))
@@ -2600,7 +2600,7 @@ func xaO2RlinSelfChecks(_ ak: Any?, _ others: Any?, _ active: Any?, _ shad: Any?
         return "bad"
     } else {
         let chk = xaAppendFast(jr.1, others)
-        if xaExprsUseVarP(chk, active) != nil {
+        if (xaExprsUseVarP(chk, active)) != nil {
             return "bad"
         } else {
             return chk
@@ -2619,8 +2619,8 @@ func xaO2RlinMergeSelf(_ args: Any?, _ params: Any?, _ flags: Any?, _ shad: Any?
         let pn = String(params.0)
         if flg == 0 {
             return xaO2RlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (0, acc))
-        } else if (xaO2FreshSpineP(a0, shad, mod) != nil ||
-            ((xaSbHasP(pn, lshad)) == nil && xaO2RlinSelfPassP(a0, pn, shad) != nil)) {
+        } else if ((xaO2FreshSpineP(a0, shad, mod)) != nil ||
+            ((xaSbHasP(pn, lshad)) == nil && (xaO2RlinSelfPassP(a0, pn, shad)) != nil)) {
             return xaO2RlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (1, acc))
         } else {
             return xaO2RlinMergeSelf(args.1, params.1, flags.1, shad, lshad, mod, (0, acc))

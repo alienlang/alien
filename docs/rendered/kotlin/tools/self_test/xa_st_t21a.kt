@@ -79,7 +79,7 @@ private fun xatT21aChkOne(cli: String, comp: String, td: String, pr: List<String
         !(a == b) -> {
             return lbl + ": AIR-L differs from the base-type twin"
         }
-        (nm == "f64" && !(xatContains(a, "(func step ((m f64) (d f64)) -> (f64)") != null)) -> {
+        (nm == "f64" && !((xatContains(a, "(func step ((m f64) (d f64)) -> (f64)")) != null)) -> {
             return lbl + ": step lost the unboxed f64 calling convention"
         }
         else -> {
@@ -451,15 +451,15 @@ private fun xatT21aFlagsRun(cfg: Any?, td: Any?): Any? {
 // flag-dependent checks.
 // !caps: (!fs !exec)
 fun xatT21aRun(cfg: Any?, td: Any?): Any? {
-    return (xatT21aAirLoop(cfg["cli"], cfg["compiler"], td, xatT21aAirPairs(), null) != null ||
-        xatT21aXifRun(cfg, td) != null ||
-        xatT21aFlagsRun(cfg, td) != null ||
-        xatT21aHelperRun(cfg, td) != null ||
-        xatT21aHelperXunitRun(cfg, td) != null ||
-        xatT21aStdXunitRun(cfg, td) != null ||
-        xatT21aHelperParityRun(cfg, td) != null ||
-        xatT21aAliasRun(cfg, td) != null ||
-        xatT21aExternRun(cfg, td) != null)
+    return ((xatT21aAirLoop(cfg["cli"], cfg["compiler"], td, xatT21aAirPairs(), null)) != null ||
+        (xatT21aXifRun(cfg, td)) != null ||
+        (xatT21aFlagsRun(cfg, td)) != null ||
+        (xatT21aHelperRun(cfg, td)) != null ||
+        (xatT21aHelperXunitRun(cfg, td)) != null ||
+        (xatT21aStdXunitRun(cfg, td)) != null ||
+        (xatT21aHelperParityRun(cfg, td)) != null ||
+        (xatT21aAliasRun(cfg, td)) != null ||
+        (xatT21aExternRun(cfg, td)) != null)
 }
 
 // Message of the generated-helper collision diagnostic for helper `h` of newtype `n`.
@@ -633,7 +633,7 @@ private fun xatT21aLinkClash(cfg: Any?, p: List<Any?>, h: String, lbl: String): 
         res.first == 0L -> {
             return lbl + ": expected a build failure, got rc 0"
         }
-        !(xatContains(out, xatT21aClashMsg(h, "userid")) != null) -> {
+        !((xatContains(out, xatT21aClashMsg(h, "userid"))) != null) -> {
             return lbl + ": missing the collision diagnostic in: " + xatTrunc(out, 200L)
         }
         else -> {
@@ -651,7 +651,7 @@ private fun xatT21aLinkMsg(cfg: Any?, p: List<Any?>, msg: String, lbl: String): 
         res.first == 0L -> {
             return lbl + ": expected a build failure, got rc 0"
         }
-        !(xatContains(out, msg) != null) -> {
+        !((xatContains(out, msg)) != null) -> {
             return lbl + ": missing " + msg + " in: " + xatTrunc(out, 200L)
         }
         else -> {

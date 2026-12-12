@@ -276,7 +276,7 @@ private func xaoCollectExtModTdecls(_ extForms: [Any], _ mname: String, _ modTde
         let al = ar[1]
         let mt1 = ar[2]
         let seen = ar[3]
-        if xaoHasTopModuleP(extForms, mname) != nil {
+        if (xaoHasTopModuleP(extForms, mname)) != nil {
             return (true, mt1)
         } else {
             let er = xaoCollectModBodyExps(extForms, [:], nil)
@@ -541,7 +541,7 @@ func xaoOptDefunFormP(_ f: Any?) -> Bool {
         xaoDefunHeadP(f.0) != nil &&
         xaoProperListLen(f) >= 4 &&
         xaoFnHdrValidP(cadr(f)) != nil &&
-        xaoProperListP(nth(2, f)) != nil)
+        (xaoProperListP(nth(2, f))) != nil)
 }
 
 /// Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
@@ -550,7 +550,7 @@ func xaoMgGuardedDefP(_ f: Any?, _ macros: Any) -> Bool {
         xaoDefunHeadP(f.0) != nil &&
         xaoProperListLen(f) >= 4 &&
         xaoFnHdrValidP(cadr(f)) != nil &&
-        xaoProperListP(nth(2, f)) != nil &&
+        (xaoProperListP(nth(2, f))) != nil &&
         xaoMgWalk(cddr(f).1, macros))
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -232,6 +232,16 @@ func xaBeWasmEpi(fx any, mc any, acc any) any {
 	}
 }
 
+// True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
+// local
+func xaBeWasmNfFatalRtP(nm any) any {
+	return (alEqual(nm, "rt_err_i64_val") ||
+		alEqual(nm, "rt_err_not_num") ||
+		alEqual(nm, "rt_err_type") ||
+		alEqual(nm, "rt_err_pair") ||
+		alEqual(nm, "rt_wasm_error_str"))
+}
+
 // Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 // Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
 func xaBeWasmNfScanInsts(insts any, i any, n any, coldP any, known any, nogc any, ab any, ac any, hb any, hc any) any {
@@ -248,7 +258,12 @@ func xaBeWasmNfScanInsts(insts any, i any, n any, coldP any, known any, nogc any
 			rtLeaf := alAnd(
 				alEqual(op, "call.rt"),
 				func() any {
-					return alAnd(stringp(nm), func() any { return xaBeWasmRtNogcP(nm) })
+					return alAnd(
+						stringp(nm),
+						func() any {
+							return alOr(xaBeWasmRtNogcP(nm), func() any { return xaBeWasmNfFatalRtP(nm) })
+						},
+					)
 				},
 			)
 			knownP := alAnd(dirP, func() any { return (stringp(nm) && (!(alGet(known, nm) == nil))) })

@@ -493,7 +493,7 @@ func xaoFnHdrEparams(_ hdr: Any?) -> Any? {
 
 /// Prepend an element onto a list only if not already present (preserving membership uniqueness).
 func xaoAddUniqElem<A>(_ x: A, _ xs: [A]) -> [A] {
-    if member(x, xs) != nil {
+    if (member(x, xs)) != nil {
         return xs
     } else {
         return (x, xs)
@@ -594,7 +594,7 @@ func xaoPathJoin(_ dir: Any?, _ name: Any?) -> Any? {
 // !caps: !fs-ro
 func xaoRegularFileP(_ path: Any?) -> Any? {
     let st = sysStat(path)
-    return (st != nil && !(nth(3, st) != nil))
+    return (st != nil && !((nth(3, st)) != nil))
 }
 
 /// Stat a path safely under xa-try, returning #(ok stat) on success or #(err msg) on I/O errors (EACCES/ELOOP).
@@ -673,7 +673,7 @@ func xaoValidateLibDirs(_ dirs: XaoStrList) -> Any {
 // !caps: !fs-ro
 func xaoExecutableP(_ path: Any?) -> Any? {
     let st = sysStat(path)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Push vector elements in reverse index order onto an explicit traversal stack.
@@ -784,7 +784,7 @@ func xaoStrHasF64PfxP(_ s: Any?) -> Any? {
 /// Escape user symbols starting with "%f64" by inserting '~' so the internal float wrapper is unforgeable.
 func xaoEscSym(_ x: Any?) -> Any? {
     let n = String(x)
-    if xaoF64PfxP(n, 4) != nil {
+    if (xaoF64PfxP(n, 4)) != nil {
         return sym("%f64~" + sub(n, 4, Int64(n.count)))
     } else {
         return x
@@ -794,7 +794,7 @@ func xaoEscSym(_ x: Any?) -> Any? {
 /// Undo the "%f64~" escape on user symbols when decoding ASTs back to external form.
 func xaoUnescSym(_ x: Any?) -> Any? {
     let n = String(x)
-    if xaoF64PfxP(n, 5) != nil {
+    if (xaoF64PfxP(n, 5)) != nil {
         return sym("%f64" + sub(n, 5, Int64(n.count)))
     } else {
         return x
@@ -818,7 +818,7 @@ func xaoFlLit(_ text: Any?, _ mode: Any?) -> Any? {
 func xaoNeedsDecVecP(_ v: Any?, _ i: Any?, _ mode: Any?) -> Any? {
     if i < 0 {
         return nil
-    } else if xaoNeedsDecLoop([v[i]], mode) != nil {
+    } else if (xaoNeedsDecLoop([v[i]], mode)) != nil {
         return true
     } else {
         return xaoNeedsDecVecP(v, i - 1, mode)
@@ -837,12 +837,12 @@ func xaoNeedsDecLoop(_ stk: Any?, _ mode: Any?) -> Any? {
         } else if pairp(x) {
             return xaoNeedsDecLoop((x.0, (x.1, rem)), mode)
         } else if vecp(x) {
-            if xaoNeedsDecVecP(x, Int64(x.count) - 1, mode) != nil {
+            if (xaoNeedsDecVecP(x, Int64(x.count) - 1, mode)) != nil {
                 return true
             } else {
                 return xaoNeedsDecLoop(rem, mode)
             }
-        } else if (mode == 1 && symbolp(x) && xaoF64PfxP(String(x), 5) != nil) {
+        } else if (mode == 1 && symbolp(x) && (xaoF64PfxP(String(x), 5)) != nil) {
             return true
         } else {
             return xaoNeedsDecLoop(rem, mode)
@@ -887,7 +887,7 @@ func xaoFlDecMCore(_ x: Any?, _ mode: Any?) -> Any? {
 
 /// Recursively decode internal float wrappers and symbol escapes in compare (1) or print (0) mode.
 func xaoFlDecM(_ x: Any?, _ mode: Any?) -> Any? {
-    if xaoNeedsDecLoop([x], mode) != nil {
+    if (xaoNeedsDecLoop([x], mode)) != nil {
         return xaoFlDecMCore(x, mode)
     } else {
         return x
@@ -967,7 +967,7 @@ func xaoRewriteAtom(_ tok: Any?) -> Any? {
         return "1e999"
     } else if tok == "%f64ninf" {
         return "-1e999"
-    } else if xaoF64PfxP(tok, 5) != nil {
+    } else if (xaoF64PfxP(tok, 5)) != nil {
         return "%f64" + sub(tok, 5, Int64(tok.count))
     } else {
         return tok
@@ -1042,7 +1042,7 @@ func xaoFormatOut(_ forms: Any?) -> Any? {
 func xaoNeedsEncVecP(_ v: Any?, _ i: Any?, _ checkSym: Any?) -> Any? {
     if i < 0 {
         return nil
-    } else if xaoNeedsEncLoop([v[i]], checkSym) != nil {
+    } else if (xaoNeedsEncLoop([v[i]], checkSym)) != nil {
         return true
     } else {
         return xaoNeedsEncVecP(v, i - 1, checkSym)
@@ -1061,13 +1061,13 @@ func xaoNeedsEncLoop(_ stk: Any?, _ checkSym: Any?) -> Any? {
         } else if f64p(x) {
             return true
         } else if (checkSym != nil && symbolp(x)) {
-            if xaoF64PfxP(String(x), 4) != nil {
+            if (xaoF64PfxP(String(x), 4)) != nil {
                 return true
             } else {
                 return xaoNeedsEncLoop(rem, checkSym)
             }
         } else if vecp(x) {
-            if xaoNeedsEncVecP(x, Int64(x.count) - 1, checkSym) != nil {
+            if (xaoNeedsEncVecP(x, Int64(x.count) - 1, checkSym)) != nil {
                 return true
             } else {
                 return xaoNeedsEncLoop(rem, checkSym)
@@ -1113,7 +1113,7 @@ func xaoEncCore(_ x: Any?) -> Any? {
 
 /// Encode an AST for e-graph rewriting only when a fast pre-scan finds floats or (if `check-sym`) `%f64`-prefixed symbols.
 func xaoEncWithHint(_ x: Any?, _ checkSym: Any?) -> Any? {
-    if xaoNeedsEncLoop([x], checkSym) != nil {
+    if (xaoNeedsEncLoop([x], checkSym)) != nil {
         return xaoEncCore(x)
     } else {
         return x
@@ -1251,7 +1251,7 @@ func xaoImproperLoop(_ stack: Any?, _ macros: Any) -> Any? {
         } else if x.0 == "quasiquote" {
             return xaoImproperQq(x, 0, rest, macros)
         } else if (x.0 == "defmacro" && xaoCodeSpineOkP(x) && pairp(x.1) && pairp(cddr(x))) {
-            if xaoMacroParamsOkP(nth(2, x)) != nil {
+            if (xaoMacroParamsOkP(nth(2, x))) != nil {
                 return xaoImproperLoop(xaoImproperPush(cddr(x).1, 0, rest), macros)
             } else {
                 return nth(2, x)
@@ -1711,7 +1711,7 @@ func xaoCheckThreadExpr(_ expr: Any?, _ macros: Any) -> Any? {
                 } else {
                     return err
                 }
-            } else if (hn == "pack-dyn" && xaoListLenEqFast(args, 2) != nil) {
+            } else if (hn == "pack-dyn" && (xaoListLenEqFast(args, 2)) != nil) {
                 return xaoCheckThreadExpr(cadr(args), macros)
             } else if (hn == "match" && pairp(args)) {
                 let err = xaoCheckThreadExpr(args.0, macros)
@@ -1801,7 +1801,7 @@ func xaoCheckThreadTop(_ forms: Any?, _ macros: Any) -> Any? {
                 } else if ((hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") &&
                     xaoProperListLen(f) >= 4 &&
                     xaoFnHdrValidP(cadr(f)) != nil &&
-                    xaoProperListP(nth(2, f)) != nil) {
+                    (xaoProperListP(nth(2, f))) != nil) {
                     let tpset = xaoTparamsSet(xaoFnHdrTparams(cadr(f)), [:])
                     let epset = xaoEparamsSet(xaoFnHdrEparams(cadr(f)), [:])
                     let pe = xaoCheckThreadParams(nth(2, f), macros)
@@ -1936,7 +1936,7 @@ func xaoCheckRes(_ forms: [Any], _ src: String, _ res: [Any]) -> Any {
     let bad = (fc != nil ? nil : xaoImproperCodeM(forms, macros))
     if bad != nil {
         return xaoImproperMsg(bad)
-    } else if !(xaoStrContainsP(src, ">>") != nil || xaoStrContainsP(src, "|") != nil) {
+    } else if !((xaoStrContainsP(src, ">>")) != nil || (xaoStrContainsP(src, "|")) != nil) {
         return nil
     } else {
         return xaoCheckThreadTop(forms, macros)

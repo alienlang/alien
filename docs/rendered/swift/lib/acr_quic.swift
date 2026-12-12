@@ -82,7 +82,7 @@ enum AcrQuic {
 
     /// STREAM frame header (type with OFF/LEN/FIN bits, stream id, optional offset, explicit length).
     private static func streamHdr(_ sid: Int64, _ off: Int64, _ n: Int64, _ fin: Bool) -> String {
-        return b1(10 | (((off > 0 ? 4 : 0)) | ((fin ? 1 : 0)))) + vlq(sid) + (off > 0 ? vlq(off) : "") + vlq(n)
+        return b1(10 | (((off > 0 ? 4 : 0)) | ((fin ? 1 : 0)))) + vlq(sid) + ((off > 0 ? vlq(off) : "")) + vlq(n)
     }
 
     /// Wire encoding of one frame; STREAM frames always carry an explicit length.
@@ -125,7 +125,7 @@ enum AcrQuic {
         case .fpathresponse(let d):
             return b1(27) + d
         case .fconnclose(let app, let code, let ft, let reason):
-            return b1((app != nil ? 29 : 28)) + vlq(code) + (app != nil ? "" : vlq(ft)) + vlq(Int64(reason.count)) + reason
+            return b1((app != nil ? 29 : 28)) + vlq(code) + ((app != nil ? "" : vlq(ft))) + vlq(Int64(reason.count)) + reason
         case .fhandshakedone:
             return b1(30)
         }
@@ -218,7 +218,7 @@ enum AcrQuic {
         } else if ft == 5 {
             return decInts(s, p, end, 2, { (v: [Int64]) -> QFrame in QFrame.fstopsending(nth(0, v), nth(1, v)) })
         } else if ft == 6 {
-            if !(vlqOk(s, p, end) != nil) {
+            if !((vlqOk(s, p, end)) != nil) {
                 return nil
             } else {
                 let rs = decLenbytes(s, p + vlqSizeAt(s, p), end)
@@ -267,7 +267,7 @@ enum AcrQuic {
                 return (QFrame.fnewconnid(r.0.0, r.0.1, r.1.0.0, r.1.0.1), r.1.1)
             }
         } else if ft == 25 {
-            if !(vlqOk(s, p, end) != nil) {
+            if !((vlqOk(s, p, end)) != nil) {
                 return nil
             } else {
                 return (QFrame.fretireconnid(vlqAt(s, p)), p + vlqSizeAt(s, p))
@@ -291,7 +291,7 @@ enum AcrQuic {
     private static func decFramesLoop(_ s: String, _ off: Int64, _ end: Int64, _ acc: [QFrame]) -> [QFrame]? {
         if off >= end {
             return reverse(acc)
-        } else if !(vlqOk(s, off, end) != nil) {
+        } else if !((vlqOk(s, off, end)) != nil) {
             return nil
         } else {
             let ft = vlqAt(s, off)
@@ -1133,7 +1133,7 @@ enum AcrQuic {
 
     /// Append sid to the round-robin send queue unless already present.
     private static func enqueueSend(_ c: QConn, _ sid: Int64) -> QConn {
-        if member(sid, c.sendq) != nil {
+        if (member(sid, c.sendq)) != nil {
             return c
         } else {
             return qconnWithSendq(c, append(c.sendq, [sid]))
@@ -1177,7 +1177,7 @@ enum AcrQuic {
         } else {
             let local = localSid(c, sid)
             let uni = uniSid(sid)
-            if !(Qtx.streamGcReady(c.streams[sid], local, uni) != nil) {
+            if !((Qtx.streamGcReady(c.streams[sid], local, uni)) != nil) {
                 return c
             } else {
                 let c1 = qconnWithNewStreams(qconnWithStreams(c, c.streams.filter { $0.key != sid }), dropSid(c.newStreams, sid, nil))
@@ -1429,7 +1429,7 @@ enum AcrQuic {
             return onPathChallenge(c, d)
         case .fpathresponse(let d):
             let ch = Qcc.qpathChallenge(c.path)
-            if (Int64(ch.count) > 0 && ctEq(d, ch) != nil) {
+            if (Int64(ch.count) > 0 && (ctEq(d, ch)) != nil) {
                 return qconnWithPath(c, Qcc.pathClear(c.path))
             } else {
                 return c
@@ -1493,7 +1493,7 @@ enum AcrQuic {
         let sp = cspace(c, i)
         let pn = up.pn
         let fs = quicDecodeFrames(up.payload)
-        if reservedSet(h.long, up.first) != nil {
+        if (reservedSet(h.long, up.first)) != nil {
             return fail(c, 10, "reserved header bits set")
         } else if quicPnWindowDup(sp.rxRanges, sp.rxFloor, pn) {
             if (pn >= sp.rxFloor && fs != nil && framesEliciting(fs)) {
@@ -1571,7 +1571,7 @@ enum AcrQuic {
             return openFailed(c, ku2)
         } else if (st == 2 && !(c.state == 1)) {
             return fail(c, 14, "KEY_UPDATE_ERROR")
-        } else if (st == 2 && reservedSet(nil, Qtx.skuopenresB0(res)) != nil) {
+        } else if (st == 2 && (reservedSet(nil, Qtx.skuopenresB0(res))) != nil) {
             return fail(c, 10, "reserved header bits set")
         } else if (st == 2 && quicPnWindowDup(sp.rxRanges, sp.rxFloor, Qtx.skuopenresPn(res))) {
             return c
@@ -1610,7 +1610,7 @@ enum AcrQuic {
             }
         }())
         let dcid = h.dcid
-        let dcidOk = (Qcc.cidsHasLocal(c.cids, dcid) != nil || (!(c.client != nil) && i < 2 && dcid == c.odcid))
+        let dcidOk = ((Qcc.cidsHasLocal(c.cids, dcid)) != nil || (!(c.client != nil) && i < 2 && dcid == c.odcid))
         if (i < 0 || !(dcidOk != nil) || (c.client != nil && i == 0 && Int64(h.token.count) > 0)) {
             return c
         } else {
@@ -1707,7 +1707,7 @@ enum AcrQuic {
             let h = quicParseHeader(d, 8)
             if (h == nil ||
                 h.long != nil ||
-                !(Qcc.cidsHasLocal(c.cids, h.dcid) != nil) ||
+                !((Qcc.cidsHasLocal(c.cids, h.dcid)) != nil) ||
                 !(Qtx.skuLiveP(c.ku) != nil)) {
                 return c
             } else {
@@ -1718,7 +1718,7 @@ enum AcrQuic {
                 let ku2 = Qtx.skuopenresKu(res)
                 if st == 0 {
                     return openFailed(cEx, ku2)
-                } else if reservedSet(nil, Qtx.skuopenresB0(res)) != nil {
+                } else if (reservedSet(nil, Qtx.skuopenresB0(res))) != nil {
                     return fail(cEx, 10, "reserved header bits set")
                 } else if quicPnWindowDup(sp2.rxRanges, sp2.rxFloor, Qtx.skuopenresPn(res)) {
                     return cEx
@@ -2101,7 +2101,7 @@ enum AcrQuic {
     /// and flag client Initial discard upon sending the first Handshake packet (RFC 9001 Section 4.9.1).
     private static func buildPacket(_ c0: QConn, _ i: Int64, _ fs: [QFrame], _ now: Int64) -> (QConn, String) {
         let ku0 = c0.ku
-        let c = ((i == 2 && Qtx.qslotkuTxPkts(ku0) >= (Qtx.qslotkuConfLimit(ku0) - 1)) ? (Qtx.skuCanInitiate(ku0, c0.sp2.largestAcked) != nil ? rotateTxKeys(c0) : fail(c0, 15, "AEAD_LIMIT_REACHED")) : c0)
+        let c = ((i == 2 && Qtx.qslotkuTxPkts(ku0) >= (Qtx.qslotkuConfLimit(ku0) - 1)) ? ((Qtx.skuCanInitiate(ku0, c0.sp2.largestAcked)) != nil ? rotateTxKeys(c0) : fail(c0, 15, "AEAD_LIMIT_REACHED")) : c0)
         if connDone(c) {
             return (c, "")
         } else {
@@ -2530,7 +2530,7 @@ enum AcrQuic {
             let c1 = detectLoss(detectLoss(detectLoss(c0, 0, now), 1, now), 2, now)
             let pto = ptoAny(c1)
             let c2 = ((pto >= 0 && pto <= now) ? onPto(c1) : c1)
-            if Qtx.connIdleExpired(
+            if (Qtx.connIdleExpired(
                 now,
                 c2.lastRx,
                 c2.cfg.idleMs,
@@ -2538,7 +2538,7 @@ enum AcrQuic {
                 c2.state,
                 c2.born,
                 hsTimeoutNs(c2)
-            ) != nil {
+            )) != nil {
                 return qconnWithState(c2, 3)
             } else {
                 return c2
@@ -2699,7 +2699,7 @@ enum AcrQuic {
 
     /// Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
     private static func apiKeyUpdate(_ c: QConn) -> (QConn, Bool) {
-        if (c.state == 1 && Qtx.skuCanInitiate(c.ku, c.sp2.largestAcked) != nil) {
+        if (c.state == 1 && (Qtx.skuCanInitiate(c.ku, c.sp2.largestAcked)) != nil) {
             return (queueFrame(rotateTxKeys(c), 2, QFrame.fping), true)
         } else {
             return (c, nil)
@@ -2847,7 +2847,7 @@ enum AcrQuic {
     private static func checkHsDeadline(_ c: QConn, _ now: Int64) -> QConn {
         if (!(c.client != nil) &&
             c.state == 0 &&
-            Qtx.connIdleExpired(now, c.lastRx, c.cfg.idleMs, nil, 0, c.born, hsTimeoutNs(c)) != nil) {
+            (Qtx.connIdleExpired(now, c.lastRx, c.cfg.idleMs, nil, 0, c.born, hsTimeoutNs(c))) != nil) {
             return qconnWithState(c, 3)
         } else {
             return c
@@ -3180,7 +3180,7 @@ enum AcrQuic {
         let dl = dlMin(pendDeadline(ep.waiters, -1), (st == nil ? -1 : st.deadline))
         let ms = (dl < 0 ? 60000 : imax(0, imin(60000, ((dl - now) + 999999) / 1000000)))
         if (st != nil && (Int64(ep.live.count) == 0 || (st.deadline <= now && ep.kills >= 10))) {
-            let clean = (Int64(ep.live.count) == 0 && Qtx.stopReaderGeneric(rd, 10) != nil)
+            let clean = (Int64(ep.live.count) == 0 && (Qtx.stopReaderGeneric(rd, 10)) != nil)
             if clean != nil {
                 AcrNet.acrUdpClose(ep.fd)
             }

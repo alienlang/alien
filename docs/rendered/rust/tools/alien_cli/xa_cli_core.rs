@@ -1125,7 +1125,7 @@ pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing
                 xac_realpath_loop(next_p, rem, hops, true, trail)
             } else if rem.is_none() {
                 xac_realpath_loop(next_p, None, hops, None, trail)
-            } else if ((!st.is_none()) && (!(nth(3, st)).is_none())) {
+            } else if ((!st.is_none()) && (!((nth(3, st)).is_none()))) {
                 xac_realpath_loop(next_p, rem, hops, None, trail)
             } else {
                 None
@@ -1465,7 +1465,7 @@ fn xac_staging_dir_safe_for_file_p(dir: String) -> bool {
     if ((dir == "/tmp") || (dir == "/var/tmp") || (dir == "/dev/shm")) {
         let st = xac_try_lstat(dir);
         if (!st.is_none()) {
-            if (!(nth(3, st)).is_none()) {
+            if (!((nth(3, st)).is_none())) {
                 {
                     let mode = nth(2, st);
                     if ((mode & 61440) == 16384) {
@@ -1487,7 +1487,7 @@ fn xac_staging_dir_safe_for_file_p(dir: String) -> bool {
     } else {
         let st = xac_try_stat(dir);
         if (!st.is_none()) {
-            if (!(nth(3, st)).is_none()) {
+            if (!((nth(3, st)).is_none())) {
                 {
                     let mode = nth(2, st);
                     if ((mode & 61440) == 16384) {
@@ -3637,7 +3637,7 @@ fn xac_warn_push_match_free(cls: Val, target: String, ctors: XacStrSet, stk: Vec
         if pairp(cl) {
             let dflts = xac_warn_collect_pat_dflts(vec![head(cl)], None);
             let s1 = xac_warn_push_qlist(dflts, 0, stk);
-            let s2 = if (!(xac_warn_bind_pat_stk(vec![head(cl)], ctors, HashMap::new())).contains_key(target)) {
+            let s2 = if (!((xac_warn_bind_pat_stk(vec![head(cl)], ctors, HashMap::new())).contains_key(target))) {
                 xac_warn_push_qlist(tail(cl), 0, s1)
             } else {
                 s1

@@ -53,7 +53,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ argc: Any?, _ args: Any?,
     } else if hd == "__xa_uniq" {
         if argc < 2 {
             return xaAirLCont(["err", "air-lower: malformed __xa_uniq"], kstk, st)
-        } else if (inTail != nil || !(wantMv == 1) || !stringp(args.0) || xaCcBorrowReadP(nth(1, args)) != nil) {
+        } else if (inTail != nil || !(wantMv == 1) || !stringp(args.0) || (xaCcBorrowReadP(nth(1, args))) != nil) {
             return xaAirLEval(nth(1, args), env, inTail, wantMv, kstk, st)
         } else {
             return xaAirLEval(nth(1, args), env, nil, 1, (["uniq-mark", args.0], kstk), st)
@@ -171,7 +171,7 @@ func xaAirLEvalCallLiteral(_ expr: Any?, _ hd: Any?, _ argc: Any?, _ args: Any?,
         } else {
             let nf = nth(1, args)
             let tagSym = xaAirLUnwrapTagSym(nth(2, args))
-            if (!numberp(nf) || f64p(nf) || nf < 0 || !(xaAirLFixnumFits(nf + 1) != nil)) {
+            if (!numberp(nf) || f64p(nf) || nf < 0 || !((xaAirLFixnumFits(nf + 1)) != nil)) {
                 return xaAirLCont(["err", "air-lower: " + hn + " expects valid field count"], kstk, st)
             } else if !symbolp(tagSym) {
                 return xaAirLCont(["err", "air-lower: " + hn + " expects quoted symbol tag"], kstk, st)
@@ -428,7 +428,7 @@ func xaAirLEvalCallRegion(_ hd: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _
 
 /// Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ kstk: Any?, _ st: Any?) -> Any? {
-    if (argc > 1030 && !(xaBiAliasP(hn) != nil) && xaSbHasP(hn, env) != nil) {
+    if (argc > 1030 && !(xaBiAliasP(hn) != nil) && (xaSbHasP(hn, env)) != nil) {
         return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
     } else if (argc > 1031 &&
         (hn == "__xa_b_funcall" ||
@@ -452,7 +452,7 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
                 !(args.0 == true) &&
                 ({
                     let fnm = symbolToString(args.0)
-                    let sig = ((xaBiAliasP(fnm) != nil || xaSbHasP(fnm, env) != nil) ? nil : xaSbGetVal(fnm, fnSigs))
+                    let sig = ((xaBiAliasP(fnm) != nil || (xaSbHasP(fnm, env)) != nil) ? nil : xaSbGetVal(fnm, fnSigs))
                     return (sig != nil && xaListLen(args.1) == nth(0, sig))
                 }())) {
                 let fnm = symbolToString(args.0)
@@ -468,7 +468,7 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             } else if (tag == "prim-call-rt" &&
                 nth(0, data) == "rt_b_apply" &&
                 inTail != nil &&
-                xaAirLApplySpreadP(args, env, fnSigs) != nil) {
+                (xaAirLApplySpreadP(args, env, fnSigs)) != nil) {
                 return xaAirLEval(
                     (stringToSymbol("__xa_b_funcall"), xaAirLApplySpreadArgs(args, nil)),
                     env,
@@ -480,7 +480,7 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             } else if (tag == "prim-call-rt" &&
                 nth(0, data) == "rt_b_apply" &&
                 argc == 2 &&
-                xaAirLApplyVecP("apply", args, env, st) != nil) {
+                (xaAirLApplyVecP("apply", args, env, st)) != nil) {
                 return xaAirLEvalArgs(args.1, env, "prim-call-rt", ["rt_b_list_to_vec", nil, inTail, wantMv], kstk, st)
             } else if (tag == "prim-call-rt" &&
                 hn == "apply" &&
@@ -493,7 +493,7 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
                 xaAirLStCstack(st) == nil &&
                 (xaAirLPureCloOkP(st) != nil ||
                     (nth(1, data)) != nil ||
-                    xaAirLDirectCalleeSymP(args.0, env, fnSigs) != nil) &&
+                    (xaAirLDirectCalleeSymP(args.0, env, fnSigs)) != nil) &&
                 ({
                     let tg = xaAirLTailRetguardKind(st)
                     return (tg == nil || stringp(tg))
@@ -519,12 +519,12 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
             } else if (tag == "prim-call-rt" &&
                 nth(0, data) == "rt_b_reverse" &&
                 argc == 1 &&
-                xaAirLFbipVarP(0, args.0, env, st) != nil) {
+                (xaAirLFbipVarP(0, args.0, env, st)) != nil) {
                 return xaAirLEvalArgs(args, env, "prim-call-rt", ["rt_fbip_reverse", nil, inTail, wantMv], kstk, st)
             } else if (tag == "prim-h" &&
                 nth(0, data) == "h.map.put" &&
                 argc == 3 &&
-                xaAirLFbipVarP(1, args.0, env, st) != nil) {
+                (xaAirLFbipVarP(1, args.0, env, st)) != nil) {
                 return xaAirLEvalArgs(args, env, "prim-call-rt", ["rt_fbip_map_put", nil, inTail, wantMv], kstk, st)
             } else if (argc == 1 &&
                 ((tag == "prim-h" && nth(0, data) == "h.vec.len") ||
@@ -557,7 +557,7 @@ func xaAirLEvalCallPlanned(_ hd: Any?, _ hn: Any?, _ argc: Any?, _ args: Any?, _
                 return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
             } else if ((tag == "prim-h" || tag == "prim-call-rt") &&
                 (argc == 3 ||
-                    stringEqAt(xaBiName(hn), 0, "strbuf-") != nil ||
+                    (stringEqAt(xaBiName(hn), 0, "strbuf-")) != nil ||
                     xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0 ||
                     (argc == 4 && xaBiName(hn) == "u8-vec-fill") ||
                     (argc == 5 && xaBiName(hn) == "u8-vec-copy-str-2d")) &&
@@ -623,7 +623,7 @@ func xaAirLFbipVarP(_ kindIdx: Any?, _ argExpr: Any?, _ env: Any?, _ st: Any?) -
             return nil
         } else {
             let vh = xaSbGetVal(symbolToString(argExpr), env)
-            return (stringp(vh) && xaSbHasP(vh, fm) != nil)
+            return (stringp(vh) && (xaSbHasP(vh, fm)) != nil)
         }
     }
 }
@@ -677,13 +677,13 @@ func xaAirLUniqBind(_ st: Any?, _ nm: Any?, _ v: Any?) -> Any? {
     let pm = xaAirLNthOrNil(fb, 4)
     if !stringp(v) {
         return st
-    } else if (pm != nil && xaSbHasP(v, pm) != nil) {
+    } else if (pm != nil && (xaSbHasP(v, pm)) != nil) {
         return xaAirLStSetFbipAt(
             xaAirLStSetFbipAt(st, 4, pm.filter { $0.key != v }),
             3,
             xaSbPut(xaAirLUniqKey(nm, v), xaSbGetVal(v, pm), (um == nil ? [:] : um))
         )
-    } else if (um != nil && xaSbHasP(xaAirLUniqKey(nm, v), um) != nil) {
+    } else if (um != nil && (xaSbHasP(xaAirLUniqKey(nm, v), um)) != nil) {
         return xaAirLStSetFbipAt(st, 3, um.filter { $0.key != xaAirLUniqKey(nm, v) })
     } else {
         return st
@@ -699,9 +699,9 @@ func xaAirLRefineOwnCopy(_ sym: Any?, _ v: Any?, _ nv: Any?, _ st: Any?) -> Any?
     let mm = xaAirLNthOrNil(fb, 1)
     let um = xaAirLNthOrNil(fb, 3)
     let uk = xaAirLUniqKey(sym, v)
-    let st1 = ((rm != nil && xaSbHasP(v, rm) != nil) ? xaAirLStSetFbipAt(st, 0, xaSbPut(nv, true, rm)) : st)
-    let st2 = ((mm != nil && xaSbHasP(v, mm) != nil) ? xaAirLStSetFbipAt(st1, 1, xaSbPut(nv, true, mm)) : st1)
-    if (um != nil && xaSbHasP(uk, um) != nil) {
+    let st1 = ((rm != nil && (xaSbHasP(v, rm)) != nil) ? xaAirLStSetFbipAt(st, 0, xaSbPut(nv, true, rm)) : st)
+    let st2 = ((mm != nil && (xaSbHasP(v, mm)) != nil) ? xaAirLStSetFbipAt(st1, 1, xaSbPut(nv, true, mm)) : st1)
+    if (um != nil && (xaSbHasP(uk, um)) != nil) {
         return xaAirLStSetFbipAt(st2, 3, xaSbPut(xaAirLUniqKey(sym, nv), xaSbGetVal(uk, um), um))
     } else {
         return st2
@@ -842,7 +842,7 @@ func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
 
 /// Argument index of the container an ownership-preserving update builtin returns, else -1.
 func xaAirLUniqUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
-    if (xaStrbufUpdateP(bn, argc) != nil || (argc == 1 && bn == "strbuf-clear!")) {
+    if ((xaStrbufUpdateP(bn, argc)) != nil || (argc == 1 && bn == "strbuf-clear!")) {
         return 0
     } else if (argc == 3 && bn == "f64-vec-axpy") {
         return 2
@@ -891,7 +891,9 @@ func xaAirLApplyVecP(_ bn: Any?, _ args: Any?, _ env: Any?, _ st: Any?) -> Any? 
         ({
             let fnm = symbolToString(args.0)
             return (fnm == "__xa_b_vec" ||
-                (fnm == "vec" && !(xaSbHasP(fnm, env) != nil) && !(xaSbHasP(fnm, xaAirLStFnsigs(st)) != nil)))
+                (fnm == "vec" &&
+                    !((xaSbHasP(fnm, env)) != nil) &&
+                    !((xaSbHasP(fnm, xaAirLStFnsigs(st))) != nil)))
         }()))
 }
 
@@ -929,8 +931,8 @@ func xaAirLStInheritUret(_ st: Any?, _ stLam: Any?) -> Any? {
 /// dead after the call.
 func xaAirLFbipUpdLbl(_ hn: Any?, _ args: Any?, _ env: Any?, _ st: Any?) -> Any? {
     let bn = xaBiName(hn)
-    if (stringEqAt(bn, 0, "strbuf-") != nil &&
-        (xaStrbufUpdateP(bn, xaListLen(args)) != nil ||
+    if ((stringEqAt(bn, 0, "strbuf-")) != nil &&
+        ((xaStrbufUpdateP(bn, xaListLen(args))) != nil ||
             ((bn == "strbuf-clear!" || bn == "strbuf-to-str") && xaListLen(args) == 1))) {
         if xaAirLUniqExprBase(args.0, env, st) == "strbuf" {
             return "rt_fbip" + sub(nth(1, xaBuiltinInfo(bn)), 4, Int64((nth(1, xaBuiltinInfo(bn))).count))
@@ -1041,8 +1043,8 @@ func xaAirLCmodFbipPnamesLoop(_ fname: Any?, _ pnames: Any?, _ cmod: Any?, _ rAc
             fname,
             pnames.1,
             cmod,
-            (xaO2ParamRlinP(fname, pn, cmod) != nil ? (pn, rAcc) : rAcc),
-            (xaO2ParamMlinP(fname, pn, cmod) != nil ? (pn, mAcc) : mAcc)
+            ((xaO2ParamRlinP(fname, pn, cmod)) != nil ? (pn, rAcc) : rAcc),
+            ((xaO2ParamMlinP(fname, pn, cmod)) != nil ? (pn, mAcc) : mAcc)
         )
     }
 }
@@ -1250,7 +1252,7 @@ func xaAirLEval(_ expr: Any?, _ env: Any?, _ inTail: Any?, _ wantMv: Any?, _ kst
                 }
             } else if (xaAirLBuiltinSymP(bnm) != nil &&
                 bnm == "ffi-ext-bytes-wrap" &&
-                xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != nil) {
+                (xaSbHasP(" ?wasm", xaAirLStFnsigs(st))) != nil) {
                 return xaAirLCont(["err", "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
             } else if xaAirLBuiltinSymP(bnm) != nil {
                 let bi = xaAirLRtBuiltin(bnm)
@@ -1792,7 +1794,7 @@ private func xaAirLContCondJoinHf(_ vres: Any?, _ fr: Any?, _ rem: Any?, _ st: A
                 "cond-done",
                 nth(1, vres),
                 nth(2, vres),
-                (hadF != nil || nth(3, vres) != nil),
+                (hadF != nil || (nth(3, vres)) != nil),
                 nth(4, vres),
                 origEnv
             ],
@@ -1817,7 +1819,7 @@ private func xaAirLContCondJoinHt(_ vres: Any?, _ fr: Any?, _ rem: Any?, _ st: A
             [
                 "cond-done",
                 nth(1, vres),
-                (hadT != nil || nth(2, vres) != nil),
+                (hadT != nil || (nth(2, vres)) != nil),
                 nth(3, vres),
                 origEnv,
                 nth(5, vres)
@@ -2946,7 +2948,7 @@ func xaAirLBindBodyParamsLoop(_ params: Any?, _ bnames: Any?, _ env: Any?, _ bpa
 func xaAirLParamsHaveFactsP(_ params: Any?) -> Any? {
     if params == nil {
         return nil
-    } else if xaAirVInListP(["kind", "f64"], nth(2, params.0)) != nil {
+    } else if (xaAirVInListP(["kind", "f64"], nth(2, params.0))) != nil {
         return true
     } else {
         return xaAirLParamsHaveFactsP(params.1)
@@ -3286,7 +3288,7 @@ func xaAirLS1PureP(_ stk: Any?) -> Any? {
             }
         } else if (hn == "" || hn == "__xa_b_error") {
             return nil
-        } else if (xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames()) != nil ||
+        } else if ((xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames())) != nil ||
             (Int64(hn.count) > 10 && sub(hn, 0, 10) == "__xa_recg_")) {
             return xaAirLS1PureP(xaAppendFast(e.1, stk.1))
         } else {
@@ -3314,7 +3316,7 @@ func xaAirLS1Peel(_ e: Any?, _ acc: Any?) -> Any? {
         xaAirProperListP(e) != nil &&
         xaListLen(e) == 4 &&
         e.0 == "if" &&
-        xaAirLS1ErrP(nth(3, e)) != nil) {
+        (xaAirLS1ErrP(nth(3, e))) != nil) {
         return xaAirLS1Peel(nth(2, e), (nth(1, e), acc))
     } else {
         return (reverse(acc), e)
@@ -3383,7 +3385,7 @@ func xaAirLS1Plan(_ fname: Any?, _ body: Any?, _ params: Any?, _ rawPnames: Any?
         if (gs == nil ||
             !(xaAirLHasNonnilP(gmask) != nil) ||
             !(xaAirLS1PureP(gs) != nil) ||
-            !(xaAirLS1MentionsP([pc.1], stringToSymbol(fname)) != nil)) {
+            !((xaAirLS1MentionsP([pc.1], stringToSymbol(fname))) != nil)) {
             return nil
         } else {
             return ([xaAirLS1Wrap(reverse(gs), ["__xa_self_hdr", pc.1])], ["self1", gmask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil])
@@ -3528,7 +3530,7 @@ func xaAirLS1SelfJump(_ vnames: Any?, _ cvargs: Any?, _ selfTgt: Any?, _ st: Any
     let plan = xaAirLStSelf1(st)
     if (plan != nil &&
         stringp(nth(5, plan)) &&
-        xaAirLS1VerbatimP(vnames, nth(6, plan), nth(1, plan)) != nil) {
+        (xaAirLS1VerbatimP(vnames, nth(6, plan), nth(1, plan))) != nil) {
         return xaAirLCloseBlk(
             xaAirMkTerm(
                 "jump",
@@ -3548,7 +3550,7 @@ func xaAirLS1SelfJump(_ vnames: Any?, _ cvargs: Any?, _ selfTgt: Any?, _ st: Any
 
 /// Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
 func xaAirLS1MarkHdr(_ rawBlks: Any?, _ plan: Any?) -> Any? {
-    if (plan == nil || !(nth(7, plan) != nil)) {
+    if (plan == nil || !((nth(7, plan)) != nil)) {
         return rawBlks
     } else {
         return xaAirLS1MarkLoop(rawBlks, nth(5, plan), nil)
@@ -3720,7 +3722,7 @@ func xaAirLHasBackEdgeDfs(_ stk: Any?, _ vis: Any?, _ onStk: Any?, _ blocks: Any
         } else {
             let s = rem.0
             let nstk = ((b, rem.1), stk.1)
-            if xaSbHasP(s, onStk) != nil {
+            if (xaSbHasP(s, onStk)) != nil {
                 return true
             } else if (xaSbHasP(s, vis)) == nil {
                 return xaAirLHasBackEdgeDfs(
@@ -3759,7 +3761,7 @@ func xaAirLFnLocalInfo(_ fn: Any?, _ fnMap: Any?, _ privP: Any?) -> Any? {
     let loopDiv = ({
         if (nb <= 0 || !((leff0 & 64) == 0)) {
             return 0
-        } else if xaAirLHasBackEdgeFastP(blocks, blkidx) != nil {
+        } else if (xaAirLHasBackEdgeFastP(blocks, blkidx)) != nil {
             return 64
         } else {
             return 0
@@ -3890,7 +3892,7 @@ func xaAirLTarjanDfs(_ dfsStk: Any?, _ leffM: Any?, _ adjM: Any?, _ idxM: Any?, 
                     xaSbPut(v, true, onScc),
                     effM
                 )
-            } else if xaSbHasP(v, onScc) != nil {
+            } else if (xaSbHasP(v, onScc)) != nil {
                 let uLow = xaSbGetVal(u, lowM)
                 let low1 = (vIdx < uLow ? xaSbPut(u, vIdx, lowM) : lowM)
                 return xaAirLTarjanDfs(dfs1, leffM, adjM, idxM, low1, nextIdx, sccStk, onScc, effM)
@@ -3941,7 +3943,7 @@ func xaAirLTarjanOuter(_ infos: Any?, _ leffM: Any?, _ adjM: Any?, _ idxM: Any?,
         return effM
     } else {
         let u = nth(0, infos.0)
-        if xaSbHasP(u, idxM) != nil {
+        if (xaSbHasP(u, idxM)) != nil {
             return xaAirLTarjanOuter(infos.1, leffM, adjM, idxM, lowM, nextIdx, sccStk, onScc, effM)
         } else {
             let ah = xaSbGet(u, adjM)

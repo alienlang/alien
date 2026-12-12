@@ -966,8 +966,8 @@ func xarKtWrapRecv(s string) string {
 		return "null"
 	} else {
 		c0 := alAt(s, 0)
-		c1 := alAt(s, alWrap((n - 1)))
-		if ((c0 == 45) || (alTruthy(xarStrContainsP(s, " ")) && (!((c0 == 40) && (c1 == 41))))) {
+		if ((c0 == 45) ||
+			(alTruthy(xarStrContainsP(s, " ")) && (!(alTruthy(xarBalancedWrapP(s, 40, 41)))))) {
 			return alCat("(", s, ")")
 		} else {
 			return s
@@ -1157,7 +1157,7 @@ func xarKtRenderCond(expr any, env any, stbl any) string {
 		if alTruthy(xarKtBoolExprP(expr, env, stbl)) {
 			return s
 		} else {
-			return alCat(s, " != null")
+			return alCat(xarKtWrapRecv(s), " != null")
 		}
 	}
 }

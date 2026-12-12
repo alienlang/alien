@@ -2273,7 +2273,7 @@ pub fn xa_air_h2l_op_known_fix_p(opnd: Val, valtbl: Val, blocks: Val) -> Val {
         let vn = xa_air_v_op_arg1(opnd);
         al_or(
             xa_air_v_chain_has_fact_loop(vn, "fix", valtbl, blocks, HashMap::new(), 0),
-            || (!(xa_air_h2l_const_fixnum(opnd, valtbl, blocks)).is_none())
+            || (!((xa_air_h2l_const_fixnum(opnd, valtbl, blocks)).is_none()))
         )
     } else {
         None
@@ -4463,8 +4463,8 @@ pub fn xa_air_h2l_scan_meta_u(blocks: Val, b: i64, nb: i64, insts: Val, i: i64, 
             )
         };
         let next_cls = (if (al_truthy(&(next_region)) || (next_refs.len() > 0)) { sym("none") } else { (if al_eq(cls, sym("fbip")) { cls } else { (if al_truthy(&(xa_air_h2l_vs_fbip_p(op, args))) { sym("fbip") } else { (if (al_eq(cls, sym("none")) &&
-            ((!(xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none()) ||
-                (!(xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)).is_none()))) { sym("ok") } else { cls }) }) }) });
+            ((!((xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)).is_none())) ||
+                (!((xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)).is_none())))) { sym("ok") } else { cls }) }) }) });
         xa_air_h2l_scan_meta_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, subst, valtbl, emap, next_refs, next_region, next_cls)
     } else if (b >= nb) {
         vec![cons(emap, irefs), region, cls]

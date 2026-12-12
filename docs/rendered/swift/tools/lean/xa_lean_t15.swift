@@ -76,7 +76,7 @@ private func xalT15FindSym(_ stk: Any?, _ needle: String) -> Any? {
         }
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        xalStrContainsP(stringDowncase(String(stk.0)), needle) != nil) {
+        (xalStrContainsP(stringDowncase(String(stk.0)), needle)) != nil) {
         return stk.0
     } else {
         return xalT15FindSym(stk.1, needle)
@@ -202,7 +202,8 @@ private func xalT15NestedRecP(_ ty: Any?, _ rc: Any?, _ top: Bool, _ depth: Int6
         return !top
     } else if (symbolp(ty) && ty != nil) {
         let s = stringDowncase(String(ty))
-        return ((!top && (rc[0].index(forKey: s) != nil)) || (!top && stringEqAt(s, 0, xalT15RecPfx()) != nil))
+        return ((!top && (rc[0].index(forKey: s) != nil)) ||
+            (!top && (stringEqAt(s, 0, xalT15RecPfx())) != nil))
     } else if (pairp(ty) && ty.0 == "quote") {
         return nil
     } else if (pairp(ty) && xalProperListP(ty) != nil) {
@@ -681,7 +682,7 @@ private func xalT15SpaceDecls(_ forms: Any?) -> Any? {
     } else {
         let f = forms.0
         let hit = ({
-            if member(f.0, ["struct", "defstruct", "data", "type", "newtype"]) != nil {
+            if (member(f.0, ["struct", "defstruct", "data", "type", "newtype"])) != nil {
                 return xalT15SpaceIn([cadr(f)])
             } else if f.0 == "trait" {
                 return xalT15SpaceIn([cadr(f), xalT15AssocNames(cddr(f))])
@@ -993,7 +994,7 @@ private func xalT15ChkSupers(_ ss: Any?, _ tps: Any?, _ tn: String) -> Any? {
 private func xalT15AllIn(_ xs: Any?, _ ys: Any?) -> Bool {
     if xs == nil {
         return true
-    } else if member(xs.0, ys) != nil {
+    } else if (member(xs.0, ys)) != nil {
         return xalT15AllIn(xs.1, ys)
     } else {
         return nil
@@ -1070,7 +1071,7 @@ private func xalT15WildP(_ aty: Any?) -> Bool {
 func xalT15Match(_ pty: Any?, _ aty: Any?, _ vars: Any?, _ bm: Any?, _ assocs: Any?) -> Any? {
     if xalT15WildP(aty) {
         return (true, bm)
-    } else if (symbolp(pty) && pty != nil && member(String(pty), vars) != nil) {
+    } else if (symbolp(pty) && pty != nil && (member(String(pty), vars)) != nil) {
         if !(bm.index(forKey: String(pty)) != nil) {
             return (true, bm.merging([String(pty): aty]) { _, new in new })
         } else if xalT15Tkey(bm[String(pty)]) == xalT15Tkey(aty) {
@@ -1323,7 +1324,7 @@ private func xalT15Pdecls(_ ds: Any?, _ acc: Any?) -> Any? {
 private func xalT15PatVars(_ ps: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
     if !pairp(ps) {
         return acc
-    } else if (symbolp(ps.0) && ps.0 != nil && member(String(ps.0), vars) != nil) {
+    } else if (symbolp(ps.0) && ps.0 != nil && (member(String(ps.0), vars)) != nil) {
         return xalT15PatVars(ps.1, vars, (String(ps.0), acc))
     } else if pairp(ps.0) {
         return xalT15PatVars(ps.1, vars, xalT15PatVars(ps.0.1, vars, acc))
@@ -1347,7 +1348,7 @@ private func xalT15FirstDup(_ xs: Any?, _ seen: [String: Bool]) -> Any? {
 private func xalT15AnchoredP(_ ps: Any?, _ vars: Any?) -> Bool {
     if !pairp(ps) {
         return nil
-    } else if (symbolp(ps.0) && member(String(ps.0), vars) != nil) {
+    } else if (symbolp(ps.0) && (member(String(ps.0), vars)) != nil) {
         return xalT15AnchoredP(ps.1, vars)
     } else {
         return true
@@ -1545,10 +1546,10 @@ private func xalT15MaBody(_ e: Any?, _ fn: Any?) -> Any? {
         return e
     } else if e.0 == "quote" {
         return e
-    } else if (member(e.0, ["let", "let*"]) != nil && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
+    } else if ((member(e.0, ["let", "let*"])) != nil && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
         return (e.0, (xalT15MaBinders(cadr(e), fn), xalT15MaBodyList(cddr(e), fn)))
     } else if (e.0 == "lambda" && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
-        return ("lambda", (xalT15MaParams(cadr(e), fn), ((pairp(cddr(e)) && xalArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1)) ? (nth(2, e), (fn(nth(3, e)), xalT15MaBodyList(cddr(e).1.1, fn))) : xalT15MaBodyList(cddr(e), fn))))
+        return ("lambda", (xalT15MaParams(cadr(e), fn), ((pairp(cddr(e)) && (xalArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1)) ? (nth(2, e), (fn(nth(3, e)), xalT15MaBodyList(cddr(e).1.1, fn))) : xalT15MaBodyList(cddr(e), fn))))
     } else {
         return (e.0, xalT15MaBodyList(e.1, fn))
     }
@@ -1567,9 +1568,9 @@ private func xalT15MaBinders(_ bs: Any?, _ fn: Any?) -> Any? {
 
 /// Two impl target positions unify (a bare impl variable unifies with anything).
 private func xalT15UnifyPos(_ p: Any?, _ q: Any?, _ vp: Any?, _ vq: Any?) -> Bool {
-    if (symbolp(p) && p != nil && member(String(p), vp) != nil) {
+    if (symbolp(p) && p != nil && (member(String(p), vp)) != nil) {
         return true
-    } else if (symbolp(q) && q != nil && member(String(q), vq) != nil) {
+    } else if (symbolp(q) && q != nil && (member(String(q), vq)) != nil) {
         return true
     } else if (pairp(p) && pairp(q) && p.0 == q.0 && xalProperListLen(p) == xalProperListLen(q)) {
         return xalT15UnifyList(p.1, q.1, vp, vq)
@@ -1801,7 +1802,7 @@ private func xalT15LegacyOnlyP(_ cs: Any?, _ vars: Any?, _ gt: Any?) -> Bool {
         !(cs.0.0 == "=") &&
         !(gt[0].index(forKey: stringDowncase(String(cs.0.0))) != nil) &&
         symbolp(cadr(cs.0)) &&
-        member(String(cadr(cs.0)), vars) != nil) {
+        (member(String(cadr(cs.0)), vars)) != nil) {
         return xalT15LegacyOnlyP(cs.1, vars, gt)
     } else {
         return nil
@@ -1982,7 +1983,7 @@ private func xalT15ExtInsts(_ args: Any?, _ vars: Any?, _ s: Any?, _ `is`: Any?,
 private func xalT15ExtLegacy(_ v: String, _ s: Any?, _ keys: Any?, _ acc: Any?) -> Any? {
     if keys == nil {
         return acc
-    } else if stringEqAt(keys.0, 0, "ctor:") != nil {
+    } else if (stringEqAt(keys.0, 0, "ctor:")) != nil {
         return xalT15ExtLegacy(v, s, keys.1, acc)
     } else {
         let pr = tryParseLisp(keys.0)
@@ -2019,8 +2020,8 @@ private func xalT15VarsIn(_ stk: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
         return xalT15VarsIn((stk.0.0, (stk.0.1, stk.1)), vars, acc)
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        member(String(stk.0), vars) != nil &&
-        !(member(String(stk.0), acc) != nil)) {
+        (member(String(stk.0), vars)) != nil &&
+        !((member(String(stk.0), acc)) != nil)) {
         return xalT15VarsIn(stk.1, vars, (String(stk.0), acc))
     } else {
         return xalT15VarsIn(stk.1, vars, acc)
@@ -2124,7 +2125,7 @@ private func xalT15Comps(_ tuple: Any?) -> String {
 
 /// Name of a generic's instance at a solution tuple.
 func xalT15GenInstName(_ g: String, _ tuple: Any?) -> Any? {
-    return sym(g + "__xt15_" + (tuple == nil ? "unit" : xalT15Comps(tuple)))
+    return sym(g + "__xt15_" + ((tuple == nil ? "unit" : xalT15Comps(tuple))))
 }
 
 /// Walker results: `(vec t expr type nil)`, or `(vec nil msg nil need)` where `need` names a missing instance
@@ -2389,13 +2390,13 @@ func xalT15Tw(_ e: Any?, _ env: Any?, _ want: Any?, _ gt: Any?) -> Any? {
         }
     } else if (env.index(forKey: e.0) != nil) {
         return xalT15TwPlain(e, env, gt)
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         return xalT15TwLet(e, env, want, gt)
-    } else if member(e.0, ["bind", "mv-let", "match", "case"]) != nil {
+    } else if (member(e.0, ["bind", "mv-let", "match", "case"])) != nil {
         return xalT15TwScoped(e, env, gt)
     } else if e.0 == "lambda" {
         return xalT15TwLambda(e, env, gt)
-    } else if member(e.0, ["if", "progn", "when", "unless"]) != nil {
+    } else if (member(e.0, ["if", "progn", "when", "unless"])) != nil {
         return xalT15TwCtl(e, env, want, gt)
     } else if e.0 == "cond" {
         return xalT15TwCond(e, env, want, gt)
@@ -2728,7 +2729,7 @@ private func xalT15TwLambda(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
     if !(pairp(e.1) && xalProperListP(cadr(e)) != nil) {
         return xalT15TwPlain(e, env, gt)
     } else {
-        let hasRet = (pairp(cddr(e)) && xalArrowSymP(nth(2, e)) != nil && pairp(cddr(e).1))
+        let hasRet = (pairp(cddr(e)) && (xalArrowSymP(nth(2, e))) != nil && pairp(cddr(e).1))
         let head = (hasRet != nil ? ["lambda", cadr(e), nth(2, e), nth(3, e)] : ["lambda", cadr(e)])
         let body = (hasRet != nil ? cddr(e).1.1 : cddr(e))
         let r = xalT15TwTails(
@@ -2749,7 +2750,7 @@ private func xalT15TwLambda(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
 
 /// Rewrite one def's contracts and body under its parameter types, the return type being the body's expectation.
 func xalT15TwDef(_ d: Any?, _ gt: Any?) -> Any? {
-    if !(xalProperListP(d) != nil && xalProperListLen(d) >= 4 && xalProperListP(nth(2, d)) != nil) {
+    if !(xalProperListP(d) != nil && xalProperListLen(d) >= 4 && (xalProperListP(nth(2, d))) != nil) {
         return xalT15Wok(d, nil)
     } else {
         let sp = xalT15SplitTail(cddr(d).1)
@@ -2852,7 +2853,7 @@ private func xalT15EmitGen(_ gr: Any?, _ sols: Any?, _ gt: Any?, _ acc: Any?) ->
 private func xalT15FreeVars(_ vars: Any?, _ cvars: Any?) -> Any? {
     if vars == nil {
         return nil
-    } else if member(vars.0, cvars) != nil {
+    } else if (member(vars.0, cvars)) != nil {
         return xalT15FreeVars(vars.1, cvars)
     } else {
         return (vars.0, xalT15FreeVars(vars.1, cvars))
@@ -2900,7 +2901,7 @@ private func xalT15EmitForm(_ f: Any?, _ gt: Any?) -> Any? {
         } else {
             return xalT15Wok([r[1]], nil)
         }
-    } else if (member(f.0, ["impl", "trait"]) != nil && xalProperListP(f) != nil) {
+    } else if ((member(f.0, ["impl", "trait"])) != nil && xalProperListP(f) != nil) {
         let r = xalT15TwMembers(f.1, gt, nil)
         if r[0] == nil {
             return r
@@ -3063,7 +3064,7 @@ private func xalT15CollectPsigs(_ forms: Any?, _ gt: Any?, _ sigs: Any?) -> Any?
     } else if (pairp(forms.0) &&
         xalT15cDefHeadP(forms.0.0) &&
         xalProperListLen(forms.0) >= 4 &&
-        xalProperListP(nth(2, forms.0)) != nil &&
+        (xalProperListP(nth(2, forms.0))) != nil &&
         !(xalT15GenP(cadr(forms.0), gt))) {
         let f = forms.0
         let hdr = cadr(f)
@@ -3137,7 +3138,7 @@ private func xalT15BodyAnnots(_ stk: Any?, _ acc: Any?) -> Any? {
         return xalT15BodyAnnots(stk.1, acc)
     } else if stk.0.0 == "quote" {
         return xalT15BodyAnnots(stk.1, acc)
-    } else if (member(stk.0.0, ["let", "let*"]) != nil && pairp(stk.0.1)) {
+    } else if ((member(stk.0.0, ["let", "let*"])) != nil && pairp(stk.0.1)) {
         return xalT15BodyAnnots(xalAppendFast(cddr(stk.0), stk.1), xalT15BinderTys(cadr(stk.0), acc))
     } else if (stk.0.0 == "lambda" && pairp(stk.0.1)) {
         return xalT15BodyAnnots(
@@ -3208,7 +3209,7 @@ private func xalT15PimplCands(_ pats: Any?, _ vars: Any?, _ dem: Any?) -> Any? {
 private func xalT15PosCands(_ p: Any?, _ vars: Any?, _ dem: Any?, _ acc: Any?) -> Any? {
     if dem == nil {
         return acc
-    } else if (xalT15Match(p, dem.0, vars, [:], [:])).0 != nil {
+    } else if ((xalT15Match(p, dem.0, vars, [:], [:])).0) != nil {
         return xalT15PosCands(p, vars, dem.1, (dem.0, acc))
     } else {
         return xalT15PosCands(p, vars, dem.1, acc)
@@ -3375,7 +3376,7 @@ private func xalT15SomeInstOf(_ pi: Any?, _ `is`: Any?) -> Bool {
     if `is` == nil {
         return nil
     } else if (`is`.0[4] == "param" &&
-        (xalT15MatchList(pi[2], `is`.0[1], xalT15MapCar(pi[1]), [:], [:])).0 != nil) {
+        ((xalT15MatchList(pi[2], `is`.0[1], xalT15MapCar(pi[1]), [:], [:])).0) != nil) {
         return true
     } else {
         return xalT15SomeInstOf(pi, `is`.1)
@@ -3512,7 +3513,7 @@ func xalT15Traits(_ forms: Any?) -> Any? {
 /// True for a generated record shape type name: `__xal_rec_` followed only by lowercase hex digits and `_`, so the
 /// Lean predicate name spliced from it can never carry other Lean text.
 func xalT15RecSymOkP(_ s: String) -> Bool {
-    return (Int64(s.count) > 10 && stringEqAt(s, 0, "__xal_rec_") != nil && xalT15HexishP(s, 10))
+    return (Int64(s.count) > 10 && (stringEqAt(s, 0, "__xal_rec_")) != nil && xalT15HexishP(s, 10))
 }
 
 /// Loop of xal-t15-rec-sym-ok-p over the suffix bytes.
@@ -3659,7 +3660,7 @@ private func xalT15cRingOpP(_ s: Any?) -> Bool {
 private func xalT15cReservedP(_ nm: Any?) -> Bool {
     return (xalPureBuiltinP(nm) != nil ||
         xalPureSpecialP(nm) != nil ||
-        stringEqAt(stringDowncase(String(nm)), 0, "__") != nil ||
+        (stringEqAt(stringDowncase(String(nm)), 0, "__")) != nil ||
         (member(
             stringDowncase(String(nm)),
             ["type", "trait", "impl", "result", "t", "nil", "_", "record"]
@@ -3681,19 +3682,19 @@ func xalT15FieldGuard(_ ty: Any?) -> Any? {
     let s = (symbolp(ty) ? stringDowncase(String(ty)) : "")
     if ty == nil {
         return nil
-    } else if (symbolp(ty) && stringEqAt(s, 0, xalT15RecPfx()) != nil) {
+    } else if (symbolp(ty) && (stringEqAt(s, 0, xalT15RecPfx())) != nil) {
         return "aIsRec_" + sub(s, Int64(xalT15RecPfx().count), Int64(s.count))
-    } else if member(s, ["bool", "boolean", "any", "val"]) != nil {
+    } else if (member(s, ["bool", "boolean", "any", "val"])) != nil {
         return nil
-    } else if member(s, ["i64", "fixnum"]) != nil {
+    } else if (member(s, ["i64", "fixnum"])) != nil {
         return "aIn61"
-    } else if member(s, ["int", "integer"]) != nil {
+    } else if (member(s, ["int", "integer"])) != nil {
         return "aIsInt"
-    } else if member(s, ["num", "number"]) != nil {
+    } else if (member(s, ["num", "number"])) != nil {
         return "aIsNum"
-    } else if member(s, ["str", "string"]) != nil {
+    } else if (member(s, ["str", "string"])) != nil {
         return "aIsStr"
-    } else if member(s, ["sym", "symbol"]) != nil {
+    } else if (member(s, ["sym", "symbol"])) != nil {
         return "aIsSym"
     } else if s == "map" {
         return "aIsMap"
@@ -3701,7 +3702,7 @@ func xalT15FieldGuard(_ ty: Any?) -> Any? {
         return "aIsList"
     } else if s == "pair" {
         return "aIsPair"
-    } else if member(s, ["vec", "vector"]) != nil {
+    } else if (member(s, ["vec", "vector"])) != nil {
         return "aIsVec"
     } else if (pairp(ty) && xalT15Is(ty.0, "?") && pairp(ty.1)) {
         let g = xalT15FieldGuard(cadr(ty))
@@ -3790,7 +3791,7 @@ func xalT15RecPredDef(_ ri: Any?) -> Any? {
 /// Lean Bool of one refinement predicate over the field read `rd`: comparisons of the binder with integer
 /// literals combined by and/or/not; anything else is `'bad` (fail closed).
 func xalT15RefLean(_ p: Any?, _ rd: String) -> Any? {
-    if (pairp(p) && member(p.0, ["and", "or"]) != nil && pairp(p.1)) {
+    if (pairp(p) && (member(p.0, ["and", "or"])) != nil && pairp(p.1)) {
         return xalT15RefLeanJoin(p.1, rd, (p.0 == "and" ? " && " : " || "), nil)
     } else if (pairp(p) && p.0 == "not" && pairp(p.1) && cddr(p) == nil) {
         let r = xalT15RefLean(cadr(p), rd)
@@ -3800,12 +3801,12 @@ func xalT15RefLean(_ p: Any?, _ rd: String) -> Any? {
             return "(!" + r + ")"
         }
     } else if (pairp(p) &&
-        member(p.0, ["<", "<=", ">", ">=", "="]) != nil &&
+        (member(p.0, ["<", "<=", ">", ">=", "="])) != nil &&
         xalProperListLen(p) == 3 &&
         cadr(p) == "__xal_fld" &&
         numberp(nth(2, p)) &&
         !(f64p(nth(2, p)))) {
-        return "(match " + rd + " with | AVal.int x => decide (x " + (p.0 == "=" ? "=" : String(p.0)) + " " + String(nth(2, p)) + ") | _ => false)"
+        return "(match " + rd + " with | AVal.int x => decide (x " + ((p.0 == "=" ? "=" : String(p.0))) + " " + String(nth(2, p)) + ") | _ => false)"
     } else {
         return "bad"
     }
@@ -3978,28 +3979,28 @@ private func xalT15Lkeys(_ fs: Any?, _ acc: String) -> String {
 /// Check one record operation on a record-typed variable; nil when it is modelled, else the diagnostic.
 private func xalT15LchkOp(_ op: Any?, _ ri: Any?, _ rest: Any?) -> Any? {
     let s = stringDowncase(String(op))
-    if member(s, ["map-keys", "map-vals"]) != nil {
+    if (member(s, ["map-keys", "map-vals"])) != nil {
         return "Unmodelled record operation: " + s + " of a record"
-    } else if member(s, ["len", "map-len"]) != nil {
+    } else if (member(s, ["len", "map-len"])) != nil {
         if ri[1] != nil {
             return nil
         } else {
             return "Unmodelled record operation: len of an open record"
         }
-    } else if member(s, ["map-merge"]) != nil {
+    } else if (member(s, ["map-merge"])) != nil {
         return nil
     } else if !(pairp(rest) && xalT15LitKey(rest.0) != nil) {
         return "Unmodelled record operation: dynamic key in " + s
     } else {
         let k = xalT15LitKey(rest.0)
         let f = xalT15Lfield(ri, k)
-        if (f == nil && member(s, ["put", "map-put"]) != nil) {
+        if (f == nil && (member(s, ["put", "map-put"])) != nil) {
             return "Type error: record has no key " + k + " (declared keys: " + xalT15Lkeys(ri[2], "") + ")"
         } else if (f == nil && !(ri[1] != nil)) {
             return "Unmodelled record operation: undeclared key " + k + " of an open record in " + s
-        } else if (f == nil && member(s, ["get", "map-get", "get-or", "map-get-or"]) != nil) {
+        } else if (f == nil && (member(s, ["get", "map-get", "get-or", "map-get-or"])) != nil) {
             return "Type error: record has no key " + k + " (declared keys: " + xalT15Lkeys(ri[2], "") + ")"
-        } else if (f != nil && f[1] != nil && member(s, ["del", "map-del"]) != nil) {
+        } else if (f != nil && f[1] != nil && (member(s, ["del", "map-del"])) != nil) {
             return "Type error: cannot delete required record key " + k
         } else {
             return nil
@@ -4041,7 +4042,7 @@ private func xalT15LchkMissing(_ fs: Any?, _ seen: Any?) -> Any? {
 private func xalT15LchkInto(_ e: Any?, _ nm: String, _ vars: Any?, _ rc: Any?, _ binder: Bool) -> Any? {
     if (pairp(e) && e.0 == "map") {
         return xalT15LchkLit(e.1, rc[1][nm], [:])
-    } else if (pairp(e) && member(e.0, ["funcall", "apply"]) != nil) {
+    } else if (pairp(e) && (member(e.0, ["funcall", "apply"])) != nil) {
         return "Unmodelled record operation: record obtained from a closure result"
     } else if (binder && !(xalT15Lkind(e, vars, rc) == nm)) {
         return "Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter"
@@ -4064,7 +4065,7 @@ func xalT15Lkind(_ e: Any?, _ vars: Any?, _ rc: Any?) -> Any? {
         return nil
     } else if (vars.index(forKey: e.0) != nil) {
         return nil
-    } else if (member(e.0, ["put", "map-put", "del", "map-del"]) != nil && pairp(e.1)) {
+    } else if ((member(e.0, ["put", "map-put", "del", "map-del"])) != nil && pairp(e.1)) {
         return xalT15Lkind(cadr(e), vars, rc)
     } else if ((vars[" sigs", default: [:]]).index(forKey: stringDowncase(String(e.0))) != nil) {
         return (vars[" sigs"])[stringDowncase(String(e.0))]
@@ -4086,7 +4087,7 @@ func xalT15Lchk(_ e: Any?, _ vars: Any?, _ rc: Any?) -> Any? {
         return nil
     } else if e.0 == "quote" {
         return nil
-    } else if (member(e.0, ["let", "let*"]) != nil && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
+    } else if ((member(e.0, ["let", "let*"])) != nil && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
         return xalT15LchkLet(cadr(e), cddr(e), vars, vars, rc, e.0 == "let*")
     } else if (e.0 == "lambda" && pairp(e.1) && xalProperListP(cadr(e)) != nil) {
         return xalT15LchkList(cddr(e), xalT15LbindParams(cadr(e), rc, vars), rc)
@@ -4094,7 +4095,7 @@ func xalT15Lchk(_ e: Any?, _ vars: Any?, _ rc: Any?) -> Any? {
         !(vars.index(forKey: e.0) != nil) &&
         pairp(e.1) &&
         stringp(xalT15Lkind(cadr(e), vars, rc)) &&
-        member(
+        (member(
             e.0,
             [
                 "get",
@@ -4113,7 +4114,7 @@ func xalT15Lchk(_ e: Any?, _ vars: Any?, _ rc: Any?) -> Any? {
                 "map-vals",
                 "map-merge"
             ]
-        ) != nil) {
+        )) != nil) {
         let bad = xalT15LchkOp(e.0, rc[1][xalT15Lkind(cadr(e), vars, rc)], cddr(e))
         if bad == nil {
             return xalT15LchkList(e.1, vars, rc)
@@ -4248,7 +4249,7 @@ private func xalT15NestedRefRecErr(_ ps: Any?, _ rt: Any?, _ rc: Any?) -> Any? {
 
 /// Check one def's record operations and attach refined-record boundary contracts for Wave-T18D.
 private func xalT15LrecDef(_ f: Any?, _ rc: Any?, _ sigs: Any?) -> Any? {
-    if !(xalProperListP(f) != nil && xalProperListLen(f) >= 4 && xalProperListP(nth(2, f)) != nil) {
+    if !(xalProperListP(f) != nil && xalProperListLen(f) >= 4 && (xalProperListP(nth(2, f))) != nil) {
         return (true, f)
     } else {
         let ps = nth(2, f)
@@ -4287,7 +4288,7 @@ private func xalT15Lsigs(_ forms: Any?, _ rc: Any?, _ acc: Any?) -> Any? {
             ({
                 if (pairp(f) && xalT15cDefHeadP(f.0)) {
                     return xalT15LsigOne(f, rc, acc)
-                } else if (pairp(f) && member(f.0, ["impl", "trait"]) != nil && xalProperListP(f) != nil) {
+                } else if (pairp(f) && (member(f.0, ["impl", "trait"])) != nil && xalProperListP(f) != nil) {
                     return xalT15Lsigs(f.1, rc, acc)
                 } else {
                     return acc
@@ -4333,13 +4334,13 @@ private func xalT15LrecForms(_ forms: Any?, _ rc: Any?, _ sigs: Any?, _ acc: Any
         let f = forms.0
         if (pairp(f) && xalT15cDefHeadP(f.0)) {
             return xalLetOk((nf(xalT15LrecDef(f, rc, sigs)))(), xalT15LrecForms(forms.1, rc, sigs, (nf, acc)))
-        } else if (pairp(f) && member(f.0, ["impl", "trait"]) != nil && xalProperListP(f) != nil) {
+        } else if (pairp(f) && (member(f.0, ["impl", "trait"])) != nil && xalProperListP(f) != nil) {
             return xalLetOk(
                 (ms(xalT15LrecMembers(f.1, rc, sigs, nil)))(),
                 xalT15LrecForms(forms.1, rc, sigs, ((f.0, ms), acc))
             )
         } else if (pairp(f) &&
-            member(f.0, ["struct", "data", "defstruct"]) != nil &&
+            (member(f.0, ["struct", "data", "defstruct"])) != nil &&
             xalProperListP(f) != nil &&
             xalT15ContainsRefRecP(cddr(f), rc)) {
             return (nil, "Unmodelled record operation: refined record inside " + String(f.0) + " declaration")

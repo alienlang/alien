@@ -136,41 +136,41 @@ private fun xalStPrepT12(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
             } else {
                 val p = tmpDir + "/t12_types.lean"
                 val thms = xalStCountOcc(leanCode, "\ntheorem ", 0L, 0L)
-                val hasModel = (xalStrContainsP(leanCode, "theorem code_spec") != null &&
-                    xalStrContainsP(leanCode, "__xal_var_m = (AVal.sym \"delete\")") != null &&
-                    xalStrContainsP(leanCode, "__xal_var_m = (AVal.sym \"put\")") != null &&
-                    xalStrContainsP(leanCode, "theorem okid_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem catchall_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem pairkeys_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem clamp1_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem clamp2_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem privok_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem mkep_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem epport_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem epdown_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem mkiv_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem ivhi_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem setport_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem mkb_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem at2_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem pid1_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem t12m_pid2_spec") != null &&
-                    xalStrContainsP(leanCode, "def mixal ") != null &&
-                    xalStrContainsP(leanCode, "theorem code2_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem mkboxed_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem copyv_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem u8at_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem fok_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem f32ok_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem callsym_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem calllit_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem callbr_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem main_spec") != null &&
-                    xalStrContainsP(leanCode, "(okid_typed (AVal.sym \"ok\"))") != null &&
-                    xalStrContainsP(leanCode, "(code_typed (AVal.sym \"post\"))") != null &&
-                    xalStrContainsP(leanCode, "def litv_typed") != null)
-                val noFalseKey = !(xalStrContainsP(leanCode, "inductive Method") != null)
-                val noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != null)
+                val hasModel = ((xalStrContainsP(leanCode, "theorem code_spec")) != null &&
+                    (xalStrContainsP(leanCode, "__xal_var_m = (AVal.sym \"delete\")")) != null &&
+                    (xalStrContainsP(leanCode, "__xal_var_m = (AVal.sym \"put\")")) != null &&
+                    (xalStrContainsP(leanCode, "theorem okid_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem catchall_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem pairkeys_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem clamp1_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem clamp2_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem privok_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem mkep_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem epport_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem epdown_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem mkiv_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem ivhi_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem setport_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem mkb_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem at2_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem pid1_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem t12m_pid2_spec")) != null &&
+                    (xalStrContainsP(leanCode, "def mixal ")) != null &&
+                    (xalStrContainsP(leanCode, "theorem code2_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem mkboxed_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem copyv_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem u8at_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem fok_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem f32ok_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem callsym_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem calllit_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem callbr_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem main_spec")) != null &&
+                    (xalStrContainsP(leanCode, "(okid_typed (AVal.sym \"ok\"))")) != null &&
+                    (xalStrContainsP(leanCode, "(code_typed (AVal.sym \"post\"))")) != null &&
+                    (xalStrContainsP(leanCode, "def litv_typed")) != null)
+                val noFalseKey = !((xalStrContainsP(leanCode, "inductive Method")) != null)
+                val noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != null)
                 val nr = run {
                     writeFile(p, leanCode)
                     xalStPrepNegBatches(xalStT12KernelNegs(), tmpDir, "T12Neg", 0L, null, null)
@@ -353,7 +353,7 @@ private fun xalStPrepT14(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
             } else {
                 val p = tmpDir + "/t14_match.lean"
                 val thms = xalStCountOcc(leanCode, "\ntheorem ", 0L, 0L)
-                val good = (xalStT14ModelP(leanCode) && !(xalStrContainsP(leanCode, "sorry") != null))
+                val good = (xalStT14ModelP(leanCode) && !((xalStrContainsP(leanCode, "sorry")) != null))
                 val nr = run {
                     writeFile(p, leanCode)
                     xalStPrepNegBatches(xalStT14KernelNegs(), tmpDir, "T14Neg", 0L, null, null)
@@ -391,7 +391,7 @@ private fun xalStFinishT14(leanBin: Any?, tmpDir: Any?, prep: Any?, resMap: Any?
             val kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, st[5], usePre)
             val pass = (rc == 0L &&
                 st[3] != null &&
-                xalStNoSorryAxP(out, err) != null &&
+                (xalStNoSorryAxP(out, err)) != null &&
                 noWarn != null &&
                 kernOk != null)
             return xalStReport(

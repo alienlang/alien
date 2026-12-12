@@ -6,7 +6,7 @@ fun xaMtySpecP(q: Any?): Any? {
     return (pairp(q) &&
         symbolp(q.first) &&
         q.first != null &&
-        xaStrIn(
+        (xaStrIn(
             q.first.toString(),
             "__xa_many",
             "__xa_mty",
@@ -16,7 +16,7 @@ fun xaMtySpecP(q: Any?): Any? {
             "__xa_mdflt",
             "__xa_mfld",
             "__xa_mchk"
-        ) != null)
+        )) != null)
 }
 
 // Spec of a Wave-T18 marker `(__xa_uniq nil e nil (quote spec))` given its argument list, else nil.
@@ -29,7 +29,7 @@ fun xaMtyMarkerSpec(args: Any?): Any? {
         pairp(args.second.second.second) &&
         args.second.second.second.second == null) {
         val q = nth(3L, args)
-        if (pairp(q) && q.first == "quote" && pairp(q.second) && xaMtySpecP(nth(1L, q)) != null) {
+        if (pairp(q) && q.first == "quote" && pairp(q.second) && (xaMtySpecP(nth(1L, q))) != null) {
             return nth(1L, q)
         } else {
             return null
@@ -43,7 +43,7 @@ fun xaMtyMarkerSpec(args: Any?): Any? {
 // default); the other markers wrap compiler reads the legacy pass leaves unknown.
 fun xaMtyLegacyInnerP(args: Any?): Any? {
     val spec = xaMtyMarkerSpec(args)
-    return (pairp(spec) && xaStrIn(spec.first.toString(), "__xa_mexh", "__xa_mdflt") != null)
+    return (pairp(spec) && (xaStrIn(spec.first.toString(), "__xa_mexh", "__xa_mdflt")) != null)
 }
 
 // Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
@@ -64,7 +64,7 @@ fun xaMtyMembersLoop(stk: Any?, subst: Any?, acc: Any?): Any? {
             (pairp(d) && d.first == "u") -> {
                 return xaMtyMembersLoop(Pair(nth(1L, d), Pair(nth(2L, d), rem)), subst, acc)
             }
-            xaGtypOrMemberP(d, acc) != null -> {
+            (xaGtypOrMemberP(d, acc)) != null -> {
                 return xaMtyMembersLoop(rem, subst, acc)
             }
             else -> {
@@ -114,7 +114,7 @@ fun xaMtyVarClasses(rawvars: Any?, acc: Any?): Any? {
 // Classes of a nominal: one per variant for an ADT, `"S"` for a struct.
 fun xaMtyNomClasses(nm: Any?, st0: Any?): Any? {
     val tm = xaSbGetVal(" ?typmeta:" + nm, st0)
-    if (pairp(tm) && nth(3L, tm) != null) {
+    if (pairp(tm) && (nth(3L, tm)) != null) {
         return xaMtyVarClasses(nth(2L, tm), null)
     } else {
         return listOf("S")
@@ -130,13 +130,13 @@ fun xaMtyBaseClasses(m: Any?, st0: Any?): Any? {
         xaNtCodeP(m) != null -> {
             return xaMtyNtClasses(xaNtCodeName(m), st0)
         }
-        xaStrIn(m, "i64", "fixnum") != null -> {
+        (xaStrIn(m, "i64", "fixnum")) != null -> {
             return listOf("FIX")
         }
-        xaStrIn(m, "int", "integer") != null -> {
+        (xaStrIn(m, "int", "integer")) != null -> {
             return listOf("FIX", "BIG")
         }
-        xaStrIn(m, "num", "number") != null -> {
+        (xaStrIn(m, "num", "number")) != null -> {
             return listOf("FIX", "BIG", "F64")
         }
         m == "f64" -> {
@@ -163,7 +163,7 @@ fun xaMtyBaseClasses(m: Any?, st0: Any?): Any? {
         m == "pair" -> {
             return listOf("PAIR")
         }
-        xaStrIn(m, "vec", "tuple") != null -> {
+        (xaStrIn(m, "vec", "tuple")) != null -> {
             return listOf("VEC")
         }
         m == "pvec" -> {
@@ -268,7 +268,7 @@ fun xaMtyNtTestAllP(c: Any?): Any? {
 // Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
 // its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
 fun xaMtyNtRtMember(m: Any?, st0: Any?): Any? {
-    if (xaMtyNtMemberP(m, st0) != null) {
+    if ((xaMtyNtMemberP(m, st0)) != null) {
         return xaNteNameCode(if (stringp(m)) xaNtCodeName(m) else nth(1L, m), st0)
     } else {
         return m
@@ -329,7 +329,7 @@ fun xaMtyClasses(m: Any?, st0: Any?): Any? {
                 nm == "pair" -> {
                     return listOf("PAIR")
                 }
-                xaStrIn(nm, "vec", "tuple") != null -> {
+                (xaStrIn(nm, "vec", "tuple")) != null -> {
                     return listOf("VEC")
                 }
                 nm == "pvec" -> {
@@ -338,7 +338,7 @@ fun xaMtyClasses(m: Any?, st0: Any?): Any? {
                 nm == "map" -> {
                     return listOf("MAP")
                 }
-                xaStrIn(nm, "pid", "future") != null -> {
+                (xaStrIn(nm, "pid", "future")) != null -> {
                     return listOf("K:" + nm)
                 }
                 else -> {
@@ -404,7 +404,7 @@ fun xaMtyHasAnyP(atoms: Any?): Any? {
 
 // True when string `s` starts with `pfx`.
 fun xaMtyPfxP(s: Any?, pfx: Any?): Any? {
-    return (stringp(s) && s.size >= pfx.size && stringEqAt(s, 0L, pfx) != null)
+    return (stringp(s) && s.size >= pfx.size && (stringEqAt(s, 0L, pfx)) != null)
 }
 
 // Evaluates a raw pattern type into `(term . refined-p)`; the expander wraps types naming a refined alias in
@@ -431,7 +431,7 @@ fun xaMtySubP(m: Any?, tm: Any?, cx: Any?): Any? {
         m == tm -> {
             return true
         }
-        xaMtyHolesP(listOf(m), nth(0L, cx), 0L) != null -> {
+        (xaMtyHolesP(listOf(m), nth(0L, cx), 0L)) != null -> {
             return null
         }
         else -> {
@@ -454,18 +454,18 @@ fun xaMtyHolesP(stk: Any?, subst: Any?, n: Any?): Any? {
                 return true
             }
             (pairp(d) &&
-                xaStrIn(d.first, "g", "h", "m") != null &&
+                (xaStrIn(d.first, "g", "h", "m")) != null &&
                 pairp(d.second) &&
                 pairp(d.second.second)) -> {
-                if (xaMpatMemberEqualP(null, nth(2L, d)) != null ||
-                    xaMpatMemberEqualP("__het__", nth(2L, d)) != null) {
+                if ((xaMpatMemberEqualP(null, nth(2L, d))) != null ||
+                    (xaMpatMemberEqualP("__het__", nth(2L, d))) != null) {
                     return true
                 } else {
                     return xaMtyHolesP(xaAppendFast(nth(2L, d), rem), subst, n + 1L)
                 }
             }
             (pairp(d) && d.first == "fn") -> {
-                if (xaMpatMemberEqualP(null, nth(1L, d)) != null || (nth(2L, d)) == null) {
+                if ((xaMpatMemberEqualP(null, nth(1L, d))) != null || (nth(2L, d)) == null) {
                     return true
                 } else {
                     return xaMtyHolesP(Pair(nth(2L, d), xaAppendFast(nth(1L, d), rem)), subst, n + 1L)
@@ -478,14 +478,14 @@ fun xaMtyHolesP(stk: Any?, subst: Any?, n: Any?): Any? {
                     return xaMtyHolesP(Pair(nth(2L, d), rem), subst, n + 1L)
                 }
             }
-            (pairp(d) && xaStrIn(d.first, "?", "or", "u") != null) -> {
+            (pairp(d) && (xaStrIn(d.first, "?", "or", "u")) != null) -> {
                 return xaMtyHolesP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, n + 1L)
             }
             (pairp(d) && d.first == "uv") -> {
                 return true
             }
             (stringp(d) &&
-                xaStrIn(d, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future") != null) -> {
+                (xaStrIn(d, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future")) != null) -> {
                 return true
             }
             else -> {
@@ -497,8 +497,8 @@ fun xaMtyHolesP(stk: Any?, subst: Any?, n: Any?): Any? {
 
 // True when a type carries an effect claim of either polarity (what a runtime test cannot check).
 fun xaMtyClaimP(t0: Any?, subst: Any?): Any? {
-    return (xaGtypEffClaimPolP(listOf(Pair(t0, true)), subst, 0L) != null ||
-        xaGtypEffClaimPolP(listOf(Pair(t0, null)), subst, 0L) != null)
+    return ((xaGtypEffClaimPolP(listOf(Pair(t0, true)), subst, 0L)) != null ||
+        (xaGtypEffClaimPolP(listOf(Pair(t0, null)), subst, 0L)) != null)
 }
 
 // Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
@@ -515,7 +515,7 @@ fun xaMtyExactLoop(stk: Any?, cx: Any?): Any? {
             d == null -> {
                 return xaMtyExactLoop(rem, cx)
             }
-            (pairp(d) && xaStrIn(d.first, "?", "or", "u") != null) -> {
+            (pairp(d) && (xaStrIn(d.first, "?", "or", "u")) != null) -> {
                 return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0L, cx)), rem), cx)
             }
             xaNtCodeP(d) != null -> {
@@ -536,7 +536,7 @@ fun xaMtyExactLoop(stk: Any?, cx: Any?): Any? {
                     return xaMtyExactLoop(rem, cx)
                 }
             }
-            (pairp(d) && d.first == "g" && xaGtrecNameP(nth(1L, d)) != null) -> {
+            (pairp(d) && d.first == "g" && (xaGtrecNameP(nth(1L, d))) != null) -> {
                 val fv = xaGtrecFlat(d, nth(0L, cx))
                 if (xaGtrecFRow(fv) == null) {
                     return xaMtyExactLoop(xaMtyFieldTypes(xaGtrecFFields(fv), rem), cx)
@@ -564,12 +564,12 @@ fun xaMtyFieldTypes(fs: Any?, rem: Any?): Any? {
 fun xaMtyExactP(tm: Any?, refined: Any?, cx: Any?): Any? {
     return (refined == null &&
         (xaMtyClaimP(tm, nth(0L, cx))) == null &&
-        xaMtyExactLoop(listOf(tm), cx) != null)
+        (xaMtyExactLoop(listOf(tm), cx)) != null)
 }
 
 // Classes the plain-vector predicate `vecp` passes.
 fun xaMtyVecpClsP(cls: Any?): Any? {
-    return (cls == "VEC" || cls == "S" || cls == "PVEC" || xaMtyPfxP(cls, "D:") != null)
+    return (cls == "VEC" || cls == "S" || cls == "PVEC" || (xaMtyPfxP(cls, "D:")) != null)
 }
 
 // True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
@@ -597,7 +597,7 @@ fun xaMtyHdrMemsP(ms: Any?, hk: Any?, st0: Any?): Any? {
         ms == null -> {
             return null
         }
-        (ms.first == "__het__" || xaMtyHdrClsP(xaMtyClasses(ms.first, st0), hk) != null) -> {
+        (ms.first == "__het__" || (xaMtyHdrClsP(xaMtyClasses(ms.first, st0), hk)) != null) -> {
             return true
         }
         else -> {
@@ -614,8 +614,9 @@ fun xaMtyHdrClsP(cs: Any?, hk: Any?): Any? {
             return null
         }
         (cs.first == "ANY" ||
-            (!(hk == "D") && (xaStrIn(cs.first, "SYM", "T") != null || xaMtyPfxP(cs.first, "SYM:") != null)) ||
-            (!(hk == "S") && xaStrIn(cs.first, "FIX", "BIG") != null)) -> {
+            (!(hk == "D") &&
+                ((xaStrIn(cs.first, "SYM", "T")) != null || (xaMtyPfxP(cs.first, "SYM:")) != null)) ||
+            (!(hk == "S") && (xaStrIn(cs.first, "FIX", "BIG")) != null)) -> {
             return true
         }
         else -> {
@@ -632,7 +633,7 @@ fun xaMtyHdrKind(nm: Any?, cx: Any?): Any? {
         pairp(tm) == null -> {
             return "B"
         }
-        nth(3L, tm) != null -> {
+        (nth(3L, tm)) != null -> {
             return "D"
         }
         else -> {
@@ -644,8 +645,8 @@ fun xaMtyHdrKind(nm: Any?, cx: Any?): Any? {
 // Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
 // runtime test sees it), plus plain vectors that may hold its header (forgeries).
 fun xaMtyNomMayP(nm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
-    return ((cls == "VEC" && xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) != null) ||
-        (xaMtyRtNomP(m, nm, nth(1L, cx)) != null && (cls == "S" || xaMtyPfxP(cls, "D:") != null)))
+    return ((cls == "VEC" && (xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx)) != null) ||
+        ((xaMtyRtNomP(m, nm, nth(1L, cx))) != null && (cls == "S" || (xaMtyPfxP(cls, "D:")) != null)))
 }
 
 // Predicate inclusion for a base-type string member `tm` of a pattern type.
@@ -654,13 +655,13 @@ fun xaMtyStrMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         xaNtCodeP(tm) != null -> {
             return xaMtyNtMayP(xaNtCodeName(tm), m, cls, cx)
         }
-        xaStrIn(tm, "i64", "fixnum") != null -> {
+        (xaStrIn(tm, "i64", "fixnum")) != null -> {
             return cls == "FIX"
         }
-        xaStrIn(tm, "int", "integer") != null -> {
+        (xaStrIn(tm, "int", "integer")) != null -> {
             return xaStrIn(cls, "FIX", "BIG")
         }
-        xaStrIn(tm, "num", "number") != null -> {
+        (xaStrIn(tm, "num", "number")) != null -> {
             return xaStrIn(cls, "FIX", "BIG", "F64")
         }
         tm == "f64" -> {
@@ -670,7 +671,7 @@ fun xaMtyStrMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
             return cls == "STR"
         }
         tm == "sym" -> {
-            return (cls == "SYM" || cls == "T" || xaMtyPfxP(cls, "SYM:") != null)
+            return (cls == "SYM" || cls == "T" || (xaMtyPfxP(cls, "SYM:")) != null)
         }
         xaSymLitP(tm) != null -> {
             return (cls == "SYM" || cls == "SYM:" + xaSymLitName(tm))
@@ -687,7 +688,7 @@ fun xaMtyStrMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         tm == "pair" -> {
             return cls == "PAIR"
         }
-        xaStrIn(tm, "vec", "tuple") != null -> {
+        (xaStrIn(tm, "vec", "tuple")) != null -> {
             return xaMtyVecpClsP(cls)
         }
         tm == "pvec" -> {
@@ -710,9 +711,9 @@ fun xaMtyStrMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
 fun xaMtyRecsDisjointP(tm: Any?, m: Any?, cx: Any?): Any? {
     val a = xaGtrecFlat(tm, nth(0L, cx))
     val b = xaGtrecFlat(m, nth(0L, cx))
-    return (xaMtyLacksReqP(xaGtrecFFields(a), b) != null ||
-        xaMtyLacksReqP(xaGtrecFFields(b), a) != null ||
-        xaMtySingClashP(xaGtrecFFields(a), xaGtrecFFields(b), nth(0L, cx)) != null)
+    return ((xaMtyLacksReqP(xaGtrecFFields(a), b)) != null ||
+        (xaMtyLacksReqP(xaGtrecFFields(b), a)) != null ||
+        (xaMtySingClashP(xaGtrecFFields(a), xaGtrecFFields(b), nth(0L, cx))) != null)
 }
 
 // True when closed record view `fv` lacks a key that field list `fs` requires.
@@ -724,7 +725,7 @@ fun xaMtyLacksReqP(fs: Any?, fv: Any?): Any? {
         fs == null -> {
             return null
         }
-        (nth(1L, fs.first) != null && (xaGtrecField(xaGtrecFFields(fv), fs.first.first)) == null) -> {
+        ((nth(1L, fs.first)) != null && (xaGtrecField(xaGtrecFFields(fv), fs.first.first)) == null) -> {
             return true
         }
         else -> {
@@ -753,7 +754,7 @@ fun xaMtySingClashP(`as`: Any?, bs: Any?, subst: Any?): Any? {
 // Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 fun xaMtyTmMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
     when {
-        xaTrdynMtyOpaqueP(tm, m) != null -> {
+        (xaTrdynMtyOpaqueP(tm, m)) != null -> {
             return xaMtyErr(cx, "dyn values are opaque; call a trait method of " + xaTrdynMtyTrait(m))
         }
         tm == null -> {
@@ -777,7 +778,7 @@ fun xaMtyTmMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
                 nm == "pair" -> {
                     return cls == "PAIR"
                 }
-                xaStrIn(nm, "vec", "tuple") != null -> {
+                (xaStrIn(nm, "vec", "tuple")) != null -> {
                     return xaMtyVecpClsP(cls)
                 }
                 nm == "pvec" -> {
@@ -786,7 +787,7 @@ fun xaMtyTmMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
                 nm == "map" -> {
                     return xaStrIn(cls, "MAP", "R")
                 }
-                xaStrIn(nm, "pid", "future") != null -> {
+                (xaStrIn(nm, "pid", "future")) != null -> {
                     return cls == "K:" + nm
                 }
                 (xaNtRep(nm, nth(1L, cx))) != null -> {
@@ -836,11 +837,11 @@ fun xaMtyTmCoversP(tm: Any?, m: Any?, cls: Any?, ex: Any?, cx: Any?): Any? {
         (cls == "VEC" && xaMtyNom(tm) != null) -> {
             return null
         }
-        (cls == "MAP" && pairp(tm) && tm.first == "g" && xaGtrecNameP(nth(1L, tm)) != null) -> {
+        (cls == "MAP" && pairp(tm) && tm.first == "g" && (xaGtrecNameP(nth(1L, tm))) != null) -> {
             return null
         }
         else -> {
-            return ((ex != null && (xaMtyNtMemberP(m, nth(1L, cx))) == null) || xaMtySubP(m, tm, cx) != null)
+            return ((ex != null && (xaMtyNtMemberP(m, nth(1L, cx))) == null) || (xaMtySubP(m, tm, cx)) != null)
         }
     }
 }
@@ -851,7 +852,7 @@ fun xaMtyTmsMayP(tms: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         tms == null -> {
             return null
         }
-        xaMtyTmMayP(tms.first, m, cls, cx) != null -> {
+        (xaMtyTmMayP(tms.first, m, cls, cx)) != null -> {
             return true
         }
         else -> {
@@ -866,7 +867,7 @@ fun xaMtyTmsCoversP(tms: Any?, m: Any?, cls: Any?, ex: Any?, cx: Any?): Any? {
         tms == null -> {
             return null
         }
-        xaMtyTmCoversP(tms.first, m, cls, ex, cx) != null -> {
+        (xaMtyTmCoversP(tms.first, m, cls, ex, cx)) != null -> {
             return true
         }
         else -> {
@@ -884,8 +885,8 @@ fun xaMtyTyInfo(rawt: Any?, cx: Any?): Any? {
 // True when a record pattern summary (fields `fs`, closed flag) can never match record member `m`.
 fun xaMtyPatRecDisjointP(closed: Any?, fs: Any?, m: Any?, cx: Any?): Any? {
     val fv = xaGtrecFlat(m, nth(0L, cx))
-    return ((closed != null && xaMtyOmitsReqP(xaGtrecFFields(fv), fs) != null) ||
-        xaMtyPatKeyClashP(fs, fv, cx) != null)
+    return ((closed != null && (xaMtyOmitsReqP(xaGtrecFFields(fv), fs)) != null) ||
+        (xaMtyPatKeyClashP(fs, fv, cx)) != null)
 }
 
 // True when a closed pattern's field summaries `fs` omit a required key of record fields `rfs`.
@@ -894,7 +895,7 @@ fun xaMtyOmitsReqP(rfs: Any?, fs: Any?): Any? {
         rfs == null -> {
             return null
         }
-        (nth(1L, rfs.first) != null && (assoc(rfs.first.first, fs)) == null) -> {
+        ((nth(1L, rfs.first)) != null && (assoc(rfs.first.first, fs)) == null) -> {
             return true
         }
         else -> {
@@ -980,7 +981,7 @@ fun xaMtySumsMayP(ss: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         ss == null -> {
             return null
         }
-        xaMtySumMayP(ss.first, m, cls, cx) != null -> {
+        (xaMtySumMayP(ss.first, m, cls, cx)) != null -> {
             return true
         }
         else -> {
@@ -1027,12 +1028,12 @@ fun xaMtySumMayP(s: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
             return (cls == "MAP" || (cls == "R" && (xaMtyPatRecDisjointP(nth(1L, s), nth(2L, s), m, cx)) == null))
         }
         k == "var" -> {
-            return ((cls == "VEC" && xaMtyVecSymP(m, "D", cx) != null) ||
-                (cls == "D:" + nth(2L, s) && xaMtyRtNomP(m, nth(1L, s), nth(1L, cx)) != null))
+            return ((cls == "VEC" && (xaMtyVecSymP(m, "D", cx)) != null) ||
+                (cls == "D:" + nth(2L, s) && (xaMtyRtNomP(m, nth(1L, s), nth(1L, cx))) != null))
         }
         k == "struct" -> {
-            return ((cls == "VEC" && xaMtyVecSymP(m, "S", cx) != null) ||
-                (cls == "S" && xaMtyRtNomP(m, nth(1L, s), nth(1L, cx)) != null))
+            return ((cls == "VEC" && (xaMtyVecSymP(m, "S", cx)) != null) ||
+                (cls == "S" && (xaMtyRtNomP(m, nth(1L, s), nth(1L, cx))) != null))
         }
         else -> {
             return true
@@ -1046,7 +1047,7 @@ fun xaMtySumsCoversP(ss: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         ss == null -> {
             return null
         }
-        xaMtySumCoversP(ss.first, m, cls, cx) != null -> {
+        (xaMtySumCoversP(ss.first, m, cls, cx)) != null -> {
             return true
         }
         else -> {
@@ -1075,23 +1076,23 @@ fun xaMtySumCoversP(s: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
             return cls == "SYM:" + nth(1L, s)
         }
         k == "pair" -> {
-            return (nth(1L, s) != null && cls == "PAIR")
+            return ((nth(1L, s)) != null && cls == "PAIR")
         }
         k == "ty" -> {
-            return (nth(2L, s) != null &&
-                run {
+            return ((nth(2L, s)) != null &&
+                (run {
                     val ti = xaMtyTyInfo(nth(1L, s), cx)
                     xaMtyTmsCoversP(ti.first, m, cls, ti.second, cx)
-                } != null)
+                }) != null)
         }
         k == "rec" -> {
             return xaMtyRecCoversP(nth(1L, s), nth(2L, s), m, cls, cx)
         }
         k == "var" -> {
-            return (nth(3L, s) != null && cls == "D:" + nth(2L, s) && xaMtyNom(m) == nth(1L, s))
+            return ((nth(3L, s)) != null && cls == "D:" + nth(2L, s) && xaMtyNom(m) == nth(1L, s))
         }
         k == "struct" -> {
-            return (nth(2L, s) != null && cls == "S" && xaMtyNom(m) == nth(1L, s))
+            return ((nth(2L, s)) != null && cls == "S" && xaMtyNom(m) == nth(1L, s))
         }
         else -> {
             return null
@@ -1113,10 +1114,10 @@ fun xaMtySubOkP(sub: Any?, ft: Any?, cx: Any?): Any? {
             return d == "nil"
         }
         sub.first == "rec" -> {
-            return (xaGtrecTermP(d) != null && xaMtyRecCoversP(nth(1L, sub), nth(2L, sub), d, "R", cx) != null)
+            return (xaGtrecTermP(d) != null && (xaMtyRecCoversP(nth(1L, sub), nth(2L, sub), d, "R", cx)) != null)
         }
         sub.first == "ty" -> {
-            return (nth(2L, sub) != null && xaMtyTyCoversAllP(nth(1L, sub), d, cx) != null)
+            return ((nth(2L, sub)) != null && (xaMtyTyCoversAllP(nth(1L, sub), d, cx)) != null)
         }
         else -> {
             return null
@@ -1137,7 +1138,7 @@ fun xaMtyCoversAtomsP(atoms: Any?, ms: Any?, tms: Any?, ex: Any?, cx: Any?): Any
         atoms == null -> {
             return true
         }
-        xaMtyTmsCoversP(tms, nth(atoms.first.first, ms), atoms.first.second, ex, cx) != null -> {
+        (xaMtyTmsCoversP(tms, nth(atoms.first.first, ms), atoms.first.second, ex, cx)) != null -> {
             return xaMtyCoversAtomsP(atoms.second, ms, tms, ex, cx)
         }
         else -> {
@@ -1161,7 +1162,7 @@ fun xaMtyRecFieldsOkP(fs: Any?, fv: Any?, cx: Any?): Any? {
                         (mode == "opt" &&
                             ((nth(2L, pf)).first == "w" || ((nth(2L, pf)).first == "nil" && xaGtrecFOpen(fv) == null))))
                 }
-                nth(1L, rf) != null -> {
+                (nth(1L, rf)) != null -> {
                     xaMtySubOkP(nth(2L, pf), nth(2L, rf), cx)
                 }
                 mode == "req" -> {
@@ -1175,7 +1176,7 @@ fun xaMtyRecFieldsOkP(fs: Any?, fv: Any?, cx: Any?): Any? {
                 }
             }
         }
-        return (ok != null && xaMtyRecFieldsOkP(fs.second, fv, cx) != null)
+        return (ok != null && (xaMtyRecFieldsOkP(fs.second, fv, cx)) != null)
     }
 }
 
@@ -1204,8 +1205,8 @@ fun xaMtyRecCoversP(closed: Any?, fs: Any?, m: Any?, cls: Any?, cx: Any?): Any? 
         cls == "R" -> {
             val fv = xaGtrecFlat(m, nth(0L, cx))
             return ((!(closed != null) ||
-                    (xaGtrecFOpen(fv) == null && xaMtyAllListedP(xaGtrecFFields(fv), fs) != null)) &&
-                xaMtyRecFieldsOkP(fs, fv, cx) != null)
+                    (xaGtrecFOpen(fv) == null && (xaMtyAllListedP(xaGtrecFFields(fv), fs)) != null)) &&
+                (xaMtyRecFieldsOkP(fs, fv, cx)) != null)
         }
         else -> {
             return null
@@ -1224,7 +1225,7 @@ fun xaMtyUncovered(atoms: Any?, sums: Any?, ms: Any?, cx: Any?, acc: Any?): Any?
             sums,
             ms,
             cx,
-            if (xaMtySumsCoversP(sums, nth(a.first, ms), a.second, cx) != null) acc else Pair(a, acc)
+            if ((xaMtySumsCoversP(sums, nth(a.first, ms), a.second, cx)) != null) acc else Pair(a, acc)
         )
     }
 }
@@ -1235,7 +1236,7 @@ fun xaMtyAnyMayP(s: Any?, atoms: Any?, ms: Any?, cx: Any?): Any? {
         atoms == null -> {
             return null
         }
-        xaMtySumMayP(s, nth(atoms.first.first, ms), atoms.first.second, cx) != null -> {
+        (xaMtySumMayP(s, nth(atoms.first.first, ms), atoms.first.second, cx)) != null -> {
             return true
         }
         else -> {
@@ -1273,10 +1274,10 @@ fun xaMtyAtomDisp(a: Any?, ms: Any?, cx: Any?): Any? {
         cls == "PAIR" -> {
             return "non-empty list"
         }
-        xaMtyPfxP(cls, "SYM:") != null -> {
+        (xaMtyPfxP(cls, "SYM:")) != null -> {
             return "'" + sub(cls, 4L, cls.size)
         }
-        xaMtyPfxP(cls, "D:") != null -> {
+        (xaMtyPfxP(cls, "D:")) != null -> {
             return "variant " + sub(cls, 2L, cls.size) + " of " + xaMtyFmt(m, cx)
         }
         else -> {
@@ -1303,12 +1304,12 @@ fun xaMtyAdmLoop(res: Any?, tms: Any?, term: Any?, ex: Any?, rawt: Any?, ms: Any
         val a = res.first
         val m = nth(a.first, ms)
         val cls = a.second
-        if (xaMtyAdmBadP(m, cls, tms, term, ex, cx) != null) {
+        if ((xaMtyAdmBadP(m, cls, tms, term, ex, cx)) != null) {
             return xaMtyErr(
                 cx,
                 "type pattern " + xaMtyRawDisp(rawt) + " cannot be decided against " + xaMtyFmt(st, cx) + ": " + xaMtyFmt(m, cx) + " passes the same runtime test" + xaMtyAdmHint(
                     m,
-                    (xaMtyNtMemberP(m, nth(1L, cx)) != null || xaMtyNtTmsMayP(tms, m, cls, cx) != null),
+                    ((xaMtyNtMemberP(m, nth(1L, cx))) != null || (xaMtyNtTmsMayP(tms, m, cls, cx)) != null),
                     cx
                 )
             )
@@ -1321,11 +1322,11 @@ fun xaMtyAdmLoop(res: Any?, tms: Any?, term: Any?, ex: Any?, rawt: Any?, ms: Any
 // True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
 // value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
 fun xaMtyAdmBadP(m: Any?, cls: Any?, tms: Any?, term: Any?, ex: Any?, cx: Any?): Any? {
-    return (xaMtyTmsMayP(tms, m, cls, cx) != null &&
+    return ((xaMtyTmsMayP(tms, m, cls, cx)) != null &&
         (cls == "ANY" || (xaMtySubP(m, term, cx)) == null) &&
         (ex == null ||
-            xaMtyNtMemberP(m, nth(1L, cx)) != null ||
-            xaMtyTmsForgeP(tms, m, cls, cx) != null))
+            (xaMtyNtMemberP(m, nth(1L, cx))) != null ||
+            (xaMtyTmsForgeP(tms, m, cls, cx)) != null))
 }
 
 // True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
@@ -1336,7 +1337,7 @@ fun xaMtyTmsForgeP(tms: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         tms == null -> {
             return null
         }
-        xaMtyTmForgeP(tms.first, m, cls, cx) != null -> {
+        (xaMtyTmForgeP(tms.first, m, cls, cx)) != null -> {
             return true
         }
         else -> {
@@ -1349,7 +1350,7 @@ fun xaMtyTmsForgeP(tms: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
 fun xaMtyTmForgeP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
     val nm = xaMtyNom(tm)
     when {
-        xaMtyNtMemberP(tm, nth(1L, cx)) != null -> {
+        (xaMtyNtMemberP(tm, nth(1L, cx))) != null -> {
             return null
         }
         (xaMtyTmMayP(tm, m, cls, cx)) == null -> {
@@ -1358,7 +1359,7 @@ fun xaMtyTmForgeP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         nm != null -> {
             return xaMtyForgeP(nm, null, m, cls, cx)
         }
-        (pairp(tm) && tm.first == "g" && xaGtrecNameP(nth(1L, tm)) != null) -> {
+        (pairp(tm) && tm.first == "g" && (xaGtrecNameP(nth(1L, tm))) != null) -> {
             return xaMtyRecFldBadP(tm, m, cx)
         }
         else -> {
@@ -1381,10 +1382,10 @@ fun xaMtyRecFldLoop(fs: Any?, m: Any?, cx: Any?): Any? {
         fs == null -> {
             return null
         }
-        run {
+        (run {
             val kt = xaMtyKeyType(m, fs.first.first, cx)
-            (!(kt == "none") && xaMtyTypeAdmBadP(nth(2L, fs.first), kt, cx) != null)
-        } != null -> {
+            (!(kt == "none") && (xaMtyTypeAdmBadP(nth(2L, fs.first), kt, cx)) != null)
+        }) != null -> {
             return true
         }
         else -> {
@@ -1402,7 +1403,7 @@ fun xaMtyKeyType(m: Any?, k: Any?, cx: Any?): Any? {
         m == null -> {
             return null
         }
-        (pairp(m) && m.first == "g" && xaGtrecNameP(nth(1L, m)) != null) -> {
+        (pairp(m) && m.first == "g" && (xaGtrecNameP(nth(1L, m))) != null) -> {
             val fv = xaGtrecFlat(m, nth(0L, cx))
             val rf = xaGtrecField(xaGtrecFFields(fv), k)
             when {
@@ -1418,7 +1419,7 @@ fun xaMtyKeyType(m: Any?, k: Any?, cx: Any?): Any? {
             }
         }
         (pairp(m) &&
-            xaStrIn(m.first, "g", "m") != null &&
+            (xaStrIn(m.first, "g", "m")) != null &&
             nth(1L, m) == "map" &&
             pairp((nth(2L, m)).second)) -> {
             if (xaGtypDeref(nth(1L, nth(2L, m)), nth(0L, cx)) == "__het__") {
@@ -1458,7 +1459,7 @@ fun xaMtyAtomsAdmBadP(atoms: Any?, ms: Any?, tms: Any?, tk: Any?, ex: Any?, cx: 
         atoms == null -> {
             return null
         }
-        xaMtyAdmBadP(nth(atoms.first.first, ms), atoms.first.second, tms, tk, ex, cx) != null -> {
+        (xaMtyAdmBadP(nth(atoms.first.first, ms), atoms.first.second, tms, tk, ex, cx)) != null -> {
             return true
         }
         else -> {
@@ -1494,7 +1495,8 @@ fun xaMtyNtTmsMayP(tms: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
         tms == null -> {
             return null
         }
-        (xaMtyNtMemberP(tms.first, nth(1L, cx)) != null && xaMtyTmMayP(tms.first, m, cls, cx) != null) -> {
+        ((xaMtyNtMemberP(tms.first, nth(1L, cx))) != null &&
+            (xaMtyTmMayP(tms.first, m, cls, cx)) != null) -> {
             return true
         }
         else -> {
@@ -1531,7 +1533,7 @@ fun xaMtyNomNtHit(stk: Any?, res: Any?, ms: Any?, cx: Any?): Any? {
         (stk.first.first == "or" && pairp(nth(1L, stk.first))) -> {
             return xaMtyNomNtHit(xaAppendFast(nth(1L, stk.first), stk.second), res, ms, cx)
         }
-        xaStrIn(stk.first.first, "struct", "var", "rec") != null -> {
+        (xaStrIn(stk.first.first, "struct", "var", "rec")) != null -> {
             val a = if (stk.first.first == "rec") xaMtyRecNtAtom(stk.first, res, ms, cx) else xaMtyNomNtAtom(stk.first, res, ms, cx)
             if (a == null) {
                 return xaMtyNomNtHit(stk.second, res, ms, cx)
@@ -1552,7 +1554,7 @@ fun xaMtyRecNtAtom(s: Any?, res: Any?, ms: Any?, cx: Any?): Any? {
         return null
     } else {
         val m = nth(res.first.first, ms)
-        if (xaMtyNtMemberP(m, nth(1L, cx)) != null && xaMtySumMayP(s, m, res.first.second, cx) != null) {
+        if ((xaMtyNtMemberP(m, nth(1L, cx))) != null && (xaMtySumMayP(s, m, res.first.second, cx)) != null) {
             return res.first
         } else {
             return xaMtyRecNtAtom(s, res.second, ms, cx)
@@ -1569,11 +1571,11 @@ fun xaMtyNomNtAtom(s: Any?, res: Any?, ms: Any?, cx: Any?): Any? {
     } else {
         val m = nth(res.first.first, ms)
         val cls = res.first.second
-        if ((xaMtyNtMemberP(m, nth(1L, cx)) != null &&
+        if (((xaMtyNtMemberP(m, nth(1L, cx))) != null &&
                 (cls == "ANY" ||
-                    (xaMtyRtNomP(m, nth(1L, s), nth(1L, cx)) != null &&
+                    ((xaMtyRtNomP(m, nth(1L, s), nth(1L, cx))) != null &&
                         if (s.first == "var") cls == "D:" + nth(2L, s) else cls == "S"))) ||
-            xaMtyNomForgeP(s, m, cls, cx) != null) {
+            (xaMtyNomForgeP(s, m, cls, cx)) != null) {
             return res.first
         } else {
             return xaMtyNomNtAtom(s, res.second, ms, cx)
@@ -1600,18 +1602,18 @@ fun xaMtyForgeP(nm: Any?, v: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
     val nt = xaMtyOpenAdt("struct:" + nm, cx)
     when {
         cls == "VEC" -> {
-            return (xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) != null &&
+            return ((xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx)) != null &&
                 ((xaMtyExactP(nt, null, cx)) == null ||
-                    ((xaMtyRawStructP(nm, cx)) == null && xaMtyVecForgeBadP(nm, v, m, cx) != null)))
+                    ((xaMtyRawStructP(nm, cx)) == null && (xaMtyVecForgeBadP(nm, v, m, cx)) != null)))
         }
         cls == "ANY" -> {
             return (xaMtyRigidP(m) != null ||
                 (m == "__unk__" && (xaMtyRawStructP(nm, cx)) == null) ||
-                xaGtypEffCastBadP(nt, nth(0L, cx)) != null ||
+                (xaGtypEffCastBadP(nt, nth(0L, cx))) != null ||
                 (m == null &&
                     (xaMtyRawStructP(nm, cx)) == null &&
-                    xaGtypSubstStrictP(nth(0L, cx)) != null &&
-                    xaMtyPayloadP(nm, v, cx) != null))
+                    (xaGtypSubstStrictP(nth(0L, cx))) != null &&
+                    (xaMtyPayloadP(nm, v, cx)) != null))
         }
         else -> {
             return null
@@ -1627,7 +1629,7 @@ fun xaMtyPayloadP(nm: Any?, v: Any?, cx: Any?): Any? {
         pairp(tm) == null -> {
             return true
         }
-        nth(3L, tm) != null -> {
+        (nth(3L, tm)) != null -> {
             return xaMtyVarsPayloadP(nth(2L, tm), v)
         }
         else -> {
@@ -1675,7 +1677,7 @@ fun xaMtyRawStructP(nm: Any?, cx: Any?): Any? {
 // arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 // classes of their own (`xa-mty-classes`).
 fun xaMtyRigidP(m: Any?): Any? {
-    return (pairp(m) && !(xaStrIn(m.first, "uv", "g", "m", "h", "fn", "vn") != null))
+    return (pairp(m) && !((xaStrIn(m.first, "uv", "g", "m", "h", "fn", "vn")) != null))
 }
 
 // True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1688,7 +1690,7 @@ fun xaMtyVecForgeBadP(nm: Any?, v: Any?, m: Any?, cx: Any?): Any? {
         pairp(tm) == null -> {
             return true
         }
-        nth(3L, tm) != null -> {
+        (nth(3L, tm)) != null -> {
             return xaMtyVarsBadP(nth(2L, tm), v, nth(1L, tm), m, cx, null)
         }
         else -> {
@@ -1705,7 +1707,7 @@ fun xaMtyVarsBadP(vs: Any?, v: Any?, tps: Any?, m: Any?, cx: Any?, hit: Any?): A
             return (v != null && hit == null)
         }
         (pairp(vs.first) && (v == null || stringDowncase(vs.first.first.toString()) == v)) -> {
-            if (xaMtyFldsBadP(vs.first.second, tps, m, cx) != null) {
+            if ((xaMtyFldsBadP(vs.first.second, tps, m, cx)) != null) {
                 return true
             } else {
                 return xaMtyVarsBadP(vs.second, v, tps, m, cx, true)
@@ -1740,13 +1742,13 @@ fun xaMtyFldsBadP(raws: Any?, tps: Any?, m: Any?, cx: Any?): Any? {
 // newtype, whose base slots are not read here.
 fun xaMtyVecSlots(m: Any?, n: Any?, cx: Any?): Any? {
     when {
-        xaMtyNtMemberP(m, nth(1L, cx)) != null -> {
+        (xaMtyNtMemberP(m, nth(1L, cx))) != null -> {
             return "bad"
         }
-        (pairp(m) && xaStrIn(m.first, "g", "m") != null && nth(1L, m) == "vec" && pairp(nth(2L, m))) -> {
+        (pairp(m) && (xaStrIn(m.first, "g", "m")) != null && nth(1L, m) == "vec" && pairp(nth(2L, m))) -> {
             return xaMtyRepN((nth(2L, m)).first, n, null)
         }
-        (pairp(m) && xaStrIn(m.first, "g", "m") != null && nth(1L, m) == "tuple" && pairp(nth(2L, m))) -> {
+        (pairp(m) && (xaStrIn(m.first, "g", "m")) != null && nth(1L, m) == "tuple" && pairp(nth(2L, m))) -> {
             if (xaListLen(nth(2L, m)) == (n + 1L)) {
                 return (nth(2L, m)).second
             } else {
@@ -1794,7 +1796,7 @@ fun xaMtySlotsOkP(ss: Any?, fs: Any?, cx: Any?): Any? {
         (ss == null || fs == null) -> {
             return true
         }
-        xaMtySlotOkP(ss.first, fs.first, cx) != null -> {
+        (xaMtySlotOkP(ss.first, fs.first, cx)) != null -> {
             return xaMtySlotsOkP(ss.second, fs.second, cx)
         }
         else -> {
@@ -1807,9 +1809,9 @@ fun xaMtySlotsOkP(ss: Any?, fs: Any?, cx: Any?): Any? {
 // `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
 // value cast to the nominal itself is).
 fun xaMtySlotOkP(s: Any?, f: Any?, cx: Any?): Any? {
-    return (xaMtySubP(s, f, cx) != null ||
+    return ((xaMtySubP(s, f, cx)) != null ||
         ((xaGtypSubstStrictP(nth(0L, cx))) == null &&
-            ((xaGtypDeref(s, nth(0L, cx))) == null || xaMtyHolesP(listOf(s), nth(0L, cx), 0L) != null) &&
+            ((xaGtypDeref(s, nth(0L, cx))) == null || (xaMtyHolesP(listOf(s), nth(0L, cx), 0L)) != null) &&
             ((xaGtypUnifyOne(s, f, nth(3L, cx))).first) != null))
 }
 
@@ -1819,7 +1821,7 @@ fun xaMtyRecMembers(ms: Any?, acc: Any?): Any? {
         ms == null -> {
             return reverse(acc)
         }
-        (pairp(ms.first) && ms.first.first == "g" && xaGtrecNameP(nth(1L, ms.first)) != null) -> {
+        (pairp(ms.first) && ms.first.first == "g" && (xaGtrecNameP(nth(1L, ms.first))) != null) -> {
             return xaMtyRecMembers(ms.second, Pair(ms.first, acc))
         }
         else -> {
@@ -1841,7 +1843,7 @@ fun xaMtyChkRecSingle(fs: Any?, r: Any?, cx: Any?): Any? {
             (rf == null && xaGtrecFOpen(fv) == null) -> {
                 return xaMtyErr(cx, "record pattern key " + pf.first + " is not a key of " + xaMtyFmt(r, cx))
             }
-            (rf != null && nth(1L, rf) != null && !(nth(1L, pf) == "req")) -> {
+            (rf != null && (nth(1L, rf)) != null && !(nth(1L, pf) == "req")) -> {
                 return xaMtyErr(cx, "key " + pf.first + " is required in " + xaMtyFmt(r, cx) + "; drop :opt")
             }
             else -> {
@@ -1874,7 +1876,7 @@ fun xaMtyChkRecOptOnly(fs: Any?, r: Any?, cx: Any?): Any? {
     } else {
         val pf = fs.first
         val rf = xaGtrecField(xaGtrecFFields(xaGtrecFlat(r, nth(0L, cx))), pf.first)
-        if (rf != null && nth(1L, rf) != null && !(nth(1L, pf) == "req")) {
+        if (rf != null && (nth(1L, rf)) != null && !(nth(1L, pf) == "req")) {
             return xaMtyErr(cx, "key " + pf.first + " is required in " + xaMtyFmt(r, cx) + "; drop :opt")
         } else {
             return xaMtyChkRecOptOnly(fs.second, r, cx)
@@ -1885,7 +1887,7 @@ fun xaMtyChkRecOptOnly(fs: Any?, r: Any?, cx: Any?): Any? {
 // Reachability (rule 8) and the never-matching arm diagnostic (rule 5).
 fun xaMtyChkReach(s: Any?, pat: Any?, i: Any?, res: Any?, atoms: Any?, ms: Any?, st: Any?, cx: Any?): Any? {
     when {
-        xaMtyAnyMayP(s, res, ms, cx) != null -> {
+        (xaMtyAnyMayP(s, res, ms, cx)) != null -> {
             return true
         }
         (xaMtyAnyMayP(s, atoms, ms, cx)) == null -> {
@@ -1926,10 +1928,10 @@ fun xaMtyGradualAnyP(atoms: Any?, ms: Any?): Any? {
             return null
         }
         (atoms.first.second == "ANY" &&
-            run {
+            (run {
                 val m = nth(atoms.first.first, ms)
                 (m == null || xaGtypEaP(m) != null || (pairp(m) && m.first == "uv"))
-            } != null) -> {
+            }) != null) -> {
             return true
         }
         else -> {
@@ -1942,7 +1944,7 @@ fun xaMtyGradualAnyP(atoms: Any?, ms: Any?): Any? {
 // exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 fun xaMtyChkExhaust(res: Any?, atoms: Any?, ms: Any?, st: Any?, info: Any?, cx: Any?): Any? {
     when {
-        ((xaGtypSubstStrictP(nth(0L, cx))) == null && xaMtyGradualAnyP(atoms, ms) != null) -> {
+        ((xaGtypSubstStrictP(nth(0L, cx))) == null && (xaMtyGradualAnyP(atoms, ms)) != null) -> {
             return true
         }
         res == null -> {
@@ -1951,7 +1953,7 @@ fun xaMtyChkExhaust(res: Any?, atoms: Any?, ms: Any?, st: Any?, info: Any?, cx: 
         else -> {
             val a = res.first
             val cls = a.second
-            val miss = if (xaMtyPfxP(cls, "D:") != null) xaMtyInfoMissing(xaMtyNom(nth(a.first, ms)), info) else "all"
+            val miss = if ((xaMtyPfxP(cls, "D:")) != null) xaMtyInfoMissing(xaMtyNom(nth(a.first, ms)), info) else "all"
             if (!(miss == "all") && (xaMpatMemberEqualP(sub(cls, 2L, cls.size), miss)) == null) {
                 return xaMtyChkExhaust(res.second, atoms, ms, st, info, cx)
             } else {
@@ -1973,10 +1975,10 @@ fun xaMtyArmLoop(arms: Any?, i: Any?, res: Any?, atoms: Any?, ms: Any?, st: Any?
         val pat = nth(0L, a)
         val s = nth(1L, a)
         val _adm = if (s.first == "ty") xaMtyChkAdmissible(s, res, ms, st, cx) else true
-        val _nom = if (xaStrIn(s.first, "struct", "var", "or", "rec") != null) xaMtyChkNomAdm(s, pat, res, ms, st, cx) else true
+        val _nom = if ((xaStrIn(s.first, "struct", "var", "or", "rec")) != null) xaMtyChkNomAdm(s, pat, res, ms, st, cx) else true
         val _rec = if (s.first == "rec") xaMtyChkRecArm(s, pat, i, atoms, ms, st, cx) else true
-        val _reach = if (nth(3L, a) != null) true else xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx)
-        val nres = if (nth(2L, a) != null) res else xaMtyUncovered(res, listOf(s), ms, cx, null)
+        val _reach = if ((nth(3L, a)) != null) true else xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx)
+        val nres = if ((nth(2L, a)) != null) res else xaMtyUncovered(res, listOf(s), ms, cx, null)
         return xaMtyArmLoop(arms.second, i + 1L, nres, atoms, ms, st, info, cx)
     }
 }
@@ -2000,8 +2002,8 @@ fun xaMtyNtOverLoop(ms: Any?, nm: Any?, cx: Any?): Any? {
         ms == null -> {
             return null
         }
-        (xaMtyNtMemberP(ms.first, nth(1L, cx)) != null &&
-            xaMtyRtNomP(ms.first, nm, nth(1L, cx)) != null) -> {
+        ((xaMtyNtMemberP(ms.first, nth(1L, cx))) != null &&
+            (xaMtyRtNomP(ms.first, nm, nth(1L, cx))) != null) -> {
             return ms.first
         }
         else -> {
@@ -2200,7 +2202,7 @@ fun xaMtyResIdx(atoms: Any?, ms: Any?, tms: Any?, cx: Any?, acc: Any?): Any? {
             cx,
             run {
                 if ((xaMpatMemberEqualP(a.first, acc)) == null &&
-                    xaMtyTmsMayP(tms, nth(a.first, ms), a.second, cx) != null) {
+                    (xaMtyTmsMayP(tms, nth(a.first, ms), a.second, cx)) != null) {
                     Pair(a.first, acc)
                 } else {
                     acc
@@ -2213,7 +2215,7 @@ fun xaMtyResIdx(atoms: Any?, ms: Any?, tms: Any?, cx: Any?, acc: Any?): Any? {
 // Join of candidate types; a `nil` candidate makes the join of the others optional (`str` + `nil` = `(? str)`)
 // rather than leaving it to the gradual join.
 fun xaMtyJoinAll(ts: Any?, dflt: Any?, dyn: Any?): Any? {
-    if (xaMpatMemberEqualP("nil", ts) != null) {
+    if ((xaMpatMemberEqualP("nil", ts)) != null) {
         val r = xaMtyJoinRaw(xaMtyDropNil(ts, null), "nil", dyn)
         return Pair(if (r.first == "nil") "nil" else xaGtypMkOpt(r.first), r.second)
     } else {
@@ -2249,12 +2251,12 @@ fun xaMtyJoinRaw(ts: Any?, dflt: Any?, dyn: Any?): Any? {
         ts.second == null -> {
             return Pair(ts.first, dyn)
         }
-        xaMtyAnyCandP(ts, dyn.first) != null -> {
+        (xaMtyAnyCandP(ts, dyn.first)) != null -> {
             return xaMtyJoinFold(ts, dyn, null)
         }
         else -> {
             val r = xaMtyJoinFold(ts, dyn, true)
-            if (xaMtyJoinLossyP(r.first, ts, r.second.first) != null) {
+            if ((xaMtyJoinLossyP(r.first, ts, r.second.first)) != null) {
                 return Pair(xaGtypMkOr(ts), dyn)
             } else {
                 return r
@@ -2275,7 +2277,8 @@ fun xaMtyJoinFold(ts: Any?, dyn: Any?, bailP: Any?): Any? {
         val r = xaGtypJoin2(ts.first, nth(1L, ts), dyn)
         if (bailP != null &&
             pairp(ts.second.second) &&
-            ((xaGtypDeref(r.first, r.second.first)) == null || xaMtyLooseP(r.first, r.second.first) != null)) {
+            ((xaGtypDeref(r.first, r.second.first)) == null ||
+                (xaMtyLooseP(r.first, r.second.first)) != null)) {
             return Pair(null, r.second)
         } else {
             return xaMtyJoinFold(Pair(r.first, ts.second.second), r.second, bailP)
@@ -2290,7 +2293,7 @@ fun xaMtyJoinFold(ts: Any?, dyn: Any?, bailP: Any?): Any? {
 // `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
 fun xaMtyJoinLossyP(r: Any?, ts: Any?, subst: Any?): Any? {
     when {
-        xaMtyAnyCandP(ts, subst) != null -> {
+        (xaMtyAnyCandP(ts, subst)) != null -> {
             return null
         }
         (xaGtypDeref(r, subst)) == null -> {
@@ -2300,7 +2303,7 @@ fun xaMtyJoinLossyP(r: Any?, ts: Any?, subst: Any?): Any? {
             return null
         }
         else -> {
-            return !(xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, null), subst) != null)
+            return !((xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, null), subst)) != null)
         }
     }
 }
@@ -2338,7 +2341,8 @@ fun xaMtyAllSameP(ts: Any?, rr: Any?, subst: Any?): Any? {
 // True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
 // depth (`xa-mty-open-or-inf-p`).
 fun xaMtyLooseP(t0: Any?, subst: Any?): Any? {
-    return (xaMtyHolesP(listOf(t0), subst, 0L) != null || xaMtyOpenOrInfP(listOf(t0), subst, 0L) != null)
+    return ((xaMtyHolesP(listOf(t0), subst, 0L)) != null ||
+        (xaMtyOpenOrInfP(listOf(t0), subst, 0L)) != null)
 }
 
 // True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
@@ -2352,7 +2356,7 @@ fun xaMtyOpenOrInfP(stk: Any?, subst: Any?, n: Any?): Any? {
         val d = xaGtypDeref(stk.first, subst)
         val rem = stk.second
         when {
-            (xaGtrecTermP(d) != null && xaGtrecFOpen(xaGtrecFlat(d, subst)) != null) -> {
+            (xaGtrecTermP(d) != null && (xaGtrecFOpen(xaGtrecFlat(d, subst))) != null) -> {
                 return true
             }
             xaGtypVnP(d) != null -> {
@@ -2363,7 +2367,7 @@ fun xaMtyOpenOrInfP(stk: Any?, subst: Any?, n: Any?): Any? {
                 }
             }
             (pairp(d) &&
-                xaStrIn(d.first, "g", "h", "m") != null &&
+                (xaStrIn(d.first, "g", "h", "m")) != null &&
                 pairp(d.second) &&
                 pairp(d.second.second) &&
                 pairp(nth(2L, d))) -> {
@@ -2372,7 +2376,7 @@ fun xaMtyOpenOrInfP(stk: Any?, subst: Any?, n: Any?): Any? {
             (pairp(d) && d.first == "fn" && pairp(d.second) && pairp(d.second.second)) -> {
                 return xaMtyOpenOrInfP(Pair(nth(2L, d), xaAppendFast(nth(1L, d), rem)), subst, n + 1L)
             }
-            (pairp(d) && xaStrIn(d.first, "?", "or", "u") != null) -> {
+            (pairp(d) && (xaStrIn(d.first, "?", "or", "u")) != null) -> {
                 return xaMtyOpenOrInfP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, n + 1L)
             }
             else -> {
@@ -2394,7 +2398,7 @@ fun xaMtyClip(idxs: Any?, ms: Any?, term: Any?, cx: Any?, acc: Any?): Any? {
             ms,
             term,
             cx,
-            Pair(if (xaMtySubP(m, term, cx) != null || xaMtySameAdtP(m, term, cx) != null) m else xaMtyChkWiden(m, term, cx), acc)
+            Pair(if ((xaMtySubP(m, term, cx)) != null || (xaMtySameAdtP(m, term, cx)) != null) m else xaMtyChkWiden(m, term, cx), acc)
         )
     }
 }
@@ -2407,7 +2411,8 @@ fun xaMtyChkWiden(m: Any?, term: Any?, cx: Any?): Any? {
         return term
     } else {
         val _nt = xaNtGchkRefinedIn(m, term, nth(1L, cx), nth(0L, cx))
-        if (xaGtypEffClaimNegP(m, nth(0L, cx)) != null && (xaGtypEffClaimNegP(term, nth(0L, cx))) == null) {
+        if ((xaGtypEffClaimNegP(m, nth(0L, cx))) != null &&
+            (xaGtypEffClaimNegP(term, nth(0L, cx))) == null) {
             return xaMtyErr(
                 cx,
                 "type pattern " + xaMtyFmt(term, cx) + " would widen " + xaMtyFmt(m, cx) + ", dropping the effect obligation it owes (match it at its own type)"
@@ -2471,7 +2476,7 @@ fun xaMtyBinderType(st: Any?, rawt: Any?, pri: Any?, cx: Any?): Any? {
 fun xaMtyOpenAdt(term: Any?, cx: Any?): Any? {
     val n = if (stringp(term) && term.size > 7L && sub(term, 0L, 7L) == "struct:") sub(term, 7L, term.size) else ""
     val tm = if (n == "") null else xaSbGetVal(" ?typmeta:" + n, nth(1L, cx))
-    if (pairp(tm) && nth(0L, tm) > 0L && xaMtyNoEffParamsP(nth(1L, tm)) != null) {
+    if (pairp(tm) && nth(0L, tm) > 0L && (xaMtyNoEffParamsP(nth(1L, tm))) != null) {
         return listOf("g", n, xaMtyNils(nth(0L, tm), null))
     } else {
         return term
@@ -2511,7 +2516,7 @@ fun xaMtyMemberField(m: Any?, k: Any?, mode: Any?, cx: Any?): Any? {
         m == null -> {
             return null
         }
-        (pairp(m) && m.first == "g" && xaGtrecNameP(nth(1L, m)) != null) -> {
+        (pairp(m) && m.first == "g" && (xaGtrecNameP(nth(1L, m))) != null) -> {
             val fv = xaGtrecFlat(m, nth(0L, cx))
             val rf = xaGtrecField(xaGtrecFFields(fv), k)
             when {
@@ -2537,7 +2542,7 @@ fun xaMtyMemberField(m: Any?, k: Any?, mode: Any?, cx: Any?): Any? {
             }
         }
         (pairp(m) &&
-            xaStrIn(m.first, "g", "m") != null &&
+            (xaStrIn(m.first, "g", "m")) != null &&
             nth(1L, m) == "map" &&
             pairp((nth(2L, m)).second)) -> {
             val v = nth(1L, nth(2L, m))
@@ -2556,13 +2561,13 @@ fun xaMtyMemberField(m: Any?, k: Any?, mode: Any?, cx: Any?): Any? {
         m == "map" -> {
             return null
         }
-        xaMtyNtMemberP(m, nth(1L, cx)) != null -> {
+        (xaMtyNtMemberP(m, nth(1L, cx))) != null -> {
             return xaMtyNtField(m, cx)
         }
         (pairp(m) && m.first == "tp") -> {
             return xaMtyTpField(m, mode, cx)
         }
-        xaMtyMayMapP(m, cx) != null -> {
+        (xaMtyMayMapP(m, cx)) != null -> {
             return xaMtyUnkField(m, cx)
         }
         else -> {
@@ -2583,7 +2588,7 @@ fun xaMtyOpenField(m: Any?, k: Any?, cx: Any?): Any? {
 // True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
 // or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
 fun xaMtyMayMapP(m: Any?, cx: Any?): Any? {
-    return ((pairp(m) && m.first == "vn") == null && xaMtyClsMapP(xaMtyClasses(m, nth(1L, cx))) != null)
+    return ((pairp(m) && m.first == "vn") == null && (xaMtyClsMapP(xaMtyClasses(m, nth(1L, cx)))) != null)
 }
 
 // True when class list `cs` holds a map, record or unknown class.
@@ -2592,7 +2597,7 @@ fun xaMtyClsMapP(cs: Any?): Any? {
         cs == null -> {
             return null
         }
-        xaStrIn(cs.first, "MAP", "R", "ANY") != null -> {
+        (xaStrIn(cs.first, "MAP", "R", "ANY")) != null -> {
             return true
         }
         else -> {
@@ -2604,7 +2609,7 @@ fun xaMtyClsMapP(cs: Any?): Any? {
 // Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
 // member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
 fun xaMtyUnkField(m: Any?, cx: Any?): Any? {
-    if (xaGtypEffClaimNegP(m, nth(0L, cx)) != null) {
+    if ((xaGtypEffClaimNegP(m, nth(0L, cx))) != null) {
         return xaMtyErr(
             cx,
             "record pattern cannot type a field of " + xaMtyFmt(m, cx) + ", which holds a value owing an effect obligation (give it a precise record or map type)"
@@ -2622,7 +2627,7 @@ fun xaMtyTpField(m: Any?, mode: Any?, cx: Any?): Any? {
         (stringp(rk) && !(rk == "map")) -> {
             return "none"
         }
-        xaGtypSubstStrictP(nth(0L, cx)) != null -> {
+        (xaGtypSubstStrictP(nth(0L, cx))) != null -> {
             val e = xaGtypTpElem(m, "#v")
             if (mode == "opt") {
                 return xaGtypMkOpt(e)
@@ -2639,7 +2644,7 @@ fun xaMtyTpField(m: Any?, mode: Any?, cx: Any?): Any? {
 // A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
 // would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
 fun xaMtyNtField(m: Any?, cx: Any?): Any? {
-    if (xaMtyMayMapP(m, cx) != null) {
+    if ((xaMtyMayMapP(m, cx)) != null) {
         return xaMtyErr(
             cx,
             "record pattern cannot read a field of " + xaMtyFmt(m, cx) + " (a newtype is erased to its base representation; unwrap it with its accessor first)"
@@ -2655,7 +2660,7 @@ fun xaMtyFieldCands(atoms: Any?, ms: Any?, k: Any?, mode: Any?, cx: Any?, seen: 
         return reverse(acc)
     } else {
         val i = atoms.first.first
-        if (xaMpatMemberEqualP(i, seen) != null) {
+        if ((xaMpatMemberEqualP(i, seen)) != null) {
             return xaMtyFieldCands(atoms.second, ms, k, mode, cx, seen, acc)
         } else {
             val ft = xaMtyMemberField(nth(i, ms), k, mode, cx)
@@ -2683,7 +2688,7 @@ fun xaMtyFilterRec(atoms: Any?, ms: Any?, rsum: Any?, cx: Any?, acc: Any?): Any?
             ms,
             rsum,
             cx,
-            if (xaMtySumMayP(rsum, nth(a.first, ms), a.second, cx) != null) Pair(a, acc) else acc
+            if ((xaMtySumMayP(rsum, nth(a.first, ms), a.second, cx)) != null) Pair(a, acc) else acc
         )
     }
 }
@@ -2744,7 +2749,7 @@ fun xaMtyEvalDflt(spec: Any?, e: Any?, env: Any?, state: Any?, dyn: Any?): Any? 
         exp == null -> {
             return dr
         }
-        (xaGtypUnifyOne(dr.first, exp, dr.second)).first != null -> {
+        ((xaGtypUnifyOne(dr.first, exp, dr.second)).first) != null -> {
             return Pair(exp, dr.second)
         }
         else -> {

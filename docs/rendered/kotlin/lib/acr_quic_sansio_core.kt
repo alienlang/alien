@@ -1399,8 +1399,8 @@ object AcrQuicSansioCore {
                 return null
             }
             (pins.first.size == 32L &&
-                (C.ctEq(pins.first, spkiPin) != null ||
-                    (rawEd.length == 32L && C.ctEq(pins.first, rawEd) != null))) -> {
+                ((C.ctEq(pins.first, spkiPin)) != null ||
+                    (rawEd.length == 32L && (C.ctEq(pins.first, rawEd)) != null))) -> {
                 return true
             }
             else -> {
@@ -1510,7 +1510,7 @@ object AcrQuicSansioCore {
                     val rtok = tpm.getOrDefault(2L, "")
                     val tpOk = (alpn == "h3" &&
                         tpm.containsKey(0L) &&
-                        C.ctEq(tpOdcid, hs.origDcid) != null &&
+                        (C.ctEq(tpOdcid, hs.origDcid)) != null &&
                         tpm.containsKey(15L) &&
                         tpIscid.size > 0L &&
                         tpIscid.size <= 20L &&

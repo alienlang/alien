@@ -3,7 +3,7 @@
 
 /// Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
 private func xarPyFpxPrelude(_ used: [AnyHashable: Any]) -> String {
-    return (((used.index(forKey: "al_f32_fma") != nil) || (used.index(forKey: "al_f16_narrow") != nil)) ? "def al_round_f32(x):\n" + "    import math, struct\n" + "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n" + "    except OverflowError:\n        return math.copysign(math.inf, x)\n" : "") + xarPjtrMPrelude(
+    return ((((used.index(forKey: "al_f32_fma") != nil) || (used.index(forKey: "al_f16_narrow") != nil)) ? "def al_round_f32(x):\n" + "    import math, struct\n" + "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n" + "    except OverflowError:\n        return math.copysign(math.inf, x)\n" : "")) + xarPjtrMPrelude(
         used,
         "al_f64_fma"("def al_f64_fma(a, b, c):\n" + "    from math import fma  # Python 3.13+; no unfused fallback.\n" + "    return fma(a, b, c)\n"),
         "al_f32_fma"("def al_f32_fma(a, b, c):\n" + "    import math, struct\n" + "    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)\n" + "    p = a * b  # The binary32 product is exact in binary64.\n" + "    if abs(p) < abs(c): p, c = c, p\n" + "    s = p + c\n" + "    if not math.isfinite(s): return s\n" + "    err = c - (s - p)  # FastTwoSum residual.\n" + "    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:\n" + "        s = math.nextafter(s, math.copysign(math.inf, err))\n" + "    return al_round_f32(s)\n"),
@@ -26,14 +26,14 @@ private func xarRustFpxPrelude(_ used: [AnyHashable: Any]) -> String {
 /// Align exact signed significands as BigInts and round once to the requested format, including subnormals.
 private func xarJsSoftFma(_ ts: Bool) -> String {
     let num = (ts ? ": number" : "")
-    return "function al_soft_fma(a" + num + ", b" + num + ", c" + num + ", p" + num + ", minExp" + num + ")" + num + " {\n" + "  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;\n" + "  if (!Number.isFinite(c)) return c;\n" + "  const view = new DataView(new ArrayBuffer(8));\n" + "  function unpack(x" + num + ")" + (ts ? ": [bigint, number, boolean]" : "") + " {\n" + "    view.setFloat64(0, x);\n" + "    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);\n" + "    const negative = (bits >> 63n) !== 0n;\n" + "    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);\n" + "    return [negative ? -m : m, Math.max(1, e) - 1075, negative];\n" + "  }\n" + "  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);\n" + "  const pe = ae + be, base = Math.min(pe, ce);\n" + "  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));\n" + "  if (sum === 0n) return an !== bn && cn ? -0 : 0;\n" + "  const mag = sum < 0n ? -sum : sum;\n" + "  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);\n" + "  let q = mag >> BigInt(shift);\n" + "  if (shift > 0) {\n" + "    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));\n" + "    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;\n" + "  }\n" + "  const e = base + shift;\n" + "  // Construct the scale exactly (including subnormal powers of two).\n" + "  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);\n" + "  const rounded = Number(q) * view.getFloat64(0);\n" + "  return sum < 0n ? -rounded : rounded;\n" + "}\n"
+    return "function al_soft_fma(a" + num + ", b" + num + ", c" + num + ", p" + num + ", minExp" + num + ")" + num + " {\n" + "  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;\n" + "  if (!Number.isFinite(c)) return c;\n" + "  const view = new DataView(new ArrayBuffer(8));\n" + "  function unpack(x" + num + ")" + ((ts ? ": [bigint, number, boolean]" : "")) + " {\n" + "    view.setFloat64(0, x);\n" + "    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);\n" + "    const negative = (bits >> 63n) !== 0n;\n" + "    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);\n" + "    return [negative ? -m : m, Math.max(1, e) - 1075, negative];\n" + "  }\n" + "  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);\n" + "  const pe = ae + be, base = Math.min(pe, ce);\n" + "  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));\n" + "  if (sum === 0n) return an !== bn && cn ? -0 : 0;\n" + "  const mag = sum < 0n ? -sum : sum;\n" + "  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);\n" + "  let q = mag >> BigInt(shift);\n" + "  if (shift > 0) {\n" + "    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));\n" + "    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;\n" + "  }\n" + "  const e = base + shift;\n" + "  // Construct the scale exactly (including subnormal powers of two).\n" + "  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);\n" + "  const rounded = Number(q) * view.getFloat64(0);\n" + "  return sum < 0n ? -rounded : rounded;\n" + "}\n"
 }
 
 /// Emit JS/TS wrappers over the exact core and half converters using explicit IEEE bit layouts.
 private func xarJsFpxPrelude(_ used: [AnyHashable: Any], _ ts: Bool) -> String {
     let num = (ts ? ": number" : "")
     let big = (ts ? ": bigint" : "")
-    return (((used.index(forKey: "al_f64_fma") != nil) || (used.index(forKey: "al_f32_fma") != nil)) ? xarJsSoftFma(ts) : "") + xarPjtrMPrelude(
+    return ((((used.index(forKey: "al_f64_fma") != nil) || (used.index(forKey: "al_f32_fma") != nil)) ? xarJsSoftFma(ts) : "")) + xarPjtrMPrelude(
         used,
         "al_f64_fma"("function al_f64_fma(a" + num + ", b" + num + ", c" + num + ")" + num + " {\n" + "  return al_soft_fma(a, b, c, 53, -1074);\n}\n"),
         "al_f32_fma"("function al_f32_fma(a" + num + ", b" + num + ", c" + num + ")" + num + " {\n" + "  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));\n}\n"),
@@ -75,17 +75,17 @@ private func xarPjtrMTraitMethods(_ ms: Any?, _ tyvar: String, _ env: Any?, _ st
         let d = ms.0
         let (nm, ps, rt) = xarTraitMethodSig(d, env, stblTp, lang, kw)
         let line = ({
-            if (xarStrEq2(lang, "py", "rust") != nil && xarTraitDfltOf(d, stblTp) != nil) {
+            if ((xarStrEq2(lang, "py", "rust")) != nil && (xarTraitDfltOf(d, stblTp)) != nil) {
                 return xarTraitDefaultMethodCode(d, xarTraitDfltOf(d, stblTp), nm, ps, rt, env, stblTp, lang, kw)
             } else if lang == "py" {
-                return "    def " + nm + "(self" + (Int64(ps.count) == 0 ? "" : ", " + ps) + ")" + (rt == nil ? "" : " -> " + rt) + ": ...\n"
+                return "    def " + nm + "(self" + ((Int64(ps.count) == 0 ? "" : ", " + ps)) + ")" + ((rt == nil ? "" : " -> " + rt)) + ": ...\n"
             } else if lang == "js" {
                 return " * @property {(" + xarSanitizeComment(ps, true) + ") => " + xarSanitizeComment((rt == nil ? "any" : rt), true) + "} " + nm + "\n"
             } else if lang == "ts" {
-                return "  " + nm + "(" + ps + "): " + (rt == nil ? "unknown" : rt) + ";\n"
+                return "  " + nm + "(" + ps + "): " + ((rt == nil ? "unknown" : rt)) + ";\n"
             } else {
-                let sized = (xarTraitMethodNeedsSizedP(d, tyvar) != nil ? " where Self: Sized" : "")
-                return "    fn " + nm + "(" + ps + ") -> " + (rt == nil ? "Val" : rt) + sized + ";\n"
+                let sized = ((xarTraitMethodNeedsSizedP(d, tyvar)) != nil ? " where Self: Sized" : "")
+                return "    fn " + nm + "(" + ps + ") -> " + ((rt == nil ? "Val" : rt)) + sized + ";\n"
             }
         }())
         return xarPjtrMTraitMethods(ms.1, tyvar, env, stblTp, lang, kw, (line, acc))
@@ -111,7 +111,7 @@ func xarEmitRetStr(_ s: Any?, _ mode: Any?, _ lvl: Any?, _ lang: Any?) -> Any? {
         }
     } else if lang == "py" {
         return pad + "return " + s2 + "\n"
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         return pad + "return " + s2 + ";\n"
     } else {
         return pad + s2 + "\n"
@@ -139,7 +139,7 @@ func xarUnwrapFnType(_ ty: Any?) -> Any? {
         let args = ty.1
         if (hn == "struct" && pairp(args) && args.1 == nil) {
             return xarUnwrapFnType(args.0)
-        } else if (xarStrEq2(hn, "fn", "function") != nil &&
+        } else if ((xarStrEq2(hn, "fn", "function")) != nil &&
             pairp(args) &&
             xarProperListP(args.0) != nil &&
             pairp(args.1) &&
@@ -187,7 +187,7 @@ func xarRenderRustTypedLambda(_ params: Any?, _ rest: Any?, _ fnPtys: Any?, _ fn
 func xarBoundsHasTvLoop(_ ks: [String], _ bm: Any?, _ tv: String) -> Bool {
     if ks == nil {
         return nil
-    } else if xarStrInListP(tv, bm[ks.0]) != nil {
+    } else if (xarStrInListP(tv, bm[ks.0])) != nil {
         return true
     } else {
         return xarBoundsHasTvLoop(ks.1, bm, tv)
@@ -662,16 +662,16 @@ func xarRenderCaseIf(_ kvar: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any?, _
                 }
             } else {
                 let keys = xarCaseKeys(kpat)
-                let eqOp = (xarStrEq2(lang, "js", "ts") != nil ? " === " : " == ")
+                let eqOp = ((xarStrEq2(lang, "js", "ts")) != nil ? " === " : " == ")
                 let orOp = (lang == "py" ? " or " : " || ")
                 let condS = (keys == nil ? xarLitFalse(lang) : xarCaseIfCond(kvar, keys, eqOp, orOp, lang, nil))
                 let hdr = ({
                     if lang == "py" {
-                        return pad + (first != nil ? "if " : "elif ") + condS + ":\n"
-                    } else if xarStrEq2(lang, "js", "ts") != nil {
-                        return pad + (first != nil ? "if (" : "} else if (") + condS + ") {\n"
+                        return pad + ((first != nil ? "if " : "elif ")) + condS + ":\n"
+                    } else if (xarStrEq2(lang, "js", "ts")) != nil {
+                        return pad + ((first != nil ? "if (" : "} else if (")) + condS + ") {\n"
                     } else {
-                        return pad + (first != nil ? "if " : "} else if ") + condS + " {\n"
+                        return pad + ((first != nil ? "if " : "} else if ")) + condS + " {\n"
                     }
                 }())
                 let bstr = xarRenderStmts(body, mode, lvl + 1, env, stbl, lang, nil)
@@ -797,7 +797,7 @@ func xarRenderCaseStmt(_ key: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any?, 
             let (kv, env2) = xarEnvAlloc("__xar_case_k", env, "py", true)
             return pad + kv + " = " + kstr + "\n" + xarRenderCaseIf(kv, clauses, mode, lvl, env2, stbl, "py", true, nil)
         }
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         return pad + "switch (" + kstr + ") {\n" + xarRenderJsSwitch(clauses, mode, lvl + 1, env, stbl, lang, nil, nil) + pad + "}\n"
     } else {
         if xarPyCaseMatchOkP(clauses) != nil {
@@ -837,7 +837,7 @@ func xarRustLitPatList(_ ks: Any?, _ acc: Any?) -> Any? {
 /// default clause exists.
 func xarRenderRustCaseMatch(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ hasElse: Any?, _ acc: Any?) -> Any? {
     if clauses == nil {
-        let acc2 = (!(hasElse != nil) ? (xarIndent(lvl) + "_ => " + (mode == "ret" ? "None,\n" : "{},\n"), acc) : acc)
+        let acc2 = (!(hasElse != nil) ? (xarIndent(lvl) + "_ => " + ((mode == "ret" ? "None,\n" : "{},\n")), acc) : acc)
         return bytesConcat(reverse(acc2))
     } else {
         let cl = clauses.0
@@ -870,14 +870,14 @@ func xarRenderRustCaseMatch(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: A
 /// `if`-chain per target.
 func xarRenderMatchClausesOnVar(_ mv: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env2: Any?, _ stbl: Any?, _ lang: Any?, _ isAdt: Any?) -> Any? {
     if lang == "py" {
-        if xarPyMatchAllOkInP(clauses, env2, stbl) != nil {
+        if (xarPyMatchAllOkInP(clauses, env2, stbl)) != nil {
             return xarLangIndent(lang, lvl) + "match " + mv + ":\n" + xarRenderPyMatchClauses(clauses, mode, lvl + 1, env2, stbl, isAdt, nil)
         } else {
             return xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, "py", true, isAdt, nil)
         }
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         return xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, lang, true, isAdt, nil)
-    } else if xarRustMatchAllOkInP(clauses, env2, stbl) != nil {
+    } else if (xarRustMatchAllOkInP(clauses, env2, stbl)) != nil {
         return xarLangIndent(lang, lvl) + "match " + mv + " {\n" + xarRenderRustMatchClauses(clauses, mode, lvl + 1, env2, stbl, isAdt, nil, nil) + xarLangIndent(lang, lvl) + "}\n"
     } else {
         return xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, "rust", true, isAdt, nil)
@@ -891,16 +891,16 @@ func xarRenderMatchStmt(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any
     let pad = xarLangIndent(lang, lvl)
     let isAdt = xarMatchAdtInP(clauses, env, stbl)
     if lang == "py" {
-        if xarPyMatchAllOkInP(clauses, env, stbl) != nil {
+        if (xarPyMatchAllOkInP(clauses, env, stbl)) != nil {
             return pad + "match " + sstr + ":\n" + xarRenderPyMatchClauses(clauses, mode, lvl + 1, env, stbl, isAdt, nil)
         } else {
             let (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
             return pad + mv + " = " + sstr + "\n" + xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, "py", true, isAdt, nil)
         }
-    } else if xarStrEq2(lang, "js", "ts") != nil {
+    } else if (xarStrEq2(lang, "js", "ts")) != nil {
         let (mv, env2) = xarEnvAlloc("__xar_m", env, lang, true)
         return pad + "const " + mv + " = " + sstr + ";\n" + xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, lang, true, isAdt, nil)
-    } else if xarRustMatchAllOkInP(clauses, env, stbl) != nil {
+    } else if (xarRustMatchAllOkInP(clauses, env, stbl)) != nil {
         let stblM = ({
             if (stbl != nil &&
                 ((stbl.index(forKey: "__cur_bounds") != nil) || (stbl.index(forKey: "__has_traits") != nil))) {
@@ -934,11 +934,11 @@ func xarRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: A
     if !(hasAfter != nil) {
         let (mv, env2) = xarEnvAlloc("__xar_msg", env, lang, true)
         if lang == "py" {
-            return pad + mv + " = recv()  # recv-match\n" + (pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt))
-        } else if xarStrEq2(lang, "js", "ts") != nil {
-            return pad + "const " + mv + " = recv(); // recv-match\n" + (pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt))
+            return pad + mv + " = recv()  # recv-match\n" + ((pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt)))
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
+            return pad + "const " + mv + " = recv(); // recv-match\n" + ((pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt)))
         } else {
-            return pad + "let " + mv + " = recv(); // recv-match\n" + (pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stblR, lang, isAdt))
+            return pad + "let " + mv + " = recv(); // recv-match\n" + ((pcls == nil ? xarEmitPass(mode, lvl, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stblR, lang, isAdt)))
         }
     } else {
         let (msgv, env1) = xarEnvAlloc("__xar_msg", env, lang, true)
@@ -948,14 +948,14 @@ func xarRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: A
         let astr = xarRenderStmts(abody, mode, lvl + 1, env1, stbl, lang, nil)
         let mstr = (pcls == nil ? xarEmitPass(mode, lvl + 1, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl + 1, env2, stblR, lang, isAdt))
         if lang == "py" {
-            return pad + msgv + " = recv_timeout(" + tstr + ")  # recv-match\n" + pad + "if " + msgv + " is None:\n" + astr + pad + "else:\n" + (pcls == nil ? "" : pad1 + mv + " = " + msgv + "[1]\n") + mstr
-        } else if xarStrEq2(lang, "js", "ts") != nil {
-            return pad + "const " + msgv + " = recvTimeout(" + tstr + "); // recv-match\n" + pad + "if (" + msgv + " === null) {\n" + astr + pad + "} else {\n" + (pcls == nil ? "" : pad1 + "const " + mv + " = " + msgv + "[1];\n") + mstr + pad + "}\n"
+            return pad + msgv + " = recv_timeout(" + tstr + ")  # recv-match\n" + pad + "if " + msgv + " is None:\n" + astr + pad + "else:\n" + ((pcls == nil ? "" : pad1 + mv + " = " + msgv + "[1]\n")) + mstr
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
+            return pad + "const " + msgv + " = recvTimeout(" + tstr + "); // recv-match\n" + pad + "if (" + msgv + " === null) {\n" + astr + pad + "} else {\n" + ((pcls == nil ? "" : pad1 + "const " + mv + " = " + msgv + "[1];\n")) + mstr + pad + "}\n"
         } else {
             let astr2 = xarRenderStmts(abody, mode, lvl + 2, env1, stbl, "rust", nil)
             let mstr2 = (pcls == nil ? xarEmitPass(mode, lvl + 2, lang) : xarRenderMatchClausesOnVar(mv, pcls, mode, lvl + 2, env2, stblR, "rust", isAdt))
             let pad2 = xarLangIndent(lang, lvl + 2)
-            return pad + "let " + msgv + " = recv_timeout(" + tstr + "); // recv-match\n" + pad + "match " + msgv + " {\n" + pad1 + "None => {\n" + astr2 + pad1 + "}\n" + pad1 + "Some(" + mv + ") => {\n" + (pcls == nil ? pad2 : "") + mstr2 + pad1 + "}\n" + pad + "}\n"
+            return pad + "let " + msgv + " = recv_timeout(" + tstr + "); // recv-match\n" + pad + "match " + msgv + " {\n" + pad1 + "None => {\n" + astr2 + pad1 + "}\n" + pad1 + "Some(" + mv + ") => {\n" + ((pcls == nil ? pad2 : "")) + mstr2 + pad1 + "}\n" + pad + "}\n"
         }
     }
 }
@@ -964,7 +964,7 @@ func xarRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: A
 func xarStmtsAnyNeedBlockP(_ xs: Any?, _ wrapArena: Any?) -> Any? {
     if !pairp(xs) {
         return nil
-    } else if xarStmtNeedsBlockP(xs.0, wrapArena) != nil {
+    } else if (xarStmtNeedsBlockP(xs.0, wrapArena)) != nil {
         return true
     } else {
         return xarStmtsAnyNeedBlockP(xs.1, wrapArena)
@@ -1036,7 +1036,7 @@ private func xarMonadicParse(_ expr: Any?) -> Any? {
             } else {
                 return ("", "", nil, nil)
             }
-        } else if xarStrEq2(bare, "let-result", "let-some") != nil {
+        } else if (xarStrEq2(bare, "let-result", "let-some")) != nil {
             let (ok, bnds, body) = xarMonadicParseAdtLet(args)
             if ok != nil {
                 return (bare, pfx, bnds, body)
@@ -1063,18 +1063,18 @@ private func xarMonadicQual(_ pfx: String, _ env: Any?, _ lang: String) -> Strin
         let al = (env == nil ? nil : xarEnvAliases(env))
         let tsAl = ((lang == "ts" && al != nil) ? al["__ts_alias_" + stringDowncase(pfx)] : nil)
         let q = (tsAl != nil ? tsAl : xarFmtModPath(pfx, lang, xarEnvKw(env)))
-        return q + (lang == "rust" ? "::" : ".")
+        return q + ((lang == "rust" ? "::" : "."))
     }
 }
 
 /// Wrap one rendered monadic RHS expression for `os-let`, `os-try`, `let-result`, or `let-some`.
 private func xarMonadicWrapRhs(_ kind: String, _ qual: String, _ rstr: String, _ lang: String) -> String {
     if kind == "os-let" {
-        return qual + (xarIsCamel(lang) != nil ? "osStep(" : "os_step(") + rstr + ")"
+        return qual + ((xarIsCamel(lang) != nil ? "osStep(" : "os_step(")) + rstr + ")"
     } else if kind == "os-try" {
-        return qual + (xarIsCamel(lang) != nil ? "osTry(" : "os_try(") + rstr + ")"
+        return qual + ((xarIsCamel(lang) != nil ? "osTry(" : "os_try(")) + rstr + ")"
     } else if lang == "rust" {
-        let needsP = ((Int64(rstr.count) >= 3 && stringEqAt(rstr, 0, "if ") != nil) ||
+        let needsP = ((Int64(rstr.count) >= 3 && (stringEqAt(rstr, 0, "if ")) != nil) ||
             (Int64(rstr.count) > 0 && rstr[0] == 45))
         if needsP != nil {
             return "(" + rstr + ")?"
@@ -1082,15 +1082,15 @@ private func xarMonadicWrapRhs(_ kind: String, _ qual: String, _ rstr: String, _
             return rstr + "?"
         }
     } else if kind == "let-result" {
-        return (xarIsCamel(lang) != nil ? "unwrapOk(" : "unwrap_ok(") + rstr + ")"
+        return ((xarIsCamel(lang) != nil ? "unwrapOk(" : "unwrap_ok(")) + rstr + ")"
     } else {
-        return (xarIsCamel(lang) != nil ? "unwrapSome(" : "unwrap_some(") + rstr + ")"
+        return ((xarIsCamel(lang) != nil ? "unwrapSome(" : "unwrap_some(")) + rstr + ")"
     }
 }
 
 /// Allocate a sequential monadic binder, keeping `_` unrenamed in Python/Rust while deduplicating in JS/TS.
 private func xarMonadicAllocVar(_ vsym: Any?, _ env: Any?, _ lang: String) -> Any? {
-    let dedup = ((symbolp(vsym) && String(vsym) == "_" && !(xarStrEq2(lang, "js", "ts") != nil)) ? nil : true)
+    let dedup = ((symbolp(vsym) && String(vsym) == "_" && !((xarStrEq2(lang, "js", "ts")) != nil)) ? nil : true)
     return xarEnvAllocWild(vsym, env, lang, dedup)
 }
 
@@ -1192,7 +1192,7 @@ private func xarRenderStmtArena(_ args: Any?, _ mode: Any?, _ lvl: Int64, _ env:
     let cbody = (args == nil ? [nil] : args)
     if lang == "py" {
         return bytesConcat(reverse((pad + "# with-arena\n" + xarRenderStmts(cbody, mode, lvl, env, stbl, "py", nil), acc)))
-    } else if (xarStrEq2(lang, "js", "ts") != nil && !(mode == "result")) {
+    } else if ((xarStrEq2(lang, "js", "ts")) != nil && !(mode == "result")) {
         let pad1 = xarLangIndent(lang, lvl + 1)
         let bstr = xarRenderStmts(cbody, mode, lvl + 1, env, stbl, lang, nil)
         return bytesConcat(reverse((pad + "{\n" + pad1 + "// with-arena\n" + bstr + pad + "}\n", acc)))
@@ -1221,8 +1221,8 @@ private func xarRenderStmtCatchReturn(_ args: Any?, _ mode: Any?, _ lvl: Int64, 
                     return "_rv.value\n"
                 }
             }())
-        } else if xarStrEq2(lang, "js", "ts") != nil {
-            return pad + "try {\n" + bstr + pad + "} catch (_rv) {\n" + xarIndent2(lvl + 1) + (mode == "ret" ? "return _rv;\n" : "void _rv;\n") + pad + "}\n"
+        } else if (xarStrEq2(lang, "js", "ts")) != nil {
+            return pad + "try {\n" + bstr + pad + "} catch (_rv) {\n" + xarIndent2(lvl + 1) + ((mode == "ret" ? "return _rv;\n" : "void _rv;\n")) + pad + "}\n"
         } else {
             return pad + "catch_return(|| {\n" + bstr + pad + "})\n"
         }
@@ -1239,7 +1239,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
         let rem = stmts.1
         if pairp(rem) {
             let s1 = ({
-                if (!(lang == "py") && xarStmtNeedsBlockP(cur, nil) != nil) {
+                if (!(lang == "py") && (xarStmtNeedsBlockP(cur, nil)) != nil) {
                     let pad = xarLangIndent(lang, lvl)
                     return pad + "{\n" + xarRenderStmts([cur], "void", lvl + 1, env, stbl, lang, nil) + pad + "}\n"
                 } else {
@@ -1258,7 +1258,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                 }
             } else if hn == "with-arena" {
                 return xarRenderStmtArena(args, mode, lvl, env, stbl, lang, acc)
-            } else if (xarStrEq2(hn, "let", "par-let") != nil && pairp(args)) {
+            } else if ((xarStrEq2(hn, "let", "par-let")) != nil && pairp(args)) {
                 let bnds = args.0
                 let body = (args.1 == nil ? [nil] : args.1)
                 let isPar = hn == "par-let"
@@ -1268,7 +1268,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                 } else {
                     let dedup = true
                     let (pbnds, env2) = xarLetPrepLoop(bnds, env, env, stbl, lang, dedup, nil)
-                    let cmt = (isPar != nil ? pad + (lang == "py" ? "# par-let\n" : "// par-let\n") : "")
+                    let cmt = (isPar != nil ? pad + ((lang == "py" ? "# par-let\n" : "// par-let\n")) : "")
                     let bstr = cmt + xarEmitLetBnds(pbnds, lvl, lang, nil)
                     let stbl2 = xarT15PjtrLetTys(stbl, bnds, nil, env, lang)
                     return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, (bstr, acc))
@@ -1283,7 +1283,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                     let stbl2 = xarT15PjtrLetTys(stbl, bnds, true, env, lang)
                     return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, (bstr, acc))
                 }
-            } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1)) {
+            } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1)) {
                 let vars = args.0
                 let prod = cadr(args)
                 let body = (cddr(args) == nil ? [nil] : cddr(args))
@@ -1322,7 +1322,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                 let line = ({
                     if lang == "py" {
                         return pad + "raise RuntimeError(" + argS + ")\n"
-                    } else if xarStrEq2(lang, "js", "ts") != nil {
+                    } else if (xarStrEq2(lang, "js", "ts")) != nil {
                         return pad + "throw new Error(" + argS + ");\n"
                     } else {
                         return pad + "panic!(\"{}\", " + listHeadOr(vals, "\"error\"") + ");\n"
@@ -1337,7 +1337,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                 let line = ({
                     if lang == "py" {
                         return pad + "raise ReturnVal(" + vstr + ")\n"
-                    } else if xarStrEq2(lang, "js", "ts") != nil {
+                    } else if (xarStrEq2(lang, "js", "ts")) != nil {
                         return pad + "throw " + vstr + ";\n"
                     } else {
                         return pad + "return " + vstr + ";\n"
@@ -1349,7 +1349,7 @@ func xarRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stb
                 let vstr = ({
                     if xarProperListLen(vals) == 1 {
                         return vals.0
-                    } else if xarStrEq2(lang, "js", "ts") != nil {
+                    } else if (xarStrEq2(lang, "js", "ts")) != nil {
                         return "[" + stringJoin(vals, ", ") + "]"
                     } else if xarProperListLen(vals) == 0 {
                         return "()"
@@ -1485,8 +1485,8 @@ func xarFmtTsParamsEx(_ pnames: Any?, _ ptypes: Any?, _ hasRest: Any?, _ acc: An
         let entry = ({
             if isRest != nil {
                 let arr = ({
-                    if (xarStrContainsP(et, "=>") != nil ||
-                        xarStrContainsP(et, " | ") != nil ||
+                    if ((xarStrContainsP(et, "=>")) != nil ||
+                        (xarStrContainsP(et, " | ")) != nil ||
                         (Int64(et.count) >= 9 && sub(et, 0, 9) == "readonly ")) {
                         return "readonly (" + et + ")[]"
                     } else {
@@ -1645,7 +1645,7 @@ func xarEnvApplyImport(_ env: Any?, _ f: Any?, _ stbl: Any?, _ lang: Any?) -> An
         let kw = xarEnvKw(env)
         let al0 = xarEnvAliases(env)
         let al1a = (al0 == nil ? [:] : al0).merging([apfx: tm]) { _, new in new }
-        let isTsExt = (lang == "ts" && !(xarInlineModP(tm, stbl) != nil))
+        let isTsExt = (lang == "ts" && !((xarInlineModP(tm, stbl)) != nil))
         let hasOnlyL = (hasOn != nil && xarProperListP(onlys) != nil && onlys != nil)
         let al1 = ({
             if (isTsExt != nil && !(hasOnlyL != nil)) {
@@ -1824,7 +1824,7 @@ func xarRenderDefunEnvEx(_ form: Any?, _ isLocal: Any?, _ isMacro: Any?, _ env0:
     let inTraitImpl = (stbl != nil && (stbl.index(forKey: "__in_trait_impl") != nil))
     let baseFn0 = xarSanitizeIdent(fnRaw, lang, kw)
     let baseFn = ((lang == "rust" && baseFn0 == "_") ? "_wild" : baseFn0)
-    let fnName = ((cm != nil && xarStrEq2(lang, "py", "js") != nil) ? xarFixIdentHead(xarModFlatPfx(cm, lang, kw) + "__" + baseFn, kw) : baseFn)
+    let fnName = ((cm != nil && (xarStrEq2(lang, "py", "js")) != nil) ? xarFixIdentHead(xarModFlatPfx(cm, lang, kw) + "__" + baseFn, kw) : baseFn)
     let modCtx = xarEnvToModCtx(env0)
     let (tvars, tpset0) = xarDisambigTparams(tparams, kw, nil)
     let outer = (stbl == nil ? nil : stbl["__outer_tparams"])
@@ -2032,7 +2032,7 @@ func xarRustStructCtor(_ snameRaw: Any?, _ cname: Any?, _ tgen: Any?, _ fnames: 
     if xarEnvRmap(env)[makeRaw] != nil {
         return ""
     } else {
-        return "pub fn " + xarSanitizeIdent(makeRaw, "rust", kw) + tgen + "(" + xarPjtrMFmtFields(fnames, ftypes, "Val", "", "", ", ", nil) + ") -> " + cname + tgen + " {\n" + "    " + cname + " {" + (fnames == nil ? "" : " " + stringJoin(fnames, ", ") + " ") + "}\n}\n\n"
+        return "pub fn " + xarSanitizeIdent(makeRaw, "rust", kw) + tgen + "(" + xarPjtrMFmtFields(fnames, ftypes, "Val", "", "", ", ", nil) + ") -> " + cname + tgen + " {\n" + "    " + cname + " {" + ((fnames == nil ? "" : " " + stringJoin(fnames, ", ") + " ")) + "}\n}\n\n"
     }
 }
 

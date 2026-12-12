@@ -51,7 +51,7 @@ enum AcrTlsAsn1 {
     /// Match a DNS host against any presented dNSName SAN identity via x509_ext.
     private static func hostnameDnsAnyMatch(_ host: String, _ names: [String]) -> Bool {
         return (names != nil &&
-            (Xext.x509MatchHostname(names.0, host) != nil || hostnameDnsAnyMatch(host, names.1)))
+            ((Xext.x509MatchHostname(names.0, host)) != nil || hostnameDnsAnyMatch(host, names.1)))
     }
 
     /// Match an IP literal against any presented iPAddress SAN identity.
@@ -328,14 +328,14 @@ enum AcrTlsAsn1 {
             (x509BcProbe([48, 5, 1, 1, 255, 255, 255], nil)) == nil &&
             (x509BcProbe([48, 8, 1, 1, 255, 2, 1, 0, 5, 0], nil)) == nil &&
             (x509BcProbe([48, 3, 4, 1, 0], nil)) == nil &&
-            !(Xext.x509MatchHostname("*.com.", "bank.com.") != nil) &&
-            !(Xext.x509MatchHostname("*.com", "bank.com") != nil) &&
-            !(Xext.x509MatchHostname("*..com", "a..com") != nil) &&
-            !(Xext.x509MatchHostname("*.*.com", "a.b.com") != nil) &&
-            !(Xext.x509MatchHostname("127.0.0.1.", "127.0.0.1.") != nil) &&
-            !(Xext.x509MatchHostname("www.example.com", "www.example.com..") != nil) &&
-            Xext.x509MatchHostname("www.example.com", "www.example.com.") != nil &&
-            Xext.x509MatchHostname("*.example.com.", "a.example.com") != nil &&
+            !((Xext.x509MatchHostname("*.com.", "bank.com.")) != nil) &&
+            !((Xext.x509MatchHostname("*.com", "bank.com")) != nil) &&
+            !((Xext.x509MatchHostname("*..com", "a..com")) != nil) &&
+            !((Xext.x509MatchHostname("*.*.com", "a.b.com")) != nil) &&
+            !((Xext.x509MatchHostname("127.0.0.1.", "127.0.0.1.")) != nil) &&
+            !((Xext.x509MatchHostname("www.example.com", "www.example.com..")) != nil) &&
+            (Xext.x509MatchHostname("www.example.com", "www.example.com.")) != nil &&
+            (Xext.x509MatchHostname("*.example.com.", "a.example.com")) != nil &&
             v6 != nil &&
             v6 == parseIpLiteral("0:0:0:0:0:ffff:7f00:1") &&
             parseIpLiteral("[::1.2.3.4]") != nil &&

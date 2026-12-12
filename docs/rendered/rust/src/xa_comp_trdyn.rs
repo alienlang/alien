@@ -827,9 +827,9 @@ pub fn xa_trdyn_dyn_ty_p(x: Val, ctx: Val) -> Val {
                     {
                         let sp = nth(1, x);
                         if (symbolp(sp) && (!sp.is_none())) {
-                            (!(xa_trmp_trec(string_downcase(sp.to_string()), ctx)).is_none())
+                            (!((xa_trmp_trec(string_downcase(sp.to_string()), ctx)).is_none()))
                         } else if (pairp(sp) && symbolp(head(sp)) && (!head(sp).is_none())) {
-                            (!(xa_trmp_trec(string_downcase(head(sp).to_string()), ctx)).is_none())
+                            (!((xa_trmp_trec(string_downcase(head(sp).to_string()), ctx)).is_none()))
                         } else {
                             None
                         }
@@ -2183,7 +2183,7 @@ pub fn xa_trdyn_mspec(args: Val) -> Val {
             pairp(tail(q)) &&
             pairp(nth(1, q)) &&
             symbolp(head(nth(1, q))) &&
-            (!(head(nth(1, q))).is_none()) &&
+            (!((head(nth(1, q))).is_none())) &&
             al_truthy(&(xa_str_in(
                 string_downcase((head(nth(1, q))).to_string()),
                 "__xa_dynpack",
@@ -2724,7 +2724,7 @@ pub fn xa_trdyn_pat_untestable(nm: Val) -> Val {
 /// Tests whether a typed-match pattern member would take a dyn scrutinee member apart as a vector (Section 4.4
 /// opacity): a `vec` / `tuple` pattern against a dyn member.
 pub fn xa_trdyn_mty_opaque_p(tm: Val, m: Val) -> Val {
-    if (!(xa_trdyn_cty_find(vec![m], 0)).is_none()) {
+    if (!((xa_trdyn_cty_find(vec![m], 0)).is_none())) {
         al_or(
             (if stringp(tm) { xa_str_in(tm, "vec", "tuple", "vector") } else { None }),
             || if pairp(tm) {

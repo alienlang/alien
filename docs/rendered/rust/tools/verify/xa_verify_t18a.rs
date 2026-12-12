@@ -2092,7 +2092,7 @@ fn xan_t18a_lit_sym_term_p(tid: Val, terms: Val) -> bool {
                     al_eq(head(al_at(d, 1)), sym("lit")) &&
                     (
                         symbolp(tail(al_at(d, 1))) &&
-                        ((!(tail(al_at(d, 1))).is_none()) && al_eq(al_at(d, 3), sym("sym")))
+                        ((!((tail(al_at(d, 1))).is_none())) && al_eq(al_at(d, 3), sym("sym")))
                     )
                 )
             )

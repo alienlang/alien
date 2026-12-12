@@ -3539,11 +3539,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+/// Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 // local
 [[nodiscard]] AlVal xa_be_x64_r11_dead_wl(auto cur, auto wl, auto lbl_m, auto defs, auto seen, int64_t budget) {
   if (budget <= int64_t{0}) {
     return nullptr;
-  } else if (al_is_null(cur)) {
+  } else if (al_eq(cur, al_sym("done"))) {
     if (al_is_null(wl)) {
       return true;
     } else {
@@ -3556,6 +3557,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_fx_sub(budget, int64_t{1})
       );
     }
+  } else if (al_is_null(cur)) {
+    return nullptr;
   } else {
     const auto ins = al_head(cur);
     const auto op = al_head(ins);
@@ -3563,22 +3566,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (op == int64_t{0}) {
       const auto lbl = al_nth(int64_t{1}, ins);
       if (al_has(seen, lbl)) {
-        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+        return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
       } else {
         return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, al_put(seen, lbl, true), b1);
       }
     } else if (op == int64_t{21}) {
-      return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+      return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
     } else if ((op == int64_t{7}) || (op == int64_t{8})) {
       const auto tgt = al_nth(int64_t{1}, ins);
       if (al_has(lbl_m, tgt)) {
         if (al_has(seen, tgt)) {
-          return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+          return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
         } else {
           return xa_be_x64_r11_dead_wl(al_get(lbl_m, tgt), wl, lbl_m, defs, al_put(seen, tgt, true), b1);
         }
       } else if (al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
-        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+        return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
       } else {
         return nullptr;
       }
@@ -3595,7 +3598,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     } else if (op == int64_t{9}) {
       if (al_truthy(xa_be_x64_r11_ext_clobber_p(al_nth(int64_t{1}, ins), defs))) {
-        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+        return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
       } else {
         return nullptr;
       }
@@ -3611,7 +3614,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (!((u & int64_t{2048}) == int64_t{0})) {
         return nullptr;
       } else if ((a & int64_t{2048}) == int64_t{0}) {
-        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+        return xa_be_x64_r11_dead_wl(al_sym("done"), wl, lbl_m, defs, seen, b1);
       } else {
         return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, seen, b1);
       }

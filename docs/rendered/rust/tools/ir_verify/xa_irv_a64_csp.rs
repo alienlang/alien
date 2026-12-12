@@ -1976,7 +1976,7 @@ fn xav_a64_csp_air_ins(af: Vec<Val>, bid: i64, idx: i64) -> Val {
 /// True for the AIR call opcodes with a machine call per lowering path.
 // local
 fn xav_a64_csp_call_op_p(op: Val) -> bool {
-    member(op, vec!["call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"])
+    member(op, vec!["call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw"])
 }
 
 /// Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
@@ -2173,7 +2173,7 @@ fn xav_a64_csp_fxk_p(x: Val, gcs: HashMap<Val, Val>) -> bool {
             xav_list_fold(
                 (|acc: bool, nm| -> bool {
                     if al_truthy(&(acc)) {
-                        (!(member(al_map_get_or(gcs, nm, None), vec![sym("b1"), sym("tag0")])).is_none())
+                        (!((member(al_map_get_or(gcs, nm, None), vec![sym("b1"), sym("tag0")])).is_none()))
                     } else {
                         None
                     }
@@ -2303,7 +2303,7 @@ fn xav_a64_csp_tinter(a: Vec<Val>, b: Vec<Val>) -> Vec<Val> {
 /// True when value token `x` names `nm`.
 // local
 fn xav_a64_csp_tok_has_p(x: Val, nm: Val) -> bool {
-    (!(member(nm, xav_a64_csp_tnames(x))).is_none())
+    (!((member(nm, xav_a64_csp_tnames(x))).is_none()))
 }
 
 /// Entry state of a function: registers hold their entry values, x28 the TC base, x29 the frame base, frame unwritten.
@@ -2963,8 +2963,10 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             (!(al_truthy(&(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6)))))) &&
             al_truthy(&(fixnump(xav_i3(ins)))) &&
             al_truthy(&(fixnump(xav_i4(ins)))) &&
-            (xav_i3(ins) == al_wrap((xav_i4(ins) + 1))) &&
-            (xav_i4(ins) <= 60)) {
+            (xav_i3(ins) >= 1) &&
+            (xav_i3(ins) <= 61) &&
+            (xav_i4(ins) >= 0) &&
+            (xav_i4(ins) < xav_i3(ins))) {
             xav_a64_csp_gset(st, d, sym("tag0"))
         } else {
             xav_a64_csp_step_mem(st, ins, j, cx)

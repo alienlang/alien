@@ -72,7 +72,7 @@ private func xanStT21AllRefuted(_ cases: Any?, _ n: Int64) -> Any? {
         let r = xanVerifySource(cases.0[1])
         if r.0 != nil {
             return (nil, "accepted false contract: " + cases.0[0])
-        } else if !(xanStrContainsP(r.1, "could not prove") != nil) {
+        } else if !((xanStrContainsP(r.1, "could not prove")) != nil) {
             return (nil, cases.0[0] + " not refuted: " + r.1)
         } else {
             return xanStT21AllRefuted(cases.1, n + 1)
@@ -90,7 +90,7 @@ private func xanStT21AllBad(_ cases: Any?, _ n: Int64) -> Any? {
         let r = xanVerifySource(c[1])
         if r.0 != nil {
             return (nil, "accepted: " + c[0])
-        } else if !(xanStrContainsP(r.1, c[2]) != nil) {
+        } else if !((xanStrContainsP(r.1, c[2])) != nil) {
             return (nil, c[0] + ": wrong reason (" + r.1 + ") expected (" + c[2] + ")")
         } else {
             return xanStT21AllBad(cases.1, n + 1)

@@ -59,16 +59,16 @@ func xatRunPhase9(_ cfg: Any?, _ td: Any?) -> Any? {
     let expOut = "(42 198 5 42 33 (0 10 10 2 2 3 3 4 4 5 5 6 6) 9003000 (t nil t 11 22 33) 10 (98 101 101 98) (t t t t t t nil) 69 7 9 nil (6 11 6 48 8) 42 77 31 25 (9 3 18 2 nil t nil 12 21 31 42) ((6 3 4 0 3 4 4 2 3) (98 30 4 99 3 22 33) (4 40 t nil 3 88 99 1) (\"55\" \"3.0\" \"ok\" \"bcde\" \"abcdef\") (foo bcd bar) (3 123 55) (\"\" \"x\" \"ab\" \"abcd\") (\"bcd\" 97)) (bcd \"bcd\" 77) ((4 67 \"2\" dynsym 42 2 4 \"abc\") (3 20 \"1\" dynsym 42 1 3 \"abc\") (3 33 \"2\" dynsym 42 2 3 \"abc\") (4 98 \"0\" dynsym 42 1 4 \"abc\")))"
     let ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase9 -O1")
     let ce2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase9 -O2")
-    return (xatFirstErr([ce1, ce2]) != nil ||
-        xatFirstErr(
+    return ((xatFirstErr([ce1, ce2])) != nil ||
+        (xatFirstErr(
             [
                 xatCheckLddStatic(bp1, "Phase9 -O1 ELF64"),
                 xatCheckObjdumpElf(bp1, "Phase9 -O1 ELF64"),
                 xatCheckLddStatic(bp2, "Phase9 -O2 ELF64"),
                 xatCheckObjdumpElf(bp2, "Phase9 -O2 ELF64")
             ]
-        ) != nil ||
-        xatBindOk(
+        )) != nil ||
+        (xatBindOk(
             ok1(out1, err1),
             xatExecCheck([bp1, "--call", "p9-run-all"], "", "Phase9 -O1 run"),
             xatBindOk(
@@ -94,8 +94,8 @@ func xatRunPhase9(_ cfg: Any?, _ td: Any?) -> Any? {
                             if (ok2g == nil || !(xatTrim(out2g) == s1)) {
                                 return "Phase9 -O2 GC64K mismatch: " + out2g
                             } else {
-                                return (xatCheckP9TypeErrs(comp, td, xatP9ErrCases()) != nil ||
-                                    xatSecTypesRun(cfg, td) != nil ||
+                                return ((xatCheckP9TypeErrs(comp, td, xatP9ErrCases())) != nil ||
+                                    (xatSecTypesRun(cfg, td)) != nil ||
                                     ({
                                         let gcN = xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
                                         let ms = xatMsSince(t0)
@@ -107,7 +107,7 @@ func xatRunPhase9(_ cfg: Any?, _ td: Any?) -> Any? {
                     }
                 }())
             )
-        ) != nil)
+        )) != nil)
 }
 
 /// Return an opaque `(def hide (x) ...)` helper that defeats constant folding so runtime tag/bounds checks execute.
@@ -163,13 +163,13 @@ func xatSecFnDefsCaps(_ cases: Any?, _ idx: Any?, _ forceCaps: Any?, _ acc: Any?
         let caps = ({
             if !(forceCaps == "") {
                 return forceCaps
-            } else if (xatContains(body, "print \"S\"") != nil || xatContains(body, "(shp-") != nil) {
+            } else if ((xatContains(body, "print \"S\"")) != nil || (xatContains(body, "(shp-")) != nil) {
                 return " (!io !dyn)"
-            } else if (xatContains(body, "(print ") != nil || xatContains(body, "(sk6 ") != nil) {
+            } else if ((xatContains(body, "(print ")) != nil || (xatContains(body, "(sk6 ")) != nil) {
                 return " !io"
-            } else if xatContains(body, "(xa-try ") != nil {
+            } else if (xatContains(body, "(xa-try ")) != nil {
                 return " !try"
-            } else if xatContains(body, "(xa-jit-call ") != nil {
+            } else if (xatContains(body, "(xa-jit-call ")) != nil {
                 return " !jit"
             } else {
                 return ""
@@ -196,8 +196,8 @@ func xatSecRunBad(_ bin: Any?, _ cases: Any?, _ idx: Any?, _ label: Any?) -> Any
         return nil
     } else {
         let c = cases.0
-        return (xatExpectFailTokens([bin, "--call", "s" + String(idx)], [nth(2, c)], label + " " + c.0) != nil ||
-            xatSecRunBad(bin, cases.1, idx + 1, label) != nil)
+        return ((xatExpectFailTokens([bin, "--call", "s" + String(idx)], [nth(2, c)], label + " " + c.0)) != nil ||
+            (xatSecRunBad(bin, cases.1, idx + 1, label)) != nil)
     }
 }
 
@@ -228,10 +228,10 @@ func xatSecRun1(_ bin: Any?, _ fn: Any?, _ gc: Any?) -> Any? {
 // !caps: (!fs !net !exec)
 func xatSecCompile(_ dm: Any?, _ comp: Any?, _ td: Any?, _ tag: Any?, _ src: Any?, _ o2: Any?) -> Any? {
     let lp = xatPathJoin(td, "sec_" + tag + ".aln")
-    let bp = xatPathJoin(td, "sec_" + tag + (o2 != nil ? "_o2" : "_o1"))
+    let bp = xatPathJoin(td, "sec_" + tag + ((o2 != nil ? "_o2" : "_o1")))
     let e = ({
         writeFile(lp, src)
-        return xatDmCompileElf(dm, comp, lp, bp, o2, "SecTypes " + tag + (o2 != nil ? " -O2" : " -O1"))
+        return xatDmCompileElf(dm, comp, lp, bp, o2, "SecTypes " + tag + ((o2 != nil ? " -O2" : " -O1")))
     }())
     return (e, bp)
 }
@@ -270,7 +270,7 @@ func xatSecD1OkOne(_ dm: Any?, _ comp: Any?, _ td: Any?, _ o2: Any?, _ exp: Any?
             let gotg = xatSecRun1(bp, "ok1", true)
             let _u = xatSafeUnlink(bp)
             if !(got == exp) {
-                return "SecD1 valid-string results " + (o2 != nil ? "-O2" : "-O1") + " mismatch got=" + got + " exp=" + exp
+                return "SecD1 valid-string results " + ((o2 != nil ? "-O2" : "-O1")) + " mismatch got=" + got + " exp=" + exp
             } else if !(gotg == exp) {
                 return "SecD1 valid-string results GC64K mismatch got=" + gotg
             } else {
@@ -334,8 +334,8 @@ func xatSecD2BadLoop(_ dm: Any?, _ comp: Any?, _ td: Any?, _ cases: Any?, _ name
             ["Unbound variable: " + names.0],
             "SecD2 -O2 " + c.0
         )
-        return (xatFirstErr([e2, e3]) != nil ||
-            xatSecD2BadLoop(dm, comp, td, cases.1, names.1, idx + 1) != nil)
+        return ((xatFirstErr([e2, e3])) != nil ||
+            (xatSecD2BadLoop(dm, comp, td, cases.1, names.1, idx + 1)) != nil)
     }
 }
 
@@ -362,16 +362,16 @@ func xatSecD2PureRejLoop(_ dm: Any?, _ comp: Any?, _ td: Any?, _ cases: Any?, _ 
         let c = cases.0
         let lp = xatPutFile(td, "sec_prej_" + c.0 + ".aln", nth(1, c))
         let bp = xatPathJoin(td, "sec_prej_" + c.0 + "_elf")
-        return (xatDmExpectFailTokens(
+        return ((xatDmExpectFailTokens(
                 dm,
                 comp,
                 lp,
                 bp,
                 o2,
                 ["Pure error"],
-                "SecD2 pure-reject " + c.0 + (o2 != nil ? " -O2" : " -O1")
-            ) != nil ||
-            xatSecD2PureRejLoop(dm, comp, td, cases.1, o2) != nil)
+                "SecD2 pure-reject " + c.0 + ((o2 != nil ? " -O2" : " -O1"))
+            )) != nil ||
+            (xatSecD2PureRejLoop(dm, comp, td, cases.1, o2)) != nil)
     }
 }
 
@@ -385,7 +385,7 @@ func xatSecD2OkOne(_ dm: Any?, _ comp: Any?, _ td: Any?, _ o2: Any?) -> Any? {
             let got = xatSecRun1(bp, "sec-ok", nil)
             let _u = xatSafeUnlink(bp)
             if !(got == "rc=0 out=(11 41 t 11 b c) err=") {
-                return "SecD2 valid forward refs/mutual-rec " + (o2 != nil ? "-O2" : "-O1") + " got " + got
+                return "SecD2 valid forward refs/mutual-rec " + ((o2 != nil ? "-O2" : "-O1")) + " got " + got
             } else {
                 return xatSecD2PureRejLoop(dm, comp, td, xatSecD2PureRejSrc(), o2)
             }
@@ -540,9 +540,9 @@ func xatSecD3Cmp(_ b1: Any?, _ b2: Any?, _ cases: Any?, _ idx: Any?) -> Any? {
             return "SecD3 -O1 != -O2 for " + c.0 + ": O1=" + xatTrunc(r1, 120) + " O2=" + xatTrunc(r2, 120)
         } else if !(r1 == r2g) {
             return "SecD3 -O1 != -O2 GC64K for " + c.0 + ": O1=" + xatTrunc(r1, 120) + " O2g=" + xatTrunc(r2g, 120)
-        } else if !(xatContains(r1, nth(2, c)) != nil) {
+        } else if !((xatContains(r1, nth(2, c))) != nil) {
             return "SecD3 " + c.0 + " missing '" + nth(2, c) + "' in " + xatTrunc(r1, 120)
-        } else if (xatContains(c.0, "then-print") != nil && xatContains(r1, "SIDE-EFFECT") != nil) {
+        } else if ((xatContains(c.0, "then-print")) != nil && (xatContains(r1, "SIDE-EFFECT")) != nil) {
             return "SecD3 slice bounds error must precede later side effects: " + xatTrunc(r1, 120)
         } else {
             return xatSecD3Cmp(b1, b2, cases.1, idx + 1)
@@ -658,9 +658,9 @@ func xatSecElseCases() -> Any? {
 /// Run the sunk-slice, trap/effect-preservation, and `cond` `else`/`otherwise` -O1/-O2 parity suites.
 // !caps: (!fs !net !exec)
 func xatSecParExtra(_ dm: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatSecPar(dm, comp, td, "sk", xatSecHide() + xatSecSinkDefs(), xatSecSinkCases()) != nil ||
-        xatSecParCaps(dm, comp, td, "gr", xatSecHide() + xatSecGreadDefs(), " !io", xatSecGreadCases()) != nil ||
-        xatSecPar(dm, comp, td, "el", xatSecElseDefs(), xatSecElseCases()) != nil)
+    return ((xatSecPar(dm, comp, td, "sk", xatSecHide() + xatSecSinkDefs(), xatSecSinkCases())) != nil ||
+        (xatSecParCaps(dm, comp, td, "gr", xatSecHide() + xatSecGreadDefs(), " !io", xatSecGreadCases())) != nil ||
+        (xatSecPar(dm, comp, td, "el", xatSecElseDefs(), xatSecElseCases())) != nil)
 }
 
 /// user-defined slice / consumer functions must not be rewritten away at -O2
@@ -793,13 +793,13 @@ func xatSecArLoop(_ dm: Any?, _ comp: Any?, _ td: Any?, _ cases: Any?, _ idx: An
         let c = cases.0
         let lp = xatPutFile(td, "sec_ar" + String(idx) + ".aln", nth(1, c))
         let bp = xatPathJoin(td, "sec_ar" + String(idx) + "_elf")
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 [
                     xatDmExpectFailTokens(dm, comp, lp, bp, nil, [nth(2, c)], "SecArity -O1 " + c.0),
                     xatDmExpectFailTokens(dm, comp, lp, bp, true, [nth(2, c)], "SecArity -O2 " + c.0)
                 ]
-            ) != nil ||
-            xatSecArLoop(dm, comp, td, cases.1, idx + 1) != nil)
+            )) != nil ||
+            (xatSecArLoop(dm, comp, td, cases.1, idx + 1)) != nil)
     }
 }
 
@@ -858,7 +858,7 @@ func xatSecArXao(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         let xm = xatPathJoin(td, "sec_ax.manifest")
         let xc = xatPathJoin(td, "sec_ax_cache")
         writeFile(xm, xa + "\n" + xb + "\n")
-        return (xatExpectFailTokens(
+        return ((xatExpectFailTokens(
                 [
                     linker,
                     "--manifest",
@@ -872,10 +872,10 @@ func xatSecArXao(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 ],
                 ["Arity mismatch: fa expects 2 arguments, got 1"],
                 "SecArity xao too few"
-            ) != nil ||
+            )) != nil ||
             ({
                 writeFile(xb, "(defun xa-cli-main () (length (fa 1 2 3)))\n")
-                return (xatExpectFailTokens(
+                return ((xatExpectFailTokens(
                         [
                             linker,
                             "--manifest",
@@ -889,7 +889,7 @@ func xatSecArXao(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                         ],
                         ["Arity mismatch: fa expects 2 arguments, got 3"],
                         "SecArity xao too many"
-                    ) != nil ||
+                    )) != nil ||
                     ({
                         writeFile(xa, "(defun fa (a b c) (list a b c))\n")
                         writeFile(xb, "(defun xa-cli-main () (length (fa 1 2)))\n")
@@ -1156,11 +1156,11 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         let sb = xatPutFile(pb, "sec_pz.aln", "(defun xa-cli-main () 99)\n")
         writeFile(ma, sa + "\n")
         writeFile(mb, sb + "\n")
-        return (xatCheckXaoAncestors(linker, comp, td, k1, ma, ca, root) != nil ||
-            xatSecAxRun(linker, comp, td, k1, ma, ca, xatPathJoin(root, "e1"), 7, "SecAuth cold") != nil ||
-            xatCheckXaoOutputInputAliases(linker, comp, k1, root) != nil ||
-            xatCheckXaoAliasExecBudget(linker, comp, k1, root) != nil ||
-            xatSecAxRun(linker, comp, td, k2, mb, cb, xatPathJoin(root, "e2"), 99, "SecAuth attacker build") != nil ||
+        return ((xatCheckXaoAncestors(linker, comp, td, k1, ma, ca, root)) != nil ||
+            (xatSecAxRun(linker, comp, td, k1, ma, ca, xatPathJoin(root, "e1"), 7, "SecAuth cold")) != nil ||
+            (xatCheckXaoOutputInputAliases(linker, comp, k1, root)) != nil ||
+            (xatCheckXaoAliasExecBudget(linker, comp, k1, root)) != nil ||
+            (xatSecAxRun(linker, comp, td, k2, mb, cb, xatPathJoin(root, "e2"), 99, "SecAuth attacker build")) != nil ||
             ({
                 let sw = sysExec(
                     [
@@ -1173,7 +1173,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     ],
                     ""
                 )
-                return (xatSecAxRun(
+                return ((xatSecAxRun(
                         linker,
                         comp,
                         td,
@@ -1183,7 +1183,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                         xatPathJoin(root, "e3"),
                         7,
                         "SecAuth swapped object+foreign tag"
-                    ) != nil ||
+                    )) != nil ||
                     ({
                         let sw2 = sysExec(
                             [
@@ -1196,7 +1196,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                             ],
                             ""
                         )
-                        return (xatSecAxRun(
+                        return ((xatSecAxRun(
                                 linker,
                                 comp,
                                 td,
@@ -1206,7 +1206,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                 xatPathJoin(root, "e4"),
                                 7,
                                 "SecAuth swapped object without tag + tampered plan"
-                            ) != nil ||
+                            )) != nil ||
                             ({
                                 let sw3 = sysExec(
                                     [
@@ -1218,7 +1218,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                     ],
                                     ""
                                 )
-                                return (xatSecAxRun(
+                                return ((xatSecAxRun(
                                         linker,
                                         comp,
                                         td,
@@ -1228,7 +1228,7 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                                         xatPathJoin(root, "e5"),
                                         7,
                                         "SecAuth tampered runtime+sigs"
-                                    ) != nil ||
+                                    )) != nil ||
                                     ({
                                         let ln = sysExec(
                                             [
@@ -1256,11 +1256,11 @@ func xatSecXaoAuth(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
 /// Run the full compile-time/runtime arity, sandbox arity, cross-module XAO arity, and XAO cache-auth regression suite.
 // !caps: (!io !fs !net !exec)
 func xatSecArity(_ dm: Any?, _ cfg: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatSecArLoop(dm, comp, td, xatSecArCases(), 0) != nil ||
-        xatSecArOk(dm, comp, td) != nil ||
-        xatSecArSandbox(comp, td) != nil ||
-        xatSecArXao(cfg["linker"], comp, td) != nil ||
-        xatSecXaoAuth(cfg["linker"], comp, td) != nil)
+    return ((xatSecArLoop(dm, comp, td, xatSecArCases(), 0)) != nil ||
+        (xatSecArOk(dm, comp, td)) != nil ||
+        (xatSecArSandbox(comp, td)) != nil ||
+        (xatSecArXao(cfg["linker"], comp, td)) != nil ||
+        (xatSecXaoAuth(cfg["linker"], comp, td)) != nil)
 }
 
 /// -O2 rewrites keyed on a builtin name must not fire when a parameter / let / let* / lambda / mv-let binder or a
@@ -1384,7 +1384,7 @@ func xatSecShUdefLoop(_ dm: Any?, _ comp: Any?, _ td: Any?, _ entries: Any?) -> 
         if (name == "list" || name == "vec") {
             return xatSecShUdefLoop(dm, comp, td, entries.1)
         } else {
-            return (xatSecParCaps(
+            return ((xatSecParCaps(
                     dm,
                     comp,
                     td,
@@ -1392,8 +1392,8 @@ func xatSecShUdefLoop(_ dm: Any?, _ comp: Any?, _ td: Any?, _ entries: Any?) -> 
                     "(def " + name + " (" + xatSecShPlist(k, 0, nil) + ") (error \"USHAD\"))\n",
                     "",
                     xatSecShUdefCases(name, exprs, nil)
-                ) != nil ||
-                xatSecShUdefLoop(dm, comp, td, entries.1) != nil)
+                )) != nil ||
+                (xatSecShUdefLoop(dm, comp, td, entries.1)) != nil)
         }
     }
 }
@@ -1467,11 +1467,11 @@ func xatSecShRunBatch(_ dm: Any?, _ comp: Any?, _ td: Any?, _ pdefs: Any?, _ cas
                     return "SecShadow -O1 != -O2: " + xatDiffSnippet(r1, r2)
                 } else if !(r1 == r2g) {
                     return "SecShadow -O1 != -O2 GC64K: " + xatDiffSnippet(r1, r2g)
-                } else if (!(xatStartswith(r1, "rc=0 out=B\nS\n") != nil) ||
-                    !(xatEndswith(r1, " err=") != nil) ||
+                } else if (!((xatStartswith(r1, "rc=0 out=B\nS\n")) != nil) ||
+                    !((xatEndswith(r1, " err=")) != nil) ||
                     !(nbs == nc) ||
-                    xatContains(r1, "B\nB\n") != nil ||
-                    xatContains(r1, "B\n(") != nil) {
+                    (xatContains(r1, "B\nB\n")) != nil ||
+                    (xatContains(r1, "B\n(")) != nil) {
                     let nl = Int64(r1.count)
                     return "SecShadow binder case mismatch (expected " + String(nc) + " B/S pairs, got " + String(nbs) + "): tail=" + sub(r1, (nl > 240 ? nl - 240 : 0), nl)
                 } else {
@@ -1487,8 +1487,8 @@ func xatSecShRunBatch(_ dm: Any?, _ comp: Any?, _ td: Any?, _ pdefs: Any?, _ cas
 func xatSecShadow(_ dm: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let entries = xatSecShEntries()
     let (pdefs, cases) = xatSecShBatchEntries(entries, 0, nil, nil)
-    return (xatSecShRunBatch(dm, comp, td, pdefs, cases) != nil ||
-        xatSecShUdefLoop(dm, comp, td, entries) != nil)
+    return ((xatSecShRunBatch(dm, comp, td, pdefs, cases)) != nil ||
+        (xatSecShUdefLoop(dm, comp, td, entries)) != nil)
 }
 
 /// capability checks must hold at every -O level (let/param aliases of gated builtin names are locals, Lisp-1)
@@ -1525,9 +1525,9 @@ func xatSecCapRunFns(_ bin: Any?, _ fns: Any?, _ label: Any?) -> Any? {
 /// Verify none of the canary `PWNED_*` files were created by capability-bypass attempts.
 // !caps: !fs-ro
 func xatSecCapNoFiles(_ dir: Any?, _ label: Any?) -> Any? {
-    if (xatStatExists(xatPathJoin(dir, "PWNED_let")) != nil ||
-        xatStatExists(xatPathJoin(dir, "PWNED_par")) != nil ||
-        xatStatExists(xatPathJoin(dir, "PWNED_ls")) != nil) {
+    if ((xatStatExists(xatPathJoin(dir, "PWNED_let"))) != nil ||
+        (xatStatExists(xatPathJoin(dir, "PWNED_par"))) != nil ||
+        (xatStatExists(xatPathJoin(dir, "PWNED_ls"))) != nil) {
         return label + " capability bypass: PWNED file was created"
     } else {
         return nil
@@ -1549,7 +1549,7 @@ func xatSecCapOne(_ cli: Any?, _ td: Any?, _ flags: Any?, _ tag: Any?) -> Any? {
             "",
             label
         ),
-        (xatSecCapRunFns(bin, xatSecCapFns(), label) != nil || xatSecCapNoFiles(dir, label) != nil)
+        ((xatSecCapRunFns(bin, xatSecCapFns(), label)) != nil || (xatSecCapNoFiles(dir, label)) != nil)
     )
 }
 
@@ -1562,13 +1562,13 @@ func xatSecCapDaemon(_ cli: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let _m = sysMkdir(dir)
     let _m2 = sysMkdir(ddir)
     let src = xatPutFile(td, "cap_dm.aln", xatSecCapSrc(dir))
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [cli, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
             ["\"ok\":true"],
             "SecCap daemon-start"
-        ) != nil ||
+        )) != nil ||
         ({
-            let eRun = (xatExpectOkTokens(
+            let eRun = ((xatExpectOkTokens(
                     [
                         cli,
                         "--fast",
@@ -1585,9 +1585,9 @@ func xatSecCapDaemon(_ cli: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     ],
                     ["\"ok\":true", "\"backend\":\"daemon\""],
                     "SecCap --fast -O2"
-                ) != nil ||
-                xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2") != nil ||
-                xatSecCapNoFiles(dir, "SecCap --fast -O2") != nil)
+                )) != nil ||
+                (xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2")) != nil ||
+                (xatSecCapNoFiles(dir, "SecCap --fast -O2")) != nil)
             let eStop = xatExpectOkTokens(
                 [cli, "--daemon-stop", "--daemon-dir", ddir, "--json"],
                 ["\"ok\":true"],
@@ -1611,30 +1611,30 @@ func xatSecCapEvil(_ cli: Any?, _ td: Any?) -> Any? {
         "(def evil () !exec (sys-exec (list \"/bin/true\") \"\"))\n(def evil2 (f) (!exec !dyn) (let ((g sys-exec)) (g (list \"/bin/true\") \"\")))\n"
     )
     let bin = xatPathJoin(td, "cap_evil_elf")
-    return (xatExpectFailTokens(
+    return ((xatExpectFailTokens(
             [cli, "--file", srcU, "-O1", "--out-elf", bin],
             ["Capability error"],
             "SecCap evil unann -O1"
-        ) != nil ||
-        xatExpectFailTokens(
+        )) != nil ||
+        (xatExpectFailTokens(
             [cli, "--file", src, "--caps", "none", "-O1", "--out-elf", bin],
             ["Capability error"],
             "SecCap evil -O1"
-        ) != nil ||
-        xatExpectFailTokens(
+        )) != nil ||
+        (xatExpectFailTokens(
             [cli, "--file", src, "--caps", "none", "-O2", "--out-elf", bin],
             ["Capability error"],
             "SecCap evil -O2"
-        ) != nil)
+        )) != nil)
 }
 
 /// Run all capability-enforcement regression checks across -O1, -O2, negative cases, and the compile daemon.
 // !caps: (!fs !exec)
 func xatSecCap(_ cli: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatSecCapOne(cli, td, ["-O1"], "o1") != nil ||
-        xatSecCapOne(cli, td, ["-O2"], "o2") != nil ||
-        xatSecCapEvil(cli, td) != nil ||
-        xatSecCapDaemon(cli, comp, td) != nil)
+    return ((xatSecCapOne(cli, td, ["-O1"], "o1")) != nil ||
+        (xatSecCapOne(cli, td, ["-O2"], "o2")) != nil ||
+        (xatSecCapEvil(cli, td)) != nil ||
+        (xatSecCapDaemon(cli, comp, td)) != nil)
 }
 
 /// Return the `i32-vec-dot` exactness fixture sweeping lengths 0..1025 and extreme INT32_MIN/MAX BigInt products.
@@ -2016,55 +2016,55 @@ func xatF64vOne(_ dm: Any?, _ comp: Any?, _ td: Any?, _ o2: Any?) -> Any? {
         e(bp),
         xatSecCompile(dm, comp, td, (o2 != nil ? "fvt2" : "fvt1"), xatF64vSrc(), o2),
         ({
-            let r = (xatCallOk(
+            let r = ((xatCallOk(
                     bp,
                     "fvt-all",
                     "(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")",
                     "f64-vec distinct type: predicates/print/equal/hash/at/put"
-                ) != nil ||
-                xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip") != nil ||
-                xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop") != nil ||
-                xatCmdCallOk(
+                )) != nil ||
+                (xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip")) != nil ||
+                (xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop")) != nil ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena",
                     "(338350 6 3)",
                     "f64-vec in with-arena GC64K (dot, escaping vec in pair)"
-                ) != nil ||
-                xatCmdCallOk(
+                )) != nil ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena2",
                     "(10100 100)",
                     "f64-vec in with-arena GC64K (add, escaping vec in map)"
-                ) != nil ||
-                xatCmdCallOk(
+                )) != nil ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena-reg",
                     "(42 16384 255)",
                     "with-arena dead callee-saved regs GC64K"
-                ) != nil ||
-                xatCallOk(
+                )) != nil ||
+                (xatCallOk(
                     bp,
                     "fvt-par20k",
                     "(20000 20000 40000 60000 120000 40000 100000 60000)",
                     "f64-vec 20k parallel AVX2+FBIP"
-                ) != nil ||
-                xatCmdCallOk(
+                )) != nil ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-par20k-ws",
                     "(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))",
                     "f64-vec 20k parallel AVX2 with weak sym + pmap GC64K"
-                ) != nil ||
+                )) != nil ||
                 xatF64vKeys(bp) != nil ||
-                xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier") != nil ||
-                xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K") != nil)
+                (xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier")) != nil ||
+                (xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K")) != nil)
             xatSafeUnlink(bp)
             return r
         }())
@@ -2076,29 +2076,29 @@ func xatF64vOne(_ dm: Any?, _ comp: Any?, _ td: Any?, _ o2: Any?) -> Any? {
 func xatF64vKeys(_ bp: Any?) -> Any? {
     let exp = "(120 211 212 231)"
     let exp2 = "(0 100 101 199 211 212 213)"
-    return (xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 1") != nil ||
-        xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 2") != nil ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 1") != nil ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 2") != nil ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 3") != nil)
+    return ((xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 1")) != nil ||
+        (xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 2")) != nil ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 1")) != nil ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 2")) != nil ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 3")) != nil)
 }
 
 /// Run the distinct-`f64-vec` verification suite at both -O1 and -O2.
 // !caps: (!fs !net !exec)
 func xatF64vRun(_ dm: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatF64vOne(dm, comp, td, nil) != nil || xatF64vOne(dm, comp, td, true) != nil)
+    return ((xatF64vOne(dm, comp, td, nil)) != nil || (xatF64vOne(dm, comp, td, true)) != nil)
 }
 
 /// Run all runtime numerics, long-`apply`, descriptive error-message, and distinct-`f64-vec` regressions.
 // !caps: (!fs !net !exec)
 func xatRtfixRun(_ dm: Any?, _ comp: Any?, _ td: Any?) -> Any? {
-    return (xatRtfixDot(dm, comp, td) != nil ||
-        xatRtfixDotSandbox(comp, td) != nil ||
-        xatRtfixApply(dm, comp, td) != nil ||
-        xatRtfixErrsOne(dm, comp, td, nil) != nil ||
-        xatRtfixErrsOne(dm, comp, td, true) != nil ||
-        xatRtfixTry(dm, comp, td) != nil ||
-        xatF64vRun(dm, comp, td) != nil)
+    return ((xatRtfixDot(dm, comp, td)) != nil ||
+        (xatRtfixDotSandbox(comp, td)) != nil ||
+        (xatRtfixApply(dm, comp, td)) != nil ||
+        (xatRtfixErrsOne(dm, comp, td, nil)) != nil ||
+        (xatRtfixErrsOne(dm, comp, td, true)) != nil ||
+        (xatRtfixTry(dm, comp, td)) != nil ||
+        (xatF64vRun(dm, comp, td)) != nil)
 }
 
 /// Master runner for Phase 9 security/correctness regressions (D1-D3, sink/trap/else parity, caps, arity, shadowing, rtfix).
@@ -2108,34 +2108,34 @@ func xatSecTypesRun(_ cfg: Any?, _ td: Any?) -> Any? {
     let dm = xatDmStart(comp, td, "p9")
     let tr = xaTry(
         {
-            return (xatSecD1One(dm, comp, td, nil) != nil ||
-                xatSecD1One(dm, comp, td, true) != nil ||
-                xatSecD1OkOne(
+            return ((xatSecD1One(dm, comp, td, nil)) != nil ||
+                (xatSecD1One(dm, comp, td, true)) != nil ||
+                (xatSecD1OkOne(
                     dm,
                     comp,
                     td,
                     nil,
                     "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err="
-                ) != nil ||
-                xatSecD1OkOne(
+                )) != nil ||
+                (xatSecD1OkOne(
                     dm,
                     comp,
                     td,
                     true,
                     "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err="
-                ) != nil ||
-                xatSecD2BadLoop(dm, comp, td, xatSecD2UnboundCases(), xatSecD2Names(), 0) != nil ||
-                xatSecD2OkOne(dm, comp, td, nil) != nil ||
-                xatSecD2OkOne(dm, comp, td, true) != nil ||
-                xatSecD2Sandbox(comp, td) != nil ||
-                xatSecD2Xao(cfg["linker"], comp, td) != nil ||
-                xatSecD3(dm, comp, td) != nil ||
-                xatSecParExtra(dm, comp, td) != nil ||
-                xatSecSliceUserFn(dm, comp, td) != nil ||
-                xatSecCap(cfg["cli"], comp, td) != nil ||
-                xatSecArity(dm, cfg, comp, td) != nil ||
-                xatSecShadow(dm, comp, td) != nil ||
-                xatRtfixRun(dm, comp, td) != nil)
+                )) != nil ||
+                (xatSecD2BadLoop(dm, comp, td, xatSecD2UnboundCases(), xatSecD2Names(), 0)) != nil ||
+                (xatSecD2OkOne(dm, comp, td, nil)) != nil ||
+                (xatSecD2OkOne(dm, comp, td, true)) != nil ||
+                (xatSecD2Sandbox(comp, td)) != nil ||
+                (xatSecD2Xao(cfg["linker"], comp, td)) != nil ||
+                (xatSecD3(dm, comp, td)) != nil ||
+                (xatSecParExtra(dm, comp, td)) != nil ||
+                (xatSecSliceUserFn(dm, comp, td)) != nil ||
+                (xatSecCap(cfg["cli"], comp, td)) != nil ||
+                (xatSecArity(dm, cfg, comp, td)) != nil ||
+                (xatSecShadow(dm, comp, td)) != nil ||
+                (xatRtfixRun(dm, comp, td)) != nil)
         }
     )
     xatDmStop(dm)
@@ -2467,11 +2467,11 @@ func xatRunP10eDaemon(_ cliBin: Any?, _ comp: Any?, _ pPure: Any?, _ td: Any?) -
     let ddir = xatPathJoin(td, "daemon")
     let fastElf = xatPathJoin(td, "p10_fast_elf")
     let _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
             ["\"ok\":true"],
             "Phase10E daemon-start"
-        ) != nil ||
+        )) != nil ||
         ({
             let eFast = xatFirstErr(
                 [
@@ -2571,13 +2571,13 @@ func xatCheckDaemonClientDeadline(_ cli: Any?, _ comp: Any?, _ td: Any?) -> Any?
         ],
         "\n"
     )
-    return (xatCompileElf(
+    return ((xatCompileElf(
             comp,
             "xa-compile-air-m4b-elf-packed",
             source,
             peer,
             "daemon client deadline fixture"
-        ) != nil ||
+        )) != nil ||
         ({
             let res = sysExec(["/bin/sh", "-c", script, "_", cli, peer, xatPathJoin(td, "daemon-delayed")], "")
             if res.0 == 0 {
@@ -2779,12 +2779,12 @@ func xatRunCompilerSafety(_ comp: Any?, _ td: Any?) -> Any? {
             "\n"
         )
     )
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1") != nil ||
-        xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "compiler safety -O2") != nil ||
-        xatCheckCompilerSafetyOutput(bin1, nil) != nil ||
-        xatCheckCompilerSafetyOutput(bin2, nil) != nil ||
-        xatCheckCompilerSafetyOutput(bin1, ["--gc-size", "65536"]) != nil ||
-        xatCheckCompilerSafetyOutput(bin2, ["--gc-size", "65536"]) != nil)
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1")) != nil ||
+        (xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "compiler safety -O2")) != nil ||
+        (xatCheckCompilerSafetyOutput(bin1, nil)) != nil ||
+        (xatCheckCompilerSafetyOutput(bin2, nil)) != nil ||
+        (xatCheckCompilerSafetyOutput(bin1, ["--gc-size", "65536"])) != nil ||
+        (xatCheckCompilerSafetyOutput(bin2, ["--gc-size", "65536"])) != nil)
 }
 
 /// Return fixture testing captured slices outliving actor exit, `mmap-file` truncation snapshots, Unix socket ownership/generations, and BigInt multiply fuel.
@@ -2885,18 +2885,18 @@ func xatRunNativeRuntimeSafety(_ comp: Any?, _ td: Any?) -> Any? {
     let input = xatPutFile(td, "native-runtime-safety.aln", xatNativeRuntimeSafetySrc())
     let bin1 = xatPathJoin(td, "native-runtime-safety-o1")
     let bin2 = xatPathJoin(td, "native-runtime-safety-o2")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1") != nil ||
-        xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "native runtime safety -O2") != nil ||
-        xatCheckNativeRuntimeSafety(bin1, td) != nil ||
-        xatCheckNativeRuntimeSafety(bin2, td) != nil ||
-        xatCmdCallOk(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1")) != nil ||
+        (xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "native runtime safety -O2")) != nil ||
+        (xatCheckNativeRuntimeSafety(bin1, td)) != nil ||
+        (xatCheckNativeRuntimeSafety(bin2, td)) != nil ||
+        (xatCmdCallOk(
             comp,
             "--jit-aln",
             input,
             "product-fuel",
             "(err ok)",
             "sandbox BigInt multiply charges fuel"
-        ) != nil)
+        )) != nil)
 }
 
 /// Phase 10: run Proposals 1-5 (10A perf/TCO, 10B contracts + compiler/runtime safety, 10C caps, 10D W^X sandbox, 10E agent DX/daemon).
@@ -2911,17 +2911,17 @@ func xatRunPhase10(_ cfg: Any?, _ td: Any?) -> Any? {
         return xatBindErr(
             e10a(gcN),
             xatRunP10a(comp, td),
-            (xatRunP10b(cliBin, comp, td) != nil ||
-                xatRunCompilerSafety(comp, td) != nil ||
-                xatRunNativeRuntimeSafety(comp, td) != nil ||
-                xatRunP10c(cliBin, comp, td) != nil ||
-                xatRunP10d(comp, td) != nil ||
-                xatRunP10e(cliBin, comp, td) != nil ||
-                xatPass(
+            ((xatRunP10b(cliBin, comp, td)) != nil ||
+                (xatRunCompilerSafety(comp, td)) != nil ||
+                (xatRunNativeRuntimeSafety(comp, td)) != nil ||
+                (xatRunP10c(cliBin, comp, td)) != nil ||
+                (xatRunP10d(comp, td)) != nil ||
+                (xatRunP10e(cliBin, comp, td)) != nil ||
+                (xatPass(
                     t0,
                     "Phase 10",
                     "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(" + String(gcN) + ")) + " + "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"
-                ) != nil)
+                )) != nil)
         )
     }
 }
@@ -3296,11 +3296,11 @@ func xatRunP11d(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let pAdt = xatPathJoin(td, "p11_adt.aln")
     let uxElf = xatPathJoin(td, "p11_ux_elf")
     let _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
             ["\"ok\":true"],
             "Phase11D daemon-start"
-        ) != nil ||
+        )) != nil ||
         ({
             let eBody = xatChecks(
                 _ok(
@@ -3407,7 +3407,7 @@ func xatRunP11e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     "Phase11E --profile-json"
                 ),
                 ({
-                    if xatContains(errP, "{\"profile\":[") != nil {
+                    if (xatContains(errP, "{\"profile\":[")) != nil {
                         return nil
                     } else {
                         return "Phase11E --profile-json missing header in stderr: " + xatTrunc(errP, 200)
@@ -3434,9 +3434,9 @@ func xatRunP11e(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                 ),
                 ({
                     let gotT = xatTrim(outT)
-                    if !(xatContains(gotT, "(t t 5 3 t 9 77 55)") != nil) {
+                    if !((xatContains(gotT, "(t t 5 3 t 9 77 55)")) != nil) {
                         return "Phase11E --trace stdout mismatch: " + xatTrunc(gotT, 160)
-                    } else if xatContains(errT, "TRACE {\"fn\":\"eval-expr\"") != nil {
+                    } else if (xatContains(errT, "TRACE {\"fn\":\"eval-expr\"")) != nil {
                         return nil
                     } else {
                         return "Phase11E --trace missing TRACE line in stderr: " + xatTrunc(errT, 200)
@@ -3459,15 +3459,15 @@ func xatRunPhase11(_ cfg: Any?, _ td: Any?) -> Any? {
         return xatBindErr(
             e11a(gcN),
             xatRunP11a(comp, td),
-            (xatRunP11b(cliBin, comp, td) != nil ||
-                xatRunP11c(cliBin, td) != nil ||
-                xatRunP11d(cliBin, comp, td) != nil ||
-                xatRunP11e(cliBin, comp, td) != nil ||
-                xatPass(
+            ((xatRunP11b(cliBin, comp, td)) != nil ||
+                (xatRunP11c(cliBin, td)) != nil ||
+                (xatRunP11d(cliBin, comp, td)) != nil ||
+                (xatRunP11e(cliBin, comp, td)) != nil ||
+                (xatPass(
                     t0,
                     "Phase 11",
                     "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(" + String(gcN) + ")) + " + "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + " + "sandbox-stats/--profile-json/--trace OK"
-                ) != nil)
+                )) != nil)
         )
     }
 }
@@ -3736,7 +3736,7 @@ func xatRunPhase12(_ cfg: Any?, _ td: Any?) -> Any? {
     let outBad = xatPathJoin(td, "p12_bad_elf")
     let expRt = "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
     let expSb = "(t t t t t t t t t t t t t t t t t t t)"
-    return (xatChecks(
+    return ((xatChecks(
             xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpRt, bp1, "Phase12 RT -O1"),
             xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpRt, bp2, "Phase12 RT -O2"),
             xatCallOk(bp1, "p12-run-rt", expRt, "Phase12 RT -O1 run"),
@@ -3808,9 +3808,9 @@ func xatRunPhase12(_ cfg: Any?, _ td: Any?) -> Any? {
                     "Phase12 hygienic --trace"
                 ),
                 ({
-                    if !(xatContains(outHt, "\n42") != nil) {
+                    if !((xatContains(outHt, "\n42")) != nil) {
                         return "Phase12 hygienic --trace stdout mismatch: " + xatTrunc(outHt, 120)
-                    } else if xatContains(errHt, "TRACE {\"fn\":\"htr\"") != nil {
+                    } else if (xatContains(errHt, "TRACE {\"fn\":\"htr\"")) != nil {
                         return nil
                     } else {
                         return "Phase12 hygienic --trace missing TRACE line: " + xatTrunc(errHt, 160)
@@ -3885,15 +3885,15 @@ func xatRunPhase12(_ cfg: Any?, _ td: Any?) -> Any? {
                 "Capability"(),
                 "Phase12 --trace cap"
             )
-        ) != nil ||
+        )) != nil ||
         ({
             let ddir = xatPathJoin(td, "p12d")
             let _mk = sysMkdir(ddir)
-            return (xatExpectOkTokens(
+            return ((xatExpectOkTokens(
                     [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
                     ["\"ok\":true"],
                     "Phase12 daemon-start"
-                ) != nil ||
+                )) != nil ||
                 ({
                     let eb = xatChecks(
                         _failOut(

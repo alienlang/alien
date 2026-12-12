@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2323,5 +2323,50 @@ def xar_t18c_bor_head_p(s) -> bool:
                 (al_bool((not al_equal(s, "&rest"))) and al_bool((not al_equal(s, "&open"))))
             )
         )
+    )
+
+# Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
+def xar_balanced_wrap_loop(s, i: int, last: int, depth: int, open: int, close: int, in_str, esc) -> bool:
+    if (i >= last):
+        return al_bool(al_num_eq(depth, 1))
+    else:
+        c = al_at(s, i)
+        if al_truthy(in_str):
+            if al_truthy(esc):
+                return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, True, None)
+            elif al_num_eq(c, 92):
+                return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, True, True)
+            elif al_num_eq(c, 34):
+                return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, None, None)
+            else:
+                return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, True, None)
+        elif al_num_eq(c, 34):
+            return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, True, None)
+        elif al_num_eq(c, open):
+            return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, al_wrap((depth + 1)), open, close, None, None)
+        elif al_num_eq(c, close):
+            nd = al_wrap((depth - 1))
+            if (nd <= 0):
+                return None
+            else:
+                return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, nd, open, close, None, None)
+        else:
+            return xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, None, None)
+
+# True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
+def xar_balanced_wrap_p(s, open: int, close: int) -> bool:
+    n = al_len(s)
+    return (
+        (
+            (
+                xar_balanced_wrap_loop(s, 1, al_wrap((n - 1)), 1, open, close, None, None)
+                if al_num_eq(al_at(s, al_wrap((n - 1))), close)
+                else None
+            )
+            if al_num_eq(al_at(s, 0), open)
+            else None
+        )
+        if (n >= 2)
+        else None
     )
 

@@ -918,7 +918,7 @@ fn xal_t18a_ty_ctx(forms: Val, aliases: Val, noms: Val) -> Val {
 /// Builtin type names a type pattern tests directly.
 // local
 fn xal_t18a_builtin_ty_p(s: String) -> bool {
-    (!(member(
+    (!((member(
         s,
         vec![
             "i64",
@@ -947,7 +947,7 @@ fn xal_t18a_builtin_ty_p(s: String) -> bool {
             "f32-vec",
             "f64-vec"
         ]
-    )).is_none())
+    )).is_none()))
 }
 
 /// Expand and check a type pattern's type: `(cons t type)` over builtins, 0-arity declared nominals, quoted symbols
@@ -1176,7 +1176,7 @@ pub fn xal_t18a_ty_test(ty: Val, sv: String, vmap: Val, smap: Val) -> Val {
         xal_t18a_ty_test_form(ty, sv, vmap, smap)
     } else if ((!smap.is_none()) && smap.contains_key(ty)) {
         concat("(some (", xal_struct_guard_pred(ty, smap.get(ty)), " ", sv, "))")
-    } else if (!(xal_t18a_variant_tags(ty, vmap)).is_none()) {
+    } else if (!((xal_t18a_variant_tags(ty, vmap)).is_none())) {
         concat("(some (", xal_join(
             xal_list_map(
                 (|tg| {

@@ -168,7 +168,7 @@ func xalAnyHasDefmacroLoopWith(_ fstats: Any?, _ srcMap: Any?) -> Any? {
         let p = fs[1]
         let h16 = fs[4]
         let cached = (srcMap != nil ? srcMap[idx] : nil)
-        let src = (cached != nil || xalReadMatchingSource(p, h16) != nil)
+        let src = (cached != nil || (xalReadMatchingSource(p, h16)) != nil)
         if src == nil {
             return (nil, "Source changed during XAO build: " + p)
         } else if xalMayHaveDefmacroP(src) {
@@ -196,7 +196,7 @@ func xalPackageUnitSrcsLoopWith(_ fstats: XalVeclist, _ srcMap: Any?, _ shasRev:
         let p = fs[1]
         let h16 = fs[4]
         let cached = (srcMap != nil ? srcMap[idx] : nil)
-        let src = (cached != nil || xalReadMatchingSource(p, h16) != nil)
+        let src = (cached != nil || (xalReadMatchingSource(p, h16)) != nil)
         if src == nil {
             return (nil, nil, "Source changed during XAO build: " + p)
         } else {
@@ -285,7 +285,7 @@ func xalUnitNeedsMexpLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ pmset: Any?) -> Any
                 let tl = Int64(tok.count)
                 if (tok == "defmacro" || tok == "module" || tok == "import") {
                     return true
-                } else if (tl >= 6 && stringEqAt(tok, 0, "__xam_") != nil) {
+                } else if (tl >= 6 && (stringEqAt(tok, 0, "__xam_")) != nil) {
                     return true
                 } else if (pmset.index(forKey: tok) != nil) {
                     return true
@@ -447,7 +447,7 @@ func xalXmeCollectLoop(_ fstats: XalVeclist, _ srcShas: XalStrlist, _ srcs: XalS
         let h16 = fs[4]
         let srcSha = srcShas.0
         let src = srcs.0
-        if !(xalUnitNeedsMexpP(src, pmset) != nil) {
+        if !((xalUnitNeedsMexpP(src, pmset)) != nil) {
             return xalXmeCollectLoop(
                 fstats.1,
                 srcShas.1,
@@ -467,7 +467,7 @@ func xalXmeCollectLoop(_ fstats: XalVeclist, _ srcShas: XalStrlist, _ srcs: XalS
         } else {
             let (uTypesSha, uModsSha) = xalUnitNarrowPreShas(src, preParts)
             let xp = xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, preParts[3], uModsSha)
-            let need = (!(queued.index(forKey: xp) != nil) && !(xalAuthenticP(secret, xp) != nil))
+            let need = (!(queued.index(forKey: xp) != nil) && !((xalAuthenticP(secret, xp)) != nil))
             let queued2 = (need != nil ? queued.merging([xp: true]) { _, new in new } : queued)
             let jobs2 = (need != nil ? (["mexp", compilerBin, p, prePath, [cacheDir, idx, h16, srcSha, preSha, compKey], xp, sz, secret], jobsRev) : jobsRev)
             return xalXmeCollectLoop(
@@ -611,7 +611,7 @@ func xalExecUpreJobNt(_ job: [Any], _ ts: String) -> Any? {
         sysUnlink(srcTmp)
         if !(rc == 0) {
             sysUnlink(outTmp)
-            if xalXao6MissingErrP(cadr(res), nth(2, res)) != nil {
+            if (xalXao6MissingErrP(cadr(res), nth(2, res))) != nil {
                 return "__xal_upre_unsupported__"
             } else {
                 return bytesConcat(
@@ -637,7 +637,7 @@ func xalExecUpreJobNt(_ job: [Any], _ ts: String) -> Any? {
                 sysUnlink(outTmp)
                 if xalParseUpre(txt) == nil {
                     return "Compiler produced malformed prelude slice for " + srcPath
-                } else if xalAtomicWriteAuthTs(secret, txt, out, 420, "upre" + String(idx), ts) != nil {
+                } else if (xalAtomicWriteAuthTs(secret, txt, out, 420, "upre" + String(idx), ts)) != nil {
                     return nil
                 } else {
                     return "Failed writing prelude slice for " + srcPath
@@ -857,7 +857,7 @@ private func xalUpreLoadMergeEx(_ entries: Any?, _ secret: Any?, _ tmap: Any?, _
         let ent = entries.0
         let txt = (ent.0 == "hit" ? ent.1 : xalReadAuthentic(secret, ent.1))
         if txt == nil {
-            return ("full", "", "Cannot read cached prelude slice: " + (ent.0 == "hit" ? "<hit>" : ent.1), nil)
+            return ("full", "", "Cannot read cached prelude slice: " + ((ent.0 == "hit" ? "<hit>" : ent.1)), nil)
         } else {
             let f = xalParseUpre(txt)
             if f == nil {
@@ -1392,8 +1392,8 @@ private func xalPreStripHdrs(_ s: String, _ i: Int64, _ n: Int64) -> Any {
     let p = bytesSkipWs(s, i)
     if p >= n {
         return ""
-    } else if (((p + 15) <= n && stringEqAt(s, p, "(xao-pre-types ") != nil) ||
-        ((p + 14) <= n && stringEqAt(s, p, "(xao-pre-mods ") != nil)) {
+    } else if (((p + 15) <= n && (stringEqAt(s, p, "(xao-pre-types ")) != nil) ||
+        ((p + 14) <= n && (stringEqAt(s, p, "(xao-pre-mods ")) != nil)) {
         let end = xalPreSkipBalanced(s, p + 1, n, 1)
         if end < 0 {
             return nil
@@ -2059,27 +2059,27 @@ func xalHexRunP(_ s: Any?, _ i: Any?, _ rem: Any?) -> Any? {
 
 /// Return true if `s` has `_<16 lowercase hex>` immediately before `end` (matching legacy 16-hex cache keys, not 64-hex SHA-256 keys).
 func xalLegacyHex16BeforeP(_ s: Any?, _ end: Any?) -> Any? {
-    return (end >= 18 && s[end - 17] == 95 && xalHexRunP(s, end - 16, 16) != nil)
+    return (end >= 18 && s[end - 17] == 95 && (xalHexRunP(s, end - 16, 16)) != nil)
 }
 
 /// Test whether a filename matches a pre-SHA-256 legacy cache file (_sigs_v1..5, _plan_v1, or _<16 hex>.{xao2,xif,xme}[.mac]).
 func xalMayBeLegacyEntryP(_ name: Any?) -> Any? {
     let n = Int64(name.count)
-    if (n >= 12 && stringEqAt(name, 0, "_sigs_v") != nil && name[7] >= 49 && name[7] <= 53) {
+    if (n >= 12 && (stringEqAt(name, 0, "_sigs_v")) != nil && name[7] >= 49 && name[7] <= 53) {
         return true
-    } else if (n >= 12 && stringEqAt(name, 0, "_plan_v1.bin") != nil) {
+    } else if (n >= 12 && (stringEqAt(name, 0, "_plan_v1.bin")) != nil) {
         return true
-    } else if (n >= 23 && stringEqAt(name, n - 5, ".xao2") != nil) {
+    } else if (n >= 23 && (stringEqAt(name, n - 5, ".xao2")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 5)
-    } else if (n >= 27 && stringEqAt(name, n - 9, ".xao2.mac") != nil) {
+    } else if (n >= 27 && (stringEqAt(name, n - 9, ".xao2.mac")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 9)
-    } else if (n >= 22 && stringEqAt(name, n - 4, ".xif") != nil) {
+    } else if (n >= 22 && (stringEqAt(name, n - 4, ".xif")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 4)
-    } else if (n >= 26 && stringEqAt(name, n - 8, ".xif.mac") != nil) {
+    } else if (n >= 26 && (stringEqAt(name, n - 8, ".xif.mac")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 8)
-    } else if (n >= 22 && stringEqAt(name, n - 4, ".xme") != nil) {
+    } else if (n >= 22 && (stringEqAt(name, n - 4, ".xme")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 4)
-    } else if (n >= 26 && stringEqAt(name, n - 8, ".xme.mac") != nil) {
+    } else if (n >= 26 && (stringEqAt(name, n - 8, ".xme.mac")) != nil) {
         return xalLegacyHex16BeforeP(name, n - 8)
     } else {
         return nil
@@ -2092,7 +2092,7 @@ func xalScanReapNeedsLoop(_ ents: Any?, _ needTmp: Any?, _ needOld: Any?) -> Any
         return (needTmp, needOld)
     } else {
         let nm = ents.0
-        let nt = (needTmp != nil || (Int64(nm.count) >= 5 && stringEqAt(nm, 0, ".tmp_") != nil))
+        let nt = (needTmp != nil || (Int64(nm.count) >= 5 && (stringEqAt(nm, 0, ".tmp_")) != nil))
         let no = (needOld != nil || xalMayBeLegacyEntryP(nm) != nil)
         return xalScanReapNeedsLoop(ents.1, nt, no)
     }
@@ -2185,7 +2185,7 @@ func xalProcEnvFindLoop(_ buf: Any?, _ pos: Any?, _ n: Any?, _ name: Any?, _ nle
         let nul = bytesFindByte(buf, pos, 0)
         let end = (nul < 0 ? n : nul)
         let elen = end - pos
-        if (elen > nlen && buf[pos + nlen] == 61 && xalMatchAtLoop(buf, pos, name, 0, nlen) != nil) {
+        if (elen > nlen && buf[pos + nlen] == 61 && (xalMatchAtLoop(buf, pos, name, 0, nlen)) != nil) {
             return (true, sub(buf, pos + (nlen + 1), end))
         } else {
             return xalProcEnvFindLoop(buf, end + 1, n, name, nlen)
@@ -2408,8 +2408,8 @@ func xalPrepareCacheDir(_ path: Any?) -> Any? {
         if (lst == "err" || (lst != nil && (nth(2, lst) & 61440) == 40960)) {
             return nil
         } else {
-            let (needTmp, needOld) = ((lst != nil && nth(3, lst) != nil) ? xalCacheReapNeeds(cpath) : (nil, nil))
-            let check = "set -eu; umask 077; LC_ALL=C; export LC_ALL; " + xalBsdHostScript() + xalBsdStatScript() + xalBsdRealpathScript() + xalChkPfxScript() + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx \"$directory\"; " + xalShMeScript() + xalCheckAncestorsScript() + "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; " + "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; { [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; " + xalCheckCacheEntriesScript() + (needTmp != nil ? xalReapStaleTmpsScript() : "") + (needOld != nil ? xalReapOldFormatScript() : "") + "printf %s \"$directory\""
+            let (needTmp, needOld) = ((lst != nil && (nth(3, lst)) != nil) ? xalCacheReapNeeds(cpath) : (nil, nil))
+            let check = "set -eu; umask 077; LC_ALL=C; export LC_ALL; " + xalBsdHostScript() + xalBsdStatScript() + xalBsdRealpathScript() + xalChkPfxScript() + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx \"$directory\"; " + xalShMeScript() + xalCheckAncestorsScript() + "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; " + "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; { [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; " + xalCheckCacheEntriesScript() + ((needTmp != nil ? xalReapStaleTmpsScript() : "")) + ((needOld != nil ? xalReapOldFormatScript() : "")) + "printf %s \"$directory\""
             let res = sysExec(["/bin/sh", "-c", check, "_", cpath], "")
             if res.0 == 0 {
                 return cadr(res)
@@ -2493,7 +2493,9 @@ func xalRealpathMLoop(_ cur: Any?, _ segs: Any?, _ hops: Any?) -> Any? {
                 return nil
             } else if (st != nil && (nth(2, st) & 61440) == 40960) {
                 let target = xalReadlinkQuiet(nextP)
-                if (target == nil || Int64(target.count) == 0 || xalHasNulP(target, 0, Int64(target.count)) != nil) {
+                if (target == nil ||
+                    Int64(target.count) == 0 ||
+                    (xalHasNulP(target, 0, Int64(target.count))) != nil) {
                     return nil
                 } else {
                     let base = (target[0] == 47 ? "/" : cur)
@@ -2510,7 +2512,7 @@ func xalRealpathMLoop(_ cur: Any?, _ segs: Any?, _ hops: Any?) -> Any? {
 /// an unreadable working directory, or a component that cannot be probed.
 // !caps: (!fs-ro !try)
 func xalRealpathMissing(_ path: Any?) -> Any? {
-    if (path == nil || Int64(path.count) == 0 || xalHasNulP(path, 0, Int64(path.count)) != nil) {
+    if (path == nil || Int64(path.count) == 0 || (xalHasNulP(path, 0, Int64(path.count))) != nil) {
         return nil
     } else {
         let absP = ({
@@ -2601,7 +2603,7 @@ func xalInDirP(_ a: Any?, _ b: Any?) -> Any? {
         return true
     } else if b == "/" {
         return true
-    } else if (la > lb && stringEqAt(a, 0, b) != nil && a[lb] == 47) {
+    } else if (la > lb && (stringEqAt(a, 0, b)) != nil && a[lb] == 47) {
         return true
     } else {
         return nil
@@ -2637,7 +2639,7 @@ func xalEnvGetLoop(_ buf: Any?, _ pos: Any?, _ n: Any?, _ pfx: Any?, _ plen: Any
         let nul = bytesFindByte(buf, pos, 0)
         let end = (nul < 0 ? n : nul)
         let nxt = (nul < 0 ? n : nul + 1)
-        if ((end - pos) >= plen && stringEqAt(buf, pos, pfx) != nil) {
+        if ((end - pos) >= plen && (stringEqAt(buf, pos, pfx)) != nil) {
             return sub(buf, pos + plen, end)
         } else {
             return xalEnvGetLoop(buf, nxt, n, pfx, plen)
@@ -2739,7 +2741,7 @@ func xalNativeSameP(_ outR: Any?, _ outD: Any?, _ outSt: Any?, _ target: Any?) -
         return "fallback"
     } else if (outR == tr || outD == tr) {
         return "yes"
-    } else if (outSt != nil && xalStatMayBeEfP(outSt, xalStatQuiet(target)) != nil) {
+    } else if (outSt != nil && (xalStatMayBeEfP(outSt, xalStatQuiet(target))) != nil) {
         return "fallback"
     } else {
         return "no"
@@ -2752,9 +2754,9 @@ func xalNativeInDirP(_ outR: Any?, _ outP: Any?, _ outD: Any?, _ outSt: Any?, _ 
     let dr = xalRealpathMissing(dir)
     if dr == nil {
         return ("fallback", nil)
-    } else if (xalInDirP(outR, dr) != nil || xalInDirP(outD, dr) != nil || xalInDirP(outP, dr) != nil) {
+    } else if ((xalInDirP(outR, dr)) != nil || (xalInDirP(outD, dr)) != nil || (xalInDirP(outP, dr)) != nil) {
         return ("yes", dr)
-    } else if (outSt != nil && xalStatMayBeEfP(outSt, xalStatQuiet(dir)) != nil) {
+    } else if (outSt != nil && (xalStatMayBeEfP(outSt, xalStatQuiet(dir))) != nil) {
         return ("fallback", dr)
     } else {
         return ("no", dr)
@@ -2824,7 +2826,7 @@ func xalOutputInputAliasLoop(_ output: String, _ inputs: XalStrlist, _ batchSize
         return (nil, nil)
     } else {
         let (batch, remaining) = xalSplitPrefix(inputs, batchSize, nil)
-        let check = "out=$1; shift; " + xalShResolveOutScript() + (pairp(batch.1) ? "check_batch() { resolved=$(_rp_m \"$@\" && printf .) || return; " + "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; " + "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; " + "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; " + "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; " + "check_batch \"$@\"; " : "") + "for input do if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " + "in_r=$(_rp_m \"$input\") || exit 2; if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; done; exit 1"
+        let check = "out=$1; shift; " + xalShResolveOutScript() + ((pairp(batch.1) ? "check_batch() { resolved=$(_rp_m \"$@\" && printf .) || return; " + "nl='\n'; alias=; for input do case $resolved in *\"$nl\"*) ;; *) return;; esac; " + "in_r=${resolved%%\"$nl\"*}; resolved=${resolved#*\"$nl\"}; " + "if [ -z \"$alias\" ] && { [ \"$out\" -ef \"$input\" ] || [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; }; then alias=$input; fi; " + "done; [ \"$resolved\" = . ] || return; [ -n \"$alias\" ] || exit 1; printf %s \"$alias\" || exit 2; exit 0; }; " + "check_batch \"$@\"; " : "")) + "for input do if [ \"$out\" -ef \"$input\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; " + "in_r=$(_rp_m \"$input\") || exit 2; if [ \"$out_r\" = \"$in_r\" ] || [ \"$out_d\" = \"$in_r\" ]; then printf %s \"$input\" || exit 2; exit 0; fi; done; exit 1"
         let res = sysExec(("/bin/sh", ("-c", (check, ("_", (output, batch))))), "")
         if res.0 == 0 {
             return (cadr(res), nil)
@@ -2850,7 +2852,7 @@ func xalOutputInputAliasNativeLoop(_ inputs: Any?, _ outR: Any?, _ outD: Any?, _
             return (nil, inputs, true)
         } else if (outR == inR || outD == inR) {
             return (inp, nil, nil)
-        } else if (outSt != nil && xalStatMayBeEfP(outSt, xalStatQuiet(inp)) != nil) {
+        } else if (outSt != nil && (xalStatMayBeEfP(outSt, xalStatQuiet(inp))) != nil) {
             return xalOutputInputAliasNativeLoop(inputs.1, outR, outD, outSt, (inp, needEf))
         } else {
             return xalOutputInputAliasNativeLoop(inputs.1, outR, outD, outSt, needEf)

@@ -701,11 +701,10 @@ pub fn xar_wrap_recv(s: Val) -> Val {
         "()"
     } else {
         let c0 = al_at(s, 0);
-        let c1 = al_at(s, -1);
         if ((c0 == 45) ||
             (al_truthy(&(xar_str_contains_p(s, " "))) &&
-                (!((c0 == 40) && (c1 == 41))) &&
-                (!((c0 == 91) && (c1 == 93))))) {
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 40, 41))))) &&
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 91, 93))))))) {
             concat("(", s, ")")
         } else {
             s
@@ -2337,7 +2336,7 @@ pub fn xar_stbl_resolve_key(hn: Val, env: Val, stbl: Val) -> Val {
 
 /// Return true if a struct or variant name is registered in the symbol table within the current scope.
 pub fn xar_stbl_has_in_p(hn: Val, env: Val, stbl: Val) -> Val {
-    (!(xar_stbl_resolve_key(hn, env, stbl)).is_none())
+    (!((xar_stbl_resolve_key(hn, env, stbl)).is_none()))
 }
 
 /// Fetch the ordered field-name list for a resolved struct or ADT variant from the symbol table.

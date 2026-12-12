@@ -632,6 +632,7 @@ def xal_scan_atom_head(s: str, e: int, n: int, depth: int, hst: int, hkind: int,
                 (al_equal(tok, "!unique") or
                     al_equal(tok, "!vec") or
                     al_equal(tok, "!map") or
+                    al_equal(tok, "!record") or
                     al_equal(tok, "!i64-vec") or
                     al_equal(tok, "!f64-vec") or
                     al_equal(tok, "!f32-vec") or
@@ -856,7 +857,7 @@ def xal_pack_imports_loop(keys: XalStrlist, self_mods: XalStrset, acc: XalStrlis
 # 11:bor-bin (Wave-T18 exported `&` borrow masks)
 # Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 def xal_sig_scanner_ver() -> str:
-    return "xsg8-scan-v9"
+    return "xsg8-scan-v10"
 
 # Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 def xal_sig_entry_hash(src_hash16: str) -> str:

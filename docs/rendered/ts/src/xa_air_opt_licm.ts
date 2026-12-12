@@ -741,7 +741,7 @@ export function xaAirOptLicmDblk(vn: unknown, cx: unknown): unknown {
 /** True when `vn` is defined outside the loop body. */
 export function xaAirOptLicmOutsideP(vn: unknown, cx: unknown): unknown {
   const db = xaAirOptLicmDblk(vn, cx);
-  return (numberp(db) && al_bool((!(al_vec_ref(cx, 0n)).has(db))));
+  return (numberp(db) && al_bool((!((al_vec_ref(cx, 0n)).has(db)))));
 }
 
 /** True when the instruction defining `vn` yields a non-pointer word (see xa-air-opt-licm-nonptr-def-p). */
@@ -800,7 +800,7 @@ export function xaAirOptLicmFactsOkP(facts: unknown, cx: unknown, sel: unknown):
     return true;
   } else if ((pairp(head(facts)) && al_equal(head(head(facts)), "len-of"))) {
     const vn = nth(1n, head(facts));
-    if ((sel.has(vn) || (al_truthy(xaAirOptLicmOutsideP(vn, cx)) && (!(al_vec_ref(cx, 2n)).has(vn))))) {
+    if ((sel.has(vn) || (al_truthy(xaAirOptLicmOutsideP(vn, cx)) && (!((al_vec_ref(cx, 2n)).has(vn)))))) {
       return xaAirOptLicmFactsOkP(tail(facts), cx, sel);
     } else {
       return null;
@@ -950,7 +950,7 @@ export function xaAirOptLicmCandOp(ins: unknown, dsts: unknown, dty: unknown, op
       return null;
     } else if ((al_truthy(vlP) &&
       (!(al_truthy(xaAirOptLicmVecLenArgsP(nargs, al_vec_ref(cx, 3n))))) &&
-      (!(al_vec_ref(cx, 2n)).has(nth(1n, nth(1n, args)))))) {
+      (!((al_vec_ref(cx, 2n)).has(nth(1n, nth(1n, args))))))) {
       return null;
     } else if (((!al_truthy(hsP)) &&
       (!al_truthy(sbP)) &&
@@ -1873,7 +1873,7 @@ export function xaAirOptLicmPkKill(ds: unknown, valtbl: unknown, pk: unknown): u
     return pk;
   } else {
     return xaAirOptLicmPkKill(tail(ds), valtbl, (
-      (!(al_vec_ref(pk, 0n)).has(head(ds)))
+      (!((al_vec_ref(pk, 0n)).has(head(ds))))
         ? pk
         : (() => {
           const c = xaAirOptLicmRclass(xaAirOptLicmTypeOf(head(ds), valtbl));

@@ -18,7 +18,7 @@ func xaBeWasmShadowHi(_ mc: Any?) -> Any? {
         return 36864
     } else if numberp(sk) {
         return xaBeWasmShadowLo() + (sk * 1024)
-    } else if xaBeWasmO(mc, "compact") != nil {
+    } else if (xaBeWasmO(mc, "compact")) != nil {
         return 331776
     } else {
         return 1183744
@@ -32,7 +32,7 @@ func xaBeWasmOutbuf(_ mc: Any?) -> Any? {
 
 /// Output capture buffer capacity in bytes (1 MiB, 4 KiB under --wasm-compact).
 func xaBeWasmOutbufCap(_ mc: Any?) -> Any? {
-    if xaBeWasmO(mc, "compact") != nil {
+    if (xaBeWasmO(mc, "compact")) != nil {
         return 4096
     } else {
         return 1048576
@@ -58,7 +58,7 @@ func xaBeWasmDataBase(_ mc: Any?) -> Any? {
 func xaBeWasmFfiSize(_ mc: Any?) -> Any? {
     if mc["mcu-nogc"] != nil {
         return 0
-    } else if xaBeWasmO(mc, "compact") != nil {
+    } else if (xaBeWasmO(mc, "compact")) != nil {
         return 65536
     } else {
         return 4194304
@@ -941,7 +941,7 @@ func xaBeWasmValP(_ name: Any?, _ valtbl: Any?) -> Any? {
     let e = (valtbl == nil ? nil : valtbl[name])
     return (((e == nil ? "val" : xaBeWasmTyname(nth(1, e)))) == "val" &&
         !(pairp(e) &&
-            (xaAirVHasFactP(nth(2, e), "fix") != nil || xaAirVHasFactP(nth(2, e), "nogc-imm") != nil)))
+            ((xaAirVHasFactP(nth(2, e), "fix")) != nil || (xaAirVHasFactP(nth(2, e), "nogc-imm")) != nil)))
 }
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1024,7 +1024,7 @@ func xaBeWasmGcScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ known: Any?, _ g
         let r = ({
             if (op == "call" || op == "call.u" || op == "call.rt") {
                 return xaBeWasmGcCall(xaAirVCalleeName(xaAirInstArgs(ins)), op == "call.rt", known, gc, cs)
-            } else if xaBeWasmSafepointP(ins, [:]) != nil {
+            } else if (xaBeWasmSafepointP(ins, [:])) != nil {
                 return (true, cs)
             } else {
                 return (gc, cs)
@@ -1155,7 +1155,7 @@ func xaBeWasmPostUses(_ ins: Any?, _ valtbl: Any?) -> Any? {
 func xaBeWasmFilterVals(_ names: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
-    } else if xaBeWasmValP(names.0, valtbl) != nil {
+    } else if (xaBeWasmValP(names.0, valtbl)) != nil {
         return xaBeWasmFilterVals(names.1, valtbl, (names.0, acc))
     } else {
         return xaBeWasmFilterVals(names.1, valtbl, acc)
@@ -1348,7 +1348,7 @@ func xaBeWasmAcrossBlk(_ insts: Any?, _ i: Any?, _ live: Any?, _ valtbl: Any?, _
         let dn = xaBeWasmDstNames(xaAirInstDsts(ins), nil)
         let after = xaBeWasmSetDelList(dn, live)
         let acc1 = ({
-            if xaBeWasmSafepointP(ins, ng) != nil {
+            if (xaBeWasmSafepointP(ins, ng)) != nil {
                 let xs = xaBeWasmSetAddList(xaBeWasmPostUses(ins, valtbl), after)
                 return acc.merging([(bi * 100000) + i: mapKeys(xs)]) { _, new in new }
             } else {
@@ -1396,7 +1396,7 @@ func xaBeWasmAcrossCounts(_ keys: Any?, _ across: Any?, _ blks: Any?, _ m: Any?)
             keys.1,
             across,
             blks,
-            ((b != nil && xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != nil) ? m : xaBeWasmKconstCount(across[keys.0], m))
+            ((b != nil && (xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) != nil) ? m : xaBeWasmKconstCount(across[keys.0], m))
         )
     }
 }
@@ -1615,7 +1615,7 @@ func xaBeWasmKconstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ lvt: Any?, _ dm:
             }
         }())
         let rm = ((w != nil && lvt[nm] == 126 && (k <= 1 || (w >= -64 && w < 64))) ? m.0.merging([nm: w]) { _, new in new } : m.0)
-        let np = ((fw != nil || (hc != nil && (w != nil || xaBeWasmStaticConstP(op, dm) != nil))) ? m.1.merging([nm: true]) { _, new in new } : m.1)
+        let np = ((fw != nil || (hc != nil && (w != nil || (xaBeWasmStaticConstP(op, dm)) != nil))) ? m.1.merging([nm: true]) { _, new in new } : m.1)
         return xaBeWasmKconstInsts(insts, i + 1, n, lvt, dm, uses, (rm, np))
     }
 }
@@ -2153,9 +2153,19 @@ func xaBeWasmBufAppend(_ buf: Any?, _ cap: Any?, _ lenAddr: Any?, _ lsrc: Any?, 
     }
 }
 
-/// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+/// Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+/// and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 func xaBeWasmLasterrAppend(_ lsrc: Any?, _ ln: Any?, _ lt: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    return xaBeWasmBufAppend(xaBeWasmLasterr(mc), 4095, xaBeWasmScratch(mc) + 24, lsrc, ln, lt, true, acc)
+    return xaBeWasmAsm(
+        xaBeWasmBufAppend(xaBeWasmLasterr(mc), 4095, xaBeWasmScratch(mc) + 24, lsrc, ln, lt, true, acc),
+        gget(xaBeWasmGInited()),
+        i32(2),
+        op(70),
+        `if`(64),
+        i32(3),
+        gset(xaBeWasmGInited()),
+        end()
+    )
 }
 
 /// Load the table index only after checking the untagged closure address.
@@ -3014,7 +3024,7 @@ func xaBeWasmThunkBody(_ nm: Any?, _ mc: Any?) -> Any? {
     let ptys = nth(1, info)
     let n = xaListLen(ptys)
     let rvt = xaBeWasmInfoRvt(info)
-    if xaBeWasmVariadicP(nm, mc) != nil {
+    if (xaBeWasmVariadicP(nm, mc)) != nil {
         let a = xaBeWasmAsm(nil, lget(0), gset(xaBeWasmGClo()), xaBeWasmThunkVar(info, rvt, mc))
         return xaBeWasmThunkRet(rvt, a)
     } else {
@@ -3034,7 +3044,7 @@ func xaBeWasmThunkBody(_ nm: Any?, _ mc: Any?) -> Any? {
             gset(xaBeWasmGClo())
         )
         let a1 = xaBeWasmThunkArgs(ptys, 0, a0)
-        if (!(nth(4, info) != nil) && rvt != nil && rvt == 126) {
+        if (!((nth(4, info)) != nil) && rvt != nil && rvt == 126) {
             return xaBeWasmRcall(nth(0, info), mc, a1)
         } else {
             return xaBeWasmThunkRet(rvt, xaBeWasmCallLegacy(info, xaObjWasmCall(nth(0, info), a1)))
@@ -3461,7 +3471,7 @@ func xaBeWasmGenRtInit(_ mc: Any?) -> Any? {
         nil,
         gget(xaBeWasmGInited()),
         i32(2),
-        op(70),
+        op(78),
         `if`(64),
         ret(),
         end(),
@@ -3520,7 +3530,7 @@ func xaBeWasmInitCallProg(_ mc: Any?, _ acc: Any?) -> Any? {
 
 /// Open the try of the runtime initializer (nothing under --wasm-no-eh, where a failed init traps with $inited at 1).
 func xaBeWasmInitTry(_ mc: Any?, _ acc: Any?) -> Any? {
-    if xaBeWasmO(mc, "no-eh") != nil {
+    if (xaBeWasmO(mc, "no-eh")) != nil {
         return acc
     } else {
         return xaObjWasmTry(64, acc)
@@ -3529,7 +3539,7 @@ func xaBeWasmInitTry(_ mc: Any?, _ acc: Any?) -> Any? {
 
 /// Close the initializer try: a host exception marks initialization failed (-1) and propagates.
 func xaBeWasmInitCatch(_ mc: Any?, _ acc: Any?) -> Any? {
-    if xaBeWasmO(mc, "no-eh") != nil {
+    if (xaBeWasmO(mc, "no-eh")) != nil {
         return acc
     } else {
         return xaBeWasmAsm(acc, catchAll(), i32(-1), gset(xaBeWasmGInited()), rethrow(0), end())
@@ -3712,7 +3722,7 @@ func xaBeWasmGenExport(_ d: Any?, _ mc: Any?) -> Any? {
     let rvt = (String(ret) == "void" ? nil : xaBeWasmFfiVt(ret))
     let info = xaBeWasmFnInfo(afn, mc)
     _ = (info == nil ? fatalError("xa-be-wasm: export-c target not found: " + String(afn)) : true)
-    if (xaBeWasmO(mc, "no-eh") != nil &&
+    if ((xaBeWasmO(mc, "no-eh")) != nil &&
         ({
             let imps = mc["imports"]
             let caps = mc["caps"]
@@ -3722,7 +3732,7 @@ func xaBeWasmGenExport(_ d: Any?, _ mc: Any?) -> Any? {
                 caps["uses-arena"] == nil &&
                 caps["uses-ffi-cleanup"] == nil &&
                 nogc[String(afn)] != nil &&
-                xaBeWasmMcuMarshalsNogcP(nogc, mc) != nil)
+                (xaBeWasmMcuMarshalsNogcP(nogc, mc)) != nil)
         }()) != nil &&
         xaBeWasmExpNogcIntP(d) != nil) {
         return xaBeWasmGenExportMcu(csym, pvts, rvt, ps, info, ret, mc)
@@ -3747,6 +3757,8 @@ func xaBeWasmGenExport(_ d: Any?, _ mc: Any?) -> Any? {
             i32(xaBeWasmLasterr(mc)),
             i32(0),
             mem(58, 0, 0),
+            i32(2),
+            gset(xaBeWasmGInited()),
             xaBeWasmPro(fx_2, mc),
             xaBeWasmExpParams(ps, 0, fx_2, mc),
             xaBeWasmAccAppend(call),
@@ -3781,7 +3793,7 @@ func xaBeWasmO(_ mc: Any?, _ k: Any?) -> Any? {
 /// exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 /// top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 func xaBeWasmHelperGuard(_ sv: Any?, _ bt: Any?, _ body: Any?, _ dflt: Any?, _ mc: Any?) -> Any? {
-    if xaBeWasmO(mc, "no-eh") != nil {
+    if (xaBeWasmO(mc, "no-eh")) != nil {
         return xaBeWasmAsm(
             nil,
             xaBeWasmEnter(mc),
@@ -3814,7 +3826,7 @@ func xaBeWasmHelperGuard(_ sv: Any?, _ bt: Any?, _ body: Any?, _ dflt: Any?, _ m
 
 /// Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
 func xaBeWasmExitThrow(_ mc: Any?, _ acc: Any?) -> Any? {
-    if xaBeWasmO(mc, "no-eh") != nil {
+    if (xaBeWasmO(mc, "no-eh")) != nil {
         return xaObjWasmUnreachable(acc)
     } else {
         return xaObjWasmThrow(xaBeWasmExitTag(), acc)
@@ -3918,7 +3930,7 @@ func xaBeWasmGenHelpers(_ mc: Any?, _ libPfx: Any?) -> Any? {
         ["alien_out_reset", nil, nil, nil, xaBeWasmAsm(nil, i32(scr), i32(0), mem(54, 2, 0))],
         ["alien_exit_code", nil, [127], nil, xaObjWasmMem(40, 2, 0, xaObjWasmI32Const(scr + 8, nil))],
         ({
-            if (mcu != nil && xaBeWasmO(mc, "no-eh") != nil) {
+            if (mcu != nil && (xaBeWasmO(mc, "no-eh")) != nil) {
                 return [
                     pfx + "alien_lib_init",
                     nil,
@@ -4137,7 +4149,7 @@ func xaBeWasmRegAir(_ fns: Any?, _ idx: Any?, _ mc: Any?, _ userP: Any?) -> Any?
                 !(varP != nil) &&
                 pairp(rets.1) &&
                 xaListLen(rets) <= 8 &&
-                xaBeWasmNativeRetsP(xaAirFnBlocks(f), 0, xaListLen(rets)) != nil)
+                (xaBeWasmNativeRetsP(xaAirFnBlocks(f), 0, xaListLen(rets))) != nil)
         ]
         return xaBeWasmRegAir(
             fns.1,
@@ -4310,7 +4322,7 @@ func xaBeWasmThunkRecs(_ ord: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let nm = ord.0
-        let locals = (xaBeWasmVariadicP(nm, mc) != nil ? xaBeWasmGenLocals() : nil)
+        let locals = ((xaBeWasmVariadicP(nm, mc)) != nil ? xaBeWasmGenLocals() : nil)
         return xaBeWasmThunkRecs(
             ord.1,
             mc,
@@ -4517,18 +4529,19 @@ func xaBeWasmWasiImports(_ wasi: Any?) -> Any? {
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
 func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ libP: Any?, _ libPfx: Any?, _ exps: Any?, _ exts: Any?, _ tgtDesc: Any?, _ nurseryBytes: Any?, _ shakeP: Any?, _ checkP: Any?) -> Any? {
-    let ffiPrivP = (pairp(exts) && xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") != nil)
+    let ffiPrivP = (pairp(exts) && (xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")) != nil)
     let check = xaAirVerifyModOpts(lmod, ffiPrivP)
     _ = (check.0 != nil ? true : fatalError(xaAirDrvJoinErrs(nth(1, check), "")))
     let td = tgtDesc
     let wasi = xaTgtWasiP(td)
     let hasFfi = (exps != nil || exts != nil)
     let lmod1 = (shakeP != nil ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod)
-    let lmod2 = xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(lmod1, dataMap), cmod, td)
+    let wlPr = xaBeWasmPrepLeafMod(lmod1, exps, td)
+    let lmod2 = xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(wlPr.0, dataMap), cmod, td)
     let bcloTbl = xaAirRtBcloTable()
     let bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod)
     let bcloFlbls0 = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
-    let bcloFlbls = (xaBeWasmExpsHasTyP(exps, "c-bytes") != nil ? ("rt_ffi_cbytes_to_val", bcloFlbls0) : bcloFlbls0)
+    let bcloFlbls = ((xaBeWasmExpsHasTyP(exps, "c-bytes")) != nil ? ("rt_ffi_cbytes_to_val", bcloFlbls0) : bcloFlbls0)
     let caps0 = xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls)
     let rtChk = xaBeWasmBuildRtChecked(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP)
     let rtBuilt = rtChk.0
@@ -4570,8 +4583,9 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
         let __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15)
         let __th_17 = xaBeWasmMput("wo", nth(8, td), __th_16)
         let __th_18 = xaBeWasmMput("mcu-nogc", mcuOk, __th_17)
-        let __th_19 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_18)
-        return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304), __th_19)
+        let __th_19 = xaBeWasmMput("wleaf-map", wlPr.1, __th_18)
+        let __th_20 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_19)
+        return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304), __th_20)
     }())
     let mc0b = ({
         if wasi != nil {
@@ -4637,7 +4651,11 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
     let gi = xaBeWasmGenInitProgramDiet(topFn, xaAppendFast(cu.0, xaAppendFast(cr.0, co.0)), mc2)
     let mc3 = gi.1
     let rti = xaBeWasmGenRtInit(mc3)
-    let expRecs = xaBeWasmGenExports(exps, mc3, nil)
+    let expRecs = xaBeWasmGenExports(
+        exps,
+        xaBeWasmMput("wleaf-recs", xaBeWasmIndexWleafRecs(cu.0, [:]), mc3),
+        nil
+    )
     let gens = (libP != nil ? expRecs : (xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3), expRecs))
     let helpers = xaBeWasmGenHelpers(mc3, libPfx)
     let _hn = (xaListLen(helpers) == helpersN ? true : fatalError("xa-be-wasm: " + String(xaListLen(helpers)) + " host helper exports, but helpers-n reserves " + String(helpersN)))
@@ -4681,11 +4699,11 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
     let shkRoots = xaAppendFast(tslots, rootFidxs)
     let allNms = xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
     let shk = ({
-        if (dbg != nil && xaBeWasmO(mc6, "compact") != nil) {
+        if (dbg != nil && (xaBeWasmO(mc6, "compact")) != nil) {
             return xaBeWasmShakeCompactDbg(nth(0, fin), nimp, shkRoots, allNms)
         } else if dbg != nil {
             return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots)
-        } else if xaBeWasmO(mc6, "compact") != nil {
+        } else if (xaBeWasmO(mc6, "compact")) != nil {
             return xaBeWasmShakeCompact(nth(0, fin), nimp, shkRoots, allNms)
         } else {
             return xaObjWasmPpShake(nth(0, fin), nimp, shkRoots)
@@ -4704,13 +4722,13 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
         ("table", [nthunk + 1, nthunk + 1]),
         ("memory", (impMem != nil ? nil : [initPages, maxPages])),
         ("mem-import", (impMem != nil ? ["env", "memory", initPages, maxPages] : nil)),
-        ("tags", (xaBeWasmO(mc6, "no-eh") != nil ? nil : [xaBeWasmVoidType(), xaBeWasmVoidType()])),
+        ("tags", ((xaBeWasmO(mc6, "no-eh")) != nil ? nil : [xaBeWasmVoidType(), xaBeWasmVoidType()])),
         ("globals", xaBeWasmGlobals((initPages * 65536) - 4096, ffiBase, ffiLimit, mc6)),
         ("exports", exports),
         ("start", nil),
         ("elems", (nthunk == 0 ? nil : [[1, xaBeWasmRemapIdxs(tslots, remap, nil)]])),
         ("datas", segs),
-        ("names", (xaBeWasmO(mc6, "strip") != nil ? nil : xaBeWasmKeepNames(allNms, 0, remap, nil))),
+        ("names", ((xaBeWasmO(mc6, "strip")) != nil ? nil : xaBeWasmKeepNames(allNms, 0, remap, nil))),
         ("customs", xaObjWasmDwarfCustoms(
             nth(2, types),
             allNms,

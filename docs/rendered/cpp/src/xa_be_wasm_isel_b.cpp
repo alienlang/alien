@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 223 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -571,6 +571,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_nf_fatal_rt_p(auto nm) {
+  return (al_equal(nm, "rt_err_i64_val") ||
+    al_equal(nm, "rt_err_not_num") ||
+    al_equal(nm, "rt_err_type") ||
+    al_equal(nm, "rt_err_pair") ||
+    al_equal(nm, "rt_wasm_error_str"));
+}
+
 /// Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 /// Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
 [[nodiscard]] AlVal xa_be_wasm_nf_scan_insts(auto insts, auto i, auto n, auto cold_p, auto known, auto nogc, auto ab, auto ac, auto hb, auto hc) {
@@ -598,7 +608,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto rt_leaf = al_and(
         al_equal(op, "call.rt"),
         [&]() -> AlVal {
-          return al_and(al_is_str(nm), [&]() -> AlVal { return xa_be_wasm_rt_nogc_p(nm); });
+          return al_and(
+            al_is_str(nm),
+            [&]() -> AlVal {
+              return al_or(xa_be_wasm_rt_nogc_p(nm), [&]() -> AlVal { return xa_be_wasm_nf_fatal_rt_p(nm); });
+            }
+          );
         }
       );
       const auto known_p = al_and(

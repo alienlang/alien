@@ -560,7 +560,7 @@ private func xaeT18bParseSupers(_ es: Any?, _ tname: String, _ tps: Any?, _ effs
                             effset,
                             smap,
                             seen.merging([skey: true]) { _, new in new },
-                            (xaeEffMemberP(sn, nacc) != nil ? nacc : (sn, nacc)),
+                            ((xaeEffMemberP(sn, nacc)) != nil ? nacc : (sn, nacc)),
                             ((sn, idxs), macc),
                             ((sn, padded), eacc)
                         )
@@ -1063,7 +1063,7 @@ func xaeT18bImplNeedsP(_ args: Any?, _ smap: Any?) -> Bool {
     if !(pairp(args) && xaeProperListP(args) != nil) {
         return nil
     } else {
-        let isp = (xaeT15ImplParFormP(args) != nil && !(xaeImplPlainHdrP(args.0, smap) != nil))
+        let isp = (xaeT15ImplParFormP(args) != nil && !((xaeImplPlainHdrP(args.0, smap)) != nil))
         let hdr = (isp != nil ? cadr(args) : args.0)
         let tname = ((pairp(hdr) && symbolp(hdr.0) && hdr.0 != nil) ? stringDowncase(String(hdr.0)) : "")
         return ((!(tname == "") && (xaeT18bTraitEffRec(tname, smap)) != nil) ||
@@ -1333,7 +1333,7 @@ private func xaeT18bFillDefaults(_ ms: Any?, _ tname: String, _ key: String, _ s
 /// Evaluates a Wave-T18B concrete or parameterized `(impl ...)` with effect arguments and/or `:where`.
 func xaeT18bEvalImpl(_ args: Any?, _ genv: Any?) -> Any? {
     let smap = xaeGenvStructs(genv)
-    let isp = (xaeT15ImplParFormP(args) != nil && !(xaeImplPlainHdrP(args.0, smap) != nil))
+    let isp = (xaeT15ImplParFormP(args) != nil && !((xaeImplPlainHdrP(args.0, smap)) != nil))
     let hdr = (isp != nil ? cadr(args) : args.0)
     let items = (isp != nil ? cddr(args) : args.1)
     if !(pairp(hdr) && xaeProperListP(hdr) != nil && symbolp(hdr.0) && hdr.0 != nil) {
@@ -1629,7 +1629,7 @@ func xaeT18bDynTypeExprP(_ args: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
 private func xaeT18bAbindsTypeExprP(_ abinds: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
     if !pairp(abinds) {
         return true
-    } else if xaeTypeExprP(abinds.0.1, smap, tpset) != nil {
+    } else if (xaeTypeExprP(abinds.0.1, smap, tpset)) != nil {
         return xaeT18bAbindsTypeExprP(abinds.1, smap, tpset)
     } else {
         return nil
@@ -2223,7 +2223,7 @@ func xaeT18bDynValP(_ v: Any?) -> Bool {
     return (xaePlainVecP(v) != nil &&
         Int64(v.count) >= 2 &&
         symbolp(v[0]) &&
-        xaeStrPfxP(stringDowncase(String(v[0])), "__struct_ dyn:") != nil)
+        (xaeStrPfxP(stringDowncase(String(v[0])), "__struct_ dyn:")) != nil)
 }
 
 /// Runtime dispatch for calling trait method `(tr, m)` on a `dyn` value `dval`.
@@ -2340,7 +2340,7 @@ private func xaeT18bRtChkPackAssocs(_ abinds: Any?, _ amap: Any?, _ tname: Strin
         let ikey = xaeTraitResolveName(otr, rkey, smap)
         let im = (ikey == nil ? nil : smap[sym("__impl_at:" + otr + ":" + ikey)])
         let gotRaw = (im == nil ? nil : im[anm])
-        if (gotRaw != nil && !(xaeT15HasOpenTyP(gotRaw, [:], smap) != nil)) {
+        if (gotRaw != nil && !((xaeT15HasOpenTyP(gotRaw, [:], smap)) != nil)) {
             let gotTy = xaeExpandType(gotRaw, smap, [:], [:], [:])
             if !(stringDowncase(xaeFormatSexp(gotTy)) == stringDowncase(xaeFormatSexp(reqTy))) {
                 return xaeRaise("Type error: pack-dyn: impl " + tname + " for " + rkey + " binds " + anm + " to " + stringDowncase(xaeFormatSexp(gotTy)) + ", but " + specStr + " requires " + stringDowncase(xaeFormatSexp(reqTy)))
@@ -2625,7 +2625,7 @@ func xaeT18bAuditTopImpl(_ args: Any?, _ smap: Any?) -> Bool {
     if !pairp(args) {
         return true
     } else {
-        let isp = (xaeT15ImplParFormP(args) != nil && !(xaeImplPlainHdrP(args.0, smap) != nil))
+        let isp = (xaeT15ImplParFormP(args) != nil && !((xaeImplPlainHdrP(args.0, smap)) != nil))
         let items = (isp != nil ? cddr(args) : args.1)
         if isp != nil {
             let (_tps, eps, _cns, _wc) = xaeParseFnTparamsLoop(args.0, "impl", [:], nil, nil, nil)
@@ -2673,7 +2673,7 @@ private func xaeT18bProgNeedsAuditP(_ forms: Any?, _ smap: Any?) -> Bool {
 private func xaeT18bSmapHasEffTraitP(_ ks: Any?) -> Bool {
     if !pairp(ks) {
         return nil
-    } else if xaeStrPfxP(String(ks.0), "__trait_eff:") != nil {
+    } else if (xaeStrPfxP(String(ks.0), "__trait_eff:")) != nil {
         return true
     } else {
         return xaeT18bSmapHasEffTraitP(ks.1)
@@ -2684,7 +2684,7 @@ private func xaeT18bSmapHasEffTraitP(_ ks: Any?) -> Bool {
 private func xaeT18bFormsMentionDynP(_ x: Any?) -> Bool {
     if (symbolp(x) && x != nil) {
         let low = stringDowncase(String(x))
-        return (low == "dyn" || low == "pack-dyn" || xaeStrPfxP(low, "__struct_ dyn:") != nil)
+        return (low == "dyn" || low == "pack-dyn" || (xaeStrPfxP(low, "__struct_ dyn:")) != nil)
     } else if vecp(x) {
         return xaeT18bVecMentionDynP(x, 0, Int64(x.count))
     } else if pairp(x) {
@@ -2774,7 +2774,7 @@ private func xaeT18bCollectCtxLoop(_ forms: Any?, _ smap: Any?, _ fsigs: Any?, _
             let tps = hi[2]
             let sc2 = xaeT18bAddDataCtors(cddr(f), dn, tps, sctors)
             return xaeT18bCollectCtxLoop(forms.1, smap, fsigs, sc2, saccs)
-        } else if (xaeImplDefHeadP((pairp(f) ? f.0 : nil)) != nil && pairp(f.1) && pairp(cddr(f))) {
+        } else if ((xaeImplDefHeadP((pairp(f) ? f.0 : nil))) != nil && pairp(f.1) && pairp(cddr(f))) {
             let hi = xaeParseFnHdr(cadr(f))
             let fnm = stringDowncase(String(hi[0]))
             let ptys = xaeT15ParamTys(nth(2, f), nil)
@@ -3319,7 +3319,7 @@ private func xaeT18bInferCtor(_ crec: Any?, _ args: Any?, _ env: Any?, _ tpset: 
         let ctpset = xaeTparamSet(tps, [:])
         let atys = xaeT18bInferList(args, env, tpset, ctx, nil)
         let (ok, b) = xaeT15MatchTyList(ftys, atys, ctpset, ctx[0], [:])
-        if (ok != nil && xaeT15AllTpsBoundP(tps, b) != nil) {
+        if (ok != nil && (xaeT15AllTpsBoundP(tps, b)) != nil) {
             return (sym(sn), xaeT18bLookupTps(tps, b, nil))
         } else {
             return nil
@@ -3363,7 +3363,7 @@ private func xaeT18bInferFnCall(_ sig: Any?, _ args: Any?, _ env: Any?, _ tpset:
         let ftpset = xaeTparamSet(tps, [:])
         let atys = xaeT18bInferList(args, env, tpset, ctx, nil)
         let (ok, b) = xaeT15MatchTyList(sig[3], atys, ftpset, ctx[0], [:])
-        if (ok != nil && xaeT15AllTpsBoundP(tps, b) != nil) {
+        if (ok != nil && (xaeT15AllTpsBoundP(tps, b)) != nil) {
             return xaeT15SubstMany(rty, b)
         } else {
             return nil
@@ -3849,7 +3849,7 @@ private func xaeT18bAuditExpr(_ e: Any?, _ env: Any?, _ tpset: Any?, _ effset: A
                 stringDowncase(String(args.0.0)) == "quote" &&
                 pairp(args.0.1) &&
                 symbolp(cadr(args.0)) &&
-                xaeStrPfxP(stringDowncase(String(cadr(args.0))), "__struct_ dyn:") != nil) {
+                (xaeStrPfxP(stringDowncase(String(cadr(args.0))), "__struct_ dyn:")) != nil) {
                 return xaeRaise("Type error: dyn values are built only by pack-dyn")
             } else if (h == "let" || h == "let*" || h == "par-let") {
                 if pairp(args) {
@@ -4117,7 +4117,7 @@ private func xaeT18bAuditImpl(_ args: Any?, _ ctx: Any?) -> Bool {
         return true
     } else {
         let smap = ctx[0]
-        let isp = (xaeT15ImplParFormP(args) != nil && !(xaeImplPlainHdrP(args.0, smap) != nil))
+        let isp = (xaeT15ImplParFormP(args) != nil && !((xaeImplPlainHdrP(args.0, smap)) != nil))
         let items = (isp != nil ? cddr(args) : args.1)
         if isp != nil {
             let (tps, eps, cns, wcons) = xaeParseFnTparamsLoop(args.0, "impl", [:], nil, nil, nil)
@@ -4188,7 +4188,7 @@ func xaeT18bInferT15Gctor(_ grec: Any?, _ args: Any?, _ env: Any?, _ ctx: Any?) 
     let ctpset = xaeTparamSet(tps, [:])
     let atys = xaeT15InferArgTys(args, env, ctx, nil)
     let (ok, b) = xaeT15MatchTyList(ftys, atys, ctpset, ctx[0], [:])
-    if (ok != nil && xaeT15AllTpsBoundP(tps, b) != nil) {
+    if (ok != nil && (xaeT15AllTpsBoundP(tps, b)) != nil) {
         return (sym(sn), xaeT18bLookupTps(tps, b, nil))
     } else {
         return nil
@@ -4212,7 +4212,7 @@ func xaeT18bCapsWspec(_ wcons: Any?, _ params: Any?, _ effset: Any?, _ acc: Any?
         return reverse(acc)
     } else {
         let c = wcons.0
-        if (vecp(c) && c[0] == "trait" && pairp(c[2]) && xaeCapsMentionsP(c[2].1, effset) != nil) {
+        if (vecp(c) && c[0] == "trait" && pairp(c[2]) && (xaeCapsMentionsP(c[2].1, effset)) != nil) {
             return xaeT18bCapsWspec(
                 wcons.1,
                 params,
@@ -4272,7 +4272,7 @@ func xaeT18bCapsNamesP(_ xs: Any?) -> Bool {
         return true
     } else if (stringp(xs.0) &&
         Int64(xs.0.count) > 1 &&
-        xaeCapNameValidP(sub(xs.0, 1, Int64(xs.0.count))) != nil) {
+        (xaeCapNameValidP(sub(xs.0, 1, Int64(xs.0.count)))) != nil) {
         return xaeT18bCapsNamesP(xs.1)
     } else {
         return nil

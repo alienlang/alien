@@ -802,7 +802,7 @@ fun xaireCallBuiltinVals(bname: String, vals: XaaeAnyList, st: XaaeState): Any? 
                         Pair(true, listOf(
                             run {
                                 when {
-                                    (xaireTagHeadP(da, "xaire-href") != null && xaireTagHeadP(db, "xaire-href") != null) -> {
+                                    ((xaireTagHeadP(da, "xaire-href")) != null && (xaireTagHeadP(db, "xaire-href")) != null) -> {
                                         if (nth(1L, da) == nth(1L, db) && nth(2L, da) == nth(2L, db)) {
                                             true
                                         } else {
@@ -1157,7 +1157,7 @@ fun xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: Boolean, st:
                         } else {
                             xaireBindDstsLoop(
                                 rdsts,
-                                if (nth(7L, fr) != null) xaireFitMvVals(rvals1, xaireListLen(rdsts), null) else rvals1,
+                                if ((nth(7L, fr)) != null) xaireFitMvVals(rvals1, xaireListLen(rdsts), null) else rvals1,
                                 xaireSaveCallResultCount(rdsts, rvals1, renv),
                                 rfacts,
                                 chkf,
@@ -1259,7 +1259,7 @@ fun xaireExecVecSetOrPut(rname: String, vals: XaaeAnyList, dsts: XaaeAnyList, is
             okd == null -> {
                 return Pair(null, dv)
             }
-            (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L && xaireStMem(st) != null) -> {
+            ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L && xaireStMem(st) != null) -> {
                 val addr = nth(1L, dv)
                 val hk = xaireHrefHdrKind(addr, xaireStMem(st))
                 if (hk == 120L || hk == 152L) {
@@ -1345,7 +1345,7 @@ fun xaireExecXaTry(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: Boolean, st: Xa
             ok == null -> {
                 return Pair(null, dc)
             }
-            !(xaireTagHeadP(dc, "xaire-clo") != null) -> {
+            !((xaireTagHeadP(dc, "xaire-clo")) != null) -> {
                 return Pair(null, listOf("trap", "type", "xa-try expects a 0-arg function"))
             }
             else -> {
@@ -1477,7 +1477,7 @@ fun xaireExecMapFold(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: Boolean, st: 
             okc == null -> {
                 return Pair(null, dc)
             }
-            !(xaireTagHeadP(dc, "xaire-clo") != null) -> {
+            !((xaireTagHeadP(dc, "xaire-clo")) != null) -> {
                 return Pair(null, listOf("trap", "type", "Expected function"))
             }
             else -> {
@@ -1514,7 +1514,7 @@ fun xaireExecForce(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: Boolean, st: Xa
             okd == null -> {
                 return Pair(null, dv)
             }
-            !(xaireTagHeadP(dv, "xaire-fut") != null) -> {
+            !((xaireTagHeadP(dv, "xaire-fut")) != null) -> {
                 return Pair(null, listOf("trap", "type", "rt_b_force: expected future, got " + xaireFormatVal(nth(0L, vals))))
             }
             else -> {
@@ -1622,7 +1622,7 @@ fun xaireExecCloCall(cloV: Any?, callArgs: XaaeAnyList, dsts: XaaeAnyList, isTai
         ok == null -> {
             return Pair(null, dc)
         }
-        !(xaireTagHeadP(dc, "xaire-clo") != null) -> {
+        !((xaireTagHeadP(dc, "xaire-clo")) != null) -> {
             return Pair(null, listOf("trap", "type", "call.clo: expected closure, got " + xaireFormatVal(cloV)))
         }
         else -> {
@@ -2185,7 +2185,7 @@ private fun xaireExecHVec(inst: XaaeAnyList, st: XaaeState): Any? {
                                         Pair(true, xaireStWithPc(st, fn, blk, pc + 1L, nenv))
                                     }
                                 }
-                                xaireTagHeadP(dv, "xaire-struct") != null -> {
+                                (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                                     val (ok2, nenv) = xaireBindDstsLoop(dsts, listOf(xaireListLen(nth(2L, dv))), env, facts, chkf, dgen, mem, fn[1])
                                     if (ok2 == null) {
                                         Pair(null, nenv)
@@ -2193,7 +2193,7 @@ private fun xaireExecHVec(inst: XaaeAnyList, st: XaaeState): Any? {
                                         Pair(true, xaireStWithPc(st, fn, blk, pc + 1L, nenv))
                                     }
                                 }
-                                (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L) -> {
+                                ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L) -> {
                                     val addr = nth(1L, dv)
                                     val hk = xaireHrefHdrKind(addr, mem)
                                     val vlen = run {
@@ -2253,7 +2253,7 @@ private fun xaireExecHVec(inst: XaaeAnyList, st: XaaeState): Any? {
                                         }
                                     }
                                 }
-                                xaireTagHeadP(dv, "xaire-struct") != null -> {
+                                (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                                     val fs = nth(2L, dv)
                                     val (oki, idx) = xaireResolveIdx(nth(1L, vals), xaireListLen(fs), "h.vec.ref")
                                     if (oki == null) {
@@ -2267,7 +2267,7 @@ private fun xaireExecHVec(inst: XaaeAnyList, st: XaaeState): Any? {
                                         }
                                     }
                                 }
-                                (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L) -> {
+                                ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L) -> {
                                     val addr = nth(1L, dv)
                                     val hk = xaireHrefHdrKind(addr, mem)
                                     when {
@@ -2379,7 +2379,7 @@ private fun xaireExecHVecSetStr(inst: XaaeAnyList, st: XaaeState): Any? {
                                         }
                                     }
                                 }
-                                xaireTagHeadP(dv, "xaire-struct") != null -> {
+                                (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                                     val fs = nth(2L, dv)
                                     val sk = nth(1L, dv)
                                     val (oki, idx) = xaireResolveIdx(nth(1L, vals), xaireListLen(fs), op)
@@ -2414,7 +2414,7 @@ private fun xaireExecHVecSetStr(inst: XaaeAnyList, st: XaaeState): Any? {
                                         }
                                     }
                                 }
-                                (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L && mem != null) -> {
+                                ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L && mem != null) -> {
                                     val addr = nth(1L, dv)
                                     val hk = xaireHrefHdrKind(addr, mem)
                                     when {
@@ -2697,7 +2697,7 @@ private fun xaireExecHMapStruct(inst: XaaeAnyList, st: XaaeState): Any? {
                                     idx == null -> {
                                         Pair(null, listOf("trap", "type", "h.struct.get expects int index"))
                                     }
-                                    xaireTagHeadP(ds, "xaire-struct") != null -> {
+                                    (xaireTagHeadP(ds, "xaire-struct")) != null -> {
                                         if (kname != null && !(kname == nth(1L, ds))) {
                                             Pair(null, listOf("trap", "type", "h.struct.get kind mismatch: expected " + kname))
                                         } else {
@@ -3333,7 +3333,7 @@ private fun xaireExecLInt(inst: XaaeAnyList, st: XaaeState): Any? {
                         if (ok == null) {
                             Pair(null, vals)
                         } else {
-                            val res = if (xaireB1TrueP(nth(0L, vals)) != null) nth(1L, vals) else nth(2L, vals)
+                            val res = if ((xaireB1TrueP(nth(0L, vals))) != null) nth(1L, vals) else nth(2L, vals)
                             val (ok2, nenv) = xaireBindDstsLoop(dsts, listOf(res), env, facts, chkf, dgen, mem, fn[1])
                             if (ok2 == null) {
                                 Pair(null, nenv)
@@ -3416,7 +3416,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                             val v0 = nth(0L, vals)
                             val (okr, res) = run {
                                 when {
-                                    (mty == "f64" && (sty == "i64" || xaireTagHeadP(v0, "xaire-i64") != null)) -> {
+                                    (mty == "f64" && (sty == "i64" || (xaireTagHeadP(v0, "xaire-i64")) != null)) -> {
                                         val (oki, iv) = xaireReqInt(v0, op)
                                         if (oki == null) {
                                             Pair(null, iv)
@@ -3424,7 +3424,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                             Pair(true, xaireMkF64(xaireBitsToF64(iv)))
                                         }
                                     }
-                                    (mty == "i64" && (sty == "f64" || xaireTagHeadP(v0, "xaire-f64") != null)) -> {
+                                    (mty == "i64" && (sty == "f64" || (xaireTagHeadP(v0, "xaire-f64")) != null)) -> {
                                         val (okf, fv) = xaireReqF64(v0, op)
                                         if (okf == null) {
                                             Pair(null, fv)
@@ -3432,7 +3432,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                             Pair(true, xaireMkI64(xaireF64ToBits(fv)))
                                         }
                                     }
-                                    (mty == "f32" && (sty == "i32" || xaireTagHeadP(v0, "xaire-i64") != null)) -> {
+                                    (mty == "f32" && (sty == "i32" || (xaireTagHeadP(v0, "xaire-i64")) != null)) -> {
                                         val (oki, iv) = xaireReqInt(v0, op)
                                         if (oki == null) {
                                             Pair(null, iv)
@@ -3440,7 +3440,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                             Pair(true, xaireMkF64(xaireBits32ToF64(iv)))
                                         }
                                     }
-                                    (mty == "i32" && (sty == "f32" || xaireTagHeadP(v0, "xaire-f64") != null)) -> {
+                                    (mty == "i32" && (sty == "f32" || (xaireTagHeadP(v0, "xaire-f64")) != null)) -> {
                                         val (okf, fv) = xaireReqF64(v0, op)
                                         if (okf == null) {
                                             Pair(null, fv)
@@ -3448,7 +3448,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                             Pair(true, xaireMkIntTyped(xaireF64ToBits32(fv), "i32"))
                                         }
                                     }
-                                    (mty == "ptr" && (sty == "i64" || xaireTagHeadP(v0, "xaire-i64") != null)) -> {
+                                    (mty == "ptr" && (sty == "i64" || (xaireTagHeadP(v0, "xaire-i64")) != null)) -> {
                                         val (oki, iv) = xaireReqInt(v0, op)
                                         if (oki == null) {
                                             Pair(null, iv)
@@ -3456,7 +3456,7 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                             Pair(true, xaireMkPtr(iv))
                                         }
                                     }
-                                    (mty == "i64" && (sty == "ptr" || xaireTagHeadP(v0, "xaire-ptr") != null)) -> {
+                                    (mty == "i64" && (sty == "ptr" || (xaireTagHeadP(v0, "xaire-ptr")) != null)) -> {
                                         val (oki, iv) = xaireReqInt(v0, op)
                                         if (oki == null) {
                                             Pair(null, iv)
@@ -3474,8 +3474,8 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                     }
                                     (mty == "val" &&
                                         (sty == "i64" ||
-                                            xaireTagHeadP(v0, "xaire-i64") != null ||
-                                            xaireTagHeadP(v0, "xaire-ptr") != null)) -> {
+                                            (xaireTagHeadP(v0, "xaire-i64")) != null ||
+                                            (xaireTagHeadP(v0, "xaire-ptr")) != null)) -> {
                                         val (oki, iv) = xaireReqInt(v0, op)
                                         if (oki == null) {
                                             Pair(null, iv)
@@ -3515,11 +3515,11 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                             } else {
                                 val w64 = run {
                                     when {
-                                        (xaireTagHeadP(dv, "xaire-href") != null ||
-                                            xaireTagHeadP(dv, "xaire-ptr") != null ||
-                                            xaireTagHeadP(dv, "xaire-i64") != null ||
-                                            xaireTagHeadP(dv, "xaire-f64") != null ||
-                                            xaireTagHeadP(dv, "xaire-b1") != null ||
+                                        ((xaireTagHeadP(dv, "xaire-href")) != null ||
+                                            (xaireTagHeadP(dv, "xaire-ptr")) != null ||
+                                            (xaireTagHeadP(dv, "xaire-i64")) != null ||
+                                            (xaireTagHeadP(dv, "xaire-f64")) != null ||
+                                            (xaireTagHeadP(dv, "xaire-b1")) != null ||
                                             dv == null ||
                                             dv == true ||
                                             xaireFixnumP(dv) != null) -> {
@@ -3534,10 +3534,10 @@ private fun xaireExecLConv(inst: XaaeAnyList, st: XaaeState): Any? {
                                         stringp(dv) -> {
                                             (xaireStrHash56("T:" + dv) * 8L) + 2L
                                         }
-                                        xaireTagHeadP(dv, "xaire-clo") != null -> {
+                                        (xaireTagHeadP(dv, "xaire-clo")) != null -> {
                                             (xaireStrHash56("C:" + formatSexp(dv)) * 8L) + 4L
                                         }
-                                        xaireTagHeadP(dv, "xaire-hamt-fallback") != null -> {
+                                        (xaireTagHeadP(dv, "xaire-hamt-fallback")) != null -> {
                                             341L
                                         }
                                         f64p(dv) -> {
@@ -4158,7 +4158,7 @@ private fun xaireTermRet(term: XaaeAnyList, st: XaaeState): Any? {
                 Pair(null, vals)
             } else {
                 val attrs = nth(3L, term)
-                val count = (xaireResultCountAttr(attrs, args, env) != null || xaireRetResultCount(attrs, env) != null)
+                val count = ((xaireResultCountAttr(attrs, args, env)) != null || (xaireRetResultCount(attrs, env)) != null)
                 val rvals = xaireTakeResultCount(vals, count)
                 val cstk = xaireStCstk(st)
                 if (cstk == null) {
@@ -4197,7 +4197,7 @@ private fun xaireTermRet(term: XaaeAnyList, st: XaaeState): Any? {
                                     } else {
                                         xaireBindDstsLoop(
                                             rdsts,
-                                            if (nth(7L, fr) != null) xaireFitMvVals(rvals1, xaireListLen(rdsts), null) else rvals1,
+                                            if ((nth(7L, fr)) != null) xaireFitMvVals(rvals1, xaireListLen(rdsts), null) else rvals1,
                                             xaireSaveCallResultCount(rdsts, rvals1, renv),
                                             rfacts,
                                             chkf,
@@ -5733,7 +5733,7 @@ fun xaireMaterializeRawDataLoop(keys: XaaeStrList, mdata: XaaeStrMap, mem: XaaeM
     } else {
         val k = keys.first
         val v = mdata[k]
-        if (xaireTagHeadP(v, "xaire-raw-bytes") != null) {
+        if ((xaireTagHeadP(v, "xaire-raw-bytes")) != null) {
             val (nmem, nbytes) = xaireWriteRawBytesLoop(mem, dptr, nth(1L, v), 0L)
             val step = if (nbytes <= 0L) 8L else ((nbytes + 7L) / 8L) * 8L
             val nmdata = (mdata + (k to xaireMkPtr(dptr)))

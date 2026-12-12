@@ -111,7 +111,7 @@ func xarT12LenVarP(_ x: Any?, _ stbl: Any?, _ tpset: Any?) -> Bool {
         !(x == true) &&
         ({
             let nm = stringDowncase(String(x))
-            return ((tpset != nil && (tpset.index(forKey: nm) != nil)) || xarAllTparamsHasP(nm, stbl) != nil)
+            return ((tpset != nil && (tpset.index(forKey: nm) != nil)) || (xarAllTparamsHasP(nm, stbl)) != nil)
         }()) != nil)
 }
 
@@ -121,7 +121,7 @@ func xarT12VecTailLenSym(_ args: Any?, _ stbl: Any?, _ tpset: Any?) -> String {
         let slot = cadr(args)
         if xarT12LenVarP(slot, stbl, tpset) {
             return String(slot)
-        } else if xarT21CompoundLenP(slot, stbl, tpset) != nil {
+        } else if (xarT21CompoundLenP(slot, stbl, tpset)) != nil {
             return xarT21LenRawStr(slot)
         } else {
             return ""
@@ -137,7 +137,7 @@ func xarT12PrimVecLenSym(_ args: Any?, _ stbl: Any?, _ tpset: Any?) -> String {
         let slot = args.0
         if xarT12LenVarP(slot, stbl, tpset) {
             return String(slot)
-        } else if xarT21CompoundLenP(slot, stbl, tpset) != nil {
+        } else if (xarT21CompoundLenP(slot, stbl, tpset)) != nil {
             return xarT21LenRawStr(slot)
         } else {
             return ""
@@ -162,7 +162,7 @@ func xarT12LenIdent(_ s: String, _ kw: Any?) -> String {
 func xarT12SymLenStr(_ base: String, _ elem: String, _ tsArr: String, _ slen: String, _ lang: String, _ packed: Bool) -> String {
     let unsized = (packed ? base : "Vec<" + elem + ">")
     if lang == "py" {
-        return "Annotated[" + (packed ? base : "list[" + elem + "]") + ", " + xarEscapeStr(slen) + "]"
+        return "Annotated[" + ((packed ? base : "list[" + elem + "]")) + ", " + xarEscapeStr(slen) + "]"
     } else if lang == "js" {
         if packed {
             return base
@@ -170,7 +170,7 @@ func xarT12SymLenStr(_ base: String, _ elem: String, _ tsArr: String, _ slen: St
             return "Array<" + elem + ">"
         }
     } else if lang == "ts" {
-        return (packed ? base : tsArr) + xarT12LenCmtS(slen)
+        return ((packed ? base : tsArr)) + xarT12LenCmtS(slen)
     } else {
         return unsized + xarT12LenCmtS(slen)
     }
@@ -260,7 +260,7 @@ private func xarT12PickLenTps(_ tps: Any?, _ lens: Any?, _ others: Any?, _ acc: 
 func xarT12StripLenTps(_ tps: Any?, _ lens: Any?, _ acc: Any?) -> Any? {
     if tps == nil {
         return reverse(acc)
-    } else if xarStrInListP(tps.0, lens) != nil {
+    } else if (xarStrInListP(tps.0, lens)) != nil {
         return xarT12StripLenTps(tps.1, lens, acc)
     } else {
         return xarT12StripLenTps(tps.1, lens, (tps.0, acc))
@@ -323,7 +323,7 @@ func xarT12AtomicBaseP(_ nm: String) -> Bool {
 /// A refinement base names a non-parameterized type: an atomic type, a 0-arity user type, or another
 /// refinement alias.
 func xarT12RefineBaseOkP(_ nm: String, _ stbl: Any?, _ modCtx: Any?) -> Bool {
-    return (xarT12AtomicBaseP(nm) || xarHasZeroTypeInCtxP(nm, stbl, modCtx) != nil)
+    return (xarT12AtomicBaseP(nm) || (xarHasZeroTypeInCtxP(nm, stbl, modCtx)) != nil)
 }
 
 /// Every element of a list is a pair: the shape that tells a refinement's predicates apart from the

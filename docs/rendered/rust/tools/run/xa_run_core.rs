@@ -1083,7 +1083,7 @@ pub fn xar_reg_stat_p(st: Val) -> Val {
 
 /// Check whether a sys-stat or sys-lstat tuple represents a directory (S_IFDIR).
 pub fn xar_dir_stat_p(st: Val) -> Val {
-    ((!st.is_none()) && ((!(nth(3, st)).is_none()) && ((nth(2, st) & 61440) == 16384)))
+    ((!st.is_none()) && ((!((nth(3, st)).is_none())) && ((nth(2, st) & 61440) == 16384)))
 }
 
 /// Check whether a sys-lstat tuple represents a symbolic link (S_IFLNK).

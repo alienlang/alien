@@ -1,5 +1,5 @@
 // [Alien pure view (js) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=16, spawn=2
+// effects: sys-exec=17, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5787,6 +5787,21 @@ function xaoRunSelfTestIn(tmpDir) {
     xaoStTestT18b(laws),
     xaoStTestT21(laws),
     xaoStTestT21a(laws),
+    (() => {
+      const symTgt = (tmpDir + "/opt_sym_tgt.txt");
+      const symOut = (tmpDir + "/opt_sym.out");
+      const _w = writeFile(symTgt, "KEEP");
+      const _l = sysExec(["/bin/ln", "-s", symTgt, symOut], "");
+      const eSym = xaoValidateOutPath("--out", symOut);
+      const eDir = xaoValidateOutPath("--out", tmpDir);
+      const eOk = xaoValidateOutPath("--out", (tmpDir + "/opt_ok.aln"));
+      const outOk = (
+        al_bool((!(eSym === null))) &&
+        (al_bool((!(eDir === null))) && (al_bool((eOk === null)) && al_equal(readFile(symTgt), "KEEP")))
+      );
+      print(("  [" + (al_truthy(outOk) ? "PASS" : "FAIL") + "] cli-out-symlink-and-dir-guard"));
+      return outOk;
+    })(),
     xaoStFinishLeanChain(chain, certs)
   );
   const ms = xaoFormatMs((sysTimeNs() - t0));

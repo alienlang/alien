@@ -520,7 +520,7 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 (xa_air_l_st_adepth(st) == 0) &&
                 xa_air_l_st_cstack(st).is_none() &&
                 (al_truthy(&(xa_air_l_pure_clo_ok_p(st))) ||
-                    (!(nth(1, data)).is_none()) ||
+                    (!((nth(1, data)).is_none())) ||
                     al_truthy(&(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs)))) &&
                 al_truthy(&({
                     let tg = xa_air_l_tail_retguard_kind(st);
@@ -615,7 +615,7 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                     (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0) ||
                     ((argc == 4) && (xa_bi_name(hn) == "u8-vec-fill")) ||
                     ((argc == 5) && (xa_bi_name(hn) == "u8-vec-copy-str-2d"))) &&
-                (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
+                (!((xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none()))) {
                 xa_air_l_eval_args(
                     args,
                     env,
@@ -632,7 +632,7 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
             } else if (al_eq(tag, sym("prim-call-rt")) &&
                 (nth(0, data) == "rt_b_send") &&
                 (argc == 2) &&
-                (!(xa_air_l_send_move_kind(nth(1, args), env, st)).is_none())) {
+                (!((xa_air_l_send_move_kind(nth(1, args), env, st)).is_none()))) {
                 xa_air_l_eval_args(
                     args,
                     env,
@@ -3708,7 +3708,7 @@ pub fn xa_air_l_s1_open(x: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
         (!al_truthy(&(in_tail))) ||
         (xa_air_l_st_adepth(st) > 0) ||
         (!xa_air_l_st_cstack(st).is_none()) ||
-        (!(nth(5, plan)).is_none())) {
+        (!((nth(5, plan)).is_none()))) {
         xa_air_l_eval(x, env, in_tail, want_mv, kstk, st)
     } else {
         let gm = nth(1, plan);

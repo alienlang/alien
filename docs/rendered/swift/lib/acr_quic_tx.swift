@@ -520,7 +520,7 @@ enum AcrQuicTx {
     /// Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
     static func skuMigFinishProbe(_ p1: Qcc.Qpath, _ sk: QSlotKu, _ dcid: String, _ pn: Int64, _ la: Int64, _ raw: String) -> (Qcc.Qpath, Bool) {
         let ppkt = skuProtect1rtt(sk, dcid, pn, la, raw, Qcc.pathAmpOk(p1, 1200))
-        let ok = (Int64(ppkt.count) > 0 && Qcc.pathAmpOk(p1, Int64(ppkt.count)) != nil)
+        let ok = (Int64(ppkt.count) > 0 && (Qcc.pathAmpOk(p1, Int64(ppkt.count))) != nil)
         return ((ok != nil ? Qcc.qpathWithProbe(Qcc.pathAddTx(p1, Int64(ppkt.count)), ppkt) : p1), ok)
     }
 
@@ -655,7 +655,7 @@ enum AcrQuicTx {
     private static func hsCliCv(_ hs: W.Qhs, _ fl: W.Qflow, _ body: String, _ raw: String) -> HsStepRes {
         let th = Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs))
         let cv = Qc.tlsParseCv(body)
-        if (cv == nil || !(Qc.quicCvVerify(W.qhsPeerKey(hs), cv.0, cv.1, th) != nil)) {
+        if (cv == nil || !((Qc.quicCvVerify(W.qhsPeerKey(hs), cv.0, cv.1, th)) != nil)) {
             return hsErr(307, "CertificateVerify failed", hs, fl)
         } else {
             return hsOk(W.qhsWithStep(W.qhsWithTranscript(hs, W.qhsTranscript(hs) + raw), 4), fl)
@@ -665,7 +665,7 @@ enum AcrQuicTx {
     /// Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
     private static func hsCliFin(_ hs: W.Qhs, _ fl: W.Qflow, _ body: String, _ raw: String) -> HsStepRes {
         let expect = W.finishedMac(W.qhsSHs(hs), Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs)))
-        if !(W.ctEq(body, expect) != nil) {
+        if !((W.ctEq(body, expect)) != nil) {
             return hsErr(307, "server Finished mismatch", hs, fl)
         } else {
             let tr = W.qhsTranscript(hs) + raw
@@ -689,7 +689,7 @@ enum AcrQuicTx {
                 return hsErr(8, "malformed transport parameters", hs, fl)
             } else if Int64(kx.1.count) == 0 {
                 return hsErr(303, "degenerate key share", hs, fl)
-            } else if !(Qc.tlsChSigOffered(body, Qc.quicServerScheme(seed, pub)) != nil) {
+            } else if !((Qc.tlsChSigOffered(body, Qc.quicServerScheme(seed, pub))) != nil) {
                 return hsErr(296, "no common signature algorithm", hs, fl)
             } else {
                 let fl2 = W.peerTpFlow(tpm, fl, nil, dcid, odcid)
@@ -735,7 +735,7 @@ enum AcrQuicTx {
     /// Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
     private static func hsSrvFin(_ hs: W.Qhs, _ fl: W.Qflow, _ body: String) -> HsStepRes {
         let expect = W.finishedMac(W.qhsCHs(hs), Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs)))
-        if !(W.ctEq(body, expect) != nil) {
+        if !((W.ctEq(body, expect)) != nil) {
             return hsErr(307, "client Finished mismatch", hs, fl)
         } else {
             return HsStepRes(err: -1, reason: "", hs: qhsScrub(hs, 12), flow: fl, c0: "", c1: "", hsTx: "", hsRx: "", apTx: "", apRx: "", est: true, discard: 2)
@@ -1151,7 +1151,7 @@ enum AcrQuicTx {
     static func closeAllGeneric<M>(_ ps: [Any /* pid<M> */], _ seen: [Any /* pid<M> */], _ msg: M) -> Bool {
         if ps == nil {
             return true
-        } else if member(ps.0, seen) != nil {
+        } else if (member(ps.0, seen)) != nil {
             return closeAllGeneric(ps.1, seen, msg)
         } else {
             send(ps.0, msg)

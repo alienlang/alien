@@ -816,7 +816,7 @@ func xaStdBuildListRev(_ ritems: Any?, _ acc: Any?) -> Any? {
 
 /// Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 func xaStdDotPenultP(_ ritems: Any?) -> Any? {
-    return (pairp(ritems) && pairp(ritems.1) && pairp(ritems.1.1) && xaStdDotP(nth(1, ritems)) != nil)
+    return (pairp(ritems) && pairp(ritems.1) && pairp(ritems.1.1) && (xaStdDotP(nth(1, ritems))) != nil)
 }
 
 /// Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
@@ -964,7 +964,7 @@ func xaStdParseLoop(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx:
 /// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 func xaStdParseLispTry(_ src: Any?) -> (String, Any) {
     let n = Int64(src.count)
-    let start = ((n >= 2 && stringEqAt(src, 0, "#!") != nil) ? xaStdTokComment(src, 2, n) : 0)
+    let start = ((n >= 2 && (stringEqAt(src, 0, "#!")) != nil) ? xaStdTokComment(src, 2, n) : 0)
     return xaStdParseLoop(src, start, n, nil, nil, 0, nil)
 }
 
@@ -991,7 +991,7 @@ func xaStdSymBadChar(_ cc: Any?) -> Any? {
 func xaStdSymScan(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaStdSymBadChar(charCodeAt(s, i)) != nil {
+    } else if (xaStdSymBadChar(charCodeAt(s, i))) != nil {
         return true
     } else {
         return xaStdSymScan(s, i + 1, n)
@@ -1008,7 +1008,7 @@ func xaStdSymNeedsBar(_ s: Any?) -> Any? {
         s == "nil" ||
         ((cc == 45 || cc == 43 || (cc >= 48 && cc <= 57)) &&
             (xaStdIsIntStr(s) || xaStdFlLitP(s) != nil)) ||
-        xaStdSymScan(s, 0, n) != nil)
+        (xaStdSymScan(s, 0, n)) != nil)
 }
 
 /// Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
@@ -1261,7 +1261,7 @@ func xaStdF64FromDigits(_ all: Any?, _ f: Any?, _ ex: Any?, _ neg: Any?) -> Any?
     } else {
         let sig = nl - z
         if sig > 800 {
-            let d = Int64(sub(all, z, z + 800) + (xaStdF64AnyNz(all, z + 800, nl) != nil ? "1" : "0"))
+            let d = Int64(sub(all, z, z + 800) + (((xaStdF64AnyNz(all, z + 800, nl)) != nil ? "1" : "0")))
             return xaStdF64Conv(d, (ex - f) + (sig - 801), 801, neg)
         } else {
             return xaStdF64Conv(Int64(sub(all, z, nl)), ex - f, sig, neg)
@@ -1328,36 +1328,36 @@ func xaStdJxSeq4(_ s: Any?, _ i: Any?, _ n: Any?, _ c: Any?) -> Any? {
                 return xaStdJxCont(s, i + 1, n)
             }
         }()) != nil &&
-        xaStdJxCont(s, i + 2, n) != nil &&
-        xaStdJxCont(s, i + 3, n) != nil)
+        (xaStdJxCont(s, i + 2, n)) != nil &&
+        (xaStdJxCont(s, i + 3, n)) != nil)
 }
 
 /// Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 func xaStdJxSeq3(_ s: Any?, _ i: Any?, _ n: Any?, _ c: Any?) -> Any? {
     if c == 224 {
-        return (xaStdJxIn(s, i + 1, n, 160, 191) != nil && xaStdJxCont(s, i + 2, n) != nil)
+        return ((xaStdJxIn(s, i + 1, n, 160, 191)) != nil && (xaStdJxCont(s, i + 2, n)) != nil)
     } else if c == 237 {
-        return (xaStdJxIn(s, i + 1, n, 128, 159) != nil && xaStdJxCont(s, i + 2, n) != nil)
+        return ((xaStdJxIn(s, i + 1, n, 128, 159)) != nil && (xaStdJxCont(s, i + 2, n)) != nil)
     } else {
-        return (xaStdJxCont(s, i + 1, n) != nil && xaStdJxCont(s, i + 2, n) != nil)
+        return ((xaStdJxCont(s, i + 1, n)) != nil && (xaStdJxCont(s, i + 2, n)) != nil)
     }
 }
 
 /// Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
 func xaStdJxSeq(_ s: Any?, _ i: Any?, _ n: Any?, _ c: Any?) -> Any? {
     if (c >= 194 && c <= 223) {
-        if xaStdJxCont(s, i + 1, n) != nil {
+        if (xaStdJxCont(s, i + 1, n)) != nil {
             return 2
         } else {
             return 0
         }
     } else if (c >= 224 && c <= 239) {
-        if xaStdJxSeq3(s, i, n, c) != nil {
+        if (xaStdJxSeq3(s, i, n, c)) != nil {
             return 3
         } else {
             return 0
         }
-    } else if (c >= 240 && c <= 244 && xaStdJxSeq4(s, i, n, c) != nil) {
+    } else if (c >= 240 && c <= 244 && (xaStdJxSeq4(s, i, n, c)) != nil) {
         return 4
     } else {
         return 0

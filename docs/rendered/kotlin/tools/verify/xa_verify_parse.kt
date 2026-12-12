@@ -265,7 +265,7 @@ fun xanCeilDiv(a: Any?, d: Any?): Any? {
 // !caps: !fs-ro
 fun xanRegularFileP(path: String): Boolean {
     val st = sysStat(path)
-    return (st != null && !(nth(3L, st) != null))
+    return (st != null && !((nth(3L, st)) != null))
 }
 
 // Format a nanosecond duration as milliseconds with one decimal place.
@@ -653,7 +653,7 @@ fun xanCapNameValidP(low: Any?): Any? {
 // Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
 fun xanEffVarP(x: Any?): Any? {
     return (xanNameSymP(x) != null &&
-        run {
+        (run {
             val raw = x.toString()
             (raw.length > 1L &&
                 raw[0] == 33L &&
@@ -662,7 +662,7 @@ fun xanEffVarP(x: Any?): Any? {
                     val low = stringDowncase(sub(raw, 1L, raw.length))
                     (!(low == "pure") && !(xanCapNameValidP(low) != null) && !(xanBangBaseP(low) != null))
                 })
-        } != null)
+        }) != null)
 }
 
 // Detect whether a header token is a capability annotation (!cap or (!cap ...)).
@@ -839,7 +839,7 @@ fun xanInsertStrSorted(s: Any?, xs: Any?): Any? {
         s == xs.first -> {
             return xs
         }
-        xanStrLtLoop(s, xs.first, 0L, s.size, xs.first.size) != null -> {
+        (xanStrLtLoop(s, xs.first, 0L, s.size, xs.first.size)) != null -> {
             return Pair(s, xs)
         }
         else -> {
@@ -1613,7 +1613,7 @@ fun xanReservedOpP(sym: Any?): Any? {
         xanImpureOpP(sym) != null ||
         sym == "bytes-find-non-ascii" ||
         sym == "u8-vec-copy-str" ||
-        run {
+        (run {
             when (sym) {
                 "u8-vec-copy-str-2d", "u8-vec-blit-2d", "bytes-find-html-special", "bytes-u16-at", "bytes-u56-at", "bytes-u16be-at", "bytes-u32be-at", "fxmulhi", "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!", "bytes-f64-at", "bytes-f32-at", "bytes-f64be-at", "bytes-ascii-upcase", "bytes-ascii-downcase", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "strbuf-push-f64!", "strbuf-push-f32!", "vec-make", "f64->bits", "bits->f64", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range" -> {
                     true
@@ -1622,7 +1622,7 @@ fun xanReservedOpP(sym: Any?): Any? {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Module name validation & flattening
@@ -1672,7 +1672,7 @@ fun xanModValidNameP(s: Any?): Any? {
     return (stringp(s) &&
         s.size >= 1L &&
         s.size <= 64L &&
-        xanModValidNameLoop(s, 0L, s.size, 0L, 1L) != null)
+        (xanModValidNameLoop(s, 0L, s.size, 0L, 1L)) != null)
 }
 
 // Find the index of the final '/' byte in a symbol/module string, or -1 if none.
@@ -2267,7 +2267,7 @@ fun xanModAddDataVars(tname: Any?, vars: Any?, defmap: Any?, adtset: Any?): Any?
                     }
                 }
             }
-            if (xanReservedOpP(vsym) != null || xanReservedOpP(sym(vn + "-p")) != null) {
+            if (xanReservedOpP(vsym) != null || (xanReservedOpP(sym(vn + "-p"))) != null) {
                 return Pair(null, "Module error: variant '" + vn + "' shadows builtin/special op")
             } else {
                 val d1 = ((defmap + (vn + "-p" to true)) + (vn to true))
@@ -2488,8 +2488,8 @@ fun xanModScanBody(body: Any?, mname: Any?, exps: Any?, expseen: Any?, defmap: A
                     } else {
                         val tn = stringDowncase(hdr.first.toString())
                         if (xanReservedOpP(hdr.first) != null ||
-                            xanReservedOpP(sym("make-" + tn)) != null ||
-                            xanReservedOpP(sym(tn + "-p")) != null) {
+                            (xanReservedOpP(sym("make-" + tn))) != null ||
+                            (xanReservedOpP(sym(tn + "-p"))) != null) {
                             return Pair(null, "Module error: struct '" + tn + "' shadows builtin/special op in module " + mname)
                         } else {
                             return xanLetOk(
@@ -2511,7 +2511,7 @@ fun xanModScanBody(body: Any?, mname: Any?, exps: Any?, expseen: Any?, defmap: A
                         return xanErrCat("Module error: invalid data in module ", mname)
                     } else {
                         val tn = stringDowncase(hdr.first.toString())
-                        if (xanReservedOpP(hdr.first) != null || xanReservedOpP(sym(tn + "-p")) != null) {
+                        if (xanReservedOpP(hdr.first) != null || (xanReservedOpP(sym(tn + "-p"))) != null) {
                             return Pair(null, "Module error: data '" + tn + "' shadows builtin/special op in module " + mname)
                         } else {
                             return xanLetOk(
@@ -2633,8 +2633,8 @@ fun xanModAddUnqualExps(exps: Any?, target: Any?, onlySet: Any?, hasOnly: Any?, 
             if (umap.containsKey(nm) && !(umap[nm] == q)) {
                 val oldO = uorig.getOrDefault(nm, null)
                 val anyNull = (oldO == "amb-null" ||
-                    xanModIsNullaryOrigP(oldO, mods) != null ||
-                    xanModIsNullaryOrigP(Pair(target, nm), mods) != null)
+                    (xanModIsNullaryOrigP(oldO, mods)) != null ||
+                    (xanModIsNullaryOrigP(Pair(target, nm), mods)) != null)
                 val uorig1 = if (anyNull != null) (uorig + (nm to "amb-null")) else (uorig - nm)
                 return xanModAddUnqualExps(
                     exps.second,
@@ -2982,7 +2982,7 @@ fun xanModRwPat(pat: Any?, curMod: Any?, ldefs: Any?, ltyps: Any?, impenv: Any?,
                     (!(isLocNull != null) && !(curMod != null && ldefs.containsKey(s)) && impOrig == "amb-null") -> {
                         return Pair(null, "Module error: ambiguous imported nullary ADT constructor '" + s + "' in match pattern")
                     }
-                    (isLocNull != null || xanModIsNullaryOrigP(impOrig, mods) != null || xanHasSlashP(s) != null) -> {
+                    (isLocNull != null || (xanModIsNullaryOrigP(impOrig, mods)) != null || xanHasSlashP(s) != null) -> {
                         return xanLetOk(
                             (rr(xanModRewriteSym(pat, curMod, ldefs, ltyps, impenv, mods, emptyMap())))(),
                             Pair(true, Pair(rr, bnd))
@@ -3501,7 +3501,7 @@ fun xanModIsTypeHeadP(sym: Any?, curMod: Any?, ltyps: Any?, impenv: Any?, mods: 
                     val orig = impenv[4][s]
                     (pairp(orig) && mods[orig.first][2].containsKey(orig.second))
                 }) ||
-            run {
+            (run {
                 val sl = xanLastSlashLoop(s, 0L, -1L)
                 if (sl >= 0L) {
                     val pfx = sub(s, 0L, sl)
@@ -3525,7 +3525,7 @@ fun xanModIsTypeHeadP(sym: Any?, curMod: Any?, ltyps: Any?, impenv: Any?, mods: 
                 } else {
                     null
                 }
-            } != null)
+            }) != null)
     }
 }
 
@@ -3551,7 +3551,7 @@ fun xanRetMentionsResultLoop(stk: Any?, curMod: Any?, ltyps: Any?, impenv: Any?,
                     (symbolp(hd) && (hd == "quote" || hd == "__xa_vec_lit" || hd == "__xan_float")) -> {
                         return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods)
                     }
-                    (symbolp(hd) && xanModIsTypeHeadP(hd, curMod, ltyps, impenv, mods) != null) -> {
+                    (symbolp(hd) && (xanModIsTypeHeadP(hd, curMod, ltyps, impenv, mods)) != null) -> {
                         return xanRetMentionsResultLoop(Pair(e.second, rem), curMod, ltyps, impenv, mods)
                     }
                     else -> {
@@ -3579,13 +3579,13 @@ fun xanModOrMembersTypeP(xs: Any?, curMod: Any?, ltyps: Any?, impenv: Any?, mods
         }
         pairp(xs) -> {
             val m = xs.first
-            return (run {
+            return ((run {
                     when {
                         m == null -> {
                             true
                         }
                         symbolp(m) -> {
-                            (tparams.containsKey(m) || xanModIsTypeHeadP(m, curMod, ltyps, impenv, mods) != null)
+                            (tparams.containsKey(m) || (xanModIsTypeHeadP(m, curMod, ltyps, impenv, mods)) != null)
                         }
                         (pairp(m) && xanProperListP(m) && symbolp(m.first)) -> {
                             if (stringDowncase(m.first.toString()) == "or") {
@@ -3598,8 +3598,8 @@ fun xanModOrMembersTypeP(xs: Any?, curMod: Any?, ltyps: Any?, impenv: Any?, mods
                             null
                         }
                     }
-                } != null &&
-                xanModOrMembersTypeP(xs.second, curMod, ltyps, impenv, mods, tparams) != null)
+                }) != null &&
+                (xanModOrMembersTypeP(xs.second, curMod, ltyps, impenv, mods, tparams)) != null)
         }
         else -> {
             return null
@@ -3614,7 +3614,7 @@ fun xanModOrTypeP(expr: Any?, curMod: Any?, ltyps: Any?, impenv: Any?, mods: Any
         xanProperListLen(expr) >= 3L &&
         symbolp(expr.first) &&
         stringDowncase(expr.first.toString()) == "or" &&
-        xanModOrMembersTypeP(expr.second, curMod, ltyps, impenv, mods, tparams) != null)
+        (xanModOrMembersTypeP(expr.second, curMod, ltyps, impenv, mods, tparams)) != null)
 }
 
 // Rewrite a return type or inline refined return spec (with 'result bound) during module flattening.
@@ -3628,7 +3628,7 @@ fun xanModRwRetSpec(spec: Any?, curMod: Any?, ldefs: Any?, ltyps: Any?, impenv: 
                 (s0 == "?" || s0 == "or" || s0 == "tuple" || s0 == "values" || s0 == "fn" || s0 == "struct")
             }) &&
         !(symbolp(spec.first) &&
-            run {
+            (run {
                 val s0 = stringDowncase(spec.first.toString())
                 (s0 == "list" ||
                     s0 == "vec" ||
@@ -3637,12 +3637,12 @@ fun xanModRwRetSpec(spec: Any?, curMod: Any?, ldefs: Any?, ltyps: Any?, impenv: 
                     s0 == "future" ||
                     s0 == "pid" ||
                     (!(xanKnownPrimTypeP(spec.first) != null) &&
-                        xanModIsTypeHeadP(spec.first, curMod, ltyps, impenv, mods) != null))
-            } != null &&
-            xanModOrTypeP(cadr(spec), curMod, ltyps, impenv, mods, tparams) != null &&
-            !(xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods) != null)) &&
-        (xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods) != null ||
-            !(xanModIsTypeHeadP(cadr(spec).first, curMod, ltyps, impenv, mods) != null))) {
+                        (xanModIsTypeHeadP(spec.first, curMod, ltyps, impenv, mods)) != null))
+            }) != null &&
+            (xanModOrTypeP(cadr(spec), curMod, ltyps, impenv, mods, tparams)) != null &&
+            !((xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods)) != null)) &&
+        ((xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods)) != null ||
+            !((xanModIsTypeHeadP(cadr(spec).first, curMod, ltyps, impenv, mods)) != null))) {
         return xanLetOk(
             (tr(xanModRwType(spec.first, curMod, ltyps, impenv, mods, tparams)))(
                 er(
@@ -3796,7 +3796,7 @@ fun xanModRwMethodSpec(m: Any?, curMod: Any?, ldefs: Any?, ltyps: Any?, impenv: 
     if (!(xanProperListLen(m) >= 4L &&
         symbolp(m.first) &&
         xanProperListP(cadr(m)) &&
-        xanArrowSymP(nth(2L, m)) != null)) {
+        (xanArrowSymP(nth(2L, m))) != null)) {
         return Pair(null, "Module error: malformed trait method spec")
     } else {
         return xanLetOk(
@@ -4388,7 +4388,7 @@ fun xanModAddNewExports(ms: Any?, exps: Any?, acc: Any?): Any? {
         return xanModAddNewExports(
             ms.second,
             exps,
-            if (xanT9cStrMemP(ms.first, exps) != null || xanT9cStrMemP(ms.first, acc) != null) acc else Pair(ms.first, acc)
+            if ((xanT9cStrMemP(ms.first, exps)) != null || (xanT9cStrMemP(ms.first, acc)) != null) acc else Pair(ms.first, acc)
         )
     }
 }
@@ -4509,7 +4509,7 @@ fun xanModForgedNameP(s: Any?, mnames: Any?): Any? {
         mnames == null -> {
             return null
         }
-        (s.size > (mnames.first.size + 2L) && stringEqAt(s, 0L, mnames.first + "__") != null) -> {
+        (s.size > (mnames.first.size + 2L) && (stringEqAt(s, 0L, mnames.first + "__")) != null) -> {
             return true
         }
         else -> {
@@ -4531,7 +4531,7 @@ fun xanModScanForged(stk: Any?, mnames: Any?): Any? {
             vecp(e) -> {
                 return xanModScanForged(xanT9cPushVec(e, e.size - 1L, stk.second), mnames)
             }
-            (symbolp(e) && e != null && xanModForgedNameP(stringDowncase(e.toString()), mnames) != null) -> {
+            (symbolp(e) && e != null && (xanModForgedNameP(stringDowncase(e.toString()), mnames)) != null) -> {
                 return e.toString()
             }
             else -> {

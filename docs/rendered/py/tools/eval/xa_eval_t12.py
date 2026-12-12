@@ -1563,8 +1563,14 @@ def xae_t12_fv_binder_head_p(s: str) -> bool:
                         (
                             al_equal(s, "mv-let") or
                             (
-                                al_equal(s, "case") or
-                                (al_equal(s, "match") or (al_equal(s, "recv-match") or al_equal(s, "cond")))
+                                al_equal(s, "if-some") or
+                                (
+                                    al_equal(s, "when-some") or
+                                    (
+                                        al_equal(s, "case") or
+                                        (al_equal(s, "match") or (al_equal(s, "recv-match") or al_equal(s, "cond")))
+                                    )
+                                )
                             )
                         )
                     )
@@ -2178,6 +2184,13 @@ def xae_t12_fv_push_binder(e, sc, smap, rem):
         return xae_t12_fv_push_bnd_specs(bs, sc, None, smap, xae_t12_fv_push_inits(bs, sc, xae_t12_fv_push_body(tail(tail(e)), nsc, rem)))
     elif al_equal(hs, "let*"):
         return xae_t12_fv_push_bnd_specs(bs, sc, True, smap, xae_t12_fv_push_inits_seq(bs, sc, xae_t12_fv_push_body(tail(tail(e)), nsc, rem)))
+    elif (al_equal(hs, "if-some") or al_equal(hs, "when-some")):
+        sbs = ([bs] if (pairp(bs) and symbolp(head(bs))) else bs)
+        snsc = xae_t12_fv_add_names(sbs, sc)
+        rest = tail(tail(e))
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
+        return xae_t12_fv_push_bnd_specs(sbs, sc, True, smap, xae_t12_fv_push_inits_seq(sbs, sc, xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))))
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         return xae_t12_fv_push_var_specs(bs, nsc, smap, cons(
             cons((head(tail(tail(e))) if pairp(tail(tail(e))) else None), sc),
@@ -3264,6 +3277,13 @@ def xae_t12_sc_push(x, hs: str, env, stk, smap):
         return xae_t12_sc_push_bnd_specs(xae_t12_nth_or(1, x), env, None, xae_t12_sc_push_inits(xae_t12_nth_or(1, x), env, xae_t12_sc_push_list(xae_t12_tail(2, x), xae_t12_sc_env_add(xae_t12_nth_or(1, x), env), stk)), smap)
     elif al_equal(hs, "let*"):
         return xae_t12_sc_push_bnd_specs(xae_t12_nth_or(1, x), env, True, xae_t12_sc_push_seq(xae_t12_nth_or(1, x), env, xae_t12_tail(2, x), stk), smap)
+    elif (al_equal(hs, "if-some") or al_equal(hs, "when-some")):
+        bs0 = xae_t12_nth_or(1, x)
+        sbs = ([bs0] if (pairp(bs0) and symbolp(head(bs0))) else bs0)
+        rest = xae_t12_tail(2, x)
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
+        return xae_t12_sc_push_bnd_specs(sbs, env, True, xae_t12_sc_push_seq(sbs, env, then_es, xae_t12_sc_push_list(else_es, env, stk)), smap)
     elif al_equal(hs, "lambda"):
         return xae_t12_sc_push_lam(xae_t12_nth_or(1, x), xae_t12_tail(2, x), env, stk, smap)
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
@@ -3554,6 +3574,12 @@ def xae_t12_sc_chk_node(x, hs: str, env, smap):
         return xae_t12_sc_chk_let(xae_t12_nth_or(1, x), hs, head(env), smap, tps)
     elif al_equal(hs, "let*"):
         return xae_t12_sc_chk_seq(xae_t12_nth_or(1, x), head(env), smap, tps)
+    elif (al_equal(hs, "if-some") or al_equal(hs, "when-some")):
+        bs = xae_t12_nth_or(1, x)
+        if (pairp(bs) and pairp(head(bs))):
+            return xae_t12_sc_chk_seq(bs, head(env), smap, tps)
+        else:
+            return True
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         return xae_t12_sc_chk_vars(xae_t12_nth_or(1, x), hs, xae_t12_fv_add_names(xae_t12_nth_or(1, x), head(env)), smap, tps)
     else:

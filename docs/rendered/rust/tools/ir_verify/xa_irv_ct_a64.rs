@@ -782,7 +782,7 @@ pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: 
 pub fn xca_tc_region_join(c: XaiCfgMap, v: Val) -> Val {
     let r = c.get("store").get("tcb");
     if (al_truthy(&(c.get("unkst"))) ||
-        ((!r.is_none()) && (!(al_or(al_at(r, 0), || al_at(r, 1))).is_none()))) {
+        ((!r.is_none()) && (!((al_or(al_at(r, 0), || al_at(r, 1))).is_none())))) {
         xct_join(v, xct_mk(true, 0, 0, None, None, None, None))
     } else {
         v
@@ -1188,7 +1188,7 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         concat(xcb_where(c, idx), ": ", op.to_string(), " on secret register x", (nth(1, ins)).to_string(), " (secret branch)")
     ) }) });
     let sg = if al_truthy(&(tb)) {
-        ((nth(2, ins) == 63) && (!(xcb_vn(st, nth(1, ins))).is_none()))
+        ((nth(2, ins) == 63) && (!((xcb_vn(st, nth(1, ins))).is_none())))
     } else {
         None
     };

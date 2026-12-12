@@ -90,14 +90,14 @@ func xaCliMain() -> Int64 {
                     target == "aarch64-apple-darwin" ||
                     target == "aarch64-apple-ios" ||
                     target == "aarch64-apple-ios-sim")) {
-                print("ERROR: " + (a64Lse == "off" ? "--no-a64-lse" : "--a64-lse") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
+                print("ERROR: " + ((a64Lse == "off" ? "--no-a64-lse" : "--a64-lse")) + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
                 return 1
             } else if (!(a64Dp == "") &&
                 !(target == "aarch64-linux" ||
                     target == "aarch64-apple-darwin" ||
                     target == "aarch64-apple-ios" ||
                     target == "aarch64-apple-ios-sim")) {
-                print("ERROR: " + (a64Dp == "off" ? "--no-a64-dotprod" : "--a64-dotprod") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
+                print("ERROR: " + ((a64Dp == "off" ? "--no-a64-dotprod" : "--a64-dotprod")) + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
                 return 1
             } else if (target == "aarch64-apple-darwin" && !(vecGetOr(opts, 13, "") == "")) {
                 print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link")

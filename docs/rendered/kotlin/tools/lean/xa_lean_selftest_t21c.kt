@@ -65,7 +65,7 @@ private fun xalStT21cChkNegs(cases: List<Pair<String, String>>, n: Long): Pair<B
                 ok != null -> {
                     return Pair(null, "unexpectedly extracted: " + c.first)
                 }
-                !(xalStrContainsP(msg, c.second) != null) -> {
+                !((xalStrContainsP(msg, c.second)) != null) -> {
                     return Pair(null, "wrong diagnostic '" + msg + "' (expected '" + c.second + "') in: " + c.first)
                 }
                 else -> {
@@ -91,10 +91,10 @@ private fun xalStT21cChkKnegs(cases: List<Pair<String, String>>, usePre: Boolean
                 ok == null -> {
                     return Pair(null, "kneg failed to extract: " + code + " in: " + c.first)
                 }
-                xalStrContainsP(code, "sorry") != null -> {
+                (xalStrContainsP(code, "sorry")) != null -> {
                     return Pair(null, "kneg emitted sorry in: " + c.first)
                 }
-                !(xalStrContainsP(code, c.second) != null) -> {
+                !((xalStrContainsP(code, c.second)) != null) -> {
                     return Pair(null, "kneg missing intended obligation '" + c.second + "' in: " + c.first)
                 }
                 else -> {
@@ -107,34 +107,34 @@ private fun xalStT21cChkKnegs(cases: List<Pair<String, String>>, usePre: Boolean
 
 // Confirm the positive Lean extraction contains every expected theorem and checked operation with 0 sorry.
 private fun xalStT21cPosModelOkP(code: String): Boolean {
-    return (!(xalStrContainsP(code, "sorry") != null) &&
-        xalStrContainsP(code, "theorem join_i64_spec") != null &&
-        xalStrContainsP(code, "theorem join_i32_spec") != null &&
-        xalStrContainsP(code, "theorem join_u8_spec") != null &&
-        xalStrContainsP(code, "theorem join_vec_spec") != null &&
-        xalStrContainsP(code, "theorem push_i64_spec") != null &&
-        xalStrContainsP(code, "theorem push_i64_max_spec") != null &&
-        xalStrContainsP(code, "theorem push_i64_int_spec") != null &&
-        xalStrContainsP(code, "theorem push_i32_spec") != null &&
-        xalStrContainsP(code, "theorem push_u8_spec") != null &&
-        xalStrContainsP(code, "theorem push_f32_spec") != null &&
-        xalStrContainsP(code, "theorem slice_v_spec") != null &&
-        xalStrContainsP(code, "theorem take_v_spec") != null &&
-        xalStrContainsP(code, "theorem drop_v_spec") != null &&
-        xalStrContainsP(code, "theorem my_tail_spec") != null &&
-        xalStrContainsP(code, "theorem push_tail_spec") != null &&
-        xalStrContainsP(code, "theorem split_join_spec") != null &&
-        xalStrContainsP(code, "theorem drop1_spec") != null &&
-        xalStrContainsP(code, "theorem grow1_spec") != null &&
-        xalStrContainsP(code, "theorem dbl_spec") != null &&
-        xalStrContainsP(code, "theorem c5_spec") != null &&
-        xalStrContainsP(code, "aVecAppendChecked") != null &&
-        xalStrContainsP(code, "aVecPushChecked") != null &&
-        xalStrContainsP(code, "aVecPushIntChecked") != null &&
-        xalStrContainsP(code, "aVecSubChecked") != null &&
-        xalStrContainsP(code, "aVecTakeChecked") != null &&
-        xalStrContainsP(code, "aVecDropChecked") != null &&
-        xalStrContainsP(code, "aVecTailChecked") != null)
+    return (!((xalStrContainsP(code, "sorry")) != null) &&
+        (xalStrContainsP(code, "theorem join_i64_spec")) != null &&
+        (xalStrContainsP(code, "theorem join_i32_spec")) != null &&
+        (xalStrContainsP(code, "theorem join_u8_spec")) != null &&
+        (xalStrContainsP(code, "theorem join_vec_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_i64_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_i64_max_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_i64_int_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_i32_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_u8_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_f32_spec")) != null &&
+        (xalStrContainsP(code, "theorem slice_v_spec")) != null &&
+        (xalStrContainsP(code, "theorem take_v_spec")) != null &&
+        (xalStrContainsP(code, "theorem drop_v_spec")) != null &&
+        (xalStrContainsP(code, "theorem my_tail_spec")) != null &&
+        (xalStrContainsP(code, "theorem push_tail_spec")) != null &&
+        (xalStrContainsP(code, "theorem split_join_spec")) != null &&
+        (xalStrContainsP(code, "theorem drop1_spec")) != null &&
+        (xalStrContainsP(code, "theorem grow1_spec")) != null &&
+        (xalStrContainsP(code, "theorem dbl_spec")) != null &&
+        (xalStrContainsP(code, "theorem c5_spec")) != null &&
+        (xalStrContainsP(code, "aVecAppendChecked")) != null &&
+        (xalStrContainsP(code, "aVecPushChecked")) != null &&
+        (xalStrContainsP(code, "aVecPushIntChecked")) != null &&
+        (xalStrContainsP(code, "aVecSubChecked")) != null &&
+        (xalStrContainsP(code, "aVecTakeChecked")) != null &&
+        (xalStrContainsP(code, "aVecDropChecked")) != null &&
+        (xalStrContainsP(code, "aVecTailChecked")) != null)
 }
 
 // Extract only source strings from (src . marker) kernel-negative pairs for live Lean batching.
@@ -212,8 +212,8 @@ fun xalStFinishT21c(leanBin: Any?, tmpDir: Any?, prep: Any?, resMap: Any?, usePr
             val st = prep[2]
             val ex = xalStGetLeanRes(leanBin, tmpDir, resMap, "t21c_pos", st[0], usePre)
             val okPos = (nth(0L, ex) == 0L &&
-                xalStNoSorryAxP(nth(1L, ex), nth(2L, ex)) != null &&
-                xalStNoWarnP(nth(1L, ex), nth(2L, ex)) != null)
+                (xalStNoSorryAxP(nth(1L, ex), nth(2L, ex))) != null &&
+                (xalStNoWarnP(nth(1L, ex), nth(2L, ex))) != null)
             val okNeg = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, st[5], usePre)
             val ok = (okPos != null && okNeg != null)
             return xalStReport(

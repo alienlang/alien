@@ -3,7 +3,7 @@
 
 /// Compare AArch64 labels in place, as on x86-64.
 private func xaAcrA64StartsWithP(_ s: Any?, _ pfx: Any?) -> Any? {
-    return (stringp(s) && stringEqAt(s, 0, pfx) != nil)
+    return (stringp(s) && (stringEqAt(s, 0, pfx)) != nil)
 }
 
 /// Verify lowered SSA argument types match the exact expected native ABI parameter types.
@@ -23,7 +23,7 @@ private func xaAcrA64AsmArgsMatch(_ args: Any?, _ types: Any?, _ table: Any?) ->
 private func xaAcrA64AsmSigOk(_ args: Any?, _ rets: Any?, _ table: Any?, _ rootsM: Any?) -> Any? {
     let root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
     return (root == nil ||
-        (nth(2, root) == rets && xaAcrA64AsmArgsMatch(args.1, nth(1, root), table) != nil))
+        (nth(2, root) == rets && (xaAcrA64AsmArgsMatch(args.1, nth(1, root), table)) != nil))
 }
 
 /// Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -34,7 +34,7 @@ private func xaAcrA64CheckAsmInsts(_ `is`: Any?, _ i: Any?, _ n: Any?, _ table: 
         let ins = xaAirVInstAt(`is`, i)
         let op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != nil &&
-            !(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM) != nil)) {
+            !((xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM)) != nil)) {
             fatalError("acr-compile-a64: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrA64CheckAsmInsts(`is`, i + 1, n, table, rootsM)
@@ -53,7 +53,7 @@ private func xaAcrA64CheckAsmBlocks(_ bs: Any?, _ i: Any?, _ n: Any?, _ table: A
         let op = xaAirTermOp(term)
         xaAcrA64CheckAsmInsts(`is`, 0, xaAirVNinsts(`is`), table, rootsM)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM) != nil)) {
+            !((xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM)) != nil)) {
             fatalError("acr-compile-a64: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrA64CheckAsmBlocks(bs, i + 1, n, table, rets, rootsM)
@@ -252,9 +252,9 @@ func xaAcrA64Manifest(_ a64AsmIr: Any?) -> Any? {
 /// Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit.
 private func xaAcrA64KnownTrapP(_ lbl: Any?) -> Any? {
     return (stringp(lbl) &&
-        (xaAcrA64StartsWithP(lbl, "rt_err_") != nil ||
-            xaAcrA64StartsWithP(lbl, "rt_prim_oob") != nil ||
-            xaAcrA64StartsWithP(lbl, "rt_tail_guard") != nil ||
+        ((xaAcrA64StartsWithP(lbl, "rt_err_")) != nil ||
+            (xaAcrA64StartsWithP(lbl, "rt_prim_oob")) != nil ||
+            (xaAcrA64StartsWithP(lbl, "rt_tail_guard")) != nil ||
             lbl == "rt_div_zero" ||
             lbl == "rt_fatal_str" ||
             lbl == "rt_gc_oom" ||
@@ -271,7 +271,7 @@ private func xaAcrA64StepJtbl(_ op: Any?, _ ins: Any?, _ jst: Any?) -> Any? {
     if op == "adr-lbl" {
         let rd = nth(1, ins)
         let lbl = nth(2, ins)
-        if (stringp(lbl) && xaAcrA64StartsWithP(lbl, "xjtbl_") != nil) {
+        if (stringp(lbl) && (xaAcrA64StartsWithP(lbl, "xjtbl_")) != nil) {
             return ["base", rd, lbl]
         } else {
             return nil
@@ -318,17 +318,17 @@ private func xaAcrA64ScanColdStubs(_ xs: Any?, _ cm: Any?) -> Any? {
         let rest = xs.1
         if (pairp(ins) && ins.0 == "lbl" && pairp(ins.1)) {
             let lbl = nth(1, ins)
-            if xaSbHasP(lbl, cm) != nil {
+            if (xaSbHasP(lbl, cm)) != nil {
                 return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, "bad", cm))
             } else if (stringp(lbl) &&
-                xaAcrA64StartsWithP(lbl, ".L") != nil &&
+                (xaAcrA64StartsWithP(lbl, ".L")) != nil &&
                 pairp(rest) &&
                 pairp(rest.1) &&
                 rest.0 == ["bl", "rt_acr_poll_slow"] &&
                 pairp(rest.1.0) &&
                 (rest.1.0.0 == "b" || rest.1.0.0 == "b-far") &&
                 pairp(rest.1.0.1) &&
-                xaAcrA64LocalLblP(nth(1, rest.1.0)) != nil) {
+                (xaAcrA64LocalLblP(nth(1, rest.1.0))) != nil) {
                 return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, ("ok", nth(1, rest.1.0)), cm))
             } else {
                 return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, "bad", cm))
@@ -375,7 +375,7 @@ private func xaAcrA64MatchInlinePoll(_ ins: Any?, _ rest: Any?, _ coldMap: Any?,
                     let coldLbl = nth(2, bi)
                     let resLbl = nth(1, li)
                     let st = xaSbGetVal(coldLbl, coldMap)
-                    if (!(xaSbHasP(coldLbl, addrRefs) != nil) && pairp(st) && st.0 == "ok" && st.1 == resLbl) {
+                    if (!((xaSbHasP(coldLbl, addrRefs)) != nil) && pairp(st) && st.0 == "ok" && st.1 == resLbl) {
                         return (resLbl, r2.1.1)
                     } else {
                         return nil
@@ -525,7 +525,7 @@ private func xaAcrA64CfgSplit(_ xs: Any?, _ bid: Any?, _ icnt: Any?, _ jst: Any?
 private func xaAcrA64LblsHasPfxP(_ lbls: Any?, _ pfx: Any?) -> Any? {
     if lbls == nil {
         return nil
-    } else if xaAcrA64StartsWithP(lbls.0, pfx) != nil {
+    } else if (xaAcrA64StartsWithP(lbls.0, pfx)) != nil {
         return true
     } else {
         return xaAcrA64LblsHasPfxP(lbls.1, pfx)
@@ -538,9 +538,9 @@ private func xaAcrA64ScanLocalJtbl(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ acc:
         return reverse(acc)
     } else {
         let lbls = nth(6, rawVec[i])
-        if xaAcrA64LblsHasPfxP(lbls, "xjta_") != nil {
+        if (xaAcrA64LblsHasPfxP(lbls, "xjta_")) != nil {
             return xaAcrA64ScanLocalJtbl(rawVec, i + 1, nb, (i, acc))
-        } else if xaAcrA64LblsHasPfxP(lbls, "xjtd_") != nil {
+        } else if (xaAcrA64LblsHasPfxP(lbls, "xjtd_")) != nil {
             return reverse((i, acc))
         } else {
             return reverse(acc)
@@ -554,7 +554,7 @@ private func xaAcrA64AllJtblTargets(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ acc
         return reverse(acc)
     } else {
         let lbls = nth(6, rawVec[i])
-        if (xaAcrA64LblsHasPfxP(lbls, "xjta_") != nil || xaAcrA64LblsHasPfxP(lbls, "xjtd_") != nil) {
+        if ((xaAcrA64LblsHasPfxP(lbls, "xjta_")) != nil || (xaAcrA64LblsHasPfxP(lbls, "xjtd_")) != nil) {
             return xaAcrA64AllJtblTargets(rawVec, i + 1, nb, (i, acc))
         } else {
             return xaAcrA64AllJtblTargets(rawVec, i + 1, nb, acc)
@@ -564,7 +564,7 @@ private func xaAcrA64AllJtblTargets(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ acc
 
 /// Append block ID dst to succs if not already present.
 private func xaAcrA64AddSucc(_ dst: Any?, _ succs: Any?) -> Any? {
-    if xaAirVInListP(dst, succs) != nil {
+    if (xaAirVInListP(dst, succs)) != nil {
         return succs
     } else {
         return (dst, succs)
@@ -580,7 +580,7 @@ private func xaAcrA64ResolveJtblLbls(_ lbls: Any?, _ lblMap: Any?, _ fnName: Any
         let bid = xaSbGetVal(l, lblMap)
         if bid == nil {
             fatalError(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", String(l)))
-        } else if xaSbHasP(bid, seen) != nil {
+        } else if (xaSbHasP(bid, seen)) != nil {
             return xaAcrA64ResolveJtblLbls(lbls.1, lblMap, fnName, seen, acc)
         } else {
             return xaAcrA64ResolveJtblLbls(lbls.1, lblMap, fnName, xaSbPut(bid, true, seen), (bid, acc))
@@ -668,7 +668,7 @@ private func xaAcrA64CfgResolve(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ lblMap:
 /// True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
 /// any other string label is global and can be entered from outside the function.
 private func xaAcrA64LocalLblP(_ lbl: Any?) -> Any? {
-    return (numberp(lbl) || xaAcrA64StartsWithP(lbl, ".L") != nil)
+    return (numberp(lbl) || (xaAcrA64StartsWithP(lbl, ".L")) != nil)
 }
 
 /// True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
@@ -677,9 +677,9 @@ private func xaAcrA64LblsGlobalP(_ lbls: Any?) -> Any? {
     if lbls == nil {
         return nil
     } else if (!(xaAcrA64LocalLblP(lbls.0) != nil) &&
-        !(xaAcrA64StartsWithP(lbls.0, "xjta_") != nil) &&
-        !(xaAcrA64StartsWithP(lbls.0, "xjtd_") != nil) &&
-        !(xaAcrA64StartsWithP(lbls.0, "xjtb_") != nil)) {
+        !((xaAcrA64StartsWithP(lbls.0, "xjta_")) != nil) &&
+        !((xaAcrA64StartsWithP(lbls.0, "xjtd_")) != nil) &&
+        !((xaAcrA64StartsWithP(lbls.0, "xjtb_")) != nil)) {
         return true
     } else {
         return xaAcrA64LblsGlobalP(lbls.1)
@@ -690,7 +690,7 @@ private func xaAcrA64LblsGlobalP(_ lbls: Any?) -> Any? {
 private func xaAcrA64LblsInRefsP(_ lbls: Any?, _ refs: Any?) -> Any? {
     if lbls == nil {
         return nil
-    } else if xaSbHasP(lbls.0, refs) != nil {
+    } else if (xaSbHasP(lbls.0, refs)) != nil {
         return true
     } else {
         return xaAcrA64LblsInRefsP(lbls.1, refs)
@@ -705,7 +705,7 @@ private func xaAcrA64CollectRoots(_ rawVec: Any?, _ i: Any?, _ nb: Any?, _ refs:
         return reverse(acc)
     } else {
         let lbls = nth(6, rawVec[i])
-        if (i == 0 || xaAcrA64LblsGlobalP(lbls) != nil || xaAcrA64LblsInRefsP(lbls, refs) != nil) {
+        if (i == 0 || xaAcrA64LblsGlobalP(lbls) != nil || (xaAcrA64LblsInRefsP(lbls, refs)) != nil) {
             return xaAcrA64CollectRoots(rawVec, i + 1, nb, refs, (i, acc))
         } else {
             return xaAcrA64CollectRoots(rawVec, i + 1, nb, refs, acc)
@@ -720,7 +720,7 @@ private func xaAcrA64CheckEntryTail(_ stk: Any?, _ seen: Any?, _ succsV: Any?, _
     } else {
         let u = stk.0
         let rest = stk.1
-        if xaSbHasP(u, seen) != nil {
+        if (xaSbHasP(u, seen)) != nil {
             return xaAcrA64CheckEntryTail(rest, seen, succsV, extV, fnName)
         } else {
             let ext = extV[u]
@@ -876,7 +876,7 @@ private func xaAcrA64ExtractJtbls(_ cur: Any?, _ stopTail: Any?, _ tgts: Any?, _
         let op = (pairp(it) ? it.0 : -1)
         if op == 47 {
             return xaAcrA64ExtractJtbls(cur.1, stopTail, (nth(1, it), tgts), acc)
-        } else if (op == 0 && stringp(nth(1, it)) && xaAcrA64StartsWithP(nth(1, it), "xjtbl_") != nil) {
+        } else if (op == 0 && stringp(nth(1, it)) && (xaAcrA64StartsWithP(nth(1, it), "xjtbl_")) != nil) {
             return xaAcrA64ExtractJtbls(cur.1, stopTail, nil, xaSbPut(nth(1, it), tgts, acc))
         } else {
             return xaAcrA64ExtractJtbls(cur.1, stopTail, nil, acc)
@@ -1225,7 +1225,7 @@ private func xaAcrA64StExpectCfgErr(_ label: Any?, _ fnName: Any?, _ ir: Any?) -
 private func xaAcrA64StExpectCfgErrJt(_ label: Any?, _ fnName: Any?, _ ir: Any?, _ jm: Any?, _ needle: Any?) -> Any? {
     let r = xaTry({ xaAcrVerifyPostRaCfgA64Opts(fnName, ir, jm) })
     if (r[0] == "err" &&
-        xaAcrA64StartsWithP(r[1], "acr-cfg-a64:") != nil &&
+        (xaAcrA64StartsWithP(r[1], "acr-cfg-a64:")) != nil &&
         stringFind(r[1], needle, 0) >= 0) {
         return true
     } else {
@@ -1584,7 +1584,7 @@ private func xaAcrA64IrBadAndroidP(_ ir: Any?, _ nums: Any?, _ prev: Any?) -> An
 private func xaAcrA64StAndroid() -> Any? {
     let andTd = xaTgtLookup("aarch64-linux-android")
     let andAsmIr = xaAcrA64FullAsmIrFor(andTd)
-    let _andIr = (xaAcrA64IrBadAndroidP(andAsmIr, [220, 435, 425, 426, 427, 441], nil) != nil ? fatalError("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc") : true)
+    let _andIr = ((xaAcrA64IrBadAndroidP(andAsmIr, [220, 435, 425, 426, 427, 441], nil)) != nil ? fatalError("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc") : true)
     let andMan = xaAcrA64ManifestFor(andAsmIr, andTd)
     let andVr = xaAcrValidateManifest(andMan)
     let _andOk = ({
@@ -1790,7 +1790,7 @@ private func xaAcrA64StFrameGuard() -> Any? {
         fatalError("acr-a64-selftest: frame bytes " + String(fb) + " != " + String(expectedFb))
     } else if !(mf == expectedFb) {
         fatalError("acr-a64-selftest: max frame " + String(mf) + " != " + String(expectedFb))
-    } else if !(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321) != nil) {
+    } else if !((xaAcrCQuadAfterP(pd, "acr_max_frame", 54321)) != nil) {
         fatalError("acr-a64-selftest: acr_max_frame was not patched")
     } else if (vecp(miss) && miss[0] == "ok") {
         fatalError("acr-a64-selftest: missing acr_max_frame label accepted")

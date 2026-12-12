@@ -1262,7 +1262,7 @@ object AcrObserver {
                 )
                 return st
             }
-            !(allowedOriginP(origin, st.httpPort) != null) -> {
+            !((allowedOriginP(origin, st.httpPort)) != null) -> {
                 trySendReply(
                     replyTo,
                     ObsReply.Obskillreply(ref, 403L, "{\"ok\":false,\"error\":\"forbidden_origin\"}")
@@ -2054,7 +2054,7 @@ object AcrObserver {
             !(originLoopbackSyntaxP(origin) != null) -> {
                 return httpJsonResp(403L, "{\"ok\":false,\"error\":\"forbidden_origin\"}")
             }
-            !(constTimeEqP(reqTok, killToken) != null) -> {
+            !((constTimeEqP(reqTok, killToken)) != null) -> {
                 return httpJsonResp(403L, "{\"ok\":false,\"error\":\"invalid_token\"}")
             }
             else -> {
@@ -2072,7 +2072,7 @@ object AcrObserver {
     // A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
     // !caps: (!io !actors !try)
     private fun obsHttpDispatch(engine: Any? /* pid<ObsCmd> */, opts: ObsOpts, killToken: String, htmlBody: String, req: Http.Httpreq): Http.Httpresp {
-        if (!(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host")) != null)) {
+        if (!((hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host"))) != null)) {
             return httpJsonResp(403L, "{\"ok\":false,\"error\":\"forbidden_host\"}")
         } else {
             val __xar_t18_tmp738 = req
@@ -2138,7 +2138,7 @@ object AcrObserver {
         when (__msg) {
             is WsSubCmd.Wspushjson -> {
                 val payload = __msg.payload
-                if (Ws.acrWsSendText(conn, payload) != null) {
+                if ((Ws.acrWsSendText(conn, payload)) != null) {
                     trySendEngine(engine, ObsCmd.Obswsack(self()))
                     return wsPusherLoop(conn, engine)
                 } else {
@@ -2272,8 +2272,8 @@ object AcrObserver {
                 return "unavailable"
             }
             (!(path == "/ws") ||
-                !(hostHeaderOkP(hdrs.containsKey("host"), hdrs.getOrDefault("host", "")) != null) ||
-                !(allowedOriginP(origin, httpPort) != null)) -> {
+                !((hostHeaderOkP(hdrs.containsKey("host"), hdrs.getOrDefault("host", ""))) != null) ||
+                !((allowedOriginP(origin, httpPort)) != null)) -> {
                 Ws.acrWsClose(conn, 1008L, "forbidden host, origin or path")
                 return "forbidden"
             }
@@ -2289,7 +2289,7 @@ object AcrObserver {
                         null
                     } else {
                         val snap = (__xar_t18_tmp738!!)
-                        if (Ws.acrWsSendText(conn, snap) != null) {
+                        if ((Ws.acrWsSendText(conn, snap)) != null) {
                             wsRecvLoop(conn, engine, pusher)
                         }
                     }

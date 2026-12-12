@@ -452,7 +452,7 @@ func xaeModScopeBinds(_ ks: XaeStrList, _ own: XaeStrSet, _ uses: XaeStrSet, _ p
             uses,
             pfx,
             mname,
-            (((own.index(forKey: ks.0) != nil) || !(uses.index(forKey: ks.0) != nil)) ? acc : acc.merging([ks.0: (pfx == nil ? "the definition of " + ks.0 : "imported " + pfx + "/" + ks.0) + " in module " + mname]) { _, new in new })
+            (((own.index(forKey: ks.0) != nil) || !(uses.index(forKey: ks.0) != nil)) ? acc : acc.merging([ks.0: ((pfx == nil ? "the definition of " + ks.0 : "imported " + pfx + "/" + ks.0)) + " in module " + mname]) { _, new in new })
         )
     }
 }

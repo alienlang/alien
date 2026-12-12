@@ -875,7 +875,7 @@ private func xafScanUqAndSkip(_ src: String, _ i: Int64, _ n: Int64, _ depth: In
                 if hasUq {
                     return true
                 } else if (c == 33 && (end - p) > 1) {
-                    return !(xafCapSymP(stringDowncase(sub(src, p, end))) != nil)
+                    return !((xafCapSymP(stringDowncase(sub(src, p, end)))) != nil)
                 } else if (atHead && (end - p) == 6 && (c == 105 || c == 73)) {
                     return stringDowncase(sub(src, p, end)) == "import"
                 } else {
@@ -932,7 +932,7 @@ private func xafStreamConfirmUq(_ src: String, _ p: Int64, _ n: Int64) -> String
     let (st, it, _end, _ls) = xafParseOneLoop(src, p, n, 0, nil, nil, nil)
     if !(st == "ok") {
         return "err"
-    } else if xafItemsHaveUqOrImpLoop([it], nil) != nil {
+    } else if (xafItemsHaveUqOrImpLoop([it], nil)) != nil {
         return "yes"
     } else {
         return "no"
@@ -1083,7 +1083,8 @@ private func xafStreamPrescan(_ src: String, _ i: Int64, _ n: Int64, _ decls: [[
             }
         } else {
             let end = bytesScanAtom(src, p)
-            let nuq = (hasUq || (c == 33 && (end - p) > 1 && !(xafCapSymP(stringDowncase(sub(src, p, end))) != nil)))
+            let nuq = (hasUq ||
+                (c == 33 && (end - p) > 1 && !((xafCapSymP(stringDowncase(sub(src, p, end)))) != nil)))
             return xafStreamPrescan(src, end, n, decls, ldefs, nuq)
         }
     }
@@ -1136,7 +1137,7 @@ private func xafFormatParsed(_ src: String, _ flags: [Any], _ items: Any?, _ tra
     let initB0 = [:].merging(["__xaf_src__": src]) { _, new in new }
     let initB = (hasUq != nil ? initB0.merging(["__xaf_uq_file__": true]) { _, new in new } : initB0)
     let (b0, mmods, mexports) = xafCollectMacrosWithMods(items, initB)
-    if vecGetOr(flags, 4, nil) != nil {
+    if (vecGetOr(flags, 4, nil)) != nil {
         let fctx0 = xafBuildFoldCtxInit(items, nil, nil)
         let aconf = xafCollectAliasConflicts(items, mmods, [:])
         let tim = xafCollectTraitImplDefs(items, [:])
@@ -1171,7 +1172,7 @@ func xafFormatChecked(_ src: String, _ flags: [Any]) -> Any? {
 /// Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
 /// by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
 private func xafStabilizeOut(_ orig: String, _ cur: String, _ flags: [Any], _ rem: Int64) -> Any? {
-    if (rem <= 0 || vecGetOr(flags, 5, nil) != nil) {
+    if (rem <= 0 || (vecGetOr(flags, 5, nil)) != nil) {
         return (true, !(orig == cur), cur)
     } else {
         let res = ({
@@ -1550,7 +1551,7 @@ private func xafFormatSourceSmall(_ src: String, _ flags: [Any]) -> Any? {
 /// falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
 func xafFormatSource(_ src: String, _ flags: [Any]) -> Any? {
     let n = Int64(src.count)
-    if (vecGetOr(flags, 4, nil) != nil || n <= 4096) {
+    if ((vecGetOr(flags, 4, nil)) != nil || n <= 4096) {
         return xafFormatSourceSmall(src, flags)
     } else {
         let sbEnd = xafShebangEnd(src)
@@ -1561,7 +1562,7 @@ func xafFormatSource(_ src: String, _ flags: [Any]) -> Any? {
         } else if pst == "err" {
             return xafFormatSourceSlow(src, flags)
         } else {
-            let hasUq = (hasUq0 != nil || xafItemsHaveUqOrImpLoop(decls, nil) != nil)
+            let hasUq = (hasUq0 != nil || (xafItemsHaveUqOrImpLoop(decls, nil)) != nil)
             let initB00 = [:].merging(["__xaf_src__": src]) { _, new in new }
             let initB0 = (hasUq != nil ? initB00.merging(["__xaf_uq_file__": true]) { _, new in new } : initB00)
             let initB = (Int64(ldefs.count) > 0 ? initB0.merging(["__xaf_ldef_set__": ldefs]) { _, new in new } : initB0)
@@ -1579,7 +1580,7 @@ func xafFormatSource(_ src: String, _ flags: [Any]) -> Any? {
 /// Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 private func xafFormatFlatten(_ src: String, _ flags: [Any]) -> Any? {
     let n = Int64(src.count)
-    if (vecGetOr(flags, 4, nil) != nil || n <= 4096) {
+    if ((vecGetOr(flags, 4, nil)) != nil || n <= 4096) {
         return xafFormatFull(src, flags)
     } else {
         let sbEnd = xafShebangEnd(src)
@@ -1590,7 +1591,7 @@ private func xafFormatFlatten(_ src: String, _ flags: [Any]) -> Any? {
         } else if pst == "fallback" {
             return xafFormatFull(src, flags)
         } else {
-            let hasUq = (hasUq0 != nil || xafItemsHaveUqOrImpLoop(decls, nil) != nil)
+            let hasUq = (hasUq0 != nil || (xafItemsHaveUqOrImpLoop(decls, nil)) != nil)
             let initB00 = [:].merging(["__xaf_src__": src]) { _, new in new }
             let initB0 = (hasUq != nil ? initB00.merging(["__xaf_uq_file__": true]) { _, new in new } : initB00)
             let initB = (Int64(ldefs.count) > 0 ? initB0.merging(["__xaf_ldef_set__": ldefs]) { _, new in new } : initB0)

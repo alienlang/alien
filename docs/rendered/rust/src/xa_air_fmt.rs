@@ -1491,7 +1491,7 @@ pub fn xa_air_parse_switch_term(raw_args: Val) -> Val {
 
 /// Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
 pub fn xa_air_finish_term(op: Val, args: Val, ci: Val) -> Val {
-    if (!(nth(0, ci)).is_none()) {
+    if (!((nth(0, ci)).is_none())) {
         xa_air_err("air-parse: terminators cannot have (facts ...) clause")
     } else {
         xa_air_ok(xa_air_mk_term(op, args, nth(1, ci), nth(2, ci)))

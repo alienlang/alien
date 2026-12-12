@@ -436,7 +436,7 @@ enum AcrTlsPsk {
                 tkt.cipher == cipher &&
                 tkt.alpn == alpn &&
                 (!requireClient || !(tkt.peerCert == ""))) {
-                if bytesCtEq(binder, tlsPskComputeBinder(tkt.psk, truncTh)) != nil {
+                if (bytesCtEq(binder, tlsPskComputeBinder(tkt.psk, truncTh))) != nil {
                     return (idx, tkt)
                 } else {
                     return (-1, tkt)

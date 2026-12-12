@@ -3011,6 +3011,7 @@ function xavInstNeedsPtr60P(ins: readonly unknown[], op: bigint): boolean {
     case 127n:
     case 134n:
     case 171n:
+    case 259n:
     {
       return true;
     }

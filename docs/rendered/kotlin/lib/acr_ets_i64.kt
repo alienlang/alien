@@ -162,7 +162,7 @@ object AcrEtsI64 {
                 ks,
                 i + 1L,
                 n,
-                if (Core.i64tHas(tab, ks[i.toInt()]) != null) acc + 1L else acc
+                if ((Core.i64tHas(tab, ks[i.toInt()])) != null) acc + 1L else acc
             )
         }
     }
@@ -174,7 +174,7 @@ object AcrEtsI64 {
             return dst
         } else {
             val k = ks[i.toInt()]
-            if (Core.i64tHas(tab, k) != null) {
+            if ((Core.i64tHas(tab, k)) != null) {
                 return i64FillFkeys(tab, ks, i + 1L, n, i64VecSet(dst, j, k), j + 1L)
             } else {
                 return i64FillFkeys(tab, ks, i + 1L, n, dst, j)
@@ -355,7 +355,7 @@ object AcrEtsI64 {
                 if (i64ExpiredP(dl)) {
                     null
                 } else {
-                    send(from, EtsI64Reply.Etsi64replyint(ref, if (Core.i64tHas(tab, key) != null) -1L else -2L))
+                    send(from, EtsI64Reply.Etsi64replyint(ref, if ((Core.i64tHas(tab, key)) != null) -1L else -2L))
                 }
                 return i64ShardLoopFast(tab)
             }

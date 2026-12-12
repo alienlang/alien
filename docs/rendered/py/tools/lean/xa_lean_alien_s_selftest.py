@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 22 fns, 0 structs | 5 effectful]
-# effects: sys-exec=2
+# effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -474,13 +474,64 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
     ex_bad = (xal_as_exec_self(append(base, ["--check"])) if al_truthy(gen_ok) else [0, "", ""])
     ex_m = xal_as_exec_self(["--alien-s", "--file", src_path, "--module", "Foo.end"])
     ex_p = xal_as_exec_self(["--alien-s", "--file", src_path, "--import-prelude", "--prelude-module", "Foo.Bar"])
+    pure_p = (as_dir + "/pure_mod.aln")
+    _wp = write_file(pure_p, "(def f ((x i64)) -> i64 (+ x 1))\n")
+    ex_pm = xal_as_exec_self(["--file", pure_p, "--module", "Bad\naxiom evil : False"])
+    badlet_p = (as_dir + "/bad_let.aln")
+    _wb = write_file(badlet_p, "(def f () (let (x) x))\n")
+    ex_bl = xal_as_exec_self(["--file", badlet_p])
+    bl_ok = (
+        al_bool((not al_num_eq(nth(0, ex_bl), 0))) and
+        al_bool((not al_truthy(xal_str_contains_p(nth(2, ex_bl), "Backtrace"))))
+    )
+    sym_tgt = (as_dir + "/sym_tgt.txt")
+    sym_out = (as_dir + "/sym.out")
+    _wtgt = write_file(sym_tgt, "KEEP")
+    _wln = sys_exec(["/bin/ln", "-s", sym_tgt, sym_out], "")
+    ex_sym = xal_as_exec_self(["--file", pure_p, "--out", sym_out])
+    sym_ok = (al_bool((not al_num_eq(nth(0, ex_sym), 0))) and al_equal(read_file(sym_tgt), "KEEP"))
+    ex_ali = xal_as_exec_self(["--file", pure_p, "--out", pure_p])
+    ali_ok = (
+        xal_str_contains_p(read_file(pure_p), "(def f")
+        if (not al_num_eq(nth(0, ex_ali), 0))
+        else None
+    )
+    ex_dir = xal_as_exec_self(["--file", pure_p, "--out", as_dir])
+    dir_ok = (
+        al_bool((not al_num_eq(nth(0, ex_dir), 0))) and
+        al_bool((not al_truthy(xal_str_contains_p(nth(2, ex_dir), "Backtrace"))))
+    )
+    ex_dd = xal_as_exec_self(["--file", pure_p, "--", "--bogus"])
+    dd_ok = al_bool((not al_num_eq(nth(0, ex_dd), 0)))
     ok = (
         (
-            al_bool(al_num_eq(nth(0, ex_ok), 0)) and
             (
-                al_bool((not al_num_eq(nth(0, ex_bad), 0))) and
-                (al_bool((not al_num_eq(nth(0, ex_m), 0))) and al_bool((not al_num_eq(nth(0, ex_p), 0))))
+                (
+                    (
+                        (
+                            (
+                                (
+                                    ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(ali_ok) else None)
+                                    if al_truthy(sym_ok)
+                                    else None
+                                )
+                                if al_truthy(bl_ok)
+                                else None
+                            )
+                            if (not al_num_eq(nth(0, ex_pm), 0))
+                            else None
+                        )
+                        if (not al_num_eq(nth(0, ex_p), 0))
+                        else None
+                    )
+                    if (not al_num_eq(nth(0, ex_m), 0))
+                    else None
+                )
+                if (not al_num_eq(nth(0, ex_bad), 0))
+                else None
             )
+            if al_num_eq(nth(0, ex_ok), 0)
+            else None
         )
         if al_truthy(gen_ok)
         else None

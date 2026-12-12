@@ -832,7 +832,7 @@ enum AcrNet {
                 return dnsResolvLoop(txt, nextPos, n, acc)
             } else {
                 let k1 = dnsScanTok(txt, k0, lim)
-                if ((k1 - k0) == 10 && stringEqAt(txt, k0, "nameserver") != nil) {
+                if ((k1 - k0) == 10 && (stringEqAt(txt, k0, "nameserver")) != nil) {
                     let v0 = dnsSkipWs(txt, k1, lim)
                     if v0 >= lim {
                         return dnsResolvLoop(txt, nextPos, n, acc)

@@ -59,10 +59,10 @@ fun xaVlinInsert(v: Any?, vk: Any?, c: Any?, ts: Any?, acc: Any?): Any? {
             val e = ts.first
             val ek = xaVlinKey(e.first)
             when {
-                xaRecStrLt(vk, ek) != null -> {
+                (xaRecStrLt(vk, ek)) != null -> {
                     return Pair(true, xaAppendFast(reverse(Pair(Pair(v, c), acc)), ts))
                 }
-                xaRecStrLt(ek, vk) != null -> {
+                (xaRecStrLt(ek, vk)) != null -> {
                     return xaVlinInsert(v, vk, c, ts.second, Pair(e, acc))
                 }
                 else -> {
@@ -91,7 +91,7 @@ fun xaVlinInsertAll(xs: Any?, ts: Any?): Any? {
     } else {
         val v = xs.first.first
         val c = xs.first.second
-        val r = if (xaVlinInBoundP(c, 1073741824L) != null) xaVlinInsert(v, xaVlinKey(v), c, ts, null) else null
+        val r = if ((xaVlinInBoundP(c, 1073741824L)) != null) xaVlinInsert(v, xaVlinKey(v), c, ts, null) else null
         if (r == null) {
             return null
         } else {
@@ -106,7 +106,7 @@ fun xaVlinCoeffsInBoundP(ts: Any?, lim: Any?): Any? {
         ts == null -> {
             return true
         }
-        xaVlinInBoundP(ts.first.second, lim) != null -> {
+        (xaVlinInBoundP(ts.first.second, lim)) != null -> {
             return xaVlinCoeffsInBoundP(ts.second, lim)
         }
         else -> {
@@ -132,9 +132,9 @@ fun xaVlinCollapse(c: Any?, ts: Any?): Any? {
 
 // Canonicalizes a sum, widening rather than returning an over-budget inferred slot.
 fun xaVlinPack(c: Any?, terms: Any?): Any? {
-    if (xaVlinInBoundP(c, 1048576L) != null && xaListLen(terms) <= 16L) {
+    if ((xaVlinInBoundP(c, 1048576L)) != null && xaListLen(terms) <= 16L) {
         val r = xaVlinInsertAll(terms, null)
-        if (r != null && xaVlinCoeffsInBoundP(r.second, 1048576L) != null) {
+        if (r != null && (xaVlinCoeffsInBoundP(r.second, 1048576L)) != null) {
             return xaVlinCollapse(c, r.second)
         } else {
             return null
@@ -152,7 +152,7 @@ fun xaVlinScaleTerms(ts: Any?, k: Any?, acc: Any?): Any? {
         }
         else -> {
             val n = k * ts.first.second
-            if (xaVlinInBoundP(n, 1073741824L) != null) {
+            if ((xaVlinInBoundP(n, 1073741824L)) != null) {
                 return xaVlinScaleTerms(ts.second, k, if (n == 0L) acc else Pair(Pair(ts.first.first, n), acc))
             } else {
                 return null
@@ -166,7 +166,7 @@ fun xaVlinWorkAdd(a: Any?, b: Any?): Any? {
     if (a != null && b != null) {
         val c = a.first + b.first
         val r = xaVlinInsertAll(nth(1L, b), nth(1L, a))
-        if (r != null && xaVlinInBoundP(c, 1073741824L) != null && xaListLen(r.second) <= 16L) {
+        if (r != null && (xaVlinInBoundP(c, 1073741824L)) != null && xaListLen(r.second) <= 16L) {
             return listOf(c, r.second)
         } else {
             return null
@@ -178,10 +178,10 @@ fun xaVlinWorkAdd(a: Any?, b: Any?): Any? {
 
 // Scales a work form within the intermediate limit, not the final declaration limit.
 fun xaVlinWorkScale(a: Any?, k: Any?): Any? {
-    if (a != null && xaVlinInBoundP(k, 1073741824L) != null) {
+    if (a != null && (xaVlinInBoundP(k, 1073741824L)) != null) {
         val c = a.first * k
         val r = xaVlinScaleTerms(nth(1L, a), k, null)
-        if (r != null && xaVlinInBoundP(c, 1073741824L) != null) {
+        if (r != null && (xaVlinInBoundP(c, 1073741824L)) != null) {
             return listOf(c, r.second)
         } else {
             return null
@@ -194,8 +194,8 @@ fun xaVlinWorkScale(a: Any?, k: Any?): Any? {
 // Reifies a work result only when it is small enough to remain a static slot.
 fun xaVlinWorkSlot(w: Any?): Any? {
     if (w != null &&
-        xaVlinInBoundP(w.first, 1048576L) != null &&
-        xaVlinCoeffsInBoundP(nth(1L, w), 1048576L) != null) {
+        (xaVlinInBoundP(w.first, 1048576L)) != null &&
+        (xaVlinCoeffsInBoundP(nth(1L, w), 1048576L)) != null) {
         return xaVlinCollapse(w.first, nth(1L, w))
     } else {
         return null
@@ -274,7 +274,7 @@ fun xaVlinPushNodes(xs: Any?, depth: Any?, acc: Any?): Any? {
 fun xaVlinParseWork(x: Any?, expr: Any?, signed: Any?): Any? {
     val nm = xaVecnLenSymName(x)
     when {
-        xaVlinInBoundP(x, 1048576L) != null -> {
+        (xaVlinInBoundP(x, 1048576L)) != null -> {
             return listOf(x, null)
         }
         xaVecnIntLitP(x) != null -> {
@@ -334,13 +334,13 @@ fun xaVlinParseOp(x: Any?, expr: Any?, signed: Any?): Any? {
                 !(n == 2L) -> {
                     return xaVlinBudgetError(expr)
                 }
-                xaVlinInBoundP(xs.first, 1048576L) != null -> {
+                (xaVlinInBoundP(xs.first, 1048576L)) != null -> {
                     return xaVlinWorkScale(xaVlinParseWork(nth(1L, xs), expr, signed), xs.first)
                 }
-                xaVlinInBoundP(nth(1L, xs), 1048576L) != null -> {
+                (xaVlinInBoundP(nth(1L, xs), 1048576L)) != null -> {
                     return xaVlinWorkScale(xaVlinParseWork(xs.first, expr, signed), nth(1L, xs))
                 }
-                (xaVecnIntLitP(xs.first) != null || xaVecnIntLitP(nth(1L, xs)) != null) -> {
+                (xaVecnIntLitP(xs.first) != null || (xaVecnIntLitP(nth(1L, xs))) != null) -> {
                     return xaVlinBudgetError(expr)
                 }
                 else -> {
@@ -470,7 +470,7 @@ fun xaVlinDescSuffix(x: Any?): Any? {
 
 // Detects the compound encoding without confusing it with a bar-quoted length name.
 fun xaVlinDescSuffixP(s: Any?): Any? {
-    return (stringp(s) && s.size >= 3L && stringEqAt(s, 0L, "#L:") != null)
+    return (stringp(s) && s.size >= 3L && (stringEqAt(s, 0L, "#L:")) != null)
 }
 
 // Reads only a compound descriptor's suffix, never source text supplied by a user.
@@ -484,7 +484,7 @@ fun xaVlinDescParse(s: Any?): Any? {
 
 // Recognizes a sum whose constant and every coefficient are non-negative.
 fun xaVlinWorkNonnegP(w: Any?): Any? {
-    return (w != null && w.first >= 0L && xaVlinTermsNonnegP(nth(1L, w)) != null)
+    return (w != null && w.first >= 0L && (xaVlinTermsNonnegP(nth(1L, w))) != null)
 }
 
 // Tests positivity over length variables, all of which denote non-negative integers.
@@ -513,7 +513,7 @@ fun xaVlinNonnegFacts(w: Any?, fs: Any?): Any? {
         fs == null -> {
             return null
         }
-        xaVlinWorkNonnegP(xaVlinWorkAdd(w, xaVlinWorkScale(xaVlinParts(fs.first), -1L))) != null -> {
+        (xaVlinWorkNonnegP(xaVlinWorkAdd(w, xaVlinWorkScale(xaVlinParts(fs.first), -1L)))) != null -> {
             return true
         }
         else -> {
@@ -525,7 +525,7 @@ fun xaVlinNonnegFacts(w: Any?, fs: Any?): Any? {
 // Entails non-negativity from the orthant or one already established signature fact.
 fun xaVlinNonnegP(x: Any?, facts: Any?): Any? {
     val w = xaVlinParts(x)
-    return (xaVlinWorkNonnegP(w) != null || xaVlinNonnegFacts(w, facts) != null)
+    return (xaVlinWorkNonnegP(w) != null || (xaVlinNonnegFacts(w, facts)) != null)
 }
 
 // Rejects a compound length anywhere inside a record field before record metadata is normalized.
@@ -556,7 +556,7 @@ fun xaVlinCheckNames(ns: Any?, typ: Any?, stbl: Any?, isstypes: Any?, tpset: Any
         ns == null -> {
             return true
         }
-        xaVecnLenDeclaredP(ns.first, stbl, isstypes, tpset, allow_alltp) != null -> {
+        (xaVecnLenDeclaredP(ns.first, stbl, isstypes, tpset, allow_alltp)) != null -> {
             return xaVlinCheckNames(ns.second, typ, stbl, isstypes, tpset, allow_alltp)
         }
         else -> {
@@ -599,7 +599,7 @@ fun xaVlinRawName(nm: Any?, rawt: Any?, tmap: Any?, st0: Any?): Any? {
         hit != null -> {
             return hit.second
         }
-        xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)) != null -> {
+        (xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0))) != null -> {
             return listOf("tp", nm)
         }
         else -> {
@@ -702,7 +702,7 @@ fun xaVlinChkAnchorNames(terms: Any?, tbl: Any?, raw: Any?): Any? {
         return true
     } else {
         val v = terms.first.first
-        if (xaAvlGet(v, tbl) != null) {
+        if ((xaAvlGet(v, tbl)) != null) {
             return xaVlinChkAnchorNames(terms.second, tbl, raw)
         } else {
             error("Type error: length parameter " + v + " in " + xaStdFormatSexp(raw) + " has no guaranteed-present anchor; give some non-nullable parameter the length " + v)
@@ -761,7 +761,7 @@ fun xaVlinAtomicAnchors(occs: Any?, p: Any?, tbl: Any?): Any? {
             run {
                 if (stringp(v) &&
                     (nth(2L, o)) == null &&
-                    xaVlinDirectP(e, p) != null &&
+                    (xaVlinDirectP(e, p)) != null &&
                     (xaAvlGet(v, tbl)) == null) {
                     xaAvlPut(v, listOf(listOf("__xa_b_len", e), null, null), tbl)
                 } else {
@@ -779,8 +779,8 @@ fun xaVlinMentionedP(v: Any?, occs: Any?): Any? {
     } else {
         val x = nth(1L, occs.first)
         return (v == x ||
-            (xaVlinP(x) != null && assoc(v, nth(2L, x)) != null) ||
-            xaVlinMentionedP(v, occs.second) != null)
+            (xaVlinP(x) != null && (assoc(v, nth(2L, x))) != null) ||
+            (xaVlinMentionedP(v, occs.second)) != null)
     }
 }
 
@@ -828,7 +828,7 @@ fun xaVlinAnchorSelves(os: Any?, before: Any?, tbl: Any?): Any? {
         return tbl
     } else {
         val o = os.first
-        val tbl1 = if (xaVlinP(nth(1L, o)) != null) xaVlinSelfAnchor(o, xaAppendFast(before, os.second), tbl) else tbl
+        val tbl1 = if ((xaVlinP(nth(1L, o))) != null) xaVlinSelfAnchor(o, xaAppendFast(before, os.second), tbl) else tbl
         return xaVlinAnchorSelves(os.second, Pair(o, before), tbl1)
     }
 }
@@ -893,7 +893,7 @@ fun xaVlinParamRelation(o: Any?, tbl: Any?): Any? {
     val x = nth(1L, o)
     val e = xaVlinGuardExpr(x, tbl)
     val eqg = listOf("__xa_b_=", listOf("__xa_b_len", p), e)
-    val g = if (nth(2L, o) != null) listOf("or", listOf("__xa_b_null", p), eqg) else eqg
+    val g = if ((nth(2L, o)) != null) listOf("or", listOf("__xa_b_null", p), eqg) else eqg
     if (xaVlinNonnegSynP(x) != null) {
         return g
     } else {
@@ -1318,7 +1318,7 @@ fun xaVlinSvKm(st: Any?): Any? {
 // True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely.
 fun xaVlinSvNotcP(st: Any?): Any? {
     val km = xaVlinSvKm(st)
-    return (km != null && xaSbHasP(" ?notc", km) != null)
+    return (km != null && (xaSbHasP(" ?notc", km)) != null)
 }
 
 // Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair.
@@ -1511,7 +1511,7 @@ fun xaVlinSvPredHeadSubtag(hd: Any?, env: Any?, fnSigs: Any?): Any? {
             raw == "__xa_plain_vec_p" -> {
                 return 104L
             }
-            (!(isAlias != null) && !(xaAirLKwFreeP(raw, env, fnSigs) != null)) -> {
+            (!(isAlias != null) && !((xaAirLKwFreeP(raw, env, fnSigs)) != null)) -> {
                 return null
             }
             bn == "f64-vecp" -> {
@@ -1543,14 +1543,14 @@ fun xaVlinSvLenCallP(e: Any?, p: Any?, sub: Any?, env: Any?, fnSigs: Any?): Any?
         xaListLen(e) == 2L &&
         symbolp(e.first) &&
         nth(1L, e) == p &&
-        run {
+        (run {
             val raw = symbolToString(e.first)
             val isAlias = xaBiAliasP(raw)
             val bn = if (isAlias != null) xaBiName(raw) else raw
             val ks = xaVlinSvSubtagKind(sub)
-            ((isAlias != null || xaAirLKwFreeP(raw, env, fnSigs) != null) &&
+            ((isAlias != null || (xaAirLKwFreeP(raw, env, fnSigs)) != null) &&
                 (bn == "len" || (stringp(ks) && bn == ks + "-len")))
-        } != null)
+        }) != null)
 }
 
 // Extracts constant non-negative length `N` from `(fx= (len p) N)` or `(= (len p) N)` (either operand order).
@@ -1563,16 +1563,16 @@ fun xaVlinSvLenEqN(e: Any?, p: Any?, sub: Any?, env: Any?, fnSigs: Any?): Any? {
         val bn = if (isAlias != null) xaBiName(raw) else raw
         val a1 = nth(1L, e)
         val a2 = nth(2L, e)
-        if ((isAlias != null || xaAirLKwFreeP(raw, env, fnSigs) != null) && (bn == "fx=" || bn == "=")) {
+        if ((isAlias != null || (xaAirLKwFreeP(raw, env, fnSigs)) != null) && (bn == "fx=" || bn == "=")) {
             when {
-                (xaVlinSvLenCallP(a1, p, sub, env, fnSigs) != null &&
+                ((xaVlinSvLenCallP(a1, p, sub, env, fnSigs)) != null &&
                     numberp(a2) &&
                     !f64p(a2) &&
                     a2 >= 0L &&
                     a2 <= xaVlinSvMaxLen(sub)) -> {
                     return a2
                 }
-                (xaVlinSvLenCallP(a2, p, sub, env, fnSigs) != null &&
+                ((xaVlinSvLenCallP(a2, p, sub, env, fnSigs)) != null &&
                     numberp(a1) &&
                     !f64p(a1) &&
                     a1 >= 0L &&
@@ -1597,7 +1597,7 @@ fun xaVlinSvIfGuard(tst: Any?, env: Any?, fnSigs: Any?, st: Any?): Any? {
             xaListLen(tst) == 3L &&
             symbolp(tst.first) &&
             symbolToString(tst.first) == "and" &&
-            xaAirLKwFreeP("and", env, fnSigs) != null)) {
+            (xaAirLKwFreeP("and", env, fnSigs)) != null)) {
         return null
     } else {
         val g1 = nth(1L, tst)
@@ -1664,8 +1664,8 @@ fun xaVlinSvNoteRtRes(rtName: Any?, vnames: Any?, resV: Any?, st: Any?): Any? {
         !stringp(resV) ||
         xaVlinSvNotcP(st) != null ||
         vnames == null ||
-        !(stringEqAt(rtName, rlen - 9L, "_vec_make") != null ||
-            stringEqAt(rtName, rlen - 8L, "_vec_set") != null)) {
+        !((stringEqAt(rtName, rlen - 9L, "_vec_make")) != null ||
+            (stringEqAt(rtName, rlen - 8L, "_vec_set")) != null)) {
         return st
     } else {
         val msub = xaVlinSvMakeSubtag(rtName)

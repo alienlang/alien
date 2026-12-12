@@ -4186,7 +4186,7 @@ private func xavAirNegExpectedGroup06() -> XaiStrPairList {
         ("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
         ("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
+        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..260: 182"),
         ("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         ("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         ("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4628,7 +4628,13 @@ private func xavAirNegExpectedGroup18() -> XaiStrPairList {
         ("air-mir-neg-d4a-in8-raw-root", "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-d4a-rdmsr-raw-root", "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-d4a-rdrand-raw-root", "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        ("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+        ("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        ("air-mir-neg-avx2-vinserti128-imm2", "xfn_avx2_1@1: invalid vinserti128 operand in op 257"),
+        ("air-mir-neg-avx2-vextracti128-imm2", "xfn_avx2_2@1: invalid vextracti128 operand in op 258"),
+        ("air-mir-neg-avx2-vpsrlq-imm256", "xfn_avx2_3@1: invalid SSE/SSSE3 xxi imm8 operand in op 253"),
+        ("air-mir-neg-avx2-vmovq-frame-escape", "xfn_avx2_4@4: frame-derived address escapes into an XMM register"),
+        ("air-mir-neg-avx2-vmovq-raw-root", "xfn_avx2_5@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        ("air-mir-neg-avx2-op261-oob", "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..260): (261 0 1)")
     ]
 }
 
@@ -4915,9 +4921,9 @@ private func xavStV2DumpErr(_ rtTbls: [Any]) -> String? {
     let (ok3, m3, _a3, _f3, _i3) = xavVerifyAirFormRt(img, rtTbls)
     if ok1 == nil {
         return "-v2 x86-64 MIR dump was rejected: " + m1
-    } else if (ok2 != nil || !(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element") != nil)) {
+    } else if (ok2 != nil || !((xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element")) != nil)) {
         return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
-    } else if (ok3 != nil || !(xavStrContainsP(m3, "requires linked-image verification") != nil)) {
+    } else if (ok3 != nil || !((xavStrContainsP(m3, "requires linked-image verification")) != nil)) {
         return "dump-only verifier ignored the rt-air-v1 extension"
     } else {
         return nil
@@ -5014,7 +5020,7 @@ private func xavStNativeTypingCase(_ comp: String, _ inst: Any?, _ reason: Strin
     let src = formatSexp([["air-mod", "typing", nil, [fn], nil], nil])
     let ex = sysExec([comp, "--call", "xa-air-verify-mod-opts", "--args", src], "")
     let out = nth(1, ex)
-    return (ex.0 == 0 && stringEqAt(out, 0, "(nil ") != nil && stringFind(out, reason, 0) >= 0)
+    return (ex.0 == 0 && (stringEqAt(out, 0, "(nil ")) != nil && stringFind(out, reason, 0) >= 0)
 }
 
 /// Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
@@ -5305,13 +5311,13 @@ func xavCollectAirPos(_ targets: XaiStrPairList, _ rmap: Any?, _ totAf: Int64, _
         let r1 = rmap["air:" + tag + ":air"]
         let r2 = rmap["air:" + tag + ":m4b"]
         if (r1 == nil || r1[0] == nil) {
-            return (nil, totAf, totMf, totMi, path + " (AIR): " + (r1 == nil ? "missing worker result" : r1[1]))
+            return (nil, totAf, totMf, totMi, path + " (AIR): " + ((r1 == nil ? "missing worker result" : r1[1])))
         } else {
             if verbose != nil {
                 print("  [OK] " + path + " AIR: air_fns=" + String(r1[2]) + " mir_fns=" + String(r1[3]) + " mir_insts=" + String(r1[4]))
             }
             if (r2 == nil || r2[0] == nil) {
-                return (nil, totAf, totMf, totMi, path + " (AIR m4b): " + (r2 == nil ? "missing worker result" : r2[1]))
+                return (nil, totAf, totMf, totMi, path + " (AIR m4b): " + ((r2 == nil ? "missing worker result" : r2[1])))
             } else {
                 if verbose != nil {
                     print("  [OK] " + path + " AIR m4b: air_fns=" + String(r2[2]) + " mir_fns=" + String(r2[3]) + " mir_insts=" + String(r2[4]))
@@ -5361,7 +5367,7 @@ func xavCollectAirO2Loop(_ targets: XaiStrPairList, _ rmap: Any?, _ totAf: Int64
         let ent = targets.0
         let r = rmap["air:" + ent.0 + ":o2"]
         if (r == nil || r[0] == nil) {
-            return (nil, totAf, totMf, totMi, ent.1 + " (AIR -O2): " + (r == nil ? "missing worker result" : r[1]))
+            return (nil, totAf, totMf, totMi, ent.1 + " (AIR -O2): " + ((r == nil ? "missing worker result" : r[1])))
         } else {
             if verbose != nil {
                 print("  [OK] " + ent.1 + " AIR -O2: air_fns=" + String(r[2]) + " mir_fns=" + String(r[3]) + " mir_insts=" + String(r[4]))
@@ -5404,11 +5410,11 @@ func xavCollectAirReg(_ rmap: Any?, _ tag: String, _ af: Int64, _ mf: Int64, _ m
     let r2 = rmap["air:" + tag + ":m4b"]
     let r3 = rmap["air:" + tag + ":o2"]
     if (r1 == nil || r1[0] == nil) {
-        return (nil, af, mf, mi, tag + " (AIR): " + (r1 == nil ? "missing worker result" : r1[1]))
+        return (nil, af, mf, mi, tag + " (AIR): " + ((r1 == nil ? "missing worker result" : r1[1])))
     } else if (r2 == nil || r2[0] == nil) {
-        return (nil, af, mf, mi, tag + " (AIR m4b): " + (r2 == nil ? "missing worker result" : r2[1]))
+        return (nil, af, mf, mi, tag + " (AIR m4b): " + ((r2 == nil ? "missing worker result" : r2[1])))
     } else if (r3 == nil || r3[0] == nil) {
-        return (nil, af, mf, mi, tag + " (AIR -O2): " + (r3 == nil ? "missing worker result" : r3[1]))
+        return (nil, af, mf, mi, tag + " (AIR -O2): " + ((r3 == nil ? "missing worker result" : r3[1])))
     } else {
         if verbose != nil {
             print("  [OK] " + tag + " AIR: air_fns=" + String(r1[2]) + " mir_fns=" + String(r1[3]) + " mir_insts=" + String(r1[4]))
@@ -5426,9 +5432,9 @@ func xavCollectAirReg2mode(_ rmap: Any?, _ tag: String, _ af: Int64, _ mf: Int64
     let r1 = rmap["air:" + tag + ":air"]
     let r2 = rmap["air:" + tag + ":m4b"]
     if (r1 == nil || r1[0] == nil) {
-        return (nil, af, mf, mi, tag + " (AIR): " + (r1 == nil ? "missing worker result" : r1[1]))
+        return (nil, af, mf, mi, tag + " (AIR): " + ((r1 == nil ? "missing worker result" : r1[1])))
     } else if (r2 == nil || r2[0] == nil) {
-        return (nil, af, mf, mi, tag + " (AIR m4b): " + (r2 == nil ? "missing worker result" : r2[1]))
+        return (nil, af, mf, mi, tag + " (AIR m4b): " + ((r2 == nil ? "missing worker result" : r2[1])))
     } else {
         if verbose != nil {
             print("  [OK] " + tag + " AIR: air_fns=" + String(r1[2]) + " mir_fns=" + String(r1[3]) + " mir_insts=" + String(r1[4]))
@@ -5943,7 +5949,7 @@ func xavShUnitErr(_ c: Any?, _ comp: String, _ rtTbls: [Any]) -> String? {
                 if ok1 == nil {
                     return name + ": stub-hoist output fails verification: " + msg1
                 } else if !(hoisted == nth(3, c)) {
-                    return name + ": stub-hoist " + (hoisted != nil ? "rewrote" : "refused") + " the fixture (expected " + (nth(3, c) != nil ? "a hoist" : "no rewrite") + ")"
+                    return name + ": stub-hoist " + ((hoisted != nil ? "rewrote" : "refused")) + " the fixture (expected " + (((nth(3, c)) != nil ? "a hoist" : "no rewrite")) + ")"
                 } else {
                     return nil
                 }
@@ -6113,9 +6119,9 @@ func xavRunSelfTest(_ comp: String, _ td: String, _ verbose: Any?, _ jobs: Int64
                                     return (nil, "AArch64 MIR verification failed: " + String(ra64[4]))
                                 } else if cl[0] == nil {
                                     return (nil, "CT leaf auditor unit failed: " + String(cl[1]))
-                                } else if !((rmap["m4b-o2", default: [nil, "missing worker result"]])[0] != nil) {
+                                } else if !(((rmap["m4b-o2", default: [nil, "missing worker result"]])[0]) != nil) {
                                     return (nil, "Shaken -O2 self-test: " + (rmap["m4b-o2", default: [nil, "missing worker result"]])[1])
-                                } else if !((rmap["native-typing", default: [nil, "missing worker result"]])[0] != nil) {
+                                } else if !(((rmap["native-typing", default: [nil, "missing worker result"]])[0]) != nil) {
                                     return (nil, "Compiler AIR typing self-test: " + (rmap["native-typing", default: [nil, "missing worker result"]])[1])
                                 } else if !(rmap["sip"] != nil) {
                                     return (nil, "ELF/MIR binding self-test: missing worker result")

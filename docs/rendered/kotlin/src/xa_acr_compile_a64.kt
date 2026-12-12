@@ -3,7 +3,7 @@
 
 // Compare AArch64 labels in place, as on x86-64.
 private fun xaAcrA64StartsWithP(s: Any?, pfx: Any?): Any? {
-    return (stringp(s) && stringEqAt(s, 0L, pfx) != null)
+    return (stringp(s) && (stringEqAt(s, 0L, pfx)) != null)
 }
 
 // Verify lowered SSA argument types match the exact expected native ABI parameter types.
@@ -28,7 +28,7 @@ private fun xaAcrA64AsmArgsMatch(args: Any?, types: Any?, table: Any?): Any? {
 private fun xaAcrA64AsmSigOk(args: Any?, rets: Any?, table: Any?, rootsM: Any?): Any? {
     val root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
     return (root == null ||
-        (nth(2L, root) == rets && xaAcrA64AsmArgsMatch(args.second, nth(1L, root), table) != null))
+        (nth(2L, root) == rets && (xaAcrA64AsmArgsMatch(args.second, nth(1L, root), table)) != null))
 }
 
 // Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -39,7 +39,7 @@ private fun xaAcrA64CheckAsmInsts(`is`: Any?, i: Any?, n: Any?, table: Any?, roo
         val ins = xaAirVInstAt(`is`, i)
         val op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != null &&
-            !(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM) != null)) {
+            !((xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM)) != null)) {
             error("acr-compile-a64: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrA64CheckAsmInsts(`is`, i + 1L, n, table, rootsM)
@@ -58,7 +58,7 @@ private fun xaAcrA64CheckAsmBlocks(bs: Any?, i: Any?, n: Any?, table: Any?, rets
         val op = xaAirTermOp(term)
         xaAcrA64CheckAsmInsts(`is`, 0L, xaAirVNinsts(`is`), table, rootsM)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM) != null)) {
+            !((xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM)) != null)) {
             error("acr-compile-a64: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrA64CheckAsmBlocks(bs, i + 1L, n, table, rets, rootsM)
@@ -281,9 +281,9 @@ fun xaAcrA64Manifest(a64AsmIr: Any?): Any? {
 // Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit.
 private fun xaAcrA64KnownTrapP(lbl: Any?): Any? {
     return (stringp(lbl) &&
-        (xaAcrA64StartsWithP(lbl, "rt_err_") != null ||
-            xaAcrA64StartsWithP(lbl, "rt_prim_oob") != null ||
-            xaAcrA64StartsWithP(lbl, "rt_tail_guard") != null ||
+        ((xaAcrA64StartsWithP(lbl, "rt_err_")) != null ||
+            (xaAcrA64StartsWithP(lbl, "rt_prim_oob")) != null ||
+            (xaAcrA64StartsWithP(lbl, "rt_tail_guard")) != null ||
             lbl == "rt_div_zero" ||
             lbl == "rt_fatal_str" ||
             lbl == "rt_gc_oom" ||
@@ -301,7 +301,7 @@ private fun xaAcrA64StepJtbl(op: Any?, ins: Any?, jst: Any?): Any? {
         op == "adr-lbl" -> {
             val rd = nth(1L, ins)
             val lbl = nth(2L, ins)
-            if (stringp(lbl) && xaAcrA64StartsWithP(lbl, "xjtbl_") != null) {
+            if (stringp(lbl) && (xaAcrA64StartsWithP(lbl, "xjtbl_")) != null) {
                 return listOf("base", rd, lbl)
             } else {
                 return null
@@ -357,18 +357,18 @@ private fun xaAcrA64ScanColdStubs(xs: Any?, cm: Any?): Any? {
         if (pairp(ins) && ins.first == "lbl" && pairp(ins.second)) {
             val lbl = nth(1L, ins)
             when {
-                xaSbHasP(lbl, cm) != null -> {
+                (xaSbHasP(lbl, cm)) != null -> {
                     return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, "bad", cm))
                 }
                 (stringp(lbl) &&
-                    xaAcrA64StartsWithP(lbl, ".L") != null &&
+                    (xaAcrA64StartsWithP(lbl, ".L")) != null &&
                     pairp(rest) &&
                     pairp(rest.second) &&
                     rest.first == listOf("bl", "rt_acr_poll_slow") &&
                     pairp(rest.second.first) &&
                     (rest.second.first.first == "b" || rest.second.first.first == "b-far") &&
                     pairp(rest.second.first.second) &&
-                    xaAcrA64LocalLblP(nth(1L, rest.second.first)) != null) -> {
+                    (xaAcrA64LocalLblP(nth(1L, rest.second.first))) != null) -> {
                     return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, Pair("ok", nth(1L, rest.second.first)), cm))
                 }
                 else -> {
@@ -422,7 +422,10 @@ private fun xaAcrA64MatchInlinePoll(ins: Any?, rest: Any?, coldMap: Any?, addrRe
                     val coldLbl = nth(2L, bi)
                     val resLbl = nth(1L, li)
                     val st = xaSbGetVal(coldLbl, coldMap)
-                    if (!(xaSbHasP(coldLbl, addrRefs) != null) && pairp(st) && st.first == "ok" && st.second == resLbl) {
+                    if (!((xaSbHasP(coldLbl, addrRefs)) != null) &&
+                        pairp(st) &&
+                        st.first == "ok" &&
+                        st.second == resLbl) {
                         return Pair(resLbl, r2.second.second)
                     } else {
                         return null
@@ -681,7 +684,7 @@ private fun xaAcrA64LblsHasPfxP(lbls: Any?, pfx: Any?): Any? {
         lbls == null -> {
             return null
         }
-        xaAcrA64StartsWithP(lbls.first, pfx) != null -> {
+        (xaAcrA64StartsWithP(lbls.first, pfx)) != null -> {
             return true
         }
         else -> {
@@ -697,10 +700,10 @@ private fun xaAcrA64ScanLocalJtbl(rawVec: Any?, i: Any?, nb: Any?, acc: Any?): A
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
         when {
-            xaAcrA64LblsHasPfxP(lbls, "xjta_") != null -> {
+            (xaAcrA64LblsHasPfxP(lbls, "xjta_")) != null -> {
                 return xaAcrA64ScanLocalJtbl(rawVec, i + 1L, nb, Pair(i, acc))
             }
-            xaAcrA64LblsHasPfxP(lbls, "xjtd_") != null -> {
+            (xaAcrA64LblsHasPfxP(lbls, "xjtd_")) != null -> {
                 return reverse(Pair(i, acc))
             }
             else -> {
@@ -716,7 +719,7 @@ private fun xaAcrA64AllJtblTargets(rawVec: Any?, i: Any?, nb: Any?, acc: Any?): 
         return reverse(acc)
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
-        if (xaAcrA64LblsHasPfxP(lbls, "xjta_") != null || xaAcrA64LblsHasPfxP(lbls, "xjtd_") != null) {
+        if ((xaAcrA64LblsHasPfxP(lbls, "xjta_")) != null || (xaAcrA64LblsHasPfxP(lbls, "xjtd_")) != null) {
             return xaAcrA64AllJtblTargets(rawVec, i + 1L, nb, Pair(i, acc))
         } else {
             return xaAcrA64AllJtblTargets(rawVec, i + 1L, nb, acc)
@@ -726,7 +729,7 @@ private fun xaAcrA64AllJtblTargets(rawVec: Any?, i: Any?, nb: Any?, acc: Any?): 
 
 // Append block ID dst to succs if not already present.
 private fun xaAcrA64AddSucc(dst: Any?, succs: Any?): Any? {
-    if (xaAirVInListP(dst, succs) != null) {
+    if ((xaAirVInListP(dst, succs)) != null) {
         return succs
     } else {
         return Pair(dst, succs)
@@ -744,7 +747,7 @@ private fun xaAcrA64ResolveJtblLbls(lbls: Any?, lblMap: Any?, fnName: Any?, seen
             bid == null -> {
                 error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", l.toString()))
             }
-            xaSbHasP(bid, seen) != null -> {
+            (xaSbHasP(bid, seen)) != null -> {
                 return xaAcrA64ResolveJtblLbls(lbls.second, lblMap, fnName, seen, acc)
             }
             else -> {
@@ -859,7 +862,7 @@ private fun xaAcrA64CfgResolve(rawVec: Any?, i: Any?, nb: Any?, lblMap: Any?, jt
 // True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
 // any other string label is global and can be entered from outside the function.
 private fun xaAcrA64LocalLblP(lbl: Any?): Any? {
-    return (numberp(lbl) || xaAcrA64StartsWithP(lbl, ".L") != null)
+    return (numberp(lbl) || (xaAcrA64StartsWithP(lbl, ".L")) != null)
 }
 
 // True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
@@ -870,9 +873,9 @@ private fun xaAcrA64LblsGlobalP(lbls: Any?): Any? {
             return null
         }
         (!(xaAcrA64LocalLblP(lbls.first) != null) &&
-            !(xaAcrA64StartsWithP(lbls.first, "xjta_") != null) &&
-            !(xaAcrA64StartsWithP(lbls.first, "xjtd_") != null) &&
-            !(xaAcrA64StartsWithP(lbls.first, "xjtb_") != null)) -> {
+            !((xaAcrA64StartsWithP(lbls.first, "xjta_")) != null) &&
+            !((xaAcrA64StartsWithP(lbls.first, "xjtd_")) != null) &&
+            !((xaAcrA64StartsWithP(lbls.first, "xjtb_")) != null)) -> {
             return true
         }
         else -> {
@@ -887,7 +890,7 @@ private fun xaAcrA64LblsInRefsP(lbls: Any?, refs: Any?): Any? {
         lbls == null -> {
             return null
         }
-        xaSbHasP(lbls.first, refs) != null -> {
+        (xaSbHasP(lbls.first, refs)) != null -> {
             return true
         }
         else -> {
@@ -904,7 +907,7 @@ private fun xaAcrA64CollectRoots(rawVec: Any?, i: Any?, nb: Any?, refs: Any?, ac
         return reverse(acc)
     } else {
         val lbls = nth(6L, rawVec[i.toInt()])
-        if (i == 0L || xaAcrA64LblsGlobalP(lbls) != null || xaAcrA64LblsInRefsP(lbls, refs) != null) {
+        if (i == 0L || xaAcrA64LblsGlobalP(lbls) != null || (xaAcrA64LblsInRefsP(lbls, refs)) != null) {
             return xaAcrA64CollectRoots(rawVec, i + 1L, nb, refs, Pair(i, acc))
         } else {
             return xaAcrA64CollectRoots(rawVec, i + 1L, nb, refs, acc)
@@ -919,7 +922,7 @@ private fun xaAcrA64CheckEntryTail(stk: Any?, seen: Any?, succsV: Any?, extV: An
     } else {
         val u = stk.first
         val rest = stk.second
-        if (xaSbHasP(u, seen) != null) {
+        if ((xaSbHasP(u, seen)) != null) {
             return xaAcrA64CheckEntryTail(rest, seen, succsV, extV, fnName)
         } else {
             val ext = extV[u.toInt()]
@@ -1091,7 +1094,7 @@ private fun xaAcrA64ExtractJtbls(cur: Any?, stopTail: Any?, tgts: Any?, acc: Any
             op == 47L -> {
                 return xaAcrA64ExtractJtbls(cur.second, stopTail, Pair(nth(1L, it), tgts), acc)
             }
-            (op == 0L && stringp(nth(1L, it)) && xaAcrA64StartsWithP(nth(1L, it), "xjtbl_") != null) -> {
+            (op == 0L && stringp(nth(1L, it)) && (xaAcrA64StartsWithP(nth(1L, it), "xjtbl_")) != null) -> {
                 return xaAcrA64ExtractJtbls(cur.second, stopTail, null, xaSbPut(nth(1L, it), tgts, acc))
             }
             else -> {
@@ -1472,7 +1475,7 @@ private fun xaAcrA64StExpectCfgErr(label: Any?, fnName: Any?, ir: Any?): Any? {
 private fun xaAcrA64StExpectCfgErrJt(label: Any?, fnName: Any?, ir: Any?, jm: Any?, needle: Any?): Any? {
     val r = xaTry({ xaAcrVerifyPostRaCfgA64Opts(fnName, ir, jm) })
     if (r[0] == "err" &&
-        xaAcrA64StartsWithP(r[1], "acr-cfg-a64:") != null &&
+        (xaAcrA64StartsWithP(r[1], "acr-cfg-a64:")) != null &&
         stringFind(r[1], needle, 0L) >= 0L) {
         return true
     } else {
@@ -1874,7 +1877,7 @@ private fun xaAcrA64IrBadAndroidP(ir: Any?, nums: Any?, prev: Any?): Any? {
 private fun xaAcrA64StAndroid(): Any? {
     val andTd = xaTgtLookup("aarch64-linux-android")
     val andAsmIr = xaAcrA64FullAsmIrFor(andTd)
-    val _andIr = if (xaAcrA64IrBadAndroidP(andAsmIr, listOf(220L, 435L, 425L, 426L, 427L, 441L), null) != null) error("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc") else true
+    val _andIr = if ((xaAcrA64IrBadAndroidP(andAsmIr, listOf(220L, 435L, 425L, 426L, 427L, 441L), null)) != null) error("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc") else true
     val andMan = xaAcrA64ManifestFor(andAsmIr, andTd)
     val andVr = xaAcrValidateManifest(andMan)
     val _andOk = run {
@@ -2096,7 +2099,7 @@ private fun xaAcrA64StFrameGuard(): Any? {
         !(mf == expectedFb) -> {
             error("acr-a64-selftest: max frame " + mf.toString() + " != " + expectedFb.toString())
         }
-        !(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321L) != null) -> {
+        !((xaAcrCQuadAfterP(pd, "acr_max_frame", 54321L)) != null) -> {
             error("acr-a64-selftest: acr_max_frame was not patched")
         }
         (vecp(miss) && miss[0] == "ok") -> {

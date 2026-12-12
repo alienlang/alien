@@ -494,7 +494,7 @@ func xclCmpSlots(_ st: Any?, _ ins: Any?, _ fk: Int64) -> Any? {
     let c = ins[10]
     if c != nil {
         return xclSet(xclSet(xclSet(st, 81, c[0]), 82, c[1]), 83, c[2])
-    } else if member(fk, ins[2]) != nil {
+    } else if (member(fk, ins[2])) != nil {
         return xclSet(st, 81, -1)
     } else {
         return st
@@ -666,7 +666,7 @@ func xclStep(_ st: Any?, _ ins: Any?, _ av: Any?) -> Any? {
     let pubm = av[3]
     let ml = xclMload(st, ins, pubm)
     let lv = ml.0
-    let err = (xclA64FrameErr(st, ins, av) != nil || ml.1 != nil || xclSaddrErr(st, ins) != nil)
+    let err = ((xclA64FrameErr(st, ins, av)) != nil || ml.1 != nil || (xclSaddrErr(st, ins)) != nil)
     let e0 = (err == nil ? nil : [err])
     let sv = xclJkeys(st, ins[3], (lv == -1 ? -1 : lv))
     let gv = (sv == -1 ? 1 : sv)
@@ -744,7 +744,7 @@ func xclRefine(_ st: Any?, _ ins: Any?, _ taken: Bool) -> Any? {
 func xclErrK(_ cx: Any?, _ i: Int64, _ k: String, _ msg: String) -> Any? {
     let ins = cx["ins"][i]
     let key = String(i) + ":" + k
-    let m = "+0x" + xclHex((ins == nil ? cx["size"] : ins[11])) + (ins == nil ? "" : " " + ins[6]) + ": " + msg
+    let m = "+0x" + xclHex((ins == nil ? cx["size"] : ins[11])) + ((ins == nil ? "" : " " + ins[6])) + ": " + msg
     if (cx["eset"].index(forKey: key) != nil) {
         return cx.merging(["eset": cx["eset"].merging([key: m]) { _, new in new }]) { _, new in new }
     } else {
@@ -793,7 +793,7 @@ func xclProp(_ cx: Any?, _ j0: Int64, _ st: Any?) -> Any? {
 /// Check that no branch can enter a verdict sequence after its first instruction.
 func xclVerdictLinear(_ lo: Int64, _ hi: Int64, _ leaders: Any?) -> Any? {
     return (lo > hi ||
-        (!(leaders.index(forKey: lo) != nil) && xclVerdictLinear(lo + 1, hi, leaders) != nil))
+        (!(leaders.index(forKey: lo) != nil) && (xclVerdictLinear(lo + 1, hi, leaders)) != nil))
 }
 
 /// The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
@@ -806,8 +806,8 @@ func xclCcVerdict(_ cx: Any?, _ i: Int64, _ ins: Any?, _ st: Any?, _ key: Int64)
             key == 8 &&
             ins[9] == 10 &&
             xclRv(st, 15) == 3 &&
-            xclVerdictLinear(i - 5, i, cx["lead"]) != nil &&
-            stringEqAt(cx["code"], cx["base"] + off, sig) != nil))
+            (xclVerdictLinear(i - 5, i, cx["lead"])) != nil &&
+            (stringEqAt(cx["code"], cx["base"] + off, sig)) != nil))
 }
 
 /// Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
@@ -819,10 +819,10 @@ func xclCondChk(_ cx: Any?, _ i: Int64, _ ins: Any?, _ st: Any?, _ prev: Any?) -
         return (cx, nil)
     } else if (prev != nil &&
         prev[7] != nil &&
-        member(key, prev[2]) != nil &&
+        (member(key, prev[2])) != nil &&
         cx["pol"][1] > 0 &&
-        (cx["arch"] == "aarch64" ? (member(ins[9], [10, 11]) != nil && !(cx["lead"].index(forKey: i) != nil)) : (member(ins[9], [5, 6]) != nil && !(cx["lead"].index(forKey: i) != nil))) != nil &&
-        xclCcVerdict(cx, i, ins, st, key) != nil) {
+        (cx["arch"] == "aarch64" ? ((member(ins[9], [10, 11])) != nil && !(cx["lead"].index(forKey: i) != nil)) : ((member(ins[9], [5, 6])) != nil && !(cx["lead"].index(forKey: i) != nil))) != nil &&
+        (xclCcVerdict(cx, i, ins, st, key)) != nil) {
         return (cx.merging(["vd": cx["vd"].merging([i: true]) { _, new in new }]) { _, new in new }, true)
     } else {
         return (xclErr(cx, i, "conditional branch on secret data"), nil)
@@ -1181,7 +1181,7 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
     }())
     if (arch == "x86-64" && (name == "rt_ecc_hw_probe" || name == "rt_modexp_hw_probe")) {
         return [0, 0]
-    } else if (arch == "x86-64" && member(name, xclX64EccLeaves()) != nil) {
+    } else if (arch == "x86-64" && (member(name, xclX64EccLeaves())) != nil) {
         return [3, 0]
     } else {
         return xclPolicyFind(tbl, name)
@@ -2204,10 +2204,10 @@ func xclSameRr(_ code: String, _ q: Int64, _ end: Int64) -> Bool {
 func xclX86Sse(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ pf: Int64, _ rex: Int64, _ b: Int64) -> Any? {
     let wq = ((rex & 8) == 0 ? 4 : 8)
     let rb = (rex & 4) == ((rex & 1) << 2)
-    if (pf == 1 && member(b, [239]) != nil && xclSameRr(code, q, end) && rb != nil) {
+    if (pf == 1 && (member(b, [239])) != nil && xclSameRr(code, q, end) && rb != nil) {
         return xclPub((q - p0) + 2, [16 + (((code[q + 1] >> 3) & 7) | (((rex & 4) == 0 ? 0 : 8)))], 0, "pxor")
     } else if (pf == 1 &&
-        member(b, [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102]) != nil) {
+        (member(b, [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102])) != nil) {
         return xclXop(code, p0, q, end, rex, 0, 16, 0, "sse", nil, nil, nil)
     } else if ((pf == 1 || pf == 4) && b == 111) {
         return xclXop(code, p0, q, end, rex, 1, 16, 0, "movdqu", nil, nil, nil)
@@ -2266,7 +2266,7 @@ func xclX860f38(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ pf: Int
         let b = code[q]
         if (b == 246 && (pf == 1 || pf == 4)) {
             return xclX86Adx(code, p0, q, end, pf, rex)
-        } else if (pf == 1 && member(b, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30]) != nil) {
+        } else if (pf == 1 && (member(b, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30])) != nil) {
             return xclXop(code, p0, q, end, rex, 0, 16, 0, "sse38", nil, nil, nil)
         } else if (pf == 1 && b == 219) {
             return xclXop(code, p0, q, end, rex, 1, 16, 0, "aesimc", nil, nil, nil)
@@ -2290,7 +2290,7 @@ func xclX860f3a(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ pf: Int
         return xclBad(0, "truncated")
     } else {
         let b = code[q]
-        if (pf == 1 && member(b, [15, 68, 14]) != nil) {
+        if (pf == 1 && (member(b, [15, 68, 14])) != nil) {
             return xclXop(code, p0, q, end, rex, 0, 16, 1, "sse3a", nil, nil, nil)
         } else if (pf == 1 && b == 223) {
             return xclXop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", nil, nil, nil)
@@ -2345,7 +2345,7 @@ func xclVk(_ n: Int64, _ l: Int64) -> Any? {
 /// 6 rorx, 7 andn, 8 mulx, 9 vmovd/q xmm <- gpr, 10 vmovd/q gpr <- xmm; 0 unmodeled.
 func xclVexForm(_ mm: Int64, _ pp: Int64, _ o: Int64) -> Int64 {
     if (mm == 1 && pp == 1) {
-        if member(
+        if (member(
             o,
             [
                 212,
@@ -2369,7 +2369,7 @@ func xclVexForm(_ mm: Int64, _ pp: Int64, _ o: Int64) -> Int64 {
                 213,
                 214
             ]
-        ) != nil {
+        )) != nil {
             if o == 214 {
                 return 4
             } else {
@@ -2377,7 +2377,7 @@ func xclVexForm(_ mm: Int64, _ pp: Int64, _ o: Int64) -> Int64 {
             }
         } else if (o == 111 || o == 112) {
             return 2
-        } else if member(o, [113, 114, 115]) != nil {
+        } else if (member(o, [113, 114, 115])) != nil {
             return 3
         } else if o == 127 {
             return 4
@@ -2407,12 +2407,12 @@ func xclVexForm(_ mm: Int64, _ pp: Int64, _ o: Int64) -> Int64 {
             return 0
         }
     } else if (mm == 2 && pp == 1) {
-        if member(
+        if (member(
             o,
             [0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30]
-        ) != nil {
+        )) != nil {
             return 1
-        } else if member(o, [88, 89, 90, 37, 24, 25, 32, 33, 35, 36]) != nil {
+        } else if (member(o, [88, 89, 90, 37, 24, 25, 32, 33, 35, 36])) != nil {
             return 2
         } else if o == 23 {
             return 5
@@ -2424,7 +2424,7 @@ func xclVexForm(_ mm: Int64, _ pp: Int64, _ o: Int64) -> Int64 {
     } else if (mm == 2 && pp == 3 && o == 246) {
         return 8
     } else if (mm == 3 && pp == 1) {
-        if member(o, [15, 68, 70, 56, 2, 14, 0, 1]) != nil {
+        if (member(o, [15, 68, 70, 56, 2, 14, 0, 1])) != nil {
             if o <= 1 {
                 return 2
             } else {
@@ -2564,11 +2564,11 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64, _ w: Int64) 
     let fv = 16 << ll
     let w1 = !(w == 0)
     if (mm == 1 && pp == 1) {
-        if member(o, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251]) != nil {
+        if (member(o, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])) != nil {
             return (1, fv)
         } else if (o == 111 || o == 112) {
             return (2, fv)
-        } else if member(o, [113, 114, 115]) != nil {
+        } else if (member(o, [113, 114, 115])) != nil {
             return (3, fv)
         } else if o == 127 {
             return (4, fv)
@@ -2592,7 +2592,7 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64, _ w: Int64) 
             return (0, 0)
         }
     } else if (mm == 2 && pp == 1) {
-        if member(o, [0, 220, 221, 222, 223, 64, 180, 181]) != nil {
+        if (member(o, [0, 220, 221, 222, 223, 64, 180, 181])) != nil {
             return (1, fv)
         } else if (o == 88 && !(w1 != nil)) {
             return (2, 4)
@@ -2604,7 +2604,7 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64, _ w: Int64) 
             return (0, 0)
         }
     } else if (mm == 3 && pp == 1) {
-        if member(o, [68, 37, 67, 3, 15]) != nil {
+        if (member(o, [68, 37, 67, 3, 15])) != nil {
             return (1, fv)
         } else if (o == 0 && ll > 0 && w1 != nil) {
             return (2, fv)
@@ -2678,7 +2678,7 @@ func xclUnhex(_ s: String, _ i: Int64, _ acc: Any?) -> Any? {
         return bytesConcat(reverse(acc))
     } else if xavIsWs(s[i]) != nil {
         return xclUnhex(s, i + 1, acc)
-    } else if ((i + 1) < Int64(s.count) && xavIsHexCharP(s[i]) != nil && xavIsHexCharP(s[i + 1]) != nil) {
+    } else if ((i + 1) < Int64(s.count) && xavIsHexCharP(s[i]) != nil && (xavIsHexCharP(s[i + 1])) != nil) {
         return xclUnhex(s, i + 2, (bytesByte((16 * xavHexVal(s[i])) + xavHexVal(s[i + 1])), acc))
     } else {
         return nil
@@ -2945,7 +2945,7 @@ func xclRunElf(_ path: String, _ want: Any?) -> Bool {
         let arch = pe[0]
         let syms = pe[1]
         let r = (want == nil ? xclRunSyms(s, arch, syms, xclKnownLeaves(arch), nil, true, 0) : xclRunSyms(s, arch, syms, want, true, true, 0))
-        print("CT-LEAF SUMMARY " + arch + " " + path + ": " + String(r.1) + " leaves audited, " + (r.0 != nil ? "all pass" : "FAIL"))
+        print("CT-LEAF SUMMARY " + arch + " " + path + ": " + String(r.1) + " leaves audited, " + ((r.0 != nil ? "all pass" : "FAIL")))
         return (r.0 != nil && r.1 > 0)
     }
 }

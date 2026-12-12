@@ -159,7 +159,7 @@ pub fn xa_mod_trait_def_entry_p(m: Val) -> Val {
         if symbolp(head(m)) {
             if (!head(m).is_none()) {
                 if al_truthy(&(xa_tr_trait_def_head_p(string_downcase(head(m).to_string())))) {
-                    (pairp(tail(m)) && (symbolp(nth(1, m)) && (!(nth(1, m)).is_none())))
+                    (pairp(tail(m)) && (symbolp(nth(1, m)) && (!((nth(1, m)).is_none()))))
                 } else {
                     None
                 }
@@ -407,7 +407,7 @@ pub fn xa_mod_filter_exp_types(ks: Val, typmap: Val, expset: Val, acc: Val) -> V
         acc
     } else {
         let k = head(ks);
-        if (!(xa_sb_has_p(k, expset)).is_none()) {
+        if (!((xa_sb_has_p(k, expset)).is_none())) {
             xa_mod_filter_exp_types(tail(ks), typmap, expset, xa_avl_put(k, tail(xa_avl_get(k, typmap)), acc))
         } else {
             xa_mod_filter_exp_types(tail(ks), typmap, expset, acc)
@@ -662,7 +662,7 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                     let mname = string_downcase((nth(1, f)).to_string());
                     if xa_mod_valid_name_p(mname).is_none() {
                         panic!("{}", concat("Module error: invalid module name ", (nth(1, f)).to_string()));
-                    } else if (!(xa_sb_has_p(mname, modmap)).is_none()) {
+                    } else if (!((xa_sb_has_p(mname, modmap)).is_none())) {
                         panic!("{}", concat("Module error: duplicate module ", mname));
                     } else {
                         let pretyps = xa_mod_prescan_types(tail(tail(f)), None);
@@ -793,10 +793,10 @@ pub fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Va
         unqual
     } else {
         let k = head(keys);
-        if (partial.is_none() && (!curmod.is_none()) && (!(xa_sb_has_p(k, localdefs)).is_none())) {
+        if (partial.is_none() && (!curmod.is_none()) && (!((xa_sb_has_p(k, localdefs)).is_none()))) {
             panic!("{}", concat("Module error: ambiguous import of ", concat(k, concat(" conflicts with local definition in ", curmod))));
         } else {
-            let _mclash = (if ((!partial.is_none()) || (!curmod.is_none()) || (xa_sb_has_p(k, localdefs)).is_none()) { true } else { (if (!(xa_sb_has_p(k, macset)).is_none()) { panic!("{}", concat("Module error: local definition of ", concat(k, concat(" conflicts with imported macro ", concat(tname, concat("/", k)))))) } else { panic!("{}", concat("Module error: top-level definition of ", concat(k, concat(" conflicts with imported ", concat(tname, concat("/", k)))))) }) });
+            let _mclash = (if ((!partial.is_none()) || (!curmod.is_none()) || (xa_sb_has_p(k, localdefs)).is_none()) { true } else { (if (!((xa_sb_has_p(k, macset)).is_none())) { panic!("{}", concat("Module error: local definition of ", concat(k, concat(" conflicts with imported macro ", concat(tname, concat("/", k)))))) } else { panic!("{}", concat("Module error: top-level definition of ", concat(k, concat(" conflicts with imported ", concat(tname, concat("/", k)))))) }) });
             let prev = xa_avl_get(k, unqual);
             let nq = concat(tname, concat("/", k));
             if ((!prev.is_none()) && (!(tail(tail(prev)) == nq))) {
@@ -923,7 +923,10 @@ pub fn xa_mod_is_exported_type_p(tmod: Val, nm: Val, modmap: Val) -> Val {
         None
     } else {
         let mrec = tail(mhit);
-        ((!(xa_sb_has_p(nm, nth(0, mrec))).is_none()) && (!(xa_sb_has_p(nm, nth(2, mrec))).is_none()))
+        (
+            (!((xa_sb_has_p(nm, nth(0, mrec))).is_none())) &&
+            (!((xa_sb_has_p(nm, nth(2, mrec))).is_none()))
+        )
     }
 }
 
@@ -972,7 +975,7 @@ pub fn xa_mod_is_adt_ctor_p(nm: Val, unqual: Val, env: Val) -> Val {
                 None
             } else {
                 let mrec = tail(mhit);
-                if (!(xa_sb_has_p(nm, nth(0, mrec))).is_none()) {
+                if (!((xa_sb_has_p(nm, nth(0, mrec))).is_none())) {
                     xa_mod_is_nullary_adt_p(nm, nth(3, mrec))
                 } else {
                     None
@@ -990,9 +993,9 @@ pub fn xa_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
         let nm = string_downcase(s.to_string());
         if ((nm == "/") || (nm == "fx/") || (nm == "f64/")) {
             s
-        } else if (istype.is_none() && (!(xa_sb_has_p(nm, lex)).is_none())) {
+        } else if (istype.is_none() && (!((xa_sb_has_p(nm, lex)).is_none()))) {
             s
-        } else if (al_truthy(&(istype)) && (!(xa_sb_has_p(nm, lex)).is_none())) {
+        } else if (al_truthy(&(istype)) && (!((xa_sb_has_p(nm, lex)).is_none()))) {
             s
         } else {
             let curmod = nth(0, env);
@@ -1033,7 +1036,7 @@ pub fn xa_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
                     }
                 }
             } else if al_truthy(&(istype)) {
-                if ((!curmod.is_none()) && (!(xa_sb_has_p(nm, typmap)).is_none())) {
+                if ((!curmod.is_none()) && (!((xa_sb_has_p(nm, typmap)).is_none()))) {
                     string_to_symbol(concat(curmod, concat("/", nm)))
                 } else {
                     let uhit = xa_avl_get(nm, unqual);
@@ -1043,7 +1046,7 @@ pub fn xa_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
                         s
                     }
                 }
-            } else if ((!curmod.is_none()) && (!(xa_sb_has_p(nm, defmap)).is_none())) {
+            } else if ((!curmod.is_none()) && (!((xa_sb_has_p(nm, defmap)).is_none()))) {
                 string_to_symbol(concat(curmod, concat("/", nm)))
             } else {
                 let uhit = xa_avl_get(nm, unqual);
@@ -1153,7 +1156,7 @@ pub fn xa_mod_rw_type_lex(texpr: Val, tpset: Val, env: Val, lex: Val) -> Val {
 /// `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
 pub fn xa_mod_ctr_type_p(texpr: Val, env: Val) -> Val {
     (
-        (!(xa_ref_ctr_parts(texpr, None)).is_none()) &&
+        (!((xa_ref_ctr_parts(texpr, None)).is_none())) &&
         (xa_mod_type_arity(head(texpr), env)).is_none()
     )
 }
@@ -1282,7 +1285,7 @@ pub fn xa_mod_rspec_kind(texpr: Val, tpset: Val, env: Val) -> Val {
 pub fn xa_mod_merge_arities(ks: Val, src: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
-    } else if (!(xa_avl_get(head(ks), acc)).is_none()) {
+    } else if (!((xa_avl_get(head(ks), acc)).is_none())) {
         xa_mod_merge_arities(tail(ks), src, acc)
     } else {
         xa_mod_merge_arities(tail(ks), src, xa_avl_put(head(ks), tail(xa_avl_get(head(ks), src)), acc))
@@ -1856,7 +1859,7 @@ pub fn xa_mfl_memq(x: Val, xs: Val) -> Val {
 pub fn xa_mfl_name_in_p(v: Val, fv: Val) -> Val {
     (
         symbolp(v) &&
-        ((!v.is_none()) && (!(xa_sb_has_p(string_downcase(v.to_string()), fv)).is_none()))
+        ((!v.is_none()) && (!((xa_sb_has_p(string_downcase(v.to_string()), fv)).is_none())))
     )
 }
 
@@ -2179,7 +2182,7 @@ pub fn xa_mfl_specs(forms: Val, acc: Val) -> Val {
                 if ((hn == "defmacro") && symbolp(nth(1, f))) {
                     cons(vec![true, "", tail(tail(tail(f)))], acc)
                 } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
-                    (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                    (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                     cons(
                         vec![
                             None,
@@ -2215,7 +2218,7 @@ pub fn xa_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
         acc
     } else {
         let sp = head(specs);
-        xa_mfl_pass(tail(specs), fv, if (al_truthy(&(nth(0, sp))) || (!(xa_sb_has_p(nth(1, sp), fv)).is_none())) {
+        xa_mfl_pass(tail(specs), fv, if (al_truthy(&(nth(0, sp))) || (!((xa_sb_has_p(nth(1, sp), fv)).is_none()))) {
             xa_mfl_body_loop(nth(2, sp), fv, acc)
         } else {
             acc
@@ -2587,7 +2590,7 @@ pub fn xa_mtp_mentions_result_p(stk: Val) -> Val {
 pub fn xa_mtp_ret_refined_p(rawret: Val, env: Val, tpset: Val) -> Val {
     let t0 = head(rawret);
     let p0 = nth(1, rawret);
-    let res_is_tp = ((!tpset.is_none()) && (!(xa_sb_has_p("result", tpset)).is_none()));
+    let res_is_tp = ((!tpset.is_none()) && (!((xa_sb_has_p("result", tpset)).is_none())));
     let ment_res = (if res_is_tp.is_none() { xa_mtp_mentions_result_p(vec![p0]) } else { None });
     if (pairp(t0) && xa_mtp_hole_p(t0).is_none()) {
         xa_ref_ret_pred_form_p(p0, xa_mod_result_tn(env), tpset)
@@ -2650,8 +2653,8 @@ pub fn xa_mtp_type_call_p(p0: Val, env: Val, tpset: Val) -> Val {
                             || (
                                 (!xa_rec_kw_name(h).is_none()) ||
                                 (
-                                    (!(xa_sb_has_p(string_downcase(h.to_string()), tpset)).is_none()) ||
-                                    (!(xa_mod_type_arity(h, env)).is_none())
+                                    (!((xa_sb_has_p(string_downcase(h.to_string()), tpset)).is_none())) ||
+                                    (!((xa_mod_type_arity(h, env)).is_none()))
                                 )
                             )
                         )
@@ -3199,7 +3202,7 @@ pub fn xa_mtp_def_names(stk: Val, sc: Val) -> Val {
                     (hn == "defun-local") ||
                     (hn == "defmacro")) &&
                 pairp(tail(x)) &&
-                (!(xa_def_hdr_name(nth(1, x))).is_none())) {
+                (!((xa_def_hdr_name(nth(1, x))).is_none()))) {
             xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, x))).to_string()), true, sc)
         } else {
             sc
@@ -3280,14 +3283,14 @@ pub fn xa_mod_rw_qq_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
 pub fn xa_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
     let r = xa_mod_rw_sym(s, lex, None, env);
     if (al_truthy(&(callp)) &&
-        (!(nth(7, env)).is_none()) &&
-        (!(nth(0, env)).is_none()) &&
+        (!((nth(7, env)).is_none())) &&
+        (!((nth(0, env)).is_none())) &&
         symbolp(s) &&
         (!s.is_none()) &&
-        (!(nth(10, env)).is_none())) {
+        (!((nth(10, env)).is_none()))) {
         let nm = string_downcase(s.to_string());
         if ((xa_sb_has_p(nm, lex)).is_none() &&
-            (!(xa_sb_has_p(nm, nth(10, env))).is_none()) &&
+            (!((xa_sb_has_p(nm, nth(10, env))).is_none())) &&
             (string_downcase(r.to_string()) == concat(nth(0, env), concat("/", nm)))) {
             string_to_symbol(concat(nth(0, env), concat("/__xa_mh_", nm)))
         } else {
@@ -3320,7 +3323,7 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 xa_mod_rw_expr_cont(xa_mod_rw_bform(hd, hn, args, lex, env), lex, env, kstk)
             } else if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xa_mod_rw_expr_cont(if ((hn == "quote") &&
-                        (!(nth(7, env)).is_none()) &&
+                        (!((nth(7, env)).is_none())) &&
                         pairp(args) &&
                         al_truthy(&(xa_mfl_memq(expr, nth(8, env))))) {
                     vec![hd, xa_mtp_sym(head(args), None, env)]
@@ -3331,7 +3334,7 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 if (pairp(args) && tail(args).is_none()) {
                     xa_mod_rw_expr_cont(vec![
                         hd,
-                        if ((!(nth(7, env)).is_none()) && al_truthy(&(xa_mfl_memq(expr, nth(8, env))))) {
+                        if ((!((nth(7, env)).is_none())) && al_truthy(&(xa_mfl_memq(expr, nth(8, env))))) {
                             xa_mod_tpl_root(head(args), lex, env)
                         } else {
                             xa_mod_rw_qq_eval(head(args), 0, lex, env, None)

@@ -8435,8 +8435,7 @@ function xaBeWasmExpsFixP(exps: unknown, fns: unknown): unknown {
 }
 
 /** Find AIR-L function named `nm` in list `fns`, or nil. */
-// local
-function xaBeWasmFindFn(nm: unknown, fns: unknown): unknown {
+export function xaBeWasmFindFn(nm: unknown, fns: unknown): unknown {
   if ((fns === null)) {
     return null;
   } else if (al_equal(al_str(xaAirFnName(head(fns))), nm)) {

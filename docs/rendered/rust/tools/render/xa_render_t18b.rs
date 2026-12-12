@@ -337,12 +337,12 @@ pub fn xar_t18b_trait_is_dyn_p(f: Val) -> bool {
         pairp(f) &&
         (
             pairp(tail(tail(f))) &&
-            (!(head(xar_filter(
+            (!((head(xar_filter(
                 tail(tail(f)),
                 (|x| {
                     (pairp(x) && (symbolp(head(x)) && (head(x).to_string() == ":alien-t18b-dyn")))
                 })
-            ))).is_none())
+            ))).is_none()))
         )
     )
 }
@@ -420,7 +420,7 @@ fn xar_t18b_resolve_key_in_mod(raw: String, tmod: Val, stbl: Val) -> String {
     let low = string_downcase(raw);
     if (bytes_find_byte(low, 0, 47) >= 0) {
         low
-    } else if ((!tmod.is_none()) && (!(xar_trait_form_of(concat(tmod, "/", low), stbl)).is_none())) {
+    } else if ((!tmod.is_none()) && (!((xar_trait_form_of(concat(tmod, "/", low), stbl)).is_none()))) {
         concat(tmod, "/", low)
     } else {
         low
@@ -2270,7 +2270,7 @@ fn xar_t18b_jsts_pack_entries(oms: Val, cty: Val, env: Val, stbl: Val, kw: Val, 
             xar_t18b_jsts_pack_entries(tail(oms), cty, env, stbl, kw, lang, traw, cons(concat(mnm, ": (", pstr, ") => ", obj, ".", mnm, "(", call_args, ")"), acc))
         } else if ((!tf.is_none()) &&
             (!al_truthy(&(xar_t15_trait_p(tf)))) &&
-            (!(xar_trait_impl_recs(owner, stbl)).is_none())) {
+            (!((xar_trait_impl_recs(owner, stbl)).is_none()))) {
             xar_t18b_jsts_pack_entries(tail(oms), cty, env, stbl, kw, lang, traw, cons(concat(mnm, ": (", pstr, ") => ", mnm, "(", call_args, ")"), acc))
         } else {
             panic!("{}", concat("render: (pack-dyn ", traw, ") requires a statically known receiver type in ", lang));
@@ -2390,7 +2390,7 @@ pub fn xar_t18b_pjtr_dyn_call(args: Val, env: Val, stbl: Val, lang: String) -> S
                 concat(xar_wrap_recv(recv), "[1], ", string_join(vals0, ", "))
             };
             concat(xar_wrap_recv(recv), "[0].", mnm, "(", a, ")")
-        } else if (!(xar_trait_impl_recs(owner, stbl)).is_none()) {
+        } else if (!((xar_trait_impl_recs(owner, stbl)).is_none())) {
             let fn_ = xar_env_lookup_in_opt(mraw, env, stbl, "py", None);
             concat(fn_, "(", string_join(cons(recv, vals0), ", "), ")")
         } else {
@@ -2701,7 +2701,7 @@ pub fn xar_t18b_go_pstruct_impl_p(f: Val, env: Val, stbl: Val) -> bool {
             };
             (
                 stbl.contains_key(concat("__is_struct_", key)) &&
-                (!(stbl.get(concat("__type_tparams_", key))).is_none())
+                (!((stbl.get(concat("__type_tparams_", key))).is_none()))
             )
         } else {
             None

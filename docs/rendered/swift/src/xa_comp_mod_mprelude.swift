@@ -59,7 +59,7 @@ func xaXaoCollectPrivRmap(_ forms: Any?, _ uid: Any?, _ rmap: Any?) -> Any? {
             if (hn == "def-" || hn == "defun-local") {
                 let sig = xaSplitDefunSig(f.1.1.1)
                 let nm = stringDowncase(String(fn))
-                if nth(2, sig) != nil {
+                if (nth(2, sig)) != nil {
                     return xaXaoCollectPrivRmap(forms.1, uid, rmap)
                 } else {
                     let mangled = sym("__xam_p" + String(uid) + "_" + nm)
@@ -399,7 +399,7 @@ func xaXaoArwDefForm(_ f: Any?, _ rmap: Any?) -> Any? {
         let sig = xaSplitDefunSig(f.1.1.1)
         let nret = (sig.0 != nil ? xaXaoArwRet(nth(1, sig), rmap, lex) : nil)
         let nbody = xaXaoArwExprs(nth(4, sig), rmap, lex, nil)
-        let withcap = (nth(2, sig) != nil ? (nth(3, sig), nbody) : nbody)
+        let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), nbody) : nbody)
         let nrest = (sig.0 != nil ? ("->", (nret, withcap)) : withcap)
         return (outHd, (outHdr, (nps, nrest)))
     }
@@ -440,7 +440,7 @@ func xaXaoCollectPubRmap(_ forms: Any?, _ uid: Any?, _ rmap: Any?) -> Any? {
             if (hn == "def" || hn == "defun") {
                 let sig = xaSplitDefunSig(f.1.1.1)
                 let nm = stringDowncase(String(fn))
-                if nth(2, sig) != nil {
+                if (nth(2, sig)) != nil {
                     return xaXaoCollectPubRmap(forms.1, uid, rmap)
                 } else {
                     let mangled = sym("__xam_p" + String(uid) + "_" + nm)
@@ -485,7 +485,7 @@ func xaXaoSplitUnitMacs(_ forms: Any?, _ modExps: Any?, _ privMacs: Any?, _ expM
             xaProperListP(f) != nil &&
             xaListLen(f) >= 4 &&
             symbolp(nth(1, f))) {
-            if xaXaoMacExportedP(f, modExps) != nil {
+            if (xaXaoMacExportedP(f, modExps)) != nil {
                 return xaXaoSplitUnitMacs(forms.1, modExps, privMacs, (f, expMacs), otherForms)
             } else {
                 return xaXaoSplitUnitMacs(forms.1, modExps, (f, privMacs), expMacs, otherForms)
@@ -584,7 +584,7 @@ func xaXaoExpandPrivModMacsWith(_ um: Any?, _ modExps: Any?, _ sibForms: Any?) -
         return um
     } else {
         let pmset = (xaUmacCollectMacros(pmacs, nil, nil)).0
-        if (xaUmacMentionsAny(emacs, pmset) != nil || xaUmacMentionsAny(others, pmset) != nil) == nil {
+        if ((xaUmacMentionsAny(emacs, pmset)) != nil || (xaUmacMentionsAny(others, pmset)) != nil) == nil {
             return um
         } else {
             let startId = xaUmacMaxMgLoop([sibForms, um], 0) + 1
@@ -619,7 +619,7 @@ func xaXaoIndexUnitHelpers(_ forms: Any?, _ uid: Any?, _ rmap: Any?, _ hmap: Any
                 xaListLen(f) >= 4 &&
                 (xaDefHdrName(nth(1, f))) != nil) {
                 let sig = xaSplitDefunSig(f.1.1.1)
-                if nth(2, sig) != nil {
+                if (nth(2, sig)) != nil {
                     return xaXaoIndexUnitHelpers(forms.1, uid, rmap, hmap, tmap, privRaw, pubRaw)
                 } else {
                     let origNm = stringDowncase(String(xaDefHdrName(nth(1, f))))
@@ -691,7 +691,7 @@ func xaXaoCollectUnitMacs(_ forms: Any?, _ uid: Any?, _ modExps: Any?, _ rmap: A
                     fatalError("defmacro must be pure; capability annotations are not allowed on " + mnm)
                 } else {
                     let _pchk = xaUmacParseParamsLoop(nth(2, f), nil, nil, mnm)
-                    if xaXaoMacExportedP(f, modExps) != nil {
+                    if (xaXaoMacExportedP(f, modExps)) != nil {
                         let nf = xaXaoArwMacForm(f, rmap)
                         return xaXaoCollectUnitMacs(
                             forms.1,
@@ -769,7 +769,7 @@ func xaXaoOtherModMetas(_ forms: Any?, _ allMods: Any?, _ acc: Any?) -> Any? {
     } else {
         let m = allMods.0
         let mnm = stringDowncase(nth(1, m))
-        if xaXaoUnitDefinesModP(forms, mnm) != nil {
+        if (xaXaoUnitDefinesModP(forms, mnm)) != nil {
             return xaXaoOtherModMetas(forms, allMods.1, acc)
         } else {
             return xaXaoOtherModMetas(forms, allMods.1, (m, acc))
@@ -1023,7 +1023,7 @@ func xaXaoPass1bWave(_ uinfos: Any?, _ pubRmap0: Any?, _ hmap: Any?, _ tmap: Any
             let mmap = xaXaoIndexMacMap(pmacs, nil)
             let todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
             let h0 = (xaXaoReachAllExt(todo, hmap, tmap, mmap, (nil, nil), (nil, nil), nil, nil, nil, rmap)).0
-            let blocked = (force == nil && xaXaoHasPendingSibP(h0, uid, pending) != nil)
+            let blocked = (force == nil && (xaXaoHasPendingSibP(h0, uid, pending)) != nil)
             if blocked != nil {
                 return xaXaoPass1bWave(
                     uinfos.1,
@@ -1315,7 +1315,7 @@ func xaXaoTaggedExtraSyms(_ hf: Any?, _ hmap: Any?) -> Any? {
 
 /// Record an unresolved type reference into `ext` unless it is a builtin type name.
 private func xaXaoExtPutType(_ nm: Any?, _ ext: Any?) -> Any? {
-    if xaStrIn(
+    if (xaStrIn(
         nm,
         "i64",
         "f64",
@@ -1330,7 +1330,7 @@ private func xaXaoExtPutType(_ nm: Any?, _ ext: Any?) -> Any? {
         "pvec",
         "slice",
         "fn"
-    ) != nil {
+    )) != nil {
         return ext
     } else {
         return xaAvlPut(nm, true, ext)
@@ -1582,7 +1582,7 @@ func xaXaoPickGenMacs(_ forms: Any?, _ uid: Any?, _ modExps: Any?, _ rmap: Any?,
                     fatalError("defmacro must be pure; capability annotations are not allowed on " + mnm)
                 } else {
                     let _pchk = xaUmacParseParamsLoop(nth(2, f), nil, nil, mnm)
-                    if xaXaoMacExportedP(f, modExps) != nil {
+                    if (xaXaoMacExportedP(f, modExps)) != nil {
                         let nf = xaXaoArwMacForm(f, rmap)
                         return xaXaoPickGenMacs(forms.1, uid, modExps, rmap, xaAvlPut(mnm, true, mset), ((uid, nf), acc))
                     } else {
@@ -1932,7 +1932,7 @@ func xaXaoCheckUnitSrcs(_ srcs: Any?, _ n: Any?) -> Any? {
 /// Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
 func xaXaoParseUnitWorker(_ s: Any?) -> Any? {
     let parsed = xaStdParseLisp(s)
-    if xaAstExceedsDepthP(parsed, 200) != nil {
+    if (xaAstExceedsDepthP(parsed, 200)) != nil {
         return "__xa_deep_unit"
     } else {
         return parsed
@@ -2099,7 +2099,7 @@ func xaXaoReadPreTypes(_ entries: Any?, _ acc: Any?) -> Any? {
             pairp(e.1) &&
             e.1.1 == nil &&
             numberp(nth(1, e)) &&
-            xaFixnumFits(nth(1, e)) != nil &&
+            (xaFixnumFits(nth(1, e))) != nil &&
             nth(1, e) >= 0) {
             return xaXaoReadPreTypes(entries.1, xaAvlPut(stringDowncase(e.0), nth(1, e), acc))
         } else {
@@ -2331,7 +2331,7 @@ func xaAirAddScanDefLbls(_ sr: Any?, _ lblMap: Any?) -> Any? {
 func xaAirAddDefLblsLoop(_ defs: Any?, _ sigs: Any?, _ m: Any?) -> Any? {
     if defs == nil {
         return m
-    } else if xaSbHasP(nth(0, defs.0), m) != nil {
+    } else if (xaSbHasP(nth(0, defs.0), m)) != nil {
         return xaAirAddDefLblsLoop(defs.1, sigs, m)
     } else {
         let n = nth(0, defs.0)
@@ -2384,7 +2384,7 @@ func xaAirExtraPubStdP(_ nm: Any?) -> Any? {
 func xaAirEmbeddedStdFnP(_ nm: Any?, _ locals: Any?) -> Any? {
     let n = Int64(nm.count)
     return ((n >= 7 && sub(nm, 0, 7) == "xa-std-") ||
-        (n >= 8 && sub(nm, 0, 8) == "xa-pvec-" && xaSbGetVal(nm, locals) != nil) ||
+        (n >= 8 && sub(nm, 0, 8) == "xa-pvec-" && (xaSbGetVal(nm, locals)) != nil) ||
         xaStdTwinNameP(nm) != nil ||
         xaPubStdNameP(nm) != nil ||
         xaAirExtraPubStdP(nm) != nil)
@@ -2399,7 +2399,7 @@ func xaAirCollectUserRoots(_ names: Any?, _ locals: Any?, _ acc: Any?) -> Any? {
         return xaAirCollectUserRoots(
             names.1,
             locals,
-            (xaAirEmbeddedStdFnP(nm, locals) != nil ? acc : (nm, acc))
+            ((xaAirEmbeddedStdFnP(nm, locals)) != nil ? acc : (nm, acc))
         )
     }
 }
@@ -2556,8 +2556,8 @@ func xaAirShakePubRoots(_ names: Any?, _ locals: Any?, _ st: Any?, _ acc: Any?) 
         let localP = xaSbGetVal(nm, locals)
         let keep = (xaTrmImplFnP(nm) != nil ||
             (localP == nil &&
-                (!(xaAirEmbeddedStdFnP(nm, locals) != nil) ||
-                    (xaPubStdNameP(nm) != nil && xaSbGetVal(" ?user_std:" + nm, st) != nil))))
+                (!((xaAirEmbeddedStdFnP(nm, locals)) != nil) ||
+                    (xaPubStdNameP(nm) != nil && (xaSbGetVal(" ?user_std:" + nm, st)) != nil))))
         return xaAirShakePubRoots(names.1, locals, st, (keep != nil ? (nm, acc) : acc))
     }
 }
@@ -2598,8 +2598,8 @@ func xaAirDroppedUserFns(_ names: Any?, _ kept: Any?, _ locals: Any?, _ st: Any?
         return reverse(acc)
     } else if (pairp(kept) && names.0 == kept.0) {
         return xaAirDroppedUserFns(names.1, kept.1, locals, st, acc)
-    } else if (xaAirEmbeddedStdFnP(names.0, locals) != nil &&
-        !(xaSbGetVal(" ?user_std:" + names.0, st) != nil)) {
+    } else if ((xaAirEmbeddedStdFnP(names.0, locals)) != nil &&
+        !((xaSbGetVal(" ?user_std:" + names.0, st)) != nil)) {
         return xaAirDroppedUserFns(names.1, kept, locals, st, acc)
     } else {
         return xaAirDroppedUserFns(names.1, kept, locals, st, (names.0, acc))
@@ -2859,17 +2859,17 @@ func xaAirOptHlMergeLoop(_ resVec: Any?, _ idx: Any?, _ n: Any?, _ accRev: Any?)
 func xaAirPtwForbidAttrP(_ fn: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     let fname = xaAirFnName(fn)
-    return (xaAirVHasAttrP(attrs, "raw-f64-v2") != nil ||
-        xaAirVHasAttrP(attrs, "raw-mv") != nil ||
-        xaAirVHasAttrP(attrs, "wproof-body") != nil ||
-        xaAirVHasAttrP(attrs, "no-tc") != nil ||
-        xaAirVHasAttrP(attrs, "isr") != nil ||
-        xaAirVHasAttrP(attrs, "noguard") != nil ||
-        xaAirVHasAttrP(attrs, "abi-entry") != nil ||
-        xaAirVHasAttrP(attrs, "prof") != nil ||
-        xaAirVHasAttrP(attrs, "prof-id") != nil ||
-        xaAirVHasAttrP(attrs, "prof-fid") != nil ||
-        xaAirVHasAttrP(attrs, "trace") != nil ||
+    return ((xaAirVHasAttrP(attrs, "raw-f64-v2")) != nil ||
+        (xaAirVHasAttrP(attrs, "raw-mv")) != nil ||
+        (xaAirVHasAttrP(attrs, "wproof-body")) != nil ||
+        (xaAirVHasAttrP(attrs, "no-tc")) != nil ||
+        (xaAirVHasAttrP(attrs, "isr")) != nil ||
+        (xaAirVHasAttrP(attrs, "noguard")) != nil ||
+        (xaAirVHasAttrP(attrs, "abi-entry")) != nil ||
+        (xaAirVHasAttrP(attrs, "prof")) != nil ||
+        (xaAirVHasAttrP(attrs, "prof-id")) != nil ||
+        (xaAirVHasAttrP(attrs, "prof-fid")) != nil ||
+        (xaAirVHasAttrP(attrs, "trace")) != nil ||
         xaAirWproofWorkerSymP(fname) != nil)
 }
 
@@ -2881,7 +2881,7 @@ private func xaAirPtwMaskFns(_ fns: Any?, _ acc: Any?, _ origs: Any?) -> Any? {
     } else {
         let fn = fns.0
         let attrs = xaAirFnAttrs(fn)
-        if (xaAirPtwForbidAttrP(fn) != nil && !(xaAirVHasAttrP(attrs, "ffi-export") != nil)) {
+        if (xaAirPtwForbidAttrP(fn) != nil && !((xaAirVHasAttrP(attrs, "ffi-export")) != nil)) {
             let mfn = xaAirMkFn(
                 xaAirFnName(fn),
                 xaAirFnParams(fn),
@@ -3049,8 +3049,8 @@ func xaAirStripSroaEnv(_ fname: Any?) -> Any? {
     let p = us - 6
     if (p > 0 &&
         (us + 4) < n &&
-        stringEqAt(fname, p, "__sroa_env") != nil &&
-        xaStrDigitsFromP(fname, us + 4, n) != nil) {
+        (stringEqAt(fname, p, "__sroa_env")) != nil &&
+        (xaStrDigitsFromP(fname, us + 4, n)) != nil) {
         return xaAirStripSroaEnv(sub(fname, 0, p))
     } else {
         return fname
@@ -3156,7 +3156,7 @@ func xaAirEmitLamClosLoop(_ funcs: Any?, _ fnLblMap: Any?, _ topFn: Any?, _ funs
     } else {
         let afn = funcs.0
         let fname = xaAirFnName(afn)
-        if (((xaSbGet(fname, funs)) == nil || xaAirLamPairP(xaSbGetVal(fname, fnLblMap)) != nil) &&
+        if (((xaSbGet(fname, funs)) == nil || (xaAirLamPairP(xaSbGetVal(fname, fnLblMap))) != nil) &&
             !(fname == topFn)) {
             let hit = xaSbGet(fname, fnLblMap)
             if hit == nil {
@@ -3180,7 +3180,7 @@ func xaAirLamPairP(_ e: Any?) -> Any? {
         pairp(e.1) &&
         stringp(nth(1, e)) &&
         Int64((nth(1, e)).count) > 10 &&
-        stringEqAt(nth(1, e), 0, "xclo_lam_f") != nil)
+        (stringEqAt(nth(1, e), 0, "xclo_lam_f")) != nil)
 }
 
 /// Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
@@ -3636,7 +3636,7 @@ func xaDumpAirA64FnsEvLoop(_ funcs: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ c
             let entry = xaCat5(
                 xaCat5("(", xaIrSexpEsc(flbl), " ", String(nth(1, nth(2, payload))), " "),
                 String(nth(2, nth(2, payload))),
-                (xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard") != nil ? " t\n" : " nil\n"),
+                ((xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")) != nil ? " t\n" : " nil\n"),
                 xaDumpAirA64Insts(irList),
                 xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), nth(3, payload), ")\n")
             )
@@ -3760,7 +3760,7 @@ func xaDumpAirA64SMirTo(_ sForms: Any?, _ outPath: Any?) -> Any? {
 /// AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
 /// selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
 func xaW13StSrc(_ variant: Any?) -> Any? {
-    return "(air-module w13st (attrs privileged)\n" + "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n" + "    (attrs (effects read write) noguard" + xaW13StFnAttrs(variant) + ")\n" + "    (block b0 ((p ptr) (h i64) (x f32))\n" + "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n" + "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n" + "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n" + (variant == 3 ? "      (= (d (vec i32 4)) (v.sdot acc a b))\n" : "      (= (d (vec i32 4)) (v.sdot acc a a))\n") + "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n" + "      (= (n (vec i16 8)) (v.f16.narrow w w))\n" + "      (v.store (type (vec i32 4)) p (i 48) d)\n" + "      (v.store (type (vec i16 8)) p (i 64) n)\n" + "      (= (s f32) (l.f16.widen h))\n" + "      (= (r i64) (l.f16.narrow s)" + xaW13StRetLine(variant) + ")\n" + "      (ret r))))\n"
+    return "(air-module w13st (attrs privileged)\n" + "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n" + "    (attrs (effects read write) noguard" + xaW13StFnAttrs(variant) + ")\n" + "    (block b0 ((p ptr) (h i64) (x f32))\n" + "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n" + "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n" + "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n" + ((variant == 3 ? "      (= (d (vec i32 4)) (v.sdot acc a b))\n" : "      (= (d (vec i32 4)) (v.sdot acc a a))\n")) + "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n" + "      (= (n (vec i16 8)) (v.f16.narrow w w))\n" + "      (v.store (type (vec i32 4)) p (i 48) d)\n" + "      (v.store (type (vec i16 8)) p (i 64) n)\n" + "      (= (s f32) (l.f16.widen h))\n" + "      (= (r i64) (l.f16.narrow s)" + xaW13StRetLine(variant) + ")\n" + "      (ret r))))\n"
 }
 
 /// Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
@@ -3824,19 +3824,19 @@ func xaW13StAirChecks(_ bad: Any?) -> Any? {
         ["len-lin", 0, [1, "a"], [1, "b"], [1, "c"], [1, "d"], [1, "e"]],
         ["shape", ""]
     ]
-    let b1 = ((xaW13StAllP(good, true) != nil && xaW13StAllP(badf, nil) != nil) ? b0 : ("fact-schema", b0))
+    let b1 = (((xaW13StAllP(good, true)) != nil && (xaW13StAllP(badf, nil)) != nil) ? b0 : ("fact-schema", b0))
     let b2 = ({
-        if (xaAirFactDynP(["shape", "pt"]) != nil &&
-            !(xaAirFactDynP(["len-lin", 3]) != nil) &&
-            xaAirFactPeerP(["len-lin", 0, [1, "n"]]) != nil &&
-            !(xaAirFactPeerP(["len-lin", 3]) != nil)) {
+        if ((xaAirFactDynP(["shape", "pt"])) != nil &&
+            !((xaAirFactDynP(["len-lin", 3])) != nil) &&
+            (xaAirFactPeerP(["len-lin", 0, [1, "n"]])) != nil &&
+            !((xaAirFactPeerP(["len-lin", 3])) != nil)) {
             return b1
         } else {
             return ("fact-dyn-peer", b1)
         }
     }())
     let p0 = xaAirParseStr(xaW13StSrc(0))
-    let b3 = ((p0.0 != nil && (xaAirVerifyModOpts(p0.1, true)).0 != nil) ? b2 : ("clean-fixture", b2))
+    let b3 = ((p0.0 != nil && ((xaAirVerifyModOpts(p0.1, true)).0) != nil) ? b2 : ("clean-fixture", b2))
     let b5 = xaW13StRejectChecks(
         [
             [1, "reserved (abi ...) clause", "abi-clause"],
@@ -3850,7 +3850,7 @@ func xaW13StAirChecks(_ bad: Any?) -> Any? {
         b3
     )
     let p3 = xaAirParseStr(xaW13StSrc(3))
-    if (p3.0 != nil && !((xaAirVerifyModOpts(p3.1, true)).0 != nil)) {
+    if (p3.0 != nil && !(((xaAirVerifyModOpts(p3.1, true)).0) != nil)) {
         return b5
     } else {
         return ("sdot-typing", b5)
@@ -3952,11 +3952,11 @@ func xaW13StBeChecks(_ bad: Any?) -> Any? {
         }
     }())
     let b4 = ({
-        if (xaW13StRaisesP({ xaInstSize([999, 0, 1], 0) }, "Unknown x86-64 MIR opcode: 999") != nil &&
-            xaW13StRaisesP({ xaEncInstRaw([999, 0, 1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
-            xaW13StRaisesP({ xaEncInstRaw([146, 0, 1], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
-            xaW13StRaisesP({ xaEncInstRaw([-1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
-            xaW13StRaisesP({ xaGasInst([999, 0, 1, 2]) }, "Unknown x86-64 MIR opcode") != nil &&
+        if ((xaW13StRaisesP({ xaInstSize([999, 0, 1], 0) }, "Unknown x86-64 MIR opcode: 999")) != nil &&
+            (xaW13StRaisesP({ xaEncInstRaw([999, 0, 1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode")) != nil &&
+            (xaW13StRaisesP({ xaEncInstRaw([146, 0, 1], 0, [:], nil) }, "Unknown x86-64 MIR opcode")) != nil &&
+            (xaW13StRaisesP({ xaEncInstRaw([-1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode")) != nil &&
+            (xaW13StRaisesP({ xaGasInst([999, 0, 1, 2]) }, "Unknown x86-64 MIR opcode")) != nil &&
             xaInstSize([66, 1], 0) == 3 &&
             xaEncChunksLen(xaEncInstRaw([66, 1], 0, [:], nil), 0) == 3 &&
             xaGasInst([37, 1, 2]) == "  imul rcx, rdx\n") {
@@ -4009,10 +4009,10 @@ func xaW13StLayoutChecks(_ bad: Any?) -> Any? {
         xaAirIntRetSlot(la, 2) == ["gpr", "x1"] &&
         xaAirIntRetSlot(lx, 4) == ["mv-root", 0] &&
         xaAirIntRetSlot(lx, 5) == ["fp", "xmm0"] &&
-        xaAirIntFpArgRegP(nil, 7) != nil &&
-        !(xaAirIntFpArgRegP(nil, 8) != nil) &&
-        xaAirIntFpArgRegP(la, 7) != nil &&
-        !(xaAirIntFpRetRegP(la, 8) != nil) &&
+        (xaAirIntFpArgRegP(nil, 7)) != nil &&
+        !((xaAirIntFpArgRegP(nil, 8)) != nil) &&
+        (xaAirIntFpArgRegP(la, 7)) != nil &&
+        !((xaAirIntFpRetRegP(la, 8)) != nil) &&
         (xaAirIntCallLayout(nil, a64)) == nil)
     if ok != nil {
         return bad
@@ -4153,7 +4153,7 @@ private func xaAirShakeScanU(_ stk: Any?, _ work: Any?, _ funs: Any?, _ vis: [An
             } else {
                 let nm = symbolToString(expr)
                 let ns: [AnyHashable: Any] = seen.merging([expr: true]) { _, new in new } // !unique
-                if (xaSbHasP(nm, funs) != nil && !(vis.index(forKey: nm) != nil)) {
+                if ((xaSbHasP(nm, funs)) != nil && !(vis.index(forKey: nm) != nil)) {
                     return xaAirShakeScanU(rem, (nm, work), funs, vis.merging([nm: true]) { _, new in new }, ns, stopAt)
                 } else {
                     return xaAirShakeScanU(rem, work, funs, vis, ns, stopAt)
@@ -4170,7 +4170,7 @@ private func xaAirShakeScanU(_ stk: Any?, _ work: Any?, _ funs: Any?, _ vis: [An
                 return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
             } else if (hd == "__xa_ffi_cb" && pairp(args) && stringp(args.0)) {
                 let nm = args.0
-                if (xaSbHasP(nm, funs) != nil && !(vis.index(forKey: nm) != nil)) {
+                if ((xaSbHasP(nm, funs)) != nil && !(vis.index(forKey: nm) != nil)) {
                     return xaAirShakeScanU(rem, (nm, work), funs, vis.merging([nm: true]) { _, new in new }, seen, stopAt)
                 } else {
                     return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
@@ -4208,7 +4208,7 @@ private func xaAirShakeScanU(_ stk: Any?, _ work: Any?, _ funs: Any?, _ vis: [An
                 } else {
                     let nm = symbolToString(hd)
                     let ns: [AnyHashable: Any] = seen.merging([hd: true]) { _, new in new } // !unique
-                    if (xaSbHasP(nm, funs) != nil && !(vis.index(forKey: nm) != nil)) {
+                    if ((xaSbHasP(nm, funs)) != nil && !(vis.index(forKey: nm) != nil)) {
                         return xaAirShakeScanU(s1, (nm, work), funs, vis.merging([nm: true]) { _, new in new }, ns, stopAt)
                     } else {
                         return xaAirShakeScanU(s1, work, funs, vis, ns, stopAt)
@@ -4224,7 +4224,7 @@ private func xaAirShakeScanU(_ stk: Any?, _ work: Any?, _ funs: Any?, _ vis: [An
 private func xaAirShakeSeed2U(_ names1: Any?, _ names2: Any?, _ tops: Any?, _ funs: Any?, _ vis: [AnyHashable: Any], _ work: Any?, _ stopAt: Int64) -> Any? {
     if pairp(names1) {
         let nm = names1.0
-        if (xaSbHasP(nm, funs) != nil && !(vis.index(forKey: nm) != nil)) {
+        if ((xaSbHasP(nm, funs)) != nil && !(vis.index(forKey: nm) != nil)) {
             return xaAirShakeSeed2U(
                 names1.1,
                 names2,
@@ -4239,7 +4239,7 @@ private func xaAirShakeSeed2U(_ names1: Any?, _ names2: Any?, _ tops: Any?, _ fu
         }
     } else if pairp(names2) {
         let nm = names2.0
-        if (xaSbHasP(nm, funs) != nil && !(vis.index(forKey: nm) != nil)) {
+        if ((xaSbHasP(nm, funs)) != nil && !(vis.index(forKey: nm) != nil)) {
             return xaAirShakeSeed2U(
                 nil,
                 names2.1,

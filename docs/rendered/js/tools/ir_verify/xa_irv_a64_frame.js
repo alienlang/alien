@@ -2850,9 +2850,9 @@ function xavA64DeadSpillP(ins, st) {
                             ? (
                               (((al_at(st, 17n) | (al_at(st, 18n) | al_at(st, 19n))) & xavBit(r)) === 0n)
                                 ? (
-                                  (!(al_at(st, 14n)).has(r))
+                                  (!((al_at(st, 14n)).has(r)))
                                     ? (
-                                      (!(al_at(st, 15n)).has(r))
+                                      (!((al_at(st, 15n)).has(r)))
                                         ? (
                                           al_truthy(fixnump(xavI2(ins)))
                                             ? (

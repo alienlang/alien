@@ -59,7 +59,7 @@ object AcrTlsAsn1 {
     // Match a DNS host against any presented dNSName SAN identity via x509_ext.
     private fun hostnameDnsAnyMatch(host: String, names: List<String>): Boolean {
         return (names != null &&
-            (Xext.x509MatchHostname(names.first, host) != null || hostnameDnsAnyMatch(host, names.second)))
+            ((Xext.x509MatchHostname(names.first, host)) != null || hostnameDnsAnyMatch(host, names.second)))
     }
 
     // Match an IP literal against any presented iPAddress SAN identity.
@@ -395,14 +395,14 @@ object AcrTlsAsn1 {
             (x509BcProbe(listOf(48L, 5L, 1L, 1L, 255L, 255L, 255L), null)) == null &&
             (x509BcProbe(listOf(48L, 8L, 1L, 1L, 255L, 2L, 1L, 0L, 5L, 0L), null)) == null &&
             (x509BcProbe(listOf(48L, 3L, 4L, 1L, 0L), null)) == null &&
-            !(Xext.x509MatchHostname("*.com.", "bank.com.") != null) &&
-            !(Xext.x509MatchHostname("*.com", "bank.com") != null) &&
-            !(Xext.x509MatchHostname("*..com", "a..com") != null) &&
-            !(Xext.x509MatchHostname("*.*.com", "a.b.com") != null) &&
-            !(Xext.x509MatchHostname("127.0.0.1.", "127.0.0.1.") != null) &&
-            !(Xext.x509MatchHostname("www.example.com", "www.example.com..") != null) &&
-            Xext.x509MatchHostname("www.example.com", "www.example.com.") != null &&
-            Xext.x509MatchHostname("*.example.com.", "a.example.com") != null &&
+            !((Xext.x509MatchHostname("*.com.", "bank.com.")) != null) &&
+            !((Xext.x509MatchHostname("*.com", "bank.com")) != null) &&
+            !((Xext.x509MatchHostname("*..com", "a..com")) != null) &&
+            !((Xext.x509MatchHostname("*.*.com", "a.b.com")) != null) &&
+            !((Xext.x509MatchHostname("127.0.0.1.", "127.0.0.1.")) != null) &&
+            !((Xext.x509MatchHostname("www.example.com", "www.example.com..")) != null) &&
+            (Xext.x509MatchHostname("www.example.com", "www.example.com.")) != null &&
+            (Xext.x509MatchHostname("*.example.com.", "a.example.com")) != null &&
             v6 != null &&
             v6 == parseIpLiteral("0:0:0:0:0:ffff:7f00:1") &&
             parseIpLiteral("[::1.2.3.4]") != null &&

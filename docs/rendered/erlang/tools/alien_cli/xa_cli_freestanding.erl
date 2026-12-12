@@ -1003,15 +1003,28 @@ xac_lean_alien_s_pre_err(Opts) ->
                                                     false -> case ((not (OutP =:= nil orelse OutP =:= [])) andalso
                                                         ((al_len(OutP) =:= 0) orelse al_truthy(xac_has_bad_path_ctrl_p(OutP)))) of
                                                         true -> al_cons("lean", ("invalid --out path: " ++ OutP));
-                                                        false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso
-                                                            (not (OutP =:= nil orelse OutP =:= [])) andalso
-                                                            al_truthy(xac_fs_paths_alias_p(FileP, OutP))) of
-                                                            true -> al_cons("lean", ("path alias: --file and --out refer to the same path (" ++ FileP ++ ")"));
-                                                            false -> case ((not (Srcs =:= nil orelse Srcs =:= [])) andalso
-                                                                (not (OutP =:= nil orelse OutP =:= [])) andalso
-                                                                (not al_null(xac_lean_sources_alias_err(Srcs, OutP)))) of
-                                                                true -> al_cons("lean", xac_lean_sources_alias_err(Srcs, OutP));
-                                                                false -> nil
+                                                        false -> case ((not (OutP =:= nil orelse OutP =:= [])) andalso
+                                                            (not al_truthy(maps:get("check", Opts, nil))) andalso
+                                                            (not al_null(xac_path_symlink_hit(OutP)))) of
+                                                            true -> al_cons("lean", ("Security error: refusing symlinked --out path: " ++ xac_path_symlink_hit(OutP)));
+                                                            false -> case ((not (OutP =:= nil orelse OutP =:= [])) andalso
+                                                                (not al_truthy(maps:get("check", Opts, nil))) andalso
+                                                                al_truthy(begin
+                                                                    St = xac_try_stat(OutP),
+                                                                    case al_truthy(St) of true -> al_nth(3, St); false -> nil end
+                                                                end)) of
+                                                                true -> al_cons("lean", ("--out path is a directory: " ++ OutP));
+                                                                false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso
+                                                                    (not (OutP =:= nil orelse OutP =:= [])) andalso
+                                                                    al_truthy(xac_fs_paths_alias_p(FileP, OutP))) of
+                                                                    true -> al_cons("lean", ("path alias: --file and --out refer to the same path (" ++ FileP ++ ")"));
+                                                                    false -> case ((not (Srcs =:= nil orelse Srcs =:= [])) andalso
+                                                                        (not (OutP =:= nil orelse OutP =:= [])) andalso
+                                                                        (not al_null(xac_lean_sources_alias_err(Srcs, OutP)))) of
+                                                                        true -> al_cons("lean", xac_lean_sources_alias_err(Srcs, OutP));
+                                                                        false -> nil
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end

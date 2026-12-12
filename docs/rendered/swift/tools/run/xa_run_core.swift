@@ -557,7 +557,7 @@ func xarTryReadFile(_ path: String) -> XarResult {
         return (true, vecGetOr(r, 1, ""))
     } else {
         let ev = vecGetOr(r, 1, "read error")
-        return (nil, "cannot read " + path + ": " + (stringp(ev) ? ev : formatSexp(ev)))
+        return (nil, "cannot read " + path + ": " + ((stringp(ev) ? ev : formatSexp(ev))))
     }
 }
 
@@ -569,7 +569,7 @@ func xarTryMmapFile(_ path: String) -> XarResult {
         return (true, vecGetOr(r, 1, ""))
     } else {
         let ev = vecGetOr(r, 1, "read error")
-        return (nil, "cannot read " + path + ": " + (stringp(ev) ? ev : formatSexp(ev)))
+        return (nil, "cannot read " + path + ": " + ((stringp(ev) ? ev : formatSexp(ev))))
     }
 }
 
@@ -592,7 +592,7 @@ func xarProcEnvFindLoop(_ buf: Any?, _ pos: Any?, _ n: Any?, _ name: Any?, _ nle
         let nul = bytesFindByte(buf, pos, 0)
         let end = (nul < 0 ? n : nul)
         let elen = end - pos
-        if (elen > nlen && buf[pos + nlen] == 61 && stringEqAt(buf, pos, name) != nil) {
+        if (elen > nlen && buf[pos + nlen] == 61 && (stringEqAt(buf, pos, name)) != nil) {
             return (true, sub(buf, pos + (nlen + 1), end))
         } else {
             return xarProcEnvFindLoop(buf, end + 1, n, name, nlen)
@@ -642,9 +642,9 @@ func xarParseProcStatusLoop(_ buf: Any?, _ pos: Any?, _ n: Any?, _ uidLine: Any?
         let end = (nl < 0 ? n : nl)
         let llen = end - pos
         let nxt = (nl < 0 ? n : nl + 1)
-        if (uidLine == nil && llen >= 4 && stringEqAt(buf, pos, "Uid:") != nil) {
+        if (uidLine == nil && llen >= 4 && (stringEqAt(buf, pos, "Uid:")) != nil) {
             return xarParseProcStatusLoop(buf, nxt, n, sub(buf, pos + 4, end), capLine)
-        } else if (capLine == nil && llen >= 7 && stringEqAt(buf, pos, "CapEff:") != nil) {
+        } else if (capLine == nil && llen >= 7 && (stringEqAt(buf, pos, "CapEff:")) != nil) {
             return xarParseProcStatusLoop(buf, nxt, n, uidLine, sub(buf, pos + 7, end))
         } else {
             return xarParseProcStatusLoop(buf, nxt, n, uidLine, capLine)
@@ -782,7 +782,7 @@ func xarMountCollectLoop(_ buf: Any?, _ pos: Any?, _ n: Any?, _ p: Any?, _ plen:
             let mpE = bytesFindByte(buf, mpS, 32)
             if (mpE < 0 || mpE >= end) {
                 return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
-            } else if !(xarMountPrefixAtP(buf, mpS, mpE, p, plen) != nil) {
+            } else if !((xarMountPrefixAtP(buf, mpS, mpE, p, plen)) != nil) {
                 return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
             } else {
                 let sp0 = bytesFindByte(buf, pos, 32)
@@ -832,7 +832,7 @@ func xarMountFindRootLoop(_ xs: Any?, _ cands: Any?, _ root: Any?) -> Any? {
         let mid = m[0]
         let pid = m[1]
         let mlen = m[2]
-        if (mlen == 1 && (pid == mid || !(xarMountHasMidP(cands, pid) != nil))) {
+        if (mlen == 1 && (pid == mid || !((xarMountHasMidP(cands, pid)) != nil))) {
             if root != nil {
                 return nil
             } else {
@@ -1003,14 +1003,14 @@ func xarMountExecOkP(_ mntBuf: Any?, _ canonPath: Any?) -> Any? {
     } else {
         let opts = hit[3]
         let sbOpts = hit[5]
-        return (!(xarMountHasOptLoop(opts, 0, Int64(opts.count), "noexec", 6) != nil) &&
-            !(xarMountHasOptLoop(sbOpts, 0, Int64(sbOpts.count), "noexec", 6) != nil))
+        return (!((xarMountHasOptLoop(opts, 0, Int64(opts.count), "noexec", 6)) != nil) &&
+            !((xarMountHasOptLoop(sbOpts, 0, Int64(sbOpts.count), "noexec", 6)) != nil))
     }
 }
 
 /// Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
 func xarRegStatP(_ st: Any?) -> Any? {
-    return (st != nil && !(nth(3, st) != nil) && (nth(2, st) & 61440) == 32768)
+    return (st != nil && !((nth(3, st)) != nil) && (nth(2, st) & 61440) == 32768)
 }
 
 /// Check whether a sys-stat or sys-lstat tuple represents a directory (S_IFDIR).
@@ -1061,7 +1061,7 @@ func xarDirP(_ path: String) -> Bool {
 // !caps: (!fs-ro !try)
 func xarExecutableP(_ path: String) -> Bool {
     let st = xarTryStat(path)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Verify via sanitized shell test -x that the current user actually has execute permission on path.
@@ -1086,7 +1086,7 @@ func xarExecOkP(_ path: String, _ mnts: Any) -> Bool {
         return nil
     } else if (nth(2, st) & 73) == 73 {
         let rp = xarRealpath(path)
-        if (rp != nil && xarMountExecOkP(mnts, rp) != nil) {
+        if (rp != nil && (xarMountExecOkP(mnts, rp)) != nil) {
             return true
         } else {
             return xarExecOkSlowP(path)
@@ -2863,9 +2863,9 @@ func xarEntryDiagnostic(_ label: String, _ src: String, _ mods: [XarVecRes], _ m
             return pfx + "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and" + " the script would exit 0 without running it; add xa-cli-main to the export list"
         } else if cliKind == "priv" {
             return pfx + "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would" + " exit 0 without running it; define it with def"
-        } else if vecGetOr(sc, 1, nil) != nil {
+        } else if (vecGetOr(sc, 1, nil)) != nil {
             return pfx + "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;" + " define it at top level"
-        } else if (vecGetOr(sc, 2, nil) != nil && !(active != nil)) {
+        } else if ((vecGetOr(sc, 2, nil)) != nil && !(active != nil)) {
             return pfx + "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;" + " rename main to xa-cli-main" + hint + ", or run: alien --file " + label + " --run main"
         } else if (!(active != nil) && modsKnown && xarModsInertP(mods)) {
             return pfx + "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0" + " without running anything; define (def xa-cli-main () ...)" + hint
@@ -2929,11 +2929,11 @@ private func xarBuildKeyBodySha(_ src: String, _ mods: [XarVecRes]) -> String {
 /// Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
 private func xarComputeHintKeySha(_ opts: XarOpts, _ rp1: String, _ st1: Any, _ rp2: String, _ st2: Any, _ bodySha: String) -> String {
     let fastFp = rp1 + ":" + String(nth(0, st1)) + ":" + String(nth(1, st1)) + ":" + String(nth(2, st1)) + "\n" + rp2 + ":" + String(nth(0, st2)) + ":" + String(nth(1, st2)) + ":" + String(nth(2, st2))
-    let tier = (opts["o2", default: nil] != nil ? "O2" : "O1")
+    let tier = ((opts["o2", default: nil]) != nil ? "O2" : "O1")
     let tc = ({
-        if opts["no-typecheck", default: nil] != nil {
+        if (opts["no-typecheck", default: nil]) != nil {
             return "no-tc"
-        } else if opts["strict-types", default: nil] != nil {
+        } else if (opts["strict-types", default: nil]) != nil {
             return "strict"
         } else {
             return "tc"
@@ -2941,9 +2941,9 @@ private func xarComputeHintKeySha(_ opts: XarOpts, _ rp1: String, _ st1: Any, _ 
     }())
     let caps = opts["caps", default: nil]
     let capsK = (caps == nil ? "-" : "=" + caps)
-    let ccK = (opts["check-contracts", default: nil] != nil ? "1" : "0")
-    let fastK = (opts["fast", default: nil] != nil ? "1" : "0")
-    let shakeK = (opts["shake", default: nil] != nil ? "1" : "0")
+    let ccK = ((opts["check-contracts", default: nil]) != nil ? "1" : "0")
+    let fastK = ((opts["fast", default: nil]) != nil ? "1" : "0")
+    let shakeK = ((opts["shake", default: nil]) != nil ? "1" : "0")
     let parts = [
         "alien-run-hint-v2\n",
         "tier:",
@@ -2995,11 +2995,11 @@ func xarComputeHintKey(_ opts: XarOpts, _ rp1: String, _ st1: Any, _ rp2: String
 
 /// Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
 private func xarComputeCacheKeySha(_ opts: XarOpts, _ toolFp: String, _ bodySha: String) -> String {
-    let tier = (opts["o2", default: nil] != nil ? "O2" : "O1")
+    let tier = ((opts["o2", default: nil]) != nil ? "O2" : "O1")
     let tc = ({
-        if opts["no-typecheck", default: nil] != nil {
+        if (opts["no-typecheck", default: nil]) != nil {
             return "no-tc"
-        } else if opts["strict-types", default: nil] != nil {
+        } else if (opts["strict-types", default: nil]) != nil {
             return "strict"
         } else {
             return "tc"
@@ -3007,9 +3007,9 @@ private func xarComputeCacheKeySha(_ opts: XarOpts, _ toolFp: String, _ bodySha:
     }())
     let caps = opts["caps", default: nil]
     let capsK = (caps == nil ? "-" : "=" + caps)
-    let ccK = (opts["check-contracts", default: nil] != nil ? "1" : "0")
-    let fastK = (opts["fast", default: nil] != nil ? "1" : "0")
-    let shakeK = (opts["shake", default: nil] != nil ? "1" : "0")
+    let ccK = ((opts["check-contracts", default: nil]) != nil ? "1" : "0")
+    let fastK = ((opts["fast", default: nil]) != nil ? "1" : "0")
+    let shakeK = ((opts["shake", default: nil]) != nil ? "1" : "0")
     let parts = [
         "alien-run-v4\n",
         "tier:",

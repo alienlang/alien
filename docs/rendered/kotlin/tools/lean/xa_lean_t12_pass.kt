@@ -11,10 +11,10 @@ private fun xalT12DefunFormP(f: Any?): Boolean {
     return (pairp(f) &&
         xalProperListP(f) != null &&
         xalProperListLen(f) >= 4L &&
-        (xalnTagP(f, "def") != null ||
-            xalnTagP(f, "def-") != null ||
-            xalnTagP(f, "defun") != null ||
-            xalnTagP(f, "defun-local") != null))
+        ((xalnTagP(f, "def")) != null ||
+            (xalnTagP(f, "def-")) != null ||
+            (xalnTagP(f, "defun")) != null ||
+            (xalnTagP(f, "defun-local")) != null))
 }
 
 // Lowercased head name of a top-level form, or the empty string for anything unreadable.
@@ -48,7 +48,7 @@ private fun xalT12AliasKind(target: Any?, tmap: Any?): String? {
         xalT12SymsetKind(target) != null -> {
             return "symset"
         }
-        xalT12RefineFormP(target, tmap) != null -> {
+        (xalT12RefineFormP(target, tmap)) != null -> {
             return "refine"
         }
         else -> {
@@ -73,12 +73,12 @@ private fun xalT12CollectAliases(forms: Any?, tmap: Any?, acc: Map<Any?, Any?>):
             val nm = cadr(f)
             val target = nth(2L, f)
             val serr = xalT12SymtypeError(target)
-            val oerr = if (xalT12RefineFormP(target, tmap) != null) xalT12RefineOpenError(target) else null
+            val oerr = if ((xalT12RefineFormP(target, tmap)) != null) xalT12RefineOpenError(target) else null
             when {
                 serr != null -> {
                     return xalT12Err(serr)
                 }
-                xalT12RefineZeroPredP(target, tmap) != null -> {
+                (xalT12RefineZeroPredP(target, tmap)) != null -> {
                     return xalT12Err("Type error: refinement type alias " + nm.toString() + " declares a binder but no predicate: " + formatSexp(target))
                 }
                 oerr != null -> {
@@ -136,10 +136,10 @@ private fun xalT12ForwardPass(forms: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?
                 cadr(f) != null &&
                 !acc.containsKey(cadr(f)) &&
                 pairp(nth(2L, f)) &&
-                xalProperListP(nth(2L, f)) != null &&
+                (xalProperListP(nth(2L, f))) != null &&
                 symbolp((nth(2L, f)).first) &&
-                xalT18CompoundCtrHeadP(xalUnbangTypeStr((nth(2L, f)).first)) != null &&
-                xalT18HasRefAnywhereP(nth(2L, f), acc, null, 16L) != null) -> {
+                (xalT18CompoundCtrHeadP(xalUnbangTypeStr((nth(2L, f)).first))) != null &&
+                (xalT18HasRefAnywhereP(nth(2L, f), acc, null, 16L)) != null) -> {
                 return xalT12ForwardPass(forms.second, (acc + (cadr(f) to Pair("ctr", nth(2L, f)))))
             }
             else -> {
@@ -173,7 +173,7 @@ private fun xalT12ResolveRefine(ty: Any?, amap: Map<Any?, Any?>, tmap: Any?, act
         depth <= 0L -> {
             return xalT12Err("Type error: refinement type alias expansion depth exceeded")
         }
-        !(xalT12RefineFormP(ty, tmap) != null) -> {
+        !((xalT12RefineFormP(ty, tmap)) != null) -> {
             return xalT12Err("Type error: malformed refinement type " + formatSexp(ty))
         }
         else -> {
@@ -302,13 +302,13 @@ private fun xalT12RwType(ty: Any?, subject: Any?, amap: Map<Any?, Any?>, tmap: A
         xalT12SymsetKind(ty) != null -> {
             return xalT12SymSubject(ty, subject)
         }
-        xalT12RefineFormP(ty, tmap) != null -> {
+        (xalT12RefineFormP(ty, tmap)) != null -> {
             return listOf(
                 null,
                 "Type error: inline refinement type " + formatSexp(ty) + " is not allowed in parameter or return position; declare a (type ...) alias"
             )
         }
-        xalT12RefineZeroPredP(ty, tmap) != null -> {
+        (xalT12RefineZeroPredP(ty, tmap)) != null -> {
             return listOf(
                 null,
                 "Type error: refinement type declares a binder but no predicate: " + formatSexp(ty)
@@ -452,7 +452,7 @@ private fun xalT12RwFieldType(ty: Any?, amap: Map<Any?, Any?>, tmap: Any?): List
                 listOf(xalT12SymsetFact(xalT12SymsetMembers(xalT12SymsetKind(ty)), b, null))
             )
         }
-        (xalT12RefineFormP(ty, tmap) != null &&
+        ((xalT12RefineFormP(ty, tmap)) != null &&
             (xalT12LookupAlias(ty.first, amap, tmap)) != null &&
             (xalT12LookupAlias(ty.first, amap, tmap)).first == "refine") -> {
             return listOf(
@@ -460,10 +460,10 @@ private fun xalT12RwFieldType(ty: Any?, amap: Map<Any?, Any?>, tmap: Any?): List
                 "Type error: inline refined field may not refine the refinement alias " + ty.first.toString() + "; declare a named (type ...) chain instead"
             )
         }
-        (xalT12RefineFormP(ty, tmap) != null && xalT12RefineOpenError(ty) != null) -> {
+        ((xalT12RefineFormP(ty, tmap)) != null && xalT12RefineOpenError(ty) != null) -> {
             return listOf(null, xalT12RefineOpenError(ty))
         }
-        xalT12RefineFormP(ty, tmap) != null -> {
+        (xalT12RefineFormP(ty, tmap)) != null -> {
             val r = xalT12ResolveRefine(ty, amap, tmap, emptyMap(), 32L)
             if (r.first == null) {
                 return listOf(null, r.second)
@@ -471,7 +471,7 @@ private fun xalT12RwFieldType(ty: Any?, amap: Map<Any?, Any?>, tmap: Any?): List
                 return listOf("ok", r.second.first, cadr(ty), r.second.second)
             }
         }
-        xalT12RefineZeroPredP(ty, tmap) != null -> {
+        (xalT12RefineZeroPredP(ty, tmap)) != null -> {
             return listOf(null, "Type error: refined field declares a binder but no predicate: " + formatSexp(ty))
         }
         (xalT18CheckFieldCtr(ty, amap, tmap)) != null -> {
@@ -722,7 +722,7 @@ private fun xalT12RestHasT12P(rest: Any?, amap: Map<Any?, Any?>, tmap: Any?): Bo
             val ty = cadr(rest.first)
             return ((xalT12LookupAlias(ty, amap, tmap)) != null ||
                 xalT12SymsetKind(ty) != null ||
-                xalT12RefineFormP(ty, tmap) != null)
+                (xalT12RefineFormP(ty, tmap)) != null)
         }
         else -> {
             return null
@@ -751,10 +751,10 @@ private fun xalT12NestedLenvarP(ty: Any?, topP: Boolean, tparams: Any?): Boolean
         }
         (!topP &&
             ((xalT12TypeLenvar(ty, tparams)) != null ||
-                run {
+                (run {
                     val p = xalT12VecTypeParts(ty)
                     (p != null && xalT21cLinShapeP(p.second) != null)
-                } != null)) -> {
+                }) != null)) -> {
             return true
         }
         else -> {
@@ -846,7 +846,7 @@ private fun xalT12LenvarElemClash(types: Any?, lv: Any?, rawret: Any?): Boolean 
         !pairp(types) -> {
             return xalT12TyNonlenMentionsP(rawret, lv)
         }
-        xalT12TyNonlenMentionsP(types.first, lv) != null -> {
+        (xalT12TyNonlenMentionsP(types.first, lv)) != null -> {
             return true
         }
         else -> {
@@ -1309,7 +1309,7 @@ private fun xalT12NarrowSymof(condE: Any?, pol: Boolean, symof: Map<Any?, Any?>)
                     } else {
                         val ms = ent[1]
                         if (pol) {
-                            if (xalT12MemberP(nm, ms) != null) {
+                            if ((xalT12MemberP(nm, ms)) != null) {
                                 return (symof + (v to listOf(true, listOf(nm), true)))
                             } else {
                                 return symof
@@ -1728,7 +1728,7 @@ private fun xalT12RwDefun(f: Any?, amap: Map<Any?, Any?>, tmap: Any?, srefs: Map
 
 // Second half of the function rewrite: fact generation, body audits and reassembly.
 private fun xalT12RwDefunIn(f: Any?, hr: Any?, praw: Any?, tparams: Any?, hasret: Boolean, rawret: Any?, hascap: Boolean, rawcap: Any?, bforms: Any?, names: Any?, types: Any?, amap: Map<Any?, Any?>, tmap: Any?, srefs: Map<Any?, Any?>, crefs: Map<Any?, Any?>, decls: Map<Any?, Boolean>, lvsigs: Map<Any?, Any?>): Pair<Boolean, Any?> {
-    val lvr = if (xalT21cSigHasCompoundP(types, if (hasret) rawret else null) != null) xalT21cVlenSigFacts(names, types, if (hasret) rawret else null, tparams, hr[0].toString()) else xalT12LenvarLoop(tparams, names, types, if (hasret) rawret else null, tparams, null, null)
+    val lvr = if ((xalT21cSigHasCompoundP(types, if (hasret) rawret else null)) != null) xalT21cVlenSigFacts(names, types, if (hasret) rawret else null, tparams, hr[0].toString()) else xalT12LenvarLoop(tparams, names, types, if (hasret) rawret else null, tparams, null, null)
     val pr = xalT12RwParams(praw, amap, tmap, srefs, null, null)
     val rr = xalT12RwRet(if (hasret) rawret else null, amap, tmap, srefs)
     when {
@@ -1843,7 +1843,7 @@ private fun xalT12CollectLvsigs(forms: Any?, acc: Map<Any?, Any?>): Map<Any?, An
             return xalT12CollectLvsigs(forms.second, acc)
         } else {
             val hres = xalParseDefunHeaderChecked(cadr(f))
-            val pinfo = if (xalProperListP(nth(2L, f)) != null) xalParseParamListWith(nth(2L, f), true) else Pair(null, null)
+            val pinfo = if ((xalProperListP(nth(2L, f))) != null) xalParseParamListWith(nth(2L, f), true) else Pair(null, null)
             if (hres.first == null || pinfo.first == null || hres.second[1] == null) {
                 return xalT12CollectLvsigs(forms.second, acc)
             } else {
@@ -1961,7 +1961,7 @@ private fun xalT12CheckNested(forms: Any?): String? {
         val f = forms.first
         if (xalT12HeadName(f) == "type" &&
             xalProperListLen(f) == 3L &&
-            xalT12NestedSymlitP(nth(2L, f), true) != null) {
+            (xalT12NestedSymlitP(nth(2L, f), true)) != null) {
             return "Type error: singleton symbol type is only valid in parameter, return, field and " + "alias positions, not nested in " + formatSexp(nth(2L, f))
         } else {
             return xalT12CheckNested(forms.second)
@@ -2029,7 +2029,11 @@ private fun xalT12LetBinders(binds: Any?, counts: Map<Any?, Long>, als: Map<Any?
         val b = binds.first
         val lp = if (pairp(b) && xalProperListLen(b) == 2L) xalLetLhsParts(b.first) else null
         if (lp == null) {
-            return xalT12LetBinders(binds.second, xalT12Bump(counts, xalLetLhsSym(b.first)), als)
+            return xalT12LetBinders(
+                binds.second,
+                if (pairp(b)) xalT12Bump(counts, xalLetLhsSym(b.first)) else counts,
+                als
+            )
         } else {
             val v = lp[0]
             val rhs = cadr(b)
@@ -2231,7 +2235,7 @@ private fun xalT12BinderScan(stk: List<Any?>, tmap: Any?, blocked: Map<Any?, Boo
             !(xalProperListP(e) != null) -> {
                 return xalT12BinderScan(Pair(e.first, Pair(e.second, rem)), tmap, blocked, self)
             }
-            xalT12RefineFormP(e, tmap) != null -> {
+            (xalT12RefineFormP(e, tmap)) != null -> {
                 val msg = xalT12BinderScanOne(e, tmap, blocked, self)
                 if (msg == null) {
                     return xalT12BinderScan(rem, tmap, blocked, self)

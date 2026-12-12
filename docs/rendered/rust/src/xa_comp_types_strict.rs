@@ -370,7 +370,7 @@ pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
         } else if (!pairp(d)) {
             xa_gtyp_type_has_nt_loop(rem, st0, subst)
         } else if ((head(d) == "g") || (head(d) == "m")) {
-            if ((stringp(nth(1, d)) && (!(xa_nt_rep(nth(1, d), st0)).is_none())) ||
+            if ((stringp(nth(1, d)) && (!((xa_nt_rep(nth(1, d), st0)).is_none()))) ||
                 al_truthy(&(xa_gtyp_nom_nt_p(d, st0)))) {
                 true
             } else {
@@ -1590,7 +1590,7 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
                 symbolp(head(args_orig)) &&
                 (
                     (!head(args_orig).is_none()) &&
-                    (!(xa_sb_get(concat(" ?rest:", head(args_orig).to_string()), state[3])).is_none())
+                    (!((xa_sb_get(concat(" ?rest:", head(args_orig).to_string()), state[3])).is_none()))
                 )
             )
         );

@@ -323,7 +323,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+/// When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 [[nodiscard]] AlVal xa_air_rt_w1f_open_flags_routine() {
   return sexp(
     al_sym("routine"),
@@ -377,6 +378,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("and"), al_sym("af"), int64_t{128}), int64_t{0}),
+        sexp(al_sym("set!"), al_sym("kf"), sexp(al_sym("or"), al_sym("kf"), int64_t{2048}))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("and"), al_sym("af"), int64_t{384}), int64_t{0}),
+        sexp(al_sym("set!"), al_sym("kf"), sexp(al_sym("or"), al_sym("kf"), int64_t{256}))
+      ),
+      sexp(
         al_sym("ret"),
         sexp(
           al_sym("or"),
@@ -394,6 +405,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+/// When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 [[nodiscard]] AlVal xa_air_rt_w1f_fd_open_routine() {
   return sexp(
     al_sym("routine"),
@@ -479,6 +491,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("cpath"),
             al_sym("kf"),
             al_sym("am")
+          )
+        )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("and"),
+          sexp(al_sym(">="), al_sym("rc"), int64_t{0}),
+          sexp(al_sym("!="), sexp(al_sym("and"), al_sym("af"), int64_t{256}), int64_t{0})
+        ),
+        sexp(
+          al_sym("let*"),
+          sexp(
+            sexp(al_sym("st"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{48})),
+            sexp(
+              al_sym("src"),
+              al_sym("i64"),
+              sexp(al_sym("call"), "rt_w1s_stat_fd", al_sym("rc"), al_sym("st"))
+            ),
+            sexp(
+              al_sym("fmode"),
+              al_sym("i64"),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("<"), al_sym("src"), int64_t{0}),
+                int64_t{0},
+                sexp(al_sym("load"), al_sym("i64"), al_sym("st"), int64_t{0})
+              )
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("<"), al_sym("src"), int64_t{0}),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fmode"), int64_t{61440}), int64_t{32768})
+            ),
+            sexp(
+              al_sym("progn"),
+              sexp(al_sym("sys-void"), al_sym("close"), al_sym("rc")),
+              sexp(al_sym("set!"), al_sym("rc"), int64_t{-22})
+            )
           )
         )
       ),

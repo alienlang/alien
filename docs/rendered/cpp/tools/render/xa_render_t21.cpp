@@ -351,6 +351,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
+template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -980,7 +981,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+/// Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 // local
 [[nodiscard]] AlVal xar_t21_pat_rec_binders(auto fs, auto acc) {
   if (!al_is_pair(fs)) {
@@ -990,10 +991,24 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return xar_t21_pat_rec_binders(
       al_tail(fs),
       [&]() -> AlVal {
-        if (al_is_sym(f) && (al_len(al_str(f)) > int64_t{1}) && (al_at_c<0>(al_str(f)) == int64_t{58})) {
+        if (al_eq(f, al_sym("&open"))) {
+          return acc;
+        } else if (al_is_sym(f) && (al_len(al_str(f)) > int64_t{1}) && (al_at_c<0>(al_str(f)) == int64_t{58})) {
           return al_cons(al_sym(al_sub(al_str(f), int64_t{1}, al_len(al_str(f)))), acc);
-        } else if (al_is_pair(f) && al_is_pair(al_tail(f))) {
-          return xar_t21_pat_binders(al_head(al_tail(f)), acc);
+        } else if (al_is_pair(f)) {
+          const auto n = xar_proper_list_len(f);
+          const auto k = al_head(f);
+          const auto ks = al_if(al_is_sym(k), [&]() { return al_str(k); }, [&]() { return ""; });
+          const auto opt = (al_is_pair(al_tail(f)) && al_eq(al_head(al_tail(f)), al_sym(":opt")));
+          if ((n == int64_t{1}) && (al_len(ks) > int64_t{1}) && (al_at_c<0>(ks) == int64_t{58})) {
+            return al_cons(al_sym(al_sub(ks, int64_t{1}, al_len(ks))), acc);
+          } else if (al_truthy(opt) && al_is_pair(al_tail(al_tail(f)))) {
+            return xar_t21_pat_binders(al_nth(int64_t{2}, f), acc);
+          } else if ((!al_truthy(opt)) && al_is_pair(al_tail(f))) {
+            return xar_t21_pat_binders(al_head(al_tail(f)), acc);
+          } else {
+            return acc;
+          }
         } else {
           return acc;
         }

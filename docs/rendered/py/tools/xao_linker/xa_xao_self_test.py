@@ -58,7 +58,7 @@ def xal_emit_raw(code_rev: XalStrlist, cur_len: int, b: str):
 # Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 def xal_self_test_build_obj2() -> list[Any]:
     return xal_binds(
-        (c1(r1, l1))(xal_emit_rip(None, None, 0, xal_bytes_of([72, 141, 5]), "xg_const_val"))(
+        ((c1(r1, l1))(xal_emit_rip(None, None, 0, xal_bytes_of([72, 141, 5]), "xg_const_val")))(
             c2(l2)(xal_emit_raw(c1, l1, xal_bytes_of([72, 199, 0, 10, 0, 0, 0]))),
             (c3(r3, l3))(xal_emit_rip(c2, r1, l2, xal_bytes_of([72, 141, 5]), "xm_mut_accum")),
             c4(l4)(xal_emit_raw(c3, l3, xal_bytes_of([72, 199, 0, 2, 0, 0, 0, 195])))
@@ -70,7 +70,7 @@ def xal_self_test_build_obj2() -> list[Any]:
                         (
                             lambda fn_off:
                                 xal_binds(
-                                    (c6(r6, l6))(xal_emit_rip(c5, r3, fn_off, xal_bytes_of([72, 141, 53]), "obj2_glob_bounds"))(
+                                    ((c6(r6, l6))(xal_emit_rip(c5, r3, fn_off, xal_bytes_of([72, 141, 53]), "obj2_glob_bounds")))(
                                         c7(l7)(xal_emit_raw(c6, l6, xal_bytes_of([72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195]))),
                                         (c8(r8, l8))(xal_emit_rip(c7, r6, l7, xal_bytes_of([72, 141, 21]), "xg_const_val")),
                                         c9(l9)(xal_emit_raw(c8, l8, xal_bytes_of([72, 59, 86, 8, 115, 6, 184, 92, 0, 0, 0, 195, 72, 59, 86, 16, 114, 6, 184, 92, 0, 0, 0, 195]))),

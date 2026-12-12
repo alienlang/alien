@@ -714,7 +714,7 @@ def xav_a64_csp_air_tgt_err(prep: list[Any], pi: list[Any], m: list[Any], path: 
             al_eq(head(m), sym("blr")) or
             (al_eq(head(m), sym("bl")) and al_equal(xav_i1(m), "rt_call_clo"))
         )
-    ) if al_equal(op, "call.clo") else (True if al_truthy(member(op, ["call.ext", "call.ext.raw"])) else None))))
+    ) if (al_equal(op, "call.clo") or al_equal(op, "h.mv.call")) else (True if al_truthy(member(op, ["call.ext", "call.ext.raw"])) else None))))
     if al_truthy(ok):
         return None
     else:

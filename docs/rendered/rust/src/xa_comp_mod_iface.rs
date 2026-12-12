@@ -25,7 +25,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 /// when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
 pub fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
-    if (!(al_truthy(&(force_2)) || (!(xa_sb_get("xa-std-parse-lisp", local_set)).is_none()))) {
+    if (!(al_truthy(&(force_2)) || (!((xa_sb_get("xa-std-parse-lisp", local_set)).is_none())))) {
         None
     } else {
         reverse(
@@ -1494,7 +1494,7 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
         xa_xif_lenvec_ret_p(rawret).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
-        let res_is_tp = ((!fntpset.is_none()) && (!(xa_sb_has_p("result", fntpset)).is_none()));
+        let res_is_tp = ((!fntpset.is_none()) && (!((xa_sb_has_p("result", fntpset)).is_none())));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
         if (symbolp(t0) &&
             ((string_downcase(t0.to_string()) == "values") ||
@@ -4628,7 +4628,7 @@ pub fn xa_xao_mod_body_exp_mac_p(body: Val, exps: Val) -> Val {
                 let mnm = string_downcase((nth(1, f)).to_string());
                 let all_s = xa_umac_all_syms_loop(vec![tail(tail(tail(f)))], None);
                 if (al_truthy(&(xa_umac_reserved_p(mnm))) ||
-                    (!(xa_avl_get(mnm, exps)).is_none()) ||
+                    (!((xa_avl_get(mnm, exps)).is_none())) ||
                     al_truthy(&(xa_xao_sym_in_list_p("defmacro", all_s)))) {
                     true
                 } else {
@@ -4704,7 +4704,7 @@ pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
         let f = head(forms);
         if (pairp(f) && al_truthy(&(xa_proper_list_p(f))) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if (((hn == "def") || (hn == "defun")) && (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+            if (((hn == "def") || (hn == "defun")) && (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                 xa_xao_collect_pub_defs(tail(forms), xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), true, acc))
             } else if (((hn == "struct") || (hn == "defstruct")) &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
@@ -4750,7 +4750,7 @@ pub fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, 
         let it = head(todo);
         let nm = tail(it);
         let skip = if al_truthy(&(head(it))) {
-            if (!(xa_avl_get(nm, tmap)).is_none()) {
+            if (!((xa_avl_get(nm, tmap)).is_none())) {
                 true
             } else {
                 xa_str_in(
@@ -4771,10 +4771,10 @@ pub fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, 
                 )
             }
         } else {
-            if (!(xa_avl_get(nm, hmap)).is_none()) {
+            if (!((xa_avl_get(nm, hmap)).is_none())) {
                 true
             } else {
-                (if (!(xa_avl_get(nm, mmap)).is_none()) { true } else { xa_xao_special_form_p(nm) })
+                (if (!((xa_avl_get(nm, mmap)).is_none())) { true } else { xa_xao_special_form_p(nm) })
             }
         };
         xa_xao_collect_todo_ext_refs(tail(todo), hmap, tmap, mmap, (if al_truthy(&(skip)) { acc } else { xa_avl_put(nm, true, acc) }))
@@ -4850,7 +4850,7 @@ pub fn xa_xao_unit_prelude_slice(uforms: Val, uid_str: Val) -> Val {
         if tmacs0.is_none() {
             let pmr = (if al_truthy(&(hasm)) { xa_xao_priv_mac_ext_refs(u0, types_avl) } else { cons(None, None) });
             vec![vec![sym("xao-unit-pre"), types, mods, None, None, tail(pmr), pub_defs, head(pmr)]]
-        } else if (!(xa_xao_macgen_set(tmacs0, None)).is_none()) {
+        } else if (!((xa_xao_macgen_set(tmacs0, None)).is_none())) {
             vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
         } else {
             let pmr = (if al_truthy(&(hasm)) { xa_xao_priv_mac_ext_refs(u0, types_avl) } else { cons(None, None) });

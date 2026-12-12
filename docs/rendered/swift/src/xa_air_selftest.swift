@@ -129,7 +129,7 @@ func xaAirVPushUnvisited(_ succs: Any?, _ wl: Any?, _ visited: Any?) -> Any? {
         return (wl, visited)
     } else {
         let s = succs.0
-        if xaSbHasP(s, visited) != nil {
+        if (xaSbHasP(s, visited)) != nil {
             return xaAirVPushUnvisited(succs.1, wl, visited)
         } else {
             return xaAirVPushUnvisited(succs.1, (s, wl), xaSbPut(s, true, visited))
@@ -488,7 +488,7 @@ func xaAirVAddArenaDsts(_ dsts: Any?, _ ad: Any?, _ avals: Any?, _ killed: Any?)
         let nm = xaAirVDstName(d)
         let ty = xaAirVDstType(d)
         let k2 = xaAirVSetDel(nm, killed)
-        let a2 = ((ad > 0 && xaAirVTypeIsP(ty, "val") != nil) ? xaSbPut(nm, ad, avals) : avals)
+        let a2 = ((ad > 0 && (xaAirVTypeIsP(ty, "val")) != nil) ? xaSbPut(nm, ad, avals) : avals)
         return xaAirVAddArenaDsts(dsts.1, ad, a2, k2)
     }
 }
@@ -499,7 +499,7 @@ func xaAirVCheckKilledVars(_ vars: Any?, _ killed: Any?, _ emitP: Any?, _ fnName
         return errs
     } else {
         let vn = vars.0
-        if !(xaSbHasP(vn, killed) != nil) {
+        if !((xaSbHasP(vn, killed)) != nil) {
             return xaAirVCheckKilledVars(vars.1, killed, emitP, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckKilledVars(
@@ -714,9 +714,9 @@ func xaAirVArenaEdgeParams(_ argOps: Any?, _ params: Any?, _ tbAd: Any?, _ aout:
         let bty = xaAirVParamType(bp)
         if xaAirVOpTag(aop) == "var" {
             let anm = xaAirVOpArg1(aop)
-            let k2 = (!(xaSbHasP(anm, kout) != nil) ? kacc : xaSbPut(bnm, true, kacc))
+            let k2 = (!((xaSbHasP(anm, kout)) != nil) ? kacc : xaSbPut(bnm, true, kacc))
             let ad = xaSbGetVal(anm, aout)
-            let a2 = ((xaAirVTypeIsP(bty, "val") != nil && ad != nil) ? xaSbPut(bnm, ad, aacc) : aacc)
+            let a2 = (((xaAirVTypeIsP(bty, "val")) != nil && ad != nil) ? xaSbPut(bnm, ad, aacc) : aacc)
             return xaAirVArenaEdgeParams(argOps.1, params.1, tbAd, aout, kout, a2, k2)
         } else {
             return xaAirVArenaEdgeParams(argOps.1, params.1, tbAd, aout, kout, aacc, kacc)
@@ -757,8 +757,8 @@ func xaAirVPropArenaEdges(_ edges: Any?, _ aout: Any?, _ kout: Any?, _ blocks: A
         }())
         let newK = (seenP == nil ? edgeK : xaAirVSetUnion(oldKh.1, edgeK, orderedVars))
         let changed = (seenP == nil ||
-            !(xaAirVArenaValsEqP(oldAh.1, newA, orderedVars) != nil) ||
-            xaAirVSetGrewP(oldKh.1, newK) != nil)
+            !((xaAirVArenaValsEqP(oldAh.1, newA, orderedVars)) != nil) ||
+            (xaAirVSetGrewP(oldKh.1, newK)) != nil)
         let wp = (changed != nil ? xaAirVWlPush(tb, wl, inWl) : (wl, inWl))
         return xaAirVPropArenaEdges(
             edges.1,
@@ -959,7 +959,7 @@ func xaAirVArenaEmitBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rstackM: Any?,
 func xaAirVCheckUnreachRegions(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rstackM: Any?, _ blkidx: Any?, _ succsM: Any?, _ valtbl: Any?, _ fnName: Any?, _ errs: Any?) -> Any? {
     if b >= nb {
         return errs
-    } else if xaSbHasP(b, rstackM) != nil {
+    } else if (xaSbHasP(b, rstackM)) != nil {
         return xaAirVCheckUnreachRegions(blocks, b + 1, nb, rstackM, blkidx, succsM, valtbl, fnName, errs)
     } else {
         let blk = xaAirVBlkAt(blocks, b)
@@ -1060,7 +1060,7 @@ func xaAirVArgsAnyInMapP(_ args: Any?, _ m: Any?) -> Any? {
         return nil
     } else {
         let a = args.0
-        if (xaAirVOpTag(a) == "var" && xaSbHasP(xaAirVOpArg1(a), m) != nil) {
+        if (xaAirVOpTag(a) == "var" && (xaSbHasP(xaAirVOpArg1(a), m)) != nil) {
             return true
         } else {
             return xaAirVArgsAnyInMapP(args.1, m)
@@ -1076,7 +1076,7 @@ func xaAirVInstDefinesHeapPtrP(_ inst: Any?, _ hptrs: Any?) -> Any? {
         return nil
     } else if (opstr == "l.addr" || opstr == "l.alloc" || opstr == "l.alloc.fill") {
         return true
-    } else if xaAirVTypeIsP(xaAirVDstType(dsts.0), "ptr") != nil {
+    } else if (xaAirVTypeIsP(xaAirVDstType(dsts.0), "ptr")) != nil {
         return xaAirVArgsAnyInMapP(xaAirInstArgs(inst), hptrs)
     } else {
         return nil
@@ -1090,9 +1090,9 @@ func xaAirVHeapPtrInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ m: Any?, _ change
     } else {
         let inst = xaAirVInstAt(insts, i)
         let dsts = xaAirInstDsts(inst)
-        if (pairp(dsts) && xaAirVInstDefinesHeapPtrP(inst, m) != nil) {
+        if (pairp(dsts) && (xaAirVInstDefinesHeapPtrP(inst, m)) != nil) {
             let dnm = xaAirVDstName(dsts.0)
-            if !(xaSbHasP(dnm, m) != nil) {
+            if !((xaSbHasP(dnm, m)) != nil) {
                 return xaAirVHeapPtrInsts(insts, i + 1, n, xaSbPut(dnm, true, m), true)
             } else {
                 return xaAirVHeapPtrInsts(insts, i + 1, n, m, changed)
@@ -1111,8 +1111,8 @@ func xaAirVHeapPtrEdgeParams(_ argOps: Any?, _ params: Any?, _ hptrs: Any?, _ ch
         let aop = argOps.0
         let pname = xaAirVParamName(params.0)
         if (xaAirVOpTag(aop) == "var" &&
-            xaSbHasP(xaAirVOpArg1(aop), hptrs) != nil &&
-            !(xaSbHasP(pname, hptrs) != nil)) {
+            (xaSbHasP(xaAirVOpArg1(aop), hptrs)) != nil &&
+            !((xaSbHasP(pname, hptrs)) != nil)) {
             return xaAirVHeapPtrEdgeParams(argOps.1, params.1, xaSbPut(pname, true, hptrs), true)
         } else {
             return xaAirVHeapPtrEdgeParams(argOps.1, params.1, hptrs, changed)
@@ -1203,7 +1203,7 @@ func xaAirVWbValOps(_ opstr: Any?, _ args: Any?) -> Any? {
 func xaAirVAnyOpIsValP(_ ops: Any?, _ valtbl: Any?) -> Any? {
     if ops == nil {
         return nil
-    } else if xaAirVTypeIsP(xaAirVOpType(ops.0, valtbl), "val") != nil {
+    } else if (xaAirVTypeIsP(xaAirVOpType(ops.0, valtbl), "val")) != nil {
         return true
     } else {
         return xaAirVAnyOpIsValP(ops.1, valtbl)
@@ -1225,14 +1225,14 @@ func xaAirVCheckWbInst(_ inst: Any?, _ valtbl: Any?, _ hptrs: Any?, _ yset: Any?
             let rem = (hasTy != nil ? args.1 : args)
             let baseOp = (pairp(rem) ? rem.0 : nil)
             let valOps = xaAirVWbValOps(opstr, args)
-            let isValStore = (xaAirVTypeIsP(mty, "val") != nil || xaAirVAnyOpIsValP(valOps, valtbl) != nil)
+            let isValStore = ((xaAirVTypeIsP(mty, "val")) != nil || (xaAirVAnyOpIsValP(valOps, valtbl)) != nil)
             if (isValStore == nil || !(xaAirVOpTag(baseOp) == "var")) {
                 return errs
             } else {
                 let bname = xaAirVOpArg1(baseOp)
                 let bty = xaAirVValType(bname, valtbl)
-                let needsYoung = (xaAirVTypeIsP(bty, "val") != nil || xaSbHasP(bname, hptrs) != nil)
-                if (needsYoung != nil && !(xaSbHasP(bname, yset) != nil)) {
+                let needsYoung = ((xaAirVTypeIsP(bty, "val")) != nil || (xaSbHasP(bname, hptrs)) != nil)
+                if (needsYoung != nil && !((xaSbHasP(bname, yset)) != nil)) {
                     return xaAirVPushErr(
                         errs,
                         fnName,
@@ -1274,10 +1274,10 @@ func xaAirVCheckYoungDsts(_ dsts: Any?, _ opstr: Any?, _ args: Any?, _ valtbl: A
     } else {
         let dname = xaAirVDstName(dsts.0)
         let vfacts = xaAirVValFacts(dname, valtbl)
-        let hasY = (xaAirVHasFactP(vfacts, "young") != nil ||
-            xaAirVHasFactP(instFacts, "young") != nil ||
+        let hasY = ((xaAirVHasFactP(vfacts, "young")) != nil ||
+            (xaAirVHasFactP(instFacts, "young")) != nil ||
             (opstr == "h.refine" && xaAirVArgsHaveYoungFactP(args) != nil))
-        if (hasY != nil && !(xaSbHasP(dname, yset) != nil)) {
+        if (hasY != nil && !((xaSbHasP(dname, yset)) != nil)) {
             return xaAirVCheckYoungDsts(
                 dsts.1,
                 opstr,
@@ -1329,7 +1329,7 @@ func xaAirVStepYoungInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ yset: Any?, _ v
         let src = xaAirInstSrc(inst)
         let flags = xaAirVOpFlags(xaAirOpInfo(op))
         let e1 = (privP != nil ? errs : xaAirVCheckWbInst(inst, valtbl, hptrs, yset, emitP, fnName, blkName, errs))
-        let killsY = (xaAirVSafepointOpP(inst, opstr, flags, fnMap, privP) != nil ||
+        let killsY = ((xaAirVSafepointOpP(inst, opstr, flags, fnMap, privP)) != nil ||
             !((flags & 96) == 0) ||
             opstr == "h.arena.enter" ||
             opstr == "h.arena.exit")
@@ -1350,7 +1350,7 @@ func xaAirVStepYoungInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ yset: Any?, _ v
                 if (pairp(dsts) &&
                     pairp(args) &&
                     xaAirVOpTag(args.0) == "var" &&
-                    xaSbHasP(xaAirVOpArg1(args.0), y1) != nil) {
+                    (xaSbHasP(xaAirVOpArg1(args.0), y1)) != nil) {
                     return xaSbPut(xaAirVDstName(dsts.0), true, y1)
                 } else {
                     return y1
@@ -1384,7 +1384,7 @@ func xaAirVYoungEdgeParams(_ argOps: Any?, _ params: Any?, _ yout: Any?, _ m: An
     } else {
         let aop = argOps.0
         let pname = xaAirVParamName(params.0)
-        if (xaAirVOpTag(aop) == "var" && xaSbHasP(xaAirVOpArg1(aop), yout) != nil) {
+        if (xaAirVOpTag(aop) == "var" && (xaSbHasP(xaAirVOpArg1(aop), yout)) != nil) {
             return xaAirVYoungEdgeParams(argOps.1, params.1, yout, xaSbPut(pname, true, m))
         } else {
             return xaAirVYoungEdgeParams(argOps.1, params.1, yout, m)
@@ -1464,7 +1464,7 @@ func xaAirVYoungDfLoop(_ wl: Any?, _ inWl: Any?, _ blocks: Any?, _ succsM: Any?,
         }())
         let oldYinH = xaSbGet(b, yinM)
         let oldYoutH = xaSbGet(b, youtM)
-        let needRun = (oldYoutH == nil || oldYinH == nil || !(xaAirVSetEqP(oldYinH.1, newYin, orderedVars) != nil))
+        let needRun = (oldYoutH == nil || oldYinH == nil || !((xaAirVSetEqP(oldYinH.1, newYin, orderedVars)) != nil))
         if needRun == nil {
             return xaAirVYoungDfLoop(
                 remWl,
@@ -1498,7 +1498,7 @@ func xaAirVYoungDfLoop(_ wl: Any?, _ inWl: Any?, _ blocks: Any?, _ succsM: Any?,
             )
             let newYout = sres.0
             let succs = xaSbGetVal(b, succsM)
-            let wp = ((oldYoutH == nil || !(xaAirVSetEqP(oldYoutH.1, newYout, orderedVars) != nil)) ? xaAirVWlPushList(succs, remWl, remIwl) : (remWl, remIwl))
+            let wp = ((oldYoutH == nil || !((xaAirVSetEqP(oldYoutH.1, newYout, orderedVars)) != nil)) ? xaAirVWlPushList(succs, remWl, remIwl) : (remWl, remIwl))
             return xaAirVYoungDfLoop(
                 wp.0,
                 wp.1,
@@ -1526,8 +1526,8 @@ func xaAirVCheckYoungBlkParams(_ params: Any?, _ yin: Any?, _ valtbl: Any?, _ fn
         let nm = xaAirVParamName(p)
         let pfacts = xaAirVParamFacts(p)
         let vfacts = xaAirVValFacts(nm, valtbl)
-        let hasY = (xaAirVHasFactP(pfacts, "young") != nil || xaAirVHasFactP(vfacts, "young") != nil)
-        if (hasY != nil && !(xaSbHasP(nm, yin) != nil)) {
+        let hasY = ((xaAirVHasFactP(pfacts, "young")) != nil || (xaAirVHasFactP(vfacts, "young")) != nil)
+        if (hasY != nil && !((xaSbHasP(nm, yin)) != nil)) {
             return xaAirVCheckYoungBlkParams(
                 params.1,
                 yin,
@@ -1556,7 +1556,7 @@ func xaAirVYoungEmitBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?, 
         let blk = xaAirVBlkAt(blocks, b)
         let bname = xaAirBlkName(blk)
         let yin = ({
-            if !(xaSbHasP(b, rpoNum) != nil) {
+            if !((xaSbHasP(b, rpoNum)) != nil) {
                 return [:]
             } else {
                 let h = xaSbGet(b, yinM)
@@ -1629,7 +1629,7 @@ func xaAirVCheckP1Vars(_ vars: Any?, _ poisoned: Any?, _ emitP: Any?, _ fnName: 
         return errs
     } else {
         let vn = vars.0
-        if !(xaSbHasP(vn, poisoned) != nil) {
+        if !((xaSbHasP(vn, poisoned)) != nil) {
             return xaAirVCheckP1Vars(vars.1, poisoned, emitP, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckP1Vars(
@@ -1657,7 +1657,7 @@ func xaAirVCheckP1CallPtrs(_ vars: Any?, _ defd: Any?, _ emitP: Any?, _ opstr: A
         return errs
     } else {
         let vn = vars.0
-        if !(xaSbHasP(vn, defd) != nil) {
+        if !((xaSbHasP(vn, defd)) != nil) {
             return xaAirVCheckP1CallPtrs(vars.1, defd, emitP, opstr, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckP1CallPtrs(
@@ -1686,7 +1686,7 @@ func xaAirVPoisonAll(_ keys: Any?, _ defd: Any?, _ poisoned: Any?) -> Any? {
         return poisoned
     } else {
         let k = keys.0
-        if !(xaSbHasP(k, defd) != nil) {
+        if !((xaSbHasP(k, defd)) != nil) {
             return xaAirVPoisonAll(keys.1, defd, poisoned)
         } else {
             return xaAirVPoisonAll(keys.1, defd, xaSbPut(k, true, poisoned))
@@ -1700,7 +1700,7 @@ func xaAirVAddPtrDsts(_ dsts: Any?, _ defd: Any?) -> Any? {
         return defd
     } else {
         let d = dsts.0
-        let nd = (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != nil ? xaSbPut(xaAirVDstName(d), true, defd) : defd)
+        let nd = ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != nil ? xaSbPut(xaAirVDstName(d), true, defd) : defd)
         return xaAirVAddPtrDsts(dsts.1, nd)
     }
 }
@@ -1711,7 +1711,7 @@ func xaAirVPoisonPtrDsts(_ dsts: Any?, _ poisoned: Any?) -> Any? {
         return poisoned
     } else {
         let d = dsts.0
-        let np = (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != nil ? xaSbPut(xaAirVDstName(d), true, poisoned) : poisoned)
+        let np = ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != nil ? xaSbPut(xaAirVDstName(d), true, poisoned) : poisoned)
         return xaAirVPoisonPtrDsts(dsts.1, np)
     }
 }
@@ -1727,7 +1727,7 @@ func xaAirVP1StoresPtrP(_ opstr: Any?, _ args: Any?, _ defd: Any?) -> Any? {
     return (xaAirVPtrMemStoreOpP(opstr) != nil &&
         ({
             let v = xaAirVLastArg(args)
-            return (xaAirVOpTag(v) == "var" && xaSbHasP(xaAirVOpArg1(v), defd) != nil)
+            return (xaAirVOpTag(v) == "var" && (xaSbHasP(xaAirVOpArg1(v), defd)) != nil)
         }()) != nil)
 }
 
@@ -1789,7 +1789,7 @@ func xaAirVP1Run(_ fn: Any?, _ rpoNum: Any?, _ rstackM: Any?, _ fnMap: Any?, _ p
         return errs
     } else {
         let c1 = xaAirVP1ColAll(xaAirFnParams(fn), blocks, 0, nb, nil, nil, 0, nil, 0, nil, valtbl, [:], 1, nil)
-        if !(nth(2, c1) != nil) {
+        if !((nth(2, c1)) != nil) {
             return errs
         } else {
             let pmap = nth(0, c1)
@@ -1821,8 +1821,8 @@ func xaAirVP1EdgeParams(_ argOps: Any?, _ params: Any?, _ dout: Any?, _ pout: An
         let pname = xaAirVParamName(params.0)
         if xaAirVOpTag(aop) == "var" {
             let anm = xaAirVOpArg1(aop)
-            let d2 = (!(xaSbHasP(anm, dout) != nil) ? dacc : xaSbPut(pname, true, dacc))
-            let p2 = (!(xaSbHasP(anm, pout) != nil) ? pacc : xaSbPut(pname, true, pacc))
+            let d2 = (!((xaSbHasP(anm, dout)) != nil) ? dacc : xaSbPut(pname, true, dacc))
+            let p2 = (!((xaSbHasP(anm, pout)) != nil) ? pacc : xaSbPut(pname, true, pacc))
             return xaAirVP1EdgeParams(argOps.1, params.1, dout, pout, d2, p2)
         } else {
             return xaAirVP1EdgeParams(argOps.1, params.1, dout, pout, dacc, pacc)
@@ -1850,7 +1850,9 @@ func xaAirVP1PropEdges(_ edges: Any?, _ dout: Any?, _ pout: Any?, _ blocks: Any?
         let seenP = oldDh != nil
         let newD = (seenP == nil ? edgeD : xaAirVSetUnion(oldDh.1, edgeD, orderedVars))
         let newP = (seenP == nil ? edgeP : xaAirVSetUnion(oldPh.1, edgeP, orderedVars))
-        let changed = (seenP == nil || xaAirVSetGrewP(oldDh.1, newD) != nil || xaAirVSetGrewP(oldPh.1, newP) != nil)
+        let changed = (seenP == nil ||
+            (xaAirVSetGrewP(oldDh.1, newD)) != nil ||
+            (xaAirVSetGrewP(oldPh.1, newP)) != nil)
         let wp = (changed != nil ? xaAirVWlPush(tb, wl, inWl) : (wl, inWl))
         return xaAirVP1PropEdges(
             edges.1,
@@ -2140,7 +2142,7 @@ func xaAirVCheckReqOffs(_ req: Any?, _ wmap: Any?, _ anyP: Any?, _ pname: Any?, 
         )
     } else {
         let off = req.0
-        if !(xaSbHasP(off, wmap) != nil) {
+        if !((xaSbHasP(off, wmap)) != nil) {
             return xaAirVCheckReqOffs(
                 req.1,
                 wmap,
@@ -2174,7 +2176,7 @@ func xaAirVEmitUntaggedErrs(_ keys: Any?, _ untagged: Any?, _ msgSfx: Any?, _ fn
         return errs
     } else {
         let k = keys.0
-        if !(xaSbHasP(k, untagged) != nil) {
+        if !((xaSbHasP(k, untagged)) != nil) {
             return xaAirVEmitUntaggedErrs(keys.1, untagged, msgSfx, fnName, blkName, src, errs)
         } else {
             return xaAirVEmitUntaggedErrs(
@@ -2196,7 +2198,7 @@ func xaAirVCheckAllocImmArgs(_ opstr: Any?, _ args: Any?, _ valtbl: Any?, _ data
     let a1 = ((pairp(args) && pairp(args.1)) ? nth(1, args) : nil)
     let a2 = ((pairp(args) && pairp(args.1) && pairp(args.1.1)) ? nth(2, args) : nil)
     let isFill = opstr == "l.alloc.fill"
-    let fillValP = (isFill != nil && xaAirVOpIsValP(a2, valtbl, dataMap) != nil)
+    let fillValP = (isFill != nil && (xaAirVOpIsValP(a2, valtbl, dataMap)) != nil)
     let hasSz = xaAirVOpTag(a0) == "imm-i"
     let sz = (hasSz != nil ? xaAirVOpArg1(a0) : nil)
     let e1 = ({
@@ -2239,7 +2241,7 @@ func xaAirVCheckAllocImmArgs(_ opstr: Any?, _ args: Any?, _ valtbl: Any?, _ data
         let hsz = (hdr - kind) / 256
         let ea = (xaAirVHdrKindValidP(kind) != nil ? e1 : xaAirVPushErr(e1, fnName, blkName, src, opstr + " unknown header kind " + String(kind)))
         let ea2 = ({
-            if (xaAirVHdrKindValidP(kind) != nil && !(xaAirVHdrKindSizeOkP(kind, hsz) != nil)) {
+            if (xaAirVHdrKindValidP(kind) != nil && !((xaAirVHdrKindSizeOkP(kind, hsz)) != nil)) {
                 return xaAirVPushErr(
                     ea,
                     fnName,
@@ -2324,8 +2326,8 @@ func xaAirVCheckUntaggedStore(_ opstr: Any?, _ args: Any?, _ st: Any?, _ valtbl:
     let offOp = nth(2, mops)
     let valOp = nth(3, mops)
     let vty = xaAirVOpType(valOp, valtbl)
-    let valStoreOk = ((opstr == "l.store.wb" || mty == nil || xaAirVTypeIsP(mty, "val") != nil) &&
-        xaAirVOpIsValP(valOp, valtbl, dataMap) != nil)
+    let valStoreOk = ((opstr == "l.store.wb" || mty == nil || (xaAirVTypeIsP(mty, "val")) != nil) &&
+        (xaAirVOpIsValP(valOp, valtbl, dataMap)) != nil)
     let hdr = st.0
     let wmap = nth(1, st)
     let pref = nth(2, st)
@@ -2374,7 +2376,7 @@ func xaAirVCheckUntaggedStore(_ opstr: Any?, _ args: Any?, _ st: Any?, _ valtbl:
                 }
             }())
             return (st, e1)
-        } else if (hasHdr != nil && xaAirVHdrRangeHitsValP(kind, hsz, off, sw) != nil) {
+        } else if (hasHdr != nil && (xaAirVHdrRangeHitsValP(kind, hsz, off, sw)) != nil) {
             if (valStoreOk != nil && sw == 8 && (off % 8) == 0) {
                 return ([hdr, xaSbPut(off, true, wmap), pref], errs)
             } else {
@@ -2401,7 +2403,7 @@ func xaAirVCheckUntaggedStore(_ opstr: Any?, _ args: Any?, _ st: Any?, _ valtbl:
         } else if (privP == nil && hasHdr != nil && kind == 104 && off < 16) {
             if (off == 8 &&
                 sw == 8 &&
-                xaAirVTypeIsP(vty, "i64") != nil &&
+                (xaAirVTypeIsP(vty, "i64")) != nil &&
                 xaAirVOpTag(valOp) == "imm-i" &&
                 xaAirVOpArg1(valOp) >= 0 &&
                 xaAirVOpArg1(valOp) <= ((hsz - 16) / 8)) {
@@ -2466,7 +2468,7 @@ func xaAirVStepAllocInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _ u
                 pairp(args) &&
                 pairp(args.1) &&
                 pairp(args.1.1) &&
-                xaAirVOpIsValP(nth(2, args), valtbl, dataMap) != nil)
+                (xaAirVOpIsValP(nth(2, args), valtbl, dataMap)) != nil)
             let u2 = (pairp(dsts) ? xaSbPut(xaAirVDstName(dsts.0), [hdr, [:], prefilled], u1) : u1)
             return xaAirVStepAllocInsts(
                 insts,
@@ -2584,7 +2586,7 @@ func xaAirVStepAllocInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _ u
                             hdr >= 0 &&
                             (hdr % 8) == 0 &&
                             (hdr % 256) == 104 &&
-                            !(xaSbHasP("vec-len-ok", nth(1, st)) != nil)) {
+                            !((xaSbHasP("vec-len-ok", nth(1, st))) != nil)) {
                             return xaAirVPushErr(
                                 eTag,
                                 fnName,
@@ -2596,7 +2598,7 @@ func xaAirVStepAllocInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _ u
                             return eTag
                         }
                     }())
-                    let req = (nth(2, st) != nil ? nil : xaAirVReqInitOffsets(hdr))
+                    let req = ((nth(2, st)) != nil ? nil : xaAirVReqInitOffsets(hdr))
                     return xaAirVCheckReqOffs(req, nth(1, st), nth(2, st), pname, fnName, blkName, src, eVlen)
                 }
             }())
@@ -2620,7 +2622,9 @@ func xaAirVStepAllocInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _ u
         } else {
             let wbase = ((emitP != nil && privP == nil) ? xaAirVWriteBaseOp(opstr, args) : nil)
             let e0 = ({
-                if (wbase != nil && xaAirVOpTag(wbase) == "var" && xaSbHasP(xaAirVOpArg1(wbase), untagged) != nil) {
+                if (wbase != nil &&
+                    xaAirVOpTag(wbase) == "var" &&
+                    (xaSbHasP(xaAirVOpArg1(wbase), untagged)) != nil) {
                     return xaAirVPushErr(
                         errs,
                         fnName,
@@ -2698,7 +2702,7 @@ func xaAirVAllocMergeWmapLoop(_ offs: Any?, _ w1: Any?, _ w2: Any?, _ acc: Any?)
         return acc
     } else {
         let off = offs.0
-        if (xaSbHasP(off, w1) != nil && xaSbHasP(off, w2) != nil) {
+        if ((xaSbHasP(off, w1)) != nil && (xaSbHasP(off, w2)) != nil) {
             return xaAirVAllocMergeWmapLoop(offs.1, w1, w2, xaSbPut(off, true, acc))
         } else {
             return xaAirVAllocMergeWmapLoop(offs.1, w1, w2, acc)
@@ -2725,7 +2729,7 @@ func xaAirVAllocMergeOne(_ st1: Any?, _ st2: Any?) -> Any? {
     let w1 = nth(1, st1)
     let w2 = nth(1, st2)
     let w = xaAirVAllocMergeWmapLoop(mapKeys(w1), w1, w2, [:])
-    let anyp = (nth(2, st1) != nil && nth(2, st2) != nil)
+    let anyp = ((nth(2, st1)) != nil && (nth(2, st2)) != nil)
     return [hdr, w, anyp]
 }
 
@@ -2762,7 +2766,9 @@ func xaAirVAllocEqLoop(_ keys: Any?, _ u1: Any?, _ u2: Any?) -> Any? {
         } else if (s1 == nil || s2 == nil) {
             return nil
         } else {
-            if (s1.0 == s2.0 && nth(2, s1) == nth(2, s2) && xaAirVAllocWmapEqP(nth(1, s1), nth(1, s2)) != nil) {
+            if (s1.0 == s2.0 &&
+                nth(2, s1) == nth(2, s2) &&
+                (xaAirVAllocWmapEqP(nth(1, s1), nth(1, s2))) != nil) {
                 return xaAirVAllocEqLoop(keys.1, u1, u2)
             } else {
                 return nil
@@ -2827,7 +2833,7 @@ func xaAirVAllocPropEdges(_ edges: Any?, _ uout: Any?, _ blocks: Any?, _ uinM: A
                 return xaAirVAllocMergeLoop(mapKeys(edgeU), oldH.1, edgeU, oldH.1)
             }
         }())
-        let changed = (oldH == nil || !(xaAirVAllocEqP(oldH.1, newU, orderedVars) != nil))
+        let changed = (oldH == nil || !((xaAirVAllocEqP(oldH.1, newU, orderedVars)) != nil))
         let wp = (changed != nil ? xaAirVWlPush(tb, wl, inWl) : (wl, inWl))
         return xaAirVAllocPropEdges(edges.1, uout, blocks, xaSbPut(tb, newU, uinM), wp.0, wp.1, orderedVars)
     }
@@ -2905,7 +2911,7 @@ func xaAirVAllocEmitBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?, 
         let rh = xaSbGet(b, rstackM)
         let rstk = (rh == nil ? nil : rh.1)
         let ui = ({
-            if !(xaSbHasP(b, rpoNum) != nil) {
+            if !((xaSbHasP(b, rpoNum)) != nil) {
                 return [:]
             } else {
                 let h = xaSbGet(b, uinM)
@@ -2988,7 +2994,7 @@ func xaAirVSeedPtrParams(_ params: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
         let nm = xaAirVParamName(p)
         let ty = xaAirVParamType(p)
         let vty = xaAirVValType(nm, valtbl)
-        let nacc = ((xaAirVTypeIsP(ty, "ptr") != nil || xaAirVTypeIsP(vty, "ptr") != nil) ? xaSbPut(nm, true, acc) : acc)
+        let nacc = (((xaAirVTypeIsP(ty, "ptr")) != nil || (xaAirVTypeIsP(vty, "ptr")) != nil) ? xaSbPut(nm, true, acc) : acc)
         return xaAirVSeedPtrParams(params.1, valtbl, nacc)
     }
 }
@@ -3043,7 +3049,7 @@ func xaAirVCheckP1AndAlloc(_ fn: Any?, _ rpoNum: Any?, _ rstackM: Any?, _ fnMap:
 /// Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
 func xaAirVVarConsumedP(_ vn: Any?, _ consumed: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let root = xaAirVRefineRoot(vn, valtbl, blocks, [:], 0)
-    return (xaSbHasP(vn, consumed) != nil || xaSbHasP(root, consumed) != nil)
+    return ((xaSbHasP(vn, consumed)) != nil || (xaSbHasP(root, consumed)) != nil)
 }
 
 /// Emits diagnostics when an instruction or terminator reads a value already consumed by a reuse op.
@@ -3156,7 +3162,7 @@ func xaAirVStepConsumeInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _
                 if (pairp(cargs) && xaAirVOpTag(cargs.0) == "var") {
                     let xnm = xaAirVOpArg1(cargs.0)
                     let ea = ({
-                        if (xaAirVChainHasFactLoop(xnm, "unique", valtbl, blocks, [:], 0) != nil &&
+                        if ((xaAirVChainHasFactLoop(xnm, "unique", valtbl, blocks, [:], 0)) != nil &&
                             (xaAirVValConstOriginLoop(xnm, valtbl, blocks, [:], 0)) == nil) {
                             return e1
                         } else {
@@ -3171,7 +3177,7 @@ func xaAirVStepConsumeInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rstk: Any?, _
                     }())
                     let restVars = xaAirVCollectVarsWl(cargs.1, nil)
                     let eb = ({
-                        if xaAirVInListP(xnm, restVars) != nil {
+                        if (xaAirVInListP(xnm, restVars)) != nil {
                             return xaAirVPushErr(
                                 ea,
                                 fnName,
@@ -3323,7 +3329,7 @@ func xaAirVConsumeEdgeParams(_ argOps: Any?, _ params: Any?, _ cout: Any?, _ val
         let aop = argOps.0
         let pname = xaAirVParamName(params.0)
         if (xaAirVOpTag(aop) == "var" &&
-            xaAirVVarConsumedP(xaAirVOpArg1(aop), cout, valtbl, blocks) != nil) {
+            (xaAirVVarConsumedP(xaAirVOpArg1(aop), cout, valtbl, blocks)) != nil) {
             return xaAirVConsumeEdgeParams(argOps.1, params.1, cout, valtbl, blocks, xaSbPut(pname, true, acc))
         } else {
             return xaAirVConsumeEdgeParams(argOps.1, params.1, cout, valtbl, blocks, acc)
@@ -3344,7 +3350,7 @@ func xaAirVConsumeProp(_ edges: Any?, _ cout: Any?, _ blocks: Any?, _ cinM: Any?
         let edgeC = xaAirVConsumeEdgeParams(argOps, tparams, cout, valtbl, blocks, cclean)
         let oldH = xaSbGet(tb, cinM)
         let newC = (oldH == nil ? edgeC : xaAirVSetUnion(oldH.1, edgeC, orderedVars))
-        let changed = (oldH == nil || xaAirVSetGrewP(oldH.1, newC) != nil)
+        let changed = (oldH == nil || (xaAirVSetGrewP(oldH.1, newC)) != nil)
         let wp = (changed != nil ? xaAirVWlPush(tb, wl, inWl) : (wl, inWl))
         return xaAirVConsumeProp(
             edges.1,
@@ -3430,7 +3436,7 @@ func xaAirVConsumeEmitBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?
         let rh = xaSbGet(b, rstackM)
         let rstk = (rh == nil ? nil : rh.1)
         let ci = ({
-            if !(xaSbHasP(b, rpoNum) != nil) {
+            if !((xaSbHasP(b, rpoNum)) != nil) {
                 return [:]
             } else {
                 let h = xaSbGet(b, cinM)
@@ -3627,7 +3633,7 @@ func xaAirM4aCheckRejectMsg(_ cases: Any?, _ privOpt: Any?, _ errs: Any?) -> Any
                 let vr = xaAirVerifyModOpts(pr.1, privOpt)
                 if vr.0 != nil {
                     return (tag + ": expected reject, got pass", errs)
-                } else if xaAirM4aErrsHaveP(nth(1, vr), nth(2, c)) != nil {
+                } else if (xaAirM4aErrsHaveP(nth(1, vr), nth(2, c))) != nil {
                     return errs
                 } else {
                     return (xaCat3(tag, ": rejected without the expected error: ", String(nth(1, vr))), errs)
@@ -4383,7 +4389,7 @@ func xaAirM4aEffCapsCloStage(_ errs: Any?) -> Any? {
     let e1 = ({
         if !(vt.0 != nil) {
             return ("effcap-ext-dyn-thunk: expected pass, got " + String(nth(1, vt)), errs)
-        } else if (vs.0 != nil || !(xaAirM4aErrsHaveP(nth(1, vs), "call mk: requires 1") != nil)) {
+        } else if (vs.0 != nil || !((xaAirM4aErrsHaveP(nth(1, vs), "call mk: requires 1")) != nil)) {
             return ("effcap-ext-sibling: expected call mk: requires 1, got " + String(nth(1, vs)), errs)
         } else {
             return errs
@@ -4574,7 +4580,7 @@ private func xaAirM4aListP1Stage(_ acc: Any?) -> Any? {
     let e1 = ({
         if (pairp(rBad) &&
             rBad.0 == nil &&
-            xaAirM4aErrsHaveP(nth(1, rBad), "Rule P1 violation: ptr p1 used after a safepoint") != nil) {
+            (xaAirM4aErrsHaveP(nth(1, rBad), "Rule P1 violation: ptr p1 used after a safepoint")) != nil) {
             return acc
         } else {
             return (["list-form-p1-reject", rBad], acc)
@@ -4790,7 +4796,7 @@ func xaAirW13bSelftest() -> Any? {
             nth(0, rec0) == "abi-desc" &&
             stringp(wsym) &&
             Int64(wsym.count) > 24 &&
-            stringEqAt(wsym, 0, "__air_w_") != nil &&
+            (stringEqAt(wsym, 0, "__air_w_")) != nil &&
             sub(wsym, Int64(wsym.count) - 5, Int64(wsym.count)) == "_pt-x" &&
             nth(2, rec0) == ["params", [0, "f64", "fp", "xmm0"]] &&
             nth(3, rec0) == ["rets", [0, "f64", "fp", "xmm0"]] &&

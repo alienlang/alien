@@ -405,7 +405,7 @@ fun xaBeA64EmitPrologueOpts(fnLbl: Any?, aliases: Any?, noguardP: Any?, fr: Any?
     val savedRoots = xaBeA64FrSavedRoots(fr)
     val kRoots = xaListLen(savedRoots)
     val totBelow = xaBeA64FrTotBelow(fr)
-    val sbP = (!(noguardP != null) && xaCmodSandboxP(nth(2L, st)) != null)
+    val sbP = (!(noguardP != null) && (xaCmodSandboxP(nth(2L, st))) != null)
     val _sbFchk = if (sbP != null && totBelow > 32768L) error("Sandbox frame size limit exceeded") else true
     val _gcFchk = if (countedP != null) xaFrameSlotsCheck(nTot) else 0L
     val st0 = xaBeA64EmitEntryAliases(aliases, xaBeA64Emit(listOf("lbl", fnLbl), st))
@@ -489,7 +489,7 @@ fun xaBeA64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
         when {
             fpOrSimd != null -> {
                 when {
-                    xaAirIntFpArgRegP(null, fidx) != null -> {
+                    (xaAirIntFpArgRegP(null, fidx)) != null -> {
                         return xaBeA64EntryParamSplit(
                             params.second,
                             gidx,
@@ -505,7 +505,7 @@ fun xaBeA64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
                     }
                     else -> {
                         val nextEidx = eidx + (if (simdP != null) 2L else 1L)
-                        if (!(xaBeA64ExtraArgSlotOkP(eidx, rk) != null)) {
+                        if (!((xaBeA64ExtraArgSlotOkP(eidx, rk)) != null)) {
                             error("A64 entry extra-args overflow at slot " + eidx.toString())
                         } else {
                             return xaBeA64EntryParamSplit(
@@ -539,7 +539,7 @@ fun xaBeA64EntryParamSplit(params: Any?, gidx: Any?, fidx: Any?, eidx: Any?, loc
                 )
             }
             else -> {
-                if (!(xaBeA64ExtraArgSlotOkP(eidx, "gpr") != null)) {
+                if (!((xaBeA64ExtraArgSlotOkP(eidx, "gpr")) != null)) {
                     error("A64 entry extra-args overflow at slot " + eidx.toString())
                 } else {
                     return xaBeA64EntryParamSplit(
@@ -568,7 +568,7 @@ fun xaBeA64LoadExtraParamsLoop(extras: Any?, fr: Any?, st: Any?): Any? {
         val it = extras.first
         val eidx = nth(0L, it)
         val rk = nth(1L, it)
-        val _chk = if (xaBeA64ExtraArgSlotOkP(eidx, rk) != null) null else error("A64 callee extra-args overflow at slot " + eidx.toString())
+        val _chk = if ((xaBeA64ExtraArgSlotOkP(eidx, rk)) != null) null else error("A64 callee extra-args overflow at slot " + eidx.toString())
         val xloc = xaBeA64ResolveLocTyped(nth(2L, it), rk == "simd", fr)
         val off = 512L + (8L * eidx)
         val st1 = run {
@@ -845,13 +845,13 @@ fun xaBeA64EmitAluGpr(rrOp: Any?, kind: Any?, dstXloc: Any?, opA: Any?, opB: Any
         }
         (kind == "mul" &&
             rImmP != null &&
-            run {
+            (run {
                 val ra = if (lg >= 0L) lg else 16L
                 val __th_1 = if (lg >= 0L) st else xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, null, dataMap, st)
                 val __th_2 = xaBeA64TryMulImm(rD, ra, rImm, __th_1)
                 val __th_3 = __th_2 == null
                 !(__th_3 != null)
-            } != null) -> {
+            }) != null) -> {
             val ra = if (lg >= 0L) lg else 16L
             val s0 = if (lg >= 0L) st else xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, null, dataMap, st)
             val __th_1 = xaBeA64TryMulImm(rD, ra, rImm, s0)
@@ -1270,7 +1270,7 @@ fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: An
     val u32P = (!(signedP != null) &&
         !(remP != null) &&
         d0Ty.toString() == "i64" &&
-        xaBeA64AttrFlagP(attrs, "u32") != null)
+        (xaBeA64AttrFlagP(attrs, "u32")) != null)
     val wty = d0Ty.toString()
     val sub64P = (wty == "i8" || wty == "i16" || wty == "i32")
     val dg = xaBeA64OpGprId(dstXloc)
@@ -1666,7 +1666,7 @@ fun xaBeA64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
                 return xaBeA64LoadFromMem(dstXloc, mty, 16L, disp, fr, s1)
             }
         }
-        xaBeA64RegOffRegsOkP(bg, og) != null -> {
+        (xaBeA64RegOffRegsOkP(bg, og)) != null -> {
             return xaBeA64EmitRegoffLoad(dstXloc, mty, zextP, bg, og, 0L, fr, st)
         }
         xaBeA64RegOkP(og) != null -> {
@@ -1843,7 +1843,7 @@ fun xaBeA64StoreToMem(ty: Any?, baseReg: Any?, disp: Any?, opVal: Any?, atomP: A
                     val __th_4 = xaBeA64Emit(listOf("cset", 16L, "ne"), __th_3)
                     return xaBeA64EmitStoreOff("b", 16L, baseReg, disp, 17L, __th_4)
                 }
-                xaBeA64OffDirectP(disp, 1L) != null -> {
+                (xaBeA64OffDirectP(disp, 1L)) != null -> {
                     val __th_1 = st
                     val __th_2 = xaBeA64LoadOpGpr(opVal, 17L, locMap, vmap, fr, null, dataMap, __th_1)
                     val __th_3 = xaBeA64Emit(listOf("cmp-i", 17L, 0L), __th_2)
@@ -1893,7 +1893,7 @@ fun xaBeA64StoreToMem(ty: Any?, baseReg: Any?, disp: Any?, opVal: Any?, atomP: A
                     val __th_2 = xaBeA64LoadOpGpr(opVal, 16L, locMap, vmap, fr, null, dataMap, __th_1)
                     return xaBeA64EmitStoreOff(wk, 16L, baseReg, disp, 17L, __th_2)
                 }
-                xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != null -> {
+                (xaBeA64OffDirectP(disp, xaBeA64WkScale(wk))) != null -> {
                     val __th_1 = st
                     val __th_2 = xaBeA64LoadOpGpr(opVal, 17L, locMap, vmap, fr, null, dataMap, __th_1)
                     return xaBeA64EmitStoreOff(wk, 17L, baseReg, disp, 17L, __th_2)
@@ -1976,7 +1976,7 @@ fun xaBeA64EmitStore(args: Any?, atomP: Any?, locMap: Any?, vmap: Any?, fr: Any?
                 }
             }
             when {
-                xaBeA64RegOffRegsOkP(bg, og) != null -> {
+                (xaBeA64RegOffRegsOkP(bg, og)) != null -> {
                     when {
                         vg >= 0L -> {
                             return xaBeA64Emit(listOf(sop, vg, bg, og, 0L), st)
@@ -2211,7 +2211,7 @@ fun xaBeA64EmitLoadxEx(dstXloc: Any?, args: Any?, dty: Any?, zextP: Any?, locMap
     val scOk = (dispVal != null && (scVal == 1L || scVal == asz))
     val sbit = if (scVal == 1L) 0L else 1L
     when {
-        (scOk != null && xaBeA64RegOffRegsOkP(bg, ig) != null) -> {
+        (scOk != null && (xaBeA64RegOffRegsOkP(bg, ig)) != null) -> {
             val hasDisp = !(dispVal == 0L)
             val base = if (hasDisp != null) 16L else bg
             val st0 = if (hasDisp != null) xaBeA64EmitAddOff(16L, bg, dispVal, 17L, st) else st
@@ -2298,7 +2298,7 @@ fun xaBeA64EmitStorex(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr: An
     val vx = if (vVarP != null) xaBeA64OpFprId(vXloc) else -1L
     val zP = (xaAirVOpTag(opVal) == "imm-i" && xaAirVOpArg1(opVal) == 0L)
     when {
-        (scOk != null && xaBeA64RegOffRegsOkP(bg, ig) != null) -> {
+        (scOk != null && (xaBeA64RegOffRegsOkP(bg, ig)) != null) -> {
             val hasDisp = !(dispVal == 0L)
             val base = if (hasDisp != null) 16L else bg
             val vtmp = if (hasDisp != null) 17L else 16L
@@ -2499,7 +2499,7 @@ fun xaBeA64PairsMaxRaw(pairs: Any?, mx: Any?): Any? {
         pairs == null -> {
             return mx
         }
-        xaAirRaRawSlotP(nth(1L, pairs.first)) != null -> {
+        (xaAirRaRawSlotP(nth(1L, pairs.first))) != null -> {
             return xaBeA64PairsMaxRaw(pairs.second, xaBeA64Max2(mx, nth(1L, nth(1L, pairs.first))))
         }
         else -> {
@@ -2870,7 +2870,7 @@ private fun xaBeA64EmitAllocFillLoop(dstXloc: Any?, opHdr: Any?, valFillP: Any?,
         xaBeA64Emit(listOf("lbl", lfend), __th_11)
     }
     if (!(valFillP != null) ||
-        (xaAirVOpTag(opHdr) == "imm-i" && !(xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256L) != null))) {
+        (xaAirVOpTag(opHdr) == "imm-i" && !((xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256L)) != null))) {
         return xaBeA64StoreGpr(dstXloc, 0L, st7)
     } else {
         val lwbR = xaBeA64NewLbl(".Lalwb_", st7)
@@ -3071,7 +3071,7 @@ fun xaBeA64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
         when {
             fpOrSimd != null -> {
                 when {
-                    xaAirIntFpArgRegP(null, fidx) != null -> {
+                    (xaAirIntFpArgRegP(null, fidx)) != null -> {
                         val dstReg = nth(fidx, tfp)
                         if (tag == "var") {
                             val loc0 = xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)))
@@ -3103,7 +3103,7 @@ fun xaBeA64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
                             )
                         }
                     }
-                    !(xaBeA64ExtraArgSlotOkP(eidx, rk) != null) -> {
+                    !((xaBeA64ExtraArgSlotOkP(eidx, rk)) != null) -> {
                         error("A64 call extra-args overflow at slot " + eidx.toString())
                     }
                     else -> {
@@ -3154,7 +3154,7 @@ fun xaBeA64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
                 }
             }
             else -> {
-                if (!(xaBeA64ExtraArgSlotOkP(eidx, "gpr") != null)) {
+                if (!((xaBeA64ExtraArgSlotOkP(eidx, "gpr")) != null)) {
                     error("A64 call extra-args overflow at slot " + eidx.toString())
                 } else {
                     return xaBeA64SplitCallArgs(
@@ -3183,7 +3183,7 @@ fun xaBeA64StoreExtraCallArgsLoop(extras: Any?, lastC: Any?, locMap: Any?, vmap:
         val it = extras.first
         val eidx = nth(0L, it)
         val rk = nth(1L, it)
-        val _chk = if (xaBeA64ExtraArgSlotOkP(eidx, rk) != null) null else error("A64 call extra-args overflow at slot " + eidx.toString())
+        val _chk = if ((xaBeA64ExtraArgSlotOkP(eidx, rk)) != null) null else error("A64 call extra-args overflow at slot " + eidx.toString())
         val op = nth(2L, it)
         val off = 512L + (8L * eidx)
         val tag = xaAirVOpTag(op)
@@ -3509,7 +3509,7 @@ fun xaBeA64DstsNeedMvP(dsts: Any?, useCntM: Any?, seenG0: Any?): Any? {
             !(seenG0 != null) -> {
                 return xaBeA64DstsNeedMvP(dsts.second, useCntM, true)
             }
-            (useCntM == null || xaBeA64UseCntHas(useCntM, xaAirVDstName(d)) != null) -> {
+            (useCntM == null || (xaBeA64UseCntHas(useCntM, xaAirVDstName(d))) != null) -> {
                 return true
             }
             else -> {
@@ -3556,7 +3556,7 @@ fun xaBeA64EmitMvGprRecvCore(raLocs: Any?, xlocs: Any?, liveFlags: Any?, fr: Any
     val maxReg = if (n > 8L) 7L else n - 1L
     val rest8 = xaBeA64DropFirstN(xlocs, 8L)
     val rest8L = xaBeA64DropFirstN(liveFlags, 8L)
-    val need8plus = (xaListLen(rest8) > 4L || xaBeA64AnyLiveInNP(rest8L, 4L) != null)
+    val need8plus = (xaListLen(rest8) > 4L || (xaBeA64AnyLiveInNP(rest8L, 4L)) != null)
     val needClamp = xaBeA64AnyLiveInNP(liveFlags.second, maxReg)
     when {
         (!(needClamp != null) && !(need8plus != null)) -> {
@@ -3650,12 +3650,12 @@ fun xaBeA64SplitRecvDstsEx(dsts: Any?, locMap: Any?, vmap: Any?, fr: Any?, useCn
         val fpOrSimd = (rk == "fp" || rk == "simd")
         val vid = xaAirRaVmapGet(vmap, dname)
         val liveP = (xaBeA64FrLiveM(fr).containsKey(vid) &&
-            (useCntM == null || xaBeA64UseCntHas(useCntM, dname) != null))
+            (useCntM == null || (xaBeA64UseCntHas(useCntM, dname)) != null))
         val loc0 = xaBeA64RaLoc(locMap, vid)
         val loc = if (rk == "simd" && xaAirRaRawSlotP(loc0) != null) listOf("simd-slot", nth(1L, loc0)) else loc0
         val tfp = listOf("d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7")
         if (fpOrSimd != null) {
-            if (!(xaBeA64FpRetCountOkP(fidx + 1L) != null)) {
+            if (!((xaBeA64FpRetCountOkP(fidx + 1L)) != null)) {
                 error("A64 recv FP overflow: max 8 FP/SIMD return regs, got idx " + fidx.toString())
             } else {
                 val np = if (liveP != null) Pair(Pair(loc, nth(fidx, tfp)), fpPairs) else fpPairs
@@ -3789,7 +3789,7 @@ fun xaBeA64EmitCallCloEx(dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: A
     val opClo = args.first
     val cargs = args.second
     val argc = xaListLen(cargs)
-    if (argc <= 8L && xaListLen(dsts) <= 1L && xaBeA64ArgsAllGprP(cargs, valtbl) != null) {
+    if (argc <= 8L && xaListLen(dsts) <= 1L && (xaBeA64ArgsAllGprP(cargs, valtbl)) != null) {
         val lslowR = xaBeA64NewLbl(".Lccslw_", st)
         val lslow = lslowR.first
         val ldoneR = xaBeA64NewLbl(".Lccdn_", lslowR.second)
@@ -3838,7 +3838,7 @@ fun xaBeA64EmitCallCloEx(dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: A
         val st5 = listOf(nth(1L, st5b), nth(0L, st5b), nth(2L, st5b))
         return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st5)
     } else {
-        val st0 = if (xaBeA64DstsNeedMvP(dsts, useCntM, null) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
+        val st0 = if ((xaBeA64DstsNeedMvP(dsts, useCntM, null)) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
         val st1 = xaBeA64StageArgvLoop(cargs, 0L, argc, fr, locMap, vmap, dataMap, st0)
         val st2 = xaBeA64LoadOpGpr(opClo, 0L, locMap, vmap, fr, null, dataMap, st1)
         val __th_1 = run {
@@ -3862,7 +3862,7 @@ fun xaBeA64EmitCallRtEx(dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: An
     val rtName = xaAirVCalleeName(args)
     val cargs = args.second
     val varP = xaBeA64RtVariadicP(rtName)
-    val st0 = if (xaBeA64DstsNeedMvP(dsts, useCntM, null) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
+    val st0 = if ((xaBeA64DstsNeedMvP(dsts, useCntM, null)) != null) xaBeA64Emit(listOf("str-x", 31L, 28L, 224L), st) else st
     if (varP != null) {
         val argc = xaListLen(cargs)
         val st1 = xaBeA64StageArgvLoop(cargs, 0L, argc, fr, locMap, vmap, dataMap, st0)

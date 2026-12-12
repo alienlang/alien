@@ -33,7 +33,7 @@ func xaeUnsyncDepth(_ genv: [Any], _ gSync: [Any], _ ng: [Any]) -> [Any] {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNtRawD(_ expr: Any?, _ lenv: Any?, _ genv: Any?, _ d: Int64) -> Any? {
     if pairp(expr) {
-        if xaeDepthLimitM(d, genv) != nil {
+        if (xaeDepthLimitM(d, genv)) != nil {
             return xaeRaise("Maximum recursion depth exceeded")
         } else {
             return xaeEvalRawD(expr, lenv, genv, d + 1)
@@ -63,7 +63,7 @@ private func xaeEvalNtD(_ expr: Any?, _ lenv: Any?, _ genv: Any?, _ d: Int64) ->
             return ((functionp(v) != nil ? xaeChkNotTraitValue(expr, v) : v), genv)
         }
     } else if pairp(expr) {
-        if xaeDepthLimitM(d, genv) != nil {
+        if (xaeDepthLimitM(d, genv)) != nil {
             return xaeRaise("Maximum recursion depth exceeded")
         } else {
             let (v, ng) = xaeEvalRawD(expr, lenv, genv, d + 1)
@@ -311,7 +311,7 @@ func xaeCaseMatchList(_ key: Any?, _ datums: Any?) -> Any? {
     if datums == nil {
         return nil
     } else if pairp(datums) {
-        if xaeEqual(key, datums.0) != nil {
+        if (xaeEqual(key, datums.0)) != nil {
             return true
         } else {
             return xaeCaseMatchList(key, datums.1)
@@ -1007,7 +1007,7 @@ private func xaeCallTypedBodyD(_ body: Any?, _ frame: Any?, _ genv: Any?, _ flag
             let cur = genv[10]
             return (cur == nil || !(cur.0 == d))
         }())) {
-        if xaeDepthLimitM(d, genv) != nil {
+        if (xaeDepthLimitM(d, genv)) != nil {
             return xaeRaise("Maximum recursion depth exceeded")
         } else {
             let (res, ng) = ((pairp(body) && body.1 == nil) ? xaeEvalRawD(body.0, frame, genv, d + 1) : xaeEvalSeqD(body, frame, genv, d + 1))
@@ -1044,7 +1044,7 @@ private func xaeCallTypedD(_ desc: Any?, _ args: Any?, _ lenv: Any?, _ genv: Any
         let a1 = args.1
         if (p1 == nil && a1 == nil) {
             let (v0, ng1) = xaeEvalNtD(args.0, lenv, genv, d)
-            if (!((flags & 2) == 0) && pairp(pts) && !(xaePtOkFast(pts.0, v0) != nil)) {
+            if (!((flags & 2) == 0) && pairp(pts) && !((xaePtOkFast(pts.0, v0)) != nil)) {
                 xaeCheckPtypes(pts, [v0], ng1[5], cname)
             }
             return xaeCallTypedBodyD(body, ((params.0, v0), clenv), ng1, flags, rt, cname, d)
@@ -1058,7 +1058,7 @@ private func xaeCallTypedD(_ desc: Any?, _ args: Any?, _ lenv: Any?, _ genv: Any
                 let (v1, ng2) = xaeEvalNtD(a1.0, lenv, ng1, d)
                 if (!((flags & 2) == 0) &&
                     pairp(pts) &&
-                    (!(xaePtOkFast(pts.0, v0) != nil) || (pairp(pts.1) && !(xaePtOkFast(cadr(pts), v1) != nil)))) {
+                    (!((xaePtOkFast(pts.0, v0)) != nil) || (pairp(pts.1) && !((xaePtOkFast(cadr(pts), v1)) != nil)))) {
                     xaeCheckPtypes(pts, [v0, v1], ng2[5], cname)
                 }
                 return xaeCallTypedBodyD(body, ((p1.0, v1), ((params.0, v0), clenv)), ng2, flags, rt, cname, d)
@@ -1098,7 +1098,7 @@ private func xaeCallFnDirectD(_ fn: Any?, _ args: Any?, _ lenv: Any?, _ genv: An
             ({
                 let dc = (Int64(desc.count) > 13 ? desc[13] : -1)
                 return ((fixnump(dc) != nil && dc < 0) ||
-                    xaeCapsKeepsP((Int64(genv.count) > 18 ? genv[18] : 767), dc) != nil)
+                    (xaeCapsKeepsP((Int64(genv.count) > 18 ? genv[18] : 767), dc)) != nil)
             }()) != nil) {
             let fl = desc[11]
             if fl == 0 {
@@ -1266,7 +1266,7 @@ private func xaePatternPayload(_ val: Any?, _ tag: Any?, _ n: Int64, _ smap: Xae
 /// Resolves an ADT or struct pattern and checks its arity before inspecting the scrutinee.
 private func xaeMatchConstructor(_ hd: Any?, _ pargs: Any?, _ val: Any?, _ lenv: Any?, _ genv: Any?) -> Any? {
     let smap = xaeGenvStructs(genv)
-    let st = (xaeDvarLookup(hd, smap) != nil || xaeStructLookup(hd, smap) != nil)
+    let st = ((xaeDvarLookup(hd, smap)) != nil || (xaeStructLookup(hd, smap)) != nil)
     if st == nil {
         return xaeRaise("match: unknown pattern head: " + String(hd))
     } else if !(xaeProperListLenLoop(pargs, 0) == st.1) {
@@ -1334,7 +1334,7 @@ func xaeMatchPat(_ pat: Any?, _ val: Any?, _ lenv: Any?, _ genv: Any?) -> Any? {
             }
         }
     } else if !pairp(pat) {
-        if xaeEqual(val, pat) != nil {
+        if (xaeEqual(val, pat)) != nil {
             return (true, lenv)
         } else {
             return nil
@@ -1345,13 +1345,13 @@ func xaeMatchPat(_ pat: Any?, _ val: Any?, _ lenv: Any?, _ genv: Any?) -> Any? {
         if !symbolp(hd) {
             return xaeRaise("match: invalid pattern")
         } else if hd == "quote" {
-            if (pairp(pargs) && xaeEqual(val, pargs.0) != nil) {
+            if (pairp(pargs) && (xaeEqual(val, pargs.0)) != nil) {
                 return (true, lenv)
             } else {
                 return nil
             }
         } else if hd == "__xa_vec_lit" {
-            if xaeEqual(val, apply(vec, pargs)) != nil {
+            if (xaeEqual(val, apply(vec, pargs))) != nil {
                 return (true, lenv)
             } else {
                 return nil
@@ -1525,7 +1525,7 @@ func xaePatCheckOrAlts(_ alts: Any?, _ genv: Any?, _ ref: Any?) -> Any? {
         return true
     } else {
         let vs = xaePatOrVars(alts.0, genv, [:])
-        if (Int64(vs.count) == Int64(ref.count) && xaeVarKeysInP(mapKeys(vs), ref) != nil) {
+        if (Int64(vs.count) == Int64(ref.count) && (xaeVarKeysInP(mapKeys(vs), ref)) != nil) {
             return xaePatCheckOrAlts(alts.1, genv, ref)
         } else {
             return xaeRaise("Match error: or-pattern alternatives must bind identical variables")
@@ -1636,7 +1636,7 @@ func xaeEvalMatchClausesD(_ scrut: Any?, _ cls: Any?, _ lenv: Any?, _ genv: Any?
             return xaeEvalMatchClausesD(scrut, cls.1, lenv, genv, isAdt, d)
         } else {
             let (alenv, ng0) = xaeT18FinishArmD(res.1, lenv, genv, d)
-            let mg = ((xaeGenvHotRedef(ng0) == 0 && xaeLenvHasHotBiP(alenv, lenv) != nil) ? ng0.merging([16: 1]) { _, new in new } : ng0)
+            let mg = ((xaeGenvHotRedef(ng0) == 0 && (xaeLenvHasHotBiP(alenv, lenv)) != nil) ? ng0.merging([16: 1]) { _, new in new } : ng0)
             if !(hasg != nil) {
                 if body == nil {
                     return (nil, mg)

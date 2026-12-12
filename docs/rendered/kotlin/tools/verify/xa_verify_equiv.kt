@@ -139,7 +139,7 @@ fun xanVcProveValEq(st: Any?, id1: Any?, k1: Any?, id2: Any?, k2: Any?, gEq: Any
                     xanProperListLen(d1[2]) == xanProperListLen(d2[2])) -> {
                     return xanVcProveValEqList(st, d1[2], sk1.second, d2[2], sk2.second, gEq, smap, dmap, nm, lamDepth)
                 }
-                xanKindDecidableEqP(sk1, smap, dmap, emptyMap()) != null -> {
+                (xanKindDecidableEqP(sk1, smap, dmap, emptyMap())) != null -> {
                     return xanVcProveTneDead(st, id1, id2, nm)
                 }
                 else -> {
@@ -209,7 +209,7 @@ fun xanVcProveValEq(st: Any?, id1: Any?, k1: Any?, id2: Any?, k2: Any?, gEq: Any
                 }
             }
         }
-        xanKindDecidableEqP(sk1, smap, dmap, emptyMap()) != null -> {
+        (xanKindDecidableEqP(sk1, smap, dmap, emptyMap())) != null -> {
             return xanVcProveTneDead(st, id1, id2, nm)
         }
         else -> {
@@ -228,9 +228,9 @@ fun xanVcCheckEquivBrs2(id1: Any?, k1: Any?, brs2: Any?, gEq: Any?, retK: Any?, 
         val k2 = b2[1]
         val st2 = b2[2]
         when {
-            !(xanKindGuardCompatP(k2, retK, null) != null &&
-                (xanKindCompatP(xanStripUtd(k1), xanStripUtd(k2)) != null ||
-                    xanKindCompatP(xanStripUtd(k2), xanStripUtd(k1)) != null)) -> {
+            !((xanKindGuardCompatP(k2, retK, null)) != null &&
+                ((xanKindCompatP(xanStripUtd(k1), xanStripUtd(k2))) != null ||
+                    (xanKindCompatP(xanStripUtd(k2), xanStripUtd(k1))) != null)) -> {
                 return Pair(null, "Equivalence failed in " + nm.toString() + ": optimized branch type mismatch")
             }
             else -> {
@@ -421,7 +421,7 @@ fun xanVcProveDefunEquiv(d1: Any?, d2: Any?, sig: Any?, smap: Any?, dmap: Any?, 
         body1.second == null &&
         pairp(body2) &&
         body2.second == null &&
-        xanKCheckPolyLaw(pnames, xanStripFxPoly(body1.first), xanStripFxPoly(body2.first)) != null)
+        (xanKCheckPolyLaw(pnames, xanStripFxPoly(body1.first), xanStripFxPoly(body2.first))) != null)
     val st0 = xanStInit()
     val pv = xanVcAllocParams(pnames, pkinds, 0L, st0, emptyMap(), null, null, true)
     val st1 = pv[0]
@@ -570,7 +570,7 @@ fun xanVerifyOptEquivDefuns(ds1: Any?, ds2: Any?, p1: Any?, p2: Any?, rwCnt: Any
         val d2 = ds2.first
         val nm = d1[0]
         when {
-            !(xanDefunSigEqualP(d1, d2) != null) -> {
+            !((xanDefunSigEqualP(d1, d2)) != null) -> {
                 return xanErrCat("Equivalence failed: signature or contract changed for ", nm.toString())
             }
             d1[9] == d2[9] -> {
@@ -726,7 +726,7 @@ private fun xanStEquivSuiteFail(good: List<Any?>, bad: List<Any?>, tag: String, 
         bad == null -> {
             return null
         }
-        (xanVerifyOptEquiv(bad.first.first, bad.first.second)).first != null -> {
+        ((xanVerifyOptEquiv(bad.first.first, bad.first.second)).first) != null -> {
             return badMsg
         }
         else -> {
@@ -782,17 +782,17 @@ private fun xanStDirectCg(): Boolean {
     val hyps = listOf(h1, xanLinConst(0L), h2)
     val cert = xanSQuickCg(hyps)
     return (cert != null &&
-        xanKCheckRefutation(hyps, null, null, emptyMap(), cert, 0L) != null &&
+        (xanKCheckRefutation(hyps, null, null, emptyMap(), cert, 0L)) != null &&
         (xanSQuickCg(listOf(h1, zeroSum))) == null &&
-        !(xanKCheckRefutation(listOf(h1, xanLinConst(0L), zeroSum), null, null, emptyMap(), cert, 0L) != null) &&
-        xanKCheckRefutation(
+        !((xanKCheckRefutation(listOf(h1, xanLinConst(0L), zeroSum), null, null, emptyMap(), cert, 0L)) != null) &&
+        (xanKCheckRefutation(
             listOf(xanLinConst(big)),
             null,
             null,
             emptyMap(),
             xanSQuickCg(listOf(xanLinConst(big))),
             0L
-        ) != null)
+        )) != null)
 }
 
 // Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
@@ -955,9 +955,9 @@ private fun xanStSolverKeys(): Boolean {
         xanSCsHash(xanLinNegCoeffs(mixed, null), mx, 0L) == (0L - hm) &&
         xanSCsHash(mixed, xanSMakeMixes(0L), 0L) == hm &&
         !(xanSCsHash(same, mx, 0L) == hm) &&
-        xanSCsNegP(mixed, xanLinNegCoeffs(mixed, null)) != null &&
-        !(xanSCsNegP(mixed, same) != null) &&
-        !(xanSCsEqP(mixed, listOf(Pair(0L, -1L))) != null) &&
+        (xanSCsNegP(mixed, xanLinNegCoeffs(mixed, null))) != null &&
+        !((xanSCsNegP(mixed, same)) != null) &&
+        !((xanSCsEqP(mixed, listOf(Pair(0L, -1L)))) != null) &&
         xanSTableSize(4L, 8L) == 8L &&
         xanSTableSize(5L, 8L) == 16L &&
         xanSDedupActive(null, mx) == Pair(null, null) &&
@@ -992,7 +992,7 @@ private fun xanStSolverKeys(): Boolean {
         n1[2] == 1L &&
         n1[4] == listOf(row) &&
         first.first == 1L &&
-        xanKCheckRefutation(hyps, null, null, emptyMap(), listOf("cg", null, first.first), 0L) != null &&
+        (xanKCheckRefutation(hyps, null, null, emptyMap(), listOf("cg", null, first.first), 0L)) != null &&
         xanStDirectCg())
 }
 
@@ -1189,7 +1189,7 @@ fun xanStKernelForgeries(): Any? {
         listOf("*", "y", listOf("+", "x", listOf("*", "x", "x"))),
         listOf("*", listOf("+", "x", listOf("*", "x", "x")), "y")
     )
-    val allRej = (xanListAllP({ r -> r == null }, forged) != null &&
+    val allRej = ((xanListAllP({ r -> r == null }, forged)) != null &&
         validCg != null &&
         validD3 != null &&
         xanStSolverKeys())
@@ -1263,13 +1263,13 @@ fun xanStCallGraph(): Any? {
     val ok = (diamond.first != null &&
         diamond.second == listOf(4L, 4L, 0L, 45L, 32L) &&
         !(mutual.first != null) &&
-        xanStrContainsP(mutual.second, "in entry: mutually recursive typed function") != null &&
+        (xanStrContainsP(mutual.second, "in entry: mutually recursive typed function")) != null &&
         !(self.first != null) &&
-        xanStrContainsP(self.second, "inside requires/ensures/decreases") != null &&
+        (xanStrContainsP(self.second, "inside requires/ensures/decreases")) != null &&
         !(untyped.first != null) &&
-        xanStrContainsP(untyped.second, "in first: recursive untyped pure function") != null &&
+        (xanStrContainsP(untyped.second, "in first: recursive untyped pure function")) != null &&
         !(direct.first != null) &&
-        xanStrContainsP(direct.second, "in direct: recursive untyped pure function") != null)
+        (xanStrContainsP(direct.second, "in direct: recursive untyped pure function")) != null)
     return xanStReport(
         "call-graph-recursion",
         ok,
@@ -1635,9 +1635,9 @@ fun xanStReader(): Any? {
         "|a\\"
     )
     val agree = xanStAllAgree(snips, 0L)
-    val f64Rej = (!((xanParseLisp("(def f () 1.5)")).first != null) &&
-        !((xanParseLisp("(def f () '(2e3))")).first != null) &&
-        (xanParseLisp("(def f () '|1.5|)")).first != null)
+    val f64Rej = (!(((xanParseLisp("(def f () 1.5)")).first) != null) &&
+        !(((xanParseLisp("(def f () '(2e3))")).first) != null) &&
+        ((xanParseLisp("(def f () '|1.5|)")).first) != null)
     val barOk = xanStAllRejectedNot(
         listOf(
             "(def |my fn| ((x i64)) -> i64 (ensures (>= result x)) (+ x 0))",

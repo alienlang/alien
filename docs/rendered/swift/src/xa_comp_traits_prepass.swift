@@ -72,7 +72,7 @@ func xaScanPreParamsHasParamP(_ ps: Any?) -> Any? {
         return nil
     } else {
         let p = ps.0
-        if (pairp(p) && pairp(p.1) && xaRawTypeHasParamP(nth(1, p)) != nil) {
+        if (pairp(p) && pairp(p.1) && (xaRawTypeHasParamP(nth(1, p))) != nil) {
             return true
         } else {
             return xaScanPreParamsHasParamP(ps.1)
@@ -87,7 +87,7 @@ func xaScanPreDefunHasParamP(_ f: Any?, _ stypes: Any?) -> Any? {
         return nil
     } else if pairp(nth(1, f)) {
         return true
-    } else if xaScanPreParamsHasParamP(nth(2, f)) != nil {
+    } else if (xaScanPreParamsHasParamP(nth(2, f))) != nil {
         return true
     } else {
         let sig = xaSplitDefunSig(f.1.1.1)
@@ -105,7 +105,7 @@ func xaScanPreMarkGen(_ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
     let st = (tt == nil ? nil : tt.1.0)
-    if (st != nil && xaSbHasP(" ?has_gen", st) != nil) {
+    if (st != nil && (xaSbHasP(" ?has_gen", st)) != nil) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?has_gen", true, st)])
@@ -216,11 +216,11 @@ func xaScanPreHasTypedP(_ stk: Any?) -> Any? {
                 let hn = xaBiName(String(hd))
                 if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaScanPreHasTypedP(rem)
-                } else if xaRecKwPutP(hn, args) != nil {
+                } else if (xaRecKwPutP(hn, args)) != nil {
                     return true
                 } else if (hn == "lambda" && pairp(args)) {
                     let lh = xaParseLambdaHdr(args)
-                    if (xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) {
+                    if ((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) {
                         return true
                     } else {
                         return xaScanPreHasTypedP(xaRevPrepend(nth(4, lh), rem))
@@ -273,7 +273,7 @@ func xaScanPreHoLoop(_ stk: Any?, _ best: Any?) -> Any? {
                 let hn = xaBiName(String(hd))
                 if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaScanPreHoLoop(rem, best)
-                } else if xaRecKwPutP(hn, args) != nil {
+                } else if (xaRecKwPutP(hn, args)) != nil {
                     return 3
                 } else if hn == "xa-try" {
                     if xaScanPreHasTypedP(args) != nil {
@@ -288,7 +288,7 @@ func xaScanPreHoLoop(_ stk: Any?, _ best: Any?) -> Any? {
                 } else if hn == "lambda" {
                     if pairp(args) {
                         let lh = xaParseLambdaHdr(args)
-                        if (xaPureTypedBinderP(nth(0, lh)) != nil || nth(2, lh) != nil) {
+                        if ((xaPureTypedBinderP(nth(0, lh))) != nil || (nth(2, lh)) != nil) {
                             return 3
                         } else {
                             let nlex = xaScanPreAddSyms(nth(1, lh), lex)
@@ -412,7 +412,7 @@ func xaScanPreMarkHo(_ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
     let st = (tt == nil ? nil : tt.1.0)
-    if (st != nil && (xaSbHasP(" ?has_gen", st) != nil || xaSbHasP(" ?has_ho", st) != nil)) {
+    if (st != nil && ((xaSbHasP(" ?has_gen", st)) != nil || (xaSbHasP(" ?has_ho", st)) != nil)) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?has_ho", true, st)])
@@ -424,7 +424,7 @@ func xaScanPreMarkHoStrong(_ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
     let st = (tt == nil ? nil : tt.1.0)
-    if (st != nil && (xaSbHasP(" ?has_gen", st) != nil || xaSbHasP(" ?has_ho_strong", st) != nil)) {
+    if (st != nil && ((xaSbHasP(" ?has_gen", st)) != nil || (xaSbHasP(" ?has_ho_strong", st)) != nil)) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?has_ho_strong", true, st)])
@@ -523,11 +523,11 @@ func xaScanPreMetasLoop(_ forms: Any?, _ mod: Any?, _ instd: Any?, _ genleft: An
             let mod1 = ((instd == nil && fn0 != nil && xaPubStdNameP(String(fn0)) != nil) ? xaScanPreMarkUserStd(String(fn0), mod0b) : mod0b)
             let tt = xaCmodTyptbl(mod1)
             let st = (tt == nil ? nil : tt.1.0)
-            let hasg = (st != nil && xaSbHasP(" ?has_gen", st) != nil)
-            let hasla = (st != nil && xaSbHasP(" ?has_let_ann", st) != nil)
+            let hasg = (st != nil && (xaSbHasP(" ?has_gen", st)) != nil)
+            let hasla = (st != nil && (xaSbHasP(" ?has_let_ann", st)) != nil)
             if (hasg != nil && hasla != nil) {
                 return xaScanPreMetasLoop(forms.1, mod1, instd, ngl, strictP)
-            } else if (hasg == nil && xaScanPreDefunHasParamP(f, st) != nil) {
+            } else if (hasg == nil && (xaScanPreDefunHasParamP(f, st)) != nil) {
                 let mod2 = xaScanPreMarkGen(mod1)
                 let mod3 = ((instd == nil && hasla == nil && xaScanPreDefunHo(f) == 3) ? xaScanPreMarkLetAnn(mod2) : mod2)
                 return xaScanPreMetasLoop(forms.1, mod3, instd, ngl, strictP)
@@ -550,8 +550,8 @@ func xaScanPreMetasLoop(_ forms: Any?, _ mod: Any?, _ instd: Any?, _ genleft: An
         } else {
             let tt = xaCmodTyptbl(mod)
             let st = (tt == nil ? nil : tt.1.0)
-            let hasg = (st != nil && xaSbHasP(" ?has_gen", st) != nil)
-            let hasla = (st != nil && xaSbHasP(" ?has_let_ann", st) != nil)
+            let hasg = (st != nil && (xaSbHasP(" ?has_gen", st)) != nil)
+            let hasla = (st != nil && (xaSbHasP(" ?has_let_ann", st)) != nil)
             if (instd == nil && (hasg == nil || hasla == nil)) {
                 let hk = xaScanPreHoLoop([(f, nil)], 0)
                 if hk == 3 {
@@ -744,7 +744,7 @@ func xaScanHasFfiCbP(_ stk: Any?) -> Any? {
                 } else {
                     let s = String(hd)
                     let n = Int64(s.count)
-                    if (n > 0 && xaStrHasUpperP(s, 0, n) != nil) {
+                    if (n > 0 && (xaStrHasUpperP(s, 0, n)) != nil) {
                         let low = stringDowncase(s)
                         if (low == "quote" || low == "__xa_vec_lit") {
                             return xaScanHasFfiCbP(rem)
@@ -970,7 +970,7 @@ func xaScanRecordRest(_ fname: Any?, _ rawps: Any?, _ mod: Any?) -> Any? {
         let __th_4 = xaSbPut(" ?has_rest", true, __th_3)
         let __th_5 = [ft, __th_4]
         return xaCmodSetTyptbl(mod, __th_5)
-    } else if (xaRestAnyP(st) != nil && xaSbHasP(" ?rest:" + fname, st) != nil) {
+    } else if (xaRestAnyP(st) != nil && (xaSbHasP(" ?rest:" + fname, st)) != nil) {
         return xaCmodSetTyptbl(mod, [ft, st.filter { $0.key != " ?rest:" + fname }])
     } else {
         return mod
@@ -981,7 +981,7 @@ func xaScanRecordRest(_ fname: Any?, _ rawps: Any?, _ mod: Any?) -> Any? {
 /// definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
 /// the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
 func xaRestAnyP(_ st: Any?) -> Any? {
-    return (xaSbHasP(" ?has_rest", st) != nil || xaSbHasP(" ?rest_ext", st) != nil)
+    return ((xaSbHasP(" ?has_rest", st)) != nil || (xaSbHasP(" ?rest_ext", st)) != nil)
 }
 
 /// Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
@@ -1038,7 +1038,7 @@ func xaScanRecordFnmeta(_ fname: Any?, _ paramu: Any?, _ runiq: Any?, _ cspec: A
     let ut0 = xaSbPut(fname, uval, xaCmodUtbl(mod))
     let low = stringDowncase(fname)
     let ut1 = (low == fname ? ut0 : xaSbPut(low, uval, ut0))
-    let ut2 = (xaSbHasP(" ?saw_fnmeta", ut1) != nil ? ut1 : xaSbPut(" ?saw_fnmeta", true, ut1))
+    let ut2 = ((xaSbHasP(" ?saw_fnmeta", ut1)) != nil ? ut1 : xaSbPut(" ?saw_fnmeta", true, ut1))
     let ut3 = ((hasu != nil && (xaSbHasP(" ?has_uniq", ut2)) == nil) ? xaSbPut(" ?has_uniq", true, ut2) : ut2)
     let ut4 = (haspu != nil ? xaSbPut(" ?uq_pfns", (fname, xaSbGetVal(" ?uq_pfns", ut3)), ut3) : ut3)
     let mod1 = xaCmodSetUtbl(mod, ut4)
@@ -1121,7 +1121,7 @@ func xaScanRecordDeclaredRetcnt(_ fname: Any?, _ hasret: Any?, _ rawret: Any?, _
     let pend = xaNthSafe(7, cf)
     let strict = xaNthSafe(8, cf)
     let mt = xaNthSafe(9, cf)
-    if (hasret == nil && !(xaSbHasP(fname, declared) != nil)) {
+    if (hasret == nil && !((xaSbHasP(fname, declared)) != nil)) {
         return mod
     } else {
         let arity = (hasret != nil ? xaAirLRetCountFromType(rawret) : nil)
@@ -1185,7 +1185,7 @@ func xaScanRecordPendingContract(_ fname: Any?, _ spec: Any?, _ mod: Any?) -> An
     let pend = xaNthSafe(7, cf)
     let strict = xaNthSafe(8, cf)
     let mt = xaNthSafe(9, cf)
-    if (spec == nil && (pend == nil || !(xaSbHasP(fname, pend) != nil))) {
+    if (spec == nil && (pend == nil || !((xaSbHasP(fname, pend)) != nil))) {
         return mod
     } else {
         let updated = xaSbPut(fname, spec, pend)
@@ -1363,7 +1363,7 @@ func xaScanFinishPendingContracts(_ mod: Any?) -> Any? {
 func xaScanRecordRawI64Fn(_ fname: Any?, _ body: Any?, _ rtype: Any?, _ mod: Any?) -> Any? {
     let isref = xaTypBodyIsRawI64RefP(body)
     let isctor = (!(isref != nil) &&
-        xaTypStructAllI64P(rtype, mod) != nil &&
+        (xaTypStructAllI64P(rtype, mod)) != nil &&
         xaTypBodyIsRawI64CtorP(body) != nil)
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
@@ -1377,9 +1377,9 @@ func xaScanRecordRawI64Fn(_ fname: Any?, _ body: Any?, _ rtype: Any?, _ mod: Any
         let __th_4 = xaSbPut(ck, (isctor != nil ? true : nil), __th_3)
         let __th_5 = [ft, __th_4]
         return xaCmodSetTyptbl(mod, __th_5)
-    } else if (st0 != nil && (xaSbHasP(rk, st0) != nil || xaSbHasP(ck, st0) != nil)) {
-        let st1 = (xaSbHasP(rk, st0) != nil ? xaSbPut(rk, nil, st0) : st0)
-        let st2 = (xaSbHasP(ck, st1) != nil ? xaSbPut(ck, nil, st1) : st1)
+    } else if (st0 != nil && ((xaSbHasP(rk, st0)) != nil || (xaSbHasP(ck, st0)) != nil)) {
+        let st1 = ((xaSbHasP(rk, st0)) != nil ? xaSbPut(rk, nil, st0) : st0)
+        let st2 = ((xaSbHasP(ck, st1)) != nil ? xaSbPut(ck, nil, st1) : st1)
         return xaCmodSetTyptbl(mod, [ft, st2])
     } else {
         return mod
@@ -1442,7 +1442,7 @@ func xaScanDefun(_ f: Any?, _ isloc: Any?, _ rem: Any?, _ mod: Any?) -> Any? {
     let _effok = ((hastyp != nil || sig.0 != nil || xaListHasNonnilP(rawptypes) != nil) ? xaValidateFnTypeEffs((sig.0 != nil ? (rawret, rawptypes) : rawptypes), fneffset) : true)
     let runiq = ((sig.0 != nil && xaTypeIsUniqueP(rawret) != nil) ? xaTypeUniqueBase(rawret) : nil)
     let _bret = (sig.0 != nil ? xaBorChkNotHere(rawret) : true)
-    let cres = (nth(2, sig) != nil ? xaParseFnCapSpecIn(nth(3, sig), fneffset) : nil)
+    let cres = ((nth(2, sig)) != nil ? xaParseFnCapSpecIn(nth(3, sig), fneffset) : nil)
     let cspec = (cres == nil ? nil : nth(0, cres))
     let fneffdecl = (cres == nil ? nil : nth(1, cres))
     let cr = xaSplitDefunContracts(nth(4, sig), nil, nil, nil)
@@ -2227,7 +2227,7 @@ func xaOpStdioFdCallP(_ nm: Any?, _ args: Any?) -> Any? {
 /// Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
 /// call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
 func xaOpCallRequiredCap(_ hname0: Any?, _ args: Any?) -> Any? {
-    if xaOpStdioFdCallP(xaBiName(hname0), args) != nil {
+    if (xaOpStdioFdCallP(xaBiName(hname0), args)) != nil {
         return "io"
     } else {
         return xaOpRequiredCap(hname0)
@@ -2493,7 +2493,7 @@ func xaCapCheckForm(_ hd: Any?, _ hname: Any?, _ args: Any?, _ bnd: Any?, _ rem:
         hname == "values" ||
         hname == "with-arena") {
         return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname)
-    } else if (xaOpStdioFdCallP(xaBiName(hname), args) != nil &&
+    } else if ((xaOpStdioFdCallP(xaBiName(hname), args)) != nil &&
         (xaBiAliasP(hname) != nil ||
             ((xaSbHasP(hname, bnd)) == nil && (xaExternCP(hname, exts)) == nil))) {
         if xaCapAllowedP("io", allowed) {
@@ -2703,7 +2703,7 @@ func xaRefScanLet(_ args: Any?, _ rem: Any?, _ funs: Any?, _ vis: Any?, _ work: 
 func xaRefScanSym(_ nm: Any?, _ rem: Any?, _ funs: Any?, _ vis: Any?, _ work: Any?) -> Any? {
     if (xaSbHasP(nm, funs)) == nil {
         return xaRefScanLoop(rem, funs, vis, work)
-    } else if xaSbHasP(nm, vis) != nil {
+    } else if (xaSbHasP(nm, vis)) != nil {
         return xaRefScanLoop(rem, funs, vis, work)
     } else {
         let nvis = xaSbPut(nm, true, vis)
@@ -2737,7 +2737,7 @@ func xaShakeSeedNames(_ names: Any?, _ funs: Any?, _ vis: Any?, _ work: Any?) ->
         let nm = names.0
         if (xaSbHasP(nm, funs)) == nil {
             return xaShakeSeedNames(names.1, funs, vis, work)
-        } else if xaSbHasP(nm, vis) != nil {
+        } else if (xaSbHasP(nm, vis)) != nil {
             return xaShakeSeedNames(names.1, funs, vis, work)
         } else {
             let nvis = xaSbPut(nm, true, vis)
@@ -2767,7 +2767,7 @@ func xaShakeFilterOrd(_ names: Any?, _ vis: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let nm = names.0
-        if xaSbHasP(nm, vis) != nil {
+        if (xaSbHasP(nm, vis)) != nil {
             return xaShakeFilterOrd(names.1, vis, (nm, acc))
         } else {
             return xaShakeFilterOrd(names.1, vis, acc)
@@ -2845,11 +2845,11 @@ func xaStaticFixExprP(_ expr: Any?, _ pfix: Any?, _ funs: Any?) -> Any? {
             return nil
         } else {
             let hn = String(hd)
-            if ((xaSbHasP(hn, pfix)) != nil || xaSbHasP(hn, funs) != nil) {
+            if ((xaSbHasP(hn, pfix)) != nil || (xaSbHasP(hn, funs)) != nil) {
                 return nil
             } else {
                 return (xaWordPure2P(hn) != nil ||
-                    xaStrIn(
+                    (xaStrIn(
                         hn,
                         "fx+",
                         "fx-",
@@ -2894,7 +2894,7 @@ func xaStaticFixExprP(_ expr: Any?, _ pfix: Any?, _ funs: Any?) -> Any? {
                         "u8-vec-len",
                         "u8-vec-ref",
                         "u8-vec-sum"
-                    ) != nil)
+                    )) != nil)
             }
         }
     }
@@ -2987,7 +2987,7 @@ func xaFpPfixHasP(_ nm: Any?, _ pfix: Any?) -> Any? {
 
 /// Tests whether a call argument is statically a fixnum expression or a known fixnum local variable.
 func xaFpArgFixP(_ expr: Any?, _ pfix: Any?, _ funs: Any?) -> Any? {
-    if xaStaticFixExprP(expr, pfix, funs) != nil {
+    if (xaStaticFixExprP(expr, pfix, funs)) != nil {
         return true
     } else if symbolp(expr) {
         return xaFpPfixHasP(String(expr), pfix)
@@ -3010,7 +3010,7 @@ func xaFpMergeArgs(_ args: Any?, _ pnames: Any?, _ flags: Any?, _ isself: Any?, 
             let pn = pnames.0
             if (isself != nil && symbolp(a0) && String(a0) == pn) {
                 return xaFpMergeArgs(args.1, pnames.1, flags.1, isself, pfix, funs, (1, acc))
-            } else if xaFpArgFixP(a0, pfix, funs) != nil {
+            } else if (xaFpArgFixP(a0, pfix, funs)) != nil {
                 return xaFpMergeArgs(args.1, pnames.1, flags.1, isself, pfix, funs, (1, acc))
             } else {
                 return xaFpMergeArgs(args.1, pnames.1, flags.1, isself, pfix, funs, (0, acc))
@@ -3085,7 +3085,7 @@ func xaFpLetBodyPfix(_ bnds: Any?, _ outerpfix: Any?, _ mset: Any?, _ funs: Any?
         let b = bnds.0
         let vn = String(b.0)
         let rhs = nth(1, b)
-        if ((xaSbHasP(vn, mset)) == nil && xaFpArgFixP(rhs, outerpfix, funs) != nil) {
+        if ((xaSbHasP(vn, mset)) == nil && (xaFpArgFixP(rhs, outerpfix, funs)) != nil) {
             return xaFpLetBodyPfix(bnds.1, outerpfix, mset, funs, xaAvlPut(vn, true, npfix))
         } else {
             return xaFpLetBodyPfix(bnds.1, outerpfix, mset, funs, xaAvlPut(vn, nil, npfix))
@@ -3102,7 +3102,7 @@ func xaFpPushLetstar(_ bnds: Any?, _ curpfix: Any?, _ mset: Any?, _ funs: Any?, 
         let vn = String(b.0)
         let rhs = nth(1, b)
         let s1 = ((rhs, curpfix), stk)
-        let npfix = (((xaSbHasP(vn, mset)) == nil && xaFpArgFixP(rhs, curpfix, funs) != nil) ? xaAvlPut(vn, true, curpfix) : xaAvlPut(vn, nil, curpfix))
+        let npfix = (((xaSbHasP(vn, mset)) == nil && (xaFpArgFixP(rhs, curpfix, funs)) != nil) ? xaAvlPut(vn, true, curpfix) : xaAvlPut(vn, nil, curpfix))
         return xaFpPushLetstar(bnds.1, npfix, mset, funs, s1)
     }
 }
@@ -3116,7 +3116,7 @@ func xaFpPushExprsTbl(_ pfix: Any?, _ tbl: Any?, _ acc: Any?, _ xs: Any?) -> Any
         return xaFpPushExprsTbl(
             pfix,
             tbl,
-            ((pairp(x) || (symbolp(x) && xaSbHasP(String(x), tbl) != nil)) ? ((x, pfix), acc) : acc),
+            ((pairp(x) || (symbolp(x) && (xaSbHasP(String(x), tbl)) != nil)) ? ((x, pfix), acc) : acc),
             xs.1
         )
     }
@@ -3133,7 +3133,13 @@ func xaFpScanLoop(_ stk: Any?, _ curfn: Any?, _ mset: Any?, _ mod: Any?, _ tbl: 
         let pfix = top.1
         if symbolp(expr) {
             let nm = String(expr)
-            return xaFpScanLoop(rem, curfn, mset, mod, (xaSbHasP(nm, tbl) != nil ? xaFpMarkEscape(nm, tbl) : tbl))
+            return xaFpScanLoop(
+                rem,
+                curfn,
+                mset,
+                mod,
+                ((xaSbHasP(nm, tbl)) != nil ? xaFpMarkEscape(nm, tbl) : tbl)
+            )
         } else if pairp(expr) == nil {
             return xaFpScanLoop(rem, curfn, mset, mod, tbl)
         } else {
@@ -3165,11 +3171,11 @@ func xaFpScanLoop(_ stk: Any?, _ curfn: Any?, _ mset: Any?, _ mod: Any?, _ tbl: 
                         } else if hname == "__xa_uniq" {
                             return xaFpScanLoop((pairp(args.1) ? ((nth(1, args), pfix), rem) : rem), curfn, mset, mod, tbl)
                         } else {
-                            let tbl2 = ((xaSbHasP(hname, tbl) != nil && (xaSbHasP(hname, pfix)) == nil) ? xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) : tbl)
+                            let tbl2 = (((xaSbHasP(hname, tbl)) != nil && (xaSbHasP(hname, pfix)) == nil) ? xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) : tbl)
                             return xaFpScanLoop(xaFpPushExprsTbl(pfix, tbl2, rem, args), curfn, mset, mod, tbl2)
                         }
                     } else {
-                        let tbl2 = ((xaSbHasP(hname, tbl) != nil && (xaSbHasP(hname, pfix)) == nil) ? xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) : tbl)
+                        let tbl2 = (((xaSbHasP(hname, tbl)) != nil && (xaSbHasP(hname, pfix)) == nil) ? xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) : tbl)
                         return xaFpScanLoop(xaFpPushExprsTbl(pfix, tbl2, rem, args), curfn, mset, mod, tbl2)
                     }
                 }

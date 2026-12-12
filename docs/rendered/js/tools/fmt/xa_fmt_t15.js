@@ -290,8 +290,9 @@ function xafT15XformWhereHdr(hdrNd, bound) {
   if ((!(al_eq(al_at(hdrNd, 0n), sym("list")) && pairp(al_at(hdrNd, 1n))))) {
     return [null, hdrNd];
   } else {
-    const [_pre, wIt, ctrs] = xafT15SplitWhere(al_at(hdrNd, 1n), null);
-    if (((!(wIt === null)) &&
+    const [pre, wIt, ctrs] = xafT15SplitWhere(al_at(hdrNd, 1n), null);
+    if ((pairp(pre) &&
+      (!(wIt === null)) &&
       pairp(ctrs) &&
       (al_truthy(xafNodeOverColP(hdrNd, (bound.get("__xaf_src__") ?? null), 80n)) ||
         al_truthy(xafT18bTraitHdrChangeP(ctrs, bound))))) {
@@ -376,12 +377,8 @@ function xafT15EmitWhereHdr(src, nd, col) {
     return ("(" + al_sub(inl, 1n, al_len(inl)) + ")");
   } else {
     const [pre, wIt, ctrs] = xafT15SplitWhere(items, null);
-    const preInl = xafEmitInlineArgs(src, pre, al_wrap((col + 1n)), null);
-    const preS = (
-      (!(preInl === null))
-        ? al_sub(preInl, 1n, al_len(preInl))
-        : xafEmitLinesLoop(src, pre, al_wrap((col + 2n)), null)
-    );
+    const preInl = ((pre === null) ? null : xafEmitInlineArgs(src, pre, al_wrap((col + 1n)), null));
+    const preS = ((pre === null) ? "" : (((!(preInl === null)) && (al_len(preInl) > 0n)) ? al_sub(preInl, 1n, al_len(preInl)) : xafEmitLinesLoop(src, pre, al_wrap((col + 2n)), null)));
     const wS = xafEmitItemBody(src, wIt, al_wrap((col + 2n)));
     const c0 = head(ctrs);
     const onSameCol = (col + 3n + al_len(preS) + al_len(wS));
@@ -439,6 +436,11 @@ function xafStT15Traits() {
       "t15-where-long-wraps-under-first",
       ("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n" + "  (convert (convert x)))\n"),
       ("(def (transform-seq-values a b c :where (Convert a b)\n" + "                                        (Convert b c)\n" + "                                        (Show a)\n" + "                                        (Show c))\n" + "  ((x a)) -> c\n" + "  (convert (convert x)))\n"),
+      all
+    ),
+    xafStUnchanged(
+      "t15-where-empty-prefix-malformed-no-corrupt",
+      "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
       all
     ),
     xafStUnchanged(

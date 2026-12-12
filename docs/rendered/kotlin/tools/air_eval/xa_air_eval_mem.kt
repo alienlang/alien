@@ -26,20 +26,20 @@ fun xaireTcInit(): XaaeMemMap {
 // Encodes a runtime value into its 64-bit tagged Alien machine word representation (nil=7, t=19, fixnum<<3, href|tag).
 fun xaireValToWord64(v: Any?): Any? {
     when {
-        xaireTagHeadP(v, "xaire-href") != null -> {
+        (xaireTagHeadP(v, "xaire-href")) != null -> {
             return xaireUwrap(nth(1L, v) + nth(2L, v), 64L)
         }
-        xaireTagHeadP(v, "xaire-ptr") != null -> {
+        (xaireTagHeadP(v, "xaire-ptr")) != null -> {
             return nth(1L, v)
         }
-        xaireTagHeadP(v, "xaire-i64") != null -> {
+        (xaireTagHeadP(v, "xaire-i64")) != null -> {
             return xaireUwrap(nth(1L, v), 64L)
         }
-        xaireTagHeadP(v, "xaire-f64") != null -> {
+        (xaireTagHeadP(v, "xaire-f64")) != null -> {
             return xaireF64ToBits(nth(1L, v))
         }
-        xaireTagHeadP(v, "xaire-b1") != null -> {
-            if (nth(1L, v) != null) {
+        (xaireTagHeadP(v, "xaire-b1")) != null -> {
+            if ((nth(1L, v)) != null) {
                 return 1L
             } else {
                 return 0L
@@ -99,10 +99,10 @@ fun xaireWordAsU64(w: Any?): Any? {
         w == null -> {
             return 0L
         }
-        xaireTagHeadP(w, "wraw") != null -> {
+        (xaireTagHeadP(w, "wraw")) != null -> {
             return nth(1L, w)
         }
-        xaireTagHeadP(w, "wval") != null -> {
+        (xaireTagHeadP(w, "wval")) != null -> {
             return xaireValToWord64(nth(1L, w))
         }
         numberp(w) -> {
@@ -120,10 +120,10 @@ fun xaireWordAsVal(w: Any?): Any? {
         w == null -> {
             return null
         }
-        xaireTagHeadP(w, "wval") != null -> {
+        (xaireTagHeadP(w, "wval")) != null -> {
             return nth(1L, w)
         }
-        xaireTagHeadP(w, "wraw") != null -> {
+        (xaireTagHeadP(w, "wraw")) != null -> {
             return xaireWord64ToVal(nth(1L, w))
         }
         numberp(w) -> {
@@ -310,10 +310,10 @@ fun xaireBaseAddr(base: Any?, deadGens: XaaeGenSet, allocGens: XaaeIntMap): Any?
     } else {
         val addr = run {
             when {
-                xaireTagHeadP(dv, "xaire-ptr") != null -> {
+                (xaireTagHeadP(dv, "xaire-ptr")) != null -> {
                     nth(1L, dv)
                 }
-                xaireTagHeadP(dv, "xaire-href") != null -> {
+                (xaireTagHeadP(dv, "xaire-href")) != null -> {
                     nth(1L, dv) + nth(2L, dv)
                 }
                 numberp(dv) -> {
@@ -2105,7 +2105,7 @@ fun xaireParseFunc(form: Any?): XaaeParseRes {
                     return pr
                 } else {
                     val hasArrow = (pairp(afterP) && xaireIdentStr(afterP.first) == "->")
-                    val rr = if (hasArrow != null) if (pairp(afterP.second) && xaireProperListP(nth(1L, afterP)) != null) xaireParseRetsLoop(nth(1L, afterP), null) else xaireErr("-> must be followed by return types") else xaireOk(null)
+                    val rr = if (hasArrow != null) if (pairp(afterP.second) && (xaireProperListP(nth(1L, afterP))) != null) xaireParseRetsLoop(nth(1L, afterP), null) else xaireErr("-> must be followed by return types") else xaireOk(null)
                     val body0 = if (hasArrow != null) afterP.second.second else afterP
                     if (xaireErrP(rr)) {
                         return rr
@@ -3198,7 +3198,7 @@ fun xaireCheckStrRange(sOp: Any?, iOp: Any?, jOp: Any?, dgen: XaaeGenSet, opname
 fun xaireHrefTotb(addr: Any?, mem: XaaeMemMap): Any? {
     val w = mem[addr]
     when {
-        xaireTagHeadP(w, "wraw") != null -> {
+        (xaireTagHeadP(w, "wraw")) != null -> {
             return nth(1L, w) / 256L
         }
         numberp(w) -> {
@@ -3238,7 +3238,7 @@ fun xaireRtUnboxF64(v: Any?, dgen: XaaeGenSet, mem: XaaeMemMap): Any? {
         numberp(dv) -> {
             return Pair(true, dv.toDouble())
         }
-        (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L) -> {
+        ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L) -> {
             val hk = xaireHrefHdrKind(nth(1L, dv), mem)
             if (numberp(hk) && hk == 216L) {
                 return Pair(true, xaireUnwrapF64(xaireMemLoad(mem, nth(1L, dv) + 8L, "f64")))
@@ -3246,7 +3246,7 @@ fun xaireRtUnboxF64(v: Any?, dgen: XaaeGenSet, mem: XaaeMemMap): Any? {
                 return Pair(null, listOf("trap", "type", "expected f64 or number"))
             }
         }
-        (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 6L) -> {
+        ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 6L) -> {
             val iv = xaireHrefBigintVal(nth(1L, dv), mem)
             if (numberp(iv)) {
                 val sign = xaireUnwrapInt(xaireMemLoad(mem, nth(1L, dv) + 8L, "i64"))
@@ -3268,7 +3268,7 @@ fun xaireReqFixnum(v: Any?, dgen: XaaeGenSet, opname: String): Any? {
         ok == null -> {
             return Pair(null, dv)
         }
-        xaireTagHeadP(dv, "xaire-i64") != null -> {
+        (xaireTagHeadP(dv, "xaire-i64")) != null -> {
             return Pair(true, nth(1L, dv))
         }
         xaireFixnumP(dv) != null -> {
@@ -3705,20 +3705,20 @@ fun xairePackedArgs(xs: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: Xa
 // Recover the native error type name for a virtual value passed to the host as a wrapper.
 private fun xaireVirtualTypeName(v: Any?, mem: XaaeMemMap): String? {
     when {
-        xaireTagHeadP(v, "xaire-clo") != null -> {
+        (xaireTagHeadP(v, "xaire-clo")) != null -> {
             return "function"
         }
-        xaireTagHeadP(v, "xaire-struct") != null -> {
+        (xaireTagHeadP(v, "xaire-struct")) != null -> {
             if (nth(1L, v) == "vec") {
                 return "vec"
             } else {
                 return "struct"
             }
         }
-        (xaireTagHeadP(v, "xaire-fut") != null || xaireTagHeadP(v, "xaire-hamt-fallback") != null) -> {
+        ((xaireTagHeadP(v, "xaire-fut")) != null || (xaireTagHeadP(v, "xaire-hamt-fallback")) != null) -> {
             return "object"
         }
-        xaireTagHeadP(v, "xaire-href") != null -> {
+        (xaireTagHeadP(v, "xaire-href")) != null -> {
             when (nth(2L, v)) {
                 1L -> {
                     return "pair"
@@ -3816,17 +3816,17 @@ fun xairePackedApply(rname: String, f: Any?, args: XaaeAnyList, astk: XaaeArenaS
         }
         val bitsOp = (rname == "rt_b_f64_to_bits" || rname == "rt_b_bits_to_f64")
         val strbufOp = (bitsOp != null ||
-            stringEqAt(rname, 0L, "rt_b_strbuf_") != null ||
-            stringEqAt(rname, 0L, "rt_fbip_strbuf_") != null)
+            (stringEqAt(rname, 0L, "rt_b_strbuf_")) != null ||
+            (stringEqAt(rname, 0L, "rt_fbip_strbuf_")) != null)
         val prefix = run {
             when {
                 !(strbufOp != null && stringp(msg)) -> {
                     null
                 }
-                stringEqAt(msg, 0L, "strbuf: expected builder, got ") != null -> {
+                (stringEqAt(msg, 0L, "strbuf: expected builder, got ")) != null -> {
                     "strbuf: expected builder, got "
                 }
-                (stringEqAt(msg, 0L, "expected an f64 value, got ") != null &&
+                ((stringEqAt(msg, 0L, "expected an f64 value, got ")) != null &&
                     (bitsOp != null || pairp(args.second))) -> {
                     "expected an f64 value, got "
                 }
@@ -3843,7 +3843,7 @@ fun xairePackedApply(rname: String, f: Any?, args: XaaeAnyList, astk: XaaeArenaS
                 prefix == null -> {
                     null
                 }
-                (bitsOp != null || stringEqAt(prefix, 0L, "strbuf") != null) -> {
+                (bitsOp != null || (stringEqAt(prefix, 0L, "strbuf")) != null) -> {
                     xaireVirtualTypeName(args.first, mem)
                 }
                 `else` != null -> {
@@ -4299,7 +4299,7 @@ fun xaireCallByteOp(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState): Any? {
 // Reads a runtime operand without following references past the lifetime of their arena.
 fun xaireDerefLiveHref(v: Any?, dgen: XaaeGenSet, agen: XaaeIntMap): Any? {
     val (ok, dv) = xaireDeref(v, dgen)
-    if (ok != null && xaireTagHeadP(dv, "xaire-href") != null) {
+    if (ok != null && (xaireTagHeadP(dv, "xaire-href")) != null) {
         val (okl, res) = xaireCheckAddrLive(nth(1L, dv), dgen, agen)
         if (okl != null) {
             return Pair(true, dv)
@@ -4341,7 +4341,7 @@ fun xaireRtStringEqAt(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap): Any
                         return Pair(null, listOf("trap", "type", "Expected integer\n"))
                     }
                     else -> {
-                        return Pair(true, listOf((xaireFixnumP(i) != null && i >= 0L && stringEqAt(s, i, pat) != null)))
+                        return Pair(true, listOf((xaireFixnumP(i) != null && i >= 0L && (stringEqAt(s, i, pat)) != null)))
                     }
                 }
             }
@@ -4439,7 +4439,7 @@ fun xaireRtSequence(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, mem: Xaa
             val hk = if (href != null && nth(2L, v) == 5L && mem != null) xaireHrefHdrKind(addr, mem) else null
             val hkm = if (numberp(hk)) hk else -1L
             val vecLike = (vecp(v) ||
-                xaireTagHeadP(v, "xaire-struct") != null ||
+                (xaireTagHeadP(v, "xaire-struct")) != null ||
                 hkm == 104L ||
                 hkm == 120L ||
                 hkm == 152L)
@@ -4552,10 +4552,10 @@ fun xaireRtTypeName(v: Any?, mem: XaaeMemMap): String {
         strbufp(v) != null -> {
             return "strbuf"
         }
-        xaireTagHeadP(v, "xaire-clo") != null -> {
+        (xaireTagHeadP(v, "xaire-clo")) != null -> {
             return "function"
         }
-        xaireTagHeadP(v, "xaire-href") != null -> {
+        (xaireTagHeadP(v, "xaire-href")) != null -> {
             val tg = nth(2L, v)
             when {
                 tg == 6L -> {
@@ -4877,7 +4877,7 @@ fun xaireReifyCollectSpine(cur: Any?, mem: XaaeMemMap, dgen: XaaeGenSet, agen: X
         dv == null -> {
             return Triple(true, reverse(revAcc), null)
         }
-        (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 1L && mem != null) -> {
+        ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 1L && mem != null) -> {
             val addr = nth(1L, dv)
             return xaireReifyCollectSpine(
                 xaireMemLoad(mem, addr + 16L, "val"),
@@ -4906,7 +4906,7 @@ fun xaireReifySexpLoop(mode: String, v: Any?, stk: XaaeAnyList, hasRaw: Boolean,
                 ok == null -> {
                     return Triple(null, dv, null)
                 }
-                xaireTagHeadP(dv, "xaire-clo") != null -> {
+                (xaireTagHeadP(dv, "xaire-clo")) != null -> {
                     val (okc, err) = xaireCheckNoDeadWl(nth(2L, dv), dgen, agen)
                     if (okc == null) {
                         return Triple(null, err, null)
@@ -4914,7 +4914,7 @@ fun xaireReifySexpLoop(mode: String, v: Any?, stk: XaaeAnyList, hasRaw: Boolean,
                         return xaireReifySexpLoop("ret", xaireFmtFnSentinel, stk, hasRaw, mem, dgen, agen)
                     }
                 }
-                xaireTagHeadP(dv, "xaire-fut") != null -> {
+                (xaireTagHeadP(dv, "xaire-fut")) != null -> {
                     val (okc, err) = xaireCheckNoDeadWl(listOf(nth(1L, dv)), dgen, agen)
                     if (okc == null) {
                         return Triple(null, err, null)
@@ -4922,7 +4922,7 @@ fun xaireReifySexpLoop(mode: String, v: Any?, stk: XaaeAnyList, hasRaw: Boolean,
                         return xaireReifySexpLoop("ret", Pair(xaireFmtRawTag, "#<future>"), stk, true, mem, dgen, agen)
                     }
                 }
-                xaireTagHeadP(dv, "xaire-struct") != null -> {
+                (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                     val sk = nth(1L, dv)
                     if (sk == "vec" || sk == "raw-f64-struct" || sk == "raw-i64-struct") {
                         val items = nth(2L, dv)
@@ -4943,7 +4943,7 @@ fun xaireReifySexpLoop(mode: String, v: Any?, stk: XaaeAnyList, hasRaw: Boolean,
                         return xaireReifySexpLoop("ret", Pair(xaireFmtRawTag, "#<obj>"), stk, true, mem, dgen, agen)
                     }
                 }
-                xaireTagHeadP(dv, "xaire-href") != null -> {
+                (xaireTagHeadP(dv, "xaire-href")) != null -> {
                     val addr = nth(1L, dv)
                     val htag = nth(2L, dv)
                     when {
@@ -5614,10 +5614,10 @@ private fun xaireVecLenVal(dv: Any?, mem: XaaeMemMap): Any? {
         vecp(dv) -> {
             return dv.size
         }
-        xaireTagHeadP(dv, "xaire-struct") != null -> {
+        (xaireTagHeadP(dv, "xaire-struct")) != null -> {
             return xaireListLen(nth(2L, dv))
         }
-        (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L) -> {
+        ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L) -> {
             val addr = nth(1L, dv)
             val hk = xaireHrefHdrKind(addr, mem)
             when {
@@ -5644,11 +5644,11 @@ private fun xaireVecRefVal(dv: Any?, idxV: Any?, op: String, mem: XaaeMemMap, as
         vecp(dv) -> {
             return xaireOkStar((idx(xaireResolveIdx(idxV, dv.size, op)))(), Pair(true, dv[idx.toInt()]))
         }
-        xaireTagHeadP(dv, "xaire-struct") != null -> {
+        (xaireTagHeadP(dv, "xaire-struct")) != null -> {
             val fs = nth(2L, dv)
             return xaireOkStar((idx(xaireResolveIdx(idxV, xaireListLen(fs), op)))(), Pair(true, nth(idx, fs)))
         }
-        (xaireTagHeadP(dv, "xaire-href") != null && nth(2L, dv) == 5L) -> {
+        ((xaireTagHeadP(dv, "xaire-href")) != null && nth(2L, dv) == 5L) -> {
             val addr = nth(1L, dv)
             val hk = xaireHrefHdrKind(addr, mem)
             when {

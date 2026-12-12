@@ -2755,7 +2755,7 @@ function xaBeX64PeepArm0(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slot
     const smIn = (al_truthy(fallP) ? xaBeX64PeepAlIsect(slotM, ecSm, null) : ecSm);
     const kmIn = (al_truthy(fallP) ? xaBeX64PeepAlIsect(constM, ecKm, null) : ecKm);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cmIn, null, smIn, kmIn, null, backM, edgeCm, cons(ins, acc1));
-  } else if ((vecp(backM) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!(al_vec_ref(backM, 2n)).has(lbl)))) {
+  } else if ((vecp(backM) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!((al_vec_ref(backM, 2n)).has(lbl))))) {
     const fact = ((al_vec_ref(backM, 1n)).get(lbl) ?? null);
     if ((al_truthy(fallP) && pairp(fact) && al_eq(head(fact), sym("cold-clob")))) {
       const k = xaBeX64PeepKillMask(tail(fact), copyM, slotM);

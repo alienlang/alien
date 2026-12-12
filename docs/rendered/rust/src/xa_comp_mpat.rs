@@ -134,7 +134,7 @@ pub fn xa_mpat_parse_fields(items: Val, seen: Val, acc: Val) -> Val {
     } else {
         let f = xa_mpat_parse_field(head(items));
         let k = head(f);
-        if (!(xa_sb_has_p(k, seen)).is_none()) {
+        if (!((xa_sb_has_p(k, seen)).is_none())) {
             panic!("{}", concat("Match error: duplicate record pattern key ", k));
         } else {
             xa_mpat_parse_fields(tail(items), xa_avl_put(k, true, seen), cons(f, acc))
@@ -240,7 +240,7 @@ pub fn xa_mpat_chk_var_binders(fs: Val, stbl: Val) -> Val {
             (
                 symbolp(nth(2, f)) &&
                 (
-                    (!(nth(2, f)).is_none()) &&
+                    (!((nth(2, f)).is_none())) &&
                     pairp(xa_sb_get_val(concat("__data_var:", string_downcase((nth(2, f)).to_string())), stbl))
                 )
             )
@@ -640,7 +640,7 @@ pub fn xa_mpat_refine_form_p(rt: Val) -> Val {
         if (xa_list_len(rt) >= 3) {
             if symbolp(head(rt)) {
                 if symbolp(nth(1, rt)) {
-                    if (!(nth(1, rt)).is_none()) {
+                    if (!((nth(1, rt)).is_none())) {
                         if pairp(nth(2, rt)) {
                             {
                                 let s = string_downcase(head(rt).to_string());
@@ -746,7 +746,7 @@ pub fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
         symbolp(head(rt)) &&
         al_truthy(&(xa_trdyn_name_p(string_downcase(head(rt).to_string()))))) {
         xa_trdyn_pat_untestable(string_downcase(head(rt).to_string()))
-    } else if (!(xa_nt_step_name(rt, stbl)).is_none()) {
+    } else if (!((xa_nt_step_name(rt, stbl)).is_none())) {
         xa_mpat_tt_cont(xa_nt_rep_test(v, head(xa_nt_rep(xa_nt_step_name(rt, stbl), stbl)), stbl), stbl, gid, kstk)
     } else if symbolp(rt) {
         let r = xa_mpat_tt_name(rt, v, stbl, gid);
@@ -1001,7 +1001,7 @@ pub fn xa_mpat_rawt_nonnil_loop(stk: Val, stbl: Val, tps: Val) -> Val {
             }
         } else if (pairp(rt) && al_truthy(&(xa_proper_list_p(rt))) && symbolp(head(rt)) && (!head(rt).is_none())) {
             let hs = string_downcase(head(rt).to_string());
-            if ((!tps.is_none()) && (!(xa_sb_has_p(hs, tps)).is_none())) {
+            if ((!tps.is_none()) && (!((xa_sb_has_p(hs, tps)).is_none()))) {
                 None
             } else if al_truthy(&(xa_rec_type_p(rt))) {
                 xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
@@ -1098,7 +1098,7 @@ pub fn xa_mpat_rejects_nil_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
     } else if pairp(p) {
         let hn = xa_mpat_hn(p);
         if (hn == "quote") {
-            (pairp(tail(p)) && (!(nth(1, p)).is_none()))
+            (pairp(tail(p)) && (!((nth(1, p)).is_none())))
         } else if ((hn == "__xa_vec_lit") || al_truthy(&(xa_str_in(hn, "cons", "vec", "record")))) {
             true
         } else if (hn == "list") {
@@ -2820,7 +2820,7 @@ pub fn xa_mpat_names_refined_p(stk: Val, rtab: Val) -> Val {
         None
     } else if (symbolp(head(stk)) &&
         (!head(stk).is_none()) &&
-        (!(xa_avl_get(string_downcase(head(stk).to_string()), rtab)).is_none())) {
+        (!((xa_avl_get(string_downcase(head(stk).to_string()), rtab)).is_none()))) {
         true
     } else if (pairp(head(stk)) && (xa_mpat_hn(head(stk)) == "quote")) {
         xa_mpat_names_refined_p(tail(stk), rtab)
@@ -2928,7 +2928,7 @@ pub fn xa_mpat_alias_defs(stk: Val, acc: Val, n: Val) -> Val {
             (xa_mpat_hn(f) == "type") &&
             pairp(tail(f)) &&
             symbolp(nth(1, f)) &&
-            (!(nth(1, f)).is_none()) &&
+            (!((nth(1, f)).is_none())) &&
             pairp(tail(tail(f)))) {
             xa_mpat_alias_defs(tail(stk), cons(cons(string_downcase((nth(1, f)).to_string()), nth(2, f)), acc), (n + 1))
         } else if (pairp(f) && (xa_mpat_hn(f) == "module") && al_truthy(&(xa_proper_list_p(f)))) {

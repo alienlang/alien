@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 167 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2978,6 +2978,59 @@ function xarT18cBorHeadP(s) {
         (al_bool((!(al_equal(s, "&rest")))) && al_bool((!(al_equal(s, "&open")))))
       )
     )
+  );
+}
+
+/** Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`. */
+/** @param {bigint} i @param {bigint} last @param {bigint} depth @param {bigint} open @param {bigint} close @returns {boolean} */
+function xarBalancedWrapLoop(s, i, last, depth, open, close, inStr, esc) {
+  if ((i >= last)) {
+    return al_bool((depth === 1n));
+  } else {
+    const c = al_at(s, i);
+    if (al_truthy(inStr)) {
+      if (al_truthy(esc)) {
+        return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, true, null);
+      } else if ((c === 92n)) {
+        return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, true, true);
+      } else if ((c === 34n)) {
+        return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, null, null);
+      } else {
+        return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, true, null);
+      }
+    } else if ((c === 34n)) {
+      return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, true, null);
+    } else if ((c === open)) {
+      return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, al_wrap((depth + 1n)), open, close, null, null);
+    } else if ((c === close)) {
+      const nd = al_wrap((depth - 1n));
+      if ((nd <= 0n)) {
+        return null;
+      } else {
+        return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, nd, open, close, null, null);
+      }
+    } else {
+      return xarBalancedWrapLoop(s, al_wrap((i + 1n)), last, depth, open, close, null, null);
+    }
+  }
+}
+
+/** True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`. */
+/** @param {bigint} open @param {bigint} close @returns {boolean} */
+function xarBalancedWrapP(s, open, close) {
+  const n = al_len(s);
+  return (
+    (n >= 2n)
+      ? (
+        (al_at(s, 0n) === open)
+          ? (
+            (al_at(s, al_wrap((n - 1n))) === close)
+              ? xarBalancedWrapLoop(s, 1n, al_wrap((n - 1n)), 1n, open, close, null, null)
+              : null
+          )
+          : null
+      )
+      : null
   );
 }
 

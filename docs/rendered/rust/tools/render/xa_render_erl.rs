@@ -2699,9 +2699,9 @@ pub fn xar_erl_expr(expr: Val, env: Val, stbl: Val, in_seq: Val, lvl: Val) -> Va
         } else if al_truthy(&(xar_adt_zero_field_in_p(expr, env, stbl))) {
             let (_ak, _bk, vmem, _tm) = xar_resolve_adt_var(raw, env, stbl);
             (concat("{", xar_erl_adt_tag(vmem, kw), "}"), u)
-        } else if (!(xar_erl_lookup_var_def(raw, env)).is_none()) {
+        } else if (!((xar_erl_lookup_var_def(raw, env)).is_none())) {
             (concat(xar_erl_lookup_var_def(raw, env), "()"), u)
-        } else if (!(xar_erl_lookup_fun_entry(raw, env, stbl)).is_none()) {
+        } else if (!((xar_erl_lookup_fun_entry(raw, env, stbl)).is_none())) {
             let fe = xar_erl_lookup_fun_entry(raw, env, stbl);
             (concat("fun ", head(fe), "/", tail(fe).to_string()), u)
         } else {
@@ -2734,7 +2734,7 @@ fn xar_erl_render_control_call(hn: String, args: Val, n: i64, env: Val, stbl: Va
         xar_erl_m_call(args, env, stbl),
         "self"(0, "self"),
         (hn == "spawn")(xar_erl_render_spawn(args, env, stbl)),
-        ("erlang:monitor(process, ")(")")(1, "monitor"),
+        (("erlang:monitor(process, ")(")"))(1, "monitor"),
         "erlang:demonitor"(1, "demonitor"),
         ((hn == "send") && (n == 2))(
             {

@@ -69,7 +69,7 @@ func xanT12SymlitNames(_ xs: Any?, _ acc: Any?) -> Any? {
         return xanT12SymlitNames(xs.1, acc)
     } else {
         let nm = xanT12SymlitName(xs.0)
-        if member(nm, acc) != nil {
+        if (member(nm, acc)) != nil {
             return (nil, "Duplicate singleton symbol union arm '" + nm + "'")
         } else {
             return xanT12SymlitNames(xs.1, xanInsertStrSorted(nm, acc))
@@ -177,7 +177,7 @@ func xanT12SymLitKind(_ qv: Any?) -> Any? {
 func xanT12NamesSubsetP(_ `as`: Any?, _ bs: Any?) -> Any? {
     if `as` == nil {
         return true
-    } else if member(`as`.0, bs) != nil {
+    } else if (member(`as`.0, bs)) != nil {
         return xanT12NamesSubsetP(`as`.1, bs)
     } else {
         return nil
@@ -319,7 +319,7 @@ func xanT12CaseCheckKeys(_ ks: Any?, _ names: Any?) -> Any? {
         return (nil, "Quoted-symbol case key " + String(ks.0) + " can never match a symbol scrutinee (case keys are literal datums, so it is the list (quote " + String(cadr(ks.0)) + ")); write the bare key (" + String(cadr(ks.0)) + " ...)")
     } else if !symbolp(ks.0) {
         return (nil, "Case key " + String(ks.0) + " can never match a symbol scrutinee")
-    } else if (names != nil && !(member(stringDowncase(String(ks.0)), names) != nil)) {
+    } else if (names != nil && !((member(stringDowncase(String(ks.0)), names)) != nil)) {
         return (nil, "Unreachable case arm: key '" + String(ks.0) + "' is not a member of the closed symbol union of the scrutinee")
     } else {
         return xanT12CaseCheckKeys(ks.1, names)
@@ -356,7 +356,7 @@ func xanT12CaseAddCov(_ ks: Any?, _ cov: Any?) -> Any? {
 func xanT12CaseMissing(_ names: Any?, _ cov: Any?) -> Any? {
     if names == nil {
         return nil
-    } else if member(names.0, cov) != nil {
+    } else if (member(names.0, cov)) != nil {
         return xanT12CaseMissing(names.1, cov)
     } else {
         return names.0
@@ -410,7 +410,7 @@ func xanT12NarrowSymKind(_ k: Any?, _ nm: Any?, _ polarity: Any?) -> Any? {
     if xanT12SymsetKP(`in`) != nil {
         let ms = `in`.1
         if polarity != nil {
-            if member(nm, ms) != nil {
+            if (member(nm, ms)) != nil {
                 let nk = ["symset-inf", nm]
                 if utd != nil {
                     return ("utd", nk)
@@ -528,7 +528,7 @@ func xanT12TermKindView(_ k: Any?) -> Any? {
 func xanT12TylenSlotP(_ x: Any?, _ tpSet: Any?) -> Any? {
     return (xanTylenLitP(x) != nil ||
         (xanNameSymP(x) != nil && tpSet != nil && (tpSet.index(forKey: x) != nil)) ||
-        xanT21cLinSlotP(x, tpSet) != nil)
+        (xanT21cLinSlotP(x, tpSet)) != nil)
 }
 
 /// Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
@@ -718,7 +718,7 @@ func xanT12VlenFold(_ names: Any?, _ types: Any?, _ retTy: Any?, _ tps: Any?, _ 
 /// Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 /// type, then return the implicit length preconditions and the implicit length return obligation.
 func xanT12VlenSigFacts(_ names: Any?, _ types: Any?, _ retTy: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
-    if xanT21cSigHasCompoundP(types, retTy) != nil {
+    if (xanT21cSigHasCompoundP(types, retTy)) != nil {
         return xanT21cVlenSigFacts(names, types, retTy, tps, xanModBindSyms(tps, [:]), ctx)
     } else if tps == nil {
         return (true, (nil, nil))
@@ -1037,7 +1037,7 @@ func xanT12SplitRefine(_ an: Any?, _ tps: Any?, _ ty: Any?, _ tmap: Any?, _ amap
         return (nil, "Refinement type alias '" + String(an) + "' declares no predicate")
     } else if xanProperListLen(cddr(ty)) > xanT12MaxRefPreds() {
         return (nil, "Refinement type alias '" + String(an) + "' declares more than " + String(xanT12MaxRefPreds()) + " predicates")
-    } else if xanT12BadBinderP(cadr(ty), tmap, amap, an) != nil {
+    } else if (xanT12BadBinderP(cadr(ty), tmap, amap, an)) != nil {
         return (nil, "Refinement binder '" + String(cadr(ty)) + "' of type alias '" + String(an) + "' shadows a declared type or a builtin operation")
     } else if bad != nil {
         return (nil, "Refinement type alias '" + String(an) + "' uses the free name '" + String(bad) + "' in its predicate; a refinement may only constrain its own binder '" + String(cadr(ty)) + "'")
@@ -1063,7 +1063,7 @@ func xanT12CollectRefines(_ anames: Any?, _ tmap: Any?, _ amap: Any?, _ rawmap: 
         let arec = amap[an]
         let tps = arec[0]
         let tgt = arec[1]
-        if !(xanT12RefineShapeP(tgt, tmap) != nil) {
+        if !((xanT12RefineShapeP(tgt, tmap)) != nil) {
             return xanT12CollectRefines(anames.1, tmap, amap, rawmap)
         } else {
             return xanLetOk(
@@ -1159,7 +1159,7 @@ func xanT12SubstPred(_ p: Any?, _ binder: Any?, _ subj: Any?) -> Any? {
 func xanT12RefineFacts(_ ref: Any?, _ subj: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     let binder = ref[0]
     let preds = ref[1]
-    if (!(subj == binder) && xanT12PredMentionsLoop(preds, subj) != nil) {
+    if (!(subj == binder) && (xanT12PredMentionsLoop(preds, subj)) != nil) {
         return (nil, "Refinement predicate of " + ctx + " already mentions '" + String(subj) + "', so binding it would capture that name (rename the parameter or the predicate)")
     } else {
         return (true, xanT12SubstPredList(preds, binder, subj, acc))
@@ -1292,7 +1292,7 @@ func xanT12DataRefArgsOkP(_ args: Any?, _ normAmap: Any?, _ tpSet: Any?) -> Any?
     } else if !pairp(args) {
         return nil
     } else if ((xanT12TypeRefineIn(args.0, normAmap, tpSet)) != nil ||
-        !(xanT12MentionsRefineLoop([args.0], normAmap, tpSet) != nil)) {
+        !((xanT12MentionsRefineLoop([args.0], normAmap, tpSet)) != nil)) {
         return xanT12DataRefArgsOkP(args.1, normAmap, tpSet)
     } else {
         return nil
@@ -1305,9 +1305,9 @@ func xanT12DataRefAppP(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet: Any?
     return (pairp(ty) &&
         xanProperListP(ty) != nil &&
         symbolp(ty.0) &&
-        xanTmapDataP(tmap, ty.0) != nil &&
+        (xanTmapDataP(tmap, ty.0)) != nil &&
         xanTmapArity(tmap, ty.0) > 0 &&
-        xanT12DataRefArgsOkP(ty.1, normAmap, tpSet) != nil)
+        (xanT12DataRefArgsOkP(ty.1, normAmap, tpSet)) != nil)
 }
 
 /// The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`.
@@ -1346,9 +1346,9 @@ func xanT12CheckRefinePosIn(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet:
     let top = (allowTop != nil &&
         ((xanT12TypeRefineIn(ty, normAmap, tpSet)) != nil ||
             (xanT12OptTypeRefineIn(ty, normAmap, tpSet)) != nil ||
-            xanT12DataRefAppP(ty, tmap, normAmap, tpSet) != nil ||
-            xanT18RefContainerAppP(ty, normAmap, tpSet) != nil))
-    if (top != nil || !(xanT12MentionsRefineLoop([ty], normAmap, tpSet) != nil)) {
+            (xanT12DataRefAppP(ty, tmap, normAmap, tpSet)) != nil ||
+            (xanT18RefContainerAppP(ty, normAmap, tpSet)) != nil))
+    if (top != nil || !((xanT12MentionsRefineLoop([ty], normAmap, tpSet)) != nil)) {
         return (true, ty)
     } else {
         return (nil, "Refinement type alias in " + ctx + " where nothing discharges its predicate: " + String(ty))
@@ -1387,9 +1387,9 @@ func xanT12ExpandDataArgs(_ args: Any?, _ normAmap: Any?, _ tpSet: Any?, _ acc: 
 /// Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
 /// arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
 func xanT12ExpandType(_ ty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet: Any?, _ allowTop: Any?) -> Any? {
-    if (allowTop != nil && xanT12DataRefAppP(ty, tmap, normAmap, tpSet) != nil) {
+    if (allowTop != nil && (xanT12DataRefAppP(ty, tmap, normAmap, tpSet)) != nil) {
         return xanLetOk((eargs(xanT12ExpandDataArgs(ty.1, normAmap, tpSet, nil)))(), (true, (ty.0, eargs)))
-    } else if (allowTop != nil && xanT18RefContainerAppP(ty, normAmap, tpSet) != nil) {
+    } else if (allowTop != nil && (xanT18RefContainerAppP(ty, normAmap, tpSet)) != nil) {
         return xanT18ExpandContainerType(ty, normAmap, tpSet)
     } else {
         return xanExpandType(ty, normAmap, tpSet)
@@ -1467,7 +1467,7 @@ func xanT12StructValuedP(_ a: Any?, _ env: Any?, _ smap: Any?, _ dmap: Any?) -> 
     return (symbolp(a) &&
         env != nil &&
         (env.index(forKey: a) != nil) &&
-        xanT12KindHasInvP(env[a].1, smap, dmap) != nil)
+        (xanT12KindHasInvP(env[a].1, smap, dmap)) != nil)
 }
 
 /// Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
@@ -1477,13 +1477,13 @@ func xanT12MkRefinedField(_ base: Any?, _ binder: Any?, _ preds: Any?, _ tmap: A
         return (nil, "Refined field in " + ctx + " declares no predicate")
     } else if xanProperListLen(preds) > xanT12MaxRefPreds() {
         return (nil, "Refined field in " + ctx + " declares more than " + String(xanT12MaxRefPreds()) + " predicates")
-    } else if xanT12BadBinderP(binder, tmap, amap, nil) != nil {
+    } else if (xanT12BadBinderP(binder, tmap, amap, nil)) != nil {
         return (nil, "Refinement binder '" + String(binder) + "' in " + ctx + " shadows a declared type or a builtin operation")
     } else if (xanT12PredFreeBad(preds, binder)) != nil {
         return (nil, "Refined field in " + ctx + " uses the free name '" + String(xanT12PredFreeBad(preds, binder)) + "' in its predicate; a refinement may only constrain its own binder '" + String(binder) + "'")
-    } else if !(xanTypeExprExpandedP(base, tmap, tpSet, tpSet, nil) != nil) {
+    } else if !((xanTypeExprExpandedP(base, tmap, tpSet, tpSet, nil)) != nil) {
         return (nil, "Invalid base type of refined field in " + ctx + ": " + String(base))
-    } else if !(xanTylenFreeLoop([base], tpSet) != nil) {
+    } else if !((xanTylenFreeLoop([base], tpSet)) != nil) {
         return (nil, "Refined field in " + ctx + " may not carry a vector length index: " + String(base))
     } else {
         return (true, ("__xan_ref", (base, (binder, preds))))
@@ -1511,7 +1511,7 @@ func xanT12ResolveFieldType(_ fty: Any?, _ tmap: Any?, _ normAmap: Any?, _ tpSet
                 tpSet,
                 ctx
             )
-        } else if xanT12RefineShapeP(fty, tmap) != nil {
+        } else if (xanT12RefineShapeP(fty, tmap)) != nil {
             if (xanT12TypeRefineIn(fty.0, normAmap, tpSet)) != nil {
                 return (nil, "Inline refined field in " + ctx + " may not refine another refinement alias; name the chained refinement with (type ...)")
             } else {
@@ -1579,7 +1579,7 @@ func xanT12RefKRef(_ k: Any?) -> Any? {
 /// Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
 /// plain aliases over the same refinement share one structural kind.
 func xanT12RefKMake(_ baseK: Any?, _ binder: Any?, _ preds: Any?) -> Any? {
-    if (!(binder == "__xan_refv") && xanT12PredMentionsLoop(preds, "__xan_refv") != nil) {
+    if (!(binder == "__xan_refv") && (xanT12PredMentionsLoop(preds, "__xan_refv")) != nil) {
         return ("ref", (baseK, (binder, preds)))
     } else {
         return ("ref", (baseK, ("__xan_refv", xanT12SubstPredList(preds, binder, "__xan_refv", nil))))
@@ -1977,7 +1977,7 @@ func xanT12CollectInvFnsLoop(_ names: Any?, _ tsigs: Any?, _ invSet: Any?, _ acc
     } else {
         let nm = names.0
         let sig = tsigs[nm]
-        let hasInv = (sig != nil && (sig[3] != nil || xanT12ParamsHaveInvP(sig[1], invSet) != nil))
+        let hasInv = (sig != nil && (sig[3] != nil || (xanT12ParamsHaveInvP(sig[1], invSet)) != nil))
         return xanT12CollectInvFnsLoop(
             names.1,
             tsigs,
@@ -2111,7 +2111,7 @@ func xanT12WalkEffExpr(_ e: Any?, _ bnd: Any?, _ sopmap: Any?, _ vmap: Any?, _ i
     if symbolp(e) {
         if (bnd != nil && (bnd.index(forKey: e) != nil)) {
             return (true, nil)
-        } else if xanT12InvCtorP(e, sopmap, vmap, invAdts) != nil {
+        } else if (xanT12InvCtorP(e, sopmap, vmap, invAdts)) != nil {
             return (nil, "Effectful function '" + String(fname) + "' builds or references '" + String(e) + "', whose type declares a field invariant: an effectful body raises no proof" + " obligations, so nothing could establish it (construct the value in a pure function)")
         } else if ((e == "vec-set" || e == "put") && invFns != nil && (invFns.index(forKey: e) != nil)) {
             return (nil, "Effectful function '" + String(fname) + "' uses '" + String(e) + "' in a program whose declared types" + " carry field invariants: a raw positional write could forge such a payload (fail closed)")
@@ -2236,7 +2236,9 @@ func xanT12CheckAliasRefines(_ anames: Any?, _ amap: Any?, _ rawmap: Any?) -> An
         let an = anames.0
         let arec = amap[an]
         let tgt = (arec == nil ? nil : arec[1])
-        if ((rawmap.index(forKey: an) != nil) || arec == nil || !(xanT12RawRefLoop([tgt], rawmap) != nil)) {
+        if ((rawmap.index(forKey: an) != nil) ||
+            arec == nil ||
+            !((xanT12RawRefLoop([tgt], rawmap)) != nil)) {
             return xanT12CheckAliasRefines(anames.1, amap, rawmap)
         } else {
             return (nil, "Type alias '" + String(an) + "' mentions a refinement type alias where its predicate would be erased: " + String(tgt))
@@ -2313,7 +2315,7 @@ func xanT14InvRound(_ names: Any?, _ smap: Any?, _ dmap: Any?, _ set: Any?, _ ch
                 return nil
             }
         }())
-        if ((set.index(forKey: nm) != nil) || !(xanT14TyInvP(ftys, set) != nil)) {
+        if ((set.index(forKey: nm) != nil) || !((xanT14TyInvP(ftys, set)) != nil)) {
             return xanT14InvRound(names.1, smap, dmap, set, changed)
         } else {
             return xanT14InvRound(names.1, smap, dmap, set.merging([nm: true]) { _, new in new }, true)
@@ -2367,7 +2369,7 @@ func xanT14SlotInvP(_ k: Any?, _ invSet: Any?) -> Any? {
     } else if xanT18RefContainerKindP(kk) != nil {
         return true
     } else if ((kk.0 == "struct" || kk.0 == "data") && pairp(kk.1)) {
-        return ((invSet.index(forKey: cadr(kk)) != nil) || xanT14KindInvInP(cddr(kk), invSet) != nil)
+        return ((invSet.index(forKey: cadr(kk)) != nil) || (xanT14KindInvInP(cddr(kk), invSet)) != nil)
     } else if kk.0 == "opt" {
         return xanT14SlotInvP(kk.1, invSet)
     } else if (kk.0 == "union" || kk.0 == "tuple") {
@@ -2381,7 +2383,7 @@ func xanT14SlotInvP(_ k: Any?, _ invSet: Any?) -> Any? {
 func xanT14SlotsInvP(_ ks: Any?, _ invSet: Any?) -> Any? {
     if !pairp(ks) {
         return nil
-    } else if xanT14SlotInvP(ks.0, invSet) != nil {
+    } else if (xanT14SlotInvP(ks.0, invSet)) != nil {
         return true
     } else {
         return xanT14SlotsInvP(ks.1, invSet)
@@ -2415,8 +2417,8 @@ func xanT14UtdInvLoop(_ aks: Any?, _ aids: Any?, _ evs: Any?, _ pkinds: Any?, _ 
     if (aks == nil || pkinds == nil || aids == nil) {
         return (true, nil)
     } else if (xanUtdP(aks.0) != nil &&
-        xanT14SlotInvP(pkinds.0, invSet) != nil &&
-        !(xanT14EvInvOkP(aids.0, evs) != nil)) {
+        (xanT14SlotInvP(pkinds.0, invSet)) != nil &&
+        !((xanT14EvInvOkP(aids.0, evs)) != nil)) {
         return (nil, "Verification error: unvalidated argument passed to " + what + " where the slot type carries a field invariant nothing checked (fail closed)")
     } else {
         return xanT14UtdInvLoop(aks.1, aids.1, evs, pkinds.1, invSet, what)

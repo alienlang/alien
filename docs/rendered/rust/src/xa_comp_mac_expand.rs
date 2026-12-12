@@ -278,7 +278,7 @@ pub fn xa_mac_bnds_bind_map_p(bs: Val) -> Val {
 
 /// True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
 pub fn xa_mac_pat_binds_map_p(pat: Val) -> Val {
-    (!(xa_sb_has_p("map", xa_mac_pat_syms_avl(vec![pat], None))).is_none())
+    (!((xa_sb_has_p("map", xa_mac_pat_syms_avl(vec![pat], None))).is_none()))
 }
 
 /// True when any top-level definition in `forms` defines a bare function or global named `map`.
@@ -1447,7 +1447,7 @@ pub fn xa_chk_dup_binders(xs: Val, seen: Val, what: Val, ctx: Val) -> Val {
             xa_chk_dup_binders(tail(xs), seen, what, ctx)
         } else {
             let key = string_downcase(nm.to_string());
-            if (xa_sb_has_p(key, seen)).is_none().is_none() {
+            if ((xa_sb_has_p(key, seen)).is_none()).is_none() {
                 panic!("{}", concat("Duplicate ", concat(what, concat(" ", concat(nm.to_string(), concat(" in ", ctx))))));
             } else {
                 xa_chk_dup_binders(tail(xs), xa_avl_put(key, true, seen), what, ctx)
@@ -1467,7 +1467,7 @@ pub fn xa_chk_dup_let_bnds(bnds: Val, seen: Val, hn: Val) -> Val {
             xa_chk_dup_let_bnds(tail(bnds), seen, hn)
         } else {
             let key = string_downcase(nm.to_string());
-            if (xa_sb_has_p(key, seen)).is_none().is_none() {
+            if ((xa_sb_has_p(key, seen)).is_none()).is_none() {
                 panic!("{}", concat("Duplicate binding ", concat(nm.to_string(), concat(" in ", hn))));
             } else {
                 xa_chk_dup_let_bnds(tail(bnds), xa_avl_put(key, true, seen), hn)
@@ -1497,7 +1497,7 @@ pub fn xa_chk_case_keys(ks: Val, seen: Val) -> Val {
         seen
     } else {
         let tag = xa_chk_case_key_tag(head(ks));
-        if (xa_sb_has_p(tag, seen)).is_none().is_none() {
+        if ((xa_sb_has_p(tag, seen)).is_none()).is_none() {
             panic!("{}", concat("Duplicate case key ", (if head(ks).is_none() { "nil" } else { head(ks).to_string() })));
         } else {
             xa_chk_case_keys(tail(ks), xa_avl_put(tag, true, seen))

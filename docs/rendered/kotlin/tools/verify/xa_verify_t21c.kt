@@ -72,13 +72,13 @@ private fun xanT21cMergeTerms(`as`: Any?, bs: Any?, acc: Any?): Any? {
             when {
                 va == vb -> {
                     val c = a.second + b.second
-                    if (!(xanT21cInBoundP(c, xanT21cMaxWork()) != null)) {
+                    if (!((xanT21cInBoundP(c, xanT21cMaxWork())) != null)) {
                         return Pair(null, "budget")
                     } else {
                         return xanT21cMergeTerms(`as`.second, bs.second, if (c == 0L) acc else Pair(Pair(va, c), acc))
                     }
                 }
-                xanT21cSymLtP(va, vb) != null -> {
+                (xanT21cSymLtP(va, vb)) != null -> {
                     return xanT21cMergeTerms(`as`.second, bs, Pair(a, acc))
                 }
                 else -> {
@@ -100,7 +100,7 @@ private fun xanT21cScaleTerms(ts: Any?, k: Any?, acc: Any?): Any? {
         }
         else -> {
             val c = ts.first.second * k
-            if (!(xanT21cInBoundP(c, xanT21cMaxWork()) != null)) {
+            if (!((xanT21cInBoundP(c, xanT21cMaxWork())) != null)) {
                 return Pair(null, "budget")
             } else {
                 return xanT21cScaleTerms(ts.second, k, Pair(Pair(ts.first.first, c), acc))
@@ -115,7 +115,7 @@ private fun xanT21cNegTerms(ts: Any?, acc: Any?): Any? {
         return Pair(true, reverse(acc))
     } else {
         val c = 0L - ts.first.second
-        if (!(xanT21cInBoundP(c, xanT21cMaxWork()) != null)) {
+        if (!((xanT21cInBoundP(c, xanT21cMaxWork())) != null)) {
             return Pair(null, "budget")
         } else {
             return xanT21cNegTerms(ts.second, Pair(Pair(ts.first.first, c), acc))
@@ -126,7 +126,7 @@ private fun xanT21cNegTerms(ts: Any?, acc: Any?): Any? {
 // Add two canonical linear forms (c0 . terms), enforcing the intermediate work and variable caps.
 private fun xanT21cLinAdd(l1: Any?, l2: Any?): Any? {
     val c0 = l1.first + l2.first
-    if (!(xanT21cInBoundP(c0, xanT21cMaxWork()) != null)) {
+    if (!((xanT21cInBoundP(c0, xanT21cMaxWork())) != null)) {
         return Pair(null, "budget")
     } else {
         return xanLetOk(
@@ -139,7 +139,7 @@ private fun xanT21cLinAdd(l1: Any?, l2: Any?): Any? {
 // Subtract canonical linear form l2 from l1 within intermediate work and variable caps.
 private fun xanT21cLinSub(l1: Any?, l2: Any?): Any? {
     val c0 = 0L - l2.first
-    if (!(xanT21cInBoundP(c0, xanT21cMaxWork()) != null)) {
+    if (!((xanT21cInBoundP(c0, xanT21cMaxWork())) != null)) {
         return Pair(null, "budget")
     } else {
         return xanLetOk((nts(xanT21cNegTerms(l2.second, null)))(), xanT21cLinAdd(l1, Pair(c0, nts)))
@@ -149,7 +149,7 @@ private fun xanT21cLinSub(l1: Any?, l2: Any?): Any? {
 // Scale a canonical linear form by non-negative integer k within intermediate work bounds.
 private fun xanT21cLinScale(l: Any?, k: Any?): Any? {
     val c0 = l.first * k
-    if (!(xanT21cInBoundP(c0, xanT21cMaxWork()) != null)) {
+    if (!((xanT21cInBoundP(c0, xanT21cMaxWork())) != null)) {
         return Pair(null, "budget")
     } else {
         return xanLetOk((ts(xanT21cScaleTerms(l.second, k, null)))(), Pair(true, Pair(c0, ts)))
@@ -162,7 +162,7 @@ private fun xanT21cCanonBoundsOkP(ts: Any?): Any? {
         ts == null -> {
             return true
         }
-        !(xanT21cInBoundP(ts.first.second, xanT21cMaxLit()) != null) -> {
+        !((xanT21cInBoundP(ts.first.second, xanT21cMaxLit())) != null) -> {
             return null
         }
         else -> {
@@ -327,7 +327,7 @@ fun xanT21cParseLin(expr: Any?, tpSet: Any?): Any? {
             val c0 = lin.first
             val ts = lin.second
             when {
-                (!(xanT21cInBoundP(c0, xanT21cMaxLit()) != null) ||
+                (!((xanT21cInBoundP(c0, xanT21cMaxLit())) != null) ||
                     !(xanT21cCanonBoundsOkP(ts) != null) ||
                     xanProperListLen(ts) > xanT21cMaxVars()) -> {
                     Pair(null, "Type error: length " + expr.toString() + " exceeds the length budget")
@@ -378,7 +378,7 @@ fun xanT21cTypeLenVars(ty: Any?, tpSet: Any?, acc: Any?): Any? {
             return acc
         }
         (xanNameSymP(ix) != null && tpSet != null && tpSet.containsKey(ix)) -> {
-            if (member(ix, acc) != null) {
+            if ((member(ix, acc)) != null) {
                 return acc
             } else {
                 return Pair(ix, acc)
@@ -404,7 +404,7 @@ private fun xanT21cCollectTermVars(ts: Any?, acc: Any?): Any? {
         return acc
     } else {
         val v = ts.first.first
-        return xanT21cCollectTermVars(ts.second, if (member(v, acc) != null) acc else Pair(v, acc))
+        return xanT21cCollectTermVars(ts.second, if ((member(v, acc)) != null) acc else Pair(v, acc))
     }
 }
 
@@ -712,8 +712,8 @@ private fun xanT21cEmitParamFacts(pents: Any?, amap: Any?, ctx: Any?, acc: Any?)
                     (_f(xanT21cCheckNoFloatAnchor(lin.second, amap, ctx)))(),
                     run {
                         val expr = xanT21cSubstLin(lin, amap)
-                        val acc1 = if (xanT21cIsAnchorParamP(e, amap) != null) acc else Pair(listOf("=", listOf(op, pname), expr), acc)
-                        val acc2 = if (xanT21cNonnegSynP(lin) != null || xanT21cIsAnchorParamP(e, amap) != null) acc1 else Pair(listOf(">=", expr, 0L), acc1)
+                        val acc1 = if ((xanT21cIsAnchorParamP(e, amap)) != null) acc else Pair(listOf("=", listOf(op, pname), expr), acc)
+                        val acc2 = if (xanT21cNonnegSynP(lin) != null || (xanT21cIsAnchorParamP(e, amap)) != null) acc1 else Pair(listOf(">=", expr, 0L), acc1)
                         xanT21cEmitParamFacts(pents.second, amap, ctx, acc2)
                     }
                 )
@@ -907,7 +907,7 @@ private fun xanT21cPushElemVc(st: Any?, fam: Any?, ek: Any?, refK: Any?, xId: An
         refK != null -> {
             return xanT18ProveElemRef(refK, xId, xk, st, genv, "vec-push element")
         }
-        !(xanKindGuardCompatP(xk, ek, true) != null) -> {
+        !((xanKindGuardCompatP(xk, ek, true)) != null) -> {
             return Pair(null, "vec-push element type mismatch: expected " + ek.toString() + ", got " + xk.toString())
         }
         (xanT21cIntKP(xk) != null && (ek == "int" || xanKindOptOrUnionHasIntP(ek) != null)) -> {

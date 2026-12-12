@@ -209,11 +209,11 @@ enum AcrObserverHttp {
         let host = stringDowncase(host0)
         let n = Int64(host.count)
         let c = ({
-            if stringEqAt(host, 0, "127.0.0.1") != nil {
+            if (stringEqAt(host, 0, "127.0.0.1")) != nil {
                 return 9
-            } else if stringEqAt(host, 0, "localhost") != nil {
+            } else if (stringEqAt(host, 0, "localhost")) != nil {
                 return 9
-            } else if stringEqAt(host, 0, "[::1]") != nil {
+            } else if (stringEqAt(host, 0, "[::1]")) != nil {
                 return 5
             } else {
                 return -1

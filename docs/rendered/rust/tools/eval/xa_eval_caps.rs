@@ -400,7 +400,7 @@ pub fn xae_caps_push_forms(fs: Val, locals: Val, rem: Val) -> Val {
 
 /// True when `h` names a local of the scan or a binding of the closure's captured environment.
 pub fn xae_caps_local_p(h: Val, locals: Val, clenv: Val) -> bool {
-    al_or(xae_memq(h, locals), || (!(xae_lenv_find(h, clenv)).is_none()))
+    al_or(xae_memq(h, locals), || (!((xae_lenv_find(h, clenv)).is_none())))
 }
 
 /// Special forms the lambda scan reads through (their operands are expressions).

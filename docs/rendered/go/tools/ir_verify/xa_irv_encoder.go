@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 63 fns, 0 structs | 12 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -712,6 +712,18 @@ func xavGenFpxOps(acc []any) []any {
 	__th_14 := xavGenCross(235, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_13)
 	__th_15 := xavGenCross(236, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_14)
 	__th_16 := xavGenCross(238, []any{[]any{0, 3, 6, 7, 8, 11, 15}}, __th_15)
+	__th_17 := xavGenCross(249, rrr, __th_16)
+	__th_18 := xavGenCross(250, rrr, __th_17)
+	__th_19 := xavGenCross(251, rrr, __th_18)
+	__th_20 := xavGenCross(252, rrr, __th_19)
+	__th_21 := xavGenCross(253, []any{r, r, []any{0, 1, 27, 30, 31, 32, 63, 255}}, __th_20)
+	__th_22 := xavGenCross(254, []any{r, r, []any{0, 1, 27, 30, 31, 32, 63, 255}}, __th_21)
+	__th_23 := xavGenCross(255, []any{r, r, []any{0, 177, 238, 255}}, __th_22)
+	__th_24 := xavGenCross(256, rr, __th_23)
+	__th_25 := xavGenCross(257, []any{r, r, r, []any{0, 1}}, __th_24)
+	__th_26 := xavGenCross(258, []any{r, r, []any{0, 1}}, __th_25)
+	__th_27 := xavGenCross(259, rr, __th_26)
+	__th_28 := xavGenCross(260, rr, __th_27)
 	return append(
 		[]any{
 			[]any{227},
@@ -726,7 +738,7 @@ func xavGenFpxOps(acc []any) []any {
 			[]any{243},
 			[]any{244},
 		},
-		__th_16,
+		__th_28,
 	)
 }
 
@@ -1477,6 +1489,29 @@ func xavCheckFpxEncoding(comp string, td string) (bool, string) {
 	}
 }
 
+// Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes.
+// local
+// !caps: (!fs !exec)
+func xavCheckAvx2IntEncoding(comp string, td string) (bool, string) {
+	path := xavPathJoin(td, "enc_avx2_int.elf")
+	args := alCat("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) ", "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) ", "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)")
+	hex := alCat("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720", "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3")
+	ok, msg := xavRunCmd(
+	[]any{comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path},
+	"AVX2 integer x86 encoder fixture",
+)
+	if (ok == nil) {
+		return nil, msg
+	} else {
+		raw := readFile(path)
+		if ((alLen(raw) >= 258) && alTruthy(xavEncHexAtP(raw, 192, hex, 0))) {
+			return true, "avx2_int_bytes=OK"
+		} else {
+			return nil, "AVX2 integer x86 fixture: text bytes differ"
+		}
+	}
+}
+
 // Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 // !caps: (!fs !exec)
 func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
@@ -1488,11 +1523,16 @@ func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
 		if (okF == nil) {
 			return nil, fpxMsg, nil
 		} else {
-			okG, gasMsg, skipMsg := xavRunCheckEncVsGasQuiet(comp, td)
-			if alTruthy(okG) {
-				return true, alCat(msg, " ", fpxMsg, " ", gasMsg), skipMsg
+			okA, avxMsg := xavCheckAvx2IntEncoding(comp, td)
+			if (okA == nil) {
+				return nil, avxMsg, nil
 			} else {
-				return nil, gasMsg, skipMsg
+				okG, gasMsg, skipMsg := xavRunCheckEncVsGasQuiet(comp, td)
+				if alTruthy(okG) {
+					return true, alCat(msg, " ", fpxMsg, " ", avxMsg, " ", gasMsg), skipMsg
+				} else {
+					return nil, gasMsg, skipMsg
+				}
 			}
 		}
 	}
