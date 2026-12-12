@@ -1014,20 +1014,20 @@
             (pairp hdrs) (equal (car (car hdrs)) "host")
             (or (null (cdr hdrs)) (eq (cdr hdrs) (keep-alive-hdr-tail)))))))
 
-  ;; Update exact-request memoization with miss hysteresis: after 4 misses on dynamic traffic, clear req-memo
-  ;; so subsequent requests skip both memo comparison and memo-cache allocation.
+  ;; Update exact-request memoization with miss hysteresis: after 2 misses on dynamic traffic, clear req-memo
+  ;; so subsequent requests enter conn-loop-hm0 immediately instead of repeating full parses during warmup bursts.
   (def- hc-update-req-memo ((hc HdrCache) (raw str) (off i64) (hd H1Head) (req wt/WebReq)) -> HdrCache
     (let ((memo (hdrcache-req-memo hc))
           (misses (hdrcache-memo-misses hc)))
       (if (null memo)
-        (if (and (fx< misses 4) (reusable-head-p hd off (len raw)))
+        (if (and (fx< misses 2) (reusable-head-p hd off (len raw)))
           (hdrcache-with-req-memo hc (cons raw req))
           hc)
         (let ((m1 (fx+ misses 1)))
           (match hc
             ((HdrCache hs st prefix jmax a n bl hm0 hm1 _ _ peer eh kh ep ph1 re)
              (let ((next-memo (cond
-                                ((fx>= m1 4) nil)
+                                ((fx>= m1 2) nil)
                                 ((reusable-head-p hd off (len raw)) (cons raw req))
                                 (t memo))))
                (make-hdrcache hs st prefix jmax a n bl hm0 hm1 next-memo m1 peer eh kh ep ph1 re))))))))
@@ -1282,7 +1282,7 @@
                     (env0 (wt/make-reqenv now-u mono-ms "" nil "" "")))
                (conn-loop-exact fd handled max-ka idle-tmo wr-tmo wall-off-s opts handler sb rb hc
                  mraw (len mraw) mreq chs cst cprefix c-html kh0 (fx* mono-ms 1000000) mono-ms env0)))
-            ((and (null memo) (fx>= misses 4) (not c-html) (not (null hm0))
+            ((and (null memo) (fx>= misses 2) (not c-html) (not (null hm0))
                   (fx= (hdrblockmemo-cl hm0) 0) (hdrblockmemo-ka hm0) (not (null kh)))
              (let* ((htail (hdrblockmemo-tail hm0))
                     (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
@@ -1432,7 +1432,7 @@
                       (emit-http fd "" 0 resp nil t t handled wall-off-s opts handler sb rb (sync-hc-kh hc kh) mono-ms)))))))
             (t (conn-loop fd chunk 0 handled wall-off-s opts handler sb rb (sync-hc-kh hc kh) 1)))))))
 
-  ;; Fused keep-alive GET HTTP/1.1 fast path for dynamic URLs after req-memo hysteresis (>= 4 misses):
+  ;; Fused keep-alive GET HTTP/1.1 fast path for dynamic URLs after req-memo hysteresis (>= 2 misses):
   ;; validates request line, single-pass SWAR target/query split, and byte-exact hm0 header block in place,
   ;; tail-calling dispatch-http directly without allocating H1Head/Result.
   (def- (fast-get-h11-hm0 !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
@@ -1466,7 +1466,7 @@
         (parse-http-head fd raw off hend handled wall-off-s opts handler sb rb hc))))
 
   ;; The exact-head reuse path never matches a prefix, partial head, body or pipelined buffer.
-  ;; After 4 req-memo misses on dynamic traffic, route keep-alive zero-body GETs with matching hm0 directly to dispatch.
+  ;; After 2 req-memo misses on dynamic traffic, route keep-alive zero-body GETs with matching hm0 directly to dispatch.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
                                (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
                                (rb !strbuf) (hc HdrCache))
@@ -1476,7 +1476,7 @@
         ((and (not (null memo)) (fx= off 0) (fx= (fx+ hend 4) (len raw))
               (fx= (strbuf-len sb) 0) (equal raw (car memo)))
          (dispatch-http fd raw (len raw) (cdr memo) t t handled wall-off-s opts handler sb rb hc))
-        ((and (null memo) (fx>= (hdrcache-memo-misses hc) 4) (fx= (strbuf-len sb) 0))
+        ((and (null memo) (fx>= (hdrcache-memo-misses hc) 2) (fx= (strbuf-len sb) 0))
          (let ((hm0 (hdrcache-hm0 hc)))
            (if (and (not (null hm0)) (fx= (hdrblockmemo-cl hm0) 0) (hdrblockmemo-ka hm0))
              (fast-get-h11-hm0 fd raw off hend handled wall-off-s opts handler sb rb hc hm0)
@@ -1553,11 +1553,15 @@
     (let ((cfd (get am from)))
       (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from)))))
 
-  ;; Drain pending connection DOWN notices non-blockingly, reclaiming each finished worker's socket.
-  (def- drain-downs ((active-map (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
+  ;; Drain pending connection DOWN notices non-blockingly, reclaiming each finished worker's socket and updating count.
+  (def- drain-downs-cnt ((am (map (pid sym) i64)) (cnt i64)) -> (pair (map (pid sym) i64) i64) (!io !actors)
     (recv-match
-      ((list 'down from _reason) (drain-downs (reap-conn active-map from)))
-      ((:after 0) active-map)))
+      ((list 'down from _reason)
+       (let ((cfd (get am from)))
+         (if (null cfd)
+           (drain-downs-cnt am cnt)
+           (progn (net/acr-tcp-close cfd) (drain-downs-cnt (del am from) (fx- cnt 1))))))
+      ((:after 0) (cons am cnt))))
 
   ;; Terminate all active worker actors on shutdown and wait for their DOWN notices so no FDs are orphaned.
   (def- kill-active-workers ((ks (list (pid sym)))) -> bool !actors
@@ -1590,24 +1594,29 @@
       ('stop t)
       ((:after 0) nil)))
 
-  ;; Acceptor loop enforcing per-acceptor SocketBudget slice, crash-safe FD close, and clean worker drain on stop.
-  (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (cap i64) (wall-off-s i64) (join-max i64)
-                            (opts WebServerOpts)
+  ;; Acceptor loop enforcing per-acceptor SocketBudget slice (tracked in O(1) active-cnt), crash-safe FD close,
+  ;; and clean worker drain on stop.
+  (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (active-cnt i64) (cap i64) (wall-off-s i64)
+                            (join-max i64) (opts WebServerOpts)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !actors !e)
-    (let ((am1 (drain-downs active-map)))
+    (let* ((d1 (drain-downs-cnt active-map active-cnt))
+           (am1 (car d1))
+           (c1 (cdr d1)))
       (if (stop-requested-p)
         (progn
           (net/acr-tcp-close lfd)
           (kill-active-workers (map-keys am1))
-          (shutdown-drain-workers am1 (fx+ (net/acr-monotonic-ns) 1000000000)))
+          (shutdown-drain-workers am1 (fx+ (__acr_rt_monotonic_ns 0) 1000000000)))
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (if (null cfd)
-            (acceptor-loop lfd am1 cap wall-off-s join-max opts handler)
-            (let ((am2 (if (fx>= (len (map-keys am1)) cap) (drain-downs am1) am1)))
-              (if (fx>= (len (map-keys am2)) cap)
+            (acceptor-loop lfd am1 c1 cap wall-off-s join-max opts handler)
+            (let* ((d2 (if (fx>= c1 cap) (drain-downs-cnt am1 c1) d1))
+                   (am2 (car d2))
+                   (c2 (cdr d2)))
+              (if (fx>= c2 cap)
                 (progn
                   (net/acr-tcp-close cfd)
-                  (acceptor-loop lfd am2 cap wall-off-s join-max opts handler))
+                  (acceptor-loop lfd am2 c2 cap wall-off-s join-max opts handler))
                 (let (((p (pid sym))
                        (spawn (lambda ()
                                 (let ((peer (or (net/acr-tcp-peer-addr cfd) "")))
@@ -1615,7 +1624,7 @@
                                     (make-hdrcache nil 0 "" join-max t nil nil nil nil nil 0 peer "" nil #() (wt/ProtoH1) (wt/ReqEmpty)) 0)))
                               nil)))
                   (monitor p)
-                  (acceptor-loop lfd (put am2 p cfd) cap wall-off-s join-max opts handler)))))))))
+                  (acceptor-loop lfd (put am2 p cfd) (fx+ c2 1) cap wall-off-s join-max opts handler)))))))))
 
   ;; Close a list of unbound/rolled-back listener FDs cleanly (single-owner close before any acceptor spawns).
   (def- close-lfds ((lfds (list i64))) -> bool !io
@@ -1639,7 +1648,7 @@
     (if (null lfds)
       (reverse pids)
       (let* ((lfd (car lfds))
-             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd (map) per-cap wall-off-s join-max opts handler)) nil)))
+             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd (map) 0 per-cap wall-off-s join-max opts handler)) nil)))
         (spawn-bound-acceptors (cdr lfds) per-cap wall-off-s join-max opts handler (cons ap pids)))))
 
   ;; Start HTTP/1.1 with listener-aware SocketBudget and a hard body cap. Handlers run in wire order;
