@@ -200,12 +200,12 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 2. Fused 16-block AVX-512 ZMM ChaCha20 + 8-way ZMM vpmuludq Poly1305 (rt_aead_chacha20_avx512)
 ;;; ----------------------------------------------------------------------------
-;;; Frame (2752 B = 43 x 64 B, wiped before return):
-;;;   [0..1023]   : 1024-byte tail keystream scratch
+;;; Frame (3904 B = 61 x 64 B, shared with section 2b, wiped before return):
+;;;   [0..1023]   : 1024-byte keystream scratch (tail, the <= 1023-byte payload, or the first open batch)
 ;;;   [1024..1039]: padded Poly1305 block scratch / nonce+counter init
 ;;;   [1040..1055]: Poly1305 pad s
 ;;;   [1056]      : saved ctx (rdi), [1064] : r1, [1072] : s1, [1080] : rem, [1088] : rnd, [1096] : ct base
-;;;   [1104..1167]: ZMM init constants scratch (64 B), [1168..1215] : r^1 5 limbs
+;;;   [1104..1167]: ZMM init constants scratch (64 B; [1104..1183] = GPR block-0 scratch at entry), [1168..1215]: r^1
 ;;;   [1216..1535]: 8-way ZMM Poly1305 accumulator H[0..4] (5 x 64 B)
 ;;;   [1536..1855]: R_comb[0..4] (lane j holds r^(8 - PERM[j]), PERM = 0,4,1,5,2,6,3,7)
 ;;;   [1856..2111]: S_comb[1..4] (5 * R_comb[1..4])
@@ -213,6 +213,11 @@
 ;;;   [2432..2687]: S8[1..4] (5 * R8[1..4] broadcast to all 8 lanes)
 ;;;   [2688..2751]: M26 (0x3FFFFFF x 2), PAD24 (0x1000000 x 2), scalar-to-xmm scratch
 ;;; zmm16..18 = constant rows 0..2, zmm19..22 = row 3 of groups 0..3, zmm23 = step 16.
+;;; Block 0 (the Poly1305 one-time key) is derived in the leaf: lane 15 of the single keystream batch when
+;;; in_len <= 960 (zero extra rounds), else a 4-chain GPR block stitched into the first batch's rounds (no caller block 0).
+;;; Open authenticates before it writes: the first keystream batch stays in the frame, the AAD and the whole input
+;;; ciphertext are hashed and the tag compared, and only a matching tag decrypts (.Lcz16_dec, in == out safe at every
+;;; length); a mismatch returns 0 with the output untouched. Seal stays one fused pass.
 
 ;; Accumulate 5-term Poly1305 dot product into `dst` (clobbers 29).
 (def- xa-simd-p5-dot (acc ll dst b0 b1 b2 b3 b4)
@@ -423,15 +428,253 @@
 
 ;; Load 16 blocks from zmm16..22, run 10 double rounds, output, step zmm19..22 += zmm23.
 (def- xa-simd-cc16-batch (acc p ks)
+  (let* ((a4 (xa-simd-cc16-dround (xa-asm (xa-simd-stq (xa-asm (xa-simd-cc16-ld acc) (mov-ri 0 10)) 4 1088 0) (label (cat p "_r")))))
+         (a5 (xa-simd-stq (xa-asm (xa-simd-ldq a4 0 4 1088) (sub-ri 0 1)) 4 1088 0)))
+    (xa-simd-cc16-fin (xa-asm a5 (jcc "ne" (cat p "_r"))) ks)))
+
+;; Load the 16 horizontal blocks zmm0..15 from rows zmm16..22 (zmm27 = 0).
+(def- xa-simd-cc16-ld (acc)
   (let* ((a0 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor acc 27 27 27) 0 16 27) 1 17 27) 2 18 27) 3 19 27))
          (a1 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a0 4 16 27) 5 17 27) 6 18 27) 7 20 27))
-         (a2 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a1 8 16 27) 9 17 27) 10 18 27) 11 21 27))
-         (a3 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a2 12 16 27) 13 17 27) 14 18 27) 15 22 27))
-         (a4 (xa-simd-cc16-dround (xa-asm (xa-simd-stq (xa-asm a3 (mov-ri 0 10)) 4 1088 0) (label (cat p "_r")))))
-         (a5 (xa-simd-stq (xa-asm (xa-simd-ldq a4 0 4 1088) (sub-ri 0 1)) 4 1088 0))
-         (a6 (xa-asm a5 (jcc "ne" (cat p "_r"))))
-         (a8 (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out a6 0 ks) 1 ks) 2 ks) 3 ks)))
+         (a2 (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a1 8 16 27) 9 17 27) 10 18 27) 11 21 27)))
+    (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor (xa-simd-zxor a2 12 16 27) 13 17 27) 14 18 27) 15 22 27)))
+
+;; Output the 16 blocks (per `ks`) and step the row-3 counters zmm19..22 by 16.
+(def- xa-simd-cc16-fin (acc ks)
+  (let ((a8 (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out (xa-simd-cc16-out acc 0 ks) 1 ks) 2 ks) 3 ks)))
     (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd a8 19 19 23) 20 20 23) 21 21 23) 22 22 23)))
+
+;; Horizontal 16-block batch (label prefix `p`) stitched 1:1 with the GPR block-0 double rounds (block 0 at
+;; [rsp + 1104..1135]), then the output per `ks` (XOR [rsi] -> [rdi] from the reloaded ctx pointers when nil).
+(def- xa-simd-cc16-batch-g1 (acc p ks)
+  (let* ((a0 (xa-asm (xa-simd-g1-init (xa-simd-cc16-ld acc) 1056 1104) (label (cat p "_r"))))
+         (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 1104)) (reverse (xa-simd-cc16-dround nil))))
+         (a2 (xa-simd-g1-fin (xa-asm (xa-simd-gm a1 '(131) 5 4 1152 '(1)) (jcc "ne" (cat p "_r"))) 1056 1104)))
+    (xa-simd-cc16-fin (if ks a2 (xa-asm a2 (mov-rm 6 7 32) (mov-rm 7 7 48))) ks)))
+
+;; Poly1305 key from block 0 at [rsp + 1104], then the AAD pass (label prefix `p`) with rsi/rdi saved around it and
+;; rcx back at the ciphertext base (H_aad left in r14/rbx/rbp).
+(def- xa-simd-cc16-otk-aad (acc p)
+  (let ((a1 (xa-asm (xa-simd-stq (xa-simd-stq (xa-simd-cc16-otk acc 4 1104) 4 1104 6) 4 1112 7)
+              (mov-rm 0 4 1056) (mov-rm 1 0 16) (mov-rm 6 0 24))))
+    (xa-asm (xa-simd-poly-buf a1 p) (mov-rm 6 4 1104) (mov-rm 7 4 1112) (mov-rm 1 4 1096))))
+
+;; One ChaCha20 step `x += y; z ^= x; z <<<= n` for each quarter round (a b c d GPRs) in `qs`, with x, y, z the words at
+;; positions i, j, k (64-bit add/xor; the 32-bit rotate zero-extends, so only the low 32 bits of a word matter).
+(def- xa-simd-g1-step (acc qs i j k n)
+  (if (null qs)
+    acc
+    (let ((x (nth i (car qs))) (y (nth j (car qs))) (z (nth k (car qs))))
+      (xa-simd-g1-step (xa-asm acc (add-rr x y) (xor-rr z x) (ror-ri32 z (- 32 n))) (cdr qs) i j k n))))
+
+;; The 4 steps of the quarter rounds `qs`, interleaved step by step.
+(def- xa-simd-g1-qr (acc qs)
+  (xa-simd-g1-step (xa-simd-g1-step (xa-simd-g1-step (xa-simd-g1-step acc qs 0 1 3 16) qs 2 3 1 12) qs 0 1 3 8) qs 2 3 1 7))
+
+;; GPR ChaCha20 block 0 of (key = [[ctx]] 32 B, nonce = [[ctx + 8]] 12 B), ctx at [rsp + cslot]: x0..x9 and x12..x15
+;; are pinned to the 14 GPRs below and x10/x11 share r11, swapping through [rsp + off + 32/40], so 4 independent
+;; quarter-round chains run with 1-cycle rotates (a 1-block SIMD layout is latency-bound behind its row shuffles).
+;; Prologue: saves r12, r13, r15 at [rsp + off + 56..79], round counter 10 at [rsp + off + 48], loads the state.
+(def- xa-simd-g1-init (acc cslot off)
+  (xa-asm acc (mov-mr 4 (+ off 56) 12) (mov-mr 4 (+ off 64) 13) (mov-mr 4 (+ off 72) 15) (mov-ri 0 10)
+    (mov-mr 4 (+ off 48) 0) (mov-rm 12 4 cslot) (mov-rm 13 12 8) (mov-rm 12 12 0)
+    (mov-rm32 5 12 0) (mov-rm32 6 12 4) (mov-rm32 7 12 8) (mov-rm32 8 12 12) (mov-rm32 9 12 16)
+    (mov-rm32 10 12 20) (mov-rm32 11 12 24) (mov-rm32 0 12 28) (mov-mr 4 (+ off 40) 0)
+    (mov-rm32 15 13 8) (mov-rm32 14 13 4) (mov-rm32 13 13 0) (xor-rr32 12 12)
+    (mov-ri 0 1634760805) (mov-ri 1 857760878) (mov-ri 2 2036477234) (mov-ri 3 1797285236)))
+
+;; One GPR double round (column quarter rounds, x10 -> x11 swap, diagonal quarter rounds, x11 -> x10 swap).
+(def- xa-simd-g1-dround (acc off)
+  (let* ((a1 (xa-asm (xa-simd-g1-qr acc '((0 5 9 12) (1 6 10 13) (2 7 11 14))) (mov-mr 4 (+ off 32) 11) (mov-rm 11 4 (+ off 40))))
+         (a2 (xa-simd-g1-qr (xa-simd-g1-qr a1 '((3 8 11 15))) '((1 7 11 12) (2 8 9 13) (3 5 10 14)))))
+    (xa-simd-g1-qr (xa-asm a2 (mov-mr 4 (+ off 40) 11) (mov-rm 11 4 (+ off 32))) '((0 6 11 15)))))
+
+;; Epilogue: feed-forward words 0..7 and store them (the Poly1305 one-time key r || s) at [rsp + off .. off + 31],
+;; scrub the other GPRs, restore r12, r13, r15 and reload rdi = ctx.
+(def- xa-simd-g1-fin (acc cslot off)
+  (xa-asm acc
+    (add-ri 0 1634760805) (add-ri 1 857760878) (add-ri 2 2036477234) (add-ri 3 1797285236)
+    (mov-rm 9 4 cslot) (mov-rm 9 9 0) (mov-rm32 10 9 0) (add-rr 5 10) (mov-rm32 10 9 4) (add-rr 6 10)
+    (mov-rm32 10 9 8) (add-rr 7 10) (mov-rm32 10 9 12) (add-rr 8 10)
+    (mov-mr32 4 off 0) (mov-mr32 4 (+ off 4) 1) (mov-mr32 4 (+ off 8) 2) (mov-mr32 4 (+ off 12) 3)
+    (mov-mr32 4 (+ off 16) 5) (mov-mr32 4 (+ off 20) 6) (mov-mr32 4 (+ off 24) 7) (mov-mr32 4 (+ off 28) 8)
+    (xor-rr 0 0) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 3 3) (xor-rr 5 5) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9)
+    (xor-rr 10 10) (xor-rr 11 11) (xor-rr 14 14) (mov-rm 12 4 (+ off 56)) (mov-rm 13 4 (+ off 64)) (mov-rm 15 4 (+ off 72))
+    (mov-rm 7 4 cslot)))
+
+;; Alternate the instruction lists `r` and `v` one by one onto `acc` (stitching independent GPR and ZMM chains).
+(def- xa-simd-merge2 (acc r v)
+  (cond
+    ((and (null r) (null v)) acc)
+    ((null r) (xa-simd-merge2 (cons (car v) acc) r (cdr v)))
+    ((null v) (xa-simd-merge2 (cons (car r) acc) (cdr r) v))
+    (t (xa-simd-merge2 (cons (car v) (cons (car r) acc)) (cdr r) (cdr v)))))
+
+;; AVX2 leaf, 449..511 bytes or any open above 448 bytes (.Lcc_mb): the keystream batch (blocks 1..8 at
+;; [rsp + 384..895]) stitched with the GPR block 0, whose key is taken before the keystream store overwrites
+;; [rsp + 384], then the AAD and the payload (.Lcc_tgo).
+(def- xa-simd-cc8-mid (acc)
+  (let* ((a0 (xa-asm (xa-simd-g1-init (xa-aead-cc8-ld (xa-asm acc (label ".Lcc_mb"))) 912 384) (label ".Lcc_mb_r")))
+         (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 384)) (reverse (xa-aead-cc8-dround nil nil nil))))
+         (a2 (xa-simd-g1-fin (xa-asm (xa-simd-gm a1 '(131) 5 4 432 '(1)) (jcc "ne" ".Lcc_mb_r")) 912 384)))
+    (xa-asm (xa-aead-cc8-aad (xa-aead-cc8-fin (xa-aead-cc8-poly-key a2 384) t) ".Lcc_maad") (jmp ".Lcc_tgo"))))
+
+;; XOR 16 x 32 bytes at [rsi] with the keystream at [rsp + 384..895] into [rdi] through ymm0 (in == out safe).
+(def- xa-simd-ks-yxor (acc i)
+  (if (> i 15) acc
+    (let ((o (* 32 i)))
+      (xa-simd-ks-yxor (xa-aead-yst (xa-aead-ypxor-m (xa-aead-yld acc 0 6 o) 0 0 4 (+ 384 o)) 7 o 0) (+ i 1)))))
+
+;; VEX ymm ops for the 4-way Poly1305 below (VEX only: the AVX2 leaf also runs on hosts without AVX-512).
+(def- xa-simd-vy-mulqm (acc dst a base disp) (xa-simd-vxm acc 1 1 1 0 a 244 dst base disp -1))
+(def- xa-simd-vy-and (acc dst a b) (xa-simd-vx acc 1 1 1 0 a 219 dst b -1))
+(def- xa-simd-vy-or (acc dst a b) (xa-simd-vx acc 1 1 1 0 a 235 dst b -1))
+(def- xa-simd-vy-orm (acc dst a base disp) (xa-simd-vxm acc 1 1 1 0 a 235 dst base disp -1))
+(def- xa-simd-vy-sllq (acc dst src imm) (xa-simd-vx acc 1 1 1 0 dst 115 6 src imm))
+(def- xa-simd-vy-unpck (acc dst a b hi) (xa-simd-vx acc 1 1 1 0 a (if hi 109 108) dst b -1))
+(def- xa-simd-vy-blendm (acc dst a base disp imm) (xa-simd-vxm acc 1 1 3 0 a 2 dst base disp imm))
+(def- xa-simd-vy-bcastq (acc y base disp) (xa-simd-vxm acc 1 1 2 0 0 89 y base disp -1))
+(def- xa-simd-vx-addq (acc dst a b) (xa-simd-vx acc 0 1 1 0 a 212 dst b -1))
+(def- xa-simd-vx-movq-xr (acc x gpr) (xa-simd-vx acc 0 1 1 1 0 110 x gpr -1))
+(def- xa-simd-vx-movq-rx (acc gpr x) (xa-simd-vx acc 0 1 1 1 0 126 x gpr -1))
+
+;; 4-way ymm radix-2^26 Poly1305 for the AVX2 open hash pass. Tables above the 992-byte AVX2 frame (wiped by the pass):
+;;   [992] R4 = r^4 (5 x 32 B, all lanes), [1152] S4 = 5 * R4[1..4], [1280] RC = (r^4, r^2, r^3, r) by lane,
+;;   [1440] SC = 5 * RC[1..4], [1568] 2^26 - 1, [1600] 2^24, [1632] R1 = r, [1792] S1, [1920] r^2, [2080] r^3,
+;;   [2240] saved H_aad; 2272 bytes in all. H = ymm0..4, d = ymm5..9, temporaries ymm10..14, mask ymm15.
+;; Lane j of a 64-byte chunk holds block (0, 2, 1, 3)[j], so RC weights it by r^(4 - block).
+
+;; d[k] = sum over i of H[i] * (R[k - i] or 5 R[k - i + 5]) from [rsp + roff] / [rsp + soff].
+(def- xa-simd-p4-dot (acc k roff soff i)
+  (if (> i 4) acc
+    (let* ((j (- k i)) (m (if (< j 0) (+ soff (* 32 (+ j 4))) (+ roff (* 32 j)))))
+      (xa-simd-p4-dot (if (= i 0) (xa-simd-vy-mulqm acc (+ 5 k) 0 4 m)
+                        (xa-simd-vy-addq (xa-simd-vy-mulqm acc 10 i 4 m) (+ 5 k) (+ 5 k) 10))
+        k roff soff (+ i 1)))))
+
+;; Two independent carries: limb[o1] = d[s1] & mask, d[n1] += d[s1] >> 26, and the same for (s2, o2, n2); one when
+;; s1 = s2.
+(def- xa-simd-p4-carry2 (acc s1 o1 n1 s2 o2 n2)
+  (if (= s1 s2)
+    (xa-simd-vy-addq (xa-simd-vy-and (xa-simd-vy-srlq acc 10 s1 26) o1 s1 15) n1 n1 10)
+    (let ((a0 (xa-simd-vy-and (xa-simd-vy-and (xa-simd-vy-srlq (xa-simd-vy-srlq acc 10 s1 26) 11 s2 26) o1 s1 15)
+                o2 s2 15)))
+      (xa-simd-vy-addq (xa-simd-vy-addq a0 n1 n1 10) n2 n2 11))))
+
+;; H = H * (R at [rsp + roff], 5 R[1..4] at [rsp + soff]) mod 2^130 - 5, lazily carried into 26-bit limbs through two
+;; interleaved chains (d0 -> d1 -> d2 -> h3 and d3 -> d4 -> 5 h0 -> h1), then h3 -> h4.
+(def- xa-simd-p4-mul (acc roff soff)
+  (let* ((a0 (xa-simd-p4-dot (xa-simd-p4-dot (xa-simd-p4-dot (xa-simd-p4-dot (xa-simd-p4-dot acc 0 roff soff 0)
+               1 roff soff 0) 2 roff soff 0) 3 roff soff 0) 4 roff soff 0))
+         (a1 (xa-simd-p4-carry2 a0 5 0 6 8 3 9))
+         (a2 (xa-simd-vy-and (xa-simd-vy-and (xa-simd-vy-srlq (xa-simd-vy-srlq a1 10 6 26) 11 9 26) 1 6 15) 4 9 15))
+         (a3 (xa-simd-vy-addq (xa-simd-vy-addq (xa-simd-vy-sllq (xa-simd-vy-addq a2 7 7 10) 12 11 2) 0 0 11) 0 0 12)))
+    (xa-simd-p4-carry2 (xa-simd-p4-carry2 a3 7 2 3 0 0 1) 3 3 4 3 3 4)))
+
+;; H += the 4 blocks at [rcx] (each with its 2^128 pad bit), rcx += 64.
+(def- xa-simd-p4-add (acc)
+  (let* ((a0 (xa-simd-vy-unpck (xa-simd-vy-ld (xa-simd-vy-ld acc 10 1 0) 11 1 32) 12 10 11 nil))
+         (a1 (xa-simd-vy-addq (xa-simd-vy-and (xa-simd-vy-unpck a0 13 10 11 t) 10 12 15) 0 0 10))
+         (a2 (xa-simd-vy-addq (xa-simd-vy-and (xa-simd-vy-srlq a1 10 12 26) 10 10 15) 1 1 10))
+         (a3 (xa-simd-vy-or (xa-simd-vy-sllq (xa-simd-vy-srlq a2 10 12 52) 11 13 12) 10 10 11))
+         (a4 (xa-simd-vy-srlq (xa-simd-vy-addq (xa-simd-vy-and a3 10 10 15) 2 2 10) 10 13 14))
+         (a5 (xa-simd-vy-srlq (xa-simd-vy-addq (xa-simd-vy-and a4 10 10 15) 3 3 10) 10 13 40)))
+    (xa-asm (xa-simd-vy-addq (xa-simd-vy-orm a5 10 10 4 1600) 4 4 10) (add-ri 1 64))))
+
+;; Store ymm0..4 to [rsp + roff] and, when `s`, 5 * ymm1..4 to [rsp + soff].
+(def- xa-simd-p4-st (acc roff soff s i)
+  (if (> i 4) acc
+    (let ((a0 (xa-simd-vy-st acc 4 (+ roff (* 32 i)) i)))
+      (xa-simd-p4-st (if (or (= i 0) (not s)) a0
+                       (xa-simd-vy-st (xa-simd-vy-addq (xa-simd-vy-sllq a0 10 i 2) 10 10 i) 4 (+ soff (* 32 i) -32) 10))
+        roff soff s (+ i 1)))))
+
+;; Split the 130-bit value r14 (low), rbx (mid), rbp (top) into 26-bit limbs rax, r8, r9, r10, rdx (clobbers rbp).
+(def- xa-simd-p4-split (acc)
+  (xa-asm acc (mov-ri 2 67108863) (mov-rr 0 14) (and-rr 0 2) (mov-rr 8 14) (shr-ri 8 26) (and-rr 8 2)
+    (mov-rr 9 14) (shr-ri 9 52) (mov-rr 10 3) (shl-ri 10 12) (or-rr 9 10) (and-rr 9 2)
+    (mov-rr 10 3) (shr-ri 10 14) (and-rr 10 2) (mov-rr 2 3) (shr-ri 2 40) (shl-ri 5 24) (or-rr 2 5)))
+
+;; Horizontal sum of the 4 lanes of ymm i into GPR g (vextracti128, vpaddq, vpshufd, vpaddq, vmovq through xmm10).
+(def- xa-simd-p4-hsum (acc i g)
+  (let ((a0 (xa-simd-vx (xa-simd-vx-addq (xa-simd-vx acc 1 1 3 0 0 57 i 10 1) i i 10) 0 1 1 0 0 112 10 i 78)))
+    (xa-simd-vx-movq-rx (xa-simd-vx-addq a0 i i 10) g i)))
+
+;; RC limb i: r^4 (in ymm i) with lanes 1, 2, 3 blended from r^2, r^3 and r.
+(def- xa-simd-p4-rc (acc i)
+  (if (> i 4) acc
+    (let* ((o (* 32 i)) (a0 (xa-simd-vy-blendm (xa-simd-vy-blendm acc i i 4 (+ 1920 o) 12) i i 4 (+ 2080 o) 48)))
+      (xa-simd-p4-rc (xa-simd-vy-blendm a0 i i 4 (+ 1632 o) 192) (+ i 1)))))
+
+;; Carry the summed limbs r8, r9, r10, rax (limb 3), rdx (limb 4) and pack them into r14 (low), rbx (mid), rbp (top).
+(def- xa-simd-p4-pack (acc)
+  (xa-asm acc (mov-rr 3 2) (mov-rr 2 0) (mov-rr 0 3) (mov-ri 14 67108863)
+    (mov-rr 3 8) (shr-ri 3 26) (and-rr 8 14) (add-rr 9 3) (mov-rr 3 9) (shr-ri 3 26) (and-rr 9 14) (add-rr 10 3)
+    (mov-rr 3 10) (shr-ri 3 26) (and-rr 10 14) (add-rr 2 3) (mov-rr 3 2) (shr-ri 3 26) (and-rr 2 14) (add-rr 0 3)
+    (mov-rr 3 0) (shr-ri 3 26) (and-rr 0 14) (add-rr 8 3) (shl-ri 3 2) (add-rr 8 3)
+    (mov-rr 3 8) (shr-ri 3 26) (and-rr 8 14) (add-rr 9 3) (mov-rr 3 9) (shr-ri 3 26) (and-rr 9 14) (add-rr 10 3)
+    (mov-rr 3 10) (shr-ri 3 26) (and-rr 10 14) (add-rr 2 3) (mov-rr 3 2) (shr-ri 3 26) (and-rr 2 14) (add-rr 0 3)
+    (mov-rr 14 9) (shl-ri 14 26) (or-rr 14 8) (mov-rr 3 10) (shl-ri 3 52) (or-rr 14 3)
+    (mov-rr 3 10) (shr-ri 3 12) (shl-ri 2 14) (or-rr 3 2) (mov-rr 5 0) (shl-ri 5 40) (or-rr 3 5)
+    (mov-rr 5 0) (shr-ri 5 24)))
+
+;; Open hash pass of the AVX2 leaf for in_len >= 1024 (.Lcc_vp; shorter inputs go straight to .Lcc_hrest): H_aad from
+;; r14/rbx/rbp enters lane 0, every whole 64-byte chunk at rcx goes through the 4 lanes (H = H * r^4 + chunk), RC folds
+;; the lanes, the sum is packed back into r14/rbx/rbp, the tables are wiped, and .Lcc_hrest hashes the tail.
+(def- xa-simd-cc8-vpoly (acc)
+  (let* ((a0 (xa-asm acc (label ".Lcc_vp") (mov-rm 0 4 952) (cmp-ri 0 1024) (jcc "b" ".Lcc_hrest")
+               (mov-ri 0 67108863) (mov-mr 4 1568 0) (mov-ri 0 16777216) (mov-mr 4 1600 0)
+               (mov-mr 4 2240 14) (mov-mr 4 2248 3) (mov-mr 4 2256 5) (mov-rr 14 11) (mov-rm 3 4 920) (xor-rr 5 5)))
+         (a1 (xa-simd-vy-bcastq (xa-simd-vy-bcastq (xa-simd-p4-split a0) 15 4 1568) 14 4 1600))
+         ;; R1 / S1 from r = r0 (r11) || r1 ([rsp + 920]), each limb broadcast to all 4 lanes, then r^2, r^3, r^4.
+         (a2 (xa-asm (xa-simd-vy-st (xa-simd-vy-st a1 4 1568 15) 4 1600 14)
+               (mov-mr 4 1632 0) (mov-mr 4 1664 8) (mov-mr 4 1696 9) (mov-mr 4 1728 10) (mov-mr 4 1760 2)))
+         (a3 (xa-simd-vy-bcastq (xa-simd-vy-bcastq (xa-simd-vy-bcastq (xa-simd-vy-bcastq (xa-simd-vy-bcastq a2
+               0 4 1632) 1 4 1664) 2 4 1696) 3 4 1728) 4 4 1760))
+         (a4 (xa-simd-p4-mul (xa-simd-p4-st a3 1632 1792 t 0) 1632 1792))
+         (a5 (xa-simd-p4-mul (xa-simd-p4-st a4 1920 0 nil 0) 1632 1792))
+         (a6 (xa-simd-p4-mul (xa-simd-p4-st a5 2080 0 nil 0) 1632 1792))
+         ;; H = H_aad in lane 0, plus chunk 0; then H = H * r^4 + chunk while a whole chunk remains.
+         (a9 (xa-asm (xa-simd-p4-st (xa-simd-p4-rc (xa-simd-p4-st a6 992 1152 t 0) 0) 1280 1440 t 0)
+               (mov-rm 14 4 2240) (mov-rm 3 4 2248) (mov-rm 5 4 2256)))
+         (a10 (xa-simd-vx-movq-xr (xa-simd-vx-movq-xr (xa-simd-vx-movq-xr (xa-simd-vx-movq-xr (xa-simd-vx-movq-xr
+                (xa-simd-p4-split a9) 0 0) 1 8) 2 9) 3 10) 4 2))
+         (a11 (xa-asm (xa-simd-p4-add a10) (jmp ".Lcc_vpc") (label ".Lcc_vpl")))
+         (a12 (xa-asm (xa-simd-addq-m (xa-asm (xa-simd-p4-add (xa-simd-p4-mul a11 992 1152)) (label ".Lcc_vpc")
+                (mov-rm 0 4 952) (and-ri 0 -64)) 0 4 968) (cmp-rr 1 0) (jcc "b" ".Lcc_vpl")))
+         (a13 (xa-simd-p4-hsum (xa-simd-p4-hsum (xa-simd-p4-hsum (xa-simd-p4-mul a12 1280 1440) 0 8) 1 9) 2 10))
+         (a14 (xa-simd-p4-pack (xa-simd-p4-hsum (xa-simd-p4-hsum a13 3 0) 4 2))))
+    (xa-asm (xa-simd-vy-wipe (xa-simd-vy-xor a14 0 0 0) 992 40) (jmp ".Lcc_hrest"))))
+
+;; AVX2 payload after the key and AAD (.Lcc_tgo): seal XORs the keystream at [rsp + 384] (.Lcc_txor); open only
+;; hashes the input ciphertext (.Lcc_vp, then .Lcc_hrest) and, after its tag verified (.Lcc_dec), XORs the first 512
+;; bytes (or a whole input below 512 bytes) with that kept keystream and the rest with batches from counter 9. Returns
+;; 1 through .Lcc_exit.
+(def- xa-simd-cc8-dec (acc)
+  (let* ((a0 (xa-asm (xa-simd-cc8-vpoly (xa-asm acc (label ".Lcc_tgo") (mov-rm 0 4 912) (mov-rm 0 0 64) (test-rr 0 0)
+                                         (jcc "ne" ".Lcc_vp") (jmp ".Lcc_txor")))
+               (label ".Lcc_dec")))
+         (a1 (xa-asm (xa-aead-ldq (xa-aead-cc8-io a0) 0 4 952) (cmp-ri 0 512) (jcc "b" ".Lcc_dt")))
+         (a2 (xa-asm (xa-aead-ldq (xa-asm (xa-aead-cc8-advance (xa-simd-ks-yxor a1 0)) (label ".Lcc_dl")) 0 4 952)
+               (cmp-ri 0 512) (jcc "b" ".Lcc_dlt")))
+         (a3 (xa-asm (xa-aead-cc8-advance (xa-aead-cc8-batch a2 ".Lcc_db" nil nil nil)) (jmp ".Lcc_dl")
+               (label ".Lcc_dlt") (cmp-ri 0 0) (jcc "e" ".Lcc_dok"))))
+    (xa-asm (xa-simd-ks-tail (xa-aead-cc8-batch a3 ".Lcc_dk" nil t nil) ".Lcc_dt" 952 384 ".Lcc_dok")
+      (mov-ri 8 1) (jmp ".Lcc_exit"))))
+
+;; AVX2 leaf, seal of in_len >= 512 (an open goes to .Lcc_mb): batch 0 (8 blocks) stitched 1:1 with the GPR block-0
+;; double rounds, XOR and advance, then the Poly1305 key from [rsp + 384], the AAD (rsi/rdi saved at [rsp + 384/392]),
+;; and the hashing batch loop.
+(def- xa-simd-cc8-vg (acc)
+  (let* ((a0 (xa-asm (xa-simd-g1-init (xa-aead-cc8-ld (xa-aead-cc8-io (xa-asm acc (label ".Lcc_vg") (mov-rm 0 7 64)
+               (test-rr 0 0) (jcc "ne" ".Lcc_mb")))) 912 384) (label ".Lcc_vg_r")))
+         (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 384)) (reverse (xa-aead-cc8-dround nil nil nil))))
+         (a2 (xa-simd-g1-fin (xa-asm (xa-simd-gm a1 '(131) 5 4 432 '(1)) (jcc "ne" ".Lcc_vg_r")) 912 384))
+         (a3 (xa-aead-cc8-advance (xa-aead-cc8-fin (xa-asm a2 (mov-rm 6 7 32) (mov-rm 7 7 48)) nil)))
+         (a4 (xa-asm (xa-aead-stq (xa-aead-stq (xa-aead-cc8-poly-key a3 384) 4 384 6) 4 392 7)
+               (mov-rm 0 4 912) (mov-rm 1 0 16) (mov-rm 6 0 24))))
+    (xa-asm (xa-aead-poly-buf a4 ".Lcc_vaad") (mov-rm 6 4 384) (mov-rm 7 4 392) (mov-rm 1 4 968)
+      (mov-rm 0 4 912) (mov-rm 0 0 80) (test-ri 0 16) (jcc "e" ".Lcc_loop") (jmp ".Lcz_loop"))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 2b. Stitched Vertical 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Radix-2^44 Poly1305
@@ -738,52 +981,166 @@
          (a6 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd a5 20 19 24) 21 20 24) 22 21 24)))
     (xa-simd-zxor (xa-simd-zbcast (xa-simd-store-u32s a6 0 1104 '(16 0 0 0)) 23 4 1104) 27 27 27)))
 
-;; Prologue + Poly1305 OTK load for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
+;; Prologue + in-leaf block-0 Poly1305 OTK for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
 (def- xa-simd-cc16-setup (acc)
-  (let* ((a0 (xa-simd-stq (xa-asm acc (label "rt_aead_chacha20_avx512") (push 3) (push 5) (push 14) (sub-ri 4 3904)) 4 1056 7))
-         (a1 (xa-simd-ldq (xa-simd-ldq a0 0 7 72) 11 0 0))
-         (a2 (xa-simd-ldq (xa-asm a1 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 0 8))
+  (let ((a0 (xa-simd-stq (xa-asm acc (label "rt_aead_chacha20_avx512") (push 3) (push 5) (push 14) (sub-ri 4 3904)) 4 1056 7)))
+    ;; in_len <= 960: block 0 rides in lane 15 of the single keystream batch (.Lcz16_small); in_len >= 1024: block 0 is
+    ;; stitched into batch 0 (IFMA .Lifma_go, else .Lcz16_vg); 961..1023 falls through to the stitched tail batch; an
+    ;; open of in_len >= 1024 authenticates first (.Lcz16_open).
+    (xa-simd-cc16-mid
+      (xa-asm (xa-simd-ldq a0 8 7 40) (cmp-ri 8 960) (jcc "be" ".Lcz16_small") (mov-rm 2 7 64) (test-rr 2 2)
+        (jcc "e" ".Lcz16_se") (cmp-ri 8 1024) (jcc "ae" ".Lcz16_open") (label ".Lcz16_se")
+        (mov-rm 2 7 80) (test-ri 2 128) (jcc "e" ".Lcz16_g1") (cmp-ri 8 1024) (jcc "ae" ".Lifma_go") (label ".Lcz16_g1")
+        (cmp-ri 8 1024) (jcc "ae" ".Lcz16_vg")))))
+
+;; 961..1023 bytes: the keystream batch (blocks 1..16 at [rsp + 0..1023]) stitched with the GPR block 0, the key and AAD,
+;; then the shared tail.
+(def- xa-simd-cc16-mid (acc)
+  (let ((a0 (xa-simd-cc16-otk (xa-simd-cc16-batch-g1 (xa-simd-cc16-hsetup acc) ".Lcz16_mb" t) 4 1104)))
+    (xa-asm (xa-simd-cc16-aadio a0 ".Lcz16_maad") (jmp ".Lcz16_t8_go"))))
+
+;; Load the Poly1305 one-time key r || s from [base + disp]: clamped r0 in r11, r1 and s1 at [rsp + 1064/1072], pad s
+;; at [rsp + 1040..1055], and h = 0.
+(def- xa-simd-cc16-otk (acc base disp)
+  (let* ((a1 (xa-simd-ldq acc 11 base disp))
+         (a2 (xa-simd-ldq (xa-asm a1 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 base (+ disp 8)))
          (a3 (xa-simd-stq (xa-asm a2 (mov-ri 8 1152921487695413244) (and-rr 9 8)) 4 1064 9))
          (a4 (xa-simd-stq (xa-asm a3 (mov-rr 10 9) (shr-ri 10 2) (add-rr 10 9)) 4 1072 10))
-         (a5 (xa-simd-stq (xa-simd-ldq (xa-simd-stq (xa-simd-ldq a4 8 0 16) 4 1040 8) 8 0 24) 4 1048 8)))
+         (a5 (xa-simd-stq (xa-simd-ldq (xa-simd-stq (xa-simd-ldq a4 8 base (+ disp 16)) 4 1040 8) 8 base (+ disp 24))
+               4 1048 8)))
     (xa-asm a5 (xor-rr 14 14) (xor-rr 3 3) (xor-rr 5 5))))
+
+;; AAD pass (label prefix `p`) and payload state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for
+;; seal), remaining length at [rsp + 1080], ciphertext base at [rsp + 1096]; leaves rax = ctx.
+(def- xa-simd-cc16-aadio (acc p)
+  (xa-simd-cc16-io (xa-simd-poly-buf (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq acc 0 4 1056) 1 0 16) 6 0 24) p)))
+
+;; Payload state only (rsi, rdi, rcx, [rsp + 1080], [rsp + 1096] as above); leaves rax = ctx.
+(def- xa-simd-cc16-io (acc)
+  (let ((a2 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq acc 0 4 1056) 6 0 32) 7 0 48) 8 0 40)))
+    (xa-simd-stq (xa-asm (xa-simd-ldq (xa-asm (xa-simd-stq a2 4 1080 8) (mov-rr 1 7)) 8 0 64) (test-rr 8 8) (cmovcc "ne" 1 6))
+      4 1096 1)))
+
+;; in_len <= 960: one keystream batch with lane 15 counter 16 -> 0, so blocks 1..15 land at [rsp + 0..959] and
+;; block 0 (the OTK) at [rsp + 960..1023]; then the AAD pass and the shared tail (zero scalar block-0 call).
+(def- xa-simd-cc16-small (acc)
+  (let* ((a0 (xa-simd-zst (xa-simd-cc16-hsetup (xa-asm acc (label ".Lcz16_small"))) 4 1104 27))
+         (a1 (xa-simd-zxor (xa-simd-zld (xa-asm a0 (mov-ri 0 16) (mov-mr32 4 1152 0)) 24 4 1104) 22 22 24))
+         (a2 (xa-simd-cc16-aadio (xa-simd-cc16-otk (xa-simd-cc16-batch a1 ".Lcz16_bs" t) 4 960) ".Lcz16_saad")))
+    (xa-asm (xa-simd-ldq a2 0 4 1080) (cmp-ri 0 0) (jcc "e" ".Lcz16_hr") (jmp ".Lcz16_t8_go"))))
 
 (def- xa-simd-cc16-adv (acc)
   (xa-simd-stq (xa-asm (xa-simd-ldq (xa-asm acc (add-ri 6 1024) (add-ri 7 1024)) 0 4 1080) (sub-ri 0 1024)) 4 1080 0))
 
-;; Stitched IFMA bulk path (invoked when flags&128 and in_len >= 1024).
+;; Stitched IFMA bulk seal path (invoked when flags&128 and in_len >= 1024; the open hashing loop is shared).
 (def- xa-simd-cc16-ifma-path (acc)
-  (let* ((a0 (xa-simd-vcc-init (xa-simd-ifma-poly-init (xa-asm acc (label ".Lifma_go")))))
-         ;; SEAL (is_decrypt == 0) produces Batch 0 first; OPEN jumps straight into the shared stitched loop.
-         (a1 (xa-asm (xa-simd-ldq (xa-simd-ldq a0 0 4 1056) 8 0 64) (test-rr 8 8) (jcc "ne" ".Lifma_lp")))
-         (a2 (xa-simd-cc16-adv (xa-simd-vcc-batch a1 ".Lifma_b0" nil)))
-         ;; Shared stitched 1024 B loop (ChaCha20 batch k + 2 x 512 B IFMA Poly1305).
-         (a3 (xa-asm (xa-simd-ldq (xa-asm a2 (label ".Lifma_lp")) 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lifma_lpend")))
+  (let* ((a0 (xa-simd-cc16-ifma-b0 (xa-simd-vcc-init (xa-simd-cc16-io (xa-asm acc (label ".Lifma_go")))) ".Lifma_k"
+               nil))
+         ;; Poly1305 key from the stitched block 0, then the AAD (H_aad stays in r14/rbx/rbp until the final fold).
+         (a2 (xa-simd-ifma-poly-init (xa-simd-cc16-otk-aad a0 ".Lifma_aad")))
+         ;; Shared stitched 1024 B loop (ChaCha20 batch k + IFMA Poly1305 of the batch k - 1 ciphertext at rcx).
+         (a3 (xa-asm (xa-simd-ldq (xa-asm (xa-simd-zaddd (xa-simd-zld a2 30 4 3840) 30 30 31) (label ".Lifma_lp")) 0 4 1080)
+               (cmp-ri 0 1024) (jcc "b" ".Lifma_lpend")))
          (a4 (xa-asm (xa-simd-cc16-adv (xa-simd-vcc-out (xa-simd-ifma-stitched-rnds (xa-simd-vcc-load-lp a3 0) 0) nil))
                (jmp ".Lifma_lp") (label ".Lifma_lpend")))
-         ;; SEAL finishes the final pending 1024 B ciphertext batch; OPEN already hashed all batches.
-         (a5 (xa-asm (xa-simd-ldq (xa-simd-ldq a4 0 4 1056) 8 0 64) (test-rr 8 8) (jcc "ne" ".Lifma_fin")))
-         (a6 (xa-simd-ifma-finish (xa-asm (xa-simd-ifma-poly1024-lp a5 0) (label ".Lifma_fin"))))
+         ;; Seal hashes its final pending batch; open (.Lcz16_open, nothing written yet) enters at .Lifma_ohash and
+         ;; hashes every whole input batch. Both leave rcx at the ciphertext base + (in_len & -1024).
+         (a5 (xa-simd-ifma-poly1024-lp (xa-asm a4 (label ".Lifma_ohash")) 0))
+         (a6 (xa-simd-ifma-finish (xa-simd-cc16-more a5 ".Lifma_ohash")))
          (a7 (xa-asm (xa-simd-ldq a6 0 4 1080) (cmp-ri 0 0) (jcc "e" ".Lcz16_hr"))))
     (xa-asm (xa-simd-vcc-batch a7 ".Lifma_bt" t) (jmp ".Lcz16_t8_go"))))
 
+;; IFMA batch 0 (in_len >= 1024, label prefix `p`): vertical 16-block ChaCha20 rounds stitched 1:1 with the GPR block-0
+;; double rounds (independent integer and vector pipes), so the Poly1305 key costs no extra latency. Seal (`ks` nil)
+;; XORs [rsi] -> [rdi] and advances (its ciphertext hashing lags one batch); open (`ks` t) keeps the keystream at
+;; [rsp + 0..1023]. Block 0 lands at [rsp + 1104..1135].
+(def- xa-simd-cc16-ifma-b0 (acc p ks)
+  (let* ((a0 (xa-asm (xa-simd-g1-init (xa-simd-vcc-load-lp acc 0) 1056 1104) (label (cat p "_r"))))
+         (a1 (xa-simd-merge2 a0 (reverse (xa-simd-g1-dround nil 1104)) (reverse (xa-simd-vcc-dround nil))))
+         (a2 (xa-simd-g1-fin (xa-asm (xa-simd-gm a1 '(131) 5 4 1152 '(1)) (jcc "ne" (cat p "_r"))) 1056 1104)))
+    (if ks
+      (xa-simd-vcc-out a2 t)
+      (xa-simd-cc16-adv (xa-simd-vcc-out (xa-asm a2 (mov-rm 6 7 32) (mov-rm 7 7 48)) nil)))))
+
+;; rsi = in, rdi = out (rax = ctx).
+(def- xa-simd-cc16-inout (acc)
+  (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq acc 0 4 1056) 6 0 32) 7 0 48))
+
+;; Jump to `lbl` while rcx is below the ciphertext base + (in_len & -1024), the end of the whole 1024-byte batches.
+(def- xa-simd-cc16-more (acc lbl)
+  (xa-asm (xa-simd-addq-m (xa-asm (xa-simd-ldq (xa-simd-ldq acc 0 4 1056) 0 0 40) (and-ri 0 -1024)) 0 4 1096)
+    (cmp-rr 1 0) (jcc "b" lbl)))
+
+;; Open, in_len >= 1024: block 0 stitched into a keystream batch kept at [rsp + 0..1023] (blocks 1..16), the key and the
+;; AAD, then every whole ciphertext batch is hashed from the input (IFMA at .Lifma_ohash, else 8-way vpmuludq) and the
+;; tail at .Lcz16_hr. [rsp + 1080] = 0 routes both finishes to .Lcz16_hr; nothing is written before .Lcz16_dec (rsi and
+;; rdi are still reloaded with in and out, so even the statically reachable seal-tail XOR only names the output).
+(def- xa-simd-cc16-open (acc)
+  (let* ((a0 (xa-asm (xa-simd-cc16-io (xa-asm acc (label ".Lcz16_open"))) (mov-rm 2 0 80) (test-ri 2 128)
+               (jcc "e" ".Lcz16_ovp")))
+         (a1 (xa-simd-cc16-otk-aad (xa-simd-cc16-ifma-b0 (xa-simd-vcc-init a0) ".Lifma_ok" t) ".Lifma_oaad"))
+         (a2 (xa-asm (xa-simd-stq (xa-asm (xa-simd-cc16-inout (xa-simd-ifma-poly-init a1)) (xor-rr 0 0)) 4 1080 0)
+               (jmp ".Lifma_ohash") (label ".Lcz16_ovp")))
+         (a3 (xa-simd-cc16-otk-aad (xa-simd-cc16-batch-g1 (xa-simd-cc16-hsetup a2) ".Lcz16_og" t) ".Lcz16_oaad"))
+         (a4 (xa-simd-p5-steps (xa-simd-p5-addchunk (xa-simd-p5-load-state (xa-simd-p5-init (xa-simd-cc16-inout a3))
+               2112 2432)) 7))
+         (a5 (xa-asm (xa-simd-stq (xa-asm (xa-simd-p5-store-h a4) (xor-rr 0 0)) 4 1080 0) (jmp ".Lcz16_ohc")
+               (label ".Lcz16_ohb")))
+         (a6 (xa-asm (xa-simd-p5-store-h (xa-simd-p5-steps (xa-simd-p5-load-state a5 2112 2432) 8))
+               (label ".Lcz16_ohc"))))
+    (xa-asm (xa-simd-cc16-more a6 ".Lcz16_ohb") (jmp ".Lcz16_pfin"))))
+
+;; XOR n x 64 bytes at [rsi] with the keystream at [rsp + 0..] into [rdi] through zmm24 (each load precedes its store,
+;; so in == out is safe).
+(def- xa-simd-ks-xor (acc i n)
+  (if (>= i n) acc
+    (let ((o (* 64 i)))
+      (xa-simd-ks-xor (xa-simd-zst (xa-simd-zxorm (xa-simd-zld acc 24 6 o) 24 24 4 o) 7 o 24) (+ i 1) n))))
+
+;; Entry label `p`: XOR the [rsp + rem] remaining bytes at [rsi] with the keystream at [rsp + ks] into [rdi], 8 then 1
+;; bytes at a time, then fall through to label `done` (clobbers rax, rdx, r9, r10; in == out safe).
+(def- xa-simd-ks-tail (acc p rem ks done)
+  (let ((a0 (xa-asm (xa-simd-ldq (xa-asm acc (label p)) 0 4 rem) (mov-rr 9 4) (add-ri 9 ks)
+              (label (cat p "8")) (cmp-ri 0 8) (jcc "b" (cat p "1")) (mov-rm 10 6 0))))
+    (xa-asm (xa-simd-xorq-m a0 10 9 0) (mov-mr 7 0 10) (add-ri 6 8) (add-ri 7 8) (add-ri 9 8) (sub-ri 0 8)
+      (jmp (cat p "8"))
+      (label (cat p "1")) (cmp-ri 0 0) (jcc "e" done) (label (cat p "1l"))
+      (movzx-rm8 10 6 0) (movzx-rm8 2 9 0) (xor-rr 10 2) (mov-mr8 7 0 10)
+      (add-ri 6 1) (add-ri 7 1) (add-ri 9 1) (sub-ri 0 1) (jcc "ne" (cat p "1l")) (label done))))
+
+;; Open after its tag verified: XOR the input into the output. The first 1024 bytes (or a whole input below 1024 bytes)
+;; use the keystream kept at [rsp + 0..1023]; later batches continue at counter 17 (vertical when IFMA set up the open,
+;; else horizontal) and the tail goes through [rsp + 0..1023] again. Returns 1 through .Lcz16_ex.
+(def- xa-simd-cc16-dec (acc)
+  (let* ((a0 (xa-asm (xa-simd-ldq (xa-simd-cc16-io (xa-asm acc (label ".Lcz16_dec"))) 8 4 1080) (cmp-ri 8 1024)
+               (jcc "b" ".Lcz16_dt")))
+         (a1 (xa-asm (xa-simd-cc16-adv (xa-simd-ks-xor a0 0 16)) (mov-rm 0 4 1056) (mov-rm 0 0 80) (test-ri 0 128)
+               (jcc "ne" ".Lcz16_dv")))
+         (a2 (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-zaddd (xa-simd-cc16-hsetup a1) 19 19 23) 20 20 23)
+               21 21 23) 22 22 23))
+         (a3 (xa-asm (xa-simd-ldq (xa-asm a2 (label ".Lcz16_dhl")) 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lcz16_dht")))
+         (a4 (xa-asm (xa-simd-cc16-adv (xa-simd-cc16-batch a3 ".Lcz16_dhb" nil)) (jmp ".Lcz16_dhl")
+               (label ".Lcz16_dht") (cmp-ri 0 0) (jcc "e" ".Lcz16_dok")))
+         (a5 (xa-asm (xa-simd-cc16-batch a4 ".Lcz16_dhk" t) (jmp ".Lcz16_dt") (label ".Lcz16_dv")))
+         (a6 (xa-simd-zaddd (xa-simd-zld (xa-simd-zbcastd (xa-simd-store-u32s a5 0 3800 '(16)) 31 4 3800) 30 4 3840)
+               30 30 31))
+         (a7 (xa-asm (xa-simd-ldq (xa-asm a6 (label ".Lcz16_dvl")) 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lcz16_dvt")))
+         (a8 (xa-asm (xa-simd-cc16-adv (xa-simd-vcc-batch a7 ".Lcz16_dvb" nil)) (jmp ".Lcz16_dvl")
+               (label ".Lcz16_dvt") (cmp-ri 0 0) (jcc "e" ".Lcz16_dok")))
+         (a9 (xa-simd-ks-tail (xa-simd-vcc-batch a8 ".Lcz16_dvk" t) ".Lcz16_dt" 1080 0 ".Lcz16_dok")))
+    (xa-asm a9 (mov-ri 8 1) (jmp ".Lcz16_ex"))))
+
 (def- xa-simd-cc16-body (acc)
-  (let* ((a0 (xa-simd-ldq (xa-simd-ldq acc 1 7 16) 6 7 24))
-         (a1 (xa-simd-ldq (xa-simd-poly-buf a0 ".Lcz16_aad") 0 4 1056))
-         (a2 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a1 6 0 32) 7 0 48) 8 0 40))
-         (a3 (xa-simd-stq (xa-asm (xa-simd-ldq (xa-asm (xa-simd-stq a2 4 1080 8) (mov-rr 1 7)) 8 0 64)
-                            (test-rr 8 8) (cmovcc "ne" 1 6)) 4 1096 1))
-         ;; Dispatch to stitched IFMA path when flags&128 != 0 and in_len >= 1024.
-         (a3b (xa-asm (xa-simd-ldq (xa-simd-ldq a3 8 0 80) 2 4 1080)
-                (test-ri 8 128) (jcc "e" ".Lcz16_noifma") (cmp-ri 2 1024) (jcc "ae" ".Lifma_go")
-                (label ".Lcz16_noifma") (cmp-ri 2 0) (jcc "e" ".Lcz16_hr")))
-         (a4 (xa-asm (xa-simd-ldq (xa-simd-cc16-hsetup a3b) 0 4 1080) (cmp-ri 0 1024) (jcc "b" ".Lcz16_tail")))
-         ;; First 1024-byte batch (vpmuludq fallback): ChaCha20, then 8-way ZMM vpmuludq Poly1305.
+  (let* ((a4 (xa-asm acc (label ".Lcz16_vg")))
+         ;; vpmuludq fallback, in_len >= 1024: stitched batch 0, the key and AAD, then 8-way ZMM Poly1305 of batch 0.
          (a5 (xa-simd-p5-store-h
                (xa-simd-p5-steps
                  (xa-simd-p5-addchunk
                    (xa-simd-p5-load-state
-                     (xa-simd-p5-init (xa-simd-cc16-adv (xa-simd-cc16-batch a4 ".Lcz16_b0" nil)))
+                     (xa-simd-p5-init
+                       (xa-simd-cc16-otk-aad
+                         (xa-simd-cc16-adv (xa-simd-cc16-batch-g1 (xa-simd-cc16-hsetup (xa-simd-cc16-io a4)) ".Lcz16_g1b" nil))
+                         ".Lcz16_vaad"))
                      2112 2432))
                  7)))
          ;; Subsequent 1024-byte batches (vpmuludq fallback).
@@ -795,19 +1152,14 @@
                (jmp ".Lcz16_lp")))
          (a7b (xa-asm (xa-simd-p5-finish (xa-asm a7 (label ".Lcz16_pfin"))) (jmp ".Lcz16_tail")))
          ;; Stitched IFMA bulk path.
-         (a7c (xa-simd-cc16-ifma-path a7b))
-         ;; Tail 1..1023 bytes from [rsp + 0..1023]; hash tail ciphertext BEFORE XOR when is_decrypt != 0 (in==out safe).
-         (a8 (xa-asm (xa-simd-ldq (xa-asm a7c (label ".Lcz16_tail")) 0 4 1080) (cmp-ri 0 0) (jcc "e" ".Lcz16_hr")))
+         (a7c (xa-simd-cc16-small (xa-simd-cc16-ifma-path a7b)))
+         ;; Seal tail 1..1023 bytes from [rsp + 0..1023], then hash the ciphertext from rcx at .Lcz16_hr. Open (the
+         ;; <= 1023-byte paths) writes nothing here: .Lcz16_hr hashes the whole input, .Lcz16_dec decrypts on a match.
+         (a8 (xa-asm (xa-simd-ldq (xa-asm (xa-simd-cc16-open a7c) (label ".Lcz16_tail")) 0 4 1080) (cmp-ri 0 0)
+               (jcc "e" ".Lcz16_hr")))
          (a8b (xa-asm (xa-simd-cc16-batch a8 ".Lcz16_bt" t) (label ".Lcz16_t8_go")
-                (mov-rm 0 4 1056) (mov-rm 8 0 64) (test-rr 8 8) (jcc "e" ".Lcz16_txor")
-                (mov-mr 4 1104 6) (mov-mr 4 1112 7) (mov-rm 6 4 1080)))
-         (a8c (xa-asm (xa-simd-poly-buf a8b ".Lcz16_ot") (mov-rm 6 4 1104) (mov-rm 7 4 1112) (label ".Lcz16_txor")))
-         (a9 (xa-asm (xa-simd-ldq a8c 0 4 1080) (mov-rr 9 4)
-               (label ".Lcz16_t8") (cmp-ri 0 8) (jcc "b" ".Lcz16_t1") (mov-rm 10 6 0)))
-         (a10 (xa-asm (xa-simd-xorq-m a9 10 9 0) (mov-mr 7 0 10) (add-ri 6 8) (add-ri 7 8) (add-ri 9 8) (sub-ri 0 8) (jmp ".Lcz16_t8")
-                (label ".Lcz16_t1") (cmp-ri 0 0) (jcc "e" ".Lcz16_hr") (label ".Lcz16_t1l")
-                (movzx-rm8 10 6 0) (movzx-rm8 2 9 0) (xor-rr 10 2) (mov-mr8 7 0 10)
-                (add-ri 6 1) (add-ri 7 1) (add-ri 9 1) (sub-ri 0 1) (jcc "ne" ".Lcz16_t1l") (label ".Lcz16_hr")))
+                (mov-rm 0 4 1056) (mov-rm 8 0 64) (test-rr 8 8) (jcc "ne" ".Lcz16_hr")))
+         (a10 (xa-simd-ks-tail a8b ".Lcz16_txor" 1080 0 ".Lcz16_hr"))
          (a11 (xa-simd-ldq (xa-simd-addq-m (xa-simd-ldq (xa-simd-ldq a10 0 4 1056) 6 0 40) 6 4 1096) 0 4 1056))
          (a12 (xa-simd-poly-buf (xa-asm a11 (sub-rr 6 1)) ".Lcz16_ct"))
          (a13 (xa-simd-ldq (xa-simd-stq (xa-simd-ldq (xa-simd-ldq a12 0 4 1056) 8 0 24) 4 1024 8) 8 0 40)))
@@ -821,12 +1173,13 @@
          (a4 (xa-simd-ldq (xa-simd-ldq (xa-simd-ldq a3 0 4 1056) 2 0 56) 8 0 64))
          (a5 (xa-asm (xa-simd-stq (xa-simd-stq (xa-asm a4 (test-rr 8 8) (jcc "ne" ".Lcz16_chk")) 2 0 14) 2 8 3)
                (mov-ri 8 1) (jmp ".Lcz16_ex") (label ".Lcz16_chk")))
-         (a6 (xa-asm (xa-simd-xorq-m (xa-simd-xorq-m a5 14 2 0) 3 2 8) (mov-ri 8 1) (or-rr 14 3) (jcc "e" ".Lcz16_ex")))
-         (a7 (xa-asm (xa-simd-ldq (xa-simd-ldq a6 1 0 40) 7 0 48) (xor-rr 0 0)))
-         (a8 (xa-simd-wipe64 (xa-simd-zxor (xa-asm (xa-simd-emit a7 '(243 170)) (xor-rr 8 8) (label ".Lcz16_ex")) 0 0 0) 0 61))
+         ;; Open: a matching tag decrypts (.Lcz16_dec, back here with r8 = 1); a mismatch returns 0, output untouched.
+         (a6 (xa-asm (xa-simd-xorq-m (xa-simd-xorq-m a5 14 2 0) 3 2 8) (xor-rr 8 8) (or-rr 14 3)
+               (jcc "e" ".Lcz16_dec")))
+         (a8 (xa-simd-wipe64 (xa-simd-zxor (xa-asm a6 (label ".Lcz16_ex")) 0 0 0) 0 61))
          (a9 (xa-simd-zero-hi-zmms (xa-simd-vzeroall a8) 16 31)))
-    (xa-asm a9 (mov-rr 0 8) (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2)
-      (xor-rr 1 1) (xor-rr 6 6) (xor-rr 7 7) (add-ri 4 3904) (pop 14) (pop 5) (pop 3) (ret))))
+    (xa-simd-cc16-dec (xa-asm a9 (mov-rr 0 8) (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2)
+      (xor-rr 1 1) (xor-rr 6 6) (xor-rr 7 7) (add-ri 4 3904) (pop 14) (pop 5) (pop 3) (ret)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 3. 4-word AVX-512VL YMM SHA-512 compressor (rt_sha512_blocks_avx512)

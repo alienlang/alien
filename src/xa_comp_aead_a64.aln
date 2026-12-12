@@ -561,14 +561,17 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 5b. Fused NEON ChaCha20-Poly1305 (rt_aead_chacha20_avx2 on AArch64, probe bit 6)
 ;;; ----------------------------------------------------------------------------
-;;; ctx = {key, nonce, aad, aad_len, in, in_len, out, tag, is_decrypt, otk, flags}, as on x86-64.
-;;; The caller supplies ChaCha20 block 0 and checks in_len <= 2^38 - 64. The leaf reads each payload byte once,
-;;; authenticates ciphertext, and returns 1 on seal or a matching open tag. Open writes to private output and
-;;; wipes it before returning 0 on mismatch.
-;;; x0/x1 = input/output cursors, x2 = bytes left, x3 = keystream offset, x4 = phase (AAD, payload, lengths),
+;;; ctx = {key, nonce, aad, aad_len, in, in_len, out, tag, is_decrypt, 0, flags}, as on x86-64.
+;;; The caller checks in_len <= 2^38 - 64; block 0 (Poly1305 OTK) is lane 0 of a first batch run with counters 0..3,
+;;; whose lanes 1..3 serve the first 192 payload bytes (no scalar block-0 call). Seal transforms and authenticates
+;;; each payload byte in one pass. Open authenticates first: it hashes the input ciphertext as a second AAD-like pass
+;;; (phase 0 with x3 = 1, the first batch kept in the frame), compares the tag, and only on a match decrypts (phase 4,
+;;; keystream only, in == out safe); a mismatch returns 0 with the output untouched. Returns 1 otherwise.
+;;; x0/x1 = input/output cursors, x2 = bytes left, x3 = keystream offset, x4 = phase (0 AAD or open ciphertext hash,
+;;; 1 seal payload, 2 lengths, 3 first batch, 4 open decrypt),
 ;;; x5 = is_decrypt, x8..x10 = Poly1305 accumulator (radix 2^64), x11..x13 = r0, r1, 5*r1/4, x15 = ctx.
 ;;; Frame: 0..255 = starting vector words (one block per lane), 256..511 = keystream in byte order,
-;;; 512..527 = padded partial block, 528..591 = saved d8..d15.
+;;; 512..527 = padded partial block, 528..543 = Poly1305 pad s, 544..607 = saved d8..d15.
 
 ;; Emit `x = rotl(x, n)` on 4 lanes through the temporary `t` (rotate by 16 is one REV32 on halfwords).
 (def- xa-a64cc-rot (acc x t n)
@@ -626,16 +629,16 @@
     acc
     (xa-a64cc-sigma (xa-a64cc-splat (xa-be-a64-emit-imm64-onto 9 (car ws) acc) (* 16 i)) (cdr ws) (+ i 1))))
 
-;; Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+;; Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 (def- xa-a64cc-setup (acc)
   (let* ((a0 (xa-a64cc-sigma acc '(1634760805 857760878 2036477234 1797285236) 0))
          (a1 (xa-a64cc-splat-words (cons (list 'ldr-x 10 15 0) a0) 10 0 8 64))
          (a2 (->> a1
-               (cons (list 'movz 9 1 0))
+               (cons (list 'movz 9 0 0))
                (cons (list 'v-dup-gpr 's4 16 9))
-               (cons (list 'movz 10 2 0)) (cons (list 'v-ins-s 16 10 1))
-               (cons (list 'movz 10 3 0)) (cons (list 'v-ins-s 16 10 2))
-               (cons (list 'movz 10 4 0)) (cons (list 'v-ins-s 16 10 3))
+               (cons (list 'movz 10 1 0)) (cons (list 'v-ins-s 16 10 1))
+               (cons (list 'movz 10 2 0)) (cons (list 'v-ins-s 16 10 2))
+               (cons (list 'movz 10 3 0)) (cons (list 'v-ins-s 16 10 3))
                (cons (list 'str-q 16 31 192)))))
     (xa-a64cc-splat-words (cons (list 'ldr-x 10 15 8) a2) 10 0 3 208)))
 
@@ -663,27 +666,32 @@
       (cons (list 'str-q 20 31 off)) (cons (list 'str-q 21 31 (+ off 64)))
       (cons (list 'str-q 22 31 (+ off 128))) (cons (list 'str-q 23 31 (+ off 192))))))
 
-;; Generate one four-block keystream batch and continue with the pending payload chunk.
-(def- xa-a64cc-batch (acc)
-  (let* ((a0 (xa-a64cc-words (cons (list 'lbl ".La_cc_batch") acc) 0 nil))
-         (a1 (xa-a64cc-dround (->> a0 (cons (list 'movz 14 10 0)) (cons (list 'lbl ".La_cc_round")))))
-         (a2 (xa-a64cc-words (->> a1 (cons (list 'sub-i 14 14 1)) (cons (list 'cbnz 14 ".La_cc_round"))) 0 t)))
-    (->> (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group a2 0) 1) 2) 3)
-      (cons (list 'movz 14 4 0))
-      (cons (list 'v-dup-gpr 's4 16 14))
-      (cons (list 'ldr-q 17 31 192))
-      (cons (list 'v-add 's4 17 17 16))
-      (cons (list 'str-q 17 31 192))
-      (cons (list 'movz 3 256 0))
-      (cons (list 'b ".La_cc_chunk")))))
+;; Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+;; returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
+(def- xa-a64cc-batch (acc p)
+  (let* ((a0 (xa-a64cc-words (cons (list 'lbl (cat p "_batch")) acc) 0 nil))
+         (a1 (xa-a64cc-dround (->> a0 (cons (list 'movz 14 10 0)) (cons (list 'lbl (cat p "_round"))))))
+         (a2 (xa-a64cc-words (->> a1 (cons (list 'sub-i 14 14 1)) (cons (list 'cbnz 14 (cat p "_round")))) 0 t))
+         (a3 (->> (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group a2 0) 1) 2) 3)
+               (cons (list 'movz 14 4 0))
+               (cons (list 'v-dup-gpr 's4 16 14))
+               (cons (list 'ldr-q 17 31 192))
+               (cons (list 'v-add 's4 17 17 16))
+               (cons (list 'str-q 17 31 192))
+               (cons (list 'movz 3 256 0)))))
+    (if (equal p ".La_cd")
+      (cons (list 'b ".La_cd_chunk") a3)
+      (->> a3 (cons (list 'cmp-i 4 3)) (cons (list 'bcond "eq" ".La_cc_otk")) (cons (list 'b ".La_cc_chunk"))))))
 
-;; Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+;; Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 (def- xa-a64cc-poly-key (acc)
   (->> acc
-    (cons (list 'ldr-x 14 15 72))
+    (cons (list 'lbl ".La_cc_otk"))
+    (cons (list 'ldr-x 6 31 272)) (cons (list 'ldr-x 7 31 280))
+    (cons (list 'str-x 6 31 528)) (cons (list 'str-x 7 31 536))
     (xa-be-a64-emit-imm64-onto 16 1152921487695413247)
-    (cons (list 'ldr-x 11 14 0))
-    (cons (list 'ldr-x 12 14 8))
+    (cons (list 'ldr-x 11 31 256))
+    (cons (list 'ldr-x 12 31 264))
     (cons (list 'and-r 11 11 16))
     (cons (list 'and-r 12 12 16))
     (cons (list 'and-bm 12 12 62 61))
@@ -719,7 +727,8 @@
     (cons (list 'cmp-i 4 2))
     (cons (list 'bcond "ne" ".La_cc_next"))))
 
-;; Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+;; Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+;; payload (phase 1) is transformed and the output authenticated.
 (def- xa-a64cc-chunks (acc)
   (->> acc
     (cons (list 'lbl ".La_cc_next"))
@@ -736,7 +745,6 @@
     (cons (list 'v-eor 25 25 24))
     (cons (list 'str-q 25 1 0))
     (cons (list 'add-i 1 1 16)) (cons (list 'add-i 3 3 16))
-    (cons (list 'cbnz 5 ".La_cc_auth"))
     (cons (list 'v-mov 24 25))
     (cons (list 'lbl ".La_cc_auth"))
     (cons (list 'v-umov-d 6 24 0)) (cons (list 'v-umov-d 7 24 1))
@@ -764,15 +772,19 @@
     (cons (list 'ldr-x 6 31 512)) (cons (list 'ldr-x 7 31 520))
     (cons (list 'b ".La_cc_poly"))))
 
-;; End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+;; End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+;; then authenticate the original lengths as a final full block.
 (def- xa-a64cc-phase (acc)
   (->> acc
     (cons (list 'lbl ".La_cc_phase"))
     (cons (list 'cbnz 4 ".La_cc_lengths"))
-    (cons (list 'movz 4 1 0))
+    (cons (list 'cmp-i 3 1)) (cons (list 'bcond "eq" ".La_cc_lengths"))
     (cons (list 'ldr-x 0 15 32)) (cons (list 'ldr-x 2 15 40))
+    (cons (list 'movz 3 1 0))
+    (cons (list 'cbnz 5 ".La_cc_next"))
+    (cons (list 'movz 4 1 0))
     (cons (list 'ldr-x 1 15 48))
-    (cons (list 'movz 3 512 0))
+    (cons (list 'movz 3 320 0))
     (cons (list 'b ".La_cc_next"))
     (cons (list 'lbl ".La_cc_lengths"))
     (cons (list 'movz 4 2 0))
@@ -785,8 +797,7 @@
     (cons (list 'adds-r 6 8 14)) (cons (list 'adcs 7 9 31)) (cons (list 'adc 10 10 31))
     (cons (list 'cmp-i 10 4))
     (cons (list 'csel 8 6 8 "hs")) (cons (list 'csel 9 7 9 "hs"))
-    (cons (list 'ldr-x 14 15 72))
-    (cons (list 'ldr-x 6 14 16)) (cons (list 'ldr-x 7 14 24))
+    (cons (list 'ldr-x 6 31 528)) (cons (list 'ldr-x 7 31 536))
     (cons (list 'adds-r 8 8 6)) (cons (list 'adc 9 9 7))
     (cons (list 'movz 0 1 0))
     (cons (list 'cbnz 5 ".La_cc_verify"))
@@ -797,28 +808,40 @@
     (cons (list 'ldr-x 14 15 56))
     (cons (list 'ldr-x 6 14 0)) (cons (list 'ldr-x 7 14 8))
     (cons (list 'eor-r 8 8 6)) (cons (list 'eor-r 9 9 7))
-    (cons (list 'orr-r 8 8 9)) (cons (list 'cbz 8 ".La_cc_exit"))))
+    (cons (list 'orr-r 8 8 9)) (cons (list 'cbz 8 ".La_cc_decrypt"))))
 
-;; On mismatch, zero the private output (including a byte tail) before exposing the failure result.
-(def- xa-a64cc-wipe-output (acc)
+;; A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+;; output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+;; never reaches the hashing or verdict code again, and returns 1.
+(def- xa-a64cc-open-end (acc)
   (->> acc
-    (cons (list 'ldr-x 1 15 48)) (cons (list 'ldr-x 2 15 40))
-    (cons (list 'v-movi0 0))
-    (cons (list 'lbl ".La_cc_wipe16"))
-    (cons (list 'cmp-i 2 16)) (cons (list 'bcond "lo" ".La_cc_wipe1"))
-    (cons (list 'str-q 0 1 0)) (cons (list 'add-i 1 1 16)) (cons (list 'sub-i 2 2 16))
-    (cons (list 'b ".La_cc_wipe16"))
-    (cons (list 'lbl ".La_cc_wipe1"))
-    (cons (list 'cbz 2 ".La_cc_fail"))
-    (cons (list 'str-b 31 1 0)) (cons (list 'add-i 1 1 1)) (cons (list 'sub-i 2 2 1))
-    (cons (list 'b ".La_cc_wipe1"))
-    (cons (list 'lbl ".La_cc_fail"))
-    (cons (list 'movz 0 0 0))))
+    (cons (list 'movz 0 0 0)) (cons (list 'b ".La_cc_exit"))
+    (cons (list 'lbl ".La_cc_decrypt"))
+    (cons (list 'ldr-x 0 15 32)) (cons (list 'ldr-x 2 15 40)) (cons (list 'ldr-x 1 15 48))
+    (cons (list 'movz 3 320 0))
+    (cons (list 'lbl ".La_cd_next"))
+    (cons (list 'cbz 2 ".La_cd_done"))
+    (cons (list 'cmp-i 3 512)) (cons (list 'bcond "hs" ".La_cd_batch"))
+    (cons (list 'lbl ".La_cd_chunk"))
+    (cons (list 'cmp-i 2 16)) (cons (list 'bcond "lo" ".La_cd_tail"))
+    (cons (list 'ldr-q 24 0 0)) (cons (list 'add-i 0 0 16)) (cons (list 'sub-i 2 2 16))
+    (cons (list 'ubfm 17 3 0 8)) (cons (list 'ldr-rq 25 31 17 0)) (cons (list 'v-eor 25 25 24))
+    (cons (list 'str-q 25 1 0)) (cons (list 'add-i 1 1 16)) (cons (list 'add-i 3 3 16))
+    (cons (list 'b ".La_cd_next"))
+    (cons (list 'lbl ".La_cd_tail"))
+    (cons (list 'movz 16 0 0))
+    (cons (list 'lbl ".La_cd_byte"))
+    (cons (list 'ldr-rb 6 0 16 0))
+    (cons (list 'add-r 17 3 16)) (cons (list 'ubfm 17 17 0 8)) (cons (list 'ldr-rb 7 31 17 0))
+    (cons (list 'eor-r 7 7 6)) (cons (list 'str-rb 7 1 16 0))
+    (cons (list 'add-i 16 16 1))
+    (cons (list 'cmp-r 16 2)) (cons (list 'bcond "lo" ".La_cd_byte"))
+    (cons (list 'lbl ".La_cd_done")) (cons (list 'movz 0 1 0))))
 
 ;; Wipe starting words and keystream two vectors at a time with zero in v0.
 (def- xa-a64cc-wipe-pairs (acc i)
   (if (>= i 32)
-    (cons (list 'str-q 0 31 512) acc)
+    (cons (list 'str-q 0 31 528) (cons (list 'str-q 0 31 512) acc))
     (xa-a64cc-wipe-pairs (cons (list 'stp-q-off 0 0 31 i) acc) (+ i 2))))
 
 ;; Emit the fused leaf with one NEON round loop, one Poly1305 block body and a shared wipe epilogue.
@@ -827,29 +850,32 @@
                (cons (list 'sub-i 31 31 64))
                (cons (list 'stp-d-off 8 9 31 0)) (cons (list 'stp-d-off 10 11 31 2))
                (cons (list 'stp-d-off 12 13 31 4)) (cons (list 'stp-d-off 14 15 31 6))
-               (cons (list 'sub-i 31 31 528))
+               (cons (list 'sub-i 31 31 544))
                (cons (list 'mov-rr 15 0))))
-         (a1 (->> (xa-a64cc-poly-key (xa-a64cc-setup a0))
+         (a1 (->> (xa-a64cc-poly-key (->> (xa-a64cc-setup a0) (cons (list 'movz 4 3 0)) (cons (list 'b ".La_cc_batch"))))
                (cons (list 'ldr-x 0 15 16)) (cons (list 'ldr-x 2 15 24))
                (cons (list 'ldr-x 5 15 64)) (cons (list 'movz 4 0 0))))
          (a2 (xa-a64cc-phase (xa-a64cc-tail (xa-a64cc-chunks a1))))
-         (a3 (xa-a64cc-wipe-output (xa-a64cc-tag (xa-a64cc-poly-block a2))))
+         (a3 (xa-a64cc-open-end (xa-a64cc-tag (xa-a64cc-poly-block a2))))
          (wiped (xa-a64cc-wipe-pairs
                   (xa-a64ae-wipe-all-vregs (cons (list 'lbl ".La_cc_exit") a3))
                   0))
          (a4 (->> wiped
-               (cons (list 'add-i 31 31 528))
+               (cons (list 'add-i 31 31 544))
                (cons (list 'ldp-d-off 8 9 31 0)) (cons (list 'ldp-d-off 10 11 31 2))
                (cons (list 'ldp-d-off 12 13 31 4)) (cons (list 'ldp-d-off 14 15 31 6))
                (cons (list 'stp-q-off 0 0 31 0)) (cons (list 'stp-q-off 0 0 31 2))))
          (a5 (xa-a64ae-zero-gprs '(6 7 8 9 10 11 12 13 14 16 17) a4)))
     (reverse
       (xa-a64cc-batch
-        (->> a5
-          (cons (list 'cmp-i 0 0))
-          (cons (list 'add-i 31 31 64))
-          (cons (list 'str-x 31 28 224))
-          (cons (list 'ret)))))))
+        (xa-a64cc-batch
+          (->> a5
+            (cons (list 'cmp-i 0 0))
+            (cons (list 'add-i 31 31 64))
+            (cons (list 'str-x 31 28 224))
+            (cons (list 'ret)))
+          ".La_cc")
+        ".La_cd"))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. ARMv8.2 SHA512H/SHA512H2 SHA-512 compressor and its AT_HWCAP + ALIEN_NO_HW_SHA probe

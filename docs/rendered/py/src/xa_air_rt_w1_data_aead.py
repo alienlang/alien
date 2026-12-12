@@ -2348,8 +2348,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
                 [sym("inp"), sym("i64")],
                 [sym("ilen"), sym("i64")],
                 [sym("outp"), sym("i64")],
-                [sym("isdec"), sym("i64")],
-                [sym("otk"), sym("ptr")]
+                [sym("isdec"), sym("i64")]
             ],
             sym("->"),
             [sym("i64")],
@@ -2370,14 +2369,14 @@ def xa_air_rt_w1d_aead_cc_builtins():
                 ]
             ],
             [sym("store"), sym("i64"), sym("ctx"), 64, sym("isdec")],
-            [sym("store"), sym("i64"), sym("ctx"), 72, [sym("ptr->i64"), sym("otk")]],
+            [sym("store"), sym("i64"), sym("ctx"), 72, 0],
             [
                 sym("let"),
                 [[sym("fl"), sym("i64"), [sym("call"), "rt_w1d_aead_hw_flags"]], [sym("rc"), sym("i64"), -1]],
                 [sym("store"), sym("i64"), sym("ctx"), 80, sym("fl")],
                 [
                     sym("if"),
-                    [sym("!="), [sym("and"), sym("fl"), 16], 0],
+                    [sym("and"), [sym("!="), [sym("and"), sym("fl"), 16], 0], [sym(">"), sym("ilen"), 512]],
                     [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx512", [sym("ptr->i64"), sym("ctx")]]]
                 ],
                 [
@@ -2385,14 +2384,6 @@ def xa_air_rt_w1d_aead_cc_builtins():
                     [sym("<"), sym("rc"), 0],
                     [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
                 ],
-                [sym("store"), sym("i64"), sym("otk"), 0, 0],
-                [sym("store"), sym("i64"), sym("otk"), 8, 0],
-                [sym("store"), sym("i64"), sym("otk"), 16, 0],
-                [sym("store"), sym("i64"), sym("otk"), 24, 0],
-                [sym("store"), sym("i64"), sym("otk"), 32, 0],
-                [sym("store"), sym("i64"), sym("otk"), 40, 0],
-                [sym("store"), sym("i64"), sym("otk"), 48, 0],
-                [sym("store"), sym("i64"), sym("otk"), 56, 0],
                 [sym("ret"), sym("rc")]
             ]
         ],
@@ -2499,7 +2490,6 @@ def xa_air_rt_w1d_aead_cc_builtins():
                             [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
                             [sym("otk"), sym("ptr"), [sym("alloca"), 64]]
                         ],
-                        [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         [
                             sym("if"),
                             [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
@@ -2509,16 +2499,13 @@ def xa_air_rt_w1d_aead_cc_builtins():
                                 [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
                                 [
                                     sym("if"),
-                                    [
-                                        sym("=="),
-                                        [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0, sym("otk")],
-                                        1
-                                    ],
+                                    [sym("=="), [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0], 1],
                                     [sym("ret"), sym("out")],
                                     [sym("ret"), [None]]
                                 ]
                             ]
                         ],
+                        [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         [
                             sym("if"),
                             [sym(">"), sym("plen"), 0],
@@ -2635,7 +2622,6 @@ def xa_air_rt_w1d_aead_cc_builtins():
                                 [sym("otk"), sym("ptr"), [sym("alloca"), 64]],
                                 [sym("tag"), sym("ptr"), [sym("alloca"), 16]]
                             ],
-                            [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             [
                                 sym("if"),
                                 [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
@@ -2645,16 +2631,13 @@ def xa_air_rt_w1d_aead_cc_builtins():
                                     [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
                                     [
                                         sym("if"),
-                                        [
-                                            sym("=="),
-                                            [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1, sym("otk")],
-                                            1
-                                        ],
+                                        [sym("=="), [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1], 1],
                                         [sym("ret"), sym("out")],
                                         [sym("ret"), [None]]
                                     ]
                                 ]
                             ],
+                            [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             [
                                 sym("call-void"),
                                 "rt_w1d_poly1305_aead",

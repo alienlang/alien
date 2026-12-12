@@ -2827,8 +2827,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                 vec![sym("inp"), sym("i64")],
                 vec![sym("ilen"), sym("i64")],
                 vec![sym("outp"), sym("i64")],
-                vec![sym("isdec"), sym("i64")],
-                vec![sym("otk"), sym("ptr")]
+                vec![sym("isdec"), sym("i64")]
             ],
             sym("->"),
             vec![sym("i64")],
@@ -2849,7 +2848,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                 ]
             ],
             vec![sym("store"), sym("i64"), sym("ctx"), 64, sym("isdec")],
-            vec![sym("store"), sym("i64"), sym("ctx"), 72, vec![sym("ptr->i64"), sym("otk")]],
+            vec![sym("store"), sym("i64"), sym("ctx"), 72, 0],
             vec![
                 sym("let"),
                 vec![
@@ -2859,7 +2858,11 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                 vec![sym("store"), sym("i64"), sym("ctx"), 80, sym("fl")],
                 vec![
                     sym("if"),
-                    vec![sym("!="), vec![sym("and"), sym("fl"), 16], 0],
+                    vec![
+                        sym("and"),
+                        vec![sym("!="), vec![sym("and"), sym("fl"), 16], 0],
+                        vec![sym(">"), sym("ilen"), 512]
+                    ],
                     vec![
                         sym("set!"),
                         sym("rc"),
@@ -2875,14 +2878,6 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                         vec![sym("call"), "rt_aead_chacha20_avx2", vec![sym("ptr->i64"), sym("ctx")]]
                     ]
                 ],
-                vec![sym("store"), sym("i64"), sym("otk"), 0, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 8, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 16, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 24, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 32, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 40, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 48, 0],
-                vec![sym("store"), sym("i64"), sym("otk"), 56, 0],
                 vec![sym("ret"), sym("rc")]
             ]
         ],
@@ -3025,7 +3020,6 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                             ],
                             vec![sym("otk"), sym("ptr"), vec![sym("alloca"), 64]]
                         ],
-                        vec![sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         vec![
                             sym("if"),
                             vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
@@ -3045,7 +3039,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                                     sym("if"),
                                     vec![
                                         sym("=="),
-                                        vec![sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0, sym("otk")],
+                                        vec![sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0],
                                         1
                                     ],
                                     vec![sym("ret"), sym("out")],
@@ -3053,6 +3047,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                                 ]
                             ]
                         ],
+                        vec![sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         vec![
                             sym("if"),
                             vec![sym(">"), sym("plen"), 0],
@@ -3201,7 +3196,6 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                                 vec![sym("otk"), sym("ptr"), vec![sym("alloca"), 64]],
                                 vec![sym("tag"), sym("ptr"), vec![sym("alloca"), 16]]
                             ],
-                            vec![sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             vec![
                                 sym("if"),
                                 vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
@@ -3221,7 +3215,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                                         sym("if"),
                                         vec![
                                             sym("=="),
-                                            vec![sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1, sym("otk")],
+                                            vec![sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1],
                                             1
                                         ],
                                         vec![sym("ret"), sym("out")],
@@ -3229,6 +3223,7 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
                                     ]
                                 ]
                             ],
+                            vec![sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             vec![
                                 sym("call-void"),
                                 "rt_w1d_poly1305_aead",

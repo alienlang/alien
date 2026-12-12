@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 283 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2554,12 +2554,8 @@ func xaAeadCc8StepCtrs(acc any, off any) any {
 // `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
 // local
 func xaAeadCc8Batch(acc any, p any, poly any, ks any, fast any) any {
-	a0 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(acc, 0, 4, 0), 1, 4, 32), 2, 4, 64), 3, 4, 96)
-	a1 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a0, 4, 4, 0), 5, 4, 32), 6, 4, 64), 7, 4, 128)
-	a2 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a1, 8, 4, 0), 9, 4, 32), 10, 4, 64), 11, 4, 160)
-	a3 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a2, 12, 4, 0), 13, 4, 32), 14, 4, 64), 15, 4, 192)
 	a4 := xaAeadCc8Dround(
-		xaAsm(xaAeadStq(xaAsm(a3, movRi(0, 10)), 4, 960, 0), label(alCat(p, "_rnd"))),
+		xaAsm(xaAeadStq(xaAsm(xaAeadCc8Ld(acc), movRi(0, 10)), 4, 960, 0), label(alCat(p, "_rnd"))),
 		poly,
 		fast,
 	)
@@ -2578,34 +2574,57 @@ func xaAeadCc8Batch(acc any, p any, poly any, ks any, fast any) any {
 		0,
 	)
 	a6 := xaAsm(a5, jcc("ne", alCat(p, "_rnd")))
-	a7 := func() any { if alTruthy(poly) { return xaAsm(xaAeadPolyBlk(xaAeadPolyBlk(a6, 1, 0, fast), 1, 16, fast), addRi(1, 32)) }; return a6 }()
+	return xaAeadCc8Fin(
+		func() any { if alTruthy(poly) { return xaAsm(xaAeadPolyBlk(xaAeadPolyBlk(a6, 1, 0, fast), 1, 16, fast), addRi(1, 32)) }; return a6 }(),
+		ks,
+	)
+}
+
+// Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15.
+// local
+func xaAeadCc8Ld(acc any) any {
+	a0 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(acc, 0, 4, 0), 1, 4, 32), 2, 4, 64), 3, 4, 96)
+	a1 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a0, 4, 4, 0), 5, 4, 32), 6, 4, 64), 7, 4, 128)
+	a2 := xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a1, 8, 4, 0), 9, 4, 32), 10, 4, 64), 11, 4, 160)
+	return xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a2, 12, 4, 0), 13, 4, 32), 14, 4, 64), 15, 4, 192)
+}
+
+// Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks.
+// local
+func xaAeadCc8Fin(acc any, ks any) any {
 	a8 := xaAeadCc8Out(
-		xaAeadCc8Out(xaAeadCc8Out(xaAeadYst(a7, 4, 320, 15), 0, 15, ks), 1, 15, ks),
+		xaAeadCc8Out(xaAeadCc8Out(xaAeadYst(acc, 4, 320, 15), 0, 15, ks), 1, 15, ks),
 		2,
 		15,
 		ks,
 	)
-	a9 := xaAeadCc8Out(xaAeadYld(a8, 15, 4, 320), 3, 0, ks)
-	return xaAeadCc8StepCtrs(a9, 96)
+	return xaAeadCc8StepCtrs(xaAeadCc8Out(xaAeadYld(a8, 15, 4, 320), 3, 0, ks), 96)
 }
 
-// Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+// Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
 // pad s at `[rsp + 936..951]`, and h = 0.
 // local
-func xaAeadCc8PolyKey(acc any) any {
-	a0 := xaAeadLdq(xaAeadLdq(acc, 0, 7, 72), 11, 0, 0)
-	a1 := xaAeadLdq(xaAsm(a0, movRi(8, 1152921487695413247), andRr(11, 8)), 9, 0, 8)
+func xaAeadCc8PolyKey(acc any, off any) any {
+	a0 := xaAeadLdq(acc, 11, 4, off)
+	a1 := xaAeadLdq(xaAsm(a0, movRi(8, 1152921487695413247), andRr(11, 8)), 9, 4, (off + 8))
 	a2 := xaAeadStq(xaAsm(a1, movRi(8, 1152921487695413244), andRr(9, 8)), 4, 920, 9)
 	a3 := xaAeadStq(xaAsm(a2, movRr(10, 9), shrRi(10, 2), addRr(10, 9)), 4, 928, 10)
-	a4 := xaAeadStq(xaAeadLdq(xaAeadStq(xaAeadLdq(a3, 8, 0, 16), 4, 936, 8), 8, 0, 24), 4, 944, 8)
+	a4 := xaAeadStq(
+		xaAeadLdq(xaAeadStq(xaAeadLdq(a3, 8, 4, (off + 16)), 4, 936, 8), 8, 4, (off + 24)),
+		4,
+		944,
+		8,
+	)
 	return xaAsm(a4, xorRr(14, 14), xorRr(3, 3), xorRr(5, 5))
 }
 
-// Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h.
+// Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks; then in_len <= 448 branches to
+// `.Lcc_small`, in_len >= 512 to `.Lcc_vg` (block 0 stitched into batch 0; an open goes on to `.Lcc_mb`), and 449..511
+// falls through (`.Lcc_mb`).
 // local
 func xaAeadCc8Setup(acc any) any {
 	a0 := xaAeadStq(
-		xaAsm(acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), subRi(4, 992)),
+		xaAsm(acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), subRi(4, 2272)),
 		4,
 		912,
 		7,
@@ -2665,16 +2684,45 @@ func xaAeadCc8Setup(acc any) any {
 		256,
 		[]any{33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079},
 	)
-	return xaAeadCc8PolyKey(xaAeadStoreU32s(a10, 0, 288, []any{8, 0, 0, 0, 8, 0, 0, 0}))
+	return xaAsm(
+		xaAeadLdq(xaAeadStoreU32s(a10, 0, 288, []any{8, 0, 0, 0, 8, 0, 0, 0}), 8, 7, 40),
+		cmpRi(8, 448),
+		jcc("be", ".Lcc_small"),
+		cmpRi(8, 512),
+		jcc("ae", ".Lcc_vg"),
+	)
 }
 
-// Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
-// remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+// in_len <= 448: block 7's counter 8 -> 0, so one keystream batch gives blocks 1..7 at `[rsp + 384..831]` and block 0
+// (the OTK) at `[rsp + 832]`; then the AAD pass and the shared tail XOR (zero scalar block-0 call).
 // local
-func xaAeadCc8Aad(acc any) any {
-	a0 := xaAeadLdq(xaAeadLdq(acc, 1, 7, 16), 6, 7, 24)
-	a1 := xaAeadLdq(xaAeadPolyBuf(a0, ".Lcc_aad"), 0, 4, 912)
-	a2 := xaAeadLdq(xaAeadLdq(xaAeadLdq(a1, 6, 0, 32), 7, 0, 48), 8, 0, 40)
+func xaAeadCc8Small(acc any) any {
+	a0 := xaAeadCc8Batch(
+		xaAsm(acc, label(".Lcc_small"), movRi(0, 0), movMr32(4, 208, 0)),
+		".Lcc_bs",
+		nil,
+		true,
+		nil,
+	)
+	return xaAsm(
+		xaAeadLdq(xaAeadCc8Aad(xaAeadCc8PolyKey(a0, 832), ".Lcc_saad"), 0, 4, 952),
+		cmpRi(0, 0),
+		jcc("e", ".Lcc_hrest"),
+		jmp(".Lcc_tgo"),
+	)
+}
+
+// Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
+// out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+// local
+func xaAeadCc8Aad(acc any, p any) any {
+	return xaAeadCc8Io(xaAeadPolyBuf(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
+}
+
+// Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
+// local
+func xaAeadCc8Io(acc any) any {
+	a2 := xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 0, 4, 912), 6, 0, 32), 7, 0, 48), 8, 0, 40)
 	a3 := xaAeadLdq(xaAsm(xaAeadStq(a2, 4, 952, 8), movRr(1, 7)), 8, 0, 64)
 	return xaAeadStq(xaAsm(a3, testRr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1)
 }
@@ -2690,14 +2738,12 @@ func xaAeadCc8Advance(acc any) any {
 	)
 }
 
-// Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
-// that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+// Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2), entered after the stitched first batch
+// (`.Lcc_vg`): each batch hashes the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
 // local
 func xaAeadCc8Bulk(acc any, p any, fast any) any {
-	a0 := xaAsm(xaAeadLdq(acc, 0, 4, 952), cmpRi(0, 512), jcc("b", ".Lcc_tail"))
-	a1 := xaAeadCc8Advance(xaAeadCc8Batch(a0, alCat(p, "_b0"), nil, nil, fast))
 	a2 := xaAsm(
-		xaAeadLdq(xaAsm(a1, label(alCat(p, "_loop"))), 0, 4, 952),
+		xaAeadLdq(xaAsm(acc, label(alCat(p, "_loop"))), 0, 4, 952),
 		cmpRi(0, 512),
 		jcc("b", ".Lcc_tail"),
 	)
@@ -2712,46 +2758,15 @@ func xaAeadCc8Bulk(acc any, p any, fast any) any {
 // local
 func xaAeadCc8Tail(acc any) any {
 	a0 := xaAsm(xaAeadLdq(xaAsm(acc, label(".Lcc_tail")), 0, 4, 952), cmpRi(0, 0), jcc("e", ".Lcc_hrest"))
-	a1 := xaAsm(
-		xaAeadLdq(xaAeadCc8Batch(a0, ".Lcc_bt", nil, true, nil), 0, 4, 952),
-		movRr(9, 4),
-		addRi(9, 384),
-		label(".Lcc_t8"),
-		cmpRi(0, 8),
-		jcc("b", ".Lcc_t1"),
-		movRm(10, 6, 0),
-	)
-	a2 := xaAsm(
-		xaAeadXorqM(a1, 10, 9, 0),
-		movMr(7, 0, 10),
-		addRi(6, 8),
-		addRi(7, 8),
-		addRi(9, 8),
-		subRi(0, 8),
-		jmp(".Lcc_t8"),
-		label(".Lcc_t1"),
-		cmpRi(0, 0),
-		jcc("e", ".Lcc_hrest"),
-		label(".Lcc_t1l"),
-		movzxRm8(10, 6, 0),
-		movzxRm8(2, 9, 0),
-		xorRr(10, 2),
-		movMr8(7, 0, 10),
-		addRi(6, 1),
-		addRi(7, 1),
-		addRi(9, 1),
-		subRi(0, 1),
-		jcc("ne", ".Lcc_t1l"),
-		label(".Lcc_hrest"),
-	)
+	a2 := xaSimdKsTail(xaAeadCc8Batch(a0, ".Lcc_bt", nil, true, nil), ".Lcc_txor", 952, 384, ".Lcc_hrest")
 	a3 := xaAeadLdq(xaAeadAddqM(xaAeadLdq(xaAeadLdq(a2, 0, 4, 912), 6, 0, 40), 6, 4, 968), 0, 4, 912)
 	a4 := xaAeadPolyBuf(xaAsm(a3, subRr(6, 1)), ".Lcc_ct")
 	a5 := xaAeadLdq(xaAeadStq(xaAeadLdq(xaAeadLdq(a4, 0, 4, 912), 8, 0, 24), 4, 896, 8), 8, 0, 40)
 	return xaAeadPolyBlk(xaAeadStq(a5, 4, 904, 8), 4, 896, nil)
 }
 
-// Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
-// wipe, `vzeroall`, scratch GPR clears and the epilogue.
+// Emit the final reduction, tag store (seal) or constant-time compare (open: a match decrypts at `.Lcc_dec` and comes
+// back with r8 = 1, a mismatch returns 0 with the output untouched), frame wipe, `vzeroall`, GPR clears, epilogue.
 // local
 func xaAeadCc8Final(acc any) any {
 	a0 := xaAeadAdcRi8(xaAsm(acc, movRr(8, 14), addRi(8, 5), movRr(9, 3)), 9, 0)
@@ -2766,16 +2781,11 @@ func xaAeadCc8Final(acc any) any {
 	)
 	a5 := xaAsm(
 		xaAeadXorqM(xaAeadXorqM(a4, 14, 2, 0), 3, 2, 8),
-		movRi(8, 1),
+		xorRr(8, 8),
 		orRr(14, 3),
-		jcc("e", ".Lcc_exit"),
+		jcc("e", ".Lcc_dec"),
 	)
-	a6 := xaAsm(xaAeadLdq(xaAeadLdq(a5, 1, 0, 40), 7, 0, 48), xorRr(0, 0))
-	a7 := xaAeadWipeFrame(
-		xaAsm(xaAeadEmitBytes(a6, []any{243, 170}), xorRr(8, 8), label(".Lcc_exit"), vpxorYyy(0, 0, 0)),
-		0,
-		31,
-	)
+	a7 := xaAeadWipeFrame(xaAsm(a5, label(".Lcc_exit"), vpxorYyy(0, 0, 0)), 0, 31)
 	return xaAsm(
 		xaAeadVzeroall(a7),
 		movRr(0, 8),
@@ -2784,7 +2794,10 @@ func xaAeadCc8Final(acc any) any {
 		xorRr(9, 9),
 		xorRr(8, 8),
 		xorRr(2, 2),
-		addRi(4, 992),
+		xorRr(1, 1),
+		xorRr(6, 6),
+		xorRr(7, 7),
+		addRi(4, 2272),
 		pop(14),
 		pop(5),
 		pop(3),
@@ -2795,23 +2808,8 @@ func xaAeadCc8Final(acc any) any {
 // Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
 // local
 func xaRtAeadChacha20Onto(acc any) any {
-	a0 := xaAeadLdq(xaAeadCc8Aad(xaAeadCc8Setup(acc)), 0, 4, 912)
-	return xaAeadCc8Final(
-		xaAeadCc8Tail(
-			xaAeadCc8Bulk(
-				xaAsm(
-					xaAeadCc8Bulk(
-						xaAsm(xaAeadLdq(a0, 0, 0, 80), testRi(0, 16), jcc("e", ".Lcc_avx2")),
-						".Lcz",
-						true,
-					),
-					label(".Lcc_avx2"),
-				),
-				".Lcc",
-				nil,
-			),
-		),
-	)
+	a0 := xaSimdCc8Mid(xaAeadCc8Setup(acc))
+	return xaSimdCc8Dec(xaSimdCc8Vg(xaAeadCc8Small(xaAeadCc8Final(xaAeadCc8Tail(xaAeadCc8Bulk(xaAeadCc8Bulk(a0, ".Lcz", true), ".Lcc", nil))))))
 }
 
 // Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).

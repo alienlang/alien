@@ -2241,6 +2241,118 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           )
         )
       )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1d_sslot_borrow",
+      sexp(
+        sexp(al_sym("h"), al_sym("i64")),
+        sexp(al_sym("want"), al_sym("i64")),
+        sexp(al_sym("kbuf"), al_sym("ptr"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("<="), al_sym("h"), int64_t{0}),
+        sexp(al_sym("ret"), int64_t{0})
+      ),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("tbl"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load-acq"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("call"), "rt_w1d_sslot_hdr")),
+              int64_t{8}
+            )
+          ),
+          sexp(al_sym("mc"), al_sym("i64"), int64_t{0})
+        ),
+        sexp(
+          al_sym("impl"),
+          sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+          sexp(
+            al_sym("portable"),
+            sexp(
+              al_sym("set!"),
+              al_sym("mc"),
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_multicore_active")),
+                int64_t{0}
+              )
+            )
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("mc"), int64_t{0}),
+          sexp(
+            al_sym("progn"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), al_sym("tbl"), int64_t{0}),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("sp"),
+                    al_sym("ptr"),
+                    sexp(
+                      al_sym("i64->ptr"),
+                      sexp(
+                        al_sym("+"),
+                        al_sym("tbl"),
+                        sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{4095}), int64_t{7})
+                      )
+                    )
+                  ),
+                  sexp(al_sym("gen"), al_sym("i64"), sexp(al_sym("shr"), al_sym("h"), int64_t{12}))
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym(">"), al_sym("gen"), int64_t{0}),
+                    sexp(
+                      al_sym("=="),
+                      sexp(al_sym("load"), al_sym("i64"), al_sym("sp"), int64_t{0}),
+                      al_sym("gen")
+                    ),
+                    sexp(
+                      al_sym("=="),
+                      sexp(al_sym("load"), al_sym("i64"), al_sym("sp"), int64_t{8}),
+                      al_sym("want")
+                    )
+                  ),
+                  sexp(
+                    al_sym("ret"),
+                    sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("sp")), int64_t{16})
+                  )
+                )
+              )
+            ),
+            sexp(al_sym("ret"), int64_t{0})
+          )
+        )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("=="),
+          sexp(al_sym("call"), "rt_w1d_sslot_read", al_sym("h"), al_sym("kbuf")),
+          al_sym("want")
+        ),
+        sexp(al_sym("ret"), sexp(al_sym("ptr->i64"), al_sym("kbuf")))
+      ),
+      sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{96}),
+      sexp(al_sym("ret"), int64_t{0})
     )
   );
 }
@@ -4242,21 +4354,16 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           al_sym("let"),
           sexp(
             sexp(
-              al_sym("klen"),
+              al_sym("kp"),
               al_sym("i64"),
-              sexp(al_sym("call"), "rt_w1d_sslot_read", al_sym("h"), al_sym("kbuf"))
+              sexp(al_sym("call"), "rt_w1d_sslot_borrow", al_sym("h"), int64_t{32}, al_sym("kbuf"))
             ),
-            sexp(al_sym("kp"), al_sym("i64"), sexp(al_sym("ptr->i64"), al_sym("kbuf"))),
             sexp(al_sym("ok"), al_sym("i64"), int64_t{0})
           ),
           sexp(
             al_sym("if"),
-            sexp(al_sym("!="), al_sym("klen"), int64_t{32}),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{96}),
-              sexp(al_sym("ret"), int64_t{-1})
-            )
+            sexp(al_sym("=="), al_sym("kp"), int64_t{0}),
+            sexp(al_sym("ret"), int64_t{-1})
           ),
           sexp(
             al_sym("if"),
@@ -4266,14 +4373,6 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               sexp(
                 sexp(al_sym("otk"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{64})),
                 sexp(al_sym("tried"), al_sym("i64"), int64_t{0})
-              ),
-              sexp(
-                al_sym("call-void"),
-                "rt_w1d_chacha20_block_sw",
-                al_sym("kp"),
-                al_sym("np"),
-                int64_t{0},
-                al_sym("otk")
               ),
               sexp(
                 al_sym("if"),
@@ -4304,11 +4403,22 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                       al_sym("ip"),
                       al_sym("plen"),
                       al_sym("op"),
-                      al_sym("isdec"),
-                      al_sym("otk")
+                      al_sym("isdec")
                     )
                   ),
                   sexp(al_sym("set!"), al_sym("tried"), int64_t{1})
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("tried"), int64_t{0}),
+                sexp(
+                  al_sym("call-void"),
+                  "rt_w1d_chacha20_block_sw",
+                  al_sym("kp"),
+                  al_sym("np"),
+                  int64_t{0},
+                  al_sym("otk")
                 )
               ),
               sexp(
@@ -4393,7 +4503,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   )
                 )
               ),
-              sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("otk"), int64_t{64})
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("tried"), int64_t{0}),
+                sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("otk"), int64_t{64})
+              )
             ),
             sexp(
               al_sym("set!"),
@@ -4413,7 +4527,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               )
             )
           ),
-          sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{32}),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), al_sym("kp"), sexp(al_sym("ptr->i64"), al_sym("kbuf"))),
+            sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{32})
+          ),
           sexp(al_sym("ret"), al_sym("ok"))
         )
       )
@@ -5085,23 +5203,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                     )
                   )
                 ),
-                sexp(
-                  al_sym("if"),
-                  sexp(
-                    al_sym("not"),
-                    sexp(
-                      al_sym("and"),
-                      sexp(al_sym("=="), al_sym("alg"), int64_t{3}),
-                      sexp(al_sym("=="), al_sym("isdec"), int64_t{1}),
-                      sexp(
-                        al_sym("=="),
-                        sexp(al_sym("val->i64"), al_sym("src")),
-                        sexp(al_sym("val->i64"), al_sym("dst"))
-                      )
-                    )
-                  ),
-                  sexp(al_sym("set!"), al_sym("reuse"), int64_t{1})
-                )
+                sexp(al_sym("set!"), al_sym("reuse"), int64_t{1})
               ),
               sexp(
                 al_sym("if"),
@@ -5257,7 +5359,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym(">"), al_sym("plen"), int64_t{0}),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym(">"), al_sym("plen"), int64_t{0}),
+                    sexp(al_sym("!="), al_sym("alg"), int64_t{3})
+                  ),
                   sexp(
                     al_sym("call-void"),
                     "rt_w1d_sslot_zero_bytes",
@@ -6384,14 +6490,6 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   sexp(al_sym("tried"), al_sym("i64"), int64_t{0})
                 ),
                 sexp(
-                  al_sym("call-void"),
-                  "rt_w1d_chacha20_block_sw",
-                  al_sym("kp"),
-                  al_sym("np"),
-                  int64_t{0},
-                  al_sym("otk")
-                ),
-                sexp(
                   al_sym("if"),
                   sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{68}), int64_t{0}),
                   sexp(
@@ -6416,11 +6514,22 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                         al_sym("e_ip"),
                         al_sym("e_plen"),
                         al_sym("op"),
-                        al_sym("isdec"),
-                        al_sym("otk")
+                        al_sym("isdec")
                       )
                     ),
                     sexp(al_sym("set!"), al_sym("tried"), int64_t{1})
+                  )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), al_sym("tried"), int64_t{0}),
+                  sexp(
+                    al_sym("call-void"),
+                    "rt_w1d_chacha20_block_sw",
+                    al_sym("kp"),
+                    al_sym("np"),
+                    int64_t{0},
+                    al_sym("otk")
                   )
                 ),
                 sexp(
@@ -6505,7 +6614,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                     )
                   )
                 ),
-                sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("otk"), int64_t{64})
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), al_sym("tried"), int64_t{0}),
+                  sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("otk"), int64_t{64})
+                )
               )
             )
           ),
@@ -7721,11 +7834,21 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             ),
             sexp(al_sym("fl"), al_sym("i64"), sexp(al_sym("call"), "rt_w1d_aead_hw_flags")),
             sexp(al_sym("kbuf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{96})),
-            sexp(al_sym("info"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{16}))
+            sexp(al_sym("info"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{16})),
+            sexp(al_sym("c5"), al_sym("i64"), int64_t{0})
+          ),
+          sexp(
+            al_sym("impl"),
+            sexp(al_sym("x86-64"), sexp(al_sym("set!"), al_sym("c5"), int64_t{1})),
+            sexp(al_sym("portable"), sexp(al_sym("set!"), al_sym("c5"), int64_t{0}))
           ),
           sexp(
             al_sym("if"),
-            sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{2}), int64_t{0}),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{2}), int64_t{0}),
+              sexp(al_sym("!="), al_sym("c5"), int64_t{0})
+            ),
             sexp(
               al_sym("let"),
               sexp(
@@ -7824,38 +7947,53 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             al_sym("let"),
             sexp(
               sexp(
-                al_sym("klen"),
+                al_sym("kp"),
                 al_sym("i64"),
-                sexp(al_sym("call"), "rt_w1d_sslot_read", al_sym("h"), al_sym("kbuf"))
-              ),
-              sexp(al_sym("rk"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{176}))
+                sexp(al_sym("call"), "rt_w1d_sslot_borrow", al_sym("h"), int64_t{16}, al_sym("kbuf"))
+              )
             ),
             sexp(
               al_sym("if"),
-              sexp(al_sym("!="), al_sym("klen"), int64_t{16}),
+              sexp(al_sym("=="), al_sym("kp"), int64_t{0}),
               sexp(
                 al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{96}),
                 sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_sslot_bad")),
                 sexp(al_sym("ret"), sexp(nullptr))
               )
             ),
             sexp(
-              al_sym("call-void"),
-              "rt_w1d_aes128_expand_sw",
-              sexp(al_sym("ptr->i64"), al_sym("kbuf")),
-              al_sym("rk")
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{2}), int64_t{0}),
+              sexp(
+                al_sym("let"),
+                sexp(sexp(al_sym("ctx"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{40}))),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{0}, al_sym("kp")),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{8}, al_sym("bp")),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{16}, al_sym("op")),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{24}, int64_t{0}),
+                sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{32}, int64_t{0}),
+                sexp(al_sym("call"), "rt_aead_aes128_ecb_hw", sexp(al_sym("ptr->i64"), al_sym("ctx")))
+              ),
+              sexp(
+                al_sym("let"),
+                sexp(sexp(al_sym("rk"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{176}))),
+                sexp(al_sym("call-void"), "rt_w1d_aes128_expand_sw", al_sym("kp"), al_sym("rk")),
+                sexp(
+                  al_sym("call-void"),
+                  "rt_w1d_aes_enc_sw",
+                  al_sym("rk"),
+                  int64_t{10},
+                  al_sym("bp"),
+                  al_sym("op")
+                ),
+                sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("rk"), int64_t{176})
+              )
             ),
             sexp(
-              al_sym("call-void"),
-              "rt_w1d_aes_enc_sw",
-              al_sym("rk"),
-              int64_t{10},
-              al_sym("bp"),
-              al_sym("op")
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("kp"), sexp(al_sym("ptr->i64"), al_sym("kbuf"))),
+              sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{16})
             ),
-            sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("rk"), int64_t{176}),
-            sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("kbuf"), int64_t{16}),
             sexp(al_sym("ret"), al_sym("out"))
           )
         )

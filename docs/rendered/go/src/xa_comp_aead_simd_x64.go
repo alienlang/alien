@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 306 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1219,6 +1219,14 @@ func xaSimdCc16Out(acc any, g any, ks any) any {
 // Load 16 blocks from zmm16..22, run 10 double rounds, output, step zmm19..22 += zmm23.
 // local
 func xaSimdCc16Batch(acc any, p any, ks any) any {
+	a4 := xaSimdCc16Dround(xaAsm(xaSimdStq(xaAsm(xaSimdCc16Ld(acc), movRi(0, 10)), 4, 1088, 0), label(alCat(p, "_r"))))
+	a5 := xaSimdStq(xaAsm(xaSimdLdq(a4, 0, 4, 1088), subRi(0, 1)), 4, 1088, 0)
+	return xaSimdCc16Fin(xaAsm(a5, jcc("ne", alCat(p, "_r"))), ks)
+}
+
+// Load the 16 horizontal blocks zmm0..15 from rows zmm16..22 (zmm27 = 0).
+// local
+func xaSimdCc16Ld(acc any) any {
 	a0 := xaSimdZxor(
 		xaSimdZxor(xaSimdZxor(xaSimdZxor(xaSimdZxor(acc, 27, 27, 27), 0, 16, 27), 1, 17, 27), 2, 18, 27),
 		3,
@@ -1227,21 +1235,669 @@ func xaSimdCc16Batch(acc any, p any, ks any) any {
 	)
 	a1 := xaSimdZxor(xaSimdZxor(xaSimdZxor(xaSimdZxor(a0, 4, 16, 27), 5, 17, 27), 6, 18, 27), 7, 20, 27)
 	a2 := xaSimdZxor(xaSimdZxor(xaSimdZxor(xaSimdZxor(a1, 8, 16, 27), 9, 17, 27), 10, 18, 27), 11, 21, 27)
-	a3 := xaSimdZxor(
+	return xaSimdZxor(
 		xaSimdZxor(xaSimdZxor(xaSimdZxor(a2, 12, 16, 27), 13, 17, 27), 14, 18, 27),
 		15,
 		22,
 		27,
 	)
-	a4 := xaSimdCc16Dround(xaAsm(xaSimdStq(xaAsm(a3, movRi(0, 10)), 4, 1088, 0), label(alCat(p, "_r"))))
-	a5 := xaSimdStq(xaAsm(xaSimdLdq(a4, 0, 4, 1088), subRi(0, 1)), 4, 1088, 0)
-	a6 := xaAsm(a5, jcc("ne", alCat(p, "_r")))
-	a8 := xaSimdCc16Out(xaSimdCc16Out(xaSimdCc16Out(xaSimdCc16Out(a6, 0, ks), 1, ks), 2, ks), 3, ks)
+}
+
+// Output the 16 blocks (per `ks`) and step the row-3 counters zmm19..22 by 16.
+// local
+func xaSimdCc16Fin(acc any, ks any) any {
+	a8 := xaSimdCc16Out(xaSimdCc16Out(xaSimdCc16Out(xaSimdCc16Out(acc, 0, ks), 1, ks), 2, ks), 3, ks)
 	return xaSimdZaddd(
 		xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(a8, 19, 19, 23), 20, 20, 23), 21, 21, 23),
 		22,
 		22,
 		23,
+	)
+}
+
+// Horizontal 16-block batch (label prefix `p`) stitched 1:1 with the GPR block-0 double rounds (block 0 at
+// [rsp + 1104..1135]), then the output per `ks` (XOR [rsi] -> [rdi] from the reloaded ctx pointers when nil).
+// local
+func xaSimdCc16BatchG1(acc any, p any, ks any) any {
+	a0 := xaAsm(xaSimdG1Init(xaSimdCc16Ld(acc), 1056, 1104), label(alCat(p, "_r")))
+	a1 := xaSimdMerge2(a0, reverse(xaSimdG1Dround(nil, 1104)), reverse(xaSimdCc16Dround(nil)))
+	a2 := xaSimdG1Fin(
+		xaAsm(xaSimdGm(a1, []any{131}, 5, 4, 1152, []any{1}), jcc("ne", alCat(p, "_r"))),
+		1056,
+		1104,
+	)
+	return xaSimdCc16Fin(
+		func() any { if alTruthy(ks) { return a2 }; return xaAsm(a2, movRm(6, 7, 32), movRm(7, 7, 48)) }(),
+		ks,
+	)
+}
+
+// Poly1305 key from block 0 at [rsp + 1104], then the AAD pass (label prefix `p`) with rsi/rdi saved around it and
+// rcx back at the ciphertext base (H_aad left in r14/rbx/rbp).
+// local
+func xaSimdCc16OtkAad(acc any, p any) any {
+	a1 := xaAsm(
+		xaSimdStq(xaSimdStq(xaSimdCc16Otk(acc, 4, 1104), 4, 1104, 6), 4, 1112, 7),
+		movRm(0, 4, 1056),
+		movRm(1, 0, 16),
+		movRm(6, 0, 24),
+	)
+	return xaAsm(xaSimdPolyBuf(a1, p), movRm(6, 4, 1104), movRm(7, 4, 1112), movRm(1, 4, 1096))
+}
+
+// One ChaCha20 step `x += y; z ^= x; z <<<= n` for each quarter round (a b c d GPRs) in `qs`, with x, y, z the words at
+// positions i, j, k (64-bit add/xor; the 32-bit rotate zero-extends, so only the low 32 bits of a word matter).
+// local
+func xaSimdG1Step(acc any, qs any, i any, j any, k any, n any) any {
+	if (qs == nil) {
+		return acc
+	} else {
+		x := nth(i, alHead(qs))
+		y := nth(j, alHead(qs))
+		z := nth(k, alHead(qs))
+		return xaSimdG1Step(xaAsm(acc, addRr(x, y), xorRr(z, x), rorRi32(z, (32 - n))), alTail(qs), i, j, k, n)
+	}
+}
+
+// The 4 steps of the quarter rounds `qs`, interleaved step by step.
+// local
+func xaSimdG1Qr(acc any, qs any) any {
+	return xaSimdG1Step(
+		xaSimdG1Step(xaSimdG1Step(xaSimdG1Step(acc, qs, 0, 1, 3, 16), qs, 2, 3, 1, 12), qs, 0, 1, 3, 8),
+		qs,
+		2,
+		3,
+		1,
+		7,
+	)
+}
+
+// GPR ChaCha20 block 0 of (key = [[ctx]] 32 B, nonce = [[ctx + 8]] 12 B), ctx at [rsp + cslot]: x0..x9 and x12..x15
+// are pinned to the 14 GPRs below and x10/x11 share r11, swapping through [rsp + off + 32/40], so 4 independent
+// quarter-round chains run with 1-cycle rotates (a 1-block SIMD layout is latency-bound behind its row shuffles).
+// Prologue: saves r12, r13, r15 at [rsp + off + 56..79], round counter 10 at [rsp + off + 48], loads the state.
+// local
+func xaSimdG1Init(acc any, cslot any, off any) any {
+	return xaAsm(
+		acc,
+		movMr(4, (off + 56), 12),
+		movMr(4, (off + 64), 13),
+		movMr(4, (off + 72), 15),
+		movRi(0, 10),
+		movMr(4, (off + 48), 0),
+		movRm(12, 4, cslot),
+		movRm(13, 12, 8),
+		movRm(12, 12, 0),
+		movRm32(5, 12, 0),
+		movRm32(6, 12, 4),
+		movRm32(7, 12, 8),
+		movRm32(8, 12, 12),
+		movRm32(9, 12, 16),
+		movRm32(10, 12, 20),
+		movRm32(11, 12, 24),
+		movRm32(0, 12, 28),
+		movMr(4, (off + 40), 0),
+		movRm32(15, 13, 8),
+		movRm32(14, 13, 4),
+		movRm32(13, 13, 0),
+		xorRr32(12, 12),
+		movRi(0, 1634760805),
+		movRi(1, 857760878),
+		movRi(2, 2036477234),
+		movRi(3, 1797285236),
+	)
+}
+
+// One GPR double round (column quarter rounds, x10 -> x11 swap, diagonal quarter rounds, x11 -> x10 swap).
+// local
+func xaSimdG1Dround(acc any, off any) any {
+	a1 := xaAsm(
+		xaSimdG1Qr(acc, []any{[]any{0, 5, 9, 12}, []any{1, 6, 10, 13}, []any{2, 7, 11, 14}}),
+		movMr(4, (off + 32), 11),
+		movRm(11, 4, (off + 40)),
+	)
+	a2 := xaSimdG1Qr(
+		xaSimdG1Qr(a1, []any{[]any{3, 8, 11, 15}}),
+		[]any{[]any{1, 7, 11, 12}, []any{2, 8, 9, 13}, []any{3, 5, 10, 14}},
+	)
+	return xaSimdG1Qr(
+		xaAsm(a2, movMr(4, (off + 40), 11), movRm(11, 4, (off + 32))),
+		[]any{[]any{0, 6, 11, 15}},
+	)
+}
+
+// Epilogue: feed-forward words 0..7 and store them (the Poly1305 one-time key r || s) at [rsp + off .. off + 31],
+// scrub the other GPRs, restore r12, r13, r15 and reload rdi = ctx.
+// local
+func xaSimdG1Fin(acc any, cslot any, off any) any {
+	return xaAsm(
+		acc,
+		addRi(0, 1634760805),
+		addRi(1, 857760878),
+		addRi(2, 2036477234),
+		addRi(3, 1797285236),
+		movRm(9, 4, cslot),
+		movRm(9, 9, 0),
+		movRm32(10, 9, 0),
+		addRr(5, 10),
+		movRm32(10, 9, 4),
+		addRr(6, 10),
+		movRm32(10, 9, 8),
+		addRr(7, 10),
+		movRm32(10, 9, 12),
+		addRr(8, 10),
+		movMr32(4, off, 0),
+		movMr32(4, (off + 4), 1),
+		movMr32(4, (off + 8), 2),
+		movMr32(4, (off + 12), 3),
+		movMr32(4, (off + 16), 5),
+		movMr32(4, (off + 20), 6),
+		movMr32(4, (off + 24), 7),
+		movMr32(4, (off + 28), 8),
+		xorRr(0, 0),
+		xorRr(1, 1),
+		xorRr(2, 2),
+		xorRr(3, 3),
+		xorRr(5, 5),
+		xorRr(6, 6),
+		xorRr(8, 8),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
+		xorRr(14, 14),
+		movRm(12, 4, (off + 56)),
+		movRm(13, 4, (off + 64)),
+		movRm(15, 4, (off + 72)),
+		movRm(7, 4, cslot),
+	)
+}
+
+// Alternate the instruction lists `r` and `v` one by one onto `acc` (stitching independent GPR and ZMM chains).
+// local
+func xaSimdMerge2(acc any, r any, v any) any {
+	if ((r == nil) && (v == nil)) {
+		return acc
+	} else if (r == nil) {
+		return xaSimdMerge2(alCons(alHead(v), acc), r, alTail(v))
+	} else if (v == nil) {
+		return xaSimdMerge2(alCons(alHead(r), acc), alTail(r), v)
+	} else {
+		return xaSimdMerge2(alCons(alHead(v), alCons(alHead(r), acc)), alTail(r), alTail(v))
+	}
+}
+
+// AVX2 leaf, 449..511 bytes or any open above 448 bytes (.Lcc_mb): the keystream batch (blocks 1..8 at
+// [rsp + 384..895]) stitched with the GPR block 0, whose key is taken before the keystream store overwrites
+// [rsp + 384], then the AAD and the payload (.Lcc_tgo).
+// local
+func xaSimdCc8Mid(acc any) any {
+	a0 := xaAsm(xaSimdG1Init(xaAeadCc8Ld(xaAsm(acc, label(".Lcc_mb"))), 912, 384), label(".Lcc_mb_r"))
+	a1 := xaSimdMerge2(a0, reverse(xaSimdG1Dround(nil, 384)), reverse(xaAeadCc8Dround(nil, nil, nil)))
+	a2 := xaSimdG1Fin(
+		xaAsm(xaSimdGm(a1, []any{131}, 5, 4, 432, []any{1}), jcc("ne", ".Lcc_mb_r")),
+		912,
+		384,
+	)
+	return xaAsm(xaAeadCc8Aad(xaAeadCc8Fin(xaAeadCc8PolyKey(a2, 384), true), ".Lcc_maad"), jmp(".Lcc_tgo"))
+}
+
+// XOR 16 x 32 bytes at [rsi] with the keystream at [rsp + 384..895] into [rdi] through ymm0 (in == out safe).
+// local
+func xaSimdKsYxor(acc any, i any) any {
+	if (i > 15) {
+		return acc
+	} else {
+		o := (32 * i)
+		return xaSimdKsYxor(
+			xaAeadYst(xaAeadYpxorM(xaAeadYld(acc, 0, 6, o), 0, 0, 4, (384 + o)), 7, o, 0),
+			(i + 1),
+		)
+	}
+}
+
+// VEX ymm ops for the 4-way Poly1305 below (VEX only: the AVX2 leaf also runs on hosts without AVX-512).
+// local
+func xaSimdVyMulqm(acc any, dst any, a any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 1, 1, 0, a, 244, dst, base, disp, -1)
+}
+
+// local
+func xaSimdVyAnd(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, a, 219, dst, b, -1)
+}
+
+// local
+func xaSimdVyOr(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, a, 235, dst, b, -1)
+}
+
+// local
+func xaSimdVyOrm(acc any, dst any, a any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 1, 1, 0, a, 235, dst, base, disp, -1)
+}
+
+// local
+func xaSimdVySllq(acc any, dst any, src any, imm any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, dst, 115, 6, src, imm)
+}
+
+// local
+func xaSimdVyUnpck(acc any, dst any, a any, b any, hi any) any {
+	return xaSimdVx(
+		acc,
+		1,
+		1,
+		1,
+		0,
+		a,
+		func() any { if alTruthy(hi) { return 109 }; return 108 }(),
+		dst,
+		b,
+		-1,
+	)
+}
+
+// local
+func xaSimdVyBlendm(acc any, dst any, a any, base any, disp any, imm any) any {
+	return xaSimdVxm(acc, 1, 1, 3, 0, a, 2, dst, base, disp, imm)
+}
+
+// local
+func xaSimdVyBcastq(acc any, y any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 1, 2, 0, 0, 89, y, base, disp, -1)
+}
+
+// local
+func xaSimdVxAddq(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 0, 1, 1, 0, a, 212, dst, b, -1)
+}
+
+// local
+func xaSimdVxMovqXr(acc any, x any, gpr any) any {
+	return xaSimdVx(acc, 0, 1, 1, 1, 0, 110, x, gpr, -1)
+}
+
+// local
+func xaSimdVxMovqRx(acc any, gpr any, x any) any {
+	return xaSimdVx(acc, 0, 1, 1, 1, 0, 126, x, gpr, -1)
+}
+
+// d[k] = sum over i of H[i] * (R[k - i] or 5 R[k - i + 5]) from [rsp + roff] / [rsp + soff].
+// local
+func xaSimdP4Dot(acc any, k any, roff any, soff any, i any) any {
+	if (i > 4) {
+		return acc
+	} else {
+		j := (k - i)
+		m := func() any { if (j < 0) { return (soff + (32 * (j + 4))) }; return (roff + (32 * j)) }()
+		return xaSimdP4Dot(
+			func() any { if (i == 0) { return xaSimdVyMulqm(acc, (5 + k), 0, 4, m) }; return xaSimdVyAddq(xaSimdVyMulqm(acc, 10, i, 4, m), (5 + k), (5 + k), 10) }(),
+			k,
+			roff,
+			soff,
+			(i + 1),
+		)
+	}
+}
+
+// Two independent carries: limb[o1] = d[s1] & mask, d[n1] += d[s1] >> 26, and the same for (s2, o2, n2); one when
+// s1 = s2.
+// local
+func xaSimdP4Carry2(acc any, s1 any, o1 any, n1 any, s2 any, o2 any, n2 any) any {
+	if (s1 == s2) {
+		return xaSimdVyAddq(xaSimdVyAnd(xaSimdVySrlq(acc, 10, s1, 26), o1, s1, 15), n1, n1, 10)
+	} else {
+		a0 := xaSimdVyAnd(
+			xaSimdVyAnd(xaSimdVySrlq(xaSimdVySrlq(acc, 10, s1, 26), 11, s2, 26), o1, s1, 15),
+			o2,
+			s2,
+			15,
+		)
+		return xaSimdVyAddq(xaSimdVyAddq(a0, n1, n1, 10), n2, n2, 11)
+	}
+}
+
+// H = H * (R at [rsp + roff], 5 R[1..4] at [rsp + soff]) mod 2^130 - 5, lazily carried into 26-bit limbs through two
+// interleaved chains (d0 -> d1 -> d2 -> h3 and d3 -> d4 -> 5 h0 -> h1), then h3 -> h4.
+// local
+func xaSimdP4Mul(acc any, roff any, soff any) any {
+	a0 := xaSimdP4Dot(
+		xaSimdP4Dot(
+			xaSimdP4Dot(xaSimdP4Dot(xaSimdP4Dot(acc, 0, roff, soff, 0), 1, roff, soff, 0), 2, roff, soff, 0),
+			3,
+			roff,
+			soff,
+			0,
+		),
+		4,
+		roff,
+		soff,
+		0,
+	)
+	a1 := xaSimdP4Carry2(a0, 5, 0, 6, 8, 3, 9)
+	a2 := xaSimdVyAnd(
+		xaSimdVyAnd(xaSimdVySrlq(xaSimdVySrlq(a1, 10, 6, 26), 11, 9, 26), 1, 6, 15),
+		4,
+		9,
+		15,
+	)
+	a3 := xaSimdVyAddq(
+		xaSimdVyAddq(xaSimdVySllq(xaSimdVyAddq(a2, 7, 7, 10), 12, 11, 2), 0, 0, 11),
+		0,
+		0,
+		12,
+	)
+	return xaSimdP4Carry2(xaSimdP4Carry2(a3, 7, 2, 3, 0, 0, 1), 3, 3, 4, 3, 3, 4)
+}
+
+// H += the 4 blocks at [rcx] (each with its 2^128 pad bit), rcx += 64.
+// local
+func xaSimdP4Add(acc any) any {
+	a0 := xaSimdVyUnpck(xaSimdVyLd(xaSimdVyLd(acc, 10, 1, 0), 11, 1, 32), 12, 10, 11, nil)
+	a1 := xaSimdVyAddq(xaSimdVyAnd(xaSimdVyUnpck(a0, 13, 10, 11, true), 10, 12, 15), 0, 0, 10)
+	a2 := xaSimdVyAddq(xaSimdVyAnd(xaSimdVySrlq(a1, 10, 12, 26), 10, 10, 15), 1, 1, 10)
+	a3 := xaSimdVyOr(xaSimdVySllq(xaSimdVySrlq(a2, 10, 12, 52), 11, 13, 12), 10, 10, 11)
+	a4 := xaSimdVySrlq(xaSimdVyAddq(xaSimdVyAnd(a3, 10, 10, 15), 2, 2, 10), 10, 13, 14)
+	a5 := xaSimdVySrlq(xaSimdVyAddq(xaSimdVyAnd(a4, 10, 10, 15), 3, 3, 10), 10, 13, 40)
+	return xaAsm(xaSimdVyAddq(xaSimdVyOrm(a5, 10, 10, 4, 1600), 4, 4, 10), addRi(1, 64))
+}
+
+// Store ymm0..4 to [rsp + roff] and, when `s`, 5 * ymm1..4 to [rsp + soff].
+// local
+func xaSimdP4St(acc any, roff any, soff any, s any, i any) any {
+	if (i > 4) {
+		return acc
+	} else {
+		a0 := xaSimdVySt(acc, 4, (roff + (32 * i)), i)
+		return xaSimdP4St(
+			func() any { if ((i == 0) || (!alTruthy(s))) { return a0 }; return xaSimdVySt(xaSimdVyAddq(xaSimdVySllq(a0, 10, i, 2), 10, 10, i), 4, (soff + (32 * i) + -32), 10) }(),
+			roff,
+			soff,
+			s,
+			(i + 1),
+		)
+	}
+}
+
+// Split the 130-bit value r14 (low), rbx (mid), rbp (top) into 26-bit limbs rax, r8, r9, r10, rdx (clobbers rbp).
+// local
+func xaSimdP4Split(acc any) any {
+	return xaAsm(
+		acc,
+		movRi(2, 67108863),
+		movRr(0, 14),
+		andRr(0, 2),
+		movRr(8, 14),
+		shrRi(8, 26),
+		andRr(8, 2),
+		movRr(9, 14),
+		shrRi(9, 52),
+		movRr(10, 3),
+		shlRi(10, 12),
+		orRr(9, 10),
+		andRr(9, 2),
+		movRr(10, 3),
+		shrRi(10, 14),
+		andRr(10, 2),
+		movRr(2, 3),
+		shrRi(2, 40),
+		shlRi(5, 24),
+		orRr(2, 5),
+	)
+}
+
+// Horizontal sum of the 4 lanes of ymm i into GPR g (vextracti128, vpaddq, vpshufd, vpaddq, vmovq through xmm10).
+// local
+func xaSimdP4Hsum(acc any, i any, g any) any {
+	a0 := xaSimdVx(
+		xaSimdVxAddq(xaSimdVx(acc, 1, 1, 3, 0, 0, 57, i, 10, 1), i, i, 10),
+		0,
+		1,
+		1,
+		0,
+		0,
+		112,
+		10,
+		i,
+		78,
+	)
+	return xaSimdVxMovqRx(xaSimdVxAddq(a0, i, i, 10), g, i)
+}
+
+// RC limb i: r^4 (in ymm i) with lanes 1, 2, 3 blended from r^2, r^3 and r.
+// local
+func xaSimdP4Rc(acc any, i any) any {
+	if (i > 4) {
+		return acc
+	} else {
+		o := (32 * i)
+		a0 := xaSimdVyBlendm(xaSimdVyBlendm(acc, i, i, 4, (1920 + o), 12), i, i, 4, (2080 + o), 48)
+		return xaSimdP4Rc(xaSimdVyBlendm(a0, i, i, 4, (1632 + o), 192), (i + 1))
+	}
+}
+
+// Carry the summed limbs r8, r9, r10, rax (limb 3), rdx (limb 4) and pack them into r14 (low), rbx (mid), rbp (top).
+// local
+func xaSimdP4Pack(acc any) any {
+	return xaAsm(
+		acc,
+		movRr(3, 2),
+		movRr(2, 0),
+		movRr(0, 3),
+		movRi(14, 67108863),
+		movRr(3, 8),
+		shrRi(3, 26),
+		andRr(8, 14),
+		addRr(9, 3),
+		movRr(3, 9),
+		shrRi(3, 26),
+		andRr(9, 14),
+		addRr(10, 3),
+		movRr(3, 10),
+		shrRi(3, 26),
+		andRr(10, 14),
+		addRr(2, 3),
+		movRr(3, 2),
+		shrRi(3, 26),
+		andRr(2, 14),
+		addRr(0, 3),
+		movRr(3, 0),
+		shrRi(3, 26),
+		andRr(0, 14),
+		addRr(8, 3),
+		shlRi(3, 2),
+		addRr(8, 3),
+		movRr(3, 8),
+		shrRi(3, 26),
+		andRr(8, 14),
+		addRr(9, 3),
+		movRr(3, 9),
+		shrRi(3, 26),
+		andRr(9, 14),
+		addRr(10, 3),
+		movRr(3, 10),
+		shrRi(3, 26),
+		andRr(10, 14),
+		addRr(2, 3),
+		movRr(3, 2),
+		shrRi(3, 26),
+		andRr(2, 14),
+		addRr(0, 3),
+		movRr(14, 9),
+		shlRi(14, 26),
+		orRr(14, 8),
+		movRr(3, 10),
+		shlRi(3, 52),
+		orRr(14, 3),
+		movRr(3, 10),
+		shrRi(3, 12),
+		shlRi(2, 14),
+		orRr(3, 2),
+		movRr(5, 0),
+		shlRi(5, 40),
+		orRr(3, 5),
+		movRr(5, 0),
+		shrRi(5, 24),
+	)
+}
+
+// Open hash pass of the AVX2 leaf for in_len >= 1024 (.Lcc_vp; shorter inputs go straight to .Lcc_hrest): H_aad from
+// r14/rbx/rbp enters lane 0, every whole 64-byte chunk at rcx goes through the 4 lanes (H = H * r^4 + chunk), RC folds
+// the lanes, the sum is packed back into r14/rbx/rbp, the tables are wiped, and .Lcc_hrest hashes the tail.
+// local
+func xaSimdCc8Vpoly(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label(".Lcc_vp"),
+		movRm(0, 4, 952),
+		cmpRi(0, 1024),
+		jcc("b", ".Lcc_hrest"),
+		movRi(0, 67108863),
+		movMr(4, 1568, 0),
+		movRi(0, 16777216),
+		movMr(4, 1600, 0),
+		movMr(4, 2240, 14),
+		movMr(4, 2248, 3),
+		movMr(4, 2256, 5),
+		movRr(14, 11),
+		movRm(3, 4, 920),
+		xorRr(5, 5),
+	)
+	a1 := xaSimdVyBcastq(xaSimdVyBcastq(xaSimdP4Split(a0), 15, 4, 1568), 14, 4, 1600)
+	a2 := xaAsm(
+		xaSimdVySt(xaSimdVySt(a1, 4, 1568, 15), 4, 1600, 14),
+		movMr(4, 1632, 0),
+		movMr(4, 1664, 8),
+		movMr(4, 1696, 9),
+		movMr(4, 1728, 10),
+		movMr(4, 1760, 2),
+	)
+	a3 := xaSimdVyBcastq(
+		xaSimdVyBcastq(
+			xaSimdVyBcastq(xaSimdVyBcastq(xaSimdVyBcastq(a2, 0, 4, 1632), 1, 4, 1664), 2, 4, 1696),
+			3,
+			4,
+			1728,
+		),
+		4,
+		4,
+		1760,
+	)
+	a4 := xaSimdP4Mul(xaSimdP4St(a3, 1632, 1792, true, 0), 1632, 1792)
+	a5 := xaSimdP4Mul(xaSimdP4St(a4, 1920, 0, nil, 0), 1632, 1792)
+	a6 := xaSimdP4Mul(xaSimdP4St(a5, 2080, 0, nil, 0), 1632, 1792)
+	a9 := xaAsm(
+		xaSimdP4St(xaSimdP4Rc(xaSimdP4St(a6, 992, 1152, true, 0), 0), 1280, 1440, true, 0),
+		movRm(14, 4, 2240),
+		movRm(3, 4, 2248),
+		movRm(5, 4, 2256),
+	)
+	a10 := xaSimdVxMovqXr(
+		xaSimdVxMovqXr(
+			xaSimdVxMovqXr(xaSimdVxMovqXr(xaSimdVxMovqXr(xaSimdP4Split(a9), 0, 0), 1, 8), 2, 9),
+			3,
+			10,
+		),
+		4,
+		2,
+	)
+	a11 := xaAsm(xaSimdP4Add(a10), jmp(".Lcc_vpc"), label(".Lcc_vpl"))
+	a12 := xaAsm(
+		xaSimdAddqM(
+			xaAsm(
+				xaSimdP4Add(xaSimdP4Mul(a11, 992, 1152)),
+				label(".Lcc_vpc"),
+				movRm(0, 4, 952),
+				andRi(0, -64),
+			),
+			0,
+			4,
+			968,
+		),
+		cmpRr(1, 0),
+		jcc("b", ".Lcc_vpl"),
+	)
+	a13 := xaSimdP4Hsum(xaSimdP4Hsum(xaSimdP4Hsum(xaSimdP4Mul(a12, 1280, 1440), 0, 8), 1, 9), 2, 10)
+	a14 := xaSimdP4Pack(xaSimdP4Hsum(xaSimdP4Hsum(a13, 3, 0), 4, 2))
+	return xaAsm(xaSimdVyWipe(xaSimdVyXor(a14, 0, 0, 0), 992, 40), jmp(".Lcc_hrest"))
+}
+
+// AVX2 payload after the key and AAD (.Lcc_tgo): seal XORs the keystream at [rsp + 384] (.Lcc_txor); open only
+// hashes the input ciphertext (.Lcc_vp, then .Lcc_hrest) and, after its tag verified (.Lcc_dec), XORs the first 512
+// bytes (or a whole input below 512 bytes) with that kept keystream and the rest with batches from counter 9. Returns
+// 1 through .Lcc_exit.
+// local
+func xaSimdCc8Dec(acc any) any {
+	a0 := xaAsm(
+		xaSimdCc8Vpoly(
+			xaAsm(
+				acc,
+				label(".Lcc_tgo"),
+				movRm(0, 4, 912),
+				movRm(0, 0, 64),
+				testRr(0, 0),
+				jcc("ne", ".Lcc_vp"),
+				jmp(".Lcc_txor"),
+			),
+		),
+		label(".Lcc_dec"),
+	)
+	a1 := xaAsm(xaAeadLdq(xaAeadCc8Io(a0), 0, 4, 952), cmpRi(0, 512), jcc("b", ".Lcc_dt"))
+	a2 := xaAsm(
+		xaAeadLdq(xaAsm(xaAeadCc8Advance(xaSimdKsYxor(a1, 0)), label(".Lcc_dl")), 0, 4, 952),
+		cmpRi(0, 512),
+		jcc("b", ".Lcc_dlt"),
+	)
+	a3 := xaAsm(
+		xaAeadCc8Advance(xaAeadCc8Batch(a2, ".Lcc_db", nil, nil, nil)),
+		jmp(".Lcc_dl"),
+		label(".Lcc_dlt"),
+		cmpRi(0, 0),
+		jcc("e", ".Lcc_dok"),
+	)
+	return xaAsm(
+		xaSimdKsTail(xaAeadCc8Batch(a3, ".Lcc_dk", nil, true, nil), ".Lcc_dt", 952, 384, ".Lcc_dok"),
+		movRi(8, 1),
+		jmp(".Lcc_exit"),
+	)
+}
+
+// AVX2 leaf, seal of in_len >= 512 (an open goes to .Lcc_mb): batch 0 (8 blocks) stitched 1:1 with the GPR block-0
+// double rounds, XOR and advance, then the Poly1305 key from [rsp + 384], the AAD (rsi/rdi saved at [rsp + 384/392]),
+// and the hashing batch loop.
+// local
+func xaSimdCc8Vg(acc any) any {
+	a0 := xaAsm(
+		xaSimdG1Init(
+			xaAeadCc8Ld(xaAeadCc8Io(xaAsm(acc, label(".Lcc_vg"), movRm(0, 7, 64), testRr(0, 0), jcc("ne", ".Lcc_mb")))),
+			912,
+			384,
+		),
+		label(".Lcc_vg_r"),
+	)
+	a1 := xaSimdMerge2(a0, reverse(xaSimdG1Dround(nil, 384)), reverse(xaAeadCc8Dround(nil, nil, nil)))
+	a2 := xaSimdG1Fin(
+		xaAsm(xaSimdGm(a1, []any{131}, 5, 4, 432, []any{1}), jcc("ne", ".Lcc_vg_r")),
+		912,
+		384,
+	)
+	a3 := xaAeadCc8Advance(xaAeadCc8Fin(xaAsm(a2, movRm(6, 7, 32), movRm(7, 7, 48)), nil))
+	a4 := xaAsm(
+		xaAeadStq(xaAeadStq(xaAeadCc8PolyKey(a3, 384), 4, 384, 6), 4, 392, 7),
+		movRm(0, 4, 912),
+		movRm(1, 0, 16),
+		movRm(6, 0, 24),
+	)
+	return xaAsm(
+		xaAeadPolyBuf(a4, ".Lcc_vaad"),
+		movRm(6, 4, 384),
+		movRm(7, 4, 392),
+		movRm(1, 4, 968),
+		movRm(0, 4, 912),
+		movRm(0, 0, 80),
+		testRi(0, 16),
+		jcc("e", ".Lcc_loop"),
+		jmp(".Lcz_loop"),
 	)
 }
 
@@ -2039,7 +2695,7 @@ func xaSimdCc16Hsetup(acc any) any {
 	)
 }
 
-// Prologue + Poly1305 OTK load for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
+// Prologue + in-leaf block-0 Poly1305 OTK for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
 // local
 func xaSimdCc16Setup(acc any) any {
 	a0 := xaSimdStq(
@@ -2048,12 +2704,85 @@ func xaSimdCc16Setup(acc any) any {
 		1056,
 		7,
 	)
-	a1 := xaSimdLdq(xaSimdLdq(a0, 0, 7, 72), 11, 0, 0)
-	a2 := xaSimdLdq(xaAsm(a1, movRi(8, 1152921487695413247), andRr(11, 8)), 9, 0, 8)
+	return xaSimdCc16Mid(
+		xaAsm(
+			xaSimdLdq(a0, 8, 7, 40),
+			cmpRi(8, 960),
+			jcc("be", ".Lcz16_small"),
+			movRm(2, 7, 64),
+			testRr(2, 2),
+			jcc("e", ".Lcz16_se"),
+			cmpRi(8, 1024),
+			jcc("ae", ".Lcz16_open"),
+			label(".Lcz16_se"),
+			movRm(2, 7, 80),
+			testRi(2, 128),
+			jcc("e", ".Lcz16_g1"),
+			cmpRi(8, 1024),
+			jcc("ae", ".Lifma_go"),
+			label(".Lcz16_g1"),
+			cmpRi(8, 1024),
+			jcc("ae", ".Lcz16_vg"),
+		),
+	)
+}
+
+// 961..1023 bytes: the keystream batch (blocks 1..16 at [rsp + 0..1023]) stitched with the GPR block 0, the key and AAD,
+// then the shared tail.
+// local
+func xaSimdCc16Mid(acc any) any {
+	a0 := xaSimdCc16Otk(xaSimdCc16BatchG1(xaSimdCc16Hsetup(acc), ".Lcz16_mb", true), 4, 1104)
+	return xaAsm(xaSimdCc16Aadio(a0, ".Lcz16_maad"), jmp(".Lcz16_t8_go"))
+}
+
+// Load the Poly1305 one-time key r || s from [base + disp]: clamped r0 in r11, r1 and s1 at [rsp + 1064/1072], pad s
+// at [rsp + 1040..1055], and h = 0.
+// local
+func xaSimdCc16Otk(acc any, base any, disp any) any {
+	a1 := xaSimdLdq(acc, 11, base, disp)
+	a2 := xaSimdLdq(xaAsm(a1, movRi(8, 1152921487695413247), andRr(11, 8)), 9, base, (disp + 8))
 	a3 := xaSimdStq(xaAsm(a2, movRi(8, 1152921487695413244), andRr(9, 8)), 4, 1064, 9)
 	a4 := xaSimdStq(xaAsm(a3, movRr(10, 9), shrRi(10, 2), addRr(10, 9)), 4, 1072, 10)
-	a5 := xaSimdStq(xaSimdLdq(xaSimdStq(xaSimdLdq(a4, 8, 0, 16), 4, 1040, 8), 8, 0, 24), 4, 1048, 8)
+	a5 := xaSimdStq(
+		xaSimdLdq(xaSimdStq(xaSimdLdq(a4, 8, base, (disp + 16)), 4, 1040, 8), 8, base, (disp + 24)),
+		4,
+		1048,
+		8,
+	)
 	return xaAsm(a5, xorRr(14, 14), xorRr(3, 3), xorRr(5, 5))
+}
+
+// AAD pass (label prefix `p`) and payload state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for
+// seal), remaining length at [rsp + 1080], ciphertext base at [rsp + 1096]; leaves rax = ctx.
+// local
+func xaSimdCc16Aadio(acc any, p any) any {
+	return xaSimdCc16Io(xaSimdPolyBuf(xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 0, 4, 1056), 1, 0, 16), 6, 0, 24), p))
+}
+
+// Payload state only (rsi, rdi, rcx, [rsp + 1080], [rsp + 1096] as above); leaves rax = ctx.
+// local
+func xaSimdCc16Io(acc any) any {
+	a2 := xaSimdLdq(xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 0, 4, 1056), 6, 0, 32), 7, 0, 48), 8, 0, 40)
+	return xaSimdStq(
+		xaAsm(
+			xaSimdLdq(xaAsm(xaSimdStq(a2, 4, 1080, 8), movRr(1, 7)), 8, 0, 64),
+			testRr(8, 8),
+			cmovcc("ne", 1, 6),
+		),
+		4,
+		1096,
+		1,
+	)
+}
+
+// in_len <= 960: one keystream batch with lane 15 counter 16 -> 0, so blocks 1..15 land at [rsp + 0..959] and
+// block 0 (the OTK) at [rsp + 960..1023]; then the AAD pass and the shared tail (zero scalar block-0 call).
+// local
+func xaSimdCc16Small(acc any) any {
+	a0 := xaSimdZst(xaSimdCc16Hsetup(xaAsm(acc, label(".Lcz16_small"))), 4, 1104, 27)
+	a1 := xaSimdZxor(xaSimdZld(xaAsm(a0, movRi(0, 16), movMr32(4, 1152, 0)), 24, 4, 1104), 22, 22, 24)
+	a2 := xaSimdCc16Aadio(xaSimdCc16Otk(xaSimdCc16Batch(a1, ".Lcz16_bs", true), 4, 960), ".Lcz16_saad")
+	return xaAsm(xaSimdLdq(a2, 0, 4, 1080), cmpRi(0, 0), jcc("e", ".Lcz16_hr"), jmp(".Lcz16_t8_go"))
 }
 
 // local
@@ -2066,14 +2795,18 @@ func xaSimdCc16Adv(acc any) any {
 	)
 }
 
-// Stitched IFMA bulk path (invoked when flags&128 and in_len >= 1024).
+// Stitched IFMA bulk seal path (invoked when flags&128 and in_len >= 1024; the open hashing loop is shared).
 // local
 func xaSimdCc16IfmaPath(acc any) any {
-	a0 := xaSimdVccInit(xaSimdIfmaPolyInit(xaAsm(acc, label(".Lifma_go"))))
-	a1 := xaAsm(xaSimdLdq(xaSimdLdq(a0, 0, 4, 1056), 8, 0, 64), testRr(8, 8), jcc("ne", ".Lifma_lp"))
-	a2 := xaSimdCc16Adv(xaSimdVccBatch(a1, ".Lifma_b0", nil))
+	a0 := xaSimdCc16IfmaB0(xaSimdVccInit(xaSimdCc16Io(xaAsm(acc, label(".Lifma_go")))), ".Lifma_k", nil)
+	a2 := xaSimdIfmaPolyInit(xaSimdCc16OtkAad(a0, ".Lifma_aad"))
 	a3 := xaAsm(
-		xaSimdLdq(xaAsm(a2, label(".Lifma_lp")), 0, 4, 1080),
+		xaSimdLdq(
+			xaAsm(xaSimdZaddd(xaSimdZld(a2, 30, 4, 3840), 30, 30, 31), label(".Lifma_lp")),
+			0,
+			4,
+			1080,
+		),
 		cmpRi(0, 1024),
 		jcc("b", ".Lifma_lpend"),
 	)
@@ -2082,43 +2815,205 @@ func xaSimdCc16IfmaPath(acc any) any {
 		jmp(".Lifma_lp"),
 		label(".Lifma_lpend"),
 	)
-	a5 := xaAsm(xaSimdLdq(xaSimdLdq(a4, 0, 4, 1056), 8, 0, 64), testRr(8, 8), jcc("ne", ".Lifma_fin"))
-	a6 := xaSimdIfmaFinish(xaAsm(xaSimdIfmaPoly1024Lp(a5, 0), label(".Lifma_fin")))
+	a5 := xaSimdIfmaPoly1024Lp(xaAsm(a4, label(".Lifma_ohash")), 0)
+	a6 := xaSimdIfmaFinish(xaSimdCc16More(a5, ".Lifma_ohash"))
 	a7 := xaAsm(xaSimdLdq(a6, 0, 4, 1080), cmpRi(0, 0), jcc("e", ".Lcz16_hr"))
 	return xaAsm(xaSimdVccBatch(a7, ".Lifma_bt", true), jmp(".Lcz16_t8_go"))
 }
 
+// IFMA batch 0 (in_len >= 1024, label prefix `p`): vertical 16-block ChaCha20 rounds stitched 1:1 with the GPR block-0
+// double rounds (independent integer and vector pipes), so the Poly1305 key costs no extra latency. Seal (`ks` nil)
+// XORs [rsi] -> [rdi] and advances (its ciphertext hashing lags one batch); open (`ks` t) keeps the keystream at
+// [rsp + 0..1023]. Block 0 lands at [rsp + 1104..1135].
+// local
+func xaSimdCc16IfmaB0(acc any, p any, ks any) any {
+	a0 := xaAsm(xaSimdG1Init(xaSimdVccLoadLp(acc, 0), 1056, 1104), label(alCat(p, "_r")))
+	a1 := xaSimdMerge2(a0, reverse(xaSimdG1Dround(nil, 1104)), reverse(xaSimdVccDround(nil)))
+	a2 := xaSimdG1Fin(
+		xaAsm(xaSimdGm(a1, []any{131}, 5, 4, 1152, []any{1}), jcc("ne", alCat(p, "_r"))),
+		1056,
+		1104,
+	)
+	if alTruthy(ks) {
+		return xaSimdVccOut(a2, true)
+	} else {
+		return xaSimdCc16Adv(xaSimdVccOut(xaAsm(a2, movRm(6, 7, 32), movRm(7, 7, 48)), nil))
+	}
+}
+
+// rsi = in, rdi = out (rax = ctx).
+// local
+func xaSimdCc16Inout(acc any) any {
+	return xaSimdLdq(xaSimdLdq(xaSimdLdq(acc, 0, 4, 1056), 6, 0, 32), 7, 0, 48)
+}
+
+// Jump to `lbl` while rcx is below the ciphertext base + (in_len & -1024), the end of the whole 1024-byte batches.
+// local
+func xaSimdCc16More(acc any, lbl any) any {
+	return xaAsm(
+		xaSimdAddqM(xaAsm(xaSimdLdq(xaSimdLdq(acc, 0, 4, 1056), 0, 0, 40), andRi(0, -1024)), 0, 4, 1096),
+		cmpRr(1, 0),
+		jcc("b", lbl),
+	)
+}
+
+// Open, in_len >= 1024: block 0 stitched into a keystream batch kept at [rsp + 0..1023] (blocks 1..16), the key and the
+// AAD, then every whole ciphertext batch is hashed from the input (IFMA at .Lifma_ohash, else 8-way vpmuludq) and the
+// tail at .Lcz16_hr. [rsp + 1080] = 0 routes both finishes to .Lcz16_hr; nothing is written before .Lcz16_dec (rsi and
+// rdi are still reloaded with in and out, so even the statically reachable seal-tail XOR only names the output).
+// local
+func xaSimdCc16Open(acc any) any {
+	a0 := xaAsm(
+		xaSimdCc16Io(xaAsm(acc, label(".Lcz16_open"))),
+		movRm(2, 0, 80),
+		testRi(2, 128),
+		jcc("e", ".Lcz16_ovp"),
+	)
+	a1 := xaSimdCc16OtkAad(xaSimdCc16IfmaB0(xaSimdVccInit(a0), ".Lifma_ok", true), ".Lifma_oaad")
+	a2 := xaAsm(
+		xaSimdStq(xaAsm(xaSimdCc16Inout(xaSimdIfmaPolyInit(a1)), xorRr(0, 0)), 4, 1080, 0),
+		jmp(".Lifma_ohash"),
+		label(".Lcz16_ovp"),
+	)
+	a3 := xaSimdCc16OtkAad(xaSimdCc16BatchG1(xaSimdCc16Hsetup(a2), ".Lcz16_og", true), ".Lcz16_oaad")
+	a4 := xaSimdP5Steps(
+		xaSimdP5Addchunk(xaSimdP5LoadState(xaSimdP5Init(xaSimdCc16Inout(a3)), 2112, 2432)),
+		7,
+	)
+	a5 := xaAsm(
+		xaSimdStq(xaAsm(xaSimdP5StoreH(a4), xorRr(0, 0)), 4, 1080, 0),
+		jmp(".Lcz16_ohc"),
+		label(".Lcz16_ohb"),
+	)
+	a6 := xaAsm(xaSimdP5StoreH(xaSimdP5Steps(xaSimdP5LoadState(a5, 2112, 2432), 8)), label(".Lcz16_ohc"))
+	return xaAsm(xaSimdCc16More(a6, ".Lcz16_ohb"), jmp(".Lcz16_pfin"))
+}
+
+// XOR n x 64 bytes at [rsi] with the keystream at [rsp + 0..] into [rdi] through zmm24 (each load precedes its store,
+// so in == out is safe).
+// local
+func xaSimdKsXor(acc any, i any, n any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		o := (64 * i)
+		return xaSimdKsXor(
+			xaSimdZst(xaSimdZxorm(xaSimdZld(acc, 24, 6, o), 24, 24, 4, o), 7, o, 24),
+			(i + 1),
+			n,
+		)
+	}
+}
+
+// Entry label `p`: XOR the [rsp + rem] remaining bytes at [rsi] with the keystream at [rsp + ks] into [rdi], 8 then 1
+// bytes at a time, then fall through to label `done` (clobbers rax, rdx, r9, r10; in == out safe).
+// local
+func xaSimdKsTail(acc any, p any, rem any, ks any, done any) any {
+	a0 := xaAsm(
+		xaSimdLdq(xaAsm(acc, label(p)), 0, 4, rem),
+		movRr(9, 4),
+		addRi(9, ks),
+		label(alCat(p, "8")),
+		cmpRi(0, 8),
+		jcc("b", alCat(p, "1")),
+		movRm(10, 6, 0),
+	)
+	return xaAsm(
+		xaSimdXorqM(a0, 10, 9, 0),
+		movMr(7, 0, 10),
+		addRi(6, 8),
+		addRi(7, 8),
+		addRi(9, 8),
+		subRi(0, 8),
+		jmp(alCat(p, "8")),
+		label(alCat(p, "1")),
+		cmpRi(0, 0),
+		jcc("e", done),
+		label(alCat(p, "1l")),
+		movzxRm8(10, 6, 0),
+		movzxRm8(2, 9, 0),
+		xorRr(10, 2),
+		movMr8(7, 0, 10),
+		addRi(6, 1),
+		addRi(7, 1),
+		addRi(9, 1),
+		subRi(0, 1),
+		jcc("ne", alCat(p, "1l")),
+		label(done),
+	)
+}
+
+// Open after its tag verified: XOR the input into the output. The first 1024 bytes (or a whole input below 1024 bytes)
+// use the keystream kept at [rsp + 0..1023]; later batches continue at counter 17 (vertical when IFMA set up the open,
+// else horizontal) and the tail goes through [rsp + 0..1023] again. Returns 1 through .Lcz16_ex.
+// local
+func xaSimdCc16Dec(acc any) any {
+	a0 := xaAsm(
+		xaSimdLdq(xaSimdCc16Io(xaAsm(acc, label(".Lcz16_dec"))), 8, 4, 1080),
+		cmpRi(8, 1024),
+		jcc("b", ".Lcz16_dt"),
+	)
+	a1 := xaAsm(
+		xaSimdCc16Adv(xaSimdKsXor(a0, 0, 16)),
+		movRm(0, 4, 1056),
+		movRm(0, 0, 80),
+		testRi(0, 128),
+		jcc("ne", ".Lcz16_dv"),
+	)
+	a2 := xaSimdZaddd(
+		xaSimdZaddd(xaSimdZaddd(xaSimdZaddd(xaSimdCc16Hsetup(a1), 19, 19, 23), 20, 20, 23), 21, 21, 23),
+		22,
+		22,
+		23,
+	)
+	a3 := xaAsm(
+		xaSimdLdq(xaAsm(a2, label(".Lcz16_dhl")), 0, 4, 1080),
+		cmpRi(0, 1024),
+		jcc("b", ".Lcz16_dht"),
+	)
+	a4 := xaAsm(
+		xaSimdCc16Adv(xaSimdCc16Batch(a3, ".Lcz16_dhb", nil)),
+		jmp(".Lcz16_dhl"),
+		label(".Lcz16_dht"),
+		cmpRi(0, 0),
+		jcc("e", ".Lcz16_dok"),
+	)
+	a5 := xaAsm(xaSimdCc16Batch(a4, ".Lcz16_dhk", true), jmp(".Lcz16_dt"), label(".Lcz16_dv"))
+	a6 := xaSimdZaddd(
+		xaSimdZld(xaSimdZbcastd(xaSimdStoreU32s(a5, 0, 3800, []any{16}), 31, 4, 3800), 30, 4, 3840),
+		30,
+		30,
+		31,
+	)
+	a7 := xaAsm(
+		xaSimdLdq(xaAsm(a6, label(".Lcz16_dvl")), 0, 4, 1080),
+		cmpRi(0, 1024),
+		jcc("b", ".Lcz16_dvt"),
+	)
+	a8 := xaAsm(
+		xaSimdCc16Adv(xaSimdVccBatch(a7, ".Lcz16_dvb", nil)),
+		jmp(".Lcz16_dvl"),
+		label(".Lcz16_dvt"),
+		cmpRi(0, 0),
+		jcc("e", ".Lcz16_dok"),
+	)
+	a9 := xaSimdKsTail(xaSimdVccBatch(a8, ".Lcz16_dvk", true), ".Lcz16_dt", 1080, 0, ".Lcz16_dok")
+	return xaAsm(a9, movRi(8, 1), jmp(".Lcz16_ex"))
+}
+
 // local
 func xaSimdCc16Body(acc any) any {
-	a0 := xaSimdLdq(xaSimdLdq(acc, 1, 7, 16), 6, 7, 24)
-	a1 := xaSimdLdq(xaSimdPolyBuf(a0, ".Lcz16_aad"), 0, 4, 1056)
-	a2 := xaSimdLdq(xaSimdLdq(xaSimdLdq(a1, 6, 0, 32), 7, 0, 48), 8, 0, 40)
-	a3 := xaSimdStq(
-		xaAsm(
-			xaSimdLdq(xaAsm(xaSimdStq(a2, 4, 1080, 8), movRr(1, 7)), 8, 0, 64),
-			testRr(8, 8),
-			cmovcc("ne", 1, 6),
-		),
-		4,
-		1096,
-		1,
-	)
-	a3b := xaAsm(
-		xaSimdLdq(xaSimdLdq(a3, 8, 0, 80), 2, 4, 1080),
-		testRi(8, 128),
-		jcc("e", ".Lcz16_noifma"),
-		cmpRi(2, 1024),
-		jcc("ae", ".Lifma_go"),
-		label(".Lcz16_noifma"),
-		cmpRi(2, 0),
-		jcc("e", ".Lcz16_hr"),
-	)
-	a4 := xaAsm(xaSimdLdq(xaSimdCc16Hsetup(a3b), 0, 4, 1080), cmpRi(0, 1024), jcc("b", ".Lcz16_tail"))
+	a4 := xaAsm(acc, label(".Lcz16_vg"))
 	a5 := xaSimdP5StoreH(
 		xaSimdP5Steps(
 			xaSimdP5Addchunk(
 				xaSimdP5LoadState(
-					xaSimdP5Init(xaSimdCc16Adv(xaSimdCc16Batch(a4, ".Lcz16_b0", nil))),
+					xaSimdP5Init(
+						xaSimdCc16OtkAad(
+							xaSimdCc16Adv(xaSimdCc16BatchG1(xaSimdCc16Hsetup(xaSimdCc16Io(a4)), ".Lcz16_g1b", nil)),
+							".Lcz16_vaad",
+						),
+					),
 					2112,
 					2432,
 				),
@@ -2141,9 +3036,9 @@ func xaSimdCc16Body(acc any) any {
 		jmp(".Lcz16_lp"),
 	)
 	a7b := xaAsm(xaSimdP5Finish(xaAsm(a7, label(".Lcz16_pfin"))), jmp(".Lcz16_tail"))
-	a7c := xaSimdCc16IfmaPath(a7b)
+	a7c := xaSimdCc16Small(xaSimdCc16IfmaPath(a7b))
 	a8 := xaAsm(
-		xaSimdLdq(xaAsm(a7c, label(".Lcz16_tail")), 0, 4, 1080),
+		xaSimdLdq(xaAsm(xaSimdCc16Open(a7c), label(".Lcz16_tail")), 0, 4, 1080),
 		cmpRi(0, 0),
 		jcc("e", ".Lcz16_hr"),
 	)
@@ -2153,48 +3048,9 @@ func xaSimdCc16Body(acc any) any {
 		movRm(0, 4, 1056),
 		movRm(8, 0, 64),
 		testRr(8, 8),
-		jcc("e", ".Lcz16_txor"),
-		movMr(4, 1104, 6),
-		movMr(4, 1112, 7),
-		movRm(6, 4, 1080),
+		jcc("ne", ".Lcz16_hr"),
 	)
-	a8c := xaAsm(
-		xaSimdPolyBuf(a8b, ".Lcz16_ot"),
-		movRm(6, 4, 1104),
-		movRm(7, 4, 1112),
-		label(".Lcz16_txor"),
-	)
-	a9 := xaAsm(
-		xaSimdLdq(a8c, 0, 4, 1080),
-		movRr(9, 4),
-		label(".Lcz16_t8"),
-		cmpRi(0, 8),
-		jcc("b", ".Lcz16_t1"),
-		movRm(10, 6, 0),
-	)
-	a10 := xaAsm(
-		xaSimdXorqM(a9, 10, 9, 0),
-		movMr(7, 0, 10),
-		addRi(6, 8),
-		addRi(7, 8),
-		addRi(9, 8),
-		subRi(0, 8),
-		jmp(".Lcz16_t8"),
-		label(".Lcz16_t1"),
-		cmpRi(0, 0),
-		jcc("e", ".Lcz16_hr"),
-		label(".Lcz16_t1l"),
-		movzxRm8(10, 6, 0),
-		movzxRm8(2, 9, 0),
-		xorRr(10, 2),
-		movMr8(7, 0, 10),
-		addRi(6, 1),
-		addRi(7, 1),
-		addRi(9, 1),
-		subRi(0, 1),
-		jcc("ne", ".Lcz16_t1l"),
-		label(".Lcz16_hr"),
-	)
+	a10 := xaSimdKsTail(a8b, ".Lcz16_txor", 1080, 0, ".Lcz16_hr")
 	a11 := xaSimdLdq(xaSimdAddqM(xaSimdLdq(xaSimdLdq(a10, 0, 4, 1056), 6, 0, 40), 6, 4, 1096), 0, 4, 1056)
 	a12 := xaSimdPolyBuf(xaAsm(a11, subRr(6, 1)), ".Lcz16_ct")
 	a13 := xaSimdLdq(xaSimdStq(xaSimdLdq(xaSimdLdq(a12, 0, 4, 1056), 8, 0, 24), 4, 1024, 8), 8, 0, 40)
@@ -2216,33 +3072,30 @@ func xaRtAeadChacha20Avx512Onto(acc any) any {
 	)
 	a6 := xaAsm(
 		xaSimdXorqM(xaSimdXorqM(a5, 14, 2, 0), 3, 2, 8),
-		movRi(8, 1),
-		orRr(14, 3),
-		jcc("e", ".Lcz16_ex"),
-	)
-	a7 := xaAsm(xaSimdLdq(xaSimdLdq(a6, 1, 0, 40), 7, 0, 48), xorRr(0, 0))
-	a8 := xaSimdWipe64(
-		xaSimdZxor(xaAsm(xaSimdEmit(a7, []any{243, 170}), xorRr(8, 8), label(".Lcz16_ex")), 0, 0, 0),
-		0,
-		61,
-	)
-	a9 := xaSimdZeroHiZmms(xaSimdVzeroall(a8), 16, 31)
-	return xaAsm(
-		a9,
-		movRr(0, 8),
-		xorRr(11, 11),
-		xorRr(10, 10),
-		xorRr(9, 9),
 		xorRr(8, 8),
-		xorRr(2, 2),
-		xorRr(1, 1),
-		xorRr(6, 6),
-		xorRr(7, 7),
-		addRi(4, 3904),
-		pop(14),
-		pop(5),
-		pop(3),
-		ret(),
+		orRr(14, 3),
+		jcc("e", ".Lcz16_dec"),
+	)
+	a8 := xaSimdWipe64(xaSimdZxor(xaAsm(a6, label(".Lcz16_ex")), 0, 0, 0), 0, 61)
+	a9 := xaSimdZeroHiZmms(xaSimdVzeroall(a8), 16, 31)
+	return xaSimdCc16Dec(
+		xaAsm(
+			a9,
+			movRr(0, 8),
+			xorRr(11, 11),
+			xorRr(10, 10),
+			xorRr(9, 9),
+			xorRr(8, 8),
+			xorRr(2, 2),
+			xorRr(1, 1),
+			xorRr(6, 6),
+			xorRr(7, 7),
+			addRi(4, 3904),
+			pop(14),
+			pop(5),
+			pop(3),
+			ret(),
+		),
 	)
 }
 

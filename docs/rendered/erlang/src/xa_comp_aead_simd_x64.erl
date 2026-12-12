@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 259 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 306 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_aead_gcm_copy16/6, xa_aead_gcm_zhpow_to/2, xa_aead_gcm_zghash_k_pair/7, xa_aead_gcm_ztail11_stitched/4, xa_aead_gcm_ztail/3, xa_rt_aead_simd_x64_ir/0]).
 
@@ -1124,6 +1124,13 @@ xa_simd_cc16_out(Acc, G, Ks) ->
 %% Load 16 blocks from zmm16..22, run 10 double rounds, output, step zmm19..22 += zmm23.
 % local
 xa_simd_cc16_batch(Acc, P, Ks) ->
+    A4 = xa_simd_cc16_dround(xa_asm(xa_simd_stq(xa_asm(xa_simd_cc16_ld(Acc), mov_ri(0, 10)), 4, 1088, 0), label((P ++ "_r")))),
+    A5 = xa_simd_stq(xa_asm(xa_simd_ldq(A4, 0, 4, 1088), sub_ri(0, 1)), 4, 1088, 0),
+    xa_simd_cc16_fin(xa_asm(A5, jcc("ne", (P ++ "_r"))), Ks).
+
+%% Load the 16 horizontal blocks zmm0..15 from rows zmm16..22 (zmm27 = 0).
+% local
+xa_simd_cc16_ld(Acc) ->
     A0 = xa_simd_zxor(
         xa_simd_zxor(
             xa_simd_zxor(xa_simd_zxor(xa_simd_zxor(Acc, 27, 27, 27), 0, 16, 27), 1, 17, 27),
@@ -1147,17 +1154,18 @@ xa_simd_cc16_batch(Acc, P, Ks) ->
         21,
         27
     ),
-    A3 = xa_simd_zxor(
+    xa_simd_zxor(
         xa_simd_zxor(xa_simd_zxor(xa_simd_zxor(A2, 12, 16, 27), 13, 17, 27), 14, 18, 27),
         15,
         22,
         27
-    ),
-    A4 = xa_simd_cc16_dround(xa_asm(xa_simd_stq(xa_asm(A3, mov_ri(0, 10)), 4, 1088, 0), label((P ++ "_r")))),
-    A5 = xa_simd_stq(xa_asm(xa_simd_ldq(A4, 0, 4, 1088), sub_ri(0, 1)), 4, 1088, 0),
-    A6 = xa_asm(A5, jcc("ne", (P ++ "_r"))),
+    ).
+
+%% Output the 16 blocks (per `ks`) and step the row-3 counters zmm19..22 by 16.
+% local
+xa_simd_cc16_fin(Acc, Ks) ->
     A8 = xa_simd_cc16_out(
-        xa_simd_cc16_out(xa_simd_cc16_out(xa_simd_cc16_out(A6, 0, Ks), 1, Ks), 2, Ks),
+        xa_simd_cc16_out(xa_simd_cc16_out(xa_simd_cc16_out(Acc, 0, Ks), 1, Ks), 2, Ks),
         3,
         Ks
     ),
@@ -1166,6 +1174,662 @@ xa_simd_cc16_batch(Acc, P, Ks) ->
         22,
         22,
         23
+    ).
+
+%% Horizontal 16-block batch (label prefix `p`) stitched 1:1 with the GPR block-0 double rounds (block 0 at
+%% [rsp + 1104..1135]), then the output per `ks` (XOR [rsi] -> [rdi] from the reloaded ctx pointers when nil).
+% local
+xa_simd_cc16_batch_g1(Acc, P, Ks) ->
+    A0 = xa_asm(xa_simd_g1_init(xa_simd_cc16_ld(Acc), 1056, 1104), label((P ++ "_r"))),
+    A1 = xa_simd_merge2(
+        A0,
+        lists:reverse(xa_simd_g1_dround(nil, 1104)),
+        lists:reverse(xa_simd_cc16_dround(nil))
+    ),
+    A2 = xa_simd_g1_fin(xa_asm(xa_simd_gm(A1, [131], 5, 4, 1152, [1]), jcc("ne", (P ++ "_r"))), 1056, 1104),
+    xa_simd_cc16_fin(
+        case al_truthy(Ks) of
+            true -> A2;
+            false -> xa_asm(A2, mov_rm(6, 7, 32), mov_rm(7, 7, 48))
+        end,
+        Ks
+    ).
+
+%% Poly1305 key from block 0 at [rsp + 1104], then the AAD pass (label prefix `p`) with rsi/rdi saved around it and
+%% rcx back at the ciphertext base (H_aad left in r14/rbx/rbp).
+% local
+xa_simd_cc16_otk_aad(Acc, P) ->
+    A1 = xa_asm(
+        xa_simd_stq(xa_simd_stq(xa_simd_cc16_otk(Acc, 4, 1104), 4, 1104, 6), 4, 1112, 7),
+        mov_rm(0, 4, 1056),
+        mov_rm(1, 0, 16),
+        mov_rm(6, 0, 24)
+    ),
+    xa_asm(xa_simd_poly_buf(A1, P), mov_rm(6, 4, 1104), mov_rm(7, 4, 1112), mov_rm(1, 4, 1096)).
+
+%% One ChaCha20 step `x += y; z ^= x; z <<<= n` for each quarter round (a b c d GPRs) in `qs`, with x, y, z the words at
+%% positions i, j, k (64-bit add/xor; the 32-bit rotate zero-extends, so only the low 32 bits of a word matter).
+% local
+xa_simd_g1_step(Acc, Qs, I, J, K, N) ->
+    case (Qs =:= nil orelse Qs =:= []) of
+        true -> Acc;
+        false ->
+            X = al_nth(I, al_car(Qs)),
+            Y = al_nth(J, al_car(Qs)),
+            Z = al_nth(K, al_car(Qs)),
+            xa_simd_g1_step(
+                xa_asm(Acc, add_rr(X, Y), xor_rr(Z, X), ror_ri32(Z, (32 - N))),
+                al_cdr(Qs),
+                I,
+                J,
+                K,
+                N
+            )
+    end.
+
+%% The 4 steps of the quarter rounds `qs`, interleaved step by step.
+% local
+xa_simd_g1_qr(Acc, Qs) ->
+    xa_simd_g1_step(
+        xa_simd_g1_step(
+            xa_simd_g1_step(xa_simd_g1_step(Acc, Qs, 0, 1, 3, 16), Qs, 2, 3, 1, 12),
+            Qs,
+            0,
+            1,
+            3,
+            8
+        ),
+        Qs,
+        2,
+        3,
+        1,
+        7
+    ).
+
+%% GPR ChaCha20 block 0 of (key = [[ctx]] 32 B, nonce = [[ctx + 8]] 12 B), ctx at [rsp + cslot]: x0..x9 and x12..x15
+%% are pinned to the 14 GPRs below and x10/x11 share r11, swapping through [rsp + off + 32/40], so 4 independent
+%% quarter-round chains run with 1-cycle rotates (a 1-block SIMD layout is latency-bound behind its row shuffles).
+%% Prologue: saves r12, r13, r15 at [rsp + off + 56..79], round counter 10 at [rsp + off + 48], loads the state.
+% local
+xa_simd_g1_init(Acc, Cslot, Off) ->
+    xa_asm(
+        Acc,
+        mov_mr(4, (Off + 56), 12),
+        mov_mr(4, (Off + 64), 13),
+        mov_mr(4, (Off + 72), 15),
+        mov_ri(0, 10),
+        mov_mr(4, (Off + 48), 0),
+        mov_rm(12, 4, Cslot),
+        mov_rm(13, 12, 8),
+        mov_rm(12, 12, 0),
+        mov_rm32(5, 12, 0),
+        mov_rm32(6, 12, 4),
+        mov_rm32(7, 12, 8),
+        mov_rm32(8, 12, 12),
+        mov_rm32(9, 12, 16),
+        mov_rm32(10, 12, 20),
+        mov_rm32(11, 12, 24),
+        mov_rm32(0, 12, 28),
+        mov_mr(4, (Off + 40), 0),
+        mov_rm32(15, 13, 8),
+        mov_rm32(14, 13, 4),
+        mov_rm32(13, 13, 0),
+        xor_rr32(12, 12),
+        mov_ri(0, 1634760805),
+        mov_ri(1, 857760878),
+        mov_ri(2, 2036477234),
+        mov_ri(3, 1797285236)
+    ).
+
+%% One GPR double round (column quarter rounds, x10 -> x11 swap, diagonal quarter rounds, x11 -> x10 swap).
+% local
+xa_simd_g1_dround(Acc, Off) ->
+    A1 = xa_asm(
+        xa_simd_g1_qr(Acc, [[0, 5, 9, 12], [1, 6, 10, 13], [2, 7, 11, 14]]),
+        mov_mr(4, (Off + 32), 11),
+        mov_rm(11, 4, (Off + 40))
+    ),
+    A2 = xa_simd_g1_qr(xa_simd_g1_qr(A1, [[3, 8, 11, 15]]), [[1, 7, 11, 12], [2, 8, 9, 13], [3, 5, 10, 14]]),
+    xa_simd_g1_qr(xa_asm(A2, mov_mr(4, (Off + 40), 11), mov_rm(11, 4, (Off + 32))), [[0, 6, 11, 15]]).
+
+%% Epilogue: feed-forward words 0..7 and store them (the Poly1305 one-time key r || s) at [rsp + off .. off + 31],
+%% scrub the other GPRs, restore r12, r13, r15 and reload rdi = ctx.
+% local
+xa_simd_g1_fin(Acc, Cslot, Off) ->
+    xa_asm(
+        Acc,
+        add_ri(0, 1634760805),
+        add_ri(1, 857760878),
+        add_ri(2, 2036477234),
+        add_ri(3, 1797285236),
+        mov_rm(9, 4, Cslot),
+        mov_rm(9, 9, 0),
+        mov_rm32(10, 9, 0),
+        add_rr(5, 10),
+        mov_rm32(10, 9, 4),
+        add_rr(6, 10),
+        mov_rm32(10, 9, 8),
+        add_rr(7, 10),
+        mov_rm32(10, 9, 12),
+        add_rr(8, 10),
+        mov_mr32(4, Off, 0),
+        mov_mr32(4, (Off + 4), 1),
+        mov_mr32(4, (Off + 8), 2),
+        mov_mr32(4, (Off + 12), 3),
+        mov_mr32(4, (Off + 16), 5),
+        mov_mr32(4, (Off + 20), 6),
+        mov_mr32(4, (Off + 24), 7),
+        mov_mr32(4, (Off + 28), 8),
+        xor_rr(0, 0),
+        xor_rr(1, 1),
+        xor_rr(2, 2),
+        xor_rr(3, 3),
+        xor_rr(5, 5),
+        xor_rr(6, 6),
+        xor_rr(8, 8),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
+        xor_rr(14, 14),
+        mov_rm(12, 4, (Off + 56)),
+        mov_rm(13, 4, (Off + 64)),
+        mov_rm(15, 4, (Off + 72)),
+        mov_rm(7, 4, Cslot)
+    ).
+
+%% Alternate the instruction lists `r` and `v` one by one onto `acc` (stitching independent GPR and ZMM chains).
+% local
+xa_simd_merge2(Acc, R, V) ->
+    case ((R =:= nil orelse R =:= []) andalso (V =:= nil orelse V =:= [])) of
+        true -> Acc;
+        false -> case (R =:= nil orelse R =:= []) of
+            true -> xa_simd_merge2(al_cons(al_car(V), Acc), R, al_cdr(V));
+            false -> case (V =:= nil orelse V =:= []) of
+                true -> xa_simd_merge2(al_cons(al_car(R), Acc), al_cdr(R), V);
+                false -> xa_simd_merge2([al_car(V) | al_cons(al_car(R), Acc)], al_cdr(R), al_cdr(V))
+            end
+        end
+    end.
+
+%% AVX2 leaf, 449..511 bytes or any open above 448 bytes (.Lcc_mb): the keystream batch (blocks 1..8 at
+%% [rsp + 384..895]) stitched with the GPR block 0, whose key is taken before the keystream store overwrites
+%% [rsp + 384], then the AAD and the payload (.Lcc_tgo).
+% local
+xa_simd_cc8_mid(Acc) ->
+    A0 = xa_asm(xa_simd_g1_init(xa_aead_cc8_ld(xa_asm(Acc, label(".Lcc_mb"))), 912, 384), label(".Lcc_mb_r")),
+    A1 = xa_simd_merge2(
+        A0,
+        lists:reverse(xa_simd_g1_dround(nil, 384)),
+        lists:reverse(xa_aead_cc8_dround(nil, nil, nil))
+    ),
+    A2 = xa_simd_g1_fin(xa_asm(xa_simd_gm(A1, [131], 5, 4, 432, [1]), jcc("ne", ".Lcc_mb_r")), 912, 384),
+    xa_asm(
+        xa_aead_cc8_aad(xa_aead_cc8_fin(xa_aead_cc8_poly_key(A2, 384), true), ".Lcc_maad"),
+        jmp(".Lcc_tgo")
+    ).
+
+%% XOR 16 x 32 bytes at [rsi] with the keystream at [rsp + 384..895] into [rdi] through ymm0 (in == out safe).
+% local
+xa_simd_ks_yxor(Acc, I) ->
+    case (I > 15) of
+        true -> Acc;
+        false ->
+            O = (32 * I),
+            xa_simd_ks_yxor(
+                xa_aead_yst(xa_aead_ypxor_m(xa_aead_yld(Acc, 0, 6, O), 0, 0, 4, (384 + O)), 7, O, 0),
+                (I + 1)
+            )
+    end.
+
+%% VEX ymm ops for the 4-way Poly1305 below (VEX only: the AVX2 leaf also runs on hosts without AVX-512).
+% local
+xa_simd_vy_mulqm(Acc, Dst, A, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 1, 1, 0, A, 244, Dst, Base, Disp, -1).
+
+% local
+xa_simd_vy_and(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, A, 219, Dst, B, -1).
+
+% local
+xa_simd_vy_or(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, A, 235, Dst, B, -1).
+
+% local
+xa_simd_vy_orm(Acc, Dst, A, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 1, 1, 0, A, 235, Dst, Base, Disp, -1).
+
+% local
+xa_simd_vy_sllq(Acc, Dst, Src, Imm) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, Dst, 115, 6, Src, Imm).
+
+% local
+xa_simd_vy_unpck(Acc, Dst, A, B, Hi) ->
+    xa_simd_vx(
+        Acc,
+        1,
+        1,
+        1,
+        0,
+        A,
+        case al_truthy(Hi) of
+            true -> 109;
+            false -> 108
+        end,
+        Dst,
+        B,
+        -1
+    ).
+
+% local
+xa_simd_vy_blendm(Acc, Dst, A, Base, Disp, Imm) ->
+    xa_simd_vxm(Acc, 1, 1, 3, 0, A, 2, Dst, Base, Disp, Imm).
+
+% local
+xa_simd_vy_bcastq(Acc, Y, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 1, 2, 0, 0, 89, Y, Base, Disp, -1).
+
+% local
+xa_simd_vx_addq(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 0, 1, 1, 0, A, 212, Dst, B, -1).
+
+% local
+xa_simd_vx_movq_xr(Acc, X, Gpr) ->
+    xa_simd_vx(Acc, 0, 1, 1, 1, 0, 110, X, Gpr, -1).
+
+% local
+xa_simd_vx_movq_rx(Acc, Gpr, X) ->
+    xa_simd_vx(Acc, 0, 1, 1, 1, 0, 126, X, Gpr, -1).
+
+%% d[k] = sum over i of H[i] * (R[k - i] or 5 R[k - i + 5]) from [rsp + roff] / [rsp + soff].
+% local
+xa_simd_p4_dot(Acc, K, Roff, Soff, I) ->
+    case (I > 4) of
+        true -> Acc;
+        false ->
+            J = (K - I),
+            M = case (J < 0) of
+                true -> (Soff + (32 * (J + 4)));
+                false -> (Roff + (32 * J))
+            end,
+            xa_simd_p4_dot(
+                case (I == 0) of
+                    true -> xa_simd_vy_mulqm(Acc, (5 + K), 0, 4, M);
+                    false -> xa_simd_vy_addq(xa_simd_vy_mulqm(Acc, 10, I, 4, M), (5 + K), (5 + K), 10)
+                end,
+                K,
+                Roff,
+                Soff,
+                (I + 1)
+            )
+    end.
+
+%% Two independent carries: limb[o1] = d[s1] & mask, d[n1] += d[s1] >> 26, and the same for (s2, o2, n2); one when
+%% s1 = s2.
+% local
+xa_simd_p4_carry2(Acc, S1, O1, N1, S2, O2, N2) ->
+    case (S1 == S2) of
+        true -> xa_simd_vy_addq(xa_simd_vy_and(xa_simd_vy_srlq(Acc, 10, S1, 26), O1, S1, 15), N1, N1, 10);
+        false ->
+            A0 = xa_simd_vy_and(
+                xa_simd_vy_and(xa_simd_vy_srlq(xa_simd_vy_srlq(Acc, 10, S1, 26), 11, S2, 26), O1, S1, 15),
+                O2,
+                S2,
+                15
+            ),
+            xa_simd_vy_addq(xa_simd_vy_addq(A0, N1, N1, 10), N2, N2, 11)
+    end.
+
+%% H = H * (R at [rsp + roff], 5 R[1..4] at [rsp + soff]) mod 2^130 - 5, lazily carried into 26-bit limbs through two
+%% interleaved chains (d0 -> d1 -> d2 -> h3 and d3 -> d4 -> 5 h0 -> h1), then h3 -> h4.
+% local
+xa_simd_p4_mul(Acc, Roff, Soff) ->
+    A0 = xa_simd_p4_dot(
+        xa_simd_p4_dot(
+            xa_simd_p4_dot(
+                xa_simd_p4_dot(xa_simd_p4_dot(Acc, 0, Roff, Soff, 0), 1, Roff, Soff, 0),
+                2,
+                Roff,
+                Soff,
+                0
+            ),
+            3,
+            Roff,
+            Soff,
+            0
+        ),
+        4,
+        Roff,
+        Soff,
+        0
+    ),
+    A1 = xa_simd_p4_carry2(A0, 5, 0, 6, 8, 3, 9),
+    A2 = xa_simd_vy_and(
+        xa_simd_vy_and(xa_simd_vy_srlq(xa_simd_vy_srlq(A1, 10, 6, 26), 11, 9, 26), 1, 6, 15),
+        4,
+        9,
+        15
+    ),
+    A3 = xa_simd_vy_addq(
+        xa_simd_vy_addq(xa_simd_vy_sllq(xa_simd_vy_addq(A2, 7, 7, 10), 12, 11, 2), 0, 0, 11),
+        0,
+        0,
+        12
+    ),
+    xa_simd_p4_carry2(xa_simd_p4_carry2(A3, 7, 2, 3, 0, 0, 1), 3, 3, 4, 3, 3, 4).
+
+%% H += the 4 blocks at [rcx] (each with its 2^128 pad bit), rcx += 64.
+% local
+xa_simd_p4_add(Acc) ->
+    A0 = xa_simd_vy_unpck(xa_simd_vy_ld(xa_simd_vy_ld(Acc, 10, 1, 0), 11, 1, 32), 12, 10, 11, nil),
+    A1 = xa_simd_vy_addq(xa_simd_vy_and(xa_simd_vy_unpck(A0, 13, 10, 11, true), 10, 12, 15), 0, 0, 10),
+    A2 = xa_simd_vy_addq(xa_simd_vy_and(xa_simd_vy_srlq(A1, 10, 12, 26), 10, 10, 15), 1, 1, 10),
+    A3 = xa_simd_vy_or(xa_simd_vy_sllq(xa_simd_vy_srlq(A2, 10, 12, 52), 11, 13, 12), 10, 10, 11),
+    A4 = xa_simd_vy_srlq(xa_simd_vy_addq(xa_simd_vy_and(A3, 10, 10, 15), 2, 2, 10), 10, 13, 14),
+    A5 = xa_simd_vy_srlq(xa_simd_vy_addq(xa_simd_vy_and(A4, 10, 10, 15), 3, 3, 10), 10, 13, 40),
+    xa_asm(xa_simd_vy_addq(xa_simd_vy_orm(A5, 10, 10, 4, 1600), 4, 4, 10), add_ri(1, 64)).
+
+%% Store ymm0..4 to [rsp + roff] and, when `s`, 5 * ymm1..4 to [rsp + soff].
+% local
+xa_simd_p4_st(Acc, Roff, Soff, S, I) ->
+    case (I > 4) of
+        true -> Acc;
+        false ->
+            A0 = xa_simd_vy_st(Acc, 4, (Roff + (32 * I)), I),
+            xa_simd_p4_st(
+                case ((I == 0) orelse (not al_truthy(S))) of
+                    true -> A0;
+                    false ->
+                        xa_simd_vy_st(
+                            xa_simd_vy_addq(xa_simd_vy_sllq(A0, 10, I, 2), 10, 10, I),
+                            4,
+                            ((Soff + (32 * I)) + -32),
+                            10
+                        )
+                end,
+                Roff,
+                Soff,
+                S,
+                (I + 1)
+            )
+    end.
+
+%% Split the 130-bit value r14 (low), rbx (mid), rbp (top) into 26-bit limbs rax, r8, r9, r10, rdx (clobbers rbp).
+% local
+xa_simd_p4_split(Acc) ->
+    xa_asm(
+        Acc,
+        mov_ri(2, 67108863),
+        mov_rr(0, 14),
+        and_rr(0, 2),
+        mov_rr(8, 14),
+        shr_ri(8, 26),
+        and_rr(8, 2),
+        mov_rr(9, 14),
+        shr_ri(9, 52),
+        mov_rr(10, 3),
+        shl_ri(10, 12),
+        or_rr(9, 10),
+        and_rr(9, 2),
+        mov_rr(10, 3),
+        shr_ri(10, 14),
+        and_rr(10, 2),
+        mov_rr(2, 3),
+        shr_ri(2, 40),
+        shl_ri(5, 24),
+        or_rr(2, 5)
+    ).
+
+%% Horizontal sum of the 4 lanes of ymm i into GPR g (vextracti128, vpaddq, vpshufd, vpaddq, vmovq through xmm10).
+% local
+xa_simd_p4_hsum(Acc, I, G) ->
+    A0 = xa_simd_vx(
+        xa_simd_vx_addq(xa_simd_vx(Acc, 1, 1, 3, 0, 0, 57, I, 10, 1), I, I, 10),
+        0,
+        1,
+        1,
+        0,
+        0,
+        112,
+        10,
+        I,
+        78
+    ),
+    xa_simd_vx_movq_rx(xa_simd_vx_addq(A0, I, I, 10), G, I).
+
+%% RC limb i: r^4 (in ymm i) with lanes 1, 2, 3 blended from r^2, r^3 and r.
+% local
+xa_simd_p4_rc(Acc, I) ->
+    case (I > 4) of
+        true -> Acc;
+        false ->
+            O = (32 * I),
+            A0 = xa_simd_vy_blendm(xa_simd_vy_blendm(Acc, I, I, 4, (1920 + O), 12), I, I, 4, (2080 + O), 48),
+            xa_simd_p4_rc(xa_simd_vy_blendm(A0, I, I, 4, (1632 + O), 192), (I + 1))
+    end.
+
+%% Carry the summed limbs r8, r9, r10, rax (limb 3), rdx (limb 4) and pack them into r14 (low), rbx (mid), rbp (top).
+% local
+xa_simd_p4_pack(Acc) ->
+    xa_asm(
+        Acc,
+        mov_rr(3, 2),
+        mov_rr(2, 0),
+        mov_rr(0, 3),
+        mov_ri(14, 67108863),
+        mov_rr(3, 8),
+        shr_ri(3, 26),
+        and_rr(8, 14),
+        add_rr(9, 3),
+        mov_rr(3, 9),
+        shr_ri(3, 26),
+        and_rr(9, 14),
+        add_rr(10, 3),
+        mov_rr(3, 10),
+        shr_ri(3, 26),
+        and_rr(10, 14),
+        add_rr(2, 3),
+        mov_rr(3, 2),
+        shr_ri(3, 26),
+        and_rr(2, 14),
+        add_rr(0, 3),
+        mov_rr(3, 0),
+        shr_ri(3, 26),
+        and_rr(0, 14),
+        add_rr(8, 3),
+        shl_ri(3, 2),
+        add_rr(8, 3),
+        mov_rr(3, 8),
+        shr_ri(3, 26),
+        and_rr(8, 14),
+        add_rr(9, 3),
+        mov_rr(3, 9),
+        shr_ri(3, 26),
+        and_rr(9, 14),
+        add_rr(10, 3),
+        mov_rr(3, 10),
+        shr_ri(3, 26),
+        and_rr(10, 14),
+        add_rr(2, 3),
+        mov_rr(3, 2),
+        shr_ri(3, 26),
+        and_rr(2, 14),
+        add_rr(0, 3),
+        mov_rr(14, 9),
+        shl_ri(14, 26),
+        or_rr(14, 8),
+        mov_rr(3, 10),
+        shl_ri(3, 52),
+        or_rr(14, 3),
+        mov_rr(3, 10),
+        shr_ri(3, 12),
+        shl_ri(2, 14),
+        or_rr(3, 2),
+        mov_rr(5, 0),
+        shl_ri(5, 40),
+        or_rr(3, 5),
+        mov_rr(5, 0),
+        shr_ri(5, 24)
+    ).
+
+%% Open hash pass of the AVX2 leaf for in_len >= 1024 (.Lcc_vp; shorter inputs go straight to .Lcc_hrest): H_aad from
+%% r14/rbx/rbp enters lane 0, every whole 64-byte chunk at rcx goes through the 4 lanes (H = H * r^4 + chunk), RC folds
+%% the lanes, the sum is packed back into r14/rbx/rbp, the tables are wiped, and .Lcc_hrest hashes the tail.
+% local
+xa_simd_cc8_vpoly(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label(".Lcc_vp"),
+        mov_rm(0, 4, 952),
+        cmp_ri(0, 1024),
+        jcc("b", ".Lcc_hrest"),
+        mov_ri(0, 67108863),
+        mov_mr(4, 1568, 0),
+        mov_ri(0, 16777216),
+        mov_mr(4, 1600, 0),
+        mov_mr(4, 2240, 14),
+        mov_mr(4, 2248, 3),
+        mov_mr(4, 2256, 5),
+        mov_rr(14, 11),
+        mov_rm(3, 4, 920),
+        xor_rr(5, 5)
+    ),
+    A1 = xa_simd_vy_bcastq(xa_simd_vy_bcastq(xa_simd_p4_split(A0), 15, 4, 1568), 14, 4, 1600),
+    A2 = xa_asm(
+        xa_simd_vy_st(xa_simd_vy_st(A1, 4, 1568, 15), 4, 1600, 14),
+        mov_mr(4, 1632, 0),
+        mov_mr(4, 1664, 8),
+        mov_mr(4, 1696, 9),
+        mov_mr(4, 1728, 10),
+        mov_mr(4, 1760, 2)
+    ),
+    A3 = xa_simd_vy_bcastq(
+        xa_simd_vy_bcastq(
+            xa_simd_vy_bcastq(xa_simd_vy_bcastq(xa_simd_vy_bcastq(A2, 0, 4, 1632), 1, 4, 1664), 2, 4, 1696),
+            3,
+            4,
+            1728
+        ),
+        4,
+        4,
+        1760
+    ),
+    A4 = xa_simd_p4_mul(xa_simd_p4_st(A3, 1632, 1792, true, 0), 1632, 1792),
+    A5 = xa_simd_p4_mul(xa_simd_p4_st(A4, 1920, 0, nil, 0), 1632, 1792),
+    A6 = xa_simd_p4_mul(xa_simd_p4_st(A5, 2080, 0, nil, 0), 1632, 1792),
+    A9 = xa_asm(
+        xa_simd_p4_st(xa_simd_p4_rc(xa_simd_p4_st(A6, 992, 1152, true, 0), 0), 1280, 1440, true, 0),
+        mov_rm(14, 4, 2240),
+        mov_rm(3, 4, 2248),
+        mov_rm(5, 4, 2256)
+    ),
+    A10 = xa_simd_vx_movq_xr(
+        xa_simd_vx_movq_xr(
+            xa_simd_vx_movq_xr(xa_simd_vx_movq_xr(xa_simd_vx_movq_xr(xa_simd_p4_split(A9), 0, 0), 1, 8), 2, 9),
+            3,
+            10
+        ),
+        4,
+        2
+    ),
+    A11 = xa_asm(xa_simd_p4_add(A10), jmp(".Lcc_vpc"), label(".Lcc_vpl")),
+    A12 = xa_asm(
+        xa_simd_addq_m(
+            xa_asm(
+                xa_simd_p4_add(xa_simd_p4_mul(A11, 992, 1152)),
+                label(".Lcc_vpc"),
+                mov_rm(0, 4, 952),
+                and_ri(0, -64)
+            ),
+            0,
+            4,
+            968
+        ),
+        cmp_rr(1, 0),
+        jcc("b", ".Lcc_vpl")
+    ),
+    A13 = xa_simd_p4_hsum(
+        xa_simd_p4_hsum(xa_simd_p4_hsum(xa_simd_p4_mul(A12, 1280, 1440), 0, 8), 1, 9),
+        2,
+        10
+    ),
+    A14 = xa_simd_p4_pack(xa_simd_p4_hsum(xa_simd_p4_hsum(A13, 3, 0), 4, 2)),
+    xa_asm(xa_simd_vy_wipe(xa_simd_vy_xor(A14, 0, 0, 0), 992, 40), jmp(".Lcc_hrest")).
+
+%% AVX2 payload after the key and AAD (.Lcc_tgo): seal XORs the keystream at [rsp + 384] (.Lcc_txor); open only
+%% hashes the input ciphertext (.Lcc_vp, then .Lcc_hrest) and, after its tag verified (.Lcc_dec), XORs the first 512
+%% bytes (or a whole input below 512 bytes) with that kept keystream and the rest with batches from counter 9. Returns
+%% 1 through .Lcc_exit.
+% local
+xa_simd_cc8_dec(Acc) ->
+    A0 = xa_asm(
+        xa_simd_cc8_vpoly(
+            xa_asm(
+                Acc,
+                label(".Lcc_tgo"),
+                mov_rm(0, 4, 912),
+                mov_rm(0, 0, 64),
+                test_rr(0, 0),
+                jcc("ne", ".Lcc_vp"),
+                jmp(".Lcc_txor")
+            )
+        ),
+        label(".Lcc_dec")
+    ),
+    A1 = xa_asm(xa_aead_ldq(xa_aead_cc8_io(A0), 0, 4, 952), cmp_ri(0, 512), jcc("b", ".Lcc_dt")),
+    A2 = xa_asm(
+        xa_aead_ldq(xa_asm(xa_aead_cc8_advance(xa_simd_ks_yxor(A1, 0)), label(".Lcc_dl")), 0, 4, 952),
+        cmp_ri(0, 512),
+        jcc("b", ".Lcc_dlt")
+    ),
+    A3 = xa_asm(
+        xa_aead_cc8_advance(xa_aead_cc8_batch(A2, ".Lcc_db", nil, nil, nil)),
+        jmp(".Lcc_dl"),
+        label(".Lcc_dlt"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcc_dok")
+    ),
+    xa_asm(
+        xa_simd_ks_tail(xa_aead_cc8_batch(A3, ".Lcc_dk", nil, true, nil), ".Lcc_dt", 952, 384, ".Lcc_dok"),
+        mov_ri(8, 1),
+        jmp(".Lcc_exit")
+    ).
+
+%% AVX2 leaf, seal of in_len >= 512 (an open goes to .Lcc_mb): batch 0 (8 blocks) stitched 1:1 with the GPR block-0
+%% double rounds, XOR and advance, then the Poly1305 key from [rsp + 384], the AAD (rsi/rdi saved at [rsp + 384/392]),
+%% and the hashing batch loop.
+% local
+xa_simd_cc8_vg(Acc) ->
+    A0 = xa_asm(
+        xa_simd_g1_init(
+            xa_aead_cc8_ld(xa_aead_cc8_io(xa_asm(Acc, label(".Lcc_vg"), mov_rm(0, 7, 64), test_rr(0, 0), jcc("ne", ".Lcc_mb")))),
+            912,
+            384
+        ),
+        label(".Lcc_vg_r")
+    ),
+    A1 = xa_simd_merge2(
+        A0,
+        lists:reverse(xa_simd_g1_dround(nil, 384)),
+        lists:reverse(xa_aead_cc8_dround(nil, nil, nil))
+    ),
+    A2 = xa_simd_g1_fin(xa_asm(xa_simd_gm(A1, [131], 5, 4, 432, [1]), jcc("ne", ".Lcc_vg_r")), 912, 384),
+    A3 = xa_aead_cc8_advance(xa_aead_cc8_fin(xa_asm(A2, mov_rm(6, 7, 32), mov_rm(7, 7, 48)), nil)),
+    A4 = xa_asm(
+        xa_aead_stq(xa_aead_stq(xa_aead_cc8_poly_key(A3, 384), 4, 384, 6), 4, 392, 7),
+        mov_rm(0, 4, 912),
+        mov_rm(1, 0, 16),
+        mov_rm(6, 0, 24)
+    ),
+    xa_asm(
+        xa_aead_poly_buf(A4, ".Lcc_vaad"),
+        mov_rm(6, 4, 384),
+        mov_rm(7, 4, 392),
+        mov_rm(1, 4, 968),
+        mov_rm(0, 4, 912),
+        mov_rm(0, 0, 80),
+        test_ri(0, 16),
+        jcc("e", ".Lcc_loop"),
+        jmp(".Lcz_loop")
     ).
 
 %% Carry-reduce radix-2^44 6-reg accumulator (19..24) into canonical (16..18) using 25..26 and M44=27, M42=28.
@@ -1981,7 +2645,7 @@ xa_simd_cc16_hsetup(Acc) ->
         27
     ).
 
-%% Prologue + Poly1305 OTK load for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
+%% Prologue + in-leaf block-0 Poly1305 OTK for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
 % local
 xa_simd_cc16_setup(Acc) ->
     A0 = xa_simd_stq(
@@ -1990,12 +2654,83 @@ xa_simd_cc16_setup(Acc) ->
         1056,
         7
     ),
-    A1 = xa_simd_ldq(xa_simd_ldq(A0, 0, 7, 72), 11, 0, 0),
-    A2 = xa_simd_ldq(xa_asm(A1, mov_ri(8, 1152921487695413247), and_rr(11, 8)), 9, 0, 8),
+    xa_simd_cc16_mid(
+        xa_asm(
+            xa_simd_ldq(A0, 8, 7, 40),
+            cmp_ri(8, 960),
+            jcc("be", ".Lcz16_small"),
+            mov_rm(2, 7, 64),
+            test_rr(2, 2),
+            jcc("e", ".Lcz16_se"),
+            cmp_ri(8, 1024),
+            jcc("ae", ".Lcz16_open"),
+            label(".Lcz16_se"),
+            mov_rm(2, 7, 80),
+            test_ri(2, 128),
+            jcc("e", ".Lcz16_g1"),
+            cmp_ri(8, 1024),
+            jcc("ae", ".Lifma_go"),
+            label(".Lcz16_g1"),
+            cmp_ri(8, 1024),
+            jcc("ae", ".Lcz16_vg")
+        )
+    ).
+
+%% 961..1023 bytes: the keystream batch (blocks 1..16 at [rsp + 0..1023]) stitched with the GPR block 0, the key and AAD,
+%% then the shared tail.
+% local
+xa_simd_cc16_mid(Acc) ->
+    A0 = xa_simd_cc16_otk(xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(Acc), ".Lcz16_mb", true), 4, 1104),
+    xa_asm(xa_simd_cc16_aadio(A0, ".Lcz16_maad"), jmp(".Lcz16_t8_go")).
+
+%% Load the Poly1305 one-time key r || s from [base + disp]: clamped r0 in r11, r1 and s1 at [rsp + 1064/1072], pad s
+%% at [rsp + 1040..1055], and h = 0.
+% local
+xa_simd_cc16_otk(Acc, Base, Disp) ->
+    A1 = xa_simd_ldq(Acc, 11, Base, Disp),
+    A2 = xa_simd_ldq(xa_asm(A1, mov_ri(8, 1152921487695413247), and_rr(11, 8)), 9, Base, (Disp + 8)),
     A3 = xa_simd_stq(xa_asm(A2, mov_ri(8, 1152921487695413244), and_rr(9, 8)), 4, 1064, 9),
     A4 = xa_simd_stq(xa_asm(A3, mov_rr(10, 9), shr_ri(10, 2), add_rr(10, 9)), 4, 1072, 10),
-    A5 = xa_simd_stq(xa_simd_ldq(xa_simd_stq(xa_simd_ldq(A4, 8, 0, 16), 4, 1040, 8), 8, 0, 24), 4, 1048, 8),
+    A5 = xa_simd_stq(
+        xa_simd_ldq(xa_simd_stq(xa_simd_ldq(A4, 8, Base, (Disp + 16)), 4, 1040, 8), 8, Base, (Disp + 24)),
+        4,
+        1048,
+        8
+    ),
     xa_asm(A5, xor_rr(14, 14), xor_rr(3, 3), xor_rr(5, 5)).
+
+%% AAD pass (label prefix `p`) and payload state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for
+%% seal), remaining length at [rsp + 1080], ciphertext base at [rsp + 1096]; leaves rax = ctx.
+% local
+xa_simd_cc16_aadio(Acc, P) ->
+    xa_simd_cc16_io(xa_simd_poly_buf(xa_simd_ldq(xa_simd_ldq(xa_simd_ldq(Acc, 0, 4, 1056), 1, 0, 16), 6, 0, 24), P)).
+
+%% Payload state only (rsi, rdi, rcx, [rsp + 1080], [rsp + 1096] as above); leaves rax = ctx.
+% local
+xa_simd_cc16_io(Acc) ->
+    A2 = xa_simd_ldq(xa_simd_ldq(xa_simd_ldq(xa_simd_ldq(Acc, 0, 4, 1056), 6, 0, 32), 7, 0, 48), 8, 0, 40),
+    xa_simd_stq(
+        xa_asm(
+            xa_simd_ldq(xa_asm(xa_simd_stq(A2, 4, 1080, 8), mov_rr(1, 7)), 8, 0, 64),
+            test_rr(8, 8),
+            cmovcc("ne", 1, 6)
+        ),
+        4,
+        1096,
+        1
+    ).
+
+%% in_len <= 960: one keystream batch with lane 15 counter 16 -> 0, so blocks 1..15 land at [rsp + 0..959] and
+%% block 0 (the OTK) at [rsp + 960..1023]; then the AAD pass and the shared tail (zero scalar block-0 call).
+% local
+xa_simd_cc16_small(Acc) ->
+    A0 = xa_simd_zst(xa_simd_cc16_hsetup(xa_asm(Acc, label(".Lcz16_small"))), 4, 1104, 27),
+    A1 = xa_simd_zxor(xa_simd_zld(xa_asm(A0, mov_ri(0, 16), mov_mr32(4, 1152, 0)), 24, 4, 1104), 22, 22, 24),
+    A2 = xa_simd_cc16_aadio(
+        xa_simd_cc16_otk(xa_simd_cc16_batch(A1, ".Lcz16_bs", true), 4, 960),
+        ".Lcz16_saad"
+    ),
+    xa_asm(xa_simd_ldq(A2, 0, 4, 1080), cmp_ri(0, 0), jcc("e", ".Lcz16_hr"), jmp(".Lcz16_t8_go")).
 
 % local
 xa_simd_cc16_adv(Acc) ->
@@ -2006,14 +2741,22 @@ xa_simd_cc16_adv(Acc) ->
         0
     ).
 
-%% Stitched IFMA bulk path (invoked when flags&128 and in_len >= 1024).
+%% Stitched IFMA bulk seal path (invoked when flags&128 and in_len >= 1024; the open hashing loop is shared).
 % local
 xa_simd_cc16_ifma_path(Acc) ->
-    A0 = xa_simd_vcc_init(xa_simd_ifma_poly_init(xa_asm(Acc, label(".Lifma_go")))),
-    A1 = xa_asm(xa_simd_ldq(xa_simd_ldq(A0, 0, 4, 1056), 8, 0, 64), test_rr(8, 8), jcc("ne", ".Lifma_lp")),
-    A2 = xa_simd_cc16_adv(xa_simd_vcc_batch(A1, ".Lifma_b0", nil)),
+    A0 = xa_simd_cc16_ifma_b0(
+        xa_simd_vcc_init(xa_simd_cc16_io(xa_asm(Acc, label(".Lifma_go")))),
+        ".Lifma_k",
+        nil
+    ),
+    A2 = xa_simd_ifma_poly_init(xa_simd_cc16_otk_aad(A0, ".Lifma_aad")),
     A3 = xa_asm(
-        xa_simd_ldq(xa_asm(A2, label(".Lifma_lp")), 0, 4, 1080),
+        xa_simd_ldq(
+            xa_asm(xa_simd_zaddd(xa_simd_zld(A2, 30, 4, 3840), 30, 30, 31), label(".Lifma_lp")),
+            0,
+            4,
+            1080
+        ),
         cmp_ri(0, 1024),
         jcc("b", ".Lifma_lpend")
     ),
@@ -2022,42 +2765,212 @@ xa_simd_cc16_ifma_path(Acc) ->
         jmp(".Lifma_lp"),
         label(".Lifma_lpend")
     ),
-    A5 = xa_asm(xa_simd_ldq(xa_simd_ldq(A4, 0, 4, 1056), 8, 0, 64), test_rr(8, 8), jcc("ne", ".Lifma_fin")),
-    A6 = xa_simd_ifma_finish(xa_asm(xa_simd_ifma_poly1024_lp(A5, 0), label(".Lifma_fin"))),
+    A5 = xa_simd_ifma_poly1024_lp(xa_asm(A4, label(".Lifma_ohash")), 0),
+    A6 = xa_simd_ifma_finish(xa_simd_cc16_more(A5, ".Lifma_ohash")),
     A7 = xa_asm(xa_simd_ldq(A6, 0, 4, 1080), cmp_ri(0, 0), jcc("e", ".Lcz16_hr")),
     xa_asm(xa_simd_vcc_batch(A7, ".Lifma_bt", true), jmp(".Lcz16_t8_go")).
 
+%% IFMA batch 0 (in_len >= 1024, label prefix `p`): vertical 16-block ChaCha20 rounds stitched 1:1 with the GPR block-0
+%% double rounds (independent integer and vector pipes), so the Poly1305 key costs no extra latency. Seal (`ks` nil)
+%% XORs [rsi] -> [rdi] and advances (its ciphertext hashing lags one batch); open (`ks` t) keeps the keystream at
+%% [rsp + 0..1023]. Block 0 lands at [rsp + 1104..1135].
+% local
+xa_simd_cc16_ifma_b0(Acc, P, Ks) ->
+    A0 = xa_asm(xa_simd_g1_init(xa_simd_vcc_load_lp(Acc, 0), 1056, 1104), label((P ++ "_r"))),
+    A1 = xa_simd_merge2(
+        A0,
+        lists:reverse(xa_simd_g1_dround(nil, 1104)),
+        lists:reverse(xa_simd_vcc_dround(nil))
+    ),
+    A2 = xa_simd_g1_fin(xa_asm(xa_simd_gm(A1, [131], 5, 4, 1152, [1]), jcc("ne", (P ++ "_r"))), 1056, 1104),
+    case al_truthy(Ks) of
+        true -> xa_simd_vcc_out(A2, true);
+        false -> xa_simd_cc16_adv(xa_simd_vcc_out(xa_asm(A2, mov_rm(6, 7, 32), mov_rm(7, 7, 48)), nil))
+    end.
+
+%% rsi = in, rdi = out (rax = ctx).
+% local
+xa_simd_cc16_inout(Acc) ->
+    xa_simd_ldq(xa_simd_ldq(xa_simd_ldq(Acc, 0, 4, 1056), 6, 0, 32), 7, 0, 48).
+
+%% Jump to `lbl` while rcx is below the ciphertext base + (in_len & -1024), the end of the whole 1024-byte batches.
+% local
+xa_simd_cc16_more(Acc, Lbl) ->
+    xa_asm(
+        xa_simd_addq_m(
+            xa_asm(xa_simd_ldq(xa_simd_ldq(Acc, 0, 4, 1056), 0, 0, 40), and_ri(0, -1024)),
+            0,
+            4,
+            1096
+        ),
+        cmp_rr(1, 0),
+        jcc("b", Lbl)
+    ).
+
+%% Open, in_len >= 1024: block 0 stitched into a keystream batch kept at [rsp + 0..1023] (blocks 1..16), the key and the
+%% AAD, then every whole ciphertext batch is hashed from the input (IFMA at .Lifma_ohash, else 8-way vpmuludq) and the
+%% tail at .Lcz16_hr. [rsp + 1080] = 0 routes both finishes to .Lcz16_hr; nothing is written before .Lcz16_dec (rsi and
+%% rdi are still reloaded with in and out, so even the statically reachable seal-tail XOR only names the output).
+% local
+xa_simd_cc16_open(Acc) ->
+    A0 = xa_asm(
+        xa_simd_cc16_io(xa_asm(Acc, label(".Lcz16_open"))),
+        mov_rm(2, 0, 80),
+        test_ri(2, 128),
+        jcc("e", ".Lcz16_ovp")
+    ),
+    A1 = xa_simd_cc16_otk_aad(xa_simd_cc16_ifma_b0(xa_simd_vcc_init(A0), ".Lifma_ok", true), ".Lifma_oaad"),
+    A2 = xa_asm(
+        xa_simd_stq(xa_asm(xa_simd_cc16_inout(xa_simd_ifma_poly_init(A1)), xor_rr(0, 0)), 4, 1080, 0),
+        jmp(".Lifma_ohash"),
+        label(".Lcz16_ovp")
+    ),
+    A3 = xa_simd_cc16_otk_aad(
+        xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(A2), ".Lcz16_og", true),
+        ".Lcz16_oaad"
+    ),
+    A4 = xa_simd_p5_steps(
+        xa_simd_p5_addchunk(xa_simd_p5_load_state(xa_simd_p5_init(xa_simd_cc16_inout(A3)), 2112, 2432)),
+        7
+    ),
+    A5 = xa_asm(
+        xa_simd_stq(xa_asm(xa_simd_p5_store_h(A4), xor_rr(0, 0)), 4, 1080, 0),
+        jmp(".Lcz16_ohc"),
+        label(".Lcz16_ohb")
+    ),
+    A6 = xa_asm(
+        xa_simd_p5_store_h(xa_simd_p5_steps(xa_simd_p5_load_state(A5, 2112, 2432), 8)),
+        label(".Lcz16_ohc")
+    ),
+    xa_asm(xa_simd_cc16_more(A6, ".Lcz16_ohb"), jmp(".Lcz16_pfin")).
+
+%% XOR n x 64 bytes at [rsi] with the keystream at [rsp + 0..] into [rdi] through zmm24 (each load precedes its store,
+%% so in == out is safe).
+% local
+xa_simd_ks_xor(Acc, I, N) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            O = (64 * I),
+            xa_simd_ks_xor(
+                xa_simd_zst(xa_simd_zxorm(xa_simd_zld(Acc, 24, 6, O), 24, 24, 4, O), 7, O, 24),
+                (I + 1),
+                N
+            )
+    end.
+
+%% Entry label `p`: XOR the [rsp + rem] remaining bytes at [rsi] with the keystream at [rsp + ks] into [rdi], 8 then 1
+%% bytes at a time, then fall through to label `done` (clobbers rax, rdx, r9, r10; in == out safe).
+% local
+xa_simd_ks_tail(Acc, P, Rem, Ks, Done) ->
+    A0 = xa_asm(
+        xa_simd_ldq(xa_asm(Acc, label(P)), 0, 4, Rem),
+        mov_rr(9, 4),
+        add_ri(9, Ks),
+        label((P ++ "8")),
+        cmp_ri(0, 8),
+        jcc("b", (P ++ "1")),
+        mov_rm(10, 6, 0)
+    ),
+    xa_asm(
+        xa_simd_xorq_m(A0, 10, 9, 0),
+        mov_mr(7, 0, 10),
+        add_ri(6, 8),
+        add_ri(7, 8),
+        add_ri(9, 8),
+        sub_ri(0, 8),
+        jmp((P ++ "8")),
+        label((P ++ "1")),
+        cmp_ri(0, 0),
+        jcc("e", Done),
+        label((P ++ "1l")),
+        movzx_rm8(10, 6, 0),
+        movzx_rm8(2, 9, 0),
+        xor_rr(10, 2),
+        mov_mr8(7, 0, 10),
+        add_ri(6, 1),
+        add_ri(7, 1),
+        add_ri(9, 1),
+        sub_ri(0, 1),
+        jcc("ne", (P ++ "1l")),
+        label(Done)
+    ).
+
+%% Open after its tag verified: XOR the input into the output. The first 1024 bytes (or a whole input below 1024 bytes)
+%% use the keystream kept at [rsp + 0..1023]; later batches continue at counter 17 (vertical when IFMA set up the open,
+%% else horizontal) and the tail goes through [rsp + 0..1023] again. Returns 1 through .Lcz16_ex.
+% local
+xa_simd_cc16_dec(Acc) ->
+    A0 = xa_asm(
+        xa_simd_ldq(xa_simd_cc16_io(xa_asm(Acc, label(".Lcz16_dec"))), 8, 4, 1080),
+        cmp_ri(8, 1024),
+        jcc("b", ".Lcz16_dt")
+    ),
+    A1 = xa_asm(
+        xa_simd_cc16_adv(xa_simd_ks_xor(A0, 0, 16)),
+        mov_rm(0, 4, 1056),
+        mov_rm(0, 0, 80),
+        test_ri(0, 128),
+        jcc("ne", ".Lcz16_dv")
+    ),
+    A2 = xa_simd_zaddd(
+        xa_simd_zaddd(
+            xa_simd_zaddd(xa_simd_zaddd(xa_simd_cc16_hsetup(A1), 19, 19, 23), 20, 20, 23),
+            21,
+            21,
+            23
+        ),
+        22,
+        22,
+        23
+    ),
+    A3 = xa_asm(
+        xa_simd_ldq(xa_asm(A2, label(".Lcz16_dhl")), 0, 4, 1080),
+        cmp_ri(0, 1024),
+        jcc("b", ".Lcz16_dht")
+    ),
+    A4 = xa_asm(
+        xa_simd_cc16_adv(xa_simd_cc16_batch(A3, ".Lcz16_dhb", nil)),
+        jmp(".Lcz16_dhl"),
+        label(".Lcz16_dht"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcz16_dok")
+    ),
+    A5 = xa_asm(xa_simd_cc16_batch(A4, ".Lcz16_dhk", true), jmp(".Lcz16_dt"), label(".Lcz16_dv")),
+    A6 = xa_simd_zaddd(
+        xa_simd_zld(xa_simd_zbcastd(xa_simd_store_u32s(A5, 0, 3800, [16]), 31, 4, 3800), 30, 4, 3840),
+        30,
+        30,
+        31
+    ),
+    A7 = xa_asm(
+        xa_simd_ldq(xa_asm(A6, label(".Lcz16_dvl")), 0, 4, 1080),
+        cmp_ri(0, 1024),
+        jcc("b", ".Lcz16_dvt")
+    ),
+    A8 = xa_asm(
+        xa_simd_cc16_adv(xa_simd_vcc_batch(A7, ".Lcz16_dvb", nil)),
+        jmp(".Lcz16_dvl"),
+        label(".Lcz16_dvt"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcz16_dok")
+    ),
+    A9 = xa_simd_ks_tail(xa_simd_vcc_batch(A8, ".Lcz16_dvk", true), ".Lcz16_dt", 1080, 0, ".Lcz16_dok"),
+    xa_asm(A9, mov_ri(8, 1), jmp(".Lcz16_ex")).
+
 % local
 xa_simd_cc16_body(Acc) ->
-    A0 = xa_simd_ldq(xa_simd_ldq(Acc, 1, 7, 16), 6, 7, 24),
-    A1 = xa_simd_ldq(xa_simd_poly_buf(A0, ".Lcz16_aad"), 0, 4, 1056),
-    A2 = xa_simd_ldq(xa_simd_ldq(xa_simd_ldq(A1, 6, 0, 32), 7, 0, 48), 8, 0, 40),
-    A3 = xa_simd_stq(
-        xa_asm(
-            xa_simd_ldq(xa_asm(xa_simd_stq(A2, 4, 1080, 8), mov_rr(1, 7)), 8, 0, 64),
-            test_rr(8, 8),
-            cmovcc("ne", 1, 6)
-        ),
-        4,
-        1096,
-        1
-    ),
-    A3b = xa_asm(
-        xa_simd_ldq(xa_simd_ldq(A3, 8, 0, 80), 2, 4, 1080),
-        test_ri(8, 128),
-        jcc("e", ".Lcz16_noifma"),
-        cmp_ri(2, 1024),
-        jcc("ae", ".Lifma_go"),
-        label(".Lcz16_noifma"),
-        cmp_ri(2, 0),
-        jcc("e", ".Lcz16_hr")
-    ),
-    A4 = xa_asm(xa_simd_ldq(xa_simd_cc16_hsetup(A3b), 0, 4, 1080), cmp_ri(0, 1024), jcc("b", ".Lcz16_tail")),
+    A4 = xa_asm(Acc, label(".Lcz16_vg")),
     A5 = xa_simd_p5_store_h(
         xa_simd_p5_steps(
             xa_simd_p5_addchunk(
                 xa_simd_p5_load_state(
-                    xa_simd_p5_init(xa_simd_cc16_adv(xa_simd_cc16_batch(A4, ".Lcz16_b0", nil))),
+                    xa_simd_p5_init(
+                        xa_simd_cc16_otk_aad(
+                            xa_simd_cc16_adv(xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(xa_simd_cc16_io(A4)), ".Lcz16_g1b", nil)),
+                            ".Lcz16_vaad"
+                        )
+                    ),
                     2112,
                     2432
                 )
@@ -2080,9 +2993,9 @@ xa_simd_cc16_body(Acc) ->
         jmp(".Lcz16_lp")
     ),
     A7b = xa_asm(xa_simd_p5_finish(xa_asm(A7, label(".Lcz16_pfin"))), jmp(".Lcz16_tail")),
-    A7c = xa_simd_cc16_ifma_path(A7b),
+    A7c = xa_simd_cc16_small(xa_simd_cc16_ifma_path(A7b)),
     A8 = xa_asm(
-        xa_simd_ldq(xa_asm(A7c, label(".Lcz16_tail")), 0, 4, 1080),
+        xa_simd_ldq(xa_asm(xa_simd_cc16_open(A7c), label(".Lcz16_tail")), 0, 4, 1080),
         cmp_ri(0, 0),
         jcc("e", ".Lcz16_hr")
     ),
@@ -2092,48 +3005,9 @@ xa_simd_cc16_body(Acc) ->
         mov_rm(0, 4, 1056),
         mov_rm(8, 0, 64),
         test_rr(8, 8),
-        jcc("e", ".Lcz16_txor"),
-        mov_mr(4, 1104, 6),
-        mov_mr(4, 1112, 7),
-        mov_rm(6, 4, 1080)
+        jcc("ne", ".Lcz16_hr")
     ),
-    A8c = xa_asm(
-        xa_simd_poly_buf(A8b, ".Lcz16_ot"),
-        mov_rm(6, 4, 1104),
-        mov_rm(7, 4, 1112),
-        label(".Lcz16_txor")
-    ),
-    A9 = xa_asm(
-        xa_simd_ldq(A8c, 0, 4, 1080),
-        mov_rr(9, 4),
-        label(".Lcz16_t8"),
-        cmp_ri(0, 8),
-        jcc("b", ".Lcz16_t1"),
-        mov_rm(10, 6, 0)
-    ),
-    A10 = xa_asm(
-        xa_simd_xorq_m(A9, 10, 9, 0),
-        mov_mr(7, 0, 10),
-        add_ri(6, 8),
-        add_ri(7, 8),
-        add_ri(9, 8),
-        sub_ri(0, 8),
-        jmp(".Lcz16_t8"),
-        label(".Lcz16_t1"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lcz16_hr"),
-        label(".Lcz16_t1l"),
-        movzx_rm8(10, 6, 0),
-        movzx_rm8(2, 9, 0),
-        xor_rr(10, 2),
-        mov_mr8(7, 0, 10),
-        add_ri(6, 1),
-        add_ri(7, 1),
-        add_ri(9, 1),
-        sub_ri(0, 1),
-        jcc("ne", ".Lcz16_t1l"),
-        label(".Lcz16_hr")
-    ),
+    A10 = xa_simd_ks_tail(A8b, ".Lcz16_txor", 1080, 0, ".Lcz16_hr"),
     A11 = xa_simd_ldq(
         xa_simd_addq_m(xa_simd_ldq(xa_simd_ldq(A10, 0, 4, 1056), 6, 0, 40), 6, 4, 1096),
         0,
@@ -2159,33 +3033,30 @@ xa_rt_aead_chacha20_avx512_onto(Acc) ->
     ),
     A6 = xa_asm(
         xa_simd_xorq_m(xa_simd_xorq_m(A5, 14, 2, 0), 3, 2, 8),
-        mov_ri(8, 1),
-        or_rr(14, 3),
-        jcc("e", ".Lcz16_ex")
-    ),
-    A7 = xa_asm(xa_simd_ldq(xa_simd_ldq(A6, 1, 0, 40), 7, 0, 48), xor_rr(0, 0)),
-    A8 = xa_simd_wipe64(
-        xa_simd_zxor(xa_asm(xa_simd_emit(A7, [243, 170]), xor_rr(8, 8), label(".Lcz16_ex")), 0, 0, 0),
-        0,
-        61
-    ),
-    A9 = xa_simd_zero_hi_zmms(xa_simd_vzeroall(A8), 16, 31),
-    xa_asm(
-        A9,
-        mov_rr(0, 8),
-        xor_rr(11, 11),
-        xor_rr(10, 10),
-        xor_rr(9, 9),
         xor_rr(8, 8),
-        xor_rr(2, 2),
-        xor_rr(1, 1),
-        xor_rr(6, 6),
-        xor_rr(7, 7),
-        add_ri(4, 3904),
-        pop(14),
-        pop(5),
-        pop(3),
-        ret()
+        or_rr(14, 3),
+        jcc("e", ".Lcz16_dec")
+    ),
+    A8 = xa_simd_wipe64(xa_simd_zxor(xa_asm(A6, label(".Lcz16_ex")), 0, 0, 0), 0, 61),
+    A9 = xa_simd_zero_hi_zmms(xa_simd_vzeroall(A8), 16, 31),
+    xa_simd_cc16_dec(
+        xa_asm(
+            A9,
+            mov_rr(0, 8),
+            xor_rr(11, 11),
+            xor_rr(10, 10),
+            xor_rr(9, 9),
+            xor_rr(8, 8),
+            xor_rr(2, 2),
+            xor_rr(1, 1),
+            xor_rr(6, 6),
+            xor_rr(7, 7),
+            add_ri(4, 3904),
+            pop(14),
+            pop(5),
+            pop(3),
+            ret()
+        )
     ).
 
 %% Load and bswap 4x4 message qwords from [r14] into ymm0..3 and store W[0..15]+K[0..15] to [rsp+0..127].

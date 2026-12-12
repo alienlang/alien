@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 279 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 283 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0, xa_rt_ecc_needed_p/1, xa_rt_ecc_x64_ir/0, xa_rt_modexp_needed_p/1, xa_rt_modexp_x64_ir/0]).
 
@@ -2435,12 +2435,8 @@ xa_aead_cc8_step_ctrs(Acc, Off) ->
 %% `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
 % local
 xa_aead_cc8_batch(Acc, P, Poly, Ks, Fast) ->
-    A0 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(Acc, 0, 4, 0), 1, 4, 32), 2, 4, 64), 3, 4, 96),
-    A1 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A0, 4, 4, 0), 5, 4, 32), 6, 4, 64), 7, 4, 128),
-    A2 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A1, 8, 4, 0), 9, 4, 32), 10, 4, 64), 11, 4, 160),
-    A3 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A2, 12, 4, 0), 13, 4, 32), 14, 4, 64), 15, 4, 192),
     A4 = xa_aead_cc8_dround(
-        xa_asm(xa_aead_stq(xa_asm(A3, mov_ri(0, 10)), 4, 960, 0), label((P ++ "_rnd"))),
+        xa_asm(xa_aead_stq(xa_asm(xa_aead_cc8_ld(Acc), mov_ri(0, 10)), 4, 960, 0), label((P ++ "_rnd"))),
         Poly,
         Fast
     ),
@@ -2462,35 +2458,56 @@ xa_aead_cc8_batch(Acc, P, Poly, Ks, Fast) ->
         0
     ),
     A6 = xa_asm(A5, jcc("ne", (P ++ "_rnd"))),
-    A7 = case al_truthy(Poly) of
-        true -> xa_asm(xa_aead_poly_blk(xa_aead_poly_blk(A6, 1, 0, Fast), 1, 16, Fast), add_ri(1, 32));
-        false -> A6
-    end,
+    xa_aead_cc8_fin(
+        case al_truthy(Poly) of
+            true -> xa_asm(xa_aead_poly_blk(xa_aead_poly_blk(A6, 1, 0, Fast), 1, 16, Fast), add_ri(1, 32));
+            false -> A6
+        end,
+        Ks
+    ).
+
+%% Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15.
+% local
+xa_aead_cc8_ld(Acc) ->
+    A0 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(Acc, 0, 4, 0), 1, 4, 32), 2, 4, 64), 3, 4, 96),
+    A1 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A0, 4, 4, 0), 5, 4, 32), 6, 4, 64), 7, 4, 128),
+    A2 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A1, 8, 4, 0), 9, 4, 32), 10, 4, 64), 11, 4, 160),
+    xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A2, 12, 4, 0), 13, 4, 32), 14, 4, 64), 15, 4, 192).
+
+%% Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks.
+% local
+xa_aead_cc8_fin(Acc, Ks) ->
     A8 = xa_aead_cc8_out(
-        xa_aead_cc8_out(xa_aead_cc8_out(xa_aead_yst(A7, 4, 320, 15), 0, 15, Ks), 1, 15, Ks),
+        xa_aead_cc8_out(xa_aead_cc8_out(xa_aead_yst(Acc, 4, 320, 15), 0, 15, Ks), 1, 15, Ks),
         2,
         15,
         Ks
     ),
-    A9 = xa_aead_cc8_out(xa_aead_yld(A8, 15, 4, 320), 3, 0, Ks),
-    xa_aead_cc8_step_ctrs(A9, 96).
+    xa_aead_cc8_step_ctrs(xa_aead_cc8_out(xa_aead_yld(A8, 15, 4, 320), 3, 0, Ks), 96).
 
-%% Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+%% Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
 %% pad s at `[rsp + 936..951]`, and h = 0.
 % local
-xa_aead_cc8_poly_key(Acc) ->
-    A0 = xa_aead_ldq(xa_aead_ldq(Acc, 0, 7, 72), 11, 0, 0),
-    A1 = xa_aead_ldq(xa_asm(A0, mov_ri(8, 1152921487695413247), and_rr(11, 8)), 9, 0, 8),
+xa_aead_cc8_poly_key(Acc, Off) ->
+    A0 = xa_aead_ldq(Acc, 11, 4, Off),
+    A1 = xa_aead_ldq(xa_asm(A0, mov_ri(8, 1152921487695413247), and_rr(11, 8)), 9, 4, (Off + 8)),
     A2 = xa_aead_stq(xa_asm(A1, mov_ri(8, 1152921487695413244), and_rr(9, 8)), 4, 920, 9),
     A3 = xa_aead_stq(xa_asm(A2, mov_rr(10, 9), shr_ri(10, 2), add_rr(10, 9)), 4, 928, 10),
-    A4 = xa_aead_stq(xa_aead_ldq(xa_aead_stq(xa_aead_ldq(A3, 8, 0, 16), 4, 936, 8), 8, 0, 24), 4, 944, 8),
+    A4 = xa_aead_stq(
+        xa_aead_ldq(xa_aead_stq(xa_aead_ldq(A3, 8, 4, (Off + 16)), 4, 936, 8), 8, 4, (Off + 24)),
+        4,
+        944,
+        8
+    ),
     xa_asm(A4, xor_rr(14, 14), xor_rr(3, 3), xor_rr(5, 5)).
 
-%% Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h.
+%% Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks; then in_len <= 448 branches to
+%% `.Lcc_small`, in_len >= 512 to `.Lcc_vg` (block 0 stitched into batch 0; an open goes on to `.Lcc_mb`), and 449..511
+%% falls through (`.Lcc_mb`).
 % local
 xa_aead_cc8_setup(Acc) ->
     A0 = xa_aead_stq(
-        xa_asm(Acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), sub_ri(4, 992)),
+        xa_asm(Acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), sub_ri(4, 2272)),
         4,
         912,
         7
@@ -2541,15 +2558,42 @@ xa_aead_cc8_setup(Acc) ->
         256,
         [33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079]
     ),
-    xa_aead_cc8_poly_key(xa_aead_store_u32s(A10, 0, 288, [8, 0, 0, 0, 8, 0, 0, 0])).
+    xa_asm(
+        xa_aead_ldq(xa_aead_store_u32s(A10, 0, 288, [8, 0, 0, 0, 8, 0, 0, 0]), 8, 7, 40),
+        cmp_ri(8, 448),
+        jcc("be", ".Lcc_small"),
+        cmp_ri(8, 512),
+        jcc("ae", ".Lcc_vg")
+    ).
 
-%% Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
-%% remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+%% in_len <= 448: block 7's counter 8 -> 0, so one keystream batch gives blocks 1..7 at `[rsp + 384..831]` and block 0
+%% (the OTK) at `[rsp + 832]`; then the AAD pass and the shared tail XOR (zero scalar block-0 call).
 % local
-xa_aead_cc8_aad(Acc) ->
-    A0 = xa_aead_ldq(xa_aead_ldq(Acc, 1, 7, 16), 6, 7, 24),
-    A1 = xa_aead_ldq(xa_aead_poly_buf(A0, ".Lcc_aad"), 0, 4, 912),
-    A2 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(A1, 6, 0, 32), 7, 0, 48), 8, 0, 40),
+xa_aead_cc8_small(Acc) ->
+    A0 = xa_aead_cc8_batch(
+        xa_asm(Acc, label(".Lcc_small"), mov_ri(0, 0), mov_mr32(4, 208, 0)),
+        ".Lcc_bs",
+        nil,
+        true,
+        nil
+    ),
+    xa_asm(
+        xa_aead_ldq(xa_aead_cc8_aad(xa_aead_cc8_poly_key(A0, 832), ".Lcc_saad"), 0, 4, 952),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcc_hrest"),
+        jmp(".Lcc_tgo")
+    ).
+
+%% Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
+%% out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+% local
+xa_aead_cc8_aad(Acc, P) ->
+    xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(Acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), P)).
+
+%% Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
+% local
+xa_aead_cc8_io(Acc) ->
+    A2 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(Acc, 0, 4, 912), 6, 0, 32), 7, 0, 48), 8, 0, 40),
     A3 = xa_aead_ldq(xa_asm(xa_aead_stq(A2, 4, 952, 8), mov_rr(1, 7)), 8, 0, 64),
     xa_aead_stq(xa_asm(A3, test_rr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1).
 
@@ -2563,14 +2607,12 @@ xa_aead_cc8_advance(Acc) ->
         0
     ).
 
-%% Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
-%% that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+%% Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2), entered after the stitched first batch
+%% (`.Lcc_vg`): each batch hashes the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
 % local
 xa_aead_cc8_bulk(Acc, P, Fast) ->
-    A0 = xa_asm(xa_aead_ldq(Acc, 0, 4, 952), cmp_ri(0, 512), jcc("b", ".Lcc_tail")),
-    A1 = xa_aead_cc8_advance(xa_aead_cc8_batch(A0, (P ++ "_b0"), nil, nil, Fast)),
     A2 = xa_asm(
-        xa_aead_ldq(xa_asm(A1, label((P ++ "_loop"))), 0, 4, 952),
+        xa_aead_ldq(xa_asm(Acc, label((P ++ "_loop"))), 0, 4, 952),
         cmp_ri(0, 512),
         jcc("b", ".Lcc_tail")
     ),
@@ -2588,45 +2630,20 @@ xa_aead_cc8_tail(Acc) ->
         cmp_ri(0, 0),
         jcc("e", ".Lcc_hrest")
     ),
-    A1 = xa_asm(
-        xa_aead_ldq(xa_aead_cc8_batch(A0, ".Lcc_bt", nil, true, nil), 0, 4, 952),
-        mov_rr(9, 4),
-        add_ri(9, 384),
-        label(".Lcc_t8"),
-        cmp_ri(0, 8),
-        jcc("b", ".Lcc_t1"),
-        mov_rm(10, 6, 0)
-    ),
-    A2 = xa_asm(
-        xa_aead_xorq_m(A1, 10, 9, 0),
-        mov_mr(7, 0, 10),
-        add_ri(6, 8),
-        add_ri(7, 8),
-        add_ri(9, 8),
-        sub_ri(0, 8),
-        jmp(".Lcc_t8"),
-        label(".Lcc_t1"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lcc_hrest"),
-        label(".Lcc_t1l"),
-        movzx_rm8(10, 6, 0),
-        movzx_rm8(2, 9, 0),
-        xor_rr(10, 2),
-        mov_mr8(7, 0, 10),
-        add_ri(6, 1),
-        add_ri(7, 1),
-        add_ri(9, 1),
-        sub_ri(0, 1),
-        jcc("ne", ".Lcc_t1l"),
-        label(".Lcc_hrest")
+    A2 = xa_simd_ks_tail(
+        xa_aead_cc8_batch(A0, ".Lcc_bt", nil, true, nil),
+        ".Lcc_txor",
+        952,
+        384,
+        ".Lcc_hrest"
     ),
     A3 = xa_aead_ldq(xa_aead_addq_m(xa_aead_ldq(xa_aead_ldq(A2, 0, 4, 912), 6, 0, 40), 6, 4, 968), 0, 4, 912),
     A4 = xa_aead_poly_buf(xa_asm(A3, sub_rr(6, 1)), ".Lcc_ct"),
     A5 = xa_aead_ldq(xa_aead_stq(xa_aead_ldq(xa_aead_ldq(A4, 0, 4, 912), 8, 0, 24), 4, 896, 8), 8, 0, 40),
     xa_aead_poly_blk(xa_aead_stq(A5, 4, 904, 8), 4, 896, nil).
 
-%% Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
-%% wipe, `vzeroall`, scratch GPR clears and the epilogue.
+%% Emit the final reduction, tag store (seal) or constant-time compare (open: a match decrypts at `.Lcc_dec` and comes
+%% back with r8 = 1, a mismatch returns 0 with the output untouched), frame wipe, `vzeroall`, GPR clears, epilogue.
 % local
 xa_aead_cc8_final(Acc) ->
     A0 = xa_aead_adc_ri8(xa_asm(Acc, mov_rr(8, 14), add_ri(8, 5), mov_rr(9, 3)), 9, 0),
@@ -2641,16 +2658,11 @@ xa_aead_cc8_final(Acc) ->
     ),
     A5 = xa_asm(
         xa_aead_xorq_m(xa_aead_xorq_m(A4, 14, 2, 0), 3, 2, 8),
-        mov_ri(8, 1),
+        xor_rr(8, 8),
         or_rr(14, 3),
-        jcc("e", ".Lcc_exit")
+        jcc("e", ".Lcc_dec")
     ),
-    A6 = xa_asm(xa_aead_ldq(xa_aead_ldq(A5, 1, 0, 40), 7, 0, 48), xor_rr(0, 0)),
-    A7 = xa_aead_wipe_frame(
-        xa_asm(xa_aead_emit_bytes(A6, [243, 170]), xor_rr(8, 8), label(".Lcc_exit"), vpxor_yyy(0, 0, 0)),
-        0,
-        31
-    ),
+    A7 = xa_aead_wipe_frame(xa_asm(A5, label(".Lcc_exit"), vpxor_yyy(0, 0, 0)), 0, 31),
     xa_asm(
         xa_aead_vzeroall(A7),
         mov_rr(0, 8),
@@ -2659,7 +2671,10 @@ xa_aead_cc8_final(Acc) ->
         xor_rr(9, 9),
         xor_rr(8, 8),
         xor_rr(2, 2),
-        add_ri(4, 992),
+        xor_rr(1, 1),
+        xor_rr(6, 6),
+        xor_rr(7, 7),
+        add_ri(4, 2272),
         pop(14),
         pop(5),
         pop(3),
@@ -2669,23 +2684,8 @@ xa_aead_cc8_final(Acc) ->
 %% Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
 % local
 xa_rt_aead_chacha20_onto(Acc) ->
-    A0 = xa_aead_ldq(xa_aead_cc8_aad(xa_aead_cc8_setup(Acc)), 0, 4, 912),
-    xa_aead_cc8_final(
-        xa_aead_cc8_tail(
-            xa_aead_cc8_bulk(
-                xa_asm(
-                    xa_aead_cc8_bulk(
-                        xa_asm(xa_aead_ldq(A0, 0, 0, 80), test_ri(0, 16), jcc("e", ".Lcc_avx2")),
-                        ".Lcz",
-                        true
-                    ),
-                    label(".Lcc_avx2")
-                ),
-                ".Lcc",
-                nil
-            )
-        )
-    ).
+    A0 = xa_simd_cc8_mid(xa_aead_cc8_setup(Acc)),
+    xa_simd_cc8_dec(xa_simd_cc8_vg(xa_aead_cc8_small(xa_aead_cc8_final(xa_aead_cc8_tail(xa_aead_cc8_bulk(xa_aead_cc8_bulk(A0, ".Lcz", true), ".Lcc", nil)))))).
 
 %% Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
 % local

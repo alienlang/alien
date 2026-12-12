@@ -1330,19 +1330,22 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 5. Fused 8-block AVX2 ChaCha20 + radix-2^64 Poly1305 AEAD (rt_aead_chacha20_avx2)
 ;;; ----------------------------------------------------------------------------
-;;; ctx = {key, nonce, aad, aad_len, in, in_len, out, tag, is_decrypt, otk, flags} (88 bytes, otk = ChaCha20 block 0,
-;;; flags = the probe word: bit 4 selects AVX-512VL vprold rotates + BMI2 mulx, else AVX2 shift rotates + mul).
-;;; Seal writes the tag; open computes it over the ciphertext while decrypting and, on mismatch, wipes the output
-;;; and returns 0. Returns 1 on success. 8 blocks (512 bytes) per batch in 4 groups of 2 blocks per ymm row:
+;;; ctx = {key, nonce, aad, aad_len, in, in_len, out, tag, is_decrypt, 0, flags} (88 bytes; flags = the probe word: bit
+;;; 4 selects AVX-512VL vprold rotates + BMI2 mulx, else AVX2 shift rotates + mul). The leaf derives ChaCha20 block 0
+;;; (the Poly1305 one-time key) itself: block 7 of the single keystream batch for in_len <= 448, else a GPR block.
+;;; Seal writes the tag in one fused pass. Open keeps the first keystream batch in the frame, hashes the AAD and the
+;;; whole input ciphertext, and decrypts only after the tag matched (in == out safe); a mismatch returns 0 with the
+;;; output untouched. Returns 1 on success. 8 blocks (512 bytes) per batch in 4 groups of 2 blocks per ymm row:
 ;;;   group g = ymm(4g)..ymm(4g+3) = rows a, b, c, d of blocks 2g (low lanes) and 2g+1 (high lanes).
 ;;; All 16 ymm hold state, so the 12/7-bit rotates borrow ymm11 and ymm15 (spilled around each rotate step) and the
 ;;; byte rotates use vpshufb masks in memory. Poly1305 runs on GPRs: h0 = r14, h1 = rbx, h2 = rbp, r0 = r11, r1 and
-;;; s1 = r1 + (r1 >> 2) in memory, temporaries rax, rdx, r8..r10; rcx walks the ciphertext. Each batch also hashes the
-;;; previous batch's 512 ciphertext bytes, interleaved with the rounds so the scalar and vector pipes overlap.
-;;; Frame (992 bytes, wiped before return):
+;;; s1 = r1 + (r1 >> 2) in memory, temporaries rax, rdx, r8..r10; rcx walks the ciphertext. Each seal batch also hashes
+;;; the previous batch's 512 ciphertext bytes, interleaved with the rounds so the scalar and vector pipes overlap.
+;;; Frame (2272 bytes; [0..991] wiped before return, [992..2271] by the 4-way open hash pass that uses it):
 ;;;   [0..95] rows 0..2 (both lanes), [96..223] row 3 of groups 0..3, [224] rot16 mask, [256] rot8 mask,
-;;;   [288] counter step 8, [320]/[352] ymm11/ymm15 spills, [384..895] tail keystream, [896..911] padded block,
-;;;   [912] ctx, [920] r1, [928] s1, [936..951] pad s, [952] remaining bytes, [960] round counter, [968] ct base.
+;;;   [288] counter step 8, [320]/[352] ymm11/ymm15 spills, [384..895] tail keystream / OTK scratch,
+;;;   [896..911] padded block, [912] ctx, [920] r1, [928] s1, [936..951] pad s, [952] remaining bytes,
+;;;   [960] round counter, [968] ct base.
 
 ;; Emit the Poly1305 multiply head for `h + m + 2^128` (m = 16 bytes at `[base + disp]`): with `bmi2` via mulx,
 ;; else via mul. Leaves d0 = r8:r14 = h0*r0 + h1*s1 and r10:r9 = h0*r1 + h1*r0 (clobbers rax, rdx).
@@ -1489,31 +1492,39 @@
 ;; Emit one 512-byte ChaCha20 batch with label prefix `p`: 10 double rounds (hashing the 32 ciphertext blocks at
 ;; `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
 (def- xa-aead-cc8-batch (acc p poly ks fast)
+  (let* ((a4 (xa-aead-cc8-dround (xa-asm (xa-aead-stq (xa-asm (xa-aead-cc8-ld acc) (mov-ri 0 10)) 4 960 0) (label (cat p "_rnd")))
+               poly fast))
+         (a5 (xa-aead-stq (xa-asm (xa-aead-ldq (if poly (xa-asm a4 (add-ri 1 48)) a4) 0 4 960) (sub-ri 0 1)) 4 960 0))
+         (a6 (xa-asm a5 (jcc "ne" (cat p "_rnd")))))
+    (xa-aead-cc8-fin (if poly (xa-asm (xa-aead-poly-blk (xa-aead-poly-blk a6 1 0 fast) 1 16 fast) (add-ri 1 32)) a6) ks)))
+
+;; Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15.
+(def- xa-aead-cc8-ld (acc)
   (let* ((a0 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld acc 0 4 0) 1 4 32) 2 4 64) 3 4 96))
          (a1 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a0 4 4 0) 5 4 32) 6 4 64) 7 4 128))
-         (a2 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a1 8 4 0) 9 4 32) 10 4 64) 11 4 160))
-         (a3 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a2 12 4 0) 13 4 32) 14 4 64) 15 4 192))
-         (a4 (xa-aead-cc8-dround (xa-asm (xa-aead-stq (xa-asm a3 (mov-ri 0 10)) 4 960 0) (label (cat p "_rnd"))) poly fast))
-         (a5 (xa-aead-stq (xa-asm (xa-aead-ldq (if poly (xa-asm a4 (add-ri 1 48)) a4) 0 4 960) (sub-ri 0 1)) 4 960 0))
-         (a6 (xa-asm a5 (jcc "ne" (cat p "_rnd"))))
-         (a7 (if poly (xa-asm (xa-aead-poly-blk (xa-aead-poly-blk a6 1 0 fast) 1 16 fast) (add-ri 1 32)) a6))
-         (a8 (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-yst a7 4 320 15) 0 15 ks) 1 15 ks) 2 15 ks))
-         (a9 (xa-aead-cc8-out (xa-aead-yld a8 15 4 320) 3 0 ks)))
-    (xa-aead-cc8-step-ctrs a9 96)))
+         (a2 (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a1 8 4 0) 9 4 32) 10 4 64) 11 4 160)))
+    (xa-aead-yld (xa-aead-yld (xa-aead-yld (xa-aead-yld a2 12 4 0) 13 4 32) 14 4 64) 15 4 192)))
 
-;; Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+;; Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks.
+(def- xa-aead-cc8-fin (acc ks)
+  (let ((a8 (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-cc8-out (xa-aead-yst acc 4 320 15) 0 15 ks) 1 15 ks) 2 15 ks)))
+    (xa-aead-cc8-step-ctrs (xa-aead-cc8-out (xa-aead-yld a8 15 4 320) 3 0 ks) 96)))
+
+;; Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
 ;; pad s at `[rsp + 936..951]`, and h = 0.
-(def- xa-aead-cc8-poly-key (acc)
-  (let* ((a0 (xa-aead-ldq (xa-aead-ldq acc 0 7 72) 11 0 0))
-         (a1 (xa-aead-ldq (xa-asm a0 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 0 8))
+(def- xa-aead-cc8-poly-key (acc off)
+  (let* ((a0 (xa-aead-ldq acc 11 4 off))
+         (a1 (xa-aead-ldq (xa-asm a0 (mov-ri 8 1152921487695413247) (and-rr 11 8)) 9 4 (+ off 8)))
          (a2 (xa-aead-stq (xa-asm a1 (mov-ri 8 1152921487695413244) (and-rr 9 8)) 4 920 9))
          (a3 (xa-aead-stq (xa-asm a2 (mov-rr 10 9) (shr-ri 10 2) (add-rr 10 9)) 4 928 10))
-         (a4 (xa-aead-stq (xa-aead-ldq (xa-aead-stq (xa-aead-ldq a3 8 0 16) 4 936 8) 8 0 24) 4 944 8)))
+         (a4 (xa-aead-stq (xa-aead-ldq (xa-aead-stq (xa-aead-ldq a3 8 4 (+ off 16)) 4 936 8) 8 4 (+ off 24)) 4 944 8)))
     (xa-asm a4 (xor-rr 14 14) (xor-rr 3 3) (xor-rr 5 5))))
 
-;; Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h.
+;; Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks; then in_len <= 448 branches to
+;; `.Lcc_small`, in_len >= 512 to `.Lcc_vg` (block 0 stitched into batch 0; an open goes on to `.Lcc_mb`), and 449..511
+;; falls through (`.Lcc_mb`).
 (def- xa-aead-cc8-setup (acc)
-  (let* ((a0 (xa-aead-stq (xa-asm acc (label "rt_aead_chacha20_avx2") (push 3) (push 5) (push 14) (sub-ri 4 992))
+  (let* ((a0 (xa-aead-stq (xa-asm acc (label "rt_aead_chacha20_avx2") (push 3) (push 5) (push 14) (sub-ri 4 2272))
                4 912 7))
          (a1 (xa-aead-store-u32s a0 0 0 '(1634760805 857760878 2036477234 1797285236
                                           1634760805 857760878 2036477234 1797285236)))
@@ -1532,14 +1543,24 @@
                                             16777986 84150022 151522058 218894094)))
          (a10 (xa-aead-store-u32s a9 0 256 '(33619971 100992007 168364043 235736079
                                              33619971 100992007 168364043 235736079))))
-    (xa-aead-cc8-poly-key (xa-aead-store-u32s a10 0 288 '(8 0 0 0 8 0 0 0)))))
+    (xa-asm (xa-aead-ldq (xa-aead-store-u32s a10 0 288 '(8 0 0 0 8 0 0 0)) 8 7 40)
+      (cmp-ri 8 448) (jcc "be" ".Lcc_small") (cmp-ri 8 512) (jcc "ae" ".Lcc_vg"))))
 
-;; Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
-;; remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
-(def- xa-aead-cc8-aad (acc)
-  (let* ((a0 (xa-aead-ldq (xa-aead-ldq acc 1 7 16) 6 7 24))
-         (a1 (xa-aead-ldq (xa-aead-poly-buf a0 ".Lcc_aad") 0 4 912))
-         (a2 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a1 6 0 32) 7 0 48) 8 0 40))
+;; in_len <= 448: block 7's counter 8 -> 0, so one keystream batch gives blocks 1..7 at `[rsp + 384..831]` and block 0
+;; (the OTK) at `[rsp + 832]`; then the AAD pass and the shared tail XOR (zero scalar block-0 call).
+(def- xa-aead-cc8-small (acc)
+  (let ((a0 (xa-aead-cc8-batch (xa-asm acc (label ".Lcc_small") (mov-ri 0 0) (mov-mr32 4 208 0)) ".Lcc_bs" nil t nil)))
+    (xa-asm (xa-aead-ldq (xa-aead-cc8-aad (xa-aead-cc8-poly-key a0 832) ".Lcc_saad") 0 4 952)
+      (cmp-ri 0 0) (jcc "e" ".Lcc_hrest") (jmp ".Lcc_tgo"))))
+
+;; Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
+;; out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+(def- xa-aead-cc8-aad (acc p)
+  (xa-aead-cc8-io (xa-aead-poly-buf (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq acc 7 4 912) 1 7 16) 6 7 24) p)))
+
+;; Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
+(def- xa-aead-cc8-io (acc)
+  (let* ((a2 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq acc 0 4 912) 6 0 32) 7 0 48) 8 0 40))
          (a3 (xa-aead-ldq (xa-asm (xa-aead-stq a2 4 952 8) (mov-rr 1 7)) 8 0 64)))
     (xa-aead-stq (xa-asm a3 (test-rr 8 8) (cmovcc "ne" 1 6)) 4 968 1)))
 
@@ -1547,36 +1568,24 @@
 (def- xa-aead-cc8-advance (acc)
   (xa-aead-stq (xa-asm (xa-aead-ldq (xa-asm acc (add-ri 6 512) (add-ri 7 512)) 0 4 952) (sub-ri 0 512)) 4 952 0))
 
-;; Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
-;; that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+;; Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2), entered after the stitched first batch
+;; (`.Lcc_vg`): each batch hashes the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
 (def- xa-aead-cc8-bulk (acc p fast)
-  (let* ((a0 (xa-asm (xa-aead-ldq acc 0 4 952) (cmp-ri 0 512) (jcc "b" ".Lcc_tail")))
-         (a1 (xa-aead-cc8-advance (xa-aead-cc8-batch a0 (cat p "_b0") nil nil fast)))
-         (a2 (xa-asm (xa-aead-ldq (xa-asm a1 (label (cat p "_loop"))) 0 4 952) (cmp-ri 0 512) (jcc "b" ".Lcc_tail"))))
+  (let ((a2 (xa-asm (xa-aead-ldq (xa-asm acc (label (cat p "_loop"))) 0 4 952) (cmp-ri 0 512) (jcc "b" ".Lcc_tail"))))
     (xa-asm (xa-aead-cc8-advance (xa-aead-cc8-batch a2 (cat p "_b1") t nil fast)) (jmp (cat p "_loop")))))
 
 ;; Emit the 1..511-byte tail (one keystream batch into `[rsp + 384]`, XOR 8 then 1 bytes at a time), the remaining
 ;; ciphertext hash from rcx to the end, and the length block.
 (def- xa-aead-cc8-tail (acc)
   (let* ((a0 (xa-asm (xa-aead-ldq (xa-asm acc (label ".Lcc_tail")) 0 4 952) (cmp-ri 0 0) (jcc "e" ".Lcc_hrest")))
-         (a1 (xa-asm (xa-aead-ldq (xa-aead-cc8-batch a0 ".Lcc_bt" nil t nil) 0 4 952)
-               (mov-rr 9 4) (add-ri 9 384)
-               (label ".Lcc_t8") (cmp-ri 0 8) (jcc "b" ".Lcc_t1")
-               (mov-rm 10 6 0)))
-         (a2 (xa-asm (xa-aead-xorq-m a1 10 9 0)
-               (mov-mr 7 0 10) (add-ri 6 8) (add-ri 7 8) (add-ri 9 8) (sub-ri 0 8) (jmp ".Lcc_t8")
-               (label ".Lcc_t1") (cmp-ri 0 0) (jcc "e" ".Lcc_hrest")
-               (label ".Lcc_t1l")
-               (movzx-rm8 10 6 0) (movzx-rm8 2 9 0) (xor-rr 10 2) (mov-mr8 7 0 10)
-               (add-ri 6 1) (add-ri 7 1) (add-ri 9 1) (sub-ri 0 1) (jcc "ne" ".Lcc_t1l")
-               (label ".Lcc_hrest")))
+         (a2 (xa-simd-ks-tail (xa-aead-cc8-batch a0 ".Lcc_bt" nil t nil) ".Lcc_txor" 952 384 ".Lcc_hrest"))
          (a3 (xa-aead-ldq (xa-aead-addq-m (xa-aead-ldq (xa-aead-ldq a2 0 4 912) 6 0 40) 6 4 968) 0 4 912))
          (a4 (xa-aead-poly-buf (xa-asm a3 (sub-rr 6 1)) ".Lcc_ct"))
          (a5 (xa-aead-ldq (xa-aead-stq (xa-aead-ldq (xa-aead-ldq a4 0 4 912) 8 0 24) 4 896 8) 8 0 40)))
     (xa-aead-poly-blk (xa-aead-stq a5 4 904 8) 4 896 nil)))
 
-;; Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
-;; wipe, `vzeroall`, scratch GPR clears and the epilogue.
+;; Emit the final reduction, tag store (seal) or constant-time compare (open: a match decrypts at `.Lcc_dec` and comes
+;; back with r8 = 1, a mismatch returns 0 with the output untouched), frame wipe, `vzeroall`, GPR clears, epilogue.
 (def- xa-aead-cc8-final (acc)
   (let* ((a0 (xa-aead-adc-ri8 (xa-asm acc (mov-rr 8 14) (add-ri 8 5) (mov-rr 9 3)) 9 0))
          (a1 (xa-asm (xa-aead-adc-ri8 a0 5 0) (shr-ri 5 2) (cmovcc "ne" 14 8) (cmovcc "ne" 3 9)))
@@ -1584,25 +1593,20 @@
          (a3 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a2 0 4 912) 2 0 56) 8 0 64))
          (a4 (xa-asm (xa-aead-stq (xa-aead-stq (xa-asm a3 (test-rr 8 8) (jcc "ne" ".Lcc_chk")) 2 0 14) 2 8 3)
                (mov-ri 8 1) (jmp ".Lcc_exit") (label ".Lcc_chk")))
-         (a5 (xa-asm (xa-aead-xorq-m (xa-aead-xorq-m a4 14 2 0) 3 2 8) (mov-ri 8 1) (or-rr 14 3) (jcc "e" ".Lcc_exit")))
-         (a6 (xa-asm (xa-aead-ldq (xa-aead-ldq a5 1 0 40) 7 0 48) (xor-rr 0 0)))
-         (a7 (xa-aead-wipe-frame (xa-asm (xa-aead-emit-bytes a6 '(243 170)) (xor-rr 8 8) (label ".Lcc_exit") (vpxor-yyy 0 0 0)) 0 31)))
+         (a5 (xa-asm (xa-aead-xorq-m (xa-aead-xorq-m a4 14 2 0) 3 2 8) (xor-rr 8 8) (or-rr 14 3) (jcc "e" ".Lcc_dec")))
+         (a7 (xa-aead-wipe-frame (xa-asm a5 (label ".Lcc_exit") (vpxor-yyy 0 0 0)) 0 31)))
     (xa-asm (xa-aead-vzeroall a7)
       (mov-rr 0 8)
-      (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2)
-      (add-ri 4 992)
+      (xor-rr 11 11) (xor-rr 10 10) (xor-rr 9 9) (xor-rr 8 8) (xor-rr 2 2) (xor-rr 1 1) (xor-rr 6 6) (xor-rr 7 7)
+      (add-ri 4 2272)
       (pop 14) (pop 5) (pop 3)
       (ret))))
 
 ;; Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
 (def- xa-rt-aead-chacha20-onto (acc)
-  (let ((a0 (xa-aead-ldq (xa-aead-cc8-aad (xa-aead-cc8-setup acc)) 0 4 912)))
-    (xa-aead-cc8-final
-      (xa-aead-cc8-tail
-        (xa-aead-cc8-bulk
-          (xa-asm (xa-aead-cc8-bulk (xa-asm (xa-aead-ldq a0 0 0 80) (test-ri 0 16) (jcc "e" ".Lcc_avx2")) ".Lcz" t)
-            (label ".Lcc_avx2"))
-          ".Lcc" nil)))))
+  (let ((a0 (xa-simd-cc8-mid (xa-aead-cc8-setup acc))))
+    (xa-simd-cc8-dec (xa-simd-cc8-vg (xa-aead-cc8-small (xa-aead-cc8-final
+      (xa-aead-cc8-tail (xa-aead-cc8-bulk (xa-aead-cc8-bulk a0 ".Lcz" t) ".Lcc" nil))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. BMI2 + AVX SHA-512 compressor (rt_sha512_hw_probe, rt_sha512_blocks_hw)
