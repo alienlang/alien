@@ -2521,10 +2521,12 @@ def xa_be_x64_pp_flags_dead_p(xs, fuel: int):
             al_num_eq(op, 191) or
             al_num_eq(op, 135) or
             al_num_eq(op, 136) or
+            al_num_eq(op, 137) or
             al_num_eq(op, 142) or
             al_num_eq(op, 143) or
             al_num_eq(op, 144) or
             al_num_eq(op, 148) or
+            al_num_eq(op, 183) or
             al_num_eq(op, 187) or
             al_num_eq(op, 188) or
             al_num_eq(op, 245) or
