@@ -954,6 +954,58 @@
                      (funcall covers-p jn 1073741823 1073741825))))
     (and ok-h1-cfg ok-h1-obj ok-h2 ok-m12 ok-m5)))
 
+;; Find 0-based index of section `nm` in `ss`, or `-1`.
+(def- find-sec-idx ((ss (list od/DecSec)) (nm str) (i i64)) -> i64
+  (cond ((null ss) -1) ((equal (od/decsec-name (car ss)) nm) i) (t (find-sec-idx (cdr ss) nm (fx+ i 1)))))
+
+;; Group 12: Round-2 3-LLM audit fixes (AVRange32 in aval-eq-bounds, NZCmp operand invalidation on write/subs,
+;; aval-join lower-bound widening residue class, canonical ELF .rodata pow2 alignment & STT_OBJECT symbol type).
+(def- t-r2-3llm-fixes ((fp sc/Program) (fp-e str)) -> bool
+  (let* (;; 1. Neon CRIT-1 + Sol HIGH-1: `cmp w3, #0; b.ne exit; cmp x3, x3; b.ne exit; add x8, x0, x3; ldr w9, [x8]`
+         (e-r32-eq (list (enc/enc-subs-imm 0 31 3 0 0) (enc/enc-bcond (enc/CC-NE) 5)
+                         (enc/enc-subs-reg 1 31 3 3) (enc/enc-bcond (enc/CC-NE) 3)
+                         (enc/enc-add-reg 1 8 0 3) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         (ok-1 (neg-fn-flow "_process" fp e-r32-eq "unproven"))
+         ;; 2. Opus HIGH-1 + Sol HIGH-2: stale NZCmp after overwriting compared register or `subs x6, x6, x5`.
+         (e-nz-ld0 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 0 0)
+                         (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
+         (e-nz-ld1 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 1 0)
+                         (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
+         (e-nz-subs (list (enc/enc-movz 1 5 64 0) (enc/enc-subs-reg 1 6 6 5) (enc/enc-bcond (enc/CC-NE) 3)
+                          (enc/enc-sub-imm 1 7 6 64 0) (enc/enc-ldr-reg 0 9 0 7) (enc/enc-ret 30)))
+         (ok-2 (and (neg-fn-flow "_prefault" fp e-nz-ld0 "unproven")
+                    (neg-fn-flow "_process" fp e-nz-ld1 "unproven")
+                    (neg-fn-flow "_prefault" fp e-nz-subs "unproven")))
+         ;; 3. Neon MED-1 + Sol HIGH-3: `aval-join` lower-bound widening preserves `x == lo (mod st)` residue class.
+         (res-ok-p
+           (lambda ((v av/AVal)) -> bool
+             (match v
+               ((av/AVRange wlo whi wst _)
+                (and (fx<= wlo 1) (fx>= whi 9) (fx> wst 0)
+                     (fx= (fxmod (fx- 1 wlo) wst) 0)
+                     (fx= (fxmod (fx- 5 wlo) wst) 0)
+                     (fx= (fxmod (fx- 9 wlo) wst) 0)))
+               (_ nil))))
+         (j1 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 5 4 0) t))
+         (j2 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 13 4 0) t))
+         (ok-3 (and (funcall res-ok-p j1) (funcall res-ok-p j2)))
+         ;; 4. Sol MED-1 + Neon LOW-2: non-power-of-two `.rodata` alignment (80) & non-STT_OBJECT `.rodata` symbol.
+         (ok-4
+           (match (od/decode-elf64-reloc fp-e)
+             ((res/Err _) nil)
+             ((res/Ok eobj)
+              (let* ((secs (od/decobj-secs eobj))
+                     (ro-si (find-sec-idx secs ".rodata" 0))
+                     (s-sym (find-sec secs ".symtab"))
+                     (sy-ro (find-sym (od/decobj-syms eobj) "Lconst_ct64"))
+                     (shoff (rd32 fp-e 40))
+                     (e-bad-al (if (fx< ro-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* ro-si 64) 48)) 80)))
+                     (e-bad-ty (if (or (null s-sym) (null sy-ro)) ""
+                                 (patch-byte fp-e (fx+ (od/decsec-offset s-sym) (fx+ (fx* (od/decsym-idx sy-ro) 24) 4)) 2))))
+                (and (neg-elf fp e-bad-al "power-of-two")
+                     (neg-elf fp e-bad-ty "must be STT_OBJECT")))))))
+    (and ok-1 ok-2 ok-3 ok-4)))
+
 ;; Return 0 when all groups pass, else 1-based index of first failing group.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
@@ -980,5 +1032,6 @@
             (t-neg-w32-views (kw1/w1-gain-mix t))
             (t-neg-protocol-w32 (kw1/w1-gain-mix t))
             (t-neg-h1-ro-const-ranges)
-            (t-3llm-audit-fixes fp fp-e fp-m))
+            (t-3llm-audit-fixes fp fp-e fp-m)
+            (t-r2-3llm-fixes fp fp-e))
       1)))
