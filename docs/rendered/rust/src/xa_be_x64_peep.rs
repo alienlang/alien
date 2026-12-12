@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2784,6 +2784,553 @@ pub fn xa_be_x64_peep_arm_14(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, 
         let km1 = (if const_m.is_none() { None } else { xa_be_x64_peep_al_del_const(d, const_m, None) });
         let lf1 = xa_be_x64_peep_flags_on_def(last_flags, d);
         xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
+    }
+}
+
+/// R2/R3 post-liveness micro-peepholes (relocated from xa_be_x64_opts_b.aln to keep < 3000 LOC).
+/// True when `tgt` appears at the head of `xs` separated only by labels/alignment/NOP metadata.
+// local
+fn xa_be_x64_pp_lead_lbl_p(xs: Val, tgt: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if ((head(head(xs)) == 0) && (nth(1, head(xs)) == tgt)) {
+        true
+    } else if ((head(head(xs)) == 0) ||
+        (head(head(xs)) == 50) ||
+        (head(head(xs)) == 51) ||
+        (head(head(xs)) == 191)) {
+        xa_be_x64_pp_lead_lbl_p(tail(xs), tgt)
+    } else {
+        None
+    }
+}
+
+/// R2 post-liveness micro-peepholes: returns `(cons rev-emitted rest)` or nil.
+/// Rules (15)-(16) strictly require full 128-bit `op 97` (`movupd-xm` load) and `op 152` (`movapd` move) for EVERY matched
+/// copy (never scalar `op 94`/`95`), guaranteeing bit-for-bit identical 128-bit exit states for both `r` and `xmm15`.
+/// Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
+pub fn xa_be_x64_pp_try_r2(ins: Val, r1: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    let op = head(ins);
+    if (((op == 5) || (op == 6)) &&
+        al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
+        pairp(r1) &&
+        (head(head(r1)) == 7) &&
+        al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(r1))))) &&
+        al_truthy(&(xa_be_x64_pp_lead_lbl_p(tail(r1), nth(2, ins))))) {
+        cons(vec![vec![5, xa_be_x64_invert_cc(nth(1, ins)), nth(1, head(r1))]], tail(r1))
+    } else if ((op == 94) &&
+        pairp(r1) &&
+        (head(head(r1)) == 90) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins))) {
+        cons(vec![vec![90, nth(1, ins), nth(2, ins)]], tail(r1))
+    } else if ((op == 152) &&
+        (!(nth(1, ins) == nth(2, ins))) &&
+        pairp(r1) &&
+        (head(head(r1)) == 90) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        al_truthy(&(xa_be_x64_pp_xmm_hi_dead_m(al_wrap((1 << (nth(1, ins) & 63))), tail(r1), 32)))) {
+        cons(vec![vec![90, nth(1, ins), nth(2, ins)]], tail(r1))
+    } else if ((op == 97) &&
+        (!(nth(1, ins) == 15)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 152) &&
+        (nth(1, head(r1)) == 15) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 152) &&
+        (nth(1, head(tail(r1))) == nth(1, ins)) &&
+        (!(nth(2, head(tail(r1))) == 15)) &&
+        (!(nth(2, head(tail(r1))) == nth(1, ins))) &&
+        pairp(tail(tail(r1))) &&
+        (nth(1, head(tail(tail(r1)))) == nth(1, ins)) &&
+        (nth(2, head(tail(tail(r1)))) == 15) &&
+        al_truthy(&({
+            let xo = head(head(tail(tail(r1))));
+            (
+                (xo == 86) ||
+                (
+                    (xo == 87) ||
+                    ((xo == 88) || ((xo == 89) || ((xo == 99) || ((xo == 100) || ((xo == 194) || (xo == 208))))))
+                )
+            )
+        }))) {
+        cons(vec![vec![op, 15, nth(2, ins), nth(3, ins)]], tail(r1))
+    } else if ((op == 152) &&
+        (!(nth(1, ins) == 15)) &&
+        (!(nth(2, ins) == 15)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 101) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 152) &&
+        (nth(1, head(tail(r1))) == 15) &&
+        (nth(2, head(tail(r1))) == nth(1, ins)) &&
+        pairp(tail(tail(r1))) &&
+        (head(head(tail(tail(r1)))) == 152) &&
+        (nth(1, head(tail(tail(r1)))) == nth(1, ins)) &&
+        (!(nth(2, head(tail(tail(r1)))) == 15)) &&
+        (!(nth(2, head(tail(tail(r1)))) == nth(1, ins))) &&
+        pairp(tail(tail(tail(r1)))) &&
+        (head(head(tail(tail(tail(r1))))) == 100) &&
+        (nth(1, head(tail(tail(tail(r1))))) == nth(1, ins)) &&
+        (nth(2, head(tail(tail(tail(r1))))) == 15)) {
+        cons(vec![vec![101, 15, 15], vec![152, 15, nth(2, ins)]], tail(tail(r1)))
+    } else if ((op == 135) &&
+        pairp(r1) &&
+        (head(r1) == vec![145, 32, nth(1, ins), nth(1, ins)]) &&
+        pairp(tail(r1)) &&
+        (head(tail(r1)) == vec![28, nth(1, ins), nth(1, ins)]) &&
+        pairp(tail(tail(r1))) &&
+        ((head(head(tail(tail(r1)))) == 5) || (head(head(tail(tail(r1)))) == 6)) &&
+        al_truthy(&({
+            let cc = nth(1, head(tail(tail(r1))));
+            let r = nth(1, ins);
+            let tgt = nth(2, head(tail(tail(r1))));
+            al_or(
+                if (cc == "ne") {
+                    al_or(
+                        xa_be_x64_pp_dead_at_lbl_p(r, tgt, lt_m, single_ret_p),
+                        || xa_be_x64_pp_lbl_overwrites_p(r, tgt, lt_m)
+                    )
+                } else {
+                    None
+                },
+                || if (cc == "e") {
+                    if al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(tail(tail(r1))), 16))) {
+                        xa_be_x64_pp_overwrites_soon_sr_p(r, tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            )
+        }))) {
+        cons(vec![ins], tail(r1))
+    } else if ((op == 1) &&
+        (!(nth(1, ins) == nth(2, ins))) &&
+        pairp(r1) &&
+        (head(r1) == vec![61, nth(1, ins)]) &&
+        pairp(tail(r1)) &&
+        (head(tail(r1)) == vec![28, nth(2, ins), nth(2, ins)]) &&
+        pairp(tail(tail(r1))) &&
+        (head(head(tail(tail(r1)))) == 140) &&
+        ((nth(1, head(tail(tail(r1)))) == "s") || (nth(1, head(tail(tail(r1)))) == "l")) &&
+        al_truthy(&({
+            let neg = nth(1, ins);
+            let x = nth(2, ins);
+            let c = nth(2, head(tail(tail(r1))));
+            let r4 = tail(tail(tail(r1)));
+            if (!(c == x)) {
+                if (!(c == neg)) {
+                    if pairp(r4) {
+                        if (head(r4) == vec![141, c]) {
+                            if pairp(tail(r4)) {
+                                if (head(tail(r4)) == vec![28, c, c]) {
+                                    if pairp(tail(tail(r4))) {
+                                        if (head(head(tail(tail(r4)))) == 1) {
+                                            if (nth(2, head(tail(tail(r4)))) == x) {
+                                                {
+                                                    let dst = nth(1, head(tail(tail(r4))));
+                                                    let r7 = tail(tail(tail(r4)));
+                                                    if (!(dst == x)) {
+                                                        if (!(dst == neg)) {
+                                                            if (!(dst == c)) {
+                                                                if pairp(r7) {
+                                                                    if (head(r7) == vec![76, "ne", dst, neg]) {
+                                                                        if al_truthy(&(xa_be_x64_pp_r2_flags_dead_p(tail(r7), 16))) {
+                                                                            if al_truthy(&(xa_be_x64_pp_r2_dead_p(c, tail(r7), lt_m, 40))) {
+                                                                                xa_be_x64_pp_r2_dead_p(neg, tail(r7), lt_m, 40)
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let x = nth(2, ins);
+        let r4 = tail(tail(tail(r1)));
+        let dst = nth(1, head(tail(tail(r4))));
+        let r8 = tail(tail(tail(tail(r4))));
+        cons(vec![vec![76, "s", dst, x], vec![61, dst], vec![1, dst, x]], r8)
+    } else if ((op == 140) &&
+        al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
+        pairp(r1) &&
+        (head(r1) == vec![141, nth(2, ins)]) &&
+        pairp(tail(r1)) &&
+        (head(tail(r1)) == vec![28, nth(2, ins), nth(2, ins)])) {
+        xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, single_ret_p)
+    } else {
+        None
+    }
+}
+
+/// Flags-dead check extending `xa-be-x64-pp-flags-dead-p` with `op 61` (`neg-r`, which overwrites all RFLAGS).
+// local
+fn xa_be_x64_pp_r2_flags_dead_p(xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else if (head(head(xs)) == 61) {
+        true
+    } else if (head(head(xs)) == 1) {
+        xa_be_x64_pp_r2_flags_dead_p(tail(xs), al_wrap((fuel - 1)))
+    } else {
+        xa_be_x64_pp_flags_dead_p(xs, fuel)
+    }
+}
+
+/// Strictly tail-recursive worklist dead-GPR check (handles callee-saved GPRs + CFG cycles via `seen` label map).
+// local
+fn xa_be_x64_pp_r2_dead_wl(r: i64, xs: Val, wl: Val, seen: Val, lt_m: Val, fuel: i64) -> Val {
+    if (fuel <= 0) {
+        None
+    } else if xs.is_none() {
+        if wl.is_none() {
+            true
+        } else {
+            xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, fuel)
+        }
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 2) && (nth(1, ins) == r) && (!(nth(2, ins) == r))) ||
+            ((op == 4) && (nth(1, ins) == r)) ||
+            ((op == 1) && (nth(1, ins) == r) && (!(nth(2, ins) == r))) ||
+            ((op == 135) && (nth(1, ins) == r) && (!(nth(2, ins) == r))) ||
+            ((op == 120) && (nth(1, ins) == r) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) ||
+            ((op == 19) && (nth(1, ins) == r)) ||
+            (((op == 27) || (op == 163)) && (nth(1, ins) == r) && (nth(2, ins) == r)) ||
+            ((op == 140) && (nth(2, ins) == r) && pairp(tail(xs)) && (head(tail(xs)) == vec![141, r]))) {
+            if wl.is_none() {
+                true
+            } else {
+                xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 19) && (!(nth(1, ins) == r))) {
+            xa_be_x64_pp_r2_dead_wl(r, tail(xs), wl, seen, lt_m, al_wrap((fuel - 1)))
+        } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
+            if ((r == 1) || (r == 2) || (r == 6) || (r == 7) || (r == 8) || (r == 9)) {
+                None
+            } else if wl.is_none() {
+                true
+            } else {
+                xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, al_wrap((fuel - 1)))
+            }
+        } else if (op == 7) {
+            let lbl = nth(1, ins);
+            if seen.contains_key(lbl) {
+                if wl.is_none() {
+                    true
+                } else {
+                    xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, al_wrap((fuel - 1)))
+                }
+            } else {
+                let t1 = lt_m.get(lbl);
+                if t1.is_none() {
+                    None
+                } else {
+                    xa_be_x64_pp_r2_dead_wl(r, t1, wl, map_put(seen, lbl, true), lt_m, al_wrap((fuel - 1)))
+                }
+            }
+        } else if (op == 0) {
+            let lbl = nth(1, ins);
+            if seen.contains_key(lbl) {
+                if wl.is_none() {
+                    true
+                } else {
+                    xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, al_wrap((fuel - 1)))
+                }
+            } else {
+                xa_be_x64_pp_r2_dead_wl(r, tail(xs), wl, map_put(seen, lbl, true), lt_m, al_wrap((fuel - 1)))
+            }
+        } else if ((op == 50) || (op == 51) || (op == 191)) {
+            xa_be_x64_pp_r2_dead_wl(r, tail(xs), wl, seen, lt_m, al_wrap((fuel - 1)))
+        } else if (op == 21) {
+            if ((r == 6) || (r == 7) || (r == 9) || (r == 10) || (r == 11)) {
+                if wl.is_none() {
+                    true
+                } else {
+                    xa_be_x64_pp_r2_dead_wl(r, head(wl), tail(wl), seen, lt_m, al_wrap((fuel - 1)))
+                }
+            } else {
+                None
+            }
+        } else if (((op == 5) || (op == 6)) && (xa_list_len(wl) < 10)) {
+            let lbl = nth(2, ins);
+            if seen.contains_key(lbl) {
+                xa_be_x64_pp_r2_dead_wl(r, tail(xs), wl, seen, lt_m, al_wrap((fuel - 1)))
+            } else {
+                let t1 = lt_m.get(lbl);
+                if t1.is_none() {
+                    None
+                } else {
+                    xa_be_x64_pp_r2_dead_wl(r, tail(xs), cons(t1, wl), map_put(seen, lbl, true), lt_m, al_wrap((fuel - 1)))
+                }
+            }
+        } else if ((op == 5) || (op == 6) || (op == 8) || (op == 9)) {
+            None
+        } else {
+            let m = xa_be_x64_ccw_ins_gpr_mask(ins);
+            if ((m >= 0) && ((m & al_wrap((1 << (r & 63)))) == 0)) {
+                xa_be_x64_pp_r2_dead_wl(r, tail(xs), wl, seen, lt_m, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// local
+fn xa_be_x64_pp_r2_dead_p(r: i64, xs: Val, lt_m: Val, fuel: i64) -> Val {
+    xa_be_x64_pp_r2_dead_wl(r, xs, None, HashMap::new(), lt_m, al_wrap((fuel * 3)))
+}
+
+/// Straight-line XMM dead check: true when XMM `x` is fully overwritten (load/movdqa/movupd/movsd-rm/pxor) before any read.
+// local
+fn xa_be_x64_pp_xmm_dead_p(x: i64, xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 95) || (op == 97)) {
+            if (nth(1, ins) == x) {
+                true
+            } else {
+                xa_be_x64_pp_xmm_dead_p(x, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if (op == 152) {
+            if (nth(2, ins) == x) {
+                None
+            } else if (nth(1, ins) == x) {
+                true
+            } else {
+                xa_be_x64_pp_xmm_dead_p(x, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 86) ||
+            (op == 87) ||
+            (op == 88) ||
+            (op == 89) ||
+            (op == 90) ||
+            (op == 94) ||
+            (op == 99) ||
+            (op == 100) ||
+            (op == 101) ||
+            (op == 102) ||
+            (op == 194) ||
+            (op == 208) ||
+            (op == 209)) {
+            if ((nth(1, ins) == x) || (nth(2, ins) == x)) {
+                None
+            } else {
+                xa_be_x64_pp_xmm_dead_p(x, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 96) || (op == 98)) {
+            if (nth(3, ins) == x) {
+                None
+            } else {
+                xa_be_x64_pp_xmm_dead_p(x, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 0) || (op == 50) || (op == 51) || (op == 191)) {
+            xa_be_x64_pp_xmm_dead_p(x, tail(xs), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact 16-bit bitmask straight-line XMM upper-lane dead check (tracks every `(152 d s)` copy into bitmask `mk`;
+/// succeeds ONLY when every bit in `mk` is fully overwritten before any packed/upper-lane read!).
+// local
+fn xa_be_x64_pp_xmm_hi_dead_m(mk: i64, xs: Val, fuel: i64) -> Val {
+    if (mk == 0) {
+        true
+    } else if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 95) || (op == 97)) {
+            xa_be_x64_pp_xmm_hi_dead_m((mk & (65535 ^ al_wrap((1 << (nth(1, ins) & 63))))), tail(xs), al_wrap((fuel - 1)))
+        } else if (op == 152) {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            let db = al_wrap((1 << (d & 63)));
+            let sb = al_wrap((1 << (s & 63)));
+            let mk1 = (if (!((mk & sb) == 0)) { (mk | db) } else { (mk & (65535 ^ db)) });
+            xa_be_x64_pp_xmm_hi_dead_m(mk1, tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 86) || (op == 87) || (op == 88) || (op == 89) || (op == 90) || (op == 94) || (op == 96)) {
+            xa_be_x64_pp_xmm_hi_dead_m(mk, tail(xs), al_wrap((fuel - 1)))
+        } else if (op == 101) {
+            let db = al_wrap((1 << (nth(1, ins) & 63)));
+            xa_be_x64_pp_xmm_hi_dead_m((mk & (65535 ^ db)), tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 99) || (op == 100) || (op == 102) || (op == 194) || (op == 208) || (op == 209)) {
+            if (!((mk & (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))) == 0)) {
+                None
+            } else {
+                xa_be_x64_pp_xmm_hi_dead_m(mk, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if (op == 98) {
+            if (!((mk & al_wrap((1 << (nth(3, ins) & 63)))) == 0)) {
+                None
+            } else {
+                xa_be_x64_pp_xmm_hi_dead_m(mk, tail(xs), al_wrap((fuel - 1)))
+            }
+        } else if ((op == 0) || (op == 50) || (op == 51) || (op == 191)) {
+            xa_be_x64_pp_xmm_hi_dead_m(mk, tail(xs), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Standalone R2 post-liveness micro-peephole loop; tracks `chg` so `xa-be-x64-pp-r2-pass` preserves pointer identity when unchanged.
+pub fn xa_be_x64_pp_r2_loop(xs: Val, lt_m: Val, acc: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        cons((if al_truthy(&(chg)) { reverse(acc) } else { None }), chg)
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        let dead_sc = if (head(ins) == 140) {
+            if pairp(r1) {
+                if (head(head(r1)) == 141) {
+                    if (nth(2, ins) == nth(1, head(r1))) {
+                        xa_be_x64_pp_r2_dead_p(nth(2, ins), tail(r1), lt_m, 40)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(dead_sc)) {
+            xa_be_x64_pp_r2_loop(tail(r1), lt_m, acc, true)
+        } else {
+            let m = xa_be_x64_pp_try_r2(ins, r1, lt_m, None);
+            if (!m.is_none()) {
+                xa_be_x64_pp_r2_loop(tail(m), lt_m, append(head(m), acc), true)
+            } else {
+                xa_be_x64_pp_r2_loop(r1, lt_m, cons(ins, acc), chg)
+            }
+        }
+    }
+}
+
+/// Standalone R2 post-liveness micro-peephole pass (up to 2 rounds so dead `setcc` drop unlocks `abs(x)` fusion).
+pub fn xa_be_x64_pp_r2_pass(ir: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let lt1 = xa_be_x64_pp_lbl_tails(ir, HashMap::new());
+        let r1 = xa_be_x64_pp_r2_loop(ir, lt1, None, None);
+        if (!al_truthy(&(tail(r1)))) {
+            ir
+        } else {
+            let ir1 = head(r1);
+            let r2 = xa_be_x64_pp_r2_loop(ir1, xa_be_x64_pp_lbl_tails(ir1, HashMap::new()), None, None);
+            if al_truthy(&(tail(r2))) {
+                head(r2)
+            } else {
+                ir1
+            }
+        }
+    }
+}
+
+/// Match `[0..2 non-flag mov-rr/mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when post-cmov
+/// flags are dead; returns `(cons rev-emitted rest)` or nil.
+// local
+fn xa_be_x64_pp_try_setcc_cmov(cc: Val, c: i64, xs: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    xa_be_x64_pp_scm_loop(cc, c, xs, 0, None, lt_m, single_ret_p)
+}
+
+/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+// local
+fn xa_be_x64_pp_scm_loop(cc: Val, c: i64, xs: Val, k: i64, mid: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 76) &&
+            ((nth(1, ins) == "ne") || (nth(1, ins) == "e")) &&
+            (!(nth(2, ins) == c)) &&
+            (!(nth(3, ins) == c)) &&
+            al_truthy(&(xa_be_x64_pp_r2_flags_dead_p(tail(xs), 16)))) {
+            let ecc = (if (nth(1, ins) == "ne") { cc } else { xa_be_x64_invert_cc(cc) });
+            let c_dead = al_or(
+                xa_be_x64_pp_overwrites_soon_sr_p(c, tail(xs), lt_m, 28, single_ret_p),
+                || xa_be_x64_pp_r2_dead_p(c, tail(xs), lt_m, 40)
+            );
+            if al_truthy(&(c_dead)) {
+                cons(cons(vec![76, ecc, nth(2, ins), nth(3, ins)], mid), tail(xs))
+            } else {
+                cons(
+                    cons(
+                        vec![76, ecc, nth(2, ins), nth(3, ins)],
+                        xa_append_fast(mid, vec![vec![141, c], vec![140, cc, c]])
+                    ),
+                    tail(xs)
+                )
+            }
+        } else if ((k < 2) &&
+            (((op == 1) && (!(nth(1, ins) == c)) && (!(nth(2, ins) == c))) ||
+                ((op == 4) && (!(nth(1, ins) == c))))) {
+            xa_be_x64_pp_scm_loop(cc, c, tail(xs), al_wrap((k + 1)), cons(ins, mid), lt_m, single_ret_p)
+        } else {
+            None
+        }
     }
 }
 

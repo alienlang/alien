@@ -464,18 +464,28 @@ func xalFormatMs(dtNs any) any {
 	return alCat(alStr(whole), ".", alStr(frac))
 }
 
-// Checks via sys-stat that a path exists and is not a directory.
-// !caps: !fs-ro
+// Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+// !caps: (!fs-ro !try)
 func xalRegularFileP(path string) bool {
-	st := sysStat(path)
-	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))))
+	sr := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768))
 }
 
-// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-// !caps: !fs-ro
+// Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+// !caps: (!fs-ro !try)
 func xalExecutableP(path string) bool {
-	st := sysStat(path)
-	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0)))
+	sr := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0)))
 }
 
 // Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.

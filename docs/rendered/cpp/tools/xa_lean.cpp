@@ -499,7 +499,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 // local
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] int64_t xal_st_cpus() {
   if (!al_truthy(xal_executable_p("/usr/bin/nproc"))) {
     return int64_t{1};

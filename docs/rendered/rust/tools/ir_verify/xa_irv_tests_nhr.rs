@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -3616,289 +3616,696 @@ fn xav_pol_neg_l1_l2_cases() -> Vec<Val> {
 /// Tier-2 x86-64 raw-mv indirect tail-jump (T05) and copied gs:[0] TC mv-count/mv-roots write negatives.
 // local
 fn xav_pol_neg_t2_rmv_cases() -> Vec<Val> {
-    vec![
+    append(
         vec![
-            "t2-neg-x64-raw-mv-tail-op60",
-            None,
             vec![
-                sym("xa-air-mir-dump-v2"),
-                "m4b",
+                "t2-neg-x64-raw-mv-tail-op60",
                 None,
                 vec![
-                    sym("air-module"),
-                    "m",
+                    sym("xa-air-mir-dump-v2"),
+                    "m4b",
+                    None,
                     vec![
-                        sym("func"),
-                        "f_bad_mv",
-                        vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
-                        sym("->"),
-                        vec![sym("val"), sym("val")],
-                        vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
-                        vec![sym("block"), sym("entry"), None, vec![sym("ret"), sym("x"), sym("y")]]
-                    ],
-                    vec![
-                        sym("func"),
-                        "sv",
-                        vec![vec![sym("a"), sym("val")]],
-                        sym("->"),
-                        vec![sym("val")],
-                        vec![sym("block"), sym("entry"), None, vec![sym("ret"), sym("a")]]
-                    ],
-                    vec![
-                        sym("func"),
-                        "caller",
-                        vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
-                        sym("->"),
-                        vec![sym("val")],
+                        sym("air-module"),
+                        "m",
                         vec![
-                            sym("block"),
-                            sym("entry"),
+                            sym("func"),
+                            "f_bad_mv",
+                            vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                            sym("->"),
+                            vec![sym("val"), sym("val")],
+                            vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
+                            vec![sym("block"), sym("entry"), None, vec![sym("ret"), sym("x"), sym("y")]]
+                        ],
+                        vec![
+                            sym("func"),
+                            "sv",
+                            vec![vec![sym("a"), sym("val")]],
+                            sym("->"),
+                            vec![sym("val")],
+                            vec![sym("block"), sym("entry"), None, vec![sym("ret"), sym("a")]]
+                        ],
+                        vec![
+                            sym("func"),
+                            "caller",
+                            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                            sym("->"),
+                            vec![sym("val")],
+                            vec![
+                                sym("block"),
+                                sym("entry"),
+                                None,
+                                vec![
+                                    sym("="),
+                                    vec![vec![sym("r0"), sym("val")], vec![sym("r1"), sym("val")]],
+                                    vec![sym("call"), vec![sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                                    vec![
+                                        sym("attr"),
+                                        sym("abi"),
+                                        vec![
+                                            vec![sym("raw-mv")],
+                                            vec![sym("params"), sym("val"), sym("val")],
+                                            vec![sym("rets"), sym("val"), sym("val")]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("ret"), sym("r1")]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        vec![
+                            "xfn_f_bad_mv",
+                            0,
+                            0,
+                            0,
+                            vec![vec![0, "xfn_f_bad_mv"], vec![4, 10, 7], vec![15, 11, "xfn_sv"], vec![60, 11]],
                             None,
                             vec![
-                                sym("="),
-                                vec![vec![sym("r0"), sym("val")], vec![sym("r1"), sym("val")]],
-                                vec![sym("call"), vec![sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                                sym("ev"),
+                                1,
+                                vec![sym("air-fn"), "f_bad_mv"],
                                 vec![
-                                    sym("attr"),
-                                    sym("abi"),
+                                    sym("tier2-v1"),
                                     vec![
-                                        vec![sym("raw-mv")],
+                                        sym("sig"),
                                         vec![sym("params"), sym("val"), sym("val")],
-                                        vec![sym("rets"), sym("val"), sym("val")]
-                                    ]
+                                        vec![sym("rets"), sym("val"), sym("val")],
+                                        vec![sym("raw-mv")]
+                                    ],
+                                    vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                    0,
+                                    0,
+                                    vec![sym("entry-copy"), 0, 0],
+                                    vec![sym("calls")]
                                 ]
+                            ]
+                        ],
+                        vec![
+                            "xfn_sv",
+                            0,
+                            0,
+                            0,
+                            vec![vec![0, "xfn_sv"], vec![1, 0, 7], vec![21]],
+                            None,
+                            vec![
+                                sym("ev"),
+                                1,
+                                vec![sym("air-fn"), "sv"],
+                                vec![
+                                    sym("tier2-v1"),
+                                    vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                                    vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                                    0,
+                                    0,
+                                    vec![sym("entry-copy"), 0, 0],
+                                    vec![sym("calls")]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            "xfn_caller",
+                            0,
+                            0,
+                            0,
+                            vec![
+                                vec![0, "xfn_caller"],
+                                vec![18, 5],
+                                vec![1, 5, 4],
+                                vec![20, 0],
+                                vec![12, 4, 8],
+                                vec![9, "xfn_f_bad_mv"],
+                                vec![1, 0, 2],
+                                vec![1, 4, 5],
+                                vec![19, 5],
+                                vec![21]
                             ],
-                            vec![sym("ret"), sym("r1")]
+                            None,
+                            vec![
+                                sym("ev"),
+                                1,
+                                vec![sym("air-fn"), "caller"],
+                                vec![
+                                    sym("tier2-v1"),
+                                    vec![
+                                        sym("sig"),
+                                        vec![sym("params"), sym("val"), sym("val")],
+                                        vec![sym("rets"), sym("val")],
+                                        sym("legacy")
+                                    ],
+                                    vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                    0,
+                                    0,
+                                    vec![sym("entry-copy"), 0, 0],
+                                    vec![sym("calls")]
+                                ]
+                            ]
                         ]
                     ]
                 ],
+                "xfn_caller@9: call-clobbered register passed in rax to <return>"
+            ],
+            vec![
+                "t2-neg-x64-raw-mv-tc216-gs0-copy",
+                None,
+                vec![
+                    sym("xa-air-mir-dump-v2"),
+                    "m4b",
+                    None,
+                    vec![
+                        sym("air-module"),
+                        "m",
+                        vec![
+                            sym("func"),
+                            "xfn_mv",
+                            vec![vec![sym("a"), sym("val")]],
+                            sym("->"),
+                            vec![sym("val"), sym("val")],
+                            vec![sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+                            vec![
+                                sym("block"),
+                                sym("b0"),
+                                vec![vec![sym("a"), sym("val")]],
+                                vec![sym("ret"), sym("a"), sym("a")]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        vec![
+                            "xfn_mv",
+                            0,
+                            16,
+                            true,
+                            vec![
+                                vec![0, "xfn_mv"],
+                                vec![18, 5],
+                                vec![1, 5, 4],
+                                vec![20, 0],
+                                vec![12, 4, 16],
+                                vec![70, 1, 0],
+                                vec![3, 1, 216, 0],
+                                vec![4, 0, 7],
+                                vec![1, 4, 5],
+                                vec![19, 5],
+                                vec![21]
+                            ],
+                            None,
+                            vec![
+                                sym("ev"),
+                                1,
+                                vec![
+                                    sym("tier2-v1"),
+                                    vec![
+                                        sym("sig"),
+                                        vec![sym("params"), sym("val")],
+                                        vec![sym("rets"), sym("val"), sym("val")],
+                                        vec![sym("raw-mv")]
+                                    ],
+                                    vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                                    0,
+                                    0,
+                                    vec![sym("entry-copy"), 0, 0],
+                                    vec![sym("calls")]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+            ],
+            vec![
+                "t2-neg-x64-raw-mv-tc240-gs0-copy",
+                None,
+                vec![
+                    sym("xa-air-mir-dump-v2"),
+                    "m4b",
+                    None,
+                    vec![
+                        sym("air-module"),
+                        "m",
+                        vec![
+                            sym("func"),
+                            "xfn_mv",
+                            vec![vec![sym("a"), sym("val")]],
+                            sym("->"),
+                            vec![sym("val"), sym("val")],
+                            vec![sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+                            vec![
+                                sym("block"),
+                                sym("b0"),
+                                vec![vec![sym("a"), sym("val")]],
+                                vec![sym("ret"), sym("a"), sym("a")]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        vec![
+                            "xfn_mv",
+                            0,
+                            16,
+                            true,
+                            vec![
+                                vec![0, "xfn_mv"],
+                                vec![18, 5],
+                                vec![1, 5, 4],
+                                vec![20, 0],
+                                vec![12, 4, 16],
+                                vec![70, 1, 0],
+                                vec![3, 1, 240, 0],
+                                vec![4, 0, 7],
+                                vec![1, 4, 5],
+                                vec![19, 5],
+                                vec![21]
+                            ],
+                            None,
+                            vec![
+                                sym("ev"),
+                                1,
+                                vec![
+                                    sym("tier2-v1"),
+                                    vec![
+                                        sym("sig"),
+                                        vec![sym("params"), sym("val")],
+                                        vec![sym("rets"), sym("val"), sym("val")],
+                                        vec![sym("raw-mv")]
+                                    ],
+                                    vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                                    0,
+                                    0,
+                                    vec![sym("entry-copy"), 0, 0],
+                                    vec![sym("calls")]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+            ]
+        ],
+        xav_pol_neg_bsx_fpx_cases()
+    )
+}
+
+/// Negative regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+// local
+fn xav_pol_neg_bsx_fpx_cases() -> Vec<Val> {
+    let cal = vec!["xfn_bsxc_h", 0, 0, true, vec![vec![0, "xfn_bsxc_h"], vec![4, 0, 7], vec![21]]];
+    vec![
+        vec![
+            "bsx-neg-clob-bsr-cmovne-rsi",
+            None,
+            xav_pol_fns_dump(
                 vec![
                     vec![
-                        "xfn_f_bad_mv",
+                        "xfn_bsxc_n1",
                         0,
                         0,
-                        0,
-                        vec![vec![0, "xfn_f_bad_mv"], vec![4, 10, 7], vec![15, 11, "xfn_sv"], vec![60, 11]],
-                        None,
+                        true,
                         vec![
-                            sym("ev"),
-                            1,
-                            vec![sym("air-fn"), "f_bad_mv"],
-                            vec![
-                                sym("tier2-v1"),
-                                vec![
-                                    sym("sig"),
-                                    vec![sym("params"), sym("val"), sym("val")],
-                                    vec![sym("rets"), sym("val"), sym("val")],
-                                    vec![sym("raw-mv")]
-                                ],
-                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
-                                0,
-                                0,
-                                vec![sym("entry-copy"), 0, 0],
-                                vec![sym("calls")]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        "xfn_sv",
-                        0,
-                        0,
-                        0,
-                        vec![vec![0, "xfn_sv"], vec![1, 0, 7], vec![21]],
-                        None,
-                        vec![
-                            sym("ev"),
-                            1,
-                            vec![sym("air-fn"), "sv"],
-                            vec![
-                                sym("tier2-v1"),
-                                vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
-                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
-                                0,
-                                0,
-                                vec![sym("entry-copy"), 0, 0],
-                                vec![sym("calls")]
-                            ]
-                        ]
-                    ],
-                    vec![
-                        "xfn_caller",
-                        0,
-                        0,
-                        0,
-                        vec![
-                            vec![0, "xfn_caller"],
+                            vec![0, "xfn_bsxc_n1"],
                             vec![18, 5],
                             vec![1, 5, 4],
                             vec![20, 0],
                             vec![12, 4, 8],
-                            vec![9, "xfn_f_bad_mv"],
-                            vec![1, 0, 2],
+                            vec![9, "xfn_bsxc_h"],
+                            vec![4, 7, 24],
+                            vec![4, 11, 127],
+                            vec![139, 6, 7],
+                            vec![76, "ne", 6, 11],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
                             vec![1, 4, 5],
                             vec![19, 5],
                             vec![21]
-                        ],
-                        None,
-                        vec![
-                            sym("ev"),
-                            1,
-                            vec![sym("air-fn"), "caller"],
-                            vec![
-                                sym("tier2-v1"),
-                                vec![
-                                    sym("sig"),
-                                    vec![sym("params"), sym("val"), sym("val")],
-                                    vec![sym("rets"), sym("val")],
-                                    sym("legacy")
-                                ],
-                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
-                                0,
-                                0,
-                                vec![sym("entry-copy"), 0, 0],
-                                vec![sym("calls")]
-                            ]
                         ]
-                    ]
+                    ],
+                    cal
                 ]
-            ],
-            "xfn_caller@9: call-clobbered register passed in rax to <return>"
+            ),
+            "xfn_bsxc_n1@12: call-clobbered register passed in rsi to rt_b_vec_ref"
         ],
         vec![
-            "t2-neg-x64-raw-mv-tc216-gs0-copy",
+            "bsx-neg-clob-bsr-dead-src",
             None,
-            vec![
-                sym("xa-air-mir-dump-v2"),
-                "m4b",
-                None,
-                vec![
-                    sym("air-module"),
-                    "m",
-                    vec![
-                        sym("func"),
-                        "xfn_mv",
-                        vec![vec![sym("a"), sym("val")]],
-                        sym("->"),
-                        vec![sym("val"), sym("val")],
-                        vec![sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
-                        vec![
-                            sym("block"),
-                            sym("b0"),
-                            vec![vec![sym("a"), sym("val")]],
-                            vec![sym("ret"), sym("a"), sym("a")]
-                        ]
-                    ]
-                ],
+            xav_pol_fns_dump(
                 vec![
                     vec![
-                        "xfn_mv",
+                        "xfn_bsxc_n2",
                         0,
-                        16,
+                        0,
                         true,
                         vec![
-                            vec![0, "xfn_mv"],
+                            vec![0, "xfn_bsxc_n2"],
                             vec![18, 5],
                             vec![1, 5, 4],
                             vec![20, 0],
-                            vec![12, 4, 16],
-                            vec![70, 1, 0],
-                            vec![3, 1, 216, 0],
-                            vec![4, 0, 7],
+                            vec![12, 4, 8],
+                            vec![9, "xfn_bsxc_h"],
+                            vec![4, 11, 127],
+                            vec![139, 6, 2],
+                            vec![76, "e", 6, 11],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
                             vec![1, 4, 5],
                             vec![19, 5],
                             vec![21]
-                        ],
-                        None,
-                        vec![
-                            sym("ev"),
-                            1,
-                            vec![
-                                sym("tier2-v1"),
-                                vec![
-                                    sym("sig"),
-                                    vec![sym("params"), sym("val")],
-                                    vec![sym("rets"), sym("val"), sym("val")],
-                                    vec![sym("raw-mv")]
-                                ],
-                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
-                                0,
-                                0,
-                                vec![sym("entry-copy"), 0, 0],
-                                vec![sym("calls")]
-                            ]
                         ]
-                    ]
+                    ],
+                    cal
                 ]
-            ],
-            "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+            ),
+            "xfn_bsxc_n2@11: call-clobbered register passed in rsi to rt_b_vec_ref"
         ],
         vec![
-            "t2-neg-x64-raw-mv-tc240-gs0-copy",
+            "bsx-neg-clob-bsr-dead-cmov-src",
             None,
-            vec![
-                sym("xa-air-mir-dump-v2"),
-                "m4b",
-                None,
-                vec![
-                    sym("air-module"),
-                    "m",
-                    vec![
-                        sym("func"),
-                        "xfn_mv",
-                        vec![vec![sym("a"), sym("val")]],
-                        sym("->"),
-                        vec![sym("val"), sym("val")],
-                        vec![sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
-                        vec![
-                            sym("block"),
-                            sym("b0"),
-                            vec![vec![sym("a"), sym("val")]],
-                            vec![sym("ret"), sym("a"), sym("a")]
-                        ]
-                    ]
-                ],
+            xav_pol_fns_dump(
                 vec![
                     vec![
-                        "xfn_mv",
+                        "xfn_bsxc_n3",
                         0,
-                        16,
+                        0,
                         true,
                         vec![
-                            vec![0, "xfn_mv"],
+                            vec![0, "xfn_bsxc_n3"],
                             vec![18, 5],
                             vec![1, 5, 4],
                             vec![20, 0],
-                            vec![12, 4, 16],
-                            vec![70, 1, 0],
-                            vec![3, 1, 240, 0],
-                            vec![4, 0, 7],
+                            vec![12, 4, 8],
+                            vec![9, "xfn_bsxc_h"],
+                            vec![4, 7, 24],
+                            vec![139, 6, 7],
+                            vec![76, "e", 6, 1],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
                             vec![1, 4, 5],
                             vec![19, 5],
                             vec![21]
-                        ],
-                        None,
-                        vec![
-                            sym("ev"),
-                            1,
-                            vec![
-                                sym("tier2-v1"),
-                                vec![
-                                    sym("sig"),
-                                    vec![sym("params"), sym("val")],
-                                    vec![sym("rets"), sym("val"), sym("val")],
-                                    vec![sym("raw-mv")]
-                                ],
-                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
-                                0,
-                                0,
-                                vec![sym("entry-copy"), 0, 0],
-                                vec![sym("calls")]
-                            ]
                         ]
-                    ]
+                    ],
+                    cal
                 ]
-            ],
-            "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+            ),
+            "xfn_bsxc_n3@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+        ],
+        vec![
+            "bsx-neg-clob-bsr-self-src",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_bsxc_n4",
+                        0,
+                        0,
+                        true,
+                        vec![
+                            vec![0, "xfn_bsxc_n4"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![9, "xfn_bsxc_h"],
+                            vec![4, 11, 127],
+                            vec![139, 6, 6],
+                            vec![76, "e", 6, 11],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    cal
+                ]
+            ),
+            "xfn_bsxc_n4@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+        ],
+        vec![
+            "fpx-neg-unguarded-f16c",
+            None,
+            xav_pol_dump("xfn_fpx_n1", 0, vec![vec![0, "xfn_fpx_n1"], vec![225, 0, 0], vec![4, 0, 7], vec![21]]),
+            "xfn_fpx_n1@1: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-unguarded-fma3",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n2",
+                0,
+                vec![vec![0, "xfn_fpx_n2"], vec![215, 0, 1, 2], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_fpx_n2@1: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-wrong-flag-fma-for-f16c",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n3",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n3"],
+                    vec![16, 1, "rt_has_avx2_fma"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9201],
+                    vec![225, 0, 0],
+                    vec![0, 9201],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n3@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-wrong-flag-f16c-for-fma",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n4",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n4"],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9202],
+                    vec![215, 0, 1, 2],
+                    vec![0, 9202],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n4@4: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-inverted-branch-f16c",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n5",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n5"],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![5, "ne", 9203],
+                    vec![225, 0, 0],
+                    vec![0, 9203],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n5@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-clobbered-flags-f16c",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n6",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n6"],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![11, 2, 1],
+                    vec![5, "e", 9204],
+                    vec![225, 0, 0],
+                    vec![0, 9204],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n6@5: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-join-bypass-f16c",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n7",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n7"],
+                    vec![28, 7, 7],
+                    vec![5, "e", 9205],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9206],
+                    vec![0, 9205],
+                    vec![225, 0, 0],
+                    vec![0, 9206],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n7@7: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-unreachable-f16c",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n8",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_n8"],
+                    vec![4, 0, 7],
+                    vec![21],
+                    vec![0, 9207],
+                    vec![225, 0, 0],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            ),
+            "xfn_fpx_n8@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+        ]
+    ]
+}
+
+/// Positive regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+// local
+fn xav_pol_pos_bsx_fpx_cases() -> Vec<Val> {
+    let cal = vec!["xfn_bsxc_hp", 0, 0, true, vec![vec![0, "xfn_bsxc_hp"], vec![4, 0, 7], vec![21]]];
+    vec![
+        vec![
+            "bsx-pos-clob-bsr-cmove-rsi-vec-ref",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_bsxc_p1",
+                        0,
+                        0,
+                        true,
+                        vec![
+                            vec![0, "xfn_bsxc_p1"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![9, "xfn_bsxc_hp"],
+                            vec![4, 7, 24],
+                            vec![4, 11, 127],
+                            vec![139, 6, 7],
+                            vec![76, "e", 6, 11],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    cal
+                ]
+            )
+        ],
+        vec![
+            "bsx-pos-clob-bsf-cmove-rsi-vec-ref",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_bsxc_p2",
+                        0,
+                        0,
+                        true,
+                        vec![
+                            vec![0, "xfn_bsxc_p2"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![9, "xfn_bsxc_hp"],
+                            vec![4, 7, 24],
+                            vec![4, 11, 127],
+                            vec![78, 6, 7],
+                            vec![76, "e", 6, 11],
+                            vec![34, 6, 3],
+                            vec![1, 7, 0],
+                            vec![9, "rt_b_vec_ref"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    cal
+                ]
+            )
+        ],
+        vec![
+            "fpx-pos-f16c-widen-guarded-je",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_p1",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_p1"],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9101],
+                    vec![225, 0, 0],
+                    vec![0, 9101],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
+        ],
+        vec![
+            "fpx-pos-f16c-narrow-guarded-je",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_p2",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_p2"],
+                    vec![16, 1, "rt_has_f16c"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9102],
+                    vec![226, 0, 0, 0],
+                    vec![0, 9102],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
+        ],
+        vec![
+            "fpx-pos-fma3-guarded-cmp0-jne",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_p3",
+                0,
+                vec![
+                    vec![0, "xfn_fpx_p3"],
+                    vec![16, 1, "rt_has_avx2_fma"],
+                    vec![10, 1, 0],
+                    vec![5, "ne", 9103],
+                    vec![7, 9104],
+                    vec![0, 9103],
+                    vec![215, 0, 1, 2],
+                    vec![0, 9104],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
         ]
     ]
 }
@@ -3909,260 +4316,263 @@ fn xav_pol_neg_t2_rmv_cases() -> Vec<Val> {
 /// `push rbp; mov rbp, rsp; call trap`, whose return address fills `[rbp-8]` (over a planted word too), still verify.
 // local
 fn xav_pol_pos_s1_nhr_fphdr_cases() -> Vec<Val> {
-    vec![
+    append(
         vec![
-            "s1-pos-fphdr-leaf-trap-frame",
-            true,
-            xav_pol_dump(
-                "xfn_s1p34",
-                0,
-                vec![
-                    vec![0, "xfn_s1p34"],
-                    vec![13, 7, 7],
-                    vec![5, "ne", 97],
-                    vec![1, 0, 7],
-                    vec![21],
-                    vec![0, 97],
-                    vec![18, 5],
-                    vec![1, 5, 4],
-                    vec![9, "rt_err_not_num"],
-                    vec![75]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-fphdr-trap-call-overwrites-planted-word",
-            true,
-            xav_pol_dump(
-                "xfn_s1p35",
-                0,
-                xav_pol_fphdr_plant_insts("xfn_s1p35", vec![vec![9, "rt_err_type"], vec![75]])
-            )
-        ],
-        vec![
-            "s1-pos-nhr-cmp-saved-written-r12",
-            true,
-            xav_pol_dump(
-                "xfn_s1p29",
-                0,
-                vec![
-                    vec![0, "xfn_s1p29"],
-                    vec![18, 5],
-                    vec![1, 5, 4],
-                    vec![20, 1515870752],
-                    vec![12, 4, 8],
-                    vec![3, 5, -16, 12],
-                    vec![1, 12, 7],
-                    vec![22, 12, 6],
-                    vec![28, 12, 12],
-                    vec![10, 12, 5],
-                    vec![13, 12, 1],
-                    vec![5, "e", 93],
-                    vec![4, 0, 7],
-                    vec![0, 93],
-                    vec![2, 12, 5, -16],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![19, 5],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-gc-nursery-cmp-r12-r13",
-            true,
-            xav_pol_dump(
-                "xfn_s1p30",
-                1,
-                vec![
-                    vec![0, "xfn_s1p30"],
-                    vec![18, 5],
-                    vec![1, 5, 4],
-                    vec![20, 1],
-                    vec![12, 4, 8],
-                    vec![4, 0, 7],
-                    vec![3, 5, -16, 0],
-                    vec![22, 12, 13],
-                    vec![28, 13, 13],
-                    vec![10, 13, 0],
-                    vec![13, 12, 7],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![19, 5],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-fphdr-trap-after-push-rbp",
-            true,
-            xav_pol_dump(
-                "xfn_s1p31",
-                0,
-                vec![
-                    vec![0, "xfn_s1p31"],
-                    vec![18, 5],
-                    vec![13, 7, 7],
-                    vec![5, "ne", "rt_err_type"],
-                    vec![1, 5, 4],
-                    vec![20, 0],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![19, 5],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-fphdr-trap-after-reframe-push-i",
-            true,
-            xav_pol_dump(
-                "xfn_s1p32",
-                0,
-                vec![
-                    vec![0, "xfn_s1p32"],
-                    vec![18, 5],
-                    vec![1, 5, 4],
-                    vec![20, 0],
-                    vec![1, 4, 5],
-                    vec![1, 5, 4],
-                    vec![20, 0],
-                    vec![13, 7, 7],
-                    vec![5, "ne", "rt_err_type"],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![19, 5],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-fphdr-epilogue-join-pop-rbp",
-            true,
-            xav_pol_dump(
-                "xfn_s1p33",
-                0,
-                vec![
-                    vec![0, "xfn_s1p33"],
-                    vec![18, 5],
-                    vec![13, 7, 7],
-                    vec![5, "ne", 96],
-                    vec![1, 5, 4],
-                    vec![20, 0],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![0, 96],
-                    vec![19, 5],
-                    vec![4, 0, 7],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "l1-pos-x64-r12-batch-headroom",
-            true,
-            xav_pol_dump(
-                "xfn_l1p1",
-                0,
-                vec![
-                    vec![0, "xfn_l1p1"],
-                    vec![18, 5],
-                    vec![1, 5, 4],
-                    vec![20, 0],
-                    vec![12, 4, 8],
-                    vec![14, 11, 12, 48],
-                    vec![22, 11, 13],
-                    vec![5, "a", 9530],
-                    vec![1, 0, 12],
-                    vec![11, 12, 16],
-                    vec![0, 9531],
-                    vec![1, 0, 12],
-                    vec![11, 12, 32],
-                    vec![4, 0, 7],
-                    vec![1, 4, 5],
-                    vec![19, 5],
-                    vec![21],
-                    vec![0, 9530],
-                    vec![4, 7, 48],
-                    vec![9, "rt_alloc"],
-                    vec![14, 12, 0, 16],
-                    vec![7, 9531]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-r387-compact-entry-sguard",
-            None,
-            xav_pol_dump(
-                "xfn_r387p1",
-                0,
-                vec![
-                    vec![0, "xfn_r387p1"],
-                    vec![70, 11, 504],
-                    vec![22, 4, 11],
-                    vec![5, "be", "rt_sb_stack_err"],
-                    vec![18, 14],
-                    vec![18, 15],
-                    vec![18, 12],
-                    vec![18, 13],
-                    vec![4, 12, 16],
-                    vec![4, 13, 8],
-                    vec![1, 0, 12],
-                    vec![19, 13],
-                    vec![19, 12],
-                    vec![19, 15],
-                    vec![19, 14],
-                    vec![21]
-                ]
-            )
-        ],
-        vec![
-            "s1-pos-r387-framed-calls-compact-entry-sguard",
-            None,
-            xav_pol_fns_dump(
-                vec![
+            vec![
+                "s1-pos-fphdr-leaf-trap-frame",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p34",
+                    0,
                     vec![
-                        "xfn_r387p2_top",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_r387p2_top"],
-                            vec![18, 5],
-                            vec![1, 5, 4],
-                            vec![20, 1515870755],
-                            vec![12, 4, 24],
-                            vec![3, 5, -16, 12],
-                            vec![3, 5, -24, 13],
-                            vec![4, 12, 16],
-                            vec![9, "xfn_r387p2_leaf"],
-                            vec![2, 12, 5, -16],
-                            vec![2, 13, 5, -24],
-                            vec![1, 4, 5],
-                            vec![19, 5],
-                            vec![21]
-                        ]
-                    ],
+                        vec![0, "xfn_s1p34"],
+                        vec![13, 7, 7],
+                        vec![5, "ne", 97],
+                        vec![1, 0, 7],
+                        vec![21],
+                        vec![0, 97],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![9, "rt_err_not_num"],
+                        vec![75]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-fphdr-trap-call-overwrites-planted-word",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p35",
+                    0,
+                    xav_pol_fphdr_plant_insts("xfn_s1p35", vec![vec![9, "rt_err_type"], vec![75]])
+                )
+            ],
+            vec![
+                "s1-pos-nhr-cmp-saved-written-r12",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p29",
+                    0,
                     vec![
-                        "xfn_r387p2_leaf",
-                        0,
-                        80,
-                        true,
+                        vec![0, "xfn_s1p29"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870752],
+                        vec![12, 4, 8],
+                        vec![3, 5, -16, 12],
+                        vec![1, 12, 7],
+                        vec![22, 12, 6],
+                        vec![28, 12, 12],
+                        vec![10, 12, 5],
+                        vec![13, 12, 1],
+                        vec![5, "e", 93],
+                        vec![4, 0, 7],
+                        vec![0, 93],
+                        vec![2, 12, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-gc-nursery-cmp-r12-r13",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p30",
+                    1,
+                    vec![
+                        vec![0, "xfn_s1p30"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1],
+                        vec![12, 4, 8],
+                        vec![4, 0, 7],
+                        vec![3, 5, -16, 0],
+                        vec![22, 12, 13],
+                        vec![28, 13, 13],
+                        vec![10, 13, 0],
+                        vec![13, 12, 7],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-fphdr-trap-after-push-rbp",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p31",
+                    0,
+                    vec![
+                        vec![0, "xfn_s1p31"],
+                        vec![18, 5],
+                        vec![13, 7, 7],
+                        vec![5, "ne", "rt_err_type"],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-fphdr-trap-after-reframe-push-i",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p32",
+                    0,
+                    vec![
+                        vec![0, "xfn_s1p32"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![1, 4, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![13, 7, 7],
+                        vec![5, "ne", "rt_err_type"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-fphdr-epilogue-join-pop-rbp",
+                true,
+                xav_pol_dump(
+                    "xfn_s1p33",
+                    0,
+                    vec![
+                        vec![0, "xfn_s1p33"],
+                        vec![18, 5],
+                        vec![13, 7, 7],
+                        vec![5, "ne", 96],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![0, 96],
+                        vec![19, 5],
+                        vec![4, 0, 7],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "l1-pos-x64-r12-batch-headroom",
+                true,
+                xav_pol_dump(
+                    "xfn_l1p1",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1p1"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![14, 11, 12, 48],
+                        vec![22, 11, 13],
+                        vec![5, "a", 9530],
+                        vec![1, 0, 12],
+                        vec![11, 12, 16],
+                        vec![0, 9531],
+                        vec![1, 0, 12],
+                        vec![11, 12, 32],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21],
+                        vec![0, 9530],
+                        vec![4, 7, 48],
+                        vec![9, "rt_alloc"],
+                        vec![14, 12, 0, 16],
+                        vec![7, 9531]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-r387-compact-entry-sguard",
+                None,
+                xav_pol_dump(
+                    "xfn_r387p1",
+                    0,
+                    vec![
+                        vec![0, "xfn_r387p1"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 14],
+                        vec![18, 15],
+                        vec![18, 12],
+                        vec![18, 13],
+                        vec![4, 12, 16],
+                        vec![4, 13, 8],
+                        vec![1, 0, 12],
+                        vec![19, 13],
+                        vec![19, 12],
+                        vec![19, 15],
+                        vec![19, 14],
+                        vec![21]
+                    ]
+                )
+            ],
+            vec![
+                "s1-pos-r387-framed-calls-compact-entry-sguard",
+                None,
+                xav_pol_fns_dump(
+                    vec![
                         vec![
-                            vec![0, "xfn_r387p2_leaf"],
-                            vec![70, 11, 504],
-                            vec![22, 4, 11],
-                            vec![5, "be", "rt_sb_stack_err"],
-                            vec![18, 12],
-                            vec![4, 12, 16],
-                            vec![1, 0, 12],
-                            vec![19, 12],
-                            vec![21]
+                            "xfn_r387p2_top",
+                            0,
+                            80,
+                            true,
+                            vec![
+                                vec![0, "xfn_r387p2_top"],
+                                vec![18, 5],
+                                vec![1, 5, 4],
+                                vec![20, 1515870755],
+                                vec![12, 4, 24],
+                                vec![3, 5, -16, 12],
+                                vec![3, 5, -24, 13],
+                                vec![4, 12, 16],
+                                vec![9, "xfn_r387p2_leaf"],
+                                vec![2, 12, 5, -16],
+                                vec![2, 13, 5, -24],
+                                vec![1, 4, 5],
+                                vec![19, 5],
+                                vec![21]
+                            ]
+                        ],
+                        vec![
+                            "xfn_r387p2_leaf",
+                            0,
+                            80,
+                            true,
+                            vec![
+                                vec![0, "xfn_r387p2_leaf"],
+                                vec![70, 11, 504],
+                                vec![22, 4, 11],
+                                vec![5, "be", "rt_sb_stack_err"],
+                                vec![18, 12],
+                                vec![4, 12, 16],
+                                vec![1, 0, 12],
+                                vec![19, 12],
+                                vec![21]
+                            ]
                         ]
                     ]
-                ]
-            )
-        ]
-    ]
+                )
+            ]
+        ],
+        xav_pol_pos_bsx_fpx_cases()
+    )
 }
 

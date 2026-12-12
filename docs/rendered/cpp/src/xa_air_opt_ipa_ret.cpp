@@ -4617,6 +4617,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_eq(xa_air_v_op_tag(al_head(as)), al_sym("imm-i")) &&
           al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(al_head(as))))) {
           return al_list("range", xa_air_v_op_arg1(al_head(as)), xa_air_v_op_arg1(al_head(as)));
+        } else if (al_equal(op, "l.fix.word") &&
+          al_is_pair(as) &&
+          al_eq(xa_air_v_op_tag(al_head(as)), al_sym("imm-i")) &&
+          al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_head(as)))) &&
+          ((xa_air_v_op_arg1(al_head(as)) & int64_t{7}) == int64_t{0}) &&
+          al_truthy(xa_air_l_fixnum_fits(al_div(xa_air_v_op_arg1(al_head(as)), int64_t{8})))) {
+          const auto kv = al_div(xa_air_v_op_arg1(al_head(as)), int64_t{8});
+          return al_list("range", kv, kv);
         } else {
           return xa_air_opt_h_def_proven_fact(op, as);
         }
@@ -4635,7 +4643,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-// local
 [[nodiscard]] AlVal xa_air_opt_ll_facts_cover_p(auto need, auto have) {
   if (al_is_null(need)) {
     return true;
@@ -5196,7 +5203,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-// local
 [[nodiscard]] AlVal xa_air_opt_ll_fn_loop(auto fn, auto cands, int64_t rem, int64_t budget) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);

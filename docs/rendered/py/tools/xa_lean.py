@@ -57,7 +57,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 # local
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xal_st_cpus() -> int:
     if (not al_truthy(xal_executable_p("/usr/bin/nproc"))):
         return 1

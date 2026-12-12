@@ -1173,68 +1173,85 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+/// Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 [[nodiscard]] AlVal xa_be_wasm_emit_br(auto args, auto bi, auto fx, auto mc, auto acc) {
   const auto c0 = al_nth(int64_t{0}, args);
   const auto bt = al_nth(int64_t{1}, args);
   const auto bf = al_nth(int64_t{2}, args);
-  const auto tf = xa_be_wasm_fall_p(bt, bi, fx);
-  const auto ff = xa_be_wasm_fall_p(bf, bi, fx);
-  if (al_truthy(xa_be_wasm_brif_p(bt, bi, fx))) {
-    const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
-    return xa_be_wasm_edge(
-      bf,
-      bi,
-      int64_t{0},
-      fx,
-      al_tail(r0),
-      xa_be_wasm_brif(bt, bi, int64_t{0}, fx, al_head(r0))
-    );
-  } else if (al_truthy(xa_be_wasm_brif_p(bf, bi, fx))) {
-    const auto r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
-    return xa_be_wasm_edge(
-      bt,
-      bi,
-      int64_t{0},
-      fx,
-      al_tail(r0),
-      xa_be_wasm_brif(bf, bi, int64_t{0}, fx, al_head(r0))
-    );
-  } else if (al_truthy(ff) && al_is_null(xa_air_v_op_arg2(bf))) {
-    const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
-    const auto r1 = xa_be_wasm_br_arm(
-      bt,
-      bi,
-      int64_t{1},
-      fx,
-      al_tail(r0),
-      xa_obj_wasm_if(int64_t{64}, al_head(r0))
-    );
-    return al_cons(xa_obj_wasm_end(al_head(r1)), al_tail(r1));
-  } else if (al_truthy(tf) && al_is_null(xa_air_v_op_arg2(bt))) {
-    const auto r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
-    const auto r1 = xa_be_wasm_br_arm(
-      bf,
-      bi,
-      int64_t{1},
-      fx,
-      al_tail(r0),
-      xa_obj_wasm_if(int64_t{64}, al_head(r0))
-    );
-    return al_cons(xa_obj_wasm_end(al_head(r1)), al_tail(r1));
+  const auto sel = xa_be_wasm_emit_br_select(c0, bt, bf, bi, fx, mc, acc);
+  if (!al_is_null(sel)) {
+    return sel;
   } else {
-    const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
-    const auto r1 = xa_be_wasm_br_arm(
-      bt,
-      bi,
-      int64_t{1},
-      fx,
-      al_tail(r0),
-      xa_obj_wasm_if(int64_t{64}, al_head(r0))
-    );
-    const auto r2 = xa_be_wasm_br_arm(bf, bi, int64_t{1}, fx, al_tail(r1), xa_obj_wasm_else(al_head(r1)));
-    const auto a1 = xa_obj_wasm_end(al_head(r2));
-    return al_cons(al_if((al_truthy(tf) || al_truthy(ff)), [&]() { return a1; }, [&]() { return xa_obj_wasm_unreachable(a1); }), al_tail(r2));
+    const auto tf = xa_be_wasm_fall_p(bt, bi, fx);
+    const auto ff = xa_be_wasm_fall_p(bf, bi, fx);
+    const auto bt_bi = xa_be_wasm_brif_p(bt, bi, fx);
+    const auto bf_bi = xa_be_wasm_brif_p(bf, bi, fx);
+    if (al_truthy(bt_bi) && al_truthy(bf_bi) && al_truthy(xa_be_wasm_br_prefer_inv_p(c0, fx))) {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+      return xa_be_wasm_edge(
+        bt,
+        bi,
+        int64_t{0},
+        fx,
+        al_tail(r0),
+        xa_be_wasm_brif(bf, bi, int64_t{0}, fx, al_head(r0))
+      );
+    } else if (al_truthy(bt_bi)) {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
+      return xa_be_wasm_edge(
+        bf,
+        bi,
+        int64_t{0},
+        fx,
+        al_tail(r0),
+        xa_be_wasm_brif(bt, bi, int64_t{0}, fx, al_head(r0))
+      );
+    } else if (al_truthy(bf_bi)) {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+      return xa_be_wasm_edge(
+        bt,
+        bi,
+        int64_t{0},
+        fx,
+        al_tail(r0),
+        xa_be_wasm_brif(bf, bi, int64_t{0}, fx, al_head(r0))
+      );
+    } else if (al_truthy(ff) && al_is_null(xa_air_v_op_arg2(bf))) {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
+      const auto r1 = xa_be_wasm_br_arm(
+        bt,
+        bi,
+        int64_t{1},
+        fx,
+        al_tail(r0),
+        xa_obj_wasm_if(int64_t{64}, al_head(r0))
+      );
+      return al_cons(xa_obj_wasm_end(al_head(r1)), al_tail(r1));
+    } else if (al_truthy(tf) && al_is_null(xa_air_v_op_arg2(bt))) {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+      const auto r1 = xa_be_wasm_br_arm(
+        bf,
+        bi,
+        int64_t{1},
+        fx,
+        al_tail(r0),
+        xa_obj_wasm_if(int64_t{64}, al_head(r0))
+      );
+      return al_cons(xa_obj_wasm_end(al_head(r1)), al_tail(r1));
+    } else {
+      const auto r0 = xa_be_wasm_push_br_cond(c0, nullptr, fx, mc, acc);
+      const auto r1 = xa_be_wasm_br_arm(
+        bt,
+        bi,
+        int64_t{1},
+        fx,
+        al_tail(r0),
+        xa_obj_wasm_if(int64_t{64}, al_head(r0))
+      );
+      const auto r2 = xa_be_wasm_br_arm(bf, bi, int64_t{1}, fx, al_tail(r1), xa_obj_wasm_else(al_head(r1)));
+      const auto a1 = xa_obj_wasm_end(al_head(r2));
+      return al_cons(al_if((al_truthy(tf) || al_truthy(ff)), [&]() { return a1; }, [&]() { return xa_obj_wasm_unreachable(a1); }), al_tail(r2));
+    }
   }
 }
 
@@ -5481,7 +5498,6 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-// local
 [[nodiscard]] AlVal xa_be_wasm_inlif_all_skipped_p(auto insts, auto i, auto n, auto fx) {
   if (i >= n) {
     return true;

@@ -3237,15 +3237,18 @@ xa_be_wasm_stub_peep_map(Mc) ->
                 true -> M1;
                 false -> al_put(al_put(M1, sh3n, al_nth(0, Sn)), sh3e, al_nth(0, Se))
             end,
-            case ((T1n =:= nil orelse T1n =:= []) orelse
-                (T1e =:= nil orelse T1e =:= []) orelse
-                (T5n =:= nil orelse T5n =:= []) orelse
-                (T5e =:= nil orelse T5e =:= []) orelse
-                (T2n =:= nil orelse T2n =:= []) orelse
-                (T2e =:= nil orelse T2e =:= [])) of
-                true -> M2;
-                false -> al_put(al_put(al_put(al_put(al_put(al_put(M2, t1n, al_nth(0, T1n)), t1e, al_nth(0, T1e)), t5n, al_nth(0, T5n)), t5e, al_nth(0, T5e)), t2n, al_nth(0, T2n)), t2e, al_nth(0, T2e))
-            end
+            xa_be_wasm_stub_peep_map_ext(
+                Mc,
+                case ((T1n =:= nil orelse T1n =:= []) orelse
+                    (T1e =:= nil orelse T1e =:= []) orelse
+                    (T5n =:= nil orelse T5n =:= []) orelse
+                    (T5e =:= nil orelse T5e =:= []) orelse
+                    (T2n =:= nil orelse T2n =:= []) orelse
+                    (T2e =:= nil orelse T2e =:= [])) of
+                    true -> M2;
+                    false -> al_put(al_put(al_put(al_put(al_put(al_put(M2, t1n, al_nth(0, T1n)), t1e, al_nth(0, T1e)), t5n, al_nth(0, T5n)), t5e, al_nth(0, T5e)), t2n, al_nth(0, T2n)), t2e, al_nth(0, T2e))
+                end
+            )
     end.
 
 %% Fold `call __wasm_ld8*` + `i64.const 255; i64.and` -> `call __wasm_ld8u*`, drop redundant `extend{8,32}_s`, and unscale.
@@ -3551,25 +3554,39 @@ xa_be_wasm_peep_stub_loop(Xs, StubM, OutlP, Cstk, Ldepth, Acc) ->
                     ((al_car(Ent) =:= ld8) orelse (al_car(Ent) =:= ld32))) of
                     true -> M = xa_be_wasm_peep_stub_call(al_car(Ul), Ent, al_cdr(Ul), Acc),
                     xa_be_wasm_peep_stub_loop(al_car(M), StubM, OutlP, Cstk, Ldepth, al_cdr(M));
-                    false -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso
-                        (al_car(Ent) =:= pro) andalso
-                        (not al_null(al_cdr(Ent)))) of
-                        true -> Sk = xa_obj_wasm_pp_skip_dbg(al_cdr(Ul), nil),
-                        R1 = al_car(Sk),
-                        case ((is_list(R1) andalso R1 =/= []) andalso (not al_pairp(al_car(R1))) andalso (al_car(R1) =:= 26)) of
-                            true ->
-                                xa_be_wasm_peep_stub_loop(
-                                    al_cdr(R1),
-                                    StubM,
-                                    OutlP,
-                                    Cstk,
-                                    Ldepth,
-                                    xa_obj_wasm_pp_revcat(lists:reverse(al_cdr(Sk)), xa_obj_wasm_call(al_cdr(Ent), Acc))
-                                );
+                    false -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso (al_car(Ent) =:= rpair)) of
+                        true -> M_1 = xa_be_wasm_peep_rslot_pair(Ent, al_cdr(Ul), Acc),
+                        case (not (M_1 =:= nil orelse M_1 =:= [])) of
+                            true -> xa_be_wasm_peep_stub_loop(al_car(M_1), StubM, OutlP, Cstk, Ldepth, al_cdr(M_1));
                             false -> xa_be_wasm_peep_stub_loop(al_cdr(Ul), StubM, OutlP, Cstk, Ldepth, xa_obj_wasm_call(al_car(Ul), Acc))
                         end;
-                        false -> Cp = xa_obj_wasm_pp_copy_imm(16, al_cdr(Xs), al_cons(16, Acc)),
-                        xa_be_wasm_peep_stub_loop(al_car(Cp), StubM, OutlP, Cstk, Ldepth, al_cdr(Cp))
+                        false -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso (al_car(Ent) =:= wpair)) of
+                            true -> M_2 = xa_be_wasm_peep_wslot_pair(Ent, al_cdr(Ul), Acc),
+                            case (not (M_2 =:= nil orelse M_2 =:= [])) of
+                                true -> xa_be_wasm_peep_stub_loop(al_car(M_2), StubM, OutlP, Cstk, Ldepth, al_cdr(M_2));
+                                false -> xa_be_wasm_peep_stub_loop(al_cdr(Ul), StubM, OutlP, Cstk, Ldepth, xa_obj_wasm_call(al_car(Ul), Acc))
+                            end;
+                            false -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso
+                                (al_car(Ent) =:= pro) andalso
+                                (not al_null(al_cdr(Ent)))) of
+                                true -> Sk = xa_obj_wasm_pp_skip_dbg(al_cdr(Ul), nil),
+                                R1 = al_car(Sk),
+                                case ((is_list(R1) andalso R1 =/= []) andalso (not al_pairp(al_car(R1))) andalso (al_car(R1) =:= 26)) of
+                                    true ->
+                                        xa_be_wasm_peep_stub_loop(
+                                            al_cdr(R1),
+                                            StubM,
+                                            OutlP,
+                                            Cstk,
+                                            Ldepth,
+                                            xa_obj_wasm_pp_revcat(lists:reverse(al_cdr(Sk)), xa_obj_wasm_call(al_cdr(Ent), Acc))
+                                        );
+                                    false -> xa_be_wasm_peep_stub_loop(al_cdr(Ul), StubM, OutlP, Cstk, Ldepth, xa_obj_wasm_call(al_car(Ul), Acc))
+                                end;
+                                false -> Cp = xa_obj_wasm_pp_copy_imm(16, al_cdr(Xs), al_cons(16, Acc)),
+                                xa_be_wasm_peep_stub_loop(al_car(Cp), StubM, OutlP, Cstk, Ldepth, al_cdr(Cp))
+                            end
+                        end
                     end
                 end;
                 false -> case ((al_car(Xs) =:= 33) orelse (al_car(Xs) =:= 34)) of
@@ -3577,18 +3594,18 @@ xa_be_wasm_peep_stub_loop(Xs, StubM, OutlP, Cstk, Ldepth, Acc) ->
                         true -> xa_be_wasm_match_tee(Xs);
                         false -> nil
                     end,
-                    M_1 = case (Ta =:= nil orelse Ta =:= []) of
+                    M_3 = case (Ta =:= nil orelse Ta =:= []) of
                         true -> nil;
                         false -> xa_be_wasm_peep_shl3_chk(al_nth(0, Ta), al_nth(1, Ta), al_nth(2, Ta), StubM, Acc)
                     end,
-                    case (not (M_1 =:= nil orelse M_1 =:= [])) of
-                        true -> xa_be_wasm_peep_stub_loop(al_car(M_1), StubM, OutlP, Cstk, Ldepth, al_cdr(M_1));
+                    case (not (M_3 =:= nil orelse M_3 =:= [])) of
+                        true -> xa_be_wasm_peep_stub_loop(al_car(M_3), StubM, OutlP, Cstk, Ldepth, al_cdr(M_3));
                         false ->
                             Cp_1 = xa_obj_wasm_pp_copy_imm(al_car(Xs), al_cdr(Xs), al_cons(al_car(Xs), Acc)),
                             xa_be_wasm_peep_stub_loop(al_car(Cp_1), StubM, OutlP, Cstk, Ldepth, al_cdr(Cp_1))
                     end;
                     false -> case (al_car(Xs) =:= 66) of
-                        true -> M_2 = case case (al_truthy(OutlP) andalso (Ldepth =:= 0)) of
+                        true -> M_4 = case case (al_truthy(OutlP) andalso (Ldepth =:= 0)) of
                             true -> xa_be_wasm_peep_tag_chk(al_cdr(Xs), StubM, Acc);
                             false -> nil
                         end of
@@ -3596,8 +3613,8 @@ xa_be_wasm_peep_stub_loop(Xs, StubM, OutlP, Cstk, Ldepth, Acc) ->
                             _ ->
                                 xa_be_wasm_peep_vec_wr(al_cdr(Xs), StubM, Acc)
                         end,
-                        case (not (M_2 =:= nil orelse M_2 =:= [])) of
-                            true -> xa_be_wasm_peep_stub_loop(al_car(M_2), StubM, OutlP, Cstk, Ldepth, al_cdr(M_2));
+                        case (not (M_4 =:= nil orelse M_4 =:= [])) of
+                            true -> xa_be_wasm_peep_stub_loop(al_car(M_4), StubM, OutlP, Cstk, Ldepth, al_cdr(M_4));
                             false ->
                                 Cp_2 = xa_obj_wasm_pp_copy_imm(66, al_cdr(Xs), al_cons(66, Acc)),
                                 xa_be_wasm_peep_stub_loop(al_car(Cp_2), StubM, OutlP, Cstk, Ldepth, al_cdr(Cp_2))
@@ -3856,7 +3873,7 @@ xa_be_wasm_pcp_push(Xs, X, StubM) ->
                         (not (StubM =:= nil orelse StubM =:= [])) andalso
                         al_truthy(begin
                             E = maps:get(al_nth(2, It), StubM, nil),
-                            ((is_list(E) andalso E =/= []) andalso (al_car(E) =:= rslot))
+                            ((is_list(E) andalso E =/= []) andalso ((al_car(E) =:= rslot) orelse (al_car(E) =:= rpair)))
                         end)) of
                         true -> [al_cdr(Xs) | [It]];
                         false -> nil
@@ -4103,7 +4120,7 @@ xa_be_wasm_pcp_sink_set(PRev, After, Np, Gcnt, StubM, Acc) ->
 
 %% Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 % local
-xa_be_wasm_pcp_ext_pass(Xs, Np, Gcnt, StubM, Acc, Chg) ->
+xa_be_wasm_pcp_ext_pass(Xs, Np, Gcnt, StubM, Cstk, Acc, Chg) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(Acc, Chg);
         false ->
@@ -4121,17 +4138,21 @@ xa_be_wasm_pcp_ext_pass(Xs, Np, Gcnt, StubM, Acc, Chg) ->
                                     true -> case xa_be_wasm_pcp_dup_get(V, al_cdr(Xs), Acc) of
                                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                         _ ->
-                                            xa_be_wasm_pcp_sink_set([X], al_cdr(Xs), Np, Gcnt, StubM, Acc)
+                                            case xa_be_wasm_pcp_sink_set([X], al_cdr(Xs), Np, Gcnt, StubM, Acc) of
+                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                _ ->
+                                                    xa_be_wasm_pcp_sink2([X], al_cdr(Xs), Np, Gcnt, StubM, Acc)
+                                            end
                                     end;
                                     false -> nil
                                 end
                             end
                         end,
                         case (not (M =:= nil orelse M =:= [])) of
-                            true -> xa_be_wasm_pcp_ext_pass(al_car(M), Np, Gcnt, StubM, al_cdr(M), true);
-                            false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, al_cons(X, Acc), Chg)
+                            true -> xa_be_wasm_pcp_ext_pass(al_car(M), Np, Gcnt, StubM, Cstk, al_cdr(M), true);
+                            false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, Cstk, al_cons(X, Acc), Chg)
                         end;
-                    false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, al_cons(X, Acc), Chg)
+                    false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, Cstk, al_cons(X, Acc), Chg)
                 end;
                 false -> case ((X =:= 65) orelse (X =:= 66)) of
                     true -> Cp0 = xa_obj_wasm_pp_copy_imm(X, al_cdr(Xs), [X]),
@@ -4139,28 +4160,73 @@ xa_be_wasm_pcp_ext_pass(Xs, Np, Gcnt, StubM, Acc, Chg) ->
                         true -> xa_be_wasm_pcp_i64ne0(al_cdr(Xs), Acc);
                         false -> nil
                     end of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             case xa_be_wasm_pcp_dup_const(X, al_cdr(Xs), Acc) of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    xa_be_wasm_pcp_sink_set(al_cdr(Cp0), al_car(Cp0), Np, Gcnt, StubM, Acc)
+                                    case xa_be_wasm_pcp_sink_set(al_cdr(Cp0), al_car(Cp0), Np, Gcnt, StubM, Acc) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            xa_be_wasm_pcp_sink2(al_cdr(Cp0), al_car(Cp0), Np, Gcnt, StubM, Acc)
+                                    end
                             end
                     end,
                     case (not (M_1 =:= nil orelse M_1 =:= [])) of
-                        true -> xa_be_wasm_pcp_ext_pass(al_car(M_1), Np, Gcnt, StubM, al_cdr(M_1), true);
+                        true -> xa_be_wasm_pcp_ext_pass(al_car(M_1), Np, Gcnt, StubM, Cstk, al_cdr(M_1), true);
                         false ->
                             xa_be_wasm_pcp_ext_pass(
                                 al_car(Cp0),
                                 Np,
                                 Gcnt,
                                 StubM,
+                                Cstk,
                                 xa_be_wasm_pcp_emit_dbg(lists:reverse(al_cdr(Cp0)), Acc),
                                 Chg
                             )
                     end;
-                    false -> Cp = xa_obj_wasm_pp_copy_imm(X, al_cdr(Xs), al_cons(X, Acc)),
-                    xa_be_wasm_pcp_ext_pass(al_car(Cp), Np, Gcnt, StubM, al_cdr(Cp), Chg)
+                    false -> case (X =:= 69) of
+                        true -> M_2 = xa_be_wasm_pcp_eqz(al_cdr(Xs), Cstk, Acc),
+                        case (not (M_2 =:= nil orelse M_2 =:= [])) of
+                            true -> xa_be_wasm_pcp_ext_pass(al_car(M_2), Np, Gcnt, StubM, Cstk, al_cdr(M_2), true);
+                            false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, Cstk, al_cons(69, Acc), Chg)
+                        end;
+                        false -> case (X =:= 167) of
+                            true -> M_3 = xa_be_wasm_peep_wrap_ext(al_cdr(Xs), Acc),
+                            case (not (M_3 =:= nil orelse M_3 =:= [])) of
+                                true -> xa_be_wasm_pcp_ext_pass(al_nth(0, M_3), Np, Gcnt, StubM, Cstk, al_nth(2, M_3), true);
+                                false -> xa_be_wasm_pcp_ext_pass(al_cdr(Xs), Np, Gcnt, StubM, Cstk, al_cons(167, Acc), Chg)
+                            end;
+                            false -> Cp = xa_obj_wasm_pp_copy_imm(X, al_cdr(Xs), al_cons(X, Acc)),
+                            Cstk2 = case (X =:= 2) of
+                                true -> al_cons(case (al_pairp(al_cdr(Xs)) andalso
+    (not al_pairp(al_car(al_cdr(Xs)))) andalso
+    (al_car(al_cdr(Xs)) =:= 64)) of
+    true -> 0;
+    false -> 2
+end, Cstk);
+                                false -> case (X =:= 3) of
+                                    true -> al_cons(case (al_pairp(al_cdr(Xs)) andalso
+    (not al_pairp(al_car(al_cdr(Xs)))) andalso
+    (al_car(al_cdr(Xs)) =:= 64)) of
+    true -> 1;
+    false -> 2
+end, Cstk);
+                                    false -> case ((X =:= 4) orelse (X =:= 6)) of
+                                        true -> al_cons(2, Cstk);
+                                        false -> case ((X =:= 11) orelse (X =:= 24)) of
+                                            true -> case (is_list(Cstk) andalso Cstk =/= []) of
+                                                true -> al_cdr(Cstk);
+                                                false -> nil
+                                            end;
+                                            false -> Cstk
+                                        end
+                                    end
+                                end
+                            end,
+                            xa_be_wasm_pcp_ext_pass(al_car(Cp), Np, Gcnt, StubM, Cstk2, al_cdr(Cp), Chg)
+                        end
+                    end
                 end
             end
     end.
@@ -4173,7 +4239,7 @@ xa_be_wasm_pcp_ext_fix(Crev, Np, StubM, Fuel) ->
         false ->
             Fwd = lists:reverse(Crev),
             Gcnt = xa_be_wasm_pcp_gcnt(Fwd, #{}),
-            R = xa_be_wasm_pcp_ext_pass(Fwd, Np, Gcnt, StubM, nil, nil),
+            R = xa_be_wasm_pcp_ext_pass(Fwd, Np, Gcnt, StubM, nil, nil, nil),
             case (not al_truthy(al_cdr(R))) of
                 true -> al_car(R);
                 false -> xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(al_car(R)), Np, StubM, al_wrap((Fuel - 1)))

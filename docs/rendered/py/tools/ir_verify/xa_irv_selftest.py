@@ -6015,7 +6015,7 @@ def xav_collect_air_reg_2mode(rmap, tag: str, af: int, mf: int, mi: int, verbose
 
 # Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
 # local
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xav_find_alien_cli(comp: str) -> str:
     i = xav_last_slash(comp, al_wrap((al_len(comp) - 1)))
     cdir = (al_sub(comp, 0, i) if (i > 0) else ("/" if al_num_eq(i, 0) else None))
@@ -6030,7 +6030,7 @@ def xav_find_alien_cli(comp: str) -> str:
 
 # Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 # local
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xav_write_gql_reg(comp: str, td: str) -> str:
     out_p = (td + "/reg_gql.aln")
     cli = xav_find_alien_cli(comp)

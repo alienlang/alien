@@ -1230,7 +1230,7 @@ xav_check_compact_encoding(Comp, Td) ->
 
 %% Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
 % local
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xav_run_check_enc_vs_gas_quiet(string(), string()) -> any().
 xav_run_check_enc_vs_gas_quiet(Comp, Td) ->
     Objdump = xav_resolve_tool("objdump"),
@@ -1352,7 +1352,7 @@ xav_check_avx2_int_encoding(Comp, Td) ->
     end.
 
 %% Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xav_run_check_encoder_quiet(string(), string()) -> any().
 xav_run_check_encoder_quiet(Comp, Td) ->
     {values, Ok, Msg} = xav_check_compact_encoding(Comp, Td),
@@ -1377,7 +1377,7 @@ xav_run_check_encoder_quiet(Comp, Td) ->
     end.
 
 %% Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-% !caps: (!io !fs !exec)
+% !caps: (!io !fs !exec !try)
 % -spec xav_run_check_encoder(string(), string()) -> any().
 xav_run_check_encoder(Comp, Td) ->
     {values, Ok, Msg, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),

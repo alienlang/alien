@@ -2136,7 +2136,7 @@ pub fn xal_t9c_desugar(forms: Val) -> XalRespair {
 
 /// Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 /// Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xal_resolve_lean(explicit: Val) -> Val {
     if (!explicit.is_none()) {
         if al_truthy(&(xal_executable_p(explicit))) {
@@ -3786,7 +3786,7 @@ fn xal_st_prelude_job(tmp_dir: String, suffix: String, imports: Vec<String>, bod
 
 /// Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
 // local
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 fn xal_st_check_prelude_result(job: Val, ex: Val) -> bool {
     let rc = nth(0, ex);
     let out = nth(1, ex);
@@ -3804,7 +3804,7 @@ fn xal_st_check_prelude_result(job: Val, ex: Val) -> bool {
 
 /// Compile a prelude stage that is alone on the critical path.
 // local
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 fn xal_st_run_prelude_job(lean_bin: Val, tmp_dir: Val, job: Val, threads: Val, import_p: Val) -> bool {
     xal_st_check_prelude_result(job, xal_st_run_lean_opts(lean_bin, tmp_dir, head(tail(job)), threads, import_p, nth(2, job)))
 }
@@ -3837,7 +3837,7 @@ fn xal_st_prelude_sibling_jobs(tmp_dir: String, parts: Vec<(String, String)>, na
 
 /// Validate every sibling artifact before the aggregate module imports any of them.
 // local
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 fn xal_st_prelude_siblings_ok_p(jobs: Val, results: Val) -> bool {
     if jobs.is_none() {
         true

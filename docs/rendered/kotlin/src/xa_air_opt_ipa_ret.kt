@@ -3541,6 +3541,15 @@ private fun xaAirOptLlArgFacts(opnd: Any?, valtbl: Any?, blocks: Any?): Any? {
                             xaAirLFixnumFits(xaAirVOpArg1(`as`.first)) != null) -> {
                             listOf("range", xaAirVOpArg1(`as`.first), xaAirVOpArg1(`as`.first))
                         }
+                        (op == "l.fix.word" &&
+                            pairp(`as`) &&
+                            xaAirVOpTag(`as`.first) == "imm-i" &&
+                            xaAirS3FixnumP(xaAirVOpArg1(`as`.first)) != null &&
+                            (xaAirVOpArg1(`as`.first) and 7L) == 0L &&
+                            (xaAirLFixnumFits(xaAirVOpArg1(`as`.first) / 8L)) != null) -> {
+                            val kv = xaAirVOpArg1(`as`.first) / 8L
+                            listOf("range", kv, kv)
+                        }
                         else -> {
                             xaAirOptHDefProvenFact(op, `as`)
                         }
@@ -3562,7 +3571,7 @@ private fun xaAirOptLlArgFacts(opnd: Any?, valtbl: Any?, blocks: Any?): Any? {
     }
 }
 
-private fun xaAirOptLlFactsCoverP(need: Any?, have: Any?): Any? {
+fun xaAirOptLlFactsCoverP(need: Any?, have: Any?): Any? {
     when {
         need == null -> {
             return true
@@ -3976,7 +3985,7 @@ private fun xaAirOptLlApply(fn: Any?, hit: Any?): Any? {
 }
 
 // Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-private fun xaAirOptLlFnLoop(fn: Any?, cands: Any?, rem: Long, budget: Long): Any? {
+fun xaAirOptLlFnLoop(fn: Any?, cands: Any?, rem: Long, budget: Long): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     if (rem <= 0L || budget <= 0L || nb > 190L) {

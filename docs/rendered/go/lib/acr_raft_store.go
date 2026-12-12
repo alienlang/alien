@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 6 structs | 21 effectful]
+// [Alien pure view (go) | 86 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 package acr_raft_store
 
@@ -364,28 +364,50 @@ func votersHas(vs []int64, id int64) bool {
 	}
 }
 
+// Reverse-prepend an i64 prefix onto tail in O(1) stack.
+// local
+func revI64Onto(pre []int64, tail []int64) []int64 {
+	if (pre == nil) {
+		return tail
+	} else {
+		return revI64Onto(alTail(pre), alCons(alHead(pre), tail))
+	}
+}
+
+// Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+// local
+func votersAddGo(vs []int64, id int64, pre []int64) []int64 {
+	if (vs == nil) {
+		return revI64Onto(pre, []any{id})
+	} else if (alHead(vs) == id) {
+		return revI64Onto(pre, vs)
+	} else if (id < alHead(vs)) {
+		return revI64Onto(pre, alCons(id, vs))
+	} else {
+		return votersAddGo(alTail(vs), id, alCons(alHead(vs), pre))
+	}
+}
+
 // Insert id into sorted voter list vs without duplicates.
 func votersAdd(vs []int64, id int64) []int64 {
+	return votersAddGo(vs, id, nil)
+}
+
+// Tail-recursive removal of id from voter list vs (O(1) stack).
+// local
+func votersRemGo(vs []int64, id int64, pre []int64) []int64 {
 	if (vs == nil) {
-		return []any{id}
+		return reverse(pre)
 	} else if (alHead(vs) == id) {
-		return vs
-	} else if (id < alHead(vs)) {
-		return alCons(id, vs)
+		return revI64Onto(pre, alTail(vs))
 	} else {
-		return alCons(alHead(vs), votersAdd(alTail(vs), id))
+		return votersRemGo(alTail(vs), id, alCons(alHead(vs), pre))
 	}
 }
 
 // Remove id from voter list vs.
 func votersRem(vs []int64, id int64) []int64 {
-	if (vs == nil) {
-		return nil
-	} else if (alHead(vs) == id) {
-		return alTail(vs)
-	} else {
-		return alCons(alHead(vs), votersRem(alTail(vs), id))
-	}
+	return votersRemGo(vs, id, nil)
 }
 
 // Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.

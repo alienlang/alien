@@ -3680,7 +3680,7 @@ fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: 
         } else if ((nth(3, fent)).is_none() && (!(al_truthy(&(xav_amir_has_guard_p(insts, req_frame)))))) {
             concat(fn_name, ": missing entry stack guard (gs:[504])")
         } else {
-            xav_amir_check_bounds_loop(
+            let berr = xav_amir_check_bounds_loop(
                 insts,
                 0,
                 fn_name,
@@ -3689,7 +3689,14 @@ fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: 
                 code_lbls,
                 strict_p,
                 bopts
-            )
+            );
+            if (!berr.is_none()) {
+                berr
+            } else if al_truthy(&(xav_bopts_fpx_p(bopts))) {
+                None
+            } else {
+                xav_amir_fpx_guard_err(insts, fn_name, (if (flen == 6) { nth(5, fent) } else { None }))
+            }
         }
     }
 }

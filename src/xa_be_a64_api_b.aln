@@ -1876,12 +1876,17 @@
            (not (null cg)))
          (let ((cg (xa-be-a64-pp-try-cset-gap ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
            (xa-be-a64-post-peep-loop (cdr cg) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (xa-rev-prepend (car cg) acc))))
-        ;; (10c) CFG-liveness extensions: bitmask fold, shift-ALU/ubfx/sbfx/ror, mul->madd/msub, tst->tbz/tbnz, mov retarget/ldrx.
-        ;; Re-feeds the single emitted op onto the front of `tail` (strictly shrinking length) so E1->E4/E5 cascade in one pass.
+        ;; (10c) CFG-liveness extensions: bitmask fold, shift-ALU/ubfx/sbfx/ror, mul->madd/msub, tst/and->tbz/tbnz, mov retarget/ldrx, zero-store.
+        ;; Re-feeds the single emitted op onto the front of `tail` (strictly shrinking length) so E1->E4/E5/E7 cascade in one pass.
         ((let ((ex (xa-be-a64-pp-ext-rule ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
            (not (null ex)))
          (let ((ex (xa-be-a64-pp-ext-rule ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
            (xa-be-a64-post-peep-loop (cons (car ex) (cdr ex)) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p acc)))
+        ;; (10d) Multi-instruction Wave-2 fusions: left-operand shifted `cmp`, gap-1 `shift/mul/mov-rr`.
+        ((let ((em (xa-be-a64-pp-ext-multi ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (not (null em)))
+         (let ((em (xa-be-a64-pp-ext-multi ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (xa-be-a64-post-peep-loop (cdr em) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (xa-rev-prepend (car em) acc))))
         (t (xa-be-a64-post-peep-loop r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (cons ins acc)))))))
 
 ;; True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
@@ -1986,7 +1991,8 @@
          (ladr-p (nth 2 sp0)))
     (if ladr-p
       ir
-      (let* ((ir0 (xa-be-a64-pp-val-cse ir))
+      (let* ((ir0a (xa-be-a64-pp-val-cse ir))
+             (ir0 (xa-be-a64-pp-clean-rev-mov (xa-be-a64-pp-fwd-fp-reloads ir0a safe-min)))
              (sp (if (eq ir0 ir) sp0
                    (xa-be-a64-peep-split-blks-ex ir0 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
              (rev-blks0 (nth 0 sp))
@@ -1995,8 +2001,8 @@
              (lin-m (xa-be-a64-peep-live-solve rev-blks lbl-m (map) 477626369 call-use-m 8))
              (flag-m (nth 1 (xa-be-a64-peep-label-info-ex ir0 (map) (map) (map) (map) (map))))
              (ir1 (xa-be-a64-post-peep-loop ir0 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p nil))
-             (ir2 (xa-be-a64-pp-fwd-fp-reloads ir1 safe-min))
-             (ir3 (xa-be-a64-pp-re-pair ir2 fp-only safe-min))
+             (ir2 (xa-be-a64-pp-clean-rev-mov (xa-be-a64-pp-fwd-fp-reloads ir1 safe-min)))
+             (ir3 (xa-be-a64-pp-fold-dead-fp-st (xa-be-a64-pp-re-pair ir2 fp-only safe-min) safe-min))
              (ir4 (xa-be-a64-rot-run ir3))
              (sp2 (xa-be-a64-peep-split-blks-ex ir4 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
              (rb2 (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp2) nil) (nth 0 sp2)))
@@ -2008,8 +2014,15 @@
              (lm3 (if (eq ir5 ir4) lm2 (nth 1 sp3)))
              (li3 (if (eq ir5 ir4) li2
                     (xa-be-a64-peep-live-solve (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp3) nil) (nth 0 sp3))
-                      lm3 (map) 477626369 call-use-m 8))))
-        (xa-be-a64-pp-hoist-arg-base ir5 lm3 li3 call-use-m single-ret-p raw-mv-p)))))
+                      lm3 (map) 477626369 call-use-m 8)))
+             (ir6 (xa-be-a64-pp-hoist-arg-base ir5 lm3 li3 call-use-m single-ret-p raw-mv-p))
+             (sp4 (if (eq ir6 ir5) sp3
+                    (xa-be-a64-peep-split-blks-ex ir6 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
+             (lm4 (if (eq ir6 ir5) lm3 (nth 1 sp4)))
+             (li4 (if (eq ir6 ir5) li3
+                    (xa-be-a64-peep-live-solve (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp4) nil) (nth 0 sp4))
+                      lm4 (map) 477626369 call-use-m 8))))
+        (xa-be-a64-pp-hoist-seg-base ir6 lm4 li4 call-use-m single-ret-p raw-mv-p)))))
 
 ;; Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
 (def- xa-be-a64-post-peep (ir call-use-m single-ret-p raw-mv-p)

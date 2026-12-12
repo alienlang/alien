@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1]).
 
@@ -1149,7 +1149,8 @@ xa_be_x64_compile_fn_legalized(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP
                     LocMap = xa_air_ra_res_loc_map(RaRes),
                     UseCntM = xa_be_x64_count_fn_uses(Blks, Nblks, Vmap, al_len(xa_air_ra_mfn_vregs(Mfn))),
                     BjoinM = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(Blks, 0, Nblks, UseCntM, #{})),
-                    EmitOrd = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
+                    EmitOrd0 = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
+                    EmitOrd = xa_be_x64_r3_latch_fallthrough(EmitOrd0, Blks, AirLFn),
                     Fr0 = xa_be_x64_fr_with_scratch(
                         xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'try-frameless'),
                         Target
@@ -2698,6 +2699,191 @@ xa_be_x64_r11_dead_cfg_p(Xs, LblM, Defs) ->
 %% Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
 xa_be_x64_tc_ovf_lbl_tails(Ir) ->
     xa_be_x64_lbl_tail_map(Ir, #{}).
+
+%% Reorder `emit-ord` so any hot tiny (<= 4 insts, 0-param, pred-cnt <= 2, non-cold) loop-latch target `F` of a
+%% hot `br` block `b` falls straight through after `b` (eliminates a taken jump on every fast-skip loop iteration).
+% local
+% -spec xa_be_x64_r3_latch_insts_ok(list(), integer(), integer()) -> any().
+xa_be_x64_r3_latch_insts_ok(Iv, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Op = al_str(xa_air_inst_op(al_at(Iv, I))),
+            case ((Op =:= "l.add") orelse
+                (Op =:= "l.sub") orelse
+                (Op =:= "l.loadx") orelse
+                (Op =:= "l.storex") orelse
+                (Op =:= "l.trunc") orelse
+                (Op =:= "l.sext") orelse
+                (Op =:= "l.zext") orelse
+                (Op =:= "l.shl") orelse
+                (Op =:= "l.fix.word")) of
+                true -> xa_be_x64_r3_latch_insts_ok(Iv, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+% local
+xa_be_x64_r3_tiny_latch_p(Blk, Blks, Blkidx) ->
+    Tm = xa_air_blk_term(Blk),
+    At = xa_air_blk_attrs(Blk),
+    Iv = xa_air_blk_insts(Blk),
+    case al_null(xa_air_blk_params(Blk)) of
+        true ->
+            case (al_len(Iv) =< 4) of
+                true ->
+                    case al_truthy(xa_be_x64_r3_latch_insts_ok(Iv, 0, al_len(Iv))) of
+                        true ->
+                            case (not al_truthy(xa_air_v_has_attr_p(At, "cold"))) of
+                                true ->
+                                    case (not al_truthy(xa_air_v_has_attr_p(At, "handler"))) of
+                                        true ->
+                                            case (not al_truthy(xa_air_v_has_attr_p(At, "loop-header"))) of
+                                                true ->
+                                                    case (not (Tm =:= nil orelse Tm =:= [])) of
+                                                        true ->
+                                                            case (al_str(xa_air_term_op(Tm)) =:= "jump") of
+                                                                true ->
+                                                                    begin
+                                                                        As = xa_air_term_args(Tm),
+                                                                        Tid = case ((is_list(As) andalso As =/= []) andalso (xa_air_v_op_tag(al_car(As)) =:= 'blk-ref')) of
+                                                                            true -> maps:get(al_str(xa_air_v_op_arg1(al_car(As))), Blkidx, nil);
+                                                                            false -> nil
+                                                                        end,
+                                                                        case (not (Tid =:= nil orelse Tid =:= [])) of
+                                                                            true ->
+                                                                                xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blks, Tid)), "loop-header");
+                                                                            false -> nil
+                                                                        end
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+% local
+% -spec xa_be_x64_r3_drop_id(any(), integer(), any()) -> any().
+xa_be_x64_r3_drop_id(Ord, Mv, Acc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ord) =:= Mv) of
+            true -> xa_be_x64_r3_drop_id(al_cdr(Ord), Mv, Acc);
+            false -> xa_be_x64_r3_drop_id(al_cdr(Ord), Mv, al_cons(al_car(Ord), Acc))
+        end
+    end.
+
+% local
+% -spec xa_be_x64_r3_ins_after(any(), integer(), integer(), any()) -> any().
+xa_be_x64_r3_ins_after(Ord, Aft, Mv, Acc) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ord) =:= Aft) of
+            true -> xa_be_x64_r3_ins_after(al_cdr(Ord), Aft, Mv, [Mv | al_cons(al_car(Ord), Acc)]);
+            false -> xa_be_x64_r3_ins_after(al_cdr(Ord), Aft, Mv, al_cons(al_car(Ord), Acc))
+        end
+    end.
+
+% local
+xa_be_x64_r3_latch_find(Ord, Blks, Blkidx, PredCnt) ->
+    case ((Ord =:= nil orelse Ord =:= []) orelse al_null(al_cdr(Ord))) of
+        true -> nil;
+        false ->
+            B = al_car(Ord),
+            Nx = al_car(al_cdr(Ord)),
+            Blk = al_at(Blks, B),
+            Tm = xa_air_blk_term(Blk),
+            case ((Tm =:= nil orelse Tm =:= []) orelse
+                (not (al_str(xa_air_term_op(Tm)) =:= "br")) orelse
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold"))) of
+                true -> xa_be_x64_r3_latch_find(al_cdr(Ord), Blks, Blkidx, PredCnt);
+                false ->
+                    Tas = xa_air_term_args(Tm),
+                    Tid = case ((xa_list_len(Tas) >= 3) andalso (xa_air_v_op_tag(al_nth(1, Tas)) =:= 'blk-ref')) of
+                        true -> maps:get(al_str(xa_air_v_op_arg1(al_nth(1, Tas))), Blkidx, nil);
+                        false -> nil
+                    end,
+                    Fid = case ((xa_list_len(Tas) >= 3) andalso (xa_air_v_op_tag(al_nth(2, Tas)) =:= 'blk-ref')) of
+                        true -> maps:get(al_str(xa_air_v_op_arg1(al_nth(2, Tas))), Blkidx, nil);
+                        false -> nil
+                    end,
+                    Ft = case (not (Fid =:= nil orelse Fid =:= [])) of
+                        true ->
+                            case (Fid > 0) of
+                                true ->
+                                    case (not (Fid =:= Nx)) of
+                                        true ->
+                                            case al_truthy(begin
+                                                Pc = maps:get(Fid, PredCnt, nil),
+                                                ((not (Pc =:= nil orelse Pc =:= [])) andalso (Pc =< 2))
+                                            end) of
+                                                true ->
+                                                    xa_be_x64_r3_tiny_latch_p(al_at(Blks, Fid), Blks, Blkidx);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    Tt = case (not (Tid =:= nil orelse Tid =:= [])) of
+                        true ->
+                            case (Tid > 0) of
+                                true ->
+                                    case (not (Tid =:= Nx)) of
+                                        true ->
+                                            case al_truthy(begin
+                                                Pc_1 = maps:get(Tid, PredCnt, nil),
+                                                ((not (Pc_1 =:= nil orelse Pc_1 =:= [])) andalso (Pc_1 =< 2))
+                                            end) of
+                                                true ->
+                                                    xa_be_x64_r3_tiny_latch_p(al_at(Blks, Tid), Blks, Blkidx);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    case (al_truthy(Ft) andalso (not al_truthy(Tt))) of
+                        true -> al_cons(B, Fid);
+                        false -> case (al_truthy(Tt) andalso (not al_truthy(Ft))) of
+                            true -> al_cons(B, Tid);
+                            false -> xa_be_x64_r3_latch_find(al_cdr(Ord), Blks, Blkidx, PredCnt)
+                        end
+                    end
+            end
+    end.
+
+% local
+xa_be_x64_r3_latch_fallthrough(Ord, Blks, AirFn) ->
+    Bi = xa_air_fn_blkidx(AirFn),
+    Nb = al_len(Blks),
+    Pc = case (Nb < 4) of
+        true -> nil;
+        false -> xa_air_opt_l_dp_pred_counts(Blks, 0, Nb, Bi, #{})
+    end,
+    Hit = case (Pc =:= nil orelse Pc =:= []) of
+        true -> nil;
+        false -> xa_be_x64_r3_latch_find(Ord, Blks, Bi, Pc)
+    end,
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> Ord;
+        false -> xa_be_x64_r3_ins_after(xa_be_x64_r3_drop_id(Ord, al_cdr(Hit), nil), al_car(Hit), al_cdr(Hit), nil)
+    end.
 
 %% Alien semantics helpers
 

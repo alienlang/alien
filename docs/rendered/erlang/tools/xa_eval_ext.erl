@@ -132,76 +132,79 @@ xae_print_result(Val, RawFlag) ->
         false -> print(xae_format_sexp(Val))
     end.
 
-%% Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
+%% Loads and evaluates a regular source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_cli_eval_file(any(), any(), any(), any(), boolean()) -> any().
 xae_cli_eval_file(Path, CallFn, ArgsStr, RawFlag, Contracts) ->
     StR = al_try(fun() -> sys_stat(Path) end),
-    St = case ((is_tuple(StR) andalso element(1, StR) =:= al_vec) andalso (al_at(StR, 0) =:= ok)) of
-        true -> al_at(StR, 1);
-        false -> nil
-    end,
-    case (St =:= nil orelse St =:= []) of
-        true -> print("Error: file not found:", Path),
-        1;
-        false -> case al_truthy(al_nth(3, St)) of
-            true -> print("Error: cannot read file:", Path),
+    case (not ((is_tuple(StR) andalso element(1, StR) =:= al_vec) andalso (al_at(StR, 0) =:= ok))) of
+        true ->
+            print("Error: cannot read file:", Path),
             1;
-            false -> Rd = al_try(fun() -> read_file(Path) end),
-            case (not ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok))) of
-                true ->
-                    print("Error: cannot read file:", Path),
+        false ->
+            St = al_at(StR, 1),
+            case (St =:= nil orelse St =:= []) of
+                true -> print("Error: file not found:", Path),
+                1;
+                false -> case (al_truthy(al_nth(3, St)) orelse (not ((al_nth(2, St) band 61440) =:= 32768))) of
+                    true -> print("Error: cannot read file:", Path),
                     1;
-                false ->
-                    Src = al_at(Rd, 1),
-                    Env = al_put(case al_truthy(Contracts) of
+                    false -> Rd = al_try(fun() -> read_file(Path) end),
+                    case (not ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok))) of
+                        true ->
+                            print("Error: cannot read file:", Path),
+                            1;
+                        false ->
+                            Src = al_at(Rd, 1),
+                            Env = al_put(case al_truthy(Contracts) of
     true -> xae_make_env_ct();
     false -> xae_make_env()
 end, 17, 'check-maps'),
-                    {values, LoadOk, LoadVal, Env1} = xae_try_run_ex(Src, Env),
-                    case (not al_truthy(LoadOk)) of
-                        true -> print("LispError:", LoadVal),
-                        1;
-                        false -> case (CallFn =:= nil orelse CallFn =:= []) of
-                            true -> xae_print_result(LoadVal, RawFlag),
-                            0;
-                            false -> case maps:is_key('xa-cli-main', xae_genv_bindings(Env1)) of
-                                true -> CallR = xae_try_call(Env1, "xa-cli-main", nil),
-                                case (not al_truthy(al_car(CallR))) of
-                                    true ->
-                                        print("LispError:", al_cdr(CallR)),
-                                        1;
-                                    false ->
-                                        V = al_cdr(CallR),
-                                        case (is_number(V) andalso (V >= -1152921504606846976) andalso (V =< 1152921504606846975)) of
-                                            true -> (V band 255);
-                                            false -> 0
-                                        end
-                                end;
-                                false -> ParsedA = case (ArgsStr =:= nil orelse ArgsStr =:= []) of
-                                    true -> [true];
-                                    false -> xae_try_parse_args(ArgsStr)
-                                end,
-                                case (not al_truthy(al_car(ParsedA))) of
-                                    true ->
-                                        print("LispError:", al_cdr(ParsedA)),
-                                        1;
-                                    false ->
-                                        CallR_1 = xae_try_call(Env1, CallFn, al_cdr(ParsedA)),
-                                        case (not al_truthy(al_car(CallR_1))) of
+                            {values, LoadOk, LoadVal, Env1} = xae_try_run_ex(Src, Env),
+                            case (not al_truthy(LoadOk)) of
+                                true -> print("LispError:", LoadVal),
+                                1;
+                                false -> case (CallFn =:= nil orelse CallFn =:= []) of
+                                    true -> xae_print_result(LoadVal, RawFlag),
+                                    0;
+                                    false -> case maps:is_key('xa-cli-main', xae_genv_bindings(Env1)) of
+                                        true -> CallR = xae_try_call(Env1, "xa-cli-main", nil),
+                                        case (not al_truthy(al_car(CallR))) of
                                             true ->
-                                                print("LispError:", al_cdr(CallR_1)),
+                                                print("LispError:", al_cdr(CallR)),
                                                 1;
                                             false ->
-                                                xae_print_result(al_cdr(CallR_1), RawFlag),
-                                                0
+                                                V = al_cdr(CallR),
+                                                case al_truthy(fixnump(V)) of
+                                                    true -> (V band 255);
+                                                    false -> 0
+                                                end
+                                        end;
+                                        false -> ParsedA = case (ArgsStr =:= nil orelse ArgsStr =:= []) of
+                                            true -> [true];
+                                            false -> xae_try_parse_args(ArgsStr)
+                                        end,
+                                        case (not al_truthy(al_car(ParsedA))) of
+                                            true ->
+                                                print("LispError:", al_cdr(ParsedA)),
+                                                1;
+                                            false ->
+                                                CallR_1 = xae_try_call(Env1, CallFn, al_cdr(ParsedA)),
+                                                case (not al_truthy(al_car(CallR_1))) of
+                                                    true ->
+                                                        print("LispError:", al_cdr(CallR_1)),
+                                                        1;
+                                                    false ->
+                                                        xae_print_result(al_cdr(CallR_1), RawFlag),
+                                                        0
+                                                end
                                         end
+                                    end
                                 end
                             end
-                        end
                     end
+                end
             end
-        end
     end.
 
 %% Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.

@@ -255,11 +255,14 @@ function xaBeWasmPushCmp(op, args, invertP, fx, mc, acc) {
   }
 }
 
-/** Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes. */
+/** Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly. */
 function xaBeWasmPushBrCond(condOp, invertP, fx, mc, acc) {
   const tr = (al_eq(xaAirVOpTag(condOp), sym("var")) ? xaBeWasmTreeOf(xaAirVOpArg1(condOp), fx) : null);
   const top = ((tr === null) ? "" : al_str(xaAirInstOp(tr)));
-  if ((al_equal(top, "l.eq") ||
+  if ((al_equal(top, "l.not") &&
+    al_equal(xaBeWasmTyname(xaAirVDstType(head(xaAirInstDsts(tr)))), "b1"))) {
+    return xaBeWasmPushBrCond(head(xaAirInstArgs(tr)), al_bool((!al_truthy(invertP))), fx, mc, acc);
+  } else if ((al_equal(top, "l.eq") ||
     al_equal(top, "l.ne") ||
     al_equal(top, "l.lt") ||
     al_equal(top, "l.le") ||
@@ -525,7 +528,13 @@ function xaBeWasmDietStubSpecs() {
     ["__wasm_w12", ["i64"], null, [126n], null],
     ["__wasm_w13", ["i64"], null, [126n], null],
     ["__wasm_w14", ["i64"], null, [126n], null],
-    ["__wasm_w15", ["i64"], null, [126n], null]
+    ["__wasm_w15", ["i64"], null, [126n], null],
+    ["__wasm_r01", null, ["i64", "i64"], null, [126n, 126n]],
+    ["__wasm_r012", null, ["i64", "i64", "i64"], null, [126n, 126n, 126n]],
+    ["__wasm_r23", null, ["i64", "i64"], null, [126n, 126n]],
+    ["__wasm_w01", ["i64", "i64"], null, [126n, 126n], null],
+    ["__wasm_w012", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
+    ["__wasm_w23", ["i64", "i64"], null, [126n, 126n], null]
   ];
 }
 
@@ -641,6 +650,12 @@ function xaBeWasmDietStubBody(nm, mc) {
     "__wasm_w13"(xaBeWasmWslotBody(13n)),
     "__wasm_w14"(xaBeWasmWslotBody(14n)),
     "__wasm_w15"(xaBeWasmWslotBody(15n)),
+    "__wasm_r01"(xaBeWasmRslot2Body(0n, 1n)),
+    "__wasm_r012"(xaBeWasmRslot3Body(0n, 1n, 2n)),
+    "__wasm_r23"(xaBeWasmRslot2Body(2n, 3n)),
+    "__wasm_w01"(xaBeWasmWslot2Body(0n, 1n)),
+    "__wasm_w012"(xaBeWasmWslot3Body(0n, 1n, 2n)),
+    "__wasm_w23"(xaBeWasmWslot2Body(2n, 3n)),
     "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
     "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
     "__wasm_epi_ssp"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(124n), gset(xaBeWasmGSsp()))]),
@@ -759,7 +774,7 @@ function xaBeWasmDietStubBody(nm, mc) {
     ),
     "__wasm_memcpy"(
       [
-        [127n, 127n],
+        [126n],
         xaBeWasmAsm(
           null,
           lget(2n),
@@ -770,30 +785,25 @@ function xaBeWasmDietStubBody(nm, mc) {
           gget(xaBeWasmGMemlim()),
           op(86n),
           trapIf("rt_wasm_oob_trap", mc),
-          lget(0n),
-          callFn("__wasm_chk1", mc),
-          lset(3n),
+          gget(xaBeWasmGMemlim()),
+          lget(2n),
+          op(125n),
+          ltee(3n),
           lget(0n),
           i64(4096n),
           op(125n),
-          lget(2n),
-          op(124n),
-          gget(xaBeWasmGMemlim()),
-          op(86n),
+          op(84n),
           trapIf("rt_wasm_oob_trap", mc),
-          lget(1n),
-          callFn("__wasm_chk1", mc),
-          lset(4n),
           lget(1n),
           i64(4096n),
           op(125n),
-          lget(2n),
-          op(124n),
-          gget(xaBeWasmGMemlim()),
-          op(86n),
-          trapIf("rt_wasm_oob_trap", mc),
           lget(3n),
-          lget(4n),
+          op(86n),
+          trapIf("rt_wasm_oob_trap", mc),
+          lget(0n),
+          op(167n),
+          lget(1n),
+          op(167n),
           lget(2n),
           op(167n),
           mcopy(),
@@ -803,7 +813,7 @@ function xaBeWasmDietStubBody(nm, mc) {
     ),
     "__wasm_memset"(
       [
-        [127n],
+        null,
         xaBeWasmAsm(
           null,
           lget(2n),
@@ -815,17 +825,15 @@ function xaBeWasmDietStubBody(nm, mc) {
           op(86n),
           trapIf("rt_wasm_oob_trap", mc),
           lget(0n),
-          callFn("__wasm_chk1", mc),
-          lset(3n),
-          lget(0n),
           i64(4096n),
           op(125n),
-          lget(2n),
-          op(124n),
           gget(xaBeWasmGMemlim()),
+          lget(2n),
+          op(125n),
           op(86n),
           trapIf("rt_wasm_oob_trap", mc),
-          lget(3n),
+          lget(0n),
+          op(167n),
           lget(1n),
           lget(2n),
           op(167n),

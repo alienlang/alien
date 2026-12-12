@@ -1155,14 +1155,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto tm = xa_air_blk_term(xa_air_v_blk_at(blks1, i));
     const auto min_j = al_if(((!al_is_null(tm)) && al_equal(al_str(xa_air_term_op(tm)), "switch")), [&]() { return al_fx_add(i, int64_t{1}); }, [&]() { return al_fx_add(i, int64_t{2}); });
     const auto il = al_get(inlif, i);
-    const auto skip_j = al_if(al_is_null(il), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, il); });
+    const auto is2 = ((!al_is_null(il)) && al_is_pair(al_tail(al_tail(al_tail(al_tail(il))))));
+    const auto m1 = [&]() -> AlVal {
+      if (al_truthy(is2)) {
+        return m;
+      } else {
+        return xa_be_wasm_scfg_mark_vs(
+          al_get(succs1, i),
+          min_j,
+          al_if(al_is_null(il), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, il); }),
+          m
+        );
+      }
+    }();
     return xa_be_wasm_scfg_need_lbls(
       blks1,
       succs1,
       inlif,
-      al_fx_add(i, int64_t{1}),
+      al_if(al_truthy(is2), [&]() { return al_fx_add(i, int64_t{3}); }, [&]() { return al_fx_add(i, int64_t{1}); }),
       nr,
-      xa_be_wasm_scfg_mark_vs(al_get(succs1, i), min_j, skip_j, m)
+      m1
     );
   }
 }
@@ -1271,17 +1283,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     );
     if (!al_truthy(ok0)) {
-      return xa_be_wasm_scfg_inlif_scan(
-        blks1,
-        bidx1,
-        preds1,
-        lend,
-        ends,
-        al_fx_add(i, int64_t{1}),
-        nr,
-        inlif,
-        skip
-      );
+      const auto il2 = xa_be_wasm_scfg_inlif2_try(blks1, bidx1, preds1, lend, ends, bi, nr);
+      if (!al_is_null(il2)) {
+        return xa_be_wasm_scfg_inlif_scan(
+          blks1,
+          bidx1,
+          preds1,
+          lend,
+          ends,
+          al_fx_add(i, int64_t{3}),
+          nr,
+          al_put(inlif, bi, il2),
+          al_put(al_put(skip, al_fx_add(bi, int64_t{1}), true), al_fx_add(bi, int64_t{2}), true)
+        );
+      } else {
+        return xa_be_wasm_scfg_inlif_scan(
+          blks1,
+          bidx1,
+          preds1,
+          lend,
+          ends,
+          al_fx_add(i, int64_t{1}),
+          nr,
+          inlif,
+          skip
+        );
+      }
     } else {
       const auto args = xa_air_term_args(tm);
       const auto bt = al_nth(int64_t{1}, args);
@@ -1376,42 +1403,46 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+/// Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 [[nodiscard]] AlVal xa_be_wasm_scfg_emit_inlif(auto blks, auto bi, auto il, auto fx, auto mc, auto acc) {
-  const auto mid = al_nth(int64_t{0}, il);
-  const auto join = al_nth(int64_t{1}, il);
-  const auto ej = al_nth(int64_t{2}, il);
-  const auto inv_p = al_nth(int64_t{3}, il);
-  const auto b0 = xa_air_v_blk_at(blks, bi);
-  const auto i0 = xa_air_blk_insts(b0);
-  const auto r0 = xa_be_wasm_emit_insts(i0, int64_t{0}, xa_air_v_ninsts(i0), bi, fx, mc, acc);
-  const auto bm = xa_air_v_blk_at(blks, mid);
-  const auto c0 = al_nth(int64_t{0}, xa_air_term_args(xa_air_blk_term(b0)));
-  const auto sel = xa_be_wasm_scfg_try_select(bm, join, ej, c0, inv_p, fx, al_tail(r0), al_head(r0));
-  if (!al_is_null(sel)) {
-    return sel;
+  if (al_is_pair(al_tail(al_tail(al_tail(al_tail(il)))))) {
+    return xa_be_wasm_scfg_emit_inlif2(blks, bi, il, fx, mc, acc);
   } else {
-    const auto r1 = xa_be_wasm_edge_copy(ej, join, fx, al_tail(r0), al_head(r0));
-    const auto r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, al_tail(r1), al_head(r1));
-    const auto im = xa_air_blk_insts(bm);
-    const auto r3 = xa_be_wasm_emit_insts(
-      im,
-      int64_t{0},
-      xa_air_v_ninsts(im),
-      mid,
-      al_put(fx, "cur-bi", mid),
-      al_tail(r2),
-      xa_obj_wasm_if(int64_t{64}, al_head(r2))
-    );
-    const auto r4 = xa_be_wasm_scfg_emit_mid_term(
-      xa_air_blk_term(bm),
-      mid,
-      join,
-      al_put(fx, "cur-bi", mid),
-      al_tail(r3),
-      al_head(r3)
-    );
-    return al_cons(xa_obj_wasm_end(al_head(r4)), al_tail(r4));
+    const auto mid = al_nth(int64_t{0}, il);
+    const auto join = al_nth(int64_t{1}, il);
+    const auto ej = al_nth(int64_t{2}, il);
+    const auto inv_p = al_nth(int64_t{3}, il);
+    const auto b0 = xa_air_v_blk_at(blks, bi);
+    const auto i0 = xa_air_blk_insts(b0);
+    const auto r0 = xa_be_wasm_emit_insts(i0, int64_t{0}, xa_air_v_ninsts(i0), bi, fx, mc, acc);
+    const auto bm = xa_air_v_blk_at(blks, mid);
+    const auto c0 = al_nth(int64_t{0}, xa_air_term_args(xa_air_blk_term(b0)));
+    const auto sel = xa_be_wasm_scfg_try_select(bm, join, ej, c0, inv_p, fx, al_tail(r0), al_head(r0));
+    if (!al_is_null(sel)) {
+      return sel;
+    } else {
+      const auto r1 = xa_be_wasm_edge_copy(ej, join, fx, al_tail(r0), al_head(r0));
+      const auto r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, al_tail(r1), al_head(r1));
+      const auto im = xa_air_blk_insts(bm);
+      const auto r3 = xa_be_wasm_emit_insts(
+        im,
+        int64_t{0},
+        xa_air_v_ninsts(im),
+        mid,
+        al_put(fx, "cur-bi", mid),
+        al_tail(r2),
+        xa_obj_wasm_if(int64_t{64}, al_head(r2))
+      );
+      const auto r4 = xa_be_wasm_scfg_emit_mid_term(
+        xa_air_blk_term(bm),
+        mid,
+        join,
+        al_put(fx, "cur-bi", mid),
+        al_tail(r3),
+        al_head(r3)
+      );
+      return al_cons(xa_obj_wasm_end(al_head(r4)), al_tail(r4));
+    }
   }
 }
 
@@ -5668,6 +5699,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (!(al_equal(al_get(al, "xstr_2"), "xstr_1") &&
     al_equal(al_get(al, "xbw_df64_1"), "xbw_df64_0"))) {
     throw std::runtime_error(al_str(al_cat("p6 dedup M2 missed immutable dedup: ", al_format_sexp(al))));
+  } else if (!al_truthy(xa_be_wasm_wave2_selftest())) {
+    throw std::runtime_error(al_str("wasm wave2 selftest failed"));
   } else {
     return true;
   }
@@ -6361,6 +6394,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         } else {
           return xa_be_wasm_peep_i64_const(rest, acc);
         }
+      } else if (op == int64_t{167}) {
+        return xa_be_wasm_peep_wrap_ext(rest, acc);
       } else if ((op == int64_t{172}) || (op == int64_t{173})) {
         const auto m0 = xa_be_wasm_peep_ext_z(rest, acc);
         if (!al_is_null(m0)) {
@@ -6446,17 +6481,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+/// Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 [[nodiscard]] AlVal xa_be_wasm_peep_opt(auto body, auto np) {
   const auto b0 = xa_be_wasm_peep_copy_fwd(body, np);
   const auto cnt = xa_be_wasm_peep_count(b0, AlMap{}, AlMap{}, AlMap{});
-  const auto b1 = xa_be_wasm_peep_dead_rw(
-    b0,
-    np,
-    al_nth(int64_t{0}, cnt),
-    al_nth(int64_t{1}, cnt),
-    al_nth(int64_t{2}, cnt),
-    nullptr
+  const auto b1 = xa_be_wasm_hoist_blk_suf(
+    xa_be_wasm_peep_dead_rw(
+      b0,
+      np,
+      al_nth(int64_t{0}, cnt),
+      al_nth(int64_t{1}, cnt),
+      al_nth(int64_t{2}, cnt),
+      nullptr
+    )
   );
   const auto b2 = xa_be_wasm_peep_bytes(b1, nullptr, nullptr, nullptr);
   return xa_be_wasm_peep_dead_blocks(b2);
@@ -7057,7 +7094,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
   const auto crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_head(cp)), np, stub_m);
   const auto cmap = al_tail(cp);
-  const auto lr = xa_obj_wasm_pp_relocal(crev, np, al_nth(int64_t{3}, r));
+  const auto lr = xa_be_wasm_relocal_freq(crev, np, al_nth(int64_t{3}, r));
   const auto nspec = al_if(al_is_pair(al_tail(al_tail(al_tail(al_tail(al_tail(r)))))), [&]() { return al_nth(int64_t{5}, r); }, [&]() { return nullptr; });
   const auto crev2 = al_if(al_is_null(nspec), [&]() { return crev; }, [&]() { return xa_be_wasm_patch_nat(crev, np, xa_obj_wasm_len(al_head(lr)), nspec); });
   const auto lmap = al_if(al_is_map(cmap), [&]() { return xa_be_wasm_clr_compose_lmap(al_map_keys(cmap), cmap, al_tail(lr), np); }, [&]() { return al_tail(lr); });

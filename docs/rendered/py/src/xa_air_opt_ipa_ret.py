@@ -29,6 +29,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -2768,7 +2776,12 @@ def xa_air_opt_ll_arg_facts(opnd, valtbl, blocks):
             )(str(xa_air_v_op_arg1(head(as_)))) if (al_equal(op, "call.rt") and pairp(as_) and al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))) else (["range", xa_air_v_op_arg1(head(as_)), xa_air_v_op_arg1(head(as_))] if (al_equal(op, "h.const") and
                 pairp(as_) and
                 al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) and
-                al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(as_))))) else xa_air_opt_h_def_proven_fact(op, as_)))
+                al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(as_))))) else ((lambda kv: ["range", kv, kv])(al_div(xa_air_v_op_arg1(head(as_)), 8)) if (al_equal(op, "l.fix.word") and
+                pairp(as_) and
+                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) and
+                al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(as_)))) and
+                al_num_eq((xa_air_v_op_arg1(head(as_)) & 7), 0) and
+                al_truthy(xa_air_l_fixnum_fits(al_div(xa_air_v_op_arg1(head(as_)), 8)))) else xa_air_opt_h_def_proven_fact(op, as_))))
             fs1 = (fs if (pf is None) else xa_air_opt_facts_add(fs, pf))
             if (pairp(pf) and al_equal(head(pf), "range")):
                 return xa_air_opt_facts_add(fs1, "fix")
@@ -2779,7 +2792,6 @@ def xa_air_opt_ll_arg_facts(opnd, valtbl, blocks):
     else:
         return None
 
-# local
 def xa_air_opt_ll_facts_cover_p(need, have):
     if (need is None):
         return True
@@ -3096,7 +3108,6 @@ def xa_air_opt_ll_apply(fn, hit):
         ), cfn)
 
 # Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-# local
 def xa_air_opt_ll_fn_loop(fn, cands, rem: int, budget: int):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)

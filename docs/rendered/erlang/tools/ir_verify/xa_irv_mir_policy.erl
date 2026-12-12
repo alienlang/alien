@@ -2779,14 +2779,20 @@ xav_amir_clob_dead_mask(Ins, PrevIns, C0, Spill, Rsp, Framed, Rslots, Fpm, Rmask
                                 true -> (C0 band Notw);
                                 false -> ((C0 band Notw) bor xav_bitm(xav_i1(Ins)))
                             end;
-                            false -> case (Op =:= 76) of
-                                true -> case ((C0 band (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))) =:= 0) of
-                                    true -> C0;
-                                    false -> (C0 bor xav_bitm(xav_i2(Ins)))
+                            false -> case al_truthy(xav_amir_bsx_cmove_p(Ins, PrevIns)) of
+                                true -> case ((C0 band (xav_bitm(xav_i2(PrevIns)) bor xav_bitm(xav_i3(Ins)))) =:= 0) of
+                                    true -> (C0 band Notw);
+                                    false -> ((C0 band Notw) bor xav_bitm(xav_i2(Ins)))
                                 end;
-                                false -> case (not ((Rmask band C0) =:= 0)) of
-                                    true -> ((C0 band Notw) bor Wmask);
-                                    false -> (C0 band Notw)
+                                false -> case (Op =:= 76) of
+                                    true -> case ((C0 band (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))) =:= 0) of
+                                        true -> C0;
+                                        false -> (C0 bor xav_bitm(xav_i2(Ins)))
+                                    end;
+                                    false -> case (not ((Rmask band C0) =:= 0)) of
+                                        true -> ((C0 band Notw) bor Wmask);
+                                        false -> (C0 band Notw)
+                                    end
                                 end
                             end
                         end

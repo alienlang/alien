@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 32 fns, 0 structs | 32 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 33 effectful]
+// effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +14,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Dispatches a single built-in self-test suite by short name across all 18 verification suites.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -3069,22 +3071,65 @@ fn xae_parity_t7_types_vector_lengths_and_aliases() -> Val {
     }
 }
 
+/// Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_parity_cli_eval_file_hardening() -> bool {
+    let mk = sys_exec(vec!["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX"], "");
+    let raw_td = (if (nth(0, mk) == 0) { nth(1, mk) } else { "" });
+    let td = if ((raw_td.len() > 0) && (al_at(raw_td, al_wrap((raw_td.len() - 1))) == 10)) {
+        (&raw_td[0..al_wrap((raw_td.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        raw_td
+    };
+    if (td.len() == 0) {
+        None
+    } else {
+        let fifo = concat(td, "/in.fifo");
+        let la = concat(td, "/loop_a");
+        let lb = concat(td, "/loop_b");
+        let f64p = concat(td, "/f64_main.aln");
+        let _ = write_file(f64p, "(def xa-cli-main () 1.5)\n");
+        let _s = sys_exec(
+            vec![
+                "/bin/sh",
+                "-c",
+                "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+                "_",
+                fifo,
+                la,
+                lb
+            ],
+            ""
+        );
+        let rc_fifo = xae_cli_eval_file(fifo, "main", None, None, None);
+        let rc_loop = xae_cli_eval_file(la, "main", None, None, None);
+        let rc_f64 = xae_cli_eval_file(f64p, "main", None, None, None);
+        let _cl = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
+        ((rc_fifo == 1) && ((rc_loop == 1) && (rc_f64 == 0)))
+    }
+}
+
 /// Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 /// typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_parity_t7_types() -> Val {
-    if al_truthy(&(xae_parity_t7_types_nullable_tuple_future())) {
-        if al_truthy(&(xae_parity_t7_types_effects())) {
-            if al_truthy(&(xae_parity_t7_types_typed_binders())) {
-                if al_truthy(&(xae_parity_t7_types_typed_return_regressions())) {
-                    if al_truthy(&(xae_parity_t7_types_typed_representation_guards())) {
-                        if al_truthy(&(xae_parity_t7_types_raw_structs())) {
-                            if al_truthy(&(xae_parity_t7_types_wave8_eval())) {
-                                if al_truthy(&(xae_parity_t7_types_wave8_review())) {
-                                    if al_truthy(&(xae_parity_t7_types_unions_and_pids())) {
-                                        if al_truthy(&(xae_parity_t7_types_typed_rest())) {
-                                            if al_truthy(&(xae_parity_t7_types_effect_headers())) {
-                                                xae_parity_t7_types_vector_lengths_and_aliases()
+    if al_truthy(&(xae_parity_cli_eval_file_hardening())) {
+        if al_truthy(&(xae_parity_t7_types_nullable_tuple_future())) {
+            if al_truthy(&(xae_parity_t7_types_effects())) {
+                if al_truthy(&(xae_parity_t7_types_typed_binders())) {
+                    if al_truthy(&(xae_parity_t7_types_typed_return_regressions())) {
+                        if al_truthy(&(xae_parity_t7_types_typed_representation_guards())) {
+                            if al_truthy(&(xae_parity_t7_types_raw_structs())) {
+                                if al_truthy(&(xae_parity_t7_types_wave8_eval())) {
+                                    if al_truthy(&(xae_parity_t7_types_wave8_review())) {
+                                        if al_truthy(&(xae_parity_t7_types_unions_and_pids())) {
+                                            if al_truthy(&(xae_parity_t7_types_typed_rest())) {
+                                                if al_truthy(&(xae_parity_t7_types_effect_headers())) {
+                                                    xae_parity_t7_types_vector_lengths_and_aliases()
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }

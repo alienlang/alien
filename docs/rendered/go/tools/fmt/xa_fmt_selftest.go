@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 50 fns, 0 structs | 46 effectful]
-// effects: sys-exec=21
+// effects: sys-exec=24
 package alien
 
 // Alien semantics helpers used below
@@ -2868,13 +2868,69 @@ func xafStSpliceLiterals() any {
 	)
 }
 
-// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+// Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
 // and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 // local
-// !caps: (!io !fs-ro !try)
+// !caps: (!io !fs !exec !try)
 func xafStIoErrors() any {
 	okDir, msgDir := xafReadSourceSafe("/tmp")
 	okMiss, msgMiss := xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
+	tdEx := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\"",
+		},
+		"",
+	)
+	td := func() any { if (nth(0, tdEx) == 0) { return nth(1, tdEx) }; return "" }()
+	fifoP := alCat(td, "/p.fifo")
+	loopA := alCat(td, "/loop_a")
+	loopB := alCat(td, "/loop_b")
+	nrP := alCat(td, "/no_read.aln")
+	_s1 := func() any {
+		if (alLen(td) > 0) {
+			return sysExec(
+				[]any{
+					"/bin/sh",
+					"-c",
+					"mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\"",
+					"_",
+					fifoP,
+					loopA,
+					loopB,
+					nrP,
+				},
+				"",
+			)
+		} else {
+			return []any{1, "", ""}
+		}
+	}()
+	ioHardOk := func() any {
+		if (alLen(td) == 0) {
+			return nil
+		} else {
+			okFifo, msgFifo := xafReadSourceSafe(fifoP)
+			okLoop, msgLoop := xafReadSourceSafe(loopA)
+			okNr, _ := xafReadSourceSafe(nrP)
+			return ((okFifo == nil) &&
+				(stringFind(msgFifo, "not a regular file", 0) >= 0) &&
+				(okLoop == nil) &&
+				(stringFind(msgLoop, "cannot stat", 0) >= 0) &&
+				(okNr == nil))
+		}
+	}()
+	_cl := func() any {
+		if (alLen(td) > 0) {
+			return sysExec(
+				[]any{"/bin/sh", "-c", "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"", "_", nrP, td},
+				"",
+			)
+		} else {
+			return nil
+		}
+	}()
 	sp120k := xafStRepeat(12000, "          ", nil)
 	srcSp := alCat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n")
 	srcCrlf := "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
@@ -2893,15 +2949,20 @@ func xafStIoErrors() any {
 								(stringFind(msgMiss, "not found", 0) >= 0),
 								func() any {
 									return alAnd(
-										okF,
+										ioHardOk,
 										func() any {
 											return alAnd(
-												(stringFind(fmtSp, "(let* ((a 1)", 0) >= 0),
+												okF,
 												func() any {
 													return alAnd(
-														okCr,
+														(stringFind(fmtSp, "(let* ((a 1)", 0) >= 0),
 														func() any {
-															return ((stringFind(fmtCr, "(list\r\n\r\n", 0) >= 0) && (stringFind(fmtCr, " \r\n", 0) < 0))
+															return alAnd(
+																okCr,
+																func() any {
+																	return ((stringFind(fmtCr, "(list\r\n\r\n", 0) >= 0) && (stringFind(fmtCr, " \r\n", 0) < 0))
+																},
+															)
 														},
 													)
 												},

@@ -3581,7 +3581,23 @@ xa_be_a64_post_peep_loop(Xs, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, Ac
                                                                 RawMvP,
                                                                 Acc
                                                             );
-                                                            false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, al_cons(Ins, Acc))
+                                                            false -> case al_truthy(begin
+                                                                Em = xa_be_a64_pp_ext_multi(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                                (not (Em =:= nil orelse Em =:= []))
+                                                            end) of
+                                                                true -> Em_1 = xa_be_a64_pp_ext_multi(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                                xa_be_a64_post_peep_loop(
+                                                                    al_cdr(Em_1),
+                                                                    LblM,
+                                                                    LinM,
+                                                                    FlagM,
+                                                                    CallUseM,
+                                                                    SingleRetP,
+                                                                    RawMvP,
+                                                                    xa_rev_prepend(al_car(Em_1), Acc)
+                                                                );
+                                                                false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, al_cons(Ins, Acc))
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -3781,7 +3797,8 @@ xa_be_a64_post_peep_ex(Ir, CallUseM, SingleRetP, RawMvP, SafeMin, FpOnly) ->
     case al_truthy(LadrP) of
         true -> Ir;
         false ->
-            Ir0 = xa_be_a64_pp_val_cse(Ir),
+            Ir0a = xa_be_a64_pp_val_cse(Ir),
+            Ir0 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(Ir0a, SafeMin)),
             Sp = case (Ir0 =:= Ir) of
                 true -> Sp0;
                 false ->
@@ -3811,8 +3828,8 @@ xa_be_a64_post_peep_ex(Ir, CallUseM, SingleRetP, RawMvP, SafeMin, FpOnly) ->
             LinM = xa_be_a64_peep_live_solve(RevBlks, LblM, #{}, 477626369, CallUseM, 8),
             FlagM = al_nth(1, xa_be_a64_peep_label_info_ex(Ir0, #{}, #{}, #{}, #{}, #{})),
             Ir1 = xa_be_a64_post_peep_loop(Ir0, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, nil),
-            Ir2 = xa_be_a64_pp_fwd_fp_reloads(Ir1, SafeMin),
-            Ir3 = xa_be_a64_pp_re_pair(Ir2, FpOnly, SafeMin),
+            Ir2 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(Ir1, SafeMin)),
+            Ir3 = xa_be_a64_pp_fold_dead_fp_st(xa_be_a64_pp_re_pair(Ir2, FpOnly, SafeMin), SafeMin),
             Ir4 = xa_be_a64_rot_run(Ir3),
             Sp2 = xa_be_a64_peep_split_blks_ex(
                 Ir4,
@@ -3876,7 +3893,47 @@ xa_be_a64_post_peep_ex(Ir, CallUseM, SingleRetP, RawMvP, SafeMin, FpOnly) ->
                         8
                     )
             end,
-            xa_be_a64_pp_hoist_arg_base(Ir5, Lm3, Li3, CallUseM, SingleRetP, RawMvP)
+            Ir6 = xa_be_a64_pp_hoist_arg_base(Ir5, Lm3, Li3, CallUseM, SingleRetP, RawMvP),
+            Sp4 = case (Ir6 =:= Ir5) of
+                true -> Sp3;
+                false ->
+                    xa_be_a64_peep_split_blks_ex(
+                        Ir6,
+                        0,
+                        nil,
+                        nil,
+                        nil,
+                        0,
+                        0,
+                        477630463,
+                        477626369,
+                        CallUseM,
+                        RawMvP,
+                        nil,
+                        #{},
+                        nil
+                    )
+            end,
+            Lm4 = case (Ir6 =:= Ir5) of
+                true -> Lm3;
+                false -> al_nth(1, Sp4)
+            end,
+            Li4 = case (Ir6 =:= Ir5) of
+                true -> Li3;
+                false ->
+                    xa_be_a64_peep_live_solve(
+                        case al_truthy(SingleRetP) of
+                            true -> xa_be_a64_pp_fix_ret_live(al_nth(0, Sp4), nil);
+                            false -> al_nth(0, Sp4)
+                        end,
+                        Lm4,
+                        #{},
+                        477626369,
+                        CallUseM,
+                        8
+                    )
+            end,
+            xa_be_a64_pp_hoist_seg_base(Ir6, Lm4, Li4, CallUseM, SingleRetP, RawMvP)
     end.
 
 %% Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.

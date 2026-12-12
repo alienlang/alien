@@ -3259,11 +3259,16 @@ func xaBeWasmStubPeepMap(mc any) any {
 		sn := xaBeWasmFnInfo("__wasm_shl3_ovf", mc)
 		se := xaBeWasmFnInfo("__wasm_shl3_ok", mc)
 		m2 := func() any { if ((sn == nil) || (se == nil)) { return m1 }; return alPut(alPut(m1, alSym("sh3n"), nth(0, sn)), alSym("sh3e"), nth(0, se)) }()
-		if ((t1n == nil) || (t1e == nil) || (t5n == nil) || (t5e == nil) || (t2n == nil) || (t2e == nil)) {
-			return m2
-		} else {
-			return alPut(alPut(alPut(alPut(alPut(alPut(m2, alSym("t1n"), nth(0, t1n)), alSym("t1e"), nth(0, t1e)), alSym("t5n"), nth(0, t5n)), alSym("t5e"), nth(0, t5e)), alSym("t2n"), nth(0, t2n)), alSym("t2e"), nth(0, t2e))
-		}
+		return xaBeWasmStubPeepMapExt(
+			mc,
+			func() any {
+				if ((t1n == nil) || (t1e == nil) || (t5n == nil) || (t5e == nil) || (t2n == nil) || (t2e == nil)) {
+					return m2
+				} else {
+					return alPut(alPut(alPut(alPut(alPut(alPut(m2, alSym("t1n"), nth(0, t1n)), alSym("t1e"), nth(0, t1e)), alSym("t5n"), nth(0, t5n)), alSym("t5e"), nth(0, t5e)), alSym("t2n"), nth(0, t2n)), alSym("t2e"), nth(0, t2e))
+				}
+			}(),
+		)
 	}
 }
 
@@ -3518,6 +3523,20 @@ func xaBeWasmPeepStubLoop(xs any, stubM any, outlP any, cstk any, ldepth any, ac
 		if ((!(ent == nil)) && (alEq(alHead(ent), alSym("ld8")) || alEq(alHead(ent), alSym("ld32")))) {
 			m := xaBeWasmPeepStubCall(alHead(ul), ent, alTail(ul), acc)
 			return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+		} else if ((!(ent == nil)) && alEq(alHead(ent), alSym("rpair"))) {
+			m := xaBeWasmPeepRslotPair(ent, alTail(ul), acc)
+			if (!(m == nil)) {
+				return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+			} else {
+				return xaBeWasmPeepStubLoop(alTail(ul), stubM, outlP, cstk, ldepth, xaObjWasmCall(alHead(ul), acc))
+			}
+		} else if ((!(ent == nil)) && alEq(alHead(ent), alSym("wpair"))) {
+			m := xaBeWasmPeepWslotPair(ent, alTail(ul), acc)
+			if (!(m == nil)) {
+				return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+			} else {
+				return xaBeWasmPeepStubLoop(alTail(ul), stubM, outlP, cstk, ldepth, xaObjWasmCall(alHead(ul), acc))
+			}
 		} else if ((!(ent == nil)) && alEq(alHead(ent), alSym("pro")) && (!(alTail(ent) == nil))) {
 			sk := xaObjWasmPpSkipDbg(alTail(ul), nil)
 			r1 := alHead(sk)
@@ -3801,7 +3820,7 @@ func xaBeWasmPcpPush(xs any, x any, stubM any) any {
 				(!(stubM == nil)) &&
 				alTruthy(func() any {
 					e := alGet(stubM, nth(2, it))
-					return (pairp(e) && alEq(alHead(e), alSym("rslot")))
+					return (pairp(e) && (alEq(alHead(e), alSym("rslot")) || alEq(alHead(e), alSym("rpair"))))
 				}())) {
 				return alCons(alTail(xs), []any{it})
 			} else {
@@ -4041,7 +4060,7 @@ func xaBeWasmPcpSinkSet(pRev any, after any, np any, gcnt any, stubM any, acc an
 
 // Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, acc any, chg any) any {
+func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, cstk any, acc any, chg any) any {
 	if (xs == nil) {
 		return alCons(acc, chg)
 	} else {
@@ -4059,7 +4078,12 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, acc any, chg any) a
 						return alOr(
 							xaBeWasmPcpDupGet(v, alTail(xs), acc),
 							func() any {
-								return xaBeWasmPcpSinkSet([]any{x}, alTail(xs), np, gcnt, stubM, acc)
+								return alOr(
+									xaBeWasmPcpSinkSet([]any{x}, alTail(xs), np, gcnt, stubM, acc),
+									func() any {
+										return xaBeWasmPcpSink2([]any{x}, alTail(xs), np, gcnt, stubM, acc)
+									},
+								)
 							},
 						)
 					} else {
@@ -4067,12 +4091,12 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, acc any, chg any) a
 					}
 				}()
 				if (!(m == nil)) {
-					return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, alTail(m), true)
+					return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
 				} else {
-					return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, alCons(x, acc), chg)
+					return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(x, acc), chg)
 				}
 			} else {
-				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, alCons(x, acc), chg)
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(x, acc), chg)
 			}
 		} else if ((x == 65) || (x == 66)) {
 			cp0 := xaObjWasmPpCopyImm(x, alTail(xs), []any{x})
@@ -4082,26 +4106,63 @@ func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, acc any, chg any) a
 					return alOr(
 						xaBeWasmPcpDupConst(x, alTail(xs), acc),
 						func() any {
-							return xaBeWasmPcpSinkSet(alTail(cp0), alHead(cp0), np, gcnt, stubM, acc)
+							return alOr(
+								xaBeWasmPcpSinkSet(alTail(cp0), alHead(cp0), np, gcnt, stubM, acc),
+								func() any {
+									return xaBeWasmPcpSink2(alTail(cp0), alHead(cp0), np, gcnt, stubM, acc)
+								},
+							)
 						},
 					)
 				},
 			)
 			if (!(m == nil)) {
-				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, alTail(m), true)
+				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
 			} else {
 				return xaBeWasmPcpExtPass(
 					alHead(cp0),
 					np,
 					gcnt,
 					stubM,
+					cstk,
 					xaBeWasmPcpEmitDbg(reverse(alTail(cp0)), acc),
 					chg,
 				)
 			}
+		} else if (x == 69) {
+			m := xaBeWasmPcpEqz(alTail(xs), cstk, acc)
+			if (!(m == nil)) {
+				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, cstk, alTail(m), true)
+			} else {
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(69, acc), chg)
+			}
+		} else if (x == 167) {
+			m := xaBeWasmPeepWrapExt(alTail(xs), acc)
+			if (!(m == nil)) {
+				return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, cstk, nth(2, m), true)
+			} else {
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, cstk, alCons(167, acc), chg)
+			}
 		} else {
 			cp := xaObjWasmPpCopyImm(x, alTail(xs), alCons(x, acc))
-			return xaBeWasmPcpExtPass(alHead(cp), np, gcnt, stubM, alTail(cp), chg)
+			cstk2 := func() any {
+				if (x == 2) {
+					return alCons(func() any { if (pairp(alTail(xs)) && (!pairp(alHead(alTail(xs)))) && (alHead(alTail(xs)) == 64)) { return 0 }; return 2 }(), cstk)
+				} else if (x == 3) {
+					return alCons(func() any { if (pairp(alTail(xs)) && (!pairp(alHead(alTail(xs)))) && (alHead(alTail(xs)) == 64)) { return 1 }; return 2 }(), cstk)
+				} else if ((x == 4) || (x == 6)) {
+					return alCons(2, cstk)
+				} else if ((x == 11) || (x == 24)) {
+					if pairp(cstk) {
+						return alTail(cstk)
+					} else {
+						return nil
+					}
+				} else {
+					return cstk
+				}
+			}()
+			return xaBeWasmPcpExtPass(alHead(cp), np, gcnt, stubM, cstk2, alTail(cp), chg)
 		}
 	}
 }
@@ -4114,7 +4175,7 @@ func xaBeWasmPcpExtFix(crev any, np any, stubM any, fuel any) any {
 	} else {
 		fwd := reverse(crev)
 		gcnt := xaBeWasmPcpGcnt(fwd, map[any]any{})
-		r := xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil)
+		r := xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil, nil)
 		if (!alTruthy(alTail(r))) {
 			return alHead(r)
 		} else {

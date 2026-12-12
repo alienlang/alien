@@ -661,17 +661,20 @@ def xav_amir_adr_cd_step(ins: list[Any], prev_ins, st: XaiAmirSt, cd: int, rw: i
         s = xav_i3(ins)
         db = xav_bitm(d)
         sb = xav_bitm(s)
+        bsx_p = xav_amir_bsx_cmove_p(ins, prev_ins)
+        a0 = (xav_i2(prev_ins) if al_truthy(bsx_p) else d)
+        a0b = xav_bitm(a0)
         amask = al_at(st, 3)
         aux = al_at(st, 8)
         fpm = al_at(st, 10)
         clr = (al_wrap((db << 21)) | al_wrap((db << 37)))
         set_a = (
             al_wrap((db << 21))
-            if (al_truthy(xav_amir_adr_reg_p(d, amask, aux, fpm, cd)) or
+            if (al_truthy(xav_amir_adr_reg_p(a0, amask, aux, fpm, cd)) or
                 al_truthy(xav_amir_adr_reg_p(s, amask, aux, fpm, cd)))
             else 0
         )
-        set_p = (0 if al_num_eq((xav_cd_ptr60(cd) & (db | sb)), 0) else al_wrap((db << 37)))
+        set_p = (0 if al_num_eq((xav_cd_ptr60(cd) & (a0b | sb)), 0) else al_wrap((db << 37)))
         return ((cd if al_num_eq((cd & clr), 0) else (cd & (clr ^ -1))) | (set_a | set_p))
     elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
         rsp = al_at(st, 0)

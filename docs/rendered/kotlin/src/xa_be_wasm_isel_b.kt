@@ -572,38 +572,49 @@ fun xaBeWasmBrArm(bref: Any?, bi: Any?, d: Any?, fx: Any?, mc: Any?, acc: Any?):
     }
 }
 
-// Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+// Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 fun xaBeWasmEmitBr(args: Any?, bi: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val c0 = nth(0L, args)
     val bt = nth(1L, args)
     val bf = nth(2L, args)
-    val tf = xaBeWasmFallP(bt, bi, fx)
-    val ff = xaBeWasmFallP(bf, bi, fx)
-    when {
-        (xaBeWasmBrifP(bt, bi, fx)) != null -> {
-            val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
-            return xaBeWasmEdge(bf, bi, 0L, fx, r0.second, xaBeWasmBrif(bt, bi, 0L, fx, r0.first))
-        }
-        (xaBeWasmBrifP(bf, bi, fx)) != null -> {
-            val r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-            return xaBeWasmEdge(bt, bi, 0L, fx, r0.second, xaBeWasmBrif(bf, bi, 0L, fx, r0.first))
-        }
-        (ff != null && xaAirVOpArg2(bf) == null) -> {
-            val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
-            val r1 = xaBeWasmBrArm(bt, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
-            return Pair(xaObjWasmEnd(r1.first), r1.second)
-        }
-        (tf != null && xaAirVOpArg2(bt) == null) -> {
-            val r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-            val r1 = xaBeWasmBrArm(bf, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
-            return Pair(xaObjWasmEnd(r1.first), r1.second)
-        }
-        else -> {
-            val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
-            val r1 = xaBeWasmBrArm(bt, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
-            val r2 = xaBeWasmBrArm(bf, bi, 1L, fx, r1.second, xaObjWasmElse(r1.first))
-            val a1 = xaObjWasmEnd(r2.first)
-            return Pair(if (tf != null || ff != null) a1 else xaObjWasmUnreachable(a1), r2.second)
+    val sel = xaBeWasmEmitBrSelect(c0, bt, bf, bi, fx, mc, acc)
+    if (sel != null) {
+        return sel
+    } else {
+        val tf = xaBeWasmFallP(bt, bi, fx)
+        val ff = xaBeWasmFallP(bf, bi, fx)
+        val btBi = xaBeWasmBrifP(bt, bi, fx)
+        val bfBi = xaBeWasmBrifP(bf, bi, fx)
+        when {
+            (btBi != null && bfBi != null && (xaBeWasmBrPreferInvP(c0, fx)) != null) -> {
+                val r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+                return xaBeWasmEdge(bt, bi, 0L, fx, r0.second, xaBeWasmBrif(bf, bi, 0L, fx, r0.first))
+            }
+            btBi != null -> {
+                val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
+                return xaBeWasmEdge(bf, bi, 0L, fx, r0.second, xaBeWasmBrif(bt, bi, 0L, fx, r0.first))
+            }
+            bfBi != null -> {
+                val r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+                return xaBeWasmEdge(bt, bi, 0L, fx, r0.second, xaBeWasmBrif(bf, bi, 0L, fx, r0.first))
+            }
+            (ff != null && xaAirVOpArg2(bf) == null) -> {
+                val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
+                val r1 = xaBeWasmBrArm(bt, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
+                return Pair(xaObjWasmEnd(r1.first), r1.second)
+            }
+            (tf != null && xaAirVOpArg2(bt) == null) -> {
+                val r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+                val r1 = xaBeWasmBrArm(bf, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
+                return Pair(xaObjWasmEnd(r1.first), r1.second)
+            }
+            else -> {
+                val r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc)
+                val r1 = xaBeWasmBrArm(bt, bi, 1L, fx, r0.second, xaObjWasmIf(64L, r0.first))
+                val r2 = xaBeWasmBrArm(bf, bi, 1L, fx, r1.second, xaObjWasmElse(r1.first))
+                val a1 = xaObjWasmEnd(r2.first)
+                return Pair(if (tf != null || ff != null) a1 else xaObjWasmUnreachable(a1), r2.second)
+            }
         }
     }
 }
@@ -4235,7 +4246,7 @@ fun xaBeWasmEdgeCopyTopo(eargs: Any?, params: Any?, fx: Any?, mc: Any?, acc: Any
 }
 
 // True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-private fun xaBeWasmInlifAllSkippedP(insts: Any?, i: Any?, n: Any?, fx: Any?): Any? {
+fun xaBeWasmInlifAllSkippedP(insts: Any?, i: Any?, n: Any?, fx: Any?): Any? {
     if (i >= n) {
         return true
     } else {

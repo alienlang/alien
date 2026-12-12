@@ -157,7 +157,6 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alValues(xs ...any) []any { return xs }
 
 // Write formatted source bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 // !caps: !io
@@ -209,29 +208,35 @@ func xafWriteAtomic(path string, out string) bool {
 	}
 }
 
-// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+// Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 // !caps: (!fs-ro !try)
-func xafReadSourceSafe(path string) any {
+func xafReadSourceSafe(path string) (any, any) {
 	stR := xaTry(
 		func() any {
 			return sysStat(path)
 		},
 	)
-	st := func() any { if (vecp(stR) && alEq(alAt(stR, 0), alSym("ok"))) { return alAt(stR, 1) }; return nil }()
-	if (st == nil) {
-		return alValues(nil, alCat("cannot read ", path, ": file not found"))
-	} else if alTruthy(nth(3, st)) {
-		return alValues(nil, alCat("cannot read ", path, ": is a directory"))
+	if (!(vecp(stR) && alEq(alAt(stR, 0), alSym("ok")))) {
+		return nil, alCat("cannot stat ", path, ": ", alStr(func() any { if vecp(stR) { return alAt(stR, 1) }; return stR }()))
 	} else {
-		rd := xaTry(
-			func() any {
-				return readFile(path)
-			},
-		)
-		if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok"))) {
-			return alValues(true, alAt(rd, 1))
+		st := alAt(stR, 1)
+		if (st == nil) {
+			return nil, alCat("cannot read ", path, ": file not found")
+		} else if alTruthy(nth(3, st)) {
+			return nil, alCat("cannot read ", path, ": is a directory")
+		} else if (!((nth(2, st) & 61440) == 32768)) {
+			return nil, alCat("cannot read ", path, ": not a regular file")
 		} else {
-			return alValues(nil, alCat("cannot read ", path, ": ", alStr(func() any { if vecp(rd) { return alAt(rd, 1) }; return rd }())))
+			rd := xaTry(
+				func() any {
+					return readFile(path)
+				},
+			)
+			if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok"))) {
+				return true, alAt(rd, 1)
+			} else {
+				return nil, alCat("cannot read ", path, ": ", alStr(func() any { if vecp(rd) { return alAt(rd, 1) }; return rd }()))
+			}
 		}
 	}
 }

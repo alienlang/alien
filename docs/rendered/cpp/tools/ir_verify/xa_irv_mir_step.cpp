@@ -5349,7 +5349,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else if (al_is_null(al_nth(int64_t{3}, fent)) && (!(xav_amir_has_guard_p(insts, req_frame)))) {
       return al_cat(fn_name, ": missing entry stack guard (gs:[504])");
     } else {
-      return xav_amir_check_bounds_loop(
+      const auto berr = xav_amir_check_bounds_loop(
         insts,
         int64_t{0},
         fn_name,
@@ -5359,6 +5359,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
         strict_p,
         bopts
       );
+      if (!al_is_null(berr)) {
+        return berr;
+      } else if (al_truthy(xav_bopts_fpx_p(bopts))) {
+        return nullptr;
+      } else {
+        return xav_amir_fpx_guard_err(
+          insts,
+          fn_name,
+          al_if((flen == int64_t{6}), [&]() { return al_nth(int64_t{5}, fent); }, [&]() { return nullptr; })
+        );
+      }
     }
   }
 }

@@ -196,18 +196,24 @@ def xaf_path_join(dir: str, name: str) -> str:
     else:
         return (dir + "/" + name)
 
-# Check whether a path exists on disk via sys-stat.
-# !caps: !fs-ro
+# Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+# !caps: (!fs-ro !try)
 def xaf_file_exists_p(path: str) -> bool:
-    return al_bool((not (sys_stat(path) is None)))
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
+    return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
 
-# Check that a path is a non-directory entry with at least one execute mode bit set.
-# !caps: !fs-ro
+# Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+# !caps: (!fs-ro !try)
 def xaf_executable_p(path: str) -> bool:
-    st = sys_stat(path)
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
     return (
         al_bool((not (st is None))) and
-        (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0))))
+        (
+            al_bool(al_num_eq((nth(2, st) & 61440), 32768)) and
+            al_bool((not al_num_eq((nth(2, st) & 73), 0)))
+        )
     )
 
 # Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -1099,7 +1105,7 @@ def xaf_curated_cases() -> XafzCuratedList:
     return append(xaf_curated_cases_core(), append(xaf_curated_cases_jit(), xaf_curated_cases_wave2()))
 
 # Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xaf_resolve_lean(explicit: str | None) -> str | None:
     if (not (explicit is None)):
         if al_truthy(xaf_executable_p(explicit)):
@@ -1327,7 +1333,7 @@ def xaf_compile_lean_prelude(lean_bin: str, td: str) -> bool:
 
 # Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
 # local
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xaf_lean_extract_case(lean_tool: str, td: str, case_id: str, lp: str) -> str | None:
     if (not al_truthy(xaf_executable_p(lean_tool))):
         return (case_id + " Lean oracle requested but alien-lean unavailable")
@@ -1679,7 +1685,7 @@ def xaf_verify_ir_case(cfg: XafzCfg, case_id: str, lp: str) -> str | None:
     return err
 
 # Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xaf_verify_air_eval_case(cfg: XafzCfg, td: str, case_id: str, lp: str, expected: str) -> str | None:
     comp = cfg.get("compiler")
     air_bin = cfg.get("air-eval")
@@ -1780,7 +1786,7 @@ def xaf_m_build_run3(cfg: XafzCfg, td: str, case_id: str, lp: str, c_o1: str, c_
 # Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 # first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
 # local
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xaf_m_opt_eval_check(cfg: XafzCfg, td: str, case_id: str, lp: str, c_o2: str, want: str, opt_pfx: str, eval_pfx: str) -> str | None:
     comp = cfg.get("compiler")
     eval_bin = cfg.get("eval")
@@ -1824,7 +1830,7 @@ def xaf_m_opt_eval_check(cfg: XafzCfg, td: str, case_id: str, lp: str, c_o2: str
 
 # Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
 # local
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xaf_verify_adv_case_ex(cfg: XafzCfg, td: str, case_id: str, lp: str, src: str) -> tuple[str | None, int]:
     exp_res = xaf_adv_expected_output(src)
     if (head(exp_res) is None):
@@ -1849,7 +1855,7 @@ def xaf_verify_adv_case_ex(cfg: XafzCfg, td: str, case_id: str, lp: str, src: st
                 return xaf_verify_ir_case_ex(cfg, case_id, lp)
 
 # Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xaf_verify_adv_case(cfg: XafzCfg, td: str, case_id: str, lp: str, src: str) -> str | None:
     err, _sk = xaf_verify_adv_case_ex(cfg, td, case_id, lp, src)
     return err
