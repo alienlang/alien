@@ -230,9 +230,13 @@
       ((ir/XDelayRead _ d) (pchain "Prog.prim" (expr-prog d)))
       ((ir/XBlockIn _ j) (pchain "Prog.prim" (iexpr-prog j)))))
 
-  ;; Translate a statement list to its Lean `Prog` cost AST (matching `work.stmts-cost`).
+  ;; Tail-recursively folds a reversed statement list into a right-associated Lean `Prog.chain` string (O(1) stack).
+  (def- stmts-prog-rev ((rev-ss (list ir/Stmt)) (acc str)) -> str
+    (if (null rev-ss) acc (stmts-prog-rev (cdr rev-ss) (pchain (stmt-prog (car rev-ss)) acc))))
+
+  ;; Translate a statement list to its Lean `Prog` cost AST (matching `work.stmts-cost`, byte-exact right-associated).
   (def- stmts-prog ((ss (list ir/Stmt))) -> str
-    (if (null ss) "Prog.skip" (pchain (stmt-prog (car ss)) (stmts-prog (cdr ss)))))
+    (stmts-prog-rev (reverse ss) "Prog.skip"))
 
   ;; Translate one IR `Stmt` to its Lean `Prog` cost AST.
   (def- stmt-prog ((s ir/Stmt)) -> str
