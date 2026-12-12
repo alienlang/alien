@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 95 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 113 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -544,6 +544,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] std::string xav_amir_post_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::string fn_name, int64_t idx, bool cfi_p, bool jtl, int64_t need, AlVal rt_tbls);
 [[nodiscard]] std::string xav_amir_pre_step_err(std::vector<AlVal> ins, int64_t op, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> lrip, XaiStrIntMap jspan_map, AlVal rt_tbls, std::string fn_name, int64_t idx, bool cfi_p);
 [[nodiscard]] std::string xav_amir_mir_fail_msg(auto mir_fns, auto fn_entries, AlVal tbls, auto code_lbls, auto form, auto lmod, std::string mode, std::string msg);
+[[nodiscard]] XaiStrSet xav_amir_compute_fxret(std::vector<AlVal> fents, AlMap icache);
 
 /// Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
 /// redundant `fpm` probes and 10-arg calls on ~85% of instructions.
@@ -2958,7 +2959,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto keep = ((wcall ^ int64_t{65535}) & int64_t{65535});
   const auto naux_fx = [&]() -> AlVal {
     const auto cs_fx = (al_shr(aux1, int64_t{16}) & int64_t{49160});
-    if (al_truthy(xav_rt_fx_ret_p(tgt))) {
+    if (al_truthy(xav_rt_fx_ret_p(tgt)) ||
+      (al_truthy(writes_rax) &&
+        (!al_truthy(is_f64abi_tgt)) &&
+        al_is_str(tgt) &&
+        al_truthy([&]() -> AlVal {
+          const auto fxm = xav_rt_tbl(rt_tbls, int64_t{22}, nullptr);
+          return ((!al_is_null(fxm)) && al_has(fxm, xav_norm_callee_fn(tgt)));
+        }()))) {
       return (cs_fx | int64_t{1});
     } else {
       return cs_fx;
@@ -4625,8 +4633,30 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return std::make_tuple(succs, is_jtbl, err, disp);
 }
 
+/// Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`).
+// local
+[[nodiscard]] XaiRslotsMap xav_amir_refine_fx_slots(XaiIntList slots, XaiRslotsMap rs) {
+  if (al_is_null(slots)) {
+    return rs;
+  } else {
+    const auto off = al_head(slots);
+    const auto rtag = xav_rs_get(rs, off);
+    const auto rs1 = [&]() -> AlVal {
+      if (al_is_null(rtag) ||
+        al_eq(rtag, al_sym("nfx")) ||
+        al_eq(rtag, al_sym("nfx-nil")) ||
+        al_eq(rtag, al_sym("fx"))) {
+        return xav_rs_put(rs, off, al_sym("fx"));
+      } else {
+        return rs;
+      }
+    }();
+    return xav_amir_refine_fx_slots(al_tail(slots), rs1);
+  }
+}
+
 /// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
-/// slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+/// slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
 /// / `mv-marker-ok` (4096) along `fall-blk`.
 [[nodiscard]] XaiEdgeList xav_amir_make_edges_fx(XaiIntList succs, XaiAmirSt st, int64_t fall_blk, int64_t fx_blk, int64_t fx_mask, auto fx_slot, int64_t z_blk, int64_t z_mask, bool catch_fall_p, bool mv_fall_p, XaiEdgeList acc) {
   if (al_is_null(succs)) {
@@ -4668,17 +4698,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
         }();
         const auto nnfx = al_if(al_truthy(do_fx), [&]() { return (al_at_c<9>(st) & nfxm); }, [&]() { return al_at_c<9>(st); });
         const auto nvk = al_if(al_truthy(do_fx), [&]() { return xav_vk_fx_mask_loop(al_at_c<5>(st), fvm, int64_t{0}); }, [&]() { return al_at_c<5>(st); });
-        const auto rtag = al_if((al_truthy(do_fx1) && (!(fvm == int64_t{0})) && (!al_is_null(fx_slot))), [&]() { return xav_rs_get(al_at_c<6>(st), fx_slot); }, [&]() { return true; });
         const auto nrs = [&]() -> AlVal {
           if (al_truthy(do_fx1) &&
             (!(fvm == int64_t{0})) &&
             (!al_is_null(fx_slot)) &&
-            al_truthy(xav_flag_pm(fl0, int64_t{1})) &&
-            (al_is_null(rtag) ||
-              al_eq(rtag, al_sym("nfx")) ||
-              al_eq(rtag, al_sym("nfx-nil")) ||
-              al_eq(rtag, al_sym("fx")))) {
-            return xav_rs_put(al_at_c<6>(st), fx_slot, al_sym("fx"));
+            al_truthy(xav_flag_pm(fl0, int64_t{1}))) {
+            return xav_amir_refine_fx_slots(
+              al_if(al_is_pair(fx_slot), [&]() { return fx_slot; }, [&]() { return al_list(fx_slot); }),
+              al_at_c<6>(st)
+            );
           } else {
             return al_at_c<6>(st);
           }
@@ -5451,7 +5479,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 /// with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 /// (xav-cfe-en-p; only a reader's self transfers consult it).
-/// Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+/// Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
 // local
 [[nodiscard]] std::vector<AlVal> xav_amir_fn_rt_tbls(AlVal rt_tbls, std::string fn_name) {
   const auto mnhr = xav_rt_tbl(rt_tbls, int64_t{5}, nullptr);
@@ -5462,6 +5490,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto t2b = al_if(((!al_is_null(t2m)) && al_has(t2m, fn_name)), [&]() { return al_get(t2m, fn_name); }, [&]() { return int64_t{0}; });
   const auto mip = xav_rt_tbl(rt_tbls, int64_t{13}, nullptr);
   const auto in_ip = ((!al_is_null(mip)) && al_has(mip, fn_name));
+  const auto fxr = xav_rt_tbl(rt_tbls, int64_t{22}, nullptr);
   if (al_is_vec(rt_tbls) && (al_len(rt_tbls) >= int64_t{22})) {
     return std::vector<AlVal>{
       al_at_c<0>(rt_tbls),
@@ -5486,6 +5515,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       in_rm,
       t2b,
       in_ip,
+      fxr,
     };
   } else {
     return std::vector<AlVal>{
@@ -5511,6 +5541,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       in_rm,
       t2b,
       in_ip,
+      fxr,
     };
   }
 }
@@ -5977,6 +6008,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             const auto fn_mvmin1 = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_t2_seed_raw_mv_mvmin(al_nth(int64_t{4}, form), lmod, fn_mvmin, icache); }, [&]() { return fn_mvmin; });
             const auto mir_nhr = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_nhr_set(mir_fns, xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{}), icache); }, [&]() { return AlMap{}; });
             const auto mir_ipra = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_ipra(mir_fns, mir_nhr, icache); }, [&]() { return AlMap{}; });
+            const auto fn_fxret = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_compute_fxret(mir_fns, icache); }, [&]() { return AlMap{}; });
             const auto dump_no_tc = al_if(((!al_is_null(mir_fns)) && al_is_null(dup_err) && al_is_null(b_err)), [&]() { return xav_amir_dump_no_tc_p(mir_fns); }, [&]() { return nullptr; });
             const auto tbls = std::vector<AlVal>{
               xav_rt_tbl(rt_tbls, int64_t{0}, AlMap{}),
@@ -6001,6 +6033,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
               nullptr,
               int64_t{0},
               nullptr,
+              fn_fxret,
             };
             const auto [ok_m, msg_m, m_fns, m_insts] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
               if (al_is_null(mir_fns)) {
@@ -6154,6 +6187,697 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return std::make_tuple(nullptr, msg_d, int64_t{0}, int64_t{0}, int64_t{0});
   } else {
     return xav_verify_air_file_rt(ap, rt_tbls);
+  }
+}
+
+/// True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset).
+// local
+[[nodiscard]] bool xav_fxret_imm8_p(auto v) {
+  return (al_is_int(v) && (!al_is_f64(v)) && al_equal(al_mod(v, int64_t{8}), int64_t{0}));
+}
+
+/// True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`.
+// local
+[[nodiscard]] bool xav_fxret_has_p(int64_t fxm, auto r) {
+  return (al_truthy(fixnump(r)) &&
+    (r >= int64_t{0}) &&
+    (r < int64_t{16}) &&
+    (!((fxm & xav_bitm(r)) == int64_t{0})));
+}
+
+/// Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums.
+// local
+[[nodiscard]] int64_t xav_fxret_set(int64_t fxm, auto r) {
+  if (al_truthy(fixnump(r)) &&
+    (r >= int64_t{0}) &&
+    (r < int64_t{16}) &&
+    (!(r == int64_t{4})) &&
+    (!(r == int64_t{5}))) {
+    return (fxm | xav_bitm(r));
+  } else {
+    return fxm;
+  }
+}
+
+/// Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode).
+// local
+[[nodiscard]] int64_t xav_fxret_step_noncall(std::vector<AlVal> ins, int64_t fxm) {
+  const auto op = al_head(ins);
+  const auto base = (fxm & ((xav_gpr_write_superset(ins) ^ int64_t{65535}) & int64_t{65535}));
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{1}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{4}:
+      {
+        if (xav_fxret_imm8_p(xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{163}:
+      {
+        const auto d = xav_i1(ins);
+        const auto s = xav_i2(ins);
+        if (al_equal(d, s) || (xav_fxret_has_p(fxm, d) && xav_fxret_has_p(fxm, s))) {
+          return xav_fxret_set(base, d);
+        } else {
+          return base;
+        }
+      }
+      case int64_t{23}:
+      case int64_t{24}:
+      case int64_t{25}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i1(ins)) && xav_fxret_has_p(fxm, xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{26}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i1(ins)) || xav_fxret_has_p(fxm, xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{11}:
+      case int64_t{12}:
+      case int64_t{32}:
+      case int64_t{33}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i1(ins)) && xav_fxret_imm8_p(xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{31}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i1(ins)) || xav_fxret_imm8_p(xav_i2(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{34}:
+      {
+        const auto sh = xav_i2(ins);
+        if (xav_fxret_has_p(fxm, xav_i1(ins)) ||
+          (al_truthy(fixnump(sh)) && ((sh & int64_t{63}) >= int64_t{3}))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{56}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i1(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{76}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i2(ins)) && xav_fxret_has_p(fxm, xav_i3(ins))) {
+          return xav_fxret_set(base, xav_i2(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{77}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i2(ins)) || xav_fxret_imm8_p(xav_i3(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{14}:
+      {
+        if (xav_fxret_has_p(fxm, xav_i2(ins)) && xav_fxret_imm8_p(xav_i3(ins))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      case int64_t{148}:
+      {
+        const auto sc = xav_i4(ins);
+        if (xav_fxret_has_p(fxm, xav_i2(ins)) &&
+          xav_fxret_imm8_p(xav_i5(ins)) &&
+          al_truthy(fixnump(sc)) &&
+          ((sc >= int64_t{3}) || xav_fxret_has_p(fxm, xav_i3(ins)))) {
+          return xav_fxret_set(base, xav_i1(ins));
+        } else {
+          return base;
+        }
+      }
+      default: break;
+    }
+  }
+  return base;
+}
+
+/// Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`.
+// local
+[[nodiscard]] std::tuple<bool, int64_t, std::vector<AlVal>> xav_fxret_exec_blk(int64_t i, int64_t e, XaiInstVec imap, int64_t fxm, XaiStrSet fxset, std::vector<AlVal> deps) {
+  if (i >= e) {
+    return std::make_tuple(false, fxm, deps);
+  } else {
+    const auto ins = al_at(imap, i);
+    const auto op = al_head(ins);
+    if (op == int64_t{9}) {
+      const auto tgt = xav_i1(ins);
+      if (al_truthy(xav_trap_label_p(tgt))) {
+        return std::make_tuple(true, int64_t{0}, deps);
+      } else if (al_truthy(xav_rt_fx_ret_p(tgt))) {
+        return xav_fxret_exec_blk(
+          al_fx_add(i, int64_t{1}),
+          e,
+          imap,
+          ((fxm & int64_t{49160}) | int64_t{1}),
+          fxset,
+          deps
+        );
+      } else if (al_is_str(tgt) &&
+        (!(al_truthy(xav_str_ends_with_p(tgt, "$f64")))) &&
+        (!(al_truthy(xav_str_starts_with_p(tgt, "rt_")))) &&
+        al_has(fxset, xav_norm_callee_fn(tgt))) {
+        const auto nt = xav_norm_callee_fn(tgt);
+        return xav_fxret_exec_blk(
+          al_fx_add(i, int64_t{1}),
+          e,
+          imap,
+          ((fxm & int64_t{49160}) | int64_t{1}),
+          fxset,
+          al_cons(nt, deps)
+        );
+      } else {
+        return xav_fxret_exec_blk(
+          al_fx_add(i, int64_t{1}),
+          e,
+          imap,
+          (fxm & int64_t{49160}),
+          fxset,
+          deps
+        );
+      }
+    } else if (op == int64_t{59}) {
+      return xav_fxret_exec_blk(
+        al_fx_add(i, int64_t{1}),
+        e,
+        imap,
+        (fxm & int64_t{49160}),
+        fxset,
+        deps
+      );
+    } else {
+      return xav_fxret_exec_blk(
+        al_fx_add(i, int64_t{1}),
+        e,
+        imap,
+        xav_fxret_step_noncall(ins, fxm),
+        fxset,
+        deps
+      );
+    }
+  }
+}
+
+/// Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`.
+// local
+[[nodiscard]] std::tuple<int64_t, int64_t> xav_fxret_guard_edge(XaiInstVec imap, int64_t s, int64_t e, XaiStrIntMap l2b, int64_t fall, int64_t nb) {
+  const auto i0 = al_fx_sub(e, int64_t{1});
+  if (i0 <= s) {
+    return std::make_tuple(int64_t{-1}, int64_t{0});
+  } else {
+    const auto last = al_at(imap, i0);
+    const auto lop = al_head(last);
+    if (!((lop == int64_t{5}) || (lop == int64_t{6}))) {
+      return std::make_tuple(int64_t{-1}, int64_t{0});
+    } else {
+      const auto cc = xav_i1(last);
+      const auto tgt = xav_i2(last);
+      const auto zf_blk = [&]() -> AlVal {
+        if (al_equal(cc, "e")) {
+          return al_map_get_or(l2b, xav_lbl_key(tgt), int64_t{-1});
+        } else if (al_equal(cc, "ne")) {
+          if (fall < nb) {
+            return fall;
+          } else {
+            return int64_t{-1};
+          }
+        } else {
+          return int64_t{-1};
+        }
+      }();
+      if (zf_blk < int64_t{0}) {
+        return std::make_tuple(int64_t{-1}, int64_t{0});
+      } else {
+        const auto [k, kill_m] = xav_fx_guard_pre_jcc(imap, s, i0);
+        if (k < s) {
+          return std::make_tuple(int64_t{-1}, int64_t{0});
+        } else {
+          const auto ins1 = al_at(imap, k);
+          const auto op1 = al_head(ins1);
+          const auto r = al_if((((op1 == int64_t{13}) || (op1 == int64_t{31})) && al_equal(xav_i2(ins1), int64_t{7})), [&]() { return xav_i1(ins1); }, [&]() { return int64_t{-1}; });
+          if (r < int64_t{0}) {
+            return std::make_tuple(int64_t{-1}, int64_t{0});
+          } else {
+            const auto m0 = xav_fxret_set(int64_t{0}, r);
+            const auto m1 = [&]() -> AlVal {
+              if ((k > s) &&
+                al_truthy([&]() -> AlVal {
+                  const auto p = al_at(imap, al_fx_sub(k, int64_t{1}));
+                  return ((al_head(p) == int64_t{25}) && al_equal(xav_i1(p), r));
+                }())) {
+                return xav_fxret_set(m0, xav_i2(al_at(imap, al_fx_sub(k, int64_t{1}))));
+              } else {
+                return m0;
+              }
+            }();
+            return std::make_tuple(zf_blk, (m1 & ((kill_m ^ int64_t{65535}) & int64_t{65535})));
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes.
+// local
+[[nodiscard]] std::tuple<std::vector<AlVal>, XaiIntList> xav_fxret_push(int64_t sb, int64_t fm, std::vector<AlVal> inm, XaiIntList wl) {
+  const auto old = al_at(inm, sb);
+  if (al_is_null(old)) {
+    return std::make_tuple(al_put(inm, sb, fm), al_cons(sb, wl));
+  } else {
+    const auto j = (old & fm);
+    if (j == old) {
+      return std::make_tuple(inm, wl);
+    } else {
+      return std::make_tuple(al_put(inm, sb, j), al_cons(sb, wl));
+    }
+  }
+}
+
+/// Enqueue all local jump-table successors `succs` with mask `fm`.
+// local
+[[nodiscard]] std::tuple<std::vector<AlVal>, XaiIntList> xav_fxret_push_all(XaiIntList succs, int64_t fm, std::vector<AlVal> inm, XaiIntList wl) {
+  if (al_is_null(succs)) {
+    return std::make_tuple(inm, wl);
+  } else {
+    const auto [inm1, wl1] = xav_fxret_push(al_head(succs), fm, inm, wl);
+    return xav_fxret_push_all(al_tail(succs), fm, inm1, wl1);
+  }
+}
+
+/// Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`.
+// local
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>> xav_fxret_tail_ok(auto tgt, XaiStrSet fxset, std::vector<AlVal> deps) {
+  if (al_truthy(xav_trap_label_p(tgt)) || al_truthy(xav_rt_fx_ret_p(tgt))) {
+    return std::make_tuple(true, deps);
+  } else if (al_is_str(tgt) &&
+    (!(al_truthy(xav_str_ends_with_p(tgt, "$f64")))) &&
+    (!(al_truthy(xav_str_starts_with_p(tgt, "rt_")))) &&
+    al_has(fxset, xav_norm_callee_fn(tgt))) {
+    return std::make_tuple(true, al_cons(xav_norm_callee_fn(tgt), deps));
+  } else {
+    return std::make_tuple(false, deps);
+  }
+}
+
+/// Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum.
+// local
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>> xav_fxret_wl(XaiIntList wl, int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, std::string fn_name, bool has_jt, XaiJtblMap jmap, XaiStrSet fxset, std::vector<AlVal> inm, std::vector<AlVal> deps, int64_t steps) {
+  if (al_is_null(wl)) {
+    return std::make_tuple(true, deps);
+  } else if (steps <= int64_t{0}) {
+    return std::make_tuple(false, {});
+  } else {
+    const auto b = al_head(wl);
+    const auto rem = al_tail(wl);
+    const auto rng = al_at(bmap, b);
+    const auto s = al_head(rng);
+    const auto e = al_tail(rng);
+    const auto fm0 = al_at(inm, b);
+    if (s >= e) {
+      if (al_fx_add(b, int64_t{1}) >= nb) {
+        return std::make_tuple(false, {});
+      } else {
+        const auto [inm1, wl1] = xav_fxret_push(al_fx_add(b, int64_t{1}), fm0, inm, rem);
+        return xav_fxret_wl(
+          wl1,
+          nb,
+          bmap,
+          imap,
+          llist,
+          l2b,
+          fn_name,
+          has_jt,
+          jmap,
+          fxset,
+          inm1,
+          deps,
+          al_fx_sub(steps, int64_t{1})
+        );
+      }
+    } else {
+      const auto [trap_p, fm, deps1] = xav_fxret_exec_blk(s, e, imap, fm0, fxset, deps);
+      if (al_truthy(trap_p)) {
+        return xav_fxret_wl(
+          rem,
+          nb,
+          bmap,
+          imap,
+          llist,
+          l2b,
+          fn_name,
+          has_jt,
+          jmap,
+          fxset,
+          inm,
+          deps1,
+          al_fx_sub(steps, int64_t{1})
+        );
+      } else {
+        const auto last = al_at(imap, al_fx_sub(e, int64_t{1}));
+        const auto lop = al_head(last);
+        if (lop == int64_t{21}) {
+          if (xav_fxret_has_p(fm, int64_t{0})) {
+            return xav_fxret_wl(
+              rem,
+              nb,
+              bmap,
+              imap,
+              llist,
+              l2b,
+              fn_name,
+              has_jt,
+              jmap,
+              fxset,
+              inm,
+              deps1,
+              al_fx_sub(steps, int64_t{1})
+            );
+          } else {
+            return std::make_tuple(false, {});
+          }
+        } else if ((lop == int64_t{7}) || (lop == int64_t{8})) {
+          const auto tgt = xav_i1(last);
+          const auto tk = xav_lbl_key(tgt);
+          if (al_has(l2b, tk)) {
+            const auto [inm1, wl1] = xav_fxret_push(al_narrow<int64_t>(al_get(l2b, tk)), fm, inm, rem);
+            return xav_fxret_wl(
+              wl1,
+              nb,
+              bmap,
+              imap,
+              llist,
+              l2b,
+              fn_name,
+              has_jt,
+              jmap,
+              fxset,
+              inm1,
+              deps1,
+              al_fx_sub(steps, int64_t{1})
+            );
+          } else {
+            const auto [tok, deps2] = xav_fxret_tail_ok(tgt, fxset, deps1);
+            if (al_truthy(tok)) {
+              return xav_fxret_wl(
+                rem,
+                nb,
+                bmap,
+                imap,
+                llist,
+                l2b,
+                fn_name,
+                has_jt,
+                jmap,
+                fxset,
+                inm,
+                deps2,
+                al_fx_sub(steps, int64_t{1})
+              );
+            } else {
+              return std::make_tuple(false, {});
+            }
+          }
+        } else if ((lop == int64_t{5}) || (lop == int64_t{6})) {
+          const auto tgt = xav_i2(last);
+          const auto tk = xav_lbl_key(tgt);
+          const auto fall = al_fx_add(b, int64_t{1});
+          if (fall >= nb) {
+            return std::make_tuple(false, {});
+          } else {
+            const auto [zf_blk, add_m] = xav_fxret_guard_edge(imap, s, e, l2b, fall, nb);
+            const auto fm_fall = al_if((fall == zf_blk), [&]() { return (fm | add_m); }, [&]() { return fm; });
+            const auto [inm1, wl1] = xav_fxret_push(fall, fm_fall, inm, rem);
+            if (al_has(l2b, tk)) {
+              const auto tb = al_get(l2b, tk);
+              const auto fm_t = al_if((tb == zf_blk), [&]() { return (fm | add_m); }, [&]() { return fm; });
+              const auto [inm2, wl2] = xav_fxret_push(tb, fm_t, inm1, wl1);
+              return xav_fxret_wl(
+                wl2,
+                nb,
+                bmap,
+                imap,
+                llist,
+                l2b,
+                fn_name,
+                has_jt,
+                jmap,
+                fxset,
+                inm2,
+                deps1,
+                al_fx_sub(steps, int64_t{1})
+              );
+            } else {
+              const auto [tok, deps2] = xav_fxret_tail_ok(tgt, fxset, deps1);
+              if (al_truthy(tok)) {
+                return xav_fxret_wl(
+                  wl1,
+                  nb,
+                  bmap,
+                  imap,
+                  llist,
+                  l2b,
+                  fn_name,
+                  has_jt,
+                  jmap,
+                  fxset,
+                  inm1,
+                  deps2,
+                  al_fx_sub(steps, int64_t{1})
+                );
+              } else {
+                return std::make_tuple(false, {});
+              }
+            }
+          }
+        } else if (lop == int64_t{60}) {
+          const auto [succs, is_jt, jerr, _d] = xav_amir_block_succs(b, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap);
+          if (al_truthy(is_jt) && al_is_null(jerr)) {
+            const auto [inm1, wl1] = xav_fxret_push_all(succs, fm, inm, rem);
+            return xav_fxret_wl(
+              wl1,
+              nb,
+              bmap,
+              imap,
+              llist,
+              l2b,
+              fn_name,
+              has_jt,
+              jmap,
+              fxset,
+              inm1,
+              deps1,
+              al_fx_sub(steps, int64_t{1})
+            );
+          } else {
+            return std::make_tuple(false, {});
+          }
+        } else {
+          if (al_fx_add(b, int64_t{1}) >= nb) {
+            return std::make_tuple(false, {});
+          } else {
+            const auto [inm1, wl1] = xav_fxret_push(al_fx_add(b, int64_t{1}), fm, inm, rem);
+            return xav_fxret_wl(
+              wl1,
+              nb,
+              bmap,
+              imap,
+              llist,
+              l2b,
+              fn_name,
+              has_jt,
+              jmap,
+              fxset,
+              inm1,
+              deps1,
+              al_fx_sub(steps, int64_t{1})
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0.
+// local
+[[nodiscard]] std::vector<AlVal> xav_fxret_seed_roots(XaiIntList ks, std::vector<AlVal> inm) {
+  if (al_is_null(ks)) {
+    return inm;
+  } else {
+    return xav_fxret_seed_roots(al_tail(ks), al_put(inm, al_head(ks), int64_t{0}));
+  }
+}
+
+/// Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`.
+// local
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>> xav_fxret_check_fn(auto fe, AlMap icache, XaiStrSet fxset) {
+  const auto fn_name = al_str(al_nth(int64_t{0}, fe));
+  const auto idx_res = al_if(al_has(icache, fn_name), [&]() { return al_get(icache, fn_name); }, [&]() { return xav_index_fn(al_nth(int64_t{4}, fe)); });
+  const auto n = al_nth(int64_t{0}, idx_res);
+  const auto imap = al_nth(int64_t{1}, idx_res);
+  const auto bmap = al_nth(int64_t{2}, idx_res);
+  const auto nb = al_nth(int64_t{3}, idx_res);
+  const auto l2b = al_nth(int64_t{4}, idx_res);
+  const auto llist = al_nth(int64_t{5}, idx_res);
+  if ((nb <= int64_t{0}) || al_truthy(xav_str_ends_with_p(fn_name, "$f64"))) {
+    return std::make_tuple(false, {});
+  } else {
+    const auto has_jt = (xav_list_len(fe) == int64_t{6});
+    const auto jmap = [&]() -> AlVal {
+      if (al_truthy(has_jt)) {
+        const auto [jok, _je, jm, _cl] = xav_amir_build_jtbl_map(al_nth(int64_t{5}, fe), l2b, fn_name, AlMap{}, AlMap{});
+        if (al_truthy(jok)) {
+          return jm;
+        } else {
+          return AlMap{};
+        }
+      } else {
+        return AlMap{};
+      }
+    }();
+    const auto roots = al_cons(int64_t{0}, al_map_keys(xav_eq_addr_blks(imap, int64_t{0}, n, l2b, AlMap{})));
+    const auto inm = xav_fxret_seed_roots(roots, al_vec_make(nb, nullptr));
+    return xav_fxret_wl(
+      roots,
+      nb,
+      bmap,
+      imap,
+      llist,
+      l2b,
+      fn_name,
+      al_truthy(has_jt),
+      jmap,
+      fxset,
+      inm,
+      {},
+      al_fx_add(int64_t{1000}, al_fx_mul(int64_t{64}, nb))
+    );
+  }
+}
+
+/// Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`.
+// local
+[[nodiscard]] XaiStrSet xav_fxret_init_set(std::vector<AlVal> fents, XaiStrSet acc) {
+  if (!al_is_pair(fents)) {
+    return acc;
+  } else if (!al_is_pair(al_head(fents))) {
+    return xav_fxret_init_set(al_tail(fents), acc);
+  } else {
+    const auto nm = al_str(al_nth(int64_t{0}, al_head(fents)));
+    return xav_fxret_init_set(
+      al_tail(fents),
+      al_if((al_truthy(xav_str_ends_with_p(nm, "$f64")) || al_truthy(xav_str_starts_with_p(nm, "rt_"))), [&]() { return acc; }, [&]() { return al_put(acc, nm, true); })
+    );
+  }
+}
+
+/// True when every callee recorded in `deps` remains in `fxset`.
+// local
+[[nodiscard]] bool xav_fxret_deps_ok_p(std::vector<AlVal> deps, XaiStrSet fxset) {
+  if (al_list_empty(deps)) {
+    return true;
+  } else if (!(al_has(fxset, al_head(deps)))) {
+    return false;
+  } else {
+    return xav_fxret_deps_ok_p(al_tail(deps), fxset);
+  }
+}
+
+/// One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank.
+// local
+[[nodiscard]] std::tuple<XaiStrSet, AlMap, bool> xav_fxret_pass(std::vector<AlVal> fents, AlMap icache, XaiStrSet fxset, AlMap depm, bool first_p, bool chg) {
+  if (!al_is_pair(fents)) {
+    return std::make_tuple(fxset, depm, chg);
+  } else {
+    const auto fe = al_head(fents);
+    const auto nm = al_if(al_is_pair(fe), [&]() { return al_str(al_nth(int64_t{0}, fe)); }, [&]() { return ""; });
+    if ((!al_is_pair(fe)) ||
+      (!(al_has(fxset, nm))) ||
+      ((!first_p) &&
+        xav_fxret_deps_ok_p(
+          al_narrow<std::vector<AlVal>>(al_map_get_or(depm, nm, nullptr)),
+          fxset
+        ))) {
+      return xav_fxret_pass(al_tail(fents), icache, fxset, depm, first_p, chg);
+    } else {
+      const auto [ok, deps] = xav_fxret_check_fn(fe, icache, fxset);
+      if (al_truthy(ok)) {
+        return xav_fxret_pass(al_tail(fents), icache, fxset, al_put(depm, nm, deps), first_p, chg);
+      } else {
+        return xav_fxret_pass(
+          al_tail(fents),
+          icache,
+          al_del(fxset, nm),
+          al_del(depm, nm),
+          first_p,
+          true
+        );
+      }
+    }
+  }
+}
+
+/// Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged).
+// local
+[[nodiscard]] XaiStrSet xav_fxret_fix(std::vector<AlVal> fents, AlMap icache, XaiStrSet fxset, AlMap depm, bool first_p, int64_t steps) {
+  if (steps <= int64_t{0}) {
+    return AlMap{};
+  } else {
+    const auto [fx1, dm1, chg] = xav_fxret_pass(fents, icache, fxset, depm, first_p, false);
+    if (al_truthy(chg)) {
+      return xav_fxret_fix(fents, icache, fx1, dm1, false, al_fx_sub(steps, int64_t{1}));
+    } else {
+      return fx1;
+    }
+  }
+}
+
+/// Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum.
+[[nodiscard]] XaiStrSet xav_amir_compute_fxret(std::vector<AlVal> fents, AlMap icache) {
+  const auto s0 = xav_fxret_init_set(fents, AlMap{});
+  if (al_len(s0) == int64_t{0}) {
+    return s0;
+  } else {
+    return xav_fxret_fix(fents, icache, s0, {}, true, int64_t{32});
   }
 }
 
