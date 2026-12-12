@@ -234,12 +234,14 @@ static RtCkptJobRecord *rt_ackpt_alloc_rec_locked(uint64_t job_id) {
     return r;
 }
 
-/* Registers completed session-local checkpoint files on main thread (no race on g_rt_pg_sess_files). */
+/* Registers completed session-local checkpoint files under g_rt_pg_sess_mu. */
 static void rt_ackpt_register_sess_locked(RtCkptJobRecord *rec) {
     if (!rec || !rec->in_session || rec->sess_registered || rec->state != RT_CKPT_ST_DONE) return;
+    pthread_mutex_lock(&g_rt_pg_sess_mu);
     if (rt_pg_session_find_locked(rec->sess_leaf) < 0 && g_rt_pg_nsess < RT_PG_MAX_SESSION_FILES) {
         memcpy(g_rt_pg_sess_files[g_rt_pg_nsess++], rec->sess_leaf, strlen(rec->sess_leaf) + 1);
     }
+    pthread_mutex_unlock(&g_rt_pg_sess_mu);
     rec->sess_registered = true;
 }
 
@@ -606,9 +608,9 @@ static bool rt_ackpt_stage_add_one(RtState *st, RtCkptStaging *sg, const char *n
         return false;
     }
     RtSlot *slot = rt_lookup_handle(st, handle);
-    if (!slot || slot->numel < 0) {
+    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: invalid tensor handle");
+        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: invalid, mmap, or kv_pool tensor handle");
         return false;
     }
     uint64_t s_numel = (uint64_t)slot->numel;
@@ -698,6 +700,11 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
         dst = g_ackpt.pinned_buf;
         owned = false;
     } else {
+        if (total > (uint64_t)SIZE_MAX) {
+            strcpy(errcode, "ERR_OOM");
+            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: host staging size exceeds address space");
+            return false;
+        }
         dst = (uint8_t *)malloc((size_t)total);
         if (!dst) {
             strcpy(errcode, "ERR_OOM");
@@ -880,9 +887,9 @@ static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, cons
         return false;
     }
     RtSlot *slot = rt_lookup_handle(st, dst_h);
-    if (!slot || slot->numel < 0) {
+    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) {
         strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: invalid destination handle");
+        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle");
         return false;
     }
     if ((uint32_t)slot->dtype != d->dtype) {
@@ -918,13 +925,24 @@ static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, cons
         return false;
     }
     if (copy_bytes == 0) return true;
+    if (copy_bytes > (uint64_t)SIZE_MAX) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: slice size exceeds address space for '%s'", name);
+        return false;
+    }
 
     if (!slot->is_cuda) {
+        if (!slot->host_ptr) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: missing host buffer for '%s'", name);
+            return false;
+        }
         if (!rt_ackpt_pread_all(rd->fd, (uint8_t *)slot->host_ptr + dst_boff, (size_t)copy_bytes, (off_t)file_pos)) {
             strcpy(errcode, "ERR_IO");
             snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: pread failed for '%s'", name);
             return false;
         }
+        rt_wpack_invalidate_slot(st, dst_h, slot->host_ptr);
         return true;
     }
 
@@ -1167,7 +1185,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
 
     if (strcmp(verb, "CKPT_ASYNC_INIT") == 0) {
         uint64_t pbytes = 0;
-        if (ntoks != 4 || !rt_parse_u64(toks[3], &pbytes)) {
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &pbytes) || pbytes > (uint64_t)SIZE_MAX) {
             strcpy(errcode, "ERR_PARSE");
             snprintf(errbuf, errsz, "CKPT_ASYNC_INIT expects <pinned_bytes>");
             return -1;
@@ -1213,11 +1231,16 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
                 }
             }
         }
-        if (pref.in_session && rt_pg_session_find_locked(pref.leaf) < 0 && g_rt_pg_nsess >= RT_PG_MAX_SESSION_FILES) {
-            rt_pg_release(&pref);
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "too many files in the session directory (64)");
-            return -1;
+        if (pref.in_session) {
+            pthread_mutex_lock(&g_rt_pg_sess_mu);
+            bool sess_full = (rt_pg_session_find_locked(pref.leaf) < 0 && g_rt_pg_nsess >= RT_PG_MAX_SESSION_FILES);
+            pthread_mutex_unlock(&g_rt_pg_sess_mu);
+            if (sess_full) {
+                rt_pg_release(&pref);
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "too many files in the session directory (64)");
+                return -1;
+            }
         }
         uint32_t *ht = (uint32_t *)calloc(RT_CKPT_HASH_CAP, sizeof(uint32_t));
         if (!ht) {

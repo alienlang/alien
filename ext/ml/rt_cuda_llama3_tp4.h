@@ -927,9 +927,14 @@ static bool rt_llama3_l3_plan(RtLlama3Call c, RtLlama3Model *m) {
             if (need > ws) ws = need;
             if (cols > sem) sem = cols;
         }
-        if (at > 0 && (size_t)at < sizeof(m->gemm_name))
-            at += snprintf(m->gemm_name + at, sizeof(m->gemm_name) - (size_t)at, "%s%s%u",
-                           at > 3 ? "," : "", tag[i], sp);
+        if (at > 0 && (size_t)at < sizeof(m->gemm_name)) {
+            int r = snprintf(m->gemm_name + at, sizeof(m->gemm_name) - (size_t)at, "%s%s%u",
+                             at > 3 ? "," : "", tag[i], sp);
+            if (r > 0) {
+                size_t rem = sizeof(m->gemm_name) - (size_t)at;
+                at += ((size_t)r < rem) ? r : (int)rem;
+            }
+        }
     }
     for (int l = 0; l < m->shape.layers; l++) {
         for (int w = 0; w < L3_MATRICES; w++) m->layer[l].weight[w].l3_splits = split[w];

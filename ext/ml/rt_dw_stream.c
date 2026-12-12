@@ -158,7 +158,9 @@ static bool dw_mul_u64_to_size(uint64_t a, uint64_t b, size_t *out) {
 
 static bool dw_layout_add(DwLayout *l, unsigned col, size_t count, unsigned width) {
     size_t n;
-    if (!dw_mul(count, width, &n) || n > DW_MAX_TENSOR_BYTES || n > (size_t)PTRDIFF_MAX - l->bytes - DW_ALIGN)
+    if (!dw_mul(count, width, &n) || n > DW_MAX_TENSOR_BYTES ||
+        l->bytes > (size_t)PTRDIFF_MAX - DW_ALIGN ||
+        n > (size_t)PTRDIFF_MAX - DW_ALIGN - l->bytes)
         return false;
     l->at[col] = l->bytes;
     l->bytes += (n + DW_ALIGN - 1) & ~(size_t)(DW_ALIGN - 1);
