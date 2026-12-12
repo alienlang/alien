@@ -251,10 +251,25 @@
   (def- first-number ((vs f64-vec) (i i64) (j i64)) -> i64
     (cond ((fx>= i j) j) ((f64= (f64-vec-ref vs i) (f64-vec-ref vs i)) i) (t (first-number vs (fx+ i 1) j))))
 
+  ;; Minimum (want-max nil) or maximum of the non-NaN values in vs[i..j) in one register-carried pass;
+  ;; returns the canonical NaN when every value is NaN.
+  (def- fmin-loop ((vs f64-vec) (i i64) (j i64) (mn f64)) -> f64
+    (if (fx>= i j) mn
+      (let ((x (f64-vec-ref vs i)))
+        (fmin-loop vs (fx+ i 1) j (if (f64< x mn) x mn)))))
+
+  ;; Maximum of vs[i..j) starting from non-NaN mx in an XMM register (NaN never wins f64>).
+  (def- fmax-loop ((vs f64-vec) (i i64) (j i64) (mx f64)) -> f64
+    (if (fx>= i j) mx
+      (let ((x (f64-vec-ref vs i)))
+        (fmax-loop vs (fx+ i 1) j (if (f64> x mx) x mx)))))
+
   ;; Minimum (want-max nil) or maximum of the non-NaN values in vs[i..j); the canonical NaN when there are none.
   (def- fextreme ((vs f64-vec) (i i64) (j i64) (want-max bool)) -> f64
     (let ((k (first-number vs i j)))
-      (if (fx>= k j) (qnan) (f64-vec-ref vs (extreme-index vs (fx+ k 1) j k want-max)))))
+      (if (fx>= k j) (qnan)
+        (let ((v0 (f64-vec-ref vs k)))
+          (if want-max (fmax-loop vs (fx+ k 1) j v0) (fmin-loop vs (fx+ k 1) j v0))))))
 
   ;; True when a sorts before b in the quantile order: numeric, with -0.0 before 0.0.
   (def- f64-before ((a f64) (b f64)) -> bool
@@ -371,12 +386,22 @@
   (def- counts-loop ((bs (list (pair int (pair i64 i64)))) (acc (list i64))) -> (list i64)
     (if (null bs) (reverse acc) (counts-loop (cdr bs) (cons (fx- (cdr (cdr (car bs))) (car (cdr (car bs)))) acc))))
 
-  ;; Count, sequential sum and NaN-ignoring min and max of the samples with lo <= ts <= hi, without copying:
+  ;; Single-pass sequential sum and NaN-ignoring min/max over vs[i..j) once the first non-NaN has been found.
+  (def- summary-loop ((vs f64-vec) (i i64) (j i64) (sum f64) (mn f64) (mx f64)) -> (values f64 f64 f64)
+    (if (fx>= i j) (values sum mn mx)
+      (let ((x (f64-vec-ref vs i)))
+        (summary-loop vs (fx+ i 1) j (f64+ sum x) (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
+
+  ;; Count, sequential sum and NaN-ignoring min and max of the samples with lo <= ts <= hi in a single pass:
   ;; (values count sum min max); min and max are the canonical NaN when no value qualifies.
   (def range-summary ((sm g/Samples) (lo int) (hi int)) -> (values i64 f64 f64 f64)
     (let* ((ts (g/samples-ts sm)) (n (i64-vec-len ts)) (a (lower-bound ts lo 0 n)) (b (upper-bound ts hi a n))
-           (vs (g/samples-vals sm)))
-      (values (fx- b a) (fsum vs a b 0.0) (fextreme vs a b nil) (fextreme vs a b t))))
+           (vs (g/samples-vals sm)) (k (first-number vs a b)))
+      (if (fx>= k b)
+        (values (fx- b a) (fsum vs a b 0.0) (qnan) (qnan))
+        (let ((v0 (f64-vec-ref vs k)) (s0 (if (fx= k a) 0.0 (fsum vs a k 0.0))))
+          (bind ((s f64) (mn f64) (mx f64)) (summary-loop vs (fx+ k 1) b (f64+ s0 v0) v0 v0)
+            (values (fx- b a) s mn mx))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Rolling statistics and anomalies

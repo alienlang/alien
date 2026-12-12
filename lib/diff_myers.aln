@@ -95,9 +95,9 @@
       (count-kept ids cnt side (fx+ i 1) e
                   (if (fx> (i32-vec-ref cnt (fx+ (fx* 2 (i32-vec-ref ids i)) side)) 0) (fx+ acc 1) acc))))
 
-  ;; Word count per parity band in the 2-way packed i64-vec frontier table.
+  ;; Stride per direction band (forward / backward) in the flat i32-vec frontier table.
   (def- band-words ((cn i64) (cm i64)) -> i64
-    (fx+ (fxshr (fx+ (fx+ cn cm) 16) 2) 2))
+    (fx+ (fx+ cn cm) 8))
 
   ;; Fills xv/xi for side a, marking unmatched lines in mk, then tail-calls split-kept-b.
   (def- split-kept-a ((maxd i64) (maxw i64) (ids i32-vec) (cnt i32-vec) (na i64) (nb i64) (cn i64) (cm i64)
@@ -115,9 +115,9 @@
                       (i i64) (n i64) (k i64) (xv i32-vec) (xi i32-vec) (yv !i32-vec) (yi !i32-vec)
                       (mk !u8-vec)) -> !u8-vec
     (if (fx>= i n)
-      (let* ((bw (band-words cn cm))
-             (c (make-mctx xv yv xi yi cn cm (fx+ na 3) bw maxd maxw)))
-        (mm-run c (list (make-dbox 0 cn 0 cm)) (i64-vec-make (fx+ (fx* 4 bw) 3) 0) mk 0))
+      (let* ((bo (band-words cn cm))
+             (c (make-mctx xv yv xi yi cn cm (fx+ na 3) bo maxd maxw)))
+        (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))
       (let ((id (i32-vec-ref ids i)))
         (if (fx> (i32-vec-ref cnt (fx* 2 id)) 0)
           (split-kept-b maxd maxw ids cnt na nb cn cm (fx+ i 1) n (fx+ k 1) xv xi
@@ -126,32 +126,11 @@
                         (u8-vec-set mk (fx+ (fx+ na 3) (fx- i na)) 1))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2-way packed i64-vec Myers linear-space middle-snake search
+  ;; Direct flat i32-vec Myers linear-space middle-snake search (__pwf writable)
   ;; ---------------------------------------------------------------------------
-  ;; Four parity-separated bands of stride bw live in vv:
-  ;;   0*bw: forward even idx (idx = 2*q),   1*bw: forward odd idx (idx = 2*q + 1),
-  ;;   2*bw: backward even idx (idx = 2*q),  3*bw: backward odd idx (idx = 2*q + 1).
-  ;; Each word stores two consecutive same-parity diagonals as 30-bit biased values (val + 1):
-  ;;   low 30 bits = q = 2*w, high 30 bits = q = 2*w + 1 (0 encodes -1; 1073741823 encodes BIG = 1073741822).
-  ;; Three result slots at tail = 4*bw hold (dw, hit_x, hit_d).
-
-  ;; Extracts biased-decoded lane (low 30 bits if q is even, high 30 bits if q is odd) from packed word wd.
-  (def- decode-lane ((wd i64) (q i64)) -> i64
-    (fx- (if (fx= (fxand q 1) 0) (fxand wd 1073741823) (fxshr wd 30)) 1))
-
-  ;; Writes one biased-encoded diagonal value into band base at half-index q (used for boundary poisons and seeds).
-  (def- set-lane ((vv !i64-vec) (base i64) (q i64) (val i64)) -> !i64-vec
-    (let* ((wi (fx+ base (fxshr q 1)))
-           (wd (i64-vec-ref vv wi))
-           (enc (fx+ val 1))
-           (nwd (if (fx= (fxand q 1) 0)
-                  (fxor (fxand wd 1152921503533105152) enc)
-                  (fxor (fxand wd 1073741823) (fxshl enc 30)))))
-      (i64-vec-set vv wi nwd)))
-
-  ;; Writes one diagonal at shifted index idx in direction dir (0 forward, 2 backward).
-  (def- set-diag ((vv !i64-vec) (bw i64) (dir i64) (idx i64) (val i64)) -> !i64-vec
-    (set-lane vv (fx* (fx+ dir (fxand idx 1)) bw) (fxshr idx 1) val))
+  ;; Two flat bands of stride bo live in vv (!i32-vec):
+  ;;   vf[d] at index (off + d),   vb[d] at index (bo + off + d), where off = cm + 3.
+  ;; Three result slots at tail = 2*bo hold (dw, hit_x, hit_d).
 
   ;; End x of the forward snake from (x, y) inside the box.
   (def- slide-fwd ((xv i32-vec) (yv i32-vec) (x i64) (x1 i64) (y i64) (y1 i64)) -> i64
@@ -176,7 +155,7 @@
                          (if (and (fx< _x ,x1) (fx< _y ,y1) (fx= (i32-vec-ref ,xv _x) (i32-vec-ref ,yv _y)))
                            (slide-fwd ,xv ,yv (fx+ _x 1) ,x1 (fx+ _y 1) ,y1)
                            _x))))
-            (,sw-var (if (fx< _x 0) 1 (fx+ 1 (fx- ,xs-var _x)))))
+            (,sw-var (if (fx< _x 0) 0 (fx- ,xs-var _x))))
        ,body))
 
   ;; Inline macro computing one backward diagonal step (xs, sw) without function call or multi-value overhead.
@@ -190,273 +169,122 @@
                          (if (and (fx> _x ,x0) (fx> _y ,y0) (fx= (i32-vec-ref ,xv (fx- _x 1)) (i32-vec-ref ,yv (fx- _y 1))))
                            (slide-bwd ,xv ,yv ,x0 (fx- _x 1) ,y0 (fx- _y 1))
                            _x))))
-            (,sw-var (if (fx>= _x 1073741822) 1 (fx+ 1 (fx- _x ,xs-var)))))
+            (,sw-var (if (fx>= _x 1073741822) 0 (fx- _x ,xs-var))))
        ,body))
 
-  ;; Writes diagonal loop return values (dw, hx, hd) into the 3 tail slots starting at tail.
-  (def- pack-res ((vv !i64-vec) (tail i64) (dw i64) (hx i64) (hd i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set vv tail dw) (fx+ tail 1) hx) (fx+ tail 2) hd))
+  ;; Writes diagonal loop return values (dw, hx, hd) into the 3 tail slots at the end of vv.
+  (def- pack-res ((vv !i32-vec) (dw i64) (hx i64) (hd i64)) -> !i32-vec
+    (let ((tail (fx- (i32-vec-len vv) 3)))
+      (i32-vec-set (i32-vec-set (i32-vec-set vv tail dw) (fx+ tail 1) hx) (fx+ tail 2) hd)))
 
-  ;; Paired forward diagonal loop (no overlap check): writes 2 diagonals per i64-vec-set and reads 1 word per 2 diags.
-  ;; q = 2*w + 1 is odd; thi is the already-decoded d+1 neighbour; r-cur holds word w of the read band.
-  (def- fwd-pair-no ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (wb i64) (rb i64) (p i64) (tail i64) (x1 i64)
-                     (y1 i64) (qmin i64) (q i64) (d i64) (thi i64) (r-cur i64) (dw i64)) -> !i64-vec
-    (if (fx<= q qmin)
-      (if (fx= q qmin)
-        (let ((tlo (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1))))
-          (with-fwd-step xv yv tlo thi d x1 y1 xs sw
-            (pack-res (set-lane vv wb q xs) tail (fx+ dw sw) -1 0)))
-        (pack-res vv tail dw -1 0))
-      (let* ((w (fxshr q 1))
-             (r-prev (i64-vec-ref vv (fx+ rb (fx- w 1))))
-             (tmid (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1)))
-             (tlo (if (fx= p 0) (fx- (fxshr r-prev 30) 1) (fx- (fxand r-cur 1073741823) 1))))
-        (with-fwd-step xv yv tmid thi d x1 y1 xs1 sw1
-          (with-fwd-step xv yv tlo tmid (fx- d 2) x1 y1 xs0 sw0
-            (let (((v1 !i64-vec) (i64-vec-set vv (fx+ wb w) (fxor (fxshl (fx+ xs1 1) 30) (fx+ xs0 1)))))
-              (fwd-pair-no xv yv v1 wb rb p tail x1 y1 qmin (fx- q 2) (fx- d 4) tlo r-prev (fx+ dw (fx+ sw1 sw0)))))))))
+  ;; Direct flat i32-vec forward diagonal scan without overlap check (param 0 is vv for __pwf writable elision).
+  ;; Carries thi = vf[d + 1] in a register so each diagonal reads only 1 i32 (vf[d - 1]) and writes 1 i32 (vf[d]).
+  (def- fwd-no ((vv !i32-vec) (xv i32-vec) (yv i32-vec) (off i64) (x1 i64) (y1 i64)
+                (dmin i64) (d i64) (thi i64) (dw i64)) -> !i32-vec
+    (if (fx< d dmin)
+      (pack-res vv dw -1 0)
+      (let* ((idx (fx+ off d))
+             (tlo (i32-vec-ref vv (fx- idx 1))))
+        (with-fwd-step xv yv tlo thi d x1 y1 xs sw
+          (fwd-no (i32-vec-set vv idx xs) xv yv off x1 y1 dmin (fx- d 2) tlo (fx+ dw sw))))))
 
-  ;; Entry for forward diagonal scan without overlap check: aligns q to odd (peeling 1 diagonal if even).
-  (def- fwd-scan-no ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (bw i64) (foff i64) (tail i64) (x1 i64) (y1 i64)
-                     (fmin i64) (fmax i64)) -> !i64-vec
-    (let* ((idx (fx+ fmax foff))
-           (p (fxand idx 1))
-           (wb (fx* p bw))
-           (rb (fx* (fx- 1 p) bw))
-           (qmax (fxshr idx 1))
-           (qmin (fxshr (fx+ fmin foff) 1))
-           (qh (fx+ qmax p))
-           (thi (decode-lane (i64-vec-ref vv (fx+ rb (fxshr qh 1))) qh)))
-      (if (fx= (fxand qmax 1) 0)
-        (let* ((ql (fx- qh 1))
-               (tlo (decode-lane (i64-vec-ref vv (fx+ rb (fxshr ql 1))) ql)))
-          (with-fwd-step xv yv tlo thi fmax x1 y1 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb qmax xs))
-                   (q1 (fx- qmax 1)))
-              (if (fx< q1 qmin)
-                (pack-res v1 tail (fx+ 1 sw) -1 0)
-                (let ((rc (i64-vec-ref v1 (fx+ rb (fxshr q1 1)))))
-                  (fwd-pair-no xv yv v1 wb rb p tail x1 y1 qmin q1 (fx- fmax 2) tlo rc (fx+ 1 sw)))))))
-        (let ((rc (i64-vec-ref vv (fx+ rb (fxshr qmax 1)))))
-          (fwd-pair-no xv yv vv wb rb p tail x1 y1 qmin qmax fmax thi rc 1)))))
+  ;; Direct flat i32-vec forward diagonal scan with odd-parity overlap check against vb[d] = vv[bo + off + d].
+  (def- fwd-chk ((vv !i32-vec) (xv i32-vec) (yv i32-vec) (off i64) (bo i64) (x1 i64) (y1 i64)
+                 (dmin i64) (bmin i64) (bmax i64) (d i64) (thi i64) (dw i64)) -> !i32-vec
+    (if (fx< d dmin)
+      (pack-res vv dw -1 0)
+      (let* ((idx (fx+ off d))
+             (tlo (i32-vec-ref vv (fx- idx 1))))
+        (with-fwd-step xv yv tlo thi d x1 y1 xs sw
+          (let* (((v1 !i32-vec) (i32-vec-set vv idx xs))
+                 (dw2 (fx+ dw sw)))
+            (if (and (fx>= xs 0) (fx<= bmin d) (fx<= d bmax) (fx<= (i32-vec-ref v1 (fx+ bo idx)) xs))
+              (pack-res v1 dw2 xs d)
+              (fwd-chk v1 xv yv off bo x1 y1 dmin bmin bmax (fx- d 2) tlo dw2)))))))
 
-  ;; Paired forward diagonal loop with odd-parity overlap check against backward band ob.
-  (def- fwd-pair-chk ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (wb i64) (rb i64) (ob i64) (p i64) (tail i64)
-                      (x1 i64) (y1 i64) (qmin i64) (bmin i64) (bmax i64) (q i64) (d i64) (thi i64)
-                      (r-cur i64) (dw i64)) -> !i64-vec
-    (if (fx<= q qmin)
-      (if (fx= q qmin)
-        (let ((tlo (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1))))
-          (with-fwd-step xv yv tlo thi d x1 y1 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb q xs))
-                   (dw2 (fx+ dw sw))
-                   (ow (i64-vec-ref v1 (fx+ ob (fxshr q 1)))))
-              (if (and (fx>= xs 0) (fx<= bmin d) (fx<= d bmax) (fx<= (decode-lane ow q) xs))
-                (pack-res v1 tail dw2 xs d)
-                (pack-res v1 tail dw2 -1 0)))))
-        (pack-res vv tail dw -1 0))
-      (let* ((w (fxshr q 1))
-             (r-prev (i64-vec-ref vv (fx+ rb (fx- w 1))))
-             (tmid (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1)))
-             (tlo (if (fx= p 0) (fx- (fxshr r-prev 30) 1) (fx- (fxand r-cur 1073741823) 1))))
-        (with-fwd-step xv yv tmid thi d x1 y1 xs1 sw1
-          (let ((ov (if (and (fx<= bmin d) (fx<= (fx- d 2) bmax)) (i64-vec-ref vv (fx+ ob w)) -1)))
-            (if (and (fx>= ov 0) (fx>= xs1 0) (fx<= bmin d) (fx<= d bmax) (fx<= (fx- (fxshr ov 30) 1) xs1))
-              (pack-res (set-lane vv wb q xs1) tail (fx+ dw sw1) xs1 d)
-              (with-fwd-step xv yv tlo tmid (fx- d 2) x1 y1 xs0 sw0
-                (let* (((v1 !i64-vec) (i64-vec-set vv (fx+ wb w) (fxor (fxshl (fx+ xs1 1) 30) (fx+ xs0 1))))
-                       (dw2 (fx+ dw (fx+ sw1 sw0)))
-                       (d0 (fx- d 2)))
-                  (if (and (fx>= ov 0) (fx>= xs0 0) (fx<= bmin d0) (fx<= d0 bmax)
-                           (fx<= (fx- (fxand ov 1073741823) 1) xs0))
-                    (pack-res v1 tail dw2 xs0 d0)
-                    (fwd-pair-chk xv yv v1 wb rb ob p tail x1 y1 qmin bmin bmax (fx- q 2) (fx- d 4)
-                                  tlo r-prev dw2))))))))))
+  ;; Direct flat i32-vec backward diagonal scan without overlap check (param 0 is vv for __pwf writable elision).
+  (def- bwd-no ((vv !i32-vec) (xv i32-vec) (yv i32-vec) (boff i64) (x0 i64) (y0 i64)
+                (dmin i64) (d i64) (thi i64) (dw i64)) -> !i32-vec
+    (if (fx< d dmin)
+      (pack-res vv dw -1 0)
+      (let* ((idx (fx+ boff d))
+             (tlo (i32-vec-ref vv (fx- idx 1))))
+        (with-bwd-step xv yv tlo thi d x0 y0 xs sw
+          (bwd-no (i32-vec-set vv idx xs) xv yv boff x0 y0 dmin (fx- d 2) tlo (fx+ dw sw))))))
 
-  ;; Entry for forward diagonal scan with overlap check.
-  (def- fwd-scan-chk ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (bw i64) (foff i64) (tail i64) (x1 i64) (y1 i64)
-                      (fmin i64) (fmax i64) (bmin i64) (bmax i64)) -> !i64-vec
-    (let* ((idx (fx+ fmax foff))
-           (p (fxand idx 1))
-           (wb (fx* p bw))
-           (rb (fx* (fx- 1 p) bw))
-           (ob (fx* (fx+ 2 p) bw))
-           (qmax (fxshr idx 1))
-           (qmin (fxshr (fx+ fmin foff) 1))
-           (qh (fx+ qmax p))
-           (thi (decode-lane (i64-vec-ref vv (fx+ rb (fxshr qh 1))) qh)))
-      (if (fx= (fxand qmax 1) 0)
-        (let* ((ql (fx- qh 1))
-               (tlo (decode-lane (i64-vec-ref vv (fx+ rb (fxshr ql 1))) ql)))
-          (with-fwd-step xv yv tlo thi fmax x1 y1 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb qmax xs))
-                   (dw1 (fx+ 1 sw))
-                   (ow (i64-vec-ref v1 (fx+ ob (fxshr qmax 1)))))
-              (if (and (fx>= xs 0) (fx<= bmin fmax) (fx<= fmax bmax) (fx<= (decode-lane ow qmax) xs))
-                (pack-res v1 tail dw1 xs fmax)
-                (let ((q1 (fx- qmax 1)))
-                  (if (fx< q1 qmin)
-                    (pack-res v1 tail dw1 -1 0)
-                    (let ((rc (i64-vec-ref v1 (fx+ rb (fxshr q1 1)))))
-                      (fwd-pair-chk xv yv v1 wb rb ob p tail x1 y1 qmin bmin bmax q1 (fx- fmax 2) tlo rc dw1))))))))
-        (let ((rc (i64-vec-ref vv (fx+ rb (fxshr qmax 1)))))
-          (fwd-pair-chk xv yv vv wb rb ob p tail x1 y1 qmin bmin bmax qmax fmax thi rc 1)))))
-
-  ;; Paired backward diagonal loop (no overlap check).
-  (def- bwd-pair-no ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (wb i64) (rb i64) (p i64) (tail i64) (x0 i64)
-                     (y0 i64) (qmin i64) (q i64) (d i64) (thi i64) (r-cur i64) (dw i64)) -> !i64-vec
-    (if (fx<= q qmin)
-      (if (fx= q qmin)
-        (let ((tlo (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1))))
-          (with-bwd-step xv yv tlo thi d x0 y0 xs sw
-            (pack-res (set-lane vv wb q xs) tail (fx+ dw sw) -1 0)))
-        (pack-res vv tail dw -1 0))
-      (let* ((w (fxshr q 1))
-             (r-prev (i64-vec-ref vv (fx+ rb (fx- w 1))))
-             (tmid (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1)))
-             (tlo (if (fx= p 0) (fx- (fxshr r-prev 30) 1) (fx- (fxand r-cur 1073741823) 1))))
-        (with-bwd-step xv yv tmid thi d x0 y0 xs1 sw1
-          (with-bwd-step xv yv tlo tmid (fx- d 2) x0 y0 xs0 sw0
-            (let (((v1 !i64-vec) (i64-vec-set vv (fx+ wb w) (fxor (fxshl (fx+ xs1 1) 30) (fx+ xs0 1)))))
-              (bwd-pair-no xv yv v1 wb rb p tail x0 y0 qmin (fx- q 2) (fx- d 4) tlo r-prev (fx+ dw (fx+ sw1 sw0)))))))))
-
-  ;; Entry for backward diagonal scan without overlap check.
-  (def- bwd-scan-no ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (bw i64) (foff i64) (tail i64) (x0 i64) (y0 i64)
-                     (bmin i64) (bmax i64)) -> !i64-vec
-    (let* ((idx (fx+ bmax foff))
-           (p (fxand idx 1))
-           (wb (fx* (fx+ 2 p) bw))
-           (rb (fx* (fx+ 2 (fx- 1 p)) bw))
-           (qmax (fxshr idx 1))
-           (qmin (fxshr (fx+ bmin foff) 1))
-           (qh (fx+ qmax p))
-           (thi (decode-lane (i64-vec-ref vv (fx+ rb (fxshr qh 1))) qh)))
-      (if (fx= (fxand qmax 1) 0)
-        (let* ((ql (fx- qh 1))
-               (tlo (decode-lane (i64-vec-ref vv (fx+ rb (fxshr ql 1))) ql)))
-          (with-bwd-step xv yv tlo thi bmax x0 y0 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb qmax xs))
-                   (q1 (fx- qmax 1)))
-              (if (fx< q1 qmin)
-                (pack-res v1 tail (fx+ 1 sw) -1 0)
-                (let ((rc (i64-vec-ref v1 (fx+ rb (fxshr q1 1)))))
-                  (bwd-pair-no xv yv v1 wb rb p tail x0 y0 qmin q1 (fx- bmax 2) tlo rc (fx+ 1 sw)))))))
-        (let ((rc (i64-vec-ref vv (fx+ rb (fxshr qmax 1)))))
-          (bwd-pair-no xv yv vv wb rb p tail x0 y0 qmin qmax bmax thi rc 1)))))
-
-  ;; Paired backward diagonal loop with even-parity overlap check against forward band ob.
-  (def- bwd-pair-chk ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (wb i64) (rb i64) (ob i64) (p i64) (tail i64)
-                      (x0 i64) (y0 i64) (qmin i64) (fmin i64) (fmax i64) (q i64) (d i64) (thi i64)
-                      (r-cur i64) (dw i64)) -> !i64-vec
-    (if (fx<= q qmin)
-      (if (fx= q qmin)
-        (let ((tlo (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1))))
-          (with-bwd-step xv yv tlo thi d x0 y0 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb q xs))
-                   (dw2 (fx+ dw sw))
-                   (ow (i64-vec-ref v1 (fx+ ob (fxshr q 1)))))
-              (if (and (fx< xs 1073741822) (fx<= fmin d) (fx<= d fmax) (fx<= xs (decode-lane ow q)))
-                (pack-res v1 tail dw2 xs d)
-                (pack-res v1 tail dw2 -1 0)))))
-        (pack-res vv tail dw -1 0))
-      (let* ((w (fxshr q 1))
-             (r-prev (i64-vec-ref vv (fx+ rb (fx- w 1))))
-             (tmid (if (fx= p 0) (fx- (fxand r-cur 1073741823) 1) (fx- (fxshr r-cur 30) 1)))
-             (tlo (if (fx= p 0) (fx- (fxshr r-prev 30) 1) (fx- (fxand r-cur 1073741823) 1))))
-        (with-bwd-step xv yv tmid thi d x0 y0 xs1 sw1
-          (let ((ov (if (and (fx<= fmin d) (fx<= (fx- d 2) fmax)) (i64-vec-ref vv (fx+ ob w)) -1)))
-            (if (and (fx>= ov 0) (fx< xs1 1073741822) (fx<= fmin d) (fx<= d fmax) (fx<= xs1 (fx- (fxshr ov 30) 1)))
-              (pack-res (set-lane vv wb q xs1) tail (fx+ dw sw1) xs1 d)
-              (with-bwd-step xv yv tlo tmid (fx- d 2) x0 y0 xs0 sw0
-                (let* (((v1 !i64-vec) (i64-vec-set vv (fx+ wb w) (fxor (fxshl (fx+ xs1 1) 30) (fx+ xs0 1))))
-                       (dw2 (fx+ dw (fx+ sw1 sw0)))
-                       (d0 (fx- d 2)))
-                  (if (and (fx>= ov 0) (fx< xs0 1073741822) (fx<= fmin d0) (fx<= d0 fmax)
-                           (fx<= xs0 (fx- (fxand ov 1073741823) 1)))
-                    (pack-res v1 tail dw2 xs0 d0)
-                    (bwd-pair-chk xv yv v1 wb rb ob p tail x0 y0 qmin fmin fmax (fx- q 2) (fx- d 4)
-                                  tlo r-prev dw2))))))))))
-
-  ;; Entry for backward diagonal scan with overlap check.
-  (def- bwd-scan-chk ((xv i32-vec) (yv i32-vec) (vv !i64-vec) (bw i64) (foff i64) (tail i64) (x0 i64) (y0 i64)
-                      (fmin i64) (fmax i64) (bmin i64) (bmax i64)) -> !i64-vec
-    (let* ((idx (fx+ bmax foff))
-           (p (fxand idx 1))
-           (wb (fx* (fx+ 2 p) bw))
-           (rb (fx* (fx+ 2 (fx- 1 p)) bw))
-           (ob (fx* p bw))
-           (qmax (fxshr idx 1))
-           (qmin (fxshr (fx+ bmin foff) 1))
-           (qh (fx+ qmax p))
-           (thi (decode-lane (i64-vec-ref vv (fx+ rb (fxshr qh 1))) qh)))
-      (if (fx= (fxand qmax 1) 0)
-        (let* ((ql (fx- qh 1))
-               (tlo (decode-lane (i64-vec-ref vv (fx+ rb (fxshr ql 1))) ql)))
-          (with-bwd-step xv yv tlo thi bmax x0 y0 xs sw
-            (let* (((v1 !i64-vec) (set-lane vv wb qmax xs))
-                   (dw1 (fx+ 1 sw))
-                   (ow (i64-vec-ref v1 (fx+ ob (fxshr qmax 1)))))
-              (if (and (fx< xs 1073741822) (fx<= fmin bmax) (fx<= bmax fmax) (fx<= xs (decode-lane ow qmax)))
-                (pack-res v1 tail dw1 xs bmax)
-                (let ((q1 (fx- qmax 1)))
-                  (if (fx< q1 qmin)
-                    (pack-res v1 tail dw1 -1 0)
-                    (let ((rc (i64-vec-ref v1 (fx+ rb (fxshr q1 1)))))
-                      (bwd-pair-chk xv yv v1 wb rb ob p tail x0 y0 qmin fmin fmax q1 (fx- bmax 2) tlo rc dw1))))))))
-        (let ((rc (i64-vec-ref vv (fx+ rb (fxshr qmax 1)))))
-          (bwd-pair-chk xv yv vv wb rb ob p tail x0 y0 qmin fmin fmax qmax bmax thi rc 1)))))
+  ;; Direct flat i32-vec backward diagonal scan with even-parity overlap check against vf[d] = vv[off + d].
+  (def- bwd-chk ((vv !i32-vec) (xv i32-vec) (yv i32-vec) (off i64) (bo i64) (x0 i64) (y0 i64)
+                 (dmin i64) (fmin i64) (fmax i64) (d i64) (thi i64) (dw i64)) -> !i32-vec
+    (if (fx< d dmin)
+      (pack-res vv dw -1 0)
+      (let* ((fidx (fx+ off d))
+             (bidx (fx+ bo fidx))
+             (tlo (i32-vec-ref vv (fx- bidx 1))))
+        (with-bwd-step xv yv tlo thi d x0 y0 xs sw
+          (let* (((v1 !i32-vec) (i32-vec-set vv bidx xs))
+                 (dw2 (fx+ dw sw)))
+            (if (and (fx< xs 1073741822) (fx<= fmin d) (fx<= d fmax) (fx<= xs (i32-vec-ref v1 fidx)))
+              (pack-res v1 dw2 xs d)
+              (bwd-chk v1 xv yv off bo x0 y0 dmin fmin fmax (fx- d 2) tlo dw2)))))))
 
   ;; Records failure code k in the status slot of mk, ending the search.
   (def- mm-fail ((mk !u8-vec) (k i64)) -> !u8-vec
     (u8-vec-set mk (fx- (len mk) 1) k))
 
   ;; Runs forward and backward steps k = 1, 2, ... inside one trimmed box, returning vv with tail=w, tail+1=xm (or -1/-2 on cap), tail+2=ym.
-  (def- ms-step ((c MCtx) (vv !i64-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
-                 (y1 i64) (odd bool) (bw i64) (foff i64) (tail i64) (k i64) (fmin i64) (fmax i64)
-                 (bmin i64) (bmax i64)) -> !i64-vec
+  (def- ms-step ((c MCtx) (vv !i32-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
+                 (y1 i64) (odd bool) (bo i64) (off i64) (tail i64) (k i64) (fmin i64) (fmax i64)
+                 (bmin i64) (bmax i64)) -> !i32-vec
     (cond
-      ((fx> w (mctx-maxw c)) (i64-vec-set vv (fx+ tail 1) -1))
-      ((fx> (fx- k 1) (mctx-maxd c)) (i64-vec-set vv (fx+ tail 1) -2))
+      ((fx> w (mctx-maxw c)) (i32-vec-set vv (fx+ tail 1) -1))
+      ((fx> (fx- k 1) (mctx-maxd c)) (i32-vec-set vv (fx+ tail 1) -2))
       (t
        (let* ((xv (mctx-xv c))
               (yv (mctx-yv c))
+              (boff (fx+ bo off))
               (flo (fx> fmin (fx- x0 y1)))
               (nfmin (if flo (fx- fmin 1) (fx+ fmin 1)))
-              ((v1 !i64-vec) (if flo (set-diag vv bw 0 (fx+ (fx- nfmin 1) foff) -1) vv))
+              ((v1 !i32-vec) (if flo (i32-vec-set vv (fx+ off (fx- nfmin 1)) -1) vv))
               (fhi (fx< fmax (fx- x1 y0)))
               (nfmax (if fhi (fx+ fmax 1) (fx- fmax 1)))
-              ((v2 !i64-vec) (if fhi (set-diag v1 bw 0 (fx+ (fx+ nfmax 1) foff) -1) v1)))
+              ((v2 !i32-vec) (if fhi (i32-vec-set v1 (fx+ off (fx+ nfmax 1)) -1) v1))
+              (fthi (i32-vec-ref v2 (fx+ off (fx+ nfmax 1))))
+              (fn (fx+ (fxshr (fx- nfmax nfmin) 1) 2)))
          (if odd
-           (let* (((v3 !i64-vec) (fwd-scan-chk xv yv v2 bw foff tail x1 y1 nfmin nfmax bmin bmax))
-                  (w2 (fx+ w (i64-vec-ref v3 tail)))
-                  (hx (i64-vec-ref v3 (fx+ tail 1)))
-                  (hd (i64-vec-ref v3 (fx+ tail 2))))
+           (let* (((v3 !i32-vec) (fwd-chk v2 xv yv off bo x1 y1 nfmin bmin bmax nfmax fthi fn))
+                  (w2 (fx+ w (i32-vec-ref v3 tail)))
+                  (hx (i32-vec-ref v3 (fx+ tail 1)))
+                  (hd (i32-vec-ref v3 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (i64-vec-set (i64-vec-set (i64-vec-set v3 tail w2) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
+               (i32-vec-set (i32-vec-set (i32-vec-set v3 tail w2) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
                (let* ((blo (fx> bmin (fx- x0 y1)))
                       (nbmin (if blo (fx- bmin 1) (fx+ bmin 1)))
-                      ((v4 !i64-vec) (if blo (set-diag v3 bw 2 (fx+ (fx- nbmin 1) foff) 1073741822) v3))
+                      ((v4 !i32-vec) (if blo (i32-vec-set v3 (fx+ boff (fx- nbmin 1)) 1073741822) v3))
                       (bhi (fx< bmax (fx- x1 y0)))
                       (nbmax (if bhi (fx+ bmax 1) (fx- bmax 1)))
-                      ((v5 !i64-vec) (if bhi (set-diag v4 bw 2 (fx+ (fx+ nbmax 1) foff) 1073741822) v4))
-                      ((v6 !i64-vec) (bwd-scan-no xv yv v5 bw foff tail x0 y0 nbmin nbmax))
-                      (w3 (fx+ w2 (i64-vec-ref v6 tail))))
-                 (ms-step c v6 w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))
-           (let* (((v3 !i64-vec) (fwd-scan-no xv yv v2 bw foff tail x1 y1 nfmin nfmax))
-                  (w2 (fx+ w (i64-vec-ref v3 tail)))
+                      ((v5 !i32-vec) (if bhi (i32-vec-set v4 (fx+ boff (fx+ nbmax 1)) 1073741822) v4))
+                      (bthi (i32-vec-ref v5 (fx+ boff (fx+ nbmax 1))))
+                      (bn (fx+ (fxshr (fx- nbmax nbmin) 1) 2))
+                      ((v6 !i32-vec) (bwd-no v5 xv yv boff x0 y0 nbmin nbmax bthi bn))
+                      (w3 (fx+ w2 (i32-vec-ref v6 tail))))
+                 (ms-step c v6 w3 x0 x1 y0 y1 odd bo off tail (fx+ k 1) nfmin nfmax nbmin nbmax))))
+           (let* (((v3 !i32-vec) (fwd-no v2 xv yv off x1 y1 nfmin nfmax fthi fn))
+                  (w2 (fx+ w (i32-vec-ref v3 tail)))
                   (blo (fx> bmin (fx- x0 y1)))
                   (nbmin (if blo (fx- bmin 1) (fx+ bmin 1)))
-                  ((v4 !i64-vec) (if blo (set-diag v3 bw 2 (fx+ (fx- nbmin 1) foff) 1073741822) v3))
+                  ((v4 !i32-vec) (if blo (i32-vec-set v3 (fx+ boff (fx- nbmin 1)) 1073741822) v3))
                   (bhi (fx< bmax (fx- x1 y0)))
                   (nbmax (if bhi (fx+ bmax 1) (fx- bmax 1)))
-                  ((v5 !i64-vec) (if bhi (set-diag v4 bw 2 (fx+ (fx+ nbmax 1) foff) 1073741822) v4))
-                  ((v6 !i64-vec) (bwd-scan-chk xv yv v5 bw foff tail x0 y0 nfmin nfmax nbmin nbmax))
-                  (w3 (fx+ w2 (i64-vec-ref v6 tail)))
-                  (hx (i64-vec-ref v6 (fx+ tail 1)))
-                  (hd (i64-vec-ref v6 (fx+ tail 2))))
+                  ((v5 !i32-vec) (if bhi (i32-vec-set v4 (fx+ boff (fx+ nbmax 1)) 1073741822) v4))
+                  (bthi (i32-vec-ref v5 (fx+ boff (fx+ nbmax 1))))
+                  (bn (fx+ (fxshr (fx- nbmax nbmin) 1) 2))
+                  ((v6 !i32-vec) (bwd-chk v5 xv yv off bo x0 y0 nbmin nfmin nfmax nbmax bthi bn))
+                  (w3 (fx+ w2 (i32-vec-ref v6 tail)))
+                  (hx (i32-vec-ref v6 (fx+ tail 1)))
+                  (hd (i32-vec-ref v6 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (i64-vec-set (i64-vec-set (i64-vec-set v6 tail w3) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
-               (ms-step c v6 w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))))))
+               (i32-vec-set (i32-vec-set (i32-vec-set v6 tail w3) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
+               (ms-step c v6 w3 x0 x1 y0 y1 odd bo off tail (fx+ k 1) nfmin nfmax nbmin nbmax))))))))
 
   ;; Marks a[x..x1) deleted through the original positions, returning updated mk.
   (def- mm-mark-a ((xi i32-vec) (mk !u8-vec) (x i64) (x1 i64)) -> !u8-vec
@@ -467,7 +295,7 @@
     (if (fx>= y y1) mk (mm-mark-b yi mb (u8-vec-set mk (fx+ mb (i32-vec-ref yi y)) 1) (fx+ y 1) y1)))
 
   ;; Self-tail-recursive Myers driver: pops a box, trims equal ends, marks one-sided boxes, or splits at middle snake.
-  (def- mm-run ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64)) -> !u8-vec
+  (def- mm-run ((c MCtx) (stk (list DBox)) (vv !i32-vec) (mk !u8-vec) (w i64)) -> !u8-vec
     (cond
       ((null stk) mk)
       ((fx> w (mctx-maxw c)) (mm-fail mk 1))
@@ -490,18 +318,18 @@
            ((fx= y0 y1)
             (mm-run c (cdr stk) vv (mm-mark-a (mctx-xi c) mk x0 x1) (fx+ w2 (fx- x1 x0))))
            (t
-            (let* ((bw (mctx-bo c))
-                   (foff (fx+ (mctx-m c) 4))
-                   (tail (fx* 4 bw))
+            (let* ((bo (mctx-bo c))
+                   (off (fx+ (mctx-m c) 3))
+                   (tail (fxshl bo 1))
                    (fmid (fx- x0 y0))
                    (bmid (fx- x1 y1))
                    (odd (fx= (fxand (fx- fmid bmid) 1) 1))
-                   ((v1 !i64-vec) (set-diag vv bw 0 (fx+ fmid foff) x0))
-                   ((v2 !i64-vec) (set-diag v1 bw 2 (fx+ bmid foff) x1))
-                   ((v3 !i64-vec) (ms-step c v2 w2 x0 x1 y0 y1 odd bw foff tail 1 fmid fmid bmid bmid))
-                   (xm (i64-vec-ref v3 (fx+ tail 1)))
-                   (ym (i64-vec-ref v3 (fx+ tail 2)))
-                   (w3 (i64-vec-ref v3 tail)))
+                   ((v1 !i32-vec) (i32-vec-set vv (fx+ off fmid) x0))
+                   ((v2 !i32-vec) (i32-vec-set v1 (fx+ (fx+ bo off) bmid) x1))
+                   ((v3 !i32-vec) (ms-step c v2 w2 x0 x1 y0 y1 odd bo off tail 1 fmid fmid bmid bmid))
+                   (xm (i32-vec-ref v3 (fx+ tail 1)))
+                   (ym (i32-vec-ref v3 (fx+ tail 2)))
+                   (w3 (i32-vec-ref v3 tail)))
               (cond
                 ((fx= xm -1) (mm-fail mk 1))
                 ((fx= xm -2) (mm-fail mk 2))
@@ -701,9 +529,9 @@
     (cond
       ((fx= phase 0)
        (if (null boxes)
-         (let* ((bw (band-words cx cy))
-                (c (make-mctx xv yv xi yi cx cy (fx+ na 3) bw maxd maxw)))
-           (mm-run c cboxes (i64-vec-make (fx+ (fx* 4 bw) 3) 0) mk 0))
+         (let* ((bo (band-words cx cy))
+                (c (make-mctx xv yv xi yi cx cy (fx+ na 3) bo maxd maxw)))
+           (mm-run c cboxes (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))
          (let* ((bx (car boxes))
                 (ax0 (dbox-x0 bx)) (ax1 (dbox-x1 bx)) (by0 (dbox-y0 bx)) (by1 (dbox-y1 bx))
                 ((s1 !i32-vec) (pat-stamp-a ids st ax0 ax1 seen))
@@ -889,7 +717,7 @@
            (cn (len xi))
            (cm (len yi))
            ((mk !u8-vec) (mark-codes db (fx+ (fx+ na 3) p1) (mark-codes da (fx+ 1 p0) (u8-vec-make (fx+ n 5) 0))))
-           (bw (band-words cn cm))
+           (bo (band-words cn cm))
            (c (make-mctx (ids-at ids 0 xi 0 (i32-vec-make cn 0)) (ids-at ids na yi 0 (i32-vec-make cm 0)) xi yi cn cm
-                         (fx+ na 3) bw maxd maxw)))
-      (mm-run c (list (make-dbox 0 cn 0 cm)) (i64-vec-make (fx+ (fx* 4 bw) 3) 0) mk 0))))
+                         (fx+ na 3) bo maxd maxw)))
+      (mm-run c (list (make-dbox 0 cn 0 cm)) (i32-vec-make (fx+ (fx* 2 bo) 3) 0) mk 0))))

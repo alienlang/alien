@@ -1,0 +1,268 @@
+;;; tsdb_bits -- Native hardware IEEE-754 bit-cast builtins and tight self-tail-recursive 64-bit u64 Gorilla
+;;; encode/decode kernels for tsdb_gorilla (which exports NaN-canonicalizing f64->bits/bits->f64 under the same names).
+;;; Pure (--caps none --strict-types).
+(module tsdb_bits
+  (export raw-f64-bits raw-bits-f64
+          gorilla-enc-raw-fx gorilla-enc-vec-fx gorilla-dec-fast)
+
+  ;; Reinterprets an IEEE-754 f64 as its raw 64-bit unsigned bit pattern (preserving NaN payloads).
+  (def raw-f64-bits ((x f64)) -> int
+    (f64->bits x))
+
+  ;; Reinterprets a 64-bit integer's low 64 bits as an IEEE-754 f64 (preserving NaN payloads).
+  (def raw-bits-f64 ((b int)) -> f64
+    (bits->f64 b))
+
+  ;; Narrow a fixnum-safe u64 result (< 2^60, e.g. u64-and with constant < 2^60 or u64-shr >= 4) to i64.
+  (defmacro u64->fx (x)
+    `(let ((uf# ,x)) (if (fixnump uf#) uf# 0)))
+
+  ;; Canonical quiet NaN bit pattern (0x7ff8000000000000) for NaN-canonicalizing f64 encode paths.
+  (defmacro canon-f64-bits (x)
+    `(let ((cf# ,x)) (if (f64= cf# cf#) (f64->bits cf#) 9221120237041090560)))
+
+  ;; Element i of an i64-vec known to hold fixnums.
+  (defmacro fx-at (v i)
+    `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) x# 0)))
+
+  ;; Appends width (0..56) low bits of bits to the 56-bit LSB-first writer (sb, bb, bc).
+  (defmacro bw-put (sb bb bc bits width sb2 bb2 bc2 body)
+    `(let* ((v# ,bits) (w# ,width)
+            (b# (fxor ,bb (fxshl v# ,bc)))
+            (c# (fx+ ,bc w#))
+            (f# (fx>= c# 56))
+            ((,sb2 !strbuf) (if f# (strbuf-push-u56! ,sb b#) ,sb))
+            (,bb2 (if f# (fxshr v# (fx- 56 ,bc)) b#))
+            (,bc2 (if f# (fx- c# 56) c#)))
+       ,body))
+
+  ;; Flushes pending bits (whole bytes, last zero-padded) and returns the encoded string.
+  (def- bw-finish ((sb !strbuf) (bb i64) (bc i64)) -> str
+    (if (fx<= bc 0) (strbuf-to-str sb)
+      (bw-finish (strbuf-push-byte! sb (fxand bb 255)) (fxshr bb 8) (fx- bc 8))))
+
+  ;; Cold multi-token bitstream writer macro for rare wide samples (>56 combined bits or split tokens).
+  (defmacro bw-put-multi (sb bb bc tb1 tw1 tb2 tw2 vb1 vw1 vb2 vw2 s-out b-out c-out body)
+    `(bw-put ,sb ,bb ,bc ,tb1 ,tw1 s1# b1# c1#
+       (bw-put s1# b1# c1# ,tb2 ,tw2 s2# b2# c2#
+         (bw-put s2# b2# c2# ,vb1 ,vw1 s3# b3# c3#
+           (bw-put s3# b3# c3# ,vb2 ,vw2 ,s-out ,b-out ,c-out ,body)))))
+
+  ;; Fixnum timestamp delta-of-delta tokens (values tb1 tw1 tb2 tw2).
+  (defmacro dod-code-fx (d)
+    `(let ((d# ,d))
+       (cond
+         ((fx= d# 0) (values 0 1 0 0))
+         ((and (fx>= d# -63) (fx<= d# 64)) (values (fxor 1 (fxshl (fxand d# 127) 2)) 9 0 0))
+         ((and (fx>= d# -255) (fx<= d# 256)) (values (fxor 3 (fxshl (fxand d# 511) 3)) 12 0 0))
+         ((and (fx>= d# -2047) (fx<= d# 2048)) (values (fxor 7 (fxshl (fxand d# 4095) 4)) 16 0 0))
+         ((and (fx>= d# -2147483647) (fx<= d# 2147483648)) (values (fxor 15 (fxshl (fxand d# 4294967295) 4)) 36 0 0))
+         (t (values (fxor 15 (fxshl (fxand d# 1048575) 36)) 56 (fxand (fxshr d# 20) 17592186044415) 44)))))
+
+  ;; Native 64-bit u64 XOR tokens against packed window win (-1: none, else pl | (pt << 6)).
+  (defmacro xor-code-u64 (x win)
+    `(let ((x# ,x) (w# ,win))
+       (if (u64= x# 0) (values 0 1 0 0 w#)
+         (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
+                (pl# (fxand w# 63)) (pt# (fxshr w# 6))
+                (reuse# (and (fx>= w# 0) (fx>= lz# pl#) (fx>= tz# pt#)))
+                (l2# (if reuse# pl# (if (fx> lz# 31) 31 lz#)))
+                (t2# (if reuse# pt# tz#))
+                (sig# (fx- 64 (fx+ l2# t2#)))
+                (sh# (u64-shr x# t2#))
+                (hb# (if reuse# 1 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
+                (hw# (if reuse# 2 13))
+                (w2# (fxor l2# (fxshl t2# 6))))
+           (if (fx<= (fx+ hw# sig#) 56)
+             (values (fxor hb# (fxshl (u64->fx (u64-and sh# 72057594037927935)) hw#)) (fx+ hw# sig#) 0 0 w2#)
+             (values (fxor hb# (fxshl (u64->fx (u64-and sh# 4294967295)) hw#)) (fx+ hw# 32)
+                     (u64->fx (u64-shr sh# 32)) (fx- sig# 32) w2#))))))
+
+  ;; Single-site hot bitstream emit for one encoded sample.
+  (defmacro enc-u64-body (loop sb ts src i n bb bc pt pd win tv cur prev)
+    `(let* ((d# (fx- ,tv ,pt)) (dd# (fx- d# ,pd)))
+       (bind ((tb1 i64) (tw1 i64) (tb2 i64) (tw2 i64)) (dod-code-fx dd#)
+         (bind ((vb1 i64) (vw1 i64) (vb2 i64) (vw2 i64) (w2 i64)) (xor-code-u64 (u64-xor ,cur ,prev) ,win)
+           (if (and (fx= tw2 0) (fx= vw2 0) (fx<= (fx+ tw1 vw1) 56))
+             (bw-put ,sb ,bb ,bc (fxor tb1 (fxshl vb1 tw1)) (fx+ tw1 vw1) s1 b1 c1
+               (,loop s1 ,ts ,src (fx+ ,i 1) ,n b1 c1 ,tv d# w2))
+             (bw-put-multi ,sb ,bb ,bc tb1 tw1 tb2 tw2 vb1 vw1 vb2 vw2 s1 b1 c1
+               (,loop s1 ,ts ,src (fx+ ,i 1) ,n b1 c1 ,tv d# w2)))))))
+
+  ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for raw value bytes and fixnum timestamps.
+  (def gorilla-enc-raw-fx ((sb !strbuf) (ts i64-vec) (raw str) (i i64) (n i64) (bb i64) (bc i64)
+                           (pt i64) (pd i64) (win i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc)
+      (let ((o (fxshl i 3)))
+        (enc-u64-body gorilla-enc-raw-fx sb ts raw i n bb bc pt pd win (fx-at ts i)
+                      (bytes-u64-at raw o) (bytes-u64-at raw (fx- o 8))))))
+
+  ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for f64-vec values and fixnum timestamps.
+  (def gorilla-enc-vec-fx ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bb i64) (bc i64)
+                           (pt i64) (pd i64) (win i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc)
+      (enc-u64-body gorilla-enc-vec-fx sb ts vs i n bb bc pt pd win (fx-at ts i)
+                    (canon-f64-bits (f64-vec-ref vs i)) (canon-f64-bits (f64-vec-ref vs (fx- i 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-copy native 64-bit u64 Gorilla decoder with padded tail transition
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads m (1..64) bits starting at bit q from string s at byte base off (caller guarantees off + q/8 + 8 <= len s).
+  (defmacro u64-read-bits (s off q m)
+    `(let* ((ur--q ,q) (ur--m ,m)
+            (ur--w (u64-shr (bytes-u64-at ,s (fx+ ,off (fxshr ur--q 3))) (fxand ur--q 7))))
+       (if (fx<= ur--m 57)
+         (u64-and ur--w (u64-shr 18446744073709551615 (fx- 64 ur--m)))
+         (let* ((ur--q2 (fx+ ur--q 32))
+                (ur--hi (u64-and (u64-shr (bytes-u64-at ,s (fx+ ,off (fxshr ur--q2 3))) (fxand ur--q2 7))
+                                 (u64-shr 18446744073709551615 (fx- 96 ur--m)))))
+           (u64-or (u64-and ur--w 4294967295) (u64-shl ur--hi 32))))))
+
+  ;; Appends k zero u64 words to sb.
+  (def- zero-words ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
+
+  ;; Wraps x into signed int64 (within one wrap of 2^64).
+  (def- wrap64 ((x int)) -> int
+    (cond
+      ((fixnump x) x)
+      ((>= x 9223372036854775808) (- x 18446744073709551616))
+      ((< x -9223372036854775808) (+ x 18446744073709551616))
+      (t x)))
+
+  ;; Reversed list of v[i..n), consed onto acc for BigInt timestamp fallback.
+  (def- vec-rev ((v i64-vec) (i i64) (n i64) (acc (list int))) -> (list int)
+    (if (fx>= i n) acc (vec-rev v (fx+ i 1) n (cons (i64-vec-ref v i) acc))))
+
+  ;; Checks exact bitstream termination: no whole trailing byte and zero padding bits in the final partial byte.
+  (def- end-ok? ((s str) (off i64) (lim i64) (p i64)) -> bool
+    (let ((nbytes (fxshr lim 3)) (used (fxshr (fx+ p 7) 3)))
+      (and (fx= used nbytes) (or (fx= (fxand p 7) 0) (fx= (fxshr (byte s (fx+ off (fxshr p 3))) (fxand p 7)) 0)))))
+
+  ;; Decodes one timestamp delta-of-delta at bit p of padded string s: (values dd bits-used).
+  (def- tail-dod ((s str) (p i64)) -> (values int i64)
+    (let* ((w (u64-shr (bytes-u64-at s (fxshr p 3)) (fxand p 7)))
+           (b0 (u64->fx (u64-and w 15))))
+      (cond
+        ((fx= (fxand b0 1) 0) (values 0 1))
+        ((fx= (fxand b0 2) 0) (let ((f (u64->fx (u64-and (u64-shr w 2) 127)))) (values (if (fx> f 64) (fx- f 128) f) 9)))
+        ((fx= (fxand b0 4) 0) (let ((f (u64->fx (u64-and (u64-shr w 3) 511)))) (values (if (fx> f 256) (fx- f 512) f) 12)))
+        ((fx= (fxand b0 8) 0) (let ((f (u64->fx (u64-and (u64-shr w 4) 4095)))) (values (if (fx> f 2048) (fx- f 4096) f) 16)))
+        (t (let ((f (u64->fx (u64-and (u64-shr w 4) 4294967295))))
+             (if (fx= f 0)
+               (let ((u (u64-read-bits s 0 (fx+ p 36) 64))) (values (wrap64 u) 100))
+               (values (if (fx> f 2147483648) (fx- f 4294967296) f) 36)))))))
+
+  ;; Decodes one value at bit p1 of padded string s against prev-bits and packed window win: (values next-f64 win2 used).
+  (def- tail-val ((s str) (p1 i64) (pv f64) (win i64)) -> (values f64 i64 i64)
+    (let* ((w (u64-shr (bytes-u64-at s (fxshr p1 3)) (fxand p1 7)))
+           (tag (u64->fx (u64-and w 3))))
+      (cond
+        ((fx= (fxand tag 1) 0) (values pv win 1))
+        ((fx= tag 1)
+         (if (fx< win 0) (values 0.0 win -1)
+           (let* ((pl (fxand win 63)) (pt (fxshr win 6)) (m (fx- 64 (fx+ pl pt)))
+                  (pay (u64-read-bits s 0 (fx+ p1 2) m)))
+             (values (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt))) win (fx+ 2 m)))))
+        (t
+         (let* ((l (u64->fx (u64-and (u64-shr w 2) 31)))
+                (s6 (u64->fx (u64-and (u64-shr w 7) 63)))
+                (sig (if (fx= s6 0) 64 s6))
+                (tz (fx- 64 (fx+ l sig))))
+           (if (fx< tz 0) (values 0.0 win -1)
+             (let ((pay (u64-read-bits s 0 (fx+ p1 13) sig)))
+               (values (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay tz))) (fxor l (fxshl tz 6)) (fx+ 13 sig)))))))))
+
+  ;; Padded tail decoder writing remaining samples i..n-1 into the same affine tso/vso (BigInt timestamps switch to list).
+  ;; Status: 1 = ok, -1 = corrupt value code, -2 = truncated chunk, -3 = trailing chunk data.
+  (def- dec-tail-big ((s str) (lim i64) (n i64) (i i64) (p i64) (tv int) (d int) (win i64)
+                      (tsl (list int)) (vso !f64-vec)) -> (values i64 i64-vec f64-vec)
+    (if (fx>= i n)
+      (if (end-ok? s 0 lim p) (values 1 (i64-vec-from-list (reverse tsl)) vso)
+        (values -3 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+      (bind ((dd int) (u1 i64)) (tail-dod s p)
+        (bind ((nv f64) (win2 i64) (u2 i64)) (tail-val s (fx+ p u1) (f64-vec-ref vso (fx- i 1)) win)
+          (cond
+            ((fx< u2 0) (values -1 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+            ((fx> (fx+ (fx+ p u1) u2) lim) (values -2 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+            (t (let* ((d2 (wrap64 (+ d dd))) (t2 (wrap64 (+ tv d2))))
+                 (dec-tail-big s lim n (fx+ i 1) (fx+ (fx+ p u1) u2) t2 d2 win2 (cons t2 tsl) (f64-vec-set vso i nv)))))))))
+
+  ;; Padded tail decoder keeping affine tso/vso in place while timestamps are fixnums.
+  (def- dec-tail ((vso !f64-vec) (tso !i64-vec) (s str) (lim i64) (n i64) (i i64) (p i64)
+                  (tv int) (d int) (win i64)) -> (values i64 i64-vec f64-vec)
+    (if (fx>= i n)
+      (if (end-ok? s 0 lim p) (values 1 tso vso) (values -3 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+      (bind ((dd int) (u1 i64)) (tail-dod s p)
+        (bind ((nv f64) (win2 i64) (u2 i64)) (tail-val s (fx+ p u1) (f64-vec-ref vso (fx- i 1)) win)
+          (cond
+            ((fx< u2 0) (values -1 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+            ((fx> (fx+ (fx+ p u1) u2) lim) (values -2 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+            (t (let* ((d2 (wrap64 (+ d dd))) (t2 (wrap64 (+ tv d2))) ((v2 !f64-vec) (f64-vec-set vso i nv)))
+                 (if (fixnump t2)
+                   (dec-tail v2 (i64-vec-set tso i t2) s lim n (fx+ i 1) (fx+ (fx+ p u1) u2) t2 d2 win2)
+                   (dec-tail-big s lim n (fx+ i 1) (fx+ (fx+ p u1) u2) t2 d2 win2 (cons t2 (vec-rev tso 0 i nil)) v2)))))))))
+
+  ;; Transitions cleanly from zero-copy fast loop to small padded tail string covering chunk[24 + p/8 .. sz].
+  (def- finish-tail ((vso !f64-vec) (tso !i64-vec) (chunk str) (n i64) (i i64) (p i64) (tv i64) (d i64) (win i64))
+    -> (values i64 i64-vec f64-vec)
+    (let* ((sz (len chunk)) (boff (fxshr p 3)) (start (fx+ 24 boff)) (rem (fx- sz start)))
+      (if (fx>= i n)
+        (if (end-ok? chunk 24 (fxshl (fx- sz 24) 3) p) (values 1 tso vso)
+          (values -3 (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+        (let ((ts (strbuf-to-str (zero-words (strbuf-push-slice! (strbuf-new (fx+ rem 64)) chunk start sz) 8))))
+          (dec-tail vso tso ts (fxshl rem 3) n i (fxand p 7) tv d win)))))
+
+  ;; Single self-tail-recursive zero-copy 64-bit u64 Gorilla decode loop using direct unboxed f64->bits/bits->f64
+  ;; (zero rt_f64_box, zero per-sample allocations, loop-hoisted writable checks on vso and tso).
+  (def gorilla-dec-fast ((vso !f64-vec) (tso !i64-vec) (chunk str) (safe-lim i64) (n i64) (i i64) (p i64)
+                         (tv i64) (d i64) (win i64)) -> (values i64 i64-vec f64-vec)
+    (if (or (fx>= i n) (fx> p safe-lim))
+      (finish-tail vso tso chunk n i p tv d win)
+      (let* ((w0 (u64-shr (bytes-u64-at chunk (fx+ 24 (fxshr p 3))) (fxand p 7)))
+             (b0 (u64->fx (u64-and w0 15))))
+        (if (and (fx= b0 15) (fx= (u64->fx (u64-and (u64-shr w0 4) 4294967295)) 0))
+          (finish-tail vso tso chunk n i p tv d win)
+          (let* ((u1 (cond ((fx= (fxand b0 1) 0) 1) ((fx= (fxand b0 2) 0) 9)
+                           ((fx= (fxand b0 4) 0) 12) ((fx= (fxand b0 8) 0) 16) (t 36)))
+                 (dd (cond
+                       ((fx= u1 1) 0)
+                       ((fx= u1 9) (let ((f (u64->fx (u64-and (u64-shr w0 2) 127)))) (if (fx> f 64) (fx- f 128) f)))
+                       ((fx= u1 12) (let ((f (u64->fx (u64-and (u64-shr w0 3) 511)))) (if (fx> f 256) (fx- f 512) f)))
+                       ((fx= u1 16) (let ((f (u64->fx (u64-and (u64-shr w0 4) 4095)))) (if (fx> f 2048) (fx- f 4096) f)))
+                       (t (let ((f (u64->fx (u64-and (u64-shr w0 4) 4294967295)))) (if (fx> f 2147483648) (fx- f 4294967296) f)))))
+                 (d2 (fx+ d dd)) (t2 (fx+ tv d2)))
+            (if (or (fx> t2 288230376151711744) (fx< t2 -288230376151711744)
+                    (fx> d2 288230376151711744) (fx< d2 -288230376151711744))
+              (finish-tail vso tso chunk n i p tv d win)
+              (let* ((p1 (fx+ p u1))
+                     (wv (if (fx<= u1 16) (u64-shr w0 u1)
+                           (u64-shr (bytes-u64-at chunk (fx+ 24 (fxshr p1 3))) (fxand p1 7))))
+                     (vtag (u64->fx (u64-and wv 3)))
+                     (pv (f64-vec-ref vso (fx- i 1))))
+                (cond
+                  ((fx= (fxand vtag 1) 0)
+                   (gorilla-dec-fast (f64-vec-set vso i pv) (i64-vec-set tso i t2) chunk safe-lim n (fx+ i 1) (fx+ p1 1) t2 d2 win))
+                  ((fx= vtag 1)
+                   (if (fx< win 0) (values -1 (i64-vec-make 0 0) (f64-vec-make 0 0.0))
+                     (let* ((pl (fxand win 63)) (pt (fxshr win 6)) (m (fx- 64 (fx+ pl pt)))
+                            (pay (if (and (fx<= u1 16) (fx<= (fx+ u1 (fx+ 2 m)) 57))
+                                   (u64-and (u64-shr wv 2) (u64-shr 18446744073709551615 (fx- 64 m)))
+                                   (u64-read-bits chunk 24 (fx+ p1 2) m)))
+                            (cur (u64-xor (f64->bits pv) (u64-shl pay pt))))
+                       (gorilla-dec-fast (f64-vec-set vso i (bits->f64 cur)) (i64-vec-set tso i t2)
+                                         chunk safe-lim n (fx+ i 1) (fx+ p1 (fx+ 2 m)) t2 d2 win))))
+                  (t
+                   (let* ((wf (if (fx<= u1 16) wv (u64-shr (bytes-u64-at chunk (fx+ 24 (fxshr p1 3))) (fxand p1 7))))
+                          (l (u64->fx (u64-and (u64-shr wf 2) 31)))
+                          (s6 (u64->fx (u64-and (u64-shr wf 7) 63)))
+                          (sig (if (fx= s6 0) 64 s6))
+                          (tz (fx- 64 (fx+ l sig))))
+                     (if (fx< tz 0) (values -1 (i64-vec-make 0 0) (f64-vec-make 0 0.0))
+                       (let* ((pay (if (and (fx<= u1 16) (fx<= (fx+ u1 (fx+ 13 sig)) 57))
+                                     (u64-and (u64-shr wf 13) (u64-shr 18446744073709551615 (fx- 64 sig)))
+                                     (u64-read-bits chunk 24 (fx+ p1 13) sig)))
+                              (cur (u64-xor (f64->bits pv) (u64-shl pay tz))))
+                         (gorilla-dec-fast (f64-vec-set vso i (bits->f64 cur)) (i64-vec-set tso i t2)
+                                           chunk safe-lim n (fx+ i 1) (fx+ p1 (fx+ 13 sig)) t2 d2 (fxor l (fxshl tz 6))))))))))))))))
