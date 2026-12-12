@@ -476,7 +476,7 @@ fun xaBeA64InitQval(qv: Any?, nextSlot: Any?, maxSlot: Any?, cmod: Any?, acc: An
                         }
                     )
                 }
-                !((xaInitQvecStagedP(nextSlot, n)) != null) -> {
+                !(xaInitQvecStagedP(nextSlot, n) != null) -> {
                     return xaBeA64InitQvecHeap(elems, n, nextSlot, maxSlot, cmod, acc)
                 }
                 else -> {
@@ -672,7 +672,7 @@ fun xaBeA64ShakeFnRefsInst(ins: Any?, acc: Any?): Any? {
             return Pair((xaAirVOpArg1(nth(0L, args))).toString(), acc)
         }
         op == "h.clo.new" -> {
-            val acc1 = if (xaListLen(args) > 1L) Pair("rt_alloc_clo", acc) else acc
+            val acc1 = if (xaListLen(args) > 1L) Pair("rt_alloc_clo", Pair("rt_rem_slot", acc)) else acc
             return xaBeA64ShakeAddCloRef(xaAirVCalleeName(args), acc1)
         }
         op == "h.const" -> {
@@ -931,7 +931,7 @@ private fun xaBeA64CustomCliRoots(roots: Any?, generic: Any?, acc: Any?): Any? {
         return xaBeA64CustomCliRoots(
             roots.second,
             generic,
-            if ((xaBeA64InListP(root, generic)) != null) acc else Pair(root, acc)
+            if (xaBeA64InListP(root, generic) != null) acc else Pair(root, acc)
         )
     }
 }
@@ -990,8 +990,8 @@ private fun xaBeA64ExtraRootsOpts(cmod0c: Any?, bcloFlbls: Any?, usesJitP: Any?,
 
 // Build compact AArch64 ELF shaker roots plus exact user+init+bclo list `u-all`, returning `(roots . u-all)`.
 private fun xaBeA64ExtraRootsCompact(cmod0c: Any?, uRefs: Any?, bcloRefs0: Any?, bcloFlbls: Any?, usesJitP: Any?, cliMainP: Any?): Any? {
-    val ddP = ((xaAirRtInListP("rt_b_cli_args", uRefs)) != null ||
-        (xaAirRtInListP("rt_clo_cli_args", bcloRefs0)) != null)
+    val ddP = (xaAirRtInListP("rt_b_cli_args", uRefs) != null ||
+        xaAirRtInListP("rt_clo_cli_args", bcloRefs0) != null)
     val initQ = xaAirRtScanQuosRoots(
         xaCmodXcmquos(cmod0c),
         null,
@@ -1010,7 +1010,7 @@ private fun xaBeA64UnusedJitCliStubsLive(rtMod: Any?, refM: Any?): Any? {
     val fns = xaAirModFuncs(rtMod)
     val s0 = run {
         if ((xaAirRtFindFn(fns, "rt_sandbox_worker_main")) == null &&
-            (refM == null || (xaSbHasP("rt_sandbox_worker_main", refM)) != null)) {
+            (refM == null || xaSbHasP("rt_sandbox_worker_main", refM) != null)) {
             listOf(
                 listOf("lbl", "rt_sandbox_worker_main"),
                 listOf("movz", 0L, 1L, 0L),
@@ -1024,7 +1024,7 @@ private fun xaBeA64UnusedJitCliStubsLive(rtMod: Any?, refM: Any?): Any? {
     val s1 = run {
         if ((xaAirRtFindFn(fns, "rt_w2s_jit_cli_exec")) == null &&
             (xaAirRtFindFn(fns, "rt_aot_jit_cli_exec")) == null &&
-            (refM == null || (xaSbHasP("rt_w2s_jit_cli_exec", refM)) != null)) {
+            (refM == null || xaSbHasP("rt_w2s_jit_cli_exec", refM) != null)) {
             Pair(listOf("lbl", "rt_w2s_jit_cli_exec"), Pair(listOf("movz", 0L, 1L, 0L), Pair(listOf("movz", 8L, 94L, 0L), Pair(listOf("svc", 0L), s0))))
         } else {
             s0
@@ -1032,7 +1032,7 @@ private fun xaBeA64UnusedJitCliStubsLive(rtMod: Any?, refM: Any?): Any? {
     }
     val s2 = run {
         if ((xaAirRtFindFn(fns, "rt_w2s_jit_cli_cleanup")) == null &&
-            (refM == null || (xaSbHasP("rt_w2s_jit_cli_cleanup", refM)) != null)) {
+            (refM == null || xaSbHasP("rt_w2s_jit_cli_cleanup", refM) != null)) {
             Pair(listOf("lbl", "rt_w2s_jit_cli_cleanup"), Pair(listOf("ret"), s1))
         } else {
             s1
@@ -1082,7 +1082,7 @@ private fun xaBeA64CollectUdataLbls(udata: Any?, m: Any?): Any? {
 
 // True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
 private fun xaBeA64RtDataKeepLblP(nm: Any?, liveLbls: Any?): Any? {
-    return ((xaSbHasP(nm, liveLbls)) != null ||
+    return (xaSbHasP(nm, liveLbls) != null ||
         xaRtBssBufferP(nm) != null ||
         nm == "rt_jit_symtab" ||
         (nm.size >= 7L && sub(nm, 0L, 7L) == "rt_clo_"))
@@ -1138,7 +1138,7 @@ private fun xaBeA64ShakeRtDataLoop(xs: Any?, liveLbls: Any?, pin: Any?, keep: An
                     nm == "rt_cli_argc" -> {
                         return xaBeA64ShakeRtDataLoop(xs.second, liveLbls, "semi", true, null, Pair(it, accA))
                     }
-                    (xaBeA64RtDataKeepLblP(nm, liveLbls)) != null -> {
+                    xaBeA64RtDataKeepLblP(nm, liveLbls) != null -> {
                         return xaBeA64ShakeRtDataLoop(xs.second, liveLbls, null, true, null, Pair(it, accA))
                     }
                     else -> {
@@ -1174,10 +1174,10 @@ private fun xaBeA64StandaloneJitStubsLive(alts: Any?, fns: Any?, refM: Any?, see
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
-            (refM == null || (xaSbHasP(orig, refM)) != null) &&
-            (xaAirRtFindFn(fns, alt)) != null &&
-            !((xaAirRtFindFn(fns, orig)) != null))
+        val emitP = (!(xaSbHasP(orig, seen) != null) &&
+            (refM == null || xaSbHasP(orig, refM) != null) &&
+            xaAirRtFindFn(fns, alt) != null &&
+            !(xaAirRtFindFn(fns, orig) != null))
         val next = if (emitP != null) Pair(listOf("lbl", orig), Pair(listOf("b", alt), acc)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaBeA64StandaloneJitStubsLive(alts.second, fns, refM, seen1, next)
@@ -1215,10 +1215,10 @@ private fun xaBeA64StandaloneJitStubsLiveM(alts: Any?, namesM: Any?, refM: Any?,
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
-            (refM == null || (xaSbHasP(orig, refM)) != null) &&
-            (xaSbHasP(alt, namesM)) != null &&
-            !((xaSbHasP(orig, namesM)) != null))
+        val emitP = (!(xaSbHasP(orig, seen) != null) &&
+            (refM == null || xaSbHasP(orig, refM) != null) &&
+            xaSbHasP(alt, namesM) != null &&
+            !(xaSbHasP(orig, namesM) != null))
         val next = if (emitP != null) Pair(listOf("lbl", orig), Pair(listOf("b", alt), acc)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaBeA64StandaloneJitStubsLiveM(alts.second, namesM, refM, seen1, next)
@@ -1228,8 +1228,8 @@ private fun xaBeA64StandaloneJitStubsLiveM(alts: Any?, namesM: Any?, refM: Any?,
 // Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`, filtered by `ref-m`.
 private fun xaBeA64UnusedJitCliStubsLiveM(namesM: Any?, refM: Any?): Any? {
     val s0 = run {
-        if (!((xaSbHasP("rt_sandbox_worker_main", namesM)) != null) &&
-            (refM == null || (xaSbHasP("rt_sandbox_worker_main", refM)) != null)) {
+        if (!(xaSbHasP("rt_sandbox_worker_main", namesM) != null) &&
+            (refM == null || xaSbHasP("rt_sandbox_worker_main", refM) != null)) {
             listOf(
                 listOf("lbl", "rt_sandbox_worker_main"),
                 listOf("movz", 0L, 1L, 0L),
@@ -1241,17 +1241,17 @@ private fun xaBeA64UnusedJitCliStubsLiveM(namesM: Any?, refM: Any?): Any? {
         }
     }
     val s1 = run {
-        if (!((xaSbHasP("rt_w2s_jit_cli_exec", namesM)) != null) &&
-            !((xaSbHasP("rt_aot_jit_cli_exec", namesM)) != null) &&
-            (refM == null || (xaSbHasP("rt_w2s_jit_cli_exec", refM)) != null)) {
+        if (!(xaSbHasP("rt_w2s_jit_cli_exec", namesM) != null) &&
+            !(xaSbHasP("rt_aot_jit_cli_exec", namesM) != null) &&
+            (refM == null || xaSbHasP("rt_w2s_jit_cli_exec", refM) != null)) {
             Pair(listOf("lbl", "rt_w2s_jit_cli_exec"), Pair(listOf("movz", 0L, 1L, 0L), Pair(listOf("movz", 8L, 94L, 0L), Pair(listOf("svc", 0L), s0))))
         } else {
             s0
         }
     }
     val s2 = run {
-        if (!((xaSbHasP("rt_w2s_jit_cli_cleanup", namesM)) != null) &&
-            (refM == null || (xaSbHasP("rt_w2s_jit_cli_cleanup", refM)) != null)) {
+        if (!(xaSbHasP("rt_w2s_jit_cli_cleanup", namesM) != null) &&
+            (refM == null || xaSbHasP("rt_w2s_jit_cli_cleanup", refM) != null)) {
             Pair(listOf("lbl", "rt_w2s_jit_cli_cleanup"), Pair(listOf("ret"), s1))
         } else {
             s1
@@ -1269,7 +1269,7 @@ private fun xaBeA64BcloFilter(ks: Any?, bcloTbl: Any?, acc: Any?): Any? {
         return xaBeA64BcloFilter(
             ks.second,
             bcloTbl,
-            if ((xaSbHasP(ks.first, bcloTbl)) != null) Pair(ks.first, acc) else acc
+            if (xaSbHasP(ks.first, bcloTbl) != null) Pair(ks.first, acc) else acc
         )
     }
 }
@@ -1341,30 +1341,30 @@ fun xaBeA64FinishElfFromUserOpts(uChunks: Any?, topChunks: Any?, cmod0c: Any?, u
         }
     }
     val rtRefs = if (usesJitP != null) null else xaBeA64AddBcloFlbls(bcloRefsF, bcloTbl, rtRefs0)
-    val shaniP = (usesJitP != null || (xaSbHasP("rt_sha256_blocks_shani", rtRefs)) != null)
-    val crc32cP = (usesJitP != null || (xaSbHasP("rt_crc32c_hw", rtRefs)) != null)
+    val shaniP = (usesJitP != null || xaSbHasP("rt_sha256_blocks_shani", rtRefs) != null)
+    val crc32cP = (usesJitP != null || xaSbHasP("rt_crc32c_hw", rtRefs) != null)
     val gcP = (usesJitP != null ||
-        (xaSbHasP("rt_gc_entry", rtRefs)) != null ||
-        (if (rawP != null) xaSbHasP("rt_gc_run", rtNamesM) else (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run")) != null) != null)
+        xaSbHasP("rt_gc_entry", rtRefs) != null ||
+        if (rawP != null) xaSbHasP("rt_gc_run", rtNamesM) else (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run")) != null != null)
     val tryP = (usesJitP != null ||
-        (xaSbHasP("rt_b_xa_try", rtRefs)) != null ||
-        (xaSbHasP("rt_try_catch", rtRefs)) != null)
+        xaSbHasP("rt_b_xa_try", rtRefs) != null ||
+        xaSbHasP("rt_try_catch", rtRefs) != null)
     val catchP = (!(tryP != null) &&
-        ((xaSbHasP("rt_catch_barrier", rtRefs)) != null ||
-            (xaSbHasP("rt_unwind_return", rtRefs)) != null ||
-            (xaSbHasP("rt_bad_ret", rtRefs)) != null))
-    val cloneP = (usesJitP != null || (xaSbHasP("rt_clone_thread", rtRefs)) != null)
+        (xaSbHasP("rt_catch_barrier", rtRefs) != null ||
+            xaSbHasP("rt_unwind_return", rtRefs) != null ||
+            xaSbHasP("rt_bad_ret", rtRefs) != null))
+    val cloneP = (usesJitP != null || xaSbHasP("rt_clone_thread", rtRefs) != null)
     val sbljP = (usesJitP != null ||
         tryP != null ||
-        (xaSbHasP("rt_sb_longjmp", rtRefs)) != null ||
-        (xaSbHasP("rt_jit_invoke_tramp", rtRefs)) != null)
+        xaSbHasP("rt_sb_longjmp", rtRefs) != null ||
+        xaSbHasP("rt_jit_invoke_tramp", rtRefs) != null)
     val tguardP = (usesJitP != null ||
-        (xaSbHasP("rt_tail_guard", rtRefs)) != null ||
-        (xaSbHasP("rt_tail_guard_chk", rtRefs)) != null)
-    val cvecP = (usesJitP != null || (xaSbHasP("rt_call_clo_vec", rtRefs)) != null)
+        xaSbHasP("rt_tail_guard", rtRefs) != null ||
+        xaSbHasP("rt_tail_guard_chk", rtRefs) != null)
+    val cvecP = (usesJitP != null || xaSbHasP("rt_call_clo_vec", rtRefs) != null)
     val ddP = (usesJitP != null ||
-        (if (rawP != null) xaSbHasP("rt_b_cli_args", rtNamesM) else (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_b_cli_args")) != null) != null ||
-        (xaAirRtInListP("rt_clo_cli_args", bcloRefsF)) != null)
+        if (rawP != null) xaSbHasP("rt_b_cli_args", rtNamesM) else (xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_b_cli_args")) != null != null ||
+        xaAirRtInListP("rt_clo_cli_args", bcloRefsF) != null)
     val trampOnly = xaBeA64TrampolineIrShakenExt(
         cliMainP, ddP, gcP, tryP, catchP, cloneP, sbljP, usesJitP, tguardP, cvecP,
         shaniP, crc32cP
@@ -1403,7 +1403,7 @@ fun xaBeA64FinishElfFromUserOpts(uChunks: Any?, topChunks: Any?, cmod0c: Any?, u
     val codeChunks = Pair(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, Pair(initChunk, topChunks))))
     val liveLbls = if (usesJitP != null) null else xaBeA64CollectChunksRelLbls(listOf(pfxChunk, initChunk), rtRefs)
     val rtData = xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls)
-    val jitNoteP = (usesJitP != null && (xaStrInListP("xa-jit-compile", xaExportNamesFor(modf))) != null)
+    val jitNoteP = (usesJitP != null && xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) != null)
     return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)
 }
 
@@ -1464,8 +1464,8 @@ private fun xaBeA64ElfRtPlanExt(usesJitP: Any?, refs: Any?, uAll: Any?, roots: A
         val linkMode = Pair("compact", alts)
         val raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, null)
         val names = xaAirRtRformNamesMap(nth(1L, raw), emptyMap())
-        if ((xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) != null &&
-            !((xaSbHasP("rt_sandbox_worker_main", names)) != null)) {
+        if (xaSbHasP("rt_b_xa_jit_sandbox_isolated", names) != null &&
+            !(xaSbHasP("rt_sandbox_worker_main", names) != null)) {
             return xaAirRtShakenRawFromRefsOpts(
                 "aarch64",
                 refs,
@@ -2937,10 +2937,10 @@ fun xaBeA64LeafSigOk2(params: Any?, retTy: Any?, ng: Any?, nf: Any?): Any? {
         val fty = xaBeX64ParamFty(params.first)
         when {
             fty == "f64" -> {
-                return (nf < 8L && (xaBeA64LeafSigOk2(params.second, retTy, ng, nf + 1L)) != null)
+                return (nf < 8L && xaBeA64LeafSigOk2(params.second, retTy, ng, nf + 1L) != null)
             }
             (xaBeX64LeafIntFtyP(fty) != null || fty == "bool") -> {
-                return (ng < 8L && (xaBeA64LeafSigOk2(params.second, retTy, ng + 1L, nf)) != null)
+                return (ng < 8L && xaBeA64LeafSigOk2(params.second, retTy, ng + 1L, nf) != null)
             }
             else -> {
                 return null
@@ -2957,8 +2957,7 @@ fun xaBeA64LeafSigOkP(params: Any?, retTy: Any?, n: Any?): Any? {
 // Share the architecture-independent AIR-L proof with x64: strict val/SSA
 // shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
 fun xaBeA64LeafAirOkP(fn: Any?, params: Any?, retTy: Any?): Any? {
-    return ((xaBeA64LeafSigOkP(params, retTy, 0L)) != null &&
-        (xaBeX64LeafAirOkP(fn, params, retTy)) != null)
+    return (xaBeA64LeafSigOkP(params, retTy, 0L) != null && xaBeX64LeafAirOkP(fn, params, retTy) != null)
 }
 
 // Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
@@ -3004,7 +3003,7 @@ fun xaBeA64LeafStripHead(xs: Any?, fixr: Any?, acc: Any?): Any? {
     when {
         (op == "tst-bm" &&
             ins == listOf("tst-bm", r, 0L, 2L) &&
-            (xaBeA64InListP(r, fixr)) != null &&
+            xaBeA64InListP(r, fixr) != null &&
             next.first == "bcond" &&
             nth(1L, next) == "ne") -> {
             return xaBeA64LeafStripHead(xs.second.second, fixr, acc)
@@ -3013,7 +3012,7 @@ fun xaBeA64LeafStripHead(xs: Any?, fixr: Any?, acc: Any?): Any? {
             val new = xaBeX64LeafDropReg(r, fixr, null)
             return xaBeA64LeafStripHead(
                 xs.second,
-                if ((xaBeA64InListP(nth(2L, ins), fixr)) != null) Pair(r, new) else new,
+                if (xaBeA64InListP(nth(2L, ins), fixr) != null) Pair(r, new) else new,
                 Pair(ins, acc)
             )
         }
@@ -3052,7 +3051,7 @@ fun xaBeA64LeafCcMask(cc: Any?): Any? {
         (cc == "eq" || cc == "ne") -> {
             return 4194304L
         }
-        (xaBeA64InListP(cc, listOf("cs", "hs", "cc", "lo"))) != null -> {
+        xaBeA64InListP(cc, listOf("cs", "hs", "cc", "lo")) != null -> {
             return 2097152L
         }
         (cc == "mi" || cc == "pl") -> {
@@ -3086,8 +3085,8 @@ fun xaBeA64LeafReadP(r: Any?, defs: Any?, zrP: Any?): Any? {
 // Check the read operands of a whitelist entry, each identified by MIR position.
 fun xaBeA64LeafReadsP(ins: Any?, positions: Any?, defs: Any?, zrP: Any?): Any? {
     return (positions == null ||
-        ((xaBeA64LeafReadP(nth(positions.first, ins), defs, zrP)) != null &&
-            (xaBeA64LeafReadsP(ins, positions.second, defs, zrP)) != null))
+        (xaBeA64LeafReadP(nth(positions.first, ins), defs, zrP) != null &&
+            xaBeA64LeafReadsP(ins, positions.second, defs, zrP) != null))
 }
 
 // Check one opcode's exact shape and operand positions, and generate its
@@ -3099,7 +3098,7 @@ fun xaBeA64LeafTransfer(ins: Any?, defs: Any?, arity: Any?, reads: Any?, zrP: An
         (!(writeP != null) || (numberp(dst) && dst >= 0L && dst <= 17L)) &&
         cc >= 0L &&
         (cc and defs) == cc &&
-        (xaBeA64LeafReadsP(ins, reads, defs, zrP)) != null) {
+        xaBeA64LeafReadsP(ins, reads, defs, zrP) != null) {
         return defs or (flagsDef + (if (writeP != null) 1L shl dst else 0L))
     } else {
         return "fail"
@@ -3122,7 +3121,7 @@ fun xaBeA64LeafFreadsP(ins: Any?, positions: Any?, defs: Any?): Any? {
         positions == null -> {
             return true
         }
-        (xaBeA64LeafFreadP(nth(positions.first, ins), defs)) != null -> {
+        xaBeA64LeafFreadP(nth(positions.first, ins), defs) != null -> {
             return xaBeA64LeafFreadsP(ins, positions.second, defs)
         }
         else -> {
@@ -3165,8 +3164,8 @@ fun xaBeA64LeafFtransfer(ins: Any?, defs: Any?, arity: Any?, greads: Any?, fread
         wOk != null &&
         cc >= 0L &&
         (cc and defs) == cc &&
-        (xaBeA64LeafReadsP(ins, greads, defs, zrP)) != null &&
-        (xaBeA64LeafFreadsP(ins, freads, defs)) != null) {
+        xaBeA64LeafReadsP(ins, greads, defs, zrP) != null &&
+        xaBeA64LeafFreadsP(ins, freads, defs) != null) {
         return defs or (flagsDef + wBit)
     } else {
         return "fail"
@@ -3230,7 +3229,7 @@ fun xaBeA64LeafMins(ins: Any?, defs: Any?): Any? {
             return xaBeA64LeafTransfer(
                 ins,
                 defs,
-                if ((xaBeA64InListP(ins.first, listOf("tst-bm", "tst-bm0"))) != null) 4L else 3L,
+                if (xaBeA64InListP(ins.first, listOf("tst-bm", "tst-bm0")) != null) 4L else 3L,
                 listOf(1L),
                 null,
                 null,
@@ -3336,7 +3335,7 @@ fun xaBeA64LeafMirOkP(code: Any?, labels: Any?, wl: Any?, seen: Any?, retTy: Any
                         return "fail"
                     }
                     op == "ret" -> {
-                        if ((run {
+                        if (run {
                             when {
                                 retTy == "void" -> {
                                     true
@@ -3348,7 +3347,7 @@ fun xaBeA64LeafMirOkP(code: Any?, labels: Any?, wl: Any?, seen: Any?, retTy: Any
                                     xaBeA64LeafReadP(0L, defs, null)
                                 }
                             }
-                        }) != null) {
+                        } != null) {
                             return xaBeA64LeafMirOkP(code, labels, wl.second, seen1, retTy)
                         } else {
                             return "fail"
@@ -3402,7 +3401,7 @@ fun xaBeA64LeafEmit(code: Any?, i: Any?, labels: Any?, seen: Any?, pfx: Any?, re
                 op == "b" -> {
                     Pair(listOf("b", l), acc)
                 }
-                (xaBeA64InListP(op, listOf("bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far"))) != null -> {
+                xaBeA64InListP(op, listOf("bcond", "bcond-far", "cbz", "cbnz", "cbz-far", "cbnz-far")) != null -> {
                     Pair(listOf(
                         run {
                             when (op) {
@@ -3426,7 +3425,7 @@ fun xaBeA64LeafEmit(code: Any?, i: Any?, labels: Any?, seen: Any?, pfx: Any?, re
                 }
                 pos != null -> {
                     Pair(listOf(
-                        if ((xaBeA64InListP(op, listOf("tbz", "tbz-far"))) != null) "tbz" else "tbnz",
+                        if (xaBeA64InListP(op, listOf("tbz", "tbz-far")) != null) "tbz" else "tbnz",
                         nth(1L, ins),
                         nth(2L, ins),
                         l
@@ -3483,7 +3482,7 @@ fun xaBeA64LeafStripDbg(xs: Any?, acc: Any?): Any? {
         (pairp(xs.first) &&
             xs.first.first == "lbl" &&
             stringp(nth(1L, xs.first)) &&
-            (xaDwPrefixP(nth(1L, xs.first), "xdbg_")) != null) -> {
+            xaDwPrefixP(nth(1L, xs.first), "xdbg_") != null) -> {
             return xaBeA64LeafStripDbg(xs.second, acc)
         }
         else -> {
@@ -3633,7 +3632,7 @@ fun xaBeA64LeafCloneTry(d: Any?, flbl: Any?, idx: Any?): Any? {
     val rt = xaFfiExpRet(d).toString()
     val hasF64 = (rt == "f64" || xaBeLeafHasF64P(ps) != null)
     val okHdr = (pairp(hit) &&
-        (xaBeA64LeafSigOkP(ps, rt, 0L)) != null &&
+        xaBeA64LeafSigOkP(ps, rt, 0L) != null &&
         stringDowncase(xaAirFnName(hit.first).toString()) == stringDowncase(xaFfiExpAlienFn(d).toString()))
     when {
         !(okHdr != null) -> {
@@ -3647,7 +3646,7 @@ fun xaBeA64LeafCloneTry(d: Any?, flbl: Any?, idx: Any?): Any? {
                 return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
             }
         }
-        (xaBeX64LeafAirOkP(hit.first, ps, rt)) != null -> {
+        xaBeX64LeafAirOkP(hit.first, ps, rt) != null -> {
             return xaBeA64LeafClone(hit.second, flbl, cSym, xaBeA64LeafFixRegs(ps, 0L, null), xaListLen(ps), rt)
         }
         else -> {

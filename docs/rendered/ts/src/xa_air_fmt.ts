@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3432,5 +3432,130 @@ export function xaAirWproofIpaStP(): unknown {
       )
       : null
   );
+}
+
+/** True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`. */
+export function xaAirVFcmpPredOkP(pred: unknown): boolean {
+  const p = stringDowncase(al_str(pred));
+  return (
+    al_equal(p, "eq") ||
+    (
+      al_equal(p, "ne") ||
+      (
+        al_equal(p, "lt") ||
+        (
+          al_equal(p, "le") ||
+          (
+            al_equal(p, "gt") ||
+            (
+              al_equal(p, "ge") ||
+              (
+                al_equal(p, "oeq") ||
+                (
+                  al_equal(p, "one") ||
+                  (
+                    al_equal(p, "olt") ||
+                    (
+                      al_equal(p, "ole") ||
+                      (
+                        al_equal(p, "ogt") ||
+                        (
+                          al_equal(p, "oge") ||
+                          (
+                            al_equal(p, "ueq") ||
+                            (
+                              al_equal(p, "une") ||
+                              (
+                                al_equal(p, "ult") ||
+                                (
+                                  al_equal(p, "ule") ||
+                                  (
+                                    al_equal(p, "ugt") ||
+                                    (
+                                      al_equal(p, "uge") ||
+                                      (
+                                        al_equal(p, "ord") ||
+                                        (
+                                          al_equal(p, "uno") ||
+                                          (
+                                            al_equal(p, "==") ||
+                                            (
+                                              al_equal(p, "!=") ||
+                                              (al_equal(p, "<") || (al_equal(p, "<=") || (al_equal(p, ">") || al_equal(p, ">="))))
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64. */
+export function xaAirVCheckIdxTail(rem: unknown, hasValP: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, opstr: unknown, errs: unknown): unknown {
+  const nrem = xaListLen(rem);
+  const hasSc = al_bool((nrem >= (al_truthy(hasValP) ? 4n : 3n)));
+  const hasOff = al_bool((nrem >= (al_truthy(hasValP) ? 5n : 4n)));
+  const sty = (al_truthy(hasSc) ? xaAirVOpType(nth(2n, rem), valtbl) : null);
+  const oty = (al_truthy(hasOff) ? xaAirVOpType(nth(3n, rem), valtbl) : null);
+  const e1 = (
+    ((!al_truthy(hasSc)) || ((!(sty === null)) && al_truthy(xaAirVTypeIsP(sty, "i64"))))
+      ? errs
+      : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " scale must be i64"))
+  );
+  if (((!al_truthy(hasOff)) || ((!(oty === null)) && al_truthy(xaAirVTypeIsP(oty, "i64"))))) {
+    return e1;
+  } else {
+    return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " offset must be i64"));
+  }
+}
+
+/** Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules. */
+export function xaAirVCheckMutBase(baseOp: unknown, privP: unknown, fnName: unknown, blkName: unknown, src: unknown, opstr: unknown, errs: unknown): unknown {
+  if (((privP === null) && al_eq(xaAirVOpTag(baseOp), sym("imm-data")))) {
+    return xaAirVPushErr(errs, fnName, blkName, src, (opstr + " illegal on immutable static data base"));
+  } else {
+    return errs;
+  }
+}
+
+/** Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands). */
+export function xaAirVCheckFcmp(args: unknown, ndsts: unknown, d0ty: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  const hasP = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")));
+  const rem = (al_truthy(hasP) ? tail(args) : args);
+  const a0ty = (pairp(rem) ? xaAirVOpType(nth(0n, rem), valtbl) : null);
+  const a1ty = ((pairp(rem) && pairp(tail(rem))) ? xaAirVOpType(nth(1n, rem), valtbl) : null);
+  const e0 = (
+    ((!al_truthy(hasP)) || al_truthy(xaAirVFcmpPredOkP(xaAirVOpArg1(head(args)))))
+      ? errs
+      : xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp unknown predicate")
+  );
+  const e1 = (
+    ((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "b1")))
+      ? e0
+      : xaAirVPushErr(e0, fnName, blkName, src, "l.fcmp must produce 1 b1 dst")
+  );
+  if ((al_truthy(xaAirVFloatTypeP(a0ty)) &&
+    al_truthy(xaAirVFloatTypeP(a1ty)) &&
+    al_truthy(xaAirTypeEqP(a0ty, a1ty)))) {
+    return e1;
+  } else {
+    return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands");
+  }
 }
 

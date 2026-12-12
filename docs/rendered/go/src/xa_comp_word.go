@@ -5734,10 +5734,16 @@ func xaWordU64EmitUdiv(lop any, oa any, ob any, dst any, st any) any {
 		return xaWordU64BoxTo(alHead(rr), dst, nil, nil, alTail(rr))
 	} else {
 		src := xaAirH2lStSrc(st)
-		brt := xaAirH2lEnsureTypeTrapBlk("div0", src, st)
-		st1 := xaAirH2lWordGuard("l.ne", []any{ob, []any{alSym("imm-i"), 0}}, alHead(brt), src, alTail(brt))
-		st2 := xaAirH2lFinishLocalTrapBlk("div0", alHead(brt), src, st1)
-		rr := xaAirH2lEmitFresh("i64", lop, []any{oa, ob}, st2)
+		nz := xaAirH2lEmitFresh("b1", "l.ne", []any{ob, []any{alSym("imm-i"), 0}}, st)
+		bro := xaAirH2lFreshBlk(alTail(nz))
+		brt := xaAirH2lEnsureTypeTrapBlk("div0", src, alTail(bro))
+		st1 := func() any {
+			__th_1 := alTail(brt)
+			__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(nz), alHead(bro), nil, alHead(brt), nil, src), __th_1)
+			__th_3 := xaAirH2lFinishLocalTrapBlk("div0", alHead(brt), src, __th_2)
+			return xaAirH2lOpenBlk(alHead(bro), nil, nil, __th_3)
+		}()
+		rr := xaAirH2lEmitFresh("i64", lop, []any{oa, ob}, st1)
 		return xaWordU64BoxTo(alHead(rr), dst, nil, nil, alTail(rr))
 	}
 }

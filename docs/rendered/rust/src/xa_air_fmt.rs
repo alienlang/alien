@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1491,7 +1491,7 @@ pub fn xa_air_parse_switch_term(raw_args: Val) -> Val {
 
 /// Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
 pub fn xa_air_finish_term(op: Val, args: Val, ci: Val) -> Val {
-    if (!((nth(0, ci)).is_none())) {
+    if (!(nth(0, ci)).is_none()) {
         xa_air_err("air-parse: terminators cannot have (facts ...) clause")
     } else {
         xa_air_ok(xa_air_mk_term(op, args, nth(1, ci), nth(2, ci)))
@@ -3470,6 +3470,131 @@ pub fn xa_air_wproof_ipa_st_p() -> Val {
         }
     } else {
         None
+    }
+}
+
+/// True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+pub fn xa_air_v_fcmp_pred_ok_p(pred: Val) -> bool {
+    let p = string_downcase(pred.to_string());
+    (
+        (p == "eq") ||
+        (
+            (p == "ne") ||
+            (
+                (p == "lt") ||
+                (
+                    (p == "le") ||
+                    (
+                        (p == "gt") ||
+                        (
+                            (p == "ge") ||
+                            (
+                                (p == "oeq") ||
+                                (
+                                    (p == "one") ||
+                                    (
+                                        (p == "olt") ||
+                                        (
+                                            (p == "ole") ||
+                                            (
+                                                (p == "ogt") ||
+                                                (
+                                                    (p == "oge") ||
+                                                    (
+                                                        (p == "ueq") ||
+                                                        (
+                                                            (p == "une") ||
+                                                            (
+                                                                (p == "ult") ||
+                                                                (
+                                                                    (p == "ule") ||
+                                                                    (
+                                                                        (p == "ugt") ||
+                                                                        (
+                                                                            (p == "uge") ||
+                                                                            (
+                                                                                (p == "ord") ||
+                                                                                (
+                                                                                    (p == "uno") ||
+                                                                                    ((p == "==") || ((p == "!=") || ((p == "<") || ((p == "<=") || ((p == ">") || (p == ">="))))))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
+pub fn xa_air_v_check_idx_tail(rem: Val, has_val_p: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, opstr: Val, errs: Val) -> Val {
+    let nrem = xa_list_len(rem);
+    let has_sc = (nrem >= (if al_truthy(&(has_val_p)) { 4 } else { 3 }));
+    let has_off = (nrem >= (if al_truthy(&(has_val_p)) { 5 } else { 4 }));
+    let sty = (if al_truthy(&(has_sc)) { xa_air_v_op_type(nth(2, rem), valtbl) } else { None });
+    let oty = (if al_truthy(&(has_off)) { xa_air_v_op_type(nth(3, rem), valtbl) } else { None });
+    let e1 = if ((!al_truthy(&(has_sc))) || ((!sty.is_none()) && al_truthy(&(xa_air_v_type_is_p(sty, "i64"))))) {
+        errs
+    } else {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " scale must be i64"))
+    };
+    if ((!al_truthy(&(has_off))) || ((!oty.is_none()) && al_truthy(&(xa_air_v_type_is_p(oty, "i64"))))) {
+        e1
+    } else {
+        xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " offset must be i64"))
+    }
+}
+
+/// Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules.
+pub fn xa_air_v_check_mut_base(base_op: Val, priv_p: Val, fn_name: Val, blk_name: Val, src: Val, opstr: Val, errs: Val) -> Val {
+    if (priv_p.is_none() && al_eq(xa_air_v_op_tag(base_op), sym("imm-data"))) {
+        xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            src,
+            concat(opstr, " illegal on immutable static data base")
+        )
+    } else {
+        errs
+    }
+}
+
+/// Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands).
+pub fn xa_air_v_check_fcmp(args: Val, ndsts: Val, d0ty: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    let has_p = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")));
+    let rem = (if al_truthy(&(has_p)) { tail(args) } else { args });
+    let a0ty = (if pairp(rem) { xa_air_v_op_type(nth(0, rem), valtbl) } else { None });
+    let a1ty = (if (pairp(rem) && pairp(tail(rem))) { xa_air_v_op_type(nth(1, rem), valtbl) } else { None });
+    let e0 = if ((!al_truthy(&(has_p))) || al_truthy(&(xa_air_v_fcmp_pred_ok_p(xa_air_v_op_arg1(head(args)))))) {
+        errs
+    } else {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp unknown predicate")
+    };
+    let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "b1")))) {
+        e0
+    } else {
+        xa_air_v_push_err(e0, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst")
+    };
+    if (al_truthy(&(xa_air_v_float_type_p(a0ty))) &&
+        al_truthy(&(xa_air_v_float_type_p(a1ty))) &&
+        al_truthy(&(xa_air_type_eq_p(a0ty, a1ty)))) {
+        e1
+    } else {
+        xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands")
     }
 }
 

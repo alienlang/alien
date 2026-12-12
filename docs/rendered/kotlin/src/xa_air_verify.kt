@@ -31,7 +31,7 @@ fun xaAirVCheckFnParams(params: Any?, seen: Any?, fnName: Any?, errs: Any?): Any
         val nm = xaAirVParamName(p)
         val ty = xaAirVParamType(p)
         val facts = xaAirVParamFacts(p)
-        val e0 = if (!((xaSbHasP(nm, seen)) != null)) errs else xaAirVPushErr(errs, fnName, null, null, "Duplicate function param " + nm.toString())
+        val e0 = if (!(xaSbHasP(nm, seen) != null)) errs else xaAirVPushErr(errs, fnName, null, null, "Duplicate function param " + nm.toString())
         val e1 = run {
             if (xaAirTypeValidP(ty) != null) {
                 e0
@@ -47,7 +47,7 @@ fun xaAirVCheckFnParams(params: Any?, seen: Any?, fnName: Any?, errs: Any?): Any
         }
         val e2 = xaAirVCheckFactsList(facts, fnName, null, null, "function param " + nm.toString(), e1)
         val e3 = run {
-            if ((xaAirVHasFactP(facts, "young")) != null) {
+            if (xaAirVHasFactP(facts, "young") != null) {
                 xaAirVPushErr(
                     e2,
                     fnName,
@@ -60,7 +60,7 @@ fun xaAirVCheckFnParams(params: Any?, seen: Any?, fnName: Any?, errs: Any?): Any
             }
         }
         val e4 = run {
-            if ((xaAirVHasFactP(facts, "unique")) != null) {
+            if (xaAirVHasFactP(facts, "unique") != null) {
                 xaAirVPushErr(
                     e3,
                     fnName,
@@ -105,7 +105,7 @@ fun xaAirVFactSetEqLoop(fs: Any?, other: Any?): Any? {
         fs == null -> {
             return true
         }
-        (xaAirVInListP(fs.first, other)) != null -> {
+        xaAirVInListP(fs.first, other) != null -> {
             return xaAirVFactSetEqLoop(fs.second, other)
         }
         else -> {
@@ -116,7 +116,7 @@ fun xaAirVFactSetEqLoop(fs: Any?, other: Any?): Any? {
 
 // Tests order-independent set equality between two refinement fact lists.
 fun xaAirVFactsEqP(f1: Any?, f2: Any?): Any? {
-    return ((xaAirVFactSetEqLoop(f1, f2)) != null && (xaAirVFactSetEqLoop(f2, f1)) != null)
+    return (xaAirVFactSetEqLoop(f1, f2) != null && xaAirVFactSetEqLoop(f2, f1) != null)
 }
 
 // Verifies that the entry block's parameters match the function signature in count, names, types, and facts.
@@ -162,9 +162,7 @@ fun xaAirVCheckEntryParamsLoop(fparams: Any?, eparams: Any?, idx: Any?, fnName: 
                 }
             }
             val e2 = run {
-                if (xaAirTypeValidP(fty) != null &&
-                    xaAirTypeValidP(ety) != null &&
-                    (xaAirTypeEqP(fty, ety)) != null) {
+                if (xaAirTypeValidP(fty) != null && xaAirTypeValidP(ety) != null && xaAirTypeEqP(fty, ety) != null) {
                     e1
                 } else {
                     xaAirVPushErr(
@@ -182,7 +180,7 @@ fun xaAirVCheckEntryParamsLoop(fparams: Any?, eparams: Any?, idx: Any?, fnName: 
                 }
             }
             val e3 = run {
-                if ((xaAirVFactsEqP(ffacts, efacts)) != null) {
+                if (xaAirVFactsEqP(ffacts, efacts) != null) {
                     e2
                 } else {
                     xaAirVPushErr(
@@ -232,7 +230,7 @@ fun xaAirVCheckValtblEntries(vnames: Any?, valtbl: Any?, seenDefs: Any?, fnName:
             }
             val e2 = xaAirVCheckFactsList(facts, fnName, null, null, "value " + vn.toString(), e1)
             val e3 = run {
-                if (!((xaSbHasP(vn, seenDefs)) != null)) {
+                if (!(xaSbHasP(vn, seenDefs) != null)) {
                     xaAirVPushErr(
                         e2,
                         fnName,
@@ -278,7 +276,7 @@ fun xaAirVCheckEdgeArgs(argOps: Any?, bparams: Any?, idx: Any?, bname: Any?, blo
                 if (aty == null ||
                     pty == null ||
                     !(xaAirTypeValidP(pty) != null) ||
-                    (xaAirTypeEqP(aty, pty)) != null) {
+                    xaAirTypeEqP(aty, pty) != null) {
                     if (aty == null && !(xaAirVOpTag(aop) == "var")) {
                         xaAirVPushErr(
                             errs,
@@ -391,7 +389,7 @@ fun xaAirVCheckOpList(ops: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, dataM
         when {
             tag == "var" -> {
                 val vn = xaAirVOpArg1(op)
-                if (!((xaSbHasP(vn, valtbl)) != null)) {
+                if (!(xaSbHasP(vn, valtbl) != null)) {
                     return xaAirVCheckOpList(
                         ops.second,
                         blocks,
@@ -457,7 +455,7 @@ fun xaAirVCheckOpList(ops: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, dataM
             }
             tag == "imm-data" -> {
                 val lbl = xaAirVOpArg1(op).toString()
-                if (!((xaSbHasP(lbl, dataMap)) != null)) {
+                if (!(xaSbHasP(lbl, dataMap) != null)) {
                     return xaAirVCheckOpList(
                         ops.second,
                         blocks,
@@ -586,20 +584,20 @@ fun xaAirVFbipRtP(cname: Any?): Any? {
 fun xaAirVReuseAttrP(attrs: Any?): Any? {
     val rattr = xaAirVGetAttr(attrs, "reuse")
     return ((rattr != null && rattr.second != null) ||
-        (xaAirVInListP("reuse", attrs)) != null ||
-        (xaAirVInListP("reuse", attrs)) != null)
+        xaAirVInListP("reuse", attrs) != null ||
+        xaAirVInListP("reuse", attrs) != null)
 }
 
 // Checks whether an instruction (AIR op or fresh/FBIP call.rt) may legally produce a unique result.
 fun xaAirVUniqueAllocInstP(opstr: Any?, args: Any?, attrs: Any?): Any? {
     return (xaAirVUniqueAllocOpP(opstr) != null ||
         (opstr == "call.rt" &&
-            (run {
+            run {
                 val cn = xaAirVCalleeName(args)
                 (stringp(cn) &&
                     (xaAirVUniqueAllocRtP(cn) != null ||
                         (xaAirVFbipRtP(cn) != null && xaAirVReuseAttrP(attrs) != null)))
-            }) != null))
+            } != null))
 }
 
 // Verifies that the defining site of a unique-annotated SSA value is a legal fresh or consuming allocation.
@@ -642,7 +640,7 @@ fun xaAirVCheckUniqueConstValtblBlks(vnames: Any?, valtbl: Any?, blocks: Any?, f
         } else {
             val facts = nth(2L, e)
             val defOp = (nth(5L, e)).toString()
-            if ((xaAirVHasFactP(facts, "unique")) != null) {
+            if (xaAirVHasFactP(facts, "unique") != null) {
                 when {
                     (defOp == "h.const" || defOp == "imm-data" || defOp == "h.refine") -> {
                         return xaAirVCheckUniqueConstValtblBlks(
@@ -672,7 +670,7 @@ fun xaAirVCheckUniqueConstValtblBlks(vnames: Any?, valtbl: Any?, blocks: Any?, f
                             return xaAirVCheckUniqueConstValtblBlks(vnames.second, valtbl, blocks, fnName, errs)
                         }
                     }
-                    !((xaAirVUniqueDefOkP(e, blocks)) != null) -> {
+                    !(xaAirVUniqueDefOkP(e, blocks) != null) -> {
                         return xaAirVCheckUniqueConstValtblBlks(
                             vnames.second,
                             valtbl,
@@ -804,8 +802,8 @@ fun xaAirVCheckConstOffset(opstr: Any?, args: Any?, valtbl: Any?, blocks: Any?, 
                 val varP = nth(4L, win)
                 val tb = if (mty == null) 8L else xaAirTypeBytes(mty)
                 val w = if (tb > 0L) tb else 8L
-                val lo = if ((xaAirVTypeIsP(bty, "ptr")) != null) minOff + tag else minOff
-                val hiEnd = if ((xaAirVTypeIsP(bty, "ptr")) != null) (maxOff + tag) + 8L else maxOff + 8L
+                val lo = if (xaAirVTypeIsP(bty, "ptr") != null) minOff + tag else minOff
+                val hiEnd = if (xaAirVTypeIsP(bty, "ptr") != null) (maxOff + tag) + 8L else maxOff + 8L
                 if (off < lo || (varP == null && (off + w) > hiEnd)) {
                     return xaAirVPushErr(
                         errs,
@@ -855,7 +853,7 @@ fun xaAirVTcSlotName(slotOp: Any?): Any? {
 // Validates an indexed TC slot access (i64 index, array-sized slot, bounds check, privileged dynamic index).
 fun xaAirVCheckTcIdx(idxOp: Any?, opstr: Any?, sname: Any?, qwords: Any?, privP: Any?, valtbl: Any?, fnName: Any?, blkName: Any?, src: Any?, errs: Any?): Any? {
     val ity = xaAirVOpType(idxOp, valtbl)
-    val e0 = if ((xaAirVTypeIsP(ity, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " index must have type i64")
+    val e0 = if (xaAirVTypeIsP(ity, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " index must have type i64")
     when {
         qwords == 1L -> {
             return xaAirVPushErr(
@@ -937,7 +935,7 @@ fun xaAirVAnyPtrDstP(dsts: Any?): Any? {
         dsts == null -> {
             return null
         }
-        (xaAirVTypeIsP(xaAirVDstType(dsts.first), "ptr")) != null -> {
+        xaAirVTypeIsP(xaAirVDstType(dsts.first), "ptr") != null -> {
             return true
         }
         else -> {
@@ -955,8 +953,8 @@ fun xaAirVCheckPtrMem(opstr: Any?, args: Any?, dsts: Any?, valtbl: Any?, privP: 
         val mty = if (pairp(args) && xaAirVOpTag(args.first) == "imm-type") xaAirVOpArg1(args.first) else null
         val ldPtr = (xaAirVPtrMemLoadOpP(opstr) != null && xaAirVAnyPtrDstP(dsts) != null)
         val stPtr = (xaAirVPtrMemStoreOpP(opstr) != null &&
-            (xaAirVTypeIsP(xaAirVOpType(xaAirVLastArg(args), valtbl), "ptr")) != null)
-        if ((xaAirVTypeIsP(mty, "ptr")) != null || ldPtr != null || stPtr != null) {
+            xaAirVTypeIsP(xaAirVOpType(xaAirVLastArg(args), valtbl), "ptr") != null)
+        if (xaAirVTypeIsP(mty, "ptr") != null || ldPtr != null || stPtr != null) {
             return xaAirVPushErr(
                 errs,
                 fnName,
@@ -998,7 +996,7 @@ fun xaAirVCheckTcOp(opstr: Any?, args: Any?, dsts: Any?, valtbl: Any?, privP: An
                 opstr == "l.tc.load" &&
                 nrem == 1L &&
                 pairp(dsts) &&
-                (xaAirVTypeIsP(xaAirVDstType(dsts.first), "i64")) != null)
+                xaAirVTypeIsP(xaAirVDstType(dsts.first), "i64") != null)
             val ep = run {
                 if (privP == null && xaAirTcSlotPublicP(sname) == null && readSandboxP == null) {
                     xaAirVPushErr(
@@ -1017,7 +1015,7 @@ fun xaAirVCheckTcOp(opstr: Any?, args: Any?, dsts: Any?, valtbl: Any?, privP: An
                 val e2 = run {
                     if (pairp(dsts)) {
                         val dty = xaAirVDstType(dsts.first)
-                        val ea = if (!((xaAirVTypeIsP(dty, "ptr")) != null) && (mty == null || (xaAirTypeEqP(dty, mty)) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.tc.load dst type mismatches imm-type")
+                        val ea = if (!(xaAirVTypeIsP(dty, "ptr") != null) && (mty == null || xaAirTypeEqP(dty, mty) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.tc.load dst type mismatches imm-type")
                         if (scannedP != null && (xaAirVTypeIsP(dty, "val")) == null) {
                             xaAirVPushErr(ea, fnName, blkName, src, "GC-scanned TC slot " + sname + " requires val dst")
                         } else {
@@ -1046,8 +1044,8 @@ fun xaAirVCheckTcOp(opstr: Any?, args: Any?, dsts: Any?, valtbl: Any?, privP: An
                         val vty = xaAirVOpType(valOp, valtbl)
                         val e1 = run {
                             if (vty != null &&
-                                !((xaAirVTypeIsP(vty, "ptr")) != null) &&
-                                (mty == null || (xaAirTypeEqP(vty, mty)) != null)) {
+                                !(xaAirVTypeIsP(vty, "ptr") != null) &&
+                                (mty == null || xaAirTypeEqP(vty, mty) != null)) {
                                 e0
                             } else {
                                 xaAirVPushErr(e0, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
@@ -1072,8 +1070,8 @@ fun xaAirVCheckTcOp(opstr: Any?, args: Any?, dsts: Any?, valtbl: Any?, privP: An
                         val e1 = xaAirVCheckTcIdx(idxOp, opstr, sname, qwords, privP, valtbl, fnName, blkName, src, e0)
                         val e2 = run {
                             if (vty != null &&
-                                !((xaAirVTypeIsP(vty, "ptr")) != null) &&
-                                (mty == null || (xaAirTypeEqP(vty, mty)) != null)) {
+                                !(xaAirVTypeIsP(vty, "ptr") != null) &&
+                                (mty == null || xaAirTypeEqP(vty, mty) != null)) {
                                 e1
                             } else {
                                 xaAirVPushErr(e1, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
@@ -1294,7 +1292,7 @@ fun xaAirVCheckAtomic(opstr: Any?, flags: Any?, args: Any?, attrs: Any?, valtbl:
                         xaAirOrdValidP(ord) == null -> {
                             xaAirVPushErr(e0, fnName, blkName, src, "Invalid atomic ordering " + formatSexp(ord))
                         }
-                        (xaAirVAtomicOrdBadP(opstr, ord.toString())) != null -> {
+                        xaAirVAtomicOrdBadP(opstr, ord.toString()) != null -> {
                             xaAirVPushErr(
                                 e0,
                                 fnName,
@@ -1322,7 +1320,7 @@ fun xaAirVCheckAtomic(opstr: Any?, flags: Any?, args: Any?, attrs: Any?, valtbl:
             val bty = xaAirVValType(bname, valtbl)
             val off = xaAirVOpArg1(offOp)
             when {
-                (xaAirVTypeIsP(bty, "ptr")) != null -> {
+                xaAirVTypeIsP(bty, "ptr") != null -> {
                     if (!((off % align) == 0L)) {
                         return xaAirVPushErr(
                             e1,
@@ -1341,7 +1339,7 @@ fun xaAirVCheckAtomic(opstr: Any?, flags: Any?, args: Any?, attrs: Any?, valtbl:
                         return e1
                     }
                 }
-                (xaAirVTypeIsP(bty, "val")) != null -> {
+                xaAirVTypeIsP(bty, "val") != null -> {
                     val tg = xaAirVValTagNum(bname, valtbl, blocks)
                     when {
                         tg == null -> {
@@ -1389,7 +1387,7 @@ fun xaAirVCheckAllArgsType(args: Any?, expected: Any?, valtbl: Any?, fnName: Any
         return errs
     } else {
         val aty = xaAirVOpType(args.first, valtbl)
-        if (aty != null && (xaAirTypeEqP(aty, expected)) != null) {
+        if (aty != null && xaAirTypeEqP(aty, expected) != null) {
             return xaAirVCheckAllArgsType(args.second, expected, valtbl, fnName, blkName, src, opstr, errs)
         } else {
             return xaAirVCheckAllArgsType(
@@ -1446,7 +1444,7 @@ fun xaAirVCheckAllArgsIntOrPtr(args: Any?, valtbl: Any?, fnName: Any?, blkName: 
         return errs
     } else {
         val aty = xaAirVOpType(args.first, valtbl)
-        if (aty != null && (xaAirVRawIntTypeP(aty) != null || (xaAirVTypeIsP(aty, "ptr")) != null)) {
+        if (aty != null && (xaAirVRawIntTypeP(aty) != null || xaAirVTypeIsP(aty, "ptr") != null)) {
             return xaAirVCheckAllArgsIntOrPtr(args.second, valtbl, fnName, blkName, src, opstr, errs)
         } else {
             return xaAirVCheckAllArgsIntOrPtr(
@@ -1481,7 +1479,7 @@ fun xaAirVCheckCallSigArgs(cargs: Any?, fparams: Any?, idx: Any?, cname: Any?, v
             val aty = xaAirVOpType(cargs.first, valtbl)
             val pty = xaAirVParamType(fparams.first)
             val e1 = run {
-                if (aty != null && pty != null && (xaAirTypeEqP(aty, pty)) != null) {
+                if (aty != null && pty != null && xaAirTypeEqP(aty, pty) != null) {
                     errs
                 } else {
                     xaAirVPushErr(
@@ -1534,7 +1532,7 @@ fun xaAirVCheckCallSigRets(dsts: Any?, frets: Any?, idx: Any?, cname: Any?, fnNa
             val dty = xaAirVDstType(dsts.first)
             val rty = frets.first
             val e1 = run {
-                if (dty != null && rty != null && (xaAirTypeEqP(dty, rty)) != null) {
+                if (dty != null && rty != null && xaAirTypeEqP(dty, rty) != null) {
                     errs
                 } else {
                     xaAirVPushErr(
@@ -1584,7 +1582,7 @@ fun xaAirVCheckTypeListsMatch(t1: Any?, t2: Any?, idx: Any?, cname: Any?, fnName
         }
         else -> {
             val e1 = run {
-                if ((xaAirTypeEqP(t1.first, t2.first)) != null) {
+                if (xaAirTypeEqP(t1.first, t2.first) != null) {
                     errs
                 } else {
                     xaAirVPushErr(
@@ -1617,7 +1615,7 @@ fun xaAirVCheckAllArgsI64OrPtr(args: Any?, valtbl: Any?, fnName: Any?, blkName: 
         return errs
     } else {
         val aty = xaAirVOpType(args.first, valtbl)
-        if (aty != null && ((xaAirVTypeIsP(aty, "i64")) != null || (xaAirVTypeIsP(aty, "ptr")) != null)) {
+        if (aty != null && (xaAirVTypeIsP(aty, "i64") != null || xaAirVTypeIsP(aty, "ptr") != null)) {
             return xaAirVCheckAllArgsI64OrPtr(args.second, valtbl, fnName, blkName, src, opstr, errs)
         } else {
             return xaAirVCheckAllArgsI64OrPtr(
@@ -1737,7 +1735,7 @@ fun xaAirVKnownSysP(sname: Any?): Any? {
 // Checks whether an operand refers to static imm-data or an immutable SSA value.
 fun xaAirVOpImmutableP(op: Any?, valtbl: Any?, blocks: Any?): Any? {
     return (xaAirVOpTag(op) == "imm-data" ||
-        (xaAirVOpTag(op) == "var" && (xaAirVValImmutableP(xaAirVOpArg1(op), valtbl, blocks)) != null))
+        (xaAirVOpTag(op) == "var" && xaAirVValImmutableP(xaAirVOpArg1(op), valtbl, blocks) != null))
 }
 
 // Selects the memory typing checker for loads, stores, and barriered stores.
@@ -1778,13 +1776,13 @@ fun xaAirVCheckInstTypingMem(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val bty = xaAirVOpType(baseOp, valtbl)
             val oty = xaAirVOpType(offOp, valtbl)
             val e1 = if (ndsts == 1L) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " requires 1 dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " dst type mismatches imm-type")
-            val e3 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " base must be val or ptr")
-            val e4 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e3 else xaAirVPushErr(e3, fnName, blkName, src, opstr + " offset must be i64")
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " dst type mismatches imm-type")
+            val e3 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " base must be val or ptr")
+            val e4 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e3 else xaAirVPushErr(e3, fnName, blkName, src, opstr + " offset must be i64")
             if (opstr == "l.load.imm") {
                 when {
                     (xaAirVOpTag(baseOp) == "var" &&
-                        (xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks)) != null) -> {
+                        xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks) != null) -> {
                         return e4
                     }
                     xaAirVOpTag(baseOp) == "imm-data" -> {
@@ -1805,13 +1803,18 @@ fun xaAirVCheckInstTypingMem(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val bty = if (pairp(rem)) xaAirVOpType(rem.first, valtbl) else null
             val ity = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val e1 = if (ndsts == 1L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.loadx requires 1 dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.loadx dst type mismatches imm-type")
-            val e3 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.loadx base must be val or ptr")
-            if (ity != null && (xaAirVTypeIsP(ity, "i64")) != null) {
-                return e3
-            } else {
-                return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
-            }
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.loadx dst type mismatches imm-type")
+            val e3 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.loadx base must be val or ptr")
+            return xaAirVCheckIdxTail(
+                rem,
+                null,
+                valtbl,
+                fnName,
+                blkName,
+                src,
+                "l.loadx",
+                if (ity != null && xaAirVTypeIsP(ity, "i64") != null) e3 else xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
+            )
         }
         (opstr == "l.store" ||
             opstr == "l.store.vol" ||
@@ -1820,15 +1823,24 @@ fun xaAirVCheckInstTypingMem(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val hasTy = (pairp(args) && xaAirVOpTag(args.first) == "imm-type")
             val mty = if (hasTy != null) xaAirVOpArg1(args.first) else null
             val rem = if (hasTy != null) args.second else args
-            val bty = if (pairp(rem)) xaAirVOpType(rem.first, valtbl) else null
+            val bop = if (pairp(rem)) rem.first else null
+            val bty = if (pairp(rem)) xaAirVOpType(bop, valtbl) else null
             val oty = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val vop = if (pairp(rem) && pairp(rem.second.second)) nth(2L, rem) else null
             val vty = xaAirVOpType(vop, valtbl)
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " cannot have dsts")
-            val e2 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " base must be val or ptr")
-            val e3 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " offset must be i64")
-            val e4 = if (vty != null && (mty == null || (xaAirTypeEqP(vty, mty)) != null)) e3 else xaAirVPushErr(e3, fnName, blkName, src, opstr + " stored value mismatches imm-type")
-            if ((xaAirVTypeIsP(mty, "val")) != null && !((xaAirVOpIsValP(vop, valtbl, dataMap)) != null)) {
+            val e2 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " base must be val or ptr")
+            val e3 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " offset must be i64")
+            val e4 = xaAirVCheckMutBase(
+                bop,
+                privP,
+                fnName,
+                blkName,
+                src,
+                opstr,
+                if (vty != null && (mty == null || xaAirTypeEqP(vty, mty) != null)) e3 else xaAirVPushErr(e3, fnName, blkName, src, opstr + " stored value mismatches imm-type")
+            )
+            if (xaAirVTypeIsP(mty, "val") != null && !(xaAirVOpIsValP(vop, valtbl, dataMap) != null)) {
                 return xaAirVPushErr(e4, fnName, blkName, src, opstr + " val store requires tagged val operand")
             } else {
                 return e4
@@ -1838,15 +1850,33 @@ fun xaAirVCheckInstTypingMem(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val hasTy = (pairp(args) && xaAirVOpTag(args.first) == "imm-type")
             val mty = if (hasTy != null) xaAirVOpArg1(args.first) else null
             val rem = if (hasTy != null) args.second else args
-            val bty = if (pairp(rem)) xaAirVOpType(rem.first, valtbl) else null
+            val bop = if (pairp(rem)) rem.first else null
+            val bty = if (pairp(rem)) xaAirVOpType(bop, valtbl) else null
             val ity = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val vop = if (pairp(rem)) reverse(rem).first else null
             val vty = xaAirVOpType(vop, valtbl)
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.storex cannot have dsts")
-            val e2 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr")
-            val e3 = if (ity != null && (xaAirVTypeIsP(ity, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64")
-            val e4 = if (vty != null && (mty == null || (xaAirTypeEqP(vty, mty)) != null)) e3 else xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type")
-            if ((xaAirVTypeIsP(mty, "val")) != null && !((xaAirVOpIsValP(vop, valtbl, dataMap)) != null)) {
+            val e2 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr")
+            val e3 = xaAirVCheckIdxTail(
+                rem,
+                true,
+                valtbl,
+                fnName,
+                blkName,
+                src,
+                "l.storex",
+                if (ity != null && xaAirVTypeIsP(ity, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64")
+            )
+            val e4 = xaAirVCheckMutBase(
+                bop,
+                privP,
+                fnName,
+                blkName,
+                src,
+                "l.storex",
+                if (vty != null && (mty == null || xaAirTypeEqP(vty, mty) != null)) e3 else xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type")
+            )
+            if (xaAirVTypeIsP(mty, "val") != null && !(xaAirVOpIsValP(vop, valtbl, dataMap) != null)) {
                 return xaAirVPushErr(e4, fnName, blkName, src, "l.storex val store requires tagged val operand")
             } else {
                 return e4
@@ -1861,13 +1891,13 @@ fun xaAirVCheckInstTypingMem(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val bty = xaAirVOpType(baseOp, valtbl)
             val oty = xaAirVOpType(offOp, valtbl)
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.store.wb cannot have dsts")
-            val e2 = if (mty == null || (xaAirVTypeIsP(mty, "val")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.store.wb imm-type must be val")
-            val e3 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.store.wb base must be val or ptr")
-            val e4 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e3 else xaAirVPushErr(e3, fnName, blkName, src, "l.store.wb offset must be i64")
-            val e5 = if ((xaAirVOpIsValP(valOp, valtbl, dataMap)) != null) e4 else xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have tagged val type")
+            val e2 = if (mty == null || xaAirVTypeIsP(mty, "val") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.store.wb imm-type must be val")
+            val e3 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.store.wb base must be val or ptr")
+            val e4 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e3 else xaAirVPushErr(e3, fnName, blkName, src, "l.store.wb offset must be i64")
+            val e5 = if (xaAirVOpIsValP(valOp, valtbl, dataMap) != null) e4 else xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have tagged val type")
             if (xaAirVOpTag(baseOp) == "imm-data" ||
                 (xaAirVOpTag(baseOp) == "var" &&
-                    (xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks)) != null)) {
+                    xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks) != null)) {
                 return xaAirVPushErr(e5, fnName, blkName, src, "l.store.wb illegal on immutable or constant base")
             } else {
                 return e5
@@ -1935,16 +1965,16 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val srcOp = if (hasTy != null) if (pairp(args.second)) nth(1L, args) else null else args.first
             val sty = xaAirVOpType(srcOp, valtbl)
             val e1 = if (ndsts == 1L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.bitcast requires 1 dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.bitcast dst type mismatches imm-type")
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.bitcast dst type mismatches imm-type")
             val badD = (d0ty == null ||
-                (xaAirVTypeIsP(d0ty, "val")) != null ||
-                (xaAirVTypeIsP(d0ty, "ptr")) != null ||
-                (xaAirVTypeIsP(d0ty, "b1")) != null ||
+                xaAirVTypeIsP(d0ty, "val") != null ||
+                xaAirVTypeIsP(d0ty, "ptr") != null ||
+                xaAirVTypeIsP(d0ty, "b1") != null ||
                 xaAirVVecTypeP(d0ty) != null)
             val badS = (sty == null ||
-                (xaAirVTypeIsP(sty, "val")) != null ||
-                (xaAirVTypeIsP(sty, "ptr")) != null ||
-                (xaAirVTypeIsP(sty, "b1")) != null ||
+                xaAirVTypeIsP(sty, "val") != null ||
+                xaAirVTypeIsP(sty, "ptr") != null ||
+                xaAirVTypeIsP(sty, "b1") != null ||
                 xaAirVVecTypeP(sty) != null)
             if (badD != null || badS != null || !(xaAirTypeBytes(d0ty) == xaAirTypeBytes(sty))) {
                 return xaAirVPushErr(
@@ -1960,8 +1990,8 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.val.bits" -> {
             val vty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.val.bits must produce 1 i64 dst")
-            if (vty != null && (xaAirVTypeIsP(vty, "val")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.val.bits must produce 1 i64 dst")
+            if (vty != null && xaAirVTypeIsP(vty, "val") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.val.bits arg0 must have type val")
@@ -1969,8 +1999,8 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.fix.word" -> {
             val wty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.fix.word must produce 1 val dst")
-            if (wty != null && (xaAirVTypeIsP(wty, "i64")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.fix.word must produce 1 val dst")
+            if (wty != null && xaAirVTypeIsP(wty, "i64") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.fix.word arg0 must have type i64")
@@ -1979,12 +2009,12 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         (opstr == "l.alloc" || opstr == "l.alloc.fill") -> {
             val nty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val hty = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "ptr")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 ptr dst")
-            val e2 = if (nty != null && (xaAirVTypeIsP(nty, "i64")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " size must be i64")
-            val e3 = if (hty != null && (xaAirVTypeIsP(hty, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " header must be i64")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "ptr") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 ptr dst")
+            val e2 = if (nty != null && xaAirVTypeIsP(nty, "i64") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " size must be i64")
+            val e3 = if (hty != null && xaAirVTypeIsP(hty, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " header must be i64")
             if (opstr == "l.alloc.fill") {
                 val fty = if (pairp(args) && pairp(args.second.second)) xaAirVOpType(nth(2L, args), valtbl) else null
-                if (fty == null || xaAirVVecTypeP(fty) != null || (xaAirVTypeIsP(fty, "ptr")) != null) {
+                if (fty == null || xaAirVVecTypeP(fty) != null || xaAirVTypeIsP(fty, "ptr") != null) {
                     return xaAirVPushErr(
                         e3,
                         fnName,
@@ -2002,8 +2032,8 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         opstr == "l.tag" -> {
             val pty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val tOp = if (pairp(args) && pairp(args.second)) nth(1L, args) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.tag must produce 1 val dst")
-            val e2 = if (pty != null && (xaAirVTypeIsP(pty, "ptr")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.tag arg0 must have type ptr")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.tag must produce 1 val dst")
+            val e2 = if (pty != null && xaAirVTypeIsP(pty, "ptr") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.tag arg0 must have type ptr")
             if (xaAirVOpTag(tOp) == "imm-i") {
                 val tg = xaAirVOpArg1(tOp)
                 if (tg >= 1L && tg <= 6L) {
@@ -2023,8 +2053,8 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.addr" -> {
             val vty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "ptr")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.addr must produce 1 ptr dst")
-            if (vty != null && (xaAirVTypeIsP(vty, "val")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "ptr") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.addr must produce 1 ptr dst")
+            if (vty != null && xaAirVTypeIsP(vty, "val") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.addr arg0 must have type val")
@@ -2061,9 +2091,9 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val srcOp = if (hasTy != null) if (pairp(args.second)) nth(1L, args) else null else args.first
             val sty = xaAirVOpType(srcOp, valtbl)
             val e1 = if (ndsts == 1L && xaAirVRawIntTypeP(d0ty) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 raw integer dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " dst type mismatches imm-type")
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " dst type mismatches imm-type")
             if (sty != null &&
-                (xaAirVRawIntTypeP(sty) != null || (opstr == "l.zext" && (xaAirVTypeIsP(sty, "b1")) != null))) {
+                (xaAirVRawIntTypeP(sty) != null || (opstr == "l.zext" && xaAirVTypeIsP(sty, "b1") != null))) {
                 return e2
             } else {
                 return xaAirVPushErr(e2, fnName, blkName, src, opstr + " invalid source type " + formatSexp(sty))
@@ -2076,8 +2106,8 @@ fun xaAirVCheckInstTypingConv(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             opstr == "l.sub.c") -> {
             val e1 = run {
                 if (ndsts == 2L &&
-                    (xaAirVTypeIsP(xaAirVDstType(nth(0L, dsts)), "i64")) != null &&
-                    (xaAirVTypeIsP(xaAirVDstType(nth(1L, dsts)), "b1")) != null) {
+                    xaAirVTypeIsP(xaAirVDstType(nth(0L, dsts)), "i64") != null &&
+                    xaAirVTypeIsP(xaAirVDstType(nth(1L, dsts)), "b1") != null) {
                     errs
                 } else {
                     xaAirVPushErr(errs, fnName, blkName, src, opstr + " must have dsts (i64 b1)")
@@ -2142,33 +2172,23 @@ fun xaAirVCheckInstTypingCmp(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             opstr == "l.ule" ||
             opstr == "l.ugt" ||
             opstr == "l.uge") -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "b1")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 b1 dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "b1") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 b1 dst")
             return xaAirVCheckAllArgsIntOrPtr(args, valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.fcmp" -> {
-            val rem = if (pairp(args) && xaAirVOpTag(args.first) == "imm-sym") args.second else args
-            val a0ty = if (pairp(rem)) xaAirVOpType(nth(0L, rem), valtbl) else null
-            val a1ty = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "b1")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp must produce 1 b1 dst")
-            if (xaAirVFloatTypeP(a0ty) != null &&
-                xaAirVFloatTypeP(a1ty) != null &&
-                (xaAirTypeEqP(a0ty, a1ty)) != null) {
-                return e1
-            } else {
-                return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands")
-            }
+            return xaAirVCheckFcmp(args, ndsts, d0ty, valtbl, fnName, blkName, src, errs)
         }
         opstr == "l.select" -> {
             val cty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val t1 = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
             val t2 = if (pairp(args) && pairp(args.second.second)) xaAirVOpType(nth(2L, args), valtbl) else null
             val e1 = if (ndsts == 1L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.select requires 1 dst")
-            val e2 = if (cty != null && (xaAirVTypeIsP(cty, "b1")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.select cond must be b1")
+            val e2 = if (cty != null && xaAirVTypeIsP(cty, "b1") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.select cond must be b1")
             if (d0ty != null &&
                 t1 != null &&
                 t2 != null &&
-                (xaAirTypeEqP(d0ty, t1)) != null &&
-                (xaAirTypeEqP(d0ty, t2)) != null) {
+                xaAirTypeEqP(d0ty, t1) != null &&
+                xaAirTypeEqP(d0ty, t2) != null) {
                 return e2
             } else {
                 return xaAirVPushErr(e2, fnName, blkName, src, "l.select arm types must match dst type")
@@ -2185,23 +2205,23 @@ fun xaAirVCheckInstTypingCmp(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
         }
         (opstr == "l.fmin" || opstr == "l.fmax") -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "f64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 f64 dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "f64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 f64 dst")
             return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.cvt.i64.f64" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.i64.f64 must produce i64")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.i64.f64 must produce i64")
             return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.cvt.f64.i64" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "f64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f64.i64 must produce f64")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "f64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f64.i64 must produce f64")
             return xaAirVCheckAllArgsType(args, "i64", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.cvt.f32.f64" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "f32")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f32.f64 must produce f32")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "f32") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f32.f64 must produce f32")
             return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.cvt.f64.f32" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "f64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f64.f32 must produce f64")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "f64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cvt.f64.f32 must produce f64")
             return xaAirVCheckAllArgsType(args, "f32", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "l.cas" -> {
@@ -2213,16 +2233,25 @@ fun xaAirVCheckInstTypingCmp(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val oldty = if (pairp(rem) && pairp(rem.second.second)) xaAirVOpType(nth(2L, rem), valtbl) else null
             val newty = if (pairp(rem) && pairp(rem.second.second.second)) xaAirVOpType(nth(3L, rem), valtbl) else null
             val e1 = if (ndsts == 1L || ndsts == 2L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.cas must have 1 or 2 dsts")
-            val e2 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.cas base must be val or ptr")
-            val e3 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.cas offset must be i64")
+            val e2 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.cas base must be val or ptr")
+            val e3 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "l.cas offset must be i64")
+            val e3b = xaAirVCheckMutBase(
+                if (pairp(rem)) nth(0L, rem) else null,
+                privP,
+                fnName,
+                blkName,
+                src,
+                "l.cas",
+                e3
+            )
             if (mty != null &&
                 oldty != null &&
                 newty != null &&
-                (xaAirTypeEqP(oldty, mty)) != null &&
-                (xaAirTypeEqP(newty, mty)) != null) {
-                return e3
+                xaAirTypeEqP(oldty, mty) != null &&
+                xaAirTypeEqP(newty, mty) != null) {
+                return e3b
             } else {
-                return xaAirVPushErr(e3, fnName, blkName, src, "l.cas old/new types must match imm-type")
+                return xaAirVPushErr(e3b, fnName, blkName, src, "l.cas old/new types must match imm-type")
             }
         }
         (opstr == "l.xchg" || opstr == "l.xadd") -> {
@@ -2232,13 +2261,22 @@ fun xaAirVCheckInstTypingCmp(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val bty = if (pairp(rem)) xaAirVOpType(nth(0L, rem), valtbl) else null
             val oty = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val vty = if (pairp(rem) && pairp(rem.second.second)) xaAirVOpType(nth(2L, rem), valtbl) else null
-            val e1 = if (ndsts == 1L && (mty == null || (xaAirTypeEqP(d0ty, mty)) != null)) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " dst must match imm-type")
-            val e2 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " base must be val or ptr")
-            val e3 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " offset must be i64")
-            if (vty != null && (mty == null || (xaAirTypeEqP(vty, mty)) != null)) {
-                return e3
+            val e1 = if (ndsts == 1L && (mty == null || xaAirTypeEqP(d0ty, mty) != null)) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " dst must match imm-type")
+            val e2 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " base must be val or ptr")
+            val e3 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " offset must be i64")
+            val e3b = xaAirVCheckMutBase(
+                if (pairp(rem)) nth(0L, rem) else null,
+                privP,
+                fnName,
+                blkName,
+                src,
+                opstr,
+                e3
+            )
+            if (vty != null && (mty == null || xaAirTypeEqP(vty, mty) != null)) {
+                return e3b
             } else {
-                return xaAirVPushErr(e3, fnName, blkName, src, opstr + " value must match imm-type")
+                return xaAirVPushErr(e3b, fnName, blkName, src, opstr + " value must match imm-type")
             }
         }
         else -> {
@@ -2315,7 +2353,7 @@ fun xaAirVCheckInstTypingH(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?
             val a0 = if (pairp(args)) nth(0L, args) else null
             val a1 = if (pairp(args) && pairp(args.second)) nth(1L, args) else null
             val a0ty = xaAirVOpType(a0, valtbl)
-            val e1 = if (ndsts == 1L && a0ty != null && (xaAirTypeEqP(d0ty, a0ty)) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.refine dst type must match input type")
+            val e1 = if (ndsts == 1L && a0ty != null && xaAirTypeEqP(d0ty, a0ty) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.refine dst type must match input type")
             if (xaAirVOpTag(a1) == "imm-fact" && xaAirFactDynP(xaAirVOpArg1(a1)) != null) {
                 return e1
             } else {
@@ -2329,11 +2367,11 @@ fun xaAirVCheckInstTypingH(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?
             }
         }
         opstr == "h.f64.unbox" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "f64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.f64.unbox must produce f64")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "f64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.f64.unbox must produce f64")
             return xaAirVCheckAllArgsType(args, "val", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "h.f64.box" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.f64.box must produce val")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.f64.box must produce val")
             return xaAirVCheckAllArgsType(args, "f64", valtbl, fnName, blkName, src, opstr, e1)
         }
         (opstr == "h.is" ||
@@ -2351,12 +2389,12 @@ fun xaAirVCheckInstTypingH(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?
             opstr == "h.eq" ||
             opstr == "h.ne" ||
             opstr == "h.equal") -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "b1")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce b1")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "b1") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce b1")
             val vargs = if (opstr == "h.is" && pairp(args) && xaAirVOpTag(args.first) == "imm-kind") args.second else args
             return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1)
         }
         opstr == "h.const" -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst")
             val a0 = if (pairp(args)) args.first else null
             if (privP == null && xaAirVOpTag(a0) == "imm-data") {
                 val dk = xaSbGetVal(xaAirVOpArg1(a0), dataMap)
@@ -2402,7 +2440,7 @@ fun xaAirVCheckInstTypingH(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?
             opstr == "h.map.put" ||
             opstr == "h.map.put.reuse" ||
             opstr == "h.rev.reuse") -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 val dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 val dst")
             val vargs = if (opstr == "h.check" && pairp(args) && xaAirVOpTag(args.first) == "imm-kind") args.second else args
             return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1)
         }
@@ -2410,14 +2448,14 @@ fun xaAirVCheckInstTypingH(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?
             opstr == "h.vec.set" ||
             opstr == "h.vec.set.reuse" ||
             opstr == "h.str.byte") -> {
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 val dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 val dst")
             val a0ty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val a1ty = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
-            val e2 = if (a0ty != null && (xaAirVTypeIsP(a0ty, "val")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " arg0 must be val")
-            val e3 = if (a1ty != null && ((xaAirVTypeIsP(a1ty, "val")) != null || (xaAirVTypeIsP(a1ty, "i64")) != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " index must be val or i64")
+            val e2 = if (a0ty != null && xaAirVTypeIsP(a0ty, "val") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " arg0 must be val")
+            val e3 = if (a1ty != null && (xaAirVTypeIsP(a1ty, "val") != null || xaAirVTypeIsP(a1ty, "i64") != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, opstr + " index must be val or i64")
             if (opstr == "h.vec.set" || opstr == "h.vec.set.reuse") {
                 val a2ty = if (pairp(args) && pairp(args.second.second)) xaAirVOpType(nth(2L, args), valtbl) else null
-                if (a2ty != null && (xaAirVTypeIsP(a2ty, "val")) != null) {
+                if (a2ty != null && xaAirVTypeIsP(a2ty, "val") != null) {
                     return e3
                 } else {
                     return xaAirVPushErr(e3, fnName, blkName, src, opstr + " elem must be val")
@@ -2473,9 +2511,9 @@ fun xaAirVCheckInstTypingVecA(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val bty = if (pairp(rem)) xaAirVOpType(nth(0L, rem), valtbl) else null
             val oty = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val e1 = if (ndsts == 1L && xaAirVVecTypeP(d0ty) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.load must produce vec dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.load dst mismatches imm-type")
-            val e3 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "v.load base must be val or ptr")
-            if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) {
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.load dst mismatches imm-type")
+            val e3 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e2 else xaAirVPushErr(e2, fnName, blkName, src, "v.load base must be val or ptr")
+            if (oty != null && xaAirVTypeIsP(oty, "i64") != null) {
                 return e3
             } else {
                 return xaAirVPushErr(e3, fnName, blkName, src, "v.load offset must be i64")
@@ -2489,12 +2527,21 @@ fun xaAirVCheckInstTypingVecA(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val oty = if (pairp(rem) && pairp(rem.second)) xaAirVOpType(nth(1L, rem), valtbl) else null
             val vty = if (pairp(rem) && pairp(rem.second.second)) xaAirVOpType(nth(2L, rem), valtbl) else null
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.store cannot have dsts")
-            val e2 = if (bty != null && ((xaAirVTypeIsP(bty, "val")) != null || (xaAirVTypeIsP(bty, "ptr")) != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.store base must be val or ptr")
-            val e3 = if (oty != null && (xaAirVTypeIsP(oty, "i64")) != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "v.store offset must be i64")
-            if (xaAirVVecTypeP(vty) != null && (mty == null || (xaAirTypeEqP(vty, mty)) != null)) {
-                return e3
+            val e2 = if (bty != null && (xaAirVTypeIsP(bty, "val") != null || xaAirVTypeIsP(bty, "ptr") != null)) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.store base must be val or ptr")
+            val e3 = if (oty != null && xaAirVTypeIsP(oty, "i64") != null) e2 else xaAirVPushErr(e2, fnName, blkName, src, "v.store offset must be i64")
+            val e3b = xaAirVCheckMutBase(
+                if (pairp(rem)) nth(0L, rem) else null,
+                privP,
+                fnName,
+                blkName,
+                src,
+                "v.store",
+                e3
+            )
+            if (xaAirVVecTypeP(vty) != null && (mty == null || xaAirTypeEqP(vty, mty) != null)) {
+                return e3b
             } else {
-                return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type")
+                return xaAirVPushErr(e3b, fnName, blkName, src, "v.store value must be vec matching imm-type")
             }
         }
         (opstr == "v.add" ||
@@ -2538,8 +2585,8 @@ fun xaAirVCheckInstTypingVecA(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val e1 = if (ndsts == 1L && xaAirVVecTypeP(d0ty) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.broadcast must produce vec dst")
             if (ety != null &&
                 sty != null &&
-                ((xaAirTypeEqP(sty, ety)) != null ||
-                    ((xaAirVTypeIsP(sty, "i64")) != null && (ety == "i8" || ety == "i16" || ety == "i32")) ||
+                (xaAirTypeEqP(sty, ety) != null ||
+                    (xaAirVTypeIsP(sty, "i64") != null && (ety == "i8" || ety == "i16" || ety == "i32")) ||
                     (ety == "f32" && xaAirVOpTag(srcOp) == "imm-f"))) {
                 return e1
             } else {
@@ -2559,7 +2606,7 @@ fun xaAirVCheckInstTypingVecA(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
                 nth(2L, sty) >= nth(2L, d0ty))
             val e0 = if (pairp(rem) && rem.second == null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.widen expects exactly 1 vector operand")
             val e1 = if (ndsts == 1L) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.widen must produce one vec dst")
-            val e2 = if (mty == null || d0ty == null || (xaAirTypeEqP(d0ty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.widen dst mismatches imm-type")
+            val e2 = if (mty == null || d0ty == null || xaAirTypeEqP(d0ty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.widen dst mismatches imm-type")
             if (pairOk != null) {
                 return e2
             } else {
@@ -2600,7 +2647,7 @@ fun xaAirVCheckInstTypingVecB(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val kOp = if (pairp(rem) && pairp(rem.second)) nth(1L, rem) else null
             val sty = xaAirVOpType(srcOp, valtbl)
             val k = if (kOp != null && xaAirVOpTag(kOp) == "imm-i") xaAirVOpArg1(kOp) else -1L
-            val e0 = if (hasTy != null && ndsts == 1L && d0ty != null && (xaAirTypeEqP(d0ty, mty)) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.extract needs one dst of its imm-type")
+            val e0 = if (hasTy != null && ndsts == 1L && d0ty != null && xaAirTypeEqP(d0ty, mty) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.extract needs one dst of its imm-type")
             val e1 = if (pairp(rem) && pairp(rem.second) && rem.second.second == null && k >= 0L) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.extract expects a vector and an immediate index")
             when {
                 !(xaAirVVecTypeP(sty) != null) -> {
@@ -2621,7 +2668,7 @@ fun xaAirVCheckInstTypingVecB(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
                         )
                     }
                 }
-                (d0ty != null && (xaAirTypeEqP(d0ty, nth(1L, sty))) != null && k < nth(2L, sty)) -> {
+                (d0ty != null && xaAirTypeEqP(d0ty, nth(1L, sty)) != null && k < nth(2L, sty)) -> {
                     return e1
                 }
                 else -> {
@@ -2643,8 +2690,8 @@ fun xaAirVCheckInstTypingVecB(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val srcOp = if (pairp(rem)) rem.first else null
             val sty = xaAirVOpType(srcOp, valtbl)
             val e0 = if (pairp(rem) && rem.second == null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.movemask expects exactly 1 vector operand")
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.movemask must produce i64 dst")
-            val e2 = if (mty == null || sty == null || (xaAirTypeEqP(sty, mty)) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg mismatches imm-type")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.movemask must produce i64 dst")
+            val e2 = if (mty == null || sty == null || xaAirTypeEqP(sty, mty) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg mismatches imm-type")
             if (xaAirVVecTypeP(sty) != null) {
                 return e2
             } else {
@@ -2661,7 +2708,7 @@ fun xaAirVCheckInstTypingVecB(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val srcOp = if (pairp(rem)) rem.first else null
             val sty = xaAirVOpType(srcOp, valtbl)
             val e0 = if (pairp(rem) && rem.second == null) errs else xaAirVPushErr(errs, fnName, blkName, src, "v.reduce expects exactly 1 vector operand")
-            val e1 = if (mty == null || sty == null || (xaAirTypeEqP(sty, mty)) != null) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type")
+            val e1 = if (mty == null || sty == null || xaAirTypeEqP(sty, mty) != null) e0 else xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type")
             val ety = if (xaAirVVecTypeP(sty) != null) nth(1L, sty) else null
             val ropOk = run {
                 when {
@@ -2689,7 +2736,7 @@ fun xaAirVCheckInstTypingVecB(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
                     )
                 }
             }
-            if (ndsts == 1L && xaAirVVecTypeP(sty) != null && (xaAirTypeEqP(d0ty, ety)) != null) {
+            if (ndsts == 1L && xaAirVVecTypeP(sty) != null && xaAirTypeEqP(d0ty, ety) != null) {
                 return e2
             } else {
                 return xaAirVPushErr(e2, fnName, blkName, src, "v.reduce dst must match vec element type")
@@ -2729,7 +2776,7 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
     val d0ty = if (pairp(dsts)) xaAirVDstType(dsts.first) else null
     when {
         opstr == "l.clo.self" -> {
-            if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) {
+            if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) {
                 return errs
             } else {
                 return xaAirVPushErr(errs, fnName, blkName, src, "l.clo.self must produce 1 val dst")
@@ -2737,8 +2784,8 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.ptr.to.i64" -> {
             val pty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.ptr.to.i64 must produce 1 i64 dst")
-            if (pty != null && (xaAirVTypeIsP(pty, "ptr")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.ptr.to.i64 must produce 1 i64 dst")
+            if (pty != null && xaAirVTypeIsP(pty, "ptr") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.ptr.to.i64 arg0 must have type ptr")
@@ -2746,8 +2793,8 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.i64.to.ptr" -> {
             val ity = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "ptr")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.i64.to.ptr must produce 1 ptr dst")
-            if (ity != null && (xaAirVTypeIsP(ity, "i64")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "ptr") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.i64.to.ptr must produce 1 ptr dst")
+            if (ity != null && xaAirVTypeIsP(ity, "i64") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.i64.to.ptr arg0 must have type i64")
@@ -2756,9 +2803,9 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         opstr == "l.ptr.add" -> {
             val pty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val ity = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "ptr")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.ptr.add must produce 1 ptr dst")
-            val e2 = if (pty != null && (xaAirVTypeIsP(pty, "ptr")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.ptr.add arg0 must have type ptr")
-            if (ity != null && (xaAirVTypeIsP(ity, "i64")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "ptr") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.ptr.add must produce 1 ptr dst")
+            val e2 = if (pty != null && xaAirVTypeIsP(pty, "ptr") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.ptr.add arg0 must have type ptr")
+            if (ity != null && xaAirVTypeIsP(ity, "i64") != null) {
                 return e2
             } else {
                 return xaAirVPushErr(e2, fnName, blkName, src, "l.ptr.add arg1 must have type i64")
@@ -2766,15 +2813,15 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.val.from.i64" -> {
             val wty = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "val")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.val.from.i64 must produce 1 val dst")
-            if (wty != null && (xaAirVTypeIsP(wty, "i64")) != null) {
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "val") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.val.from.i64 must produce 1 val dst")
+            if (wty != null && xaAirVTypeIsP(wty, "i64") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, "l.val.from.i64 arg0 must have type i64")
             }
         }
         (opstr == "l.hp.get" || opstr == "l.hl.get" || opstr == "l.fp.get") -> {
-            if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) {
+            if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) {
                 return errs
             } else {
                 return xaAirVPushErr(errs, fnName, blkName, src, opstr + " must produce 1 i64 dst")
@@ -2783,7 +2830,7 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         (opstr == "l.hp.set" || opstr == "l.hl.set") -> {
             val ity = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, opstr + " cannot have dsts")
-            if (ity != null && (xaAirVTypeIsP(ity, "i64")) != null) {
+            if (ity != null && xaAirVTypeIsP(ity, "i64") != null) {
                 return e1
             } else {
                 return xaAirVPushErr(e1, fnName, blkName, src, opstr + " arg0 must have type i64")
@@ -2791,7 +2838,7 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.sym.addr" -> {
             val a0 = if (pairp(args)) nth(0L, args) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.sym.addr must produce 1 i64 dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.sym.addr must produce 1 i64 dst")
             if (xaAirVOpTag(a0) == "imm-sym") {
                 return e1
             } else {
@@ -2800,7 +2847,7 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
         }
         opstr == "l.alloca" -> {
             val a0 = if (pairp(args)) nth(0L, args) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "ptr")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.alloca must produce 1 ptr dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "ptr") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.alloca must produce 1 ptr dst")
             if (xaAirVOpTag(a0) == "imm-i") {
                 val n = xaAirVOpArg1(a0)
                 if (numberp(n) && !f64p(n) && n >= 1L && n <= 65536L) {
@@ -2822,8 +2869,8 @@ fun xaAirVCheckInstTypingMisc(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: A
             val t0 = if (pairp(args)) xaAirVOpType(nth(0L, args), valtbl) else null
             val t1 = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.icache.flush cannot have dsts")
-            val e2 = if (t0 != null && (xaAirVTypeIsP(t0, "i64")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.icache.flush arg0 must have type i64")
-            if (t1 != null && (xaAirVTypeIsP(t1, "i64")) != null) {
+            val e2 = if (t0 != null && xaAirVTypeIsP(t0, "i64") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.icache.flush arg0 must have type i64")
+            if (t1 != null && xaAirVTypeIsP(t1, "i64") != null) {
                 return e2
             } else {
                 return xaAirVPushErr(e2, fnName, blkName, src, "l.icache.flush arg1 must have type i64")
@@ -2857,7 +2904,7 @@ fun xaAirVCheckInstTypingSys(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
     when {
         opstr == "l.sys" -> {
             val a0 = if (pairp(args)) nth(0L, args) else null
-            val e1 = if (ndsts == 1L && (xaAirVTypeIsP(d0ty, "i64")) != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.sys must produce 1 i64 dst")
+            val e1 = if (ndsts == 1L && xaAirVTypeIsP(d0ty, "i64") != null) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.sys must produce 1 i64 dst")
             val e2 = run {
                 when {
                     !(xaAirVOpTag(a0) == "imm-sym") -> {
@@ -2890,10 +2937,10 @@ fun xaAirVCheckInstTypingSys(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val sty = xaAirVOpType(srcOp, valtbl)
             val nty = if (pairp(args) && pairp(args.second.second)) xaAirVOpType(nth(2L, args), valtbl) else null
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.memcpy cannot have dsts")
-            val e2 = if (dty != null && (xaAirVTypeIsP(dty, "ptr")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.memcpy dst must be ptr")
-            val e2b = if ((xaAirVOpImmutableP(dstOp, valtbl, blocks)) != null) xaAirVPushErr(e2, fnName, blkName, src, "l.memcpy dst cannot be immutable or constant") else e2
-            val e3 = if (sty != null && (xaAirVTypeIsP(sty, "ptr")) != null) e2b else xaAirVPushErr(e2b, fnName, blkName, src, "l.memcpy src must be ptr")
-            if (nty != null && (xaAirVTypeIsP(nty, "i64")) != null) {
+            val e2 = if (dty != null && xaAirVTypeIsP(dty, "ptr") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.memcpy dst must be ptr")
+            val e2b = if (xaAirVOpImmutableP(dstOp, valtbl, blocks) != null) xaAirVPushErr(e2, fnName, blkName, src, "l.memcpy dst cannot be immutable or constant") else e2
+            val e3 = if (sty != null && xaAirVTypeIsP(sty, "ptr") != null) e2b else xaAirVPushErr(e2b, fnName, blkName, src, "l.memcpy src must be ptr")
+            if (nty != null && xaAirVTypeIsP(nty, "i64") != null) {
                 return e3
             } else {
                 return xaAirVPushErr(e3, fnName, blkName, src, "l.memcpy size must be i64")
@@ -2905,10 +2952,10 @@ fun xaAirVCheckInstTypingSys(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: An
             val bty = if (pairp(args) && pairp(args.second)) xaAirVOpType(nth(1L, args), valtbl) else null
             val nty = if (pairp(args) && pairp(args.second.second)) xaAirVOpType(nth(2L, args), valtbl) else null
             val e1 = if (ndsts == 0L) errs else xaAirVPushErr(errs, fnName, blkName, src, "l.memset cannot have dsts")
-            val e2 = if (dty != null && (xaAirVTypeIsP(dty, "ptr")) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.memset dst must be ptr")
-            val e2b = if ((xaAirVOpImmutableP(dstOp, valtbl, blocks)) != null) xaAirVPushErr(e2, fnName, blkName, src, "l.memset dst cannot be immutable or constant") else e2
-            val e3 = if (bty != null && ((xaAirVTypeIsP(bty, "i64")) != null || (xaAirVTypeIsP(bty, "i8")) != null)) e2b else xaAirVPushErr(e2b, fnName, blkName, src, "l.memset byte must be i64 or i8")
-            if (nty != null && (xaAirVTypeIsP(nty, "i64")) != null) {
+            val e2 = if (dty != null && xaAirVTypeIsP(dty, "ptr") != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, "l.memset dst must be ptr")
+            val e2b = if (xaAirVOpImmutableP(dstOp, valtbl, blocks) != null) xaAirVPushErr(e2, fnName, blkName, src, "l.memset dst cannot be immutable or constant") else e2
+            val e3 = if (bty != null && (xaAirVTypeIsP(bty, "i64") != null || xaAirVTypeIsP(bty, "i8") != null)) e2b else xaAirVPushErr(e2b, fnName, blkName, src, "l.memset byte must be i64 or i8")
+            if (nty != null && xaAirVTypeIsP(nty, "i64") != null) {
                 return e3
             } else {
                 return xaAirVPushErr(e3, fnName, blkName, src, "l.memset size must be i64")
@@ -2976,7 +3023,7 @@ fun xaAirVUniformDstsP(dsts: Any?, ty: Any?): Any? {
         dsts == null -> {
             return true
         }
-        (xaAirVTypeIsP(xaAirVDstType(dsts.first), ty)) != null -> {
+        xaAirVTypeIsP(xaAirVDstType(dsts.first), ty) != null -> {
             return xaAirVUniformDstsP(dsts.second, ty)
         }
         else -> {
@@ -2991,7 +3038,7 @@ fun xaAirVOperandsTypedP(args: Any?, ty: Any?, valtbl: Any?, dataMap: Any?): Any
         args == null -> {
             return true
         }
-        (if (ty == "val") xaAirVOpIsValP(args.first, valtbl, dataMap) else xaAirVTypeIsP(xaAirVOpType(args.first, valtbl), ty)) != null -> {
+        if (ty == "val") xaAirVOpIsValP(args.first, valtbl, dataMap) else xaAirVTypeIsP(xaAirVOpType(args.first, valtbl), ty) != null -> {
             return xaAirVOperandsTypedP(args.second, ty, valtbl, dataMap)
         }
         else -> {
@@ -3002,7 +3049,7 @@ fun xaAirVOperandsTypedP(args: Any?, ty: Any?, valtbl: Any?, dataMap: Any?): Any
 
 // Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 private fun xaAirVAcrCloTargetP(name: Any?): Any? {
-    return ((stringEqAt(name, 0L, "__acr_b_")) != null &&
+    return (stringEqAt(name, 0L, "__acr_b_") != null &&
         run {
             val s = sub(name, 8L, name.size)
             (s == "self" ||
@@ -3107,21 +3154,21 @@ fun xaAirVStructTypingP(op: Any?, args: Any?, dsts: Any?, valtbl: Any?, dataMap:
     return (field != null &&
         pairp(dsts) &&
         dsts.second == null &&
-        (xaAirVUniformDstsP(dsts, if (newP != null) "val" else field)) != null &&
-        (run {
+        xaAirVUniformDstsP(dsts, if (newP != null) "val" else field) != null &&
+        run {
             if (newP != null) {
                 xaAirVOperandsTypedP(rem, field, valtbl, dataMap)
             } else {
                 (pairp(rem) &&
                     pairp(rem.second) &&
                     rem.second.second == null &&
-                    (xaAirVOpIsValP(rem.first, valtbl, dataMap)) != null &&
-                    (run {
+                    xaAirVOpIsValP(rem.first, valtbl, dataMap) != null &&
+                    run {
                         val idx = xaAirVOpType(nth(1L, rem), valtbl)
-                        ((xaAirVTypeIsP(idx, "val")) != null || (xaAirVTypeIsP(idx, "i64")) != null)
-                    }) != null)
+                        (xaAirVTypeIsP(idx, "val") != null || xaAirVTypeIsP(idx, "i64") != null)
+                    } != null)
             }
-        }) != null)
+        } != null)
 }
 
 // Match boxed closure ABI, structured control results, and machine intrinsic types.
@@ -3130,54 +3177,51 @@ fun xaAirVExtraTypingP(op: Any?, args: Any?, dsts: Any?, valtbl: Any?, dataMap: 
     when {
         (op == "call.clo" || op == "h.mv.call") -> {
             return (pairp(args) &&
-                (xaAirVUniformDstsP(dsts, "val")) != null &&
-                (xaAirVOperandsTypedP(args, "val", valtbl, dataMap)) != null)
+                xaAirVUniformDstsP(dsts, "val") != null &&
+                xaAirVOperandsTypedP(args, "val", valtbl, dataMap) != null)
         }
         op == "h.clo.new" -> {
             return (pairp(args) &&
                 xaAirVOpTag(args.first) == "imm-sym" &&
                 pairp(dsts) &&
                 dsts.second == null &&
-                (xaAirVUniformDstsP(dsts, "val")) != null &&
-                (xaAirVOperandsTypedP(args.second, "val", valtbl, dataMap)) != null &&
-                (xaAirVBoxedCloTargetP(args, fnMap)) != null)
+                xaAirVUniformDstsP(dsts, "val") != null &&
+                xaAirVOperandsTypedP(args.second, "val", valtbl, dataMap) != null &&
+                xaAirVBoxedCloTargetP(args, fnMap) != null)
         }
         (op == "h.struct.new" || op == "h.struct.get") -> {
             return xaAirVStructTypingP(op, args, dsts, valtbl, dataMap)
         }
         op == "h.case" -> {
             return (pairp(args) &&
-                (xaAirVOpIsValP(args.first, valtbl, dataMap)) != null &&
-                (xaAirVUniformDstsP(dsts, "val")) != null)
+                xaAirVOpIsValP(args.first, valtbl, dataMap) != null &&
+                xaAirVUniformDstsP(dsts, "val") != null)
         }
         op == "h.catch.enter" -> {
             return (dsts == null && pairp(args) && args.second == null && xaAirVOpTag(args.first) == "blk-ref")
         }
         op == "h.catch.exit" -> {
-            return (dsts == null && (xaAirVOperandsTypedP(args, "val", valtbl, dataMap)) != null)
+            return (dsts == null && xaAirVOperandsTypedP(args, "val", valtbl, dataMap) != null)
         }
         op == "h.fuel" -> {
             return (dsts == null &&
-                (args == null || (xaAirVTypeIsP(xaAirVOpType(args.first, valtbl), "i64")) != null))
+                (args == null || xaAirVTypeIsP(xaAirVOpType(args.first, valtbl), "i64") != null))
         }
         (op == "h.arena.enter" || op == "l.spin-hint") -> {
             return (dsts == null && args == null)
         }
         op == "l.cycles" -> {
-            return (args == null &&
-                pairp(dsts) &&
-                dsts.second == null &&
-                (xaAirVUniformDstsP(dsts, "i64")) != null)
+            return (args == null && pairp(dsts) && dsts.second == null && xaAirVUniformDstsP(dsts, "i64") != null)
         }
         op == "l.cpu.has" -> {
             return (pairp(args) &&
                 xaAirVOpTag(args.first) == "imm-sym" &&
                 pairp(dsts) &&
                 dsts.second == null &&
-                (run {
+                run {
                     val ty = xaAirVDstType(dsts.first)
-                    ((xaAirVTypeIsP(ty, "b1")) != null || xaAirVRawIntTypeP(ty) != null)
-                }) != null)
+                    (xaAirVTypeIsP(ty, "b1") != null || xaAirVRawIntTypeP(ty) != null)
+                } != null)
         }
         else -> {
             return null
@@ -3251,7 +3295,7 @@ fun xaAirVCheckInstTyping(inst: Any?, valtbl: Any?, blocks: Any?, dataMap: Any?,
             )
         }
         xaAirVExtraTypingOpP(opstr) != null -> {
-            if ((xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) != null) {
+            if (xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap) != null) {
                 if (xaAirVAnyCallOpP(opstr) != null) {
                     return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
                 } else {
@@ -3290,10 +3334,10 @@ fun xaAirVCheckExtArgs(cargs: Any?, idx: Any?, nfixed: Any?, valtbl: Any?, fnNam
         val a = cargs.first
         val aty = xaAirVOpType(a, valtbl)
         val rawOk = (aty != null &&
-            ((xaAirVTypeIsP(aty, "i64")) != null ||
-                (xaAirVTypeIsP(aty, "ptr")) != null ||
-                (xaAirVTypeIsP(aty, "f64")) != null ||
-                (xaAirVTypeIsP(aty, "f32")) != null))
+            (xaAirVTypeIsP(aty, "i64") != null ||
+                xaAirVTypeIsP(aty, "ptr") != null ||
+                xaAirVTypeIsP(aty, "f64") != null ||
+                xaAirVTypeIsP(aty, "f32") != null))
         val e1 = run {
             if (rawOk != null) {
                 errs
@@ -3308,7 +3352,7 @@ fun xaAirVCheckExtArgs(cargs: Any?, idx: Any?, nfixed: Any?, valtbl: Any?, fnNam
             }
         }
         val e2 = run {
-            if (nfixed > 0L && idx >= nfixed && aty != null && (xaAirVTypeIsP(aty, "f32")) != null) {
+            if (nfixed > 0L && idx >= nfixed && aty != null && xaAirVTypeIsP(aty, "f32") != null) {
                 xaAirVPushErr(
                     e1,
                     fnName,
@@ -3342,10 +3386,10 @@ fun xaAirVCheckExtCall(args: Any?, dsts: Any?, valtbl: Any?, fnName: Any?, blkNa
             }
             pairp(dsts) -> {
                 val rty = xaAirVDstType(dsts.first)
-                if ((xaAirVTypeIsP(rty, "i64")) != null ||
-                    (xaAirVTypeIsP(rty, "ptr")) != null ||
-                    (xaAirVTypeIsP(rty, "f64")) != null ||
-                    (xaAirVTypeIsP(rty, "f32")) != null) {
+                if (xaAirVTypeIsP(rty, "i64") != null ||
+                    xaAirVTypeIsP(rty, "ptr") != null ||
+                    xaAirVTypeIsP(rty, "f64") != null ||
+                    xaAirVTypeIsP(rty, "f32") != null) {
                     e1
                 } else {
                     xaAirVPushErr(
@@ -3397,7 +3441,7 @@ fun xaAirVCheckRetTypes(targs: Any?, rets: Any?, varResults: Any?, idx: Any?, fn
                 if (aty == null ||
                     rty == null ||
                     !(xaAirTypeValidP(rty) != null) ||
-                    (xaAirTypeEqP(aty, rty)) != null) {
+                    xaAirTypeEqP(aty, rty) != null) {
                     if (aty == null && !(xaAirVOpTag(targs.first) == "var")) {
                         xaAirVPushErr(
                             errs,
@@ -3486,7 +3530,7 @@ fun xaAirVCheckSwitchArms(rest: Any?, seenKeys: Any?, fnName: Any?, blkName: Any
                 return xaAirVPushErr(errs, fnName, blkName, src, "switch arm must be sw-arm")
             } else {
                 val k = xaAirVOpArg1(a)
-                if ((xaSbHasP(k, seenKeys)) != null) {
+                if (xaSbHasP(k, seenKeys) != null) {
                     return xaAirVCheckSwitchArms(
                         rest.second,
                         seenKeys,
@@ -3514,9 +3558,9 @@ fun xaAirVParamsFeatMask(params: Any?, valtbl: Any?, mask: Any?): Any? {
         val facts = xaAirVParamFacts(p)
         val vty = xaAirVValType(nm, valtbl)
         val vfacts = xaAirVValFacts(nm, valtbl)
-        val b2 = if ((xaAirVTypeIsP(ty, "ptr")) != null || (xaAirVTypeIsP(vty, "ptr")) != null) 2L else 0L
-        val b4 = if ((xaAirVHasFactP(facts, "young")) != null || (xaAirVHasFactP(vfacts, "young")) != null) 4L else 0L
-        val b16 = if ((xaAirVHasFactP(facts, "unique")) != null || (xaAirVHasFactP(vfacts, "unique")) != null) 16L else 0L
+        val b2 = if (xaAirVTypeIsP(ty, "ptr") != null || xaAirVTypeIsP(vty, "ptr") != null) 2L else 0L
+        val b4 = if (xaAirVHasFactP(facts, "young") != null || xaAirVHasFactP(vfacts, "young") != null) 4L else 0L
+        val b16 = if (xaAirVHasFactP(facts, "unique") != null || xaAirVHasFactP(vfacts, "unique") != null) 16L else 0L
         return xaAirVParamsFeatMask(params.second, valtbl, mask or ((b2 or b4) or b16))
     }
 }
@@ -3530,8 +3574,8 @@ fun xaAirVRegCheckBlkParams(params: Any?, b: Any?, valtbl: Any?, seenDefs: Any?,
         val nm = xaAirVParamName(p)
         val ty = xaAirVParamType(p)
         val facts = xaAirVParamFacts(p)
-        val e0 = if (!((xaSbHasP(nm, seenDefs)) != null)) errs else xaAirVPushErr(errs, fnName, blkName, null, "Duplicate SSA definition of " + nm.toString())
-        val ns = if (!((xaSbHasP(nm, seenDefs)) != null)) xaSbPut(nm, listOf(ty, b, -1L), seenDefs) else seenDefs
+        val e0 = if (!(xaSbHasP(nm, seenDefs) != null)) errs else xaAirVPushErr(errs, fnName, blkName, null, "Duplicate SSA definition of " + nm.toString())
+        val ns = if (!(xaSbHasP(nm, seenDefs) != null)) xaSbPut(nm, listOf(ty, b, -1L), seenDefs) else seenDefs
         val e1 = run {
             if (xaAirTypeValidP(ty) != null) {
                 e0
@@ -3549,8 +3593,8 @@ fun xaAirVRegCheckBlkParams(params: Any?, b: Any?, valtbl: Any?, seenDefs: Any?,
         val ve = xaAirVValEntry(nm, valtbl)
         val e2u = run {
             if (b == 0L &&
-                ((xaAirVHasFactP(facts, "unique")) != null ||
-                    (ve != null && (xaAirVHasFactP(nth(2L, ve), "unique")) != null))) {
+                (xaAirVHasFactP(facts, "unique") != null ||
+                    (ve != null && xaAirVHasFactP(nth(2L, ve), "unique") != null))) {
                 xaAirVPushErr(
                     e2,
                     fnName,
@@ -3568,8 +3612,8 @@ fun xaAirVRegCheckBlkParams(params: Any?, b: Any?, valtbl: Any?, seenDefs: Any?,
                     xaAirVPushErr(e2u, fnName, blkName, null, "Block param missing from valtbl: " + nm.toString())
                 }
                 ((!(xaAirTypeValidP(ty) != null) ||
-                        !((xaAirTypeValidP(nth(1L, ve))) != null) ||
-                        (xaAirTypeEqP(ty, nth(1L, ve))) != null) &&
+                        !(xaAirTypeValidP(nth(1L, ve)) != null) ||
+                        xaAirTypeEqP(ty, nth(1L, ve)) != null) &&
                     nth(3L, ve) == b &&
                     (nth(4L, ve) < 0L || (nth(5L, ve)).toString() == "param")) -> {
                     e2u
@@ -3585,25 +3629,18 @@ fun xaAirVRegCheckBlkParams(params: Any?, b: Any?, valtbl: Any?, seenDefs: Any?,
                 }
             }
         }
-        val b2 = run {
-            if ((xaAirVTypeIsP(ty, "ptr")) != null ||
-                (ve != null && (xaAirVTypeIsP(nth(1L, ve), "ptr")) != null)) {
-                2L
-            } else {
-                0L
-            }
-        }
+        val b2 = if (xaAirVTypeIsP(ty, "ptr") != null || (ve != null && xaAirVTypeIsP(nth(1L, ve), "ptr") != null)) 2L else 0L
         val b4 = run {
-            if ((xaAirVHasFactP(facts, "young")) != null ||
-                (ve != null && (xaAirVHasFactP(nth(2L, ve), "young")) != null)) {
+            if (xaAirVHasFactP(facts, "young") != null ||
+                (ve != null && xaAirVHasFactP(nth(2L, ve), "young") != null)) {
                 4L
             } else {
                 0L
             }
         }
         val b16 = run {
-            if ((xaAirVHasFactP(facts, "unique")) != null ||
-                (ve != null && (xaAirVHasFactP(nth(2L, ve), "unique")) != null)) {
+            if (xaAirVHasFactP(facts, "unique") != null ||
+                (ve != null && xaAirVHasFactP(nth(2L, ve), "unique") != null)) {
                 16L
             } else {
                 0L
@@ -3622,8 +3659,8 @@ fun xaAirVRegCheckDsts(dsts: Any?, b: Any?, i: Any?, valtbl: Any?, seenDefs: Any
         val d = dsts.first
         val nm = xaAirVDstName(d)
         val ty = xaAirVDstType(d)
-        val e0 = if (!((xaSbHasP(nm, seenDefs)) != null)) errs else xaAirVPushErr(errs, fnName, blkName, src, "Duplicate SSA definition of " + nm.toString())
-        val ns = if (!((xaSbHasP(nm, seenDefs)) != null)) xaSbPut(nm, listOf(ty, b, i), seenDefs) else seenDefs
+        val e0 = if (!(xaSbHasP(nm, seenDefs) != null)) errs else xaAirVPushErr(errs, fnName, blkName, src, "Duplicate SSA definition of " + nm.toString())
+        val ns = if (!(xaSbHasP(nm, seenDefs) != null)) xaSbPut(nm, listOf(ty, b, i), seenDefs) else seenDefs
         val e1 = run {
             if (xaAirTypeValidP(ty) != null) {
                 e0
@@ -3644,8 +3681,8 @@ fun xaAirVRegCheckDsts(dsts: Any?, b: Any?, i: Any?, valtbl: Any?, seenDefs: Any
                     xaAirVPushErr(e1, fnName, blkName, src, "Dst variable missing from valtbl: " + nm.toString())
                 }
                 ((!(xaAirTypeValidP(ty) != null) ||
-                        !((xaAirTypeValidP(nth(1L, ve))) != null) ||
-                        (xaAirTypeEqP(ty, nth(1L, ve))) != null) &&
+                        !(xaAirTypeValidP(nth(1L, ve)) != null) ||
+                        xaAirTypeEqP(ty, nth(1L, ve)) != null) &&
                     nth(3L, ve) == b &&
                     nth(4L, ve) == i) -> {
                     e1
@@ -3655,16 +3692,9 @@ fun xaAirVRegCheckDsts(dsts: Any?, b: Any?, i: Any?, valtbl: Any?, seenDefs: Any
                 }
             }
         }
-        val b2 = run {
-            if ((xaAirVTypeIsP(ty, "ptr")) != null ||
-                (ve != null && (xaAirVTypeIsP(nth(1L, ve), "ptr")) != null)) {
-                2L
-            } else {
-                0L
-            }
-        }
-        val b4 = if (ve != null && (xaAirVHasFactP(nth(2L, ve), "young")) != null) 4L else 0L
-        val b16 = if (ve != null && (xaAirVHasFactP(nth(2L, ve), "unique")) != null) 16L else 0L
+        val b2 = if (xaAirVTypeIsP(ty, "ptr") != null || (ve != null && xaAirVTypeIsP(nth(1L, ve), "ptr") != null)) 2L else 0L
+        val b4 = if (ve != null && xaAirVHasFactP(nth(2L, ve), "young") != null) 4L else 0L
+        val b16 = if (ve != null && xaAirVHasFactP(nth(2L, ve), "unique") != null) 16L else 0L
         val nmask = fmask or ((b2 or b4) or b16)
         return xaAirVRegCheckDsts(dsts.second, b, i, valtbl, ns, nmask, fnName, blkName, src, e2)
     }
@@ -3677,7 +3707,7 @@ fun xaAirVCheckUniqueConstDsts(dsts: Any?, valtbl: Any?, fnName: Any?, blkName: 
     } else {
         val nm = xaAirVDstName(dsts.first)
         val facts = xaAirVValFacts(nm, valtbl)
-        if ((xaAirVHasFactP(facts, "unique")) != null) {
+        if (xaAirVHasFactP(facts, "unique") != null) {
             return xaAirVCheckUniqueConstDsts(
                 dsts.second,
                 valtbl,
@@ -3705,7 +3735,7 @@ fun xaAirVCheckUniqueNonallocDsts(dsts: Any?, opstr: Any?, valtbl: Any?, fnName:
     } else {
         val nm = xaAirVDstName(dsts.first)
         val facts = xaAirVValFacts(nm, valtbl)
-        if ((xaAirVHasFactP(facts, "unique")) != null) {
+        if (xaAirVHasFactP(facts, "unique") != null) {
             return xaAirVCheckUniqueNonallocDsts(
                 dsts.second,
                 opstr,
@@ -3813,14 +3843,14 @@ fun xaAirVCheckInstsStruct(insts: Any?, i: Any?, n: Any?, b: Any?, seenNonRefine
         val b4 = run {
             if (isPtrOp != null ||
                 xaAirVWbOpP(opstr) != null ||
-                (xaAirVHasFactP(facts, "young")) != null ||
+                xaAirVHasFactP(facts, "young") != null ||
                 (opstr == "h.refine" && xaAirVArgsHaveYoungFactP(args) != null)) {
                 4L
             } else {
                 0L
             }
         }
-        val b8 = if ((xaAirVConsumingOpP(opstr, flags, attrs)) != null) 8L else 0L
+        val b8 = if (xaAirVConsumingOpP(opstr, flags, attrs) != null) 8L else 0L
         val uniqueFactP = xaAirVHasFactP(facts, "unique")
         val b16 = if (uniqueFactP != null) 16L else 0L
         val nmask = fmask1 or ((b1 or b2) or ((b4 or b8) or (b16 or (b32 or b64))))
@@ -3852,7 +3882,7 @@ fun xaAirVCheckInstsStruct(insts: Any?, i: Any?, n: Any?, b: Any?, seenNonRefine
                         ea
                     }
                 }
-                !((xaAirVUniqueAllocInstP(opstr, args, attrs)) != null) -> {
+                !(xaAirVUniqueAllocInstP(opstr, args, attrs) != null) -> {
                     val ea = xaAirVCheckUniqueNonallocDsts(dsts, opstr, valtbl, fnName, blkName, src, e5)
                     if (uniqueFactP != null) {
                         xaAirVPushErr(ea, fnName, blkName, src, "Illegal unique fact on non-allocating op " + opstr)
@@ -3913,7 +3943,7 @@ fun xaAirVAllValTypesP(ts: Any?): Any? {
         ts == null -> {
             return true
         }
-        (xaAirVTypeIsP(ts.first, "val")) != null -> {
+        xaAirVTypeIsP(ts.first, "val") != null -> {
             return xaAirVAllValTypesP(ts.second)
         }
         else -> {
@@ -3982,7 +4012,7 @@ fun xaAirVCheckTailcallRg(rk: Any?, opstr: Any?, fnMap: Any?, fnRets: Any?, fnNa
             return xaAirVPushErr(errs, fnName, blkName, src, "Invalid ret-guard kind on " + opstr)
         }
         (vrP != null ||
-            !(pairp(fnRets) && fnRets.second == null && (xaAirVTypeIsP(fnRets.first, "val")) != null)) -> {
+            !(pairp(fnRets) && fnRets.second == null && xaAirVTypeIsP(fnRets.first, "val") != null)) -> {
             return xaAirVPushErr(
                 errs,
                 fnName,
@@ -4098,7 +4128,7 @@ fun xaAirVCheckTailcallTerm(term: Any?, opstr: Any?, args: Any?, valtbl: Any?, f
             }
         }
         (opstr == "tailcall.rt" && rgA != null) -> {
-            if ((xaAirVRtReturnsValP(cname, fnMap)) != null) {
+            if (xaAirVRtReturnsValP(cname, fnMap) != null) {
                 return ea
             } else {
                 return xaAirVPushErr(
@@ -4241,7 +4271,7 @@ fun xaAirVCheckTermStruct(term: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, 
                     val ea = run {
                         if (nargs == 3L) {
                             val cty = xaAirVOpType(args.first, valtbl)
-                            if (cty != null && (xaAirVTypeIsP(cty, "b1")) != null) {
+                            if (cty != null && xaAirVTypeIsP(cty, "b1") != null) {
                                 e2
                             } else {
                                 xaAirVPushErr(
@@ -4268,7 +4298,7 @@ fun xaAirVCheckTermStruct(term: Any?, blocks: Any?, blkidx: Any?, valtbl: Any?, 
                     if (pairp(args)) {
                         val sty = xaAirVOpType(args.first, valtbl)
                         val ea = run {
-                            if (sty != null && ((xaAirVTypeIsP(sty, "val")) != null || xaAirVRawIntTypeP(sty) != null)) {
+                            if (sty != null && (xaAirVTypeIsP(sty, "val") != null || xaAirVRawIntTypeP(sty) != null)) {
                                 e2
                             } else {
                                 xaAirVPushErr(
@@ -4403,7 +4433,7 @@ fun xaAirVCheckReqCapList(reqs: Any?, allowed: Any?, fnName: Any?, blkName: Any?
         val r = reqs.first
         when {
             numberp(r) -> {
-                if (r == 0L || (xaAirCapAllowedP(r, allowed)) != null) {
+                if (r == 0L || xaAirCapAllowedP(r, allowed) != null) {
                     return xaAirVCheckReqCapList(reqs.second, allowed, fnName, blkName, src, ctx, errs)
                 } else {
                     return xaAirVCheckReqCapList(
@@ -4440,7 +4470,7 @@ fun xaAirVCheckReqCapList(reqs: Any?, allowed: Any?, fnName: Any?, blkName: Any?
                     )
                 )
             }
-            (xaAirCapAllowedP(r.toString(), allowed)) != null -> {
+            xaAirCapAllowedP(r.toString(), allowed) != null -> {
                 return xaAirVCheckReqCapList(reqs.second, allowed, fnName, blkName, src, ctx, errs)
             }
             else -> {
@@ -4473,7 +4503,7 @@ fun xaAirVCheckCapAllowed(req: Any?, allowed: Any?, fnName: Any?, blkName: Any?,
         numberp(allowed) -> {
             when {
                 numberp(req) -> {
-                    if (req == 0L || (xaAirCapAllowedP(req, allowed)) != null) {
+                    if (req == 0L || xaAirCapAllowedP(req, allowed) != null) {
                         return errs
                     } else {
                         return xaAirVPushErr(
@@ -4489,7 +4519,7 @@ fun xaAirVCheckCapAllowed(req: Any?, allowed: Any?, fnName: Any?, blkName: Any?,
                     val mr = xaAirVCapsToMask(req, 0L, fnName, blkName, src, errs)
                     val rmask = mr.first
                     val e1 = mr.second
-                    if (rmask == 0L || (xaAirCapAllowedP(rmask, allowed)) != null) {
+                    if (rmask == 0L || xaAirCapAllowedP(rmask, allowed) != null) {
                         return e1
                     } else {
                         return xaAirVPushErr(
@@ -4513,7 +4543,7 @@ fun xaAirVCheckCapAllowed(req: Any?, allowed: Any?, fnName: Any?, blkName: Any?,
                                 xaCat4("Unknown capability ", req.toString(), " in ", ctx)
                             )
                         }
-                        (xaAirCapAllowedP(rmask, allowed)) != null -> {
+                        xaAirCapAllowedP(rmask, allowed) != null -> {
                             return errs
                         }
                         else -> {
@@ -4543,7 +4573,7 @@ fun xaAirVCheckCapAllowed(req: Any?, allowed: Any?, fnName: Any?, blkName: Any?,
                         xaCat4("Unknown capability ", req.toString(), " in ", ctx)
                     )
                 }
-                (xaAirCapAllowedP(req.toString(), allowed)) != null -> {
+                xaAirCapAllowedP(req.toString(), allowed) != null -> {
                     return errs
                 }
                 else -> {
@@ -4673,10 +4703,10 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
                 (opstr == "l.sym.addr" &&
                     pairp(args) &&
                     xaAirVOpTag(args.first) == "imm-sym" &&
-                    (run {
+                    run {
                         val sn = xaAirVOpArg1(args.first).toString()
-                        (sn.length >= 11L && (stringEqAt(sn, 0L, "__alien_cb_")) != null)
-                    }) != null)))
+                        (sn.length >= 11L && stringEqAt(sn, 0L, "__alien_cb_") != null)
+                    } != null)))
     }
     val e0 = run {
         if (privP == null && ffiI2pP == null && !((opFlags and 1024L) == 0L)) {
@@ -4907,7 +4937,7 @@ fun xaAirVHasBackEdgeP(rpo: Any?, succsM: Any?, rpoNum: Any?): Any? {
         val b = rpo.first
         val brpo = xaSbGetVal(b, rpoNum)
         val succs = xaSbGetVal(b, succsM)
-        if (succs != null && (xaAirVHasBackEdgeSuccs(succs, brpo, rpoNum)) != null) {
+        if (succs != null && xaAirVHasBackEdgeSuccs(succs, brpo, rpoNum) != null) {
             return true
         } else {
             return xaAirVHasBackEdgeP(rpo.second, succsM, rpoNum)
@@ -4920,7 +4950,7 @@ fun xaAirVCheckCapsAndEffects(fn: Any?, modAttrs: Any?, allowPrivP: Any?, fnMap:
     val fnName = xaAirFnName(fn)
     val blocks = xaAirFnBlocks(fn)
     val nb = xaAirVNblks(blocks)
-    val privP = (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null)
+    val privP = (allowPrivP != null && xaAirVHasAttrP(modAttrs, "privileged") != null)
     val fnCaps = xaAirFnCaps(fn)
     val declEff = run {
         val de = xaAirFnEffects(fn)
@@ -4933,7 +4963,7 @@ fun xaAirVCheckCapsAndEffects(fn: Any?, modAttrs: Any?, allowPrivP: Any?, fnMap:
     val res = xaAirVCapsEffBlks(blocks, 0L, nb, privP, fnCaps, fnMap, fnName, 0L, errs)
     val loopDiv = run {
         if ((xaAirVHasAttrP(xaAirFnAttrs(fn), "total")) == null &&
-            (xaAirVHasBackEdgeP(rpo, succsM, rpoNum)) != null) {
+            xaAirVHasBackEdgeP(rpo, succsM, rpoNum) != null) {
             64L
         } else {
             0L
@@ -4970,7 +5000,7 @@ fun xaAirVVerifyFnOpts(fn: Any?, modAttrs: Any?, fnMap: Any?, dataMap: Any?, all
     val fparams = xaAirFnParams(fn)
     val frets = xaAirFnRets(fn)
     val orderedVars = xaAirVOrderedVars(fn)
-    val privP = (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null)
+    val privP = (allowPrivP != null && xaAirVHasAttrP(modAttrs, "privileged") != null)
     val fattrs = xaAirFnAttrs(fn)
     val e0 = xaAirVCheckFnParams(fparams, emptyMap(), fnName, null)
     val e0p = xaAirVCheckExtraArgs(
@@ -4981,11 +5011,11 @@ fun xaAirVVerifyFnOpts(fn: Any?, modAttrs: Any?, fnMap: Any?, dataMap: Any?, all
         null,
         e0
     )
-    val e0a = if (privP == null && (xaAirVHasAttrP(fattrs, "noguard")) != null) xaAirVPushErr(e0p, fnName, null, null, "Function attr noguard requires privileged module") else e0p
-    val e0b = if (privP == null && (xaAirVHasAttrP(fattrs, "entry")) != null) xaAirVPushErr(e0a, fnName, null, null, "Function attr entry requires privileged module") else e0a
+    val e0a = if (privP == null && xaAirVHasAttrP(fattrs, "noguard") != null) xaAirVPushErr(e0p, fnName, null, null, "Function attr noguard requires privileged module") else e0p
+    val e0b = if (privP == null && xaAirVHasAttrP(fattrs, "entry") != null) xaAirVPushErr(e0a, fnName, null, null, "Function attr entry requires privileged module") else e0a
     val e0c = run {
         if (privP == null &&
-            ((xaAirVHasAttrP(fattrs, "hw-sha1")) != null || (xaAirVHasAttrP(fattrs, "a64-aead-hw")) != null)) {
+            (xaAirVHasAttrP(fattrs, "hw-sha1") != null || xaAirVHasAttrP(fattrs, "a64-aead-hw") != null)) {
             xaAirVPushErr(
                 e0b,
                 fnName,
@@ -5000,7 +5030,7 @@ fun xaAirVVerifyFnOpts(fn: Any?, modAttrs: Any?, fnMap: Any?, dataMap: Any?, all
     val e1a = xaAirVCheckFnRets(frets, 0L, fnName, e0c)
     val rmvc = xaAirVCountMvTypes(frets, 0L, 0L)
     val e1b = run {
-        if ((xaAirVHasAttrP(fattrs, "var-results")) != null &&
+        if (xaAirVHasAttrP(fattrs, "var-results") != null &&
             !(frets == listOf("val", "val", "val", "val", "val", "val", "val", "val"))) {
             xaAirVPushErr(
                 e1a,
@@ -5105,9 +5135,9 @@ fun xaAirVBuildDataMapOpts(dataList: Any?, dataMap: Any?, privP: Any?, errs: Any
         val kind = (nth(1L, d)).toString()
         val hasPl = (pairp(d.second) && pairp(d.second.second))
         val payload = if (hasPl != null) nth(2L, d) else null
-        val e1 = if (!((xaSbHasP(lbl, dataMap)) != null)) errs else xaAirVPushErr(errs, "<module>", null, null, "Duplicate data label " + lbl)
+        val e1 = if (!(xaSbHasP(lbl, dataMap) != null)) errs else xaAirVPushErr(errs, "<module>", null, null, "Duplicate data label " + lbl)
         val e2 = if (xaAirDataKindValidP(kind) != null || xaAirTypeValidP(kind) != null) e1 else xaAirVPushErr(e1, "<module>", null, null, xaCat4("Invalid data kind ", kind, " on ", lbl))
-        val e3 = if (hasPl == null || (xaAirVDataPayloadOkP(kind, payload)) != null) e2 else xaAirVPushErr(e2, "<module>", null, null, xaCat4("Invalid ", kind, " data payload on ", lbl))
+        val e3 = if (hasPl == null || xaAirVDataPayloadOkP(kind, payload) != null) e2 else xaAirVPushErr(e2, "<module>", null, null, xaCat4("Invalid ", kind, " data payload on ", lbl))
         val e4 = run {
             if (privP == null && kind == "raw") {
                 xaAirVPushErr(
@@ -5137,7 +5167,7 @@ fun xaAirVBuildFnMap(funcs: Any?, fnMap: Any?, errs: Any?): Any? {
     } else {
         val fn = funcs.first
         val nm = xaAirFnName(fn)
-        if (!((xaSbHasP(nm, fnMap)) != null)) {
+        if (!(xaSbHasP(nm, fnMap) != null)) {
             return xaAirVBuildFnMap(funcs.second, xaSbPut(nm, fn, fnMap), errs)
         } else {
             return xaAirVBuildFnMap(
@@ -5163,10 +5193,10 @@ fun xaAirVCheckEntryNamesLoop(xs: Any?, fnName: Any?, fnMap: Any?, seenAliases: 
         when {
             (stringp(x) || symbolp(x)) -> {
                 val anm = if (stringp(x)) x else symbolToString(x)
-                val e1 = if (!((xaSbHasP(anm, seenAliases)) != null)) errs else xaAirVPushErr(errs, fnName, null, null, "Duplicate entry alias " + anm)
-                val e2 = if (!((xaSbHasP(anm, fnMap)) != null)) e1 else xaAirVPushErr(e1, fnName, null, null, "Entry alias collides with function name " + anm)
+                val e1 = if (!(xaSbHasP(anm, seenAliases) != null)) errs else xaAirVPushErr(errs, fnName, null, null, "Duplicate entry alias " + anm)
+                val e2 = if (!(xaSbHasP(anm, fnMap) != null)) e1 else xaAirVPushErr(e1, fnName, null, null, "Entry alias collides with function name " + anm)
                 val e3 = if (xaAirVReservedEntryLblP(anm) == null) e2 else xaAirVPushErr(e2, fnName, null, null, "Entry alias collides with reserved label " + anm)
-                val nsa = if (!((xaSbHasP(anm, seenAliases)) != null)) xaSbPut(anm, true, seenAliases) else seenAliases
+                val nsa = if (!(xaSbHasP(anm, seenAliases) != null)) xaSbPut(anm, true, seenAliases) else seenAliases
                 return xaAirVCheckEntryNamesLoop(xs.second, fnName, fnMap, nsa, e3)
             }
             (pairp(x) && xaAirProperListP(x) != null) -> {
@@ -5234,8 +5264,8 @@ fun xaAirVerifyModExtOpts(mod: Any?, allowPrivP: Any?, extSigs: Any?): Any? {
     val funcs = xaAirModFuncs(mod)
     val modAttrs = xaAirModAttrs(mod)
     val dataList = xaAirModData(mod)
-    val ep = if (allowPrivP == null && (xaAirVHasAttrP(modAttrs, "privileged")) != null) listOf("[AIR verify] " + xaAirModName(mod).toString() + ": Module declares privileged attr without allow-privileged-p") else null
-    val modPrivP = (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null)
+    val ep = if (allowPrivP == null && xaAirVHasAttrP(modAttrs, "privileged") != null) listOf("[AIR verify] " + xaAirModName(mod).toString() + ": Module declares privileged attr without allow-privileged-p") else null
+    val modPrivP = (allowPrivP != null && xaAirVHasAttrP(modAttrs, "privileged") != null)
     val dmRes = xaAirVBuildDataMapOpts(dataList, emptyMap(), modPrivP, ep)
     val dataMap = dmRes.first
     val e0 = dmRes.second

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3019,4 +3019,123 @@ def xa_air_wproof_ipa_st_p():
         if pairp(lr_r)
         else None
     )
+
+# True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+def xa_air_v_fcmp_pred_ok_p(pred) -> bool:
+    p = string_downcase(str(pred))
+    return (
+        al_equal(p, "eq") or
+        (
+            al_equal(p, "ne") or
+            (
+                al_equal(p, "lt") or
+                (
+                    al_equal(p, "le") or
+                    (
+                        al_equal(p, "gt") or
+                        (
+                            al_equal(p, "ge") or
+                            (
+                                al_equal(p, "oeq") or
+                                (
+                                    al_equal(p, "one") or
+                                    (
+                                        al_equal(p, "olt") or
+                                        (
+                                            al_equal(p, "ole") or
+                                            (
+                                                al_equal(p, "ogt") or
+                                                (
+                                                    al_equal(p, "oge") or
+                                                    (
+                                                        al_equal(p, "ueq") or
+                                                        (
+                                                            al_equal(p, "une") or
+                                                            (
+                                                                al_equal(p, "ult") or
+                                                                (
+                                                                    al_equal(p, "ule") or
+                                                                    (
+                                                                        al_equal(p, "ugt") or
+                                                                        (
+                                                                            al_equal(p, "uge") or
+                                                                            (
+                                                                                al_equal(p, "ord") or
+                                                                                (
+                                                                                    al_equal(p, "uno") or
+                                                                                    (
+                                                                                        al_equal(p, "==") or
+                                                                                        (
+                                                                                            al_equal(p, "!=") or
+                                                                                            (al_equal(p, "<") or (al_equal(p, "<=") or (al_equal(p, ">") or al_equal(p, ">="))))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
+def xa_air_v_check_idx_tail(rem, has_val_p, valtbl, fn_name, blk_name, src, opstr, errs):
+    nrem = xa_list_len(rem)
+    has_sc = al_bool((nrem >= (4 if al_truthy(has_val_p) else 3)))
+    has_off = al_bool((nrem >= (5 if al_truthy(has_val_p) else 4)))
+    sty = (xa_air_v_op_type(nth(2, rem), valtbl) if al_truthy(has_sc) else None)
+    oty = (xa_air_v_op_type(nth(3, rem), valtbl) if al_truthy(has_off) else None)
+    e1 = (
+        errs
+        if ((not al_truthy(has_sc)) or ((not (sty is None)) and al_truthy(xa_air_v_type_is_p(sty, "i64"))))
+        else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " scale must be i64"))
+    )
+    if ((not al_truthy(has_off)) or
+        ((not (oty is None)) and al_truthy(xa_air_v_type_is_p(oty, "i64")))):
+        return e1
+    else:
+        return xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " offset must be i64"))
+
+# Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules.
+def xa_air_v_check_mut_base(base_op, priv_p, fn_name, blk_name, src, opstr, errs):
+    if ((priv_p is None) and al_eq(xa_air_v_op_tag(base_op), sym("imm-data"))):
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " illegal on immutable static data base"))
+    else:
+        return errs
+
+# Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands).
+def xa_air_v_check_fcmp(args, ndsts, d0ty, valtbl, fn_name, blk_name, src, errs):
+    has_p = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+    rem = (tail(args) if al_truthy(has_p) else args)
+    a0ty = (xa_air_v_op_type(nth(0, rem), valtbl) if pairp(rem) else None)
+    a1ty = (xa_air_v_op_type(nth(1, rem), valtbl) if (pairp(rem) and pairp(tail(rem))) else None)
+    e0 = (
+        errs
+        if ((not al_truthy(has_p)) or al_truthy(xa_air_v_fcmp_pred_ok_p(xa_air_v_op_arg1(head(args)))))
+        else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp unknown predicate")
+    )
+    e1 = (
+        e0
+        if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1")))
+        else xa_air_v_push_err(e0, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst")
+    )
+    if (al_truthy(xa_air_v_float_type_p(a0ty)) and
+        al_truthy(xa_air_v_float_type_p(a1ty)) and
+        al_truthy(xa_air_type_eq_p(a0ty, a1ty))):
+        return e1
+    else:
+        return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands")
 
