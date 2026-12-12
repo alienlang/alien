@@ -2344,13 +2344,13 @@
 ;;; 8g. General-purpose 4-lane AVX2 u64 load-prep + serial scalar fold analyzer
 ;;; ============================================================================
 
-;; Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+;; Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 (def xa-be-x64-lf-count-refs (ir lh (n i64)) -> i64
   (if (null ir) n
     (let* ((ins (car ir)) (op (car ins))
            (hit (cond
-                  ((or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) lh))
-                  ((or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (nth 1 ins) lh))
+                  ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16)) (equal (nth 2 ins) lh))
+                  ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47)) (equal (nth 1 ins) lh))
                   (t nil))))
       (xa-be-x64-lf-count-refs (cdr ir) lh (if hit (fx+ n 1) n)))))
 
