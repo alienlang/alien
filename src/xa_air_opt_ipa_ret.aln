@@ -1727,13 +1727,18 @@
                         ((and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i)
                               (xa-air-l-fixnum-fits (xa-air-v-op-arg1 (car as))))
                          (list "range" (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (car as))))
+                        ((and (equal op "l.fix.word") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                              (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car as)))
+                              (fx= (fxand (xa-air-v-op-arg1 (car as)) 7) 0)
+                              (xa-air-l-fixnum-fits (/ (xa-air-v-op-arg1 (car as)) 8)))
+                         (let ((kv (/ (xa-air-v-op-arg1 (car as)) 8))) (list "range" kv kv)))
                         (t (xa-air-opt-h-def-proven-fact op as))))
                   (fs1 (if (null pf) fs (xa-air-opt-facts-add fs pf))))
              (if (and (pairp pf) (equal (car pf) "range")) (xa-air-opt-facts-add fs1 "fix") fs1))
            fs)))
       (t nil))))
 
-(def- xa-air-opt-ll-facts-cover-p (need have)
+(def xa-air-opt-ll-facts-cover-p (need have)
   (cond
     ((null need) t)
     ((xa-air-opt-licm-facts-sub-p (list (car need)) have) (xa-air-opt-ll-facts-cover-p (cdr need) have))
@@ -1931,7 +1936,7 @@
           cfn)))))
 
 ;; Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-(def- xa-air-opt-ll-fn-loop (fn cands (rem i64) (budget i64))
+(def xa-air-opt-ll-fn-loop (fn cands (rem i64) (budget i64))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx<= rem 0) (fx<= budget 0) (fx> nb 190))
       fn

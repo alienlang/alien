@@ -663,6 +663,114 @@
       (progn (print "[PASS] R2 hardening: r2u big-const, rec-tc arena, pp-r2 Rules 13/17/18, physics2d -O2 --verify-ir") 0)
       (progn (print-err (cat "[FAIL] R2 hardening: r2=" (str (at r2 0)) " rp=" (str (at rp 0)) " u13=" (at u13 1) " u17a=" (at u17a 1) " u18=" (at u18 1))) 1))))
 
+(def- run-awfy-r3-soundness-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-aln (cat work "/r3_edge.aln"))
+         (f-o1 (cat work "/r3_edge_o1"))
+         (f-o2 (cat work "/r3_edge_o2"))
+         (f-oob (cat work "/r3_oob.aln"))
+         (f-oob-o2 (cat work "/r3_oob_o2"))
+         (f-ovf (cat work "/r3_ovf.aln"))
+         (f-ovf-o2 (cat work "/r3_ovf_o2"))
+         (src (cat
+                ;; 1. R3-W1A multi-backedge cbound IV + R3-W1C latch fallthrough
+                "(def- mbe-loop (v i acc)\n"
+                "  (if (fx>= i 16) acc\n"
+                "    (if (fx= (fxand i 1) 0)\n"
+                "      (mbe-loop v (fx+ i 1) (fx+ acc (i32-vec-ref v i)))\n"
+                "      (mbe-loop v (fx+ i 3) (fx+ acc (fx* 2 (i32-vec-ref v i)))))))\n"
+                ;; 2. R3-W4A wrap-cse + R3-W4D win-guard + R3-W6A dom-sar3 (valid negative wrap & struct fields)
+                "(def- struct-sum (v idx)\n"
+                "  (let* ((a (i32-vec-ref v idx))\n"
+                "         (b (i32-vec-ref v (fx+ idx 3)))\n"
+                "         (c (i32-vec-ref v (fx+ idx 4)))\n"
+                "         (d (i32-vec-ref v (fx+ idx 2))))\n"
+                "    (fx+ (fx+ a b) (fx+ c d))))\n"
+                ;; 3. R3-W5A dom-ule split + oob complement + R3-W5C dead-storex
+                "(def- bounce-loop (b i n cnt)\n"
+                "  (if (fx>= i n) (list b cnt)\n"
+                "    (let* ((idx (fx* i 4))\n"
+                "           (xv (i32-vec-ref b (fx+ idx 2))) (yv (i32-vec-ref b (fx+ idx 3)))\n"
+                "           (x (fx+ (i32-vec-ref b idx) xv)) (y (fx+ (i32-vec-ref b (fx+ idx 1)) yv)))\n"
+                "      (if (and (fx>= x 0) (fx<= x 500) (fx>= y 0) (fx<= y 500))\n"
+                "        (let* ((b1 (i32-vec-set b idx x)) (b2 (i32-vec-set b1 (fx+ idx 1) y)))\n"
+                "          (bounce-loop b2 (fx+ i 1) n cnt))\n"
+                "        (let* ((bx (cond ((fx> x 500) 500) ((fx< x 0) 0) (t x)))\n"
+                "               (by (cond ((fx> y 500) 500) ((fx< y 0) 0) (t y)))\n"
+                "               (ax (if (fx< xv 0) (fx- 0 xv) xv)) (ay (if (fx< yv 0) (fx- 0 yv) yv))\n"
+                "               (nxv (cond ((fx> x 500) (fx- 0 ax)) ((fx< x 0) ax) (t xv)))\n"
+                "               (nyv (cond ((fx> y 500) (fx- 0 ay)) ((fx< y 0) ay) (t yv)))\n"
+                "               (b1 (i32-vec-set b idx bx)) (b2 (i32-vec-set b1 (fx+ idx 1) by))\n"
+                "               (b3 (i32-vec-set b2 (fx+ idx 2) nxv)) (b4 (i32-vec-set b3 (fx+ idx 3) nyv)))\n"
+                "          (bounce-loop b4 (fx+ i 1) n (fx+ cnt 1)))))))\n"
+                ;; 4. R3-W5D i32 bitwise range closure (INT32_MIN/INT32_MAX exact) + R3-W5E pred-st-fwd + R3-W5B len-ret prop
+                "(def- touch-keep (st k)\n"
+                "  (i32-vec-set st 0 (fxor (i32-vec-ref st 0) k)))\n"
+                "(def- run-fsm (st i n acc)\n"
+                "  (if (fx>= i n) acc\n"
+                "    (let* ((cur (i32-vec-ref st 2))\n"
+                "           (st2 (cond ((fx= (fxand cur 1) 0) (i32-vec-set st 2 (fx+ cur 1)))\n"
+                "                      ((fx= (fxand cur 3) 1) (let ((s (touch-keep st 2))) (i32-vec-set s 2 (fx+ cur 2))))\n"
+                "                      (t (i32-vec-set st 2 (fx+ cur 1)))))\n"
+                "           (nxt (i32-vec-ref st2 2))\n"
+                "           (w (fxxor (fxshr (i32-vec-ref st2 1) 1) 53256))\n"
+                "           (st3 (i32-vec-set st2 1 w)))\n"
+                "      (run-fsm st3 (fx+ i 1) n (fx+ acc (fx+ nxt w))))))\n"
+                ;; 5. User-defined `__pwf` name collision negative test (must NOT assume constant len or i32 range!)
+                "(def user-fake__pwf (v k) (fx+ (len v) (i32-vec-ref v k)))\n"
+                "(def- fill-v (v i) (if (fx< i 24) (fill-v (i32-vec-set v i (fx+ i 1)) (fx+ i 1)) v))\n"
+                "(let* ((v (fill-v (i32-vec-make 24 0) 0))\n"
+                "       (b0 (i32-vec-make 16 0))\n"
+                "       (b1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b0 0 495) 1 200) 2 10) 3 5))\n"
+                "       (b2 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b1 4 100) 5 5) 6 3) 7 -10))\n"
+                "       (b3 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b2 8 2) 9 498) 10 -7) 11 9))\n"
+                "       (b4 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b3 12 200) 13 200) 14 4) 15 -4))\n"
+                "       (br (bounce-loop b4 0 4 0)) (b (nth 0 br)) (bc (nth 1 br))\n"
+                "       (st (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 0 -2147483648) 1 2147483647) 2 0))\n"
+                "       (vshort (i32-vec-make 3 9)))\n"
+                "  (print (cat (str (mbe-loop v 0 0)) \",\" (str (struct-sum v 2)) \",\" (str (struct-sum v -5)) \",\"\n"
+                "              (str bc) \",\" (str (i32-vec-ref b 0)) \",\" (str (i32-vec-ref b 2)) \",\" (str (i32-vec-ref b 7)) \",\"\n"
+                "              (str (i32-vec-ref b 8)) \",\" (str (i32-vec-ref b 9)) \",\" (str (i32-vec-ref b 10)) \",\" (str (i32-vec-ref b 11)) \",\"\n"
+                "              (str (run-fsm st 0 8 0)) \",\" (str (user-fake__pwf v 5)) \",\" (str (user-fake__pwf vshort 2)))))\n"))
+         ;; 6. OOB trap preservation on win-guard `lim < span` (must trap!)
+         (oob-src (cat
+                    "(def- wg-oob (v idx)\n"
+                    "  (fx+ (fx+ (i32-vec-ref v idx) (i32-vec-ref v (fx+ idx 1)))\n"
+                    "       (fx+ (i32-vec-ref v (fx+ idx 2)) (i32-vec-ref v (fx+ idx 3)))))\n"
+                    "(print (wg-oob (i32-vec-make 2 1) 0))\n"))
+         ;; 7. i32 overflow trap preservation (`2147483647 + 1` must trap!)
+         (ovf-src (cat
+                    "(def- i32-ovf (v)\n"
+                    "  (let ((v1 (i32-vec-set v 0 (fx+ (i32-vec-ref v 0) 1)))) (i32-vec-ref v1 0)))\n"
+                    "(let ((v (i32-vec-make 4 2147483647))) (print (i32-ovf v)))\n"))
+         (_ (write-file f-aln src))
+         (_ (write-file f-oob oob-src))
+         (_ (write-file f-ovf ovf-src))
+         (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-aln "--out-elf" f-o2) ""))
+         (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
+         (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
+         (roob (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-oob "--out-elf" f-oob-o2) ""))
+         (xoob (if (fx= (at roob 0) 0) (sh/exec-cmd (list f-oob-o2) "") (list 0 "" "")))
+         (rovf (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-ovf "--out-elf" f-ovf-o2) ""))
+         (xovf (if (fx= (at rovf 0) 0) (sh/exec-cmd (list f-ovf-o2) "") (list 0 "" "")))
+         ;; 8. x64 peephole unit checks: Rule 19 abs fusion (fire vs live-c block) & Rule 14b/20 upper-lane deadness!
+         (u19a (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                  "(((1 10 2) (61 10) (28 2 2) (140 \"s\" 9) (141 9) (28 9 9) (1 0 2) (76 \"ne\" 0 10) (10 0 0) (21)))") ""))
+         (u19b (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                  "(((1 10 2) (61 10) (28 2 2) (140 \"s\" 9) (141 9) (28 9 9) (1 0 2) (76 \"ne\" 0 10) (22 0 9) (21)))") ""))
+         (u14b (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                  "(((152 0 1) (90 0 0) (99 0 2) (21)))") ""))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0)
+                  (equal (at x1 1) (at x2 1))
+                  (fx= (at roob 0) 0) (not (fx= (at xoob 0) 0))
+                  (fx= (at rovf 0) 0) (not (fx= (at xovf 0) 0))
+                  (fx= (at u19a 0) 0) (fx>= (string-find (at u19a 1) "(76 \"s\" 0 2)" 0) 0)
+                  (fx= (at u19b 0) 0) (fx>= (string-find (at u19b 1) "(140 \"s\" 9)" 0) 0)
+                  (fx= (at u14b 0) 0) (fx>= (string-find (at u14b 1) "(152 0 1)" 0) 0))))
+    (if ok
+      (progn (print (cat "[PASS] AWFY R3 soundness: mbe-iv, win-guard+dom-sar3+wrap(-5), bounce-ule+dead-storex, i32-bit+pred-st-fwd, fake__pwf, OOB+ovf traps, pp-r2 14b/19 (" (s/trim (at x2 1)) ")")) 0)
+      (progn (print-err (cat "[FAIL] AWFY R3 soundness: x1=" (at x1 1) " x2=" (at x2 1) " oob=" (str (at xoob 0)) " ovf=" (str (at xovf 0)) " u19a=" (at u19a 1) " u19b=" (at u19b 1) " u14b=" (at u14b 1))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -682,7 +790,8 @@
          (raw2 (run-awfy-r2-soundness-tests work))
          (raw3 (run-awfy-r2-edge-tests work))
          (raw4 (run-awfy-r2-r600-tests work))
+         (raw5 (run-awfy-r3-soundness-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) raw4)))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 raw5))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
