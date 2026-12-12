@@ -91,6 +91,31 @@
     (ne-swap-s2 s (fx+ i 2) lim (fx+ acc (byte s i)))
     acc))
 
+;; Raw i64 spill slots live solely across a non-local `catch-return` (`h.catch.enter` + `lea-rip` handler) must
+;; never be eliminated by cross-block spill-slot DSE when the normal path exits without reading them.
+(def raw-catch-dse ((s str) (flag i64)) -> i64
+  (let* ((a0 (bytes-u32-at s 0))
+         (a1 (bytes-u32-at s 4))
+         (a2 (bytes-u32-at s 8))
+         (a3 (bytes-u32-at s 12))
+         (a4 (bytes-u32-at s 16))
+         (a5 (bytes-u32-at s 20))
+         (a6 (bytes-u32-at s 24))
+         (a7 (bytes-u32-at s 28))
+         (a8 (bytes-u32-at s 32))
+         (a9 (bytes-u32-at s 36))
+         (a10 (bytes-u32-at s 40))
+         (a11 (bytes-u32-at s 44))
+         (v (catch-return
+              (let ((f (lambda () (return-val 123))))
+                (if (fx= flag 0) (f) nil)
+                nil))))
+    (if (null v)
+      0
+      (fx+ v (fx+ (fx+ (fx+ (i64-popcnt a0) (i64-popcnt a1)) (fx+ (i64-popcnt a2) (i64-popcnt a3)))
+                  (fx+ (fx+ (fx+ (i64-popcnt a4) (i64-popcnt a5)) (fx+ (i64-popcnt a6) (i64-popcnt a7)))
+                       (fx+ (fx+ (i64-popcnt a8) (i64-popcnt a9)) (fx+ (i64-popcnt a10) (i64-popcnt a11)))))))))
+
 ;; Build a string of `n` repeating ASCII bytes starting at `base` using an affine `!strbuf`.
 (def fill-str ((out !strbuf) (i i64) (n i64) (base i64)) -> str
   (if (fx>= i n) (strbuf-to-str out)
@@ -111,5 +136,7 @@
          (r6 (list (catch-only-raw 1 2 3 4 5 6 4.0 1) (catch-only-raw 1 2 3 4 5 6 4.0 0)))
          ;; eq->uge / ne->ult fast-clone & negative-b0 / empty / swapped-operand slow-path parity.
          (r7 (list (eq-loop-s1 s280 0 16 0) (eq-loop-s1 s280 -4 12 0) (eq-loop-s1 s280 12 12 7)
-                   (ne-swap-s2 s280 0 20 0) (ne-swap-s2 s280 20 20 5))))
-    (list r1 r2 r3 r4 r5 r6 r7)))
+                   (ne-swap-s2 s280 0 20 0) (ne-swap-s2 s280 20 20 5)))
+         (r8 (list (raw-catch-dse "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl" 0)
+                   (raw-catch-dse "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl" 1))))
+    (list r1 r2 r3 r4 r5 r6 r7 r8)))
