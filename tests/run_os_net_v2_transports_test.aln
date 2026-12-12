@@ -645,6 +645,11 @@
         (ck "reject > 125 B control frame -> ERR_NET_PROTO" (err-eq-p (wsc/os-net-ws-decoder-feed d0 f-big-ctrl) "ERR_NET_PROTO"))
         (ck "reject invalid UTF-8 across split scalars -> ERR_NET_PROTO"
             (err-eq-p (wsc/os-net-ws-decoder-feed d0 (cat f-bad-u1 f-bad-u2)) "ERR_NET_PROTO"))
+        (ck "fail-fast reject split invalid 2nd UTF-8 byte (ED A0 / E0 80 / F0 80 / F4 90) on fragment 1"
+            (and (err-eq-p (wsc/os-net-ws-decoder-feed d0 (bs (list 1 2 237 160))) "ERR_NET_PROTO")
+                 (err-eq-p (wsc/os-net-ws-decoder-feed d0 (bs (list 1 2 224 128))) "ERR_NET_PROTO")
+                 (err-eq-p (wsc/os-net-ws-decoder-feed d0 (bs (list 1 2 240 128))) "ERR_NET_PROTO")
+                 (err-eq-p (wsc/os-net-ws-decoder-feed d0 (bs (list 1 2 244 144))) "ERR_NET_PROTO")))
         (ck "legal split UTF-8 + interleaved Ping decoded" split-ok)
         (ck "exact max_resp_bytes quota including 6 B envelope" exact-q-ok)
         (ck "0-byte text/binary < 6 B -> ERR_LIMIT" zero-text-lt6-err)
