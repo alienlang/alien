@@ -42,12 +42,18 @@
   ;; The default permits a 128^2 bicubic grid or a dense 400-center RBF fit.
   (def interp-default-limits () -> InterpLimits (make-interplimits 1048576))
 
-  ;; Private unforgeable seal token for validated Spline1D instances (impossible to fabricate via parse-lisp).
-  (def- spline-seal-token () -> i64 0)
+  ;; Private unforgeable challenge/reply tokens for Spline1D closure seals (never exported or stored in user structs).
+  (type SplineKey (fn () i64))
 
-  ;; Bound seal tying a validated Spline1D to its exact immutable fields, giving O(1) validation on every query.
-  (struct SplineSeal
-    (token (fn () i64))
+  ;; Private challenge key passed only by spline-valid? into a Spline1D's closure seal.
+  (def- spline-key () -> i64 1)
+
+  ;; Private reply key returned inside SplineProof only when challenge key and every field match.
+  (def- spline-ok () -> i64 2)
+
+  ;; Private proof record returned by a validated Spline1D's seal closure (never stored directly on Spline1D).
+  (struct SplineProof
+    (ok SplineKey)
     (knots f64-vec)
     (coefs f64-vec)
     (mode sym)
@@ -55,6 +61,8 @@
     (samples f64-vec)
     (xexp int)
     (yexp int))
+
+  (type SplineSealFn (fn (SplineKey f64-vec f64-vec sym InterpLimits f64-vec int int) (? SplineProof)))
 
   ;; Knots, PPoly coefficients (descending powers) and samples; mode controls behavior off the knot domain. All three
   ;; live in the exact power-of-two frame x 2^-xexp, y 2^-yexp, which is the identity for data of ordinary magnitude.
@@ -66,12 +74,19 @@
     (samples f64-vec)
     (xexp int)
     (yexp int)
-    (seal SplineSeal))
+    (seal SplineSealFn))
 
-  ;; Builds a sealed Spline1D whose immutable fields are bound to our private seal token.
+  ;; Builds a sealed Spline1D whose closure seal binds our private challenge/reply keys to every immutable field.
   (def- build-sealed-spline ((x f64-vec) (c f64-vec) (mode sym) (limits InterpLimits)
                              (y f64-vec) (ex int) (ey int)) -> Spline1D
-    (make-spline1d x c mode limits y ex ey (make-splineseal spline-seal-token x c mode limits y ex ey)))
+    (let* ((proof (make-splineproof spline-ok x c mode limits y ex ey))
+           (seal (lambda ((k SplineKey) (x2 f64-vec) (c2 f64-vec) (m2 sym) (l2 InterpLimits)
+                          (y2 f64-vec) (ex2 int) (ey2 int)) -> (? SplineProof)
+                   (if (and (eq k spline-key) (eq x2 x) (eq c2 c) (eq m2 mode)
+                            (eq l2 limits) (eq y2 y) (eq ex2 ex) (eq ey2 ey))
+                     proof
+                     nil))))
+      (make-spline1d x c mode limits y ex ey seal)))
 
   ;; Backward-compatible test for ordinary end-polynomial extrapolation.
   (def (spline1d-extrapolate a) ((sp a)) -> bool
@@ -224,19 +239,25 @@
   (def interp-scaled ((v f64-vec) (e int)) -> f64-vec
     (if (and (fixnump e) (fx>= e -1152) (fx<= e 1152)) (scaled v (fx+ e 0)) (f64-vec-make 0 0.0)))
 
-  ;; Verifies a Spline1D in O(1) via its unforgeable bound seal; forged parse-lisp vectors fail immediately.
+  ;; Verifies a Spline1D in O(1) via its unforgeable closure seal; forged or seal-transplanted structs fail closed.
   (def- (spline-valid? a) ((sp a)) -> bool
-    (and (vecp sp) (fx= (len sp) 9) (eq (slot sp 0) '__struct_interp_spline/spline1d)
-         (let ((sl (slot sp 8)))
-           (and (splineseal-p sl)
-                (eq (splineseal-token sl) spline-seal-token)
-                (eq (splineseal-knots sl) (slot sp 1))
-                (eq (splineseal-coefs sl) (slot sp 2))
-                (eq (splineseal-mode sl) (slot sp 3))
-                (eq (splineseal-limits sl) (slot sp 4))
-                (eq (splineseal-samples sl) (slot sp 5))
-                (eq (splineseal-xexp sl) (slot sp 6))
-                (eq (splineseal-yexp sl) (slot sp 7))))))
+    (if (and (vecp sp) (fx= (len sp) 9) (eq (slot sp 0) '__struct_interp_spline/spline1d))
+      (let ((sl (slot sp 8)) (x (slot sp 1)) (c (slot sp 2)) (m (slot sp 3))
+            (l (slot sp 4)) (y (slot sp 5)) (ex (slot sp 6)) (ey (slot sp 7)))
+        (if (and (functionp sl) (f64-vecp x) (f64-vecp c) (symbolp m)
+                 (interplimits-p l) (f64-vecp y) (fixnump ex) (fixnump ey))
+          (let ((pr (funcall sl spline-key x c m l y ex ey)))
+            (and (splineproof-p pr)
+                 (eq (splineproof-ok pr) spline-ok)
+                 (eq (splineproof-knots pr) x)
+                 (eq (splineproof-coefs pr) c)
+                 (eq (splineproof-mode pr) m)
+                 (eq (splineproof-limits pr) l)
+                 (eq (splineproof-samples pr) y)
+                 (eq (splineproof-xexp pr) ex)
+                 (eq (splineproof-yexp pr) ey)))
+          nil))
+      nil))
 
   ;; Legacy inspection returns the physical knots, or an empty vector for a malformed record, not a raise.
   (def (spline1d-x a) ((sp a)) -> f64-vec
@@ -285,38 +306,38 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) without dx/sl temp buffers,
-  ;; carrying x[i], y[i], d[i] in registers and using one reciprocal per interval.
+  ;; using exact IEEE division to preserve bit-exact power-of-two scale invariance.
   (def- hermite-coefs-direct ((x &f64-vec) (y &f64-vec) (d &f64-vec) (c !f64-vec)
                               (i i64) (m i64) (xi f64) (yi f64) (di f64)) -> f64-vec
     (if (fx>= i m)
       c
       (let* ((i1 (fx+ i 1))
              (xn (f64-vec-ref x i1)) (yn (f64-vec-ref y i1)) (dn (f64-vec-ref d i1))
-             (ih (f64/ 1.0 (f64- xn xi)))
-             (s (f64* (f64- yn yi) ih))
-             (tt (f64* (f64- (f64+ di dn) (f64* 2.0 s)) ih))
+             (h (f64- xn xi))
+             (s (f64/ (f64- yn yi) h))
+             (tt (f64/ (f64- (f64+ di dn) (f64* 2.0 s)) h))
              (k (fxshl i 2)))
         (hermite-coefs-direct x y d
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
-            k (f64* tt ih))
-            (fx+ k 1) (f64- (f64* (f64- s di) ih) tt))
+            k (f64/ tt h))
+            (fx+ k 1) (f64- (f64/ (f64- s di) h) tt))
             (fx+ k 2) di)
             (fx+ k 3) yi)
           i1 m xn yn dn))))
 
-  ;; Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) using one reciprocal per interval.
+  ;; Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) using exact IEEE division.
   (def- hermite-coefs ((y f64-vec) (d f64-vec) (dx f64-vec) (sl f64-vec) (c !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m)
       c
-      (let* ((ih (f64/ 1.0 (f64-vec-ref dx i)))
+      (let* ((h (f64-vec-ref dx i))
              (s (f64-vec-ref sl i))
              (di (f64-vec-ref d i))
-             (tt (f64* (f64- (f64+ di (f64-vec-ref d (fx+ i 1))) (f64* 2.0 s)) ih))
+             (tt (f64/ (f64- (f64+ di (f64-vec-ref d (fx+ i 1))) (f64* 2.0 s)) h))
              (k (fxshl i 2)))
         (hermite-coefs y d dx sl
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
-            k (f64* tt ih))
-            (fx+ k 1) (f64- (f64* (f64- s di) ih) tt))
+            k (f64/ tt h))
+            (fx+ k 1) (f64- (f64/ (f64- s di) h) tt))
             (fx+ k 2) di)
             (fx+ k 3) (f64-vec-ref y i))
           (fx+ i 1) m))))
@@ -728,34 +749,26 @@
          (vec hp d (f64+ (f64* (f64* (f64/ hl d) hl) (f64-vec-ref sl (fx- n 3)))
                          (f64* (f64* (f64/ (f64+ (f64* 2.0 d) hl) d) hp) (f64-vec-ref sl (fx- n 2)))))))))
 
-  ;; Fused interior-row build + Thomas forward sweep storing inverse diagonals in idg and carrying h0 and sl[i-1]
-  ;; in registers so the serial recurrence performs only 2 vector loads per row and zero divisions in back substitution.
-  (def- cubic-solve! ((dx &f64-vec) (sl &f64-vec) (idg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
-                      (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64) (h0 f64) (s0 f64) (idp f64) (rp f64)) -> f64-vec
+  ;; Fused interior-row build + Thomas forward sweep using exact IEEE division and carrying h0, sl[i-1],
+  ;; dp and rp in registers so power-of-two scaling is bit-for-bit invariant.
+  (def- cubic-solve! ((dx &f64-vec) (sl &f64-vec) (dg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
+                      (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64) (h0 f64) (s0 f64) (dp f64) (rp f64)) -> f64-vec
     (if (fx>= i nm1)
-      (let* ((w (f64* rr1 idp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
-        (cubic-bwd-inv! dx idg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 vn))
+      (let* ((w (f64/ rr1 dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+        (cubic-bwd! dx dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 vn))
       (let* ((h1 (f64-vec-ref dx i)) (s1 (f64-vec-ref sl i))
-             (w (f64* h1 idp))
+             (w (f64/ h1 dp))
              (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
-             (id1 (f64/ 1.0 d1))
              (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
              (r1 (f64- ri (f64* w rp))))
-        (cubic-solve! dx sl (f64-vec-set idg i id1) (f64-vec-set rhs i r1) (fx+ i 1) nm1 sup0 rr0 rr1 rr2 h0 h1 s1 id1 r1))))
-
-  ;; In-place division-free Thomas back substitution on rhs using pre-inverted diagonals idg (i == 0 hoisted out).
-  (def- cubic-bwd-inv! ((dx &f64-vec) (idg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (nx f64)) -> !f64-vec
-    (if (fx<= i 0)
-      (if (fx= i 0) (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref idg 0))) rhs)
-      (let ((v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64-vec-ref dx (fx- i 1)) nx)) (f64-vec-ref idg i))))
-        (cubic-bwd-inv! dx idg (f64-vec-set rhs i v) (fx- i 1) sup0 v))))
+        (cubic-solve! dx sl (f64-vec-set dg i d1) (f64-vec-set rhs i r1) (fx+ i 1) nm1 sup0 rr0 rr1 rr2 h0 h1 s1 d1 r1))))
 
   ;; In-place Thomas back substitution directly on `rhs` using implicit `sup[i] = (if i==0 sup0 dx[i-1])`,
   ;; eliminating the separate output vector allocation `s`.
   (def- cubic-bwd! ((dx &f64-vec) (dg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (nx f64)) -> !f64-vec
-    (if (fx< i 0) rhs
-      (let* ((si (if (fx= i 0) sup0 (f64-vec-ref dx (fx- i 1))))
-             (v (f64/ (f64- (f64-vec-ref rhs i) (f64* si nx)) (f64-vec-ref dg i))))
+    (if (fx<= i 0)
+      (if (fx= i 0) (f64-vec-set rhs 0 (f64/ (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))) rhs)
+      (let ((v (f64/ (f64- (f64-vec-ref rhs i) (f64* (f64-vec-ref dx (fx- i 1)) nx)) (f64-vec-ref dg i))))
         (cubic-bwd! dx dg (f64-vec-set rhs i v) (fx- i 1) sup0 v))))
 
   ;; Solves the CubicSpline slope system from precomputed dx and sl with 2 workspace vectors instead of 7.
@@ -774,10 +787,9 @@
                (rr (right-row rk2 rv2 x y dx sl n))
                (d0 (f64+ (at lr 0) 0.0)) (sup0 (f64+ (at lr 1) 0.0)) (r0 (f64+ (at lr 2) 0.0))
                (rr0 (f64+ (at rr 0) 0.0)) (rr1 (f64+ (at rr 1) 0.0)) (rr2 (f64+ (at rr 2) 0.0))
-               (id0 (f64/ 1.0 d0))
-               ((dg0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 id0))
+               ((dg0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 d0))
                ((rhs0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 r0)))
-          (cubic-solve! dx sl dg0 rhs0 1 nm1 sup0 rr0 rr1 rr2 sup0 (f64-vec-ref dx 0) (f64-vec-ref sl 0) id0 r0)))))
+          (cubic-solve! dx sl dg0 rhs0 1 nm1 sup0 rr0 rr1 rr2 sup0 (f64-vec-ref dx 0) (f64-vec-ref sl 0) d0 r0)))))
 
   ;; Node slopes of the scipy CubicSpline with boundary kinds lk/rk (0 not-a-knot, 1 first, 2 second derivative)
   ;; and values lv/rv on validated knots.
@@ -788,33 +800,32 @@
       (node-slopes-with x y dx sl lk lv rk rv)))
 
   ;; Direct dx/sl-free Thomas forward sweep over (x, y): verifies strict knot monotonicity inline while eliminating
-  ;; the tridiagonal system into idg (reciprocals) and rhs, then transitions straight to division-free back-sub.
-  (def- cubic-solve-direct! ((x &f64-vec) (y &f64-vec) (idg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
+  ;; the tridiagonal system into dg and rhs with exact IEEE division, then transitions straight to back-sub.
+  (def- cubic-solve-direct! ((x &f64-vec) (y &f64-vec) (dg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
                              (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64)
-                             (xi f64) (yi f64) (h0 f64) (s0 f64) (idp f64) (rp f64)) -> f64-vec
+                             (xi f64) (yi f64) (h0 f64) (s0 f64) (dp f64) (rp f64)) -> f64-vec
     (if (fx>= i nm1)
-      (let* ((w (f64* rr1 idp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
-        (cubic-bwd-direct! x idg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 (f64-vec-ref x (fx- nm1 1)) vn))
+      (let* ((w (f64/ rr1 dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+        (cubic-bwd-direct! x dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 (f64-vec-ref x (fx- nm1 1)) vn))
       (let* ((i1 (fx+ i 1)) (xn (f64-vec-ref x i1)) (h1 (f64- xn xi)))
         (if (not (and (finite-p h1) (f64> h1 0.0)))
           (f64-vec-make 0 0.0)
           (let* ((yn (f64-vec-ref y i1))
                  (s1 (f64/ (f64- yn yi) h1))
-                 (w (f64* h1 idp))
+                 (w (f64/ h1 dp))
                  (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
-                 (id1 (f64/ 1.0 d1))
                  (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
                  (r1 (f64- ri (f64* w rp))))
-            (cubic-solve-direct! x y (f64-vec-set idg i id1) (f64-vec-set rhs i r1) i1 nm1
-                                 sup0 rr0 rr1 rr2 h0 xn yn h1 s1 id1 r1))))))
+            (cubic-solve-direct! x y (f64-vec-set dg i d1) (f64-vec-set rhs i r1) i1 nm1
+                                 sup0 rr0 rr1 rr2 h0 xn yn h1 s1 d1 r1))))))
 
-  ;; Division-free Thomas back substitution reading x[i-1] directly (no dx temp array, i == 0 hoisted out).
-  (def- cubic-bwd-direct! ((x &f64-vec) (idg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (xi f64) (nx f64)) -> !f64-vec
+  ;; Thomas back substitution reading x[i-1] directly (no dx temp array, exact IEEE division, i == 0 hoisted out).
+  (def- cubic-bwd-direct! ((x &f64-vec) (dg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (xi f64) (nx f64)) -> !f64-vec
     (if (fx<= i 0)
-      (if (fx= i 0) (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref idg 0))) rhs)
+      (if (fx= i 0) (f64-vec-set rhs 0 (f64/ (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))) rhs)
       (let* ((xp (f64-vec-ref x (fx- i 1)))
-             (v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref idg i))))
-        (cubic-bwd-direct! x idg (f64-vec-set rhs i v) (fx- i 1) sup0 xp v))))
+             (v (f64/ (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref dg i))))
+        (cubic-bwd-direct! x dg (f64-vec-set rhs i v) (fx- i 1) sup0 xp v))))
 
   ;; Direct boundary row coefficients (diag sup/sub rhs) for left end without dx/sl temp vectors (n >= 4).
   (def- left-row-direct ((kind i64) (v f64) (x &f64-vec) (y &f64-vec) (h0 f64) (h1 f64) (s0 f64) (s1 f64))
@@ -856,10 +867,9 @@
                (s0 (f64/ (f64- y1 y0) h0)) (s1 (f64/ (f64- y2 y1) h1)))
           (mv-let (d0 sup0 r0) (left-row-direct lk (bc-frame lk lv 0 ey) x yn h0 h1 s0 s1)
             (mv-let (rr0 rr1 rr2) (right-row-direct rk (bc-frame rk rv 0 ey) x yn n hp hl)
-              (let* ((id0 (f64/ 1.0 d0))
-                     (d (cubic-solve-direct! x yn (f64-vec-set (f64-vec-make n 0.0) 0 id0)
-                                             (f64-vec-set (f64-vec-make n 0.0) 0 r0)
-                                             1 (fx- n 1) sup0 rr0 rr1 rr2 sup0 x1 y1 h0 s0 id0 r0)))
+              (let ((d (cubic-solve-direct! x yn (f64-vec-set (f64-vec-make n 0.0) 0 d0)
+                                            (f64-vec-set (f64-vec-make n 0.0) 0 r0)
+                                            1 (fx- n 1) sup0 rr0 rr1 rr2 sup0 x1 y1 h0 s0 d0 r0)))
                 (cond
                   ((not (fx= (f64-vec-len d) n))
                    (if (vec-finite? x)

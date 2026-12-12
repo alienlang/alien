@@ -294,8 +294,8 @@
            (g5 (fifth-step a g4)) (g6 (fifth-step a g5)) (g7 (fifth-step a g6)))
       (fifth-step a g7)))
 
-  ;; err^(-1/5) for a positive finite err (the scipy RK45 step factor exponent); extreme err is first scaled by an
-  ;; exact 2^(+-100) so 1 / err neither overflows nor goes subnormal. +Inf for 0, NaN for negative or non-finite err.
+  ;; err^(-1/5) for a positive finite err (the scipy RK45 step factor exponent), accurate to < 1e-15 across
+  ;; the entire binary64 range; extreme err is first scaled by exact 2^(+-100). +Inf for 0, NaN otherwise.
   (def inv-fifth-root ((err f64)) -> f64
     (cond
       ((f64= err 0.0) (inf-f64))
@@ -304,8 +304,10 @@
        (let* ((g0 (cond ((f64< err 0.10) 1.85) ((f64< err 0.35) 1.38) ((f64< err 0.85) 1.12) (t 0.94)))
               (g02 (f64* g0 g0)) (u0 (f64* err (f64* (f64* g02 g02) g0)))
               (g1 (f64* g0 (f64/ (f64+ (f64* 2.0 u0) 3.0) (f64+ (f64* 3.0 u0) 2.0))))
-              (g12 (f64* g1 g1)) (u1 (f64* err (f64* (f64* g12 g12) g1))))
-         (f64* g1 (f64/ (f64+ (f64* 2.0 u1) 3.0) (f64+ (f64* 3.0 u1) 2.0)))))
+              (g12 (f64* g1 g1)) (u1 (f64* err (f64* (f64* g12 g12) g1)))
+              (g2 (f64* g1 (f64/ (f64+ (f64* 2.0 u1) 3.0) (f64+ (f64* 3.0 u1) 2.0))))
+              (g22 (f64* g2 g2)) (u2 (f64* err (f64* (f64* g22 g22) g2))))
+         (f64* g2 (f64/ (f64+ (f64* 2.0 u2) 3.0) (f64+ (f64* 3.0 u2) 2.0)))))
       ((f64< err 1.0e-300) (f64* (inv-fifth-core (f64* err 1.2676506002282294e30)) 1048576.0))
       ((f64> err 1.0e300) (f64* (inv-fifth-core (f64* err 7.888609052210118e-31)) 9.5367431640625e-7))
       (t (inv-fifth-core err))))
