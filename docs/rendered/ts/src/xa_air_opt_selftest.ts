@@ -1155,7 +1155,13 @@ function xaAirOptStLStrengthChecks(lver: unknown, fnLs: unknown, fnLc: unknown, 
       )
     ), "l-bypass-mod64-shift-count-only"),
     xaAirOptStCheck((al_bool((!(fnLvc === null))) && al_bool((al_len(xaAirFnBlocks(fnLvc)) === 1n))), "l-valbits-nil-prune"),
-    xaAirOptStCheck((al_bool((!(fnSum2 === null))) && al_bool((xaAirOptStCountOp(fnSum2, "l.val.bits") === 2n))), "e2e-sum2-const-valbits"),
+    xaAirOptStCheck((
+      al_bool((!(fnSum2 === null))) &&
+      (
+        al_bool((xaAirOptStCountOp(fnSum2, "l.val.bits") === 1n)) &&
+        al_bool((xaAirOptStCountOp(fnSum2, "l.add.ovf") === 0n))
+      )
+    ), "e2e-sum2-const-valbits"),
     xaAirOptStCheck((
       al_bool((!(fnLud === null))) &&
       (

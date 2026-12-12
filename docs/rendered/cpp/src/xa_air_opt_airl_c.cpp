@@ -1657,12 +1657,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto nb = al_len(blks);
     const auto self_nm = al_str(xa_air_fn_name(fn));
     const auto caller_vt = xa_air_fn_valtbl(fn);
+    const auto caller_bi = xa_air_fn_blkidx(fn);
     const auto rets = xa_air_fn_rets(fn);
     const auto caller_ret = al_if((al_is_pair(rets) && al_is_null(al_tail(rets))), [&]() { return al_str(al_head(rets)); }, [&]() { return nullptr; });
     const auto pfx0 = xa_air_opt_l_sl_fresh_pfx(
       "_sl",
-      al_map_keys(caller_vt),
-      al_map_keys(xa_air_fn_blkidx(fn)),
+      al_if(al_is_null(caller_vt), [&]() { return nullptr; }, [&]() { return al_map_keys(caller_vt); }),
+      al_if(al_is_null(caller_bi), [&]() { return nullptr; }, [&]() { return al_map_keys(caller_bi); }),
       int64_t{0}
     );
     const auto r = xa_air_opt_l_sl_blks(
@@ -2126,10 +2127,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto self_nm = al_str(xa_air_fn_name(fn));
     const auto rets = xa_air_fn_rets(fn);
     const auto cret = al_if((al_is_pair(rets) && al_is_null(al_tail(rets))), [&]() { return al_str(al_head(rets)); }, [&]() { return nullptr; });
+    const auto vt = xa_air_fn_valtbl(fn);
+    const auto bi = xa_air_fn_blkidx(fn);
     const auto pfx0 = xa_air_opt_l_sl_fresh_pfx(
       "_lp",
-      al_map_keys(xa_air_fn_valtbl(fn)),
-      al_map_keys(xa_air_fn_blkidx(fn)),
+      al_if(al_is_null(vt), [&]() { return nullptr; }, [&]() { return al_map_keys(vt); }),
+      al_if(al_is_null(bi), [&]() { return nullptr; }, [&]() { return al_map_keys(bi); }),
       int64_t{0}
     );
     const auto r = xa_air_opt_l_sl_tl_scan(

@@ -2476,7 +2476,20 @@ fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, f
         val s2 = xaAirOptLoopGood("l.gt", lc.first, lim, lc.second, fx)
         val dv = if (!(iv[15] != null) || c == 1L) Pair(null, s2) else xaAirOptLoopSemit(s2, "lv_dv", "i64", "l.and", listOf(tc.first, listOf("imm-i", c - 1L)), fx)
         val s3 = if (dv.first == null) dv.second else xaAirOptLoopGood("l.eq", dv.first, listOf("imm-i", 0L), dv.second, fx)
-        val t0S8 = (pval != null && c == 8L && iv[4] == "lt" && b0.first == listOf("imm-i", 0L))
+        val limT0 = run {
+            val lv = xaAirOptLoopImm(lim)
+            if (numberp(lv)) {
+                (lv % 8L) == 0L
+            } else {
+                xaAirOptTag0I64P(iv[4], fx)
+            }
+        }
+        val t0S8 = (pval != null &&
+            c == 8L &&
+            !(iv[13] != null) &&
+            iv[14] == 0L &&
+            b0.first == listOf("imm-i", 0L) &&
+            limT0 != null)
         val lm1 = if (t0S8 != null) null else xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", listOf(lim, listOf("imm-i", 1L)), fx)
         val p2 = (!(t0S8 != null) && c > 1L && (c and (c - 1L)) == 0L)
         val np2 = (!(t0S8 != null) && trapOk != null && !(p2 != null) && c > (if (pval != null) 8L else 1L))

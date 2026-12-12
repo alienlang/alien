@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 141 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3515,65 +3515,6 @@ func xaAirPwfPtwOpsHitBlkP(ops any, b0n any) any {
 		return xaAirPwfPtwOpsHitBlkP(alCons(nth(2, alHead(ops)), alTail(ops)), b0n)
 	} else {
 		return xaAirPwfPtwOpsHitBlkP(alTail(ops), b0n)
-	}
-}
-
-// so `b0 & 7 == 0`), `c == 8`, and the original limit `iv-lim` is `(l.shl _ 3)` (also `lim & 7 == 0`),
-// `((lim - 1) - b0) & 7 == 7` identically in mod-8 arithmetic, so `xhi` simplifies directly to `lim - 8`.
-func xaAirOptLoopXhi(pval any, c any, b0 any, lim any, ivLim any, s3 any, fx_2 any) any {
-	p2 := ((c > 1) && ((c & alWrap((c - 1))) == 0))
-	t0S8 := alAnd(
-		pval,
-		func() any {
-			return alAnd(
-				(c == 8),
-				func() any {
-					return alAnd(
-						alEqual(xaAirOptLoopDefOp(ivLim, fx_2), "l.shl"),
-						func() any {
-							return func() any {
-								la := xaAirOptLoopDefArgs(ivLim, fx_2)
-								return (pairp(la) && pairp(alTail(la)) && alEqual(xaAirOptLoopImm(nth(1, la)), 3))
-							}()
-						},
-					)
-				},
-			)
-		},
-	)
-	if alTruthy(t0S8) {
-		return xaAirOptLoopSemit(s3, "lv_xh", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 8}}, fx_2)
-	} else {
-		lm1 := xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx_2)
-		rd := func() any { if alTruthy(p2) { return xaAirOptLoopSemit(alTail(lm1), "lv_rd", "i64", "l.sub", []any{alHead(lm1), b0}, fx_2) }; return lm1 }()
-		rm := func() any {
-			if alTruthy(p2) {
-				return xaAirOptLoopSemit(
-					alTail(rd),
-					"lv_rm",
-					"i64",
-					"l.and",
-					[]any{alHead(rd), []any{alSym("imm-i"), alWrap((c - 1))}},
-					fx_2,
-				)
-			} else {
-				return rd
-			}
-		}()
-		if alTruthy(p2) {
-			return xaAirOptLoopSemit(alTail(rm), "lv_xh", "i64", "l.sub", []any{alHead(lm1), alHead(rm)}, fx_2)
-		} else if alTruthy(pval) {
-			return xaAirOptLoopSemit(
-				alTail(lm1),
-				"lv_xh",
-				"i64",
-				"l.and",
-				[]any{alHead(lm1), []any{alSym("imm-i"), -8}},
-				fx_2,
-			)
-		} else {
-			return lm1
-		}
 	}
 }
 

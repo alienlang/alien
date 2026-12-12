@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 141 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 140 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4548,101 +4548,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
   } else {
     return xa_air_pwf_ptw_ops_hit_blk_p(al_tail(ops), b0n);
-  }
-}
-
-/// so `b0 & 7 == 0`), `c == 8`, and the original limit `iv-lim` is `(l.shl _ 3)` (also `lim & 7 == 0`),
-/// `((lim - 1) - b0) & 7 == 7` identically in mod-8 arithmetic, so `xhi` simplifies directly to `lim - 8`.
-[[nodiscard]] AlVal xa_air_opt_loop_xhi(auto pval, auto c, auto b0, auto lim, auto iv_lim, auto s3, auto fx) {
-  const auto p2 = ((c > int64_t{1}) && ((c & al_fx_sub(c, int64_t{1})) == int64_t{0}));
-  const auto t0_s8 = al_and(
-    pval,
-    [&]() -> AlVal {
-      return al_and(
-        (c == int64_t{8}),
-        [&]() -> AlVal {
-          return al_and(
-            al_equal(xa_air_opt_loop_def_op(iv_lim, fx), "l.shl"),
-            [&]() -> AlVal {
-              return [&]() -> AlVal {
-                const auto la = xa_air_opt_loop_def_args(iv_lim, fx);
-                return (al_is_pair(la) &&
-                  al_is_pair(al_tail(la)) &&
-                  al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, la)), int64_t{3}));
-              }();
-            }
-          );
-        }
-      );
-    }
-  );
-  if (al_truthy(t0_s8)) {
-    return xa_air_opt_loop_semit(
-      s3,
-      "lv_xh",
-      "i64",
-      "l.sub",
-      al_list(lim, al_list(al_sym("imm-i"), int64_t{8})),
-      fx
-    );
-  } else {
-    const auto lm1 = xa_air_opt_loop_semit(
-      s3,
-      "lv_lm1",
-      "i64",
-      "l.sub",
-      al_list(lim, al_list(al_sym("imm-i"), int64_t{1})),
-      fx
-    );
-    const auto rd = [&]() -> AlVal {
-      if (al_truthy(p2)) {
-        return xa_air_opt_loop_semit(
-          al_tail(lm1),
-          "lv_rd",
-          "i64",
-          "l.sub",
-          al_list(al_head(lm1), b0),
-          fx
-        );
-      } else {
-        return lm1;
-      }
-    }();
-    const auto rm = [&]() -> AlVal {
-      if (al_truthy(p2)) {
-        return xa_air_opt_loop_semit(
-          al_tail(rd),
-          "lv_rm",
-          "i64",
-          "l.and",
-          al_list(al_head(rd), al_list(al_sym("imm-i"), al_fx_sub(c, int64_t{1}))),
-          fx
-        );
-      } else {
-        return rd;
-      }
-    }();
-    if (al_truthy(p2)) {
-      return xa_air_opt_loop_semit(
-        al_tail(rm),
-        "lv_xh",
-        "i64",
-        "l.sub",
-        al_list(al_head(lm1), al_head(rm)),
-        fx
-      );
-    } else if (al_truthy(pval)) {
-      return xa_air_opt_loop_semit(
-        al_tail(lm1),
-        "lv_xh",
-        "i64",
-        "l.and",
-        al_list(al_head(lm1), al_list(al_sym("imm-i"), int64_t{-8})),
-        fx
-      );
-    } else {
-      return lm1;
-    }
   }
 }
 

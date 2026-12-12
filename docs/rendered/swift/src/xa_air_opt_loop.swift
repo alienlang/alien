@@ -2161,7 +2161,20 @@ func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ 
         let s2 = xaAirOptLoopGood("l.gt", lc.0, lim, lc.1, fx)
         let dv = ((!(iv[15] != nil) || c == 1) ? (nil, s2) : xaAirOptLoopSemit(s2, "lv_dv", "i64", "l.and", [tc.0, ["imm-i", c - 1]], fx))
         let s3 = (dv.0 == nil ? dv.1 : xaAirOptLoopGood("l.eq", dv.0, ["imm-i", 0], dv.1, fx))
-        let t0S8 = (pval != nil && c == 8 && iv[4] == "lt" && b0.0 == ["imm-i", 0])
+        let limT0 = ({
+            let lv = xaAirOptLoopImm(lim)
+            if numberp(lv) {
+                return (lv % 8) == 0
+            } else {
+                return xaAirOptTag0I64P(iv[4], fx)
+            }
+        }())
+        let t0S8 = (pval != nil &&
+            c == 8 &&
+            !(iv[13] != nil) &&
+            iv[14] == 0 &&
+            b0.0 == ["imm-i", 0] &&
+            limT0 != nil)
         let lm1 = (t0S8 != nil ? nil : xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", [lim, ["imm-i", 1]], fx))
         let p2 = (!(t0S8 != nil) && c > 1 && (c & (c - 1)) == 0)
         let np2 = (!(t0S8 != nil) && trapOk != nil && !(p2 != nil) && c > ((pval != nil ? 8 : 1)))

@@ -1891,8 +1891,20 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok):
             if (head(dv) is None)
             else xa_air_opt_loop_good("l.eq", head(dv), [sym("imm-i"), 0], tail(dv), fx)
         )
+        lim_t0 = (
+            lambda lv:
+                (al_bool(al_num_eq((lv % 8), 0)) if numberp(lv) else xa_air_opt_tag0_i64_p(iv[4], fx))
+        )(xa_air_opt_loop_imm(lim))
         t0_s8 = (
-            (al_bool(al_num_eq(c, 8)) and (al_equal(iv[4], "lt") and al_equal(head(b0), [sym("imm-i"), 0])))
+            (
+                (
+                    ((lim_t0 if al_equal(head(b0), [sym("imm-i"), 0]) else None) if al_num_eq(iv[14], 0) else None)
+                    if (not al_truthy(iv[13]))
+                    else None
+                )
+                if al_num_eq(c, 8)
+                else None
+            )
             if al_truthy(pval)
             else None
         )

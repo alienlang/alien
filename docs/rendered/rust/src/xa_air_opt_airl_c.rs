@@ -1031,9 +1031,10 @@ fn xa_air_opt_l_sl_inline_fn(fn_: Val, cands: Val) -> Val {
         let nb = blks.len();
         let self_nm = xa_air_fn_name(fn_).to_string();
         let caller_vt = xa_air_fn_valtbl(fn_);
+        let caller_bi = xa_air_fn_blkidx(fn_);
         let rets = xa_air_fn_rets(fn_);
         let caller_ret = (if (pairp(rets) && tail(rets).is_none()) { head(rets).to_string() } else { None });
-        let pfx0 = xa_air_opt_l_sl_fresh_pfx("_sl", map_keys(caller_vt), map_keys(xa_air_fn_blkidx(fn_)), 0);
+        let pfx0 = xa_air_opt_l_sl_fresh_pfx("_sl", (if caller_vt.is_none() { None } else { map_keys(caller_vt) }), (if caller_bi.is_none() { None } else { map_keys(caller_bi) }), 0);
         let r = xa_air_opt_l_sl_blks(blks, 0, nb, cands, self_nm, caller_vt, caller_ret, pfx0, HashMap::new(), 0, None, None);
         if (nth(2, r)).is_none() {
             fn_
@@ -1404,7 +1405,9 @@ fn xa_air_opt_l_sl_tail_loop_fn(fn_: Val, lcands: Val) -> Val {
         let self_nm = xa_air_fn_name(fn_).to_string();
         let rets = xa_air_fn_rets(fn_);
         let cret = (if (pairp(rets) && tail(rets).is_none()) { head(rets).to_string() } else { None });
-        let pfx0 = xa_air_opt_l_sl_fresh_pfx("_lp", map_keys(xa_air_fn_valtbl(fn_)), map_keys(xa_air_fn_blkidx(fn_)), 0);
+        let vt = xa_air_fn_valtbl(fn_);
+        let bi = xa_air_fn_blkidx(fn_);
+        let pfx0 = xa_air_opt_l_sl_fresh_pfx("_lp", (if vt.is_none() { None } else { map_keys(vt) }), (if bi.is_none() { None } else { map_keys(bi) }), 0);
         let r = xa_air_opt_l_sl_tl_scan(blks, 0, nb, lcands, self_nm, cret, pfx0, nb, 0, None, None, None);
         if (nth(2, r)).is_none() {
             fn_

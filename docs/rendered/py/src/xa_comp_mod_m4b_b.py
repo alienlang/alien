@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2650,16 +2650,8 @@ def xa_air_opt_loop_pre_b0_imm(lp, iv, fx):
         return None
     else:
         kv0 = xa_air_opt_l_hconst_fix(eop, fx[2], fx[0])
-        kv = (
-            kv0
-            if (not (kv0 is None))
-            else (
-                xa_air_opt_l_range_singleton(xa_air_v_val_facts(xa_air_v_op_arg1(eop), fx[2]))
-                if (al_eq(xa_air_v_op_tag(eop), sym("var")) and
-                    al_truthy(xa_air_opt_l_val_has_fix_p(eop, fx[2], fx[0])))
-                else None
-            )
-        )
+        kv = (kv0 if (not (kv0 is None)) else (xa_air_opt_l_range_singleton(xa_air_v_val_facts(xa_air_v_op_arg1(eop), fx[2])) if (al_eq(xa_air_v_op_tag(eop), sym("var")) and
+            al_truthy(xa_air_opt_l_val_has_fix_p(eop, fx[2], fx[0]))) else None))
         if (kv is None):
             return None
         else:
@@ -3015,54 +3007,6 @@ def xa_air_pwf_ptw_ops_hit_blk_p(ops, b0n):
         return xa_air_pwf_ptw_ops_hit_blk_p(cons(nth(2, head(ops)), tail(ops)), b0n)
     else:
         return xa_air_pwf_ptw_ops_hit_blk_p(tail(ops), b0n)
-
-# so `b0 & 7 == 0`), `c == 8`, and the original limit `iv-lim` is `(l.shl _ 3)` (also `lim & 7 == 0`),
-# `((lim - 1) - b0) & 7 == 7` identically in mod-8 arithmetic, so `xhi` simplifies directly to `lim - 8`.
-def xa_air_opt_loop_xhi(pval, c, b0, lim, iv_lim, s3, fx):
-    p2 = (al_bool((c > 1)) and al_bool(al_num_eq((c & al_wrap((c - 1))), 0)))
-    t0_s8 = (
-        (
-            (
-                (
-                    lambda la:
-                        (pairp(la) and (pairp(tail(la)) and al_equal(xa_air_opt_loop_imm(nth(1, la)), 3)))
-                )(xa_air_opt_loop_def_args(iv_lim, fx))
-                if al_equal(xa_air_opt_loop_def_op(iv_lim, fx), "l.shl")
-                else None
-            )
-            if al_num_eq(c, 8)
-            else None
-        )
-        if al_truthy(pval)
-        else None
-    )
-    if al_truthy(t0_s8):
-        return xa_air_opt_loop_semit(s3, "lv_xh", "i64", "l.sub", [lim, [sym("imm-i"), 8]], fx)
-    else:
-        lm1 = xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", [lim, [sym("imm-i"), 1]], fx)
-        rd = (
-            xa_air_opt_loop_semit(tail(lm1), "lv_rd", "i64", "l.sub", [head(lm1), b0], fx)
-            if al_truthy(p2)
-            else lm1
-        )
-        rm = (
-            xa_air_opt_loop_semit(
-                tail(rd),
-                "lv_rm",
-                "i64",
-                "l.and",
-                [head(rd), [sym("imm-i"), al_wrap((c - 1))]],
-                fx
-            )
-            if al_truthy(p2)
-            else rd
-        )
-        if al_truthy(p2):
-            return xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", [head(lm1), head(rm)], fx)
-        elif al_truthy(pval):
-            return xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8]], fx)
-        else:
-            return lm1
 
 # Annotate entry params `ps` of AIR-H function `orig` with `"fix"` + `(range k k)` from whole-module `cam`.
 # local

@@ -1323,7 +1323,9 @@ func xaAirOptStLStrengthChecks(lver any, fnLs any, fnLc any, fnLb any, fnLvc any
 			"l-valbits-nil-prune",
 		),
 		xaAirOptStCheck(
-			((!(fnSum2 == nil)) && (xaAirOptStCountOp(fnSum2, "l.val.bits") == 2)),
+			((!(fnSum2 == nil)) &&
+				(xaAirOptStCountOp(fnSum2, "l.val.bits") == 1) &&
+				(xaAirOptStCountOp(fnSum2, "l.add.ovf") == 0)),
 			"e2e-sum2-const-valbits",
 		),
 		xaAirOptStCheck(

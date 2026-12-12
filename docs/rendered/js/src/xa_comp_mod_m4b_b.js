@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 141 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 140 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2704,16 +2704,8 @@ function xaAirOptLoopPreB0Imm(lp, iv, fx_2) {
     return null;
   } else {
     const kv0 = xaAirOptLHconstFix(eop, al_vec_ref(fx_2, 2n), al_vec_ref(fx_2, 0n));
-    const kv = (
-      (!(kv0 === null))
-        ? kv0
-        : (
-          (al_eq(xaAirVOpTag(eop), sym("var")) &&
-            al_truthy(xaAirOptLValHasFixP(eop, al_vec_ref(fx_2, 2n), al_vec_ref(fx_2, 0n))))
-            ? xaAirOptLRangeSingleton(xaAirVValFacts(xaAirVOpArg1(eop), al_vec_ref(fx_2, 2n)))
-            : null
-        )
-    );
+    const kv = ((!(kv0 === null)) ? kv0 : ((al_eq(xaAirVOpTag(eop), sym("var")) &&
+      al_truthy(xaAirOptLValHasFixP(eop, al_vec_ref(fx_2, 2n), al_vec_ref(fx_2, 0n)))) ? xaAirOptLRangeSingleton(xaAirVValFacts(xaAirVOpArg1(eop), al_vec_ref(fx_2, 2n))) : null));
     if ((kv === null)) {
       return null;
     } else {
@@ -3114,59 +3106,6 @@ function xaAirPwfPtwOpsHitBlkP(ops, b0n) {
     return xaAirPwfPtwOpsHitBlkP(cons(nth(2n, head(ops)), tail(ops)), b0n);
   } else {
     return xaAirPwfPtwOpsHitBlkP(tail(ops), b0n);
-  }
-}
-
-/**
- * so `b0 & 7 == 0`), `c == 8`, and the original limit `iv-lim` is `(l.shl _ 3)` (also `lim & 7 == 0`),
- * `((lim - 1) - b0) & 7 == 7` identically in mod-8 arithmetic, so `xhi` simplifies directly to `lim - 8`.
- */
-function xaAirOptLoopXhi(pval, c, b0, lim, ivLim, s3, fx_2) {
-  const p2 = (al_bool((c > 1n)) && al_bool(((c & al_wrap((c - 1n))) === 0n)));
-  const t0S8 = (
-    al_truthy(pval)
-      ? (
-        (c === 8n)
-          ? (
-            al_equal(xaAirOptLoopDefOp(ivLim, fx_2), "l.shl")
-              ? (() => {
-                const la = xaAirOptLoopDefArgs(ivLim, fx_2);
-                return (pairp(la) && (pairp(tail(la)) && al_equal(xaAirOptLoopImm(nth(1n, la)), 3n)));
-              })()
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  if (al_truthy(t0S8)) {
-    return xaAirOptLoopSemit(s3, "lv_xh", "i64", "l.sub", [lim, [sym("imm-i"), 8n]], fx_2);
-  } else {
-    const lm1 = xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", [lim, [sym("imm-i"), 1n]], fx_2);
-    const rd = (
-      al_truthy(p2)
-        ? xaAirOptLoopSemit(tail(lm1), "lv_rd", "i64", "l.sub", [head(lm1), b0], fx_2)
-        : lm1
-    );
-    const rm = (
-      al_truthy(p2)
-        ? xaAirOptLoopSemit(
-          tail(rd),
-          "lv_rm",
-          "i64",
-          "l.and",
-          [head(rd), [sym("imm-i"), al_wrap((c - 1n))]],
-          fx_2
-        )
-        : rd
-    );
-    if (al_truthy(p2)) {
-      return xaAirOptLoopSemit(tail(rm), "lv_xh", "i64", "l.sub", [head(lm1), head(rm)], fx_2);
-    } else if (al_truthy(pval)) {
-      return xaAirOptLoopSemit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8n]], fx_2);
-    } else {
-      return lm1;
-    }
   }
 }
 

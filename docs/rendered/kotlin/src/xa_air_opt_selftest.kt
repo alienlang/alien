@@ -876,7 +876,9 @@ private fun xaAirOptStLStrengthChecks(lver: Any?, fnLs: Any?, fnLc: Any?, fnLb: 
         ),
         xaAirOptStCheck((fnLvc != null && xaAirFnBlocks(fnLvc).size == 1L), "l-valbits-nil-prune"),
         xaAirOptStCheck(
-            (fnSum2 != null && xaAirOptStCountOp(fnSum2, "l.val.bits") == 2L),
+            (fnSum2 != null &&
+                xaAirOptStCountOp(fnSum2, "l.val.bits") == 1L &&
+                xaAirOptStCountOp(fnSum2, "l.add.ovf") == 0L),
             "e2e-sum2-const-valbits"
         ),
         xaAirOptStCheck(
