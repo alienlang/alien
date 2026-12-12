@@ -121,7 +121,7 @@
 
 ;; First line of a file ("?" when missing).
 (def- first-line ((path str)) -> str !fs-ro
-  (if (sh/file-p path) (car (s/split-lines (read-file path))) "?"))
+  (if (sh/file-p path) (let ((ls (s/split-lines (read-file path)))) (if (null ls) "?" (car ls))) "?"))
 
 ;; Converts all arms of one workload into JSON arm maps with raw samples and medians.
 (def- json-rows ((arms (list Arm)) (res (map str (list Sample))) (alien-ms f64) (ref str) (acc (list any))) -> (list any)
@@ -190,7 +190,11 @@
 
 ;; Value after flag name in args, or defv.
 (def- cli-opt ((args (list str)) (name str) (defv str)) -> str
-  (cond ((or (null args) (null (cdr args))) defv) ((equal (car args) name) (car (cdr args))) (t (cli-opt (cdr args) name defv))))
+  (cond
+    ((null args) defv)
+    ((equal (car args) name)
+     (if (null (cdr args)) (error (cat name " requires a value")) (car (cdr args))))
+    (t (cli-opt (cdr args) name defv))))
 
 ;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
 (def- clean-ver ((v str)) -> str

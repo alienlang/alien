@@ -1651,6 +1651,28 @@
       (check-rc "exec-env with 600 env pairs exits 0" r-env 0)
       (check-eq "exec-env with 600 env pairs applies every set and unset" (at r-env 1) "v1|v300|unset"))))
 
+;; Verify representative bench runners across all CLI parser families fail closed on dangling --out-json.
+(def check-runner-dangling-out-json (runners acc) (!io !fs-ro !exec)
+  (if (null runners)
+    acc
+    (let* ((runner (car runners))
+           (r (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" runner "--out-json") ""))
+           (out (cat (at r 1) (at r 2)))
+           (ok (and (not (fx= (at r 0) 0))
+                    (or (fx>= (string-find out "--out-json requires a path" 0) 0)
+                        (fx>= (string-find out "--out-json requires a value" 0) 0)))))
+      (check-runner-dangling-out-json (cdr runners)
+        (check-true (cat runner " rejects dangling --out-json fail-closed") ok acc)))))
+
+;; Guard bench/*/run.aln parsers (parse-out-json, split-out-json, split-args, parse-opts, cli-opt, parse-args).
+(def test-bench-runners-dangling-out-json (acc) (!io !fs-ro !exec)
+  (if (not (and (sh/exec-p "build/alien-run") (sh/file-p "bench/cfd/run.aln")))
+    acc
+    (check-runner-dangling-out-json
+      (list "bench/cfd/run.aln" "bench/nbody/run.aln" "bench/bpe/run.aln"
+            "bench/audio/run.aln" "bench/raster/run.aln" "bench/peg/run.aln")
+      acc)))
+
 ;; Run every sh, bench, and testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1669,8 +1691,9 @@
          (a13 (test-sh-env-precedence a12))
          (a14 (test-testkit-failclosed a13))
          (a15 (test-sh-argv-over-256 a14))
-         (passed (car a15))
-         (failed (cdr a15)))
+         (a16 (test-bench-runners-dangling-out-json a15))
+         (passed (car a16))
+         (failed (cdr a16)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "script_os_test failed with " (str failed) " failures"))
