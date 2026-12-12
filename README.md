@@ -905,22 +905,23 @@ $$;
 It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP deltas, and zero-copy 8xA100 VRAM handoff into Alien-ML.
 
 - **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
-  - Full 22-query TPC-H SF1 in **489 ms** (**2.57x** faster than DuckDB `1,258 ms`, **1.35x** DataFusion `660 ms`)
-  - ClickBench 1M in **0.003-0.95 ms** (up to **60x** faster than ClickHouse)
-  - **2.0x-56x** faster Core 1M OLAP queries than DuckDB (including **20x** faster ASOF joins)
-  - Direct-on-disk `io_uring` Parquet pushdown (**20.50 ms** 6M-row group-by vs DuckDB `24.84 ms`)
+  - **53/53 `#1`** across all four matched CPU suites against **DuckDB 2.0.1**, **Polars 2.2.0**, **DataFusion 55.0.0**, **ClickHouse (`chdb` 4.5.1)**, and **SQLite 3.53.1**
+  - Full 22-query TPC-H SF1 Dynamic AQL (`22/22 #1`) in **312.0 ms** (**2.52x** faster than DuckDB 2.0.1 `785.6 ms`, **3.74x** DataFusion 55.0 `1,166.2 ms`, every query **1.25x-7.55x** faster)
+  - ClickBench 1M (`13/13 #1`) in **0.003-1.59 ms** (**7.87 ms** total, **8.1x** faster than DuckDB 2.0.1 `63.5 ms` and up to **41.2x** faster than best rival)
+  - Core 1M OLAP (`13/13 #1`): **1.29x-8.89x** faster than the best rival on every query (including **7.64x** faster ASOF join than Polars 2.2.0)
+  - Direct-on-disk `io_uring` Parquet 6M pushdown (`5/5 #1`): **0.31 ms** footer meta, **4.07 ms** Q6 on disk (**1.19x** Polars 2.2.0), and **29.51 ms** 6M-row Q1 group-by (**1.06x** DuckDB 2.0.1)
   - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
   - **150** public (**159** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, and GPU slab/CSR safety
-  - **2,500** 4-oracle DuckDB fuzz trials across **33** core test suites
-- **Clean AQL perimeter, `<40 KiB` edge Wasm & open-format interop:**
+  - **2,500** 4-oracle DuckDB fuzz trials across **34** core test suites
+- **Clean AQL perimeter, `<17 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB
   - **Compact stripped deployment profiles:**
-    - **38.5 KiB** gz (`83.2 KiB` raw) `AlienDW-Lite` Wasm (**>420x** smaller than ~35 MiB DuckDB-Wasm)
-    - **663 KiB** gz (`1.64 MiB` raw) full Wasm binary (**>50x** smaller than ~35 MiB DuckDB-Wasm)
-    - **154 KiB** AArch64 C-ABI library
-    - **2.14 MiB** gz standalone `alien-dw` CLI
+    - **16.2 KiB** gz (`42.2 KiB` raw) `AlienDW-Lite` Wasm (**>800x** smaller than ~35 MiB DuckDB-Wasm)
+    - **565.5 KiB** gz (`1.85 MiB` raw) full Wasm binary (**>19x** smaller than ~11 MiB gz DuckDB-Wasm)
+    - **103.8 KiB** (`38.6 KiB` gz) AArch64 C-ABI library
+    - **2.71 MiB** gz (`9.20 MiB` raw) standalone `alien-dw` CLI
   - Bidirectional Parquet, Arrow, Iceberg v2, and Nimble-compatible columnar streams, plus **26** verified PTX kernels
 
 <p align="center">
