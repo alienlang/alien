@@ -904,10 +904,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+/// compile, and publish Layer-3 artifact.
 // local
 // effects: (!io !fs !net !exec !try)
-[[nodiscard]] int64_t xac_compile_staged_miss(XacOpts eff_opts, std::string compiler, std::string self_dir, int64_t t0, AlVal mc_dir, AlVal comp_fp, AlVal art_key, AlVal art_path, std::string eff_work_path, AlVal bpair, AlVal direct_stage) {
+[[nodiscard]] int64_t xac_compile_staged_miss(XacOpts eff_opts, std::string compiler, std::string self_dir, int64_t t0, AlVal mc_dir, AlVal comp_fp, AlVal art_key, AlVal art_path, std::string eff_work_path, AlVal bpair, AlVal direct_stage, AlVal pre_src) {
   const auto opts_mc = al_if((al_is_str(mc_dir) && al_is_str(comp_fp)), [&]() { return al_put(al_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp); }, [&]() { return eff_opts; });
   const auto opts_w = al_put(al_put(opts_mc, "orig-file", xac_orig_label(eff_opts, "file")), "file", eff_work_path);
   const auto rc = [&]() -> AlVal {
@@ -923,7 +924,14 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         al_sym("expanded"),
         mac_path,
         mpair,
-        xac_macro_source_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair, true),
+        xac_macro_source_input_src(
+          opts_w,
+          al_cons(nullptr, compiler),
+          eff_work_path,
+          bpair,
+          true,
+          pre_src
+        ),
         xac_let_ok_with(
           e(
             [&]() -> AlVal {
@@ -945,7 +953,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         )
       );
     } else {
-      const auto mac = xac_macro_compile_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair);
+      const auto mac = xac_macro_compile_input_src(
+        opts_w,
+        al_cons(nullptr, compiler),
+        eff_work_path,
+        bpair,
+        pre_src
+      );
       const auto mpair = al_if(al_eq(al_head(mac), al_sym("expanded")), [&]() { return al_tail(mac); }, [&]() { return nullptr; });
       const auto run_opts = al_if(al_truthy(mpair), [&]() { return al_put(opts_w, "file", al_tail(mpair)); }, [&]() { return opts_w; });
       const auto r2 = xac_do_compile_with(run_opts, compiler, self_dir, t0);
@@ -982,7 +996,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto self_fp = al_if(al_truthy(fps), [&]() { return al_at_c<1>(fps); }, [&]() { return nullptr; });
     const auto pre_mc = al_if((al_is_str(mc_dir) && al_is_str(self_fp)), [&]() { return al_cons(al_sym("ok"), al_cons(mc_dir, self_fp)); }, [&]() { return al_cons(al_sym("off"), nullptr); });
     const auto art_elig = (al_is_str(self_fp) && al_is_str(comp_fp) && xac_mc_art_eligible_p(eff_opts));
-    const auto bres = xac_prepare_bundle_src_ex(
+    const auto bres = xac_prepare_bundle_src_opt(
       eff_opts,
       file_p,
       lib_ok,
@@ -990,7 +1004,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       al_cons(nullptr, compiler),
       pre_mc,
       comp_rec,
-      (!al_truthy(art_elig))
+      (!al_truthy(art_elig)),
+      true
     );
     if (al_eq(al_head(bres), al_sym("err"))) {
       return xac_err_opts(eff_opts, "compile", al_tail(bres), int64_t{1}, t0);
@@ -1038,10 +1053,26 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             art_path,
             eff_work_path,
             bpair,
-            direct_stage
+            direct_stage,
+            al_if(al_truthy(is_dir), [&]() { return raw_src; }, [&]() { return work_src; })
           );
         }
       }
+    } else if (al_eq(al_head(bres), al_sym("direct-fast"))) {
+      return xac_compile_staged_miss(
+        eff_opts,
+        compiler,
+        self_dir,
+        t0,
+        mc_dir,
+        comp_fp,
+        nullptr,
+        nullptr,
+        al_head(al_tail(bres)),
+        nullptr,
+        nullptr,
+        al_tail(al_tail(bres))
+      );
     } else {
       const auto is_b = al_eq(al_head(bres), al_sym("bundled"));
       const auto bpair = al_if(al_truthy(is_b), [&]() { return al_tail(bres); }, [&]() { return nullptr; });
@@ -1057,6 +1088,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         nullptr,
         work_path,
         bpair,
+        nullptr,
         nullptr
       );
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -43,6 +43,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -1149,19 +1153,22 @@ function xaAirM4bAnyFullRtUntilP(cur: unknown, stop: unknown): unknown {
 
 /**
  * Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
- * collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
+ * collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
+ * optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
  */
 // local
-function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, acc: unknown): unknown {
+function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, meta: unknown, acc: unknown): unknown {
   if ((hfuncs === null)) {
-    return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc];
+    return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc, meta];
   } else {
     const it = head(hfuncs);
-    const afn3 = (
+    const afn2 = (
       al_eq(head(it), sym("ptw-l"))
-        ? xaAirOptLFnPost(xaAirOptKdApplyOne(tail(it), kdCtx))
-        : xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx))
+        ? xaAirOptKdApplyOne(tail(it), kdCtx)
+        : xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)
     );
+    const meta1 = ((meta === null) ? null : xaAirM4bHrelMetaPush(afn2, kdCtx, meta));
+    const afn3 = (al_eq(head(it), sym("ptw-l")) ? xaAirM4bOptLFnPostRo(afn2, null) : xaAirM4bOptLFn(afn2));
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
@@ -1169,7 +1176,7 @@ function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl:
     const br = (
       al_truthy(jitP)
         ? cons(bcloSeen, bcloAcc)
-        : xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc)
+        : xaAirM4bCollectBlksBclos(blks, nb, bcloTbl, bcloSeen, bcloAcc)
     );
     const nbSeen = head(br);
     const nbAcc = tail(br);
@@ -1182,7 +1189,7 @@ function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl:
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    return xaAirM4bParFusedLowerLoop(tail(hfuncs), dataKinds, bcloTbl, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx, cons(afn4, acc));
+    return xaAirM4bParFusedLowerLoop(tail(hfuncs), dataKinds, bcloTbl, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx, meta1, cons(afn4, acc));
   }
 }
 
@@ -1223,23 +1230,28 @@ function xaAirM4bParFusedBeLoop(lfuncs: unknown, fnLblMap: unknown, dataMap: unk
 }
 
 /**
- * Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+ * Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
  * runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
  */
 // local
 function xaAirM4bParFusedStreamJitLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, ptwNogc: unknown, nhrCtx: unknown, bcloSeen: unknown, bcloAcc: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown): unknown {
   if ((hfuncs === null)) {
-    return [mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc];
+    return [mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc, null];
   } else {
     const it = head(hfuncs);
-    const afn3 = (
+    const afn2 = (
       al_eq(head(it), sym("ptw-l"))
-        ? xaAirOptLFnPost(((kdCtx === null) ? tail(it) : xaAirOptKdApplyOne(tail(it), kdCtx)))
+        ? ((kdCtx === null) ? tail(it) : xaAirOptKdApplyOne(tail(it), kdCtx))
         : (() => {
           const l0 = xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds);
-          return xaAirOptLFn(((kdCtx === null) ? l0 : xaAirOptKdApplyOne(l0, kdCtx)));
+          if ((kdCtx === null)) {
+            return l0;
+          } else {
+            return xaAirOptKdApplyOne(l0, kdCtx);
+          }
         })()
     );
+    const afn3 = (al_eq(head(it), sym("ptw-l")) ? xaAirM4bOptLFnPostRo(afn2, null) : xaAirM4bOptLFn(afn2));
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const res = xaBeX64CompileFnWithFactsNhr(
       afn4,
@@ -1274,28 +1286,38 @@ function xaAirM4bParFusedStreamJitLoop(hfuncs: unknown, dataKinds: unknown, fnLb
  * codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
  */
 // local
-function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, ptwNogc: unknown, nhrCtx: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown): unknown {
+function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, ptwNogc: unknown, nhrCtx: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, meta: unknown): unknown {
   if ((hfuncs === null)) {
-    return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
-  } else if (al_truthy(jitP)) {
+    return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc, meta];
+  } else if ((al_truthy(jitP) && (meta === null))) {
     return xaAirM4bParFusedStreamJitLoop(hfuncs, dataKinds, fnLblMap, dataMap, mod, sst, sdefs, target, ptwNogc, nhrCtx, bcloSeen, bcloAcc, rtAcc, pctx, kdCtx);
   } else {
     const it = head(hfuncs);
-    const afn3 = (
+    const afn2 = (
       al_eq(head(it), sym("ptw-l"))
-        ? xaAirOptLFnPost(xaAirOptKdApplyOne(tail(it), kdCtx))
-        : xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx))
+        ? xaAirOptKdApplyOne(tail(it), kdCtx)
+        : xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)
     );
+    const meta1 = ((meta === null) ? null : xaAirM4bHrelMetaPush(afn2, kdCtx, meta));
+    const afn3 = (al_eq(head(it), sym("ptw-l")) ? xaAirM4bOptLFnPostRo(afn2, null) : xaAirM4bOptLFn(afn2));
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
-    const fnRefs = xaAirRtShakeScanBlks(blks, 0n, nb, null);
-    const br = xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc);
+    const fnRefs = (al_truthy(jitP) ? null : xaAirRtShakeScanBlks(blks, 0n, nb, null));
+    const br = (
+      al_truthy(jitP)
+        ? cons(bcloSeen, bcloAcc)
+        : xaAirM4bCollectBlksBclos(blks, nb, bcloTbl, bcloSeen, bcloAcc)
+    );
     const nbSeen = head(br);
     const nbAcc = tail(br);
-    const jit1 = al_or(
-      xaAirRtJitFnNameP(xaAirFnName(afn3)),
-      () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
+    const jit1 = (
+      al_truthy(jitP)
+        ? jitP
+        : al_or(
+          xaAirRtJitFnNameP(xaAirFnName(afn3)),
+          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
+        )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
     const res = xaBeX64CompileFnWithFactsNhr(
@@ -1321,7 +1343,7 @@ function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMa
       const qsl = (al_eq(nq, xaCmodXcmquos(mod)) ? null : xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, null));
       const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
       const streamed = xaParStreamFn(opt, sst, sdefs);
-      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), head(streamed), tail(streamed), target, ptwNogc, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
+      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), head(streamed), tail(streamed), target, ptwNogc, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx, meta1);
     }
   }
 }
@@ -1359,24 +1381,39 @@ function xaAirM4bMergeNhrCtx(nhrCtx: unknown, ptwNhr: unknown, target: unknown):
   }
 }
 
-/** Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts. */
-export function xaAirM4bParFusedChunkLoopEx(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, ptwFacts: unknown): unknown {
+/** Fused M4b worker inner loop with optional precomputed whole-PTW facts and optional `hrel` metadata capture (`want-meta`). */
+export function xaAirM4bParFusedChunkLoopMeta(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, ptwFacts: unknown, wantMeta: unknown): unknown {
   const ptwNogc = (pairp(ptwFacts) ? head(ptwFacts) : null);
   const ptwNhr = (pairp(ptwFacts) ? tail(ptwFacts) : null);
+  const meta0 = (al_truthy(wantMeta) ? [sym("meta")] : null);
   if ((xaListLen(hfuncs) > 128n)) {
     return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, ptwNogc, (
       (ptwNhr === null)
         ? cons(sym("local"), xaAirRaTargetX64ForNhr(target))
         : cons(ptwNhr, xaAirRaTargetX64ForNhr(target))
-    ), jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx);
+    ), jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, meta0);
   } else {
-    const lr = xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, null);
+    const lr = xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, meta0, null);
     const lfuncs = nth(0n, lr);
     const nogcFns = xaAirM4bUnionSets(xaBeX64ComputeNogcFns(lfuncs), ptwNogc);
     const nhrCtx = xaAirM4bMergeNhrCtx(xaBeX64MkNhrCtx(lfuncs, target), ptwNhr, target);
     const br = xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, target, nogcFns, nhrCtx);
-    return [nth(0n, br), nth(1n, br), nth(2n, br), nth(1n, lr), nth(2n, lr), nth(3n, lr), nth(4n, lr)];
+    return [
+      nth(0n, br),
+      nth(1n, br),
+      nth(2n, br),
+      nth(1n, lr),
+      nth(2n, lr),
+      nth(3n, lr),
+      nth(4n, lr),
+      nth(5n, lr)
+    ];
   }
+}
+
+/** Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts. */
+export function xaAirM4bParFusedChunkLoopEx(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown, ptwFacts: unknown): unknown {
+  return xaAirM4bParFusedChunkLoopMeta(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, ptwFacts, null);
 }
 
 /** Fused M4b worker inner loop (wrapper without precomputed PTW facts). */
@@ -2763,19 +2800,19 @@ export function xaAirM4bParFusedChunk(task: unknown): unknown {
     const b1 = (
       (al_truthy(jit0) || (chunkData === null))
         ? cons(bseen0, bacc0)
-        : xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0)
+        : xaAirM4bScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0)
     );
     const mfd = xaCmodXcmdata(mf);
     const mfq = xaCmodXcmquos(mf);
     const b2 = (
       (al_truthy(jit0) || (mfd === null))
         ? b1
-        : xaAirRtScanSexpBclos(mfd, bcloTbl, head(b1), tail(b1))
+        : xaAirM4bScanSexpBclos(mfd, bcloTbl, head(b1), tail(b1))
     );
     const b3 = (
       (al_truthy(jit0) || (mfq === null))
         ? b2
-        : xaAirRtScanSexpBclos(mfq, bcloTbl, head(b2), tail(b2))
+        : xaAirM4bScanSexpBclos(mfq, bcloTbl, head(b2), tail(b2))
     );
     const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
     const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
@@ -4469,5 +4506,452 @@ export function xaAirM4bO1ChunkOpt(hfuncs: unknown, o1Ctx: unknown, dataKinds: u
   } else {
     return h1;
   }
+}
+
+/** True when `lbl` is an unseen `"rt_clo_*"` candidate string (zero `bclo-tbl` lookup inside parallel workers). */
+// local
+function xaAirM4bRawBcloP(lbl: unknown, seen: unknown): unknown {
+  return (
+    (al_len(lbl) >= 7n)
+      ? (
+        (al_at(lbl, 0n) === 114n)
+          ? (
+            al_truthy(stringEqAt(lbl, 0n, "rt_clo_"))
+              ? al_bool((!(al_truthy(xaSbHasP(lbl, seen)))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Iteratively collect unseen `"rt_clo_*"` candidate strings from S-expression worklist `xs`/`stk` without `bclo-tbl`. */
+// local
+function xaAirM4bScanListRawBclos(xs: unknown, stk: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    if ((stk === null)) {
+      return cons(seen, acc);
+    } else {
+      return xaAirM4bScanListRawBclos(head(stk), tail(stk), seen, acc);
+    }
+  } else if (pairp(xs)) {
+    const hd = head(xs);
+    const tl = tail(xs);
+    if (pairp(hd)) {
+      const h1 = head(hd);
+      const h2 = tail(hd);
+      if ((pairp(h2) && (tail(h2) === null) && symbolp(h1) && al_truthy(xaAirRtAirTagSymP(h1)))) {
+        const v = head(h2);
+        if (stringp(v)) {
+          if (al_truthy(xaAirM4bRawBcloP(v, seen))) {
+            return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(v, true, seen), cons(v, acc));
+          } else {
+            return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+          }
+        } else if ((numberp(v) || (v === null) || f64p(v))) {
+          return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+        } else {
+          return xaAirM4bScanListRawBclos(h2, ((tl === null) ? stk : cons(tl, stk)), seen, acc);
+        }
+      } else {
+        return xaAirM4bScanListRawBclos(hd, ((tl === null) ? stk : cons(tl, stk)), seen, acc);
+      }
+    } else if (stringp(hd)) {
+      if (al_truthy(xaAirM4bRawBcloP(hd, seen))) {
+        return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(hd, true, seen), cons(hd, acc));
+      } else {
+        return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+      }
+    } else if (symbolp(hd)) {
+      if (al_truthy(xaAirRtAirTagSymP(hd))) {
+        return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+      } else {
+        const s = symbolToString(hd);
+        if (al_truthy(xaAirM4bRawBcloP(s, seen))) {
+          return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(s, true, seen), cons(s, acc));
+        } else {
+          return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+        }
+      }
+    } else if (vecp(hd)) {
+      return xaAirM4bScanListRawBclos(xaAirRtPushVecElems(hd, 0n, al_len(hd), null), ((tl === null) ? stk : cons(tl, stk)), seen, acc);
+    } else {
+      return xaAirM4bScanListRawBclos(tl, stk, seen, acc);
+    }
+  } else if ((stringp(xs) || symbolp(xs) || vecp(xs))) {
+    return xaAirM4bScanListRawBclos([xs], stk, seen, acc);
+  } else {
+    return xaAirM4bScanListRawBclos(null, stk, seen, acc);
+  }
+}
+
+/** Collect unseen `"rt_clo_*"` candidates from block instructions `insts[i..n)` (including `h.clo.new` callees). */
+// local
+function xaAirM4bCollectInstsRawBclos(insts: unknown, i: unknown, n: unknown, seen: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return cons(seen, acc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    const args = xaAirInstArgs(ins);
+    const res1 = (
+      ((al_len(op) === 9n) && al_equal(op, "h.clo.new"))
+        ? (() => {
+          const lbl = xaAirRtResolveCloLbl(xaAirVCalleeName(args));
+          if ((stringp(lbl) && al_truthy(xaAirM4bRawBcloP(lbl, seen)))) {
+            return xaAirM4bScanListRawBclos(args, null, xaSbPut(lbl, true, seen), cons(lbl, acc));
+          } else {
+            return xaAirM4bScanListRawBclos(args, null, seen, acc);
+          }
+        })()
+        : xaAirM4bScanListRawBclos(args, null, seen, acc)
+    );
+    return xaAirM4bCollectInstsRawBclos(insts, al_wrap((i + 1n)), n, head(res1), tail(res1));
+  }
+}
+
+/** Collect unseen `"rt_clo_*"` candidates across all blocks and terminators `blks[b..nb)` without `bclo-tbl`. */
+// local
+function xaAirM4bCollectBlksRawBclos(blks: unknown, b: unknown, nb: unknown, seen: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(seen, acc);
+  } else {
+    const blk = xaAirVBlkAt(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r0 = xaAirM4bCollectInstsRawBclos(insts, 0n, xaAirVNinsts(insts), seen, acc);
+    const tm = xaAirBlkTerm(blk);
+    const r1 = ((tm === null) ? r0 : xaAirM4bScanListRawBclos(xaAirTermArgs(tm), null, head(r0), tail(r0)));
+    return xaAirM4bCollectBlksRawBclos(blks, al_wrap((b + 1n)), nb, head(r1), tail(r1));
+  }
+}
+
+/** Dispatch S-expression bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-scan-sexp-bclos`. */
+export function xaAirM4bScanSexpBclos(stk: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if (al_eq(tbl, sym("raw"))) {
+    return xaAirM4bScanListRawBclos(stk, null, seen, acc);
+  } else {
+    return xaAirRtScanSexpBclos(stk, tbl, seen, acc);
+  }
+}
+
+/** Dispatch AIR block bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-collect-blks-bclos`. */
+export function xaAirM4bCollectBlksBclos(blks: unknown, nb: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if (al_eq(tbl, sym("raw"))) {
+    return xaAirM4bCollectBlksRawBclos(blks, 0n, nb, seen, acc);
+  } else {
+    return xaAirRtCollectBlksBclos(blks, 0n, nb, tbl, seen, acc);
+  }
+}
+
+/** Filter worker raw `"rt_clo_*"` candidate list `xs` against parent `bclo-tbl` while preserving order. */
+export function xaAirM4bFilterBclos(xs: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    return xaAirM4bFilterBclos(tail(xs), tbl, (al_truthy(xaSbHasP(x, tbl)) ? cons(x, acc) : acc));
+  }
+}
+
+/** Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world key. */
+export function xaAirM4bBaseNm(nm: unknown): unknown {
+  const n = al_len(nm);
+  if (((n > 5n) && al_truthy(stringEqAt(nm, al_wrap((n - 5n)), "__pwf")))) {
+    return al_sub(nm, 0n, al_wrap((n - 5n)));
+  } else {
+    return nm;
+  }
+}
+
+/** True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for closed-world KD/`hrel` seeding. */
+export function xaAirM4bModLocalOkP(fn: unknown): unknown {
+  const a = xaAirFnAttrs(fn);
+  return (
+    al_truthy(xaAirVHasAttrP(a, "mod-local"))
+      ? (
+        al_bool((!(al_truthy(xaAirVHasAttrP(a, "entry"))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(a, "ffi-export")))))
+      )
+      : null
+  );
+}
+
+/** Capture minimal `(nm fn-params b0-params)` metadata for post-wave `hrel` hit validation when `fn` is eligible. */
+// local
+function xaAirM4bHrelMetaPush(fn: unknown, kdCtx: unknown, meta: unknown): unknown {
+  const nm = al_str(xaAirFnName(fn));
+  const bnm = xaAirM4bBaseNm(nm);
+  const blks = xaAirFnBlocks(fn);
+  const nb = (vecp(blks) ? al_len(blks) : 0n);
+  if (((nb > 0n) &&
+    al_truthy(xaAirOptLoopEnabledP(fn)) &&
+    ((kdCtx === null) || ((!head(kdCtx).has(nm)) && (!head(kdCtx).has(bnm)))) &&
+    (al_truthy(xaAirM4bModLocalOkP(fn)) || (!(al_equal(nm, bnm)))))) {
+    return cons([nm, xaAirFnParams(fn), xaAirBlkParams(al_vec_ref(blks, 0n))], meta);
+  } else {
+    return meta;
+  }
+}
+
+/** Collect block-index successor list from terminator operands `args` (`blk-ref` and `sw-arm` targets). */
+// local
+function xaAirM4bTermSuccs(args: unknown, blkidx: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return acc;
+  } else {
+    const a = head(args);
+    const tg = xaAirVOpTag(a);
+    const bref = (al_eq(tg, sym("blk-ref")) ? a : (al_eq(tg, sym("sw-arm")) ? nth(2n, a) : null));
+    const tid = (
+      (pairp(bref) && al_eq(head(bref), sym("blk-ref")))
+        ? (blkidx.get(xaAirVOpArg1(bref)) ?? null)
+        : null
+    );
+    return xaAirM4bTermSuccs(tail(args), blkidx, (numberp(tid) ? cons(tid, acc) : acc));
+  }
+}
+
+/** True when any instruction in `insts[i..n)` is `h.case` or references a block (`blk-ref`) via an abnormal edge. */
+// local
+function xaAirM4bInstsAbnP(insts: readonly unknown[], i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    if ((al_equal(op, "h.case") || al_equal(op, "h.catch.enter"))) {
+      return true;
+    } else {
+      return xaAirM4bInstsAbnP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Iterative 3-color DFS over `!i64-vec` `color` (0=white, 1=gray, 2=black) detecting any cycle reachable from block 0. */
+// local
+/** @unique color: !i64-vec */
+function xaAirM4bDfsCycle(stk: unknown, color: bigint[], blocks: readonly unknown[], blkidx: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const top = head(stk);
+    const u = head(top);
+    const ss = tail(top);
+    if ((ss === null)) {
+      return xaAirM4bDfsCycle(tail(stk), i64VecSet(color, u, 2n), blocks, blkidx);
+    } else {
+      const v = head(ss);
+      const rem = tail(ss);
+      const cv = al_vec_ref(color, v);
+      if ((cv === 1n)) {
+        return true;
+      } else if ((cv === 2n)) {
+        return xaAirM4bDfsCycle(cons(cons(u, rem), tail(stk)), color, blocks, blkidx);
+      } else {
+        const vblk = al_vec_ref(blocks, v);
+        const viv = xaAirBlkInsts(vblk);
+        if (al_truthy(xaAirM4bInstsAbnP(viv, 0n, al_len(viv)))) {
+          return true;
+        } else {
+          const vtm = xaAirBlkTerm(vblk);
+          const vss = ((vtm === null) ? null : xaAirM4bTermSuccs(xaAirTermArgs(vtm), blkidx, null));
+          return xaAirM4bDfsCycle(cons(cons(v, vss), cons(cons(u, rem), tail(stk))), i64VecSet(color, v, 1n), blocks, blkidx);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * True when `blocks` contains any reachable cycle or abnormal block-target op (`h.case`/`h.catch.enter`) from block 0.
+ * Uses `xa-air-opt-licm-has-retreat-p` first so forward-ordered DAGs return `nil` with zero `!i64-vec` allocations.
+ */
+export function xaAirM4bBlksHasCycleP(blocks: readonly unknown[], blkidx: unknown): unknown {
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  if (((nb <= 0n) ||
+    (blkidx === null) ||
+    (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx)))))) {
+    return null;
+  } else {
+    const b0 = al_vec_ref(blocks, 0n);
+    const iv0 = xaAirBlkInsts(b0);
+    if (al_truthy(xaAirM4bInstsAbnP(iv0, 0n, al_len(iv0)))) {
+      return true;
+    } else {
+      const tm0 = xaAirBlkTerm(b0);
+      const s0 = ((tm0 === null) ? null : xaAirM4bTermSuccs(xaAirTermArgs(tm0), blkidx, null));
+      return xaAirM4bDfsCycle([cons(0n, s0)], i64VecSet(new Array(al_idx(nb)).fill(0n), 0n, 1n), blocks, blkidx);
+    }
+  }
+}
+
+/** Scan instructions `insts[i..n)` setting feature bits: 4=l.sar, 8=l.ult, 16=l.loadx, 32=f64, 64=l.sdiv/udiv, 128=l.load, 256=or/xor/trunc. */
+// local
+function xaAirM4bLOpMaskInsts(insts: readonly unknown[], i: bigint, n: bigint, m: bigint): bigint {
+  if (((i >= n) || ((m & 508n) === 508n))) {
+    return m;
+  } else {
+    const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
+    const bit = (al_equal(op, "l.sar") ? 4n : (al_equal(op, "l.ult") ? 8n : (al_equal(op, "l.loadx") ? 16n : (al_equal(op, "l.load") ? 128n : ((al_equal(op, "l.or") || al_equal(op, "l.xor") || al_equal(op, "l.trunc")) ? 256n : ((al_equal(op, "l.sdiv") || al_equal(op, "l.udiv")) ? 64n : ((al_equal(op, "l.fcmp") ||
+      al_equal(op, "l.fmin") ||
+      al_equal(op, "l.fmax") ||
+      al_equal(op, "l.fsub") ||
+      al_equal(op, "l.fneg") ||
+      al_equal(op, "l.fabs") ||
+      al_equal(op, "l.fadd") ||
+      al_equal(op, "l.fmul") ||
+      al_equal(op, "l.fdiv") ||
+      al_equal(op, "h.f64.box") ||
+      al_equal(op, "h.f64.unbox")) ? 32n : 0n)))))));
+    return xaAirM4bLOpMaskInsts(insts, al_wrap((i + 1n)), n, (m | bit));
+  }
+}
+
+/** Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes). */
+// local
+function xaAirM4bLScanMaskLoop(blocks: readonly unknown[], b: bigint, nb: bigint, m: bigint): bigint {
+  if (((b >= nb) || (m === 511n))) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const ba = xaAirBlkAttrs(blk);
+    const m1 = (
+      (al_truthy(xaAirVHasAttrP(ba, "cold")) || al_truthy(xaAirVHasAttrP(ba, "pwf-cold")))
+        ? (m | 1n)
+        : m
+    );
+    const m2 = (al_truthy(xaAirVHasAttrP(ba, "loop-header")) ? (m1 | 2n) : m1);
+    const iv = xaAirBlkInsts(blk);
+    return xaAirM4bLScanMaskLoop(blocks, al_wrap((b + 1n)), nb, xaAirM4bLOpMaskInsts(iv, 0n, al_len(iv), m2));
+  }
+}
+
+/** Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-pre`: skips provably no-op loop/f64/bswap/str-bypass/O2 passes. */
+export function xaAirM4bOptLFnPre(fn0: unknown): unknown {
+  const f00 = xaAirOptLFnCore(xaAirWproofPeerDrop(fn0));
+  const b00 = xaAirFnBlocks(f00);
+  const nb0 = (vecp(b00) ? al_len(b00) : 0n);
+  const loopP = xaAirOptLoopEnabledP(f00);
+  const pm = ((nb0 >= (al_truthy(loopP) ? 12n : 32n)) ? xaAirM4bLScanMaskLoop(b00, 0n, nb0, 0n) : 511n);
+  if ((!al_truthy(loopP))) {
+    const fa1 = (((pm & 260n) === 0n) ? f00 : xaAirOptLBswapFn(f00));
+    const fa2 = xaAirOptLUnswitchFn(fa1);
+    const f0a = ((al_eq(fa2, f00) && ((pm & 32n) === 0n)) ? fa2 : xaAirOptLFminmaxFn(fa2));
+    const cyc = xaAirM4bBlksHasCycleP(xaAirFnBlocks(f0a), xaAirFnBlkidx(f0a));
+    const f1 = (al_truthy(cyc) ? xaAirOptLicmFn(xaAirOptLicmVsumFn(f0a)) : f0a);
+    const caps1 = xaAirFnCaps(f1);
+    const f2 = (
+      ((!(al_eq(f1, f0a))) &&
+        numberp(caps1) &&
+        (!((caps1 & 512n) === 0n)) &&
+        (!(al_len(xaAirFnBlocks(f1)) === al_len(xaAirFnBlocks(f0a)))))
+        ? xaAirOptLFnCore(f1)
+        : f1
+    );
+    const f2a = (al_truthy(cyc) ? xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) : f2);
+    return xaAirOptLCseImm64Fn(f2a);
+  } else {
+    const fa1 = (((pm & 260n) === 0n) ? f00 : xaAirOptLBswapFn(f00));
+    const fa2 = xaAirOptLicmSinkFn(fa1);
+    const fa3 = xaAirOptLUnswitchFn(fa2);
+    const fa4 = (
+      (al_eq(fa3, f00) && (((pm & 8n) === 0n) || ((pm & 128n) === 0n)))
+        ? fa3
+        : xaAirOptLStrBypassFn(fa3)
+    );
+    const fa5 = ((al_eq(fa4, f00) && ((pm & 32n) === 0n)) ? fa4 : xaAirOptLFminmaxFn(fa4));
+    const f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(fa5));
+    const cyc = xaAirM4bBlksHasCycleP(xaAirFnBlocks(f0), xaAirFnBlkidx(f0));
+    const f1 = (al_truthy(cyc) ? xaAirOptLicmFn(xaAirOptLicmVsumFn(f0)) : f0);
+    const caps1 = xaAirFnCaps(f1);
+    const f2 = (
+      ((!(al_eq(f1, f0))) &&
+        numberp(caps1) &&
+        (!((caps1 & 512n) === 0n)) &&
+        (!(al_len(xaAirFnBlocks(f1)) === al_len(xaAirFnBlocks(f0)))))
+        ? xaAirOptLFnCore(f1)
+        : f1
+    );
+    if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size"))) {
+      return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn((al_truthy(cyc) ? xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2)) : xaAirOptLO2Pre(f2))));
+    } else if (al_truthy(cyc)) {
+      return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))));
+    } else {
+      const f2p = ((al_eq(f2, f00) && ((pm & 40n) === 0n)) ? f2 : xaAirOptLO2Pre(f2));
+      const f2b = ((al_eq(f2p, f00) && ((pm & 8n) === 0n)) ? f2p : xaAirOptBwFn(f2p));
+      return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(f2b));
+    }
+  }
+}
+
+/**
+ * Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
+ * (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
+ */
+export function xaAirM4bOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
+  const nm = al_str(xaAirFnName(fn));
+  const bnm = xaAirM4bBaseNm(nm);
+  if ((!(al_equal(nm, bnm)))) {
+    return xaAirOptLFnPostRo(fn, roFns);
+  } else {
+    const loopP = xaAirOptLoopEnabledP(fn);
+    const blks = xaAirFnBlocks(fn);
+    const nb = (vecp(blks) ? al_len(blks) : 0n);
+    const probeP = ((nb >= 4n) ? xaAirPwfAnyProbeP(blks, 0n, nb) : null);
+    const cyc = (
+      (al_truthy(loopP) && (!al_truthy(probeP)))
+        ? xaAirM4bBlksHasCycleP(blks, xaAirFnBlkidx(fn))
+        : true
+    );
+    const q1 = (al_truthy(probeP) ? xaAirOptPwfFnRo(fn, roFns) : ((!al_truthy(loopP)) ? fn : (al_truthy(cyc) ? xaAirOptLShlFactorFn(fn) : (() => {
+      const fb0 = xaAirOptLShlFactorCore(fn);
+      const fb1 = xaAirOptLColdSinkFn(fb0);
+      if ((al_eq(fb0, fn) && al_eq(fb1, fb0))) {
+        return fb1;
+      } else {
+        return xaAirOptLShlFactorCore(fb1);
+      }
+    })())));
+    if ((!al_truthy(loopP))) {
+      const q5 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1));
+      if ((xaAirWproofCallsOf(q5) === null)) {
+        return q5;
+      } else {
+        return xaAirWproofLCheck(q5);
+      }
+    } else {
+      const q6 = xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))));
+      const qblks = xaAirFnBlocks(q6);
+      const qnb = al_len(qblks);
+      const qm = ((qnb >= 16n) ? xaAirM4bLScanMaskLoop(qblks, 0n, qnb, 0n) : 511n);
+      const q7 = xaAirOptR1Sar3Fn(q6);
+      const s3f1 = al_eq(q7, q6);
+      const q8 = (((qm & 2n) === 0n) ? q7 : xaAirOptR1UnboxLhFn(q7));
+      const q9 = ((al_eq(q8, q7) && (((qm & 4n) === 0n) || ((qm & 8n) === 0n))) ? q8 : xaAirOptR1UltAddFn(q8));
+      const skip10 = (al_truthy(s3f1) ? (al_eq(q8, q7) && al_eq(q9, q8)) : null);
+      const q10 = (al_truthy(skip10) ? q9 : xaAirOptR1Sar3Fn(q9));
+      const s3f2 = (al_truthy(skip10) ? true : al_eq(q10, q9));
+      const q11 = ((al_eq(q10, q6) && ((qm & 8n) === 0n)) ? q10 : xaAirOptR1BceWinFn(q10));
+      const q12 = ((al_eq(q11, q6) && ((qm & 4n) === 0n)) ? q11 : xaAirOptR1UntagUseFn(q11));
+      const q13 = ((al_truthy(s3f2) && al_eq(q11, q10) && al_eq(q12, q11)) ? q12 : xaAirOptR1Sar3Fn(q12));
+      const q14 = xaAirOptR2PostDomFn(q13);
+      const q15 = xaAirOptR1SinkBrFn(q14);
+      const q16 = ((al_eq(q15, q6) && ((qm & 16n) === 0n)) ? q15 : xaAirOptR1Load2WinFn(q15));
+      const q17 = ((al_eq(q15, q14) && al_eq(q16, q15)) ? q16 : xaAirOptR1SinkBrFn(q16));
+      const q18 = xaAirOptR1SinkColdFn(q17);
+      if ((xaAirWproofCallsOf(q18) === null)) {
+        return q18;
+      } else {
+        return xaAirWproofLCheck(q18);
+      }
+    }
+  }
+}
+
+/** Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`. */
+export function xaAirM4bOptLFn(fn0: unknown): unknown {
+  return xaAirM4bOptLFnPostRo(xaAirM4bOptLFnPre(fn0), null);
 }
 

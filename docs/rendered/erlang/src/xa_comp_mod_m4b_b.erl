@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 21 effectful]
 -module(alien_mod).
--export([xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_o1_opt_single_pass/3, xa_air_m4b_o1_opt_pick/3, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4, xa_air_opt_l_match_and_shl3/6, xa_air_opt_l_match_cmp_and_shl3/6, xa_air_opt_l_op_const_i64_x/4, xa_air_opt_l_sr_overflow/25, xa_air_opt_l_diff_blk_p/3, xa_air_opt_l_sar_sel_arm_p/4, xa_air_opt_l_fixword_tag0/3, xa_air_opt_l_range_singleton/1, xa_air_opt_l_hconst_fix/3, xa_air_opt_loop_b0_lp/5, xa_air_opt_loop_pre_b0_imm/3, xa_air_ptw_collect_leafs/2, xa_air_pwf_ptw_scan_cargs/3, xa_air_pwf_ptw_esc_data/2, xa_air_pwf_ptw_apply_cargs/5, xa_air_pwf_ptw_par_prep/4, xa_air_opt_loop_fold_cks_sar/6, xa_air_opt_l_idx_safe_track/5, xa_air_opt_l_idx_sar3_entry/3, xa_air_opt_l_idx_fold_sar3/7, xa_air_opt_l_sink_cmp_sel/5, xa_air_opt_l_idx_sar3_probe/1, xa_air_pwf_ptw_esc_data_probe/2]).
+-export([xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_o1_opt_single_pass/3, xa_air_m4b_o1_opt_pick/3, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4, xa_air_opt_l_match_and_shl3/6, xa_air_opt_l_match_cmp_and_shl3/6, xa_air_opt_l_op_const_i64_x/4, xa_air_opt_l_sr_overflow/25, xa_air_opt_l_diff_blk_p/3, xa_air_opt_l_sar_sel_arm_p/4, xa_air_opt_l_fixword_tag0/3, xa_air_opt_l_range_singleton/1, xa_air_opt_l_hconst_fix/3, xa_air_opt_loop_b0_lp/5, xa_air_opt_loop_pre_b0_imm/3, xa_air_ptw_collect_leafs/2, xa_air_pwf_ptw_scan_cargs/3, xa_air_pwf_ptw_esc_data/2, xa_air_pwf_ptw_apply_cargs/5, xa_air_pwf_ptw_par_prep/4, xa_air_opt_loop_fold_cks_sar/6, xa_air_opt_l_idx_safe_track/5, xa_air_opt_l_idx_sar3_entry/3, xa_air_opt_l_idx_fold_sar3/7, xa_air_opt_l_sink_cmp_sel/5, xa_air_opt_l_idx_sar3_probe/1, xa_air_pwf_ptw_esc_data_probe/2, xa_air_m4b_kd_scan_only/2]).
 
 %% Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
 % local
@@ -982,6 +982,8 @@ xa_air_m4b_hfuncs_jit_p(Fns) ->
     end.
 
 %% Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream).
+%% Supports `hoist-bclo = 'raw` (avoids cloning the 521-entry bclo HAMT across workers) and optional 7th `wopts` flag
+%% `want-meta` returning `(nm fn-params b0-params)` for post-wave `hrel` validation.
 xa_air_m4b_par_fused_hfunc_chunk(Task) ->
     BaseId = al_nth(0, Task),
     ChunkHfuncs = al_nth(1, Task),
@@ -1022,6 +1024,11 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         true -> al_car(Wt5);
         false -> nil
     end,
+    WantMeta = case (is_list(Wt5) andalso Wt5 =/= []) of
+        true ->
+            case al_pairp(al_cdr(Wt5)) of true -> al_car(al_cdr(Wt5)); false -> nil end;
+        false -> nil
+    end,
     M0 = xa_cmod_upd(
         Cmodw,
         ':code',
@@ -1060,7 +1067,7 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         true -> nil;
         false -> al_cons(xa_cmod_xcmfuns(M0), TopFn)
     end,
-    Res = xa_air_m4b_par_fused_chunk_loop_ex(
+    Res = xa_air_m4b_par_fused_chunk_loop_meta(
         ChunkHfuncs,
         DataKinds,
         FnLblMap,
@@ -1077,7 +1084,8 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         nil,
         Pctx,
         KdCtx,
-        PtwFacts
+        PtwFacts,
+        WantMeta
     ),
     Mf = al_nth(0, Res),
     Csst = al_nth(1, Res),
@@ -1086,15 +1094,16 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
     Bseen0 = al_nth(4, Res),
     Bacc0 = al_nth(5, Res),
     RtRefs = al_nth(6, Res),
+    Hmeta = al_nth(7, Res),
     Mfd = xa_cmod_xcmdata(Mf),
     Mfq = xa_cmod_xcmquos(Mf),
     B2 = case (al_truthy(Jit0) orelse (Mfd =:= nil orelse Mfd =:= [])) of
         true -> al_cons(Bseen0, Bacc0);
-        false -> xa_air_rt_scan_sexp_bclos(Mfd, BcloTbl, Bseen0, Bacc0)
+        false -> xa_air_m4b_scan_sexp_bclos(Mfd, BcloTbl, Bseen0, Bacc0)
     end,
     B3 = case (al_truthy(Jit0) orelse (Mfq =:= nil orelse Mfq =:= [])) of
         true -> B2;
-        false -> xa_air_rt_scan_sexp_bclos(Mfq, BcloTbl, al_car(B2), al_cdr(B2))
+        false -> xa_air_m4b_scan_sexp_bclos(Mfq, BcloTbl, al_car(B2), al_cdr(B2))
     end,
     Bclos = case al_truthy(Jit0) of
         true -> nil;
@@ -1124,15 +1133,29 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         Mfd,
         xa_cmod_xcmdbg(Mf)
     ],
-    [
-        Pchunk,
-        JitF,
-        Bclos,
-        case al_truthy(JitF) of
-            true -> nil;
-            false -> RtRefs
-        end
-    ].
+    case al_truthy(WantMeta) of
+        true ->
+            [
+                Pchunk,
+                JitF,
+                Bclos,
+                case al_truthy(JitF) of
+                    true -> nil;
+                    false -> RtRefs
+                end,
+                Hmeta
+            ];
+        false ->
+            [
+                Pchunk,
+                JitF,
+                Bclos,
+                case al_truthy(JitF) of
+                    true -> nil;
+                    false -> RtRefs
+                end
+            ]
+    end.
 
 %% Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns
 %% RT data, parses the template table, links all routines (with live fallback), packs bytes, and builds JIT sym candidates.
@@ -1289,18 +1312,44 @@ xa_air_m4b_mk_hfn_tasks(Chunks, K, Id0, Cmodw, DataKinds, FnLblMap, DataMap, Top
             )
     end.
 
-%% `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
-%% preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
-%% results.
+%% `pmap-vec` worker for a non-JIT fused wave: dispatches deferred type check (`tychk`), runtime prep (`rtprep`),
+%% `bclo-tbl` construction (`bclotbl`), `ipa-hrel`/`kd-seeds`, order-preserving small-module buckets, and fused chunks.
 xa_air_m4b_chk_wave_worker(Task) ->
     Tag = al_car(Task),
     case (Tag =:= tychk) of
         true -> xa_air_run_deferred_chk(al_cdr(Task));
         false -> case (Tag =:= rtprep) of
             true -> xa_air_m4b_rt_prep(al_cdr(Task));
-            false -> case (Tag =:= hfn) of
-                true -> xa_air_m4b_par_fused_hfunc_chunk(al_cdr(Task));
-                false -> xa_air_m4b_par_fused_chunk(al_cdr(Task))
+            false -> case (Tag =:= bclotbl) of
+                true -> xa_air_rt_bclo_table();
+                false -> case (Tag =:= hrel) of
+                    true -> xa_air_ipa_hrel_mod(al_car(al_cdr(Task)), al_cdr(al_cdr(Task)));
+                    false -> case (Tag =:= kdseeds) of
+                        true -> xa_air_opt_kd_collect_seeds(al_car(al_cdr(Task)), al_cdr(al_cdr(Task)));
+                        false -> case (Tag =:= kdscan) of
+                            true -> xa_air_m4b_kd_scan_only(al_car(al_cdr(Task)), al_cdr(al_cdr(Task)));
+                            false -> case (Tag =:= h2l) of
+                                true -> xa_air_m4b_par_h2l_bucket(al_cdr(Task));
+                                false -> case (Tag =:= hl1) of
+                                    true -> xa_air_m4b_par_hl1_bucket(al_cdr(Task));
+                                    false -> case (Tag =:= lpre) of
+                                        true -> xa_air_m4b_par_lpre_bucket(al_cdr(Task));
+                                        false -> case (Tag =:= lpost) of
+                                            true -> xa_air_m4b_par_lpost_bucket(al_cdr(Task));
+                                            false -> case (Tag =:= r2post) of
+                                                true -> xa_air_m4b_par_r2post_bucket(al_cdr(Task));
+                                                false -> case (Tag =:= hfn) of
+                                                    true -> xa_air_m4b_par_fused_hfunc_chunk(al_cdr(Task));
+                                                    false -> xa_air_m4b_par_fused_chunk(al_cdr(Task))
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end.
@@ -1550,7 +1599,7 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
     ).
 
 %% Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
-%% running a pending deferred type check `chk` inside the codegen wave.
+%% overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
 xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Dk0 = xa_air_h2l_build_data_kinds(ModData, #{}),
@@ -1561,8 +1610,34 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     end,
     Wcr = xa_air_wproof_certify_fns_opt(Hfuncs0, Dk0),
     DataKinds = al_cdr(Wcr),
-    KdCtx = xa_air_opt_kd_collect_seeds(al_car(Wcr), ModData),
-    Ptw = case (al_truthy(xa_cmod_o2_p(Cmod0)) andalso (Prof =:= nil orelse Prof =:= [])) of
+    O2P = xa_cmod_o2_p(Cmod0),
+    Hjit = xa_air_m4b_hfuncs_jit_p(Hfuncs0),
+    CmodDSc = case al_truthy(Hjit) of
+        true -> [#{}];
+        false -> xa_air_m4b_scan_sexp_bclos(xa_cmod_xcmdata(Cmod0), raw, #{}, nil)
+    end,
+    CmodQSc = case al_truthy(Hjit) of
+        true -> CmodDSc;
+        false -> xa_air_m4b_scan_sexp_bclos(xa_cmod_xcmquos(Cmod0), raw, al_car(CmodDSc), al_cdr(CmodDSc))
+    end,
+    MdRawSc = case (al_truthy(Hjit) orelse (ModData =:= nil orelse ModData =:= [])) of
+        true -> CmodQSc;
+        false -> xa_air_m4b_scan_sexp_bclos(ModData, raw, al_car(CmodQSc), al_cdr(CmodQSc))
+    end,
+    PreJitP = case Hjit of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_m4b_any_full_runtime_ref_p(al_cdr(MdRawSc))
+    end,
+    SpecHrelP = nil,
+    KdCtx = case al_truthy(SpecHrelP) of
+        true -> xa_air_m4b_kd_scan_only(al_car(Wcr), ModData);
+        false -> case al_truthy(O2P) of
+            true -> xa_air_opt_kd_collect_seeds(al_car(Wcr), ModData);
+            false -> xa_air_m4b_kd_scan_only(al_car(Wcr), ModData)
+        end
+    end,
+    Ptw = case (al_truthy(O2P) andalso (Prof =:= nil orelse Prof =:= [])) of
         true -> xa_air_pwf_ptw_par_prep(al_car(Wcr), DataKinds, ModData, FnLblMap0);
         false -> [al_car(Wcr), nil, nil]
     end,
@@ -1588,20 +1663,6 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
         true -> al_cdr(FSp);
         false -> xa_append_fast(al_cdr(FSp), xa_air_pwf_ptw_tag(al_cdr(LSp), nil))
     end,
-    Hjit = xa_air_m4b_hfuncs_jit_p(Hfuncs0),
-    BcloTbl = case al_truthy(Hjit) of
-        true -> nil;
-        false -> xa_air_rt_bclo_table()
-    end,
-    CmodBclos0 = case al_truthy(Hjit) of
-        true -> nil;
-        false -> xa_air_m4b_cmod_bclos_tbl(Cmodp, BcloTbl)
-    end,
-    PreJitP = case Hjit of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_air_m4b_any_full_runtime_ref_p(CmodBclos0)
-    end,
     Cmodw = xa_air_m4b_worker_cmod(Cmodp, Prof),
     Id0 = xa_cmod_xcmid(Cmodp),
     NU = xa_list_len(UHfns),
@@ -1617,7 +1678,10 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
         true -> nil;
         false -> al_cons(xa_be_x64_compute_nogc_fns(al_car(LSp)), xa_be_x64_compute_nhr_fns(al_car(LSp)))
     end,
-    Wopts = [PreJitP, Prof, BcloTbl, Target, KdCtx, PtwFacts],
+    Wopts = case al_truthy(PreJitP) of
+        true -> [PreJitP, Prof, nil, Target, KdCtx, PtwFacts];
+        false -> [PreJitP, Prof, raw, Target, KdCtx, PtwFacts, SpecHrelP]
+    end,
     case al_truthy(PreJitP) of
         true ->
             UTasks = xa_air_m4b_mk_hfn_tasks(
@@ -1663,8 +1727,17 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                     false -> UTasks_1
                 end
             ),
-            Wave = xa_air_m4b_pmap_fused(AllTasks, hfn, Chk, nil),
-            RawVec = al_car(Wave),
+            Wr = xa_air_m4b_pmap_hfn_spec(
+                AllTasks,
+                Chk,
+                case al_truthy(SpecHrelP) of
+                    true -> al_cons(al_car(Wcr), ModData);
+                    false -> nil
+                end,
+                KdCtx
+            ),
+            RawVec = al_nth(0, Wr),
+            BcloTbl = al_nth(1, Wr),
             TopRaw = case al_truthy(HasTop) of
                 true -> al_at(RawVec, KUser);
                 false -> nil
@@ -1702,7 +1775,10 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                 false -> al_nth(0, TopRaw)
             end,
             JitChunks = al_nth(1, Unp),
-            ChunkBclos = al_nth(2, Unp),
+            ChunkBclos = case al_truthy(JitChunks) of
+                true -> nil;
+                false -> xa_air_m4b_filter_bclos(al_nth(2, Unp), BcloTbl, nil)
+            end,
             URefs = al_nth(3, Unp),
             QsRoots = xa_air_m4b_qs_roots(al_nth(4, Unp)),
             MdBclos = case (al_truthy(JitChunks) orelse (ModData =:= nil orelse ModData =:= [])) of
@@ -1711,7 +1787,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
             end,
             CmodBclos = case al_truthy(JitChunks) of
                 true -> nil;
-                false -> CmodBclos0
+                false -> xa_air_m4b_cmod_bclos_tbl(Cmodp, BcloTbl)
             end,
             BcloRefs0 = case al_truthy(JitChunks) of
                 true -> nil;
@@ -2344,14 +2420,15 @@ xa_air_m4b_o2_inline_single_pass(Cmod, Plan0, Chk) ->
     case (xa_list_len(FinalFns) >= 64) of
         true -> xa_air_m4b_finish_hmod_par(FinalCmod, TopFn, nil, FinalFns, Data, Chk);
         false ->
-            _C = xa_air_run_deferred_chk(Chk),
-            xa_air_m4b_finish_hmod(
+            xa_air_m4b_finish_hmod_chk(
                 FinalCmod,
                 TopFn,
                 nil,
                 nil,
                 true,
-                xa_air_mk_mod("module", Data, FinalFns, ["target-independent"])
+                xa_air_mk_mod("module", Data, FinalFns, ["target-independent"]),
+                nil,
+                Chk
             )
     end.
 
@@ -2388,7 +2465,7 @@ xa_compile_air_m4b_cmod_elf(Cmod, Prof) ->
     xa_compile_air_m4b_cmod_elf_chk(Cmod, Prof, nil).
 
 %% Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
-%% `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+%% `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions, overlapped small path below).
 xa_air_m4b_o1_opt_single_pass(Cmod, Plan0, Chk) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod), 0),
     Pk = xa_air_m4b_o1_opt_pick(Cmod, Plan0, TopFn),
@@ -2398,14 +2475,15 @@ xa_air_m4b_o1_opt_single_pass(Cmod, Plan0, Chk) ->
     case (xa_list_len(FinalFns) >= 64) of
         true -> xa_air_m4b_finish_hmod_par(FinalCmod, TopFn, nil, FinalFns, Data, Chk);
         false ->
-            _C = xa_air_run_deferred_chk(Chk),
-            xa_air_m4b_finish_hmod(
+            xa_air_m4b_finish_hmod_chk(
                 FinalCmod,
                 TopFn,
                 nil,
                 nil,
                 true,
-                xa_air_mk_mod("module", Data, FinalFns, ["target-independent"])
+                xa_air_mk_mod("module", Data, FinalFns, ["target-independent"]),
+                nil,
+                Chk
             )
     end.
 
@@ -2556,9 +2634,9 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                 ),
                 Cmodw = xa_air_m4b_worker_cmod(Cmodp, Prof),
                 Id0 = xa_cmod_xcmid(Cmodp),
-                BcloTbl = case al_truthy(PreJitP) of
+                BcloArg = case al_truthy(PreJitP) of
                     true -> nil;
-                    false -> xa_air_rt_bclo_table()
+                    false -> raw
                 end,
                 Target = xa_air_ra_target_x64(),
                 PureClo = xa_air_l_cmod_pure_clo_p(Cmod0, true),
@@ -2585,12 +2663,12 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                     false -> nil
                 end,
                 Wopts = case (O1StdCtx =:= nil orelse O1StdCtx =:= []) of
-                    true -> [PreJitP, Prof, InlineP, PureClo, BcloTbl, Target];
-                    false -> [PreJitP, Prof, InlineP, PureClo, BcloTbl, Target, O1StdCtx]
+                    true -> [PreJitP, Prof, InlineP, PureClo, BcloArg, Target];
+                    false -> [PreJitP, Prof, InlineP, PureClo, BcloArg, Target, O1StdCtx]
                 end,
                 WoptsRc = case (O1RmvCtx =:= nil orelse O1RmvCtx =:= []) of
                     true -> Wopts;
-                    false -> [PreJitP, Prof, InlineP, PureClo, BcloTbl, Target, O1RmvCtx]
+                    false -> [PreJitP, Prof, InlineP, PureClo, BcloArg, Target, O1RmvCtx]
                 end,
                 KUser = xa_list_len(UChunks),
                 case al_truthy(PreJitP) of
@@ -2640,8 +2718,9 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                                 false -> UTasks_1
                             end
                         ),
-                        Wave = xa_air_m4b_pmap_fused(AllTasks, def, Chk, nil),
+                        Wave = xa_air_m4b_pmap_def_bclo(AllTasks, Chk),
                         RawVec = al_car(Wave),
+                        BcloTbl = al_cdr(Wave),
                         TopRaw = case al_truthy(HasTop) of
                             true -> al_at(RawVec, KUser);
                             false -> nil
@@ -2679,7 +2758,10 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                             false -> al_nth(0, TopRaw)
                         end,
                         JitChunks = al_nth(1, Unp),
-                        ChunkBclos = al_nth(2, Unp),
+                        ChunkBclos = case al_truthy(JitChunks) of
+                            true -> nil;
+                            false -> xa_air_m4b_filter_bclos(al_nth(2, Unp), BcloTbl, nil)
+                        end,
                         URefs = al_nth(3, Unp),
                         QsRoots = xa_air_m4b_qs_roots(al_nth(4, Unp)),
                         CmodBclos = case al_truthy(JitChunks) of
@@ -2769,22 +2851,26 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
         end;
         false -> case al_truthy(WpP) of
             true -> xa_air_m4b_wproof_route(Cmod0, TopFn, Prof, Chk);
-            false -> _C = xa_air_run_deferred_chk(Chk),
-            Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
+            false -> Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
             Hmod = case al_truthy(xa_air_err_p(Lr)) of
                 true -> error(al_cdr(Lr));
                 false -> al_cdr(Lr)
             end,
-            xa_air_m4b_finish_hmod(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod)
+            xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, nil, Chk)
         end
     end.
 
 %% Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 xa_air_m4b_finish_hmod(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod) ->
-    xa_air_m4b_finish_hmod_ir(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, nil).
+    xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, nil, nil).
 
 %% Verify the fully optimized module before emission and request post-RA checks for every user function.
 xa_air_m4b_finish_hmod_ir(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr) ->
+    xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr, nil).
+
+%% Order-preserving small-module M4b backend overlapping `chk`, `bclo-tbl`, `kd-seeds`, and per-function AIR opt waves.
+% local
+xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr, Chk) ->
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
@@ -2797,11 +2883,26 @@ xa_air_m4b_finish_hmod_ir(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr) ->
         true -> xa_air_mk_mod(xa_air_mod_name(Hmod), ModData, Hfuncs1, xa_air_mod_attrs(Hmod));
         false -> Hmod
     end,
-    Lmod0 = xa_air_opt_compile_hmod_opts(
-        nil,
-        Hmod1,
-        case InlineP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> NoInl end
-    ),
+    ParSmall = ((VerifyIr =:= nil orelse VerifyIr =:= []) andalso
+        al_null(xa_cmod_sandbox_p(Cmod0)) andalso
+        (xa_list_len(Hfuncs1) >= 4)),
+    OptRes = case al_truthy(ParSmall) of
+        true ->
+            xa_air_m4b_opt_hmod_par_small(
+                Hmod1,
+                case InlineP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> NoInl end,
+                xa_cmod_o2_p(Cmod0),
+                Chk
+            );
+        false ->
+            _C = xa_air_run_deferred_chk(Chk),
+            [xa_air_opt_compile_hmod_opts(
+    nil,
+    Hmod1,
+    case InlineP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> NoInl end
+)]
+    end,
+    Lmod0 = al_car(OptRes),
     Lfuncs0 = xa_air_mod_funcs(Lmod0),
     FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
     Cmod0b = xa_air_preintern_data_loop(ModData, xa_air_emit_lam_clos(Lfuncs0, FnLblMap, TopFn, Cmod0)),
@@ -2819,8 +2920,11 @@ xa_air_m4b_finish_hmod_ir(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr) ->
         true -> xa_air_m4b_verify_user(Lmod);
         false -> true
     end,
-    BcloTbl = xa_air_rt_bclo_table(),
-    BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod, Cmod0b),
+    BcloTbl = case al_null(al_cdr(OptRes)) of
+        true -> xa_air_rt_bclo_table();
+        false -> al_cdr(OptRes)
+    end,
+    BcloRefs0 = xa_air_m4b_collect_bclo_refs_tbl(Lmod, Cmod0b, BcloTbl),
     UsesJitP = xa_air_m4b_mod_uses_jit_p(Lmod, BcloRefs0),
     JitNoteP = xa_air_m4b_jit_note_p(UsesJitP, Cmod0b),
     S2 = xa_air_m4b_stage2_rt_opts_tbl(Lmod, Cmod0b, UsesJitP, BcloRefs0, JitNoteP, BcloTbl),
@@ -5334,6 +5438,684 @@ xa_air_pwf_ptw_esc_data_probe(N, Target) ->
             false -> missed
         end
     end.
+
+%% Collect deduplicated `rt_clo_*` references across `lmod` and `cmod` reusing an already-built `bclo-tbl`.
+% local
+xa_air_m4b_collect_bclo_refs_tbl(Lmod, Cmod, Tbl) ->
+    R0 = case (Lmod =:= nil orelse Lmod =:= []) of
+        true -> [#{}];
+        false -> xa_air_rt_collect_fns_bclos(xa_air_mod_funcs(Lmod), Tbl, #{}, nil)
+    end,
+    R1 = case (Lmod =:= nil orelse Lmod =:= []) of
+        true -> R0;
+        false -> xa_air_rt_scan_sexp_bclos(xa_air_mod_data(Lmod), Tbl, al_car(R0), al_cdr(R0))
+    end,
+    R2 = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> R1;
+        false -> xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(Cmod), Tbl, al_car(R1), al_cdr(R1))
+    end,
+    R3 = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> R2;
+        false -> xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(Cmod), Tbl, al_car(R2), al_cdr(R2))
+    end,
+    lists:reverse(al_cdr(R3)).
+
+%% Mark any `imm-sym` (and its checked wproof fallback partner) in operand worklist `stk` as escaped in `esc-m`.
+% local
+xa_air_m4b_kds_esc_ops(Stk, EscM) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> EscM;
+        false ->
+            A = al_car(Stk),
+            R = al_cdr(Stk),
+            Tg = xa_air_v_op_tag(A),
+            case (Tg =:= 'imm-sym') of
+                true -> S = al_str(xa_air_v_op_arg1(A)),
+                Pt = xa_air_wproof_partner(S),
+                E1 = al_put(EscM, S, true),
+                xa_air_m4b_kds_esc_ops(
+                    R,
+                    case (Pt =:= nil orelse Pt =:= []) of
+                        true -> E1;
+                        false -> al_put(E1, Pt, true)
+                    end
+                );
+                false -> case (Tg =:= 'blk-ref') of
+                    true -> xa_air_m4b_kds_esc_ops(xa_append_fast(xa_air_v_op_arg2(A), R), EscM);
+                    false -> case (Tg =:= 'sw-arm') of
+                        true -> xa_air_m4b_kds_esc_ops(al_cons(al_nth(2, A), R), EscM);
+                        false -> xa_air_m4b_kds_esc_ops(R, EscM)
+                    end
+                end
+            end
+    end.
+
+%% Collect constant integer values defined locally in a caller block (exact mirror of `xa-air-opt-kd-caller-consts`).
+% local
+% -spec xa_air_m4b_kds_consts(list(), integer(), integer(), any()) -> any().
+xa_air_m4b_kds_consts(Insts, I, N, Cm) ->
+    case (I >= N) of
+        true -> Cm;
+        false ->
+            Ins = al_at(Insts, I),
+            Dsts = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+                true -> xa_air_v_dst_name(al_car(Dsts));
+                false -> nil
+            end,
+            Dty = case (Dn =:= nil orelse Dn =:= []) of
+                true -> "";
+                false -> al_str(xa_air_v_dst_type(al_car(Dsts)))
+            end,
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Tag0P = xa_air_opt_kd_attr_true_p(xa_air_inst_attrs(Ins), "tag0"),
+            Ncm = case (Dn =:= nil orelse Dn =:= []) of
+                true -> Cm;
+                false -> case ((Op =:= "h.const") andalso
+                    (is_list(Args) andalso Args =/= []) andalso
+                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') andalso
+                    al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(al_car(Args))))) of
+                    true -> W = (8 * xa_air_v_op_arg1(al_car(Args))),
+                    al_put(Cm, Dn, al_cons(W, W));
+                    false -> case ((Op =:= "l.add") andalso
+                        (Dty =:= "i64") andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        al_pairp(al_cdr(Args)) andalso
+                        (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-i') andalso
+                        (al_nth(1, Args) =:= ['imm-i', 0])) of
+                        true -> W_1 = xa_air_opt_kb_wrap(xa_air_v_op_arg1(al_nth(0, Args))),
+                        al_put(Cm, Dn, al_cons(W_1, W_1));
+                        false -> case ((Op =:= "l.fix.word") andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i')) of
+                            true -> W0 = xa_air_opt_kb_wrap(xa_air_v_op_arg1(al_car(Args))),
+                            W_2 = case al_truthy(Tag0P) of
+                                true -> W0;
+                                false -> xa_air_opt_kb_and(W0, -8)
+                            end,
+                            al_put(Cm, Dn, al_cons(W_2, W_2));
+                            false -> case ((Op =:= "l.fix.word") andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                                maps:is_key(xa_air_v_op_arg1(al_car(Args)), Cm)) of
+                                true -> R = maps:get(xa_air_v_op_arg1(al_car(Args)), Cm, nil),
+                                case al_truthy(Tag0P) of
+                                    true -> al_put(Cm, Dn, R);
+                                    false -> case ((is_list(R) andalso R =/= []) andalso (al_car(R) == al_cdr(R))) of
+                                        true -> W_3 = xa_air_opt_kb_and(al_car(R), -8),
+                                        al_put(Cm, Dn, al_cons(W_3, W_3));
+                                        false -> Cm
+                                    end
+                                end;
+                                false -> case (((Op =:= "l.val.bits") orelse (Op =:= "h.refine")) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                                    maps:is_key(xa_air_v_op_arg1(al_car(Args)), Cm)) of
+                                    true -> al_put(Cm, Dn, maps:get(xa_air_v_op_arg1(al_car(Args)), Cm, nil));
+                                    false -> case (Op =:= "call.rt") of
+                                        true -> xa_word_kd_caller_u64_const(Dn, Args, Cm);
+                                        false -> Cm
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            xa_air_m4b_kds_consts(Insts, al_wrap((I + 1)), N, Ncm)
+    end.
+
+%% Resolve call argument operands under `cm` into interval tuples and join them into `seed-m`.
+% local
+xa_air_m4b_kds_cargs(Args, Cm, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            Tg = xa_air_v_op_tag(A),
+            R = case (Tg =:= var) of
+                true -> maps:get(xa_air_v_op_arg1(A), Cm, nil);
+                false -> case (Tg =:= 'imm-i') of
+                    true -> W = xa_air_opt_kb_wrap(xa_air_v_op_arg1(A)),
+                    al_cons(W, W);
+                    false -> nil
+                end
+            end,
+            xa_air_m4b_kds_cargs(al_cdr(Args), Cm, al_cons(R, Acc))
+    end.
+
+%% Elementwise interval join of two call-site argument tuples `a` and `b`.
+% local
+xa_air_m4b_kds_join(A, B, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(A),
+            Y = al_car(B),
+            J = case ((X =:= nil orelse X =:= []) orelse (Y =:= nil orelse Y =:= [])) of
+                true -> nil;
+                false ->
+                    al_cons(case (al_car(X) < al_car(Y)) of
+    true -> al_car(X);
+    false -> al_car(Y)
+end, case (al_cdr(X) > al_cdr(Y)) of
+    true -> al_cdr(X);
+    false -> al_cdr(Y)
+end)
+            end,
+            xa_air_m4b_kds_join(al_cdr(A), al_cdr(B), al_cons(J, Acc))
+    end.
+
+%% Record one call-site argument interval tuple `tup` into `seed-m` under `tgt`.
+% local
+xa_air_m4b_kds_add1(Tgt, Tup, SeedM) ->
+    case (not maps:is_key(Tgt, SeedM)) of
+        true -> al_put(SeedM, Tgt, Tup);
+        false ->
+            Old = maps:get(Tgt, SeedM, nil),
+            case ((not (Old =:= bad)) andalso (xa_list_len(Old) =:= xa_list_len(Tup))) of
+                true -> al_put(SeedM, Tgt, xa_air_m4b_kds_join(Old, Tup, nil));
+                false -> al_put(SeedM, Tgt, bad)
+            end
+    end.
+
+%% Record `tup` for direct callee `tgt` and its checked wproof fallback partner when present.
+% local
+xa_air_m4b_kds_add(Tgt, Tup, SeedM) ->
+    Sm1 = xa_air_m4b_kds_add1(Tgt, Tup, SeedM),
+    Pt = xa_air_wproof_partner(Tgt),
+    case (Pt =:= nil orelse Pt =:= []) of
+        true -> Sm1;
+        false -> xa_air_m4b_kds_add1(Pt, Tup, Sm1)
+    end.
+
+%% Scan caller instructions `insts[i..n)` for escapes and call-site constant seeds without running `ipa-hrel`.
+% local
+% -spec xa_air_m4b_kds_insts(list(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_m4b_kds_insts(Insts, I, N, Cm, EscM, SeedM) ->
+    case (I >= N) of
+        true -> al_cons(EscM, SeedM);
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            case ((Op =:= "call") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                true ->
+                    xa_air_m4b_kds_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Cm,
+                        xa_air_m4b_kds_esc_ops(al_cdr(Args), EscM),
+                        xa_air_m4b_kds_add(
+                            al_str(xa_air_v_op_arg1(al_car(Args))),
+                            xa_air_m4b_kds_cargs(al_cdr(Args), Cm, nil),
+                            SeedM
+                        )
+                    );
+                false -> xa_air_m4b_kds_insts(Insts, al_wrap((I + 1)), N, Cm, xa_air_m4b_kds_esc_ops(Args, EscM), SeedM)
+            end
+    end.
+
+%% Scan caller blocks `blocks[b..nb)` accumulating escaped symbols and direct call-site constant seeds.
+% local
+% -spec xa_air_m4b_kds_blks(list(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_m4b_kds_blks(Blocks, B, Nb, Cm, EscM, SeedM) ->
+    case (B >= Nb) of
+        true -> al_cons(EscM, SeedM);
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Cm1 = xa_air_m4b_kds_consts(Insts, 0, al_len(Insts), Cm),
+            Ir = xa_air_m4b_kds_insts(Insts, 0, al_len(Insts), Cm1, EscM, SeedM),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            case ((Top =:= "tailcall") andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
+                true ->
+                    xa_air_m4b_kds_blks(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        Cm1,
+                        xa_air_m4b_kds_esc_ops(al_cdr(Targs), al_car(Ir)),
+                        xa_air_m4b_kds_add(
+                            al_str(xa_air_v_op_arg1(al_car(Targs))),
+                            xa_air_m4b_kds_cargs(al_cdr(Targs), Cm1, nil),
+                            al_cdr(Ir)
+                        )
+                    );
+                false ->
+                    xa_air_m4b_kds_blks(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        Cm1,
+                        xa_air_m4b_kds_esc_ops(Targs, al_car(Ir)),
+                        al_cdr(Ir)
+                    )
+            end
+    end.
+
+%% Mark any `(sym ...)` or `(imm-sym ...)` inside module data `stk` as escaped in `esc-m`.
+% local
+xa_air_m4b_kds_data(Stk, EscM) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> EscM;
+        false ->
+            X = al_car(Stk),
+            R = al_cdr(Stk),
+            case (not (is_list(X) andalso X =/= [])) of
+                true -> xa_air_m4b_kds_data(R, EscM);
+                false -> case (((al_car(X) =:= sym) orelse (al_car(X) =:= 'imm-sym')) andalso al_pairp(al_cdr(X))) of
+                    true -> xa_air_m4b_kds_data(R, al_put(EscM, al_str(al_car(al_cdr(X))), true));
+                    false -> xa_air_m4b_kds_data([al_car(X) | al_cons(al_cdr(X), R)], EscM)
+                end
+            end
+    end.
+
+%% Scan all module functions `fns` accumulating `(esc-m . seed-m)` without running `ipa-hrel`.
+% local
+xa_air_m4b_kds_fns(Fns, EscM, SeedM) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(EscM, SeedM);
+        false ->
+            Blks = xa_air_fn_blocks(al_car(Fns)),
+            R = xa_air_m4b_kds_blks(Blks, 0, al_len(Blks), #{}, EscM, SeedM),
+            xa_air_m4b_kds_fns(al_cdr(Fns), al_car(R), al_cdr(R))
+    end.
+
+%% Fast `(esc-m . seed-m)` collector mirroring `xa-air-opt-kd-collect-seeds` without `xa-air-ipa-hrel-mod`.
+xa_air_m4b_kd_scan_only(Fns, Data) ->
+    xa_air_m4b_kds_fns(Fns, xa_air_m4b_kds_data(Data, #{}), #{}).
+
+%% Run fused `'def` tasks in parallel with `'bclotbl` and optional deferred type check `'tychk`, returning `(raw-vec . bclo-tbl)`.
+% local
+xa_air_m4b_pmap_def_bclo(Tasks, Chk) ->
+    N = al_len(Tasks),
+    Tail = al_cons([bclotbl], case (Chk =:= nil orelse Chk =:= []) of
+    true -> nil;
+    false -> [al_cons(tychk, Chk)]
+end),
+    Rv = pmap_vec(
+        fun xa_air_m4b_chk_wave_worker/1,
+        xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Tasks, def, al_wrap((N - 1)), Tail))
+    ),
+    al_cons(xa_air_vec_from_loop(Rv, 0, N, nil), al_at(Rv, N)).
+
+%% True when `hrel = (prng . rel-m)` would stamp any function in chunk metadata list `meta` (exact `hrel-apply-one` test).
+% local
+xa_air_m4b_meta_hrel_hit_p(Meta, Prng, RelM) ->
+    case ((Meta =:= nil orelse Meta =:= []) orelse (al_car(Meta) =:= meta)) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ent = al_car(Meta),
+            Knm = xa_air_m4b_base_nm(al_nth(0, Ent)),
+            FpR = xa_air_ipa_lr_stamp_ps(al_nth(1, Ent), Knm, 0, #{}, Prng, nil, nil),
+            BpR = xa_air_ipa_lr_stamp_ps(al_nth(2, Ent), Knm, 0, #{}, Prng, nil, nil),
+            Rseed = xa_air_ipa_lsub_seed_ps(Knm, al_car(BpR), 0, al_car(BpR), RelM, nil, #{}),
+            case al_cdr(FpR) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_cdr(BpR) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            (al_len(Rseed) > 0)
+                    end
+            end
+        end) of
+            true -> true;
+            false -> xa_air_m4b_meta_hrel_hit_p(al_cdr(Meta), Prng, RelM)
+        end
+    end.
+
+%% Collect chunk indices `i..n-1` whose speculative metadata in `rv` received at least one `hrel` stamp.
+% local
+% -spec xa_air_m4b_find_hrel_hits(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_m4b_find_hrel_hits(Rv, I, N, Prng, RelM, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Res = al_at(Rv, I),
+            Meta = al_nth(4, Res),
+            xa_air_m4b_find_hrel_hits(
+                Rv,
+                al_wrap((I + 1)),
+                N,
+                Prng,
+                RelM,
+                case al_truthy(xa_air_m4b_meta_hrel_hit_p(Meta, Prng, RelM)) of
+                    true -> al_cons(I, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Rebuild one `hfn` task `tk` with updated `kd-full` and `want-meta = nil` for exact hit-chunk recompilation.
+% local
+xa_air_m4b_hfn_task_with_kd(Tk, KdFull) ->
+    W = al_nth(7, Tk),
+    [
+        al_nth(0, Tk),
+        al_nth(1, Tk),
+        al_nth(2, Tk),
+        al_nth(3, Tk),
+        al_nth(4, Tk),
+        al_nth(5, Tk),
+        al_nth(6, Tk),
+        [al_nth(0, W), al_nth(1, W), al_nth(2, W), al_nth(3, W), KdFull, al_nth(5, W), nil]
+    ].
+
+%% Build recompile task list for hit chunk indices `hits`.
+% local
+xa_air_m4b_mk_recomp_tasks(Hits, Tasks, KdFull, Acc) ->
+    case (Hits =:= nil orelse Hits =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_air_m4b_mk_recomp_tasks(
+                al_cdr(Hits),
+                Tasks,
+                KdFull,
+                al_cons(xa_air_m4b_hfn_task_with_kd(al_at(Tasks, al_car(Hits)), KdFull), Acc)
+            )
+    end.
+
+%% Splice recompiled hit chunk results `rvec` back into their exact slots in `out-v`.
+% local
+% -spec xa_air_m4b_splice_hits(any(), any(), integer(), any()) -> any().
+xa_air_m4b_splice_hits(Hits, Rvec, J, OutV) ->
+    case (Hits =:= nil orelse Hits =:= []) of
+        true -> OutV;
+        false ->
+            xa_air_m4b_splice_hits(
+                al_cdr(Hits),
+                Rvec,
+                al_wrap((J + 1)),
+                vec_set(OutV, al_car(Hits), al_at(Rvec, J))
+            )
+    end.
+
+%% Run fused `'hfn` tasks overlapped with `'bclotbl`, optional `'hrel` (`hrel-arg`), and optional `'tychk`;
+%% recompile only chunks whose metadata actually received an `hrel` stamp. Returns `(list raw-vec bclo-tbl)`.
+% local
+xa_air_m4b_pmap_hfn_spec(Tasks, Chk, HrelArg, KdBase) ->
+    N = al_len(Tasks),
+    T0 = case (Chk =:= nil orelse Chk =:= []) of
+        true -> nil;
+        false -> [al_cons(tychk, Chk)]
+    end,
+    T1 = case (HrelArg =:= nil orelse HrelArg =:= []) of
+        true -> T0;
+        false -> al_cons(al_cons(hrel, HrelArg), T0)
+    end,
+    Tail = al_cons([bclotbl], T1),
+    Rv = pmap_vec(
+        fun xa_air_m4b_chk_wave_worker/1,
+        xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Tasks, hfn, al_wrap((N - 1)), Tail))
+    ),
+    Raw0 = xa_air_vec_from_loop(Rv, 0, N, nil),
+    BcloTbl = al_at(Rv, N),
+    Hrel = case (HrelArg =:= nil orelse HrelArg =:= []) of
+        true -> nil;
+        false -> al_at(Rv, al_wrap((N + 1)))
+    end,
+    case (Hrel =:= nil orelse Hrel =:= []) of
+        true -> [Raw0, BcloTbl];
+        false ->
+            Hits = xa_air_m4b_find_hrel_hits(Raw0, 0, N, al_car(Hrel), al_cdr(Hrel), nil),
+            case (Hits =:= nil orelse Hits =:= []) of
+                true -> [Raw0, BcloTbl];
+                false ->
+                    KdFull = al_cons(al_put(al_car(KdBase), '__hrel_ipa__', Hrel), al_cdr(KdBase)),
+                    Rvec = case al_null(al_cdr(Hits)) of
+                        true -> al_vec([xa_air_m4b_par_fused_hfunc_chunk(xa_air_m4b_hfn_task_with_kd(al_at(Tasks, al_car(Hits)), KdFull))]);
+                        false ->
+                            pmap_vec(
+                                fun xa_air_m4b_par_fused_hfunc_chunk/1,
+                                xa_air_m4b_mk_recomp_tasks(Hits, Tasks, KdFull, nil)
+                            )
+                    end,
+                    [xa_air_m4b_splice_hits(Hits, Rvec, 0, Raw0), BcloTbl]
+            end
+    end.
+
+%% Lower one indexed AIR-H bucket through `xa-air-opt-h-fn-dk` and `xa-air-h2l-fn-with-data`.
+% local
+xa_air_m4b_par_h2l_loop(Items, Dk, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            xa_air_m4b_par_h2l_loop(
+                al_cdr(Items),
+                Dk,
+                al_cons(al_cons(al_car(It), xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_cdr(It), Dk), Dk)), Acc)
+            )
+    end.
+
+%% Bucket worker entry for order-preserving parallel AIR-H to AIR-L lowering.
+% local
+xa_air_m4b_par_h2l_bucket(Task) ->
+    xa_air_m4b_par_h2l_loop(al_car(Task), al_cdr(Task), nil).
+
+%% Fused `-O1` bucket loop running H-opt -> H2L -> KD apply -> `xa-air-m4b-opt-l-fn-pre` in one wave.
+% local
+xa_air_m4b_par_hl1_loop(Items, Dk, KdCtx, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            xa_air_m4b_par_hl1_loop(
+                al_cdr(Items),
+                Dk,
+                KdCtx,
+                al_cons(al_cons(al_car(It), xa_air_m4b_opt_l_fn_pre(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_cdr(It), Dk), Dk), KdCtx))), Acc)
+            )
+    end.
+
+%% Bucket worker entry for fused `-O1` order-preserving small-module lowering and pre-optimization.
+% local
+xa_air_m4b_par_hl1_bucket(Task) ->
+    Sh = al_cdr(Task),
+    xa_air_m4b_par_hl1_loop(al_car(Task), al_car(Sh), al_cdr(Sh), nil).
+
+%% Apply KD seeds and `xa-air-m4b-opt-l-fn-pre` over one indexed AIR-L bucket.
+% local
+xa_air_m4b_par_lpre_loop(Items, KdCtx, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            xa_air_m4b_par_lpre_loop(
+                al_cdr(Items),
+                KdCtx,
+                al_cons(al_cons(al_car(It), xa_air_m4b_opt_l_fn_pre(xa_air_opt_kd_apply_one(al_cdr(It), KdCtx))), Acc)
+            )
+    end.
+
+%% Bucket worker entry for order-preserving parallel AIR-L pre-optimization.
+% local
+xa_air_m4b_par_lpre_bucket(Task) ->
+    xa_air_m4b_par_lpre_loop(al_car(Task), al_cdr(Task), nil).
+
+%% Apply `xa-air-m4b-opt-l-fn-post-ro` over one indexed AIR-L bucket with shared `ro-fns`.
+% local
+xa_air_m4b_par_lpost_loop(Items, RoFns, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            xa_air_m4b_par_lpost_loop(
+                al_cdr(Items),
+                RoFns,
+                al_cons(al_cons(al_car(It), xa_air_m4b_opt_l_fn_post_ro(al_cdr(It), RoFns)), Acc)
+            )
+    end.
+
+%% Bucket worker entry for order-preserving parallel AIR-L post-optimization.
+% local
+xa_air_m4b_par_lpost_bucket(Task) ->
+    xa_air_m4b_par_lpost_loop(al_car(Task), al_cdr(Task), nil).
+
+%% Apply `xa-air-opt-r2-post-fn` over one indexed `-O2` AIR-L bucket.
+% local
+xa_air_m4b_par_r2post_loop(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            xa_air_m4b_par_r2post_loop(
+                al_cdr(Items),
+                al_cons(al_cons(al_car(It), xa_air_opt_r2_post_fn(al_cdr(It))), Acc)
+            )
+    end.
+
+%% Bucket worker entry for order-preserving parallel `-O2` R2 post-optimization.
+% local
+xa_air_m4b_par_r2post_bucket(Task) ->
+    xa_air_m4b_par_r2post_loop(al_car(Task), nil).
+
+%% Sequential `xa-air-m4b-opt-l-fn-post-ro` over `fns` (avoids worker spawn overhead for tiny `-O1` post waves).
+% local
+xa_air_m4b_seq_lpost_loop(Fns, RoFns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_m4b_seq_lpost_loop(
+                al_cdr(Fns),
+                RoFns,
+                al_cons(xa_air_m4b_opt_l_fn_post_ro(al_car(Fns), RoFns), Acc)
+            )
+    end.
+
+%% Apply a pure bucket worker `tag` across `fns` in `k`-way LPT-balanced parallel buckets preserving exact order.
+% local
+% -spec xa_air_m4b_par_map_ord(any(), any(), any(), integer()) -> any().
+xa_air_m4b_par_map_ord(Fns, Tag, Shared, MaxK) ->
+    Tg = xa_air_opt_par_tag_all(Fns, 0, nil, 0),
+    N = al_nth(1, Tg),
+    K = case (N < MaxK) of
+        true -> N;
+        false -> MaxK
+    end,
+    Bks = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), K),
+    Ts = xa_air_opt_par_mk_tasks(Bks, Shared, nil),
+    M = xa_air_opt_par_merge_res(
+        pmap_vec(
+            fun xa_air_m4b_chk_wave_worker/1,
+            xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Ts, Tag, al_wrap((al_len(Ts) - 1)), nil))
+        )
+    ),
+    xa_air_opt_par_strip_idx(al_cdr(M), nil).
+
+%% Revalidate or demote W13-C `wproof` sites only on functions carrying `(wproof-calls ...)`.
+% local
+xa_air_m4b_wproof_pre_ipa(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Fns),
+            xa_air_m4b_wproof_pre_ipa(
+                al_cdr(Fns),
+                al_cons(case al_null(xa_air_wproof_calls_of(Fn)) of
+                    true -> Fn;
+                    false -> xa_air_wproof_l_check(Fn)
+                end, Acc)
+            )
+    end.
+
+%% Order-preserving parallel small-module optimizer replacing sequential `xa-air-opt-compile-hmod-opts` on `< 64`-fn
+%% builds (`bench/u64/u64_bench.aln` etc.): uses 1 fused wave at `-O1` (zero `ipa-hrel`, sequential `lpost`), and compact
+%% `k <= 4` waves at `-O2` while preserving 100% identical function order and ELF bytes. Returns `(lmod . bclo-tbl)`.
+% local
+xa_air_m4b_opt_hmod_par_small(Hmod, NoInlineP, O2P, Chk) ->
+    Hmod1 = case al_truthy(NoInlineP) of
+        true -> Hmod;
+        false -> xa_air_opt_h_inline_mod(Hmod)
+    end,
+    ModData = xa_air_mod_data(Hmod1),
+    Dk0 = xa_air_h2l_build_data_kinds(ModData, #{}),
+    Wcr = xa_air_wproof_certify_fns_opt(xa_air_mod_funcs(Hmod1), Dk0),
+    Hfns = al_car(Wcr),
+    Dk = al_cdr(Wcr),
+    Tg = xa_air_opt_par_tag_all(Hfns, 0, nil, 0),
+    N = al_nth(1, Tg),
+    KLim = case (N =< 32) of
+        true -> 4;
+        false -> 8
+    end,
+    K = case (N < KLim) of
+        true -> N;
+        false -> KLim
+    end,
+    Bks = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), K),
+    T0 = case (Chk =:= nil orelse Chk =:= []) of
+        true -> nil;
+        false -> [al_cons(tychk, Chk)]
+    end,
+    PrePr = case (not al_truthy(O2P)) of
+        true ->
+            Kd1 = xa_air_m4b_kd_scan_only(Hfns, ModData),
+            Ts = xa_air_opt_par_mk_tasks(Bks, al_cons(Dk, Kd1), nil),
+            Nt = al_len(Ts),
+            Tail = al_cons([bclotbl], T0),
+            Rv = pmap_vec(
+                fun xa_air_m4b_chk_wave_worker/1,
+                xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Ts, hl1, al_wrap((Nt - 1)), Tail))
+            ),
+            al_cons(xa_air_opt_par_strip_idx(
+    al_cdr(xa_air_opt_par_merge_res(xa_air_vec_from_loop(Rv, 0, Nt, nil))),
+    nil
+), al_at(Rv, Nt));
+        false ->
+            Ts_1 = xa_air_opt_par_mk_tasks(Bks, Dk, nil),
+            Nt_1 = al_len(Ts_1),
+            Tail_1 = [[kdseeds | al_cons(Hfns, ModData)] | al_cons([bclotbl], T0)],
+            Rv_1 = pmap_vec(
+                fun xa_air_m4b_chk_wave_worker/1,
+                xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Ts_1, h2l, al_wrap((Nt_1 - 1)), Tail_1))
+            ),
+            H2lFns = xa_air_opt_par_strip_idx(
+                al_cdr(xa_air_opt_par_merge_res(xa_air_vec_from_loop(Rv_1, 0, Nt_1, nil))),
+                nil
+            ),
+            al_cons(xa_air_m4b_par_map_ord(H2lFns, lpre, al_at(Rv_1, Nt_1), KLim), al_at(Rv_1, al_wrap((Nt_1 + 1))))
+    end,
+    Pre = al_car(PrePr),
+    BcloTbl = al_cdr(PrePr),
+    Mid = xa_air_ptw_mod_pass_safe(Pre, ModData),
+    F0 = xa_air_m4b_wproof_pre_ipa(Mid, nil),
+    F1 = xa_air_ipa_len_range_l_mod(F0, ModData),
+    F1b = xa_air_opt_l_inline_ro_loop_fns(F1),
+    F2 = xa_air_ipa_svnm_promote_x64(F1b),
+    RoFns = xa_air_pwf_ro_fns(F2, #{}),
+    F2p = case (al_truthy(O2P) andalso (xa_list_len(F2) >= 8)) of
+        true -> xa_air_m4b_par_map_ord(F2, lpost, RoFns, KLim);
+        false -> xa_air_m4b_seq_lpost_loop(F2, RoFns, nil)
+    end,
+    F3 = xa_air_opt_l_inline_straight_mod(F2p),
+    F4 = case (not al_truthy(O2P)) of
+        true -> F3;
+        false -> case (xa_list_len(F3) >= 24) of
+            true -> xa_air_m4b_par_map_ord(F3, r2post, nil, KLim);
+            false -> xa_air_opt_r2_post_mod(F3)
+        end
+    end,
+    F5 = xa_air_m4b_wproof_pre_ipa(F4, nil),
+    PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Hmod1), "privileged"),
+    Lfns = xa_air_l_fix_effects_opts(F5, PrivP),
+    al_cons(xa_air_mk_mod(xa_air_mod_name(Hmod1), ModData, Lfns, xa_air_mod_attrs(Hmod1)), BcloTbl).
 
 %% Alien semantics helpers
 
