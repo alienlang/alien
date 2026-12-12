@@ -91,11 +91,11 @@
 (def- opt-num-int ((o (r/Option csv/CsvNumber))) -> i64
   (match o ((r/Some n) (num-int n)) ((r/None) (error "expected non-empty stats"))))
 
-;; Parse the 10 MiB / 100k-row CSV, aggregate amount stats and region counts, and re-encode directly into one strbuf.
+;; Parse the 10 MiB / 100k-row CSV into CsvFlat, aggregate amount stats and region counts, and re-encode directly into out.
 (def- work-csv ((input str)) -> str
-  (let* ((tbl (unwrap (csv/csv-parse-records input)))
-         (st (unwrap (csv/csv-stats-col tbl "amount")))
-         (hist (unwrap (csv/csv-group-count tbl "region")))
+  (let* ((flat (unwrap (csv/csv-parse-flat input)))
+         (st (unwrap (csv/csv-flat-stats-col flat "amount")))
+         (hist (unwrap (csv/csv-flat-group-count flat "region")))
          (lf-opts (csv/csvopts-with-crlf (csv/default-csv-opts) nil))
          (keys (s/sort-strings (map-keys hist)))
          ((o0 !strbuf) (strbuf-new (fx+ (len input) 1024)))
@@ -106,7 +106,7 @@
                  " MIN=" (str (opt-num-int (csv/csvstats-min st)))
                  " MAX=" (str (opt-num-int (csv/csvstats-max st))) "\n")))
          ((o2 !strbuf) (push-hist keys hist o1)))
-    (unwrap (csv/csv-format-table-finish tbl lf-opts o2))))
+    (unwrap (csv/csv-flat-format-finish flat lf-opts o2))))
 
 ;; Parse one TSV report line into a TplVal map for the HTML template benchmark.
 (def- parse-report-line ((s str) (i i64) (eol i64)) -> tpl/TplVal
@@ -151,32 +151,68 @@
          (compiled (unwrap (tpl/tpl-compile (report-template)))))
     (unwrap (tpl/tpl-render compiled ctx))))
 
-;; Process one RFC 3339 line: zero-copy span parse, date arithmetic, offset conversion, and direct strbuf format.
-(def- process-ts-line ((s str) (i i64) (eol i64) (out !strbuf)) -> !strbuf
-  (let* ((v (unwrap (dt/datetime-parse-span s i eol)))
-         (d1 (unwrap (dt/date-add-days (dt/datetime-date v) 17)))
-         (d2 (unwrap (dt/date-add-months d1 5)))
-         (dow (unwrap (dt/day-of-week d2)))
-         (doy (unwrap (dt/day-of-year d2)))
-         (epoch (unwrap (dt/datetime-to-epoch-secs v)))
-         (v2 (unwrap (dt/epoch-secs-to-datetime (fx+ epoch 3661) -18000)))
-         (l0 (strbuf-len out))
-         ((o1 !strbuf) (dt/datetime-append! out v2))
-         (_ (if (fx= (strbuf-len o1) l0) (error "datetime-append! failed") 0))
-         ((o2 !strbuf) (dt/date-append! (strbuf-push-byte! o1 32) d2))
-         ((o3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! o2 32) dow) 32))
-         ((o4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o3 doy) 10)))
-    o4))
+;; Inline " YYYY-MM-DD <dow> <doy>\n" (16..18 bytes) into 3 compact packed pushes using one shared 2-digit LUT.
+(defmacro push-date-dow-doy-m! (out pd dow doy)
+  `(let* (((o# !strbuf) ,out) (pd# ,pd) (dw# ,dow) (dy# ,doy)
+          (lut# "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+          (y# (fxshr pd# 9)) (m# (fxand (fxshr pd# 5) 15)) (d# (fxand pd# 31))
+          (yhi# (fxshr (fx* y# 671089) 26))
+          (ylo# (fx- y# (fx* yhi# 100)))
+          (dm# (bytes-u16-at lut# (fxshl m# 1)))
+          (dd# (bytes-u16-at lut# (fxshl d# 1)))
+          (w0# (fxor 32 (fxor (fxshl (bytes-u16-at lut# (fxshl yhi# 1)) 8)
+                 (fxor (fxshl (bytes-u16-at lut# (fxshl ylo# 1)) 24)
+                       (fxor (fxshl 45 40) (fxshl (fxand dm# 255) 48))))))
+          (w1# (fxor (fxshr dm# 8) (fxor (fxshl 45 8)
+                 (fxor (fxshl dd# 16) (fxor (fxshl 32 32)
+                       (fxor (fxshl (fx+ dw# 48) 40) (fxshl 32 48)))))))
+          ((o1# !strbuf) (strbuf-push-u56! (strbuf-push-u56! o# w0#) w1#)))
+     (cond
+       ((fx>= dy# 100)
+        (let* ((d0# (fxshr (fx* dy# 10486) 20))
+               (r0# (fx- dy# (fx* d0# 100)))
+               (dr# (bytes-u16-at lut# (fxshl r0# 1))))
+          (strbuf-push-u32! o1# (fxor (fx+ d0# 48) (fxor (fxshl dr# 8) (fxshl 10 24))))))
+       ((fx>= dy# 10)
+        (let ((dr# (bytes-u16-at lut# (fxshl dy# 1))))
+          (strbuf-push-byte! (strbuf-push-u16! o1# dr#) 10)))
+       (t (strbuf-push-u16! o1# (fxor (fx+ dy# 48) (fxshl 10 8)))))))
 
-;; Iterate over all 200,000 RFC 3339 lines in input.
+;; Strictly read-only byte-loop newline scan from p..n (fallback for non-standard line lengths).
+(def- scan-nl-byte ((s str) (p i64) (n i64)) -> i64
+  (cond
+    ((fx>= p n) n)
+    ((fx= (byte s p) 10) p)
+    (t (scan-nl-byte s (fx+ p 1) n))))
+
+;; Iterate over all 200,000 RFC 3339 lines using zero-alloc inline datetime macros with hoisted strbuf writable proof.
 (def- work-datetime-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str out)
-    (let* ((nl (bytes-find-byte s i 10))
-           (eol (if (fx< nl 0) n nl)))
+    (let* ((p (fx+ i 20))
+           (eol
+             (cond
+               ((fx= (byte s i) 10) i)
+               ((fx< p n)
+                (cond ((fx= (byte s p) 10) p)
+                      ((and (fx< (fx+ p 4) n) (fx= (byte s (fx+ p 4)) 10)) (fx+ p 4))
+                      ((and (fx< (fx+ p 5) n) (fx= (byte s (fx+ p 5)) 10)) (fx+ p 5))
+                      ((and (fx< (fx+ p 9) n) (fx= (byte s (fx+ p 9)) 10)) (fx+ p 9))
+                      (t (scan-nl-byte s p n))))
+               (t (scan-nl-byte s i n)))))
       (if (fx= i eol)
         (work-datetime-loop s (fx+ eol 1) n out)
-        (work-datetime-loop s (fx+ eol 1) n (process-ts-line s i eol out))))))
+        (bind (epoch days pd) (dt/datetime-parse-span-packed-m s i eol)
+          (let* ((d1 (dt/days-to-civil-packed-m (fx+ days 17)))
+                 (d2 (dt/date-packed-add-months-m d1 5))
+                 (ep2 (fx+ epoch 3661)))
+            (bind (dow doy) (dt/date-packed-dow-doy-m d2)
+              (if (or (fx< pd 0) (fx< d2 0) (fx< dow 0)
+                      (fx< ep2 -62167201200) (fx> ep2 253402318799))
+                (error "datetime pipeline failed")
+                (let* (((o1 !strbuf) (dt/epoch-secs-append-rfc3339-unchecked-m! out ep2 -18000))
+                       ((o2 !strbuf) (push-date-dow-doy-m! o1 d2 dow doy)))
+                  (work-datetime-loop s (fx+ eol 1) n o2))))))))))
 
 ;; Parse, transform, and re-format 200,000 RFC 3339 timestamps.
 (def- work-datetime ((input str)) -> str

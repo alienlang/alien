@@ -13,7 +13,7 @@
   (export Sched CronExpr RRule cron-expr? rrule? cron-max-results cron-max-year-span cron-max-time
           cron-civil-to-unix cron-unix-to-civil
           cron-parse cron-parse-6 cron-parse-opts cron-has-seconds? cron-strict-and?
-          cron-matches? cron-next cron-prev cron-between cron-take
+          cron-matches? cron-next cron-prev cron-between cron-take cron-take-vec cron-take-u32-into!
           rrule-parse rrule-freq rrule-interval rrule-count rrule-until rrule-dtstart rrule-wkst
           rrule-matches? rrule-next rrule-between rrule-take)
 
@@ -931,6 +931,83 @@
            (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
            (z (fx/ start 86400)) (i (daily-start v (fxmod start 86400) 0 (len v))))
       (weekly-day v w z i n nil)))
+
+  ;; Copy a suffix of matching days' offsets directly into an !i64-vec (zero cons cells, zero reverse).
+  (def- weekly-emit-vec ((out !i64-vec) (v i32-vec) (w i64) (z i64) (i i64) (idx i64) (k i64)) -> (values i64 i64-vec)
+    (cond
+      ((fx= idx k) (values idx out))
+      ((fx= i (len v))
+       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
+              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
+         (weekly-emit-vec out v w (fx+ z1 delta) 0 idx k)))
+      (t (let ((c (fx+ (fx* z 86400) (at v i))))
+           (if (fx> c (cron-max-time)) (values idx out)
+             (weekly-emit-vec (i64-vec-set out idx c) v w z (fx+ i 1) (fx+ idx 1) k))))))
+
+  ;; Copy first cnt elements of src into a trimmed !i64-vec when calendar end truncates a batch.
+  (def- trim-i64-vec ((dst !i64-vec) (src i64-vec) (i i64) (cnt i64)) -> i64-vec
+    (if (fx= i cnt) dst (trim-i64-vec (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) cnt)))
+
+  ;; Pack a list of timestamps into a flat i64-vec for non-weekly cron-take-vec schedules.
+  (def- list-to-i64-vec ((xs (list i64)) (dst !i64-vec) (i i64)) -> i64-vec
+    (if (null xs) dst (list-to-i64-vec (cdr xs) (i64-vec-set dst i (car xs)) (fx+ i 1))))
+
+  ;; Emit first k fire times of a weekly schedule directly into a flat i64-vec.
+  (def- take-weekly-vec ((r Sched) (w i64) (start i64) (k i64)) -> i64-vec
+    (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (stride (pop m))
+           (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
+           (z0 (fx/ start 86400)) (i0 (daily-start v (fxmod start 86400) 0 (len v)))
+           (day (wday z0)) (next (seek w day 1))
+           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
+      (bind (got out) (weekly-emit-vec (i64-vec-make k 0) v w (fx+ z0 delta) (if (fx= delta 0) i0 0) 0 k)
+        (if (fx= got k) out (trim-i64-vec (i64-vec-make got 0) out 0 got)))))
+
+  ;; Append matching days' timestamps directly as little-endian u32 into out (zero intermediate vec/list).
+  (def- weekly-emit-u32! ((out !strbuf) (v i32-vec) (w i64) (z i64) (i i64) (left i64)) -> !strbuf
+    (cond
+      ((fx= left 0) out)
+      ((fx= i (len v))
+       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
+              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
+         (weekly-emit-u32! out v w (fx+ z1 delta) 0 left)))
+      (t (let ((c (fx+ (fx* z 86400) (at v i))))
+           (if (fx> c (cron-max-time)) out
+             (weekly-emit-u32! (strbuf-push-u32! out c) v w z (fx+ i 1) (fx- left 1)))))))
+
+  ;; Append a list of timestamps as little-endian u32 into out for non-weekly schedules.
+  (def- push-list-u32! ((out !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) out (push-list-u32! (strbuf-push-u32! out (car xs)) (cdr xs))))
+
+  ;; Append up to n (0..100000) fire times strictly after t0 directly as little-endian u32 into out (zero alloc).
+  ;; Leaves out unchanged if schedule, t0, or n is invalid.
+  (def (cron-take-u32-into! a b c) ((e a) (t0 b) (n c) (out !strbuf)) -> !strbuf
+    (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))))
+      (cond ((or (not (cron-expr? e)) (fx< s 0) (fx<= k 0)) out)
+            (t (let* ((r (cast e)) (w (weekly-mask r)))
+                 (if (fx> w 0)
+                   (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (stride (pop m))
+                          (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
+                          (st (fx+ s 1)) (z0 (fx/ st 86400)) (i0 (daily-start v (fxmod st 86400) 0 (len v)))
+                          (day (wday z0)) (next (seek w day 1))
+                          (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
+                     (weekly-emit-u32! out v w (fx+ z0 delta) (if (fx= delta 0) i0 0) k))
+                   (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
+                     ((res/Err _) out)
+                     ((res/Ok xs) (push-list-u32! out xs)))))))))
+
+  ;; The first n (0..100000) fire times strictly after t returned as a packed i64-vec (zero list consing).
+  (def (cron-take-vec a b c) ((e a) (t0 b) (n c)) -> (res/Result i64-vec str)
+    (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))))
+      (cond ((not (cron-expr? e)) (res/Err "cron: not a CronExpr"))
+            ((fx< s 0) (res/Err "cron: time out of range"))
+            ((fx< k 0) (res/Err "cron: count must be 0..100000"))
+            ((fx= k 0) (res/Ok (i64-vec-make 0 0)))
+            (t (let* ((r (cast e)) (w (if (fx>= k 1) (weekly-mask r) 0)))
+                 (if (fx> w 0)
+                   (res/Ok (take-weekly-vec r w (fx+ s 1) k))
+                   (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
+                     ((res/Err err) (res/Err err))
+                     ((res/Ok xs) (res/Ok (list-to-i64-vec xs (i64-vec-make (len xs) 0) 0))))))))))
 
   ;; The first n (0..100000) fire times strictly after t; fewer when the calendar ends first.
   (def (cron-take a b c) ((e a) (t0 b) (n c)) -> (res/Result (list i64) str)
