@@ -1314,15 +1314,18 @@
              (portable
                (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                  (if (!= (and fl 4) 0) (set! use_hw 2) (if (!= (and fl 8) 0) (set! use_hw 1))))))
-           ;; Whole-plane x86-64 fast path: ONE leaf call for the entire plane (3 calls vs 130,560 AIR calls!).
-           (if (and (== sl_mode 0) (!= use_hw 0))
+           ;; Whole-plane (rb==0) or 1-row sliding-window (rb==1/2 at slot 1) x86-64 fast path: ONE leaf call!
+           (if (!= use_hw 0)
              (impl
                (wasm32 (progn))
                (windows (progn))
                (aarch64 (progn))
                (portable
-                 (let ((cmd i64 (or 720896 (or (shl (if (!= is_y 0) 1 0) 20) (or (shl mbw 21) (shl mbh 32))))))
-                   (call-void "rt_r5_vp8_lpf_hw" cmd dp_b st mp_b)
+                 (let* ((ft i64 (if (== rb 2) 1 0))
+                        (base_p i64 (if (!= sl_mode 0) (+ dp_b (* sz st)) dp_b))
+                        (cmd i64 (or 720896 (or (shl (if (!= is_y 0) 1 0) 20)
+                                                (or (shl mbw 21) (or (shl rows 32) (shl ft 43)))))))
+                   (call-void "rt_r5_vp8_lpf_hw" cmd base_p st mp_b)
                    (ret out)))))
            (while (< mby rows)
              (let ((mbx i64 0)

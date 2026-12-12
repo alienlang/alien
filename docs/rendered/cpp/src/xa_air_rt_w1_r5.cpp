@@ -9795,11 +9795,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("if"),
-            sexp(
-              al_sym("and"),
-              sexp(al_sym("=="), al_sym("sl_mode"), int64_t{0}),
-              sexp(al_sym("!="), al_sym("use_hw"), int64_t{0})
-            ),
+            sexp(al_sym("!="), al_sym("use_hw"), int64_t{0}),
             sexp(
               al_sym("impl"),
               sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
@@ -9808,8 +9804,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(
                 al_sym("portable"),
                 sexp(
-                  al_sym("let"),
+                  al_sym("let*"),
                   sexp(
+                    sexp(
+                      al_sym("ft"),
+                      al_sym("i64"),
+                      sexp(al_sym("if"), sexp(al_sym("=="), al_sym("rb"), int64_t{2}), int64_t{1}, int64_t{0})
+                    ),
+                    sexp(
+                      al_sym("base_p"),
+                      al_sym("i64"),
+                      sexp(
+                        al_sym("if"),
+                        sexp(al_sym("!="), al_sym("sl_mode"), int64_t{0}),
+                        sexp(al_sym("+"), al_sym("dp_b"), sexp(al_sym("*"), al_sym("sz"), al_sym("st"))),
+                        al_sym("dp_b")
+                      )
+                    ),
                     sexp(
                       al_sym("cmd"),
                       al_sym("i64"),
@@ -9831,7 +9842,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
                           sexp(
                             al_sym("or"),
                             sexp(al_sym("shl"), al_sym("mbw"), int64_t{21}),
-                            sexp(al_sym("shl"), al_sym("mbh"), int64_t{32})
+                            sexp(
+                              al_sym("or"),
+                              sexp(al_sym("shl"), al_sym("rows"), int64_t{32}),
+                              sexp(al_sym("shl"), al_sym("ft"), int64_t{43})
+                            )
                           )
                         )
                       )
@@ -9841,7 +9856,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     al_sym("call-void"),
                     "rt_r5_vp8_lpf_hw",
                     al_sym("cmd"),
-                    al_sym("dp_b"),
+                    al_sym("base_p"),
                     al_sym("st"),
                     al_sym("mp_b")
                   ),

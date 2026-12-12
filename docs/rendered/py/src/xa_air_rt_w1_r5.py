@@ -6472,7 +6472,7 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                     ],
                     [
                         sym("if"),
-                        [sym("and"), [sym("=="), sym("sl_mode"), 0], [sym("!="), sym("use_hw"), 0]],
+                        [sym("!="), sym("use_hw"), 0],
                         [
                             sym("impl"),
                             [sym("wasm32"), [sym("progn")]],
@@ -6481,8 +6481,19 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                             [
                                 sym("portable"),
                                 [
-                                    sym("let"),
+                                    sym("let*"),
                                     [
+                                        [sym("ft"), sym("i64"), [sym("if"), [sym("=="), sym("rb"), 2], 1, 0]],
+                                        [
+                                            sym("base_p"),
+                                            sym("i64"),
+                                            [
+                                                sym("if"),
+                                                [sym("!="), sym("sl_mode"), 0],
+                                                [sym("+"), sym("dp_b"), [sym("*"), sym("sz"), sym("st")]],
+                                                sym("dp_b")
+                                            ]
+                                        ],
                                         [
                                             sym("cmd"),
                                             sym("i64"),
@@ -6492,12 +6503,16 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                                                 [
                                                     sym("or"),
                                                     [sym("shl"), [sym("if"), [sym("!="), sym("is_y"), 0], 1, 0], 20],
-                                                    [sym("or"), [sym("shl"), sym("mbw"), 21], [sym("shl"), sym("mbh"), 32]]
+                                                    [
+                                                        sym("or"),
+                                                        [sym("shl"), sym("mbw"), 21],
+                                                        [sym("or"), [sym("shl"), sym("rows"), 32], [sym("shl"), sym("ft"), 43]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
                                     ],
-                                    [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("dp_b"), sym("st"), sym("mp_b")],
+                                    [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("base_p"), sym("st"), sym("mp_b")],
                                     [sym("ret"), sym("out")]
                                 ]
                             ]
