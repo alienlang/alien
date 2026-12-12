@@ -1795,7 +1795,7 @@ end, Dyn2);
                                         al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1),
                                         State
                                     );
-                                    false -> al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1)
+                                    false -> al_cons(xa_gtyp_bi_ret_type(Hn, Argc), Dyn1)
                                 end
                             end
                         end

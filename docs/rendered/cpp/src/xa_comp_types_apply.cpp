@@ -2404,7 +2404,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           state
         );
       } else {
-        return al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1);
+        return al_cons(xa_gtyp_bi_ret_type(hn, argc), dyn1);
       }
     }
   }
