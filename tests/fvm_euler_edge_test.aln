@@ -110,11 +110,17 @@
       (if pass (cases (fx+ i 1) u (fx+ n (if valid 1 0)) q a lim xs)
         (error (cat "FVM edge mismatch at trial " (str i) "/" (str tag) " integer=" (str x)))))))
 
+;; Verifies 1D and 2D Euler time marching stay O(1) stack on Wasm32 --wasm-no-tail-call over 1500 steps.
+(def- deep-steps-ok? ((q f64-vec) (a f64-vec) (lim f/FvmLimits)) -> bool
+  (let ((e1 (ok (one/fvm-euler1d-run q 4 0.1 1.4 0.3 'periodic 'weno5 1500 100.0 lim)))
+        (e2 (ok (two/fvm-euler2d-run a 4 6 0.1 0.1 1.4 0.3 'periodic 'periodic 'mc 3 1 1500 100.0 lim))))
+    (and (= (one/fvmevolution1-steps e1) 1500) (= (two/fvmevolution2-steps e2) 1500))))
+
 ;; Run without !try: an unexpected raise or hang cannot contribute to the pass marker.
 (def main () -> str
   (let* ((lim (f/fvm-default-limits)) (q (ok (one/fvm-euler1d-init (f64-vec-from-list '(1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0)) 4 1.4 lim)))
          (p (f64-vec-make 96 1.0)) (a (ok (two/fvm-euler2d-init p 4 6 1.4 lim))))
-    (if (and (forgeries q p) (scale? 1e-100) (scale? 1e100)
+    (if (and (forgeries q p) (scale? 1e-100) (scale? 1e100) (deep-steps-ok? q a lim)
              (bad? (f/fvm-limits 18446744073709551616 100))
              (match (f/fvm-riemann-exact
                       1.5548319798050789e-96 -3.521542337179253e+80 6.572418794586647e-36
