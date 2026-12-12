@@ -3371,7 +3371,7 @@ fun xaBeWasmQVecFill(revElems: Any?, d: Any?, i: Any?, rest: Any?): Any? {
 // Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 fun xaBeWasmQCheckCap(nslots: Any?, mc: Any?): Any? {
     val need = 8L * (nslots + 2L)
-    val avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384L
+    val avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384L
     if (need > avail) {
         error("unsupported on wasm32: quoted literal requires " + nslots.toString() + " startup shadow slots (exceeds shadow stack capacity)")
     } else {

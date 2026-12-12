@@ -33,6 +33,7 @@ import torch.nn.functional as F
 
 GIB = 1 << 30
 WORLD = 4
+GEMM_SETTLE_S = 2.5
 S70 = (80, 8192, 64, 8, 128, 28672, 128256)
 S405 = (126, 16384, 128, 8, 128, 53248, 128256)
 NV_QUANT_NOTE = "PyTorch activation NVFP4 quantization is the Inductor-compiled pack_nvfp4 reference, not a fused vendor kernel"
@@ -130,7 +131,7 @@ def scaled_fp4(a, b):
                             out_dtype=torch.bfloat16)
 
 
-def graph_trials(fn, steps, warm, *, distributed=False):
+def graph_trials(fn, steps, warm, *, distributed=False, settle_s=0.0):
     """Replay one warmed graph, timing three synchronized batches with wall clocks."""
     torch.cuda.synchronize()
     stream = torch.cuda.Stream()
@@ -143,6 +144,9 @@ def graph_trials(fn, steps, warm, *, distributed=False):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         result = fn()
+    if settle_s > 0.0:
+        torch.cuda.synchronize()
+        time.sleep(settle_s)
     for _ in range(warm):
         graph.replay()
     torch.cuda.synchronize()
@@ -160,10 +164,10 @@ def graph_trials(fn, steps, warm, *, distributed=False):
     return reps
 
 
-def timed_cell(fn, steps, warm, baseline, metric, numerator, *, distributed=False, **metadata):
+def timed_cell(fn, steps, warm, baseline, metric, numerator, *, distributed=False, settle_s=0.0, **metadata):
     """Reset the peak after input generation to exclude temporary initialization tensors."""
     torch.cuda.reset_peak_memory_stats()
-    reps = graph_trials(fn, steps, warm, distributed=distributed)
+    reps = graph_trials(fn, steps, warm, distributed=distributed, settle_s=settle_s)
     ms = statistics.median(reps)
     peak = torch.cuda.max_memory_allocated()
     return dict(ms_per_step=ms, reps_ms=reps, vram_peak_gib=peak / GIB,
@@ -201,7 +205,8 @@ def bench_pt_roofline(root, dev):
                     fn = lambda: F.linear(a, b)
                 write_operand(root, f"{lbl}_a", a)
                 write_operand(root, f"{lbl}_b", b)
-            cells[lbl] = timed_cell(fn, iters, 10, baseline, "tflops", 2 * m * n * k / 1e9, precision=precision)
+            cells[lbl] = timed_cell(fn, iters, 10, baseline, "tflops", 2 * m * n * k / 1e9,
+                                    settle_s=GEMM_SETTLE_S, precision=precision)
             del fn, a, b
     cells.update(bench_pt_low_precision(root, dev, pack))
     return cells
@@ -279,7 +284,8 @@ def bench_pt_low_precision(root, dev, pack):
         for suffix, operand in zip(("a", "b", "sa", "sb"), (a[0], b[0], a[1], b[1])):
             write_operand(root, f"{lbl}_{suffix}", operand)
         cells[lbl] = timed_cell(lambda: scaled_fp4(a, b), steps, 10, baseline, "tflops", 2*m*n*k / 1e9,
-                                precision="nvfp4", comparison="Identical E2M1 values and VEC32 powers of two encoded as E4M3 VEC16 pairs")
+                                settle_s=GEMM_SETTLE_S, precision="nvfp4",
+                                comparison="Identical E2M1 values and VEC32 powers of two encoded as E4M3 VEC16 pairs")
         del a, b
     lbl, n = "nvfp4_gemv_m1_28672", 28672
     baseline = torch.cuda.memory_allocated()
@@ -287,7 +293,7 @@ def bench_pt_low_precision(root, dev, pack):
     for suffix, operand in zip(("x", "w", "sw"), (x, w[0], w[1])):
         write_operand(root, f"{lbl}_{suffix}", operand)
     cells[lbl] = timed_cell(lambda: scaled_fp4(pack(x), w)[:1], 200, 20, baseline, "tb_per_s",
-                            (n*k/2 + n*k/16 + 2*(k+n)) / 1e9, precision="nvfp4", padded_m=16)
+                            (n*k/2 + n*k/16 + 2*(k+n)) / 1e9, settle_s=GEMM_SETTLE_S, precision="nvfp4", padded_m=16)
     del x, w
     for b, sl, steps, fp8 in ((4, 2048, 20, False), (2, 8192, 10, False), (1, 32768, 5, False), (2, 8192, 10, True)):
         lbl = f"flash_attn_{'fp8' if fp8 else 'bf16'}_s{sl}"
@@ -662,7 +668,8 @@ def main():
                          cudnn_version=torch.backends.cudnn.version(), oneshot_transport=ar["oneshot_transport"],
                          alien_active_handles=0,
                          script_sha256={str(s.relative_to(repo)): hashlib.sha256(s.read_bytes()).hexdigest() for s in sources},
-                         protocol=dict(trials=3, allow_tf32=False, inputs="synthetic and deterministic"),
+                         protocol=dict(trials=3, allow_tf32=False, inputs="synthetic and deterministic",
+                                       gemm_thermal_settle_s=GEMM_SETTLE_S),
                          pytorch_notes="CUDAGraph inference; Inductor-compiled prefill RoPE/GQA and NVFP4 packing; "
                                        "compiled training compute regions; native _scaled_mm with padded M=16; "
                                        "MXFP4-equivalent NVFP4 with identical encoded values. FP8 attention uses "

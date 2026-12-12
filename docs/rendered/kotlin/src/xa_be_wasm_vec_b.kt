@@ -565,7 +565,7 @@ fun xaBeWasmSlotFidxMap(pfx: Any?, k: Any?, lim: Any?, mc: Any?, m: Any?): Any? 
 
 // Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 private fun xaBeWasmProNatBody(ng: Any?, mc: Any?): Any? {
-    val lim = if (ng != null) xaBeWasmShadowLo() else xaBeWasmShadowSoft()
+    val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
     val err = if (ng != null || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == null) "rt_wasm_stack_trap" else "rt_sb_stack_err"
     return listOf(
         listOf(126L),
@@ -587,7 +587,7 @@ private fun xaBeWasmProNatBody(ng: Any?, mc: Any?): Any? {
 
 // Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
 private fun xaBeWasmProSsp384Body(ng: Any?, mc: Any?): Any? {
-    val lim = if (ng != null) xaBeWasmShadowLo() else xaBeWasmShadowSoft()
+    val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
     val err = if (ng != null || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == null) "rt_wasm_stack_trap" else "rt_sb_stack_err"
     return listOf(
         listOf(126L),
@@ -5618,14 +5618,14 @@ private fun xaBeWasmVShadowFns(fns: Any?, maxSlots: Any?): Any? {
     return xaBeWasmVShadowFnsMc(fns, maxSlots, 0L, null)
 }
 
-// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 fun xaBeWasmVMaxSlots(mc: Any?): Any? {
-    return ((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) shr 4L) - 2L
+    return ((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) shr 4L) - 2L
 }
 
 // Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 fun xaBeWasmVAvailBytes(mc: Any?): Any? {
-    return (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384L
+    return (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384L
 }
 
 // Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +
