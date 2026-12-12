@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "suite": "rope_crdt",
+  "timing_method": "in-process kernel ms + GNU time wall/CPU/RSS (5 rotated interleaved rounds)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "80",
+  "reps": 5,
+  "c_sanitizer": "CLEAN (rope + rga, exit 0)",
+  "baselines": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc 15.2.1 -O3 -march=native",
+    "go": "go 1.27.3",
+    "node": "v24.19.0",
+    "python": "python 3.14"
+  },
+  "workloads": [
+    {
+      "workload": "rope",
+      "description": "100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)",
+      "arms": [
+        {
+          "arm": "Alien -O2",
+          "kernel_ms": 85.9,
+          "wall_ms": 96.1,
+          "cpu_ms": 80.0,
+          "peak_rss_mib": 50.6,
+          "vs_alien": "1.00x",
+          "sha256_check": "EXACT (d35111ea7c75)"
+        },
+        {
+          "arm": "C -O3 -march=native",
+          "kernel_ms": 133.4,
+          "wall_ms": 148.5,
+          "cpu_ms": 130.0,
+          "peak_rss_mib": 15.6,
+          "vs_alien": "1.55x",
+          "sha256_check": "EXACT (d35111ea7c75)"
+        },
+        {
+          "arm": "Go",
+          "kernel_ms": 218.8,
+          "wall_ms": 231.2,
+          "cpu_ms": 220.0,
+          "peak_rss_mib": 36.3,
+          "vs_alien": "2.55x",
+          "sha256_check": "EXACT (d35111ea7c75)"
+        },
+        {
+          "arm": "Node.js",
+          "kernel_ms": 455.0,
+          "wall_ms": 538.0,
+          "cpu_ms": 520.0,
+          "peak_rss_mib": 133.0,
+          "vs_alien": "5.30x",
+          "sha256_check": "EXACT (d35111ea7c75)"
+        },
+        {
+          "arm": "Python",
+          "kernel_ms": 1461.4,
+          "wall_ms": 1594.2,
+          "cpu_ms": 1570.0,
+          "peak_rss_mib": 35.2,
+          "vs_alien": "17.02x",
+          "sha256_check": "EXACT (d35111ea7c75)"
+        }
+      ]
+    },
+    {
+      "workload": "rga",
+      "description": "50,000 collaborative edits, 3 RGA replicas, out-of-order delivery",
+      "arms": [
+        {
+          "arm": "Alien -O2",
+          "kernel_ms": 330.0,
+          "wall_ms": 336.5,
+          "cpu_ms": 320.0,
+          "peak_rss_mib": 72.6,
+          "vs_alien": "1.00x",
+          "sha256_check": "EXACT (606cd37a8cec)"
+        },
+        {
+          "arm": "C -O3 -march=native",
+          "kernel_ms": 78.2,
+          "wall_ms": 82.9,
+          "cpu_ms": 70.0,
+          "peak_rss_mib": 13.0,
+          "vs_alien": "0.24x",
+          "sha256_check": "EXACT (606cd37a8cec)"
+        },
+        {
+          "arm": "Go",
+          "kernel_ms": 423.9,
+          "wall_ms": 431.0,
+          "cpu_ms": 410.0,
+          "peak_rss_mib": 33.7,
+          "vs_alien": "1.28x",
+          "sha256_check": "EXACT (606cd37a8cec)"
+        },
+        {
+          "arm": "Node.js",
+          "kernel_ms": 818.8,
+          "wall_ms": 916.4,
+          "cpu_ms": 900.0,
+          "peak_rss_mib": 236.6,
+          "vs_alien": "2.48x",
+          "sha256_check": "EXACT (606cd37a8cec)"
+        },
+        {
+          "arm": "Python",
+          "kernel_ms": 2811.3,
+          "wall_ms": 2914.0,
+          "cpu_ms": 2880.0,
+          "peak_rss_mib": 54.7,
+          "vs_alien": "8.52x",
+          "sha256_check": "EXACT (606cd37a8cec)"
+        }
+      ]
+    }
+  ]
+}

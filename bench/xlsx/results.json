@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "suite": "xlsx",
+  "timing_method": "interleaved rounds (5 rounds, 50,000 rows x 12 cols, pinned)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "80-87",
+  "rounds": 5,
+  "rows": 50000,
+  "read_sha256": "42dc2d1fa5e76664695e1f5f9aee3df64f684a6018231d64e4ccf9829d4f12d8",
+  "eval_sha256": "b619687ce9cec580dc1cbee76567f8a5b6344d9a4723cc3566069891c90042b4",
+  "baselines": {
+    "alien": "-O2 --strict-types",
+    "openpyxl": "3.1.5"
+  },
+  "workloads": [
+    {
+      "workload": "write",
+      "description": "50,000 rows x 12 cols = 600,018 cells",
+      "arms": [
+        {
+          "arm": "Alien -O2 write (DEFLATE L1, SST)",
+          "median_wall_ms": 354.94,
+          "speedup_vs_openpyxl_default": "23.58x",
+          "peak_rss_mib": 210.4,
+          "file_size_mib": 4.05,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Alien -O2 write (DEFLATE L6, SST)",
+          "median_wall_ms": 1208.87,
+          "speedup_vs_openpyxl_default": "6.92x",
+          "peak_rss_mib": 209.4,
+          "file_size_mib": 3.22,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Python openpyxl write (write_only=True)",
+          "median_wall_ms": 6851.89,
+          "speedup_vs_openpyxl_default": "1.22x",
+          "peak_rss_mib": 37.2,
+          "file_size_mib": 3.43,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Python openpyxl write (default)",
+          "median_wall_ms": 8369.53,
+          "speedup_vs_openpyxl_default": "1.00x",
+          "peak_rss_mib": 236.5,
+          "file_size_mib": 3.43,
+          "sha256_prefix": "42dc2d1fa5e7"
+        }
+      ]
+    },
+    {
+      "workload": "read",
+      "description": "50,000 rows x 12 cols = 600,018 cells",
+      "arms": [
+        {
+          "arm": "Alien -O2 read (openpyxl file)",
+          "median_wall_ms": 476.42,
+          "speedup_vs_openpyxl_default": "16.23x",
+          "peak_rss_mib": 234.7,
+          "file_size_mib": 3.43,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Alien -O2 read (Alien L1 file)",
+          "median_wall_ms": 495.31,
+          "speedup_vs_openpyxl_default": "15.61x",
+          "peak_rss_mib": 242.3,
+          "file_size_mib": 4.05,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Python openpyxl read (read_only=True, openpyxl file)",
+          "median_wall_ms": 5283.92,
+          "speedup_vs_openpyxl_default": "1.46x",
+          "peak_rss_mib": 40.5,
+          "file_size_mib": 3.43,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Python openpyxl read (read_only=True, Alien L1 file)",
+          "median_wall_ms": 2885.02,
+          "speedup_vs_openpyxl_default": "2.68x",
+          "peak_rss_mib": 40.5,
+          "file_size_mib": 4.05,
+          "sha256_prefix": "42dc2d1fa5e7"
+        },
+        {
+          "arm": "Python openpyxl read (default, openpyxl file)",
+          "median_wall_ms": 7733.38,
+          "speedup_vs_openpyxl_default": "1.00x",
+          "peak_rss_mib": 282.8,
+          "file_size_mib": 3.43,
+          "sha256_prefix": "42dc2d1fa5e7"
+        }
+      ]
+    },
+    {
+      "workload": "formula_eval",
+      "description": "100,006 formulas (50k x 2 row formulas + 6 x 50k-row aggregates)",
+      "arms": [
+        {
+          "arm": "Alien -O2 DAG formula eval (100,006 formulas)",
+          "median_wall_ms": 559.14,
+          "speedup_vs_openpyxl_default": "1.00x",
+          "peak_rss_mib": 273.4,
+          "file_size_mib": 4.05,
+          "sha256_prefix": "b619687ce9ce"
+        }
+      ]
+    }
+  ]
+}
