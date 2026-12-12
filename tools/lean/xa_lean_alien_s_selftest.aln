@@ -419,13 +419,19 @@
          (sym-ok (and (not (fx= (nth 0 ex-sym) 0)) (equal (read-file sym-tgt) "KEEP")))
          (ex-ali (xal-as-exec-self (list "--file" pure-p "--out" pure-p)))
          (ali-ok (and (not (fx= (nth 0 ex-ali) 0)) (xal-str-contains-p (read-file pure-p) "(def f")))
+         (col-dir (cat as-dir "/c:dir"))
+         (col-src (cat col-dir "/col_src.aln"))
+         (_mkc (sys-mkdir col-dir))
+         (_wc (write-file col-src src))
+         (ex-cali (xal-as-exec-self (list "--alien-s" "--source" (cat col-src ":add_one") "--out" col-src)))
+         (cali-ok (and (not (fx= (nth 0 ex-cali) 0)) (equal (read-file col-src) src)))
          (ex-dir (xal-as-exec-self (list "--file" pure-p "--out" as-dir)))
          (dir-ok (and (not (fx= (nth 0 ex-dir) 0)) (not (xal-str-contains-p (nth 2 ex-dir) "Backtrace"))))
          (ex-dd (xal-as-exec-self (list "--file" pure-p "--" "--bogus")))
          (dd-ok (not (fx= (nth 0 ex-dd) 0)))
          (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
                   (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0))
-                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok dir-ok dd-ok)))
+                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok cali-ok dir-ok dd-ok)))
     (xal-st-report "alien-s-cli-check-and-flags" ok
       (if ok
         "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"
