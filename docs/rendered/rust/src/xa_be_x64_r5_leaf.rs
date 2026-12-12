@@ -2396,10 +2396,10 @@ fn xa_r5x_jpeg_enc_huff_blk(acc: Val) -> Val {
     let a2 = xa_asm(
         a1,
         mov_rr(10, 15),
-        add_ri(10, 4096),
+        add_ri(10, 14336),
         cmp_ri(7, 0),
         jcc("e", "Lr5j_ac_b0"),
-        add_ri(10, 1024),
+        add_ri(10, 2048),
         label("Lr5j_ac_b0"),
         mov_rr(7, 15),
         add_ri(7, 10240),
@@ -2430,10 +2430,11 @@ fn xa_r5x_jpeg_enc_huff_blk(acc: Val) -> Val {
         jcc("b", "Lr5j_ac_sym"),
         sub_ri(9, 16),
         mov_mr(4, 504, 0),
-        mov_rm32(0, 10, 960),
+        mov_rm(0, 10, 1920),
         mov_rr(1, 0),
-        shr_ri(1, 16),
-        and_ri(0, 65535)
+        shr_ri(1, 32),
+        shl_ri(0, 32),
+        shr_ri(0, 32)
     );
     let a3 = xa_r5x_jpeg_put64(a2c, "Lr5j_zr_nf", "Lr5j_zr_fl");
     let a4 = xa_asm(
@@ -2447,19 +2448,16 @@ fn xa_r5x_jpeg_enc_huff_blk(acc: Val) -> Val {
         mov_rr(1, 2),
         shr_ri(1, 16),
         and_ri(2, 65535),
-        mov_rr(11, 9),
-        shl_ri(11, 4),
-        or_rr(11, 1),
-        shl_ri(11, 2),
-        add_rr(11, 10),
-        mov_rm32(0, 11, 0),
-        mov_rr(6, 0),
-        shr_ri(6, 16),
-        and_ri(0, 65535),
-        shl_rcl(0),
-        or_rr(0, 2),
-        add_rr(6, 1),
-        mov_rr(1, 6)
+        shl_ri(9, 4),
+        or_rr(9, 1),
+        shl_ri(9, 3),
+        add_rr(9, 10),
+        mov_rm(0, 9, 0),
+        mov_rr(1, 0),
+        shr_ri(1, 32),
+        shl_ri(0, 32),
+        shr_ri(0, 32),
+        or_rr(0, 2)
     );
     let a5 = xa_r5x_jpeg_put64(a4, "Lr5j_ac_nf", "Lr5j_ac_fl");
     let a6 = xa_asm(
@@ -2468,10 +2466,11 @@ fn xa_r5x_jpeg_enc_huff_blk(acc: Val) -> Val {
         label("Lr5j_ac_end"),
         cmp_ri(3, 62),
         jcc("ge", "Lr5j_blk_done"),
-        mov_rm32(0, 10, 0),
+        mov_rm(0, 10, 0),
         mov_rr(1, 0),
-        shr_ri(1, 16),
-        and_ri(0, 65535)
+        shr_ri(1, 32),
+        shl_ri(0, 32),
+        shr_ri(0, 32)
     );
     let a7 = xa_r5x_jpeg_put64(a6, "Lr5j_eb_nf", "Lr5j_eb_fl");
     a7
