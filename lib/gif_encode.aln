@@ -85,7 +85,24 @@
     (if (null parts) (strbuf-to-str (strbuf-push-byte! out 59))
       (join (cdr parts) (strbuf-push-str! out (car parts)))))
 
-  ;; Encodes successive frames, retaining only the last quantized frame for bound computation.
+  ;; Serialized frame payload plus updated cumulative byte and sub-block budgets.
+  (struct FrameOut (bytes str) (total i64) (blocks-left i64))
+
+  ;; Enforces both byte and framing budgets before allocating one serialized frame.
+  (def- encode-frame-part ((opt Options) (quant q/Quant) (box Box) (delay i64)
+                           (used i64) (blocks-left i64)) -> (res/Result FrameOut str)
+    (let* ((w (fx- (box-right box) (box-left box))) (h (fx- (box-bottom box) (box-top box)))
+           (src (q/quant-indices quant))
+           (indices (if (and (fx= w (options-width opt)) (fx= h (options-height opt))) src
+                       (crop src (options-width opt) box (box-left box) (box-top box) 0 (u8-vec-make (fx* w h) 0))))
+           (raw (lzw/lzw-encode indices 8)) (nb (fx/ (fx+ (len raw) 254) 255))
+           (size (fx+ 788 (fx+ (len raw) nb))) (total (fx+ used size)) (lim (options-limits opt)))
+      (if (or (fx>= total (c/codeclimits-max-input lim)) (fx> (fx+ nb 3) blocks-left))
+        (res/Err "gif: encoded output exceeds limits")
+        (res/Ok (make-frameout (frame-bytes quant box w h delay (options-clear opt) raw size)
+                               total (fx- blocks-left (fx+ nb 3)))))))
+
+  ;; Encodes successive frames in O(1) stack, retaining only the last quantized frame for bound computation.
   (def- frames-out ((images (list img/Image)) (delays (list i64)) (opt Options) (prev (res/Option q/Quant))
                      (parts (list str)) (used i64) (blocks-left i64)) -> (res/Result str str)
     (if (null images) (res/Ok (join (reverse parts) (strbuf-new (fx+ used 1))))
@@ -96,21 +113,11 @@
                 (quant (q/quantize (img/image-bytes rgba) w (options-dither opt)))
                 (box (if (options-clear opt) (make-box 0 0 w h)
                        (match prev ((res/None) (make-box 0 0 w h)) ((res/Some p) (delta quant p w h 0 0 0 w h 0 0))))))
-           (emit-frame images delays opt quant box parts used blocks-left))))))
-
-  ;; Enforces both byte and framing budgets before allocating the serialized frame.
-  (def- emit-frame ((images (list img/Image)) (delays (list i64)) (opt Options) (quant q/Quant) (box Box)
-                      (parts (list str)) (used i64) (blocks-left i64)) -> (res/Result str str)
-    (let* ((w (fx- (box-right box) (box-left box))) (h (fx- (box-bottom box) (box-top box)))
-           (src (q/quant-indices quant))
-           (indices (if (and (fx= w (options-width opt)) (fx= h (options-height opt))) src
-                       (crop src (options-width opt) box (box-left box) (box-top box) 0 (u8-vec-make (fx* w h) 0))))
-           (raw (lzw/lzw-encode indices 8)) (nb (fx/ (fx+ (len raw) 254) 255))
-           (size (fx+ 788 (fx+ (len raw) nb))) (total (fx+ used size)) (lim (options-limits opt)))
-      (if (or (fx>= total (c/codeclimits-max-input lim)) (fx> (fx+ nb 3) blocks-left))
-        (res/Err "gif: encoded output exceeds limits")
-        (let ((s (frame-bytes quant box w h (car delays) (options-clear opt) raw size)))
-          (frames-out (cdr images) (cdr delays) opt (res/Some quant) (cons s parts) total (fx- blocks-left (fx+ nb 3)))))))
+           (match (encode-frame-part opt quant box (car delays) used blocks-left)
+             ((res/Err e) (res/Err e))
+             ((res/Ok fo)
+              (frames-out (cdr images) (cdr delays) opt (res/Some quant) (cons (frameout-bytes fo) parts)
+                          (frameout-total fo) (frameout-blocks-left fo)))))))))
 
   ;; No global palette: the decoder sees transparent black after each restore-to-background disposal.
   (def- header ((w i64) (h i64) (loops i64) (size i64)) -> str
