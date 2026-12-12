@@ -584,7 +584,37 @@
     "    (print (cat \"SBRPWF:\" (str (sum-ring v4 0 64 0)) \":\" (str (u8-vec-ref v4 50))))\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 16 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 17: GC-slot witness regressions: fused 2-slot or+test fixnum spill, MV const-r11 gs:[216] imm fold,
+;; interprocedural recursive fn-fx-ret subtraction across rt_alloc, and closed-world unguarded fix-param R1 witness.
+(def- suite-gc-slot-witness-src () -> str
+  (cat
+    "(def- mv-pair-tag ((tag i64) (a i64) (b i64)) -> (values i64 any)\n"
+    "  (cond\n"
+    "    ((fx= tag 0) (values 1 (cons a b)))\n"
+    "    ((fx= tag 1) (values 2 (vec a b)))\n"
+    "    ((fx= tag 2) (if (fx> a b) (values 2 \"hi\") (values 2 \"lo\")))\n"
+    "    (t (values 2 \"other\"))))\n"
+    "(def- rec-fx-sum ((xs any)) -> i64\n"
+    "  (if (not (pairp xs)) 0 (fx+ (if (fixnump (car xs)) (car xs) 0) (rec-fx-sum (cdr xs)))))\n"
+    "(def- gc-loop-mix ((raw str) (off i64) (rem i64) (acc any) (m map)) -> any\n"
+    "  (if (fx<= rem 0)\n"
+    "    (cons acc m)\n"
+    "    (let* ((a (car acc))\n"
+    "           (b (cdr acc))\n"
+    "           (s (fx+ a b))\n"
+    "           (rs (rec-fx-sum (list a b rem)))\n"
+    "           (d (fx- s rs))\n"
+    "           (m1 (put m rem (vec s d (len raw)))))\n"
+    "      (mv-let (k v) (mv-pair-tag (fxand rem 3) s d)\n"
+    "        (gc-loop-mix raw (fx+ off 1) (fx- rem 1) (cons (fx+ d k) (if (stringp v) (len v) s)) m1)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((res (gc-loop-mix \"hello-world\" 0 12 (cons 7 11) (map)))\n"
+    "         (p (car res))\n"
+    "         (m (cdr res)))\n"
+    "    (print (cat \"GCSW:\" (str (car p)) \":\" (str (cdr p)) \":\" (str (map-len m))))\n"
+    "    0))\n"))
+
+;; Entry point: verify headroom splits and run all 17 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -610,8 +640,9 @@
              (fc2 (run-diff-suite alien tdir "clo_remslot" (suite-clo-remslot-src) "360" t qemu node))
              (fr (run-diff-suite alien tdir "r1_refine_uiv" (suite-r1-refine-uiv-src) "R1REF:151:89:000755:0007777:712024" t qemu node))
              (fs (run-diff-suite alien tdir "r1_sbr_pwf_dom" (suite-r1-sbr-pwf-src) "SBRPWF:5526:54" t qemu node))
+             (fgc (run-diff-suite alien tdir "gc_slot_witness" (suite-gc-slot-witness-src) "GCSW:1:2:12" t qemu node))
              (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd))))
-                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 (fx+ fr fs)))))))))))))
+                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 (fx+ fr (fx+ fs fgc))))))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
