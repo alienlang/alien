@@ -756,7 +756,8 @@
            (values (weekday-m (days-raw-m y# m# d#))
                    (fx+ (fx+ (cum-month-days-m m#) d#) (if (and (fx> m# 2) (leap-m y#)) 1 0)))))))
 
-  ;; Inline YYYY-MM-DD formatter into caller's !strbuf (assumes caller checked pd >= 0 from packed date APIs).
+  ;; Inline YYYY-MM-DD formatter into caller's !strbuf without bounds checks.
+  ;; Precondition: pd must be a valid packed date (year 0..9999, month 1..12, day 1..31); invalid pd is undefined.
   (defmacro date-packed-append-unchecked-m! (out pd)
     `(let* (((o# !strbuf) ,out) (pd# ,pd)
             (y# (fxshr pd# 9)) (m# (fxand (fxshr pd# 5) 15)) (d# (fxand pd# 31))
@@ -767,14 +768,15 @@
             (dd# (d2-m lut# d#)))
        (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-u56! o# w7#) 45) dd#)))
 
-  ;; Inline YYYY-MM-DD formatter into caller's !strbuf with full date validation.
+  ;; Inline YYYY-MM-DD formatter into caller's !strbuf with full date validation; leaves out unchanged if pd is invalid.
   (defmacro date-packed-append-m! (out pd)
     `(let (((o# !strbuf) ,out) (pd# ,pd))
        (if (fx< pd# 0) o#
          (let ((y# (fxshr pd# 9)) (m# (fxand (fxshr pd# 5) 15)) (d# (fxand pd# 31)))
            (if (date-ok-m y# m# d#) (date-packed-append-unchecked-m! o# pd#) o#)))))
 
-  ;; Inline RFC 3339 formatter into caller's !strbuf (assumes validated epoch/off, produces straight-line push chain).
+  ;; Inline RFC 3339 formatter into caller's !strbuf without range checks (straight-line push chain).
+  ;; Precondition: off is minute-aligned in [-86340, 86340] and epoch + off lies in 0000-01-01..9999-12-31.
   (defmacro epoch-secs-append-rfc3339-unchecked-m! (out epoch off)
     `(let* (((o# !strbuf) ,out) (ep# ,epoch) (of# ,off)
             (ao# (if (fx< of# 0) (fx- 0 of#) of#))
@@ -807,7 +809,7 @@
                 (w3# (fxor (fxshr doh# 8) (fxor (fxshl 58 8) (fxshl (d2-m lut# om#) 16)))))
            (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! o# w0#) w1#) w2#) w3#)))))
 
-  ;; Inline RFC 3339 formatter into caller's !strbuf with full epoch and offset validation.
+  ;; Inline RFC 3339 formatter into caller's !strbuf with full epoch/offset validation; leaves out unchanged if invalid.
   (defmacro epoch-secs-append-rfc3339-m! (out epoch off)
     `(let (((o# !strbuf) ,out) (ep# ,epoch) (of# ,off))
        (if (or (fx< of# -86340) (fx> of# 86340)
@@ -819,11 +821,12 @@
              o#
              (epoch-secs-append-rfc3339-unchecked-m! o# ep# of#))))))
 
-  ;; Appends a validated packed 23-bit civil date YYYY-MM-DD directly into out without helper calls.
+  ;; Appends a validated packed 23-bit civil date YYYY-MM-DD directly into out; leaves out unchanged if pd is invalid.
   (def date-packed-append! ((out !strbuf) (pd i64)) -> !strbuf
     (date-packed-append-m! out pd))
 
-  ;; Converts whole UTC epoch seconds + fixed minute-aligned offset directly into RFC 3339 bytes in out (inline, zero alloc).
+  ;; Appends whole UTC epoch + minute-aligned off in [-86340, 86340] as RFC 3339 into out.
+  ;; Leaves out unchanged when off is unaligned/out-of-range or local time falls outside 0000-01-01..9999-12-31.
   (def epoch-secs-append-rfc3339! ((out !strbuf) (epoch i64) (off i64)) -> !strbuf
     (epoch-secs-append-rfc3339-m! out epoch off))
 

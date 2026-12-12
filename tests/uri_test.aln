@@ -469,6 +469,20 @@
               (cons "http://host:80/x/y/z" "p/q/r/../../s")))
       f1)))
 
+;; Exercises streaming uri-query-reencode-form-into! including prior buffer preservation on syntax error.
+(def- query-reencode-tests ((fails (list str))) -> (list str)
+  (let* ((s "http://e/p?name=caf%C3%A9+au+lait&tag=x%2fy&bare#f")
+         ((o1 !strbuf) (u/uri-query-reencode-form-into! s 11 48 10 (strbuf-push-str! (strbuf-new 64) "PFX|")))
+         (r1 (strbuf-to-str o1))
+         ((o2 !strbuf) (u/uri-query-reencode-form-into! "a=1&b=%ZZ" 0 9 10 (strbuf-push-str! (strbuf-new 32) "PFX|")))
+         (r2 (strbuf-to-str o2))
+         ((o3 !strbuf) (u/uri-query-reencode-form-into! "a=1" 5 2 10 (strbuf-push-str! (strbuf-new 32) "KEEP")))
+         (r3 (strbuf-to-str o3)))
+    (->> fails
+      (check "uri-query-reencode-form-into! roundtrip" (equal r1 "PFX|name=caf%C3%A9+au+lait&tag=x%2Fy&bare=\n"))
+      (check "uri-query-reencode-form-into! preserves prior out on %ZZ" (equal r2 "PFX|"))
+      (check "uri-query-reencode-form-into! preserves prior out on bad span" (equal r3 "KEEP")))))
+
 ;; Use one marker only when every pure conformance and boundary check passed.
 (def main () -> str
   (let ((failures (->> nil
@@ -478,5 +492,5 @@
        "hello" "Hello World!" "half" "50%" "var" "value" "who" "fred" "base" "http://example.com/home/"
        "path" "/foo/bar" "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
        "v" "6" "x" "1024" "y" "768" "empty" "" "empty_keys" (map) "undef" nil) 0)
-                    uri-tests dynamic-tests cap-tests review-tests span-resolve-tests)))
+                    uri-tests dynamic-tests cap-tests review-tests span-resolve-tests query-reencode-tests)))
     (if (null failures) "ALL_TESTS_PASSED" (cat "URI FAIL: " (format-sexp (reverse failures))))))

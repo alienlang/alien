@@ -962,27 +962,37 @@
       (bind (got out) (weekly-emit-vec (i64-vec-make k 0) v w (fx+ z0 delta) (if (fx= delta 0) i0 0) 0 k)
         (if (fx= got k) out (trim-i64-vec (i64-vec-make got 0) out 0 got)))))
 
+  ;; Restore out to its first start-len bytes on error without affecting the hot path.
+  (def- strbuf-rewind! ((out !strbuf) (start-len i64)) -> !strbuf
+    (if (fx= start-len 0) (strbuf-clear! out)
+      (let ((snap (strbuf-to-str out)))
+        (strbuf-push-slice! (strbuf-new (fx+ start-len 16)) snap 0 start-len))))
+
   ;; Append matching days' timestamps directly as little-endian u32 into out (zero intermediate vec/list).
-  (def- weekly-emit-u32! ((out !strbuf) (v i32-vec) (w i64) (z i64) (i i64) (left i64)) -> !strbuf
+  ;; Fails closed (rewinding out to start-len) if any occurrence exceeds 2^32 - 1.
+  (def- weekly-emit-u32! ((out !strbuf) (v i32-vec) (w i64) (z i64) (i i64) (left i64) (start-len i64)) -> !strbuf
     (cond
       ((fx= left 0) out)
       ((fx= i (len v))
        (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
               (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-         (weekly-emit-u32! out v w (fx+ z1 delta) 0 left)))
+         (weekly-emit-u32! out v w (fx+ z1 delta) 0 left start-len)))
       (t (let ((c (fx+ (fx* z 86400) (at v i))))
-           (if (fx> c (cron-max-time)) out
-             (weekly-emit-u32! (strbuf-push-u32! out c) v w z (fx+ i 1) (fx- left 1)))))))
+           (if (fx> c 4294967295) (strbuf-rewind! out start-len)
+             (weekly-emit-u32! (strbuf-push-u32! out c) v w z (fx+ i 1) (fx- left 1) start-len))))))
 
-  ;; Append a list of timestamps as little-endian u32 into out for non-weekly schedules.
-  (def- push-list-u32! ((out !strbuf) (xs (list i64))) -> !strbuf
-    (if (null xs) out (push-list-u32! (strbuf-push-u32! out (car xs)) (cdr xs))))
+  ;; Append a list of timestamps as little-endian u32 into out for non-weekly schedules, failing closed above 2^32 - 1.
+  (def- push-list-u32! ((out !strbuf) (xs (list i64)) (start-len i64)) -> !strbuf
+    (if (null xs) out
+      (let ((x (car xs)))
+        (if (or (fx< x 0) (fx> x 4294967295)) (strbuf-rewind! out start-len)
+          (push-list-u32! (strbuf-push-u32! out x) (cdr xs) start-len)))))
 
   ;; Append up to n (0..100000) fire times strictly after t0 directly as little-endian u32 into out (zero alloc).
-  ;; Leaves out unchanged if schedule, t0, or n is invalid.
+  ;; Fails closed and leaves out unchanged if e, t0, n, or any emitted timestamp exceeds 4294967295.
   (def (cron-take-u32-into! a b c) ((e a) (t0 b) (n c) (out !strbuf)) -> !strbuf
-    (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))))
-      (cond ((or (not (cron-expr? e)) (fx< s 0) (fx<= k 0)) out)
+    (let ((s (tval t0)) (k (int-in n 0 (cron-max-results))) (start-len (strbuf-len out)))
+      (cond ((or (not (cron-expr? e)) (fx< s 0) (fx> s 4294967295) (fx<= k 0)) out)
             (t (let* ((r (cast e)) (w (weekly-mask r)))
                  (if (fx> w 0)
                    (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (stride (pop m))
@@ -990,10 +1000,10 @@
                           (st (fx+ s 1)) (z0 (fx/ st 86400)) (i0 (daily-start v (fxmod st 86400) 0 (len v)))
                           (day (wday z0)) (next (seek w day 1))
                           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-                     (weekly-emit-u32! out v w (fx+ z0 delta) (if (fx= delta 0) i0 0) k))
+                     (weekly-emit-u32! out v w (fx+ z0 delta) (if (fx= delta 0) i0 0) k start-len))
                    (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
                      ((res/Err _) out)
-                     ((res/Ok xs) (push-list-u32! out xs)))))))))
+                     ((res/Ok xs) (push-list-u32! out xs start-len)))))))))
 
   ;; The first n (0..100000) fire times strictly after t returned as a packed i64-vec (zero list consing).
   (def (cron-take-vec a b c) ((e a) (t0 b) (n c)) -> (res/Result i64-vec str)

@@ -305,7 +305,33 @@
        (fx= (len-of (c/rrule-take (rp "FREQ=WEEKLY;BYDAY=MO,WE,FR" 1704067200) 5000)) 5000)
        fails))
 
+;; Exercises cron-take-vec and cron-take-u32-into! including fail-closed u32 overflow preserving prior out bytes.
+(def- test-packed-take ((fails (list str))) -> (list str)
+  (let* ((ew (cp "0 12 * * 1-5"))
+         (em (cp "0 0 1 * *"))
+         (t0 1704067200)
+         (v-ok (match (c/cron-take-vec ew t0 4)
+                 ((res/Err _) nil)
+                 ((res/Ok v)
+                  (match (c/cron-take ew t0 4)
+                    ((res/Err _) nil)
+                    ((res/Ok xs) (and (fx= (len v) 4) (fx= (at v 0) (car xs)) (fx= (at v 3) (nth 3 xs))))))))
+         ((sb1 !strbuf) (c/cron-take-u32-into! ew t0 3 (strbuf-push-str! (strbuf-new 32) "HDR:")))
+         (s1 (strbuf-to-str sb1))
+         ((sb2 !strbuf) (c/cron-take-u32-into! ew 4294967296 3 (strbuf-push-str! (strbuf-new 32) "KEEP")))
+         (s2 (strbuf-to-str sb2))
+         ((sb3 !strbuf) (c/cron-take-u32-into! ew 4294900000 5 (strbuf-push-str! (strbuf-new 32) "PFX|")))
+         (s3 (strbuf-to-str sb3))
+         ((sb4 !strbuf) (c/cron-take-u32-into! em 4294900000 2 (strbuf-push-str! (strbuf-new 32) "MON|")))
+         (s4 (strbuf-to-str sb4)))
+    (->> fails
+      (chk "cron-take-vec parity" v-ok)
+      (chk "cron-take-u32-into! weekly ok" (and (fx= (len s1) 16) (equal (sub s1 0 4) "HDR:")))
+      (chk "cron-take-u32-into! t0>=2^32 fail-closed" (equal s2 "KEEP"))
+      (chk "cron-take-u32-into! weekly overflow rewinds out" (equal s3 "PFX|"))
+      (chk "cron-take-u32-into! non-weekly overflow rewinds out" (equal s4 "MON|")))))
+
 ;; Runs every cron conformance group.
 (def main () -> str
-  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged) (test-wasm-stack))))
+  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged) (test-wasm-stack) (test-packed-take))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "cron_test failed: " (string-join (reverse fails) " | "))))))
