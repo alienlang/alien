@@ -1668,7 +1668,7 @@
   (let ((ta (get fx "ta")))
     (xa-be-wasm-asm acc
       (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size)) (op 125) (ltee ta)
-      (i64 (xa-be-wasm-shadow-soft)) (op 83) (trap-if "rt_sb_stack_err" mc)
+      (i64 (xa-be-wasm-shadow-soft-mc mc)) (op 83) (trap-if "rt_sb_stack_err" mc)
       (lget ta) (gset (xa-be-wasm-g-ssp))
       (lget ta) (op 167) (gget (xa-be-wasm-g-imp-rec)) (mem 55 3 0)
       (lget ta) (op 167) (gget (xa-be-wasm-g-fp)) (mem 55 3 8)

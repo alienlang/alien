@@ -641,8 +641,8 @@
            (lbl (if (and (pairp i0) (equal (car i0) 0)) (nth 1 i0) nil)))
       (xa-be-x64-leaf-index (cdr funcs) (cdr irs) (if (stringp lbl) (put m lbl (cons (car funcs) ir)) m)))))
 
-;; Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
-(def xa-be-x64-leaf-tramp-try (d flbl idx td)
+;; Build the verified register-only leaf body clone of export d (target label flbl) from idx for td, or nil.
+(def xa-be-x64-leaf-clone-try (d flbl idx td)
   (let* ((params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (c-sym (xa-ffi-exp-c-sym d))
@@ -652,24 +652,25 @@
          (name-ok (and (pairp hit)
                        (xa-be-x64-leaf-sig-ok-td-p params ret-ty win64-p 0 0)
                        (equal (string-downcase (str (xa-air-fn-name (car hit))))
-                         (string-downcase (str (xa-ffi-exp-alien-fn d))))))
-         (clone
-           (cond
-             ((not name-ok) nil)
-             ((or has-f64 win64-p)
-              (let ((lfn
-                      (cond
-                        (has-f64
-                         (xa-be-leaf-unbox-air (car hit) params ret-ty))
-                        ((xa-be-x64-leaf-air-ok-p (car hit) params ret-ty)
-                         (car hit))
+                         (string-downcase (str (xa-ffi-exp-alien-fn d)))))))
+    (cond
+      ((not name-ok) nil)
+      ((or has-f64 win64-p)
+       (let ((lfn (cond (has-f64 (xa-be-leaf-unbox-air (car hit) params ret-ty))
+                        ((xa-be-x64-leaf-air-ok-p (car hit) params ret-ty) (car hit))
                         (t nil))))
-                (if (null lfn) nil (xa-be-x64-leaf-compile-clone lfn flbl c-sym params ret-ty win64-p td))))
-             ((xa-be-x64-leaf-air-ok-p (car hit) params ret-ty)
-              (xa-be-x64-leaf-clone-ir-opts (cdr hit) flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
-                (xa-be-x64-leaf-fix-regs params 0 nil) ret-ty nil))
-             (t nil))))
-    (if (null clone) nil (xa-be-x64-leaf-emit-tramp-td c-sym flbl params ret-ty (xa-ffi-exp-on-error d) clone td))))
+         (if (null lfn) nil (xa-be-x64-leaf-compile-clone lfn flbl c-sym params ret-ty win64-p td))))
+      ((xa-be-x64-leaf-air-ok-p (car hit) params ret-ty)
+       (xa-be-x64-leaf-clone-ir-opts (cdr hit) flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
+         (xa-be-x64-leaf-fix-regs params 0 nil) ret-ty nil))
+      (t nil))))
+
+;; Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
+(def xa-be-x64-leaf-tramp-try (d flbl idx td)
+  (let ((clone (xa-be-x64-leaf-clone-try d flbl idx td)))
+    (if (null clone) nil
+      (xa-be-x64-leaf-emit-tramp-td (xa-ffi-exp-c-sym d) flbl (xa-ffi-exp-params d) (str (xa-ffi-exp-ret d))
+        (xa-ffi-exp-on-error d) clone td))))
 
 ;; Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
 (def xa-be-x64-emit-export-c-tramps-loop-opt (exps lib-pfx td fn-lbl-map idx out-p acc)

@@ -205,9 +205,10 @@
          (_nchk (if (or (fx< min-pages 1) (fx> min-pages max-pages))
                   (error (cat "xa-be-wasm: min-pages (" (str min-pages) ") exceeds max-pages (" (str max-pages) ")")) t))
          (init-pages (if (fx> image-pages min-pages) image-pages min-pages))
-         (need-pages (fx+ image-pages (xa-be-wasm-init-heap-pages mc))))
+         (heap-pages (xa-be-wasm-init-heap-pages mc))
+         (need-pages (fx+ image-pages heap-pages)))
     (cond
-      ((fx>= image-pages max-pages)
+      ((if (fx= heap-pages 0) (fx> image-pages max-pages) (fx>= image-pages max-pages))
        (error (cat "xa-be-wasm: static image (" (str image-pages) " pages) meets or exceeds wasm32 memory maximum ("
                    (str max-pages) " pages)")))
       ((fx> need-pages max-pages)
@@ -217,10 +218,13 @@
       (t (list init-pages max-pages imp-mem)))))
 
 ;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-;; nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+;; nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
 (def xa-be-wasm-init-heap-pages (mc)
-  (let ((nb (xa-be-wasm-mg mc "nursery")))
-    (/ (fx+ (fx+ (if (numberp nb) nb 4194304) 135168) 65535) 65536)))
+  (let ((caps (get mc "caps")))
+    (if (and (not (null caps)) (null (get caps "uses-heap")) (null (get caps "uses-syms")))
+      0
+      (let ((nb (xa-be-wasm-mg mc "nursery")))
+        (/ (fx+ (fx+ (if (numberp nb) nb 4194304) 135168) 65535) 65536)))))
 
 ;; True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 (def xa-be-wasm-env-import-p (imps field)
@@ -563,6 +567,9 @@
          (tail-rev (xa-be-wasm-build-tail-rev mod ref-final))
          (rtdata (xa-be-wasm-flatten-live-blks rt-blks ref-final nil))
          (raw-kept (xa-be-wasm-flatten-live-blks raw-blks ref-final nil))
+         (own-kept (if (get mc3b "mcu-nogc")
+                     (xa-be-wasm-shake-own-data owndata ref-final (pairp (get mc3b "thunk-ord")) nil)
+                     owndata))
          (udata (->> d7
                   (xa-emit-data-strs (nth 2 jf) mod)
                   (xa-rev-prepend raw-kept)
@@ -570,13 +577,13 @@
                   (xa-rev-prepend (reverse tail-rev))
                   reverse
                   xa-norm-insts))
-         (data-raw (xa-append-fast rtdata (xa-append-fast udata owndata)))
+         (data-raw (xa-append-fast rtdata (xa-append-fast udata own-kept)))
          (dd (xa-be-wasm-dedup-loop data-raw 0 (map) (map) nil))
          (data-all (car dd))
          (daliases (cdr dd))
          (base (xa-be-wasm-data-base mc3b))
          (p1 (xa-be-wasm-data-pass1 data-all base (map)))
-         (ffi-base (xa-be-wasm-align (car p1) 65536))
+         (ffi-base (xa-be-wasm-align (if (get mc3b "mcu-nogc") (fx+ (car p1) 4096) (car p1)) 65536))
          (ffi-limit (+ ffi-base (xa-be-wasm-ffi-size mc3b)))
          (mmap-base ffi-limit)
          (amap0 (xa-be-wasm-apply-aliases (map-keys daliases) daliases (cdr p1)))
@@ -1529,3 +1536,238 @@
                                   (cons key (nth 5 prev)) (or (nth 6 prev) is-body) (nth 7 prev)))))
                 (put cands ck ent))
               nil)))))))
+
+;;; ============================================================================
+;;; Wasm32 1-Page MCU Zero-GC / Zero-Pointer-FFI Layout & Proof Helpers
+;;; ============================================================================
+
+;; True when scalar-only FFI type `ty` is an unboxed integer/bool (never calls `rt_ffi_box_f64` heap allocator).
+(def- xa-be-wasm-mcu-int-ty-p (ty)
+  (let ((s (str ty)))
+    (or (equal s "i64") (equal s "int") (equal s "u64") (equal s "i32") (equal s "u32") (equal s "bool"))))
+
+;; True when every runtime FFI marshaler possibly called by `xa-be-wasm-gen-export-mcu` is itself proven `nogc` (zero heap allocation).
+(def xa-be-wasm-mcu-marshals-nogc-p (nogc mc)
+  (and (or (null (xa-be-wasm-fn-info "rt_ffi_i64_to_val" mc)) (not (null (get nogc "rt_ffi_i64_to_val"))))
+       (or (null (xa-be-wasm-fn-info "rt_ffi_u64_to_val" mc)) (not (null (get nogc "rt_ffi_u64_to_val"))))
+       (or (null (xa-be-wasm-fn-info "rt_ffi_bool_to_val" mc)) (not (null (get nogc "rt_ffi_bool_to_val"))))
+       (or (null (xa-be-wasm-fn-info "rt_ffi_val_to_i64" mc)) (not (null (get nogc "rt_ffi_val_to_i64"))))))
+
+;; True when export `d` has only non-allocating integer/bool params and scalar/void return.
+(def xa-be-wasm-exp-nogc-int-p (d)
+  (let ((rt (str (xa-ffi-exp-ret d))))
+    (and (xa-be-wasm-mcu-int-params-ok-p (xa-ffi-exp-params d))
+         (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))))
+
+(def- xa-be-wasm-mcu-int-params-ok-p (ps)
+  (cond ((null ps) t) ((xa-be-wasm-mcu-int-ty-p (cdr (car ps))) (xa-be-wasm-mcu-int-params-ok-p (cdr ps))) (t nil)))
+
+;; True when scalar-only FFI type `ty` needs no host-memory exchange pointer (`alien_wasm_alloc`).
+(def- xa-be-wasm-mcu-scalar-ty-p (ty)
+  (let ((s (str ty)))
+    (or (xa-be-wasm-mcu-int-ty-p s) (equal s "f64") (equal s "f32"))))
+
+;; True when every export parameter in `ps` is pure scalar (no `c-ptr`, `c-str`, `c-bytes`).
+(def- xa-be-wasm-mcu-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((xa-be-wasm-mcu-scalar-ty-p (cdr (car ps))) (xa-be-wasm-mcu-params-ok-p (cdr ps)))
+    (t nil)))
+
+;; True when every export in `exps` uses only scalar params and scalar/void return.
+(def xa-be-wasm-exps-scalar-only-p (exps)
+  (cond
+    ((null exps) t)
+    (t (let* ((d (car exps))
+              (rt (str (xa-ffi-exp-ret d))))
+         (if (and (xa-be-wasm-mcu-params-ok-p (xa-ffi-exp-params d))
+                  (or (equal rt "void") (xa-be-wasm-mcu-scalar-ty-p rt)))
+           (xa-be-wasm-exps-scalar-only-p (cdr exps))
+           nil)))))
+
+;; Verify all instructions `i..n-1` of a block never touch a TC slot >= 4096 nor `rt_wasm_ffi_*`.
+(def- xa-be-wasm-mcu-insts-ok-p (insts i n)
+  (if (fx>= i n)
+    t
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "l.tc.addr") nil)
+        ((or (equal op "l.tc.load") (equal op "l.tc.store"))
+         (let* ((a0 (if (pairp args) (car args) nil))
+                (sinfo (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym))
+                         (xa-air-tc-slot-info (str (xa-air-v-op-arg1 a0)))
+                         nil)))
+           (if (and (pairp sinfo) (numberp (nth 0 sinfo)) (fx>= (nth 0 sinfo) 0)
+                    (fx<= (fx+ (nth 0 sinfo) 8) 4096))
+             (xa-be-wasm-mcu-insts-ok-p insts (fx+ i 1) n)
+             nil)))
+        ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+              (let ((cn (xa-air-v-callee-name args)))
+                (and (stringp cn)
+                     (or (equal cn "rt_wasm_ffi_alloc") (equal cn "rt_wasm_ffi_free")
+                         (equal cn "rt_wasm_ffi_grow") (equal cn "rt_wasm_ffi_take")))))
+         nil)
+        (t (xa-be-wasm-mcu-insts-ok-p insts (fx+ i 1) n))))))
+
+;; Verify all blocks `bi..nb-1` of a function obey the compact 4 KiB TC & zero-FFI-alloc invariant.
+(def- xa-be-wasm-mcu-blks-ok-p (blks bi nb)
+  (if (fx>= bi nb)
+    t
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
+      (if (xa-be-wasm-mcu-insts-ok-p insts 0 (xa-air-v-ninsts insts))
+        (xa-be-wasm-mcu-blks-ok-p blks (fx+ bi 1) nb)
+        nil))))
+
+;; Verify every AIR-L function in `fns` never touches TC offset >= 4096 nor `rt_wasm_ffi_*`.
+(def xa-be-wasm-fns-no-high-tc-p (fns)
+  (if (null fns)
+    t
+    (let ((blks (xa-air-fn-blocks (car fns))))
+      (if (xa-be-wasm-mcu-blks-ok-p blks 0 (xa-air-v-nblks blks))
+        (xa-be-wasm-fns-no-high-tc-p (cdr fns))
+        nil))))
+
+;; Pre-RT MCU candidate gate: explicit `--wasm-embedded` `--lib` module (keeps ordinary `--wasm-compact` FFI arena intact)
+;; with zero heap/syms/arena/ffi-cleanup/imports and scalar-only exports.
+(def xa-be-wasm-mcu-cand-p (td lib-p caps exps exts bclo-flbls ufns)
+  (let ((wo (nth 8 td)))
+    (and lib-p (pairp exps) (not (null wo))
+         (not (null (get wo "compact"))) (not (null (get wo "no-eh")))
+         (not (null (get wo "no-simd"))) (not (null (get wo "no-tail-call")))
+         (not (null (get wo "strip"))) (equal (get wo "min-pages") 1)
+         (null (get wo "stack-kib"))
+         (null (get caps "uses-heap")) (null (get caps "uses-syms"))
+         (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
+         (null exts) (null bclo-flbls)
+         (xa-be-wasm-exps-scalar-only-p exps)
+         (xa-be-wasm-fns-no-high-tc-p ufns))))
+
+;; Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+(def xa-be-wasm-shadow-lo-mc (mc) (if (get mc "mcu-nogc") 8192 (xa-be-wasm-shadow-lo)))
+
+;; Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+(def xa-be-wasm-shadow-soft-mc (mc) (if (get mc "mcu-nogc") 12288 (xa-be-wasm-shadow-soft)))
+
+;; Inline 61-bit fixnum tagging for scalar MCU export-c params (zero call on the hot path; exact `rt_ffi_*` slow path on overflow).
+(def- xa-be-wasm-mcu-ffi-in-fast (i ty mc acc)
+  (let ((s (str ty)))
+    (cond
+      ((or (equal s "i64") (equal s "int"))
+       (xa-be-wasm-asm acc
+         (lget i) (i64 1152921504606846976) (op 124) (i64 61) (op 136) (op 80)
+         (if 126) (lget i) (i64 3) (op 134)
+         (else) (lget i) (call-fn "rt_ffi_i64_to_val" mc) (end)))
+      ((equal s "u64")
+       (xa-be-wasm-asm acc
+         (lget i) (i64 60) (op 136) (op 80)
+         (if 126) (lget i) (i64 3) (op 134)
+         (else) (lget i) (call-fn "rt_ffi_u64_to_val" mc) (end)))
+      ((equal s "i32") (xa-be-wasm-asm acc (lget i) (op 172) (i64 3) (op 134)))
+      ((equal s "u32") (xa-be-wasm-asm acc (lget i) (op 173) (i64 3) (op 134)))
+      (t (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get i acc))))))
+
+;; Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
+(def xa-be-wasm-mcu-exp-params (ps i mc acc)
+  (if (null ps)
+    acc
+    (xa-be-wasm-mcu-exp-params (cdr ps) (fx+ i 1) mc
+      (xa-be-wasm-mcu-ffi-in-fast i (cdr (car ps)) mc acc))))
+
+;; Inline fixnum return unboxing for `i64`/`int` MCU exports using scratch i64 local `rloc` (falls back to `rt_ffi_val_to_i64`).
+(def- xa-be-wasm-mcu-ffi-out-fast (ret rloc mc acc)
+  (let ((s (str ret)))
+    (if (or (equal s "i64") (equal s "int"))
+      (xa-be-wasm-asm acc
+        (ltee rloc) (i64 7) (op 131) (op 80)
+        (if 126) (lget rloc) (i64 3) (op 135)
+        (else) (lget rloc) (call-fn "rt_ffi_val_to_i64" mc) (end))
+      (xa-be-wasm-ffi-out ret mc acc))))
+
+;; Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
+(def xa-be-wasm-init-sync-memlim (mc acc)
+  (if (get mc "mcu-nogc") (xa-be-wasm-asm acc (call-fn "rt_wasm_sync_memlim" mc)) acc))
+
+;; Emit a compact zero-frame export-c wrapper for `mcu-nogc` + `--wasm-no-eh` when `afn` is `nogc`.
+;; Uses a single cold-path branch for init/reset/lasterr-clear and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
+(def xa-be-wasm-gen-export-mcu (csym pvts rvt ps info ret mc)
+  (let* ((rloc (xa-list-len pvts))
+         (need-rloc (let ((s (str ret))) (or (equal s "i64") (equal s "int"))))
+         (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps 0 mc nil)))
+         (call (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 call0)
+                 (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info call0))))
+         (wo (get mc "wo"))
+         (fixed1-p (and (not (null wo)) (equal (get wo "max-pages") 1)))
+         (le (xa-be-wasm-lasterr mc))
+         (scr24 (+ (xa-be-wasm-scratch mc) 24))
+         (a0 (xa-be-wasm-asm nil
+               (gget (xa-be-wasm-g-inited)) (i32 2) (op 115)
+               (gget (xa-be-wasm-g-act)) (op 114)
+               (i32 le) (mem 45 0 0) (op 114)
+               (i32 scr24) (mem 40 2 0) (op 114)
+               (if 64)
+               (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)
+               (i32 1) (gset (xa-be-wasm-g-act))
+               (gget (xa-be-wasm-g-inited)) (i32 2) (op 71) (if 64) (call-fn "__wasm_rt_init" mc) (end)
+               (i32 le) (i32 0) (mem 58 0 0)
+               (i32 scr24) (i32 0) (mem 54 2 0)
+               (end)
+               (i32 1) (gset (xa-be-wasm-g-act))))
+         (a1 (if fixed1-p a0 (xa-be-wasm-asm a0 (call-fn "rt_wasm_sync_memlim" mc))))
+         (a2 (xa-be-wasm-asm a1
+               (xa-be-wasm-acc-append call)
+               (xa-be-wasm-mcu-ffi-out-fast ret rloc mc)
+               (xa-be-wasm-leave))))
+    (list csym pvts (if (null rvt) nil (list rvt)) (if need-rloc (list 126) nil) a2)))
+
+;; Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB) from `owndata`.
+(def- xa-be-wasm-shake-own-data (xs ref-final has-thunks acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (cond
+        ((and (pairp x) (fx= (car x) 0) (equal (nth 1 x) "rt_wasm_crc32c_tab")
+              (not (has ref-final "rt_wasm_crc32c_tab")) (pairp (cdr xs)))
+         (xa-be-wasm-shake-own-data (cdr (cdr xs)) ref-final has-thunks acc))
+        ((and (pairp x) (fx= (car x) 0) (equal (nth 1 x) "rt_wasm_tail_argv")
+              (not has-thunks) (not (has ref-final "rt_wasm_tail_argv")) (pairp (cdr xs)))
+         (xa-be-wasm-shake-own-data (cdr (cdr xs)) ref-final has-thunks acc))
+        (t (xa-be-wasm-shake-own-data (cdr xs) ref-final has-thunks (cons x acc)))))))
+
+;; Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+(def xa-be-wasm-init-ffi-arena (mc acc)
+  (if (get mc "mcu-nogc") acc
+    (xa-be-wasm-asm acc
+      (xa-be-wasm-addr32 "rt_wasm_ffi_extent" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (mem 55 3 0)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_limit" 0) (mem 55 3 8)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 16) (mem 55 3 0)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (i64 (- (xa-be-wasm-ffi-size mc) 16)) (mem 55 3 8))))
+
+;; Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+(def xa-be-wasm-save-state (sv mc acc)
+  (if (get mc "mcu-nogc")
+    (xa-be-wasm-asm acc (gget (xa-be-wasm-g-ssp)) (lset sv) (gget (xa-be-wasm-g-fp)) (lset (fx+ sv 1))
+      (i64 0) (lset (fx+ sv 2)) (i64 0) (lset (fx+ sv 3)) (i64 0) (lset (fx+ sv 4)) (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))
+    (xa-be-wasm-asm acc
+      (gget (xa-be-wasm-g-ssp)) (lset sv)
+      (gget (xa-be-wasm-g-fp)) (lset (fx+ sv 1))
+      (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0) (lset (fx+ sv 2))
+      (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0) (lset (fx+ sv 3))
+      (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (lset (fx+ sv 4))
+      (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))))
+
+;; True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
+(def- xa-be-wasm-mcu-ok-p (rt-built caps rfns own-fns)
+  (and (nth 7 rt-built) (null (get caps "uses-heap")) (null (get caps "uses-syms"))
+       (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
+       (xa-be-wasm-fns-no-high-tc-p (xa-append-fast rfns own-fns))))
+
+;; Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+(def xa-be-wasm-build-rt-checked (td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p)
+  (let* ((r0 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p t))
+         (ok0 (xa-be-wasm-mcu-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0))))
+    (if (and (nth 7 r0) (not ok0))
+      (cons (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p nil) nil)
+      (cons r0 ok0))))
+

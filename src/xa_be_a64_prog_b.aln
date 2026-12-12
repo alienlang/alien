@@ -2371,25 +2371,24 @@
           (put idx l (if (has idx l) nil (cons (car funcs) ir)))
           idx)))))
 
-;; Keep the ordinary trampoline unless both independent proofs pass. Only
-;; --lib object callers supply an index; static callbacks never use this path.
-(def xa-be-a64-leaf-tramp (d flbl idx general)
+;; Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
+(def xa-be-a64-leaf-clone-try (d flbl idx)
   (let* ((hit (if (null idx) nil (get idx flbl)))
          (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (str (xa-ffi-exp-ret d)))
          (has-f64 (or (equal rt "f64") (xa-be-leaf-has-f64-p ps)))
-         (ok-hdr (and (pairp hit) (equal (car general) (list 'lbl c-sym))
-                      (xa-be-a64-leaf-sig-ok-p ps rt 0)
-                      (equal (string-downcase (str (xa-air-fn-name (car hit))))
-                        (string-downcase (str (xa-ffi-exp-alien-fn d))))))
-         (clone (cond
-                  ((not ok-hdr) nil)
-                  (has-f64
-                   (let ((lfn (xa-be-leaf-unbox-air (car hit) ps rt)))
-                     (if (null lfn) nil (xa-be-a64-leaf-compile-clone lfn flbl c-sym ps rt))))
-                  ((xa-be-x64-leaf-air-ok-p (car hit) ps rt)
-                   (xa-be-a64-leaf-clone (cdr hit) flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (xa-list-len ps) rt))
-                  (t nil))))
-    (if (null clone) general (xa-be-a64-leaf-entry c-sym ps clone general))))
+         (ok-hdr (and (pairp hit) (xa-be-a64-leaf-sig-ok-p ps rt 0)
+                      (equal (string-downcase (str (xa-air-fn-name (car hit)))) (string-downcase (str (xa-ffi-exp-alien-fn d)))))))
+    (cond
+      ((not ok-hdr) nil)
+      (has-f64 (let ((lfn (xa-be-leaf-unbox-air (car hit) ps rt))) (if (null lfn) nil (xa-be-a64-leaf-compile-clone lfn flbl c-sym ps rt))))
+      ((xa-be-x64-leaf-air-ok-p (car hit) ps rt)
+       (xa-be-a64-leaf-clone (cdr hit) flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (xa-list-len ps) rt))
+      (t nil))))
+
+;; Keep the ordinary trampoline unless both independent proofs pass.
+(def xa-be-a64-leaf-tramp (d flbl idx general)
+  (let ((clone (if (and (pairp general) (equal (car general) (list 'lbl (xa-ffi-exp-c-sym d)))) (xa-be-a64-leaf-clone-try d flbl idx) nil)))
+    (if (null clone) general (xa-be-a64-leaf-entry (xa-ffi-exp-c-sym d) (xa-ffi-exp-params d) clone general))))
 
 ;; Common entry shape for MIR mutation cases, with a genuinely dead failure block.
 (def xa-be-a64-leaf-st-ir (mid)

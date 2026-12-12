@@ -631,6 +631,33 @@
               nil)
             0))))))
 
+;; Runs bench/embedded/gen_charts.aln --root <root> (with --check in check-mode) to keep embedded Light/Dark SVGs synced.
+(def- sync-embedded-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((scr-p (sh/path-join root "bench/embedded/gen_charts.aln"))
+        (res-p (sh/path-join root "bench/embedded/results.json")))
+    (if (not (and (sh/file-p scr-p) (sh/file-p res-p)))
+      (progn
+        (if (not quiet)
+          (print "[SKIP] embedded SVG sync: missing gen_charts.aln or results.json under --root")
+          nil)
+        0)
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: embedded SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
@@ -676,8 +703,9 @@
                       (if (not (eq (car md-r) 'ok))
                         (progn (print-err (cdr md-r)) 1)
                         (let* ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet))
-                               (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc)))
-                          (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))))))))))))))
+                               (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))
+                               (rc3 (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2)))
+                          (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)

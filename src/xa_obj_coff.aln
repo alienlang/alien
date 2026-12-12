@@ -1599,11 +1599,40 @@
                (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
             (t (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias acc))))))))
 
+;; Count total non-f64 (GPR) parameters in `params`.
+(def- xa-be-x64-leaf-cnt-gpr (params n)
+  (if (null params)
+    n
+    (xa-be-x64-leaf-cnt-gpr (cdr params) (if (equal (xa-be-x64-param-fty (car params)) "f64") n (fx+ n 1)))))
+
+;; Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+;; (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+(def- xa-be-x64-leaf-chk-i64-or-loop (params gi seen-i64 acc)
+  (if (null params)
+    (if seen-i64 (cons (list 25 11 0) (cons (list 35 0 61) acc)) acc)
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (if (equal fty "f64")
+        (xa-be-x64-leaf-chk-i64-or-loop (cdr params) gi seen-i64 acc)
+        (let ((reg (nth gi '(7 6 2 1 8 9))))
+          (cond
+            ((or (equal fty "i64") (equal fty "int"))
+             (let ((a1 (if seen-i64
+                         (cons (list 25 0 9) (cons (list 148 9 reg 10 0 0) acc))
+                         (cons (list 148 0 reg 10 0 0) acc))))
+               (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) t a1)))
+            ((or (equal fty "u64") (equal fty "c-ptr"))
+             (let ((a1 (cons (list 25 11 9) (cons (list 35 9 60) (cons (list 1 9 reg) acc)))))
+               (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) seen-i64 a1)))
+            (t (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) seen-i64 acc))))))))
+
 ;; Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 (def xa-be-x64-leaf-chk-args-td (params win64-p acc)
-  (let* ((use-bias (fx>= (xa-be-x64-leaf-cnt-i64 params 0) 2))
+  (let* ((ni64 (xa-be-x64-leaf-cnt-i64 params 0))
+         (use-bias (fx>= ni64 2))
          (a0 (if use-bias (cons (list 4 10 1152921504606846976) acc) acc)))
-    (xa-be-x64-leaf-chk-loop-td params 0 0 win64-p use-bias a0)))
+    (if (and use-bias (not win64-p) (fx<= (xa-be-x64-leaf-cnt-gpr params 0) 5))
+      (xa-be-x64-leaf-chk-i64-or-loop params 0 nil a0)
+      (xa-be-x64-leaf-chk-loop-td params 0 0 win64-p use-bias a0))))
 
 ;; Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
 ;; ascending order is cycle-free) and tag integer/bool scalars in place for both SysV and Win64 leaf entries.
