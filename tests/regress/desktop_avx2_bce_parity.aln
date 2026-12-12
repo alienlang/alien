@@ -239,6 +239,32 @@
          (_as3 (chk (chk-and-shl3 268435455 268435455 nil) "and-shl3-max28")))
     0))
 
+;; Strict `<` tagged-IV loop starting at 0 (exercises Loop BCE `t0-s8` `lim - 8` simplification).
+(def- bce-lt-sum ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (bce-lt-sum v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Inclusive `<=` tagged-IV loop starting at 0 (guards `t0-s8` against firing on inclusive bounds).
+(def- bce-le-sum ((v u8-vec) (i i64) (last i64) (acc i64)) -> i64
+  (if (fx> i last) acc (bce-le-sum v (fx+ i 1) last (fx+ acc (u8-vec-ref v i)))))
+
+;; Verify `rt_err_arity_clo` (`rt_core_fmt_u64`) formatting and Loop BCE `t0-s8` `<` vs `<=` boundaries.
+(def- test-arity-and-bce-t0s8 () -> i64 !try
+  (let* ((f1 (as-any (lambda (a) a)))
+         (f2 (as-any (lambda (a b) (fx+ a b))))
+         (e1 (xa-try (lambda () (funcall f1))))
+         (e2 (xa-try (lambda () (funcall f2 1))))
+         (e3 (xa-try (lambda () (funcall f2 1 2 3 4 5 6 7 8 9 10 11 12))))
+         (_a1 (chk (and (eq (vec-ref e1 0) 'err) (fx>= (string-find (vec-ref e1 1) "expects 1 argument, got 0" 0) 0)) "arity-1-0"))
+         (_a2 (chk (and (eq (vec-ref e2 0) 'err) (fx>= (string-find (vec-ref e2 1) "expects 2 arguments, got 1" 0) 0)) "arity-2-1"))
+         (_a3 (chk (and (eq (vec-ref e3 0) 'err) (fx>= (string-find (vec-ref e3 1) "expects 2 arguments, got 12" 0) 0)) "arity-2-12"))
+         (bv (pat-fill (u8-vec-make 16 0) 0 16 3))
+         (s16 (bce-lt-sum bv 0 16 0))
+         (s16i (bce-le-sum bv 0 15 0))
+         (_b0 (chk (and (fx= s16 s16i) (fx> s16 0)) "bce-t0s8-eq"))
+         (_b1 (chk (eq (vec-ref (xa-try (lambda () (bce-lt-sum bv 0 17 0))) 0) 'err) "bce-t0s8-lt-oob"))
+         (_b2 (chk (eq (vec-ref (xa-try (lambda () (bce-le-sum bv 0 16 0))) 0) 'err) "bce-t0s8-le-oob")))
+    0))
+
 ;; Run exhaustive AVX2 equality/copy/fill/blit2d, error-order, static-vec immutability, UTF-8 BCE, GC64K, and Loop BCE/select checks.
 (def main () -> str !try
   (let* ((_a (sweep-eq-sizes (list 0 1 31 32 63 64 65 95 96 127 128 129 191 192 193 223 224 225
@@ -292,5 +318,6 @@
          (_ob23 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 23 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob23"))
          (_ob87 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 87 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob87"))
          (_os (chk (fx= (ovf-select-sum 0 10 0) 1545) "ovf-select-sum"))
-         (_ag (test-aligned-eq-gc)))
+         (_ag (test-aligned-eq-gc))
+         (_at (test-arity-and-bce-t0s8)))
     "DESKTOP_AVX2_BCE_PARITY_OK"))
