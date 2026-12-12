@@ -826,7 +826,12 @@
   (if (fx>= i n) (reverse acc)
     (mk-synth-vec (fx+ i 1) n (cons (hnsw/make-hnswhit (fx+ n i) 0.1 (f64/ 1.0 (f64 (fx+ i 1)))) acc))))
 
-;; Verifies z-score variance underflow fallback on tiny distinct scores (< 1e-154) and large O(1)-stack RRF fusion.
+;; Builds n identical 2-term documents for Wasm32 --wasm-no-tail-call BM25 exhaustive & 1-term O(1)-stack regression.
+(def- mk-bm25-stack-docs ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out (mk-bm25-stack-docs (fx+ i 1) n (put out i "alpha beta"))))
+
+;; Verifies z-score variance underflow fallback on tiny distinct scores (< 1e-154), large O(1)-stack RRF fusion,
+;; and 6,000-doc BM25 exhaustive + single-term BMW O(1)-stack search parity.
 (def- test-search-zscore-and-stack? () -> bool
   (let* ((tiny (list (bm25/make-bm25hit 1 1e-200) (bm25/make-bm25hit 2 2e-200)))
          (zh (srch/zscore-fuse tiny nil 1.0 0.0 2))
@@ -836,8 +841,17 @@
                     (fx= (srch/hybridhit-id (cadr zh)) 1)
                     (f64< (srch/hybridhit-score (cadr zh)) -0.99)))
          (rh (srch/rrf-fuse (mk-synth-lex 0 2500 nil) (mk-synth-vec 0 2500 nil) 60 100))
-         (r-ok (and (fx= (len rh) 100) (fx= (srch/hybridhit-id (car rh)) 0))))
-    (and z-ok r-ok)))
+         (r-ok (and (fx= (len rh) 100) (fx= (srch/hybridhit-id (car rh)) 0)))
+         (b-ok (match (bm25/bm25-build (mk-bm25-stack-docs 0 6000 (vec-make 6000 "")))
+                 ((res/Err _) nil)
+                 ((res/Ok bidx)
+                  (and (match (bm25/bm25-search-exhaustive bidx "alpha beta" 5)
+                         ((res/Ok hs) (fx= (len hs) 5))
+                         (_ nil))
+                       (match (bm25/bm25-search-bmw bidx "alpha" 5)
+                         ((res/Ok hs) (fx= (len hs) 5))
+                         (_ nil)))))))
+    (and z-ok r-ok b-ok)))
 
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
