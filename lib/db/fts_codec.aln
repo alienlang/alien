@@ -400,17 +400,9 @@
                        (dec-term-posts s (cdr tpr) end (fx- rem 1) nd nil d
                          (cons (fxor (fxshl d 20) tf) acc))))))))))))))
 
-  ;; Insert decoded term (h, t0) into open-addressing hash table and continue dec-all-terms.
-  (def- dec-ht-insert ((s str) (pos i64) (end i64) (t0 i64) (nt i64) (nd i64)
-                       (prev-s i64) (prev-e i64)
-                       (tsb !strbuf) (toff !i32-vec) (poff !i32-vec) (pacc (list i64)) (pcount i64)
-                       (hth !i64-vec) (htt !i32-vec) (mask i64) (h i64) (slot i64))
-      -> (res/Result (tuple str i32-vec i32-vec i64-vec i64-vec i32-vec i64) dbt/DbErr)
-    (if (fx= (i64-vec-ref hth slot) 0)
-      (dec-all-terms s pos end (fx+ t0 1) nt nd prev-s prev-e tsb toff poff pacc pcount
-        (i64-vec-set hth slot h) (i32-vec-set htt slot t0) mask)
-      (dec-ht-insert s pos end t0 nt nd prev-s prev-e tsb toff poff pacc pcount
-        hth htt mask h (fxand (fx+ slot 1) mask))))
+  ;; Find the next empty open-addressing hash-table slot starting at slot (pure self-tail leaf for Wasm32 O(1) stack).
+  (def- dec-ht-probe ((hth &i64-vec) (mask i64) (slot i64)) -> i64
+    (if (fx= (i64-vec-ref hth slot) 0) slot (dec-ht-probe hth mask (fxand (fx+ slot 1) mask))))
 
   ;; True iff s[i..end) contains no ASCII uppercase letters A..Z (AFTS terms are canonically lowercased).
   (def- term-no-upper-p ((s str) (i i64) (end i64)) -> bool
@@ -458,10 +450,11 @@
                                  (cur-tb-len (fx+ (i32-vec-ref toff t0) tlen))
                                  ((toff1 !i32-vec) (i32-vec-set toff (fx+ t0 1) cur-tb-len))
                                  ((poff1 !i32-vec) (i32-vec-set poff t0 pcount))
-                                 (h (hash-lower-slice s tstart tend 2166136261)))
-                            (dec-ht-insert s (cdr ppr) end t0 nt nd tstart tend
+                                 (h (hash-lower-slice s tstart tend 2166136261))
+                                 (slot (dec-ht-probe hth mask (fxand h mask))))
+                            (dec-all-terms s (cdr ppr) end (fx+ t0 1) nt nd tstart tend
                               tsb1 toff1 poff1 (car ppr) (fx+ pcount df)
-                              hth htt mask h (fxand h mask)))))))))))))))))
+                              (i64-vec-set hth slot h) (i32-vec-set htt slot t0) mask))))))))))))))))
 
   ;; Decode nd varint-length-prefixed document strings from AFTS payload.
   (def- dec-docs ((s str) (pos i64) (end i64) (i i64) (nd i64) (acc (list str)))
