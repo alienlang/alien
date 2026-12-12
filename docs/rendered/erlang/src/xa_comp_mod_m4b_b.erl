@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 21 effectful]
 -module(alien_mod).
 -export([xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_o1_opt_single_pass/3, xa_air_m4b_o1_opt_pick/3, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4, xa_air_opt_l_match_and_shl3/6, xa_air_opt_l_match_cmp_and_shl3/6, xa_air_opt_l_op_const_i64_x/4, xa_air_opt_l_sr_overflow/25, xa_air_opt_l_diff_blk_p/3, xa_air_opt_l_sar_sel_arm_p/4, xa_air_opt_l_fixword_tag0/3, xa_air_opt_l_range_singleton/1, xa_air_opt_l_hconst_fix/3, xa_air_opt_loop_b0_lp/5, xa_air_opt_loop_pre_b0_imm/3, xa_air_ptw_collect_leafs/2, xa_air_pwf_ptw_scan_cargs/3, xa_air_pwf_ptw_esc_data/2, xa_air_pwf_ptw_apply_cargs/5, xa_air_pwf_ptw_par_prep/4, xa_air_opt_loop_fold_cks_sar/6, xa_air_opt_l_idx_safe_track/5, xa_air_opt_l_idx_sar3_entry/3, xa_air_opt_l_idx_fold_sar3/7, xa_air_opt_l_sink_cmp_sel/5, xa_air_opt_l_idx_sar3_probe/1, xa_air_pwf_ptw_esc_data_probe/2]).
 
@@ -1399,9 +1399,8 @@ xa_air_m4b_cmod_bclos_tbl(Cmod, BcloTbl) ->
     end.
 
 %% Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
-%% and deferred type check `chk`. When `prep` is nil, no heavy runtime index or data graph crosses the worker
-%% transfer buffer (`rt_w2p_xfer_pack_opt`), and an unchecked wave dispatches `pmap-vec` directly without tagging.
-%% Returns (chunk-results . preparation).
+%% and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
+%% long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
 xa_air_m4b_pmap_fused(Tasks, Tag, Chk, Prep) ->
     N = al_len(Tasks),
     case ((Prep =:= nil orelse Prep =:= []) andalso (Chk =:= nil orelse Chk =:= [])) of
@@ -1413,20 +1412,17 @@ xa_air_m4b_pmap_fused(Tasks, Tag, Chk, Prep) ->
     Tasks
 )];
         false -> case (Prep =:= nil orelse Prep =:= []) of
-            true -> Rv = pmap_vec(
-                fun xa_air_m4b_chk_wave_worker/1,
-                xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Tasks, Tag, al_wrap((N - 1)), [al_cons(tychk, Chk)]))
-            ),
-            [xa_air_vec_from_loop(Rv, 0, N, nil)];
-            false -> Tail = al_cons(al_cons(rtprep, Prep), case (Chk =:= nil orelse Chk =:= []) of
-    true -> nil;
-    false -> [al_cons(tychk, Chk)]
-end),
-            Rv_1 = pmap_vec(
-                fun xa_air_m4b_chk_wave_worker/1,
-                xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(Tasks, Tag, al_wrap((N - 1)), Tail))
-            ),
-            al_cons(xa_air_vec_from_loop(Rv_1, 0, N, nil), al_at(Rv_1, N))
+            true -> Tlist = al_cons(al_cons(tychk, Chk), xa_air_m4b_tag_tasks_loop(Tasks, Tag, al_wrap((N - 1)), nil)),
+            Rv = pmap_vec(fun xa_air_m4b_chk_wave_worker/1, xa_air_list_to_vec(Tlist)),
+            [xa_air_vec_from_loop(Rv, 1, al_wrap((N + 1)), nil)];
+            false -> case (Chk =:= nil orelse Chk =:= []) of
+                true -> Tlist_1 = al_cons(al_cons(rtprep, Prep), xa_air_m4b_tag_tasks_loop(Tasks, Tag, al_wrap((N - 1)), nil)),
+                Rv_1 = pmap_vec(fun xa_air_m4b_chk_wave_worker/1, xa_air_list_to_vec(Tlist_1)),
+                al_cons(xa_air_vec_from_loop(Rv_1, 1, al_wrap((N + 1)), nil), al_at(Rv_1, 0));
+                false -> Tlist_2 = [al_cons(tychk, Chk) | al_cons(al_cons(rtprep, Prep), xa_air_m4b_tag_tasks_loop(Tasks, Tag, al_wrap((N - 1)), nil))],
+                Rv_2 = pmap_vec(fun xa_air_m4b_chk_wave_worker/1, xa_air_list_to_vec(Tlist_2)),
+                al_cons(xa_air_vec_from_loop(Rv_2, 2, al_wrap((N + 2)), nil), al_at(Rv_2, 1))
+            end
         end
     end.
 
@@ -1439,7 +1435,7 @@ xa_air_m4b_tag_tasks_loop(Tasks, Tag, I, Acc) ->
 
 %% Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
 %% hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-%% A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+%% A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
 xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, Chk) ->
     HasTop = (not (TopTask =:= nil orelse TopTask =:= [])),
     RtOff = case al_truthy(HasTop) of
@@ -1457,11 +1453,8 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
     ResVec = case (Chk =:= nil orelse Chk =:= []) of
         true -> pmap_vec(fun xa_air_m4b_unified_worker/1, xa_air_list_to_vec(AllList));
         false ->
-            Rv = pmap_vec(
-                fun xa_air_m4b_unified_worker/1,
-                xa_air_list_to_vec(xa_append_fast(AllList, [al_cons(tychk, Chk)]))
-            ),
-            xa_air_vec_from_loop(Rv, 0, al_wrap((al_len(Rv) - 1)), nil)
+            Rv = pmap_vec(fun xa_air_m4b_unified_worker/1, xa_air_list_to_vec(al_cons(al_cons(tychk, Chk), AllList))),
+            xa_air_vec_from_loop(Rv, 1, al_len(Rv), nil)
     end,
     JitNoteP = xa_air_m4b_jit_note_p(true, Cmodp),
     Sst0 = xa_stream_new(
@@ -1890,6 +1883,341 @@ xa_air_m4b_thin_pass(Fns, Tc, Thin, Loops, Room, Changed, Acc) ->
             )
     end.
 
+%% Index each function name to its declared AIR return-type list (mirrors `xa-air-opt-h-inline-build-rets-map`).
+% local
+% !unique: Acc: !map, -> !map
+% -spec xa_air_m4b_inl_rets_map(any(), map()) -> map().
+xa_air_m4b_inl_rets_map(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Fn = al_car(Fns),
+            xa_air_m4b_inl_rets_map(al_cdr(Fns), al_put(Acc, xa_air_fn_name(Fn), xa_air_fn_rets(Fn)))
+    end.
+
+%% Post-inline fold + single-pred CFG simplification on one changed `-O2` `loop-opt` function.
+% local
+xa_air_m4b_inl_fold_one(Fn) ->
+    F1 = xa_air_opt_h_fn_with_literals(Fn, nil),
+    Bs = xa_air_fn_blocks(F1),
+    Nb = al_len(Bs),
+    case ((Nb =< 1) orelse al_truthy(xa_air_opt_has_handler_p(Bs, 0, Nb))) of
+        true -> F1;
+        false ->
+            Sc = xa_air_opt_l_simp_cfg_core(Bs, Bs, xa_air_fn_blkidx(F1), xa_air_fn_valtbl(F1), nil, nil, true),
+            case al_null(al_nth(2, Sc)) of
+                true -> F1;
+                false -> xa_air_opt_h_fn_with_literals(xa_air_opt_rebuild_fn_bi(F1, al_nth(0, Sc), al_nth(1, Sc)), nil)
+            end
+    end.
+
+%% Tag each function of `fns` as `(weight . (idx . fn))` for LPT-balanced parallel local inlining.
+% local
+% -spec xa_air_m4b_inl_weight_idx(any(), integer(), any()) -> any().
+xa_air_m4b_inl_weight_idx(Fns, Idx, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Fns),
+            xa_air_m4b_inl_weight_idx(
+                al_cdr(Fns),
+                al_wrap((Idx + 1)),
+                al_cons([xa_air_hfn_weight(Fn) | al_cons(Idx, Fn)], Acc)
+            )
+    end.
+
+%% Pack LPT buckets of `(idx . fn)` pairs into `pmap-vec` tasks sharing `cand-map`, `fix-m`, and `fold-p`.
+% local
+xa_air_m4b_inl_mk_tasks(Buckets, CandMap, FixM, FoldP, Acc) ->
+    case (Buckets =:= nil orelse Buckets =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_air_m4b_inl_mk_tasks(
+                al_cdr(Buckets),
+                CandMap,
+                FixM,
+                FoldP,
+                al_cons([al_car(Buckets), CandMap, FixM, FoldP], Acc)
+            )
+    end.
+
+%% Worker inner loop running `xa-air-opt-h-inline-fn` and optional inter-pass `-O2` fold on one LPT bucket,
+%% returning only `(idx . new-fn)` entries for functions that actually changed (zero transfer for unchanged functions).
+% local
+xa_air_m4b_inl_chunk_loop(Items, CandMap, FixM, FoldP, Edits) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Edits;
+        false ->
+            It = al_car(Items),
+            Idx = al_car(It),
+            Fn = al_cdr(It),
+            F1 = xa_air_opt_h_inline_fn(Fn, CandMap, FixM),
+            case (F1 =:= Fn) of
+                true -> xa_air_m4b_inl_chunk_loop(al_cdr(Items), CandMap, FixM, FoldP, Edits);
+                false ->
+                    F2 = case (al_truthy(FoldP) andalso al_truthy(xa_air_ipa_loop_opt_p(F1))) of
+                        true -> xa_air_m4b_inl_fold_one(F1);
+                        false -> F1
+                    end,
+                    xa_air_m4b_inl_chunk_loop(al_cdr(Items), CandMap, FixM, FoldP, al_cons(al_cons(Idx, F2), Edits))
+            end
+    end.
+
+%% `pmap-vec` worker for one parallel AIR-H local-inlining LPT bucket.
+% local
+xa_air_m4b_inl_chunk_worker(Task) ->
+    xa_air_m4b_inl_chunk_loop(al_nth(0, Task), al_nth(1, Task), al_nth(2, Task), al_nth(3, Task), nil).
+
+%% Insert one bucket's `(idx . new-fn)` edits into `!map` `emap`.
+% local
+% !unique: Emap: !map, -> !map
+% -spec xa_air_m4b_inl_put_edits(any(), map()) -> map().
+xa_air_m4b_inl_put_edits(Edits, Emap) ->
+    case (Edits =:= nil orelse Edits =:= []) of
+        true -> Emap;
+        false ->
+            E = al_car(Edits),
+            xa_air_m4b_inl_put_edits(al_cdr(Edits), al_put(Emap, al_car(E), al_cdr(E)))
+    end.
+
+%% Merge all parallel local-inlining worker edit lists in `rv[i..n)` into one `!map`.
+% local
+% !unique: Emap: !map, -> !map
+% -spec xa_air_m4b_inl_collect_edits(any(), integer(), integer(), map()) -> map().
+xa_air_m4b_inl_collect_edits(Rv, I, N, Emap) ->
+    case (I >= N) of
+        true -> Emap;
+        false -> xa_air_m4b_inl_collect_edits(Rv, al_wrap((I + 1)), N, xa_air_m4b_inl_put_edits(al_at(Rv, I), Emap))
+    end.
+
+%% Splice changed functions from `emap` back into `fns` in exact module order, keeping `eq` identity on unchanged entries.
+% local
+% -spec xa_air_m4b_inl_splice(any(), integer(), any(), any()) -> any().
+xa_air_m4b_inl_splice(Fns, Idx, Emap, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Hit = maps:get(Idx, Emap, nil),
+            xa_air_m4b_inl_splice(
+                al_cdr(Fns),
+                al_wrap((Idx + 1)),
+                Emap,
+                al_cons(case (Hit =:= nil orelse Hit =:= []) of
+                    true -> al_car(Fns);
+                    false -> Hit
+                end, Acc)
+            )
+    end.
+
+%% Parallel bit-identical round of `xa-air-opt-h-inline-local-fns` (fusing `inline-fn` and inter-pass `-O2` fold).
+% local
+% -spec xa_air_m4b_inl_pass_loop(any(), any(), any(), any(), integer()) -> any().
+xa_air_m4b_inl_pass_loop(Funcs, DataKinds, RetsMap, CandMap, Rem) ->
+    case ((Rem =< 0) orelse (al_len(CandMap) =:= 0)) of
+        true -> Funcs;
+        false ->
+            DevirtFns = xa_air_opt_par_tc_devirt_fns(Funcs, Funcs, CandMap),
+            CandMap2 = case (DevirtFns =:= Funcs) of
+                true -> CandMap;
+                false -> xa_air_opt_h_inline_update_cands(Funcs, DevirtFns, DataKinds, RetsMap, CandMap)
+            end,
+            FixM = case al_truthy(xa_air_opt_h_mv_cands_p(maps:keys(CandMap2), CandMap2)) of
+                true -> xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(DevirtFns, nil));
+                false -> #{}
+            end,
+            FoldP = (Rem > 1),
+            Bks = xa_air_lpt_partition(xa_air_m4b_inl_weight_idx(DevirtFns, 0, nil), 16),
+            Rv = pmap_vec(
+                fun xa_air_m4b_inl_chunk_worker/1,
+                xa_air_m4b_inl_mk_tasks(Bks, CandMap2, FixM, FoldP, nil)
+            ),
+            Emap = xa_air_m4b_inl_collect_edits(Rv, 0, al_len(Rv), #{}),
+            case (al_len(Emap) =:= 0) of
+                true -> DevirtFns;
+                false ->
+                    Pass1b = xa_air_m4b_inl_splice(DevirtFns, 0, Emap, nil),
+                    case (not al_truthy(FoldP)) of
+                        true -> Pass1b;
+                        false ->
+                            CandNext = xa_air_opt_h_inline_update_cands(DevirtFns, Pass1b, DataKinds, RetsMap, CandMap2),
+                            xa_air_m4b_inl_pass_loop(Pass1b, DataKinds, RetsMap, CandNext, al_wrap((Rem - 1)))
+                    end
+            end
+    end.
+
+%% Split `funcs` into `k` contiguous chunks of size `q` (+1 for the first `r`) for parallel candidate screening.
+% local
+% -spec xa_air_m4b_inl_cands_tasks(any(), integer(), integer(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_m4b_inl_cands_tasks(Funcs, I, K, Q, R, DataKinds, RetsMap, Acc) ->
+    case (I >= K) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Sz = case (I < R) of
+                true -> al_wrap((Q + 1));
+                false -> Q
+            end,
+            Pr = xa_take_drop(Funcs, Sz, nil),
+            xa_air_m4b_inl_cands_tasks(
+                al_cdr(Pr),
+                al_wrap((I + 1)),
+                K,
+                Q,
+                R,
+                DataKinds,
+                RetsMap,
+                al_cons([al_car(Pr), DataKinds, RetsMap], Acc)
+            )
+    end.
+
+%% `pmap-vec` worker returning only the eligible `(name . fn)` pairs for one candidate-screening slice.
+% local
+xa_air_m4b_inl_cands_worker(Task) ->
+    Cm = xa_air_opt_h_inline_build_cands_loop(al_nth(0, Task), al_nth(1, Task), al_nth(2, Task), #{}),
+    xa_air_m4b_inl_map_to_pairs(maps:keys(Cm), Cm, nil).
+
+%% Convert a small map `m` into `(key . val)` pairs for lightweight `pmap-vec` return.
+% local
+xa_air_m4b_inl_map_to_pairs(Ks, M, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_m4b_inl_map_to_pairs(
+                al_cdr(Ks),
+                M,
+                al_cons(al_cons(al_car(Ks), maps:get(al_car(Ks), M, nil)), Acc)
+            )
+    end.
+
+%% Merge worker candidate pair lists `rv[i..n)` into one `!map`.
+% local
+% !unique: Acc: !map, -> !map
+% -spec xa_air_m4b_inl_merge_cands(any(), integer(), integer(), map()) -> map().
+xa_air_m4b_inl_merge_cands(Rv, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xa_air_m4b_inl_merge_cands(Rv, al_wrap((I + 1)), N, xa_air_m4b_inl_put_edits(al_at(Rv, I), Acc))
+    end.
+
+%% Parallel bit-identical twin of `xa-air-opt-h-inline-local-fns` for large M4b modules (`>= 64` functions).
+% local
+xa_air_m4b_inline_local_par(Funcs, DataKinds) ->
+    N = xa_list_len(Funcs),
+    case (N < 64) of
+        true -> xa_air_opt_h_inline_local_fns(Funcs, DataKinds);
+        false ->
+            RetsMap = xa_air_m4b_inl_rets_map(Funcs, #{}),
+            CandMap = case (N < 256) of
+                true -> xa_air_opt_h_inline_build_cands_loop(Funcs, DataKinds, RetsMap, #{});
+                false ->
+                    K = 8,
+                    Q = al_wrap(al_div(N, K)),
+                    R = al_wrap((N - al_wrap((Q * K)))),
+                    Rv = pmap_vec(
+                        fun xa_air_m4b_inl_cands_worker/1,
+                        xa_air_m4b_inl_cands_tasks(Funcs, 0, K, Q, R, DataKinds, RetsMap, nil)
+                    ),
+                    xa_air_m4b_inl_merge_cands(Rv, 0, al_len(Rv), #{})
+            end,
+            xa_air_m4b_inl_pass_loop(
+                Funcs,
+                DataKinds,
+                RetsMap,
+                CandMap,
+                case al_truthy(xa_air_opt_par_any_loop_opt_p(Funcs)) of
+                    true -> 4;
+                    false -> 2
+                end
+            )
+    end.
+
+%% Worker rewriting one bucket of `(idx . fn)` pairs with `xa-air-m4b-inline-air-one`, returning only changed entries.
+% local
+xa_air_m4b_air_inl_chunk_loop(Items, Cands, Thin, Edits) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Edits;
+        false ->
+            It = al_car(Items),
+            Fn = al_cdr(It),
+            Nf = xa_air_m4b_inline_air_one(Fn, Cands, Thin),
+            xa_air_m4b_air_inl_chunk_loop(
+                al_cdr(Items),
+                Cands,
+                Thin,
+                case (Nf =:= Fn) of
+                    true -> Edits;
+                    false -> al_cons(al_cons(al_car(It), Nf), Edits)
+                end
+            )
+    end.
+
+%% `pmap-vec` worker for parallel `xa-air-m4b-inline-air-fns`.
+% local
+xa_air_m4b_air_inl_worker(Task) ->
+    xa_air_m4b_air_inl_chunk_loop(al_nth(0, Task), al_nth(1, Task), al_nth(2, Task), nil).
+
+%% Pack LPT buckets for `xa-air-m4b-air-inl-worker`.
+% local
+xa_air_m4b_air_inl_tasks(Buckets, Cands, Thin, Acc) ->
+    case (Buckets =:= nil orelse Buckets =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_air_m4b_air_inl_tasks(al_cdr(Buckets), Cands, Thin, al_cons([al_car(Buckets), Cands, Thin], Acc))
+    end.
+
+%% Parallel bit-identical twin of `xa-air-m4b-inline-air-fns`, returning `fns` unchanged when no site matched.
+% local
+xa_air_m4b_inline_air_fns_par(Fns, Cands, Thin) ->
+    case (xa_list_len(Fns) < 64) of
+        true -> xa_air_m4b_inline_air_fns(Fns, Cands, Thin, nil);
+        false ->
+            Bks = xa_air_lpt_partition(xa_air_m4b_inl_weight_idx(Fns, 0, nil), 16),
+            Rv = pmap_vec(fun xa_air_m4b_air_inl_worker/1, xa_air_m4b_air_inl_tasks(Bks, Cands, Thin, nil)),
+            Emap = xa_air_m4b_inl_collect_edits(Rv, 0, al_len(Rv), #{}),
+            case (al_len(Emap) =:= 0) of
+                true -> Fns;
+                false -> xa_air_m4b_inl_splice(Fns, 0, Emap, nil)
+            end
+    end.
+
+%% Deterministic greedy thin-phase selector over precomputed per-function rewrites `emap`, preserving exact `room` order.
+% local
+% -spec xa_air_m4b_thin_pick(any(), integer(), any(), any(), integer(), any(), any()) -> any().
+xa_air_m4b_thin_pick(Fns, Idx, Emap, Loops, Room, Changed, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> [lists:reverse(Acc), Room, Changed];
+        false ->
+            Fn = al_car(Fns),
+            Nf = case (Room > 0) of
+                true -> maps:get(Idx, Emap, nil);
+                false -> nil
+            end,
+            Bs = case (Nf =:= nil orelse Nf =:= []) of
+                true -> nil;
+                false -> xa_air_fn_blocks(Fn)
+            end,
+            Take = ((not (Nf =:= nil orelse Nf =:= [])) andalso
+                (Loops =:= xa_air_m4b_blks_loop_p(Bs, 0, al_len(Bs)))),
+            D = case al_truthy(Take) of
+                true -> al_wrap((xa_air_m4b_fn_insts(Nf) - xa_air_m4b_fn_insts(Fn)));
+                false -> 0
+            end,
+            Ok = case al_truthy(Take) of true -> (D =< Room); false -> nil end,
+            xa_air_m4b_thin_pick(
+                al_cdr(Fns),
+                al_wrap((Idx + 1)),
+                Emap,
+                Loops,
+                case al_truthy(Ok) of
+                    true -> al_wrap((Room - D));
+                    false -> Room
+                end,
+                case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Ok end,
+                al_cons(case al_truthy(Ok) of
+                    true -> Nf;
+                    false -> Fn
+                end, Acc)
+            )
+    end.
+
 %% Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
 %% summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
 %% mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
@@ -1900,32 +2228,66 @@ xa_air_m4b_inline_thin_phase(Fns, Tc, Thin, RtEst) ->
         true -> nil;
         false ->
             Room = al_wrap(al_div(al_wrap((6 * al_wrap((xa_air_m4b_fns_insts(Fns, 0) + RtEst)))), 100)),
-            P1 = xa_air_m4b_thin_pass(Fns, Tc, Thin, true, Room, nil, nil),
-            P2 = xa_air_m4b_thin_pass(al_nth(0, P1), Tc, Thin, nil, al_nth(1, P1), al_nth(2, P1), nil),
-            case al_truthy(al_nth(2, P2)) of
-                true -> al_nth(0, P2);
-                false -> nil
+            case (xa_list_len(Fns) < 64) of
+                true ->
+                    P1 = xa_air_m4b_thin_pass(Fns, Tc, Thin, true, Room, nil, nil),
+                    P2 = xa_air_m4b_thin_pass(al_nth(0, P1), Tc, Thin, nil, al_nth(1, P1), al_nth(2, P1), nil),
+                    case al_truthy(al_nth(2, P2)) of
+                        true -> al_nth(0, P2);
+                        false -> nil
+                    end;
+                false ->
+                    Bks = xa_air_lpt_partition(xa_air_m4b_inl_weight_idx(Fns, 0, nil), 16),
+                    Rv = pmap_vec(fun xa_air_m4b_air_inl_worker/1, xa_air_m4b_air_inl_tasks(Bks, Tc, Thin, nil)),
+                    Emap = xa_air_m4b_inl_collect_edits(Rv, 0, al_len(Rv), #{}),
+                    case (al_len(Emap) =:= 0) of
+                        true -> nil;
+                        false ->
+                            P1_1 = xa_air_m4b_thin_pick(Fns, 0, Emap, true, Room, nil, nil),
+                            P2_1 = xa_air_m4b_thin_pick(al_nth(0, P1_1), 0, Emap, nil, al_nth(1, P1_1), al_nth(2, P1_1), nil),
+                            case al_truthy(al_nth(2, P2_1)) of
+                                true -> al_nth(0, P2_1);
+                                false -> nil
+                            end
+                    end
             end
     end.
 
-%% Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
-%% unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
+%% Pre-plist stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: everything through `mv-stamp`,
+%% stopping before `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never changes AIR instruction count).
 % local
-xa_air_m4b_inline_apply(Cmod, Fns, Pc, Shk, Kinds) ->
+xa_air_m4b_opt_h_pre_plist(Funcs, DataKinds) ->
+    Pre = xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+    Loc = xa_air_m4b_inline_local_par(Pre, DataKinds),
+    xa_air_opt_h_mv_stamp_fns_dk(
+        xa_air_w13b_promote_mod(
+            xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_leaf_loops_fns(xa_air_ipa_spec_fixnum(Loc), DataKinds),
+                DataKinds
+            ),
+            DataKinds
+        ),
+        DataKinds
+    ).
+
+%% Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop unreferenced `shk` names, and run
+%% the generic AIR-H inliner up through `mv-stamp` (deferring count-invariant `xa-air-ipa-plist-mod` to the winning branch).
+% local
+xa_air_m4b_inline_apply_pre_plist(Cmod, Fns, Pc, Shk, Kinds) ->
     Rw = case (al_len(Pc) =:= 0) of
         true -> Fns;
-        false -> xa_air_m4b_inline_air_fns(Fns, Pc, #{}, nil)
+        false -> xa_air_m4b_inline_air_fns_par(Fns, Pc, #{})
     end,
     Shaken = xa_air_m4b_inline_shake_fns(Rw, Shk, xa_air_m4b_inline_live_fns(Rw, Shk, #{}), #{}, nil),
     al_cons(xa_cmod_upd(
     Cmod,
     ':funord',
     xa_air_m4b_inline_keep_ord(xa_cmod_xcmfunord(Cmod), al_cdr(Shaken), nil)
-), xa_air_opt_h_inline_m4b_fns(al_car(Shaken), Kinds)).
+), xa_air_m4b_opt_h_pre_plist(al_car(Shaken), Kinds)).
 
-%% Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
-%% their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
-%% private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+%% Inline the candidates of `ct` `(cands . thin)` into `fns`: budgeted thin phase first, then private picks under the
+%% exact 1% AIR-H size guard; `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never alters instruction
+%% counts) runs once on the winning branch instead of redundantly on a rejected private-pick attempt. Returns `(cmod . fns)`.
 % local
 xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds) ->
     Cands = al_car(Ct),
@@ -1954,23 +2316,24 @@ xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds) ->
     Base = xa_air_m4b_count_fns_insts(Fns1, 0),
     R = case (al_len(Pc) =:= 0) of
         true -> nil;
-        false -> xa_air_m4b_inline_apply(Cmod, Fns1, Pc, Shk, Kinds)
+        false -> xa_air_m4b_inline_apply_pre_plist(Cmod, Fns1, Pc, Shk, Kinds)
     end,
     Delta = case (R =:= nil orelse R =:= []) of
         true -> 0;
         false -> al_wrap((xa_air_m4b_count_fns_insts(al_cdr(R), 0) - Base))
     end,
-    case ((not (R =:= nil orelse R =:= [])) andalso
+    Win = case ((not (R =:= nil orelse R =:= [])) andalso
         ((Delta =< 0) orelse ((Delta * 100) =< al_wrap((Base + RtEst))))) of
         true -> R;
         false -> case al_truthy(ThinOk) of
-            true -> xa_air_m4b_inline_apply(Cmod, FnsT, #{}, Tshk, Kinds);
-            false -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds))
+            true -> xa_air_m4b_inline_apply_pre_plist(Cmod, FnsT, #{}, Tshk, Kinds);
+            false -> al_cons(Cmod, xa_air_m4b_opt_h_pre_plist(Fns, Kinds))
         end
-    end.
+    end,
+    al_cons(al_car(Win), xa_air_ipa_plist_mod(al_cdr(Win), Kinds)).
 
 %% Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-%% (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+%% (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
 xa_air_m4b_o2_inline_single_pass(Cmod, Plan0, Chk) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod), 0),
     Pk = xa_air_m4b_o2_inline_pick(Cmod, Plan0, TopFn),
@@ -2011,7 +2374,7 @@ xa_air_m4b_o2_inline_pick(Cmod, Plan0, TopFn) ->
         Plan
     ),
     Picked = case (al_len(al_car(Ct)) =:= 0) of
-        true -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds));
+        true -> al_cons(Cmod, xa_air_ipa_plist_mod(xa_air_m4b_opt_h_pre_plist(Fns, Kinds), Kinds));
         false -> xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds)
     end,
     [al_car(Picked), al_cdr(Picked), Data].
@@ -2140,8 +2503,8 @@ xa_compile_air_m4b_cmod_elf_chk(Cmod, Prof, Chk) ->
     end.
 
 %% Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-%% pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
-%% selects the sequential uninlined path; a `--caps` grant changes no code generation.
+%% pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
+%% the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
 % !caps: (!jit !try)
 xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
@@ -3514,6 +3877,7 @@ xa_air_pwf_ptw_cfix_blks(Blks, B, Nb, Cfix) ->
     end.
 
 %% Scan all module `hfuncs` building `(esc-map . const-arg-map)` for sound whole-module PTW entry `(range k k)` facts.
+%% Skips the redundant `cfix` pre-pass on single-block functions where forward SSA order already defines every `h.const` first.
 xa_air_pwf_ptw_scan_cargs(Fns, Esc, Cam) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> al_cons(Esc, Cam);
@@ -3532,7 +3896,10 @@ xa_air_pwf_ptw_scan_cargs(Fns, Esc, Cam) ->
                 true -> al_put(Esc, Nm, true);
                 false -> Esc
             end,
-            Cf0 = xa_air_pwf_ptw_cfix_blks(Bs, 0, Nb, #{}),
+            Cf0 = case (Nb =< 1) of
+                true -> #{};
+                false -> xa_air_pwf_ptw_cfix_blks(Bs, 0, Nb, #{})
+            end,
             R = xa_air_pwf_ptw_ca_blks(Bs, 0, Nb, Nm, Cf0, E0, Cam),
             xa_air_pwf_ptw_scan_cargs(al_cdr(Fns), al_car(R), al_cdr(R))
     end.
@@ -4088,7 +4455,11 @@ xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
                     Pre = case ((al_nth(1, Tg) < 16) orelse (al_nth(2, Tg) < 200)) of
                         true -> xa_air_opt_hl_fns_loop(Pfns, DataKinds, nil, nil);
                         false ->
-                            Bks = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), xa_air_choose_nchunks(al_nth(1, Tg), nil)),
+                            NBks = case (al_nth(1, Tg) >= 128) of
+                                true -> 32;
+                                false -> xa_air_choose_nchunks(al_nth(1, Tg), nil)
+                            end,
+                            Bks = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), NBks),
                             Ts = xa_air_opt_par_mk_tasks(Bks, [DataKinds], nil),
                             M = xa_air_opt_par_merge_res(pmap_vec('xa-air-opt-hl-par-chunk', Ts)),
                             xa_air_opt_par_strip_idx(al_cdr(M), nil)

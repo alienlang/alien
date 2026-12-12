@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -55,25 +55,49 @@ def xa_qs_min_cells():
 def xa_qs_prefault_p(ncells):
     return al_bool((ncells >= 65536))
 
+# Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+# cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+# local
+def xa_qs_cells_walk(x, stk, n: int) -> int:
+    if pairp(x):
+        hd = head(x)
+        tl = tail(x)
+        if al_truthy(xa_qs_marker_p(hd)):
+            return -1
+        elif pairp(hd):
+            if pairp(tl):
+                return xa_qs_cells_walk(hd, cons(tl, stk), al_wrap((n + 1)))
+            elif ((tl is None) or numberp(tl) or f64p(tl) or stringp(tl) or symbolp(tl)):
+                return xa_qs_cells_walk(hd, stk, al_wrap((n + 1)))
+            else:
+                return -1
+        elif ((hd is None) or numberp(hd) or f64p(hd) or stringp(hd) or symbolp(hd)):
+            if pairp(tl):
+                return xa_qs_cells_walk(tl, stk, al_wrap((n + 1)))
+            elif ((tl is None) or numberp(tl) or f64p(tl) or stringp(tl) or symbolp(tl)):
+                if (stk is None):
+                    return al_wrap((n + 1))
+                else:
+                    return xa_qs_cells_walk(head(stk), tail(stk), al_wrap((n + 1)))
+            else:
+                return -1
+        else:
+            return -1
+    elif ((x is None) or numberp(x) or f64p(x) or stringp(x) or symbolp(x)):
+        if (stk is None):
+            return n
+        else:
+            return xa_qs_cells_walk(head(stk), tail(stk), n)
+    else:
+        return -1
+
 # Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 # numbers, strings, symbols); -1 at the first vector or map literal or other value.
 def xa_qs_cells_loop(stk, n):
     if (stk is None):
         return n
     else:
-        x = head(stk)
-        rem = tail(stk)
-        if (x is None):
-            return xa_qs_cells_loop(rem, n)
-        elif pairp(x):
-            if al_truthy(xa_qs_marker_p(head(x))):
-                return -1
-            else:
-                return xa_qs_cells_loop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1)))
-        elif (numberp(x) or f64p(x) or stringp(x) or symbolp(x)):
-            return xa_qs_cells_loop(rem, n)
-        else:
-            return -1
+        return xa_qs_cells_walk(head(stk), tail(stk), n)
 
 # True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
 # `xa-qs-min-cells` cells.
@@ -1078,12 +1102,63 @@ def xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, 
             ir_list = nth(0, payload)
             new_mod = nth(1, payload)
             opt0 = xa_peephole_o2(ir_list)
-            qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(mod), new_mod, None)
+            nq = xa_cmod_xcmquos(new_mod)
+            qsl = (
+                None
+                if al_eq(nq, xa_cmod_xcmquos(mod))
+                else xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod), new_mod, None)
+            )
             opt = (opt0 if (qsl is None) else xa_qs_rewrite_ir(opt0, qsl, None))
             streamed = xa_par_stream_fn(opt, sst, sdefs)
             nsst = head(streamed)
             nsdefs = tail(streamed)
             return xa_air_m4b_par_fused_be_loop(tail(lfuncs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nogc_fns, nhr_ctx)
+
+# Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+# runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+# local
+def xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_map, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx):
+    if (hfuncs is None):
+        return [mod, sst, sdefs, True, bclo_seen, bclo_acc, rt_acc]
+    else:
+        it = head(hfuncs)
+        afn3 = (
+            xa_air_opt_l_fn_post((tail(it) if (kd_ctx is None) else xa_air_opt_kd_apply_one(tail(it), kd_ctx)))
+            if al_eq(head(it), sym("ptw-l"))
+            else (
+                lambda l0:
+                    xa_air_opt_l_fn((l0 if (kd_ctx is None) else xa_air_opt_kd_apply_one(l0, kd_ctx)))
+            )(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds))
+        )
+        afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
+        res = xa_be_x64_compile_fn_with_facts_nhr(
+            afn4,
+            fn_lbl_map,
+            data_map,
+            mod,
+            None,
+            None,
+            target,
+            None,
+            ptw_nogc,
+            nhr_ctx
+        )
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            ir_list = nth(0, payload)
+            new_mod = nth(1, payload)
+            opt0 = xa_peephole_o2(ir_list)
+            nq = xa_cmod_xcmquos(new_mod)
+            qsl = (
+                None
+                if al_eq(nq, xa_cmod_xcmquos(mod))
+                else xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod), new_mod, None)
+            )
+            opt = (opt0 if (qsl is None) else xa_qs_rewrite_ir(opt0, qsl, None))
+            streamed = xa_par_stream_fn(opt, sst, sdefs)
+            return xa_air_m4b_par_fused_stream_jit_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx)
 
 # Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 # codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
@@ -1091,6 +1166,8 @@ def xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, 
 def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
     if (hfuncs is None):
         return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
+    elif al_truthy(jit_p):
+        return xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_map, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx)
     else:
         it = head(hfuncs)
         afn3 = (
@@ -1106,23 +1183,15 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
-        fn_refs = (None if al_truthy(jit_p) else xa_air_rt_shake_scan_blks(blks, 0, nb, None))
-        br = (
-            cons(bclo_seen, bclo_acc)
-            if al_truthy(jit_p)
-            else xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
-        )
+        fn_refs = xa_air_rt_shake_scan_blks(blks, 0, nb, None)
+        br = xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
         nb_seen = head(br)
         nb_acc = tail(br)
-        jit1 = (
-            jit_p
-            if al_truthy(jit_p)
-            else al_or(
-                xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
-                lambda: al_or(
-                    xa_air_m4b_any_full_runtime_ref_p(fn_refs),
-                    lambda: xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
-                )
+        jit1 = al_or(
+            xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
+            lambda: al_or(
+                xa_air_m4b_any_full_runtime_ref_p(fn_refs),
+                lambda: xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
             )
         )
         rr = (
@@ -1149,12 +1218,15 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
             ir_list = nth(0, payload)
             new_mod = nth(1, payload)
             opt0 = xa_peephole_o2(ir_list)
-            qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(mod), new_mod, None)
+            nq = xa_cmod_xcmquos(new_mod)
+            qsl = (
+                None
+                if al_eq(nq, xa_cmod_xcmquos(mod))
+                else xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod), new_mod, None)
+            )
             opt = (opt0 if (qsl is None) else xa_qs_rewrite_ir(opt0, qsl, None))
             streamed = xa_par_stream_fn(opt, sst, sdefs)
-            nsst = head(streamed)
-            nsdefs = tail(streamed)
-            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
+            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
 
 # Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
 # local
@@ -2155,6 +2227,32 @@ def xa_air_lpt_strip_loads(wbuckets, acc):
     else:
         return xa_air_lpt_strip_loads(tail(wbuckets), cons(tail(head(wbuckets)), acc))
 
+# Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`.
+# local
+# !unique: loads: !i64-vec, bmap: !map
+def xa_air_lpt_scan_u(witems, loads: list[int], bmap: dict[Any, Any], i: int, k: int, bi: int, bv: int):
+    if (i >= k):
+        wi = head(witems)
+        nw = al_wrap((bv + head(wi)))
+        cur = bmap.get(bi)
+        return xa_air_lpt_assign_u(tail(witems), i64_vec_set(loads, bi, nw), map_put(bmap, bi, cons(tail(wi), cur)), k)
+    else:
+        v = al_vec_ref(loads, i)
+        if (v < bv):
+            return xa_air_lpt_scan_u(witems, loads, bmap, al_wrap((i + 1)), k, i, v)
+        else:
+            return xa_air_lpt_scan_u(witems, loads, bmap, al_wrap((i + 1)), k, bi, bv)
+
+# Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates.
+# local
+# !unique: loads: !i64-vec, bmap: !map
+def xa_air_lpt_assign_u(witems, loads: list[int], bmap: dict[Any, Any], k: int):
+    if (witems is None):
+        return cons(loads, bmap)
+    else:
+        v0 = loads[0]
+        return xa_air_lpt_scan_u(witems, loads, bmap, 1, k, 0, v0)
+
 # Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 def xa_air_lpt_partition(witems, nchunks):
     if (witems is None):
@@ -2163,13 +2261,18 @@ def xa_air_lpt_partition(witems, nchunks):
         n = xa_list_len(witems)
         k = (n if (n < nchunks) else nchunks)
         sorted = xa_air_wsort_desc(witems)
-        res = xa_air_lpt_assign(sorted, ([0] * k), {}, k)
+        loads: list[int] = ([0] * k)  # !unique
+        bmap: dict[Any, Any] = {}  # !unique
+        res = xa_air_lpt_assign_u(sorted, loads, bmap, k)
         raw_b = xa_air_lpt_collect(head(res), tail(res), 0, k, None)
         return xa_air_lpt_strip_loads(xa_air_wsort_desc(raw_b), None)
 
-# Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+# Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+# L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
 def xa_air_choose_nchunks(n, unified_jit_p):
-    if (n >= 256):
+    if (al_truthy(unified_jit_p) and (n >= 4096)):
+        return 64
+    elif (n >= 256):
         return 16
     elif (n >= 48):
         if al_truthy(unified_jit_p):

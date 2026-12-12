@@ -110,28 +110,62 @@
                             nil)))
               (xal-hash-seq-fstats-srcs (cdr paths) (fx+ idx 1) (cons (vec idx p sz mt (xal-hash16 src)) acc) nsmap ntot))))))))
 
-;; Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
-(def- xal-source-work-at-least-p ((paths xal-StrList) (remaining i64)) -> bool (!fs-ro !try)
+;; Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
+(def- xal-hash-seq-fstats-pre ((psts (list any)) (idx i64) (acc xal-VecList) src-map (tot-sz i64)) (!fs-ro !try)
+  (if (null psts)
+    (values (reverse acc) src-map nil)
+    (let* ((ps (car psts))
+           (p (car ps))
+           (st0 (cdr ps))
+           (src (xal-read-input p)))
+      (if (null src)
+        (values nil nil (cat "Cannot read source file: " p))
+        (let ((st (if (fx= (len src) (car st0)) st0 (xal-stat-quiet p))))
+          (if (null st)
+            (values nil nil (cat "Cannot stat source file: " p))
+            (let* ((sz (car st))
+                   (mt (cadr st))
+                   (ntot (fx+ tot-sz (len src)))
+                   (nsmap (if (and (not (null src-map)) (fx<= ntot 4194304))
+                            (put src-map idx src)
+                            nil)))
+              (xal-hash-seq-fstats-pre (cdr psts) (fx+ idx 1) (cons (vec idx p sz mt (xal-hash16 src)) acc) nsmap ntot))))))))
+
+;; Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+(def- xal-source-work-collect ((paths xal-StrList) (remaining i64) acc) (!fs-ro !try)
   (if (null paths)
-    nil
-    (let ((st (xal-stat-quiet (car paths))))
+    (reverse acc)
+    (let* ((p (car paths))
+           (st (xal-stat-quiet p)))
       (if (or (null st) (>= (car st) remaining))
-        t
-        (xal-source-work-at-least-p (cdr paths) (fx- remaining (car st)))))))
+        nil
+        (xal-source-work-collect (cdr paths) (fx- remaining (car st)) (cons (cons p st) acc))))))
 
 ;; Keep low-volume sources in RAM to avoid reading and hashing them again after a plan miss.
 (def xal-hash-all-sources-with-srcs ((paths xal-StrList) (workers i64)) (!fs-ro !actors !try)
   (let ((n (xal-list-len paths)))
-    (if (or (fx<= workers 1) (fx< n 16)
-            (and (fx<= n 64) (not (xal-source-work-at-least-p paths 1048576))))
-      (xal-hash-seq-fstats-srcs paths 0 nil (map) 0)
-      (let* ((nw (xal-min2 workers n))
-             (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
-        (xal-spawn-hash-batches bvec 0 nw (self))
-        (bind (hmap err) (xal-recv-hash-batches nw (map) nil)
-          (if err
-            (values nil nil err)
-            (values (xal-collect-ordered-fstats hmap 0 n nil) nil nil)))))))
+    (cond
+      ((or (fx<= workers 1) (fx< n 16))
+       (xal-hash-seq-fstats-srcs paths 0 nil (map) 0))
+      ((fx<= n 64)
+       (let ((psts (xal-source-work-collect paths 1048576 nil)))
+         (if (not (null psts))
+           (xal-hash-seq-fstats-pre psts 0 nil (map) 0)
+           (let* ((nw (xal-min2 workers n))
+                  (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
+             (xal-spawn-hash-batches bvec 0 nw (self))
+             (bind (hmap err) (xal-recv-hash-batches nw (map) nil)
+               (if err
+                 (values nil nil err)
+                 (values (xal-collect-ordered-fstats hmap 0 n nil) nil nil)))))))
+      (t
+       (let* ((nw (xal-min2 workers n))
+              (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
+         (xal-spawn-hash-batches bvec 0 nw (self))
+         (bind (hmap err) (xal-recv-hash-batches nw (map) nil)
+           (if err
+             (values nil nil err)
+             (values (xal-collect-ordered-fstats hmap 0 n nil) nil nil))))))))
 
 ;;; 8a2. Parallel Signature Scanning (workers read their own file path, zero main-heap src garbage!)
 ;; Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).

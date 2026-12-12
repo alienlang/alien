@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 40 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 41 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -193,27 +193,63 @@ def xal_hash_seq_fstats_srcs(paths: XalStrlist, idx: int, acc: XalVeclist, src_m
                 nsmap = (map_put(src_map, idx, src) if ((not (src_map is None)) and (ntot <= 4194304)) else None)
                 return xal_hash_seq_fstats_srcs(tail(paths), al_wrap((idx + 1)), cons([idx, p, sz, mt, xal_hash16(src)], acc), nsmap, ntot)
 
-# Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+# Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
 # local
 # !caps: (!fs-ro !try)
-def xal_source_work_at_least_p(paths: XalStrlist, remaining: int) -> bool:
-    if (paths is None):
-        return None
+def xal_hash_seq_fstats_pre(psts: list[Any], idx: int, acc: XalVeclist, src_map, tot_sz: int):
+    if (psts is None):
+        return (reverse(acc), src_map, None)
     else:
-        st = xal_stat_quiet(head(paths))
-        if ((st is None) or (head(st) >= remaining)):
-            return True
+        ps = head(psts)
+        p = head(ps)
+        st0 = tail(ps)
+        src = xal_read_input(p)
+        if (src is None):
+            return (None, None, ("Cannot read source file: " + p))
         else:
-            return xal_source_work_at_least_p(tail(paths), al_wrap((remaining - head(st))))
+            st = (st0 if al_num_eq(al_len(src), head(st0)) else xal_stat_quiet(p))
+            if (st is None):
+                return (None, None, ("Cannot stat source file: " + p))
+            else:
+                sz = head(st)
+                mt = head(tail(st))
+                ntot = al_wrap((tot_sz + al_len(src)))
+                nsmap = (map_put(src_map, idx, src) if ((not (src_map is None)) and (ntot <= 4194304)) else None)
+                return xal_hash_seq_fstats_pre(tail(psts), al_wrap((idx + 1)), cons([idx, p, sz, mt, xal_hash16(src)], acc), nsmap, ntot)
+
+# Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+# local
+# !caps: (!fs-ro !try)
+def xal_source_work_collect(paths: XalStrlist, remaining: int, acc):
+    if (paths is None):
+        return reverse(acc)
+    else:
+        p = head(paths)
+        st = xal_stat_quiet(p)
+        if ((st is None) or (head(st) >= remaining)):
+            return None
+        else:
+            return xal_source_work_collect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc))
 
 # Keep low-volume sources in RAM to avoid reading and hashing them again after a plan miss.
 # !caps: (!fs-ro !actors !try)
 def xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: int):
     n = xal_list_len(paths)
-    if ((workers <= 1) or
-        (n < 16) or
-        ((n <= 64) and (not al_truthy(xal_source_work_at_least_p(paths, 1048576))))):
+    if ((workers <= 1) or (n < 16)):
         return xal_hash_seq_fstats_srcs(paths, 0, None, {}, 0)
+    elif (n <= 64):
+        psts = xal_source_work_collect(paths, 1048576, None)
+        if (not (psts is None)):
+            return xal_hash_seq_fstats_pre(psts, 0, None, {}, 0)
+        else:
+            nw = xal_min2(workers, n)
+            bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None))
+            xal_spawn_hash_batches(bvec, 0, nw, self())
+            hmap, err = xal_recv_hash_batches(nw, {}, None)
+            if al_truthy(err):
+                return (None, None, err)
+            else:
+                return (xal_collect_ordered_fstats(hmap, 0, n, None), None, None)
     else:
         nw = xal_min2(workers, n)
         bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None))

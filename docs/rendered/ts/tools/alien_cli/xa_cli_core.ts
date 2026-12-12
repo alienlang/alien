@@ -1651,12 +1651,15 @@ export function xacResolveTool(opts: XacOpts, key: string, selfDir: string, name
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
       return cons(null, (label + " binary path cannot be empty"));
-    } else if ((!al_truthy(xacRegularFileP(explicit)))) {
-      return cons(null, (label + " binary not found: " + explicit));
-    } else if ((!(al_truthy(xacExecutableP(explicit)) && al_truthy(xacExecOkP(explicit))))) {
-      return cons(null, (label + " binary is not executable: " + explicit));
     } else {
-      return cons(true, explicit);
+      const st = xacTryStat(explicit);
+      if ((!al_truthy(xacStatRegularP(st)))) {
+        return cons(null, (label + " binary not found: " + explicit));
+      } else if ((!(al_truthy(xacStatRegularExecP(st)) && al_truthy(xacExecOkP(explicit))))) {
+        return cons(null, (label + " binary is not executable: " + explicit));
+      } else {
+        return cons(true, explicit);
+      }
     }
   } else {
     const hit = xacFindTool(selfDir, names);

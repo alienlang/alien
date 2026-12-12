@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 30 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 35 effectful]
 # effects: sys-exec=10, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -271,17 +271,199 @@ def xal_preflight_linux_verify(cdir_r: str, kf_r: str, od_r: str, me: str, has_c
                 else:
                     return (sym("bad-out"), None, None, None, None, None)
 
-# Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+# Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid.
+# local
+def xal_hex_popcnt(c: int) -> int:
+    v = (al_wrap((c - 48)) if ((c >= 48) and (c <= 57)) else (al_wrap((c - 87)) if ((c >= 97) and (c <= 102)) else (al_wrap((c - 55)) if ((c >= 65) and (c <= 70)) else -1)))
+    if (v < 0):
+        return -1
+    else:
+        return al_wrap((al_wrap(((v & 1) + ((v >> 1) & 1))) + al_wrap((((v >> 2) & 1) + ((v >> 3) & 1)))))
+
+# Count set bits in the `Cpus_allowed:` hex bitmask slice `txt[i..n)`, returning 0 on unexpected characters.
+# local
+def xal_count_cpus_mask(txt: str, i: int, n: int, acc: int) -> int:
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(txt, i)
+        if al_num_eq(c, 10):
+            return acc
+        elif (al_num_eq(c, 44) or al_num_eq(c, 9) or al_num_eq(c, 32)):
+            return xal_count_cpus_mask(txt, al_wrap((i + 1)), n, acc)
+        else:
+            pc = xal_hex_popcnt(c)
+            if (pc < 0):
+                return 0
+            else:
+                return xal_count_cpus_mask(txt, al_wrap((i + 1)), n, al_wrap((acc + pc)))
+
+# Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
+# local
+def xal_parse_mem_kb(txt: str, i: int, n: int, acc: int, seen: bool) -> int:
+    if (i >= n):
+        if al_truthy(seen):
+            return acc
+        else:
+            return -1
+    else:
+        c = al_at(txt, i)
+        if ((not al_truthy(seen)) and (al_num_eq(c, 32) or al_num_eq(c, 9))):
+            return xal_parse_mem_kb(txt, al_wrap((i + 1)), n, acc, None)
+        elif ((c >= 48) and (c <= 57)):
+            return xal_parse_mem_kb(txt, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))), True)
+        else:
+            if al_truthy(seen):
+                return acc
+            else:
+                return -1
+
+# Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
+# local
+# !caps: (!fs-ro !try)
+def xal_cg_read_limit(path: str) -> int:
+    r = xa_try((lambda : read_file(path)))
+    if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1))):
+        return xal_parse_mem_kb(al_at(r, 1), 0, al_len(al_at(r, 1)), 0, None)
+    else:
+        return -1
+
+# Drop the last `/` component of cgroup path `cg`, reaching "" at the root.
+# local
+def xal_cg_parent(cg: str) -> str:
+    sl = xal_xif_last_slash(cg, 0, al_len(cg), -1)
+    if (sl <= 0):
+        return ""
+    else:
+        return al_sub(cg, 0, sl)
+
+# Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
+# local
+# !caps: (!fs-ro !try)
+def xal_cg_mem_walk(cg: str, best: int) -> int:
+    v = xal_cg_read_limit(("/sys/fs/cgroup" + cg + "/memory.max"))
+    nb = (v if ((v >= 0) and ((best < 0) or (v < best))) else best)
+    if al_equal(cg, ""):
+        return nb
+    else:
+        return xal_cg_mem_walk(xal_cg_parent(cg), nb)
+
+# Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
+# local
+# !caps: (!fs-ro !try)
+def xal_cg_mem_limit_kb() -> int:
+    r = xa_try((lambda : read_file("/proc/self/cgroup")))
+    if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
+        return -1
+    else:
+        txt = al_at(r, 1)
+        pos = (
+            0
+            if al_truthy(string_eq_at(txt, 0, "0::"))
+            else (lambda p: (-1 if (p < 0) else al_wrap((p + 1))))(string_find(txt, "\n0::", 0))
+        )
+        if (pos < 0):
+            return -1
+        else:
+            st = al_wrap((pos + 3))
+            nl = bytes_find_byte(txt, st, 10)
+            raw = al_sub(txt, st, (al_len(txt) if (nl < 0) else nl))
+            lim = xal_cg_mem_walk(("" if al_equal(raw, "/") else raw), -1)
+            if (lim < 0):
+                return -1
+            else:
+                return al_wrap((lim // 1024))
+
+# Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
+# `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
+# local
+# !caps: (!fs-ro !try)
+def xal_default_worker_cap() -> int:
+    r = xa_try((lambda : read_file("/proc/meminfo")))
+    if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
+        return 4
+    else:
+        txt = al_at(r, 1)
+        pos = string_find(txt, "\nMemAvailable:", 0)
+        avail = (-1 if (pos < 0) else xal_parse_mem_kb(txt, al_wrap((pos + 14)), al_len(txt), 0, None))
+        cg = xal_cg_mem_limit_kb()
+        eff = (cg if ((cg >= 0) and ((avail < 0) or (cg < avail))) else avail)
+        if (eff >= 16777216):
+            return 12
+        else:
+            return 4
+
+# Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
+# `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+# !caps: (!fs-ro !try)
+def xal_default_workers() -> int:
+    r = xa_try((lambda : read_file("/proc/self/status")))
+    if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
+        return 4
+    else:
+        txt = al_at(r, 1)
+        pos = string_find(txt, "\nCpus_allowed:\t", 0)
+        if (pos < 0):
+            return 4
+        else:
+            ncpu = xal_count_cpus_mask(txt, al_wrap((pos + 15)), al_len(txt), 0)
+            cap = xal_default_worker_cap()
+            if (ncpu <= 0):
+                return 4
+            elif (ncpu > cap):
+                return cap
+            else:
+                return ncpu
+
+# Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
+# local
+def xal_dedup_paths(xs: XalStrlist, seen: XalStrset, acc: XalStrlist) -> XalStrlist:
+    if (xs is None):
+        return reverse(acc)
+    else:
+        p = head(xs)
+        if (p in seen):
+            return xal_dedup_paths(tail(xs), seen, acc)
+        else:
+            return xal_dedup_paths(tail(xs), map_put(seen, p, True), cons(p, acc))
+
+# Zip unique paths `ps` with their `/usr/bin/stat` output lines `ls` into a path -> line map.
+# local
+def xal_zip_stat_map(ps: XalStrlist, ls: XalStrlist, acc: dict[str, str]) -> dict[str, str]:
+    if ((ps is None) or (ls is None)):
+        return acc
+    else:
+        return xal_zip_stat_map(tail(ps), tail(ls), map_put(acc, head(ps), head(ls)))
+
+# Reconstruct stat lines in exact `all-p` order from deduplicated map `smap` (nil if any lookup fails).
+# local
+def xal_expand_stat_lines(ps: XalStrlist, smap: dict[str, str], acc: XalStrlist) -> Any:
+    if (ps is None):
+        return reverse(acc)
+    else:
+        ln = smap.get(head(ps))
+        if (ln is None):
+            return None
+        else:
+            return xal_expand_stat_lines(tail(ps), smap, cons(ln, acc))
+
+# Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
 # Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
 # local
 # !caps: (!fs-ro !exec !try)
 def xal_preflight_linux_fast(cdir_clean: str, cdir_r: str, raw_kd: str, kdir_r: str, kf_r: str, od_r: str, comp_r: Any, me: str):
     rd = xa_try((lambda : sys_readdir(cdir_r)))
     bad_pfx = (
-        al_bool((not (xal_path_symlink_hit(cdir_r) is None))) or
+        (
+            al_bool((not al_equal(cdir_r, cdir_clean))) and
+            al_bool((not (xal_path_symlink_hit(cdir_r) is None)))
+        ) or
         (
             al_bool((not (xal_path_symlink_hit(raw_kd) is None))) or
-            al_bool((not (xal_path_symlink_hit(kdir_r) is None)))
+            (
+                al_bool((not al_equal(kdir_r, raw_kd))) and
+                al_bool((not (xal_path_symlink_hit(kdir_r) is None)))
+            )
         )
     )
     if (al_truthy(bad_pfx) or (not al_eq(al_at(rd, 0), sym("ok")))):
@@ -299,7 +481,13 @@ def xal_preflight_linux_fast(cdir_clean: str, cdir_r: str, raw_kd: str, kdir_r: 
             has_c = (stringp(comp_r) and al_bool((al_len(comp_r) > 0)))
             core = ([cdir_r, kdir_r, kf_r, od_r, comp_r] if al_truthy(has_c) else [cdir_r, kdir_r, kf_r, od_r])
             all_p = append(core, append(anc_c, append(anc_k, append(anc_o, epaths))))
-            lines = xal_stat_linux_batched(all_p, None)
+            uniq_p = xal_dedup_paths(all_p, {}, None)
+            ulines = xal_stat_linux_batched(uniq_p, None)
+            lines = (
+                None
+                if (ulines is None)
+                else xal_expand_stat_lines(all_p, xal_zip_stat_map(uniq_p, ulines, {}), None)
+            )
             if (lines is None):
                 return (sym("fallback"), None, None, None, None, None)
             else:
@@ -1127,7 +1315,7 @@ def xal_build_manifest_private(manifest_path: str, out_elf: str, compiler: list[
     else:
         return xal_let_chain(
             xal_fail_staged(stage_info),
-            (nw((4 if (workers <= 0) else workers)))(
+            (nw((xal_default_workers() if (workers <= 0) else workers)))(
                 t_scan0(sys_time_ns()),
                 plan_path(xal_path_join(cache_dir, xal_plan_file_name_for(target))),
                 bind_ok(calias(cerr), xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir)),
@@ -2143,7 +2331,7 @@ def xal_ext_link_plan_json(target: str, out_path: str, obj_path: str, parse_hits
 # Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
 # !caps: (!io !fs !exec !actors !try)
 def xal_build_ext_target_manifest(target: str, manifest_path: str, out_path: str, compiler: list[Any], cache_dir: str, wb_pair: XalIntpair, t_tot0: int):
-    nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
+    nw = (xal_default_workers() if (head(wb_pair) <= 0) else head(wb_pair))
     comp_key = al_at(compiler, 1)
     compiler_label = al_at(compiler, 2)
     key_path = al_vec_get_or(compiler, 5, None)
@@ -2499,7 +2687,7 @@ def xal_dbg_ensure_elf(target: str, abs_paths: XalStrlist, ord_hashes: XalStrlis
 # Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
 # !caps: (!io !fs !exec !actors !try)
 def xal_build_linux_dbg_manifest(target: str, manifest_path: str, out_elf: str, compiler: list[Any], cache_dir: str, wb_pair: XalIntpair, t_tot0: int):
-    nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
+    nw = (xal_default_workers() if (head(wb_pair) <= 0) else head(wb_pair))
     bss_size = tail(wb_pair)
     compiler_label = al_at(compiler, 2)
     key_path = al_vec_get_or(compiler, 5, None)

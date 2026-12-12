@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -31,27 +31,56 @@ pub fn xa_qs_prefault_p(ncells: Val) -> Val {
     (ncells >= 65536)
 }
 
+/// Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+/// cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+// local
+fn xa_qs_cells_walk(x: Val, stk: Val, n: i64) -> i64 {
+    if pairp(x) {
+        let hd = head(x);
+        let tl = tail(x);
+        if al_truthy(&(xa_qs_marker_p(hd))) {
+            -1
+        } else if pairp(hd) {
+            if pairp(tl) {
+                xa_qs_cells_walk(hd, cons(tl, stk), al_wrap((n + 1)))
+            } else if (tl.is_none() || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl)) {
+                xa_qs_cells_walk(hd, stk, al_wrap((n + 1)))
+            } else {
+                -1
+            }
+        } else if (hd.is_none() || numberp(hd) || f64p(hd) || stringp(hd) || symbolp(hd)) {
+            if pairp(tl) {
+                xa_qs_cells_walk(tl, stk, al_wrap((n + 1)))
+            } else if (tl.is_none() || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl)) {
+                if stk.is_none() {
+                    al_wrap((n + 1))
+                } else {
+                    xa_qs_cells_walk(head(stk), tail(stk), al_wrap((n + 1)))
+                }
+            } else {
+                -1
+            }
+        } else {
+            -1
+        }
+    } else if (x.is_none() || numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
+        if stk.is_none() {
+            n
+        } else {
+            xa_qs_cells_walk(head(stk), tail(stk), n)
+        }
+    } else {
+        -1
+    }
+}
+
 /// Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 /// numbers, strings, symbols); -1 at the first vector or map literal or other value.
 pub fn xa_qs_cells_loop(stk: Val, n: Val) -> Val {
     if stk.is_none() {
         n
     } else {
-        let x = head(stk);
-        let rem = tail(stk);
-        if x.is_none() {
-            xa_qs_cells_loop(rem, n)
-        } else if pairp(x) {
-            if al_truthy(&(xa_qs_marker_p(head(x)))) {
-                -1
-            } else {
-                xa_qs_cells_loop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1)))
-            }
-        } else if (numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
-            xa_qs_cells_loop(rem, n)
-        } else {
-            -1
-        }
+        xa_qs_cells_walk(head(stk), tail(stk), n)
     }
 }
 
@@ -1189,12 +1218,66 @@ fn xa_air_m4b_par_fused_be_loop(lfuncs: Val, fn_lbl_map: Val, data_map: Val, mod
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
             let opt0 = xa_peephole_o2(ir_list);
-            let qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(mod_), new_mod, None);
+            let nq = xa_cmod_xcmquos(new_mod);
+            let qsl = if al_eq(nq, xa_cmod_xcmquos(mod_)) {
+                None
+            } else {
+                xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod_), new_mod, None)
+            };
             let opt = (if qsl.is_none() { opt0 } else { xa_qs_rewrite_ir(opt0, qsl, None) });
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
             xa_air_m4b_par_fused_be_loop(tail(lfuncs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nogc_fns, nhr_ctx)
+        }
+    }
+}
+
+/// Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+/// runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+// local
+fn xa_air_m4b_par_fused_stream_jit_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, ptw_nogc: Val, nhr_ctx: Val, bclo_seen: Val, bclo_acc: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
+    if hfuncs.is_none() {
+        vec![mod_, sst, sdefs, true, bclo_seen, bclo_acc, rt_acc]
+    } else {
+        let it = head(hfuncs);
+        let afn3 = if al_eq(head(it), sym("ptw-l")) {
+            xa_air_opt_l_fn_post((if kd_ctx.is_none() { tail(it) } else { xa_air_opt_kd_apply_one(tail(it), kd_ctx) }))
+        } else {
+            {
+                let l0 = xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds);
+                xa_air_opt_l_fn((if kd_ctx.is_none() { l0 } else { xa_air_opt_kd_apply_one(l0, kd_ctx) }))
+            }
+        };
+        let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
+        let res = xa_be_x64_compile_fn_with_facts_nhr(
+            afn4,
+            fn_lbl_map,
+            data_map,
+            mod_,
+            None,
+            None,
+            target,
+            None,
+            ptw_nogc,
+            nhr_ctx
+        );
+        if al_truthy(&(xa_air_err_p(res))) {
+            panic!("{}", tail(res));
+        } else {
+            let payload = tail(res);
+            let ir_list = nth(0, payload);
+            let new_mod = nth(1, payload);
+            let opt0 = xa_peephole_o2(ir_list);
+            let nq = xa_cmod_xcmquos(new_mod);
+            let qsl = if al_eq(nq, xa_cmod_xcmquos(mod_)) {
+                None
+            } else {
+                xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod_), new_mod, None)
+            };
+            let opt = (if qsl.is_none() { opt0 } else { xa_qs_rewrite_ir(opt0, qsl, None) });
+            let streamed = xa_par_stream_fn(opt, sst, sdefs);
+            xa_air_m4b_par_fused_stream_jit_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx)
         }
     }
 }
@@ -1205,6 +1288,8 @@ fn xa_air_m4b_par_fused_be_loop(lfuncs: Val, fn_lbl_map: Val, data_map: Val, mod
 fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, ptw_nogc: Val, nhr_ctx: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
     if hfuncs.is_none() {
         vec![mod_, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
+    } else if al_truthy(&(jit_p)) {
+        xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_map, mod_, sst, sdefs, target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx)
     } else {
         let it = head(hfuncs);
         let afn3 = if al_eq(head(it), sym("ptw-l")) {
@@ -1220,25 +1305,17 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
         let blks = xa_air_fn_blocks(afn3);
         let nb = xa_air_v_nblks(blks);
-        let fn_refs = (if al_truthy(&(jit_p)) { None } else { xa_air_rt_shake_scan_blks(blks, 0, nb, None) });
-        let br = if al_truthy(&(jit_p)) {
-            cons(bclo_seen, bclo_acc)
-        } else {
-            xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
-        };
+        let fn_refs = xa_air_rt_shake_scan_blks(blks, 0, nb, None);
+        let br = xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc);
         let nb_seen = head(br);
         let nb_acc = tail(br);
-        let jit1 = if al_truthy(&(jit_p)) {
-            jit_p
-        } else {
-            al_or(
-                xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
-                || al_or(
-                    xa_air_m4b_any_full_runtime_ref_p(fn_refs),
-                    || xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
-                )
+        let jit1 = al_or(
+            xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
+            || al_or(
+                xa_air_m4b_any_full_runtime_ref_p(fn_refs),
+                || xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
             )
-        };
+        );
         let rr = if al_truthy(&(jit1)) {
             cons(rt_seen, rt_acc)
         } else {
@@ -1263,12 +1340,15 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
             let opt0 = xa_peephole_o2(ir_list);
-            let qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(mod_), new_mod, None);
+            let nq = xa_cmod_xcmquos(new_mod);
+            let qsl = if al_eq(nq, xa_cmod_xcmquos(mod_)) {
+                None
+            } else {
+                xa_qs_new_lbls(nq, xa_cmod_xcmquos(mod_), new_mod, None)
+            };
             let opt = (if qsl.is_none() { opt0 } else { xa_qs_rewrite_ir(opt0, qsl, None) });
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
-            let nsst = head(streamed);
-            let nsdefs = tail(streamed);
-            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
+            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
         }
     }
 }
@@ -2414,6 +2494,37 @@ pub fn xa_air_lpt_strip_loads(wbuckets: Val, acc: Val) -> Val {
     }
 }
 
+/// Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`.
+// local
+// !unique: loads: !i64-vec, bmap: !map
+fn xa_air_lpt_scan_u(witems: Val, loads: Vec<i64>, bmap: HashMap<Val, Val>, i: i64, k: i64, bi: i64, bv: i64) -> Val {
+    if (i >= k) {
+        let wi = head(witems);
+        let nw = al_wrap((bv + head(wi)));
+        let cur = bmap.get(bi);
+        xa_air_lpt_assign_u(tail(witems), i64_vec_set(loads, bi, nw), map_put(bmap, bi, cons(tail(wi), cur)), k)
+    } else {
+        let v = al_vec_ref(loads, i);
+        if (v < bv) {
+            xa_air_lpt_scan_u(witems, loads, bmap, al_wrap((i + 1)), k, i, v)
+        } else {
+            xa_air_lpt_scan_u(witems, loads, bmap, al_wrap((i + 1)), k, bi, bv)
+        }
+    }
+}
+
+/// Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates.
+// local
+// !unique: loads: !i64-vec, bmap: !map
+fn xa_air_lpt_assign_u(witems: Val, loads: Vec<i64>, bmap: HashMap<Val, Val>, k: i64) -> Val {
+    if witems.is_none() {
+        cons(loads, bmap)
+    } else {
+        let v0 = loads[0];
+        xa_air_lpt_scan_u(witems, loads, bmap, 1, k, 0, v0)
+    }
+}
+
 /// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 pub fn xa_air_lpt_partition(witems: Val, nchunks: Val) -> Val {
     if witems.is_none() {
@@ -2422,15 +2533,20 @@ pub fn xa_air_lpt_partition(witems: Val, nchunks: Val) -> Val {
         let n = xa_list_len(witems);
         let k = (if (n < nchunks) { n } else { nchunks });
         let sorted = xa_air_wsort_desc(witems);
-        let res = xa_air_lpt_assign(sorted, vec![0; (k) as usize], HashMap::new(), k);
+        let loads: Vec<i64> = vec![0; (k) as usize]; // !unique
+        let bmap: HashMap<Val, Val> = HashMap::new(); // !unique
+        let res = xa_air_lpt_assign_u(sorted, loads, bmap, k);
         let raw_b = xa_air_lpt_collect(head(res), tail(res), 0, k, None);
         xa_air_lpt_strip_loads(xa_air_wsort_desc(raw_b), None)
     }
 }
 
-/// Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+/// Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+/// L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
 pub fn xa_air_choose_nchunks(n: Val, unified_jit_p: Val) -> Val {
-    if (n >= 256) {
+    if (al_truthy(&(unified_jit_p)) && (n >= 4096)) {
+        64
+    } else if (n >= 256) {
         16
     } else if (n >= 48) {
         if al_truthy(&(unified_jit_p)) {

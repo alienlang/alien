@@ -18,21 +18,35 @@
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 (def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
+;; Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+;; cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+(def- xa-qs-cells-walk (x stk (n i64)) -> i64
+  (cond
+    ((pairp x)
+     (let ((hd (car x)) (tl (cdr x)))
+       (cond
+         ((xa-qs-marker-p hd) -1)
+         ((pairp hd)
+          (cond
+            ((pairp tl) (xa-qs-cells-walk hd (cons tl stk) (fx+ n 1)))
+            ((or (null tl) (numberp tl) (f64p tl) (stringp tl) (symbolp tl))
+             (xa-qs-cells-walk hd stk (fx+ n 1)))
+            (t -1)))
+         ((or (null hd) (numberp hd) (f64p hd) (stringp hd) (symbolp hd))
+          (cond
+            ((pairp tl) (xa-qs-cells-walk tl stk (fx+ n 1)))
+            ((or (null tl) (numberp tl) (f64p tl) (stringp tl) (symbolp tl))
+             (if (null stk) (fx+ n 1) (xa-qs-cells-walk (car stk) (cdr stk) (fx+ n 1))))
+            (t -1)))
+         (t -1))))
+    ((or (null x) (numberp x) (f64p x) (stringp x) (symbolp x))
+     (if (null stk) n (xa-qs-cells-walk (car stk) (cdr stk) n)))
+    (t -1)))
+
 ;; Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 ;; numbers, strings, symbols); -1 at the first vector or map literal or other value.
 (def xa-qs-cells-loop (stk n)
-  (if (null stk)
-    n
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((null x) (xa-qs-cells-loop rem n))
-        ((pairp x)
-         (if (xa-qs-marker-p (car x))
-           -1
-           (xa-qs-cells-loop (cons (car x) (cons (cdr x) rem)) (fx+ n 1))))
-        ((or (numberp x) (f64p x) (stringp x) (symbolp x)) (xa-qs-cells-loop rem n))
-        (t -1)))))
+  (if (null stk) n (xa-qs-cells-walk (car stk) (cdr stk) n)))
 
 ;; True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
 ;; `xa-qs-min-cells` cells.
@@ -747,7 +761,8 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt0 (xa-peephole-o2 ir-list))
-               (qsl (xa-qs-new-lbls (xa-cmod-xcmquos new-mod) (xa-cmod-xcmquos mod) new-mod nil))
+               (nq (xa-cmod-xcmquos new-mod))
+               (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
                (streamed (xa-par-stream-fn opt sst sdefs))
                (nsst (car streamed))
@@ -755,32 +770,18 @@
           (xa-air-m4b-par-fused-be-loop (cdr lfuncs) fn-lbl-map data-map
             (xa-par-reset-code new-mod) nsst nsdefs target nogc-fns nhr-ctx))))))
 
-;; Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
-;; codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
-(def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc nhr-ctx
-                                        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
+;; Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+;; runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+(def- xa-air-m4b-par-fused-stream-jit-loop (hfuncs data-kinds fn-lbl-map data-map mod sst sdefs target ptw-nogc nhr-ctx
+                                            bclo-seen bclo-acc rt-acc pctx kd-ctx)
   (if (null hfuncs)
-    (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
+    (list mod sst sdefs t bclo-seen bclo-acc rt-acc)
     (let* ((it (car hfuncs))
            (afn3 (if (eq (car it) 'ptw-l)
-                   (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
-                   (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
+                   (xa-air-opt-l-fn-post (if (null kd-ctx) (cdr it) (xa-air-opt-kd-apply-one (cdr it) kd-ctx)))
+                   (let ((l0 (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds)))
+                     (xa-air-opt-l-fn (if (null kd-ctx) l0 (xa-air-opt-kd-apply-one l0 kd-ctx))))))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
-           (blks (xa-air-fn-blocks afn3))
-           (nb (xa-air-v-nblks blks))
-           (fn-refs (if jit-p nil (xa-air-rt-shake-scan-blks blks 0 nb nil)))
-           (br (if jit-p
-                 (cons bclo-seen bclo-acc)
-                 (xa-air-rt-collect-blks-bclos blks 0 nb bclo-tbl bclo-seen bclo-acc)))
-           (nb-seen (car br))
-           (nb-acc (cdr br))
-           (jit1 (or jit-p
-                     (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn3))
-                     (xa-air-m4b-any-full-runtime-ref-p fn-refs)
-                     (xa-air-m4b-any-full-rt-until-p nb-acc bclo-acc)))
-           (rr (if jit1
-                 (cons rt-seen rt-acc)
-                 (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
            (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
@@ -788,13 +789,54 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt0 (xa-peephole-o2 ir-list))
-               (qsl (xa-qs-new-lbls (xa-cmod-xcmquos new-mod) (xa-cmod-xcmquos mod) new-mod nil))
+               (nq (xa-cmod-xcmquos new-mod))
+               (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
-               (streamed (xa-par-stream-fn opt sst sdefs))
-               (nsst (car streamed))
-               (nsdefs (cdr streamed)))
-          (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
-            (xa-par-reset-code new-mod) nsst nsdefs target ptw-nogc nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx))))))
+               (streamed (xa-par-stream-fn opt sst sdefs)))
+          (xa-air-m4b-par-fused-stream-jit-loop (cdr hfuncs) data-kinds fn-lbl-map data-map
+            (xa-par-reset-code new-mod) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx
+            bclo-seen bclo-acc rt-acc pctx kd-ctx))))))
+
+;; Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+;; codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
+(def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc nhr-ctx
+                                        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
+  (cond
+    ((null hfuncs) (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc))
+    (jit-p
+     (xa-air-m4b-par-fused-stream-jit-loop hfuncs data-kinds fn-lbl-map data-map mod sst sdefs target ptw-nogc nhr-ctx
+       bclo-seen bclo-acc rt-acc pctx kd-ctx))
+    (t
+     (let* ((it (car hfuncs))
+            (afn3 (if (eq (car it) 'ptw-l)
+                    (xa-air-opt-l-fn-post (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                    (xa-air-opt-l-fn (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx))))
+            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
+            (blks (xa-air-fn-blocks afn3))
+            (nb (xa-air-v-nblks blks))
+            (fn-refs (xa-air-rt-shake-scan-blks blks 0 nb nil))
+            (br (xa-air-rt-collect-blks-bclos blks 0 nb bclo-tbl bclo-seen bclo-acc))
+            (nb-seen (car br))
+            (nb-acc (cdr br))
+            (jit1 (or (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn3))
+                      (xa-air-m4b-any-full-runtime-ref-p fn-refs)
+                      (xa-air-m4b-any-full-rt-until-p nb-acc bclo-acc)))
+            (rr (if jit1
+                  (cons rt-seen rt-acc)
+                  (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
+            (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
+       (if (xa-air-err-p res)
+         (error (cdr res))
+         (let* ((payload (cdr res))
+                (ir-list (nth 0 payload))
+                (new-mod (nth 1 payload))
+                (opt0 (xa-peephole-o2 ir-list))
+                (nq (xa-cmod-xcmquos new-mod))
+                (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
+                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
+                (streamed (xa-par-stream-fn opt sst sdefs)))
+           (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
+             (xa-par-reset-code new-mod) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx)))))))
 
 ;; Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
 (def- xa-air-m4b-union-sets (a b)
@@ -1474,6 +1516,25 @@
     (reverse acc)
     (xa-air-lpt-strip-loads (cdr wbuckets) (cons (cdr (car wbuckets)) acc))))
 
+;; Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`.
+(def- xa-air-lpt-scan-u (witems (loads !i64-vec) (bmap !map) (i i64) (k i64) (bi i64) (bv i64))
+  (if (fx>= i k)
+    (let* ((wi (car witems))
+           (nw (fx+ bv (car wi)))
+           (cur (get bmap bi)))
+      (xa-air-lpt-assign-u (cdr witems) (i64-vec-set loads bi nw) (put bmap bi (cons (cdr wi) cur)) k))
+    (let ((v (i64-vec-ref loads i)))
+      (if (fx< v bv)
+        (xa-air-lpt-scan-u witems loads bmap (fx+ i 1) k i v)
+        (xa-air-lpt-scan-u witems loads bmap (fx+ i 1) k bi bv)))))
+
+;; Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates.
+(def- xa-air-lpt-assign-u (witems (loads !i64-vec) (bmap !map) (k i64))
+  (if (null witems)
+    (cons loads bmap)
+    (let ((v0 (i64-vec-ref loads 0)))
+      (xa-air-lpt-scan-u witems loads bmap 1 k 0 v0))))
+
 ;; Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 (def xa-air-lpt-partition (witems nchunks)
   (if (null witems)
@@ -1481,13 +1542,17 @@
     (let* ((n (xa-list-len witems))
            (k (if (fx< n nchunks) n nchunks))
            (sorted (xa-air-wsort-desc witems))
-           (res (xa-air-lpt-assign sorted (i64-vec-make k 0) (map) k))
+           ((loads !i64-vec) (i64-vec-make k 0))
+           ((bmap !map) (map))
+           (res (xa-air-lpt-assign-u sorted loads bmap k))
            (raw-b (xa-air-lpt-collect (car res) (cdr res) 0 k nil)))
       (xa-air-lpt-strip-loads (xa-air-wsort-desc raw-b) nil))))
 
-;; Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+;; Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+;; L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
 (def xa-air-choose-nchunks (n unified-jit-p)
   (cond
+    ((and unified-jit-p (fx>= n 4096)) 64)
     ((fx>= n 256) 16)
     ((fx>= n 48) (if unified-jit-p 11 12))
     (unified-jit-p 7)
