@@ -166,9 +166,43 @@
          (enc-ok (round-trip (lz4-many-matches (strbuf-new 40000) 0 6000))))
     (and dec-ok enc-ok)))
 
+;; Encodes an LZ4 length extension (n >= 0) as 255-byte runs plus a final byte.
+(def- len-ext ((n i64)) -> str
+  (if (fx< n 255) (bytes-byte n) (cat (bytes-byte 255) (len-ext (fx- n 255)))))
+
+;; One sequence of d literals plus a 5000-byte match at offset d, then 5 final literals.
+(def- period-block ((pat str)) -> str
+  (let ((d (len pat)))
+    (cat (bytes-byte (fxor (fxshl (if (fx< d 15) d 15) 4) 15)) (if (fx< d 15) "" (len-ext (fx- d 15)))
+         pat (bytes-byte (fxand d 255)) (bytes-byte (fxshr d 8)) (len-ext (fx- 5000 19)) (hex "50565758595a"))))
+
+;; Builds n 64 KiB frame blocks, each compressed independently by the encoder.
+(def- many-blocks ((i i64) (n i64) (acc str) (raw str)) -> (values str str)
+  (if (fx>= i n) (values acc raw)
+    (let* ((chunk (repeat-bytes (cat "block-" (str i) " lz4 frame growth ") 2700))
+           (c (sub chunk 0 65536))
+           (z (match (l/block-compress c) ((res/Ok z) z) ((res/Err e) (error e)))))
+      (many-blocks (fx+ i 1) n (cat acc (bytes-u32 (len z)) z) (cat raw c)))))
+
+;; Pins long overlapping match copies (dist 1..3, 4, 7, 1000), >= 64-byte literal runs, and output growth
+;; across 96 frame blocks of 64 KiB (growth must stay geometric, not one block bound per reallocation).
+(def- bulk-copy-growth () -> bool
+  (let* ((lit (repeat-bytes "0123456789abcdefghij" 15))
+         (lit-blk (cat (hex "f4") (len-ext (fx- 300 15)) lit (hex "2c01") (hex "50") "VWXYZ")))
+    (bind (body raw) (many-blocks 0 96 "" "")
+      (and (expect "dist 1 fill" (l/block-decompress (period-block "q")) (cat (repeat-bytes "q" 5001) "VWXYZ"))
+           (expect "dist 2 copy" (l/block-decompress (period-block "ab")) (cat (sub (repeat-bytes "ab" 2501) 0 5002) "VWXYZ"))
+           (expect "dist 3 copy" (l/block-decompress (period-block "abc")) (cat (sub (repeat-bytes "abc" 1668) 0 5003) "VWXYZ"))
+           (expect "dist 4 copy" (l/block-decompress (period-block "abcd")) (cat (sub (repeat-bytes "abcd" 1251) 0 5004) "VWXYZ"))
+           (expect "dist 7 copy" (l/block-decompress (period-block "abcdefg")) (cat (sub (repeat-bytes "abcdefg" 716) 0 5007) "VWXYZ"))
+           (expect "dist 1000 copy" (l/block-decompress (period-block (repeat-bytes "0123456789" 100)))
+                   (cat (sub (repeat-bytes "0123456789" 600) 0 6000) "VWXYZ"))
+           (expect "300-byte literal run" (l/block-decompress lit-blk) (cat lit (sub lit 0 8) "VWXYZ"))
+           (expect "96 x 64 KiB blocks" (l/frame-decompress (cat (header 96 "") body (bytes-u32 0))) raw)))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))

@@ -580,7 +580,11 @@
                      (match (y/yaml-to-json-str v) ((res/Ok js) (ok-yval? (y/yaml-parse-opts js o128) v)) (_ nil))
                      (match (y/yaml-to-json v) ((res/Ok jv) (ok-yval? (y/yaml-from-json jv) v)) (_ nil))))
                (_ nil))
-             (match (y/yaml-parse anc-mrg) ((res/Ok _) t) (_ nil)))))))
+             (match (y/yaml-parse anc-mrg) ((res/Ok _) t) (_ nil))
+             ;; L1: flow-map fast path checks rn/en node-by-node so expanded-node errors match HEAD.
+             (let ((o-en (y/yaml-opts 67108864 2 6 6 4096 nil)))
+               (err-has? (y/yaml-parse-opts "true: &an v\nk6: *an\ntrue: {a: 1, a: 2}\nk1: n\n" o-en)
+                         "maximum expanded node count exceeded")))))))
 
 ;; Exercises real 64 MiB parse, emit, and H2 error-truncation ceilings without raising LispError.
 (def main-caps () -> str

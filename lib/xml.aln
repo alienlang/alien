@@ -149,6 +149,10 @@
   (def- name-char-non-ascii? ((cp i64)) -> bool
     (or (name-start? cp) (fx= cp 183) (and (fx>= cp 768) (fx<= cp 879)) (and (fx>= cp 8255) (fx<= cp 8256))))
 
+  ;; Broadcasts a byte over the seven lanes of a 56-bit fixnum word (zero BigInt allocation).
+  (defmacro swar7 (b)
+    (* b 282578800148737))
+
   ;; Scan the continuation of an XML Name up to 4 ASCII bytes per iteration with zero redundant LUT reloads.
   (def- name-tail ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (fx>= i n) i
@@ -233,10 +237,6 @@
                (if (fx< cp 0) (values -1 "xml: invalid character reference" 0) (values cp "" nxt)))))
           (t (values -1 "xml: unknown or unterminated entity reference" 0))))))
 
-  ;; Broadcasts a byte over the seven lanes of a word that always fits an Alien fixnum.
-  (defmacro swar7 (b)
-    (* b 282578800148737))
-
   ;; Scalar tail for raw sections (comments/CDATA/PIs) starting at i.
   (def- plain-end-raw-tail ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
@@ -247,11 +247,11 @@
           (t (bind (cp size) (scalar s i n b)
                (if (char? cp) (plain-end-raw-tail s (fx+ i size) n) -1)))))))
 
-  ;; SWAR7 + i64-ctz scanner for raw sections (comments/CDATA/PIs): stops on CR, invalid control/UTF-8, or end.
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for raw sections (comments/CDATA/PIs): stops on CR, bad ctrl/UTF-8, or n.
   (def- plain-end-raw ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 7) n)
       (let* ((w (bytes-u56-at s i))
-             (m (fxand (fxor (fx- w (swar7 32)) w) (swar7 128))))
+             (m (fxand (fxor w (fxxor (fx+ w (swar7 96)) -1)) (swar7 128))))
         (if (fx= m 0)
           (plain-end-raw s (fx+ i 7) n)
           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
@@ -275,27 +275,59 @@
           (t (bind (cp size) (scalar s i n b)
                (if (char? cp) (plain-end-text-tail s (fx+ i size) n) -1)))))))
 
-  ;; Scans seven text bytes at once via SWAR7 + i64-ctz, jumping straight to the first special/non-ASCII byte.
-  (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
+  ;; Fast skip over leading indent whitespace (LF, TAB, SP) common between pretty-printed XML elements.
+  (def- skip-text-indent ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 10) (fx= b 9)) (skip-text-indent s (fx+ i 1) n) i))))
+
+  ;; Pre-allocated indent XText nodes (created once per document) to avoid heap churn on pretty-printed XML.
+  (struct IndentPool (i0 XmlNode) (i2 XmlNode) (i4 XmlNode) (i6 XmlNode) (i8 XmlNode))
+
+  ;; Allocates the 5 common indent XText nodes once per xml-parse call.
+  (def- make-indents () -> IndentPool
+    (make-indentpool (XText "\n") (XText "\n  ") (XText "\n    ") (XText "\n      ") (XText "\n        ")))
+
+  ;; Looks up a shared indent XText node for 0, 2, 4, 6, or 8 spaces after LF.
+  (def- indent-at ((ind IndentPool) (sp i64)) -> XmlNode
+    (case sp
+      ((0) (indentpool-i0 ind))
+      ((2) (indentpool-i2 ind))
+      ((4) (indentpool-i4 ind))
+      ((6) (indentpool-i6 ind))
+      (else (indentpool-i8 ind))))
+
+  ;; Skip a run of ASCII spaces (byte 32) starting at i, returning first non-space offset.
+  (def- skip-spaces ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32)) (skip-spaces s (fx+ i 1) n) i))
+
+  ;; Scans 7 text bytes per iteration via borrow-free SWAR7 + i64-ctz (strictly self-tail-recursive for Wasm32 O(1) stack).
+  (def- plain-end-text-loop ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 7) n)
       (let* ((w (bytes-u56-at s i))
-             (mc (fxor (fx- w (swar7 32)) w))
-             (x1 (fxxor w (swar7 38))) (h1 (fxand (fx- x1 (swar7 1)) (fxxor x1 -1)))
-             (x2 (fxxor w (swar7 60))) (h2 (fxand (fx- x2 (swar7 1)) (fxxor x2 -1)))
-             (x3 (fxxor w (swar7 93))) (h3 (fxand (fx- x3 (swar7 1)) (fxxor x3 -1)))
-             (m (fxand (fxor (fxor mc h1) (fxor h2 h3)) (swar7 128))))
+             (a0 (fx+ w (swar7 96)))
+             (a1 (fx+ (fxxor w (swar7 38)) (swar7 127)))
+             (a2 (fx+ (fxxor w (swar7 60)) (swar7 127)))
+             (a3 (fx+ (fxxor w (swar7 93)) (swar7 127)))
+             (m (fxand (fxor w (fxxor (fxand (fxand a0 a1) (fxand a2 a3)) -1)) (swar7 128))))
         (if (fx= m 0)
-          (plain-end-text s (fx+ i 7) n)
-          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
-                 (b (byte s hit)))
+          (plain-end-text-loop s (fx+ i 7) n)
+          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s hit)))
             (cond
               ((or (fx= b 60) (fx= b 38) (fx= b 13)) hit)
-              ((fx= b 93) (if (string-eq-at s hit "]]>") -2 (plain-end-text s (fx+ hit 1) n)))
-              ((or (fx= b 9) (fx= b 10)) (plain-end-text s (fx+ hit 1) n))
+              ((fx= b 93) (if (string-eq-at s hit "]]>") -2 (plain-end-text-loop s (fx+ hit 1) n)))
+              ((or (fx= b 9) (fx= b 10)) (plain-end-text-loop s (fx+ hit 1) n))
               ((fx< b 128) -1)
               (t (bind (cp size) (scalar s hit n b)
-                   (if (char? cp) (plain-end-text s (fx+ hit size) n) -1)))))))
+                   (if (char? cp) (plain-end-text-loop s (fx+ hit size) n) -1)))))))
       (plain-end-text-tail s i n)))
+
+  ;; Scans XML element text starting at i, fast-skipping leading LF/SP/TAB indentation before SWAR7.
+  (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 10))
+      (let ((j (skip-text-indent s (fx+ i 1) n)))
+        (if (and (fx< j n) (fx= (byte s j) 60)) j (plain-end-text-loop s j n)))
+      (plain-end-text-loop s i n)))
 
   ;; Scalar tail for quoted attribute values starting at i.
   (def- plain-end-attr-tail ((s str) (i i64) (n i64) (q i64) (mq i64)) -> i64
@@ -307,19 +339,18 @@
           (t (bind (cp size) (scalar s i n b)
                (if (char? cp) (plain-end-attr-tail s (fx+ i size) n q mq) -1)))))))
 
-  ;; SWAR7 + i64-ctz scanner for quoted attribute values (q is 34 or 39, mq is swar7(q)).
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for quoted attribute values (strictly self-tail-recursive).
   (def- plain-end-attr ((s str) (i i64) (n i64) (q i64) (mq i64)) -> i64
     (if (fx<= (fx+ i 7) n)
       (let* ((w (bytes-u56-at s i))
-             (mc (fxor (fx- w (swar7 32)) w))
-             (x1 (fxxor w mq)) (h1 (fxand (fx- x1 (swar7 1)) (fxxor x1 -1)))
-             (x2 (fxxor w (swar7 38))) (h2 (fxand (fx- x2 (swar7 1)) (fxxor x2 -1)))
-             (x3 (fxxor w (swar7 60))) (h3 (fxand (fx- x3 (swar7 1)) (fxxor x3 -1)))
-             (m (fxand (fxor (fxor mc h1) (fxor h2 h3)) (swar7 128))))
+             (a0 (fx+ w (swar7 96)))
+             (a1 (fx+ (fxxor w mq) (swar7 127)))
+             (a2 (fx+ (fxxor w (swar7 38)) (swar7 127)))
+             (a3 (fx+ (fxxor w (swar7 60)) (swar7 127)))
+             (m (fxand (fxor w (fxxor (fxand (fxand a0 a1) (fxand a2 a3)) -1)) (swar7 128))))
         (if (fx= m 0)
           (plain-end-attr s (fx+ i 7) n q mq)
-          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
-                 (b (byte s hit)))
+          (let* ((hit (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s hit)))
             (cond
               ((or (fx= b q) (fx= b 38) (fx= b 60) (fx= b 13) (fx= b 9) (fx= b 10)) hit)
               ((fx< b 128) -1)
@@ -456,20 +487,31 @@
              (if (fx< stop 0) (values nil "xml: unterminated PI" 0 0)
                (read-raw s body stop 2 left 2 (sub s start end))))))))
 
-  ;; Accept whitespace around = but require single or double quotes around the value.
+  ;; Accept whitespace around = (with 0-ws inline fast path for attr="...") and require single or double quotes.
   (def- read-attr-value ((s str) (i i64) (n i64)) -> (values bool str i64)
-    (let ((j (skip-s s i n)))
-      (if (or (fx>= j n) (not (fx= (byte s j) 61))) (values nil "xml: expected = after attribute name" 0)
-        (let* ((q-at (skip-s s (fx+ j 1) n))
-               (q (if (fx< q-at n) (byte s q-at) -1)))
-          (if (or (fx= q 34) (fx= q 39)) (read-body s (fx+ q-at 1) n q)
-            (values nil "xml: expected quoted attribute value" 0))))))
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 61))
+      (let ((q0 (byte s (fx+ i 1))))
+        (if (or (fx= q0 34) (fx= q0 39))
+          (read-body s (fx+ i 2) n q0)
+          (let* ((q-at (skip-s s (fx+ i 1) n))
+                 (q (if (fx< q-at n) (byte s q-at) -1)))
+            (if (or (fx= q 34) (fx= q 39)) (read-body s (fx+ q-at 1) n q)
+              (values nil "xml: expected quoted attribute value" 0)))))
+      (let ((j (skip-s s i n)))
+        (if (or (fx>= j n) (not (fx= (byte s j) 61))) (values nil "xml: expected = after attribute name" 0)
+          (let* ((q-at (skip-s s (fx+ j 1) n))
+                 (q (if (fx< q-at n) (byte s q-at) -1)))
+            (if (or (fx= q 34) (fx= q 39)) (read-body s (fx+ q-at 1) n q)
+              (values nil "xml: expected quoted attribute value" 0)))))))
 
-  ;; Match the known opening name without allocating a second copy of it.
+  ;; Match the known opening name without allocating a second copy, fast-pathing zero-whitespace `</name>`.
   (def- close-end ((s str) (i i64) (n i64) (name str)) -> i64
     (if (not (string-eq-at s i name)) -1
-      (let ((j (skip-s s (fx+ i (len name)) n)))
-        (if (and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1) -1))))
+      (let ((k (fx+ i (len name))))
+        (if (and (fx< k n) (fx= (byte s k) 62))
+          (fx+ k 1)
+          (let ((j (skip-s s k n)))
+            (if (and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1) -1))))))
 
   ;; Merge text across discarded nodes and converted CDATA to make the DOM round-trippable.
   (def- flush-text ((pending (list str)) (children (list XmlNode))) -> (list XmlNode)
@@ -503,13 +545,15 @@
   (def- attrs-to-map ((rev (list XmlAttr)) (acc (map str bool))) -> (map str bool)
     (if (null rev) acc (attrs-to-map (cdr rev) (put acc (xmlattr-name (car rev)) t))))
 
-  ;; Accumulate up to 8 ordered unique attributes without allocating a HAMT map; promotes to read-attrs-map beyond 8.
+  ;; Accumulate up to 8 ordered unique attributes using an inline plain-end-attr fast path.
   (def- read-attrs-small ((s str) (i i64) (n i64) (left i64) (remaining i64) (cnt i64) (rev (list XmlAttr)))
     -> (values bool (list XmlAttr) str i64 i64)
-    (let* ((j (skip-s s i n))
+    (let* ((j (if (and (fx< i n) (fx= (byte s i) 32))
+                (let ((j0 (fx+ i 1))) (if (and (fx< j0 n) (not (ws? (byte s j0)))) j0 (skip-s s j0 n)))
+                (skip-s s i n)))
            (b (if (fx< j n) (byte s j) -1)))
       (cond
-        ((or (fx= b 62) (fx= b 47)) (values t (reverse rev) "" j left))
+        ((or (fx= b 62) (fx= b 47)) (values t (if (or (null rev) (null (cdr rev))) rev (reverse rev)) "" j left))
         ((fx= i j) (values nil nil "xml: expected whitespace before attribute" 0 0))
         ((fx= remaining 0) (values nil nil "xml: element exceeds max-attrs" 0 0))
         ((fx= left 0) (values nil nil "xml: input exceeds max-nodes" 0 0))
@@ -518,14 +562,20 @@
            (if (fx= j k) (values nil nil "xml: invalid attribute name" 0 0)
              (let ((key (sub s j k)))
                (if (attr-in-list? rev key) (values nil nil "xml: duplicate attribute" 0 0)
-                 (bind (ok value end) (read-attr-value s k n)
-                   (if (not ok) (values nil nil value 0 0)
-                     (let ((rev1 (cons (make-xmlattr key value) rev))
-                           (cnt1 (fx+ cnt 1)))
-                       (if (fx< cnt1 8)
-                         (read-attrs-small s (fx+ end 1) n (fx- left 1) (fx- remaining 1) cnt1 rev1)
-                         (read-attrs-map s (fx+ end 1) n (fx- left 1) (fx- remaining 1)
-                           (attrs-to-map rev1 (make-map)) rev1)))))))))))))
+                 (let* ((q0 (if (and (fx< (fx+ k 1) n) (fx= (byte s k) 61)) (byte s (fx+ k 1)) -1))
+                        (ve (if (or (fx= q0 34) (fx= q0 39))
+                              (plain-end-attr s (fx+ k 2) n q0 (if (fx= q0 34) (swar7 34) (swar7 39))) -1)))
+                   (bind (ok value end)
+                     (if (and (fx>= ve 0) (fx< ve n) (fx= (byte s ve) q0))
+                       (let ((vs (fx+ k 2))) (values t (if (fx= vs ve) "" (sub s vs ve)) ve))
+                       (read-attr-value s k n))
+                     (if (not ok) (values nil nil value 0 0)
+                       (let ((rev1 (cons (make-xmlattr key value) rev))
+                             (cnt1 (fx+ cnt 1)))
+                         (if (fx< cnt1 8)
+                           (read-attrs-small s (fx+ end 1) n (fx- left 1) (fx- remaining 1) cnt1 rev1)
+                           (read-attrs-map s (fx+ end 1) n (fx- left 1) (fx- remaining 1)
+                             (attrs-to-map rev1 (make-map)) rev1))))))))))))))
 
   ;; Accumulate > 8 ordered unique attributes backed by a HAMT map for O(1) duplicate checks.
   (def- read-attrs-map ((s str) (i i64) (n i64) (left i64) (remaining i64) (seen (map str bool)) (rev (list XmlAttr)))
@@ -533,7 +583,7 @@
     (let* ((j (skip-s s i n))
            (b (if (fx< j n) (byte s j) -1)))
       (cond
-        ((or (fx= b 62) (fx= b 47)) (values t (reverse rev) "" j left))
+        ((or (fx= b 62) (fx= b 47)) (values t (if (or (null rev) (null (cdr rev))) rev (reverse rev)) "" j left))
         ((fx= i j) (values nil nil "xml: expected whitespace before attribute" 0 0))
         ((fx= remaining 0) (values nil nil "xml: element exceeds max-attrs" 0 0))
         ((fx= left 0) (values nil nil "xml: input exceeds max-nodes" 0 0))
@@ -547,7 +597,7 @@
                      (read-attrs-map s (fx+ end 1) n (fx- left 1) (fx- remaining 1)
                        (put seen key t) (cons (make-xmlattr key value) rev))))))))))))
 
-  ;; Parses an opening start-tag `<name attrs>` or `<name attrs/>` in O(1) stack.
+  ;; Parses an opening start-tag `<name attrs>` or `<name attrs/>` in O(1) stack with 0-attr fast path.
   ;; Returns (values kind msg-or-name attrs next-pos left) with kind: 0=err, 1=self-closing, 2=open.
   (def- open-elem-tag ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64))
     -> (values i64 str (list XmlAttr) i64 i64)
@@ -556,24 +606,28 @@
       (let* ((start (fx+ i 1)) (end (name-end s start n)))
         (if (fx= start end)
           (values 0 "xml: invalid element name" nil 0 0)
-          (let ((name (sub s start end)))
-            (bind (aok attrs aerr j left1)
-              (if (and (fx< end n) (ws? (byte s end)))
-                (read-attrs-small s end n left (xmlopts-attrs o) 0 nil)
-                (values t nil "" end left))
-              (if (not aok)
-                (values 0 aerr nil 0 0)
-                (let ((b (if (fx< j n) (byte s j) -1)))
-                  (cond
-                    ((fx= b 62) (values 2 name attrs (fx+ j 1) left1))
-                    ((and (fx= b 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62))
-                     (values 1 name attrs (fx+ j 2) left1))
-                    (t (values 0 "xml: malformed start tag" nil 0 0)))))))))))
+          (let ((name (sub s start end))
+                (eb (if (fx< end n) (byte s end) -1)))
+            (cond
+              ((fx= eb 62) (values 2 name nil (fx+ end 1) left))
+              ((and (fx= eb 47) (fx< (fx+ end 1) n) (fx= (byte s (fx+ end 1)) 62))
+               (values 1 name nil (fx+ end 2) left))
+              ((ws? eb)
+               (bind (aok attrs aerr j left1) (read-attrs-small s end n left (xmlopts-attrs o) 0 nil)
+                 (if (not aok)
+                   (values 0 aerr nil 0 0)
+                   (let ((b (if (fx< j n) (byte s j) -1)))
+                     (cond
+                       ((fx= b 62) (values 2 name attrs (fx+ j 1) left1))
+                       ((and (fx= b 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62))
+                        (values 1 name attrs (fx+ j 2) left1))
+                       (t (values 0 "xml: malformed start tag" nil 0 0)))))))
+              (t (values 0 "xml: malformed start tag" nil 0 0))))))))
 
   ;; Self-tail-recursive mixed-content parser using an explicit ElemFrame stack (O(1) Wasm32 stack at any depth).
-  (def- parse-elem-loop ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
-    (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str)) (st (list ElemFrame)))
-    -> (values (? XmlNode) str i64 i64)
+  ;; Reuses pre-allocated indent XText nodes (ind) and inlines plain text / zero-attr leaf <name>text</name> fast paths.
+  (def- parse-elem-loop ((s str) (i i64) (n i64) (o XmlOpts) (ind IndentPool) (depth i64) (left i64) (name str)
+    (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str)) (st (list ElemFrame))) -> (values (? XmlNode) str i64 i64)
     (if (fx>= i n)
       (values nil "xml: missing closing tag" 0 0)
       (let ((b (byte s i)))
@@ -581,30 +635,50 @@
           ((not (fx= b 60))
            (if (fx= left 0)
              (values nil "xml: input exceeds max-nodes" 0 0)
-             (bind (ok body next) (read-body s i n 0)
-               (cond
-                 ((not ok) (values nil body 0 0))
-                 ((and (null rev) (null pending) (fx< (fx+ next 1) n)
-                       (fx= (byte s next) 60) (fx= (byte s (fx+ next 1)) 47))
-                  (let ((end (close-end s (fx+ next 2) n name)))
-                    (if (fx< end 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
-                      (let ((el (XElem name attrs (if (fx= (len body) 0) nil (list (XText body)))))
-                            (l1 (fx- left 1)))
-                        (if (null st)
-                          (values el "" end l1)
-                          (let ((fr (car st)))
-                            (parse-elem-loop s end n o (fx- depth 1) l1 (elemframe-name fr) (elemframe-attrs fr)
-                              (cons el (elemframe-rev fr)) (elemframe-pending fr) (cdr st))))))))
-                 (t
-                  (parse-elem-loop s next n o depth (fx- left 1) name attrs rev (add-text body pending) st))))))
+             (let* ((j-ind (if (and (fx= b 10) (null pending)) (skip-spaces s (fx+ i 1) n) -1))
+                    (sp-ind (fx- (fx- j-ind i) 1)))
+               (if (and (fx>= j-ind 0) (fx< j-ind n) (fx= (byte s j-ind) 60)
+                        (fx<= sp-ind 8) (fx= (fxand sp-ind 1) 0)
+                        (or (and (xmlopts-comments o) (xmlopts-pi o) (xmlopts-cdata o))
+                            (and (fx< (fx+ j-ind 1) n)
+                                 (let ((nb (byte s (fx+ j-ind 1)))) (and (not (fx= nb 33)) (not (fx= nb 63)))))))
+                 (parse-elem-loop s j-ind n o ind depth (fx- left 1) name attrs
+                   (cons (indent-at ind sp-ind) rev) nil st)
+                 (let* ((j (plain-end-text s i n))
+                        (plain-ok (and (fx>= j 0) (or (fx= j n) (fx= (byte s j) 60)))))
+                   (bind (ok body next)
+                     (cond
+                       (plain-ok (values t (if (fx= i j) "" (sub s i j)) j))
+                       ((fx< j 0) (values nil (bad-plain-msg j) 0))
+                       (t (read-rewritten s i n 0 j (strbuf-new 64))))
+                     (cond
+                       ((not ok) (values nil body 0 0))
+                       ((and (null rev) (null pending) (fx< (fx+ next 1) n)
+                             (fx= (byte s next) 60) (fx= (byte s (fx+ next 1)) 47))
+                        (let ((end (close-end s (fx+ next 2) n name)))
+                          (if (fx< end 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
+                            (let ((el (XElem name attrs (if (fx= (len body) 0) nil (list (XText body)))))
+                                  (l1 (fx- left 1)))
+                              (if (null st) (values el "" end l1)
+                                (let ((fr (car st)))
+                                  (parse-elem-loop s end n o ind (fx- depth 1) l1 (elemframe-name fr) (elemframe-attrs fr)
+                                    (cons el (elemframe-rev fr)) (elemframe-pending fr) (cdr st))))))))
+                       ((and (null pending) (fx< (fx+ next 1) n) (fx= (byte s next) 60)
+                             (or (and (xmlopts-comments o) (xmlopts-pi o) (xmlopts-cdata o))
+                                 (let ((nb (byte s (fx+ next 1)))) (and (not (fx= nb 33)) (not (fx= nb 63))))))
+                        (parse-elem-loop s next n o ind depth (fx- left 1) name attrs
+                          (if (fx= (len body) 0) rev (cons (XText body) rev)) nil st))
+                       (t
+                        (parse-elem-loop s next n o ind depth (fx- left 1) name attrs rev (add-text body pending) st)))))))))
           ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
            (let ((end (close-end s (fx+ i 2) n name)))
              (if (fx< end 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
-               (let ((el (XElem name attrs (reverse (flush-text pending rev)))))
+               (let* ((kids0 (flush-text pending rev))
+                      (el (XElem name attrs (if (or (null kids0) (null (cdr kids0))) kids0 (reverse kids0)))))
                  (if (null st)
                    (values el "" end left)
                    (let ((fr (car st)))
-                     (parse-elem-loop s end n o (fx- depth 1) left (elemframe-name fr) (elemframe-attrs fr)
+                     (parse-elem-loop s end n o ind (fx- depth 1) left (elemframe-name fr) (elemframe-attrs fr)
                        (cons el (elemframe-rev fr)) (elemframe-pending fr) (cdr st))))))))
           ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 33)
                 (not (or (string-eq-at s i "<!--") (string-eq-at s i "<![CDATA["))))
@@ -618,22 +692,37 @@
                 (bind (nd msg nx rem) (read-pi s i n rest)
                   (if (null nd) (values nil msg 0 0)
                     (bind (rev1 pend1) (apply-child o rev pending nd)
-                      (parse-elem-loop s nx n o depth rem name attrs rev1 pend1 st)))))
+                      (parse-elem-loop s nx n o ind depth rem name attrs rev1 pend1 st)))))
                ((fx= next 33)
                 (bind (nd msg nx rem) (if (string-eq-at s i "<!--") (read-comment s i rest) (read-cdata s i rest))
                   (if (null nd) (values nil msg 0 0)
                     (bind (rev1 pend1) (apply-child o rev pending nd)
-                      (parse-elem-loop s nx n o depth rem name attrs rev1 pend1 st)))))
+                      (parse-elem-loop s nx n o ind depth rem name attrs rev1 pend1 st)))))
                (t
-                (bind (kind cn ca nx rem) (open-elem-tag s i n o (fx+ depth 1) rest)
-                  (cond
-                    ((fx= kind 0) (values nil cn 0 0))
-                    ((fx= kind 1)
-                     (parse-elem-loop s nx n o depth rem name attrs
-                       (cons (XElem cn ca nil) (flush-text pending rev)) nil st))
-                    (t
-                     (parse-elem-loop s nx n o (fx+ depth 1) rem cn ca nil nil
-                       (cons (make-elemframe name attrs (flush-text pending rev) nil) st)))))))))))))
+                (let* ((cstart (fx+ i 1))
+                       (cend0 (if (fx< depth (xmlopts-depth o)) (name-end s cstart n) cstart)))
+                  (if (and (fx> cend0 cstart) (fx< cend0 n) (fx= (byte s cend0) 62)
+                           (fx< (fx+ cend0 1) n) (not (fx= (byte s (fx+ cend0 1)) 60)) (fx> rest 0))
+                    (let* ((cn (sub s cstart cend0))
+                           (nx (fx+ cend0 1))
+                           (pj (plain-end-text s nx n)))
+                      (if (and (fx>= pj 0) (fx< (fx+ pj 1) n) (fx= (byte s pj) 60) (fx= (byte s (fx+ pj 1)) 47))
+                        (let ((cl (close-end s (fx+ pj 2) n cn)))
+                          (if (fx< cl 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
+                            (let ((leaf (XElem cn nil (if (fx= nx pj) nil (list (XText (sub s nx pj)))))))
+                              (parse-elem-loop s cl n o ind depth (fx- rest 1) name attrs
+                                (cons leaf (flush-text pending rev)) nil st))))
+                        (parse-elem-loop s nx n o ind (fx+ depth 1) rest cn nil nil nil
+                          (cons (make-elemframe name attrs (flush-text pending rev) nil) st))))
+                    (bind (kind cn ca nx rem) (open-elem-tag s i n o (fx+ depth 1) rest)
+                      (cond
+                        ((fx= kind 0) (values nil cn 0 0))
+                        ((fx= kind 1)
+                         (parse-elem-loop s nx n o ind depth rem name attrs
+                           (cons (XElem cn ca nil) (flush-text pending rev)) nil st))
+                        (t
+                         (parse-elem-loop s nx n o ind (fx+ depth 1) rem cn ca nil nil
+                           (cons (make-elemframe name attrs (flush-text pending rev) nil) st)))))))))))))))
 
   ;; Enforce nesting before descending. Self-closing roots return directly; open roots enter O(1)-stack loop.
   (def- read-element ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64)) -> (values (? XmlNode) str i64 i64)
@@ -641,7 +730,7 @@
       (cond
         ((fx= kind 0) (values nil name 0 0))
         ((fx= kind 1) (values (XElem name attrs nil) "" nx rem))
-        (t (parse-elem-loop s nx n o depth rem name attrs nil nil nil)))))
+        (t (parse-elem-loop s nx n o (make-indents) depth rem name attrs nil nil nil)))))
 
   ;; Parse the prolog or epilog's whitespace, comments and PIs, enforcing the shared budget.
   (def- read-misc ((s str) (i i64) (n i64) (o XmlOpts) (left i64) (rev (list XmlNode)))
@@ -864,17 +953,28 @@
           (fx+ i (fxshr (i64-ctz m) 3))))
       (scan-ctrl-tail s i end)))
 
-  ;; Scalar LUT scan for short strings (< 16 bytes) looking for XML escapable bytes (min-cls: 1 attr, 2 text).
+  ;; Scalar LUT scan for short strings (< 7 bytes remaining) looking for XML escapable bytes (min-cls: 1 attr, 2 text).
   (def- scan-esc-short ((s str) (i i64) (n i64) (lut str) (min-cls i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((fx>= (byte lut (byte s i)) min-cls) i)
       (t (scan-esc-short s (fx+ i 1) n lut min-cls))))
 
+  ;; Fast 7-byte SWAR7 scan for short/medium strings (< 24 B) skipping clean ASCII >= 63 words before LUT check.
+  (def- scan-esc-swar7 ((s str) (i i64) (n i64) (lut str) (min-cls i64)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (m (fxand (fxor w (fxxor (fx+ w (swar7 65)) -1)) (swar7 128))))
+        (if (fx= m 0)
+          (scan-esc-swar7 s (fx+ i 7) n lut min-cls)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx>= (byte lut (byte s hit)) min-cls) hit (scan-esc-short s (fx+ hit 1) n lut min-cls)))))
+      (scan-esc-short s i n lut min-cls)))
+
   ;; Finds the next byte in s[i..n) requiring XML escaping using SIMD bytes-find-html-special for spans >= 24 B.
   (def- scan-esc-next ((s str) (i i64) (n i64) (attr bool)) -> i64
     (if (fx< (fx- n i) 24)
-      (scan-esc-short s i n (esc-lut) (if attr 1 2))
+      (scan-esc-swar7 s i n (esc-lut) (if attr 1 2))
       (let* ((h0 (bytes-find-html-special s i))
              (h (if (or (fx< h0 0) (fx> h0 n)) n h0)))
         (cond

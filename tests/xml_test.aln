@@ -231,18 +231,27 @@
   (if (fx<= n 0) acc (rep-tag tag (fx- n 1) (cons tag acc))))
 
 ;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety across parse, format, resolve-ns, equal?, text,
-;; find-all, and find-path at the full default max-depth ceiling of 256.
+;; find-all, find-path at max-depth 256, and long text/attribute runs containing many LF/TAB/]/UTF-8 hits.
 (def- wasm-stack-tests () -> bool
-  (let ((s (cat (repeat-str "<a xmlns:p=\"http://u\" p:x=\"1\">" 256) "HELLO" (repeat-str "</a>" 256))))
-    (match (xml/xml-parse s)
-      ((res/Err _) nil)
-      ((res/Ok doc)
-       (and (canonical-is doc s)
-         (res/ok-p (xml/xml-resolve-ns doc))
-         (xml/xml-equal? doc doc)
-         (equal (xml/xml-text (xml/xmldoc-root doc)) "HELLO")
-         (fx= (len (xml/xml-find-all doc "a")) 256)
-         (fx= (len (xml/xml-find-path doc (rep-tag "a" 256 nil))) 1))))))
+  (let ((s (cat (repeat-str "<a xmlns:p=\"http://u\" p:x=\"1\">" 256) "HELLO" (repeat-str "</a>" 256)))
+        (many-lf (cat "<r>" (repeat-str "ab\n" 12000) "</r>"))
+        (many-tab (cat "<r>" (repeat-str "a\t" 12000) "</r>"))
+        (many-br (cat "<r>" (repeat-str "a]" 12000) "</r>"))
+        (many-attr (cat "<r a=\"" (repeat-str (cat (bytes-byte 195) (bytes-byte 169)) 12000) "\"/>")))
+    (and
+      (res/ok-p (xml/xml-parse many-lf))
+      (res/ok-p (xml/xml-parse many-tab))
+      (res/ok-p (xml/xml-parse many-br))
+      (res/ok-p (xml/xml-parse many-attr))
+      (match (xml/xml-parse s)
+        ((res/Err _) nil)
+        ((res/Ok doc)
+         (and (canonical-is doc s)
+           (res/ok-p (xml/xml-resolve-ns doc))
+           (xml/xml-equal? doc doc)
+           (equal (xml/xml-text (xml/xmldoc-root doc)) "HELLO")
+           (fx= (len (xml/xml-find-all doc "a")) 256)
+           (fx= (len (xml/xml-find-path doc (rep-tag "a" 256 nil))) 1)))))))
 
 ;; Return a distinct failing group to keep the pure suite easy to diagnose.
 (def main () -> str

@@ -1,12 +1,12 @@
 ;;; Internal to yaml. SIMD/SWAR cursor and lexical scanners for YAML streams, properties, and scalar styles.
 
 (module yaml_lex
-  (export check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? end-or-ws-or-flow?
-          end-or-ws? err-snippet flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
+  (export ascii-plain-body? check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? end-or-ws-or-flow?
+          end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
           make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
           make-panc panc-count panc-anchors panc-active panc-with-count panc-with-anchors panc-with-active PAnc
           make-ystate ystate-pos ystate-ls ystate-rn ystate-en ystate-eb ystate-anc YState
-          nl-byte? oct-byte? parse-directives-loop parse-props-loop
+          nl-byte? oct-byte? parse-directives-loop parse-props-loop push-json-str!
           scan-anchor-end scan-block-scalar scan-digits scan-dquote scan-plain-block scan-plain-flow
           scan-plain-line scan-squote skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
           skip-to-eol-idx validate-source-checked)
@@ -73,6 +73,19 @@
   (def- digit-byte? ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
+  ;; Returns t when byte b can safely begin a single-line plain scalar in flow/block fast loops.
+  (def fast-plain-start? ((b i64)) -> bool
+    (and (fx> b 32) (not (fx= b 34)) (not (fx= b 39)) (not (fx= b 38)) (not (fx= b 33)) (not (fx= b 42))
+         (not (fx= b 91)) (not (fx= b 93)) (not (fx= b 123)) (not (fx= b 125)) (not (fx= b 44))
+         (not (fx= b 58)) (not (fx= b 63)) (not (fx= b 45)) (not (fx= b 124)) (not (fx= b 62))
+         (not (fx= b 35)) (not (fx= b 37)) (not (fx= b 64)) (not (fx= b 96))))
+
+  ;; Returns t when byte b starts a plain ASCII scalar guaranteed to stay a YStr under Core Schema.
+  (def fast-plain-str-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122) (not (fx= b 116)) (not (fx= b 102)) (not (fx= b 110)))
+        (and (fx>= b 65) (fx<= b 90) (not (fx= b 84)) (not (fx= b 70)) (not (fx= b 78)))
+        (fx= b 95)))
+
   ;; Returns t when byte b is an ASCII octal digit 0..7.
   (def- oct-byte? ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 55)))
@@ -116,16 +129,24 @@
   (defmacro swar7 (b)
     (* b 282578800148737))
 
-  ;; Scans seven printable ASCII lanes per word; a high bit, control byte, or DEL runs scalar validate-step then resumes.
+  ;; Scans seven printable ASCII lanes per word via borrow-free SWAR7 + i64-ctz; skips LF/TAB/CR inline without validate-step.
   (def- validate-swar ((s str) (i i64) (n i64)) -> str
     (cond
       ((fx>= i n) "")
       ((fx<= (fx+ i 7) n)
-       (let ((w (bytes-u56-at s i)))
-         (if (fx= (fxand (fxor w (fxor (fx- w (swar7 32)) (fx+ w (swar7 1)))) (swar7 128)) 0)
+       (let* ((w (bytes-u56-at s i))
+              (t0 (fx+ w (swar7 96)))
+              (t1 (fx+ (fxxor w (swar7 127)) (swar7 127)))
+              (m (fxand (fxor w (fxxor (fxand t0 t1) -1)) (swar7 128))))
+         (if (fx= m 0)
            (validate-swar s (fx+ i 7) n)
-           (bind (err ni) (validate-step s i (fx+ i 7) n)
-             (if (fx> (len err) 0) err (validate-swar s ni n))))))
+           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
+                  (b (byte s hit)))
+             (cond
+               ((or (fx= b 10) (fx= b 9) (fx= b 13)) (validate-swar s (fx+ hit 1) n))
+               ;; Non-ASCII: validate a 32-byte window in one scalar pass so dense UTF-8 text is not rescanned per char.
+               (t (bind (err ni) (validate-step s hit (if (fx>= b 128) (fx+ hit 32) (fx+ hit 1)) n)
+                    (if (fx> (len err) 0) err (validate-swar s ni n)))))))))
       (t (bind (err _ni) (validate-step s i n n) err))))
 
   ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.
@@ -334,24 +355,36 @@
           (t (values "yaml: unexpected trailing content on line" p1))))))
 
   ;; Skips whitespace, newlines, and comments inside flow collections while rejecting column-0 document markers.
-  ;; Returns (values err-or-empty next-p next-ls).
+  ;; Includes a 0/1-space fast path avoiding skip-hspace-idx on the common `, elem` and `elem,` boundaries.
   (def- skip-flow-ws ((s str) (p i64) (ls i64) (n i64) (no-cr bool)) -> (values str i64 i64)
-    (let ((p1 (skip-hspace-idx s p n)))
-      (if (fx>= p1 n)
-        (values "" n ls)
-        (let ((b (byte s p1)))
-          (cond
-            ((or (fx= b 10) (and (not no-cr) (fx= b 13)))
-             (let ((np (consume-nl s p1 n no-cr)))
-               (if (or (doc-marker-at? s np n 45) (doc-marker-at? s np n 46))
-                 (values "yaml: unexpected document marker inside flow collection" np np)
-                 (skip-flow-ws s np np n no-cr))))
-            ((comment-start-at? s p1 ls)
-             (let ((eol (skip-to-eol-idx s p1 n no-cr)))
-               (if (fx>= eol n)
-                 (values "" n ls)
-                 (skip-flow-ws s eol ls n no-cr))))
-            (t (values "" p1 ls)))))))
+    (if (fx>= p n)
+      (values "" n ls)
+      (let* ((b0 (byte s p))
+             (p1
+               (cond
+                 ((fx= b0 32)
+                  (let ((q (fx+ p 1)))
+                    (if (and (fx< q n) (let ((b1 (byte s q))) (and (fx> b1 32) (not (fx= b1 35)))))
+                      q
+                      (skip-hspace-idx s q n))))
+                 ((and (fx> b0 32) (not (fx= b0 35))) p)
+                 (t (skip-hspace-idx s p n)))))
+        (if (fx>= p1 n)
+          (values "" n ls)
+          (let ((b (byte s p1)))
+            (cond
+              ((and (fx> b 32) (not (fx= b 35))) (values "" p1 ls))
+              ((or (fx= b 10) (and (not no-cr) (fx= b 13)))
+               (let ((np (consume-nl s p1 n no-cr)))
+                 (if (or (doc-marker-at? s np n 45) (doc-marker-at? s np n 46))
+                   (values "yaml: unexpected document marker inside flow collection" np np)
+                   (skip-flow-ws s np np n no-cr))))
+              ((comment-start-at? s p1 ls)
+               (let ((eol (skip-to-eol-idx s p1 n no-cr)))
+                 (if (fx>= eol n)
+                   (values "" n ls)
+                   (skip-flow-ws s eol ls n no-cr))))
+              (t (values "" p1 ls))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Anchor and tag property scanners
@@ -862,24 +895,55 @@
          (if in-flow? (end-or-ws-or-flow? s (fx+ p 1) n) (end-or-ws? s (fx+ p 1) n)))
         (t nil))))
 
-  ;; Advances past ordinary plain-scalar bytes 4 at a time via lut until hitting a byte with lut[b] != 0 or n.
-  (def- scan-plain-run4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 4) n)
-      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
-        (scan-plain-run4 s (fx+ i 4) n lut)
-        (scan-plain-run1 s i n lut))
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for block plain-scalar runs (stops on <= 32, #, :, or non-ASCII checked via lut).
+  (def- scan-plain-block-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (t0 (fx+ w (swar7 95)))
+             (t1 (fx+ (fxxor w (swar7 35)) (swar7 127)))
+             (t2 (fx+ (fxxor w (swar7 58)) (swar7 127)))
+             (m (fxand (fxor w (fxxor (fxand (fxand t0 t1) t2) -1)) (swar7 128))))
+        (if (fx= m 0)
+          (scan-plain-block-swar7 s (fx+ i 7) n lut)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx>= (byte s hit) 128)
+              (scan-plain-block-swar7 s (skip-hi-run s (fx+ hit 1) n) n lut)
+              hit))))
       (scan-plain-run1 s i n lut)))
 
-  ;; Scalar tail for scan-plain-run4.
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for flow plain-scalar runs (stops on <= 32, #, ,, :, [, ], {, }).
+  (def- scan-plain-flow-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (hi (fxor w (swar7 32)))
+             (t0 (fx+ w (swar7 95)))
+             (t1 (fx+ (fxxor w (swar7 35)) (swar7 127)))
+             (t2 (fx+ (fxxor w (swar7 44)) (swar7 127)))
+             (t3 (fx+ (fxxor w (swar7 58)) (swar7 127)))
+             (t4 (fx+ (fxxor hi (swar7 123)) (swar7 127)))
+             (t5 (fx+ (fxxor hi (swar7 125)) (swar7 127)))
+             (m (fxand (fxor w (fxxor (fxand (fxand (fxand t0 t1) (fxand t2 t3)) (fxand t4 t5)) -1)) (swar7 128))))
+        (if (fx= m 0)
+          (scan-plain-flow-swar7 s (fx+ i 7) n lut)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx>= (byte s hit) 128)
+              (scan-plain-flow-swar7 s (skip-hi-run s (fx+ hit 1) n) n lut)
+              hit))))
+      (scan-plain-run1 s i n lut)))
+
+  ;; Skips a run of non-ASCII bytes (>= 128), which never end a plain scalar, before resuming a SWAR7 scan.
+  (def- skip-hi-run ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 128)) (skip-hi-run s (fx+ i 1) n) i))
+
+  ;; Scalar tail for SWAR7 plain-scalar run scanners (< 7 bytes remaining).
   (def- scan-plain-run1 ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
       (scan-plain-run1 s (fx+ i 1) n lut)
       i))
 
-  ;; Inner loop for scan-plain-line jumping over non-special runs 4 bytes at a time.
+  ;; Inner loop for scan-plain-line jumping over non-special runs 7 bytes at a time via SWAR7.
   (def- scan-plain-line-loop ((s str) (p i64) (n i64) (in-flow? bool) (lut str) (last-nonws i64) (prev-ws? bool)) -> (values i64 i64 bool)
-    (let* ((q (scan-plain-run4 s p n lut))
+    (let* ((q (if in-flow? (scan-plain-flow-swar7 s p n lut) (scan-plain-block-swar7 s p n lut)))
            (lnw (if (fx> q p) q last-nonws))
            (pws (if (fx> q p) nil prev-ws?)))
       (if (fx>= q n)
@@ -1211,4 +1275,48 @@
          (values "yaml: invalid %TAG directive handle" "" ""))
         ((not (or (fx= tail n) (and (fx> tail pe) (fx= (byte line tail) 35))))
          (values "yaml: invalid %TAG directive syntax" "" ""))
-        (t (values "" (sub line p0 he) (sub line p1 pe)))))))
+        (t (values "" (sub line p0 he) (sub line p1 pe))))))
+
+  ;; Scans s[i..n) checking pure printable ASCII bytes safe for unquoted YAML 1.2 plain scalars.
+  (def ascii-plain-body? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx>= b 127) (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)) nil)
+          ((and (fx= b 58) (or (fx= (fx+ i 1) n) (hspace-byte? (byte s (fx+ i 1))))) nil)
+          ((and (fx= b 35) (or (fx= i 0) (hspace-byte? (byte s (fx- i 1))))) nil)
+          (t (ascii-plain-body? s (fx+ i 1) n))))))
+
+  ;; Returns uppercase ASCII hex digit for nibble v in 0..15.
+  (def- hex-up ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
+
+  ;; Escapes JSON string bytes s[i..n) directly into sb with remaining budget rem (assumes opening '"' written).
+  (def- push-json-esc! ((s str) (i i64) (n i64) (sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx>= i n) (if (fx< rem 1) (strbuf-clear! sb) (strbuf-push-byte! sb 34))
+      (let* ((j (bytes-find-json-special s i n)) (span (fx- j i)))
+        (if (fx> span rem) (strbuf-clear! sb)
+          (let* (((s1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s i j) sb)) (rem1 (fx- rem span)))
+            (if (fx>= j n) (if (fx< rem1 1) (strbuf-clear! s1) (strbuf-push-byte! s1 34))
+              (let ((b (byte s j)))
+                (cond
+                  ((fx>= b 128)
+                   (let ((ul (jscan/utf8-len s j n)))
+                     (cond ((fx= ul 0) (strbuf-push-byte! (strbuf-clear! s1) 1)) ((fx> ul rem1) (strbuf-clear! s1))
+                           (t (push-json-esc! s (fx+ j ul) n (strbuf-push-slice! s1 s j (fx+ j ul)) (fx- rem1 ul))))))
+                  ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
+                   (if (fx< rem1 2) (strbuf-clear! s1)
+                     (let ((e (case b (34 "\\\"") (92 "\\\\") (10 "\\n") (13 "\\r") (9 "\\t") (8 "\\b") (else "\\f"))))
+                       (push-json-esc! s (fx+ j 1) n (strbuf-push-str! s1 e) (fx- rem1 2)))))
+                  ((fx< rem1 6) (strbuf-clear! s1))
+                  (t (let* (((s2 !strbuf) (strbuf-push-str! s1 "\\u00"))
+                            ((s3 !strbuf) (strbuf-push-byte! s2 (hex-up (fxand (fxshr b 4) 15)))))
+                       (push-json-esc! s (fx+ j 1) n (strbuf-push-byte! s3 (hex-up (fxand b 15))) (fx- rem1 6))))))))))))
+
+  ;; Emits a JSON string directly into sb (single SIMD scan fast path for clean ASCII; valid output always >= 2 bytes).
+  (def push-json-str! ((s str) (sb !strbuf) (max-b i64)) -> !strbuf
+    (let* ((n (len s)) (rem (fx- max-b (strbuf-len sb))) (j (bytes-find-json-special s 0 n)))
+      (cond
+        ((fx= j n) (if (fx> (fx+ n 2) rem) (strbuf-clear! sb) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)))
+        ((fx> (fx+ j 2) rem) (strbuf-clear! sb))
+        (t (push-json-esc! s j n (if (fx> j 0) (strbuf-push-slice! (strbuf-push-byte! sb 34) s 0 j) (strbuf-push-byte! sb 34))
+                           (fx- rem (fx+ j 1))))))))
