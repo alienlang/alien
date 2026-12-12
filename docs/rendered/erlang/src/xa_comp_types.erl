@@ -1116,27 +1116,30 @@ xa_typ_eval_call(Hn0, Args, Env, Kstk, State) ->
                                                                                 true -> xa_typ_eval(al_car(Args), Env, al_cons([15, al_str(al_nth(1, al_nth(1, Args)))], Kstk), State);
                                                                                 false -> case ((Hn =:= "int") andalso (Argc =:= 1)) of
                                                                                     true -> xa_typ_eval(al_car(Args), Env, al_cons([8], Kstk), State);
-                                                                                    false -> case ((Argc =:= 2) andalso
-                                                                                        ((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*") orelse (Hn =:= "/") orelse (Hn =:= "mod"))) of
-                                                                                        true -> xa_typ_eval(al_car(Args), Env, al_cons([9, al_nth(1, Args), Env], Kstk), State);
-                                                                                        false -> case al_truthy(xa_vlu_bi_p(Hn, Argc)) of
-                                                                                            true -> xa_typ_eval(
-                                                                                                al_car(Args),
-                                                                                                Env,
-                                                                                                al_cons([
-                                                                                                    16,
-                                                                                                    case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
-                                                                                                        true -> al_nth(1, Args);
-                                                                                                        false -> nil
-                                                                                                    end,
-                                                                                                    Env
-                                                                                                ], Kstk),
-                                                                                                State
-                                                                                            );
-                                                                                            false -> Bt_1 = xa_typ_builtin_ret(Hn, Argc),
-                                                                                            case (not (Bt_1 =:= 0)) of
-                                                                                                true -> xa_typ_cont(Bt_1, Kstk, State);
-                                                                                                false -> xa_typ_eval_fn_ret(Hn0, Kstk, State)
+                                                                                    false -> case ((Hn =:= "mod") andalso (Argc =:= 2)) of
+                                                                                        true -> xa_typ_eval(al_nth(1, Args), Env, al_cons([8], Kstk), State);
+                                                                                        false -> case ((Argc =:= 2) andalso
+                                                                                            ((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*") orelse (Hn =:= "/"))) of
+                                                                                            true -> xa_typ_eval(al_car(Args), Env, al_cons([9, al_nth(1, Args), Env], Kstk), State);
+                                                                                            false -> case al_truthy(xa_vlu_bi_p(Hn, Argc)) of
+                                                                                                true -> xa_typ_eval(
+                                                                                                    al_car(Args),
+                                                                                                    Env,
+                                                                                                    al_cons([
+                                                                                                        16,
+                                                                                                        case ((Hn =:= "vec-append") andalso (Argc =:= 2)) of
+                                                                                                            true -> al_nth(1, Args);
+                                                                                                            false -> nil
+                                                                                                        end,
+                                                                                                        Env
+                                                                                                    ], Kstk),
+                                                                                                    State
+                                                                                                );
+                                                                                                false -> Bt_1 = xa_typ_builtin_ret(Hn, Argc),
+                                                                                                case (not (Bt_1 =:= 0)) of
+                                                                                                    true -> xa_typ_cont(Bt_1, Kstk, State);
+                                                                                                    false -> xa_typ_eval_fn_ret(Hn0, Kstk, State)
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end

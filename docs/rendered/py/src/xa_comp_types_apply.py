@@ -1385,7 +1385,7 @@ def xa_gtyp_apcv_bi_slow(hn, args_orig, arg_vals, env, state, dyn, argc):
                 dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1)
                 return cons((xa_gtyp_num_res_type(arg_vals, head(dyn2), "i64") if (argc > 0) else "i64"), dyn2)
             elif (al_equal(hn, "mod") and al_equal(argc, 2)):
-                return cons(xa_gtyp_num_res_type(arg_vals, head(dyn1), "i64"), dyn1)
+                return cons(xa_gtyp_num_res_type(tail(arg_vals), head(dyn1), "i64"), dyn1)
             elif al_truthy(xa_str_in(hn, "<", "<=", ">", ">=", "=")):
                 dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1)
                 return cons("bool", dyn2)

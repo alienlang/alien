@@ -357682,8 +357682,10 @@ RH U2 ^ !RH0 xA8w
           (xa-typ-eval (car args) env (cons (list 15 (str (nth 1 (nth 1 args)))) kstk) state))
          ((and (equal hn "int") (equal argc 1))
           (xa-typ-eval (car args) env (cons (list 8) kstk) state))
+         ((and (equal hn "mod") (equal argc 2))
+          (xa-typ-eval (nth 1 args) env (cons (list 8) kstk) state))
          ((and (equal argc 2)
-            (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")))
+            (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/")))
           (xa-typ-eval (car args) env (cons (list 9 (nth 1 args) env) kstk) state))
          ((xa-vlu-bi-p hn argc)
           (xa-typ-eval (car args) env
@@ -363828,16 +363830,17 @@ RH U2 ^ !RH0 xA8w
       (cons ta dyn))))
 
 ;; Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-;; `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+;; `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+;; variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 (def xa-gtyp-chk-bi-args (hn argc args idx state dyn)
   (if (null args)
     dyn
     (let* ((ta (car args))
-           (tk (if (null ta) nil (xa-gtyp-norm-base (xa-typ-builtin-arg-type hn argc idx)))))
+           (tk (if (null ta) nil (xa-gtyp-norm-base (xa-typ-builtin-arg-type hn argc idx))))
+           (da (if (null tk) nil (xa-gtyp-deref ta (car dyn)))))
       (if (or (null tk)
-            (and (equal hn "symbol-to-string") (equal argc 1)
-              (let ((da (xa-gtyp-deref ta (car dyn))))
-                (or (equal da "bool") (equal da "nil")))))
+            (and (or (equal tk "int") (equal tk "num")) (pairp da) (equal (car da) "uv"))
+            (and (equal hn "symbol-to-string") (equal argc 1) (or (equal da "bool") (equal da "nil"))))
         (xa-gtyp-chk-bi-args hn argc (cdr args) (+ idx 1) state dyn)
         (let ((ur (xa-gtyp-compat-one ta tk dyn)))
           (if (car ur)
@@ -369380,7 +369383,7 @@ RH U2 ^ !RH0 xA8w
                (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                  (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) "i64") "i64") dyn2)))
               ((and (equal hn "mod") (equal argc 2))
-               (cons (xa-gtyp-num-res-type arg_vals (car dyn1) "i64") dyn1))
+               (cons (xa-gtyp-num-res-type (cdr arg_vals) (car dyn1) "i64") dyn1))
               ((xa-str-in hn "<" "<=" ">" ">=" "=")
                (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                  (cons "bool" dyn2)))

@@ -2249,7 +2249,8 @@ export function xaGtypLamArgProvisional(e: unknown, ta: unknown, tk: unknown, dy
 
 /**
  * Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
- * `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+ * `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+ * variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
  */
 export function xaGtypChkBiArgs(hn: unknown, argc: unknown, args: unknown, idx: unknown, state: unknown, dyn: unknown): unknown {
   if ((args === null)) {
@@ -2257,13 +2258,12 @@ export function xaGtypChkBiArgs(hn: unknown, argc: unknown, args: unknown, idx: 
   } else {
     const ta = head(args);
     const tk = ((ta === null) ? null : xaGtypNormBase(xaTypBuiltinArgType(hn, argc, idx)));
+    const da = ((tk === null) ? null : xaGtypDeref(ta, head(dyn)));
     if (((tk === null) ||
+      ((al_equal(tk, "int") || al_equal(tk, "num")) && pairp(da) && al_equal(head(da), "uv")) ||
       (al_equal(hn, "symbol-to-string") &&
         al_equal(argc, 1n) &&
-        al_truthy((() => {
-          const da = xaGtypDeref(ta, head(dyn));
-          return (al_equal(da, "bool") || al_equal(da, "nil"));
-        })())))) {
+        (al_equal(da, "bool") || al_equal(da, "nil"))))) {
       return xaGtypChkBiArgs(hn, argc, tail(args), (idx + 1n), state, dyn);
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);

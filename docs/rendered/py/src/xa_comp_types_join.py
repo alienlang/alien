@@ -1948,17 +1948,20 @@ def xa_gtyp_lam_arg_provisional(e, ta, tk, dyn):
         return cons(ta, dyn)
 
 # Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-# `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+# `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+# variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 def xa_gtyp_chk_bi_args(hn, argc, args, idx, state, dyn):
     if (args is None):
         return dyn
     else:
         ta = head(args)
         tk = (None if (ta is None) else xa_gtyp_norm_base(xa_typ_builtin_arg_type(hn, argc, idx)))
+        da = (None if (tk is None) else xa_gtyp_deref(ta, head(dyn)))
         if ((tk is None) or
+            ((al_equal(tk, "int") or al_equal(tk, "num")) and pairp(da) and al_equal(head(da), "uv")) or
             (al_equal(hn, "symbol-to-string") and
                 al_equal(argc, 1) and
-                al_truthy((lambda da: (al_equal(da, "bool") or al_equal(da, "nil")))(xa_gtyp_deref(ta, head(dyn)))))):
+                (al_equal(da, "bool") or al_equal(da, "nil")))):
             return xa_gtyp_chk_bi_args(hn, argc, tail(args), (idx + 1), state, dyn)
         else:
             ur = xa_gtyp_compat_one(ta, tk, dyn)
