@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2372,8 +2372,8 @@ func xaMtyOpenOrInfP(stk any, subst any, n any) any {
 	}
 }
 
-// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-// must keep every obligation the member owes (`xa-mty-chk-widen`).
+// Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+// keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 	if (idxs == nil) {
 		return reverse(acc)
@@ -2384,8 +2384,95 @@ func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 			ms,
 			term,
 			cx,
-			alCons(func() any { if (alTruthy(xaMtySubP(m, term, cx)) || alTruthy(xaMtySameAdtP(m, term, cx))) { return m }; return xaMtyChkWiden(m, term, cx) }(), acc),
+			alCons(func() any {
+				if (alTruthy(xaMtySubP(m, term, cx)) || alTruthy(xaMtySameAdtP(m, term, cx))) {
+					return m
+				} else if alEqual(m, "__unk__") {
+					return xaMtyClipUnkEval(term, nth(0, cx), nil)
+				} else {
+					return xaMtyChkWiden(m, term, cx)
+				}
+			}(), acc),
 		)
+	}
+}
+
+// Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+// bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+func xaMtyClipUnkEval(t0 any, subst any, kstk any) any {
+	d := xaGtypDeref(t0, subst)
+	if (d == nil) {
+		return xaMtyClipUnkCont("__unk__", subst, kstk)
+	} else if alTruthy(xaStrIn(d, "vec", "tuple")) {
+		return xaMtyClipUnkCont([]any{"g", "vec", []any{"__unk__"}}, subst, kstk)
+	} else if alEqual(d, "pair") {
+		return xaMtyClipUnkCont([]any{"g", "pair", []any{"__unk__", "__unk__"}}, subst, kstk)
+	} else if alEqual(d, "list") {
+		return xaMtyClipUnkCont([]any{"g", "list", []any{"__unk__"}}, subst, kstk)
+	} else if alEqual(d, "map") {
+		return xaMtyClipUnkCont([]any{"g", "map", []any{"__unk__", "__unk__"}}, subst, kstk)
+	} else if alEqual(d, "pvec") {
+		return xaMtyClipUnkCont([]any{"g", "pvec", []any{"__unk__"}}, subst, kstk)
+	} else if alEqual(d, "future") {
+		return xaMtyClipUnkCont([]any{"g", "future", []any{"__unk__"}}, subst, kstk)
+	} else if alTruthy(xaStrIn(d, "fn", "pid")) {
+		return xaMtyClipUnkCont("__unk__", subst, kstk)
+	} else if (pairp(d) && alEqual(alHead(d), "?") && pairp(alTail(d))) {
+		return xaMtyClipUnkEval(nth(1, d), subst, alCons([]any{alSym("opt")}, kstk))
+	} else if (pairp(d) && alEqual(alHead(d), "or") && pairp(alTail(d)) && pairp(nth(1, d))) {
+		ms := nth(1, d)
+		return xaMtyClipUnkEval(alHead(ms), subst, alCons([]any{alSym("or"), nil, alTail(ms)}, kstk))
+	} else if alTruthy(xaGtrecTermP(d)) {
+		fv := xaGtrecFlat(d, subst)
+		fs := xaGtrecFFields(fv)
+		if (fs == nil) {
+			return xaMtyClipUnkCont(d, subst, kstk)
+		} else {
+			return xaMtyClipUnkEval(
+				nth(2, alHead(fs)),
+				subst,
+				alCons([]any{alSym("rec"), alHead(fs), nil, alTail(fs), fv}, kstk),
+			)
+		}
+	} else {
+		return xaMtyClipUnkCont(d, subst, kstk)
+	}
+}
+
+// Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+func xaMtyClipUnkCont(val any, subst any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alHead(fr)
+		if alEq(kind, alSym("opt")) {
+			return xaMtyClipUnkCont(xaGtypMkOpt(val), subst, rem)
+		} else if alEq(kind, alSym("or")) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaMtyClipUnkCont(xaGtypMkOr(reverse(ndone)), subst, rem)
+			} else {
+				return xaMtyClipUnkEval(alHead(todo), subst, alCons([]any{alSym("or"), ndone, alTail(todo)}, rem))
+			}
+		} else {
+			f0 := nth(1, fr)
+			nf := []any{nth(0, f0), nth(1, f0), val}
+			ndone := alCons(nf, nth(2, fr))
+			todo := nth(3, fr)
+			fv := nth(4, fr)
+			if (todo == nil) {
+				return xaMtyClipUnkCont(xaGtrecMk(reverse(ndone), nth(1, fv), nth(2, fv), nth(3, fv)), subst, rem)
+			} else {
+				return xaMtyClipUnkEval(
+					nth(2, alHead(todo)),
+					subst,
+					alCons([]any{alSym("rec"), alHead(todo), ndone, alTail(todo), fv}, rem),
+				)
+			}
+		}
 	}
 }
 
@@ -2495,6 +2582,12 @@ func xaMtyNils(n any, acc any) any {
 func xaMtyMemberField(m any, k any, mode any, cx any) any {
 	if (m == nil) {
 		return nil
+	} else if alEqual(m, "__unk__") {
+		if alEqual(mode, "opt") {
+			return xaGtypMkOpt("__unk__")
+		} else {
+			return "__unk__"
+		}
 	} else if (pairp(m) && alEqual(alHead(m), "g") && alTruthy(xaGtrecNameP(nth(1, m)))) {
 		fv := xaGtrecFlat(m, nth(0, cx))
 		rf := xaGtrecField(xaGtrecFFields(fv), k)

@@ -1980,7 +1980,9 @@ func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any
 			if alTruthy(strictPid) {
 				ap := xaGtypApplyArgs(ft0, alTail(arg_vals), remOrig, env, state, dyn)
 				if alTruthy(nth(3, ap)) {
-					return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+					r0 := xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+					dyn1 := xaGtypChkApplyClaims(hn, alTail(arg_vals), remOrig, nth(1, ft0), env, state, alTail(r0))
+					return alCons(alHead(r0), dyn1)
 				} else {
 					tl := xaGtypDeref(alTail(xaGtypSplitLast(alTail(arg_vals), nil)), alHead(dyn))
 					_rt := func() any { if (alTruthy(sp) && pairp(tl) && alEqual(alHead(tl), "tp")) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": ", alCat(hn, alCat(" spread argument must be a typed list under --strict-types, got ", xaGtypFmtEval(tl, alHead(dyn), nil))))))) }() }; return true }()
@@ -1992,7 +1994,9 @@ func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any
 			} else if alTruthy(strictMono) {
 				ap := xaGtypApplyArgs(ft0, alTail(arg_vals), remOrig, env, state, dyn)
 				if alTruthy(nth(3, ap)) {
-					return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+					r0 := xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+					dyn1 := xaGtypChkApplyClaims(hn, alTail(arg_vals), remOrig, nth(1, ft0), env, state, alTail(r0))
+					return alCons(alHead(r0), dyn1)
 				} else {
 					dyn1 := xaGtypChkApplyClaims(hn, alTail(arg_vals), remOrig, nth(1, ft0), env, state, nth(2, ap))
 					return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)

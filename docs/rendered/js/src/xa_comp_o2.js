@@ -3946,7 +3946,7 @@ function xaGtypF64pKind(tp0, subst) {
     return sym("keep");
   } else if (((in_ === null) ||
     al_equal(in_, 0n) ||
-    al_truthy(xaStrIn(in_, "f64", "float", "any", "__err__", "num")))) {
+    al_truthy(xaStrIn(in_, "f64", "float", "any", "__err__", "__unk__", "num")))) {
     return sym("f64");
   } else if ((pairp(in_) && al_equal(head(in_), "uv"))) {
     if (al_truthy(isopt)) {

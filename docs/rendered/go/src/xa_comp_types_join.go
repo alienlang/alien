@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -168,6 +168,18 @@ func alPut(m any, k, v any) any {
 	return m
 }
 
+// Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid.
+func xaGtypJoinUnk(d1 any, d2 any, subst any) any {
+	if (alTruthy(xaGtypEffClaimNegP(d1, subst)) ||
+		alTruthy(xaGtypEffClaimNegP(d2, subst)) ||
+		alTruthy(xaGtypTypeHasTypedPidP(d1, subst)) ||
+		alTruthy(xaGtypTypeHasTypedPidP(d2, subst))) {
+		return xaGtypMkOrIn([]any{d1, d2}, subst)
+	} else {
+		return "__unk__"
+	}
+}
+
 // Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 // preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
 // heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
@@ -183,6 +195,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
 	} else if alEqual(d2, "__err__") {
 		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
+	} else if (alEqual(d1, "__unk__") || alEqual(d2, "__unk__")) {
+		return xaGtypJoinCont(xaGtypJoinUnk(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (((d1 == nil) || alTruthy(xaGtypEaP(d1))) && pairp(d2) && alEqual(alHead(d2), "eff")) {
 		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
 	} else if (((d2 == nil) || alTruthy(xaGtypEaP(d2))) && pairp(d1) && alEqual(alHead(d1), "eff")) {
@@ -1259,10 +1273,17 @@ func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any,
 			} else {
 				return nil
 			}
-		} else if alTruthy(xaGtypNomClaimP(alCat("struct:", base), subst)) {
+		} else if (alTruthy(xaGtypNomClaimP(alCat("struct:", base), subst)) ||
+			alTruthy(xaGtypNomNegclaimP(alCat("struct:", base), subst))) {
+			return nil
+		} else if (alTruthy(boxed) &&
+			(!(strict == nil)) &&
+			alTruthy(xaGtypSubstStrictP(subst)) &&
+			(!(alEqual(inner, "__err__")))) {
 			return nil
 		} else if ((strict == nil) ||
 			(inner == nil) ||
+			((boxed == nil) && alEqual(inner, "__unk__")) ||
 			alEqual(inner, "vec") ||
 			alEqual(inner, "__err__") ||
 			(pairp(inner) && (alEqual(alHead(inner), "uv") || alEqual(alHead(inner), "u")))) {
@@ -1277,11 +1298,12 @@ func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any,
 	}
 }
 
-// Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
+// Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 func xaGtypNarrowScalarOkP(inner any, target any) any {
 	return ((inner == nil) ||
 		alEqual(inner, target) ||
 		alEqual(inner, "__err__") ||
+		alEqual(inner, "__unk__") ||
 		(pairp(inner) && (alEqual(alHead(inner), "uv") || alEqual(alHead(inner), "u"))))
 }
 
@@ -1411,7 +1433,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 				(alEqual(bn, "f64p") && alEqual(inner, "f64")) ||
 				(alEqual(bn, "numberp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
 				(alEqual(bn, "integerp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
-				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
+				(alEqual(bn, "symbolp") && (alEqual(inner, "sym") || alTruthy(xaSymLitP(inner)))) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
 				(alEqual(bn, "strbufp") && alEqual(inner, "strbuf")) ||
 				(alEqual(bn, "ext-bytes-p") && alEqual(inner, "ext-bytes")) ||
@@ -1447,6 +1469,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 						(pairp(inner) && alEqual(alHead(inner), "h") && alEqual(nth(1, inner), "vec")) ||
 						(pairp(inner) &&
 							alEqual(alHead(inner), "g") &&
+							(!(alTruthy(xaGtrecNameP(nth(1, inner))))) &&
 							(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid"))))))))) {
 			return alCons(true, "nil")
 		} else {
@@ -1473,6 +1496,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 	} else if alEqual(bn, "numberp") {
 		if alTruthy(xaStrIn(inner, "i64", "int", "num", "f64")) {
 			return alCons(true, inner)
+		} else if alEqual(inner, "__unk__") {
+			return alCons(true, "int")
 		} else {
 			return nil
 		}
@@ -1495,6 +1520,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 	} else if alEqual(bn, "symbolp") {
 		if (alEqual(inner, "bool") || alEqual(inner, "nil")) {
 			return nil
+		} else if alTruthy(xaSymLitP(inner)) {
+			return alCons(true, inner)
 		} else if alTruthy(xaGtypNarrowScalarOkP(inner, "sym")) {
 			return alCons(true, "sym")
 		} else {
@@ -1519,7 +1546,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "pidp") {
-		if (pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")) {
+		if alEqual(inner, "__unk__") {
+			return alCons(true, "__unk__")
+		} else if (pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")) {
 			return alCons(true, inner)
 		} else if alTruthy(xaGtypNarrowScalarOkP(inner, "pid")) {
 			return alCons(true, "pid")
@@ -1557,7 +1586,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "pvecp") {
-		if (alEqual(inner, "pvec") ||
+		if alEqual(inner, "__unk__") {
+			return alCons(true, []any{"g", "pvec", []any{"__unk__"}})
+		} else if (alEqual(inner, "pvec") ||
 			(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pvec"))) {
 			return alCons(true, inner)
 		} else if (inner0 == nil) {
@@ -1566,7 +1597,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "pvec")
 		}
 	} else if alEqual(bn, "mapp") {
-		if (alEqual(inner, "map") ||
+		if alEqual(inner, "__unk__") {
+			return alCons(true, []any{"g", "map", []any{"__unk__", "__unk__"}})
+		} else if (alEqual(inner, "map") ||
 			alTruthy(xaGtrecTermP(inner)) ||
 			(pairp(inner) &&
 				(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "m")) &&
@@ -1578,7 +1611,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "map")
 		}
 	} else if alEqual(bn, "pairp") {
-		if (alEqual(inner, "pair") ||
+		if alEqual(inner, "__unk__") {
+			return alCons(true, []any{"g", "pair", []any{"__unk__", "__unk__"}})
+		} else if (alEqual(inner, "pair") ||
 			alEqual(inner, "list") ||
 			(pairp(inner) &&
 				(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "h")) &&
@@ -1590,7 +1625,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "pair")
 		}
 	} else if alEqual(bn, "functionp") {
-		if (alEqual(inner, "fn") || (pairp(inner) && alEqual(alHead(inner), "fn"))) {
+		if alEqual(inner, "__unk__") {
+			return alCons(true, "__unk__")
+		} else if (alEqual(inner, "fn") || (pairp(inner) && alEqual(alHead(inner), "fn"))) {
 			return alCons(true, inner)
 		} else if (inner0 == nil) {
 			return nil
@@ -1598,7 +1635,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "fn")
 		}
 	} else if alEqual(bn, "futurep") {
-		if (alEqual(inner, "future") ||
+		if alEqual(inner, "__unk__") {
+			return alCons(true, []any{"g", "future", []any{"__unk__"}})
+		} else if (alEqual(inner, "future") ||
 			(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "future"))) {
 			return alCons(true, inner)
 		} else if (inner0 == nil) {
@@ -1607,12 +1646,15 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 			return alCons(true, "future")
 		}
 	} else if (alEqual(bn, "vecp") || alEqual(bn, "__xa_plain_vec_p")) {
-		if (alEqual(inner, "vec") ||
+		if alEqual(inner, "__unk__") {
+			return alCons(true, []any{"g", "vec", []any{"__unk__"}})
+		} else if (alEqual(inner, "vec") ||
 			alEqual(inner, "pvec") ||
 			(stringp(inner) && alTruthy(xaTypIsStructP(inner))) ||
 			(pairp(inner) && alEqual(alHead(inner), "h") && alEqual(nth(1, inner), "vec")) ||
 			(pairp(inner) &&
 				alEqual(alHead(inner), "g") &&
+				(!(alTruthy(xaGtrecNameP(nth(1, inner))))) &&
 				(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "future", "pid")))))) {
 			return alCons(true, inner)
 		} else if (inner0 == nil) {

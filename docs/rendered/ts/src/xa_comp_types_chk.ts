@@ -1240,7 +1240,12 @@ function xaGtypChkElseArm(hd: unknown, args: unknown, expr: unknown, env: unknow
     } else if ((al_equal(hn, "__xa_contract_fail") || al_equal(hn, "__xa_b_error"))) {
       return cons(rem, tail(xaGtypEval(expr, env, null, state, dyn)));
     } else if (al_equal(hn, "__xa_uniq")) {
-      if ((pairp(tail(args)) && pairp(tail(tail(args))))) {
+      const mspec = xaMtyMarkerSpec(args);
+      if ((pairp(mspec) && al_equal(al_str(head(mspec)), "__xa_mexh") && pairp(tail(args)))) {
+        const r = xaMtySync(nth(1n, mspec), env, state, dyn);
+        const _a = xaMtyAnalyze(head(r), nth(2n, mspec), nth(3n, mspec), xaMtyCx(state, tail(r)));
+        return cons(cons([nth(1n, args), env, exp], rem), tail(r));
+      } else if ((pairp(tail(args)) && pairp(tail(tail(args))))) {
         return cons(rem, xaGtypChkRet(expr, env, exp, state, dyn));
       } else {
         return cons((pairp(tail(args)) ? cons([nth(1n, args), env, exp], rem) : rem), dyn);
