@@ -18,6 +18,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// True when the function carries the `loop-opt` attribute that enables this pass.
@@ -2220,8 +2221,28 @@ pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Va
         } else {
             xa_air_opt_loop_good("l.eq", head(dv), vec![sym("imm-i"), 0], tail(dv), fx)
         };
+        let lim_t0 = {
+            let lv = xa_air_opt_loop_imm(lim);
+            if numberp(lv) {
+                (al_mod(lv, 8) == 0)
+            } else {
+                xa_air_opt_tag0_i64_p(iv[4], fx)
+            }
+        };
         let t0_s8 = if al_truthy(&(pval)) {
-            ((c == 8) && ((iv[4] == "lt") && (head(b0) == vec![sym("imm-i"), 0])))
+            if (c == 8) {
+                if (!al_truthy(&(iv[13]))) {
+                    if (iv[14] == 0) {
+                        (if (head(b0) == vec![sym("imm-i"), 0]) { lim_t0 } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };

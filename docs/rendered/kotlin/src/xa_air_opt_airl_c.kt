@@ -1088,9 +1088,15 @@ private fun xaAirOptLSlInlineFn(fn: Any?, cands: Any?): Any? {
         val nb = blks.size
         val selfNm = xaAirFnName(fn).toString()
         val callerVt = xaAirFnValtbl(fn)
+        val callerBi = xaAirFnBlkidx(fn)
         val rets = xaAirFnRets(fn)
         val callerRet = if (pairp(rets) && rets.second == null) rets.first.toString() else null
-        val pfx0 = xaAirOptLSlFreshPfx("_sl", mapKeys(callerVt), mapKeys(xaAirFnBlkidx(fn)), 0L)
+        val pfx0 = xaAirOptLSlFreshPfx(
+            "_sl",
+            if (callerVt == null) null else mapKeys(callerVt),
+            if (callerBi == null) null else mapKeys(callerBi),
+            0L
+        )
         val r = xaAirOptLSlBlks(
             blks,
             0L,
@@ -1432,7 +1438,14 @@ private fun xaAirOptLSlTailLoopFn(fn: Any?, lcands: Any?): Any? {
         val selfNm = xaAirFnName(fn).toString()
         val rets = xaAirFnRets(fn)
         val cret = if (pairp(rets) && rets.second == null) rets.first.toString() else null
-        val pfx0 = xaAirOptLSlFreshPfx("_lp", mapKeys(xaAirFnValtbl(fn)), mapKeys(xaAirFnBlkidx(fn)), 0L)
+        val vt = xaAirFnValtbl(fn)
+        val bi = xaAirFnBlkidx(fn)
+        val pfx0 = xaAirOptLSlFreshPfx(
+            "_lp",
+            if (vt == null) null else mapKeys(vt),
+            if (bi == null) null else mapKeys(bi),
+            0L
+        )
         val r = xaAirOptLSlTlScan(blks, 0L, nb, lcands, selfNm, cret, pfx0, nb, 0L, null, null, null)
         if ((nth(2L, r)) == null) {
             return fn

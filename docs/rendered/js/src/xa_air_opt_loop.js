@@ -47,6 +47,12 @@ function al_div(a, b) { // integers (BigInt): floored division (rounds toward -i
   if (typeof a === "number" && typeof b === "number") return a / b;
   throw new TypeError("Cannot mix integer and float operands");
 }
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** True when the function carries the `loop-opt` attribute that enables this pass. */
@@ -2285,11 +2291,24 @@ function xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk) {
         ? tail(dv)
         : xaAirOptLoopGood("l.eq", head(dv), [sym("imm-i"), 0n], tail(dv), fx)
     );
+    const limT0 = (() => {
+      const lv = xaAirOptLoopImm(lim);
+      if (numberp(lv)) {
+        return al_bool((al_mod(lv, 8n) === 0n));
+      } else {
+        return xaAirOptTag0I64P(al_vec_ref(iv, 4n), fx);
+      }
+    })();
     const t0S8 = (
       al_truthy(pval)
         ? (
-          al_bool((c === 8n)) &&
-          (al_equal(al_vec_ref(iv, 4n), "lt") && al_equal(head(b0), [sym("imm-i"), 0n]))
+          (c === 8n)
+            ? (
+              (!(al_truthy(al_vec_ref(iv, 13n))))
+                ? ((al_vec_ref(iv, 14n) === 0n) ? (al_equal(head(b0), [sym("imm-i"), 0n]) ? limT0 : null) : null)
+                : null
+            )
+            : null
         )
         : null
     );

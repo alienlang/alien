@@ -58,6 +58,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -2714,10 +2715,33 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 			}
 		}()
 		s3 := func() any { if (alHead(dv) == nil) { return alTail(dv) }; return xaAirOptLoopGood("l.eq", alHead(dv), []any{alSym("imm-i"), 0}, alTail(dv), fx) }()
+		limT0 := func() any {
+			lv := xaAirOptLoopImm(lim)
+			if numberp(lv) {
+				return (alMod(lv, 8) == 0)
+			} else {
+				return xaAirOptTag0I64P(alVecRef(iv, 4), fx)
+			}
+		}()
 		t0S8 := alAnd(
 			pval,
 			func() any {
-				return ((c == 8) && alEqual(alVecRef(iv, 4), "lt") && alEqual(alHead(b0), []any{alSym("imm-i"), 0}))
+				return alAnd(
+					(c == 8),
+					func() any {
+						return alAnd(
+							(!(alTruthy(alVecRef(iv, 13)))),
+							func() any {
+								return alAnd(
+									(alVecRef(iv, 14) == 0),
+									func() any {
+										return alAnd(alEqual(alHead(b0), []any{alSym("imm-i"), 0}), func() any { return limT0 })
+									},
+								)
+							},
+						)
+					},
+				)
 			},
 		)
 		lm1 := func() any { if alTruthy(t0S8) { return nil }; return xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx) }()

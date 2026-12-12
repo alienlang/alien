@@ -1175,7 +1175,13 @@ fn xa_air_opt_st_l_strength_checks(lver: Val, fn_ls: Val, fn_lc: Val, fn_lb: Val
             )
         ), "l-bypass-mod64-shift-count-only"),
         xa_air_opt_st_check(((!fn_lvc.is_none()) && (xa_air_fn_blocks(fn_lvc).len() == 1)), "l-valbits-nil-prune"),
-        xa_air_opt_st_check(((!fn_sum2.is_none()) && (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == 2)), "e2e-sum2-const-valbits"),
+        xa_air_opt_st_check((
+            (!fn_sum2.is_none()) &&
+            (
+                (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == 1) &&
+                (xa_air_opt_st_count_op(fn_sum2, "l.add.ovf") == 0)
+            )
+        ), "e2e-sum2-const-valbits"),
         xa_air_opt_st_check((
             (!fn_lud.is_none()) &&
             (

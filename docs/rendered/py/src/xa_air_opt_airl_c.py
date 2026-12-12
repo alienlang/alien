@@ -921,9 +921,10 @@ def xa_air_opt_l_sl_inline_fn(fn, cands):
         nb = al_len(blks)
         self_nm = str(xa_air_fn_name(fn))
         caller_vt = xa_air_fn_valtbl(fn)
+        caller_bi = xa_air_fn_blkidx(fn)
         rets = xa_air_fn_rets(fn)
         caller_ret = (str(head(rets)) if (pairp(rets) and (tail(rets) is None)) else None)
-        pfx0 = xa_air_opt_l_sl_fresh_pfx("_sl", map_keys(caller_vt), map_keys(xa_air_fn_blkidx(fn)), 0)
+        pfx0 = xa_air_opt_l_sl_fresh_pfx("_sl", (None if (caller_vt is None) else map_keys(caller_vt)), (None if (caller_bi is None) else map_keys(caller_bi)), 0)
         r = xa_air_opt_l_sl_blks(blks, 0, nb, cands, self_nm, caller_vt, caller_ret, pfx0, {}, 0, None, None)
         if (nth(2, r) is None):
             return fn
@@ -1223,7 +1224,9 @@ def xa_air_opt_l_sl_tail_loop_fn(fn, lcands):
         self_nm = str(xa_air_fn_name(fn))
         rets = xa_air_fn_rets(fn)
         cret = (str(head(rets)) if (pairp(rets) and (tail(rets) is None)) else None)
-        pfx0 = xa_air_opt_l_sl_fresh_pfx("_lp", map_keys(xa_air_fn_valtbl(fn)), map_keys(xa_air_fn_blkidx(fn)), 0)
+        vt = xa_air_fn_valtbl(fn)
+        bi = xa_air_fn_blkidx(fn)
+        pfx0 = xa_air_opt_l_sl_fresh_pfx("_lp", (None if (vt is None) else map_keys(vt)), (None if (bi is None) else map_keys(bi)), 0)
         r = xa_air_opt_l_sl_tl_scan(blks, 0, nb, lcands, self_nm, cret, pfx0, nb, 0, None, None, None)
         if (nth(2, r) is None):
             return fn

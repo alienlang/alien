@@ -1096,7 +1096,10 @@ def xa_air_opt_st_l_strength_checks(lver, fn_ls, fn_lc, fn_lb, fn_lvc, shl_lvc, 
         xa_air_opt_st_check((al_bool((not (fn_lvc is None))) and al_bool(al_num_eq(al_len(xa_air_fn_blocks(fn_lvc)), 1))), "l-valbits-nil-prune"),
         xa_air_opt_st_check((
             al_bool((not (fn_sum2 is None))) and
-            al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.val.bits"), 2))
+            (
+                al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.val.bits"), 1)) and
+                al_bool(al_num_eq(xa_air_opt_st_count_op(fn_sum2, "l.add.ovf"), 0))
+            )
         ), "e2e-sum2-const-valbits"),
         xa_air_opt_st_check((
             al_bool((not (fn_lud is None))) and
