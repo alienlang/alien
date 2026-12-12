@@ -239,8 +239,40 @@
                   (progn (print "[PASS] freestanding f64 pxor-zero & 64-bit INT64_MIN :on-error live execution (x64+a64, undef=0)") 0)
                   (progn (print-err (cat "[FAIL] freestanding sentinel run rc=" (str (at rr 0)))) 1))))))))))
 
+;; Verify AArch64 freestanding untagged leaf clone preserves user `(fx= (fxand x 7) 0)` entry branches under qemu-aarch64.
+(def- run-c4-a64-low3-check ((work str) (f-lib str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((cc (sh/which "clang"))
+        (lld (sh/which "ld.lld"))
+        (qemu (sh/which "qemu-aarch64")))
+    (if (or (null cc) (null lld) (null qemu))
+      (progn (print "[SKIP] Cycle 4 aarch64 freestanding untag low3-br check: clang/ld.lld/qemu-aarch64 missing") 0)
+      (let* ((f-oa (cat work "/c4_fs_a64.o"))
+             (f-ca (cat work "/c4_chk_a64.c"))
+             (f-ba (cat work "/c4_chk_a64"))
+             (ra (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--lib" "--freestanding" "-O2" "--lib-prefix" "c4_" "--file" f-lib "--out-obj" f-oa) ""))
+             (_ (write-file f-ca (cat
+                                   "static inline void sys_exit(int c) { register int x0 __asm__(\"x0\")=c; register int x8 __asm__(\"x8\")=93;"
+                                   " __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\"); __builtin_unreachable(); }\n"
+                                   "typedef long long i64;\n"
+                                   "int c4_alien_lib_init(void);\n"
+                                   "i64 low3_br(i64, i64);\n"
+                                   "void _start(void) {\n"
+                                   "  if (c4_alien_lib_init() != 0) sys_exit(1);\n"
+                                   "  if (low3_br(0, 0) != 127 || low3_br(1, 0) != 303 || low3_br(2, 1) != 300 || low3_br(8, 0) != 119) sys_exit(2);\n"
+                                   "  sys_exit(0);\n"
+                                   "}\n")))
+             (rl (if (fx= (at ra 0) 0)
+                   (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fuse-ld=lld"
+                                      "-O2" "-nostdlib" "-fno-builtin" "-static" f-ca f-oa "-o" f-ba) "")
+                   ra))
+             (rr (if (fx= (at rl 0) 0) (sh/exec-cmd (list qemu f-ba) "") rl)))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[PASS] Cycle 4 aarch64 freestanding untag low3-br user tag-bit branch sound (qemu-aarch64)") 0)
+          (progn (print-err (cat "[FAIL] Cycle 4 aarch64 low3-br rc=" (str (at rr 0)) " " (at rr 2))) 1))))))
+
 ;; Cycle 4 regression & adversarial soundness suite: overlapping OR-mask merge (4A.1), Rule 6a/6b 61-bit boundary
-;; & shared-comparison escape, Wasm32 decision-tree l.lt interval soundness, and Wasm32 g_inited=3 stale lasterr clear.
+;; & shared-comparison escape, untagged leaf user `(fx= (fxand x 7) 0)` branch preservation (x64+a64+wasm),
+;; Wasm32 decision-tree l.lt interval soundness, and Wasm32 g_inited=3 stale lasterr clear.
 (def- run-c4-soundness-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((f-aln (cat work "/c4_sound.aln"))
          (f-o1  (cat work "/c4_o1"))
@@ -265,13 +297,26 @@
                      "(def duty-clamp ((x i64)) -> i64\n"
                      "  (if (fx>= x 85) 0 (if (fx<= x 55) 1000 (fx* (fx- 85 x) 33))))\n"
                      "(def admit-ok ((u i64) (r i64) (c i64)) -> i64\n"
-                     "  (if (fx>= u 0) (if (fx>= r 0) (if (fx>= c 0) (if (fx<= u c) (if (fx<= r (fx- c u)) 1 0) 0) 0) 0) 0))\n"))
+                     "  (if (fx>= u 0) (if (fx>= r 0) (if (fx>= c 0) (if (fx<= u c) (if (fx<= r (fx- c u)) 1 0) 0) 0) 0) 0))\n"
+                     "(def low3-br ((x i64) (y i64)) -> i64\n"
+                     "  (if (fx= (fxand x 7) 0)\n"
+                     "    (let* ((a (fxor x 100)) (b (fxxor a y)) (c (fxor (fxand b 255) (fxshr y 1)))\n"
+                     "           (d (fxxor c (fxand x 1023))) (e (fxor d (fxshr b 2))) (f (fxxor e (fxand y 511)))\n"
+                     "           (g (fxor f (fxshr c 3))) (h (fxxor g (fxand x 2047))) (k (fxor h (fxshr d 4)))\n"
+                     "           (m (fxxor k (fxand y 4095))) (n (fxor m (fxshr e 5))))\n"
+                     "      (fxor n 100))\n"
+                     "    (let* ((a (fxor x 300)) (b (fxxor a y)) (c (fxor (fxand b 255) (fxshr y 2)))\n"
+                     "           (d (fxxor c (fxand x 1023))) (e (fxor d (fxshr b 3))) (f (fxxor e (fxand y 511)))\n"
+                     "           (g (fxor f (fxshr c 4))) (h (fxxor g (fxand x 2047))) (k (fxor h (fxshr d 5)))\n"
+                     "           (m (fxxor k (fxand y 4095))) (n (fxor m (fxshr e 6))))\n"
+                     "      (fxor n 300))))\n"))
          (aln-exps (cat
                      "(export-c \"overlap_or\" overlap-or ((x i64)) -> i64)\n"
                      "(export-c \"dt_unreach\" dt-unreach ((x i64)) -> i64)\n"
                      "(export-c \"shared_sub_cmp\" shared-sub-cmp ((a i64) (b i64)) -> i64)\n"
                      "(export-c \"duty_clamp\" duty-clamp ((x i64)) -> i64)\n"
-                     "(export-c \"admit_ok\" admit-ok ((u i64) (r i64) (c i64)) -> i64)\n"))
+                     "(export-c \"admit_ok\" admit-ok ((u i64) (r i64) (c i64)) -> i64)\n"
+                     "(export-c \"low3_br\" low3-br ((x i64) (y i64)) -> i64)\n"))
          (f-lib  (cat work "/c4_lib.aln"))
          (f-waln (cat work "/c4_w.aln"))
          (_ (write-file f-aln (cat aln-defs
@@ -280,7 +325,7 @@
                                 "    (fx+ (fx* 1000 (dt-unreach 10))\n"
                                 "      (fx+ (fx* 10000 (dt-unreach 3))\n"
                                 "        (fx+ (shared-sub-cmp a b)\n"
-                                "          (fx+ (duty-clamp b) (admit-ok 10 20 30)))))))))\n")))
+                                "          (fx+ (duty-clamp b) (fx+ (admit-ok 10 20 30) (low3-br 1 0))))))))))\n")))
          (_ (write-file f-lib (cat aln-defs aln-exps)))
          (_ (write-file f-waln (cat aln-defs "(def emit-err-ret ((x i64)) -> i64 !io (print-err \"boom\") x)\n" aln-exps "(export-c \"emit_err_ret\" emit-err-ret ((x i64)) -> i64)\n")))
          (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
@@ -288,7 +333,7 @@
          (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
          (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
          (p-ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0)
-                    (equal (at x1 1) (at x2 1)) (equal (s/trim (at x2 1)) "1108")))
+                    (equal (at x1 1) (at x2 1)) (equal (s/trim (at x2 1)) "1411")))
          (e1 (if p-ok
                (progn (print "[PASS] Cycle 4 AIR-L algebraic + Rule 6b shared-cmp -O1 == -O2 parity") 0)
                (progn (print-err (cat "[FAIL] Cycle 4 -O1 vs -O2 mismatch: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " o1=" (at x1 1) " o2=" (at x2 1))) 1)))
@@ -296,7 +341,7 @@
          (_ (write-file f-c (cat
                               "#include <stdint.h>\n"
                               "int c4_alien_lib_init(void);\n"
-                              "int64_t overlap_or(int64_t), dt_unreach(int64_t), shared_sub_cmp(int64_t,int64_t), duty_clamp(int64_t), admit_ok(int64_t,int64_t,int64_t);\n"
+                              "int64_t overlap_or(int64_t), dt_unreach(int64_t), shared_sub_cmp(int64_t,int64_t), duty_clamp(int64_t), admit_ok(int64_t,int64_t,int64_t), low3_br(int64_t,int64_t);\n"
                               "int main(void) {\n"
                               "  if (c4_alien_lib_init() != 0) return 1;\n"
                               "  int64_t hi = (1LL<<60)-1, lo = -(1LL<<60);\n"
@@ -305,13 +350,15 @@
                               "  if (shared_sub_cmp(hi, lo) != 100) return 4;\n"
                               "  if (duty_clamp(lo) != 1000 || duty_clamp(hi) != 0 || duty_clamp(70) != 495) return 5;\n"
                               "  if (admit_ok(hi, 0, hi) != 1 || admit_ok(hi, 1, hi) != 0 || admit_ok(lo, 0, hi) != 0) return 6;\n"
+                              "  if (low3_br(0, 0) != 127 || low3_br(1, 0) != 303 || low3_br(2, 1) != 300 || low3_br(8, 0) != 119) return 7;\n"
                               "  return 0;\n"
                               "}\n")))
          (rc (if (fx= (at rf 0) 0) (sh/exec-cmd (list "clang" "-O2" f-c f-o "-o" f-bin) "") rf))
          (rx (if (fx= (at rc 0) 0) (sh/exec-cmd (list f-bin) "") rc))
          (e2 (if (fx= (at rx 0) 0)
-               (progn (print "[PASS] Cycle 4 x86-64 freestanding untag 61-bit boundary & Rule 6b shared-cmp sound") 0)
+               (progn (print "[PASS] Cycle 4 x86-64 freestanding untag 61-bit boundary, Rule 6b shared-cmp & low3-br sound") 0)
                (progn (print-err (cat "[FAIL] Cycle 4 x86-64 freestanding check rc=" (str (at rx 0)) " " (at rx 2))) 1)))
+         (e2a (run-c4-a64-low3-check work f-lib))
          (rw (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" f-waln "--out-obj" f-w) ""))
          (_ (write-file f-js (cat
                                "import fs from 'node:fs';\n"
@@ -322,15 +369,16 @@
                                "if (e.shared_sub_cmp(hi, lo) !== 100n) process.exit(4);\n"
                                "if (e.duty_clamp(lo) !== 1000n || e.duty_clamp(hi) !== 0n || e.duty_clamp(70n) !== 495n) process.exit(5);\n"
                                "if (e.admit_ok(hi, 0n, hi) !== 1n || e.admit_ok(hi, 1n, hi) !== 0n || e.admit_ok(lo, 0n, hi) !== 0n) process.exit(6);\n"
+                               "if (e.low3_br(0n, 0n) !== 127n || e.low3_br(1n, 0n) !== 303n || e.low3_br(2n, 1n) !== 300n || e.low3_br(8n, 0n) !== 119n) process.exit(11);\n"
                                "if (e.emit_err_ret(42n) !== 42n) process.exit(7);\n"
                                "if (e.alien_last_error() === 0) process.exit(8);\n"
                                "if (e.admit_ok(10n, 20n, 30n) !== 1n) process.exit(9);\n"
                                "if (e.alien_last_error() !== 0) process.exit(10);\n")))
          (rn (if (fx= (at rw 0) 0) (sh/exec-cmd (list "node" f-js f-w) "") rw))
          (e3 (if (fx= (at rn 0) 0)
-               (progn (print "[PASS] Cycle 4 Wasm32 dtree interval + Rule 6b shared-cmp + g_inited=3 stale lasterr clear") 0)
+               (progn (print "[PASS] Cycle 4 Wasm32 dtree interval + Rule 6b shared-cmp + low3-br + g_inited=3 stale lasterr clear") 0)
                (progn (print-err (cat "[FAIL] Cycle 4 Wasm32 check rc=" (str (at rn 0)) " " (at rn 1) (at rn 2))) 1))))
-    (fx+ (fx+ e1 e2) e3)))
+    (fx+ (fx+ e1 (fx+ e2 e2a)) e3)))
 
 ;; Adversarial soundness regression tests for AWFY compiler passes:
 ;; (1) `"vb:"` across GC-triggering calls (heap ptr vs fixnum parity),
