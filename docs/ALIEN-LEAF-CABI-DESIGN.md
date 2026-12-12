@@ -932,12 +932,17 @@ Wave 4A-3 eliminates all hardcoded `(i - 6)*8` / `(i - 4)*8` / `(i - 8)*8` offse
 ### 4.1 Wave 4B-0 (Prerequisite) and Wave 4B-1 (All 4 Targets)
 
 #### Wave 4B-0 Prerequisite: Balanced Android `tc-r15` Error Accounting
-- **Current state (corrected, Opus R2-2 / Neon R2-5 / Sol R2-5):**
+- **Status: landed.** `xa-be-x64-tramp-sysv-entry-onto-opt` and `xa-be-x64-tramp-sysv-exit-onto-opt` (`src/xa_be_x64_selftest_b.aln`) emit `xa-be-x64-tramp-clear-err-onto` in their `tc-r15` arms.
+  - Every Android x86-64 export, leaf slow arm, and static callback (`--lib`, `--acr --lib`, `--out-obj`) clears `TC[70048]` with a balanced `rt_lib_err_active` decrement.
+  - `xa-be-x64-leaf-patch-r15-err` and both call sites are deleted. Export-only objects stay byte-identical on every target, and only Android x86-64 callback trampolines change.
+  - Test #2 lives in `tests/multi_target/leaf_cabi_test.aln` (emitter IR audit, removal pin, address-checked disassembly audit, and live C host arms).
+    It runs directly through `./build/alien-run tests/multi_target/leaf_cabi_test.aln` and as the `leaf-cabi` job of `./build/alien-runner` multi-target Wave 1, and it exits 1 on any `[FAIL]` or `[SKIP]`.
+- **Pre-fix state (corrected, Opus R2-2 / Neon R2-5 / Sol R2-5):**
   - The generic `tc-r15` trampoline (`xa-be-x64-emit-export-c-tramp-sysv-v2-err` with `tc-r15-p = t`, dispatched at `src/xa_be_x64_selftest_b.aln:1471-1472`) clears `TC+70048` by direct store `(150 70048 0)` at entry (`:1154`) and exit (`:1230`) without decrementing `rt_lib_err_active`.
   - Exports are ALREADY patched: `xa-be-x64-emit-export-c-tramps-loop` applies `xa-be-x64-leaf-patch-r15-err` (`src/xa_obj_coff.aln:1629`) to every declined non-Win64 `tc-r15` export (`r15-gen`, `src/xa_be_x64_leaf.aln:681-684`), and accepted clones' slow arms are patched in `xa-be-x64-leaf-emit-tramp-td` (`src/xa_obj_coff.aln:1644-1649`).
   - The live unpatched leak is the static C callback path: `xa-be-x64-emit-callback-tramps-loop` emits each callback through `xa-be-x64-emit-export-c-tramp-lbl-td` at `src/xa_be_x64_leaf.aln:1188` with NO patch.
   - Failure scenario: a caught trap sets `TC[70048] = 1` and increments `rt_lib_err_active` (`src/xa_air_rt_pal_ffi.aln:251-254`); a later callback entered on the same thread clears the flag directly, leaving `rt_lib_err_active > 0` permanently, so every later leaf entry (`rt_lib_err_active == 0` check) routes slow.
-- **Fix (Wave 4B-0, before Wave 4A-1 Android rollout):** emit balanced `xa-be-x64-tramp-clear-err-onto` (`src/xa_be_x64_selftest_b.aln:1517`) directly inside the generic `tc-r15` trampoline for ALL exports AND callbacks.
+- **Fix (Wave 4B-0, before Wave 4A-1 Android rollout):** emit balanced `xa-be-x64-tramp-clear-err-onto` (`src/xa_be_x64_selftest_b.aln:1554`) directly inside the generic `tc-r15` trampoline for ALL exports AND callbacks.
   - It performs the `rt_ffi_clear_last_err` 1 -> 0 decrement (`src/xa_air_rt_pal_ffi.aln:256-262`); then delete `xa-be-x64-leaf-patch-r15-err` and both of its call sites.
 - **Regression test:** Test #2 (Section 5.2), whose primary reproducer is the callback path.
 
@@ -1634,7 +1639,7 @@ Ratios below compare against the Section 1.1 spike baselines and are hypotheses 
 
 ## 7. Phased Implementation Wave Plan and Merge-Blocking Gates
 
-- **Wave 4B-0 (Prerequisite, Android `tc-r15` Error Accounting):**
+- **Wave 4B-0 (Prerequisite, Android `tc-r15` Error Accounting), landed:**
   - Emit balanced `xa-be-x64-tramp-clear-err-onto` inside the generic `tc-r15` trampoline for all exports AND static callbacks (closing the `src/xa_be_x64_leaf.aln:1188` leak) and delete `xa-be-x64-leaf-patch-r15-err`; land Test #2.
 - **Wave 4A-1 (Core Unified `c-ptr` / `!ffi` / `u64` / Division / Theorem 2 v3 / Canonical Framed Leaves):**
   - Unify `xa-be-leaf-unbox-air` with Invariant I1 (`== 2`/`!= 2`), per-edge `ffcl_*` splitting, stable-storage wide-read collapse (with the exact `-> int` return-guard exemption), the closed sort table (`i64-raw`, `val-bool`, the `i64-tagged-fx` view) + representation tags,
@@ -1665,31 +1670,34 @@ Ratios below compare against the Section 1.1 spike baselines and are hypotheses 
     as a spilling `N > 0` leaf with private slots in `[rbp - N, rbp)`, its four exact `[rbp + 48]`, `[rbp + 56]`, `[rbp + 64]`, and `[rbp + 72]` loads, the `PUSH_NONVOL rbp` plus `ALLOC N` record, and no `xmm6..xmm15` (Section 3.8, Neon R9-1).
   - Tier-2 stack-arg exports use the Section 3.5 caller-stack load MIR prefix exception.
 - **Wave 4B-1 & 4B-2 (Non-Leaf Trampoline Speedups & Opt-In Linux `--lib-tc=r15`):**
-  - Skip `wrgsbase` AND `ARCH_SET_GS` when `old_gs == tc`; split POSIX vs Win64 `rt_lib_enter`; guard `xa-be-x64-tramp-sysv-catch-onto` (`src/xa_be_x64_selftest_b.aln:1301`) on `(not tc-r15-p)`.
+  - Skip `wrgsbase` AND `ARCH_SET_GS` when `old_gs == tc`; split POSIX vs Win64 `rt_lib_enter`; guard `xa-be-x64-tramp-sysv-catch-onto-opt` (`src/xa_be_x64_selftest_b.aln:1319`) on `(not tc-r15-p)`.
   - Port the 4-slot fast path (with `TC[70064] == 0` admission), exact `TC[70064]` guards, AArch64 classified-lane staging, and the Section 3.2 counterfactual gate.
   - Add the async-signal exclusion to `docs/MULTI-TARGET.md` (settle Win64/Linux/AArch64 timings by spike/test in Wave 4B-1).
   - Land closed-bundle Linux `--lib-tc=r15` (decoupled `td`, `os-name`, `tc-r15` `rt_thr_pthread_start`, fail-closed `!jit` and `--acr --lib` with each explicit `--lib-tc` value, the propagating static syscall audit, the dedicated `r15`-only FSGSBASE-off `strace` arm, and the independent 8-thread mixed `gs` + `r15` two-library test).
 - **Mandatory merge-blocking gates for every wave:**
   - Stage-2 == Stage-3 self-host fixed point (`make -B assemble && make NO_CACHE=1 build/alien-compiler`) and `make templates-check`.
-  - `./build/alien-test --only 0` (Phase 0 size ratchet & Stage-0 lint) and `./build/alien-test --only 2` (extended leaf self-tests).
-  - `./build/alien-ir-verify --self-test` AND `--verify-ir` on all `--lib` test objects across all 4 targets.
+  - `./build/alien-test --only 0` (Phase 0 size ratchet & Stage-0 lint) and `./build/alien-test --only 2` (Stage-2 == Stage-3 RAW == HEX self-host fixed point; it does not run the Section 5.2 groups).
+  - `tests/multi_target/leaf_cabi_test.aln` (the Section 5.2 groups) runs directly through `./build/alien-run tests/multi_target/leaf_cabi_test.aln` and through `./build/alien-runner` multi-target Wave 1 (job `leaf-cabi`); it exits 1 on any `[FAIL]` or `[SKIP]`.
+  - `./build/alien-ir-verify --self-test` AND `--verify-ir` on every non-`--acr` `--lib` test object across all 4 targets (Test #2 builds each one under `--verify-ir`).
+    `--verify-ir` cannot be combined with `--acr` (`tools/xa_cli.aln:744-752`), so each `--acr --lib` test object is verified by the Section 5.2 disassembly audit and live host accounting instead.
   - Live execution of every Section 5.2 test group tagged for the wave, on each target in its stated scope (`x86-64` Linux native, Android `tc-r15`, AArch64 `qemu-aarch64` / native ARM64, Win64 CI), with explicit expected declines where stated.
   - For Wave 4A-1 and every later wave: `tests/multi_target/p7_leaf_export_parity_test.aln` passes with exactly the wave-scoped audit updates of Test #15a and no other change (Wave 4A-1: the extent-driven guard and fast audits on both ISAs; Wave 4A-3: Win64 `leaf_f64_sum8`), with every disassembly audit and live host run and no `[SKIP]`.
     So no shipping `f64` or mixed leaf export falls back to the general trampoline, and no per-target classification, framelessness check, or C host result is weakened (Opus R6-1, Sol R5-1, Neon R7-2, Opus R7-2).
     The runner provides `llvm-objdump`, `llvm-readobj`, `llvm-dwarfdump`, `gcc`, `timeout`, `clang`, `ld.lld`, and `qemu-aarch64`, and a `[SKIP]` line fails the gate (Sol R8-4).
   - The Section 6.3 positive qualification gate and the single no-regression rule for every kernel landed by the wave.
-  - `./build/alien --file <f> --fmt-check` on all modified `.aln` files.
+  - `./build/alien --file <f> --fmt-check` on all modified modular `.aln` files under `src/`, `tests/`, `bench/`, and `tools/`.
+    The generated aggregate `src/xa_compiler_all.aln` is excluded, matching `xrt-fmt-check-files` (`tools/xa_run_tests.aln:1748-1751`); `make -B assemble` must still reproduce it byte for byte.
   - **Reproducible OSS provenance & hygiene gate (`AGENTS.md` Rule 7), exact commands and scope:**
 
 ```bash
-FILES=$(git diff --name-only --diff-filter=AM origin/main...HEAD -- docs src tests bench tools/ir_verify)
+FILES=$(git diff --name-only --diff-filter=AM origin/main...HEAD -- docs src tests bench tools | grep -v '^src/xa_compiler_all\.aln$')
 git diff --stat origin/main...HEAD
 ./tools/scripts/sync-doc-links.aln --check
 ! grep -nE '/(home|Users)/[A-Za-z0-9_.-]+' $FILES
 ! LC_ALL=C grep -nP '\xe2\x80[\x93\x94]' $FILES
 ```
 
-  - The scope is every added or modified tracked file under `docs/`, `src/`, `tests/`, `bench/`, and `tools/ir_verify/`; `sync-doc-links.aln --check` covers `[CODE-HOME-LEAK]`, `[NO-TABLE]`, and `[ORPHAN-DOC]`.
+  - The scope is every added or modified tracked file under `docs/`, `src/`, `tests/`, `bench/`, and `tools/`, except the generated aggregate `src/xa_compiler_all.aln` (it inherits text from the modular `src/*.aln` sources the scan already covers); `sync-doc-links.aln --check` covers `[CODE-HOME-LEAK]`, `[NO-TABLE]`, and `[ORPHAN-DOC]`.
   - `IP_HITS=0` is a SEPARATE, recorded manual reviewer attestation over the same `$FILES` (no internal hostnames, URLs, codenames, or handles); it is not an automated repository command.
 
 ## 8. Review Closure Index

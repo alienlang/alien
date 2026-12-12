@@ -97,8 +97,8 @@ func xrtSafeHomeP(_ home: Any?) -> Any? {
         bytesFindByte(home, 0, 0) < 0 &&
         bytesFindByte(home, 0, 10) < 0 &&
         bytesFindByte(home, 0, 13) < 0 &&
-        !(S.endsWith(home, "/..") != nil) &&
-        !(S.contains(home, "/../") != nil))
+        !((S.endsWith(home, "/..")) != nil) &&
+        !((S.contains(home, "/../")) != nil))
 }
 
 /// Build the augmented PATH including rootless user tool directories.
@@ -125,8 +125,8 @@ func xrtAugmentPath(_ home: Any?, _ basePath: Any?) -> Any? {
 func xrtRepoRootP(_ dir: Any?) -> Any? {
     return (stringp(dir) &&
         Int64(dir.count) > 0 &&
-        Sh.fileP(Sh.pathJoin(dir, "src/xa_ir_asm.aln")) != nil &&
-        Sh.fileP(Sh.pathJoin(dir, "tools/xa_cli.aln")) != nil)
+        (Sh.fileP(Sh.pathJoin(dir, "src/xa_ir_asm.aln"))) != nil &&
+        (Sh.fileP(Sh.pathJoin(dir, "tools/xa_cli.aln"))) != nil)
 }
 
 /// Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
@@ -173,7 +173,7 @@ func xrtWhichInPath(_ name: Any?, _ searchPath: Any?) -> String? {
         Int64(name.count) == 0 ||
         name == "." ||
         name == ".." ||
-        S.contains(name, "/") != nil) {
+        (S.contains(name, "/")) != nil) {
         return nil
     } else if (!stringp(searchPath) || Int64(searchPath.count) == 0) {
         return nil
@@ -188,7 +188,7 @@ func xrtSelfExe(_ argv0: String, _ basePath: String) -> String {
     let lnk = sysReadlink("/proc/self/exe")
     if (stringp(lnk) && Int64(lnk.count) > 1 && lnk[0] == 47 && Sh.fileP(lnk) != nil) {
         return lnk
-    } else if (Int64(argv0.count) > 0 && S.contains(argv0, "/") != nil) {
+    } else if (Int64(argv0.count) > 0 && (S.contains(argv0, "/")) != nil) {
         let rp = Sh.realpath(argv0)
         if (stringp(rp) && Sh.fileP(rp) != nil) {
             return rp
@@ -244,7 +244,7 @@ func xrtPlainRegFileP(_ path: Any?) -> Any? {
     } else {
         let st = sysLstat(path)
         return (st != nil &&
-            !(nth(3, st) != nil) &&
+            !((nth(3, st)) != nil) &&
             (nth(2, st) & 61440) == 32768 &&
             !((nth(2, st) & 292) == 0))
     }
@@ -259,10 +259,10 @@ func xrtFilterDirFiles(_ absDir: Any?, _ relDir: Any?, _ entries: Any?, _ pfx: A
         let nm = entries.0
         if (Int64(nm.count) > 0 &&
             !(nm[0] == 46) &&
-            (Int64(pfx.count) == 0 || S.startsWith(nm, pfx) != nil) &&
-            (Int64(sfx.count) == 0 || S.endsWith(nm, sfx) != nil) &&
+            (Int64(pfx.count) == 0 || (S.startsWith(nm, pfx)) != nil) &&
+            (Int64(sfx.count) == 0 || (S.endsWith(nm, sfx)) != nil) &&
             (excl == nil || !(nm == excl)) &&
-            Sh.fileP(Sh.pathJoin(absDir, nm)) != nil) {
+            (Sh.fileP(Sh.pathJoin(absDir, nm))) != nil) {
             return xrtFilterDirFiles(absDir, relDir, entries.1, pfx, sfx, excl, (Sh.pathJoin(relDir, nm), acc))
         } else {
             return xrtFilterDirFiles(absDir, relDir, entries.1, pfx, sfx, excl, acc)
@@ -414,7 +414,7 @@ func xrtSkipZeros(_ raw: Any?, _ i: Any?, _ n: Any?) -> Any? {
 /// Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise.
 func xrtValidateJobs(_ raw: Any?) -> Any? {
     if (!stringp(raw) || !(S.digitsP(raw) != nil)) {
-        return Cli.err("ERROR: invalid jobs value '" + (stringp(raw) ? raw : "") + "' (expected positive integer >= 1)")
+        return Cli.err("ERROR: invalid jobs value '" + ((stringp(raw) ? raw : "")) + "' (expected positive integer >= 1)")
     } else {
         let n = Int64(raw.count)
         let nz = xrtSkipZeros(raw, 0, n)
@@ -440,7 +440,7 @@ func xrtValidateGcOpt(_ flag: Any?, _ raw: Any?) -> Any? {
     if raw == nil {
         return Cli.ok(nil)
     } else if (!stringp(raw) || !(S.digitsP(raw) != nil)) {
-        return Cli.err("ERROR: invalid value '" + (stringp(raw) ? raw : "") + "' for '" + flag + "' (expected integer 0..4294967296)")
+        return Cli.err("ERROR: invalid value '" + ((stringp(raw) ? raw : "")) + "' for '" + flag + "' (expected integer 0..4294967296)")
     } else {
         let n = Int64(raw.count)
         let nz = xrtSkipZeros(raw, 0, n)
@@ -466,7 +466,7 @@ func xrtCheckRawGcEq(_ args: Any?) -> Any? {
         return Cli.ok(true)
     } else if args.0 == "--" {
         return Cli.ok(true)
-    } else if (S.startsWith(args.0, "--gc-size=") != nil || S.startsWith(args.0, "--gc-thresh=") != nil) {
+    } else if ((S.startsWith(args.0, "--gc-size=")) != nil || (S.startsWith(args.0, "--gc-thresh=")) != nil) {
         return Cli.err("ERROR: unsupported syntax '" + args.0 + "' (use space-separated --gc-size N / --gc-thresh N)")
     } else {
         return xrtCheckRawGcEq(args.1)
@@ -552,7 +552,7 @@ private func xrtExtractCpusAllowed(_ txt: String) -> String? {
     let key = "\nCpus_allowed_list:"
     let klen = Int64(key.count)
     let p0 = ({
-        if S.startsWith(txt, "Cpus_allowed_list:") != nil {
+        if (S.startsWith(txt, "Cpus_allowed_list:")) != nil {
             return 18
         } else {
             let hit = stringFind(txt, key, 0)
@@ -990,8 +990,8 @@ func xrtDefKeywordP(_ kw: Any?) -> Any? {
         kw == "defstruct" ||
         kw == "defn" ||
         (Int64(kw.count) >= 4 &&
-            S.startsWith(kw, "def-") != nil &&
-            xrtAllDefDashP(kw, 4, Int64(kw.count)) != nil))
+            (S.startsWith(kw, "def-")) != nil &&
+            (xrtAllDefDashP(kw, 4, Int64(kw.count))) != nil))
 }
 
 /// Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
@@ -1139,7 +1139,7 @@ func xrtCollectDefNamesLines(_ lines: XrtStrList, _ st: Int64, _ acc: XrtStrList
 
 /// Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
 func xrtDropShebang(_ lines: XrtStrList) -> XrtStrList {
-    if (lines != nil && S.startsWith(lines.0, "#!") != nil) {
+    if (lines != nil && (S.startsWith(lines.0, "#!")) != nil) {
         return lines.1
     } else {
         return lines
@@ -1304,11 +1304,11 @@ func xrtParseStage0Lists(_ lines: XrtStrList, _ sec: Int64, _ seenV: XrtStrSet, 
     } else {
         let ln = lines.0
         let sec2 = ({
-            if S.contains(ln, "(def xat-stage0-vm-names") != nil {
+            if (S.contains(ln, "(def xat-stage0-vm-names")) != nil {
                 return 1
-            } else if S.contains(ln, "(def xat-stage0-native-only-names") != nil {
+            } else if (S.contains(ln, "(def xat-stage0-native-only-names")) != nil {
                 return 2
-            } else if S.contains(ln, "(def xat-stage0-builtins-map") != nil {
+            } else if (S.contains(ln, "(def xat-stage0-builtins-map")) != nil {
                 return 0
             } else {
                 return sec
@@ -1387,7 +1387,7 @@ func xrtStage0MapCheck(_ repoRoot: String) -> XrtCmdRes {
 func xrtResolveBinInPath(_ bin: Any?, _ searchPath: String) -> String? {
     if (!stringp(bin) || Int64(bin.count) == 0) {
         return nil
-    } else if S.contains(bin, "/") != nil {
+    } else if (S.contains(bin, "/")) != nil {
         if (Sh.fileP(bin) != nil && Sh.execP(bin) != nil) {
             return bin
         } else {
@@ -1685,24 +1685,24 @@ func xrtAssembleMakeChecks(_ repoRoot: String, _ d: String, _ out: String, _ exp
         let r1 = xrtAsCmdRes(Sh.execEnv(envp, mkArgv, ""))
         if !(r1[0] == 0) {
             return r1
-        } else if !(xrtFilesEqRaw(out, expected) != nil) {
+        } else if !((xrtFilesEqRaw(out, expected)) != nil) {
             return [1, "", "assemble-atomicity: make assemble output mismatch\n"]
         } else {
             writeFile(out, "stale\n")
             let r2 = xrtAsCmdRes(Sh.execEnv(envp, mkArgv, ""))
             if !(r2[0] == 0) {
                 return r2
-            } else if !(xrtFilesEqRaw(out, expected) != nil) {
+            } else if !((xrtFilesEqRaw(out, expected)) != nil) {
                 return [1, "", "assemble-atomicity: make assemble failed to rebuild stale output\n"]
             } else {
                 let lastBak = Sh.pathJoin(d, "last-module")
-                if !(sysRename(last, lastBak) != nil && sysMkdir(last) != nil) {
+                if !((sysRename(last, lastBak)) != nil && sysMkdir(last) != nil) {
                     return [1, "", "assemble-atomicity: failed to replace last module with directory\n"]
                 } else {
                     let r3 = xrtAsCmdRes(Sh.execEnv(envp, mkArgv, ""))
                     if r3[0] == 0 {
                         return [1, "", "make assemble unexpectedly succeeded on directory module\n"]
-                    } else if !(xrtFilesEqRaw(out, expected) != nil) {
+                    } else if !((xrtFilesEqRaw(out, expected)) != nil) {
                         return [1, "", "assemble-atomicity: make assemble clobbered output on error\n"]
                     } else {
                         Sh.rmRf(last)
@@ -1759,7 +1759,7 @@ func xrtAssembleAtomicityCheck(_ repoRoot: String, _ makeCmd: Any?, _ augPath: S
                 return [1, "", "assemble-atomicity: build/alien --assemble produced no output\n"]
             } else {
                 writeFile(expected, readFile(out))
-                if !(sysRename(last, lastBak) != nil && sysMkdir(last) != nil) {
+                if !((sysRename(last, lastBak)) != nil && sysMkdir(last) != nil) {
                     Sh.rmRf(d)
                     return [1, "", "assemble-atomicity: failed to stage directory module\n"]
                 } else {
@@ -1767,12 +1767,12 @@ func xrtAssembleAtomicityCheck(_ repoRoot: String, _ makeCmd: Any?, _ augPath: S
                     if r1[0] == 0 {
                         Sh.rmRf(d)
                         return [1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"]
-                    } else if !(xrtFilesEqRaw(out, expected) != nil) {
+                    } else if !((xrtFilesEqRaw(out, expected)) != nil) {
                         Sh.rmRf(d)
                         return [1, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n"]
                     } else {
                         Sh.rmRf(last)
-                        if !(sysRename(lastBak, last) != nil) {
+                        if !((sysRename(lastBak, last)) != nil) {
                             Sh.rmRf(d)
                             return [1, "", "assemble-atomicity: failed to restore last module\n"]
                         } else {
@@ -1785,7 +1785,7 @@ func xrtAssembleAtomicityCheck(_ repoRoot: String, _ makeCmd: Any?, _ augPath: S
                             } else if (!(Sh.fileP(oldLink) != nil) || !(readFile(oldLink) == "previous\n")) {
                                 Sh.rmRf(d)
                                 return [1, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"]
-                            } else if !(xrtFilesEqRaw(out, expected) != nil) {
+                            } else if !((xrtFilesEqRaw(out, expected)) != nil) {
                                 Sh.rmRf(d)
                                 return [1, "", "assemble-atomicity: hardlink replacement output mismatch\n"]
                             } else {
@@ -1799,7 +1799,7 @@ func xrtAssembleAtomicityCheck(_ repoRoot: String, _ makeCmd: Any?, _ augPath: S
                                     Sh.rmRf(d)
                                     return rm
                                 } else {
-                                    let sk = (mres == nil ? "[SKIP] assemble-atomicity (make assemble checks): " + mbin + " not found\n" : "") + (tres == nil ? "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" : "")
+                                    let sk = ((mres == nil ? "[SKIP] assemble-atomicity (make assemble checks): " + mbin + " not found\n" : "")) + ((tres == nil ? "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" : ""))
                                     Sh.rmRf(d)
                                     return [0, sk, ""]
                                 }
@@ -1928,7 +1928,7 @@ func xrtRunRemoteJitElf(_ repoRoot: String, _ needCd: Bool, _ scriptPath: String
     } else {
         let comp = Sh.pathJoin(work, "remote_jit_delayed_compiler")
         let wrapper = "#!/bin/sh\n" + sleepBin + " 1 || exit $?\nexec build/alien-compiler \"$@\"\n"
-        if Sh.writeAtomic(comp, wrapper, 448) != nil {
+        if (Sh.writeAtomic(comp, wrapper, 448)) != nil {
             return xrtExecInRepo(repoRoot, needCd, env, [bin, "--call", "demo", "--args", formatSexp([comp])])
         } else {
             return [1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
@@ -1957,7 +1957,7 @@ func xrtExRemoteJitCleanup(_ repoRoot: String, _ needCd: Bool, _ scriptPath: Str
         )
         let left = sysReaddir(td)
         let cleaned = Sh.rmRf(td)
-        if !(r[0] == 1 && S.contains(r[2], "Remote JIT server exited (rc=127):") != nil) {
+        if !(r[0] == 1 && (S.contains(r[2], "Remote JIT server exited (rc=127):")) != nil) {
             return [1, r[1], "remote_jit_tcp cleanup: expected the server's launch failure: " + r[2]]
         } else if left != nil {
             return [1, "", "remote_jit_tcp cleanup: staging directory leaked: " + formatSexp(left)]
@@ -1991,7 +1991,7 @@ func xrtExRemoteJit(_ repoRoot: String, _ needCd: Bool, _ scriptPath: String, _ 
         let baseErr = xrtCombineOutput(r1[2], r2[2])
         if !(r2[0] == 0) {
             return [r2[0], xrtCombineOutput(r1[1], r2[1]), baseErr]
-        } else if !(S.endsWith(out2, want) != nil) {
+        } else if !((S.endsWith(out2, want)) != nil) {
             return [1, xrtCombineOutput(r1[1], "FAIL: remote_jit_tcp unexpected output: " + out2 + "\n"), baseErr]
         } else {
             let r3 = xrtExRemoteJitCleanup(repoRoot, needCd, scriptPath, bin)
@@ -2502,7 +2502,7 @@ private func xrtToolShardFilesLoop(_ repoRoot: Any?, _ toolsAbs: Any?, _ entries
         let e = entries.0
         if (e == "." ||
             e == ".." ||
-            S.startsWith(e, ".") != nil ||
+            (S.startsWith(e, ".")) != nil ||
             e == "cli" ||
             e == "scripts" ||
             e == "bootstrap" ||
@@ -2822,6 +2822,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             "p7-leaf-export-parity",
             "",
             xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
+            "leaf-cabi",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/leaf_cabi_test.aln", nil),
             env,
             wd,
             180
@@ -3909,6 +3917,48 @@ private func xrtWave1ToolJobs(_ cfg: Any?, _ repo: Any?, _ needCd: Any?, _ wd: A
             wd,
             nil
         ),
+        xrtCmdJob(
+            "loop-bce-eq-ct-o2 (x64)",
+            "",
+            [
+                "build/alien-ir-verify",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ],
+            envS,
+            wd,
+            nil
+        ),
+        xrtCmdJob(
+            "loop-bce-eq-ct-o2 (a64)",
+            "",
+            [
+                "build/alien-ir-verify",
+                "--arch",
+                "aarch64",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ],
+            envS,
+            wd,
+            nil
+        ),
         xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, nil),
         xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, nil),
         xrtMkJob("fmt-check", "alien-fmt --check", "", [fmtFiles, envS, wd]),
@@ -4232,7 +4282,8 @@ func xrtDecNumStrP(_ txt: Any?) -> Any? {
     if dot < 0 {
         return S.digitsP(txt)
     } else {
-        return (S.digitsP(sub(txt, 0, dot)) != nil && S.digitsP(sub(txt, dot + 1, Int64(txt.count))) != nil)
+        return ((S.digitsP(sub(txt, 0, dot))) != nil &&
+            (S.digitsP(sub(txt, dot + 1, Int64(txt.count)))) != nil)
     }
 }
 
@@ -4240,12 +4291,12 @@ func xrtDecNumStrP(_ txt: Any?) -> Any? {
 func xrtLeanAllPassedLineP(_ ln: Any?) -> Any? {
     let pfx = "SELF-TEST ALL PASSED in "
     let sfx = " ms"
-    return (S.startsWith(ln, pfx) != nil &&
-        S.endsWith(ln, sfx) != nil &&
+    return ((S.startsWith(ln, pfx)) != nil &&
+        (S.endsWith(ln, sfx)) != nil &&
         ({
             let start = Int64(pfx.count)
             let end = Int64(ln.count) - Int64(sfx.count)
-            return (end > start && xrtDecNumStrP(sub(ln, start, end)) != nil)
+            return (end > start && (xrtDecNumStrP(sub(ln, start, end))) != nil)
         }()) != nil)
 }
 
@@ -4274,10 +4325,10 @@ func xrtLeanLogReusableP(_ logPath: Any?) -> Any? {
             let body = Sh.readFileOr(logPath, nil)
             return (stringp(body) &&
                 xrtAnyLeanAllPassedP(S.splitLines(body)) != nil &&
-                !(S.contains(body, "[SKIP]") != nil) &&
-                !(S.contains(body, "[FAIL]") != nil) &&
-                !(S.contains(body, "SELF-TEST FAILED") != nil) &&
-                !(S.contains(body, "SKIPPED CHECKS") != nil))
+                !((S.contains(body, "[SKIP]")) != nil) &&
+                !((S.contains(body, "[FAIL]")) != nil) &&
+                !((S.contains(body, "SELF-TEST FAILED")) != nil) &&
+                !((S.contains(body, "SKIPPED CHECKS")) != nil))
         }
     }
 }
@@ -4295,8 +4346,8 @@ func xrtIrvLogReusableP(_ logPath: Any?) -> Any? {
         } else {
             let body = Sh.readFileOr(logPath, nil)
             return (stringp(body) &&
-                !(S.contains(body, "IR-VERIFY FAIL") != nil) &&
-                !(S.contains(body, "[FAIL]") != nil))
+                !((S.contains(body, "IR-VERIFY FAIL")) != nil) &&
+                !((S.contains(body, "[FAIL]")) != nil))
         }
     }
 }
@@ -4491,7 +4542,7 @@ func xrtHasExactLineP(_ lines: Any?, _ exactStr: Any?) -> Any? {
 func xrtHasPrefixLineP(_ lines: Any?, _ pfx: Any?) -> Any? {
     if lines == nil {
         return nil
-    } else if S.startsWith(lines.0, pfx) != nil {
+    } else if (S.startsWith(lines.0, pfx)) != nil {
         return true
     } else {
         return xrtHasPrefixLineP(lines.1, pfx)
@@ -4501,8 +4552,8 @@ func xrtHasPrefixLineP(_ lines: Any?, _ pfx: Any?) -> Any? {
 /// Test whether line matches `[PASS] <label> (<digits>s)`.
 func xrtPassDurLineP(_ ln: Any?, _ label: Any?) -> Any? {
     let pfx = "[PASS] " + label + " ("
-    return (S.startsWith(ln, pfx) != nil &&
-        S.endsWith(ln, "s)") != nil &&
+    return ((S.startsWith(ln, pfx)) != nil &&
+        (S.endsWith(ln, "s)")) != nil &&
         ({
             let mid = sub(ln, Int64(pfx.count), Int64(ln.count) - 2)
             return S.digitsP(mid)
@@ -4513,7 +4564,7 @@ func xrtPassDurLineP(_ ln: Any?, _ label: Any?) -> Any? {
 func xrtHasPassDurLineP(_ lines: Any?, _ label: Any?) -> Any? {
     if lines == nil {
         return nil
-    } else if xrtPassDurLineP(lines.0, label) != nil {
+    } else if (xrtPassDurLineP(lines.0, label)) != nil {
         return true
     } else {
         return xrtHasPassDurLineP(lines.1, label)
@@ -4523,8 +4574,8 @@ func xrtHasPassDurLineP(_ lines: Any?, _ label: Any?) -> Any? {
 /// Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
 func xrtFailPosRcLineP(_ ln: Any?, _ label: Any?) -> Any? {
     let pfx = "[FAIL] " + label + " (rc="
-    return (S.startsWith(ln, pfx) != nil &&
-        S.endsWith(ln, ")") != nil &&
+    return ((S.startsWith(ln, pfx)) != nil &&
+        (S.endsWith(ln, ")")) != nil &&
         ({
             let mid = sub(ln, Int64(pfx.count), Int64(ln.count) - 1)
             let v = S.parsePosInt(mid)
@@ -4536,7 +4587,7 @@ func xrtFailPosRcLineP(_ ln: Any?, _ label: Any?) -> Any? {
 func xrtHasFailPosRcLineP(_ lines: Any?, _ label: Any?) -> Any? {
     if lines == nil {
         return nil
-    } else if xrtFailPosRcLineP(lines.0, label) != nil {
+    } else if (xrtFailPosRcLineP(lines.0, label)) != nil {
         return true
     } else {
         return xrtHasFailPosRcLineP(lines.1, label)
@@ -4580,8 +4631,8 @@ func xrtStBadCliLoop(_ selfExe: Any?, _ cases: Any?, _ fail: Any?) -> Any? {
         let __th_1 = fail
         let __th_2 = xrtStCheck(rc == 2, "'" + desc + "' must exit 2 (got " + String(rc) + ")", __th_1)
         let __th_3 = xrtStCheck(
-            (!(S.contains(comb, "Illegal number") != nil) &&
-                !(S.contains(comb, "integer expression") != nil)),
+            (!((S.contains(comb, "Illegal number")) != nil) &&
+                !((S.contains(comb, "integer expression")) != nil)),
             "no arithmetic noise for '" + desc + "'",
             __th_2
         )
@@ -4638,7 +4689,11 @@ private func xrtStSerialCases(_ f: Any?) -> Any? {
         "case2 ir skip not PASS",
         f2
     )
-    let f4 = xrtStCheck(!(xrtHasPrefixLineP(l2, "[PASS] fake-ir") != nil), "case2 ir plain PASS absent", f3)
+    let f4 = xrtStCheck(
+        !((xrtHasPrefixLineP(l2, "[PASS] fake-ir")) != nil),
+        "case2 ir plain PASS absent",
+        f3
+    )
     let f5 = xrtStCheck(
         xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"),
         "case2 count and tools",
@@ -4650,7 +4705,11 @@ private func xrtStSerialCases(_ f: Any?) -> Any? {
         f5
     )
     let f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
-    let f8 = xrtStCheck(!(xrtHasPrefixLineP(l2, "all steps passed") != nil), "case2 no plain all-passed", f7)
+    let f8 = xrtStCheck(
+        !((xrtHasPrefixLineP(l2, "all steps passed")) != nil),
+        "case2 no plain all-passed",
+        f7
+    )
     let f9 = xrtStCheck(r2.0 == 0, "case2 skip rc must stay 0", f8)
     let s3a = xrtRunSerialStep(
         xrtNewState(true),
@@ -4702,14 +4761,14 @@ private func xrtStDupDefsCases(_ ddRoot: Any?, _ ddTools: Any?, _ ddSrc: Any?, _
     let _w7e = writeFile(Sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed + "(def q () 9)\n")
     let dd3d = xrtDupDefsCheck(ddRoot)
     let f14d = xrtStCheck(
-        (!(dd3d[0] == 0) && S.contains(dd3d[1], "\nq\n") != nil),
+        (!(dd3d[0] == 0) && (S.contains(dd3d[1], "\nq\n")) != nil),
         "case3d dup_defs_check missed a repeat after a multi-line literal",
         f14c
     )
     let _w7f = writeFile(Sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
     let dd3e = xrtDupDefsCheck(ddRoot)
     let f14e = xrtStCheck(
-        (!(dd3e[0] == 0) && S.contains(dd3e[1], "unterminated string") != nil),
+        (!(dd3e[0] == 0) && (S.contains(dd3e[1], "unterminated string")) != nil),
         "case3e dup_defs_check accepted a file that ends inside a string literal",
         f14d
     )
@@ -4785,7 +4844,7 @@ private func xrtStWaveCases(_ tdir: Any?, _ ddRoot: Any?, _ ddSrc: Any?, _ f: An
     )
     let f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
     let f21 = xrtStCheck(
-        !(xrtHasPrefixLineP(l4, "all steps passed") != nil),
+        !((xrtHasPrefixLineP(l4, "all steps passed")) != nil),
         "case4 wave no plain all-passed",
         f20
     )
@@ -4795,7 +4854,7 @@ private func xrtStWaveCases(_ tdir: Any?, _ ddRoot: Any?, _ ddSrc: Any?, _ f: An
     let p4Rc = Sh.readFileOr(p4Log + ".rc", nil)
     let p4Ok = (stringp(p4Body) &&
         stringp(p4Rc) &&
-        xrtHasExactLineP(S.splitLines(p4Body), "saved-line") != nil &&
+        (xrtHasExactLineP(S.splitLines(p4Body), "saved-line")) != nil &&
         S.trim(p4Rc) == "0")
     let f24 = xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23)
     let s5a = xrtRunWave(
@@ -4869,7 +4928,7 @@ private func xrtStWaveCases(_ tdir: Any?, _ ddRoot: Any?, _ ddSrc: Any?, _ f: An
     let i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0)
     return xrtStCheck(
         (r6b.0 == 0 &&
-            xrtHasPassDurLineP(l6b, "actor-dup-clean") != nil &&
+            (xrtHasPassDurLineP(l6b, "actor-dup-clean")) != nil &&
             i6a >= 0 &&
             i6b > i6a &&
             i6c > i6b),

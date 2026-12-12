@@ -1670,29 +1670,17 @@
                      (t (error (cat "xa-be-x64-leaf-tag-args-td: unsupported type: " fty))))))
           (xa-be-x64-leaf-tag-args-td (cdr params) (fx+ pos 1) (fx+ gi 1) fi win64-p a1))))))
 
-;; Patch direct `(150 70048 0)` clears in Android `tc-r15` export trampolines to `xa-be-x64-tramp-clear-err-onto`
-;; so `rt_lib_err_active` stays balanced after caught errors and leaf fast paths resume immediately.
-(def xa-be-x64-leaf-patch-r15-err (xs c-sym k acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((equal (car xs) (list 150 70048 0))
-     (xa-be-x64-leaf-patch-r15-err (cdr xs) c-sym (fx+ k 1)
-       (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_r15ce_" (cat c-sym (cat "_" (str k)))) acc)))
-    (t (xa-be-x64-leaf-patch-r15-err (cdr xs) c-sym k (cons (car xs) acc)))))
-
 ;; Emit a target-aware x86-64 `--lib` leaf-entry trampoline (Linux SysV, Android `tc-r15`, or Win64 COFF).
 ;; On Win64, the slow trampoline begins at non-dot local label `xa_lf_slow_<c-sym>` so `xa-obj-x64-collect-unwind`
 ;; emits exact `.pdata`/`.xdata` SEH unwind info for the framed slow path while `c-sym` remains a frameless leaf.
+;; The SysV v2 slow arm (`gs:` or `tc-r15`) already clears ffi-last-err with balanced rt_lib_err_active accounting.
 (def xa-be-x64-leaf-emit-tramp-td (c-sym alien-fn params ret-ty on-err clone td)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
          (l-slow (cat (if win64-p "xa_lf_slow_" ".Ltramp_slow_") c-sym))
-         (slow0 (cond
-                  (win64-p (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err))
-                  (tc-r15-p (xa-be-x64-leaf-patch-r15-err
-                              (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty t on-err)
-                              c-sym 0 nil))
-                  (t (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err))))
+         (slow0 (if win64-p
+                  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err)
+                  (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty tc-r15-p on-err)))
          (g0 (->> (list (list 0 c-sym))
                (cons (list 16 11 "rt_lib_init_state"))
                (cons (list 33 11 1))

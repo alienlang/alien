@@ -2056,29 +2056,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto d = al_head(exps);
     const auto flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
     const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td); });
-    const auto r15_gen = al_and(
-      al_is_null(lir),
-      [&]() -> AlVal {
-        return al_and(
-          (!al_is_null(td)),
-          [&]() -> AlVal {
-            return al_and(xa_tgt_tc_r15_p(td), [&]() -> AlVal { return (!al_truthy(xa_tgt_win64_abi_p(td))); });
-          }
-        );
-      }
-    );
-    const auto tir = [&]() -> AlVal {
-      if (al_is_null(lir)) {
-        const auto g = xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p);
-        if (al_truthy(r15_gen)) {
-          return xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), int64_t{0}, nullptr);
-        } else {
-          return g;
-        }
-      } else {
-        return lir;
-      }
-    }();
+    const auto tir = al_if(al_is_null(lir), [&]() { return xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p); }, [&]() { return lir; });
     return xa_be_x64_emit_export_c_tramps_loop_opt(
       al_tail(exps),
       lib_pfx,

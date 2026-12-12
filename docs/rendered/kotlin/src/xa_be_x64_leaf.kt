@@ -105,7 +105,7 @@ fun xaBeX64LeafInstRule(op: Any?, args: Any?, d0: Any?, rules: Any?): Any? {
             if (pairp(a0) &&
                 a0.first == "imm-i" &&
                 numberp(nth(1L, a0)) &&
-                xaBeX64FixnumFits(nth(1L, a0)) != null) {
+                (xaBeX64FixnumFits(nth(1L, a0))) != null) {
                 return Pair(Pair(d0, null), rules)
             } else {
                 return rules
@@ -320,7 +320,7 @@ fun xaBeX64LeafAllFixP(os: Any?, fm: Any?): Any? {
         os == null -> {
             return true
         }
-        xaBeX64LeafFixOpndP(os.first, fm) != null -> {
+        (xaBeX64LeafFixOpndP(os.first, fm)) != null -> {
             return xaBeX64LeafAllFixP(os.second, fm)
         }
         else -> {
@@ -345,7 +345,7 @@ fun xaBeX64LeafFmSweep(rules: Any?, fm: Any?, changed: Any?): Any? {
         return Pair(fm, changed)
     } else {
         val r = rules.first
-        if (fm[r.first] != null && !(xaBeX64LeafAllFixP(r.second, fm) != null)) {
+        if (fm[r.first] != null && !((xaBeX64LeafAllFixP(r.second, fm)) != null)) {
             return xaBeX64LeafFmSweep(rules.second, (fm + (r.first to null)), true)
         } else {
             return xaBeX64LeafFmSweep(rules.second, fm, changed)
@@ -377,7 +377,7 @@ fun xaBeX64LeafAllValP(ps: Any?): Any? {
         ps == null -> {
             return true
         }
-        xaAirVTypeIsP(xaAirVParamType(ps.first), "val") != null -> {
+        (xaAirVTypeIsP(xaAirVParamType(ps.first), "val")) != null -> {
             return xaBeX64LeafAllValP(ps.second)
         }
         else -> {
@@ -401,7 +401,7 @@ fun xaBeX64LeafAirOkP(fn: Any?, params: Any?, retTy: Any?): Any? {
         if (b0 == null ||
             defs0 == "fail" ||
             !(xaBeX64LeafAllValP(fps) != null) ||
-            !(pairp(rets) && rets.second == null && xaAirVTypeIsP(rets.first, "val") != null) ||
+            !(pairp(rets) && rets.second == null && (xaAirVTypeIsP(rets.first, "val")) != null) ||
             !(xaListLen(fps) == xaListLen(params)) ||
             !(xaBeX64LeafNames(xaAirBlkParams(b0), null) == xaBeX64LeafNames(fps, null))) {
             "fail"
@@ -466,56 +466,56 @@ fun xaBeX64LeafMinsOkPOpts(ins: Any?, lm: Any?, win64P: Any?): Any? {
         (op == 7L || op == 8L) -> {
             return lm.containsKey(nth(1L, ins))
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 1L, 14L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L,
                 78L, 189L, 139L, 163L
             )
-        ) != null -> {
-            return (xaBeX64LeafRegOkPWin(nth(1L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(2L, ins), win64P) != null)
+        )) != null -> {
+            return ((xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)) != null)
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L,
                 67L, 137L, 183L, 138L, 207L, 141L
             )
-        ) != null -> {
+        )) != null -> {
             return xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)
         }
         op == 148L -> {
-            return (xaBeX64LeafRegOkPWin(nth(1L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(2L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(3L, ins), win64P) != null)
+            return ((xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(3L, ins), win64P)) != null)
         }
         op == 76L -> {
-            return (xaBeX64LeafRegOkPWin(nth(2L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(3L, ins), win64P) != null)
+            return ((xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(3L, ins), win64P)) != null)
         }
         op == 140L -> {
             return xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)
         }
         op == 145L -> {
-            return (xaBeX64LeafInP(nth(1L, ins), listOf(8L, 16L, 32L)) != null &&
-                xaBeX64LeafRegOkPWin(nth(2L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(3L, ins), win64P) != null)
+            return ((xaBeX64LeafInP(nth(1L, ins), listOf(8L, 16L, 32L))) != null &&
+                (xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(3L, ins), win64P)) != null)
         }
         op == 16L -> {
-            return (xaBeX64LeafRegOkPWin(nth(1L, ins), win64P) != null && nth(2L, ins) == "rt_val_t")
+            return ((xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)) != null && nth(2L, ins) == "rt_val_t")
         }
-        xaBeX64LeafInP(op, listOf(79L, 92L)) != null -> {
-            return (xaBeX64LeafXmmOkP(nth(1L, ins), win64P) != null &&
-                xaBeX64LeafRegOkPWin(nth(2L, ins), win64P) != null)
+        (xaBeX64LeafInP(op, listOf(79L, 92L))) != null -> {
+            return ((xaBeX64LeafXmmOkP(nth(1L, ins), win64P)) != null &&
+                (xaBeX64LeafRegOkPWin(nth(2L, ins), win64P)) != null)
         }
         op == 80L -> {
-            return (xaBeX64LeafRegOkPWin(nth(1L, ins), win64P) != null &&
-                xaBeX64LeafXmmOkP(nth(2L, ins), win64P) != null)
+            return ((xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)) != null &&
+                (xaBeX64LeafXmmOkP(nth(2L, ins), win64P)) != null)
         }
-        xaBeX64LeafInP(op, listOf(83L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 152L, 168L, 184L, 185L, 195L)) != null -> {
-            return (xaBeX64LeafXmmOkP(nth(1L, ins), win64P) != null &&
-                xaBeX64LeafXmmOkP(nth(2L, ins), win64P) != null)
+        (xaBeX64LeafInP(op, listOf(83L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 152L, 168L, 184L, 185L, 195L))) != null -> {
+            return ((xaBeX64LeafXmmOkP(nth(1L, ins), win64P)) != null &&
+                (xaBeX64LeafXmmOkP(nth(2L, ins), win64P)) != null)
         }
         else -> {
             return null
@@ -530,7 +530,7 @@ fun xaBeX64LeafMinsOkP(ins: Any?, lm: Any?): Any? {
 
 // Report whether IR instruction ins reads the flags (jcc, cmovcc, setcc, adc, sbb).
 fun xaBeX64LeafFlagsUseP(ins: Any?): Any? {
-    return (pairp(ins) && xaBeX64LeafInP(ins.first, listOf(5L, 6L, 29L, 30L, 76L, 140L)) != null)
+    return (pairp(ins) && (xaBeX64LeafInP(ins.first, listOf(5L, 6L, 29L, 30L, 76L, 140L))) != null)
 }
 
 // Return the reader-visible flags (CF PF ZF SF OF; AF is read only by LAHF/PUSHF, which no clone holds).
@@ -544,16 +544,16 @@ fun xaBeX64LeafAllFlags(): Any? {
 fun xaBeX64LeafFlagsDef(ins: Any?): Any? {
     val op = ins.first
     when {
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 10L, 11L, 12L, 13L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 31L, 32L, 33L, 61L,
                 69L, 91L, 163L
             )
-        ) != null -> {
+        )) != null -> {
             return xaBeX64LeafAllFlags()
         }
-        (xaBeX64LeafInP(op, listOf(34L, 35L, 36L)) != null && numberp(nth(2L, ins))) -> {
+        ((xaBeX64LeafInP(op, listOf(34L, 35L, 36L))) != null && numberp(nth(2L, ins))) -> {
             val c = nth(2L, ins) and 63L
             when {
                 c == 0L -> {
@@ -567,10 +567,10 @@ fun xaBeX64LeafFlagsDef(ins: Any?): Any? {
                 }
             }
         }
-        xaBeX64LeafInP(op, listOf(37L, 77L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(37L, 77L))) != null -> {
             return listOf("cf", "of")
         }
-        xaBeX64LeafInP(op, listOf(78L, 139L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(78L, 139L))) != null -> {
             return listOf("zf")
         }
         ((op == 137L || op == 183L) && numberp(nth(2L, ins))) -> {
@@ -599,7 +599,7 @@ fun xaBeX64LeafMinus(xs: Any?, ys: Any?, acc: Any?): Any? {
         xs == null -> {
             return reverse(acc)
         }
-        xaBeX64LeafInP(xs.first, ys) != null -> {
+        (xaBeX64LeafInP(xs.first, ys)) != null -> {
             return xaBeX64LeafMinus(xs.second, ys, acc)
         }
         else -> {
@@ -645,7 +645,7 @@ fun xaBeX64LeafFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): Any? {
                 return xaBeX64LeafFlagsDeadP(xs.second, live, tails, (seen + (nth(1L, xs.first) to true)))
             }
         }
-        xaBeX64LeafInP(xs.first.first, listOf(7L, 8L)) != null -> {
+        (xaBeX64LeafInP(xs.first.first, listOf(7L, 8L))) != null -> {
             if (!(tails.containsKey(nth(1L, xs.first))) || seen.containsKey(nth(1L, xs.first))) {
                 return null
             } else {
@@ -660,7 +660,7 @@ fun xaBeX64LeafFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): Any? {
         xaBeX64LeafFlagsUseP(xs.first) != null -> {
             return null
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             xs.first.first,
             listOf(
                 1L, 4L, 10L, 11L, 12L, 13L, 14L, 16L, 22L, 23L, 24L, 25L, 26L, 27L, 28L,
@@ -669,7 +669,7 @@ fun xaBeX64LeafFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): Any? {
                 168L, 184L, 185L, 189L, 195L, 137L, 183L, 138L, 207L, 139L, 141L, 145L,
                 148L, 163L
             )
-        ) != null -> {
+        )) != null -> {
             return xaBeX64LeafFlagsDeadP(
                 xs.second,
                 xaBeX64LeafMinus(live, xaBeX64LeafFlagsDef(xs.first), null),
@@ -688,16 +688,16 @@ fun xaBeX64LeafFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): Any? {
 fun xaBeX64LeafReadsRegP(ins: Any?, r: Any?): Any? {
     val op = ins.first
     when {
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 0L, 4L, 5L, 6L, 7L, 8L, 16L, 21L, 51L, 80L, 83L, 86L, 87L, 88L, 89L, 90L,
                 91L, 94L, 152L, 168L, 184L, 185L, 191L, 195L
             )
-        ) != null -> {
+        )) != null -> {
             return null
         }
-        xaBeX64LeafInP(op, listOf(1L, 14L, 56L, 77L, 79L, 92L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(1L, 14L, 56L, 77L, 79L, 92L))) != null -> {
             return nth(2L, ins) == r
         }
         op == 145L -> {
@@ -706,16 +706,16 @@ fun xaBeX64LeafReadsRegP(ins: Any?, r: Any?): Any? {
         op == 148L -> {
             return (nth(2L, ins) == r || nth(3L, ins) == r)
         }
-        xaBeX64LeafInP(op, listOf(76L, 140L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(76L, 140L))) != null -> {
             return xaBeX64LeafInP(r, ins.second.second)
         }
-        xaBeX64LeafInP(op, listOf(57L, 58L, 67L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(57L, 58L, 67L))) != null -> {
             return (nth(1L, ins) == r || r == 1L)
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 183L, 138L, 207L, 141L)
-        ) != null -> {
+        )) != null -> {
             return nth(1L, ins) == r
         }
         else -> {
@@ -730,7 +730,7 @@ fun xaBeX64LeafAnyReadsP(xs: Any?, r: Any?): Any? {
         xs == null -> {
             return null
         }
-        (pairp(xs.first) && xaBeX64LeafReadsRegP(xs.first, r) != null) -> {
+        (pairp(xs.first) && (xaBeX64LeafReadsRegP(xs.first, r)) != null) -> {
             return true
         }
         else -> {
@@ -758,8 +758,8 @@ fun xaBeX64LeafTagChkP(xs: Any?, fixr: Any?): Any? {
         pairp(nth(1L, xs)) &&
         xs.first.first == 13L &&
         nth(2L, xs.first) == 7L &&
-        xaBeX64LeafInP(nth(1L, xs.first), fixr) != null &&
-        xaBeX64LeafInP((nth(1L, xs)).first, listOf(5L, 6L)) != null &&
+        (xaBeX64LeafInP(nth(1L, xs.first), fixr)) != null &&
+        (xaBeX64LeafInP((nth(1L, xs)).first, listOf(5L, 6L))) != null &&
         nth(1L, nth(1L, xs)) == "ne")
 }
 
@@ -786,15 +786,15 @@ fun xaBeX64LeafStripHead(xs: Any?, fixr: Any?, acc: Any?, sd: Any?, tails: Any?)
     when {
         (acc == null && xaBeX64LeafStackChkP(xs) != null) -> {
             val rest = xs.second.second.second
-            if (xaBeX64LeafFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap()) != null) {
+            if ((xaBeX64LeafFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap())) != null) {
                 return xaBeX64LeafStripHead(rest, xaBeX64LeafDropReg(11L, fixr, null), acc, true, tails)
             } else {
                 return "fail"
             }
         }
-        xaBeX64LeafTagChkP(xs, fixr) != null -> {
+        (xaBeX64LeafTagChkP(xs, fixr)) != null -> {
             val rest = xs.second.second
-            if (xaBeX64LeafFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap()) != null) {
+            if ((xaBeX64LeafFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap())) != null) {
                 return xaBeX64LeafStripHead(rest, fixr, acc, sd, tails)
             } else {
                 return "fail"
@@ -804,7 +804,7 @@ fun xaBeX64LeafStripHead(xs: Any?, fixr: Any?, acc: Any?, sd: Any?, tails: Any?)
             val fx2 = xaBeX64LeafDropReg(nth(1L, xs.first), fixr, null)
             return xaBeX64LeafStripHead(
                 xs.second,
-                if (xaBeX64LeafInP(nth(2L, xs.first), fixr) != null) Pair(nth(1L, xs.first), fx2) else fx2,
+                if ((xaBeX64LeafInP(nth(2L, xs.first), fixr)) != null) Pair(nth(1L, xs.first), fx2) else fx2,
                 Pair(xs.first, acc),
                 sd,
                 tails
@@ -827,7 +827,7 @@ fun xaBeX64LeafStripDbg(xs: Any?, acc: Any?): Any? {
             xs.first.first == 0L &&
             stringp(nth(1L, xs.first)) &&
             (nth(1L, xs.first)).size >= 5L &&
-            stringEqAt(nth(1L, xs.first), 0L, "xdbg_") != null) -> {
+            (stringEqAt(nth(1L, xs.first), 0L, "xdbg_")) != null) -> {
             return xaBeX64LeafStripDbg(xs.second, acc)
         }
         else -> {
@@ -880,7 +880,7 @@ fun xaBeX64LeafRefsP(xs: Any?, l: Any?): Any? {
         xs == null -> {
             return null
         }
-        (pairp(xs.first) && !(xs.first.first == 0L) && xaBeX64LeafInP(l, xs.first.second) != null) -> {
+        (pairp(xs.first) && !(xs.first.first == 0L) && (xaBeX64LeafInP(l, xs.first.second)) != null) -> {
             return true
         }
         else -> {
@@ -1024,7 +1024,7 @@ fun xaBeX64LeafEmitInsts(xs: Any?, lm: Any?, conv: Any?, dead: Any?, win64P: Any
                     if (ins == listOf(51L) || ins == listOf(191L)) Pair(ins, acc) else acc
                 )
             }
-            !(xaBeX64LeafMinsOkPOpts(ins, lm, win64P) != null) -> {
+            !((xaBeX64LeafMinsOkPOpts(ins, lm, win64P)) != null) -> {
                 return "fail"
             }
             op == 21L -> {
@@ -1121,7 +1121,7 @@ fun xaBeX64LeafCloneIrOpts(uIr: Any?, flbl: Any?, leafLbl: Any?, pfx: Any?, fixr
     val ir = xaNormInsts(uIr)
     val body0 = if (pairp(ir) && ir.first == listOf(0L, flbl)) xaBeX64LeafStripGs224(xaBeX64LeafStripDbg(ir.second, null), null) else "fail"
     val lm = if (body0 == "fail") "fail" else xaBeX64LeafLabelMap(body0, flbl, pfx, emptyMap(), emptyMap())
-    val sh = if (lm == "fail" || xaBeX64LeafRefsP(body0, flbl) != null) "fail" else xaBeX64LeafStripHead(body0, fixr, null, null, xaBeX64LeafLabelTails(body0, emptyMap()))
+    val sh = if (lm == "fail" || (xaBeX64LeafRefsP(body0, flbl)) != null) "fail" else xaBeX64LeafStripHead(body0, fixr, null, null, xaBeX64LeafLabelTails(body0, emptyMap()))
     val body = if (sh == "fail") "fail" else sh.second
     val blks = if (body == "fail") null else xaBeX64LeafSplit(body, flbl, null, null)
     val seen = run {
@@ -1155,7 +1155,7 @@ fun xaBeX64LeafCloneIrOpts(uIr: Any?, flbl: Any?, leafLbl: Any?, pfx: Any?, fixr
     if (!(r == "fail") &&
         xaBeX64LeafEndsP(r) != null &&
         (!(sh.first != null) ||
-            xaBeX64LeafR11DeadP(fwd, 11L, xaBeX64LeafLabelTails(fwd, emptyMap()), emptyMap()) != null)) {
+            (xaBeX64LeafR11DeadP(fwd, 11L, xaBeX64LeafLabelTails(fwd, emptyMap()), emptyMap())) != null)) {
         return fwd
     } else {
         return null
@@ -1207,7 +1207,7 @@ fun xaBeX64LeafCloneTry(d: Any?, flbl: Any?, idx: Any?, td: Any?): Any? {
     val hit = idx[flbl]
     val hasF64 = (retTy == "f64" || xaBeLeafHasF64P(params) != null)
     val nameOk = (pairp(hit) &&
-        xaBeX64LeafSigOkTdP(params, retTy, win64P, 0L, 0L) != null &&
+        (xaBeX64LeafSigOkTdP(params, retTy, win64P, 0L, 0L)) != null &&
         stringDowncase(xaAirFnName(hit.first).toString()) == stringDowncase(xaFfiExpAlienFn(d).toString()))
     when {
         !(nameOk != null) -> {
@@ -1219,7 +1219,7 @@ fun xaBeX64LeafCloneTry(d: Any?, flbl: Any?, idx: Any?, td: Any?): Any? {
                     hasF64 != null -> {
                         xaBeLeafUnboxAir(hit.first, params, retTy)
                     }
-                    xaBeX64LeafAirOkP(hit.first, params, retTy) != null -> {
+                    (xaBeX64LeafAirOkP(hit.first, params, retTy)) != null -> {
                         hit.first
                     }
                     else -> {
@@ -1233,7 +1233,7 @@ fun xaBeX64LeafCloneTry(d: Any?, flbl: Any?, idx: Any?, td: Any?): Any? {
                 return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td)
             }
         }
-        xaBeX64LeafAirOkP(hit.first, params, retTy) != null -> {
+        (xaBeX64LeafAirOkP(hit.first, params, retTy)) != null -> {
             return xaBeX64LeafCloneIrOpts(
                 hit.second,
                 flbl,
@@ -1281,19 +1281,7 @@ fun xaBeX64EmitExportCTrampsLoopOpt(exps: Any?, libPfx: Any?, td: Any?, fnLblMap
         val d = exps.first
         val flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
         val lir = if (idx == null) null else xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td)
-        val r15Gen = (lir == null && td != null && xaTgtTcR15P(td) != null && !(xaTgtWin64AbiP(td) != null))
-        val tir = run {
-            if (lir == null) {
-                val g = xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP)
-                if (r15Gen != null) {
-                    xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0L, null)
-                } else {
-                    g
-                }
-            } else {
-                lir
-            }
-        }
+        val tir = if (lir == null) xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP) else lir
         return xaBeX64EmitExportCTrampsLoopOpt(exps.second, libPfx, td, fnLblMap, idx, outP, Pair(tir, acc))
     }
 }
@@ -2866,7 +2854,7 @@ fun xaBeX64WideInstBadP(ins: Any?, valtbl: Any?, vmap: Any?, locMap: Any?): Any?
         !(opstr.length > 2L && charCodeAt(opstr, 0L) == 118L && charCodeAt(opstr, 1L) == 46L) -> {
             return null
         }
-        !(xaBeX64VWideInstP(opstr, args, d0Ty, valtbl) != null) -> {
+        !((xaBeX64VWideInstP(opstr, args, d0Ty, valtbl)) != null) -> {
             return null
         }
         (pairp(ds) && xaBeX64RaOpXmm(listOf("var", xaAirVDstName(ds.first)), vmap, locMap) == -1L) -> {
@@ -2878,7 +2866,7 @@ fun xaBeX64WideInstBadP(ins: Any?, valtbl: Any?, vmap: Any?, locMap: Any?): Any?
         opstr == "v.store" -> {
             return (!pairp(rem.second.second) ||
                 xaBeX64RaOpXmm(nth(2L, rem), vmap, locMap) < 0L ||
-                xaBeX64WideMemBadP(rem, rem.second.second.second, vmap, locMap) != null)
+                (xaBeX64WideMemBadP(rem, rem.second.second.second, vmap, locMap)) != null)
         }
         (opstr == "v.add" ||
             opstr == "v.sub" ||
@@ -2973,8 +2961,8 @@ fun xaBeX64WideMemBadP(rem: Any?, ext: Any?, vmap: Any?, locMap: Any?): Any? {
 fun xaBeX64WideUnloweredP(airFn: Any?, vmap: Any?, locMap: Any?): Any? {
     val blocks = xaAirFnBlocks(airFn)
     val valtbl = xaAirFnValtbl(airFn)
-    return (xaBeX64WideSpillLoop(if (valtbl == null) null else mapKeys(valtbl), valtbl, vmap, locMap) != null ||
-        xaBeX64WideUnloweredBlks(blocks, 0L, blocks.size, valtbl, vmap, locMap) != null)
+    return ((xaBeX64WideSpillLoop(if (valtbl == null) null else mapKeys(valtbl), valtbl, vmap, locMap)) != null ||
+        (xaBeX64WideUnloweredBlks(blocks, 0L, blocks.size, valtbl, vmap, locMap)) != null)
 }
 
 // True when a 256-bit value among the names `ns` has a location outside the vector registers.
@@ -2983,7 +2971,7 @@ fun xaBeX64WideSpillLoop(ns: Any?, valtbl: Any?, vmap: Any?, locMap: Any?): Any?
         ns == null -> {
             return null
         }
-        (xaBeX64WideTyP(xaAirVValType(ns.first, valtbl)) != null &&
+        ((xaBeX64WideTyP(xaAirVValType(ns.first, valtbl))) != null &&
             xaBeX64RaOpXmm(listOf("var", ns.first), vmap, locMap) == -1L) -> {
             return true
         }
@@ -2999,7 +2987,7 @@ fun xaBeX64WideUnloweredBlks(blocks: Any?, b: Long, nb: Long, valtbl: Any?, vmap
         b >= nb -> {
             return null
         }
-        xaBeX64WideUnloweredInsts(xaAirBlkInsts(blocks[b.toInt()]), 0L, valtbl, vmap, locMap) != null -> {
+        (xaBeX64WideUnloweredInsts(xaAirBlkInsts(blocks[b.toInt()]), 0L, valtbl, vmap, locMap)) != null -> {
             return true
         }
         else -> {
@@ -3014,7 +3002,7 @@ fun xaBeX64WideUnloweredInsts(insts: Any?, i: Long, valtbl: Any?, vmap: Any?, lo
         i >= insts.size -> {
             return null
         }
-        xaBeX64WideInstBadP(insts[i.toInt()], valtbl, vmap, locMap) != null -> {
+        (xaBeX64WideInstBadP(insts[i.toInt()], valtbl, vmap, locMap)) != null -> {
             return true
         }
         else -> {
@@ -3602,7 +3590,7 @@ fun xaBeX64Tier2OutBytesTgt(x: Any?, tgt: Any?): Any? {
 // Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
 // rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 fun xaBeX64Tier2OutBytes(x: Any?): Any? {
-    if (pairp(x) && x.first == "air-fn" && xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6") != null) {
+    if (pairp(x) && x.first == "air-fn" && (xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6")) != null) {
         return 0L
     } else {
         return xaBeX64Tier2OutBytesTgt(x, xaAirRaTargetX64())
@@ -3646,7 +3634,7 @@ fun xaBeX64Tier2InPTgt(x: Any?, tgt: Any?): Any? {
 
 // True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed.
 fun xaBeX64Tier2InP(x: Any?): Any? {
-    if (pairp(x) && x.first == "air-fn" && xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6") != null) {
+    if (pairp(x) && x.first == "air-fn" && (xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6")) != null) {
         return null
     } else {
         return xaBeX64Tier2InPTgt(x, xaAirRaTargetX64())
@@ -3662,7 +3650,7 @@ fun xaBeX64EntrySplitV2(params: Any?, pos: Any?, lay: Any?, locMap: Any?, vmap: 
         val pname = xaAirVParamName(p)
         val vid0 = xaAirRaVmapGet(vmap, pname)
         val vid = if (vid0 == null) -1L else vid0
-        val liveP = (vid >= 0L && xaBeX64LiveVidP(liveM, vid) != null)
+        val liveP = (vid >= 0L && (xaBeX64LiveVidP(liveM, vid)) != null)
         val loc = if (liveP != null) locMap[vid] else null
         val slot = xaAirIntArgSlot(lay, pos)
         val kind = slot.first
@@ -5146,7 +5134,7 @@ private fun xaBeX64FpxSplit(ins: Any?, marker: Any?, fn: Any?, n: Any?, blk: Any
         ds,
         null,
         xaAirBlkTerm(blk),
-        if (xaAirVHasAttrP(attrs, "cold") != null) listOf("cold") else null
+        if ((xaAirVHasAttrP(attrs, "cold")) != null) listOf("cold") else null
     )
     return listOf(join, n1, Pair(cold, Pair(hot, Pair(entry, out))))
 }
@@ -5348,12 +5336,12 @@ private fun xaBeX64FpxGuardEdge(tm: Any?, defs: Any?): Any? {
         val op = if (`in` != null) xaAirInstOp(`in`) else null
         val `as` = if (`in` != null) xaAirInstArgs(`in`) else null
         when {
-            xaBeX64FpxAvxReadP(a.first, defs) != null -> {
+            (xaBeX64FpxAvxReadP(a.first, defs)) != null -> {
                 return 1L
             }
             ((op == "l.eq" || op == "l.ne") &&
-                ((`as`.first == listOf("imm-i", 0L) && xaBeX64FpxAvxReadP(nth(1L, `as`), defs) != null) ||
-                    (nth(1L, `as`) == listOf("imm-i", 0L) && xaBeX64FpxAvxReadP(`as`.first, defs) != null))) -> {
+                ((`as`.first == listOf("imm-i", 0L) && (xaBeX64FpxAvxReadP(nth(1L, `as`), defs)) != null) ||
+                    (nth(1L, `as`) == listOf("imm-i", 0L) && (xaBeX64FpxAvxReadP(`as`.first, defs)) != null))) -> {
                 if (op == "l.ne") {
                     return 1L
                 } else {
@@ -5373,7 +5361,7 @@ private fun xaBeX64FpxUnproven(wl: Any?, seen: Any?, bs: Any?, bi: Any?, defs: A
         return seen
     } else {
         val b = wl.first
-        if (xaSbGetVal(b, seen) != null) {
+        if ((xaSbGetVal(b, seen)) != null) {
             return xaBeX64FpxUnproven(wl.second, seen, bs, bi, defs)
         } else {
             val blk = xaAirVBlkAt(bs, b)
@@ -5403,7 +5391,7 @@ private fun xaBeX64FpxEntries(bs: Any?, b: Any?, rev: Any?): Any? {
         return xaBeX64FpxEntries(
             bs,
             b + 1L,
-            if (xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(bs, b)), "handler") != null) Pair(b, rev) else rev
+            if ((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(bs, b)), "handler")) != null) Pair(b, rev) else rev
         )
     }
 }
@@ -5454,7 +5442,9 @@ private fun xaBeX64FpxSummaryWalk(bs: Any?, b: Any?, i: Any?, unproven: Any?, re
     } else {
         val blk = xaAirVBlkAt(bs, b)
         val `is` = xaAirBlkInsts(blk)
-        val u = (reachable == null || xaSbGetVal(b, unproven) != null || !(xaSbGetVal(b, reachable) != null))
+        val u = (reachable == null ||
+            (xaSbGetVal(b, unproven)) != null ||
+            !((xaSbGetVal(b, reachable)) != null))
         if (i >= xaAirVNinsts(`is`)) {
             val tm = xaAirBlkTerm(blk)
             return xaBeX64FpxSummaryWalk(
@@ -5514,7 +5504,7 @@ private fun xaBeX64FpxMember(xs: Any?, members: Any?): Any? {
         xs == null -> {
             return null
         }
-        xaSbGetVal(xs.first, members) != null -> {
+        (xaSbGetVal(xs.first, members)) != null -> {
             return xs.first
         }
         else -> {
@@ -5532,7 +5522,7 @@ private fun xaBeX64FpxGrow(rows: Any?, p: Any?): Any? {
         val nm = xaAirFnName(rows.first.first)
         return xaBeX64FpxGrow(
             rows.second,
-            if (r[0] != null || xaBeX64FpxMember(r[1], p) != null) xaSbPut(nm, true, p) else p
+            if (r[0] != null || (xaBeX64FpxMember(r[1], p)) != null) xaSbPut(nm, true, p) else p
         )
     }
 }
@@ -5553,7 +5543,7 @@ private fun xaBeX64FpxDataCheck(tree: Any?, p: Any?, stk: Any?): Any? {
         pairp(tree) -> {
             return xaBeX64FpxDataCheck(tree.first, p, Pair(tree.second, stk))
         }
-        ((stringp(tree) || symbolp(tree)) && xaSbGetVal(tree.toString(), p) != null) -> {
+        ((stringp(tree) || symbolp(tree)) && (xaSbGetVal(tree.toString(), p)) != null) -> {
             error("address taken for restricted x64 runtime entry: " + tree.toString())
         }
         stk == null -> {
@@ -5568,11 +5558,11 @@ private fun xaBeX64FpxDataCheck(tree: Any?, p: Any?, stk: Any?): Any? {
 // Public entry families are ineligible for a caller-only proof, even if not currently referenced by a wrapper.
 private fun xaBeX64FpxPrivateLabelP(nm: Any?): Any? {
     return (stringp(nm) &&
-        stringEqAt(nm, 0L, "rt_") != null &&
-        !(stringEqAt(nm, 0L, "rt_b_") != null ||
-            stringEqAt(nm, 0L, "rt_fbip_") != null ||
-            stringEqAt(nm, 0L, "rt_lib_") != null ||
-            stringEqAt(nm, 0L, "rt_clo_") != null))
+        (stringEqAt(nm, 0L, "rt_")) != null &&
+        !((stringEqAt(nm, 0L, "rt_b_")) != null ||
+            (stringEqAt(nm, 0L, "rt_fbip_")) != null ||
+            (stringEqAt(nm, 0L, "rt_lib_")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_")) != null))
 }
 
 // Delay whole-runtime lookup for user functions that cannot reference any eligible internal label.
@@ -5592,10 +5582,10 @@ private fun xaBeX64FpxCheckRows(rows: Any?, p: Any?): Any? {
         val nm = xaAirFnName(fn)
         val bad = xaBeX64FpxMember(r[2], p)
         if (bad != null ||
-            (xaSbGetVal(nm, p) != null &&
-                (xaAirVHasAttrP(attrs, "entry") != null ||
-                    xaAirVHasAttrP(attrs, "export") != null ||
-                    xaAirVHasAttrP(attrs, "export-c") != null ||
+            ((xaSbGetVal(nm, p)) != null &&
+                ((xaAirVHasAttrP(attrs, "entry")) != null ||
+                    (xaAirVHasAttrP(attrs, "export")) != null ||
+                    (xaAirVHasAttrP(attrs, "export-c")) != null ||
                     !(xaBeX64FpxPrivateLabelP(nm) != null)))) {
             error("external or address-taken restricted x64 runtime entry: " + (if (bad != null) bad else nm))
         } else {
@@ -5664,7 +5654,7 @@ private fun xaBeX64FpxArgsPrivP(args: Any?, rem: Any?): Boolean {
             when {
                 (tag == "imm-sym" || tag == "imm-data") -> {
                     val nm = xaAirVOpArg1(o)
-                    if (xaBeX64FpxPrivateLabelP(if (stringp(nm)) nm else nm.toString()) != null) {
+                    if ((xaBeX64FpxPrivateLabelP(if (stringp(nm)) nm else nm.toString())) != null) {
                         return true
                     } else {
                         return xaBeX64FpxArgsPrivP(args.second, rem)
@@ -5766,9 +5756,9 @@ fun xaBeX64LegalizeFpx(orig: Any?, p: Any?, runtime: Any?): Any? {
                 }
             }
         }
-        val own = (runtime != null && fp != null && xaSbGetVal(nm, fp) != null)
-        val bad = (fp != null && xaBeX64FpxMember(r[2], fp) != null)
-        val need = (r[0] != null || (fp != null && xaBeX64FpxMember(r[1], fp) != null))
+        val own = (runtime != null && fp != null && (xaSbGetVal(nm, fp)) != null)
+        val bad = (fp != null && (xaBeX64FpxMember(r[2], fp)) != null)
+        val need = (r[0] != null || (fp != null && (xaBeX64FpxMember(r[1], fp)) != null))
         val _check = if (bad != null || (need != null && !(own != null))) error("unproven x64 FP feature in " + nm) else true
         val marked = run {
             if (own != null) {
@@ -5824,7 +5814,7 @@ fun xaBeX64LowerFmaOp(ins: Any?, opstr: Any?, ctx: Any?, st: Any?): Any? {
 
 // Fail closed if a native op reaches isel without the backend's dispatch marker.
 fun xaBeX64FpxRequire(ins: Any?, marker: Any?): Any? {
-    if (xaAirVHasAttrP(xaAirInstAttrs(ins), marker) != null) {
+    if ((xaAirVHasAttrP(xaAirInstAttrs(ins), marker)) != null) {
         return true
     } else {
         error("unlegalized x64 FP operation: " + xaAirInstOp(ins))
@@ -5907,7 +5897,7 @@ private fun xaBeX64SdotPick(pool: Any?, avoid: Any?, used: Long): Any? {
         pool == null -> {
             return xaBeX64SdotTemp(avoid)
         }
-        (!(xaBeX64InListP(pool.first, avoid) != null) &&
+        (!((xaBeX64InListP(pool.first, avoid)) != null) &&
             (pool.first == 15L || (used and (1L shl pool.first)) == 0L)) -> {
             return pool.first
         }

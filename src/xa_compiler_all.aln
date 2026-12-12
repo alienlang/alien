@@ -10533,29 +10533,17 @@
                      (t (error (cat "xa-be-x64-leaf-tag-args-td: unsupported type: " fty))))))
           (xa-be-x64-leaf-tag-args-td (cdr params) (fx+ pos 1) (fx+ gi 1) fi win64-p a1))))))
 
-;; Patch direct `(150 70048 0)` clears in Android `tc-r15` export trampolines to `xa-be-x64-tramp-clear-err-onto`
-;; so `rt_lib_err_active` stays balanced after caught errors and leaf fast paths resume immediately.
-(def xa-be-x64-leaf-patch-r15-err (xs c-sym k acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((equal (car xs) (list 150 70048 0))
-     (xa-be-x64-leaf-patch-r15-err (cdr xs) c-sym (fx+ k 1)
-       (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_r15ce_" (cat c-sym (cat "_" (str k)))) acc)))
-    (t (xa-be-x64-leaf-patch-r15-err (cdr xs) c-sym k (cons (car xs) acc)))))
-
 ;; Emit a target-aware x86-64 `--lib` leaf-entry trampoline (Linux SysV, Android `tc-r15`, or Win64 COFF).
 ;; On Win64, the slow trampoline begins at non-dot local label `xa_lf_slow_<c-sym>` so `xa-obj-x64-collect-unwind`
 ;; emits exact `.pdata`/`.xdata` SEH unwind info for the framed slow path while `c-sym` remains a frameless leaf.
+;; The SysV v2 slow arm (`gs:` or `tc-r15`) already clears ffi-last-err with balanced rt_lib_err_active accounting.
 (def xa-be-x64-leaf-emit-tramp-td (c-sym alien-fn params ret-ty on-err clone td)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
          (l-slow (cat (if win64-p "xa_lf_slow_" ".Ltramp_slow_") c-sym))
-         (slow0 (cond
-                  (win64-p (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err))
-                  (tc-r15-p (xa-be-x64-leaf-patch-r15-err
-                              (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty t on-err)
-                              c-sym 0 nil))
-                  (t (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err))))
+         (slow0 (if win64-p
+                  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err)
+                  (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty tc-r15-p on-err)))
          (g0 (->> (list (list 0 c-sym))
                (cons (list 16 11 "rt_lib_init_state"))
                (cons (list 33 11 1))
@@ -239504,7 +239492,8 @@ RH U2 ^ !RH0 xA8w
     (cons '(9 "__xa_x64_tramp_tc_rest") (cons (list 14 7 5 base-off) acc))
     (xa-be-x64-tramp-restore-tc tc-offs 0 base-off acc)))
 
-;; Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+;; Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+;; callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 (def xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p acc)
   (let ((l-catch-r (cat ".Ltramp_catr_" c-sym)))
     (if tc-r15-p
@@ -239518,7 +239507,7 @@ RH U2 ^ !RH0 xA8w
         (cons (list 150 320 3))
         (cons (list 150 200 0))
         (cons (list 150 224 0))
-        (cons (list 150 70048 0))
+        (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clr15i_" c-sym))
         (cons (list 71 344 5))
         (cons (list 71 352 4))
         (cons (list 15 11 l-catch-r))
@@ -239584,7 +239573,8 @@ RH U2 ^ !RH0 xA8w
 (def xa-be-x64-tramp-sysv-entry-onto (c-sym tc-offs base-off tc-r15-p acc)
   (xa-be-x64-tramp-sysv-entry-onto-opt c-sym tc-offs base-off tc-r15-p nil acc))
 
-;; Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+;; Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+;; `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 (def xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
   (let ((l-cln-r (cat ".Ltramp_clnr_" c-sym)))
     (if tc-r15-p
@@ -239597,7 +239587,7 @@ RH U2 ^ !RH0 xA8w
           (cons (list 9 "rt_ffi_cleanup_unwind"))
           (cons (list 0 l-cln-r)))
         (xa-be-x64-tramp-rest-tc-opt tc-offs base-off out-p)
-        (cons (list 150 70048 0))
+        (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clr15x_" c-sym))
         (cons (list 71 70016 12))
         (cons (list 71 70024 13))
         (cons (list 70 11 70040))
@@ -239895,6 +239885,7 @@ RH U2 ^ !RH0 xA8w
 ;; Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 ;; inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 ;; count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+;; Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 (def xa-be-x64-tramp-clear-err-onto (l-skip acc)
   (->> acc
     (cons (list 70 11 70048))
@@ -241379,11 +241370,7 @@ RH U2 ^ !RH0 xA8w
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (lir (if (null idx) nil (xa-ffi-cstr-leaf-or-scalar d flbl fn-lbl-map idx td)))
-           (r15-gen (and (null lir) (not (null td)) (xa-tgt-tc-r15-p td) (not (xa-tgt-win64-abi-p td))))
-           (tir (if (null lir)
-                  (let ((g (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p)))
-                    (if r15-gen (xa-be-x64-leaf-patch-r15-err g (xa-ffi-exp-c-sym d) 0 nil) g))
-                  lir)))
+           (tir (if (null lir) (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p) lir)))
       (xa-be-x64-emit-export-c-tramps-loop-opt (cdr exps) lib-pfx td fn-lbl-map idx out-p (cons tir acc)))))
 
 ;; Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.

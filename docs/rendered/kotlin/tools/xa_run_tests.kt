@@ -110,8 +110,8 @@ fun xrtSafeHomeP(home: Any?): Any? {
         bytesFindByte(home, 0L, 0L) < 0L &&
         bytesFindByte(home, 0L, 10L) < 0L &&
         bytesFindByte(home, 0L, 13L) < 0L &&
-        !(S.endsWith(home, "/..") != null) &&
-        !(S.contains(home, "/../") != null))
+        !((S.endsWith(home, "/..")) != null) &&
+        !((S.contains(home, "/../")) != null))
 }
 
 // Build the augmented PATH including rootless user tool directories.
@@ -138,8 +138,8 @@ fun xrtAugmentPath(home: Any?, basePath: Any?): Any? {
 fun xrtRepoRootP(dir: Any?): Any? {
     return (stringp(dir) &&
         dir.size > 0L &&
-        Sh.fileP(Sh.pathJoin(dir, "src/xa_ir_asm.aln")) != null &&
-        Sh.fileP(Sh.pathJoin(dir, "tools/xa_cli.aln")) != null)
+        (Sh.fileP(Sh.pathJoin(dir, "src/xa_ir_asm.aln"))) != null &&
+        (Sh.fileP(Sh.pathJoin(dir, "tools/xa_cli.aln"))) != null)
 }
 
 // Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
@@ -191,7 +191,7 @@ fun xrtWhichInPath(name: Any?, searchPath: Any?): String? {
             name.size == 0L ||
             name == "." ||
             name == ".." ||
-            S.contains(name, "/") != null) -> {
+            (S.contains(name, "/")) != null) -> {
             return null
         }
         (!stringp(searchPath) || searchPath.size == 0L) -> {
@@ -211,7 +211,7 @@ fun xrtSelfExe(argv0: String, basePath: String): String {
         (stringp(lnk) && lnk.size > 1L && lnk[0] == 47L && Sh.fileP(lnk) != null) -> {
             return lnk
         }
-        (argv0.length > 0L && S.contains(argv0, "/") != null) -> {
+        (argv0.length > 0L && (S.contains(argv0, "/")) != null) -> {
             val rp = Sh.realpath(argv0)
             if (stringp(rp) && Sh.fileP(rp) != null) {
                 return rp
@@ -274,7 +274,7 @@ fun xrtPlainRegFileP(path: Any?): Any? {
     } else {
         val st = sysLstat(path)
         return (st != null &&
-            !(nth(3L, st) != null) &&
+            !((nth(3L, st)) != null) &&
             (nth(2L, st) and 61440L) == 32768L &&
             !((nth(2L, st) and 292L) == 0L))
     }
@@ -289,10 +289,10 @@ fun xrtFilterDirFiles(absDir: Any?, relDir: Any?, entries: Any?, pfx: Any?, sfx:
         val nm = entries.first
         if (nm.size > 0L &&
             !(nm[0] == 46L) &&
-            (pfx.size == 0L || S.startsWith(nm, pfx) != null) &&
-            (sfx.size == 0L || S.endsWith(nm, sfx) != null) &&
+            (pfx.size == 0L || (S.startsWith(nm, pfx)) != null) &&
+            (sfx.size == 0L || (S.endsWith(nm, sfx)) != null) &&
             (excl == null || !(nm == excl)) &&
-            Sh.fileP(Sh.pathJoin(absDir, nm)) != null) {
+            (Sh.fileP(Sh.pathJoin(absDir, nm))) != null) {
             return xrtFilterDirFiles(
                 absDir,
                 relDir,
@@ -509,8 +509,8 @@ fun xrtCheckRawGcEq(args: Any?): Any? {
         args.first == "--" -> {
             return Cli.ok(true)
         }
-        (S.startsWith(args.first, "--gc-size=") != null ||
-            S.startsWith(args.first, "--gc-thresh=") != null) -> {
+        ((S.startsWith(args.first, "--gc-size=")) != null ||
+            (S.startsWith(args.first, "--gc-thresh=")) != null) -> {
             return Cli.err("ERROR: unsupported syntax '" + args.first + "' (use space-separated --gc-size N / --gc-thresh N)")
         }
         else -> {
@@ -602,7 +602,7 @@ private fun xrtExtractCpusAllowed(txt: String): String? {
     val key = "\nCpus_allowed_list:"
     val klen = key.length
     val p0 = run {
-        if (S.startsWith(txt, "Cpus_allowed_list:") != null) {
+        if ((S.startsWith(txt, "Cpus_allowed_list:")) != null) {
             18L
         } else {
             val hit = stringFind(txt, key, 0L)
@@ -936,8 +936,8 @@ fun xrtRecordStep(st: XrtState, label: String, combined: String, rc: Long, durSt
     val st1 = xrtEmitLine(st, ">>> " + label)
     val st2 = xrtEmitOutput(st1, combined)
     val skips = run {
-        if ((stringFind(combined, "[SKIP]", 0L) >= 0L ||
-            stringFind(combined, "elf_vs_gas=SKIPPED(", 0L) >= 0L)) {
+        if (stringFind(combined, "[SKIP]", 0L) >= 0L ||
+            stringFind(combined, "elf_vs_gas=SKIPPED(", 0L) >= 0L) {
             Tk.skipScan(combined)
         } else {
             null
@@ -1066,7 +1066,9 @@ fun xrtDefKeywordP(kw: Any?): Any? {
         kw == "defconst" ||
         kw == "defstruct" ||
         kw == "defn" ||
-        (kw.size >= 4L && S.startsWith(kw, "def-") != null && xrtAllDefDashP(kw, 4L, kw.size) != null))
+        (kw.size >= 4L &&
+            (S.startsWith(kw, "def-")) != null &&
+            (xrtAllDefDashP(kw, 4L, kw.size)) != null))
 }
 
 // Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
@@ -1234,7 +1236,7 @@ fun xrtCollectDefNamesLines(lines: XrtStrList, st: Long, acc: XrtStrList): Pair<
 
 // Drop a line-0 `#!` shebang, which the builtin reader skips as a comment.
 fun xrtDropShebang(lines: XrtStrList): XrtStrList {
-    if (lines != null && S.startsWith(lines.first, "#!") != null) {
+    if (lines != null && (S.startsWith(lines.first, "#!")) != null) {
         return lines.second
     } else {
         return lines
@@ -1417,13 +1419,13 @@ fun xrtParseStage0Lists(lines: XrtStrList, sec: Long, seenV: XrtStrSet, vmnRev: 
         val ln = lines.first
         val sec2 = run {
             when {
-                S.contains(ln, "(def xat-stage0-vm-names") != null -> {
+                (S.contains(ln, "(def xat-stage0-vm-names")) != null -> {
                     1L
                 }
-                S.contains(ln, "(def xat-stage0-native-only-names") != null -> {
+                (S.contains(ln, "(def xat-stage0-native-only-names")) != null -> {
                     2L
                 }
-                S.contains(ln, "(def xat-stage0-builtins-map") != null -> {
+                (S.contains(ln, "(def xat-stage0-builtins-map")) != null -> {
                     0L
                 }
                 else -> {
@@ -1455,7 +1457,7 @@ fun xrtFilterHave(names: XrtStrList, have: XrtStrSet, wantPresent: Boolean, acc:
     } else {
         val nm = names.first
         val inH = have.containsKey(nm)
-        if (if (wantPresent) inH else !(inH != null) != null) {
+        if ((if (wantPresent) inH else !(inH != null)) != null) {
             return xrtFilterHave(names.second, have, wantPresent, Pair(nm, acc))
         } else {
             return xrtFilterHave(names.second, have, wantPresent, acc)
@@ -1510,7 +1512,7 @@ fun xrtResolveBinInPath(bin: Any?, searchPath: String): String? {
         (!stringp(bin) || bin.size == 0L) -> {
             return null
         }
-        S.contains(bin, "/") != null -> {
+        (S.contains(bin, "/")) != null -> {
             if (Sh.fileP(bin) != null && Sh.execP(bin) != null) {
                 return bin
             } else {
@@ -1823,7 +1825,7 @@ fun xrtAssembleMakeChecks(repoRoot: String, d: String, out: String, expected: St
             !(r1[0] == 0L) -> {
                 return r1
             }
-            !(xrtFilesEqRaw(out, expected) != null) -> {
+            !((xrtFilesEqRaw(out, expected)) != null) -> {
                 return listOf(1L, "", "assemble-atomicity: make assemble output mismatch\n")
             }
             else -> {
@@ -1833,12 +1835,12 @@ fun xrtAssembleMakeChecks(repoRoot: String, d: String, out: String, expected: St
                     !(r2[0] == 0L) -> {
                         return r2
                     }
-                    !(xrtFilesEqRaw(out, expected) != null) -> {
+                    !((xrtFilesEqRaw(out, expected)) != null) -> {
                         return listOf(1L, "", "assemble-atomicity: make assemble failed to rebuild stale output\n")
                     }
                     else -> {
                         val lastBak = Sh.pathJoin(d, "last-module")
-                        if (!(sysRename(last, lastBak) != null && sysMkdir(last) != null)) {
+                        if (!((sysRename(last, lastBak)) != null && sysMkdir(last) != null)) {
                             return listOf(1L, "", "assemble-atomicity: failed to replace last module with directory\n")
                         } else {
                             val r3 = xrtAsCmdRes(Sh.execEnv(envp, mkArgv, ""))
@@ -1846,7 +1848,7 @@ fun xrtAssembleMakeChecks(repoRoot: String, d: String, out: String, expected: St
                                 r3[0] == 0L -> {
                                     return listOf(1L, "", "make assemble unexpectedly succeeded on directory module\n")
                                 }
-                                !(xrtFilesEqRaw(out, expected) != null) -> {
+                                !((xrtFilesEqRaw(out, expected)) != null) -> {
                                     return listOf(1L, "", "assemble-atomicity: make assemble clobbered output on error\n")
                                 }
                                 else -> {
@@ -1914,7 +1916,7 @@ fun xrtAssembleAtomicityCheck(repoRoot: String, makeCmd: Any?, augPath: String):
                 }
                 else -> {
                     writeFile(expected, readFile(out))
-                    if (!(sysRename(last, lastBak) != null && sysMkdir(last) != null)) {
+                    if (!((sysRename(last, lastBak)) != null && sysMkdir(last) != null)) {
                         Sh.rmRf(d)
                         return listOf(1L, "", "assemble-atomicity: failed to stage directory module\n")
                     } else {
@@ -1924,13 +1926,13 @@ fun xrtAssembleAtomicityCheck(repoRoot: String, makeCmd: Any?, augPath: String):
                                 Sh.rmRf(d)
                                 return listOf(1L, "", "build/alien --assemble unexpectedly succeeded on directory module\n")
                             }
-                            !(xrtFilesEqRaw(out, expected) != null) -> {
+                            !((xrtFilesEqRaw(out, expected)) != null) -> {
                                 Sh.rmRf(d)
                                 return listOf(1L, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n")
                             }
                             else -> {
                                 Sh.rmRf(last)
-                                if (!(sysRename(lastBak, last) != null)) {
+                                if (!((sysRename(lastBak, last)) != null)) {
                                     Sh.rmRf(d)
                                     return listOf(1L, "", "assemble-atomicity: failed to restore last module\n")
                                 } else {
@@ -1946,7 +1948,7 @@ fun xrtAssembleAtomicityCheck(repoRoot: String, makeCmd: Any?, augPath: String):
                                             Sh.rmRf(d)
                                             return listOf(1L, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n")
                                         }
-                                        !(xrtFilesEqRaw(out, expected) != null) -> {
+                                        !((xrtFilesEqRaw(out, expected)) != null) -> {
                                             Sh.rmRf(d)
                                             return listOf(1L, "", "assemble-atomicity: hardlink replacement output mismatch\n")
                                         }
@@ -2103,7 +2105,7 @@ fun xrtRunRemoteJitElf(repoRoot: String, needCd: Boolean, scriptPath: String, bi
     } else {
         val comp = Sh.pathJoin(work, "remote_jit_delayed_compiler")
         val wrapper = "#!/bin/sh\n" + sleepBin + " 1 || exit \$?\nexec build/alien-compiler \"\$@\"\n"
-        if (Sh.writeAtomic(comp, wrapper, 448L) != null) {
+        if ((Sh.writeAtomic(comp, wrapper, 448L)) != null) {
             return xrtExecInRepo(
                 repoRoot,
                 needCd,
@@ -2138,7 +2140,7 @@ fun xrtExRemoteJitCleanup(repoRoot: String, needCd: Boolean, scriptPath: String,
         val left = sysReaddir(td)
         val cleaned = Sh.rmRf(td)
         when {
-            !(r[0] == 1L && S.contains(r[2], "Remote JIT server exited (rc=127):") != null) -> {
+            !(r[0] == 1L && (S.contains(r[2], "Remote JIT server exited (rc=127):")) != null) -> {
                 return listOf(1L, r[1], "remote_jit_tcp cleanup: expected the server's launch failure: " + r[2])
             }
             left != null -> {
@@ -2178,7 +2180,7 @@ fun xrtExRemoteJit(repoRoot: String, needCd: Boolean, scriptPath: String, work: 
             !(r2[0] == 0L) -> {
                 return listOf(r2[0], xrtCombineOutput(r1[1], r2[1]), baseErr)
             }
-            !(S.endsWith(out2, want) != null) -> {
+            !((S.endsWith(out2, want)) != null) -> {
                 return listOf(
                     1L,
                     xrtCombineOutput(r1[1], "FAIL: remote_jit_tcp unexpected output: " + out2 + "\n"),
@@ -2747,7 +2749,7 @@ private fun xrtToolShardFilesLoop(repoRoot: Any?, toolsAbs: Any?, entries: Any?,
         val e = entries.first
         if (e == "." ||
             e == ".." ||
-            S.startsWith(e, ".") != null ||
+            (S.startsWith(e, ".")) != null ||
             e == "cli" ||
             e == "scripts" ||
             e == "bootstrap" ||
@@ -3058,6 +3060,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             "p7-leaf-export-parity",
             "",
             xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
+            "leaf-cabi",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/leaf_cabi_test.aln", null),
             env,
             wd,
             180L
@@ -4237,6 +4247,48 @@ private fun xrtWave1ToolJobs(cfg: Any?, repo: Any?, needCd: Any?, wd: Any?, augP
             null
         ),
         xrtCmdJob(
+            "loop-bce-eq-ct-o2 (x64)",
+            "",
+            listOf(
+                "build/alien-ir-verify",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ),
+            envS,
+            wd,
+            null
+        ),
+        xrtCmdJob(
+            "loop-bce-eq-ct-o2 (a64)",
+            "",
+            listOf(
+                "build/alien-ir-verify",
+                "--arch",
+                "aarch64",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ),
+            envS,
+            wd,
+            null
+        ),
+        xrtCmdJob(
             "alien-verify --self-test",
             "",
             listOf("build/alien-verify", "--self-test"),
@@ -4580,7 +4632,7 @@ fun xrtDecNumStrP(txt: Any?): Any? {
     if (dot < 0L) {
         return S.digitsP(txt)
     } else {
-        return (S.digitsP(sub(txt, 0L, dot)) != null && S.digitsP(sub(txt, dot + 1L, txt.size)) != null)
+        return ((S.digitsP(sub(txt, 0L, dot))) != null && (S.digitsP(sub(txt, dot + 1L, txt.size))) != null)
     }
 }
 
@@ -4588,13 +4640,13 @@ fun xrtDecNumStrP(txt: Any?): Any? {
 fun xrtLeanAllPassedLineP(ln: Any?): Any? {
     val pfx = "SELF-TEST ALL PASSED in "
     val sfx = " ms"
-    return (S.startsWith(ln, pfx) != null &&
-        S.endsWith(ln, sfx) != null &&
-        run {
+    return ((S.startsWith(ln, pfx)) != null &&
+        (S.endsWith(ln, sfx)) != null &&
+        (run {
             val start = pfx.length
             val end = ln.size - sfx.length
-            (end > start && xrtDecNumStrP(sub(ln, start, end)) != null)
-        } != null)
+            (end > start && (xrtDecNumStrP(sub(ln, start, end))) != null)
+        }) != null)
 }
 
 // Scan lines to check whether any line satisfies xrt-lean-all-passed-line-p.
@@ -4626,10 +4678,10 @@ fun xrtLeanLogReusableP(logPath: Any?): Any? {
             val body = Sh.readFileOr(logPath, null)
             return (stringp(body) &&
                 xrtAnyLeanAllPassedP(S.splitLines(body)) != null &&
-                !(S.contains(body, "[SKIP]") != null) &&
-                !(S.contains(body, "[FAIL]") != null) &&
-                !(S.contains(body, "SELF-TEST FAILED") != null) &&
-                !(S.contains(body, "SKIPPED CHECKS") != null))
+                !((S.contains(body, "[SKIP]")) != null) &&
+                !((S.contains(body, "[FAIL]")) != null) &&
+                !((S.contains(body, "SELF-TEST FAILED")) != null) &&
+                !((S.contains(body, "SKIPPED CHECKS")) != null))
         }
     }
 }
@@ -4647,8 +4699,8 @@ fun xrtIrvLogReusableP(logPath: Any?): Any? {
         } else {
             val body = Sh.readFileOr(logPath, null)
             return (stringp(body) &&
-                !(S.contains(body, "IR-VERIFY FAIL") != null) &&
-                !(S.contains(body, "[FAIL]") != null))
+                !((S.contains(body, "IR-VERIFY FAIL")) != null) &&
+                !((S.contains(body, "[FAIL]")) != null))
         }
     }
 }
@@ -4860,7 +4912,7 @@ fun xrtHasPrefixLineP(lines: Any?, pfx: Any?): Any? {
         lines == null -> {
             return null
         }
-        S.startsWith(lines.first, pfx) != null -> {
+        (S.startsWith(lines.first, pfx)) != null -> {
             return true
         }
         else -> {
@@ -4872,12 +4924,12 @@ fun xrtHasPrefixLineP(lines: Any?, pfx: Any?): Any? {
 // Test whether line matches `[PASS] <label> (<digits>s)`.
 fun xrtPassDurLineP(ln: Any?, label: Any?): Any? {
     val pfx = "[PASS] " + label + " ("
-    return (S.startsWith(ln, pfx) != null &&
-        S.endsWith(ln, "s)") != null &&
-        run {
+    return ((S.startsWith(ln, pfx)) != null &&
+        (S.endsWith(ln, "s)")) != null &&
+        (run {
             val mid = sub(ln, pfx.length, ln.size - 2L)
             S.digitsP(mid)
-        } != null)
+        }) != null)
 }
 
 // Scan lines to test whether any line matches `[PASS] <label> (<digits>s)`.
@@ -4886,7 +4938,7 @@ fun xrtHasPassDurLineP(lines: Any?, label: Any?): Any? {
         lines == null -> {
             return null
         }
-        xrtPassDurLineP(lines.first, label) != null -> {
+        (xrtPassDurLineP(lines.first, label)) != null -> {
             return true
         }
         else -> {
@@ -4898,8 +4950,8 @@ fun xrtHasPassDurLineP(lines: Any?, label: Any?): Any? {
 // Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
 fun xrtFailPosRcLineP(ln: Any?, label: Any?): Any? {
     val pfx = "[FAIL] " + label + " (rc="
-    return (S.startsWith(ln, pfx) != null &&
-        S.endsWith(ln, ")") != null &&
+    return ((S.startsWith(ln, pfx)) != null &&
+        (S.endsWith(ln, ")")) != null &&
         run {
             val mid = sub(ln, pfx.length, ln.size - 1L)
             val v = S.parsePosInt(mid)
@@ -4913,7 +4965,7 @@ fun xrtHasFailPosRcLineP(lines: Any?, label: Any?): Any? {
         lines == null -> {
             return null
         }
-        xrtFailPosRcLineP(lines.first, label) != null -> {
+        (xrtFailPosRcLineP(lines.first, label)) != null -> {
             return true
         }
         else -> {
@@ -4963,8 +5015,8 @@ fun xrtStBadCliLoop(selfExe: Any?, cases: Any?, fail: Any?): Any? {
         val __th_1 = fail
         val __th_2 = xrtStCheck(rc == 2L, "'" + desc + "' must exit 2 (got " + rc.toString() + ")", __th_1)
         val __th_3 = xrtStCheck(
-            (!(S.contains(comb, "Illegal number") != null) &&
-                !(S.contains(comb, "integer expression") != null)),
+            (!((S.contains(comb, "Illegal number")) != null) &&
+                !((S.contains(comb, "integer expression")) != null)),
             "no arithmetic noise for '" + desc + "'",
             __th_2
         )
@@ -5021,7 +5073,11 @@ private fun xrtStSerialCases(f: Any?): Any? {
         "case2 ir skip not PASS",
         f2
     )
-    val f4 = xrtStCheck(!(xrtHasPrefixLineP(l2, "[PASS] fake-ir") != null), "case2 ir plain PASS absent", f3)
+    val f4 = xrtStCheck(
+        !((xrtHasPrefixLineP(l2, "[PASS] fake-ir")) != null),
+        "case2 ir plain PASS absent",
+        f3
+    )
     val f5 = xrtStCheck(
         xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"),
         "case2 count and tools",
@@ -5034,7 +5090,7 @@ private fun xrtStSerialCases(f: Any?): Any? {
     )
     val f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
     val f8 = xrtStCheck(
-        !(xrtHasPrefixLineP(l2, "all steps passed") != null),
+        !((xrtHasPrefixLineP(l2, "all steps passed")) != null),
         "case2 no plain all-passed",
         f7
     )
@@ -5089,14 +5145,14 @@ private fun xrtStDupDefsCases(ddRoot: Any?, ddTools: Any?, ddSrc: Any?, f: Any?)
     val _w7e = writeFile(Sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed + "(def q () 9)\n")
     val dd3d = xrtDupDefsCheck(ddRoot)
     val f14d = xrtStCheck(
-        (!(dd3d[0] == 0L) && S.contains(dd3d[1], "\nq\n") != null),
+        (!(dd3d[0] == 0L) && (S.contains(dd3d[1], "\nq\n")) != null),
         "case3d dup_defs_check missed a repeat after a multi-line literal",
         f14c
     )
     val _w7f = writeFile(Sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
     val dd3e = xrtDupDefsCheck(ddRoot)
     val f14e = xrtStCheck(
-        (!(dd3e[0] == 0L) && S.contains(dd3e[1], "unterminated string") != null),
+        (!(dd3e[0] == 0L) && (S.contains(dd3e[1], "unterminated string")) != null),
         "case3e dup_defs_check accepted a file that ends inside a string literal",
         f14d
     )
@@ -5179,7 +5235,7 @@ private fun xrtStWaveCases(tdir: Any?, ddRoot: Any?, ddSrc: Any?, f: Any?): Any?
     )
     val f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
     val f21 = xrtStCheck(
-        !(xrtHasPrefixLineP(l4, "all steps passed") != null),
+        !((xrtHasPrefixLineP(l4, "all steps passed")) != null),
         "case4 wave no plain all-passed",
         f20
     )
@@ -5193,7 +5249,7 @@ private fun xrtStWaveCases(tdir: Any?, ddRoot: Any?, ddSrc: Any?, f: Any?): Any?
     val p4Rc = Sh.readFileOr(p4Log + ".rc", null)
     val p4Ok = (stringp(p4Body) &&
         stringp(p4Rc) &&
-        xrtHasExactLineP(S.splitLines(p4Body), "saved-line") != null &&
+        (xrtHasExactLineP(S.splitLines(p4Body), "saved-line")) != null &&
         S.trim(p4Rc) == "0")
     val f24 = xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23)
     val s5a = xrtRunWave(
@@ -5267,7 +5323,7 @@ private fun xrtStWaveCases(tdir: Any?, ddRoot: Any?, ddSrc: Any?, f: Any?): Any?
     val i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0L)
     return xrtStCheck(
         (r6b.first == 0L &&
-            xrtHasPassDurLineP(l6b, "actor-dup-clean") != null &&
+            (xrtHasPassDurLineP(l6b, "actor-dup-clean")) != null &&
             i6a >= 0L &&
             i6b > i6a &&
             i6c > i6b),

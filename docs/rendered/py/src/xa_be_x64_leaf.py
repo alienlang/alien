@@ -1067,20 +1067,8 @@ def xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, 
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
         lir = (None if (idx is None) else xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td))
-        r15_gen = (
-            (
-                (al_bool((not al_truthy(xa_tgt_win64_abi_p(td)))) if al_truthy(xa_tgt_tc_r15_p(td)) else None)
-                if (not (td is None))
-                else None
-            )
-            if (lir is None)
-            else None
-        )
         tir = (
-            (
-                lambda g:
-                    (xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), 0, None) if al_truthy(r15_gen) else g)
-            )(xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p))
+            xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p)
             if (lir is None)
             else lir
         )
