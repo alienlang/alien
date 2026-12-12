@@ -597,6 +597,16 @@
          (f4 (result "CLI build rejects --profile without --direct-arm64" r-sim-bad
                      (and (not (= (at r-sim-bad 0) 0))
                           (s/contains (at r-sim-bad 2) "--profile requires --direct-arm64"))))
+         (r-prof-empty (sh/exec-cmd (list cli "build" "tests/touch/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                          "--profile" "" "--direct-arm64" "--out" (cat out "/sim_prof_empty")) ""))
+         (f4b (result "CLI build rejects explicit empty --profile with usage error" r-prof-empty
+                      (and (= (at r-prof-empty 0) 2)
+                           (s/contains (at r-prof-empty 1) "Usage (from repository root):"))))
+         (r-prof-bad (sh/exec-cmd (list cli "build" "tests/touch/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                        "--profile" "bogus" "--direct-arm64" "--out" (cat out "/sim_prof_bad")) ""))
+         (f4c (result "CLI build rejects unknown --profile value" r-prof-bad
+                      (and (not (= (at r-prof-bad 0) 0))
+                           (s/contains (at r-prof-bad 2) "unknown --profile"))))
          (sim-out (cat out "/sim_uiv1"))
          (r-sim (sh/exec-cmd (list cli "build" "tests/touch/ui_v1_native_fixture.aln" "--target" "ios-sim"
                                    "--profile" "ui-v1" "--direct-arm64" "--release" "--out" sim-out) ""))
@@ -612,7 +622,7 @@
                    nil))
          (f5 (result "CLI build --target ios-sim --profile ui-v1 --direct-arm64 emits PLATFORM_IOSSIMULATOR=7 & profile=2"
                      r-sim sim-ok)))
-    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f4b (+ f4c f5))))))))
 
 ;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
 (def- release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
