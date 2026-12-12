@@ -527,6 +527,39 @@
          (not (waf/flowres-saw-pm fr7))
          (not (waf/flowres-saw-pm fr32)))))
 
+;; Regression controls 45-47: unconditionally-exiting `(block (return))` or `(if ... (return) (else (return)))`
+;; must leave following code dead so dead-code release stores or magic/header checks cannot satisfy role contracts.
+(def- test-neg-dead-end ((p sc/Program) (bu str)) -> bool
+  (let* ((wml (wl/wasm-layout-of p))
+         (sbase (wl/wasmmemlayout-slab-base wml))
+         ;; 45. Prepend `(block (return 0))` to `init` (#14): makes HDR-INIT-OFF release write & magic write dead!
+         (m-blk-ret (patch-func-body bu 14
+                      (strbuf-to-str
+                        (we/sb-end! (we/sb-ret! (we/sb-i32-c! (we/sb-block! (strbuf-new 16) (we/WT-VOID)) 0))))))
+         ;; 46. Prepend `(if (local.get 0) (return 0) (else (return 0)))` to `process` (#20): makes pos publish dead!
+         (m-if-ret (patch-func-body bu 20
+                     (strbuf-to-str
+                       (we/sb-end!
+                         (we/sb-ret!
+                           (we/sb-i32-c!
+                             (we/sb-else!
+                               (we/sb-ret!
+                                 (we/sb-i32-c!
+                                   (we/sb-if! (we/sb-lget! (strbuf-new 32) 0) (we/WT-VOID))
+                                   0)))
+                             0))))))
+         ;; 47. Direct flow check: dead-code magic + HDR-INIT-OFF writes after `(block (return 0))` must not set saw-magic/saw-init.
+         (v-dead (insns->vec
+                   (list (wd/WiBlock (we/WT-VOID)) (wd/WiI32Const 0 0) (wd/WiReturn) (wd/WiEnd)
+                         (wd/WiI32Const 0 0) (wd/WiI32Const 1 1) (wd/WiMemStore 54 2 (fx+ sbase (lay/HDR-MAGIC-OFF)) 4)
+                         (wd/WiI32Const 0 0) (wd/WiI32Const 1 1) (wd/WiMemStore 54 2 (fx+ sbase (lay/HDR-INIT-OFF)) 4)
+                         (wd/WiI32Const 0 0) (wd/WiEnd))))
+         (fr-dead (waf/audit-fn-flow "init" v-dead (len v-dead) 2 p wml nil)))
+    (and (neg-rejects p nil m-blk-ret "unconditional at top level")
+         (neg-rejects p nil m-if-ret "unconditional at top level")
+         (not (null (waf/flowres-errs fr-dead)))
+         (not (waf/flowres-saw-magic fr-dead)))))
+
 ;; Return 0 when all checks pass, or the 1-based index of the first failing check.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
@@ -561,6 +594,7 @@
         (test-neg-redteam dv dv-u dv-s (wl/wasm-layout-of dv) bq (must-emit bq nil))
         (test-neg-aptr-select bq (must-emit bq nil))
         (test-neg-aparamdst sv (must-emit sv nil))
+        (test-neg-dead-end dv dv-u)
         (neg-rejects dv nil dv-bad-div "unguarded or altered i32.div_s")
         (any-has (wa/audit-wasm dv nil "bad") "decode failed")
         (any-has (wa/audit-wasm dv nil (sub dv-u 0 (fx- (len dv-u) 3))) "decode failed")
