@@ -326,8 +326,14 @@
          (cs-mut (vec/cse-for-enter cs0 "i" 8 (list "i") (map) (map) (map)))
          (cs-imm (vec/cse-for-enter cs0 "i" 8 nil (map) (map) (map)))
          (l2-ok (and (null (map-get (vec/csestate-ib cs-mut) "i"))
-                     (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7)))))
-    (and m1-ok m2-ok l1-ok l2-ok)))
+                     (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7))))
+         ;; L3: `ix-nonneg-p` MUST return `nil` on signed 32-bit overflow (`IMulc`/`IAdd`) and inverted `IClamp`.
+         (ov-ib (map-put (map-put (map) "a" (cons 0 1073741823)) "b" (cons 0 1500000000)))
+         (l3-ok (and (not (vec/ix-nonneg-p ov-ib (ir/IMulc 4 (ir/IVar "a"))))
+                     (not (vec/ix-nonneg-p ov-ib (ir/IAdd (ir/IVar "b") (ir/IVar "b"))))
+                     (not (vec/ix-nonneg-p (map) (ir/IClamp 5 2 (ir/IConst 3))))
+                     (vec/ix-nonneg-p ov-ib (ir/IAdd (ir/IVar "a") (ir/IConst 4))))))
+    (and m1-ok m2-ok l1-ok l2-ok l3-ok)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
