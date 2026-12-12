@@ -45,15 +45,17 @@
       ((quant-ggml-scheme-p mode) (eq packed-scheme mode))
       (t nil)))
 
-  ;; Compute exact packed bytes per row, including the scale array, before publishing handles.
-  (def- packed-row-bytes ((k i64) (gsz i64)) -> any
-    (if (fx= gsz 0)
-      (+ k 4)
-      (fx+ (fx/ k 2) (fx* (fx/ k gsz) 4))))
+  ;; Compute exact packed bytes per row for scheme, including scales, using overflow-free integer arithmetic.
+  (def- packed-row-bytes ((scheme sym) (k i64) (gsz i64)) -> any
+    (cond
+      ((eq scheme 'ggml_q8_0) (* (fx/ k 32) 34))
+      ((eq scheme 'ggml_q4_0) (* (fx/ k 32) 18))
+      ((fx= gsz 0) (+ k 4))
+      (t (+ (fx/ k 2) (* (fx/ k gsz) 4)))))
 
-  ;; Rows a GGUF packing allocates: n rounded up to whole 32-row panel pairs.
-  (def- ggml-alloc-rows ((n i64)) -> i64
-    (fx* 32 (fx/ (fx+ n 31) 32)))
+  ;; Rows a GGUF packing allocates: n rounded up to whole 32-row panel pairs without fixnum wraparound.
+  (def- ggml-alloc-rows ((n i64)) -> any
+    (* 32 (/ (+ n 31) 32)))
 
   ;; Returns (list w-dtype w-numel s-dtype s-numel), the daemon extents of qw's packed handles, so
   ;; static plans can type-check borrowed QGEMM operands at capture.
@@ -80,16 +82,18 @@
       ((or (fx< n 1) (fx< k 32) (not (fx= (fxmod k 32) 0)))
        (cons 'err "quant-ggml-from-raw!: needs n >= 1 and k a positive multiple of 32"))
       (t
-       (let* ((args (cat (symbol-to-string scheme) " h:" (str raw-h) " " (str n) " " (str k) " " (str heads)))
-              (r (rt/rt-batch-run sess nil (list 0 1) (list (cat "QD_PACK_W " args) (cat "QD_PACK_S " args)))))
-         (if (eq (car r) 'err) r
-           (let ((hs (cdr r)))
-             (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs)
-                                         (* n (fx* (fx/ k 32) (if (eq scheme 'ggml_q8_0) 34 18)))))))))))
+       (let ((w-bytes (* n (packed-row-bytes scheme k 32))))
+         (if (> w-bytes 1152921504606846975)
+           (cons 'err "OVERFLOW: quant-ggml-from-raw! packed footprint exceeds fixnum range")
+           (let* ((args (cat (symbol-to-string scheme) " h:" (str raw-h) " " (str n) " " (str k) " " (str heads)))
+                  (r (rt/rt-batch-run sess nil (list 0 1) (list (cat "QD_PACK_W " args) (cat "QD_PACK_S " args)))))
+             (if (eq (car r) 'err) r
+               (let ((hs (cdr r)))
+                 (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs) w-bytes))))))))))
 
   ;; Quantizes f32 weights [n, k] into GGUF blocks with llama.cpp's reference rounding, then packs them;
   ;; the raw block buffer lives only inside the one daemon round trip.
-  (def- quantize-ggml! ((sess rt/RtSession) (scheme sym) (w-handle i64) (n i64) (k i64)) -> (pair sym any)
+  (def- quantize-ggml! ((sess rt/RtSession) (scheme sym) (w-handle i64) (n i64) (k i64) (w-bytes i64)) -> (pair sym any)
     (!io !fs !net !try)
     (let* ((sch (symbol-to-string scheme))
            (dims (cat " " (str n) " " (str k)))
@@ -99,8 +103,7 @@
                                      (cat "QD_PACK_S " sch " r:0" dims " 0")))))
       (if (eq (car r) 'err) r
         (let ((hs (cdr r)))
-          (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs)
-                                      (* n (fx* (fx/ k 32) (if (eq scheme 'ggml_q8_0) 34 18)))))))))
+          (cons 'ok (make-quantweight scheme n k 32 (car hs) (cadr hs) w-bytes))))))
 
   ;; Quantizes an f32 weight matrix [n, k] into packed u8 weights and deterministic f32 scales.
   ;; Accepts schemes q8_0 (or q8_vnni alias), q4_g32, q4_g64, q4_g128, ggml_q8_0 and ggml_q4_0.
@@ -117,13 +120,13 @@
         (t
          (let* ((pack-scheme (car (cdr rs)))
                 (gsz (cdr (cdr rs)))
-                (w-bytes (* n (packed-row-bytes k gsz))))
+                (w-bytes (* n (packed-row-bytes pack-scheme k gsz))))
            (cond
              ((and (fx> gsz 0) (not (fx= (fxmod k gsz) 0)))
               (cons 'err (cat "quantize-weight!: k=" (str k) " not divisible by group-size=" (str gsz))))
              ((> w-bytes 1152921504606846975)
               (cons 'err "OVERFLOW: quantize-weight! packed footprint exceeds fixnum range"))
-             ((quant-ggml-scheme-p pack-scheme) (quantize-ggml! sess pack-scheme w-handle n k))
+             ((quant-ggml-scheme-p pack-scheme) (quantize-ggml! sess pack-scheme w-handle n k w-bytes))
              (t
               (let* ((args (cat (symbol-to-string pack-scheme) " h:" (str w-handle)
                                 " " (str n) " " (str k) " " (str gsz)))
