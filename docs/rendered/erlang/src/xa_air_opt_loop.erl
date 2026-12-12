@@ -5458,15 +5458,12 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
                 _ ->
                     case case al_truthy(Bce) of
                         true ->
-                            (maps:is_key((Hn ++ "_lf0"), Bi) orelse
-                                maps:is_key((Hn ++ "_lvd0"), Bi) orelse
-                                maps:is_key((Hn ++ "_lve0"), Bi));
+                            (maps:is_key((Hn ++ "_lf0"), Bi) orelse maps:is_key((Hn ++ "_lve0"), Bi));
                         false -> nil
                     end of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            ((Kind =:= unroll) andalso
-                                (maps:is_key((Hn ++ "_lu0"), Bi) orelse maps:is_key((Hn ++ "_lvd0"), Bi)))
+                            ((Kind =:= unroll) andalso maps:is_key((Hn ++ "_lu0"), Bi))
                     end
             end,
             Ls = maps:get(H, al_at(Fx, 6), nil),

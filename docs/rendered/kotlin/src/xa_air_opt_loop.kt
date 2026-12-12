@@ -5110,9 +5110,8 @@ fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any
         val key = kind.toString() + ":" + hn
         val bce = (kind == "bce" || kind == "mbce")
         val skip = (done.containsKey(key) ||
-            (bce != null &&
-                (bi.containsKey(hn + "_lf0") || bi.containsKey(hn + "_lvd0") || bi.containsKey(hn + "_lve0"))) ||
-            (kind == "unroll" && (bi.containsKey(hn + "_lu0") || bi.containsKey(hn + "_lvd0"))))
+            (bce != null && (bi.containsKey(hn + "_lf0") || bi.containsKey(hn + "_lve0"))) ||
+            (kind == "unroll" && bi.containsKey(hn + "_lu0")))
         val ls = fx[6][h]
         val lp = if (skip != null) null else xaAirOptLoopRecN(h, fx, if (bce != null) 128L else 24L)
         val iv = run {

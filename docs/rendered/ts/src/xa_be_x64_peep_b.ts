@@ -4714,7 +4714,8 @@ function xaBeX64LfPreIdxOkP(acc: unknown, cnt: unknown, idxR: unknown): unknown 
       (op === 6n) ||
       (op === 10n) ||
       (op === 22n) ||
-      (op === 28n))) {
+      (op === 28n) ||
+      (((op === 1n) || (op === 4n)) && (!(nth(1n, ins) === idxR)) && (!(nth(1n, ins) === cnt))))) {
       return xaBeX64LfPreIdxOkP(tail(acc), cnt, idxR);
     } else if (((op === 36n) && (nth(1n, ins) === idxR) && (nth(2n, ins) === 3n) && pairp(tail(acc)))) {
       const p = head(tail(acc));
@@ -4953,7 +4954,9 @@ function xaBeX64LfMatchLatch(origRev: unknown, acc: unknown): unknown {
 /** Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil. */
 // local
 function xaBeX64LfLaneHdr(xs: unknown, j: bigint, step: bigint, cnt: unknown, idxR: unknown): unknown {
-  if ((step === 32n)) {
+  if ((pairp(xs) && ((head(head(xs)) === 51n) || (head(head(xs)) === 191n)))) {
+    return xaBeX64LfLaneHdr(tail(xs), j, step, cnt, idxR);
+  } else if ((step === 32n)) {
     if ((xs === null)) {
       return null;
     } else {

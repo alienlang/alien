@@ -6558,7 +6558,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{6}) ||
       (op == int64_t{10}) ||
       (op == int64_t{22}) ||
-      (op == int64_t{28})) {
+      (op == int64_t{28}) ||
+      (((op == int64_t{1}) || (op == int64_t{4})) &&
+        (!(al_nth(int64_t{1}, ins) == idx_r)) &&
+        (!(al_nth(int64_t{1}, ins) == cnt)))) {
       return xa_be_x64_lf_pre_idx_ok_p(al_tail(acc), cnt, idx_r);
     } else if ((op == int64_t{36}) &&
       (al_nth(int64_t{1}, ins) == idx_r) &&
@@ -6828,7 +6831,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 // local
 [[nodiscard]] AlVal xa_be_x64_lf_lane_hdr(auto xs, int64_t j, int64_t step, auto cnt, auto idx_r) {
-  if (step == int64_t{32}) {
+  if (al_is_pair(xs) &&
+    ((al_head(al_head(xs)) == int64_t{51}) || (al_head(al_head(xs)) == int64_t{191}))) {
+    return xa_be_x64_lf_lane_hdr(al_tail(xs), j, step, cnt, idx_r);
+  } else if (step == int64_t{32}) {
     if (al_is_null(xs)) {
       return nullptr;
     } else {

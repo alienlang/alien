@@ -5466,11 +5466,11 @@ func xaAirOptLoopTry(kind any, hdrs any, fn any, fx any, done any) any {
 					alAnd(
 						bce,
 						func() any {
-							return (alHas(bi, alCat(hn, "_lf0")) || alHas(bi, alCat(hn, "_lvd0")) || alHas(bi, alCat(hn, "_lve0")))
+							return (alHas(bi, alCat(hn, "_lf0")) || alHas(bi, alCat(hn, "_lve0")))
 						},
 					),
 					func() any {
-						return (alEq(kind, alSym("unroll")) && (alHas(bi, alCat(hn, "_lu0")) || alHas(bi, alCat(hn, "_lvd0"))))
+						return (alEq(kind, alSym("unroll")) && alHas(bi, alCat(hn, "_lu0")))
 					},
 				)
 			},

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4028,4 +4028,40 @@ def xa_air_opt_r2_st_guards_p():
             (al_bool((not (v2 is None))) and al_bool((not (head(v2) is None))))
         )
     )
+
+# If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+def xa_air_uiv2_fixword_src(av, b: int, valtbl, blocks, idom):
+    st = xa_air_opt_licm_site(av, valtbl, blocks)
+    if ((st is None) or (nth(1, st) is None) or (not al_truthy(xa_air_v_dom_p(nth(0, st), b, idom)))):
+        return None
+    else:
+        ins = nth(1, st)
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.fix.word") and
+            pairp(as_) and
+            (tail(as_) is None) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var"))):
+            return xa_air_v_op_arg1(head(as_))
+        else:
+            return None
+
+# Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+def xa_air_uiv2_find_sar3(iv: list[Any], i: int, n: int, bn):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(iv, i)
+        as_ = xa_air_inst_args(ins)
+        ds = xa_air_inst_dsts(ins)
+        if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.sar") and
+            pairp(ds) and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(head(as_)), bn) and
+            al_eq(xa_air_v_op_tag(head(tail(as_))), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(head(tail(as_))), 3)):
+            return xa_air_v_dst_name(head(ds))
+        else:
+            return xa_air_uiv2_find_sar3(iv, al_wrap((i + 1)), n, bn)
 

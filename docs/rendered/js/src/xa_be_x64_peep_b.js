@@ -4724,7 +4724,8 @@ function xaBeX64LfPreIdxOkP(acc, cnt, idxR) {
       (op === 6n) ||
       (op === 10n) ||
       (op === 22n) ||
-      (op === 28n))) {
+      (op === 28n) ||
+      (((op === 1n) || (op === 4n)) && (!(nth(1n, ins) === idxR)) && (!(nth(1n, ins) === cnt))))) {
       return xaBeX64LfPreIdxOkP(tail(acc), cnt, idxR);
     } else if (((op === 36n) && (nth(1n, ins) === idxR) && (nth(2n, ins) === 3n) && pairp(tail(acc)))) {
       const p = head(tail(acc));
@@ -4964,7 +4965,9 @@ function xaBeX64LfMatchLatch(origRev, acc) {
 // local
 /** @param {bigint} j @param {bigint} step */
 function xaBeX64LfLaneHdr(xs, j, step, cnt, idxR) {
-  if ((step === 32n)) {
+  if ((pairp(xs) && ((head(head(xs)) === 51n) || (head(head(xs)) === 191n)))) {
+    return xaBeX64LfLaneHdr(tail(xs), j, step, cnt, idxR);
+  } else if ((step === 32n)) {
     if ((xs === null)) {
       return null;
     } else {

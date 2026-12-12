@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 313 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5300,28 +5300,6 @@ fn xa_air_uiv2_cand_pos(ps: Val, j: i64, frefs: Val, valtbl: Val, m: Val) -> Val
     }
 }
 
-/// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-// local
-fn xa_air_uiv2_fixword_src(av: Val, b: i64, valtbl: Val, blocks: Val, idom: Val) -> Val {
-    let st = xa_air_opt_licm_site(av, valtbl, blocks);
-    if (st.is_none() ||
-        (nth(1, st)).is_none() ||
-        (!(al_truthy(&(xa_air_v_dom_p(nth(0, st), b, idom)))))) {
-        None
-    } else {
-        let ins = nth(1, st);
-        let as_ = xa_air_inst_args(ins);
-        if ((xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.fix.word") &&
-            pairp(as_) &&
-            tail(as_).is_none() &&
-            al_eq(xa_air_v_op_tag(head(as_)), sym("var"))) {
-            xa_air_v_op_arg1(head(as_))
-        } else {
-            None
-        }
-    }
-}
-
 /// Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 // local
 fn xa_air_uiv2_rw_edges(blocks: Vec<Val>, b: i64, nb: i64, hname: Val, sel_pos: Val, sel_nm: Val, valtbl: Val, idom: Val, tid: i64, add_m: Val, tm_m: Val) -> Val {
@@ -5374,7 +5352,7 @@ fn xa_air_uiv2_rw_tops(ops: Val, b: i64, hname: Val, sel_pos: Val, sel_nm: Val, 
     }
 }
 
-/// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+/// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 // local
 fn xa_air_uiv2_rw_ea(ea: Val, j: i64, b: i64, sel_pos: Val, sel_nm: Val, valtbl: Val, blocks: Val, idom: Val, tid: i64, acc: Val, adds: Val) -> Val {
     if ea.is_none() {
@@ -5390,14 +5368,28 @@ fn xa_air_uiv2_rw_ea(ea: Val, j: i64, b: i64, sel_pos: Val, sel_nm: Val, valtbl:
             if (!hit_u.is_none()) {
                 xa_air_uiv2_rw_ea(tail(ea), al_wrap((j + 1)), b, sel_pos, sel_nm, valtbl, blocks, idom, tid, cons(vec![sym("var"), hit_u], acc), adds)
             } else {
+                let iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+                let ni = iv.len();
                 let fw = xa_air_uiv2_fixword_src(av, b, valtbl, blocks, idom);
-                if (!fw.is_none()) {
+                let vb = if fw.is_none() {
+                    if al_eq(xa_air_v_op_tag(a), sym("var")) {
+                        xa_air_uiv_find_vbits(iv, 0, ni, av)
+                    } else {
+                        None
+                    }
+                } else {
+                    fw
+                };
+                let hs = (if vb.is_none() { None } else { xa_air_uiv2_find_sar3(iv, 0, ni, vb) });
+                if (!hs.is_none()) {
+                    xa_air_uiv2_rw_ea(tail(ea), al_wrap((j + 1)), b, sel_pos, sel_nm, valtbl, blocks, idom, tid, cons(vec![sym("var"), hs], acc), adds)
+                } else if (!vb.is_none()) {
                     let fr = xa_air_opt_fresh_var("uiv2e_", tid, valtbl);
                     let un = head(fr);
                     let i1 = xa_air_mk_inst(
                         vec![vec![un, "i64"]],
                         "l.sar",
-                        vec![vec![sym("var"), fw], vec![sym("imm-i"), 3]],
+                        vec![vec![sym("var"), vb], vec![sym("imm-i"), 3]],
                         None,
                         None,
                         None

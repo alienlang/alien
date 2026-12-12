@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 314 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 313 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_sroa_key/2, xa_air_sroa_vname/1, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_pow2/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_grp_edge_p/4, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_grp_prop/4, xa_air_sroa_all_in_p/2, xa_air_sroa_any_in_p/2, xa_air_sroa_del_all/2, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_int_in_p/2, xa_air_sroa_subst_ops/3, xa_air_sroa_subst_blk_ref/2, xa_air_sroa_drop_args/6, xa_air_sroa_assq/2, xa_air_sroa_expand/4, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/6, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_all_good/2, xa_air_sroa_round/2, xa_air_sroa_round_core/1, xa_air_sroa_apply/7, xa_air_sroa_plan_split/3, xa_air_sroa_spec_params/2, xa_air_sroa_cv_insts/4, xa_air_sroa_cv_scan/4, xa_air_sroa_op_const/2, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_edges/3, xa_air_sroa_inc_src/4, xa_air_sroa_src_lens_p/2, xa_air_sroa_gc_params/5, xa_air_sroa_gc_blocks/7, xa_air_sroa_arg_class/6, xa_air_sroa_gc_args_ok/6, xa_air_sroa_gc_sweep/7, xa_air_sroa_gc_fix/7, xa_air_sroa_gc_pairs_es/5, xa_air_sroa_gc_pairs/4, xa_air_sroa_lab_init/3, xa_air_sroa_lab_sweep/3, xa_air_sroa_lab_fix/3, xa_air_sroa_lab_groups/4, xa_air_sroa_gf_es/7, xa_air_sroa_gf/6, xa_air_sroa_slots_match/3, xa_air_sroa_shapes_ok/3, xa_air_sroa_slot_const/5, xa_air_sroa_slot_split/7, xa_air_sroa_on_cycle_p/3, xa_air_sroa_loop_grp_p/4, xa_air_sroa_mk_group/8, xa_air_sroa_mk_groups/10, xa_air_sroa_groups/8, xa_air_sroa_fnames/6, xa_air_sroa_spec_slots/2, xa_air_sroa_pseudo_root/3, xa_air_sroa_gx_params/6, xa_air_sroa_gx_feed/3, xa_air_sroa_gx_loop/5, xa_air_sroa_gx/5, xa_air_sroa_entry_split/1, xa_air_sroa_vp_map/3, xa_air_sroa_vp_params/4, xa_air_sroa_vplan/2, xa_air_sroa_vg_pure_p/3, xa_air_sroa_vg_tail/3, xa_air_sroa_vg_tails/5, xa_air_sroa_version_try/2, xa_air_sroa_insts_defs/4, xa_air_sroa_dst_names/2, xa_air_sroa_cl_names/4, xa_air_sroa_cl_maps/8, xa_air_sroa_cl_vars/3, xa_air_sroa_cl_ref/3, xa_air_sroa_cl_ops/4, xa_air_sroa_cl_dsts/3, xa_air_sroa_cl_insts/6, xa_air_sroa_cl_blocks/6, xa_air_sroa_vg_fresh/2, xa_air_sroa_vg_fresh_blk/1, xa_air_sroa_vg_emit/2, xa_air_sroa_vg_def/5, xa_air_sroa_vg_close/3, xa_air_sroa_vg_br/3, xa_air_sroa_vg_consts/5, xa_air_sroa_vg_loads/4, xa_air_sroa_vg_slot_op/4, xa_air_sroa_vg_stores/5, xa_air_sroa_vg_vec/6, xa_air_sroa_vg_build/3, xa_air_sroa_vg_ext/4, xa_air_sroa_ve_exts/5, xa_air_sroa_vg_exts/5, xa_air_sroa_ve_subargs/4, xa_air_sroa_ve_edge/4, xa_air_sroa_ve_ops/5, xa_air_sroa_ve_any_p/2, xa_air_sroa_chain_extend/2, xa_air_sroa_ce_blocks/6, xa_air_sroa_version/2, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_all_val_p/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_self_insts/4, xa_air_sroa_env_insts/8, xa_air_sroa_env_blocks/7, xa_air_sroa_keep_insts/6, xa_air_sroa_env_rebuild/6, xa_air_sroa_cap_params/5, xa_air_sroa_mk_like/4, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_kinds/1, xa_air_sroa_clo_name/4, xa_air_sroa_clo_insts/5, xa_air_sroa_clo_roots/5, xa_air_sroa_clo_alias_grps/7, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_clo_pmap/3, xa_air_sroa_clo_alias/4, xa_air_sroa_clo_site/5, xa_air_sroa_clo_cls_insts/6, xa_air_sroa_clo_cls_term/4, xa_air_sroa_clo_cls/5, xa_air_sroa_clo_analyze/3, xa_air_sroa_clo_pick/2, xa_air_sroa_clo_hof_site/1, xa_air_sroa_inst_at/2, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_call/4, xa_air_sroa_clo_reps/5, xa_air_sroa_clo_treps/8, xa_air_sroa_clo_drop/5, xa_air_sroa_clo_rw_insts/6, xa_air_sroa_clo_rw/7, xa_air_sroa_clo_apply/7, xa_air_sroa_no_tail_p/3, xa_air_sroa_has_tail_p/1, xa_air_sroa_hof_spec/7, xa_air_sroa_names_pend_p/2, xa_air_sroa_insts_pend_p/4, xa_air_sroa_refs_pend_p/4, xa_air_sroa_dead_clo_insts/6, xa_air_sroa_dead_clo_blks/6, xa_air_sroa_clo_hof/8, xa_air_sroa_clo_step/7, xa_air_sroa_clo_iter/7, xa_air_sroa_clo_fn/3, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_sroa_fn_loop/3, xa_air_sroa_has_vg_p/1, xa_air_sroa_vg_name_in_p/1, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_n_insts/4, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_sroa_st_src_a/0, xa_air_sroa_st_src_b/0, xa_air_sroa_st_src_c/0, xa_air_sroa_st_pt/1, xa_air_sroa_st_src_d/0, xa_air_sroa_st_src_e/0, xa_air_sroa_st_count/5, xa_air_sroa_st_count_insts/5, xa_air_sroa_st_n/3, xa_air_sroa_st_blk_p/3, xa_air_sroa_st_map/2, xa_air_sroa_selftest/0, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/3, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3]).
 
@@ -6384,27 +6384,6 @@ xa_air_uiv2_cand_pos(Ps, J, Frefs, Valtbl, M) ->
             )
     end.
 
-%% If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-% local
-% -spec xa_air_uiv2_fixword_src(any(), integer(), any(), any(), any()) -> any().
-xa_air_uiv2_fixword_src(Av, B, Valtbl, Blocks, Idom) ->
-    St = xa_air_opt_licm_site(Av, Valtbl, Blocks),
-    case ((St =:= nil orelse St =:= []) orelse
-        al_null(al_nth(1, St)) orelse
-        (not al_truthy(xa_air_v_dom_p(al_nth(0, St), B, Idom)))) of
-        true -> nil;
-        false ->
-            Ins = al_nth(1, St),
-            As = xa_air_inst_args(Ins),
-            case ((xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.fix.word") andalso
-                (is_list(As) andalso As =/= []) andalso
-                al_null(al_cdr(As)) andalso
-                (xa_air_v_op_tag(al_car(As)) =:= var)) of
-                true -> xa_air_v_op_arg1(al_car(As));
-                false -> nil
-            end
-    end.
-
 %% Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 % local
 % -spec xa_air_uiv2_rw_edges(list(), integer(), integer(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
@@ -6536,7 +6515,7 @@ xa_air_uiv2_rw_tops(Ops, B, Hname, SelPos, SelNm, Valtbl, Blocks, Idom, Tid, Acc
             end
     end.
 
-%% Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+%% Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 % local
 % -spec xa_air_uiv2_rw_ea(any(), integer(), integer(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
 xa_air_uiv2_rw_ea(Ea, J, B, SelPos, SelNm, Valtbl, Blocks, Idom, Tid, Acc, Adds) ->
@@ -6579,12 +6558,39 @@ xa_air_uiv2_rw_ea(Ea, J, B, SelPos, SelNm, Valtbl, Blocks, Idom, Tid, Acc, Adds)
                                 Adds
                             );
                         false ->
+                            Iv = xa_air_blk_insts(al_at(Blocks, B)),
+                            Ni = al_len(Iv),
                             Fw = xa_air_uiv2_fixword_src(Av, B, Valtbl, Blocks, Idom),
-                            case (not (Fw =:= nil orelse Fw =:= [])) of
+                            Vb = case (Fw =:= nil orelse Fw =:= []) of
                                 true ->
-                                    Fr = xa_air_opt_fresh_var("uiv2e_", Tid, Valtbl),
+                                    case (xa_air_v_op_tag(A) =:= var) of
+                                        true -> xa_air_uiv_find_vbits(Iv, 0, Ni, Av);
+                                        false -> nil
+                                    end;
+                                false -> Fw
+                            end,
+                            Hs = case (Vb =:= nil orelse Vb =:= []) of
+                                true -> nil;
+                                false -> xa_air_uiv2_find_sar3(Iv, 0, Ni, Vb)
+                            end,
+                            case (not (Hs =:= nil orelse Hs =:= [])) of
+                                true -> xa_air_uiv2_rw_ea(
+                                    al_cdr(Ea),
+                                    al_wrap((J + 1)),
+                                    B,
+                                    SelPos,
+                                    SelNm,
+                                    Valtbl,
+                                    Blocks,
+                                    Idom,
+                                    Tid,
+                                    al_cons([var, Hs], Acc),
+                                    Adds
+                                );
+                                false -> case (not (Vb =:= nil orelse Vb =:= [])) of
+                                    true -> Fr = xa_air_opt_fresh_var("uiv2e_", Tid, Valtbl),
                                     Un = al_car(Fr),
-                                    I1 = xa_air_mk_inst([[Un, "i64"]], "l.sar", [[var, Fw], ['imm-i', 3]], nil, nil, nil),
+                                    I1 = xa_air_mk_inst([[Un, "i64"]], "l.sar", [[var, Vb], ['imm-i', 3]], nil, nil, nil),
                                     xa_air_uiv2_rw_ea(
                                         al_cdr(Ea),
                                         al_wrap((J + 1)),
@@ -6598,8 +6604,7 @@ xa_air_uiv2_rw_ea(Ea, J, B, SelPos, SelNm, Valtbl, Blocks, Idom, Tid, Acc, Adds)
                                         al_cons([var, Un], Acc),
                                         al_cons(I1, Adds)
                                     );
-                                false ->
-                                    Fr1 = xa_air_opt_fresh_var("uiv2b_", Tid, Valtbl),
+                                    false -> Fr1 = xa_air_opt_fresh_var("uiv2b_", Tid, Valtbl),
                                     Bn = al_car(Fr1),
                                     Fr2 = xa_air_opt_fresh_var("uiv2e_", al_cdr(Fr1), Valtbl),
                                     Un_1 = al_car(Fr2),
@@ -6618,6 +6623,7 @@ xa_air_uiv2_rw_ea(Ea, J, B, SelPos, SelNm, Valtbl, Blocks, Idom, Tid, Acc, Adds)
                                         al_cons([var, Un_1], Acc),
                                         [I2 | al_cons(I1_1, Adds)]
                                     )
+                                end
                             end
                     end
             end

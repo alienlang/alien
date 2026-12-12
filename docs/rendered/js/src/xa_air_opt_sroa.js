@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 313 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5419,27 +5419,6 @@ function xaAirUiv2CandPos(ps, j, frefs, valtbl, m) {
   }
 }
 
-/** If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil. */
-// local
-/** @param {bigint} b */
-function xaAirUiv2FixwordSrc(av, b, valtbl, blocks, idom) {
-  const st = xaAirOptLicmSite(av, valtbl, blocks);
-  if (((st === null) || (nth(1n, st) === null) || (!(al_truthy(xaAirVDomP(nth(0n, st), b, idom)))))) {
-    return null;
-  } else {
-    const ins = nth(1n, st);
-    const as = xaAirInstArgs(ins);
-    if ((al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.fix.word") &&
-      pairp(as) &&
-      (tail(as) === null) &&
-      al_eq(xaAirVOpTag(head(as)), sym("var")))) {
-      return xaAirVOpArg1(head(as));
-    } else {
-      return null;
-    }
-  }
-}
-
 /** Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts. */
 // local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} tid */
@@ -5495,7 +5474,7 @@ function xaAirUiv2RwTops(ops, b, hname, selPos, selNm, valtbl, blocks, idom, tid
   }
 }
 
-/** Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`. */
+/** Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`. */
 // local
 /** @param {bigint} j @param {bigint} b @param {bigint} tid */
 function xaAirUiv2RwEa(ea, j, b, selPos, selNm, valtbl, blocks, idom, tid, acc, adds) {
@@ -5512,11 +5491,21 @@ function xaAirUiv2RwEa(ea, j, b, selPos, selNm, valtbl, blocks, idom, tid, acc, 
       if ((!(hitU === null))) {
         return xaAirUiv2RwEa(tail(ea), al_wrap((j + 1n)), b, selPos, selNm, valtbl, blocks, idom, tid, cons([sym("var"), hitU], acc), adds);
       } else {
+        const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
+        const ni = al_len(iv);
         const fw = xaAirUiv2FixwordSrc(av, b, valtbl, blocks, idom);
-        if ((!(fw === null))) {
+        const vb = (
+          (fw === null)
+            ? (al_eq(xaAirVOpTag(a), sym("var")) ? xaAirUivFindVbits(iv, 0n, ni, av) : null)
+            : fw
+        );
+        const hs = ((vb === null) ? null : xaAirUiv2FindSar3(iv, 0n, ni, vb));
+        if ((!(hs === null))) {
+          return xaAirUiv2RwEa(tail(ea), al_wrap((j + 1n)), b, selPos, selNm, valtbl, blocks, idom, tid, cons([sym("var"), hs], acc), adds);
+        } else if ((!(vb === null))) {
           const fr = xaAirOptFreshVar("uiv2e_", tid, valtbl);
           const un = head(fr);
-          const i1 = xaAirMkInst([[un, "i64"]], "l.sar", [[sym("var"), fw], [sym("imm-i"), 3n]], null, null, null);
+          const i1 = xaAirMkInst([[un, "i64"]], "l.sar", [[sym("var"), vb], [sym("imm-i"), 3n]], null, null, null);
           return xaAirUiv2RwEa(tail(ea), al_wrap((j + 1n)), b, selPos, selNm, valtbl, blocks, idom, tail(fr), cons([sym("var"), un], acc), cons(i1, adds));
         } else {
           const fr1 = xaAirOptFreshVar("uiv2b_", tid, valtbl);

@@ -3999,7 +3999,10 @@ def xa_be_x64_lf_pre_idx_ok_p(acc, cnt, idx_r):
             al_num_eq(op, 6) or
             al_num_eq(op, 10) or
             al_num_eq(op, 22) or
-            al_num_eq(op, 28)):
+            al_num_eq(op, 28) or
+            ((al_num_eq(op, 1) or al_num_eq(op, 4)) and
+                (not al_num_eq(nth(1, ins), idx_r)) and
+                (not al_num_eq(nth(1, ins), cnt)))):
             return xa_be_x64_lf_pre_idx_ok_p(tail(acc), cnt, idx_r)
         elif (al_num_eq(op, 36) and
             al_num_eq(nth(1, ins), idx_r) and
@@ -4235,7 +4238,9 @@ def xa_be_x64_lf_match_latch(orig_rev, acc):
 # Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 # local
 def xa_be_x64_lf_lane_hdr(xs, j: int, step: int, cnt, idx_r):
-    if al_num_eq(step, 32):
+    if (pairp(xs) and (al_num_eq(head(head(xs)), 51) or al_num_eq(head(head(xs)), 191))):
+        return xa_be_x64_lf_lane_hdr(tail(xs), j, step, cnt, idx_r)
+    elif al_num_eq(step, 32):
         if (xs is None):
             return None
         else:

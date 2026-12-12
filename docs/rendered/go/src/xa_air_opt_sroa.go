@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 313 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6317,26 +6317,6 @@ func xaAirUiv2CandPos(ps any, j int64, frefs any, valtbl any, m any) any {
 	}
 }
 
-// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-// local
-func xaAirUiv2FixwordSrc(av any, b int64, valtbl any, blocks any, idom any) any {
-	st := xaAirOptLicmSite(av, valtbl, blocks)
-	if ((st == nil) || (nth(1, st) == nil) || (!(alTruthy(xaAirVDomP(nth(0, st), b, idom))))) {
-		return nil
-	} else {
-		ins := nth(1, st)
-		as := xaAirInstArgs(ins)
-		if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.fix.word") &&
-			pairp(as) &&
-			(alTail(as) == nil) &&
-			alEq(xaAirVOpTag(alHead(as)), alSym("var"))) {
-			return xaAirVOpArg1(alHead(as))
-		} else {
-			return nil
-		}
-	}
-}
-
 // Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 // local
 func xaAirUiv2RwEdges(blocks []any, b int64, nb int64, hname any, selPos any, selNm any, valtbl any, idom any, tid int64, addM any, tmM any) any {
@@ -6461,7 +6441,7 @@ func xaAirUiv2RwTops(ops any, b int64, hname any, selPos any, selNm any, valtbl 
 	}
 }
 
-// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 // local
 func xaAirUiv2RwEa(ea any, j int64, b int64, selPos any, selNm any, valtbl any, blocks any, idom any, tid int64, acc any, adds any) any {
 	if (ea == nil) {
@@ -6501,14 +6481,32 @@ func xaAirUiv2RwEa(ea any, j int64, b int64, selPos any, selNm any, valtbl any, 
 					adds,
 				)
 			} else {
+				iv := xaAirBlkInsts(alVecRef(blocks, b))
+				ni := alLen(iv)
 				fw := xaAirUiv2FixwordSrc(av, b, valtbl, blocks, idom)
-				if (!(fw == nil)) {
+				vb := func() any { if (fw == nil) { return func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirUivFindVbits(iv, 0, ni, av) }; return nil }() }; return fw }()
+				hs := func() any { if (vb == nil) { return nil }; return xaAirUiv2FindSar3(iv, 0, ni, vb) }()
+				if (!(hs == nil)) {
+					return xaAirUiv2RwEa(
+						alTail(ea),
+						alWrap((j + 1)),
+						b,
+						selPos,
+						selNm,
+						valtbl,
+						blocks,
+						idom,
+						tid,
+						alCons([]any{alSym("var"), hs}, acc),
+						adds,
+					)
+				} else if (!(vb == nil)) {
 					fr := xaAirOptFreshVar("uiv2e_", tid, valtbl)
 					un := alHead(fr)
 					i1 := xaAirMkInst(
 						[]any{[]any{un, "i64"}},
 						"l.sar",
-						[]any{[]any{alSym("var"), fw}, []any{alSym("imm-i"), 3}},
+						[]any{[]any{alSym("var"), vb}, []any{alSym("imm-i"), 3}},
 						nil,
 						nil,
 						nil,
