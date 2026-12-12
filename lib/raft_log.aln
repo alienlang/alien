@@ -605,51 +605,12 @@
         (t (apply-entries-loop lg es)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Inline slicing-by-8 IEEE CRC-32 range helper & wire codec utilities
+  ;; Hardware-accelerated IEEE CRC-32 range helper & wire codec utilities
   ;; ---------------------------------------------------------------------------
 
-  ;; Generate the eight IEEE 802.3 CRC-32 slicing tables at macro expansion time.
-  (defmacro raft-crc-table ()
-    (let* ((bits (lambda (self c n)
-                   (if (= n 0) c
-                     (self self (fxxor (fxshr c 1) (if (= (fxand c 1) 0) 0 3988292384)) (- n 1)))))
-           (rows (lambda (self i acc)
-                   (if (= i 2048) (bytes-concat (reverse acc))
-                     (self self (+ i 1)
-                           (cons (bytes-u32 (bits bits (fxand i 255) (* 8 (+ 1 (fxshr i 8))))) acc))))))
-      (rows rows 0 nil)))
-
-  ;; Fold one byte lane with its pre-scaled offset inside the constant table row.
-  (defmacro rcrc-entry (tbl row offset)
-    `(bytes-u32-at ,tbl (fxor ,row ,offset)))
-
-  ;; Four independent CRC-32 loads. Shift directly to the address scale, then mask.
-  (defmacro rcrc-four (tbl word row)
-    `(let ((x# ,word))
-       (fxxor (fxxor (rcrc-entry ,tbl ,(+ row 3072) (fxand (fxshl x# 2) 1020))
-                     (rcrc-entry ,tbl ,(+ row 2048) (fxand (fxshr x# 6) 1020)))
-              (fxxor (rcrc-entry ,tbl ,(+ row 1024) (fxand (fxshr x# 14) 1020))
-                     (rcrc-entry ,tbl ,row (fxand (fxshr x# 22) 1020))))))
-
-  ;; At most three bytes remain after folding a final full word, if one is present.
-  (def- rcrc-tail ((s str) (i i64) (end i64) (c i64)) -> i64
-    (if (fx>= i end) (fxxor c 4294967295)
-      (rcrc-tail s (fx+ i 1) end
-        (fxxor (rcrc-entry (raft-crc-table) 0 (fxand (fxshl (fxxor c (byte s i)) 2) 1020)) (fxshr c 8)))))
-
-  ;; A literal table exposes the fixed bounds of each slicing row to the compiler.
-  (def- rcrc-loop ((s str) (i i64) (end i64) (c i64)) -> i64
-    (let ((tbl (raft-crc-table)))
-      (cond ((fx<= (fx+ i 8) end)
-             (let ((a (fxxor c (bytes-u32-at s i))) (b (bytes-u32-at s (fx+ i 4))))
-               (rcrc-loop s (fx+ i 8) end (fxxor (rcrc-four tbl a 4096) (rcrc-four tbl b 0)))))
-            ((fx<= (fx+ i 4) end)
-             (rcrc-tail s (fx+ i 4) end (rcrc-four tbl (fxxor c (bytes-u32-at s i)) 0)))
-            (t (rcrc-tail s i end c)))))
-
-  ;; Zero-alloc IEEE 802.3 CRC-32 over byte range s[0..end).
+  ;; Zero-alloc hardware-accelerated IEEE 802.3 CRC-32 over byte range s[0..end).
   (def- crc32-prefix ((s str) (end i64)) -> i64
-    (rcrc-loop s 0 end 4294967295))
+    (crc32-ieee-str 0 s 0 end))
 
   ;; Append a 4-byte IEEE CRC-32 trailer to a completed frame body.
   (def- finish-crc-frame ((sb !strbuf)) -> str

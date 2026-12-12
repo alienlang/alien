@@ -100,7 +100,7 @@
                       "Alien driver build"))
          (argv (list drv "--call" "xa-cli-main" "--")))
     (list (make-arm "alien" argv "" "-O2" 1)
-          (compiled-arm "c" "gcc" (cat src "/raft_c.c") dir)
+          (compiled-arm "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/raft_c.c") dir)
           (compiled-arm "rust" "rustc" (cat src "/raft_rs.rs") dir)
           (compiled-arm "go" "go" (cat src "/raft_go.go") dir)
           (interp-arm "node" "/usr/bin/node" nil (cat src "/raft_js.js") 1)
