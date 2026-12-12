@@ -417,15 +417,37 @@
   (def- sat32 ((x i64)) -> i64
     (cond ((fx> x 2147483647) 2147483647) ((fx< x -2147483648) -2147483648) (t x)))
 
+  ;; Exact power of two `2^q` as f64 for any shift `q` (never performs negative or >= 60-bit fixnum shifts).
+  (def- pow2-f64 ((q i64) (acc f64)) -> f64
+    (cond
+      ((fx> q 1023) (f64 "inf"))
+      ((fx< q -1074) 0.0)
+      ((fx>= q 30) (pow2-f64 (fx- q 30) (f64* acc 1073741824.0)))
+      ((fx> q 0) (f64* acc (f64 (fxshl 1 q))))
+      ((fx<= q -30) (pow2-f64 (fx+ q 30) (f64* acc 9.313225746154785e-10)))
+      ((fx< q 0) (f64/ acc (f64 (fxshl 1 (fx- 0 q)))))
+      (t acc)))
+
+  ;; Safe positive f64 magnitude for any 61-bit fixnum (including MIN_FIXNUM `-2^60`).
+  (def- i64-abs-f64 ((x i64)) -> f64
+    (let ((fx (f64 x))) (if (f64< fx 0.0) (f64- 0.0 fx) fx)))
+
+  ;; Saturate non-negative f64 quotient to `[0, 2147483647]` without trapping `f64->int`.
+  (def- clamp-u31 ((qf f64)) -> i64
+    (cond
+      ((or (not (f64= qf qf)) (not (f64> qf 0.0))) 0)
+      ((not (f64< qf 2147483647.0)) 2147483647)
+      (t (f64->int qf))))
+
   ;; Exact `silk_DIV32_varQ(a32, b32, Qres)` (`a * 2^Qres / b`, saturated to signed 32-bit).
   (def silk-div32-varq ((a i64) (b i64) (qres i64)) -> i64
     (if (fx= b 0)
       0
       (let* ((neg (not (equal (fx< a 0) (fx< b 0))))
-             (aa (iabs a))
-             (bb (iabs b))
-             (qf (f64/ (f64* (f64 aa) (f64 (fxshl 1 qres))) (f64 bb)))
-             (qc (if (f64> qf 2147483647.0) 2147483647 (f64->int qf))))
+             (aa (i64-abs-f64 a))
+             (bb (i64-abs-f64 b))
+             (qf (f64/ (f64* aa (pow2-f64 qres 1.0)) bb))
+             (qc (clamp-u31 qf)))
         (sat32 (if neg (fx- 0 qc) qc)))))
 
   ;; Exact `silk_INVERSE32_varQ(b32, Qres) = round(2^Qres / b32)` (saturated to signed 32-bit).
@@ -433,10 +455,9 @@
     (if (fx= b 0)
       0
       (let* ((neg (fx< b 0))
-             (bb (iabs b))
-             (num (f64* (f64 (fxshl 1 30)) (f64 (fxshl 1 (fx- qres 30)))))
-             (qf (f64/ num (f64 bb)))
-             (qc (if (f64> qf 2147483647.0) 2147483647 (f64->int qf))))
+             (bb (i64-abs-f64 b))
+             (qf (f64/ (pow2-f64 qres 1.0) bb))
+             (qc (clamp-u31 qf)))
         (sat32 (if neg (fx- 0 qc) qc)))))
 
   ;; Apply bandwidth expansion `silk_bwexpander` to `a[0..d)` (`chirp-q16` decays by `chirp-q16` per tap).
