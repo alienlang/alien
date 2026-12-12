@@ -3448,14 +3448,18 @@ end bor case al_truthy(xav_cfi_has_p(A, 16, R)) of
     false -> 0
 end).
 
-%% F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+%% F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+%% static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 % local
 % -spec xav_cfi_imm_bits(any()) -> integer().
 xav_cfi_imm_bits(Imm) ->
-    case (is_number(Imm) andalso (not is_float(Imm)) andalso (al_mod(Imm, 8) =:= 4)) of
-        true -> 1;
-        false -> 0
-    end.
+    (case (is_number(Imm) andalso (not is_float(Imm)) andalso (al_mod(Imm, 8) =:= 4)) of
+    true -> 1;
+    false -> 0
+end bor case al_truthy(xav_cfi_abs_imm_p(Imm)) of
+    true -> 2;
+    false -> 0
+end).
 
 %% True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
 %% below mmap_min_addr, so nil, small fixnums and other small constants that merge with pointers stay clean).
@@ -3672,7 +3676,13 @@ xav_amir_cfi_regs(Ins, PrevIns, St, Fxp, Nvk, Rmask, Wmask, L2b, CodeLbls) ->
             false -> 1
         end,
         {values, xav_cfa_put(A0, D, (not ((Bits_1 band 1) =:= 0)), (not ((Bits_1 band 2) =:= 0)), nil), xav_cfb_put(B0, D, nil, nil, (Off =:= 328), nil)};
-        4 -> {values, xav_cfa_put(A0, D, (xav_cfi_imm_bits(xav_i2(Ins)) =:= 1), xav_cfi_abs_imm_p(xav_i2(Ins)), nil), B0};
+        4 -> {values, xav_cfa_put(
+    A0,
+    D,
+    (not ((xav_cfi_imm_bits(xav_i2(Ins)) band 1) =:= 0)),
+    xav_cfi_abs_imm_p(xav_i2(Ins)),
+    nil
+), B0};
         148 -> {values, xav_cfa_put(A0, D, (not al_truthy(Dfx)), xav_cfi_has_p(A, 16, xav_i2(Ins)), nil), B0};
         16 -> {values, xav_cfa_put(A0, D, (not al_truthy(xav_amir_rrip_val_lbl_p(xav_i2(Ins), CodeLbls))), nil, nil), B0};
         15 -> {values, xav_cfa_put(
@@ -3716,8 +3726,8 @@ xav_amir_cfi_tag_a(Ins, PrevIns, St, A, A0, Dfx, CodeLbls) ->
         true -> A0;
         false -> case al_truthy(xav_amir_static_tag_p(PrevIns, Base, K, CodeLbls)) of
             true -> xav_cfa_put(A0, D, nil, true, nil);
-            false -> case ((not ((al_at(St, 3) band xav_bit(Base)) =:= 0)) andalso (not ((K band 7) =:= 0))) of
-                true -> xav_cfa_put(A0, D, ((K band 7) =:= 4), nil, nil);
+            false -> case ((not ((al_at(St, 3) band xav_bit(Base)) =:= 0)) andalso (K >= 1) andalso (K =< 6)) of
+                true -> xav_cfa_put(A0, D, (K =:= 4), nil, nil);
                 false -> case ((Op =:= 14) andalso (K =:= 0)) of
                     true -> xav_cfa_put(
                         A0,
