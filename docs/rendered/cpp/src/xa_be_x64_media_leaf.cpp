@@ -6043,37 +6043,6 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rm32(int64_t{0}, int64_t{6}, int64_t{0}),
     movq_xr(int64_t{0}, int64_t{0})
   );
-  const auto a2 = xa_asm(
-    xa_r4x_raw(
-      a1,
-      sexp(
-        int64_t{102},
-        int64_t{15},
-        int64_t{96},
-        int64_t{194},
-        int64_t{102},
-        int64_t{15},
-        int64_t{237},
-        int64_t{193},
-        int64_t{102},
-        int64_t{15},
-        int64_t{103},
-        int64_t{192}
-      )
-    ),
-    movq_rx(int64_t{0}, int64_t{0}),
-    mov_mr32(int64_t{6}, int64_t{0}, int64_t{0}),
-    add_rr(int64_t{6}, int64_t{15}),
-    sub_ri(int64_t{9}, int64_t{1}),
-    jcc("ne", "Lr5vi_dclp"),
-    add_ri(int64_t{4}, int64_t{64}),
-    ret(),
-    label("Lr5vi_full"),
-    movdqu_xm(int64_t{0}, int64_t{10}, int64_t{0}),
-    movdqu_xm(int64_t{2}, int64_t{10}, int64_t{16}),
-    movdqa_xx(int64_t{4}, int64_t{0}),
-    movdqa_xx(int64_t{5}, int64_t{0})
-  );
   const auto a2s = xa_asm(
     xa_r4x_raw(
       a1,
@@ -6107,7 +6076,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_ri(int64_t{0}, int64_t{134154239}),
     movq_xr(int64_t{6}, int64_t{0}),
     pshufd_xxi(int64_t{6}, int64_t{6}, int64_t{0}),
-    mov_ri(int64_t{0}, int64_t{-134154239}),
+    mov_ri(int64_t{0}, int64_t{-134088703}),
     movq_xr(int64_t{7}, int64_t{0}),
     pshufd_xxi(int64_t{7}, int64_t{7}, int64_t{0})
   );
@@ -6511,7 +6480,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rm32(int64_t{0}, int64_t{3}, int64_t{0}),
     movq_xr(int64_t{6}, int64_t{0})
   );
-  const auto a2_2 = xa_asm(
+  const auto a2 = xa_asm(
     xa_r4x_raw(
       a2z4,
       sexp(
@@ -6543,7 +6512,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     add_rr(int64_t{11}, int64_t{10})
   );
   const auto a3 = xa_asm(
-    xa_r4x_raw(a2_2, sexp(int64_t{73}, int64_t{15}, int64_t{191}, int64_t{3})),
+    xa_r4x_raw(a2, sexp(int64_t{73}, int64_t{15}, int64_t{191}, int64_t{3})),
     add_ri(int64_t{11}, int64_t{8})
   );
   const auto a4 = xa_asm(
@@ -6641,26 +6610,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rr(int64_t{1}, int64_t{12}),
     add_rr(int64_t{1}, int64_t{0}),
     sar_ri(int64_t{1}, int64_t{3}),
-    and_ri(int64_t{1}, int64_t{65535}),
-    mov_rr(int64_t{2}, int64_t{13}),
-    add_rr(int64_t{2}, int64_t{14}),
-    sar_ri(int64_t{2}, int64_t{3}),
-    and_ri(int64_t{2}, int64_t{65535}),
-    shl_ri(int64_t{2}, int64_t{16}),
-    or_rr(int64_t{1}, int64_t{2}),
-    mov_rr(int64_t{2}, int64_t{13}),
-    sub_rr(int64_t{2}, int64_t{14}),
-    sar_ri(int64_t{2}, int64_t{3}),
-    and_ri(int64_t{2}, int64_t{65535}),
-    shl_ri(int64_t{2}, int64_t{32}),
-    or_rr(int64_t{1}, int64_t{2}),
-    mov_rr(int64_t{2}, int64_t{12}),
-    sub_rr(int64_t{2}, int64_t{0}),
-    sar_ri(int64_t{2}, int64_t{3}),
-    and_ri(int64_t{2}, int64_t{65535}),
-    shl_ri(int64_t{2}, int64_t{48}),
-    or_rr(int64_t{1}, int64_t{2}),
-    movq_xr(int64_t{1}, int64_t{1}),
+    mov_mr32(int64_t{4}, int64_t{0}, int64_t{1}),
+    mov_rr(int64_t{1}, int64_t{13}),
+    add_rr(int64_t{1}, int64_t{14}),
+    sar_ri(int64_t{1}, int64_t{3}),
+    mov_mr32(int64_t{4}, int64_t{4}, int64_t{1}),
+    mov_rr(int64_t{1}, int64_t{13}),
+    sub_rr(int64_t{1}, int64_t{14}),
+    sar_ri(int64_t{1}, int64_t{3}),
+    mov_mr32(int64_t{4}, int64_t{8}, int64_t{1}),
+    mov_rr(int64_t{1}, int64_t{12}),
+    sub_rr(int64_t{1}, int64_t{0}),
+    sar_ri(int64_t{1}, int64_t{3}),
+    mov_mr32(int64_t{4}, int64_t{12}, int64_t{1}),
+    movdqu_xm(int64_t{1}, int64_t{4}, int64_t{0}),
     mov_rm32(int64_t{0}, int64_t{3}, int64_t{0}),
     movq_xr(int64_t{0}, int64_t{0})
   );
@@ -6668,6 +6631,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_r4x_raw(
       a6,
       sexp(
+        int64_t{102},
+        int64_t{15},
+        int64_t{107},
+        int64_t{201},
         int64_t{102},
         int64_t{15},
         int64_t{96},
@@ -7417,22 +7384,24 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     and_rr(int64_t{0}, int64_t{11}),
     mov_rr(int64_t{11}, int64_t{8}),
     sub_ri(int64_t{11}, int64_t{1}),
-    shl_ri(int64_t{11}, int64_t{5}),
+    shl_ri(int64_t{11}, int64_t{2}),
     add_rr(int64_t{11}, int64_t{9}),
     add_rr(int64_t{11}, int64_t{15}),
-    mov_rm(int64_t{6}, int64_t{11}, int64_t{0}),
+    mov_rm32(int64_t{6}, int64_t{11}, int64_t{0}),
+    movsx_rr(int64_t{32}, int64_t{6}, int64_t{6}),
     cmp_rr(int64_t{0}, int64_t{6}),
-    jcc("g", "Lr5jpd_slnx"),
-    mov_rm(int64_t{2}, int64_t{11}, int64_t{8}),
-    sub_rr(int64_t{0}, int64_t{2}),
-    mov_rm(int64_t{2}, int64_t{11}, int64_t{16}),
+    jcc("ge", "Lr5jpd_slnx"),
+    mov_rm32(int64_t{2}, int64_t{11}, int64_t{64}),
+    movsx_rr(int64_t{32}, int64_t{2}, int64_t{2}),
     add_rr(int64_t{0}, int64_t{2}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("l", "Lr5jpd_rb"),
     cmp_ri(int64_t{0}, int64_t{255}),
     jcc("a", "Lr5jpd_rb"),
     sub_rr(int64_t{13}, int64_t{8}),
     add_rr(int64_t{0}, int64_t{15}),
     add_rr(int64_t{0}, int64_t{9}),
-    movzx_rm8(int64_t{0}, int64_t{0}, int64_t{256}),
+    movzx_rm8(int64_t{0}, int64_t{0}, int64_t{128}),
     jmp("Lr5jpd_sym"),
     label("Lr5jpd_slnx"),
     add_ri(int64_t{8}, int64_t{1}),

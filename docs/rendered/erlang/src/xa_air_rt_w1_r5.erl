@@ -413,11 +413,7 @@ xa_air_rt_w1r5_pal8_rows_routine() ->
                                     [
                                         'if',
                                         ['<', hd, rb],
-                                        [
-                                            'if',
-                                            ['<', [call, "rt_w1r5_media_ext_sw", 7, 3, dp, ['+', rp, 1], pp, rb, hd], 0],
-                                            ['set!', ok, 0]
-                                        ]
+                                        ['if', ['<', [call, "rt_w1r5_media_ext_sw", 7, 3, dp, ['+', rp, 1], pp, rb], 0], ['set!', ok, 0]]
                                     ]
                                 ]
                             ]

@@ -952,7 +952,6 @@ func xaAirRtW1r5Pal8RowsRoutine() any {
 													[]any{alSym("+"), alSym("rp"), 1},
 													alSym("pp"),
 													alSym("rb"),
-													alSym("hd"),
 												},
 												0,
 											},

@@ -4014,21 +4014,6 @@ private func xaR5vIdctOneOnto(_ acc: Any?) -> Any? {
         movRm32(0, 6, 0),
         movqXr(0, 0)
     )
-    let a2 = xaAsm(
-        xaR4xRaw(a1, [102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
-        movqRx(0, 0),
-        movMr32(6, 0, 0),
-        addRr(6, 15),
-        subRi(9, 1),
-        jcc("ne", "Lr5vi_dclp"),
-        addRi(4, 64),
-        ret(),
-        label("Lr5vi_full"),
-        movdquXm(0, 10, 0),
-        movdquXm(2, 10, 16),
-        movdqaXx(4, 0),
-        movdqaXx(5, 0)
-    )
     let a2s = xaAsm(
         xaR4xRaw(a1, [102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
         movqRx(0, 0),
@@ -4046,7 +4031,7 @@ private func xaR5vIdctOneOnto(_ acc: Any?) -> Any? {
         movRi(0, 134154239),
         movqXr(6, 0),
         pshufdXxi(6, 6, 0),
-        movRi(0, -134154239),
+        movRi(0, -134088703),
         movqXr(7, 0),
         pshufdXxi(7, 7, 0)
     )
@@ -4378,7 +4363,7 @@ private func xaR5vIdctOneOnto(_ acc: Any?) -> Any? {
         movRm32(0, 3, 0),
         movqXr(6, 0)
     )
-    let a2_2 = xaAsm(
+    let a2 = xaAsm(
         xaR4xRaw(a2z4, [102, 15, 96, 242, 102, 15, 237, 245, 102, 15, 103, 246]),
         movqRx(0, 6),
         movMr32(3, 0, 0),
@@ -4393,7 +4378,7 @@ private func xaR5vIdctOneOnto(_ acc: Any?) -> Any? {
         shlRi(11, 1),
         addRr(11, 10)
     )
-    let a3 = xaAsm(xaR4xRaw(a2_2, [73, 15, 191, 3]), addRi(11, 8))
+    let a3 = xaAsm(xaR4xRaw(a2, [73, 15, 191, 3]), addRi(11, 8))
     let a4 = xaAsm(xaR4xRaw(a3, [73, 15, 191, 11]), addRi(11, 8))
     let a5 = xaAsm(xaR4xRaw(a4, [73, 15, 191, 19]), addRi(11, 8))
     let a6 = xaAsm(
@@ -4483,31 +4468,25 @@ private func xaR5vIdctOneOnto(_ acc: Any?) -> Any? {
         movRr(1, 12),
         addRr(1, 0),
         sarRi(1, 3),
-        andRi(1, 65535),
-        movRr(2, 13),
-        addRr(2, 14),
-        sarRi(2, 3),
-        andRi(2, 65535),
-        shlRi(2, 16),
-        orRr(1, 2),
-        movRr(2, 13),
-        subRr(2, 14),
-        sarRi(2, 3),
-        andRi(2, 65535),
-        shlRi(2, 32),
-        orRr(1, 2),
-        movRr(2, 12),
-        subRr(2, 0),
-        sarRi(2, 3),
-        andRi(2, 65535),
-        shlRi(2, 48),
-        orRr(1, 2),
-        movqXr(1, 1),
+        movMr32(4, 0, 1),
+        movRr(1, 13),
+        addRr(1, 14),
+        sarRi(1, 3),
+        movMr32(4, 4, 1),
+        movRr(1, 13),
+        subRr(1, 14),
+        sarRi(1, 3),
+        movMr32(4, 8, 1),
+        movRr(1, 12),
+        subRr(1, 0),
+        sarRi(1, 3),
+        movMr32(4, 12, 1),
+        movdquXm(1, 4, 0),
         movRm32(0, 3, 0),
         movqXr(0, 0)
     )
     let a7 = xaAsm(
-        xaR4xRaw(a6, [102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
+        xaR4xRaw(a6, [102, 15, 107, 201, 102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
         movqRx(0, 0),
         movMr32(3, 0, 0),
         addRr(3, 15),
@@ -5225,22 +5204,24 @@ func xaR5xJpegProgDcOnto(_ acc: Any?) -> Any? {
         andRr(0, 11),
         movRr(11, 8),
         subRi(11, 1),
-        shlRi(11, 5),
+        shlRi(11, 2),
         addRr(11, 9),
         addRr(11, 15),
-        movRm(6, 11, 0),
+        movRm32(6, 11, 0),
+        movsxRr(32, 6, 6),
         cmpRr(0, 6),
-        jcc("g", "Lr5jpd_slnx"),
-        movRm(2, 11, 8),
-        subRr(0, 2),
-        movRm(2, 11, 16),
+        jcc("ge", "Lr5jpd_slnx"),
+        movRm32(2, 11, 64),
+        movsxRr(32, 2, 2),
         addRr(0, 2),
+        cmpRi(0, 0),
+        jcc("l", "Lr5jpd_rb"),
         cmpRi(0, 255),
         jcc("a", "Lr5jpd_rb"),
         subRr(13, 8),
         addRr(0, 15),
         addRr(0, 9),
-        movzxRm8(0, 0, 256),
+        movzxRm8(0, 0, 128),
         jmp("Lr5jpd_sym"),
         label("Lr5jpd_slnx"),
         addRi(8, 1),
