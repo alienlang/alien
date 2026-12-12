@@ -212,14 +212,15 @@
         (call-void "rt_spin_unlock" plk)
         (ret peer)))
 
-    ;; Drop peer's connection fd (caller holds the peer write lock): unpublish it, wake any reactor
-    ;; waiter parked on it with -EBADF, and shutdown(RDWR) so rt_acr_peer_watch_loop wakes and closes it
-    ;; as sole close owner (preventing fd-reuse races).
+    ;; Drop peer's connection fd (caller holds the peer write lock): detach from the reactor and
+    ;; shutdown(RDWR) while peer+8 still pins my_fd against rt_acr_peer_watch_loop's unlocked
+    ;; fast-exit close path, then unpublish peer+8 = -1 so the watcher wakes and closes my_fd as
+    ;; sole close owner (preventing fd-reuse races).
     (routine "rt_acr_node_drop_fd_locked" ((peer i64) (fd i64)) -> ()
       (attrs noguard)
-      (store-rel i64 (i64->ptr peer) 8 -1)
       (call-void "rt_acr_reactor_del_fd" fd 0)
-      (sys-void shutdown fd 2))
+      (sys-void shutdown fd 2)
+      (store-rel i64 (i64->ptr peer) 8 -1))
     ))
 
 ;; Emit frame writes and remote sends.
@@ -749,8 +750,8 @@
                 (if (and (== (load-acq i64 (i64->ptr peer) 8) my_fd)
                          (== (load-acq i64 (i64->ptr peer) 32) my_gen))
                   (progn
-                    (store-rel i64 (i64->ptr peer) 8 -1)
-                    (call-void "rt_acr_reactor_del_fd" my_fd 0)))
+                    (call-void "rt_acr_reactor_del_fd" my_fd 0)
+                    (store-rel i64 (i64->ptr peer) 8 -1)))
                 (call-void "rt_spin_unlock" (+ peer 16))))))
         (sys-void close my_fd)
         (call-void "rt_acr_rmon_flush_node_gen" peer_nid my_gen)
@@ -1233,36 +1234,34 @@
           (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
                  (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
                  (new_gen i64 (+ old_gen 1)))
+            ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+            ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+            (if (>= old_fd 0)
+              (progn
+                (call-void "rt_acr_reactor_del_fd" old_fd 0)
+                (sys-void shutdown old_fd 2)))
             (store i64 (i64->ptr ctx) 0 fd)
             (store i64 (i64->ptr ctx) 8 peer)
             (store i64 (i64->ptr ctx) 24 ni)
             (store i64 (i64->ptr ctx) 32 new_gen)
             (store-rel i64 (i64->ptr peer) 32 new_gen)
             (store-rel i64 (i64->ptr peer) 8 fd)
-            (if (>= old_fd 0)
-              (progn
-                (call-void "rt_acr_reactor_del_fd" old_fd 0)
-                (sys-void shutdown old_fd 2)))
-            (call-void "rt_spin_unlock" (+ peer 16))
-            (if (>= old_fd 0)
-              (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
-            (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
-              (progn
-                (let ((now2 i64 (call "rt_acr_now_ns")))
-                  (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
-                    (progn
-                      (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
-                               (== (load-acq i64 (i64->ptr peer) 32) new_gen))
-                        (progn
-                          (store-rel i64 (i64->ptr peer) 8 -1)
-                          (call-void "rt_acr_reactor_del_fd" fd 0)))
-                      (call-void "rt_spin_unlock" (+ peer 16)))))
-                (call-void "rt_acr_conn_release" ctx)
-                (sys-void munmap tc 131072)
-                (sys-void close fd)
-                (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
-                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                (ret (nil)))))
+            ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
+            (let ((sres i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out)))
+              (if (< sres 0)
+                (progn
+                  (store-rel i64 (i64->ptr peer) 8 -1)
+                  (call-void "rt_spin_unlock" (+ peer 16))
+                  (if (>= old_fd 0)
+                    (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                  (call-void "rt_acr_conn_release" ctx)
+                  (sys-void munmap tc 131072)
+                  (sys-void close fd)
+                  (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                  (ret (nil))))
+              (call-void "rt_spin_unlock" (+ peer 16))
+              (if (>= old_fd 0)
+                (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))))
           (ret (true)))))
     ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
     (android
@@ -1294,36 +1293,34 @@
           (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
                  (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
                  (new_gen i64 (+ old_gen 1)))
+            ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+            ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+            (if (>= old_fd 0)
+              (progn
+                (call-void "rt_acr_reactor_del_fd" old_fd 0)
+                (sys-void shutdown old_fd 2)))
             (store i64 (i64->ptr ctx) 0 fd)
             (store i64 (i64->ptr ctx) 8 peer)
             (store i64 (i64->ptr ctx) 24 ni)
             (store i64 (i64->ptr ctx) 32 new_gen)
             (store-rel i64 (i64->ptr peer) 32 new_gen)
             (store-rel i64 (i64->ptr peer) 8 fd)
-            (if (>= old_fd 0)
-              (progn
-                (call-void "rt_acr_reactor_del_fd" old_fd 0)
-                (sys-void shutdown old_fd 2)))
-            (call-void "rt_spin_unlock" (+ peer 16))
-            (if (>= old_fd 0)
-              (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
-            (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
-              (progn
-                (let ((now2 i64 (call "rt_acr_now_ns")))
-                  (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
-                    (progn
-                      (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
-                               (== (load-acq i64 (i64->ptr peer) 32) new_gen))
-                        (progn
-                          (store-rel i64 (i64->ptr peer) 8 -1)
-                          (call-void "rt_acr_reactor_del_fd" fd 0)))
-                      (call-void "rt_spin_unlock" (+ peer 16)))))
-                (call-void "rt_acr_conn_release" ctx)
-                (sys-void munmap tc 131072)
-                (sys-void close fd)
-                (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
-                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                (ret (nil)))))
+            ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
+            (let ((sres i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out)))
+              (if (< sres 0)
+                (progn
+                  (store-rel i64 (i64->ptr peer) 8 -1)
+                  (call-void "rt_spin_unlock" (+ peer 16))
+                  (if (>= old_fd 0)
+                    (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                  (call-void "rt_acr_conn_release" ctx)
+                  (sys-void munmap tc 131072)
+                  (sys-void close fd)
+                  (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                  (ret (nil))))
+              (call-void "rt_spin_unlock" (+ peer 16))
+              (if (>= old_fd 0)
+                (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))))
           (ret (true)))))
     ))
 
@@ -1365,6 +1362,8 @@
               (if (< fd 0)
                 (progn (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err")) (ret (nil))))
               (let ((hrc i64 (call "rt_acr_node_dial" fd ip pi)))
+                ;; Detach fd's handshake reactor registration before any error-path close(fd) or publish.
+                (call-void "rt_acr_reactor_del_fd" fd 0)
                 (if (!= hrc 1)
                   (progn
                     (sys-void close fd)
@@ -1415,6 +1414,12 @@
                       (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
                              (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
                              (new_gen i64 (+ old_gen 1)))
+                        ;; Detach and shutdown old_fd BEFORE changing peer+8/peer+32 so old watcher cannot
+                        ;; skip peer+16 and close(old_fd) while we still reference old_fd.
+                        (if (>= old_fd 0)
+                          (progn
+                            (call-void "rt_acr_reactor_del_fd" old_fd 0)
+                            (sys-void shutdown old_fd 2)))
                         ;; ctx layout: +0=fd, +8=peer, +16=refcnt(1), +24=peer_nid, +32=conn_gen
                         (store i64 (i64->ptr ctx) 0 fd)
                         (store i64 (i64->ptr ctx) 8 peer)
@@ -1422,33 +1427,24 @@
                         (store i64 (i64->ptr ctx) 32 new_gen)
                         (store-rel i64 (i64->ptr peer) 32 new_gen)
                         (store-rel i64 (i64->ptr peer) 8 fd)
-                        (if (>= old_fd 0)
-                          (progn
-                            (call-void "rt_acr_reactor_del_fd" old_fd 0)
-                            (sys-void shutdown old_fd 2)))
-                        (call-void "rt_spin_unlock" (+ peer 16))
-                        (if (>= old_fd 0)
-                          (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                        ;; Spawn watcher while holding peer+16 so no sender can race on fd if spawn fails.
                         (let ((tid i64 (call "rt_clone_thread"
                                          (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
                           (if (< tid 0)
                             (progn
-                              (let ((now2 i64 (call "rt_acr_now_ns")))
-                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
-                                  (progn
-                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
-                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
-                                      (progn
-                                        (store-rel i64 (i64->ptr peer) 8 -1)
-                                        (call-void "rt_acr_reactor_del_fd" fd 0)))
-                                    (call-void "rt_spin_unlock" (+ peer 16)))))
+                              (store-rel i64 (i64->ptr peer) 8 -1)
+                              (call-void "rt_spin_unlock" (+ peer 16))
+                              (if (>= old_fd 0)
+                                (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
                               (call-void "rt_acr_conn_release" ctx)
                               (sys-void munmap tc 131072)
                               (sys-void munmap stk 524288)
                               (sys-void close fd)
-                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                              (ret (nil))))))
+                              (ret (nil))))
+                          (call-void "rt_spin_unlock" (+ peer 16))
+                          (if (>= old_fd 0)
+                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))))
                       (ret (true))))))))))))
     ))
 

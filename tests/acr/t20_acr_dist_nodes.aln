@@ -71,11 +71,11 @@
             (if (fx= code2 4242)
               (progn (print "CHILD_OK") 0)
               (progn (print "CHILD_BAD_CODE2") 2)))
-           ((:after 10000)
+           ((:after 30000)
             (print "CHILD_TIMEOUT2")
             3))
          (progn (print "CHILD_BAD_CODE") 2)))
-      ((:after 10000)
+      ((:after 30000)
        (print "CHILD_TIMEOUT")
        3))))
 
@@ -195,6 +195,72 @@
            (error (cat "t20 FAIL stalled peer child: rc=" (str rc) " out=" out)))
           (t 'ok))))))
 
+;; Read exactly want bytes from an ACR TCP handle, accumulating across short stream reads.
+(def- tcp-read-exact ((h i64) (want i64) (tmo i64) (acc str)) -> (? str) (!io !net)
+  (let ((rem (fx- want (len acc))))
+    (if (fx<= rem 0)
+      acc
+      (let ((chunk (net/acr-tcp-read h rem tmo)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          nil
+          (tcp-read-exact h want tmo (cat acc chunk)))))))
+
+;; Repeatedly replace node 2's outbound peer connection while a sibling actor churns loopback TCP
+;; sockets, catching any fd-reuse race between rt_acr_node_connect and rt_acr_peer_watch_loop.
+(def- reconnect-burst ((cp2 i64) (n i64)) -> bool (!net)
+  (if (fx<= n 0)
+    t
+    (progn
+      (node-connect 2 "127.0.0.1" cp2)
+      (reconnect-burst cp2 (fx- n 1)))))
+
+;; Open, echo over, and close loopback TCP pairs concurrently with peer reconnects. Runs at least
+;; min-n rounds and keeps overlapping reconnect-burst until 'stop arrives (capped at max-n rounds).
+(def- fd-churn-loop ((lh i64) (port i64) (done i64) (min-n i64) (max-n i64) (stopped bool)) (!io !net !actors)
+  (let ((stop-now (if stopped t (recv-match ('stop t) ((:after 0) nil)))))
+    (if (or (fx>= done max-n) (and stop-now (fx>= done min-n)))
+      'ok
+      (let* ((me (self))
+             (_acc (spawn (lambda ()
+                            (let* ((s (net/acr-tcp-accept lh 15000))
+                                   (ares (if (null s)
+                                           'acc-nil
+                                           (let* ((d (tcp-read-exact s 4 15000 ""))
+                                                  (w (if (equal d "ping") (net/acr-tcp-write s "pong" 15000) nil)))
+                                             (net/acr-tcp-close s)
+                                             (cond
+                                               ((not (equal d "ping")) (list 'acc-read d))
+                                               ((null w) 'acc-write-nil)
+                                               (t 'ok))))))
+                              (send me (list 'acc-done ares))))
+                     nil))
+             (c (net/acr-tcp-connect "127.0.0.1" port 15000))
+             (w (if (not (null c)) (net/acr-tcp-write c "ping" 15000) nil))
+             (r (if (not (null w)) (tcp-read-exact c 4 15000 "") nil)))
+        (if (not (null c)) (net/acr-tcp-close c) nil)
+        (let ((ares (recv-match ((list 'acc-done v) v) ((:after 15000) 'acc-timeout))))
+          (cond
+            ((null c) (list 'fail-connect done))
+            ((null w) (list 'fail-write done))
+            ((not (equal r "pong")) (list 'fail-read done r ares))
+            ((not (eq ares 'ok)) (list 'fail-acc done ares))
+            (t (fd-churn-loop lh port (fx+ done 1) min-n max-n stop-now))))))))
+
+;; Run rapid peer reconnects concurrently with loopback TCP fd churn and verify zero socket corruption.
+(def- check-reconnect-fd-reuse ((cp2 i64)) -> bool (!io !net !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lh (car lp))
+         (port (cdr lp))
+         (me (self))
+         (churn (spawn (lambda () (send me (list 'churn-res (fd-churn-loop lh port 0 16 64 nil)))) nil)))
+    (reconnect-burst cp2 12)
+    (send churn 'stop)
+    (let ((res (recv-match ((list 'churn-res v) v) ((:after 30000) 'churn-timeout))))
+      (net/acr-tcp-close lh)
+      (if (eq res 'ok)
+        t
+        (error (cat "t20 FAIL reconnect fd-reuse race: " (str res)))))))
+
 ;; Parent orchestrator: runs node 1, spawns valid + bad-cookie + second-valid children across OS processes.
 (def- run-parent ((exe str)) (!io !fs-ro !net !exec !actors !try)
   (let* ((p1 (listen-any-port 1 27000 32))
@@ -215,8 +281,9 @@
                     (progn
                       (node-connect 2 "127.0.0.1" cp2)
                       (send cpid (list 'reply-from-node1 1337))
-                      ;; Reconnect: the new connection replaces (and closes) the first one.
-                      (node-connect 2 "127.0.0.1" cp2)
+                      ;; Reconnect burst with concurrent TCP fd churn: verifies zero fd-reuse race
+                      ;; between rt_acr_node_connect / rt_acr_node_drop_fd_locked and rt_acr_peer_watch_loop.
+                      (check-reconnect-fd-reuse cp2)
                       (send cpid (list 'reply-after-reconnect 4242))
                       'ok)
                     'bad-payload))
