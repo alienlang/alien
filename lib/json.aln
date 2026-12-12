@@ -826,32 +826,35 @@
              (pref (if plain (cat (if (fx= i 0) "{\"" ",\"") key "\":") ""))
              ((kv1 (!vec str)) (put kv i key))
              ((pv1 (!vec str)) (if plain (put pv i pref) pv)))
-        (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1 (fx+ kbytes (fx+ (len key) 4))))))
+        (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1
+          (let ((nk (fx+ kbytes (fx+ (len key) 4)))) (if (fx> nk 65537) 65537 nk))))))
 
-  ;; Builds aligned child shapes (vec sh) and accumulates estimated byte length for map m's keys.
+  ;; Builds aligned child shapes (vec sh) and accumulates saturated estimated byte length for map m's keys.
   (def- (fill-kid-shapes v sh) ((m (map str v)) (kv (vec str)) (i i64) (n i64) (depth i64) (levels i64)
                                 (budget i64) (est i64) (cv (!vec sh))) -> (values (vec sh) i64 i64)
     (if (fx>= i n)
       (values cv est budget)
       (bind (kid (eb i64) (rest i64)) (shape-of (get m (vec-ref kv i)) depth levels budget)
-        (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (fx+ est eb) (put cv i kid)))))
+        (let ((ns (fx+ est eb)))
+          (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) (put cv i kid))))))
 
-  ;; Shape hints let same-shaped siblings reuse one canonical sorted key vector, preformatted prefixes, and byte-size
-  ;; estimate so top-level strbuf pre-sizing avoids multi-MB reallocations and major GC scans.
+  ;; Shape hints let same-shaped siblings reuse one canonical sorted key vector, preformatted prefixes, and saturated
+  ;; byte-size estimate (capped at 65537 so nested DAGs never wrap 61-bit fixnums) for top-level strbuf pre-sizing.
   (def- (shape-of a sh) ((raw a) (depth i64) (levels i64) (budget i64)) -> (values sh i64 i64)
     (let ((val (json-node raw)))
       (cond
-        ((stringp val) (values (json-node nil) (fx+ (len val) 2) (fx- budget 1)))
+        ((stringp val)
+         (let ((sl (fx+ (len val) 2))) (values (json-node nil) (if (fx> sl 65537) 65537 sl) (fx- budget 1))))
         ((numberp val) (values (json-node nil) 8 (fx- budget 1)))
         ((or (fx>= depth 128) (fx<= levels 0) (fx<= budget 0)) (values (json-node nil) 8 budget))
         ((mapp val)
          (let ((k (len val)))
            (if (or (fx= k 0) (fx> k budget))
-             (values (json-node nil) (if (fx= k 0) 2 (fx* k 16)) (fx- budget 1))
+             (values (json-node nil) (cond ((fx= k 0) 2) ((fx> k 4096) 65537) (t (fx* k 16))) (fx- budget 1))
              (let* ((keys (map-keys val))
                     (cls (keys-class keys 0)))
                (if (fx= cls 2)
-                 (values (json-node nil) (fx* k 16) (fx- budget k))
+                 (values (json-node nil) (if (fx> k 4096) 65537 (fx* k 16)) (fx- budget k))
                  (let ((plain (fx= cls 0)))
                    (bind ((kvec (vec str)) (pvec (vec str)) (kbytes i64))
                          (fill-shape-keys keys 0 plain (vec-make k "") (vec-make (if plain k 0) "") 2)
@@ -861,7 +864,11 @@
                        (values (json-node (vec 0 cls k kvec pvec cvec)) vbytes rest)))))))))
         ((and (vecp val) (fx> (len val) 0))
          (bind (e (eb i64) (rest i64)) (shape-of (at val 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
-           (values (json-node (vec 1 e)) (fx+ 2 (fx* (len val) (fx+ eb 1))) rest)))
+           (let* ((vn (len val))
+                  (ve (if (or (fx> eb 65536) (fx> vn 65536))
+                        65537
+                        (let ((x (fx+ 2 (fx* vn (fx+ eb 1))))) (if (fx> x 65537) 65537 x)))))
+             (values (json-node (vec 1 e)) ve rest))))
         (t (values (json-node nil) 5 (fx- budget 1))))))
 
   ;; The hint built for the first of several siblings: at most 8 levels and 256 nodes, and no more than 8 nodes per
