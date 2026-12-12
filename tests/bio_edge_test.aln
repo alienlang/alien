@@ -186,9 +186,30 @@
          (r3 (a/align-myers-semi-global p61 t100 (b/make-biolimits 67108864 300 4194304 100000))))
     (and (r/ok-p r1) (r/ok-p r2) (r/err-p r3))))
 
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack across all four SW packed-i64 variants and segmented minimizers.
+(def- review-o1-stack? () -> bool
+  (let* ((lim (b/bio-limits))
+         (q-acgt (repeat-motif "ACGT" 800 (strbuf-new 3200)))
+         (q-wide (repeat-motif "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" 90 (strbuf-new 3240)))
+         (s-acgt (repeat-motif "ACGT" 4 (strbuf-new 16)))
+         (s-wide "ABCDEFGHIJKLMNOP")
+         (sc-ge (a/make-bioscoring 2 -1 2 1))
+         (sc-lt (a/make-bioscoring 2 -1 1 2))
+         (sw1 (a/align-sw q-acgt s-acgt sc-ge lim))
+         (sw2 (a/align-sw q-wide s-wide sc-ge lim))
+         (sw3 (a/align-sw q-acgt s-acgt sc-lt lim))
+         (sw4 (a/align-sw q-wide s-wide sc-lt lim))
+         (seg (repeat-motif "ACGTN" 1600 (strbuf-new 8000)))
+         (mins (x/bio-minimizers seg 2 2 lim)))
+    (and (match sw1 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
+         (match sw2 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
+         (match sw3 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
+         (match sw4 ((r/Ok al) (= (a/bioalignment-score al) 32)) (_ nil))
+         (match mins ((r/Ok ms) (fx= (len ms) 3200)) (_ nil)))))
+
 ;; Keep the review gate distinct from the larger malformed-input campaign and its RSS budget.
 (def review-main () -> str
-  (if (and (review-wide-all? 0 0) (review-bases? 0) (review-myers-budget?))
+  (if (and (review-wide-all? 0 0) (review-bases? 0) (review-myers-budget?) (review-o1-stack?))
     "BIO_REVIEW_OK WIDE=136 ALIASES=5" "FAIL integer boundary review"))
 
 ;; Main is zero-capability so all malformed cases run without a try block.
@@ -197,5 +218,6 @@
     (cond ((not (crafted l sc)) "FAIL crafted inputs")
           ((not (cigar-checks l sc)) "FAIL CIGAR verifier")
           ((not (equal (dp-budget) "BIO_DP_BUDGET_OK")) "FAIL allocation budget")
+          ((not (review-o1-stack?)) "FAIL O(1) stack SW/minimizers")
           (t (let ((n (mutants l sc 398217123 0)))
                (if (fx= n 50000) "BIO_EDGE_OK MALFORMED=50000 ZERO_RAISES" (cat "FAIL malformed input " (str n))))))))

@@ -599,8 +599,33 @@
          ;; Parity: os-net-http1-codec-parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes
          (st-pa (h1c/os-net-http1-codec-parse-all nil nil t 4 raw-ok t))
          (ok (chk (match st-pa ((h1c/CodecError c _) (equal c "ERR_QUOTA")) (_ nil))
-                  "parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes" ok)))
+                  "parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes" ok))
+         ;; Post-100 Continue fragmented header line exceeding max-line fails closed immediately (T1-TLS + standard)
+         (t1-c1 (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: " (rep-byte "a" 300 (strbuf-new 300))))
+         (t1-c2 (rep-byte "a" 300 (strbuf-new 300)))
+         (t1-s1 (h1c/os-net-http1-codec-resp-feed-t1-tls (h1c/os-net-http1-codec-resp-new nil nil t 65536) t1-c1))
+         (t1-ok (match t1-s1
+                  ((h1c/CodecNeedMore p1)
+                   (match (h1c/os-net-http1-codec-resp-feed-t1-tls p1 t1-c2)
+                     ((h1c/CodecError c _) (equal c "ERR_LIMIT"))
+                     (_ nil)))
+                  (_ nil)))
+         (ok (chk t1-ok "T1-TLS rejects post-100 Continue cross-chunk header line > 512 B immediately" ok))
+         (std-c1 (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: " (rep-byte "a" 6000 (strbuf-new 6000))))
+         (std-c2 (rep-byte "a" 5000 (strbuf-new 5000)))
+         (std-s1 (h1c/os-net-http1-codec-resp-feed (h1c/os-net-http1-codec-resp-new nil nil nil 65536) std-c1))
+         (std-ok (match std-s1
+                   ((h1c/CodecNeedMore p1)
+                    (match (h1c/os-net-http1-codec-resp-feed p1 std-c2)
+                      ((h1c/CodecError c _) (equal c "ERR_NET_PROTO"))
+                      (_ nil)))
+                   (_ nil)))
+         (ok (chk std-ok "HTTP/1.1 rejects post-100 Continue cross-chunk header line > 8192 B immediately" ok)))
     ok))
+
+;; Repeat string s n times into !strbuf for fragmented line-limit regressions.
+(def- rep-byte ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte s (fx- n 1) (strbuf-push-str! sb s))))
 
 ;; Feed raw into os-net-http1-codec-resp-feed 1 byte at a time to exercise O(N) chunk head accumulation.
 (def- feed-codec-1b ((p h1c/Http1CodecParser) (raw str) (i i64) (n i64)) -> h1c/Http1CodecStep
