@@ -2948,3 +2948,81 @@
     (reverse acc)
     (xa-air-opt-loop-fns (cdr fns) (cons (xa-air-opt-loop-fn (car fns)) acc))))
 
+;; Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
+(def xa-air-opt-lv-mmt-unwrap-inv (op lp fx (d i64))
+  (if (or (fx>= d 8) (not (xa-air-opt-licm-var-p op)))
+    op
+    (let* ((vn (nth 1 op))
+           (blocks (vec-ref fx 0))
+           (site (xa-air-opt-licm-site vn (vec-ref fx 2) blocks))
+           (bid (if (and (pairp site) (null (nth 1 site))) (nth 0 site) -1))
+           (blk (if (fx>= bid 0) (vec-ref blocks bid) nil))
+           (k (if (null blk) -1 (xa-air-opt-loop-param-idx (xa-air-blk-params blk) vn 0)))
+           (preds (if (fx< k 0) nil (get (vec-ref fx 3) bid)))
+           (pid (cond
+                  ((and (fx= bid (vec-ref lp 0)) (xa-air-opt-loop-inv-param-p vn lp fx) (numberp (vec-ref lp 4))) (vec-ref lp 4))
+                  ((and (fx> bid 0) (pairp preds) (null (cdr preds))) (car preds))
+                  (t -1)))
+           (arg (if (fx< pid 0) nil
+                  (xa-air-opt-lv-uniq-refs-arg (xa-air-opt-loop-blk-refs (vec-ref blocks pid)) (xa-air-blk-name blk) k nil))))
+      (if (or (null arg) (eq arg 'many) (equal arg op)) op (xa-air-opt-lv-mmt-unwrap-inv arg lp fx (fx+ d 1))))))
+
+;; Whether untagged `i64` select operand `arg` matches compare operand `c` (untagged `i64` or tagged `8*x`).
+(def xa-air-opt-lv-mmt-sel-same-p (arg c lp fx)
+  (cond
+    ((equal arg c) t)
+    ((and (pairp arg) (eq (car arg) 'imm-i) (numberp (nth 1 arg)) (equal c (list 'imm-i (* 8 (nth 1 arg))))) t)
+    ((and (equal (xa-air-opt-loop-def-op c fx) "l.shl") (equal (xa-air-opt-loop-def-args c fx) (list arg (list 'imm-i 3)))) t)
+    ((and (equal (xa-air-opt-loop-def-op arg fx) "l.sar") (equal (nth 1 (xa-air-opt-loop-def-args arg fx)) (list 'imm-i 3)))
+     (let ((sa (nth 0 (xa-air-opt-loop-def-args arg fx))))
+       (or (equal sa c)
+           (and (equal (xa-air-opt-loop-def-op sa fx) "l.val.bits") (equal (xa-air-opt-loop-def-op c fx) "l.val.bits")
+                (equal (xa-air-opt-lv-mmt-unwrap-inv (car (xa-air-opt-loop-def-args sa fx)) lp fx 0)
+                       (xa-air-opt-lv-mmt-unwrap-inv (car (xa-air-opt-loop-def-args c fx)) lp fx 0))))))
+    ((and (equal (xa-air-opt-loop-def-op arg fx) "l.select") (equal (xa-air-opt-loop-def-op c fx) "l.val.bits"))
+     (let* ((sa (xa-air-opt-loop-def-args arg fx)) (cv (car (xa-air-opt-loop-def-args c fx)))
+            (ca (if (equal (xa-air-opt-loop-def-op cv fx) "l.select") (xa-air-opt-loop-def-args cv fx) nil)))
+       (and (fx= (xa-list-len sa) 3) (fx= (xa-list-len ca) 3) (equal (nth 0 sa) (nth 0 ca))
+            (xa-air-opt-lv-mmt-val-pair-p (nth 1 sa) (nth 1 ca) lp fx)
+            (xa-air-opt-lv-mmt-val-pair-p (nth 2 sa) (nth 2 ca) lp fx))))
+    (t nil)))
+
+;; Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
+(def xa-air-opt-lv-mmt-val-pair-p (u v lp fx)
+  (cond
+    ((and (equal (xa-air-opt-loop-def-op v fx) "l.fix.word")
+          (xa-air-opt-lv-mmt-sel-same-p u (car (xa-air-opt-loop-def-args v fx)) lp fx)) t)
+    ((and (equal (xa-air-opt-loop-def-op u fx) "l.sar") (equal (nth 1 (xa-air-opt-loop-def-args u fx)) (list 'imm-i 3))
+          (equal (xa-air-opt-loop-def-op (nth 0 (xa-air-opt-loop-def-args u fx)) fx) "l.val.bits")
+          (equal (xa-air-opt-lv-mmt-unwrap-inv (car (xa-air-opt-loop-def-args (nth 0 (xa-air-opt-loop-def-args u fx)) fx)) lp fx 0)
+                 (xa-air-opt-lv-mmt-unwrap-inv v lp fx 0))) t)
+    ((and (pairp u) (eq (car u) 'imm-i) (numberp (nth 1 u))
+          (or (and (equal (xa-air-opt-loop-def-op v fx) "h.const") (equal (car (xa-air-opt-loop-def-args v fx)) u))
+              (and (xa-air-opt-licm-var-p v)
+                   (let* ((ve (get (vec-ref fx 2) (nth 1 v)))
+                          (rg (if (pairp ve) (xa-air-opt-bw-range-fact (nth 2 ve)) nil)))
+                     (and (pairp rg) (equal (car rg) (nth 1 u)) (equal (cdr rg) (nth 1 u))))))) t)
+    (t nil)))
+
+;; Resolves `i32` operand `b` (tagged `tag-p = t` or untagged `tag-p = nil`): diamond join parameter or `l.select`
+;; becomes `('mm vop A B)` (depth `d` left; integer min/max is exact in either operand order), else an i32 map leaf.
+(def xa-air-opt-lv-mmt-i32 (b (d i64) tag-p lp iv fx)
+  (if (not tag-p)
+    (let ((sl (xa-air-opt-lv-mmt-i32-sel b d lp iv fx)))
+      (if (not (null sl)) sl (xa-air-opt-lv-map-leaf b "i32" "i32-vec" 4 nil lp iv fx)))
+    (let* ((pa (if (equal (xa-air-opt-loop-def-op b fx) "l.val.bits") (car (xa-air-opt-loop-def-args b fx)) nil))
+           (hit (if (and (fx> d 0) (xa-air-opt-licm-var-p pa))
+                  (xa-air-opt-lv-find-bparam (vec-ref lp 2) (vec-ref lp 0) (vec-ref fx 0) (nth 1 pa))
+                  nil))
+           (dm (cond
+                 ((not (null hit)) (xa-air-opt-lv-mmt-dmd (car hit) lp fx))
+                 ((and (fx> d 0) (not (null pa)) (equal (xa-air-opt-loop-def-op pa fx) "l.select"))
+                  (let* ((sa (xa-air-opt-loop-def-args pa fx))
+                         (cm (if (fx= (xa-list-len sa) 3) (xa-air-opt-lv-mmt-cmp (nth 0 sa) fx) nil)))
+                    (if (null cm) nil (list (nth 0 cm) (nth 1 cm) (nth 2 cm) (nth 1 sa) (nth 2 sa)))))
+                 (t nil))))
+      (cond
+        ((not (null dm)) (xa-air-opt-lv-mmt-i32-dm dm d lp iv fx))
+        ((not (null hit)) nil)
+        (t (xa-air-opt-lv-map-leaf b "i32" "i32-vec" 4 t lp iv fx))))))
+
