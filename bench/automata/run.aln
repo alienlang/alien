@@ -49,10 +49,17 @@
       (make-arm "Python" (list py "-I" (cat src "/baseline.py")))
       (make-arm "C-sanitizers" (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=2048" "UBSAN_OPTIONS=halt_on_error=1" san)))))
 
-;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
+;; Strips SemVer/PEP-440 local "+..." build metadata and newlines without crashing on empty input or "++".
+(def- strip-plus-at ((l str) (pos i64)) -> str
+  (let ((p (string-find l "+" pos)))
+    (cond ((fx< p 0) l)
+          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+          (t (s/trim (sub l 0 p))))))
+
+;; Returns the sanitized first line of a tool version string (safe on empty input and "g++"/"clang++").
 (def- clean-ver ((raw str)) -> str
-  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
-    (if (fx< p 0) l (sub l 0 p))))
+  (let* ((xs (s/split-lines raw)) (l (if (null xs) "" (s/trim (car xs)))))
+    (strip-plus-at l 0)))
 
 ;; Collects and prints sanitized tool versions outside all timed regions.
 (def- probe-versions () -> (map str str) (!io !fs-ro !exec)
@@ -157,8 +164,10 @@
   (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
          (cfg (parse (cdr (sys-argv)) "" 3 env-out))
          (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
-         (root (sh/dirname (sh/dirname src))))
-    (if (not (available (list (cat root "/build/alien") "/usr/bin/gcc" "/usr/bin/go" "/usr/bin/node" "/usr/bin/python3"
+         (root (sh/dirname (sh/dirname src)))
+         (gcc (env-or-path "CC" "/usr/bin/gcc"))
+         (py (env-or-path "ALIEN_PYTHON_BIN" "/usr/bin/python3")))
+    (if (not (available (list (cat root "/build/alien") gcc "/usr/bin/go" "/usr/bin/node" py
                           "taskset" "timeout" "uptime" "mktemp" "chmod" "rm"))) 77
       (let* ((p (sp/probe-sanitizer-flags (sanitizer-flags) nil))
              (cc (if (eq (car p) 'ok) (cdr p) (sh/which "clang"))))

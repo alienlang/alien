@@ -113,11 +113,28 @@
          (mean (at (s/pfstats-mean (ok (s/pf-stats o p))) 0)))
     (f64< (f64- (if (f64< mean 1.5) 1.5 mean) (if (f64< mean 1.5) mean 1.5)) 1.0e-14)))
 
+;; Populates log-likelihoods with lane 0 at 0.0 and remaining lanes inside the IEEE subnormal strip (-745, -708].
+(def- fill-subnormal-ll ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-subnormal-ll (f64-vec-set v i (if (fx= i 0) 0.0 -720.0)) (fx+ i 1) n)))
+
+;; Verifies pf-step-batch stays O(1)-stack on Wasm32 --wasm-no-tail-call across 16,000 subnormal-strip particles.
+(def- subnormal-batch-stack-ok? ((o s/SlamLimits)) -> bool
+  (let* ((n 16000)
+         (pts (f64-vec-make (fx* n 2) 0.0))
+         (ws (f64-vec-make n (f64/ 1.0 (f64 n))))
+         (st (s/make-pfstate pts 2 ws 42))
+         (mv (lambda ((p f64-vec) (_u f64-vec) (_d i64)) -> f64-vec p))
+         (ll (lambda ((_p f64-vec) (_d i64)) -> f64-vec (fill-subnormal-ll (f64-vec-make n 0.0) 0 n))))
+    (match (s/pf-step-batch o st mv ll)
+      ((r/Err _) nil)
+      ((r/Ok q) (and (f/lanes-finite? (s/pfstate-weights q)) (f64> (f64-vec-ref (s/pfstate-weights q) 0) 0.999))))))
+
 ;; Starts from valid shared fixtures and lets unexpected raises fail the process.
 (def main () -> str
   (let* ((o (s/slam-default-limits)) (v (ff 1.0)) (z (ff 0.0)) (x (s/make-se2pose 0.0 0.0 0.0))
          (w (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))))
-    (if (stable-weights o)
+    (if (and (stable-weights o) (subnormal-batch-stack-ok? o))
       (fuzz 0 20261206 (make-fixtures o (s/make-ekfstate v v) (s/make-ukfstate v v) (s/make-merweparams 0.5 2.0 0.0)
         v z (f64/ 0.0 0.0) (f64/ 1.0 0.0) x (vec x x) w (s/slam-graph-default-options)))
       (error "relative particle mass lost in log weighting"))))

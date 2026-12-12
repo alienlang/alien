@@ -42,11 +42,18 @@
   (let ((p (locate tool)))
     (if (equal p "") (error (cat "[SKIP] wire bench: " tool " not found")) p)))
 
+;; Strips SemVer/PEP-440 local "+..." build metadata without truncating "++" compiler names.
+(def- strip-plus-at ((l str) (pos i64)) -> str
+  (let ((p (string-find l "+" pos)))
+    (cond ((fx< p 0) l)
+          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+          (t (s/trim (sub l 0 p))))))
+
 ;; Cap optional tool banners at one line without embedding installation paths or local "+..." metadata.
 (def- version ((bin str) (opt str)) -> str !exec
-  (let* ((l (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
-         (p (string-find l "+" 0)))
-    (if (fx< p 0) l (sub l 0 p))))
+  (let* ((xs (s/split-lines (stdout (checked (list bin opt) "tool version"))))
+         (l (if (null xs) "" (s/trim (car xs)))))
+    (strip-plus-at l 0)))
 
 ;; Build only standard-library comparators and explicitly disable Go dependency downloads.
 (def- compiled ((name str) (tool str) (src str) (dir str)) -> (list Arm) (!io !fs-ro !exec)
@@ -162,13 +169,22 @@
 (def- suite ((ws (list Work)) (as (list Arm)) (dir str) (timer str) (cpu str) (n i64)) -> (list any) (!io !fs-ro !exec)
   (if (null ws) nil (cons (one-work as (car ws) dir timer cpu n) (suite (cdr ws) as dir timer cpu n))))
 
+;; Strips optional --out-json PATH from argv, returning (positional-args . out-json).
+(def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
+  (cond ((null xs) (cons (reverse pos) out))
+        ((and (equal (car xs) "--out-json") (pairp (cdr xs))) (split-args (cddr xs) pos (cadr xs)))
+        (t (split-args (cdr xs) (cons (car xs) pos) out))))
+
 ;; Generate in a fresh child directory before timing, so concurrent runs never overwrite another run.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((args (cdr (sys-argv))) (cpu (car args)) (base (cadr args))
+  (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
+         (parsed (split-args (cdr (sys-argv)) nil env-out))
+         (args (car parsed)) (out-opt (cdr parsed))
+         (cpu (car args)) (base (cadr args))
          (before (list-head-or (cddr args) "-")) (n (s/parse-uint (list-head-or (cdr (cddr args)) "9")))
          (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src))))
     (if (not (and (stringp cpu) (numberp (s/parse-uint cpu)) (stringp base) (numberp n) (<= 7 n) (<= n 101)))
-      (error "usage: run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS (7..101)]") nil)
+      (error "usage: run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS (7..101)] [--out-json PATH]") nil)
     (let* ((runner (need (cat root "/build/alien-run")))
            (tools (list (need "/usr/bin/env") (need "/usr/bin/timeout") (need "/usr/bin/taskset")))
            (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/wire.XXXXXXXX")) "scratch directory")))
@@ -179,8 +195,7 @@
       (let* ((as (arms root src dir before)) (start (stdout (checked (list uptime) "uptime")))
              (body (suite (workloads) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
              (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n "workloads" (apply vec body)))
-             (env-out (sh/getenv "ALIEN_OUT_JSON"))
-             (out (if (and (stringp env-out) (fx> (len env-out) 0)) env-out (cat dir "/results.json"))))
+             (out (if (fx> (len out-opt) 0) out-opt (cat dir "/results.json"))))
         (if (not (sh/write-atomic out (cat (json/encode-pretty result) "\n") nil))
           (error (cat "failed to write " out))
           (progn (print (cat "[OK] Wrote " out)) 0))))))
