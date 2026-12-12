@@ -269,6 +269,24 @@
   (expect ((v (ray/sonar-ray-fan (packed 0.0 1500.0 10.0 1505.0) b 5.0 (packed 0.7) 40000.0 4000 l)))
     (cons (and (fx= (len v) 10) (f64> (at v 6) 0.0)) "4,000-step shallow waveguide bounce fan\n")))
 
+;; Verifies sonar-seawater-batch-into parity against scalar Mackenzie/FG and bounds/domain rejection.
+(def- review-seawater-batch () -> Report
+  (expect ((c0 (ssp/sonar-mackenzie 10.0 35.0 1000.0)) (a0 (ssp/sonar-francois-garrison 10000.0 10.0 35.0 1000.0 8.0))
+           (c1 (ssp/sonar-mackenzie 24.5 33.2 250.0)) (a1 (ssp/sonar-francois-garrison 50000.0 24.5 33.2 250.0 7.8)))
+    (let* ((cells (packed 10000.0 10.0 35.0 1000.0 8.0 50000.0 24.5 33.2 250.0 7.8))
+           (o0 (ssp/sonar-seawater-batch-into cells 2 (f64-vec-make 5 0.0)))
+           (ok-vals (and (f64= (f64-vec-ref o0 4) 0.0)
+                         (f64< (absf (f64- (f64-vec-ref o0 0) c0)) 1e-12)
+                         (f64< (absf (f64- (f64-vec-ref o0 1) a0)) 1e-12)
+                         (f64< (absf (f64- (f64-vec-ref o0 2) c1)) 1e-12)
+                         (f64< (absf (f64- (f64-vec-ref o0 3) a1)) 1e-12)))
+           (bad-cells (packed 10000.0 99.0 35.0 1000.0 8.0))
+           (o1 (ssp/sonar-seawater-batch-into bad-cells 1 (f64-vec-make 3 0.0)))
+           (o2 (ssp/sonar-seawater-batch-into cells 3 (f64-vec-make 7 0.0)))
+           (o3 (ssp/sonar-seawater-batch-into cells 0 (f64-vec-make 3 0.0))))
+      (cons (and ok-vals (f64= (f64-vec-ref o1 2) 1.0) (f64= (f64-vec-ref o2 6) 1.0) (fx= (f64-vec-len o3) 3))
+            "sonar-seawater-batch-into parity and rejection\n"))))
+
 ;; Tag each numerical review condition independently, including both eigenray subcases.
 (def- review ((b ray/SonarBottom) (l ssp/SonarLimits)) -> Report
   (reports (list (review-case "review/1 Del Grosso cubic" (review-del))
@@ -276,7 +294,8 @@
                  (review-case "review/2b shadow gap" (review-shadow b l))
                  (review-case "review/3 boundary grazing" (review-grazing b l))
                  (review-case "review/4 low-density Pekeris" (review-density l))
-                 (review-case "review/5 deep bounce stack" (review-bounce-stack b l)))))
+                 (review-case "review/5 deep bounce stack" (review-bounce-stack b l))
+                 (review-case "review/6 seawater batch into" (review-seawater-batch)))))
 
 ;; Print a deterministic report only after every independent numerical gate passes.
 (def main () -> str
