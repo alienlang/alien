@@ -14,6 +14,7 @@
   (import audio_rt.a64_dec :as dec)
   (import audio_rt.a64_audit_cfg :as cfg)
   (import audio_rt.a64_audit_val :as av)
+  (import audio_rt.emit_a64_vec :as vec)
 
   ;; Mutable-style observation flags accumulated across all reachable instructions of a function.
   (struct Obs
@@ -475,16 +476,28 @@
               (cons v o1)))
            (_ (cons (av/AVTop) o)))))))
 
-  ;; Record `.rodata` read observation and derive certified `Lparam_meta` / `Lbank_l2p` value bounds.
+  ;; Certified non-negative `[min, max]` range for a read-only `Lconst_<rn>` `EI32` table load, or `nil`.
+  (def- ro-const-aval ((p sc/Program) (sym str) (w i64)) -> (? av/AVal)
+    (if (and (fx= w 4) (fx> (len sym) 7) (equal (sub sym 0 7) "Lconst_"))
+      (let* ((rn (sub sym 7 (len sym)))
+             (rg (map-get (vec/build-const-ranges p) rn)))
+        (if (and (not (null rg)) (fx>= (car rg) 0) (fx< (cdr rg) 1073741824))
+          (av/AVRange (car rg) (cdr rg) 1 2)
+          nil))
+      nil))
+
+  ;; Record `.rodata` read observation and derive certified `Lparam_meta` / `Lbank_l2p` / `Lconst_*` value bounds.
   (def- obs-ro-load ((ctx av/AuditCtx) (o Obs) (sym str) (off i64) (is-ld bool) (is-fp bool) (w i64))
       -> (pair av/AVal Obs)
     (let* ((is-pm (equal sym "Lparam_meta"))
            (bsz (map-get (av/auditctx-bank-sizes ctx) sym))
+           (crg (if (and is-ld (not is-fp)) (ro-const-aval (av/auditctx-prog ctx) sym w) nil))
            (v (cond
                 ((or (not is-ld) is-fp) (av/AVTop))
                 ((and is-pm (fx= off 24) (fx= w 4)) (av/AVSym (av/S-PARAM-OFF)))
                 ((and is-pm (fx= off 28) (fx= w 4)) (param-f32p-aval (av/auditctx-prog ctx)))
                 ((and (not (null bsz)) (fx= w 4)) (av/AVRange 0 (fx- bsz 1) 1 2))
+                ((not (null crg)) crg)
                 ((fx<= w 4) (u32-top))
                 (t (av/AVTop))))
            (o1 (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
