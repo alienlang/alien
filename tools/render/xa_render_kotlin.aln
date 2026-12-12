@@ -475,11 +475,10 @@
   (let ((n (len s)))
     (if (fx= n 0)
       "null"
-      (let ((c0 (at s 0))
-            (c1 (at s (fx- n 1))))
+      (let ((c0 (at s 0)))
         (if (or (fx= c0 45)
                 (and (xar-str-contains-p s " ")
-                     (not (and (fx= c0 40) (fx= c1 41)))))
+                     (not (xar-balanced-wrap-p s 40 41))))
           (cat "(" s ")")
           s)))))
 
@@ -597,7 +596,7 @@
          (if (equal hn "and") "&&" "||") "    " 96))
       (t
        (let ((s (xar-kt-render-expr expr env stbl)))
-         (if (xar-kt-bool-expr-p expr env stbl) s (cat s " != null")))))))
+         (if (xar-kt-bool-expr-p expr env stbl) s (cat (xar-kt-wrap-recv s) " != null")))))))
 
 ;; Map Alien arithmetic, bitwise, and comparison primitives to Kotlin infix operator tokens.
 (def- xar-kt-infix-op ((hn str))
