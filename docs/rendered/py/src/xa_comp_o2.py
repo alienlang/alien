@@ -3377,7 +3377,7 @@ def xa_gtyp_f64p_kind(tp0, subst):
         return sym("keep")
     elif ((in_ is None) or
         al_equal(in_, 0) or
-        al_truthy(xa_str_in(in_, "f64", "float", "any", "__err__", "num"))):
+        al_truthy(xa_str_in(in_, "f64", "float", "any", "__err__", "__unk__", "num"))):
         return sym("f64")
     elif (pairp(in_) and al_equal(head(in_), "uv")):
         if al_truthy(isopt):

@@ -2033,7 +2033,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else if (al_equal(hn, "__xa_contract_fail") || al_equal(hn, "__xa_b_error")) {
       return al_cons(rem, al_tail(xa_gtyp_eval(expr, env, nullptr, state, dyn)));
     } else if (al_equal(hn, "__xa_uniq")) {
-      if (al_is_pair(al_tail(args)) && al_is_pair(al_tail(al_tail(args)))) {
+      const auto mspec = xa_mty_marker_spec(args);
+      if (al_is_pair(mspec) &&
+        al_equal(al_str(al_head(mspec)), "__xa_mexh") &&
+        al_is_pair(al_tail(args))) {
+        const auto r = xa_mty_sync(al_nth(int64_t{1}, mspec), env, state, dyn);
+        [[maybe_unused]] const auto _a = xa_mty_analyze(
+          al_head(r),
+          al_nth(int64_t{2}, mspec),
+          al_nth(int64_t{3}, mspec),
+          xa_mty_cx(state, al_tail(r))
+        );
+        return al_cons(al_cons(al_list(al_nth(int64_t{1}, args), env, exp_), rem), al_tail(r));
+      } else if (al_is_pair(al_tail(args)) && al_is_pair(al_tail(al_tail(args)))) {
         return al_cons(rem, xa_gtyp_chk_ret(expr, env, exp_, state, dyn));
       } else {
         return al_cons(al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_list(al_nth(int64_t{1}, args), env, exp_), rem); }, [&]() { return rem; }), dyn);

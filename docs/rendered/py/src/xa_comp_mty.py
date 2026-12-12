@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1838,21 +1838,80 @@ def xa_mty_open_or_inf_p(stk, subst, n):
         else:
             return xa_mty_open_or_inf_p(rem, subst, (n + 1))
 
-# Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-# must keep every obligation the member owes (`xa-mty-chk-widen`).
+# Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+# keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 def xa_mty_clip(idxs, ms, term, cx, acc):
     if (idxs is None):
         return reverse(acc)
     else:
         m = nth(head(idxs), ms)
         return xa_mty_clip(tail(idxs), ms, term, cx, cons(
-            (
-                m
-                if (al_truthy(xa_mty_sub_p(m, term, cx)) or al_truthy(xa_mty_same_adt_p(m, term, cx)))
-                else xa_mty_chk_widen(m, term, cx)
-            ),
+            (m if (al_truthy(xa_mty_sub_p(m, term, cx)) or al_truthy(xa_mty_same_adt_p(m, term, cx))) else (xa_mty_clip_unk_eval(term, nth(0, cx), None) if al_equal(m, "__unk__") else xa_mty_chk_widen(m, term, cx))),
             acc
         ))
+
+# Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+# bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+def xa_mty_clip_unk_eval(t0, subst, kstk):
+    d = xa_gtyp_deref(t0, subst)
+    if (d is None):
+        return xa_mty_clip_unk_cont("__unk__", subst, kstk)
+    elif al_truthy(xa_str_in(d, "vec", "tuple")):
+        return xa_mty_clip_unk_cont(["g", "vec", ["__unk__"]], subst, kstk)
+    elif al_equal(d, "pair"):
+        return xa_mty_clip_unk_cont(["g", "pair", ["__unk__", "__unk__"]], subst, kstk)
+    elif al_equal(d, "list"):
+        return xa_mty_clip_unk_cont(["g", "list", ["__unk__"]], subst, kstk)
+    elif al_equal(d, "map"):
+        return xa_mty_clip_unk_cont(["g", "map", ["__unk__", "__unk__"]], subst, kstk)
+    elif al_equal(d, "pvec"):
+        return xa_mty_clip_unk_cont(["g", "pvec", ["__unk__"]], subst, kstk)
+    elif al_equal(d, "future"):
+        return xa_mty_clip_unk_cont(["g", "future", ["__unk__"]], subst, kstk)
+    elif al_truthy(xa_str_in(d, "fn", "pid")):
+        return xa_mty_clip_unk_cont("__unk__", subst, kstk)
+    elif (pairp(d) and al_equal(head(d), "?") and pairp(tail(d))):
+        return xa_mty_clip_unk_eval(nth(1, d), subst, cons([sym("opt")], kstk))
+    elif (pairp(d) and al_equal(head(d), "or") and pairp(tail(d)) and pairp(nth(1, d))):
+        ms = nth(1, d)
+        return xa_mty_clip_unk_eval(head(ms), subst, cons([sym("or"), None, tail(ms)], kstk))
+    elif al_truthy(xa_gtrec_term_p(d)):
+        fv = xa_gtrec_flat(d, subst)
+        fs = xa_gtrec_f_fields(fv)
+        if (fs is None):
+            return xa_mty_clip_unk_cont(d, subst, kstk)
+        else:
+            return xa_mty_clip_unk_eval(nth(2, head(fs)), subst, cons([sym("rec"), head(fs), None, tail(fs), fv], kstk))
+    else:
+        return xa_mty_clip_unk_cont(d, subst, kstk)
+
+# Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+def xa_mty_clip_unk_cont(val, subst, kstk):
+    if (kstk is None):
+        return val
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        kind = head(fr)
+        if al_eq(kind, sym("opt")):
+            return xa_mty_clip_unk_cont(xa_gtyp_mk_opt(val), subst, rem)
+        elif al_eq(kind, sym("or")):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_mty_clip_unk_cont(xa_gtyp_mk_or(reverse(ndone)), subst, rem)
+            else:
+                return xa_mty_clip_unk_eval(head(todo), subst, cons([sym("or"), ndone, tail(todo)], rem))
+        else:
+            f0 = nth(1, fr)
+            nf = [nth(0, f0), nth(1, f0), val]
+            ndone = cons(nf, nth(2, fr))
+            todo = nth(3, fr)
+            fv = nth(4, fr)
+            if (todo is None):
+                return xa_mty_clip_unk_cont(xa_gtrec_mk(reverse(ndone), nth(1, fv), nth(2, fv), nth(3, fv)), subst, rem)
+            else:
+                return xa_mty_clip_unk_eval(nth(2, head(todo)), subst, cons([sym("rec"), head(todo), ndone, tail(todo), fv], rem))
 
 # Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
 # `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
@@ -1956,6 +2015,11 @@ def xa_mty_nils(n, acc):
 def xa_mty_member_field(m, k, mode, cx):
     if (m is None):
         return None
+    elif al_equal(m, "__unk__"):
+        if al_equal(mode, "opt"):
+            return xa_gtyp_mk_opt("__unk__")
+        else:
+            return "__unk__"
     elif (pairp(m) and al_equal(head(m), "g") and al_truthy(xa_gtrec_name_p(nth(1, m)))):
         fv = xa_gtrec_flat(m, nth(0, cx))
         rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k)

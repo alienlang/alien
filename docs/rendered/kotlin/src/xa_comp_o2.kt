@@ -5004,7 +5004,9 @@ fun xaGtypF64pKind(tp0: Any?, subst: Any?): Any? {
         (xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst))) != null -> {
             return "keep"
         }
-        (`in` == null || `in` == 0L || (xaStrIn(`in`, "f64", "float", "any", "__err__", "num")) != null) -> {
+        (`in` == null ||
+            `in` == 0L ||
+            (xaStrIn(`in`, "f64", "float", "any", "__err__", "__unk__", "num")) != null) -> {
             return "f64"
         }
         (pairp(`in`) && `in`.first == "uv") -> {

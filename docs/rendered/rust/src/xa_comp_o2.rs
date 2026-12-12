@@ -3892,7 +3892,7 @@ pub fn xa_gtyp_f64p_kind(tp0: Val, subst: Val) -> Val {
         sym("keep")
     } else if (in_.is_none() ||
         (in_ == 0) ||
-        al_truthy(&(xa_str_in(in_, "f64", "float", "any", "__err__", "num")))) {
+        al_truthy(&(xa_str_in(in_, "f64", "float", "any", "__err__", "__unk__", "num")))) {
         sym("f64")
     } else if (pairp(in_) && (head(in_) == "uv")) {
         if al_truthy(&(isopt)) {
