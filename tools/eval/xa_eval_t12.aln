@@ -1111,7 +1111,8 @@
 ;; `xa-ref-fv-binder-head-p` in `src/xa_comp_refine.aln`.
 (def xae-t12-fv-binder-head-p ((s str)) -> bool
   (or (equal s "let") (equal s "let*") (equal s "lambda") (equal s "par-let") (equal s "bind") (equal s "mv-let")
-      (equal s "if-some") (equal s "when-some") (equal s "case") (equal s "match") (equal s "recv-match") (equal s "cond")))
+      (equal s "if-some") (equal s "when-some") (equal s "if-match") (equal s "when-match")
+      (equal s "case") (equal s "match") (equal s "recv-match") (equal s "cond")))
 
 ;; Heads whose sub-expression the scan skips: `quote` and a vector literal, whose data are not expressions (a `quasiquote`
 ;; template is data too, but its holes are code: `xae-t12-qq-code`). Every other form has all of its arguments scanned,
@@ -1232,6 +1233,7 @@
   (and (symbolp x) (not (null x)) (not (eq x t))
        (let ((s (string-downcase (str x))))
          (and (not (equal s "_")) (not (equal s "t")) (not (equal s "nil"))
+              (or (= (len s) 0) (not (fx= (at s 0) 58)))
               (fx< (string-find s "/" 0) 0)
               (null (xae-dvar-lookup x smap))
               (null (get smap (sym (cat "__t12var:" s))))))))
@@ -1263,18 +1265,22 @@
      (xae-t12-put-vars (cdr vs) (put smap (sym (cat "__t12var:" (string-downcase (str (car (car vs)))))) t)))
     (t (xae-t12-put-vars (cdr vs) smap))))
 
-;; Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-;; pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-;; binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+;; Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+;; type patterns without treating keys, default expressions, or types as binders.
 (def xae-t12-fv-pat-names (stk smap sc)
   (cond
     ((not (pairp stk)) sc)
     ((pairp (car stk))
-     (let ((p (car stk)))
-       (if (or (not (and (symbolp (car p)) (not (null (car p)))))
-               (let ((hs (string-downcase (str (car p))))) (or (equal hs "quote") (equal hs "__xa_vec_lit"))))
-         (xae-t12-fv-pat-names (cdr stk) smap sc)
-         (xae-t12-fv-pat-names (xae-t12-push-elems (cdr p) (cdr stk)) smap sc))))
+     (let* ((p (car stk))
+            (hs (if (and (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))) "")))
+       (cond
+         ((or (equal hs "") (equal hs "quote") (equal hs "__xa_vec_lit"))
+          (xae-t12-fv-pat-names (cdr stk) smap sc))
+         ((equal hs "record")
+          (xae-t12-fv-pat-names (xae-t12e-pat-rec-items (cdr p) (cdr stk)) smap sc))
+         ((and (equal hs ":") (xae-proper-list-p p) (fx= (xae-proper-list-len-loop p 0) 3))
+          (xae-t12-fv-pat-names (cons (nth 1 p) (cdr stk)) smap sc))
+         (t (xae-t12-fv-pat-names (xae-t12-push-elems (cdr p) (cdr stk)) smap sc)))))
     ((xae-t12-fv-pat-var-p (car stk) smap)
      (xae-t12-fv-pat-names (cdr stk) smap (put sc (string-downcase (str (car stk))) t)))
     (t (xae-t12-fv-pat-names (cdr stk) smap sc))))
@@ -1308,7 +1314,8 @@
      (xae-t12-fv-push-clauses (cdr cls) sc mode smap
        (xae-t12-fv-push-body (cdr (car (car cls))) sc (xae-t12-fv-push-body (cdr (car cls)) sc stk))))
     (t (xae-t12-fv-push-clauses (cdr cls) sc mode smap
-         (xae-t12-fv-push-body (cdr (car cls)) (xae-t12-clause-binds (car (car cls)) smap sc) stk)))))
+         (xae-t12e-fv-push-pat-code (car (car cls)) sc smap
+           (xae-t12-fv-push-body (cdr (car cls)) (xae-t12-clause-binds (car (car cls)) smap sc) stk))))))
 
 ;; Pushes the predicates of a refinement spec `(Base b pred ...)`, read through any nullable `(? ...)` wrapper as the
 ;; checks read it (`xae-t12-preds-for`), under the scope extended with its binder, and those of every field spec of an
@@ -1483,6 +1490,16 @@
          (xae-t12-fv-push-bnd-specs sbs sc t smap
            (xae-t12-fv-push-inits-seq sbs sc
              (xae-t12-fv-push-body then-es snsc (xae-t12-fv-push-body else-es sc rem))))))
+      ((or (equal hs "if-match") (equal hs "when-match"))
+       (let* ((pat (xae-t12-nth-or 1 e))
+              (scrut (xae-t12-nth-or 2 e))
+              (rest (xae-t12-tail 3 e))
+              (psc (xae-t12-clause-binds pat smap sc))
+              (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+         (xae-t12e-fv-push-pat-code pat sc smap
+           (cons (cons scrut sc)
+             (xae-t12-fv-push-body then-es psc (xae-t12-fv-push-body else-es sc rem))))))
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xae-t12-fv-push-var-specs bs nsc smap
          (cons (cons (if (pairp (cddr e)) (car (cddr e)) nil) sc)
@@ -2309,6 +2326,16 @@
      (let ((benv (xae-t12-sc-env-add (xae-t12-nth-or 1 x) env)))
        (xae-t12-sc-push-var-specs (xae-t12-nth-or 1 x) benv
          (cons (cons (xae-t12-nth-or 2 x) env) (xae-t12-sc-push-list (xae-t12-tail 3 x) benv stk)) smap)))
+    ((or (equal hs "if-match") (equal hs "when-match"))
+     (let* ((pat (xae-t12-nth-or 1 x))
+            (scrut (xae-t12-nth-or 2 x))
+            (rest (xae-t12-tail 3 x))
+            (penv (cons (xae-t12-clause-binds pat smap (car env)) (cdr env)))
+            (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+       (xae-t12e-sc-push-pat-code pat env smap
+         (cons (cons scrut env)
+           (xae-t12-sc-push-list then-es penv (xae-t12-sc-push-list else-es env stk))))))
     ((equal hs "match") (cons (cons (xae-t12-nth-or 1 x) env) (xae-t12-sc-push-cls (xae-t12-tail 2 x) env stk smap)))
     ((equal hs "recv-match") (xae-t12-sc-push-cls (cdr x) env stk smap))
     ((equal hs "case") (cons (cons (xae-t12-nth-or 1 x) env) (xae-t12-sc-push-case (xae-t12-tail 2 x) env stk)))
@@ -2496,7 +2523,8 @@
     ((xae-t12-recv-after-p (car (car cls)))
      (xae-t12-sc-push-cls (cdr cls) env (xae-t12-sc-push-list (car cls) env stk) smap))
     (t (xae-t12-sc-push-cls (cdr cls) env
-         (xae-t12-sc-push-list (cdr (car cls)) (cons (xae-t12-clause-binds (car (car cls)) smap (car env)) (cdr env)) stk)
+         (xae-t12e-sc-push-pat-code (car (car cls)) env smap
+           (xae-t12-sc-push-list (cdr (car cls)) (cons (xae-t12-clause-binds (car (car cls)) smap (car env)) (cdr env)) stk))
          smap))))
 
 ;; Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
