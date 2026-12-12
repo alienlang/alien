@@ -1552,12 +1552,16 @@
   ;; Pure DAG evaluator with 120-bit ID memoization
   ;; ---------------------------------------------------------------------------
 
-  ;; Evaluates a list of Tensors in order, threading the memo map.
-  (def- eval-tensor-list ((ts (list Tensor)) (memo any) (acc (list Tensor))) -> (pair (list Tensor) any)
-    (if (null ts)
-      (cons (reverse acc) memo)
-      (let* ((res (eval-node (car ts) memo)))
-        (eval-tensor-list (cdr ts) (cdr res) (cons (car res) acc)))))
+  ;; Pushes (nil . t) entries for inputs in reverse so left-to-right input evaluation order is preserved.
+  (def- eval-push-ins ((ins (list Tensor)) (st (list (pair bool Tensor)))) -> (list (pair bool Tensor))
+    (if (null ins) st (eval-push-ins (cdr ins) (cons (cons nil (car ins)) st))))
+
+  ;; Collects already-memoized realized tensors for an op's input list in original order.
+  (def- eval-lookup-ins ((ins (list Tensor)) (memo any) (acc (list Tensor))) -> (list Tensor)
+    (if (null ins)
+      (reverse acc)
+      (let* ((t0 (car ins)) (k (cons (tensor-id-lo t0) (tensor-id-hi t0))))
+        (eval-lookup-ins (cdr ins) memo (cons (get memo k) acc)))))
 
   ;; Recomputes view metadata against the realized source, whose strides may have changed.
   (def- eval-node-view ((x Tensor) (op sym) (src Tensor) (attrs any) (dt sym)) -> Tensor
@@ -1820,35 +1824,42 @@
         (reshape (eval-node-reshape x ins dt))
         (else (realize-with-pvec x (eval-op-buffer x op ins attrs dt))))))
 
-  ;; Evaluates a single Tensor node with O(V+E) 120-bit ID memoization.
-  (def- eval-node ((x Tensor) (memo any)) -> (pair Tensor any)
-    (let* ((key (cons (tensor-id-lo x) (tensor-id-hi x))))
-      (cond
-        ((has memo key) (cons (get memo key) memo))
-        ((tensor-is-pure-p x)
-         (cons x (put memo key x)))
-        ((tensor-is-symbolic-p x)
-         (error "ml-eval-pure: cannot evaluate symbolic tensor"))
-        ((tensor-is-rt-p x)
-         (error "ml-eval-pure: cannot evaluate rt-handle tensor purely"))
-        ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'tag-leaf))
-         (let* ((primal (car (cdr (tensor-node x))))
-                (res (eval-node primal memo)))
-           (cons (car res) (put (cdr res) key (car res)))))
-        ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'op))
-         (let* ((node (tensor-node x))
-                (op (car (cdr node)))
-                (inputs (car (cdr (cdr node))))
-                (attrs (car (cdr (cdr (cdr node)))))
-                (in-res (eval-tensor-list inputs memo '()))
-                (real-ins (car in-res))
-                (memo1 (cdr in-res))
-                (out (eval-op-node x op real-ins attrs)))
-           (cons out (put memo1 key out))))
-        (t (error "ml-eval-pure: unknown tensor node")))))
+  ;; Iterative explicit-stack post-order DAG evaluator with O(V+E) 120-bit ID memoization (O(1) Wasm32 stack).
+  (def- eval-dag-loop ((stack (list (pair bool Tensor))) (memo any)) -> any
+    (if (null stack)
+      memo
+      (let* ((top (car stack))
+             (done-p (car top))
+             (x (cdr top))
+             (rest (cdr stack))
+             (key (cons (tensor-id-lo x) (tensor-id-hi x))))
+        (cond
+          ((has memo key) (eval-dag-loop rest memo))
+          (done-p
+           (let ((node (tensor-node x)))
+             (if (and (pairp node) (eq (car node) 'tag-leaf))
+               (let* ((primal (car (cdr node)))
+                      (pk (cons (tensor-id-lo primal) (tensor-id-hi primal))))
+                 (eval-dag-loop rest (put memo key (get memo pk))))
+               (let* ((op (car (cdr node)))
+                      (inputs (car (cdr (cdr node))))
+                      (attrs (car (cdr (cdr (cdr node)))))
+                      (real-ins (eval-lookup-ins inputs memo '()))
+                      (out (eval-op-node x op real-ins attrs)))
+                 (eval-dag-loop rest (put memo key out))))))
+          ((tensor-is-pure-p x) (eval-dag-loop rest (put memo key x)))
+          ((tensor-is-symbolic-p x) (error "ml-eval-pure: cannot evaluate symbolic tensor"))
+          ((tensor-is-rt-p x) (error "ml-eval-pure: cannot evaluate rt-handle tensor purely"))
+          ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'tag-leaf))
+           (eval-dag-loop (cons (cons nil (car (cdr (tensor-node x)))) (cons (cons t x) rest)) memo))
+          ((and (pairp (tensor-node x)) (eq (car (tensor-node x)) 'op))
+           (eval-dag-loop (eval-push-ins (reverse (car (cdr (cdr (tensor-node x))))) (cons (cons t x) rest)) memo))
+          (t (error "ml-eval-pure: unknown tensor node"))))))
 
-  ;; Evaluates a Tensor or list of Tensors purely in-process with 120-bit ID memoization.
+  ;; Evaluates a Tensor or list of Tensors purely in-process with 120-bit ID memoization (O(1) stack).
   (def ml-eval-pure ((target any)) -> any
     (if (tensor-p target)
-      (car (eval-node target (map)))
-      (car (eval-tensor-list target (map) '())))))
+      (let ((memo (eval-dag-loop (list (cons nil target)) (map))))
+        (get memo (cons (tensor-id-lo target) (tensor-id-hi target))))
+      (let ((memo (eval-dag-loop (eval-push-ins (reverse target) '()) (map))))
+        (eval-lookup-ins target memo '())))))
