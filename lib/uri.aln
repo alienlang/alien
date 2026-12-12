@@ -59,29 +59,19 @@
   ;; Avoid allocating for an entire unchanged input span.
   (def- span ((s str) (lo i64) (hi i64)) -> str
     (cond ((fx= lo hi) "") ((and (fx= lo 0) (fx= hi (len s))) s) (t (sub s lo hi))))
-  ;; Carry-free 7-byte SWAR predicate: true iff all 7 bytes in w are in A-Za-z0-9&'()*+,-./:;= (valid in path and qf).
-  (defmacro swar-qf! (w)
-    `(let ((sq--w ,w))
-       (if (not (fx= (fxand sq--w 36170086419038336) 0)) nil
-         (let* ((sq--ci (fxor sq--w 9042521604759584))
-                (sq--m1 (fxand (fxxor (fx+ sq--ci 1412894000743685) -1)
-                               (fx- (fxor sq--ci 36170086419038336) 27410143614427489)))
-                (sq--m2 (fxand (fxxor (fx+ sq--w 19215358410114116) -1)
-                               (fx- (fxor sq--w 36170086419038336) 10737994405652006)))
-                (sq--m3 (fxxor (fx+ (fxxor sq--w 17237306809072957) 35887507618889599) -1)))
-           (fx= (fxand (fxor (fxor sq--m1 sq--m2) sq--m3) 36170086419038336) 36170086419038336)))))
-  ;; Carry-free 7-byte SWAR predicate: true iff all 7 bytes in w are in A-Za-z0-9.- (valid in reg-name).
-  (defmacro swar-reg! (w)
-    `(let ((sr--w ,w))
-       (if (not (fx= (fxand sr--w 36170086419038336) 0)) nil
-         (let* ((sr--ci (fxor sr--w 9042521604759584))
-                (sr--m1 (fxand (fxxor (fx+ sr--ci 1412894000743685) -1)
-                               (fx- (fxor sr--ci 36170086419038336) 27410143614427489)))
-                (sr--m2 (fxand (fxxor (fx+ sr--w 19780516010411590) -1)
-                               (fx- (fxor sr--w 36170086419038336) 13563782407139376)))
-                (sr--m3 (fxxor (fx+ (fxxor sr--w 12998624806841902) 35887507618889599) -1))
-                (sr--m4 (fxxor (fx+ (fxxor sr--w 12716046006693165) 35887507618889599) -1)))
-           (fx= (fxand (fxor (fxor sr--m1 sr--m2) (fxor sr--m3 sr--m4)) 36170086419038336) 36170086419038336)))))
+  ;; 8-byte u64 SWAR non-match bit-7 mask (nonzero at first non-matching or non-ASCII byte):
+  ;; kind 0 = A-Za-z0-9/ (path/path-nodot), 1 = A-Za-z0-9&'()*+,-./:;= (qf), 2 = A-Za-z0-9.- (reg), 3 = A-Za-z0-9 (rel-seg0).
+  (defmacro swar8-uri-bad (w kind)
+    (let* ((c01 72340172838076673) (c20 (* 32 c01)) (c80 (* 128 c01)) (c7f (* 127 c01))
+           (c1f (* 31 c01)) (c05 (* 5 c01))
+           (lo (cond ((= kind 0) 47) ((= kind 1) 38) ((= kind 2) 45) (t 48)))
+           (hi (if (= kind 1) 61 57))
+           (ex (cond ((= kind 1) 60) ((= kind 2) 47) (t 0)))
+           (rng `(u64-and (u64+ ,w ,(* (- 128 lo) c01)) (u64-not (u64+ ,w ,(* (- 127 hi) c01)))))
+           (rng2 (if (= ex 0) rng `(u64-and ,rng (u64+ (u64-xor ,w ,(* ex c01)) ,c7f)))))
+      `(let* ((__ci (u64-or ,w ,c20))
+              (__al (u64-and (u64+ __ci ,c1f) (u64-not (u64+ __ci ,c05)))))
+         (u64-and (u64-or ,w (u64-not (u64-or __al ,rng2))) ,c80))))
   ;; Carry-free 7-byte SWAR predicate: true iff all 7 bytes in w are ASCII (< 128), not '%', and not A-Z.
   (defmacro swar-lower-nopct! (w)
     `(let ((sl--w ,w))
@@ -89,26 +79,43 @@
             (fx= (fxand (fx- (fxxor sl--w 10455415605503269) 282578800148737) 36170086419038336) 0)
             (fx= (fxand (fxand (fx+ sl--w 17802464409370431) (fxxor (fx+ sl--w 10455415605503269) -1))
                         36170086419038336) 0))))
-  ;; Skip 7-byte chunks of A-Za-z0-9&'()*+,-./:;= (valid in reserved-mode and template literals).
+  ;; Skip 8-byte chunks of A-Za-z0-9&'()*+,-./:;= (valid in reserved-mode and template literals).
   (def- swar-skip-qf ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx<= (fx+ i 7) n) (swar-qf! (bytes-u56-at s i)))
-      (swar-skip-qf s (fx+ i 7) n) i))
-  ;; Skip 7-byte chunks of A-Za-z0-9.- (valid in enc-lut masks 1/4 and query keys/vals).
+    (if (and (fx<= (fx+ i 8) n) (u64= (swar8-uri-bad (bytes-u64-at s i) 1) 0))
+      (swar-skip-qf s (fx+ i 8) n) i))
+  ;; Skip 8-byte chunks of A-Za-z0-9.- (valid in enc-lut masks 1/4 and query keys/vals).
   (def- swar-skip-reg ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx<= (fx+ i 7) n) (swar-reg! (bytes-u56-at s i)))
-      (swar-skip-reg s (fx+ i 7) n) i))
-  ;; Skip 4-byte chunks matching fast-lut! bit mask with single LUT load per byte, finishing exact stop index inline.
+    (if (and (fx<= (fx+ i 8) n) (u64= (swar8-uri-bad (bytes-u64-at s i) 2) 0))
+      (swar-skip-reg s (fx+ i 8) n) i))
+  ;; Define a specialized 8-byte u64 SWAR component scanner with lim8 = len(s)-8 for zero BCE and zero mask dispatch.
+  (defmacro def-scan-swar (name kind mask)
+    `(def- ,name ((s str) (i i64) (hi i64) (lim8 i64)) -> i64
+       (cond
+         ((fx>= i hi) hi)
+         ((fx<= i lim8)
+          (let ((bad (swar8-uri-bad (bytes-u64-at s i) ,kind)))
+            (if (u64= bad 0) (let ((i8 (fx+ i 8))) (if (fx< i8 hi) (,name s i8 hi lim8) hi))
+              (let ((j (fx+ i (fxshr (i64-ctz bad) 3))))
+                (cond ((fx>= j hi) hi) ((fx= (fxand (fast-lut! (byte s j)) ,mask) 0) j) (t (,name s (fx+ j 1) hi lim8)))))))
+         ((fx= (fxand (fast-lut! (byte s i)) ,mask) 0) i)
+         (t (,name s (fx+ i 1) hi lim8)))))
+  ;; Specialized 8-byte u64 SWAR reg-name scanner (mask 8).
+  (def-scan-swar scan-reg-swar 2 8)
+  ;; Specialized 8-byte u64 SWAR dot-free path scanner (mask 2).
+  (def-scan-swar scan-p2-swar 0 2)
+  ;; Skip 8-byte chunks via u64 SWAR (falling back to fast-lut! for rarer RFC 3986 punctuation and tail < 8B from EOF).
   (def- scan-fast-mask ((s str) (i i64) (hi i64) (mask i64)) -> i64
-    (let ((lut (fast-lut-str!)))
+    (let ((n (len s)) (lut (fast-lut-str!)))
       (cond
-        ((fx<= (fx+ i 4) hi)
-         (let* ((w (bytes-u32-at s i))
-                (m0 (byte lut (fxand w 255))) (m1 (byte lut (fxand (fxshr w 8) 255)))
-                (m2 (byte lut (fxand (fxshr w 16) 255))) (m3 (byte lut (fxshr w 24))))
-           (cond ((not (fx= (fxand (fxand (fxand m0 m1) (fxand m2 m3)) mask) 0)) (scan-fast-mask s (fx+ i 4) hi mask))
-                 ((fx= (fxand m0 mask) 0) i) ((fx= (fxand m1 mask) 0) (fx+ i 1))
-                 ((fx= (fxand m2 mask) 0) (fx+ i 2)) (t (fx+ i 3)))))
         ((fx>= i hi) hi)
+        ((fx<= (fx+ i 8) n)
+         (let* ((w (bytes-u64-at s i))
+                (bad (cond ((fx= mask 2) (swar8-uri-bad w 0)) ((fx= mask 8) (swar8-uri-bad w 2))
+                           ((fx= mask 4) (swar8-uri-bad w 1)) (t (swar8-uri-bad w 0)))))
+           (if (u64= bad 0) (let ((i8 (fx+ i 8))) (if (fx< i8 hi) (scan-fast-mask s i8 hi mask) hi))
+             (let ((j (fx+ i (fxshr (i64-ctz bad) 3))))
+               (cond ((fx>= j hi) hi) ((fx= (fxand (byte lut (byte s j)) mask) 0) j)
+                     (t (scan-fast-mask s (fx+ j 1) hi mask)))))))
         ((fx= (fxand (byte lut (byte s i)) mask) 0) i)
         (t (scan-fast-mask s (fx+ i 1) hi mask)))))
   ;; Validate fragment bytes in one pass after '#', recording bit 4 in flags when '%' is seen.
@@ -670,40 +677,61 @@
                  (peel-leading-dots base blo nbhi ref (fx+ i 3) end)))
               (t (values bhi i))))))
 
-  ;; Single-pass zero-subcall RFC 3986 validator for relative ref[rlo..hi): validates path, query, and fragment in one loop.
-  ;; st packs fl (0..15: 1=dot, 8=/..) | sl (16) | in-query (32) | in-frag (64); qf packs q or (q<<27)|f.
+  ;; Single-pass zero-subcall RFC 3986 validator for relative ref[rlo..hi) using 8-byte u64 SWAR (delims checked before LUT).
+  ;; st packs fl (0..3: 1=dot, 2=multi/trail-dot, 8=/..) | sl(16) | in-query(32) | in-frag(64) | single-/./-off(8..23).
   (def- scan-rel-loop ((s str) (rlo i64) (i i64) (hi i64) (qf i64) (st i64)) -> (values bool i64 i64 i64)
-    (if (fx>= i hi)
-      (cond ((fx>= st 64) (values t (fxshr qf 27) (fxand qf 134217727) (fxand st 15)))
-            ((fx>= st 32) (values t qf hi (fxand st 15))) (t (values t hi hi (fxand st 15))))
-      (let* ((lut (fast-lut-str!)) (mask (cond ((fx>= st 32) 4) ((fx= (fxand st 16) 0) 16) (t 2)))
-             (j (cond ((fx<= (fx+ i 4) hi)
-                       (let* ((w (bytes-u32-at s i))
-                              (m0 (byte lut (fxand w 255))) (m1 (byte lut (fxand (fxshr w 8) 255)))
-                              (m2 (byte lut (fxand (fxshr w 16) 255))) (m3 (byte lut (fxshr w 24))))
-                         (cond ((not (fx= (fxand (fxand (fxand m0 m1) (fxand m2 m3)) mask) 0)) -1)
-                               ((fx= (fxand m0 mask) 0) i) ((fx= (fxand m1 mask) 0) (fx+ i 1))
-                               ((fx= (fxand m2 mask) 0) (fx+ i 2)) (t (fx+ i 3)))))
-                      ((not (fx= (fxand (byte lut (byte s i)) mask) 0)) -2) (t i))))
-        (cond
-          ((fx= j -1) (scan-rel-loop s rlo (fx+ i 4) hi qf st))
-          ((fx= j -2) (scan-rel-loop s rlo (fx+ i 1) hi qf st))
-          (t (let ((b (byte s j)))
-               (cond
-                 ((fx>= st 32)
-                  (cond ((and (fx< st 64) (fx= b 35)) (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl qf 27) j) (fxor st 64)))
-                        ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st)) (t (values nil 0 0 0))))
-                 ((fx= b 47) (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor st 16)))
-                 ((fx= b 46)
-                  (let ((dd (if (and (fx> j rlo) (fx= (byte s (fx- j 1)) 47) (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 46)) 8 0)))
-                    (cond ((and (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 47)) (scan-rel-loop s rlo (fx+ j 2) hi qf (fxor st 17)))
-                          ((and (fx< (fx+ j 2) hi) (fx= (byte s (fx+ j 1)) 46) (fx= (byte s (fx+ j 2)) 47))
-                           (scan-rel-loop s rlo (fx+ j 3) hi qf (fxor (fxor st 17) dd)))
-                          (t (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor (fxor st 1) dd))))))
-                 ((fx= b 63) (scan-rel-loop s rlo (fx+ j 1) hi j (fxor st 32)))
-                 ((fx= b 35) (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl j 27) j) (fxor st 64)))
-                 ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st))
-                 (t (values nil 0 0 0)))))))))
+    (let ((n (len s)))
+      (cond
+        ((fx>= i hi)
+         (let ((fl (fxand st 16776975)))
+           (cond ((not (fx= (fxand st 64) 0)) (values t (fxshr qf 27) (fxand qf 134217727) fl))
+                 ((not (fx= (fxand st 32) 0)) (values t qf hi fl)) (t (values t hi hi fl)))))
+        ((not (fx= (fxand st 96) 0))
+         (let ((j (if (fx<= (fx+ i 8) n)
+                    (let ((bad (swar8-uri-bad (bytes-u64-at s i) 1)))
+                      (if (u64= bad 0) (fx+ i 8) (fx+ i (fxshr (i64-ctz bad) 3))))
+                    i)))
+           (cond
+             ((fx>= j hi) (let ((fl (fxand st 16776975)))
+                            (if (not (fx= (fxand st 64) 0)) (values t (fxshr qf 27) (fxand qf 134217727) fl) (values t qf hi fl))))
+             ((fx= j (fx+ i 8)) (scan-rel-loop s rlo j hi qf st))
+             (t (let ((b (byte s j)))
+                  (cond ((and (fx= (fxand st 64) 0) (fx= b 35))
+                         (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl qf 27) j) (fxor st 64)))
+                        ((not (fx= (fxand (fast-lut! b) 4) 0)) (scan-rel-loop s rlo (fx+ j 1) hi qf st))
+                        ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st))
+                        (t (values nil 0 0 0))))))))
+        (t
+         (let ((j (if (fx<= (fx+ i 8) n)
+                    (let* ((w (bytes-u64-at s i))
+                           (bad (if (fx= (fxand st 16) 0) (swar8-uri-bad w 3) (swar8-uri-bad w 0))))
+                      (if (u64= bad 0) (fx+ i 8) (fx+ i (fxshr (i64-ctz bad) 3))))
+                    i)))
+           (cond
+             ((fx>= j hi) (values t hi hi (fxand st 16776975)))
+             ((fx= j (fx+ i 8)) (scan-rel-loop s rlo j hi qf st))
+             (t (let ((b (byte s j)))
+                  (cond
+                    ((fx= b 46)
+                     (let* ((prev-sl (and (fx> j rlo) (fx= (byte s (fx- j 1)) 47)))
+                            (dd (if (and prev-sl (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 46)) 8 0)))
+                       (cond
+                         ((and (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 47))
+                          (let ((nst (cond ((not prev-sl) (fxor st 17))
+                                           ((and (fx< st 256) (fx< (fx- j rlo) 65536))
+                                            (fxor (fxor st 17) (fxshl (fx- j rlo) 8)))
+                                           (t (fxor st 19)))))
+                            (scan-rel-loop s rlo (fx+ j 2) hi qf nst)))
+                         ((and (fx< (fx+ j 2) hi) (fx= (byte s (fx+ j 1)) 46) (fx= (byte s (fx+ j 2)) 47))
+                          (scan-rel-loop s rlo (fx+ j 3) hi qf (fxor (fxor st 17) dd)))
+                         (t (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor (fxor st (if prev-sl 3 1)) dd))))))
+                    ((fx= b 63) (scan-rel-loop s rlo (fx+ j 1) hi j (fxor st 32)))
+                    ((fx= b 35) (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl j 27) j) (fxor st 64)))
+                    ((fx= b 47) (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor st 16)))
+                    ((not (fx= (fxand (fast-lut! b) (if (fx= (fxand st 16) 0) 16 2)) 0))
+                     (scan-rel-loop s rlo (fx+ j 1) hi qf st))
+                    ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st))
+                    (t (values nil 0 0 0)))))))))))
 
   ;; True when byte b terminates a port span (EOF, '/', '?', or '#').
   (def- port-delim? ((b i64)) -> bool (or (fx= b -1) (fx= b 47) (fx= b 63) (fx= b 35)))
@@ -735,7 +763,8 @@
       (if (fx< colon 0) (values nil 0 0 0 0)
         (let ((alo (fx+ colon 3)))
           (if (and (fx< alo hi) (fx= (byte s alo) 91)) (fast-base-host-at s hi colon alo)
-            (let* ((h (scan-fast-mask s alo hi 8)) (b (if (fx< h hi) (byte s h) -1))
+            (let* ((lim8 (fx- (len s) 8))
+                   (h (scan-reg-swar s alo hi lim8)) (b (if (fx< h hi) (byte s h) -1))
                    (h-ok (and (fx> h alo)
                               (let ((lb (byte s (fx- h 1))))
                                 (or (and (not (fx= lb 46)) (fx< (hex-val! lb) 0) (not (fx= (fxor lb 32) 120)))
@@ -745,13 +774,13 @@
                 ((not h-ok) (let ((at (if (fx= b 58) (scan-userinfo-at s h hi) -1)))
                               (if (fx>= at 0) (fast-base-host-at s hi colon (fx+ at 1)) (values nil 0 0 0 0))))
                 ((port-delim? b)
-                 (let ((j (scan-fast-mask s h hi 2)))
+                 (let ((j (scan-p2-swar s h hi lim8)))
                    (if (fx= j hi) (values t h hi hi 0)
                      (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s j hi 0) (values ok h q f fl)))))
                 ((fx= b 58)
                  (let ((pend (fast-port-end s (fx+ h 1) hi)))
                    (if (fx>= pend 0)
-                     (let ((j (scan-fast-mask s pend hi 2)))
+                     (let ((j (scan-p2-swar s pend hi lim8)))
                        (if (fx= j hi) (values t pend hi hi 0)
                          (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s j hi 0) (values ok pend q f fl))))
                      (let ((at (scan-userinfo-at s h hi)))
@@ -800,16 +829,16 @@
     (match (resolve-str-fallback (sub base blo bhi) (sub ref rlo rhi))
       ((res/Ok s) (strbuf-push-str! out s)) ((res/Err _) out)))
 
-  ;; Fast-path span resolver appending resolved URI into out; leaves out untouched on fallback or error.
-  (def- resolve-span-core ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (out !strbuf)) -> !strbuf
+  ;; Fast-path span resolver appending resolved URI into out; when fb is true falls back on decline, else leaves out untouched.
+  (def- resolve-span-core ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (fb bool) (out !strbuf)) -> !strbuf
     (let ((bn (fx- bhi blo)) (rn (fx- rhi rlo)))
-      (if (or (fx> bn 65536) (fx> rn 65536)) out
+      (if (or (fx> bn 65536) (fx> rn 65536)) (if fb (resolve-span-fb base blo bhi ref rlo rhi out) out)
         (bind ((bok bool) (baend i64) (bq i64) (bf i64) (bfl i64)) (fast-parse-base-span base blo bhi)
           (if (or (not bok) (and (fx>= rn 2) (fx= (byte ref rlo) 47) (fx= (byte ref (fx+ rlo 1)) 47)))
-            out
+            (if fb (resolve-span-fb base blo bhi ref rlo rhi out) out)
             (bind ((rok bool) (rq i64) (rf i64) (rfl i64)) (scan-rel-loop ref rlo rlo rhi 0 0)
               (cond
-                ((not rok) out)
+                ((not rok) (if fb (resolve-span-fb base blo bhi ref rlo rhi out) out))
                 ((fx= rq rlo)
                  (let ((bcut (if (fx< rlo rf) bq bf)))
                    (if (fx> (fx+ (fx- bcut blo) rn) 65536) out
@@ -825,24 +854,40 @@
                 (t (let* ((dir-end (if (fx= bq baend) baend (after-last-in base 47 baend (fx- bq 1))))
                           (bcut (if (fx> dir-end baend) (fx- dir-end 1) baend)))
                      (if (and (not (fx= bfl 0)) (fx> bcut baend) (fx>= (bytes-find-byte-in base baend bcut 46) 0))
-                       out
-                       (bind ((pbhi i64) (ri i64)) (peel-leading-dots base baend bcut ref rlo rq)
+                       (if fb (resolve-span-fb base blo bhi ref rlo rhi out) out)
+                       (bind ((pbhi i64) (ri i64))
+                         (cond
+                           ((not (fx= (byte ref rlo) 46)) (values bcut rlo))
+                           ((and (fx>= (fx- rq rlo) 3) (fx= (byte ref (fx+ rlo 1)) 46) (fx= (byte ref (fx+ rlo 2)) 47)
+                                 (or (fx= (fx+ rlo 3) rq) (not (fx= (byte ref (fx+ rlo 3)) 46))))
+                            (values (pop-base-seg base baend bcut) (fx+ rlo 3)))
+                           (t (peel-leading-dots base baend bcut ref rlo rq)))
                          (let ((rem (fx- rq ri)))
                            (cond ((or (fx= rem 0) (and (fx= rem 1) (fx= (byte ref ri) 46)))
                                   (push-dir-tail base blo pbhi ref rq rhi out))
                                  ((and (fx= rem 2) (fx= (byte ref ri) 46) (fx= (byte ref (fx+ ri 1)) 46))
                                   (push-dir-tail base blo (pop-base-seg base baend pbhi) ref rq rhi out))
                                  ((and (fx= (fxand rfl 8) 0) (fx<= (fx+ (fx+ (fx- pbhi blo) 1) (fx- rhi ri)) 65536))
-                                  (let (((out !strbuf) (strbuf-push-byte! (strbuf-push-slice! out base blo pbhi) 47)))
-                                    (if (fx= (fxand rfl 1) 0) (strbuf-push-slice! out ref ri rhi)
-                                      (push-skip-dot-segs ref ri ri rq rhi out))))
+                                  (let* (((out !strbuf) (if (and (fx< pbhi bq) (fx= (byte base pbhi) 47))
+                                                          (strbuf-push-slice! out base blo (fx+ pbhi 1))
+                                                          (strbuf-push-byte! (strbuf-push-slice! out base blo pbhi) 47)))
+                                         (doff (fxshr rfl 8)) (dpos (fx+ rlo doff)))
+                                    (cond
+                                      ((and (fx= (fxand rfl 2) 0) (or (fx= doff 0) (fx<= dpos ri)))
+                                       (strbuf-push-slice! out ref ri rhi))
+                                      ((and (fx= (fxand rfl 2) 0) (fx> dpos ri))
+                                       (let* ((e (fx- dpos 1)) (k (fx- e ri))
+                                              ((out !strbuf) (cond ((fx<= k 0) out)
+                                                                   ((fx= k 4) (strbuf-push-u32! out (bytes-u32-at ref ri)))
+                                                                   (t (strbuf-push-slice! out ref ri e)))))
+                                         (strbuf-push-slice! out ref (fx+ dpos 1) rhi)))
+                                      (t (push-skip-dot-segs ref ri ri rq rhi out)))))
                                  (t (push-dot-resolved base blo baend pbhi ref ri rq rhi t out)))))))))))))))
 
   ;; Resolve base[blo..bhi) against ref[rlo..rhi) directly into affine builder out with zero intermediate allocations.
   (def uri-resolve-span-into! ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (out !strbuf)) -> !strbuf
     (if (and (fx>= blo 0) (fx<= blo bhi) (fx<= bhi (len base)) (fx>= rlo 0) (fx<= rlo rhi) (fx<= rhi (len ref)))
-      (let* ((n0 (strbuf-len out)) ((out !strbuf) (resolve-span-core base blo bhi ref rlo rhi out)))
-        (if (fx> (strbuf-len out) n0) out (resolve-span-fb base blo bhi ref rlo rhi out)))
+      (resolve-span-core base blo bhi ref rlo rhi t out)
       out))
 
   ;; Fast-path string-to-string resolution reusing resolve-span-core without double fallback on error.
@@ -850,7 +895,7 @@
     (let ((bn (len base)) (rn (len ref)))
       (if (or (fx> bn 65536) (fx> rn 65536))
         (resolve-str-fallback base ref)
-        (let (((out !strbuf) (resolve-span-core base 0 bn ref 0 rn (strbuf-new (fx+ (fx+ bn rn) 2)))))
+        (let (((out !strbuf) (resolve-span-core base 0 bn ref 0 rn nil (strbuf-new (fx+ (fx+ bn rn) 2)))))
           (if (fx> (strbuf-len out) 0) (res/Ok (strbuf-to-str out)) (resolve-str-fallback base ref))))))
 
   ;; Append scheme://[user@]host[:port] of an absolute hierarchical base into an affine strbuf.
@@ -1156,7 +1201,6 @@
   (def- q-scan ((s str) (i i64) (end i64) (mask i64)) -> i64
     (if (or (fx>= i end) (fx= (fxand (q-lut! (byte s i)) mask) 0)) i
       (q-scan s (fx+ i 1) end mask)))
-
   ;; Decode and validate a query key or value containing '%' or '+' into one strbuf; returns (str-or-nil, stop-offset).
   (def- q-decode-tail ((s str) (i i64) (end i64) (mask i64) (stop-eq bool) (form bool) (out !strbuf)) -> (values (? str) i64)
     (let* ((b (byte s i))
@@ -1176,7 +1220,6 @@
               (cond ((or (fx= c 38) (and stop-eq (fx= c 61))) (values (strbuf-to-str out) j))
                     ((or (fx= c 37) (and form (fx= c 43))) (q-decode-tail s j end mask stop-eq form out))
                     (t (values nil j)))))))))
-
   ;; Inline query value scanner after '=' for query-scan-fast and q-scan-enc-key.
   (defmacro q-val! (s key v0 end form kmask vmask rev)
     `(let* ((qv--v0 ,v0) (qv--k (q-scan ,s qv--v0 ,end ,vmask)))
@@ -1192,7 +1235,6 @@
               (if (null qv--val) (bad "invalid query syntax")
                 (query-scan-fast ,s (fx+ qv--stop 1) ,end ,form ,kmask ,vmask (cons (cons ,key qv--val) ,rev))))))
          (t (bad "invalid query syntax")))))
-
   ;; Single-pass RFC 3986 query validation, splitting on '&'/'=', and decoding keys/values (self-tail-recursive).
   (def- query-scan-fast ((s str) (i i64) (end i64) (form bool) (kmask i64) (vmask i64) (rev QueryPairs)) -> (res/Result QueryPairs str)
     (cond
@@ -1215,7 +1257,6 @@
                      (query-scan-fast s (fx+ kstop 1) end form kmask vmask (cons (cons key (if form "" nil)) rev)))
                     (t (q-val! s key (fx+ kstop 1) end form kmask vmask rev))))))
              (t (bad "invalid query syntax")))))))
-
   ;; Decode an ordered query. Pass 'form for HTML form data or 'rfc3986 for literal plus and bare names.
   (def (uri-query-parse a m) ((raw a) (mode m)) -> (res/Result QueryPairs str)
     (let ((s (erase-any! raw)))
@@ -1223,17 +1264,14 @@
             ((not (and (stringp s) (fx<= (len s) 65536))) (bad "expected a query of at most 65536 bytes"))
             (t (let ((form (eq mode 'form)))
                  (query-scan-fast s 0 (len s) form (if form 1 2) (if form 4 8) nil))))))
-
   ;; Mark out with a single NUL byte sentinel to abort an affine strbuf encoder without allocating.
   (def- fail-sb! ((out !strbuf)) -> !strbuf
     (strbuf-push-byte! (strbuf-clear! out) 0))
-
   ;; Push a validated literal string into out, using inline byte push for 1-byte strings.
   (defmacro push-lit! (out s n)
     `(cond ((fx= ,n 0) ,out)
            ((fx= ,n 1) (strbuf-push-byte! ,out (byte ,s 0)))
            (t (strbuf-push-str! ,out ,s))))
-
   ;; Single-pass self-looping query encoder: validates pair shapes, NUL bytes, and 65,536-byte cap in one strbuf.
   (def- (query-encode-1pass a) ((raw-xs a) (mask i64) (form bool) (rem i64) (first bool) (out !strbuf)) -> !strbuf
     (let ((xs (erase-any! raw-xs)))
@@ -1271,13 +1309,11 @@
                               (form (if (fx< r1 1) (fail-sb! out)
                                       (query-encode-1pass rest mask form (fx- r1 1) nil (strbuf-push-byte! out 61))))
                               (t (query-encode-1pass rest mask form r1 nil out)))))))))))))))
-
   ;; Restore out to its first start-len bytes on error without affecting the hot path.
   (def- strbuf-rewind! ((out !strbuf) (start-len i64)) -> !strbuf
     (if (fx= start-len 0) (strbuf-clear! out)
       (let ((snap (strbuf-to-str out)))
         (strbuf-push-slice! (strbuf-new (fx+ start-len 16)) snap 0 start-len))))
-
   ;; Stream-validate, decode, and re-encode form query s[i..hi) directly into out (zero intermediate pairs/strings).
   ;; state: 0=between pairs, 1=in key, 2=in value. Appends term-b (>= 0) on success; rewinds out to s0 on error.
   (def- q-reencode-form-loop ((s str) (i i64) (hi i64) (st i64) (first bool) (rem i64) (tb i64) (s0 i64) (out !strbuf)) -> !strbuf
@@ -1325,7 +1361,6 @@
                     (if (fx= run 1) (strbuf-push-byte! out b) (strbuf-push-slice! out s i j))))))
              ((fx< rem 3) (strbuf-rewind! out s0))
              (t (q-reencode-form-loop s (fx+ i 1) hi st nil (fx- rem 3) tb s0 (push-escape! out b))))))))
-
   ;; Validate, form-decode, and form-reencode query span s[lo..hi) directly into out followed by term-byte (>=0).
   ;; Preserves prior bytes of out (restored to entry length) on syntax or 65,536-byte limit error.
   (def uri-query-reencode-form-into! ((s str) (lo i64) (hi i64) (term-byte i64) (out !strbuf)) -> !strbuf
@@ -1333,7 +1368,6 @@
       (if (and (fx>= lo 0) (fx<= lo hi) (fx<= hi (len s)) (fx<= (fx- hi lo) 65536))
         (q-reencode-form-loop s lo hi 0 t 65536 term-byte s0 out)
         out)))
-
   ;; Encode an ordered pair list in one pass, enforcing shape and exact 65,536-byte budget.
   (def (uri-query-encode a m) ((raw a) (mode m)) -> (res/Result str str)
     (if (not (or (eq mode 'form) (eq mode 'rfc3986))) (bad "expected query mode 'form or 'rfc3986")
@@ -1343,7 +1377,6 @@
         (if (and (fx= (len s) 1) (fx= (byte s 0) 0))
           (bad "invalid query pairs or output exceeds 65536 bytes")
           (res/Ok s)))))
-
   ;; Check RFC 3629 sequence width without reading beyond the supplied end.
   (def- utf-width ((s str) (i i64) (end i64) (b i64)) -> i64
     (if (fx< b 128) 1
@@ -1355,11 +1388,9 @@
                      (fx<= c (cond ((fx= b 237) 159) ((fx= b 244) 143) (t 191)))
                      (or (fx< k 3) (fx= 128 (fxand 192 (byte s (fx+ i 2)))))
                      (or (fx< k 4) (fx= 128 (fxand 192 (byte s (fx+ i 3)))))) k 0))))))
-
   ;; Unpack the continuation groups of a validated UTF-8 scalar.
   (def- utf-value ((s str) (i i64) (end i64) (cp i64)) -> i64
     (if (fx= i end) cp (utf-value s (fx+ i 1) end (fxor (fxshl cp 6) (fxand (byte s i) 63)))))
-
   ;; Append a validated Unicode scalar in its shortest UTF-8 spelling into out.
   (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
     (cond ((fx< cp 128) (strbuf-push-byte! out cp))
@@ -1372,7 +1403,6 @@
           (t (strbuf-push-u32! out
                (fxor (fxor (fxor 240 (fxshr cp 18)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
                      (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
-
   ;; Decode at most 63 scalars into an affine i64-vec, write basic ASCII into out, and tail-call puny-emit.
   (def- puny-input ((s str) (i i64) (slen i64) (total i64) (basic i64) (cps !i64-vec) (out !strbuf)) -> !strbuf
     (cond ((fx= i slen)
@@ -1387,26 +1417,21 @@
                           (if (fx= k 0) (fail-sb! out)
                             (let* ((end (fx+ i k)) (cp (utf-value s (fx+ i 1) end (fxand b (fxshr 127 k)))))
                               (puny-input s end slen (fx+ total 1) basic (i64-vec-set cps total cp) out))))))))))
-
   ;; The Bootstring threshold is clamped to [tmin, tmax] for every digit.
   (def- puny-threshold ((k i64) (bias i64)) -> i64
     (let ((d (fx- k bias))) (cond ((fx< d 1) 1) ((fx> d 26) 26) (t d))))
-
   ;; Repeatedly divide out large deltas before applying RFC 3492's skew.
   (def- puny-shrink ((d i64) (k i64)) -> i64
     (if (fx> d 455) (puny-shrink (fx/ d 35) (fx+ k 36))
       (fx+ k (fx/ (fx* 36 d) (fx+ d 38)))))
-
   ;; Adapt the bias after the first or subsequent non-basic scalar.
   (def- puny-bias ((delta i64) (points i64) (first bool)) -> i64
     (let ((d (fx/ delta (if first 700 2)))) (puny-shrink (fx+ d (fx/ d points)) 0)))
-
   ;; Find the next distinct non-ASCII scalar in numeric order across cps[idx..count).
   (def- puny-min ((cps i64-vec) (idx i64) (count i64) (n i64) (best i64)) -> i64
     (if (fx= idx count) best
       (let ((v (i64-vec-ref cps idx)))
         (puny-min cps (fx+ idx 1) count n (if (and (fx>= v n) (fx< v best)) v best)))))
-
   ;; Emit one generalized variable-length integer directly into out, clearing out if 256-byte limit is exceeded.
   (def- puny-digits ((q i64) (bias i64) (k i64) (out !strbuf)) -> !strbuf
     (if (fx>= (strbuf-len out) 256) (strbuf-clear! out)
@@ -1416,7 +1441,6 @@
           (let* ((base (fx- 36 threshold)) (x (fx- q threshold)) (d (fx+ threshold (fxmod x base))))
             (puny-digits (fx/ x base) bias (fx+ k 36)
               (strbuf-push-byte! out (if (fx< d 26) (fx+ d 97) (fx+ d 22)))))))))
-
   ;; Visit all occurrences of the current scalar in source order, then tail-call puny-emit for the next scalar.
   (def- puny-matches ((cps i64-vec) (idx i64) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64)
                       (out !strbuf)) -> !strbuf
@@ -1431,7 +1455,6 @@
                             (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2))
                             (puny-matches cps (fx+ idx 1) count n (fx+ h 1) b 0
                               (puny-bias delta (fx+ h 1) (fx= h b)) out)))))))))
-
   ;; Process scalars in ascending order, checking multiplication before adding a code-point gap.
   (def- puny-emit ((cps i64-vec) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64) (out !strbuf)) -> !strbuf
     (if (fx= h count) out
@@ -1439,7 +1462,6 @@
         (if (or (fx> delta 2147483647) (fx> gap (fx/ (fx- 2147483647 delta) (fx+ h 1))))
           (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 1))
           (puny-matches cps 0 count m h b (fx+ delta (fx* gap (fx+ h 1))) bias out)))))
-
   ;; Raw RFC 3492 Bootstring, with one-label bounds and no nameprep or case mapping.
   (def (punycode-encode a) ((raw a)) -> (res/Result str str)
     (let ((s (erase-any! raw)))
@@ -1452,14 +1474,12 @@
                   ((fx= (byte res-s 1) 1) (bad "Punycode integer overflow"))
                   (t (bad "Punycode output or integer exceeds limit")))
             (res/Ok res-s))))))
-
   ;; Decode a digit case insensitively; optional RFC case annotations are not interpreted.
   (def- puny-value ((b i64)) -> i64
     (let ((c (fxor b 32)))
       (cond ((and (fx>= c 97) (fx<= c 122)) (fx- c 97))
             ((and (fx>= b 48) (fx<= b 57)) (fx- b 22))
             (t -1))))
-
   ;; Read a generalized integer, guarding both multiplication and addition before they happen.
   (def- puny-read-int ((s str) (i i64) (k i64) (w i64) (value i64) (bias i64)) -> (values i64 i64)
     (if (fx>= i (len s)) (values -1 -1)
@@ -1468,17 +1488,14 @@
               ((fx< d threshold) (values (fx+ i 1) (fx+ value (fx* d w))))
               ((fx> w (fx/ (fx- 2147483647 0) base)) (values -1 -1))
               (t (puny-read-int s (fx+ i 1) (fx+ k 36) (fx* w base) (fx+ value (fx* d w)) bias))))))
-
   ;; Shift decoded scalars v[pos..j-1] right by one slot in place to make room at pos.
   (def- puny-shift ((v !i64-vec) (pos i64) (j i64)) -> !i64-vec
     (if (fx<= j pos) v
       (puny-shift (i64-vec-set v j (i64-vec-ref v (fx- j 1))) pos (fx- j 1))))
-
   ;; Append decoded scalar vector v[0..size) as UTF-8 into out, returning out for zero-copy freeze.
   (def- puny-output ((v i64-vec) (i i64) (size i64) (out !strbuf)) -> !strbuf
     (if (fx= i size) out
       (puny-output v (fx+ i 1) size (push-utf8 out (i64-vec-ref v i)))))
-
   ;; Reconstruct each scalar and insertion index from the next encoded delta in place.
   (def- puny-decode-tail ((s str) (j i64) (n i64) (i i64) (bias i64) (size i64) (first bool) (v !i64-vec))
     -> (res/Result str str)
@@ -1493,14 +1510,12 @@
                      (bad "Punycode scalar outside Unicode")
                      (puny-decode-tail s next cp (fx+ pos 1) (puny-bias (fx- val i) points first)
                        points nil (i64-vec-set (puny-shift v pos size) pos cp)))))))))
-
   ;; Basic characters before the last delimiter must all be ASCII and non-NUL.
   (def- puny-basic ((s str) (j i64) (end i64) (v !i64-vec)) -> (res/Result str str)
     (if (fx= j end) (puny-decode-tail s (if (fx= end 0) 0 (fx+ end 1)) 128 0 72 end t v)
       (let ((b (byte s j)))
         (if (or (fx= b 0) (fx>= b 128)) (bad "invalid Punycode basic byte")
           (puny-basic s (fx+ j 1) end (i64-vec-set v j b))))))
-
   ;; Decode raw Bootstring only; reject malformed digits, invalid scalars and overlong labels.
   (def (punycode-decode a) ((raw a)) -> (res/Result str str)
     (let ((s (erase-any! raw)))
@@ -1509,7 +1524,6 @@
           (if (fx<= basic 63) (puny-basic s 0 basic (i64-vec-make (if (fx< slen 63) slen 63) 0))
             (bad "Punycode has too many basic scalars")))
         (bad "expected at most 256 Punycode bytes"))))
-
   ;; Require LDH for every ASCII byte of a DNS label and valid UTF-8 for other bytes.
   (def- label-body? ((s str) (i i64) (n i64) (unicode bool)) -> bool
     (if (fx= i n) t
@@ -1520,26 +1534,22 @@
               (label-body? s (fx+ i 1) n unicode)))
           (let ((k (if unicode (utf-width s i n b) 0)))
             (and (fx> k 0) (label-body? s (fx+ i k) n unicode)))))))
-
   ;; Apply structural DNS restrictions; Unicode validity here is not an IDNA registration policy.
   (def- dns-label? ((s str) (unicode bool)) -> bool
     (let ((n (len s)))
       (and (fx> n 0) (not (fx= (byte s 0) 45)) (not (fx= (byte s (fx- n 1)) 45)) (label-body? s 0 n unicode))))
-
   ;; Check that every byte in s[i..j) is lowercase ASCII LDH (a-z, 0-9, '-').
   (def- ascii-plain-body? ((s str) (i i64) (j i64)) -> bool
     (if (fx= i j) t
       (let ((b (byte s i)))
         (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (ascii-plain-body? s (fx+ i 1) j)))))
-
   ;; True when s[i..j) is a valid lowercase ASCII LDH label (1..63 bytes, not starting with "xn--").
   (def- ascii-plain-label? ((s str) (i i64) (j i64)) -> bool
     (let ((n (fx- j i)))
       (and (fx> n 0) (fx<= n 63) (not (fx= (byte s i) 45)) (not (fx= (byte s (fx- j 1)) 45))
         (not (and (fx>= n 4) (string-eq-at s i "xn--")))
         (ascii-plain-body? s i j))))
-
   ;; Fast check for an already canonical lowercase ASCII hostname without ACE labels.
   (def- plain-ascii-domain? ((s str) (i i64) (n i64) (left i64)) -> bool
     (if (fx= i n) t
@@ -1548,7 +1558,6 @@
           (let* ((dot (fx< j n))
                  (rest (fx- left (fx+ (fx- j i) (if (and dot (fx< (fx+ j 1) n)) 1 0)))))
             (and (fx>= rest 0) (if dot (plain-ascii-domain? s (fx+ j 1) n rest) t)))))))
-
   ;; Recognize ACE case insensitively and require a canonical, non-ASCII round trip.
   (def- decode-alabel ((s str)) -> (res/Result str str)
     (match (punycode-decode (span s 4 (len s)))
@@ -1561,7 +1570,6 @@
            ((res/Ok again)
             (if (and (fx= (len s) (fx+ 4 (len again))) (string-eq-at s 4 again))
               (res/Ok text) (bad "noncanonical ACE label"))))))))
-
   ;; DNS names use ASCII lowercase and validate an already encoded A-label rather than double-encoding it.
   (def- convert-label ((s str) (decode bool)) -> (res/Result str str)
     (if (not (dns-label? s (not decode))) (bad "invalid DNS label")
@@ -1579,7 +1587,6 @@
           (ace-pfx
            (match (decode-alabel text) ((res/Err e) (res/Err e)) ((res/Ok u) (res/Ok (if decode u text)))))
           (t (res/Ok text))))))
-
   ;; Account for each ASCII separator and DNS label, including an optional terminal root dot.
   (def- domain-loop ((s str) (i i64) (n i64) (decode bool) (left i64) (out !strbuf)) -> (res/Result str str)
     (if (fx= i n)
@@ -1606,7 +1613,6 @@
                   ((fx< rest 0) (bad "ASCII hostname exceeds 253 bytes"))
                   (dot (domain-loop s (fx+ j 1) n decode rest (strbuf-push-byte! (strbuf-push-str! out text) 46)))
                   (t (res/Ok (strbuf-to-str (strbuf-push-str! out text)))))))))))))
-
   ;; Apply RFC 3492 ACE conversion label by label. No Unicode normalization or IDNA mapping tables.
   (def (idna-to-ascii a) ((hostname a)) -> (res/Result str str)
     (let ((s (erase-any! hostname)))
@@ -1615,7 +1621,6 @@
           (if (plain-ascii-domain? s 0 n 253) (res/Ok s)
             (domain-loop s 0 n nil 253 (strbuf-new (fx+ n 16)))))
         (bad "expected a bounded nonempty hostname"))))
-
   ;; Decode canonical A-labels in a DNS hostname, preserving the optional root dot.
   (def (idna-to-unicode a) ((hostname a)) -> (res/Result str str)
     (let ((s (erase-any! hostname)))
@@ -1624,24 +1629,19 @@
           (if (plain-ascii-domain? s 0 n 253) (res/Ok s)
             (domain-loop s 0 n t 253 (strbuf-new (fx+ n 16)))))
         (bad "expected a bounded nonempty ASCII hostname"))))
-
   ;; A token is either a literal or an expression with validated name/modifier pairs.
   (struct TemplateToken (literal (? str)) (op sym) (specs (list (pair str i64))))
-
   ;; Keep a parsed program of literal strings and expression pairs; the constructor is private.
   (struct UriTemplate (tokens (list TemplateToken)))
-
   ;; Detect parsed templates by their nominal tag, without trusting the contents of the program.
   (def (uri-template-p a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 2) (uritemplate-p x)))
-
   ;; URI Template grammar permits RFC 3987 ucschar and iprivate, excluding noncharacters.
   (def- iri-literal? ((cp i64)) -> bool
     (or (and (fx>= cp 160) (fx<= cp 55295)) (and (fx>= cp 57344) (fx<= cp 64975))
       (and (fx>= cp 65008) (fx<= cp 65519))
       (and (fx>= cp 65536) (fx<= cp 1114109) (fx<= (fxand cp 65535) 65533)
         (or (fx< cp 917504) (fx>= cp 921600)))))
-
   ;; Self-tail-recursive SWAR + scalar scan for pure-ASCII valid template literal bytes (O(1) Wasm32 stack).
   (def- template-lit-ascii-go ((s str) (i i64) (n i64) (swar bool)) -> i64
     (let ((p (if swar (swar-skip-qf s i n) i)))

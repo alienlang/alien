@@ -165,6 +165,9 @@
     ((not (noncanonical-tail-sweep 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"))
      "FAIL: exhaustive noncanonical trailing bits")
-    ((not (byte-corruption-loop 0 "AAAAAAAAAAAAAAAAAAAAAAAA" "AAAA")) "FAIL: 256-byte fast-path corruption")
+    ((not (byte-corruption-loop 0 "AAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAA")) "FAIL: 256-byte fast-path w0 corruption")
+    ((not (byte-corruption-loop 0 "AAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAA")) "FAIL: 256-byte fast-path w1 corruption")
+    ((not (byte-corruption-loop 0 "AAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAA")) "FAIL: 256-byte fast-path w2 corruption")
+    ((not (byte-corruption-loop 0 "AAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAA")) "FAIL: 256-byte fast-path w3 corruption")
     ((not (large-tests)) "FAIL: large 65 KiB round trip")
     (t "ALL_TESTS_PASSED")))

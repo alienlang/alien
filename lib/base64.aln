@@ -97,27 +97,29 @@
          (u64-or (u64-or (u64 __c0) (u64-shl (u64 __c1) 16))
                  (u64-or (u64-shl (u64 __c2) 32) (u64-shl (u64 __c3) 48))))))
 
-  ;; Compute four packed 14-bit even u16 table offsets in parallel from an 8-byte ASCII word.
+  ;; Compute four packed 14-bit even u16 table offsets in parallel from a verified-ASCII 8-byte word (bit 7 == 0 in all lanes):
+  ;; adding the low byte of each 16-bit lane doubles c0 without carrying into c1, yielding (c1 << 8) | (c0 << 1) in 3 ops.
   (defmacro dec8-idx (w)
-    (let ((m0 (* 254 281479271743489))
-          (m1 (* 32512 281479271743489)))
-      `(u64-or (u64-and (u64-shl ,w 1) ,m0) (u64-and ,w ,m1))))
+    (let ((m0 (* 255 281479271743489)))
+      `(u64+ ,w (u64-and ,w ,m0))))
 
   ;; High-bit mask across 8 bytes (0x8080808080808080) for single-op ASCII validation.
   (defmacro hi8-mask ()
     (* 128 72340172838076673))
 
-  ;; Decode 8 ASCII Base64 bytes into 6 LE output bytes (in bits 0..47) using four 14-bit u16 LUT lookups and u64-bswap.
-  (defmacro dec8-14-step (tbl w b-var e-var prev-e body)
+  ;; Decode 8 ASCII Base64 bytes into 6 LE output bytes (in bits 0..47) using four 14-bit u16 LUT lookups and u64-bswap,
+  ;; validating immediately so lookup temporaries die before the next word (zero stack spills).
+  (defmacro dec8-14-check (tbl w b-var fail-expr body)
     `(let* ((__ix (dec8-idx ,w))
             (__p0 (u64 (bytes-u16-at ,tbl (u64-and __ix 32766))))
             (__p1 (u64 (bytes-u16-at ,tbl (u64-and (u64-shr __ix 16) 32766))))
             (__p2 (u64 (bytes-u16-at ,tbl (u64-and (u64-shr __ix 32) 32766))))
-            (__p3 (u64 (bytes-u16-at ,tbl (u64-and (u64-shr __ix 48) 32766))))
-            (,e-var (u64-or ,prev-e (u64-or (u64-or __p0 __p1) (u64-or __p2 __p3))))
-            (,b-var (u64-bswap (u64-or (u64-or (u64-shl __p0 52) (u64-shl __p1 40))
-                                       (u64-or (u64-shl __p2 28) (u64-shl __p3 16))))))
-       ,body))
+            (__p3 (u64 (bytes-u16-at ,tbl (u64-and (u64-shr __ix 48) 32766)))))
+       (if (u64>= (u64-or (u64-or __p0 __p1) (u64-or __p2 __p3)) 32768)
+         ,fail-expr
+         (let ((,b-var (u64-bswap (u64-or (u64-or (u64-shl __p0 52) (u64-shl __p1 40))
+                                          (u64-or (u64-shl __p2 28) (u64-shl __p3 16))))))
+           ,body))))
 
   ;; Decode one 4-byte quantum from the low half of 8-byte word w using four 1 KiB u32 tables.
   (defmacro dec-q4-lo-u64 (t0 t1 t2 t3 w)
@@ -159,22 +161,24 @@
   (def-enc-fill48 base64-enc-url-fill48 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
   ;; Standard Base64 32->24 hot decoder loop using 14-bit 2-char u16 LUT and three strbuf-push-u64! stores.
-  ;; Exits before the final store on any non-ASCII or invalid byte so caller detects failure via strbuf-len.
+  ;; Checks ASCII high bits and validates each 8-byte word before loading the next busy word (zero stack spills).
   (def- base64-dec-std-fill32 ((s str) (out !strbuf) (i i64) (lim i64)) -> !strbuf
     (if (fx>= i lim) out
       (let* ((tbl (make-dec14-u16 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
-             (w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
-             (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24))))
-        (if (not (u64= (u64-and (u64-or (u64-or w0 w1) (u64-or w2 w3)) (hi8-mask)) 0)) out
-          (dec8-14-step tbl w0 b0 e0 0
-            (dec8-14-step tbl w1 b1 e1 e0
-              (let (((out !strbuf) (strbuf-push-u64! out (u64-or b0 (u64-shl b1 48)))))
-                (dec8-14-step tbl w2 b2 e2 e1
-                  (let (((out !strbuf) (strbuf-push-u64! out (u64-or (u64-shr b1 16) (u64-shl b2 32)))))
-                    (dec8-14-step tbl w3 b3 e3 e2
-                      (if (u64>= e3 32768) out
-                        (base64-dec-std-fill32 s (strbuf-push-u64! out (u64-or (u64-shr b2 32) (u64-shl b3 16)))
-                                               (fx+ i 32) lim))))))))))))
+             (w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8))))
+        (if (not (u64= (u64-and (u64-or w0 w1) (hi8-mask)) 0)) out
+          (dec8-14-check tbl w0 b0 out
+            (dec8-14-check tbl w1 b1 out
+              (let* (((out !strbuf) (strbuf-push-u64! out (u64-or b0 (u64-shl b1 48))))
+                     (w2 (bytes-u64-at s (fx+ i 16))))
+                (if (not (u64= (u64-and w2 (hi8-mask)) 0)) out
+                  (dec8-14-check tbl w2 b2 out
+                    (let* (((out !strbuf) (strbuf-push-u64! out (u64-or (u64-shr b1 16) (u64-shl b2 32))))
+                           (w3 (bytes-u64-at s (fx+ i 24))))
+                      (if (not (u64= (u64-and w3 (hi8-mask)) 0)) out
+                        (dec8-14-check tbl w3 b3 out
+                          (base64-dec-std-fill32 s (strbuf-push-u64! out (u64-or (u64-shr b2 32) (u64-shl b3 16)))
+                                                 (fx+ i 32) lim)))))))))))))
 
   ;; Base64url 32->24 hot decoder loop using four compact 1 KiB u32 tables and three strbuf-push-u64! stores.
   (def- base64-dec-url-fill32 ((s str) (out !strbuf) (i i64) (lim i64)) -> !strbuf
