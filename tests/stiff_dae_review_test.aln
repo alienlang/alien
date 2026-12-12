@@ -289,9 +289,74 @@
                   (exact-radau? r2 0.01 0.01 3 0)
                   (match r3 ((r/Err e) (equal e "radau: step underflow")) ((r/Ok _) nil)))))) nil)))
 
+;; Helper taking y directly to verify define-radau passes a real disjoint length-n f64-vec (no y->dst rewrite).
+(def- radau-sum2 ((y f64-vec)) -> f64
+  (if (fx= (f64-vec-len y) 2) (f64+ (f64-vec-ref y 0) (f64-vec-ref y 1)) (f64/ 0.0 0.0)))
+
+;; Tests M2: uses (f64-vec-len y), helper call on y, writes dst[0] BEFORE reading y[1], and shadows y in inner let.
+(rad/define-radau direct-decay2 (_t y yo dst do)
+  (let* ((d1 (f64-vec-set dst do (f64* -2.0 (f64-vec-ref y yo))))
+         (s (radau-sum2 y))
+         (v1 (let ((y (f64-vec-ref y (fx+ yo 1)))) (f64- (f64* -1.0 y) (f64* 0.0 s)))))
+    (f64-vec-set d1 (fx+ do 1) v1)))
+
+;; Exact Jacobian solver for 2D linear decay verifying M4 parity with stiff-radau-jac.
+(rad/define-radau-jac direct-decay2-jac
+  (_t y yo dst do)
+  (f64-vec-set (f64-vec-set dst do (f64* -2.0 (f64-vec-ref y yo))) (fx+ do 1) (f64* -1.0 (f64-vec-ref y (fx+ yo 1))))
+  (_t _y dst)
+  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst 0 -2.0) 1 0.0) 2 0.0) 3 -1.0))
+
+;; Hostile short-Jacobian solver verifying M3 fails closed with Err instead of aborting OOB.
+(rad/define-radau-jac hostile-short-jac
+  (_t y yo dst do)
+  (f64-vec-set (f64-vec-set dst do (f64* -2.0 (f64-vec-ref y yo))) (fx+ do 1) (f64* -1.0 (f64-vec-ref y (fx+ yo 1))))
+  (_t _y _dst)
+  (f64-vec-make 1 0.0))
+
+;; Hostile NaN-Jacobian solver verifying M3 fails closed immediately instead of spinning to step underflow.
+(rad/define-radau-jac hostile-nan-jac
+  (_t y yo dst do)
+  (f64-vec-set (f64-vec-set dst do (f64* -2.0 (f64-vec-ref y yo))) (fx+ do 1) (f64* -1.0 (f64-vec-ref y (fx+ yo 1))))
+  (_t _y dst)
+  (f64-vec-set dst 0 (f64/ 0.0 0.0)))
+
+;; Hostile short-RHS solver verifying M3 fails closed cleanly on wrong-length RHS output.
+(rad/define-radau hostile-short-rhs (_t _y _yo _dst _do)
+  (f64-vec-make 1 0.0))
+
+;; Verifies M2/M3/M4/M7: disjoint y/dst hygiene, hostile Jacobian/RHS rejection, and parity with stiff-radau.
+(def review-radau-direct () -> bool
+  (let* ((lim (s/stiff-default-limits)) (id (no-mass))
+         (y0 (f64-vec-from-list (list 1.0 2.0)))
+         (rhs-ref (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                    (f64-vec-from-list (list (f64* -2.0 (f64-vec-ref y 0)) (f64* -1.0 (f64-vec-ref y 1))))))
+         (jac-ref (lambda ((_t f64) (_y f64-vec)) -> f64-vec
+                    (f64-vec-from-list (list -2.0 0.0 0.0 -1.0)))))
+    (r/result-unwrap-or
+      (let-result ((o (s/stiff-tolerances 1.0e-10 1.0e-12))
+                   (fd-d (direct-decay2 0.0 1.0 y0 id o lim))
+                   (fd-r (rad/stiff-radau rhs-ref 0.0 1.0 y0 id o lim))
+                   (ex-d (direct-decay2-jac 0.0 1.0 y0 id o lim))
+                   (ex-r (rad/stiff-radau-jac rhs-ref jac-ref 0.0 1.0 y0 id o lim)))
+        (let ((s-bad (hostile-short-jac 0.0 1.0 y0 id o lim))
+              (n-bad (hostile-nan-jac 0.0 1.0 y0 id o lim))
+              (r-bad (hostile-short-rhs 0.0 1.0 y0 id o lim))
+              (ok-err (lambda ((res (r/Result s/StiffRun str)) (want str)) -> bool
+                        (match res ((r/Err e) (equal e want)) ((r/Ok _) nil)))))
+          (r/Ok (and (= (at fd-d 2) (at fd-r 2))
+                  (= (at ex-d 2) (at ex-r 2))
+                  (f64< (oc/absf (f64- (f64-vec-ref (at fd-d 1) 0) (f64-vec-ref (at fd-r 1) 0))) 1.0e-12)
+                  (f64< (oc/absf (f64- (f64-vec-ref (at fd-d 1) 1) (f64-vec-ref (at fd-r 1) 1))) 1.0e-12)
+                  (f64< (oc/absf (f64- (f64-vec-ref (at ex-d 1) 0) (f64-vec-ref (at ex-r 1) 0))) 1.0e-12)
+                  (f64< (oc/absf (f64- (f64-vec-ref (at ex-d 1) 1) (f64-vec-ref (at ex-r 1) 1))) 1.0e-12)
+                  (ok-err s-bad "stiff: invalid Jacobian output")
+                  (ok-err n-bad "stiff: invalid Jacobian output")
+                  (ok-err r-bad "stiff: invalid RHS output"))))) nil)))
+
 ;; Every reproduction runs separately as well, so an old raise cannot mask later failures.
 (def main () -> str
   (if (and (review-lu) (review-scale) (review-step) (review-zeros) (review-clock) (review-probe) (review-initial-event)
            (review-hidden-column) (review-wide-probe) (review-overflow-quotient) (review-color-fallback)
-           (review-radau-retry))
+           (review-radau-retry) (review-radau-direct))
     "STIFF_DAE_REVIEW_OK ALL_TESTS_PASSED" "FAIL stiff DAE review"))
