@@ -187,10 +187,11 @@
                        (t (parse-class-go pat (nth 3 it2) n neg (bs-union acc (bs-range v (nth 2 it2))) nil))))
                (parse-class-go pat j n neg (if is1 (bs-add acc v) (bs-union acc v)) nil))))))))
 
-  ;; Parses an unsigned decimal integer starting at i: (val next-i) with val = -1 if none.
+  ;; Parses an unsigned decimal integer starting at i, saturating above 64 to prevent 61-bit fixnum wrap.
   (def- parse-dec ((pat str) (i i64) (acc i64) (any-d bool)) -> (list i64)
     (if (and (fx< i (len pat)) (fx>= (byte pat i) 48) (fx<= (byte pat i) 57))
-      (parse-dec pat (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte pat i) 48)) t)
+      (let ((nxt (if (fx> acc 64) 65 (fx+ (fx* acc 10) (fx- (byte pat i) 48)))))
+        (parse-dec pat (fx+ i 1) nxt t))
       (list (if any-d acc -1) i)))
 
   ;; Repeats AST node a exactly k times as right-nested concatenation.
@@ -220,16 +221,18 @@
              (let ((req (ast-rep-exact atom m)) (opt (ast-rep-opt atom (fx- hi m))))
                (list 'ok (cond ((fx= m 0) opt) ((fx= hi m) req) (t (list 'cat req opt))) (fx+ k 1)))))))))
 
-  ;; Parses one regex atom (group, class, escape, wildcard, or literal).
-  (def- parse-atom ((pat str) (i i64)) -> (list any)
+  ;; Parses one regex atom (group, class, escape, wildcard, or literal) with bounded paren nesting depth.
+  (def- parse-atom ((pat str) (i i64) (depth i64)) -> (list any)
     (let ((c (byte pat i)) (n (len pat)))
       (cond
         ((fx= c 40)
-         (let* ((nc (and (fx< (fx+ i 2) n) (fx= (byte pat (fx+ i 1)) 63) (fx= (byte pat (fx+ i 2)) 58)))
-                (r (parse-alt pat (if nc (fx+ i 3) (fx+ i 1)))))
-           (cond ((eq (car r) 'err) r)
-                 ((or (fx>= (nth 2 r) n) (not (fx= (byte pat (nth 2 r)) 41))) (list 'err "unclosed '(' in regex"))
-                 (t (list 'ok (nth 1 r) (fx+ (nth 2 r) 1))))))
+         (if (fx>= depth 128)
+           (list 'err "regex nesting depth exceeded (> 128)")
+           (let* ((nc (and (fx< (fx+ i 2) n) (fx= (byte pat (fx+ i 1)) 63) (fx= (byte pat (fx+ i 2)) 58)))
+                  (r (parse-alt pat (if nc (fx+ i 3) (fx+ i 1)) (fx+ depth 1))))
+             (cond ((eq (car r) 'err) r)
+                   ((or (fx>= (nth 2 r) n) (not (fx= (byte pat (nth 2 r)) 41))) (list 'err "unclosed '(' in regex"))
+                   (t (list 'ok (nth 1 r) (fx+ (nth 2 r) 1)))))))
         ((fx= c 91) (parse-class pat (fx+ i 1)))
         ((fx= c 92)
          (let ((er (parse-esc pat (fx+ i 1))))
@@ -238,8 +241,8 @@
         (t (list 'ok (list 'cs (bs-single c)) (fx+ i 1))))))
 
   ;; Parses an atom plus at most one trailing quantifier (*, +, ?, {m,n}); rejects chained quantifiers to prevent blowup.
-  (def- parse-quant ((pat str) (i i64)) -> (list any)
-    (let ((r (parse-atom pat i)))
+  (def- parse-quant ((pat str) (i i64) (depth i64)) -> (list any)
+    (let ((r (parse-atom pat i depth)))
       (if (eq (car r) 'err) r (parse-quant-once pat (nth 1 r) (nth 2 r)))))
 
   ;; Consumes at most one trailing quantifier on ast starting at index i, rejecting chained quantifiers.
@@ -261,24 +264,24 @@
           (t qr)))))
 
   ;; Parses a concatenation sequence until '|', ')', or end of pattern.
-  (def- parse-cat-go ((pat str) (i i64) (acc any)) -> (list any)
+  (def- parse-cat-go ((pat str) (i i64) (depth i64) (acc any)) -> (list any)
     (if (or (fx>= i (len pat)) (fx= (byte pat i) 124) (fx= (byte pat i) 41))
       (list 'ok (if (null acc) (list 'eps) acc) i)
-      (let ((r (parse-quant pat i)))
+      (let ((r (parse-quant pat i depth)))
         (if (eq (car r) 'err)
           r
-          (parse-cat-go pat (nth 2 r) (if (null acc) (nth 1 r) (list 'cat acc (nth 1 r))))))))
+          (parse-cat-go pat (nth 2 r) depth (if (null acc) (nth 1 r) (list 'cat acc (nth 1 r))))))))
 
   ;; Parses an alternation (branch | branch | ...).
-  (def- parse-alt ((pat str) (i i64)) -> (list any)
-    (let ((r (parse-cat-go pat i nil)))
-      (if (eq (car r) 'err) r (parse-alt-tail pat (nth 1 r) (nth 2 r)))))
+  (def- parse-alt ((pat str) (i i64) (depth i64)) -> (list any)
+    (let ((r (parse-cat-go pat i depth nil)))
+      (if (eq (car r) 'err) r (parse-alt-tail pat (nth 1 r) (nth 2 r) depth))))
 
   ;; Tail loop for '|' branches.
-  (def- parse-alt-tail ((pat str) (acc any) (i i64)) -> (list any)
+  (def- parse-alt-tail ((pat str) (acc any) (i i64) (depth i64)) -> (list any)
     (if (and (fx< i (len pat)) (fx= (byte pat i) 124))
-      (let ((r (parse-cat-go pat (fx+ i 1) nil)))
-        (if (eq (car r) 'err) r (parse-alt-tail pat (list 'alt acc (nth 1 r)) (nth 2 r))))
+      (let ((r (parse-cat-go pat (fx+ i 1) depth nil)))
+        (if (eq (car r) 'err) r (parse-alt-tail pat (list 'alt acc (nth 1 r)) (nth 2 r) depth)))
       (list 'ok acc i)))
 
   ;; Counts consecutive backslash bytes immediately preceding index idx (at or after floor-i).
@@ -299,7 +302,7 @@
            (s0 (if (and (fx> n0 0) (fx= (byte pat 0) 94)) 1 0))
            (e0 (if (trailing-anchor-dollar-p pat s0 n0) (fx- n0 1) n0))
            (clean (sub pat s0 e0))
-           (r (parse-alt clean 0)))
+           (r (parse-alt clean 0 0)))
       (cond ((eq (car r) 'err) (cons 'err (nth 1 r)))
             ((not (fx= (nth 2 r) (len clean))) (cons 'err "unexpected ')' in regex"))
             (t (cons 'ok (nth 1 r))))))
@@ -803,9 +806,10 @@
          (t (cons 'ok (int v)))))
       (t (cons 'err (cat label " must be a non-negative integer")))))
 
-  ;; Compiles a JSON Schema map node into a bounded regex string (<= 64 KiB): (ok . regex) or (err . msg).
-  (def- schema-node->re ((sc any)) -> (pair sym any)
+  ;; Compiles a JSON Schema map node into a bounded regex string (<= 64 KiB, depth <= 64): (ok . regex) or (err . msg).
+  (def- schema-node->re ((sc any) (depth i64)) -> (pair sym any)
     (cond
+      ((fx> depth 64) (cons 'err "schema nesting depth exceeded (> 64)"))
       ((not (mapp sc)) (cons 'err "JSON schema node must be a map/object"))
       ((has sc "const")
        (let ((er (re-escape (j/encode (get sc "const")))))
@@ -814,9 +818,9 @@
        (let ((es (to-list (get sc "enum"))))
          (if (null es) (cons 'err "empty enum") (enum-re es nil 2))))
       ((not (null (get sc "oneOf")))
-       (compile-alt-schemas (to-list (get sc "oneOf")) nil 2))
+       (compile-alt-schemas (to-list (get sc "oneOf")) (fx+ depth 1) nil 2))
       ((not (null (get sc "anyOf")))
-       (compile-alt-schemas (to-list (get sc "anyOf")) nil 2))
+       (compile-alt-schemas (to-list (get sc "anyOf")) (fx+ depth 1) nil 2))
       (t
        (let ((ty (map-get-or sc "type" "")))
          (cond
@@ -836,8 +840,8 @@
                           "(0|[1-9][0-9]{0,9})(\\.[0-9]{1,4})?"
                           "-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,4})?"))))
            ((equal ty "string") (string-schema->re sc))
-           ((equal ty "array") (array-schema->re sc))
-           ((equal ty "object") (object-schema->re sc))
+           ((equal ty "array") (array-schema->re sc (fx+ depth 1)))
+           ((equal ty "object") (object-schema->re sc (fx+ depth 1)))
            (t (cons 'err (cat "unsupported JSON schema type: " (str ty)))))))))
 
   ;; Joins JSON-encoded enum values with '|', enforcing the 64 KiB regex cap before concatenating.
@@ -851,16 +855,16 @@
           (enum-re (cdr es) (cons s0 acc) u1)))))
 
   ;; Compiles oneOf / anyOf branch list into "(r1|r2|...)", enforcing the 64 KiB regex cap.
-  (def- compile-alt-schemas ((bs (list any)) (acc (list str)) (used i64)) -> (pair sym any)
+  (def- compile-alt-schemas ((bs (list any)) (depth i64) (acc (list str)) (used i64)) -> (pair sym any)
     (if (null bs)
       (if (null acc) (cons 'err "empty oneOf/anyOf") (cons 'ok (cat "(" (string-join (reverse acc) "|") ")")))
-      (let ((r (schema-node->re (car bs))))
+      (let ((r (schema-node->re (car bs) depth)))
         (if (eq (car r) 'err)
           r
           (let ((u1 (fx+ used (fx+ (len (cdr r)) (if (null acc) 0 1)))))
             (if (fx> u1 65536)
               (cons 'err "schema regex exceeds 64 KiB limit")
-              (compile-alt-schemas (cdr bs) (cons (cdr r) acc) u1)))))))
+              (compile-alt-schemas (cdr bs) depth (cons (cdr r) acc) u1)))))))
 
   ;; Compiles string schema (optional pattern, minLength, maxLength) into quoted JSON string regex.
   (def- string-schema->re ((sc any)) -> (pair sym any)
@@ -907,12 +911,12 @@
                (list 'ok lo hi))))))))
 
   ;; Compiles array schema with typed items and optional minItems/maxItems, enforcing the 64 KiB cap.
-  (def- array-schema->re ((sc any)) -> (pair sym any)
+  (def- array-schema->re ((sc any) (depth i64)) -> (pair sym any)
     (let ((br (parse-array-bounds sc)))
       (if (eq (car br) 'err)
         (cons 'err (nth 1 br))
         (let* ((it (get sc "items"))
-               (ir (if (null it) (cons 'err "array schema missing items") (schema-node->re it))))
+               (ir (if (null it) (cons 'err "array schema missing items") (schema-node->re it depth))))
           (if (eq (car ir) 'err)
             ir
             (let* ((ire (cdr ir)) (ilen (len ire)) (lo (nth 1 br)) (hi (nth 2 br))
@@ -944,12 +948,12 @@
       (cons keys rset)))
 
   ;; Compiles object schema with ordered required + optional typed fields into a bounded regex (<= 64 KiB).
-  (def- object-schema->re ((sc any)) -> (pair sym any)
+  (def- object-schema->re ((sc any) (depth i64)) -> (pair sym any)
     (let ((props (get sc "properties")))
       (if (not (mapp props))
         (cons 'err "object schema missing properties map")
         (let* ((kr (obj-keys-and-rset sc props))
-               (kvs (compile-obj-kv-list (car kr) props (cdr kr) nil 4)))
+               (kvs (compile-obj-kv-list (car kr) props (cdr kr) depth nil 4)))
           (if (eq (car kvs) 'err) kvs
             (let ((hd (compile-obj-head (cdr kvs) nil 6)))
               (if (eq (car hd) 'err) hd (cons 'ok (cat "\\{" (cdr hd) "\\}")))))))))
@@ -964,15 +968,15 @@
       (filter-not-in (cdr xs) rset (if (null (get rset (car xs))) (cons (car xs) acc) acc))))
 
   ;; Compiles each property key into (cons is-required kv-regex), enforcing the 64 KiB cap.
-  (def- compile-obj-kv-list ((ks (list any)) (props any) (rset any) (acc (list any)) (used i64)) -> (pair sym any)
+  (def- compile-obj-kv-list ((ks (list any)) (props any) (rset any) (depth i64) (acc (list any)) (used i64)) -> (pair sym any)
     (if (null ks) (cons 'ok (reverse acc))
       (let* ((k (car ks)) (ps (get props k)))
         (if (null ps) (cons 'err (cat "required property missing from properties: " (str k)))
-          (let ((vr (schema-node->re ps)))
+          (let ((vr (schema-node->re ps depth)))
             (if (eq (car vr) 'err) vr
               (let* ((kv (cat (re-escape (j/encode k)) ": " (cdr vr))) (u1 (fx+ used (len kv))))
                 (if (fx> u1 65536) (cons 'err "schema regex exceeds 64 KiB limit")
-                  (compile-obj-kv-list (cdr ks) props rset (cons (cons (not (null (get rset k))) kv) acc) u1)))))))))
+                  (compile-obj-kv-list (cdr ks) props rset depth (cons (cons (not (null (get rset k))) kv) acc) u1)))))))))
 
   ;; Emits comma-prefixed regex for fields after an emitted field, enforcing remaining byte budget.
   (def- compile-obj-tail ((items (list any)) (acc (list str)) (used i64) (cap i64)) -> (pair sym any)
@@ -1006,8 +1010,8 @@
     (if (fx>= i n) acc (lit-str->ast-go s (fx+ i 1) n (list 'cat acc (list 'cs (bs-single (byte s i)))))))
 
   ;; Compiles a leaf JSON Schema node via schema-node->re + parse-regex under NFA state budget.
-  (def- leaf-schema->ast ((sc any) (budget i64)) -> (list any)
-    (let ((rr (schema-node->re sc)))
+  (def- leaf-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
+    (let ((rr (schema-node->re sc depth)))
       (if (eq (car rr) 'err) (list 'err (cdr rr))
         (let ((pr (parse-regex (cdr rr))))
           (if (eq (car pr) 'err) (list 'err (cdr pr))
@@ -1015,60 +1019,61 @@
               (if (fx< rem1 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
                 (list 'ok (cdr pr) (fx- budget rem1)))))))))
 
-  ;; Compiles a JSON Schema map node directly to an AST (linear optseq objects, budgeted arrays): (ok ast used) or (err msg).
-  (def- schema-node->ast ((sc any) (budget i64)) -> (list any)
+  ;; Compiles a JSON Schema map node directly to an AST (linear optseq objects, depth <= 64): (ok ast used) or (err msg).
+  (def- schema-node->ast ((sc any) (budget i64) (depth i64)) -> (list any)
     (cond
+      ((fx> depth 64) (list 'err "schema nesting depth exceeded (> 64)"))
       ((fx<= budget 0) (list 'err "schema NFA state limit exceeded (> 8192 states)"))
       ((not (mapp sc)) (list 'err "JSON schema node must be a map/object"))
-      ((or (has sc "const") (not (null (get sc "enum")))) (leaf-schema->ast sc budget))
-      ((not (null (get sc "oneOf"))) (compile-alt-asts (to-list (get sc "oneOf")) budget nil 0))
-      ((not (null (get sc "anyOf"))) (compile-alt-asts (to-list (get sc "anyOf")) budget nil 0))
+      ((or (has sc "const") (not (null (get sc "enum")))) (leaf-schema->ast sc budget depth))
+      ((not (null (get sc "oneOf"))) (compile-alt-asts (to-list (get sc "oneOf")) budget (fx+ depth 1) nil 0))
+      ((not (null (get sc "anyOf"))) (compile-alt-asts (to-list (get sc "anyOf")) budget (fx+ depth 1) nil 0))
       (t
        (let ((ty (map-get-or sc "type" "")))
-         (cond ((equal ty "object") (object-schema->ast sc budget))
-               ((equal ty "array") (array-schema->ast sc budget))
-               (t (leaf-schema->ast sc budget)))))))
+         (cond ((equal ty "object") (object-schema->ast sc budget (fx+ depth 1)))
+               ((equal ty "array") (array-schema->ast sc budget (fx+ depth 1)))
+               (t (leaf-schema->ast sc budget depth)))))))
 
   ;; Compiles oneOf / anyOf branches into an alt AST under NFA state budget.
-  (def- compile-alt-asts ((bs (list any)) (rem i64) (acc any) (used i64)) -> (list any)
+  (def- compile-alt-asts ((bs (list any)) (rem i64) (depth i64) (acc any) (used i64)) -> (list any)
     (if (null bs)
       (if (null acc) (list 'err "empty oneOf/anyOf") (list 'ok acc used))
       (let* ((ov (if (null acc) 0 2)) (rem0 (fx- rem ov)))
         (if (fx<= rem0 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-          (let ((r (schema-node->ast (car bs) rem0)))
+          (let ((r (schema-node->ast (car bs) rem0 depth)))
             (if (eq (car r) 'err) r
-              (compile-alt-asts (cdr bs) (fx- rem0 (nth 2 r)) (if (null acc) (nth 1 r) (list 'alt acc (nth 1 r)))
+              (compile-alt-asts (cdr bs) (fx- rem0 (nth 2 r)) depth (if (null acc) (nth 1 r) (list 'alt acc (nth 1 r)))
                                 (fx+ used (fx+ ov (nth 2 r))))))))))
 
   ;; Compiles an object schema linearly into a shared-continuation (optseq ...) AST under NFA state budget.
-  (def- object-schema->ast ((sc any) (budget i64)) -> (list any)
+  (def- object-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
     (let ((props (get sc "properties")))
       (cond
         ((not (mapp props)) (list 'err "object schema missing properties map"))
         ((fx< budget 7) (list 'err "schema NFA state limit exceeded (> 8192 states)"))
         (t
          (let* ((kr0 (obj-keys-and-rset sc props))
-                (kr (compile-obj-ast-list (car kr0) props (cdr kr0) (fx- budget 7) nil 0)))
+                (kr (compile-obj-ast-list (car kr0) props (cdr kr0) (fx- budget 7) depth nil 0)))
            (if (eq (car kr) 'err) kr
              (list 'ok (list 'cat (list 'cs (bs-single 123)) (list 'cat (list 'optseq (nth 1 kr)) (list 'cs (bs-single 125))))
                    (fx+ 7 (nth 2 kr)))))))))
 
   ;; Compiles object property list linearly into ((is-req . kv-ast) ...) under NFA state budget.
-  (def- compile-obj-ast-list ((ks (list any)) (props any) (rset any) (rem i64) (acc (list any)) (used i64)) -> (list any)
+  (def- compile-obj-ast-list ((ks (list any)) (props any) (rset any) (rem i64) (depth i64) (acc (list any)) (used i64)) -> (list any)
     (if (null ks) (list 'ok (reverse acc) used)
       (let* ((k (car ks)) (ps (get props k)))
         (if (null ps) (list 'err (cat "required property missing from properties: " (str k)))
           (let* ((kp (cat (j/encode k) ": ")) (ov (fx+ 4 (fx* 2 (len kp)))))
             (if (fx< rem ov) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-              (let ((vr (schema-node->ast ps (fx- rem ov))))
+              (let ((vr (schema-node->ast ps (fx- rem ov) depth)))
                 (if (eq (car vr) 'err) vr
                   (let ((fu (fx+ ov (nth 2 vr))))
-                    (compile-obj-ast-list (cdr ks) props rset (fx- rem fu)
+                    (compile-obj-ast-list (cdr ks) props rset (fx- rem fu) depth
                                           (cons (cons (not (null (get rset k))) (list 'cat (lit-str->ast kp) (nth 1 vr))) acc)
                                           (fx+ used fu)))))))))))
 
   ;; Compiles an array schema directly to an AST with top-down NFA budget division (prevents nested-array blowup).
-  (def- array-schema->ast ((sc any) (budget i64)) -> (list any)
+  (def- array-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
     (let ((br (parse-array-bounds sc)))
       (if (eq (car br) 'err) br
         (let ((it (get sc "items")) (lo (nth 1 br)) (hi (nth 2 br)))
@@ -1080,7 +1085,7 @@
             (t
              (let ((cb (fx/ budget (cond ((fx>= hi 1) hi) ((fx= lo 0) 2) (t (fx+ lo 1))))))
                (if (fx< cb 2) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-                 (let ((ir (schema-node->ast it cb)))
+                 (let ((ir (schema-node->ast it cb depth)))
                    (if (eq (car ir) 'err) ir
                      (let* ((ast (build-array-ast (nth 1 ir) lo hi)) (rem1 (ast-nfa-budget ast budget)))
                        (if (fx< rem1 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
@@ -1088,9 +1093,7 @@
 
   ;; Assembles the exact AST for a JSON array with item AST ia and validated bounds [lo, hi] (hi < 0 = unbounded).
   (def- build-array-ast ((ia any) (lo i64) (hi i64)) -> any
-    (let* ((ob (list 'cs (bs-single 91)))
-           (cb (list 'cs (bs-single 93)))
-           (si (list 'cat (lit-str->ast ", ") ia))
+    (let* ((ob (list 'cs (bs-single 91))) (cb (list 'cs (bs-single 93))) (si (list 'cat (lit-str->ast ", ") ia))
            (inner
              (cond
                ((and (fx= lo 0) (fx< hi 0)) (list 'alt (list 'eps) (list 'cat ia (list 'star si))))
@@ -1107,16 +1110,14 @@
   ;; Compiles a JSON Schema (raw JSON string or Alien map) into a bounded regex string.
   (def sd-schema->regex ((schema any)) -> (pair sym any)
     (if (stringp schema)
-      (let ((d (j/decode schema)))
-        (if (eq (car d) 'err) d (schema-node->re (cdr d))))
-      (schema-node->re schema)))
+      (let ((d (j/decode schema))) (if (eq (car d) 'err) d (schema-node->re (cdr d) 0)))
+      (schema-node->re schema 0)))
 
   ;; Compiles a JSON Schema (raw JSON string or Alien map) into a minimized live byte-level DFA.
   (def sd-compile-schema ((schema any)) -> (pair sym any)
     (let ((sc-r (if (stringp schema) (j/decode schema) (cons 'ok schema))))
-      (if (eq (car sc-r) 'err)
-        sc-r
-        (let ((ar (schema-node->ast (cdr sc-r) 8192)))
+      (if (eq (car sc-r) 'err) sc-r
+        (let ((ar (schema-node->ast (cdr sc-r) 8192 0)))
           (if (eq (car ar) 'err) (cons 'err (nth 1 ar)) (sd-compile-ast (nth 1 ar)))))))
 
   ;; Builds an OpenAI-style oneOf function/tool-calling JSON Schema from (list (map "name" ... "parameters" ...)).
@@ -1241,13 +1242,15 @@
       (let ((c (byte txt i)))
         (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)) (jskip txt (fx+ i 1) n) i))))
 
-  ;; Parses an unsigned integer in tokenizer.json starting at i: (val next-i).
-  (def- jint ((txt str) (i i64) (n i64) (acc i64)) -> (list i64)
+  ;; Parses an unsigned token ID in tokenizer.json starting at i, returning -1 on missing digits or overflow (> 16777215).
+  (def- jint ((txt str) (i i64) (n i64) (acc i64) (any-d bool)) -> (list i64)
     (if (and (fx< i n) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
-      (jint txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte txt i) 48)))
-      (list acc i)))
+      (let* ((v (if (or (fx< acc 0) (fx> acc 1677721)) -1 (fx+ (fx* acc 10) (fx- (byte txt i) 48))))
+             (nxt (if (fx> v 16777215) -1 v)))
+        (jint txt (fx+ i 1) n nxt t))
+      (list (if any-d acc -1) i)))
 
-  ;; Scans `"vocab": { ... }` pairs into raw-map (id -> raw-bytes) and max-id.
+  ;; Scans `"vocab": { ... }` pairs into raw-map (id -> raw-bytes) and max-id (-1 on invalid/overflowing token id).
   (def- scan-hf-vocab ((txt str) (i i64) (n i64) (u2b any) (rmap any) (mx i64)) -> (list any)
     (let ((p (jskip txt i n)))
       (cond
@@ -1257,28 +1260,25 @@
         (t
          (let* ((sr (scan-jstr txt (fx+ p 1) n nil))
                 (raw (bpe->raw-go (nth 0 sr) 0 (len (nth 0 sr)) u2b nil))
-                (p1 (jskip txt (nth 1 sr) n))
-                (p2 (jskip txt (fx+ p1 1) n))
-                (ir (jint txt p2 n 0))
-                (id (nth 0 ir)))
-           (scan-hf-vocab txt (nth 1 ir) n u2b (put rmap id raw) (imax mx id)))))))
+                (p1 (jskip txt (nth 1 sr) n)) (p2 (jskip txt (fx+ p1 1) n))
+                (ir (jint txt p2 n 0 nil)) (id (nth 0 ir)))
+           (if (fx< id 0) (list rmap -1)
+             (scan-hf-vocab txt (nth 1 ir) n u2b (put rmap id raw) (imax mx id))))))))
 
-  ;; Scans `"added_tokens": [ ... ]` to find max special id and EOS ids (<|eot_id|>, <|end_of_text|>).
+  ;; Scans `"added_tokens": [ ... ]` to find max special id (-1 on invalid id) and EOS ids.
   (def- scan-added-tokens ((txt str) (i i64) (mx i64) (eos (list i64))) -> (list any)
     (let ((p (string-find txt "\"id\":" i)))
-      (if (fx< p 0)
-        (list mx (reverse eos))
-        (let* ((p0 (jskip txt (fx+ p 5) (len txt)))
-               (ir (jint txt p0 (len txt) 0))
-               (id (nth 0 ir))
-               (cp (string-find txt "\"content\":" (nth 1 ir)))
-               (is-eos (and (fx>= cp 0) (fx< cp (fx+ (nth 1 ir) 80))
-                            (let ((c0 (jskip txt (fx+ cp 10) (len txt))))
-                              (if (and (fx< c0 (len txt)) (fx= (byte txt c0) 34))
-                                (let ((cs (nth 0 (scan-jstr txt (fx+ c0 1) (len txt) nil))))
-                                  (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")))
-                                nil)))))
-          (scan-added-tokens txt (nth 1 ir) (imax mx id) (if is-eos (cons id eos) eos))))))
+      (if (fx< p 0) (list mx (reverse eos))
+        (let* ((ir (jint txt (jskip txt (fx+ p 5) (len txt)) (len txt) 0 nil)) (id (nth 0 ir)))
+          (if (fx< id 0) (list -1 nil)
+            (let* ((cp (string-find txt "\"content\":" (nth 1 ir)))
+                   (is-eos (and (fx>= cp 0) (fx< cp (fx+ (nth 1 ir) 80))
+                                (let ((c0 (jskip txt (fx+ cp 10) (len txt))))
+                                  (if (and (fx< c0 (len txt)) (fx= (byte txt c0) 34))
+                                    (let ((cs (nth 0 (scan-jstr txt (fx+ c0 1) (len txt) nil))))
+                                      (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")))
+                                    nil)))))
+              (scan-added-tokens txt (nth 1 ir) (imax mx id) (if is-eos (cons id eos) eos))))))))
 
   ;; Returns t iff every byte of raw is printable ASCII excluding '"' (34) and '\' (92).
   (def- pure-json-str-p ((raw str)) -> bool
@@ -1365,22 +1365,22 @@
 
   ;; Loads a HuggingFace Llama-3.1 tokenizer.json into an indexed vocab object in pure Alien.
   (def sd-load-vocab-hf ((path str)) -> (pair sym any) !fs-ro
-    (let* ((txt (read-file path))
-           (n (len txt))
-           (vp (string-find txt "\"vocab\":" 0)))
+    (let* ((txt (read-file path)) (n (len txt)) (vp (string-find txt "\"vocab\":" 0)))
       (if (fx< vp 0)
         (cons 'err "sd-load-vocab-hf: missing \"vocab\" section in tokenizer.json")
         (let ((br (jskip txt (fx+ vp 8) n)))
           (if (or (fx>= br n) (not (fx= (byte txt br) 123)))
             (cons 'err "sd-load-vocab-hf: malformed \"vocab\" object in tokenizer.json")
-            (let* ((u2b (build-u2b))
-                   (vr (scan-hf-vocab txt (fx+ br 1) n u2b (map) 0))
-                   (rmap (nth 0 vr)) (mx0 (nth 1 vr))
-                   (aslice (extract-added-slice txt n))
-                   (ar (if (fx> (len aslice) 0) (scan-added-tokens aslice 0 mx0 nil) (list mx0 nil)))
-                   (v (fx+ (imax mx0 (nth 0 ar)) 1))
-                   (eos (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar))))
-              (cons 'ok (finalize-vocab v rmap eos))))))))
+            (let* ((vr (scan-hf-vocab txt (fx+ br 1) n (build-u2b) (map) 0)) (rmap (nth 0 vr)) (mx0 (nth 1 vr)))
+              (if (fx< mx0 0)
+                (cons 'err "sd-load-vocab-hf: invalid or out-of-range token id")
+                (let* ((aslice (extract-added-slice txt n))
+                       (ar (if (fx> (len aslice) 0) (scan-added-tokens aslice 0 mx0 nil) (list mx0 nil)))
+                       (mx1 (nth 0 ar)))
+                  (if (fx< mx1 0)
+                    (cons 'err "sd-load-vocab-hf: invalid or out-of-range added token id")
+                    (cons 'ok (finalize-vocab (fx+ (imax mx0 mx1) 1) rmap
+                                              (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar)))))))))))))
 
   ;; Decodes a list of token ids back into a UTF-8 string using vocab.
   (def sd-decode-tokens ((vocab any) (ids (list i64))) -> str
