@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 176 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4671,4 +4671,135 @@ def xa_air_opt_loop_lin_sar_u(x, iv, fx):
                 return None
         else:
             return None
+
+# Collect all single-result `i64` SSA instruction defs across every block in the function (excluding block params).
+def xa_air_s3_collect_defs(blocks: list[Any], b: int, nb: int, def_m):
+    if (b >= nb):
+        return def_m
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_s3_collect_defs(blocks, al_wrap((b + 1)), nb, xa_air_s3_collect_insts(insts, 0, al_len(insts), def_m))
+
+# local
+def xa_air_s3_collect_insts(insts: list[Any], i: int, n: int, def_m):
+    if (i >= n):
+        return def_m
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        return xa_air_s3_collect_insts(insts, al_wrap((i + 1)), n, (
+            map_put(def_m, xa_air_v_dst_name(head(ds)), ins)
+            if (pairp(ds) and (tail(ds) is None) and al_equal(str(xa_air_v_dst_type(head(ds))), "i64"))
+            else def_m
+        ))
+
+# Bounded 3-round unsigned bit-width propagation over function-wide `def-m` (monotone, no phi cycles).
+def xa_air_s3_prop_uw(blocks: list[Any], rounds: int, uw_m, valtbl):
+    if (rounds <= 0):
+        return uw_m
+    else:
+        return xa_air_s3_prop_uw(blocks, al_wrap((rounds - 1)), xa_air_s3_uw_blks(blocks, 0, al_len(blocks), uw_m, valtbl), valtbl)
+
+# local
+def xa_air_s3_uw_blks(blocks: list[Any], b: int, nb: int, uw_m, valtbl):
+    if (b >= nb):
+        return uw_m
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_s3_uw_blks(blocks, al_wrap((b + 1)), nb, xa_air_s3_uw_insts(insts, 0, al_len(insts), uw_m, valtbl), valtbl)
+
+# local
+def xa_air_s3_uw_insts(insts: list[Any], i: int, n: int, uw_m, valtbl):
+    if (i >= n):
+        return uw_m
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (pairp(ds) and (tail(ds) is None) and al_equal(str(xa_air_v_dst_type(head(ds))), "i64")):
+            d0 = xa_air_v_dst_name(head(ds))
+            nw = xa_air_s3_inst_uw(str(xa_air_inst_op(ins)), xa_air_inst_args(ins), uw_m, valtbl)
+            cur = uw_m.get(d0)
+            return xa_air_s3_uw_insts(insts, al_wrap((i + 1)), n, (map_put(uw_m, d0, nw) if ((nw >= 0) and (nw < 64) and ((cur is None) or (nw < cur))) else uw_m), valtbl)
+        else:
+            return xa_air_s3_uw_insts(insts, al_wrap((i + 1)), n, uw_m, valtbl)
+
+# True when `op` is a signed/equality 64-bit integer comparison safe for `shl 3` cancellation under `fits60`.
+def xa_air_s3_cmp_op_p(op):
+    return (
+        al_equal(op, "l.eq") or
+        (
+            al_equal(op, "l.ne") or
+            (
+                al_equal(op, "l.lt") or
+                (al_equal(op, "l.le") or (al_equal(op, "l.gt") or al_equal(op, "l.ge")))
+            )
+        )
+    )
+
+# Match `(l.shl x (i 3))` with `fits60(x)` -> `x`, else nil.
+def xa_air_s3_shl3_fit(v, def_m, uw_m, valtbl):
+    ins = def_m.get(v)
+    if (ins is None):
+        return None
+    else:
+        op = str(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(op, "l.shl") and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            (tail(tail(as_)) is None) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(nth(1, as_)), 3) and
+            al_truthy(xa_air_s3_fits60_p(xa_air_v_op_arg1(nth(0, as_)), def_m, uw_m, valtbl))):
+            return xa_air_v_op_arg1(nth(0, as_))
+        else:
+            return None
+
+# Match `(l.and (l.shl x (i 3)) (i M))` (either order) with `M >= 0` and `(M & 7) == 0` -> `(cons x (fxshr M 3))`.
+def xa_air_s3_and_shl3(v, def_m):
+    ins = def_m.get(v)
+    if (ins is None):
+        return None
+    else:
+        op = str(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        if (not (al_equal(op, "l.and") and pairp(as_) and pairp(tail(as_)) and (tail(tail(as_)) is None))):
+            return None
+        else:
+            t0 = xa_air_v_op_tag(nth(0, as_))
+            t1 = xa_air_v_op_tag(nth(1, as_))
+            vp = (cons(xa_air_v_op_arg1(nth(0, as_)), xa_air_v_op_arg1(nth(1, as_))) if (al_eq(t0, sym("var")) and al_eq(t1, sym("imm-i"))) else (cons(xa_air_v_op_arg1(nth(1, as_)), xa_air_v_op_arg1(nth(0, as_))) if (al_eq(t1, sym("var")) and al_eq(t0, sym("imm-i"))) else None))
+            if (vp is None):
+                return None
+            else:
+                m = tail(vp)
+                sins = def_m.get(head(vp))
+                if (al_truthy(xa_air_s3_fixnum_p(m)) and
+                    (m >= 0) and
+                    al_num_eq((m & 7), 0) and
+                    (not (sins is None)) and
+                    al_equal(str(xa_air_inst_op(sins)), "l.shl") and
+                    al_truthy((
+                        lambda sas:
+                            (
+                                pairp(sas) and
+                                (
+                                    pairp(tail(sas)) and
+                                    (
+                                        al_bool((tail(tail(sas)) is None)) and
+                                        (
+                                            al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) and
+                                            (
+                                                al_eq(xa_air_v_op_tag(nth(1, sas)), sym("imm-i")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, sas)), 3)
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                    )(xa_air_inst_args(sins)))):
+                    return cons(xa_air_v_op_arg1(nth(0, xa_air_inst_args(sins))), (m >> 3))
+                else:
+                    return None
 

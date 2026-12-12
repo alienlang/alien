@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 25 fns, 7 structs | 11 effectful]
+# [Alien pure view (python) | 30 fns, 7 structs | 16 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,6 +12,10 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -322,6 +326,16 @@ class AcrGrpcHealth__GrpcHealthCheckRes:
     serving_status: int
     message: str
 
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_grpc_health____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
 # Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
 # local
 # !caps: !actors
@@ -336,20 +350,127 @@ def acr_grpc_health__htok_loop(seq: int, hp: Pid[AcrGrpcHealth__HealthCmd]) -> s
         case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, hp)):
             return sym("stopped")
 
-# Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+# Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+# local
+# !caps: !actors
+def acr_grpc_health__await_htok(tg: Pid[AcrGrpcHealth__HTokCmd], slice: int, rem: int) -> int:
+    w = (rem if (rem < slice) else slice)
+    got = (
+        lambda __xar_msg:
+            (
+                -1
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        ((lambda t0: t0)(__xar_m.tok) if isinstance(__xar_m, AcrGrpcHealth__HTokVal) else None)
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if (got >= 0):
+        return got
+    elif (al_wrap((rem - w)) <= 0):
+        return -1
+    elif al_truthy(acr_grpc_health____acr_rt_pid_alive(tg)):
+        return acr_grpc_health__await_htok(tg, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return -1
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrGrpcHealth__HTokVal(t0):
+                    return t0
+
+# Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
 # local
 # !caps: !actors
 def acr_grpc_health__next_health_tok(h: AcrGrpcHealth__GrpcHealth) -> int:
-    me: Pid[AcrGrpcHealth__HTokReply] = self()
-    send(acr_grpc_health__grpchealth_tok_gen(h), AcrGrpcHealth__HTokNext(me))
-    __xar_msg = recv_timeout(2000)  # recv-match
-    if __xar_msg is None:
+    tg = acr_grpc_health__grpchealth_tok_gen(h)
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(tg))):
         return -1
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrGrpcHealth__HTokVal(t0):
-                return t0
+        me: Pid[AcrGrpcHealth__HTokReply] = self()
+        send(tg, AcrGrpcHealth__HTokNext(me))
+        return acr_grpc_health__await_htok(tg, 25, 2000)
+
+# Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+# local
+# !caps: !actors
+def acr_grpc_health__await_health_ack(hp: Pid[AcrGrpcHealth__HealthCmd], tok: int, slice: int, rem: int) -> bool:
+    w = (rem if (rem < slice) else slice)
+    got = (
+        lambda __xar_msg:
+            (
+                cons(None, None)
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda t0, ok: cons(True, ok))(__xar_m.tok, __xar_m.ok)
+                            if (isinstance(__xar_m, AcrGrpcHealth__HealthAck) and (lambda t0, ok: al_num_eq(t0, tok))(__xar_m.tok, __xar_m.ok))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if al_truthy(head(got)):
+        return tail(got)
+    elif (al_wrap((rem - w)) <= 0):
+        return None
+    elif al_truthy(acr_grpc_health____acr_rt_pid_alive(hp)):
+        return acr_grpc_health__await_health_ack(hp, tok, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrGrpcHealth__HealthAck(t0, ok) if al_num_eq(t0, tok):
+                    return ok
+
+# Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+# local
+# !caps: !actors
+def acr_grpc_health__await_health_val(hp: Pid[AcrGrpcHealth__HealthCmd], tok: int, slice: int, rem: int) -> AcrGrpcHealth__HealthLookupRes:
+    w = (rem if (rem < slice) else slice)
+    got = (
+        lambda __xar_msg:
+            (
+                cons(None, AcrGrpcHealth__HealthUnavailable())
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda t0, found, st: cons(
+                                True,
+                                (AcrGrpcHealth__HealthFound(st) if al_truthy(found) else AcrGrpcHealth__HealthNotFound())
+                            ))(__xar_m.tok, __xar_m.found, __xar_m.status)
+                            if (isinstance(__xar_m, AcrGrpcHealth__HealthVal) and (lambda t0, found, st: al_num_eq(t0, tok))(__xar_m.tok, __xar_m.found, __xar_m.status))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if al_truthy(head(got)):
+        return tail(got)
+    elif (al_wrap((rem - w)) <= 0):
+        return AcrGrpcHealth__HealthUnavailable()
+    elif al_truthy(acr_grpc_health____acr_rt_pid_alive(hp)):
+        return acr_grpc_health__await_health_val(hp, tok, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return AcrGrpcHealth__HealthUnavailable()
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrGrpcHealth__HealthVal(t0, found, st) if al_num_eq(t0, tok):
+                    if al_truthy(found):
+                        return AcrGrpcHealth__HealthFound(st)
+                    else:
+                        return AcrGrpcHealth__HealthNotFound()
 
 # Registry actor loop owning the service -> ServingStatus map.
 # local
@@ -383,60 +504,48 @@ def acr_grpc_health__grpc_health_new() -> AcrGrpcHealth__GrpcHealth:
 # Set the serving status for service ("" for overall server health); returns t on acknowledgement.
 # !caps: !actors
 def acr_grpc_health__grpc_health_set(h: AcrGrpcHealth__GrpcHealth, service: str, status: int) -> bool:
-    me: Pid[AcrGrpcHealth__HealthReply] = self()
-    tok = acr_grpc_health__next_health_tok(h)
-    if (tok < 0):
+    hp = acr_grpc_health__grpchealth_pid(h)
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(hp))):
         return None
     else:
-        send(acr_grpc_health__grpchealth_pid(h), AcrGrpcHealth__HealthSet(tok, service, status, me))
-        __xar_msg = recv_timeout(5000)  # recv-match
-        if __xar_msg is None:
+        me: Pid[AcrGrpcHealth__HealthReply] = self()
+        tok = acr_grpc_health__next_health_tok(h)
+        if (tok < 0):
             return None
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrGrpcHealth__HealthAck(t0, ok) if al_num_eq(t0, tok):
-                    return ok
+            send(hp, AcrGrpcHealth__HealthSet(tok, service, status, me))
+            return acr_grpc_health__await_health_ack(hp, tok, 25, 5000)
 
 # Remove service from the health registry (subsequent checks report unknown service).
 # !caps: !actors
 def acr_grpc_health__grpc_health_del(h: AcrGrpcHealth__GrpcHealth, service: str) -> bool:
-    me: Pid[AcrGrpcHealth__HealthReply] = self()
-    tok = acr_grpc_health__next_health_tok(h)
-    if (tok < 0):
+    hp = acr_grpc_health__grpchealth_pid(h)
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(hp))):
         return None
     else:
-        send(acr_grpc_health__grpchealth_pid(h), AcrGrpcHealth__HealthDel(tok, service, me))
-        __xar_msg = recv_timeout(5000)  # recv-match
-        if __xar_msg is None:
+        me: Pid[AcrGrpcHealth__HealthReply] = self()
+        tok = acr_grpc_health__next_health_tok(h)
+        if (tok < 0):
             return None
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrGrpcHealth__HealthAck(t0, ok) if al_num_eq(t0, tok):
-                    return ok
+            send(hp, AcrGrpcHealth__HealthDel(tok, service, me))
+            return acr_grpc_health__await_health_ack(hp, tok, 25, 5000)
 
 # Look up service status with correlation token, distinguishing absent from timeout/unavailable.
 # local
 # !caps: !actors
 def acr_grpc_health__health_lookup(h: AcrGrpcHealth__GrpcHealth, service: str) -> AcrGrpcHealth__HealthLookupRes:
-    me: Pid[AcrGrpcHealth__HealthReply] = self()
-    tok = acr_grpc_health__next_health_tok(h)
-    if (tok < 0):
+    hp = acr_grpc_health__grpchealth_pid(h)
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(hp))):
         return AcrGrpcHealth__HealthUnavailable()
     else:
-        send(acr_grpc_health__grpchealth_pid(h), AcrGrpcHealth__HealthLookup(tok, service, me))
-        __xar_msg = recv_timeout(5000)  # recv-match
-        if __xar_msg is None:
+        me: Pid[AcrGrpcHealth__HealthReply] = self()
+        tok = acr_grpc_health__next_health_tok(h)
+        if (tok < 0):
             return AcrGrpcHealth__HealthUnavailable()
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrGrpcHealth__HealthVal(t0, found, st) if al_num_eq(t0, tok):
-                    if al_truthy(found):
-                        return AcrGrpcHealth__HealthFound(st)
-                    else:
-                        return AcrGrpcHealth__HealthNotFound()
+            send(hp, AcrGrpcHealth__HealthLookup(tok, service, me))
+            return acr_grpc_health__await_health_val(hp, tok, 25, 5000)
 
 # Query the current ServingStatus for service (returns SERVICE_UNKNOWN if absent, UNKNOWN if unavailable).
 # !caps: !actors
@@ -449,16 +558,37 @@ def acr_grpc_health__grpc_health_get(h: AcrGrpcHealth__GrpcHealth, service: str)
         case AcrGrpcHealth__HealthUnavailable():
             return 0
 
-# Stop the health registry actor cleanly.
+# Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+# local
+# !caps: !actors
+def acr_grpc_health__stop_htok(tg: Pid[AcrGrpcHealth__HTokCmd]) -> bool:
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(tg))):
+        return True
+    else:
+        monitor(tg)
+        send(tg, AcrGrpcHealth__HTokStop())
+        __xar_msg = recv_timeout(2000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, tg)):
+                    return True
+
+# Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
 # !caps: !actors
 def acr_grpc_health__grpc_health_stop(h: AcrGrpcHealth__GrpcHealth) -> bool:
     me: Pid[AcrGrpcHealth__HealthReply] = self()
     hp = acr_grpc_health__grpchealth_pid(h)
-    tok = acr_grpc_health__next_health_tok(h)
-    monitor(hp)
-    if (tok < 0):
+    tg = acr_grpc_health__grpchealth_tok_gen(h)
+    if (not al_truthy(acr_grpc_health____acr_rt_pid_alive(hp))):
+        acr_grpc_health__stop_htok(tg)
         return True
     else:
+        tok0 = acr_grpc_health__next_health_tok(h)
+        tok = (0 if (tok0 < 0) else tok0)
+        monitor(hp)
         send(hp, AcrGrpcHealth__HealthStop(tok, me))
         ok = (
             lambda __xar_msg:
@@ -493,7 +623,7 @@ def acr_grpc_health__grpc_health_stop(h: AcrGrpcHealth__GrpcHealth) -> bool:
                     )(__xar_msg[1])
                 )
         )(recv_timeout(5000))
-        send(acr_grpc_health__grpchealth_tok_gen(h), AcrGrpcHealth__HTokStop())
+        acr_grpc_health__stop_htok(tg)
         return ok
 
 # Mount /grpc.health.v1.Health/Check onto routes backed by health registry h.
