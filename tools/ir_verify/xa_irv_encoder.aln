@@ -771,7 +771,7 @@
             (values nil "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")))))))
 
 ;; Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
-(def- xav-run-check-enc-vs-gas-quiet ((comp str) (td str)) (!fs !exec)
+(def- xav-run-check-enc-vs-gas-quiet ((comp str) (td str)) (!fs !exec !try)
   (let ((objdump (xav-resolve-tool "objdump"))
         (gas (xav-resolve-tool "as")))
     (if (null objdump)
@@ -864,7 +864,7 @@
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 
 ;; Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-(def xav-run-check-encoder-quiet ((comp str) (td str)) (!fs !exec)
+(def xav-run-check-encoder-quiet ((comp str) (td str)) (!fs !exec !try)
   (bind (ok msg) (xav-check-compact-encoding comp td)
     (if (null ok)
       (values nil msg nil)
@@ -880,7 +880,7 @@
                   (values nil gas-msg skip-msg))))))))))
 
 ;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-(def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec)
+(def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec !try)
   (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
     (progn
       (if (not (null skip-msg)) (print skip-msg) nil)
