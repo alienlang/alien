@@ -990,8 +990,13 @@ static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
 }
 
 static bool rt_sha256_file(const char *path, char out_hex[65]) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return false;
+    }
     RtSha256 ctx;
     rt_sha256_init(&ctx);
     uint8_t buf[8192];
@@ -1011,12 +1016,27 @@ static bool rt_sha256_file(const char *path, char out_hex[65]) {
 }
 
 static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
-    int fd = open(sha_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(sha_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return false;
+    }
     char expected[66];
-    ssize_t r = read(fd, expected, 65);
+    size_t got = 0;
+    while (got < 65) {
+        ssize_t r = read(fd, expected + got, 65 - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
     close(fd);
-    if (r < 64) return false;
+    if (got < 64) return false;
     expected[64] = '\0';
 
     char actual[65];
