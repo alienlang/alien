@@ -7422,6 +7422,9 @@ def xa_be_wasm_refine_caps_raw(caps0, visited, body_m, td, bclo_tbl):
         "rt_i64_to_val",
         "rt_u64_to_val",
         "rt_w1d_i64_to_val",
+        "rt_w1d_u64_to_val",
+        "rt_w1d_alloc_big2",
+        "rt_w1d_i128_to_val",
         "rt_big_norm",
         "rt_cstr_to_num"
     ], visited)
@@ -7432,6 +7435,7 @@ def xa_be_wasm_refine_caps_raw(caps0, visited, body_m, td, bclo_tbl):
         "rt_b_f64_vec_mask_filter",
         "rt_b_i32_vec_mask_range",
         "rt_b_sys_fd_read_bytes",
+        "rt_b_fd_pread_u8",
         "rt_ffi_read_bytes"
     ], visited)
     c3 = xa_be_wasm_cap_or_rt(c2, "has-i32v", [
@@ -7463,6 +7467,8 @@ def xa_be_wasm_refine_caps_raw(caps0, visited, body_m, td, bclo_tbl):
         "rt_b_f64_vec_make",
         "rt_b_f64_vec_from_list",
         "rt_w1d_f64_vec_make_slow",
+        "rt_b_f32_vec_dot_batch",
+        "rt_b_f32_vec_dot_rows",
         "rt_b_i64_vec_hash_sum",
         "rt_b_i64_vec_radix_part8",
         "rt_ffi_read_f64_vec",
@@ -7470,7 +7476,8 @@ def xa_be_wasm_refine_caps_raw(caps0, visited, body_m, td, bclo_tbl):
     ], visited)
     c7 = xa_be_wasm_cap_or_rt(c6, "has-slice", ["rt_b_slice", "rt_w1d_slice_alloc_slow"], visited)
     c7b = xa_be_wasm_cap_or_rt(c7, "has-pid", ["rt_b_spawn", "rt_b_self", "rt_b_make_pid"], visited)
-    c8 = xa_be_wasm_cap_or_rt(c7b, "uses-syms", [
+    c7c = xa_be_wasm_cap_or_rt(c7b, "has-ext-bytes", ["rt_ext_bytes_from_str", "rt_ext_bytes_slice", "rt_ffi_ext_bytes_wrap"], visited)
+    c8 = xa_be_wasm_cap_or_rt(c7c, "uses-syms", [
         "rt_intern_buf",
         "rt_intern_buf_ptr",
         "rt_b_string_to_symbol",

@@ -58,7 +58,7 @@ private fun xacXaoPairPathsLoop(pairs: List<XacStrpair>, acc: XacStrlist): Any? 
 // Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
 private fun xacMcHashedOptKeys(): XacStrlist {
     return listOf(
-        "target", "o2", "o1-set", "shake", "no-shake", "caps", "pure",
+        "target", "o2", "opt-size", "o1-set", "shake", "no-shake", "caps", "pure",
         "strict-types", "no-typecheck", "strict-c-abi", "check-contracts", "lib",
         "lib-prefix", "freestanding", "minos", "sdk-version", "android-api",
         "a64-lse", "a64-dotprod", "gc-size", "gc-max-heap", "fp-contract", "acr",

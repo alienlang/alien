@@ -1444,7 +1444,8 @@ func xaBeWasmCapsAllSubtypes(m any) any {
 	__th_12 := xaBeWasmMput("has-map", true, __th_11)
 	__th_13 := xaBeWasmMput("has-vec", true, __th_12)
 	__th_14 := xaBeWasmMput("has-big", true, __th_13)
-	return xaBeWasmMput("has-pid", true, __th_14)
+	__th_15 := xaBeWasmMput("has-pid", true, __th_14)
+	return xaBeWasmMput("has-ext-bytes", true, __th_15)
 }
 
 // Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
@@ -1456,6 +1457,8 @@ func xaBeWasmCapsAllocHdr(opH any, m any) any {
 		sub := (xaAirVOpArg1(opH) & 248)
 		if (sub == 24) {
 			return alPut(alPut(m, "uses-heap", true), "uses-syms", true)
+		} else if (sub == 48) {
+			return alPut(alPut(m, "uses-heap", true), "has-big", true)
 		} else if (sub == 56) {
 			return alPut(alPut(m, "uses-heap", true), "has-f64v", true)
 		} else if (sub == 72) {
@@ -1550,7 +1553,9 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 		m6 := func() any {
 			if (alTruthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
 				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) ||
-				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search"))) {
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) ||
+				alEqual(nm, "rt_b_f32_vec_dot_batch") ||
+				alEqual(nm, "rt_b_f32_vec_dot_rows")) {
 				return alPut(m5, "has-f64v", true)
 			} else {
 				return m5
@@ -1572,7 +1577,15 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				return m7
 			}
 		}()
-		m9 := func() any { if (alTruthy(xaBeWasmStrHasP(nm, "u8_vec")) || alEqual(nm, "rt_b_bytes_from_tvec")) { return alPut(m8, "has-u8v", true) }; return m8 }()
+		m9 := func() any {
+			if (alTruthy(xaBeWasmStrHasP(nm, "u8_vec")) ||
+				alEqual(nm, "rt_b_bytes_from_tvec") ||
+				alEqual(nm, "rt_b_fd_pread_u8")) {
+				return alPut(m8, "has-u8v", true)
+			} else {
+				return m8
+			}
+		}()
 		m10 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "slice")) { return alPut(m9, "has-slice", true) }; return m9 }()
 		m10b := func() any { if alTruthy(xaBeWasmStrHasP(nm, "ext_bytes")) { return alPut(m10, "has-ext-bytes", true) }; return m10 }()
 		m11 := func() any {
@@ -1603,6 +1616,7 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 			alEqual(nm, "rt_u64_to_val") ||
 			alEqual(nm, "rt_w1d_u64_to_val") ||
 			alEqual(nm, "rt_w1d_i64_to_val") ||
+			alEqual(nm, "rt_w1d_i128_to_val") ||
 			alTruthy(xaBeWasmStrHasP(nm, "rt_b_u64")) ||
 			alEqual(nm, "rt_w1d_raws_at") ||
 			alEqual(nm, "rt_add2") ||
@@ -1610,6 +1624,10 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 			alEqual(nm, "rt_mul2") ||
 			alEqual(nm, "rt_div2") ||
 			alEqual(nm, "rt_mod2") ||
+			alEqual(nm, "rt_add2_fold") ||
+			alEqual(nm, "rt_sub2_fold") ||
+			alEqual(nm, "rt_mul2_fold") ||
+			alEqual(nm, "rt_neg") ||
 			alEqual(nm, "rt_b_add") ||
 			alEqual(nm, "rt_b_sub") ||
 			alEqual(nm, "rt_b_mul") ||
@@ -1620,6 +1638,10 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 			alEqual(nm, "rt_b_sys_time_ns") ||
 			alEqual(nm, "rt_b_bytes_u64_at") ||
 			alEqual(nm, "rt_b_bytes_i64_at") ||
+			alEqual(nm, "rt_b_bytes_xxh64") ||
+			alEqual(nm, "rt_b_i32_vec_sum") ||
+			alEqual(nm, "rt_b_i32_vec_dot") ||
+			alEqual(nm, "rt_vref_i64s") ||
 			alEqual(nm, "rt_ext_bytes_u64_at") ||
 			alEqual(nm, "rt_ext_bytes_i64_at") ||
 			alTruthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
@@ -1627,6 +1649,7 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 			alEqual(nm, "rt_ffi_i64_to_val") ||
 			alEqual(nm, "rt_ffi_u64_to_val") ||
 			alEqual(nm, "rt_ffi_read_i64") ||
+			alEqual(nm, "rt_ffi_read_u64_be") ||
 			alTruthy(xaBeWasmStrHasP(nm, "i64_vec"))) {
 			return alPut(m13, "has-big", true)
 		} else {
@@ -1677,6 +1700,16 @@ func xaBeWasmCapsScanQval(wl any, m any) any {
 			return xaBeWasmCapsScanQval(
 				rem,
 				func() any { if alEqual(stringDowncase(alStr(x)), "t") { return m }; return alPut(alPut(m, "uses-syms", true), "uses-heap", true) }(),
+			)
+		} else if (pairp(x) && alEq(alHead(x), alSym("__xa_vec_lit"))) {
+			return xaBeWasmCapsScanQval(
+				alCons(alTail(x), rem),
+				alPut(alPut(m, "has-vec", true), "uses-heap", true),
+			)
+		} else if (pairp(x) && alEq(alHead(x), alSym("__xa_map_lit"))) {
+			return xaBeWasmCapsScanQval(
+				alCons(alTail(x), rem),
+				alPut(alPut(m, "has-map", true), "uses-heap", true),
 			)
 		} else if pairp(x) {
 			return xaBeWasmCapsScanQval(alCons(alHead(x), alCons(alTail(x), rem)), alPut(m, "uses-heap", true))
@@ -1845,7 +1878,7 @@ func xaBeWasmCapsExpParams(ps any, m any) any {
 				return alPut(alPut(m, "has-f64", true), "uses-heap", true)
 			} else if (alEqual(ty, "i64") || alEqual(ty, "u64") || alEqual(ty, "int")) {
 				return alPut(alPut(m, "has-big", true), "uses-heap", true)
-			} else if alEqual(ty, "c-str") {
+			} else if (alEqual(ty, "c-str") || alEqual(ty, "c-bytes")) {
 				return alPut(m, "uses-heap", true)
 			} else {
 				return m
