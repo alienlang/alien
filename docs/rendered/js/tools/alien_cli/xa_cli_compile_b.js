@@ -452,10 +452,13 @@ function xacMcPublishHit(opts, artHit, bpair, t0) {
   }
 }
 
-/** Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact. */
+/**
+ * Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+ * compile, and publish Layer-3 artifact.
+ */
 // local
-/** @param {XacOpts} effOpts @param {string} compiler @param {string} selfDir @param {bigint} t0 @param {unknown} mcDir @param {unknown} compFp @param {unknown} artKey @param {unknown} artPath @param {string} effWorkPath @param {unknown} bpair @param {unknown} directStage @caps (!io !fs !net !exec !try) @returns {bigint} */
-function xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage) {
+/** @param {XacOpts} effOpts @param {string} compiler @param {string} selfDir @param {bigint} t0 @param {unknown} mcDir @param {unknown} compFp @param {unknown} artKey @param {unknown} artPath @param {string} effWorkPath @param {unknown} bpair @param {unknown} directStage @param {unknown} preSrc @caps (!io !fs !net !exec !try) @returns {bigint} */
+function xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage, preSrc) {
   const optsMc = (
     (stringp(mcDir) && stringp(compFp))
       ? mapPut(mapPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp)
@@ -475,7 +478,7 @@ function xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, art
         sym("expanded"),
         macPath,
         mpair,
-        xacMacroSourceInput(optsW, cons(null, compiler), effWorkPath, bpair, true),
+        xacMacroSourceInputSrc(optsW, cons(null, compiler), effWorkPath, bpair, true, preSrc),
         xacLetOkWith(
           e(
             (() => {
@@ -497,7 +500,7 @@ function xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, art
         )
       )
       : (() => {
-        const mac = xacMacroCompileInput(optsW, cons(null, compiler), effWorkPath, bpair);
+        const mac = xacMacroCompileInputSrc(optsW, cons(null, compiler), effWorkPath, bpair, preSrc);
         const mpair = (al_eq(head(mac), sym("expanded")) ? tail(mac) : null);
         const runOpts = (al_truthy(mpair) ? mapPut(optsW, "file", tail(mpair)) : optsW);
         const r2 = xacDoCompileWith(runOpts, compiler, selfDir, t0);
@@ -540,7 +543,7 @@ function xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk) {
         : cons(sym("off"), null)
     );
     const artElig = (stringp(selfFp) ? (stringp(compFp) ? xacMcArtEligibleP(effOpts) : null) : null);
-    const bres = xacPrepareBundleSrcEx(
+    const bres = xacPrepareBundleSrcOpt(
       effOpts,
       fileP,
       libOk,
@@ -548,7 +551,8 @@ function xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk) {
       cons(null, compiler),
       preMc,
       compRec,
-      al_bool((!al_truthy(artElig)))
+      al_bool((!al_truthy(artElig))),
+      true
     );
     if (al_eq(head(bres), sym("err"))) {
       return xacErrOpts(effOpts, "compile", tail(bres), 1n, t0);
@@ -582,14 +586,16 @@ function xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk) {
           );
           const directStage = (al_truthy(isDir) ? stPair : null);
           const effWorkPath = (al_truthy(stPair) ? tail(stPair) : head(tail(bres)));
-          return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage);
+          return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath, bpair, directStage, (al_truthy(isDir) ? rawSrc : workSrc));
         }
       }
+    } else if (al_eq(head(bres), sym("direct-fast"))) {
+      return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, null, null, head(tail(bres)), null, null, tail(tail(bres)));
     } else {
       const isB = al_eq(head(bres), sym("bundled"));
       const bpair = (al_truthy(isB) ? tail(bres) : null);
       const workPath = (al_truthy(isB) ? tail(bpair) : tail(bres));
-      return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, null, null, workPath, bpair, null);
+      return xacCompileStagedMiss(effOpts, compiler, selfDir, t0, mcDir, compFp, null, null, workPath, bpair, null, null);
     }
   }
 }

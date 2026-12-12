@@ -4,7 +4,9 @@
 ;; 5,000,000 and 10,000,000 iterations up to the few rare-path boxes (under 1 KiB more, where one box per iteration
 ;; would be 80 MB), so no iteration makes a box. The loops keep an f64 accumulator whose box is needed
 ;; only after the loop, by an error message that never fires, by a cold call with ten f64 arguments (the ninth and
-;; tenth are passed boxed), or by a list it logs into every 2^20 iterations (its back edges then carry no box). The
+;; tenth are passed boxed), or by a list it logs into every 2^20 iterations (its back edges then carry no box); a fifth
+;; loop calls an out-of-line 12-arm dispatch whose loaded f64 is boxed only for a never-taken arm (the dispatch has no
+;; float arithmetic opcode, so an opcode prescan must not skip box sinking in multi-function modules). The
 ;; property is -O2 only (-O1 keeps a box per iteration), and the a64 unit always runs -O1 first, hence `noa64`;
 ;; r16_air_f64_fdiv_sr_box_sink checks the same loops' values on every level and target.
 
@@ -39,13 +41,26 @@
     (let ((a2 (f64+ (f64* acc 0.999) 0.5)))
       (if (fx= (fxand i 1048575) 0) (rare-loop (fx+ i 1) n a2 (cons a2 log)) (rare-loop (fx+ i 1) n a2 log)))))
 
+;; Box of a loaded f64 that only the rare first arm of a 12-arm dispatch keeps: the function has no float
+;; arithmetic opcode (an `l.load` payload), so a float-opcode prescan must not skip box sinking for it.
+(def- load-pick ((v f64-vec) (k i64) (acc i64)) -> i64 !io
+  (let ((x (f64-vec-ref v 0)))
+    (cond ((fx= k 1) (print x) acc) ((fx= k 2) (fx+ acc 2)) ((fx= k 3) (fx+ acc 3)) ((fx= k 4) (fx+ acc 4))
+          ((fx= k 5) (fx+ acc 5)) ((fx= k 6) (fx+ acc 6)) ((fx= k 7) (fx+ acc 7)) ((fx= k 8) (fx+ acc 8))
+          ((fx= k 9) (fx+ acc 9)) ((fx= k 10) (fx+ acc 10)) ((fx= k 11) (fx+ acc 11)) (t acc))))
+
+;; Loop calling load-pick with a k the compiler cannot see (2 + n mod 8), so the box is never needed.
+(def- load-loop ((i i64) (n i64) (k i64) (v f64-vec) (acc i64)) -> i64 !io
+  (if (fx>= i n) acc (load-loop (fx+ i 1) n k v (load-pick v k acc))))
+
 ;; Entry of the re-run binary: runs loop k for n iterations; prints the same result for every n.
-(def probe ((k i64) (n i64)) -> bool
+(def probe ((k i64) (n i64)) -> bool !io
   (cond
     ((fx= k 0) (f64> (car (exit-loop 0 n 0.0)) 1.0))
     ((fx= k 1) (f64> (check-loop 0 n 0.0) 1.0))
     ((fx= k 2) (f64> (call-loop 0 n 0.0 0.0) 1.0))
-    (t (fx> (len (rare-loop 0 n 0.0 nil)) 1))))
+    ((fx= k 3) (fx> (len (rare-loop 0 n 0.0 nil)) 1))
+    (t (fx> (load-loop 0 n (fx+ 2 (fxand n 7)) (f64-vec-from-list (list 1.5)) (load-pick (f64-vec-from-list (list 2.5)) n 0)) 0))))
 
 ;; Decimal number starting at index i of s, accumulated onto acc.
 (def- r16bs-num ((s str) (i i64) (acc i64)) -> i64
@@ -78,6 +93,6 @@
 (def- r16bs-flat ((k i64)) -> bool (!exec !io)
   (let ((d (r16bs-delta k))) (and (fx>= d 0) (fx< d 1024))))
 
-;; Per-loop checks (exit, error message, cold call, rare log), each t.
+;; Per-loop checks (exit, error message, cold call, rare log, loaded f64), each t.
 (def main () (!exec !io)
-  (list (r16bs-flat 0) (r16bs-flat 1) (r16bs-flat 2) (r16bs-flat 3)))
+  (list (r16bs-flat 0) (r16bs-flat 1) (r16bs-flat 2) (r16bs-flat 3) (r16bs-flat 4)))

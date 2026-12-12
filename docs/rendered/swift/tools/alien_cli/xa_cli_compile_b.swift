@@ -348,9 +348,10 @@ private func xacMcPublishHit(_ opts: XacOpts, _ artHit: String, _ bpair: Any, _ 
     }
 }
 
-/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+/// compile, and publish Layer-3 artifact.
 // !caps: (!io !fs !net !exec !try)
-private func xacCompileStagedMiss(_ effOpts: XacOpts, _ compiler: String, _ selfDir: String, _ t0: Int64, _ mcDir: Any, _ compFp: Any, _ artKey: Any, _ artPath: Any, _ effWorkPath: String, _ bpair: Any, _ directStage: Any) -> Int64 {
+private func xacCompileStagedMiss(_ effOpts: XacOpts, _ compiler: String, _ selfDir: String, _ t0: Int64, _ mcDir: Any, _ compFp: Any, _ artKey: Any, _ artPath: Any, _ effWorkPath: String, _ bpair: Any, _ directStage: Any, _ preSrc: Any) -> Int64 {
     let optsMc = ((stringp(mcDir) && stringp(compFp)) ? (effOpts.merging(["_mc-dir": mcDir]) { _, new in new }).merging(["_mc-comp-fp": compFp]) { _, new in new } : effOpts)
     let optsW = (optsMc.merging(["orig-file": xacOrigLabel(effOpts, "file")]) { _, new in new }).merging(["file": effWorkPath]) { _, new in new }
     let rc = ({
@@ -366,7 +367,7 @@ private func xacCompileStagedMiss(_ effOpts: XacOpts, _ compiler: String, _ self
                 "expanded",
                 macPath,
                 mpair,
-                xacMacroSourceInput(optsW, (nil, compiler), effWorkPath, bpair, true),
+                xacMacroSourceInputSrc(optsW, (nil, compiler), effWorkPath, bpair, true, preSrc),
                 xacLetOkWith(
                     e(
                         ({
@@ -388,7 +389,7 @@ private func xacCompileStagedMiss(_ effOpts: XacOpts, _ compiler: String, _ self
                 )
             )
         } else {
-            let mac = xacMacroCompileInput(optsW, (nil, compiler), effWorkPath, bpair)
+            let mac = xacMacroCompileInputSrc(optsW, (nil, compiler), effWorkPath, bpair, preSrc)
             let mpair = (mac.0 == "expanded" ? mac.1 : nil)
             let runOpts = (mpair != nil ? optsW.merging(["file": mpair.1]) { _, new in new } : optsW)
             let r2 = xacDoCompileWith(runOpts, compiler, selfDir, t0)
@@ -422,7 +423,7 @@ private func xacDoCompileBundled(_ effOpts: XacOpts, _ fileP: String, _ compiler
         let selfFp = (fps != nil ? fps[1] : nil)
         let preMc = ((stringp(mcDir) && stringp(selfFp)) ? ("ok", (mcDir, selfFp)) : ("off", nil))
         let artElig = (stringp(selfFp) && stringp(compFp) && xacMcArtEligibleP(effOpts))
-        let bres = xacPrepareBundleSrcEx(
+        let bres = xacPrepareBundleSrcOpt(
             effOpts,
             fileP,
             libOk,
@@ -430,7 +431,8 @@ private func xacDoCompileBundled(_ effOpts: XacOpts, _ fileP: String, _ compiler
             (nil, compiler),
             preMc,
             compRec,
-            !(artElig != nil)
+            !(artElig != nil),
+            true
         )
         if bres.0 == "err" {
             return xacErrOpts(effOpts, "compile", bres.1, 1, t0)
@@ -471,10 +473,26 @@ private func xacDoCompileBundled(_ effOpts: XacOpts, _ fileP: String, _ compiler
                         artPath,
                         effWorkPath,
                         bpair,
-                        directStage
+                        directStage,
+                        (isDir != nil ? rawSrc : workSrc)
                     )
                 }
             }
+        } else if bres.0 == "direct-fast" {
+            return xacCompileStagedMiss(
+                effOpts,
+                compiler,
+                selfDir,
+                t0,
+                mcDir,
+                compFp,
+                nil,
+                nil,
+                bres.1.0,
+                nil,
+                nil,
+                bres.1.1
+            )
         } else {
             let isB = bres.0 == "bundled"
             let bpair = (isB != nil ? bres.1 : nil)
@@ -490,6 +508,7 @@ private func xacDoCompileBundled(_ effOpts: XacOpts, _ fileP: String, _ compiler
                 nil,
                 workPath,
                 bpair,
+                nil,
                 nil
             )
         }

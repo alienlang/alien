@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 201 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 221 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_meta/18, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3, xa_air_m4b_scan_sexp_bclos/4, xa_air_m4b_collect_blks_bclos/5, xa_air_m4b_filter_bclos/3, xa_air_m4b_base_nm/1, xa_air_m4b_mod_local_ok_p/1, xa_air_m4b_blks_has_cycle_p/2, xa_air_m4b_opt_l_fn_pre/1, xa_air_m4b_opt_l_fn_post_ro/2, xa_air_m4b_opt_l_fn/1]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 xa_qs_min_cells() ->
@@ -1223,22 +1223,29 @@ xa_air_m4b_any_full_rt_until_p(Cur, Stop) ->
     end.
 
 %% Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
-%% collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
+%% collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
+%% optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
 % local
-xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, Acc) ->
+xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, Meta, Acc) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
-        true -> [lists:reverse(Acc), JitP, BcloSeen, BcloAcc, RtAcc];
+        true -> [lists:reverse(Acc), JitP, BcloSeen, BcloAcc, RtAcc, Meta];
         false ->
             It = al_car(Hfuncs),
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
-                true -> xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(al_cdr(It), KdCtx));
+            Afn2 = case (al_car(It) =:= 'ptw-l') of
+                true -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx);
                 false ->
-                    xa_air_opt_l_fn(
-                        xa_air_opt_kd_apply_one(
-                            xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
-                            KdCtx
-                        )
+                    xa_air_opt_kd_apply_one(
+                        xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
+                        KdCtx
                     )
+            end,
+            Meta1 = case (Meta =:= nil orelse Meta =:= []) of
+                true -> nil;
+                false -> xa_air_m4b_hrel_meta_push(Afn2, KdCtx, Meta)
+            end,
+            Afn3 = case (al_car(It) =:= 'ptw-l') of
+                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
+                false -> xa_air_m4b_opt_l_fn(Afn2)
             end,
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
@@ -1252,7 +1259,7 @@ xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, Bclo
             end,
             Br = case al_truthy(JitP) of
                 true -> al_cons(BcloSeen, BcloAcc);
-                false -> xa_air_rt_collect_blks_bclos(Blks, 0, Nb, BcloTbl, BcloSeen, BcloAcc)
+                false -> xa_air_m4b_collect_blks_bclos(Blks, Nb, BcloTbl, BcloSeen, BcloAcc)
             end,
             NbSeen = al_car(Br),
             NbAcc = al_cdr(Br),
@@ -1284,6 +1291,7 @@ xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, Bclo
                 al_cdr(Rr),
                 Pctx,
                 KdCtx,
+                Meta1,
                 al_cons(Afn4, Acc)
             )
     end.
@@ -1339,30 +1347,30 @@ xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target,
             end
     end.
 
-%% Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+%% Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 %% runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 % local
 xa_air_m4b_par_fused_stream_jit_loop(Hfuncs, DataKinds, FnLblMap, DataMap, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, BcloSeen, BcloAcc, RtAcc, Pctx, KdCtx) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
-        true -> [Mod, Sst, Sdefs, true, BcloSeen, BcloAcc, RtAcc];
+        true -> [Mod, Sst, Sdefs, true, BcloSeen, BcloAcc, RtAcc, nil];
         false ->
             It = al_car(Hfuncs),
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
+            Afn2 = case (al_car(It) =:= 'ptw-l') of
                 true ->
-                    xa_air_opt_l_fn_post(
-                        case (KdCtx =:= nil orelse KdCtx =:= []) of
-                            true -> al_cdr(It);
-                            false -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx)
-                        end
-                    );
+                    case (KdCtx =:= nil orelse KdCtx =:= []) of
+                        true -> al_cdr(It);
+                        false -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx)
+                    end;
                 false ->
                     L0 = xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
-                    xa_air_opt_l_fn(
-                        case (KdCtx =:= nil orelse KdCtx =:= []) of
-                            true -> L0;
-                            false -> xa_air_opt_kd_apply_one(L0, KdCtx)
-                        end
-                    )
+                    case (KdCtx =:= nil orelse KdCtx =:= []) of
+                        true -> L0;
+                        false -> xa_air_opt_kd_apply_one(L0, KdCtx)
+                    end
+            end,
+            Afn3 = case (al_car(It) =:= 'ptw-l') of
+                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
+                false -> xa_air_m4b_opt_l_fn(Afn2)
             end,
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
@@ -1420,10 +1428,10 @@ xa_air_m4b_par_fused_stream_jit_loop(Hfuncs, DataKinds, FnLblMap, DataMap, Mod, 
 %% Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 %% codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 % local
-xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
+xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, Meta) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
-        true -> [Mod, Sst, Sdefs, JitP, BcloSeen, BcloAcc, RtAcc];
-        false -> case al_truthy(JitP) of
+        true -> [Mod, Sst, Sdefs, JitP, BcloSeen, BcloAcc, RtAcc, Meta];
+        false -> case (al_truthy(JitP) andalso (Meta =:= nil orelse Meta =:= [])) of
             true -> xa_air_m4b_par_fused_stream_jit_loop(
                 Hfuncs,
                 DataKinds,
@@ -1442,15 +1450,21 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                 KdCtx
             );
             false -> It = al_car(Hfuncs),
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
-                true -> xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(al_cdr(It), KdCtx));
+            Afn2 = case (al_car(It) =:= 'ptw-l') of
+                true -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx);
                 false ->
-                    xa_air_opt_l_fn(
-                        xa_air_opt_kd_apply_one(
-                            xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
-                            KdCtx
-                        )
+                    xa_air_opt_kd_apply_one(
+                        xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
+                        KdCtx
                     )
+            end,
+            Meta1 = case (Meta =:= nil orelse Meta =:= []) of
+                true -> nil;
+                false -> xa_air_m4b_hrel_meta_push(Afn2, KdCtx, Meta)
+            end,
+            Afn3 = case (al_car(It) =:= 'ptw-l') of
+                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
+                false -> xa_air_m4b_opt_l_fn(Afn2)
             end,
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
@@ -1458,17 +1472,27 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
             end,
             Blks = xa_air_fn_blocks(Afn3),
             Nb = xa_air_v_nblks(Blks),
-            FnRefs = xa_air_rt_shake_scan_blks(Blks, 0, Nb, nil),
-            Br = xa_air_rt_collect_blks_bclos(Blks, 0, Nb, BcloTbl, BcloSeen, BcloAcc),
+            FnRefs = case al_truthy(JitP) of
+                true -> nil;
+                false -> xa_air_rt_shake_scan_blks(Blks, 0, Nb, nil)
+            end,
+            Br = case al_truthy(JitP) of
+                true -> al_cons(BcloSeen, BcloAcc);
+                false -> xa_air_m4b_collect_blks_bclos(Blks, Nb, BcloTbl, BcloSeen, BcloAcc)
+            end,
             NbSeen = al_car(Br),
             NbAcc = al_cdr(Br),
-            Jit1 = case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of
+            Jit1 = case JitP of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case xa_air_m4b_any_full_runtime_ref_p(FnRefs) of
+                    case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            xa_air_m4b_any_full_rt_until_p(NbAcc, BcloAcc)
+                            case xa_air_m4b_any_full_runtime_ref_p(FnRefs) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xa_air_m4b_any_full_rt_until_p(NbAcc, BcloAcc)
+                            end
                     end
             end,
             Rr = case al_truthy(Jit1) of
@@ -1522,7 +1546,8 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                         al_car(Rr),
                         al_cdr(Rr),
                         Pctx,
-                        KdCtx
+                        KdCtx,
+                        Meta1
                     )
             end
         end
@@ -1557,14 +1582,18 @@ xa_air_m4b_merge_nhr_ctx(NhrCtx, PtwNhr, Target) ->
         end
     end.
 
-%% Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
-xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, PtwFacts) ->
+%% Fused M4b worker inner loop with optional precomputed whole-PTW facts and optional `hrel` metadata capture (`want-meta`).
+xa_air_m4b_par_fused_chunk_loop_meta(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, PtwFacts, WantMeta) ->
     PtwNogc = case (is_list(PtwFacts) andalso PtwFacts =/= []) of
         true -> al_car(PtwFacts);
         false -> nil
     end,
     PtwNhr = case (is_list(PtwFacts) andalso PtwFacts =/= []) of
         true -> al_cdr(PtwFacts);
+        false -> nil
+    end,
+    Meta0 = case al_truthy(WantMeta) of
+        true -> [meta];
         false -> nil
     end,
     case (xa_list_len(Hfuncs) > 128) of
@@ -1590,7 +1619,8 @@ xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl
                 RtSeen,
                 RtAcc,
                 Pctx,
-                KdCtx
+                KdCtx,
+                Meta0
             );
         false ->
             Lr = xa_air_m4b_par_fused_lower_loop(
@@ -1604,6 +1634,7 @@ xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl
                 RtAcc,
                 Pctx,
                 KdCtx,
+                Meta0,
                 nil
             ),
             Lfuncs = al_nth(0, Lr),
@@ -1617,9 +1648,33 @@ xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl
                 al_nth(1, Lr),
                 al_nth(2, Lr),
                 al_nth(3, Lr),
-                al_nth(4, Lr)
+                al_nth(4, Lr),
+                al_nth(5, Lr)
             ]
     end.
+
+%% Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, PtwFacts) ->
+    xa_air_m4b_par_fused_chunk_loop_meta(
+        Hfuncs,
+        DataKinds,
+        FnLblMap,
+        DataMap,
+        BcloTbl,
+        Mod,
+        Sst,
+        Sdefs,
+        Target,
+        JitP,
+        BcloSeen,
+        BcloAcc,
+        RtSeen,
+        RtAcc,
+        Pctx,
+        KdCtx,
+        PtwFacts,
+        nil
+    ).
 
 %% Fused M4b worker inner loop (wrapper without precomputed PTW facts).
 xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
@@ -3375,17 +3430,17 @@ xa_air_m4b_par_fused_chunk(Task) ->
             RtRefs = al_nth(6, Res),
             B1 = case (al_truthy(Jit0) orelse (ChunkData =:= nil orelse ChunkData =:= [])) of
                 true -> al_cons(Bseen0, Bacc0);
-                false -> xa_air_rt_scan_sexp_bclos(ChunkData, BcloTbl, Bseen0, Bacc0)
+                false -> xa_air_m4b_scan_sexp_bclos(ChunkData, BcloTbl, Bseen0, Bacc0)
             end,
             Mfd = xa_cmod_xcmdata(Mf),
             Mfq = xa_cmod_xcmquos(Mf),
             B2 = case (al_truthy(Jit0) orelse (Mfd =:= nil orelse Mfd =:= [])) of
                 true -> B1;
-                false -> xa_air_rt_scan_sexp_bclos(Mfd, BcloTbl, al_car(B1), al_cdr(B1))
+                false -> xa_air_m4b_scan_sexp_bclos(Mfd, BcloTbl, al_car(B1), al_cdr(B1))
             end,
             B3 = case (al_truthy(Jit0) orelse (Mfq =:= nil orelse Mfq =:= [])) of
                 true -> B2;
-                false -> xa_air_rt_scan_sexp_bclos(Mfq, BcloTbl, al_car(B2), al_cdr(B2))
+                false -> xa_air_m4b_scan_sexp_bclos(Mfq, BcloTbl, al_car(B2), al_cdr(B2))
             end,
             Bclos = case al_truthy(Jit0) of
                 true -> nil;
@@ -5393,6 +5448,607 @@ xa_air_m4b_o1_chunk_opt(Hfuncs, O1Ctx, DataKinds) ->
         false -> H1
     end.
 
+%% True when `lbl` is an unseen `"rt_clo_*"` candidate string (zero `bclo-tbl` lookup inside parallel workers).
+% local
+xa_air_m4b_raw_bclo_p(Lbl, Seen) ->
+    case (al_len(Lbl) >= 7) of
+        true ->
+            case (al_at(Lbl, 0) =:= 114) of
+                true ->
+                    case al_truthy(string_eq_at(Lbl, 0, "rt_clo_")) of
+                        true ->
+                            (not al_truthy(xa_sb_has_p(Lbl, Seen)));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Iteratively collect unseen `"rt_clo_*"` candidate strings from S-expression worklist `xs`/`stk` without `bclo-tbl`.
+% local
+xa_air_m4b_scan_list_raw_bclos(Xs, Stk, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> al_cons(Seen, Acc);
+            false -> xa_air_m4b_scan_list_raw_bclos(al_car(Stk), al_cdr(Stk), Seen, Acc)
+        end;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> Hd = al_car(Xs),
+            Tl = al_cdr(Xs),
+            case (is_list(Hd) andalso Hd =/= []) of
+                true -> H1 = al_car(Hd),
+                H2 = al_cdr(Hd),
+                case ((is_list(H2) andalso H2 =/= []) andalso
+                    al_null(al_cdr(H2)) andalso
+                    is_atom(H1) andalso
+                    al_truthy(xa_air_rt_air_tag_sym_p(H1))) of
+                    true ->
+                        V = al_car(H2),
+                        case is_list(V) of
+                            true -> case al_truthy(xa_air_m4b_raw_bclo_p(V, Seen)) of
+                                true -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, xa_sb_put(V, true, Seen), al_cons(V, Acc));
+                                false -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc)
+                            end;
+                            false -> case (is_number(V) orelse (V =:= nil orelse V =:= []) orelse is_float(V)) of
+                                true -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc);
+                                false -> xa_air_m4b_scan_list_raw_bclos(
+                                    H2,
+                                    case (Tl =:= nil orelse Tl =:= []) of
+                                        true -> Stk;
+                                        false -> al_cons(Tl, Stk)
+                                    end,
+                                    Seen,
+                                    Acc
+                                )
+                            end
+                        end;
+                    false ->
+                        xa_air_m4b_scan_list_raw_bclos(
+                            Hd,
+                            case (Tl =:= nil orelse Tl =:= []) of
+                                true -> Stk;
+                                false -> al_cons(Tl, Stk)
+                            end,
+                            Seen,
+                            Acc
+                        )
+                end;
+                false -> case is_list(Hd) of
+                    true -> case al_truthy(xa_air_m4b_raw_bclo_p(Hd, Seen)) of
+                        true -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, xa_sb_put(Hd, true, Seen), al_cons(Hd, Acc));
+                        false -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc)
+                    end;
+                    false -> case is_atom(Hd) of
+                        true -> case al_truthy(xa_air_rt_air_tag_sym_p(Hd)) of
+                            true -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc);
+                            false ->
+                                S = al_str(Hd),
+                                case al_truthy(xa_air_m4b_raw_bclo_p(S, Seen)) of
+                                    true -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, xa_sb_put(S, true, Seen), al_cons(S, Acc));
+                                    false -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc)
+                                end
+                        end;
+                        false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
+                            true -> xa_air_m4b_scan_list_raw_bclos(
+                                xa_air_rt_push_vec_elems(Hd, 0, al_len(Hd), nil),
+                                case (Tl =:= nil orelse Tl =:= []) of
+                                    true -> Stk;
+                                    false -> al_cons(Tl, Stk)
+                                end,
+                                Seen,
+                                Acc
+                            );
+                            false -> xa_air_m4b_scan_list_raw_bclos(Tl, Stk, Seen, Acc)
+                        end
+                    end
+                end
+            end;
+            false -> case (is_list(Xs) orelse is_atom(Xs) orelse (is_tuple(Xs) andalso element(1, Xs) =:= al_vec)) of
+                true -> xa_air_m4b_scan_list_raw_bclos([Xs], Stk, Seen, Acc);
+                false -> xa_air_m4b_scan_list_raw_bclos(nil, Stk, Seen, Acc)
+            end
+        end
+    end.
+
+%% Collect unseen `"rt_clo_*"` candidates from block instructions `insts[i..n)` (including `h.clo.new` callees).
+% local
+xa_air_m4b_collect_insts_raw_bclos(Insts, I, N, Seen, Acc) ->
+    case (I >= N) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            Args = xa_air_inst_args(Ins),
+            Res1 = case ((al_len(Op) =:= 9) andalso (Op =:= "h.clo.new")) of
+                true ->
+                    Lbl = xa_air_rt_resolve_clo_lbl(xa_air_v_callee_name(Args)),
+                    case (is_list(Lbl) andalso al_truthy(xa_air_m4b_raw_bclo_p(Lbl, Seen))) of
+                        true -> xa_air_m4b_scan_list_raw_bclos(Args, nil, xa_sb_put(Lbl, true, Seen), al_cons(Lbl, Acc));
+                        false -> xa_air_m4b_scan_list_raw_bclos(Args, nil, Seen, Acc)
+                    end;
+                false -> xa_air_m4b_scan_list_raw_bclos(Args, nil, Seen, Acc)
+            end,
+            xa_air_m4b_collect_insts_raw_bclos(Insts, al_wrap((I + 1)), N, al_car(Res1), al_cdr(Res1))
+    end.
+
+%% Collect unseen `"rt_clo_*"` candidates across all blocks and terminators `blks[b..nb)` without `bclo-tbl`.
+% local
+xa_air_m4b_collect_blks_raw_bclos(Blks, B, Nb, Seen, Acc) ->
+    case (B >= Nb) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            Blk = xa_air_v_blk_at(Blks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R0 = xa_air_m4b_collect_insts_raw_bclos(Insts, 0, xa_air_v_ninsts(Insts), Seen, Acc),
+            Tm = xa_air_blk_term(Blk),
+            R1 = case (Tm =:= nil orelse Tm =:= []) of
+                true -> R0;
+                false -> xa_air_m4b_scan_list_raw_bclos(xa_air_term_args(Tm), nil, al_car(R0), al_cdr(R0))
+            end,
+            xa_air_m4b_collect_blks_raw_bclos(Blks, al_wrap((B + 1)), Nb, al_car(R1), al_cdr(R1))
+    end.
+
+%% Dispatch S-expression bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-scan-sexp-bclos`.
+xa_air_m4b_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
+    case (Tbl =:= raw) of
+        true -> xa_air_m4b_scan_list_raw_bclos(Stk, nil, Seen, Acc);
+        false -> xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc)
+    end.
+
+%% Dispatch AIR block bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-collect-blks-bclos`.
+xa_air_m4b_collect_blks_bclos(Blks, Nb, Tbl, Seen, Acc) ->
+    case (Tbl =:= raw) of
+        true -> xa_air_m4b_collect_blks_raw_bclos(Blks, 0, Nb, Seen, Acc);
+        false -> xa_air_rt_collect_blks_bclos(Blks, 0, Nb, Tbl, Seen, Acc)
+    end.
+
+%% Filter worker raw `"rt_clo_*"` candidate list `xs` against parent `bclo-tbl` while preserving order.
+xa_air_m4b_filter_bclos(Xs, Tbl, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(Xs),
+            xa_air_m4b_filter_bclos(
+                al_cdr(Xs),
+                Tbl,
+                case al_truthy(xa_sb_has_p(X, Tbl)) of
+                    true -> al_cons(X, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world key.
+xa_air_m4b_base_nm(Nm) ->
+    N = al_len(Nm),
+    case ((N > 5) andalso al_truthy(string_eq_at(Nm, al_wrap((N - 5)), "__pwf"))) of
+        true -> al_sub(Nm, 0, al_wrap((N - 5)));
+        false -> Nm
+    end.
+
+%% True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for closed-world KD/`hrel` seeding.
+xa_air_m4b_mod_local_ok_p(Fn) ->
+    A = xa_air_fn_attrs(Fn),
+    case al_truthy(xa_air_v_has_attr_p(A, "mod-local")) of
+        true ->
+            ((not al_truthy(xa_air_v_has_attr_p(A, "entry"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(A, "ffi-export"))));
+        false -> nil
+    end.
+
+%% Capture minimal `(nm fn-params b0-params)` metadata for post-wave `hrel` hit validation when `fn` is eligible.
+% local
+xa_air_m4b_hrel_meta_push(Fn, KdCtx, Meta) ->
+    Nm = al_str(xa_air_fn_name(Fn)),
+    Bnm = xa_air_m4b_base_nm(Nm),
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
+        true -> al_len(Blks);
+        false -> 0
+    end,
+    case ((Nb > 0) andalso
+        al_truthy(xa_air_opt_loop_enabled_p(Fn)) andalso
+        ((KdCtx =:= nil orelse KdCtx =:= []) orelse
+            ((not maps:is_key(Nm, al_car(KdCtx))) andalso (not maps:is_key(Bnm, al_car(KdCtx))))) andalso
+        (al_truthy(xa_air_m4b_mod_local_ok_p(Fn)) orelse (not (Nm =:= Bnm)))) of
+        true -> al_cons([Nm, xa_air_fn_params(Fn), xa_air_blk_params(al_at(Blks, 0))], Meta);
+        false -> Meta
+    end.
+
+%% Collect block-index successor list from terminator operands `args` (`blk-ref` and `sw-arm` targets).
+% local
+xa_air_m4b_term_succs(Args, Blkidx, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Args),
+            Tg = xa_air_v_op_tag(A),
+            Bref = case (Tg =:= 'blk-ref') of
+                true -> A;
+                false -> case (Tg =:= 'sw-arm') of
+                    true -> al_nth(2, A);
+                    false -> nil
+                end
+            end,
+            Tid = case ((is_list(Bref) andalso Bref =/= []) andalso (al_car(Bref) =:= 'blk-ref')) of
+                true -> maps:get(xa_air_v_op_arg1(Bref), Blkidx, nil);
+                false -> nil
+            end,
+            xa_air_m4b_term_succs(
+                al_cdr(Args),
+                Blkidx,
+                case is_number(Tid) of
+                    true -> al_cons(Tid, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when any instruction in `insts[i..n)` is `h.case` or references a block (`blk-ref`) via an abnormal edge.
+% local
+% -spec xa_air_m4b_insts_abn_p(list(), integer(), integer()) -> any().
+xa_air_m4b_insts_abn_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            case ((Op =:= "h.case") orelse (Op =:= "h.catch.enter")) of
+                true -> true;
+                false -> xa_air_m4b_insts_abn_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Iterative 3-color DFS over `!i64-vec` `color` (0=white, 1=gray, 2=black) detecting any cycle reachable from block 0.
+% local
+% !unique: Color: !i64-vec
+% -spec xa_air_m4b_dfs_cycle(any(), list(integer()), list(), any()) -> any().
+xa_air_m4b_dfs_cycle(Stk, Color, Blocks, Blkidx) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            Top = al_car(Stk),
+            U = al_car(Top),
+            Ss = al_cdr(Top),
+            case (Ss =:= nil orelse Ss =:= []) of
+                true -> xa_air_m4b_dfs_cycle(al_cdr(Stk), i64_vec_set(Color, U, 2), Blocks, Blkidx);
+                false ->
+                    V = al_car(Ss),
+                    Rem = al_cdr(Ss),
+                    Cv = al_at(Color, V),
+                    case (Cv =:= 1) of
+                        true -> true;
+                        false -> case (Cv =:= 2) of
+                            true -> xa_air_m4b_dfs_cycle(al_cons(al_cons(U, Rem), al_cdr(Stk)), Color, Blocks, Blkidx);
+                            false -> Vblk = al_at(Blocks, V),
+                            Viv = xa_air_blk_insts(Vblk),
+                            case al_truthy(xa_air_m4b_insts_abn_p(Viv, 0, al_len(Viv))) of
+                                true -> true;
+                                false ->
+                                    Vtm = xa_air_blk_term(Vblk),
+                                    Vss = case (Vtm =:= nil orelse Vtm =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_m4b_term_succs(xa_air_term_args(Vtm), Blkidx, nil)
+                                    end,
+                                    xa_air_m4b_dfs_cycle(
+                                        [al_cons(V, Vss) | al_cons(al_cons(U, Rem), al_cdr(Stk))],
+                                        i64_vec_set(Color, V, 1),
+                                        Blocks,
+                                        Blkidx
+                                    )
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% True when `blocks` contains any reachable cycle or abnormal block-target op (`h.case`/`h.catch.enter`) from block 0.
+%% Uses `xa-air-opt-licm-has-retreat-p` first so forward-ordered DAGs return `nil` with zero `!i64-vec` allocations.
+% -spec xa_air_m4b_blks_has_cycle_p(list(), any()) -> any().
+xa_air_m4b_blks_has_cycle_p(Blocks, Blkidx) ->
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    case ((Nb =< 0) orelse
+        (Blkidx =:= nil orelse Blkidx =:= []) orelse
+        (not al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Blkidx)))) of
+        true -> nil;
+        false ->
+            B0 = al_at(Blocks, 0),
+            Iv0 = xa_air_blk_insts(B0),
+            case al_truthy(xa_air_m4b_insts_abn_p(Iv0, 0, al_len(Iv0))) of
+                true -> true;
+                false ->
+                    Tm0 = xa_air_blk_term(B0),
+                    S0 = case (Tm0 =:= nil orelse Tm0 =:= []) of
+                        true -> nil;
+                        false -> xa_air_m4b_term_succs(xa_air_term_args(Tm0), Blkidx, nil)
+                    end,
+                    xa_air_m4b_dfs_cycle(
+                        [al_cons(0, S0)],
+                        i64_vec_set(al_vec(lists:duplicate(Nb, 0)), 0, 1),
+                        Blocks,
+                        Blkidx
+                    )
+            end
+    end.
+
+%% Scan instructions `insts[i..n)` setting feature bits: 4=l.sar, 8=l.ult, 16=l.loadx, 32=f64, 64=l.sdiv/udiv, 128=l.load, 256=or/xor/trunc.
+% local
+% -spec xa_air_m4b_l_op_mask_insts(list(), integer(), integer(), integer()) -> integer().
+xa_air_m4b_l_op_mask_insts(Insts, I, N, M) ->
+    case ((I >= N) orelse ((M band 508) =:= 508)) of
+        true -> M;
+        false ->
+            Op = al_str(xa_air_inst_op(al_at(Insts, I))),
+            Bit = case (Op =:= "l.sar") of
+                true -> 4;
+                false -> case (Op =:= "l.ult") of
+                    true -> 8;
+                    false -> case (Op =:= "l.loadx") of
+                        true -> 16;
+                        false -> case (Op =:= "l.load") of
+                            true -> 128;
+                            false -> case ((Op =:= "l.or") orelse (Op =:= "l.xor") orelse (Op =:= "l.trunc")) of
+                                true -> 256;
+                                false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv")) of
+                                    true -> 64;
+                                    false -> case ((Op =:= "l.fcmp") orelse
+                                        (Op =:= "l.fmin") orelse
+                                        (Op =:= "l.fmax") orelse
+                                        (Op =:= "l.fsub") orelse
+                                        (Op =:= "l.fneg") orelse
+                                        (Op =:= "l.fabs") orelse
+                                        (Op =:= "l.fadd") orelse
+                                        (Op =:= "l.fmul") orelse
+                                        (Op =:= "l.fdiv") orelse
+                                        (Op =:= "h.f64.box") orelse
+                                        (Op =:= "h.f64.unbox")) of
+                                        true -> 32;
+                                        false -> 0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            xa_air_m4b_l_op_mask_insts(Insts, al_wrap((I + 1)), N, (M bor Bit))
+    end.
+
+%% Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
+% local
+% -spec xa_air_m4b_l_scan_mask_loop(list(), integer(), integer(), integer()) -> integer().
+xa_air_m4b_l_scan_mask_loop(Blocks, B, Nb, M) ->
+    case ((B >= Nb) orelse (M =:= 511)) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, B),
+            Ba = xa_air_blk_attrs(Blk),
+            M1 = case (al_truthy(xa_air_v_has_attr_p(Ba, "cold")) orelse
+                al_truthy(xa_air_v_has_attr_p(Ba, "pwf-cold"))) of
+                true -> (M bor 1);
+                false -> M
+            end,
+            M2 = case al_truthy(xa_air_v_has_attr_p(Ba, "loop-header")) of
+                true -> (M1 bor 2);
+                false -> M1
+            end,
+            Iv = xa_air_blk_insts(Blk),
+            xa_air_m4b_l_scan_mask_loop(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_m4b_l_op_mask_insts(Iv, 0, al_len(Iv), M2)
+            )
+    end.
+
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-pre`: skips provably no-op loop/f64/bswap/str-bypass/O2 passes.
+xa_air_m4b_opt_l_fn_pre(Fn0) ->
+    F00 = xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0)),
+    B00 = xa_air_fn_blocks(F00),
+    Nb0 = case (is_tuple(B00) andalso element(1, B00) =:= al_vec) of
+        true -> al_len(B00);
+        false -> 0
+    end,
+    LoopP = xa_air_opt_loop_enabled_p(F00),
+    Pm = case (Nb0 >= case al_truthy(LoopP) of
+        true -> 12;
+        false -> 32
+    end) of
+        true -> xa_air_m4b_l_scan_mask_loop(B00, 0, Nb0, 0);
+        false -> 511
+    end,
+    case (not al_truthy(LoopP)) of
+        true ->
+            Fa1 = case ((Pm band 260) =:= 0) of
+                true -> F00;
+                false -> xa_air_opt_l_bswap_fn(F00)
+            end,
+            Fa2 = xa_air_opt_l_unswitch_fn(Fa1),
+            F0a = case ((Fa2 =:= F00) andalso ((Pm band 32) =:= 0)) of
+                true -> Fa2;
+                false -> xa_air_opt_l_fminmax_fn(Fa2)
+            end,
+            Cyc = xa_air_m4b_blks_has_cycle_p(xa_air_fn_blocks(F0a), xa_air_fn_blkidx(F0a)),
+            F1 = case al_truthy(Cyc) of
+                true -> xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(F0a));
+                false -> F0a
+            end,
+            Caps1 = xa_air_fn_caps(F1),
+            F2 = case ((not (F1 =:= F0a)) andalso
+                is_number(Caps1) andalso
+                (not ((Caps1 band 512) =:= 0)) andalso
+                (not (al_len(xa_air_fn_blocks(F1)) =:= al_len(xa_air_fn_blocks(F0a))))) of
+                true -> xa_air_opt_l_fn_core(F1);
+                false -> F1
+            end,
+            F2a = case al_truthy(Cyc) of
+                true -> xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_unroll_scan_fn(F2));
+                false -> F2
+            end,
+            xa_air_opt_l_cse_imm64_fn(F2a);
+        false ->
+            Fa1_1 = case ((Pm band 260) =:= 0) of
+                true -> F00;
+                false -> xa_air_opt_l_bswap_fn(F00)
+            end,
+            Fa2_1 = xa_air_opt_licm_sink_fn(Fa1_1),
+            Fa3 = xa_air_opt_l_unswitch_fn(Fa2_1),
+            Fa4 = case ((Fa3 =:= F00) andalso (((Pm band 8) =:= 0) orelse ((Pm band 128) =:= 0))) of
+                true -> Fa3;
+                false -> xa_air_opt_l_str_bypass_fn(Fa3)
+            end,
+            Fa5 = case ((Fa4 =:= F00) andalso ((Pm band 32) =:= 0)) of
+                true -> Fa4;
+                false -> xa_air_opt_l_fminmax_fn(Fa4)
+            end,
+            F0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(Fa5)),
+            Cyc_1 = xa_air_m4b_blks_has_cycle_p(xa_air_fn_blocks(F0), xa_air_fn_blkidx(F0)),
+            F1_1 = case al_truthy(Cyc_1) of
+                true -> xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(F0));
+                false -> F0
+            end,
+            Caps1_1 = xa_air_fn_caps(F1_1),
+            F2_1 = case ((not (F1_1 =:= F0)) andalso
+                is_number(Caps1_1) andalso
+                (not ((Caps1_1 band 512) =:= 0)) andalso
+                (not (al_len(xa_air_fn_blocks(F1_1)) =:= al_len(xa_air_fn_blocks(F0))))) of
+                true -> xa_air_opt_l_fn_core(F1_1);
+                false -> F1_1
+            end,
+            case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F2_1), "opt-size")) of
+                true -> xa_air_opt_l_o2_post_pre(
+                    xa_air_opt_l_cse_imm64_fn(
+                        case al_truthy(Cyc_1) of
+                            true -> xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(F2_1));
+                            false -> xa_air_opt_l_o2_pre(F2_1)
+                        end
+                    )
+                );
+                false -> case al_truthy(Cyc_1) of
+                    true -> xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2_1)))))));
+                    false -> F2p = case ((F2_1 =:= F00) andalso ((Pm band 40) =:= 0)) of
+                        true -> F2_1;
+                        false -> xa_air_opt_l_o2_pre(F2_1)
+                    end,
+                    F2b = case ((F2p =:= F00) andalso ((Pm band 8) =:= 0)) of
+                        true -> F2p;
+                        false -> xa_air_opt_bw_fn(F2p)
+                    end,
+                    xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(F2b))
+                end
+            end
+    end.
+
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
+%% (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
+xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
+    Nm = al_str(xa_air_fn_name(Fn)),
+    Bnm = xa_air_m4b_base_nm(Nm),
+    case (not (Nm =:= Bnm)) of
+        true -> xa_air_opt_l_fn_post_ro(Fn, RoFns);
+        false ->
+            LoopP = xa_air_opt_loop_enabled_p(Fn),
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
+                true -> al_len(Blks);
+                false -> 0
+            end,
+            ProbeP = case (Nb >= 4) of true -> xa_air_pwf_any_probe_p(Blks, 0, Nb); false -> nil end,
+            Cyc = case (al_truthy(LoopP) andalso (not al_truthy(ProbeP))) of
+                true -> xa_air_m4b_blks_has_cycle_p(Blks, xa_air_fn_blkidx(Fn));
+                false -> true
+            end,
+            Q1 = case al_truthy(ProbeP) of
+                true -> xa_air_opt_pwf_fn_ro(Fn, RoFns);
+                false -> case (not al_truthy(LoopP)) of
+                    true -> Fn;
+                    false -> case al_truthy(Cyc) of
+                        true -> xa_air_opt_l_shl_factor_fn(Fn);
+                        false -> Fb0 = xa_air_opt_l_shl_factor_core(Fn),
+                        Fb1 = xa_air_opt_l_cold_sink_fn(Fb0),
+                        case ((Fb0 =:= Fn) andalso (Fb1 =:= Fb0)) of
+                            true -> Fb1;
+                            false -> xa_air_opt_l_shl_factor_core(Fb1)
+                        end
+                    end
+                end
+            end,
+            case (not al_truthy(LoopP)) of
+                true ->
+                    Q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(Q1)),
+                    case al_null(xa_air_wproof_calls_of(Q5)) of
+                        true -> Q5;
+                        false -> xa_air_wproof_l_check(Q5)
+                    end;
+                false ->
+                    Q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(Q1)))),
+                    Qblks = xa_air_fn_blocks(Q6),
+                    Qnb = al_len(Qblks),
+                    Qm = case (Qnb >= 16) of
+                        true -> xa_air_m4b_l_scan_mask_loop(Qblks, 0, Qnb, 0);
+                        false -> 511
+                    end,
+                    Q7 = xa_air_opt_r1_sar3_fn(Q6),
+                    S3f1 = (Q7 =:= Q6),
+                    Q8 = case ((Qm band 2) =:= 0) of
+                        true -> Q7;
+                        false -> xa_air_opt_r1_unbox_lh_fn(Q7)
+                    end,
+                    Q9 = case ((Q8 =:= Q7) andalso (((Qm band 4) =:= 0) orelse ((Qm band 8) =:= 0))) of
+                        true -> Q8;
+                        false -> xa_air_opt_r1_ult_add_fn(Q8)
+                    end,
+                    Skip10 = case al_truthy(S3f1) of true -> ((Q8 =:= Q7) andalso (Q9 =:= Q8)); false -> nil end,
+                    Q10 = case al_truthy(Skip10) of
+                        true -> Q9;
+                        false -> xa_air_opt_r1_sar3_fn(Q9)
+                    end,
+                    S3f2 = case al_truthy(Skip10) of
+                        true -> true;
+                        false -> (Q10 =:= Q9)
+                    end,
+                    Q11 = case ((Q10 =:= Q6) andalso ((Qm band 8) =:= 0)) of
+                        true -> Q10;
+                        false -> xa_air_opt_r1_bce_win_fn(Q10)
+                    end,
+                    Q12 = case ((Q11 =:= Q6) andalso ((Qm band 4) =:= 0)) of
+                        true -> Q11;
+                        false -> xa_air_opt_r1_untag_use_fn(Q11)
+                    end,
+                    Q13 = case (al_truthy(S3f2) andalso (Q11 =:= Q10) andalso (Q12 =:= Q11)) of
+                        true -> Q12;
+                        false -> xa_air_opt_r1_sar3_fn(Q12)
+                    end,
+                    Q14 = xa_air_opt_r2_post_dom_fn(Q13),
+                    Q15 = xa_air_opt_r1_sink_br_fn(Q14),
+                    Q16 = case ((Q15 =:= Q6) andalso ((Qm band 16) =:= 0)) of
+                        true -> Q15;
+                        false -> xa_air_opt_r1_load2_win_fn(Q15)
+                    end,
+                    Q17 = case ((Q15 =:= Q14) andalso (Q16 =:= Q15)) of
+                        true -> Q16;
+                        false -> xa_air_opt_r1_sink_br_fn(Q16)
+                    end,
+                    Q18 = xa_air_opt_r1_sink_cold_fn(Q17),
+                    case al_null(xa_air_wproof_calls_of(Q18)) of
+                        true -> Q18;
+                        false -> xa_air_wproof_l_check(Q18)
+                    end
+            end
+    end.
+
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
+xa_air_m4b_opt_l_fn(Fn0) ->
+    xa_air_m4b_opt_l_fn_post_ro(xa_air_m4b_opt_l_fn_pre(Fn0), nil).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -5442,6 +6098,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

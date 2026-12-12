@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 95 effectful]
 // effects: sys-exec=5, io=2
 package alien
 
@@ -364,21 +364,27 @@ func xacSkipShebang(s string, n int64) int64 {
 func xacMayHaveDefmacroP(s any) bool {
 	if (s == nil) {
 		return nil
+	} else if ((bytesFindByte(s, 0, 124) < 0) && (stringFind(stringDowncase(s), "defmacro", 0) < 0)) {
+		return nil
 	} else {
 		n := alLen(s)
 		return xacMayHaveDefmacroLoop(s, xacSkipShebang(s, n), n, true)
 	}
 }
 
-// Check the CLI and environment bypasses before looking at the cache filesystem.
+// Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
 // local
 // !caps: (!fs-ro !exec !try)
 func xacMacroCacheEnabledP(opts XacOpts) bool {
-	return ((!(alTruthy(alGet(opts, "no-macro-cache")))) &&
-		(!(alEqual(xacGetenv("NO_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+	if alTruthy(alGet(opts, "no-macro-cache")) {
+		return nil
+	} else {
+		eb := xacReadProcEnv()
+		return ((!(alEqual(xacEnvInBuf(eb, "NO_CACHE"), "1"))) &&
+			(!(alEqual(xacEnvInBuf(eb, "ALIEN_NO_MACRO_CACHE"), "1"))) &&
+			(!(alEqual(xacEnvInBuf(eb, "ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+			(!(alEqual(xacEnvInBuf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))))
+	}
 }
 
 // Treat an empty override as unset so cache directory precedence is unambiguous.
@@ -1479,36 +1485,54 @@ func xacMaybeExpandMacros(opts XacOpts, selfDir string, srcPath string, bundle a
 	}
 }
 
+// Skip expansion when the source has no macro token, reusing pre-read text `pre-src` when non-nil.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroSourceInputSrc(opts XacOpts, runner any, srcPath string, bundle any, required bool, preSrc any) XacTagged[any] {
+	src := func() any { if stringp(preSrc) { return preSrc }; return nil }()
+	if stringp(src) {
+		if alTruthy(xacMayHaveDefmacroP(src)) {
+			return xacExpandMacroInput(opts, runner, srcPath, src, bundle, required)
+		} else {
+			return alCons(alSym("direct"), srcPath)
+		}
+	} else {
+		r := xaTry(
+			func() any {
+				return readFile(srcPath)
+			},
+		)
+		if (!(alEq(alAt(r, 0), alSym("ok")))) {
+			if alTruthy(required) {
+				return alCons(alSym("err"), formatSexp(alAt(r, 1)))
+			} else {
+				return alCons(alSym("direct"), srcPath)
+			}
+		} else if alTruthy(xacMayHaveDefmacroP(alAt(r, 1))) {
+			return xacExpandMacroInput(opts, runner, srcPath, alAt(r, 1), bundle, required)
+		} else {
+			return alCons(alSym("direct"), srcPath)
+		}
+	}
+}
+
 // Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
 // local
 // !caps: (!fs !exec !try)
 func xacMacroSourceInput(opts XacOpts, runner any, srcPath string, bundle any, required bool) XacTagged[any] {
-	r := xaTry(
-		func() any {
-			return readFile(srcPath)
-		},
-	)
-	if (!(alEq(alAt(r, 0), alSym("ok")))) {
-		if alTruthy(required) {
-			return alCons(alSym("err"), formatSexp(alAt(r, 1)))
-		} else {
-			return alCons(alSym("direct"), srcPath)
-		}
-	} else if alTruthy(xacMayHaveDefmacroP(alAt(r, 1))) {
-		return xacExpandMacroInput(opts, runner, srcPath, alAt(r, 1), bundle, required)
-	} else {
-		return alCons(alSym("direct"), srcPath)
-	}
+	return xacMacroSourceInputSrc(opts, runner, srcPath, bundle, required, nil)
 }
 
-// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+// Opportunistically expand for compile/JIT using pre-read `pre-src` when available, avoiding env/file I/O on macro-free files.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroCompileInput(opts XacOpts, runner any, srcPath string, bundle any) XacTagged[any] {
-	if alTruthy(xacMacroCacheEnabledP(opts)) {
+func xacMacroCompileInputSrc(opts XacOpts, runner any, srcPath string, bundle any, preSrc any) XacTagged[any] {
+	if (stringp(preSrc) && (!alTruthy(xacMayHaveDefmacroP(preSrc)))) {
+		return alCons(alSym("direct"), srcPath)
+	} else if alTruthy(xacMacroCacheEnabledP(opts)) {
 		r := xaTry(
 			func() any {
-				return xacMacroSourceInput(opts, runner, srcPath, bundle, nil)
+				return xacMacroSourceInputSrc(opts, runner, srcPath, bundle, nil, preSrc)
 			},
 		)
 		if alEq(alAt(r, 0), alSym("ok")) {
@@ -1519,6 +1543,13 @@ func xacMacroCompileInput(opts XacOpts, runner any, srcPath string, bundle any) 
 	} else {
 		return alCons(alSym("direct"), srcPath)
 	}
+}
+
+// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroCompileInput(opts XacOpts, runner any, srcPath string, bundle any) XacTagged[any] {
+	return xacMacroCompileInputSrc(opts, runner, srcPath, bundle, nil)
 }
 
 // Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
@@ -2099,6 +2130,38 @@ func xacProcEnvFindLoop(buf string, pos int64, n int64, name string, nlen int64)
 	}
 }
 
+// Read /proc/self/environ once into a reusable buffer (or nil when procfs is absent).
+// local
+// !caps: (!fs-ro !try)
+func xacReadProcEnv() any {
+	pr := xaTry(
+		func() any {
+			return readFile("/proc/self/environ")
+		},
+	)
+	if alEq(alAt(pr, 0), alSym("ok")) {
+		return alAt(pr, 1)
+	} else {
+		return nil
+	}
+}
+
+// Look up an environment variable in a pre-read /proc/self/environ buffer, falling back to xac-getenv when nil.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacEnvInBuf(buf any, name string) any {
+	if stringp(buf) {
+		hit := xacProcEnvFindLoop(buf, 0, alLen(buf), name, alLen(name))
+		if (hit == nil) {
+			return nil
+		} else {
+			return alTail(hit)
+		}
+	} else {
+		return xacGetenv(name)
+	}
+}
+
 // Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
 // !caps: (!fs-ro !exec !try)
 func xacGetenv(name string) any {
@@ -2528,14 +2591,21 @@ func xacPushVisitFrames(imps XacStrlist, depth int64, stack []any) []any {
 	}
 }
 
+// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMcEnabledBufP(eb any) bool {
+	return ((!(alEqual(xacEnvInBuf(eb, "NO_CACHE"), "1"))) &&
+		(!(alEqual(xacEnvInBuf(eb, "ALIEN_NO_MOD_CACHE"), "1"))) &&
+		(!(alEqual(xacEnvInBuf(eb, "ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+		(!(alEqual(xacEnvInBuf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))))
+}
+
 // Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
 // local
 // !caps: (!fs-ro !exec !try)
 func xacMcEnabledP() bool {
-	return ((!(alEqual(xacGetenv("NO_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_NO_MOD_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
-		(!(alEqual(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+	return xacMcEnabledBufP(xacReadProcEnv())
 }
 
 // Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
@@ -2622,46 +2692,51 @@ func xacMcNormAbs(raw string) any {
 	}
 }
 
-// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
 // Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
 // !caps: (!fs !exec !try)
 func xacMcResolveDirChecked(opts XacOpts) XacTagged[any] {
-	if (!alTruthy(xacMcEnabledP())) {
-		return alCons(alSym("off"), nil)
-	} else {
-		optV := alGet(opts, "mod-cache")
-		if (stringp(optV) && (alLen(optV) > 0)) {
-			if (!(alTruthy(alHead(xacMcCleanSegs(xacSplitPathSegs(optV), nil))))) {
-				return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (--mod-cache path must not contain '..')"))
+	optV := alGet(opts, "mod-cache")
+	eb := xacReadProcEnv()
+	if (!stringp(optV)) {
+		envV := xacEnvInBuf(eb, "ALIEN_MOD_CACHE")
+		if ((envV == nil) ||
+			(alLen(envV) == 0) ||
+			(!alTruthy(xacAbsPathP(envV))) ||
+			(!alTruthy(xacMcEnabledBufP(eb)))) {
+			return alCons(alSym("off"), nil)
+		} else {
+			ready := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMacroTryRoots([]any{alCons(envV, nil)}) }; return nil }()
+			if stringp(ready) {
+				return alCons(alSym("ok"), ready)
 			} else {
-				norm := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMcNormAbs(optV) }; return nil }()
-				if (norm == nil) {
-					return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
+				return alCons(alSym("off"), nil)
+			}
+		}
+	} else if (!alTruthy(xacMcEnabledBufP(eb))) {
+		return alCons(alSym("off"), nil)
+	} else if (alLen(optV) > 0) {
+		if (!(alTruthy(alHead(xacMcCleanSegs(xacSplitPathSegs(optV), nil))))) {
+			return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (--mod-cache path must not contain '..')"))
+		} else {
+			norm := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMcNormAbs(optV) }; return nil }()
+			if (norm == nil) {
+				return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
+			} else {
+				ready := xacMacroEnsureDir(alHead(norm), alTail(norm), nil)
+				if stringp(ready) {
+					return alCons(alSym("ok"), ready)
 				} else {
-					ready := xacMacroEnsureDir(alHead(norm), alTail(norm), nil)
-					if stringp(ready) {
-						return alCons(alSym("ok"), ready)
-					} else {
-						return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
-					}
+					return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
 				}
 			}
-		} else if stringp(optV) {
-			ready := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMacroTryRoots(xacMcDefaultRoots()) }; return nil }()
-			if stringp(ready) {
-				return alCons(alSym("ok"), ready)
-			} else {
-				return alCons(alSym("off"), nil)
-			}
+		}
+	} else {
+		ready := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMacroTryRoots(xacMcDefaultRoots()) }; return nil }()
+		if stringp(ready) {
+			return alCons(alSym("ok"), ready)
 		} else {
-			envV := xacMacroCacheEnv("ALIEN_MOD_CACHE")
-			roots := func() any { if (alTruthy(envV) && alTruthy(xacAbsPathP(envV))) { return []any{alCons(envV, nil)} }; return nil }()
-			ready := func() any { if (alTruthy(roots) && alTruthy(xacMacroCacheDacP())) { return xacMacroTryRoots(roots) }; return nil }()
-			if stringp(ready) {
-				return alCons(alSym("ok"), ready)
-			} else {
-				return alCons(alSym("off"), nil)
-			}
+			return alCons(alSym("off"), nil)
 		}
 	}
 }
@@ -5159,18 +5234,21 @@ func xacFinishBundleMacros(opts XacOpts, selfDir string, runner any, preComp any
 }
 
 // Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+// `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+// (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
 // local
 // !caps: (!fs !exec !try)
-func xacPrepareBundleSrcEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any, preMc any, preComp any, stageP bool) XacTagged[any] {
+func xacPrepareBundleSrcOpt(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any, preMc any, preComp any, stageP bool, keepDirectSrc bool) XacTagged[any] {
 	dres := xacResolveEntryDepsInfoMc(opts, entryPath, libOk, preMc)
 	if alEq(alHead(dres), alSym("err")) {
 		return dres
 	} else if alEq(alHead(dres), alSym("direct")) {
-		if alTruthy(stageP) {
-			return alCons(alSym("direct"), entryPath)
-		} else {
+		if (!alTruthy(stageP)) {
 			return alCons(alSym("direct-src"), alTail(dres))
+		} else if alTruthy(keepDirectSrc) {
+			return alCons(alSym("direct-fast"), alTail(dres))
+		} else {
+			return alCons(alSym("direct"), entryPath)
 		}
 	} else {
 		resolved := alTail(dres)
@@ -5186,6 +5264,14 @@ func xacPrepareBundleSrcEx(opts XacOpts, entryPath string, libOk bool, selfDir s
 			)
 		}
 	}
+}
+
+// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+// local
+// !caps: (!fs !exec !try)
+func xacPrepareBundleSrcEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any, preMc any, preComp any, stageP bool) XacTagged[any] {
+	return xacPrepareBundleSrcOpt(opts, entryPath, libOk, selfDir, runner, preMc, preComp, stageP, nil)
 }
 
 // Materialize imports and carry one cache context through both expansion tiers. The bundle record is

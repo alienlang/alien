@@ -175,8 +175,9 @@
             (progn (xac-emit-build-ok-sized opts out-p "mod-cache" "" t0 (len art-hit)) 0)
             (xac-err-opts opts "compile" (cat "could not publish output: " out-p) 1 t0)))))))
 
-;; Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
-(def- xac-compile-staged-miss ((eff-opts xac-Opts) (compiler str) (self-dir str) (t0 i64) (mc-dir any) (comp-fp any) (art-key any) (art-path any) (eff-work-path str) (bpair any) (direct-stage any)) -> i64 (!io !fs !net !exec !try)
+;; Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+;; compile, and publish Layer-3 artifact.
+(def- xac-compile-staged-miss ((eff-opts xac-Opts) (compiler str) (self-dir str) (t0 i64) (mc-dir any) (comp-fp any) (art-key any) (art-path any) (eff-work-path str) (bpair any) (direct-stage any) (pre-src any)) -> i64 (!io !fs !net !exec !try)
   (let* ((opts-mc (if (and (stringp mc-dir) (stringp comp-fp))
                     (put (put eff-opts "_mc-dir" mc-dir) "_mc-comp-fp" comp-fp)
                     eff-opts))
@@ -185,7 +186,7 @@
                (xac-let-tagged (e (progn (xac-cleanup-source-stage direct-stage)
                                          (xac-cleanup-bundle bpair)
                                          (xac-err-opts opts-w "opt" e 1 t0)))
-                 'expanded mac-path mpair (xac-macro-source-input opts-w (cons nil compiler) eff-work-path bpair t)
+                 'expanded mac-path mpair (xac-macro-source-input-src opts-w (cons nil compiler) eff-work-path bpair t pre-src)
                  (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                             (xac-cleanup-source-stage direct-stage)
                                             (xac-cleanup-bundle bpair)
@@ -197,7 +198,7 @@
                      (xac-cleanup-source-stage direct-stage)
                      (xac-cleanup-bundle bpair)
                      r2)))
-               (let* ((mac (xac-macro-compile-input opts-w (cons nil compiler) eff-work-path bpair))
+               (let* ((mac (xac-macro-compile-input-src opts-w (cons nil compiler) eff-work-path bpair pre-src))
                       (mpair (if (eq (car mac) 'expanded) (cdr mac) nil))
                       (run-opts (if mpair (put opts-w "file" (cdr mpair)) opts-w))
                       (r2 (xac-do-compile-with run-opts compiler self-dir t0)))
@@ -228,7 +229,7 @@
                        (cons 'ok (cons mc-dir self-fp))
                        (cons 'off nil)))
              (art-elig (and (stringp self-fp) (stringp comp-fp) (xac-mc-art-eligible-p eff-opts)))
-             (bres (xac-prepare-bundle-src-ex eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig))))
+             (bres (xac-prepare-bundle-src-opt eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig) t)))
         (cond
           ((eq (car bres) 'err)
            (xac-err-opts eff-opts "compile" (cdr bres) 1 t0))
@@ -253,13 +254,16 @@
                           (direct-stage (if is-dir st-pair nil))
                           (eff-work-path (if st-pair (cdr st-pair) (car (cdr bres)))))
                      (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp art-key art-path
-                       eff-work-path bpair direct-stage)))))))
+                       eff-work-path bpair direct-stage (if is-dir raw-src work-src))))))))
+          ((eq (car bres) 'direct-fast)
+           (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
+             (car (cdr bres)) nil nil (cdr (cdr bres))))
           (t
            (let* ((is-b (eq (car bres) 'bundled))
                   (bpair (if is-b (cdr bres) nil))
                   (work-path (if is-b (cdr bpair) (cdr bres))))
              (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
-               work-path bpair nil))))))))
+               work-path bpair nil nil))))))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)

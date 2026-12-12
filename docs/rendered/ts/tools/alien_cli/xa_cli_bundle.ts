@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 216 fns, 0 structs | 89 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 95 effectful]
 // effects: sys-exec=5, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -229,29 +229,33 @@ export function xacSkipShebang(s: string, n: bigint): bigint {
 export function xacMayHaveDefmacroP(s: unknown): boolean {
   if ((s === null)) {
     return null;
+  } else if (((bytesFindByte(s, 0n, 124n) < 0n) && (stringFind(stringDowncase(s), "defmacro", 0n) < 0n))) {
+    return null;
   } else {
     const n = al_len(s);
     return xacMayHaveDefmacroLoop(s, xacSkipShebang(s, n), n, true);
   }
 }
 
-/** Check the CLI and environment bypasses before looking at the cache filesystem. */
+/** Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem. */
 // local
 /** @caps (!fs-ro !exec !try) */
 function xacMacroCacheEnabledP(opts: XacOpts): boolean {
-  return (
-    al_bool((!(al_truthy((opts.get("no-macro-cache") ?? null))))) &&
-    (
-      al_bool((!(al_equal(xacGetenv("NO_CACHE"), "1")))) &&
+  if (al_truthy((opts.get("no-macro-cache") ?? null))) {
+    return null;
+  } else {
+    const eb = xacReadProcEnv();
+    return (
+      al_bool((!(al_equal(xacEnvInBuf(eb, "NO_CACHE"), "1")))) &&
       (
-        al_bool((!(al_equal(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1")))) &&
+        al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_NO_MACRO_CACHE"), "1")))) &&
         (
-          al_bool((!(al_equal(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1")))) &&
-          al_bool((!(al_equal(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+          al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_NO_DERIVED_CACHE"), "1")))) &&
+          al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))))
         )
       )
-    )
-  );
+    );
+  }
 }
 
 /** Treat an empty override as unset so cache directory precedence is unambiguous. */
@@ -1297,36 +1301,54 @@ export function xacMaybeExpandMacros(opts: XacOpts, selfDir: string, srcPath: st
   }
 }
 
+/** Skip expansion when the source has no macro token, reusing pre-read text `pre-src` when non-nil. */
+// local
+/** @caps (!fs !exec !try) */
+function xacMacroSourceInputSrc(opts: XacOpts, runner: unknown, srcPath: string, bundle: unknown, required: boolean, preSrc: unknown): XacTagged<unknown> {
+  const src = (stringp(preSrc) ? preSrc : null);
+  if (stringp(src)) {
+    if (al_truthy(xacMayHaveDefmacroP(src))) {
+      return xacExpandMacroInput(opts, runner, srcPath, src, bundle, required);
+    } else {
+      return cons(sym("direct"), srcPath);
+    }
+  } else {
+    const r = xaTry(
+      (() => {
+        return readFile(srcPath);
+      })
+    );
+    if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+      if (al_truthy(required)) {
+        return cons(sym("err"), formatSexp(al_at(r, 1n)));
+      } else {
+        return cons(sym("direct"), srcPath);
+      }
+    } else if (al_truthy(xacMayHaveDefmacroP(al_at(r, 1n)))) {
+      return xacExpandMacroInput(opts, runner, srcPath, al_at(r, 1n), bundle, required);
+    } else {
+      return cons(sym("direct"), srcPath);
+    }
+  }
+}
+
 /** Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up. */
 // local
 /** @caps (!fs !exec !try) */
 function xacMacroSourceInput(opts: XacOpts, runner: unknown, srcPath: string, bundle: unknown, required: boolean): XacTagged<unknown> {
-  const r = xaTry(
-    (() => {
-      return readFile(srcPath);
-    })
-  );
-  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
-    if (al_truthy(required)) {
-      return cons(sym("err"), formatSexp(al_at(r, 1n)));
-    } else {
-      return cons(sym("direct"), srcPath);
-    }
-  } else if (al_truthy(xacMayHaveDefmacroP(al_at(r, 1n)))) {
-    return xacExpandMacroInput(opts, runner, srcPath, al_at(r, 1n), bundle, required);
-  } else {
-    return cons(sym("direct"), srcPath);
-  }
+  return xacMacroSourceInputSrc(opts, runner, srcPath, bundle, required, null);
 }
 
-/** Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe. */
+/** Opportunistically expand for compile/JIT using pre-read `pre-src` when available, avoiding env/file I/O on macro-free files. */
 // local
 /** @caps (!fs !exec !try) */
-function xacMacroCompileInput(opts: XacOpts, runner: unknown, srcPath: string, bundle: unknown): XacTagged<unknown> {
-  if (al_truthy(xacMacroCacheEnabledP(opts))) {
+function xacMacroCompileInputSrc(opts: XacOpts, runner: unknown, srcPath: string, bundle: unknown, preSrc: unknown): XacTagged<unknown> {
+  if ((stringp(preSrc) && (!al_truthy(xacMayHaveDefmacroP(preSrc))))) {
+    return cons(sym("direct"), srcPath);
+  } else if (al_truthy(xacMacroCacheEnabledP(opts))) {
     const r = xaTry(
       (() => {
-        return xacMacroSourceInput(opts, runner, srcPath, bundle, null);
+        return xacMacroSourceInputSrc(opts, runner, srcPath, bundle, null, preSrc);
       })
     );
     if (al_eq(al_at(r, 0n), sym("ok"))) {
@@ -1337,6 +1359,13 @@ function xacMacroCompileInput(opts: XacOpts, runner: unknown, srcPath: string, b
   } else {
     return cons(sym("direct"), srcPath);
   }
+}
+
+/** Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe. */
+// local
+/** @caps (!fs !exec !try) */
+function xacMacroCompileInput(opts: XacOpts, runner: unknown, srcPath: string, bundle: unknown): XacTagged<unknown> {
+  return xacMacroCompileInputSrc(opts, runner, srcPath, bundle, null);
 }
 
 /** Find the first active CLI option key in ks rejected by a mode's allowed-key predicate. */
@@ -1963,6 +1992,38 @@ export function xacProcEnvFindLoop(buf: string, pos: bigint, n: bigint, name: st
   }
 }
 
+/** Read /proc/self/environ once into a reusable buffer (or nil when procfs is absent). */
+// local
+/** @caps (!fs-ro !try) */
+function xacReadProcEnv(): unknown {
+  const pr = xaTry(
+    (() => {
+      return readFile("/proc/self/environ");
+    })
+  );
+  if (al_eq(al_at(pr, 0n), sym("ok"))) {
+    return al_at(pr, 1n);
+  } else {
+    return null;
+  }
+}
+
+/** Look up an environment variable in a pre-read /proc/self/environ buffer, falling back to xac-getenv when nil. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacEnvInBuf(buf: unknown, name: string): unknown {
+  if (stringp(buf)) {
+    const hit = xacProcEnvFindLoop(buf, 0n, al_len(buf), name, al_len(name));
+    if ((hit === null)) {
+      return null;
+    } else {
+      return tail(hit);
+    }
+  } else {
+    return xacGetenv(name);
+  }
+}
+
 /** Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent. */
 /** @caps (!fs-ro !exec !try) */
 export function xacGetenv(name: string): unknown {
@@ -2393,20 +2454,27 @@ export function xacPushVisitFrames(imps: XacStrlist, depth: bigint, stack: reado
   }
 }
 
+/** Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacMcEnabledBufP(eb: unknown): boolean {
+  return (
+    al_bool((!(al_equal(xacEnvInBuf(eb, "NO_CACHE"), "1")))) &&
+    (
+      al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_NO_MOD_CACHE"), "1")))) &&
+      (
+        al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_NO_DERIVED_CACHE"), "1")))) &&
+        al_bool((!(al_equal(xacEnvInBuf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))))
+      )
+    )
+  );
+}
+
 /** Return true when `--mod-cache` is not disabled by global or script cache bypass env vars. */
 // local
 /** @caps (!fs-ro !exec !try) */
 function xacMcEnabledP(): boolean {
-  return (
-    al_bool((!(al_equal(xacGetenv("NO_CACHE"), "1")))) &&
-    (
-      al_bool((!(al_equal(xacGetenv("ALIEN_NO_MOD_CACHE"), "1")))) &&
-      (
-        al_bool((!(al_equal(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1")))) &&
-        al_bool((!(al_equal(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
-      )
-    )
-  );
+  return xacMcEnabledBufP(xacReadProcEnv());
 }
 
 /** Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`). */
@@ -2499,56 +2567,61 @@ function xacMcNormAbs(raw: string): unknown {
 }
 
 /**
- * Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+ * Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
  * Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
  */
 /** @caps (!fs !exec !try) */
 export function xacMcResolveDirChecked(opts: XacOpts): XacTagged<unknown> {
-  if ((!al_truthy(xacMcEnabledP()))) {
+  const optV = (opts.get("mod-cache") ?? null);
+  const eb = xacReadProcEnv();
+  if ((!stringp(optV))) {
+    const envV = xacEnvInBuf(eb, "ALIEN_MOD_CACHE");
+    if (((envV === null) ||
+      (al_len(envV) === 0n) ||
+      (!al_truthy(xacAbsPathP(envV))) ||
+      (!al_truthy(xacMcEnabledBufP(eb))))) {
+      return cons(sym("off"), null);
+    } else {
+      const ready = (al_truthy(xacMacroCacheDacP()) ? xacMacroTryRoots([cons(envV, null)]) : null);
+      if (stringp(ready)) {
+        return cons(sym("ok"), ready);
+      } else {
+        return cons(sym("off"), null);
+      }
+    }
+  } else if ((!al_truthy(xacMcEnabledBufP(eb)))) {
     return cons(sym("off"), null);
-  } else {
-    const optV = (opts.get("mod-cache") ?? null);
-    if ((stringp(optV) && (al_len(optV) > 0n))) {
-      if ((!(al_truthy(head(xacMcCleanSegs(xacSplitPathSegs(optV), null)))))) {
+  } else if ((al_len(optV) > 0n)) {
+    if ((!(al_truthy(head(xacMcCleanSegs(xacSplitPathSegs(optV), null)))))) {
+      return cons(
+        sym("err"),
+        ("unsafe --mod-cache directory: " + optV + " (--mod-cache path must not contain '..')")
+      );
+    } else {
+      const norm = (al_truthy(xacMacroCacheDacP()) ? xacMcNormAbs(optV) : null);
+      if ((norm === null)) {
         return cons(
           sym("err"),
-          ("unsafe --mod-cache directory: " + optV + " (--mod-cache path must not contain '..')")
+          ("unsafe --mod-cache directory: " + optV + " (must be a private mode-0700 non-symlink directory)")
         );
       } else {
-        const norm = (al_truthy(xacMacroCacheDacP()) ? xacMcNormAbs(optV) : null);
-        if ((norm === null)) {
+        const ready = xacMacroEnsureDir(head(norm), tail(norm), null);
+        if (stringp(ready)) {
+          return cons(sym("ok"), ready);
+        } else {
           return cons(
             sym("err"),
             ("unsafe --mod-cache directory: " + optV + " (must be a private mode-0700 non-symlink directory)")
           );
-        } else {
-          const ready = xacMacroEnsureDir(head(norm), tail(norm), null);
-          if (stringp(ready)) {
-            return cons(sym("ok"), ready);
-          } else {
-            return cons(
-              sym("err"),
-              ("unsafe --mod-cache directory: " + optV + " (must be a private mode-0700 non-symlink directory)")
-            );
-          }
         }
       }
-    } else if (stringp(optV)) {
-      const ready = (al_truthy(xacMacroCacheDacP()) ? xacMacroTryRoots(xacMcDefaultRoots()) : null);
-      if (stringp(ready)) {
-        return cons(sym("ok"), ready);
-      } else {
-        return cons(sym("off"), null);
-      }
+    }
+  } else {
+    const ready = (al_truthy(xacMacroCacheDacP()) ? xacMacroTryRoots(xacMcDefaultRoots()) : null);
+    if (stringp(ready)) {
+      return cons(sym("ok"), ready);
     } else {
-      const envV = xacMacroCacheEnv("ALIEN_MOD_CACHE");
-      const roots = ((al_truthy(envV) && al_truthy(xacAbsPathP(envV))) ? [cons(envV, null)] : null);
-      const ready = ((al_truthy(roots) && al_truthy(xacMacroCacheDacP())) ? xacMacroTryRoots(roots) : null);
-      if (stringp(ready)) {
-        return cons(sym("ok"), ready);
-      } else {
-        return cons(sym("off"), null);
-      }
+      return cons(sym("off"), null);
     }
   }
 }
@@ -4737,19 +4810,22 @@ function xacFinishBundleMacros(opts: XacOpts, selfDir: string, runner: unknown, 
 
 /**
  * Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
- * and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+ * `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+ * (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
  */
 // local
 /** @caps (!fs !exec !try) */
-function xacPrepareBundleSrcEx(opts: XacOpts, entryPath: string, libOk: boolean, selfDir: string, runner: unknown, preMc: unknown, preComp: unknown, stageP: boolean): XacTagged<unknown> {
+function xacPrepareBundleSrcOpt(opts: XacOpts, entryPath: string, libOk: boolean, selfDir: string, runner: unknown, preMc: unknown, preComp: unknown, stageP: boolean, keepDirectSrc: boolean): XacTagged<unknown> {
   const dres = xacResolveEntryDepsInfoMc(opts, entryPath, libOk, preMc);
   if (al_eq(head(dres), sym("err"))) {
     return dres;
   } else if (al_eq(head(dres), sym("direct"))) {
-    if (al_truthy(stageP)) {
-      return cons(sym("direct"), entryPath);
-    } else {
+    if ((!al_truthy(stageP))) {
       return cons(sym("direct-src"), tail(dres));
+    } else if (al_truthy(keepDirectSrc)) {
+      return cons(sym("direct-fast"), tail(dres));
+    } else {
+      return cons(sym("direct"), entryPath);
     }
   } else {
     const resolved = tail(dres);
@@ -4765,6 +4841,16 @@ function xacPrepareBundleSrcEx(opts: XacOpts, entryPath: string, libOk: boolean,
       );
     }
   }
+}
+
+/**
+ * Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+ * and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+ */
+// local
+/** @caps (!fs !exec !try) */
+function xacPrepareBundleSrcEx(opts: XacOpts, entryPath: string, libOk: boolean, selfDir: string, runner: unknown, preMc: unknown, preComp: unknown, stageP: boolean): XacTagged<unknown> {
+  return xacPrepareBundleSrcOpt(opts, entryPath, libOk, selfDir, runner, preMc, preComp, stageP, null);
 }
 
 /**

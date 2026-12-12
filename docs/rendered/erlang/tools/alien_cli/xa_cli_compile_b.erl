@@ -398,11 +398,12 @@ xac_mc_publish_hit(Opts, ArtHit, Bpair, T0) ->
             )
     end.
 
-%% Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+%% Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+%% compile, and publish Layer-3 artifact.
 % local
 % !caps: (!io !fs !net !exec !try)
-% -spec xac_compile_staged_miss(xac_opts(), string(), string(), integer(), any(), any(), any(), any(), string(), any(), any()) -> integer().
-xac_compile_staged_miss(EffOpts, Compiler, SelfDir, T0, McDir, CompFp, ArtKey, ArtPath, EffWorkPath, Bpair, DirectStage) ->
+% -spec xac_compile_staged_miss(xac_opts(), string(), string(), integer(), any(), any(), any(), any(), string(), any(), any(), any()) -> integer().
+xac_compile_staged_miss(EffOpts, Compiler, SelfDir, T0, McDir, CompFp, ArtKey, ArtPath, EffWorkPath, Bpair, DirectStage, PreSrc) ->
     OptsMc = case (is_list(McDir) andalso is_list(CompFp)) of
         true -> al_put(al_put(EffOpts, "_mc-dir", McDir), "_mc-comp-fp", CompFp);
         false -> EffOpts
@@ -421,7 +422,7 @@ xac_compile_staged_miss(EffOpts, Compiler, SelfDir, T0, McDir, CompFp, ArtKey, A
                 expanded,
                 'mac-path',
                 mpair,
-                xac_macro_source_input(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair, true),
+                xac_macro_source_input_src(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair, true, PreSrc),
                 xac_let_ok_with(
                     e(
                         begin
@@ -443,7 +444,7 @@ xac_compile_staged_miss(EffOpts, Compiler, SelfDir, T0, McDir, CompFp, ArtKey, A
                 )
             );
         false ->
-            Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair),
+            Mac = xac_macro_compile_input_src(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair, PreSrc),
             Mpair = case (al_car(Mac) =:= expanded) of
                 true -> al_cdr(Mac);
                 false -> nil
@@ -512,7 +513,7 @@ xac_do_compile_bundled(EffOpts, FileP, Compiler, SelfDir, T0, LibOk) ->
                     case is_list(CompFp) of true -> xac_mc_art_eligible_p(EffOpts); false -> nil end;
                 false -> nil
             end,
-            Bres = xac_prepare_bundle_src_ex(
+            Bres = xac_prepare_bundle_src_opt(
                 EffOpts,
                 FileP,
                 LibOk,
@@ -520,7 +521,8 @@ xac_do_compile_bundled(EffOpts, FileP, Compiler, SelfDir, T0, LibOk) ->
                 al_cons(nil, Compiler),
                 PreMc,
                 CompRec,
-                (not al_truthy(ArtElig))
+                (not al_truthy(ArtElig)),
+                true
             ),
             case (al_car(Bres) =:= err) of
                 true -> xac_err_opts(EffOpts, "compile", al_cdr(Bres), 1, T0);
@@ -590,32 +592,53 @@ xac_do_compile_bundled(EffOpts, FileP, Compiler, SelfDir, T0, LibOk) ->
                                         ArtPath,
                                         EffWorkPath,
                                         Bpair,
-                                        DirectStage
+                                        DirectStage,
+                                        case al_truthy(IsDir) of
+                                            true -> RawSrc;
+                                            false -> WorkSrc
+                                        end
                                     )
                             end
                     end;
-                    false -> IsB = (al_car(Bres) =:= bundled),
-                    Bpair_1 = case al_truthy(IsB) of
-                        true -> al_cdr(Bres);
-                        false -> nil
-                    end,
-                    WorkPath = case al_truthy(IsB) of
-                        true -> al_cdr(Bpair_1);
-                        false -> al_cdr(Bres)
-                    end,
-                    xac_compile_staged_miss(
-                        EffOpts,
-                        Compiler,
-                        SelfDir,
-                        T0,
-                        McDir,
-                        CompFp,
-                        nil,
-                        nil,
-                        WorkPath,
-                        Bpair_1,
-                        nil
-                    )
+                    false -> case (al_car(Bres) =:= 'direct-fast') of
+                        true -> xac_compile_staged_miss(
+                            EffOpts,
+                            Compiler,
+                            SelfDir,
+                            T0,
+                            McDir,
+                            CompFp,
+                            nil,
+                            nil,
+                            al_car(al_cdr(Bres)),
+                            nil,
+                            nil,
+                            al_cdr(al_cdr(Bres))
+                        );
+                        false -> IsB = (al_car(Bres) =:= bundled),
+                        Bpair_1 = case al_truthy(IsB) of
+                            true -> al_cdr(Bres);
+                            false -> nil
+                        end,
+                        WorkPath = case al_truthy(IsB) of
+                            true -> al_cdr(Bpair_1);
+                            false -> al_cdr(Bres)
+                        end,
+                        xac_compile_staged_miss(
+                            EffOpts,
+                            Compiler,
+                            SelfDir,
+                            T0,
+                            McDir,
+                            CompFp,
+                            nil,
+                            nil,
+                            WorkPath,
+                            Bpair_1,
+                            nil,
+                            nil
+                        )
+                    end
                 end
             end
     end.

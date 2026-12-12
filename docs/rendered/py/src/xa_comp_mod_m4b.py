@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -44,6 +44,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1031,22 +1034,27 @@ def xa_air_m4b_any_full_rt_until_p(cur, stop):
         return xa_air_m4b_any_full_rt_until_p(tail(cur), stop)
 
 # Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
-# collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
+# collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
+# optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
 # local
-def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, acc):
+def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, meta, acc):
     if (hfuncs is None):
-        return [reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
+        return [reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc, meta]
     else:
         it = head(hfuncs)
-        afn3 = (
-            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+        afn2 = (
+            xa_air_opt_kd_apply_one(tail(it), kd_ctx)
             if al_eq(head(it), sym("ptw-l"))
-            else xa_air_opt_l_fn(
-                xa_air_opt_kd_apply_one(
-                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
-                    kd_ctx
-                )
+            else xa_air_opt_kd_apply_one(
+                xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                kd_ctx
             )
+        )
+        meta1 = (None if (meta is None) else xa_air_m4b_hrel_meta_push(afn2, kd_ctx, meta))
+        afn3 = (
+            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
+            if al_eq(head(it), sym("ptw-l"))
+            else xa_air_m4b_opt_l_fn(afn2)
         )
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
@@ -1055,7 +1063,7 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
         br = (
             cons(bclo_seen, bclo_acc)
             if al_truthy(jit_p)
-            else xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
+            else xa_air_m4b_collect_blks_bclos(blks, nb, bclo_tbl, bclo_seen, bclo_acc)
         )
         nb_seen = head(br)
         nb_acc = tail(br)
@@ -1075,7 +1083,7 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
             if al_truthy(jit1)
             else xa_air_m4b_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
         )
-        return xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx, cons(afn4, acc))
+        return xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx, meta1, cons(afn4, acc))
 
 # Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
 # local
@@ -1114,21 +1122,26 @@ def xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, 
             nsdefs = tail(streamed)
             return xa_air_m4b_par_fused_be_loop(tail(lfuncs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nogc_fns, nhr_ctx)
 
-# Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+# Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 # runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 # local
 def xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_map, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx):
     if (hfuncs is None):
-        return [mod, sst, sdefs, True, bclo_seen, bclo_acc, rt_acc]
+        return [mod, sst, sdefs, True, bclo_seen, bclo_acc, rt_acc, None]
     else:
         it = head(hfuncs)
-        afn3 = (
-            xa_air_opt_l_fn_post((tail(it) if (kd_ctx is None) else xa_air_opt_kd_apply_one(tail(it), kd_ctx)))
+        afn2 = (
+            (tail(it) if (kd_ctx is None) else xa_air_opt_kd_apply_one(tail(it), kd_ctx))
             if al_eq(head(it), sym("ptw-l"))
             else (
                 lambda l0:
-                    xa_air_opt_l_fn((l0 if (kd_ctx is None) else xa_air_opt_kd_apply_one(l0, kd_ctx)))
+                    (l0 if (kd_ctx is None) else xa_air_opt_kd_apply_one(l0, kd_ctx))
             )(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds))
+        )
+        afn3 = (
+            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
+            if al_eq(head(it), sym("ptw-l"))
+            else xa_air_m4b_opt_l_fn(afn2)
         )
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         res = xa_be_x64_compile_fn_with_facts_nhr(
@@ -1163,35 +1176,47 @@ def xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_ma
 # Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 # codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 # local
-def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
+def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, meta):
     if (hfuncs is None):
-        return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
-    elif al_truthy(jit_p):
+        return [mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc, meta]
+    elif (al_truthy(jit_p) and (meta is None)):
         return xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_map, mod, sst, sdefs, target, ptw_nogc, nhr_ctx, bclo_seen, bclo_acc, rt_acc, pctx, kd_ctx)
     else:
         it = head(hfuncs)
-        afn3 = (
-            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+        afn2 = (
+            xa_air_opt_kd_apply_one(tail(it), kd_ctx)
             if al_eq(head(it), sym("ptw-l"))
-            else xa_air_opt_l_fn(
-                xa_air_opt_kd_apply_one(
-                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
-                    kd_ctx
-                )
+            else xa_air_opt_kd_apply_one(
+                xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                kd_ctx
             )
+        )
+        meta1 = (None if (meta is None) else xa_air_m4b_hrel_meta_push(afn2, kd_ctx, meta))
+        afn3 = (
+            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
+            if al_eq(head(it), sym("ptw-l"))
+            else xa_air_m4b_opt_l_fn(afn2)
         )
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
-        fn_refs = xa_air_rt_shake_scan_blks(blks, 0, nb, None)
-        br = xa_air_rt_collect_blks_bclos(blks, 0, nb, bclo_tbl, bclo_seen, bclo_acc)
+        fn_refs = (None if al_truthy(jit_p) else xa_air_rt_shake_scan_blks(blks, 0, nb, None))
+        br = (
+            cons(bclo_seen, bclo_acc)
+            if al_truthy(jit_p)
+            else xa_air_m4b_collect_blks_bclos(blks, nb, bclo_tbl, bclo_seen, bclo_acc)
+        )
         nb_seen = head(br)
         nb_acc = tail(br)
-        jit1 = al_or(
-            xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
-            lambda: al_or(
-                xa_air_m4b_any_full_runtime_ref_p(fn_refs),
-                lambda: xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
+        jit1 = (
+            jit_p
+            if al_truthy(jit_p)
+            else al_or(
+                xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn3)),
+                lambda: al_or(
+                    xa_air_m4b_any_full_runtime_ref_p(fn_refs),
+                    lambda: xa_air_m4b_any_full_rt_until_p(nb_acc, bclo_acc)
+                )
             )
         )
         rr = (
@@ -1226,7 +1251,7 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
             )
             opt = (opt0 if (qsl is None) else xa_qs_rewrite_ir(opt0, qsl, None))
             streamed = xa_par_stream_fn(opt, sst, sdefs)
-            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
+            return xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), head(streamed), tail(streamed), target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx, meta1)
 
 # Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
 # local
@@ -1255,23 +1280,28 @@ def xa_air_m4b_merge_nhr_ctx(nhr_ctx, ptw_nhr, target):
     else:
         return cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
 
-# Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
-def xa_air_m4b_par_fused_chunk_loop_ex(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, ptw_facts):
+# Fused M4b worker inner loop with optional precomputed whole-PTW facts and optional `hrel` metadata capture (`want-meta`).
+def xa_air_m4b_par_fused_chunk_loop_meta(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, ptw_facts, want_meta):
     ptw_nogc = (head(ptw_facts) if pairp(ptw_facts) else None)
     ptw_nhr = (tail(ptw_facts) if pairp(ptw_facts) else None)
+    meta0 = ([sym("meta")] if al_truthy(want_meta) else None)
     if (xa_list_len(hfuncs) > 128):
         return xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, ptw_nogc, (
             cons(sym("local"), xa_air_ra_target_x64_for_nhr(target))
             if (ptw_nhr is None)
             else cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
-        ), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
+        ), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, meta0)
     else:
-        lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None)
+        lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, meta0, None)
         lfuncs = nth(0, lr)
         nogc_fns = xa_air_m4b_union_sets(xa_be_x64_compute_nogc_fns(lfuncs), ptw_nogc)
         nhr_ctx = xa_air_m4b_merge_nhr_ctx(xa_be_x64_mk_nhr_ctx(lfuncs, target), ptw_nhr, target)
         br = xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, target, nogc_fns, nhr_ctx)
-        return [nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)]
+        return [nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr), nth(5, lr)]
+
+# Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+def xa_air_m4b_par_fused_chunk_loop_ex(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, ptw_facts):
+    return xa_air_m4b_par_fused_chunk_loop_meta(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, ptw_facts, None)
 
 # Fused M4b worker inner loop (wrapper without precomputed PTW facts).
 def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx):
@@ -2481,19 +2511,19 @@ def xa_air_m4b_par_fused_chunk(task):
         b1 = (
             cons(bseen0, bacc0)
             if (al_truthy(jit0) or (chunk_data is None))
-            else xa_air_rt_scan_sexp_bclos(chunk_data, bclo_tbl, bseen0, bacc0)
+            else xa_air_m4b_scan_sexp_bclos(chunk_data, bclo_tbl, bseen0, bacc0)
         )
         mfd = xa_cmod_xcmdata(mf)
         mfq = xa_cmod_xcmquos(mf)
         b2 = (
             b1
             if (al_truthy(jit0) or (mfd is None))
-            else xa_air_rt_scan_sexp_bclos(mfd, bclo_tbl, head(b1), tail(b1))
+            else xa_air_m4b_scan_sexp_bclos(mfd, bclo_tbl, head(b1), tail(b1))
         )
         b3 = (
             b2
             if (al_truthy(jit0) or (mfq is None))
-            else xa_air_rt_scan_sexp_bclos(mfq, bclo_tbl, head(b2), tail(b2))
+            else xa_air_m4b_scan_sexp_bclos(mfq, bclo_tbl, head(b2), tail(b2))
         )
         bclos = (None if al_truthy(jit0) else reverse(tail(b3)))
         jit_f = (jit0 if al_truthy(jit0) else xa_air_m4b_any_full_runtime_ref_p(bclos))
@@ -4040,4 +4070,417 @@ def xa_air_m4b_o1_chunk_opt(hfuncs, o1_ctx, data_kinds):
         return xa_air_m4b_o1_unbox_rmv_fns_allow(h1, data_kinds, rmv_allow)
     else:
         return h1
+
+# True when `lbl` is an unseen `"rt_clo_*"` candidate string (zero `bclo-tbl` lookup inside parallel workers).
+# local
+def xa_air_m4b_raw_bclo_p(lbl, seen):
+    return (
+        (
+            (
+                al_bool((not al_truthy(xa_sb_has_p(lbl, seen))))
+                if al_truthy(string_eq_at(lbl, 0, "rt_clo_"))
+                else None
+            )
+            if al_num_eq(al_at(lbl, 0), 114)
+            else None
+        )
+        if (al_len(lbl) >= 7)
+        else None
+    )
+
+# Iteratively collect unseen `"rt_clo_*"` candidate strings from S-expression worklist `xs`/`stk` without `bclo-tbl`.
+# local
+def xa_air_m4b_scan_list_raw_bclos(xs, stk, seen, acc):
+    if (xs is None):
+        if (stk is None):
+            return cons(seen, acc)
+        else:
+            return xa_air_m4b_scan_list_raw_bclos(head(stk), tail(stk), seen, acc)
+    elif pairp(xs):
+        hd = head(xs)
+        tl = tail(xs)
+        if pairp(hd):
+            h1 = head(hd)
+            h2 = tail(hd)
+            if (pairp(h2) and (tail(h2) is None) and symbolp(h1) and al_truthy(xa_air_rt_air_tag_sym_p(h1))):
+                v = head(h2)
+                if stringp(v):
+                    if al_truthy(xa_air_m4b_raw_bclo_p(v, seen)):
+                        return xa_air_m4b_scan_list_raw_bclos(tl, stk, xa_sb_put(v, True, seen), cons(v, acc))
+                    else:
+                        return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+                elif (numberp(v) or (v is None) or f64p(v)):
+                    return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+                else:
+                    return xa_air_m4b_scan_list_raw_bclos(h2, (stk if (tl is None) else cons(tl, stk)), seen, acc)
+            else:
+                return xa_air_m4b_scan_list_raw_bclos(hd, (stk if (tl is None) else cons(tl, stk)), seen, acc)
+        elif stringp(hd):
+            if al_truthy(xa_air_m4b_raw_bclo_p(hd, seen)):
+                return xa_air_m4b_scan_list_raw_bclos(tl, stk, xa_sb_put(hd, True, seen), cons(hd, acc))
+            else:
+                return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+        elif symbolp(hd):
+            if al_truthy(xa_air_rt_air_tag_sym_p(hd)):
+                return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+            else:
+                s = symbol_to_string(hd)
+                if al_truthy(xa_air_m4b_raw_bclo_p(s, seen)):
+                    return xa_air_m4b_scan_list_raw_bclos(tl, stk, xa_sb_put(s, True, seen), cons(s, acc))
+                else:
+                    return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+        elif vecp(hd):
+            return xa_air_m4b_scan_list_raw_bclos(xa_air_rt_push_vec_elems(hd, 0, al_len(hd), None), (stk if (tl is None) else cons(tl, stk)), seen, acc)
+        else:
+            return xa_air_m4b_scan_list_raw_bclos(tl, stk, seen, acc)
+    elif (stringp(xs) or symbolp(xs) or vecp(xs)):
+        return xa_air_m4b_scan_list_raw_bclos([xs], stk, seen, acc)
+    else:
+        return xa_air_m4b_scan_list_raw_bclos(None, stk, seen, acc)
+
+# Collect unseen `"rt_clo_*"` candidates from block instructions `insts[i..n)` (including `h.clo.new` callees).
+# local
+def xa_air_m4b_collect_insts_raw_bclos(insts, i, n, seen, acc):
+    if (i >= n):
+        return cons(seen, acc)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        args = xa_air_inst_args(ins)
+        res1 = (
+            (
+                lambda lbl:
+                    (
+                        xa_air_m4b_scan_list_raw_bclos(args, None, xa_sb_put(lbl, True, seen), cons(lbl, acc))
+                        if (stringp(lbl) and al_truthy(xa_air_m4b_raw_bclo_p(lbl, seen)))
+                        else xa_air_m4b_scan_list_raw_bclos(args, None, seen, acc)
+                    )
+            )(xa_air_rt_resolve_clo_lbl(xa_air_v_callee_name(args)))
+            if (al_num_eq(al_len(op), 9) and al_equal(op, "h.clo.new"))
+            else xa_air_m4b_scan_list_raw_bclos(args, None, seen, acc)
+        )
+        return xa_air_m4b_collect_insts_raw_bclos(insts, al_wrap((i + 1)), n, head(res1), tail(res1))
+
+# Collect unseen `"rt_clo_*"` candidates across all blocks and terminators `blks[b..nb)` without `bclo-tbl`.
+# local
+def xa_air_m4b_collect_blks_raw_bclos(blks, b, nb, seen, acc):
+    if (b >= nb):
+        return cons(seen, acc)
+    else:
+        blk = xa_air_v_blk_at(blks, b)
+        insts = xa_air_blk_insts(blk)
+        r0 = xa_air_m4b_collect_insts_raw_bclos(insts, 0, xa_air_v_ninsts(insts), seen, acc)
+        tm = xa_air_blk_term(blk)
+        r1 = (
+            r0
+            if (tm is None)
+            else xa_air_m4b_scan_list_raw_bclos(xa_air_term_args(tm), None, head(r0), tail(r0))
+        )
+        return xa_air_m4b_collect_blks_raw_bclos(blks, al_wrap((b + 1)), nb, head(r1), tail(r1))
+
+# Dispatch S-expression bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-scan-sexp-bclos`.
+def xa_air_m4b_scan_sexp_bclos(stk, tbl, seen, acc):
+    if al_eq(tbl, sym("raw")):
+        return xa_air_m4b_scan_list_raw_bclos(stk, None, seen, acc)
+    else:
+        return xa_air_rt_scan_sexp_bclos(stk, tbl, seen, acc)
+
+# Dispatch AIR block bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-collect-blks-bclos`.
+def xa_air_m4b_collect_blks_bclos(blks, nb, tbl, seen, acc):
+    if al_eq(tbl, sym("raw")):
+        return xa_air_m4b_collect_blks_raw_bclos(blks, 0, nb, seen, acc)
+    else:
+        return xa_air_rt_collect_blks_bclos(blks, 0, nb, tbl, seen, acc)
+
+# Filter worker raw `"rt_clo_*"` candidate list `xs` against parent `bclo-tbl` while preserving order.
+def xa_air_m4b_filter_bclos(xs, tbl, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        x = head(xs)
+        return xa_air_m4b_filter_bclos(tail(xs), tbl, (cons(x, acc) if al_truthy(xa_sb_has_p(x, tbl)) else acc))
+
+# Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world key.
+def xa_air_m4b_base_nm(nm):
+    n = al_len(nm)
+    if ((n > 5) and al_truthy(string_eq_at(nm, al_wrap((n - 5)), "__pwf"))):
+        return al_sub(nm, 0, al_wrap((n - 5)))
+    else:
+        return nm
+
+# True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for closed-world KD/`hrel` seeding.
+def xa_air_m4b_mod_local_ok_p(fn):
+    a = xa_air_fn_attrs(fn)
+    return (
+        (
+            al_bool((not al_truthy(xa_air_v_has_attr_p(a, "entry")))) and
+            al_bool((not al_truthy(xa_air_v_has_attr_p(a, "ffi-export"))))
+        )
+        if al_truthy(xa_air_v_has_attr_p(a, "mod-local"))
+        else None
+    )
+
+# Capture minimal `(nm fn-params b0-params)` metadata for post-wave `hrel` hit validation when `fn` is eligible.
+# local
+def xa_air_m4b_hrel_meta_push(fn, kd_ctx, meta):
+    nm = str(xa_air_fn_name(fn))
+    bnm = xa_air_m4b_base_nm(nm)
+    blks = xa_air_fn_blocks(fn)
+    nb = (al_len(blks) if vecp(blks) else 0)
+    if ((nb > 0) and
+        al_truthy(xa_air_opt_loop_enabled_p(fn)) and
+        ((kd_ctx is None) or ((not (nm in head(kd_ctx))) and (not (bnm in head(kd_ctx))))) and
+        (al_truthy(xa_air_m4b_mod_local_ok_p(fn)) or (not al_equal(nm, bnm)))):
+        return cons([nm, xa_air_fn_params(fn), xa_air_blk_params(blks[0])], meta)
+    else:
+        return meta
+
+# Collect block-index successor list from terminator operands `args` (`blk-ref` and `sw-arm` targets).
+# local
+def xa_air_m4b_term_succs(args, blkidx, acc):
+    if (args is None):
+        return acc
+    else:
+        a = head(args)
+        tg = xa_air_v_op_tag(a)
+        bref = (a if al_eq(tg, sym("blk-ref")) else (nth(2, a) if al_eq(tg, sym("sw-arm")) else None))
+        tid = (
+            blkidx.get(xa_air_v_op_arg1(bref))
+            if (pairp(bref) and al_eq(head(bref), sym("blk-ref")))
+            else None
+        )
+        return xa_air_m4b_term_succs(tail(args), blkidx, (cons(tid, acc) if numberp(tid) else acc))
+
+# True when any instruction in `insts[i..n)` is `h.case` or references a block (`blk-ref`) via an abnormal edge.
+# local
+def xa_air_m4b_insts_abn_p(insts: list[Any], i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        if (al_equal(op, "h.case") or al_equal(op, "h.catch.enter")):
+            return True
+        else:
+            return xa_air_m4b_insts_abn_p(insts, al_wrap((i + 1)), n)
+
+# Iterative 3-color DFS over `!i64-vec` `color` (0=white, 1=gray, 2=black) detecting any cycle reachable from block 0.
+# local
+# !unique: color: !i64-vec
+def xa_air_m4b_dfs_cycle(stk, color: list[int], blocks: list[Any], blkidx):
+    if (stk is None):
+        return None
+    else:
+        top = head(stk)
+        u = head(top)
+        ss = tail(top)
+        if (ss is None):
+            return xa_air_m4b_dfs_cycle(tail(stk), i64_vec_set(color, u, 2), blocks, blkidx)
+        else:
+            v = head(ss)
+            rem = tail(ss)
+            cv = al_vec_ref(color, v)
+            if al_num_eq(cv, 1):
+                return True
+            elif al_num_eq(cv, 2):
+                return xa_air_m4b_dfs_cycle(cons(cons(u, rem), tail(stk)), color, blocks, blkidx)
+            else:
+                vblk = al_vec_ref(blocks, v)
+                viv = xa_air_blk_insts(vblk)
+                if al_truthy(xa_air_m4b_insts_abn_p(viv, 0, al_len(viv))):
+                    return True
+                else:
+                    vtm = xa_air_blk_term(vblk)
+                    vss = (None if (vtm is None) else xa_air_m4b_term_succs(xa_air_term_args(vtm), blkidx, None))
+                    return xa_air_m4b_dfs_cycle(cons(cons(v, vss), cons(cons(u, rem), tail(stk))), i64_vec_set(color, v, 1), blocks, blkidx)
+
+# True when `blocks` contains any reachable cycle or abnormal block-target op (`h.case`/`h.catch.enter`) from block 0.
+# Uses `xa-air-opt-licm-has-retreat-p` first so forward-ordered DAGs return `nil` with zero `!i64-vec` allocations.
+def xa_air_m4b_blks_has_cycle_p(blocks: list[Any], blkidx):
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    if ((nb <= 0) or
+        (blkidx is None) or
+        (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx)))):
+        return None
+    else:
+        b0 = blocks[0]
+        iv0 = xa_air_blk_insts(b0)
+        if al_truthy(xa_air_m4b_insts_abn_p(iv0, 0, al_len(iv0))):
+            return True
+        else:
+            tm0 = xa_air_blk_term(b0)
+            s0 = (None if (tm0 is None) else xa_air_m4b_term_succs(xa_air_term_args(tm0), blkidx, None))
+            return xa_air_m4b_dfs_cycle([cons(0, s0)], i64_vec_set(([0] * nb), 0, 1), blocks, blkidx)
+
+# Scan instructions `insts[i..n)` setting feature bits: 4=l.sar, 8=l.ult, 16=l.loadx, 32=f64, 64=l.sdiv/udiv, 128=l.load, 256=or/xor/trunc.
+# local
+def xa_air_m4b_l_op_mask_insts(insts: list[Any], i: int, n: int, m: int) -> int:
+    if ((i >= n) or al_num_eq((m & 508), 508)):
+        return m
+    else:
+        op = str(xa_air_inst_op(al_vec_ref(insts, i)))
+        bit = (4 if al_equal(op, "l.sar") else (8 if al_equal(op, "l.ult") else (16 if al_equal(op, "l.loadx") else (128 if al_equal(op, "l.load") else (256 if (al_equal(op, "l.or") or al_equal(op, "l.xor") or al_equal(op, "l.trunc")) else (64 if (al_equal(op, "l.sdiv") or al_equal(op, "l.udiv")) else (32 if (al_equal(op, "l.fcmp") or
+            al_equal(op, "l.fmin") or
+            al_equal(op, "l.fmax") or
+            al_equal(op, "l.fsub") or
+            al_equal(op, "l.fneg") or
+            al_equal(op, "l.fabs") or
+            al_equal(op, "l.fadd") or
+            al_equal(op, "l.fmul") or
+            al_equal(op, "l.fdiv") or
+            al_equal(op, "h.f64.box") or
+            al_equal(op, "h.f64.unbox")) else 0)))))))
+        return xa_air_m4b_l_op_mask_insts(insts, al_wrap((i + 1)), n, (m | bit))
+
+# Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
+# local
+def xa_air_m4b_l_scan_mask_loop(blocks: list[Any], b: int, nb: int, m: int) -> int:
+    if ((b >= nb) or al_num_eq(m, 511)):
+        return m
+    else:
+        blk = al_vec_ref(blocks, b)
+        ba = xa_air_blk_attrs(blk)
+        m1 = (
+            (m | 1)
+            if (al_truthy(xa_air_v_has_attr_p(ba, "cold")) or al_truthy(xa_air_v_has_attr_p(ba, "pwf-cold")))
+            else m
+        )
+        m2 = ((m1 | 2) if al_truthy(xa_air_v_has_attr_p(ba, "loop-header")) else m1)
+        iv = xa_air_blk_insts(blk)
+        return xa_air_m4b_l_scan_mask_loop(blocks, al_wrap((b + 1)), nb, xa_air_m4b_l_op_mask_insts(iv, 0, al_len(iv), m2))
+
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-pre`: skips provably no-op loop/f64/bswap/str-bypass/O2 passes.
+def xa_air_m4b_opt_l_fn_pre(fn0):
+    f00 = xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))
+    b00 = xa_air_fn_blocks(f00)
+    nb0 = (al_len(b00) if vecp(b00) else 0)
+    loop_p = xa_air_opt_loop_enabled_p(f00)
+    pm = (
+        xa_air_m4b_l_scan_mask_loop(b00, 0, nb0, 0)
+        if (nb0 >= (12 if al_truthy(loop_p) else 32))
+        else 511
+    )
+    if (not al_truthy(loop_p)):
+        fa1 = (f00 if al_num_eq((pm & 260), 0) else xa_air_opt_l_bswap_fn(f00))
+        fa2 = xa_air_opt_l_unswitch_fn(fa1)
+        f0a = (fa2 if (al_eq(fa2, f00) and al_num_eq((pm & 32), 0)) else xa_air_opt_l_fminmax_fn(fa2))
+        cyc = xa_air_m4b_blks_has_cycle_p(xa_air_fn_blocks(f0a), xa_air_fn_blkidx(f0a))
+        f1 = (xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0a)) if al_truthy(cyc) else f0a)
+        caps1 = xa_air_fn_caps(f1)
+        f2 = (
+            xa_air_opt_l_fn_core(f1)
+            if ((not al_eq(f1, f0a)) and
+                numberp(caps1) and
+                (not al_num_eq((caps1 & 512), 0)) and
+                (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0a)))))
+            else f1
+        )
+        f2a = (xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_unroll_scan_fn(f2)) if al_truthy(cyc) else f2)
+        return xa_air_opt_l_cse_imm64_fn(f2a)
+    else:
+        fa1 = (f00 if al_num_eq((pm & 260), 0) else xa_air_opt_l_bswap_fn(f00))
+        fa2 = xa_air_opt_licm_sink_fn(fa1)
+        fa3 = xa_air_opt_l_unswitch_fn(fa2)
+        fa4 = (
+            fa3
+            if (al_eq(fa3, f00) and (al_num_eq((pm & 8), 0) or al_num_eq((pm & 128), 0)))
+            else xa_air_opt_l_str_bypass_fn(fa3)
+        )
+        fa5 = (fa4 if (al_eq(fa4, f00) and al_num_eq((pm & 32), 0)) else xa_air_opt_l_fminmax_fn(fa4))
+        f0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(fa5))
+        cyc = xa_air_m4b_blks_has_cycle_p(xa_air_fn_blocks(f0), xa_air_fn_blkidx(f0))
+        f1 = (xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0)) if al_truthy(cyc) else f0)
+        caps1 = xa_air_fn_caps(f1)
+        f2 = (
+            xa_air_opt_l_fn_core(f1)
+            if ((not al_eq(f1, f0)) and
+                numberp(caps1) and
+                (not al_num_eq((caps1 & 512), 0)) and
+                (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
+            else f1
+        )
+        if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size")):
+            return xa_air_opt_l_o2_post_pre(
+                xa_air_opt_l_cse_imm64_fn(
+                    (
+                        xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2))
+                        if al_truthy(cyc)
+                        else xa_air_opt_l_o2_pre(f2)
+                    )
+                )
+            )
+        elif al_truthy(cyc):
+            return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+        else:
+            f2p = (f2 if (al_eq(f2, f00) and al_num_eq((pm & 40), 0)) else xa_air_opt_l_o2_pre(f2))
+            f2b = (f2p if (al_eq(f2p, f00) and al_num_eq((pm & 8), 0)) else xa_air_opt_bw_fn(f2p))
+            return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(f2b))
+
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
+# (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
+def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
+    nm = str(xa_air_fn_name(fn))
+    bnm = xa_air_m4b_base_nm(nm)
+    if (not al_equal(nm, bnm)):
+        return xa_air_opt_l_fn_post_ro(fn, ro_fns)
+    else:
+        loop_p = xa_air_opt_loop_enabled_p(fn)
+        blks = xa_air_fn_blocks(fn)
+        nb = (al_len(blks) if vecp(blks) else 0)
+        probe_p = (xa_air_pwf_any_probe_p(blks, 0, nb) if (nb >= 4) else None)
+        cyc = (
+            xa_air_m4b_blks_has_cycle_p(blks, xa_air_fn_blkidx(fn))
+            if (al_truthy(loop_p) and (not al_truthy(probe_p)))
+            else True
+        )
+        q1 = (xa_air_opt_pwf_fn_ro(fn, ro_fns) if al_truthy(probe_p) else (fn if (not al_truthy(loop_p)) else (xa_air_opt_l_shl_factor_fn(fn) if al_truthy(cyc) else (
+            lambda fb0:
+                (
+                    lambda fb1:
+                        (fb1 if (al_eq(fb0, fn) and al_eq(fb1, fb0)) else xa_air_opt_l_shl_factor_core(fb1))
+                )(xa_air_opt_l_cold_sink_fn(fb0))
+        )(xa_air_opt_l_shl_factor_core(fn)))))
+        if (not al_truthy(loop_p)):
+            q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(q1))
+            if (xa_air_wproof_calls_of(q5) is None):
+                return q5
+            else:
+                return xa_air_wproof_l_check(q5)
+        else:
+            q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(q1))))
+            qblks = xa_air_fn_blocks(q6)
+            qnb = al_len(qblks)
+            qm = (xa_air_m4b_l_scan_mask_loop(qblks, 0, qnb, 0) if (qnb >= 16) else 511)
+            q7 = xa_air_opt_r1_sar3_fn(q6)
+            s3f1 = al_eq(q7, q6)
+            q8 = (q7 if al_num_eq((qm & 2), 0) else xa_air_opt_r1_unbox_lh_fn(q7))
+            q9 = (
+                q8
+                if (al_eq(q8, q7) and (al_num_eq((qm & 4), 0) or al_num_eq((qm & 8), 0)))
+                else xa_air_opt_r1_ult_add_fn(q8)
+            )
+            skip10 = ((al_eq(q8, q7) and al_eq(q9, q8)) if al_truthy(s3f1) else None)
+            q10 = (q9 if al_truthy(skip10) else xa_air_opt_r1_sar3_fn(q9))
+            s3f2 = (True if al_truthy(skip10) else al_eq(q10, q9))
+            q11 = (q10 if (al_eq(q10, q6) and al_num_eq((qm & 8), 0)) else xa_air_opt_r1_bce_win_fn(q10))
+            q12 = (q11 if (al_eq(q11, q6) and al_num_eq((qm & 4), 0)) else xa_air_opt_r1_untag_use_fn(q11))
+            q13 = (
+                q12
+                if (al_truthy(s3f2) and al_eq(q11, q10) and al_eq(q12, q11))
+                else xa_air_opt_r1_sar3_fn(q12)
+            )
+            q14 = xa_air_opt_r2_post_dom_fn(q13)
+            q15 = xa_air_opt_r1_sink_br_fn(q14)
+            q16 = (q15 if (al_eq(q15, q6) and al_num_eq((qm & 16), 0)) else xa_air_opt_r1_load2_win_fn(q15))
+            q17 = (q16 if (al_eq(q15, q14) and al_eq(q16, q15)) else xa_air_opt_r1_sink_br_fn(q16))
+            q18 = xa_air_opt_r1_sink_cold_fn(q17)
+            if (xa_air_wproof_calls_of(q18) is None):
+                return q18
+            else:
+                return xa_air_wproof_l_check(q18)
+
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
+def xa_air_m4b_opt_l_fn(fn0):
+    return xa_air_m4b_opt_l_fn_post_ro(xa_air_m4b_opt_l_fn_pre(fn0), None)
 

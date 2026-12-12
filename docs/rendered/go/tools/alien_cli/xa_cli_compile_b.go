@@ -571,10 +571,11 @@ func xacMcPublishHit(opts XacOpts, artHit string, bpair any, t0 int64) int64 {
 	}
 }
 
-// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+// compile, and publish Layer-3 artifact.
 // local
 // !caps: (!io !fs !net !exec !try)
-func xacCompileStagedMiss(effOpts XacOpts, compiler string, selfDir string, t0 int64, mcDir any, compFp any, artKey any, artPath any, effWorkPath string, bpair any, directStage any) int64 {
+func xacCompileStagedMiss(effOpts XacOpts, compiler string, selfDir string, t0 int64, mcDir any, compFp any, artKey any, artPath any, effWorkPath string, bpair any, directStage any, preSrc any) int64 {
 	optsMc := func() any { if (stringp(mcDir) && stringp(compFp)) { return alPut(alPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp) }; return effOpts }()
 	optsW := alPut(alPut(optsMc, "orig-file", xacOrigLabel(effOpts, "file")), "file", effWorkPath)
 	rc := func() any {
@@ -590,7 +591,7 @@ func xacCompileStagedMiss(effOpts XacOpts, compiler string, selfDir string, t0 i
 				alSym("expanded"),
 				macPath,
 				mpair,
-				xacMacroSourceInput(optsW, alCons(nil, compiler), effWorkPath, bpair, true),
+				xacMacroSourceInputSrc(optsW, alCons(nil, compiler), effWorkPath, bpair, true, preSrc),
 				xacLetOkWith(
 					e(
 						func() any {
@@ -612,7 +613,7 @@ func xacCompileStagedMiss(effOpts XacOpts, compiler string, selfDir string, t0 i
 				),
 			)
 		} else {
-			mac := xacMacroCompileInput(optsW, alCons(nil, compiler), effWorkPath, bpair)
+			mac := xacMacroCompileInputSrc(optsW, alCons(nil, compiler), effWorkPath, bpair, preSrc)
 			mpair := func() any { if alEq(alHead(mac), alSym("expanded")) { return alTail(mac) }; return nil }()
 			runOpts := func() any { if alTruthy(mpair) { return alPut(optsW, "file", alTail(mpair)) }; return optsW }()
 			r2 := xacDoCompileWith(runOpts, compiler, selfDir, t0)
@@ -656,7 +657,7 @@ func xacDoCompileBundled(effOpts XacOpts, fileP string, compiler string, selfDir
 				return alAnd(stringp(compFp), func() any { return xacMcArtEligibleP(effOpts) })
 			},
 		)
-		bres := xacPrepareBundleSrcEx(
+		bres := xacPrepareBundleSrcOpt(
 			effOpts,
 			fileP,
 			libOk,
@@ -665,6 +666,7 @@ func xacDoCompileBundled(effOpts XacOpts, fileP string, compiler string, selfDir
 			preMc,
 			compRec,
 			(!alTruthy(artElig)),
+			true,
 		)
 		if alEq(alHead(bres), alSym("err")) {
 			return xacErrOpts(effOpts, "compile", alTail(bres), 1, t0)
@@ -713,9 +715,25 @@ func xacDoCompileBundled(effOpts XacOpts, fileP string, compiler string, selfDir
 						effWorkPath,
 						bpair,
 						directStage,
+						func() any { if alTruthy(isDir) { return rawSrc }; return workSrc }(),
 					)
 				}
 			}
+		} else if alEq(alHead(bres), alSym("direct-fast")) {
+			return xacCompileStagedMiss(
+				effOpts,
+				compiler,
+				selfDir,
+				t0,
+				mcDir,
+				compFp,
+				nil,
+				nil,
+				alHead(alTail(bres)),
+				nil,
+				nil,
+				alTail(alTail(bres)),
+			)
 		} else {
 			isB := alEq(alHead(bres), alSym("bundled"))
 			bpair := func() any { if alTruthy(isB) { return alTail(bres) }; return nil }()
@@ -731,6 +749,7 @@ func xacDoCompileBundled(effOpts XacOpts, fileP string, compiler string, selfDir
 				nil,
 				workPath,
 				bpair,
+				nil,
 				nil,
 			)
 		}
