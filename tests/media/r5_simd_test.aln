@@ -1156,6 +1156,101 @@
       (test-w21-audit-fixes))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
+;; Helper: writes signed LE 64-bit integer x at v[o..o+7].
+(def- put-u64-le ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+
+;; Helper: fills u8-vec range [i..e) with byte b.
+(def- fill-u8-val ((v !u8-vec) (i i64) (e i64) (b i64)) -> !u8-vec
+  (if (fx>= i e) v (fill-u8-val (u8-vec-set v i b) (fx+ i 1) e b)))
+
+;; Helper: initializes a 14336-byte flt=15 etab with q=1 scale, all-1s 16-bit Huffman codes (0xFFFF), and nb_val table.
+(def- mk-all1-etab-loop ((v !u8-vec) (k i64)) -> !u8-vec
+  (cond
+    ((fx< k 64)
+     (let* (((v1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 v (fx+ 128 (fxshl k 1)) 32768) (fx+ 256 (fxshl k 1)) 1))
+            ((v2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 v1 (fx+ 512 (fxshl k 1)) 32768) (fx+ 640 (fxshl k 1)) 1))
+            ((v3 !u8-vec) (u8-vec-set (u8-vec-set v2 (fx+ 1536 k) k) (fx+ 1600 k) k)))
+       (mk-all1-etab-loop v3 (fx+ k 1))))
+    ((fx< k 1088)
+     (mk-all1-etab-loop (u8-vec-set-u32 v (fx+ 2048 (fxshl (fx- k 64) 2)) 1114111) (fx+ k 1)))
+    ((fx< k 3136)
+     (mk-all1-etab-loop (u8-vec-set-u32 v (fx+ 6144 (fxshl (fx- k 1088) 2)) 656383) (fx+ k 1)))
+    (t v)))
+
+;; Helper: verifies flt=15 mode=11 64-bit flush leaves clean masked bb and zero OOB past cap for bc in 0..7.
+(def- chk-fl64-clean ((bc i64) (etab u8-vec) (rgb u8-vec)) -> i64
+  (if (fx> bc 7)
+    0
+    (let* (((o0 !u8-vec) (u8-vec-make 3200 165))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o0 0 64) 4 3136))
+           ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o1 12 (if (fx= bc 0) 0 (fx- (fxshl 1 bc) 1))) 16 0))
+           ((o3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o2 20 bc) 24 0))
+           ((o4 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o3 28 2048) 32 2048) 36 2048))
+           (r (u8-vec-png-unfilter-row 15 11 o4 48 rgb 0 etab 0 1))
+           (obc (u8-vec-u32-at r 20))
+           (obb (u8-vec-u56-at r 12))
+           (msk (if (fx= obc 0) 0 (fx- (fxshl 1 obc) 1))))
+      (chk (fx<= (u8-vec-u32-at r 0) 3136) "fl64 cap bound")
+      (chk (fx= (u8-vec-ref r 3136) 165) "fl64 canary intact")
+      (chk (fx= (fxand obb msk) obb) "fl64 clean masked bb")
+      (chk-fl64-clean (fx+ bc 1) etab rgb))))
+
+;; Helper: builds a minimal 1-MB flt=20 mode=8 Partition 0 table with given bool state and flags.
+(def- mk-p0-tab ((val i64) (bits i64) (flags i64)) -> !u8-vec
+  (let* ((po 1480)
+         ((t0 !u8-vec) (u8-vec-make (fx+ po 988) 0))
+         ((t1 !u8-vec) (put-u64-le (put-u64-le (put-u64-le t0 (fx+ po 8) val) (fx+ po 16) 255) (fx+ po 24) bits)))
+    (put-u64-le (put-u64-le t1 (fx+ po 32) flags) (fx+ po 40) 1)))
+
+;; Wave 22 audit regressions: pal8 multi-row large/OOB, flt=19 m5 offsets/edges, flt=15 fl64 clean bb, VP8 P0/res neg-bits & refill.
+(def- test-w22-audit () -> str (!try)
+  (let* ((pt (mk-pal8-lut 200 nil 0 (u8-vec-make 1024 255)))
+         ;; pal8 multi-row (flt=7 bpp=11): >65536 rows (1x70000), >65536 cols (70000x1), odd 17x3, OOB index, ft=1 fallback.
+         (p70r (u8-vec-png-unfilter-row 7 11 (u8-vec-make 210000 0) 0 (u8-vec-make 140000 0) 0 pt 70000 1))
+         (p70c (u8-vec-png-unfilter-row 7 11 (u8-vec-make 210000 0) 0 (u8-vec-make 70001 0) 0 pt 1 70000))
+         (raw3 (u8-vec-set (u8-vec-set (u8-vec-make 54 0) 1 5) 19 205))
+         (p-oob (u8-vec-png-unfilter-row 7 11 (u8-vec-make 153 0) 0 raw3 0 pt 3 17))
+         (raw-ft (u8-vec-set (u8-vec-make 54 0) 18 1))
+         (p-ft (u8-vec-png-unfilter-row 7 11 (u8-vec-make 153 0) 0 raw-ft 0 pt 3 17))
+         ;; flt=19 mode=5: reject nonzero doff/roff/poff, verify -32768 DC-only safe vs -32768*2 wrap unsafe.
+         (q1 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 192 0) 0 1) 4 2))
+         (c-dc (u8-vec-set-u16 (u8-vec-make 128 0) 0 32768))
+         (c-wr (u8-vec-set-u16 (u8-vec-make 128 0) 4 32768))
+         (s-dc (u8-vec-ref (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c-dc 0 q1 0 1) 0))
+         (s-wr (u8-vec-ref (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c-wr 0 q1 0 1) 0))
+         ;; flt=15 mode=11: all-1s 64-bit flush clean masked bb and cap canary.
+         (etab (mk-all1-etab-loop (u8-vec-make 14336 0) 0))
+         (rgb (make-rand-u8 768 919))
+         ;; flt=20 mode=8: bits=-1 live val, seg+skip+I16x16 refill, and cyclic bm_tree rejection.
+         (sz (u8->str (u8-vec-make 64 0)))
+         (sff (u8->str (u8-vec-make 64 255)))
+         (ra (u8-vec-png-unfilter-row 20 8 (mk-p0-tab 127 -1 0) 1480 sz 64 (u8-vec-make 16 0) 0 0))
+         (flb (fxor 3 (fxor (fxshl 1 8) (fxor (fxshl 1 16) (fxor (fxshl 1 24) (fxshl 1 32))))))
+         (rb (u8-vec-png-unfilter-row 20 8 (mk-p0-tab 93 21 flb) 1480 sff 64 (u8-vec-make 16 0) 0 0))
+         (rc (u8-vec-png-unfilter-row 20 8 (u8-vec-set (mk-p0-tab 0 0 0) (fx+ 1480 966) 1) 1480 sz 64 (u8-vec-make 16 0) 0 0))
+         ;; flt=20 mode=4: bits=-1 live val preserved on token partition row decode.
+         ((v8 !u8-vec) (fill-u8-val (u8-vec-make 1480 0) 0 1056 128))
+         ((v8 !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u16 v8 1408 1) 1410 1) 1458 1))
+         ((rr !u8-vec) (put-u64-le (put-u64-le (put-u64-le (put-u64-le (u8-vec-make 968 0) 8 127) 16 255) 24 -1) 32 1))
+         (rro (u8-vec-png-unfilter-row 20 4 rr 0 sz 64 v8 0 0))
+         ;; flt=10 bpp=5: deterministic odd/even fancy VP8 YUV widths hashed across AVX2/SSSE3/scalar.
+         (fy17 (u8-vec-png-unfilter-row 10 5 (u8-vec-make 68 0) 0 (make-rand-u8 17 817) 0 (make-rand-u8 36 818) 0 17))
+         (fy33 (u8-vec-png-unfilter-row 10 5 (u8-vec-make 132 0) 0 (make-rand-u8 33 833) 0 (make-rand-u8 68 834) 0 33)))
+    (chk (and (fx= (u8-vec-len p70r) 210000) (fx= (u8-vec-len p70c) 210000)) "pal8 >65536 rows/cols")
+    (chk (and (fx= (u8-vec-len p-oob) 0) (fx= (u8-vec-len p-ft) 0)) "pal8 OOB/ft!=0 sentinel")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 1 c-dc 0 q1 0 1)) "flt19 m5 nonzero doff")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c-dc 1 q1 0 1)) "flt19 m5 nonzero roff")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c-dc 0 q1 1 1)) "flt19 m5 nonzero poff")
+    (chk (or (fx= s-dc 0) (fx= s-dc 1)) "flt19 m5 dc-only -32768 safe")
+    (chk (or (fx= s-wr 0) (fx= s-wr 2)) "flt19 m5 -32768*2 wrap unsafe")
+    (chk-fl64-clean 0 etab rgb)
+    (chk (or (fx= (u8-vec-u32-at ra 1536) 0) (fx= (u8-vec-ref ra 1458) 0)) "flt20 m8 neg-bits live val")
+    (chk (or (fx= (u8-vec-u32-at rb 1536) 0) (and (fx= (u8-vec-ref rb 1458) 0) (fx= (u8-vec-ref rb 1460) 2))) "flt20 m8 seg+skip+i16 refill")
+    (chk (fx= (u8-vec-u32-at rc 1536) 0) "flt20 m8 cyclic bm_tree rejected")
+    (chk (or (fx= (u8-vec-u32-at rro 56) 0) (fx= (u8-vec-ref rro 72) 1)) "flt20 m4 neg-bits live val")
+    (sha256 (cat (u8->str fy17) (u8->str fy33) (str (u8-vec-ref p70r 209999)) (str (u8-vec-ref p70c 209999))))))
+
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.
 (def main () -> str (!io !try)
   (let* ((d1 (test-png))
@@ -1164,8 +1259,9 @@
          (d4 (test-fdct))
          (d5 (test-lpf))
          (d6 (test-w18-ext))
+         (d7 (test-w22-audit))
          (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
                                   (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
-         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 (str gcs))))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))
