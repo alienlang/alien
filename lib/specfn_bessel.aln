@@ -4,7 +4,7 @@
 (module specfn_bessel
   (import result :as r)
   (import ml.math_pure :as m)
-  (export specfn-jv specfn-yv specfn-jy specfn-iv specfn-ive specfn-kv specfn-kve
+  (export specfn-jv specfn-yv specfn-jy specfn-jy-into specfn-iv specfn-ive specfn-kv specfn-kv-f64 specfn-kve
     specfn-spherical-jn specfn-spherical-yn specfn-airy specfn-airye
     SpecfnLimits specfn-limits specfn-default-limits specfn-jv-vec specfn-kv-vec specfn-airy-vec)
 
@@ -476,6 +476,14 @@
   (def specfn-yv ((v f64) (x f64)) -> (r/Result f64 str)
     (if (and (order? v) (positive-x? x)) (finite-result (jy-one v x t)) (r/Err "yv: invalid argument or order")))
 
+  ;; Writes [J_v(x), Y_v(x)] into caller-owned out[0..1] (len >= 2) with zero heap allocations; sets NaN on domain error.
+  (def specfn-jy-into ((v f64) (x f64) (out !f64-vec)) -> !f64-vec
+    (if (not (and (fx>= (f64-vec-len out) 2) (order? v) (positive-x? x)))
+      (if (fx>= (f64-vec-len out) 2) (f64-vec-set (f64-vec-set out 0 (invalid)) 1 (invalid)) out)
+      (let* (((o1 !f64-vec) (jy-into v x out))
+             (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1)))))
+        (if ok o1 (f64-vec-set (f64-vec-set o1 0 (invalid)) 1 (invalid))))))
+
   ;; Returns a packed pair [J,Y], sharing the numerical work between the two values with zero internal boxing.
   (def specfn-jy ((v f64) (x f64)) -> (r/Result f64-vec str)
     (if (not (and (order? v) (positive-x? x))) (r/Err "jy: invalid argument or order")
@@ -610,6 +618,12 @@
 
   ;; Evaluates e^-|x| I_v without first constructing the unscaled value.
   (def specfn-ive ((v f64) (x f64)) -> (r/Result f64 str) (i-result v x t))
+
+  ;; Evaluates decaying K_v unboxed in xmm0, returning NaN on invalid or non-finite inputs.
+  (def specfn-kv-f64 ((v f64) (x f64)) -> f64
+    (if (and (order? v) (positive-x? x))
+      (let ((y (kv-one v x nil))) (if (finite? y) y (invalid)))
+      (invalid)))
 
   ;; Evaluates decaying K_v, rejecting its pole and invalid real arguments.
   (def specfn-kv ((v f64) (x f64)) -> (r/Result f64 str)
