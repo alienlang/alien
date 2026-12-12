@@ -2435,8 +2435,9 @@
          (need-hc (eq (car ic) 'range))
          (hc-nm (if need-hc (xa-air-opt-loop-fresh-blk "_r2u_c" "" hbid vt (map)) nil))
          (pinsts (if need-hc
-                   (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix (xa-air-blk-insts pblk) 0 (vec-len (xa-air-blk-insts pblk)) nil))
-                     (list (xa-air-mk-inst (list (list hc-nm "val")) "h.const" (list (list 'imm-i (fxshr (cdr ic) 3))) (list "fix") nil nil))))
+                   (let ((kv (fxshr (cdr ic) 3)))
+                     (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix (xa-air-blk-insts pblk) 0 (vec-len (xa-air-blk-insts pblk)) nil))
+                       (list (xa-air-mk-inst (list (list hc-nm "val")) "h.const" (list (list 'imm-i kv)) (list "fix" (list "range" kv kv)) nil nil)))))
                    (xa-air-blk-insts pblk)))
          (p-bref (car (xa-air-term-args ptm)))
          (p-args (if need-hc (xa-air-uiv-set-nth (nth 2 p-bref) pos (list 'var hc-nm) nil) (nth 2 p-bref)))
@@ -2709,7 +2710,7 @@
               (equal (xa-air-uiv-find-vbits ichk 0 (vec-len ichk) pn) vnm))
         i (xa-air-r2rl-param-of vnm (cdr ps) i0 ichk (fx+ i 1))))))
 
-(def- xa-air-r2rl-no-reg-p ((iv vec) (i i64) (n i64))
+(def xa-air-r2rl-no-reg-p ((iv vec) (i i64) (n i64))
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
       (if (or (and (fx>= (len op) 8) (string-eq-at op 0 "h.catch."))
@@ -2719,7 +2720,7 @@
 (def- xa-air-r2rl-find-inst ((insts vec) (i i64) (n i64) fname (np i64))
   (if (fx>= i n) nil
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-      (if (and (or (equal op "call") (equal op "call.u")) (pairp ds) (null (cdr ds))
+      (if (and (or (equal op "call") (equal op "call.u")) (pairp ds) (null (cdr ds)) (null (xa-air-inst-facts ins))
                (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                (equal (str (xa-air-v-op-arg1 (car as))) fname)
                (fx= (xa-list-len (cdr as)) np))
@@ -2953,7 +2954,7 @@
                  (db (xa-air-r2eq-dset rbids blocks (map) (map))))
             (if (or (not (equal (str (xa-air-v-val-type v vt)) "i64"))
                     (not (xa-air-r2eq-no-tgts-p (map-keys (cdr db)) inst-tgts))
-                    (not (xa-air-r2u-facts-clean-p fn blocks (car db))))
+                    (not (xa-air-r2u-facts-clean-p fn blocks (put (car db) v t))))
               fn
               (let* ((sfx (xa-air-r2-pick-sfx "_eq" (map-keys (car db)) (map-keys (cdr db)) vt bi 1))
                      (vren (xa-air-r2u-build-vren (map-keys (car db)) sfx (map)))
