@@ -794,9 +794,9 @@
   (def- count-val ((work (list (pair JVal i64))) (cache (list Sized)) (size i64) (depth i64) (visited i64) (room i64)
                    (droom i64)) -> (values i64 i64 i64)
     (cond
-      ((null work) (values size depth visited))
       ((fx> size room) (values -1 depth visited))
       ((fx> depth droom) (values size -1 visited))
+      ((null work) (values size depth visited))
       (t
        (let* ((v (car (car work)))
               (lv (cdr (car work)))
