@@ -8,6 +8,7 @@
 (import audio_rt.opus_celt_tables :as ct)
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt.opus_silk_enc :as senc)
+(import audio_rt.opus_silk_tables :as st)
 (import audio_rt.opus_silk_exact :as sx)
 (import audio_rt.opus_silk_dec :as sdec)
 (import audio_rt.opus_celt_dec :as cdec)
@@ -731,8 +732,14 @@
                                   (and (res/err-p (ogg/ogg-mux-opus 1 312 48000 0 42 "v" (list pkt pkt) 100))
                                        (res/err-p (ogg/ogg-mux-opus 1 312 48000 0 42 "v" (list pkt) 1152921504606846975)))))
                                (_ nil)))
-                            (_ nil))))
-           (and crc-safe head-safe mux-safe)))))
+                            (_ nil)))
+                (silk-guard-ok
+                  (let ((_se (senc/silk-enc-new 1 0)))
+                    (and (fx= (st/silk-inv32-varq 100 16) 655)
+                         (fx= (st/silk-div32-varq 100 10 -5) 0)
+                         (fx= (st/silk-div32-varq 100 10 60) 2147483647)
+                         (fx= (st/silk-div32-varq -1152921504606846976 10 0) -2147483647)))))
+           (and crc-safe head-safe mux-safe silk-guard-ok)))))
 
 ;; Run all 6 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
 (def main () -> i64

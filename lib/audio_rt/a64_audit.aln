@@ -301,12 +301,20 @@
   ;; Resolved ABI entry span `(name, role, offset, size)`.
   (struct FnSpan (name str) (role str) (offset i64) (size i64))
 
+  ;; Tail-recursively prepend reversed `FnSpan` prefix `pre` onto `tail`.
+  (def- rev-app-spans ((pre (list FnSpan)) (tail (list FnSpan))) -> (list FnSpan)
+    (if (null pre) tail (rev-app-spans (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of `FnSpan` sorted ascending by `offset`.
+  (def- ins-span-asc-loop ((s FnSpan) (xs (list FnSpan)) (pre (list FnSpan))) -> (list FnSpan)
+    (cond
+      ((null xs) (rev-app-spans pre (list s)))
+      ((fx<= (FnSpan-offset s) (FnSpan-offset (car xs))) (rev-app-spans pre (cons s xs)))
+      (t (ins-span-asc-loop s (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert `FnSpan` sorted ascending by `offset`.
   (def- ins-span-asc ((s FnSpan) (xs (list FnSpan))) -> (list FnSpan)
-    (cond
-      ((null xs) (list s))
-      ((fx<= (FnSpan-offset s) (FnSpan-offset (car xs))) (cons s xs))
-      (t (cons (car xs) (ins-span-asc s (cdr xs))))))
+    (ins-span-asc-loop s xs nil))
 
   ;; Sort `FnSpan` list ascending by `offset`.
   (def- sort-spans ((xs (list FnSpan)) (acc (list FnSpan))) -> (list FnSpan)

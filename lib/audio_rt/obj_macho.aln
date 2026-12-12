@@ -333,12 +333,20 @@
   (def- check-relocs ((rels (list oe/ObjReloc)) (syms (list oe/ObjSym)) (text str)) -> (? str)
     (or (check-relocs-pass1 rels syms text nil) (check-relocs-pass2 rels rels syms text)))
 
+  ;; Tail-recursively prepend reversed relocation prefix `pre` onto `tail`.
+  (def- rev-app-rels ((pre (list oe/ObjReloc)) (tail (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (if (null pre) tail (rev-app-rels (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of relocation `r` sorted in descending `offset` order.
+  (def- insert-rel-desc-loop ((r oe/ObjReloc) (xs (list oe/ObjReloc)) (pre (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (cond
+      ((null xs) (rev-app-rels pre (list r)))
+      ((fx>= (oe/objreloc-offset r) (oe/objreloc-offset (car xs))) (rev-app-rels pre (cons r xs)))
+      (t (insert-rel-desc-loop r (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert relocation `r` into list sorted in descending `offset` order (required by Apple ld64).
   (def- insert-rel-desc ((r oe/ObjReloc) (xs (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (cond
-      ((null xs) (list r))
-      ((fx>= (oe/objreloc-offset r) (oe/objreloc-offset (car xs))) (cons r xs))
-      (t (cons (car xs) (insert-rel-desc r (cdr xs))))))
+    (insert-rel-desc-loop r xs nil))
 
   ;; Sort relocations in deterministic descending `r_address` order.
   (def- sort-rels-desc ((rels (list oe/ObjReloc)) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
@@ -353,13 +361,21 @@
       ((fx> (byte a i) (byte b i)) nil)
       (t (str-le-loop a b (fx+ i 1) na nb))))
 
+  ;; Tail-recursively prepend reversed symbol prefix `pre` onto `tail`.
+  (def- rev-app-syms ((pre (list oe/ObjSym)) (tail (list oe/ObjSym))) -> (list oe/ObjSym)
+    (if (null pre) tail (rev-app-syms (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive insertion of symbol `s` sorted ascending by name.
+  (def- insert-sym-asc-loop ((s oe/ObjSym) (xs (list oe/ObjSym)) (pre (list oe/ObjSym))) -> (list oe/ObjSym)
+    (cond
+      ((null xs) (rev-app-syms pre (list s)))
+      ((str-le-loop (oe/objsym-name s) (oe/objsym-name (car xs)) 0 (len (oe/objsym-name s)) (len (oe/objsym-name (car xs))))
+       (rev-app-syms pre (cons s xs)))
+      (t (insert-sym-asc-loop s (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert symbol `s` sorted ascending by name.
   (def- insert-sym-asc ((s oe/ObjSym) (xs (list oe/ObjSym))) -> (list oe/ObjSym)
-    (cond
-      ((null xs) (list s))
-      ((str-le-loop (oe/objsym-name s) (oe/objsym-name (car xs)) 0 (len (oe/objsym-name s)) (len (oe/objsym-name (car xs))))
-       (cons s xs))
-      (t (cons (car xs) (insert-sym-asc s (cdr xs))))))
+    (insert-sym-asc-loop s xs nil))
 
   ;; Sort symbol list ascending by name.
   (def- sort-syms-asc ((syms (list oe/ObjSym)) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
