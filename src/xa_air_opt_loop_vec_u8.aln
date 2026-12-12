@@ -431,7 +431,7 @@
               nil)))))))
 
 ;; Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
-(def- xa-air-opt-l-idx-insts ((insts vec) (i i64) (n i64) valtbl add-m sar3-m bsar-m acc chg)
+(def- xa-air-opt-l-idx-insts ((insts vec) (i i64) (n i64) valtbl add-m sar3-m bsar-m safe-m acc chg)
   (if (fx>= i n)
     (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
     (let* ((ins (vec-ref insts i))
@@ -445,7 +445,7 @@
                   ((equal op "l.storex") (xa-air-opt-l-idx-fold-storex ins args add-m))
                   (t nil)))
            (sr (if (and (null rw0) (fx> (map-len sar3-m) 0) (or (equal op "l.loadx") (equal op "l.storex")))
-                 (xa-air-opt-l-idx-fold-sar3 ins op args sar3-m bsar-m)
+                 (xa-air-opt-l-idx-fold-sar3 ins op args sar3-m bsar-m safe-m valtbl)
                  (cons nil bsar-m)))
            (rw (if (null rw0) (car sr) rw0))
            (bsar1 (cdr sr))
@@ -476,8 +476,9 @@
                      (let ((se (xa-air-opt-l-idx-sar3-entry args add-m valtbl)))
                        (if (null se) sar3-m (put sar3-m (xa-air-v-dst-name (car dsts)) se))))
                     (t sar3-m)))
+           (nsafe (xa-air-opt-l-idx-safe-track op args dsts safe-m valtbl))
            (nbsar (if is-bar (map) bsar1)))
-      (xa-air-opt-l-idx-insts insts (fx+ i 1) n valtbl nadd nsar3 nbsar nacc chg1))))
+      (xa-air-opt-l-idx-insts insts (fx+ i 1) n valtbl nadd nsar3 nbsar nsafe nacc chg1))))
 
 ;; Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 (def- xa-air-opt-l-idx-blks ((blocks vec) (b i64) (nb i64) valtbl acc chg)
@@ -485,7 +486,7 @@
     (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (r0 (xa-air-opt-l-idx-insts insts 0 (vec-len insts) valtbl (map) (map) (map) nil nil))
+           (r0 (xa-air-opt-l-idx-insts insts 0 (vec-len insts) valtbl (map) (map) (map) (map) nil nil))
            (r1 (xa-air-opt-l-sink-cmp-sel (car r0) 0 (vec-len (car r0)) nil nil))
            (bchg (or (cdr r0) (cdr r1)))
            (nblk (if bchg

@@ -4986,11 +4986,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   }();
-  const auto cb3 = xa_air_opt_loop_tag_bce_fh(
-    xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, al_at_c<3>(cl)),
+  const auto cb3b = xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, al_at_c<3>(cl));
+  const auto cb3c = xa_air_opt_loop_fold_cks_sar(
+    cb3b,
     fh,
-    nullptr
+    al_get(bmap, al_nth(int64_t{1}, al_at_c<6>(iv))),
+    cks,
+    al_at_c<2>(cl),
+    fx
   );
+  const auto cb3 = xa_air_opt_loop_tag_bce_fh(cb3c, fh, nullptr);
   const auto dps = xa_air_opt_loop_param_vars(al_at_c<1>(dk), nullptr);
   const auto sp = xa_air_opt_loop_split(al_reverse(al_at_c<0>(ms)), al_at_c<2>(cr), nullptr);
   const auto tn = xa_air_opt_loop_fresh_blk(
