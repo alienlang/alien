@@ -1481,13 +1481,13 @@
         (xa-dwl-emit-var-locs resolved pos loc rels rel1 acc)))))
 
 ;; Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-(def xa-dwl-param-loc-rels (rs pos rel1 ptr-p acc)
+(def xa-dwl-param-loc-rels (rs pos rel1 a64 ptr-p acc)
   (if (or (null rs) (null rel1))
     acc
     (let* ((r (car rs))
-           (e (xa-dwl-home-expr (nth 2 r) t ptr-p))
+           (e (xa-dwl-home-expr (nth 2 r) a64 ptr-p))
            (esz (fx+ 18 (string-length e))))
-      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 ptr-p (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
+      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 a64 ptr-p (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
 
 ;; Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
 (def xa-dwl-param-type-key (ty)
@@ -1519,7 +1519,7 @@
           (cons (list (car names) nil tk) acc) a64 rel1)
         (let* ((ptr-p (xa-dwl-ptr-type-p tk))
                (ll (xa-dwl-loclist rs base nil a64 ptr-p))
-               (pr (xa-dwl-param-loc-rels rs pos rel1 ptr-p rels)))
+               (pr (xa-dwl-param-loc-rels rs pos rel1 a64 ptr-p rels)))
           (xa-dwl-fn-params-rel (cdr names) pt1 (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
             (cons (list (car names) pos tk) acc) a64 rel1))))))
 
