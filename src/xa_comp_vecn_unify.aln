@@ -926,7 +926,16 @@
         ((null fam) (xa-vlu-or-vec-info (cdr ms) subst (nth 0 mi) (nth 1 mi)))
         ((not (equal fam (nth 0 mi))) 'bad)
         (t
-         (let ((e1 (if (equal elem (nth 1 mi)) elem nil)))
+         (let ((e1
+                 (cond
+                   ((equal elem (nth 1 mi)) elem)
+                   ((and (not (null elem)) (not (null (nth 1 mi)))
+                         (or (xa-gtyp-subst-strict-p subst)
+                             (xa-gtyp-any-typed-pid-p (list elem (nth 1 mi)) subst)
+                             (xa-gtyp-type-has-eff-p (list elem (nth 1 mi)))
+                             (xa-gtyp-any-neg-p (list elem (nth 1 mi)) subst)))
+                    (xa-gtyp-mk-or (xa-gtyp-resolve-list (list elem (nth 1 mi)) subst nil)))
+                   (t nil))))
            (xa-vlu-or-vec-info (cdr ms) subst fam e1)))))))
 
 ;; Classifies a dereferenced operand for the six vector builtins into `(list fam elem len empty-p)`,
@@ -946,7 +955,7 @@
        (list "vec" (car (nth 2 t0)) ll (eq (xa-nth-safe 3 t0) 'empty))))
     ((and (pairp t0) (equal (car t0) "h") (equal (nth 1 t0) "vec"))
      (let ((ls (xa-nth-safe 2 t0)))
-       (list "vec" nil (if (pairp ls) (xa-list-len ls) nil) nil)))
+       (list "vec" (if (pairp ls) (xa-vlu-tuple-elem ls subst) nil) (if (pairp ls) (xa-list-len ls) nil) nil)))
     ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "tuple"))
      (let ((es (nth 2 t0)))
        (list "vec" (xa-vlu-tuple-elem es subst) (xa-list-len es) (null es))))
@@ -955,9 +964,20 @@
     ((xa-gtyp-or-p t0) (xa-vlu-or-vec-info (nth 1 t0) subst nil nil))
     (t 'bad)))
 
-;; Common element type of a tuple when all slots agree nominally, else `nil`.
+;; Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+;; under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 (def xa-vlu-tuple-elem (es subst)
-  (if (null es) nil (xa-vlu-tuple-elem-loop (cdr es) (xa-gtyp-deref (car es) subst) subst)))
+  (if (null es)
+    nil
+    (let ((same (xa-vlu-tuple-elem-loop (cdr es) (xa-gtyp-deref (car es) subst) subst)))
+      (cond
+        ((not (null same)) same)
+        ((or (xa-gtyp-subst-strict-p subst)
+             (xa-gtyp-any-typed-pid-p es subst)
+             (xa-gtyp-type-has-eff-p es)
+             (xa-gtyp-any-neg-p es subst))
+         (xa-gtyp-mk-or (xa-gtyp-resolve-list es subst nil)))
+        (t nil)))))
 
 ;; Worker of `xa-vlu-tuple-elem`.
 (def xa-vlu-tuple-elem-loop (es e0 subst)
