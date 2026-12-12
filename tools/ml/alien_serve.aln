@@ -27,7 +27,8 @@
 
 ;; Parses integer CLI flag with fallback default fb.
 (def- int-arg ((args (list str)) (flag str) (fb i64)) -> i64
-  (s/parse-int-strict (arg-or args flag (str fb))))
+  (let ((v (s/parse-int-strict (arg-or args flag (str fb)))))
+    (if (and (not (null v)) (fixnump v)) v fb)))
 
 ;; Parses KV cache dtype flag ('bf16, 'int8, or 'fp8).
 (def- parse-kv-dtype ((raw str)) -> sym

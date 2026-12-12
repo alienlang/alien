@@ -108,7 +108,7 @@
                (b2g (if b2f (build-wasm alien-bin "examples/games/aether_drift_3d/aether_drift_3d_wasm.aln" ad-wasm) nil))
                (b2h (if b2g (build-wasm alien-bin "examples/games/void_sentinel_3d/void_sentinel_3d_wasm.aln" vs-wasm) nil))
                (b3 (if b2h (build-wasm alien-bin "examples/games/livec/agmp_livec_wasm.aln" livec-wasm) nil))
-               (rsfx (if b3 (sh/exec-cmd (list alien-run "tools/scripts/emit-game-sfx.aln" sfx-wasm) "") (list 1 "" "skipped")))
+               (rsfx (if b3 (sh/exec-cmd (list alien-run "tools/scripts/emit-game-sfx.aln" sfx-wasm) "") (vec 1 "" "skipped")))
                (b4 (and b3 (fx= (at rsfx 0) 0))))
           (if (not b4)
             (progn (print (cat "[FAIL] build-games-site: build/sfx step failed:\n" (at rsfx 2))) 1)
