@@ -1936,6 +1936,9 @@ function xaBeX64GuardSelftest(cmod0) {
     null,
     8208n
   );
+  const okAl16 = xaBeX64CheckIrFull([[51n], [0n, "rt_al16"], [21n]], null, 0n, true, 0n);
+  const okAl32 = xaBeX64CheckIrFull([[191n], [0n, "rt_al32"], [21n]], null, 0n, true, 0n);
+  const badAl = xaBeX64CheckIrFull([[51n], [21n]], null, 0n, true, 0n);
   const ok = (
     (!al_truthy(xaAirErrP(cr)))
       ? (
@@ -1956,7 +1959,23 @@ function xaBeX64GuardSelftest(cmod0) {
                                     (!(al_truthy(xaBeX64IrHasExactOpP(smlIr, [5n, "b", "rt_sb_stack_err"]))))
                                       ? (
                                         (head(badFast) === null)
-                                          ? ((head(badSmall) === null) ? ((head(badSkip) === null) ? head(okBig) : null) : null)
+                                          ? (
+                                            (head(badSmall) === null)
+                                              ? (
+                                                (head(badSkip) === null)
+                                                  ? (
+                                                    al_truthy(head(okBig))
+                                                      ? (
+                                                        al_truthy(head(okAl16))
+                                                          ? (al_truthy(head(okAl32)) ? al_bool((head(badAl) === null)) : null)
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
                                           : null
                                       )
                                       : null

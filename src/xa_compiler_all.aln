@@ -13095,12 +13095,12 @@
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
     (vec 'ok (xa-std-fix-dots items nil))))
 
-;; Wraps pending prefixes and adds a non-dot value to the current frame.
+;; Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 (def xa-std-attach (val (s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (let ((v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
     (xa-std-parse-loop s idx n (cons v items) nil kind parents)))
 
-;; Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+;; Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-rparen ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (cond
     ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
@@ -13113,7 +13113,7 @@
             (head (car parent)))
        (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
 
-;; Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+;; Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-delimited ((s str) (idx i64) (n i64) items pfx (kind i64) parents (cc i64)) -> (tuple sym any)
   (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s idx n cc)
     (if (null nidx)
@@ -13121,6 +13121,7 @@
       (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
 
 ;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+;; Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 (def xa-std-parse-loop ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (let ((idx (xa-std-skip-ws s idx n)))
     (if (fx>= idx n)
@@ -13132,7 +13133,19 @@
         (cond
           ((fx= cc 40)
            (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
-          ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
+          ((fx= cc 41)
+           (cond
+             ((null parents) (xa-std-tok-loop s next n "Unexpected ')'"))
+             ((not (null pfx)) (xa-std-tok-loop s next n "Dangling quote before ')'"))
+             ((and (fx= kind 6) (xa-std-dot-penult-p items))
+              (xa-std-tok-loop s next n "Dotted pair syntax not allowed inside vector literal"))
+             (t
+              (let* ((val (xa-std-close-frame kind items))
+                     (parent (car parents))
+                     (head (car parent))
+                     (ppfx (cdr parent))
+                     (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+                (xa-std-parse-loop s next n (cons v (cdr head)) nil (car head) (cdr parents))))))
           ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
           ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
            (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
@@ -13142,7 +13155,13 @@
            (if (and (fx< next n) (fx= (char-code-at s next) 64))
              (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
              (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
-          ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
+          ((or (fx= cc 34) (fx= cc 124))
+           (bind ((nidx (? i64)) (sv str)) (xa-std-read-delimited s next n cc)
+             (if (null nidx)
+               (vec 'err sv)
+               (let* ((val (if (fx= cc 124) (sym sv) sv))
+                      (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+                 (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
           (t
            (let ((end (xa-std-scan-atom s next n)))
              (if (and (fx= end next) (fx= cc 46))
@@ -14505,38 +14524,6 @@
       (vec 'err sv)
       (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
 
-(defun xa-std-parse-loop (s idx n items pfx kind parents)
-  (let ((idx (bytes-skip-ws s idx)))
-  (if (fx>= idx n)
-    (if (and (null parents) (null pfx) (fx= kind 0))
-      (vec 'ok (reverse items))
-      (xa-std-parse-end items pfx parents))
-    (let ((cc (char-code-at s idx))
-          (next (fx+ idx 1)))
-      (cond
-        ((fx= cc 40)
-         (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
-        ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
-        ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
-        ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
-         (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
-        ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
-        ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
-        ((fx= cc 44)
-         (if (and (fx< next n) (fx= (char-code-at s next) 64))
-           (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
-           (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
-        ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
-        (t
-         (let ((end (xa-std-scan-atom s next n)))
-           (if (and (fx= end next) (fx= cc 46))
-             (if (null pfx)
-               (xa-std-parse-loop s end n (cons (xa-std-dot-marker) items) nil (fxor kind 4) parents)
-               (xa-std-parse-loop s end n (cons (xa-std-wrap-quotes '. pfx) items) nil kind parents))
-             (let* ((val (xa-std-parse-atom s idx end cc))
-                    (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
-               (xa-std-parse-loop s end n (cons v items) nil kind parents))))))))))
-
 (defun xa-std-parse-rparen (s idx n items pfx kind parents)
   (cond
     ((null parents) (xa-std-tok-loop s idx n \"Unexpected ')'\"))
@@ -14548,6 +14535,56 @@
             (parent (car parents))
             (head (car parent)))
        (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
+
+(defun xa-std-parse-loop (s idx n items pfx kind parents)
+  (let ((idx (bytes-skip-ws s idx)))
+  (if (fx>= idx n)
+    (if (and (null parents) (null pfx) (fx= kind 0))
+      (vec 'ok (reverse items))
+      (xa-std-parse-end items pfx parents))
+    (let ((cc (char-code-at s idx))
+          (next (fx+ idx 1)))
+      (cond
+        ((fx= cc 40)
+         (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 41)
+         (cond
+           ((null parents) (xa-std-tok-loop s next n \"Unexpected ')'\"))
+           ((not (null pfx)) (xa-std-tok-loop s next n \"Dangling quote before ')'\"))
+           ((and (fx= kind 6) (xa-std-dot-penult-p items))
+            (xa-std-tok-loop s next n \"Dotted pair syntax not allowed inside vector literal\"))
+           (t
+            (let* ((val (xa-std-close-frame kind items))
+                   (parent (car parents))
+                   (head (car parent))
+                   (ppfx (cdr parent))
+                   (v (if (null ppfx) val (xa-std-wrap-quotes val ppfx))))
+              (xa-std-parse-loop s next n (cons v (cdr head)) nil (car head) (cdr parents))))))
+        ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
+        ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+         (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
+        ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+        ((fx= cc 44)
+         (if (and (fx< next n) (fx= (char-code-at s next) 64))
+           (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
+           (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
+        ((or (fx= cc 34) (fx= cc 124))
+         (mv-let (nidx sv) (xa-std-read-delimited s next n cc)
+           (if (null nidx)
+             (vec 'err sv)
+             (let* ((val (if (fx= cc 124) (sym sv) sv))
+                    (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+               (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
+        (t
+         (let ((end (xa-std-scan-atom s next n)))
+           (if (and (fx= end next) (fx= cc 46))
+             (if (null pfx)
+               (xa-std-parse-loop s end n (cons (xa-std-dot-marker) items) nil (fxor kind 4) parents)
+               (xa-std-parse-loop s end n (cons (xa-std-wrap-quotes '. pfx) items) nil kind parents))
+             (let* ((val (xa-std-parse-atom s idx end cc))
+                    (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+               (xa-std-parse-loop s end n (cons v items) nil kind parents))))))))))
 
 (defun xa-std-parse-lisp-try (src)
   (let* ((n (string-length src))
@@ -218296,9 +218333,12 @@ RH U2 ^ !RH0 xA8w
 
 ;; Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 (def xa-be-x64-check-ir-full (x86-ir-list counted-p n-gc-slots noguard-p min-frame)
-  (if (or (null x86-ir-list) (not (pairp (car x86-ir-list))) (not (equal (car (car x86-ir-list)) 0)))
-    (cons nil (list "x86-ir-list must start with (0 fn-lbl)"))
-    (let* ((sr (xa-be-x64-chk-scan-loop x86-ir-list 0 nil nil nil nil nil (map) nil nil min-frame))
+  (let ((body (if (and (pairp x86-ir-list) (pairp (car x86-ir-list))
+                       (or (equal (car (car x86-ir-list)) 51) (equal (car (car x86-ir-list)) 191)))
+                (cdr x86-ir-list) x86-ir-list)))
+    (if (or (null body) (not (pairp (car body))) (not (equal (car (car body)) 0)))
+      (cons nil (list "x86-ir-list must start with (0 fn-lbl)"))
+      (let* ((sr (xa-be-x64-chk-scan-loop body 0 nil nil nil nil nil (map) nil nil min-frame))
            (has-guard (nth 0 sr))
            (has-push (nth 1 sr))
            (has-mov (nth 2 sr))
@@ -218321,7 +218361,7 @@ RH U2 ^ !RH0 xA8w
                  e1b))
            (e3 (xa-be-x64-chk-local-refs ref-lbls def-lbls e2))
            (final-errs (reverse e3)))
-      (cons (null final-errs) final-errs))))
+      (cons (null final-errs) final-errs)))))
 
 ;; Run post-emission structural verification on a compiled x86-64 IR function (entry label,
 ;; stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
@@ -234739,6 +234779,9 @@ RH U2 ^ !RH0 xA8w
                          (list 11 11 8208) (list 5 "b" "rt_sb_stack_err")
                          (list 22 4 11) (list 5 "be" "rt_sb_stack_err") (list 0 ".Lsg_0") (list 21))
                    nil 0 nil 8208))
+         (ok-al16 (xa-be-x64-check-ir-full (list (list 51) (list 0 "rt_al16") (list 21)) nil 0 t 0))
+         (ok-al32 (xa-be-x64-check-ir-full (list (list 191) (list 0 "rt_al32") (list 21)) nil 0 t 0))
+         (bad-al (xa-be-x64-check-ir-full (list (list 51) (list 21)) nil 0 t 0))
          (ok (and (not (xa-air-err-p cr))
                   (pairp big-ir)
                   (xa-be-x64-chk-guard-at-p (cdr big-ir) 8208)
@@ -234751,7 +234794,10 @@ RH U2 ^ !RH0 xA8w
                   (null (car bad-fast))
                   (null (car bad-small))
                   (null (car bad-skip))
-                  (car ok-big))))
+                  (car ok-big)
+                  (car ok-al16)
+                  (car ok-al32)
+                  (null (car bad-al)))))
     (if ok
       t
       (list 'cr (not (xa-air-err-p cr))

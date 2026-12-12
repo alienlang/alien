@@ -1882,6 +1882,9 @@ xa_be_x64_guard_selftest(Cmod0) ->
         nil,
         8208
     ),
+    OkAl16 = xa_be_x64_check_ir_full([[51], [0, "rt_al16"], [21]], nil, 0, true, 0),
+    OkAl32 = xa_be_x64_check_ir_full([[191], [0, "rt_al32"], [21]], nil, 0, true, 0),
+    BadAl = xa_be_x64_check_ir_full([[51], [21]], nil, 0, true, 0),
     Ok = case (not al_truthy(xa_air_err_p(Cr))) of
         true ->
             case (is_list(BigIr) andalso BigIr =/= []) of
@@ -1904,7 +1907,19 @@ xa_be_x64_guard_selftest(Cmod0) ->
                                                                                 true ->
                                                                                     case al_null(al_car(BadSmall)) of
                                                                                         true ->
-                                                                                            case al_null(al_car(BadSkip)) of true -> al_car(OkBig); false -> nil end;
+                                                                                            case al_null(al_car(BadSkip)) of
+                                                                                                true ->
+                                                                                                    case al_truthy(al_car(OkBig)) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(al_car(OkAl16)) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(al_car(OkAl32)) of true -> al_null(al_car(BadAl)); false -> nil end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil

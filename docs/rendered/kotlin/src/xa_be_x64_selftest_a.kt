@@ -1751,6 +1751,9 @@ fun xaBeX64GuardSelftest(cmod0: Any?): Any? {
         null,
         8208L
     )
+    val okAl16 = xaBeX64CheckIrFull(listOf(listOf(51L), listOf(0L, "rt_al16"), listOf(21L)), null, 0L, true, 0L)
+    val okAl32 = xaBeX64CheckIrFull(listOf(listOf(191L), listOf(0L, "rt_al32"), listOf(21L)), null, 0L, true, 0L)
+    val badAl = xaBeX64CheckIrFull(listOf(listOf(51L), listOf(21L)), null, 0L, true, 0L)
     val ok = (!(xaAirErrP(cr) != null) &&
         pairp(bigIr) &&
         xaBeX64ChkGuardAtP(bigIr.second, 8208L) != null &&
@@ -1763,7 +1766,10 @@ fun xaBeX64GuardSelftest(cmod0: Any?): Any? {
         badFast.first == null &&
         badSmall.first == null &&
         badSkip.first == null &&
-        okBig.first != null)
+        okBig.first != null &&
+        okAl16.first != null &&
+        okAl32.first != null &&
+        badAl.first == null)
     if (ok != null) {
         return true
     } else {
