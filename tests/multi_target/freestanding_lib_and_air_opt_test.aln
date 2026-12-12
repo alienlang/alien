@@ -615,6 +615,54 @@
       (progn (print "[PASS] R2 adversarial edges: -0.0/NaN SLP, rec-tc entry-temp, >1e15 half-open, >10-op sink DAG, 2-site inline") 0)
       (progn (print-err (cat "[FAIL] R2 adversarial edges: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " o1=" (at x1 1) " o2=" (at x2 1) " err2=" (at x2 2))) 1))))
 
+;; Adversarial soundness regressions for R2 passes & RA spill copy-coalescing:
+;; (1) r2u large h.const (5e17) pure leaf-loop compile + -O1 == -O2 --verify-ir == GC64K,
+;; (2) rec-tc-peel with with-arena at -O1 == -O2 --verify-ir == GC64K,
+;; (3) xa-be-x64-pp-r2-pass unit checks: Rule 13 non-invertible "p", Rule 17 live-SF vs dead-flags, Rule 18 setcc+cmov,
+;; (4) tests/physics2d_test.aln -O2 --verify-ir (RA spill-cc-key csp co-location invariant on __ipa_ret_*__pwf).
+(def- run-awfy-r2-r600-tests ((work string)) -> i64 (!io !fs !exec)
+  (let* ((f-aln (cat work "/r2_r600.aln"))
+         (f-o1 (cat work "/r2_r600_o1"))
+         (f-o2 (cat work "/r2_r600_o2"))
+         (f-p2d (cat work "/r2_r600_p2d"))
+         (src (cat
+                "(def- loop-big ((i i64) (acc i64)) -> i64\n"
+                "  (if (fx<= i 100) acc (loop-big (fx- i 1) (fx+ acc i))))\n"
+                "(def- run-big ((c i64)) -> i64\n"
+                "  (if (fx= c 0) (fx+ 1 (loop-big 500000000000000000 0)) 42))\n"
+                "(def- leaf-end ((a i64) (b i64)) -> i64 (fx+ a (fx* b 3)))\n"
+                "(def- rec-tc-ar ((n i64) (a i64) (b i64)) -> i64\n"
+                "  (if (fx= n 0) (leaf-end a b)\n"
+                "    (with-arena\n"
+                "      (let ((xs (cons a (cons b nil))))\n"
+                "        (fx+ (length xs) (rec-tc-ar (fx- n 1) (fx+ a 1) (fx+ b 2)))))))\n"
+                "(print (cat (str (run-big 1)) \",\" (str (rec-tc-ar 5 1 2))))\n"))
+         (_ (write-file f-aln src))
+         (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-aln "--out-elf" f-o2) ""))
+         (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
+         (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
+         (xg (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2 "--gc-size" "65536") "") r2))
+         (u13 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                 "(((5 \"p\" \".L1\") (7 \".L2\") (0 \".L1\") (21)))") ""))
+         (u17a (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                  "(((135 8 7 0) (145 32 8 8) (28 8 8) (5 \"e\" \".Lz\") (5 \"s\" \".Lneg\") (4 8 0) (4 0 1) (21) (0 \".Lneg\") (4 8 0) (4 0 2) (21) (0 \".Lz\") (4 0 0) (21)))") ""))
+         (u17b (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                  "(((135 8 7 0) (145 32 8 8) (28 8 8) (5 \"e\" \".Lz\") (4 8 0) (10 0 1) (21) (0 \".Lz\") (4 0 0) (21)))") ""))
+         (u18 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-pp-r2-pass" "--args"
+                                 "(((140 \"l\" 8) (141 8) (28 8 8) (76 \"ne\" 0 2) (10 0 0) (4 8 0) (21)))") ""))
+         (rp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--verify-ir" "--file" "tests/physics2d_test.aln" "--out-elf" f-p2d) ""))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at x1 0) 0) (fx= (at x2 0) 0) (fx= (at xg 0) 0)
+                  (equal (s/trim (at x1 1)) "42,52") (equal (at x1 1) (at x2 1)) (equal (at x2 1) (at xg 1))
+                  (fx= (at u13 0) 0) (equal (s/trim (at u13 1)) "((5 \"p\" \".L1\") (7 \".L2\") (0 \".L1\") (21))")
+                  (fx= (at u17a 0) 0) (fx>= (string-find (at u17a 1) "(145 32 8 8)" 0) 0)
+                  (fx= (at u17b 0) 0) (fx< (string-find (at u17b 1) "(145 32 8 8)" 0) 0)
+                  (fx= (at u18 0) 0) (equal (s/trim (at u18 1)) "((76 \"l\" 0 2) (10 0 0) (4 8 0) (21))")
+                  (fx= (at rp 0) 0))))
+    (if ok
+      (progn (print "[PASS] R2 hardening: r2u big-const, rec-tc arena, pp-r2 Rules 13/17/18, physics2d -O2 --verify-ir") 0)
+      (progn (print-err (cat "[FAIL] R2 hardening: r2=" (str (at r2 0)) " rp=" (str (at rp 0)) " u13=" (at u13 1) " u17a=" (at u17a 1) " u18=" (at u18 1))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -633,7 +681,8 @@
          (rru (run-r1-uiv-refine-tests work))
          (raw2 (run-awfy-r2-soundness-tests work))
          (raw3 (run-awfy-r2-edge-tests work))
+         (raw4 (run-awfy-r2-r600-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ raw2 raw3)))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) raw4)))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
