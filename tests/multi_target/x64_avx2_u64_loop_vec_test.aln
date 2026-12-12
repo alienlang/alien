@@ -110,6 +110,12 @@
     "    (list acc (f64+ f 1.5))\n"
     "    (let ((ns (u64+ s 11400714819323198485)))\n"
     "      (live-f64-same-fn (fx+ i 1) n ns (u64-xor acc (u64-rotl ns 31)) f))))\n"
+    "(def- untouched-f64-loop ((i i64) (n i64) (s i64) (acc i64) (f f64)) -> f64\n"
+    "  (if (fx>= i n)\n"
+    "    (if (fx= acc 9999999) (error \"unreachable\") f)\n"
+    "    (let* ((ns (fx+ s 1234567))\n"
+    "           (r (fxxor ns (fxshl ns 7))))\n"
+    "      (untouched-f64-loop (fx+ i 1) n ns (fxxor acc r) f))))\n"
     "(def- with-live-f64 ((n i64) (f f64)) -> (list any)\n"
     "  (let* ((a (f64+ f 1.25))\n"
     "         (b (f64* f 3.5))\n"
@@ -152,6 +158,7 @@
     "      (pair-rot-const 0 1000 (u64 1) (u64 0))\n"
     "      (q66-sweep 0 nil)\n"
     "      (live-f64-same-fn 0 100 (u64 1) (u64 0) 2.25)\n"
+    "      (untouched-f64-loop 0 (i64-vec-ref ns 21) 1 0 3.141592653589793)\n"
     "      (nonlin-rec 0 65 (u64 123456789))\n"
     "      (dep-acc 0 65 (u64 3) (u64 17))\n"
     "      (run-murmur-cases)\n"
@@ -294,7 +301,8 @@
          (u-rt (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-call-use-mask" "--args" "(\"rt_w1d_u64_to_val\" nil)") ""))
          (u-r10 (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-call-use-mask" "--args" "(\"rt_err_i64_r10\" nil)") ""))
          (u-lam (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-call-use-mask" "--args" "(\"xfn_lam_0\" nil)") ""))
-         (u-tg (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-call-use-mask" "--args" "(\"rt_tail_guard\" nil)") "")))
+         (u-tg (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-call-use-mask" "--args" "(\"rt_tail_guard\" nil)") ""))
+         (el-st (sh/exec-cmd (list comp "--call" "xa-be-x64-avx-exit-live-selftest" "--args" "()") "")))
     (fx+ (ck (and (fx= (at m-js 0) 0) (s/starts-with (s/trim (at m-js 1)) "(js 3 8 nil "))
              "IR-unit: match-latch accepts js (add+js)" (at m-js 1))
          (fx+ (ck (and (fx= (at m-jlt 0) 0) (s/starts-with (s/trim (at m-jlt 1)) "(js 3 32 nil ")
@@ -317,12 +325,15 @@
                                                 "IR-unit: analyze rejects non-commutative sub reduction" (at a-sub-neg 1))
                                             (fx+ (ck (and (fx= (at a-ror-neg 0) 0) (equal (s/trim (at a-ror-neg 1)) "nil"))
                                                      "IR-unit: analyze rejects out-of-range ror shift 64" (at a-ror-neg 1))
-                                                 (ck (and (fx= (at u-rt 0) 0) (equal (s/trim (at u-rt 1)) "12464")
-                                                          (fx= (at u-r10 0) 0) (equal (s/trim (at u-r10 1)) "14326")
-                                                          (fx= (at u-lam 0) 0) (equal (s/trim (at u-lam 1)) "14326")
-                                                          (fx= (at u-tg 0) 0) (equal (s/trim (at u-tg 1)) "65535"))
-                                                     "IR-unit: lv-call-use-mask drops r10 on fixed-arity rt_* only"
-                                                     (cat (s/trim (at u-rt 1)) (cat "/" (s/trim (at u-r10 1))))))))))))))))
+                                                 (fx+ (ck (and (fx= (at u-rt 0) 0) (equal (s/trim (at u-rt 1)) "12464")
+                                                               (fx= (at u-r10 0) 0) (equal (s/trim (at u-r10 1)) "14326")
+                                                               (fx= (at u-lam 0) 0) (equal (s/trim (at u-lam 1)) "14326")
+                                                               (fx= (at u-tg 0) 0) (equal (s/trim (at u-tg 1)) "65535"))
+                                                          "IR-unit: lv-call-use-mask drops r10 on fixed-arity rt_* only"
+                                                          (cat (s/trim (at u-rt 1)) (cat "/" (s/trim (at u-r10 1)))))
+                                                      (ck (and (fx= (at el-st 0) 0) (equal (s/trim (at el-st 1)) "t"))
+                                                          "IR-unit: exit-live tracks exact 1st backedge in 2-backedge block & fails closed on mismatch"
+                                                          (cat (at el-st 1) (at el-st 2)))))))))))))))
 
 ;; Checks AArch64 -O2 build, optional qemu-aarch64 parity, Win64 safety, and standalone alien-ir-verify on both targets.
 (def- check-multi-target ((alien str) (comp str) (irv str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
@@ -449,6 +460,7 @@
                         (s/contains out1 "10451216379200822465 12815007483875560726")
                         (s/contains out1 "11984163081493062822")
                         (s/contains out1 "3.75)")
+                        (s/contains out1 "3.141592653589793")
                         (s/ends-with out1
                           "13542197501288032738 38329 (16909060 12681433733742843099 2510248462079052767 10109938315086394055 5610654152965702916) (12080128715541935709 12.5))")))
            (f0 (fx+ (ck (and (fx= (at c1 0) 0) pinned)
