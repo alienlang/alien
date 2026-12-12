@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 29 effectful]
 // effects: sys-exec=2
 package alien
 
@@ -505,38 +505,235 @@ func xacMcArtWrite(dir string, path string, key string, payload string) any {
 	}
 }
 
-// Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
+// Atomically publish a Layer-3 cache hit via zero-fork CSPRNG sibling staging + `sys-rename` when the parent directory
+// is safe (falling back to a private staging dir), never following output symlinks.
 // local
 // !caps: (!io !fs !exec !try)
 func xacMcPublishHit(opts XacOpts, artHit string, bpair any, t0 int64) int64 {
 	isObj := (!(alGet(opts, "out-obj") == nil))
 	outP := func() any { if alTruthy(isObj) { return alGet(opts, "out-obj") }; return alGet(opts, "bin") }()
 	mode := func() any { if alTruthy(isObj) { return 420 }; return 493 }()
-	return xacLetOkWith(
-		e(
+	pdir := xacDirname(outP)
+	uuid := func() any { if alTruthy(xacStagingDirSafeForFileP(pdir)) { return xacReadProcUuid() }; return nil }()
+	fastTmp := func() any { if alTruthy(uuid) { return xacPathJoin(pdir, alCat(".alien-out.", uuid)) }; return nil }()
+	if (stringp(fastTmp) && (xacTryLstat(fastTmp) == nil)) {
+		wr := xaTry(
 			func() any {
-				xacCleanupBundle(bpair)
-				return xacErrOpts(opts, "compile", e, 1, t0)
-			}(),
-		),
-		tmpDir(xacBuildStagingDir(outP))(),
-		func() any {
-			staged := xacPathJoin(tmpDir, "out.bin")
-			wr := xaTry(
-				func() any {
-					return alAnd(bytesWriteFile(artHit, staged, mode), func() any { return sysRename(staged, outP) })
-				},
-			)
-			_rm := xacRmTempDir(tmpDir)
-			_cb := xacCleanupBundle(bpair)
-			if (alEq(alAt(wr, 0), alSym("ok")) && alTruthy(alAt(wr, 1))) {
-				xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, alLen(artHit))
-				return 0
+				return alAnd(bytesWriteFile(artHit, fastTmp, mode), func() any { return sysRename(fastTmp, outP) })
+			},
+		)
+		ok := alAnd(alEq(alAt(wr, 0), alSym("ok")), func() any { return alAt(wr, 1) })
+		_ul := func() any {
+			if alTruthy(ok) {
+				return nil
 			} else {
-				return xacErrOpts(opts, "compile", alCat("could not publish output: ", outP), 1, t0)
+				return xaTry(
+					func() any {
+						return sysUnlink(fastTmp)
+					},
+				)
 			}
-		}(),
-	)
+		}()
+		_cb := xacCleanupBundle(bpair)
+		if alTruthy(ok) {
+			xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, alLen(artHit))
+			return 0
+		} else {
+			return xacErrOpts(opts, "compile", alCat("could not publish output: ", outP), 1, t0)
+		}
+	} else {
+		return xacLetOkWith(
+			e(
+				func() any {
+					xacCleanupBundle(bpair)
+					return xacErrOpts(opts, "compile", e, 1, t0)
+				}(),
+			),
+			tmpDir(xacBuildStagingDir(outP))(),
+			func() any {
+				staged := xacPathJoin(tmpDir, "out.bin")
+				wr := xaTry(
+					func() any {
+						return alAnd(bytesWriteFile(artHit, staged, mode), func() any { return sysRename(staged, outP) })
+					},
+				)
+				_rm := xacRmTempDir(tmpDir)
+				_cb := xacCleanupBundle(bpair)
+				if (alEq(alAt(wr, 0), alSym("ok")) && alTruthy(alAt(wr, 1))) {
+					xacEmitBuildOkSized(opts, outP, "mod-cache", "", t0, alLen(artHit))
+					return 0
+				} else {
+					return xacErrOpts(opts, "compile", alCat("could not publish output: ", outP), 1, t0)
+				}
+			}(),
+		)
+	}
+}
+
+// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+// local
+// !caps: (!io !fs !net !exec !try)
+func xacCompileStagedMiss(effOpts XacOpts, compiler string, selfDir string, t0 int64, mcDir any, compFp any, artKey any, artPath any, effWorkPath string, bpair any, directStage any) int64 {
+	optsMc := func() any { if (stringp(mcDir) && stringp(compFp)) { return alPut(alPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp) }; return effOpts }()
+	optsW := alPut(alPut(optsMc, "orig-file", xacOrigLabel(effOpts, "file")), "file", effWorkPath)
+	rc := func() any {
+		if alTruthy(alGet(optsW, "opt")) {
+			return xacLetTagged(
+				e(
+					func() any {
+						xacCleanupSourceStage(directStage)
+						xacCleanupBundle(bpair)
+						return xacErrOpts(optsW, "opt", e, 1, t0)
+					}(),
+				),
+				alSym("expanded"),
+				macPath,
+				mpair,
+				xacMacroSourceInput(optsW, alCons(nil, compiler), effWorkPath, bpair, true),
+				xacLetOkWith(
+					e(
+						func() any {
+							xacCleanupMac(mpair)
+							xacCleanupSourceStage(directStage)
+							xacCleanupBundle(bpair)
+							return xacErrOpts(optsW, "opt", e, 1, t0)
+						}(),
+					),
+					(optPair(xacRunEgraphOpt(optsW, selfDir, macPath)))(),
+					func() any {
+						r2 := xacDoCompileWith(alPut(optsW, "file", alTail(optPair)), compiler, selfDir, t0)
+						xacCleanupOptPair(optPair)
+						xacCleanupMac(mpair)
+						xacCleanupSourceStage(directStage)
+						xacCleanupBundle(bpair)
+						return r2
+					}(),
+				),
+			)
+		} else {
+			mac := xacMacroCompileInput(optsW, alCons(nil, compiler), effWorkPath, bpair)
+			mpair := func() any { if alEq(alHead(mac), alSym("expanded")) { return alTail(mac) }; return nil }()
+			runOpts := func() any { if alTruthy(mpair) { return alPut(optsW, "file", alTail(mpair)) }; return optsW }()
+			r2 := xacDoCompileWith(runOpts, compiler, selfDir, t0)
+			xacCleanupMac(mpair)
+			xacCleanupSourceStage(directStage)
+			xacCleanupBundle(bpair)
+			return r2
+		}
+	}()
+	if ((rc == 0) && stringp(artPath) && stringp(artKey) && stringp(mcDir)) {
+		outP := alOr(alGet(effOpts, "out-obj"), func() any { return alGet(effOpts, "bin") })
+		rd := xaTry(
+			func() any {
+				return readFile(outP)
+			},
+		)
+		if (alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) {
+			xacMcArtWrite(mcDir, artPath, artKey, alAt(rd, 1))
+		}
+	}
+	return rc
+}
+
+// Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
+// local
+// !caps: (!io !fs !net !exec !try)
+func xacDoCompileBundled(effOpts XacOpts, fileP string, compiler string, selfDir string, t0 int64, libOk bool) int64 {
+	mcRes := xacMcResolveDirChecked(effOpts)
+	if alEq(alHead(mcRes), alSym("err")) {
+		return xacErrOpts(effOpts, "compile", alTail(mcRes), 1, t0)
+	} else {
+		mcDir := func() any { if alEq(alHead(mcRes), alSym("ok")) { return alTail(mcRes) }; return nil }()
+		fps := func() any { if stringp(mcDir) { return xacMcDualFps(mcDir, compiler) }; return nil }()
+		compRec := func() any { if alTruthy(fps) { return alAt(fps, 0) }; return nil }()
+		compFp := func() any { if alTruthy(compRec) { return alAt(compRec, 2) }; return nil }()
+		selfFp := func() any { if alTruthy(fps) { return alAt(fps, 1) }; return nil }()
+		preMc := func() any { if (stringp(mcDir) && stringp(selfFp)) { return alCons(alSym("ok"), alCons(mcDir, selfFp)) }; return alCons(alSym("off"), nil) }()
+		artElig := alAnd(
+			stringp(selfFp),
+			func() any {
+				return alAnd(stringp(compFp), func() any { return xacMcArtEligibleP(effOpts) })
+			},
+		)
+		bres := xacPrepareBundleSrcEx(
+			effOpts,
+			fileP,
+			libOk,
+			selfDir,
+			alCons(nil, compiler),
+			preMc,
+			compRec,
+			(!alTruthy(artElig)),
+		)
+		if alEq(alHead(bres), alSym("err")) {
+			return xacErrOpts(effOpts, "compile", alTail(bres), 1, t0)
+		} else if (alEq(alHead(bres), alSym("raw")) || alEq(alHead(bres), alSym("direct-src"))) {
+			isDir := alEq(alHead(bres), alSym("direct-src"))
+			rawSrc := func() any { if alTruthy(isDir) { return alTail(alTail(bres)) }; return alAt(alTail(bres), 2) }()
+			artKey := xacMcArtKey(effOpts, mcDir, selfFp, compFp, selfDir, rawSrc)
+			artPath := func() any { if stringp(artKey) { return xacPathJoin(mcDir, alCat("art_", artKey, ".mc3")) }; return nil }()
+			artHit := func() any { if stringp(artPath) { return xacMcArtRead(artPath, artKey) }; return nil }()
+			if stringp(artHit) {
+				return xacMcPublishHit(effOpts, artHit, nil, t0)
+			} else {
+				mv := func() any {
+					if alTruthy(isDir) {
+						return nil
+					} else {
+						rv := alTail(bres)
+						return xacFinishBundleMacros(
+							effOpts,
+							selfDir,
+							alCons(nil, compiler),
+							compRec,
+							alAt(rv, 0),
+							alAt(rv, 1),
+						)
+					}
+				}()
+				workSrc := func() any { if alTruthy(isDir) { return rawSrc }; return alAt(mv, 3) }()
+				stRes := func() any { if ((!alTruthy(isDir)) || stringp(artKey)) { return xacStageSource(workSrc) }; return alCons(true, nil) }()
+				if (!alTruthy(alHead(stRes))) {
+					return xacErrOpts(effOpts, "compile", alTail(stRes), 1, t0)
+				} else {
+					stPair := alTail(stRes)
+					bpair := func() any { if alTruthy(isDir) { return nil }; return alCons([]any{stPair, alAt(mv, 0), alAt(mv, 1), alAt(mv, 2)}, alTail(stPair)) }()
+					directStage := func() any { if alTruthy(isDir) { return stPair }; return nil }()
+					effWorkPath := func() any { if alTruthy(stPair) { return alTail(stPair) }; return alHead(alTail(bres)) }()
+					return xacCompileStagedMiss(
+						effOpts,
+						compiler,
+						selfDir,
+						t0,
+						mcDir,
+						compFp,
+						artKey,
+						artPath,
+						effWorkPath,
+						bpair,
+						directStage,
+					)
+				}
+			}
+		} else {
+			isB := alEq(alHead(bres), alSym("bundled"))
+			bpair := func() any { if alTruthy(isB) { return alTail(bres) }; return nil }()
+			workPath := func() any { if alTruthy(isB) { return alTail(bpair) }; return alTail(bres) }()
+			return xacCompileStagedMiss(
+				effOpts,
+				compiler,
+				selfDir,
+				t0,
+				mcDir,
+				compFp,
+				nil,
+				nil,
+				workPath,
+				bpair,
+				nil,
+			)
+		}
+	}
 }
 
 // Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
@@ -628,97 +825,7 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 			}
 		}
 	} else {
-		mcRes := xacMcResolveDirChecked(effOpts)
-		if alEq(alHead(mcRes), alSym("err")) {
-			return xacErrOpts(effOpts, "compile", alTail(mcRes), 1, t0)
-		} else {
-			return xacLetTagged(
-				e(xacErrOpts(effOpts, "compile", e, 1, t0)),
-				alSym("bundled"),
-				workPath,
-				bpair,
-				xacPrepareBundledFileEx(effOpts, fileP, libOk, selfDir, alCons(nil, compiler)),
-				func() any {
-					mcDir := func() any { if alEq(alHead(mcRes), alSym("ok")) { return alTail(mcRes) }; return nil }()
-					compFp := func() any { if stringp(mcDir) { return xacMcCompFp(mcDir, compiler) }; return nil }()
-					selfFp := func() any { if stringp(compFp) { return xacMcSelfFp(mcDir) }; return nil }()
-					workSrc := func() any { if (stringp(selfFp) && alTruthy(xacMcArtEligibleP(effOpts))) { return readFile(workPath) }; return nil }()
-					artKey := func() any { if stringp(workSrc) { return xacMcArtKey(effOpts, mcDir, selfFp, compFp, selfDir, workSrc) }; return nil }()
-					artPath := func() any { if stringp(artKey) { return xacPathJoin(mcDir, alCat("art_", artKey, ".mc3")) }; return nil }()
-					artHit := func() any { if stringp(artPath) { return xacMcArtRead(artPath, artKey) }; return nil }()
-					if stringp(artHit) {
-						return xacMcPublishHit(effOpts, artHit, bpair, t0)
-					} else {
-						stRes := func() any { if ((bpair == nil) && stringp(artKey)) { return xacStageSource(workSrc) }; return alCons(true, nil) }()
-						if (!alTruthy(alHead(stRes))) {
-							return xacErrOpts(effOpts, "compile", alTail(stRes), 1, t0)
-						} else {
-							directStage := alTail(stRes)
-							effWorkPath := func() any { if alTruthy(directStage) { return alTail(directStage) }; return workPath }()
-							optsMc := func() any { if (stringp(mcDir) && stringp(compFp)) { return alPut(alPut(effOpts, "_mc-dir", mcDir), "_mc-comp-fp", compFp) }; return effOpts }()
-							optsW := alPut(alPut(optsMc, "orig-file", xacOrigLabel(effOpts, "file")), "file", effWorkPath)
-							rc := func() any {
-								if alTruthy(alGet(optsW, "opt")) {
-									return xacLetTagged(
-										e(
-											func() any {
-												xacCleanupSourceStage(directStage)
-												xacCleanupBundle(bpair)
-												return xacErrOpts(optsW, "opt", e, 1, t0)
-											}(),
-										),
-										alSym("expanded"),
-										macPath,
-										mpair,
-										xacMacroSourceInput(optsW, alCons(nil, compiler), effWorkPath, bpair, true),
-										xacLetOkWith(
-											e(
-												func() any {
-													xacCleanupMac(mpair)
-													xacCleanupSourceStage(directStage)
-													xacCleanupBundle(bpair)
-													return xacErrOpts(optsW, "opt", e, 1, t0)
-												}(),
-											),
-											(optPair(xacRunEgraphOpt(optsW, selfDir, macPath)))(),
-											func() any {
-												r2 := xacDoCompileWith(alPut(optsW, "file", alTail(optPair)), compiler, selfDir, t0)
-												xacCleanupOptPair(optPair)
-												xacCleanupMac(mpair)
-												xacCleanupSourceStage(directStage)
-												xacCleanupBundle(bpair)
-												return r2
-											}(),
-										),
-									)
-								} else {
-									mac := xacMacroCompileInput(optsW, alCons(nil, compiler), effWorkPath, bpair)
-									mpair := func() any { if alEq(alHead(mac), alSym("expanded")) { return alTail(mac) }; return nil }()
-									runOpts := func() any { if alTruthy(mpair) { return alPut(optsW, "file", alTail(mpair)) }; return optsW }()
-									r2 := xacDoCompileWith(runOpts, compiler, selfDir, t0)
-									xacCleanupMac(mpair)
-									xacCleanupSourceStage(directStage)
-									xacCleanupBundle(bpair)
-									return r2
-								}
-							}()
-							if ((rc == 0) && stringp(artPath)) {
-								outP := alOr(alGet(effOpts, "out-obj"), func() any { return alGet(effOpts, "bin") })
-								rd := xaTry(
-									func() any {
-										return readFile(outP)
-									},
-								)
-								if (alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) {
-									xacMcArtWrite(mcDir, artPath, artKey, alAt(rd, 1))
-								}
-							}
-							return rc
-						}
-					}
-				}(),
-			)
-		}
+		return xacDoCompileBundled(effOpts, fileP, compiler, selfDir, t0, libOk)
 	}
 }
 
@@ -1673,6 +1780,351 @@ func xacParseLisp(src string) XacResult[any] {
 // Check whether a byte is Alien Lisp whitespace (space, tab, LF, CR).
 func xacIsWs(cc int64) bool {
 	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
+}
+
+// Skip whitespace and `;...\n` comments in raw Alien source bytes.
+// local
+func xacFsSkipWs(s string, i int64, n int64) int64 {
+	p := bytesSkipWs(s, i)
+	if ((p < n) && (alAt(s, p) == 59)) {
+		nl := bytesFindByte(s, alWrap((p + 1)), 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return xacFsSkipWs(s, alWrap((nl + 1)), n)
+		}
+	} else {
+		return p
+	}
+}
+
+// Skip a `"..."` or `|...|` literal body starting after the opening quote `q`, returning index after closing `q` or -1.
+// local
+func xacFsSkipLit(s string, i int64, n int64, q int64) int64 {
+	if (i >= n) {
+		return -1
+	} else {
+		c := alAt(s, i)
+		if (c == 92) {
+			if (alWrap((i + 1)) < n) {
+				return xacFsSkipLit(s, alWrap((i + 2)), n, q)
+			} else {
+				return -1
+			}
+		} else if (c == q) {
+			return alWrap((i + 1))
+		} else {
+			return xacFsSkipLit(s, alWrap((i + 1)), n, q)
+		}
+	}
+}
+
+// Skip balanced `(...)` bytes starting at `i` with open `depth`, returning index after matching `)` or -1 on syntax/dot edge cases.
+// local
+func xacFsSkipBalanced(s string, i int64, n int64, depth int64) int64 {
+	if (i >= n) {
+		return -1
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 9) || (c == 10) || (c == 13)) {
+			return xacFsSkipBalanced(s, bytesSkipWs(s, i), n, depth)
+		} else if (c == 59) {
+			nl := bytesFindByte(s, alWrap((i + 1)), 10)
+			if (nl < 0) {
+				return -1
+			} else {
+				return xacFsSkipBalanced(s, alWrap((nl + 1)), n, depth)
+			}
+		} else if (c == 34) {
+			e := xacFsSkipLit(s, alWrap((i + 1)), n, 34)
+			if (e < 0) {
+				return -1
+			} else {
+				return xacFsSkipBalanced(s, e, n, depth)
+			}
+		} else if (c == 124) {
+			e := xacFsSkipLit(s, alWrap((i + 1)), n, 124)
+			if (e < 0) {
+				return -1
+			} else {
+				return xacFsSkipBalanced(s, e, n, depth)
+			}
+		} else if (c == 40) {
+			return xacFsSkipBalanced(s, alWrap((i + 1)), n, alWrap((depth + 1)))
+		} else if (c == 41) {
+			if (depth <= 1) {
+				return alWrap((i + 1))
+			} else {
+				return xacFsSkipBalanced(s, alWrap((i + 1)), n, alWrap((depth - 1)))
+			}
+		} else if ((c == 39) || (c == 96) || (c == 44)) {
+			j := func() any { if ((c == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) { return alWrap((i + 2)) }; return alWrap((i + 1)) }()
+			q := xacFsSkipWs(s, j, n)
+			if ((q >= n) || (alAt(s, q) == 41)) {
+				return -1
+			} else {
+				return xacFsSkipBalanced(s, j, n, depth)
+			}
+		} else if (c == 35) {
+			if ((alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 40)) {
+				return xacFsSkipBalanced(s, alWrap((i + 2)), n, alWrap((depth + 1)))
+			} else {
+				e := bytesScanAtom(s, i)
+				if (e <= i) {
+					return -1
+				} else {
+					return xacFsSkipBalanced(s, e, n, depth)
+				}
+			}
+		} else {
+			e := bytesScanAtom(s, i)
+			if ((alWrap((e - i)) == 1) && (c == 46)) {
+				return -1
+			} else {
+				return xacFsSkipBalanced(s, e, n, depth)
+			}
+		}
+	}
+}
+
+// Skip one S-expression datum starting at non-whitespace `i`, returning index after datum or -1 on malformed input.
+// local
+func xacFsSkipDatum(s string, i int64, n int64) int64 {
+	p := xacFsSkipWs(s, i, n)
+	if (p >= n) {
+		return -1
+	} else {
+		c := alAt(s, p)
+		if (c == 41) {
+			return -1
+		} else if (c == 40) {
+			return xacFsSkipBalanced(s, alWrap((p + 1)), n, 1)
+		} else if (c == 34) {
+			return xacFsSkipLit(s, alWrap((p + 1)), n, 34)
+		} else if (c == 124) {
+			return xacFsSkipLit(s, alWrap((p + 1)), n, 124)
+		} else if ((c == 39) || (c == 96)) {
+			return xacFsSkipDatum(s, alWrap((p + 1)), n)
+		} else if (c == 44) {
+			nx := func() any { if ((alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 64)) { return alWrap((p + 2)) }; return alWrap((p + 1)) }()
+			return xacFsSkipDatum(s, nx, n)
+		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(s, alWrap((p + 1))) == 40)) {
+			return xacFsSkipBalanced(s, alWrap((p + 2)), n, 1)
+		} else {
+			e := bytesScanAtom(s, p)
+			if ((e <= p) || ((alWrap((e - p)) == 1) && (c == 46))) {
+				return -1
+			} else {
+				return e
+			}
+		}
+	}
+}
+
+// Parse a single isolated `(import ...)` slice with `xac-parse-lisp` and validate it via `xac-check-import-form`.
+// local
+func xacFsParseImport(slice string, curMod any, seen XacStrset, impsRev XacStrlist) []any {
+	pr := xacParseLisp(slice)
+	if (!(alTruthy(alHead(pr)) && pairp(alTail(pr)) && (alTail(alTail(pr)) == nil))) {
+		return []any{alSym("fallback"), nil, nil}
+	} else {
+		ir := xacCheckImportForm(alHead(alTail(pr)), curMod, seen, impsRev)
+		if alTruthy(alHead(ir)) {
+			return []any{alSym("ok"), alHead(alTail(ir)), alTail(alTail(ir))}
+		} else {
+			return []any{alSym("err"), alTail(ir), nil}
+		}
+	}
+}
+
+// Scan immediate children of `(module <name> ...)` for `(import ...)` forms without constructing a full AST.
+// local
+func xacFsModBody(s string, i int64, n int64, curMod string, seen XacStrset, impsRev XacStrlist) []any {
+	p := xacFsSkipWs(s, i, n)
+	if (p >= n) {
+		return []any{alSym("fallback"), 0, nil, nil}
+	} else {
+		c := alAt(s, p)
+		if (c == 41) {
+			return []any{alSym("ok"), alWrap((p + 1)), seen, impsRev}
+		} else if (c == 40) {
+			hp := xacFsSkipWs(s, alWrap((p + 1)), n)
+			if (hp >= n) {
+				return []any{alSym("fallback"), 0, nil, nil}
+			} else {
+				hc := alAt(s, hp)
+				if (hc == 124) {
+					return []any{alSym("fallback"), 0, nil, nil}
+				} else if ((hc == 41) || (hc == 40) || (hc == 34) || (hc == 39) || (hc == 96) || (hc == 44) || (hc == 35)) {
+					end := xacFsSkipBalanced(s, alWrap((p + 1)), n, 1)
+					if (end < 0) {
+						return []any{alSym("fallback"), 0, nil, nil}
+					} else {
+						return xacFsModBody(s, end, n, curMod, seen, impsRev)
+					}
+				} else {
+					he := bytesScanAtom(s, hp)
+					hlen := alWrap((he - hp))
+					hd := func() any { if (hlen == 6) { return stringDowncase(alSub(s, hp, he)) }; return "" }()
+					if alEqual(hd, "module") {
+						return []any{alSym("fallback"), 0, nil, nil}
+					} else if alEqual(hd, "import") {
+						end := xacFsSkipBalanced(s, he, n, 1)
+						if (end < 0) {
+							return []any{alSym("fallback"), 0, nil, nil}
+						} else {
+							ir := xacFsParseImport(alSub(s, p, end), curMod, seen, impsRev)
+							if alEq(alAt(ir, 0), alSym("ok")) {
+								return xacFsModBody(s, end, n, curMod, alAt(ir, 1), alAt(ir, 2))
+							} else if alEq(alAt(ir, 0), alSym("err")) {
+								return []any{alSym("err"), 0, alAt(ir, 1), nil}
+							} else {
+								return []any{alSym("fallback"), 0, nil, nil}
+							}
+						}
+					} else {
+						end := xacFsSkipBalanced(s, he, n, 1)
+						if (end < 0) {
+							return []any{alSym("fallback"), 0, nil, nil}
+						} else {
+							return xacFsModBody(s, end, n, curMod, seen, impsRev)
+						}
+					}
+				}
+			}
+		} else {
+			end := xacFsSkipDatum(s, p, n)
+			if (end < 0) {
+				return []any{alSym("fallback"), 0, nil, nil}
+			} else {
+				return xacFsModBody(s, end, n, curMod, seen, impsRev)
+			}
+		}
+	}
+}
+
+// Scan top-level forms in raw source bytes, extracting inline module names, imports, and single-module flag without full AST allocation.
+// local
+func xacFsTop(s string, i int64, n int64, inlines XacStrset, seen XacStrset, impsRev XacStrlist, topCnt int64, firstMod bool) []any {
+	p := xacFsSkipWs(s, i, n)
+	if (p >= n) {
+		return []any{
+			alSym("ok"),
+			inlines,
+			reverse(impsRev),
+			alAnd((topCnt == 1), func() any { return firstMod }),
+		}
+	} else {
+		c := alAt(s, p)
+		if (c == 41) {
+			return []any{alSym("fallback"), nil, nil, nil}
+		} else if (c == 40) {
+			hp := xacFsSkipWs(s, alWrap((p + 1)), n)
+			if (hp >= n) {
+				return []any{alSym("fallback"), nil, nil, nil}
+			} else {
+				hc := alAt(s, hp)
+				if (hc == 124) {
+					return []any{alSym("fallback"), nil, nil, nil}
+				} else if ((hc == 41) || (hc == 40) || (hc == 34) || (hc == 39) || (hc == 96) || (hc == 44) || (hc == 35)) {
+					end := xacFsSkipBalanced(s, alWrap((p + 1)), n, 1)
+					if (end < 0) {
+						return []any{alSym("fallback"), nil, nil, nil}
+					} else {
+						return xacFsTop(s, end, n, inlines, seen, impsRev, alWrap((topCnt + 1)), firstMod)
+					}
+				} else {
+					he := bytesScanAtom(s, hp)
+					hlen := alWrap((he - hp))
+					hd := func() any { if (hlen == 6) { return stringDowncase(alSub(s, hp, he)) }; return "" }()
+					if alEqual(hd, "import") {
+						end := xacFsSkipBalanced(s, he, n, 1)
+						if (end < 0) {
+							return []any{alSym("fallback"), nil, nil, nil}
+						} else {
+							ir := xacFsParseImport(alSub(s, p, end), nil, seen, impsRev)
+							if alEq(alAt(ir, 0), alSym("ok")) {
+								return xacFsTop(s, end, n, inlines, alAt(ir, 1), alAt(ir, 2), alWrap((topCnt + 1)), firstMod)
+							} else if alEq(alAt(ir, 0), alSym("err")) {
+								return []any{alSym("err"), alAt(ir, 1), nil, nil}
+							} else {
+								return []any{alSym("fallback"), nil, nil, nil}
+							}
+						}
+					} else if alEqual(hd, "module") {
+						np := xacFsSkipWs(s, he, n)
+						nc := func() any { if (np < n) { return alAt(s, np) }; return 0 }()
+						if ((np >= n) ||
+							alTruthy(xacIsDelim(nc)) ||
+							(nc == 34) ||
+							(nc == 124) ||
+							(nc == 39) ||
+							(nc == 96) ||
+							(nc == 44)) {
+							return []any{alSym("fallback"), nil, nil, nil}
+						} else {
+							ne := bytesScanAtom(s, np)
+							npr := xacParseLisp(alSub(s, np, ne))
+							msym := func() any {
+								if (alTruthy(alHead(npr)) &&
+									pairp(alTail(npr)) &&
+									(alTail(alTail(npr)) == nil) &&
+									symbolp(alHead(alTail(npr))) &&
+									(!(alHead(alTail(npr)) == nil))) {
+									return alHead(alTail(npr))
+								} else {
+									return nil
+								}
+							}()
+							if (msym == nil) {
+								return []any{alSym("fallback"), nil, nil, nil}
+							} else {
+								mnm := alStr(msym)
+								mb := xacFsModBody(s, ne, n, mnm, seen, impsRev)
+								if alEq(alAt(mb, 0), alSym("ok")) {
+									return xacFsTop(
+										s,
+										alAt(mb, 1),
+										n,
+										alPut(inlines, mnm, true),
+										alAt(mb, 2),
+										alAt(mb, 3),
+										alWrap((topCnt + 1)),
+										alOr(firstMod, func() any { return (topCnt == 0) }),
+									)
+								} else if alEq(alAt(mb, 0), alSym("err")) {
+									return []any{alSym("err"), alAt(mb, 2), nil, nil}
+								} else {
+									return []any{alSym("fallback"), nil, nil, nil}
+								}
+							}
+						}
+					} else {
+						end := xacFsSkipBalanced(s, he, n, 1)
+						if (end < 0) {
+							return []any{alSym("fallback"), nil, nil, nil}
+						} else {
+							return xacFsTop(s, end, n, inlines, seen, impsRev, alWrap((topCnt + 1)), firstMod)
+						}
+					}
+				}
+			}
+		} else {
+			end := xacFsSkipDatum(s, p, n)
+			if (end < 0) {
+				return []any{alSym("fallback"), nil, nil, nil}
+			} else {
+				return xacFsTop(s, end, n, inlines, seen, impsRev, alWrap((topCnt + 1)), firstMod)
+			}
+		}
+	}
+}
+
+// Zero-AST fast import/module header scanner returning `#('ok inlines imps single-p)`, `#('err msg ...)`, or `#('fallback ...)`.
+func xacFastScanImports(txt string) []any {
+	n := alLen(txt)
+	start := xacSkipShebang(txt, n)
+	return xacFsTop(txt, start, n, map[any]any{}, map[any]any{}, nil, 0, nil)
 }
 
 // Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).

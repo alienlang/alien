@@ -4021,6 +4021,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "cache-conc-elf-parity",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "ccelf",
+                xrt_aln_script(Repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p9-a64-lib-simd-ffi",
             "",
             al_vec([
