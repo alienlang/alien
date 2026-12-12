@@ -198,7 +198,7 @@ def xao_out_symlink_hit_loop(p: str, i: int, n: int):
             else:
                 return xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
 
-# Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+# Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 # local
 # !caps: (!fs-ro !try)
 def xao_validate_out_path(flag: str, out_path):
@@ -212,16 +212,17 @@ def xao_validate_out_path(flag: str, out_path):
         shit = xao_out_symlink_hit_loop(p, (1 if ((al_len(p) > 0) and al_num_eq(al_at(p, 0), 47)) else 0), al_len(p))
         if (not (shit is None)):
             return ("Security error: refusing symlinked " + flag + " path: " + shit)
-        elif al_truthy((
-            lambda sr:
-                (
-                    lambda st:
-                        (nth(3, st) if (not (st is None)) else None)
-                )((al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None))
-        )(xa_try((lambda : sys_stat(out_path))))):
-            return (flag + " path is a directory: " + out_path)
         else:
-            return None
+            sr = xa_try((lambda : sys_stat(out_path)))
+            st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
+            if (st is None):
+                return None
+            elif al_truthy(nth(3, st)):
+                return (flag + " path is a directory: " + out_path)
+            elif ((not al_num_eq((nth(2, st) & 61440), 32768)) and (not al_equal(out_path, "/dev/null"))):
+                return (flag + " path is not a regular file: " + out_path)
+            else:
+                return None
 
 # Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
 # local

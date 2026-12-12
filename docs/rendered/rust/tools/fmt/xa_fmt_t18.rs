@@ -583,8 +583,10 @@ pub fn xaf_t18_emit_bind_form(src: Val, nd: Val, hd_s: Val, hn: String, args: Va
         let rest_s = xaf_emit_lines_loop(src, tail(tail(args)), al_wrap((col + 2)), None);
         if (xaf_item_triv(p_it).is_none() &&
             xaf_item_triv(e_it).is_none() &&
+            (xaf_item_eol(p_it).len() == 0) &&
             (!al_truthy(&(xaf_has_nl(p_s)))) &&
             (!al_truthy(&(xaf_has_nl(e_s)))) &&
+            (!al_truthy(&(xaf_has_trailing_line_cmt(p_s)))) &&
             (al_wrap((e_col + e_s.len())) <= 80)) {
             xaf_emit_close(concat("(", hd_s, " ", p_s, " ", e_s, "\n", rest_s), trail, al_wrap((col + 2)))
         } else if (xaf_item_triv(p_it).is_none() &&
@@ -1095,6 +1097,11 @@ fn xaf_st_t18_forms_and_discovery() -> Val {
             "t18-fold-record-pun-shadows-import-blocked",
             concat("(module foo (export bar) (def bar () -> i64 999))\n", "(import foo)\n", "(defmacro match-bar (x b)\n", "  `(match ,x\n", "     ((record (:bar)) ,b)))\n", "(def main (r)\n", "  (match r\n", "    ((record (:bar)) (+ bar 1))))\n"),
             vec![true, true, true, true, true, None]
+        ),
+        xaf_st_cmt_ok(
+            "t18-if-when-match-pattern-eol-comment-preserved",
+            concat("(def f1 ((v any)) -> i64\n", "  (if-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    0))\n", "(def f2 ((v any)) -> i64\n", "  (when-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    99))\n"),
+            all
         ),
         xaf_st_t18_bool("t18-disc-alpha-default-uses-outer-binder", {
             let (_ok, its, _tr) = xaf_parse_cst("(let ((a 1)) (match v ((record (:a) (:b :opt b (+ a 1))) (+ a b))))");

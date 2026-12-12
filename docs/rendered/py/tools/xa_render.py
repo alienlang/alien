@@ -214,7 +214,7 @@ def xar_same_file_p(a: str, b: str) -> bool:
     else:
         return al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")), 0))
 
-# Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+# Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 # local
 # !caps: (!fs-ro !exec !try)
 def xar_validate_out_path(out_path, in_path: str):
@@ -230,16 +230,17 @@ def xar_validate_out_path(out_path, in_path: str):
             return ("Security error: refusing symlinked --out path: " + shit)
         elif al_truthy(xar_same_file_p(out_path, in_path)):
             return ("refusing to overwrite input file: " + out_path)
-        elif al_truthy((
-            lambda sr:
-                (
-                    lambda st:
-                        (nth(3, st) if (not (st is None)) else None)
-                )((al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None))
-        )(xa_try((lambda : sys_stat(out_path))))):
-            return ("--out path is a directory: " + out_path)
         else:
-            return None
+            sr = xa_try((lambda : sys_stat(out_path)))
+            st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
+            if (st is None):
+                return None
+            elif al_truthy(nth(3, st)):
+                return ("--out path is a directory: " + out_path)
+            elif ((not al_num_eq((nth(2, st) & 61440), 32768)) and (not al_equal(out_path, "/dev/null"))):
+                return ("--out path is not a regular file: " + out_path)
+            else:
+                return None
 
 # Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 # catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.

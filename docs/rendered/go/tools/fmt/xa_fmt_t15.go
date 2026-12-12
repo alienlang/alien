@@ -508,10 +508,16 @@ func xafT15EmitWhereHdr(src any, nd any, col any) any {
 		} else {
 			wcol := alWrap((col + 2))
 			wtr := xafEmitTriv(xafItemTriv(wIt), wcol, nil)
-			ccol := alWrap((wcol + alWrap((alLen(wS) + 1))))
-			c0S := xafT18bEmitTraitHdrItem(src, c0, ccol)
-			restS := xafT15EmitWhereCtrs(src, alTail(ctrs), ccol, nil)
-			return xafEmitClose(alCat("(", preS, "\n", wtr, xafSpaces(wcol), wS, " ", c0S, restS), trail, ccol)
+			if ((alLen(xafItemEol(wIt)) > 0) || (!(xafItemTriv(c0) == nil))) {
+				ccol := alWrap((wcol + 2))
+				allS := xafT15EmitWhereCtrs(src, ctrs, ccol, nil)
+				return xafEmitClose(alCat("(", preS, "\n", wtr, xafSpaces(wcol), wS, allS), trail, ccol)
+			} else {
+				ccol := alWrap((wcol + alWrap((alLen(wS) + 1))))
+				c0S := xafT18bEmitTraitHdrItem(src, c0, ccol)
+				restS := xafT15EmitWhereCtrs(src, alTail(ctrs), ccol, nil)
+				return xafEmitClose(alCat("(", preS, "\n", wtr, xafSpaces(wcol), wS, " ", c0S, restS), trail, ccol)
+			}
 		}
 	}
 }
@@ -606,6 +612,11 @@ func xafStT15Records() any {
 		xafStCmtOk(
 			"t15-records-and-where-comments-preserved",
 			alCat(";; Config record\n", "(type Cfg (record (:host str) ; hostname\n", "                  (:timeout :opt i64) ; ms\n", "                  &open r))\n", "(def (f a b :where (Convert a b)) ((x a)) -> b ; return-only\n", "  (let ((y (convert x))) (let ((z y)) z)))\n"),
+			all,
+		),
+		xafStCmtOk(
+			"t15-where-eol-and-c0-leading-comments-preserved",
+			alCat("(def (load-a s :where ; where eol\n", "  (Store s\n", "    (!io !fs))\n", "  (Show s)) ((x s)) -> str\n", "  (store-get x))\n", "(def (load-b s :where\n", "  ; c0 leading\n", "  (Show s)\n", "  (Store s\n", "    (!io !fs))) ((x s)) -> str\n", "  (store-get x))\n"),
 			all,
 		),
 		func() any {

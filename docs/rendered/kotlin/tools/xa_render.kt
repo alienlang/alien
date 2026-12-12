@@ -224,7 +224,7 @@ private fun xarSameFileP(a: String, b: String): Boolean {
     }
 }
 
-// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 // !caps: (!fs-ro !exec !try)
 private fun xarValidateOutPath(outPath: Any?, inPath: String): Any? {
     when {
@@ -244,15 +244,23 @@ private fun xarValidateOutPath(outPath: Any?, inPath: String): Any? {
                 xarSameFileP(outPath, inPath) -> {
                     return "refusing to overwrite input file: " + outPath
                 }
-                (run {
+                else -> {
                     val sr = xaTry({ sysStat(outPath) })
                     val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
-                    (st != null && (nth(3L, st)) != null)
-                }) != null -> {
-                    return "--out path is a directory: " + outPath
-                }
-                else -> {
-                    return null
+                    when {
+                        st == null -> {
+                            return null
+                        }
+                        (nth(3L, st)) != null -> {
+                            return "--out path is a directory: " + outPath
+                        }
+                        (!((nth(2L, st) and 61440L) == 32768L) && !(outPath == "/dev/null")) -> {
+                            return "--out path is not a regular file: " + outPath
+                        }
+                        else -> {
+                            return null
+                        }
+                    }
                 }
             }
         }

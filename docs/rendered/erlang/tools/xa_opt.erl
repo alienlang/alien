@@ -215,7 +215,7 @@ xao_out_symlink_hit_loop(P, I, N) ->
         end
     end.
 
-%% Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+%% Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 % local
 % !caps: (!fs-ro !try)
 % -spec xao_validate_out_path(string(), any()) -> any().
@@ -235,16 +235,20 @@ xao_validate_out_path(Flag, OutPath) ->
             ),
             case (not (Shit =:= nil orelse Shit =:= [])) of
                 true -> ("Security error: refusing symlinked " ++ Flag ++ " path: " ++ Shit);
-                false -> case al_truthy(begin
-                    Sr = al_try(fun() -> sys_stat(OutPath) end),
-                    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
-                        true -> al_at(Sr, 1);
-                        false -> nil
-                    end,
-                    case (not (St =:= nil orelse St =:= [])) of true -> al_nth(3, St); false -> nil end
-                end) of
-                    true -> (Flag ++ " path is a directory: " ++ OutPath);
+                false -> Sr = al_try(fun() -> sys_stat(OutPath) end),
+                St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                    true -> al_at(Sr, 1);
                     false -> nil
+                end,
+                case (St =:= nil orelse St =:= []) of
+                    true -> nil;
+                    false -> case al_truthy(al_nth(3, St)) of
+                        true -> (Flag ++ " path is a directory: " ++ OutPath);
+                        false -> case ((not ((al_nth(2, St) band 61440) =:= 32768)) andalso (not (OutPath =:= "/dev/null"))) of
+                            true -> (Flag ++ " path is not a regular file: " ++ OutPath);
+                            false -> nil
+                        end
+                    end
                 end
             end
         end
