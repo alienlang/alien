@@ -3290,7 +3290,13 @@ xav_a64_step_clo(Ins, St, Wmask, Nconsts) ->
     (xav_i2(Ins) < 31) andalso
     (not ((al_at(St, 11) band xav_bit(xav_i2(Ins))) =:= 0))) of
     true -> (Clo0 bor Rbit);
-    false -> Clo0
+    false -> case ((Op =:= 'adr-lbl-add') andalso
+        (Rbit > 0) andalso
+        al_truthy(xav_a64_clo_lbl_p(xav_i2(Ins))) andalso
+        (xav_i3(Ins) =:= 4)) of
+        true -> (Clo0 bor Rbit);
+        false -> Clo0
+    end
 end, case ((Op =:= 'ldur-x') andalso
     (Rbit > 0) andalso
     (xav_i3(Ins) =:= 4) andalso

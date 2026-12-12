@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2850,6 +2850,104 @@ fn xav_a64_neg_r672_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative AArch64 GC-root & indirect-call fixtures for `orr-bm0`, fixnum-guarded `csel`, and static-closure `adr-lbl-add`.
+// local
+fn xav_a64_neg_gc_bm0_csel_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-r14-neg-r1-orrbm0-bad-tag",
+            None,
+            xav_a64_r14_v1("xfn_bm0n1", 2, vec![
+                vec![sym("lbl"), "xfn_bm0n1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("orr-bm0"), 19, 31, 0, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-r14-neg-r1-csel-wrong-cc",
+            None,
+            xav_a64_r14_v1("xfn_csfxn1", 2, vec![
+                vec![sym("lbl"), "xfn_csfxn1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("csel"), 1, 31, 0, "eq"],
+                vec![sym("add-i"), 19, 1, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-r14-neg-r1-csel-untested-reg",
+            None,
+            xav_a64_r14_v1("xfn_csfxn2", 2, vec![
+                vec![sym("lbl"), "xfn_csfxn2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("csel"), 1, 31, 2, "ne"],
+                vec![sym("add-i"), 19, 1, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-neg-adr-lbl-add-nonclo-blr",
+            None,
+            xav_a64_r14_v1("xfn_adrcn1", 0, vec![
+                vec![sym("lbl"), "xfn_adrcn1"],
+                vec![sym("adr-lbl-add"), 9, "xstr_1", 4],
+                vec![sym("ldur-x"), 16, 9, 4],
+                vec![sym("blr"), 16],
+                vec![sym("ret")]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-adr-lbl-add-wrong-tag-blr",
+            None,
+            xav_a64_r14_v1("xfn_adrcn2", 0, vec![
+                vec![sym("lbl"), "xfn_adrcn2"],
+                vec![sym("adr-lbl-add"), 9, "xclo_lam_1", 2],
+                vec![sym("ldur-x"), 16, 9, 4],
+                vec![sym("blr"), 16],
+                vec![sym("ret")]
+            ]),
+            "unvalidated indirect call blr x16"
+        ]
+    ]
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
@@ -2865,7 +2963,10 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                         xav_a64_neg_gc_r14_cases_b(),
                         append(
                             xav_a64_neg_gc_csop_cases(),
-                            append(xav_a64_neg_r672_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                            append(
+                                xav_a64_neg_r672_cases(),
+                                append(xav_a64_neg_gc_bm0_csel_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                            )
                         )
                     )
                 )

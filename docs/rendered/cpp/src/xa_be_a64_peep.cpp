@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 239 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7120,12 +7120,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
-/// call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
-/// else the last write of the result's RA register (its ABI result register
-/// when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
-/// write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
-/// ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+/// True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_other_mv_csel_p(auto ins, auto k) {
+  return (al_is_pair(ins) &&
+    al_eq(al_head(ins), al_sym("csel")) &&
+    al_equal(al_nth(int64_t{3}, ins), int64_t{16}) &&
+    al_equal(al_nth(int64_t{4}, ins), "gt") &&
+    (!(al_equal(al_nth(int64_t{2}, ins), k))));
+}
+
+/// Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+/// receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
 [[nodiscard]] AlVal xa_be_a64_ev_mv_defs(auto h, auto v, auto dsts, auto hc, auto bind, auto i, auto g, auto f, auto acc, auto claimed) {
   if (al_is_null(dsts) || (al_head(hc) < int64_t{0})) {
     return al_cons(acc, claimed);
@@ -7148,7 +7154,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto jc = al_if((al_truthy(fp_p) || (k >= int64_t{8})), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_ev_recv_csel(v, al_fx_add(cj, int64_t{1}), al_nth(int64_t{2}, h), k); });
-    const auto j1 = [&]() -> AlVal {
+    const auto j1a = [&]() -> AlVal {
       if (jc >= int64_t{0}) {
         return jc;
       } else if (al_equal(rl, "")) {
@@ -7157,7 +7163,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_be_a64_ev_last_def(v, al_fx_add(cj, int64_t{1}), al_nth(int64_t{2}, h), rl);
       }
     }();
-    const auto j = al_if(((j1 >= int64_t{0}) || (k >= int64_t{8})), [&]() { return j1; }, [&]() { return xa_be_a64_ev_first_def(v, al_fx_add(cj, int64_t{1}), al_nth(int64_t{2}, h), abi); });
+    const auto j1 = [&]() -> AlVal {
+      if ((jc < int64_t{0}) &&
+        (j1a >= int64_t{0}) &&
+        al_truthy(xa_be_a64_ev_other_mv_csel_p(al_at(v, j1a), k))) {
+        return int64_t{-1};
+      } else {
+        return j1a;
+      }
+    }();
+    const auto ja = al_if(((j1 >= int64_t{0}) || (k >= int64_t{8})), [&]() { return j1; }, [&]() { return xa_be_a64_ev_first_def(v, al_fx_add(cj, int64_t{1}), al_nth(int64_t{2}, h), abi); });
+    const auto j = [&]() -> AlVal {
+      if ((jc < int64_t{0}) &&
+        (ja >= int64_t{0}) &&
+        al_truthy(xa_be_a64_ev_other_mv_csel_p(al_at(v, ja), k))) {
+        return int64_t{-1};
+      } else {
+        return ja;
+      }
+    }();
     const auto rl_2 = [&]() -> AlVal {
       if (jc >= int64_t{0}) {
         return al_cat("x", al_str(al_nth(int64_t{1}, al_at(v, jc))));

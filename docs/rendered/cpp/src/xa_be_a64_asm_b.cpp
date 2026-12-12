@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 115 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -371,6 +371,12 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
+    return false;
+  } else { (void)x; (void)xs; return false; }
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -5082,6 +5088,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when `(bl "rt_alloc_clo")` follows within `k` straight-line setup instructions (before any label, branch, or other call).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_near_alloc_clo_p(auto xs, auto k) {
+  if (al_is_null(xs) || (k <= int64_t{0})) {
+    return nullptr;
+  } else if (al_equal(al_head(xs), sexp(al_sym("bl"), "rt_alloc_clo"))) {
+    return true;
+  } else if (al_truthy(al_member(al_head(al_head(xs)), sexp(
+    al_sym("lbl"),
+    al_sym("b"),
+    al_sym("bcond"),
+    al_sym("cbz"),
+    al_sym("cbnz"),
+    al_sym("tbz"),
+    al_sym("tbnz"),
+    al_sym("bl"),
+    al_sym("blr"),
+    al_sym("br"),
+    al_sym("ret"),
+    al_sym("brk")
+  )))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_peep_near_alloc_clo_p(al_tail(xs), al_fx_sub(k, int64_t{1}));
+  }
+}
+
 /// Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
 /// respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
 // local
@@ -5484,6 +5517,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (d == int64_t{0}) &&
           al_is_pair(r1) &&
           al_equal(al_head(r1), sexp(al_sym("bl"), "rt_alloc")))) &&
+        (!(al_eq(op, al_sym("movz")) &&
+          ((d == int64_t{1}) || (d == int64_t{2})) &&
+          al_truthy(xa_be_a64_peep_near_alloc_clo_p(r1, int64_t{4})))) &&
         (((!al_list_empty(sig)) && al_equal(cur, sig)) ||
           ((!al_truthy(has_movk)) && (!al_is_null(cval)) && al_is_int(cur_c) && (cur_c == cval)))) {
         return xa_be_a64_peep_run_r6(
