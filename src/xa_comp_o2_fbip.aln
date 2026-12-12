@@ -2015,22 +2015,26 @@
     (cons i acc)
     (xa-air-r1-push-pinned v (fx+ i 1) n (cons (vec-ref v i) acc))))
 
-(def- xa-air-r1-sink-scan-blk ((blocks vec) (insts vec) (i i64) (b i64) cold-m um vt taken sink-m csub-m kept chg)
+(def- xa-air-r1-sink-scan-blk ((blocks vec) (insts vec) (i i64) (b i64) cold-m um vt taken sink-m csub-m sunk-from kept chg)
   (if (fx< i 0) (list (xa-air-list-to-vec kept) taken sink-m csub-m chg)
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins)))
            (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
            (tgts (if (null dn) nil (get um dn)))
-           (can (and (pairp tgts) (not (eq tgts 'many)) (xa-air-r1-pure-sink-op-p op)
+           (can (and (pairp tgts) (not (eq tgts 'many)) (not (has csub-m b)) (xa-air-r1-pure-sink-op-p op)
                      (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt))))
       (cond
         ((and can (null (cdr tgts)) (not (fx= (car tgts) b)) (has cold-m (car tgts))
+              (not (has csub-m (car tgts)))
               (not (xa-air-r1-blk-pinned-uses-p blocks (car tgts) dn)))
          (let ((t0 (car tgts)))
            (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt taken
-             (put sink-m t0 (cons ins (get sink-m t0))) csub-m kept t)))
+             (put sink-m t0 (cons ins (get sink-m t0))) csub-m sunk-from kept t)))
         ((and can (pairp (cdr tgts)) (null (cdr (cdr tgts)))
               (not (fx= (car tgts) b)) (not (fx= (cadr tgts) b))
               (has cold-m (car tgts)) (has cold-m (cadr tgts))
+              (not (has sunk-from (car tgts))) (not (has sunk-from (cadr tgts)))
+              (not (has sink-m (car tgts))) (not (has sink-m (cadr tgts)))
+              (not (has csub-m (car tgts))) (not (has csub-m (cadr tgts)))
               (not (xa-air-r1-blk-pinned-uses-p blocks (car tgts) dn))
               (not (xa-air-r1-blk-pinned-uses-p blocks (cadr tgts) dn)))
          (let* ((t0 (car tgts)) (t1 (cadr tgts))
@@ -2041,26 +2045,28 @@
                 (sm1 (put sink-m t0 (cons ins (get sink-m t0))))
                 (sm2 (put sm1 t1 (cons ins2 (get sm1 t1))))
                 (cs1 (put csub-m t1 (put (if (has csub-m t1) (get csub-m t1) (map)) dn (list 'var dn2)))))
-           (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt (put taken dn2 t) sm2 cs1 kept t)))
-        (t (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt taken sink-m csub-m (cons ins kept) chg))))))
+           (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt (put taken dn2 t) sm2 cs1 sunk-from kept t)))
+        (t (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt taken sink-m csub-m sunk-from (cons ins kept) chg))))))
 
 (def- xa-air-r1-cold-set ((blocks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
     (let ((is-c (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")))
       (xa-air-r1-cold-set blocks (fx+ b 1) nb (if is-c (put m b t) m)))))
 
-(def- xa-air-r1-sink-blks ((blocks vec) (b i64) (nb i64) cold-m um vt taken sink-m csub-m edits chg)
+(def- xa-air-r1-sink-blks ((blocks vec) rrpo cold-m um vt taken sink-m csub-m sunk-from edits chg)
   (cond
-    ((fx>= b nb) (list edits sink-m csub-m chg))
-    ((has cold-m b)
-     (xa-air-r1-sink-blks blocks (fx+ b 1) nb cold-m um vt taken sink-m csub-m edits chg))
+    ((null rrpo) (list edits sink-m csub-m chg))
+    ((has cold-m (car rrpo))
+     (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um vt taken sink-m csub-m sunk-from edits chg))
     (t
-     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-            (r (xa-air-r1-sink-scan-blk blocks insts (fx- (vec-len insts) 1) b cold-m um vt taken sink-m csub-m nil nil))
-            (ed1 (if (nth 4 r)
+     (let* ((b (car rrpo)) (blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
+            (r (xa-air-r1-sink-scan-blk blocks insts (fx- (vec-len insts) 1) b cold-m um vt taken sink-m csub-m sunk-from nil nil))
+            (bchg (nth 4 r))
+            (ed1 (if bchg
                    (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
                    edits)))
-       (xa-air-r1-sink-blks blocks (fx+ b 1) nb cold-m um vt (nth 1 r) (nth 2 r) (nth 3 r) ed1 (or chg (nth 4 r)))))))
+       (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um vt (nth 1 r) (nth 2 r) (nth 3 r)
+         (if bchg (put sunk-from b t) sunk-from) ed1 (or chg bchg))))))
 
 ;; Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 (def xa-air-r1-prepend-vec (xs (v vec) (i i64) (n i64) acc)
@@ -2097,10 +2103,12 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn))
          (cold-m (xa-air-r1-cold-set blocks 0 nb (map))))
     (if (fx= (map-len cold-m) 0) fn
-      (let* ((um (xa-air-r1-uses-blks blocks 0 nb (map)))
-             (r (xa-air-r1-sink-blks blocks 0 nb cold-m um vt (map) (map) (map) (map) nil)))
-        (if (not (nth 3 r)) fn
-          (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))
+      (let* ((pri (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))) (rpo (nth 1 pri)))
+        (if (not (fx= (xa-list-len rpo) nb)) fn
+          (let* ((um (xa-air-r1-uses-blks blocks 0 nb (map)))
+                 (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um vt (map) (map) (map) (map) (map) nil)))
+            (if (not (nth 3 r)) fn
+              (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
 
 (def xa-air-opt-r1-sink-cold-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
