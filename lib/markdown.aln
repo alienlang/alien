@@ -96,8 +96,8 @@
   ;; Default maximum rendered HTML output size (64 MiB, matching the runtime string ceiling).
   (def md-default-max-output-bytes () -> i64 67108864)
 
-  ;; Hard upper bound on configurable nesting depth to protect the native call stack.
-  (def- hard-max-depth () -> i64 512)
+  ;; Hard upper bound on configurable nesting depth (matches YAML/JSON 128 ceiling and stays safely inside Wasm32 shadow stack).
+  (def- hard-max-depth () -> i64 128)
 
   ;; Global cap on total GFM table cells per document to prevent wide-header padding OOM bombs.
   (def- max-table-cells () -> i64 100000)
