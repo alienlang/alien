@@ -2320,7 +2320,7 @@ export function xaeT18bDynNom(tname: string): string {
 export function xaeT18bDynUnnom(s: string): string {
   const c = (((al_len(s) > 2n) && (al_at(s, 0n) === 124n)) ? stringFind(s, ":", 1n) : -1n);
   const n = ((c > 1n) ? xaeParseUintLoop(s, 1n, c, 0n) : -1n);
-  if (((n >= 0n) && (al_wrap((c + al_wrap((1n + n)))) <= al_len(s)))) {
+  if (((n >= 0n) && (n <= al_wrap((al_len(s) - al_wrap((c + 1n))))))) {
     return al_sub(s, al_wrap((c + 1n)), al_wrap((c + al_wrap((1n + n)))));
   } else {
     return s;

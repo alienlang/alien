@@ -9923,6 +9923,171 @@ def xav_a64_neg_r536_cases(ltm_sink: list[Any]) -> list[Any]:
                 ]
             ],
             "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-disc-clobber-no-copy",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r581nc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581nc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("str-x"), 31, 28, 224],
+                            [sym("bl"), "xfn_r581ng"],
+                            [sym("ldp-off"), 17, 16, 28, 27],
+                            [sym("cmp-r"), 16, 29],
+                            [sym("movz"), 16, 7, 0],
+                            [sym("ccmp-i"), 17, 1, 4, "eq"],
+                            [sym("csel"), 1, 1, 16, "gt"],
+                            [sym("mov-rr"), 0, 1],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 2, 16],
+                            [sym("bcond"), "ne", ".Lskip"],
+                            [sym("bl"), "xfn_jws"],
+                            [sym("lbl"), ".Lskip"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r581ng",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581ng"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("cbz"), 0, ".Lok"],
+                            [sym("movz"), 0, 12104, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            [sym("b"), ".Ltm"],
+                            [sym("lbl"), ".Lok"],
+                            [sym("movz"), 0, 12096, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("movz"), 1, 7, 0],
+                            [sym("lbl"), ".Ltm"],
+                            [sym("movz"), 16, 2, 0],
+                            [sym("str-x"), 16, 28, 216],
+                            [sym("ldr-x"), 16, 29, 0],
+                            [sym("str-x"), 16, 28, 224],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, True, ltm_sink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-paired-csel-diff-cc",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r581dc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581dc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stur-x"), 21, 29, -16],
+                            [sym("adr-lbl-add"), 2, "xstr_7", 2],
+                            [sym("cmp-i"), 0, 8],
+                            [sym("movz"), 3, 12096, 0],
+                            [sym("movk"), 3, 341, 1],
+                            [sym("movz"), 4, 12104, 0],
+                            [sym("movk"), 4, 341, 1],
+                            [sym("csel"), 3, 3, 4, "ne"],
+                            [sym("csel"), 21, 0, 2, "eq"],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 3, 16],
+                            [sym("bcond"), "ne", ".Lskip"],
+                            [sym("mov-rr"), 0, 21],
+                            [sym("bl"), "xfn_jws"],
+                            [sym("lbl"), ".Lskip"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ldur-x"), 21, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, True, ltm_sink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-paired-csel-same-k",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r581sk",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581sk"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stur-x"), 21, 29, -16],
+                            [sym("adr-lbl-add"), 2, "xstr_7", 2],
+                            [sym("cmp-i"), 0, 8],
+                            [sym("movz"), 3, 12104, 0],
+                            [sym("movk"), 3, 341, 1],
+                            [sym("movz"), 4, 12104, 0],
+                            [sym("movk"), 4, 341, 1],
+                            [sym("csel"), 3, 3, 4, "ne"],
+                            [sym("csel"), 21, 0, 2, "ne"],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 3, 16],
+                            [sym("bcond"), "ne", ".Lskip"],
+                            [sym("mov-rr"), 0, 21],
+                            [sym("bl"), "xfn_jws"],
+                            [sym("lbl"), ".Lskip"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ldur-x"), 21, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, True, ltm_sink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
         ]
     ]
 
@@ -10235,6 +10400,200 @@ def xav_a64_r191h_pos_cases() -> list[Any]:
                         True,
                         [
                             [sym("lbl"), "xfn_jp2s"],
+                            [sym("movz"), 5, 7, 0],
+                            [sym("stur-x"), 5, 0, 3],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r581-disc-movrr-dreg-diamond",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r581pc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581pc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("cbz"), 0, ".Lalt"],
+                            [sym("str-x"), 31, 28, 224],
+                            [sym("bl"), "xfn_r581pg"],
+                            [sym("ldp-off"), 17, 16, 28, 27],
+                            [sym("cmp-r"), 16, 29],
+                            [sym("movz"), 16, 7, 0],
+                            [sym("ccmp-i"), 17, 1, 4, "eq"],
+                            [sym("csel"), 1, 1, 16, "gt"],
+                            [sym("mov-rr"), 2, 0],
+                            [sym("mov-rr"), 0, 1],
+                            [sym("b"), ".Lj"],
+                            [sym("lbl"), ".Lalt"],
+                            [sym("movz"), 2, 12096, 0],
+                            [sym("movk"), 2, 341, 1],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("lbl"), ".Lj"],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 2, 16],
+                            [sym("bcond"), "ne", ".Lskip"],
+                            [sym("bl"), "xfn_r581ps"],
+                            [sym("lbl"), ".Lskip"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r581pg",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581pg"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("cbz"), 0, ".Lok"],
+                            [sym("movz"), 0, 12104, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            [sym("b"), ".Ltm"],
+                            [sym("lbl"), ".Lok"],
+                            [sym("movz"), 0, 12096, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("movz"), 1, 7, 0],
+                            [sym("lbl"), ".Ltm"],
+                            [sym("movz"), 16, 2, 0],
+                            [sym("str-x"), 16, 28, 216],
+                            [sym("ldr-x"), 16, 29, 0],
+                            [sym("str-x"), 16, 28, 224],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r581ps",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581ps"],
+                            [sym("movz"), 5, 7, 0],
+                            [sym("stur-x"), 5, 0, 3],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r581-paired-csel-disc",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_r581qc",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581qc"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("str-x"), 31, 28, 224],
+                            [sym("bl"), "xfn_r581qg"],
+                            [sym("ldp-off"), 17, 16, 28, 27],
+                            [sym("cmp-r"), 16, 29],
+                            [sym("movz"), 16, 7, 0],
+                            [sym("ccmp-i"), 17, 1, 4, "eq"],
+                            [sym("csel"), 1, 1, 16, "gt"],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 0, 16],
+                            [sym("bcond"), "ne", ".Lskip"],
+                            [sym("mov-rr"), 0, 1],
+                            [sym("bl"), "xfn_r581qs"],
+                            [sym("lbl"), ".Lskip"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r581qg",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581qg"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stur-x"), 19, 29, -16],
+                            [sym("adr-lbl-add"), 3, "xstr_7", 2],
+                            [sym("cbnz"), 2, ".Lerr"],
+                            [sym("movz"), 4, 12096, 0],
+                            [sym("movk"), 4, 341, 1],
+                            [sym("movz"), 5, 12104, 0],
+                            [sym("movk"), 5, 341, 1],
+                            [sym("cmp-i"), 0, 8],
+                            [sym("csel"), 4, 4, 5, "ls"],
+                            [sym("csel"), 19, 1, 3, "ls"],
+                            [sym("mov-rr"), 1, 4],
+                            [sym("b"), ".Lj"],
+                            [sym("lbl"), ".Lerr"],
+                            [sym("movz"), 1, 12104, 0],
+                            [sym("movk"), 1, 341, 1],
+                            [sym("mov-rr"), 19, 3],
+                            [sym("lbl"), ".Lj"],
+                            [sym("movz"), 16, 12096, 0],
+                            [sym("movk"), 16, 341, 1],
+                            [sym("cmp-r"), 1, 16],
+                            [sym("bcond"), "eq", ".Lok"],
+                            [sym("movz"), 0, 12104, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("mov-rr"), 1, 19],
+                            [sym("b"), ".Ltm"],
+                            [sym("lbl"), ".Lok"],
+                            [sym("movz"), 0, 12096, 0],
+                            [sym("movk"), 0, 341, 1],
+                            [sym("mov-rr"), 1, 19],
+                            [sym("lbl"), ".Ltm"],
+                            [sym("movz"), 16, 2, 0],
+                            [sym("str-x"), 16, 28, 216],
+                            [sym("ldr-x"), 16, 29, 0],
+                            [sym("str-x"), 16, 28, 224],
+                            [sym("ldur-x"), 19, 29, -16],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "xfn_r581qs",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "xfn_r581qs"],
                             [sym("movz"), 5, 7, 0],
                             [sym("stur-x"), 5, 0, 3],
                             [sym("movz"), 0, 7, 0],

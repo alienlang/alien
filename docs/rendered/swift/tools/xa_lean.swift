@@ -721,13 +721,13 @@ private func xalValidateOutPath(_ outPath: Any?, _ inputs: Any?) -> Any? {
     }
 }
 
-/// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 private func xalSourcePaths(_ srcs: Any?, _ acc: Any?) -> Any? {
     if srcs == nil {
         return reverse(acc)
     } else {
         let s = srcs.0
-        let c = bytesFindByte(s, 0, 58)
+        let c = xalAsRfindByte(s, Int64(s.count) - 1, 58)
         let p = (c > 0 ? sub(s, 0, c) : s)
         return xalSourcePaths(srcs.1, (p, (s, acc)))
     }

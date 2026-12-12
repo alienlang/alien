@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 282 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1986,11 +1986,7 @@ pub fn xa_air_pwf_any_elim_p(decs: Val) -> Val {
 pub fn xa_air_opt_pwf_fn_ro(fn_: Val, ro_fns: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = (if vecp(blocks) { blocks.len() } else { 0 });
-    if ((nb < 4) || (!(al_truthy(&(xa_air_pwf_any_probe_p(blocks, 0, nb)))))) {
-        fn_
-    } else if (!(al_truthy(&(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))))) {
-        xa_air_pwf_run(fn_, blocks, nb, ro_fns)
-    } else {
+    let res = (if ((nb < 4) || (!(al_truthy(&(xa_air_pwf_any_probe_p(blocks, 0, nb)))))) { fn_ } else { (if (!(al_truthy(&(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))))) { xa_air_pwf_run(fn_, blocks, nb, ro_fns) } else { {
         let fn1 = xa_air_opt_rebuild_fn(
             fn_,
             xa_air_list_to_vec(
@@ -2009,6 +2005,12 @@ pub fn xa_air_opt_pwf_fn_ro(fn_: Val, ro_fns: Val) -> Val {
         } else {
             fn2
         }
+    } }) });
+    let nm = xa_air_fn_name(res).to_string();
+    if (al_truthy(&(xa_air_opt_loop_enabled_p(res))) && (nm == xa_air_opt_kd_base_nm(nm))) {
+        xa_air_opt_l_shl_factor_fn(res)
+    } else {
+        res
     }
 }
 
@@ -4774,111 +4776,66 @@ fn xa_air_opt_kd_apply_mod_fns(fns: Val, kd_ctx: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
+/// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data,
+/// attaching AIR-H relational `(prng . lsub)` IPA seeds under `'__hrel_ipa__` in `esc-m` when `fns` are AIR-H.
 pub fn xa_air_opt_kd_collect_seeds(fns: Val, data: Val) -> Val {
-    xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, HashMap::new()), HashMap::new())
-}
-
-/// Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
-// local
-fn xa_air_opt_kd_stamp_fix_ps(ps: Val, tup: Val, acc: Val, chg: Val) -> Val {
-    if (ps.is_none() || tup.is_none()) {
-        cons(reverse(acc), chg)
+    let sr = xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, HashMap::new()), HashMap::new());
+    let hr = xa_air_ipa_hrel_mod(fns, data);
+    if hr.is_none() {
+        sr
     } else {
-        let p = head(ps);
-        let iv = head(tup);
-        let fs = xa_air_v_param_facts(p);
-        let add_p = (
-            pairp(iv) &&
-            (
-                (xa_air_v_param_type(p).to_string() == "val") &&
-                (
-                    (head(iv) == tail(iv)) &&
-                    ((xa_air_opt_kb_and(head(iv), 7) == 0) && (!(al_truthy(&(xa_air_v_has_fact_p(fs, "fix"))))))
-                )
-            )
-        );
-        let np = if al_truthy(&(add_p)) {
-            vec![xa_air_v_param_name(p), xa_air_v_param_type(p), cons("fix", fs)]
-        } else {
-            p
-        };
-        xa_air_opt_kd_stamp_fix_ps(tail(ps), tail(tup), cons(np, acc), (if al_truthy(&(chg)) { chg } else { add_p }))
+        cons(map_put(head(sr), sym("__hrel_ipa__"), hr), tail(sr))
     }
 }
 
-/// Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+/// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
 // local
-fn xa_air_opt_kd_stamp_fix_fn(fn_: Val, tup: Val) -> Val {
-    let blks = xa_air_fn_blocks(fn_);
-    let nb = blks.len();
-    if ((nb == 0) ||
-        al_truthy(&(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, xa_air_fn_blkidx(fn_))))) {
-        fn_
+fn xa_air_opt_kd_base_nm(nm: Val) -> Val {
+    let n = nm.len();
+    if ((n > 5) && al_truthy(&(string_eq_at(nm, al_wrap((n - 5)), "__pwf")))) {
+        (&nm[0..al_wrap((n - 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
-        let b0 = blks[0];
-        let fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn_), tup, None, None);
-        let bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, None, None);
-        if ((!al_truthy(&(tail(fp)))) && (!al_truthy(&(tail(bp))))) {
-            fn_
-        } else {
-            let nb0 = xa_air_mk_blk(
-                0,
-                xa_air_blk_name(b0),
-                head(bp),
-                xa_air_blk_insts(b0),
-                xa_air_blk_term(b0),
-                xa_air_blk_attrs(b0)
-            );
-            let nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put(HashMap::new(), 0, nb0), None);
-            let fn1 = xa_air_mk_fn(
-                xa_air_fn_name(fn_),
-                head(fp),
-                xa_air_fn_rets(fn_),
-                xa_air_fn_effects(fn_),
-                xa_air_fn_caps(fn_),
-                nblks,
-                HashMap::new(),
-                None,
-                HashMap::new(),
-                xa_air_fn_attrs(fn_)
-            );
-            xa_air_opt_rebuild_fn(fn1, nblks)
-        }
+        nm
     }
 }
 
-/// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
+/// Apply `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp and AIR-H relational/range seeds if present) to one AIR-L function `fn`.
 pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
-    if (kd_ctx.is_none() || (tail(kd_ctx).len() == 0)) {
+    if kd_ctx.is_none() {
         fn_
     } else {
         let nm = xa_air_fn_name(fn_).to_string();
-        let tup = if (al_truthy(&(xa_air_opt_kd_mod_local_ok_p(fn_))) &&
-                (!head(kd_ctx).contains_key(nm)) &&
-                tail(kd_ctx).contains_key(nm)) {
-            tail(kd_ctx).get(nm)
-        } else {
-            None
-        };
-        let ok = if pairp(tup) {
-            if (xa_list_len(tup) == xa_list_len(xa_air_fn_params(fn_))) {
-                xa_air_opt_kd_has_nonnil_p(tup)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if (!al_truthy(&(ok))) {
+        let bnm = xa_air_opt_kd_base_nm(nm);
+        let ok_esc = ((!head(kd_ctx).contains_key(nm)) && (!head(kd_ctx).contains_key(bnm)));
+        let ok_ml = (if al_truthy(&(ok_esc)) { xa_air_opt_kd_mod_local_ok_p(fn_) } else { None });
+        let fn1 = if ((!al_truthy(&(ok_ml))) || (tail(kd_ctx).len() == 0) || (!tail(kd_ctx).contains_key(nm))) {
             fn_
         } else {
-            let fn1 = xa_air_opt_kd_fn_seeded(fn_, tup);
-            if al_eq(fn1, fn_) {
-                fn_
-            } else {
-                xa_air_opt_kd_stamp_fix_fn(fn1, tup)
+            {
+                let tup = tail(kd_ctx).get(nm);
+                if (pairp(tup) &&
+                    (xa_list_len(tup) == xa_list_len(xa_air_fn_params(fn_))) &&
+                    al_truthy(&(xa_air_opt_kd_has_nonnil_p(tup)))) {
+                    let f0 = xa_air_opt_kd_fn_seeded(fn_, tup);
+                    if al_eq(f0, fn_) {
+                        fn_
+                    } else {
+                        xa_air_opt_kd_stamp_fix_fn(f0, tup)
+                    }
+                } else {
+                    fn_
+                }
             }
+        };
+        let hr = if (al_truthy(&(ok_esc)) && (al_truthy(&(ok_ml)) || (!(nm == bnm)))) {
+            head(kd_ctx).get(sym("__hrel_ipa__"))
+        } else {
+            None
+        };
+        if hr.is_none() {
+            fn1
+        } else {
+            xa_air_ipa_hrel_apply_one(fn1, bnm, hr)
         }
     }
 }
@@ -5049,6 +5006,262 @@ fn xa_air_opt_kd_st_hoist_sub64_ok() -> Val {
     } else {
         let fn0 = head(xa_air_mod_funcs(tail(p1)));
         (al_eq(xa_air_opt_l_hoist_imm64_fn(fn0), fn0) && al_eq(xa_be_a64_hoist_loop_consts(fn0), fn0))
+    }
+}
+
+/// Meet two relational `len-sub` entries `(s_idx . K)` (`nil` = top, `'bot` = conflict).
+// local
+fn xa_air_ipa_lsub_meet(old: Val, new: Val) -> Val {
+    if old.is_none() {
+        new
+    } else if (al_eq(old, sym("bot")) || al_eq(new, sym("bot"))) {
+        sym("bot")
+    } else if (pairp(old) && pairp(new) && (head(old) == head(new))) {
+        cons(head(old), (if (tail(old) < tail(new)) { tail(old) } else { tail(new) }))
+    } else {
+        sym("bot")
+    }
+}
+
+/// Find arg index `si` in `args` whose `ref:` root in `st` equals `rv`, or -1.
+// local
+fn xa_air_ipa_lsub_find_ref(args: Val, si: i64, rv: Val, st: Val) -> Val {
+    if args.is_none() {
+        -1
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+        (xa_air_opt_dp_ref_get(xa_air_v_op_arg1(head(args)), st) == rv)) {
+        si
+    } else {
+        xa_air_ipa_lsub_find_ref(tail(args), al_wrap((si + 1)), rv, st)
+    }
+}
+
+/// Merge one call/tailcall site's `lbv:` bounds into candidate `tgt` (and its wproof partner if any).
+// local
+fn xa_air_ipa_lsub_merge_args(tgt: Val, all_args: Val, rem: Val, j: i64, st: Val, nrel: Val, chg: Val) -> Val {
+    if rem.is_none() {
+        cons(nrel, chg)
+    } else {
+        let a = head(rem);
+        let k = concat(tgt, ":", j.to_string());
+        let old = nrel.get(k);
+        let lbv = if al_eq(xa_air_v_op_tag(a), sym("var")) {
+            st.get(concat("lbv:", xa_air_v_op_arg1(a)))
+        } else {
+            None
+        };
+        let si = (if pairp(lbv) { xa_air_ipa_lsub_find_ref(all_args, 0, head(lbv), st) } else { -1 });
+        let nv = if al_eq(lbv, sym("top")) {
+            old
+        } else {
+            xa_air_ipa_lsub_meet(old, (if (si >= 0) { cons(si, tail(lbv)) } else { sym("bot") }))
+        };
+        let c1 = (!(old == nv));
+        xa_air_ipa_lsub_merge_args(tgt, all_args, tail(rem), al_wrap((j + 1)), st, (if al_truthy(&(c1)) { map_put(nrel, k, nv) } else { nrel }), (if al_truthy(&(chg)) { chg } else { c1 }))
+    }
+}
+
+/// Public site merger for relational `len-sub` IPA (`xa-air-ipa-lsub-mod` and `xa-air-ipa-hrel-mod`).
+pub fn xa_air_ipa_lsub_site(tgt: Val, args: Val, cands: Val, st: Val, nrel: Val, chg: Val) -> Val {
+    let r1 = if cands.contains_key(tgt) {
+        xa_air_ipa_lsub_merge_args(tgt, args, args, 0, st, nrel, chg)
+    } else {
+        cons(nrel, chg)
+    };
+    let pt = xa_air_wproof_partner(tgt);
+    if ((!pt.is_none()) && cands.contains_key(pt)) {
+        xa_air_ipa_lsub_merge_args(pt, args, args, 0, st, head(r1), tail(r1))
+    } else {
+        r1
+    }
+}
+
+/// Seed block-0 `lbv:` entries for candidate `fn` from `rel-m` (`top-p` seeds unseen fixnum params as `'top` during fixpoint).
+pub fn xa_air_ipa_lsub_seed_ps(nm: Val, ps: Val, j: i64, all_ps: Val, rel_m: Val, top_p: Val, st: Val) -> Val {
+    if ps.is_none() {
+        st
+    } else {
+        let p = head(ps);
+        let pn = xa_air_v_param_name(p);
+        let v = rel_m.get(concat(nm, ":", j.to_string()));
+        let fix_p = xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix");
+        let sp = if (al_truthy(&(fix_p)) && pairp(v) && (head(v) >= 0) && (head(v) < xa_list_len(all_ps))) {
+            nth(head(v), all_ps)
+        } else {
+            None
+        };
+        let ok = if (!sp.is_none()) {
+            {
+                let sfs = xa_air_v_param_facts(sp);
+                al_or(xa_air_opt_licm_str_kind_p(sfs), || xa_air_opt_licm_pvec_kind_p(sfs))
+            }
+        } else {
+            None
+        };
+        let st1 = (if al_truthy(&(ok)) { map_put(st, concat("lbv:", pn), cons(xa_air_v_param_name(sp), tail(v))) } else { (if (al_truthy(&(top_p)) && al_truthy(&(fix_p)) && v.is_none()) { map_put(st, concat("lbv:", pn), sym("top")) } else { st }) });
+        xa_air_ipa_lsub_seed_ps(nm, tail(ps), al_wrap((j + 1)), all_ps, rel_m, top_p, st1)
+    }
+}
+
+/// Transfer instructions of one block for relational `len-sub` IPA.
+// local
+fn xa_air_ipa_lsub_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, st: Val, nrel: Val, chg: Val) -> Val {
+    if (i >= n) {
+        vec![st, nrel, chg]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let dsts = xa_air_inst_dsts(ins);
+        let one = (pairp(dsts) && tail(dsts).is_none());
+        let d0 = (if al_truthy(&(one)) { xa_air_v_dst_name(head(dsts)) } else { None });
+        let dty = (if al_truthy(&(one)) { xa_air_v_dst_type(head(dsts)).to_string() } else { "" });
+        let st1 = (if (!al_truthy(&(one))) { st } else { (if ((op == "h.refine") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { {
+            let av = xa_air_v_op_arg1(head(args));
+            let s1 = map_put(st, concat("ref:", d0), xa_air_opt_dp_ref_get(av, st));
+            let lb = st.get(concat("lbv:", av));
+            if lb.is_none() {
+                s1
+            } else {
+                map_put(s1, concat("lbv:", d0), lb)
+            }
+        } } else { xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, st) }) });
+        let mr = if (((op == "call") || (op == "call.u")) &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_ipa_lsub_site(xa_air_v_op_arg1(head(args)).to_string(), tail(args), cands, st1, nrel, chg)
+        } else {
+            cons(nrel, chg)
+        };
+        xa_air_ipa_lsub_insts(insts, al_wrap((i + 1)), n, valtbl, cands, st1, head(mr), tail(mr))
+    }
+}
+
+/// Whole-module relational `len-sub` IPA fixpoint (`lim <= len(s) - K`, `0 <= K <= 64`) over non-escaping `cands`.
+pub fn xa_air_ipa_lsub_mod(fns: Val, pris: Val, cands: Val) -> Val {
+    xa_air_ipa_lsub_fp(fns, pris, cands, HashMap::new(), 0)
+}
+
+/// Iterates AIR-L inter-procedural `len(s) - K` relational fixpoint (fail-closed at 12 rounds).
+// local
+fn xa_air_ipa_lsub_fp(fns: Val, pris: Val, cands: Val, rel_m: Val, rnd: i64) -> Val {
+    if (rnd >= 12) {
+        HashMap::new()
+    } else {
+        let r = xa_air_ipa_lsub_round(fns, pris, cands, rel_m, rel_m, None);
+        if al_truthy(&(tail(r))) {
+            xa_air_ipa_lsub_fp(fns, pris, cands, head(r), al_wrap((rnd + 1)))
+        } else {
+            head(r)
+        }
+    }
+}
+
+/// Runs one whole-module AIR-L `len(s) - K` propagation round across all functions.
+// local
+fn xa_air_ipa_lsub_round(fns: Val, pris: Val, cands: Val, rel_m: Val, nrel: Val, chg: Val) -> Val {
+    if fns.is_none() {
+        cons(nrel, chg)
+    } else {
+        let fn_ = head(fns);
+        let pi = pris.get(xa_air_fn_name(fn_).to_string());
+        let blks = xa_air_fn_blocks(fn_);
+        let pc = if pi.is_none() {
+            None
+        } else {
+            xa_air_opt_l_dp_pred_counts(blks, 0, blks.len(), xa_air_fn_blkidx(fn_), HashMap::new())
+        };
+        let r = if pi.is_none() {
+            cons(nrel, chg)
+        } else {
+            xa_air_ipa_lsub_rpo(fn_, nth(0, pi), pi, pc, cands, rel_m, HashMap::new(), nrel, chg)
+        };
+        xa_air_ipa_lsub_round(tail(fns), pris, cands, rel_m, head(r), tail(r))
+    }
+}
+
+/// Merges any terminator edges (`jump`/`br`/`switch`) targeting block 0 (`b0n`) into `rel-m` for candidate `nm`.
+// local
+fn xa_air_ipa_lsub_b0_ops(ops: Val, nm: Val, b0n: Val, cands: Val, st: Val, nrel: Val, chg: Val) -> Val {
+    if ops.is_none() {
+        cons(nrel, chg)
+    } else {
+        let op = head(ops);
+        let tg = xa_air_v_op_tag(op);
+        if (al_eq(tg, sym("blk-ref")) && (xa_air_v_op_arg1(op).to_string() == b0n)) {
+            let r = xa_air_ipa_lsub_site(nm, xa_air_v_op_arg2(op), cands, st, nrel, chg);
+            xa_air_ipa_lsub_b0_ops(tail(ops), nm, b0n, cands, st, head(r), tail(r))
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_ipa_lsub_b0_ops(cons(nth(2, op), tail(ops)), nm, b0n, cands, st, nrel, chg)
+        } else {
+            xa_air_ipa_lsub_b0_ops(tail(ops), nm, b0n, cands, st, nrel, chg)
+        }
+    }
+}
+
+/// Propagates `len(s) - K` relational facts across one function's RPO blocks, call sites, and block-0 back-edges.
+// local
+fn xa_air_ipa_lsub_rpo(fn_: Val, rpo: Val, pi: Val, pred_cnt: Val, cands: Val, rel_m: Val, ex_m: Val, nrel: Val, chg: Val) -> Val {
+    if rpo.is_none() {
+        cons(nrel, chg)
+    } else {
+        let b = head(rpo);
+        let blks = xa_air_fn_blocks(fn_);
+        let blk = al_vec_ref(blks, b);
+        let bn = xa_air_blk_name(blk).to_string();
+        let b0n = xa_air_blk_name(blks[0]).to_string();
+        let idom = nth(1, pi);
+        let be_m = nth(2, pi);
+        let it = nth(3, pi);
+        let nm = xa_air_fn_name(fn_).to_string();
+        let bad = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), || it.contains_key(bn));
+        let d = (if ((b > 0) && (!al_truthy(&(bad)))) { idom.get(b) } else { None });
+        let st0 = (if al_truthy(&(bad)) { HashMap::new() } else { (if (b == 0) { if cands.contains_key(nm) {
+            xa_air_ipa_lsub_seed_ps(nm, xa_air_blk_params(blk), 0, xa_air_blk_params(blk), rel_m, true, HashMap::new())
+        } else {
+            HashMap::new()
+        } } else { (if d.is_none() { HashMap::new() } else { {
+            let dst = {
+                let v = ex_m.get(d);
+                if v.is_none() {
+                    HashMap::new()
+                } else {
+                    v
+                }
+            };
+            let bps = xa_air_blk_params(blk);
+            let ea = (if pairp(bps) { xa_air_opt_dp_pred_eargs(d, bn, blks) } else { None });
+            let aps = (if pairp(ea) { xa_air_ipa_lsub_preds(blks, 0, blks.len(), bn, None) } else { None });
+            let pc_ok = (pairp(aps) && (pred_cnt.get(b) == xa_list_len(aps)));
+            if (pairp(ea) && al_truthy(&(pc_ok)) && tail(aps).is_none()) {
+                xa_air_opt_dp_bind_rel(bps, ea, 0, None, bn, blks, dst, dst)
+            } else if (pairp(ea) &&
+                al_truthy(&(pc_ok)) &&
+                be_m.contains_key(b) &&
+                al_truthy(&(xa_air_opt_l_dp_all_entry_or_be_p(aps, d, b, idom)))) {
+                xa_air_opt_dp_bind_rel(bps, ea, 0, xa_air_opt_l_dp_back_preds(aps, d, None), bn, blks, dst, dst)
+            } else {
+                dst
+            }
+        } }) }) });
+        let ir = xa_air_ipa_lsub_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), xa_air_fn_valtbl(fn_), cands, st0, nrel, chg);
+        let tm = xa_air_blk_term(blk);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let tas = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let mr = (if (((top == "tailcall") || (top == "tailcall.u")) &&
+            pairp(tas) &&
+            al_eq(xa_air_v_op_tag(head(tas)), sym("imm-sym"))) { xa_air_ipa_lsub_site(xa_air_v_op_arg1(head(tas)).to_string(), tail(tas), cands, nth(0, ir), nth(1, ir), nth(2, ir)) } else { (if (cands.contains_key(nm) && ((top == "jump") || (top == "br") || (top == "switch"))) { xa_air_ipa_lsub_b0_ops(tas, nm, b0n, cands, nth(0, ir), nth(1, ir), nth(2, ir)) } else { cons(nth(1, ir), nth(2, ir)) }) });
+        xa_air_ipa_lsub_rpo(fn_, tail(rpo), pi, pred_cnt, cands, rel_m, map_put(ex_m, b, nth(0, ir)), head(mr), tail(mr))
+    }
+}
+
+/// Builds block predecessor-count map for single-predecessor relational inheritance.
+// local
+fn xa_air_ipa_lsub_preds(blks: Val, b: i64, nb: i64, bn: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        xa_air_ipa_lsub_preds(blks, al_wrap((b + 1)), nb, bn, (if (xa_air_opt_dp_pred_eargs(b, bn, blks)).is_none() { acc } else { cons(b, acc) }))
     }
 }
 

@@ -7957,6 +7957,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     xav_default_cfg()
   );
   const auto c16 = xav_parse_args_loop(sexp("--strict-unpriv", "--allow-priv-isa"), xav_default_cfg());
+  const auto c17 = xav_parse_args_loop(sexp("--jobs", "2305843009213693953"), xav_default_cfg());
+  const auto c18 = xav_parse_args_loop(sexp("--jobs", "99999999999999999999999"), xav_default_cfg());
+  const auto c19 = xav_parse_args_loop(sexp("--jobs", "8"), xav_default_cfg());
   if (al_truthy(al_head(c1))) {
     return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed";
   } else if (al_truthy(al_head(c2))) {
@@ -7991,6 +7994,12 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
   } else if (al_truthy(al_head(c16))) {
     return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed";
+  } else if (al_truthy(al_head(c17))) {
+    return "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed";
+  } else if (al_truthy(al_head(c18))) {
+    return "cli-jobs failed: huge --jobs unexpectedly parsed";
+  } else if (al_is_null(al_head(c19)) || (!(al_get(al_tail(c19), "jobs") == int64_t{8}))) {
+    return "cli-jobs failed: valid --jobs 8 rejected";
   } else {
     return std::nullopt;
   }

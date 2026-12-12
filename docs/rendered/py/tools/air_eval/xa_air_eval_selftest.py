@@ -8,6 +8,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -452,7 +453,25 @@ def xaire_tests_22_audit(acc: XaaeStList) -> XaaeStList:
 def xaire_tests_23_vred(acc: XaaeStList) -> XaaeStList:
     m68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))"
     m68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))"
-    __th_1 = acc
+    f_big = xaire_parse_cli(["--fuel", "99999999999999999999999"], xaire_default_cfg())
+    f_ovf = xaire_parse_cli(["--fuel", "1152921504606846976"], xaire_default_cfg())
+    f_neg = xaire_parse_cli(["--fuel", "-5"], xaire_default_cfg())
+    f_ok = xaire_parse_cli(["--fuel", "1000"], xaire_default_cfg())
+    cli_ok = (
+        (
+            (
+                (al_bool(al_num_eq(tail(f_ok).get("fuel"), 1000)) if al_truthy(head(f_ok)) else None)
+                if (head(f_neg) is None)
+                else None
+            )
+            if (head(f_ovf) is None)
+            else None
+        )
+        if (head(f_big) is None)
+        else None
+    )
+    acc_2 = cons(["68c.cli_fuel_bigint_reject", cli_ok, ("ok" if al_truthy(cli_ok) else "bad"), "ok"], acc)
+    __th_1 = acc_2
     __th_2 = xaire_st_check("68a.vreduce_nan_minmax", m68a, "xa_main", None, 10000, None, sym("done"), "2", __th_1)
     return xaire_st_check("68b.vreduce_f32_single_round", m68b, "xa_main", None, 10000, None, sym("done"), "16777218", __th_2)
 

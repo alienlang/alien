@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4745,7 +4745,6 @@ func xaAirDbpRwBlks(blks any, b int64, nb int64, dropM any, acc any) any {
 }
 
 // Collect incoming edges to target block `hname`: returns list of `(from-bid . arg-at-pos)`.
-// local
 func xaAirUivInEdges(blks any, b int64, nb int64, hname any, pos int64, acc any) any {
 	if (b >= nb) {
 		return reverse(acc)
@@ -4973,13 +4972,20 @@ func xaAirUivChkInsts(insts any, i int64, n int64, iv any, ivBits any, backVar a
 				sars,
 			)
 		} else if (alTruthy(one) &&
-			alEqual(op, "l.sub") &&
-			pairp(args) &&
-			pairp(alTail(args)) &&
-			alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
-			alEqual(xaAirVOpArg1(nth(0, args)), ivBits) &&
-			alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
-			(xaAirVOpArg1(nth(1, args)) == 8)) {
+			((alEqual(op, "l.sub") &&
+					pairp(args) &&
+					pairp(alTail(args)) &&
+					alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(0, args)), ivBits) &&
+					alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
+					(xaAirVOpArg1(nth(1, args)) == 8)) ||
+				(alEqual(op, "l.add") &&
+					pairp(args) &&
+					pairp(alTail(args)) &&
+					alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(0, args)), ivBits) &&
+					alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(1, args)), ivBits)))) {
 			return xaAirUivChkInsts(
 				insts,
 				alWrap((i + 1)),
@@ -4990,7 +4996,7 @@ func xaAirUivChkInsts(insts any, i int64, n int64, iv any, ivBits any, backVar a
 				valtbl,
 				blks,
 				stepOp,
-				alCons(d0, sub8M),
+				alCons(alCons(d0, func() any { if alEqual(op, "l.add") { return alSym("dbl") }; return alSym("sub1") }()), sub8M),
 				cmps,
 				sars,
 			)
@@ -5053,6 +5059,27 @@ func xaAirUivChkInsts(insts any, i int64, n int64, iv any, ivBits any, backVar a
 	}
 }
 
+// Lookup `vn` in `sub8-m` alist `((name . kind) ...)`, returning `'sub1`/`'dbl` or nil.
+// local
+func xaAirUivSub8Kind(vn any, sub8M any) any {
+	if (sub8M == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(sub8M)), vn) {
+		return alTail(alHead(sub8M))
+	} else {
+		return xaAirUivSub8Kind(vn, alTail(sub8M))
+	}
+}
+
+// local
+func xaAirUivSub8Names(sub8M any, acc any) any {
+	if (sub8M == nil) {
+		return acc
+	} else {
+		return xaAirUivSub8Names(alTail(sub8M), alCons(alHead(alHead(sub8M)), acc))
+	}
+}
+
 // Verify that every use of each `sub8` temp in `sub8-m` is strictly `(l.sar sub8 3)` (no other uses).
 // local
 func xaAirUivCheckSub8s(blks any, b int64, nb int64, sub8M any, sarM any) any {
@@ -5067,7 +5094,7 @@ func xaAirUivCheckSub8s(blks any, b int64, nb int64, sub8M any, sarM any) any {
 		} else {
 			tm := xaAirBlkTerm(blk)
 			targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
-			if alTruthy(xaAirUivAnyInOpsP(targs, sub8M)) {
+			if alTruthy(xaAirUivAnyInOpsP(targs, xaAirUivSub8Names(sub8M, nil))) {
 				return nil
 			} else {
 				return xaAirUivCheckSub8s(blks, alWrap((b + 1)), nb, sub8M, r)
@@ -5098,7 +5125,8 @@ func xaAirUivChkSub8Insts(insts any, i int64, n int64, sub8M any, sarM any) any 
 		op := alStr(xaAirInstOp(ins))
 		args := xaAirInstArgs(ins)
 		dsts := xaAirInstDsts(ins)
-		if (!(alTruthy(xaAirUivAnyInOpsP(args, sub8M)))) {
+		snames := xaAirUivSub8Names(sub8M, nil)
+		if (!(alTruthy(xaAirUivAnyInOpsP(args, snames)))) {
 			return xaAirUivChkSub8Insts(insts, alWrap((i + 1)), n, sub8M, sarM)
 		} else if (pairp(dsts) &&
 			(alTail(dsts) == nil) &&
@@ -5106,7 +5134,7 @@ func xaAirUivChkSub8Insts(insts any, i int64, n int64, sub8M any, sarM any) any 
 			pairp(args) &&
 			pairp(alTail(args)) &&
 			alEq(xaAirVOpTag(nth(0, args)), alSym("var")) &&
-			alTruthy(xaAirH2lBceMemP(xaAirVOpArg1(nth(0, args)), sub8M)) &&
+			(!(xaAirUivSub8Kind(xaAirVOpArg1(nth(0, args)), sub8M) == nil)) &&
 			alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
 			(xaAirVOpArg1(nth(1, args)) == 3)) {
 			return xaAirUivChkSub8Insts(
@@ -5114,7 +5142,7 @@ func xaAirUivChkSub8Insts(insts any, i int64, n int64, sub8M any, sarM any) any 
 				alWrap((i + 1)),
 				n,
 				sub8M,
-				alPut(sarM, xaAirVDstName(alHead(dsts)), true),
+				alPut(sarM, xaAirVDstName(alHead(dsts)), xaAirUivSub8Kind(xaAirVOpArg1(nth(0, args)), sub8M)),
 			)
 		} else {
 			return nil
@@ -5194,9 +5222,21 @@ func xaAirUivSrcRng(src any, valtbl any) any {
 	}
 }
 
-// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
+// True when alist `sub8-m` contains any `'dbl` `(l.add iv-bits iv-bits)` entry.
 // local
-func xaAirUivNowrapP(ivFs any, stepSrc any, valtbl any) any {
+func xaAirUivHasDblP(sub8M any) any {
+	if (sub8M == nil) {
+		return nil
+	} else if alEq(alTail(alHead(sub8M)), alSym("dbl")) {
+		return true
+	} else {
+		return xaAirUivHasDblP(alTail(sub8M))
+	}
+}
+
+// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, `iv - step`, and (when `has-dbl`) 64-bit `2 * (iv * 8)` (`|iv| <= 2^59 - 1`).
+// local
+func xaAirUivNowrapP(ivFs any, stepSrc any, valtbl any, hasDbl any) any {
 	ir := xaAirOptKbParamRng(ivFs)
 	sr := xaAirUivSrcRng(stepSrc, valtbl)
 	return (pairp(ir) &&
@@ -5205,7 +5245,9 @@ func xaAirUivNowrapP(ivFs any, stepSrc any, valtbl any) any {
 		((alHead(ir) + alHead(sr)) >= -576460752303423488) &&
 		((alTail(ir) + alTail(sr)) <= 576460752303423487) &&
 		((alHead(ir) - alTail(sr)) >= -576460752303423488) &&
-		((alTail(ir) - alHead(sr)) <= 576460752303423487))
+		((alTail(ir) - alHead(sr)) <= 576460752303423487) &&
+		((!alTruthy(hasDbl)) ||
+			((alHead(ir) >= -576460752303423487) && (alTail(ir) <= 576460752303423487))))
 }
 
 // True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
@@ -5308,7 +5350,7 @@ func xaAirUivRwInsts(insts any, i int64, n int64, ivBits any, ivU any, addVar an
 		one := (pairp(dsts) && (alTail(dsts) == nil))
 		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 		if (alTruthy(one) &&
-			(alEqual(d0, ivBits) || alEqual(d0, backVar) || alTruthy(xaAirH2lBceMemP(d0, sub8M)))) {
+			(alEqual(d0, ivBits) || alEqual(d0, backVar) || (!(xaAirUivSub8Kind(d0, sub8M) == nil)))) {
 			return xaAirUivRwInsts(
 				insts,
 				alWrap((i + 1)),
@@ -5347,12 +5389,22 @@ func xaAirUivRwInsts(insts any, i int64, n int64, ivBits any, ivU any, addVar an
 				alCons(nins, acc),
 			)
 		} else if (alTruthy(one) && (!(alGet(sarM, d0) == nil))) {
+			sk := alGet(sarM, d0)
 			nins := func() any {
-				if alEq(alGet(sarM, d0), alSym("id")) {
+				if alEq(sk, alSym("id")) {
 					return xaAirMkInst(
 						dsts,
 						"l.or",
 						[]any{[]any{alSym("var"), ivU}, []any{alSym("imm-i"), 0}},
+						nil,
+						xaAirInstSrc(ins),
+						nil,
+					)
+				} else if alEq(sk, alSym("dbl")) {
+					return xaAirMkInst(
+						dsts,
+						"l.add",
+						[]any{[]any{alSym("var"), ivU}, []any{alSym("var"), ivU}},
 						nil,
 						xaAirInstSrc(ins),
 						nil,
@@ -5425,7 +5477,6 @@ func xaAirUivRwInsts(insts any, i int64, n int64, ivBits any, ivU any, addVar an
 }
 
 // Replace element at 0-based index `pos` in list `xs` with `v`.
-// local
 func xaAirUivSetNth(xs any, pos int64, v any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -5492,7 +5543,6 @@ func xaAirUivRwTops(ops any, hname any, pos int64, newOp any, acc any) any {
 }
 
 // Collect all variable names referenced inside relational facts across `fn` (params + insts).
-// local
 func xaAirUivFactRefs(fn any, blks any, b int64, nb int64, acc any) any {
 	if (b >= nb) {
 		return acc
@@ -5585,8 +5635,11 @@ func xaAirUivTryParam(fn any, blks any, hbid any, preBid any, pos int64, valtbl 
 				if ((sarM == nil) ||
 					(stepSrc == nil) ||
 					(limR == nil) ||
-					(!(alTruthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl)))) ||
-					(!(alTruthy(xaAirUivNoFactRefsP(alCons(iv, alCons(ivBits, alCons(addVar, alCons(backVar, sub8M)))), frefs)))) ||
+					(!(alTruthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl, xaAirUivHasDblP(sub8M))))) ||
+					(!(alTruthy(xaAirUivNoFactRefsP(
+						alCons(iv, alCons(ivBits, alCons(addVar, alCons(backVar, xaAirUivSub8Names(sub8M, nil))))),
+						frefs,
+					)))) ||
 					(!(alTruthy(xaAirUivFreshNamesP(iv, alTail(limR), valtbl)))) ||
 					(!(alTruthy(xaAirUivSingleUseP(blks, 0, alLen(blks), addVar, backVar, 0, 0))))) {
 					return nil
@@ -5656,7 +5709,6 @@ func xaAirUivFreshLimsP(iv any, lims any, k int64, valtbl any) any {
 }
 
 // Find the single `l.val.bits(iv)` instruction defining `iv-bits` in `insts`.
-// local
 func xaAirUivFindVbits(insts any, i int64, n int64, iv any) any {
 	if (i >= n) {
 		return nil

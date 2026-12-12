@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 4 structs | 0 effectful]
+// [Alien pure view (ts) | 90 fns, 5 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1093,31 +1093,42 @@ export namespace acr_proto {
     }
   }
 
-  /** Decode one field value given validated field number and wire type and tail-continue msg loop. */
+  /**
+   * Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+   * stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+   */
+  export type PbFieldRes = { tag: "PbFieldOk"; field: ProtoField; next: bigint } | { tag: "PbFieldErr"; err: string };
+  export function PbFieldOk(field: ProtoField, next: bigint): PbFieldRes { return { tag: "PbFieldOk", field, next }; }
+  export function PbFieldErr(err: string): PbFieldRes { return { tag: "PbFieldErr", err }; }
+
+  /** Decode one field value given validated field number and wire type, returning PbFieldRes. */
   // local
-  function decodeFieldAndContinue(buf: string, n: bigint, pos: bigint, fnum: bigint, wtype: bigint, count: bigint, acc: readonly ProtoField[]): Result<readonly ProtoField[], string> {
+  function decodeFieldValue(buf: string, n: bigint, pos: bigint, fnum: bigint, wtype: bigint): PbFieldRes {
     if ((wtype === 0n)) {
       if ((pos >= n)) {
-        return err("varint: truncated input");
+        return PbFieldErr("varint: truncated input");
       } else {
         const b0 = al_at(buf, pos);
         if ((b0 < 128n)) {
-          return decodeMsgLoop(buf, n, al_wrap((pos + 1n)), al_wrap((count + 1n)), cons(makeProtofield(fnum, 0n, PbVarint(makeProtou64(0n, b0))), acc));
+          return PbFieldOk(makeProtofield(fnum, 0n, PbVarint(makeProtou64(0n, b0))), al_wrap((pos + 1n)));
         } else {
           const p1 = al_wrap((pos + 1n));
           if ((p1 >= n)) {
-            return err("varint: truncated input");
+            return PbFieldErr("varint: truncated input");
           } else {
             const b1 = al_at(buf, p1);
             if ((b1 < 128n)) {
-              return decodeMsgLoop(buf, n, al_wrap((pos + 2n)), al_wrap((count + 1n)), cons(makeProtofield(fnum, 0n, PbVarint(makeProtou64(0n, ((b0 & 127n) | al_wrap((b1 << 7n)))))), acc));
+              return PbFieldOk(
+                makeProtofield(fnum, 0n, PbVarint(makeProtou64(0n, ((b0 & 127n) | al_wrap((b1 << 7n)))))),
+                al_wrap((pos + 2n))
+              );
             } else {
               const __xar_m = protoDecodeVarintU64(buf, pos);
               if (false) {
-                return err(e);
+                return PbFieldErr(e);
               }
               if (false) {
-                return decodeMsgLoop(buf, n, tail(p), al_wrap((count + 1n)), cons(makeProtofield(fnum, 0n, PbVarint(head(p))), acc));
+                return PbFieldOk(makeProtofield(fnum, 0n, PbVarint(head(p))), tail(p));
               }
               return null;
             }
@@ -1126,41 +1137,41 @@ export namespace acr_proto {
       }
     } else if ((wtype === 1n)) {
       if ((!(al_truthy(spanOk(pos, 8n, n))))) {
-        return err("fixed64: truncated input");
+        return PbFieldErr("fixed64: truncated input");
       } else {
         const lo = bytesU32At(buf, pos);
         const hi = bytesU32At(buf, al_wrap((pos + 4n)));
-        return decodeMsgLoop(buf, n, al_wrap((pos + 8n)), al_wrap((count + 1n)), cons(makeProtofield(fnum, 1n, PbFixed64(makeProtou64(hi, lo))), acc));
+        return PbFieldOk(makeProtofield(fnum, 1n, PbFixed64(makeProtou64(hi, lo))), al_wrap((pos + 8n)));
       }
     } else if ((wtype === 2n)) {
       if ((pos >= n)) {
-        return err("varint: truncated input");
+        return PbFieldErr("varint: truncated input");
       } else {
         const b0 = al_at(buf, pos);
         if ((b0 < 128n)) {
           const start = al_wrap((pos + 1n));
           const end = al_wrap((start + b0));
           if ((end > n)) {
-            return err("proto: truncated length-delimited field");
+            return PbFieldErr("proto: truncated length-delimited field");
           } else {
-            return decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(makeProtofield(fnum, 2n, PbBytes(al_sub(buf, start, end))), acc));
+            return PbFieldOk(makeProtofield(fnum, 2n, PbBytes(al_sub(buf, start, end))), end);
           }
         } else {
           const __xar_m = protoDecodeVarintU64(buf, pos);
           if (false) {
-            return err(e);
+            return PbFieldErr(e);
           }
           if (false) {
             const u = head(p);
             const start = tail(p);
             if (((!(protou64Hi(u) === 0n)) || (protou64Lo(u) > 16777216n))) {
-              return err("proto: length-delimited field exceeds 16 MiB bound");
+              return PbFieldErr("proto: length-delimited field exceeds 16 MiB bound");
             } else {
               const end = al_wrap((start + protou64Lo(u)));
               if ((end > n)) {
-                return err("proto: truncated length-delimited field");
+                return PbFieldErr("proto: truncated length-delimited field");
               } else {
-                return decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(makeProtofield(fnum, 2n, PbBytes(al_sub(buf, start, end))), acc));
+                return PbFieldOk(makeProtofield(fnum, 2n, PbBytes(al_sub(buf, start, end))), end);
               }
             }
           }
@@ -1169,18 +1180,19 @@ export namespace acr_proto {
       }
     } else if ((wtype === 5n)) {
       if ((!(al_truthy(spanOk(pos, 4n, n))))) {
-        return err("fixed32: truncated input");
+        return PbFieldErr("fixed32: truncated input");
       } else {
-        return decodeMsgLoop(buf, n, al_wrap((pos + 4n)), al_wrap((count + 1n)), cons(makeProtofield(fnum, 5n, PbFixed32(bytesU32At(buf, pos))), acc));
+        return PbFieldOk(makeProtofield(fnum, 5n, PbFixed32(bytesU32At(buf, pos))), al_wrap((pos + 4n)));
       }
     } else {
-      return err("proto: unsupported wire type");
+      return PbFieldErr("proto: unsupported wire type");
     }
   }
 
   /**
    * Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-   * single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+   * single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+   * (O(1) stack on Wasm32 --wasm-no-tail-call).
    */
   // local
   function decodeMsgLoop(buf: string, n: bigint, pos: bigint, count: bigint, acc: readonly ProtoField[]): Result<readonly ProtoField[], string> {
@@ -1200,7 +1212,17 @@ export namespace acr_proto {
         } else if (((!(wtype === 0n)) && (!(wtype === 1n)) && (!(wtype === 2n)) && (!(wtype === 5n)))) {
           return err("tag: invalid wire type");
         } else {
-          return decodeFieldAndContinue(buf, n, al_wrap((pos + 1n)), fnum, wtype, count, acc);
+          const __xar_m = decodeFieldValue(buf, n, al_wrap((pos + 1n)), fnum, wtype);
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PbFieldErr")) {
+            const e = __xar_m.err;
+            return err(e);
+          }
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PbFieldOk")) {
+            const fld = __xar_m.field;
+            const nxt = __xar_m.next;
+            return decodeMsgLoop(buf, n, nxt, al_wrap((count + 1n)), cons(fld, acc));
+          }
+          return null;
         }
       } else {
         const __xar_m = protoDecodeTag(buf, pos);
@@ -1208,7 +1230,17 @@ export namespace acr_proto {
           return err(e);
         }
         if (false) {
-          return decodeFieldAndContinue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc);
+          const __xar_m_2 = decodeFieldValue(buf, n, tail(tp), head(head(tp)), tail(head(tp)));
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "PbFieldErr")) {
+            const e = __xar_m_2.err;
+            return err(e);
+          }
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "PbFieldOk")) {
+            const fld = __xar_m_2.field;
+            const nxt = __xar_m_2.next;
+            return decodeMsgLoop(buf, n, nxt, al_wrap((count + 1n)), cons(fld, acc));
+          }
+          return null;
         }
         return null;
       }

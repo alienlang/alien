@@ -2529,7 +2529,7 @@ fun xaeT18bDynNom(tname: String): String {
 fun xaeT18bDynUnnom(s: String): String {
     val c = if (s.length > 2L && s[0] == 124L) stringFind(s, ":", 1L) else -1L
     val n = if (c > 1L) xaeParseUintLoop(s, 1L, c, 0L) else -1L
-    if (n >= 0L && (c + (1L + n)) <= s.length) {
+    if (n >= 0L && n <= (s.length - (c + 1L))) {
         return sub(s, c + 1L, c + (1L + n))
     } else {
         return s

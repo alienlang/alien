@@ -2279,14 +2279,19 @@ export function xaeFix64p(v: unknown): unknown {
   );
 }
 
-/** Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits. */
+/** Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow. */
 export function xaeParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
   if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return xaeParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return -1n;
+      } else {
+        return xaeParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return -1n;
     }

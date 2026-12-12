@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3815,7 +3815,16 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
         al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
         (xa_be_x64_fr_alloca_base(fr) < 0) ||
         pairp(clo_self_vids) ||
-        ((!air_l_fn.is_none()) && (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) ||
+        ((!air_l_fn.is_none()) &&
+            al_truthy(&({
+                let rg = xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0);
+                (
+                    (rg >= 2) &&
+                    (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "raw-mv"))) &&
+                        (rg <= 4) &&
+                        xa_be_x64_fr_saved_roots(fr).is_none()))
+                )
+            }))) ||
         ((!cmod.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))) ||
         al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
         cons(ir, cmod)
@@ -3893,7 +3902,12 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                                 let lv_sp = xa_be_x64_lv_split(ir, None, None, 0, None, None, None, None, None, HashMap::new());
                                 let lv_blks_raw = nth(0, lv_sp);
                                 let lv_l2b = nth(1, lv_sp);
-                                let lv_rmask = (if al_truthy(&(nth(2, lv_sp))) { 61759 } else { 61497 });
+                                let lv_rmask = if (al_truthy(&(nth(2, lv_sp))) ||
+                                        ((!air_l_fn.is_none()) && (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2))) {
+                                    61759
+                                } else {
+                                    61497
+                                };
                                 let lv_blks = if lv_blks_raw.is_none() {
                                     None
                                 } else {
@@ -4990,7 +5004,191 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
                 xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
             }
         } else {
-            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
+            let m = xa_be_x64_pp_try_r2(ins, r1, lt_m, single_ret_p);
+            if (!m.is_none()) {
+                xa_be_x64_pp_raw_loop(tail(m), lt_m, align32_p, single_ret_p, append(head(m), acc))
+            } else {
+                xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
+            }
+        }
+    }
+}
+
+/// True when `tgt` appears at the head of `xs` separated only by labels/alignment/NOP metadata.
+// local
+fn xa_be_x64_pp_lead_lbl_p(xs: Val, tgt: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if ((head(head(xs)) == 0) && (nth(1, head(xs)) == tgt)) {
+        true
+    } else if ((head(head(xs)) == 0) ||
+        (head(head(xs)) == 50) ||
+        (head(head(xs)) == 51) ||
+        (head(head(xs)) == 191)) {
+        xa_be_x64_pp_lead_lbl_p(tail(xs), tgt)
+    } else {
+        None
+    }
+}
+
+/// R2 post-liveness micro-peepholes: returns `(cons rev-emitted rest)` or nil.
+/// Rules (15)-(16) strictly require full 128-bit `op 97` (`movupd-xm` load) and `op 152` (`movapd` move) for EVERY matched
+/// copy (never scalar `op 94`/`95`), guaranteeing bit-for-bit identical 128-bit exit states for both `r` and `xmm15`.
+/// Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
+// local
+fn xa_be_x64_pp_try_r2(ins: Val, r1: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    let op = head(ins);
+    if ((op == 5) &&
+        pairp(r1) &&
+        (head(head(r1)) == 7) &&
+        al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(r1))))) &&
+        al_truthy(&(xa_be_x64_pp_lead_lbl_p(tail(r1), nth(2, ins))))) {
+        cons(vec![vec![5, xa_be_x64_invert_cc(nth(1, ins)), nth(1, head(r1))]], tail(r1))
+    } else if ((op == 94) &&
+        pairp(r1) &&
+        (head(head(r1)) == 90) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins))) {
+        cons(vec![vec![90, nth(1, ins), nth(2, ins)]], tail(r1))
+    } else if ((op == 97) &&
+        (!(nth(1, ins) == 15)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 152) &&
+        (nth(1, head(r1)) == 15) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 152) &&
+        (nth(1, head(tail(r1))) == nth(1, ins)) &&
+        (!(nth(2, head(tail(r1))) == 15)) &&
+        (!(nth(2, head(tail(r1))) == nth(1, ins))) &&
+        pairp(tail(tail(r1))) &&
+        (nth(1, head(tail(tail(r1)))) == nth(1, ins)) &&
+        (nth(2, head(tail(tail(r1)))) == 15) &&
+        al_truthy(&({
+            let xo = head(head(tail(tail(r1))));
+            (
+                (xo == 86) ||
+                (
+                    (xo == 87) ||
+                    ((xo == 88) || ((xo == 89) || ((xo == 99) || ((xo == 100) || ((xo == 194) || (xo == 208))))))
+                )
+            )
+        }))) {
+        cons(vec![vec![op, 15, nth(2, ins), nth(3, ins)]], tail(r1))
+    } else if ((op == 152) &&
+        (!(nth(1, ins) == 15)) &&
+        (!(nth(2, ins) == 15)) &&
+        pairp(r1) &&
+        (head(head(r1)) == 101) &&
+        (nth(1, head(r1)) == nth(1, ins)) &&
+        (nth(2, head(r1)) == nth(1, ins)) &&
+        pairp(tail(r1)) &&
+        (head(head(tail(r1))) == 152) &&
+        (nth(1, head(tail(r1))) == 15) &&
+        (nth(2, head(tail(r1))) == nth(1, ins)) &&
+        pairp(tail(tail(r1))) &&
+        (head(head(tail(tail(r1)))) == 152) &&
+        (nth(1, head(tail(tail(r1)))) == nth(1, ins)) &&
+        (!(nth(2, head(tail(tail(r1)))) == 15)) &&
+        (!(nth(2, head(tail(tail(r1)))) == nth(1, ins))) &&
+        pairp(tail(tail(tail(r1)))) &&
+        (head(head(tail(tail(tail(r1))))) == 100) &&
+        (nth(1, head(tail(tail(tail(r1))))) == nth(1, ins)) &&
+        (nth(2, head(tail(tail(tail(r1))))) == 15)) {
+        cons(vec![vec![101, 15, 15], vec![152, 15, nth(2, ins)]], tail(tail(r1)))
+    } else if ((op == 135) &&
+        pairp(r1) &&
+        (head(r1) == vec![145, 32, nth(1, ins), nth(1, ins)]) &&
+        pairp(tail(r1)) &&
+        (head(tail(r1)) == vec![28, nth(1, ins), nth(1, ins)]) &&
+        pairp(tail(tail(r1))) &&
+        ((head(head(tail(tail(r1)))) == 5) || (head(head(tail(tail(r1)))) == 6)) &&
+        al_truthy(&({
+            let cc = nth(1, head(tail(tail(r1))));
+            al_or(
+                if (cc == "ne") {
+                    xa_be_x64_pp_dead_at_lbl_p(nth(1, ins), nth(2, head(tail(tail(r1)))), lt_m, single_ret_p)
+                } else {
+                    None
+                },
+                || if (cc == "e") {
+                    xa_be_x64_pp_overwrites_soon_sr_p(nth(1, ins), tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                } else {
+                    None
+                }
+            )
+        }))) {
+        cons(vec![ins], tail(r1))
+    } else if ((op == 77) &&
+        pairp(r1) &&
+        (head(r1) == vec![141, nth(2, ins), nth(2, ins)]) &&
+        pairp(tail(r1)) &&
+        (head(tail(r1)) == vec![28, nth(2, ins), nth(2, ins)])) {
+        xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, single_ret_p)
+    } else {
+        None
+    }
+}
+
+/// Standalone R2 post-liveness micro-peephole loop; tracks `chg` so `xa-be-x64-pp-r2-pass` preserves pointer identity when unchanged.
+pub fn xa_be_x64_pp_r2_loop(xs: Val, lt_m: Val, acc: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        cons((if al_truthy(&(chg)) { reverse(acc) } else { None }), chg)
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        let m = xa_be_x64_pp_try_r2(ins, r1, lt_m, None);
+        if (!m.is_none()) {
+            xa_be_x64_pp_r2_loop(tail(m), lt_m, append(head(m), acc), true)
+        } else {
+            xa_be_x64_pp_r2_loop(r1, lt_m, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Standalone R2 post-liveness micro-peephole pass (returns original `ir` unchanged when nothing fires).
+pub fn xa_be_x64_pp_r2_pass(ir: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let r = xa_be_x64_pp_r2_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), None, None);
+        if al_truthy(&(tail(r))) {
+            head(r)
+        } else {
+            ir
+        }
+    }
+}
+
+/// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+/// post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
+// local
+fn xa_be_x64_pp_try_setcc_cmov(cc: Val, c: i64, xs: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    xa_be_x64_pp_scm_loop(cc, c, xs, 0, None, lt_m, single_ret_p)
+}
+
+/// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+// local
+fn xa_be_x64_pp_scm_loop(cc: Val, c: i64, xs: Val, k: i64, mid: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 76) &&
+            ((nth(1, ins) == "ne") || (nth(1, ins) == "e")) &&
+            (!(nth(2, ins) == c)) &&
+            (!(nth(3, ins) == c)) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(xs), 16))) &&
+            al_truthy(&(xa_be_x64_pp_overwrites_soon_sr_p(c, tail(xs), lt_m, 28, single_ret_p)))) {
+            let ecc = (if (nth(1, ins) == "ne") { cc } else { xa_be_x64_invert_cc(cc) });
+            cons(cons(vec![76, ecc, nth(2, ins), nth(3, ins)], mid), tail(xs))
+        } else if ((k < 2) &&
+            (((op == 1) && (!(nth(1, ins) == c)) && (!(nth(2, ins) == c))) ||
+                ((op == 4) && (!(nth(1, ins) == c)) && (!(nth(2, ins) == 0))))) {
+            xa_be_x64_pp_scm_loop(cc, c, tail(xs), al_wrap((k + 1)), cons(ins, mid), lt_m, single_ret_p)
+        } else {
+            None
         }
     }
 }

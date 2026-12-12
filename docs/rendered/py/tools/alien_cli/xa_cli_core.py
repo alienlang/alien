@@ -695,14 +695,18 @@ def xac_format_ms(dt_ns: int) -> str:
     frac = (tenths % 10)
     return (str(whole) + "." + str(frac))
 
-# Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-def xac_parse_uint_loop(s: str, i: int, n: int, acc) -> Any:
+# Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+def xac_parse_uint_loop(s: str, i: int, n: int, acc: int) -> Any:
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return xac_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return None
+            else:
+                return xac_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return None
 
@@ -1655,7 +1659,10 @@ def xac_take_uint(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacRe
         raw = head(rest)
         val = xac_parse_uint(raw)
         if (val is None):
-            return cons(None, ("invalid non-negative integer for " + flag + ": " + raw))
+            if (al_equal(key, "max-bytes") or al_equal(key, "max-steps") or al_equal(key, "timeout-ms")):
+                return cons(None, (flag + " must be a positive decimal integer (in 61-bit range): " + raw))
+            else:
+                return cons(None, ("invalid non-negative integer for " + flag + ": " + raw))
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
 

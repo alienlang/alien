@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 4 structs | 0 effectful]
+% [Alien pure view (erlang) | 90 fns, 5 structs | 0 effectful]
 -module(acr_proto).
 -export([pb_wire_varint/0, pb_wire_i64/0, pb_wire_len/0, pb_wire_i32/0, pb_max_varint_bytes/0, pb_max_depth/0, pb_max_len/0, pb_max_fields/0, pb_max_field_num/0, proto_i64_to_u64/1, proto_u64_to_i64/1, proto_encode_varint_u64/1, proto_decode_varint_u64/2, proto_encode_varint/1, proto_decode_varint/2, proto_zigzag_encode_u64/1, proto_zigzag_decode_u64/1, proto_encode_sint64/1, proto_decode_sint64/2, proto_encode_fixed32/1, proto_decode_fixed32/2, proto_encode_sfixed32/1, proto_decode_sfixed32/2, proto_encode_fixed64_u64/1, proto_decode_fixed64_u64/2, proto_encode_fixed64/1, proto_decode_fixed64/2, proto_encode_tag/2, proto_concat/1, proto_decode_tag/2, proto_field_varint/2, proto_field_varint_u64/2, proto_field_sint64/2, proto_field_bool/2, proto_field_fixed32/2, proto_field_fixed64/2, proto_field_fixed64_u64/2, proto_field_bytes/2, proto_field_string/2, proto_field_submsg/2, proto_encode_fields/1, proto_encode_packed_varint/2, proto_decode_packed_varint/1, proto_encode_packed_sint64/2, proto_decode_packed_sint64/1, proto_encode_packed_fixed32/2, proto_decode_packed_fixed32/1, proto_encode_packed_fixed64/2, proto_decode_packed_fixed64/1, proto_skip_field/3, proto_decode_submessage/2, proto_decode_message/1, proto_find_field/2, proto_find_all_fields/2, grpc_encode_frame/2, grpc_decode_frame_at/2, grpc_decode_frame/1, grpc_decode_stream/1]).
 
@@ -13,6 +13,10 @@
 
 %% Decoded Protobuf wire value tagged by wire representation.
 %% -type protoval() :: {pbvarint, protou64()} | {pbfixed64, protou64()} | {pbbytes, string()} | {pbfixed32, integer()}.
+
+%% Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+%% stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+%% -type pbfieldres() :: {pbfieldok, protofield(), integer()} | {pbfielderr, string()}.
 
 % module acr_proto
 
@@ -1045,49 +1049,29 @@ proto_skip_field(Buf, Pos, WireType) ->
         end
     end.
 
-%% Decode one field value given validated field number and wire type and tail-continue msg loop.
+%% Decode one field value given validated field number and wire type, returning PbFieldRes.
 % local
-% -spec decode_field_and_continue(string(), integer(), integer(), integer(), integer(), integer(), list(protofield())) -> result(list(protofield()), string()).
-decode_field_and_continue(Buf, N, Pos, Fnum, Wtype, Count, Acc) ->
+% -spec decode_field_value(string(), integer(), integer(), integer(), integer()) -> pbfieldres().
+decode_field_value(Buf, N, Pos, Fnum, Wtype) ->
     case (Wtype =:= 0) of
         true -> case (Pos >= N) of
-            true -> err("varint: truncated input");
+            true -> {pbfielderr, "varint: truncated input"};
             false ->
                 B0 = al_at(Buf, Pos),
                 case (B0 < 128) of
-                    true ->
-                        decode_msg_loop(
-                            Buf,
-                            N,
-                            al_wrap((Pos + 1)),
-                            al_wrap((Count + 1)),
-                            al_cons(make_protofield(Fnum, 0, {pbvarint, make_protou64(0, B0)}), Acc)
-                        );
+                    true -> {pbfieldok, make_protofield(Fnum, 0, {pbvarint, make_protou64(0, B0)}), al_wrap((Pos + 1))};
                     false ->
                         P1 = al_wrap((Pos + 1)),
                         case (P1 >= N) of
-                            true -> err("varint: truncated input");
+                            true -> {pbfielderr, "varint: truncated input"};
                             false ->
                                 B1 = al_at(Buf, P1),
                                 case (B1 < 128) of
-                                    true ->
-                                        decode_msg_loop(
-                                            Buf,
-                                            N,
-                                            al_wrap((Pos + 2)),
-                                            al_wrap((Count + 1)),
-                                            al_cons(make_protofield(Fnum, 0, {pbvarint, make_protou64(0, ((B0 band 127) bor al_wrap((B1 bsl 7))))}), Acc)
-                                        );
+                                    true -> {pbfieldok, make_protofield(Fnum, 0, {pbvarint, make_protou64(0, ((B0 band 127) bor al_wrap((B1 bsl 7))))}), al_wrap((Pos + 2))};
                                     false ->
                                         case proto_decode_varint_u64(Buf, Pos) of
-                                            _ -> err(e);
-                                            _ -> decode_msg_loop(
-                                                Buf,
-                                                N,
-                                                al_cdr(p),
-                                                al_wrap((Count + 1)),
-                                                al_cons(make_protofield(Fnum, 0, {pbvarint, al_car(p)}), Acc)
-                                            );
+                                            _ -> {pbfielderr, e};
+                                            _ -> {pbfieldok, make_protofield(Fnum, 0, {pbvarint, al_car(p)}), al_cdr(p)};
                                             _ -> nil
                                         end
                                 end
@@ -1096,21 +1080,15 @@ decode_field_and_continue(Buf, N, Pos, Fnum, Wtype, Count, Acc) ->
         end;
         false -> case (Wtype =:= 1) of
             true -> case (not al_truthy(span_ok(Pos, 8, N))) of
-                true -> err("fixed64: truncated input");
+                true -> {pbfielderr, "fixed64: truncated input"};
                 false ->
                     Lo = bytes_u32_at(Buf, Pos),
                     Hi = bytes_u32_at(Buf, al_wrap((Pos + 4))),
-                    decode_msg_loop(
-                        Buf,
-                        N,
-                        al_wrap((Pos + 8)),
-                        al_wrap((Count + 1)),
-                        al_cons(make_protofield(Fnum, 1, {pbfixed64, make_protou64(Hi, Lo)}), Acc)
-                    )
+                    {pbfieldok, make_protofield(Fnum, 1, {pbfixed64, make_protou64(Hi, Lo)}), al_wrap((Pos + 8))}
             end;
             false -> case (Wtype =:= 2) of
                 true -> case (Pos >= N) of
-                    true -> err("varint: truncated input");
+                    true -> {pbfielderr, "varint: truncated input"};
                     false ->
                         B0_1 = al_at(Buf, Pos),
                         case (B0_1 < 128) of
@@ -1118,35 +1096,21 @@ decode_field_and_continue(Buf, N, Pos, Fnum, Wtype, Count, Acc) ->
                                 Start = al_wrap((Pos + 1)),
                                 End = al_wrap((Start + B0_1)),
                                 case (End > N) of
-                                    true -> err("proto: truncated length-delimited field");
-                                    false ->
-                                        decode_msg_loop(
-                                            Buf,
-                                            N,
-                                            End,
-                                            al_wrap((Count + 1)),
-                                            al_cons(make_protofield(Fnum, 2, {pbbytes, al_sub(Buf, Start, End)}), Acc)
-                                        )
+                                    true -> {pbfielderr, "proto: truncated length-delimited field"};
+                                    false -> {pbfieldok, make_protofield(Fnum, 2, {pbbytes, al_sub(Buf, Start, End)}), End}
                                 end;
                             false ->
                                 case proto_decode_varint_u64(Buf, Pos) of
-                                    _ -> err(e);
+                                    _ -> {pbfielderr, e};
                                     _ -> U = al_car(p),
                                     Start_1 = al_cdr(p),
                                     case ((not (protou64_hi(U) =:= 0)) orelse (protou64_lo(U) > 16777216)) of
-                                        true -> err("proto: length-delimited field exceeds 16 MiB bound");
+                                        true -> {pbfielderr, "proto: length-delimited field exceeds 16 MiB bound"};
                                         false ->
                                             End_1 = al_wrap((Start_1 + protou64_lo(U))),
                                             case (End_1 > N) of
-                                                true -> err("proto: truncated length-delimited field");
-                                                false ->
-                                                    decode_msg_loop(
-                                                        Buf,
-                                                        N,
-                                                        End_1,
-                                                        al_wrap((Count + 1)),
-                                                        al_cons(make_protofield(Fnum, 2, {pbbytes, al_sub(Buf, Start_1, End_1)}), Acc)
-                                                    )
+                                                true -> {pbfielderr, "proto: truncated length-delimited field"};
+                                                false -> {pbfieldok, make_protofield(Fnum, 2, {pbbytes, al_sub(Buf, Start_1, End_1)}), End_1}
                                             end
                                     end;
                                     _ -> nil
@@ -1155,24 +1119,18 @@ decode_field_and_continue(Buf, N, Pos, Fnum, Wtype, Count, Acc) ->
                 end;
                 false -> case (Wtype =:= 5) of
                     true -> case (not al_truthy(span_ok(Pos, 4, N))) of
-                        true -> err("fixed32: truncated input");
-                        false ->
-                            decode_msg_loop(
-                                Buf,
-                                N,
-                                al_wrap((Pos + 4)),
-                                al_wrap((Count + 1)),
-                                al_cons(make_protofield(Fnum, 5, {pbfixed32, bytes_u32_at(Buf, Pos)}), Acc)
-                            )
+                        true -> {pbfielderr, "fixed32: truncated input"};
+                        false -> {pbfieldok, make_protofield(Fnum, 5, {pbfixed32, bytes_u32_at(Buf, Pos)}), al_wrap((Pos + 4))}
                     end;
-                    false -> err("proto: unsupported wire type")
+                    false -> {pbfielderr, "proto: unsupported wire type"}
                 end
             end
         end
     end.
 
 %% Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-%% single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+%% single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+%% (O(1) stack on Wasm32 --wasm-no-tail-call).
 % local
 % -spec decode_msg_loop(string(), integer(), integer(), integer(), list(protofield())) -> result(list(protofield()), string()).
 decode_msg_loop(Buf, N, Pos, Count, Acc) ->
@@ -1194,14 +1152,22 @@ decode_msg_loop(Buf, N, Pos, Count, Acc) ->
                                 (not (Wtype =:= 2)) andalso
                                 (not (Wtype =:= 5))) of
                                 true -> err("tag: invalid wire type");
-                                false -> decode_field_and_continue(Buf, N, al_wrap((Pos + 1)), Fnum, Wtype, Count, Acc)
+                                false -> case decode_field_value(Buf, N, al_wrap((Pos + 1)), Fnum, Wtype) of
+                                    {pbfielderr, E} -> err(E);
+                                    {pbfieldok, Fld, Nxt} -> decode_msg_loop(Buf, N, Nxt, al_wrap((Count + 1)), al_cons(Fld, Acc));
+                                    _ -> nil
+                                end
                             end
                         end
                     end;
                 false ->
                     case proto_decode_tag(Buf, Pos) of
                         _ -> err(e);
-                        _ -> decode_field_and_continue(Buf, N, al_cdr(tp), al_car(al_car(tp)), al_cdr(al_car(tp)), Count, Acc);
+                        _ -> case decode_field_value(Buf, N, al_cdr(tp), al_car(al_car(tp)), al_cdr(al_car(tp))) of
+                            {pbfielderr, E_1} -> err(E_1);
+                            {pbfieldok, Fld_1, Nxt_1} -> decode_msg_loop(Buf, N, Nxt_1, al_wrap((Count + 1)), al_cons(Fld_1, Acc));
+                            _ -> nil
+                        end;
                         _ -> nil
                     end
             end

@@ -446,6 +446,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
 inline AlVal al_quasiquote(AlVal x) { return x; }
 inline AlVal al_unquote(AlVal x) { return x; }
 inline AlVal al_unquote_splice(AlVal x) { return x; }
+template <typename C> inline auto al_reverse(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
+  else return AlVal(xs);
+}
+template <typename C> inline std::string al_bytes_concat(const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; for (const auto& s : xs) out += al_str(s); return out;
+  } else { (void)xs; return {}; }
+}
 
 namespace acr_crdt {
 
@@ -659,13 +669,13 @@ using CrdtVal = std::variant<CrdtGCounter, CrdtPNCounter, CrdtLWW, CrdtORSet, Cr
   return msort_str_all(msort_str_init(xs, {}));
 }
 
-/// Join a reversed list of string chunks into one string.
+/// Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
 // local
 [[nodiscard]] std::string join_chunks(std::vector<std::string> chunks, std::string acc) {
-  if (al_list_empty(chunks)) {
-    return acc;
+  if (al_len(acc) == int64_t{0}) {
+    return al_bytes_concat(al_reverse(chunks));
   } else {
-    return join_chunks(al_tail(chunks), al_cat(al_head(chunks), acc));
+    return al_bytes_concat(al_reverse(al_cons(acc, chunks)));
   }
 }
 

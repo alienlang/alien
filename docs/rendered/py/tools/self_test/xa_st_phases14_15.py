@@ -292,6 +292,21 @@ def xat_sec_toolchain_a5(cli_bin):
                 cli_bin("--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "99999999999999999999", "--json"),
                 ("positive decimal")(),
                 "SecA5 --max-bytes huge"
+            ),
+            _fail(
+                cli_bin("--file", "a.aln", "--workers", "2305843009213693954", "--json"),
+                ("invalid non-negative integer")(),
+                "SecA5 --workers fixnum overflow"
+            ),
+            _fail(
+                cli_bin("--file", "a.aln", "--bench", "2305843009213693954", "--json"),
+                ("invalid non-negative integer")(),
+                "SecA5 --bench fixnum overflow"
+            ),
+            _fail(
+                cli_bin("--file", "a.aln", "--gc-size", "99999999999999999999", "--json"),
+                ("invalid --gc-size")(),
+                "SecA5 --gc-size fixnum overflow"
             )
         )
 

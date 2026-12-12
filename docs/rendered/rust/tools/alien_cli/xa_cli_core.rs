@@ -794,14 +794,19 @@ pub fn xac_format_ms(dt_ns: i64) -> String {
     concat(whole.to_string(), ".", frac.to_string())
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-pub fn xac_parse_uint_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
+/// Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+pub fn xac_parse_uint_loop(s: String, i: i64, n: i64, acc: i64) -> Val {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
         if ((c >= 48) && (c <= 57)) {
-            xac_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                None
+            } else {
+                xac_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
         } else {
             None
         }
@@ -1939,7 +1944,11 @@ pub fn xac_take_uint(flag: String, rest: XacStrList, opts: XacOpts, key: String)
         let raw = head(rest);
         let val = xac_parse_uint(raw);
         if val.is_none() {
-            cons(None, concat("invalid non-negative integer for ", flag, ": ", raw))
+            if ((key == "max-bytes") || (key == "max-steps") || (key == "timeout-ms")) {
+                cons(None, concat(flag, " must be a positive decimal integer (in 61-bit range): ", raw))
+            } else {
+                cons(None, concat("invalid non-negative integer for ", flag, ": ", raw))
+            }
         } else {
             xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
         }

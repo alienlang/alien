@@ -2982,19 +2982,25 @@ template <typename A>
     (v <= int64_t{9223372036854775807LL}));
 }
 
-/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 [[nodiscard]] int64_t xae_parse_uint_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return xae_parse_uint_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return int64_t{-1};
+      } else {
+        return xae_parse_uint_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
       return int64_t{-1};
     }

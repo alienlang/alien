@@ -3870,13 +3870,18 @@ func xaoStN07CliLibDir(laws any, tmpDir any, lib1 any, lib2 any) any {
 		xaoDefaultOpts(),
 	)
 	cliMiss := xaoParseArgsLoop([]any{"--lib-dir"}, xaoDefaultOpts())
+	cliOvf := xaoParseArgsLoop([]any{"--iters", "2305843009213693954"}, xaoDefaultOpts())
 	cliOk := alAnd(
 		alHead(cliRes),
 		func() any {
 			return (alEqual(reverse(alGet(alTail(cliRes), "lib-dirs")), []any{lib1, lib2}) &&
 				(xaoValidateLibDirs([]any{lib1, lib2}) == nil) &&
 				(!(xaoValidateLibDirs([]any{xaoPathJoin(tmpDir, "no-such-dir")}) == nil)) &&
-				(alHead(cliMiss) == nil))
+				(alHead(cliMiss) == nil) &&
+				(alHead(cliOvf) == nil) &&
+				alEqual(xaoParseUint("000100"), 100) &&
+				alEqual(xaoParseUint("1152921504606846975"), 1152921504606846975) &&
+				(xaoParseUint("1152921504606846976") == nil))
 		},
 	)
 	r4 := xaoStReport(

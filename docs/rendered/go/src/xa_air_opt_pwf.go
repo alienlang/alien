@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 282 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2275,29 +2275,37 @@ func xaAirPwfAnyElimP(decs any) any {
 func xaAirOptPwfFnRo(fn any, roFns any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
-	if ((nb < 4) || (!(alTruthy(xaAirPwfAnyProbeP(blocks, 0, nb))))) {
-		return fn
-	} else if (!(alTruthy(xaAirPwfEntryLoopP(blocks, 0, nb, xaAirBlkName(alVecRef(blocks, 0)))))) {
-		return xaAirPwfRun(fn, blocks, nb, roFns)
-	} else {
-		fn1 := xaAirOptRebuildFn(
-			fn,
-			xaAirListToVec(
-				xaAirOptLicmEntryPre(
-					xaAirOptLicmVecToList(blocks, alWrap((nb - 1)), nil),
-					nil,
-					xaAirFnBlkidx(fn),
-					xaAirFnValtbl(fn),
-				),
-			),
-		)
-		b1 := xaAirFnBlocks(fn1)
-		fn2 := xaAirPwfRun(fn1, b1, alLen(b1), roFns)
-		if alEq(fn2, fn1) {
+	res := func() any {
+		if ((nb < 4) || (!(alTruthy(xaAirPwfAnyProbeP(blocks, 0, nb))))) {
 			return fn
+		} else if (!(alTruthy(xaAirPwfEntryLoopP(blocks, 0, nb, xaAirBlkName(alVecRef(blocks, 0)))))) {
+			return xaAirPwfRun(fn, blocks, nb, roFns)
 		} else {
-			return fn2
+			fn1 := xaAirOptRebuildFn(
+				fn,
+				xaAirListToVec(
+					xaAirOptLicmEntryPre(
+						xaAirOptLicmVecToList(blocks, alWrap((nb - 1)), nil),
+						nil,
+						xaAirFnBlkidx(fn),
+						xaAirFnValtbl(fn),
+					),
+				),
+			)
+			b1 := xaAirFnBlocks(fn1)
+			fn2 := xaAirPwfRun(fn1, b1, alLen(b1), roFns)
+			if alEq(fn2, fn1) {
+				return fn
+			} else {
+				return fn2
+			}
 		}
+	}()
+	nm := alStr(xaAirFnName(res))
+	if (alTruthy(xaAirOptLoopEnabledP(res)) && alEqual(nm, xaAirOptKdBaseNm(nm))) {
+		return xaAirOptLShlFactorFn(res)
+	} else {
+		return res
 	}
 }
 
@@ -5511,110 +5519,62 @@ func xaAirOptKdApplyModFns(fns any, kdCtx any, acc any) any {
 	}
 }
 
-// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
+// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data,
+// attaching AIR-H relational `(prng . lsub)` IPA seeds under `'__hrel_ipa__` in `esc-m` when `fns` are AIR-H.
 func xaAirOptKdCollectSeeds(fns any, data any) any {
-	return xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, map[any]any{}), map[any]any{})
-}
-
-// Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
-// local
-func xaAirOptKdStampFixPs(ps any, tup any, acc any, chg any) any {
-	if ((ps == nil) || (tup == nil)) {
-		return alCons(reverse(acc), chg)
+	sr := xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, map[any]any{}), map[any]any{})
+	hr := xaAirIpaHrelMod(fns, data)
+	if (hr == nil) {
+		return sr
 	} else {
-		p := alHead(ps)
-		iv := alHead(tup)
-		fs := xaAirVParamFacts(p)
-		addP := (pairp(iv) &&
-			alEqual(alStr(xaAirVParamType(p)), "val") &&
-			(alHead(iv) == alTail(iv)) &&
-			(xaAirOptKbAnd(alHead(iv), 7) == 0) &&
-			(!(alTruthy(xaAirVHasFactP(fs, "fix")))))
-		np := func() any { if alTruthy(addP) { return []any{xaAirVParamName(p), xaAirVParamType(p), alCons("fix", fs)} }; return p }()
-		return xaAirOptKdStampFixPs(
-			alTail(ps),
-			alTail(tup),
-			alCons(np, acc),
-			alOr(chg, func() any { return addP }),
-		)
+		return alCons(alPut(alHead(sr), alSym("__hrel_ipa__"), hr), alTail(sr))
 	}
 }
 
-// Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
 // local
-func xaAirOptKdStampFixFn(fn any, tup any) any {
-	blks := xaAirFnBlocks(fn)
-	nb := alLen(blks)
-	if ((nb == 0) || alTruthy(xaAirOptHInlineEntryHasPredP(blks, 0, nb, xaAirFnBlkidx(fn)))) {
-		return fn
+func xaAirOptKdBaseNm(nm any) any {
+	n := alLen(nm)
+	if ((n > 5) && alTruthy(stringEqAt(nm, alWrap((n - 5)), "__pwf"))) {
+		return alSub(nm, 0, alWrap((n - 5)))
 	} else {
-		b0 := alVecRef(blks, 0)
-		fp := xaAirOptKdStampFixPs(xaAirFnParams(fn), tup, nil, nil)
-		bp := xaAirOptKdStampFixPs(xaAirBlkParams(b0), tup, nil, nil)
-		if ((!alTruthy(alTail(fp))) && (!alTruthy(alTail(bp)))) {
-			return fn
-		} else {
-			nb0 := xaAirMkBlk(
-				0,
-				xaAirBlkName(b0),
-				alHead(bp),
-				xaAirBlkInsts(b0),
-				xaAirBlkTerm(b0),
-				xaAirBlkAttrs(b0),
-			)
-			nblks := xaAirOptHMergeBlks(blks, 0, nb, alPut(map[any]any{}, 0, nb0), nil)
-			fn1 := xaAirMkFn(
-				xaAirFnName(fn),
-				alHead(fp),
-				xaAirFnRets(fn),
-				xaAirFnEffects(fn),
-				xaAirFnCaps(fn),
-				nblks,
-				map[any]any{},
-				nil,
-				map[any]any{},
-				xaAirFnAttrs(fn),
-			)
-			return xaAirOptRebuildFn(fn1, nblks)
-		}
+		return nm
 	}
 }
 
-// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
+// Apply `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp and AIR-H relational/range seeds if present) to one AIR-L function `fn`.
 func xaAirOptKdApplyOne(fn any, kdCtx any) any {
-	if ((kdCtx == nil) || (alLen(alTail(kdCtx)) == 0)) {
+	if (kdCtx == nil) {
 		return fn
 	} else {
 		nm := alStr(xaAirFnName(fn))
-		tup := func() any {
-			if (alTruthy(xaAirOptKdModLocalOkP(fn)) &&
-				(!(alHas(alHead(kdCtx), nm))) &&
-				alHas(alTail(kdCtx), nm)) {
-				return alGet(alTail(kdCtx), nm)
-			} else {
-				return nil
-			}
-		}()
-		ok := alAnd(
-			pairp(tup),
-			func() any {
-				return alAnd(
-					(xaListLen(tup) == xaListLen(xaAirFnParams(fn))),
-					func() any {
-						return xaAirOptKdHasNonnilP(tup)
-					},
-				)
-			},
-		)
-		if (!alTruthy(ok)) {
-			return fn
-		} else {
-			fn1 := xaAirOptKdFnSeeded(fn, tup)
-			if alEq(fn1, fn) {
+		bnm := xaAirOptKdBaseNm(nm)
+		okEsc := ((!(alHas(alHead(kdCtx), nm))) && (!(alHas(alHead(kdCtx), bnm))))
+		okMl := alAnd(okEsc, func() any { return xaAirOptKdModLocalOkP(fn) })
+		fn1 := func() any {
+			if ((!alTruthy(okMl)) || (alLen(alTail(kdCtx)) == 0) || (!(alHas(alTail(kdCtx), nm)))) {
 				return fn
 			} else {
-				return xaAirOptKdStampFixFn(fn1, tup)
+				tup := alGet(alTail(kdCtx), nm)
+				if (pairp(tup) &&
+					(xaListLen(tup) == xaListLen(xaAirFnParams(fn))) &&
+					alTruthy(xaAirOptKdHasNonnilP(tup))) {
+					f0 := xaAirOptKdFnSeeded(fn, tup)
+					if alEq(f0, fn) {
+						return fn
+					} else {
+						return xaAirOptKdStampFixFn(f0, tup)
+					}
+				} else {
+					return fn
+				}
 			}
+		}()
+		hr := func() any { if (alTruthy(okEsc) && (alTruthy(okMl) || (!(alEqual(nm, bnm))))) { return alGet(alHead(kdCtx), alSym("__hrel_ipa__")) }; return nil }()
+		if (hr == nil) {
+			return fn1
+		} else {
+			return xaAirIpaHrelApplyOne(fn1, bnm, hr)
 		}
 	}
 }
@@ -5776,6 +5736,320 @@ func xaAirOptKdStHoistSub64Ok() any {
 	} else {
 		fn0 := alHead(xaAirModFuncs(alTail(p1)))
 		return (alEq(xaAirOptLHoistImm64Fn(fn0), fn0) && alEq(xaBeA64HoistLoopConsts(fn0), fn0))
+	}
+}
+
+// Meet two relational `len-sub` entries `(s_idx . K)` (`nil` = top, `'bot` = conflict).
+// local
+func xaAirIpaLsubMeet(old any, new_2 any) any {
+	if (old == nil) {
+		return new_2
+	} else if (alEq(old, alSym("bot")) || alEq(new_2, alSym("bot"))) {
+		return alSym("bot")
+	} else if (pairp(old) && pairp(new_2) && (alHead(old) == alHead(new_2))) {
+		return alCons(alHead(old), func() any { if (alTail(old) < alTail(new_2)) { return alTail(old) }; return alTail(new_2) }())
+	} else {
+		return alSym("bot")
+	}
+}
+
+// Find arg index `si` in `args` whose `ref:` root in `st` equals `rv`, or -1.
+// local
+func xaAirIpaLsubFindRef(args any, si int64, rv any, st any) any {
+	if (args == nil) {
+		return -1
+	} else if (alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+		alEqual(xaAirOptDpRefGet(xaAirVOpArg1(alHead(args)), st), rv)) {
+		return si
+	} else {
+		return xaAirIpaLsubFindRef(alTail(args), alWrap((si + 1)), rv, st)
+	}
+}
+
+// Merge one call/tailcall site's `lbv:` bounds into candidate `tgt` (and its wproof partner if any).
+// local
+func xaAirIpaLsubMergeArgs(tgt any, allArgs any, rem any, j int64, st any, nrel any, chg any) any {
+	if (rem == nil) {
+		return alCons(nrel, chg)
+	} else {
+		a := alHead(rem)
+		k := alCat(tgt, ":", alStr(j))
+		old := alGet(nrel, k)
+		lbv := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return alGet(st, alCat("lbv:", xaAirVOpArg1(a))) }; return nil }()
+		si := func() any { if pairp(lbv) { return xaAirIpaLsubFindRef(allArgs, 0, alHead(lbv), st) }; return -1 }()
+		nv := func() any {
+			if alEq(lbv, alSym("top")) {
+				return old
+			} else {
+				return xaAirIpaLsubMeet(
+					old,
+					func() any { if (si >= 0) { return alCons(si, alTail(lbv)) }; return alSym("bot") }(),
+				)
+			}
+		}()
+		c1 := (!(alEqual(old, nv)))
+		return xaAirIpaLsubMergeArgs(
+			tgt,
+			allArgs,
+			alTail(rem),
+			alWrap((j + 1)),
+			st,
+			func() any { if alTruthy(c1) { return alPut(nrel, k, nv) }; return nrel }(),
+			alOr(chg, func() any { return c1 }),
+		)
+	}
+}
+
+// Public site merger for relational `len-sub` IPA (`xa-air-ipa-lsub-mod` and `xa-air-ipa-hrel-mod`).
+func xaAirIpaLsubSite(tgt any, args any, cands any, st any, nrel any, chg any) any {
+	r1 := func() any { if alHas(cands, tgt) { return xaAirIpaLsubMergeArgs(tgt, args, args, 0, st, nrel, chg) }; return alCons(nrel, chg) }()
+	pt := xaAirWproofPartner(tgt)
+	if ((!(pt == nil)) && alHas(cands, pt)) {
+		return xaAirIpaLsubMergeArgs(pt, args, args, 0, st, alHead(r1), alTail(r1))
+	} else {
+		return r1
+	}
+}
+
+// Seed block-0 `lbv:` entries for candidate `fn` from `rel-m` (`top-p` seeds unseen fixnum params as `'top` during fixpoint).
+func xaAirIpaLsubSeedPs(nm any, ps any, j int64, allPs any, relM any, topP any, st any) any {
+	if (ps == nil) {
+		return st
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		v := alGet(relM, alCat(nm, ":", alStr(j)))
+		fixP := xaAirVHasFactP(xaAirVParamFacts(p), "fix")
+		sp := func() any { if (alTruthy(fixP) && pairp(v) && (alHead(v) >= 0) && (alHead(v) < xaListLen(allPs))) { return nth(alHead(v), allPs) }; return nil }()
+		ok := alAnd(
+			(!(sp == nil)),
+			func() any {
+				return func() any {
+					sfs := xaAirVParamFacts(sp)
+					return alOr(xaAirOptLicmStrKindP(sfs), func() any { return xaAirOptLicmPvecKindP(sfs) })
+				}()
+			},
+		)
+		st1 := func() any {
+			if alTruthy(ok) {
+				return alPut(st, alCat("lbv:", pn), alCons(xaAirVParamName(sp), alTail(v)))
+			} else if (alTruthy(topP) && alTruthy(fixP) && (v == nil)) {
+				return alPut(st, alCat("lbv:", pn), alSym("top"))
+			} else {
+				return st
+			}
+		}()
+		return xaAirIpaLsubSeedPs(nm, alTail(ps), alWrap((j + 1)), allPs, relM, topP, st1)
+	}
+}
+
+// Transfer instructions of one block for relational `len-sub` IPA.
+// local
+func xaAirIpaLsubInsts(insts any, i int64, n int64, valtbl any, cands any, st any, nrel any, chg any) any {
+	if (i >= n) {
+		return []any{st, nrel, chg}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		one := (pairp(dsts) && (alTail(dsts) == nil))
+		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if alTruthy(one) { return alStr(xaAirVDstType(alHead(dsts))) }; return "" }()
+		st1 := func() any {
+			if (!alTruthy(one)) {
+				return st
+			} else if (alEqual(op, "h.refine") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+				av := xaAirVOpArg1(alHead(args))
+				s1 := alPut(st, alCat("ref:", d0), xaAirOptDpRefGet(av, st))
+				lb := alGet(st, alCat("lbv:", av))
+				if (lb == nil) {
+					return s1
+				} else {
+					return alPut(s1, alCat("lbv:", d0), lb)
+				}
+			} else {
+				return xaAirOptDpTrackRel(d0, dty, op, args, valtbl, st)
+			}
+		}()
+		mr := func() any {
+			if ((alEqual(op, "call") || alEqual(op, "call.u")) &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+				return xaAirIpaLsubSite(alStr(xaAirVOpArg1(alHead(args))), alTail(args), cands, st1, nrel, chg)
+			} else {
+				return alCons(nrel, chg)
+			}
+		}()
+		return xaAirIpaLsubInsts(insts, alWrap((i + 1)), n, valtbl, cands, st1, alHead(mr), alTail(mr))
+	}
+}
+
+// Whole-module relational `len-sub` IPA fixpoint (`lim <= len(s) - K`, `0 <= K <= 64`) over non-escaping `cands`.
+func xaAirIpaLsubMod(fns any, pris any, cands any) any {
+	return xaAirIpaLsubFp(fns, pris, cands, map[any]any{}, 0)
+}
+
+// Iterates AIR-L inter-procedural `len(s) - K` relational fixpoint (fail-closed at 12 rounds).
+// local
+func xaAirIpaLsubFp(fns any, pris any, cands any, relM any, rnd int64) any {
+	if (rnd >= 12) {
+		return map[any]any{}
+	} else {
+		r := xaAirIpaLsubRound(fns, pris, cands, relM, relM, nil)
+		if alTruthy(alTail(r)) {
+			return xaAirIpaLsubFp(fns, pris, cands, alHead(r), alWrap((rnd + 1)))
+		} else {
+			return alHead(r)
+		}
+	}
+}
+
+// Runs one whole-module AIR-L `len(s) - K` propagation round across all functions.
+// local
+func xaAirIpaLsubRound(fns any, pris any, cands any, relM any, nrel any, chg any) any {
+	if (fns == nil) {
+		return alCons(nrel, chg)
+	} else {
+		fn := alHead(fns)
+		pi := alGet(pris, alStr(xaAirFnName(fn)))
+		blks := xaAirFnBlocks(fn)
+		pc := func() any { if (pi == nil) { return nil }; return xaAirOptLDpPredCounts(blks, 0, alLen(blks), xaAirFnBlkidx(fn), map[any]any{}) }()
+		r := func() any { if (pi == nil) { return alCons(nrel, chg) }; return xaAirIpaLsubRpo(fn, nth(0, pi), pi, pc, cands, relM, map[any]any{}, nrel, chg) }()
+		return xaAirIpaLsubRound(alTail(fns), pris, cands, relM, alHead(r), alTail(r))
+	}
+}
+
+// Merges any terminator edges (`jump`/`br`/`switch`) targeting block 0 (`b0n`) into `rel-m` for candidate `nm`.
+// local
+func xaAirIpaLsubB0Ops(ops any, nm any, b0n any, cands any, st any, nrel any, chg any) any {
+	if (ops == nil) {
+		return alCons(nrel, chg)
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if (alEq(tg, alSym("blk-ref")) && alEqual(alStr(xaAirVOpArg1(op)), b0n)) {
+			r := xaAirIpaLsubSite(nm, xaAirVOpArg2(op), cands, st, nrel, chg)
+			return xaAirIpaLsubB0Ops(alTail(ops), nm, b0n, cands, st, alHead(r), alTail(r))
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirIpaLsubB0Ops(alCons(nth(2, op), alTail(ops)), nm, b0n, cands, st, nrel, chg)
+		} else {
+			return xaAirIpaLsubB0Ops(alTail(ops), nm, b0n, cands, st, nrel, chg)
+		}
+	}
+}
+
+// Propagates `len(s) - K` relational facts across one function's RPO blocks, call sites, and block-0 back-edges.
+// local
+func xaAirIpaLsubRpo(fn any, rpo any, pi any, predCnt any, cands any, relM any, exM any, nrel any, chg any) any {
+	if (rpo == nil) {
+		return alCons(nrel, chg)
+	} else {
+		b := alHead(rpo)
+		blks := xaAirFnBlocks(fn)
+		blk := alVecRef(blks, b)
+		bn := alStr(xaAirBlkName(blk))
+		b0n := alStr(xaAirBlkName(alVecRef(blks, 0)))
+		idom := nth(1, pi)
+		beM := nth(2, pi)
+		it := nth(3, pi)
+		nm := alStr(xaAirFnName(fn))
+		bad := alOr(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"), func() any { return alHas(it, bn) })
+		d := func() any { if ((b > 0) && (!alTruthy(bad))) { return alGet(idom, b) }; return nil }()
+		st0 := func() any {
+			if alTruthy(bad) {
+				return map[any]any{}
+			} else if (b == 0) {
+				if alHas(cands, nm) {
+					return xaAirIpaLsubSeedPs(nm, xaAirBlkParams(blk), 0, xaAirBlkParams(blk), relM, true, map[any]any{})
+				} else {
+					return map[any]any{}
+				}
+			} else if (d == nil) {
+				return map[any]any{}
+			} else {
+				dst := func() any {
+					v := alGet(exM, d)
+					if (v == nil) {
+						return map[any]any{}
+					} else {
+						return v
+					}
+				}()
+				bps := xaAirBlkParams(blk)
+				ea := func() any { if pairp(bps) { return xaAirOptDpPredEargs(d, bn, blks) }; return nil }()
+				aps := func() any { if pairp(ea) { return xaAirIpaLsubPreds(blks, 0, alLen(blks), bn, nil) }; return nil }()
+				pcOk := (pairp(aps) && alEqual(alGet(predCnt, b), xaListLen(aps)))
+				if (pairp(ea) && alTruthy(pcOk) && (alTail(aps) == nil)) {
+					return xaAirOptDpBindRel(bps, ea, 0, nil, bn, blks, dst, dst)
+				} else if (pairp(ea) &&
+					alTruthy(pcOk) &&
+					alHas(beM, b) &&
+					alTruthy(xaAirOptLDpAllEntryOrBeP(aps, d, b, idom))) {
+					return xaAirOptDpBindRel(bps, ea, 0, xaAirOptLDpBackPreds(aps, d, nil), bn, blks, dst, dst)
+				} else {
+					return dst
+				}
+			}
+		}()
+		ir := xaAirIpaLsubInsts(
+			xaAirBlkInsts(blk),
+			0,
+			alLen(xaAirBlkInsts(blk)),
+			xaAirFnValtbl(fn),
+			cands,
+			st0,
+			nrel,
+			chg,
+		)
+		tm := xaAirBlkTerm(blk)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		tas := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		mr := func() any {
+			if ((alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) &&
+				pairp(tas) &&
+				alEq(xaAirVOpTag(alHead(tas)), alSym("imm-sym"))) {
+				return xaAirIpaLsubSite(
+					alStr(xaAirVOpArg1(alHead(tas))),
+					alTail(tas),
+					cands,
+					nth(0, ir),
+					nth(1, ir),
+					nth(2, ir),
+				)
+			} else if (alHas(cands, nm) && (alEqual(top, "jump") || alEqual(top, "br") || alEqual(top, "switch"))) {
+				return xaAirIpaLsubB0Ops(tas, nm, b0n, cands, nth(0, ir), nth(1, ir), nth(2, ir))
+			} else {
+				return alCons(nth(1, ir), nth(2, ir))
+			}
+		}()
+		return xaAirIpaLsubRpo(
+			fn,
+			alTail(rpo),
+			pi,
+			predCnt,
+			cands,
+			relM,
+			alPut(exM, b, nth(0, ir)),
+			alHead(mr),
+			alTail(mr),
+		)
+	}
+}
+
+// Builds block predecessor-count map for single-predecessor relational inheritance.
+// local
+func xaAirIpaLsubPreds(blks any, b int64, nb int64, bn any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirIpaLsubPreds(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			bn,
+			func() any { if (xaAirOptDpPredEargs(b, bn, blks) == nil) { return acc }; return alCons(b, acc) }(),
+		)
 	}
 }
 

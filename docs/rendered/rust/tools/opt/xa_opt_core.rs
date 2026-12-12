@@ -549,14 +549,19 @@ pub fn xao_format_ms(dt_ns: Val) -> Val {
     concat(whole.to_string(), ".", frac.to_string())
 }
 
-/// Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+/// Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 pub fn xao_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
         if ((c >= 48) && (c <= 57)) {
-            xao_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                None
+            } else {
+                xao_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
         } else {
             None
         }

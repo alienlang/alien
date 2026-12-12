@@ -1,0 +1,292 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/o2_air_rel_bce_uiv_test.aln -- Multi-target soundness & codegen gate for -O2 relational
+;;; derived-bound `len(s) - K` BCE (AIR-H & AIR-L IPA + dominating `l.ult`), `norm-idx` `base + k` / direct
+;;; `ptw_neg` fast-store matching, generalized `val (fix)` loop-header & fixnum-join unboxing (`uiv2`),
+;;; cross-block shift-factoring (`sar3-m` multi-use & cmp untagging), and pure cold/exit code sinking.
+;;; Verifies negative indices, empty/short strings (`len < 8`), resizable strbufs, 61-bit fixnum wraparound,
+;;; and shared (CoW) mutable-vector fallbacks never skip safety checks or miscompute values.
+;;; Missing optional tools print [SKIP].
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...]
+;;;   ./tests/multi_target/o2_air_rel_bce_uiv_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Corpus part 1: derived-bound `len(s) - 8` mutual-recursive string word scan + negative/short/strbuf traps.
+(def- src-part1 () -> str
+  (cat
+    "(def- scan8-alt ((s str) (i i64) (lim8 i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim8) acc\n"
+    "    (let* ((w (bytes-u64-at s i))\n"
+    "           (d (if (u64= (u64-and w 1) 0) 3 7)))\n"
+    "      (scan8-loop s (fx+ i 8) lim8 (fx+ acc d)))))\n"
+    "(def- scan8-loop ((s str) (i i64) (lim8 i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim8) acc\n"
+    "    (let ((w (bytes-u64-at s i)))\n"
+    "      (if (u64= (u64-and w 1) 0)\n"
+    "        (scan8-loop s (fx+ i 8) lim8 (fx+ acc (if (u64= (u64-and w 255) 48) 11 5)))\n"
+    "        (scan8-alt s (fx+ i 8) lim8 (fx+ acc (if (u64= (u64-and w 255) 97) 13 2)))))))\n"
+    "(def- run-scan8 ((s str)) -> i64\n"
+    "  (scan8-loop s 0 (fx- (len s) 8) 0))\n"
+    "(def- scan4-vec ((v i32-vec) (i i64) (lim4 i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim4) acc\n"
+    "    (let* ((a (i32-vec-ref v i))\n"
+    "           (b (i32-vec-ref v (fx+ i 1)))\n"
+    "           (c (i32-vec-ref v (fx+ i 2)))\n"
+    "           (d (i32-vec-ref v (fx+ i 3))))\n"
+    "      (scan4-vec v (fx+ i 4) lim4 (fx+ acc (fx+ (fx+ a b) (fx+ c d)))))))\n"
+    "(def run-scan4 ((n i64)) -> i64\n"
+    "  (let* (((v0 !i32-vec) (i32-vec-make n 0))\n"
+    "         ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v0 0 3) 1 5) 2 7) 3 11))\n"
+    "         ((v2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v1 4 13) 5 17) 6 19) 7 23))\n"
+    "         (vn (len v2)))\n"
+    "    (scan4-vec v2 0 (fx- vn 4) 0)))\n"
+    "(def- neg-idx-read ((s str) (i i64) (lim8 i64)) -> i64\n"
+    "  (if (fx> i lim8) -1 (if (u64= (bytes-u64-at s i) 0) 0 1)))\n"
+    "(def- strbuf-resize-read ((sb !strbuf) (i i64) (lim8 i64)) -> i64\n"
+    "  (let (((sb2 !strbuf) (strbuf-push-byte! sb 65)))\n"
+    "    (if (fx> i lim8) -1 (byte (strbuf-to-str sb2) (fx+ i 8)))))\n"))
+
+;; Corpus part 2: multi-back-edge pointer-chasing `uiv2` + join unboxing + `ptw_neg` + 61-bit wraparound guard.
+(def- src-part2 () -> str
+  (cat
+    "(def- p16-pick ((m i32-vec) (i i64) (best i64) (sz15 i64)) -> i64\n"
+    "  (if (fx= i 4) best\n"
+    "    (let* ((w (i32-vec-ref m i))\n"
+    "           (nxt (fxand w 32767))\n"
+    "           (s (fxand w 268402688)))\n"
+    "      (if (fx< w sz15)\n"
+    "        (p16-pick m nxt i s)\n"
+    "        (p16-pick m nxt best sz15)))))\n"
+    "(def- p16-walk ((m !i32-vec) (i i64) (k i64) (j i64)) -> !i32-vec\n"
+    "  (if (fx= k i) m\n"
+    "    (let* ((w0 (i32-vec-ref m k))\n"
+    "           (w2 (i32-vec-ref m (fx+ k 2)))\n"
+    "           (w3 (i32-vec-ref m (fx+ k 3)))\n"
+    "           (nv (fxand (fx+ (fx+ w2 w3) j) 268435455))\n"
+    "           ((m1 !i32-vec) (i32-vec-set m (fx+ k 2) nv))\n"
+    "           (nk (fxand w0 32767)))\n"
+    "      (p16-walk m1 i nk (fxand (fx+ j 1) 32767)))))\n"
+    "(def- p16-walk-cow ((m i32-vec) (k i64) (j i64)) -> i32-vec\n"
+    "  (let ((nv (fxand (fx+ (i32-vec-ref m (fx+ k 2)) j) 268435455)))\n"
+    "    (i32-vec-set m (fx+ k 2) nv)))\n"
+    "(def- b0-widen-loop ((s str) (t str) (p i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i p) acc\n"
+    "    (b0-widen-loop s t (len t) (fx+ i 1) (fx+ acc (byte s i)))))\n"
+    "(def- sw-callee ((s str) (k i64)) -> i64\n"
+    "  (if (fx< k 0) -1 (byte s k)))\n"
+    "(def run-sw-case ((s str) (sel i64)) -> i64\n"
+    "  (case sel (0 (sw-callee s 0)) (1 (sw-callee s 2)) (t (sw-callee s 1))))\n"
+    "(def run-arena-len ((s str)) -> i64\n"
+    "  (let ((n (with-arena (let ((tmp (cat s \"!\"))) (len tmp)))))\n"
+    "    (fx+ n (len s))))\n"
+    "(def run-p16 () -> i64\n"
+    "  (let* (((m0 !i32-vec) (i32-vec-make 32 0))\n"
+    "         (c8 (fxor 12 (fxshl 9 15)))\n"
+    "         (c12 (fxor 16 (fxshl 3 15)))\n"
+    "         (c16 (fxor 4 (fxshl 7 15)))\n"
+    "         ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m0 8 c8) 12 c12) 16 c16))\n"
+    "         (m2 (p16-walk m1 4 8 1))\n"
+    "         (b (p16-pick m2 8 8 (fxshl 99 15)))\n"
+    "         (m3 (p16-walk-cow m2 8 2))\n"
+    "         (n1 (i32-vec-ref m3 -1)))\n"
+    "    (fx+ (fx+ b (i32-vec-ref m2 10)) (fx+ (i32-vec-ref m3 10) (fx+ (i32-vec-ref m3 14) n1)))))\n"
+    "(def- wrap61-loop ((x i64) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) x\n"
+    "    (wrap61-loop (fx+ x 1) (fx- n 1))))\n"
+    "(def run-wrap61 () -> i64\n"
+    "  ;; 2^60 - 2 + 3 wraps in signed 61-bit fixnum arithmetic to -(2^60) + 1!\n"
+    "  (wrap61-loop 1152921504606846974 3))\n"))
+
+;; Pure corpus (also run on Wasm32 and alien-eval).
+(def- pure-src () -> str
+  (cat (src-part1)
+    (cat (src-part2)
+      (cat
+        "(def run-pure () -> str\n"
+        "  (let* ((a (run-scan8 \"01234567abcdefghABCDEFGH\"))\n"
+        "         (b (run-scan8 \"\"))\n"
+        "         (c (run-scan8 \"1234567\"))\n"
+        "         (d (run-scan8 \"01234567\"))\n"
+        "         (e (run-scan4 8))\n"
+        "         (f (run-p16))\n"
+        "         (g (run-wrap61))\n"
+        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\"))))\n"
+        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (str h)))))))))))))))))\n"
+        "(print (run-pure))\n"))))
+
+;; Full corpus adding trap-preservation checks (negative index, short string < 8, boundary len-7, OOB i32-vec).
+(def- full-src () -> str
+  (cat (src-part1)
+    (cat (src-part2)
+      (cat
+        "(def run-pure () -> str\n"
+        "  (let* ((a (run-scan8 \"01234567abcdefghABCDEFGH\"))\n"
+        "         (b (run-scan8 \"\"))\n"
+        "         (c (run-scan8 \"1234567\"))\n"
+        "         (d (run-scan8 \"01234567\"))\n"
+        "         (e (run-scan4 8))\n"
+        "         (f (run-p16))\n"
+        "         (g (run-wrap61))\n"
+        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\"))))\n"
+        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (str h)))))))))))))))))\n"
+        "(def- try-s ((f (fn () i64))) -> str !try\n"
+        "  (let ((r (xa-try f)))\n"
+        "    (if (equal (at r 0) 'ok) (str (at r 1)) \"ERR\")))\n"
+        "(def run-full () -> str !try\n"
+        "  (let* ((p (run-pure))\n"
+        "         (t1 (try-s (lambda () (neg-idx-read \"0123456789abcdef\" -8 8))))\n"
+        "         (t2 (try-s (lambda () (if (u64= (bytes-u64-at \"1234567\" 0) 0) 0 1))))\n"
+        "         (t3 (try-s (lambda () (if (u64= (bytes-u64-at \"01234567\" 1) 0) 0 1))))\n"
+        "         (t4 (try-s (lambda () (if (u64= (bytes-u64-at \"\" 0) 0) 0 1))))\n"
+        "         (t5 (try-s (lambda () (strbuf-resize-read (strbuf-new 8) 0 0))))\n"
+        "         (t6 (try-s (lambda () (i32-vec-ref (i32-vec-make 4 0) -5))))\n"
+        "         (t7 (try-s (lambda () (b0-widen-loop \"ab\" \"abcdefgh\" (len \"ab\") 0 0)))))\n"
+        "    (cat p (cat \"|\" (cat t1 (cat \"|\" (cat t2 (cat \"|\" (cat t3 (cat \"|\" (cat t4 (cat \"|\" (cat t5 (cat \"|\" (cat t6 (cat \"|\" t7)))))))))))))))\n"
+        "  )\n"
+        "(print (run-full))\n"))))
+
+;; Runs a command and returns `(ok-bool . trimmed-stdout-or-err)`.
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (cons t (s/trim (at r 1)))
+      (cons nil (cat "rc=" (cat (str (at r 0)) (cat " " (cat (at r 1) (at r 2)))))))))
+
+;; Extracts one `(func <name> ...)` slice from dumped AIR-L text.
+(def- extract-air-fn ((airl str) (name str)) -> str
+  (let* ((needle (cat "(func " (cat name " ")))
+         (p (string-find airl needle 0)))
+    (if (fx< p 0) ""
+      (let ((q (string-find airl "\n  (func " (fx+ p 1))))
+        (if (fx< q 0) (sub airl p (len airl)) (sub airl p q))))))
+
+;; Runs x86-64 (-O1/-O2 --verify-ir/GC64K), AIR-L structural checks, and alien-ir-verify (x86-64 + aarch64).
+(def- check-x64 ((alien str) (comp str) (irv str) (dir str) (full-p str) (pure-p str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let* ((b1 (join-path dir "o1"))
+         (b2 (join-path dir "o2"))
+         (al (join-path dir "pure.airl"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" full-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" full-p "--bin" b2) ""))
+         (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" pure-p "--out" al) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (out1 (cdr r1))
+         (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 build+run" out1)
+                  (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
+                      (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
+         (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
+                          (ck (s/ends-with out1 "|-1152921504606846975|110|ERR|ERR|ERR|ERR|ERR|ERR|ERR")
+                              "x86-64 61-bit wraparound, switch/arena & all 7 OOB/neg/short/strbuf/b0-widen traps preserved" out1))))
+         (airl (if (fx= (at cl 0) 0) (read-file al) ""))
+         (fn-s8 (extract-air-fn airl "scan8-loop"))
+         (fn-p16 (extract-air-fn airl "p16-pick"))
+         (fn-wk (extract-air-fn airl "p16-walk__pwf"))
+         (f2 (fx+ (fx+ (ck (and (fx> (len fn-s8) 0) (not (s/contains fn-s8 "(trap (sym bounds))")) (not (s/contains fn-s8 "l.ult")))
+                           "AIR-L: derived-bound `len(s) - 8` eliminated bytes-u64-at OOB trap in scan8-loop" fn-s8)
+                       (ck (and (s/contains fn-p16 "uiv2_") (s/contains fn-p16 "(i 268402688)"))
+                           "AIR-L: uiv2 unboxed multi-back-edge fixnum loop param in p16-pick" fn-p16))
+                  (ck (and (s/contains fn-wk "sv-nomv") (s/contains fn-wk "uiv2_"))
+                      "AIR-L: p16-walk__pwf kept sv-nomv (cold-sink fbip guard) and uiv2 unboxing" fn-wk)))
+         (iv1 (if (and (fx= (at cl 0) 0) (sh/exec-p irv)) (sh/exec-cmd (list irv "--air-file" al) "") (vec -1 "" "missing")))
+         (ivx (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" full-p) "") (vec -1 "" "missing")))
+         (iva (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--target" "aarch64-linux" "--file" pure-p) "") (vec -1 "" "missing")))
+         (f3 (fx+ (fx+ f1 f2)
+                  (if (sh/exec-p irv)
+                    (fx+ (ck (fx= (at iv1 0) 0) "alien-ir-verify --air-file on -O2 AIR-L" (cat (at iv1 1) (at iv1 2)))
+                         (fx+ (ck (fx= (at ivx 0) 0) "alien-ir-verify --file (x86-64)" (cat (at ivx 1) (at ivx 2)))
+                              (ck (fx= (at iva 0) 0) "alien-ir-verify --file (aarch64)" (cat (at iva 1) (at iva 2)))))
+                    (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)))))
+    (cons f3 out1)))
+
+;; Finds an optional executable on PATH or under `$HOME/bin`.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let* ((t0 (sh/which name))
+         (home (sh/getenv "HOME"))
+         (t1 (if (and (stringp home) (fx> (len home) 0)) (join-path home (cat "bin/" name)) "")))
+    (cond
+      ((and (stringp t0) (fx> (len t0) 0)) t0)
+      ((and (fx> (len t1) 0) (sh/exec-p t1)) t1)
+      (t ""))))
+
+;; Runs AArch64 (-O1/-O2/GC64K via qemu-aarch64), Wasm32 (-O1/-O2 via node & bun), and alien-eval parity checks.
+(def- check-other ((alien str) (comp str) (ev str) (dir str) (full-p str) (pure-p str) (exp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a1 (join-path dir "a64_o1"))
+         (a2 (join-path dir "a64_o2"))
+         (w1 (join-path dir "w32_o1.wasm"))
+         (w2 (join-path dir "w32_o2.wasm"))
+         (pure-exp (let ((ep (string-find exp "|ERR" 0))) (if (fx>= ep 0) (sub exp 0 ep) exp)))
+         (qemu (find-tool "qemu-aarch64"))
+         (node (find-tool "node"))
+         (bun (find-tool "bun"))
+         (fa (if (fx> (len qemu) 0)
+               (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" full-p "--bin" a1) ""))
+                      (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" full-p "--bin" a2) ""))
+                      (ra1 (if (fx= (at ca1 0) 0) (run-bin (list qemu a1)) (cons nil (cat (at ca1 1) (at ca1 2)))))
+                      (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2)) (cons nil (cat (at ca2 1) (at ca2 2)))))
+                      (rag (if (fx= (at ca2 0) 0) (run-bin (list qemu a2 "--gc-size" "65536")) (cons nil (cat (at ca2 1) (at ca2 2))))))
+                 (fx+ (fx+ (ck (and (car ra1) (equal (cdr ra1) exp)) "AArch64 -O1 parity" (cdr ra1))
+                           (ck (and (car ra2) (equal (cdr ra2) exp)) "AArch64 -O2 --verify-ir parity" (cdr ra2)))
+                      (ck (and (car rag) (equal (cdr rag) exp)) "AArch64 -O2 GC64K parity" (cdr rag))))
+               (progn (print "[SKIP] AArch64 parity: qemu-aarch64 not found") 0)))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const wasi=new WASI({version:'preview1',args:['t']});"
+                  "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                  ".then(({instance})=>wasi.start(instance));"))
+         (need-w (or (fx> (len node) 0) (fx> (len bun) 0)))
+         (cw1 (if need-w (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O1" "--file" pure-p "--out-obj" w1) "") (vec -1 "" "")))
+         (cw2 (if need-w (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" pure-p "--out-obj" w2) "") (vec -1 "" "")))
+         (fwn (if (fx> (len node) 0)
+                (let* ((rw1 (if (fx= (at cw1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at cw1 1) (at cw1 2)))))
+                       (rw2 (if (fx= (at cw2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
+                  (fx+ (ck (and (car rw1) (equal (cdr rw1) pure-exp)) "Wasm32 (node) -O1 parity" (cdr rw1))
+                       (ck (and (car rw2) (equal (cdr rw2) pure-exp)) "Wasm32 (node) -O2 parity" (cdr rw2))))
+                (progn (print "[SKIP] Wasm32 (node) parity: node not found") 0)))
+         (fwb (if (fx> (len bun) 0)
+                (let* ((rb1 (if (fx= (at cw1 0) 0) (run-bin (list bun "-e" js w1)) (cons nil (cat (at cw1 1) (at cw1 2)))))
+                       (rb2 (if (fx= (at cw2 0) 0) (run-bin (list bun "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
+                  (fx+ (ck (and (car rb1) (equal (cdr rb1) pure-exp)) "Wasm32 (bun) -O1 parity" (cdr rb1))
+                       (ck (and (car rb2) (equal (cdr rb2) pure-exp)) "Wasm32 (bun) -O2 parity" (cdr rb2))))
+                (progn (print "[SKIP] Wasm32 (bun) parity: bun not found") 0)))
+         (fe (if (sh/exec-p ev)
+               (let ((re (sh/exec-cmd (list ev "--eval-file" pure-p) "")))
+                 (ck (and (fx= (at re 0) 0) (s/contains (at re 1) pure-exp)) "alien-eval parity" (cat (at re 1) (at re 2))))
+               (progn (print (cat "[SKIP] alien-eval parity: " (cat ev " not found"))) 0))))
+    (fx+ fa (fx+ fwn (fx+ fwb fe)))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cli-args))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "o2_air_rel_bce_uiv_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (full-p (join-path dir "full.aln"))
+         (pure-p (join-path dir "pure.aln")))
+    (write-file full-p (full-src))
+    (write-file pure-p (pure-src))
+    (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
+           (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
+           (fails (fx+ (car r1) f2)))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= fails 0)
+        (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)
+        (progn (print (cat "[ERR] o2_air_rel_bce_uiv_test: " (cat (str fails) " failed"))) 1)))))

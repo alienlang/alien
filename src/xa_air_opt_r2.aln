@@ -309,17 +309,26 @@
 
 ;; Match a 1-instruction `(l.eq x (i K))` + `br` join block `J` (0/1 param; no `inst-tgts`, no `term-attrs`, no facts/escape).
 (def- xa-air-r2jt-match-join (fn jblk (jid i64) blocks (nb i64) inst-tgts)
-  (let* ((iv (xa-air-blk-insts jblk)) (tm (xa-air-blk-term jblk)) (jat (xa-air-blk-attrs jblk))
+  (let* ((iv (xa-air-blk-insts jblk))
+         (tm (xa-air-blk-term jblk))
+         (jat (xa-air-blk-attrs jblk))
          (jps (xa-air-blk-params jblk)))
     (if (or (not (fx= (vec-len iv) 1)) (null tm) (not (equal (str (xa-air-term-op tm)) "br"))
             (not (null (xa-air-term-attrs tm))) (has inst-tgts (str (xa-air-blk-name jblk)))
             (xa-air-v-has-attr-p jat "handler") (xa-air-v-has-attr-p jat "loop-header")
             (and (pairp jps) (pairp (cdr jps))))
       nil
-      (let* ((ci (vec-ref iv 0)) (ds (xa-air-inst-dsts ci)) (cas (xa-air-inst-args ci)) (tas (xa-air-term-args tm))
+      (let* ((ci (vec-ref iv 0))
+             (ds (xa-air-inst-dsts ci))
+             (cas (xa-air-inst-args ci))
+             (tas (xa-air-term-args tm))
              (p0 (if (pairp jps) (xa-air-v-param-name (car jps)) nil))
              (cd (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
-             (esc-d (if (null cd) (map) (if (null p0) (put (map) cd t) (put (put (map) p0 t) cd t))))
+             (esc-d
+               (cond
+                 ((null cd) (map))
+                 ((null p0) (put (map) cd t))
+                 (t (put (put (map) p0 t) cd t))))
              (p0-ok (and (not (null cd)) (null (xa-air-inst-facts ci)) (xa-air-r2jt-attrs-ok-p (xa-air-inst-attrs ci))
                          (or (null p0) (not (equal p0 (if (and (pairp cas) (eq (xa-air-v-op-tag (nth 0 cas)) 'var)) (xa-air-v-op-arg1 (nth 0 cas)) ""))))
                          (xa-air-r2u-no-esc blocks 0 nb (put (map) jid t) esc-d)
@@ -395,7 +404,6 @@
            (hit (and (or (equal op "call") (equal op "call.u")) (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                      (equal (str (xa-air-v-op-arg1 (car as))) fname))))
       (xa-air-r2us-cc-insts insts (fx+ i 1) n fname (if hit (fx+ acc 1) acc)))))
-
 
 ;; W2B-2: Preheader-guarded 4x unrolling of tight strided single-store `nogc` inner loops
 ;; (`for (k = k0; k <= lim; k += step) buf[k] = val;`) -> 4 stores per branch + 0..3 cleanup tail.
@@ -748,3 +756,32 @@
             (let ((blks2 (if (fx= (map-len sm) 0) blks1 (xa-air-opt-apply-subst-blks blks1 0 nb sm nil))))
               (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn blks2)))))))))
 
+;; Record derived-bound (`ubv:`/`ub8v:`) and dominating `ult` (`ul:`/`um:`) facts along one branch edge in dom-prop `ptr-m`.
+(def xa-air-opt-dp-rel-edge (cinfo pol ptr-m srng)
+  (if (not (pairp cinfo)) ptr-m
+    (let* ((op0 (car cinfo)) (op (if pol op0 (xa-air-opt-l-dp-neg-cmp op0))) (a (nth 1 cinfo)) (b (nth 2 cinfo)))
+      (cond
+        ((and (equal op "l.ult") (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var))
+         (let* ((ia (xa-air-v-op-arg1 a)) (lb (xa-air-v-op-arg1 b))
+                (p1 (put ptr-m (cat "ul:" (cat ia (cat ":" lb))) t))
+                (ak (get ptr-m (cat "ak:" ia))) (br (if (null ak) nil (get srng (car ak)))))
+           (if (and (not (null ak)) (pairp br) (not (null (car br))) (>= (car br) 0)
+                    (not (null (cdr br))) (<= (cdr br) 4611686018427387903))
+             (let* ((mk (cat "um:" (cat (car ak) (cat ":" lb)))) (old (get p1 mk))
+                    (p2 (put p1 (cat "ul:" (cat (car ak) (cat ":" lb))) t)))
+               (if (and (numberp old) (fx>= old (cdr ak))) p2 (put p2 mk (cdr ak))))
+             p1)))
+        ((or (equal op "l.le") (equal op "l.lt") (equal op "l.ge") (equal op "l.gt"))
+         (let* ((sw (or (equal op "l.ge") (equal op "l.gt"))) (lo-op (if sw b a)) (hi-op (if sw a b))
+                (st-p (or (equal op "l.lt") (equal op "l.gt"))))
+           (if (not (and (eq (xa-air-v-op-tag lo-op) 'var) (eq (xa-air-v-op-tag hi-op) 'var))) ptr-m
+             (let* ((an (xa-air-v-op-arg1 lo-op)) (bn (xa-air-v-op-arg1 hi-op)) (ra (get srng an)))
+               (if (not (and (pairp ra) (not (null (car ra))) (>= (car ra) 0))) ptr-m
+                 (let ((b8 (get ptr-m (cat "lb8:" bn))) (bu (get ptr-m (cat "lb:" bn))))
+                   (cond
+                     ((and (pairp b8) (fx>= (fx+ (cdr b8) (if st-p 1 0)) 1))
+                      (put ptr-m (cat "ub8v:" an) (cons (car b8) (fx+ (cdr b8) (if st-p 1 0)))))
+                     ((and (pairp bu) (fx>= (fx+ (cdr bu) (if st-p 1 0)) 1))
+                      (put ptr-m (cat "ubv:" an) (cons (car bu) (fx+ (cdr bu) (if st-p 1 0)))))
+                     (t ptr-m))))))))
+        (t ptr-m)))))

@@ -2614,7 +2614,7 @@ func xaeT18bDynNom(tname string) string {
 func xaeT18bDynUnnom(s string) string {
 	c := func() any { if ((alLen(s) > 2) && (alAt(s, 0) == 124)) { return stringFind(s, ":", 1) }; return -1 }()
 	n := func() any { if (c > 1) { return xaeParseUintLoop(s, 1, c, 0) }; return -1 }()
-	if ((n >= 0) && (alWrap((c + alWrap((1 + n)))) <= alLen(s))) {
+	if ((n >= 0) && (n <= alWrap((alLen(s) - alWrap((c + 1)))))) {
 		return alSub(s, alWrap((c + 1)), alWrap((c + alWrap((1 + n)))))
 	} else {
 		return s

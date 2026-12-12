@@ -2442,14 +2442,19 @@ fun xaeFix64p(v: Any?): Any? {
     return (numberp(v) && !f64p(v) && v >= -9223372036854775808L && v <= 9223372036854775807L)
 }
 
-// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 fun xaeParseUintLoop(s: String, i: Long, n: Long, acc: Long): Long {
     if (i >= n) {
         return acc
     } else {
         val c = s[i.toInt()]
         if (c >= 48L && c <= 57L) {
-            return xaeParseUintLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+            val d = c - 48L
+            if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                return -1L
+            } else {
+                return xaeParseUintLoop(s, i + 1L, n, (acc * 10L) + d)
+            }
         } else {
             return -1L
         }
