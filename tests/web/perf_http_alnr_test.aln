@@ -822,7 +822,13 @@
                               (equal (cdr (at (wr/routematch-params m) 0)) "9876")))
         (_ nil)))
     (check "fast-root shape2 non-i64 -> 404"
-      (match (wr/router-match-with-head r "GET" "/accounts/abc/posts/x") ((wr/RouteNotFound) t) (_ nil)))
+      (and (match (wr/router-match-with-head r "GET" "/accounts/abc/posts/x") ((wr/RouteNotFound) t) (_ nil))
+           (match (wr/router-match-with-head r "GET" "/accounts//posts/x") ((wr/RouteNotFound) t) (_ nil))
+           (match (wr/router-match-with-head r "GET" "/accounts/1234567890123456789/posts/x") ((wr/RouteNotFound) t) (_ nil))
+           (match (wr/router-match-with-head r "GET" "/accounts/123456789012345678/posts/x")
+             ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 1)
+                                   (equal (cdr (at (wr/routematch-params m) 0)) "123456789012345678")))
+             (_ nil))))
     (check "fast-root shape2 dot -> 404"
       (and (match (wr/router-match-with-head r "GET" "/accounts/42/posts/.") ((wr/RouteNotFound) t) (_ nil))
            (match (wr/router-match-with-head r "GET" "/accounts/42/posts/..") ((wr/RouteNotFound) t) (_ nil))))
