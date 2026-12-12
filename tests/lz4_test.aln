@@ -150,9 +150,25 @@
     (and (reject "independent block cross-boundary backref" (l/frame-decompress fr-ind) "lz4: invalid match offset")
          (expect "linked block cross-boundary backref" (l/frame-decompress fr-lnk) "ABCDEFGHEFGH12345678"))))
 
+;; Builds n short-match records ("ABCD" + 2 varying bytes) to stress LZ4 encoder O(1) stack on Wasm32.
+(def- lz4-many-matches ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b1 (fx+ 33 (fxmod i 90))) (b2 (fx+ 33 (fxmod (fx/ i 90) 90))))
+      (lz4-many-matches (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "ABCD") b1) b2) (fx+ i 1) n))))
+
+;; Regressions: 4,000 extended-literal sequences and 6,000 short matches stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- o1-stack-regressions () -> bool
+  (let* ((seq (cat (bytes-byte 240) (bytes-byte 0) "AAAAAAAAAAAAAAA" (bytes-byte 1) (bytes-byte 0)))
+         (blk (cat (repeat-bytes seq 4000) (bytes-byte 192) "AAAAAAAAAAAA"))
+         (dec-ok (match (l/block-decompress blk)
+                   ((res/Ok s) (fx= (len s) 76012))
+                   ((res/Err _) nil)))
+         (enc-ok (round-trip (lz4-many-matches (strbuf-new 40000) 0 6000))))
+    (and dec-ok enc-ok)))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
