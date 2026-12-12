@@ -433,7 +433,20 @@
         (let* ((ctok (match (auth/csrf-token-make secret "s" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ "")))
                (m (len ctok))
                (bad (cat (sub ctok 0 (fx- m 1)) (bytes-byte (fx+ (byte ctok (fx- m 1)) 1)))))
-          (and (auth/csrf-verify secret "s" ctok ctok) (not (auth/csrf-verify secret "s" bad bad))))))))
+          (and (auth/csrf-verify secret "s" ctok ctok) (not (auth/csrf-verify secret "s" bad bad)))))
+      ;; Fast-path JWT scanner must reject raw invalid UTF-8 bytes in flat claims (falling back to json/parse-unique).
+      (chk "jwt-profile-rejects-invalid-utf8-sub"
+        (let* ((prof (mw/make-jwtprofile (mw/PinHs256) secret "https://iss" "app" 3600))
+               (bad-ff (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u" (bytes-byte 255) "\",\"exp\":2000}")))
+               (bad-sur (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u"
+                                               (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\",\"exp\":2000}")))
+               (ok-utf8 (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u"
+                                               (bytes-byte 195) (bytes-byte 169) "\",\"exp\":2000}"))))
+          (and (match (mw/jwt-profile-verify prof bad-ff 1500) ((res/Err _) t) (_ nil))
+               (match (mw/jwt-profile-verify prof bad-sur 1500) ((res/Err _) t) (_ nil))
+               (match (mw/jwt-profile-verify prof ok-utf8 1500)
+                 ((res/Ok sub-v) (equal sub-v (cat "u" (bytes-byte 195) (bytes-byte 169))))
+                 (_ nil))))))))
 
 ;; Run all web.auth tests.
 (def main () -> i64

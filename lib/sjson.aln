@@ -547,30 +547,26 @@
            (fxor 128 (fxand (fxshr cp 6) 63)))
          (fxor 128 (fxand cp 63))))))
 
-  ;; Decodes a \uXXXX escape (and required paired \uYYYY for high surrogates) directly into out.
-  (def- parse-str-unicode ((s str) (j i64) (n i64) (out !strbuf)) -> (values bool str i64)
+  ;; Decodes a \uXXXX escape (and required paired \uYYYY for high surrogates), returning (values ok cp err next-pos).
+  (def- decode-str-unicode ((s str) (j i64) (n i64)) -> (values bool i64 str i64)
     (let ((u1 (parse-hex4 s (fx+ j 2) n)))
       (cond
         ((fx< u1 0)
-         (values nil (cat "sjson: invalid \\uXXXX escape at offset " (str j)) j))
+         (values nil 0 (cat "sjson: invalid \\uXXXX escape at offset " (str j)) j))
         ((and (fx>= u1 55296) (fx<= u1 56319))
          (if (and (fx<= (fx+ j 12) n)
                   (fx= (byte s (fx+ j 6)) 92)
                   (fx= (byte s (fx+ j 7)) 117))
            (let ((u2 (parse-hex4 s (fx+ j 8) n)))
              (if (and (fx>= u2 56320) (fx<= u2 57343))
-               (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))))
-                     (nx2 (fx+ j 12)))
-                 (parse-str-sb s nx2 (scan-str-stop s nx2 n) n (push-utf8 out cp)))
-               (values nil (cat "sjson: invalid low surrogate at offset " (str (fx+ j 6))) (fx+ j 6))))
-           (values nil (cat "sjson: lone high surrogate at offset " (str j)) j)))
+               (values t (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))) "" (fx+ j 12))
+               (values nil 0 (cat "sjson: invalid low surrogate at offset " (str (fx+ j 6))) (fx+ j 6))))
+           (values nil 0 (cat "sjson: lone high surrogate at offset " (str j)) j)))
         ((and (fx>= u1 56320) (fx<= u1 57343))
-         (values nil (cat "sjson: lone low surrogate at offset " (str j)) j))
-        (t
-         (let ((nx6 (fx+ j 6)))
-           (parse-str-sb s nx6 (scan-str-stop s nx6 n) n (push-utf8 out u1)))))))
+         (values nil 0 (cat "sjson: lone low surrogate at offset " (str j)) j))
+        (t (values t u1 "" (fx+ j 6))))))
 
-  ;; Decodes an escaped JSON string body directly into one affine !strbuf with zero chunk lists.
+  ;; Decodes an escaped JSON string body directly into one affine !strbuf (self-tail-recursive for O(1) Wasm32 stack).
   (def- parse-str-sb ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> (values bool str i64)
     (if (fx>= j n)
       (values nil "sjson: unterminated string" j)
@@ -595,7 +591,11 @@
                ((fx>= ch 0)
                 (let ((nx (fx+ j 2)))
                   (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 ch))))
-               ((fx= e 117) (parse-str-unicode s j n o1))
+               ((fx= e 117)
+                (bind ((ok bool) (cp i64) (err str) (nx i64)) (decode-str-unicode s j n)
+                  (if (not ok)
+                    (values nil err nx)
+                    (parse-str-sb s nx (scan-str-stop s nx n) n (push-utf8 o1 cp)))))
                (t (values nil (cat "sjson: invalid escape sequence at offset " (str j)) j)))))))))
 
   ;; Parses a JSON string body starting immediately after '"': one SIMD scan + sub when escape-free.
