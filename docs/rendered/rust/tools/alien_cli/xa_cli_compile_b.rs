@@ -417,10 +417,11 @@ fn xac_mc_publish_hit(opts: XacOpts, art_hit: String, bpair: Val, t0: i64) -> i6
     }
 }
 
-/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+/// compile, and publish Layer-3 artifact.
 // local
 // !caps: (!io !fs !net !exec !try)
-fn xac_compile_staged_miss(eff_opts: XacOpts, compiler: String, self_dir: String, t0: i64, mc_dir: Val, comp_fp: Val, art_key: Val, art_path: Val, eff_work_path: String, bpair: Val, direct_stage: Val) -> i64 {
+fn xac_compile_staged_miss(eff_opts: XacOpts, compiler: String, self_dir: String, t0: i64, mc_dir: Val, comp_fp: Val, art_key: Val, art_path: Val, eff_work_path: String, bpair: Val, direct_stage: Val, pre_src: Val) -> i64 {
     let opts_mc = if (stringp(mc_dir) && stringp(comp_fp)) {
         map_put(map_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp)
     } else {
@@ -439,7 +440,7 @@ fn xac_compile_staged_miss(eff_opts: XacOpts, compiler: String, self_dir: String
             sym("expanded"),
             mac_path,
             mpair,
-            xac_macro_source_input(opts_w, cons(None, compiler), eff_work_path, bpair, true),
+            xac_macro_source_input_src(opts_w, cons(None, compiler), eff_work_path, bpair, true, pre_src),
             xac_let_ok_with(
                 e(
                     {
@@ -462,7 +463,7 @@ fn xac_compile_staged_miss(eff_opts: XacOpts, compiler: String, self_dir: String
         )
     } else {
         {
-            let mac = xac_macro_compile_input(opts_w, cons(None, compiler), eff_work_path, bpair);
+            let mac = xac_macro_compile_input_src(opts_w, cons(None, compiler), eff_work_path, bpair, pre_src);
             let mpair = (if al_eq(head(mac), sym("expanded")) { tail(mac) } else { None });
             let run_opts = (if al_truthy(&(mpair)) { map_put(opts_w, "file", tail(mpair)) } else { opts_w });
             let r2 = xac_do_compile_with(run_opts, compiler, self_dir, t0);
@@ -509,7 +510,7 @@ fn xac_do_compile_bundled(eff_opts: XacOpts, file_p: String, compiler: String, s
         } else {
             None
         };
-        let bres = xac_prepare_bundle_src_ex(
+        let bres = xac_prepare_bundle_src_opt(
             eff_opts,
             file_p,
             lib_ok,
@@ -517,7 +518,8 @@ fn xac_do_compile_bundled(eff_opts: XacOpts, file_p: String, compiler: String, s
             cons(None, compiler),
             pre_mc,
             comp_rec,
-            (!al_truthy(&(art_elig)))
+            (!al_truthy(&(art_elig))),
+            true
         );
         if al_eq(head(bres), sym("err")) {
             xac_err_opts(eff_opts, "compile", tail(bres), 1, t0)
@@ -562,14 +564,16 @@ fn xac_do_compile_bundled(eff_opts: XacOpts, file_p: String, compiler: String, s
                     };
                     let direct_stage = (if al_truthy(&(is_dir)) { st_pair } else { None });
                     let eff_work_path = (if al_truthy(&(st_pair)) { tail(st_pair) } else { head(tail(bres)) });
-                    xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, art_key, art_path, eff_work_path, bpair, direct_stage)
+                    xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, art_key, art_path, eff_work_path, bpair, direct_stage, (if al_truthy(&(is_dir)) { raw_src } else { work_src }))
                 }
             }
+        } else if al_eq(head(bres), sym("direct-fast")) {
+            xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, head(tail(bres)), None, None, tail(tail(bres)))
         } else {
             let is_b = al_eq(head(bres), sym("bundled"));
             let bpair = (if al_truthy(&(is_b)) { tail(bres) } else { None });
             let work_path = (if al_truthy(&(is_b)) { tail(bpair) } else { tail(bres) });
-            xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, work_path, bpair, None)
+            xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, work_path, bpair, None, None)
         }
     }
 }
