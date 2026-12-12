@@ -702,14 +702,19 @@
 
 ;;; --- Split Planning, File Execution, --check & --dry-run ---
 
+;; Guarded sh/dir-p that fails closed on EACCES/ELOOP instead of raising.
+(def- try-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/dir-p p)))))
+    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
 ;; Ensures parent directories exist for target path p.
-(def- ensure-parent-dir ((p str)) -> bool !fs
+(def- ensure-parent-dir ((p str)) -> bool (!fs !try)
   (let ((dir (sh/dirname p)))
-    (if (or (equal dir ".") (equal dir "/") (sh/dir-p dir))
+    (if (or (equal dir ".") (equal dir "/") (try-dir-p dir))
       t
       (progn
         (ensure-parent-dir dir)
-        (if (sh/dir-p dir) t (not (null (sys-mkdir dir))))))))
+        (if (try-dir-p dir) t (not (null (sys-mkdir dir))))))))
 
 ;; Returns t iff every byte in rev[i..n) is printable non-whitespace ASCII.
 (def- safe-git-rev-chars-p ((rev str) (i i64) (n i64)) -> bool
@@ -1129,7 +1134,7 @@
       (if (null err) (self-test-fuzz (fx+ c 1)) err))))
 
 ;; Writes each (rel . text) fixture under dir, creating parent directories; `@WS@` in a text names dir.
-(def- write-fixtures ((dir str) files) !fs
+(def- write-fixtures ((dir str) files) (!fs !try)
   (if (null files)
     t
     (let ((p (sh/path-join dir (car (car files)))))
@@ -1348,10 +1353,18 @@
              (_w2 (write-file (sh/path-join ws "m.sexp")
                     "(split-manifest (source \"src/a.aln\") (rules (assign (top \"g\") \"evil/pwn.aln\")))\n"))
              (rc (run-split ws (sh/path-join ws "m.sexp") nil nil nil nil nil nil))
+             (fifo (sh/path-join d "m.fifo"))
+             (eloop (sh/path-join d "m.loop"))
+             (_mf (sys-exec (list "mkfifo" fifo) ""))
+             (_ml (sys-exec (list "/bin/ln" "-s" eloop eloop) ""))
+             (rc-fifo (run-split ws fifo nil nil nil nil t nil))
+             (rc-eloop (run-split ws eloop nil nil nil nil t nil))
              (leaked (sh/exists-p (sh/path-join out "pwn.aln"))))
         (sh/rm-rf d)
         (cond
           ((fx= rc 0) "symlink-ancestor: write through symlinked dir succeeded")
+          ((fx= rc-fifo 0) "hostile-io: FIFO manifest succeeded")
+          ((fx= rc-eloop 0) "hostile-io: ELOOP manifest succeeded")
           (leaked "symlink-ancestor: file written outside workspace")
           (t nil))))))
 

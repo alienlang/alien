@@ -215,21 +215,37 @@
 ;; Filesystem Safety, Source Discovery & Pure Alien SHA-256
 ;; ---------------------------------------------------------------------------
 
-;; Tests via sys-lstat that a path exists as a regular non-symlink file (S_IFREG).
-(def rs-lstat-reg-p (p) !fs-ro
+;; Probes sys-lstat under xa-try so EACCES/ELOOP/ENOTDIR return nil instead of raising an uncaught trap.
+(def- rs-lstat-safe (p) (!fs-ro !try)
   (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
     nil
-    (let ((st (sys-lstat p)))
-      (and (not (null st))
-           (fx= (fxand (nth 2 st) 61440) 32768)))))
+    (let ((tr (xa-try (lambda () (sys-lstat p)))))
+      (if (eq (at tr 0) 'ok) (at tr 1) nil))))
 
-;; Tests via sys-lstat that a path exists as a real non-symlink directory (S_IFDIR).
-(def rs-lstat-dir-p (p) !fs-ro
+;; Probes sys-stat under xa-try so EACCES/ELOOP/ENOTDIR return nil instead of raising an uncaught trap.
+(def- rs-stat-safe (p) (!fs-ro !try)
   (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
     nil
-    (let ((st (sys-lstat p)))
-      (and (not (null st))
-           (fx= (fxand (nth 2 st) 61440) 16384)))))
+    (let ((tr (xa-try (lambda () (sys-stat p)))))
+      (if (eq (at tr 0) 'ok) (at tr 1) nil))))
+
+;; Tests via guarded sys-lstat that a path exists as a regular non-symlink file (S_IFREG).
+(def rs-lstat-reg-p (p) (!fs-ro !try)
+  (let ((st (rs-lstat-safe p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; Tests via guarded sys-lstat that a path exists as a real non-symlink directory (S_IFDIR).
+(def rs-lstat-dir-p (p) (!fs-ro !try)
+  (let ((st (rs-lstat-safe p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 16384))))
+
+;; Tests via guarded sys-stat that a path is a directory (failing closed on EACCES/ELOOP).
+(def- rs-dir-safe-p (p) (!fs-ro !try)
+  (let ((st (rs-stat-safe p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 16384))))
 
 ;; Walks raw path prefix components segment-by-segment checking each with sys-lstat for symlinks.
 (def rs-walk-symlink-prefixes (cur segs) (!fs-ro !try)
@@ -408,24 +424,25 @@
         (t
          (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -f \"$1\" ] && [ -x \"$1\" ]" "_" p) "")) 0))))))
 
-;; Tests via sys-lstat that a directory exists (non-symlink) with exact permission mode 0700 (no suid/sgid/sticky).
-(def rs-lstat-dir-mode-0700-p (p) !fs-ro
-  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
-    nil
-    (let ((st (sys-lstat p)))
-      (and (not (null st))
-           (fx= (fxand (nth 2 st) 61440) 16384)
-           (fx= (fxand (nth 2 st) 4095) 448)))))
+;; Tests via guarded sys-lstat that a directory exists (non-symlink) with exact permission mode 0700 (no suid/sgid/sticky).
+(def rs-lstat-dir-mode-0700-p (p) (!fs-ro !try)
+  (let ((st (rs-lstat-safe p)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 16384)
+         (fx= (fxand (nth 2 st) 4095) 448))))
 
-;; Reads a regular file via exact-sized mmap-file with fallback to read-file, returning (ok . bytes) or (err . message).
+;; Reads a regular file via exact-sized mmap-file with fallback to read-file (rejecting FIFOs/dirs), returning (ok . bytes) or (err . message).
 (def rs-try-read-file (p) (!fs-ro !try)
-  (let ((tr (xa-try (lambda () (mmap-file p)))))
-    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
-      (cli/ok (at tr 1))
-      (let ((tr2 (xa-try (lambda () (read-file p)))))
-        (if (eq (at tr2 0) 'ok)
-          (cli/ok (at tr2 1))
-          (cli/err (cat "failed to read " p ": " (str (at tr2 1)))))))))
+  (let ((st (rs-stat-safe p)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+      (cli/err (cat "not a regular file: " p))
+      (let ((tr (xa-try (lambda () (mmap-file p)))))
+        (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
+          (cli/ok (at tr 1))
+          (let ((tr2 (xa-try (lambda () (read-file p)))))
+            (if (eq (at tr2 0) 'ok)
+              (cli/ok (at tr2 1))
+              (cli/err (cat "failed to read " p ": " (str (at tr2 1)))))))))))
 
 ;; Computes lowercase 64-hex SHA-256 of a file using builtin sha256 without spawning sha256sum.
 (def rs-sha256-file (p) (!fs-ro !try)
@@ -443,7 +460,7 @@
      (cli/err (cat "invalid " label ": " raw)))
     ((or (rs-dir-symlink-p raw stripped)
          (not (rs-lstat-dir-p stripped))
-         (not (sh/dir-p stripped)))
+         (not (rs-dir-safe-p stripped)))
      (cli/err (cat "invalid " label ": " raw)))
     (t
      (let ((rc (fs/realpath-m stripped)))
@@ -496,7 +513,7 @@
 
 ;; Resolves the git common directory shared by every worktree by reading .git directly (zero git forks); nil when absent.
 (def- rs-git-common-dir () (!fs-ro !try)
-  (let ((st (sys-lstat ".git")))
+  (let ((st (rs-lstat-safe ".git")))
     (cond
       ((null st) nil)
       ((fx= (fxand (nth 2 st) 61440) 16384) ".git")
@@ -555,7 +572,7 @@
 
 ;; Tests whether a cache root holds nothing but entries this cache owns, so the clean-cache marker is never
 ;; planted in a directory that also holds unrelated files.
-(def- rs-cache-shaped-p (root entries) !fs-ro
+(def- rs-cache-shaped-p (root entries) (!fs-ro !try)
   (if (null entries)
     t
     (let ((e (car entries)))
@@ -566,7 +583,7 @@
          (rs-cache-shaped-p root (cdr entries)))
         ((equal e "macros")
          (let* ((dir (sh/path-join root e))
-                (marker (if (rs-lstat-dir-p dir) (sys-lstat (sh/path-join dir ".alien-cache-marker")) nil)))
+                (marker (if (rs-lstat-dir-p dir) (rs-lstat-safe (sh/path-join dir ".alien-cache-marker")) nil)))
            (and marker (fx= (fxand (nth 2 marker) 61440) 32768)
                 (rs-cache-shaped-p root (cdr entries)))))
         ((equal e "render")
@@ -581,7 +598,7 @@
 ;; holding cache entries alone, so clean-cache can never be pointed at unrelated files.
 (def- rs-cache-mark (root fresh) (!fs !try)
   (let ((marker (sh/path-join root ".alien-cache-marker")))
-    (if (or (not (null (sys-lstat marker)))
+    (if (or (not (null (rs-lstat-safe marker)))
             (and (not fresh) (not (rs-cache-shaped-p root (sys-readdir root)))))
       nil
       (sh/write-atomic marker
@@ -592,7 +609,7 @@
 (def- rs-prepare-cache-gen-io (root render-sha) (!fs !exec !try)
   (if (or (null root) (not (rs-hex64-p render-sha)))
     nil
-    (let ((fresh (null (sys-lstat root)))
+    (let ((fresh (null (rs-lstat-safe root)))
           (r1 (rs-ensure-0700-dir root root "derived cache directory")))
       (if (not (cli/ok-p r1))
         nil
@@ -668,13 +685,13 @@
 
 ;; Collects #(name mtime) for every 64-hex renderer generation directory under <root>/render, ignoring anything
 ;; else so pruning can never touch a directory this cache did not create.
-(def- rs-cache-gens-loop (gens-root entries acc) !fs-ro
+(def- rs-cache-gens-loop (gens-root entries acc) (!fs-ro !try)
   (if (null entries)
     acc
     (let ((ent (car entries)))
       (if (not (rs-hex64-p ent))
         (rs-cache-gens-loop gens-root (cdr entries) acc)
-        (let ((st (sys-lstat (sh/path-join gens-root ent))))
+        (let ((st (rs-lstat-safe (sh/path-join gens-root ent))))
           (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))
             (rs-cache-gens-loop gens-root (cdr entries) (cons (vec ent (nth 1 st)) acc))
             (rs-cache-gens-loop gens-root (cdr entries) acc)))))))
@@ -715,7 +732,7 @@
 ;; agent rendering from another worktree never has its generation deleted underneath it.
 (def- rs-prune-cache-gens-io (root render-sha keep-count grace) (!fs !fs-ro !exec !try)
   (let* ((gen (rs-cache-gen-path root render-sha))
-         (stamp (sys-lstat (sh/path-join gen ".last-used")))
+         (stamp (rs-lstat-safe (sh/path-join gen ".last-used")))
          (gens-root (sh/path-join root "render")))
     (if (or (null stamp) (not (rs-lstat-dir-p gens-root)))
       nil
@@ -776,7 +793,7 @@
             (rs-ensure-lang-dirs-loop out-dir (cdr langs))))))))
 
 ;; Collects regular non-symlink .aln source entries matching prefix/exclusion rules from one directory.
-(def rs-discover-dir-loop (dir prefix exclude entries acc) !fs-ro
+(def rs-discover-dir-loop (dir prefix exclude entries acc) (!fs-ro !try)
   (if (null entries)
     acc
     (let ((ent (car entries)))
@@ -793,7 +810,7 @@
         (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))))
 
 ;; Walks all configured source directory specs to gather modular Alien source paths.
-(def rs-discover-specs-loop (specs acc) !fs-ro
+(def rs-discover-specs-loop (specs acc) (!fs-ro !try)
   (if (null specs)
     acc
     (let* ((sp (car specs))
@@ -805,7 +822,7 @@
         (rs-discover-dir-loop dir prefix exclude entries acc)))))
 
 ;; Discovers and deterministically sorts all regular non-symlink modular Alien .aln sources.
-(def rs-discover-sources () !fs-ro
+(def rs-discover-sources () (!fs-ro !try)
   (let* ((specs (append (list (vec "src" "xa_" "xa_compiler_all.aln")
                               (vec "tools" "xa_" nil))
                         (append (rs-tool-shard-specs (rs-tool-shard-dirs))
@@ -831,7 +848,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies that every target language output for a source file exists as a regular non-symlink file.
-(def rs-all-outputs-present-p (out-dir rel langs) !fs-ro
+(def rs-all-outputs-present-p (out-dir rel langs) (!fs-ro !try)
   (if (null langs)
     t
     (let* ((lang (car langs))
@@ -898,7 +915,7 @@
          (wr (xa-try (lambda () (bytes-write-file "" probe 384)))))
     (if (not (eq (at wr 0) 'ok))
       (progn (sys-unlink probe) nil)
-      (let ((st (sys-lstat probe)))
+      (let ((st (rs-lstat-safe probe)))
         (sys-unlink probe)
         (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
           (nth 1 st)
@@ -917,7 +934,7 @@
 ;; Loads racy-git-safe stat cache from <stamp-dir>/.stat-cache-v2, returning #(eff-cutoff bin-rec src-map) or nil.
 (def- rs-load-stat-cache (stamp-dir) (!fs-ro !try)
   (let* ((cpath (sh/path-join stamp-dir ".stat-cache-v2"))
-         (st (sys-lstat cpath)))
+         (st (rs-lstat-safe cpath)))
     (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
       nil
       (let ((rd (rs-try-read-file cpath)))
@@ -946,7 +963,7 @@
        (fx< (bytes-find-byte p 0 13) 0)))
 
 ;; Re-stats every source cache candidate post-render and keeps only entries strictly older than snap-sec with unchanged metadata.
-(def- rs-format-stable-cache-entries (entries snap-sec acc) !fs-ro
+(def- rs-format-stable-cache-entries (entries snap-sec acc) (!fs-ro !try)
   (if (null entries)
     (reverse acc)
     (let* ((e (car entries))
@@ -955,7 +972,7 @@
            (mt (at e 2))
            (md (at e 3))
            (sha (at e 4))
-           (st2 (if (and (rs-cache-path-ok-p p) (< mt snap-sec)) (sys-lstat p) nil)))
+           (st2 (if (and (rs-cache-path-ok-p p) (< mt snap-sec)) (rs-lstat-safe p) nil)))
       (if (and (not (null st2))
                (fx= (fxand (nth 2 st2) 61440) 32768)
                (= (nth 0 st2) sz)
@@ -973,7 +990,7 @@
       (let* ((bin-st2 (if (and (not (null bin-st))
                                (< (nth 1 bin-st) snap-sec)
                                (rs-cache-path-ok-p render-bin))
-                        (sys-lstat render-bin)
+                        (rs-lstat-safe render-bin)
                         nil))
              (bin-lines (if (rs-stat-same-reg-p bin-st bin-st2)
                           (list (cat "BIN\t" render-bin "\t" (str (nth 0 bin-st)) "\t"
@@ -986,7 +1003,7 @@
 
 ;; Resolves render-bin's SHA-256 using the racy-git-safe stat cache, lazily sampling snap-sec BEFORE reading on a miss.
 (def- rs-resolve-render-sha (render-bin stamp-dir force stat-cache) (!fs !try)
-  (let* ((bin-st (sys-lstat render-bin))
+  (let* ((bin-st (rs-lstat-safe render-bin))
          (reg-p (and (not (null bin-st)) (fx= (fxand (nth 2 bin-st) 61440) 32768)))
          (cached (if (and (not force) reg-p (not (null stat-cache))) (at stat-cache 1) nil)))
     (if (and (not (null cached))
@@ -1008,7 +1025,7 @@
   (if (null sources)
     (cli/ok (vec skipped need-acc (reverse cache-acc) dirty snap-sec))
     (let* ((src (car sources))
-           (st (sys-lstat src))
+           (st (rs-lstat-safe src))
            (reg-p (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
            (cent (if (and (not force) reg-p (not (null cache-cutoff)) (has src-cache src))
                    (get src-cache src)
@@ -1024,7 +1041,7 @@
                      (src-sha (at cent 3)))
                  (cli/ok (vec sz src-sha st (cons (vec src sz (nth 1 st) (nth 2 st) src-sha) cache-acc) dirty snap-sec)))
                (let* ((snap2 (if (null snap-sec) (rs-sample-fs-sec stamp-dir) snap-sec))
-                      (st-now (sys-lstat src))
+                      (st-now (rs-lstat-safe src))
                       (reg-now (and (not (null st-now)) (fx= (fxand (nth 2 st-now) 61440) 32768)))
                       (rd (rs-try-read-file src)))
                  (if (not (cli/ok-p rd))
@@ -1237,7 +1254,7 @@
          (expected (at info 1))
          (src (at info 2))
          (pre-st (at info 3))
-         (post-st (sys-lstat src)))
+         (post-st (rs-lstat-safe src)))
     (cond
       ((fs/symlink-p stamp-path)
        (progn
@@ -1270,7 +1287,7 @@
       ((fs/symlink-p out-path)
        (list (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path)))
       ((and cache-read (rs-cache-fetch entry out-path)) nil)
-      ((not (null (sys-lstat tmp-path)))
+      ((not (null (rs-lstat-safe tmp-path)))
        (list (cat "[RENDER-SRC] ERROR: temp path already exists: " tmp-path)))
       (t
        (let ((tr (xa-try (lambda () (sh/exec-cmd (list render-exec "--lang" lflag "--file" src "--out" tmp-path) "")))))
@@ -1379,7 +1396,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Unlinks stale regular non-symlink rendered files inside one <out-dir>/<lang>/<sub-dir> directory.
-(def rs-prune-subdir-loop (sdir sub-dir suffix nsuf entries sources-set) !fs
+(def rs-prune-subdir-loop (sdir sub-dir suffix nsuf entries sources-set) (!fs !try)
   (if (null entries)
     nil
     (let ((ent (car entries)))
@@ -1398,7 +1415,7 @@
         (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))))
 
 ;; Prunes stale rendered files across the five known source subdirectories of one target language.
-(def rs-prune-lang-subdirs-loop (ldir suffix nsuf subs sources-set) !fs
+(def rs-prune-lang-subdirs-loop (ldir suffix nsuf subs sources-set) (!fs !try)
   (if (null subs)
     nil
     (let* ((sub-dir (car subs))
@@ -1410,7 +1427,7 @@
         (rs-prune-lang-subdirs-loop ldir suffix nsuf (cdr subs) sources-set)))))
 
 ;; Prunes stale rendered outputs across every selected target language without touching <out-dir> root files.
-(def rs-prune-langs-loop (out-dir langs sources-set) !fs
+(def rs-prune-langs-loop (out-dir langs sources-set) (!fs !try)
   (if (null langs)
     nil
     (let* ((lang (car langs))
@@ -1423,7 +1440,7 @@
         (rs-prune-langs-loop out-dir (cdr langs) sources-set)))))
 
 ;; Unlinks stale regular non-symlink *.sha256 files in <stamp-dir> whose key is no longer active.
-(def rs-prune-stamps-loop (stamp-dir entries keys-set) !fs
+(def rs-prune-stamps-loop (stamp-dir entries keys-set) (!fs !try)
   (if (null entries)
     nil
     (let ((ent (car entries)))
@@ -1441,7 +1458,7 @@
         (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))))
 
 ;; Removes stale rendered files inside known subdirs and stale stamp files after a clean run.
-(def rs-prune-stale (out-dir stamp-dir langs sources-set keys-set) !fs
+(def rs-prune-stale (out-dir stamp-dir langs sources-set keys-set) (!fs !try)
   (progn
     (rs-prune-langs-loop out-dir langs sources-set)
     (if (rs-lstat-dir-p stamp-dir)

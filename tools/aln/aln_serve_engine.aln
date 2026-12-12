@@ -237,17 +237,20 @@
 ;; size of what was read. Registered paths are operator-chosen; a file swapped for a FIFO between stat and read can
 ;; still block this engine, so keep model directories writable only by the operator.
 (def- read-model-file ((path str)) -> (pair sym any) (!fs-ro !try)
-  (let ((st (sys-stat path)))
-    (cond
-      ((null st) (cons 'err "model file not found"))
-      ((not (fx= (fxand (nth 2 st) 61440) 32768)) (cons 'err "model path is not a regular file"))
-      ((> (nth 0 st) (max-model-bytes)) (cons 'err (cat "model file exceeds " (str (max-model-bytes)) " bytes")))
-      (t
-       (let ((r (xa-try (lambda () (read-file path)))))
-         (cond
-           ((not (eq (at r 0) 'ok)) (cons 'err (cat "cannot read model file: " (str (at r 1)))))
-           ((> (len (at r 1)) (max-model-bytes)) (cons 'err "model file grew past the size limit while loading"))
-           (t (cons 'ok (at r 1)))))))))
+  (let ((sr (xa-try (lambda () (sys-stat path)))))
+    (if (not (eq (at sr 0) 'ok))
+      (cons 'err (cat "cannot stat model file: " (str (at sr 1))))
+      (let ((st (at sr 1)))
+        (cond
+          ((null st) (cons 'err "model file not found"))
+          ((not (fx= (fxand (nth 2 st) 61440) 32768)) (cons 'err "model path is not a regular file"))
+          ((> (nth 0 st) (max-model-bytes)) (cons 'err (cat "model file exceeds " (str (max-model-bytes)) " bytes")))
+          (t
+           (let ((r (xa-try (lambda () (read-file path)))))
+             (cond
+               ((not (eq (at r 0) 'ok)) (cons 'err (cat "cannot read model file: " (str (at r 1)))))
+               ((> (len (at r 1)) (max-model-bytes)) (cons 'err "model file grew past the size limit while loading"))
+               (t (cons 'ok (at r 1)))))))))))
 
 ;; Loads, validates and uploads the model at path, returning (ok . Model) or (err . msg); nothing stays resident on error.
 (def- load-model ((sess rf/RtFfiSession) (name str) (path str) (version i64)) -> (pair sym any) (!ffi !fs-ro !try)
@@ -273,9 +276,13 @@
 (def- models-json ((ms (map str Model))) -> str
   (cat "[" (string-join (map-list (lambda (k) (model-json (get ms k))) (s/sort-strings (map-keys ms))) ",") "]"))
 
-;; Maps f over xs in order.
+;; Tail-recursive accumulator helper for map-list.
+(def- map-list-loop ((f (fn (str) str)) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Maps f over xs in order using O(1) stack space.
 (def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str)
-  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+  (map-list-loop f xs nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Batched forward pass

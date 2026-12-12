@@ -2130,8 +2130,9 @@
          (f-big (xaire-parse-cli '("--fuel" "99999999999999999999999") (xaire-default-cfg)))
          (f-ovf (xaire-parse-cli '("--fuel" "1152921504606846976") (xaire-default-cfg)))
          (f-neg (xaire-parse-cli '("--fuel" "-5") (xaire-default-cfg)))
+         (f-negz (xaire-parse-cli '("--fuel" "-0") (xaire-default-cfg)))
          (f-ok (xaire-parse-cli '("--fuel" "1000") (xaire-default-cfg)))
-         (cli-ok (and (null (car f-big)) (null (car f-ovf)) (null (car f-neg))
+         (cli-ok (and (null (car f-big)) (null (car f-ovf)) (null (car f-neg)) (null (car f-negz))
                       (car f-ok) (fx= (get (cdr f-ok) "fuel") 1000)))
          (acc (cons (vec "68c.cli_fuel_bigint_reject" cli-ok (if cli-ok "ok" "bad") "ok") acc)))
     (->> acc
