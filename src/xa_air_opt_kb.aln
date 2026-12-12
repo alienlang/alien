@@ -2972,7 +2972,7 @@
     (if (or (fx<= nb 2) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)) fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
-        (if (xa-air-opt-rpo-has-hcase-p rpo blocks) fn
+        (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blocks)) fn
           (let* ((rpo-pos (xa-air-opt-build-rpo-num rpo 0 (map)))
                  (be-m (xa-air-cs-back-edges rpo blocks blkidx idom (map)))
                  (dm (xa-air-cs-loop-depths (map-keys be-m) be-m preds-m (map)))

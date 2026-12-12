@@ -111,7 +111,47 @@
     "    (wrap61-loop (fx+ x 1) (fx- n 1))))\n"
     "(def run-wrap61 () -> i64\n"
     "  ;; 2^60 - 2 + 3 wraps in signed 61-bit fixnum arithmetic to -(2^60) + 1!\n"
-    "  (wrap61-loop 1152921504606846974 3))\n"))
+    "  (wrap61-loop 1152921504606846974 3))\n"
+    "(def- copy-fwd-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec\n"
+    "  (cond\n"
+    "    ((fx>= left 4) (copy-fwd-u32 (u8-vec-set-u32 ring dst (u8-vec-u32-at ring src)) (fx+ src 4) (fx+ dst 4) (fx- left 4)))\n"
+    "    ((fx>= left 2)\n"
+    "     (let (((r0 !u8-vec) (u8-vec-set-u16 ring dst (u8-vec-u16-at ring src))))\n"
+    "       (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))\n"
+    "    ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))\n"
+    "    (t ring)))\n"
+    "(def run-copy-fwd-u32 ((sz i64) (src0 i64) (dst0 i64) (n0 i64)) -> i64\n"
+    "  (let* (((r0 !u8-vec) (u8-vec-make sz 1))\n"
+    "         (src (fxand src0 255))\n"
+    "         (dst (fxand dst0 255))\n"
+    "         (n (fxand n0 255))\n"
+    "         ((r1 !u8-vec) (copy-fwd-u32 r0 src dst n)))\n"
+    "    (u8-vec-ref r1 dst)))\n"
+    "(def- coll-base-alt ((s str) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim) acc\n"
+    "    (let ((w (bytes-u64-at s i)))\n"
+    "      (coll-base s (fx+ i 8) lim (fx+ acc (if (u64= w 0) 3 7))))))\n"
+    "(def- coll-base ((s str) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim) acc\n"
+    "    (let ((w (bytes-u64-at s i)))\n"
+    "      (if (u64= (u64-and w 1) 0)\n"
+    "        (coll-base s (fx+ i 8) lim (fx+ acc 5))\n"
+    "        (coll-base-alt s (fx+ i 8) lim (fx+ acc 2))))))\n"
+    "(def- coll-base__pwf ((s str) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "  (if (fx> i lim) acc\n"
+    "    (if (fx< i 5) (fx+ acc 999)\n"
+    "      (let* ((w (bytes-u64-at s i))\n"
+    "             (d1 (if (u64= (u64-and w 1) 0) 1 2))\n"
+    "             (d2 (if (u64= (u64-and w 2) 0) 3 4))\n"
+    "             (d (fx+ d1 d2)))\n"
+    "        (coll-base__pwf s (fx+ i 8) lim (fx+ acc d))))))\n"
+    "(def- run-coll-base ((s str) (j i64)) -> i64\n"
+    "  (coll-base s (fx+ j 10) (fx- (len s) 8) 0))\n"
+    "(def run-coll-pure ((s1 str) (idx i64) (n i64)) -> i64\n"
+    "  (let* ((j (fxand idx 7)) (ss1 (cat s1 \"\")))\n"
+    "    (fx+ (run-coll-base ss1 j) (coll-base__pwf ss1 j n 0))))\n"
+    "(def run-coll-oob ((s2 str) (idx i64) (n i64)) -> i64\n"
+    "  (coll-base__pwf (cat s2 \"\") (fx+ (fxand idx 7) 10) n 0))\n"))
 
 ;; Pure corpus (also run on Wasm32 and alien-eval).
 (def- pure-src () -> str
@@ -126,11 +166,13 @@
         "         (e (run-scan4 8))\n"
         "         (f (run-p16))\n"
         "         (g (run-wrap61))\n"
-        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\"))))\n"
-        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (str h)))))))))))))))))\n"
+        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\")))\n"
+        "         (u (run-copy-fwd-u32 64 0 8 15))\n"
+        "         (v (run-coll-pure \"0123456789abcdefghij0123456789abcdefgh\" 0 100)))\n"
+        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (cat (str h) (cat \"|\" (cat (str u) (cat \"|\" (str v)))))))))))))))))))))\n"
         "(print (run-pure))\n"))))
 
-;; Full corpus adding trap-preservation checks (negative index, short string < 8, boundary len-7, OOB i32-vec).
+;; Full corpus adding trap-preservation checks (negative index, short string < 8, boundary len-7, OOB i32-vec, __pwf name collision).
 (def- full-src () -> str
   (cat (src-part1)
     (cat (src-part2)
@@ -143,8 +185,10 @@
         "         (e (run-scan4 8))\n"
         "         (f (run-p16))\n"
         "         (g (run-wrap61))\n"
-        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\"))))\n"
-        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (str h)))))))))))))))))\n"
+        "         (h (fx+ (run-sw-case \"abcd\" 1) (run-arena-len \"hello\")))\n"
+        "         (u (run-copy-fwd-u32 64 0 8 15))\n"
+        "         (v (run-coll-pure \"0123456789abcdefghij0123456789abcdefgh\" 0 100)))\n"
+        "    (cat (str a) (cat \"|\" (cat (str b) (cat \"|\" (cat (str c) (cat \"|\" (cat (str d) (cat \"|\" (cat (str e) (cat \"|\" (cat (str f) (cat \"|\" (cat (str g) (cat \"|\" (cat (str h) (cat \"|\" (cat (str u) (cat \"|\" (str v)))))))))))))))))))))\n"
         "(def- try-s ((f (fn () i64))) -> str !try\n"
         "  (let ((r (xa-try f)))\n"
         "    (if (equal (at r 0) 'ok) (str (at r 1)) \"ERR\")))\n"
@@ -156,8 +200,9 @@
         "         (t4 (try-s (lambda () (if (u64= (bytes-u64-at \"\" 0) 0) 0 1))))\n"
         "         (t5 (try-s (lambda () (strbuf-resize-read (strbuf-new 8) 0 0))))\n"
         "         (t6 (try-s (lambda () (i32-vec-ref (i32-vec-make 4 0) -5))))\n"
-        "         (t7 (try-s (lambda () (b0-widen-loop \"ab\" \"abcdefgh\" (len \"ab\") 0 0)))))\n"
-        "    (cat p (cat \"|\" (cat t1 (cat \"|\" (cat t2 (cat \"|\" (cat t3 (cat \"|\" (cat t4 (cat \"|\" (cat t5 (cat \"|\" (cat t6 (cat \"|\" t7)))))))))))))))\n"
+        "         (t7 (try-s (lambda () (b0-widen-loop \"ab\" \"abcdefgh\" (len \"ab\") 0 0))))\n"
+        "         (t8 (try-s (lambda () (run-coll-oob \"ab\" 0 100)))))\n"
+        "    (cat p (cat \"|\" (cat t1 (cat \"|\" (cat t2 (cat \"|\" (cat t3 (cat \"|\" (cat t4 (cat \"|\" (cat t5 (cat \"|\" (cat t6 (cat \"|\" (cat t7 (cat \"|\" t8)))))))))))))))))\n"
         "  )\n"
         "(print (run-full))\n"))))
 
@@ -192,8 +237,8 @@
                   (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
                       (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
          (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
-                          (ck (s/ends-with out1 "|-1152921504606846975|110|ERR|ERR|ERR|ERR|ERR|ERR|ERR")
-                              "x86-64 61-bit wraparound, switch/arena & all 7 OOB/neg/short/strbuf/b0-widen traps preserved" out1))))
+                          (ck (s/ends-with out1 "|-1152921504606846975|110|1|1013|ERR|ERR|ERR|ERR|ERR|ERR|ERR|ERR")
+                              "x86-64 61-bit wraparound, switch/arena, uiv2/r1-sink-br, __pwf collision & all 8 OOB traps preserved" out1))))
          (airl (if (fx= (at cl 0) 0) (read-file al) ""))
          (fn-s8 (extract-air-fn airl "scan8-loop"))
          (fn-p16 (extract-air-fn airl "p16-pick"))
