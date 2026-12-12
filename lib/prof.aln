@@ -162,19 +162,28 @@
       (let ((b (byte s i)))
         (cond
           ((fx= b 34) (JPOk (JStr (sub s seg i)) (fx+ i 1)))
-          ((fx= b 92) (jp-escape s (fx+ i 1) n (strbuf-push-slice! (strbuf-new (fx+ (fx- i seg) 64)) s seg i)))
+          ((fx= b 92)
+           (bind (cp err nx) (jp-escape s (fx+ i 1) n)
+             (if (fx< cp 0)
+               (JPErr err)
+               (jp-str-buf s nx n nx
+                 (push-utf8 (strbuf-push-slice! (strbuf-new (fx+ (fx- i seg) 64)) s seg i) cp)))))
           ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
           (t (jp-str-loop s (fx+ i 1) n seg))))))
 
-  ;; Scans the rest of a string that had an escape, copying each unescaped run from seg into out. A list cell per
-  ;; escape and run held 784 MB live to decode a 16 MB string of 8M \n escapes.
+  ;; Scans the rest of a string that had an escape, copying each unescaped run from seg into out. Self-tail-recursive
+  ;; so arbitrarily many escapes keep O(1) stack on Wasm32 --wasm-no-tail-call.
   (def- jp-str-buf ((s str) (i i64) (n i64) (seg i64) (out !strbuf)) -> JP
     (if (fx>= i n)
       (JPErr "unterminated JSON string")
       (let ((b (byte s i)))
         (cond
           ((fx= b 34) (jp-str-done (strbuf-push-slice! out s seg i) (fx+ i 1)))
-          ((fx= b 92) (jp-escape s (fx+ i 1) n (strbuf-push-slice! out s seg i)))
+          ((fx= b 92)
+           (bind (cp err nx) (jp-escape s (fx+ i 1) n)
+             (if (fx< cp 0)
+               (JPErr err)
+               (jp-str-buf s nx n nx (push-utf8 (strbuf-push-slice! out s seg i) cp)))))
           ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
           (t (jp-str-buf s (fx+ i 1) n seg out))))))
 
@@ -211,31 +220,30 @@
                                              (fxor 128 (fxand (fxshr cp 6) 63)))
                           (fxor 128 (fxand cp 63))))))
 
-  ;; Decodes the escape letter at s[i] into out and resumes the string scan after it.
-  (def- jp-escape ((s str) (i i64) (n i64) (out !strbuf)) -> JP
+  ;; Decodes the escape letter at s[i], returning (values codepoint err next-index) with cp=-1 on error.
+  (def- jp-escape ((s str) (i i64) (n i64)) -> (values i64 str i64)
     (if (fx>= i n)
-      (JPErr "unterminated JSON escape")
+      (values -1 "unterminated JSON escape" i)
       (let* ((e (byte s i))
              (j (fx+ i 1))
              (rep (jp-escape-byte e)))
         (cond
-          ((fx= e 117) (jp-unicode s j n out))
-          ((fx< rep 0) (JPErr (cat "invalid JSON escape at byte " (str (fx- i 1)))))
-          (t (jp-str-buf s j n j (strbuf-push-byte! out rep)))))))
+          ((fx= e 117) (jp-unicode s j n))
+          ((fx< rep 0) (values -1 (cat "invalid JSON escape at byte " (str (fx- i 1))) i))
+          (t (values rep "" j))))))
 
-  ;; Decodes \uXXXX at s[i] into out (joining a following low surrogate); lone surrogates become U+FFFD.
-  (def- jp-unicode ((s str) (i i64) (n i64) (out !strbuf)) -> JP
+  ;; Decodes \uXXXX at s[i] (joining a following low surrogate; lone surrogates become U+FFFD), returning (cp, err, next).
+  (def- jp-unicode ((s str) (i i64) (n i64)) -> (values i64 str i64)
     (let ((cp (hex4 s i n)))
       (cond
-        ((fx< cp 0) (JPErr (cat "invalid \\u escape at byte " (str i))))
+        ((fx< cp 0) (values -1 (cat "invalid \\u escape at byte " (str i)) i))
         ((and (fx>= cp 55296) (fx<= cp 56319))
          (let ((lo (if (string-eq-at s (fx+ i 4) "\\u") (hex4 s (fx+ i 6) n) -1)))
            (if (and (fx>= lo 56320) (fx<= lo 57343))
-             (jp-str-buf s (fx+ i 10) n (fx+ i 10)
-               (push-utf8 out (fx+ 65536 (fx+ (fx* (fx- cp 55296) 1024) (fx- lo 56320)))))
-             (jp-str-buf s (fx+ i 4) n (fx+ i 4) (push-utf8 out 65533)))))
-        ((and (fx>= cp 56320) (fx<= cp 57343)) (jp-str-buf s (fx+ i 4) n (fx+ i 4) (push-utf8 out 65533)))
-        (t (jp-str-buf s (fx+ i 4) n (fx+ i 4) (push-utf8 out cp))))))
+             (values (fx+ 65536 (fx+ (fx* (fx- cp 55296) 1024) (fx- lo 56320))) "" (fx+ i 10))
+             (values 65533 "" (fx+ i 4)))))
+        ((and (fx>= cp 56320) (fx<= cp 57343)) (values 65533 "" (fx+ i 4)))
+        (t (values cp "" (fx+ i 4))))))
 
   ;; Advances past ASCII digits.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
@@ -285,20 +293,7 @@
     (let ((j (skip-ws s i n)))
       (if (and (fx< j n) (fx= (byte s j) 93)) (JPOk (JArr nil) (fx+ j 1)) (jp-array-items s j n depth nil))))
 
-  ;; Parses one value after an object key's ':' and continues with the next member or the closing brace.
-  (def- jp-member-value ((s str) (c i64) (n i64) (depth i64) (key str) (acc (list (pair str JVal)))) -> JP
-    (match (jp-value s (fx+ c 1) n (fx+ depth 1))
-      ((JPErr m) (JPErr m))
-      ((JPOk v e0)
-       (let ((e (skip-ws s e0 n))
-             (acc2 (cons (cons key v) acc)))
-         (cond
-           ((fx>= e n) (JPErr "unterminated JSON object"))
-           ((fx= (byte s e) 44) (jp-object-items s (fx+ e 1) n depth acc2))
-           ((fx= (byte s e) 125) (JPOk (JObj (reverse acc2)) (fx+ e 1)))
-           (t (JPErr (cat "expected ',' or '}' at byte " (str e)))))))))
-
-  ;; Parses object members starting at the key expected at i.
+  ;; Parses object members starting at the key expected at i; self-tail-recursive so flat objects stay O(1) stack.
   (def- jp-object-items ((s str) (i i64) (n i64) (depth i64) (acc (list (pair str JVal)))) -> JP
     (let ((j (skip-ws s i n)))
       (if (or (fx>= j n) (not (fx= (byte s j) 34)))
@@ -309,7 +304,16 @@
            (let ((c (skip-ws s k1 n)))
              (if (or (fx>= c n) (not (fx= (byte s c) 58)))
                (JPErr (cat "expected ':' at byte " (str c)))
-               (jp-member-value s c n depth (jval-str kv) acc))))))))
+               (match (jp-value s (fx+ c 1) n (fx+ depth 1))
+                 ((JPErr m) (JPErr m))
+                 ((JPOk v e0)
+                  (let ((e (skip-ws s e0 n))
+                        (acc2 (cons (cons (jval-str kv) v) acc)))
+                    (cond
+                      ((fx>= e n) (JPErr "unterminated JSON object"))
+                      ((fx= (byte s e) 44) (jp-object-items s (fx+ e 1) n depth acc2))
+                      ((fx= (byte s e) 125) (JPOk (JObj (reverse acc2)) (fx+ e 1)))
+                      (t (JPErr (cat "expected ',' or '}' at byte " (str e)))))))))))))))
 
   ;; Parses a JSON object whose '{' precedes i.
   (def- jp-object ((s str) (i i64) (n i64) (depth i64)) -> JP

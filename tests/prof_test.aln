@@ -629,6 +629,39 @@
                                (prof/diff-table q q 5 nil) (prof/diff-json p p 5 t nil) (prof/folded-text p)))
         0 8 nil))))
 
+;; Builds a flat JSON object string {"k0":1,...,"k<n-1>":1} for O(1) Wasm32 stack-depth tests.
+(def- build-flat-obj ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "\"k" (str i) "\":1"))))
+      (build-flat-obj (fx+ i 1) n sb2))))
+
+;; Repeats chunk n times into a fresh strbuf for large-input Wasm32 --wasm-no-tail-call stack-safety checks.
+(def- rep-sb ((chunk str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-sb chunk (fx- n 1) (strbuf-push-str! sb chunk))))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack depth across prof JSON escapes, flat objects, and XML text nodes.
+(def- test-wasm-stack ((fails (list str))) -> (list str)
+  (let* ((esc-s (cat "\"" (rep-sb "\\n" 10000 (strbuf-new 20480)) "\""))
+         (uni-s (cat "\"" (rep-sb "\\u0041" 5000 (strbuf-new 32768)) "\""))
+         (obj-s (build-flat-obj 0 10000 (strbuf-push-byte! (strbuf-new 131072) 123)))
+         (xml-s (cat "<svg>" (rep-sb "<t>x</t>" 10000 (strbuf-new 90000)) "</svg>"))
+         (esc-ok (match (prof/json-decode esc-s)
+                   ((r/Ok v) (match v ((prof/JStr x) (fx= (len x) 10000)) (_ nil)))
+                   ((r/Err _e) nil)))
+         (uni-ok (match (prof/json-decode uni-s)
+                   ((r/Ok v) (match v ((prof/JStr x) (fx= (len x) 5000)) (_ nil)))
+                   ((r/Err _e) nil)))
+         (obj-ok (match (prof/json-decode obj-s)
+                   ((r/Ok v) (match v ((prof/JObj kvs) (fx= (length kvs) 10000)) (_ nil)))
+                   ((r/Err _e) nil))))
+    (->> fails
+      (check "wasm-stack-json-escapes" esc-ok)
+      (check "wasm-stack-json-unicode" uni-ok)
+      (check "wasm-stack-json-flat-obj" obj-ok)
+      (check "wasm-stack-xml-text" (equal (xml-counts xml-s) (cons 10001 0))))))
+
 ;; Runs every group and reports the first failures, or the pass marker followed by the render digest.
 (def main () -> str
   (let ((fails (->> nil
@@ -646,5 +679,6 @@
                  test-overflow
                  test-elf-crafted
                  test-review
-                 test-r24)))
+                 test-r24
+                 test-wasm-stack)))
     (if (null fails) (cat "PROF_TESTS_PASSED " (render-digest)) (cat "FAIL: " (string-join (reverse fails) ", ")))))
