@@ -285,12 +285,17 @@ end, Dyn);
                         (al_nth(1, Base) =:= "list") andalso
                         (xa_list_len(al_nth(2, Base)) =:= 1)) of
                         true -> al_cons(xa_gtyp_opt_res(al_nth(0, al_nth(2, Base)), Optp, Subst), Dyn);
-                        false -> case (al_truthy(xa_gtyp_non_pair_p(Base)) andalso
-                            ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to car expected pair/list, got " ++ xa_gtyp_fmt_eval(T0, Subst, nil)))));
-                            false -> al_cons(nil, Dyn)
+                        false -> case ((is_list(Base) andalso Base =/= []) andalso
+                            (al_car(Base) =:= "h") andalso
+                            (al_nth(1, Base) =:= "list")) of
+                            true -> xa_gtyp_hlist_car_res(Base, Optp, State, Dyn);
+                            false -> case (al_truthy(xa_gtyp_non_pair_p(Base)) andalso
+                                ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                    (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                    (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to car expected pair/list, got " ++ xa_gtyp_fmt_eval(T0, Subst, nil)))));
+                                false -> al_cons(nil, Dyn)
+                            end
                         end
                     end
                 end
@@ -319,12 +324,15 @@ end, Dyn);
                             (al_nth(1, Base_1) =:= "list") andalso
                             (xa_list_len(al_nth(2, Base_1)) =:= 1)) of
                             true -> al_cons(xa_gtyp_opt_res(Base_1, Optp_1, Subst_1), Dyn);
-                            false -> case (al_truthy(xa_gtyp_non_pair_p(Base_1)) andalso
-                                ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                    (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                    (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cdr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_1, Subst_1, nil)))));
-                                false -> al_cons(nil, Dyn)
+                            false -> case al_truthy(xa_gtyp_hlist_cdr_keep_p(Base_1, State, Subst_1)) of
+                                true -> al_cons(xa_gtyp_opt_res(Base_1, Optp_1, Subst_1), Dyn);
+                                false -> case (al_truthy(xa_gtyp_non_pair_p(Base_1)) andalso
+                                    ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                        (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                        (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                    true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cdr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_1, Subst_1, nil)))));
+                                    false -> al_cons(nil, Dyn)
+                                end
                             end
                         end
                     end
@@ -349,46 +357,51 @@ end, Dyn);
                             (xa_list_len(al_nth(2, Base_2)) =:= 1)) of
                             true -> al_cons(xa_gtyp_opt_res(al_nth(0, al_nth(2, Base_2)), Optp_2, Subst_2), Dyn);
                             false -> case ((is_list(Base_2) andalso Base_2 =/= []) andalso
-                                (al_car(Base_2) =:= "g") andalso
-                                (al_nth(1, Base_2) =:= "pair") andalso
-                                (xa_list_len(al_nth(2, Base_2)) =:= 2)) of
-                                true -> Bw = xa_gtyp_unwrap_opt_loop(al_nth(1, al_nth(2, Base_2)), Subst_2, Optp_2),
-                                Tb = al_car(Bw),
-                                Opt2 = al_cdr(Bw),
-                                case ((Tb =:= "nil") orelse (xa_gtyp_tp_ref_kind(Tb) =:= "nil")) of
-                                    true -> al_cons("nil", Dyn);
-                                    false -> case (xa_gtyp_tp_ref_kind(Tb) =:= "pair") of
-                                        true -> al_cons(case al_truthy(al_at(State, 10)) of
+                                (al_car(Base_2) =:= "h") andalso
+                                (al_nth(1, Base_2) =:= "list")) of
+                                true -> xa_gtyp_hlist_car_res(Base_2, Optp_2, State, Dyn);
+                                false -> case ((is_list(Base_2) andalso Base_2 =/= []) andalso
+                                    (al_car(Base_2) =:= "g") andalso
+                                    (al_nth(1, Base_2) =:= "pair") andalso
+                                    (xa_list_len(al_nth(2, Base_2)) =:= 2)) of
+                                    true -> Bw = xa_gtyp_unwrap_opt_loop(al_nth(1, al_nth(2, Base_2)), Subst_2, Optp_2),
+                                    Tb = al_car(Bw),
+                                    Opt2 = al_cdr(Bw),
+                                    case ((Tb =:= "nil") orelse (xa_gtyp_tp_ref_kind(Tb) =:= "nil")) of
+                                        true -> al_cons("nil", Dyn);
+                                        false -> case (xa_gtyp_tp_ref_kind(Tb) =:= "pair") of
+                                            true -> al_cons(case al_truthy(al_at(State, 10)) of
     true -> xa_gtyp_opt_res(xa_gtyp_tp_elem(Tb, "#0"), Opt2, Subst_2);
     false -> nil
 end, Dyn);
-                                        false -> case ((is_list(Tb) andalso Tb =/= []) andalso
-                                            (al_car(Tb) =:= "g") andalso
-                                            (al_nth(1, Tb) =:= "pair") andalso
-                                            (xa_list_len(al_nth(2, Tb)) =:= 2)) of
-                                            true -> al_cons(xa_gtyp_opt_res(al_nth(0, al_nth(2, Tb)), Opt2, Subst_2), Dyn);
                                             false -> case ((is_list(Tb) andalso Tb =/= []) andalso
                                                 (al_car(Tb) =:= "g") andalso
-                                                (al_nth(1, Tb) =:= "list") andalso
-                                                (xa_list_len(al_nth(2, Tb)) =:= 1)) of
+                                                (al_nth(1, Tb) =:= "pair") andalso
+                                                (xa_list_len(al_nth(2, Tb)) =:= 2)) of
                                                 true -> al_cons(xa_gtyp_opt_res(al_nth(0, al_nth(2, Tb)), Opt2, Subst_2), Dyn);
-                                                false -> case (al_truthy(xa_gtyp_non_pair_p(Tb)) andalso
-                                                    ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                                        (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                                        (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                                                    true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cadr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_2, Subst_2, nil)))));
-                                                    false -> al_cons(nil, Dyn)
+                                                false -> case ((is_list(Tb) andalso Tb =/= []) andalso
+                                                    (al_car(Tb) =:= "g") andalso
+                                                    (al_nth(1, Tb) =:= "list") andalso
+                                                    (xa_list_len(al_nth(2, Tb)) =:= 1)) of
+                                                    true -> al_cons(xa_gtyp_opt_res(al_nth(0, al_nth(2, Tb)), Opt2, Subst_2), Dyn);
+                                                    false -> case (al_truthy(xa_gtyp_non_pair_p(Tb)) andalso
+                                                        ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                                            (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                                            (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cadr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_2, Subst_2, nil)))));
+                                                        false -> al_cons(nil, Dyn)
+                                                    end
                                                 end
                                             end
                                         end
+                                    end;
+                                    false -> case (al_truthy(xa_gtyp_non_pair_p(Base_2)) andalso
+                                        ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                            (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                            (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cadr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_2, Subst_2, nil)))));
+                                        false -> al_cons(nil, Dyn)
                                     end
-                                end;
-                                false -> case (al_truthy(xa_gtyp_non_pair_p(Base_2)) andalso
-                                    ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                        (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                        (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                                    true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cadr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_2, Subst_2, nil)))));
-                                    false -> al_cons(nil, Dyn)
                                 end
                             end
                         end
@@ -412,47 +425,50 @@ end, Dyn);
                                 (al_nth(1, Base_3) =:= "list") andalso
                                 (xa_list_len(al_nth(2, Base_3)) =:= 1)) of
                                 true -> al_cons(xa_gtyp_opt_res(Base_3, Optp_3, Subst_3), Dyn);
-                                false -> case ((is_list(Base_3) andalso Base_3 =/= []) andalso
-                                    (al_car(Base_3) =:= "g") andalso
-                                    (al_nth(1, Base_3) =:= "pair") andalso
-                                    (xa_list_len(al_nth(2, Base_3)) =:= 2)) of
-                                    true -> Bw_1 = xa_gtyp_unwrap_opt_loop(al_nth(1, al_nth(2, Base_3)), Subst_3, Optp_3),
-                                    Tb_1 = al_car(Bw_1),
-                                    Opt2_1 = al_cdr(Bw_1),
-                                    case ((Tb_1 =:= "nil") orelse (xa_gtyp_tp_ref_kind(Tb_1) =:= "nil")) of
-                                        true -> al_cons("nil", Dyn);
-                                        false -> case (xa_gtyp_tp_ref_kind(Tb_1) =:= "pair") of
-                                            true -> al_cons(case al_truthy(al_at(State, 10)) of
+                                false -> case al_truthy(xa_gtyp_hlist_cdr_keep_p(Base_3, State, Subst_3)) of
+                                    true -> al_cons(xa_gtyp_opt_res(Base_3, Optp_3, Subst_3), Dyn);
+                                    false -> case ((is_list(Base_3) andalso Base_3 =/= []) andalso
+                                        (al_car(Base_3) =:= "g") andalso
+                                        (al_nth(1, Base_3) =:= "pair") andalso
+                                        (xa_list_len(al_nth(2, Base_3)) =:= 2)) of
+                                        true -> Bw_1 = xa_gtyp_unwrap_opt_loop(al_nth(1, al_nth(2, Base_3)), Subst_3, Optp_3),
+                                        Tb_1 = al_car(Bw_1),
+                                        Opt2_1 = al_cdr(Bw_1),
+                                        case ((Tb_1 =:= "nil") orelse (xa_gtyp_tp_ref_kind(Tb_1) =:= "nil")) of
+                                            true -> al_cons("nil", Dyn);
+                                            false -> case (xa_gtyp_tp_ref_kind(Tb_1) =:= "pair") of
+                                                true -> al_cons(case al_truthy(al_at(State, 10)) of
     true -> xa_gtyp_opt_res(xa_gtyp_tp_elem(Tb_1, "#1"), Opt2_1, Subst_3);
     false -> nil
 end, Dyn);
-                                            false -> case ((is_list(Tb_1) andalso Tb_1 =/= []) andalso
-                                                (al_car(Tb_1) =:= "g") andalso
-                                                (al_nth(1, Tb_1) =:= "pair") andalso
-                                                (xa_list_len(al_nth(2, Tb_1)) =:= 2)) of
-                                                true -> al_cons(xa_gtyp_opt_res(al_nth(1, al_nth(2, Tb_1)), Opt2_1, Subst_3), Dyn);
                                                 false -> case ((is_list(Tb_1) andalso Tb_1 =/= []) andalso
                                                     (al_car(Tb_1) =:= "g") andalso
-                                                    (al_nth(1, Tb_1) =:= "list") andalso
-                                                    (xa_list_len(al_nth(2, Tb_1)) =:= 1)) of
-                                                    true -> al_cons(xa_gtyp_opt_res(Tb_1, Opt2_1, Subst_3), Dyn);
-                                                    false -> case (al_truthy(xa_gtyp_non_pair_p(Tb_1)) andalso
-                                                        ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                                            (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                                            (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                                                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cddr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_3, Subst_3, nil)))));
-                                                        false -> al_cons(nil, Dyn)
+                                                    (al_nth(1, Tb_1) =:= "pair") andalso
+                                                    (xa_list_len(al_nth(2, Tb_1)) =:= 2)) of
+                                                    true -> al_cons(xa_gtyp_opt_res(al_nth(1, al_nth(2, Tb_1)), Opt2_1, Subst_3), Dyn);
+                                                    false -> case ((is_list(Tb_1) andalso Tb_1 =/= []) andalso
+                                                        (al_car(Tb_1) =:= "g") andalso
+                                                        (al_nth(1, Tb_1) =:= "list") andalso
+                                                        (xa_list_len(al_nth(2, Tb_1)) =:= 1)) of
+                                                        true -> al_cons(xa_gtyp_opt_res(Tb_1, Opt2_1, Subst_3), Dyn);
+                                                        false -> case (al_truthy(xa_gtyp_non_pair_p(Tb_1)) andalso
+                                                            ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                                                (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                                                (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cddr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_3, Subst_3, nil)))));
+                                                            false -> al_cons(nil, Dyn)
+                                                        end
                                                     end
                                                 end
                                             end
+                                        end;
+                                        false -> case (al_truthy(xa_gtyp_non_pair_p(Base_3)) andalso
+                                            ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
+                                                (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
+                                                (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
+                                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cddr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_3, Subst_3, nil)))));
+                                            false -> al_cons(nil, Dyn)
                                         end
-                                    end;
-                                    false -> case (al_truthy(xa_gtyp_non_pair_p(Base_3)) andalso
-                                        ((not al_null(xa_sb_has_p(" ?has_gen", al_at(State, 3)))) orelse
-                                            (not al_null(xa_sb_get_val(al_at(State, 0), al_at(State, 2)))) orelse
-                                            (not al_null(xa_sb_get_val((" ?gfn:" ++ al_at(State, 0)), al_at(State, 3)))))) of
-                                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to cddr expected pair/list, got " ++ xa_gtyp_fmt_eval(T0_3, Subst_3, nil)))));
-                                        false -> al_cons(nil, Dyn)
                                     end
                                 end
                             end
@@ -563,48 +579,9 @@ end, Dyn);
                 end
             end
         end;
-        false -> case ((Hn =:= "assoc") andalso
-            (Argc =:= 2) andalso
-            al_truthy(begin
-                T1 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
-                ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "tp"))
-            end)) of
-            true -> T1_1 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
-            case (xa_gtyp_tp_ref_kind(T1_1) =:= "nil") of
-                true -> al_cons("nil", Dyn);
-                false -> xa_gtyp_vecref_neg_chk(
-                    Hn,
-                    T1_1,
-                    nil,
-                    State,
-                    al_cons(case al_truthy(al_at(State, 10)) of
-                        true -> xa_gtyp_mk_opt(xa_gtyp_tp_elem(T1_1, "#0"));
-                        false -> nil
-                    end, Dyn)
-                )
-            end;
-            false -> case ((Hn =:= "member") andalso
-                (Argc =:= 2) andalso
-                al_truthy(begin
-                    T1_2 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
-                    ((is_list(T1_2) andalso T1_2 =/= []) andalso (al_car(T1_2) =:= "tp"))
-                end)) of
-                true -> T1_3 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
-                case (xa_gtyp_tp_ref_kind(T1_3) =:= "nil") of
-                    true -> al_cons("nil", Dyn);
-                    false -> xa_gtyp_vecref_neg_chk(
-                        Hn,
-                        T1_3,
-                        nil,
-                        State,
-                        al_cons(case al_truthy(al_at(State, 10)) of
-                            true -> xa_gtyp_mk_opt(xa_gtyp_tp_derived(T1_3, "#m", "pair"));
-                            false -> nil
-                        end, Dyn)
-                    )
-                end;
-                false -> nil
-            end
+        false -> case (((Hn =:= "assoc") orelse (Hn =:= "member")) andalso (Argc =:= 2)) of
+            true -> xa_gtyp_eval_assoc_member(Hn, xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)), State, Dyn);
+            false -> nil
         end
     end.
 
@@ -625,35 +602,7 @@ xa_gtyp_eval_bi_poly_seq(Hn, Argc, ArgsOrig, ArgVals, State, Dyn) ->
                 (al_nth(1, T1) =:= "pair") andalso
                 (xa_list_len(al_nth(2, T1)) =:= 2)) of
                 true -> Dyn1_1 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(0, ArgVals)], ["i64"], State, Dyn),
-                Idx = al_car(ArgsOrig),
-                Ta = al_nth(0, al_nth(2, T1)),
-                Tb = xa_gtyp_deref(al_nth(1, al_nth(2, T1)), al_car(Dyn1_1)),
-                case (Idx =:= 0) of
-                    true -> al_cons(xa_gtyp_resolve_eval(Ta, al_car(Dyn1_1), nil), Dyn1_1);
-                    false -> case (is_number(Idx) andalso (not is_float(Idx)) andalso (Idx > 0)) of
-                        true -> case ((is_list(Tb) andalso Tb =/= []) andalso
-                            (al_car(Tb) =:= "g") andalso
-                            (al_nth(1, Tb) =:= "list") andalso
-                            (xa_list_len(al_nth(2, Tb)) =:= 1)) of
-                            true -> al_cons(xa_gtyp_resolve_eval(al_car(al_nth(2, Tb)), al_car(Dyn1_1), nil), Dyn1_1);
-                            false -> case ((Idx =:= 1) andalso
-                                (is_list(Tb) andalso Tb =/= []) andalso
-                                (al_car(Tb) =:= "g") andalso
-                                (al_nth(1, Tb) =:= "pair") andalso
-                                (xa_list_len(al_nth(2, Tb)) =:= 2)) of
-                                true -> al_cons(xa_gtyp_resolve_eval(al_nth(0, al_nth(2, Tb)), al_car(Dyn1_1), nil), Dyn1_1);
-                                false -> case (xa_gtyp_tp_ref_kind(Tb) =:= "pair") of
-                                    true -> al_cons(case al_truthy(al_at(State, 10)) of
-    true -> xa_gtyp_tp_elem(Tb, "#e");
-    false -> nil
-end, Dyn1_1);
-                                    false -> al_cons(nil, Dyn1_1)
-                                end
-                            end
-                        end;
-                        false -> al_cons(nil, Dyn1_1)
-                    end
-                end;
+                xa_gtyp_pair_nth(al_car(ArgsOrig), T1, State, Dyn1_1);
                 false -> case ((T1 =:= "nil") orelse (xa_gtyp_tp_ref_kind(T1) =:= "nil")) of
                     true -> Dyn1_2 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(0, ArgVals)], ["i64"], State, Dyn),
                     al_cons("nil", Dyn1_2);
@@ -661,7 +610,7 @@ end, Dyn1_1);
                         (al_car(T1) =:= "h") andalso
                         (al_nth(1, T1) =:= "list")) of
                         true -> Dyn1_3 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(0, ArgVals)], ["i64"], State, Dyn),
-                        al_cons(nil, Dyn1_3);
+                        xa_gtyp_hlist_elem(xa_nth_safe(2, T1), State, Dyn1_3);
                         false -> Gid = al_cdr(Dyn),
                         Uv = ["uv", Gid],
                         Dyn1_4 = al_cons(al_car(Dyn), (Gid + 1)),
@@ -681,59 +630,69 @@ end, Dyn1_1);
                 true -> Dyn1_5 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
                 al_cons(xa_gtyp_resolve_eval(al_car(al_nth(2, T0)), al_car(Dyn1_5), nil), Dyn1_5);
                 false -> case ((is_list(T0) andalso T0 =/= []) andalso
-                    (al_car(T0) =:= "h") andalso
-                    ((al_nth(1, T0) =:= "list") orelse (al_nth(1, T0) =:= "vec"))) of
+                    (al_car(T0) =:= "g") andalso
+                    (al_nth(1, T0) =:= "pair") andalso
+                    (xa_list_len(al_nth(2, T0)) =:= 2)) of
                     true -> Dyn1_6 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                    Idx_1 = al_nth(1, ArgsOrig),
-                    Lits = xa_nth_safe(2, T0),
-                    case ((al_nth(1, T0) =:= "vec") andalso
-                        (is_list(Lits) andalso Lits =/= []) andalso
-                        is_number(Idx_1) andalso
-                        (not is_float(Idx_1))) of
-                        true ->
-                            N = xa_list_len(Lits),
-                            Ridx = case (Idx_1 < 0) of
-                                true -> (N + Idx_1);
-                                false -> Idx_1
+                    xa_gtyp_pair_nth(al_nth(1, ArgsOrig), T0, State, Dyn1_6);
+                    false -> case ((is_list(T0) andalso T0 =/= []) andalso
+                        (al_car(T0) =:= "h") andalso
+                        ((al_nth(1, T0) =:= "list") orelse (al_nth(1, T0) =:= "vec"))) of
+                        true -> Dyn1_7 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
+                        Idx = al_nth(1, ArgsOrig),
+                        Lits = xa_nth_safe(2, T0),
+                        case ((al_nth(1, T0) =:= "vec") andalso
+                            (is_list(Lits) andalso Lits =/= []) andalso
+                            is_number(Idx) andalso
+                            (not is_float(Idx))) of
+                            true -> N = xa_list_len(Lits),
+                            Ridx = case (Idx < 0) of
+                                true -> (N + Idx);
+                                false -> Idx
                             end,
                             case ((Ridx >= 0) andalso (Ridx < N)) of
-                                true -> al_cons(xa_gtyp_resolve_eval(al_nth(Ridx, Lits), al_car(Dyn1_6), nil), Dyn1_6);
-                                false -> al_cons(nil, Dyn1_6)
+                                true -> al_cons(xa_gtyp_resolve_eval(al_nth(Ridx, Lits), al_car(Dyn1_7), nil), Dyn1_7);
+                                false -> xa_gtyp_vecref_het_dyn(Lits, State, Dyn1_7)
                             end;
-                        false -> al_cons(nil, Dyn1_6)
-                    end;
-                    false -> case ((T0 =:= "str") orelse (xa_gtyp_tp_ref_kind(T0) =:= "str")) of
-                        true -> Dyn1_7 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                        al_cons("str", Dyn1_7);
-                        false -> case (xa_gtyp_tp_ref_kind(T0) =:= "nil") of
+                            false -> case (al_nth(1, T0) =:= "list") of
+                                true -> xa_gtyp_hlist_elem(Lits, State, Dyn1_7);
+                                false -> xa_gtyp_vecref_het_dyn(Lits, State, Dyn1_7)
+                            end
+                        end;
+                        false -> case ((T0 =:= "str") orelse (xa_gtyp_tp_ref_kind(T0) =:= "str")) of
                             true -> Dyn1_8 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                            al_cons("nil", Dyn1_8);
-                            false -> case al_truthy(xa_str_in(xa_gtyp_tp_ref_kind(T0), "vec", "pair")) of
+                            al_cons("str", Dyn1_8);
+                            false -> case (xa_gtyp_tp_ref_kind(T0) =:= "nil") of
                                 true -> Dyn1_9 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                                al_cons(case al_truthy(al_at(State, 10)) of
+                                al_cons("nil", Dyn1_9);
+                                false -> case al_truthy(xa_str_in(xa_gtyp_tp_ref_kind(T0), "vec", "pair")) of
+                                    true -> Dyn1_10 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
+                                    al_cons(case al_truthy(al_at(State, 10)) of
     true -> xa_gtyp_tp_elem(T0, "#e");
     false -> nil
-end, Dyn1_9);
-                                false -> case ((is_list(T0) andalso T0 =/= []) andalso
-                                    (al_car(T0) =:= "g") andalso
-                                    (al_nth(1, T0) =:= "tuple")) of
-                                    true -> xa_gtyp_eval_vecref("at", ArgsOrig, ArgVals, [nil], State, Dyn);
-                                    false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "?")) of
-                                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to elt expected non-nullable sequence, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))));
-                                        false -> case (al_truthy(xa_gtyp_is_pvec_type_p(T0)) orelse
-                                            (T0 =:= "map") orelse
-                                            (al_truthy(xa_gtyp_scalar_str_p(T0)) andalso (not (T0 =:= "str")) andalso (not (T0 =:= "nil"))) orelse
-                                            ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "fn")) orelse
-                                            ((is_list(T0) andalso T0 =/= []) andalso
-                                                (al_car(T0) =:= "tp") andalso
-                                                (not al_truthy(xa_str_in(xa_gtyp_tp_ref_kind(T0), "vec", "str", "pair", "nil")))) orelse
-                                            (al_truthy(xa_gtyp_or_p(T0)) andalso al_truthy(xa_gtyp_or_non_idx_p(al_nth(1, T0)))) orelse
-                                            ((is_list(T0) andalso T0 =/= []) andalso
-                                                ((al_car(T0) =:= "g") orelse (al_car(T0) =:= "m")) andalso
-                                                ((al_nth(1, T0) =:= "map") orelse (al_nth(1, T0) =:= "future")))) of
-                                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to elt expected sequence, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))));
-                                            false -> Dyn1_10 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                                            al_cons(nil, Dyn1_10)
+end, Dyn1_10);
+                                    false -> case (((is_list(T0) andalso T0 =/= []) andalso
+                                            (al_car(T0) =:= "g") andalso
+                                            (al_nth(1, T0) =:= "tuple")) orelse
+                                        al_truthy(xa_gtyp_nom_struct_or_adt_p(T0))) of
+                                        true -> xa_gtyp_eval_vecref("at", ArgsOrig, ArgVals, [nil], State, Dyn);
+                                        false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "?")) of
+                                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to elt expected non-nullable sequence, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))));
+                                            false -> case (al_truthy(xa_gtyp_is_pvec_type_p(T0)) orelse
+                                                (T0 =:= "map") orelse
+                                                (al_truthy(xa_gtyp_scalar_str_p(T0)) andalso (not (T0 =:= "str")) andalso (not (T0 =:= "nil"))) orelse
+                                                ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "fn")) orelse
+                                                ((is_list(T0) andalso T0 =/= []) andalso
+                                                    (al_car(T0) =:= "tp") andalso
+                                                    (not al_truthy(xa_str_in(xa_gtyp_tp_ref_kind(T0), "vec", "str", "pair", "nil")))) orelse
+                                                (al_truthy(xa_gtyp_or_p(T0)) andalso al_truthy(xa_gtyp_or_non_idx_p(al_nth(1, T0)))) orelse
+                                                ((is_list(T0) andalso T0 =/= []) andalso
+                                                    ((al_car(T0) =:= "g") orelse (al_car(T0) =:= "m")) andalso
+                                                    ((al_nth(1, T0) =:= "map") orelse (al_nth(1, T0) =:= "future")))) of
+                                                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to elt expected sequence, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))));
+                                                false -> Dyn1_11 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
+                                                al_cons(nil, Dyn1_11)
+                                            end
                                         end
                                     end
                                 end
@@ -754,10 +713,16 @@ end, Dyn1_9);
                             (xa_list_len(al_nth(2, T0_1)) =:= 1)) of
                             true -> al_cons(T0_1, Dyn);
                             false -> case ((is_list(T0_1) andalso T0_1 =/= []) andalso
-                                (al_car(T0_1) =:= "h") andalso
-                                (al_nth(1, T0_1) =:= "list")) of
-                                true -> al_cons(T0_1, Dyn);
-                                false -> al_cons(nil, Dyn)
+                                (al_car(T0_1) =:= "g") andalso
+                                (al_nth(1, T0_1) =:= "pair") andalso
+                                (xa_list_len(al_nth(2, T0_1)) =:= 2)) of
+                                true -> xa_gtyp_reverse_pair(T0_1, State, Dyn);
+                                false -> case ((is_list(T0_1) andalso T0_1 =/= []) andalso
+                                    (al_car(T0_1) =:= "h") andalso
+                                    (al_nth(1, T0_1) =:= "list")) of
+                                    true -> al_cons(T0_1, Dyn);
+                                    false -> al_cons(nil, Dyn)
+                                end
                             end
                         end
                     end

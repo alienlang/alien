@@ -445,17 +445,15 @@ pub fn xa_gtrec_neg_claim_p(fields: Val, subst: Val) -> Val {
     }
 }
 
-/// Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-/// binds an open `(map K V)` value variable to.
+/// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+/// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 pub fn xa_gtrec_common_type(fields: Val, subst: Val, acc: Val) -> Val {
     if fields.is_none() {
         acc
     } else if al_eq(acc, sym("none")) {
-        xa_gtrec_common_type(tail(fields), subst, xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None))
-    } else if (xa_gtyp_resolve_eval(nth(2, head(fields)), subst, None) == acc) {
-        xa_gtrec_common_type(tail(fields), subst, acc)
+        xa_gtrec_common_type_close(fields, subst)
     } else {
-        None
+        xa_gtrec_common_type_loop(fields, subst, acc)
     }
 }
 

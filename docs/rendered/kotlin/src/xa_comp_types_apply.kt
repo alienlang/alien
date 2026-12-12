@@ -147,7 +147,8 @@ fun xaGtypEvalHoBiCore(hn: Any?, argc: Any?, args_orig: Any?, arg_vals: Any?, en
             return xaGtypEvalApplyLike("spawn", args_orig, arg_vals, env, state, dyn)
         }
         (hn == "xa-try" && argc == 1L) -> {
-            return Pair(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), xaGtypChkAnyArgs(hn, arg_vals, state, dyn))
+            val dyn1 = xaGtypChkAnyArgs(hn, arg_vals, state, dyn)
+            return Pair(xaGtypXatryRet(arg_vals.first, state, dyn1.first), dyn1)
         }
         ((hn == "pmap-vec" || hn == "pmap") && argc == 2L) -> {
             val ctor = if (hn == "pmap-vec") "vec" else "list"

@@ -273,6 +273,8 @@ def xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn):
             al_equal(nth(1, base), "list") and
             al_equal(xa_list_len(nth(2, base)), 1)):
             return cons(xa_gtyp_opt_res(nth(0, nth(2, base)), optp, subst), dyn)
+        elif (pairp(base) and al_equal(head(base), "h") and al_equal(nth(1, base), "list")):
+            return xa_gtyp_hlist_car_res(base, optp, state, dyn)
         elif (al_truthy(xa_gtyp_non_pair_p(base)) and
             ((not (xa_sb_has_p(" ?has_gen", state[3]) is None)) or
                 (not (xa_sb_get_val(state[0], state[2]) is None)) or
@@ -303,6 +305,8 @@ def xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn):
             al_equal(nth(1, base), "list") and
             al_equal(xa_list_len(nth(2, base)), 1)):
             return cons(xa_gtyp_opt_res(base, optp, subst), dyn)
+        elif al_truthy(xa_gtyp_hlist_cdr_keep_p(base, state, subst)):
+            return cons(xa_gtyp_opt_res(base, optp, subst), dyn)
         elif (al_truthy(xa_gtyp_non_pair_p(base)) and
             ((not (xa_sb_has_p(" ?has_gen", state[3]) is None)) or
                 (not (xa_sb_get_val(state[0], state[2]) is None)) or
@@ -328,6 +332,8 @@ def xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn):
             al_equal(nth(1, base), "list") and
             al_equal(xa_list_len(nth(2, base)), 1)):
             return cons(xa_gtyp_opt_res(nth(0, nth(2, base)), optp, subst), dyn)
+        elif (pairp(base) and al_equal(head(base), "h") and al_equal(nth(1, base), "list")):
+            return xa_gtyp_hlist_car_res(base, optp, state, dyn)
         elif (pairp(base) and
             al_equal(head(base), "g") and
             al_equal(nth(1, base), "pair") and
@@ -383,6 +389,8 @@ def xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn):
             al_equal(head(base), "g") and
             al_equal(nth(1, base), "list") and
             al_equal(xa_list_len(nth(2, base)), 1)):
+            return cons(xa_gtyp_opt_res(base, optp, subst), dyn)
+        elif al_truthy(xa_gtyp_hlist_cdr_keep_p(base, state, subst)):
             return cons(xa_gtyp_opt_res(base, optp, subst), dyn)
         elif (pairp(base) and
             al_equal(head(base), "g") and
@@ -489,40 +497,8 @@ def xa_gtyp_eval_bi_poly_caar(hn, argc, arg_vals, state, dyn):
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected pair/list, got " + xa_gtyp_fmt_eval(t0, subst, None)))))))
         else:
             return cons(None, dyn)
-    elif (al_equal(hn, "assoc") and
-        al_equal(argc, 2) and
-        al_truthy((
-            lambda t1:
-                (pairp(t1) and al_equal(head(t1), "tp"))
-        )(xa_gtyp_deref(nth(1, arg_vals), head(dyn))))):
-        t1 = xa_gtyp_deref(nth(1, arg_vals), head(dyn))
-        if al_equal(xa_gtyp_tp_ref_kind(t1), "nil"):
-            return cons("nil", dyn)
-        else:
-            return xa_gtyp_vecref_neg_chk(
-                hn,
-                t1,
-                None,
-                state,
-                cons((xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")) if al_truthy(state[10]) else None), dyn)
-            )
-    elif (al_equal(hn, "member") and
-        al_equal(argc, 2) and
-        al_truthy((
-            lambda t1:
-                (pairp(t1) and al_equal(head(t1), "tp"))
-        )(xa_gtyp_deref(nth(1, arg_vals), head(dyn))))):
-        t1 = xa_gtyp_deref(nth(1, arg_vals), head(dyn))
-        if al_equal(xa_gtyp_tp_ref_kind(t1), "nil"):
-            return cons("nil", dyn)
-        else:
-            return xa_gtyp_vecref_neg_chk(
-                hn,
-                t1,
-                None,
-                state,
-                cons((xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair")) if al_truthy(state[10]) else None), dyn)
-            )
+    elif ((al_equal(hn, "assoc") or al_equal(hn, "member")) and al_equal(argc, 2)):
+        return xa_gtyp_eval_assoc_member(hn, xa_gtyp_deref(nth(1, arg_vals), head(dyn)), state, dyn)
     else:
         return None
 
@@ -543,35 +519,13 @@ def xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn):
             al_equal(nth(1, t1), "pair") and
             al_equal(xa_list_len(nth(2, t1)), 2)):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
-            idx = head(args_orig)
-            ta = nth(0, nth(2, t1))
-            tb = xa_gtyp_deref(nth(1, nth(2, t1)), head(dyn1))
-            if al_equal(idx, 0):
-                return cons(xa_gtyp_resolve_eval(ta, head(dyn1), None), dyn1)
-            elif (numberp(idx) and (not f64p(idx)) and (idx > 0)):
-                if (pairp(tb) and
-                    al_equal(head(tb), "g") and
-                    al_equal(nth(1, tb), "list") and
-                    al_equal(xa_list_len(nth(2, tb)), 1)):
-                    return cons(xa_gtyp_resolve_eval(head(nth(2, tb)), head(dyn1), None), dyn1)
-                elif (al_equal(idx, 1) and
-                    pairp(tb) and
-                    al_equal(head(tb), "g") and
-                    al_equal(nth(1, tb), "pair") and
-                    al_equal(xa_list_len(nth(2, tb)), 2)):
-                    return cons(xa_gtyp_resolve_eval(nth(0, nth(2, tb)), head(dyn1), None), dyn1)
-                elif al_equal(xa_gtyp_tp_ref_kind(tb), "pair"):
-                    return cons((xa_gtyp_tp_elem(tb, "#e") if al_truthy(state[10]) else None), dyn1)
-                else:
-                    return cons(None, dyn1)
-            else:
-                return cons(None, dyn1)
+            return xa_gtyp_pair_nth(head(args_orig), t1, state, dyn1)
         elif (al_equal(t1, "nil") or al_equal(xa_gtyp_tp_ref_kind(t1), "nil")):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
             return cons("nil", dyn1)
         elif (pairp(t1) and al_equal(head(t1), "h") and al_equal(nth(1, t1), "list")):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(0, arg_vals)], ["i64"], state, dyn)
-            return cons(None, dyn1)
+            return xa_gtyp_hlist_elem(xa_nth_safe(2, t1), state, dyn1)
         else:
             gid = tail(dyn)
             uv = ["uv", gid]
@@ -588,6 +542,12 @@ def xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             return cons(xa_gtyp_resolve_eval(head(nth(2, t0)), head(dyn1), None), dyn1)
         elif (pairp(t0) and
+            al_equal(head(t0), "g") and
+            al_equal(nth(1, t0), "pair") and
+            al_equal(xa_list_len(nth(2, t0)), 2)):
+            dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
+            return xa_gtyp_pair_nth(nth(1, args_orig), t0, state, dyn1)
+        elif (pairp(t0) and
             al_equal(head(t0), "h") and
             (al_equal(nth(1, t0), "list") or al_equal(nth(1, t0), "vec"))):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
@@ -599,9 +559,11 @@ def xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn):
                 if ((ridx >= 0) and (ridx < n)):
                     return cons(xa_gtyp_resolve_eval(nth(ridx, lits), head(dyn1), None), dyn1)
                 else:
-                    return cons(None, dyn1)
+                    return xa_gtyp_vecref_het_dyn(lits, state, dyn1)
+            elif al_equal(nth(1, t0), "list"):
+                return xa_gtyp_hlist_elem(lits, state, dyn1)
             else:
-                return cons(None, dyn1)
+                return xa_gtyp_vecref_het_dyn(lits, state, dyn1)
         elif (al_equal(t0, "str") or al_equal(xa_gtyp_tp_ref_kind(t0), "str")):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             return cons("str", dyn1)
@@ -611,7 +573,8 @@ def xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn):
         elif al_truthy(xa_str_in(xa_gtyp_tp_ref_kind(t0), "vec", "pair")):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
             return cons((xa_gtyp_tp_elem(t0, "#e") if al_truthy(state[10]) else None), dyn1)
-        elif (pairp(t0) and al_equal(head(t0), "g") and al_equal(nth(1, t0), "tuple")):
+        elif ((pairp(t0) and al_equal(head(t0), "g") and al_equal(nth(1, t0), "tuple")) or
+            al_truthy(xa_gtyp_nom_struct_or_adt_p(t0))):
             return xa_gtyp_eval_vecref("at", args_orig, arg_vals, cons(None, None), state, dyn)
         elif (pairp(t0) and al_equal(head(t0), "?")):
             raise RuntimeError(("Type error in " + (state[0] + (": argument to elt expected non-nullable sequence, got " + xa_gtyp_fmt_eval(t0, head(dyn), None)))))
@@ -643,6 +606,11 @@ def xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn):
             al_equal(nth(1, t0), "list") and
             al_equal(xa_list_len(nth(2, t0)), 1)):
             return cons(t0, dyn)
+        elif (pairp(t0) and
+            al_equal(head(t0), "g") and
+            al_equal(nth(1, t0), "pair") and
+            al_equal(xa_list_len(nth(2, t0)), 2)):
+            return xa_gtyp_reverse_pair(t0, state, dyn)
         elif (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "list")):
             return cons(t0, dyn)
         else:

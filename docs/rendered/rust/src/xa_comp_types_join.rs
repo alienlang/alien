@@ -3299,8 +3299,7 @@ pub fn xa_gtyp_eval_vecset(hn: Val, args_orig: Val, arg_vals: Val, state: Val, d
         let mr = xa_gtyp_strict_pid_merge2(tval, el0, el0, dyn2, state[10]);
         cons(vec!["g", "vec", vec![head(mr)]], tail(mr))
     } else if ((t0 == "vec") || (pairp(t0) && (head(t0) == "h") && (nth(1, t0) == "vec"))) {
-        let dyn2 = xa_gtyp_chk_arg_pairs(hn, vec![t1], vec!["i64"], state, dyn_);
-        cons(xa_gtyp_vecset_widen(t0, tval, "vec", head(dyn2)), dyn2)
+        xa_gtyp_vecset_het_arm(hn, t0, t1, tval, state, dyn_)
     } else if (al_truthy(&(xa_gtyp_vec_tp_p(t0))) ||
         (stringp(xa_gtyp_tp_ref_kind(t0)) && al_truthy(&(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(t0)))))) {
         let dyn2 = xa_gtyp_chk_arg_pairs(hn, vec![t1], vec!["i64"], state, dyn_);
@@ -4243,8 +4242,7 @@ pub fn xa_gtyp_eval_std_poly(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, 
                     xa_gtyp_tuple_getor_slot(hn, tdef, nth(ridx, ts), state, dyn1)
                 }
             } else {
-                let _k = xa_gtyp_neg_kept_chk(hn, vec![t0, tdef], None, state, head(dyn1));
-                cons(None, dyn1)
+                xa_gtyp_tuple_getor_dyn(hn, t0, ts, tdef, state, dyn1)
             }
         } else {
             let gid = tail(dyn_);
