@@ -175,21 +175,15 @@
           ((ps/JmCurrent) (values cur s nil))
           ((ps/JmLit v) (values v s nil))
           ((ps/JmSub l r)
-           (match l
-             ((ps/JmCall fid args)
-              (if (fx= fid 18)
-                (match r
-                  ((ps/JmIndex idx)
-                   (if (fx= idx 0)
-                     (ev-sort-by-first cx args cur s)
-                     (bind ((v jp/JVal) (s1 i64) (e (? str))) (call cx fid args cur s)
-                       (if (not (null e)) (values v s1 e) (values (ev-index cx v idx) (fx- s1 1) nil)))))
-                  (_ (bind ((v jp/JVal) (s1 i64) (e (? str))) (call cx fid args cur s)
-                       (if (not (null e)) (values v s1 e) (ev cx r v s1)))))
-                (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
-                  (if (not (null e)) (values v s1 e) (ev cx r v s1)))))
-             (_ (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
-                  (if (not (null e)) (values v s1 e) (ev cx r v s1))))))
+           (if (match l
+                 ((ps/JmCall fid _)
+                  (and (fx= fid 18) (match r ((ps/JmIndex idx) (fx= idx 0)) (_ nil))))
+                 (_ nil))
+             (match l
+               ((ps/JmCall _ args) (ev-sort-by-first cx args cur s))
+               (_ (err cx "jmespath: unreachable")))
+             (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+               (if (not (null e)) (values v s1 e) (ev cx r v s1)))))
           ((ps/JmPipe l r)
            (match r
              ((ps/JmCall fid args)
@@ -853,7 +847,7 @@
             (_ (let ((k (kind-of v)))
                  (cond
                    ((or (fx= k 0) (and (fx> kind 0) (not (fx= k kind))))
-                    (type-err cx fid 0 "an array of all numbers or all strings"))
+                    (type-err cx fid 0 "an array of numbers or an array of strings"))
                    ((fx<= s1 0) (out-of-steps cx))
                    ((fx= kind 0) (ext-proj-loop cx fid r xs (fx+ i 1) n k v max? (fx- s1 1)))
                    (t (let ((c (order v best)))
@@ -904,24 +898,28 @@
 
   ;; Fused sort_by(arr, &key)[0]: finds the first minimum-key element in one zero-alloc pass with exact sort_by checks.
   (def- ev-sort-by-first ((cx Cx) (args (vec ps/Jm)) (cur jp/JVal) (s i64)) -> ER
-    (let* ((a0 (at args 0)) (a1 (at args 1)) (r0 (ref-of a0)) (r1 (ref-of a1)))
-      (if (and (null r0) (not (null r1)))
-        (bind ((arr jp/JVal) (s1 i64) (e (? str))) (ev cx a0 cur (fx- s 1))
-          (if (not (null e)) (err cx e)
-            (match arr
-              ((jp/JArr xs)
-               (let ((n (len xs)))
-                 (if (fx= n 0)
-                   (values (cx-null cx) (fx- s1 1) nil)
-                   (let ((cost (fx* n (fx+ 1 (log2 n 0)))))
-                     (bind ((v jp/JVal) (s2 i64) (e2 (? str)))
-                           (best-ref-loop cx 18 r1 xs 0 n s1 0 (cx-null cx) (cx-null cx) nil)
-                       (cond ((not (null e2)) (values v s2 e2))
-                             ((fx> cost s2) (out-of-steps cx))
-                             (t (values v (fx- (fx- s2 cost) 1) nil))))))))
-              (_ (type-err cx 18 0 "an array")))))
-        (bind ((v jp/JVal) (s1 i64) (e (? str))) (call cx 18 args cur s)
-          (if (not (null e)) (values v s1 e) (values (ev-index cx v 0) (fx- s1 1) nil))))))
+    (if (fx<= s 0) (out-of-steps cx)
+      (let* ((s0 (fx- s 1)) (a0 (at args 0)) (a1 (at args 1)) (r0 (ref-of a0)) (r1 (ref-of a1)))
+        (if (and (null r0) (not (null r1)))
+          (bind ((arr jp/JVal) (s1 i64) (e (? str))) (ev cx a0 cur s0)
+            (if (not (null e)) (err cx e)
+              (match arr
+                ((jp/JArr xs)
+                 (let ((n (len xs)))
+                   (if (fx= n 0)
+                     (if (fx<= s1 0) (out-of-steps cx) (values (cx-null cx) (fx- s1 1) nil))
+                     (let ((cost (fx* n (fx+ 1 (log2 n 0)))))
+                       (bind ((v jp/JVal) (s2 i64) (e2 (? str)))
+                             (best-ref-loop cx 18 r1 xs 0 n s1 0 (cx-null cx) (cx-null cx) nil)
+                         (cond ((not (null e2)) (values v s2 e2))
+                               ((fx> cost s2) (out-of-steps cx))
+                               ((fx<= (fx- s2 cost) 0) (out-of-steps cx))
+                               (t (values v (fx- (fx- s2 cost) 1) nil))))))))
+                (_ (type-err cx 18 0 "an array")))))
+          (bind ((v jp/JVal) (s1 i64) (e (? str))) (call cx 18 args cur s0)
+            (cond ((not (null e)) (values v s1 e))
+                  ((fx<= s1 0) (out-of-steps cx))
+                  (t (values (ev-index cx v 0) (fx- s1 1) nil))))))))
 
   ;; Unary value-only built-in functions.
   (def- call-val1 ((cx Cx) (fid i64) (a jp/JVal) (s i64)) -> ER
