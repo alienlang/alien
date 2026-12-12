@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 195 fns, 0 structs | 8 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2374,6 +2374,174 @@ fn xa_fs_x64_label_fallthrough_rets(xs: Val, next_lbl: Val, acc: Val) -> Val {
     }
 }
 
+/// True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+// local
+fn xa_fs_x64_tramp_op_p(op: Val) -> Val {
+    (
+        (op == 1) ||
+        (
+            (op == 4) ||
+            (
+                (op == 11) ||
+                (
+                    (op == 12) ||
+                    (
+                        (op == 14) ||
+                        (
+                            (op == 23) ||
+                            (
+                                (op == 24) ||
+                                (
+                                    (op == 25) ||
+                                    ((op == 26) || ((op == 27) || ((op == 31) || ((op == 32) || ((op == 33) || (op == 163))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+// local
+fn xa_fs_x64_loc_lbl_p(l: Val, entry: Val) -> Val {
+    (numberp(l) || (stringp(l) && ((!(l == entry)) && (!(l == "rt_prim_oob")))))
+}
+
+/// Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+// local
+fn xa_fs_x64_tramp_body(xs: Val, lbl: Val, entry: Val, n: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n > 2)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((n > 0) &&
+            ((op == 7) || (op == 8)) &&
+            al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))) &&
+            (!(nth(1, ins) == lbl))) {
+            cons(reverse(acc), nth(1, ins))
+        } else if al_truthy(&(xa_fs_x64_tramp_op_p(op))) {
+            xa_fs_x64_tramp_body(tail(xs), lbl, entry, al_wrap((n + 1)), cons(ins, acc))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+// local
+fn xa_fs_x64_find_tramps(xs: Val, entry: Val, tm: Val) -> Val {
+    if xs.is_none() {
+        tm
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((head(ins) == 0) && al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)))) {
+            let tb = xa_fs_x64_tramp_body(r1, nth(1, ins), entry, 0, None);
+            xa_fs_x64_find_tramps(r1, entry, (if tb.is_none() { tm } else { map_put(tm, nth(1, ins), tb) }))
+        } else {
+            xa_fs_x64_find_tramps(r1, entry, tm)
+        }
+    }
+}
+
+/// Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+// local
+fn xa_fs_x64_thread_jmps(xs: Val, tm: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 7) || (op == 8)) && tm.contains_key(nth(1, ins))) {
+            let tb = tm.get(nth(1, ins));
+            let ops = head(tb);
+            let tgt = tail(tb);
+            xa_fs_x64_thread_jmps(r1, tm, cons(vec![7, tgt], xa_rev_prepend(ops, acc)))
+        } else {
+            xa_fs_x64_thread_jmps(r1, tm, cons(ins, acc))
+        }
+    }
+}
+
+/// Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+// local
+fn xa_fs_x64_find_latches(xs: Val, entry: Val, lm: Val) -> Val {
+    if xs.is_none() {
+        lm
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((head(ins) == 0) &&
+            al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))) &&
+            pairp(r1) &&
+            pairp(tail(r1)) &&
+            pairp(tail(tail(r1)))) {
+            let cins = head(r1);
+            let cop = head(cins);
+            let jins = head(tail(r1));
+            let jop = head(jins);
+            let eins = head(tail(tail(r1)));
+            if (((cop == 10) || (cop == 22) || (cop == 28)) &&
+                ((jop == 5) || (jop == 6)) &&
+                al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, jins)))) &&
+                al_truthy(&(xa_fs_x64_loc_lbl_p(nth(2, jins), entry))) &&
+                (head(eins) == 0) &&
+                al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, eins), entry)))) {
+                xa_fs_x64_find_latches(r1, entry, map_put(lm, nth(1, ins), vec![cins, nth(1, jins), nth(2, jins), nth(1, eins)]))
+            } else {
+                xa_fs_x64_find_latches(r1, entry, lm)
+            }
+        } else {
+            xa_fs_x64_find_latches(r1, entry, lm)
+        }
+    }
+}
+
+/// Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+// local
+fn xa_fs_x64_next_lbl(xs: Val, entry: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let op = head(head(xs));
+        if ((op == 50) || (op == 51) || (op == 191)) {
+            xa_fs_x64_next_lbl(tail(xs), entry)
+        } else if ((op == 0) && al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, head(xs)), entry)))) {
+            nth(1, head(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+// local
+fn xa_fs_x64_invert_prehead(xs: Val, entry: Val, lm: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 7) || (op == 8)) && lm.contains_key(nth(1, ins))) {
+            let lat = lm.get(nth(1, ins));
+            let nl = xa_fs_x64_next_lbl(r1, entry);
+            if ((!nl.is_none()) && (nl == nth(2, lat))) {
+                xa_fs_x64_invert_prehead(r1, entry, lm, cons(vec![5, xa_be_x64_invert_cc(nth(1, lat)), nth(3, lat)], cons(nth(0, lat), acc)))
+            } else {
+                xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+            }
+        } else {
+            xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+        }
+    }
+}
+
 /// Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 // local
 fn xa_fs_x64_o2_clean(ir: Val, ext_trap_p: Val, next_lbl: Val) -> Val {
@@ -2401,6 +2569,20 @@ fn xa_fs_x64_o2_clean(ir: Val, ext_trap_p: Val, next_lbl: Val) -> Val {
     }
 }
 
+/// Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+// local
+fn xa_fs_x64_o2_post_norm(ir: Val) -> Val {
+    let entry = (if (pairp(ir) && (head(head(ir)) == 0)) { nth(1, head(ir)) } else { "" });
+    let tm = xa_fs_x64_find_tramps(ir, entry, HashMap::new());
+    let a = (if (tm.len() == 0) { ir } else { xa_fs_x64_thread_jmps(ir, tm, None) });
+    let lm = xa_fs_x64_find_latches(a, entry, HashMap::new());
+    if (lm.len() == 0) {
+        a
+    } else {
+        xa_fs_x64_invert_prehead(a, entry, lm, None)
+    }
+}
+
 /// Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 /// independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 // local
@@ -2417,7 +2599,8 @@ fn xa_fs_x64_prep_leaves(irs: Val, cmod: Val, o2_p: Val, ext_trap_p: Val, leaf_a
         let ir1 = head(cr);
         let nl1 = tail(cr);
         let keep_a16 = (if al_truthy(&(o2_p)) { (leaf_align >= 16) } else { None });
-        let ir2 = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p);
+        let ir2a = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p);
+        let ir2 = (if al_truthy(&(o2_p)) { xa_fs_x64_o2_post_norm(ir2a) } else { ir2a });
         let rel = xa_relax_code_chunk(ir2, 0, 0, None);
         xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, leaf_align, nl1, cons(cons(nth(0, rel), nth(2, rel)), acc))
     }
