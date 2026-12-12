@@ -5,7 +5,7 @@
 
 (module unicode_data_case
   (export case-rec case-flags case-lower-delta case-upper-delta case-title-delta case-fold-delta
-          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same-w2
+          case-special special-len special-cp special-start special-cp-at case-qbits case-qbits-idx case-qbits-leaf fold-same-w2
           fold-same-w3 fold-same-w4 fold-same-t2 fold-same-i3 fold-same-l3 lower-same-w2 lower-same-w3
           lower-same-w4 lower-same-t2 lower-same-i3 lower-same-l3 upper-same-w2 upper-same-w3 upper-same-w4
           upper-same-t2 upper-same-i3 upper-same-l3 lower2 upper2 fold2)
@@ -235,4 +235,12 @@
 
   ;; Code point i of full mapping kind at offset o.
   (def special-cp ((o i64) (kind i64) (i i64)) -> i64
-    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i))))))
+    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i)))))
+
+  ;; Byte offset in special-data of the first code point of full mapping kind at offset o.
+  (def special-start ((o i64) (kind i64)) -> i64
+    (fx+ (fx+ o 4) (fx* 3 (before o kind 0))))
+
+  ;; Code point i starting at precomputed special-data byte offset start.
+  (def special-cp-at ((start i64) (i i64)) -> i64
+    (d3 (special-data) (fx+ start (fx* 3 i)))))

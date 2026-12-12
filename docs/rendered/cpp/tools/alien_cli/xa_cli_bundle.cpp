@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 215 fns, 0 structs | 89 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 89 effectful]
 // effects: sys-exec=5, io=2
 
 #include <any>
@@ -5737,6 +5737,17 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+// local
+[[nodiscard]] std::unordered_map<int64_t, XacStrpair> xac_mac_fill_raw(std::vector<std::pair<int64_t, AlVal>> rem, std::unordered_map<int64_t, XacStrpair> out_m) {
+  if (al_list_empty(rem)) {
+    return out_m;
+  } else {
+    const auto ip = al_head(rem);
+    return xac_mac_fill_raw(al_tail(rem), al_put(out_m, al_head(ip), al_at_c<0>(al_tail(ip))));
+  }
+}
+
 /// Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 // local
 // effects: (!fs !exec !try)
@@ -5749,7 +5760,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto later = al_at_c<5>(ws);
     if (al_is_null(jobs)) {
       if (al_is_null(later) || (al_len(later) == al_len(rem))) {
-        return al_at_c<0>(ws);
+        return xac_mac_fill_raw(later, al_at_c<0>(ws));
       } else {
         return xac_macro_modules_waves(
           runner,

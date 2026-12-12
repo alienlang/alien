@@ -3,7 +3,7 @@
 ;;; Pure (--caps none --strict-types).
 (module audio_rt.emit_x64_fold
   (export
-    drop-rdi-ixc update-rdi-ixc
+    drop-rdi-ixc expr-rdi-clean-p mem-src-uses-rdi-p prune-ib-sums prune-ib-sums-list update-rdi-ixc
     expr-f32-i32-bounds emit-clamp-gpr-bd
     scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p)
 
@@ -25,6 +25,37 @@
   (def drop-rdi-ixc ((ixc (map str i64))) -> (map str i64)
     (drop-rdi-loop (map-keys ixc) ixc (map)))
 
+  ;; True when `m` is an `MSSib` memory operand indexed by scratch `RDI`.
+  (def mem-src-uses-rdi-p ((m ops/MemSrc)) -> bool
+    (match m ((ops/MSSib _ idx _ _) (fx= idx (enc/RDI))) (_ nil)))
+
+  ;; True when `"__sum_<a>+<b>"` key `k` mentions variable `nm`.
+  (def- sum-key-mentions-p ((k str) (nm str)) -> bool
+    (let ((kl (len k)))
+      (and (fx> kl 6) (equal (sub k 0 6) "__sum_")
+           (let ((p1 (cat "__sum_" nm "+")) (p2 (cat "+" nm)))
+             (or (and (fx>= kl (len p1)) (equal (sub k 0 (len p1)) p1))
+                 (and (fx>= kl (len p2)) (equal (sub k (fx- kl (len p2)) kl) p2)))))))
+
+  ;; Filter out all `"__sum_*"` entries in `ib` referencing `nm`.
+  (def- prune-ib-sums-loop ((ks (list str)) (ib (map str (pair i64 i64))) (nm str)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (if (sum-key-mentions-p k nm)
+          (prune-ib-sums-loop (cdr ks) ib nm acc)
+          (prune-ib-sums-loop (cdr ks) ib nm
+                              (if-some (v (map-get ib k)) (map-put acc k v) acc))))))
+
+  ;; Remove all `"__sum_*"` sum-bound entries mentioning variable `nm` from `ib`.
+  (def prune-ib-sums ((ib (map str (pair i64 i64))) (nm str)) -> (map str (pair i64 i64))
+    (if (ops/reserved-ib-name-p nm) ib
+      (prune-ib-sums-loop (map-keys ib) ib nm (map))))
+
+  ;; Remove all `"__sum_*"` sum-bound entries mentioning any variable in `vs` from `ib`.
+  (def prune-ib-sums-list ((ib (map str (pair i64 i64))) (vs (list str))) -> (map str (pair i64 i64))
+    (if (null vs) ib (prune-ib-sums-list (prune-ib-sums ib (car vs)) (cdr vs))))
+
   ;; True when `ty` lives in an XMM/YMM register (so its destination never clobbers `RDI`).
   (def- fp-vreg-ty-p ((ty ir/Ty)) -> bool
     (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
@@ -34,7 +65,7 @@
     (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2))))
 
   ;; True when evaluating `e` is guaranteed never to write `RDI` (pure FP/vector ops with zero `XLoad`/`IExpr`/int/scalar-mask ops).
-  (def- expr-rdi-clean-p ((e ir/Expr)) -> bool
+  (def expr-rdi-clean-p ((e ir/Expr)) -> bool
     (match e
       ((ir/XF32 _) t)
       ((ir/XF64 _) t)
@@ -75,10 +106,11 @@
       (_ nil)))
 
   ;; Update `ixc` after a single `XLoad` or `SStore` on region `rn` with index `ix` and type `ty`.
-  (def- update-rdi-for-mem ((p sc/Program) (env (map str ra/LocSlot)) (u32 (map str bool))
+  (def- update-rdi-for-mem ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                             (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                             (ty ir/Ty) (rn str) (ix ir/IExpr)) -> (map str i64)
-    (let ((r (ir/kernel-find-region (sc/program-kernel p) rn)))
+    (let* ((rnm (or (map-get remap rn) rn))
+           (r (ir/kernel-find-region (sc/program-kernel p) rnm)))
       (if (null r) (drop-rdi-ixc ixc)
         (let* ((eb (ir/elem-bytes (ir/region-elem r)))
                (acc-e (if (ir/ty-vector-p ty)
@@ -106,29 +138,31 @@
                          (drop-rdi-ixc ixc)))))))))))))
 
   ;; Update `RDI` scratch-register `IExpr` cache in `ixc` after emitting statement `st`.
-  (def update-rdi-ixc ((p sc/Program) (env (map str ra/LocSlot)) (u32 (map str bool))
+  (def update-rdi-ixc ((p sc/Program) (remap (map str str)) (env (map str ra/LocSlot)) (u32 (map str bool))
                        (ib (map str (pair i64 i64))) (ixc (map str i64)) (ymm-p bool)
                        (st ir/Stmt)) -> (map str i64)
     (match st
-      ((ir/SLet _ ty e)
-       (cond
-         ((not (fp-vreg-ty-p ty)) (drop-rdi-ixc ixc))
-         ((expr-rdi-clean-p e) ixc)
-         (t (if-some (ld (expr-single-fp-load e))
-              (update-rdi-for-mem p env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
-              (drop-rdi-ixc ixc)))))
+      ((ir/SLet nm ty e)
+       (let ((ixc1
+               (cond
+                 ((not (fp-vreg-ty-p ty)) (drop-rdi-ixc ixc))
+                 ((expr-rdi-clean-p e) ixc)
+                 (t (if-some (ld (expr-single-fp-load e))
+                      (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+                      (drop-rdi-ixc ixc))))))
+         (ops/prune-ixc (map-keys ixc1) ixc1 (cat "$" nm) (map))))
       ((ir/SSet nm e)
        (if-some (sl (map-get env nm))
          (cond
            ((not (fp-vreg-ty-p (ra/LocSlot-ty sl))) (drop-rdi-ixc ixc))
            ((expr-rdi-clean-p e) ixc)
            (t (if-some (ld (expr-single-fp-load e))
-                (update-rdi-for-mem p env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
+                (update-rdi-for-mem p remap env u32 ib ixc ymm-p (car ld) (car (cdr ld)) (cdr (cdr ld)))
                 (drop-rdi-ixc ixc))))
          (drop-rdi-ixc ixc)))
       ((ir/SStore ty rn ix v)
        (if (and (fp-vreg-ty-p ty) (expr-rdi-clean-p v))
-         (update-rdi-for-mem p env u32 ib ixc ymm-p ty rn ix)
+         (update-rdi-for-mem p remap env u32 ib ixc ymm-p ty rn ix)
          (drop-rdi-ixc ixc)))
       (_ (drop-rdi-ixc ixc))))
 

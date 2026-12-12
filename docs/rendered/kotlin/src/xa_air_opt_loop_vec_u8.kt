@@ -832,7 +832,7 @@ private fun xaAirOptLIdxFoldStorex(ins: Any?, args: Any?, addM: Any?): Any? {
 }
 
 // Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
-private fun xaAirOptLIdxInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, addM: Any?, sar3M: Any?, bsarM: Any?, acc: Any?, chg: Any?): Any? {
+private fun xaAirOptLIdxInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, addM: Any?, sar3M: Any?, bsarM: Any?, safeM: Any?, acc: Any?, chg: Any?): Any? {
     if (i >= n) {
         return Pair(if (chg != null) xaAirListToVec(reverse(acc)) else insts, chg)
     } else {
@@ -857,7 +857,7 @@ private fun xaAirOptLIdxInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?,
                 }
             }
         }
-        val sr = if (rw0 == null && sar3M.size > 0L && (op == "l.loadx" || op == "l.storex")) xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM) else Pair(null, bsarM)
+        val sr = if (rw0 == null && sar3M.size > 0L && (op == "l.loadx" || op == "l.storex")) xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM, safeM, valtbl) else Pair(null, bsarM)
         val rw = if (rw0 == null) sr.first else rw0
         val bsar1 = sr.second
         val ins1 = if (rw == null) ins else rw
@@ -932,8 +932,9 @@ private fun xaAirOptLIdxInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?,
                 }
             }
         }
+        val nsafe = xaAirOptLIdxSafeTrack(op, args, dsts, safeM, valtbl)
         val nbsar = if (isBar != null) emptyMap() else bsar1
-        return xaAirOptLIdxInsts(insts, i + 1L, n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
+        return xaAirOptLIdxInsts(insts, i + 1L, n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1)
     }
 }
 
@@ -944,7 +945,18 @@ private fun xaAirOptLIdxBlks(blocks: List<Any?>, b: Long, nb: Long, valtbl: Any?
     } else {
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
-        val r0 = xaAirOptLIdxInsts(insts, 0L, insts.size, valtbl, emptyMap(), emptyMap(), emptyMap(), null, null)
+        val r0 = xaAirOptLIdxInsts(
+            insts,
+            0L,
+            insts.size,
+            valtbl,
+            emptyMap(),
+            emptyMap(),
+            emptyMap(),
+            emptyMap(),
+            null,
+            null
+        )
         val r1 = xaAirOptLSinkCmpSel(r0.first, 0L, r0.first.size, null, null)
         val bchg = (r0.second != null || r1.second != null)
         val nblk = run {

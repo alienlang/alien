@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 92 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ifconv_fn/1]).
 
@@ -616,13 +616,14 @@ xa_air_opt_l_demanded_mask_fn(Fn) ->
     end.
 
 %% Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
-%% Returns `(list pnm next-id bits-inst)` or nil.
+%% Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
 % local
 xa_air_opt_l_sl_fix_guard(Blk, Blks, Blkidx) ->
     Insts = xa_air_blk_insts(Blk),
     Tm = xa_air_blk_term(Blk),
     case ((not (al_len(Insts) =:= 3)) orelse
         (Tm =:= nil orelse Tm =:= []) orelse
+        al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")) orelse
         (not (al_str(xa_air_term_op(Tm)) =:= "br"))) of
         true -> nil;
         false ->
@@ -666,17 +667,29 @@ xa_air_opt_l_sl_fix_guard(Blk, Blks, Blkidx) ->
                                 (not (Ft =:= nil orelse Ft =:= [])) andalso
                                 (al_str(xa_air_term_op(Ft)) =:= "trap"))
                         end)) of
-                        true -> [xa_air_v_op_arg1(al_car(xa_air_inst_args(I0))), Tid, I0];
+                        true -> [xa_air_v_op_arg1(al_car(xa_air_inst_args(I0))), Tid, I0, M1, C2];
                         false -> nil
                     end;
                 false -> nil
             end
     end.
 
+%% True when none of the dropped peeled-guard temporary SSA names in `drops` are referenced by `insts` or `rv`.
+% local
+xa_air_opt_l_sl_drops_unused_p(Drops, Insts, Rv) ->
+    case (Drops =:= nil orelse Drops =:= []) of
+        true -> true;
+        false -> case (al_truthy(xa_air_opt_l_ic_ops_use_p([Rv], al_car(Drops))) orelse
+            al_truthy(xa_air_opt_l_ic_vec_uses_p(Insts, 0, al_len(Insts), al_car(Drops)))) of
+            true -> nil;
+            false -> xa_air_opt_l_sl_drops_unused_p(al_cdr(Drops), Insts, Rv)
+        end
+    end.
+
 %% Walk linear fixnum entry-guard blocks from `bid` to a single pure straight-line body block.
 %% Returns `(list body-blk guarded-pnames-set hoisted-bits-insts-fwd)` or nil.
 % local
-xa_air_opt_l_sl_peel_guards(Bid, Blks, Blkidx, Left, GpM, BitsAcc) ->
+xa_air_opt_l_sl_peel_guards(Bid, Blks, Blkidx, Left, GpM, BitsAcc, Drops) ->
     case (Left =< 0) of
         true -> nil;
         false ->
@@ -687,7 +700,9 @@ xa_air_opt_l_sl_peel_guards(Bid, Blks, Blkidx, Left, GpM, BitsAcc) ->
                     Insts = xa_air_blk_insts(Blk),
                     case ((al_len(Insts) =< 280) andalso
                         (xa_air_v_op_tag(Rv) =:= var) andalso
-                        al_truthy(xa_air_opt_l_ic_arm_ok_p(Insts, 0, al_len(Insts)))) of
+                        (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler"))) andalso
+                        al_truthy(xa_air_opt_l_ic_arm_ok_p(Insts, 0, al_len(Insts))) andalso
+                        al_truthy(xa_air_opt_l_sl_drops_unused_p(Drops, Insts, Rv))) of
                         true -> [Blk, GpM, lists:reverse(BitsAcc)];
                         false -> nil
                     end;
@@ -702,7 +717,8 @@ xa_air_opt_l_sl_peel_guards(Bid, Blks, Blkidx, Left, GpM, BitsAcc) ->
                                 Blkidx,
                                 al_wrap((Left - 1)),
                                 al_put(GpM, al_nth(0, G), true),
-                                al_cons(al_nth(2, G), BitsAcc)
+                                al_cons(al_nth(2, G), BitsAcc),
+                                [al_nth(3, G) | al_cons(al_nth(4, G), Drops)]
                             )
                     end
             end
@@ -713,14 +729,17 @@ xa_air_opt_l_sl_peel_guards(Bid, Blks, Blkidx, Left, GpM, BitsAcc) ->
 xa_air_opt_l_sl_cand_desc(Fn) ->
     Blks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blks),
-    Attrs = xa_air_fn_attrs(Fn),
+    Vt = xa_air_fn_valtbl(Fn),
     case ((Nb =< 0) orelse
         (not is_map(xa_air_fn_blkidx(Fn))) orelse
-        al_truthy(xa_air_v_has_attr_p(Attrs, "entry")) orelse
+        (not is_map(Vt)) orelse
+        (not (xa_air_fn_caps(Fn) =:= 0)) orelse
+        al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(Fn)) orelse
+        (not al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(Fn), Vt))) orelse
         (not (xa_list_len(xa_air_fn_rets(Fn)) =:= 1))) of
         true -> nil;
         false ->
-            R = xa_air_opt_l_sl_peel_guards(0, Blks, xa_air_fn_blkidx(Fn), 8, #{}, nil),
+            R = xa_air_opt_l_sl_peel_guards(0, Blks, xa_air_fn_blkidx(Fn), 8, #{}, nil, nil),
             case (R =:= nil orelse R =:= []) of
                 true -> nil;
                 false -> [Fn, al_nth(0, R), al_nth(1, R), al_nth(2, R)]
@@ -882,9 +901,56 @@ xa_air_opt_l_sl_fresh_pfx(Base, Vks, Bks, K) ->
         false -> xa_air_opt_l_sl_fresh_pfx(Base, Vks, Bks, al_wrap((K + 1)))
     end.
 
+%% True when a direct `call`/`call.u` instruction has no attributes or ownership facts blocking AIR-L splicing.
+% local
+xa_air_opt_l_sl_call_attrs_ok_p(Ins, CallerVt) ->
+    Attrs = xa_air_inst_attrs(Ins),
+    case al_truthy(xa_air_ipa_call_ok_p(Ins, CallerVt)) of
+        true ->
+            ((not al_truthy(xa_air_v_has_attr_p(Attrs, "abi"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "handler"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "safepoint"))));
+        false -> nil
+    end.
+
+%% True when any parameter in `ps` carries declared AIR facts that caller arguments must cover.
+% local
+xa_air_opt_l_sl_params_have_facts_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case (not al_null(xa_air_v_param_facts(al_car(Ps)))) of
+            true -> true;
+            false -> xa_air_opt_l_sl_params_have_facts_p(al_cdr(Ps))
+        end
+    end.
+
+%% Verify caller arguments cover callee parameter facts (when any parameter declares facts).
+% local
+xa_air_opt_l_sl_pfs_ok_p(Bps, Cargs, CallerVt, CallerBlks) ->
+    case (not al_truthy(xa_air_opt_l_sl_params_have_facts_p(Bps))) of
+        true -> true;
+        false -> xa_air_opt_ll_args_ok_p(Cargs, Bps, CallerVt, CallerBlks)
+    end.
+
+%% True when `need` destination facts on a call are covered by the callee's return operand or its substituted caller var.
+% local
+xa_air_opt_l_sl_ret_facts_ok_p(Need, RvCal, RvSub, CalleeVt, CallerVt) ->
+    case (Need =:= nil orelse Need =:= []) of
+        true -> true;
+        false -> case ((xa_air_v_op_tag(RvCal) =:= var) andalso
+            al_truthy(xa_air_opt_licm_facts_sub_p(Need, xa_air_v_val_facts(xa_air_v_op_arg1(RvCal), CalleeVt)))) of
+            true -> true;
+            false -> case ((xa_air_v_op_tag(RvSub) =:= var) andalso
+                al_truthy(xa_air_opt_licm_facts_sub_p(Need, xa_air_v_val_facts(xa_air_v_op_arg1(RvSub), CallerVt)))) of
+                true -> true;
+                false -> nil
+            end
+        end
+    end.
+
 %% Scan one block's instructions `i..n-1`, splicing calls to straight-line pure helpers in `cands`.
 % local
-xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, Acc, Chg) ->
+xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, CallerBlks, Pfx0, Sm, Cnt, Acc, Chg) ->
     case (I >= N) of
         true -> [xa_air_list_to_vec(lists:reverse(Acc)), Sm, Cnt, Chg];
         false ->
@@ -899,7 +965,8 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
             CalNm = case (((Op =:= "call") orelse (Op =:= "call.u")) andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
                 al_null(al_cdr(Dsts)) andalso
-                (is_list(Args) andalso Args =/= [])) of
+                (is_list(Args) andalso Args =/= []) andalso
+                al_truthy(xa_air_opt_l_sl_call_attrs_ok_p(Ins, CallerVt))) of
                 true -> xa_air_v_callee_name(Args);
                 false -> nil
             end,
@@ -925,12 +992,28 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
                         false -> Ep
                     end
             end,
+            BodyB = case (Desc =:= nil orelse Desc =:= []) of
+                true -> nil;
+                false -> al_nth(1, Desc)
+            end,
+            Rv0 = case (BodyB =:= nil orelse BodyB =:= []) of
+                true -> nil;
+                false -> xa_air_opt_l_ic_ret1(BodyB)
+            end,
+            NeedF = xa_air_inst_facts(Ins),
             case ((not (Desc =:= nil orelse Desc =:= [])) andalso
                 (xa_list_len(Cargs) =:= xa_list_len(Bps)) andalso
                 (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= al_str(al_car(xa_air_fn_rets(Callee)))) andalso
-                al_truthy(xa_air_opt_l_sl_args_fix_p(Bps, Cargs, al_nth(2, Desc), CallerVt))) of
+                al_truthy(xa_air_opt_l_sl_args_fix_p(Bps, Cargs, al_nth(2, Desc), CallerVt)) andalso
+                al_truthy(xa_air_opt_l_sl_pfs_ok_p(Bps, Cargs, CallerVt, CallerBlks)) andalso
+                al_truthy(xa_air_opt_l_sl_ret_facts_ok_p(
+                    NeedF,
+                    Rv0,
+                    xa_air_opt_l_sl_sub_op(Rv0, xa_air_opt_l_sl_bind_params(Bps, Cargs, #{})),
+                    xa_air_fn_valtbl(Callee),
+                    CallerVt
+                ))) of
                 true ->
-                    BodyB = al_nth(1, Desc),
                     Lm0 = xa_air_opt_l_sl_bind_params(Bps, Cargs, #{}),
                     Pfx = (Pfx0 ++ (al_str(Cnt) ++ "_")),
                     Sp0 = xa_air_opt_l_sl_splice_list(al_nth(3, Desc), Pfx, Lm0, Acc),
@@ -942,7 +1025,7 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
                         al_cdr(Sp0),
                         al_car(Sp0)
                     ),
-                    Rv = xa_air_opt_l_sl_sub_op(xa_air_opt_l_ic_ret1(BodyB), al_cdr(Sp)),
+                    Rv = xa_air_opt_l_sl_sub_op(Rv0, al_cdr(Sp)),
                     Sm1 = al_put(Sm, xa_air_v_dst_name(al_car(Dsts)), Rv),
                     xa_air_opt_l_sl_blk_insts(
                         Insts,
@@ -951,6 +1034,7 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
                         Cands,
                         SelfNm,
                         CallerVt,
+                        CallerBlks,
                         Pfx0,
                         Sm1,
                         al_wrap((Cnt + 1)),
@@ -965,7 +1049,7 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
                                 Dsts,
                                 Op0,
                                 xa_air_opt_l_sl_sub_ops(Args, Sm, nil),
-                                xa_air_inst_facts(Ins),
+                                NeedF,
                                 xa_air_inst_src(Ins),
                                 xa_air_inst_attrs(Ins)
                             )
@@ -977,6 +1061,7 @@ xa_air_opt_l_sl_blk_insts(Insts, I, N, Cands, SelfNm, CallerVt, Pfx0, Sm, Cnt, A
                         Cands,
                         SelfNm,
                         CallerVt,
+                        CallerBlks,
                         Pfx0,
                         Sm,
                         Cnt,
@@ -1046,9 +1131,9 @@ xa_air_opt_l_sl_apply_insts(Insts, I, N, Sm, Acc) ->
             )
     end.
 
-%% Inline a `tailcall`/`tailcall.u` terminator into `blk` if its callee is a straight-line pure helper in `cands`.
+%% Inline a plain `tailcall`/`tailcall.u` terminator (no `ret-guard`/ABI/handler attrs) into `blk` if its callee is in `cands`.
 % local
-xa_air_opt_l_sl_try_tail(Blk, Cands, SelfNm, CallerVt, CallerRet, Pfx0, Sm, Cnt) ->
+xa_air_opt_l_sl_try_tail(Blk, Cands, SelfNm, CallerVt, CallerBlks, CallerRet, Pfx0, Sm, Cnt) ->
     Tm = xa_air_blk_term(Blk),
     Top = case (Tm =:= nil orelse Tm =:= []) of
         true -> "";
@@ -1064,6 +1149,7 @@ xa_air_opt_l_sl_try_tail(Blk, Cands, SelfNm, CallerVt, CallerRet, Pfx0, Sm, Cnt)
         false -> xa_air_term_args(Tm)
     end,
     case (not (((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) andalso
+        al_null(xa_air_term_attrs(Tm)) andalso
         (is_list(Targs) andalso Targs =/= []) andalso
         is_list(CallerRet))) of
         true -> nil;
@@ -1094,7 +1180,8 @@ xa_air_opt_l_sl_try_tail(Blk, Cands, SelfNm, CallerVt, CallerRet, Pfx0, Sm, Cnt)
             case ((not (Desc =:= nil orelse Desc =:= [])) andalso
                 (xa_list_len(Cargs) =:= xa_list_len(Bps)) andalso
                 (CallerRet =:= al_str(al_car(xa_air_fn_rets(Callee)))) andalso
-                al_truthy(xa_air_opt_l_sl_args_fix_p(Bps, Cargs, al_nth(2, Desc), CallerVt))) of
+                al_truthy(xa_air_opt_l_sl_args_fix_p(Bps, Cargs, al_nth(2, Desc), CallerVt)) andalso
+                al_truthy(xa_air_opt_l_sl_pfs_ok_p(Bps, Cargs, CallerVt, CallerBlks))) of
                 true ->
                     BodyB = al_nth(1, Desc),
                     Lm0 = xa_air_opt_l_sl_bind_params(Bps, Cargs, #{}),
@@ -1140,6 +1227,7 @@ xa_air_opt_l_sl_res_op(O, Sm, Left) ->
             end
     end.
 
+%% Flatten `sm` so every mapped key resolves directly to its final non-deleted operand.
 % local
 xa_air_opt_l_sl_flatten_sm(Ks, Sm, Lim, Out) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -1219,6 +1307,7 @@ xa_air_opt_l_sl_blks(Blks, B, Nb, Cands, SelfNm, CallerVt, CallerRet, Pfx0, Sm, 
                 Cands,
                 SelfNm,
                 CallerVt,
+                Blks,
                 Pfx0,
                 Sm,
                 Cnt,
@@ -1238,6 +1327,7 @@ xa_air_opt_l_sl_blks(Blks, B, Nb, Cands, SelfNm, CallerVt, CallerRet, Pfx0, Sm, 
                 Cands,
                 SelfNm,
                 CallerVt,
+                Blks,
                 CallerRet,
                 Pfx0,
                 al_nth(1, R),
@@ -1411,6 +1501,7 @@ xa_air_opt_l_sl_loop_collect(Fns, Cc, M) ->
             Blks = xa_air_fn_blocks(F),
             Nb = al_len(Blks),
             At = xa_air_fn_attrs(F),
+            Vt = xa_air_fn_valtbl(F),
             Cnt = begin
                 V = maps:get(Nm, Cc, nil),
                 case (V =:= nil orelse V =:= []) of
@@ -1431,13 +1522,25 @@ xa_air_opt_l_sl_loop_collect(Fns, Cc, M) ->
                 true ->
                     case (Nb =< MaxB) of
                         true ->
-                            case (not al_truthy(xa_air_v_has_attr_p(At, "entry"))) of
+                            case is_map(Vt) of
                                 true ->
-                                    case (not al_truthy(xa_air_v_has_attr_p(At, "ffi-export"))) of
+                                    case (xa_air_fn_caps(F) =:= 0) of
                                         true ->
-                                            case (xa_list_len(xa_air_fn_rets(F)) =:= 1) of
+                                            case (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(F))) of
                                                 true ->
-                                                    xa_air_opt_l_sl_loop_blks_ok_p(Blks, 0, Nb, 0, MaxI);
+                                                    case (not al_truthy(xa_air_v_has_attr_p(At, "ffi-export"))) of
+                                                        true ->
+                                                            case al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(F), Vt)) of
+                                                                true ->
+                                                                    case (xa_list_len(xa_air_fn_rets(F)) =:= 1) of
+                                                                        true ->
+                                                                            xa_air_opt_l_sl_loop_blks_ok_p(Blks, 0, Nb, 0, MaxI);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -1556,9 +1659,34 @@ xa_air_opt_l_sl_slice_insts(Insts, I, End, Acc) ->
         false -> xa_air_opt_l_sl_slice_insts(Insts, al_wrap((I + 1)), End, al_cons(al_at(Insts, I), Acc))
     end.
 
-%% Find the first non-tail `(call (sym single-site-loop) ...)` in `insts[i..n-1]`; returns `(list i callee dst args)` or nil.
+%% Return entry block parameters of `callee`, falling back to function-level parameters when entry block omits them.
 % local
-xa_air_opt_l_sl_find_nt_loop(Insts, I, N, Lcands, SelfNm) ->
+xa_air_opt_l_sl_callee_bps(Callee) ->
+    Ep = xa_air_blk_params(al_at(xa_air_fn_blocks(Callee), 0)),
+    case (Ep =:= nil orelse Ep =:= []) of
+        true -> xa_air_fn_params(Callee);
+        false -> Ep
+    end.
+
+%% Verify every `ret` operand across `cblks[bi..cnb-1]` covers `need` facts in `callee-vt`.
+% local
+xa_air_opt_l_sl_loop_rets_ok_p(Cblks, Bi, Cnb, CalleeVt, Need) ->
+    case ((Need =:= nil orelse Need =:= []) orelse (Bi >= Cnb)) of
+        true -> true;
+        false -> Rv = xa_air_opt_l_ic_ret1(al_at(Cblks, Bi)),
+        case (Rv =:= nil orelse Rv =:= []) of
+            true -> xa_air_opt_l_sl_loop_rets_ok_p(Cblks, al_wrap((Bi + 1)), Cnb, CalleeVt, Need);
+            false -> case ((xa_air_v_op_tag(Rv) =:= var) andalso
+                al_truthy(xa_air_opt_licm_facts_sub_p(Need, xa_air_v_val_facts(xa_air_v_op_arg1(Rv), CalleeVt)))) of
+                true -> xa_air_opt_l_sl_loop_rets_ok_p(Cblks, al_wrap((Bi + 1)), Cnb, CalleeVt, Need);
+                false -> nil
+            end
+        end
+    end.
+
+%% Find the first non-tail `(call (sym single-site-loop) ...)` in `insts[i..n-1]`; returns `(list i callee dst args facts)` or nil.
+% local
+xa_air_opt_l_sl_find_nt_loop(Insts, I, N, Lcands, SelfNm, CallerVt, CallerBlks) ->
     case (I >= N) of
         true -> nil;
         false ->
@@ -1573,7 +1701,8 @@ xa_air_opt_l_sl_find_nt_loop(Insts, I, N, Lcands, SelfNm) ->
             case (((Op =:= "call") orelse (Op =:= "call.u")) andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
                 al_null(al_cdr(Dsts)) andalso
-                (is_list(Args) andalso Args =/= [])) of
+                (is_list(Args) andalso Args =/= []) andalso
+                al_truthy(xa_air_opt_l_sl_call_attrs_ok_p(Ins, CallerVt))) of
                 true ->
                     Cnm = xa_air_v_callee_name(Args),
                     Ent = case (is_list(Cnm) andalso (not (Cnm =:= SelfNm))) of
@@ -1583,13 +1712,43 @@ xa_air_opt_l_sl_find_nt_loop(Insts, I, N, Lcands, SelfNm) ->
                     D0 = al_car(Dsts),
                     case ((is_list(Ent) andalso Ent =/= []) andalso
                         (not al_null(al_cdr(Ent))) andalso
-                        (xa_list_len(al_cdr(Args)) =:= xa_list_len(xa_air_fn_params(al_car(Ent)))) andalso
-                        (al_str(xa_air_v_dst_type(D0)) =:= al_str(al_car(xa_air_fn_rets(al_car(Ent)))))) of
-                        true -> [I, al_car(Ent), D0, al_cdr(Args)];
-                        false -> xa_air_opt_l_sl_find_nt_loop(Insts, al_wrap((I + 1)), N, Lcands, SelfNm)
+                        al_truthy(begin
+                            Cfn = al_car(Ent),
+                            Bps = xa_air_opt_l_sl_callee_bps(Cfn),
+                            Cblks = xa_air_fn_blocks(Cfn),
+                            case (xa_list_len(al_cdr(Args)) =:= xa_list_len(Bps)) of
+                                true ->
+                                    case (al_str(xa_air_v_dst_type(D0)) =:= al_str(al_car(xa_air_fn_rets(Cfn)))) of
+                                        true ->
+                                            case al_truthy(xa_air_opt_ll_args_ok_p(al_cdr(Args), Bps, CallerVt, CallerBlks)) of
+                                                true ->
+                                                    xa_air_opt_l_sl_loop_rets_ok_p(
+                                                        Cblks,
+                                                        0,
+                                                        al_len(Cblks),
+                                                        xa_air_fn_valtbl(Cfn),
+                                                        xa_air_inst_facts(Ins)
+                                                    );
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                        end)) of
+                        true -> [I, al_car(Ent), D0, al_cdr(Args), xa_air_inst_facts(Ins)];
+                        false -> xa_air_opt_l_sl_find_nt_loop(Insts, al_wrap((I + 1)), N, Lcands, SelfNm, CallerVt, CallerBlks)
                     end;
-                false -> xa_air_opt_l_sl_find_nt_loop(Insts, al_wrap((I + 1)), N, Lcands, SelfNm)
+                false -> xa_air_opt_l_sl_find_nt_loop(Insts, al_wrap((I + 1)), N, Lcands, SelfNm, CallerVt, CallerBlks)
             end
+    end.
+
+%% Merge effects of all spliced cyclic callees in `cfns` onto `fn` (including `div` bit 64 unless `fn` is `total`).
+% local
+xa_air_opt_l_sl_merge_effs(Fn, Cfns) ->
+    case (Cfns =:= nil orelse Cfns =:= []) of
+        true -> Fn;
+        false -> xa_air_opt_l_sl_merge_effs(xa_air_opt_ll_merge_eff(Fn, al_car(Cfns)), al_cdr(Cfns))
     end.
 
 %% Splice pure-scalar multi-block loop tailcalls and single-site non-tail loop calls into `fn`.
@@ -1604,45 +1763,35 @@ xa_air_opt_l_sl_tail_loop_fn(Fn, Lcands) ->
             Blks = xa_air_fn_blocks(Fn),
             Nb = al_len(Blks),
             SelfNm = al_str(xa_air_fn_name(Fn)),
+            CallerVt = xa_air_fn_valtbl(Fn),
             Rets = xa_air_fn_rets(Fn),
             Cret = case ((is_list(Rets) andalso Rets =/= []) andalso al_null(al_cdr(Rets))) of
                 true -> al_str(al_car(Rets));
                 false -> nil
             end,
-            Vt = xa_air_fn_valtbl(Fn),
             Bi = xa_air_fn_blkidx(Fn),
-            Pfx0 = xa_air_opt_l_sl_fresh_pfx(
-                "_lp",
-                case (Vt =:= nil orelse Vt =:= []) of
-                    true -> nil;
-                    false -> maps:keys(Vt)
-                end,
-                case (Bi =:= nil orelse Bi =:= []) of
-                    true -> nil;
-                    false -> maps:keys(Bi)
-                end,
-                0
-            ),
-            R = xa_air_opt_l_sl_tl_scan(Blks, 0, Nb, Lcands, SelfNm, Cret, Pfx0, Nb, 0, nil, nil, nil),
+            Pfx0 = xa_air_opt_l_sl_fresh_pfx("_lp", maps:keys(CallerVt), maps:keys(Bi), 0),
+            R = xa_air_opt_l_sl_tl_scan(Blks, 0, Nb, Lcands, SelfNm, CallerVt, Cret, Pfx0, Nb, 0, nil, nil, nil),
             case al_null(al_nth(2, R)) of
                 true -> Fn;
                 false ->
                     AllB = xa_air_list_to_vec(xa_append_fast(lists:reverse(al_nth(0, R)), al_nth(1, R))),
-                    xa_air_opt_l_demanded_mask_fn(xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, AllB)))
+                    Fn1 = xa_air_opt_l_sl_merge_effs(xa_air_opt_rebuild_fn(Fn, AllB), al_nth(2, R)),
+                    xa_air_opt_l_demanded_mask_fn(xa_air_opt_l_fn_core(Fn1))
             end
     end.
 
-%% Scan blocks `b..nb-1` for single-site non-tail loop calls or tailcall loops; returns `(list upd-blks-rev appended-blks-fwd changed)`.
+%% Scan blocks `b..nb-1` for single-site non-tail loop calls or plain tailcall loops; returns `(list upd-blks-rev appended-blks-fwd spliced-callees)`.
 % local
-xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Bacc, AppAcc, Chg) ->
+xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, CallerVt, Cret, Pfx0, NextId, Cnt, Bacc, AppAcc, Cfns) ->
     case (B >= Nb) of
-        true -> [Bacc, AppAcc, Chg];
+        true -> [Bacc, AppAcc, Cfns];
         false ->
             Blk = al_at(Blks, B),
             Insts = xa_air_blk_insts(Blk),
             Ni = al_len(Insts),
             Nt = case (NextId < 60) of
-                true -> xa_air_opt_l_sl_find_nt_loop(Insts, 0, Ni, Lcands, SelfNm);
+                true -> xa_air_opt_l_sl_find_nt_loop(Insts, 0, Ni, Lcands, SelfNm, CallerVt, Blks);
                 false -> nil
             end,
             case (not (Nt =:= nil orelse Nt =:= [])) of
@@ -1651,6 +1800,7 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                     Callee = al_nth(1, Nt),
                     D0 = al_nth(2, Nt),
                     Cargs = al_nth(3, Nt),
+                    Dfacts = al_nth(4, Nt),
                     Cblks = xa_air_fn_blocks(Callee),
                     Cnb = al_len(Cblks),
                     Pfx = (Pfx0 ++ (al_str(Cnt) ++ "_")),
@@ -1665,10 +1815,14 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                         xa_air_mk_term("jump", [['blk-ref', B0Nm, Cargs]], nil, nil),
                         xa_air_blk_attrs(Blk)
                     ),
+                    Cparam = case (Dfacts =:= nil orelse Dfacts =:= []) of
+                        true -> [xa_air_v_dst_name(D0), xa_air_v_dst_type(D0)];
+                        false -> [xa_air_v_dst_name(D0), xa_air_v_dst_type(D0), Dfacts]
+                    end,
                     BCont = xa_air_mk_blk(
                         al_wrap((NextId + Cnb)),
                         ContNm,
-                        [[xa_air_v_dst_name(D0), xa_air_v_dst_type(D0)]],
+                        [Cparam],
                         xa_air_opt_l_sl_slice_insts(Insts, al_wrap((Ci + 1)), Ni, nil),
                         xa_air_blk_term(Blk),
                         nil
@@ -1679,13 +1833,14 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                         Nb,
                         Lcands,
                         SelfNm,
+                        CallerVt,
                         Cret,
                         Pfx0,
                         al_wrap((al_wrap((NextId + Cnb)) + 1)),
                         al_wrap((Cnt + 1)),
                         al_cons(BPre, Bacc),
                         xa_append_fast(AppAcc, xa_append_fast(Cloned, [BCont])),
-                        true
+                        al_cons(Callee, Cfns)
                     );
                 false ->
                     Tm = xa_air_blk_term(Blk),
@@ -1703,6 +1858,7 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                         false -> xa_air_term_args(Tm)
                     end,
                     CalNm = case (((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) andalso
+                        al_null(xa_air_term_attrs(Tm)) andalso
                         (is_list(Targs) andalso Targs =/= []) andalso
                         is_list(Cret)) of
                         true -> xa_air_v_callee_name(Targs);
@@ -1716,9 +1872,14 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                         true -> al_car(Ent);
                         false -> nil
                     end,
+                    Bps = case (Callee_1 =:= nil orelse Callee_1 =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_l_sl_callee_bps(Callee_1)
+                    end,
                     case ((not (Callee_1 =:= nil orelse Callee_1 =:= [])) andalso
-                        (xa_list_len(al_cdr(Targs)) =:= xa_list_len(xa_air_fn_params(Callee_1))) andalso
-                        (Cret =:= al_str(al_car(xa_air_fn_rets(Callee_1))))) of
+                        (xa_list_len(al_cdr(Targs)) =:= xa_list_len(Bps)) andalso
+                        (Cret =:= al_str(al_car(xa_air_fn_rets(Callee_1)))) andalso
+                        al_truthy(xa_air_opt_ll_args_ok_p(al_cdr(Targs), Bps, CallerVt, Blks))) of
                         true ->
                             Cblks_1 = xa_air_fn_blocks(Callee_1),
                             Cnb_1 = al_len(Cblks_1),
@@ -1748,13 +1909,14 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                                 Nb,
                                 Lcands,
                                 SelfNm,
+                                CallerVt,
                                 Cret,
                                 Pfx0,
                                 al_wrap((NextId + Cnb_1)),
                                 al_wrap((Cnt + 1)),
                                 al_cons(Nblk, Bacc),
                                 xa_append_fast(AppAcc, Cloned_1),
-                                true
+                                al_cons(Callee_1, Cfns)
                             );
                         false ->
                             xa_air_opt_l_sl_tl_scan(
@@ -1763,13 +1925,14 @@ xa_air_opt_l_sl_tl_scan(Blks, B, Nb, Lcands, SelfNm, Cret, Pfx0, NextId, Cnt, Ba
                                 Nb,
                                 Lcands,
                                 SelfNm,
+                                CallerVt,
                                 Cret,
                                 Pfx0,
                                 NextId,
                                 Cnt,
                                 al_cons(Blk, Bacc),
                                 AppAcc,
-                                Chg
+                                Cfns
                             )
                     end
             end

@@ -793,8 +793,8 @@ xa_air_opt_l_idx_fold_storex(Ins, Args, AddM) ->
 
 %% Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 % local
-% -spec xa_air_opt_l_idx_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_opt_l_idx_insts(Insts, I, N, Valtbl, AddM, Sar3M, BsarM, Acc, Chg) ->
+% -spec xa_air_opt_l_idx_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_l_idx_insts(Insts, I, N, Valtbl, AddM, Sar3M, BsarM, SafeM, Acc, Chg) ->
     case (I >= N) of
         true ->
             al_cons(case al_truthy(Chg) of
@@ -820,7 +820,7 @@ end, Chg);
             Sr = case ((Rw0 =:= nil orelse Rw0 =:= []) andalso
                 (al_len(Sar3M) > 0) andalso
                 ((Op =:= "l.loadx") orelse (Op =:= "l.storex"))) of
-                true -> xa_air_opt_l_idx_fold_sar3(Ins, Op, Args, Sar3M, BsarM);
+                true -> xa_air_opt_l_idx_fold_sar3(Ins, Op, Args, Sar3M, BsarM, SafeM, Valtbl);
                 false -> al_cons(nil, BsarM)
             end,
             Rw = case (Rw0 =:= nil orelse Rw0 =:= []) of
@@ -897,11 +897,12 @@ end, Chg);
                     false -> Sar3M
                 end
             end,
+            Nsafe = xa_air_opt_l_idx_safe_track(Op, Args, Dsts, SafeM, Valtbl),
             Nbsar = case al_truthy(IsBar) of
                 true -> #{};
                 false -> Bsar1
             end,
-            xa_air_opt_l_idx_insts(Insts, al_wrap((I + 1)), N, Valtbl, Nadd, Nsar3, Nbsar, Nacc, Chg1)
+            xa_air_opt_l_idx_insts(Insts, al_wrap((I + 1)), N, Valtbl, Nadd, Nsar3, Nbsar, Nsafe, Nacc, Chg1)
     end.
 
 %% Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
@@ -917,7 +918,7 @@ end, Chg);
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
-            R0 = xa_air_opt_l_idx_insts(Insts, 0, al_len(Insts), Valtbl, #{}, #{}, #{}, nil, nil),
+            R0 = xa_air_opt_l_idx_insts(Insts, 0, al_len(Insts), Valtbl, #{}, #{}, #{}, #{}, nil, nil),
             R1 = xa_air_opt_l_sink_cmp_sel(al_car(R0), 0, al_len(al_car(R0)), nil, nil),
             Bchg = case al_cdr(R0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R1) end,
             Nblk = case al_truthy(Bchg) of

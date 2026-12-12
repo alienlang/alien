@@ -2567,72 +2567,78 @@ fun xaBeX64SwRewritePfx(xs: Any?, pro: Any?, rem: Any?, airLFn: Any?, fr: Any?, 
 // straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 // single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 fun xaBeX64ShrinkWrapEx(ir: Any?, airLFn: Any?, fr: Any?, fnLbl: Any?, noguardP: Any?, svM: Any?, useCntM: Any?, cmod: Any?): Any? {
-    if (ir == null ||
-        xaBeX64FrFramelessP(fr) != null ||
-        xaBeX64FrProfFid(fr) != null ||
-        xaBeX64FrAllocaBase(fr) < 0L ||
-        xaCmodSandboxP(cmod) != null) {
-        return Pair(ir, cmod)
-    } else {
-        val sp = xaBeX64SwSplitPro(ir, 0L, null, null, 0L, 0L)
-        if (sp == null) {
-            return Pair(ir, cmod)
-        } else {
-            val prePro = nth(0L, sp)
-            val pro = nth(1L, sp)
-            val rest = nth(2L, sp)
-            val spillM = nth(3L, sp)
-            val forbidWm = 61496L or spillM
-            val candM = xaBeX64SwPrefixCands(rest, emptyMap(), forbidWm, 0L, null)
-            if (candM == null || (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null)) {
-                return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+    return xaBeX64Avx2VecWrap(
+        run {
+            if (ir == null ||
+                xaBeX64FrFramelessP(fr) != null ||
+                xaBeX64FrProfFid(fr) != null ||
+                xaBeX64FrAllocaBase(fr) < 0L ||
+                xaCmodSandboxP(cmod) != null) {
+                Pair(ir, cmod)
             } else {
-                val allowEt = (noguardP != null &&
-                    stringp(fnLbl) &&
-                    fnLbl.size >= 3L &&
-                    charCodeAt(fnLbl, 0L) == 114L &&
-                    charCodeAt(fnLbl, 1L) == 116L &&
-                    charCodeAt(fnLbl, 2L) == 95L)
-                val allowSplit = xaListLen(pro) <= 16L
-                val cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, emptyMap())
-                if (cleanExits.size == 0L) {
-                    return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+                val sp = xaBeX64SwSplitPro(ir, 0L, null, null, 0L, 0L)
+                if (sp == null) {
+                    Pair(ir, cmod)
                 } else {
-                    val cut = xaBeX64SwScanPrefix(rest, cleanExits, emptyMap(), null, forbidWm, 0L, allowEt, null, null)
-                    if (cut == null) {
-                        return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+                    val prePro = nth(0L, sp)
+                    val pro = nth(1L, sp)
+                    val rest = nth(2L, sp)
+                    val spillM = nth(3L, sp)
+                    val forbidWm = 61496L or spillM
+                    val candM = xaBeX64SwPrefixCands(rest, emptyMap(), forbidWm, 0L, null)
+                    if (candM == null || (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null)) {
+                        xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
                     } else {
-                        val rem = nth(1L, cut)
-                        val sunkMovs = nth(2L, cut)
-                        val rw = xaBeX64SwRewritePfx(
-                            reverse(nth(0L, cut)),
-                            pro,
-                            rem,
-                            airLFn,
-                            fr,
-                            spillM,
-                            svM,
-                            useCntM,
-                            emptyMap(),
-                            emptyMap(),
-                            cmod,
-                            null,
-                            null
-                        )
-                        val pfxRw = nth(0L, rw)
-                        val stubs = nth(1L, rw)
-                        val injM = nth(2L, rw)
-                        val cmod1 = nth(3L, rw)
-                        val rem1 = if (injM.size == 0L) rem else xaBeX64SwInjectLbls(rem, 0L, injM, null)
-                        val bodyTail = if (stubs == null) rem1 else xaAppendFast(rem1, stubs)
-                        val proTail = if (sunkMovs == null) bodyTail else xaAppendFast(sunkMovs, bodyTail)
-                        val ir1 = xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)))
-                        return Pair(ir1, cmod1)
+                        val allowEt = (noguardP != null &&
+                            stringp(fnLbl) &&
+                            fnLbl.size >= 3L &&
+                            charCodeAt(fnLbl, 0L) == 114L &&
+                            charCodeAt(fnLbl, 1L) == 116L &&
+                            charCodeAt(fnLbl, 2L) == 95L)
+                        val allowSplit = xaListLen(pro) <= 16L
+                        val cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, emptyMap())
+                        if (cleanExits.size == 0L) {
+                            xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+                        } else {
+                            val cut = xaBeX64SwScanPrefix(rest, cleanExits, emptyMap(), null, forbidWm, 0L, allowEt, null, null)
+                            if (cut == null) {
+                                xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+                            } else {
+                                val rem = nth(1L, cut)
+                                val sunkMovs = nth(2L, cut)
+                                val rw = xaBeX64SwRewritePfx(
+                                    reverse(nth(0L, cut)),
+                                    pro,
+                                    rem,
+                                    airLFn,
+                                    fr,
+                                    spillM,
+                                    svM,
+                                    useCntM,
+                                    emptyMap(),
+                                    emptyMap(),
+                                    cmod,
+                                    null,
+                                    null
+                                )
+                                val pfxRw = nth(0L, rw)
+                                val stubs = nth(1L, rw)
+                                val injM = nth(2L, rw)
+                                val cmod1 = nth(3L, rw)
+                                val rem1 = if (injM.size == 0L) rem else xaBeX64SwInjectLbls(rem, 0L, injM, null)
+                                val bodyTail = if (stubs == null) rem1 else xaAppendFast(rem1, stubs)
+                                val proTail = if (sunkMovs == null) bodyTail else xaAppendFast(sunkMovs, bodyTail)
+                                val ir1 = xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)))
+                                Pair(ir1, cmod1)
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+        airLFn,
+        fr
+    )
 }
 
 // Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.

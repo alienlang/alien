@@ -53,7 +53,7 @@ The compiler source is organized into **220 modular `.aln` files** (200 core mod
   - **Responsibility:** Relocatable object & binary emitters: `ELF64` (`xa_obj_elf.aln`, sizing unsized code symbols), Apple `Mach-O 64` (`xa_obj_macho.aln`), Win64 `COFF64` + `.pdata`/`.xdata` (`xa_obj_coff.aln`, which fails closed on unwind entries that are out of order, out of `.text` bounds or exceed the one-byte `UNWIND_INFO` prolog fields), and WebAssembly `.wasm` binary encoder (`xa_obj_wasm.aln`)
 - **Embedded Standard Library:**
   - **Module:** [`src/xa_stdlib.aln`](../src/xa_stdlib.aln)
-  - **Responsibility:** 100% tail-recursive Lisp parser ([`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)), `format-sexp`, 88-column `format-program`, canonical [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sort ([`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528)), persistent `pvec-*`
+  - **Responsibility:** 100% tail-recursive Lisp parser ([`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)), `format-sexp`, 88-column `format-program`, canonical [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sort ([`xa-std-sort-keys`](../src/xa_stdlib.aln#L1547)), persistent `pvec-*`
 - **n/a:**
   - **Module:** [`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln)
   - **Responsibility:** Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking

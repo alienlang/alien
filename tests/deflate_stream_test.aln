@@ -492,11 +492,41 @@
   (let ((n (test-bounded-aggregation)))
     (cat "SANDBOX_BOUNDED_OK " (str n))))
 
+;; Repeats byte string s n times into an affine strbuf.
+(def- rep-str ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Builds n 5-byte short-match records ("ABC" + 2 varying bytes) to stress step-codes O(1) stack.
+(def- make-short-matches ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b1 (fx+ 33 (fxmod i 90))) (b2 (fx+ 33 (fxmod (fx/ i 90) 90))))
+      (make-short-matches (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "ABC") b1) b2) (fx+ i 1) n))))
+
+;; Regressions: 4,000 empty stored blocks and 3,200 short matches stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-o1-stack () -> i64
+  (let* ((blk (bytes-of '(0 0 0 255 255)))
+         (fin (bytes-of '(1 0 0 255 255)))
+         (ad0 (bytes-of '(0 0 0 1)))
+         (z-empty (cat (bytes-of '(120 1)) (rep-str (strbuf-new 25000) blk 4000) fin ad0))
+         (r-empty (ds/zlib-stream-inflate-chunks z-empty (list (cons 0 (len z-empty))) 16777216 16777216))
+         (src-m (make-short-matches (strbuf-new 20000) 0 3200))
+         (z-m (df/zlib-compress src-m))
+         (r-m (ds/zlib-stream-inflate-chunks z-m (list (cons 0 (len z-m))) 16777216 16777216)))
+    (progn
+      (assert-true (match r-empty ((res/Ok p) (fx= (cdr p) 0)) ((res/Err _) nil))
+                   "4000 empty stored blocks O(1) stack")
+      (assert-true (match r-m ((res/Ok p) (and (fx= (cdr p) 16000)
+                                               (equal (chunks-to-str (car p) 0 (vec-len (car p)) (strbuf-new 16000)) src-m)))
+                          ((res/Err _) nil))
+                   "3200 short matches O(1) stack")
+      2)))
+
 ;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
 (def main () -> str
   (let* ((n1 (test-splits-and-steps))
          (n2 (test-history-wraparound))
          (n3 (test-needout-cap-and-budgets))
          (n4 (test-compat-and-errors))
-         (n5 (test-bounded-aggregation)))
-    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) n5)))))
+         (n5 (test-bounded-aggregation))
+         (n6 (test-o1-stack)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ n5 n6))))))
