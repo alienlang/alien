@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 268 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 270 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4780,6 +4780,75 @@ pub fn xa_air_opt_kd_collect_seeds(fns: Val, data: Val) -> Val {
     xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, HashMap::new()), HashMap::new())
 }
 
+/// Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+// local
+fn xa_air_opt_kd_stamp_fix_ps(ps: Val, tup: Val, acc: Val, chg: Val) -> Val {
+    if (ps.is_none() || tup.is_none()) {
+        cons(reverse(acc), chg)
+    } else {
+        let p = head(ps);
+        let iv = head(tup);
+        let fs = xa_air_v_param_facts(p);
+        let add_p = (
+            pairp(iv) &&
+            (
+                (xa_air_v_param_type(p).to_string() == "val") &&
+                (
+                    (head(iv) == tail(iv)) &&
+                    ((xa_air_opt_kb_and(head(iv), 7) == 0) && (!(al_truthy(&(xa_air_v_has_fact_p(fs, "fix"))))))
+                )
+            )
+        );
+        let np = if al_truthy(&(add_p)) {
+            vec![xa_air_v_param_name(p), xa_air_v_param_type(p), cons("fix", fs)]
+        } else {
+            p
+        };
+        xa_air_opt_kd_stamp_fix_ps(tail(ps), tail(tup), cons(np, acc), (if al_truthy(&(chg)) { chg } else { add_p }))
+    }
+}
+
+/// Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+// local
+fn xa_air_opt_kd_stamp_fix_fn(fn_: Val, tup: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = blks.len();
+    if ((nb == 0) ||
+        al_truthy(&(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, xa_air_fn_blkidx(fn_))))) {
+        fn_
+    } else {
+        let b0 = blks[0];
+        let fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn_), tup, None, None);
+        let bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, None, None);
+        if ((!al_truthy(&(tail(fp)))) && (!al_truthy(&(tail(bp))))) {
+            fn_
+        } else {
+            let nb0 = xa_air_mk_blk(
+                0,
+                xa_air_blk_name(b0),
+                head(bp),
+                xa_air_blk_insts(b0),
+                xa_air_blk_term(b0),
+                xa_air_blk_attrs(b0)
+            );
+            let nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put(HashMap::new(), 0, nb0), None);
+            let fn1 = xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                head(fp),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                nblks,
+                HashMap::new(),
+                None,
+                HashMap::new(),
+                xa_air_fn_attrs(fn_)
+            );
+            xa_air_opt_rebuild_fn(fn1, nblks)
+        }
+    }
+}
+
 /// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
     if (kd_ctx.is_none() || (tail(kd_ctx).len() == 0)) {
@@ -4802,10 +4871,15 @@ pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
         } else {
             None
         };
-        if al_truthy(&(ok)) {
-            xa_air_opt_kd_fn_seeded(fn_, tup)
-        } else {
+        if (!al_truthy(&(ok))) {
             fn_
+        } else {
+            let fn1 = xa_air_opt_kd_fn_seeded(fn_, tup);
+            if al_eq(fn1, fn_) {
+                fn_
+            } else {
+                xa_air_opt_kd_stamp_fix_fn(fn1, tup)
+            }
         }
     }
 }

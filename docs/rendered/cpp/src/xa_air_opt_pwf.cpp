@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 268 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 270 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6550,6 +6550,71 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, AlMap{}), AlMap{});
 }
 
+/// Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+// local
+[[nodiscard]] AlVal xa_air_opt_kd_stamp_fix_ps(auto ps, auto tup, auto acc, auto chg) {
+  if (al_is_null(ps) || al_is_null(tup)) {
+    return al_cons(al_reverse(acc), chg);
+  } else {
+    const auto p = al_head(ps);
+    const auto iv = al_head(tup);
+    const auto fs = xa_air_v_param_facts(p);
+    const auto add_p = (al_is_pair(iv) &&
+      al_equal(al_str(xa_air_v_param_type(p)), "val") &&
+      (al_head(iv) == al_tail(iv)) &&
+      (xa_air_opt_kb_and(al_head(iv), int64_t{7}) == int64_t{0}) &&
+      (!(al_truthy(xa_air_v_has_fact_p(fs, "fix")))));
+    const auto np = al_if(al_truthy(add_p), [&]() { return al_list(xa_air_v_param_name(p), xa_air_v_param_type(p), al_cons("fix", fs)); }, [&]() { return p; });
+    return xa_air_opt_kd_stamp_fix_ps(
+      al_tail(ps),
+      al_tail(tup),
+      al_cons(np, acc),
+      al_or(chg, [&]() -> AlVal { return add_p; })
+    );
+  }
+}
+
+/// Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+// local
+[[nodiscard]] AlVal xa_air_opt_kd_stamp_fix_fn(auto fn, auto tup) {
+  const auto blks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blks);
+  if ((nb == int64_t{0}) ||
+    al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, int64_t{0}, nb, xa_air_fn_blkidx(fn)))) {
+    return fn;
+  } else {
+    const auto b0 = al_at_c<0>(blks);
+    const auto fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn), tup, nullptr, nullptr);
+    const auto bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, nullptr, nullptr);
+    if ((!al_truthy(al_tail(fp))) && (!al_truthy(al_tail(bp)))) {
+      return fn;
+    } else {
+      const auto nb0 = xa_air_mk_blk(
+        int64_t{0},
+        xa_air_blk_name(b0),
+        al_head(bp),
+        xa_air_blk_insts(b0),
+        xa_air_blk_term(b0),
+        xa_air_blk_attrs(b0)
+      );
+      const auto nblks = xa_air_opt_h_merge_blks(blks, int64_t{0}, nb, al_put(AlMap{}, int64_t{0}, nb0), nullptr);
+      const auto fn1 = xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        al_head(fp),
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        nblks,
+        AlMap{},
+        nullptr,
+        AlMap{},
+        xa_air_fn_attrs(fn)
+      );
+      return xa_air_opt_rebuild_fn(fn1, nblks);
+    }
+  }
+}
+
 /// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 [[nodiscard]] AlVal xa_air_opt_kd_apply_one(auto fn, auto kd_ctx) {
   if (al_is_null(kd_ctx) || (al_len(al_tail(kd_ctx)) == int64_t{0})) {
@@ -6576,10 +6641,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     );
-    if (al_truthy(ok)) {
-      return xa_air_opt_kd_fn_seeded(fn, tup);
-    } else {
+    if (!al_truthy(ok)) {
       return fn;
+    } else {
+      const auto fn1 = xa_air_opt_kd_fn_seeded(fn, tup);
+      if (al_eq(fn1, fn)) {
+        return fn;
+      } else {
+        return xa_air_opt_kd_stamp_fix_fn(fn1, tup);
+      }
     }
   }
 }
