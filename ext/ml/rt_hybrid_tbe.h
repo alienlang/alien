@@ -131,16 +131,28 @@ static void ht_touch(HtTable *t, HtRow *s) {
     t->head = s;
 }
 
-static bool ht_open_map(HtMap *m, const char *path, size_t bytes, bool ro, HtError e) {
+static bool ht_open_map(const RtState *st, HtMap *m, const char *path, size_t bytes, bool ro, HtError e) {
     bool file = strcmp(path, "-") != 0;
     struct stat sb = {0};
     int fd = -1;
     if (file) {
-        fd = open(path, (ro ? O_RDONLY : O_RDWR) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        RtPathRef ref;
+        const char *pcode = NULL, *pmsg = NULL;
+        if (!rt_pg_resolve(st, path, !ro, &ref, &pcode, &pmsg)) {
+            return ht_fail(e, pcode, pmsg);
+        }
+        bool unsafe_path = ref.unsafe;
+        fd = openat(ref.dirfd, ref.leaf,
+                    (ro ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK | (unsafe_path ? 0 : O_NOFOLLOW));
+        rt_pg_release(&ref);
         if (fd < 0) return ht_fail(e, "ERR_IO", "cannot open hybrid backing file");
         if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size < bytes) {
             close(fd);
             return ht_fail(e, "ERR_IO", "hybrid backing must be a regular file of the requested size");
+        }
+        if (!ro && !unsafe_path && sb.st_uid != geteuid()) {
+            close(fd);
+            return ht_fail(e, "ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
         }
     }
     void *p = mmap(NULL, bytes, ro ? PROT_READ : PROT_READ | PROT_WRITE,
@@ -1110,8 +1122,8 @@ static bool ht_create(RtState *st, char **a, int n, uint64_t *id, HtError e) {
     t->stride = ((t->weight_bytes + 3u) & ~3u) + 4;
     t->bf16 = bf16;
     t->readonly = ro;
-    if (!ht_open_map(&t->weights, a[5], (size_t)rows * row_bytes, ro, e) ||
-        (!ro && !ht_open_map(&t->accum, a[6], (size_t)rows * 4, false, e))) goto fail;
+    if (!ht_open_map(st, &t->weights, a[5], (size_t)rows * row_bytes, ro, e) ||
+        (!ro && !ht_open_map(st, &t->accum, a[6], (size_t)rows * 4, false, e))) goto fail;
     if (t->accum.file && t->accum.dev == t->weights.dev && t->accum.ino == t->weights.ino) {
         ht_fail(e, "ERR_INVALID_ARG", "hybrid weights and accumulator files must be distinct");
         goto fail;
