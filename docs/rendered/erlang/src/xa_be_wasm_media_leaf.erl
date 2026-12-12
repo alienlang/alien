@@ -6499,7 +6499,7 @@ xa_be_wasm_vlh_commit(Cks, Cands, IvSym, LimOp, Step, InclP, Skip, Specs) ->
             E = maps:get(al_car(Cks), Cands, nil),
             Lo = al_nth(3, E),
             Hi = al_nth(4, E),
-            case ((Hi > Lo) andalso ((Hi - Lo) =< 4096)) of
+            case ((Hi > Lo) andalso ((Hi - Lo) =< 4096) andalso (Lo >= -2147483648) andalso (Hi =< 2147483647)) of
                 true ->
                     xa_be_wasm_vlh_commit(
                         al_cdr(Cks),

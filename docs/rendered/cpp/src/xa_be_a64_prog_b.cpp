@@ -1323,7 +1323,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (al_equal(op, "l.sym.addr")) {
     return al_cons(al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args))), acc);
   } else if (al_equal(op, "h.clo.new")) {
-    const auto acc1 = al_if((xa_list_len(args) > int64_t{1}), [&]() { return al_cons("rt_alloc_clo", acc); }, [&]() { return acc; });
+    const auto acc1 = al_if((xa_list_len(args) > int64_t{1}), [&]() { return al_cons("rt_alloc_clo", al_cons("rt_rem_slot", acc)); }, [&]() { return acc; });
     return xa_be_a64_shake_add_clo_ref(xa_air_v_callee_name(args), acc1);
   } else if (al_equal(op, "h.const")) {
     if (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {

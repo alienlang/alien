@@ -1332,7 +1332,7 @@ function xaAirRtShakeFnRefsInst(ins, acc) {
       acc
     );
   } else if (al_equal(op, "h.clo.new")) {
-    const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", acc) : acc);
+    const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", cons("rt_rem_slot", acc)) : acc);
     return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1);
   } else if ((al_equal(op, "h.const") || al_equal(op, "l.const"))) {
     if (pairp(args)) {

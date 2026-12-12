@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3597,5 +3597,83 @@ func xaAirWproofIpaStP() any {
 			)
 		},
 	)
+}
+
+// True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+func xaAirVFcmpPredOkP(pred any) bool {
+	p := stringDowncase(alStr(pred))
+	return (alEqual(p, "eq") ||
+		alEqual(p, "ne") ||
+		alEqual(p, "lt") ||
+		alEqual(p, "le") ||
+		alEqual(p, "gt") ||
+		alEqual(p, "ge") ||
+		alEqual(p, "oeq") ||
+		alEqual(p, "one") ||
+		alEqual(p, "olt") ||
+		alEqual(p, "ole") ||
+		alEqual(p, "ogt") ||
+		alEqual(p, "oge") ||
+		alEqual(p, "ueq") ||
+		alEqual(p, "une") ||
+		alEqual(p, "ult") ||
+		alEqual(p, "ule") ||
+		alEqual(p, "ugt") ||
+		alEqual(p, "uge") ||
+		alEqual(p, "ord") ||
+		alEqual(p, "uno") ||
+		alEqual(p, "==") ||
+		alEqual(p, "!=") ||
+		alEqual(p, "<") ||
+		alEqual(p, "<=") ||
+		alEqual(p, ">") ||
+		alEqual(p, ">="))
+}
+
+// Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
+func xaAirVCheckIdxTail(rem any, hasValP any, valtbl any, fnName any, blkName any, src any, opstr any, errs any) any {
+	nrem := xaListLen(rem)
+	hasSc := (nrem >= func() any { if alTruthy(hasValP) { return 4 }; return 3 }())
+	hasOff := (nrem >= func() any { if alTruthy(hasValP) { return 5 }; return 4 }())
+	sty := func() any { if alTruthy(hasSc) { return xaAirVOpType(nth(2, rem), valtbl) }; return nil }()
+	oty := func() any { if alTruthy(hasOff) { return xaAirVOpType(nth(3, rem), valtbl) }; return nil }()
+	e1 := func() any { if ((!alTruthy(hasSc)) || ((!(sty == nil)) && alTruthy(xaAirVTypeIsP(sty, "i64")))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " scale must be i64")) }()
+	if ((!alTruthy(hasOff)) || ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64")))) {
+		return e1
+	} else {
+		return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, " offset must be i64"))
+	}
+}
+
+// Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules.
+func xaAirVCheckMutBase(baseOp any, privP any, fnName any, blkName any, src any, opstr any, errs any) any {
+	if ((privP == nil) && alEq(xaAirVOpTag(baseOp), alSym("imm-data"))) {
+		return xaAirVPushErr(
+			errs,
+			fnName,
+			blkName,
+			src,
+			alCat(opstr, " illegal on immutable static data base"),
+		)
+	} else {
+		return errs
+	}
+}
+
+// Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands).
+func xaAirVCheckFcmp(args any, ndsts any, d0ty any, valtbl any, fnName any, blkName any, src any, errs any) any {
+	hasP := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
+	rem := func() any { if alTruthy(hasP) { return alTail(args) }; return args }()
+	a0ty := func() any { if pairp(rem) { return xaAirVOpType(nth(0, rem), valtbl) }; return nil }()
+	a1ty := func() any { if (pairp(rem) && pairp(alTail(rem))) { return xaAirVOpType(nth(1, rem), valtbl) }; return nil }()
+	e0 := func() any { if ((!alTruthy(hasP)) || alTruthy(xaAirVFcmpPredOkP(xaAirVOpArg1(alHead(args))))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp unknown predicate") }()
+	e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "b1"))) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "l.fcmp must produce 1 b1 dst") }()
+	if (alTruthy(xaAirVFloatTypeP(a0ty)) &&
+		alTruthy(xaAirVFloatTypeP(a1ty)) &&
+		alTruthy(xaAirTypeEqP(a0ty, a1ty))) {
+		return e1
+	} else {
+		return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands")
+	}
 }
 
