@@ -4511,8 +4511,7 @@ inline std::string al_string_downcase(std::string s) {
     return al_cons(al_list("g", "vec", al_list(al_head(mr))), al_tail(mr));
   } else if (al_equal(t0, "vec") ||
     (al_is_pair(t0) && al_equal(al_head(t0), "h") && al_equal(al_nth(int64_t{1}, t0), "vec"))) {
-    const auto dyn2 = xa_gtyp_chk_arg_pairs(hn, al_list(t1), al_list("i64"), state, dyn);
-    return al_cons(xa_gtyp_vecset_widen(t0, tval, "vec", al_head(dyn2)), dyn2);
+    return xa_gtyp_vecset_het_arm(hn, t0, t1, tval, state, dyn);
   } else if (al_truthy(xa_gtyp_vec_tp_p(t0)) ||
     (al_is_str(xa_gtyp_tp_ref_kind(t0)) &&
       al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(t0))))) {
@@ -5675,8 +5674,7 @@ inline std::string al_string_downcase(std::string s) {
           return xa_gtyp_tuple_getor_slot(hn, tdef, al_nth(ridx, ts), state, dyn1);
         }
       } else {
-        [[maybe_unused]] const auto _k = xa_gtyp_neg_kept_chk(hn, al_list(t0, tdef), nullptr, state, al_head(dyn1));
-        return al_cons(nullptr, dyn1);
+        return xa_gtyp_tuple_getor_dyn(hn, t0, ts, tdef, state, dyn1);
       }
     } else {
       const auto gid = al_tail(dyn);

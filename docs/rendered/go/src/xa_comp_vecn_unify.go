@@ -1544,7 +1544,20 @@ func xaVluOrVecInfo(ms any, subst any, fam any, elem any) any {
 		} else if (!(alEqual(fam, nth(0, mi)))) {
 			return alSym("bad")
 		} else {
-			e1 := func() any { if alEqual(elem, nth(1, mi)) { return elem }; return nil }()
+			e1 := func() any {
+				if alEqual(elem, nth(1, mi)) {
+					return elem
+				} else if ((!(elem == nil)) &&
+					(!(nth(1, mi) == nil)) &&
+					(alTruthy(xaGtypSubstStrictP(subst)) ||
+						alTruthy(xaGtypAnyTypedPidP([]any{elem, nth(1, mi)}, subst)) ||
+						alTruthy(xaGtypTypeHasEffP([]any{elem, nth(1, mi)})) ||
+						alTruthy(xaGtypAnyNegP([]any{elem, nth(1, mi)}, subst)))) {
+					return xaGtypMkOr(xaGtypResolveList([]any{elem, nth(1, mi)}, subst, nil))
+				} else {
+					return nil
+				}
+			}()
 			return xaVluOrVecInfo(alTail(ms), subst, fam, e1)
 		}
 	}
@@ -1579,7 +1592,12 @@ func xaVluVecInfo(t0 any, subst any) any {
 		return []any{"vec", alHead(nth(2, t0)), ll, alEq(xaNthSafe(3, t0), alSym("empty"))}
 	} else if (pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "vec")) {
 		ls := xaNthSafe(2, t0)
-		return []any{"vec", nil, func() any { if pairp(ls) { return xaListLen(ls) }; return nil }(), nil}
+		return []any{
+			"vec",
+			func() any { if pairp(ls) { return xaVluTupleElem(ls, subst) }; return nil }(),
+			func() any { if pairp(ls) { return xaListLen(ls) }; return nil }(),
+			nil,
+		}
 	} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "tuple")) {
 		es := nth(2, t0)
 		return []any{"vec", xaVluTupleElem(es, subst), xaListLen(es), (es == nil)}
@@ -1592,12 +1610,23 @@ func xaVluVecInfo(t0 any, subst any) any {
 	}
 }
 
-// Common element type of a tuple when all slots agree nominally, else `nil`.
+// Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+// under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 func xaVluTupleElem(es any, subst any) any {
 	if (es == nil) {
 		return nil
 	} else {
-		return xaVluTupleElemLoop(alTail(es), xaGtypDeref(alHead(es), subst), subst)
+		same := xaVluTupleElemLoop(alTail(es), xaGtypDeref(alHead(es), subst), subst)
+		if (!(same == nil)) {
+			return same
+		} else if (alTruthy(xaGtypSubstStrictP(subst)) ||
+			alTruthy(xaGtypAnyTypedPidP(es, subst)) ||
+			alTruthy(xaGtypTypeHasEffP(es)) ||
+			alTruthy(xaGtypAnyNegP(es, subst))) {
+			return xaGtypMkOr(xaGtypResolveList(es, subst, nil))
+		} else {
+			return nil
+		}
 	}
 }
 

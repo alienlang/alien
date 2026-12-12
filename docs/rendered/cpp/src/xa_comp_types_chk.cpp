@@ -1171,13 +1171,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
         case int64_t{12}:
         {
-          return xa_gtyp_cont(
-            al_at_c<1>(fr),
-            al_at_c<2>(fr),
-            rem,
-            state,
-            xa_gtyp_chk_any_args(al_at_c<3>(fr), al_list(val), state, dyn)
-          );
+          return xa_gtyp_cont_at_12(val, fr, rem, state, dyn);
         }
         case int64_t{13}:
         {

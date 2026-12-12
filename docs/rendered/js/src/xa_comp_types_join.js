@@ -3474,8 +3474,7 @@ function xaGtypEvalVecset(hn, args_orig, arg_vals, state, dyn) {
     const mr = xaGtypStrictPidMerge2(tval, el0, el0, dyn2, al_vec_ref(state, 10n));
     return cons(["g", "vec", [head(mr)]], tail(mr));
   } else if ((al_equal(t0, "vec") || (pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "vec")))) {
-    const dyn2 = xaGtypChkArgPairs(hn, [t1], ["i64"], state, dyn);
-    return cons(xaGtypVecsetWiden(t0, tval, "vec", head(dyn2)), dyn2);
+    return xaGtypVecsetHetArm(hn, t0, t1, tval, state, dyn);
   } else if ((al_truthy(xaGtypVecTpP(t0)) ||
     (stringp(xaGtypTpRefKind(t0)) && al_truthy(xaTypIsStructP(xaGtypTpRefKind(t0)))))) {
     const dyn2 = xaGtypChkArgPairs(hn, [t1], ["i64"], state, dyn);
@@ -4451,8 +4450,7 @@ function xaGtypEvalStdPoly(hn, argc, args_orig, arg_vals, state, dyn) {
           return xaGtypTupleGetorSlot(hn, tdef, nth(ridx, ts), state, dyn1);
         }
       } else {
-        const _k = xaGtypNegKeptChk(hn, [t0, tdef], null, state, head(dyn1));
-        return cons(null, dyn1);
+        return xaGtypTupleGetorDyn(hn, t0, ts, tdef, state, dyn1);
       }
     } else {
       const gid = tail(dyn);

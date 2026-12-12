@@ -491,21 +491,14 @@ xa_gtrec_neg_claim_p(Fields, Subst) ->
         end
     end.
 
-%% Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
-%% binds an open `(map K V)` value variable to.
+%% Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+%% protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
 xa_gtrec_common_type(Fields, Subst, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> Acc;
         false -> case (Acc =:= none) of
-            true -> xa_gtrec_common_type(
-                al_cdr(Fields),
-                Subst,
-                xa_gtyp_resolve_eval(al_nth(2, al_car(Fields)), Subst, nil)
-            );
-            false -> case (xa_gtyp_resolve_eval(al_nth(2, al_car(Fields)), Subst, nil) =:= Acc) of
-                true -> xa_gtrec_common_type(al_cdr(Fields), Subst, Acc);
-                false -> nil
-            end
+            true -> xa_gtrec_common_type_close(Fields, Subst);
+            false -> xa_gtrec_common_type_loop(Fields, Subst, Acc)
         end
     end.
 
@@ -5486,11 +5479,10 @@ xa_air_r1_plan0(Opnd, B, Idx, SelfDn, Ctx, AllowDom) ->
                                 (al_truthy(NarrowOk) orelse
                                     al_truthy(xa_air_r1_ult_dom_p(S, B, al_at(Ctx, 5), al_at(Ctx, 4), al_at(Ctx, 6))))) of
                                 true -> [bin, Op, [var, S], [imm, K_2]];
-                                false ->
-                                    case (Op =:= "l.add") of
-                                        true -> xa_air_r1_dom_s3a_list(maps:get(Bv, al_at(Ctx, 10), nil), K_2, B, Idx, SelfDn, Ctx);
-                                        false -> nil
-                                    end
+                                false -> case (Op =:= "l.add") of
+                                    true -> xa_air_r1_dom_s3a_list(maps:get(Bv, al_at(Ctx, 10), nil), K_2, B, Idx, SelfDn, Ctx);
+                                    false -> nil
+                                end
                             end
                     end;
                     false -> case (AllowDom =:= 1) of
@@ -6405,18 +6397,16 @@ xa_air_r2tc_match(Fn) ->
 xa_air_r2tc_find_call(Blocks, B, Nb, Fname, Np, Nret, SkipB) ->
     case (B >= Nb) of
         true -> nil;
-        false ->
-            case ((B =:= SkipB) orelse
-                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler"))) of
+        false -> case ((B =:= SkipB) orelse
+            al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler"))) of
+            true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB);
+            false -> Iv = xa_air_blk_insts(al_at(Blocks, B)),
+            Hit = xa_air_r2tc_find_inst(Iv, 0, al_len(Iv), Fname, Np, Nret),
+            case (Hit =:= nil orelse Hit =:= []) of
                 true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB);
-                false ->
-                    Iv = xa_air_blk_insts(al_at(Blocks, B)),
-                    Hit = xa_air_r2tc_find_inst(Iv, 0, al_len(Iv), Fname, Np, Nret),
-                    case (Hit =:= nil orelse Hit =:= []) of
-                        true -> xa_air_r2tc_find_call(Blocks, al_wrap((B + 1)), Nb, Fname, Np, Nret, SkipB);
-                        false -> al_cons(B, Hit)
-                    end
+                false -> al_cons(B, Hit)
             end
+        end
     end.
 
 % local

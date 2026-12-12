@@ -1351,7 +1351,12 @@ export function xaVluOrVecInfo(ms: unknown, subst: unknown, fam: unknown, elem: 
     } else if ((!(al_equal(fam, nth(0n, mi))))) {
       return sym("bad");
     } else {
-      const e1 = (al_equal(elem, nth(1n, mi)) ? elem : null);
+      const e1 = (al_equal(elem, nth(1n, mi)) ? elem : (((!(elem === null)) &&
+        (!(nth(1n, mi) === null)) &&
+        (al_truthy(xaGtypSubstStrictP(subst)) ||
+          al_truthy(xaGtypAnyTypedPidP([elem, nth(1n, mi)], subst)) ||
+          al_truthy(xaGtypTypeHasEffP([elem, nth(1n, mi)])) ||
+          al_truthy(xaGtypAnyNegP([elem, nth(1n, mi)], subst)))) ? xaGtypMkOr(xaGtypResolveList([elem, nth(1n, mi)], subst, null)) : null));
       return xaVluOrVecInfo(tail(ms), subst, fam, e1);
     }
   }
@@ -1388,7 +1393,7 @@ export function xaVluVecInfo(t0: unknown, subst: unknown): unknown {
     return ["vec", head(nth(2n, t0)), ll, al_eq(xaNthSafe(3n, t0), sym("empty"))];
   } else if ((pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "vec"))) {
     const ls = xaNthSafe(2n, t0);
-    return ["vec", null, (pairp(ls) ? xaListLen(ls) : null), null];
+    return ["vec", (pairp(ls) ? xaVluTupleElem(ls, subst) : null), (pairp(ls) ? xaListLen(ls) : null), null];
   } else if ((pairp(t0) && al_equal(head(t0), "g") && al_equal(nth(1n, t0), "tuple"))) {
     const es = nth(2n, t0);
     return ["vec", xaVluTupleElem(es, subst), xaListLen(es), al_bool((es === null))];
@@ -1401,12 +1406,25 @@ export function xaVluVecInfo(t0: unknown, subst: unknown): unknown {
   }
 }
 
-/** Common element type of a tuple when all slots agree nominally, else `nil`. */
+/**
+ * Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+ * under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
+ */
 export function xaVluTupleElem(es: unknown, subst: unknown): unknown {
   if ((es === null)) {
     return null;
   } else {
-    return xaVluTupleElemLoop(tail(es), xaGtypDeref(head(es), subst), subst);
+    const same = xaVluTupleElemLoop(tail(es), xaGtypDeref(head(es), subst), subst);
+    if ((!(same === null))) {
+      return same;
+    } else if ((al_truthy(xaGtypSubstStrictP(subst)) ||
+      al_truthy(xaGtypAnyTypedPidP(es, subst)) ||
+      al_truthy(xaGtypTypeHasEffP(es)) ||
+      al_truthy(xaGtypAnyNegP(es, subst)))) {
+      return xaGtypMkOr(xaGtypResolveList(es, subst, null));
+    } else {
+      return null;
+    }
   }
 }
 

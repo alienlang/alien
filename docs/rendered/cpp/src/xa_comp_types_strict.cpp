@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -437,6 +437,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_gtyp_type_has_bare_pid_p(auto t0, auto subst);
 [[nodiscard]] AlVal xa_gtyp_type_has_typed_pid_p(auto t0, auto subst);
 [[nodiscard]] AlVal xa_gtyp_strict_pid_merge2(auto d1, auto d2, auto fb, auto dyn, auto strict_p);
+[[nodiscard]] AlVal xa_gtyp_any_tp_p(auto ts, auto subst);
+[[nodiscard]] AlVal xa_gtyp_adt_const_slot(auto vars, auto idx, auto tmap, auto st0, auto state, auto dyn1);
+[[nodiscard]] AlVal xa_gtyp_pair_spine(auto t0, auto subst, auto acc);
+[[nodiscard]] AlVal xa_gtrec_common_type_loop(auto fields, auto subst, auto acc);
 
 /// Binds every unbound unification variable inside expected type `t2` to a fresh unforgeable opaque rigid type
 /// `("tp" (nil . "#ap:<gid>"))` rather than gradual `any`, so a `--strict-types` `apply` mismatch on a rigid or
@@ -2028,11 +2032,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto tmap = xa_gtyp_bind_tmap(al_nth(int64_t{1}, tm), al_nth(int64_t{2}, t0), nullptr);
         return al_cons(xa_gtyp_raw_eval(al_nth((idx - int64_t{1}), rawfields), tmap, st0, nullptr), dyn1);
       } else {
-        return al_cons(nullptr, dyn1);
+        return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return "__unk__"; }, [&]() { return nullptr; }), dyn1);
       }
     } else {
       const auto tmap = xa_gtyp_bind_tmap(al_nth(int64_t{1}, tm), al_nth(int64_t{2}, t0), nullptr);
-      return al_cons(xa_gtyp_adt_slot_type(al_nth(int64_t{2}, tm), idx, tmap, st0), dyn1);
+      return xa_gtyp_adt_const_slot(al_nth(int64_t{2}, tm), idx, tmap, st0, state, dyn1);
     }
   } else if (al_is_str(t0) && al_truthy(xa_typ_is_struct_p(t0))) {
     const auto tm = xa_sb_get_val(al_cat(" ?typmeta:", al_sub(t0, int64_t{7}, al_len(t0))), st0);
@@ -2045,6 +2049,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
         st0,
         nullptr
       ), dyn1);
+    } else if ((!al_is_null(tm)) && al_truthy(al_nth(int64_t{3}, tm))) {
+      return xa_gtyp_adt_const_slot(
+        al_nth(int64_t{2}, tm),
+        idx,
+        xa_gtyp_tm_own_tmap(tm),
+        st0,
+        state,
+        dyn1
+      );
+    } else if ((!al_is_null(tm)) && al_truthy(al_at_c<10>(state))) {
+      return al_cons("__unk__", dyn1);
     } else {
       return xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1);
     }
@@ -2068,9 +2083,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Collects element types from `append` operands that are typed lists `("g" "list" (E))`, single-element pairs
-/// `("g" "pair" (A "nil"))`, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when
-/// any element carries a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
+/// Collects element types from `append` operands that are typed lists `("g" "list" (E))`, proper `("g" "pair" ...)`
+/// spines, `pairp`/`null`-refined rigid type parameters, or `"nil"`, returning `(elems . t)` when any element carries
+/// a typed `(pid M)` or rigid `("tp" ...)`, else `nil`.
 [[nodiscard]] AlVal xa_gtyp_append_strict_elems(auto xs, auto subst, auto acc, auto has_strict) {
   if (al_is_null(xs)) {
     if (al_truthy(has_strict)) {
@@ -2113,25 +2128,44 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_is_pair(d) &&
       al_equal(al_head(d), "g") &&
       al_equal(al_nth(int64_t{1}, d), "pair") &&
-      al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{2}) &&
-      al_equal(xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, d)), subst), "nil")) {
-      const auto el = al_head(al_nth(int64_t{2}, d));
-      return xa_gtyp_append_strict_elems(
-        al_tail(xs),
-        subst,
-        al_cons(el, acc),
-        al_or(
-          has_strict,
-          [&]() -> AlVal {
-            return al_or(
-              xa_gtyp_type_has_typed_pid_p(el, subst),
-              [&]() -> AlVal {
-                return xa_gtyp_type_has_tp_p(el, subst);
-              }
-            );
-          }
-        )
-      );
+      al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{2})) {
+      const auto sp = xa_gtyp_pair_spine(d, subst, nullptr);
+      const auto es = al_head(sp);
+      const auto tl = al_tail(sp);
+      const auto all = [&]() -> AlVal {
+        if (al_equal(tl, "nil")) {
+          return es;
+        } else if (al_is_pair(tl) &&
+          al_equal(al_head(tl), "g") &&
+          al_equal(al_nth(int64_t{1}, tl), "list") &&
+          al_equal(xa_list_len(al_nth(int64_t{2}, tl)), int64_t{1})) {
+          return al_cons(al_head(al_nth(int64_t{2}, tl)), es);
+        } else if (al_equal(xa_gtyp_tp_ref_kind(tl), "pair")) {
+          return al_cons(xa_gtyp_tp_elem(tl, "#e"), es);
+        } else {
+          return nullptr;
+        }
+      }();
+      if (al_is_null(all)) {
+        return nullptr;
+      } else {
+        return xa_gtyp_append_strict_elems(
+          al_tail(xs),
+          subst,
+          xa_rev_prepend(all, acc),
+          al_or(
+            has_strict,
+            [&]() -> AlVal {
+              return al_or(
+                xa_gtyp_any_typed_pid_p(all, subst),
+                [&]() -> AlVal {
+                  return xa_gtyp_any_tp_p(all, subst);
+                }
+              );
+            }
+          )
+        );
+      }
     } else {
       return nullptr;
     }
@@ -2766,6 +2800,412 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1));
       }
     }
+  }
+}
+
+/// True when any type term in `ts` contains a rigid type parameter `("tp" ...)`.
+[[nodiscard]] AlVal xa_gtyp_any_tp_p(auto ts, auto subst) {
+  if (al_is_null(ts)) {
+    return nullptr;
+  } else if (al_truthy(xa_gtyp_type_has_tp_p(al_head(ts), subst))) {
+    return true;
+  } else {
+    return xa_gtyp_any_tp_p(al_tail(ts), subst);
+  }
+}
+
+/// True when dereferenced `t0` names a user struct or ADT (monomorphic `"struct:..."` or generic `("g" Name ...)`).
+[[nodiscard]] AlVal xa_gtyp_nom_struct_or_adt_p(auto t0) {
+  return al_or(
+    al_and(al_is_str(t0), [&]() -> AlVal { return xa_typ_is_struct_p(t0); }),
+    [&]() -> AlVal {
+      return (al_is_pair(t0) &&
+        al_equal(al_head(t0), "g") &&
+        (!(al_truthy(xa_str_in(
+          al_nth(int64_t{1}, t0),
+          "vec",
+          "list",
+          "pvec",
+          "map",
+          "pair",
+          "tuple",
+          "pid",
+          "future"
+        )))) &&
+        al_is_null(xa_gtrec_name_p(al_nth(int64_t{1}, t0))));
+    }
+  );
+}
+
+/// Joins a non-empty list of types `ts`, closing heterogeneous results to `(or ...)` so neither `--strict-types` nor
+/// typed-pid/effect slots decay to `any`.
+[[nodiscard]] AlVal xa_gtyp_close_or_join(auto ts, auto state, auto dyn) {
+  const auto jr = xa_gtyp_join_list(ts, dyn, al_at_c<10>(state));
+  const auto jt = al_head(jr);
+  const auto dyn2 = al_tail(jr);
+  const auto el = al_if((al_is_null(jt) || al_equal(jt, "__het__") || al_truthy(xa_gtyp_ja_p(jt))), [&]() { return xa_gtyp_mk_or(xa_gtyp_resolve_list(ts, al_head(dyn2), nullptr)); }, [&]() { return jt; });
+  return al_cons(el, dyn2);
+}
+
+/// Types a constant-index `(vec-ref|at adt idx)` (`idx >= 1`) on an ADT: collects slot `idx` across every variant
+/// holding it and returns their union under `--strict-types` or when carrying typed pids/effects/negative obligations.
+[[nodiscard]] AlVal xa_gtyp_adt_const_slot(auto vars, auto idx, auto tmap, auto st0, auto state, auto dyn1) {
+  const auto nt = xa_gtyp_adt_held_slots(vars, idx, tmap, st0, nullptr);
+  if (al_is_null(nt)) {
+    return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return "__unk__"; }, [&]() { return nullptr; }), dyn1);
+  } else if (al_truthy(al_at_c<10>(state)) ||
+    al_truthy(xa_gtyp_type_has_eff_p(nt)) ||
+    al_truthy(xa_gtyp_any_typed_pid_p(nt, al_head(dyn1))) ||
+    al_truthy(xa_gtyp_any_neg_p(nt, al_head(dyn1)))) {
+    return al_cons(al_if(al_is_null(al_tail(nt)), [&]() { return al_head(nt); }, [&]() { return xa_gtyp_mk_or(nt); }), dyn1);
+  } else {
+    return al_cons(xa_gtyp_adt_slot_type(vars, idx, tmap, st0), dyn1);
+  }
+}
+
+/// Types a read from a heterogeneous list `("h" "list" lits)`: closes `lits` to a union under `--strict-types` or when
+/// any element carries typed pids or positive effects (without negative obligations), else returns gradual `any`.
+[[nodiscard]] AlVal xa_gtyp_hlist_elem(auto lits, auto state, auto dyn) {
+  const auto sub = al_head(dyn);
+  if (al_is_pair(lits) &&
+    (al_truthy(al_at_c<10>(state)) ||
+      al_truthy(xa_gtyp_any_typed_pid_p(lits, sub)) ||
+      ((!(al_truthy(xa_gtyp_any_neg_p(lits, sub)))) && al_truthy(xa_gtyp_type_has_eff_p(lits))))) {
+    return xa_gtyp_close_or_join(lits, state, dyn);
+  } else {
+    return al_cons(nullptr, dyn);
+  }
+}
+
+/// Walks a `("g" "pair" (A B))` chain tail-recursively, returning `(elems-in-order . terminal-tail)`.
+[[nodiscard]] AlVal xa_gtyp_pair_spine(auto t0, auto subst, auto acc) {
+  const auto d = xa_gtyp_deref(t0, subst);
+  if (al_is_pair(d) &&
+    al_equal(al_head(d), "g") &&
+    al_equal(al_nth(int64_t{1}, d), "pair") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{2})) {
+    return xa_gtyp_pair_spine(
+      al_nth(int64_t{1}, al_nth(int64_t{2}, d)),
+      subst,
+      al_cons(al_nth(int64_t{0}, al_nth(int64_t{2}, d)), acc)
+    );
+  } else {
+    return al_cons(al_reverse(acc), d);
+  }
+}
+
+/// Walks `idx` steps down a `("g" "pair" ...)` chain for constant-index `nth`/`elt`.
+[[nodiscard]] AlVal xa_gtyp_pair_nth_step(auto cur, auto idx, auto state, auto dyn) {
+  const auto d = xa_gtyp_deref(cur, al_head(dyn));
+  if (al_equal(d, "nil")) {
+    return al_cons("nil", dyn);
+  } else if (al_is_pair(d) &&
+    al_equal(al_head(d), "g") &&
+    al_equal(al_nth(int64_t{1}, d), "pair") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{2})) {
+    if (idx == int64_t{0}) {
+      return al_cons(xa_gtyp_resolve_eval(al_nth(int64_t{0}, al_nth(int64_t{2}, d)), al_head(dyn), nullptr), dyn);
+    } else {
+      return xa_gtyp_pair_nth_step(
+        al_nth(int64_t{1}, al_nth(int64_t{2}, d)),
+        (idx - int64_t{1}),
+        state,
+        dyn
+      );
+    }
+  } else if (al_is_pair(d) &&
+    al_equal(al_head(d), "g") &&
+    al_equal(al_nth(int64_t{1}, d), "list") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{1})) {
+    return al_cons(xa_gtyp_resolve_eval(al_head(al_nth(int64_t{2}, d)), al_head(dyn), nullptr), dyn);
+  } else if (al_is_pair(d) && al_equal(al_head(d), "h") && al_equal(al_nth(int64_t{1}, d), "list")) {
+    return xa_gtyp_hlist_elem(xa_nth_safe(int64_t{2}, d), state, dyn);
+  } else if (al_equal(xa_gtyp_tp_ref_kind(d), "pair")) {
+    return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(d, "#e"); }, [&]() { return nullptr; }), dyn);
+  } else {
+    return al_cons(nullptr, dyn);
+  }
+}
+
+/// Collects all element types of a proper `("g" "pair" ...)` spine (`nil` when improper/unknown).
+[[nodiscard]] AlVal xa_gtyp_pair_elems(auto t0, auto state, auto subst) {
+  const auto sp = xa_gtyp_pair_spine(t0, subst, nullptr);
+  const auto es = al_head(sp);
+  const auto tl = al_tail(sp);
+  if (al_equal(tl, "nil")) {
+    return es;
+  } else if (al_is_pair(tl) &&
+    al_equal(al_head(tl), "g") &&
+    al_equal(al_nth(int64_t{1}, tl), "list") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, tl)), int64_t{1})) {
+    return xa_append_fast(es, al_list(al_head(al_nth(int64_t{2}, tl))));
+  } else if (al_is_pair(tl) &&
+    al_equal(al_head(tl), "h") &&
+    al_equal(al_nth(int64_t{1}, tl), "list") &&
+    al_is_pair(xa_nth_safe(int64_t{2}, tl))) {
+    return xa_append_fast(es, xa_nth_safe(int64_t{2}, tl));
+  } else if (al_equal(xa_gtyp_tp_ref_kind(tl), "pair")) {
+    if (al_truthy(al_at_c<10>(state))) {
+      return xa_append_fast(es, al_list(xa_gtyp_tp_elem(tl, "#e")));
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Types `(nth idx pair)` and `(elt pair idx)` on a `("g" "pair" ...)` chain: steps exact literal indices and closes
+/// dynamic indices to a union under `--strict-types` or when elements carry typed pids/positive effects.
+[[nodiscard]] AlVal xa_gtyp_pair_nth(auto idx, auto t0, auto state, auto dyn) {
+  if (al_is_int(idx) && (!al_is_f64(idx)) && (idx >= int64_t{0})) {
+    return xa_gtyp_pair_nth_step(t0, idx, state, dyn);
+  } else {
+    const auto all = xa_gtyp_pair_elems(t0, state, al_head(dyn));
+    if (al_is_pair(all) &&
+      (al_truthy(al_at_c<10>(state)) ||
+        al_truthy(xa_gtyp_any_typed_pid_p(all, al_head(dyn))) ||
+        ((!(al_truthy(xa_gtyp_any_neg_p(all, al_head(dyn))))) &&
+          al_truthy(xa_gtyp_type_has_eff_p(all))))) {
+      return xa_gtyp_close_or_join(all, state, dyn);
+    } else {
+      return al_cons(nullptr, dyn);
+    }
+  }
+}
+
+/// Types `(reverse p)` on a `("g" "pair" ...)` chain: preserves single-element `(pair A nil)` and joins multi-element
+/// proper spines into `(list E)` (closing heterogeneous spines under `--strict-types` or typed-pid/effect elements).
+[[nodiscard]] AlVal xa_gtyp_reverse_pair(auto t0, auto state, auto dyn) {
+  const auto sub = al_head(dyn);
+  const auto sp = xa_gtyp_pair_spine(t0, sub, nullptr);
+  const auto es = al_head(sp);
+  const auto tl = al_tail(sp);
+  if (al_equal(tl, "nil") && al_is_pair(es) && al_is_null(al_tail(es))) {
+    return al_cons(t0, dyn);
+  } else {
+    const auto all = xa_gtyp_pair_elems(t0, state, sub);
+    if (al_is_null(all)) {
+      return al_cons(nullptr, dyn);
+    } else {
+      const auto jr = xa_gtyp_join_list(all, dyn, al_at_c<10>(state));
+      const auto jt = al_head(jr);
+      const auto dyn1 = al_tail(jr);
+      if (al_equal(jt, "__het__")) {
+        if (al_truthy(al_at_c<10>(state)) ||
+          al_truthy(xa_gtyp_any_typed_pid_p(all, al_head(dyn1))) ||
+          ((!(al_truthy(xa_gtyp_any_neg_p(all, al_head(dyn1))))) &&
+            al_truthy(xa_gtyp_type_has_eff_p(all)))) {
+          return al_cons(al_list(
+            "g",
+            "list",
+            al_list(xa_gtyp_mk_or(xa_gtyp_resolve_list(all, al_head(dyn1), nullptr)))
+          ), dyn1);
+        } else {
+          return al_cons(xa_gtyp_mk_het_list(all, al_head(dyn1)), dyn1);
+        }
+      } else if (al_is_null(jt)) {
+        return al_cons("list", dyn1);
+      } else {
+        return al_cons(al_list("g", "list", al_list(jt)), dyn1);
+      }
+    }
+  }
+}
+
+/// Extracts the element type of a typed list, proper pair spine, or heterogeneous list for `assoc`/`member`, or `nil`.
+[[nodiscard]] AlVal xa_gtyp_seq_list_elem(auto t1, auto state, auto dyn) {
+  const auto uw = xa_gtyp_unwrap_opt_loop(t1, al_head(dyn), nullptr);
+  const auto d = al_head(uw);
+  if (al_is_pair(d) &&
+    al_equal(al_head(d), "g") &&
+    al_equal(al_nth(int64_t{1}, d), "list") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{1})) {
+    return al_cons(xa_gtyp_resolve_eval(al_head(al_nth(int64_t{2}, d)), al_head(dyn), nullptr), dyn);
+  } else if (al_is_pair(d) &&
+    al_equal(al_head(d), "g") &&
+    al_equal(al_nth(int64_t{1}, d), "pair") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d)), int64_t{2})) {
+    const auto all = xa_gtyp_pair_elems(d, state, al_head(dyn));
+    if (al_is_pair(all)) {
+      return xa_gtyp_close_or_join(all, state, dyn);
+    } else {
+      return al_cons(nullptr, dyn);
+    }
+  } else if (al_is_pair(d) && al_equal(al_head(d), "h") && al_equal(al_nth(int64_t{1}, d), "list")) {
+    return xa_gtyp_hlist_elem(xa_nth_safe(int64_t{2}, d), state, dyn);
+  } else {
+    return al_cons(nullptr, dyn);
+  }
+}
+
+/// Types `(assoc k xs)` and `(member x xs)` on typed lists/pairs/heterogeneous lists: `assoc` returns `(? E)` under
+/// `--strict-types` (or when elements carry typed pids); `member` returns `(list E)` when elements carry typed pids or
+/// rigid type parameters (preserving `-> bool` predicate uses of `(member s strs)`), else falls back to gradual `any`.
+[[nodiscard]] AlVal xa_gtyp_eval_assoc_member(auto hn, auto t1, auto state, auto dyn) {
+  if (al_equal(t1, "nil")) {
+    return al_cons("nil", dyn);
+  } else if (al_is_pair(t1) && al_equal(al_head(t1), "tp")) {
+    if (al_equal(xa_gtyp_tp_ref_kind(t1), "nil")) {
+      return al_cons("nil", dyn);
+    } else if (al_equal(hn, "assoc")) {
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        t1,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")); }, [&]() { return nullptr; }), dyn)
+      );
+    } else {
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        t1,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair")); }, [&]() { return nullptr; }), dyn)
+      );
+    }
+  } else {
+    const auto er = xa_gtyp_seq_list_elem(t1, state, dyn);
+    const auto el = al_head(er);
+    const auto dyn1 = al_tail(er);
+    const auto sub = al_head(dyn1);
+    if (al_is_null(el)) {
+      return nullptr;
+    } else if (al_equal(hn, "assoc")) {
+      if (al_truthy(al_at_c<10>(state)) || al_truthy(xa_gtyp_type_has_typed_pid_p(el, sub))) {
+        return al_cons(xa_gtyp_mk_opt(el), dyn1);
+      } else {
+        return nullptr;
+      }
+    } else if (al_truthy(xa_gtyp_type_has_typed_pid_p(el, sub)) ||
+      (al_truthy(al_at_c<10>(state)) && al_truthy(xa_gtyp_type_has_tp_p(el, sub)))) {
+      return al_cons(al_list("g", "list", al_list(el)), dyn1);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Types a dynamic-index `(vec-get-or tup idx def)` on a tuple: closes all slot types plus `def` to a union under
+/// `--strict-types` or when any member carries typed pids/positive effects, preserving gradual fallback otherwise.
+[[nodiscard]] AlVal xa_gtyp_tuple_getor_dyn(auto hn, auto t0, auto ts, auto tdef, auto state, auto dyn1) {
+  const auto all = al_cons(tdef, ts);
+  const auto sub = al_head(dyn1);
+  if (al_truthy(al_at_c<10>(state)) ||
+    al_truthy(xa_gtyp_any_typed_pid_p(all, sub)) ||
+    ((!(al_truthy(xa_gtyp_any_neg_p(all, sub)))) && al_truthy(xa_gtyp_type_has_eff_p(all)))) {
+    return xa_gtyp_close_or_join(all, state, dyn1);
+  } else {
+    [[maybe_unused]] const auto _k = xa_gtyp_neg_kept_chk(hn, al_list(t0, tdef), nullptr, state, sub);
+    return al_cons(nullptr, dyn1);
+  }
+}
+
+/// Result type of `(xa-try thunk)` for evaluated thunk type `ft`: under `--strict-types`, when the thunk returns a
+/// typed `(pid M)` (directly or nested), returns `(tuple sym (or R str))` so `(at r 1)` cannot erase the protocol.
+[[nodiscard]] AlVal xa_gtyp_xatry_ret(auto ft, auto state, auto subst) {
+  const auto d = xa_gtyp_deref(ft, subst);
+  if (al_truthy(al_at_c<10>(state)) &&
+    al_is_pair(d) &&
+    al_equal(al_head(d), "fn") &&
+    al_truthy(xa_gtyp_type_has_typed_pid_p(al_nth(int64_t{2}, d), subst))) {
+    return al_list(
+      "g",
+      "tuple",
+      al_list(
+        "sym",
+        xa_gtyp_mk_or(al_list(xa_gtyp_resolve_eval(al_nth(int64_t{2}, d), subst, nullptr), "str"))
+      )
+    );
+  } else {
+    return "vec";
+  }
+}
+
+/// Continuation handler for `xa-gtyp-cont-at` kind-12 frames (`xa-try`, `catch-return`, `return-val`): runs
+/// `xa-gtyp-chk-any-args` and preserves typed-pid results of `xa-try` under `--strict-types`.
+[[nodiscard]] AlVal xa_gtyp_cont_at_12(auto val, auto fr, auto rem, auto state, auto dyn) {
+  const auto dyn1 = xa_gtyp_chk_any_args(al_at_c<3>(fr), al_list(val), state, dyn);
+  const auto rt = al_if(al_equal(al_at_c<3>(fr), "xa-try"), [&]() { return xa_gtyp_xatry_ret(val, state, al_head(dyn1)); }, [&]() { return al_at_c<1>(fr); });
+  return xa_gtyp_cont(rt, al_at_c<2>(fr), rem, state, dyn1);
+}
+
+/// Types `car`/`cadr` on a heterogeneous list `base` (`("h" "list" lits)`), preserving optional wrapping `optp`.
+[[nodiscard]] AlVal xa_gtyp_hlist_car_res(auto base, auto optp, auto state, auto dyn) {
+  const auto r = xa_gtyp_hlist_elem(xa_nth_safe(int64_t{2}, base), state, dyn);
+  return al_cons(al_if(al_is_null(al_head(r)), [&]() { return nullptr; }, [&]() { return xa_gtyp_opt_res(al_head(r), optp, al_head(al_tail(r))); }), al_tail(r));
+}
+
+/// True when `cdr`/`cddr` on heterogeneous list `base` should preserve its element list under `--strict-types`
+/// (leaving negative-obligation lists to fail at `cdr` via `xa-gtyp-read-neg-chk`).
+[[nodiscard]] AlVal xa_gtyp_hlist_cdr_keep_p(auto base, auto state, auto subst) {
+  return al_and(
+    al_is_pair(base),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(base), "h"),
+        [&]() -> AlVal {
+          return al_and(
+            al_equal(al_nth(int64_t{1}, base), "list"),
+            [&]() -> AlVal {
+              return al_and(
+                al_at_c<10>(state),
+                [&]() -> AlVal {
+                  return al_is_null(xa_gtyp_eff_claim_neg_p(base, subst));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Common type of all field types when they are equal, closing heterogeneous closed records carrying typed `(pid M)`
+/// protocols to `(or ...)` so widening to `(map sym V)` cannot erase them, else nil (gradual `any`).
+[[nodiscard]] AlVal xa_gtrec_common_type_close(auto fields, auto subst) {
+  const auto ct = xa_gtrec_common_type_loop(
+    al_tail(fields),
+    subst,
+    xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr)
+  );
+  if (!al_is_null(ct)) {
+    return ct;
+  } else {
+    const auto ftys = xa_gtrec_field_types(fields, nullptr);
+    if (al_truthy(xa_gtyp_any_typed_pid_p(ftys, subst))) {
+      return xa_gtyp_mk_or(xa_gtyp_resolve_list(ftys, subst, nullptr));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Worker of `xa-gtrec-common-type-close` checking whether every remaining field resolves to `acc`.
+[[nodiscard]] AlVal xa_gtrec_common_type_loop(auto fields, auto subst, auto acc) {
+  if (al_is_null(fields)) {
+    return acc;
+  } else if (al_equal(xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr), acc)) {
+    return xa_gtrec_common_type_loop(al_tail(fields), subst, acc);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Types `(vec-set|put v idx val)` on bare `"vec"` or heterogeneous `("h" "vec" lits)`: preserves closed element unions
+/// for literal heterogeneous vectors under `--strict-types` or when slots/value carry typed pids.
+[[nodiscard]] AlVal xa_gtyp_vecset_het_arm(auto hn, auto t0, auto t1, auto tval, auto state, auto dyn) {
+  const auto dyn2 = xa_gtyp_chk_arg_pairs(hn, al_list(t1), al_list("i64"), state, dyn);
+  const auto lits = al_if((al_is_pair(t0) && al_equal(al_head(t0), "h")), [&]() { return xa_nth_safe(int64_t{2}, t0); }, [&]() { return nullptr; });
+  const auto sub = al_head(dyn2);
+  if (al_is_pair(lits) &&
+    (al_truthy(al_at_c<10>(state)) ||
+      al_truthy(xa_gtyp_any_typed_pid_p(al_cons(tval, lits), sub)))) {
+    return xa_gtyp_vecset_tuple_dyn(t0, lits, tval, state, dyn2);
+  } else {
+    return al_cons(xa_gtyp_vecset_widen(t0, tval, "vec", sub), dyn2);
   }
 }
 

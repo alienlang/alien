@@ -1340,7 +1340,12 @@ pub fn xa_vlu_or_vec_info(ms: Val, subst: Val, fam: Val, elem: Val) -> Val {
         } else if (!(fam == nth(0, mi))) {
             sym("bad")
         } else {
-            let e1 = (if (elem == nth(1, mi)) { elem } else { None });
+            let e1 = (if (elem == nth(1, mi)) { elem } else { (if ((!elem.is_none()) &&
+                (!((nth(1, mi)).is_none())) &&
+                (al_truthy(&(xa_gtyp_subst_strict_p(subst))) ||
+                    al_truthy(&(xa_gtyp_any_typed_pid_p(vec![elem, nth(1, mi)], subst))) ||
+                    al_truthy(&(xa_gtyp_type_has_eff_p(vec![elem, nth(1, mi)]))) ||
+                    al_truthy(&(xa_gtyp_any_neg_p(vec![elem, nth(1, mi)], subst))))) { xa_gtyp_mk_or(xa_gtyp_resolve_list(vec![elem, nth(1, mi)], subst, None)) } else { None }) });
             xa_vlu_or_vec_info(tail(ms), subst, fam, e1)
         }
     }
@@ -1367,7 +1372,12 @@ pub fn xa_vlu_vec_info(t0: Val, subst: Val) -> Val {
         vec!["vec", head(nth(2, t0)), ll, al_eq(xa_nth_safe(3, t0), sym("empty"))]
     } else if (pairp(t0) && (head(t0) == "h") && (nth(1, t0) == "vec")) {
         let ls = xa_nth_safe(2, t0);
-        vec!["vec", None, (if pairp(ls) { xa_list_len(ls) } else { None }), None]
+        vec![
+            "vec",
+            (if pairp(ls) { xa_vlu_tuple_elem(ls, subst) } else { None }),
+            (if pairp(ls) { xa_list_len(ls) } else { None }),
+            None
+        ]
     } else if (pairp(t0) && (head(t0) == "g") && (nth(1, t0) == "tuple")) {
         let es = nth(2, t0);
         vec!["vec", xa_vlu_tuple_elem(es, subst), xa_list_len(es), es.is_none()]
@@ -1380,12 +1390,23 @@ pub fn xa_vlu_vec_info(t0: Val, subst: Val) -> Val {
     }
 }
 
-/// Common element type of a tuple when all slots agree nominally, else `nil`.
+/// Common element type of a tuple or heterogeneous vector when all slots agree nominally, closing to `(or ...)`
+/// under `--strict-types` or when slots carry typed pids/effects/negative obligations, else `nil`.
 pub fn xa_vlu_tuple_elem(es: Val, subst: Val) -> Val {
     if es.is_none() {
         None
     } else {
-        xa_vlu_tuple_elem_loop(tail(es), xa_gtyp_deref(head(es), subst), subst)
+        let same = xa_vlu_tuple_elem_loop(tail(es), xa_gtyp_deref(head(es), subst), subst);
+        if (!same.is_none()) {
+            same
+        } else if (al_truthy(&(xa_gtyp_subst_strict_p(subst))) ||
+            al_truthy(&(xa_gtyp_any_typed_pid_p(es, subst))) ||
+            al_truthy(&(xa_gtyp_type_has_eff_p(es))) ||
+            al_truthy(&(xa_gtyp_any_neg_p(es, subst)))) {
+            xa_gtyp_mk_or(xa_gtyp_resolve_list(es, subst, None))
+        } else {
+            None
+        }
     }
 }
 
