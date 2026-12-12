@@ -207,27 +207,46 @@
                                  scr1 scr2 scr3 planes o-r o-g out
                 (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1))))))))
 
-  ;; Shared R4 SIMD YUV420 -> RGBA8 driver for fancy (fancy=t) and nearest (fancy=nil) upsampling.
+  ;; Single-pass AVX2 flt=10 bpp=5 fancy YUV420 -> RGBA8 loop (when fancy=t and no alpha: ZERO 7,560 R4 calls!).
+  (def- vp8-fancy-r5-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (w i64) (h i64)
+                            (y-st i64) (uv-st i64) (cw i64) (ch i64) (y i64) (uvp !u8-vec) (out !u8-vec)) -> !u8-vec
+    (if (fx>= y h)
+      out
+      (let* ((cy (fxshr y 1))
+             (ny (if (fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0) (if (fx< (fx+ cy 1) ch) (fx+ cy 1) (fx- ch 1))))
+             (o0 (fx* cy uv-st)) (o1 (fx* ny uv-st))
+             ((p1 !u8-vec) (u8-vec-copy uvp 0 u-pl o0 cw))
+             ((p2 !u8-vec) (u8-vec-copy p1 cw u-pl o1 cw))
+             ((p3 !u8-vec) (u8-vec-copy p2 (fxshl cw 1) v-pl o0 cw))
+             ((p4 !u8-vec) (u8-vec-copy p3 (fx* cw 3) v-pl o1 cw))
+             ((out1 !u8-vec) (u8-vec-png-unfilter-row 10 5 out (fxshl (fx* y w) 2) y-pl (fx* y y-st) p4 0 w)))
+        (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch (fx+ y 1) p4 out1))))
+
+  ;; Shared R4/R5 SIMD YUV420 -> RGBA8 driver for fancy (fancy=t) and nearest (fancy=nil) upsampling.
   (def- yuv-to-rgba-r4 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
                        (w i64) (h i64) (y-st i64) (uv-st i64) (fancy bool)) -> u8-vec
     (if (or (fx<= w 0) (fx<= h 0))
       (u8-vec-make 0 0)
-      (let* ((has-a (fx> (u8-vec-len alpha) 0))
-             (lp (fxshr (fx- w 1) 1))
-             (ctx (make-yuvctx y-pl u-pl v-pl alpha has-a fancy w h lp y-st uv-st (build-r4-tabs w)))
-             (w2 (fxshl w 1))
-             ((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
-             ((up-u0 !u8-vec) (u8-vec-make w2 0))
-             ((up-v0 !u8-vec) (u8-vec-make w2 0))
-             ((scr1 !u8-vec) (u8-vec-make w2 0))
-             ((scr2 !u8-vec) (u8-vec-make w2 0))
-             ((scr3 !u8-vec) (u8-vec-make w 0))
-             ((pl0 !u8-vec) (u8-vec-make (fxshl w 2) 0))
-             ((planes !u8-vec) (if has-a pl0 (u8-vec-fill pl0 (fx* 3 w) w 255)))
-             ((o-up !i64-vec) (i64-vec-make 4 0))
-             ((o-r !i64-vec) (i64-vec-make 4 0))
-             ((o-g !i64-vec) (i64-vec-make 4 0)))
-        (yuv-rows-r4! ctx 0 0 up-u0 up-v0 scr1 scr2 scr3 planes o-up o-r o-g o0))))
+      (let ((has-a (fx> (u8-vec-len alpha) 0)))
+        (if (and fancy (not has-a))
+          (let ((cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1)))
+            (vp8-fancy-r5-rows! y-pl u-pl v-pl w h y-st uv-st cw ch 0
+                                (u8-vec-make (fxshl cw 2) 0) (u8-vec-make (fxshl (fx* w h) 2) 0)))
+          (let* ((lp (fxshr (fx- w 1) 1))
+                 (ctx (make-yuvctx y-pl u-pl v-pl alpha has-a fancy w h lp y-st uv-st (build-r4-tabs w)))
+                 (w2 (fxshl w 1))
+                 ((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
+                 ((up-u0 !u8-vec) (u8-vec-make w2 0))
+                 ((up-v0 !u8-vec) (u8-vec-make w2 0))
+                 ((scr1 !u8-vec) (u8-vec-make w2 0))
+                 ((scr2 !u8-vec) (u8-vec-make w2 0))
+                 ((scr3 !u8-vec) (u8-vec-make w 0))
+                 ((pl0 !u8-vec) (u8-vec-make (fxshl w 2) 0))
+                 ((planes !u8-vec) (if has-a pl0 (u8-vec-fill pl0 (fx* 3 w) w 255)))
+                 ((o-up !i64-vec) (i64-vec-make 4 0))
+                 ((o-r !i64-vec) (i64-vec-make 4 0))
+                 ((o-g !i64-vec) (i64-vec-make 4 0)))
+            (yuv-rows-r4! ctx 0 0 up-u0 up-v0 scr1 scr2 scr3 planes o-up o-r o-g o0))))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.

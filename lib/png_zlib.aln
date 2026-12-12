@@ -1038,12 +1038,7 @@
       (let ((ft (u8-vec-ref win rpos)))
         (cond
           ((fx= (u8-vec-len ptab) 1024)
-           (if (not (fx= ft 0))
-             (u8-vec-make 0 0)
-             (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst (fx* y (fx* rb 3)) win (fx+ rpos 1) ptab 0 rb)))
-               (if (fx= (u8-vec-len d1) 0)
-                 d1
-                 (stream-unfilt-rows win (fx+ (fx+ rpos 1) rb) d1 (fx+ y 1) y-end rb bpp ptab)))))
+           (u8-vec-png-unfilter-row 7 11 dst (fx* y (fx* rb 3)) win rpos ptab (fx- y-end y) rb))
           ((fx> ft 4) (u8-vec-make 0 0))
           (t
            (let* ((row-off (fx* y rb))

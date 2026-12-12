@@ -1173,6 +1173,17 @@
            (prog-plane-safe? c qt (fx+ bi 1) nblks))
           (t nil)))))
 
+  ;; Verifies every non-DC-only block in coefficient plane c[0..nblks) fits exact AVX2 16-bit dequant+IDCT bounds.
+  ;; Dispatches to R5 flt=19 mode=5 AVX2 wrap-free checker (0.6 ms vs 42 ms in Alien!), falling back on non-AVX2 targets.
+  (def- prog-plane-safe-r5? ((c u8-vec) (qt i64-vec) (nblks i64)) -> bool
+    (let* ((qzz (build-prog-qzz-u8 qt))
+           (r (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c 0 qzz 0 nblks))
+           (st (u8-vec-ref r 0)))
+      (cond
+        ((fx= st 1) t)
+        ((fx= st 2) nil)
+        (t (prog-plane-safe? c qt 0 nblks)))))
+
   ;; Renders full 4:2:0 progressive YCbCr image to RGB24 u8-vec using L2-hot 96 KiB streaming (flt=19 m=2 + flt=10 bpp=11).
   ;; Returns empty u8-vec if HW IDCT is unavailable, dims exceed leaf bounds, or any dequantized block exceeds s16 IDCT range.
   (def prog-render-420-r5 ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
@@ -1190,8 +1201,8 @@
             (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
             (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes))
             (not (prog-idct-r5-hw-ok?))
-            (not (prog-plane-safe? c0 qt0 0 (fx* bw0 bh0)))
-            (not (prog-plane-safe? c1 qt1 0 (fx* bw1 bh1)))
-            (not (prog-plane-safe? c2 qt2 0 (fx* bw1 bh1))))
+            (not (prog-plane-safe-r5? c0 qt0 (fx* bw0 bh0)))
+            (not (prog-plane-safe-r5? c1 qt1 (fx* bw1 bh1)))
+            (not (prog-plane-safe-r5? c2 qt2 (fx* bw1 bh1))))
       (u8-vec-make 0 0)
       (prog-render-420-r5-into! (u8-vec-make (fx* (fx* w h) 3) 0) w h c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))))
