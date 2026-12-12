@@ -1,0 +1,192 @@
+{
+  "schema": 1,
+  "suite": "hash_sketch",
+  "timing_method": "in-process monotonic ns (1 warmup + 7 rotated interleaved rounds)",
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "80",
+  "reps": 7,
+  "baselines": {
+    "alien": "-O2",
+    "c": "gcc 15.2.1 -O3 + xxHash v0.8.3 + OpenSSL",
+    "rust": "rustc 1.100.1 --release",
+    "go": "go 1.27.3",
+    "node": "v24.19.0",
+    "python": "python3"
+  },
+  "skips": [
+    "[SKIP] Node/xxh32,xxh64: pinned package not found",
+    "[SKIP] Python/xxh32,xxh64: pinned package not found"
+  ],
+  "workloads": [
+    {
+      "workload": "xxh32",
+      "sha256": "5635aa999dced5571cb9afac586f70ba9f2fdc09ce8fbe1b0a24ff2e7b568d0f",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 1.850449,
+          "alloc_bytes": 10625856
+        },
+        {
+          "arm": "c",
+          "median_ms": 1.826261
+        },
+        {
+          "arm": "rust",
+          "median_ms": 1.834514
+        },
+        {
+          "arm": "go",
+          "median_ms": 1.891049
+        }
+      ]
+    },
+    {
+      "workload": "xxh64",
+      "sha256": "2e383ed78b6a79ae9a8b7cb23cc6a6e0930088dc47c46032e973ba2a0abe1b21",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 0.974878,
+          "alloc_bytes": 10625896
+        },
+        {
+          "arm": "c",
+          "median_ms": 1.347531
+        },
+        {
+          "arm": "rust",
+          "median_ms": 0.958684
+        },
+        {
+          "arm": "go",
+          "median_ms": 1.347561
+        }
+      ]
+    },
+    {
+      "workload": "sha256",
+      "sha256": "bfb1ccf5ce0ed39474c4f92c2f520c78eecf4a5372411862f3d42efa52632e21",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 7.436487,
+          "alloc_bytes": 10625888
+        },
+        {
+          "arm": "c",
+          "median_ms": 8.375872
+        },
+        {
+          "arm": "rust",
+          "median_ms": 7.892604
+        },
+        {
+          "arm": "go",
+          "median_ms": 7.937621
+        },
+        {
+          "arm": "node",
+          "median_ms": 8.076431
+        },
+        {
+          "arm": "python",
+          "median_ms": 7.45241
+        }
+      ]
+    },
+    {
+      "workload": "bloom",
+      "sha256": "20a4ae9eb76148f6d38859435abaa30d5ae380cd9048b91af8ed7a1efb847464",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 102.927588,
+          "alloc_bytes": 21320056
+        },
+        {
+          "arm": "c",
+          "median_ms": 30.311946
+        },
+        {
+          "arm": "rust",
+          "median_ms": 33.647374
+        },
+        {
+          "arm": "go",
+          "median_ms": 77.325666
+        },
+        {
+          "arm": "node",
+          "median_ms": 1007.500961
+        },
+        {
+          "arm": "python",
+          "median_ms": 4946.18834
+        }
+      ]
+    },
+    {
+      "workload": "cms",
+      "sha256": "cedaba0f4e2eeedb975c9d3fde4d9d79202ebab8aa473496180177cdf3d1fd01",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 45.129126,
+          "alloc_bytes": 179568
+        },
+        {
+          "arm": "c",
+          "median_ms": 15.192524
+        },
+        {
+          "arm": "rust",
+          "median_ms": 16.675579
+        },
+        {
+          "arm": "go",
+          "median_ms": 34.705488
+        },
+        {
+          "arm": "node",
+          "median_ms": 897.500453
+        },
+        {
+          "arm": "python",
+          "median_ms": 5021.436933
+        }
+      ]
+    },
+    {
+      "workload": "hll",
+      "sha256": "bfc1f39cf2eec164226a2df0358756e9f8798dea00248c258bcffed559b8e8dc",
+      "arms": [
+        {
+          "arm": "alien",
+          "median_ms": 6.704955,
+          "alloc_bytes": 1108536
+        },
+        {
+          "arm": "c",
+          "median_ms": 4.049613
+        },
+        {
+          "arm": "rust",
+          "median_ms": 3.631613
+        },
+        {
+          "arm": "go",
+          "median_ms": 6.182487
+        },
+        {
+          "arm": "node",
+          "median_ms": 429.619494
+        },
+        {
+          "arm": "python",
+          "median_ms": 882.650556
+        }
+      ]
+    }
+  ]
+}
