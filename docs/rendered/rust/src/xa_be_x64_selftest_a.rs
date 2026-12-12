@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 58 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1450,8 +1450,70 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
         sym("stub-hoist-sete-narrow")
     } else if (!al_truthy(&(xt_ok))) {
         sym("fix-ext-jcc-stripped-frame")
+    } else if (!al_truthy(&(xa_be_x64_steady_ovf_r11_ok_p()))) {
+        sym("tc-ovf-r11-dead-cfg")
     } else {
         true
+    }
+}
+
+/// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+/// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+// local
+fn xa_be_x64_steady_ovf_r11_ok_p() -> Val {
+    let ir_dead = vec![
+        vec![0, "xfn_d"],
+        vec![70, 11, 600],
+        vec![3, 5, -96, 11],
+        vec![150, 200, 0],
+        vec![29, 7, 7],
+        vec![5, "ne", ".Lt"],
+        vec![2, 0, 5, -96],
+        vec![21],
+        vec![0, ".Lt"],
+        vec![1, 6, 7],
+        vec![9, "rt_err_i64_val"]
+    ];
+    let out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead);
+    let ir_live = vec![
+        vec![0, "xfn_l"],
+        vec![70, 11, 600],
+        vec![3, 5, -96, 11],
+        vec![150, 200, 0],
+        vec![29, 7, 7],
+        vec![5, "ne", ".Lt"],
+        vec![2, 0, 5, -96],
+        vec![21],
+        vec![0, ".Lt"],
+        vec![1, 0, 11],
+        vec![21]
+    ];
+    let out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live);
+    let ir_bsr = vec![
+        vec![0, "xfn_b"],
+        vec![70, 11, 600],
+        vec![3, 5, -96, 11],
+        vec![78, 11, 7],
+        vec![1, 0, 11],
+        vec![21]
+    ];
+    let out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr);
+    if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_dead, vec![70, 11, 600]))))) {
+        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_dead, vec![70, 0, 600]))) {
+            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 11, 600]))) {
+                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 0, 600]))) {
+                    xa_be_x64_ir_has_exact_op_p(out_bsr, vec![70, 11, 600])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

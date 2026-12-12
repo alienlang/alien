@@ -4035,7 +4035,7 @@ private func xaBeX64OvfCollectDefs(_ xs: Any?, _ defs: Any?) -> Any? {
 }
 
 /// True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-private func xaBeX64R11ExtClobberP(_ tgt: Any?, _ defs: Any?) -> Any? {
+func xaBeX64R11ExtClobberP(_ tgt: Any?, _ defs: Any?) -> Any? {
     return (stringp(tgt) &&
         !(defs.index(forKey: tgt) != nil) &&
         !(tgt == "rt_tail_guard") &&
@@ -4599,7 +4599,7 @@ private func xaBeX64TcOvfFindSlots(_ xs: Any?, _ refLbls: Any?, _ wrCnt: Any?, _
 }
 
 /// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
-private func xaBeX64TcOvfRewrite(_ xs: Any?, _ slotM: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
+private func xaBeX64TcOvfRewrite(_ xs: Any?, _ slotM: Any?, _ lblM: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
     } else {
@@ -4614,14 +4614,14 @@ private func xaBeX64TcOvfRewrite(_ xs: Any?, _ slotM: Any?, _ defs: Any?, _ acc:
                 let n1 = r1.0
                 return (n1.0 == 3 && nth(1, n1) == 5 && nth(3, n1) == 11 && (slotM.index(forKey: nth(2, n1)) != nil))
             }()) &&
-            xaBeX64R11DeadAtP(r1.1, defs) != nil) {
-            return xaBeX64TcOvfRewrite(r1.1, slotM, defs, acc)
+            (xaBeX64R11DeadAtP(r1.1, defs) != nil || xaBeX64R11DeadCfgP(r1.1, lblM, defs) != nil)) {
+            return xaBeX64TcOvfRewrite(r1.1, slotM, lblM, defs, acc)
         } else if (op == 3 && nth(1, ins) == 5 && (slotM.index(forKey: nth(2, ins)) != nil)) {
-            return xaBeX64TcOvfRewrite(r1, slotM, defs, acc)
+            return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, acc)
         } else if (op == 2 && nth(2, ins) == 5 && (slotM.index(forKey: nth(3, ins)) != nil)) {
-            return xaBeX64TcOvfRewrite(r1, slotM, defs, ([70, nth(1, ins), slotM[nth(3, ins)]], acc))
+            return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, ([70, nth(1, ins), slotM[nth(3, ins)]], acc))
         } else {
-            return xaBeX64TcOvfRewrite(r1, slotM, defs, (ins, acc))
+            return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, (ins, acc))
         }
     }
 }
@@ -4644,7 +4644,7 @@ func xaBeX64TcOvfLeafFwd(_ ir: Any?) -> Any? {
                 if Int64(slotM.count) == 0 {
                     return ir
                 } else {
-                    return xaBeX64TcOvfRewrite(ir, slotM, defs, nil)
+                    return xaBeX64TcOvfRewrite(ir, slotM, xaBeX64TcOvfLblTails(ir), defs, nil)
                 }
             }
         }

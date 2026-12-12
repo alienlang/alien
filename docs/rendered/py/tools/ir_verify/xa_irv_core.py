@@ -2087,7 +2087,8 @@ def xav_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, 
                             al_truthy(xav_str_ends_with_p(lbl, "_body")) or
                             al_truthy(xav_str_ends_with_p(lbl, "_ret")) or
                             al_truthy(xav_is_tg_sublabel_p(lbl))) and
-                        (not (al_equal(lbl, (fn_name + "$u")) or
+                        (not (al_equal(lbl, fn_name) or
+                            al_equal(lbl, (fn_name + "$u")) or
                             al_equal(lbl, (fn_name + "_body")) or
                             al_equal(lbl, (fn_name + "_ret")) or
                             al_truthy(xav_str_starts_with_p(lbl, (fn_name + "_tg")))))):

@@ -1333,13 +1333,16 @@ private func xaAirOptStW9aUnknownNoFoldP() -> Any? {
 }
 
 /// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-/// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+/// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 private func xaAirOptStW10bJoinDiamondP() -> Any? {
     let src = "(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " + "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " + "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " + "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " + "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))"
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
+    return (fn != nil &&
+        xaAirOptStCountOp(fn, "l.eq") == 0 &&
+        Int64(xaAirFnBlocks(fn).count) == 1 &&
+        (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
@@ -1893,7 +1896,8 @@ private func xaAirOptStW6cChecks() -> Any? {
         xaAirOptStCheck(
             (fnOk != nil && xaAirOptStBrArmTarget(fnOk, "pa", 2) == "pos"),
             "w6c-jt-param-ok-threaded"
-        )
+        ),
+        xaAirOptStR1BrsCheck()
     ]
 }
 

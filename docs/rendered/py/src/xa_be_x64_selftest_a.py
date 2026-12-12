@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1391,8 +1391,62 @@ def xa_be_x64_steady_selftest(cmod0):
         return sym("stub-hoist-sete-narrow")
     elif (not al_truthy(xt_ok)):
         return sym("fix-ext-jcc-stripped-frame")
+    elif (not al_truthy(xa_be_x64_steady_ovf_r11_ok_p())):
+        return sym("tc-ovf-r11-dead-cfg")
     else:
         return True
+
+# Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+# and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+# local
+def xa_be_x64_steady_ovf_r11_ok_p():
+    ir_dead = [
+        [0, "xfn_d"],
+        [70, 11, 600],
+        [3, 5, -96, 11],
+        [150, 200, 0],
+        [29, 7, 7],
+        [5, "ne", ".Lt"],
+        [2, 0, 5, -96],
+        [21],
+        [0, ".Lt"],
+        [1, 6, 7],
+        [9, "rt_err_i64_val"]
+    ]
+    out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead)
+    ir_live = [
+        [0, "xfn_l"],
+        [70, 11, 600],
+        [3, 5, -96, 11],
+        [150, 200, 0],
+        [29, 7, 7],
+        [5, "ne", ".Lt"],
+        [2, 0, 5, -96],
+        [21],
+        [0, ".Lt"],
+        [1, 0, 11],
+        [21]
+    ]
+    out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live)
+    ir_bsr = [[0, "xfn_b"], [70, 11, 600], [3, 5, -96, 11], [78, 11, 7], [1, 0, 11], [21]]
+    out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr)
+    return (
+        (
+            (
+                (
+                    xa_be_x64_ir_has_exact_op_p(out_bsr, [70, 11, 600])
+                    if al_truthy(xa_be_x64_ir_has_exact_op_p(out_live, [70, 0, 600]))
+                    else None
+                )
+                if al_truthy(xa_be_x64_ir_has_exact_op_p(out_live, [70, 11, 600]))
+                else None
+            )
+            if al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, [70, 0, 600]))
+            else None
+        )
+        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, [70, 11, 600])))
+        else None
+    )
 
 # Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
 # `(fx-guard-ok fx-sete-ok xt-ok)` for `xa-be-x64-steady-selftest`.

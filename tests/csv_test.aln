@@ -335,7 +335,11 @@
                            (repeat-csv-fixture "," 4095)
                            (repeat-csv-fixture "," 4096)
                            "a,--,b\n" "aa,--,b\n" "aaa,--,b\n" "aaaa,--,b\n" "aaaaa,--,b\n" "aaaaaa,--,b\n" "aaaaaaa,--,b\n"
-                           "a\"b,c\n" "\"unclosed" "\"ok\"junk,b\n" "a,\"b\"x\n")))
+                           "a\"b,c\n" "\"unclosed" "\"ok\"junk,b\n" "a,\"b\"x\n"
+                           "\"1234567\"\"x\"\n" "\"bbbbbbb\"\"\"" "q,\"1234567\"\"89abcdefghij\",r\nz,y\n"
+                           "id,\"a\"\"b\",\"0123456\"\"\"\"z\"\n2,ok\n" "a\tb,c\td\n\"x\ty\",z\n"
+                           (cat "w" (bytes-byte 195) (bytes-byte 169) "st,\"" (bytes-byte 195) (bytes-byte 169) ",\"\"x\"\n"
+                                (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) ",1\n"))))
     (and (let-check-flat tail-cases o)
          (err-has (csv/csv-parse-flat overlong-q) "max-field-bytes")
          (err-has (csv/csv-parse-flat (cat "a" (bytes-byte 31) "b,c\n")) "0x1e/0x1f")

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3086,7 +3086,27 @@ pub fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     }
 }
 
-/// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+/// Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
+/// opacity checks still see dyn values flowing through mixed-type conditionals.
+// local
+fn xae_t18b_join_dyn(t1: Val, t2: Val, smap: Val, tpset: Val) -> Val {
+    if ((!t1.is_none()) &&
+        (!t2.is_none()) &&
+        (string_downcase(xae_format_sexp(t1)) == string_downcase(xae_format_sexp(t2)))) {
+        t1
+    } else if ((!(xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none()) ||
+        (!(xae_t18b_dyn_trait_in(t2, smap, tpset, 0)).is_none())) {
+        vec![
+            sym("or"),
+            (if t1.is_none() { sym("any") } else { t1 }),
+            (if t2.is_none() { sym("any") } else { t2 })
+        ]
+    } else {
+        None
+    }
+}
+
+/// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
 // local
 fn xae_t18b_infer_cond(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> Val {
     if (!pairp(cls)) {
@@ -3098,10 +3118,8 @@ fn xae_t18b_infer_cond(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> 
             None
         } else {
             let ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx);
-            if ty.is_none() {
-                None
-            } else if ((!first.is_none()) &&
-                (!(string_downcase(xae_format_sexp(ty)) == string_downcase(xae_format_sexp(first))))) {
+            let acc = (if first.is_none() { ty } else { xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset) });
+            if acc.is_none() {
                 None
             } else if rem.is_none() {
                 if (symbolp(head(cl)) &&
@@ -3110,18 +3128,20 @@ fn xae_t18b_infer_cond(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> 
                         let s = string_downcase(head(cl).to_string());
                         (((s == "t") || (s == "else")) && (!env.contains_key(s)))
                     }))) {
-                    ty
+                    acc
+                } else if (!(xae_t18b_dyn_trait_in(acc, al_at(ctx, 0), tpset, 0)).is_none()) {
+                    vec![sym("?"), acc]
                 } else {
                     None
                 }
             } else {
-                xae_t18b_infer_cond(rem, env, tpset, ctx, (if first.is_none() { ty } else { first }))
+                xae_t18b_infer_cond(rem, env, tpset, ctx, acc)
             }
         }
     }
 }
 
-/// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+/// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
 // local
 fn xae_t18b_infer_match(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> Val {
     if (!pairp(cls)) {
@@ -3143,13 +3163,32 @@ fn xae_t18b_infer_match(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) ->
                 rest
             };
             let ty = xae_t18b_infer_seq(body, env2, tpset, ctx);
-            if ty.is_none() {
-                None
-            } else if ((!first.is_none()) &&
-                (!(string_downcase(xae_format_sexp(ty)) == string_downcase(xae_format_sexp(first))))) {
+            let acc = (if first.is_none() { ty } else { xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset) });
+            if acc.is_none() {
                 None
             } else {
-                xae_t18b_infer_match(tail(cls), env, tpset, ctx, (if first.is_none() { ty } else { first }))
+                xae_t18b_infer_match(tail(cls), env, tpset, ctx, acc)
+            }
+        }
+    }
+}
+
+/// Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
+// local
+fn xae_t18b_infer_case(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> Val {
+    if (!pairp(cls)) {
+        first
+    } else {
+        let cl = head(cls);
+        if (!(pairp(cl) && al_truthy(&(xae_proper_list_p(cl))) && pairp(tail(cl)))) {
+            None
+        } else {
+            let ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx);
+            let acc = (if first.is_none() { ty } else { xae_t18b_join_dyn(first, ty, al_at(ctx, 0), tpset) });
+            if acc.is_none() {
+                None
+            } else {
+                xae_t18b_infer_case(tail(cls), env, tpset, ctx, acc)
             }
         }
     }
@@ -3188,19 +3227,24 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
     } else if ((h == "if") && (xae_proper_list_len_loop(args, 0) == 3)) {
         let t1 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx);
         let t2 = xae_t18b_infer_ty(nth(2, args), env, tpset, ctx);
-        if ((!t1.is_none()) &&
-            (!t2.is_none()) &&
-            (string_downcase(xae_format_sexp(t1)) == string_downcase(xae_format_sexp(t2)))) {
-            t1
-        } else if ((!t1.is_none()) && (nth(2, args)).is_none()) {
+        if ((!t1.is_none()) && (nth(2, args)).is_none()) {
             vec![sym("?"), t1]
         } else if (head(tail(args)).is_none() && (!t2.is_none())) {
             vec![sym("?"), t2]
+        } else {
+            xae_t18b_join_dyn(t1, t2, smap, tpset)
+        }
+    } else if ((h == "if") && (xae_proper_list_len_loop(args, 0) == 2)) {
+        let t1 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx);
+        if (!(xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none()) {
+            vec![sym("?"), t1]
         } else {
             None
         }
     } else if (h == "cond") {
         xae_t18b_infer_cond(args, env, tpset, ctx, None)
+    } else if ((h == "case") && pairp(args) && pairp(tail(args))) {
+        xae_t18b_infer_case(tail(args), env, tpset, ctx, None)
     } else if ((h == "match") && pairp(args) && pairp(tail(args))) {
         xae_t18b_infer_match(tail(args), env, tpset, ctx, None)
     } else if ((h == "car") ||
