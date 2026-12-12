@@ -537,6 +537,9 @@ bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
 /* ========================================================================= */
 
 static inline int64_t am_lazy_max_window_span_q4(int64_t display_scale_q4) {
+    if (display_scale_q4 <= 0) {
+        return 0;
+    }
     return (AM_WINDOW_SPAN_MAX_PX * INT64_C(256)) / display_scale_q4;
 }
 
@@ -545,6 +548,9 @@ static inline int64_t am_lazy_phys_surface_q4(int64_t display_scale_q4) {
 }
 
 static inline uint32_t am_lazy_max_rows(int64_t display_scale_q4, int32_t item_h_q4) {
+    if (display_scale_q4 <= 0 || item_h_q4 <= 0) {
+        return 0U;
+    }
     int64_t span = am_lazy_max_window_span_q4(display_scale_q4);
     int64_t by_span = span / (int64_t)item_h_q4;
     if (by_span > (int64_t)AM_MAX_LAZY_ROWS) {
@@ -556,7 +562,7 @@ static inline uint32_t am_lazy_max_rows(int64_t display_scale_q4, int32_t item_h
 /* Offset-independent worst-case visible row count (proven >= vis_count for all scroll). */
 static inline uint32_t am_lazy_worst_vis_rows(uint32_t total, int32_t viewport_h_q4,
                                               int32_t item_h_q4) {
-    if (total == 0U || viewport_h_q4 <= 0) {
+    if (total == 0U || viewport_h_q4 <= 0 || item_h_q4 <= 0) {
         return 0U;
     }
     int64_t w = (((int64_t)viewport_h_q4 - 1) / (int64_t)item_h_q4) + 2;

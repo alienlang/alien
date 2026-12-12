@@ -79,12 +79,18 @@
         ((res/Err e) (res/Err e))
         ((res/Ok v) (sample-from-fd fd mc dim n step (fx+ i step) (cons (v1m/compact-prep mc v) acc))))))
 
-  ;; Assign chunk vectors slab[j*dim..] into asg[r0+j] and cnts[c], then tail-call stream-pass1 for the next chunk.
-  (def- assign-slab-loop ((fd i64) (slab f32-vec) (mc i64) (cents f32-vec) (nl i64) (dim i64) (rw i64)
-                          (r0 i64) (j i64) (cnt i64) (n i64) (s !f64-vec) (ei i32-vec) (eu u8-vec)
-                          (asg !i32-vec) (cnts !i64-vec)) -> (res/Result (pair i32-vec i64-vec) dbt/DbErr) !fs-ro
+  ;; Strictly self-tail-recursive Pass 1 over raw .f32 fd in 512-vector chunks (O(1) Wasm32 stack, stays inside nursery).
+  (def- stream-pass1 ((fd i64) (slab f32-vec) (mc i64) (cents f32-vec) (nl i64) (dim i64) (rw i64)
+                      (r0 i64) (j i64) (cnt i64) (n i64) (s !f64-vec) (ei i32-vec) (eu u8-vec)
+                      (asg !i32-vec) (cnts !i64-vec))
+      -> (res/Result (pair i32-vec i64-vec) dbt/DbErr) !fs-ro
     (if (fx>= j cnt)
-      (stream-pass1 fd mc cents nl dim rw (fx+ r0 cnt) n s ei eu asg cnts)
+      (let ((nr0 (fx+ r0 cnt)))
+        (if (fx>= nr0 n) (res/Ok (cons asg cnts))
+          (let ((ncnt (imin 512 (fx- n nr0))))
+            (match (read-f32-chunk fd nr0 ncnt dim)
+              ((res/Err e) (res/Err e))
+              ((res/Ok nslab) (stream-pass1 fd nslab mc cents nl dim rw nr0 0 ncnt n s ei eu asg cnts))))))
       (let* ((v (v1m/compact-prep mc (bytes-to-f32-vec (bytes-from-tvec slab (fx* j dim) dim) 0 dim)))
              (qf (v1m/compact-qform-vec 0 v dim rw))
              (bo (fx+ nl 4))
@@ -92,30 +98,27 @@
              ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 bo 1 0) 0 ei 0 nl bo eu))
              (cid (imax 0 (imin (fx- nl 1) (f64->int (f64-vec-ref s2 (fx+ bo 5))))))
              (oldc (i64-vec-ref cnts cid)))
-        (assign-slab-loop fd slab mc cents nl dim rw r0 (fx+ j 1) cnt n s2 ei eu
+        (stream-pass1 fd slab mc cents nl dim rw r0 (fx+ j 1) cnt n s2 ei eu
           (i32-vec-set asg (fx+ r0 j) cid) (i64-vec-set cnts cid (fx+ oldc 1))))))
-
-  ;; Pass 1 over raw .f32 fd in 512-vector chunks (stays inside nursery, avoiding major GC oldgen doubling).
-  (def- stream-pass1 ((fd i64) (mc i64) (cents f32-vec) (nl i64) (dim i64) (rw i64) (r0 i64) (n i64)
-                      (s !f64-vec) (ei i32-vec) (eu u8-vec) (asg !i32-vec) (cnts !i64-vec))
-      -> (res/Result (pair i32-vec i64-vec) dbt/DbErr) !fs-ro
-    (if (fx>= r0 n) (res/Ok (cons asg cnts))
-      (let* ((cnt (imin 512 (fx- n r0))))
-        (match (read-f32-chunk fd r0 cnt dim)
-          ((res/Err e) (res/Err e))
-          ((res/Ok slab) (assign-slab-loop fd slab mc cents nl dim rw r0 0 cnt n s ei eu asg cnts))))))
 
   ;; Result of pass-2 streaming placement.
   (struct IoPlaced (ids i64-vec) (rows i32-vec) (codes u8-vec))
 
-  ;; Encode chunk slab[j*dim..] in-place into final IVF-ordered codes/ids/disk-rows, then tail-call stream-pass2.
-  (def- encode-slab-loop ((fd i64) (slab f32-vec) (mc i64) (mode-c i64) (asg i32-vec) (cents f32-vec)
-                          (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64)
-                          (r0 i64) (j i64) (cnt i64) (n i64)
-                          (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec))
+  ;; Strictly self-tail-recursive Pass 2 over raw .f32 fd in 512-vector chunks (O(1) Wasm32 stack, Peak VmHWM < 250 MiB).
+  (def- stream-pass2 ((fd i64) (slab f32-vec) (mc i64) (mode-c i64) (asg i32-vec) (cents f32-vec)
+                      (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64)
+                      (r0 i64) (j i64) (cnt i64) (n i64)
+                      (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec))
       -> (res/Result IoPlaced dbt/DbErr) !fs-ro
     (if (fx>= j cnt)
-      (stream-pass2 fd mc mode-c asg cents sq-lo sq-step dim cb rw (fx+ r0 cnt) n cur out-ids out-rows codes)
+      (let ((nr0 (fx+ r0 cnt)))
+        (if (fx>= nr0 n) (res/Ok (make-ioplaced out-ids out-rows codes))
+          (let ((ncnt (imin 512 (fx- n nr0))))
+            (match (read-f32-chunk fd nr0 ncnt dim)
+              ((res/Err e) (res/Err e))
+              ((res/Ok nslab)
+               (stream-pass2 fd nslab mc mode-c asg cents sq-lo sq-step dim cb rw nr0 0 ncnt n
+                 cur out-ids out-rows codes))))))
       (let* ((row (fx+ r0 j))
              (c (i32-vec-ref asg row))
              (p (i64-vec-ref cur c))
@@ -128,24 +131,11 @@
                     ((fx= mode-c 1) (v1m/compact-sq8-encode-at v sq-lo sq-step dim 0 (fx* p cb) codes))
                     (t (v1m/compact-sq2-encode-at (v1m/compact-vec-sub v (v1m/compact-cent-vec cents c dim rw))
                          sq-lo sq-step dim cb 0 (fx* p cb) codes)))))))
-        (encode-slab-loop fd slab mc mode-c asg cents sq-lo sq-step dim cb rw r0 (fx+ j 1) cnt n
+        (stream-pass2 fd slab mc mode-c asg cents sq-lo sq-step dim cb rw r0 (fx+ j 1) cnt n
           (i64-vec-set cur c (fx+ p 1))
           (i64-vec-set out-ids p row)
           (i32-vec-set out-rows p row)
           codes1))))
-
-  ;; Pass 2 over raw .f32 fd in 512-vector chunks (stays inside nursery, keeping Peak VmHWM < 250 MiB at 1M x 128-d).
-  (def- stream-pass2 ((fd i64) (mc i64) (mode-c i64) (asg i32-vec) (cents f32-vec)
-                      (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64) (r0 i64) (n i64)
-                      (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec))
-      -> (res/Result IoPlaced dbt/DbErr) !fs-ro
-    (if (fx>= r0 n) (res/Ok (make-ioplaced out-ids out-rows codes))
-      (let* ((cnt (imin 512 (fx- n r0))))
-        (match (read-f32-chunk fd r0 cnt dim)
-          ((res/Err e) (res/Err e))
-          ((res/Ok slab)
-           (encode-slab-loop fd slab mc mode-c asg cents sq-lo sq-step dim cb rw r0 0 cnt n
-             cur out-ids out-rows codes))))))
 
   ;; Core 2-pass streaming build body over an open read-only fd.
   (def- build-from-fd-body ((fd i64) (metric vec/VecDist) (mode v1m/CompactMode) (dim i64) (n i64)
@@ -172,13 +162,13 @@
                              ((fx= mode-c 2) (v1m/compact-train-sq2 tr cents nl dim rw))
                              (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
                       (p1r (if (fx= nl 1) (res/Ok (cons (i32-vec-make n 0) (i64-vec-make 1 n)))
-                             (stream-pass1 fd mc cents nl dim rw 0 n (v1m/compact-f64-zeros (fx+ nl 16))
+                             (stream-pass1 fd (f32-vec-make 0 0.0) mc cents nl dim rw 0 0 0 n (v1m/compact-f64-zeros (fx+ nl 16))
                                (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0) (i64-vec-make nl 0)))))
                  (match p1r
                    ((res/Err e) (res/Err e))
                    ((res/Ok p1)
                     (let* ((offs (v1m/compact-prefix-offs (cdr p1) 0 0 (i64-vec-make (fx+ nl 1) 0))))
-                      (match (stream-pass2 fd mc mode-c (car p1) cents (car sqp) (cdr sqp) dim cb rw 0 n
+                      (match (stream-pass2 fd (f32-vec-make 0 0.0) mc mode-c (car p1) cents (car sqp) (cdr sqp) dim cb rw 0 0 0 n
                                (v1m/compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
                                (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))
                         ((res/Err e) (res/Err e))

@@ -3889,7 +3889,7 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     }
 
     uint32_t open_fds = adm_store_handle_open_fd_count(h);
-    if (open_fds + reserve_fds > 23u) {
+    if (open_fds > 23u || reserve_fds > 23u - open_fds) {
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
 
