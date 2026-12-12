@@ -5,6 +5,7 @@
 (import milp_cut :as cut)
 (import milp_exact :as ex)
 (import milp_lp :as mlp)
+(import milp_tableau :as tab)
 
 ;; Fails explicitly if a hand-written valid fixture does not build.
 (def- (unwrap v) ((result (r/Result v str))) -> v
@@ -110,8 +111,37 @@
          (f64= (mlp/floor-f inf) inf)
          (f64= (mlp/ceil-f inf) inf))))
 
+;; Computes x^k via tail multiplication for the Avis-Chvatal Bland's-rule LP fixture.
+(def- powf ((x f64) (k i64) (acc f64)) -> f64 (if (fx<= k 0) acc (powf x (fx- k 1) (f64* acc x))))
+
+;; Builds the n-dimensional Avis-Chvatal (1978) matrix (A[i,i]=1, A[i,j]=2*0.4^(i-j) for j<i).
+(def- ac-fill-a ((a !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
+  (cond
+    ((fx>= i n) a)
+    ((fx>= j n) (ac-fill-a a n (fx+ i 1) 0))
+    (t (let ((v (cond ((fx= j i) 1.0)
+                  ((fx< j i) (f64* 2.0 (powf 0.4 (fx- i j) 1.0)))
+                  (t 0.0))))
+         (ac-fill-a (f64-vec-set a (fx+ (fx* i n) j) v) n i (fx+ j 1))))))
+
+;; Builds Avis-Chvatal objective c[i] = 0.4^(n-1-i).
+(def- ac-fill-c ((c !f64-vec) (n i64) (i i64)) -> f64-vec
+  (if (fx>= i n) c (ac-fill-c (f64-vec-set c i (powf 0.4 (fx- (fx- n 1) i) 1.0)) n (fx+ i 1))))
+
+;; Verifies milp_tableau solve-lp executes >6,000 Bland pivots (19D Avis-Chvatal) in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- tableau-deep-stack? () -> bool
+  (let* ((n 19) (a (ac-fill-a (f64-vec-make (fx* n n) 0.0) n 0 0))
+         (b (f64-vec-make n 1.0)) (c (ac-fill-c (f64-vec-make n 0.0) n 0))
+         (lo (vec-make n 0.0)) (hi (vec-make n nil)) (ones (f64-vec-make n 1.0))
+         (fk (ex/make-farkasctx a b lo hi ones ones)))
+    (match (tab/solve-lp a b c 20000 fk)
+      ((tab/LpOptimal x _gap)
+       (and (fx= (len x) n)
+            (f64< (let ((d (f64- (f64-vec-ref x (fx- n 1)) 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-6)))
+      (_ nil))))
+
 ;; Run all adversarial inputs with the same API and no exception handlers.
 (def main () -> str
   (let ((l (m/default-milp-limits)))
-    (if (and (empty-cases l) (integer-conflicts l) (stops) (rays l) (api-hardening? l) (fuzz 0 l))
+    (if (and (empty-cases l) (integer-conflicts l) (stops) (rays l) (api-hardening? l) (tableau-deep-stack?) (fuzz 0 l))
       "MILP_EDGE_OK TRIALS=51200 0_RAISES ALL_TESTS_PASSED" (error "MILP edge validation failed"))))
