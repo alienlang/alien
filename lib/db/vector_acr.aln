@@ -354,15 +354,20 @@
                  (copy-ids ids r (fx* (chunk-lo nq nc tag) k) 0)))
              (drain-chunks ws qs k ef nc nxt left done r)))))))
 
+  ;; Overflow-safe nq * k lane count: trips vector ceiling rather than 61-bit wraparound to a short vector.
+  (def- batch-lanes ((nq i64) (k i64)) -> i64
+    (if (and (fx> nq 0) (fx> k (fx/ 33554432 nq))) 33554433 (fx* nq k)))
+
   ;; Dynamic micro-batch search across replicated actor workers.
   (def- actor-pool-search ((ws (vec (pid VecReq))) (qs (vec f32-vec)) (k i64) (ef i64)) -> i64-vec !actors
     (let* ((nq (len qs))
-           (w (len ws)))
-      (if (or (fx<= w 0) (fx= nq 0) (fx= k 0)) (i64-vec-make (fx* nq k) -1)
+           (w (len ws))
+           (lanes (batch-lanes nq k)))
+      (if (or (fx<= w 0) (fx= nq 0) (fx= k 0)) (i64-vec-make lanes -1)
         (let* ((nc (imin nq (imax w (imin 126 (fx* w 8)))))
                (lim (imin nc (fx* 2 w)))
                (nxt (seed-chunks ws qs k ef nc 0 lim)))
-          (drain-chunks ws qs k ef nc nxt nc (u8-vec-make nc 0) (i64-vec-make (fx* nq k) -1))))))
+          (drain-chunks ws qs k ef nc nxt nc (u8-vec-make nc 0) (i64-vec-make lanes -1))))))
 
   ;; Batch search through the pool: nq*k slot ids, row-major and -1 padded (identical to vec/hnsw-search-batch).
   ;; Shared-slab pools validate search args first and return an empty i64-vec on invalid queries (consistent with VecSlabPool).
@@ -409,7 +414,7 @@
         (let* ((nc (pmap-chunks nq w))
                (rs (pmap (lambda ((c (vec f32-vec))) -> i64-vec (vec/hnsw-search-batch ix c kk ef))
                      (chunk-list qs nc (fx- nc 1) nil))))
-          (concat-ids rs 0 (i64-vec-make (fx* nq kk) -1))))))
+          (concat-ids rs 0 (i64-vec-make (batch-lanes nq kk) -1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Concurrent shared-slab coordinator actor (chunked >64 MiB start/swap + safe validation)
