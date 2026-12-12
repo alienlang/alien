@@ -25,9 +25,89 @@
          (fx>= (len out) (len sfx))
          (equal (sub out (fx- (len out) (len sfx)) (len out)) sfx))))
 
-;; Runs strict-mode soundness checks for mv-let/bind, catch-return/return-val, and apply.
-(def main () -> (list bool) (!io !fs !exec)
+;; True when `src` fails under default mode (no --strict-types) with `needle` in its diagnostic.
+(def- rej-def-p ((tag str) (src str) (needle str)) -> bool (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_fe_smae_def_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache"
+                        "--file" p "--run" "main") ""))
+         (_u (sys-unlink p)))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cat (cadr r) (nth 2 r)) needle 0) 0))))
+
+;; Runs strict-mode and default-mode narrowing, unknown-payload, and typed-match tail-return regressions.
+(def- narrow-and-match-cases () -> (list bool) (!io !fs !exec)
   (list
+    (rej-p "rec_vecp"
+      "(def take-list ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) 1)))\n(def boom ((x (? (record (:a i64))))) -> i64 (if (vecp x) 0 (take-list x)))\n(def main () -> i64 (boom (map ':a 42)))\n"
+      "expected (list i64), got (? (record (:a i64)))")
+    (rej-p "sym_lit_vec"
+      "(def forge ((x 'ok)) -> (vec i64) (if (symbolp x) (vec x) (vec 1)))\n(def main () -> i64 (fx+ (vec-ref (forge 'ok) 0) 1))\n"
+      "expected (vec i64), got (vec sym)")
+    (ok-p "sym_lit_ok"
+      "(def take-ok ((k 'ok)) -> i64 (case k ((ok) 42) (else 0)))\n(def check-sym ((x (? 'ok))) -> i64 (if (symbolp x) (take-ok x) 0))\n(def main () -> i64 (+ (check-sym 'ok) (check-sym nil)))\n"
+      "42")
+    (rej-p "unk_fixnum_vec"
+      "(def forge () -> (vec str) (let ((r (catch-return (return-val 42)))) (if (fixnump r) (vec r) (vec \"ok\"))))\n(def main () -> i64 (len (vec-ref (forge) 0)))\n"
+      "expected (vec str), got (vec i64)")
+    (rej-p "unk_f64_dead"
+      "(newtype OrderId i64)\n(def forge () -> OrderId (let ((r (catch-return (return-val 3.14)))) (if (f64p r) (let ((y (catch-return (return-val 999)))) y) (make-orderid 0))))\n(def main () -> i64 (orderid-val (forge)))\n"
+      "expected orderid, got unknown")
+    (ok-p "unk_f64_ok"
+      "(def safe () -> i64 (let ((r (catch-return (return-val 3.5)))) (if (f64p r) (if (f64> r 3.0) 42 0) 0)))\n(def main () -> i64 (safe))\n"
+      "42")
+    (rej-p "unk_pair"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (cons \"BOOM\" 1))))) (if (pairp r) (car r) 0)))\n(def main () -> i64 (forge))\n"
+      "expected i64, got unknown")
+    (rej-p "unk_vec"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (vec \"BOOM\"))))) (if (vecp r) (vec-ref r 0) 0)))\n(def main () -> i64 (forge))\n"
+      "expected i64, got unknown")
+    (rej-p "unk_map"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (map ':a \"BOOM\"))))) (if (mapp r) (get r ':a) 0)))\n(def main () -> i64 (forge))\n"
+      "expected unknown, got ':a")
+    (rej-p "unk_fn"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (lambda ((s str)) -> i64 (len s)))))) (if (functionp r) (funcall r 12345) 0)))\n(def main () -> i64 (forge))\n"
+      "cannot call non-function funcall of type unknown")
+    (rej-p "unk_join"
+      "(def forge ((c bool)) -> i64 (let* ((r (catch-return (return-val \"BOOM\"))) (x (if c r 0))) x))\n(def main () -> i64 (forge t))\n"
+      "expected i64, got unknown")
+    (rej-p "unk_boxed"
+      "(struct BoxStr (tag i64) (s str))\n(def forge () -> i64 (let ((r (catch-return (return-val (vec '__struct_boxstr 1 12345))))) (if (boxstr-p r) (len (boxstr-s r)) 0)))\n(def main () -> i64 (forge))\n"
+      "expected struct:boxstr, got unknown")
+    (ok-p "unk_raw_ok"
+      "(struct RawPt (x f64) (y f64))\n(def safe () -> i64 (let ((r (catch-return (return-val (make-rawpt 42.0 1.0))))) (if (rawpt-p r) (int (rawpt-x r)) 0)))\n(def main () -> i64 (safe))\n"
+      "42")
+    (rej-p "mty_unk_rec"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (map ':a \"BOOM\"))))) (match r ((record (:a a) &open) a) (_ 0))))\n(def main () -> i64 (forge))\n"
+      "expected i64, got unknown")
+    (rej-p "mty_unk_pair"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (cons \"BOOM\" 1))))) (match r ((: p pair) (car p)) (_ 0))))\n(def main () -> i64 (forge))\n"
+      "expected i64, got unknown")
+    (rej-p "mty_unk_fn"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (lambda ((s str)) -> i64 (len s)))))) (match r ((: f fn) (funcall f 12345)) (_ 0))))\n(def main () -> i64 (forge))\n"
+      "cannot call non-function funcall of type unknown")
+    (rej-p "mty_unk_pid"
+      "(def forge ((p (pid i64))) -> i64 !actors (let ((r (catch-return (return-val p)))) (match r ((: q pid) (send q \"WRONG\") 0) (_ 0))))\n(def main () -> i64 0)\n"
+      "expected pid, got unknown")
+    (rej-p "mty_unk_cons"
+      "(def forge () -> i64 (let ((r (catch-return (return-val (cons \"BOOM\" 1))))) (match r ((cons a _b) a) (_ 0))))\n(def main () -> i64 (forge))\n"
+      "expected i64, got unknown")
+    (ok-p "mty_unk_pair_ok"
+      "(def safe () -> i64 (let ((r (catch-return (return-val (cons 42 1))))) (match r ((: p pair) (let ((e (car p))) (if (fixnump e) e 0))) (_ 0))))\n(def main () -> i64 (safe))\n"
+      "42")
+    (rej-p "mty_arm_strict"
+      "(def bad ((x (or i64 str))) -> (vec i64) (match x ((: n i64) (vec \"NO\")) ((: s str) (vec 0))))\n(def main () -> i64 (vec-ref (bad 42) 0))\n"
+      "expected (vec i64), got (vec str)")
+    (rej-def-p "mty_arm_def"
+      "(def bad ((x (or i64 str))) -> (vec i64) (match x ((: n i64) (vec \"NO\")) ((: s str) (vec 0))))\n(def main () -> i64 (vec-ref (bad 42) 0))\n"
+      "expected (vec i64), got (vec str)")
+    (rej-p "ap_pid_any"
+      "(def take-pid ((p (pid i64))) -> i64 !actors (progn (send p 1) 0))\n(def main () -> i64 !actors (apply take-pid (list (car (parse-lisp \"42\")))))\n"
+      "expected (pid i64), got any")))
+
+;; Runs strict-mode soundness checks for mv-let/bind, catch-return/return-val, apply, narrowing, and typed match.
+(def main () -> (list bool) (!io !fs !exec)
+  (append
+    (list
     (rej-p "mv_arity"
       "(def f ((c bool)) -> i64 (bind ((a i64) (b str)) (if c (values 1 \"hi\") (values \"bad\")) (+ a (len b))))\n(def main () -> i64 (f nil))\n"
       "bind/mv-let binder a expected i64, got any")
@@ -75,4 +155,5 @@
       "argument to apply expected i64, got str")
     (ok-p "ap_ok"
       "(def add2 ((x i64) (y i64)) -> i64 (+ x y))\n(def main () -> i64 (+ (apply add2 (list 10 20)) (apply add2 5 (list 7))))\n"
-      "42")))
+      "42"))
+    (narrow-and-match-cases)))
