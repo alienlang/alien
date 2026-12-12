@@ -4554,17 +4554,11 @@ pub fn xa_air_opt_loop_try(kind: Val, hdrs: Val, fn_: Val, fx: Val, done: Val) -
         } else {
             al_or(
                 if al_truthy(&(bce)) {
-                    (
-                        bi.contains_key(concat(hn, "_lf0")) ||
-                        (bi.contains_key(concat(hn, "_lvd0")) || bi.contains_key(concat(hn, "_lve0")))
-                    )
+                    (bi.contains_key(concat(hn, "_lf0")) || bi.contains_key(concat(hn, "_lve0")))
                 } else {
                     None
                 },
-                || (
-                    al_eq(kind, sym("unroll")) &&
-                    (bi.contains_key(concat(hn, "_lu0")) || bi.contains_key(concat(hn, "_lvd0")))
-                )
+                || (al_eq(kind, sym("unroll")) && bi.contains_key(concat(hn, "_lu0")))
             )
         };
         let ls = fx[6].get(h);

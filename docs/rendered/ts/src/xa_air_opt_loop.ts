@@ -4618,18 +4618,8 @@ export function xaAirOptLoopTry(kind: unknown, hdrs: unknown, fn: unknown, fx: u
       done.has(key)
         ? true
         : al_or(
-          (
-            al_truthy(bce)
-              ? (
-                al_bool(bi.has((hn + "_lf0"))) ||
-                (al_bool(bi.has((hn + "_lvd0"))) || al_bool(bi.has((hn + "_lve0"))))
-              )
-              : null
-          ),
-          () => (
-            al_eq(kind, sym("unroll")) &&
-            (al_bool(bi.has((hn + "_lu0"))) || al_bool(bi.has((hn + "_lvd0"))))
-          )
+          (al_truthy(bce) ? (al_bool(bi.has((hn + "_lf0"))) || al_bool(bi.has((hn + "_lve0")))) : null),
+          () => (al_eq(kind, sym("unroll")) && al_bool(bi.has((hn + "_lu0"))))
         )
     );
     const ls = ((al_vec_ref(fx, 6n)).get(h) ?? null);

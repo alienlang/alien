@@ -6884,14 +6884,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_and(
             bce,
             [&]() -> AlVal {
-              return (al_has(bi, al_cat(hn, "_lf0")) ||
-                al_has(bi, al_cat(hn, "_lvd0")) ||
-                al_has(bi, al_cat(hn, "_lve0")));
+              return (al_has(bi, al_cat(hn, "_lf0")) || al_has(bi, al_cat(hn, "_lve0")));
             }
           ),
           [&]() -> AlVal {
-            return (al_eq(kind, al_sym("unroll")) &&
-              (al_has(bi, al_cat(hn, "_lu0")) || al_has(bi, al_cat(hn, "_lvd0"))));
+            return (al_eq(kind, al_sym("unroll")) && al_has(bi, al_cat(hn, "_lu0")));
           }
         );
       }
