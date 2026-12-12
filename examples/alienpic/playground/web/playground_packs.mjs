@@ -117,7 +117,7 @@ export function createPackManager({
   }
 
   /** Fetch, SHA-256 verify, and cache a named pack entry from manifest.json. */
-  async function loadPack(key, { onProgress = null, optional = false } = {}) {
+  async function loadPack(key, { onProgress = null, optional = false, preCacheCheck = null } = {}) {
     if (optional && framedReadOnly) {
       throw new Error("Optional pack downloads are disabled inside framed read-only preview. Open in a new tab.");
     }
@@ -167,15 +167,38 @@ export function createPackManager({
       throw new Error(`Pack ${entry.file} SHA-256 mismatch: got ${digest.slice(0, 12)}, expected ${entry.sha256.slice(0, 12)}`);
     }
 
+    // Re-authorize synchronously right before memCache.set (zero microtask yield when preCacheCheck is synchronous!),
+    // and handle Cache API authorization failures strictly outside the storage-quota try/catch so NO denial is ever swallowed!
+    if (typeof preCacheCheck === "function") {
+      const p1 = preCacheCheck();
+      if (p1 && typeof p1.then === "function") await p1;
+    }
+
     memCache.set(cacheKey, bytes);
     if (!framedReadOnly && cachesImpl) {
+      let cache = null;
       try {
-        const cache = await cachesImpl.open(CACHE_NAME);
-        await cache.put(url, new Response(bytes, {
-          headers: { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest },
-        }));
+        cache = await cachesImpl.open(CACHE_NAME);
       } catch {
-        // Ignore storage quota errors
+        cache = null;
+      }
+      if (cache) {
+        if (typeof preCacheCheck === "function") {
+          try {
+            const p2 = preCacheCheck();
+            if (p2 && typeof p2.then === "function") await p2;
+          } catch (authErr) {
+            memCache.delete(cacheKey);
+            throw authErr;
+          }
+        }
+        try {
+          await cache.put(url, new Response(bytes, {
+            headers: { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest },
+          }));
+        } catch {
+          // Ignore storage quota errors only (authorization already succeeded above)
+        }
       }
     }
     return { bytes, entry, fromCache: false };

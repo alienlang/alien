@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,470 public / 13,348 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,474 public / 13,352 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -701,9 +701,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienPic Playground:**
   - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`)
   - **Files:** 1
-  - **Public Theorems:** 30
-  - **Total Theorems:** 31
-  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` resource bounds (rows, cols, no-Cartesian joins, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, `opRevokedObjs` preservation, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
+  - **Public Theorems:** 34
+  - **Total Theorems:** 35
+  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` abstract model bounds (`<= 512` AST nodes, rows, cols, no-Cartesian joins with `<= 4,096` dim rows & `sr.rows * rightRowBytes <= 16 MiB`, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (`opRevokedObjs` & `opRevokedSlots` preservation) vs explicit operator reboot (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
 - **Typed Alien-S (Direct Extracted Leaves):**
   - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
   - **Files:** 9
@@ -713,8 +713,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **216**
-  - **Public Theorems:** **10,470**
-  - **Total Theorems:** **13,348**
+  - **Public Theorems:** **10,474**
+  - **Total Theorems:** **13,352**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

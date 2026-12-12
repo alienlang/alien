@@ -232,6 +232,7 @@ export function createLiveAlienPicHost({
   onRankFeed = null,
   onOpenAiPanel = null,
   onPrefillUpload = null,
+  onCheckDbRead = null,
   win = window,
   doc = document,
   measurer,
@@ -465,6 +466,7 @@ export function createLiveAlienPicHost({
           path: "/api/posts",
           contentType: mp.contentType,
           bodyBytes: mp.bodyBytes,
+          callerDomain: "alienpic-ui",
         });
         if (r.status === 201) {
           const j = JSON.parse(r.body);
@@ -512,39 +514,107 @@ export function createLiveAlienPicHost({
 
   let lastFeedQuery = "";
   let feedSeq = 0;
-  async function pushFeedToVm(query = lastFeedQuery) {
-    lastFeedQuery = query;
+  let explicitFilterInFlight = 0;
+  let backgroundRefreshInFlight = 0;
+  let pendingBackgroundRefresh = false;
+  async function pushFeedToVm(query = undefined, { callerDomain = "alienpic-ui", rankMode = null, beforeCommit = null, onCommit = null } = {}) {
+    const isExplicit = query !== undefined || rankMode !== null || onCommit !== null;
+    // Never let a background no-argument refresh supersede an in-flight explicit filter or rank-mode change;
+    // coalesce it into pendingBackgroundRefresh so it runs against the winning filter as soon as it settles!
+    if (!isExplicit && explicitFilterInFlight > 0) {
+      pendingBackgroundRefresh = true;
+      return { status: 200, applied: false, body: "" };
+    }
+    const effQuery = query !== undefined ? query : lastFeedQuery;
     const mySeq = ++feedSeq;
     const emit = syncEmit;
-    const r = await engine.request({ method: "GET", path: "/api/feed", query });
-    if (r.status !== 200 || !emit || mySeq !== feedSeq || syncEmit !== emit) return r;
-    const data = JSON.parse(r.body);
-    let posts = data.posts || [];
-    let scoreMap = null;
-    if (typeof onRankFeed === "function") {
-      try {
-        const ranked = await onRankFeed(posts, data);
-        if (ranked && Array.isArray(ranked.posts)) {
-          posts = ranked.posts;
-          scoreMap = ranked.scoreMap || null;
-        }
-      } catch { /* fall back to unranked order */ }
+    if (isExplicit) {
+      // If an explicit call supersedes an already-running background refresh, preserve the refresh obligation
+      // in case the explicit call fails authorization or aborts before committing!
+      if (backgroundRefreshInFlight > 0) pendingBackgroundRefresh = true;
+      explicitFilterInFlight++;
+    } else {
+      backgroundRefreshInFlight++;
     }
-    if (mySeq !== feedSeq || syncEmit !== emit) return r;
-    emit(1000000, data.total | 0, data.tx_id | 0, "");
-    for (let i = 0; i < posts.length; i++) {
-      const p = posts[i];
-      const ev = packFeedItemEvent(p);
-      emit(ev.a0, ev.a1, ev.a2, ev.str);
-      if (scoreMap && scoreMap.has(p.id)) {
-        emit(6000000, i, scoreMap.get(p.id) | 0, "");
+    try {
+      const r = await engine.request({ method: "GET", path: "/api/feed", query: effQuery, callerDomain });
+      if (r.status !== 200 || !emit || mySeq !== feedSeq || syncEmit !== emit) return { ...r, applied: false };
+      const data = JSON.parse(r.body);
+      const basePosts = data.posts || [];
+      let posts = basePosts;
+      let scoreMap = null;
+      let validateRankCommit = null;
+      if (typeof onRankFeed === "function") {
+        try {
+          const ranked = await onRankFeed(posts, data, callerDomain, rankMode);
+          if (ranked && ranked.denied) {
+            // Explicit rank-mode change fails closed on denial; ordinary feed refreshes gracefully fall back to unranked DB order!
+            if (rankMode !== null) {
+              return { ...r, status: 403, body: ranked.error || "ERR_CAP_DENIED", applied: false };
+            }
+          } else if (ranked && Array.isArray(ranked.posts)) {
+            posts = ranked.posts;
+            scoreMap = ranked.scoreMap || null;
+            validateRankCommit = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null;
+          }
+        } catch { /* fall back to unranked order */ }
+      }
+      if (mySeq !== feedSeq || syncEmit !== emit) return { ...r, applied: false };
+      // Validate ML authority & scoring-checkpoint FIRST (so any trap/fallback still passes through the final DB check right below!).
+      if (scoreMap !== null && validateRankCommit) {
+        const rankChk = validateRankCommit();
+        if (!rankChk || !rankChk.ok) {
+          if (rankMode !== null && rankChk?.denied) {
+            return { ...r, status: 403, body: rankChk.error || "ERR_CAP_DENIED", applied: false };
+          }
+          posts = basePosts;
+          scoreMap = null;
+        }
+      }
+      if (mySeq !== feedSeq || syncEmit !== emit) return { ...r, applied: false };
+      // Common synchronous DB read re-check for EVERY caller runs AFTER ranking validation/fallback, immediately before emit!
+      if (typeof onCheckDbRead === "function") {
+        const dbChk = onCheckDbRead(callerDomain);
+        if (dbChk && dbChk.ok === false) {
+          return { ...r, status: 403, body: dbChk.error || "ERR_CAP_DENIED", applied: false };
+        }
+      }
+      // Optional caller-specific synchronous zero-await authorization check immediately before committing query, mode, and VM feed!
+      if (typeof beforeCommit === "function") {
+        const chk = beforeCommit();
+        if (chk && chk.ok === false) {
+          return { ...r, status: 403, body: chk.error || "ERR_CAP_DENIED", applied: false };
+        }
+      }
+      if (mySeq !== feedSeq || syncEmit !== emit) return { ...r, applied: false };
+      // Emit VM feed FIRST; only commit remembered query & caller UI hooks after the VM accepts every emitted event!
+      emit(1000000, data.total | 0, data.tx_id | 0, "");
+      for (let i = 0; i < posts.length; i++) {
+        const p = posts[i];
+        const ev = packFeedItemEvent(p);
+        emit(ev.a0, ev.a1, ev.a2, ev.str);
+        if (scoreMap && scoreMap.has(p.id)) {
+          emit(6000000, i, scoreMap.get(p.id) | 0, "");
+        }
+      }
+      const label = scoreMap
+        ? `ML Ranked ${posts.length} posts (tx=#${data.tx_id})`
+        : `Synced ${posts.length} posts (tx=#${data.tx_id})`;
+      emit(3000000, posts.length, data.tx_id | 0, label);
+      lastFeedQuery = effQuery;
+      onCommit?.();
+      return { ...r, applied: true };
+    } finally {
+      if (isExplicit) {
+        explicitFilterInFlight--;
+        if (explicitFilterInFlight === 0 && pendingBackgroundRefresh) {
+          pendingBackgroundRefresh = false;
+          queueMicrotask(() => { pushFeedToVm().catch(() => {}); });
+        }
+      } else {
+        backgroundRefreshInFlight--;
       }
     }
-    const label = scoreMap
-      ? `ML Ranked ${posts.length} posts (tx=#${data.tx_id})`
-      : `Synced ${posts.length} posts (tx=#${data.tx_id})`;
-    emit(3000000, posts.length, data.tx_id | 0, label);
-    return r;
   }
 
   function syncThemeToVm(isLight) {
@@ -629,10 +699,10 @@ export function createLiveAlienPicHost({
           const query = qpos >= 0 ? rest.slice(qpos + 1) : "";
           if (method === "GET" && path === "/api/feed") {
             const r = await pushFeedToVm(query);
-            ctx.complete(r.status === 200 ? 0 : -1, r.status === 200 ? `Feed tx=#${r.txId}` : `HTTP ${r.status}`);
+            ctx.complete(r.applied ? 0 : -1, r.applied ? `Feed tx=#${r.txId}` : (r.status === 200 ? "Superseded" : `HTTP ${r.status}`));
             return;
           }
-          const r = await engine.request({ method, path, query });
+          const r = await engine.request({ method, path, query, callerDomain: "alienpic-ui" });
           if (r.status >= 200 && r.status < 300) {
             const body = JSON.parse(r.body);
             if (path.endsWith("/like") || path.endsWith("/bookmark")) {

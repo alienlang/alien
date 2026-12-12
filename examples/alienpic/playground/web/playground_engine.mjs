@@ -754,6 +754,7 @@ export async function createPlaygroundEngine({
     bodyBytes = null,
     useAuth = true,
     silent = false,
+    callerDomain = "workbench",
     _internalToken = null,
     skipReload = false,
     skipOsGate = false,
@@ -797,10 +798,27 @@ export async function createPlaygroundEngine({
         return entry;
       }
 
+      // Reload persisted DB bundle under the cross-tab Web Lock before any non-GET request so sibling tab commits are never clobbered!
+      if (!skipReload && !framedReadOnly && isMutVerb && !isInternalSession) {
+        const prevTx = lastTxId;
+        const prevInc = dbIncarnation;
+        await loadPersistedDb();
+        if (lastTxId !== prevTx || dbIncarnation !== prevInc) invalidateConfirmTokens();
+      }
+
+      // Run synchronous zero-yield capability gate AFTER any async persistence reload and IMMEDIATELY before backend_handle!
       if (!skipOsGate && !isInternalSession && osGate) {
-        const gateRes = requiresWrite
-          ? (osGate.checkDbWrite ? await osGate.checkDbWrite(`${method} ${path}`) : { ok: true })
-          : (osGate.checkDbRead ? await osGate.checkDbRead(`${method} ${path}`) : { ok: true });
+        const rawDom = callerDomain === undefined ? "workbench" : callerDomain;
+        const validDom = rawDom === "workbench" || rawDom === "alienpic-ui" || rawDom === "alienai";
+        let gateRes;
+        if (!validDom) {
+          gateRes = { ok: false, error: `ERR_UNKNOWN_DOMAIN: unsupported callerDomain '${String(rawDom)}'` };
+        } else {
+          const maybeGate = requiresWrite
+            ? (osGate.checkDbWrite ? osGate.checkDbWrite(`${method} ${path}`, rawDom) : { ok: true })
+            : (osGate.checkDbRead ? osGate.checkDbRead(`${method} ${path}`, rawDom) : { ok: true });
+          gateRes = (maybeGate && typeof maybeGate.then === "function") ? await maybeGate : maybeGate;
+        }
         if (gateRes && gateRes.ok === false) {
           const entry = {
             method,
@@ -821,16 +839,8 @@ export async function createPlaygroundEngine({
           return entry;
         }
       }
-
       const nowMs = Date.now();
       const nowUnix = Math.floor(nowMs / 1000);
-      // Reload persisted DB bundle under the cross-tab Web Lock before any non-GET request so sibling tab commits are never clobbered!
-      if (!skipReload && !framedReadOnly && isMutVerb && !isInternalSession) {
-        const prevTx = lastTxId;
-        const prevInc = dbIncarnation;
-        await loadPersistedDb();
-        if (lastTxId !== prevTx || dbIncarnation !== prevInc) invalidateConfirmTokens();
-      }
       while (reqTimestamps.length && nowMs - reqTimestamps[0] > 60000) reqTimestamps.shift();
       if (!silent) reqTimestamps.push(nowMs);
       const env = {
@@ -936,18 +946,19 @@ export async function createPlaygroundEngine({
   }
 
   /** Fetch up to 100 feed candidate posts with canonical raw caption_len + author_pop for ML scoring. */
-  async function getFeedCandidates({ world = "All", sort = "" } = {}) {
+  async function getFeedCandidates({ world = "All", sort = "", callerDomain = "workbench" } = {}) {
     const parts = ["candidates=1"];
     if (world && world !== "All") parts.push(`world=${encodeURIComponent(world)}`);
     if (sort) parts.push(`sort=${encodeURIComponent(sort)}`);
-    const r = await request({ method: "GET", path: "/api/feed", query: parts.join("&"), silent: true });
+    const r = await request({ method: "GET", path: "/api/feed", query: parts.join("&"), silent: true, callerDomain });
     if (r.status !== 200) return { ok: false, status: r.status, posts: [] };
     return { ok: true, ...JSON.parse(r.body), txId: r.txId };
   }
 
-  /** Create an immutable single-use full-argument confirmation record bound to exact action + full live context. */
-  function createPendingConfirmToken({ action, normalizedArgs, llmGenId, actingExplorer = "@explorer", aiGen = 1, uiGen = 1 }) {
+  /** Create an immutable single-use full-argument confirmation record bound to exact action + full live context (including AlienOS bootId). */
+  function createPendingConfirmToken({ action, normalizedArgs, llmGenId, actingExplorer = "@explorer", aiGen = 1, uiGen = 1, osBootId = null }) {
     const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const liveBoot = osBootId !== null ? Number(osBootId) : Number(osGate?.getBootId?.() ?? 1);
     const record = {
       nonce,
       action,
@@ -959,6 +970,7 @@ export async function createPlaygroundEngine({
       llmGenId: Number(llmGenId || 0),
       aiGen: Number(aiGen || 1),
       uiGen: Number(uiGen || 1),
+      osBootId: liveBoot,
       state: "PENDING",
       cancelled: false,
       used: false,
@@ -967,23 +979,25 @@ export async function createPlaygroundEngine({
     return record;
   }
 
-  /** Consume a single-use confirmation token only if it matches exact action, args, explorer, incarnation, backendRev, dbTx, and llmGenId. */
-  function consumeConfirmToken(nonce, { action, normalizedArgs, llmGenId, actingExplorer = "@explorer" }) {
+  /** Consume a single-use confirmation token only if it matches exact action, args, explorer, incarnation, backendRev, dbTx, osBootId, and llmGenId. */
+  function consumeConfirmToken(nonce, { action, normalizedArgs, llmGenId, actingExplorer = "@explorer", liveBootId = null }) {
     if (framedReadOnly) return { ok: false, error: "Framed read-only preview blocks mutating tool confirmations." };
     const rec = pendingConfirmTokens.get(nonce);
     if (!rec) return { ok: false, error: "Confirmation token not found or expired." };
     if (rec.used || rec.state === "CONSUMED") return { ok: false, error: "Confirmation token already consumed (replay blocked)." };
     if (rec.cancelled || rec.state !== "PENDING") return { ok: false, error: "Confirmation token was cancelled or is already executing." };
+    const curBoot = liveBootId !== null ? Number(liveBootId) : Number(osGate?.getBootId?.() ?? rec.osBootId);
     if (
       rec.action !== action ||
       rec.actingExplorer !== actingExplorer ||
       rec.llmGenId !== Number(llmGenId || 0) ||
+      rec.osBootId !== curBoot ||
       rec.dbTx !== lastTxId ||
       rec.dbIncarnation !== dbIncarnation ||
       rec.backendRev !== backendRev ||
       JSON.stringify(rec.normalizedArgs) !== JSON.stringify(normalizedArgs)
     ) {
-      return { ok: false, error: "Confirmation token mismatch (arguments or DB state changed since preview)." };
+      return { ok: false, error: "Confirmation token mismatch (arguments, OS boot, or DB state changed since preview)." };
     }
     rec.used = true;
     rec.state = "CONSUMED";
@@ -992,10 +1006,10 @@ export async function createPlaygroundEngine({
 
   /**
    * Atomically claim confirmation record, reload persisted DB ONCE inside withDbLock,
-   * revalidate full live context (cancellable through EXECUTING), derive+consume AlienOS one-shot cap,
+   * revalidate full live context (including live AlienOS bootId after the final await), derive+consume AlienOS one-shot cap,
    * and execute direct no-reload DB mutation!
    */
-  function executeConfirmedLike(nonce, { postId, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveLlmGenId = null } = {}) {
+  function executeConfirmedLike(nonce, { postId, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveLlmGenId = null, liveBootId = null } = {}) {
     if (framedReadOnly) return Promise.resolve({ ok: false, error: "Framed read-only preview blocks mutating tool confirmations." });
     const rec = pendingConfirmTokens.get(nonce);
     if (!rec) return Promise.resolve({ ok: false, error: "Confirmation token not found or expired." });
@@ -1014,6 +1028,8 @@ export async function createPlaygroundEngine({
       }
       const curLlmGen = liveLlmGenId !== null ? Number(liveLlmGenId) : Number(llmGenId || 0);
       const curAiGen = liveAiGen !== null ? Number(liveAiGen) : rec.aiGen;
+      // Re-read LIVE kernel bootId AFTER final await (not a stale pre-await snapshot!)
+      const curBoot = osGate?.getBootId ? Number(osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
       if (
         rec.cancelled ||
         rec.action !== "like_post" ||
@@ -1021,20 +1037,22 @@ export async function createPlaygroundEngine({
         rec.actingExplorer !== actingExplorer ||
         rec.llmGenId !== curLlmGen ||
         rec.aiGen !== curAiGen ||
+        rec.osBootId !== curBoot ||
         rec.dbTx !== lastTxId ||
         rec.dbIncarnation !== dbIncarnation ||
         rec.backendRev !== backendRev
       ) {
         rec.state = "STALE";
-        return { ok: false, error: "Confirmation invalidated: state, explorer, or generation changed before commit." };
+        return { ok: false, error: "Confirmation invalidated: state, OS boot, explorer, or generation changed before commit." };
       }
 
       // Optional AlienOS synchronous derive + atomic consume hook (zero await between cap_consume and backend_handle!)
       if (osGate?.authorizeConfirmedLike) {
         const capRes = osGate.authorizeConfirmedLike(rec);
-        if (!capRes || !capRes.ok) {
+        const postAuthBoot = osGate?.getBootId ? Number(osGate.getBootId()) : rec.osBootId;
+        if (!capRes || !capRes.ok || rec.cancelled || postAuthBoot !== rec.osBootId) {
           rec.state = "STALE";
-          return { ok: false, error: capRes?.error || "ERR_CAP_DENIED" };
+          return { ok: false, error: capRes?.ok ? "Confirmation invalidated: OS boot changed during authorization." : (capRes?.error || "ERR_CAP_DENIED") };
         }
       }
 
@@ -1061,7 +1079,7 @@ export async function createPlaygroundEngine({
   }
 
   /** Single-use confirmation executor for UI-only draft_caption (NEVER mints o_db WRITE!). */
-  function executeConfirmedDraft(nonce, { world, caption, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveUiGen = null } = {}) {
+  function executeConfirmedDraft(nonce, { world, caption, llmGenId, actingExplorer = "@explorer", liveAiGen = null, liveUiGen = null, liveBootId = null } = {}) {
     if (framedReadOnly) return { ok: false, error: "Framed read-only preview blocks mutating tool confirmations." };
     const rec = pendingConfirmTokens.get(nonce);
     if (!rec) return { ok: false, error: "Confirmation token not found or expired." };
@@ -1069,6 +1087,7 @@ export async function createPlaygroundEngine({
     if (rec.cancelled || rec.state !== "PENDING") return { ok: false, error: "Confirmation token cancelled or already executing." };
     const curAiGen = liveAiGen !== null ? Number(liveAiGen) : rec.aiGen;
     const curUiGen = liveUiGen !== null ? Number(liveUiGen) : rec.uiGen;
+    const curBoot = osGate?.getBootId ? Number(osGate.getBootId()) : (liveBootId !== null ? Number(liveBootId) : rec.osBootId);
     if (
       rec.action !== "draft_caption" ||
       rec.normalizedArgs?.world !== world ||
@@ -1076,16 +1095,18 @@ export async function createPlaygroundEngine({
       rec.actingExplorer !== actingExplorer ||
       rec.llmGenId !== Number(llmGenId || 0) ||
       rec.aiGen !== curAiGen ||
-      rec.uiGen !== curUiGen
+      rec.uiGen !== curUiGen ||
+      rec.osBootId !== curBoot
     ) {
       rec.state = "STALE";
-      return { ok: false, error: "Confirmation mismatch (arguments or UI generation changed)." };
+      return { ok: false, error: "Confirmation mismatch (arguments, OS boot, or UI generation changed)." };
     }
     if (osGate?.authorizeConfirmedDraft) {
       const capRes = osGate.authorizeConfirmedDraft(rec);
-      if (!capRes || !capRes.ok) {
+      const postAuthBoot = osGate?.getBootId ? Number(osGate.getBootId()) : rec.osBootId;
+      if (!capRes || !capRes.ok || rec.cancelled || postAuthBoot !== rec.osBootId) {
         rec.state = "STALE";
-        return { ok: false, error: capRes?.error || "ERR_CAP_DENIED" };
+        return { ok: false, error: capRes?.ok ? "Confirmation invalidated: OS boot changed during authorization." : (capRes?.error || "ERR_CAP_DENIED") };
       }
     }
     rec.used = true;

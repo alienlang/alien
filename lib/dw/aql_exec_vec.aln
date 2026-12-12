@@ -425,7 +425,9 @@
   (def- copy-flat-strs ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
                         (col c/DwColChunk) (acc (pvec str))) -> (pvec str)
     (cond
-      ((fx< r nr) (copy-flat-strs chs ci chi nc (fx+ r 1) nr col (pvec-push acc (c/dw-col-str-at col r))))
+      ((fx< r nr)
+       (let ((s (if (c/dw-valid-get (c/dw-col-valid col) r) (c/dw-col-str-at col r) "")))
+         (copy-flat-strs chs ci chi nc (fx+ r 1) nr col (pvec-push acc s))))
       ((fx>= (fx+ chi 1) nc) acc)
       (t (let* ((ch (pvec-ref chs (fx+ chi 1))))
            (copy-flat-strs chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) (pvec-ref (c/dwchunk-cols ch) ci) acc)))))
@@ -1162,6 +1164,13 @@
 
   (def- identity-proj-p ((proj (pvec i64)) (nc i64)) -> bool (dw-vec-identity-proj-p proj nc))
 
+  ;; Check whether any key in ht has duplicate build rows (ht-next[r] != 0); O(nrows) scan.
+  (def- ht-has-dups-p ((ht-next i32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (fx= (i32-vec-ref ht-next i) 0)) t)
+      (t (ht-has-dups-p ht-next (fx+ i 1) n))))
+
   ;; Evaluate a relational sub-plan into a columnar DwTable (returns nil when fallback to row-eval is needed).
   (def dw-vec-eval-table ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                          -> (res/Result (? c/DwTable) s/DwErr)
@@ -1230,17 +1239,28 @@
                                             (int-join-type-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) (pvec-ref rks 1))))))))
                        (if (not (and (int-join-type-p lty) (int-join-type-p rty) k2-ok))
                          (res/Ok nil)
-                         (let* ((ht (dw-vec-build-ht mrtbl rk))
-                                (lwork (dw-vec-collect-stripe-work mltbl nil)))
-                           (match (dw-vec-filter-work-slice lsc lwork nil 0 (pvec-len lwork))
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok litems)
-                              (let* ((jchs (if (fx= nk 1)
-                                             (dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems))
-                                             (dw-vec-probe-join-2k-slice ht lk (pvec-ref lks 1) (pvec-ref rks 1) litems 0 (pvec-len litems))))
-                                     (jsc (make-join-schema lsc rsc kind)))
-                                (res/Ok (chunks->table jsc jchs)))))))))))))))))
-      (_ (res/Ok nil))))
+                         (let* ((ms (s/dwexecconfig-max-steps cfg))
+                                (ltot (c/dwtable-total-rows mltbl))
+                                (rtot (c/dwtable-total-rows mrtbl)))
+                           ;; Total candidate pairs <= ltot (if right keys unique) or <= ltot * rtot (if dup keys).
+                           ;; Route to exact step-metering dw.exec_join whenever max-steps could possibly trigger!
+                           (if (and (fx> ms 0) (fx> ltot ms))
+                             (res/Ok nil)
+                             (let ((ht (dw-vec-build-ht mrtbl rk)))
+                               (if (and (fx> ms 0)
+                                        (ht-has-dups-p (dwvechashtable-ht-next ht) 0 (dwvechashtable-nrows ht))
+                                        (fx> rtot 0) (fx> ltot (fx/ ms rtot)))
+                                 (res/Ok nil)
+                                 (let ((lwork (dw-vec-collect-stripe-work mltbl nil)))
+                                   (match (dw-vec-filter-work-slice lsc lwork nil 0 (pvec-len lwork))
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok litems)
+                                      (let* ((jchs (if (fx= nk 1)
+                                                     (dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems))
+                                                     (dw-vec-probe-join-2k-slice ht lk (pvec-ref lks 1) (pvec-ref rks 1) litems 0 (pvec-len litems))))
+                                             (jsc (make-join-schema lsc rsc kind)))
+                                        (res/Ok (chunks->table jsc jchs)))))))))))))))))))))
+    (_ (res/Ok nil))))
 
   ;; Check whether all stripes of tbl have 0 NULLs on column ci (zone maps AND chunk validity bitmaps).
   (def- col-nonnull-stripes-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
@@ -1434,65 +1454,74 @@
             (star-str2-map-rows c0 c1 (fx+ i 1) nr (put seen k gid) (pvec-push keys kv)
                                 (i32-vec-set b2g i gid)))))))
 
-  ;; Walk ht-next chain for one matching left row (1:1 and 1:N) updating packed [cnt, sum, scnt] at 3*gid!
+  ;; Walk ht-next chain for one matching left row (1:1 and 1:N) updating packed [cnt, sum, scnt] at 3*gid and step counter at step-idx!
   (def- star-str2-chain ((ht-next i32-vec) (b2g i32-vec) (hd i64) (val-ok bool) (val i64)
-                         (acc !i64-vec)) -> !i64-vec
+                         (step-idx i64) (max-steps i64) (acc !i64-vec)) -> !i64-vec
     (if (fx= hd 0)
       acc
-      (let* ((br (fx- hd 1))
-             (nxt (i32-vec-ref ht-next br))
-             (off (fx* (i32-vec-ref b2g br) 3))
-             ((a1 !i64-vec) (i64-vec-set acc off (fx+ (i64-vec-ref acc off) 1)))
-             ((a2 !i64-vec)
-              (if val-ok
-                (let (((a1b !i64-vec) (i64-vec-set a1 (fx+ off 1) (fx+ (i64-vec-ref a1 (fx+ off 1)) val))))
-                  (i64-vec-set a1b (fx+ off 2) (fx+ (i64-vec-ref a1b (fx+ off 2)) 1)))
-                a1)))
-        (star-str2-chain ht-next b2g nxt val-ok val a2))))
+      (let* ((st1 (fx+ (i64-vec-ref acc step-idx) 1))
+             ((a0 !i64-vec) (i64-vec-set acc step-idx st1)))
+        (if (and (fx> max-steps 0) (fx> st1 max-steps))
+          a0
+          (let* ((br (fx- hd 1))
+                 (nxt (i32-vec-ref ht-next br))
+                 (off (fx* (i32-vec-ref b2g br) 3))
+                 ((a1 !i64-vec) (i64-vec-set a0 off (fx+ (i64-vec-ref a0 off) 1)))
+                 ((a2 !i64-vec)
+                  (if val-ok
+                    (let (((a1b !i64-vec) (i64-vec-set a1 (fx+ off 1) (fx+ (i64-vec-ref a1 (fx+ off 1)) val))))
+                      (i64-vec-set a1b (fx+ off 2) (fx+ (i64-vec-ref a1b (fx+ off 2)) 1)))
+                    a1)))
+            (star-str2-chain ht-next b2g nxt val-ok val step-idx max-steps a2))))))
 
   ;; Fast direct-array probe loop for non-null ChunkI64 left key & non-null ChunkI64 left sum column (0 boxing!).
   (def- star-str2-dir-i64 ((dhead i32-vec) (ht-next i32-vec) (b2g i32-vec) (bmin i64) (bmax i64)
                            (kd i64-vec) (vd i64-vec) (idx (? i32-vec)) (i i64) (n i64)
-                           (acc !i64-vec)) -> !i64-vec
-    (if (fx>= i n)
+                           (step-idx i64) (max-steps i64) (acc !i64-vec)) -> !i64-vec
+    (if (or (fx>= i n) (and (fx> max-steps 0) (fx> (i64-vec-ref acc step-idx) max-steps)))
       acc
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (k (i64-vec-ref kd r))
              (hd (if (and (fx>= k bmin) (fx<= k bmax)) (i32-vec-ref dhead (fx- k bmin)) 0)))
         (if (fx= hd 0)
-          (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n acc)
+          (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps acc)
           (let* ((br (fx- hd 1))
                  (nxt (i32-vec-ref ht-next br))
                  (v (i64-vec-ref vd r)))
             (if (fx= nxt 0)
-              (let* ((off (fx* (i32-vec-ref b2g br) 3))
-                     ((a1 !i64-vec) (i64-vec-set acc off (fx+ (i64-vec-ref acc off) 1)))
-                     ((a2 !i64-vec) (i64-vec-set a1 (fx+ off 1) (fx+ (i64-vec-ref a1 (fx+ off 1)) v)))
-                     ((a3 !i64-vec) (i64-vec-set a2 (fx+ off 2) (fx+ (i64-vec-ref a2 (fx+ off 2)) 1))))
-                (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n a3))
-              (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n
-                                 (star-str2-chain ht-next b2g hd t v acc))))))))
+              (let* ((st1 (fx+ (i64-vec-ref acc step-idx) 1))
+                     ((a0 !i64-vec) (i64-vec-set acc step-idx st1)))
+                (if (and (fx> max-steps 0) (fx> st1 max-steps))
+                  a0
+                  (let* ((off (fx* (i32-vec-ref b2g br) 3))
+                         ((a1 !i64-vec) (i64-vec-set a0 off (fx+ (i64-vec-ref a0 off) 1)))
+                         ((a2 !i64-vec) (i64-vec-set a1 (fx+ off 1) (fx+ (i64-vec-ref a1 (fx+ off 1)) v)))
+                         ((a3 !i64-vec) (i64-vec-set a2 (fx+ off 2) (fx+ (i64-vec-ref a2 (fx+ off 2)) 1))))
+                    (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps a3))))
+              (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps
+                                 (star-str2-chain ht-next b2g hd t v step-idx max-steps acc))))))))
 
   ;; General nullable/hash probe loop for one left chunk.
   (def- star-str2-gen-chunk ((ht DwVecHashTable) (b2g i32-vec) (kcol c/DwColChunk) (vcol c/DwColChunk)
-                             (idx (? i32-vec)) (i i64) (n i64) (acc !i64-vec)) -> !i64-vec
-    (if (fx>= i n)
+                             (idx (? i32-vec)) (i i64) (n i64) (step-idx i64) (max-steps i64)
+                             (acc !i64-vec)) -> !i64-vec
+    (if (or (fx>= i n) (and (fx> max-steps 0) (fx> (i64-vec-ref acc step-idx) max-steps)))
       acc
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (kv-ok (c/dw-valid-get (c/dw-col-valid kcol) r))
              (hd (if kv-ok (ht-lookup-head ht (c/dw-col-i64-at kcol r)) 0)))
         (if (fx= hd 0)
-          (star-str2-gen-chunk ht b2g kcol vcol idx (fx+ i 1) n acc)
+          (star-str2-gen-chunk ht b2g kcol vcol idx (fx+ i 1) n step-idx max-steps acc)
           (let* ((v-ok (c/dw-valid-get (c/dw-col-valid vcol) r))
                  (v (if v-ok (c/dw-col-i64-at vcol r) 0)))
-            (star-str2-gen-chunk ht b2g kcol vcol idx (fx+ i 1) n
-                                 (star-str2-chain (dwvechashtable-ht-next ht) b2g hd v-ok v acc)))))))
+            (star-str2-gen-chunk ht b2g kcol vcol idx (fx+ i 1) n step-idx max-steps
+                                 (star-str2-chain (dwvechashtable-ht-next ht) b2g hd v-ok v step-idx max-steps acc)))))))
 
   ;; Scan all surviving left chunks accumulating fused Star-Join + HashStr2 (COUNT(*), SUM(i64)) in-place!
   (def- star-str2-scan-items ((ht DwVecHashTable) (b2g i32-vec) (lk i64) (vc i64)
                               (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
-                              (acc !i64-vec)) -> i64-vec
-    (if (fx>= lo hi)
+                              (step-idx i64) (max-steps i64) (acc !i64-vec)) -> i64-vec
+    (if (or (fx>= lo hi) (and (fx> max-steps 0) (fx> (i64-vec-ref acc step-idx) max-steps)))
       acc
       (let* ((it (pvec-ref items lo))
              (ch (car it))
@@ -1512,10 +1541,10 @@
                        (vd (match vcol ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
                    (star-str2-dir-i64 (dwvechashtable-dir-head ht) (dwvechashtable-ht-next ht) b2g
                                       (dwvechashtable-bmin ht) (dwvechashtable-bmax ht)
-                                      kd vd idx 0 n acc)))
+                                      kd vd idx 0 n step-idx max-steps acc)))
                 (t
-                 (star-str2-gen-chunk ht b2g kcol vcol idx 0 n acc)))))
-        (star-str2-scan-items ht b2g lk vc items (fx+ lo 1) hi acc1))))
+                 (star-str2-gen-chunk ht b2g kcol vcol idx 0 n step-idx max-steps acc)))))
+        (star-str2-scan-items ht b2g lk vc items (fx+ lo 1) hi step-idx max-steps acc1))))
 
   ;; Finalize fused Star-Join + HashStr2 rows [gid..ng) emitting only groups with cnt > 0.
   (def- star-str2-finalize ((keys (pvec (pair s/DwVal s/DwVal))) (buf i64-vec)
@@ -1534,18 +1563,35 @@
                                             (s/DwValI64 c0)) sv)))
             (star-str2-finalize keys buf (fx+ i 1) ng (cons row acc)))))))
 
+  ;; Conservative max string byte length of one ChunkStrDict dictionary.
+  (def- star-col-max-len-dict ((dict (pvec str)) (i i64) (n i64) (mx i64)) -> i64
+    (if (fx>= i n) mx (let ((l (len (pvec-ref dict i)))) (star-col-max-len-dict dict (fx+ i 1) n (if (fx> l mx) l mx)))))
+
+  ;; Conservative expanded byte estimate for column ci across chunks [chi..nc) when flattened to ChunkStrView.
+  (def- star-col-flat-bytes-chunks ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (acc i64) (lim i64)) -> i64
+    (if (or (fx>= chi nc) (fx> acc lim)) acc
+      (let* ((ch (pvec-ref chs chi)) (nr (c/dwchunk-rows ch)) (col (pvec-ref (c/dwchunk-cols ch) ci))
+             (est (match col
+                    ((c/ChunkStrView _ blob _ _) (len blob))
+                    ((c/ChunkStrDict _ dict _) (fx* nr (star-col-max-len-dict dict 0 (pvec-len dict) 0)))
+                    (_ 0))))
+        (star-col-flat-bytes-chunks chs ci (fx+ chi 1) nc (fx+ acc est) lim))))
+
+  ;; Bound expanded right-side string bytes across stripes [si..ns) before flattening into the hash table.
+  (def- star-col-flat-bytes-stripes ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64) (acc i64) (lim i64)) -> i64
+    (if (or (fx>= si ns) (fx> acc lim)) acc
+      (let* ((chs (c/dwstripe-chunks (pvec-ref sts si)))
+             (acc1 (star-col-flat-bytes-chunks chs ci 0 (pvec-len chs) acc lim)))
+        (star-col-flat-bytes-stripes sts ci (fx+ si 1) ns acc1 lim))))
+
   ;; Verify every stripe's zone map on column vc is an IntZone within [-1e9, 1e9] (so 1e9 * 1e9 = 1e18 < 2^60).
   (def- star-str2-zones-bounded ((sts (pvec c/DwStripe)) (vc i64) (i i64) (ns i64)) -> bool
-    (if (fx>= i ns)
-      t
-      (let* ((zs (c/dwstripe-zones (pvec-ref sts i))))
-        (if (or (fx< vc 0) (fx>= vc (pvec-len zs)))
-          nil
+    (if (fx>= i ns) t
+      (let ((zs (c/dwstripe-zones (pvec-ref sts i))))
+        (if (or (fx< vc 0) (fx>= vc (pvec-len zs))) nil
           (match (pvec-ref zs vc)
             ((c/IntZone mn mx _ _ _)
-             (if (and (fx>= mn -1000000000) (fx<= mx 1000000000))
-               (star-str2-zones-bounded sts vc (fx+ i 1) ns)
-               nil))
+             (if (and (fx>= mn -1000000000) (fx<= mx 1000000000)) (star-str2-zones-bounded sts vc (fx+ i 1) ns) nil))
             (_ nil))))))
 
   ;; Zero-materialization fused Inner Star-Join + 2-Right-String-Key GROUP BY (COUNT(*), SUM(i64|i32))!
@@ -1557,12 +1603,14 @@
            (a0 (pvec-ref aggs 0)) (a1 (pvec-ref aggs 1))
            (vc (p/dwaggspec-col a1))
            (ltot (c/dwtable-total-rows ltbl))
-           (lsts (c/dwtable-stripes ltbl)))
+           (lsts (c/dwtable-stripes ltbl))
+           (max-steps (s/dwexecconfig-max-steps cfg)))
       (if (not (and (fx>= g0 ln) (fx>= g1 ln)
                     (match (p/dwaggspec-op a0) (p/AggCountStar t) (_ nil))
                     (match (p/dwaggspec-op a1) (p/AggSum t) (_ nil))
                     (null (p/dwaggspec-expr a1))
                     (fx>= vc 0) (fx< vc ln)
+                    (or (null lpred) (p/dw-pred-total-p lpred))
                     (int-join-type-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)))
                     (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) vc)) (s/DwI64 t) (s/DwI32 t) (_ nil))
                     (star-str2-zones-bounded lsts vc 0 (pvec-len lsts))))
@@ -1574,32 +1622,42 @@
              (res/Ok (cons nil nil))
              (let* ((rsc (c/dwtable-schema mrtbl))
                     (rn (s/dw-schema-col-count rsc))
-                    (rg0 (fx- g0 ln)) (rg1 (fx- g1 ln)))
-               (if (not (and (fx< rg0 rn) (fx< rg1 rn)
-                             (int-join-type-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk)))
-                             (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rg0)) (s/DwStrDict t) (s/DwStrView t) (_ nil))
-                             (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rg1)) (s/DwStrDict t) (s/DwStrView t) (_ nil))))
-                 (res/Ok (cons nil nil))
-                 (let* ((rkeep (pvec-push (pvec-push (pvec-empty) rg0) rg1))
-                        (ht (dw-vec-build-ht-cols mrtbl rk rkeep))
-                        (nr (dwvechashtable-nrows ht)))
-                   (cond
-                     ((fx= nr 0)
-                      (if (and (not (null lpred)) (not (p/dw-pred-total-p lpred)))
-                        (res/Ok (cons nil nil))
-                        (res/Ok (cons t nil))))
-                     ((or (fx> nr 65536) (fx> ltot (fx/ 1000000000 nr))) (res/Ok (cons nil nil)))
-                     (t
-                      (let* ((bcols (dwvechashtable-bcols ht))
-                             (mp (star-str2-map-rows (pvec-ref bcols rg0) (pvec-ref bcols rg1) 0 nr (map) (pvec-empty) (i32-vec-make nr 0)))
-                             (b2g (car mp)) (keys (cdr mp)) (ng (pvec-len keys))
-                             (work (dw-vec-collect-stripe-work ltbl lpred)))
-                        (match (dw-vec-filter-work-slice lsc work lpred 0 (pvec-len work))
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok items)
-                           (let ((buf (star-str2-scan-items ht b2g lk vc items 0 (pvec-len items)
-                                                            (i64-vec-make (fx* ng 3) 0))))
-                             (res/Ok (cons t (star-str2-finalize keys buf 0 ng nil))))))))))))))))))
+                    (rg0 (fx- g0 ln)) (rg1 (fx- g1 ln))
+                    (nr0 (c/dwtable-total-rows mrtbl))
+                    (rsts (c/dwtable-stripes mrtbl))
+                    (mem-cap (let ((mb (s/dwexecconfig-max-mem-bytes cfg))) (if (and (fx> mb 0) (fx< mb 16777216)) mb 16777216))))
+               (cond
+                 ((not (and (fx< rg0 rn) (fx< rg1 rn)
+                            (int-join-type-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk)))
+                            (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rg0)) (s/DwStrDict t) (s/DwStrView t) (_ nil))
+                            (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rg1)) (s/DwStrDict t) (s/DwStrView t) (_ nil))))
+                  (res/Ok (cons nil nil)))
+                 ((fx= nr0 0) (res/Ok (cons t nil)))
+                 ;; Enforce row ceiling, 61-bit sum ceiling, and fixed per-row/HT/accumulator (128 B/row) + 2x string bytes <= mem-cap BEFORE flattening mrtbl!
+                 ((or (fx> nr0 65536) (fx> ltot (fx/ 1000000000 nr0))) (res/Ok (cons nil nil)))
+                 ((let* ((rem (fx- mem-cap (fx* nr0 128))) (half (fx/ rem 2)))
+                    (if (fx< rem 0) t
+                      (let* ((b0 (star-col-flat-bytes-stripes rsts rg0 0 (pvec-len rsts) 0 half))
+                             (b1 (if (fx> b0 half) b0 (star-col-flat-bytes-stripes rsts rg1 0 (pvec-len rsts) b0 half))))
+                        (fx> b1 half))))
+                  (res/Ok (cons nil nil)))
+                 (t
+                  (let* ((rkeep (pvec-push (pvec-push (pvec-empty) rg0) rg1))
+                         (ht (dw-vec-build-ht-cols mrtbl rk rkeep))
+                         (nr (dwvechashtable-nrows ht))
+                         (bcols (dwvechashtable-bcols ht))
+                         (mp (star-str2-map-rows (pvec-ref bcols rg0) (pvec-ref bcols rg1) 0 nr (map) (pvec-empty) (i32-vec-make nr 0)))
+                         (b2g (car mp)) (keys (cdr mp)) (ng (pvec-len keys))
+                         (step-idx (fx* ng 3))
+                         (work (dw-vec-collect-stripe-work ltbl lpred)))
+                    (match (dw-vec-filter-work-slice lsc work lpred 0 (pvec-len work))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok items)
+                       (let ((buf (star-str2-scan-items ht b2g lk vc items 0 (pvec-len items)
+                                                        step-idx max-steps (i64-vec-make (fx+ step-idx 1) 0))))
+                         (if (and (fx> max-steps 0) (fx> (i64-vec-ref buf step-idx) max-steps))
+                           (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded"))
+                           (res/Ok (cons t (star-str2-finalize keys buf 0 ng nil)))))))))))))))))
 
   ;; Try zero-materialization fused Star-Join + DirectArray Group-By at T=1!
   (def- try-vec-star-join-agg ((cfg s/DwExecConfig) (tables (map str c/DwTable))
@@ -1624,6 +1682,9 @@
                           (match (p/dwaggspec-op a1) (p/AggSum t) (_ nil))
                           (null (p/dwaggspec-expr a1))
                           (fx>= (p/dwaggspec-col a1) 0) (fx< (p/dwaggspec-col a1) ln)
+                          (or (null lpred) (p/dw-pred-total-p lpred))
+                          (let ((ms (s/dwexecconfig-max-steps cfg)))
+                            (or (fx<= ms 0) (fx<= (c/dwtable-total-rows ltbl) ms)))
                           (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)) (s/DwI64 t) (s/DwTsUs t) (_ nil))
                           (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) (p/dwaggspec-col a1))) (s/DwF64 t) (_ nil))
                           (col-nonnull-stripes-p (c/dwtable-stripes ltbl) lk 0 (pvec-len (c/dwtable-stripes ltbl)))

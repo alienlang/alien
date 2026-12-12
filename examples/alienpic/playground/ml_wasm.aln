@@ -12,6 +12,7 @@
 (import crypto :as crypto)
 (import json :as json)
 (import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
 (import alnm_codec :as alnm)
 
 ;; Hard request envelope cap (16 MiB).
@@ -126,7 +127,7 @@
                          (if (or (fx<= elen 0) (fx> elen 3) (not (m-digits-p tok es n)))
                            (cons nil 0.0)
                            (let ((ev (m-parse-uint tok es n 0)))
-                             (if (fx> ev 38)
+                             (if (fx> ev 308)
                                (cons nil 0.0)
                                (cons t (f64* mant (mp/pow 10.0 (f64 (if eneg (fx- 0 ev) ev))))))))))))
               (cond
@@ -315,8 +316,15 @@
            (t (res/Err (cat "model.aln: unknown directive :" k)))))))
     (_ (res/Err "model.aln: each directive must be (:key val)"))))
 
-;; Fold all (:key val) clauses inside (ml-model ...).
-(def- parse-spec-clauses ((cls (list MExpr)) (sp ModelSpec)) -> (res/Result ModelSpec str)
+;; Extract normalized directive keyword from a (:key val) clause, or "" if malformed.
+(def- clause-key ((cl MExpr)) -> str
+  (match cl
+    ((MList xs)
+     (if (and (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs)))) (kw-name (car xs)) ""))
+    (_ "")))
+
+;; Fold all (:key val) clauses inside (ml-model ...), rejecting duplicate directives.
+(def- parse-spec-clauses ((cls (list MExpr)) (sp ModelSpec) (seen (map str bool))) -> (res/Result ModelSpec str)
   (if (null cls)
     (let ((arch (modelspec-arch sp))
           (hs (modelspec-hidden-dims sp)))
@@ -326,25 +334,30 @@
         ((and (equal arch "linear") (not (null hs)))
          (res/Err "model.aln: linear arch requires empty :hidden-dims ()"))
         (t (res/Ok sp))))
-    (match (apply-spec-clause sp (car cls))
-      ((res/Err e) (res/Err e))
-      ((res/Ok sp2) (parse-spec-clauses (cdr cls) sp2)))))
+    (let ((k (clause-key (car cls))))
+      (if (and (fx> (len k) 0) (has seen k))
+        (res/Err (cat "model.aln: duplicate directive :" k))
+        (match (apply-spec-clause sp (car cls))
+          ((res/Err e) (res/Err e))
+          ((res/Ok sp2) (parse-spec-clauses (cdr cls) sp2 (if (fx> (len k) 0) (put seen k t) seen))))))))
 
-;; Parse and validate model.aln source text.
+;; Parse and validate model.aln source text (requiring exactly one top-level (ml-model ...) form).
 (def- parse-model-spec ((src str)) -> (res/Result ModelSpec str)
   (if (fx> (len src) 16384)
     (res/Err "model.aln exceeds 16 KiB limit")
     (match (m-parse-all src 0 (len src) nil)
       ((res/Err e) (res/Err e))
       ((res/Ok forms)
-       (if (null forms)
-         (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")
-         (match (car forms)
-           ((MList xs)
-            (if (and (pairp xs) (match (car xs) ((MSym h) (equal h "ml-model")) (_ nil)))
-              (parse-spec-clauses (cdr xs) (default-model-spec))
-              (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")))
-           (_ (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form"))))))))
+       (cond
+         ((null forms) (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form"))
+         ((not (null (cdr forms))) (res/Err "model.aln allows only a single top-level (ml-model ...) form"))
+         (t
+          (match (car forms)
+            ((MList xs)
+             (if (and (pairp xs) (match (car xs) ((MSym h) (equal h "ml-model")) (_ nil)))
+               (parse-spec-clauses (cdr xs) (default-model-spec) (map))
+               (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")))
+            (_ (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Flat f32-vec Forward, Exact Reverse-Mode AD, AdamW/SGD & Weight Init
@@ -562,36 +575,168 @@
     (let (((o1 !f32-vec) (copy-row-slice src (fx+ (fx* r dtot) col-off) out (fx* r w) 0 w)))
       (split-rows src dtot col-off w (fx+ r 1) nb o1))))
 
+;; Numerically accurate log(1 + u) for u >= 0 (avoids catastrophic cancellation for small u = exp(-|x|)).
+(def- log1p-pos ((u f64)) -> f64
+  (if (f64< u 1e-7)
+    (f64- u (f64* 0.5 (f64* u u)))
+    (mp/log (f64+ 1.0 u))))
+
+;; Numerically exact softplus(z) = log(1 + exp(z)) without saturation loss.
+(def- softplus-f64 ((z f64)) -> f64
+  (if (not (f64< z 0.0))
+    (f64+ z (log1p-pos (mp/exp (f64- 0.0 z))))
+    (log1p-pos (mp/exp z))))
+
 ;; Numerically stable sigmoid(x).
 (def- sigmoid-f64 ((x f64)) -> f64
   (if (not (f64< x 0.0))
     (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x))))
     (let ((ex (mp/exp x))) (f64/ ex (f64+ 1.0 ex)))))
 
-;; Stable mean BCE-with-logits loss + exact dLogits = (sigmoid(x) - y) / N.
+;; Exact sign-aware BCE-with-logits loss (y in {0, 1}), avoiding zeroing small residuals at large |x|.
+;; For y=1: loss = softplus(-x); for y=0: loss = softplus(x).
+(def- bce-loss-one ((x f64) (y f64)) -> f64
+  (if (not (f64< y 0.5))
+    (softplus-f64 (f64- 0.0 x))
+    (softplus-f64 x)))
+
+;; Exact sign-aware BCE-with-logits gradient (y in {0, 1}): -sigmoid(-x) for y=1, sigmoid(x) for y=0.
+(def- bce-grad-one ((x f64) (y f64)) -> f64
+  (if (not (f64< y 0.5))
+    (f64- 0.0 (sigmoid-f64 (f64- 0.0 x)))
+    (sigmoid-f64 x)))
+
+;; Stable mean BCE-with-logits loss + exact sign-aware dLogits = (sigmoid(x) - y) / N.
+;; Fails closed (returning NaN loss) if any forward logit overflowed f32 to +/-Inf or NaN.
 (def- bce-loss-grad-loop ((logits f32-vec) (targets f32-vec) (i i64) (n i64) (inv-n f64)
                           (lsum f64) (dg !f32-vec)) -> (pair f64 f32-vec)
   (if (fx>= i n)
     (cons (f64* lsum inv-n) dg)
-    (let* ((x (f32-vec-ref logits i))
-           (y (f32-vec-ref targets i))
-           (ax (if (f64< x 0.0) (f64- 0.0 x) x))
-           (pos-x (if (f64> x 0.0) x 0.0))
-           (li (f64+ (f64- pos-x (f64* x y)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 ax))))))
-           (g (f64* (f64- (sigmoid-f64 x) y) inv-n)))
-      (bce-loss-grad-loop logits targets (fx+ i 1) n inv-n (f64+ lsum li) (f32-vec-set dg i g)))))
+    (let ((x (f32-vec-ref logits i)))
+      (if (not (alnm/f32-finite-p x))
+        (cons (f64/ 0.0 0.0) dg)
+        (let* ((y (f32-vec-ref targets i))
+               (li (bce-loss-one x y))
+               (g (f64* (bce-grad-one x y) inv-n)))
+          (bce-loss-grad-loop logits targets (fx+ i 1) n inv-n (f64+ lsum li) (f32-vec-set dg i g)))))))
 
-;; Apply 1-step AdamW (m0=0, v0=0, b1=0.9, b2=0.999, eps=1e-8, wd=0.001) matching ml.optim/adamw-step.
-(def- adamw-vec-loop ((p f32-vec) (g f32-vec) (lr f64) (decay f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
-  (if (fx>= i n) out
-    (let* ((pv (f32-vec-ref p i))
+;; Byte-wise lexicographical string comparison (a < b).
+(def- str-lt-lp ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< na nb))
+    ((fx>= i nb) nil)
+    ((fx= (byte a i) (byte b i)) (str-lt-lp a b (fx+ i 1) na nb))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; Canonical lexicographical insertion sort of tensor key names (deterministic ALNO1 optimizer state layout).
+(def- ins-str-sorted ((s str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) (list s))
+    ((str-lt-lp s (car xs) 0 (len s) (len (car xs))) (cons s xs))
+    (t (cons (car xs) (ins-str-sorted s (cdr xs))))))
+
+;; Sort a list of strings in ascending lexicographical order.
+(def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-str-list (cdr xs) (ins-str-sorted (car xs) acc))))
+
+;; Sum total parameter count across ordered keys ks.
+(def- sum-param-numel ((ks (list str)) (ps (map str alnm/AlnmTensor)) (acc i64)) -> i64
+  (if (null ks) acc
+    (sum-param-numel (cdr ks) ps (fx+ acc (f32-vec-len (alnm/alnmtensor-data (get ps (car ks))))))))
+
+;; Encode u32 little-endian helper into strbuf.
+(def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+    (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+;; Pack an f32-vec [0..n) as little-endian IEEE binary32 bytes into strbuf.
+(def- push-f32-vec-le ((v f32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-f32-vec-le v (fx+ i 1) n (push-u32-le sb (bc/f32-to-bits (f32-vec-ref v i))))))
+
+;; Unpack n little-endian IEEE binary32 values from bs[off..] into f32-vec, verifying finiteness (and >= 0 when nonneg).
+(def- unpack-f32-vec-le ((bs str) (off i64) (i i64) (n i64) (nonneg bool) (out !f32-vec)) -> (res/Result f32-vec str)
+  (if (fx>= i n)
+    (res/Ok out)
+    (let* ((bits (bytes-u32-at bs (fx+ off (fx* i 4))))
+           (x (bc/bits-to-f32 bits)))
+      (if (or (not (alnm/f32-finite-p x)) (and nonneg (f64< x 0.0)))
+        (res/Err "ml_train_step: non-finite or negative optimizer moment in opt_state_b64")
+        (unpack-f32-vec-le bs off (fx+ i 1) n nonneg (f32-vec-set out i x))))))
+
+;; Pack a list of f32-vecs as contiguous little-endian IEEE binary32 bytes into strbuf.
+(def- push-f32-list-le ((vs (list f32-vec)) (sb !strbuf)) -> !strbuf
+  (if (null vs) sb
+    (let ((v (car vs)))
+      (push-f32-list-le (cdr vs) (push-f32-vec-le v 0 (f32-vec-len v) sb)))))
+
+;; Check finiteness of every f32-vec in a list.
+(def- f32-list-finite-p ((vs (list f32-vec))) -> bool
+  (if (null vs) t
+    (let ((v (car vs)))
+      (if (f32-vec-finite-p v 0 (f32-vec-len v)) (f32-list-finite-p (cdr vs)) nil))))
+
+;; Encode ALNO1 binary optimizer state: "ALNO" (4B) + step:u32 + n_params:u32 + m[n]:f32 + v[n]:f32.
+(def- encode-alno1 ((step i64) (total i64) (ms (list f32-vec)) (vs (list f32-vec))) -> str
+  (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 12 (fx* total 8))) "ALNO"))
+         ((s1 !strbuf) (push-u32-le s0 step))
+         ((s2 !strbuf) (push-u32-le s1 total))
+         ((s3 !strbuf) (push-f32-list-le ms s2))
+         ((s4 !strbuf) (push-f32-list-le vs s3)))
+    (strbuf-to-str s4)))
+
+;; Decode optional ALNO1 base64 optimizer state (empty => fresh step=0, zero m/v), verifying exact length & finiteness.
+(def- decode-alno1 ((b64 str) (total i64)) -> (res/Result (vec any) str)
+  (if (fx= (len b64) 0)
+    (res/Ok (vec 0 (f32-vec-make total 0.0) (f32-vec-make total 0.0)))
+    (match (crypto/base64-decode b64)
+      ((res/Err e) (res/Err (cat "ml_train_step: invalid opt_state_b64: " e)))
+      ((res/Ok bs)
+       (let ((want-len (fx+ 12 (fx* total 8))))
+         (cond
+           ((not (fx= (len bs) want-len))
+            (res/Err "ml_train_step: opt_state_b64 length does not match model parameter count"))
+           ((not (equal (sub bs 0 4) "ALNO"))
+            (res/Err "ml_train_step: opt_state_b64 magic mismatch"))
+           (t
+            (let ((st (bytes-u32-at bs 4))
+                  (np (bytes-u32-at bs 8)))
+              (if (or (not (fx= np total)) (fx< st 0) (fx>= st 1000000000))
+                (res/Err "ml_train_step: opt_state_b64 step or param count mismatch")
+                (match (unpack-f32-vec-le bs 12 0 total nil (f32-vec-make total 0.0))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok mv)
+                   (match (unpack-f32-vec-le bs (fx+ 12 (fx* total 4)) 0 total t (f32-vec-make total 0.0))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok vv) (res/Ok (vec st mv vv)))))))))))))))
+
+;; Apply stateful AdamW step t (b1=0.9, b2=0.999, eps=1e-8, wd=0.001) for one tensor slice [off..off+n).
+(def- adamw-vec-stateful ((p f32-vec) (g f32-vec) (min-v f32-vec) (vin-v f32-vec)
+                          (lr f64) (decay f64) (bc1 f64) (sv-bc2 f64)
+                          (off i64) (i i64) (n i64)
+                          (pout !f32-vec) (mout !f32-vec) (vout !f32-vec)) -> (vec f32-vec)
+  (if (fx>= i n)
+    (vec pout mout vout)
+    (let* ((idx (fx+ off i))
+           (pv (f32-vec-ref p i))
            (gv (f32-vec-ref g i))
-           (m1 (f64* 0.1 gv))
-           (v1 (f64* (f64* 0.001 gv) gv))
-           (m-hat (f64/ m1 0.1))
-           (sv-hat (f64/ (f64sqrt v1) (f64sqrt 0.001)))
-           (np (f64- (f64* pv decay) (f64* lr (f64/ m-hat (f64+ sv-hat 1e-8))))))
-      (adamw-vec-loop p g lr decay (fx+ i 1) n (f32-vec-set out i np)))))
+           (m0 (f32-vec-ref min-v idx))
+           (v0 (f32-vec-ref vin-v idx))
+           (m1 (f64+ (f64* 0.9 m0) (f64* 0.1 gv)))
+           (v1 (f64+ (f64* 0.999 v0) (f64* (f64* 0.001 gv) gv)))
+           (m-hat (f64/ m1 bc1))
+           (sv-hat (f64/ (f64sqrt v1) sv-bc2))
+           (np (f64- (f64* pv decay) (f64* lr (f64/ m-hat (f64+ sv-hat 1e-8)))))
+           ((p1 !f32-vec) (f32-vec-set pout i np))
+           ((m2 !f32-vec) (f32-vec-set mout i m1))
+           ((v2 !f32-vec) (f32-vec-set vout i v1)))
+      (adamw-vec-stateful p g min-v vin-v lr decay bc1 sv-bc2 off (fx+ i 1) n p1 m2 v2))))
+
+;; Copy slice [off..off+n) of src into a fresh f32-vec.
+(def- copy-f32-slice ((src f32-vec) (off i64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out (copy-f32-slice src off (fx+ i 1) n (f32-vec-set out i (f32-vec-ref src (fx+ off i))))))
 
 ;; Apply 1-step SGD (momentum=0.0, wd=0.0001) matching ml.optim/sgd-step.
 (def- sgd-vec-loop ((p f32-vec) (g f32-vec) (lr f64) (wd f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
@@ -601,23 +746,34 @@
            (np (f64- pv (f64* lr (f64+ gv (f64* wd pv))))))
       (sgd-vec-loop p g lr wd (fx+ i 1) n (f32-vec-set out i np)))))
 
-;; Update every parameter in param map ps using matching gradient in gs (adamw | sgd).
+;; Update every parameter in sorted key order ks using matching gradient in gs, returning (new-ts, m-slices, v-slices).
 (def- apply-opt-map ((ks (list str)) (ps (map str alnm/AlnmTensor)) (gs (map str f32-vec))
-                     (opt-name str) (lr f64) (acc (list alnm/AlnmTensor))) -> (list alnm/AlnmTensor)
+                     (opt-name str) (lr f64) (bc1 f64) (sv-bc2 f64) (off i64)
+                     (min-v f32-vec) (vin-v f32-vec)
+                     (acc-t (list alnm/AlnmTensor)) (acc-m (list f32-vec)) (acc-v (list f32-vec))) -> (vec any)
   (if (null ks)
-    (reverse acc)
+    (vec (reverse acc-t) (reverse acc-m) (reverse acc-v))
     (let* ((k (car ks))
            (t0 (get ps k))
            (pv (alnm/alnmtensor-data t0))
-           (n (f32-vec-len pv))
-           (nv (if (has gs k)
-                 (let ((gv (get gs k)))
-                   (if (equal opt-name "sgd")
-                     (sgd-vec-loop pv gv lr 0.0001 0 n (f32-vec-make n 0.0))
-                     (adamw-vec-loop pv gv lr (f64- 1.0 (f64* lr 0.001)) 0 n (f32-vec-make n 0.0))))
-                 pv)))
-      (apply-opt-map (cdr ks) ps gs opt-name lr
-        (cons (alnm/make-alnmtensor k (alnm/ALNM-DTYPE-F32) (alnm/alnmtensor-dims t0) nv) acc)))))
+           (n (f32-vec-len pv)))
+      (if (not (has gs k))
+        (apply-opt-map (cdr ks) ps gs opt-name lr bc1 sv-bc2 (fx+ off n) min-v vin-v
+          (cons (alnm/make-alnmtensor k (alnm/ALNM-DTYPE-F32) (alnm/alnmtensor-dims t0) pv) acc-t)
+          (cons (copy-f32-slice min-v off 0 n (f32-vec-make n 0.0)) acc-m)
+          (cons (copy-f32-slice vin-v off 0 n (f32-vec-make n 0.0)) acc-v))
+        (let ((gv (get gs k)))
+          (if (equal opt-name "sgd")
+            (let ((nv (sgd-vec-loop pv gv lr 0.0001 0 n (f32-vec-make n 0.0))))
+              (apply-opt-map (cdr ks) ps gs opt-name lr bc1 sv-bc2 (fx+ off n) min-v vin-v
+                (cons (alnm/make-alnmtensor k (alnm/ALNM-DTYPE-F32) (alnm/alnmtensor-dims t0) nv) acc-t)
+                acc-m acc-v))
+            (let ((r (adamw-vec-stateful pv gv min-v vin-v lr (f64- 1.0 (f64* lr 0.001)) bc1 sv-bc2 off 0 n
+                       (f32-vec-make n 0.0) (f32-vec-make n 0.0) (f32-vec-make n 0.0))))
+              (apply-opt-map (cdr ks) ps gs opt-name lr bc1 sv-bc2 (fx+ off n) min-v vin-v
+                (cons (alnm/make-alnmtensor k (alnm/ALNM-DTYPE-F32) (alnm/alnmtensor-dims t0) (at r 0)) acc-t)
+                (cons (at r 1) acc-m)
+                (cons (at r 2) acc-v)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. DCNv2 / MLP / Linear Forward & Exact Reverse-Mode Training Helpers
@@ -851,15 +1007,28 @@
         (tensors-finite-p (cdr ts))
         nil))))
 
-;; Validate one 11-column feature+label JSON row for length >= 11 and finite f32-range numeric entries.
+;; True iff x is finite AND representable as a finite IEEE binary32 float (|x| <= FLT_MAX).
+(def- f32-representable-p ((x f64)) -> bool
+  (and (alnm/f32-finite-p x)
+       (not (f64> x 3.4028234663852886e38))
+       (not (f64< x -3.4028234663852886e38))))
+
+;; True iff y is strictly a binary classification label (0 or 1).
+(def- binary-label-p ((y f64)) -> bool
+  (or (f64= y 0.0) (f64= y 1.0)))
+
+;; Validate one 11-column feature+label JSON row: cols 0..7 finite within f32 range, cols 8..10 strictly binary {0, 1}.
 (def- row11-finite-p ((r any) (j i64)) -> bool
   (cond
     ((fx>= j 11) t)
     (t
      (let ((x (at r j)))
-       (if (and (or (f64p x) (fixnump x)) (alnm/f32-finite-p (jnum x)))
-         (row11-finite-p r (fx+ j 1))
-         nil)))))
+       (if (not (or (f64p x) (fixnump x)))
+         nil
+         (let ((v (jnum x)))
+           (if (if (fx< j 8) (f32-representable-p v) (binary-label-p v))
+             (row11-finite-p r (fx+ j 1))
+             nil)))))))
 
 ;; Validate all JSON training/eval rows before allocating or running forward/backward math.
 (def- rows-finite-p ((rows any) (i i64) (n i64)) -> bool
@@ -945,17 +1114,16 @@
   (if (fx< i 0) acc
     (f32-col-list v stride off (fx- i 1) (cons (f32-vec-ref v (fx+ (fx* i stride) off)) acc))))
 
-;; Compute accuracy@0.5 and mean BCE logloss over predicted probabilities and binary labels.
-(def- eval-metrics-loop ((ps (list f64)) (ys (list f64)) (n i64) (ok i64) (ll f64)) -> (pair f64 f64)
-  (if (or (null ps) (null ys))
+;; Compute accuracy@0.5 (logit >= 0) and exact mean BCE-with-logits logloss directly from raw logits (zero sigmoid saturation!).
+(def- eval-metrics-logits-loop ((ls (list f64)) (ys (list f64)) (n i64) (ok i64) (ll f64)) -> (pair f64 f64)
+  (if (or (null ls) (null ys))
     (let ((d (if (fx> n 0) (f64 n) 1.0)))
       (cons (f64/ (f64 ok) d) (f64/ ll d)))
-    (let* ((p0 (car ps))
-           (p (cond ((f64< p0 1e-6) 1e-6) ((f64> p0 0.999999) 0.999999) (t p0)))
+    (let* ((x (car ls))
            (y (car ys))
-           (hit (if (or (and (not (f64< p 0.5)) (not (f64< y 0.5))) (and (f64< p 0.5) (f64< y 0.5))) 1 0))
-           (loss (f64- 0.0 (f64+ (f64* y (mp/log p)) (f64* (f64- 1.0 y) (mp/log (f64- 1.0 p)))))))
-      (eval-metrics-loop (cdr ps) (cdr ys) (fx+ n 1) (fx+ ok hit) (f64+ ll loss)))))
+           (hit (if (or (and (not (f64< x 0.0)) (not (f64< y 0.5))) (and (f64< x 0.0) (f64< y 0.5))) 1 0))
+           (loss (bce-loss-one x y)))
+      (eval-metrics-logits-loop (cdr ls) (cdr ys) (fx+ n 1) (fx+ ok hit) (f64+ ll loss)))))
 
 ;; Compute heuristic baseline scores: eng = 0.5*freshness + 0.5*prior_likes_log, vir = 0.5*prior_likes_log + 0.5*pop.
 (def- baseline-scores-loop ((rows any) (i i64) (n i64) (ae (list f64)) (av (list f64)))
@@ -1094,7 +1262,33 @@
               ",\"meta\":" (alnm/alnmpack-meta-json pk) "}")
          out-buf out-cap)))))
 
-;; Initialize a fresh ALNM1 kind=1 pack from model.aln source + frozen world_priors JSON.
+;; Validate & canonically re-serialize world_priors JSON string (fail-closed on invalid JSON or values outside [0, 1]).
+(def- sanitize-priors-loop ((ks (list str)) (mp (map str any)) (first bool) (sb !strbuf)) -> (res/Result str str)
+  (if (null ks)
+    (res/Ok (strbuf-to-str (strbuf-push-byte! sb 125)))
+    (let* ((k (car ks))
+           (v (get mp k)))
+      (if (not (or (f64p v) (fixnump v)))
+        (res/Err "ml_init_pack: world_priors values must be numbers in [0, 1]")
+        (let ((fv (jnum v)))
+          (if (or (not (alnm/f32-finite-p fv)) (f64< fv 0.0) (f64> fv 1.0))
+            (res/Err "ml_init_pack: world_priors values must be finite in [0, 1]")
+            (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                   ((s2 !strbuf) (strbuf-push-str! s1 (cat (json/quote-str k) ":" (str fv)))))
+              (sanitize-priors-loop (cdr ks) mp nil s2))))))))
+
+;; Parse and canonically re-serialize world_priors JSON string, rejecting invalid JSON or out-of-range values.
+(def- parse-and-validate-priors ((s str)) -> (res/Result str str)
+  (let* ((js (if (fx= (len s) 0)
+               "{\"Europa\":0.5,\"Mars\":0.5,\"Kepler\":0.5,\"Pandora\":0.5,\"Titan\":0.5,\"Gliese\":0.5}"
+               s))
+         (pr (json/parse-unique js)))
+    (if (or (not (car pr)) (not (mapp (cdr pr))))
+      (res/Err "ml_init_pack: world_priors_json must be a valid JSON object")
+      (let ((mp (cdr pr)))
+        (sanitize-priors-loop (sort-str-list (map-keys mp) nil) mp t (strbuf-push-byte! (strbuf-new 128) 123))))))
+
+;; Initialize a fresh ALNM1 kind=1 pack from model.aln source + validated world_priors JSON.
 (def ml-init-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len 65536) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -1103,25 +1297,33 @@
         (write-out (err-json "ml_init_pack: invalid JSON") out-buf out-cap)
         (let* ((obj (cdr pr))
                (src (json/json-get-str obj "model_src" ""))
-               (priors-js (json/json-get-str obj "world_priors_json"
-                            "{\"Europa\":0.5,\"Mars\":0.5,\"Kepler\":0.5,\"Pandora\":0.5,\"Titan\":0.5,\"Gliese\":0.5}"))
+               (has-wp (has obj "world_priors_json"))
+               (wp-raw (if has-wp (get obj "world_priors_json") ""))
                (seed (json/json-get-int obj "seed" 42)))
-          (match (parse-model-spec src)
-            ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-            ((res/Ok sp)
-             (let* ((arch (modelspec-arch sp))
-                    (xl (modelspec-cross-layers sp))
-                    (edims (modelspec-hidden-dims sp))
-                    (vdims (list 12 6))
-                    (ts (init-all-tensors arch xl edims vdims seed))
-                    (mjs (make-recsys-meta-json arch xl edims vdims priors-js (modelspec-feat-mask sp)))
-                    (raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) mjs ts)))
-               (write-out
-                 (cat "{\"ok\":true,\"pack_b64\":" (json/quote-str (crypto/base64-encode raw))
-                      ",\"bytes\":" (str (len raw)) "}")
-                 out-buf out-cap)))))))))
+          (if (and has-wp (not (stringp wp-raw)))
+            (write-out (err-json "ml_init_pack: world_priors_json must be a JSON string") out-buf out-cap)
+            (match (parse-and-validate-priors (if has-wp wp-raw ""))
+              ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+              ((res/Ok clean-priors)
+               (match (parse-model-spec src)
+                 ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                 ((res/Ok sp)
+                  (let* ((arch (modelspec-arch sp))
+                         (xl (modelspec-cross-layers sp))
+                         (edims (modelspec-hidden-dims sp))
+                         (vdims (list 12 6))
+                         (ts (init-all-tensors arch xl edims vdims seed))
+                         (mjs (make-recsys-meta-json arch xl edims vdims clean-priors (modelspec-feat-mask sp)))
+                         (raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) mjs ts)))
+                    (match (alnm/alnm-decode-recsys raw "ml_init_pack: self-check failed")
+                      ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                      ((res/Ok _)
+                       (write-out
+                         (cat "{\"ok\":true,\"pack_b64\":" (json/quote-str (crypto/base64-encode raw))
+                              ",\"bytes\":" (str (len raw)) "}")
+                         out-buf out-cap))))))))))))))
 
-;; Run 1 exact reverse-mode AD mini-batch step on both engagement & virality models, returning updated ALNM1 pack.
+;; Run 1 exact reverse-mode AD mini-batch step on both engagement & virality models, threading stateful AdamW moments.
 (def ml-train-step ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -1131,17 +1333,24 @@
         (let* ((obj (cdr pr))
                (pb64 (json/json-get-str obj "pack_b64" ""))
                (opt-name (json/json-get-str obj "optimizer" "adamw"))
+               (has-opt (has obj "opt_state_b64"))
+               (opt-raw (if has-opt (get obj "opt_state_b64") ""))
                (lr (jnum (get-or obj "lr" 0.035)))
                (rows (get-or obj "batch" (vec))))
           (cond
+            ((and has-opt (not (stringp opt-raw)))
+             (write-out (err-json "ml_train_step: opt_state_b64 must be a base64 string") out-buf out-cap))
             ((or (not (vecp rows)) (fx= (len rows) 0))
              (write-out (err-json "ml_train_step: empty batch") out-buf out-cap))
+            ((not (or (equal opt-name "adamw") (equal opt-name "sgd")))
+             (write-out (err-json "ml_train_step: optimizer must be \"adamw\" or \"sgd\"") out-buf out-cap))
             ((or (not (alnm/f32-finite-p lr)) (not (f64> lr 0.0)) (f64> lr 1.0))
              (write-out (err-json "ml_train_step: lr must be finite in (0, 1.0]") out-buf out-cap))
             ((not (rows-finite-p rows 0 (len rows)))
-             (write-out (err-json "ml_train_step: non-finite or malformed batch row") out-buf out-cap))
+             (write-out (err-json "ml_train_step: non-finite feature or non-binary label in batch") out-buf out-cap))
             (t
-             (match (crypto/base64-decode pb64)
+             (let ((opt-b64 (if has-opt opt-raw "")))
+               (match (crypto/base64-decode pb64)
                ((res/Err e) (write-out (err-json e) out-buf out-cap))
                ((res/Ok raw-pk)
                 (match (alnm/alnm-decode-recsys raw-pk "ml_train_step: expected ALNM1 kind=1 (recsys_bundle)")
@@ -1149,37 +1358,61 @@
                   ((res/Ok pk)
                    (let* ((meta (alnm/alnmpack-meta pk))
                           (ts (alnm/alnmpack-tensors pk))
-                          (ecfg (get meta "eng_cfg"))
-                          (vcfg (get meta "vir_cfg"))
-                          (arch (json/json-get-str ecfg "arch" "dcnv2"))
-                          (xl (json/json-get-int ecfg "cross_layers" 1))
-                          (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
-                          (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
-                          (fm (meta-feat-mask meta))
-                          (nb (len rows))
-                          (xy (extract-xy-vecs rows 0 nb fm
-                                (f32-vec-make (fx* nb 8) 0.0)
-                                (f32-vec-make nb 0.0)
-                                (f32-vec-make (fx* nb 2) 0.0)))
-                          (x (at xy 0))
-                          (ye (at xy 1))
-                          (yv (at xy 2))
-                          (evg (eng-value-and-grad arch xl edims ts x ye nb))
-                          (vvg (vir-value-and-grad vdims ts x yv nb))
-                          (all-gs (merge-grad-maps (map-keys (cdr vvg)) (cdr vvg) (cdr evg)))
-                          (new-ts (apply-opt-map (map-keys ts) ts all-gs opt-name lr nil)))
-                     (if (or (not (alnm/f32-finite-p (car evg)))
-                             (not (alnm/f32-finite-p (car vvg)))
-                             (not (tensors-finite-p new-ts)))
-                       (write-out (err-json "ml_train_step: non-finite loss or weights (diverged)") out-buf out-cap)
-                       (let ((out-raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts)))
-                         (write-out
-                           (cat "{\"ok\":true,\"eng_loss\":" (str (car evg))
-                                ",\"vir_loss\":" (str (car vvg))
-                                ",\"pack_b64\":" (json/quote-str (crypto/base64-encode out-raw)) "}")
-                           out-buf out-cap)))))))))))))))
+                          (sorted-ks (sort-str-list (map-keys ts) nil))
+                          (total-params (sum-param-numel sorted-ks ts 0)))
+                     (match (decode-alno1 opt-b64 total-params)
+                       ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                       ((res/Ok ost)
+                        (let* ((prev-step
+                                 (if (equal opt-name "sgd")
+                                   (let ((st0 (json/json-get-int obj "step" 0))) (if (fx>= st0 0) st0 0))
+                                   (at ost 0)))
+                               (step1 (fx+ prev-step 1))
+                               (bc1 (f64- 1.0 (mp/pow 0.9 (f64 step1))))
+                               (sv-bc2 (f64sqrt (f64- 1.0 (mp/pow 0.999 (f64 step1)))))
+                               (ecfg (get meta "eng_cfg"))
+                               (vcfg (get meta "vir_cfg"))
+                               (arch (json/json-get-str ecfg "arch" "dcnv2"))
+                               (xl (json/json-get-int ecfg "cross_layers" 1))
+                               (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
+                               (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
+                               (fm (meta-feat-mask meta))
+                               (nb (len rows))
+                               (xy (extract-xy-vecs rows 0 nb fm
+                                     (f32-vec-make (fx* nb 8) 0.0)
+                                     (f32-vec-make nb 0.0)
+                                     (f32-vec-make (fx* nb 2) 0.0)))
+                               (x (at xy 0))
+                               (ye (at xy 1))
+                               (yv (at xy 2))
+                               (evg (eng-value-and-grad arch xl edims ts x ye nb))
+                               (vvg (vir-value-and-grad vdims ts x yv nb))
+                               (all-gs (merge-grad-maps (map-keys (cdr vvg)) (cdr vvg) (cdr evg)))
+                               (opt-res (apply-opt-map sorted-ks ts all-gs opt-name lr bc1 sv-bc2 0
+                                          (at ost 1) (at ost 2) nil nil nil))
+                               (new-ts (at opt-res 0))
+                               (new-ms (at opt-res 1))
+                               (new-vs (at opt-res 2)))
+                          (if (or (not (alnm/f32-finite-p (car evg)))
+                                  (not (alnm/f32-finite-p (car vvg)))
+                                  (not (tensors-finite-p new-ts))
+                                  (not (f32-list-finite-p new-ms))
+                                  (not (f32-list-finite-p new-vs)))
+                            (write-out (err-json "ml_train_step: non-finite loss or weights (diverged)") out-buf out-cap)
+                            (let* ((out-raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts))
+                                   (ost-b64 (if (equal opt-name "adamw")
+                                              (crypto/base64-encode (encode-alno1 step1 total-params new-ms new-vs))
+                                              "")))
+                              (write-out
+                                (cat "{\"ok\":true,\"step\":" (str step1)
+                                     ",\"eng_loss\":" (str (car evg))
+                                     ",\"vir_loss\":" (str (car vvg))
+                                     ",\"opt_state_b64\":" (json/quote-str ost-b64)
+                                     ",\"pack_b64\":" (json/quote-str (crypto/base64-encode out-raw)) "}")
+                                out-buf out-cap)))))))))))))))))))
 
 ;; Evaluate ALNM1 kind=1 models on a validation/test split vs explicit heuristic baselines.
+;; Ranks raw logits directly for ROC-AUC and computes exact BCE-with-logits loss (zero sigmoid saturation!).
 (def ml-eval-split ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -1193,7 +1426,7 @@
             ((or (not (vecp rows)) (fx= (len rows) 0))
              (write-out (err-json "ml_eval_split: empty rows") out-buf out-cap))
             ((not (rows-finite-p rows 0 (len rows)))
-             (write-out (err-json "ml_eval_split: non-finite or malformed eval row") out-buf out-cap))
+             (write-out (err-json "ml_eval_split: non-finite feature or non-binary label in eval row") out-buf out-cap))
             (t
              (match (crypto/base64-decode pb64)
                ((res/Err e) (write-out (err-json e) out-buf out-cap))
@@ -1220,17 +1453,17 @@
                           (vl (vir-fwd-logits vdims ts x n)))
                      (if (or (not (f32-vec-finite-p el 0 n)) (not (f32-vec-finite-p vl 0 (fx* n 2))))
                        (write-out (err-json "ml_eval_split: non-finite model logits") out-buf out-cap)
-                       (let* ((epreds (logits-sigmoid-col el 1 0 (fx- n 1) nil))
-                              (vpreds (logits-sigmoid-col vl 2 0 (fx- n 1) nil))
-                              (spreds (logits-sigmoid-col vl 2 1 (fx- n 1) nil))
+                       (let* ((elogits (f32-col-list el 1 0 (fx- n 1) nil))
+                              (vlogits (f32-col-list vl 2 0 (fx- n 1) nil))
+                              (slogits (f32-col-list vl 2 1 (fx- n 1) nil))
                               (yl-eng (f32-col-list (at xy 1) 1 0 (fx- n 1) nil))
                               (yl-vir (f32-col-list (at xy 2) 2 0 (fx- n 1) nil))
                               (yl-sav (f32-col-list (at xy 2) 2 1 (fx- n 1) nil))
-                              (eng-auc (roc-auc epreds yl-eng))
-                              (vir-auc (roc-auc vpreds yl-vir))
-                              (sav-auc (roc-auc spreds yl-sav))
-                              (em (eval-metrics-loop epreds yl-eng 0 0 0.0))
-                              (vm (eval-metrics-loop vpreds yl-vir 0 0 0.0))
+                              (eng-auc (roc-auc elogits yl-eng))
+                              (vir-auc (roc-auc vlogits yl-vir))
+                              (sav-auc (roc-auc slogits yl-sav))
+                              (em (eval-metrics-logits-loop elogits yl-eng 0 0 0.0))
+                              (vm (eval-metrics-logits-loop vlogits yl-vir 0 0 0.0))
                               (bases (baseline-scores-loop rows 0 n nil nil))
                               (base-eng-auc (roc-auc (car bases) yl-eng))
                               (base-vir-auc (roc-auc (cdr bases) yl-vir)))

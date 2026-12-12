@@ -1,15 +1,15 @@
 // examples/alienpic/playground/web/playground_share.mjs
 // Zero-server, CSP & Trusted-Types safe workspace permalink codec (#pg1= / #pg1z=).
-// Strictly bounded (<=16 KiB decoded UTF-8 JSON, <=24 KiB hash, zip-bomb stream cap),
+// Strictly bounded (<=32 KiB decoded UTF-8 JSON, <=24 KiB hash, zip-bomb stream cap),
 // schema-validated (allowlisted tabs & keys only), and read-only on decode (never executes or mutates storage).
 
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true });
 
 export const SHARE_MAX_HASH_CHARS = 24576;
-export const SHARE_MAX_DECODED_BYTES = 16384;
+export const SHARE_MAX_DECODED_BYTES = 32768;
 export const SHARE_MAX_FIELD_BYTES = Object.freeze({
-  ui: 14336,
+  ui: 28672,
   backend: 8192,
   aql: 4096,
   wh: 4096,

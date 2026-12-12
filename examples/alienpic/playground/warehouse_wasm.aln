@@ -112,14 +112,18 @@
 ;; 2. Incremental <= 512 KiB & <= 500 Row JSON Result Serializer
 ;; ---------------------------------------------------------------------------
 
-;; Format one DwVal as JSON string/number/null.
+;; True iff f64 value x is finite (not NaN or +/-Inf).
+(def- f64-is-finite-p ((x f64)) -> bool
+  (f64= (f64- x x) 0.0))
+
+;; Format one DwVal as valid JSON (non-finite f64/f32 emit "null" per RFC 8259 / json.aln).
 (def- dwval-to-json ((v dws/DwVal)) -> str
   (match v
     (dws/DwValNull "null")
     ((dws/DwValI64 n) (str n))
     ((dws/DwValI32 n) (str n))
-    ((dws/DwValF64 x) (str x))
-    ((dws/DwValF32 x) (str x))
+    ((dws/DwValF64 x) (if (f64-is-finite-p x) (str x) "null"))
+    ((dws/DwValF32 x) (if (f64-is-finite-p x) (str x) "null"))
     ((dws/DwValBool b) (if b "true" "false"))
     ((dws/DwValDec64 n _) (str n))
     ((dws/DwValStr s) (json/quote-str s))
@@ -195,7 +199,7 @@
 ;; 3. Direct Vectorized DwColChunk Summary (Zero Row Materialization)
 ;; ---------------------------------------------------------------------------
 
-;; Map world name to index 0..5 (or 0 fallback).
+;; Map canonical world name to index 0..5, or -1 for unknown worlds (never conflated with Europa!).
 (def- world-idx ((w str)) -> i64
   (cond
     ((equal w "Europa") 0)
@@ -204,27 +208,29 @@
     ((equal w "Pandora") 3)
     ((equal w "Titan") 4)
     ((equal w "Gliese") 5)
-    (t 0)))
+    (t -1)))
 
 ;; Build a length-n i64 pvec filled with val.
 (def- pvec-i64-make ((n i64) (val i64) (acc (pvec i64))) -> (pvec i64)
   (if (fx<= n 0) acc (pvec-i64-make (fx- n 1) val (pvec-push acc val))))
 
-;; Accumulate per-world [exp, eng, sav, vir] counts across one engagement_events DwChunk.
+;; Accumulate per-world [exp, eng, sav, vir] counts across one engagement_events DwChunk (ignoring unknown worlds).
 (def- sum-eng-chunk ((ch dwc/DwChunk) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
   (if (fx>= i n)
     acc
     (let* ((cols (dwc/dwchunk-cols ch))
-           (w (world-idx (dwc/dw-col-str-at (pvec-ref cols 3) i)))
-           (eng (dwc/dw-col-i64-at (pvec-ref cols 12) i))
-           (sav (dwc/dw-col-i64-at (pvec-ref cols 13) i))
-           (vir (dwc/dw-col-i64-at (pvec-ref cols 14) i))
-           (b (fx* w 4))
-           (a1 (pvec-set acc b (fx+ (pvec-ref acc b) 1)))
-           (a2 (pvec-set a1 (fx+ b 1) (fx+ (pvec-ref a1 (fx+ b 1)) eng)))
-           (a3 (pvec-set a2 (fx+ b 2) (fx+ (pvec-ref a2 (fx+ b 2)) sav)))
-           (a4 (pvec-set a3 (fx+ b 3) (fx+ (pvec-ref a3 (fx+ b 3)) vir))))
-      (sum-eng-chunk ch (fx+ i 1) n a4))))
+           (w (world-idx (dwc/dw-col-str-at (pvec-ref cols 3) i))))
+      (if (or (fx< w 0) (fx>= w 6))
+        (sum-eng-chunk ch (fx+ i 1) n acc)
+        (let* ((eng (dwc/dw-col-i64-at (pvec-ref cols 12) i))
+               (sav (dwc/dw-col-i64-at (pvec-ref cols 13) i))
+               (vir (dwc/dw-col-i64-at (pvec-ref cols 14) i))
+               (b (fx* w 4))
+               (a1 (pvec-set acc b (fx+ (pvec-ref acc b) 1)))
+               (a2 (pvec-set a1 (fx+ b 1) (fx+ (pvec-ref a1 (fx+ b 1)) eng)))
+               (a3 (pvec-set a2 (fx+ b 2) (fx+ (pvec-ref a2 (fx+ b 2)) sav)))
+               (a4 (pvec-set a3 (fx+ b 3) (fx+ (pvec-ref a3 (fx+ b 3)) vir))))
+          (sum-eng-chunk ch (fx+ i 1) n a4))))))
 
 ;; Fold vectorized engagement summary across chunks in one stripe.
 (def- sum-eng-chunks ((chs (pvec dwc/DwChunk)) (ci i64) (nc i64) (acc (pvec i64))) -> (pvec i64)
@@ -283,28 +289,33 @@
     ((f64< x 0.0) 0.0)
     (t x)))
 
-;; Advance settled queue pointer q while ts[q] + 86400 <= cur-ts, updating 6-world [pos, cnt] counters.
+;; Advance settled queue pointer q while ts[q] + 86400 <= cur-ts, updating 6-world [pos, cnt] counters (excluding unknown worlds).
 (def- advance-settled ((ts-v (pvec i64)) (cw-v (pvec i64)) (eng-v (pvec i64)) (q i64) (limit i64)
                        (cur-ts i64) (stats (pvec i64))) -> (pair i64 (pvec i64))
   (if (or (fx>= q limit) (fx> (fx+ (pvec-ref ts-v q) 86400) cur-ts))
     (cons q stats)
-    (let* ((w (pvec-ref cw-v q))
-           (b (fx* w 2))
-           (s1 (pvec-set stats b (fx+ (pvec-ref stats b) (pvec-ref eng-v q))))
-           (s2 (pvec-set s1 (fx+ b 1) (fx+ (pvec-ref s1 (fx+ b 1)) 1))))
-      (advance-settled ts-v cw-v eng-v (fx+ q 1) limit cur-ts s2))))
+    (let ((w (pvec-ref cw-v q)))
+      (if (or (fx< w 0) (fx>= w 6))
+        (advance-settled ts-v cw-v eng-v (fx+ q 1) limit cur-ts stats)
+        (let* ((b (fx* w 2))
+               (s1 (pvec-set stats b (fx+ (pvec-ref stats b) (pvec-ref eng-v q))))
+               (s2 (pvec-set s1 (fx+ b 1) (fx+ (pvec-ref s1 (fx+ b 1)) 1))))
+          (advance-settled ts-v cw-v eng-v (fx+ q 1) limit cur-ts s2))))))
 
 ;; Flatten all chunks of one base engagement_events stripe into parallel pvecs for O(1) indexed access.
+;; Column 0 stores canonical creator_world idx (-1 if unknown), column 1 stores exact same-world flag (cw == uw).
 (def- flatten-eng-chunk ((ch dwc/DwChunk) (i i64) (n i64)
-                        (v-cw (pvec i64)) (v-uw (pvec i64)) (v-hr (pvec i64)) (v-age (pvec i64))
+                        (v-cw (pvec i64)) (v-sw (pvec i64)) (v-hr (pvec i64)) (v-age (pvec i64))
                         (v-pop (pvec i64)) (v-cap (pvec i64)) (v-lk (pvec i64)) (v-cm (pvec i64))
                         (v-en (pvec i64)) (v-sv (pvec i64)) (v-vr (pvec i64)) (v-ts (pvec i64)))
   -> (vec (pvec i64))
   (if (fx>= i n)
-    (vec v-cw v-uw v-hr v-age v-pop v-cap v-lk v-cm v-en v-sv v-vr v-ts)
+    (vec v-cw v-sw v-hr v-age v-pop v-cap v-lk v-cm v-en v-sv v-vr v-ts)
     (let* ((cols (dwc/dwchunk-cols ch))
-           (c1 (pvec-push v-cw (world-idx (dwc/dw-col-str-at (pvec-ref cols 3) i))))
-           (u1 (pvec-push v-uw (world-idx (dwc/dw-col-str-at (pvec-ref cols 4) i))))
+           (cw-s (dwc/dw-col-str-at (pvec-ref cols 3) i))
+           (uw-s (dwc/dw-col-str-at (pvec-ref cols 4) i))
+           (c1 (pvec-push v-cw (world-idx cw-s)))
+           (u1 (pvec-push v-sw (if (equal cw-s uw-s) 1 0)))
            (h1 (pvec-push v-hr (dwc/dw-col-i64-at (pvec-ref cols 6) i)))
            (a1 (pvec-push v-age (dwc/dw-col-i64-at (pvec-ref cols 7) i)))
            (p1 (pvec-push v-pop (dwc/dw-col-i64-at (pvec-ref cols 8) i)))
@@ -331,8 +342,7 @@
 
 ;; Format 8 pre-exposure features + 3 labels for row i into JSON array [f0..f7, eng, vir, sav].
 (def- row-ml-json ((vs (vec (pvec i64))) (i i64) (w-prior f64)) -> str
-  (let* ((cw (pvec-ref (at vs 0) i))
-         (uw (pvec-ref (at vs 1) i))
+  (let* ((sw (pvec-ref (at vs 1) i))
          (hr (pvec-ref (at vs 2) i))
          (age (pvec-ref (at vs 3) i))
          (pop (pvec-ref (at vs 4) i))
@@ -342,7 +352,7 @@
          (en (pvec-ref (at vs 8) i))
          (sv (pvec-ref (at vs 9) i))
          (vr (pvec-ref (at vs 10) i))
-         (f0 (if (fx= cw uw) 1.0 0.0))
+         (f0 (if (fx= sw 1) 1.0 0.0))
          (f1 w-prior)
          (f2 (feat-freshness age))
          (f3 (f64-min1 (f64/ (f64 pop) 100.0)))
@@ -354,36 +364,41 @@
          (str f4) "," (str f5) "," (str f6) "," (str f7) ","
          (str en) "," (str vr) "," (str sv) "]")))
 
-;; Extract train rows [0..n-train) with strictly settled past-only world_prior (ts_j + 86400 <= ts_i).
-(def- emit-train-ml-loop ((vs (vec (pvec i64))) (i i64) (end-i i64) (stride i64) (q i64)
+;; Extract exactly target-cnt evenly-spaced train rows from [0..n-tr) with strictly settled past-only world_prior (ts_j + 86400 <= ts_i).
+(def- emit-train-ml-loop ((vs (vec (pvec i64))) (k i64) (target-cnt i64) (n-tr i64) (q i64)
                           (stats (pvec i64)) (first bool) (sb !strbuf)) -> (pair str (pvec i64))
-  (if (fx>= i end-i)
-    (let ((fin (advance-settled (at vs 11) (at vs 0) (at vs 8) q end-i 999999999999 stats)))
+  (if (fx>= k target-cnt)
+    (let ((fin (advance-settled (at vs 11) (at vs 0) (at vs 8) q n-tr 999999999999 stats)))
       (cons (strbuf-to-str (strbuf-push-str! sb "]")) (cdr fin)))
-    (let* ((ts-i (pvec-ref (at vs 11) i))
+    (let* ((i (fx/ (fx* k n-tr) target-cnt))
+           (ts-i (pvec-ref (at vs 11) i))
            (adv (advance-settled (at vs 11) (at vs 0) (at vs 8) q i ts-i stats))
            (q2 (car adv))
            (st2 (cdr adv))
            (cw (pvec-ref (at vs 0) i))
-           (b (fx* cw 2))
-           (wp (f64/ (f64+ (f64 (pvec-ref st2 b)) 1.0)
-                     (f64+ (f64 (pvec-ref st2 (fx+ b 1))) 2.0)))
+           (wp
+             (if (or (fx< cw 0) (fx>= cw 6))
+               0.5
+               (let ((b (fx* cw 2)))
+                 (f64/ (f64+ (f64 (pvec-ref st2 b)) 1.0)
+                       (f64+ (f64 (pvec-ref st2 (fx+ b 1))) 2.0)))))
            (rj (row-ml-json vs i wp))
            ((sb1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
            ((sb2 !strbuf) (strbuf-push-str! sb1 rj)))
-      (emit-train-ml-loop vs (fx+ i stride) end-i stride q2 st2 nil sb2))))
+      (emit-train-ml-loop vs (fx+ k 1) target-cnt n-tr q2 st2 nil sb2))))
 
-;; Extract validation rows [start-i..n) using frozen train-only world_priors (zero val-label leakage).
-(def- emit-val-ml-loop ((vs (vec (pvec i64))) (i i64) (end-i i64) (stride i64) (priors (pvec f64))
-                        (first bool) (sb !strbuf)) -> str
-  (if (fx>= i end-i)
+;; Extract exactly target-cnt evenly-spaced validation rows from [va-start..va-start+va-cnt) using frozen train-only world_priors.
+(def- emit-val-ml-loop ((vs (vec (pvec i64))) (k i64) (target-cnt i64) (va-start i64) (va-cnt i64)
+                        (priors (pvec f64)) (first bool) (sb !strbuf)) -> str
+  (if (fx>= k target-cnt)
     (strbuf-to-str (strbuf-push-str! sb "]"))
-    (let* ((cw (pvec-ref (at vs 0) i))
-           (wp (pvec-ref priors cw))
+    (let* ((i (fx+ va-start (fx/ (fx* k va-cnt) target-cnt)))
+           (cw (pvec-ref (at vs 0) i))
+           (wp (if (or (fx< cw 0) (fx>= cw 6)) 0.5 (pvec-ref priors cw)))
            (rj (row-ml-json vs i wp))
            ((sb1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
            ((sb2 !strbuf) (strbuf-push-str! sb1 rj)))
-      (emit-val-ml-loop vs (fx+ i stride) end-i stride priors nil sb2))))
+      (emit-val-ml-loop vs (fx+ k 1) target-cnt va-start va-cnt priors nil sb2))))
 
 ;; Build 6-element frozen world_priors pvec from settled train [pos, cnt] counters.
 (def- build-priors-vec ((stats (pvec i64)) (w i64) (acc (pvec f64))) -> (pvec f64)
@@ -707,12 +722,12 @@
                              (t-tr (if (fx> n-tr 0) (pvec-ref ts-v (fx- n-tr 1)) 0))
                              (va-start (find-after-ts ts-v n-tr n (fx+ t-tr 86400)))
                              (va-cnt (fx- n va-start))
-                             (tr-stride (if (fx> n-tr max-tr-c) (fx+ 1 (fx/ (fx- n-tr 1) max-tr-c)) 1))
-                             (va-stride (if (fx> va-cnt max-va-c) (fx+ 1 (fx/ (fx- va-cnt 1) max-va-c)) 1))
-                             (tr-pr (emit-train-ml-loop vs 0 n-tr tr-stride 0 (pvec-i64-make 12 0 (pvec-empty)) t
+                             (tr-cnt (if (fx< n-tr max-tr-c) n-tr max-tr-c))
+                             (va-out-cnt (if (fx< va-cnt max-va-c) va-cnt max-va-c))
+                             (tr-pr (emit-train-ml-loop vs 0 tr-cnt n-tr 0 (pvec-i64-make 12 0 (pvec-empty)) t
                                       (strbuf-push-str! (strbuf-new 2048) "[")))
                              (pvec-pr (build-priors-vec (cdr tr-pr) 0 (pvec-empty)))
-                             (va-js (emit-val-ml-loop vs va-start n va-stride pvec-pr t
+                             (va-js (emit-val-ml-loop vs 0 va-out-cnt va-start va-cnt pvec-pr t
                                       (strbuf-push-str! (strbuf-new 1024) "[")))
                              (p-js (priors-to-json pvec-pr 0 (strbuf-push-str! (strbuf-new 128) "{"))))
                         (write-out
