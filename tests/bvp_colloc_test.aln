@@ -763,26 +763,132 @@
       ((r/Err e) (cat "FAIL after=" (str passed) " err=" e))
       ((r/Ok v) (report (cdr checks) (fx+ passed 1) (push-floats v 0 (f64-vec-len v) raw))))))
 
+;; Vectorized Bratu ODE callback f(x, y) = [y1, -exp(y0)] across cnt nodes for M4 parity tests.
+(def- bratu-vec-loop ((y f64-vec) (out !f64-vec) (i i64) (cnt i64)) -> f64-vec
+  (if (fx>= i cnt) out
+    (let* ((o (fxshl i 1)) (y0 (f64-vec-ref y o)) (y1 (f64-vec-ref y (fx+ o 1))))
+      (bratu-vec-loop y (f64-vec-set (f64-vec-set out o y1) (fx+ o 1) (f64- 0.0 (m/exp y0))) (fx+ i 1) cnt))))
+
+;; Vectorized Bratu ODE wrapper matching BvpOdeBatchFn.
+(def- bratu-ode-vec ((_xs f64-vec) (ys f64-vec) (_p f64-vec) (cnt i64)) -> f64-vec
+  (bratu-vec-loop ys (f64-vec-make (fxshl cnt 1) 0.0) 0 cnt))
+
+;; Checks bit-exact equality of two equal-length f64-vec buffers.
+(def- vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (equal (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+         (vec-bits-eq? a b (fx+ i 1) n))))
+
+;; Checks bit-exact equality of two Result-wrapped equal-length f64-vec buffers.
+(def- res-bits-eq? ((ra (r/Result f64-vec str)) (rb (r/Result f64-vec str)) (n i64)) -> bool
+  (match ra
+    ((r/Err _) nil)
+    ((r/Ok a)
+     (match rb
+       ((r/Err _) nil)
+       ((r/Ok b) (and (fx= (f64-vec-len a) n) (fx= (f64-vec-len b) n) (vec-bits-eq? a b 0 n)))))))
+
+;; Checks that a Result is Err for hostile callback validation.
+(def- (is-err? a) ((v (r/Result a str))) -> bool
+  (match v ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Tests all vectorized public BVP exports (valid parity + hostile wrong-len/NaN callbacks) and M5 ABD bit-parity.
+(def- verify-vec-and-abd-parity ((o10 bvp/BvpOpts) (lim abd/BvpLimits)) -> bool
+  (let* ((xb (linspace 0.0 1.0 11)) (yb (f64-vec-make 22 0.0)) (empty (f64-vec-make 0 0.0))
+         (bad-short (lambda ((_xs f64-vec) (_ys f64-vec) (_p f64-vec) (_c i64)) -> f64-vec (f64-vec-make 1 0.0)))
+         (bad-nan (lambda ((_xs f64-vec) (_ys f64-vec) (_p f64-vec) (c i64)) -> f64-vec
+                    (f64-vec-make (fxshl c 1) (f64/ 0.0 0.0))))
+         (bad-inf (lambda ((_xs f64-vec) (_ys f64-vec) (_p f64-vec) (c i64)) -> f64-vec
+                    (f64-vec-make (fxshl c 1) (f64/ 1.0 0.0))))
+         (ev-pt (lob/bvp-colloc-residual bratu-ode bratu-bc xb yb empty 2 lim))
+         (ev-vc (lob/bvp-colloc-residual-vec bratu-ode-vec bratu-bc xb yb empty 2 lim))
+         (s-pt (bvp/bvp-solve bratu-ode bratu-bc xb yb empty o10 lim))
+         (s-vc (bvp/bvp-solve-vec bratu-ode-vec bratu-bc xb yb empty o10 lim))
+         ;; M5: bit-exact parity between bvp-abd-factor-solve and factor-then-solve on n=4, k=2, m=16.
+         (p1 (fill-rand (f64-vec-make 256 0.0) 0 256 424242))
+         (p2 (fill-rand (f64-vec-make 256 0.0) 0 256 (cdr p1)))
+         (p3 (fill-rand (f64-vec-make 128 0.0) 0 128 (cdr p2)))
+         (p4 (fill-rand (f64-vec-make 24 0.0) 0 24 (cdr p3)))
+         (p5 (fill-rand (f64-vec-make 24 0.0) 0 24 (cdr p4)))
+         (p6 (fill-rand (f64-vec-make 12 0.0) 0 12 (cdr p5)))
+         (p7 (fill-rand (f64-vec-make 70 0.0) 0 70 (cdr p6)))
+         (abd-ok (match (abd/bvp-abd-factor (car p1) (car p2) (car p3) (car p4) (car p5) (car p6) 16 4 2 lim)
+                   ((r/Err _) nil)
+                   ((r/Ok fac)
+                    (match (abd/bvp-abd-solve fac (car p7) lim)
+                      ((r/Err _) nil)
+                      ((r/Ok z1)
+                       (match (abd/bvp-abd-factor-solve (car p1) (car p2) (car p3) (car p4) (car p5) (car p6)
+                                (car p7) 16 4 2 lim)
+                         ((r/Err _) nil)
+                         ((r/Ok z2) (vec-bits-eq? z1 z2 0 70)))))))))
+    (and abd-ok
+         (is-err? (lob/bvp-colloc-residual-vec bad-short bratu-bc xb yb empty 2 lim))
+         (is-err? (lob/bvp-colloc-residual-vec bad-nan bratu-bc xb yb empty 2 lim))
+         (is-err? (lob/bvp-colloc-residual-vec bad-inf bratu-bc xb yb empty 2 lim))
+         (is-err? (bvp/bvp-solve-vec bad-short bratu-bc xb yb empty o10 lim))
+         (is-err? (bvp/bvp-solve-vec bad-nan bratu-bc xb yb empty o10 lim))
+         (match ev-pt
+           ((r/Err _) nil)
+           ((r/Ok e0)
+            (match ev-vc
+              ((r/Err _) nil)
+              ((r/Ok e1)
+               (and (res-bits-eq? (lob/bvp-colloc-res e0) (lob/bvp-colloc-res e1) 22)
+                    (is-err? (lob/bvp-colloc-jacobian-vec bad-short bratu-bc xb yb empty e1 2 lim))
+                    (is-err? (lob/bvp-colloc-jacobian-vec bad-nan bratu-bc xb yb empty e1 2 lim))
+                    (is-err? (lob/bvp-lobatto-rms-residuals-vec bad-short xb yb empty e1 2 lim))
+                    (is-err? (lob/bvp-lobatto-rms-residuals-vec bad-nan xb yb empty e1 2 lim))
+                    (match (lob/bvp-colloc-jacobian bratu-ode bratu-bc xb yb empty e0 2 lim)
+                      ((r/Err _) nil)
+                      ((r/Ok j0)
+                       (match (lob/bvp-colloc-jacobian-vec bratu-ode-vec bratu-bc xb yb empty e1 2 lim)
+                         ((r/Err _) nil)
+                         ((r/Ok j1)
+                          (and (res-bits-eq? (lob/bvp-jac-a j0) (lob/bvp-jac-a j1) 40)
+                               (res-bits-eq? (lob/bvp-jac-b j0) (lob/bvp-jac-b j1) 40)
+                               (match (lob/bvp-lobatto-rms-residuals bratu-ode xb yb empty e0 2 lim)
+                                 ((r/Err _) nil)
+                                 ((r/Ok r0)
+                                  (match (lob/bvp-lobatto-rms-residuals-vec bratu-ode-vec xb yb empty e1 2 lim)
+                                    ((r/Err _) nil)
+                                    ((r/Ok r1) (vec-bits-eq? r0 r1 0 10))))))))))
+                    (match s-pt
+                      ((r/Err _) nil)
+                      ((r/Ok sp)
+                       (match s-vc
+                         ((r/Err _) nil)
+                         ((r/Ok sv)
+                          (match (bvp/bvp-eval sp 0.5 lim)
+                            ((r/Err _) nil)
+                            ((r/Ok vp)
+                             (match (bvp/bvp-eval sv 0.5 lim)
+                               ((r/Err _) nil)
+                               ((r/Ok vv)
+                                (f64< (abd/bvp-abs (f64- (f64-vec-ref (car vp) 0) (f64-vec-ref (car vv) 0))) 1.0e-12)))))))))))))))))
+
 ;; Runs all ABD, nonlinear BVP, eigenvalue, stiff-layer, continuation, periodic, and order oracles.
 (def main () -> str
   (let ((lim (abd/bvp-default-limits)))
     (match (bvp/bvp-opts-tol 1.0e-10 15000)
       ((r/Err e) e)
       ((r/Ok o10)
-       (match (bvp/bvp-opts-tol 1.0e-8 15000)
-         ((r/Err e) e)
-         ((r/Ok o8)
-          (report (list
-                    (abd-random-loop 0 lim (f64-vec-make 32 0.0))
-                    (abd-special-check lim)
-                    (bratu-check o10 lim)
-                    (mathieu-check o10 lim)
-                    (blasius-check o10 lim)
-                    (layer-check o8 lim)
-                    (troesch-check o10 o8 lim)
-                    (periodic-check o10 lim)
-                    (order-and-hermite-check lim)
-                    (regress-h1 lim)
-                    (regress-m1 lim)
-                    (regress-m3-l3 lim))
-            0 (strbuf-new 512))))))))
+       (if (not (verify-vec-and-abd-parity o10 lim))
+         (error "BVP vectorized API or ABD bit-parity check failed")
+         (match (bvp/bvp-opts-tol 1.0e-8 15000)
+           ((r/Err e) e)
+           ((r/Ok o8)
+            (report (list
+                      (abd-random-loop 0 lim (f64-vec-make 32 0.0))
+                      (abd-special-check lim)
+                      (bratu-check o10 lim)
+                      (mathieu-check o10 lim)
+                      (blasius-check o10 lim)
+                      (layer-check o8 lim)
+                      (troesch-check o10 o8 lim)
+                      (periodic-check o10 lim)
+                      (order-and-hermite-check lim)
+                      (regress-h1 lim)
+                      (regress-m1 lim)
+                      (regress-m3-l3 lim))
+              0 (strbuf-new 512)))))))))

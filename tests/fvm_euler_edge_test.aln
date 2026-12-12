@@ -115,7 +115,13 @@
   (let* ((lim (f/fvm-default-limits)) (q (ok (one/fvm-euler1d-init (f64-vec-from-list '(1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0)) 4 1.4 lim)))
          (p (f64-vec-make 96 1.0)) (a (ok (two/fvm-euler2d-init p 4 6 1.4 lim))))
     (if (and (forgeries q p) (scale? 1e-100) (scale? 1e100)
-             (bad? (f/fvm-limits 18446744073709551616 100)))
+             (bad? (f/fvm-limits 18446744073709551616 100))
+             (match (f/fvm-riemann-exact
+                      1.5548319798050789e-96 -3.521542337179253e+80 6.572418794586647e-36
+                      1.0428190973836088e-89 -2.7247476654251515e+80 1.1160337170771907e+65
+                      1.0000000100000002)
+               ((r/Err msg) (equal msg "fvm: exact pressure iteration exhausted"))
+               ((r/Ok _) nil)))
       (let ((n (cases 0 20261206 0 q a lim (wide))))
         (cat "FVM_EDGE_OK trials=56000 finite=" (str n) " rejected=" (str (fx- 56000 n)) " raises=0"))
       (error "FVM fixed adversarial cases failed"))))
