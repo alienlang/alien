@@ -2517,29 +2517,6 @@
     (and (or (equal (nth 1 r1) jn) (fx= (xa-list-len (xa-air-opt-lv-mmt-preds (vec-ref lp 2) (vec-ref fx 0) (nth 1 r1) nil)) 1))
          (or (equal (nth 1 r2) jn) (fx= (xa-list-len (xa-air-opt-lv-mmt-preds (vec-ref lp 2) (vec-ref fx 0) (nth 1 r2) nil)) 1)))))
 
-;; Resolves tagged `i32` operand b: `(l.val.bits P)` of a diamond join parameter P becomes `('mm vop A B)` over the
-;; tagged compare operands (depth d left; integer min/max is exact in either operand order), else an i32 map leaf.
-(def xa-air-opt-lv-mmt-i32 (b (d i64) lp iv fx)
-  (let* ((pa (if (equal (xa-air-opt-loop-def-op b fx) "l.val.bits") (car (xa-air-opt-loop-def-args b fx)) nil))
-         (hit (if (and (fx> d 0) (xa-air-opt-licm-var-p pa))
-                (xa-air-opt-lv-find-bparam (vec-ref lp 2) (vec-ref lp 0) (vec-ref fx 0) (nth 1 pa))
-                nil))
-         (dm (if (null hit) nil (xa-air-opt-lv-mmt-dmd (car hit) lp fx))))
-    (cond
-      ((null hit) (xa-air-opt-lv-map-leaf b "i32" "i32-vec" 4 t lp iv fx))
-      ((null dm) nil)
-      (t (xa-air-opt-lv-mmt-i32-dm dm d lp iv fx)))))
-
-;; `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
-(def xa-air-opt-lv-mmt-i32-dm (dm (d i64) lp iv fx)
-  (let* ((ct (xa-air-opt-lv-mmt-corr (nth 3 dm) (nth 1 dm) (nth 2 dm) fx))
-         (cf (xa-air-opt-lv-mmt-corr (nth 4 dm) (nth 1 dm) (nth 2 dm) fx))
-         (dir (if (or (null ct) (null cf) (equal ct cf)) nil
-                (xa-air-opt-lv-mm-dir (nth 0 dm) (nth 1 dm) (nth 2 dm) ct cf t)))
-         (na (if (null dir) nil (xa-air-opt-lv-mmt-i32 ct (fx- d 1) lp iv fx)))
-         (nb (if (null na) nil (xa-air-opt-lv-mmt-i32 cf (fx- d 1) lp iv fx))))
-    (if (null nb) nil (list 'mm (car dir) na nb))))
-
 ;; Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
 ;; `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
 ;; first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
@@ -2596,7 +2573,11 @@
                (nth 0 (xa-air-opt-loop-def-args tr fx))
                nil))
          (tree (cond
-                 ((equal ety "i32") (if (null tb) nil (xa-air-opt-lv-mmt-i32 tb 2 lp iv fx)))
+                 ((equal ety "i32")
+                  (cond
+                    ((not (null tb)) (xa-air-opt-lv-mmt-i32 tb 2 t lp iv fx))
+                    ((not (null tr)) (xa-air-opt-lv-mmt-i32 tr 2 nil lp iv fx))
+                    (t nil)))
                  ((equal ety "f32") (if cv-p (xa-air-opt-lv-mmt-flt v2 ety kind sc 2 lp iv fx) nil))
                  ((equal ety "f64") (xa-air-opt-lv-mmt-flt v2 ety kind sc 2 lp iv fx))
                  (t nil))))
