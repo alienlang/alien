@@ -4571,7 +4571,7 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                     ],
                     [
                         "if",
-                        ["and", ["==", "sl_mode", 0], ["!=", "use_hw", 0]],
+                        ["!=", "use_hw", 0],
                         [
                             "impl",
                             ["wasm32", ["progn"]],
@@ -4580,8 +4580,10 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                             [
                                 "portable",
                                 [
-                                    "let",
+                                    "let*",
                                     [
+                                        ["ft", "i64", ["if", ["==", "rb", 2], 1, 0]],
+                                        ["base_p", "i64", ["if", ["!=", "sl_mode", 0], ["+", "dp_b", ["*", "sz", "st"]], "dp_b"]],
                                         [
                                             "cmd",
                                             "i64",
@@ -4591,12 +4593,12 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                                                 [
                                                     "or",
                                                     ["shl", ["if", ["!=", "is_y", 0], 1, 0], 20],
-                                                    ["or", ["shl", "mbw", 21], ["shl", "mbh", 32]]
+                                                    ["or", ["shl", "mbw", 21], ["or", ["shl", "rows", 32], ["shl", "ft", 43]]]
                                                 ]
                                             ]
                                         ]
                                     ],
-                                    ["call-void", "rt_r5_vp8_lpf_hw", "cmd", "dp_b", "st", "mp_b"],
+                                    ["call-void", "rt_r5_vp8_lpf_hw", "cmd", "base_p", "st", "mp_b"],
                                     ["ret", "out"]
                                 ]
                             ]
