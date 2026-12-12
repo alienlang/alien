@@ -290,7 +290,18 @@
           (cons "rat-from-dec accepts 64d and 34d*10^30 under max-digits 64"
                 (and (match (d/dec-parse-exact dl (rep "9" 64)) ((r/Ok v) (r/ok-p (q/rat-from-dec rl64 v))) ((r/Err _e) nil))
                      (match (d/dec-parse-exact dl (cat (rep "9" 34) "E+30")) ((r/Ok v) (r/ok-p (q/rat-from-dec rl64 v))) ((r/Err _e) nil))))
-          (cons "tail-recursive nbits handles 50000-digit rat-pow" (match r50k ((r/Ok v) (r/ok-p (q/rat-pow rl60k v 1))) ((r/Err _e) nil))))))
+          (cons "tail-recursive nbits handles 50000-digit rat-pow" (match r50k ((r/Ok v) (r/ok-p (q/rat-pow rl60k v 1))) ((r/Err _e) nil)))
+          (cons "rat-pow enforces exact max-digits 64 on (2/3)^200, 2^212..213, 3^+-134..135"
+                (let ((q23 (match (q/rat-make 2 3) ((r/Ok v) v) ((r/Err _e) (q/rat-one))))
+                      (q2 (q/rat-from-int 2))
+                      (q3 (q/rat-from-int 3)))
+                  (and (r/err-p (q/rat-pow rl64 q23 200))
+                       (r/ok-p (q/rat-pow rl64 q2 212))
+                       (r/err-p (q/rat-pow rl64 q2 213))
+                       (r/ok-p (q/rat-pow rl64 q3 134))
+                       (r/err-p (q/rat-pow rl64 q3 135))
+                       (r/ok-p (q/rat-pow rl64 q3 -134))
+                       (r/err-p (q/rat-pow rl64 q3 -135))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver
