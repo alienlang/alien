@@ -1655,15 +1655,18 @@
   (let ((p (get pos bid))) (if (null p) 0 p)))
 
 ;; Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
-;; the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
-;; glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
-;; xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+;; the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+;; instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+;; which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
 (def xa-be-a64-ev-fill (rv ri nx nl acc)
   (if (null rv)
     acc
     (let* ((m (car rv))
-           (o (cond ((not (null m)) m) ((or nl (xa-be-a64-ev-br-p (car ri))) nil) (t nx))))
-      (xa-be-a64-ev-fill (cdr rv) (cdr ri) (if (null m) nx m) (if (null m) nl (eq (car (car ri)) 'lbl)) (cons o acc)))))
+           (op (car (car ri)))
+           (term-p (member op '(ret brk b b-far br)))
+           (o (cond ((not (null m)) m) ((or nl term-p (xa-be-a64-ev-br-p (car ri))) nil) (t nx)))
+           (nl1 (if (null m) (or nl (eq op 'lbl) term-p) (eq op 'lbl))))
+      (xa-be-a64-ev-fill (cdr rv) (cdr ri) (if (null m) nx m) nl1 (cons o acc)))))
 
 ;; True for a branch or return instruction (it ends the code of its owner).
 (def xa-be-a64-ev-br-p (ins)
@@ -1679,6 +1682,16 @@
            (o1 (if cont pv o)))
       (xa-be-a64-ev-cold-lbl (cdr ir) (cdr os) o1 (cons o1 acc)))))
 
+;; True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub).
+(def- xa-be-a64-ev-stub-ret-p (ir os)
+  (cond
+    ((or (null ir) (null os) (not (null (car os)))) nil)
+    ((eq (car (car ir)) 'lbl) nil)
+    ((member (car (car ir)) '(bl blr)) nil)
+    ((eq (car (car ir)) 'ret) t)
+    ((member (car (car ir)) '(brk b b-far br)) nil)
+    (t (xa-be-a64-ev-stub-ret-p (cdr ir) (cdr os)))))
+
 ;; Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 ;; cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 ;; label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
@@ -1691,7 +1704,11 @@
            (c1 (or cold-p (and (vecp o) (at o 2))))
            (bw (if lbl-p (get bo (nth 1 (car ir))) nil))
            (s1 (cond ((not (null o)) nil)
-                     ((and c1 lbl-p) (if (and (vecp bw) (not (at bw 2)) (fx>= (at bw 0) 0)) (vec (at bw 0) (at bw 1) t) (vec -1 -1 t)))
+                     ((and c1 lbl-p)
+                      (if (and (vecp bw) (not (at bw 2)) (fx>= (at bw 0) 0)
+                               (not (xa-be-a64-ev-stub-ret-p (cdr ir) (cdr os))))
+                        (vec (at bw 0) (at bw 1) t)
+                        (vec -1 -1 t)))
                      (t stub))))
       (xa-be-a64-ev-stubs (cdr ir) (cdr os) c1 s1 (cons (if (and (vecp s1) (null o)) s1 o) acc) bo))))
 
@@ -1841,7 +1858,7 @@
     (let* ((o (car os))
            (ok (cond
                  ((not (vecp o)) (not (vecp cur)))
-                 ((at o 2) (or (equal o cur) (not (has closed (xa-be-a64-ev-key o pos)))))
+                 ((at o 2) (or (fx< (at o 0) 0) (equal o cur) (not (has closed (xa-be-a64-ev-key o pos)))))
                  ((not (vecp hc)) (not (has closed (at o 0))))
                  ((fx= (at o 0) (at hc 0)) (fx>= (at o 1) (at hc 1)))
                  (t (not (has closed (at o 0))))))
@@ -2112,23 +2129,55 @@
       ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)) (nth 3 ins))
       (t nil))))
 
-;; Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass.
+;; Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
 (def xa-be-a64-ev-hot-br-map (v ov j n m)
   (if (fx>= j n)
     m
-    (let* ((o (at ov j))
-           (tg (if (and (vecp o) (not (at o 2)) (not (xa-be-a64-ev-dup-p o)) (fx>= (at o 0) 0)) (xa-be-a64-ev-br-tgt (at v j)) nil)))
-      (xa-be-a64-ev-hot-br-map v ov (fx+ j 1) n (if (null tg) m (put m tg (cons o (get m tg))))))))
+    (let ((tg (xa-be-a64-ev-br-tgt (at v j))))
+      (xa-be-a64-ev-hot-br-map v ov (fx+ j 1) n (if (null tg) m (put m tg (cons (at ov j) (get m tg))))))))
 
-;; True when hot owner list `os` contains `(bid, idx)`.
+;; True when owner list `os` contains hot AIR owner `(bid, idx)`.
 (def xa-be-a64-ev-owners-has-p (os bid idx)
   (cond
     ((null os) nil)
-    ((and (fx= (at (car os) 0) bid) (fx= (at (car os) 1) idx)) t)
+    ((let ((o (car os))) (and (vecp o) (not (at o 2)) (not (xa-be-a64-ev-dup-p o)) (fx= (at o 0) bid) (fx= (at o 1) idx))) t)
     (t (xa-be-a64-ev-owners-has-p (cdr os) bid idx))))
 
-;; Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
-;; actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+;; True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner).
+(def- xa-be-a64-ev-owners-only-p (os bid idx)
+  (cond
+    ((null os) t)
+    ((let ((o (car os))) (and (vecp o) (not (xa-be-a64-ev-dup-p o)) (fx= (at o 0) bid) (fx= (at o 1) idx)))
+     (xa-be-a64-ev-owners-only-p (cdr os) bid idx))
+    (t nil)))
+
+;; First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil.
+(def- xa-be-a64-ev-first-hot-owner (os)
+  (cond
+    ((null os) nil)
+    ((let ((o (car os))) (and (vecp o) (not (at o 2)) (not (xa-be-a64-ev-dup-p o)) (fx>= (at o 0) 0))) (car os))
+    (t (xa-be-a64-ev-first-hot-owner (cdr os)))))
+
+;; True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`.
+(def- xa-be-a64-ev-stub-safe-p (v j e)
+  (cond
+    ((fx>= j e) t)
+    ((eq (car (at v j)) 'blr) nil)
+    ((eq (car (at v j)) 'bl)
+     (and (xa-be-a64-csp-ev-noreturn-p (nth 1 (at v j))) (fx< (fx+ j 1) e) (eq (car (at v (fx+ j 1))) 'brk)
+          (xa-be-a64-ev-stub-safe-p v (fx+ j 1) e)))
+    (t (xa-be-a64-ev-stub-safe-p v (fx+ j 1) e))))
+
+;; True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls).
+(def- xa-be-a64-ev-straight-p (v j e)
+  (cond
+    ((fx>= j e) t)
+    ((or (eq (car (at v j)) 'lbl) (eq (car (at v j)) 'blr) (xa-be-a64-ev-br-p (at v j))) nil)
+    (t (xa-be-a64-ev-straight-p v (fx+ j 1) e))))
+
+;; Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+;; its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+;; to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
 (def xa-be-a64-ev-fix-cold-owners (v ov j n cset bmap acc)
   (if (fx>= j n)
     (xa-air-list-to-vec (reverse acc))
@@ -2139,13 +2188,21 @@
                (l0 (at v j))
                (lbl (if (eq (car l0) 'lbl) (nth 1 l0) nil))
                (hos (if (null lbl) nil (get bmap lbl)))
-               (ok (or (null lbl) (xa-be-a64-ev-owners-has-p hos (at o 0) (at o 1))))
-               (ho (if (or ok (null hos)) nil (car hos)))
-               (trap-p (and (fx> e j) (eq (car (at v (fx- e 1))) 'brk)))
+               (stub-ok (xa-be-a64-ev-stub-safe-p v j e))
+               (trap-p (and stub-ok (fx> e j) (eq (car (at v (fx- e 1))) 'brk)))
+               (small-trap-p (and trap-p (fx<= (fx- e j) 7) (xa-be-a64-ev-straight-p v (fx+ j 1) (fx- e 1))))
+               (ret-stub-p (and stub-ok (fx> e j) (eq (car (at v (fx- e 1))) 'ret)))
+               (ok (and (not ret-stub-p)
+                        (or (null lbl)
+                            (and (xa-be-a64-ev-owners-has-p hos (at o 0) (at o 1))
+                                 (or small-trap-p (xa-be-a64-ev-owners-only-p hos (at o 0) (at o 1)))))))
+               (ho (if (or ok (null hos) ret-stub-p) nil (xa-be-a64-ev-first-hot-owner hos)))
+               (ho-ok (and (vecp ho) (not (has cset (cons (at ho 0) (at ho 1))))
+                           (or small-trap-p (xa-be-a64-ev-owners-only-p hos (at ho 0) (at ho 1)))))
                (no (cond
                      (ok o)
-                     ((and (vecp ho) (not (has cset (cons (at ho 0) (at ho 1))))) (vec (at ho 0) (at ho 1) t))
-                     (trap-p (vec -1 -1 t))
+                     (ho-ok (vec (at ho 0) (at ho 1) t))
+                     ((or trap-p ret-stub-p) (vec -1 -1 t))
                      (t o)))
                (cset1 (if (and (not ok) (vecp no) (fx>= (at no 0) 0)) (put cset (cons (at no 0) (at no 1)) t) cset)))
           (xa-be-a64-ev-fix-cold-owners v ov e n cset1 bmap (xa-be-a64-ev-reps (fx- e j) no acc)))))))
