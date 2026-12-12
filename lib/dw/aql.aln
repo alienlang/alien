@@ -105,7 +105,7 @@
   (def aql-is-null ((e p/DwExpr)) -> p/DwPred (p/PredIsNull e))
   (def aql-is-not-null ((e p/DwExpr)) -> p/DwPred (p/PredIsNotNull e))
   (def aql-prefix ((col i64) (pfx str)) -> p/DwPred (p/PredPrefix col pfx))
-  (def aql-like ((col i64) (pat str)) -> p/DwPred (p/PredLike col pat 0))
+  (def aql-like ((col i64) (pat str)) -> p/DwPred (p/PredLike col pat -1))
   (def aql-ilike ((col i64) (pat str)) -> p/DwPred
     (p/PredCmp (p/CmpEq) (p/ExprFunc "ilike" (pvec-push (pvec-push (pvec-empty) (p/ExprCol col)) (aql-lit-str pat)))
                (aql-lit-bool t)))
@@ -475,7 +475,7 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok ci)
                      (let ((base (if (or (equal op "ilike") (equal op "not-ilike"))
-                                   (aql-ilike ci pat) (p/PredLike ci pat 0))))
+                                   (aql-ilike ci pat) (p/PredLike ci pat -1))))
                        (res/Ok (if (or (equal op "not-like") (equal op "not-ilike")) (p/PredNot base) base))))))))
              ((and (or (equal op "in") (equal op "not-in")) (fx>= (len args) 2))
               (match (bind-expr env (car args))

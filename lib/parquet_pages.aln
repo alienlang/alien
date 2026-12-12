@@ -176,8 +176,8 @@
   (def- specific ((h tc/Compact) (kind i64)) -> tc/Compact
     (tc/field h (case kind ((0) 5) ((1) 6) ((2) 7) ((3) 8) (else 0))))
 
-  ;; Validates sizes, budgets and the CRC of one page, then frames its body by kind.
-  (def- dispatch ((s str) (c m/Chunk) (p i64) (q i64) (h tc/Compact) (acc Scan)) -> (r/Result Scan str)
+  ;; Validates sizes, budgets and the CRC of one page, returning (next-offset . updated-scan) so walk stays self-tail-recursive.
+  (def- dispatch ((s str) (c m/Chunk) (p i64) (q i64) (h tc/Compact) (acc Scan)) -> (r/Result (pair i64 Scan) str)
     (let* ((kind (m/i32-field h 1)) (raw (m/i32-field h 2)) (size (m/i32-field h 3)) (e (fx+ q size))
            (sub-h (specific h kind)) (n (if (or (fx= kind 0) (fx= kind 2) (fx= kind 3)) (m/i32-field sub-h 1) 0))
            (bg (scan-budget acc)) (inflated (if (fx= (m/chunk-codec c) 0) 0 raw)))
@@ -191,13 +191,13 @@
         ((fx= kind 2)
          (if (or (not (fx= p (m/chunk-start c))) (not (null (scan-dict acc)))) (r/Err "parquet: misplaced dictionary page")
            (ok-let ((d (dict-page s q e raw sub-h c)))
-             (walk s c e (make-scan (scan-pages acc) d (reserve bg inflated n) (scan-entries acc))))))
+             (r/Ok (cons e (make-scan (scan-pages acc) d (reserve bg inflated n) (scan-entries acc)))))))
         ((or (fx= kind 0) (fx= kind 3))
          (ok-let ((pi (if (fx= kind 0) (data-v1 s q e raw sub-h c (scan-entries acc))
                         (data-v2 s q e raw sub-h c (scan-entries acc)))))
-           (walk s c e (make-scan (cons pi (scan-pages acc)) (scan-dict acc) (reserve bg inflated (page-n pi))
-                                  (fx+ (scan-entries acc) (page-n pi))))))
-        (t (walk s c e (make-scan (scan-pages acc) (scan-dict acc) (reserve bg 0 0) (scan-entries acc)))))))
+           (r/Ok (cons e (make-scan (cons pi (scan-pages acc)) (scan-dict acc) (reserve bg inflated (page-n pi))
+                                    (fx+ (scan-entries acc) (page-n pi)))))))
+        (t (r/Ok (cons e (make-scan (scan-pages acc) (scan-dict acc) (reserve bg 0 0) (scan-entries acc))))))))
 
   ;; Walks page headers until the chunk's declared value count is reached (bytes left in the extent after the last
   ;; value are ignored, as other readers do) or the extent ends; no header or page may cross the extent.
@@ -210,8 +210,9 @@
            (r/Err "parquet: column chunk value count mismatch")))
         ((fx> (scan-entries acc) (m/chunk-count c)) (r/Err "parquet: column chunk value count mismatch"))
         ((fx<= (budget-pages bg) 0) (r/Err (w/budget-error "pages")))
-        (t (ok-let ((hd (tc/decode-prefix s p end 65536)))
-             (dispatch s c p (car hd) (cdr hd) acc))))))
+        (t (ok-let ((hd (tc/decode-prefix s p end 65536))
+                    (nxt (dispatch s c p (car hd) (cdr hd) acc)))
+             (walk s c (car nxt) (cdr nxt)))))))
 
   ;; Frames every page of a local column chunk under the read budget.
   (def scan-chunk ((s str) (c m/Chunk) (bg Budget)) -> (r/Result Scan str)
