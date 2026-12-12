@@ -1070,6 +1070,9 @@
                           (error (cat "M10 daemon tests failed: " (format-sexp inner))))))
                     ;; 4. Alien-S-GPU PTX kernel verification
                     (print "M10-4: Alien-S-GPU PTX kernel verification...")
+                    (assert-true "jagged-flash-hstu-grid ceil-div near 2^60-1"
+                                 (equal (fh/jagged-flash-hstu-grid 1 1 1152921504606846975 64)
+                                        '(18014398509481984 1 1)))
                     (test-gpu-ptx-kernel! tmpdir)
                     t)))))
     (sh/rm-rf tmpdir)
