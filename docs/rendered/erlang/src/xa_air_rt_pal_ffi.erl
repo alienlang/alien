@@ -209,14 +209,52 @@ xa_air_rt_pal_ffi_strings_and_cleanup() ->
                 'let',
                 [[n, i64, 0], [found, i64, 0]],
                 [
-                    while,
-                    ['<', n, 16777216],
+                    impl,
                     [
-                        'if',
-                        ['==', [zext, i64, [load, i8, ['i64->ptr', ['+', p, n]], 0]], 0],
-                        [progn, ['set!', found, 1], [break]]
+                        wasm32,
+                        [
+                            'let',
+                            [[top, i64, [shl, [call, "rt_wasm_memory_size"], 16]]],
+                            [
+                                'if',
+                                ['u>=', p, top],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                            ],
+                            [
+                                while,
+                                ['<', n, 16777216],
+                                [
+                                    'if',
+                                    ['u>=', n, ['-', top, p]],
+                                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                                ],
+                                [
+                                    'if',
+                                    ['==', [zext, i64, [load, i8, ['i64->ptr', ['+', p, n]], 0]], 0],
+                                    [progn, ['set!', found, 1], [break]]
+                                ],
+                                ['set!', n, ['+', n, 1]]
+                            ]
+                        ]
                     ],
-                    ['set!', n, ['+', n, 1]]
+                    [
+                        portable,
+                        [
+                            while,
+                            ['<', n, 16777216],
+                            [
+                                'if',
+                                ['u<', ['+', p, n], p],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_ptr_ovf"]], [ret, [nil]]]
+                            ],
+                            [
+                                'if',
+                                ['==', [zext, i64, [load, i8, ['i64->ptr', ['+', p, n]], 0]], 0],
+                                [progn, ['set!', found, 1], [break]]
+                            ],
+                            ['set!', n, ['+', n, 1]]
+                        ]
+                    ]
                 ],
                 [
                     'if',
@@ -250,6 +288,7 @@ xa_air_rt_pal_ffi_strings_and_cleanup() ->
                 ['==', p, 0],
                 [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
             ],
+            [call, "rt_ffi_ptr_add_raw", p, n],
             [
                 'let*',
                 [[s, val, [call, "rt_str_alloc", n]], [dst, i64, ['+', ['-', ['val->i64', s], 2], 16]]],
@@ -1170,6 +1209,7 @@ xa_air_rt_pal_ffi_wide_scalars() ->
                     ['==', addr, 0],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", addr, 8],
                 ['let', [[x, i64, [load, i64, ['i64->ptr', addr], 0]]], [tailcall, "rt_ffi_i64_to_val", x]]
             ]
         ],
@@ -1210,6 +1250,7 @@ xa_air_rt_pal_ffi_wide_scalars() ->
                     ['==', addr, 0],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", addr, 8],
                 [
                     'let',
                     [[x, i64, [call, "rt_ffi_val_to_i64", v]]],
@@ -1255,6 +1296,7 @@ xa_air_rt_pal_ffi_wide_scalars() ->
                     ['==', addr, 0],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", addr, 8],
                 ['let', [[x, f64, [load, f64, ['i64->ptr', addr], 0]]], [tailcall, "rt_f64_box", x]]
             ]
         ],
@@ -1300,6 +1342,7 @@ xa_air_rt_pal_ffi_wide_scalars() ->
                     ['==', addr, 0],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", addr, 8],
                 ['let', [[x, f64, [call, "rt_f64_unbox", v]]], [store, f64, ['i64->ptr', addr], 0, x], [ret, [nil]]]
             ]
         ]
@@ -2759,6 +2802,8 @@ xa_air_rt_pal_ffi_dot_and_allocation() ->
                     ['or', ['==', a, 0], ['==', b, 0]],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [f, 0.0]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", a, [shl, n, 3]],
+                [call, "rt_ffi_ptr_add_raw", b, [shl, n, 3]],
                 [
                     'if',
                     ['and', ['>=', n, 4], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
@@ -2845,6 +2890,8 @@ xa_air_rt_pal_ffi_dot_and_allocation() ->
                     ['or', ['==', a, 0], ['==', b, 0]],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil], [nil]]]
                 ],
+                [call, "rt_ffi_ptr_add_raw", a, [shl, n, 3]],
+                [call, "rt_ffi_ptr_add_raw", b, [shl, n, 3]],
                 [
                     'if',
                     ['and', ['>=', n, 4], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
