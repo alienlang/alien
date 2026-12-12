@@ -82,9 +82,28 @@
     ((res/Err _) nil)
     ((res/Ok wire) (match (lz/lzma-decode wire) ((res/Ok out) (equal out "")) ((res/Err _) nil)))))
 
+;; Deterministic xorshift32 byte stream with dense 4-byte matches to stress O(1)-stack Wasm32 --wasm-no-tail-call loops.
+(def- stress-payload ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (b (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b (fxshl b 5)) 4294967295))
+           (tag (fxand c 3)))
+      (stress-payload (fx+ i 1) n c
+                      (if (fx= tag 0) (strbuf-push-str! out "ABCD") (strbuf-push-byte! out (fxand c 255)))))))
+
+;; Pins O(1) call-stack depth across LZMA1/LZMA2/XZ/Bzip2 encode+decode on Wasm32 --wasm-no-tail-call.
+(def- check-wasm-no-tail-call-stack () -> bool
+  (let ((s (stress-payload 0 18000 305419896 (strbuf-new 32768))))
+    (and (roundtrip 0 (bz/bzip2-encode s) s)
+         (roundtrip 2 (lz/lzma-encode s) s)
+         (roundtrip 3 (lz/lzma2-encode s) s)
+         (roundtrip 1 (xz/xz-encode-opts s 4 8 4096 (lim/default-limits)) s))))
+
 ;; Returns a stable marker on success in every native and emulated backend mode.
 (def main () -> str
   (if (and (check-sources (list "" (bytes-byte 0) (b/repeat-pattern (cat "abracadabra" (bytes-u32 4278190080)) 1234)))
            (check-ring-growth-boundary)
-           (check-empty-alone-general))
+           (check-empty-alone-general)
+           (check-wasm-no-tail-call-stack))
     "BZIP2_XZ_PURE_OK" "BZIP2_XZ_PURE_FAILURE"))
