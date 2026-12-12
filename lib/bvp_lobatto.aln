@@ -6,14 +6,16 @@
 ;;; adaptive 1-or-2 node mesh refinement.
 
 (module bvp_lobatto
-  (export BvpOdeFn BvpBcFn BvpOdeJacFn BvpBcJacFn
+  (export BvpOdeFn BvpOdeBatchFn BvpBcFn BvpOdeJacFn BvpBcJacFn
           CollocEval CollocJac
           bvp-colloc-eval-valid? bvp-colloc-jac-valid?
           bvp-colloc-res bvp-colloc-fnodes bvp-colloc-ymid bvp-colloc-fmid
           bvp-jac-a bvp-jac-b bvp-jac-c bvp-jac-ga bvp-jac-gb bvp-jac-gp
           bvp-mesh-valid? bvp-validate-problem
-          bvp-colloc-residual bvp-colloc-jacobian bvp-colloc-jacobian-exact
-          bvp-lobatto-rms-residuals bvp-eval-hermite bvp-eval-hermite-many
+          bvp-colloc-residual bvp-colloc-residual-vec
+          bvp-colloc-jacobian bvp-colloc-jacobian-vec bvp-colloc-jacobian-exact
+          bvp-lobatto-rms-residuals bvp-lobatto-rms-residuals-vec
+          bvp-eval-hermite bvp-eval-hermite-many
           bvp-refine-mesh)
 
   (import result :as r)
@@ -21,6 +23,9 @@
 
   ;; ODE right-hand-side callback f(x, y, p) returning dy/dx of length n.
   (type BvpOdeFn (fn (f64 f64-vec f64-vec) f64-vec))
+
+  ;; Vectorized batch ODE callback f(xs, ys, p, cnt) evaluating dy/dx across cnt interleaved points.
+  (type BvpOdeBatchFn (fn (f64-vec f64-vec f64-vec i64) f64-vec))
 
   ;; Boundary condition residual callback g(y(a), y(b), p) returning length n + k.
   (type BvpBcFn (fn (f64-vec f64-vec f64-vec) f64-vec))
@@ -1104,6 +1109,411 @@
              (lobatto-rms-loop fun x y p (colloceval-f-nodes ev) (colloceval-f-mid ev)
                (colloceval-res ev) (f64-vec-make m 0.0) 0 m nn)))))))
 
+  ;; Builds midpoint coordinates xm[i] = x[i] + 0.5*(x[i+1] - x[i]) in 256-bit AVX2.
+  (def- build-xmid-vec ((x f64-vec) (xm !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) xm
+      (let ((x0 (f64-vec-ref x i)))
+        (build-xmid-vec x (f64-vec-set xm i (f64+ x0 (f64* 0.5 (f64- (f64-vec-ref x (fx+ i 1)) x0)))) (fx+ i 1) m))))
+
+  ;; Builds all m*n cubic Hermite midpoint states ym[o0+j] across intervals [0..m).
+  (def- build-ymid-all ((x f64-vec) (y f64-vec) (fn f64-vec) (ym !f64-vec) (blk i64) (m i64) (n i64)) -> f64-vec
+    (if (fx>= blk m) ym
+      (let* ((h8 (f64* 0.125 (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))))
+             (o0 (fx* blk n)) (o1 (fx+ o0 n)))
+        (cond
+          ((fx= n 2)
+           (let* ((ym0 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y o0) (f64-vec-ref y o1)))
+                             (f64* h8 (f64- (f64-vec-ref fn o0) (f64-vec-ref fn o1)))))
+                  (ym1 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y (fx+ o0 1)) (f64-vec-ref y (fx+ o1 1))))
+                             (f64* h8 (f64- (f64-vec-ref fn (fx+ o0 1)) (f64-vec-ref fn (fx+ o1 1)))))))
+             (build-ymid-all x y fn (f64-vec-set (f64-vec-set ym o0 ym0) (fx+ o0 1) ym1) (fx+ blk 1) m n)))
+          (t (build-ymid-all x y fn (build-ymid-into y fn ym o0 o1 h8 0 n) (fx+ blk 1) m n))))))
+
+  ;; Writes midpoint state y_{i+1/2} into ym[o0..o0+n) in place.
+  (def- build-ymid-into ((y f64-vec) (fn f64-vec) (ym !f64-vec) (o0 i64) (o1 i64) (h8 f64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) ym
+      (let* ((j0 (fx+ o0 j)) (j1 (fx+ o1 j))
+             (val (f64+ (f64* 0.5 (f64+ (f64-vec-ref y j0) (f64-vec-ref y j1)))
+                    (f64* h8 (f64- (f64-vec-ref fn j0) (f64-vec-ref fn j1))))))
+        (build-ymid-into y fn (f64-vec-set ym j0 val) o0 o1 h8 (fx+ j 1) n))))
+
+  ;; Writes all m*n Simpson collocation residuals res[o0+j] from flat fn and fm arrays.
+  (def- build-res-all ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res !f64-vec)
+                       (blk i64) (m i64) (n i64)) -> !f64-vec
+    (if (fx>= blk m) res
+      (let* ((h6 (f64/ (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)) 6.0))
+             (o0 (fx* blk n)) (o1 (fx+ o0 n)))
+        (cond
+          ((fx= n 2)
+           (let* ((r0 (f64- (f64- (f64-vec-ref y o1) (f64-vec-ref y o0))
+                            (f64* h6 (f64+ (f64+ (f64-vec-ref fn o0) (f64* 4.0 (f64-vec-ref fm o0))) (f64-vec-ref fn o1)))))
+                  (o0b (fx+ o0 1)) (o1b (fx+ o1 1))
+                  (r1 (f64- (f64- (f64-vec-ref y o1b) (f64-vec-ref y o0b))
+                            (f64* h6 (f64+ (f64+ (f64-vec-ref fn o0b) (f64* 4.0 (f64-vec-ref fm o0b))) (f64-vec-ref fn o1b))))))
+             (build-res-all x y fn fm (f64-vec-set (f64-vec-set res o0 r0) o0b r1) (fx+ blk 1) m n)))
+          (t (build-res-all x y fn fm (write-colloc-row-off y fn fm res o0 o1 h6 0 n) (fx+ blk 1) m n))))))
+
+  ;; Writes one interval of Simpson collocation residuals reading fm from fm[o0+j].
+  (def- write-colloc-row-off ((y f64-vec) (fn f64-vec) (fm f64-vec) (res !f64-vec)
+                              (o0 i64) (o1 i64) (h6 f64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) res
+      (let* ((j0 (fx+ o0 j)) (j1 (fx+ o1 j))
+             (dy (f64- (f64-vec-ref y j1) (f64-vec-ref y j0)))
+             (fsum (f64+ (f64+ (f64-vec-ref fn j0) (f64* 4.0 (f64-vec-ref fm j0))) (f64-vec-ref fn j1))))
+        (write-colloc-row-off y fn fm (f64-vec-set res j0 (f64- dy (f64* h6 fsum))) o0 o1 h6 (fx+ j 1) n))))
+
+  ;; Evaluates exact 4th-order Lobatto IIIA collocation and BC residuals using a vectorized batch ODE callback.
+  (def (bvp-colloc-residual-vec lim-t) ((vfun BvpOdeBatchFn) (bc BvpBcFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                                        (n int) (limits lim-t)) -> (r/Result CollocEval str)
+    (match (bvp-validate-problem x y p n limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok dims)
+       (let* ((m (at dims 0)) (nn (at dims 1)) (k (at dims 2)) (nx (at dims 3))
+              (yn (at dims 4)) (nvars (at dims 5)) (mn (fx* m nn))
+              (fn (vfun x y p nx)))
+         (if (not (and (fx= (f64-vec-len fn) yn) (vec-fin? fn)))
+           (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+           (let* ((xm (build-xmid-vec x (f64-vec-make m 0.0) 0 m))
+                  (ym (build-ymid-all x y fn (f64-vec-make mn 0.0) 0 m nn)))
+             (if (not (and (vec-fin? xm) (vec-fin? ym)))
+               (r/Err "bvp: nonfinite ODE evaluation point")
+               (let ((fm (vfun xm ym p m)))
+                 (if (not (and (fx= (f64-vec-len fm) mn) (vec-fin? fm)))
+                   (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+                   (let (((res0 !f64-vec) (build-res-all x y fn fm (f64-vec-make nvars 0.0) 0 m nn)))
+                     (match (call-bc bc (extract-node y 0 nn) (extract-node y mn nn) p (fx+ nn k))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok gv)
+                        (finish-colloc-eval (copy-lanes gv 0 res0 mn (fx+ nn k) 0) fn ym fm m nn k)))))))))))))
+
+  ;; Perturbs component col across all cnt interleaved states in yp and records 1/d in invd.
+  (def- perturb-col-all ((y f64-vec) (yp !f64-vec) (invd !f64-vec) (i i64) (cnt i64) (n i64) (col i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= i cnt) (cons yp invd)
+      (let* ((idx (fx+ (fx* i n) col)) (vj (f64-vec-ref y idx)) (vp (fd-perturb-m vj)) (d (f64- vp vj)))
+        (if (or (f64= d 0.0) (not (finite-f64? d)) (not (finite-f64? vp)))
+          (cons (f64-vec-make 0 0.0) invd)
+          (perturb-col-all y (f64-vec-set yp idx vp) (f64-vec-set invd i (f64/ 1.0 d)) (fx+ i 1) cnt n col)))))
+
+  ;; Scatters finite-difference column col of cnt n x n Jacobians from fp and f0 into jac-out.
+  (def- scatter-jac-col ((fp f64-vec) (f0 f64-vec) (invd f64-vec) (jout !f64-vec)
+                         (i i64) (cnt i64) (n i64) (col i64)) -> !f64-vec
+    (if (fx>= i cnt) jout
+      (let* ((id (f64-vec-ref invd i)) (fo (fx* i n)) (jo (fx+ (fx* i (fx* n n)) col)))
+        (cond
+          ((fx= n 2)
+           (scatter-jac-col fp f0 invd
+             (f64-vec-set (f64-vec-set jout jo (f64* (f64- (f64-vec-ref fp fo) (f64-vec-ref f0 fo)) id))
+               (fx+ jo 2) (f64* (f64- (f64-vec-ref fp (fx+ fo 1)) (f64-vec-ref f0 (fx+ fo 1))) id))
+             (fx+ i 1) cnt n col))
+          (t (scatter-jac-col fp f0 invd (scatter-jac-rows fp f0 id jout fo jo 0 n) (fx+ i 1) cnt n col))))))
+
+  ;; Writes n rows of one finite-difference Jacobian column at stride n.
+  (def- scatter-jac-rows ((fp f64-vec) (f0 f64-vec) (id f64) (jout !f64-vec) (fo i64) (jo i64) (r i64) (n i64)) -> !f64-vec
+    (if (fx>= r n) jout
+      (let ((d (f64* (f64- (f64-vec-ref fp (fx+ fo r)) (f64-vec-ref f0 (fx+ fo r))) id)))
+        (scatter-jac-rows fp f0 id (f64-vec-set jout (fx+ jo (fx* r n)) d) fo jo (fx+ r 1) n))))
+
+  ;; Computes all cnt n x n ODE Jacobians df/dy in n batch evaluations of vfun.
+  (def- batch-fd-jy ((vfun BvpOdeBatchFn) (xs f64-vec) (ys f64-vec) (p f64-vec) (f0 f64-vec)
+                     (jout !f64-vec) (col i64) (cnt i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx>= col n) (r/Ok jout)
+      (let* ((cn (fx* cnt n))
+             (pr (perturb-col-all ys (copy-lanes-loop ys 0 (f64-vec-make cn 0.0) 0 cn 0) (f64-vec-make cnt 0.0) 0 cnt n col)))
+        (if (fx= (f64-vec-len (car pr)) 0)
+          (r/Err "bvp: zero finite-difference step")
+          (let ((fp (vfun xs (car pr) p cnt)))
+            (if (not (and (fx= (f64-vec-len fp) cn) (vec-fin? fp)))
+              (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+              (batch-fd-jy vfun xs ys p f0 (scatter-jac-col fp f0 (cdr pr) jout 0 cnt n col) (fx+ col 1) cnt n)))))))
+
+  ;; Scatters finite-difference parameter column col of cnt n x k Jacobians from fp and f0 into pout.
+  (def- scatter-pjac-col ((fp f64-vec) (f0 f64-vec) (inv-dp f64) (pout !f64-vec)
+                          (i i64) (cnt i64) (n i64) (k i64) (col i64)) -> !f64-vec
+    (if (fx>= i cnt) pout
+      (let ((fo (fx* i n)) (po (fx+ (fx* i (fx* n k)) col)))
+        (scatter-pjac-col fp f0 inv-dp (scatter-pjac-rows fp f0 inv-dp pout fo po 0 n k) (fx+ i 1) cnt n k col))))
+
+  ;; Writes n rows of one parameter Jacobian column at stride k.
+  (def- scatter-pjac-rows ((fp f64-vec) (f0 f64-vec) (inv-dp f64) (pout !f64-vec)
+                           (fo i64) (po i64) (r i64) (n i64) (k i64)) -> !f64-vec
+    (if (fx>= r n) pout
+      (let ((d (f64* (f64- (f64-vec-ref fp (fx+ fo r)) (f64-vec-ref f0 (fx+ fo r))) inv-dp)))
+        (scatter-pjac-rows fp f0 inv-dp (f64-vec-set pout (fx+ po (fx* r k)) d) fo po (fx+ r 1) n k))))
+
+  ;; Computes all cnt n x k parameter Jacobians df/dp in k batch evaluations of vfun.
+  (def- batch-fd-jp ((vfun BvpOdeBatchFn) (xs f64-vec) (ys f64-vec) (p f64-vec) (f0 f64-vec)
+                     (pout !f64-vec) (col i64) (cnt i64) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx>= col k) (r/Ok pout)
+      (let* ((pv (f64-vec-ref p col)) (vp (fd-perturb-m pv)) (dp (f64- vp pv)))
+        (if (or (f64= dp 0.0) (not (finite-f64? dp)) (not (finite-f64? vp)))
+          (r/Err "bvp: zero parameter finite-difference step")
+          (let* ((pp (f64-vec-set (copy-lanes-loop p 0 (f64-vec-make k 0.0) 0 k 0) col vp))
+                 (fp (vfun xs ys pp cnt)))
+            (if (not (and (fx= (f64-vec-len fp) (fx* cnt n)) (vec-fin? fp)))
+              (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+              (batch-fd-jp vfun xs ys p f0
+                (scatter-pjac-col fp f0 (f64/ 1.0 dp) pout 0 cnt n k col) (fx+ col 1) cnt n k)))))))
+
+  ;; Assembles flat A, B, C collocation Jacobian blocks for n=2 directly from precomputed jn, jm, pn, pm arrays.
+  (def- assemble-blocks-vec-2 ((x f64-vec) (jn f64-vec) (jm f64-vec) (pn f64-vec) (pm f64-vec)
+                               (a-out !f64-vec) (b-out !f64-vec) (c-out !f64-vec)
+                               (ga f64-vec) (gb f64-vec) (gp f64-vec) (blk i64) (m i64) (k i64)) -> (r/Result CollocJac str)
+    (if (fx>= blk m)
+      (finish-colloc-jac a-out b-out c-out ga gb gp m 2 k)
+      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
+             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o0 (fxshl blk 2)) (o1 (fx+ o0 4))
+             (a00 (f64-vec-ref jn o0)) (a01 (f64-vec-ref jn (fx+ o0 1)))
+             (a10 (f64-vec-ref jn (fx+ o0 2))) (a11 (f64-vec-ref jn (fx+ o0 3)))
+             (b00 (f64-vec-ref jn o1)) (b01 (f64-vec-ref jn (fx+ o1 1)))
+             (b10 (f64-vec-ref jn (fx+ o1 2))) (b11 (f64-vec-ref jn (fx+ o1 3)))
+             (m00 (f64-vec-ref jm o0)) (m01 (f64-vec-ref jm (fx+ o0 1)))
+             (m10 (f64-vec-ref jm (fx+ o0 2))) (m11 (f64-vec-ref jm (fx+ o0 3)))
+             (pa00 (f64+ (f64+ 0.0 (f64* m00 a00)) (f64* m01 a10)))
+             (pa01 (f64+ (f64+ 0.0 (f64* m00 a01)) (f64* m01 a11)))
+             (pa10 (f64+ (f64+ 0.0 (f64* m10 a00)) (f64* m11 a10)))
+             (pa11 (f64+ (f64+ 0.0 (f64* m10 a01)) (f64* m11 a11)))
+             (pb00 (f64+ (f64+ 0.0 (f64* m00 b00)) (f64* m01 b10)))
+             (pb01 (f64+ (f64+ 0.0 (f64* m00 b01)) (f64* m01 b11)))
+             (pb10 (f64+ (f64+ 0.0 (f64* m10 b00)) (f64* m11 b10)))
+             (pb11 (f64+ (f64+ 0.0 (f64* m10 b01)) (f64* m11 b11)))
+             ((a1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a-out o0
+                (f64- (f64- -1.0 (f64* h6 (f64+ a00 (f64* 2.0 m00)))) (f64* h2-12 pa00)))
+                (fx+ o0 1) (f64- (f64- 0.0 (f64* h6 (f64+ a01 (f64* 2.0 m01)))) (f64* h2-12 pa01)))
+                (fx+ o0 2) (f64- (f64- 0.0 (f64* h6 (f64+ a10 (f64* 2.0 m10)))) (f64* h2-12 pa10)))
+                (fx+ o0 3) (f64- (f64- -1.0 (f64* h6 (f64+ a11 (f64* 2.0 m11)))) (f64* h2-12 pa11))))
+             ((b1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b-out o0
+                (f64+ (f64- 1.0 (f64* h6 (f64+ b00 (f64* 2.0 m00)))) (f64* h2-12 pb00)))
+                (fx+ o0 1) (f64+ (f64- 0.0 (f64* h6 (f64+ b01 (f64* 2.0 m01)))) (f64* h2-12 pb01)))
+                (fx+ o0 2) (f64+ (f64- 0.0 (f64* h6 (f64+ b10 (f64* 2.0 m10)))) (f64* h2-12 pb10)))
+                (fx+ o0 3) (f64+ (f64- 1.0 (f64* h6 (f64+ b11 (f64* 2.0 m11)))) (f64* h2-12 pb11))))
+             ((c1 !f64-vec)
+              (cond
+                ((fx= k 0) c-out)
+                ((fx= k 1)
+                 (let* ((co (fxshl blk 1)) (co1 (fx+ co 2))
+                        (p00 (f64-vec-ref pn co)) (p01 (f64-vec-ref pn (fx+ co 1)))
+                        (p10 (f64-vec-ref pn co1)) (p11 (f64-vec-ref pn (fx+ co1 1)))
+                        (pm0 (f64-vec-ref pm co)) (pm1 (f64-vec-ref pm (fx+ co 1)))
+                        (s0 (f64+ (f64+ p00 (f64* 4.0 pm0)) p10)) (s1 (f64+ (f64+ p01 (f64* 4.0 pm1)) p11))
+                        (dp0 (f64- (f64+ (f64+ 0.0 (f64* m00 p00)) (f64* m01 p01)) (f64+ (f64+ 0.0 (f64* m00 p10)) (f64* m01 p11))))
+                        (dp1 (f64- (f64+ (f64+ 0.0 (f64* m10 p00)) (f64* m11 p01)) (f64+ (f64+ 0.0 (f64* m10 p10)) (f64* m11 p11)))))
+                   (f64-vec-set (f64-vec-set c-out co (f64- (f64- 0.0 (f64* h6 s0)) (f64* h2-12 dp0)))
+                     (fx+ co 1) (f64- (f64- 0.0 (f64* h6 s1)) (f64* h2-12 dp1)))))
+                (t (write-c-block-off pn pm jm c-out (fx* blk (fx* 2 k)) (fx* (fx+ blk 1) (fx* 2 k)) o0 h6 h2-12 0 0 2 k)))))
+        (assemble-blocks-vec-2 x jn jm pn pm a1 b1 c1 ga gb gp (fx+ blk 1) m k))))
+
+  ;; Computes dot product of row r of slice jm[jmo..] against col c of slice b[bo..] with inner dim n and b-stride bc.
+  (def- mat-mul-off ((jm f64-vec) (jmo i64) (b f64-vec) (bo i64) (r i64) (c i64)
+                     (n i64) (bc i64) (t0 i64) (acc f64)) -> f64
+    (if (fx>= t0 n) acc
+      (mat-mul-off jm jmo b bo r c n bc (fx+ t0 1)
+        (f64+ acc (f64* (f64-vec-ref jm (fx+ jmo (fx+ (fx* r n) t0)))
+                    (f64-vec-ref b (fx+ bo (fx+ (fx* t0 bc) c))))))))
+
+  ;; Writes A_i for general n from flat jn and jm arrays in place (zero copies).
+  (def- write-a-block-off ((jn f64-vec) (jm f64-vec) (a-out !f64-vec)
+                           (o0 i64) (h6 f64) (h2-12 f64) (r i64) (c i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx>= r n) a-out)
+      ((fx>= c n) (write-a-block-off jn jm a-out o0 h6 h2-12 (fx+ r 1) 0 n))
+      (t (let* ((idx (fx+ (fx* r n) c)) (diag (if (fx= r c) -1.0 0.0))
+                (j0v (f64-vec-ref jn (fx+ o0 idx))) (jmv (f64-vec-ref jm (fx+ o0 idx)))
+                (jmj0 (mat-mul-off jm o0 jn o0 r c n n 0 0.0))
+                (av (f64- (f64- diag (f64* h6 (f64+ j0v (f64* 2.0 jmv)))) (f64* h2-12 jmj0))))
+           (write-a-block-off jn jm (f64-vec-set a-out (fx+ o0 idx) av) o0 h6 h2-12 r (fx+ c 1) n)))))
+
+  ;; Writes B_i for general n from flat jn and jm arrays in place (zero copies).
+  (def- write-b-block-off ((jn f64-vec) (jm f64-vec) (b-out !f64-vec)
+                           (o0 i64) (o1 i64) (h6 f64) (h2-12 f64) (r i64) (c i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx>= r n) b-out)
+      ((fx>= c n) (write-b-block-off jn jm b-out o0 o1 h6 h2-12 (fx+ r 1) 0 n))
+      (t (let* ((idx (fx+ (fx* r n) c)) (diag (if (fx= r c) 1.0 0.0))
+                (j1v (f64-vec-ref jn (fx+ o1 idx))) (jmv (f64-vec-ref jm (fx+ o0 idx)))
+                (jmj1 (mat-mul-off jm o0 jn o1 r c n n 0 0.0))
+                (bv (f64+ (f64- diag (f64* h6 (f64+ j1v (f64* 2.0 jmv)))) (f64* h2-12 jmj1))))
+           (write-b-block-off jn jm (f64-vec-set b-out (fx+ o0 idx) bv) o0 o1 h6 h2-12 r (fx+ c 1) n)))))
+
+  ;; Writes C_i for general n, k from flat pn, pm, jm arrays.
+  (def- write-c-block-off ((pn f64-vec) (pm f64-vec) (jm f64-vec) (c-out !f64-vec)
+                           (po0 i64) (po1 i64) (jmo i64) (h6 f64) (h2-12 f64)
+                           (r i64) (c i64) (n i64) (k i64)) -> !f64-vec
+    (cond
+      ((or (fx= k 0) (fx>= r n)) c-out)
+      ((fx>= c k) (write-c-block-off pn pm jm c-out po0 po1 jmo h6 h2-12 (fx+ r 1) 0 n k))
+      (t (let* ((idx (fx+ (fx* r k) c))
+                (psum (f64+ (f64+ (f64-vec-ref pn (fx+ po0 idx)) (f64* 4.0 (f64-vec-ref pm (fx+ po0 idx))))
+                        (f64-vec-ref pn (fx+ po1 idx))))
+                (jmdp (f64- (mat-mul-off jm jmo pn po0 r c n k 0 0.0) (mat-mul-off jm jmo pn po1 r c n k 0 0.0)))
+                (val (f64- (f64- 0.0 (f64* h6 psum)) (f64* h2-12 jmdp))))
+           (write-c-block-off pn pm jm (f64-vec-set c-out (fx+ po0 idx) val) po0 po1 jmo h6 h2-12 r (fx+ c 1) n k)))))
+
+  ;; Assembles A, B, C blocks for general n, k from precomputed flat jn, jm, pn, pm arrays in place.
+  (def- assemble-blocks-vec ((x f64-vec) (jn f64-vec) (jm f64-vec) (pn f64-vec) (pm f64-vec)
+                             (a-out !f64-vec) (b-out !f64-vec) (c-out !f64-vec)
+                             (ga f64-vec) (gb f64-vec) (gp f64-vec) (blk i64) (m i64) (n i64) (k i64))
+      -> (r/Result CollocJac str)
+    (cond
+      ((and (fx= n 2) (fx= blk 0))
+       (assemble-blocks-vec-2 x jn jm pn pm a-out b-out c-out ga gb gp 0 m k))
+      ((fx>= blk m) (finish-colloc-jac a-out b-out c-out ga gb gp m n k))
+      (t (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
+                (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0))
+                (nn2 (fx* n n)) (o0 (fx* blk nn2)) (o1 (fx+ o0 nn2))
+                ((a1 !f64-vec) (write-a-block-off jn jm a-out o0 h6 h2-12 0 0 n))
+                ((b1 !f64-vec) (write-b-block-off jn jm b-out o0 o1 h6 h2-12 0 0 n))
+                (nk2 (fx* n k))
+                ((c1 !f64-vec) (if (fx= k 0) c-out
+                                 (write-c-block-off pn pm jm c-out (fx* blk nk2) (fx* (fx+ blk 1) nk2) o0 h6 h2-12 0 0 n k))))
+           (assemble-blocks-vec x jn jm pn pm a1 b1 c1 ga gb gp (fx+ blk 1) m n k)))))
+
+  ;; Core body of bvp-colloc-jacobian-vec shared by direct and arena-wrapped paths.
+  (def- colloc-jac-vec-core ((vfun BvpOdeBatchFn) (bc BvpBcFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                             (ev CollocEval) (m i64) (nn i64) (k i64) (nx i64)
+                             (nxnn i64) (mnn i64) (nxnk i64) (mnk i64)) -> (r/Result CollocJac str)
+    (let ((res (colloceval-res ev)) (fn (colloceval-f-nodes ev))
+          (ym (colloceval-y-mid ev)) (fm (colloceval-f-mid ev)))
+      (match (eval-bc-jac bc dummy-bc-jac nil (extract-node y 0 nn) (extract-node y (fx* m nn) nn)
+               p res (fx* m nn) nn k)
+        ((r/Err e) (r/Err e))
+        ((r/Ok g-blocks)
+         (let ((xm (build-xmid-vec x (f64-vec-make m 0.0) 0 m)))
+           (match (batch-fd-jy vfun x y p fn (f64-vec-make nxnn 0.0) 0 nx nn)
+             ((r/Err e) (r/Err e))
+             ((r/Ok jn)
+              (match (batch-fd-jy vfun xm ym p fm (f64-vec-make mnn 0.0) 0 m nn)
+                ((r/Err e) (r/Err e))
+                ((r/Ok jm)
+                 (match (if (fx= k 0) (r/Ok (f64-vec-make 0 0.0))
+                          (batch-fd-jp vfun x y p fn (f64-vec-make nxnk 0.0) 0 nx nn k))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok pn)
+                    (match (if (fx= k 0) (r/Ok (f64-vec-make 0 0.0))
+                             (batch-fd-jp vfun xm ym p fm (f64-vec-make mnk 0.0) 0 m nn k))
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok pm)
+                       (assemble-blocks-vec x jn jm pn pm (f64-vec-make mnn 0.0) (f64-vec-make mnn 0.0)
+                         (f64-vec-make mnk 0.0) (at g-blocks 0) (at g-blocks 1) (at g-blocks 2) 0 m nn k))))))))))))))
+
+  ;; Assembles the Lobatto IIIA collocation Jacobian using a vectorized batch ODE callback (arena-wrapped for large meshes).
+  (def (bvp-colloc-jacobian-vec ev-t lim-t) ((vfun BvpOdeBatchFn) (bc BvpBcFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                                             (eval ev-t) (n int) (limits lim-t)) -> (r/Result CollocJac str)
+    (match (bvp-validate-problem x y p n limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok dims)
+        (if (not (bvp-colloc-eval-valid? eval))
+          (r/Err "bvp: invalid CollocEval")
+          (let* (((ev CollocEval) (abd/bvp-narrow eval))
+                 (m (at dims 0))
+                 (nn (at dims 1))
+                 (k (at dims 2))
+                 (nx (at dims 3))
+                 (cap (abd/bvp-limits-max-lanes limits))
+                 (nk (abd/bvp-checked-add nn k cap))
+                 (nxnn (abd/bvp-checked-mul nx (abd/bvp-checked-mul nn nn cap) cap))
+                 (mnn (abd/bvp-checked-mul m (abd/bvp-checked-mul nn nn cap) cap))
+                 (nxnk (abd/bvp-checked-mul nx (abd/bvp-checked-mul nn k cap) cap))
+                 (mnk (abd/bvp-checked-mul m (abd/bvp-checked-mul nn k cap) cap)))
+            (cond
+              ((or (not (and (fx= (abd/bvp-narrow (colloceval-m ev)) m)
+                          (fx= (abd/bvp-narrow (colloceval-n ev)) nn)
+                          (fx= (abd/bvp-narrow (colloceval-k ev)) k)))
+                 (fx< nk 0) (fx< nxnn 0) (fx< mnn 0) (fx< nxnk 0) (fx< mnk 0))
+               (r/Err "bvp: mismatched CollocEval or Jacobian exceeds max-lanes"))
+              ((fx>= m 512)
+               (with-arena (colloc-jac-vec-core vfun bc x y p ev m nn k nx nxnn mnn nxnk mnk)))
+              (t
+               (colloc-jac-vec-core vfun bc x y p ev m nn k nx nxnn mnn nxnk mnk))))))))
+
+  ;; Builds Lobatto quadrature points xq[i] = x[i] + tv*(x[i+1] - x[i]) in 256-bit AVX2.
+  (def- build-xq-vec ((x f64-vec) (tv f64) (xq !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) xq
+      (let ((x0 (f64-vec-ref x i)))
+        (build-xq-vec x tv (f64-vec-set xq i (f64+ x0 (f64* tv (f64- (f64-vec-ref x (fx+ i 1)) x0)))) (fx+ i 1) m))))
+
+  ;; Evaluates cubic Hermite states S(x_i + tv*h) across all m intervals into out[0..m*n).
+  (def- build-hermite-all ((x f64-vec) (y f64-vec) (fn f64-vec) (tv f64) (out !f64-vec)
+                           (blk i64) (m i64) (n i64)) -> f64-vec
+    (if (fx>= blk m) out
+      (let ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))) (o0 (fx* blk n)))
+        (build-hermite-all x y fn tv (hermite-val-into y fn out o0 o0 h tv 0 n) (fx+ blk 1) m n))))
+
+  ;; Computes 5-point Gauss-Lobatto L2 residual norms across all m intervals from pre-evaluated f1 and f3 arrays.
+  (def- lobatto-rms-from-f ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res f64-vec)
+                            (f1 f64-vec) (f3 f64-vec) (rms !f64-vec) (blk i64) (m i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx>= blk m) (finish-rms-vec rms)
+      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
+             (inv-h (f64/ 1.0 h)) (o0 (fx* blk n))
+             (val (lobatto-quad-off y fn f1 f3 res fm o0 h inv-h 0 n 0.0 0.0 0.0)))
+        (lobatto-rms-from-f x y fn fm res f1 f3 (f64-vec-set rms blk val) (fx+ blk 1) m n))))
+
+  ;; Fused 5-point Gauss-Lobatto quadrature integral reading f1 and f3 from flat offset o0+j.
+  (def- lobatto-quad-off ((y f64-vec) (fn f64-vec) (f1 f64-vec) (f3 f64-vec) (res f64-vec) (fm f64-vec)
+                          (o0 i64) (h f64) (inv-h f64) (j i64) (n i64) (q1 f64) (q2 f64) (q3 f64)) -> f64
+    (if (fx>= j n)
+      (let* ((w1 (f64/ 49.0 180.0)) (w2 (f64/ 16.0 45.0))
+             (integ (f64+ (f64* w1 (f64+ q1 q3)) (f64* w2 q2))))
+        (f64sqrt (max-f64 0.0 integ)))
+      (let* ((j0 (fx+ o0 j)) (j1 (fx+ j0 n))
+             (y0 (f64-vec-ref y j0)) (y1 (f64-vec-ref y j1))
+             (fn0 (f64-vec-ref fn j0)) (fn1 (f64-vec-ref fn j1))
+             (dy (f64- y1 y0)) (a1 (f64* h fn0))
+             (a2 (f64- (f64* 3.0 dy) (f64* h (f64+ (f64* 2.0 fn0) fn1))))
+             (a3 (f64- (f64* h (f64+ fn0 fn1)) (f64* 2.0 dy)))
+             (t1 (lobatto-t1)) (t3 (lobatto-t3))
+             (sp1 (f64* inv-h (f64+ a1 (f64* t1 (f64+ (f64* 2.0 a2) (f64* 3.0 (f64* t1 a3)))))))
+             (sp3 (f64* inv-h (f64+ a1 (f64* t3 (f64+ (f64* 2.0 a2) (f64* 3.0 (f64* t3 a3)))))))
+             (fj1 (f64-vec-ref f1 j0)) (fj3 (f64-vec-ref f3 j0)) (fjm (f64-vec-ref fm j0))
+             (r1 (f64/ (f64- sp1 fj1) (f64+ 1.0 (abs-f64 fj1))))
+             (r2 (f64/ (f64* 1.5 (f64-vec-ref res j0)) (f64* h (f64+ 1.0 (abs-f64 fjm)))))
+             (r3 (f64/ (f64- sp3 fj3) (f64+ 1.0 (abs-f64 fj3)))))
+        (lobatto-quad-off y fn f1 f3 res fm o0 h inv-h (fx+ j 1) n
+          (f64+ q1 (f64* r1 r1)) (f64+ q2 (f64* r2 r2)) (f64+ q3 (f64* r3 r3))))))
+
+  ;; Core body of bvp-lobatto-rms-residuals-vec shared by direct and arena-wrapped paths.
+  (def- lobatto-rms-vec-core ((vfun BvpOdeBatchFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                               (ev CollocEval) (m i64) (nn i64) (mn i64)) -> (r/Result f64-vec str)
+    (let* ((fn (colloceval-f-nodes ev)) (fm (colloceval-f-mid ev)) (res (colloceval-res ev))
+           (xq1 (build-xq-vec x (lobatto-t1) (f64-vec-make m 0.0) 0 m))
+           (s1 (build-hermite-all x y fn (lobatto-t1) (f64-vec-make mn 0.0) 0 m nn)))
+      (if (not (and (vec-fin? xq1) (vec-fin? s1)))
+        (r/Err "bvp: nonfinite ODE evaluation point")
+        (let ((f1 (vfun xq1 s1 p m)))
+          (if (not (and (fx= (f64-vec-len f1) mn) (vec-fin? f1)))
+            (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+            (let* ((xq3 (build-xq-vec x (lobatto-t3) (f64-vec-make m 0.0) 0 m))
+                   (s3 (build-hermite-all x y fn (lobatto-t3) (f64-vec-make mn 0.0) 0 m nn)))
+              (if (not (and (vec-fin? xq3) (vec-fin? s3)))
+                (r/Err "bvp: nonfinite ODE evaluation point")
+                (let ((f3 (vfun xq3 s3 p m)))
+                  (if (not (and (fx= (f64-vec-len f3) mn) (vec-fin? f3)))
+                    (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+                    (lobatto-rms-from-f x y fn fm res f1 f3 (f64-vec-make m 0.0) 0 m nn))))))))))
+
+  ;; Computes exact 5-point Gauss-Lobatto L2 residual norms using two vectorized batch ODE evaluations.
+  (def (bvp-lobatto-rms-residuals-vec ev-t lim-t) ((vfun BvpOdeBatchFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                                                   (eval ev-t) (n int) (limits lim-t)) -> (r/Result f64-vec str)
+    (match (bvp-validate-problem x y p n limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok dims)
+        (if (not (bvp-colloc-eval-valid? eval))
+          (r/Err "bvp: invalid CollocEval")
+          (let* (((ev CollocEval) (abd/bvp-narrow eval))
+                 (m (at dims 0))
+                 (nn (at dims 1))
+                 (k (at dims 2))
+                 (mn (fx* m nn)))
+            (cond
+              ((not (and (fx= (abd/bvp-narrow (colloceval-m ev)) m)
+                      (fx= (abd/bvp-narrow (colloceval-n ev)) nn)
+                      (fx= (abd/bvp-narrow (colloceval-k ev)) k)))
+               (r/Err "bvp: CollocEval dimensions do not match problem"))
+              ((fx>= m 512)
+               (with-arena (lobatto-rms-vec-core vfun x y p ev m nn mn)))
+              (t (lobatto-rms-vec-core vfun x y p ev m nn mn))))))))
+
   ;; Binary searches sorted mesh x for interval i in [0, m-1] containing xq.
   (def- find-interval ((x f64-vec) (xq f64) (lo i64) (hi i64)) -> i64
     (if (fx<= (fx- hi lo) 1) lo
@@ -1252,5 +1662,4 @@
               (if (or (fx< new-nx 0) (fx< new-yn 0))
                 (r/Err "bvp: max_nodes exceeded")
                 (refine-fill-loop x y f ins (f64-vec-make new-nx 0.0) (f64-vec-make new-yn 0.0)
-                  0 0 m nn tot))))))))
-)
+                  0 0 m nn tot)))))))))

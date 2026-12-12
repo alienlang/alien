@@ -12,7 +12,7 @@
           bvp-sol-mesh bvp-sol-y bvp-sol-params bvp-sol-rms-residuals
           bvp-sol-max-residual bvp-sol-converged bvp-sol-iterations bvp-sol-dim
           bvp-eval bvp-eval-many
-          bvp-solve bvp-solve-jac
+          bvp-solve bvp-solve-vec bvp-solve-jac
           bvp-solve-continuation bvp-solve-continuation-schedule)
 
   (import result :as r)
@@ -56,10 +56,12 @@
   ;; Internal problem descriptor bundling callbacks, dimension, controls, and limits.
   (struct SolveCtx
     (fun lob/BvpOdeFn)
+    (vfun lob/BvpOdeBatchFn)
     (bc lob/BvpBcFn)
     (fjac lob/BvpOdeJacFn)
     (bjac lob/BvpBcJacFn)
     (exact bool)
+    (vec-mode bool)
     (n i64)
     (tol f64)
     (bc-tol f64)
@@ -344,13 +346,28 @@
            ((o1 !f64-vec) (if (fx> c4 i) (axpy-slice-4 base dz dz-off alpha out i c4) out)))
       (if (fx< c4 count) (axpy-slice-1 base dz dz-off alpha o1 c4 count) o1)))
 
+  ;; Dispatches residual evaluation to either the scalar or vectorized batch ODE callback.
+  (def- eval-res-ctx ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec)) -> (r/Result lob/CollocEval str)
+    (if (solvectx-vec-mode ctx)
+      (lob/bvp-colloc-residual-vec (solvectx-vfun ctx) (solvectx-bc ctx) x y p (solvectx-n ctx) (solvectx-limits ctx))
+      (lob/bvp-colloc-residual (solvectx-fun ctx) (solvectx-bc ctx) x y p (solvectx-n ctx) (solvectx-limits ctx))))
+
+  ;; Dispatches Lobatto RMS residual evaluation to either the scalar or vectorized batch ODE callback.
+  (def- eval-rms-ctx ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec) (eval lob/CollocEval)) -> (r/Result f64-vec str)
+    (if (solvectx-vec-mode ctx)
+      (lob/bvp-lobatto-rms-residuals-vec (solvectx-vfun ctx) x y p eval (solvectx-n ctx) (solvectx-limits ctx))
+      (lob/bvp-lobatto-rms-residuals (solvectx-fun ctx) x y p eval (solvectx-n ctx) (solvectx-limits ctx))))
+
   ;; Assembles and factors the collocation ABD Jacobian at (x, y, p, eval) without 6x redundant jac validation.
   (def- build-and-factor ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec)
                           (eval lob/CollocEval) (m i64) (k i64)) -> (r/Result abd/AbdFactor str)
     (let* ((n (solvectx-n ctx)) (lim (solvectx-limits ctx))
-           (jac-res (if (solvectx-exact ctx)
-                      (lob/bvp-colloc-jacobian-exact (solvectx-fjac ctx) (solvectx-bjac ctx) x y p eval n lim)
-                      (lob/bvp-colloc-jacobian (solvectx-fun ctx) (solvectx-bc ctx) x y p eval n lim))))
+           (jac-res (cond
+                      ((solvectx-exact ctx)
+                       (lob/bvp-colloc-jacobian-exact (solvectx-fjac ctx) (solvectx-bjac ctx) x y p eval n lim))
+                      ((solvectx-vec-mode ctx)
+                       (lob/bvp-colloc-jacobian-vec (solvectx-vfun ctx) (solvectx-bc ctx) x y p eval n lim))
+                      (t (lob/bvp-colloc-jacobian (solvectx-fun ctx) (solvectx-bc ctx) x y p eval n lim)))))
       (match jac-res
         ((r/Err e) (r/Err e))
         ((r/Ok jac)
@@ -373,7 +390,7 @@
            (p-new (axpy-slice p dz yn alpha (f64-vec-make k 0.0) 0 k)))
       (if (or (not (abd/bvp-vec-finite? y-new)) (not (abd/bvp-vec-finite? p-new)))
         (damp-retry ctx x y p eval fac dz cost0 state-norm alpha try-idx jac-fresh reuse-cnt iter m k col-tol)
-        (match (lob/bvp-colloc-residual (solvectx-fun ctx) (solvectx-bc ctx) x y-new p-new n lim)
+        (match (eval-res-ctx ctx x y-new p-new)
           ((r/Err e)
            (if (and (fx>= try-idx 7) jac-fresh)
              (r/Err e)
@@ -475,7 +492,7 @@
                    (mesh-iter i64) (tot-newton i64)) -> (r/Result BvpSolution str)
     (let* ((n (solvectx-n ctx)) (lim (solvectx-limits ctx)) (tol (solvectx-tol ctx))
            (bc-tol (solvectx-bc-tol ctx)) (m (fx- (f64-vec-len x) 1)) (k (f64-vec-len p)))
-      (match (lob/bvp-colloc-residual (solvectx-fun ctx) (solvectx-bc ctx) x y p n lim)
+      (match (eval-res-ctx ctx x y p)
         ((r/Err e) (r/Err e))
         ((r/Ok ev0)
          (match (newton-loop ctx x y p ev0 (r/None) (r/None) nil 0 0 m k (newton-col-tol tol))
@@ -484,7 +501,7 @@
             (let ((y1 (newtonout-y nout)) (p1 (newtonout-p nout)) (ev1 (newtonout-eval nout))
                   (n-conv (newtonout-converged nout))
                   (tot1 (fx+ tot-newton (newtonout-iters nout))))
-              (match (lob/bvp-lobatto-rms-residuals (solvectx-fun ctx) x y1 p1 ev1 n lim)
+              (match (eval-rms-ctx ctx x y1 p1 ev1)
                 ((r/Err e) (r/Err e))
                 ((r/Ok rms)
                  (let* ((mres (vec-max-abs rms 0 (f64-vec-len rms) 0.0))
@@ -514,9 +531,16 @@
     (let (((z (tuple f64-vec f64-vec f64-vec)) (vec (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
       z))
 
+  ;; Placeholder scalar ODE callback used when solving with a vectorized batch callback.
+  (def- dummy-fun ((_x f64) (_y f64-vec) (_p f64-vec)) -> f64-vec (f64-vec-make 0 0.0))
+
+  ;; Placeholder batch ODE callback used when solving with a scalar ODE callback.
+  (def- dummy-vfun ((_xs f64-vec) (_ys f64-vec) (_p f64-vec) (_cnt i64)) -> f64-vec (f64-vec-make 0 0.0))
+
   ;; Validates inputs, infers state dimension n from len(y)/len(x), and launches mesh-loop.
-  (def- (solve-core opt-t lim-t) ((fun lob/BvpOdeFn) (bc lob/BvpBcFn) (fjac lob/BvpOdeJacFn) (bjac lob/BvpBcJacFn)
-                                  (exact bool) (x f64-vec) (y f64-vec) (p f64-vec)
+  (def- (solve-core opt-t lim-t) ((fun lob/BvpOdeFn) (vfun lob/BvpOdeBatchFn) (bc lob/BvpBcFn)
+                                  (fjac lob/BvpOdeJacFn) (bjac lob/BvpBcJacFn)
+                                  (exact bool) (vec-mode bool) (x f64-vec) (y f64-vec) (p f64-vec)
                                   (opts opt-t) (limits lim-t)) -> (r/Result BvpSolution str)
     (let ((cap (abd/bvp-limits-max-lanes limits))
           (lim-nodes (abd/bvp-limits-max-nodes limits)))
@@ -537,7 +561,7 @@
                (match (lob/bvp-validate-problem x y p n lim)
                  ((r/Err e) (r/Err e))
                  ((r/Ok _dims)
-                  (let ((ctx (make-solvectx fun bc fjac bjac exact n
+                  (let ((ctx (make-solvectx fun vfun bc fjac bjac exact vec-mode n
                                (bvpopts-tol o) (bvpopts-bc-tol o) eff-nodes
                                (abd/bvp-narrow (bvpopts-max-newton-iter o))
                                (abd/bvp-narrow (bvpopts-max-mesh-iter o)) lim)))
@@ -546,13 +570,18 @@
   ;; Solves a nonlinear two-point BVP with scale-aware finite-difference Jacobians.
   (def (bvp-solve opt-t lim-t) ((fun lob/BvpOdeFn) (bc lob/BvpBcFn) (x f64-vec) (y f64-vec) (p f64-vec)
                                 (opts opt-t) (limits lim-t)) -> (r/Result BvpSolution str)
-    (solve-core fun bc dummy-fjac dummy-bjac nil x y p opts limits))
+    (solve-core fun dummy-vfun bc dummy-fjac dummy-bjac nil nil x y p opts limits))
+
+  ;; Solves a nonlinear two-point BVP with a vectorized batch ODE callback and finite-difference Jacobians.
+  (def (bvp-solve-vec opt-t lim-t) ((vfun lob/BvpOdeBatchFn) (bc lob/BvpBcFn) (x f64-vec) (y f64-vec) (p f64-vec)
+                                    (opts opt-t) (limits lim-t)) -> (r/Result BvpSolution str)
+    (solve-core dummy-fun vfun bc dummy-fjac dummy-bjac nil t x y p opts limits))
 
   ;; Solves a nonlinear two-point BVP with caller-supplied analytic ODE and BC Jacobians.
   (def (bvp-solve-jac opt-t lim-t) ((fun lob/BvpOdeFn) (bc lob/BvpBcFn) (fjac lob/BvpOdeJacFn) (bjac lob/BvpBcJacFn)
                                     (x f64-vec) (y f64-vec) (p f64-vec) (opts opt-t) (limits lim-t))
       -> (r/Result BvpSolution str)
-    (solve-core fun bc fjac bjac t x y p opts limits))
+    (solve-core fun dummy-vfun bc fjac bjac t nil x y p opts limits))
 
   ;; Solves one fixed-lambda BVP step during parameter continuation (non-tail callback check avoids rt_tail_guard).
   (def- cont-solve-at ((fun BvpContOdeFn) (bc BvpContBcFn) (lam f64)
