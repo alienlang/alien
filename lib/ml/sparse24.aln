@@ -59,25 +59,45 @@
   (def- map-str-rev ((xs (list any)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (map-str-rev (cdr xs) (cons (str (car xs)) acc))))
 
+  ;; Checked non-negative fixnum multiplication failing closed on 61-bit overflow.
+  (def- sp24-mul-ok ((a i64) (b i64) (who str)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) (error (cat who ": dimensions must be non-negative")))
+      ((and (fx> b 0) (fx> a (fx/ 1152921504606846975 b)))
+       (error (cat who ": dimension product overflows 61-bit fixnum")))
+      (t (fx* a b))))
+
   ;; Rounds row count N up to the 16-row granularity required by Ampere m16n8k32 metadata packing.
   (def sp24-n-pad ((n i64)) -> i64
-    (fx* (fx/ (fx+ n 15) 16) 16))
+    (cond
+      ((fx< n 0) (error "sp24-n-pad: n must be non-negative"))
+      ((fx= n 0) 0)
+      ((fx> n 1152921504606846960) (error "sp24-n-pad: n overflows 61-bit fixnum"))
+      (t (fx* (fx+ 1 (fx/ (fx- n 1) 16)) 16))))
 
   ;; Returns the number of compressed 16-bit elements in W_comp [N, K/2].
   (def sp24-comp-elems ((n i64) (k i64)) -> i64
-    (fx* n (fx/ k 2)))
+    (if (fx< k 0)
+      (error "sp24-comp-elems: k must be non-negative")
+      (sp24-mul-ok n (fx/ k 2) "sp24-comp-elems")))
 
   ;; Returns the number of u32 metadata words in W_meta [N_pad/2, K/16].
   (def sp24-meta-elems ((n i64) (k i64)) -> i64
-    (fx* (fx/ (sp24-n-pad n) 2) (fx/ k 16)))
+    (if (fx< k 0)
+      (error "sp24-meta-elems: k must be non-negative")
+      (sp24-mul-ok (fx/ (sp24-n-pad n) 2) (fx/ k 16) "sp24-meta-elems")))
 
   ;; Returns the dense 16-bit weight footprint in bytes for [N, K].
   (def sp24-dense-bytes ((n i64) (k i64)) -> i64
-    (fx* (fx* n k) 2))
+    (sp24-mul-ok (sp24-mul-ok n k "sp24-dense-bytes") 2 "sp24-dense-bytes"))
 
   ;; Returns the compressed 2:4 sparse footprint (values + metadata) in bytes for [N, K].
   (def sp24-sparse-bytes ((n i64) (k i64)) -> i64
-    (fx+ (fx* (sp24-comp-elems n k) 2) (fx* (sp24-meta-elems n k) 4)))
+    (let ((cb (sp24-mul-ok (sp24-comp-elems n k) 2 "sp24-sparse-bytes"))
+          (mb (sp24-mul-ok (sp24-meta-elems n k) 4 "sp24-sparse-bytes")))
+      (if (fx> cb (fx- 1152921504606846975 mb))
+        (error "sp24-sparse-bytes: byte footprint overflows 61-bit fixnum")
+        (fx+ cb mb))))
 
   ;; Prunes dense BF16/FP16 w-in [N, K] to 2:4 sparsity and packs w-comp [N, K/2] and u32 w-meta.
   (def sp24-prune-compress-into! ((sess rt/RtSession) (w-in i64) (w-comp i64) (w-meta i64)
