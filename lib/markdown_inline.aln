@@ -145,13 +145,16 @@
       (scan-plain-inline1 s (fx+ i 1) n lut)
       i))
 
-  ;; Scans forward in s from i four bytes per iteration using inline-lut until hitting an inline syntax byte or n.
+  ;; Scans forward in s from i eight bytes per iteration using inline-lut until hitting an inline syntax byte or n.
   (def- scan-plain-inline4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 4) n)
-      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
-        (scan-plain-inline4 s (fx+ i 4) n lut)
-        (scan-plain-inline1 s i n lut))
+    (if (fx<= (fx+ i 8) n)
+      (let ((a (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))))
+            (b (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
+                     (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))))
+        (if (fx= (fxor a b) 0)
+          (scan-plain-inline4 s (fx+ i 8) n lut)
+          (scan-plain-inline1 s (if (fx= a 0) (fx+ i 4) i) n lut)))
       (scan-plain-inline1 s i n lut)))
 
   ;; Scans forward in s from i until hitting an inline syntax byte or n.
@@ -301,9 +304,15 @@
       (values (and (not a-ws) (or (not a-p) b-ws b-p))
               (and (not b-ws) (or (not b-p) a-ws a-p)))))
 
-  ;; True when every byte in s[i..end) has class 0 in lut (only plain text and '&' entities).
+  ;; True when every byte in s[i..end) has class 0 in lut, scanning 8 bytes per iteration.
   (def- all-flat-class0? ((s str) (i i64) (end i64) (lut str)) -> bool
     (cond
+      ((fx<= (fx+ i 8) end)
+       (and (fx= (fxor (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                             (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3)))))
+                       (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
+                             (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))) 0)
+            (all-flat-class0? s (fx+ i 8) end lut)))
       ((fx>= i end) t)
       ((fx= (byte lut (byte s i)) 0) (all-flat-class0? s (fx+ i 1) end lut))
       (t nil)))
@@ -326,12 +335,17 @@
                     -1
                     (fx+ q k))))))))))
 
-  ;; Skips 4-byte plain ASCII runs in flat-inline-ok?, returning the first index with a special byte or <4-byte tail.
+  ;; Skips 8-byte plain ASCII runs in flat-inline-ok?, returning the first index with a special byte or <8-byte tail.
   (def- flat-inline-skip4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (and (fx<= (fx+ i 4) n)
-             (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                        (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0))
-      (flat-inline-skip4 s (fx+ i 4) n lut)
+    (if (fx<= (fx+ i 8) n)
+      (let ((a (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))))
+            (b (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
+                     (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))))
+        (cond
+          ((fx= (fxor a b) 0) (flat-inline-skip4 s (fx+ i 8) n lut))
+          ((fx= a 0) (fx+ i 4))
+          (t i)))
       i))
 
   ;; Self-tail-recursive flat-inline eligibility scanner: skips 4-byte plain runs, verifies single-backtick spans,
