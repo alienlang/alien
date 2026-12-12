@@ -114,6 +114,27 @@
     (check "declared PK seeks require verified physical key alignment"
       (compare-filter bad c (aq/AqlEq 0 (dbt/DbInt 20)) 'FullScan))))
 
+;; Build a depth-n nested AqlAnd chain around base (tail-recursive).
+(def- deep-and-pred ((base aq/AqlPred) (n i64)) -> aq/AqlPred
+  (if (fx<= n 0) base (deep-and-pred (aq/AqlAnd (aq/AqlTrue) base) (fx- n 1))))
+
+;; Build a depth-n nested AqlNot chain around base (tail-recursive).
+(def- deep-not-pred ((base aq/AqlPred) (n i64)) -> aq/AqlPred
+  (if (fx<= n 0) base (deep-not-pred (aq/AqlNot base) (fx- n 1))))
+
+;; Verify O(1)-stack iterative selectivity, bounds extraction, and plan execution on deep predicates.
+(def- deep-opt-regression ((s st/DbSnap) (c opt/Catalog) (stats opt/AqlStats)) -> bool !io
+  (let* ((dp-and (deep-and-pred (aq/AqlEq 0 (dbt/DbInt 20)) 2000))
+         (dp-not (deep-not-pred (aq/AqlTrue) 2000))
+         (sel-not (opt/aql-opt-selectivity stats dp-not))
+         (sel-and (opt/aql-opt-selectivity stats dp-and))
+         (pl (db-ok (opt/aql-opt-plan c (list (opt/make-relation 1 dp-and)) nil nil)))
+         (rows (opt/aql-opt-execute pl)))
+    (check "deep 2000-level AqlPred selectivity, bounds and execution stay O(1)-stack and exact"
+      (and (f64= sel-not 1.0) (f64> sel-and 0.0) (f64< sel-and 0.01)
+           (eq (opt/explain-node (opt/aql-explain pl)) 'PkLookup)
+           (fx= (len rows) 1)))))
+
 ;; Check plans, histograms, randomized reference parity and SQL-only pushdown.
 (def- optimizer () -> bool !io
   (let* ((s0 (st/db-empty-snap "wave11-tests0001")) (s1 (db-ok (st/db-create-table s0 (schema 1 t))))
@@ -124,6 +145,7 @@
                (fx= 384 (opt/columnstats-ndv col)) (equal (dbt/DbInt 0) (opt/columnstats-minimum col))
                (equal (dbt/DbInt 383) (opt/columnstats-maximum col)) (fx= 16 (len (opt/columnstats-buckets col))))))
          (c0 (db-ok (opt/aql-opt-catalog s (list 1 2 3)))) (c (db-ok (opt/aql-opt-add-composite c0 1 "a_b" (list 1 2))))
+         (_deep (deep-opt-regression s c stats))
          (a (aq/AqlEq 1 (dbt/DbInt 3))) (b (aq/AqlEq 2 (dbt/DbInt 4)))
          (_access (check "primary, range, secondary, composite and full scan choices" (and
                (compare-filter s c (aq/AqlEq 0 (dbt/DbInt 20)) 'PkLookup)
