@@ -240,13 +240,53 @@
                      (and (f64> before 0.0) (f64> cl 0.0) (f64> cr 0.0) (f64> (f64+ cl cr) before)
                           (f64< (discrepancy (vec-result (t0/mplan-traj-eval-segment l 0 1.0 4))
                                    (vec-result (t0/mplan-traj-eval-segment r0 0 0.0 4)) 0 0.0) 1.0e-11))))))))))))))
-;; Batch and scalar APIs must agree exactly, including at endpoint jets and arbitrary orders.
+;; Compare every 3D output lane to an individual physical clock sample with exact bit-for-bit f64= parity.
+(def- batch-lanes3? ((q t0/MplanTrajectory) (v f64-vec) (ts f64-vec) (j i32-vec) (i i64)) -> bool
+  (or (fx= i (len ts))
+    (let ((x (vec-result (t0/mplan-traj-eval q (lane ts i) (i32-vec-ref j i)))))
+      (and (fx= (len x) 3)
+           (f64= (lane x 0) (lane v (fx* i 3)))
+           (f64= (lane x 1) (lane v (fx+ (fx* i 3) 1)))
+           (f64= (lane x 2) (lane v (fx+ (fx* i 3) 2)))
+           (batch-lanes3? q v ts j (fx+ i 1))))))
+;; Verify dim=3 degree-7 min-snap batch/scalar exact f64= parity (normal and dt=1e-12) and eager time validation.
+(def- batch-match3? ((cap c/MplanLimits)) -> bool
+  (let* ((p (fv 0.0 0.0 0.0 1.0 0.4 -0.3 1.5 -0.2 0.7 2.3 2.0 1.1 4.0 2.5 -0.5))
+         (dt (fv 1.0 1.125 1.625 1.25))
+         (a (fv 0.2 0.1 -0.05 0.3 -0.1 0.12 0.04 0.025 -0.02))
+         (b (fv -0.1 0.4 0.2 0.0 0.3 -0.15 -0.01 0.04 0.03))
+         (ts (fv 0.0 0.25 0.5 0.75 1.0 1.5 2.125 2.75 3.75 4.75 5.0))
+         (j (bytes-to-i32-vec (cat (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (bytes-u32 3)
+                            (bytes-u32 4) (bytes-u32 2) (bytes-u32 4) (bytes-u32 3)
+                            (bytes-u32 5) (bytes-u32 7) (bytes-u32 12)) 0 11))
+         (ok-norm
+          (match (t0/mplan-min-snap p dt a b 3 cap)
+            ((r/Err _) nil)
+            ((r/Ok q)
+             (let ((z (vec-result (t0/mplan-traj-eval-batch q ts j cap)))
+                   (bad-t (t0/mplan-traj-eval-batch q (fv -0.1) (bytes-to-i32-vec (bytes-u32 0) 0 1) cap)))
+               (and (fx= (len z) 33) (batch-lanes3? q z ts j 0)
+                    (match bad-t
+                      ((r/Err msg) (equal msg "mplan: invalid batch time, derivative order or lane limit"))
+                      ((r/Ok _) nil)))))))
+         (z9 (f64-vec-make 9 0.0))
+         (ps (fv 0.0 0.0 0.0 1.0e-12 -2.0e-12 0.5e-12))
+         (ok-tiny
+          (match (t0/mplan-min-snap ps (fv 1.0e-12) z9 z9 3 cap)
+            ((r/Err _) nil)
+            ((r/Ok q)
+             (let* ((ts2 (fv 0.0 2.5e-13 5.0e-13 7.5e-13 1.0e-12))
+                    (j2 (bytes-to-i32-vec (cat (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (bytes-u32 3) (bytes-u32 4)) 0 5))
+                    (z2 (vec-result (t0/mplan-traj-eval-batch q ts2 j2 cap))))
+               (and (fx= (len z2) 15) (batch-lanes3? q z2 ts2 j2 0)))))))
+    (and ok-norm ok-tiny)))
+;; Batch and scalar APIs must agree exactly, including at endpoint jets, 3D min-snap, and arbitrary orders.
 (def- batch-match? ((q t0/MplanTrajectory) (cap c/MplanLimits)) -> bool
   (let* ((ts (fv 0.0 2.125 1.255 0.8 5.0 4.75 1.0 5.0))
          (j (bytes-to-i32-vec (cat (bytes-u32 2) (bytes-u32 4) (bytes-u32 1) (bytes-u32 3)
                             (bytes-u32 0) (bytes-u32 7) (bytes-u32 4) (bytes-u32 12)) 0 8))
          (z (vec-result (t0/mplan-traj-eval-batch q ts j cap))))
-    (and (fx= (len z) 16) (batch-lanes? q z ts j 0))))
+    (and (fx= (len z) 16) (batch-lanes? q z ts j 0) (batch-match3? cap))))
 ;; Compare every output lane to an individual physical clock sample.
 (def- batch-lanes? ((q t0/MplanTrajectory) (v f64-vec) (ts f64-vec) (j i32-vec) (i i64)) -> bool
   (or (fx= i (len ts))

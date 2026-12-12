@@ -243,7 +243,7 @@
       (r/Ok (fv (list 2.0)))
       (r/Err "m2: forged result accepted"))))
 
-;; M3: a pivot below the zero tolerance is never used as a 1x1 pivot; the solve is consistent and the inertia exact.
+;; M3: a pivot below the zero tolerance is never used as a 1x1 pivot; also verifies both ill-scaled 3x3 KKT QPs.
 (def- m3-pivot () -> Check
   (let ((a (fv (list 1.0e-15 1.0e-8 0.0 1.0e-8 0.0 1.0 0.0 1.0 1.0))) (b (fv (list 1.0e-8 1.0 1.0))))
     (match (la/ldl-factor a 3 1.0e-13)
@@ -253,7 +253,9 @@
                        (r1 (f64- (f64+ (f64* 1.0e-8 (at0 x 0)) (at0 x 2)) 1.0)) (r2 (f64- (f64+ (at0 x 1) (at0 x 2)) 1.0)))
                   (if (and (fx= (at in 0) 2) (fx= (at in 1) 1) (fx= (at in 2) 0) (f64< (absf r0) 1.0e-20) (f64< (absf r1) 1.0e-12)
                         (f64< (absf r2) 1.0e-12))
-                    (r/Ok x)
+                    (match (m4-ill-scaled-3x3)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok y) (r/Ok (fv (list (at0 x 0) (at0 x 1) (at0 x 2) (at0 y 0) (at0 y 1))))))
                     (r/Err (cat "m3: residual " (str r0) " " (str r1) " " (str r2)))))))))
 
 ;; Appends exact little-endian lanes for the cross-target transcript.
@@ -266,6 +268,67 @@
     (match (car checks)
       ((r/Err e) (cat "FAIL " e))
       ((r/Ok x) (report (cdr checks) (fx+ count 1) (push-floats x 0 raw))))))
+
+;; M4a: ill-scaled convex 2-var QP with inactive inequality and tiny Hessian (~1e-4) converges cleanly under IPM.
+(def- m4-x136-f ((x f64-vec)) -> f64
+  (let ((x0 (at0 x 0)) (x1 (at0 x 1)))
+    (f64+ (f64* 0.5 (f64+ (f64+ (f64* 1.8968563079833984e-4 (f64* x0 x0)) (f64* 6.131324768066406e-5 (f64* x1 x1)))
+                     (f64* 2.0 (f64* -1.6043472290039063e-5 (f64* x0 x1)))))
+      (f64+ (f64* 0.5501918792724609 x0) (f64* 1.2845077514648438 x1)))))
+
+;; Exact gradient for the ill-scaled inactive-inequality QP regression.
+(def- m4-x136-g ((x f64-vec)) -> f64-vec
+  (fv (list (f64+ (f64+ (f64* 1.8968563079833984e-4 (at0 x 0)) (f64* -1.6043472290039063e-5 (at0 x 1))) 0.5501918792724609)
+        (f64+ (f64+ (f64* -1.6043472290039063e-5 (at0 x 0)) (f64* 6.131324768066406e-5 (at0 x 1))) 1.2845077514648438))))
+
+;; Inactive linear inequality for m4-x136.
+(def- m4-x136-ci ((x f64-vec)) -> f64-vec (fv (list (f64- (f64* -0.8957099914550781 (at0 x 1)) -0.5855026245117188))))
+
+;; Jacobian of the inactive linear inequality for m4-x136.
+(def- m4-x136-ji ((_x f64-vec)) -> f64-vec (fv (list 0.0 -0.8957099914550781)))
+
+;; Exact Hessian for m4-x136.
+(def- m4-x136-h ((_x f64-vec) (s f64) (_y f64-vec)) -> f64-vec
+  (fv (list (f64* s 1.8968563079833984e-4) (f64* s -1.6043472290039063e-5)
+        (f64* s -1.6043472290039063e-5) (f64* s 6.131324768066406e-5))))
+
+;; M4b: ill-scaled convex 2-var QP with active inequality and large Hessian (~2e4) converges cleanly under IPM.
+(def- m4-213-f ((x f64-vec)) -> f64
+  (let ((x0 (at0 x 0)) (x1 (at0 x 1)))
+    (f64+ (f64* 0.5 (f64+ (f64+ (f64* 1932.0869445800781 (f64* x0 x0)) (f64* 20312.786102294922 (f64* x1 x1)))
+                     (f64* 2.0 (f64* 5244.331359863281 (f64* x0 x1)))))
+      (f64+ (f64* -0.22443008422851562 x0) (f64* -2.957662582397461 x1)))))
+
+;; Active linear inequality for m4-213.
+(def- m4-213-ci ((x f64-vec)) -> f64-vec (fv (list (f64- (f64* -1.4462814331054688 (at0 x 1)) 1.609100341796875))))
+
+;; M4: both ill-scaled 3x3 KKT QPs (tiny H / huge c and huge H / tiny c) must converge under equilibrated IPM.
+(def- m4-ill-scaled-3x3 () -> Check
+  (match (c/nlp-options 1.0e-8 300)
+    ((r/Err e) (r/Err e))
+    ((r/Ok o)
+     (match (c/nlp-problem-exact 2 0 1 m4-x136-f m4-x136-g none none m4-x136-ci m4-x136-ji (free-lo 2) (free-hi 2))
+       ((r/Err e) (r/Err (cat "m4a: " e)))
+       ((r/Ok p0)
+        (match (c/nlp-with-hessian p0 m4-x136-h)
+          ((r/Err e) (r/Err (cat "m4a h: " e)))
+          ((r/Ok pa)
+           (match (ipm/nlp-solve-ipm pa (fv (list 0.2989521026611328 -0.12895584106445312)) o (c/nlp-default-limits))
+             ((r/Err e) (r/Err (cat "m4a solve: " e)))
+             ((r/Ok va)
+              (match (c/nlp-problem 2 0 1 m4-213-f none m4-213-ci (free-lo 2) (free-hi 2))
+                ((r/Err e) (r/Err (cat "m4b: " e)))
+                ((r/Ok pb)
+                 (match (ipm/nlp-solve-ipm pb (fv (list -0.26893043518066406 0.34375953674316406)) o (c/nlp-default-limits))
+                   ((r/Err e) (r/Err (cat "m4b solve: " e)))
+                   ((r/Ok vb)
+                    (if (and (c/nlp-result-converged va) (fx<= (c/nlp-result-iterations va) 30)
+                             (not (f64> (c/nlp-result-kkt-comp va) 1.0e-8))
+                             (c/nlp-result-converged vb) (fx<= (c/nlp-result-iterations vb) 30)
+                             (not (f64> (c/nlp-result-kkt-dual vb) 1.0e-6)))
+                      (r/Ok (fv (list (c/nlp-result-f va) (c/nlp-result-f vb))))
+                      (r/Err (cat "m4: va=" (str (c/nlp-result-converged va)) " it=" (str (c/nlp-result-iterations va))
+                               " vb=" (str (c/nlp-result-converged vb)) " it=" (str (c/nlp-result-iterations vb))))))))))))))))))
 
 ;; Strict zero-capability review regression run.
 (def main () -> str
