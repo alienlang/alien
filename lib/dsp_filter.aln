@@ -240,7 +240,7 @@
   (defmacro zi0 (zi k x0) `(if (fx> (f64-vec-len ,zi) 0) (f64* (f64-vec-ref ,zi ,k) ,x0) 0.0))
 
   ;; Runs sections s..ns of c over y in place, initial states zi[s] * x0 (zi empty: zero state); four at a time,
-  ;; then two, then one.
+  ;; then two, then one (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- cascade-fwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
     (if (fx>= s ns)
       y
@@ -248,24 +248,19 @@
              (has-zi (fx> (f64-vec-len zi) 0))
              (z1 (if has-zi (f64* (f64-vec-ref zi (fx* s 2)) x0) 0.0))
              (z2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0) 0.0)))
-        (if (fx< (fx+ s 3) ns)
-          (let ((k (fx* s 2)))
-            (cascade-fwd (tdf2-fwd4 y 0 n (pack4 c o 0 (f64-vec-make 20 0.0)) z1 z2 (zi0 zi (fx+ k 2) x0) (zi0 zi (fx+ k 3) x0) (zi0 zi (fx+ k 4) x0)
-                           (zi0 zi (fx+ k 5) x0) (zi0 zi (fx+ k 6) x0) (zi0 zi (fx+ k 7) x0))
-              n c zi x0 (fx+ s 4) ns))
-          (cascade-two y n c zi x0 s ns o z1 z2)))))
-
-  ;; The two-section and one-section steps of cascade-fwd for the sections left after the groups of four.
-  (def- cascade-two ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64) (z1 f64) (z2 f64))
-      -> !f64-vec
-    (let ((has-zi (fx> (f64-vec-len zi) 0)))
-      (if (fx< (fx+ s 1) ns)
-        (let ((w1 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 2)) x0) 0.0))
-              (w2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 3)) x0) 0.0)))
-          (cascade-fwd (tdf2-fwd2 y 0 n c o z1 z2 w1 w2) n c zi x0 (fx+ s 2) ns))
-        (cascade-fwd (tdf2-fwd y 0 n (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
-                               (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5)) z1 z2)
-                     n c zi x0 (fx+ s 1) ns))))
+        (cond
+          ((fx< (fx+ s 3) ns)
+           (let ((k (fx* s 2)))
+             (cascade-fwd (tdf2-fwd4 y 0 n (pack4 c o 0 (f64-vec-make 20 0.0)) z1 z2 (zi0 zi (fx+ k 2) x0) (zi0 zi (fx+ k 3) x0) (zi0 zi (fx+ k 4) x0)
+                            (zi0 zi (fx+ k 5) x0) (zi0 zi (fx+ k 6) x0) (zi0 zi (fx+ k 7) x0))
+               n c zi x0 (fx+ s 4) ns)))
+          ((fx< (fx+ s 1) ns)
+           (let ((w1 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 2)) x0) 0.0))
+                 (w2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 3)) x0) 0.0)))
+             (cascade-fwd (tdf2-fwd2 y 0 n c o z1 z2 w1 w2) n c zi x0 (fx+ s 2) ns)))
+          (t (cascade-fwd (tdf2-fwd y 0 n (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                                    (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5)) z1 z2)
+                          n c zi x0 (fx+ s 1) ns))))))
 
   ;; The backward form of tdf2-fwd4: four cascaded sections over y[i], y[i-1], .., y[0] in place.
   (def- tdf2-bwd4 ((y !f64-vec) (i i64) (cf f64-vec) (a1 f64) (a2 f64) (b1 f64) (b2 f64) (c1 f64) (c2 f64) (d1 f64)
@@ -279,7 +274,7 @@
               (tdf2-bwd4 (f64-vec-set y i q) (fx- i 1) cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))
 
   ;; Runs sections s..ns of c backwards over y in place from states zi[s] * x0, four sections per pass while at
-  ;; least four remain.
+  ;; least four remain (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- cascade-bwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
     (if (fx>= s ns)
       y
@@ -291,14 +286,10 @@
                          (f64* (f64-vec-ref zi (fx+ k 5)) x0) (f64* (f64-vec-ref zi (fx+ k 6)) x0)
                          (f64* (f64-vec-ref zi (fx+ k 7)) x0))
             n c zi x0 (fx+ s 4) ns)
-          (cascade-bwd1 y n c zi x0 s ns o)))))
-
-  ;; One backward section of cascade-bwd, for the sections left after the groups of four.
-  (def- cascade-bwd1 ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64)) -> !f64-vec
-    (cascade-bwd (tdf2-bwd y (fx- n 1) (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
-                           (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))
-                           (f64* (f64-vec-ref zi (fx* s 2)) x0) (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0))
-                 n c zi x0 (fx+ s 1) ns))
+          (cascade-bwd (tdf2-bwd y (fx- n 1) (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                                 (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))
+                                 (f64* (f64-vec-ref zi k) x0) (f64* (f64-vec-ref zi (fx+ k 1)) x0))
+                       n c zi x0 (fx+ s 1) ns)))))
 
   ;; "" when sos and x can be filtered within lim (signal checks plus sections x samples work).
   (def- filter-check ((s Sos) (x f64-vec) (lim dc/DspLimits)) -> str
@@ -445,7 +436,7 @@
     (make-cx (f64- (f64* (cx-re a) (cx-re b)) (f64* (cx-im a) (cx-im b)))
              (f64+ (f64* (cx-re a) (cx-im b)) (f64* (cx-im a) (cx-re b)))))
 
-  ;; Complex quotient by Smith's algorithm, the formula numpy's complex division uses.
+  ;; Complex quotient by Smith's algorithm, guarding subnormal denominators against 1.0 / den overflow.
   (def- cx-div ((a Cx) (b Cx)) -> Cx
     (let* ((ar (cx-re a)) (ai (cx-im a)) (br (cx-re b)) (bi (cx-im b))
            (abr (dc/dsp-fabs br)) (abi (dc/dsp-fabs bi)))
@@ -453,10 +444,16 @@
         ((not (f64< abr abi))
          (if (and (f64= abr 0.0) (f64= abi 0.0))
            (make-cx (f64/ ar abr) (f64/ ai abr))
-           (let* ((rat (f64/ bi br)) (scl (f64/ 1.0 (f64+ br (f64* bi rat)))))
-             (make-cx (f64* (f64+ ar (f64* ai rat)) scl) (f64* (f64- ai (f64* ar rat)) scl)))))
-        (t (let* ((rat (f64/ br bi)) (scl (f64/ 1.0 (f64+ bi (f64* br rat)))))
-             (make-cx (f64* (f64+ (f64* ar rat) ai) scl) (f64* (f64- (f64* ai rat) ar) scl)))))))
+           (let* ((rat (f64/ bi br)) (den (f64+ br (f64* bi rat))))
+             (if (f64> (dc/dsp-fabs den) 1.0e-300)
+               (let ((scl (f64/ 1.0 den)))
+                 (make-cx (f64* (f64+ ar (f64* ai rat)) scl) (f64* (f64- ai (f64* ar rat)) scl)))
+               (make-cx (f64/ (f64+ ar (f64* ai rat)) den) (f64/ (f64- ai (f64* ar rat)) den))))))
+        (t (let* ((rat (f64/ br bi)) (den (f64+ bi (f64* br rat))))
+             (if (f64> (dc/dsp-fabs den) 1.0e-300)
+               (let ((scl (f64/ 1.0 den)))
+                 (make-cx (f64* (f64+ (f64* ar rat) ai) scl) (f64* (f64- (f64* ai rat) ar) scl)))
+               (make-cx (f64/ (f64+ (f64* ar rat) ai) den) (f64/ (f64- (f64* ai rat) ar) den))))))))
 
   ;; |z| without intermediate overflow for design-sized values.
   (def- cx-abs ((z Cx)) -> f64
@@ -747,7 +744,7 @@
        (let* ((m (f64- (f64 i) alpha))
               (y (f64* step m))
               (c0 (mp/cos y)) (s0 (mp/sin y))
-              (term (if (f64= m 0.0) (f64* sgn rate) (f64* sgn (f64* rate (f64/ s0 y)))))
+              (term (if (or (f64= m 0.0) (f64= y 0.0)) (f64* sgn rate) (f64* sgn (f64* rate (f64/ s0 y)))))
               (v (f64+ (f64-vec-ref h i) term))
               (mi (fx- n1 i)))
          (band-sinc-half (if (fx= mi i) (f64-vec-set h i v) (f64-vec-set (f64-vec-set h i v) mi v))
@@ -756,7 +753,7 @@
       (t
        (let* ((m (f64- (f64 i) alpha))
               (y (f64* step m))
-              (term (if (f64= m 0.0) (f64* sgn rate) (f64* sgn (f64* rate (f64/ s y)))))
+              (term (if (or (f64= m 0.0) (f64= y 0.0)) (f64* sgn rate) (f64* sgn (f64* rate (f64/ s y)))))
               (v (f64+ (f64-vec-ref h i) term))
               (mi (fx- n1 i)))
          (band-sinc-half (if (fx= mi i) (f64-vec-set h i v) (f64-vec-set (f64-vec-set h i v) mi v))
@@ -810,7 +807,11 @@
           ((res/Err we) (err-v we))
           ((res/Ok win) (firwin-build numtaps cutoffs fs win pass-zero))))))
 
-  ;; Builds the scaled taps once validated.
+  ;; Divides every lane of h by s directly (used when |s| <= 1e-300 where 1.0 / s overflows to +Inf).
+  (def- scale-div-vec ((h f64-vec) (dst !f64-vec) (i i64) (n i64) (s f64)) -> !f64-vec
+    (if (fx>= i n) dst (scale-div-vec h (f64-vec-set dst i (f64/ (f64-vec-ref h i) s)) (fx+ i 1) n s)))
+
+  ;; Builds the scaled taps once validated (avoids 1.0 / s reciprocal overflow on subnormal passband gain).
   (def- firwin-build ((numtaps i64) (cutoffs (list f64)) (fs f64) (win f64-vec) (pass-zero bool)) -> (res/Result f64-vec str)
     (let* ((cs (norm-cutoffs cutoffs fs))
            (pass-nyq (not (eq (fx= (fxand (len cs) 1) 1) pass-zero)))
@@ -822,7 +823,9 @@
            (s (scale-sum h 0 numtaps alpha sf 0.0)))
       (if (or (f64= s 0.0) (not (dc/dsp-finite-p s)))
         (err-v "dsp: firwin passband gain is zero")
-        (finite-or-err (f64-vec-scale h (f64/ 1.0 s))))))
+        (finite-or-err (if (f64> (dc/dsp-fabs s) 1.0e-300)
+                         (f64-vec-scale h (f64/ 1.0 s))
+                         (scale-div-vec h (f64-vec-make numtaps 0.0) 0 numtaps s))))))
 
   ;; Windowed-sinc FIR design under the default limits.
   (def dsp-firwin ((numtaps i64) (cutoffs (list f64)) (fs f64) (window sym) (beta f64) (pass-zero bool))
@@ -1081,34 +1084,31 @@
                           (f64+ u0 (f64* (f64-vec-ref x p2) hk)) u1 (f64+ v0 (f64* (f64-vec-ref x p3) hk)) v1)))
       (t (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o4 0 (f64+ s0 s1)) 1 (f64+ t0 t1)) 2 (f64+ u0 u1)) 3 (f64+ v0 v1)))))
 
-  ;; Outputs o + i + {0, 1, 2, 3}*up for i in [0, up) of a 4-cycle interior block reusing 4-lane o4, then tail-calls poly-run.
-  (def- poly-block4 ((phases (vec f64-vec)) (rphases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o4 !f64-vec)
-                     (o i64) (cnt i64) (i i64) (up i64) (p i64) (ip i64) (n-in i64) (dn i64) (steps i64-vec)) -> !f64-vec
-    (if (fx>= i up)
-      (poly-run phases rphases x y o4 (fx+ o (fxshl up 2)) cnt p (fx+ ip (fx* 3 dn)) n-in steps dn)
-      (let* ((hr (vec-ref rphases p))
-             (nt (f64-vec-len hr))
-             (b0 (fx- ip (fx- nt 1)))
-             (step (i64-vec-ref steps p))
-             ((r !f64-vec) (if (or (fx= nt 64) (fx= nt 65))
-                             (poly-dot4x4-64 x hr o4 b0 dn 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
-                             (poly-dot4x4-gen x hr o4 b0 dn 0 (fx- nt (fxand nt 3)) nt 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-             (oi (fx+ o i)) (o1 (fx+ oi up)) (o2 (fx+ o1 up)) (o3 (fx+ o2 up))
-             ((y1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y oi (f64-vec-ref r 0))
-                                                                  o1 (f64-vec-ref r 1))
-                                                      o2 (f64-vec-ref r 2))
-                                         o3 (f64-vec-ref r 3))))
-        (poly-block4 phases rphases x y1 r o cnt (fx+ i 1) up (fxand step 65535) (fx+ ip (fxshr step 16)) n-in dn steps))))
-
-  ;; Writes outputs o in [o, cnt): interior 4-cycle blocks take poly-block4 (reusing o4), remaining interior outputs
-  ;; take bit-identical poly-dot1-fwd, and edge windows take fir-dot4.
+  ;; Writes outputs o in [o, cnt) strictly self-tail-recursively (O(1) Wasm32 stack): blk-i in [0, up) steps through
+  ;; an interior 4-cycle block reusing 4-lane o4; blk-i < 0 dispatches the next 4-cycle block or scalar/edge output.
   (def- poly-run ((phases (vec f64-vec)) (rphases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o4 !f64-vec) (o i64) (cnt i64)
-                  (p i64) (ip i64) (n-in i64) (steps i64-vec) (dn i64)) -> !f64-vec
-    (let ((up (vec-len phases)) (max-nt (f64-vec-len (vec-ref phases 0))))
+                  (p i64) (ip i64) (n-in i64) (steps i64-vec) (dn i64) (blk-i i64)) -> !f64-vec
+    (let ((up (vec-len phases)))
       (cond
+        ((fx>= blk-i 0)
+         (if (fx>= blk-i up)
+           (poly-run phases rphases x y o4 (fx+ o (fxshl up 2)) cnt p (fx+ ip (fx* 3 dn)) n-in steps dn -1)
+           (let* ((hr (vec-ref rphases p))
+                  (nt (f64-vec-len hr))
+                  (b0 (fx- ip (fx- nt 1)))
+                  (step (i64-vec-ref steps p))
+                  ((r !f64-vec) (if (or (fx= nt 64) (fx= nt 65))
+                                  (poly-dot4x4-64 x hr o4 b0 dn 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                                  (poly-dot4x4-gen x hr o4 b0 dn 0 (fx- nt (fxand nt 3)) nt 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+                  (oi (fx+ o blk-i)) (o1 (fx+ oi up)) (o2 (fx+ o1 up)) (o3 (fx+ o2 up))
+                  ((y1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y oi (f64-vec-ref r 0))
+                                                                       o1 (f64-vec-ref r 1))
+                                                           o2 (f64-vec-ref r 2))
+                                              o3 (f64-vec-ref r 3))))
+             (poly-run phases rphases x y1 r o cnt (fxand step 65535) (fx+ ip (fxshr step 16)) n-in steps dn (fx+ blk-i 1)))))
         ((fx>= o cnt) y)
-        ((and (fx<= (fx+ o (fxshl up 2)) cnt) (fx>= (fx+ ip 1) max-nt) (fx< (fx+ ip (fxshl dn 2)) n-in))
-         (poly-block4 phases rphases x y o4 o cnt 0 up p ip n-in dn steps))
+        ((and (fx<= (fx+ o (fxshl up 2)) cnt) (fx>= (fx+ ip 1) (f64-vec-len (vec-ref phases 0))) (fx< (fx+ ip (fxshl dn 2)) n-in))
+         (poly-run phases rphases x y o4 o cnt p ip n-in steps dn 0))
         (t (let* ((hr (vec-ref rphases p))
                   (nt (f64-vec-len hr))
                   (v (if (and (fx>= (fx+ ip 1) nt) (fx< ip n-in))
@@ -1119,14 +1119,14 @@
                          (fir-dot4 x ph ip t0 (fx- tn (fxand (fx- tn t0) 3)) tn 0.0 0.0 0.0 0.0))))
                   (step (i64-vec-ref steps p)))
              (poly-run phases rphases x (f64-vec-set y o v) o4 (fx+ o 1) cnt (fxand step 65535) (fx+ ip (fxshr step 16))
-                       n-in steps dn))))))
+                       n-in steps dn -1))))))
 
   ;; Outputs [k0, k0 + cnt) of a prepared resampler (kept output k is upfirdn output k + pre).
   (def- poly-chunk ((pl Poly) (x f64-vec) (k0 i64) (cnt i64)) -> f64-vec
     (let* ((up (poly-up pl)) (down (poly-down pl)) (q (fx* (fx+ k0 (poly-pre pl)) down))
            (start (fx/ q up)))
       (poly-run (poly-phases pl) (poly-rphases pl) x (f64-vec-make cnt 0.0) (f64-vec-make 4 0.0) 0 cnt
-                (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl) down)))
+                (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl) down -1)))
 
   ;; "" when x can be resampled by up/down (already reduced) with a filter of taps taps under lim.
   (def- resample-check ((x f64-vec) (up i64) (down i64) (taps i64) (lim dc/DspLimits)) -> str
