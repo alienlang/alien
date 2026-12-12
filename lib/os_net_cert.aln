@@ -127,16 +127,29 @@
       (let ((d (car ders)))
         (hash-ders (cdr ders) (cons (cons (ch/digest d) d) acc)))))
 
-  ;; Insertion sort (hash . der) ascending by hash bytes.
-  (def- insert-der ((x (pair str str)) (xs (list (pair str str)))) -> (list (pair str str))
-    (cond
-      ((null xs) (list x))
-      ((bytes-lt-loop (car x) (car (car xs)) 0 (len (car x)) (len (car (car xs)))) (cons x xs))
-      (t (cons (car xs) (insert-der x (cdr xs))))))
+  ;; Split (hash . der) list into two balanced halves for O(N log N) merge sort.
+  (def- split-ders ((xs (list (pair str str))) (a (list (pair str str))) (b (list (pair str str))))
+      -> (pair (list (pair str str)) (list (pair str str)))
+    (if (null xs) (cons a b) (split-ders (cdr xs) b (cons (car xs) a))))
 
-  ;; Sort (hash . der) pairs ascending by hash (the AOSCA1 canonical order).
+  ;; Merge two ascending (hash . der) lists in O(1) stack.
+  (def- merge-ders ((xs (list (pair str str))) (ys (list (pair str str)))
+                    (acc (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      (t
+       (let ((hx (car (car xs))) (hy (car (car ys))))
+         (if (bytes-lt-loop hx hy 0 (len hx) (len hy))
+           (merge-ders (cdr xs) ys (cons (car xs) acc))
+           (merge-ders xs (cdr ys) (cons (car ys) acc)))))))
+
+  ;; Sort (hash . der) pairs ascending by hash in O(N log N) time and O(log N) stack (the AOSCA1 canonical order).
   (def- sort-ders ((xs (list (pair str str)))) -> (list (pair str str))
-    (if (null xs) nil (insert-der (car xs) (sort-ders (cdr xs)))))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-ders xs nil nil)))
+        (merge-ders (sort-ders (car sp)) (sort-ders (cdr sp)) nil))))
 
   ;; Push sorted (u32_le(len) || DER) entries onto !strbuf.
   (def- push-ders ((sb !strbuf) (xs (list (pair str str)))) -> !strbuf
@@ -201,11 +214,13 @@
       "[]"
       (cat "[\n" (fmt-dom-list-inner xs) "\n]")))
 
+  ;; Collect formatted domain rows in O(1) stack.
+  (def- fmt-dom-list-loop ((xs (list prof/NetDomainSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (fmt-dom-list-loop (cdr xs) (cons (fmt-dom-rec (car xs)) acc))))
+
   ;; Comma-and-newline join of formatted domain rows (xs non-empty).
   (def- fmt-dom-list-inner ((xs (list prof/NetDomainSpec))) -> str
-    (if (null (cdr xs))
-      (fmt-dom-rec (car xs))
-      (cat (fmt-dom-rec (car xs)) ",\n" (fmt-dom-list-inner (cdr xs)))))
+    (string-join (fmt-dom-list-loop xs nil) ",\n"))
 
   ;; Format a decoded NetGrantSpec row as a Lean NetGrantRec literal.
   (def- fmt-grant-rec ((g prof/NetGrantSpec)) -> str
@@ -233,11 +248,13 @@
       "[]"
       (cat "[\n" (fmt-grant-list-inner xs) "\n]")))
 
+  ;; Collect formatted grant rows in O(1) stack.
+  (def- fmt-grant-list-loop ((xs (list prof/NetGrantSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (fmt-grant-list-loop (cdr xs) (cons (fmt-grant-rec (car xs)) acc))))
+
   ;; Comma-and-newline join of formatted grant rows (xs non-empty).
   (def- fmt-grant-list-inner ((xs (list prof/NetGrantSpec))) -> str
-    (if (null (cdr xs))
-      (fmt-grant-rec (car xs))
-      (cat (fmt-grant-rec (car xs)) ",\n" (fmt-grant-list-inner (cdr xs)))))
+    (string-join (fmt-grant-list-loop xs nil) ",\n"))
 
   ;; Emit header, record definitions, digest constants, and decoded policy tables.
   (def- emit-lean-header ((h-t1 str) (h-t3w str) (h-t2h str) (h-pin str) (h-ca0 str)
