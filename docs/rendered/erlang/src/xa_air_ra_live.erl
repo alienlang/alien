@@ -6046,18 +6046,27 @@ xa_air_ra_lx_conflicts(Occ, Rs, S, Acc) ->
         end
     end.
 
-%% Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+%% Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
 % local
-% -spec xa_air_ra_evict_many_loop(any(), any(), integer(), integer(), any(), integer(), integer(), integer()) -> any().
-xa_air_ra_evict_many_loop(Occ, Rs, S, HotEnd, WeightM, Wsum, Lsum, Mend) ->
+% -spec xa_air_ra_evict_many_loop(any(), any(), integer(), integer(), any(), integer(), integer(), integer(), any()) -> any().
+xa_air_ra_evict_many_loop(Occ, Rs, S, HotEnd, WeightM, Wsum, Lsum, Mend, Keep) ->
     case (Occ =:= nil orelse Occ =:= []) of
-        true -> al_vec([Wsum, Lsum, Mend]);
+        true -> al_vec([Wsum, Lsum, Mend, Keep]);
         false -> case ((al_car(al_car(Occ)) >= S) andalso
             al_truthy(xa_air_ra_ranges_meet_p(al_car(al_cdr(al_car(Occ))), Rs))) of
             true -> Ent = al_car(Occ),
             Other = al_cdr(al_cdr(Ent)),
             W = xa_air_ra_iv_weight(al_at(Other, 0), WeightM),
             Rl = xa_air_ra_ranges_len_hot(al_car(al_cdr(Ent)), S, HotEnd),
+            K1 = case Keep of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case (al_len(Other) > 4) of true -> al_at(Other, 4); false -> nil end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((al_at(Other, 1) =:= "ptr") orelse (not (xa_air_ra_rep_kind(al_at(Other, 1)) =:= 'raw-int')))
+                    end
+            end,
             xa_air_ra_evict_many_loop(
                 al_cdr(Occ),
                 Rs,
@@ -6066,19 +6075,21 @@ xa_air_ra_evict_many_loop(Occ, Rs, S, HotEnd, WeightM, Wsum, Lsum, Mend) ->
                 WeightM,
                 al_wrap((Wsum + W)),
                 al_wrap((Lsum + Rl)),
-                xa_air_ra_max2(Mend, al_car(Ent))
+                xa_air_ra_max2(Mend, al_car(Ent)),
+                K1
             );
-            false -> xa_air_ra_evict_many_loop(al_cdr(Occ), Rs, S, HotEnd, WeightM, Wsum, Lsum, Mend)
+            false -> xa_air_ra_evict_many_loop(al_cdr(Occ), Rs, S, HotEnd, WeightM, Wsum, Lsum, Mend, Keep)
         end
     end.
 
 %% Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 % -spec xa_air_ra_evict_many(any(), any(), integer(), integer(), integer(), integer(), any()) -> any().
 xa_air_ra_evict_many(Occ, Rs, S, HotEnd, IvD, IvW, WeightM) ->
-    Sm = xa_air_ra_evict_many_loop(Occ, Rs, S, HotEnd, WeightM, 0, 0, -1),
+    Sm = xa_air_ra_evict_many_loop(Occ, Rs, S, HotEnd, WeightM, 0, 0, -1, nil),
     Ws = al_at(Sm, 0),
     Ow = xa_air_ra_density_len(Ws, al_at(Sm, 1)),
-    case ((Ws < IvW) andalso (Ow < IvD)) of
+    case (((Ws < 100) andalso (IvW >= 100) andalso (not al_truthy(al_at(Sm, 3)))) orelse
+        ((Ws < IvW) andalso (Ow < IvD))) of
         true -> al_cons(Ow, al_at(Sm, 2));
         false -> nil
     end.

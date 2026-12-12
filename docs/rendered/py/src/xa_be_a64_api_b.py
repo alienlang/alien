@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2588,6 +2588,123 @@ def xa_be_a64_pp_retgt_store(st, old_r, new_r):
     else:
         return None
 
+# Decode 64-bit signed constant from 1-insn `(movz/movn r imm 0)` with `0 <= r <= 28`, or nil.
+# local
+def xa_be_a64_pp_movw0_val(ins):
+    op = head(ins)
+    if ((al_eq(op, sym("movz")) or al_eq(op, sym("movn"))) and
+        (nth(1, ins) >= 0) and
+        (nth(1, ins) < 29) and
+        al_num_eq(nth(3, ins), 0)):
+        if al_eq(op, sym("movz")):
+            return nth(2, ins)
+        else:
+            return al_wrap((-1 - nth(2, ins)))
+    else:
+        return None
+
+# True when `cmp-r`/`cmp-i` instruction `ins` reads GPR `r`.
+# local
+def xa_be_a64_pp_cmp_uses_p(ins, r):
+    return (
+        al_bool(al_num_eq(nth(1, ins), r)) or
+        (al_eq(head(ins), sym("cmp-r")) and al_bool(al_num_eq(nth(2, ins), r)))
+    )
+
+# Try to fold `(movz/movn rA kA 0); (movz/movn rB kB 0); (cmp-r/cmp-i ...); (csel d rA rB cc)` into 3 insns
+# (`movz/movn keep; cmp; csinc/csneg/csinv`) when the dropped constant reg is unused by `cmp` and dead after `csel`.
+# local
+def xa_be_a64_pp_fold_mov2_csel(i0, i1, i2, i3, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p):
+    v0 = xa_be_a64_pp_movw0_val(i0)
+    v1 = xa_be_a64_pp_movw0_val(i1)
+    op2 = head(i2)
+    if ((v0 is None) or
+        (v1 is None) or
+        al_num_eq(nth(1, i0), nth(1, i1)) or
+        (not (al_eq(op2, sym("cmp-r")) or al_eq(op2, sym("cmp-i")))) or
+        (not al_eq(head(i3), sym("csel"))) or
+        (nth(1, i3) < 0) or
+        (nth(1, i3) >= 29)):
+        return None
+    else:
+        r0 = nth(1, i0)
+        r1 = nth(1, i1)
+        d = nth(1, i3)
+        a = nth(2, i3)
+        b = nth(3, i3)
+        cc = nth(4, i3)
+        inv = (xa_be_a64_invert_cc(cc) if (xa_be_a64_cc_code(cc) < 14) else None)
+        if (inv is None):
+            return None
+        elif (al_num_eq(a, r0) and al_num_eq(b, r1)):
+            r1_ok = (
+                (
+                    True
+                    if al_num_eq(d, r1)
+                    else xa_be_a64_pp_dead_after_p(r1, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)
+                )
+                if (not al_truthy(xa_be_a64_pp_cmp_uses_p(i2, r1)))
+                else None
+            )
+            r0_ok = (
+                (
+                    True
+                    if al_num_eq(d, r0)
+                    else xa_be_a64_pp_dead_after_p(r0, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)
+                )
+                if (not al_truthy(xa_be_a64_pp_cmp_uses_p(i2, r0)))
+                else None
+            )
+            if (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((0 - v0)))):
+                return [i0, i2, [sym("csneg"), d, r0, r0, cc]]
+            elif (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((-1 - v0)))):
+                return [i0, i2, [sym("csinv"), d, r0, r0, cc]]
+            elif (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((v0 + 1)))):
+                return [i0, i2, [sym("csinc"), d, r0, r0, cc]]
+            elif (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((0 - v1)))):
+                return [i1, i2, [sym("csneg"), d, r1, r1, inv]]
+            elif (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((-1 - v1)))):
+                return [i1, i2, [sym("csinv"), d, r1, r1, inv]]
+            elif (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((v1 + 1)))):
+                return [i1, i2, [sym("csinc"), d, r1, r1, inv]]
+            else:
+                return None
+        elif (al_num_eq(a, r1) and al_num_eq(b, r0)):
+            r0_ok = (
+                (
+                    True
+                    if al_num_eq(d, r0)
+                    else xa_be_a64_pp_dead_after_p(r0, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)
+                )
+                if (not al_truthy(xa_be_a64_pp_cmp_uses_p(i2, r0)))
+                else None
+            )
+            r1_ok = (
+                (
+                    True
+                    if al_num_eq(d, r1)
+                    else xa_be_a64_pp_dead_after_p(r1, tail_2, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)
+                )
+                if (not al_truthy(xa_be_a64_pp_cmp_uses_p(i2, r1)))
+                else None
+            )
+            if (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((0 - v1)))):
+                return [i1, i2, [sym("csneg"), d, r1, r1, cc]]
+            elif (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((-1 - v1)))):
+                return [i1, i2, [sym("csinv"), d, r1, r1, cc]]
+            elif (al_truthy(r0_ok) and al_num_eq(v0, al_wrap((v1 + 1)))):
+                return [i1, i2, [sym("csinc"), d, r1, r1, cc]]
+            elif (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((0 - v0)))):
+                return [i0, i2, [sym("csneg"), d, r0, r0, inv]]
+            elif (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((-1 - v0)))):
+                return [i0, i2, [sym("csinv"), d, r0, r0, inv]]
+            elif (al_truthy(r1_ok) and al_num_eq(v1, al_wrap((v0 + 1)))):
+                return [i0, i2, [sym("csinc"), d, r0, r0, inv]]
+            else:
+                return None
+        else:
+            return None
+
 # Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`ubfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`,
 # `add1/neg/mvn + csel`, `cset+cmp0+csel*`, `cset+cbz/cbnz -> bcond/cbz/tbz`, `and+cmp0 -> tst/tbz`, and dead `add-i 16`).
 # local
@@ -2698,6 +2815,13 @@ def xa_be_a64_post_peep_loop(xs, lbl_m, lin_m, flag_m, call_use_m, single_ret_p,
             (al_equal(nth(1, head(r1)), nth(1, ins)) or
                 al_truthy(xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)))):
             return xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(xa_be_a64_peep_fold_csel_op(ins, head(r1)), acc))
+        elif ((al_eq(op, sym("movz")) or al_eq(op, sym("movn"))) and
+            pairp(r1) and
+            pairp(tail(r1)) and
+            pairp(tail(tail(r1))) and
+            (not (xa_be_a64_pp_fold_mov2_csel(ins, head(r1), head(tail(r1)), head(tail(tail(r1))), tail(tail(tail(r1))), lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p) is None))):
+            rep = xa_be_a64_pp_fold_mov2_csel(ins, head(r1), head(tail(r1)), head(tail(tail(r1))), tail(tail(tail(r1))), lbl_m, lin_m, call_use_m, single_ret_p, raw_mv_p)
+            return xa_be_a64_post_peep_loop(tail(tail(tail(r1))), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(rep, acc))
         elif (al_eq(op, sym("add-i")) and
             al_equal(nth(3, ins), 16) and
             (nth(1, ins) < 26) and

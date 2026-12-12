@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 262 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -278,13 +278,10 @@ func xaAirRaParcopyFilterSelf(copies any, acc any) any {
 		return reverse(acc)
 	} else {
 		p := alHead(copies)
-		d := alHead(p)
-		s := alTail(p)
-		if alEqual(d, s) {
-			return xaAirRaParcopyFilterSelf(alTail(copies), acc)
-		} else {
-			return xaAirRaParcopyFilterSelf(alTail(copies), alCons(p, acc))
-		}
+		return xaAirRaParcopyFilterSelf(
+			alTail(copies),
+			func() any { if alEqual(alHead(p), alTail(p)) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -409,8 +406,10 @@ func xaAirRaParcopySrcCounts(rem any, counts any) any {
 	} else {
 		s := alTail(alHead(rem))
 		c0 := alGet(counts, s)
-		c := func() any { if (c0 == nil) { return 0 }; return c0 }()
-		return xaAirRaParcopySrcCounts(alTail(rem), alPut(counts, s, alWrap((c + 1))))
+		return xaAirRaParcopySrcCounts(
+			alTail(rem),
+			alPut(counts, s, alWrap((func() any { if (c0 == nil) { return 0 }; return c0 }() + 1))),
+		)
 	}
 }
 
@@ -420,10 +419,8 @@ func xaAirRaParcopyFindReady(rem any, counts any, prevRev any) any {
 		return nil
 	} else {
 		p := alHead(rem)
-		d := alHead(p)
-		c0 := alGet(counts, d)
-		c := func() any { if (c0 == nil) { return 0 }; return c0 }()
-		if (c == 0) {
+		c0 := alGet(counts, alHead(p))
+		if (func() any { if (c0 == nil) { return 0 }; return c0 }() == 0) {
 			return alCons(p, xaRevPrepend(prevRev, alTail(rem)))
 		} else {
 			return xaAirRaParcopyFindReady(alTail(rem), counts, alCons(p, prevRev))
@@ -474,11 +471,12 @@ func xaAirRaParcopyRewriteSrc(rem any, oldSrc any, newSrc any, acc any) any {
 		return reverse(acc)
 	} else {
 		p := alHead(rem)
-		if alEqual(alTail(p), oldSrc) {
-			return xaAirRaParcopyRewriteSrc(alTail(rem), oldSrc, newSrc, alCons(alCons(alHead(p), newSrc), acc))
-		} else {
-			return xaAirRaParcopyRewriteSrc(alTail(rem), oldSrc, newSrc, alCons(p, acc))
-		}
+		return xaAirRaParcopyRewriteSrc(
+			alTail(rem),
+			oldSrc,
+			newSrc,
+			alCons(func() any { if alEqual(alTail(p), oldSrc) { return alCons(alHead(p), newSrc) }; return p }(), acc),
+		)
 	}
 }
 
@@ -1315,29 +1313,159 @@ func xaAirRaLxPickFree(cands any, active any, rs any, s any, cm any, softv any, 
 	}
 }
 
-// Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
-func xaAirRaExpireSlots(actHeap any, freeHeap any, s any) any {
-	if ((actHeap == nil) || (xaAirRaHeapMinKey(actHeap) >= s)) {
-		return alCons(actHeap, freeHeap)
+// Lazy-deletion expiration for a hole-aware spill bank `#(act free nx end-m occ-m arid-m)`: moves slots whose
+// current `end-m` ended strictly before `s` to `free` (marking `end-m = -2` and clearing `occ-m`/`arid-m`).
+// local
+func xaAirRaSbExpire(act any, free any, nx int64, endM any, occM any, aridM any, s int64) any {
+	if ((act == nil) || (xaAirRaHeapMinKey(act) >= s)) {
+		return []any{act, free, nx, endM, occM, aridM}
 	} else {
-		slot := xaAirRaHeapMinVal(actHeap)
-		return xaAirRaExpireSlots(xaAirRaHeapPop(actHeap), xaAirRaHeapPush(freeHeap, slot, slot), s)
+		k := xaAirRaHeapMinKey(act)
+		slot := xaAirRaHeapMinVal(act)
+		act1 := xaAirRaHeapPop(act)
+		cur := alGet(endM, slot)
+		if (numberp(cur) && (cur == k)) {
+			return xaAirRaSbExpire(
+				act1,
+				xaAirRaHeapPush(free, slot, slot),
+				nx,
+				alPut(endM, slot, -2),
+				alDel(occM, slot),
+				alDel(aridM, slot),
+				s,
+			)
+		} else {
+			return xaAirRaSbExpire(act1, free, nx, endM, occM, aridM, s)
+		}
 	}
 }
 
-// Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
-func xaAirRaAllocSlot(actHeap any, freeHeap any, nextIdx any, s any, e any) any {
-	exp := xaAirRaExpireSlots(actHeap, freeHeap, s)
-	act1 := alHead(exp)
-	free1 := alTail(exp)
-	if (!(free1 == nil)) {
-		slot := xaAirRaHeapMinVal(free1)
-		free2 := xaAirRaHeapPop(free1)
-		act2 := xaAirRaHeapPush(act1, e, slot)
-		return []any{slot, act2, free2, nextIdx}
+// Pops the lowest-index still-free (`end-m == -2`) slot from `free`, skipping entries already taken by coalescing.
+// local
+func xaAirRaSbPopFree(free any, endM any) any {
+	if (free == nil) {
+		return alCons(-1, nil)
 	} else {
-		act2 := xaAirRaHeapPush(act1, e, nextIdx)
-		return []any{nextIdx, act2, free1, alWrap((nextIdx + 1))}
+		slot := xaAirRaHeapMinVal(free)
+		f1 := xaAirRaHeapPop(free)
+		if alEqual(alGet(endM, slot), -2) {
+			return alCons(slot, f1)
+		} else {
+			return xaAirRaSbPopFree(f1, endM)
+		}
+	}
+}
+
+// Commits spilled interval `iv` (ranges `rs`, `[s, e]`, arena-born `arid-p`) into `slot` of bank `bk`; returns `(slot . bk1)`.
+// local
+func xaAirRaSbCommit(bk any, slot int64, iv any, rs any, s int64, e int64, aridP any) any {
+	act := alVecRef(bk, 0)
+	free := alVecRef(bk, 1)
+	nx := alVecRef(bk, 2)
+	endM := alVecRef(bk, 3)
+	occM := alVecRef(bk, 4)
+	aridM := alVecRef(bk, 5)
+	oe0 := alGet(endM, slot)
+	oe := func() any { if numberp(oe0) { return oe0 }; return -2 }()
+	ne := func() any { if ((oe == -2) || (e > oe)) { return e }; return oe }()
+	act1 := func() any { if ((oe == -2) || (ne > oe)) { return xaAirRaHeapPush(act, ne, slot) }; return act }()
+	occ0 := func() any { if ((oe == -2) || (s < 0)) { return nil }; return xaAirRaOccLive(alGet(occM, slot), s, nil) }()
+	occ1 := func() any { if (s < 0) { return occM }; return alPut(occM, slot, alCons(alCons(e, alCons(rs, iv)), occ0)) }()
+	return alCons(slot, []any{
+		act1,
+		free,
+		func() any { if (slot >= nx) { return alWrap((slot + 1)) }; return nx }(),
+		alPut(endM, slot, ne),
+		occ1,
+		func() any { if alTruthy(aridP) { return alPut(aridM, slot, true) }; return aridM }(),
+	})
+}
+
+// Finds an already-assigned same-bank spill slot among edge-copy partners `ps` whose ranges do not meet `rs`, or -1.
+// local
+func xaAirRaSbPartner(ps any, locs any, gcP any, rs any, s int64, endM any, occM any, aridM any) int64 {
+	if (ps == nil) {
+		return -1
+	} else {
+		pl := alGet(locs, alHead(ps))
+		same := func() any { if alTruthy(gcP) { return xaAirRaGcSlotP(pl) }; return xaAirRaRawSlotP(pl) }()
+		slot := func() any { if alTruthy(same) { return nth(1, pl) }; return -1 }()
+		oe := func() any { if (slot >= 0) { return alGet(endM, slot) }; return nil }()
+		ok := alAnd(
+			(slot >= 0),
+			func() any {
+				return alOr(
+					alEqual(oe, -2),
+					func() any {
+						return alAnd(
+							gcP,
+							func() any {
+								return alAnd((!(alHas(aridM, slot))), func() any { return xaAirRaLxFitsP(alGet(occM, slot), rs, s) })
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return slot
+		} else {
+			return xaAirRaSbPartner(alTail(ps), locs, gcP, rs, s, endM, occM, aridM)
+		}
+	}
+}
+
+// Scans active GC slots `[i, lim)` for a dead-interval lifetime-hole fit (disjoint ranges), or -1.
+// local
+func xaAirRaSbHole(i int64, lim int64, gcP any, rs any, s int64, occM any, aridM any) int64 {
+	if ((!alTruthy(gcP)) || (i >= lim)) {
+		return -1
+	} else if ((!(alHas(aridM, i))) && alTruthy(xaAirRaLxFitsP(alGet(occM, i), rs, s))) {
+		return i
+	} else {
+		return xaAirRaSbHole(alWrap((i + 1)), lim, gcP, rs, s, occM, aridM)
+	}
+}
+
+// Allocates a same-bank spill slot: optional partner coalescing, expired-slot reuse, optional bounded hole reuse, or fresh.
+// local
+func xaAirRaSbAlloc(bk any, iv any, rs any, s int64, e int64, gcP any, locs any, holeOk any) any {
+	aridP := alAnd(gcP, func() any { return ((alLen(iv) > 8) && (!(alVecRef(iv, 8) == nil))) })
+	bk1 := xaAirRaSbExpire(
+		alVecRef(bk, 0),
+		alVecRef(bk, 1),
+		alVecRef(bk, 2),
+		alVecRef(bk, 3),
+		alVecRef(bk, 4),
+		alVecRef(bk, 5),
+		s,
+	)
+	nx := alVecRef(bk1, 2)
+	endM := alVecRef(bk1, 3)
+	occM := alVecRef(bk1, 4)
+	aridM := alVecRef(bk1, 5)
+	p0 := func() any { if ((!alTruthy(holeOk)) || (s < 0) || alTruthy(aridP)) { return -1 }; return xaAirRaSbPartner(xaAirRaIvEin(iv), locs, gcP, rs, s, endM, occM, aridM) }()
+	ps := func() any { if ((!alTruthy(holeOk)) || (p0 >= 0) || (s < 0) || alTruthy(aridP)) { return p0 }; return xaAirRaSbPartner(xaAirRaIvEout(iv), locs, gcP, rs, s, endM, occM, aridM) }()
+	if (ps >= 0) {
+		return xaAirRaSbCommit(bk1, ps, iv, rs, s, e, aridP)
+	} else {
+		pf := xaAirRaSbPopFree(alVecRef(bk1, 1), endM)
+		fs := alHead(pf)
+		bk2 := []any{alVecRef(bk1, 0), alTail(pf), nx, endM, occM, aridM}
+		if (fs >= 0) {
+			return xaAirRaSbCommit(bk2, fs, iv, rs, s, e, aridP)
+		} else {
+			hs := func() any { if ((!alTruthy(holeOk)) || (s < 0) || alTruthy(aridP) || (nx <= 0)) { return -1 }; return xaAirRaSbHole(0, xaAirRaMin2(nx, 32), gcP, rs, s, occM, aridM) }()
+			return xaAirRaSbCommit(
+				bk2,
+				func() any { if (hs >= 0) { return hs }; return nx }(),
+				iv,
+				rs,
+				s,
+				e,
+				aridP,
+			)
+		}
 	}
 }
 
@@ -1356,7 +1484,8 @@ func xaAirRaSpillCcKey(iv any, allowGcP any) any {
 	}
 }
 
-// Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+// Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
+// span while single-member intervals keep their exact hole-aware live ranges for dead-interval slot reuse.
 // local
 func xaAirRaSpillCcEnds(ivs any, allowGcP any, acc any) any {
 	if (ivs == nil) {
@@ -1369,83 +1498,84 @@ func xaAirRaSpillCcEnds(ivs any, allowGcP any, acc any) any {
 		return xaAirRaSpillCcEnds(
 			alTail(ivs),
 			allowGcP,
-			func() any { if ((!(k == nil)) && ((cur == nil) || (e > cur))) { return alPut(acc, k, e) }; return acc }(),
+			func() any {
+				if (k == nil) {
+					return acc
+				} else if (cur == nil) {
+					return alPut(acc, k, alCons(e, nil))
+				} else {
+					return alPut(acc, k, alCons(func() any { if (e > alHead(cur)) { return e }; return alHead(cur) }(), true))
+				}
+			}(),
 		)
 	}
 }
 
-// Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
-// across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
-func xaAirRaPackSpillSlots(ivs any, allowGcP any, locs any, ga any, gf any, gn any, ra any, rf any, rn any, sizes any, cends any, cslots any) any {
+// Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing.
+func xaAirRaPackSpillSlots(ivs any, allowGcP any, locs any, gbk any, rbk any, sizes any, cends any, cslots any, holeOk any) any {
 	if (ivs == nil) {
-		return []any{locs, gn, rn, sizes}
+		return []any{locs, alVecRef(gbk, 2), alVecRef(rbk, 2), sizes}
 	} else {
 		iv := alHead(ivs)
 		vid := alVecRef(iv, 0)
 		rk := xaAirRaRepKind(alVecRef(iv, 1))
 		s := alVecRef(iv, 2)
-		ck := xaAirRaSpillCcKey(iv, allowGcP)
+		ck0 := xaAirRaSpillCcKey(iv, allowGcP)
+		ce := func() any { if (ck0 == nil) { return nil }; return alGet(cends, ck0) }()
+		ck := func() any { if (pairp(ce) && alTruthy(alTail(ce))) { return ck0 }; return nil }()
 		hit := func() any { if (ck == nil) { return nil }; return alGet(cslots, ck) }()
 		if (!(hit == nil)) {
 			return xaAirRaPackSpillSlots(
 				alTail(ivs),
 				allowGcP,
 				alPut(locs, vid, hit),
-				ga,
-				gf,
-				gn,
-				ra,
-				rf,
-				rn,
+				gbk,
+				rbk,
 				sizes,
 				cends,
 				cslots,
+				holeOk,
 			)
 		} else {
 			e0 := alVecRef(iv, 3)
-			e := func() any { if ((!(ck == nil)) && alHas(cends, ck)) { return alGet(cends, ck) }; return e0 }()
+			e := func() any { if (ck == nil) { return e0 }; return alHead(ce) }()
+			rs := func() any { if (ck == nil) { return xaAirRaIvRanges(iv) }; return []any{alCons(s, e)} }()
 			if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) {
-				a := xaAirRaAllocSlot(ga, gf, gn, s, e)
+				a := xaAirRaSbAlloc(gbk, iv, rs, s, e, true, locs, holeOk)
 				loc := []any{alSym("gc-slot"), alHead(a)}
 				return xaAirRaPackSpillSlots(
 					alTail(ivs),
 					allowGcP,
 					alPut(locs, vid, loc),
-					nth(1, a),
-					nth(2, a),
-					nth(3, a),
-					ra,
-					rf,
-					rn,
+					alTail(a),
+					rbk,
 					sizes,
 					cends,
 					func() any { if (ck == nil) { return cslots }; return alPut(cslots, ck, loc) }(),
+					holeOk,
 				)
 			} else {
-				a := xaAirRaAllocSlot(ra, rf, rn, s, e)
+				a := xaAirRaSbAlloc(rbk, iv, rs, s, e, nil, locs, holeOk)
 				slot := alHead(a)
 				loc := []any{alSym("raw-slot"), slot}
 				return xaAirRaPackSpillSlots(
 					alTail(ivs),
 					allowGcP,
 					alPut(locs, vid, loc),
-					ga,
-					gf,
-					gn,
-					nth(1, a),
-					nth(2, a),
-					nth(3, a),
+					gbk,
+					alTail(a),
 					func() any { if alEq(rk, alSym("simd")) { return alPut(sizes, slot, 16) }; return sizes }(),
 					cends,
 					func() any { if (ck == nil) { return cslots }; return alPut(cslots, ck, loc) }(),
+					holeOk,
 				)
 			}
 		}
 	}
 }
 
-// Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
-func xaAirRaLxSpillHomes(st any, allowGcP any) any {
+// Build the final spill map with optional hole/partner reuse (`hole-ok = nil` on AArch64 to preserve `[A-CSP]` anchor proofs).
+func xaAirRaLxSpillHomesOpt(st any, allowGcP any, holeOk any) any {
 	spills := alVecRef(st, 2)
 	locs := alVecRef(st, 0)
 	if (spills == nil) {
@@ -1453,20 +1583,191 @@ func xaAirRaLxSpillHomes(st any, allowGcP any) any {
 	} else {
 		sorted := xaAirRaSort(spills, alSym("iv-start"))
 		cends := xaAirRaSpillCcEnds(sorted, allowGcP, map[any]any{})
+		ebk := []any{nil, nil, 0, map[any]any{}, map[any]any{}, map[any]any{}}
 		return xaAirRaPackSpillSlots(
 			sorted,
 			allowGcP,
 			locs,
-			nil,
-			nil,
-			0,
-			nil,
-			nil,
-			0,
+			ebk,
+			ebk,
 			map[any]any{},
 			cends,
 			map[any]any{},
+			holeOk,
 		)
+	}
+}
+
+// Build the final spill map with hole/partner reuse enabled (default x86-64/Wasm32 and selftests).
+func xaAirRaLxSpillHomes(st any, allowGcP any) any {
+	return xaAirRaLxSpillHomesOpt(st, allowGcP, true)
+}
+
+// Unit selftest for hole-aware GC spill reuse, GC/raw isolation, copy-class hull guard, cold eviction, and bucket verifier.
+func xaAirRaSpillReuseSelftest() any {
+	h0 := []any{
+		0,
+		"val",
+		0,
+		50,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(0, 10), alCons(40, 50)},
+		nil,
+	}
+	h1 := []any{
+		1,
+		"val",
+		15,
+		30,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(15, 30)},
+		nil,
+	}
+	h2 := []any{
+		2,
+		"i64",
+		15,
+		30,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(15, 30)},
+		nil,
+	}
+	r1 := xaAirRaLxSpillHomes([]any{map[any]any{}, nil, []any{h0, h1, h2}, nil, 0}, true)
+	c1 := []any{
+		1,
+		"val",
+		20,
+		30,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(20, 30)},
+		0,
+	}
+	c2 := []any{
+		2,
+		"val",
+		15,
+		35,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(15, 35)},
+		nil,
+	}
+	r2 := xaAirRaLxSpillHomes([]any{map[any]any{}, nil, []any{h0, c1, c2}, nil, 0}, true)
+	wm90 := alPut(map[any]any{}, 0, 90)
+	wm100 := alPut(map[any]any{}, 0, 100)
+	eSh := alCons(29, alCons([]any{alCons(10, 29)}, []any{0, "i64", 10, 29, nil}))
+	eLg := alCons(209, alCons([]any{alCons(10, 209)}, []any{0, "i64", 10, 209, nil}))
+	ePtr := alCons(29, alCons([]any{alCons(10, 29)}, []any{0, "ptr", 10, 29, nil}))
+	dSh := xaAirRaEvictOneW(eSh, 10, 500, 200, 1000, 200, wm90)
+	dLg := xaAirRaEvictOneW(eLg, 10, 500, 200, 1000, 200, wm90)
+	dNo := xaAirRaEvictOneW(eSh, 10, 500, 200, 1000, 200, wm100)
+	dPt := xaAirRaEvictOneW(ePtr, 10, 500, 200, 1000, 200, wm90)
+	ov := []any{
+		3,
+		"i64",
+		35,
+		45,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(35, 45)},
+		nil,
+	}
+	tc := []any{
+		4,
+		"i64",
+		50,
+		60,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{alCons(50, 60)},
+		nil,
+	}
+	return []any{
+		((alVecRef(r1, 1) == 1) &&
+			(alVecRef(r1, 2) == 1) &&
+			alEqual(alGet(alVecRef(r1, 0), 0), []any{alSym("gc-slot"), 0}) &&
+			alEqual(alGet(alVecRef(r1, 0), 1), []any{alSym("gc-slot"), 0}) &&
+			alEqual(alGet(alVecRef(r1, 0), 2), []any{alSym("raw-slot"), 0})),
+		((alVecRef(r2, 1) == 2) &&
+			(alVecRef(r2, 2) == 0) &&
+			alEqual(alGet(alVecRef(r2, 0), 0), []any{alSym("gc-slot"), 0}) &&
+			alEqual(alGet(alVecRef(r2, 0), 1), []any{alSym("gc-slot"), 0}) &&
+			alEqual(alGet(alVecRef(r2, 0), 2), []any{alSym("gc-slot"), 1})),
+		((dLg > 0) &&
+			(dSh > dLg) &&
+			(dNo == -1) &&
+			(dPt == -1) &&
+			(xaAirRaChkBucketSorted([]any{h0, h1}, nil, []any{alSym("raw-slot"), 0}, map[any]any{}, nil, nil) == nil) &&
+			pairp(xaAirRaChkBucketSorted([]any{h0, ov}, nil, []any{alSym("raw-slot"), 0}, map[any]any{}, nil, nil)) &&
+			pairp(xaAirRaChkBucketSorted([]any{h0, tc}, nil, []any{alSym("raw-slot"), 0}, map[any]any{}, nil, nil)) &&
+			(xaAirRaChkBucketSorted(
+				[]any{h0, tc},
+				nil,
+				[]any{alSym("raw-slot"), 0},
+				alPut(map[any]any{}, alCons(4, 0), true),
+				nil,
+				nil,
+			) == nil)),
 	}
 }
 
@@ -1574,8 +1875,7 @@ func xaAirRaWBlks(ord any, blks any, dv any, wm any) any {
 	}
 }
 
-// Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
-// names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
+// Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place.
 // local
 // !unique: wm: !i64-vec, -> !i64-vec
 func xaAirRaWvAdd(vid any, delta any, wm []int64) []int64 {
@@ -1594,11 +1894,11 @@ func xaAirRaWvOpnds(opnds any, delta any, wm []int64) []int64 {
 		return wm
 	} else {
 		vid := alVecRef(alHead(opnds), 1)
-		if (numberp(vid) && (vid >= 0) && (vid < alLen(wm))) {
-			return xaAirRaWvOpnds(alTail(opnds), delta, i64VecSet(wm, vid, alWrap((alVecRef(wm, vid) + delta))))
-		} else {
-			return xaAirRaWvOpnds(alTail(opnds), delta, wm)
-		}
+		return xaAirRaWvOpnds(
+			alTail(opnds),
+			delta,
+			func() any { if (numberp(vid) && (vid >= 0) && (vid < alLen(wm))) { return i64VecSet(wm, vid, alWrap((alVecRef(wm, vid) + delta))) }; return wm }(),
+		)
 	}
 }
 
@@ -1749,7 +2049,15 @@ func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
 					return i64VecSet(
 						wm,
 						vid,
-						func() any { if (cur > 8) { return alShr(cur, 3) }; return func() any { if (cur > 0) { return 1 }; return 0 }() }(),
+						func() any {
+							if (cur > 8) {
+								return alShr(cur, 3)
+							} else if (cur > 0) {
+								return 1
+							} else {
+								return 0
+							}
+						}(),
 					)
 				} else {
 					return wm
@@ -4744,7 +5052,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			target,
 			nil,
 		)
-		homes := xaAirRaLxSpillHomes(st, allowGcP)
+		homes := xaAirRaLxSpillHomesOpt(st, allowGcP, (!(alEqual(xaAirRaTgtName(target), "aarch64"))))
 		return xaAirRaFinalizeFrameAndResUsed(
 			alSym("full"),
 			mfn,
@@ -4804,7 +5112,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 				target,
 				[]any{alSym("lazy"), order, alVecRef(mfn, 3), alVecRef(mfn, 2)},
 			)
-			homes := xaAirRaLxSpillHomes(st, allowGcP)
+			homes := xaAirRaLxSpillHomesOpt(st, allowGcP, (!(alEqual(xaAirRaTgtName(target), "aarch64"))))
 			return xaAirRaFinalizeFrameAndResLive(
 				alSym("full"),
 				mfn,

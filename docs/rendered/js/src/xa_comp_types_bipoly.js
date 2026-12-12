@@ -1346,6 +1346,8 @@ function xaGtypMkNils(n, acc) {
 function xaGtypBiRetType(hn, argc) {
   if ((al_equal(argc, 3n) && al_equal(hn, "ffi-f64-dot-norm-ptr"))) {
     return ["values", ["f64", "f64"], true];
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "mod"))) {
+    return "int";
   } else {
     return xaGtypNormBase(xaTypBuiltinRet(hn, argc));
   }

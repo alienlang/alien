@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 262 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -176,13 +176,7 @@ export function xaAirRaParcopyFilterSelf(copies: unknown, acc: unknown): unknown
     return reverse(acc);
   } else {
     const p = head(copies);
-    const d = head(p);
-    const s = tail(p);
-    if (al_equal(d, s)) {
-      return xaAirRaParcopyFilterSelf(tail(copies), acc);
-    } else {
-      return xaAirRaParcopyFilterSelf(tail(copies), cons(p, acc));
-    }
+    return xaAirRaParcopyFilterSelf(tail(copies), (al_equal(head(p), tail(p)) ? acc : cons(p, acc)));
   }
 }
 
@@ -300,8 +294,7 @@ export function xaAirRaParcopySrcCounts(rem: unknown, counts: unknown): unknown 
   } else {
     const s = tail(head(rem));
     const c0 = (counts.get(s) ?? null);
-    const c = ((c0 === null) ? 0n : c0);
-    return xaAirRaParcopySrcCounts(tail(rem), mapPut(counts, s, al_wrap((c + 1n))));
+    return xaAirRaParcopySrcCounts(tail(rem), mapPut(counts, s, al_wrap((((c0 === null) ? 0n : c0) + 1n))));
   }
 }
 
@@ -311,10 +304,8 @@ export function xaAirRaParcopyFindReady(rem: unknown, counts: unknown, prevRev: 
     return null;
   } else {
     const p = head(rem);
-    const d = head(p);
-    const c0 = (counts.get(d) ?? null);
-    const c = ((c0 === null) ? 0n : c0);
-    if ((c === 0n)) {
+    const c0 = (counts.get(head(p)) ?? null);
+    if ((((c0 === null) ? 0n : c0) === 0n)) {
       return cons(p, xaRevPrepend(prevRev, tail(rem)));
     } else {
       return xaAirRaParcopyFindReady(tail(rem), counts, cons(p, prevRev));
@@ -367,11 +358,7 @@ export function xaAirRaParcopyRewriteSrc(rem: unknown, oldSrc: unknown, newSrc: 
     return reverse(acc);
   } else {
     const p = head(rem);
-    if (al_equal(tail(p), oldSrc)) {
-      return xaAirRaParcopyRewriteSrc(tail(rem), oldSrc, newSrc, cons(cons(head(p), newSrc), acc));
-    } else {
-      return xaAirRaParcopyRewriteSrc(tail(rem), oldSrc, newSrc, cons(p, acc));
-    }
+    return xaAirRaParcopyRewriteSrc(tail(rem), oldSrc, newSrc, cons((al_equal(tail(p), oldSrc) ? cons(head(p), newSrc) : p), acc));
   }
 }
 
@@ -1136,29 +1123,153 @@ export function xaAirRaLxPickFree(cands: unknown, active: unknown, rs: unknown, 
   }
 }
 
-/** Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap. */
-export function xaAirRaExpireSlots(actHeap: unknown, freeHeap: unknown, s: unknown): unknown {
-  if (((actHeap === null) || (xaAirRaHeapMinKey(actHeap) >= s))) {
-    return cons(actHeap, freeHeap);
+/**
+ * Lazy-deletion expiration for a hole-aware spill bank `#(act free nx end-m occ-m arid-m)`: moves slots whose
+ * current `end-m` ended strictly before `s` to `free` (marking `end-m = -2` and clearing `occ-m`/`arid-m`).
+ */
+// local
+function xaAirRaSbExpire(act: unknown, free: unknown, nx: bigint, endM: unknown, occM: unknown, aridM: unknown, s: bigint): unknown {
+  if (((act === null) || (xaAirRaHeapMinKey(act) >= s))) {
+    return [act, free, nx, endM, occM, aridM];
   } else {
-    const slot = xaAirRaHeapMinVal(actHeap);
-    return xaAirRaExpireSlots(xaAirRaHeapPop(actHeap), xaAirRaHeapPush(freeHeap, slot, slot), s);
+    const k = xaAirRaHeapMinKey(act);
+    const slot = xaAirRaHeapMinVal(act);
+    const act1 = xaAirRaHeapPop(act);
+    const cur = (endM.get(slot) ?? null);
+    if ((numberp(cur) && (cur === k))) {
+      return xaAirRaSbExpire(act1, xaAirRaHeapPush(free, slot, slot), nx, mapPut(endM, slot, -2n), mapDel(occM, slot), mapDel(aridM, slot), s);
+    } else {
+      return xaAirRaSbExpire(act1, free, nx, endM, occM, aridM, s);
+    }
   }
 }
 
-/** Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index. */
-export function xaAirRaAllocSlot(actHeap: unknown, freeHeap: unknown, nextIdx: unknown, s: unknown, e: unknown): unknown {
-  const exp = xaAirRaExpireSlots(actHeap, freeHeap, s);
-  const act1 = head(exp);
-  const free1 = tail(exp);
-  if ((!(free1 === null))) {
-    const slot = xaAirRaHeapMinVal(free1);
-    const free2 = xaAirRaHeapPop(free1);
-    const act2 = xaAirRaHeapPush(act1, e, slot);
-    return [slot, act2, free2, nextIdx];
+/** Pops the lowest-index still-free (`end-m == -2`) slot from `free`, skipping entries already taken by coalescing. */
+// local
+function xaAirRaSbPopFree(free: unknown, endM: unknown): unknown {
+  if ((free === null)) {
+    return cons(-1n, null);
   } else {
-    const act2 = xaAirRaHeapPush(act1, e, nextIdx);
-    return [nextIdx, act2, free1, al_wrap((nextIdx + 1n))];
+    const slot = xaAirRaHeapMinVal(free);
+    const f1 = xaAirRaHeapPop(free);
+    if (al_equal((endM.get(slot) ?? null), -2n)) {
+      return cons(slot, f1);
+    } else {
+      return xaAirRaSbPopFree(f1, endM);
+    }
+  }
+}
+
+/** Commits spilled interval `iv` (ranges `rs`, `[s, e]`, arena-born `arid-p`) into `slot` of bank `bk`; returns `(slot . bk1)`. */
+// local
+function xaAirRaSbCommit(bk: unknown, slot: bigint, iv: unknown, rs: unknown, s: bigint, e: bigint, aridP: unknown): unknown {
+  const act = al_vec_ref(bk, 0n);
+  const free = al_vec_ref(bk, 1n);
+  const nx = al_vec_ref(bk, 2n);
+  const endM = al_vec_ref(bk, 3n);
+  const occM = al_vec_ref(bk, 4n);
+  const aridM = al_vec_ref(bk, 5n);
+  const oe0 = (endM.get(slot) ?? null);
+  const oe = (numberp(oe0) ? oe0 : -2n);
+  const ne = (((oe === -2n) || (e > oe)) ? e : oe);
+  const act1 = (((oe === -2n) || (ne > oe)) ? xaAirRaHeapPush(act, ne, slot) : act);
+  const occ0 = (((oe === -2n) || (s < 0n)) ? null : xaAirRaOccLive((occM.get(slot) ?? null), s, null));
+  const occ1 = ((s < 0n) ? occM : mapPut(occM, slot, cons(cons(e, cons(rs, iv)), occ0)));
+  return cons(
+    slot,
+    [
+      act1,
+      free,
+      ((slot >= nx) ? al_wrap((slot + 1n)) : nx),
+      mapPut(endM, slot, ne),
+      occ1,
+      (al_truthy(aridP) ? mapPut(aridM, slot, true) : aridM)
+    ]
+  );
+}
+
+/** Finds an already-assigned same-bank spill slot among edge-copy partners `ps` whose ranges do not meet `rs`, or -1. */
+// local
+function xaAirRaSbPartner(ps: unknown, locs: unknown, gcP: unknown, rs: unknown, s: bigint, endM: unknown, occM: unknown, aridM: unknown): bigint {
+  if ((ps === null)) {
+    return -1n;
+  } else {
+    const pl = (locs.get(head(ps)) ?? null);
+    const same = (al_truthy(gcP) ? xaAirRaGcSlotP(pl) : xaAirRaRawSlotP(pl));
+    const slot = (al_truthy(same) ? nth(1n, pl) : -1n);
+    const oe = ((slot >= 0n) ? (endM.get(slot) ?? null) : null);
+    const ok = (
+      (slot >= 0n)
+        ? (
+          al_equal(oe, -2n)
+            ? true
+            : (
+              al_truthy(gcP)
+                ? ((!aridM.has(slot)) ? xaAirRaLxFitsP((occM.get(slot) ?? null), rs, s) : null)
+                : null
+            )
+        )
+        : null
+    );
+    if (al_truthy(ok)) {
+      return slot;
+    } else {
+      return xaAirRaSbPartner(tail(ps), locs, gcP, rs, s, endM, occM, aridM);
+    }
+  }
+}
+
+/** Scans active GC slots `[i, lim)` for a dead-interval lifetime-hole fit (disjoint ranges), or -1. */
+// local
+function xaAirRaSbHole(i: bigint, lim: bigint, gcP: unknown, rs: unknown, s: bigint, occM: unknown, aridM: unknown): bigint {
+  if (((!al_truthy(gcP)) || (i >= lim))) {
+    return -1n;
+  } else if (((!aridM.has(i)) && al_truthy(xaAirRaLxFitsP((occM.get(i) ?? null), rs, s)))) {
+    return i;
+  } else {
+    return xaAirRaSbHole(al_wrap((i + 1n)), lim, gcP, rs, s, occM, aridM);
+  }
+}
+
+/** Allocates a same-bank spill slot: optional partner coalescing, expired-slot reuse, optional bounded hole reuse, or fresh. */
+// local
+function xaAirRaSbAlloc(bk: unknown, iv: unknown, rs: unknown, s: bigint, e: bigint, gcP: unknown, locs: unknown, holeOk: unknown): unknown {
+  const aridP = (
+    al_truthy(gcP)
+      ? (al_bool((al_len(iv) > 8n)) && al_bool((!(al_vec_ref(iv, 8n) === null))))
+      : null
+  );
+  const bk1 = xaAirRaSbExpire(al_vec_ref(bk, 0n), al_vec_ref(bk, 1n), al_vec_ref(bk, 2n), al_vec_ref(bk, 3n), al_vec_ref(bk, 4n), al_vec_ref(bk, 5n), s);
+  const nx = al_vec_ref(bk1, 2n);
+  const endM = al_vec_ref(bk1, 3n);
+  const occM = al_vec_ref(bk1, 4n);
+  const aridM = al_vec_ref(bk1, 5n);
+  const p0 = (
+    ((!al_truthy(holeOk)) || (s < 0n) || al_truthy(aridP))
+      ? -1n
+      : xaAirRaSbPartner(xaAirRaIvEin(iv), locs, gcP, rs, s, endM, occM, aridM)
+  );
+  const ps = (
+    ((!al_truthy(holeOk)) || (p0 >= 0n) || (s < 0n) || al_truthy(aridP))
+      ? p0
+      : xaAirRaSbPartner(xaAirRaIvEout(iv), locs, gcP, rs, s, endM, occM, aridM)
+  );
+  if ((ps >= 0n)) {
+    return xaAirRaSbCommit(bk1, ps, iv, rs, s, e, aridP);
+  } else {
+    const pf = xaAirRaSbPopFree(al_vec_ref(bk1, 1n), endM);
+    const fs = head(pf);
+    const bk2 = [al_vec_ref(bk1, 0n), tail(pf), nx, endM, occM, aridM];
+    if ((fs >= 0n)) {
+      return xaAirRaSbCommit(bk2, fs, iv, rs, s, e, aridP);
+    } else {
+      const hs = (
+        ((!al_truthy(holeOk)) || (s < 0n) || al_truthy(aridP) || (nx <= 0n))
+          ? -1n
+          : xaAirRaSbHole(0n, xaAirRaMin2(nx, 32n), gcP, rs, s, occM, aridM)
+      );
+      return xaAirRaSbCommit(bk2, ((hs >= 0n) ? hs : nx), iv, rs, s, e, aridP);
+    }
   }
 }
 
@@ -1179,7 +1290,10 @@ function xaAirRaSpillCcKey(iv: unknown, allowGcP: unknown): unknown {
   }
 }
 
-/** Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class. */
+/**
+ * Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
+ * span while single-member intervals keep their exact hole-aware live ranges for dead-interval slot reuse.
+ */
 // local
 function xaAirRaSpillCcEnds(ivs: unknown, allowGcP: unknown, acc: unknown): unknown {
   if ((ivs === null)) {
@@ -1189,45 +1303,45 @@ function xaAirRaSpillCcEnds(ivs: unknown, allowGcP: unknown, acc: unknown): unkn
     const k = xaAirRaSpillCcKey(iv, allowGcP);
     const e = al_vec_ref(iv, 3n);
     const cur = ((k === null) ? null : (acc.get(k) ?? null));
-    return xaAirRaSpillCcEnds(tail(ivs), allowGcP, (((!(k === null)) && ((cur === null) || (e > cur))) ? mapPut(acc, k, e) : acc));
+    return xaAirRaSpillCcEnds(tail(ivs), allowGcP, ((k === null) ? acc : ((cur === null) ? mapPut(acc, k, cons(e, null)) : mapPut(acc, k, cons(((e > head(cur)) ? e : head(cur)), true)))));
   }
 }
 
-/**
- * Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
- * across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
- */
-export function xaAirRaPackSpillSlots(ivs: unknown, allowGcP: unknown, locs: unknown, ga: unknown, gf: unknown, gn: unknown, ra: unknown, rf: unknown, rn: unknown, sizes: unknown, cends: unknown, cslots: unknown): unknown {
+/** Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing. */
+export function xaAirRaPackSpillSlots(ivs: unknown, allowGcP: unknown, locs: unknown, gbk: unknown, rbk: unknown, sizes: unknown, cends: unknown, cslots: unknown, holeOk: unknown): unknown {
   if ((ivs === null)) {
-    return [locs, gn, rn, sizes];
+    return [locs, al_vec_ref(gbk, 2n), al_vec_ref(rbk, 2n), sizes];
   } else {
     const iv = head(ivs);
     const vid = al_vec_ref(iv, 0n);
     const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
     const s = al_vec_ref(iv, 2n);
-    const ck = xaAirRaSpillCcKey(iv, allowGcP);
+    const ck0 = xaAirRaSpillCcKey(iv, allowGcP);
+    const ce = ((ck0 === null) ? null : (cends.get(ck0) ?? null));
+    const ck = ((pairp(ce) && al_truthy(tail(ce))) ? ck0 : null);
     const hit = ((ck === null) ? null : (cslots.get(ck) ?? null));
     if ((!(hit === null))) {
-      return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, hit), ga, gf, gn, ra, rf, rn, sizes, cends, cslots);
+      return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, hit), gbk, rbk, sizes, cends, cslots, holeOk);
     } else {
       const e0 = al_vec_ref(iv, 3n);
-      const e = (((!(ck === null)) && cends.has(ck)) ? (cends.get(ck) ?? null) : e0);
+      const e = ((ck === null) ? e0 : head(ce));
+      const rs = ((ck === null) ? xaAirRaIvRanges(iv) : [cons(s, e)]);
       if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
-        const a = xaAirRaAllocSlot(ga, gf, gn, s, e);
+        const a = xaAirRaSbAlloc(gbk, iv, rs, s, e, true, locs, holeOk);
         const loc = [sym("gc-slot"), head(a)];
-        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), nth(1n, a), nth(2n, a), nth(3n, a), ra, rf, rn, sizes, cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)));
+        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), tail(a), rbk, sizes, cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)), holeOk);
       } else {
-        const a = xaAirRaAllocSlot(ra, rf, rn, s, e);
+        const a = xaAirRaSbAlloc(rbk, iv, rs, s, e, null, locs, holeOk);
         const slot = head(a);
         const loc = [sym("raw-slot"), slot];
-        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), ga, gf, gn, nth(1n, a), nth(2n, a), nth(3n, a), (al_eq(rk, sym("simd")) ? mapPut(sizes, slot, 16n) : sizes), cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)));
+        return xaAirRaPackSpillSlots(tail(ivs), allowGcP, mapPut(locs, vid, loc), gbk, tail(a), (al_eq(rk, sym("simd")) ? mapPut(sizes, slot, 16n) : sizes), cends, ((ck === null) ? cslots : mapPut(cslots, ck, loc)), holeOk);
       }
     }
   }
 }
 
-/** Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free. */
-export function xaAirRaLxSpillHomes(st: unknown, allowGcP: unknown): unknown {
+/** Build the final spill map with optional hole/partner reuse (`hole-ok = nil` on AArch64 to preserve `[A-CSP]` anchor proofs). */
+export function xaAirRaLxSpillHomesOpt(st: unknown, allowGcP: unknown, holeOk: unknown): unknown {
   const spills = al_vec_ref(st, 2n);
   const locs = al_vec_ref(st, 0n);
   if ((spills === null)) {
@@ -1235,8 +1349,212 @@ export function xaAirRaLxSpillHomes(st: unknown, allowGcP: unknown): unknown {
   } else {
     const sorted = xaAirRaSort(spills, sym("iv-start"));
     const cends = xaAirRaSpillCcEnds(sorted, allowGcP, new Map());
-    return xaAirRaPackSpillSlots(sorted, allowGcP, locs, null, null, 0n, null, null, 0n, new Map(), cends, new Map());
+    const ebk = [null, null, 0n, new Map(), new Map(), new Map()];
+    return xaAirRaPackSpillSlots(sorted, allowGcP, locs, ebk, ebk, new Map(), cends, new Map(), holeOk);
   }
+}
+
+/** Build the final spill map with hole/partner reuse enabled (default x86-64/Wasm32 and selftests). */
+export function xaAirRaLxSpillHomes(st: unknown, allowGcP: unknown): unknown {
+  return xaAirRaLxSpillHomesOpt(st, allowGcP, true);
+}
+
+/** Unit selftest for hole-aware GC spill reuse, GC/raw isolation, copy-class hull guard, cold eviction, and bucket verifier. */
+export function xaAirRaSpillReuseSelftest(): unknown {
+  const h0 = [
+    0n,
+    "val",
+    0n,
+    50n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(0n, 10n), cons(40n, 50n)],
+    null
+  ];
+  const h1 = [
+    1n,
+    "val",
+    15n,
+    30n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(15n, 30n)],
+    null
+  ];
+  const h2 = [
+    2n,
+    "i64",
+    15n,
+    30n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(15n, 30n)],
+    null
+  ];
+  const r1 = xaAirRaLxSpillHomes([new Map(), null, [h0, h1, h2], null, 0n], true);
+  const c1 = [
+    1n,
+    "val",
+    20n,
+    30n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(20n, 30n)],
+    0n
+  ];
+  const c2 = [
+    2n,
+    "val",
+    15n,
+    35n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(15n, 35n)],
+    null
+  ];
+  const r2 = xaAirRaLxSpillHomes([new Map(), null, [h0, c1, c2], null, 0n], true);
+  const wm90 = mapPut(new Map(), 0n, 90n);
+  const wm100 = mapPut(new Map(), 0n, 100n);
+  const eSh = cons(29n, cons([cons(10n, 29n)], [0n, "i64", 10n, 29n, null]));
+  const eLg = cons(209n, cons([cons(10n, 209n)], [0n, "i64", 10n, 209n, null]));
+  const ePtr = cons(29n, cons([cons(10n, 29n)], [0n, "ptr", 10n, 29n, null]));
+  const dSh = xaAirRaEvictOneW(eSh, 10n, 500n, 200n, 1000n, 200n, wm90);
+  const dLg = xaAirRaEvictOneW(eLg, 10n, 500n, 200n, 1000n, 200n, wm90);
+  const dNo = xaAirRaEvictOneW(eSh, 10n, 500n, 200n, 1000n, 200n, wm100);
+  const dPt = xaAirRaEvictOneW(ePtr, 10n, 500n, 200n, 1000n, 200n, wm90);
+  const ov = [
+    3n,
+    "i64",
+    35n,
+    45n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(35n, 45n)],
+    null
+  ];
+  const tc = [
+    4n,
+    "i64",
+    50n,
+    60n,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [cons(50n, 60n)],
+    null
+  ];
+  return [
+    (
+      al_bool((al_vec_ref(r1, 1n) === 1n)) &&
+      (
+        al_bool((al_vec_ref(r1, 2n) === 1n)) &&
+        (
+          al_equal(((al_vec_ref(r1, 0n)).get(0n) ?? null), [sym("gc-slot"), 0n]) &&
+          (
+            al_equal(((al_vec_ref(r1, 0n)).get(1n) ?? null), [sym("gc-slot"), 0n]) &&
+            al_equal(((al_vec_ref(r1, 0n)).get(2n) ?? null), [sym("raw-slot"), 0n])
+          )
+        )
+      )
+    ),
+    (
+      al_bool((al_vec_ref(r2, 1n) === 2n)) &&
+      (
+        al_bool((al_vec_ref(r2, 2n) === 0n)) &&
+        (
+          al_equal(((al_vec_ref(r2, 0n)).get(0n) ?? null), [sym("gc-slot"), 0n]) &&
+          (
+            al_equal(((al_vec_ref(r2, 0n)).get(1n) ?? null), [sym("gc-slot"), 0n]) &&
+            al_equal(((al_vec_ref(r2, 0n)).get(2n) ?? null), [sym("gc-slot"), 1n])
+          )
+        )
+      )
+    ),
+    (
+      al_bool((dLg > 0n)) &&
+      (
+        al_bool((dSh > dLg)) &&
+        (
+          al_bool((dNo === -1n)) &&
+          (
+            al_bool((dPt === -1n)) &&
+            (
+              al_bool((xaAirRaChkBucketSorted([h0, h1], null, [sym("raw-slot"), 0n], new Map(), null, null) === null)) &&
+              (
+                pairp(xaAirRaChkBucketSorted([h0, ov], null, [sym("raw-slot"), 0n], new Map(), null, null)) &&
+                (
+                  pairp(xaAirRaChkBucketSorted([h0, tc], null, [sym("raw-slot"), 0n], new Map(), null, null)) &&
+                  al_bool((xaAirRaChkBucketSorted(
+                    [h0, tc],
+                    null,
+                    [sym("raw-slot"), 0n],
+                    mapPut(new Map(), cons(4n, 0n), true),
+                    null,
+                    null
+                  ) === null))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  ];
 }
 
 /** Adds `delta` to `vid`'s accumulated spill weight in `wm`. */
@@ -1341,10 +1659,7 @@ export function xaAirRaWBlks(ord: unknown, blks: unknown, dv: unknown, wm: unkno
   }
 }
 
-/**
- * Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
- * names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
- */
+/** Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. */
 // local
 /** @unique wm: !i64-vec, -> !i64-vec */
 function xaAirRaWvAdd(vid: unknown, delta: unknown, wm: bigint[]): bigint[] {
@@ -1363,11 +1678,11 @@ function xaAirRaWvOpnds(opnds: unknown, delta: unknown, wm: bigint[]): bigint[] 
     return wm;
   } else {
     const vid = al_vec_ref(head(opnds), 1n);
-    if ((numberp(vid) && (vid >= 0n) && (vid < al_len(wm)))) {
-      return xaAirRaWvOpnds(tail(opnds), delta, i64VecSet(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta))));
-    } else {
-      return xaAirRaWvOpnds(tail(opnds), delta, wm);
-    }
+    return xaAirRaWvOpnds(tail(opnds), delta, (
+      (numberp(vid) && (vid >= 0n) && (vid < al_len(wm)))
+        ? i64VecSet(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta)))
+        : wm
+    ));
   }
 }
 
@@ -3832,7 +4147,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
     const allowGcP = xaAirRaAllowGcSpillP(mfn, null, xaAirRaIvinfoSafepoints(ivinfo));
     const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
     const st = xaAirRaLsRun(sortedIvs, xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, null, sortedIvs), target, null);
-    const homes = xaAirRaLxSpillHomes(st, allowGcP);
+    const homes = xaAirRaLxSpillHomesOpt(st, allowGcP, al_bool((!(al_equal(xaAirRaTgtName(target), "aarch64")))));
     return xaAirRaFinalizeFrameAndResUsed(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(homes, 0n), al_vec_ref(homes, 1n), al_vec_ref(homes, 2n), al_vec_ref(homes, 3n), true, needMovesP, al_vec_ref(st, 4n));
   } else {
     const order = xaAirRaLinOrder(mfn);
@@ -3858,7 +4173,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
         al_len(al_vec_ref(mfn, 2n)),
         sortedIvs
       ), target, [sym("lazy"), order, al_vec_ref(mfn, 3n), al_vec_ref(mfn, 2n)]);
-      const homes = xaAirRaLxSpillHomes(st, allowGcP);
+      const homes = xaAirRaLxSpillHomesOpt(st, allowGcP, al_bool((!(al_equal(xaAirRaTgtName(target), "aarch64")))));
       return xaAirRaFinalizeFrameAndResLive(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(homes, 0n), al_vec_ref(homes, 1n), al_vec_ref(homes, 2n), al_vec_ref(homes, 3n), null, needMovesP, al_vec_ref(st, 4n), liveIn);
     }
   }

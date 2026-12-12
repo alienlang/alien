@@ -6083,11 +6083,14 @@ template <typename A = AlVal>
       const auto fi = xa_air_ra_lx_cand_idx(al_at_c<6>(iv), al_at_c<5>(cx), elig1);
       const auto tl = al_if(al_is_null(al_at_c<7>(iv)), [&]() { return nullptr; }, [&]() { return al_get(loc_map, al_at_c<7>(iv)); });
       const auto ti = al_if(al_is_str(tl), [&]() { return xa_air_ra_lx_cand_idx(tl, al_at_c<5>(cx), elig1); }, [&]() { return int64_t{-1}; });
+      const auto pi = al_if((elig1 == int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xa_air_ra_lx_partner_w(iv, elig1, occ, rs, s, int64_t{0}, loc_map, al_at_c<5>(cx), cx); });
       const auto r0 = [&]() -> AlVal {
         if ((fi >= int64_t{0}) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) {
           return fi;
         } else if ((ti >= int64_t{0}) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs))) {
           return ti;
+        } else if (pi >= int64_t{0}) {
+          return pi;
         } else if (!(elig1 == int64_t{0})) {
           return xa_air_ra_lx_refill_pick(cands, elig1, occ, rs);
         } else {
@@ -6639,13 +6642,20 @@ template <typename A = AlVal>
 }
 
 /// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+/// too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+/// density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 [[nodiscard]] int64_t xa_air_ra_evict_one_w(auto ent, int64_t s, int64_t hot_end, int64_t iv_len, int64_t iv_d, int64_t iv_w, auto weight_m) {
   const auto other = al_tail(al_tail(ent));
   const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
   const auto olen = xa_air_ra_ranges_len_hot(al_head(al_tail(ent)), s, hot_end);
   const auto ow = xa_air_ra_density_len(w, olen);
-  if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
+  if ((w < int64_t{100}) &&
+    (iv_w >= int64_t{100}) &&
+    al_eq(xa_air_ra_rep_kind(al_at_c<1>(other)), al_sym("raw-int")) &&
+    (!(al_equal(al_at_c<1>(other), "ptr"))) &&
+    (!((al_len(other) > int64_t{4}) && al_truthy(al_at_c<4>(other))))) {
+    return ow;
+  } else if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
     return ow;
   } else if ((w <= al_fx_mul(iv_w, int64_t{2})) &&
     (olen >= al_fx_mul(iv_len, int64_t{32})) &&

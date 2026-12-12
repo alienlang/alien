@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3936,6 +3936,29 @@ fn xa_air_r1_lh_set(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
     }
 }
 
+/// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+/// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+// local
+fn xa_air_r1_sbr_user_moves_p(insts: Vec<Val>, i: i64, n: i64, tb: i64, dset: Val, lm: Val, vt: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let as_ = xa_air_inst_args(ins);
+        let l = (if (pairp(ds) && tail(ds).is_none()) { lm.get(xa_air_v_dst_name(head(ds))) } else { None });
+        if ((!l.is_none()) &&
+            (!(l == tb)) &&
+            al_truthy(&(xa_air_sbb_ops_uses_any_p(as_, dset))) &&
+            al_truthy(&(xa_air_r1_pure_sink_op_p(xa_air_inst_op(ins).to_string()))) &&
+            al_truthy(&(xa_air_r1_no_val_args_p(as_, vt)))) {
+            true
+        } else {
+            xa_air_r1_sbr_user_moves_p(insts, al_wrap((i + 1)), n, tb, dset, lm, vt)
+        }
+    }
+}
+
 /// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 /// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 // local
@@ -3990,10 +4013,18 @@ fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val
                                                                     if al_truthy(&(xa_air_r1_dom_p(b, head(tail(us)), idom, nb))) {
                                                                         if al_truthy(&(xa_air_r1_no_lh_path_p(head(us), b, idom, lh_m, nb))) {
                                                                             if al_truthy(&(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))) {
-                                                                                (
-                                                                                    (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn))))) &&
-                                                                                    (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn)))))
-                                                                                )
+                                                                                if (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn))))) {
+                                                                                    if (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn))))) {
+                                                                                        {
+                                                                                            let ti = xa_air_blk_insts(al_vec_ref(blocks, head(tail(us))));
+                                                                                            (!(al_truthy(&(xa_air_r1_sbr_user_moves_p(ti, 0, ti.len(), head(tail(us)), map_put(HashMap::new(), dn, true), lm, vt)))))
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
                                                                             } else {
                                                                                 None
                                                                             }

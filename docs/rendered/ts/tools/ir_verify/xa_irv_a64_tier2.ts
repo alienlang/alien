@@ -2706,6 +2706,11 @@ function xavT2StepStoreX64(ins: unknown, idx: bigint, mkind: bigint, base: bigin
       al_truthy(fixnump(nth(3n, ins))))) {
       const sk = ("f:" + al_str(nth(3n, ins)));
       return mapPut(td, ("m:" + al_str(lo)), (tmap.has(sk) ? (tmap.get(sk) ?? null) : ("inst:" + al_str(idx))));
+    } else if ((al_equal(op, 142n) &&
+      (width === 8n) &&
+      (xavListLen(ins) >= 4n) &&
+      al_truthy(fixnump(nth(3n, ins))))) {
+      return mapPut(td, ("m:" + al_str(lo)), ("imm:" + al_str(nth(3n, ins))));
     } else {
       return td;
     }

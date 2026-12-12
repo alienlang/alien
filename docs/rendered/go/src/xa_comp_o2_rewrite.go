@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5026,6 +5026,29 @@ func xaAirR1LhSet(blocks []any, b int64, nb int64, m any) any {
 	}
 }
 
+// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+// local
+func xaAirR1SbrUserMovesP(insts []any, i int64, n int64, tb int64, dset any, lm any, vt any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		l := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alGet(lm, xaAirVDstName(alHead(ds))) }; return nil }()
+		if ((!(l == nil)) &&
+			(!(l == tb)) &&
+			alTruthy(xaAirSbbOpsUsesAnyP(as, dset)) &&
+			alTruthy(xaAirR1PureSinkOpP(alStr(xaAirInstOp(ins)))) &&
+			alTruthy(xaAirR1NoValArgsP(as, vt))) {
+			return true
+		} else {
+			return xaAirR1SbrUserMovesP(insts, alWrap((i + 1)), n, tb, dset, lm, vt)
+		}
+	}
+}
+
 // Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 // non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 // local
@@ -5127,8 +5150,28 @@ func xaAirR1SbrScan(blocks []any, insts []any, i int64, b int64, lm any, um any,
 																																		return alAnd(
 																																			xaAirR1NoLhPathP(alHead(alTail(us)), b, idom, lhM, nb),
 																																			func() any {
-																																				return ((!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(us), dn)))) &&
-																																					(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(alTail(us)), dn)))))
+																																				return alAnd(
+																																					(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(us), dn)))),
+																																					func() any {
+																																						return alAnd(
+																																							(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(alTail(us)), dn)))),
+																																							func() any {
+																																								return func() any {
+																																									ti := xaAirBlkInsts(alVecRef(blocks, alHead(alTail(us))))
+																																									return (!(alTruthy(xaAirR1SbrUserMovesP(
+																																										ti,
+																																										0,
+																																										alLen(ti),
+																																										alHead(alTail(us)),
+																																										alPut(map[any]any{}, dn, true),
+																																										lm,
+																																										vt,
+																																									))))
+																																								}()
+																																							},
+																																						)
+																																					},
+																																				)
 																																			},
 																																		)
 																																	},

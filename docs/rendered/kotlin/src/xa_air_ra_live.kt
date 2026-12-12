@@ -5595,17 +5595,21 @@ fun xaAirRaLxConflicts(occ: Any?, rs: Any?, s: Long, acc: Any?): Any? {
     }
 }
 
-// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
-private fun xaAirRaEvictManyLoop(occ: Any?, rs: Any?, s: Long, hotEnd: Long, weightM: Any?, wsum: Long, lsum: Long, mend: Long): Any? {
+// Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
+private fun xaAirRaEvictManyLoop(occ: Any?, rs: Any?, s: Long, hotEnd: Long, weightM: Any?, wsum: Long, lsum: Long, mend: Long, keep: Any?): Any? {
     when {
         occ == null -> {
-            return listOf(wsum, lsum, mend)
+            return listOf(wsum, lsum, mend, keep)
         }
         (occ.first.first >= s && (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             val ent = occ.first
             val other = ent.second.second
             val w = xaAirRaIvWeight(other[0], weightM)
             val rl = xaAirRaRangesLenHot(ent.second.first, s, hotEnd)
+            val k1 = (keep != null ||
+                (other.size > 4L && other[4] != null) ||
+                other[1] == "ptr" ||
+                !(xaAirRaRepKind(other[1]) == "raw-int"))
             return xaAirRaEvictManyLoop(
                 occ.second,
                 rs,
@@ -5614,21 +5618,22 @@ private fun xaAirRaEvictManyLoop(occ: Any?, rs: Any?, s: Long, hotEnd: Long, wei
                 weightM,
                 wsum + w,
                 lsum + rl,
-                xaAirRaMax2(mend, ent.first)
+                xaAirRaMax2(mend, ent.first),
+                k1
             )
         }
         else -> {
-            return xaAirRaEvictManyLoop(occ.second, rs, s, hotEnd, weightM, wsum, lsum, mend)
+            return xaAirRaEvictManyLoop(occ.second, rs, s, hotEnd, weightM, wsum, lsum, mend, keep)
         }
     }
 }
 
 // Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 fun xaAirRaEvictMany(occ: Any?, rs: Any?, s: Long, hotEnd: Long, ivD: Long, ivW: Long, weightM: Any?): Any? {
-    val sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0L, 0L, -1L)
+    val sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0L, 0L, -1L, null)
     val ws = sm[0]
     val ow = xaAirRaDensityLen(ws, sm[1])
-    if (ws < ivW && ow < ivD) {
+    if ((ws < 100L && ivW >= 100L && !(sm[3] != null)) || (ws < ivW && ow < ivD)) {
         return Pair(ow, sm[2])
     } else {
         return null

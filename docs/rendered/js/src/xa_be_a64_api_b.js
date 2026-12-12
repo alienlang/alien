@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3470,6 +3470,134 @@ function xaBeA64PpRetgtStore(st, oldR, newR) {
   }
 }
 
+/** Decode 64-bit signed constant from 1-insn `(movz/movn r imm 0)` with `0 <= r <= 28`, or nil. */
+// local
+function xaBeA64PpMovw0Val(ins) {
+  const op = head(ins);
+  if (((al_eq(op, sym("movz")) || al_eq(op, sym("movn"))) &&
+    (nth(1n, ins) >= 0n) &&
+    (nth(1n, ins) < 29n) &&
+    (nth(3n, ins) === 0n))) {
+    if (al_eq(op, sym("movz"))) {
+      return nth(2n, ins);
+    } else {
+      return al_wrap((-1n - nth(2n, ins)));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when `cmp-r`/`cmp-i` instruction `ins` reads GPR `r`. */
+// local
+function xaBeA64PpCmpUsesP(ins, r) {
+  return (
+    al_bool((nth(1n, ins) === r)) ||
+    (al_eq(head(ins), sym("cmp-r")) && al_bool((nth(2n, ins) === r)))
+  );
+}
+
+/**
+ * Try to fold `(movz/movn rA kA 0); (movz/movn rB kB 0); (cmp-r/cmp-i ...); (csel d rA rB cc)` into 3 insns
+ * (`movz/movn keep; cmp; csinc/csneg/csinv`) when the dropped constant reg is unused by `cmp` and dead after `csel`.
+ */
+// local
+function xaBeA64PpFoldMov2Csel(i0, i1, i2, i3, tail_2, lblM, linM, callUseM, singleRetP, rawMvP) {
+  const v0 = xaBeA64PpMovw0Val(i0);
+  const v1 = xaBeA64PpMovw0Val(i1);
+  const op2 = head(i2);
+  if (((v0 === null) ||
+    (v1 === null) ||
+    (nth(1n, i0) === nth(1n, i1)) ||
+    (!(al_eq(op2, sym("cmp-r")) || al_eq(op2, sym("cmp-i")))) ||
+    (!(al_eq(head(i3), sym("csel")))) ||
+    (nth(1n, i3) < 0n) ||
+    (nth(1n, i3) >= 29n))) {
+    return null;
+  } else {
+    const r0 = nth(1n, i0);
+    const r1 = nth(1n, i1);
+    const d = nth(1n, i3);
+    const a = nth(2n, i3);
+    const b = nth(3n, i3);
+    const cc = nth(4n, i3);
+    const inv = ((xaBeA64CcCode(cc) < 14n) ? xaBeA64InvertCc(cc) : null);
+    if ((inv === null)) {
+      return null;
+    } else if (((a === r0) && (b === r1))) {
+      const r1Ok = (
+        (!(al_truthy(xaBeA64PpCmpUsesP(i2, r1))))
+          ? (
+            (d === r1)
+              ? true
+              : xaBeA64PpDeadAfterP(r1, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+          )
+          : null
+      );
+      const r0Ok = (
+        (!(al_truthy(xaBeA64PpCmpUsesP(i2, r0))))
+          ? (
+            (d === r0)
+              ? true
+              : xaBeA64PpDeadAfterP(r0, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+          )
+          : null
+      );
+      if ((al_truthy(r1Ok) && (v1 === al_wrap((0n - v0))))) {
+        return [i0, i2, [sym("csneg"), d, r0, r0, cc]];
+      } else if ((al_truthy(r1Ok) && (v1 === al_wrap((-1n - v0))))) {
+        return [i0, i2, [sym("csinv"), d, r0, r0, cc]];
+      } else if ((al_truthy(r1Ok) && (v1 === al_wrap((v0 + 1n))))) {
+        return [i0, i2, [sym("csinc"), d, r0, r0, cc]];
+      } else if ((al_truthy(r0Ok) && (v0 === al_wrap((0n - v1))))) {
+        return [i1, i2, [sym("csneg"), d, r1, r1, inv]];
+      } else if ((al_truthy(r0Ok) && (v0 === al_wrap((-1n - v1))))) {
+        return [i1, i2, [sym("csinv"), d, r1, r1, inv]];
+      } else if ((al_truthy(r0Ok) && (v0 === al_wrap((v1 + 1n))))) {
+        return [i1, i2, [sym("csinc"), d, r1, r1, inv]];
+      } else {
+        return null;
+      }
+    } else if (((a === r1) && (b === r0))) {
+      const r0Ok = (
+        (!(al_truthy(xaBeA64PpCmpUsesP(i2, r0))))
+          ? (
+            (d === r0)
+              ? true
+              : xaBeA64PpDeadAfterP(r0, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+          )
+          : null
+      );
+      const r1Ok = (
+        (!(al_truthy(xaBeA64PpCmpUsesP(i2, r1))))
+          ? (
+            (d === r1)
+              ? true
+              : xaBeA64PpDeadAfterP(r1, tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+          )
+          : null
+      );
+      if ((al_truthy(r0Ok) && (v0 === al_wrap((0n - v1))))) {
+        return [i1, i2, [sym("csneg"), d, r1, r1, cc]];
+      } else if ((al_truthy(r0Ok) && (v0 === al_wrap((-1n - v1))))) {
+        return [i1, i2, [sym("csinv"), d, r1, r1, cc]];
+      } else if ((al_truthy(r0Ok) && (v0 === al_wrap((v1 + 1n))))) {
+        return [i1, i2, [sym("csinc"), d, r1, r1, cc]];
+      } else if ((al_truthy(r1Ok) && (v1 === al_wrap((0n - v0))))) {
+        return [i0, i2, [sym("csneg"), d, r0, r0, inv]];
+      } else if ((al_truthy(r1Ok) && (v1 === al_wrap((-1n - v0))))) {
+        return [i0, i2, [sym("csinv"), d, r0, r0, inv]];
+      } else if ((al_truthy(r1Ok) && (v1 === al_wrap((v0 + 1n))))) {
+        return [i0, i2, [sym("csinc"), d, r0, r0, inv]];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
  * Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`ubfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`,
  * `add1/neg/mvn + csel`, `cset+cmp0+csel*`, `cset+cbz/cbnz -> bcond/cbz/tbz`, `and+cmp0 -> tst/tbz`, and dead `add-i 16`).
@@ -3574,6 +3702,13 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, flagM, callUseM, singleRetP, rawMvP
       (al_equal(nth(1n, head(r1)), nth(1n, ins)) ||
         al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))))) {
       return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(xaBeA64PeepFoldCselOp(ins, head(r1)), acc));
+    } else if (((al_eq(op, sym("movz")) || al_eq(op, sym("movn"))) &&
+      pairp(r1) &&
+      pairp(tail(r1)) &&
+      pairp(tail(tail(r1))) &&
+      (!(xaBeA64PpFoldMov2Csel(ins, head(r1), head(tail(r1)), head(tail(tail(r1))), tail(tail(tail(r1))), lblM, linM, callUseM, singleRetP, rawMvP) === null)))) {
+      const rep = xaBeA64PpFoldMov2Csel(ins, head(r1), head(tail(r1)), head(tail(tail(r1))), tail(tail(tail(r1))), lblM, linM, callUseM, singleRetP, rawMvP);
+      return xaBeA64PostPeepLoop(tail(tail(tail(r1))), lblM, linM, flagM, callUseM, singleRetP, rawMvP, xaRevPrepend(rep, acc));
     } else if ((al_eq(op, sym("add-i")) &&
       al_equal(nth(3n, ins), 16n) &&
       (nth(1n, ins) < 26n) &&

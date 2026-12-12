@@ -5048,15 +5048,19 @@ func xaAirRaLxConflicts(_ occ: Any?, _ rs: Any?, _ s: Int64, _ acc: Any?) -> Any
     }
 }
 
-/// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
-private func xaAirRaEvictManyLoop(_ occ: Any?, _ rs: Any?, _ s: Int64, _ hotEnd: Int64, _ weightM: Any?, _ wsum: Int64, _ lsum: Int64, _ mend: Int64) -> Any? {
+/// Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
+private func xaAirRaEvictManyLoop(_ occ: Any?, _ rs: Any?, _ s: Int64, _ hotEnd: Int64, _ weightM: Any?, _ wsum: Int64, _ lsum: Int64, _ mend: Int64, _ keep: Any?) -> Any? {
     if occ == nil {
-        return [wsum, lsum, mend]
+        return [wsum, lsum, mend, keep]
     } else if (occ.0.0 >= s && (xaAirRaRangesMeetP(occ.0.1.0, rs)) != nil) {
         let ent = occ.0
         let other = ent.1.1
         let w = xaAirRaIvWeight(other[0], weightM)
         let rl = xaAirRaRangesLenHot(ent.1.0, s, hotEnd)
+        let k1 = (keep != nil ||
+            (Int64(other.count) > 4 && other[4] != nil) ||
+            other[1] == "ptr" ||
+            !(xaAirRaRepKind(other[1]) == "raw-int"))
         return xaAirRaEvictManyLoop(
             occ.1,
             rs,
@@ -5065,19 +5069,20 @@ private func xaAirRaEvictManyLoop(_ occ: Any?, _ rs: Any?, _ s: Int64, _ hotEnd:
             weightM,
             wsum + w,
             lsum + rl,
-            xaAirRaMax2(mend, ent.0)
+            xaAirRaMax2(mend, ent.0),
+            k1
         )
     } else {
-        return xaAirRaEvictManyLoop(occ.1, rs, s, hotEnd, weightM, wsum, lsum, mend)
+        return xaAirRaEvictManyLoop(occ.1, rs, s, hotEnd, weightM, wsum, lsum, mend, keep)
     }
 }
 
 /// Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 func xaAirRaEvictMany(_ occ: Any?, _ rs: Any?, _ s: Int64, _ hotEnd: Int64, _ ivD: Int64, _ ivW: Int64, _ weightM: Any?) -> Any? {
-    let sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0, 0, -1)
+    let sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0, 0, -1, nil)
     let ws = sm[0]
     let ow = xaAirRaDensityLen(ws, sm[1])
-    if (ws < ivW && ow < ivD) {
+    if ((ws < 100 && ivW >= 100 && !(sm[3] != nil)) || (ws < ivW && ow < ivD)) {
         return (ow, sm[2])
     } else {
         return nil

@@ -1786,17 +1786,20 @@ end, Dyn1);
     true -> xa_gtyp_num_res_type(ArgVals, al_car(Dyn2), "i64");
     false -> "i64"
 end, Dyn2);
-                            false -> case al_truthy(xa_str_in(Hn, "<", "<=", ">", ">=", "=")) of
-                                true -> Dyn2_1 = xa_gtyp_chk_num_ops(Hn, ArgVals, State, Dyn1),
-                                al_cons("bool", Dyn2_1);
-                                false -> case al_truthy(xa_str_in(Hn, "assoc", "member")) of
-                                    true -> xa_gtyp_upd_keep_neg(
-                                        Hn,
-                                        ArgVals,
-                                        al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1),
-                                        State
-                                    );
-                                    false -> al_cons(xa_gtyp_bi_ret_type(Hn, Argc), Dyn1)
+                            false -> case ((Hn =:= "mod") andalso (Argc =:= 2)) of
+                                true -> al_cons(xa_gtyp_num_res_type(ArgVals, al_car(Dyn1), "i64"), Dyn1);
+                                false -> case al_truthy(xa_str_in(Hn, "<", "<=", ">", ">=", "=")) of
+                                    true -> Dyn2_1 = xa_gtyp_chk_num_ops(Hn, ArgVals, State, Dyn1),
+                                    al_cons("bool", Dyn2_1);
+                                    false -> case al_truthy(xa_str_in(Hn, "assoc", "member")) of
+                                        true -> xa_gtyp_upd_keep_neg(
+                                            Hn,
+                                            ArgVals,
+                                            al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1),
+                                            State
+                                        );
+                                        false -> al_cons(xa_gtyp_bi_ret_type(Hn, Argc), Dyn1)
+                                    end
                                 end
                             end
                         end

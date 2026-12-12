@@ -2744,9 +2744,11 @@
                (fi (xa-air-ra-lx-cand-idx (vec-ref iv 6) (vec-ref cx 5) elig1))
                (tl (if (null (vec-ref iv 7)) nil (get loc-map (vec-ref iv 7))))
                (ti (if (stringp tl) (xa-air-ra-lx-cand-idx tl (vec-ref cx 5) elig1) -1))
+               (pi (if (fx= elig1 0) -1 (xa-air-ra-lx-partner-w iv elig1 occ rs s 0 loc-map (vec-ref cx 5) cx)))
                (r0 (cond
                      ((and (fx>= fi 0) (xa-air-ra-lx-fits-all-p (vec-ref occ fi) rs)) fi)
                      ((and (fx>= ti 0) (xa-air-ra-lx-fits-all-p (vec-ref occ ti) rs)) ti)
+                     ((fx>= pi 0) pi)
                      ((not (fx= elig1 0)) (xa-air-ra-lx-refill-pick cands elig1 occ rs))
                      (t -1)))
                (r (if (and (fx< r0 0) (fx>= w 40) (not (fx= elig elig1)))
@@ -2951,13 +2953,16 @@
 
 
 ;; Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-;; too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+;; too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+;; density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 (def xa-air-ra-evict-one-w (ent (s i64) (hot-end i64) (iv-len i64) (iv-d i64) (iv-w i64) weight-m) -> i64
   (let* ((other (cdr (cdr ent)))
          (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
          (olen (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end))
          (ow (xa-air-ra-density-len w olen)))
     (cond
+      ((and (fx< w 100) (fx>= iv-w 100) (eq (xa-air-ra-rep-kind (vec-ref other 1)) 'raw-int)
+            (not (equal (vec-ref other 1) "ptr")) (not (and (fx> (vec-len other) 4) (vec-ref other 4)))) ow)
       ((and (fx< w iv-w) (or (fx< ow iv-d) (and (fx>= olen iv-len) (fx<= ow iv-d)))) ow)
       ((and (fx<= w (fx* iv-w 2)) (fx>= olen (fx* iv-len 32)) (fx< (fx* ow 4) iv-d)) ow)
       (t -1))))
