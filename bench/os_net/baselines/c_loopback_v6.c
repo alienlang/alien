@@ -30,7 +30,10 @@ typedef struct {
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -118,24 +121,23 @@ static int run_size(size_t msg_len, bench_res_t *out) {
         return -1;
     }
 
-    srv_arg_t sa = { lfd, msg_len, WARMUP_ITERS + MEAS_ITERS };
-    pthread_t th;
-    if (pthread_create(&th, NULL, echo_server, &sa) != 0) {
-        close(lfd);
-        return -1;
-    }
-
     int cfd = socket(AF_INET6, SOCK_STREAM, 0);
     if (cfd < 0) {
         close(lfd);
-        pthread_join(th, NULL);
         return -1;
     }
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(cfd);
         close(lfd);
-        pthread_join(th, NULL);
+        return -1;
+    }
+
+    srv_arg_t sa = { lfd, msg_len, WARMUP_ITERS + MEAS_ITERS };
+    pthread_t th;
+    if (pthread_create(&th, NULL, echo_server, &sa) != 0) {
+        close(cfd);
+        close(lfd);
         return -1;
     }
 
@@ -144,6 +146,7 @@ static int run_size(size_t msg_len, bench_res_t *out) {
     uint64_t *samples = (uint64_t *)malloc(sizeof(uint64_t) * MEAS_ITERS);
     if (!tx || !rx || !samples) {
         free(tx); free(rx); free(samples);
+        shutdown(lfd, SHUT_RDWR);
         close(cfd); close(lfd);
         pthread_join(th, NULL);
         return -1;
@@ -153,6 +156,7 @@ static int run_size(size_t msg_len, bench_res_t *out) {
     for (int i = 0; i < WARMUP_ITERS; i++) {
         if (write_exact(cfd, tx, msg_len) != 0 || read_exact(cfd, rx, msg_len) != 0) {
             free(tx); free(rx); free(samples);
+            shutdown(lfd, SHUT_RDWR);
             close(cfd); close(lfd);
             pthread_join(th, NULL);
             return -1;
@@ -164,6 +168,7 @@ static int run_size(size_t msg_len, bench_res_t *out) {
         uint64_t t0 = now_ns();
         if (write_exact(cfd, tx, msg_len) != 0 || read_exact(cfd, rx, msg_len) != 0) {
             free(tx); free(rx); free(samples);
+            shutdown(lfd, SHUT_RDWR);
             close(cfd); close(lfd);
             pthread_join(th, NULL);
             return -1;

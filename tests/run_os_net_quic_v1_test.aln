@@ -143,7 +143,7 @@
                    (res/Ok (cons cr (qv1/make-quictlsstep "" "" t nil nil "" "" "" "" 0 0 0 0 "prever0123456789" empty-f)))))
                 ((fx= sp (qa/QUIC-SPACE-HANDSHAKE))
                  (res/Ok (cons cr (qv1/make-quictlsstep
-                                    "" "" t t t alpn tp-init-scid eff-od tp-retry-scid
+                                    "" "CFIN" t t t alpn tp-init-scid eff-od tp-retry-scid
                                     1048576 262144 8 8 "0123456789abcdef" ok-f))))
                 (t (res/Ok (cons cr (qv1/make-quictlsstep "" "" t t t alpn "" "" "" 0 0 0 0 "" ok-f))))))))
          (rekey-fn
@@ -192,8 +192,10 @@
          (c3 (res/ok-val (qv1/os-net-quic-on-datagram c2 port "93.184.216.34" 443
                                                       (qa/QUIC-SPACE-HANDSHAKE) 0 0 16
                                                       "HDR" hs-pl "RAW" 20)))
+         ;; RFC 9001 §4.9.1: emitting the first Handshake packet (Client Finished) discards Initial keys.
+         (c3h (car (res/ok-val (qv1/os-net-quic-emit-handshake c3 port auth))))
          (hd-pl (encode-frames-list (list (qv1/QFrmHandshakeDone)) (strbuf-new 16)))
-         (c4 (res/ok-val (qv1/os-net-quic-on-datagram c3 port "93.184.216.34" 443
+         (c4 (res/ok-val (qv1/os-net-quic-on-datagram c3h port "93.184.216.34" 443
                                                       (qa/QUIC-SPACE-1RTT) 0 0 16
                                                       "HDR" hd-pl "RAW" 30))))
     c4))
@@ -217,7 +219,8 @@
           (p-app (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-1RTT) 0 0 "H" st-pl))))
       (lambda ((ip str) (port i64) (tx str) (to i64))
         (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
-          (let* ((od (if (fx>= (len tx) 9) (sub tx 1 9) ""))
+          (let* ((dlen (if (fx>= (len tx) 6) (byte tx 5) 0))
+                 (od (if (and (fx> dlen 0) (fx>= (len tx) (fx+ 6 dlen))) (sub tx 6 (fx+ 6 dlen)) ""))
                  (hs-pl (encode-frames-list (list (qv1/QFrmCrypto 0 (cat "OD:" od))) (strbuf-new 32)))
                  (p-hs (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-HANDSHAKE) 0 0 "H" hs-pl))))
             (res/Ok (list p-init p-hs)))
@@ -391,7 +394,8 @@
           (lambda ((ip str) (p i64) (tx str) (to i64))
             (cond
               ((fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
-               (let* ((od (if (fx>= (len tx) 9) (sub tx 1 9) ""))
+               (let* ((dlen (if (fx>= (len tx) 6) (byte tx 5) 0))
+                      (od (if (and (fx> dlen 0) (fx>= (len tx) (fx+ 6 dlen))) (sub tx 6 (fx+ 6 dlen)) ""))
                       (hs-pl2 (encode-frames-list (list (qv1/QFrmCrypto 0 (cat "OD:" od))) (strbuf-new 32)))
                       (p-hs2 (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-HANDSHAKE) 0 0 "H" hs-pl2))))
                  (res/Ok (list p-init p-hs2))))
@@ -497,7 +501,7 @@
                        (res/ok-p c-k4) (null (qv1/quicconn-pending-tx (res/ok-val c-k4))))
                   "pinned-path PATH_CHALLENGE queues PATH_RESPONSE and K4 drops non-bound peer" ok))
          ;; PN replay & exhaustion (< 2^52 - 1)
-         (sp0 (qv1/make-quicspacestate 100 1 0 0 0 "" nil -1 nil))
+         (sp0 (qv1/make-quicspacestate 100 1 0 0 0 "" nil -1 nil nil))
          (ok (chk (and (res/err-p (qv1/os-net-quic-space-replay-check sp0 100 16))
                        (res/err-p (qv1/os-net-quic-space-replay-check sp0 36 16))
                        (res/ok-p (qv1/os-net-quic-space-replay-check sp0 101 16))
@@ -538,13 +542,27 @@
                        (qa/os-net-quic-client-tx-budget-ok 1 1200 50000 0 0 0)
                        (not (qa/os-net-quic-client-tx-budget-ok 1 1200 0 0 0 1)))
                   "Q2 pre-verified Initial (16384 B) & HS (8192 B) caps and verified-id-fin lift" ok))
-         ;; RFC 9002 CC & PTO ceiling <= 60,000 ms
+         ;; RFC 9002 CC & PTO ceiling <= 60,000 ms, plus exact loss / budget / no-op regressions:
          (c-ack (qv1/os-net-quic-cc-on-ack c1 1200 50))
-         (c-loss (qv1/os-net-quic-cc-on-loss c-ack 1200))
+         ;; Budget smaller than oldest packet (1 B < 1200 B): drop-oldest-pkts removes nothing, cwnd unchanged!
+         (c-loss-small (qv1/os-net-quic-cc-on-loss c-ack 1))
+         ;; Exact packet loss: invalid sp-id=99 is no-op; valid (INITIAL, 0) halves cwnd once; duplicate is no-op!
+         (c-loss-badsp (qv1/os-net-quic-cc-on-loss-pkt c-ack 99 0))
+         (c-loss-pkt1 (qv1/os-net-quic-cc-on-loss-pkt c-ack (qa/QUIC-SPACE-INITIAL) 0))
+         (c-loss-pkt2 (qv1/os-net-quic-cc-on-loss-pkt c-loss-pkt1 (qa/QUIC-SPACE-INITIAL) 0))
+         (c-loss (qv1/os-net-quic-cc-on-loss c-ack 1500))
          (ok (chk (and (fx<= (qv1/quicccstate-pto-ms (qv1/quicconn-cc c-ack)) (qa/QUIC-PTO-MAX-MS))
+                       (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss-small))
+                            (qv1/quicccstate-cwnd (qv1/quicconn-cc c-ack)))
+                       (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss-badsp))
+                            (qv1/quicccstate-cwnd (qv1/quicconn-cc c-ack)))
+                       (fx< (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss-pkt1))
+                            (qv1/quicccstate-cwnd (qv1/quicconn-cc c-ack)))
+                       (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss-pkt2))
+                            (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss-pkt1)))
                        (fx< (qv1/quicccstate-cwnd (qv1/quicconn-cc c-loss))
                             (qv1/quicccstate-cwnd (qv1/quicconn-cc c-ack))))
-                  "RFC 9002 PTO <= 60,000 ms and NewReno halves cwnd on loss" ok)))
+                  "RFC 9002 PTO <= 60,000 ms, NewReno loss, budget cap & duplicate/bad-space no-op" ok)))
     ok))
 
 ;; Verify ALL THREE Q8 ordering guards, moving [cur_min, cur_max] dispatch, contradictory prev-vs-cur
@@ -804,7 +822,7 @@
                    pins 1 "AAAABBBBCCCCDDDD" (res/Some qport)
                    (res/Some (lambda ((ip str) (p i64) (tx str) (to i64))
                                (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
-                                 (res/Err (cat "CID:" (sub tx 1 17)))
+                                 (res/Err (cat "CID:" (sub tx 6 14) (sub tx 15 23)))
                                  (res/Err "ERR"))))))
          (r-cid2 (qh/os-net-quic-host-execute-h3-with-io
                    "93.184.216.34" 443 "h3.example" "GET" "/" nil "" 3 t 4 2000
@@ -812,7 +830,7 @@
                    pins 1 "1111222233334444" (res/Some qport)
                    (res/Some (lambda ((ip str) (p i64) (tx str) (to i64))
                                (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
-                                 (res/Err (cat "CID:" (sub tx 1 17)))
+                                 (res/Err (cat "CID:" (sub tx 6 14) (sub tx 15 23)))
                                  (res/Err "ERR"))))))
          (ok (chk (and (res/err-p r-cid1) (res/err-p r-cid2)
                        (equal (res/err-err r-cid1) "CID:AAAABBBBCCCCDDDD")
@@ -856,15 +874,53 @@
                        (fx= (qv1/quicids-retry-count (qv1/quicconn-ids r-late-ret)) 0)
                        (res/ok-p r-late-vn))
                   "F3: Server Initial captures SCID and blocks late Retry and late VN" ok))
-         ;; 3. Initial keys dropped once Handshake TX / ESTABLISHED starts (H2)
+         ;; 3. Exact RFC 9001 §4.9.1 transition: Initial keys stay live after TLS Handshake CRYPTO until
+         ;; the first Handshake packet is actually emitted (or Handshake PTO fires), then emit-initial -> ERR_STATE;
+         ;; also verify unbound H3 peer-ctrl-id (-1) is rejected and split SETTINGS parses incrementally on bound sid=3!
+         (c-pre-hs-sh (res/ok-val (qv1/os-net-quic-on-datagram c1 port "93.184.216.34" 443
+                                                               (qa/QUIC-SPACE-INITIAL) 0 0 16
+                                                               "SCID:SRVSCI01" (encode-frames-list (list (qv1/QFrmCrypto 0 "SH")) (strbuf-new 16))
+                                                               "RAW" 10)))
+         (c-pre-hs-ee (res/ok-val (qv1/os-net-quic-on-datagram c-pre-hs-sh port "93.184.216.34" 443
+                                                               (qa/QUIC-SPACE-HANDSHAKE) 0 0 16
+                                                               "HDR" (encode-frames-list (list (qv1/QFrmCrypto 0 "EE+FIN")) (strbuf-new 16))
+                                                               "RAW" 20)))
+         (auth-h (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (c-after-hs (car (res/ok-val (qv1/os-net-quic-emit-handshake c-pre-hs-ee port auth-h))))
+         (c-after-pto (car (res/ok-val (qv1/os-net-quic-on-pto c-pre-hs-sh port auth-h))))
+         (e-init-after-hs (qv1/os-net-quic-emit-initial c-after-hs port auth-h "CH2"))
+         (e-init-after-pto (qv1/os-net-quic-emit-initial c-after-pto port auth-h "CH3"))
          (c-est (make-est-conn (make-mock-quic-port "ALN3DCID" "" "" "h3" t)))
+         (e-init-after-drop (qv1/os-net-quic-emit-initial c-est port auth-h "CH2"))
          (c-init-drop (res/ok-val (qv1/os-net-quic-on-datagram c-est port "93.184.216.34" 443
                                                                (qa/QUIC-SPACE-INITIAL) 0 9 16
                                                                "HDR" ping-pl "RAW" 50)))
-         (ok (chk (and (qv1/quicconn-initial-keys-dropped c-est)
+         (c-h3-0 (car (res/ok-val (qv1/os-net-quic-h3-open c-est))))
+         (set-wire (res/ok-val (h3/os-net-h3-encode-settings-static)))
+         ;; Unbound sentinel sid=-1 MUST be rejected before any peer control stream is opened!
+         (e-unbound-ctrl (qv1/os-net-quic-h3-feed-response c-h3-0 -1 t set-wire))
+         (h3-0 (qv1/quicconn-h3-state c-h3-0))
+         (c-h3-c (if (null h3-0) c-h3-0
+                   (qv1/quicconn-with-h3-state c-h3-0
+                     (res/ok-val (h3/os-net-h3-on-peer-uni-open h3-0 3 (h3/H3-UNI-CONTROL))))))
+         (e-wrong-ctrl (qv1/os-net-quic-h3-feed-response c-h3-c 7 t set-wire))
+         (c-h3-p1 (res/ok-val (qv1/os-net-quic-h3-feed-response c-h3-c 3 t (sub set-wire 0 1))))
+         (c-h3-p2 (res/ok-val (qv1/os-net-quic-h3-feed-response c-h3-p1 3 t (sub set-wire 1 (len set-wire)))))
+         (ok (chk (and (not (qv1/quicconn-initial-keys-dropped c-pre-hs-sh))
+                       (not (qv1/quicconn-initial-keys-dropped c-pre-hs-ee))
+                       (qv1/quicconn-initial-keys-dropped c-after-hs)
+                       (qv1/quicconn-initial-keys-dropped c-after-pto)
+                       (match e-init-after-hs ((res/Err e) (equal e "ERR_STATE")) ((res/Ok _) nil))
+                       (match e-init-after-pto ((res/Err e) (equal e "ERR_STATE")) ((res/Ok _) nil))
+                       (qv1/quicconn-initial-keys-dropped c-est)
+                       (match e-init-after-drop ((res/Err e) (equal e "ERR_STATE")) ((res/Ok _) nil))
+                       (res/err-p e-unbound-ctrl)
+                       (res/err-p e-wrong-ctrl)
+                       (let ((h3f (qv1/quicconn-h3-state c-h3-p2)))
+                         (and (not (null h3f)) (h3/h3connstate-peer-settings-seen h3f)))
                        (fx= (qv1/quicspacestate-largest-rx-pn (qv1/quicconn-init-sp c-init-drop))
                             (qv1/quicspacestate-largest-rx-pn (qv1/quicconn-init-sp c-est))))
-                  "H2: Initial-space packets dropped once Initial keys are discarded" ok))
+                  "H2: Initial discard on Handshake TX/PTO -> emit-initial ERR_STATE & bound H3 control SETTINGS" ok))
          ;; 4. STREAM admission: reject server bidi (1), client uni (2), unopened client bidi (4) (M4/F8)
          (e-sbidi (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
                                                (qv1/QFrmStream 1 0 nil "x") 60))
@@ -1102,7 +1158,7 @@
          (c-ack (qv1/os-net-quic-cc-on-ack c-est 1200 50))
          (c-neg (qv1/os-net-quic-cc-on-ack c-est -500 50))
          (c-huge (qv1/os-net-quic-cc-on-ack c-est 100 999999999))
-         (sp60 (qv1/make-quicspacestate 100 1 256 0 0 "" nil -1 nil))
+         (sp60 (qv1/make-quicspacestate 100 1 256 0 0 "" nil -1 nil nil))
          (ok (chk (and (fx= (qv1/quicccstate-pto-ms (qv1/quicconn-cc c-ack)) 1066)
                        (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-neg))
                             (qv1/quicccstate-cwnd (qv1/quicconn-cc c-est)))
@@ -1278,6 +1334,159 @@
                   "live acr_quic_sansio: os-net-quic-close scrubs all live SecretSlots" ok)))
     ok))
 
+;; Send n spoofed junk 1-RTT datagrams to verify connection survives silently (RFC 9000 §12.2 / Opus B-H1).
+(def- send-junk-1rtt-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (pn i64) (rem i64)) -> (res/Result qv1/QuicConn str)
+  (if (fx<= rem 0)
+    (res/Ok c)
+    (match (qv1/os-net-quic-on-1rtt-rx c port 0 pn 16 "HDR" "BAD1RTT" (fx+ 100 pn))
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1) (send-junk-1rtt-loop c1 port (fx+ pn 1) (fx- rem 1))))))
+
+;; Open and complete n sequential bidi streams (FIN sent + FIN received) to verify active-bidi decrement (Opus B-M1).
+(def- open-close-bidi-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (auth qv1/QuicAuthCtx)
+                            (rem i64) (t0 i64)) -> (res/Result qv1/QuicConn str)
+  (if (fx<= rem 0)
+    (res/Ok c)
+    (match (qv1/os-net-quic-open-bidi-stream c)
+      ((res/Err e) (res/Err e))
+      ((res/Ok opr)
+       (let ((c1 (car opr)) (sid (cdr opr)))
+         (match (qv1/os-net-quic-send-stream c1 port auth sid "req" t)
+           ((res/Err e) (res/Err e))
+           ((res/Ok spr)
+            (match (qv1/os-net-quic-apply-frame (car spr) port (qa/QUIC-SPACE-1RTT)
+                                                (qv1/QFrmStream sid 0 t "ok") t0)
+              ((res/Err e) (res/Err e))
+              ((res/Ok c2) (open-close-bidi-loop c2 port auth (fx- rem 1) (fx+ t0 1)))))))))))
+
+;; 3-LLM Adversarial Audit Regressions for QUIC v1 & HTTP/3 (Opus B-H1/B-M1/A-M1, Neon B1/B2/B3/A3, Codex A4/A5/B2/B6).
+(def- test-3llm-quic-h3-regressions ((ok bool)) -> bool !io
+  (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
+         (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (c-est (make-est-conn port))
+         ;; 1. Opus B-H1: 16 spoofed junk 1-RTT packets followed by valid 1-RTT packet -> connection survives!
+         (ping-pl (encode-frames-list (list (qv1/QFrmPing)) (strbuf-new 8)))
+         (r-j16 (send-junk-1rtt-loop c-est port 10 16))
+         (r-after (if (res/ok-p r-j16)
+                    (qv1/os-net-quic-on-1rtt-rx (res/ok-val r-j16) port 0 50 16 "HDR" ping-pl 200)
+                    r-j16))
+         (ok (chk (and (res/ok-p r-j16) (res/ok-p r-after)
+                       (fx= (qv1/quickuwindow-consec-aead-fail (qv1/quicconn-ku (res/ok-val r-after))) 0))
+                  "3-LLM (Opus B-H1): 16 spoofed 1-RTT datagrams silently discarded; valid packet succeeds" ok))
+         ;; 2. Opus B-M1: 10 sequential bidi streams succeed because active-bidi decrements on terminal close!
+         (c-ms16 (res/ok-val (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                                          (qv1/QFrmMaxStreams t 16) 250)))
+         (r-10 (open-close-bidi-loop c-ms16 port auth 10 300))
+         (ok (chk (and (res/ok-p r-10)
+                       (fx= (qv1/quicflowstate-active-bidi (qv1/quicconn-flow (res/ok-val r-10))) 0)
+                       (fx= (qv1/quicflowstate-cum-bidi-opened (qv1/quicconn-flow (res/ok-val r-10))) 10))
+                  "3-LLM (Opus B-M1): 10 sequential bidi streams complete & decrement active-bidi to 0" ok))
+         ;; 3. Neon B1: RETIRE_CONNECTION_ID rejected fail-closed (never wipes peer CIDs/reset tokens)
+         (r-ret (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT) (qv1/QFrmRetireConnId 0) 350))
+         (ok (chk (res/err-p r-ret)
+                  "3-LLM (Neon B1): RETIRE_CONNECTION_ID fails closed without mutating peer CID table" ok))
+         ;; 4. Neon B2 + Codex B6: expired prev-key 1-RTT packet silently dropped (not fatal ERR_NET_PROTO) & prev-key retired
+         (c-ku0 (res/ok-val (qv1/os-net-quic-on-1rtt-rx c-est port 0 80 16 "HDR" ping-pl 100)))
+         (c-ku1 (res/ok-val (qv1/os-net-quic-on-1rtt-rx c-ku0 port 1 100 16 "HDR" ping-pl 110)))
+         (r-exp (qv1/os-net-quic-on-1rtt-rx c-ku1 port 0 79 16 "HDR" ping-pl 5000))
+         (ok (chk (and (res/ok-p r-exp)
+                       (not (qv1/quiccryptoctx-prev-key-live (qv1/quicconn-crypto (res/ok-val r-exp)))))
+                  "3-LLM (Neon B2/Codex B6): expired prev-key packet dropped silently & prev-key-live cleared" ok))
+         ;; 5. Neon B3/Codex B5: malformed candidate KeyUpdate payload fails BEFORE rotating epoch (zero slot leak)
+         (r-badcand (qv1/os-net-quic-on-1rtt-rx c-ku0 port 1 100 16 "HDR" (bytes-byte 255) 120))
+         (ok (chk (res/err-p r-badcand)
+                  "3-LLM (Neon B3/Codex B5): malformed candidate KU payload rejected before key rotation" ok))
+         ;; 6. Codex B2: real RFC 9000 v1 wire headers (fixed bit 0x40 set on Initial & 1-RTT TX packets)
+         (op-tx (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est)))
+         (tx-1rtt (cdr (res/ok-val (qv1/os-net-quic-send-stream (car op-tx) port auth (cdr op-tx) "hi" t))))
+         (ok (chk (and (fx> (len tx-1rtt) 13) (not (fx= (fxand (byte tx-1rtt 0) 64) 0)))
+                  "3-LLM (Codex B2): 1-RTT TX packet carries RFC 9000 fixed bit (0x40) & 4B PN header" ok))
+         ;; 7. HTTP/3 Content-Length validation, static Huffman decode, qpack-encode validation & neg VLQ off
+         (h3-0 (h3/os-net-h3-conn-new 8))
+         (h3-ad (res/ok-val (h3/os-net-h3-admit-stream h3-0 0)))
+         (h3-1 (car h3-ad)) (h3-sid (cdr h3-ad))
+         (blk-cl5 (res/ok-val (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200") (cons "content-length" "5")))))
+         (h3-h (res/ok-val (h3/os-net-h3-on-req-frame h3-1 h3-sid (h3/H3FrmHeaders blk-cl5))))
+         (h3-d2 (res/ok-val (h3/os-net-h3-on-req-frame h3-h h3-sid (h3/H3FrmData "ab"))))
+         (h3-over (h3/os-net-h3-on-req-frame h3-d2 h3-sid (h3/H3FrmData "1234")))
+         (h3-trunc (h3/os-net-h3-on-req-fin h3-d2 h3-sid))
+         (h3-d5 (res/ok-val (h3/os-net-h3-on-req-frame h3-d2 h3-sid (h3/H3FrmData "cde"))))
+         (h3-ok (h3/os-net-h3-on-req-fin h3-d5 h3-sid))
+         ;; Static QPACK with RFC 7541 Huffman literal value (index 92 = "server", H=1, len=1, 0x1f -> "a" 00011 + 111)
+         (huff-qblk (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 217)
+                         (bytes-byte 95) (bytes-byte 77) (bytes-byte 129) (bytes-byte 31)))
+         (huff-dec (h3/os-net-h3-qpack-decode-static huff-qblk))
+         (enc-bad (h3/os-net-h3-qpack-encode-static (list (cons "Connection" "keep-alive"))))
+         (enc-crlf (h3/os-net-h3-qpack-encode-static (list (cons "x-bad" "a\r\nb"))))
+         (vlq-neg (h3/os-net-h3-vlq-decode "A" -1))
+         (ok (chk (and (res/err-p h3-over) (res/err-p h3-trunc) (res/ok-p h3-ok)
+                       (res/ok-p huff-dec) (equal (res/ok-val huff-dec) (list (cons ":status" "200") (cons "server" "a")))
+                       (res/err-p enc-bad) (res/err-p enc-crlf) (null vlq-neg))
+                  "3-LLM (H3): Content-Length fin/overrun, static Huffman QPACK, encode validation & neg VLQ off" ok))
+         ;; 8. v2 3-LLM Audit Regressions:
+         ;;    (a) H3 HEAD response with Content-Length > 0 + FIN succeeds; HEAD+trailers & 204+CL rejected (RFC 9110 §9.3.2/§8.6)
+         (h3-hd-ad (res/ok-val (h3/os-net-h3-admit-stream-opts h3-0 0 t)))
+         (h3-hd1 (res/ok-val (h3/os-net-h3-on-req-frame (car h3-hd-ad) (cdr h3-hd-ad) (h3/H3FrmHeaders blk-cl5))))
+         (h3-hd-fin (h3/os-net-h3-on-req-fin-opts h3-hd1 (cdr h3-hd-ad) t))
+         (blk-trl (res/ok-val (h3/os-net-h3-qpack-encode-static (list (cons "x-trl" "ok")))))
+         (h3-hd-trl (h3/os-net-h3-on-req-frame h3-hd1 (cdr h3-hd-ad) (h3/H3FrmHeaders blk-trl)))
+         (blk-204-cl (res/ok-val (h3/os-net-h3-qpack-encode-static (list (cons ":status" "204") (cons "content-length" "0")))))
+         (h3-204-ad (res/ok-val (h3/os-net-h3-admit-stream h3-0 0)))
+         (h3-204-r (h3/os-net-h3-on-req-frame (car h3-204-ad) (cdr h3-204-ad) (h3/H3FrmHeaders blk-204-cl)))
+         ;;    (b) QUIC Initial CONNECTION_CLOSE padded >= 1,200 B (RFC 9000 §14.1) & peer RESET_STREAM keeps TX open
+         (c-init0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example" "ALN3DCID" "ALN3SCID" 4
+                                (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
+                                                        0 0 0 0 nil nil 1 ""))))
+         (c-init1 (car (res/ok-val (qv1/os-net-quic-emit-initial c-init0 port auth "CH"))))
+         (cl-init (qv1/os-net-quic-close c-init1 port auth 0 ""))
+         (op-rst (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est)))
+         (c-prst (res/ok-val (qv1/os-net-quic-apply-frame (car op-rst) port (qa/QUIC-SPACE-1RTT)
+                                                          (qv1/QFrmResetStream (cdr op-rst) 1 0) 400)))
+         (tx-after-rst (qv1/os-net-quic-send-stream c-prst port auth (cdr op-rst) "still-open" t))
+         ;;    (c) Peer STOP_SENDING terminates client TX half, queues RESET_STREAM & flush-pending-tx emits it standalone
+         (op-ss (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est)))
+         (c-ss (res/ok-val (qv1/os-net-quic-apply-frame (car op-ss) port (qa/QUIC-SPACE-1RTT)
+                                                        (qv1/QFrmStopSending (cdr op-ss) 7) 405)))
+         (tx-after-ss (qv1/os-net-quic-send-stream c-ss port auth (cdr op-ss) "blocked" nil))
+         (fl-r (qv1/os-net-quic-flush-pending-tx c-ss port auth))
+         ;;    (d) PMTU ERR_SIZE > 1,200 B, ACK releases bytes-in-flight, h3-open rejects peer-max-uni==0 & 2nd open,
+         ;;        and Initial RX handles empty SCID & discards differing later SCID
+         (op-big (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est)))
+         (r-big (qv1/os-net-quic-send-stream (car op-big) port auth (cdr op-big) (rep-byte 65 0 1200 (strbuf-new 1200)) t))
+         (c-fl (car (res/ok-val fl-r)))
+         (infl-pre (qv1/quicccstate-bytes-in-flight (qv1/quicconn-cc c-fl)))
+         (c-ackd (res/ok-val (qv1/os-net-quic-apply-frame c-fl port (qa/QUIC-SPACE-1RTT) (qv1/QFrmAck 0 0 0 nil) 410)))
+         (infl-post (qv1/quicccstate-bytes-in-flight (qv1/quicconn-cc c-ackd)))
+         (c-h3a (car (res/ok-val (qv1/os-net-quic-h3-open c-est))))
+         (r-h3-dup (qv1/os-net-quic-h3-open c-h3a))
+         (c-u0 (res/ok-val (qv1/os-net-quic-apply-tls-step
+                             c-init1 (qv1/quicconn-crypto c-init1)
+                             (qv1/make-quictlsstep "" "" t t t "h3" "" "ALN3DCID" "" 1048576 262144 8 0 ""
+                               (qv1/make-quictlsfacts 13 1 1 1 1 "h3" 0 1)))))
+         (r-h3-u0 (qv1/os-net-quic-h3-open c-u0))
+         (empty-scid-hdr (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                              (bytes-byte 8) "ALN3SCID" (bytes-byte 0)))
+         (diff-scid-hdr (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                             (bytes-byte 8) "ALN3SCID" (bytes-byte 4) "DIFF"))
+         (c-i0 (res/ok-val (qv1/os-net-quic-on-datagram c-init1 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-INITIAL) 0 0 16 empty-scid-hdr ping-pl "RAW" 500)))
+         (c-i1 (res/ok-val (qv1/os-net-quic-on-datagram c-i0 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-INITIAL) 0 1 16 diff-scid-hdr ping-pl "RAW" 501)))
+         (ok (chk (and (res/ok-p h3-hd-fin) (res/err-p h3-hd-trl) (res/err-p h3-204-r)
+                       (not (null (cdr cl-init))) (fx>= (len (cdr cl-init)) (qa/QUIC-INITIAL-MIN-DGRAM))
+                       (fx= (qv1/quicflowstate-active-bidi (qv1/quicconn-flow c-prst)) 1)
+                       (res/ok-p tx-after-rst)
+                       (fx= (qv1/quicflowstate-active-bidi (qv1/quicconn-flow (car (res/ok-val tx-after-rst)))) 0)
+                       (not (null (qv1/quicconn-pending-tx c-ss)))
+                       (res/err-p tx-after-ss) (res/ok-p fl-r) (null (qv1/quicconn-pending-tx c-fl))
+                       (res/err-p r-big) (equal (res/err-err r-big) "ERR_SIZE")
+                       (fx< infl-post infl-pre)
+                       (res/err-p r-h3-dup) (res/err-p r-h3-u0)
+                       (equal (qv1/quicids-cur-dcid (qv1/quicconn-ids c-i0)) "")
+                       (equal (qv1/quicids-cur-dcid (qv1/quicconn-ids c-i1)) ""))
+                  "3-LLM v2+v5: H3 HEAD/204, QUIC Initial>=1200B/SCID, PMTU, ACK cc, h3-open, RESET & STOP_SENDING" ok)))
+    ok))
+
 ;; Main entry point executing all Wave anet-v3-3 QUIC v1 / HTTP/3 test suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -1296,7 +1505,8 @@
          (ok (test-reg-ku-retry-close-l2 ok))
          (ok (test-reg-adversarial-hardening ok))
          (ok (test-reg-r419-ooo-fin-trunc ok))
-         (ok (test-live-acr-quic-sansio-port ok)))
+         (ok (test-live-acr-quic-sansio-port ok))
+         (ok (test-3llm-quic-h3-regressions ok)))
     (if ok
       (progn (print "[PASS] run_os_net_quic_v1_test: all Wave anet-v3-3 QUIC v1 & HTTP/3 gates passed") 0)
       1)))

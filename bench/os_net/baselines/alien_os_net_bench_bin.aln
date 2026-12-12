@@ -502,7 +502,7 @@
          (tot (fx- (sys-time-ns) t0)))
     (stats-map samples tot 2000 16384)))
 
-;; Execute one HTTP/3 static QPACK encode+decode + 16 KiB DATA frame, asserting success.
+;; Execute one HTTP/3 static QPACK encode+decode + 16 KiB DATA frame, asserting 16 headers and 16,384 B H3FrmData.
 (def- h3-step ((hdrs (list (pair str str))) (data16k str)) -> i64
   (let* ((enc-r (h3/os-net-h3-qpack-encode-static hdrs))
          (n1 (match enc-r
@@ -515,10 +515,16 @@
          (n2 (match frm-r
                ((res/Ok frm)
                 (match (h3/os-net-h3-skipper-feed (h3/os-net-h3-skipper-new) frm)
-                  ((res/Ok pr) (len (cdr pr)))
+                  ((res/Ok pr)
+                   (let ((fs (cdr pr)))
+                     (if (and (fx= (len fs) 1) (fx= (len (h3/h3frameskipper-buf (car pr))) 0))
+                       (match (car fs)
+                         ((h3/H3FrmData pl) (len pl))
+                         (_ (error "h3 unexpected frame type")))
+                       (error "h3 unexpected frame count or trailing bytes"))))
                   ((res/Err e) (error (cat "h3 skipper failed: " (str e))))))
                ((res/Err e) (error (cat "h3 encode-frame failed: " (str e)))))))
-    (if (or (fx<= n1 0) (fx<= n2 0))
+    (if (or (not (fx= n1 16)) (not (fx= n2 16384)))
       (error "h3 unexpected output size")
       (fx+ n1 n2))))
 
@@ -793,11 +799,12 @@
            (wire-hdr (quic-xor-short-hp hdr hp-tx))
            (hp-rx (res/ok-val (aquic/acr-quic-sansio-epoch-hp-mask sk nil sample)))
            (unmasked-hdr (quic-xor-short-hp wire-hdr hp-rx))
-           ((out1 !u8-vec) (qso/qso-epoch-open-1rtt-into! out sk pn unmasked-hdr ct1 1216))
+           (rx-pn (quic-bswap32 (bytes-u32-at unmasked-hdr 9)))
+           ((out1 !u8-vec) (qso/qso-epoch-open-1rtt-into! out sk rx-pn unmasked-hdr ct1 1216))
            (dt (fx- (sys-time-ns) t0))
            (pt-ok (u8-vec-eq-range out1 0 pt 0 1200)))
-      (if (or (not (equal unmasked-hdr hdr)) (not pt-ok))
-        (error "quic 1-rtt HP unmask or plaintext mismatch")
+      (if (or (not (fx= rx-pn pn)) (not (equal unmasked-hdr hdr)) (not pt-ok))
+        (error "quic 1-rtt HP unmask, PN recovery, or plaintext mismatch")
         (bench-quic-1rtt-loop ck sk hdr-base pt ct1 out1 (fx+ pn 1)
                               (fx- rem 1) record (if record (cons dt acc) acc))))))
 
@@ -867,16 +874,14 @@
          (pt16k (mk-payload 16384))
          (sp (tls/tls-span-new 3 18432))
          (rw (bench-tls-rec-loop port ctx-rdy pt16k sp 16385 200 nil nil))
-         (tr0 (sys-time-ns))
          (rm (bench-tls-rec-loop port (car rw) pt16k sp 16385 2000 t nil))
-         (tr-tot (fx- (sys-time-ns) tr0))
+         (tr-tot (sum-ns-list (cdr rm) 0))
          (rec-st (stats-map (cdr rm) tr-tot 2000 16384))
          ;; 3. Real tls-v2-seal-tx-checked wrapper overhead with no-op AEAD provider
          (noop-port (make-noop-seal-port port))
          (ww (bench-tls-rec-loop noop-port (car rm) pt16k sp 16384 200 nil nil))
-         (tw0 (sys-time-ns))
          (wm (bench-tls-rec-loop noop-port (car ww) pt16k sp 16384 2000 t nil))
-         (tw-tot (fx- (sys-time-ns) tw0))
+         (tw-tot (sum-ns-list (cdr wm) 0))
          (wrap-st (stats-map (cdr wm) tw-tot 2000 16384))
          (_scrub ((tls/tlssansioportv2-scrub-keys port) (car rm)))
          ;; 4 & 5. Full client+server PQ pair handshake + matched bidirectional 16 KiB seal+open
@@ -894,40 +899,47 @@
                    "record_16k_seal_open" (cdr pr-rw))
               "quic_1rtt_1200b_seal_open" q-1rtt)))
 
+;; Busy-spin until deadline-ns so the OS CPU frequency governor reaches steady-state turbo P-state before timing.
+(def- bench-cpu-pstate-warmup ((deadline-ns i64) (acc i64)) -> i64 !io
+  (if (fx>= (sys-time-ns) deadline-ns)
+    acc
+    (bench-cpu-pstate-warmup deadline-ns (fx+ acc 1))))
+
 ;; Entry point: run Suites 1a, 1b, 2, 3 and emit JSON with /proc/self/smaps Rss/Pss.
 (def xa-cli-main () -> i64 (!io !fs-ro)
-  (match (setup-dualstack)
-    ((res/Err e)
-     (progn (print-err (cat "alien_os_net_bench_bin: setup failed: " e)) 1))
-    ((res/Ok ds-vec)
-     (let* ((d0 (at ds-vec 0))
-            (cid (at ds-vec 1))
-            (live (at ds-vec 2))
-            ;; Shared pre-warmup so Suite 1a 64 B is not penalized by cold instruction cache.
-            (pre (s1a-warmup d0 cid live 1001 (mk-payload 64) 500))
-            (s1a-64 (bench-suite-1a-size (car pre) cid live (cdr pre) 64))
-            (s1a-1220 (bench-suite-1a-size d0 cid live 1001 1220))
-            (s1b-64 (bench-suite-1b-size d0 64))
-            (s1b-1220 (bench-suite-1b-size d0 1220))
-            (s2-h1 (bench-suite-2-h1))
-            (s2-h1-span (bench-suite-2-h1-span))
-            (s2-h2 (bench-suite-2-h2))
-            (s2-h3 (bench-suite-2-h3))
-            (s3-tls (bench-suite-3-tls))
-            (sm (read-self-smaps))
-            (out (put (put (put (put (put (put (put (map)
-                                                    "suite1a_ring"
-                                                    (put (put (map) "seg64" s1a-64) "seg1220" s1a-1220))
-                                               "suite1b_loopback"
-                                               (put (put (map) "seg64" s1b-64) "seg1220" s1b-1220))
-                                          "suite2_codecs"
-                                          (put (put (put (put (map) "http1_12hdr" s2-h1)
-                                                         "http1_span_parse_12hdr" s2-h1-span)
-                                                    "h2_12hdr_16k" s2-h2)
-                                               "h3_qpack_16k" s2-h3))
-                                     "suite3_tls" s3-tls)
-                                "rss_kb" (at sm 0))
-                           "pss_kb" (at sm 1))
-                      "anon_rw_kb" (at sm 2))))
-       (print (j/encode out))
-       0))))
+  (let ((_pstate (bench-cpu-pstate-warmup (fx+ (sys-time-ns) 30000000) 0)))
+    (match (setup-dualstack)
+      ((res/Err e)
+       (progn (print-err (cat "alien_os_net_bench_bin: setup failed: " e)) 1))
+      ((res/Ok ds-vec)
+       (let* ((d0 (at ds-vec 0))
+              (cid (at ds-vec 1))
+              (live (at ds-vec 2))
+              ;; Shared pre-warmup so Suite 1a 64 B is not penalized by cold instruction cache.
+              (pre (s1a-warmup d0 cid live 1001 (mk-payload 64) 500))
+              (s1a-64 (bench-suite-1a-size (car pre) cid live (cdr pre) 64))
+              (s1a-1220 (bench-suite-1a-size d0 cid live 1001 1220))
+              (s1b-64 (bench-suite-1b-size d0 64))
+              (s1b-1220 (bench-suite-1b-size d0 1220))
+              (s2-h1 (bench-suite-2-h1))
+              (s2-h1-span (bench-suite-2-h1-span))
+              (s2-h2 (bench-suite-2-h2))
+              (s2-h3 (bench-suite-2-h3))
+              (s3-tls (bench-suite-3-tls))
+              (sm (read-self-smaps))
+              (out (put (put (put (put (put (put (put (map)
+                                                      "suite1a_ring"
+                                                      (put (put (map) "seg64" s1a-64) "seg1220" s1a-1220))
+                                                 "suite1b_loopback"
+                                                 (put (put (map) "seg64" s1b-64) "seg1220" s1b-1220))
+                                            "suite2_codecs"
+                                            (put (put (put (put (map) "http1_12hdr" s2-h1)
+                                                           "http1_span_parse_12hdr" s2-h1-span)
+                                                      "h2_12hdr_16k" s2-h2)
+                                                 "h3_qpack_16k" s2-h3))
+                                       "suite3_tls" s3-tls)
+                                  "rss_kb" (at sm 0))
+                             "pss_kb" (at sm 1))
+                        "anon_rw_kb" (at sm 2))))
+         (print (j/encode out))
+         0)))))

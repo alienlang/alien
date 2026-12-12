@@ -21,7 +21,10 @@
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -57,6 +60,7 @@ static const char RAW_RESP[] =
 typedef struct {
     hdr_t hdrs[16];
     int hdr_count;
+    int in_field;
     const char *body_ptr;
     size_t body_len;
     int complete;
@@ -66,8 +70,15 @@ static int on_header_field(llhttp_t *p, const char *at, size_t len) {
     parse_ctx_t *ctx = (parse_ctx_t *)p->data;
     if (ctx->hdr_count < 16) {
         hdr_t *h = &ctx->hdrs[ctx->hdr_count];
-        if (h->name == NULL) h->name = at;
-        h->name_len += len;
+        if (ctx->in_field == 0) {
+            h->name = at;
+            h->name_len = len;
+            h->val = NULL;
+            h->val_len = 0;
+            ctx->in_field = 1;
+        } else {
+            h->name_len += len;
+        }
     }
     return 0;
 }
@@ -83,7 +94,9 @@ static int on_header_value(llhttp_t *p, const char *at, size_t len) {
 }
 
 static int on_header_value_complete(llhttp_t *p) {
-    ((parse_ctx_t *)p->data)->hdr_count++;
+    parse_ctx_t *ctx = (parse_ctx_t *)p->data;
+    ctx->hdr_count++;
+    ctx->in_field = 0;
     return 0;
 }
 
@@ -99,28 +112,29 @@ static int on_message_complete(llhttp_t *p) {
     return 0;
 }
 
-static int run_parse_step(const llhttp_settings_t *settings) {
-    llhttp_t parser;
-    parse_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    llhttp_init(&parser, HTTP_RESPONSE, settings);
-    parser.data = &ctx;
+static int run_parse_step(llhttp_t *parser, parse_ctx_t *ctx) {
+    ctx->hdr_count = 0;
+    ctx->in_field = 0;
+    ctx->body_ptr = NULL;
+    ctx->body_len = 0;
+    ctx->complete = 0;
+    llhttp_reset(parser);
 
-    enum llhttp_errno err = llhttp_execute(&parser, RAW_RESP, sizeof(RAW_RESP) - 1);
+    enum llhttp_errno err = llhttp_execute(parser, RAW_RESP, sizeof(RAW_RESP) - 1);
     if (err != HPE_OK) return -2;
-    if (parser.status_code != 200 || ctx.hdr_count != 12 || ctx.body_len != 42 ||
-        ctx.body_ptr == NULL || !ctx.complete) {
+    if (parser->status_code != 200 || ctx->hdr_count != 12 || ctx->body_len != 42 ||
+        ctx->body_ptr == NULL || !ctx->complete) {
         return -3;
     }
     size_t span_bytes = 0;
-    for (int i = 0; i < ctx.hdr_count; i++) {
-        if (ctx.hdrs[i].name == NULL || ctx.hdrs[i].name_len == 0 ||
-            ctx.hdrs[i].val == NULL || ctx.hdrs[i].val_len == 0) {
+    for (int i = 0; i < ctx->hdr_count; i++) {
+        if (ctx->hdrs[i].name == NULL || ctx->hdrs[i].name_len == 0 ||
+            ctx->hdrs[i].val == NULL || ctx->hdrs[i].val_len == 0) {
             return -4;
         }
-        span_bytes += ctx.hdrs[i].name_len + ctx.hdrs[i].val_len;
+        span_bytes += ctx->hdrs[i].name_len + ctx->hdrs[i].val_len;
     }
-    return (int)(ctx.body_len + span_bytes);
+    return (int)(ctx->body_len + span_bytes);
 }
 
 int main(void) {
@@ -132,10 +146,22 @@ int main(void) {
     settings.on_body = on_body;
     settings.on_message_complete = on_message_complete;
 
+    llhttp_t parser;
+    parse_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    llhttp_init(&parser, HTTP_RESPONSE, &settings);
+    parser.data = &ctx;
+
     volatile int sink = 0;
 
+    /* Symmetric 30 ms CPU P-state governor warmup so both comparators measure at steady-state turbo. */
+    uint64_t pstate_end = now_ns() + 30000000ULL;
+    while (now_ns() < pstate_end) {
+        sink += 1;
+    }
+
     for (int i = 0; i < WARMUP_ITERS; i++) {
-        int r = run_parse_step(&settings);
+        int r = run_parse_step(&parser, &ctx);
         if (r <= 0) {
             fprintf(stderr, "c_llhttp_bench: warmup step failed (%d)\n", r);
             return 1;
@@ -147,7 +173,7 @@ int main(void) {
     uint64_t t_start = now_ns();
     for (int i = 0; i < MEAS_ITERS; i++) {
         uint64_t t0 = now_ns();
-        int r = run_parse_step(&settings);
+        int r = run_parse_step(&parser, &ctx);
         uint64_t dt = now_ns() - t0;
         if (r <= 0) {
             fprintf(stderr, "c_llhttp_bench: measured step failed (%d)\n", r);
