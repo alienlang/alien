@@ -919,7 +919,7 @@
              (ok-align (and (or fwd rev) (fx= (fxand lo 7) 0)))
              (q (if ok-align (/ lo 8) 999))
              (lb (nth 2 i1)) (lo1 (nth 3 i1))
-             (disj-a (and (not (fx= b 29)) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)
+             (disj-a (and (fx< b 29) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)
                           (or (not (fx= b 28)) (fx>= lo 232))))
              (disj-b (and (fx= b 29) (fx>= lo safe-min) (fx< lo -16)
                           (fx< lb 29) (not (fx= lb 16)) (not (fx= lb 17))))
@@ -1431,8 +1431,9 @@
                     (cons ins acc) chg))))))
         ((and (or (eq op 'stur-x) (eq op 'str-x)) (fx= (nth 2 ins) 29))
          (let* ((rv (nth 1 ins)) (off (nth 3 ins))
-                (fm1 (del fm off))
-                (fm2 (if (and (fx>= off safe-min) (fx< off -8) (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))
+                (fm1 (if (not (fx= (fxand off 7) 0)) (map) (del fm off)))
+                (fm2 (if (and (fx= (fxand off 7) 0) (fx>= off safe-min) (fx< off -8)
+                              (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))
                        (put fm1 off rv) fm1)))
            (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm2 (cons ins acc) chg)))
         ((and (eq op 'stp-off) (fx= (nth 3 ins) 29))
@@ -1452,12 +1453,12 @@
                 (fm3 (if (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17)))
                        (put fm2 o2 rt2) fm2)))
            (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm3 (cons ins acc) chg)))
-        ;; Any other store to `x29`, atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`; otherwise kill overwritten GPRs (incl. `movk`).
-        ((or (and (case op ((stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
+        ;; Any other store to `x29` or `sp` (`31`), atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`.
+        ((or (and (case op ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
                              str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) t) (else nil))
-                  (fx= (nth 2 ins) 29))
-             (and (case op ((stp-d-off stp-q-off stp-pre ldp-post) t) (else nil))
-                  (fx= (nth 3 ins) 29))
+                  (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
+             (and (case op ((stp-off stp-d-off stp-q-off stp-pre ldp-post) t) (else nil))
+                  (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
              (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
                         ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
                         ldsetal-x ldsetal-w ldclral-x ldclral-w adr-str-x) t) (else nil)))
