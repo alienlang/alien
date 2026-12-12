@@ -406,6 +406,78 @@
 (def- count-asm-not-ok ((ss (list str))) -> i64
   (cond ((null ss) 0) ((inline-asm-ok-p (car ss)) (count-asm-not-ok (cdr ss))) (t (fx+ 1 (count-asm-not-ok (cdr ss))))))
 
+;; Extra per-unit compiler flags for AArch64 audits (alignment, -fstack-usage, and frame bounds).
+(def- unit-audit-extra ((path str) (opt str) (with-su bool)) -> (list str)
+  (let ((su (if (and with-su (not (equal opt "-O0"))) (list "-fstack-usage") nil)))
+    (cond
+      ((s/contains path "fenv") (list "-frounding-math"))
+      ((s/contains path "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
+      ((s/contains path "ampk_tier_i8mm") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align" "-Wframe-larger-than=7600"))))
+      ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align" "-Wframe-larger-than=768"))))
+      ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
+      (t nil))))
+
+;; Count dynamic stack realignment (and sp, ...) in all units, plus in ampk_tier_i8mm.s: any br/blr/bra* or
+;; call violating the 4-tier DAG wrappers(1)->single(2)->cores(3)->helpers(0)->0B leaves (with zero unmeasured
+;; external calls from cores/helpers; local labels are .* on ELF and .*/L* on Apple Mach-O where C syms use _).
+(def- count-asm-stack-bad ((lines (list str)) (chk-i8 bool) (is-apple bool) (lvl i64)) -> i64
+  (if (null lines)
+    0
+    (let* ((f (s/split-ws (s/trim (strip-asm-comment (car lines) nil 0 (len (car lines)) nil))))
+           (w0 (if (pairp f) (car f) "")) (m (string-downcase w0))
+           (is-lbl (and (s/ends-with w0 ":") (not (or (s/starts-with w0 ".") (and is-apple (s/starts-with w0 "L"))))))
+           (n0 (if is-lbl (sub w0 0 (fx- (len w0) 1)) "")) (nm (if (and is-apple (s/starts-with n0 "_")) (sub n0 1 (len n0)) n0))
+           (nxt (cond ((not is-lbl) lvl)
+                      ((has-word (list "ampk_dot_q8_0_l2_rg_a8_32_i8mm" "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm") nm) 1)
+                      ((equal nm "i8mm_dot_q8_0_l2_single") 2)
+                      ((or (s/ends-with nm "_core") (equal nm "ampk_dot_q4_0_l2_a8_32_i8mm")) 3) (t 0)))
+           (t0 (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) "")) (tgt (if (and is-apple (s/starts-with t0 "_")) (sub t0 1 (len t0)) t0))
+           (call-p (and chk-i8 (not is-lbl) (or (equal m "bl") (equal m "b")) (not (or (s/starts-with t0 ".") (and is-apple (s/starts-with t0 "L"))))))
+           (bad (and (not is-lbl)
+                     (or (and (equal m "and") (s/starts-with (string-downcase t0) "sp,"))
+                         (and chk-i8 (or (equal m "blr") (equal m "br") (s/starts-with m "bra")))
+                         (and call-p (fx= lvl 1) (s/ends-with tgt "_i8mm"))
+                         (and call-p (fx= lvl 2) (or (s/ends-with tgt "_i8mm") (s/contains tgt "_single")))
+                         (and call-p (fx= lvl 3) (not (or (has-word (list "i8mm_q8_rg_pack_a" "i8mm_pack_a8_256_8t" "i8mm_q4k_term" "i8mm_qk_eo_store" "__stack_chk_fail" "__chkstk_darwin") tgt) (s/starts-with tgt "OUTLINED_FUNCTION_"))))
+                         (and call-p (fx= lvl 0) (not (or (has-word (list "ampk_load_u32" "__stack_chk_fail") tgt) (s/starts-with tgt "OUTLINED_FUNCTION_"))))))))
+      (fx+ (if bad 1 0) (count-asm-stack-bad (cdr lines) chk-i8 is-apple nxt)))))
+
+;; Parse decimal non-negative integer from s, returning -1 on empty or non-digit input.
+(def- parse-su-int ((s str) (i i64) (acc i64)) -> i64
+  (cond ((fx= (len s) 0) -1) ((fx>= i (len s)) acc)
+        (t (let ((b (byte s i))) (if (and (fx>= b 48) (fx<= b 57)) (parse-su-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))) -1)))))
+
+;; Fold .su lines into (bad . (max-core . (non-core-sum . q4-0))) with fail-closed non-static detection.
+(def- fold-su-lines ((ls (list str)) (mc i64) (nc i64) (q4 i64) (cnt i64)) -> (pair i64 (pair i64 (pair i64 i64)))
+  (if (null ls)
+    (cons (if (fx= cnt 0) 1 0) (cons mc (cons nc q4)))
+    (let ((ln (s/trim (car ls))))
+      (if (equal ln "")
+        (fold-su-lines (cdr ls) mc nc q4 cnt)
+        (let* ((fs (s/split-char ln "\t")) (ok3 (and (pairp fs) (pairp (cdr fs)) (pairp (cdr (cdr fs)))))
+               (ps (if ok3 (s/split-char (car fs) ":") nil)) (fn (if (pairp ps) (car (reverse ps)) ""))
+               (sz (if ok3 (parse-su-int (s/trim (car (cdr fs))) 0 0) -1))
+               (qual (if ok3 (s/trim (car (cdr (cdr fs)))) "")))
+          (cond
+            ((or (not ok3) (fx< sz 0) (not (equal qual "static"))) (cons 1 (cons mc (cons nc q4))))
+            ((has-word (list "i8mm_dot_q8_0_l2_rg_core" "i8mm_dot_q4_k_4r_core" "i8mm_dot_q6_k_4r_core") fn)
+             (fold-su-lines (cdr ls) (if (fx> sz mc) sz mc) nc q4 (fx+ cnt 1)))
+            ((equal fn "ampk_dot_q4_0_l2_a8_32_i8mm") (fold-su-lines (cdr ls) mc nc (if (fx> sz q4) sz q4) (fx+ cnt 1)))
+            (t (fold-su-lines (cdr ls) mc (fx+ nc sz) q4 (fx+ cnt 1)))))))))
+
+;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core <= 8192, q4_0 <= 768),
+;; and non-i8mm tiers total sum <= 4096. Returns 0 on pass, 1 on failure.
+(def- check-su-file ((su-path str) (is-i8mm bool) (label str)) -> i64 (!io !fs-ro)
+  (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0 0 0))
+         (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ mc nc)))
+    (cond
+      ((fx> bad 0) (print-err (cat "[FAIL] stack-usage " (cat label ": missing/dynamic/malformed .su entry"))) 1)
+      ((and is-i8mm (or (fx> chain 8192) (fx> q4 768)))
+       (print-err (cat "[FAIL] stack-usage " (cat label (cat ": i8mm chain " (cat (str chain) (cat " > 8192 or q4_0 " (str q4))))))) 1)
+      ((and (not is-i8mm) (fx> chain 4096))
+       (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
+      (t 0))))
+
 ;; Audit one unit for one AArch64 target at one level: compile, reassemble, scan. Returns the failure count. The
 ;; compile is hosted, like production, with -nostdlibinc so that no host system header leaks into a cross
 ;; target (the units include only the compiler's own headers).
@@ -413,9 +485,8 @@
   (let* ((flags (with-features (cdr tgt) (cdr u)))
          (label (cat (sh/basename (car u)) (cat " " (cat (car tgt) opt))))
          (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
-         (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
-                      ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
-                      (t nil)))
+         (su-path (cat (sub s-path 0 (fx- (len s-path) 2)) ".su"))
+         (extra (unit-audit-extra (car u) opt t))
          (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons "-fno-preserve-as-comments" extra)))))
                     (car u) s-path)))
     (if (not (fx= (at c 0) 0))
@@ -424,20 +495,24 @@
              (lines (s/split-lines (read-file s-path)))
              (banned (count-insns lines (a64-banned)))
              (raw (count-raw-in-text lines t))
+             (stk-bad (count-asm-stack-bad lines (and (s/contains (car u) "ampk_tier_i8mm") (not (equal opt "-O0")))
+                                           (s/contains (car (cdr tgt)) "apple") 0))
+             (su-bad (if (and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")) (not (equal opt "-O0")))
+                       (check-su-file su-path (s/contains (car u) "i8mm") label)
+                       0))
              (asm-bad (count-inline-asm-bad lines nil)))
         (cond
           ((fx> asm-bad 0)
-           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str asm-bad) " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR)")))))
-           1)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str asm-bad) " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR)"))))) 1)
           ((fx> raw 0)
-           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw) " raw encodings in executable code the reassembly cannot vet")))))
-           1)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw) " raw encodings in executable code the reassembly cannot vet"))))) 1)
+          ((fx> stk-bad 0)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str stk-bad) " dynamic stack realignment or forbidden cross-core/indirect calls"))))) 1)
+          ((fx> su-bad 0) 1)
           ((not (fx= (at r 0) 0))
-           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": instructions outside the allowed features: " (at r 2)))))
-           1)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": instructions outside the allowed features: " (at r 2))))) 1)
           ((fx> banned 0)
-           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str banned) " fused multiply-add or estimate instructions")))))
-           1)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str banned) " fused multiply-add or estimate instructions"))))) 1)
           (t 0))))))
 
 ;; Audit every unit for every target at every level; returns the failure count.
@@ -1746,14 +1821,9 @@
               (next (append (bl-targets own) (cdr work))))
          (fx+ here (mnem-reach-dfs ls next (cons nm seen) mnem))))))
 
-;; Instructions of mnemonic mnem reachable transitively from name within the object.
-(def- mnem-reach ((ls (list str)) (name str) (mnem str)) -> i64
-  (mnem-reach-dfs ls (list name) nil mnem))
-
 ;; Each DotProd dot entry point reaches sdot; returns the failure count.
 (def- dotprod-uses-sdot ((od str) (obj str)) -> i64 (!io !exec)
-  (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
-         (ls (s/split-lines (at d 1)))
+  (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-d" obj) "") 1)))
          (fns (list "ampk_dot_q8_0_a8_32_dotprod" "ampk_dot_q4_0_a8_32_dotprod"
                     "ampk_dot_q8_0_l1_a8_32_dotprod" "ampk_dot_q8_0_l1_mt_a8_32_dotprod"
                     "ampk_dot_q4_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_mt_a8_32_dotprod"
@@ -1765,21 +1835,20 @@
 
 ;; Each I8MM Layout-2 and 4-row Q4_K/Q6_K prefill entry point reaches smmla; returns the failure count.
 (def- i8mm-uses-smmla ((od str) (obj str)) -> i64 (!io !exec)
-  (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
-         (ls (s/split-lines (at d 1)))
-         (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q4_0_l2_a8_32_i8mm"
-                    "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")))
+  (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-d" obj) "") 1)))
+         (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q8_0_l2_rg_a8_32_i8mm"
+                    "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")))
     (check-fn-mnem ls fns "smmla" "I8MM")))
 
 ;; Verify every function in fns reaches at least one instruction of mnemonic mnem.
 (def- check-fn-mnem ((ls (list str)) (fns (list str)) (mnem str) (tag str)) -> i64 !io
-  (if (null fns)
-    0
-    (let ((n (mnem-reach ls (car fns) mnem)))
-      (if (fx> n 0)
-        (check-fn-mnem ls (cdr fns) mnem tag)
-        (progn (print-err (cat "[FAIL] " (cat tag (cat " entry point " (cat (car fns) (cat " does not reach " mnem))))))
-               (fx+ 1 (check-fn-mnem ls (cdr fns) mnem tag)))))))
+  (cond
+    ((null fns) 0)
+    ((fx> (mnem-reach-dfs ls (list (car fns)) nil mnem) 0)
+     (check-fn-mnem ls (cdr fns) mnem tag))
+    (t
+     (progn (print-err (cat "[FAIL] " (cat tag (cat " entry point " (cat (car fns) (cat " does not reach " mnem))))))
+            (fx+ 1 (check-fn-mnem ls (cdr fns) mnem tag))))))
 
 ;; Decoded instruction texts of listing lines.
 (def- map-decoded ((ls (list str))) -> (list str)
@@ -1790,9 +1859,7 @@
   (if (null us)
     0
     (let* ((u (car us))
-           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
-                        ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
-                        (t nil)))
+           (extra (unit-audit-extra (car u) opt nil))
            (c (sh/exec-cmd (cons cl (append (base-flags) (append (with-features (cdr tgt) (cdr u))
                                                                  (append extra (list opt "-nostdlibinc" "-c" (car u) "-o"
                                                                                      (cat dir (cat "/" (cat (sh/basename (car u)) ".o")))))))) "")))
