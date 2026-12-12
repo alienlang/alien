@@ -110,6 +110,31 @@
   (if (check-renorm-loop 0 4242 (net/rf-default-limits))
     "RF_RENORM_CLOSE_OK" (error "close-impedance 4-port rf-renorm-s lost precision")))
 
-;; All five independent probes also run as one transcript in the library package gate.
+;; Builds a 4-port diagonal real matrix x * I4 in 32 packed real/imag lanes.
+(def- diag4 ((x f64)) -> f64-vec
+  (let (((v !f64-vec) (f64-vec-make 32 0.0)))
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v 0 x) 10 x) 20 x) 30 x)))
+
+;; Checks subnormal rf-line-s plus extreme/subnormal 4-port rf-renorm-s, rf-z-to-s, and rf-s-to-y parity.
+(def check-subnormal-extreme () -> str
+  (let* ((lim (net/rf-default-limits))
+         (tl (ok (line/rf-line-s 1e-310 0.0 0.0 1.0 1.0 1e-310)))
+         (r-hi-lo (ok (net/rf-renorm-s (diag4 0.0) 4 (f64-vec-make 4 1e200) (f64-vec-make 4 1e-200) lim)))
+         (r-hi-hi (ok (net/rf-renorm-s (diag4 0.25) 4 (f64-vec-make 4 1e200) (f64-vec-make 4 1e200) lim)))
+         (r-lo-lo (ok (net/rf-renorm-s (diag4 0.25) 4 (f64-vec-make 4 1e-200) (f64-vec-make 4 1e-200) lim)))
+         (z2s (ok (net/rf-z-to-s (diag4 1e-310) 4 (f64-vec-make 4 1e-310) lim)))
+         (s2y (ok (net/rf-s-to-y (diag4 1.0) 4 (f64-vec-make 4 1e-310) lim))))
+    (if (and (f64= (f64-vec-ref tl 0) 0.0) (f64= (f64-vec-ref tl 1) 0.0)
+             (f64< (num/abs (f64- (f64-vec-ref tl 2) 0.5403023058681398)) 1e-14)
+             (f64< (num/abs (f64+ (f64-vec-ref tl 3) 0.8414709848078965)) 1e-14)
+             (f64< (max-diff32 r-hi-lo (diag4 1.0) 0 0.0) 1e-14)
+             (f64< (max-diff32 r-hi-hi (diag4 0.25) 0 0.0) 1e-14)
+             (f64< (max-diff32 r-lo-lo (diag4 0.25) 0 0.0) 1e-14)
+             (f64< (max-diff32 z2s (f64-vec-make 32 0.0) 0 0.0) 1e-14)
+             (f64< (max-diff32 s2y (f64-vec-make 32 0.0) 0 0.0) 1e-14))
+      "RF_SUBNORMAL_EXTREME_OK" (error "subnormal or extreme-impedance 4-port RF regression failed"))))
+
+;; All six independent probes also run as one transcript in the library package gate.
 (def main () -> str
-  (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " " (check-renorm-close) " ALL_TESTS_PASSED"))
+  (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " " (check-renorm-close) " "
+    (check-subnormal-extreme) " ALL_TESTS_PASSED"))
