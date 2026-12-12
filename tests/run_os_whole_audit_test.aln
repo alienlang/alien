@@ -837,8 +837,66 @@
                       "AOSW4 row-deleted certificate rejected by --check with ERR_WOS_CERT" ok))
              (ok (chk (and (not (fx= (at r-v3 0) 0)) (s/contains (at r-v3 1) "ERR_WOS_VERSION"))
                       "AOSW4 --require-v4 rejects AOSW3 manifest with ERR_WOS_VERSION" ok))
+             ;; Exact 2^52 - 1 boot-pair CLI ceiling: 4503599627370494:4503599627370495 passes host-bound audit & emits cert;
+             ;; 2^52 (4503599627370496), multi-digit overflow, 0:1, equal, descending, and leading-zero pairs reject with ERR_WOS_BIND.
+             (anc "1111111111111111111111111111111111111111111111111111111111111111")
+             (f-max (sh/path-join tdir "v4_max52.aosw4"))
+             (_ (write-file f-max (s/replace-all raw4 "(live (boot 2)" "(live (boot 4503599627370495)")))
+             (r-m0 (audit root (list "--manifest" f-max "--require-v4")))
+             (out-m0 (at r-m0 1))
+             (k-dig (s/index-of out-m0 "aosw4_digest="))
+             (d-max (if (and (fx>= k-dig 0) (fx<= (fx+ k-dig 77) (len out-m0))) (sub out-m0 (fx+ k-dig 13) (fx+ k-dig 77)) ""))
+             (o14-s "4503599627370494 1 1 1 1 1 1 1 1 1 1 1 1 1")
+             (n14-s "4503599627370495 1 2 1 1 2 1 1 2 1 1 2 1 1")
+             (s-sha (s/bytes-to-hex (sha256 (cat "AOSW4-STEP-V1|" (s/replace-all o14-s " " ",") "|" (s/replace-all n14-s " " ",")))))
+             (sn-max (sh/path-join tdir "v4_max52.aosws1"))
+             (_ (write-file sn-max (cat "(aosws1 (version 1) (policy-digest \"" d-max "\")\n"
+                                        "  (step (old " o14-s ") (new " n14-s ") (expect pass))\n"
+                                        "  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 7 2 9 5 1 7 2 1 7 4 1 7 1 1) (expect deny)))\n")))
+             (c-max (sh/path-join tdir "AlienOsWholeSystemCert_v4_max52.lean"))
+             (r-max-ok (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                         "--expect-anchor" anc "--expect-boot-pair" "4503599627370494:4503599627370495"
+                                         "--expect-step-sha256" s-sha "--snapshot" sn-max "--emit-lean" c-max)))
+             (r-max-chk (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                          "--expect-anchor" anc "--expect-boot-pair" "4503599627370494:4503599627370495"
+                                          "--expect-step-sha256" s-sha "--snapshot" sn-max "--check" c-max)))
+             (ct-max (if (sh/file-p c-max) (read-file c-max) ""))
+             (ok (chk (and (fx= (at r-m0 0) 0) (fx= (len d-max) 64)
+                           (fx= (at r-max-ok 0) 0) (fx= (at r-max-chk 0) 0)
+                           (s/contains ct-max "manifest_live_boot : Int := 4503599627370495")
+                           (s/contains ct-max "(4503599627370495 : Int) > 4503599627370494"))
+                      (cat "AOSW4 --expect-boot-pair accepts exact 2^52-1 ceiling: rc0=" (str (at r-m0 0))
+                           " dlen=" (str (len d-max)) " rc1=" (str (at r-max-ok 0)) " rc2=" (str (at r-max-chk 0))
+                           " out1=" (at r-max-ok 1)) ok))
+             (bad-pairs (list "0:4503599627370495" "4503599627370495:4503599627370495"
+                              "4503599627370496:4503599627370495" "04503599627370494:4503599627370495"
+                              "01:4503599627370495" "4503599627370495:4503599627370496"
+                              "1:4503599627370496" "1:99999999999999999999"))
+             (ok (check-bad-boot-pairs root f-max d-max anc s-sha sn-max bad-pairs ok))
+             ;; Contrast probe: valid syntax with mismatched b2 ("1:2") passes parse-boot-pair and hits distinct manifest-mismatch error.
+             (r-mis (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                      "--expect-anchor" anc "--expect-boot-pair" "1:2"
+                                      "--expect-step-sha256" s-sha "--snapshot" sn-max)))
+             (ok (chk (and (not (fx= (at r-mis 0) 0))
+                           (s/contains (at r-mis 1) "ERR_WOS_BIND:")
+                           (not (s/contains (at r-mis 1) "requires integers 1 <= b1 < b2")))
+                      "AOSW4 valid pair 1:2 bypasses parser rejection and hits distinct manifest-boot mismatch diagnostic" ok))
              (_ (sh/rm-rf tdir)))
         ok))))
+
+;; Verify every invalid or > 2^52-1 --expect-boot-pair CLI argument fails specifically in parse-boot-pair / parse-pos-int.
+(def- check-bad-boot-pairs ((root str) (mf str) (dig str) (anc str) (ssha str) (sn str)
+                            (ps (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null ps)
+    ok
+    (let* ((bp (car ps))
+           (r (audit root (list "--manifest" mf "--require-v4" "--expect-policy-digest" dig
+                                "--expect-anchor" anc "--expect-boot-pair" bp
+                                "--expect-step-sha256" ssha "--snapshot" sn)))
+           (ok1 (chk (and (not (fx= (at r 0) 0))
+                          (s/contains (at r 1) "ERR_WOS_BIND: --expect-boot-pair requires integers 1 <= b1 < b2"))
+                     (cat "AOSW4 parse-boot-pair rejects invalid/overflow pair '" bp "' with exact parser diagnostic") ok)))
+      (check-bad-boot-pairs root mf dig anc ssha sn (cdr ps) ok1))))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
